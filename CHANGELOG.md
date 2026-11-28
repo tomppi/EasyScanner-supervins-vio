@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0] - 2026-11-28
+
+### Added
+- **One-tap PC Dataset Export (COLMAP + Photos)**:
+  - **Splat Pipeline (`Export PC (COLMAP)` / `Export PC`)**: Packages any scan into a standard COLMAP `.zip` (`easyscanner-<scan>-colmap.zip` or `easyscanner-<scan>-photos.zip`) saved to `Download/EasyScanner/` with Android Share sheet support. Includes `images/*.jpg`, U2Net `masks/*.png`, both text and exact-distortion binary `sparse/0/{cameras,images,points3D}.{txt,bin}`, `dense.ply`, `sparse.ply`, laser/mesh exports, `scan.json`, and a quick-start `README.txt` for Postshot, LichtFeld Studio, Brush, gsplat, Nerfstudio, COLMAP, RealityCapture, CloudCompare, MeshLab, and Blender.
+  - **High-Res Splat Capture (`Export to PC`)**: Copies captured `splat_photos/*.jpg` and `splat_session.json` directly into `Download/EasyScanner/<session>/` for immediate USB transfer to PC splat/photogrammetry software.
+
 ## [1.0.0] - 2026-11-28
 
 First standalone release of the extended EasyScanner Android app (forked from

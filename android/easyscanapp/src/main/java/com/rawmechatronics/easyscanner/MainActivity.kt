@@ -1928,8 +1928,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         val dir = splatFinishedDir
                         acts = listOf(
                             dir?.let { Act("Train Splat") { postProcessSession(it, splatOnly = true) } },
+                            dir?.let { Act("Export to PC") { exportSplatSessionToPc(it) } },
                             Act(getString(R.string.act_new_scan)) { newScan() },
-                            null, null,
+                            null,
                         )
                     }
                     Step.LASER_ONLY -> {
@@ -2259,6 +2260,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    private fun exportSplatSessionToPc(dir: File) {
+        copyNote = "Copying high-res photos to Download/EasyScanner/${dir.name}…"
+        renderWizard()
+        Thread {
+            val res = runCatching { SessionExport.copyToDownloads(this, dir) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onSuccess { c ->
+                    copyNote = "Exported ${c.files} files to Download/${c.relativeDir}/.\n" +
+                        "Connect over USB to import splat_photos/ into Postshot, COLMAP, Brush, Nerfstudio, or RealityCapture."
+                    Toast.makeText(this, "Saved to Download/${c.relativeDir}", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    copyNote = "Export to Download failed (${err.message}). Photos stay in ${dir.absolutePath}."
+                    Toast.makeText(this, copyNote, Toast.LENGTH_LONG).show()
+                }
+                renderWizard()
+            }
+        }.start()
     }
 
     private fun saveAndShareStl(stlPath: String) = Thread {
