@@ -3,15 +3,37 @@
 .gradle/
 .kotlin/
 build/
+app/build/
+easyscanapp/build/
+splatproto/build/
 captures/
 .externalNativeBuild/
 .cxx/
+easyscanapp/.cxx/
+splatproto/.cxx/
 
 # Rust build output
 core/target/
 
 # Local machine config (SDK path, libclang) — generated per machine
 local.properties
+
+# Fetched binary payloads (staged via scripts/fetch-*-android.sh)
+easyscanapp/src/main/cpp/openvins/thirdparty/
+easyscanapp/src/main/jniLibs/arm64-v8a/libopencv_vio4.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnGpu.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV68Skel.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV68Stub.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV69Skel.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV69Stub.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV75Skel.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV75Stub.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV79Skel.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV79Stub.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV81Skel.so
+easyscanapp/src/main/jniLibs/arm64-v8a/libQnnHtpV81Stub.so
+splatproto/src/main/jniLibs/arm64-v8a/libcross3dgs_android.so
+splatproto/src/main/assets/masker/
 
 # IDE
 .idea/

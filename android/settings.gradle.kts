@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "EasyScanner"
-include(":app")
+include(":app", ":easyscanapp", ":splatproto")

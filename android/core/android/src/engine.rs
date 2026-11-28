@@ -60,6 +60,8 @@ pub mod cmd {
     pub const CHECKPOINT: i32 = 19;
     /// no more photos in the open session, which keeps the scan (no still stream can be had)
     pub const PHOTOS_OFF: i32 = 20;
+    /// arg: "1"/"0" - pose comes from ARCore, skip the plane-camera-model gate
+    pub const AR_MODE: i32 = 21;
 }
 
 /// The Z-up cloud a session keeps next to orbiter-native's `laser.ply`.
@@ -144,13 +146,19 @@ pub struct Engine {
     plane_active: bool,
     plane_solved_at: usize,
     scan_on: bool,
+    /// Pose comes from an external tracker (ARCore): no board, plane model check skipped.
+    ar_mode: bool,
     cloud: PointCloud,
+    /// Frame number that produced each cloud point (same order as the cloud).
+    point_frames: Vec<u32>,
     /// The cloud has points the open session (or, with none open, any session) has not written.
     cloud_unsaved: bool,
     preview: Vec<[f32; 3]>,
     frame_no: u64,
     laser: LaserDetector,
     laser_px: Vec<[f32; 2]>,
+    /// Camera-frame laser points for this frame (mm), for the offline recorder.
+    laser_cam: Vec<[f32; 3]>,
     full_roi: Roi,
     last_wh: (u32, u32),
     focus_max: f64,
@@ -180,6 +188,7 @@ impl Engine {
             calib: LiveCalibrator::new(cfg.calib_views),
             plane_cal: PlaneCalibrator::new(cfg.plane_views),
             cloud: PointCloud::new(cfg.max_cloud_points),
+            point_frames: Vec::new(),
             dir,
             tracker,
             k_base: default_guess(),
@@ -190,11 +199,13 @@ impl Engine {
             plane_active: false,
             plane_solved_at: 0,
             scan_on: false,
+            ar_mode: false,
             cloud_unsaved: false,
             preview: Vec::new(),
             frame_no: 0,
             laser: LaserDetector::default(),
             laser_px: Vec::new(),
+            laser_cam: Vec::new(),
             full_roi: Roi::default(),
             last_wh: (0, 0),
             focus_max: 1e-6,
@@ -294,6 +305,30 @@ impl Engine {
     /// One analysis frame; `ts_ns` is its sensor timestamp, the clock the
     /// stills of a photo session are matched on.
     pub fn process(&mut self, f: &YuvFrame, ts_ns: i64) -> opencv::Result<&[f32]> {
+        self.process_inner(f, ts_ns, None)
+    }
+
+    /// One analysis frame whose camera pose and intrinsics come from an external
+    /// tracker (ARCore). `pose` is scan-frame -> camera (the same convention the
+    /// ChArUco board pose uses); `k` is the camera model for this frame. No board
+    /// detection and no live recalibration: the saved laser plane is used as-is.
+    pub fn process_ar(
+        &mut self,
+        f: &YuvFrame,
+        ts_ns: i64,
+        pose: Pose,
+        k: Intrinsics,
+        up: f64,
+    ) -> opencv::Result<&[f32]> {
+        self.process_inner(f, ts_ns, Some((pose, k, up)))
+    }
+
+    fn process_inner(
+        &mut self,
+        f: &YuvFrame,
+        ts_ns: i64,
+        ar: Option<(Pose, Intrinsics, f64)>,
+    ) -> opencv::Result<&[f32]> {
         let t0 = Instant::now();
         let (w, hgt) = (f.width as u32, f.height as u32);
         if self.last_wh != (w, hgt) {
@@ -302,26 +337,50 @@ impl Engine {
             self.last_wh = (w, hgt);
         }
         self.frame_no += 1;
-        self.poll_calibration();
+        if ar.is_none() {
+            self.poll_calibration();
+        }
 
-        let k = self.k_base.for_frame(w, hgt);
-        // the luma plane IS the grey image ArUco wants — wrapped, not copied
-        let gray = unsafe {
-            Mat::new_rows_cols_with_data_unsafe(hgt as i32, w as i32, CV_8UC1, f.y.as_ptr() as *mut _, f.y_stride)
-        }?;
-        let n_corners = self.tracker.detect(&gray)?;
-        let pose_res = self.tracker.solve_pose(&k)?;
-        let t_board = t0.elapsed();
+        let k = match &ar {
+            Some((_, k, _)) => *k,
+            None => self.k_base.for_frame(w, hgt),
+        };
+        // Laser-plane calibration in AR mode: use the same board detection and
+        // plane fit as the board app, with ARCore's per-frame K and the board
+        // pose it solves in the ARCore camera frame.
+        let ar_plane_cal = ar.is_some() && self.plane_active;
+        let (n_corners, pose_res, t_board) = if ar_plane_cal {
+            let gray = unsafe {
+                Mat::new_rows_cols_with_data_unsafe(hgt as i32, w as i32, CV_8UC1, f.y.as_ptr() as *mut _, f.y_stride)
+            }?;
+            let n = self.tracker.detect(&gray)?;
+            let pose_res = self.tracker.solve_pose(&k)?;
+            (n, pose_res, t0.elapsed())
+        } else if let Some((pose, _, _)) = ar {
+            (0usize, Some(PoseResult { pose, reproj_rms: f64::NAN, margin: None }), t0.elapsed())
+        } else {
+            // the luma plane IS the grey image ArUco wants - wrapped, not copied
+            let gray = unsafe {
+                Mat::new_rows_cols_with_data_unsafe(hgt as i32, w as i32, CV_8UC1, f.y.as_ptr() as *mut _, f.y_stride)
+            }?;
+            let n = self.tracker.detect(&gray)?;
+            let pose_res = self.tracker.solve_pose(&k)?;
+            (n, pose_res, t0.elapsed())
+        };
 
-        let sharpness = corner_bbox(&self.tracker.corners)
-            .and_then(|bb| laplacian_variance(f.y, f.y_stride, (f.width, f.height), bb, 40_000));
+        let sharpness = if ar.is_some() {
+            None
+        } else {
+            corner_bbox(&self.tracker.corners)
+                .and_then(|bb| laplacian_variance(f.y, f.y_stride, (f.width, f.height), bb, 40_000))
+        };
         let focus_pct = sharpness.map(|s| {
             self.focus_max = self.focus_max.max(s);
             100.0 * s / self.focus_max
         });
 
         // ── live intrinsics calibration: every genuinely new view ──
-        if self.calib_active && pose_res.is_some() && !self.calib.solving() {
+        if ar.is_none() && self.calib_active && pose_res.is_some() && !self.calib.solving() {
             if self.calib.capture(&self.tracker.corners, &self.tracker.ids, (w, hgt)) {
                 let (n, t) = (self.calib.count(), self.calib.target);
                 self.msgs.calib = if n < t {
@@ -343,6 +402,10 @@ impl Engine {
         let vol = self.volume();
         let params = self.laser_params();
         let pose = pose_res.as_ref().map(|p| p.pose);
+        let up = match &ar {
+            Some((_, _, u)) => *u,
+            None => pose.map(|p| p.up_sign()).unwrap_or(1.0),
+        };
         let mut found = false;
         let mut roi_frac = f64::NAN;
         let mut board_stripe: Option<BoardStripe> = None;
@@ -353,7 +416,7 @@ impl Engine {
             let volume_roi;
             let roi = match pose {
                 Some(p) => {
-                    volume_roi = vol.roi(&p, &k, f.width, f.height);
+                    volume_roi = vol.roi(&p, &k, f.width, f.height, up);
                     volume_roi.as_ref()
                 }
                 None if self.cfg.laser.without_board => Some(&self.full_roi),
@@ -392,26 +455,44 @@ impl Engine {
         // ── classify by 3-D volume membership; accumulate the scan ──
         self.pts_in.clear();
         self.pts_out.clear();
-        let plane = self.usable_plane();
+        let plane = if ar.is_some() {
+            // the saved plane is a physical sheet in camera coordinates; with
+            // ARCore per-frame intrinsics the saved camera model need not match
+            self.plane.as_ref().map(|p| (p.n, p.d))
+        } else {
+            self.usable_plane()
+        };
+        self.laser_cam.clear();
         let classified = !self.plane_active && plane.is_some() && pose.is_some() && found;
-        if let (true, Some((n, d)), Some(p)) = (classified, plane, pose) {
+        if let (false, Some((n, d))) = (self.plane_active, plane) {
+            let board_pose = if found { pose } else { None };
             let mut inside = vec![false; self.laser_px.len()];
             let mut pushed = false;
-            let (cloud, px, scan_on) = (&mut self.cloud, &self.laser_px, self.scan_on);
+            let frame_id = self.frame_no.min(u32::MAX as u64) as u32;
+            let (cloud, frames, px, scan_on, laser_cam) = (&mut self.cloud, &mut self.point_frames, &self.laser_px, self.scan_on, &mut self.laser_cam);
             stripe::to_laser_plane(px, &k, n, d, |i, x| {
-                let b = p.to_board(x);
-                if vol.contains(&p, b) {
-                    inside[i] = true;
-                    if scan_on {
-                        let (u, v) = (px[i][0].round() as usize, px[i][1].round() as usize);
-                        cloud.push(b, f.rgb_at(u.min(f.width - 1), v.min(f.height - 1)));
-                        pushed = true;
+                // Camera-frame metric laser points depend only on calibrated K and laser plane,
+                // so emit them even when the calibration board is out of view (freehand VIO mode).
+                laser_cam.push([x[0] as f32, x[1] as f32, x[2] as f32]);
+                if let Some(p) = board_pose {
+                    let b = p.to_board(x);
+                    if vol.contains(&p, b, up) {
+                        inside[i] = true;
+                        if scan_on {
+                            let (u, v) = (px[i][0].round() as usize, px[i][1].round() as usize);
+                            if cloud.push(b, f.rgb_at(u.min(f.width - 1), v.min(f.height - 1))) {
+                                frames.push(frame_id);
+                            }
+                            pushed = true;
+                        }
                     }
                 }
             });
-            self.cloud_unsaved |= pushed;
-            for (q, ins) in self.laser_px.iter().zip(&inside) {
-                if *ins { self.pts_in.push(*q) } else { self.pts_out.push(*q) }
+            if board_pose.is_some() {
+                self.cloud_unsaved |= pushed;
+                for (q, ins) in self.laser_px.iter().zip(&inside) {
+                    if *ins { self.pts_in.push(*q) } else { self.pts_out.push(*q) }
+                }
             }
         }
         if self.cloud.is_empty() {
@@ -445,7 +526,7 @@ impl Engine {
         // ── result: header + overlay layers ──
         self.out.begin();
         self.fill_header(&k, n_corners, pose_res.as_ref(), focus_pct, board_stripe.as_ref(), found, roi_frac);
-        self.emit_layers(&k, pose, &vol, classified, board_stripe.as_ref());
+        self.emit_layers(&k, pose, &vol, classified, board_stripe.as_ref(), up);
         let o = &mut self.out;
         o.set(h::T_TOTAL_MS, t0.elapsed().as_secs_f64() * 1e3);
         o.set(h::T_BOARD_MS, t_board.as_secs_f64() * 1e3);
@@ -458,6 +539,7 @@ impl Engine {
             o.set(h::CAM_TURN, w);
         }
         o.set(h::EVENTS, self.events as f64);
+        o.set(h::FRAME_NO, self.frame_no as f64);
         Ok(&self.out.buf)
     }
 
@@ -553,6 +635,8 @@ impl Engine {
             o.set(h::DISTANCE, distance(&p.pose));
             o.set(h::REPROJ_RMS, p.reproj_rms);
             o.set(h::POSE_MARGIN, p.margin.unwrap_or(f64::NAN));
+            // Offline recorder / calibration app: board -> camera pose, rows of a 4x4.
+            o.rigid4(layer::POSE, &p.pose.r, &p.pose.t);
         }
         o.set(h::FOCUS_PCT, focus_pct.unwrap_or(f64::NAN));
         o.set(h::LASER_STATE, if !self.cfg.laser.enabled { 0.0 } else if found { 2.0 } else { 1.0 });
@@ -592,7 +676,7 @@ impl Engine {
         o.set(h::CY, k.cy);
     }
 
-    fn emit_layers(&mut self, k: &Intrinsics, pose: Option<Pose>, vol: &Volume, classified: bool, stripe: Option<&BoardStripe>) {
+    fn emit_layers(&mut self, k: &Intrinsics, pose: Option<Pose>, vol: &Volume, classified: bool, stripe: Option<&BoardStripe>, up: f64) {
         let draw = self.cfg.draw;
         let b = self.cfg.board;
         if draw.corners {
@@ -620,7 +704,7 @@ impl Engine {
             }
             if draw.volume {
                 self.segs.clear();
-                overlay::volume_edges(k, &p, vol, 4, &mut self.segs);
+                overlay::volume_edges(k, &p, vol, up, 4, &mut self.segs);
                 self.out.segments(layer::VOLUME, &self.segs);
             }
             if draw.cloud && !self.preview.is_empty() {
@@ -628,6 +712,9 @@ impl Engine {
                 overlay::project_points(k, &p, &self.preview, &mut self.pts);
                 self.out.points(layer::CLOUD, &self.pts);
             }
+        }
+        if !self.laser_cam.is_empty() {
+            self.out.points3(layer::LASER_CAM, &self.laser_cam);
         }
         if classified {
             self.out.points(layer::LASER_OUT, &self.pts_out);
@@ -702,7 +789,7 @@ impl Engine {
             cmd::SCAN_START => {
                 if self.plane.is_none() {
                     "calibrate the laser plane first".to_string()
-                } else if self.usable_plane().is_none() {
+                } else if !self.ar_mode && self.usable_plane().is_none() {
                     "the laser plane was fitted with another camera calibration — calibrate it again".to_string()
                 } else {
                     self.scan_on = true;
@@ -725,6 +812,7 @@ impl Engine {
             }
             cmd::CLOUD_CLEAR => {
                 self.cloud.clear();
+                self.point_frames.clear();
                 self.preview.clear();
                 self.cloud_unsaved = false;
                 self.scan_on = false;
@@ -736,6 +824,10 @@ impl Engine {
                 } else {
                     self.stop_photos_keep_session(arg)
                 }
+            }
+            cmd::AR_MODE => {
+                self.ar_mode = arg != "0";
+                format!("AR pose mode {}", if self.ar_mode { "on" } else { "off" })
             }
             cmd::EXPORT_PLY => self.export_ply(arg),
             cmd::PHOTOS_START => self.open_photos(arg),
@@ -783,7 +875,12 @@ impl Engine {
             return "nothing to export yet".to_string();
         }
         match self.write_scan_ply(Path::new(path)) {
-            Ok(n) => format!("exported {n} pts -> {path}"),
+            Ok(n) => {
+                if let Err(e) = self.write_frames_sidecar(Path::new(path)) {
+                    return format!("exported {n} pts -> {path} (frame ids failed: {e})");
+                }
+                format!("exported {n} pts -> {path}")
+            }
             Err(e) => format!("export failed: {e}"),
         }
     }
@@ -800,6 +897,20 @@ impl Engine {
         drop(w);
         fs::rename(&tmp, path)?;
         Ok(n)
+    }
+
+    /// Per-point frame ids beside the PLY, for the drift correction pass:
+    /// u32 point count, then one u32 frame number per vertex in PLY order.
+    fn write_frames_sidecar(&self, path: &Path) -> std::io::Result<()> {
+        let n = self.cloud.len();
+        let mut buf = Vec::with_capacity(4 + 4 * n);
+        buf.extend_from_slice(&(n as u32).to_le_bytes());
+        for i in 0..n {
+            let f = self.point_frames.get(i).copied().unwrap_or(0);
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        let side = PathBuf::from(format!("{}.frames", path.display()));
+        fs::write(side, buf)
     }
 
     /// Write the cloud into the open session (`laser.ply` for orbiter-recon,
@@ -878,6 +989,7 @@ impl Engine {
                 );
                 if a.fresh && !self.cloud_unsaved {
                     self.cloud.clear();
+                    self.point_frames.clear();
                     self.preview.clear();
                 }
                 // whatever the cloud holds now is not in this session yet

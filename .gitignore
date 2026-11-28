@@ -39,3 +39,6 @@ desktop.ini
 *.jks
 *.keystore
 keystore.properties
+
+# Build cache
+.build/

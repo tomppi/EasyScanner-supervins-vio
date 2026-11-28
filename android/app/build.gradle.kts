@@ -2,7 +2,7 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 /** One version for both the packaged runtime and the headers/libs Rust links against. */
@@ -15,34 +15,63 @@ val rustAbis = (findProperty("easyscanner.abis") as String? ?: "arm64-v8a")
     .split(",").map { it.trim() }.filter { it.isNotEmpty() }
 val abiTriples = mapOf(
     "arm64-v8a" to "aarch64-linux-android",
-    "x86_64" to "x86_64-linux-android",
 )
 
 val localProps = Properties().apply {
     rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
+val keystoreProps = Properties().apply {
+    rootProject.file("../keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+
+fun signingProp(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = signingProp("KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = signingProp("KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingProp("KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingProp("KEY_PASSWORD", "keyPassword")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
-    namespace = "com.rawmechatronics.easyscanner"
+    namespace = "com.rawmechatronics.easyscanner.app"
     compileSdk = 36
-    // Pinned so AGP does not download its own default build-tools version.
-    buildToolsVersion = "36.1.0"
     ndkVersion = ndkVersionPinned
 
     defaultConfig {
         applicationId = "com.rawmechatronics.easyscanner"
         minSdk = rustApi
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.1"
+        versionCode = 10
+        versionName = "1.0.0"
         ndk { abiFilters += rustAbis }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // installable for on-device performance runs without a release key
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                // Installable without a release keystore for local builds and forks.
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -51,39 +80,55 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
-        viewBinding = true
+        compose = true
     }
 
-    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustJniLibs"))
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            pickFirsts += setOf("**/libc++_shared.so")
+            keepDebugSymbols += setOf(
+                // Hexagon DSP ELF skeletons (v68..v81) must not be processed by aarch64 llvm-strip.
+                "**/libQnnHtpV*Skel.so",
+                "**/libc++_shared.so",
+            )
+        }
+        resources {
+            excludes += listOf("META-INF/LICENSE*", "META-INF/NOTICE*")
+        }
+    }
+
+    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.get().asFile.resolve("rustJniLibs"))
+}
+
+kotlin {
+    jvmToolchain(17)
 }
 
 /** The OpenCV AAR itself, for the headers and per-ABI .so the Rust core links to. */
 val opencvAar: Configuration by configurations.creating
 
 dependencies {
+    implementation(project(":easyscanapp"))
+    implementation(project(":splatproto"))
+
     implementation("org.opencv:opencv:$opencvVersion")
     opencvAar("org.opencv:opencv:$opencvVersion@aar")
 
+    implementation(platform("androidx.compose:compose-bom:2026.06.00"))
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
-    implementation("androidx.constraintlayout:constraintlayout:2.2.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.preference:preference-ktx:1.2.1")
+    implementation("androidx.webkit:webkit:1.16.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     testImplementation("junit:junit:4.13.2")
 }
 
 // ── Rust core (../core) ─────────────────────────────────────────────────────
-// cargo builds libeasyscanner_core.so per ABI against OpenCV's prefab headers
-// and libopencv_java4.so; the opencv crate generates its bindings with
-// libclang at build time (see README → Toolchain).
-
 val coreDir = rootProject.file("core")
 val opencvPrefab = layout.buildDirectory.dir("opencv-prefab")
 
@@ -109,7 +154,7 @@ val cargoTasks = rustAbis.map { abi ->
     val triple = abiTriples[abi] ?: error("no Rust target for ABI $abi")
     tasks.register<Exec>("cargoBuild-$abi") {
         group = "rust"
-        description = "Build the Rust core for $abi"
+        description = "Build the EasyScanner Rust core for $abi"
         dependsOn(extractOpenCvPrefab)
         workingDir = coreDir
         inputs.files(fileTree(coreDir) {
@@ -127,12 +172,11 @@ val cargoTasks = rustAbis.map { abi ->
             val clangTarget = "$triple$rustApi"
             val libclang = localProps.getProperty("libclang.dir") ?: System.getenv("LIBCLANG_PATH")
                 ?: throw GradleException(
-                    "libclang not found: set libclang.dir in local.properties or LIBCLANG_PATH (README → Toolchain)"
+                    "libclang not found: set libclang.dir in local.properties or LIBCLANG_PATH"
                 )
             val prefab = opencvPrefab.get().asFile
             val envTriple = triple.replace('-', '_')
             val cargoTriple = envTriple.uppercase()
-            // forward slashes: OPENCV_CLANG_ARGS is shell-split, backslashes would be escapes
             fun p(f: File) = f.absolutePath.replace('\\', '/')
             environment("CC_$envTriple", p(tc.resolve("bin/clang$exe")))
             environment("CXX_$envTriple", p(tc.resolve("bin/clang++$exe")))
@@ -141,8 +185,6 @@ val cargoTasks = rustAbis.map { abi ->
             environment("CXXFLAGS_$envTriple", "--target=$clangTarget")
             environment("CARGO_TARGET_${cargoTriple}_LINKER", p(tc.resolve("bin/clang$exe")))
             environment("CARGO_TARGET_${cargoTriple}_RUSTFLAGS", "-C link-arg=--target=$clangTarget")
-            // the binding generator asks this compiler for its system include
-            // order; the NDK's target wrapper reports the Android one
             environment("CLANG_PATH", p(tc.resolve(if (win) "bin/$clangTarget-clang++.cmd" else "bin/$clangTarget-clang++")))
             environment("LIBCLANG_PATH", libclang)
             environment("OPENCV_INCLUDE_PATHS", p(prefab.resolve("include")))
