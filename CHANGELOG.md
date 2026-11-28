@@ -7,6 +7,9 @@
   - **Splat Pipeline (`Export PC (COLMAP)` / `Export PC`)**: Packages any scan into a standard COLMAP `.zip` (`easyscanner-<scan>-colmap.zip` or `easyscanner-<scan>-photos.zip`) saved to `Download/EasyScanner/` with Android Share sheet support. Includes `images/*.jpg`, U2Net `masks/*.png`, both text and exact-distortion binary `sparse/0/{cameras,images,points3D}.{txt,bin}`, `dense.ply`, `sparse.ply`, laser/mesh exports, `scan.json`, and a quick-start `README.txt` for Postshot, LichtFeld Studio, Brush, gsplat, Nerfstudio, COLMAP, RealityCapture, CloudCompare, MeshLab, and Blender.
   - **High-Res Splat Capture (`Export to PC`)**: Copies captured `splat_photos/*.jpg` and `splat_session.json` directly into `Download/EasyScanner/<session>/` for immediate USB transfer to PC splat/photogrammetry software.
 
+### Fixed
+- **Board selection & mismatch warning in Laser calibration**: Shows the configured ChArUco board, live corner count (or a `⚠ N markers seen, 0 corners — tap Change board` warning when the board preset does not match your printed sheet), and adds a one-tap **Change board** button directly on the Focus and Laser calibration steps.
+
 ## [1.0.0] - 2026-11-28
 
 First standalone release of the extended EasyScanner Android app (forked from
