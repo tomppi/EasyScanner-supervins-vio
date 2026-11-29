@@ -15,8 +15,10 @@ originally developed alongside [TrioSlicer](https://github.com/tomppi/trioslicer
 - **Fusion Scan (Laser + Dense MVS)** — Captures laser stripes, posed keyframes, and SuperVINS VIO
   simultaneously, then runs Parallax bundle adjustment, optional U2Net NPU masking, laser-plane metric
   scale locking, and native C++ Dual Contouring TSDF meshing into a metric `.stl`.
-- **High-Res 3D Gaussian Splatting** — Laser-free orbital photo capture with resolution selection,
-  Parallax SfM, U2Net NPU background masking, and on-device **Cross3DGS** Vulkan splat training.
+- **High-Res 3D Gaussian Splatting** — Laser-free orbital photo capture auto-assisted by
+  **SuperVINS VIO** (metric motion-triggered capture and VIO-seeded **Parallax SfM** bundle
+  adjustment, with visual-only fallback), resolution selection, U2Net NPU background masking, and
+  on-device **Cross3DGS** Vulkan splat training.
 - **Board-Free Live Mesh** — SuperVINS visual-inertial odometry (XFeat + LighterGlue on Snapdragon
   Hexagon NPU + DBoW3 loop closure) fused with **Depth Anything 3 (DA3)** NPU depth into a live
   TSDF mesh — no printed ChArUco board required.
