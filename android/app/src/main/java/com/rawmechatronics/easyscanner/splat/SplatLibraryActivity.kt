@@ -133,11 +133,12 @@ class SplatLibraryActivity : ComponentActivity() {
             if (c.moveToFirst()) c.getString(0) else null
         } ?: uri.lastPathSegment
 
-    private fun openAholo(entry: SplatLibrary.Entry) {
+    private fun openAholo(entry: SplatLibrary.Entry, startCrop: Boolean = false) {
         startActivity(
             Intent(this, SplatViewerActivity::class.java)
                 .putExtra(SplatViewerActivity.EXTRA_PATH, entry.file.absolutePath)
-                .putExtra(SplatViewerActivity.EXTRA_TITLE, entry.displayName),
+                .putExtra(SplatViewerActivity.EXTRA_TITLE, entry.displayName)
+                .putExtra(SplatViewerActivity.EXTRA_START_CROP, startCrop),
         )
     }
 
@@ -376,10 +377,13 @@ class SplatLibraryActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Button(onClick = { openAholo(entry) }) {
+                    Button(onClick = { openAholo(entry, startCrop = false) }) {
                         Text("3D View")
                     }
                     if (ext in setOf("ply", "splat")) {
+                        OutlinedButton(onClick = { openAholo(entry, startCrop = true) }) {
+                            Text("Crop Box")
+                        }
                         OutlinedButton(onClick = { openCloudView(entry) }) {
                             Text("CloudView")
                         }
