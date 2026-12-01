@@ -652,6 +652,36 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   env->ReleaseByteArrayElements(jUwU, uu, JNI_ABORT);
   env->ReleaseByteArrayElements(jUwV, uv, JNI_ABORT);
 
+  // Photometric balance between Ultrawide (f/2.2) and Wide (f/1.8): match both rectified views
+  // to the same target mean (lifting very dark frames modestly, capped at 4x to limit sensor noise).
+  {
+    double sumL = 0.0, sumR = 0.0;
+    for (int i = 0; i < N_FULL * 3; i += 12) {
+      sumL += g_cre->rectLeftBgr[i] + g_cre->rectLeftBgr[i + 1] + g_cre->rectLeftBgr[i + 2];
+      sumR += g_cre->rectRightBgr[i] + g_cre->rectRightBgr[i + 1] + g_cre->rectRightBgr[i + 2];
+    }
+    const double samples = (double)(N_FULL / 4) * 3.0;
+    const double mL = std::max(1.0, sumL / samples);
+    const double mR = std::max(1.0, sumR / samples);
+    const double target = std::clamp(std::max(mL, mR), 90.0, 140.0);
+    const float gL = (float)std::clamp(target / mL, 0.5, 4.0);
+    const float gR = (float)std::clamp(target / mR, 0.5, 4.0);
+    if (std::fabs(gL - 1.0f) > 0.04f) {
+      uint8_t* p = g_cre->rectLeftBgr.data();
+      for (int i = 0; i < N_FULL * 3; ++i) {
+        int v = (int)(p[i] * gL + 0.5f);
+        p[i] = (uint8_t)(v > 255 ? 255 : v);
+      }
+    }
+    if (std::fabs(gR - 1.0f) > 0.04f) {
+      uint8_t* p = g_cre->rectRightBgr.data();
+      for (int i = 0; i < N_FULL * 3; ++i) {
+        int v = (int)(p[i] * gR + 0.5f);
+        p[i] = (uint8_t)(v > 255 ? 255 : v);
+      }
+    }
+  }
+
   packBgrToTensor(g_cre->rectLeftBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inLeftFull);
   packBgrToTensor(g_cre->rectRightBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inRightFull);
   downsample2x2PackBgr(g_cre->rectLeftBgr.data(), g_cre->isNchwHalf, g_cre->inLeftHalf);
@@ -790,12 +820,65 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   const double meanDisp = validCount > 0 ? dispSum / (double)validCount : 0.0;
 
   if (g_cre->inferCount <= 5 || (g_cre->inferCount % 15) == 0 || (validCount == 0 && g_cre->inferCount <= 12)) {
+    // Quick 2D center-patch NCC check (dx = u_left - u_right, dy = v_left - v_right) to verify stereo rectification alignment.
+    int bestDx = 0, bestDy = 0;
+    double bestR = -1.0;
+    {
+      constexpr int cx = W_FULL / 2, cy = H_FULL / 2, rad = 16;
+      const uint8_t* lb = g_cre->rectLeftBgr.data();
+      const uint8_t* rb = g_cre->rectRightBgr.data();
+      double meanT = 0.0, varT = 0.0;
+      int cnt = 0;
+      for (int y = cy - rad; y <= cy + rad; y += 2) {
+        for (int x = cx - rad; x <= cx + rad; x += 2) {
+          meanT += lb[(y * W_FULL + x) * 3 + 1];
+          cnt++;
+        }
+      }
+      meanT /= std::max(1, cnt);
+      for (int y = cy - rad; y <= cy + rad; y += 2) {
+        for (int x = cx - rad; x <= cx + rad; x += 2) {
+          double d = lb[(y * W_FULL + x) * 3 + 1] - meanT;
+          varT += d * d;
+        }
+      }
+      if (varT > 10.0) {
+        for (int dy = -8; dy <= 8; dy += 2) {
+          for (int dx = -16; dx <= 48; dx += 2) {
+            double meanS = 0.0;
+            for (int y = cy - rad; y <= cy + rad; y += 2) {
+              int ry = y - dy;
+              for (int x = cx - rad; x <= cx + rad; x += 2) {
+                int rx = x - dx;
+                meanS += rb[(ry * W_FULL + rx) * 3 + 1];
+              }
+            }
+            meanS /= cnt;
+            double num = 0.0, varS = 0.0;
+            for (int y = cy - rad; y <= cy + rad; y += 2) {
+              int ry = y - dy;
+              for (int x = cx - rad; x <= cx + rad; x += 2) {
+                int rx = x - dx;
+                double a = lb[(y * W_FULL + x) * 3 + 1] - meanT;
+                double b = rb[(ry * W_FULL + rx) * 3 + 1] - meanS;
+                num += a * b;
+                varS += b * b;
+              }
+            }
+            double denom = std::sqrt(varT * varS);
+            if (denom > 1e-6) {
+              double r = num / denom;
+              if (r > bestR) { bestR = r; bestDx = dx; bestDy = dy; }
+            }
+          }
+        }
+      }
+    }
     const int finCnt = N_FULL - nanCnt - satCnt;
-    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] ctr=%.1fcm med=%.1fcm valid=%.1f%% pos=%d neg=%d sat=%d nan=%d meanL=%.0f meanR=%.0f",
+    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] ctr=%.1fcm med=%.1fcm valid=%.1f%% ncc[dx=%d dy=%d r=%.2f] meanL=%.0f meanR=%.0f",
          g_cre->inferCount, g_cre->backendName.c_str(), inferMs, rectMs,
          (N_FULL - nanCnt) > 0 ? rawMin : 0.f, (N_FULL - nanCnt) > 0 ? rawMax : 0.f, finCnt > 0 ? (rawSum / finCnt) : 0.0,
-         centerM * 100.0, med * 100.0, validPct,
-         posCnt, negCnt, satCnt, nanCnt, meanL, meanR);
+         centerM * 100.0, med * 100.0, validPct, bestDx, bestDy, bestR, meanL, meanR);
   }
 
   if (jOutDisp && env->GetArrayLength(jOutDisp) >= N_FULL) {

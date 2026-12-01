@@ -78,6 +78,7 @@ class TrackingSelfTestActivity : Activity() {
     private lateinit var btnCamMode: Button
     private lateinit var btnCreStereo: Button
     private lateinit var btnView: Button
+    private lateinit var btnExposure: Button
 
     private var wideReader: ImageReader? = null
     private var uwReader: ImageReader? = null
@@ -91,6 +92,8 @@ class TrackingSelfTestActivity : Activity() {
     private var stereoRig: StereoCameraRig? = null
     @Volatile private var useTwoCamVio = true
     @Volatile private var viewMode = ViewMode.STEREO
+    /** Default to Auto-Exposure in self-test so VIO & CREStereo see normal room lighting (not 1/500s dark laser exposure). */
+    @Volatile private var useAutoExposure = true
 
     private var vio: VioRunner? = null
     private val vioLock = Any()
@@ -203,11 +206,13 @@ class TrackingSelfTestActivity : Activity() {
         btnCamMode = makeBtn("2-CAM VIO") { toggleCamMode() }
         btnCreStereo = makeBtn("CREStereo: OFF") { toggleCreStereo() }
         btnView = makeBtn("VIEW: STEREO") { cycleViewMode() }
+        btnExposure = makeBtn("AE: AUTO") { toggleExposureMode() }
         val btnRot = makeBtn("ROT") { manualRot = (manualRot + 90) % 360 }
         val btnBack = makeBtn("BACK") { finish() }
         bar.addView(btnCamMode)
         bar.addView(btnCreStereo)
         bar.addView(btnView)
+        bar.addView(btnExposure)
         bar.addView(btnRot)
         bar.addView(btnBack)
         barScroll.addView(bar)
@@ -274,6 +279,18 @@ class TrackingSelfTestActivity : Activity() {
                 else -> "CREStereo: OFF"
             }
             btnView.text = "VIEW: ${viewMode.label}"
+            btnExposure.text = if (useAutoExposure) "AE: AUTO" else "AE: LASER"
+        }
+    }
+
+    private fun toggleExposureMode() {
+        useAutoExposure = !useAutoExposure
+        updateButtonsUi()
+        camHandler?.post {
+            val d = device ?: return@post
+            val s = session ?: return@post
+            val wr = wideReader ?: return@post
+            applyRepeatingRequest(d, s, wr, uwReader, stereoRig, AppSettings.load(this))
         }
     }
 
@@ -324,6 +341,15 @@ class TrackingSelfTestActivity : Activity() {
         }
         creEnabled = true
         viewMode = ViewMode.DEPTH
+        if (!useAutoExposure) {
+            useAutoExposure = true
+            camHandler?.post {
+                val d = device ?: return@post
+                val s = session ?: return@post
+                val wr = wideReader ?: return@post
+                applyRepeatingRequest(d, s, wr, uwReader, stereoRig, AppSettings.load(this))
+            }
+        }
         updateButtonsUi()
 
         if (creReady) {
@@ -601,43 +627,10 @@ class TrackingSelfTestActivity : Activity() {
                         return
                     }
                     session = s
-                    val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                    req.addTarget(wr.surface)
-                    uwr?.let { req.addTarget(it.surface) }
-                    req.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                    if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        runCatching { req.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
-                    }
-                    val inf = rig?.wideInfo
-                    if (inf?.hasStabilizationOff == true) {
-                        req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-                    }
-                    if (inf?.hasOisOff == true) {
-                        req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
-                    }
-                    if (inf?.hasDistortionOff == true) {
-                        req.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
-                    }
-                    if (settings.manualFocus && inf?.manualFocus == true) {
-                        req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                        req.set(CaptureRequest.LENS_FOCUS_DISTANCE, settings.focusDiopters.coerceIn(0f, inf.maxDiopters))
-                    } else {
-                        req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                    }
-                    if (settings.manualExposure && inf?.manualSensor == true) {
-                        val exp = (settings.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
-                        val iso = inf.isoRange?.clamp(settings.iso) ?: settings.iso
-                        req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
-                        req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                        req.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 1_000_000_000L / 30))
-                        SamsungCameraVendor.applyExposure(req, exp, iso)
-                    } else {
-                        req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                    }
-                    s.setRepeatingRequest(req.build(), null, camHandler)
+                    applyRepeatingRequest(d, s, wr, uwr, rig, settings)
                     Log.i(TAG, "Self-test session active: wide=${wideSize.width}x${wideSize.height}" +
-                        if (uwr != null) " + uw=${uwSize.width}x${uwSize.height}" else " (1-cam)")
+                        (if (uwr != null) " + uw=${uwSize.width}x${uwSize.height}" else " (1-cam)") +
+                        " ae=${if (useAutoExposure) "AUTO" else "LASER"}")
                     if (creReady && rig != null) {
                         creExec.execute { configureCreRectify(rig) }
                     }
@@ -665,6 +658,56 @@ class TrackingSelfTestActivity : Activity() {
             runCatching { d.close() }
             device = null
             scheduleCameraRetry("session exception")
+        }
+    }
+
+    private fun applyRepeatingRequest(
+        d: CameraDevice,
+        s: CameraCaptureSession,
+        wr: ImageReader,
+        uwr: ImageReader?,
+        rig: StereoCameraRig?,
+        settings: AppSettings,
+    ) {
+        try {
+            val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            req.addTarget(wr.surface)
+            uwr?.let { req.addTarget(it.surface) }
+            req.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { req.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
+            }
+            val inf = rig?.wideInfo
+            if (inf?.hasStabilizationOff == true) {
+                req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            }
+            if (inf?.hasOisOff == true) {
+                req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            }
+            if (inf?.hasDistortionOff == true) {
+                req.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
+            }
+            if (settings.manualFocus && inf?.manualFocus == true) {
+                req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                req.set(CaptureRequest.LENS_FOCUS_DISTANCE, settings.focusDiopters.coerceIn(0f, inf.maxDiopters))
+            } else {
+                req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            }
+            if (!useAutoExposure && settings.manualExposure && inf?.manualSensor == true) {
+                val exp = (settings.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
+                val iso = inf.isoRange?.clamp(settings.iso) ?: settings.iso
+                req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                req.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 1_000_000_000L / 30))
+                SamsungCameraVendor.applyExposure(req, exp, iso)
+            } else {
+                req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+            }
+            s.setRepeatingRequest(req.build(), null, camHandler)
+        } catch (e: Exception) {
+            Log.w(TAG, "applyRepeatingRequest failed", e)
         }
     }
 
