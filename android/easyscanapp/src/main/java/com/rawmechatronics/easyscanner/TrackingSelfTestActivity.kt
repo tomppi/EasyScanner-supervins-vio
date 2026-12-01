@@ -772,6 +772,7 @@ class TrackingSelfTestActivity : Activity() {
                             pairedUw.yStride, pairedUw.uvStride, pairedUw.uvPixStride,
                         )
                         if (out != null) {
+                            creBackend = CreStereoRunner.backendName()
                             lastCreOutput = out
                             creFrameCount++
                             creStatus = String.format(

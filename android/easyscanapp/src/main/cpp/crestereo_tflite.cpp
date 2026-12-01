@@ -44,6 +44,10 @@ struct CreStereoEngine {
   bool ready = false;
   bool usingQnn = false;
   std::string backendName = "OFF";
+  std::string savedLibDir;
+  std::string savedModelPath;
+  int inferCount = 0;
+  bool htpNanFallbackDone = false;
 
   // Precomputed rectification maps (320x240 float32 pixel coords into source Wide / UW frames).
   bool rectifyReady = false;
@@ -404,6 +408,8 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
     return -3;
   }
 
+  e->savedLibDir = libDir ? libDir : "";
+  e->savedModelPath = modelPath ? modelPath : "";
   e->ready = true;
   g_cre = e;
   CLOG("CREStereo ready (backend=%s, nchwFull=%d, nchwHalf=%d)",
@@ -611,6 +617,111 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
 
   TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
 
+  // Diagnostic pass on raw disparity + rectified image brightness.
+  float rawMin = 1e30f, rawMax = -1e30f;
+  double rawSum = 0.0;
+  int nanCnt = 0, negCnt = 0, posCnt = 0, zeroCnt = 0;
+  for (int i = 0; i < N_FULL; ++i) {
+    const float d = g_cre->dispOut[i];
+    if (!std::isfinite(d)) {
+      nanCnt++;
+    } else {
+      if (d < rawMin) rawMin = d;
+      if (d > rawMax) rawMax = d;
+      rawSum += d;
+      if (d > 0.35f) posCnt++;
+      else if (d < -0.35f) negCnt++;
+      else zeroCnt++;
+    }
+  }
+  double meanL = 0.0, meanR = 0.0;
+  for (int i = 0; i < N_FULL * 3; i += 12) {
+    meanL += g_cre->rectLeftBgr[i];
+    meanR += g_cre->rectRightBgr[i];
+  }
+  meanL /= (double)(N_FULL / 4);
+  meanR /= (double)(N_FULL / 4);
+
+  g_cre->inferCount++;
+  if (g_cre->inferCount <= 5 || (g_cre->inferCount % 15) == 0 || (posCnt == 0 && g_cre->inferCount <= 12)) {
+    const int finCnt = N_FULL - nanCnt;
+    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] pos=%d neg=%d zero=%d nan=%d meanL=%.0f meanR=%.0f",
+         g_cre->inferCount, g_cre->backendName.c_str(), inferMs, rectMs,
+         finCnt > 0 ? rawMin : 0.f, finCnt > 0 ? rawMax : 0.f, finCnt > 0 ? (rawSum / finCnt) : 0.0,
+         posCnt, negCnt, zeroCnt, nanCnt, meanL, meanR);
+  }
+
+  // If QNN-HTP FP16 overflows to NaN/Inf on CREStereo's x*255 correlation layers, switch once to QNN-GPU FP32 (or CPU).
+  if (!g_cre->htpNanFallbackDone && nanCnt > N_FULL / 2 && g_cre->backendName.rfind("QNN-HTP", 0) == 0) {
+    g_cre->htpNanFallbackDone = true;
+    CLOGW("CREStereo QNN-HTP FP16 produced %d/%d NaNs — falling back to QNN-GPU FP32!", nanCnt, N_FULL);
+    if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
+    if (g_cre->qnn) { TfLiteQnnDelegateDelete(g_cre->qnn); g_cre->qnn = nullptr; }
+
+    auto slash = g_cre->savedModelPath.find_last_of('/');
+    std::string cacheDir = (slash != std::string::npos ? g_cre->savedModelPath.substr(0, slash) : ".") + "/qnn-cache/gpu";
+    mkdir(cacheDir.c_str(), 0755);
+    std::string gpuLib = g_cre->savedLibDir + "/libQnnGpu.so";
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kGpuBackend;
+    qopt.library_path = gpuLib.c_str();
+    qopt.gpu_options.precision = kGpuFp32;
+    qopt.gpu_options.performance_mode = kGpuHigh;
+    qopt.gpu_options.kernel_repo_dir = cacheDir.c_str();
+    qopt.log_level = kLogLevelWarn;
+
+    bool switched = false;
+    TfLiteDelegate* gpuDel = TfLiteQnnDelegateCreate(&qopt);
+    if (gpuDel) {
+      auto* opts = TfLiteInterpreterOptionsCreate();
+      TfLiteInterpreterOptionsSetNumThreads(opts, 4);
+      TfLiteInterpreterOptionsAddDelegate(opts, gpuDel);
+      TfLiteInterpreter* interp = TfLiteInterpreterCreate(g_cre->model, opts);
+      TfLiteInterpreterOptionsDelete(opts);
+      if (interp && TfLiteInterpreterAllocateTensors(interp) == kTfLiteOk) {
+        g_cre->qnn = gpuDel;
+        g_cre->interp = interp;
+        g_cre->backendName = "QNN-GPU-FP32";
+        switched = mapCreStereoTensors(g_cre);
+      } else {
+        if (interp) TfLiteInterpreterDelete(interp);
+        TfLiteQnnDelegateDelete(gpuDel);
+      }
+    }
+    if (!switched) {
+      auto* cpuOpts = TfLiteInterpreterOptionsCreate();
+      TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
+      g_cre->interp = TfLiteInterpreterCreate(g_cre->model, cpuOpts);
+      TfLiteInterpreterOptionsDelete(cpuOpts);
+      if (g_cre->interp && TfLiteInterpreterAllocateTensors(g_cre->interp) == kTfLiteOk) {
+        g_cre->backendName = "CPU-FP32";
+        g_cre->usingQnn = false;
+        switched = mapCreStereoTensors(g_cre);
+      }
+    }
+    if (!switched) return JNI_FALSE;
+    CLOG("CREStereo switched to %s — re-running frame", g_cre->backendName.c_str());
+    TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
+    TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+    TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
+    TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
+    if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
+    TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
+    posCnt = 0; negCnt = 0; nanCnt = 0;
+    for (int i = 0; i < N_FULL; ++i) {
+      const float d = g_cre->dispOut[i];
+      if (!std::isfinite(d)) nanCnt++;
+      else if (d > 0.35f) posCnt++;
+      else if (d < -0.35f) negCnt++;
+    }
+  }
+
+  // Handle inverted disparity sign gracefully while logging it loudly.
+  const float dispSign = (negCnt > posCnt * 4 && negCnt > N_FULL / 20) ? -1.0f : 1.0f;
+  if (dispSign < 0.0f && g_cre->inferCount <= 3) {
+    CLOGW("CREStereo negative disparity sign detected (neg=%d pos=%d) — inverting sign", negCnt, posCnt);
+  }
+
   const float fB = (float)(g_cre->fRectPx * g_cre->baselineM);
   std::vector<float> depthOut(N_FULL, 0.f);
   std::vector<float> validDepths;
@@ -619,7 +730,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   int validCount = 0;
 
   for (int i = 0; i < N_FULL; ++i) {
-    const float d = g_cre->dispOut[i];
+    const float d = g_cre->dispOut[i] * dispSign;
     if (std::isfinite(d) && d > 0.35f) {
       const float z = fB / d;
       if (z >= 0.08f && z <= 6.0f) {
