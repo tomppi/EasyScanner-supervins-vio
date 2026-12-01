@@ -20,7 +20,7 @@ class CaptureModesTest {
     val tmp = TemporaryFolder()
 
     @Test
-    fun wizardAllowsSplatWithoutLaserCalibrationAndLocksLaserModes() {
+    fun wizardAllowsAllCaptureModesWithoutFocusOrLaserCalibration() {
         val w = Wizard()
         val uncalibrated = Readiness(
             boardConfirmed = true,
@@ -29,28 +29,28 @@ class CaptureModesTest {
             planeReady = false,
         )
         assertEquals(Step.FOCUS, w.update(uncalibrated))
-        // Fusion and Laser Only require focus + laser plane.
-        assertFalse(w.open(Step.FUSION, uncalibrated))
-        assertFalse(w.open(Step.LASER_ONLY, uncalibrated))
-        // Splat is always open even before calibration, and update() keeps it active.
+        // Fusion, Laser Only, and Splat are all directly accessible without focus lock or laser plane.
+        assertTrue(w.open(Step.FUSION, uncalibrated))
+        assertEquals(Step.FUSION, w.step)
+        assertEquals(Step.FUSION, w.update(uncalibrated))
+
+        assertTrue(w.open(Step.LASER_ONLY, uncalibrated))
+        assertEquals(Step.LASER_ONLY, w.step)
+        assertEquals(Step.LASER_ONLY, w.update(uncalibrated))
+
         assertTrue(w.open(Step.SPLAT, uncalibrated))
         assertEquals(Step.SPLAT, w.step)
         assertEquals(Step.SPLAT, w.update(uncalibrated))
 
-        val ready = Readiness(
-            boardConfirmed = true,
-            focusLocked = true,
-            calibrated = true,
-            planeReady = true,
-        )
-        assertTrue(w.open(Step.LASER_ONLY, ready))
-        assertEquals(Step.LASER_ONLY, w.update(ready))
-
-        // Finishing and starting a new scan returns to the mode just used.
+        // Finishing and starting a new scan returns to the mode just used even without plane calibration.
         w.finished()
         assertEquals(Step.DONE, w.step)
-        w.newScan(ready, returnTo = Step.LASER_ONLY)
+        w.newScan(uncalibrated, returnTo = Step.LASER_ONLY)
         assertEquals(Step.LASER_ONLY, w.step)
+
+        w.finished()
+        w.newScan(uncalibrated, returnTo = Step.FUSION)
+        assertEquals(Step.FUSION, w.step)
 
         w.finished()
         w.newScan(uncalibrated, returnTo = Step.SPLAT)

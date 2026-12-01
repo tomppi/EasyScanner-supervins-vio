@@ -51,14 +51,10 @@ class Wizard {
 
     fun update(r: Readiness): Step {
         if (step == Step.DONE) return step
-        // Splat-only capture needs no focus lock or laser plane: stay on SPLAT whenever chosen.
-        if (step == Step.SPLAT) return step
+        // Capture modes (Fusion, Laser Only, Splat) are always accessible without forcing
+        // focus lock or single-camera laser plane calibration (stereo rig handles triangulation).
+        if (r.isCaptureStep(step)) return step
         if (userSelected) {
-            // If prerequisites broke while on LASER_ONLY or FUSION, fall back to the broken step.
-            if ((step == Step.FUSION || step == Step.LASER_ONLY) && r.firstOpen < Step.FUSION) {
-                userSelected = false
-                step = r.firstOpen
-            }
             return step
         }
         step = r.firstOpen
@@ -66,22 +62,18 @@ class Wizard {
     }
 
     /**
-     * The user tapped [s]: `SPLAT` is always accessible (pure photogrammetry needs no laser plane);
-     * `FUSION` and `LASER_ONLY` require the focus + laser prerequisites; earlier steps are open
-     * once their own prerequisites hold.
+     * The user tapped [s]: all capture modes (`FUSION`, `LASER_ONLY`, `SPLAT`) and optional
+     * setup steps (`FOCUS`, `LASER`) are directly accessible without calibration locks.
      */
     fun open(s: Step, r: Readiness): Boolean {
         if (s == Step.DONE) return false
-        if (s == Step.SPLAT) {
-            step = Step.SPLAT
+        if (r.isCaptureStep(s)) {
+            step = s
             userSelected = true
             return true
         }
         val first = r.firstOpen
-        val allowed = when (s) {
-            Step.FUSION, Step.LASER_ONLY -> first == Step.FUSION
-            else -> s <= first
-        }
+        val allowed = s <= first || s == Step.FOCUS || s == Step.LASER
         if (!allowed) return false
         step = s
         userSelected = s != first
@@ -100,11 +92,11 @@ class Wizard {
         userSelected = false
     }
 
-    /** Leave the result for a new scan, returning to [returnTo] when its prerequisites still hold. */
+    /** Leave the result for a new scan, returning directly to [returnTo]. */
     fun newScan(r: Readiness, returnTo: Step = Step.FUSION) {
         step = Step.FUSION
         userSelected = false
-        if (returnTo == Step.SPLAT || (returnTo == Step.LASER_ONLY && r.firstOpen == Step.FUSION)) {
+        if (r.isCaptureStep(returnTo)) {
             open(returnTo, r)
         } else {
             update(r)

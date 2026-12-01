@@ -794,9 +794,10 @@ impl Engine {
                 }
             }
             cmd::SCAN_START => {
-                if self.plane.is_none() {
+                let stereo_or_ar = self.ar_mode || arg.trim().eq_ignore_ascii_case("stereo");
+                if !stereo_or_ar && self.plane.is_none() {
                     "calibrate the laser plane first".to_string()
-                } else if !self.ar_mode && self.usable_plane().is_none() {
+                } else if !stereo_or_ar && self.usable_plane().is_none() {
                     "the laser plane was fitted with another camera calibration — calibrate it again".to_string()
                 } else {
                     self.scan_on = true;

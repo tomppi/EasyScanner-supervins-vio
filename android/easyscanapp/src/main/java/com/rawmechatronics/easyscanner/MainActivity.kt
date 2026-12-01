@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var photoSerial = 0
 
     private val wizard = Wizard()
-    private var readiness = Readiness(boardConfirmed = true, focusLocked = false, calibrated = true, planeReady = false)
+    private var readiness = Readiness(boardConfirmed = true, focusLocked = true, calibrated = true, planeReady = true)
     private val stepViews = ArrayList<TextView>()
     private var acts: List<Act?> = emptyList()
     /** The last copy to Download, for the Saved step, and the session it is of. */
@@ -1550,13 +1550,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 if (rangePausedByApp || (processor.recordingActive && !scanOn && nowMs - lastRangeCmdMs >= 300L)) {
                     rangePausedByApp = false
                     lastRangeCmdMs = nowMs
-                    if (!scanOn) processor.command(Cmd.SCAN_START)
+                    if (!scanOn) processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
                 }
             }
         } else if (rangePausedByApp && (!gateOn || inStartGrace)) {
             rangePausedByApp = false
             lastRangeCmdMs = nowMs
-            if (!scanOn) processor.command(Cmd.SCAN_START)
+            if (!scanOn) processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
         }
 
         val card = b.rangeCard
@@ -2064,13 +2064,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun readinessOf(r: FrameResult): Readiness {
         val st = settings
+        val stereoLaserReady = stereoRig != null && st?.stereoLaserEnabled == true
         return Readiness(
             // Board & camera calibration steps are removed from the guided strip; saved
             // live_intrinsics.json + vendor intrinsics handle camera geometry automatically.
+            // With stereo rig active, epipolar stereo laser removes focus-lock and laser-plane prerequisites.
             boardConfirmed = true,
-            focusLocked = info?.manualFocus != true || st?.manualFocus == true,
+            focusLocked = stereoLaserReady || info?.manualFocus != true || st?.manualFocus == true,
             calibrated = true,
-            planeReady = r.flag(H.PLANE_OK),
+            planeReady = stereoLaserReady || r.flag(H.PLANE_OK),
         )
     }
 
@@ -2594,7 +2596,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 fusionStillSession?.paused = false
                 attachFusionStillAutoCaptureHook()
             }
-            processor.command(Cmd.SCAN_START)
+            processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
             return
         }
         // Both Laser-Only and HD Fusion skip slow YUV->NV21->JPEG encoding (`imageEveryN = 0`)
@@ -2629,7 +2631,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
             setFusionPreviewVisible(true, reset = true)
-            processor.command(Cmd.SCAN_START)
+            processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
         }
     }
 
