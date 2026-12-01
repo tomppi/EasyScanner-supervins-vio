@@ -79,8 +79,61 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var splatAutoCaptureHook: ((RigidPose?) -> Unit)? = null
     /** Supplies hardware rolling-shutter readout duration (ns) from Camera2 CaptureResult. */
     @Volatile var rollingShutterSkewNsProvider: (() -> Long)? = null
+    /** Active Wide + Ultrawide logical multi-camera rig (null in single-camera mode). */
+    @Volatile var stereoRig: StereoCameraRig? = null
+    /** Exp 2: Run SuperVINS VIO and TagTracker on 120° Ultrawide and transform poses into Wide frame. */
+    @Volatile var stereoVioOnUltrawide: Boolean = false
+    /** Exp 3: Run dual-camera epipolar stereo laser triangulation against paired Ultrawide frames. */
+    @Volatile var stereoLaserEnabled: Boolean = false
+    /** Exp 3: When true, replace plane LASER_CAM with stereo-triangulated points even if a plane is calibrated. */
+    @Volatile var stereoLaserDirect: Boolean = false
+    /** Latest epipolar stereo laser result (point count + plane delta cross-check) for the HUD. */
+    @Volatile var lastStereoLaser: StereoLaserTriangulator.Result? = null
+    @Volatile var uwDeliveredFrames: Long = 0L
+    @Volatile private var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
     private val frameOmegaCam = DoubleArray(3)
     private val frameVelCam = DoubleArray(3)
+    private val uwOmegaTmp = DoubleArray(3)
+    private val uwVelTmp = DoubleArray(3)
+
+    /** Secondary Camera2 ImageReader listener for the physical Ultrawide YUV stream (runs on [handler]). */
+    val uwImageListener = ImageReader.OnImageAvailableListener { reader ->
+        val img = try {
+            reader.acquireLatestImage()
+        } catch (_: IllegalStateException) {
+            null
+        } ?: return@OnImageAvailableListener
+        try {
+            uwDeliveredFrames++
+            val p = img.planes
+            val yDup = p[0].buffer.duplicate().also { it.rewind() }
+            val yBytes = ByteArray(yDup.remaining()).also { yDup.get(it) }
+            val uDup = p[1].buffer.duplicate().also { it.rewind() }
+            val uBytes = ByteArray(uDup.remaining()).also { uDup.get(it) }
+            val vDup = p[2].buffer.duplicate().also { it.rewind() }
+            val vBytes = ByteArray(vDup.remaining()).also { vDup.get(it) }
+            val snap = StereoLaserTriangulator.UwYuvFrame(
+                width = img.width,
+                height = img.height,
+                timestampNs = img.timestamp,
+                y = yBytes,
+                yStride = p[0].rowStride,
+                u = uBytes,
+                v = vBytes,
+                uvStride = p[1].rowStride,
+                uvPixelStride = p[1].pixelStride,
+            )
+            latestUwFrame = snap
+            val vr = vio
+            if (stereoVioOnUltrawide && vr != null && vr.tracking && vr.stereoVioCamera != null) {
+                vr.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "UW frame receive failed", t)
+        } finally {
+            img.close()
+        }
+    }
 
     fun applyRangeSettings(st: AppSettings, targetFocusMm: Double, laserEnabled: Boolean = true) {
         val tolMm = st.captureToleranceCm * 10.0
@@ -165,15 +218,32 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val t0 = System.nanoTime()
             var arPose: DoubleArray? = null
             var frameVioPose: DoubleArray? = null
+            var frameVioPoseUw: DoubleArray? = null
             var haveVioTwist = false
+            val rig = stereoRig
             val vr = vio
+            val vioIsUw = vr != null && vr.stereoVioCamera != null && rig != null
             val tVio0 = System.nanoTime()
             if (vr != null && vr.tracking) {
                 try {
                     frameOmegaCam.fill(0.0)
                     frameVelCam.fill(0.0)
-                    frameVioPose = vr.getPoseAndTwistAtFrame(img.timestamp, frameOmegaCam, frameVelCam)
-                    haveVioTwist = frameVioPose != null
+                    if (vioIsUw && rig != null) {
+                        uwOmegaTmp.fill(0.0)
+                        uwVelTmp.fill(0.0)
+                        val poseUw = vr.getPoseAndTwistAtFrame(img.timestamp, uwOmegaTmp, uwVelTmp)
+                        if (poseUw != null) {
+                            frameVioPoseUw = poseUw
+                            frameVioPose = StereoCameraRig.transformPoseUwToWide(poseUw, rig.tWideFromUw)
+                            StereoCameraRig.transformTwistUwToWide(
+                                uwOmegaTmp, uwVelTmp, rig.tWideFromUw, frameOmegaCam, frameVelCam,
+                            )
+                            haveVioTwist = true
+                        }
+                    } else {
+                        frameVioPose = vr.getPoseAndTwistAtFrame(img.timestamp, frameOmegaCam, frameVelCam)
+                        haveVioTwist = frameVioPose != null
+                    }
                     if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
                         lastVioOmegaCam = floatArrayOf(
                             frameOmegaCam[0].toFloat(),
@@ -189,22 +259,45 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             // Run TagTracker BEFORE the Rust engine so live AR poses, pose16, cloud.ply,
             // liveMeshListener, TrackerRecorder, and SplatCaptureSession all receive the
             // exact same synchronous tag-anchored pose.
+            val uwSnap = latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 45_000_000L }
             var tagSnap: TagTracker.Snapshot? = null
+            var tagPoseWide16: DoubleArray? = null
+            var tagUsedUw = false
             val tt = tagTracker
             if (tt != null && tt.enabled) {
-                refreshTagIntrinsics(img.width, img.height)
-                if (tagK[0] > 0.0 && tagK[1] > 0.0) {
+                val uwGuess = rig?.uwInfo?.guess
+                if (stereoVioOnUltrawide && rig != null && uwSnap != null && uwGuess != null && uwGuess.width > 1.0) {
+                    val sx = uwSnap.width.toDouble() / uwGuess.width
+                    val sy = uwSnap.height.toDouble() / uwGuess.height
+                    val uFx = uwGuess.fx * sx
+                    val uFy = uwGuess.fy * sy
+                    val uCx = (uwGuess.cx + 0.5) * sx - 0.5
+                    val uCy = (uwGuess.cy + 0.5) * sy - 0.5
+                    val vioForTagUw = frameVioPoseUw
+                        ?: frameVioPose?.let { StereoCameraRig.transformPoseWideToUw(it, rig.tUwFromWide) }
                     tagSnap = tt.processFrame(
-                        p[0].buffer, p[0].rowStride, img.width, img.height,
-                        tagK[0], tagK[1], tagK[2], tagK[3], arDist,
-                        vioPose16 = frameVioPose,
+                        ByteBuffer.wrap(uwSnap.y), uwSnap.yStride, uwSnap.width, uwSnap.height,
+                        uFx, uFy, uCx, uCy, uwGuess.dist,
+                        vioPose16 = vioForTagUw,
                     )
+                    tagPoseWide16 = tagSnap?.pose16?.let { StereoCameraRig.transformPoseUwToWide(it, rig.tWideFromUw) }
+                    tagUsedUw = true
+                } else {
+                    refreshTagIntrinsics(img.width, img.height)
+                    if (tagK[0] > 0.0 && tagK[1] > 0.0) {
+                        tagSnap = tt.processFrame(
+                            p[0].buffer, p[0].rowStride, img.width, img.height,
+                            tagK[0], tagK[1], tagK[2], tagK[3], arDist,
+                            vioPose16 = frameVioPose,
+                        )
+                        tagPoseWide16 = tagSnap?.pose16
+                    }
                 }
             }
             val activePose16: DoubleArray? = when (tt?.mode) {
-                TagTracker.Mode.VIO_PLUS_TAGS -> tagSnap?.pose16 ?: frameVioPose
-                TagTracker.Mode.TAGS_ONLY -> tagSnap?.pose16
-                else -> if (preferTagPose) tagSnap?.pose16 else frameVioPose
+                TagTracker.Mode.VIO_PLUS_TAGS -> tagPoseWide16 ?: frameVioPose
+                TagTracker.Mode.TAGS_ONLY -> tagPoseWide16
+                else -> if (preferTagPose) tagPoseWide16 else frameVioPose
             }
             if (vr !== lastVio) {
                 lastVio = vr
@@ -280,8 +373,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     laserColor,
                 )
             }
-            if (tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
+            if (!tagUsedUw && tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {
                 TagTracker.maskLaserInPlace(out, tagSnap.tags)
+            }
+            // Exp 3: Dual-camera epipolar stereo laser triangulation (Wide + Ultrawide).
+            if (stereoLaserEnabled && rig != null && uwSnap != null) {
+                runStereoLaserTriangulation(out, img.width, img.height, img.timestamp, uwSnap, rig, haveVioTwist)
+            } else {
+                lastStereoLaser = null
             }
             // Rolling-shutter compensation: un-skew every triangulated LASER_CAM point from its
             // sensor row time back to the frame midpoint pose using 480 Hz bias-corrected IMU twist.
@@ -310,12 +409,22 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         camCount = count
                     }
                 }
-                // Update exact current-frame pixel laser mask (both Kotlin per-pixel and C++ pixel PCA band)
-                // BEFORE dispatching the async visual VIO frame so zero 1-frame mask lag remains.
-                v.setLaserPixels(px ?: FloatArray(0), img.width, img.height)
-                if (v.tracking) {
-                    v.dispatchVisualFrame(p[0].buffer, p[0].rowStride, img.width, img.height, img.timestamp)
+                if (vioIsUw && rig != null) {
+                    // UW visual frames are dispatched directly from uwImageListener at UW's exact timestamp.
                     visualDispatched = true
+                    val lc = camPts
+                    val uwMaskPx = if (lc != null && camCount >= 3 && uwSnap != null) {
+                        projectLaserCamToUwPixels(lc, camCount, rig, uwSnap.width, uwSnap.height)
+                    } else FloatArray(0)
+                    v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
+                } else {
+                    // Update exact current-frame pixel laser mask (both Kotlin per-pixel and C++ pixel PCA band)
+                    // BEFORE dispatching the async visual VIO frame so zero 1-frame mask lag remains.
+                    v.setLaserPixels(px ?: FloatArray(0), img.width, img.height)
+                    if (v.tracking) {
+                        v.dispatchVisualFrame(p[0].buffer, p[0].rowStride, img.width, img.height, img.timestamp)
+                        visualDispatched = true
+                    }
                 }
                 val lc = camPts
                 if (lc != null && camCount >= 3) v.feedLaserPointsCamMm(out.timestampNs, lc, camCount)
@@ -393,11 +502,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 val dRate = (deliveredFrames - lastLogDelivered) / sec
                 val pRate = (framesProcessed.toLong() - lastLogProcessed) / sec
                 val v = vio
-                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d det=%d res=%dx%d delivered=%.1f processed=%.1f".format(
+                val uwPart = if (stereoRig != null) " uw=%d".format(uwDeliveredFrames) else ""
+                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s".format(
                     out.procMs, lastEngMs, lastBoardMs, lastLaserMs, lastVioMs,
                     v?.tYConvMs ?: 0.0, v?.tFeatMs ?: 0.0, v?.tMaskMs ?: 0.0, v?.tFeedMs ?: 0.0,
                     lastSnapMs, lastRestMs, lastArLane, v?.lastDetN ?: 0,
-                    img.width, img.height, dRate, pRate))
+                    img.width, img.height, dRate, pRate, uwPart))
                 lastLogNs = now
                 lastLogDelivered = deliveredFrames
                 lastLogProcessed = framesProcessed.toLong()
@@ -406,9 +516,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             Log.e(TAG, "frame failed", e)
             report(e.message ?: "frame failed")
         } finally {
-            // If we exited early (e.g. buffer resize or AR skip), still keep async VIO fed.
+            // If we exited early (e.g. buffer resize or AR skip), still keep async VIO fed (Wide VIO only).
             val vrFin = vio
-            if (!visualDispatched && vrFin != null && vrFin.tracking) {
+            if (!visualDispatched && vrFin != null && vrFin.tracking && vrFin.stereoVioCamera == null) {
                 runCatching {
                     val p0 = img.planes[0]
                     vrFin.dispatchVisualFrame(p0.buffer, p0.rowStride, img.width, img.height, img.timestamp)
@@ -416,6 +526,115 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             img.close()
         }
+    }
+
+    /** Runs Exp 3 epipolar stereo laser triangulation and optionally injects LASER_CAM. */
+    private fun runStereoLaserTriangulation(
+        out: FrameResult,
+        wideW: Int,
+        wideH: Int,
+        wideTsNs: Long,
+        uw: StereoLaserTriangulator.UwYuvFrame,
+        rig: StereoCameraRig,
+        haveVioTwist: Boolean,
+    ) {
+        val uwGuess = rig.uwInfo.guess ?: return
+        if (uwGuess.width <= 1.0 || uwGuess.height <= 1.0) return
+        var rawOffset = -1
+        var rawCount = 0
+        var planePts: FloatArray? = null
+        var planeCount = 0
+        out.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
+                rawOffset = offset
+                rawCount = count
+            } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+                planePts = FloatArray(count * 3)
+                System.arraycopy(out.data, offset, planePts!!, 0, count * 3)
+                planeCount = count
+            }
+        }
+        if (rawOffset < 0 || rawCount < 4) {
+            lastStereoLaser = null
+            return
+        }
+        refreshArDist()
+        val wFx = out[FrameResult.H.FX].toDouble()
+        val wFy = out[FrameResult.H.FY].toDouble()
+        val wCx = out[FrameResult.H.CX].toDouble()
+        val wCy = out[FrameResult.H.CY].toDouble()
+        if (!wFx.isFinite() || wFx <= 10.0 || !wFy.isFinite() || wFy <= 10.0) return
+
+        val wideCam = StereoLaserTriangulator.CameraModel(
+            wideW, wideH, wFx, wFy, wCx, wCy, arDist,
+        )
+        val sx = uw.width.toDouble() / uwGuess.width
+        val sy = uw.height.toDouble() / uwGuess.height
+        val uwCam = StereoLaserTriangulator.CameraModel(
+            uw.width, uw.height,
+            uwGuess.fx * sx, uwGuess.fy * sy,
+            (uwGuess.cx + 0.5) * sx - 0.5, (uwGuess.cy + 0.5) * sy - 0.5,
+            uwGuess.dist,
+        )
+        val dtSec = (uw.timestampNs - wideTsNs) * 1e-9
+        val res = StereoLaserTriangulator.triangulate(
+            widePx = out.data,
+            wideOffset = rawOffset,
+            wideCount = rawCount,
+            wideCam = wideCam,
+            uw = uw,
+            uwCam = uwCam,
+            tUwFromWide = rig.tUwFromWide,
+            laserColor = laserColor,
+            dtSec = dtSec,
+            omegaWide = if (haveVioTwist) frameOmegaCam else null,
+            velWide = if (haveVioTwist) frameVelCam else null,
+            planeLaserCamMm = planePts,
+            planeLaserCount = planeCount,
+        )
+        lastStereoLaser = res
+        val shouldInject = res.pointCount >= 4 && (stereoLaserDirect || !out.flag(FrameResult.H.PLANE_OK) || planeCount == 0)
+        if (shouldInject) {
+            StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
+        }
+    }
+
+    /** Projects Wide camera-frame 3D laser points (mm) into Ultrawide pixel coordinates to mask UW VIO features. */
+    private fun projectLaserCamToUwPixels(
+        camMm: FloatArray,
+        count: Int,
+        rig: StereoCameraRig,
+        uwW: Int,
+        uwH: Int,
+    ): FloatArray {
+        val g = rig.uwInfo.guess ?: return FloatArray(0)
+        if (g.width <= 1.0 || g.height <= 1.0) return FloatArray(0)
+        val sx = uwW.toDouble() / g.width
+        val sy = uwH.toDouble() / g.height
+        val fx = g.fx * sx
+        val fy = g.fy * sy
+        val cx = (g.cx + 0.5) * sx - 0.5
+        val cy = (g.cy + 0.5) * sy - 0.5
+        val t = rig.tUwFromWide
+        val tx = t[3] * 1000.0; val ty = t[7] * 1000.0; val tz = t[11] * 1000.0
+        val out = FloatArray(count * 2)
+        var w = 0
+        for (i in 0 until count) {
+            val x = camMm[i * 3].toDouble()
+            val y = camMm[i * 3 + 1].toDouble()
+            val z = camMm[i * 3 + 2].toDouble()
+            val uz = t[8] * x + t[9] * y + t[10] * z + tz
+            if (!uz.isFinite() || uz <= 20.0) continue
+            val ux = t[0] * x + t[1] * y + t[2] * z + tx
+            val uy = t[4] * x + t[5] * y + t[6] * z + ty
+            val u = fx * (ux / uz) + cx
+            val v = fy * (uy / uz) + cy
+            if (u >= 0.0 && u < uwW && v >= 0.0 && v < uwH) {
+                out[w++] = u.toFloat()
+                out[w++] = v.toFloat()
+            }
+        }
+        return if (w == out.size) out else out.copyOf(w)
     }
 
     private fun extractWorldLaserMeters(r: FrameResult, pose: RigidPose): FloatArray? {

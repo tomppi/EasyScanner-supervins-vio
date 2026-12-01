@@ -292,34 +292,9 @@ object EasyScanImport {
         }
         if (allEntries.isEmpty()) error("No high-res photos in Fusion session")
 
-        val chosen = if (allEntries.size > MAX_SPLAT_KEYFRAMES) {
-            val out = ArrayList<JSONObject>(MAX_SPLAT_KEYFRAMES)
-            for (k in 0 until MAX_SPLAT_KEYFRAMES) {
-                val idx = ((k.toDouble() * (allEntries.size - 1)) / (MAX_SPLAT_KEYFRAMES - 1)).toInt()
-                out.add(allEntries[idx])
-            }
-            out
-        } else allEntries
-
-        val firstFile = chosen.firstNotNullOfOrNull { row ->
-            val rel = row.optString("file", "")
-            if (rel.isNotEmpty()) File(sessionDir, rel).takeIf { it.isFile && it.length() > 0L } else null
-        } ?: error("No readable JPEG files in Fusion session")
-        val jpegSize = probeJpeg(firstFile) ?: (doc.optInt("width", 1280) to doc.optInt("height", 960))
-
-        val (base, cameraId) = resolveSplatIntrinsics(ctx, doc, jpegSize)
-        val intr = if (base.width > 0 && base.height > 0 &&
-            (jpegSize.first != base.width || jpegSize.second != base.height)
-        ) {
-            val sx = jpegSize.first.toDouble() / base.width
-            val sy = jpegSize.second.toDouble() / base.height
-            Intrinsics(
-                jpegSize.first, jpegSize.second,
-                base.fx * sx, base.fy * sy,
-                (base.cx + 0.5) * sx - 0.5, (base.cy + 0.5) * sy - 0.5,
-                base.k1, base.k2, base.p1, base.p2, base.k3, base.calibrated,
-            )
-        } else base
+        val chosen = selectSplatEntries(allEntries, MAX_SPLAT_KEYFRAMES)
+        val scanCameras = resolveMultiCameras(ctx, doc, sessionDir, chosen, "EasyScanner HD Fusion")
+        val primaryIntr = scanCameras.first().intr
 
         val sessionFile = sessionDir.resolve("session.json")
         val session = if (sessionFile.isFile) runCatching { JSONObject(sessionFile.readText()) }.getOrNull() else null
@@ -329,6 +304,7 @@ object EasyScanImport {
         val hybridRows = ArrayList<JSONObject>(chosen.size)
         var skipped = 0
         val ldir = File(scan.dir, "hybrid/laser").apply { mkdirs() }
+        val validCamIndices = scanCameras.map { it.index }.toSet()
 
         for (row in chosen) {
             val rel = row.optString("file", "")
@@ -338,30 +314,34 @@ object EasyScanImport {
             val name = src.name
             val dst = File(scan.imagesDir, name)
             if (!dst.exists()) linkOrCopy(src, dst)
+            val camIdx = row.optInt("camera", 0).let { if (it in validCamIndices) it else 0 }
+            val rigIdx = row.optInt("rig", -1)
             val ts = row.optLong("sensor_timestamp_ns", 0L)
             val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
             val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val stillVio = parsePose16(row.optString("vio_pose16", ""))
-            val near = hybrid.nearest(ts, toleranceNs = 250_000_000L)
+            val near = if (camIdx == 0) hybrid.nearest(ts, toleranceNs = 250_000_000L) else null
             val matchedVio = near?.frame?.vioPose ?: stillVio
-            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
-            var laserRel: String? = null
-            val nf = near?.frame
-            if (nf != null && nf.laser != null && nf.laserPoints > 0) {
-                val ldst = File(ldir, "f%05d.f32".format(nf.index))
-                if (!ldst.exists()) linkOrCopy(nf.laser, ldst)
-                laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
+            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
+            if (camIdx == 0) {
+                var laserRel: String? = null
+                val nf = near?.frame
+                if (nf != null && nf.laser != null && nf.laserPoints > 0) {
+                    val ldst = File(ldir, "f%05d.f32".format(nf.index))
+                    if (!ldst.exists()) linkOrCopy(nf.laser, ldst)
+                    laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
+                }
+                hybridRows += JSONObject()
+                    .put("file", name)
+                    .put("sensor_timestamp_ns", nf?.timestampNs ?: ts)
+                    .put("frame", nf?.index ?: -1)
+                    .put("time_gap_ns", near?.gapNs ?: 0L)
+                    .put("laser", laserRel ?: JSONObject.NULL)
+                    .put("laser_points", nf?.laserPoints ?: 0)
+                    .put("board_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
+                    .put("vio_pose16", matchedVio?.joinToString(" ") ?: JSONObject.NULL)
+                    .put("image_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
             }
-            hybridRows += JSONObject()
-                .put("file", name)
-                .put("sensor_timestamp_ns", nf?.timestampNs ?: ts)
-                .put("frame", nf?.index ?: -1)
-                .put("time_gap_ns", near?.gapNs ?: 0L)
-                .put("laser", laserRel ?: JSONObject.NULL)
-                .put("laser_points", nf?.laserPoints ?: 0)
-                .put("board_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
-                .put("vio_pose16", matchedVio?.joinToString(" ") ?: JSONObject.NULL)
-                .put("image_pose16", nf?.boardPose?.joinToString(" ") ?: JSONObject.NULL)
         }
         if (images.isEmpty()) error("No readable high-res photos in Fusion session")
 
@@ -385,8 +365,7 @@ object EasyScanImport {
         }
 
         val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir, doc)
-        val cam = ScanCamera(0, "EasyScanner HD Fusion", cameraId, null, 0, intr, null)
-        scan.write(listOf(cam), images)
+        scan.write(scanCameras, images)
         val meta = JSONObject(scan.meta.readText())
         meta.put("source", "easyscan_fused_hd")
         meta.put("mode", ScanKind.FUSED.wire)
@@ -403,8 +382,8 @@ object EasyScanImport {
             laserFrames = laserFramesWithPoints,
             splatOnly = false,
             kind = ScanKind.FUSED,
-            imageWidth = intr.width,
-            imageHeight = intr.height,
+            imageWidth = primaryIntr.width,
+            imageHeight = primaryIntr.height,
             markerSizeMm = markerMm,
             trackingMode = trackMode,
         )
@@ -420,34 +399,10 @@ object EasyScanImport {
         }
         if (allEntries.isEmpty()) error("No high-res photos in Splat session")
 
-        val chosen = if (allEntries.size > MAX_SPLAT_KEYFRAMES) {
-            val out = ArrayList<JSONObject>(MAX_SPLAT_KEYFRAMES)
-            for (k in 0 until MAX_SPLAT_KEYFRAMES) {
-                val idx = ((k.toDouble() * (allEntries.size - 1)) / (MAX_SPLAT_KEYFRAMES - 1)).toInt()
-                out.add(allEntries[idx])
-            }
-            out
-        } else allEntries
-
-        val firstFile = chosen.firstNotNullOfOrNull { row ->
-            val rel = row.optString("file", "")
-            if (rel.isNotEmpty()) File(sessionDir, rel).takeIf { it.isFile && it.length() > 0L } else null
-        } ?: error("No readable JPEG files in Splat session")
-        val jpegSize = probeJpeg(firstFile) ?: (doc.optInt("width", 1280) to doc.optInt("height", 960))
-
-        val (base, cameraId) = resolveSplatIntrinsics(ctx, doc, jpegSize)
-        val intr = if (base.width > 0 && base.height > 0 &&
-            (jpegSize.first != base.width || jpegSize.second != base.height)
-        ) {
-            val sx = jpegSize.first.toDouble() / base.width
-            val sy = jpegSize.second.toDouble() / base.height
-            Intrinsics(
-                jpegSize.first, jpegSize.second,
-                base.fx * sx, base.fy * sy,
-                (base.cx + 0.5) * sx - 0.5, (base.cy + 0.5) * sy - 0.5,
-                base.k1, base.k2, base.p1, base.p2, base.k3, base.calibrated,
-            )
-        } else base
+        val chosen = selectSplatEntries(allEntries, MAX_SPLAT_KEYFRAMES)
+        val scanCameras = resolveMultiCameras(ctx, doc, sessionDir, chosen, "EasyScanner Splat")
+        val primaryIntr = scanCameras.first().intr
+        val validCamIndices = scanCameras.map { it.index }.toSet()
 
         val scan = ScanStore.create(ctx)
         val images = ArrayList<ScanImage>(chosen.size)
@@ -460,17 +415,18 @@ object EasyScanImport {
             val name = src.name
             val dst = File(scan.imagesDir, name)
             if (!dst.exists()) linkOrCopy(src, dst)
+            val camIdx = row.optInt("camera", 0).let { if (it in validCamIndices) it else 0 }
+            val rigIdx = row.optInt("rig", -1)
             val ts = row.optLong("sensor_timestamp_ns", 0L)
             val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
             val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val vioPose = parsePose16(row.optString("vio_pose16", ""))
-            images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
+            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
 
         val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir, doc)
-        val cam = ScanCamera(0, "EasyScanner Splat", cameraId, null, 0, intr, null)
-        scan.write(listOf(cam), images)
+        scan.write(scanCameras, images)
         val meta = JSONObject(scan.meta.readText())
         meta.put("source", "easyscan_splat")
         meta.put("mode", "splat_only")
@@ -484,11 +440,133 @@ object EasyScanImport {
             skipped = skipped,
             laserFrames = 0,
             splatOnly = true,
-            imageWidth = intr.width,
-            imageHeight = intr.height,
+            imageWidth = primaryIntr.width,
+            imageHeight = primaryIntr.height,
             markerSizeMm = markerMm,
             trackingMode = trackMode,
         )
+    }
+
+    /**
+     * Uniformly decimates [allEntries] while keeping simultaneous multi-camera rig pairs intact.
+     * In stereo rig mode, caps at [maxGroups] rig pairs (e.g. up to 60 pairs = 120 images) so
+     * Parallax's rig matching and metric baseline scale estimator receive complete paired views.
+     */
+    internal fun selectSplatEntries(allEntries: List<JSONObject>, maxGroups: Int): List<JSONObject> {
+        val hasRig = allEntries.any { it.optInt("rig", -1) >= 0 }
+        if (hasRig) {
+            val rigCap = minOf(maxGroups, 60)
+            val orderedGroups = LinkedHashMap<Int, MutableList<JSONObject>>()
+            val singles = ArrayList<JSONObject>()
+            for (row in allEntries) {
+                val rg = row.optInt("rig", -1)
+                if (rg >= 0) {
+                    orderedGroups.getOrPut(rg) { ArrayList(2) }.add(row)
+                } else {
+                    singles.add(row)
+                }
+            }
+            val groupKeys = orderedGroups.keys.toList()
+            val pickedKeys = if (groupKeys.size > rigCap) {
+                (0 until rigCap).map { k ->
+                    val idx = ((k.toDouble() * (groupKeys.size - 1)) / (rigCap - 1)).toInt()
+                    groupKeys[idx]
+                }
+            } else groupKeys
+            val out = ArrayList<JSONObject>(pickedKeys.size * 2)
+            for (rg in pickedKeys) {
+                orderedGroups[rg]?.let { out.addAll(it) }
+            }
+            if (out.isNotEmpty()) return out
+            return singles.take(maxGroups)
+        }
+        if (allEntries.size <= maxGroups) return allEntries
+        val out = ArrayList<JSONObject>(maxGroups)
+        for (k in 0 until maxGroups) {
+            val idx = ((k.toDouble() * (allEntries.size - 1)) / (maxGroups - 1)).toInt()
+            out.add(allEntries[idx])
+        }
+        return out
+    }
+
+    private fun resolveMultiCameras(
+        ctx: Context,
+        doc: JSONObject,
+        sessionDir: File,
+        chosen: List<JSONObject>,
+        defaultLabel: String,
+    ): List<ScanCamera> {
+        val camsArr = doc.optJSONArray("cameras")
+        if (camsArr != null && camsArr.length() > 0) {
+            val out = ArrayList<ScanCamera>(camsArr.length())
+            for (k in 0 until camsArr.length()) {
+                val co = camsArr.optJSONObject(k) ?: continue
+                val idx = co.optInt("index", k)
+                val firstForCam = chosen.firstNotNullOfOrNull { row ->
+                    if (row.optInt("camera", 0) != idx) return@firstNotNullOfOrNull null
+                    val rel = row.optString("file", "")
+                    if (rel.isNotEmpty()) File(sessionDir, rel).takeIf { it.isFile && it.length() > 0L } else null
+                }
+                val probed = firstForCam?.let { probeJpeg(it) }
+                val baseW = co.optInt("width", probed?.first ?: 1280)
+                val baseH = co.optInt("height", probed?.second ?: 960)
+                val fx = co.optDouble("fx", 0.0)
+                val fy = co.optDouble("fy", 0.0)
+                val cx = co.optDouble("cx", baseW * 0.5)
+                val cy = co.optDouble("cy", baseH * 0.5)
+                val dist = co.optJSONArray("dist")
+                fun d(i: Int) = dist?.optDouble(i, 0.0) ?: 0.0
+                val rawIntr = if (baseW > 0 && baseH > 0 && fx > 0.0 && fy > 0.0) {
+                    Intrinsics(
+                        baseW, baseH, fx, fy, cx, cy,
+                        d(0), d(1), d(2), d(3), if (dist != null && dist.length() > 4) d(4) else 0.0,
+                        co.optBoolean("calibrated", true),
+                    )
+                } else {
+                    val w = probed?.first ?: 1280
+                    val h = probed?.second ?: 960
+                    val f = maxOf(w, h) * 0.72
+                    Intrinsics(w, h, f, f, w * 0.5, h * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, false)
+                }
+                val scaledIntr = if (probed != null && rawIntr.width > 0 && rawIntr.height > 0 &&
+                    (probed.first != rawIntr.width || probed.second != rawIntr.height)
+                ) {
+                    val sx = probed.first.toDouble() / rawIntr.width
+                    val sy = probed.second.toDouble() / rawIntr.height
+                    Intrinsics(
+                        probed.first, probed.second,
+                        rawIntr.fx * sx, rawIntr.fy * sy,
+                        (rawIntr.cx + 0.5) * sx - 0.5, (rawIntr.cy + 0.5) * sy - 0.5,
+                        rawIntr.k1, rawIntr.k2, rawIntr.p1, rawIntr.p2, rawIntr.k3, rawIntr.calibrated,
+                    )
+                } else rawIntr
+                val lensPos = parseFloat3(co.optJSONArray("lens_position"))
+                val label = co.optString("label", "").ifBlank { "$defaultLabel #$idx" }
+                val camId = co.optString("camera_id", doc.optString("camera_id", "0")).ifBlank { "0" }
+                val physId = co.optString("physical_id", "").takeIf { it.isNotBlank() && !co.isNull("physical_id") }
+                out += ScanCamera(idx, label, camId, physId, 0, scaledIntr, lensPos)
+            }
+            if (out.isNotEmpty()) return out
+        }
+        val firstFile = chosen.firstNotNullOfOrNull { row ->
+            val rel = row.optString("file", "")
+            if (rel.isNotEmpty()) File(sessionDir, rel).takeIf { it.isFile && it.length() > 0L } else null
+        } ?: error("No readable JPEG files in session")
+        val jpegSize = probeJpeg(firstFile) ?: (doc.optInt("width", 1280) to doc.optInt("height", 960))
+        val (base, cameraId) = resolveSplatIntrinsics(ctx, doc, jpegSize)
+        val intr = if (base.width > 0 && base.height > 0 &&
+            (jpegSize.first != base.width || jpegSize.second != base.height)
+        ) {
+            val sx = jpegSize.first.toDouble() / base.width
+            val sy = jpegSize.second.toDouble() / base.height
+            Intrinsics(
+                jpegSize.first, jpegSize.second,
+                base.fx * sx, base.fy * sy,
+                (base.cx + 0.5) * sx - 0.5, (base.cy + 0.5) * sy - 0.5,
+                base.k1, base.k2, base.p1, base.p2, base.k3, base.calibrated,
+            )
+        } else base
+        return listOf(ScanCamera(0, defaultLabel, cameraId, null, 0, intr, null))
     }
 
     private fun resolveSplatIntrinsics(

@@ -1,0 +1,377 @@
+package com.rawmechatronics.easyscanner
+
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.os.Build
+import android.util.Log
+import android.util.Size
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.sqrt
+
+/**
+ * Hardware description and calibrated SE(3) rig geometry for a simultaneous
+ * Wide + Ultrawide logical multi-camera (e.g. Galaxy Z Fold5 logical camera "0"
+ * pairing physical Wide "56" + physical Ultrawide "2", 14.92 mm baseline).
+ *
+ * Conventions:
+ *  - All 3D vectors and 4x4 row-major transforms are in **metres** and **OpenCV camera axes**
+ *    (`+X` right along image `+u`, `+Y` down along image `+v`, `+Z` forward into the scene).
+ *  - [tWideFromUw] maps a 3D point from Ultrawide camera coordinates to Wide camera coordinates:
+ *      `X_wide = R_wide_uw * X_uw + t_wide_uw`
+ *    (so `t_wide_uw` is the optical centre of Ultrawide expressed in Wide's frame).
+ *  - [tUwFromWide] is its exact SE(3) inverse (`X_uw = R_uw_wide * X_wide + t_uw_wide`).
+ */
+data class StereoCameraRig(
+    val logicalCameraId: String,
+    val widePhysicalId: String,
+    val uwPhysicalId: String,
+    val wideInfo: CameraInfo,
+    val uwInfo: CameraInfo,
+    /** Largest UW analysis size matching UW's aspect ratio (<= 960 long side to stay fast). */
+    val uwAnalysisSize: Size,
+    /** Largest UW still sizes matching UW's aspect ratio (for dual HD Parallax stills). */
+    val uwStillSizes: List<Size>,
+    /** 4x4 row-major SE(3): X_wide = T_wide_from_uw * X_uw (metres, OpenCV axes). */
+    val tWideFromUw: DoubleArray,
+    /** 4x4 row-major SE(3): X_uw = T_uw_from_wide * X_wide (metres, OpenCV axes). */
+    val tUwFromWide: DoubleArray,
+    /** Euclidean optical-centre baseline between Wide and Ultrawide (metres). */
+    val baselineMeters: Double,
+    /** Relative factory rotation angle between Wide and Ultrawide optical axes (degrees). */
+    val relativeAngleDeg: Double,
+    /** Wide optical-centre position in Android reference frame (metres, for Parallax ScanCamera). */
+    val wideLensPosRef: FloatArray,
+    /** Ultrawide optical-centre position in Android reference frame (metres, for Parallax ScanCamera). */
+    val uwLensPosRef: FloatArray,
+    /** Hardware logical multi-camera sync type (0 = APPROXIMATE, 1 = CALIBRATED). */
+    val sensorSyncType: Int,
+) {
+    val baselineMm: Double get() = baselineMeters * 1000.0
+
+    val summary: String
+        get() = "Logical $logicalCameraId (Wide $widePhysicalId + UW $uwPhysicalId · %.2f mm · %.2f°)".format(
+            java.util.Locale.US, baselineMm, relativeAngleDeg,
+        )
+
+    companion object {
+        private const val TAG = "EasyScanner"
+        private const val MIN_BASELINE_M = 0.003 // 3 mm minimum physical separation
+
+        /**
+         * Probes Android Camera2 for the best back-facing `LOGICAL_MULTI_CAMERA` pairing a
+         * Wide (`f ~ 3.5–7 mm`) and Ultrawide (`f ~ 1.0–2.8 mm`) physical sensor with a
+         * valid factory baseline (`LENS_POSE_TRANSLATION`). Returns null if unsupported.
+         */
+        fun discover(
+            mgr: CameraManager,
+            targetFps: Int,
+            maxLongSide: Int,
+            preferredLogicalId: String? = null,
+        ): StereoCameraRig? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+            val candidates = ArrayList<Pair<Int, StereoCameraRig>>()
+            val ids = try {
+                mgr.cameraIdList.toList()
+            } catch (e: Throwable) {
+                Log.w(TAG, "StereoCameraRig.discover: cameraIdList failed", e)
+                return null
+            }
+            for (logicalId in ids) {
+                val c = try {
+                    mgr.getCameraCharacteristics(logicalId)
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (c.get(CameraCharacteristics.LENS_FACING) != CameraMetadata.LENS_FACING_BACK) continue
+                val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: continue
+                if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA !in caps) continue
+                val physIds = try {
+                    c.physicalCameraIds.toList()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                if (physIds.size < 2) continue
+
+                val physChars = physIds.mapNotNull { pid ->
+                    try {
+                        val pc = mgr.getCameraCharacteristics(pid)
+                        val focal = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                            ?: return@mapNotNull null
+                        val physSize = pc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                            ?: return@mapNotNull null
+                        // Equivalent 35mm-ish horizontal FOV factor: focal / sensorWidth
+                        val fNorm = focal / physSize.width.coerceAtLeast(0.1f)
+                        Triple(pid, pc, fNorm)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                if (physChars.size < 2) continue
+
+                // Ultrawide has the smallest focal/sensorWidth ratio; Wide is the standard ~0.60-0.80 lens.
+                val sorted = physChars.sortedBy { it.third }
+                val uwTriple = sorted.first()
+                // Prefer the standard Wide lens (~0.55..0.95) over a Tele lens (>1.2) when 3 cameras are present.
+                val wideTriple = sorted.drop(1).minByOrNull { abs(it.third - 0.66f) } ?: continue
+                if (wideTriple.third <= uwTriple.third * 1.25f) continue
+
+                val wideId = wideTriple.first
+                val wideChar = wideTriple.second
+                val uwId = uwTriple.first
+                val uwChar = uwTriple.second
+
+                val widePos = wideChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION) ?: floatArrayOf(0f, 0f, 0f)
+                val uwPos = uwChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION) ?: continue
+                val wideRot = wideChar.get(CameraCharacteristics.LENS_POSE_ROTATION) ?: continue
+                val uwRot = uwChar.get(CameraCharacteristics.LENS_POSE_ROTATION) ?: continue
+
+                val ext = computeExtrinsicFromAndroidPose(wideRot, widePos, uwRot, uwPos) ?: continue
+                if (ext.baselineMeters < MIN_BASELINE_M) continue
+
+                val wideInfo = try {
+                    CameraInfo.query(mgr, wideId, targetFps, maxLongSide)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "StereoCameraRig: query wide $wideId failed", e)
+                    continue
+                }
+                val uwInfo = try {
+                    CameraInfo.query(mgr, uwId, targetFps, maxLongSide.coerceIn(640, 960))
+                } catch (e: Throwable) {
+                    Log.w(TAG, "StereoCameraRig: query uw $uwId failed", e)
+                    continue
+                }
+                val uwAnalysis = uwInfo.analysisSizes.firstOrNull { maxOf(it.width, it.height) <= 960 }
+                    ?: uwInfo.analysisSizes.lastOrNull()
+                    ?: continue
+                val uwStills = CameraController.pickSplatStillSizes(uwInfo, maxLongSide = 2048)
+
+                val hwLevel = c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: 0
+                val syncType = c.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE)
+                    ?: CameraMetadata.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE
+                var score = 0
+                if (logicalId == preferredLogicalId) score += 100
+                if (logicalId == "0") score += 40
+                if (physIds.size == 2) score += 20 // cleaner 2-sensor logical group
+                if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3) score += 15
+                else if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL) score += 10
+                if (syncType == CameraMetadata.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_CALIBRATED) score += 10
+
+                val rig = StereoCameraRig(
+                    logicalCameraId = logicalId,
+                    widePhysicalId = wideId,
+                    uwPhysicalId = uwId,
+                    wideInfo = wideInfo,
+                    uwInfo = uwInfo,
+                    uwAnalysisSize = uwAnalysis,
+                    uwStillSizes = uwStills,
+                    tWideFromUw = ext.tWideFromUw,
+                    tUwFromWide = ext.tUwFromWide,
+                    baselineMeters = ext.baselineMeters,
+                    relativeAngleDeg = ext.relativeAngleDeg,
+                    wideLensPosRef = widePos.copyOf(3),
+                    uwLensPosRef = uwPos.copyOf(3),
+                    sensorSyncType = syncType,
+                )
+                candidates += score to rig
+            }
+            val best = candidates.maxByOrNull { it.first }?.second
+            if (best != null) {
+                Log.i(TAG, "StereoCameraRig discovered: ${best.summary} " +
+                    "uwAnalysis=${best.uwAnalysisSize.width}x${best.uwAnalysisSize.height} " +
+                    "t_wide_uw=(%.4f, %.4f, %.4f)m".format(
+                        java.util.Locale.US,
+                        best.tWideFromUw[3], best.tWideFromUw[7], best.tWideFromUw[11],
+                    ))
+            }
+            return best
+        }
+
+        data class ExtrinsicResult(
+            val tWideFromUw: DoubleArray,
+            val tUwFromWide: DoubleArray,
+            val baselineMeters: Double,
+            val relativeAngleDeg: Double,
+        )
+
+        /**
+         * Computes the rigid SE(3) transform between Wide and Ultrawide in OpenCV camera axes
+         * (`+X` right, `+Y` down, `+Z` forward into the scene) from Android Camera2
+         * `LENS_POSE_ROTATION` `(x, y, z, w)` and `LENS_POSE_TRANSLATION` `(x, y, z)` (metres).
+         *
+         * Automatically detects whether the vendor HAL's `LENS_POSE_ROTATION` already maps
+         * OpenCV camera axes (`R[:, 2].z < 0`, e.g. Samsung Fold5) or Android GL camera axes
+         * (`+Y` up, `+Z` backwards into phone, `R[:, 2].z > 0`), normalizing both to OpenCV axes.
+         */
+        fun computeExtrinsicFromAndroidPose(
+            wideRotXyzw: FloatArray,
+            widePosRef: FloatArray,
+            uwRotXyzw: FloatArray,
+            uwPosRef: FloatArray,
+        ): ExtrinsicResult? {
+            if (wideRotXyzw.size < 4 || uwRotXyzw.size < 4 || widePosRef.size < 3 || uwPosRef.size < 3) return null
+            if (!wideRotXyzw.all(Float::isFinite) || !uwRotXyzw.all(Float::isFinite) ||
+                !widePosRef.all(Float::isFinite) || !uwPosRef.all(Float::isFinite)
+            ) return null
+
+            val rRefWideRaw = quatXyzwToRot3(wideRotXyzw) ?: return null
+            val rRefUwRaw = quatXyzwToRot3(uwRotXyzw) ?: return null
+
+            // Back cameras look along -Z_ref (out the back of the phone). If R * [0, 0, 1] points
+            // along +Z_ref (towards the screen), the HAL used Android GL axes (+Y up, +Z back);
+            // post-multiply by diag(1, -1, -1) to convert to OpenCV (+Y down, +Z forward).
+            val flipGlToCv = rRefWideRaw[8] > 0.0
+            val rRefWide = if (flipGlToCv) flipColsYZ(rRefWideRaw) else rRefWideRaw
+            val rRefUw = if (flipGlToCv) flipColsYZ(rRefUwRaw) else rRefUwRaw
+
+            // X_ref = R_ref_wide * X_wide + t_ref_wide = R_ref_uw * X_uw + t_ref_uw
+            // => X_wide = R_ref_wide^T * R_ref_uw * X_uw + R_ref_wide^T * (t_ref_uw - t_ref_wide)
+            val rWideRef = transpose3(rRefWide)
+            val rWideUw = mul3(rWideRef, rRefUw)
+            val dRef = doubleArrayOf(
+                uwPosRef[0].toDouble() - widePosRef[0].toDouble(),
+                uwPosRef[1].toDouble() - widePosRef[1].toDouble(),
+                uwPosRef[2].toDouble() - widePosRef[2].toDouble(),
+            )
+            val tWideUw = mulVec3(rWideRef, dRef)
+            val baseline = sqrt(tWideUw[0] * tWideUw[0] + tWideUw[1] * tWideUw[1] + tWideUw[2] * tWideUw[2])
+            if (!baseline.isFinite()) return null
+
+            val tWideFromUw = buildSe3(rWideUw, tWideUw)
+            val tUwFromWide = invertSe3(tWideFromUw)
+            val trace = (rWideUw[0] + rWideUw[4] + rWideUw[8]).coerceIn(-1.0, 3.0)
+            val angleDeg = Math.toDegrees(acos(((trace - 1.0) * 0.5).coerceIn(-1.0, 1.0)))
+            return ExtrinsicResult(tWideFromUw, tUwFromWide, baseline, angleDeg)
+        }
+
+        /**
+         * Transforms a world->Ultrawide 4x4 row-major pose (metres) into world->Wide:
+         *   `T_wide<-world = T_wide<-uw * T_uw<-world`.
+         */
+        fun transformPoseUwToWide(poseUwFromWorld: DoubleArray, tWideFromUw: DoubleArray): DoubleArray =
+            mul4x4(tWideFromUw, poseUwFromWorld)
+
+        /**
+         * Transforms a world->Wide 4x4 row-major pose (metres) into world->Ultrawide:
+         *   `T_uw<-world = T_uw<-wide * T_wide<-world`.
+         */
+        fun transformPoseWideToUw(poseWideFromWorld: DoubleArray, tUwFromWide: DoubleArray): DoubleArray =
+            mul4x4(tUwFromWide, poseWideFromWorld)
+
+        /**
+         * Transforms Ultrawide camera-frame instantaneous twist `(omegaUw [rad/s], velUw [m/s])`
+         * into Wide camera-frame twist `(omegaWideOut, velWideOut)`:
+         *   `omega_wide = R_wide_uw * omega_uw`
+         *   `vel_wide   = R_wide_uw * vel_uw - omega_wide x t_wide_uw`
+         */
+        fun transformTwistUwToWide(
+            omegaUw: DoubleArray,
+            velUw: DoubleArray,
+            tWideFromUw: DoubleArray,
+            omegaWideOut: DoubleArray,
+            velWideOut: DoubleArray,
+        ) {
+            val ox = tWideFromUw[0] * omegaUw[0] + tWideFromUw[1] * omegaUw[1] + tWideFromUw[2] * omegaUw[2]
+            val oy = tWideFromUw[4] * omegaUw[0] + tWideFromUw[5] * omegaUw[1] + tWideFromUw[6] * omegaUw[2]
+            val oz = tWideFromUw[8] * omegaUw[0] + tWideFromUw[9] * omegaUw[1] + tWideFromUw[10] * omegaUw[2]
+            omegaWideOut[0] = ox
+            omegaWideOut[1] = oy
+            omegaWideOut[2] = oz
+
+            val rvx = tWideFromUw[0] * velUw[0] + tWideFromUw[1] * velUw[1] + tWideFromUw[2] * velUw[2]
+            val rvy = tWideFromUw[4] * velUw[0] + tWideFromUw[5] * velUw[1] + tWideFromUw[6] * velUw[2]
+            val rvz = tWideFromUw[8] * velUw[0] + tWideFromUw[9] * velUw[1] + tWideFromUw[10] * velUw[2]
+
+            val tx = tWideFromUw[3]; val ty = tWideFromUw[7]; val tz = tWideFromUw[11]
+            // omega_wide x t_wide_uw
+            val cx = oy * tz - oz * ty
+            val cy = oz * tx - ox * tz
+            val cz = ox * ty - oy * tx
+
+            velWideOut[0] = rvx - cx
+            velWideOut[1] = rvy - cy
+            velWideOut[2] = rvz - cz
+        }
+
+        /**
+         * Computes `T_uw<-imu = T_uw<-wide * T_wide<-imu` so SuperVINS runs directly in
+         * Ultrawide's camera frame with the exact lever arm and relative rotation to the IMU.
+         */
+        fun composeImuToUw(tWideFromImu: DoubleArray, tUwFromWide: DoubleArray): DoubleArray =
+            mul4x4(tUwFromWide, tWideFromImu)
+
+        fun quatXyzwToRot3(q: FloatArray): DoubleArray? {
+            val qx = q[0].toDouble(); val qy = q[1].toDouble()
+            val qz = q[2].toDouble(); val qw = q[3].toDouble()
+            val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if (!n.isFinite() || n < 1e-6) return null
+            val x = qx / n; val y = qy / n; val z = qz / n; val w = qw / n
+            return doubleArrayOf(
+                1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w),
+                2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w),
+                2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y),
+            )
+        }
+
+        private fun flipColsYZ(r: DoubleArray): DoubleArray = doubleArrayOf(
+            r[0], -r[1], -r[2],
+            r[3], -r[4], -r[5],
+            r[6], -r[7], -r[8],
+        )
+
+        fun transpose3(r: DoubleArray): DoubleArray = doubleArrayOf(
+            r[0], r[3], r[6],
+            r[1], r[4], r[7],
+            r[2], r[5], r[8],
+        )
+
+        fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+            val c = DoubleArray(9)
+            for (i in 0..2) for (j in 0..2) {
+                c[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+            }
+            return c
+        }
+
+        fun mulVec3(r: DoubleArray, v: DoubleArray): DoubleArray = doubleArrayOf(
+            r[0] * v[0] + r[1] * v[1] + r[2] * v[2],
+            r[3] * v[0] + r[4] * v[1] + r[5] * v[2],
+            r[6] * v[0] + r[7] * v[1] + r[8] * v[2],
+        )
+
+        fun buildSe3(r: DoubleArray, t: DoubleArray): DoubleArray = doubleArrayOf(
+            r[0], r[1], r[2], t[0],
+            r[3], r[4], r[5], t[1],
+            r[6], r[7], r[8], t[2],
+            0.0, 0.0, 0.0, 1.0,
+        )
+
+        fun invertSe3(m: DoubleArray): DoubleArray {
+            val r00 = m[0]; val r01 = m[1]; val r02 = m[2]; val tx = m[3]
+            val r10 = m[4]; val r11 = m[5]; val r12 = m[6]; val ty = m[7]
+            val r20 = m[8]; val r21 = m[9]; val r22 = m[10]; val tz = m[11]
+            val itx = -(r00 * tx + r10 * ty + r20 * tz)
+            val ity = -(r01 * tx + r11 * ty + r21 * tz)
+            val itz = -(r02 * tx + r12 * ty + r22 * tz)
+            return doubleArrayOf(
+                r00, r10, r20, itx,
+                r01, r11, r21, ity,
+                r02, r12, r22, itz,
+                0.0, 0.0, 0.0, 1.0,
+            )
+        }
+
+        fun mul4x4(a: DoubleArray, b: DoubleArray): DoubleArray {
+            val out = DoubleArray(16)
+            for (i in 0..3) for (j in 0..3) {
+                out[i * 4 + j] =
+                    a[i * 4 + 0] * b[0 + j] +
+                    a[i * 4 + 1] * b[4 + j] +
+                    a[i * 4 + 2] * b[8 + j] +
+                    a[i * 4 + 3] * b[12 + j]
+            }
+            return out
+        }
+    }
+}

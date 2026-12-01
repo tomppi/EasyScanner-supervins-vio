@@ -41,10 +41,18 @@ object Cross3dgsUndistort {
     fun ensure(scan: Scan, maxResolution: Int = 0, useMasks: Boolean = true): Boolean {
         val loaded = scan.load() ?: return false
         if (loaded.images.isEmpty()) return false
-        val cam = readCamerasTxt(File(scan.dir, "sparse/0/cameras.txt"))
-            ?: loaded.cameras.firstOrNull()?.intr?.let {
+        val txtCams = readCamerasTxt(File(scan.dir, "sparse/0/cameras.txt"))
+        val camsByIdx = LinkedHashMap<Int, CamParams>()
+        for (sc in loaded.cameras) {
+            val fromTxt = txtCams[sc.index + 1]
+            camsByIdx[sc.index] = fromTxt ?: sc.intr.let {
                 CamParams(it.fx, it.fy, it.cx, it.cy, it.k1, it.k2, it.p1, it.p2, it.k3)
-            } ?: return false
+            }
+        }
+        if (camsByIdx.isEmpty()) {
+            txtCams.forEach { (colmapId, cp) -> camsByIdx[(colmapId - 1).coerceAtLeast(0)] = cp }
+        }
+        val fallbackCam = camsByIdx.values.firstOrNull() ?: return false
 
         val masksDir = File(scan.dir, "masks")
         val maskCount = if (useMasks && masksDir.isDirectory) {
@@ -54,8 +62,9 @@ object Cross3dgsUndistort {
 
         val outDir = File(scan.dir, "cross3dgs/images").apply { mkdirs() }
         val metaFile = File(scan.dir, "cross3dgs/.meta")
+        val camsSig = camsByIdx.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value.signature()}" }
         val expectedStamp = "maxRes=$maxResolution\nuseMasks=$effectiveMasks\nmasks=$maskCount\n" +
-            "images=${loaded.images.size}\ncam=${cam.signature()}\n"
+            "images=${loaded.images.size}\ncams=$camsSig\n"
         val existingCount = outDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", true) }?.size ?: 0
         if (metaFile.isFile && runCatching { metaFile.readText() }.getOrNull() == expectedStamp &&
             existingCount == loaded.images.size
@@ -66,14 +75,18 @@ object Cross3dgsUndistort {
         if (!OpenCVLoader.initLocal()) return false
         outDir.listFiles()?.forEach { it.delete() }
 
-        val k = Mat(3, 3, CvType.CV_64F).apply {
-            put(0, 0, cam.fx); put(0, 1, 0.0); put(0, 2, cam.cx)
-            put(1, 0, 0.0); put(1, 1, cam.fy); put(1, 2, cam.cy)
-            put(2, 0, 0.0); put(2, 1, 0.0); put(2, 2, 1.0)
-        }
-        val dist = Mat(1, 5, CvType.CV_64F).apply {
-            put(0, 0, cam.k1); put(0, 1, cam.k2); put(0, 2, cam.p1)
-            put(0, 3, cam.p2); put(0, 4, cam.k3)
+        val matsByIdx = HashMap<Int, Pair<Mat, Mat>>()
+        for ((idx, cam) in camsByIdx) {
+            val k = Mat(3, 3, CvType.CV_64F).apply {
+                put(0, 0, cam.fx); put(0, 1, 0.0); put(0, 2, cam.cx)
+                put(1, 0, 0.0); put(1, 1, cam.fy); put(1, 2, cam.cy)
+                put(2, 0, 0.0); put(2, 1, 0.0); put(2, 2, 1.0)
+            }
+            val dist = Mat(1, 5, CvType.CV_64F).apply {
+                put(0, 0, cam.k1); put(0, 1, cam.k2); put(0, 2, cam.p1)
+                put(0, 3, cam.p2); put(0, 4, cam.k3)
+            }
+            matsByIdx[idx] = k to dist
         }
         val jpegParams = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95)
         var written = 0
@@ -84,6 +97,8 @@ object Cross3dgsUndistort {
                 if (!srcFile.isFile) continue
                 val src = Imgcodecs.imread(srcFile.absolutePath, Imgcodecs.IMREAD_COLOR)
                 if (src == null || src.empty()) continue
+                val cam = camsByIdx[im.camera] ?: fallbackCam
+                val (k, dist) = matsByIdx[im.camera] ?: matsByIdx.values.first()
                 val undist = Mat()
                 val finalImg = Mat()
                 try {
@@ -146,9 +161,10 @@ object Cross3dgsUndistort {
                 }
             }
         } finally {
-            k.release(); dist.release(); jpegParams.release()
+            matsByIdx.values.forEach { (k, d) -> k.release(); d.release() }
+            jpegParams.release()
         }
-        Log.i(TAG, "prepared $written images (masked=$masked, maxRes=$maxResolution, dist=${cam.hasDistortion})")
+        Log.i(TAG, "prepared $written images across ${camsByIdx.size} camera(s) (masked=$masked, maxRes=$maxResolution)")
         if (written > 0) {
             runCatching { metaFile.writeText(expectedStamp) }
         }
@@ -163,32 +179,34 @@ object Cross3dgsUndistort {
         return byStem.takeIf { it.isFile }
     }
 
-    private fun readCamerasTxt(file: File): CamParams? {
-        if (!file.isFile) return null
+    private fun readCamerasTxt(file: File): Map<Int, CamParams> {
+        if (!file.isFile) return emptyMap()
         return runCatching {
+            val out = LinkedHashMap<Int, CamParams>()
             file.bufferedReader().useLines { lines ->
                 for (line in lines) {
                     val s = line.trim()
                     if (s.isEmpty() || s.startsWith("#")) continue
                     val p = s.split(Regex("\\s+"))
                     if (p.size < 8) continue
+                    val camId = p[0].toIntOrNull() ?: continue
                     val model = p[1]
                     val params = p.drop(4).mapNotNull { it.toDoubleOrNull() }
                     if (model == "OPENCV" && params.size >= 8) {
                         // cameras.txt stores COLMAP pixel-centre cx+0.5, cy+0.5; OpenCV undistort uses pixel-origin cx, cy.
-                        return@useLines CamParams(
+                        out[camId] = CamParams(
                             params[0], params[1], params[2] - 0.5, params[3] - 0.5,
                             params[4], params[5], params[6], params[7], 0.0,
                         )
                     } else if (model == "PINHOLE" && params.size >= 4) {
-                        return@useLines CamParams(
+                        out[camId] = CamParams(
                             params[0], params[1], params[2] - 0.5, params[3] - 0.5,
                             0.0, 0.0, 0.0, 0.0, 0.0,
                         )
                     }
                 }
-                null
             }
-        }.getOrNull()
+            out
+        }.getOrDefault(emptyMap())
     }
 }

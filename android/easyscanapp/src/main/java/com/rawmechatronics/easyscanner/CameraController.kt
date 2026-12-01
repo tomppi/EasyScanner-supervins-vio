@@ -15,6 +15,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -22,6 +23,7 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /** Factory intrinsics estimate, at the active-array resolution. */
@@ -183,13 +185,19 @@ data class CameraInfo(
     }
 }
 
-/** A JPEG still, the sensor timestamp of its exposure, and its hardware rolling-shutter readout skew (ns). */
+/** A JPEG still, the sensor timestamp of its exposure, hardware rolling-shutter skew, and optional stereo rig metadata. */
 class Still(
     val jpeg: ByteArray,
     val timestampNs: Long,
     val width: Int,
     val height: Int,
     val rollingShutterSkewNs: Long = 0L,
+    /** Camera index inside a multi-camera rig (0 = Wide primary, 1 = Ultrawide secondary). */
+    val cameraIndex: Int = 0,
+    /** Physical Camera2 ID that captured this still, when known. */
+    val physicalId: String? = null,
+    /** Shared rig-pair index (>= 0) linking simultaneous multi-camera stills; -1 when single-camera. */
+    val rigGroup: Int = -1,
 )
 
 /**
@@ -198,6 +206,10 @@ class Still(
  * a JPEG reader for stills. Runs on its own thread; the reader's frames are
  * delivered on the processor's thread. Changing the analysis size or turning
  * stills on/off rebuilds the session, nothing else.
+ *
+ * When opened with a [StereoCameraRig], opens the logical multi-camera and
+ * attaches physical Wide + Ultrawide `OutputConfiguration`s with automatic
+ * graceful fallback to single-camera mode if the HAL refuses the combination.
  *
  * A still is captured in one request together with the preview and the
  * analysis stream, so the analysis frame of the same exposure (same sensor
@@ -217,6 +229,10 @@ class CameraController(
      * can be had at all, so asking again is pointless.
      */
     private val onStillFailed: (msg: String, fatal: Boolean) -> Unit,
+    /** Optional secondary Ultrawide YUV listener (delivered on [imageHandler]). */
+    private val uwImageListener: ImageReader.OnImageAvailableListener? = null,
+    /** Optional callback reporting live stereo rig activation or fallback (camera thread). */
+    private val onStereoStatus: ((active: Boolean, detail: String) -> Unit)? = null,
 ) {
     private val thread = HandlerThread("es-camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -232,9 +248,13 @@ class CameraController(
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
+    private var uwReader: ImageReader? = null
     private var stillReader: ImageReader? = null
+    private var uwStillReader: ImageReader? = null
     /** Still sizes to try, largest first; empty = no stills. */
     private var stillSizes: List<Size> = emptyList()
+    /** Ultrawide still sizes to try alongside [stillSizes] when dual HD stereo stills are enabled. */
+    private var uwStillSizes: List<Size> = emptyList()
     /** A still was asked for while the session was being rebuilt: take it once configured. */
     private var stillWanted = false
     private var texture: SurfaceTexture? = null
@@ -242,6 +262,16 @@ class CameraController(
     private var info: CameraInfo? = null
     private var settings: AppSettings? = null
     private var analysisSize: Size? = null
+
+    /** Active Wide + Ultrawide logical multi-camera rig (null in standard single-camera mode). */
+    @Volatile var activeStereoRig: StereoCameraRig? = null
+        private set
+    private var stereoDualStillsWanted = false
+    private var stereoUwYuvWanted = false
+    private var stereoDualJpegActive = false
+    private val rigCounter = AtomicInteger(0)
+    @Volatile private var pendingWideRigGroup = -1
+    @Volatile private var pendingUwRigGroup = -1
 
     /** When true (Splat-only mode), temporarily uses continuous autofocus without changing saved laser focus. */
     @Volatile var forceAutofocus: Boolean = false
@@ -260,7 +290,11 @@ class CameraController(
     /** Measured hardware rolling-shutter readout duration from row 0 to row H-1 (ns), 0 if unavailable. */
     @Volatile var rollingShutterSkewNs: Long = 0L
         private set
+    /** Measured hardware rolling-shutter readout duration for Ultrawide physical sensor (ns). */
+    @Volatile var uwRollingShutterSkewNs: Long = 0L
+        private set
     @Volatile private var stillRollingShutterSkewNs: Long = 0L
+    @Volatile private var uwStillRollingShutterSkewNs: Long = 0L
 
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -271,20 +305,49 @@ class CameraController(
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                 if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
             }
+            val rig = activeStereoRig
+            if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val phys = result.physicalCameraTotalResults
+                phys[rig.widePhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                    if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
+                }
+                phys[rig.uwPhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                    if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
+                }
+            }
         }
     }
 
     @SuppressLint("MissingPermission") // the activity checks CAMERA before opening
-    fun open(info: CameraInfo, texture: SurfaceTexture, analysis: Size, settings: AppSettings) = handler.post {
+    fun open(
+        info: CameraInfo,
+        texture: SurfaceTexture,
+        analysis: Size,
+        settings: AppSettings,
+        stereoRig: StereoCameraRig? = null,
+        stereoDualStills: Boolean = false,
+        stereoUwYuv: Boolean = false,
+    ): Unit {
+        handler.post {
         closeNow()
         val gen = generation
         this.info = info
         this.settings = settings
         this.analysisSize = analysis
         this.texture = texture
+        this.activeStereoRig = stereoRig
+        this.stereoDualStillsWanted = stereoRig != null && stereoDualStills
+        this.stereoUwYuvWanted = stereoRig != null && stereoUwYuv
+        this.stereoDualJpegActive = false
+        this.rigCounter.set(0)
         preview = Surface(texture)
+        val openCameraId = stereoRig?.logicalCameraId ?: info.id
+        if (stereoRig != null) {
+            Log.i(TAG, "Opening logical multi-camera $openCameraId for ${stereoRig.summary} " +
+                "(uwYuv=$stereoUwYuvWanted dualStills=$stereoDualStillsWanted)")
+        }
         try {
-            mgr.openCamera(info.id, executor, object : CameraDevice.StateCallback() {
+            mgr.openCamera(openCameraId, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
                     if (gen != generation) {
                         d.close() // closed (or reopened) while this open was pending
@@ -302,11 +365,27 @@ class CameraController(
                 override fun onError(d: CameraDevice, error: Int) {
                     d.close()
                     if (device === d) device = null
+                    // Do not blame the stereo rig for OS camera-policy errors (e.g. screen locked / privacy).
+                    if (activeStereoRig != null && error != ERROR_CAMERA_DISABLED) {
+                        Log.w(TAG, "Logical multi-camera $openCameraId open error $error — falling back to Wide ${info.id}")
+                        activeStereoRig = null
+                        stereoDualStillsWanted = false
+                        stereoUwYuvWanted = false
+                        onStereoStatus?.invoke(false, "Multi-camera open error $error — Wide only")
+                        val tex = this@CameraController.texture
+                        val sz = this@CameraController.analysisSize
+                        val st = this@CameraController.settings
+                        if (tex != null && sz != null && st != null) {
+                            open(info, tex, sz, st, stereoRig = null)
+                            return
+                        }
+                    }
                     onError("camera error $error")
                 }
             })
         } catch (e: Exception) {
             onError("cannot open camera: ${e.message}")
+        }
         }
     }
 
@@ -320,16 +399,24 @@ class CameraController(
     /**
      * Stream stills at the first of [sizes] the camera accepts next to the
      * analysis stream (largest first), or none for an empty list. Rebuilds
-     * the session.
+     * the session. When [uwSizes] is non-empty and a [StereoCameraRig] is active,
+     * attaches a second physical JPEG reader on the Ultrawide sensor so each
+     * [captureStill] captures a synchronized Wide + Ultrawide stereo pair.
      */
-    fun setStills(sizes: List<Size>) = handler.post {
-        if (sizes == stillSizes) return@post
+    fun setStills(sizes: List<Size>, uwSizes: List<Size> = emptyList()) = handler.post {
+        val effectiveUw = if (activeStereoRig != null && stereoDualStillsWanted && sizes.isNotEmpty()) {
+            uwSizes.ifEmpty { activeStereoRig?.uwStillSizes.orEmpty() }
+        } else {
+            emptyList()
+        }
+        if (sizes == stillSizes && effectiveUw == uwStillSizes) return@post
         stillSizes = sizes
+        uwStillSizes = effectiveUw
         stillWanted = false
         startSession()
     }
 
-    /** Take one still with the current focus and exposure. */
+    /** Take one still (or a synchronized Wide + Ultrawide stereo pair) with the current focus and exposure. */
     fun captureStill() = handler.post { takeStill() }
 
     private fun takeStill() {
@@ -349,15 +436,32 @@ class CameraController(
                 onStillFailed("camera not ready", false)
                 return
             }
+            val uwSr = uwStillReader
+            val rig = activeStereoRig
+            val rg = if (rig != null && uwSr != null) rigCounter.getAndIncrement() else -1
+            pendingWideRigGroup = rg
+            pendingUwRigGroup = rg
             b.addTarget(sr.surface)
+            if (uwSr != null) b.addTarget(uwSr.surface)
             // raw sensor orientation: the intrinsics are in it
             b.set(CaptureRequest.JPEG_ORIENTATION, 0)
             b.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-            SamsungCameraVendor.applyTargetSize(b, stillSizes.firstOrNull())
+            if (uwSr == null) {
+                SamsungCameraVendor.applyTargetSize(b, stillSizes.firstOrNull())
+            }
             s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                     result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                         if (skew in 1_000_000L..60_000_000L) stillRollingShutterSkewNs = skew
+                    }
+                    if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val phys = result.physicalCameraTotalResults
+                        phys[rig.widePhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                            if (skew in 1_000_000L..60_000_000L) stillRollingShutterSkewNs = skew
+                        }
+                        phys[rig.uwPhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                            if (skew in 1_000_000L..60_000_000L) uwStillRollingShutterSkewNs = skew
+                        }
                     }
                 }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
@@ -389,19 +493,60 @@ class CameraController(
         val size = analysisSize ?: return
         val surface = preview ?: return
         val inf = info ?: return
+        val rig = activeStereoRig
         session?.close()
         session = null
         retireReader()
         inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
-        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+
+        val yuvMaxImages = if (rig != null) 4 else 3
+        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, yuvMaxImages)
         r.setOnImageAvailableListener(imageListener, imageHandler)
         reader = r
+
+        val uwr = if (rig != null && stereoUwYuvWanted && uwImageListener != null) {
+            val usz = rig.uwAnalysisSize
+            ImageReader.newInstance(usz.width, usz.height, ImageFormat.YUV_420_888, yuvMaxImages).also {
+                it.setOnImageAvailableListener(uwImageListener, imageHandler)
+            }
+        } else null
+        uwReader = uwr
+
         val stillSize = stillSizes.firstOrNull()
         val sr = stillSize?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.JPEG, 2) }
-        sr?.setOnImageAvailableListener(::deliverStill, stillHandler)
+        sr?.setOnImageAvailableListener({ rdr -> deliverStill(rdr, isUw = false) }, stillHandler)
         stillReader = sr
-        val outputs = listOfNotNull(OutputConfiguration(surface), OutputConfiguration(r.surface),
-            sr?.let { OutputConfiguration(it.surface) })
+
+        val uwStillSize = if (rig != null && sr != null && stereoDualStillsWanted) uwStillSizes.firstOrNull() else null
+        val uwSr = uwStillSize?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.JPEG, 2) }
+        uwSr?.setOnImageAvailableListener({ rdr -> deliverStill(rdr, isUw = true) }, stillHandler)
+        uwStillReader = uwSr
+
+        val outputs = ArrayList<OutputConfiguration>(5)
+        outputs += OutputConfiguration(surface)
+        outputs += OutputConfiguration(r.surface).apply {
+            if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                setPhysicalCameraId(rig.widePhysicalId)
+            }
+        }
+        if (uwr != null && rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            outputs += OutputConfiguration(uwr.surface).apply {
+                setPhysicalCameraId(rig.uwPhysicalId)
+            }
+        }
+        if (sr != null) {
+            outputs += OutputConfiguration(sr.surface).apply {
+                if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    setPhysicalCameraId(rig.widePhysicalId)
+                }
+            }
+        }
+        if (uwSr != null && rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            outputs += OutputConfiguration(uwSr.surface).apply {
+                setPhysicalCameraId(rig.uwPhysicalId)
+            }
+        }
+
         val cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
@@ -410,6 +555,17 @@ class CameraController(
                         return
                     }
                     session = s
+                    stereoDualJpegActive = uwSr != null
+                    if (rig != null) {
+                        val parts = buildList {
+                            add("Wide ${size.width}x${size.height}")
+                            if (uwr != null) add("UW ${rig.uwAnalysisSize.width}x${rig.uwAnalysisSize.height}")
+                            if (sr != null && stillSize != null) add("W-HD ${stillSize.width}x${stillSize.height}")
+                            if (uwSr != null && uwStillSize != null) add("UW-HD ${uwStillSize.width}x${uwStillSize.height}")
+                        }.joinToString(" + ")
+                        Log.i(TAG, "Stereo multi-camera session configured: $parts")
+                        onStereoStatus?.invoke(true, parts)
+                    }
                     repeat(s)
                     if (stillWanted && sr != null) {
                         stillWanted = false
@@ -419,22 +575,60 @@ class CameraController(
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (reader !== r) return
-                    if (stillSize == null) {
-                        onSizeFailed(size)
+                    // Fallback 1: if dual physical JPEG streams were refused, step down UW still size or drop UW JPEG.
+                    if (uwStillSize != null) {
+                        Log.w(TAG, "HAL refused dual physical JPEG with UW ${uwStillSize.width}x${uwStillSize.height}; stepping down")
+                        uwStillSizes = uwStillSizes.drop(1)
+                        if (uwStillSizes.isEmpty()) {
+                            stereoDualStillsWanted = false
+                            onStereoStatus?.invoke(uwr != null, "HAL refused 2nd JPEG stream — Wide HD still only")
+                        }
+                        startSession()
                         return
                     }
-                    // the stills are what the camera refused: one size smaller, else none
-                    stillSizes = stillSizes.drop(1)
-                    if (stillSizes.isEmpty()) {
-                        stillWanted = false
-                        onStillFailed("the camera cannot add photos to a ${size.width}x${size.height} analysis stream", true)
+                    // Fallback 2: step down Wide still size.
+                    if (stillSize != null) {
+                        stillSizes = stillSizes.drop(1)
+                        if (stillSizes.isEmpty()) {
+                            stillWanted = false
+                            onStillFailed("the camera cannot add photos to a ${size.width}x${size.height} analysis stream", true)
+                        }
+                        startSession()
+                        return
                     }
-                    startSession()
+                    // Fallback 3: if dual physical YUV streams were refused, cleanly drop stereo rig and use Wide only.
+                    if (rig != null) {
+                        Log.w(TAG, "HAL refused multi-camera physical YUV session on ${rig.logicalCameraId} — falling back to Wide ${inf.id}")
+                        activeStereoRig = null
+                        stereoDualStillsWanted = false
+                        stereoUwYuvWanted = false
+                        onStereoStatus?.invoke(false, "HAL refused dual physical streams — Wide only")
+                        val tex = texture
+                        val st = settings
+                        if (tex != null && st != null) {
+                            open(inf, tex, size, st, stereoRig = null)
+                            return
+                        }
+                    }
+                    onSizeFailed(size)
                 }
             })
         try {
             d.createCaptureSession(cfg)
         } catch (e: Exception) {
+            Log.w(TAG, "createCaptureSession failed (stereo=${rig != null})", e)
+            if (rig != null) {
+                activeStereoRig = null
+                stereoDualStillsWanted = false
+                stereoUwYuvWanted = false
+                onStereoStatus?.invoke(false, "Multi-camera session error: ${e.message}")
+                val tex = texture
+                val st = settings
+                if (tex != null && st != null) {
+                    open(inf, tex, size, st, stereoRig = null)
+                    return
+                }
+            }
             onError("cannot configure camera: ${e.message}")
         }
     }
@@ -449,7 +643,7 @@ class CameraController(
         }
     }
 
-    /** A request to the preview and the analysis stream with the current focus / exposure / fps. */
+    /** A request to the preview and the analysis stream(s) with the current focus / exposure / fps. */
     private fun request(template: Int): CaptureRequest.Builder? {
         val d = device ?: return null
         val r = reader ?: return null
@@ -458,7 +652,12 @@ class CameraController(
         return d.createCaptureRequest(template).also { b ->
             preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
+            uwReader?.let { b.addTarget(it.surface) }
             b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            if (activeStereoRig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Keep logical camera locked at 1.0x so the HAL does not digitally crop or switch sensors.
+                runCatching { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
+            }
             pickFpsRange(inf.fpsRanges, st.targetFps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             // geometry must stay fixed for the calibration to hold
             if (inf.hasStabilizationOff) {
@@ -493,7 +692,7 @@ class CameraController(
         }
     }
 
-    private fun deliverStill(r: ImageReader) {
+    private fun deliverStill(r: ImageReader, isUw: Boolean) {
         val img = try {
             r.acquireNextImage()
         } catch (e: IllegalStateException) {
@@ -502,8 +701,16 @@ class CameraController(
         try {
             val buf = img.planes[0].buffer
             val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
-            val skewNs = stillRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
-            onStill(Still(bytes, img.timestamp, img.width, img.height, skewNs))
+            val rig = activeStereoRig
+            val skewNs = if (isUw) {
+                uwStillRollingShutterSkewNs.takeIf { it > 0L } ?: uwRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
+            } else {
+                stillRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
+            }
+            val camIdx = if (isUw) 1 else 0
+            val physId = if (isUw) rig?.uwPhysicalId else (rig?.widePhysicalId ?: info?.id)
+            val rg = if (isUw) pendingUwRigGroup else pendingWideRigGroup
+            onStill(Still(bytes, img.timestamp, img.width, img.height, skewNs, camIdx, physId, rg))
         } finally {
             img.close()
         }
@@ -511,10 +718,20 @@ class CameraController(
 
     /** Close the old readers on their threads, after any image they are still handling. */
     private fun retireReader() {
+        uwStillReader?.let { old ->
+            uwStillReader = null
+            old.setOnImageAvailableListener(null, null)
+            stillHandler.post { old.close() }
+        }
         stillReader?.let { old ->
             stillReader = null
             old.setOnImageAvailableListener(null, null)
             stillHandler.post { old.close() }
+        }
+        uwReader?.let { old ->
+            uwReader = null
+            old.setOnImageAvailableListener(null, null)
+            imageHandler.post { old.close() }
         }
         val old = reader ?: return
         reader = null
@@ -528,6 +745,8 @@ class CameraController(
         session = null
         device?.close()
         device = null
+        activeStereoRig = null
+        stereoDualJpegActive = false
         retireReader()
         preview?.release()
         preview = null

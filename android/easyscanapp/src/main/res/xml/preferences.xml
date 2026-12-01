@@ -55,6 +55,38 @@
             android:summary="Camera, laser plane, VIO camera-IMU, IMU noise and estimator settings" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="Experimental: Multi-Camera Stereo (Wide + Ultrawide)">
+        <SwitchPreferenceCompat
+            android:key="stereo_rig_enabled"
+            android:title="Enable Wide + Ultrawide stereo rig"
+            android:summary="Stream Wide and 120° Ultrawide simultaneously via Camera2 logical multi-camera"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="stereo_dual_stills"
+            android:title="Dual HD stereo stills (Parallax rig)"
+            android:summary="Capture synchronized Wide + Ultrawide HD photo pairs for marker-free metric scale and denser splats"
+            android:dependency="stereo_rig_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_uw_vio"
+            android:title="120° Ultrawide VIO &amp; Tag tracking"
+            android:summary="Run SuperVINS VIO and 12 mm tag tracking on Ultrawide while Wide scans the laser stripe"
+            android:dependency="stereo_rig_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_laser_enabled"
+            android:title="Dual-camera stereo laser triangulation"
+            android:summary="Triangulate the laser stripe across Wide + Ultrawide for calibration-free depth and live laser-plane drift check"
+            android:dependency="stereo_rig_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_laser_direct"
+            android:title="Prefer stereo laser over calibrated plane"
+            android:summary="Use epipolar stereo laser depth as primary source even when a calibrated laser plane exists"
+            android:dependency="stereo_laser_enabled"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="Camera">
         <ListPreference
             android:key="camera_id"

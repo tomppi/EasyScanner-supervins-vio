@@ -20,6 +20,22 @@ class SplatCaptureSession(
     val sessionDir: File,
     val maxPhotos: Int = DEFAULT_MAX_PHOTOS,
 ) {
+    data class CameraSpec(
+        val index: Int,
+        val label: String,
+        val cameraId: String,
+        val physicalId: String?,
+        val width: Int,
+        val height: Int,
+        val fx: Double,
+        val fy: Double,
+        val cx: Double,
+        val cy: Double,
+        val dist: DoubleArray,
+        val calibrated: Boolean = true,
+        val lensPosition: FloatArray? = null,
+    )
+
     data class Entry(
         val file: String,
         val timestampNs: Long,
@@ -28,6 +44,8 @@ class SplatCaptureSession(
         val vioPose16: DoubleArray?,
         val rollingShutterSkewNs: Long = 0L,
         val omegaCam: FloatArray? = null,
+        val cameraIndex: Int = 0,
+        val rigGroup: Int = -1,
     )
 
     val photosDir = File(sessionDir, "splat_photos").apply { mkdirs() }
@@ -37,9 +55,17 @@ class SplatCaptureSession(
     @Volatile var paused: Boolean = false
     @Volatile var savedCount: Int = 0
         private set
+    @Volatile var primarySavedCount: Int = 0
+        private set
+    @Volatile var secondarySavedCount: Int = 0
+        private set
     @Volatile var lastWidth: Int = 0
         private set
     @Volatile var lastHeight: Int = 0
+        private set
+    @Volatile var lastUwWidth: Int = 0
+        private set
+    @Volatile var lastUwHeight: Int = 0
         private set
 
     private var lastTriggerMs: Long = 0L
@@ -58,13 +84,13 @@ class SplatCaptureSession(
         fallbackIntervalMs: Long = DEFAULT_FALLBACK_INTERVAL_MS,
         minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
     ): Boolean = synchronized(lock) {
-        if (paused || savedCount >= maxPhotos) return false
+        if (paused || primarySavedCount >= maxPhotos) return false
         if (stillInFlightSinceMs > 0L && nowMs - stillInFlightSinceMs < STILL_TIMEOUT_MS) return false
         if (lastTriggerMs > 0L && nowMs - lastTriggerMs < minIntervalMs) return false
 
         val prev = lastCapturedPose
         val trigger = when {
-            savedCount == 0 && lastTriggerMs == 0L -> true
+            primarySavedCount == 0 && lastTriggerMs == 0L -> true
             pose != null && prev != null -> {
                 val c0 = prev.cameraCentre()
                 val c1 = pose.cameraCentre()
@@ -87,7 +113,7 @@ class SplatCaptureSession(
 
     /** Marks a manual snap request in flight so auto-capture waits for it to finish. */
     fun markManualTrigger(nowMs: Long): Boolean = synchronized(lock) {
-        if (savedCount >= maxPhotos) return false
+        if (primarySavedCount >= maxPhotos) return false
         if (stillInFlightSinceMs > 0L && nowMs - stillInFlightSinceMs < STILL_TIMEOUT_MS) return false
         lastTriggerMs = nowMs
         stillInFlightSinceMs = nowMs
@@ -98,15 +124,25 @@ class SplatCaptureSession(
         stillInFlightSinceMs = 0L
     }
 
-    /** Writes a delivered high-resolution JPEG still to disk and records its pose + rolling-shutter metadata. */
+    /** Writes a delivered high-resolution JPEG still to disk and records its pose + rolling-shutter + rig metadata. */
     fun recordStill(still: Still, vioPose16: DoubleArray?, omegaCam: FloatArray? = null): Entry? {
         val index: Int
+        val camIdx = still.cameraIndex.coerceAtLeast(0)
         synchronized(lock) {
-            stillInFlightSinceMs = 0L
-            if (savedCount >= maxPhotos) return null
+            if (camIdx == 0) {
+                stillInFlightSinceMs = 0L
+                if (primarySavedCount >= maxPhotos) return null
+            } else {
+                // Secondary rig camera (e.g. Ultrawide) pairs with a primary still; allow up to maxPhotos pairs.
+                if (secondarySavedCount >= maxPhotos) return null
+            }
             index = entries.size
         }
-        val name = "s%04d.jpg".format(Locale.US, index)
+        val name = if (camIdx == 0) {
+            "s%04d.jpg".format(Locale.US, index)
+        } else {
+            "s%04d_c%d.jpg".format(Locale.US, index, camIdx)
+        }
         val outFile = File(photosDir, name)
         outFile.writeBytes(still.jpeg)
 
@@ -120,26 +156,36 @@ class SplatCaptureSession(
             vioPose16 = poseCopy,
             rollingShutterSkewNs = still.rollingShutterSkewNs.coerceAtLeast(0L),
             omegaCam = omegaCopy,
+            cameraIndex = camIdx,
+            rigGroup = still.rigGroup,
         )
         synchronized(lock) {
             entries.add(entry)
             savedCount = entries.size
-            lastWidth = still.width
-            lastHeight = still.height
-            poseCopy?.let { RigidPose.fromRowMajor16(it, 1.0) }?.let { lastCapturedPose = it }
+            if (camIdx == 0) {
+                primarySavedCount++
+                lastWidth = still.width
+                lastHeight = still.height
+                poseCopy?.let { RigidPose.fromRowMajor16(it, 1.0) }?.let { lastCapturedPose = it }
+            } else {
+                secondarySavedCount++
+                lastUwWidth = still.width
+                lastUwHeight = still.height
+            }
         }
         return entry
     }
 
     fun snapshotEntries(): List<Entry> = synchronized(lock) { entries.toList() }
 
-    /** Persists `splat_session.json` so SplatProto imports the high-res JPEGs directly. */
+    /** Persists `splat_session.json` so SplatProto imports the high-res JPEGs (and multi-camera rig) directly. */
     fun writeManifest(
         cameraId: String,
         calibratedIntrinsicsJson: String? = null,
         mode: String = "splat_only",
         markerSizeMm: Double = 0.0,
         trackingMode: String = "off",
+        cameras: List<CameraSpec> = emptyList(),
     ): File {
         val snap = snapshotEntries()
         val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -159,7 +205,8 @@ class SplatCaptureSession(
             }
             append('"')
         }
-        val sb = StringBuilder(512 + snap.size * 220)
+        val isMultiCam = cameras.size > 1 || snap.any { it.cameraIndex > 0 || it.rigGroup >= 0 }
+        val sb = StringBuilder(768 + snap.size * 240)
         sb.append("{\n")
         sb.append("  \"schema\": \"easyscanner.splat_session.v1\",\n")
         sb.append("  \"mode\": ").append(esc(mode)).append(",\n")
@@ -176,11 +223,48 @@ class SplatCaptureSession(
         if (!calibratedIntrinsicsJson.isNullOrBlank() && calibratedIntrinsicsJson.trim().startsWith("{")) {
             sb.append("  \"calibrated_intrinsics\": ").append(calibratedIntrinsicsJson.trim()).append(",\n")
         }
+        if (cameras.isNotEmpty()) {
+            sb.append("  \"cameras\": [\n")
+            for ((ci, c) in cameras.withIndex()) {
+                sb.append("    {")
+                sb.append("\"index\": ").append(c.index).append(", ")
+                sb.append("\"label\": ").append(esc(c.label)).append(", ")
+                sb.append("\"camera_id\": ").append(esc(c.cameraId)).append(", ")
+                sb.append("\"physical_id\": ").append(c.physicalId?.let(::esc) ?: "null").append(", ")
+                sb.append("\"width\": ").append(c.width).append(", ")
+                sb.append("\"height\": ").append(c.height).append(", ")
+                sb.append("\"fx\": ").append(String.format(Locale.US, "%.6f", c.fx)).append(", ")
+                sb.append("\"fy\": ").append(String.format(Locale.US, "%.6f", c.fy)).append(", ")
+                sb.append("\"cx\": ").append(String.format(Locale.US, "%.6f", c.cx)).append(", ")
+                sb.append("\"cy\": ").append(String.format(Locale.US, "%.6f", c.cy)).append(", ")
+                sb.append("\"dist\": [")
+                for (k in 0 until 5) {
+                    if (k > 0) sb.append(", ")
+                    val dv = if (k < c.dist.size && c.dist[k].isFinite()) c.dist[k] else 0.0
+                    sb.append(String.format(Locale.US, "%.8f", dv))
+                }
+                sb.append("], ")
+                sb.append("\"calibrated\": ").append(c.calibrated)
+                val lp = c.lensPosition
+                if (lp != null && lp.size >= 3 && lp.all(Float::isFinite)) {
+                    sb.append(", \"lens_position\": [")
+                        .append(String.format(Locale.US, "%.8f", lp[0])).append(", ")
+                        .append(String.format(Locale.US, "%.8f", lp[1])).append(", ")
+                        .append(String.format(Locale.US, "%.8f", lp[2])).append("]")
+                }
+                sb.append(if (ci + 1 < cameras.size) "},\n" else "}\n")
+            }
+            sb.append("  ],\n")
+        }
         sb.append("  \"images\": [\n")
         for ((idx, e) in snap.withIndex()) {
             sb.append("    {")
             sb.append("\"index\": ").append(idx).append(", ")
             sb.append("\"file\": ").append(esc(e.file)).append(", ")
+            if (isMultiCam) {
+                sb.append("\"camera\": ").append(e.cameraIndex).append(", ")
+                sb.append("\"rig\": ").append(e.rigGroup).append(", ")
+            }
             sb.append("\"sensor_timestamp_ns\": ").append(e.timestampNs).append(", ")
             sb.append("\"width\": ").append(e.width).append(", ")
             sb.append("\"height\": ").append(e.height).append(", ")

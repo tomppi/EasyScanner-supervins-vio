@@ -13,12 +13,28 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.abs
 
 /**
+ * Optional Ultrawide camera override for running SuperVINS VIO on the 120° Ultrawide physical
+ * camera while Wide runs high-res laser scanning.
+ */
+data class StereoVioCamera(
+    val uwIntrinsics: IntrinsicsGuess,
+    /** 4x4 row-major SE(3): X_uw = T_uw_from_wide * X_wide (metres, OpenCV axes). */
+    val tUwFromWide: DoubleArray,
+    /** 4x4 row-major SE(3): X_wide = T_wide_from_uw * X_uw (metres, OpenCV axes). */
+    val tWideFromUw: DoubleArray,
+)
+
+/**
  * Feeds Camera2 YUV frames and IMU samples into the native SuperVINS VIO.
  * SuperPoint + LightGlue (TFLite + QNN HTP delegate) drive the front-end on the NPU,
  * feeding the Ceres sliding-window nonlinear optimizer on a dedicated background thread
  * so the 30 Hz camera/laser thread gets instant IMU-propagated poses without stalling.
  */
-class VioRunner(private val ctx: Context) : SensorEventListener {
+class VioRunner(
+    private val ctx: Context,
+    /** Non-null when SuperVINS should track the 120° Ultrawide sensor instead of Wide. */
+    val stereoVioCamera: StereoVioCamera? = null,
+) : SensorEventListener {
     @Volatile private var vio = 0L
     @Volatile private var sp = 0L
     private var sensors: SensorManager? = null
@@ -403,6 +419,32 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         }
     }
 
+    /** Same as [dispatchVisualFrame], accepting an already-copied Y byte array (used for paired Ultrawide frames). */
+    fun dispatchVisualFrameBytes(
+        yBytes: ByteArray, yStride: Int,
+        width: Int, height: Int, timestampNs: Long,
+    ) {
+        if (!tracking || vio == 0L || sp == 0L) return
+        val timestampSec = timestampNs * 1e-9
+        val vh = visualHandler ?: return
+        if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+            visualBusy.compareAndSet(false, true)
+        ) {
+            val copy = yBytes.copyOf()
+            lastVisualDispatchTs = timestampSec
+            val posted = vh.post {
+                try {
+                    runVisualFrame(copy, yStride, width, height, timestampNs, timestampSec)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "async VIO visual frame failed", t)
+                } finally {
+                    visualBusy.set(false)
+                }
+            }
+            if (!posted) visualBusy.set(false)
+        }
+    }
+
     /** Convenience wrapper for callers that submit and query pose in one step. */
     fun submitFrame(
         yBuf: ByteBuffer, yStride: Int,
@@ -536,14 +578,71 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
     }
 
     /**
-     * The VIO front-end consumes the same camera as the engine, downscaled to 640x480, so its
-     * pinhole+radtan model must be the engine's calibrated live_intrinsics.json scaled by
-     * 640 / calibrated_width. The on-device Kalibr file is only an initial/legacy source for
-     * T_cam_imu and timeshift; using a stale intrinsics block here biases every visual residual
-     * and shows up as accelerometer-bias drift.
+     * The VIO front-end consumes either the Wide camera (default) or the 120° Ultrawide camera
+     * ([stereoVioCamera]), downscaled to 640x480.
+     *
+     * When [stereoVioCamera] is active, we back up the Wide `kalibr_imucam_chain.yaml` to
+     * `kalibr_imucam_chain_wide.yaml`, compose `T_uw_imu = T_uw_wide * T_wide_imu`, and write
+     * Ultrawide's scaled 640x480 intrinsics + distortion. When turned back off, the Wide backup
+     * is restored verbatim so the user's Wide Kalibr calibration is never lost.
      */
     private fun syncVioIntrinsics(dir: File) {
         try {
+            val f = File(dir, "kalibr_imucam_chain.yaml")
+            if (!f.exists()) return
+            val wideBackup = File(dir, "kalibr_imucam_chain_wide.yaml")
+            val curText = f.readText()
+            val curIsUwOverride = curText.contains(UW_OVERRIDE_MARKER)
+
+            val ov = stereoVioCamera
+            if (ov != null) {
+                if (!curIsUwOverride) {
+                    wideBackup.writeText(curText)
+                }
+                val baseText = if (wideBackup.isFile) wideBackup.readText() else curText
+                val wideT = parseKalibrTcamImu(baseText)
+                val g = ov.uwIntrinsics
+                val scaled = scaleIntrinsicsForVio(
+                    g.fx, g.fy, g.cx, g.cy, g.width, g.height, GW.toDouble(), GH.toDouble(),
+                )
+                val fx = scaled[0]; val fy = scaled[1]; val cx = scaled[2]; val cy = scaled[3]
+                if (!fx.isFinite() || !fy.isFinite() || fx <= 0.0 || fy <= 0.0) return
+                var text = baseText
+                if (wideT != null) {
+                    val uwT = StereoCameraRig.composeImuToUw(wideT, ov.tUwFromWide)
+                    text = replaceKalibrTcamImu(text, uwT)
+                }
+                fun repl(key: String, value: String) {
+                    val re = Regex("(?m)^(\\s*$key:).*$")
+                    if (re.containsMatchIn(text)) text = re.replace(text) { m -> m.groupValues[1] + " " + value }
+                }
+                repl("intrinsics", String.format(java.util.Locale.US, "[%.9f, %.9f, %.9f, %.9f]", fx, fy, cx, cy))
+                val d0 = g.dist.getOrElse(0) { 0.0 }
+                val d1 = g.dist.getOrElse(1) { 0.0 }
+                val d2 = g.dist.getOrElse(2) { 0.0 }
+                val d3 = g.dist.getOrElse(3) { 0.0 }
+                repl("distortion_coeffs", String.format(java.util.Locale.US, "[%.9f, %.9f, %.9f, %.9f]", d0, d1, d2, d3))
+                repl("resolution", "[640, 480]")
+                if (!text.contains(UW_OVERRIDE_MARKER)) {
+                    text = text.trimEnd() + "\n$UW_OVERRIDE_MARKER\n"
+                }
+                val kf = File(dir, "camera_intrinsics.yaml")
+                if (kf.exists()) kf.delete()
+                f.writeText(text)
+                Log.i(TAG, String.format(java.util.Locale.US,
+                    "VIO ULTRA-WIDE camera model: fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.4f,%.4f,%.4f,%.4f] T_uw_imu_composed=%s",
+                    fx, fy, cx, cy, d0, d1, d2, d3, wideT != null))
+                return
+            }
+
+            // Standard Wide mode: if an earlier session wrote the UW override, restore the Wide Kalibr YAML first.
+            if (curIsUwOverride && wideBackup.isFile) {
+                f.writeText(wideBackup.readText())
+                val kf = File(dir, "camera_intrinsics.yaml")
+                if (kf.exists()) kf.delete()
+                Log.i(TAG, "Restored Wide kalibr_imucam_chain.yaml from backup")
+            }
+
             val live = File(ctx.filesDir, "live_intrinsics.json")
             if (!live.exists() || live.length() < 20) return
             val o = org.json.JSONObject(live.readText())
@@ -565,8 +664,6 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
             val dist = o.optJSONArray("dist")
             val d = DoubleArray(4)
             if (dist != null) for (i in 0 until minOf(4, dist.length())) d[i] = dist.optDouble(i, 0.0)
-            val f = File(dir, "kalibr_imucam_chain.yaml")
-            if (!f.exists()) return
             var text = f.readText()
             fun repl(key: String, value: String): Boolean {
                 val re = Regex("(?m)^(\\s*$key:).*$")
@@ -581,6 +678,8 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
             val kf = File(dir, "camera_intrinsics.yaml")
             if (kf.exists()) kf.delete()
             f.writeText(text)
+            // Keep backup fresh whenever Wide calibration is active
+            wideBackup.writeText(text)
             Log.i(TAG, String.format(java.util.Locale.US,
                 "VIO camera model: fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.3f,%.3f,%.3f,%.3f] (engine %.0fx%.0f)",
                 fx, fy, cx, cy, d[0], d[1], d[2], d[3], w, h))
@@ -677,14 +776,33 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         }
     }
 
-    /** Feed calibrated camera-frame 3D laser points (mm) into SuperVINS Ceres for tight metric scale locking. */
+    /** Feed calibrated camera-frame 3D laser points (mm, in Wide frame) into SuperVINS Ceres for tight metric scale locking. */
     fun feedLaserPointsCamMm(timestampNs: Long, xyzMm: FloatArray, count: Int) {
         if (count < 3 || !tracking) return
+        val ov = stereoVioCamera
+        val ptsForVio = if (ov != null) {
+            val t = ov.tUwFromWide
+            val txMm = t[3] * 1000.0
+            val tyMm = t[7] * 1000.0
+            val tzMm = t[11] * 1000.0
+            FloatArray(count * 3).also { out ->
+                for (i in 0 until count) {
+                    val x = xyzMm[i * 3].toDouble()
+                    val y = xyzMm[i * 3 + 1].toDouble()
+                    val z = xyzMm[i * 3 + 2].toDouble()
+                    out[i * 3] = (t[0] * x + t[1] * y + t[2] * z + txMm).toFloat()
+                    out[i * 3 + 1] = (t[4] * x + t[5] * y + t[6] * z + tyMm).toFloat()
+                    out[i * 3 + 2] = (t[8] * x + t[9] * y + t[10] * z + tzMm).toFloat()
+                }
+            }
+        } else {
+            xyzMm
+        }
         val rl = handleLock.readLock()
         rl.lock()
         try {
             val vHandle = vio
-            if (vHandle != 0L) NativeLib.nativeVioFeedLaserPoints(vHandle, timestampNs * 1e-9, xyzMm, count)
+            if (vHandle != 0L) NativeLib.nativeVioFeedLaserPoints(vHandle, timestampNs * 1e-9, ptsForVio, count)
         } finally {
             rl.unlock()
         }
@@ -847,7 +965,41 @@ class VioRunner(private val ctx: Context) : SensorEventListener {
         const val GW = 640
         const val GH = 480
         private const val VISUAL_FRAME_MIN_DT_SEC = 0.055
+        internal const val UW_OVERRIDE_MARKER = "# stereo_uw_override"
         private val CONFIGS = listOf("estimator_config.yaml", "kalibr_imu_chain.yaml", "kalibr_imucam_chain.yaml")
+
+        /** Parses the 4x4 row-major `T_cam_imu` block from `kalibr_imucam_chain.yaml`. */
+        internal fun parseKalibrTcamImu(yaml: String): DoubleArray? {
+            val lines = yaml.lines()
+            val idx = lines.indexOfFirst { it.trimStart().startsWith("T_cam_imu:") }
+            if (idx < 0 || idx + 4 >= lines.size) return null
+            val out = DoubleArray(16)
+            for (r in 0 until 4) {
+                val m = Regex("\\[([^\\]]+)\\]").find(lines[idx + 1 + r]) ?: return null
+                val vals = m.groupValues[1].split(',').mapNotNull { it.trim().toDoubleOrNull() }
+                if (vals.size != 4) return null
+                for (c in 0 until 4) out[r * 4 + c] = vals[c]
+            }
+            return out
+        }
+
+        /** Replaces the 4x4 `T_cam_imu` rows in `kalibr_imucam_chain.yaml` while preserving all other fields. */
+        internal fun replaceKalibrTcamImu(yaml: String, t: DoubleArray): String {
+            if (t.size < 16) return yaml
+            val lines = yaml.lines().toMutableList()
+            val idx = lines.indexOfFirst { it.trimStart().startsWith("T_cam_imu:") }
+            if (idx < 0 || idx + 4 >= lines.size) return yaml
+            for (r in 0 until 4) {
+                val rowLine = lines[idx + 1 + r]
+                val indent = rowLine.takeWhile { it == ' ' || it == '\t' }
+                lines[idx + 1 + r] = String.format(
+                    java.util.Locale.US,
+                    "%s- [%.12f, %.12f, %.12f, %.12f]",
+                    indent, t[r * 4], t[r * 4 + 1], t[r * 4 + 2], t[r * 4 + 3],
+                )
+            }
+            return lines.joinToString("\n")
+        }
 
         /** Exact pixel-centre intrinsics scaling matching `easyscan-core/algo/src/geom.rs::Intrinsics::for_frame`. */
         internal fun scaleIntrinsicsForVio(

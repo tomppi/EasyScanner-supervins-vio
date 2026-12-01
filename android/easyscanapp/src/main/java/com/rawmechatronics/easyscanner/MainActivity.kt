@@ -64,6 +64,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val main = Handler(Looper.getMainLooper())
 
     @Volatile private var info: CameraInfo? = null
+    /** Active Wide + Ultrawide logical multi-camera rig when enabled in Settings. */
+    @Volatile private var stereoRig: StereoCameraRig? = null
+    private var stereoStatusText: String = ""
     /** Analysis stream size chosen for this camera session (manifest metadata). */
     private var analysisSize: android.util.Size? = null
     @Volatile private var governor: ResolutionGovernor? = null
@@ -167,8 +170,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             onSizeFailed = { size -> main.post { fallBackFrom(size) } },
             onStill = ::onStill,
             onStillFailed = { msg, fatal -> main.post { onStillFailed(msg, fatal) } },
+            uwImageListener = processor.uwImageListener,
+            onStereoStatus = { active, detail -> main.post { onStereoRigStatus(active, detail) } },
         )
         processor.rollingShutterSkewNsProvider = { camera.rollingShutterSkewNs }
+        if (settings?.stereoRigEnabled == true) {
+            stereoRig = StereoCameraRig.discover(
+                mgr, settings!!.targetFps, settings!!.maxLongSide,
+                preferredLogicalId = settings!!.cameraId.takeIf { it.isNotBlank() },
+            )
+        }
         b.overlay.source = processor.results
         val initSt = settings ?: AppSettings.load(this)
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
@@ -351,22 +362,56 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     /** Start the marker-free pose source on the processing thread (also registers IMU there). */
     private fun ensureVio(onReady: (() -> Unit)? = null) {
-        if (vio != null && vio?.released != true) { onReady?.invoke(); return }
+        val st = settings ?: AppSettings.load(this)
+        val rig = if (st.stereoRigEnabled) stereoRig else null
+        val wantUwCam = if (rig != null && st.stereoUwVio) {
+            rig.uwInfo.guess?.let { StereoVioCamera(it, rig.tUwFromWide, rig.tWideFromUw) }
+        } else null
+        val existing = vio
+        if (existing != null && !existing.released && ((existing.stereoVioCamera != null) == (wantUwCam != null))) {
+            onReady?.invoke()
+            return
+        }
+        if (existing != null && !existing.released) {
+            stopVio()
+        }
         processor.handler.post {
-            if (vio != null && vio?.released != true) { main.post { onReady?.invoke() }; return@post }
+            val cur = vio
+            if (cur != null && !cur.released && ((cur.stereoVioCamera != null) == (wantUwCam != null))) {
+                main.post { onReady?.invoke() }
+                return@post
+            }
             try {
-                val v = VioRunner(this)
+                val v = VioRunner(this, stereoVioCamera = wantUwCam)
                 v.start(processor.handler)
                 vio = v
                 processor.vio = v
                 b.overlay.vio = v
-                Log.i(TAG, "VIO ready")
+                Log.i(TAG, "VIO ready (camera=${if (wantUwCam != null) "Ultrawide 120deg" else "Wide"})")
                 main.post { onReady?.invoke() }
             } catch (e: Throwable) {
                 Log.e(TAG, "VIO start failed", e)
                 main.post { onReady?.invoke() }
             }
         }
+    }
+
+    private fun onStereoRigStatus(active: Boolean, detail: String) {
+        stereoStatusText = if (active) "Stereo: $detail" else detail
+        if (!active && stereoRig != null) {
+            stereoRig = null
+            processor.stereoRig = null
+            processor.stereoVioOnUltrawide = false
+            processor.stereoLaserEnabled = false
+            processor.stereoLaserDirect = false
+            if (vio?.stereoVioCamera != null) {
+                val wasTracking = vio?.tracking == true
+                stopVio()
+                ensureVio { if (wasTracking) vio?.tracking = true }
+            }
+            status(detail)
+        }
+        renderWizard()
     }
 
     private var calibStop: Runnable? = null
@@ -763,7 +808,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val splat = splatSession
         if (splat != null) {
             val res = if (splat.lastWidth > 0) " · ${splat.lastWidth}×${splat.lastHeight}" else ""
-            b.fusionPreviewBadge.setIfChanged("${splat.savedCount} photos$res")
+            val countLabel = if (splat.secondarySavedCount > 0) {
+                "${splat.primarySavedCount} pairs (${splat.savedCount} HD)"
+            } else {
+                "${splat.savedCount} photos"
+            }
+            b.fusionPreviewBadge.setIfChanged("$countLabel$res")
             return
         }
         if (photoDir == null) {
@@ -974,7 +1024,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             status(getString(R.string.no_camera))
             return
         }
-        val inf = CameraInfo.query(mgr, st.cameraId.takeIf { it in ids } ?: ids.first(), st.targetFps, st.maxLongSide)
+        val rig = if (st.stereoRigEnabled) {
+            StereoCameraRig.discover(
+                mgr, st.targetFps, st.maxLongSide,
+                preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
+            )
+        } else null
+        stereoRig = rig
+        stereoStatusText = if (rig != null) "Stereo: ${rig.summary}" else ""
+        processor.stereoRig = rig
+        processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
+        processor.stereoLaserEnabled = rig != null && st.stereoLaserEnabled
+        processor.stereoLaserDirect = rig != null && st.stereoLaserDirect
+        processor.lastStereoLaser = null
+        // Sync VIO camera model (Wide vs 120° Ultrawide) if Settings changed while away.
+        ensureVio()
+
+        // Keep the logical camera ID ("0") on `info` so existing `live_intrinsics.json` and
+        // `laser_plane.json` calibrated for camera "0" remain matched when stereo rig is active.
+        val inf = rig?.wideInfo?.copy(id = rig.logicalCameraId)
+            ?: CameraInfo.query(mgr, st.cameraId.takeIf { it in ids } ?: ids.first(), st.targetFps, st.maxLongSide)
         info = inf
         analysisSize = inf.analysisSizes.firstOrNull()
         val pv = inf.previewSize
@@ -989,7 +1058,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val sizes = inf.analysisSizes
         // Resolution is the user's choice: no automatic switching at all.
         governor = null
-        camera.open(inf, b.texture.surfaceTexture!!, sizes.first(), st)
+        camera.open(
+            inf, b.texture.surfaceTexture!!, sizes.first(), st,
+            stereoRig = rig,
+            stereoDualStills = rig != null && st.stereoDualStills,
+            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoLaserEnabled),
+        )
         startTrackerRecorder(st, inf, sizes.first())
         renderButtons()
         offerPending()
@@ -1125,11 +1199,30 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val activeStill = splatSession ?: fusionStillSession
         if (activeStill != null) {
             try {
-                val pose16 = processor.lastVioPose16
-                val entry = activeStill.recordStill(s, pose16, processor.lastVioOmegaCam)
-                val pose = pose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-                if (entry != null && pose != null) {
-                    b.fusionPreviewView.pushFrame(null, null, pose, isKeyframe = true)
+                val basePose16 = processor.lastVioPose16
+                val baseOmega = processor.lastVioOmegaCam
+                val rig = stereoRig
+                val poseForStill = if (s.cameraIndex == 1 && rig != null && basePose16 != null) {
+                    StereoCameraRig.transformPoseWideToUw(basePose16, rig.tUwFromWide)
+                } else {
+                    basePose16
+                }
+                val omegaForStill = if (s.cameraIndex == 1 && rig != null && baseOmega != null && baseOmega.size >= 3) {
+                    val t = rig.tUwFromWide
+                    floatArrayOf(
+                        (t[0] * baseOmega[0] + t[1] * baseOmega[1] + t[2] * baseOmega[2]).toFloat(),
+                        (t[4] * baseOmega[0] + t[5] * baseOmega[1] + t[6] * baseOmega[2]).toFloat(),
+                        (t[8] * baseOmega[0] + t[9] * baseOmega[1] + t[10] * baseOmega[2]).toFloat(),
+                    )
+                } else {
+                    baseOmega
+                }
+                val entry = activeStill.recordStill(s, poseForStill, omegaForStill)
+                if (s.cameraIndex == 0) {
+                    val pose = basePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+                    if (entry != null && pose != null) {
+                        b.fusionPreviewView.pushFrame(null, null, pose, isKeyframe = true)
+                    }
                 }
                 main.post {
                     if (!isFinishing && !isDestroyed) {
@@ -1143,6 +1236,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             return
         }
+        if (s.cameraIndex != 0) return
         val file = photoDir?.let { File(it, "photos/.pending_${s.timestampNs}.jpg") } ?: return
         try {
             file.writeBytes(s.jpeg)
@@ -1234,6 +1328,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             else -> "none"
         }
         sb.append("plane: %s  cloud %d pts %.1f MB".format(plane, f(H.CLOUD_POINTS).toInt(), f(H.CLOUD_MB)))
+        val rig = stereoRig
+        if (rig != null) {
+            val vioSrc = if (vio?.stereoVioCamera != null) "UW-120°" else "Wide"
+            sb.append("\nstereo: %.1fmm  UW=%d  VIO=%s".format(Locale.US, rig.baselineMm, processor.uwDeliveredFrames, vioSrc))
+            processor.lastStereoLaser?.let { sl ->
+                sb.append("  slaser=%d/%d (%.1fms)".format(Locale.US, sl.pointCount, sl.attemptedCount, sl.syncGapMs))
+                if (sl.planeDeltaMedianMm.isFinite()) {
+                    sb.append(" Δplane=%+.1f±%.1fmm".format(Locale.US, sl.planeDeltaMedianMm, sl.planeDeltaMadMm))
+                }
+            }
+        }
         val photoState = f(H.PHOTO_STATE).toInt()
         if (photoState != Photo.OFF) {
             sb.append("\nphotos %d  %s".format(f(H.PHOTO_COUNT).toInt(), photoStateLabel(photoState)))
@@ -2038,10 +2143,22 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     isLaserOnly -> getString(R.string.body_laser_only)
                     else -> "Full-rate 30 Hz laser sweeps + simultaneous $hdSize HD stills (no DA3). Sweep slowly around the object."
                 }
+                val stereoSuffix = stereoRig?.let { rig ->
+                    val sl = processor.lastStereoLaser
+                    val slStr = when {
+                        sl != null && sl.planeDeltaMedianMm.isFinite() ->
+                            " · Stereo ${sl.pointCount} pts (Δ%+.1f mm)".format(Locale.US, sl.planeDeltaMedianMm)
+                        sl != null && sl.pointCount > 0 ->
+                            " · Stereo ${sl.pointCount} pts"
+                        else -> ""
+                    }
+                    val vioTag = if (vio?.stereoVioCamera != null) "UW-VIO" else "Wide-VIO"
+                    " · Stereo %.1fmm (%s)%s".format(Locale.US, rig.baselineMm, vioTag, slStr)
+                } ?: ""
                 val line2 = if (isLaserOnly) {
-                    "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)"
+                    "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)$stereoSuffix"
                 } else {
-                    "$vioText · HD $hdSize · Focus $targetCm cm ($loCm–$hiCm cm)"
+                    "$vioText · HD $hdSize · Focus $targetCm cm ($loCm–$hiCm cm)$stereoSuffix"
                 }
                 body = "$line1\n$line2"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
@@ -2080,12 +2197,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     vio?.initialized == true -> "SuperVINS motion"
                     else -> "SuperVINS init"
                 }
+                val stereoSplatNote = if (stereoRig != null && settings?.stereoDualStills == true) {
+                    " · Stereo Rig %.1fmm (Wide+UW)".format(Locale.US, stereoRig!!.baselineMm)
+                } else ""
+                val pairStr = if (splat != null && splat.secondarySavedCount > 0) {
+                    "${splat.primarySavedCount} pairs (${splat.savedCount} HD)"
+                } else {
+                    "$count / $maxPhotos photos"
+                }
                 val line1 = when {
-                    running -> "Capturing high-res · $count / $maxPhotos photos ($targetSize)"
-                    open -> "Paused · $count / $maxPhotos photos ($targetSize)"
+                    running -> "Capturing high-res · $pairStr ($targetSize)"
+                    open -> "Paused · $pairStr ($targetSize)"
                     else -> getString(R.string.body_splat)
                 }
-                val line2 = "$vioText · $targetSize · Range gate off · Autofocus"
+                val line2 = "$vioText · $targetSize · Range gate off · Autofocus$stereoSplatNote"
                 body = "$line1\n$line2"
                 val trackLabel = if (vio?.tracking == true) "Stop VIO" else "Track VIO"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
@@ -2323,6 +2448,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }.getOrNull()
             val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
             val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
+            val camSpecs = buildSplatCameraSpecs(fs, liveIntr)
             runCatching {
                 fs.writeManifest(
                     camId,
@@ -2330,6 +2456,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     mode = "fused",
                     markerSizeMm = activeMarkerMm,
                     trackingMode = activeTrackMode,
+                    cameras = camSpecs,
                 )
             }
         }
@@ -2512,12 +2639,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }.getOrNull()
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
+        val camSpecs = buildSplatCameraSpecs(s, liveIntr)
         runCatching {
             s.writeManifest(
                 camId,
                 liveIntr,
                 markerSizeMm = activeMarkerMm,
                 trackingMode = activeTrackMode,
+                cameras = camSpecs,
             )
         }
 
@@ -2525,10 +2654,74 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatFinishedDir = s.sessionDir
         splatFinishedCount = s.savedCount
         splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
-        copyNote = "Saved $splatFinishedCount high-res photos ($splatFinishedResolution) in ${s.sessionDir.name}.\n" +
+        val stereoSummary = if (s.secondarySavedCount > 0 && stereoRig != null) {
+            " (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
+                Locale.US, stereoRig!!.baselineMm,
+            )
+        } else ""
+        copyNote = "Saved $splatFinishedCount high-res photos ($splatFinishedResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
             "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
         wizard.finished()
         renderWizard()
+    }
+
+    /** Builds multi-camera manifest metadata (Wide + Ultrawide with factory baseline) for Parallax rig import. */
+    private fun buildSplatCameraSpecs(
+        session: SplatCaptureSession,
+        liveIntrJson: String?,
+    ): List<SplatCaptureSession.CameraSpec> {
+        val rig = stereoRig ?: return emptyList()
+        if (session.secondarySavedCount <= 0) return emptyList()
+        val wideSpec = run {
+            val liveObj = liveIntrJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val lw = liveObj?.optInt("width", 0) ?: 0
+            val lh = liveObj?.optInt("height", 0) ?: 0
+            val lfx = liveObj?.optDouble("fx", 0.0) ?: 0.0
+            val lfy = liveObj?.optDouble("fy", 0.0) ?: 0.0
+            if (lw > 0 && lh > 0 && lfx > 0.0 && lfy > 0.0) {
+                val da = liveObj?.optJSONArray("dist")
+                val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
+                SplatCaptureSession.CameraSpec(
+                    index = 0,
+                    label = "Wide (${rig.widePhysicalId})",
+                    cameraId = rig.logicalCameraId,
+                    physicalId = rig.widePhysicalId,
+                    width = lw, height = lh,
+                    fx = lfx, fy = lfy,
+                    cx = liveObj!!.optDouble("cx", lw * 0.5),
+                    cy = liveObj.optDouble("cy", lh * 0.5),
+                    dist = dist,
+                    calibrated = liveObj.optBoolean("calibrated", true),
+                    lensPosition = rig.wideLensPosRef,
+                )
+            } else {
+                val g = rig.wideInfo.guess ?: return emptyList()
+                SplatCaptureSession.CameraSpec(
+                    index = 0,
+                    label = "Wide (${rig.widePhysicalId})",
+                    cameraId = rig.logicalCameraId,
+                    physicalId = rig.widePhysicalId,
+                    width = g.width.roundToInt(), height = g.height.roundToInt(),
+                    fx = g.fx, fy = g.fy, cx = g.cx, cy = g.cy,
+                    dist = g.dist,
+                    calibrated = true,
+                    lensPosition = rig.wideLensPosRef,
+                )
+            }
+        }
+        val uwG = rig.uwInfo.guess ?: return emptyList()
+        val uwSpec = SplatCaptureSession.CameraSpec(
+            index = 1,
+            label = "Ultrawide (${rig.uwPhysicalId})",
+            cameraId = rig.logicalCameraId,
+            physicalId = rig.uwPhysicalId,
+            width = uwG.width.roundToInt(), height = uwG.height.roundToInt(),
+            fx = uwG.fx, fy = uwG.fy, cx = uwG.cx, cy = uwG.cy,
+            dist = uwG.dist,
+            calibrated = true,
+            lensPosition = rig.uwLensPosRef,
+        )
+        return listOf(wideSpec, uwSpec)
     }
 
     private fun discardSplatScan() {

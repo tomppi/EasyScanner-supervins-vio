@@ -95,6 +95,17 @@ class SettingsActivity : AppCompatActivity() {
                 entryValues = cams.map { it.id }.toTypedArray()
                 if (value == null && cams.isNotEmpty()) value = cams.first().id
             }
+            findPreference<SwitchPreferenceCompat>("stereo_rig_enabled")?.apply {
+                val rig = StereoCameraRig.discover(mgr, fps, 960)
+                if (rig != null) {
+                    summary = "Detected: ${rig.summary}"
+                    isEnabled = true
+                } else {
+                    summary = "Not supported on this device (requires back LOGICAL_MULTI_CAMERA with Wide + Ultrawide baseline)"
+                    isChecked = false
+                    isEnabled = false
+                }
+            }
         }
     }
 }

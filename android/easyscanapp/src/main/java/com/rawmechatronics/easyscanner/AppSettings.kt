@@ -46,6 +46,12 @@ data class AppSettings(
     val tagTurntableOnly: Boolean = false,
     val tagSizeMm: Double = TagSheetPdf.DEFAULT_TAG_SIZE_MM,
     val tagMaskLaser: Boolean = true,
+    /** Experimental simultaneous Wide + Ultrawide logical multi-camera stereo rig (EasyScanner only). */
+    val stereoRigEnabled: Boolean = false,
+    val stereoDualStills: Boolean = true,
+    val stereoUwVio: Boolean = true,
+    val stereoLaserEnabled: Boolean = true,
+    val stereoLaserDirect: Boolean = false,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -206,6 +212,11 @@ data class AppSettings(
                 tagTurntableOnly = p.getBoolean("tag_turntable_only", false),
                 tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
+                stereoRigEnabled = p.getBoolean("stereo_rig_enabled", false),
+                stereoDualStills = p.getBoolean("stereo_dual_stills", true),
+                stereoUwVio = p.getBoolean("stereo_uw_vio", true),
+                stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
+                stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
             )
         }
 
