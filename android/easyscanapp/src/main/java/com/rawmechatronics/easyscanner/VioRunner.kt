@@ -421,7 +421,7 @@ class VioRunner(
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {
-                    runVisualFrame(yBytes, yStride, width, height, timestampNs, timestampSec)
+                    runVisualFrame(yBytes, yStride, width, height, null, 0, 0, 0, timestampNs, timestampSec)
                 } catch (t: Throwable) {
                     Log.w(TAG, "async VIO visual frame failed", t)
                 } finally {
@@ -447,9 +447,40 @@ class VioRunner(
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {
-                    runVisualFrame(copy, yStride, width, height, timestampNs, timestampSec)
+                    runVisualFrame(copy, yStride, width, height, null, 0, 0, 0, timestampNs, timestampSec)
                 } catch (t: Throwable) {
                     Log.w(TAG, "async VIO visual frame failed", t)
+                } finally {
+                    visualBusy.set(false)
+                }
+            }
+            if (!posted) visualBusy.set(false)
+        }
+    }
+
+    /**
+     * Dispatches a synchronized stereo `(cam0, cam1)` grayscale pair onto `vio-vis` (~12–15 Hz)
+     * for true paired-image Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`).
+     */
+    fun dispatchVisualFramePair(
+        y0Bytes: ByteArray, y0Stride: Int, w0: Int, h0: Int,
+        y1Bytes: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
+        timestampNs: Long,
+    ) {
+        if (!tracking || vio == 0L || sp == 0L) return
+        val timestampSec = timestampNs * 1e-9
+        val vh = visualHandler ?: return
+        if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+            visualBusy.compareAndSet(false, true)
+        ) {
+            val c0 = y0Bytes.copyOf()
+            val c1 = y1Bytes?.copyOf()
+            lastVisualDispatchTs = timestampSec
+            val posted = vh.post {
+                try {
+                    runVisualFrame(c0, y0Stride, w0, h0, c1, y1Stride, w1, h1, timestampNs, timestampSec)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "async VIO stereo visual frame failed", t)
                 } finally {
                     visualBusy.set(false)
                 }
@@ -470,9 +501,10 @@ class VioRunner(
         return pose
     }
 
-    /** Runs XFeat + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
+    /** Runs XFeat + LighterGlue + (optional paired stereo PyrLK) + Ceres optimization off the 30 Hz camera thread. */
     private fun runVisualFrame(
         y: ByteArray, yStride: Int, width: Int, height: Int,
+        y1: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
         timestampNs: Long, timestampSec: Double,
     ) = synchronized(visualLock) {
         if (!tracking) return@synchronized
@@ -482,6 +514,9 @@ class VioRunner(
         val tStage0 = System.nanoTime()
 
         val gray = bilinearDownsampleY(y, yStride, width, height, GW, GH)
+        val gray1 = if (y1 != null && w1 > 0 && h1 > 0 && y1Stride >= w1) {
+            bilinearDownsampleY(y1, y1Stride, w1, h1, GW, GH)
+        } else null
         tYConvMs = (System.nanoTime() - tStage0) / 1e6
         val tFeat0 = System.nanoTime()
         // XFeat takes 1-channel grayscale natively — no YUV-to-RGB conversion needed.
@@ -572,7 +607,12 @@ class VioRunner(
             camOffN++
         }
         val tFeed0 = System.nanoTime()
-        if (!NativeLib.nativeVioFeedFrame(vHandle, gray, timestampSec, kp, desc)) {
+        val fed = if (gray1 != null) {
+            NativeLib.nativeVioFeedStereoFrame(vHandle, gray, gray1, timestampSec, kp, desc)
+        } else {
+            NativeLib.nativeVioFeedFrame(vHandle, gray, timestampSec, kp, desc)
+        }
+        if (!fed) {
             tFeedMs = (System.nanoTime() - tFeed0) / 1e6
             return@synchronized
         }
@@ -620,9 +660,9 @@ class VioRunner(
      * is restored verbatim so the user's Wide Kalibr calibration is never lost.
      */
     /**
-     * Writes (or removes) `supervins_stereo.yaml` for Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`).
-     * Uses Kalibr's `kalibr_imucam_chain_stereo.yaml` cam1 extrinsics when installed, otherwise derives
-     * `T_cam1_imu = T_cam1_from_cam0 * T_cam0_imu` from the active [StereoCameraRig].
+     * Writes (or removes) `supervins_stereo.yaml` for true paired-image Stereo + IMU SuperVINS
+     * (`STEREO=1, NUM_OF_CAM=2`), including cam1's scaled 640x480 calibrated intrinsics, distortion,
+     * inter-camera exposure-midpoint offset (`td_cam1 - td_cam0`), and `T_cam1_imu`.
      */
     private fun syncStereoSuperVinsConfig(dir: File) {
         val outFile = File(dir, "supervins_stereo.yaml")
@@ -643,16 +683,57 @@ class VioRunner(
             if (f.isFile) VioCalibrationProfile.parseStereoKalibrYaml(f.readText()) else null
         }.getOrNull()
 
-        val tCam1Imu = when {
-            stereoKalibr != null -> if (cam0IsUw) stereoKalibr.cam0.tCamImu16 else stereoKalibr.cam1.tCamImu16
-            else -> {
-                val tCam1FromCam0 = if (cam0IsUw) rig.tWideFromUw else rig.tUwFromWide
-                multiply4x4(tCam1FromCam0, tCam0Imu)
+        val tCam1Imu: DoubleArray
+        val cam1Scaled: DoubleArray
+        val cam1Dist: DoubleArray
+        val interCamDtSec: Double
+        if (stereoKalibr != null) {
+            val c0Sec = if (cam0IsUw) stereoKalibr.cam1 else stereoKalibr.cam0
+            val c1Sec = if (cam0IsUw) stereoKalibr.cam0 else stereoKalibr.cam1
+            tCam1Imu = c1Sec.tCamImu16
+            cam1Scaled = scaleIntrinsicsForVio(
+                c1Sec.fx, c1Sec.fy, c1Sec.cx, c1Sec.cy,
+                c1Sec.width.toDouble(), c1Sec.height.toDouble(),
+                GW.toDouble(), GH.toDouble(),
+            )
+            cam1Dist = DoubleArray(4) { i -> c1Sec.dist.getOrElse(i) { 0.0 } }
+            interCamDtSec = (c1Sec.timeshiftS - c0Sec.timeshiftS).coerceIn(-0.05, 0.05)
+        } else {
+            val tCam1FromCam0 = if (cam0IsUw) rig.tWideFromUw else rig.tUwFromWide
+            tCam1Imu = multiply4x4(tCam1FromCam0, tCam0Imu)
+            val fallbackIntr = if (cam0IsUw) {
+                loadCalibratedWideIntrinsics(ctx.filesDir) ?: rig.wideInfo.guess
+            } else {
+                loadCalibratedUwIntrinsics(ctx.filesDir) ?: rig.uwInfo.guess
             }
+            if (fallbackIntr == null || fallbackIntr.width <= 1.0 || fallbackIntr.height <= 1.0) {
+                if (outFile.exists()) outFile.delete()
+                return
+            }
+            cam1Scaled = scaleIntrinsicsForVio(
+                fallbackIntr.fx, fallbackIntr.fy, fallbackIntr.cx, fallbackIntr.cy,
+                fallbackIntr.width, fallbackIntr.height,
+                GW.toDouble(), GH.toDouble(),
+            )
+            cam1Dist = DoubleArray(4) { i -> fallbackIntr.dist.getOrElse(i) { 0.0 } }
+            interCamDtSec = 0.0
         }
-        val sb = StringBuilder(256)
+
+        val sb = StringBuilder(384)
         sb.append("%YAML:1.0\n")
         sb.append("stereo_enabled: 1\n")
+        sb.append(String.format(
+            java.util.Locale.US,
+            "cam1_intrinsics: [%.9f, %.9f, %.9f, %.9f]\n",
+            cam1Scaled[0], cam1Scaled[1], cam1Scaled[2], cam1Scaled[3],
+        ))
+        sb.append(String.format(
+            java.util.Locale.US,
+            "cam1_distortion_coeffs: [%.9f, %.9f, %.9f, %.9f]\n",
+            cam1Dist[0], cam1Dist[1], cam1Dist[2], cam1Dist[3],
+        ))
+        sb.append("cam1_resolution: [640, 480]\n")
+        sb.append(String.format(java.util.Locale.US, "inter_cam_dt_sec: %.9f\n", interCamDtSec))
         sb.append("T_cam1_imu:\n")
         for (r in 0 until 4) {
             sb.append(String.format(
@@ -666,57 +747,31 @@ class VioRunner(
             TAG,
             "Stereo SuperVINS config ready (cam0=${if (cam0IsUw) "UW" else "Wide"}, " +
                 "source=${if (stereoKalibr != null) "kalibr_stereo" else "rig_extrinsic"}, " +
-                "B=%.2fmm)".format(java.util.Locale.US, rig.baselineMm),
+                "B=%.2fmm, cam1_fx=%.1f, interCamDt=%.2fms)".format(
+                    java.util.Locale.US, rig.baselineMm, cam1Scaled[0], interCamDtSec * 1000.0,
+                ),
         )
     }
 
-    /** Feeds the latest half-res CREStereo metric depth snapshot into Stereo + IMU SuperVINS. */
-    fun feedStereoDepth(snap: StereoDepthEngine.DepthSnapshot) {
-        val rig = stereoSuperVinsRig ?: return
-        val info = snap.rectInfo
-        if (info.fRectPx <= 50.0) return
-        val rC0R: DoubleArray
-        val tC0R: DoubleArray
-        if (stereoVioCamera != null) {
-            // cam0 is Ultrawide: T_uw_from_rectL = T_uw_from_wide * T_wide_from_rectL
-            val tUwW = rig.tUwFromWide
-            val rWr = info.rWideFromRectL
-            val tWr = info.tWideFromRectL
-            rC0R = DoubleArray(9)
-            for (i in 0 until 3) {
-                for (j in 0 until 3) {
-                    rC0R[i * 3 + j] = tUwW[i * 4] * rWr[j] +
-                        tUwW[i * 4 + 1] * rWr[3 + j] +
-                        tUwW[i * 4 + 2] * rWr[6 + j]
-                }
+    private fun loadCalibratedWideIntrinsics(filesDir: File): IntrinsicsGuess? {
+        val f = File(filesDir, "live_intrinsics.json")
+        if (!f.isFile || f.length() < 20L) return null
+        return runCatching {
+            val o = org.json.JSONObject(f.readText())
+            if (!o.optBoolean("calibrated", false)) return@runCatching null
+            val fx = o.optDouble("fx", 0.0)
+            val fy = o.optDouble("fy", 0.0)
+            val cx = o.optDouble("cx", 0.0)
+            val cy = o.optDouble("cy", 0.0)
+            val w = o.optDouble("width", 0.0)
+            val h = o.optDouble("height", 0.0)
+            if (!fx.isFinite() || !fy.isFinite() || fx <= 10.0 || fy <= 10.0 || w <= 100.0 || h <= 100.0) {
+                return@runCatching null
             }
-            tC0R = doubleArrayOf(
-                tUwW[0] * tWr[0] + tUwW[1] * tWr[1] + tUwW[2] * tWr[2] + tUwW[3],
-                tUwW[4] * tWr[0] + tUwW[5] * tWr[1] + tUwW[6] * tWr[2] + tUwW[7],
-                tUwW[8] * tWr[0] + tUwW[9] * tWr[1] + tUwW[10] * tWr[2] + tUwW[11],
-            )
-        } else {
-            // cam0 is Wide: rectInfo already maps rectL -> Wide
-            rC0R = info.rWideFromRectL
-            tC0R = info.tWideFromRectL
-        }
-        val rl = handleLock.readLock()
-        rl.lock()
-        try {
-            val vh = vio
-            if (vh != 0L) {
-                NativeLib.nativeVioFeedStereoDepth(
-                    vh,
-                    snap.output.depthMeters,
-                    info.fRectPx,
-                    rC0R,
-                    tC0R,
-                    snap.timestampNs * 1e-9,
-                )
-            }
-        } finally {
-            rl.unlock()
-        }
+            val da = o.optJSONArray("dist")
+            val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
+            IntrinsicsGuess(fx, fy, cx, cy, dist, w, h)
+        }.getOrNull()
     }
 
     private fun multiply4x4(a: DoubleArray, b: DoubleArray): DoubleArray {

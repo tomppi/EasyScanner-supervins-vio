@@ -207,7 +207,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
         processor.liveMeshListener = { img, r, vp -> liveMesh.onFrame(img, r, vp) }
         stereoDepth.onSnapshotReady = { snap ->
-            vio?.feedStereoDepth(snap)
             liveMesh.onStereoDepthFrame(snap)
         }
         liveMesh.tagPoseProvider = { tagTracker.latest?.pose16 }
@@ -376,7 +375,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val wantUwCam = if (rig != null && st.stereoUwVio) {
             rig.uwInfo.guess?.let { StereoVioCamera(it, rig.tUwFromWide, rig.tWideFromUw) }
         } else null
-        val wantStereoVio = if (rig != null && st.stereoDepthEnabled && st.stereoSuperVins) rig else null
+        val wantStereoVio = if (rig != null && st.stereoSuperVins) rig else null
         val existing = vio
         if (existing != null && !existing.released &&
             ((existing.stereoVioCamera != null) == (wantUwCam != null)) &&
@@ -1185,7 +1184,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             inf, b.texture.surfaceTexture!!, sizes.first(), st,
             stereoRig = rig,
             stereoDualStills = rig != null && st.stereoDualStills,
-            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoLaserEnabled || st.stereoDepthEnabled),
+            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoSuperVins || st.stereoLaserEnabled || st.stereoDepthEnabled),
         )
         if (rig != null && st.stereoDepthEnabled) {
             initStereoDepthForSession(rig, sizes.first())
@@ -1343,10 +1342,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 } else {
                     baseOmega
                 }
-                val sdeForMask = if (settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true && stereoDepth.ready) {
-                    stereoDepth
-                } else null
-                val entry = activeStill.recordStill(s, poseForStill, omegaForStill, stereoDepthEngine = sdeForMask)
+                val entry = activeStill.recordStill(s, poseForStill, omegaForStill, stereoDepthEngine = null)
                 if (s.cameraIndex == 0) {
                     val pose = basePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
                     if (entry != null && pose != null) {
@@ -2399,13 +2395,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     if (stereoRig != null && settings?.stereoDualStills == true) {
                         append(" · Stereo Rig %.1fmm (Wide+UW)".format(Locale.US, stereoRig!!.baselineMm))
                     }
-                    if (stereoRig != null && settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true) {
-                        val mCnt = splat?.stereoMaskCount ?: 0
+                    if (stereoRig != null && settings?.stereoDepthEnabled == true) {
                         val seedCnt = stereoDepth.seedCloudSize()
-                        if (mCnt > 0 || seedCnt > 0) {
-                            append(" · Masks $mCnt · Seed ${seedCnt / 1000}k")
-                        } else if (stereoDepth.ready) {
-                            append(" · Stereo Masks Ready")
+                        if (seedCnt > 0) {
+                            append(" · Seed ${seedCnt / 1000}k")
                         }
                     }
                 }
@@ -2620,7 +2613,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val poseNow = processor.lastVioPose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
                     stereoDepth.lockForegroundVolumeFromLatest(poseNow)
                 }
-                if (!laserOnly && stNow.stereoSplatMasks) {
+                if (!laserOnly) {
                     stereoDepth.resetSeedCloud()
                     processor.stereoAccumulateSeedCloud = true
                 }
@@ -2824,7 +2817,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatSession = session
         lastCaptureKind = Step.SPLAT
         splatFinishedDir = null
-        if (stereoRig != null && settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true) {
+        if (stereoRig != null && settings?.stereoDepthEnabled == true) {
             stereoDepth.resetSeedCloud()
             processor.stereoAccumulateSeedCloud = true
         }

@@ -52,12 +52,11 @@ data class AppSettings(
     val stereoUwVio: Boolean = true,
     val stereoLaserEnabled: Boolean = true,
     val stereoLaserDirect: Boolean = false,
-    /** Half-res (160x120, ~77ms NPU) CREStereo depth suite: laser masking, metric AF, hybrid TSDF, splat masks. */
+    /** Half-res (160x120, ~77ms NPU) CREStereo depth suite: laser masking, metric AF, hybrid TSDF. */
     val stereoDepthEnabled: Boolean = true,
     val stereoLaserMask: Boolean = true,
     val stereoAutofocus: Boolean = true,
     val stereoHybridMesh: Boolean = true,
-    val stereoSplatMasks: Boolean = true,
     val stereoTurntableMask: Boolean = false,
     val stereoSuperVins: Boolean = true,
 ) {
@@ -229,7 +228,6 @@ data class AppSettings(
                 stereoLaserMask = p.getBoolean("stereo_laser_mask", true),
                 stereoAutofocus = p.getBoolean("stereo_autofocus", true),
                 stereoHybridMesh = p.getBoolean("stereo_hybrid_mesh", true),
-                stereoSplatMasks = p.getBoolean("stereo_splat_masks", true),
                 stereoTurntableMask = p.getBoolean("stereo_turntable_mask", false),
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
             )

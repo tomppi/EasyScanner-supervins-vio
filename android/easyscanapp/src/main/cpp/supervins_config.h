@@ -30,11 +30,23 @@ struct SuperVinsConfig {
   Eigen::Vector3d t_IC = Eigen::Vector3d::Zero();
   bool has_extrinsic = false;
 
-  // Optional stereo secondary camera (cam1) extrinsic: body_T_cam1 = inv(T_cam1_imu)
+  // Optional stereo secondary camera (cam1) extrinsic + calibrated intrinsics (640x480)
+  // body_T_cam1 = inv(T_cam1_imu)
   bool stereo_enabled = false;
   Eigen::Matrix3d R_IC1 = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_IC1 = Eigen::Vector3d::Zero();
   bool has_cam1_extrinsic = false;
+  double cam1_fx = 432.18;
+  double cam1_fy = 431.80;
+  double cam1_cx = 321.33;
+  double cam1_cy = 242.10;
+  double cam1_k1 = 0.0;
+  double cam1_k2 = 0.0;
+  double cam1_p1 = 0.0;
+  double cam1_p2 = 0.0;
+  bool has_cam1_intrinsics = false;
+  // Calibrated exposure-midpoint offset (td_cam1 - td_cam0) in seconds for synchronized stereo pairs.
+  double inter_cam_dt_sec = 0.0;
 
   // Time offset: t_imu = t_cam + td (same sign as Kalibr timeshift_cam_imu)
   double td = 0.014;
@@ -254,7 +266,7 @@ inline bool readTextFile(const std::string &path, std::string &out) {
   return !out.empty();
 }
 
-/// Parse optional supervins_stereo.yaml (stereo_enabled + T_cam1_imu for NUM_OF_CAM=2).
+/// Parse optional supervins_stereo.yaml (stereo_enabled + cam1 intrinsics/distortion + inter_cam_dt_sec + T_cam1_imu).
 inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &cfg) {
   std::istringstream iss(text);
   std::string raw;
@@ -266,6 +278,31 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
     if (clean.empty()) continue;
     if (detail::parseScalarAfterColon(clean, "stereo_enabled", v)) {
       cfg.stereo_enabled = (v >= 0.5);
+      continue;
+    }
+    if (detail::parseScalarAfterColon(clean, "inter_cam_dt_sec", v)) {
+      if (std::fabs(v) <= 0.05) cfg.inter_cam_dt_sec = v;
+      continue;
+    }
+    if (clean.rfind("cam1_intrinsics:", 0) == 0) {
+      auto vals = detail::parseBracketList(clean);
+      if (vals.size() >= 4 && vals[0] > 1.0 && vals[1] > 1.0) {
+        cfg.cam1_fx = vals[0];
+        cfg.cam1_fy = vals[1];
+        cfg.cam1_cx = vals[2];
+        cfg.cam1_cy = vals[3];
+        cfg.has_cam1_intrinsics = true;
+      }
+      continue;
+    }
+    if (clean.rfind("cam1_distortion_coeffs:", 0) == 0) {
+      auto vals = detail::parseBracketList(clean);
+      if (vals.size() >= 4) {
+        cfg.cam1_k1 = vals[0];
+        cfg.cam1_k2 = vals[1];
+        cfg.cam1_p1 = vals[2];
+        cfg.cam1_p2 = vals[3];
+      }
       continue;
     }
     if (clean.rfind("T_cam1_imu:", 0) == 0 || clean.rfind("T_cam_imu:", 0) == 0) {
@@ -293,7 +330,7 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
       cfg.has_cam1_extrinsic = true;
     }
   }
-  return cfg.stereo_enabled && cfg.has_cam1_extrinsic;
+  return cfg.stereo_enabled && cfg.has_cam1_extrinsic && cfg.has_cam1_intrinsics;
 }
 
 /// Load complete SuperVinsConfig from EasyScanner's calibration directory.

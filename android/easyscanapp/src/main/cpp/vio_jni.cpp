@@ -8,11 +8,15 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <android/log.h>
 #include <Eigen/Dense>
+#include <opencv2/calib3d/calib3d.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 
 #include "supervins/estimator/estimator.h"
 #include "supervins/estimator/parameters.h"
@@ -80,17 +84,45 @@ struct VioState {
   Eigen::Vector3d t_IC1 = Eigen::Vector3d::Zero();
   bool stereo_active = false;
 
-  // Latest half-res CREStereo metric depth snapshot (320x240) for close-range stereo SuperVINS.
-  std::mutex depth_mtx;
-  std::vector<float> stereo_depth;
-  double stereo_f_rect = 0.0;
-  Eigen::Matrix3d stereo_R_c0_r = Eigen::Matrix3d::Identity();
-  Eigen::Vector3d stereo_t_c0_r = Eigen::Vector3d::Zero();
-  double stereo_depth_ts = -1.0;
+  // Precomputed stereo rectification maps & metadata for true paired-image PyrLK stereo matching.
+  bool stereo_rect_ready = false;
+  cv::Mat rect_map0_xy;
+  cv::Mat rect_map0_interp;
+  cv::Mat rect_map1_xy;
+  cv::Mat rect_map1_interp;
+  Eigen::Matrix3d R_r0_c0 = Eigen::Matrix3d::Identity();
+  Eigen::Matrix3d R_r1_c1 = Eigen::Matrix3d::Identity();
+  double rect_fx = 0.0;
+  double rect_fy = 0.0;
+  double rect_cx = 0.0;
+  double rect_cy = 0.0;
+  double rect_p1_tx = 0.0;
+  double rect_p1_ty = 0.0;
+  bool rect_horizontal = true;
+  double inter_cam_dt_sec = 0.0;
+  std::unordered_map<int, Eigen::Vector2d> prev_cam1_un;
+  double prev_cam1_ts = -1.0;
   int last_stereo_obs = 0;
 
   std::atomic<bool> shutting_down{false};
 };
+
+inline Eigen::Matrix3d expSO3(const Eigen::Vector3d &w) {
+  const double theta = w.norm();
+  if (theta < 1e-8) {
+    Eigen::Matrix3d K;
+    K << 0.0, -w.z(), w.y(),
+         w.z(), 0.0, -w.x(),
+        -w.y(), w.x(), 0.0;
+    return Eigen::Matrix3d::Identity() + K;
+  }
+  const Eigen::Vector3d u = w / theta;
+  Eigen::Matrix3d K;
+  K << 0.0, -u.z(), u.y(),
+       u.z(), 0.0, -u.x(),
+      -u.y(), u.x(), 0.0;
+  return Eigen::Matrix3d::Identity() + std::sin(theta) * K + (1.0 - std::cos(theta)) * (K * K);
+}
 
 // Apply SuperVinsConfig to VINS-Fusion global parameter state (under global_init_mtx).
 std::mutex g_param_mtx;
@@ -98,7 +130,7 @@ std::mutex g_param_mtx;
 void applySuperVinsParametersLocked(const supervins::SuperVinsConfig &cfg) {
   clearParameters();
   USE_IMU = 1;
-  const bool use_stereo = cfg.stereo_enabled && cfg.has_cam1_extrinsic;
+  const bool use_stereo = cfg.stereo_enabled && cfg.has_cam1_extrinsic && cfg.has_cam1_intrinsics;
   NUM_OF_CAM = use_stereo ? 2 : 1;
   STEREO = use_stereo ? 1 : 0;
   MULTIPLE_THREAD = 0;
@@ -164,7 +196,58 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
   st->t_IC = cfg.t_IC;
   st->R_IC1 = cfg.R_IC1;
   st->t_IC1 = cfg.t_IC1;
-  st->stereo_active = cfg.stereo_enabled && cfg.has_cam1_extrinsic;
+  st->stereo_active = cfg.stereo_enabled && cfg.has_cam1_extrinsic && cfg.has_cam1_intrinsics;
+  st->inter_cam_dt_sec = cfg.inter_cam_dt_sec;
+  st->stereo_rect_ready = false;
+
+  if (st->stereo_active) {
+    try {
+      const Eigen::Matrix3d R_c1_c0 = cfg.R_IC1.transpose() * cfg.R_IC;
+      const Eigen::Vector3d t_c1_c0 = cfg.R_IC1.transpose() * (cfg.t_IC - cfg.t_IC1);
+      cv::Mat K0 = (cv::Mat_<double>(3, 3) << cfg.fx, 0.0, cfg.cx, 0.0, cfg.fy, cfg.cy, 0.0, 0.0, 1.0);
+      cv::Mat D0 = (cv::Mat_<double>(1, 4) << cfg.k1, cfg.k2, cfg.p1, cfg.p2);
+      cv::Mat K1 = (cv::Mat_<double>(3, 3) << cfg.cam1_fx, 0.0, cfg.cam1_cx, 0.0, cfg.cam1_fy, cfg.cam1_cy, 0.0, 0.0, 1.0);
+      cv::Mat D1 = (cv::Mat_<double>(1, 4) << cfg.cam1_k1, cfg.cam1_k2, cfg.cam1_p1, cfg.cam1_p2);
+      cv::Mat Rcv = (cv::Mat_<double>(3, 3) <<
+          R_c1_c0(0, 0), R_c1_c0(0, 1), R_c1_c0(0, 2),
+          R_c1_c0(1, 0), R_c1_c0(1, 1), R_c1_c0(1, 2),
+          R_c1_c0(2, 0), R_c1_c0(2, 1), R_c1_c0(2, 2));
+      cv::Mat tcv = (cv::Mat_<double>(3, 1) << t_c1_c0.x(), t_c1_c0.y(), t_c1_c0.z());
+      cv::Mat R0cv, R1cv, P0cv, P1cv, Qcv;
+      const cv::Size sz(CAM_W, CAM_H);
+      cv::stereoRectify(K0, D0, K1, D1, sz, Rcv, tcv, R0cv, R1cv, P0cv, P1cv, Qcv,
+                        cv::CALIB_ZERO_DISPARITY, 0.5, sz);
+      cv::initUndistortRectifyMap(K0, D0, R0cv, P0cv, sz, CV_16SC2, st->rect_map0_xy, st->rect_map0_interp);
+      cv::initUndistortRectifyMap(K1, D1, R1cv, P1cv, sz, CV_16SC2, st->rect_map1_xy, st->rect_map1_interp);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          st->R_r0_c0(r, c) = R0cv.at<double>(r, c);
+          st->R_r1_c1(r, c) = R1cv.at<double>(r, c);
+        }
+      }
+      st->rect_fx = P0cv.at<double>(0, 0);
+      st->rect_fy = P0cv.at<double>(1, 1);
+      st->rect_cx = P0cv.at<double>(0, 2);
+      st->rect_cy = P0cv.at<double>(1, 2);
+      st->rect_p1_tx = P1cv.at<double>(0, 3);
+      st->rect_p1_ty = P1cv.at<double>(1, 3);
+      st->rect_horizontal = std::fabs(st->rect_p1_tx) >= std::fabs(st->rect_p1_ty);
+      const double baseline_px_m = st->rect_horizontal ? std::fabs(st->rect_p1_tx) : std::fabs(st->rect_p1_ty);
+      if (std::isfinite(st->rect_fx) && st->rect_fx > 50.0 && baseline_px_m > 0.5) {
+        st->stereo_rect_ready = true;
+        __android_log_print(
+            ANDROID_LOG_INFO, VTAG,
+            "Stereo rectify ready: f_rect=%.1f B=%.2fmm axis=%s P1_t=%.3f interCamDt=%.2fms",
+            st->rect_fx, t_c1_c0.norm() * 1000.0,
+            st->rect_horizontal ? "X" : "Y",
+            st->rect_horizontal ? st->rect_p1_tx : st->rect_p1_ty,
+            st->inter_cam_dt_sec * 1000.0);
+      }
+    } catch (const std::exception &e) {
+      __android_log_print(ANDROID_LOG_WARN, VTAG, "stereoRectify init failed: %s", e.what());
+      st->stereo_rect_ready = false;
+    }
+  }
 
   __android_log_print(
       ANDROID_LOG_INFO, VTAG,
@@ -238,12 +321,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedImu(
   st->imu_ready.notify_one();
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
-    JNIEnv *env, jclass, jlong h, jbyteArray grayJ, jdouble ts, jfloatArray kpJ, jfloatArray descJ) {
+static jboolean feedFrameInternal(
+    JNIEnv *env, jlong h, jbyteArray gray0J, jbyteArray gray1J,
+    jdouble ts, jfloatArray kpJ, jfloatArray descJ) {
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || st->shutting_down.load(std::memory_order_relaxed) || !std::isfinite(ts)) return JNI_FALSE;
-  if (env->GetArrayLength(grayJ) != CAM_W * CAM_H) return JNI_FALSE;
+  if (!gray0J || env->GetArrayLength(gray0J) != CAM_W * CAM_H) return JNI_FALSE;
+  const bool haveGray1 = (gray1J != nullptr && env->GetArrayLength(gray1J) == CAM_W * CAM_H);
 
   const jsize kp_len = env->GetArrayLength(kpJ);
   const jsize desc_len = env->GetArrayLength(descJ);
@@ -257,20 +341,37 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
     }
 
     double td_now = 0.0;
+    Eigen::Vector3d bg_now = Eigen::Vector3d::Zero();
     {
       std::lock_guard<std::mutex> slk(st->state_mtx);
       td_now = st->current_td;
+      bg_now = st->bg;
     }
     const double target_imu_ts = ts + td_now;
 
     // Wait briefly for 480 Hz IMU thread to bracket ts + td (releasing imu_mtx while waiting).
     bool covered = false;
+    Eigen::Vector3d gyr_at_frame = bg_now;
+    bool have_gyr = false;
     {
       std::unique_lock<std::mutex> ilk(st->imu_mtx);
       covered = st->imu_ready.wait_for(ilk, std::chrono::milliseconds(18), [&] {
         return st->shutting_down.load(std::memory_order_relaxed) || st->last_imu_ts >= target_imu_ts;
       });
       covered = !st->shutting_down.load(std::memory_order_relaxed) && st->last_imu_ts >= target_imu_ts;
+      if (covered && !st->recent_imu.empty()) {
+        double best_dt = 1e9;
+        for (auto it = st->recent_imu.rbegin(); it != st->recent_imu.rend(); ++it) {
+          const double adt = std::fabs(it->ts - target_imu_ts);
+          if (adt < best_dt) {
+            best_dt = adt;
+            gyr_at_frame = it->gyr;
+            have_gyr = true;
+          } else if (it->ts < target_imu_ts - 0.025) {
+            break;
+          }
+        }
+      }
     }
     if (!covered) {
       if (++st->skipped_imu_frames % 60 == 1) {
@@ -281,10 +382,16 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
       return JNI_FALSE;
     }
 
-    cv::Mat gray(CAM_H, CAM_W, CV_8UC1);
+    cv::Mat gray0(CAM_H, CAM_W, CV_8UC1);
     std::vector<float> kp(kp_len), desc(desc_len);
-    env->GetByteArrayRegion(grayJ, 0, CAM_W * CAM_H, reinterpret_cast<jbyte *>(gray.data));
+    env->GetByteArrayRegion(gray0J, 0, CAM_W * CAM_H, reinterpret_cast<jbyte *>(gray0.data));
     if (env->ExceptionCheck()) return JNI_FALSE;
+    cv::Mat gray1;
+    if (haveGray1 && st->stereo_active && st->stereo_rect_ready) {
+      gray1.create(CAM_H, CAM_W, CV_8UC1);
+      env->GetByteArrayRegion(gray1J, 0, CAM_W * CAM_H, reinterpret_cast<jbyte *>(gray1.data));
+      if (env->ExceptionCheck()) return JNI_FALSE;
+    }
     if (n > 0) {
       env->GetFloatArrayRegion(kpJ, 0, kp_len, kp.data());
       if (env->ExceptionCheck()) return JNI_FALSE;
@@ -292,90 +399,147 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
       if (env->ExceptionCheck()) return JNI_FALSE;
     }
 
-    // Track SuperPoint features with LightGlue + 3D prediction gating + F-RANSAC + velocities.
-    auto packet = st->frontend.trackFrame(ts, gray, kp.data(), desc.data(), n, st->est->latest_predicted_pts);
+    // Track SuperPoint features on cam0 with LightGlue + 3D prediction gating + F-RANSAC + velocities.
+    auto packet = st->frontend.trackFrame(ts, gray0, kp.data(), desc.data(), n, st->est->latest_predicted_pts);
     if (packet.empty()) return JNI_FALSE;
 
-    // When Stereo + IMU SuperVINS is active, attach close-range (0.12..1.00 m) smooth CREStereo
-    // metric depth as cam_id=1 stereo observations; distant/edge/dark features stay monocular.
+    // True paired-image Stereo + IMU matching: rectify synchronized (cam0, cam1) onto a common
+    // pinhole plane (removing the Wide vs Ultrawide 1.2x focal-scale difference & distortion),
+    // match tracked cam0 features into cam1 via forward-backward PyrLK, compensate calibrated
+    // inter-camera exposure skew (inter_cam_dt_sec) with IMU gyro, and enforce strict epipolar
+    // (< 1.5 px) + depth (0.10..3.00 m) gating. Unmatched/distant features remain monocular.
     int stereoObs = 0;
-    if (st->stereo_active) {
-      std::vector<float> depthCopy;
-      double fRect = 0.0;
-      double depthTs = -1.0;
-      Eigen::Matrix3d R_c0_r = Eigen::Matrix3d::Identity();
-      Eigen::Vector3d t_c0_r = Eigen::Vector3d::Zero();
-      {
-        std::lock_guard<std::mutex> dlk(st->depth_mtx);
-        if (st->stereo_depth.size() == 320 * 240 && st->stereo_f_rect > 50.0 &&
-            std::fabs(ts - st->stereo_depth_ts) <= 0.45) {
-          depthCopy = st->stereo_depth;
-          fRect = st->stereo_f_rect;
-          depthTs = st->stereo_depth_ts;
-          R_c0_r = st->stereo_R_c0_r;
-          t_c0_r = st->stereo_t_c0_r;
-        }
-      }
-      if (!depthCopy.empty() && depthTs > 0.0) {
-        const Eigen::Matrix3d R_r_c0 = R_c0_r.transpose();
-        const Eigen::Matrix3d R_c1_c0 = st->est->ric[1].transpose() * st->est->ric[0];
-        const Eigen::Vector3d t_c1_c0 = st->est->ric[1].transpose() * (st->est->tic[0] - st->est->tic[1]);
-        constexpr int kDW = 320, kDH = 240;
-        auto sampleSmoothDepth = [&](int cx, int cy) -> float {
-          if (cx < 2 || cx >= kDW - 2 || cy < 2 || cy >= kDH - 2) return 0.0f;
-          float vals[9];
-          int nv = 0;
-          for (int dy = -1; dy <= 1; ++dy) {
-            const int row = (cy + dy) * kDW;
-            for (int dx = -1; dx <= 1; ++dx) {
-              const float z = depthCopy[row + cx + dx];
-              if (std::isfinite(z) && z >= 0.12f && z <= 1.00f) vals[nv++] = z;
-            }
-          }
-          if (nv < 7) return 0.0f;
-          std::sort(vals, vals + nv);
-          // Reject silhouette edges / depth discontinuities (> 4 cm spread across 3x3 patch).
-          if (vals[nv - 1] - vals[0] > 0.04f) return 0.0f;
-          return vals[nv / 2];
-        };
+    std::unordered_map<int, Eigen::Vector2d> next_cam1_un;
+    if (st->stereo_active && st->stereo_rect_ready && !gray1.empty()) {
+      const Eigen::Vector3d omega_imu = have_gyr ? Eigen::Vector3d(gyr_at_frame - bg_now) : Eigen::Vector3d::Zero();
+      if (omega_imu.allFinite() && omega_imu.norm() < 2.2) {
+        cv::Mat rect0, rect1;
+        cv::remap(gray0, rect0, st->rect_map0_xy, st->rect_map0_interp, cv::INTER_LINEAR, cv::BORDER_CONSTANT, 0);
+        cv::remap(gray1, rect1, st->rect_map1_xy, st->rect_map1_interp, cv::INTER_LINEAR, cv::BORDER_CONSTANT, 0);
 
-        for (auto &kv : packet) {
+        const Eigen::Vector3d omega_cam1 = st->R_IC1.transpose() * omega_imu;
+        const Eigen::Vector3d omega_r1 = st->R_r1_c1 * omega_cam1;
+        const Eigen::Matrix3d R_dt_fwd = expSO3(-omega_r1 * st->inter_cam_dt_sec);
+        const Eigen::Matrix3d R_dt_inv = expSO3(omega_r1 * st->inter_cam_dt_sec);
+
+        std::vector<int> cand_ids;
+        std::vector<cv::Point2f> pts_r0;
+        std::vector<cv::Point2f> pts_r1;
+        cand_ids.reserve(packet.size());
+        pts_r0.reserve(packet.size());
+        pts_r1.reserve(packet.size());
+
+        for (const auto &kv : packet) {
           if (kv.second.empty()) continue;
           const auto &obs0 = kv.second[0].second;
           const Eigen::Vector3d ray0(obs0[0], obs0[1], 1.0);
-          const Eigen::Vector3d rayR = R_r_c0 * ray0;
-          if (rayR.z() <= 0.1) continue;
-          int ur = (int)std::lround(fRect * (rayR.x() / rayR.z()) + kDW * 0.5);
-          int vr = (int)std::lround(fRect * (rayR.y() / rayR.z()) + kDH * 0.5);
-          float zEst = sampleSmoothDepth(ur, vr);
-          if (!(zEst > 0.0f)) continue;
-          // One-step parallax refinement accounting for baseline between cam0 and rectified-left.
-          if (t_c0_r.squaredNorm() > 1e-8) {
-            const Eigen::Vector3d pR = R_r_c0 * (ray0 * (double)zEst - t_c0_r);
-            if (pR.z() <= 0.08) continue;
-            ur = (int)std::lround(fRect * (pR.x() / pR.z()) + kDW * 0.5);
-            vr = (int)std::lround(fRect * (pR.y() / pR.z()) + kDH * 0.5);
-            zEst = sampleSmoothDepth(ur, vr);
-            if (!(zEst > 0.0f)) continue;
+          const Eigen::Vector3d p_r0 = st->R_r0_c0 * ray0;
+          if (p_r0.z() <= 0.1) continue;
+          const double u0 = st->rect_fx * (p_r0.x() / p_r0.z()) + st->rect_cx;
+          const double v0 = st->rect_fy * (p_r0.y() / p_r0.z()) + st->rect_cy;
+          if (!std::isfinite(u0) || !std::isfinite(v0) ||
+              u0 < 8.0 || u0 > CAM_W - 9.0 || v0 < 8.0 || v0 > CAM_H - 9.0) {
+            continue;
           }
-          const Eigen::Vector3d pRect((ur - kDW * 0.5) * (double)zEst / fRect,
-                                      (vr - kDH * 0.5) * (double)zEst / fRect,
-                                      (double)zEst);
-          const Eigen::Vector3d pCam0Raw = R_c0_r * pRect + t_c0_r;
-          const double zCam0 = pCam0Raw.z();
-          if (!std::isfinite(zCam0) || zCam0 < 0.12 || zCam0 > 1.00) continue;
-          // Anchor 3D point strictly on cam0's undistorted ray so cam1 encodes pure metric depth.
-          const Eigen::Vector3d pCam0 = ray0 * zCam0;
-          const Eigen::Vector3d pCam1 = R_c1_c0 * pCam0 + t_c1_c0;
-          if (!pCam1.allFinite() || pCam1.z() <= 0.08) continue;
-          Eigen::Matrix<double, 7, 1> obs1;
-          obs1 << pCam1.x() / pCam1.z(), pCam1.y() / pCam1.z(), 1.0,
-              (double)ur, (double)vr, obs0[5], obs0[6];
-          kv.second.emplace_back(1, obs1);
-          stereoObs++;
+          // Predict initial PyrLK location in rect1 accounting for inter_cam_dt_sec rotation.
+          const Eigen::Vector3d p_guess = R_dt_fwd * p_r0;
+          double ug = u0, vg = v0;
+          if (p_guess.z() > 0.1) {
+            const double tu = st->rect_fx * (p_guess.x() / p_guess.z()) + st->rect_cx;
+            const double tv = st->rect_fy * (p_guess.y() / p_guess.z()) + st->rect_cy;
+            if (std::isfinite(tu) && std::isfinite(tv) &&
+                tu >= 4.0 && tu <= CAM_W - 5.0 && tv >= 4.0 && tv <= CAM_H - 5.0) {
+              ug = tu;
+              vg = tv;
+            }
+          }
+          cand_ids.push_back(kv.first);
+          pts_r0.emplace_back((float)u0, (float)v0);
+          pts_r1.emplace_back((float)ug, (float)vg);
+        }
+
+        if (!pts_r0.empty()) {
+          std::vector<uchar> st_fwd, st_bwd;
+          std::vector<float> err_fwd, err_bwd;
+          std::vector<cv::Point2f> pts_r0_back;
+          const auto term = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 25, 0.01);
+          cv::calcOpticalFlowPyrLK(rect0, rect1, pts_r0, pts_r1, st_fwd, err_fwd,
+                                   cv::Size(21, 21), 3, term, cv::OPTFLOW_USE_INITIAL_FLOW);
+          cv::calcOpticalFlowPyrLK(rect1, rect0, pts_r1, pts_r0_back, st_bwd, err_bwd,
+                                   cv::Size(21, 21), 3, term);
+
+          const double dt_frame = (st->prev_cam1_ts > 0.0) ? (ts - st->prev_cam1_ts) : 0.0;
+          const bool valid_dt = (dt_frame > 1e-4 && dt_frame < 0.5);
+          const double p1_t = st->rect_horizontal ? st->rect_p1_tx : st->rect_p1_ty;
+          const Eigen::Matrix3d R_c1_r1 = st->R_r1_c1.transpose();
+
+          for (size_t k = 0; k < cand_ids.size(); ++k) {
+            if (!st_fwd[k] || !st_bwd[k]) continue;
+            const cv::Point2f &p0 = pts_r0[k];
+            const cv::Point2f &p1 = pts_r1[k];
+            const cv::Point2f &pb = pts_r0_back[k];
+            if (!std::isfinite(p1.x) || !std::isfinite(p1.y) ||
+                p1.x < 4.0f || p1.x > CAM_W - 5.0f || p1.y < 4.0f || p1.y > CAM_H - 5.0f) {
+              continue;
+            }
+            const float fbx = pb.x - p0.x;
+            const float fby = pb.y - p0.y;
+            if (fbx * fbx + fby * fby > 0.75f * 0.75f) continue;
+
+            // Unproject rect1 match and de-rotate by +omega_r1 * inter_cam_dt_sec to align with cam0 time.
+            const Eigen::Vector3d ray_r1(
+                ((double)p1.x - st->rect_cx) / st->rect_fx,
+                ((double)p1.y - st->rect_cy) / st->rect_fy,
+                1.0);
+            const Eigen::Vector3d ray_r1_sync = R_dt_inv * ray_r1;
+            if (!ray_r1_sync.allFinite() || ray_r1_sync.z() <= 0.1) continue;
+            const double u1_sync = st->rect_fx * (ray_r1_sync.x() / ray_r1_sync.z()) + st->rect_cx;
+            const double v1_sync = st->rect_fy * (ray_r1_sync.y() / ray_r1_sync.z()) + st->rect_cy;
+
+            // Strict epipolar residual & disparity/depth sanity (0.10..3.00 m, >= 1.5 px disparity).
+            const double epi_err = st->rect_horizontal ? std::fabs(v1_sync - (double)p0.y)
+                                                       : std::fabs(u1_sync - (double)p0.x);
+            if (epi_err > 1.5) continue;
+            const double disp = st->rect_horizontal ? (u1_sync - (double)p0.x)
+                                                    : (v1_sync - (double)p0.y);
+            if (disp * p1_t <= 0.0 || std::fabs(disp) < 1.5) continue;
+            const double depth_m = p1_t / disp;
+            if (!std::isfinite(depth_m) || depth_m < 0.10 || depth_m > 3.00) continue;
+
+            // Map synced rectified ray back into cam1 undistorted normalized plane.
+            const Eigen::Vector3d p_c1 = R_c1_r1 * ray_r1_sync;
+            if (!p_c1.allFinite() || p_c1.z() <= 0.1) continue;
+            const double xn1 = p_c1.x() / p_c1.z();
+            const double yn1 = p_c1.y() / p_c1.z();
+            if (!std::isfinite(xn1) || !std::isfinite(yn1) || std::fabs(xn1) > 2.5 || std::fabs(yn1) > 2.5) {
+              continue;
+            }
+
+            const int fid = cand_ids[k];
+            double vx1 = 0.0, vy1 = 0.0;
+            if (valid_dt) {
+              auto pit = st->prev_cam1_un.find(fid);
+              if (pit != st->prev_cam1_un.end()) {
+                vx1 = std::clamp((xn1 - pit->second.x()) / dt_frame, -5.0, 5.0);
+                vy1 = std::clamp((yn1 - pit->second.y()) / dt_frame, -5.0, 5.0);
+              }
+            }
+            next_cam1_un[fid] = Eigen::Vector2d(xn1, yn1);
+
+            Eigen::Matrix<double, 7, 1> obs1;
+            obs1 << xn1, yn1, 1.0, u1_sync, v1_sync, vx1, vy1;
+            packet[fid].emplace_back(1, obs1);
+            stereoObs++;
+          }
         }
       }
+      st->prev_cam1_un = std::move(next_cam1_un);
+      st->prev_cam1_ts = ts;
       st->last_stereo_obs = stereoObs;
+    } else if (st->stereo_active) {
+      st->prev_cam1_un.clear();
+      st->prev_cam1_ts = -1.0;
+      st->last_stereo_obs = 0;
     }
 
     const double prev_before = st->est->prevTime;
@@ -426,37 +590,17 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
   }
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedStereoDepth(
-    JNIEnv *env, jclass, jlong h,
-    jfloatArray depthJ, jdouble fRectPx,
-    jdoubleArray rCam0FromRectLJ, jdoubleArray tCam0FromRectLJ, jdouble tsSec) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !st->stereo_active) return;
-  if (!depthJ || !rCam0FromRectLJ || !tCam0FromRectLJ || !std::isfinite(fRectPx) || fRectPx <= 50.0) return;
-  if (env->GetArrayLength(depthJ) != 320 * 240) return;
-  if (env->GetArrayLength(rCam0FromRectLJ) < 9 || env->GetArrayLength(tCam0FromRectLJ) < 3) return;
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
+    JNIEnv *env, jclass, jlong h, jbyteArray grayJ, jdouble ts, jfloatArray kpJ, jfloatArray descJ) {
+  return feedFrameInternal(env, h, grayJ, nullptr, ts, kpJ, descJ);
+}
 
-  double rArr[9], tArr[3];
-  env->GetDoubleArrayRegion(rCam0FromRectLJ, 0, 9, rArr);
-  env->GetDoubleArrayRegion(tCam0FromRectLJ, 0, 3, tArr);
-  std::vector<float> buf(320 * 240);
-  env->GetFloatArrayRegion(depthJ, 0, 320 * 240, buf.data());
-  if (env->ExceptionCheck()) return;
-
-  Eigen::Matrix3d R;
-  R << rArr[0], rArr[1], rArr[2],
-       rArr[3], rArr[4], rArr[5],
-       rArr[6], rArr[7], rArr[8];
-  Eigen::Vector3d t(tArr[0], tArr[1], tArr[2]);
-  if (!R.allFinite() || !t.allFinite()) return;
-
-  std::lock_guard<std::mutex> dlk(st->depth_mtx);
-  st->stereo_depth = std::move(buf);
-  st->stereo_f_rect = fRectPx;
-  st->stereo_R_c0_r = R;
-  st->stereo_t_c0_r = t;
-  st->stereo_depth_ts = tsSec;
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedStereoFrame(
+    JNIEnv *env, jclass, jlong h, jbyteArray gray0J, jbyteArray gray1J,
+    jdouble ts, jfloatArray kpJ, jfloatArray descJ) {
+  return feedFrameInternal(env, h, gray0J, gray1J, ts, kpJ, descJ);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

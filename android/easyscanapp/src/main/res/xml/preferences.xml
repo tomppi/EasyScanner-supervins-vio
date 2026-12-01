@@ -110,12 +110,6 @@
             android:dependency="stereo_depth_enabled"
             android:defaultValue="true" />
         <SwitchPreferenceCompat
-            android:key="stereo_splat_masks"
-            android:title="Instant Splat masks &amp; metric seed cloud"
-            android:summary="Save masks/&lt;photo&gt;.png per still and export stereo_init.ply for fast Cross3DGS without U2Net"
-            android:dependency="stereo_depth_enabled"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
             android:key="stereo_turntable_mask"
             android:title="Markerless turntable background mask"
             android:summary="Suppress stationary room VIO features outside the foreground stereo mask when scanning on a turntable"
@@ -124,8 +118,8 @@
         <SwitchPreferenceCompat
             android:key="stereo_supervins"
             android:title="Stereo + IMU SuperVINS (instant metric VIO)"
-            android:summary="Enable 2-camera Stereo+IMU SuperVINS using close-range CREStereo depth (0.12–1.0 m) for fast scale lock and lower drift"
-            android:dependency="stereo_depth_enabled"
+            android:summary="Enable 2-camera Stereo+IMU SuperVINS matching live synchronized Wide + Ultrawide frames for fast scale lock and lower drift"
+            android:dependency="stereo_rig_enabled"
             android:defaultValue="true" />
     </PreferenceCategory>
 

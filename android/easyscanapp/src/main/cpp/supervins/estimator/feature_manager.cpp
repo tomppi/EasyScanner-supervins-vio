@@ -229,36 +229,57 @@ bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P,
     R_initial = R.inverse();
     P_initial = -(R_initial * P);
 
-    //printf("pnp size %d \n",(int)pts2D.size() );
-    if (int(pts2D.size()) < 4)
+    if (int(pts2D.size()) < 6)
     {
-        printf("feature tracking not enough, please slowly move you device! \n");
         return false;
     }
     cv::Mat r, rvec, t, D, tmp_r;
     cv::eigen2cv(R_initial, tmp_r);
     cv::Rodrigues(tmp_r, rvec);
     cv::eigen2cv(P_initial, t);
-    cv::Mat K = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);  
-    bool pnp_succ;
-    pnp_succ = cv::solvePnP(pts3D, pts2D, K, D, rvec, t, 1);
-    //pnp_succ = solvePnPRansac(pts3D, pts2D, K, D, rvec, t, true, 100, 8.0 / focalLength, 0.99, inliers);
-
-    if(!pnp_succ)
+    cv::Mat K = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
+    cv::Mat inliers;
+    const double reprojThresh = 4.0 / std::max(150.0, FOCAL_LENGTH);
+    bool pnp_succ = cv::solvePnPRansac(
+        pts3D, pts2D, K, D, rvec, t, true, 100, (float)reprojThresh, 0.99, inliers, cv::SOLVEPNP_EPNP);
+    if (!pnp_succ || inliers.rows < 6)
     {
-        printf("pnp failed ! \n");
         return false;
     }
+    // Refine on RANSAC inliers only so outliers never corrupt stereo+IMU init poses.
+    vector<cv::Point3f> inlier3D;
+    vector<cv::Point2f> inlier2D;
+    inlier3D.reserve((size_t)inliers.rows);
+    inlier2D.reserve((size_t)inliers.rows);
+    for (int k = 0; k < inliers.rows; ++k)
+    {
+        const int idx = inliers.at<int>(k, 0);
+        if (idx >= 0 && idx < (int)pts3D.size())
+        {
+            inlier3D.push_back(pts3D[idx]);
+            inlier2D.push_back(pts2D[idx]);
+        }
+    }
+    if ((int)inlier3D.size() >= 6)
+    {
+        cv::solvePnP(inlier3D, inlier2D, K, D, rvec, t, true, cv::SOLVEPNP_ITERATIVE);
+    }
+
     cv::Rodrigues(rvec, r);
-    //cout << "r " << endl << r << endl;
     Eigen::MatrixXd R_pnp;
     cv::cv2eigen(r, R_pnp);
     Eigen::MatrixXd T_pnp;
     cv::cv2eigen(t, T_pnp);
 
     // cam_T_w ---> w_T_cam
-    R = R_pnp.transpose();
-    P = R * (-T_pnp);
+    Eigen::Matrix3d R_out = R_pnp.transpose();
+    Eigen::Vector3d P_out = R_out * (-T_pnp);
+    if (!R_out.allFinite() || !P_out.allFinite() || (P_out - P).norm() > 1.5)
+    {
+        return false;
+    }
+    R = R_out;
+    P = P_out;
 
     return true;
 }

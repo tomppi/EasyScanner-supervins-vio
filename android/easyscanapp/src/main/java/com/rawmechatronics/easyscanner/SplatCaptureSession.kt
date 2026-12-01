@@ -153,11 +153,8 @@ class SplatCaptureSession(
         }
         val outFile = File(photosDir, name)
         outFile.writeBytes(still.jpeg)
-        if (camIdx == 0 && stereoDepthEngine != null) {
-            if (stereoDepthEngine.writeForegroundMaskPng(File(masksDir, "$name.png"))) {
-                synchronized(lock) { stereoMaskCount++ }
-            }
-        }
+        @Suppress("UNUSED_VARIABLE")
+        val unusedStereoEngine = stereoDepthEngine
 
         val poseCopy = vioPose16?.takeIf { it.size == 16 }?.copyOf()
         val omegaCopy = omegaCam?.takeIf { it.size == 3 && it.all(Float::isFinite) }?.copyOf()

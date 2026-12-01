@@ -52,14 +52,14 @@ internal object NativeLib {
         omegaCam: DoubleArray, velCam: DoubleArray,
     ): Boolean
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
-    @JvmStatic external fun nativeVioFeedStereoDepth(
+    @JvmStatic external fun nativeVioFeedStereoFrame(
         handle: Long,
-        depthMeters320x240: FloatArray,
-        fRectPx: Double,
-        rCam0FromRectL9: DoubleArray,
-        tCam0FromRectL3: DoubleArray,
-        timestampSec: Double,
-    )
+        gray0_640x480: ByteArray,
+        gray1_640x480: ByteArray,
+        tsSec: Double,
+        kp: FloatArray,
+        desc: FloatArray,
+    ): Boolean
 
     // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).
     @JvmStatic external fun nativeTagCreate(tagSizeMm: Double): Long

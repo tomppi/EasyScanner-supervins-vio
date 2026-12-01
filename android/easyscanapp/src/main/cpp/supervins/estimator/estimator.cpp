@@ -136,8 +136,10 @@ void Estimator::setParameter()
     }
     f_manager.setRic(ric);
     ProjectionTwoFrameOneCamFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Matrix2d::Identity();
-    ProjectionTwoFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Matrix2d::Identity();
-    ProjectionOneFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Matrix2d::Identity();
+    // Smartphone stereo baseline (~15 mm) benefits from a balanced 2.5 px stereo noise model
+    // so stereo pins metric scale without overpowering 480 Hz IMU pre-integration.
+    ProjectionTwoFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 2.5 * Matrix2d::Identity();
+    ProjectionOneFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 2.5 * Matrix2d::Identity();
     td = TD;
     g = G;
     cout << "set g " << g.transpose() << endl;
@@ -517,30 +519,58 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 {
                     if (it_per_id.estimated_depth > 0) triangulated++;
                 }
-                if (triangulated >= 6)
+                bool stereoInitOk = false;
+                if (triangulated >= 8)
                 {
-                    map<double, ImageFrame>::iterator frame_it;
-                    int i = 0;
-                    for (frame_it = all_image_frame.begin(); frame_it != all_image_frame.end() && i <= WINDOW_SIZE; frame_it++)
-                    {
-                        frame_it->second.R = Rs[i];
-                        frame_it->second.T = Ps[i];
-                        i++;
-                    }
-                    solveGyroscopeBias(all_image_frame, Bgs);
+                    // Align all_image_frame strictly by window timestamp Headers[k] so sliding before
+                    // init never desyncs Rs[k] from IMU pre-integration segments.
+                    map<double, ImageFrame> window_frames;
+                    int matched = 0;
                     for (int k = 0; k <= WINDOW_SIZE; k++)
                     {
-                        pre_integrations[k]->repropagate(Vector3d::Zero(), Bgs[k]);
+                        auto it = all_image_frame.find(Headers[k]);
+                        if (it != all_image_frame.end())
+                        {
+                            it->second.R = Rs[k];
+                            it->second.T = Ps[k];
+                            window_frames.insert(*it);
+                            matched++;
+                        }
                     }
-                    optimization();
-                    updateLatestStates();
-                    solver_flag = NON_LINEAR;
-                    slideWindow();
-                    ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated)", triangulated);
+                    if (matched == WINDOW_SIZE + 1)
+                    {
+                        Vector3d bgBackup[WINDOW_SIZE + 1];
+                        for (int k = 0; k <= WINDOW_SIZE; k++) bgBackup[k] = Bgs[k];
+                        solveGyroscopeBias(window_frames, Bgs);
+                        if (Bgs[0].allFinite() && Bgs[0].norm() < 0.25)
+                        {
+                            for (int k = 0; k <= WINDOW_SIZE; k++)
+                            {
+                                pre_integrations[k]->repropagate(Vector3d::Zero(), Bgs[k]);
+                            }
+                            optimization();
+                            if (Ps[WINDOW_SIZE].allFinite() && Vs[WINDOW_SIZE].allFinite() &&
+                                Rs[WINDOW_SIZE].allFinite() &&
+                                Bas[WINDOW_SIZE].norm() < 1.5 &&
+                                Bgs[WINDOW_SIZE].norm() < 0.25 &&
+                                Vs[WINDOW_SIZE].norm() < 3.0)
+                            {
+                                updateLatestStates();
+                                solver_flag = NON_LINEAR;
+                                slideWindow();
+                                stereoInitOk = true;
+                                ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated)", triangulated);
+                            }
+                        }
+                        if (!stereoInitOk)
+                        {
+                            for (int k = 0; k <= WINDOW_SIZE; k++) Bgs[k] = bgBackup[k];
+                        }
+                    }
                 }
-                else
+                if (!stereoInitOk)
                 {
-                    // Dark/distant startup with no stereo depth yet: fall back to monocular SFM init.
+                    // Distant/low-parallax startup or noisy stereo init: fall back to monocular SFM init.
                     bool monoOk = (ESTIMATE_EXTRINSIC != 2 && (header - initial_timestamp) > 0.1)
                         ? initialStructure() : false;
                     initial_timestamp = header;
