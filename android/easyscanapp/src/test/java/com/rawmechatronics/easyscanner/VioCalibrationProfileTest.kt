@@ -52,4 +52,49 @@ cam0:
     fun refusesEmpty() {
         assertTrue(!VioCalibrationProfile.validate("").ok)
     }
+
+    @Test
+    fun parsesStereoKalibrCamchainImucamYaml() {
+        val stereoYaml = """
+%YAML:1.0
+
+cam0:
+  T_cam_imu:
+    - [0.0, -1.0, 0.0, -0.002]
+    - [-1.0, 0.0, 0.0, 0.007]
+    - [0.0, 0.0, -1.0, -0.001]
+    - [0.0, 0.0, 0.0, 1.0]
+  camera_model: pinhole
+  distortion_coeffs: [0.1, -0.2, 0.0, 0.0]
+  intrinsics: [648.0, 648.0, 480.0, 360.0]
+  resolution: [960, 720]
+  timeshift_cam_imu: 0.012
+
+cam1:
+  T_cam_imu:
+    - [0.0, -1.0, 0.0, -0.017]
+    - [-1.0, 0.0, 0.0, 0.007]
+    - [0.0, 0.0, -1.0, -0.001]
+    - [0.0, 0.0, 0.0, 1.0]
+  T_cn_cnm1:
+    - [1.0, 0.0, 0.0, -0.015]
+    - [0.0, 1.0, 0.0, 0.0]
+    - [0.0, 0.0, 1.0, 0.0]
+    - [0.0, 0.0, 0.0, 1.0]
+  camera_model: pinhole
+  distortion_coeffs: [-0.05, 0.02, 0.0, 0.0]
+  intrinsics: [580.0, 580.0, 320.0, 240.0]
+  resolution: [640, 480]
+  timeshift_cam_imu: 0.011
+"""
+        val parsed = VioCalibrationProfile.parseStereoKalibrYaml(stereoYaml)
+        assertTrue("Expected valid stereo Kalibr YAML", parsed != null)
+        parsed!!
+        assertEquals(648.0, parsed.cam0.fx, 1e-6)
+        assertEquals(580.0, parsed.cam1.fx, 1e-6)
+        assertEquals(0.015, parsed.baselineMeters, 1e-6)
+        assertEquals(0.0, parsed.relativeAngleDeg, 1e-4)
+        assertEquals(0.015, parsed.tCam0FromCam1[3], 1e-6)
+        assertTrue(VioCalibrationProfile.validate(parsed.cam1.rawSectionYaml).ok)
+    }
 }

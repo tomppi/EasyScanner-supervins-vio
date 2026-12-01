@@ -59,6 +59,7 @@ data class AppSettings(
     val stereoHybridMesh: Boolean = true,
     val stereoSplatMasks: Boolean = true,
     val stereoTurntableMask: Boolean = false,
+    val stereoSuperVins: Boolean = true,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -230,6 +231,7 @@ data class AppSettings(
                 stereoHybridMesh = p.getBoolean("stereo_hybrid_mesh", true),
                 stereoSplatMasks = p.getBoolean("stereo_splat_masks", true),
                 stereoTurntableMask = p.getBoolean("stereo_turntable_mask", false),
+                stereoSuperVins = p.getBoolean("stereo_supervins", true),
             )
         }
 

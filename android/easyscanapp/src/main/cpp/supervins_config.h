@@ -30,6 +30,12 @@ struct SuperVinsConfig {
   Eigen::Vector3d t_IC = Eigen::Vector3d::Zero();
   bool has_extrinsic = false;
 
+  // Optional stereo secondary camera (cam1) extrinsic: body_T_cam1 = inv(T_cam1_imu)
+  bool stereo_enabled = false;
+  Eigen::Matrix3d R_IC1 = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_IC1 = Eigen::Vector3d::Zero();
+  bool has_cam1_extrinsic = false;
+
   // Time offset: t_imu = t_cam + td (same sign as Kalibr timeshift_cam_imu)
   double td = 0.014;
   int estimate_td = 1;
@@ -248,6 +254,48 @@ inline bool readTextFile(const std::string &path, std::string &out) {
   return !out.empty();
 }
 
+/// Parse optional supervins_stereo.yaml (stereo_enabled + T_cam1_imu for NUM_OF_CAM=2).
+inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &cfg) {
+  std::istringstream iss(text);
+  std::string raw;
+  bool in_pose = false;
+  std::vector<std::vector<double>> pose_rows;
+  double v = 0.0;
+  while (std::getline(iss, raw)) {
+    const std::string clean = detail::trim(detail::stripComment(raw));
+    if (clean.empty()) continue;
+    if (detail::parseScalarAfterColon(clean, "stereo_enabled", v)) {
+      cfg.stereo_enabled = (v >= 0.5);
+      continue;
+    }
+    if (clean.rfind("T_cam1_imu:", 0) == 0 || clean.rfind("T_cam_imu:", 0) == 0) {
+      in_pose = true;
+      pose_rows.clear();
+      continue;
+    }
+    if (in_pose) {
+      if (clean.rfind("- [", 0) == 0) {
+        auto vals = detail::parseBracketList(clean);
+        if (vals.size() >= 4) pose_rows.push_back(vals);
+        if (pose_rows.size() == 4) in_pose = false;
+        continue;
+      } else {
+        in_pose = false;
+      }
+    }
+  }
+  if (pose_rows.size() >= 3) {
+    Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 4; ++c) T(r, c) = pose_rows[r][c];
+    }
+    if (invertKalibrTcamImu(T, cfg.R_IC1, cfg.t_IC1)) {
+      cfg.has_cam1_extrinsic = true;
+    }
+  }
+  return cfg.stereo_enabled && cfg.has_cam1_extrinsic;
+}
+
 /// Load complete SuperVinsConfig from EasyScanner's calibration directory.
 inline bool loadSuperVinsConfigFromDir(const std::string &config_dir, SuperVinsConfig &cfg) {
   std::string txt;
@@ -256,6 +304,9 @@ inline bool loadSuperVinsConfigFromDir(const std::string &config_dir, SuperVinsC
   }
   if (readTextFile(config_dir + "/kalibr_imu_chain.yaml", txt)) {
     parseKalibrImuYaml(txt, cfg);
+  }
+  if (readTextFile(config_dir + "/supervins_stereo.yaml", txt)) {
+    parseSuperVinsStereoYaml(txt, cfg);
   }
   if (!readTextFile(config_dir + "/kalibr_imucam_chain.yaml", txt)) {
     return false;

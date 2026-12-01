@@ -109,6 +109,14 @@ class CalibrationActivity : android.app.Activity() {
             Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
             return
         }
+        // Auto-detect stereo Kalibr camchain-imucam.yaml (cam0 + cam1 + T_cn_cnm1) and install both lenses + rig extrinsics in one tap!
+        val stereoProfile = VioCalibrationProfile.parseStereoKalibrYaml(trimmed)
+        if (stereoProfile != null) {
+            val msg = applyLoadedStereoKalibr(trimmed, stereoProfile)
+            body.text = msg + "\n\n" + describe()
+            Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+            return
+        }
         val looksUltrawide = detectUltrawideProfile(trimmed)
         val choices = arrayOf(
             if (!looksUltrawide) "Wide lens (Primary — detected)" else "Wide lens (Primary)",
@@ -196,6 +204,58 @@ class CalibrationActivity : android.app.Activity() {
             sb.toString()
         } catch (e: Exception) {
             "Load failed while writing the profile: " + (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun applyLoadedStereoKalibr(
+        fullYaml: String,
+        p: VioCalibrationProfile.StereoKalibrProfile,
+    ): String {
+        val dir = File(filesDir, "openvins-config").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        fun backupAndWrite(file: File, content: String) {
+            if (file.exists()) {
+                runCatching { file.copyTo(File(file.parentFile, "${file.name}.bak-$stamp"), overwrite = true) }
+            }
+            file.writeText(content)
+        }
+        fun camJson(c: VioCalibrationProfile.CamSection, role: String): JSONObject = JSONObject().apply {
+            put("fx", c.fx); put("fy", c.fy); put("cx", c.cx); put("cy", c.cy)
+            put("dist", org.json.JSONArray(c.dist.toList()))
+            put("width", c.width); put("height", c.height)
+            put("calibrated", true)
+            put("lens_role", role)
+            put("source", "kalibr_stereo")
+        }
+        return try {
+            backupAndWrite(File(dir, "kalibr_imucam_chain_stereo.yaml"), fullYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain.yaml"), p.cam0.rawSectionYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_wide.yaml"), p.cam0.rawSectionYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_uw.yaml"), p.cam1.rawSectionYaml)
+            backupAndWrite(File(filesDir, "live_intrinsics.json"), camJson(p.cam0, "wide").toString(2))
+            backupAndWrite(File(filesDir, "live_intrinsics_uw.json"), camJson(p.cam1, "ultrawide").toString(2))
+            val extJson = JSONObject().apply {
+                put("source", "kalibr_stereo")
+                put("baseline_meters", p.baselineMeters)
+                put("relative_angle_deg", p.relativeAngleDeg)
+                put("t_wide_from_uw", org.json.JSONArray(p.tCam0FromCam1.toList()))
+                put("t_uw_from_wide", org.json.JSONArray(p.tCam1FromCam0.toList()))
+            }
+            backupAndWrite(File(filesDir, "stereo_extrinsics.json"), extJson.toString(2))
+            String.format(
+                Locale.US,
+                "Loaded STEREO Kalibr camera-IMU calibration (Wide + Ultrawide)!\n" +
+                    "  cam0 (Wide): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
+                    "  cam1 (UW):   %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
+                    "  baseline: %.2f mm · angle: %.2f°\n" +
+                    "  saved kalibr_imucam_chain_stereo.yaml, live_intrinsics[_uw].json, stereo_extrinsics.json\n" +
+                    "  Restart EasyScanner to apply across CREStereo, Stereo Laser, and Stereo SuperVINS.",
+                p.cam0.width, p.cam0.height, p.cam0.fx, p.cam0.fy, p.cam0.timeshiftS * 1000.0,
+                p.cam1.width, p.cam1.height, p.cam1.fx, p.cam1.fy, p.cam1.timeshiftS * 1000.0,
+                p.baselineMeters * 1000.0, p.relativeAngleDeg,
+            )
+        } catch (e: Exception) {
+            "Load failed while writing stereo Kalibr profile: " + (e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -355,6 +415,16 @@ class CalibrationActivity : android.app.Activity() {
             sb.append("  dist %s  size %dx%d\n".format(
                 uwCam.optJSONArray("dist")?.toString() ?: "?",
                 uwCam.optInt("width"), uwCam.optInt("height")))
+        }
+        val stereoExt = readJson(File(filesDir, "stereo_extrinsics.json"))
+        if (stereoExt != null) {
+            sb.append("\nCalibrated Stereo Rig Extrinsics (stereo_extrinsics.json)\n")
+            sb.append("  baseline %.2f mm  angle %.2f°  source %s\n".format(
+                Locale.US,
+                stereoExt.optDouble("baseline_meters") * 1000.0,
+                stereoExt.optDouble("relative_angle_deg"),
+                stereoExt.optString("source", "kalibr_stereo"),
+            ))
         }
         val uwYaml = yamlLines("kalibr_imucam_chain_uw.yaml")
         if (uwYaml.isNotEmpty()) {

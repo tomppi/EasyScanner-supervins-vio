@@ -76,6 +76,18 @@ struct VioState {
   Eigen::Vector3d ba = Eigen::Vector3d::Zero();
   Eigen::Matrix3d R_IC = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_IC = Eigen::Vector3d::Zero();
+  Eigen::Matrix3d R_IC1 = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_IC1 = Eigen::Vector3d::Zero();
+  bool stereo_active = false;
+
+  // Latest half-res CREStereo metric depth snapshot (320x240) for close-range stereo SuperVINS.
+  std::mutex depth_mtx;
+  std::vector<float> stereo_depth;
+  double stereo_f_rect = 0.0;
+  Eigen::Matrix3d stereo_R_c0_r = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d stereo_t_c0_r = Eigen::Vector3d::Zero();
+  double stereo_depth_ts = -1.0;
+  int last_stereo_obs = 0;
 
   std::atomic<bool> shutting_down{false};
 };
@@ -86,8 +98,9 @@ std::mutex g_param_mtx;
 void applySuperVinsParametersLocked(const supervins::SuperVinsConfig &cfg) {
   clearParameters();
   USE_IMU = 1;
-  NUM_OF_CAM = 1;
-  STEREO = 0;
+  const bool use_stereo = cfg.stereo_enabled && cfg.has_cam1_extrinsic;
+  NUM_OF_CAM = use_stereo ? 2 : 1;
+  STEREO = use_stereo ? 1 : 0;
   MULTIPLE_THREAD = 0;
   ROW = cfg.height;
   COL = cfg.width;
@@ -110,6 +123,10 @@ void applySuperVinsParametersLocked(const supervins::SuperVinsConfig &cfg) {
   TD = cfg.td;
   RIC.push_back(cfg.R_IC);
   TIC.push_back(cfg.t_IC);
+  if (use_stereo) {
+    RIC.push_back(cfg.R_IC1);
+    TIC.push_back(cfg.t_IC1);
+  }
 }
 
 bool buildSystem(VioState *st, const std::string &config_dir) {
@@ -145,11 +162,15 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
   st->current_td = cfg.td;
   st->R_IC = cfg.R_IC;
   st->t_IC = cfg.t_IC;
+  st->R_IC1 = cfg.R_IC1;
+  st->t_IC1 = cfg.t_IC1;
+  st->stereo_active = cfg.stereo_enabled && cfg.has_cam1_extrinsic;
 
   __android_log_print(
       ANDROID_LOG_INFO, VTAG,
-      "SuperVINS created: K=[%.1f,%.1f,%.1f,%.1f] dist=[%.3f,%.3f,%.4f,%.4f] td=%.4fs(est=%d) "
+      "SuperVINS created (stereo=%d): K=[%.1f,%.1f,%.1f,%.1f] dist=[%.3f,%.3f,%.4f,%.4f] td=%.4fs(est=%d) "
       "acc_n=%.3f gyr_n=%.4f R_IC=[%.3f,%.3f,%.3f; %.3f,%.3f,%.3f; %.3f,%.3f,%.3f] t_IC=[%.4f,%.4f,%.4f]",
+      st->stereo_active ? 1 : 0,
       cfg.fx, cfg.fy, cfg.cx, cfg.cy, cfg.k1, cfg.k2, cfg.p1, cfg.p2,
       cfg.td, cfg.estimate_td, cfg.acc_n, cfg.gyr_n,
       cfg.R_IC(0, 0), cfg.R_IC(0, 1), cfg.R_IC(0, 2),
@@ -275,6 +296,88 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
     auto packet = st->frontend.trackFrame(ts, gray, kp.data(), desc.data(), n, st->est->latest_predicted_pts);
     if (packet.empty()) return JNI_FALSE;
 
+    // When Stereo + IMU SuperVINS is active, attach close-range (0.12..1.00 m) smooth CREStereo
+    // metric depth as cam_id=1 stereo observations; distant/edge/dark features stay monocular.
+    int stereoObs = 0;
+    if (st->stereo_active) {
+      std::vector<float> depthCopy;
+      double fRect = 0.0;
+      double depthTs = -1.0;
+      Eigen::Matrix3d R_c0_r = Eigen::Matrix3d::Identity();
+      Eigen::Vector3d t_c0_r = Eigen::Vector3d::Zero();
+      {
+        std::lock_guard<std::mutex> dlk(st->depth_mtx);
+        if (st->stereo_depth.size() == 320 * 240 && st->stereo_f_rect > 50.0 &&
+            std::fabs(ts - st->stereo_depth_ts) <= 0.45) {
+          depthCopy = st->stereo_depth;
+          fRect = st->stereo_f_rect;
+          depthTs = st->stereo_depth_ts;
+          R_c0_r = st->stereo_R_c0_r;
+          t_c0_r = st->stereo_t_c0_r;
+        }
+      }
+      if (!depthCopy.empty() && depthTs > 0.0) {
+        const Eigen::Matrix3d R_r_c0 = R_c0_r.transpose();
+        const Eigen::Matrix3d R_c1_c0 = st->est->ric[1].transpose() * st->est->ric[0];
+        const Eigen::Vector3d t_c1_c0 = st->est->ric[1].transpose() * (st->est->tic[0] - st->est->tic[1]);
+        constexpr int kDW = 320, kDH = 240;
+        auto sampleSmoothDepth = [&](int cx, int cy) -> float {
+          if (cx < 2 || cx >= kDW - 2 || cy < 2 || cy >= kDH - 2) return 0.0f;
+          float vals[9];
+          int nv = 0;
+          for (int dy = -1; dy <= 1; ++dy) {
+            const int row = (cy + dy) * kDW;
+            for (int dx = -1; dx <= 1; ++dx) {
+              const float z = depthCopy[row + cx + dx];
+              if (std::isfinite(z) && z >= 0.12f && z <= 1.00f) vals[nv++] = z;
+            }
+          }
+          if (nv < 7) return 0.0f;
+          std::sort(vals, vals + nv);
+          // Reject silhouette edges / depth discontinuities (> 4 cm spread across 3x3 patch).
+          if (vals[nv - 1] - vals[0] > 0.04f) return 0.0f;
+          return vals[nv / 2];
+        };
+
+        for (auto &kv : packet) {
+          if (kv.second.empty()) continue;
+          const auto &obs0 = kv.second[0].second;
+          const Eigen::Vector3d ray0(obs0[0], obs0[1], 1.0);
+          const Eigen::Vector3d rayR = R_r_c0 * ray0;
+          if (rayR.z() <= 0.1) continue;
+          int ur = (int)std::lround(fRect * (rayR.x() / rayR.z()) + kDW * 0.5);
+          int vr = (int)std::lround(fRect * (rayR.y() / rayR.z()) + kDH * 0.5);
+          float zEst = sampleSmoothDepth(ur, vr);
+          if (!(zEst > 0.0f)) continue;
+          // One-step parallax refinement accounting for baseline between cam0 and rectified-left.
+          if (t_c0_r.squaredNorm() > 1e-8) {
+            const Eigen::Vector3d pR = R_r_c0 * (ray0 * (double)zEst - t_c0_r);
+            if (pR.z() <= 0.08) continue;
+            ur = (int)std::lround(fRect * (pR.x() / pR.z()) + kDW * 0.5);
+            vr = (int)std::lround(fRect * (pR.y() / pR.z()) + kDH * 0.5);
+            zEst = sampleSmoothDepth(ur, vr);
+            if (!(zEst > 0.0f)) continue;
+          }
+          const Eigen::Vector3d pRect((ur - kDW * 0.5) * (double)zEst / fRect,
+                                      (vr - kDH * 0.5) * (double)zEst / fRect,
+                                      (double)zEst);
+          const Eigen::Vector3d pCam0Raw = R_c0_r * pRect + t_c0_r;
+          const double zCam0 = pCam0Raw.z();
+          if (!std::isfinite(zCam0) || zCam0 < 0.12 || zCam0 > 1.00) continue;
+          // Anchor 3D point strictly on cam0's undistorted ray so cam1 encodes pure metric depth.
+          const Eigen::Vector3d pCam0 = ray0 * zCam0;
+          const Eigen::Vector3d pCam1 = R_c1_c0 * pCam0 + t_c1_c0;
+          if (!pCam1.allFinite() || pCam1.z() <= 0.08) continue;
+          Eigen::Matrix<double, 7, 1> obs1;
+          obs1 << pCam1.x() / pCam1.z(), pCam1.y() / pCam1.z(), 1.0,
+              (double)ur, (double)vr, obs0[5], obs0[6];
+          kv.second.emplace_back(1, obs1);
+          stereoObs++;
+        }
+      }
+      st->last_stereo_obs = stereoObs;
+    }
+
     const double prev_before = st->est->prevTime;
     st->est->inputFeature(ts, packet);
     const bool processed = (st->est->prevTime != prev_before);
@@ -308,9 +411,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
     if (st->processed_frames % 60 == 0) {
       __android_log_print(
           ANDROID_LOG_INFO, VTAG,
-          "SuperVINS frame=%u init=%d fc=%d tracks=%d/%d laserF=%d td=%.4fs p=(%.3f,%.3f,%.3f) |v|=%.3f",
+          "SuperVINS frame=%u init=%d fc=%d tracks=%d/%d stereoObs=%d laserF=%d td=%.4fs p=(%.3f,%.3f,%.3f) |v|=%.3f",
           st->processed_frames, is_init ? 1 : 0, st->est->frame_count,
           st->frontend.lastTrackedCount(), st->frontend.lastTotalCount(),
+          st->last_stereo_obs,
           st->est->last_laser_factors_,
           st->est->td, st->est->Ps[idx].x(), st->est->Ps[idx].y(), st->est->Ps[idx].z(),
           st->est->Vs[idx].norm());
@@ -320,6 +424,39 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
     __android_log_print(ANDROID_LOG_ERROR, VTAG, "feedFrame exception: %s", e.what());
     return JNI_FALSE;
   }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedStereoDepth(
+    JNIEnv *env, jclass, jlong h,
+    jfloatArray depthJ, jdouble fRectPx,
+    jdoubleArray rCam0FromRectLJ, jdoubleArray tCam0FromRectLJ, jdouble tsSec) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !st->stereo_active) return;
+  if (!depthJ || !rCam0FromRectLJ || !tCam0FromRectLJ || !std::isfinite(fRectPx) || fRectPx <= 50.0) return;
+  if (env->GetArrayLength(depthJ) != 320 * 240) return;
+  if (env->GetArrayLength(rCam0FromRectLJ) < 9 || env->GetArrayLength(tCam0FromRectLJ) < 3) return;
+
+  double rArr[9], tArr[3];
+  env->GetDoubleArrayRegion(rCam0FromRectLJ, 0, 9, rArr);
+  env->GetDoubleArrayRegion(tCam0FromRectLJ, 0, 3, tArr);
+  std::vector<float> buf(320 * 240);
+  env->GetFloatArrayRegion(depthJ, 0, 320 * 240, buf.data());
+  if (env->ExceptionCheck()) return;
+
+  Eigen::Matrix3d R;
+  R << rArr[0], rArr[1], rArr[2],
+       rArr[3], rArr[4], rArr[5],
+       rArr[6], rArr[7], rArr[8];
+  Eigen::Vector3d t(tArr[0], tArr[1], tArr[2]);
+  if (!R.allFinite() || !t.allFinite()) return;
+
+  std::lock_guard<std::mutex> dlk(st->depth_mtx);
+  st->stereo_depth = std::move(buf);
+  st->stereo_f_rect = fRectPx;
+  st->stereo_R_c0_r = R;
+  st->stereo_t_c0_r = t;
+  st->stereo_depth_ts = tsSec;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

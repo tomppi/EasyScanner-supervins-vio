@@ -121,6 +121,12 @@
             android:summary="Suppress stationary room VIO features outside the foreground stereo mask when scanning on a turntable"
             android:dependency="stereo_depth_enabled"
             android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="stereo_supervins"
+            android:title="Stereo + IMU SuperVINS (instant metric VIO)"
+            android:summary="Enable 2-camera Stereo+IMU SuperVINS using close-range CREStereo depth (0.12–1.0 m) for fast scale lock and lower drift"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="true" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Camera">

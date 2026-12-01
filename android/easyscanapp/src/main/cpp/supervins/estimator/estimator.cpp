@@ -512,24 +512,51 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
             if (frame_count == WINDOW_SIZE)
             {
-                map<double, ImageFrame>::iterator frame_it;
-                int i = 0;
-                for (frame_it = all_image_frame.begin(); frame_it != all_image_frame.end(); frame_it++)
+                int triangulated = 0;
+                for (const auto &it_per_id : f_manager.feature)
                 {
-                    frame_it->second.R = Rs[i];
-                    frame_it->second.T = Ps[i];
-                    i++;
+                    if (it_per_id.estimated_depth > 0) triangulated++;
                 }
-                solveGyroscopeBias(all_image_frame, Bgs);
-                for (int i = 0; i <= WINDOW_SIZE; i++)
+                if (triangulated >= 6)
                 {
-                    pre_integrations[i]->repropagate(Vector3d::Zero(), Bgs[i]);
+                    map<double, ImageFrame>::iterator frame_it;
+                    int i = 0;
+                    for (frame_it = all_image_frame.begin(); frame_it != all_image_frame.end() && i <= WINDOW_SIZE; frame_it++)
+                    {
+                        frame_it->second.R = Rs[i];
+                        frame_it->second.T = Ps[i];
+                        i++;
+                    }
+                    solveGyroscopeBias(all_image_frame, Bgs);
+                    for (int k = 0; k <= WINDOW_SIZE; k++)
+                    {
+                        pre_integrations[k]->repropagate(Vector3d::Zero(), Bgs[k]);
+                    }
+                    optimization();
+                    updateLatestStates();
+                    solver_flag = NON_LINEAR;
+                    slideWindow();
+                    ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated)", triangulated);
                 }
-                optimization();
-                updateLatestStates();
-                solver_flag = NON_LINEAR;
-                slideWindow();
-                ROS_INFO("Initialization finish!");
+                else
+                {
+                    // Dark/distant startup with no stereo depth yet: fall back to monocular SFM init.
+                    bool monoOk = (ESTIMATE_EXTRINSIC != 2 && (header - initial_timestamp) > 0.1)
+                        ? initialStructure() : false;
+                    initial_timestamp = header;
+                    if (monoOk)
+                    {
+                        optimization();
+                        updateLatestStates();
+                        solver_flag = NON_LINEAR;
+                        slideWindow();
+                        ROS_INFO("Stereo+IMU fallback mono Initialization finish!");
+                    }
+                    else
+                    {
+                        slideWindow();
+                    }
+                }
             }
         }
 

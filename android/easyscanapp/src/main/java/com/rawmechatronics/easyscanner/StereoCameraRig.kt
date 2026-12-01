@@ -55,10 +55,30 @@ data class StereoCameraRig(
             java.util.Locale.US, baselineMm, relativeAngleDeg,
         )
 
-    /** Replaces factory Ultrawide intrinsics with Kalibr-calibrated `live_intrinsics_uw.json` when installed. */
+    /**
+     * Replaces factory Ultrawide intrinsics and factory `LENS_POSE_*` stereo extrinsics with
+     * Kalibr-calibrated `live_intrinsics_uw.json` and `stereo_extrinsics.json` when installed.
+     */
     fun withCalibratedUwIntrinsics(filesDir: java.io.File): StereoCameraRig {
-        val cal = VioRunner.loadCalibratedUwIntrinsics(filesDir) ?: return this
-        return copy(uwInfo = uwInfo.copy(guess = cal))
+        var cur = this
+        VioRunner.loadCalibratedUwIntrinsics(filesDir)?.let { cal ->
+            cur = cur.copy(uwInfo = cur.uwInfo.copy(guess = cal))
+        }
+        loadCalibratedStereoExtrinsics(filesDir)?.let { ext ->
+            Log.i(
+                TAG,
+                "Loaded calibrated stereo rig extrinsics: B=%.2f mm, angle=%.2f° (replacing factory %.2f mm)".format(
+                    java.util.Locale.US, ext.baselineMeters * 1000.0, ext.relativeAngleDeg, cur.baselineMm,
+                ),
+            )
+            cur = cur.copy(
+                tWideFromUw = ext.tWideFromUw,
+                tUwFromWide = ext.tUwFromWide,
+                baselineMeters = ext.baselineMeters,
+                relativeAngleDeg = ext.relativeAngleDeg,
+            )
+        }
+        return cur
     }
 
     companion object {
@@ -200,6 +220,25 @@ data class StereoCameraRig(
             val baselineMeters: Double,
             val relativeAngleDeg: Double,
         )
+
+        /** Loads Kalibr-calibrated stereo extrinsics from `files/stereo_extrinsics.json` if present. */
+        fun loadCalibratedStereoExtrinsics(filesDir: java.io.File): ExtrinsicResult? {
+            val f = java.io.File(filesDir, "stereo_extrinsics.json")
+            if (!f.isFile) return null
+            return runCatching {
+                val j = org.json.JSONObject(f.readText())
+                val arrWu = j.optJSONArray("t_wide_from_uw") ?: return null
+                if (arrWu.length() < 16) return null
+                val tWu = DoubleArray(16) { k -> arrWu.getDouble(k) }
+                if (!tWu.all(Double::isFinite)) return null
+                val tUw = invertSe3(tWu)
+                val b = sqrt(tWu[3] * tWu[3] + tWu[7] * tWu[7] + tWu[11] * tWu[11])
+                if (!b.isFinite() || b < MIN_BASELINE_M || b > 1.0) return null
+                val trace = (tWu[0] + tWu[5] + tWu[10]).coerceIn(-1.0, 3.0)
+                val angle = Math.toDegrees(acos(((trace - 1.0) * 0.5).coerceIn(-1.0, 1.0)))
+                ExtrinsicResult(tWu, tUw, b, angle)
+            }.getOrNull()
+        }
 
         /**
          * Computes the rigid SE(3) transform between Wide and Ultrawide in OpenCV camera axes

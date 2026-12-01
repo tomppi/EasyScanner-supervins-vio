@@ -206,7 +206,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             },
         )
         processor.liveMeshListener = { img, r, vp -> liveMesh.onFrame(img, r, vp) }
-        stereoDepth.onSnapshotReady = { snap -> liveMesh.onStereoDepthFrame(snap) }
+        stereoDepth.onSnapshotReady = { snap ->
+            vio?.feedStereoDepth(snap)
+            liveMesh.onStereoDepthFrame(snap)
+        }
         liveMesh.tagPoseProvider = { tagTracker.latest?.pose16 }
         b.liveMeshLaserBtn.setOnClickListener { toggleLiveMeshLaser() }
         b.liveMeshSourceBtn.setOnClickListener { toggleLiveMeshSource() }
@@ -373,8 +376,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val wantUwCam = if (rig != null && st.stereoUwVio) {
             rig.uwInfo.guess?.let { StereoVioCamera(it, rig.tUwFromWide, rig.tWideFromUw) }
         } else null
+        val wantStereoVio = if (rig != null && st.stereoDepthEnabled && st.stereoSuperVins) rig else null
         val existing = vio
-        if (existing != null && !existing.released && ((existing.stereoVioCamera != null) == (wantUwCam != null))) {
+        if (existing != null && !existing.released &&
+            ((existing.stereoVioCamera != null) == (wantUwCam != null)) &&
+            ((existing.stereoSuperVinsRig != null) == (wantStereoVio != null))
+        ) {
             onReady?.invoke()
             return
         }
@@ -383,17 +390,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         processor.handler.post {
             val cur = vio
-            if (cur != null && !cur.released && ((cur.stereoVioCamera != null) == (wantUwCam != null))) {
+            if (cur != null && !cur.released &&
+                ((cur.stereoVioCamera != null) == (wantUwCam != null)) &&
+                ((cur.stereoSuperVinsRig != null) == (wantStereoVio != null))
+            ) {
                 main.post { onReady?.invoke() }
                 return@post
             }
             try {
-                val v = VioRunner(this, stereoVioCamera = wantUwCam)
+                val v = VioRunner(this, stereoVioCamera = wantUwCam, stereoSuperVinsRig = wantStereoVio)
                 v.start(processor.handler)
                 vio = v
                 processor.vio = v
                 b.overlay.vio = v
-                Log.i(TAG, "VIO ready (camera=${if (wantUwCam != null) "Ultrawide 120deg" else "Wide"})")
+                Log.i(
+                    TAG,
+                    "VIO ready (camera=${if (wantUwCam != null) "Ultrawide 120deg" else "Wide"}, " +
+                        "stereoSuperVins=${wantStereoVio != null})",
+                )
                 main.post { onReady?.invoke() }
             } catch (e: Throwable) {
                 Log.e(TAG, "VIO start failed", e)
@@ -2331,7 +2345,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             }
                         }
                     } else ""
-                    val vioTag = if (vio?.stereoVioCamera != null) "UW-VIO" else "Wide-VIO"
+                    val vioTag = when {
+                        vio?.stereoSuperVinsRig != null && vio?.stereoVioCamera != null -> "Stereo-UW-VIO"
+                        vio?.stereoSuperVinsRig != null -> "Stereo-VIO"
+                        vio?.stereoVioCamera != null -> "UW-VIO"
+                        else -> "Wide-VIO"
+                    }
                     " · Stereo %.1fmm (%s)%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, depthStr)
                 } ?: ""
                 val line2 = if (isLaserOnly) {

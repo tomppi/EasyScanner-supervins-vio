@@ -34,6 +34,8 @@ class VioRunner(
     private val ctx: Context,
     /** Non-null when SuperVINS should track the 120° Ultrawide sensor instead of Wide. */
     val stereoVioCamera: StereoVioCamera? = null,
+    /** Non-null when Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`) is enabled with a Wide+UW rig. */
+    val stereoSuperVinsRig: StereoCameraRig? = null,
 ) : SensorEventListener {
     @Volatile private var vio = 0L
     @Volatile private var sp = 0L
@@ -208,6 +210,7 @@ class VioRunner(
             Log.w(TAG, "supervins_config.yaml copy failed", e)
         }
         syncVioIntrinsics(dir)
+        syncStereoSuperVinsConfig(dir)
         vio = NativeLib.nativeVioCreate(dir.absolutePath)
         if (vio == 0L) {
             Log.e(TAG, "SuperVINS create failed (config/parse error) - marker-free pose disabled")
@@ -616,6 +619,118 @@ class VioRunner(
      * Ultrawide's scaled 640x480 intrinsics + distortion. When turned back off, the Wide backup
      * is restored verbatim so the user's Wide Kalibr calibration is never lost.
      */
+    /**
+     * Writes (or removes) `supervins_stereo.yaml` for Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`).
+     * Uses Kalibr's `kalibr_imucam_chain_stereo.yaml` cam1 extrinsics when installed, otherwise derives
+     * `T_cam1_imu = T_cam1_from_cam0 * T_cam0_imu` from the active [StereoCameraRig].
+     */
+    private fun syncStereoSuperVinsConfig(dir: File) {
+        val outFile = File(dir, "supervins_stereo.yaml")
+        val rig = stereoSuperVinsRig
+        if (rig == null) {
+            if (outFile.exists()) outFile.delete()
+            return
+        }
+        val cam0Yaml = runCatching { File(dir, "kalibr_imucam_chain.yaml").readText() }.getOrNull()
+        val tCam0Imu = cam0Yaml?.let(::parseKalibrTcamImu)
+        if (tCam0Imu == null) {
+            if (outFile.exists()) outFile.delete()
+            return
+        }
+        val cam0IsUw = stereoVioCamera != null
+        val stereoKalibr = runCatching {
+            val f = File(dir, "kalibr_imucam_chain_stereo.yaml")
+            if (f.isFile) VioCalibrationProfile.parseStereoKalibrYaml(f.readText()) else null
+        }.getOrNull()
+
+        val tCam1Imu = when {
+            stereoKalibr != null -> if (cam0IsUw) stereoKalibr.cam0.tCamImu16 else stereoKalibr.cam1.tCamImu16
+            else -> {
+                val tCam1FromCam0 = if (cam0IsUw) rig.tWideFromUw else rig.tUwFromWide
+                multiply4x4(tCam1FromCam0, tCam0Imu)
+            }
+        }
+        val sb = StringBuilder(256)
+        sb.append("%YAML:1.0\n")
+        sb.append("stereo_enabled: 1\n")
+        sb.append("T_cam1_imu:\n")
+        for (r in 0 until 4) {
+            sb.append(String.format(
+                java.util.Locale.US,
+                "  - [%.12f, %.12f, %.12f, %.12f]\n",
+                tCam1Imu[r * 4], tCam1Imu[r * 4 + 1], tCam1Imu[r * 4 + 2], tCam1Imu[r * 4 + 3],
+            ))
+        }
+        runCatching { outFile.writeText(sb.toString()) }
+        Log.i(
+            TAG,
+            "Stereo SuperVINS config ready (cam0=${if (cam0IsUw) "UW" else "Wide"}, " +
+                "source=${if (stereoKalibr != null) "kalibr_stereo" else "rig_extrinsic"}, " +
+                "B=%.2fmm)".format(java.util.Locale.US, rig.baselineMm),
+        )
+    }
+
+    /** Feeds the latest half-res CREStereo metric depth snapshot into Stereo + IMU SuperVINS. */
+    fun feedStereoDepth(snap: StereoDepthEngine.DepthSnapshot) {
+        val rig = stereoSuperVinsRig ?: return
+        val info = snap.rectInfo
+        if (info.fRectPx <= 50.0) return
+        val rC0R: DoubleArray
+        val tC0R: DoubleArray
+        if (stereoVioCamera != null) {
+            // cam0 is Ultrawide: T_uw_from_rectL = T_uw_from_wide * T_wide_from_rectL
+            val tUwW = rig.tUwFromWide
+            val rWr = info.rWideFromRectL
+            val tWr = info.tWideFromRectL
+            rC0R = DoubleArray(9)
+            for (i in 0 until 3) {
+                for (j in 0 until 3) {
+                    rC0R[i * 3 + j] = tUwW[i * 4] * rWr[j] +
+                        tUwW[i * 4 + 1] * rWr[3 + j] +
+                        tUwW[i * 4 + 2] * rWr[6 + j]
+                }
+            }
+            tC0R = doubleArrayOf(
+                tUwW[0] * tWr[0] + tUwW[1] * tWr[1] + tUwW[2] * tWr[2] + tUwW[3],
+                tUwW[4] * tWr[0] + tUwW[5] * tWr[1] + tUwW[6] * tWr[2] + tUwW[7],
+                tUwW[8] * tWr[0] + tUwW[9] * tWr[1] + tUwW[10] * tWr[2] + tUwW[11],
+            )
+        } else {
+            // cam0 is Wide: rectInfo already maps rectL -> Wide
+            rC0R = info.rWideFromRectL
+            tC0R = info.tWideFromRectL
+        }
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val vh = vio
+            if (vh != 0L) {
+                NativeLib.nativeVioFeedStereoDepth(
+                    vh,
+                    snap.output.depthMeters,
+                    info.fRectPx,
+                    rC0R,
+                    tC0R,
+                    snap.timestampNs * 1e-9,
+                )
+            }
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    private fun multiply4x4(a: DoubleArray, b: DoubleArray): DoubleArray {
+        val out = DoubleArray(16)
+        for (r in 0 until 4) {
+            for (c in 0 until 4) {
+                var s = 0.0
+                for (k in 0 until 4) s += a[r * 4 + k] * b[k * 4 + c]
+                out[r * 4 + c] = s
+            }
+        }
+        return out
+    }
+
     private fun syncVioIntrinsics(dir: File) {
         try {
             val f = File(dir, "kalibr_imucam_chain.yaml")
