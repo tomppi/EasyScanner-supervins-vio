@@ -503,25 +503,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * locks manual focus there, and locks the 3D world-space `ObjectVolume3D` when VIO is live.
      */
     private fun applyStereoAutofocusAndLock(): Boolean {
-        val snap = stereoDepth.freshSnapshot(maxAgeMs = 1500L)
-        val fg = snap?.foreground
-        val stereoD = fg?.optimalDiopters ?: stereoDepth.smoothedFocusDiopters
         val laserD = processor.lastLaserFocusDiopters
-        val targetD = when {
-            stereoD.isFinite() && stereoD > 0.2f -> stereoD
-            laserD.isFinite() && laserD > 0.2f -> laserD
-            else -> Float.NaN
-        }
-        val source = if (stereoD.isFinite() && stereoD > 0.2f) "Stereo 160p" else "Laser"
-        if (!targetD.isFinite()) {
-            status("Stereo AF: aim at object (waiting for stereo depth or laser)")
+        if (!laserD.isFinite() || laserD <= 0.2f) {
+            status("Laser AF: aim the laser stripe at the object first")
             return false
         }
-        lockFocus(targetD)
-        val pose = processor.lastVioPose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-        val vol = stereoDepth.lockForegroundVolumeFromLatest(pose)
-        val volNote = vol?.let { " · Locked ${it.sizeSummary}" } ?: ""
-        status("$source AF locked at ${focusText(targetD)}$volNote")
+        lockFocus(laserD)
+        status("Laser AF locked at ${focusText(laserD)}")
         renderWizard()
         return true
     }
@@ -1156,12 +1144,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
         processor.stereoLaserEnabled = rig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = rig != null && st.stereoLaserDirect
-        val wantStereoDepth = rig != null && st.stereoDepthEnabled
-        processor.stereoDepthEnabled = wantStereoDepth
-        processor.stereoLaserMaskEnabled = wantStereoDepth && st.stereoLaserMask
-        processor.stereoTurntableMaskEnabled = wantStereoDepth && st.stereoTurntableMask
-        liveMesh.stereoHybridFusionEnabled = wantStereoDepth && st.stereoHybridMesh
-        stereoDepth.enabled = wantStereoDepth
+        processor.stereoDepthEnabled = false
+        processor.stereoLaserMaskEnabled = false
+        processor.stereoTurntableMaskEnabled = false
+        liveMesh.stereoHybridFusionEnabled = false
+        stereoDepth.enabled = false
         processor.lastStereoLaser = null
         // Sync VIO camera model (Wide vs 120° Ultrawide) if Settings changed while away.
         ensureVio()
@@ -1187,12 +1174,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         camera.open(
             inf, b.texture.surfaceTexture!!, sizes.first(), st,
             stereoRig = rig,
-            stereoDualStills = rig != null && st.stereoDualStills,
-            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoSuperVins || st.stereoLaserEnabled || st.stereoDepthEnabled),
+            stereoDualStills = false,
+            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoSuperVins || st.stereoLaserEnabled),
         )
-        if (rig != null && st.stereoDepthEnabled) {
-            initStereoDepthForSession(rig, sizes.first())
-        }
         startTrackerRecorder(st, inf, sizes.first())
         renderButtons()
         offerPending()

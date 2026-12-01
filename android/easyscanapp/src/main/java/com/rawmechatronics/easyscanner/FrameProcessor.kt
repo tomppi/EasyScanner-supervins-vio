@@ -116,6 +116,21 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile private var latestWideForStereo: WideYFrame? = null
     @Volatile private var lastStereoPairTsNs: Long = -1L
 
+    // Reusable single-thread YUV pools (both uwImageListener and onImageAvailable run on `handler`),
+    // eliminating ~65 MB/sec of Large Object Space allocations and 1 Hz CMC GC stalls.
+    private var uwYPool = ByteArray(0)
+    private var uwUPool = ByteArray(0)
+    private var uwVPool = ByteArray(0)
+    private var wideYPool = ByteArray(0)
+
+    private fun copyWideYIntoPool(buf: ByteBuffer): ByteArray {
+        val dup = buf.duplicate().also { it.rewind() }
+        val n = dup.remaining()
+        if (wideYPool.size != n) wideYPool = ByteArray(n)
+        dup.get(wideYPool)
+        return wideYPool
+    }
+
     /** Secondary Camera2 ImageReader listener for the physical Ultrawide YUV stream (runs on [handler]). */
     val uwImageListener = ImageReader.OnImageAvailableListener { reader ->
         val img = try {
@@ -127,19 +142,25 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             uwDeliveredFrames++
             val p = img.planes
             val yDup = p[0].buffer.duplicate().also { it.rewind() }
-            val yBytes = ByteArray(yDup.remaining()).also { yDup.get(it) }
+            val yLen = yDup.remaining()
+            if (uwYPool.size != yLen) uwYPool = ByteArray(yLen)
+            yDup.get(uwYPool)
             val uDup = p[1].buffer.duplicate().also { it.rewind() }
-            val uBytes = ByteArray(uDup.remaining()).also { uDup.get(it) }
+            val uLen = uDup.remaining()
+            if (uwUPool.size != uLen) uwUPool = ByteArray(uLen)
+            uDup.get(uwUPool)
             val vDup = p[2].buffer.duplicate().also { it.rewind() }
-            val vBytes = ByteArray(vDup.remaining()).also { vDup.get(it) }
+            val vLen = vDup.remaining()
+            if (uwVPool.size != vLen) uwVPool = ByteArray(vLen)
+            vDup.get(uwVPool)
             val snap = StereoLaserTriangulator.UwYuvFrame(
                 width = img.width,
                 height = img.height,
                 timestampNs = img.timestamp,
-                y = yBytes,
+                y = uwYPool,
                 yStride = p[0].rowStride,
-                u = uBytes,
-                v = vBytes,
+                u = uwUPool,
+                v = uwVPool,
                 uvStride = p[1].rowStride,
                 uvPixelStride = p[1].pixelStride,
             )
@@ -558,8 +579,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     } else FloatArray(0)
                     v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
                     if (v.stereoSuperVinsRig != null && v.tracking) {
-                        val wideDup = p[0].buffer.duplicate().also { it.rewind() }
-                        val wideBytes = ByteArray(wideDup.remaining()).also { wideDup.get(it) }
+                        val wideBytes = copyWideYIntoPool(p[0].buffer)
                         val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
                         if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
                             lastStereoPairTsNs = pairedUw.timestampNs
@@ -584,8 +604,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     v.setLaserPixels(px ?: FloatArray(0), img.width, img.height)
                     if (v.tracking) {
                         if (v.stereoSuperVinsRig != null) {
-                            val wideDup = p[0].buffer.duplicate().also { it.rewind() }
-                            val wideBytes = ByteArray(wideDup.remaining()).also { wideDup.get(it) }
+                            val wideBytes = copyWideYIntoPool(p[0].buffer)
                             val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
                             if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
                                 lastStereoPairTsNs = pairedUw.timestampNs
@@ -702,8 +721,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     val p0 = img.planes[0]
                     val uwFin = latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
                     if (vrFin.stereoSuperVinsRig != null) {
-                        val wideDup = p0.buffer.duplicate().also { it.rewind() }
-                        val wideBytes = ByteArray(wideDup.remaining()).also { wideDup.get(it) }
+                        val wideBytes = copyWideYIntoPool(p0.buffer)
                         if (uwFin != null && uwFin.timestampNs != lastStereoPairTsNs) {
                             lastStereoPairTsNs = uwFin.timestampNs
                             if (vrFin.stereoVioCamera != null) {
@@ -751,7 +769,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
                 rawOffset = offset
                 rawCount = count
-            } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+            } else if (!stereoLaserDirect && kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
                 planePts = FloatArray(count * 3)
                 System.arraycopy(out.data, offset, planePts!!, 0, count * 3)
                 planeCount = count
@@ -803,8 +821,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun activeUwFocalScale(): Double =
-        CreStereoRunner.currentUwFocalScale().takeIf { it.isFinite() && it in 0.5..2.5 } ?: 1.0
+    // Kalibr live_intrinsics_uw.json supplies calibrated Ultrawide intrinsics directly (CREStereo disabled).
+    private fun activeUwFocalScale(): Double = 1.0
 
     /** Projects Wide camera-frame 3D laser points (mm) into Ultrawide pixel coordinates to mask UW VIO features. */
     private fun projectLaserCamToUwPixels(

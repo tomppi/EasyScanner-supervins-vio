@@ -140,7 +140,7 @@ inline double evalLaserScoreYuv(double yv, double uVal, double vVal, int mode) {
   return std::max(chromaScore, whiteCoreBoost);
 }
 
-// Fast nearest-pixel YUV laser score for the coarse epipolar scan (~4x faster than 4-tap bilinear).
+// Pure-integer fixed-point BT.601 laser score for the coarse epipolar scan (~5x faster than double+lround).
 inline int sampleLaserScoreFast(const UwFrameView &uw, double fx, double fy, int mode) {
   const int xi = (int)(fx + 0.5);
   const int yi = (int)(fy + 0.5);
@@ -149,9 +149,51 @@ inline int sampleLaserScoreFast(const UwFrameView &uw, double fx, double fy, int
   if (yIdx >= uw.yLen) return 0;
   const int uvIdx = (yi >> 1) * uw.uvStride + (xi >> 1) * uw.uvPixStride;
   if (uvIdx >= uw.uLen || uvIdx >= uw.vLen) return 0;
-  const double sc = evalLaserScoreYuv((double)uw.y[yIdx], (double)uw.u[uvIdx], (double)uw.v[uvIdx], mode);
-  const int v = (int)std::lround(sc);
-  return v < 0 ? 0 : (v > 255 ? 255 : v);
+
+  const int yv = uw.y[yIdx];
+  const int cb = (int)uw.u[uvIdx] - 128;
+  const int cr = (int)uw.v[uvIdx] - 128;
+  int r = yv + ((359 * cr + 128) >> 8);
+  int g = yv - ((88 * cb + 183 * cr + 128) >> 8);
+  int b = yv + ((454 * cb + 128) >> 8);
+  if (r < 0) r = 0;
+  if (g < 0) g = 0;
+  if (b < 0) b = 0;
+
+  const int mx = (r >= g) ? ((r >= b) ? r : b) : ((g >= b) ? g : b);
+  const int mn = (r <= g) ? ((r <= b) ? r : b) : ((g <= b) ? g : b);
+  const int c = mx - mn;
+
+  int chromaScore = 0;
+  if (c > 0 && 510 * c >= 100 * mx) {
+    if (mode == MODE_GREEN) {
+      if (g == mx) chromaScore = c;
+    } else if (mode == MODE_AUTO) {
+      if (r == mx || g == mx) chromaScore = c;
+    } else {
+      if (r == mx && (g < b || 60 * (g - b) < 35 * c)) chromaScore = c;
+    }
+  }
+  int whiteCoreBoost = 0;
+  if (yv >= 215) {
+    int bias = 0;
+    if (mode == MODE_GREEN) {
+      const int rb = r > b ? r : b;
+      bias = g > rb ? (g - rb) : 0;
+    } else if (mode == MODE_AUTO) {
+      const int gb = g < b ? g : b;
+      const int rb = r < b ? r : b;
+      const int b1 = r > gb ? (r - gb) : 0;
+      const int b2 = g > rb ? (g - rb) : 0;
+      bias = b1 > b2 ? b1 : b2;
+    } else {
+      const int gb = g < b ? g : b;
+      bias = r > gb ? (r - gb) : 0;
+    }
+    if (bias >= 8 || yv >= 242) whiteCoreBoost = yv - 160;
+  }
+  const int sc = chromaScore > whiteCoreBoost ? chromaScore : whiteCoreBoost;
+  return sc > 255 ? 255 : sc;
 }
 
 // Exact bilinear luma Y sample for <0.05 px sub-pixel peak refinement.
@@ -278,20 +320,23 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
   const jsize yLen = env->GetArrayLength(uwYJ);
   const jsize uLen = env->GetArrayLength(uwUJ);
   const jsize vLen = env->GetArrayLength(uwVJ);
-  jbyte *yPtr = env->GetByteArrayElements(uwYJ, nullptr);
-  jbyte *uPtr = env->GetByteArrayElements(uwUJ, nullptr);
-  jbyte *vPtr = env->GetByteArrayElements(uwVJ, nullptr);
-  if (!yPtr || !uPtr || !vPtr) {
-    if (yPtr) env->ReleaseByteArrayElements(uwYJ, yPtr, JNI_ABORT);
-    if (uPtr) env->ReleaseByteArrayElements(uwUJ, uPtr, JNI_ABORT);
-    if (vPtr) env->ReleaseByteArrayElements(uwVJ, vPtr, JNI_ABORT);
-    return 0;
-  }
+  if (yLen <= 0 || uLen <= 0 || vLen <= 0) return 0;
+
+  // Copy into thread-local reusable native buffers via GetByteArrayRegion instead of
+  // GetByteArrayElements so ART's Concurrent Mark-Compact GC is never pinned or stalled.
+  thread_local std::vector<uint8_t> yBuf, uBuf, vBuf;
+  if ((jsize)yBuf.size() != yLen) yBuf.resize((size_t)yLen);
+  if ((jsize)uBuf.size() != uLen) uBuf.resize((size_t)uLen);
+  if ((jsize)vBuf.size() != vLen) vBuf.resize((size_t)vLen);
+  env->GetByteArrayRegion(uwYJ, 0, yLen, reinterpret_cast<jbyte *>(yBuf.data()));
+  env->GetByteArrayRegion(uwUJ, 0, uLen, reinterpret_cast<jbyte *>(uBuf.data()));
+  env->GetByteArrayRegion(uwVJ, 0, vLen, reinterpret_cast<jbyte *>(vBuf.data()));
+  if (env->ExceptionCheck()) return 0;
 
   UwFrameView uw{
-      reinterpret_cast<const uint8_t *>(yPtr),
-      reinterpret_cast<const uint8_t *>(uPtr),
-      reinterpret_cast<const uint8_t *>(vPtr),
+      yBuf.data(),
+      uBuf.data(),
+      vBuf.data(),
       (int)yLen, (int)uLen, (int)vLen,
       uwW, uwH, uwYStride, uwUvStride, uwUvPixStride,
   };
@@ -439,10 +484,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
     if (wantIdx) outIdx[outN] = i;
     outN++;
   }
-
-  env->ReleaseByteArrayElements(uwYJ, yPtr, JNI_ABORT);
-  env->ReleaseByteArrayElements(uwUJ, uPtr, JNI_ABORT);
-  env->ReleaseByteArrayElements(uwVJ, vPtr, JNI_ABORT);
 
   if (outN > 0) {
     env->SetFloatArrayRegion(outPtsMmJ, 0, outN * 3, outPts.data());

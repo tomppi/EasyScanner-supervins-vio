@@ -400,6 +400,10 @@ class VioRunner(
         return if (initialized) cameraPoseAndTwistAtFrame(timestampSec, omegaCamOut, velCamOut) else null
     }
 
+    // Reusable buffers owned exclusively by the single in-flight visual frame while `visualBusy == true`.
+    private var vioY0Pool = ByteArray(0)
+    private var vioY1Pool = ByteArray(0)
+
     /**
      * Dispatches the current Camera2 Y-plane onto `vio-vis` (~12–15 Hz) AFTER laser detection
      * has updated `setLaserPixels` / `setLaserLineFromPixels` for this exact frame (eliminating
@@ -416,8 +420,10 @@ class VioRunner(
             visualBusy.compareAndSet(false, true)
         ) {
             val yDup = yBuf.duplicate().also { it.rewind() }
-            val yBytes = ByteArray(yDup.remaining())
-            yDup.get(yBytes)
+            val n = yDup.remaining()
+            if (vioY0Pool.size != n) vioY0Pool = ByteArray(n)
+            yDup.get(vioY0Pool)
+            val yBytes = vioY0Pool
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {
@@ -443,7 +449,9 @@ class VioRunner(
         if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
             visualBusy.compareAndSet(false, true)
         ) {
-            val copy = yBytes.copyOf()
+            if (vioY0Pool.size != yBytes.size) vioY0Pool = ByteArray(yBytes.size)
+            System.arraycopy(yBytes, 0, vioY0Pool, 0, yBytes.size)
+            val copy = vioY0Pool
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {
@@ -473,8 +481,14 @@ class VioRunner(
         if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
             visualBusy.compareAndSet(false, true)
         ) {
-            val c0 = y0Bytes.copyOf()
-            val c1 = y1Bytes?.copyOf()
+            if (vioY0Pool.size != y0Bytes.size) vioY0Pool = ByteArray(y0Bytes.size)
+            System.arraycopy(y0Bytes, 0, vioY0Pool, 0, y0Bytes.size)
+            val c0 = vioY0Pool
+            val c1 = if (y1Bytes != null) {
+                if (vioY1Pool.size != y1Bytes.size) vioY1Pool = ByteArray(y1Bytes.size)
+                System.arraycopy(y1Bytes, 0, vioY1Pool, 0, y1Bytes.size)
+                vioY1Pool
+            } else null
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {

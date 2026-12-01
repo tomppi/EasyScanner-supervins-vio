@@ -59,13 +59,7 @@
         <SwitchPreferenceCompat
             android:key="stereo_rig_enabled"
             android:title="Enable Wide + Ultrawide stereo rig"
-            android:summary="Stream Wide and 120° Ultrawide simultaneously via Camera2 logical multi-camera"
-            android:defaultValue="false" />
-        <SwitchPreferenceCompat
-            android:key="stereo_dual_stills_rig"
-            android:title="Ultrawide rig stills (SfM scale only)"
-            android:summary="Off by default — fixed-focus Ultrawide is used for Stereo VIO, laser triangulation &amp; depth only, never Splat detail"
-            android:dependency="stereo_rig_enabled"
+            android:summary="Stream Wide and 120° Ultrawide simultaneously via Camera2 logical multi-camera for Stereo VIO and stereo laser triangulation"
             android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="stereo_uw_vio"
@@ -76,45 +70,15 @@
         <SwitchPreferenceCompat
             android:key="stereo_laser_enabled"
             android:title="Dual-camera stereo laser triangulation"
-            android:summary="Triangulate the laser stripe across Wide + Ultrawide for calibration-free depth and live laser-plane drift check"
+            android:summary="Triangulate the laser stripe directly across Wide + Ultrawide without needing laser-plane calibration"
             android:dependency="stereo_rig_enabled"
             android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="stereo_laser_direct"
             android:title="Prefer stereo laser over calibrated plane"
-            android:summary="Use epipolar stereo laser depth as primary source even when a calibrated laser plane exists"
+            android:summary="Use epipolar Wide + Ultrawide stereo laser depth as primary source even when an older laser plane file exists"
             android:dependency="stereo_laser_enabled"
-            android:defaultValue="false" />
-        <SwitchPreferenceCompat
-            android:key="stereo_depth_enabled"
-            android:title="Live stereo depth (CREStereo 160p NPU)"
-            android:summary="Run half-res 160×120 (~77 ms / 13 FPS) CREStereo on Hexagon NPU for foreground masking, metric AF, and coarse mesh"
-            android:dependency="stereo_rig_enabled"
             android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="stereo_laser_mask"
-            android:title="Depth-masked laser &amp; ghost rejection"
-            android:summary="Only register laser points landing on the foreground object (plus locked 3D bounds) and reject specular double-bounce ghosts"
-            android:dependency="stereo_depth_enabled"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="stereo_autofocus"
-            android:title="Stereo &amp; laser harmonic autofocus"
-            android:summary="One-tap front-to-back optimal focus (D = 0.5·(1/Znear + 1/Zfar)) from CREStereo or dark-exposure laser sweeps"
-            android:dependency="stereo_depth_enabled"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="stereo_hybrid_mesh"
-            android:title="Hybrid stereo + laser live TSDF mesh"
-            android:summary="Fuse half-res foreground stereo depth into the live mesh at low weight so sub-mm laser always wins while filling holes"
-            android:dependency="stereo_depth_enabled"
-            android:defaultValue="true" />
-        <SwitchPreferenceCompat
-            android:key="stereo_turntable_mask"
-            android:title="Markerless turntable background mask"
-            android:summary="Suppress stationary room VIO features outside the foreground stereo mask when scanning on a turntable"
-            android:dependency="stereo_depth_enabled"
-            android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="stereo_supervins"
             android:title="Stereo + IMU SuperVINS (instant metric VIO)"

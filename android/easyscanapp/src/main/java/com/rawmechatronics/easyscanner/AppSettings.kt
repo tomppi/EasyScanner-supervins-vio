@@ -220,15 +220,17 @@ data class AppSettings(
                 tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
                 stereoRigEnabled = p.getBoolean("stereo_rig_enabled", false),
-                stereoDualStills = p.getBoolean("stereo_dual_stills_rig", false),
+                // Ultrawide is strictly for Stereo VIO and epipolar stereo laser triangulation — never JPEG detail stills.
+                stereoDualStills = false,
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),
                 stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
-                stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
-                stereoDepthEnabled = p.getBoolean("stereo_depth_enabled", true),
-                stereoLaserMask = p.getBoolean("stereo_laser_mask", true),
-                stereoAutofocus = p.getBoolean("stereo_autofocus", true),
-                stereoHybridMesh = p.getBoolean("stereo_hybrid_mesh", true),
-                stereoTurntableMask = p.getBoolean("stereo_turntable_mask", false),
+                stereoLaserDirect = p.getBoolean("stereo_laser_direct", true),
+                // CREStereo dense NPU stereo depth is disabled in favor of direct Wide+UW stereo laser triangulation.
+                stereoDepthEnabled = false,
+                stereoLaserMask = false,
+                stereoAutofocus = true,
+                stereoHybridMesh = false,
+                stereoTurntableMask = false,
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
             )
         }
