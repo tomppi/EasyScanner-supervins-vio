@@ -136,11 +136,15 @@ object LaserInit {
             for (lf in frames) {
                 val r = lf.pose.r
                 val t = lf.pose.t
-                val sources = lf.colorSources.ifEmpty {
+                val rawSources = lf.colorSources.ifEmpty {
                     val f = lf.keyframeFile
                     val p = lf.keyframePose
                     if (f != null && p != null) listOf(LaserMvsFusion.ColorSource(f, p)) else emptyList()
                 }
+                // Never sample laser Gaussian RGB from secondary fixed-focus Ultrawide (_c1/_c2) stills
+                // when primary autofocused Wide sources exist.
+                val sources = rawSources.filter { !it.file.name.contains("_c1.") && !it.file.name.contains("_c2.") }
+                    .ifEmpty { rawSources }
                 val loadedSources = if (intr != null) {
                     sources.mapNotNull { src ->
                         val b = if (src.file.isFile) loadRgb565(src.file) else null

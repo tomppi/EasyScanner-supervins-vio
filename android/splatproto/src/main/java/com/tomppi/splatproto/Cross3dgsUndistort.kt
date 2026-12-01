@@ -38,9 +38,19 @@ object Cross3dgsUndistort {
             "%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.5f,%.5f".format(fx, fy, cx, cy, k1, k2, p1, p2, k3)
     }
 
-    fun ensure(scan: Scan, maxResolution: Int = 0, useMasks: Boolean = true): Boolean {
+    fun ensure(
+        scan: Scan,
+        maxResolution: Int = 0,
+        useMasks: Boolean = true,
+        primaryCameraOnly: Boolean = true,
+    ): Boolean {
         val loaded = scan.load() ?: return false
         if (loaded.images.isEmpty()) return false
+        val targetImages = if (primaryCameraOnly) {
+            loaded.images.filter { it.camera == 0 }.ifEmpty { loaded.images }
+        } else {
+            loaded.images
+        }
         val txtCams = readCamerasTxt(File(scan.dir, "sparse/0/cameras.txt"))
         val camsByIdx = LinkedHashMap<Int, CamParams>()
         for (sc in loaded.cameras) {
@@ -64,10 +74,10 @@ object Cross3dgsUndistort {
         val metaFile = File(scan.dir, "cross3dgs/.meta")
         val camsSig = camsByIdx.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value.signature()}" }
         val expectedStamp = "maxRes=$maxResolution\nuseMasks=$effectiveMasks\nmasks=$maskCount\n" +
-            "images=${loaded.images.size}\ncams=$camsSig\n"
+            "primaryOnly=$primaryCameraOnly\nimages=${targetImages.size}\ncams=$camsSig\n"
         val existingCount = outDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", true) }?.size ?: 0
         if (metaFile.isFile && runCatching { metaFile.readText() }.getOrNull() == expectedStamp &&
-            existingCount == loaded.images.size
+            existingCount == targetImages.size
         ) {
             return true
         }
@@ -92,7 +102,7 @@ object Cross3dgsUndistort {
         var written = 0
         var masked = 0
         try {
-            for (im in loaded.images) {
+            for (im in targetImages) {
                 val srcFile = File(scan.imagesDir, im.file)
                 if (!srcFile.isFile) continue
                 val src = Imgcodecs.imread(srcFile.absolutePath, Imgcodecs.IMREAD_COLOR)

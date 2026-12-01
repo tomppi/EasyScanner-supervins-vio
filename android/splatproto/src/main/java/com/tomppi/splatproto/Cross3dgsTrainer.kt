@@ -25,7 +25,16 @@ object Cross3dgsTrainer {
         onProgress: (iter: Int, total: Int, loss: Float, elapsedSeconds: Double) -> Boolean,
     ): Result {
         val sparseDir = File(scanDir, "sparse/0")
-        val sparseCount = ColmapBinaryWriter.ensureBinaryWithCount(sparseDir)
+        // Always train Cross3DGS strictly on the sharp autofocused primary Wide camera (camera_id = 1);
+        // secondary fixed-focus Ultrawide frames are only for VIO/stereo stability, never Splat detail.
+        val trainSparseRel = "cross3dgs/sparse/0"
+        val trainSparseDir = File(scanDir, trainSparseRel)
+        val sparseCount = ColmapBinaryWriter.ensureBinaryWithCount(
+            sparseDir = sparseDir,
+            preserveCameraModel = false,
+            outDir = trainSparseDir,
+            onlyCameraId = 1,
+        )
         if (sparseCount < 0) {
             return Result(1, "Could not convert COLMAP model to binary", "")
         }
@@ -36,7 +45,7 @@ object Cross3dgsTrainer {
         if (initialCount <= 0) {
             return Result(1, "No sparse 3D points or checkpoint to initialize Cross3DGS", "")
         }
-        if (!Cross3dgsUndistort.ensure(Scan(scanDir), settings.maxResolution, useMasks)) {
+        if (!Cross3dgsUndistort.ensure(Scan(scanDir), settings.maxResolution, useMasks, primaryCameraOnly = true)) {
             return Result(1, "Could not prepare undistorted training images", "")
         }
 
@@ -82,7 +91,7 @@ object Cross3dgsTrainer {
                 scanDir.absolutePath,
                 outputDir.absolutePath,
                 "cross3dgs/images",
-                "sparse/0",
+                trainSparseRel,
                 iterations,
                 0,
                 maxOf(1, iterations / 100),

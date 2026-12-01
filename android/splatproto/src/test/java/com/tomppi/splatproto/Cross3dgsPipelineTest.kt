@@ -77,6 +77,50 @@ class Cross3dgsPipelineTest {
     }
 
     @Test
+    fun colmapBinaryWriterPrimaryCameraFilterDropsUltrawideViewsAndKeepsPoints() {
+        val src = createTempDirectory("colmap-bin-multi-src").toFile()
+        val dst = createTempDirectory("colmap-bin-multi-dst").toFile()
+        try {
+            File(src, "cameras.txt").writeText(
+                "# Camera list\n" +
+                    "1 OPENCV 4080 3060 2828.5 2819.5 2047.5 1521.5 0.05 -0.06 0 0\n" +
+                    "2 OPENCV 1920 1440 1107.5 1104.5 931.0 695.0 -0.05 0.12 0 0\n",
+            )
+            File(src, "images.txt").writeText(
+                "# Image list\n" +
+                    "1 1 0 0 0 0 0 0 2 s0000_c1.jpg\n10 20 1\n" +
+                    "2 1 0 0 0 0.1 0 0 1 s0001.jpg\n10 20 1\n" +
+                    "3 1 0 0 0 0.2 0 0 2 s0002_c1.jpg\n10 20 2\n" +
+                    "4 1 0 0 0 0.3 0 0 1 s0003.jpg\n10 20 2\n",
+            )
+            File(src, "points3D.txt").writeText(
+                "# 3D points\n" +
+                    "1 0.1 0.2 0.3 200 100 50 0.4 2 0\n" +
+                    "2 0.2 0.3 0.4 100 150 200 0.3 4 0\n",
+            )
+
+            val count = ColmapBinaryWriter.ensureBinaryWithCount(
+                sparseDir = src,
+                preserveCameraModel = false,
+                outDir = dst,
+                onlyCameraId = 1,
+            )
+            assertEquals(2, count)
+
+            val camBuf = ByteBuffer.wrap(File(dst, "cameras.bin").readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(1L, camBuf.long) // Only camera 1 (Wide)
+            assertEquals(1, camBuf.int)
+            assertEquals(1, camBuf.int) // PINHOLE
+
+            val imgBuf = ByteBuffer.wrap(File(dst, "images.bin").readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(2L, imgBuf.long) // Only the 2 Wide images (s0001.jpg, s0003.jpg)
+        } finally {
+            src.deleteRecursively()
+            dst.deleteRecursively()
+        }
+    }
+
+    @Test
     fun checkpointWriterUsesSoALayoutWithLinearScaleAndOpacity() {
         val dir = createTempDirectory("chk-test").toFile()
         try {

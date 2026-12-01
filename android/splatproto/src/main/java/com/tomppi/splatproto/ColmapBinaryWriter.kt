@@ -32,19 +32,29 @@ object ColmapBinaryWriter {
      * When [preserveCameraModel] is false (default, for Cross3DGS on undistorted images), OPENCV
      * cameras are converted to PINHOLE. When true (for PC COLMAP exports with original photos),
      * the exact camera model and distortion parameters from `cameras.txt` are preserved.
+     * When [onlyCameraId] is non-null (e.g. `1` for the sharp primary Wide lens), secondary
+     * fixed-focus Ultrawide views are excluded while keeping all reconstructed 3D points intact.
      */
     fun ensureBinaryWithCount(
         sparseDir: File,
         preserveCameraModel: Boolean = false,
         outDir: File = sparseDir,
+        onlyCameraId: Int? = null,
     ): Int {
         if (!sparseDir.isDirectory) return -1
         val camerasTxt = File(sparseDir, "cameras.txt")
         val imagesTxt = File(sparseDir, "images.txt")
         if (!camerasTxt.isFile || !imagesTxt.isFile) return -1
-        val cameras = readCameras(camerasTxt) ?: return -1
-        val images = readImages(imagesTxt) ?: return -1
-        if (cameras.isEmpty() || images.isEmpty()) return -1
+        val allCameras = readCameras(camerasTxt) ?: return -1
+        val allImages = readImages(imagesTxt) ?: return -1
+        if (allCameras.isEmpty() || allImages.isEmpty()) return -1
+        val (cameras, images) = if (onlyCameraId != null) {
+            val fCams = allCameras.filter { it.id == onlyCameraId }
+            val fImgs = allImages.filter { it.camera == onlyCameraId }
+            if (fCams.isNotEmpty() && fImgs.isNotEmpty()) fCams to fImgs else allCameras to allImages
+        } else {
+            allCameras to allImages
+        }
         val pointsTxt = File(sparseDir, "points3D.txt")
         val points = if (pointsTxt.isFile) readPoints(pointsTxt) else emptyList()
         outDir.mkdirs()

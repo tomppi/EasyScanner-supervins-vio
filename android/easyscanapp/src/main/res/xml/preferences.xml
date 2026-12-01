@@ -62,11 +62,11 @@
             android:summary="Stream Wide and 120° Ultrawide simultaneously via Camera2 logical multi-camera"
             android:defaultValue="false" />
         <SwitchPreferenceCompat
-            android:key="stereo_dual_stills"
-            android:title="Dual HD stereo stills (Parallax rig)"
-            android:summary="Capture synchronized Wide + Ultrawide HD photo pairs for marker-free metric scale and denser splats"
+            android:key="stereo_dual_stills_rig"
+            android:title="Ultrawide rig stills (SfM scale only)"
+            android:summary="Off by default — fixed-focus Ultrawide is used for Stereo VIO, laser triangulation &amp; depth only, never Splat detail"
             android:dependency="stereo_rig_enabled"
-            android:defaultValue="true" />
+            android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="stereo_uw_vio"
             android:title="120° Ultrawide VIO &amp; Tag tracking"
