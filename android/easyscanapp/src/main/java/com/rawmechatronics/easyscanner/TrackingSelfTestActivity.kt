@@ -21,6 +21,8 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -136,6 +138,9 @@ class TrackingSelfTestActivity : Activity() {
     @Volatile private var creRectInfo: CreStereoRunner.RectifyInfo? = null
     @Volatile private var lastCreOutput: CreStereoRunner.FrameOutput? = null
     private var creFrameCount = 0L
+    @Volatile private var wideStreamCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile private var uwStreamCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile private var loggedPhysicalCrops = false
 
     // Recording & IMU gyro sanity counter.
     private var sessionDir: File? = null
@@ -419,6 +424,8 @@ class TrackingSelfTestActivity : Activity() {
             uwW = uwSize.width,
             uwH = uwSize.height,
             calibratedWide = calWide,
+            wideCrop = wideStreamCrop,
+            uwCrop = uwStreamCrop,
         )
     }
 
@@ -705,7 +712,61 @@ class TrackingSelfTestActivity : Activity() {
                 req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
             }
-            s.setRepeatingRequest(req.build(), null, camHandler)
+            val metaCb = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult,
+                ) {
+                    if (loggedPhysicalCrops || rig == null) return
+                    val physWide: CaptureResult? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        result.physicalCameraTotalResults[rig.widePhysicalId]
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        result.physicalCameraResults[rig.widePhysicalId]
+                    } else {
+                        null
+                    }
+                    val physUw: CaptureResult? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        result.physicalCameraTotalResults[rig.uwPhysicalId]
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        @Suppress("DEPRECATION")
+                        result.physicalCameraResults[rig.uwPhysicalId]
+                    } else {
+                        null
+                    }
+                    fun toCrop(r: CaptureResult?): CreStereoRunner.StreamCrop? {
+                        if (r == null) return null
+                        val rect = r.get(CaptureResult.SCALER_CROP_REGION)
+                        val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            r.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1.0f
+                        } else {
+                            1.0f
+                        }
+                        return if (rect != null) {
+                            CreStereoRunner.StreamCrop(rect.left, rect.top, rect.width(), rect.height(), zoom)
+                        } else {
+                            CreStereoRunner.StreamCrop(0, 0, 0, 0, zoom)
+                        }
+                    }
+                    val wc = toCrop(physWide)
+                    val uc = toCrop(physUw)
+                    val logCrop = result.get(CaptureResult.SCALER_CROP_REGION)
+                    val logZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1.0f
+                    } else {
+                        1.0f
+                    }
+                    wideStreamCrop = wc
+                    uwStreamCrop = uc
+                    loggedPhysicalCrops = true
+                    Log.i(TAG, "Self-test physical crops: logical=$logCrop z=$logZoom wide=$wc uw=$uc")
+                    if (creReady) {
+                        creExec.execute { configureCreRectify(rig) }
+                    }
+                }
+            }
+            s.setRepeatingRequest(req.build(), metaCb, camHandler)
         } catch (e: Exception) {
             Log.w(TAG, "applyRepeatingRequest failed", e)
         }

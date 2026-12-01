@@ -56,6 +56,15 @@ struct CreStereoEngine {
   double baselineM = 0.01492;
   int wideW = 0, wideH = 0;
   int uwW = 0, uwH = 0;
+  double savedWk[4] = {0, 0, 0, 0};
+  double savedWd[5] = {0, 0, 0, 0, 0};
+  double savedUk[4] = {0, 0, 0, 0};
+  double savedUd[5] = {0, 0, 0, 0, 0};
+  cv::Mat savedRl, savedRr;
+  double uwFocalScale = 1.0;
+  double rightShiftY = 0.0;
+  bool scaleVerified = false;
+  int scaleAttempts = 0;
   cv::Mat mapLeftX, mapLeftY;
   cv::Mat mapRightX, mapRightY;
 
@@ -385,6 +394,198 @@ void destroyEngineLocked() {
   g_cre = nullptr;
 }
 
+void rebuildRectifyMaps(CreStereoEngine* e, int& outOobL, int& outOobR) {
+  cv::Mat K_wide = (cv::Mat_<double>(3, 3) <<
+      e->savedWk[0], 0.0, e->savedWk[2],
+      0.0, e->savedWk[1], e->savedWk[3],
+      0.0, 0.0, 1.0);
+  cv::Mat D_wide = (cv::Mat_<double>(1, 5) <<
+      e->savedWd[0], e->savedWd[1], e->savedWd[2], e->savedWd[3], e->savedWd[4]);
+
+  cv::Mat K_uw = (cv::Mat_<double>(3, 3) <<
+      e->savedUk[0] * e->uwFocalScale, 0.0, e->savedUk[2],
+      0.0, e->savedUk[1] * e->uwFocalScale, e->savedUk[3],
+      0.0, 0.0, 1.0);
+  cv::Mat D_uw = (cv::Mat_<double>(1, 5) <<
+      e->savedUd[0], e->savedUd[1], e->savedUd[2], e->savedUd[3], e->savedUd[4]);
+
+  const cv::Mat& K_left = e->leftIsUw ? K_uw : K_wide;
+  const cv::Mat& D_left = e->leftIsUw ? D_uw : D_wide;
+  const cv::Mat& K_right = e->leftIsUw ? K_wide : K_uw;
+  const cv::Mat& D_right = e->leftIsUw ? D_wide : D_uw;
+  const int leftSrcW = e->leftIsUw ? e->uwW : e->wideW;
+  const int leftSrcH = e->leftIsUw ? e->uwH : e->wideH;
+  const int rightSrcW = e->leftIsUw ? e->wideW : e->uwW;
+  const int rightSrcH = e->leftIsUw ? e->wideH : e->uwH;
+
+  // Choose rectified focal length zoomed IN slightly relative to Wide so 100% of rectified
+  // 320x240 pixels fall strictly inside BOTH sensors (zero black border bars).
+  const double fWide320 = e->savedWk[0] * ((double)W_FULL / std::max(1, e->wideW));
+  double fRect = std::clamp(fWide320 * 1.06, 120.0, 600.0);
+  int oobL = 0, oobR = 0;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    cv::Mat K_rect_l = (cv::Mat_<double>(3, 3) <<
+        fRect, 0.0, W_FULL * 0.5,
+        0.0, fRect, H_FULL * 0.5,
+        0.0, 0.0, 1.0);
+    cv::Mat K_rect_r = (cv::Mat_<double>(3, 3) <<
+        fRect, 0.0, W_FULL * 0.5,
+        0.0, fRect, H_FULL * 0.5 + e->rightShiftY,
+        0.0, 0.0, 1.0);
+    cv::initUndistortRectifyMap(K_left, D_left, e->savedRl, K_rect_l, cv::Size(W_FULL, H_FULL), CV_32FC1,
+                                e->mapLeftX, e->mapLeftY);
+    cv::initUndistortRectifyMap(K_right, D_right, e->savedRr, K_rect_r, cv::Size(W_FULL, H_FULL), CV_32FC1,
+                                e->mapRightX, e->mapRightY);
+    oobL = 0;
+    oobR = 0;
+    const float* mlx = e->mapLeftX.ptr<float>(0);
+    const float* mly = e->mapLeftY.ptr<float>(0);
+    const float* mrx = e->mapRightX.ptr<float>(0);
+    const float* mry = e->mapRightY.ptr<float>(0);
+    for (int i = 0; i < N_FULL; ++i) {
+      if (!(mlx[i] >= 0.f && mly[i] >= 0.f && mlx[i] <= (float)(leftSrcW - 1) && mly[i] <= (float)(leftSrcH - 1))) {
+        oobL++;
+      }
+      if (!(mrx[i] >= 0.f && mry[i] >= 0.f && mrx[i] <= (float)(rightSrcW - 1) && mry[i] <= (float)(rightSrcH - 1))) {
+        oobR++;
+      }
+    }
+    if (oobL == 0 && oobR == 0) break;
+    fRect = std::min(600.0, fRect * 1.05);
+  }
+  e->fRectPx = fRect;
+  outOobL = oobL;
+  outOobR = oobR;
+}
+
+/**
+ * Verifies relative focal scale between rectified Wide and Ultrawide once per session.
+ * Some Android logical multi-camera HALs (e.g. Samsung Fold5 with CONTROL_ZOOM_RATIO=1.0)
+ * digitally crop the physical Ultrawide stream without updating SCALER_CROP_REGION; this
+ * recovers the exact crop multiplier (~1.54x) in ~12 ms and rebuilds the rectification maps.
+ * Returns true if the maps were updated and the caller should re-sample the current frame.
+ */
+bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
+  if (e->scaleVerified || e->scaleAttempts >= 8) return false;
+  const uint8_t* wideBgr = e->leftIsUw ? e->rectRightBgr.data() : e->rectLeftBgr.data();
+  const uint8_t* uwBgr = e->leftIsUw ? e->rectLeftBgr.data() : e->rectRightBgr.data();
+
+  constexpr float cx = W_FULL * 0.5f;
+  constexpr float cy = H_FULL * 0.5f;
+  struct Sample { float gx, gy, val; };
+  Sample pts[15 * 15];
+  int nPts = 0;
+  double meanW = 0.0;
+  for (int j = -7; j <= 7; ++j) {
+    float gy = j * (H_FULL * 0.28f / 7.0f);
+    int iy = clampInt((int)(cy + gy), 0, H_FULL - 1);
+    for (int i = -7; i <= 7; ++i) {
+      float gx = i * (W_FULL * 0.28f / 7.0f);
+      int ix = clampInt((int)(cx + gx), 0, W_FULL - 1);
+      float v = (float)wideBgr[(iy * W_FULL + ix) * 3 + 1];
+      pts[nPts++] = {gx, gy, v};
+      meanW += v;
+    }
+  }
+  meanW /= nPts;
+  double varW = 0.0;
+  for (int k = 0; k < nPts; ++k) {
+    double d = pts[k].val - meanW;
+    varW += d * d;
+  }
+  // Wait for a well-lit, textured frame before running scale verification.
+  if (meanW < 25.0 || varW < 2500.0) return false;
+  e->scaleAttempts++;
+
+  auto evalNcc = [&](float s, float ox, float oy) -> double {
+    double sumU = 0.0;
+    float uvals[15 * 15];
+    for (int k = 0; k < nPts; ++k) {
+      int ix = (int)(cx + pts[k].gx * s + ox + 0.5f);
+      int iy = (int)(cy + pts[k].gy * s + oy + 0.5f);
+      if (ix < 0 || ix >= W_FULL || iy < 0 || iy >= H_FULL) return -1.0;
+      float v = (float)uwBgr[(iy * W_FULL + ix) * 3 + 1];
+      uvals[k] = v;
+      sumU += v;
+    }
+    double meanU = sumU / nPts;
+    double num = 0.0, varU = 0.0;
+    for (int k = 0; k < nPts; ++k) {
+      double a = pts[k].val - meanW;
+      double b = uvals[k] - meanU;
+      num += a * b;
+      varU += b * b;
+    }
+    double den = std::sqrt(varW * varU);
+    return den > 1e-6 ? (num / den) : -1.0;
+  };
+
+  // Baseline at s = 1.00.
+  double r1 = -1.0;
+  int ox1 = 0, oy1 = 0;
+  for (int oy = -8; oy <= 8; oy += 2) {
+    for (int ox = -16; ox <= 32; ox += 2) {
+      double r = evalNcc(1.0f, (float)ox, (float)oy);
+      if (r > r1) { r1 = r; ox1 = ox; oy1 = oy; }
+    }
+  }
+
+  // Coarse search across s in [0.85 .. 1.85].
+  double rBest = r1;
+  float sBest = 1.0f;
+  int oxBest = ox1, oyBest = oy1;
+  for (int si = 85; si <= 185; si += 5) {
+    float s = si * 0.01f;
+    for (int oy = -8; oy <= 8; oy += 4) {
+      for (int ox = -16; ox <= 32; ox += 4) {
+        double r = evalNcc(s, (float)ox, (float)oy);
+        if (r > rBest) { rBest = r; sBest = s; oxBest = ox; oyBest = oy; }
+      }
+    }
+  }
+
+  // Fine search around best scale & shift.
+  double rFine = rBest;
+  float sFine = sBest;
+  int oxFine = oxBest, oyFine = oyBest;
+  for (int ds = -4; ds <= 4; ++ds) {
+    float s = sBest + ds * 0.01f;
+    if (s < 0.75f || s > 2.0f) continue;
+    for (int oy = oyBest - 4; oy <= oyBest + 4; oy += 1) {
+      for (int ox = oxBest - 4; ox <= oxBest + 4; ox += 1) {
+        double r = evalNcc(s, (float)ox, (float)oy);
+        if (r > rFine) { rFine = r; sFine = s; oxFine = ox; oyFine = oy; }
+      }
+    }
+  }
+
+  if (rFine < 0.78) {
+    CLOG("CREStereo auto-scale attempt %d: low NCC (r1=%.2f rBest=%.2f @ s=%.2f), waiting for texture",
+         e->scaleAttempts, r1, rFine, sFine);
+    return false;
+  }
+
+  bool changed = false;
+  if (std::fabs(sFine - 1.0f) > 0.04f && rFine > r1 + 0.05) {
+    e->uwFocalScale = std::clamp(e->uwFocalScale * (double)sFine, 0.5, 2.5);
+    changed = true;
+  }
+  const int effOy = changed ? oyFine : oy1;
+  if (std::fabs((double)effOy) >= 1.5 && std::fabs((double)effOy) <= 8.0) {
+    const double deltaY = e->leftIsUw ? (double)effOy : -(double)effOy;
+    e->rightShiftY = std::clamp(e->rightShiftY + deltaY, -10.0, 10.0);
+    changed = true;
+  }
+  e->scaleVerified = true;
+  int oobL = 0, oobR = 0;
+  if (changed) {
+    rebuildRectifyMaps(e, oobL, oobR);
+  }
+  CLOG("CREStereo auto-scale verified: uwScale=%.3f rightShiftY=%.1fpx (r1=%.2f -> rBest=%.2f @ s=%.3f ox=%d oy=%d) fRect=%.2f oob=%d/%d",
+       e->uwFocalScale, e->rightShiftY, r1, rFine, sFine, oxFine, oyFine, e->fRectPx, oobL, oobR);
+  return changed;
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -519,76 +720,32 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
       e3[0], e3[1], e3[2]);
   cv::Matx33d R_rect_right = R_rect_left * R_left_from_right;
 
-  cv::Mat K_wide = (cv::Mat_<double>(3, 3) <<
-      wk[0], 0.0, wk[2],
-      0.0, wk[1], wk[3],
-      0.0, 0.0, 1.0);
-  cv::Mat D_wide = (cv::Mat_<double>(1, 5) << wd[0], wd[1], wd[2], wd[3], wd[4]);
-
-  cv::Mat K_uw = (cv::Mat_<double>(3, 3) <<
-      uk[0], 0.0, uk[2],
-      0.0, uk[1], uk[3],
-      0.0, 0.0, 1.0);
-  cv::Mat D_uw = (cv::Mat_<double>(1, 5) << ud[0], ud[1], ud[2], ud[3], ud[4]);
-
-  cv::Mat Rl(R_rect_left);
-  cv::Mat Rr(R_rect_right);
-  const cv::Mat& K_left = leftIsUw ? K_uw : K_wide;
-  const cv::Mat& D_left = leftIsUw ? D_uw : D_wide;
-  const cv::Mat& K_right = leftIsUw ? K_wide : K_uw;
-  const cv::Mat& D_right = leftIsUw ? D_wide : D_uw;
-  const int leftSrcW = leftIsUw ? uwW : wideW;
-  const int leftSrcH = leftIsUw ? uwH : wideH;
-  const int rightSrcW = leftIsUw ? wideW : uwW;
-  const int rightSrcH = leftIsUw ? wideH : uwH;
-
-  // Choose rectified focal length slightly zoomed IN relative to Wide (1.06x..1.35x) so 100% of
-  // rectified 320x240 pixels fall strictly inside BOTH sensors (zero black border bars, which
-  // otherwise cause CREStereo to hallucinate 150-300 px disparity near edges).
-  const double fWide320 = wk[0] * ((double)W_FULL / std::max(1, (int)wideW));
-  double fRect = std::clamp(fWide320 * 1.06, 120.0, 600.0);
-  int oobL = 0, oobR = 0;
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    cv::Mat K_rect = (cv::Mat_<double>(3, 3) <<
-        fRect, 0.0, W_FULL * 0.5,
-        0.0, fRect, H_FULL * 0.5,
-        0.0, 0.0, 1.0);
-    cv::initUndistortRectifyMap(K_left, D_left, Rl, K_rect, cv::Size(W_FULL, H_FULL), CV_32FC1,
-                                g_cre->mapLeftX, g_cre->mapLeftY);
-    cv::initUndistortRectifyMap(K_right, D_right, Rr, K_rect, cv::Size(W_FULL, H_FULL), CV_32FC1,
-                                g_cre->mapRightX, g_cre->mapRightY);
-    oobL = 0;
-    oobR = 0;
-    const float* mlx = g_cre->mapLeftX.ptr<float>(0);
-    const float* mly = g_cre->mapLeftY.ptr<float>(0);
-    const float* mrx = g_cre->mapRightX.ptr<float>(0);
-    const float* mry = g_cre->mapRightY.ptr<float>(0);
-    for (int i = 0; i < N_FULL; ++i) {
-      if (!(mlx[i] >= 0.f && mly[i] >= 0.f && mlx[i] <= (float)(leftSrcW - 1) && mly[i] <= (float)(leftSrcH - 1))) {
-        oobL++;
-      }
-      if (!(mrx[i] >= 0.f && mry[i] >= 0.f && mrx[i] <= (float)(rightSrcW - 1) && mry[i] <= (float)(rightSrcH - 1))) {
-        oobR++;
-      }
-    }
-    if (oobL == 0 && oobR == 0) break;
-    fRect = std::min(600.0, fRect * 1.05);
-  }
-
+  std::memcpy(g_cre->savedWk, wk, sizeof(wk));
+  std::memcpy(g_cre->savedWd, wd, sizeof(wd));
+  std::memcpy(g_cre->savedUk, uk, sizeof(uk));
+  std::memcpy(g_cre->savedUd, ud, sizeof(ud));
+  g_cre->savedRl = cv::Mat(R_rect_left).clone();
+  g_cre->savedRr = cv::Mat(R_rect_right).clone();
   g_cre->leftIsUw = leftIsUw;
-  g_cre->fRectPx = fRect;
   g_cre->baselineM = B;
   g_cre->wideW = wideW;
   g_cre->wideH = wideH;
   g_cre->uwW = uwW;
   g_cre->uwH = uwH;
+  g_cre->uwFocalScale = 1.0;
+  g_cre->rightShiftY = 0.0;
+  g_cre->scaleVerified = false;
+  g_cre->scaleAttempts = 0;
+
+  int oobL = 0, oobR = 0;
+  rebuildRectifyMaps(g_cre, oobL, oobR);
   g_cre->rectifyReady = true;
 
-  CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d uw=%dx%d oobL=%d oobR=%d",
-       leftIsUw ? "UW" : "WIDE", fRect, B * 1000.0, wideW, wideH, uwW, uwH, oobL, oobR);
+  CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d(fx=%.1f) uw=%dx%d(fx=%.1f) oobL=%d oobR=%d",
+       leftIsUw ? "UW" : "WIDE", g_cre->fRectPx, B * 1000.0, wideW, wideH, wk[0], uwW, uwH, uk[0], oobL, oobR);
 
   jdoubleArray out = env->NewDoubleArray(3);
-  double info[3] = {fRect, B, leftIsUw ? 1.0 : 0.0};
+  double info[3] = {g_cre->fRectPx, B, leftIsUw ? 1.0 : 0.0};
   env->SetDoubleArrayRegion(out, 0, 3, info);
   return out;
 }
@@ -617,32 +774,39 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   const int uuLen = env->GetArrayLength(jUwU);
   const int uvLen = env->GetArrayLength(jUwV);
 
-  if (g_cre->leftIsUw) {
-    sampleRectifiedYuvToBgr(
-        reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
-        reinterpret_cast<const uint8_t*>(uu), uuLen,
-        reinterpret_cast<const uint8_t*>(uv), uvLen,
-        uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
-        g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
-    sampleRectifiedYuvToBgr(
-        reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
-        reinterpret_cast<const uint8_t*>(wu), wuLen,
-        reinterpret_cast<const uint8_t*>(wv), wvLen,
-        wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
-        g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
-  } else {
-    sampleRectifiedYuvToBgr(
-        reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
-        reinterpret_cast<const uint8_t*>(wu), wuLen,
-        reinterpret_cast<const uint8_t*>(wv), wvLen,
-        wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
-        g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
-    sampleRectifiedYuvToBgr(
-        reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
-        reinterpret_cast<const uint8_t*>(uu), uuLen,
-        reinterpret_cast<const uint8_t*>(uv), uvLen,
-        uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
-        g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+  auto samplePair = [&]() {
+    if (g_cre->leftIsUw) {
+      sampleRectifiedYuvToBgr(
+          reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
+          reinterpret_cast<const uint8_t*>(uu), uuLen,
+          reinterpret_cast<const uint8_t*>(uv), uvLen,
+          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+      sampleRectifiedYuvToBgr(
+          reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
+          reinterpret_cast<const uint8_t*>(wu), wuLen,
+          reinterpret_cast<const uint8_t*>(wv), wvLen,
+          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+    } else {
+      sampleRectifiedYuvToBgr(
+          reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
+          reinterpret_cast<const uint8_t*>(wu), wuLen,
+          reinterpret_cast<const uint8_t*>(wv), wvLen,
+          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+      sampleRectifiedYuvToBgr(
+          reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
+          reinterpret_cast<const uint8_t*>(uu), uuLen,
+          reinterpret_cast<const uint8_t*>(uv), uvLen,
+          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+    }
+  };
+
+  samplePair();
+  if (!g_cre->scaleVerified && verifyAndCalibrateUwScale(g_cre)) {
+    samplePair();
   }
 
   env->ReleaseByteArrayElements(jWideY, wy, JNI_ABORT);

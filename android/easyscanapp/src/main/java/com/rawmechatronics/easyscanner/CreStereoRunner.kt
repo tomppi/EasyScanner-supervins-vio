@@ -44,6 +44,15 @@ object CreStereoRunner {
         val leftIsUw: Boolean,
     )
 
+    /** Effective active-array crop / digital zoom applied by Camera2 HAL to a physical stream. */
+    data class StreamCrop(
+        val cropLeft: Int,
+        val cropTop: Int,
+        val cropWidth: Int,
+        val cropHeight: Int,
+        val zoomRatio: Float = 1.0f,
+    )
+
     data class FrameOutput(
         val disparityPx: FloatArray,
         val depthMeters: FloatArray,
@@ -172,12 +181,14 @@ object CreStereoRunner {
         wideW: Int, wideH: Int,
         uwW: Int, uwH: Int,
         calibratedWide: IntrinsicsGuess? = null,
+        wideCrop: StreamCrop? = null,
+        uwCrop: StreamCrop? = null,
     ): RectifyInfo? {
         if (!nativeLoaded) return null
         val wg = calibratedWide ?: rig.wideInfo.guess ?: return null
         val ug = rig.uwInfo.guess ?: return null
-        val wk = scaleK(wg, wideW, wideH)
-        val uk = scaleK(ug, uwW, uwH)
+        val wk = scaleK(wg, wideW, wideH, wideCrop)
+        val uk = scaleK(ug, uwW, uwH, uwCrop)
         val wd = padDist5(wg.dist)
         val ud = padDist5(ug.dist)
         val res = nativeConfigureRectify(wideW, wideH, wk, wd, uwW, uwH, uk, ud, rig.tWideFromUw) ?: return null
@@ -219,9 +230,38 @@ object CreStereoRunner {
         if (nativeLoaded) nativeRelease()
     }
 
-    internal fun scaleK(g: IntrinsicsGuess, dstW: Int, dstH: Int): DoubleArray {
-        val sx = dstW.toDouble() / g.width.coerceAtLeast(1.0)
-        val sy = dstH.toDouble() / g.height.coerceAtLeast(1.0)
+    internal fun scaleK(g: IntrinsicsGuess, dstW: Int, dstH: Int, crop: StreamCrop? = null): DoubleArray {
+        val aw = g.width.coerceAtLeast(1.0)
+        val ah = g.height.coerceAtLeast(1.0)
+        if (crop != null && crop.cropWidth > 0 && crop.cropHeight > 0 &&
+            (crop.cropWidth < aw * 0.99 || crop.cropHeight < ah * 0.99)
+        ) {
+            val sx = dstW.toDouble() / crop.cropWidth.toDouble()
+            val sy = dstH.toDouble() / crop.cropHeight.toDouble()
+            return doubleArrayOf(
+                g.fx * sx,
+                g.fy * sy,
+                (g.cx - crop.cropLeft + 0.5) * sx - 0.5,
+                (g.cy - crop.cropTop + 0.5) * sy - 0.5,
+            )
+        }
+        if (crop != null && crop.zoomRatio > 1.01f) {
+            val z = crop.zoomRatio.toDouble()
+            val cropW = aw / z
+            val cropH = ah / z
+            val cropL = (aw - cropW) * 0.5
+            val cropT = (ah - cropH) * 0.5
+            val sx = dstW.toDouble() / cropW
+            val sy = dstH.toDouble() / cropH
+            return doubleArrayOf(
+                g.fx * sx,
+                g.fy * sy,
+                (g.cx - cropL + 0.5) * sx - 0.5,
+                (g.cy - cropT + 0.5) * sy - 0.5,
+            )
+        }
+        val sx = dstW.toDouble() / aw
+        val sy = dstH.toDouble() / ah
         return doubleArrayOf(g.fx * sx, g.fy * sy, (g.cx + 0.5) * sx - 0.5, (g.cy + 0.5) * sy - 0.5)
     }
 
