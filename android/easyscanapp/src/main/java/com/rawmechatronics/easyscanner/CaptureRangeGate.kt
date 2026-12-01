@@ -80,8 +80,15 @@ class CaptureRangeGate(
         gateEnabled: Boolean,
         minMm: Double,
         maxMm: Double,
+        fallbackDistanceMm: Double = Double.NaN,
+        fallbackSource: String = "stereo",
     ): Eval {
-        val (distMm, source) = measureDistanceMm(r)
+        val (rawDistMm, rawSource) = measureDistanceMm(r)
+        val (distMm, source) = if (!rawDistMm.isFinite() && fallbackDistanceMm.isFinite() && fallbackDistanceMm in 40.0..4000.0) {
+            fallbackDistanceMm to fallbackSource
+        } else {
+            rawDistMm to rawSource
+        }
         return evaluateDistance(distMm, source, gateEnabled, minMm, maxMm)
     }
 

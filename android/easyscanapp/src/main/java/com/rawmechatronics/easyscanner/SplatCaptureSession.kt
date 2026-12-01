@@ -49,6 +49,7 @@ class SplatCaptureSession(
     )
 
     val photosDir = File(sessionDir, "splat_photos").apply { mkdirs() }
+    val masksDir = File(sessionDir, "masks")
     private val lock = Any()
     private val entries = ArrayList<Entry>()
 
@@ -58,6 +59,8 @@ class SplatCaptureSession(
     @Volatile var primarySavedCount: Int = 0
         private set
     @Volatile var secondarySavedCount: Int = 0
+        private set
+    @Volatile var stereoMaskCount: Int = 0
         private set
     @Volatile var lastWidth: Int = 0
         private set
@@ -125,7 +128,12 @@ class SplatCaptureSession(
     }
 
     /** Writes a delivered high-resolution JPEG still to disk and records its pose + rolling-shutter + rig metadata. */
-    fun recordStill(still: Still, vioPose16: DoubleArray?, omegaCam: FloatArray? = null): Entry? {
+    fun recordStill(
+        still: Still,
+        vioPose16: DoubleArray?,
+        omegaCam: FloatArray? = null,
+        stereoDepthEngine: StereoDepthEngine? = null,
+    ): Entry? {
         val index: Int
         val camIdx = still.cameraIndex.coerceAtLeast(0)
         synchronized(lock) {
@@ -145,6 +153,11 @@ class SplatCaptureSession(
         }
         val outFile = File(photosDir, name)
         outFile.writeBytes(still.jpeg)
+        if (camIdx == 0 && stereoDepthEngine != null) {
+            if (stereoDepthEngine.writeForegroundMaskPng(File(masksDir, "$name.png"))) {
+                synchronized(lock) { stereoMaskCount++ }
+            }
+        }
 
         val poseCopy = vioPose16?.takeIf { it.size == 16 }?.copyOf()
         val omegaCopy = omegaCam?.takeIf { it.size == 3 && it.all(Float::isFinite) }?.copyOf()

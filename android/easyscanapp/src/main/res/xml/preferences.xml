@@ -85,6 +85,42 @@
             android:summary="Use epipolar stereo laser depth as primary source even when a calibrated laser plane exists"
             android:dependency="stereo_laser_enabled"
             android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="stereo_depth_enabled"
+            android:title="Live stereo depth (CREStereo 160p NPU)"
+            android:summary="Run half-res 160×120 (~77 ms / 13 FPS) CREStereo on Hexagon NPU for foreground masking, metric AF, and coarse mesh"
+            android:dependency="stereo_rig_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_laser_mask"
+            android:title="Depth-masked laser &amp; ghost rejection"
+            android:summary="Only register laser points landing on the foreground object (plus locked 3D bounds) and reject specular double-bounce ghosts"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_autofocus"
+            android:title="Stereo &amp; laser harmonic autofocus"
+            android:summary="One-tap front-to-back optimal focus (D = 0.5·(1/Znear + 1/Zfar)) from CREStereo or dark-exposure laser sweeps"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_hybrid_mesh"
+            android:title="Hybrid stereo + laser live TSDF mesh"
+            android:summary="Fuse half-res foreground stereo depth into the live mesh at low weight so sub-mm laser always wins while filling holes"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_splat_masks"
+            android:title="Instant Splat masks &amp; metric seed cloud"
+            android:summary="Save masks/&lt;photo&gt;.png per still and export stereo_init.ply for fast Cross3DGS without U2Net"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_turntable_mask"
+            android:title="Markerless turntable background mask"
+            android:summary="Suppress stationary room VIO features outside the foreground stereo mask when scanning on a turntable"
+            android:dependency="stereo_depth_enabled"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Camera">

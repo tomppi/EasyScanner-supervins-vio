@@ -95,6 +95,16 @@ class VioRunner(
     @Volatile var tFeedMs = 0.0
     @Volatile var lastDetN = 0
     @Volatile var lastSpeedMps = 0.0
+    @Volatile private var fgKeepMask: BooleanArray? = null
+    @Volatile private var fgKeepW: Int = 0
+    @Volatile private var fgKeepH: Int = 0
+
+    /** Optional CREStereo foreground keep-mask for Markerless Turntable background suppression. */
+    fun setForegroundKeepMask(mask: BooleanArray?, w: Int, h: Int) {
+        fgKeepMask = mask
+        fgKeepW = if (mask != null) w else 0
+        fgKeepH = if (mask != null) h else 0
+    }
     /** Start feeding VIO without the warm-up banner (calibration captures). */
     fun startTrackingSilent() { tracking = true }
 
@@ -485,12 +495,19 @@ class VioRunner(
         lastDetN = n
         if (n <= 0) return@synchronized
         val tMask0 = System.nanoTime()
-        // drop features on the laser stripe (they move with the line and corrupt tracks)
+        // drop features on the laser stripe (they move with the line and corrupt tracks),
+        // and in Markerless Turntable mode also suppress static background features outside
+        // the CREStereo foreground mask so VIO tracks the rotating object instead of the room.
         val lw = laserW
         val lh = laserH
         val lpx = laserPx
+        val fgMask = fgKeepMask
+        val fgW = fgKeepW
+        val fgH = fgKeepH
         val keep = BooleanArray(n)
+        val keepNoFg = BooleanArray(n)
         var nKeep = 0
+        var nKeepNoFg = 0
         for (i in 0 until n) {
             val x = feat[1 + i * 2]
             val yy = feat[2 + i * 2]
@@ -511,8 +528,21 @@ class VioRunner(
                 val d = bandNx * (x - bandCx) + bandNy * (yy - bandCy)
                 if (kotlin.math.abs(d) < bandHw) ok = false
             }
+            keepNoFg[i] = ok
+            if (ok) nKeepNoFg++
+            if (ok && fgMask != null && fgW > 0 && fgH > 0 && fgMask.size >= fgW * fgH) {
+                val mx = (x * fgW / 640f).toInt().coerceIn(0, fgW - 1)
+                val my = (yy * fgH / 480f).toInt().coerceIn(0, fgH - 1)
+                if (!fgMask[my * fgW + mx]) ok = false
+            }
             keep[i] = ok
             if (ok) nKeep++
+        }
+        val useKeep = if (fgMask != null && nKeep < 25 && nKeepNoFg >= 25) {
+            nKeep = nKeepNoFg
+            keepNoFg
+        } else {
+            keep
         }
         if (nKeep < 20) {
             if (frameCount % 30 == 0) Log.w(TAG, "too few features after stripe mask: " + nKeep)
@@ -522,7 +552,7 @@ class VioRunner(
         val desc = FloatArray(nKeep * 64)
         var w = 0
         for (i in 0 until n) {
-            if (!keep[i]) continue
+            if (!useKeep[i]) continue
             kp[w * 2] = feat[1 + i * 2]
             kp[w * 2 + 1] = feat[2 + i * 2]
             System.arraycopy(feat, 1 + n * 2 + i * 64, desc, w * 64, 64)

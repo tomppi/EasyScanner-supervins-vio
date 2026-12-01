@@ -629,12 +629,14 @@ class PipelineActivity : ComponentActivity() {
 
     private fun skipMasking() {
         val scan = lastScan ?: return
+        val existingMasks = File(scan.dir, "masks")
+            .listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.size ?: 0
         ReconstructionService.start(this, scan)
         state.value = state.value.copy(
             phase = "reconstructing",
             progress = 0f,
             status = "Reconstructing",
-            detail = "No masks",
+            detail = if (existingMasks > 0) "Using $existingMasks stereo foreground masks" else "No masks",
         )
     }
 

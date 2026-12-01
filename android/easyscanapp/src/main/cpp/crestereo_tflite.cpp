@@ -1135,10 +1135,34 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
   CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d(fx=%.1f) uw=%dx%d(fx=%.1f) oobL=%d oobR=%d",
        leftIsUw ? "UW" : "WIDE", g_cre->fRectPx, B * 1000.0, wideW, wideH, wk[0], uwW, uwH, uk[0], oobL, oobR);
 
-  jdoubleArray out = env->NewDoubleArray(3);
-  double info[3] = {g_cre->fRectPx, B, leftIsUw ? 1.0 : 0.0};
-  env->SetDoubleArrayRegion(out, 0, 3, info);
+  // Transform from Rectified-Left camera frame into Wide camera frame:
+  //   X_wide = R_wide_from_rectL * X_rectL + t_wide_from_rectL
+  const cv::Matx33d R_left_from_rectL = R_rect_left.t();
+  const cv::Matx33d R_wide_from_rectL = leftIsUw ? (R_wu * R_left_from_rectL) : R_left_from_rectL;
+  const cv::Vec3d t_wide_from_rectL = leftIsUw ? t_wu : cv::Vec3d(0.0, 0.0, 0.0);
+
+  jdoubleArray out = env->NewDoubleArray(15);
+  double info[15] = {
+      g_cre->fRectPx, B, leftIsUw ? 1.0 : 0.0,
+      R_wide_from_rectL(0, 0), R_wide_from_rectL(0, 1), R_wide_from_rectL(0, 2),
+      R_wide_from_rectL(1, 0), R_wide_from_rectL(1, 1), R_wide_from_rectL(1, 2),
+      R_wide_from_rectL(2, 0), R_wide_from_rectL(2, 1), R_wide_from_rectL(2, 2),
+      t_wide_from_rectL[0], t_wide_from_rectL[1], t_wide_from_rectL[2],
+  };
+  env->SetDoubleArrayRegion(out, 0, 15, info);
   return out;
+}
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeUwFocalScale(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  return (g_cre && g_cre->rectifyReady) ? g_cre->uwFocalScale : 1.0;
+}
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeCurrentFRectPx(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  return (g_cre && g_cre->rectifyReady) ? g_cre->fRectPx : 0.0;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

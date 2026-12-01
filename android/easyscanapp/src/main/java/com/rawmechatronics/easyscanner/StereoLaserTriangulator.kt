@@ -326,6 +326,35 @@ object StereoLaserTriangulator {
     }
 
     /**
+     * Replaces the `LASER_CAM` layer inside [r] with [pointsWideMm] (`count` points), or cleanly
+     * strips `LASER_CAM` when `count == 0` (e.g. after stereo foreground/ghost masking removes
+     * all background laser hits).
+     */
+    fun replaceLaserCamInResult(r: FrameResult, pointsWideMm: FloatArray, count: Int) {
+        if (count > 0 && pointsWideMm.size >= count * 3) {
+            injectLaserCamIntoResult(r, pointsWideMm, count)
+            return
+        }
+        var read = FrameResult.H.LEN
+        var write = FrameResult.H.LEN
+        while (read + 3 <= r.length) {
+            val kind = r.data[read].toInt()
+            val stride = r.data[read + 1].toInt()
+            val cnt = r.data[read + 2].toInt()
+            val total = 3 + stride * cnt
+            if (kind != FrameResult.Layer.LASER_CAM) {
+                if (write != read) System.arraycopy(r.data, read, r.data, write, total)
+                write += total
+            }
+            read += total
+        }
+        r.length = write
+        if (r.data.size >= FrameResult.H.LEN) {
+            r.data[FrameResult.H.LASER_POINTS] = 0f
+        }
+    }
+
+    /**
      * Adjusts `T_uw<-wide` for a timestamp skew `dtSec = t_uw - t_wide` under rigid-body twist
      * `(omegaWide [rad/s], velWide [m/s])`:
      *   `P_wide(t_uw) = exp([-omega * dt]_x) * (P_wide(t_w) - vel * dt)`

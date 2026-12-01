@@ -457,20 +457,24 @@ public:
      */
     int integrateMetricDepth(
         const Pose& pose, const Camera& cam, const float* depthM, const float* conf,
-        const uint8_t* rgb, int w, int h, float baseWeight = 0.65f
+        const uint8_t* rgb, int w, int h, float baseWeight = 0.65f,
+        const uint8_t* validMask = nullptr, int stride = 1
     ) {
         std::lock_guard<std::mutex> g(mu_);
         if (!depthM || w <= 0 || h <= 0) return 0;
         const double trunc = trunc_;
+        const int step = std::max(1, stride);
         std::unordered_set<VoxelBlock*> touched;
         touched.reserve(512);
         int validPx = 0;
 
         // Stage 1: allocate surface-shell blocks around valid metric depth pixels.
-        for (int y = 0; y < h; ++y) {
+        for (int y = 0; y < h; y += step) {
             int row = y * w;
-            for (int x = 0; x < w; ++x) {
-                float z = depthM[row + x];
+            for (int x = 0; x < w; x += step) {
+                int pIdx = row + x;
+                if (validMask && validMask[pIdx] == 0) continue;
+                float z = depthM[pIdx];
                 if (!(z > 0.08f) || !std::isfinite(z) || z > maxDepth_) continue;
                 ++validPx;
                 double rx = (x - cam.cx) / cam.fx;
@@ -512,6 +516,7 @@ public:
                         int py = static_cast<int>(std::lround(v));
                         if (px < 0 || px >= w || py < 0 || py >= h) continue;
                         int pIdx = py * w + px;
+                        if (validMask && validMask[pIdx] == 0) continue;
                         float dMetric = depthM[pIdx];
                         if (!(dMetric > 0.08f) || dMetric > maxDepth_) continue;
                         double sdf = dMetric - zc;

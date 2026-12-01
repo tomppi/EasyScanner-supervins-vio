@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile private var info: CameraInfo? = null
     /** Active Wide + Ultrawide logical multi-camera rig when enabled in Settings. */
     @Volatile private var stereoRig: StereoCameraRig? = null
+    private val stereoDepth = StereoDepthEngine()
     private var stereoStatusText: String = ""
     /** Analysis stream size chosen for this camera session (manifest metadata). */
     private var analysisSize: android.util.Size? = null
@@ -172,7 +173,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             onStillFailed = { msg, fatal -> main.post { onStillFailed(msg, fatal) } },
             uwImageListener = processor.uwImageListener,
             onStereoStatus = { active, detail -> main.post { onStereoRigStatus(active, detail) } },
+            onStreamCropsChanged = { wc, uc -> reconfigureStereoDepthCrops(wc, uc) },
         )
+        processor.stereoDepthEngine = stereoDepth
         processor.rollingShutterSkewNsProvider = { camera.rollingShutterSkewNs }
         if (settings?.stereoRigEnabled == true) {
             stereoRig = StereoCameraRig.discover(
@@ -203,6 +206,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             },
         )
         processor.liveMeshListener = { img, r, vp -> liveMesh.onFrame(img, r, vp) }
+        stereoDepth.onSnapshotReady = { snap -> liveMesh.onStereoDepthFrame(snap) }
         liveMesh.tagPoseProvider = { tagTracker.latest?.pose16 }
         b.liveMeshLaserBtn.setOnClickListener { toggleLiveMeshLaser() }
         b.liveMeshSourceBtn.setOnClickListener { toggleLiveMeshSource() }
@@ -351,7 +355,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.fusionPreviewListener = null
         processor.splatAutoCaptureHook = null
         processor.tagTracker = null
+        processor.stereoDepthEngine = null
         b.overlay.tagTracker = null
+        stereoDepth.release()
         liveMesh.release()
         tagTracker.release()
         stopVio()
@@ -404,6 +410,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.stereoVioOnUltrawide = false
             processor.stereoLaserEnabled = false
             processor.stereoLaserDirect = false
+            processor.stereoDepthEnabled = false
+            processor.stereoLaserMaskEnabled = false
+            processor.stereoTurntableMaskEnabled = false
+            stereoDepth.enabled = false
             if (vio?.stereoVioCamera != null) {
                 val wasTracking = vio?.tracking == true
                 stopVio()
@@ -412,6 +422,95 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             status(detail)
         }
         renderWizard()
+    }
+
+    private fun loadCalibratedWideGuess(): IntrinsicsGuess? {
+        val f = File(filesDir, "live_intrinsics.json")
+        if (!f.isFile) return null
+        return runCatching {
+            val j = JSONObject(f.readText())
+            val w = j.optDouble("width", 0.0)
+            val h = j.optDouble("height", 0.0)
+            val fx = j.optDouble("fx", 0.0)
+            val fy = j.optDouble("fy", 0.0)
+            val cx = j.optDouble("cx", 0.0)
+            val cy = j.optDouble("cy", 0.0)
+            if (w < 64.0 || h < 64.0 || fx < 50.0 || fy < 50.0) return null
+            val dArr = j.optJSONArray("dist")
+            val dist = DoubleArray(5) { k -> dArr?.optDouble(k, 0.0) ?: 0.0 }
+            IntrinsicsGuess(fx, fy, cx, cy, dist, w, h)
+        }.getOrNull()
+    }
+
+    private fun initStereoDepthForSession(rig: StereoCameraRig, wideSz: android.util.Size) {
+        val uwSz = rig.uwAnalysisSize
+        stereoDepth.initAsync(
+            ctx = this,
+            rig = rig,
+            wideW = wideSz.width,
+            wideH = wideSz.height,
+            uwW = uwSz.width,
+            uwH = uwSz.height,
+            calibratedWide = loadCalibratedWideGuess(),
+            wideCrop = camera.wideStreamCrop,
+            uwCrop = camera.uwStreamCrop,
+            onStateChanged = { msg ->
+                main.post {
+                    if (!isFinishing && !isDestroyed) {
+                        Log.i(TAG, "StereoDepthEngine: $msg")
+                        renderWizard()
+                    }
+                }
+            },
+        )
+    }
+
+    private fun reconfigureStereoDepthCrops(
+        wideCrop: CreStereoRunner.StreamCrop?,
+        uwCrop: CreStereoRunner.StreamCrop?,
+    ) {
+        val rig = stereoRig ?: return
+        val wideSz = analysisSize ?: return
+        if (!stereoDepth.ready) return
+        stereoDepth.reconfigureRectify(
+            rig = rig,
+            wideW = wideSz.width,
+            wideH = wideSz.height,
+            uwW = rig.uwAnalysisSize.width,
+            uwH = rig.uwAnalysisSize.height,
+            calibratedWide = loadCalibratedWideGuess(),
+            wideCrop = wideCrop,
+            uwCrop = uwCrop,
+        )
+    }
+
+    /**
+     * Computes front-to-back harmonic-mean focus diopters `D_opt = 0.5*(1/Znear + 1/Zfar)` from
+     * live CREStereo foreground depth (or nearest-cluster triangulated laser in dark exposure),
+     * locks manual focus there, and locks the 3D world-space `ObjectVolume3D` when VIO is live.
+     */
+    private fun applyStereoAutofocusAndLock(): Boolean {
+        val snap = stereoDepth.freshSnapshot(maxAgeMs = 1500L)
+        val fg = snap?.foreground
+        val stereoD = fg?.optimalDiopters ?: stereoDepth.smoothedFocusDiopters
+        val laserD = processor.lastLaserFocusDiopters
+        val targetD = when {
+            stereoD.isFinite() && stereoD > 0.2f -> stereoD
+            laserD.isFinite() && laserD > 0.2f -> laserD
+            else -> Float.NaN
+        }
+        val source = if (stereoD.isFinite() && stereoD > 0.2f) "Stereo 160p" else "Laser"
+        if (!targetD.isFinite()) {
+            status("Stereo AF: aim at object (waiting for stereo depth or laser)")
+            return false
+        }
+        lockFocus(targetD)
+        val pose = processor.lastVioPose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+        val vol = stereoDepth.lockForegroundVolumeFromLatest(pose)
+        val volNote = vol?.let { " · Locked ${it.sizeSummary}" } ?: ""
+        status("$source AF locked at ${focusText(targetD)}$volNote")
+        renderWizard()
+        return true
     }
 
     private var calibStop: Runnable? = null
@@ -1040,6 +1139,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
         processor.stereoLaserEnabled = rig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = rig != null && st.stereoLaserDirect
+        val wantStereoDepth = rig != null && st.stereoDepthEnabled
+        processor.stereoDepthEnabled = wantStereoDepth
+        processor.stereoLaserMaskEnabled = wantStereoDepth && st.stereoLaserMask
+        processor.stereoTurntableMaskEnabled = wantStereoDepth && st.stereoTurntableMask
+        liveMesh.stereoHybridFusionEnabled = wantStereoDepth && st.stereoHybridMesh
+        stereoDepth.enabled = wantStereoDepth
         processor.lastStereoLaser = null
         // Sync VIO camera model (Wide vs 120° Ultrawide) if Settings changed while away.
         ensureVio()
@@ -1066,8 +1171,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             inf, b.texture.surfaceTexture!!, sizes.first(), st,
             stereoRig = rig,
             stereoDualStills = rig != null && st.stereoDualStills,
-            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoLaserEnabled),
+            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoLaserEnabled || st.stereoDepthEnabled),
         )
+        if (rig != null && st.stereoDepthEnabled) {
+            initStereoDepthForSession(rig, sizes.first())
+        }
         startTrackerRecorder(st, inf, sizes.first())
         renderButtons()
         offerPending()
@@ -1221,7 +1329,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 } else {
                     baseOmega
                 }
-                val entry = activeStill.recordStill(s, poseForStill, omegaForStill)
+                val sdeForMask = if (settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true && stereoDepth.ready) {
+                    stereoDepth
+                } else null
+                val entry = activeStill.recordStill(s, poseForStill, omegaForStill, stereoDepthEngine = sdeForMask)
                 if (s.cameraIndex == 0) {
                     val pose = basePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
                     if (entry != null && pose != null) {
@@ -1645,6 +1756,34 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .setNegativeButton(android.R.string.cancel, null)
             .create()
 
+        if (stereoRig != null && st.stereoDepthEnabled) {
+            val lockedVol = stereoDepth.lockedVolume
+            val stereoBtn = Button(this).apply {
+                text = if (lockedVol != null) {
+                    "Stereo AF & Re-lock Object (${lockedVol.sizeSummary})"
+                } else {
+                    "Stereo AF & Lock 3D Object Bounds"
+                }
+                setOnClickListener {
+                    dlg.dismiss()
+                    applyStereoAutofocusAndLock()
+                }
+            }
+            layout.addView(stereoBtn)
+            if (lockedVol != null) {
+                val clearBtn = Button(this).apply {
+                    text = "Unlock 3D object bounds"
+                    setOnClickListener {
+                        stereoDepth.clearLockedVolume()
+                        status("Unlocked stereo 3D object bounds")
+                        dlg.dismiss()
+                        renderWizard()
+                    }
+                }
+                layout.addView(clearBtn)
+            }
+        }
+
         if (!expert && wizard.step == Step.FUSION && info?.stillSizes?.isNotEmpty() == true) {
             val hdSize = info?.let { selectedSplatStillSizes(it).firstOrNull() }
                 ?.let { "${it.width}×${it.height}" } ?: "auto"
@@ -2050,14 +2189,38 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 val kFocus = messages.optDouble("k_focus").toFloat()
                 val calibrated = if (kFocus.isNaN()) "" else "\n" + getString(R.string.focus_calibrated, focusText(kFocus))
-                body = getString(R.string.body_focus) + "\n\n" + live + calibrated
+                val stereoAfOn = stereoRig != null && st.stereoDepthEnabled && st.stereoAutofocus
+                val stereoLine = if (stereoAfOn) {
+                    val snap = stereoDepth.freshSnapshot(maxAgeMs = 1200L)
+                    val fg = snap?.foreground
+                    val laserD = processor.lastLaserFocusDiopters
+                    when {
+                        fg != null -> "\nStereo 160p: obj %.0f cm (%.0f–%.0f cm) · optimal %s".format(
+                            Locale.US, fg.zMeanM * 100f, fg.zNearM * 100f, fg.zFarM * 100f, focusText(fg.optimalDiopters),
+                        )
+                        laserD.isFinite() && laserD > 0.2f -> "\nLaser AF: optimal %s (dark exposure)".format(
+                            Locale.US, focusText(laserD),
+                        )
+                        else -> "\nStereo 160p: ${stereoDepth.status}"
+                    }
+                } else ""
+                body = getString(R.string.body_focus) + "\n\n" + live + calibrated + stereoLine
+                val hasStereoTarget = stereoAfOn && (
+                    stereoDepth.freshSnapshot(maxAgeMs = 1500L)?.foreground != null ||
+                        stereoDepth.smoothedFocusDiopters.isFinite() ||
+                        processor.lastLaserFocusDiopters.isFinite()
+                    )
                 acts = listOf(
                     // not only once settled: some autofocus never reports it on a flat board
                     Act(getString(R.string.act_focus_lock), enabled = d != null && !st.manualFocus) {
                         d?.let { lockFocus(it) }
                     },
-                    if (kFocus.isNaN()) null else Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) },
-                    if (st.manualFocus) Act(getString(R.string.act_focus_auto)) { unlockFocus() } else null,
+                    if (stereoAfOn) Act("Stereo AF", enabled = hasStereoTarget) { applyStereoAutofocusAndLock() }
+                    else if (!kFocus.isNaN()) Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) }
+                    else null,
+                    if (st.manualFocus) Act(getString(R.string.act_focus_auto)) { unlockFocus() }
+                    else if (stereoAfOn && !kFocus.isNaN()) Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) }
+                    else null,
                     Act(getString(R.string.act_board_change)) { chooseBoard() },
                 )
             }
@@ -2156,8 +2319,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             " · Stereo ${sl.pointCount} pts"
                         else -> ""
                     }
+                    val depthStr = if (st.stereoDepthEnabled) {
+                        val fg = stereoDepth.freshSnapshot(maxAgeMs = 1000L)?.foreground
+                        val vol = stereoDepth.lockedVolume
+                        val ms = processor.lastStereoMaskStats
+                        buildString {
+                            if (fg != null) append(" · Obj %.0fcm".format(Locale.US, fg.zMeanM * 100f))
+                            if (vol != null) append(" · Box ${vol.sizeSummary}")
+                            if (st.stereoLaserMask && (ms.rejectedMask > 0 || ms.rejectedGhost > 0)) {
+                                append(" · Mask -${ms.rejectedMask}bg/-${ms.rejectedGhost}gh")
+                            }
+                        }
+                    } else ""
                     val vioTag = if (vio?.stereoVioCamera != null) "UW-VIO" else "Wide-VIO"
-                    " · Stereo %.1fmm (%s)%s".format(Locale.US, rig.baselineMm, vioTag, slStr)
+                    " · Stereo %.1fmm (%s)%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, depthStr)
                 } ?: ""
                 val line2 = if (isLaserOnly) {
                     "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)$stereoSuffix"
@@ -2201,9 +2376,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     vio?.initialized == true -> "SuperVINS motion"
                     else -> "SuperVINS init"
                 }
-                val stereoSplatNote = if (stereoRig != null && settings?.stereoDualStills == true) {
-                    " · Stereo Rig %.1fmm (Wide+UW)".format(Locale.US, stereoRig!!.baselineMm)
-                } else ""
+                val stereoSplatNote = buildString {
+                    if (stereoRig != null && settings?.stereoDualStills == true) {
+                        append(" · Stereo Rig %.1fmm (Wide+UW)".format(Locale.US, stereoRig!!.baselineMm))
+                    }
+                    if (stereoRig != null && settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true) {
+                        val mCnt = splat?.stereoMaskCount ?: 0
+                        val seedCnt = stereoDepth.seedCloudSize()
+                        if (mCnt > 0 || seedCnt > 0) {
+                            append(" · Masks $mCnt · Seed ${seedCnt / 1000}k")
+                        } else if (stereoDepth.ready) {
+                            append(" · Stereo Masks Ready")
+                        }
+                    }
+                }
                 val pairStr = if (splat != null && splat.secondarySavedCount > 0) {
                     "${splat.primarySavedCount} pairs (${splat.savedCount} HD)"
                 } else {
@@ -2408,6 +2594,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             rangePausedByApp = false
             processor.recordingActive = true
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
+            // Auto-lock 3D world-space object volume from live CREStereo so dark laser sweeps stay gated.
+            val stNow = settings
+            if (stereoRig != null && stNow?.stereoDepthEnabled == true) {
+                if (stNow.stereoLaserMask && stereoDepth.lockedVolume == null) {
+                    val poseNow = processor.lastVioPose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+                    stereoDepth.lockForegroundVolumeFromLatest(poseNow)
+                }
+                if (!laserOnly && stNow.stereoSplatMasks) {
+                    stereoDepth.resetSeedCloud()
+                    processor.stereoAccumulateSeedCloud = true
+                }
+            }
             if (!laserOnly) {
                 val dir = photoDir
                 val stillSizes = selectedSplatStillSizes(inf)
@@ -2443,6 +2641,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         laserOnlyExportResult = null
         rangePausedByApp = false
         processor.recordingActive = false
+        processor.stereoAccumulateSeedCloud = false
+        if (stereoDepth.seedCloudSize() > 0) {
+            runCatching { stereoDepth.exportSeedCloudPly(File(dir, "stereo_init.ply")) }
+        }
         val fs = fusionStillSession
         if (fs != null && fs.savedCount > 0) {
             val camId = info?.id ?: "0"
@@ -2603,6 +2805,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatSession = session
         lastCaptureKind = Step.SPLAT
         splatFinishedDir = null
+        if (stereoRig != null && settings?.stereoDepthEnabled == true && settings?.stereoSplatMasks == true) {
+            stereoDepth.resetSeedCloud()
+            processor.stereoAccumulateSeedCloud = true
+        }
         camera.forceAutofocus = shouldForceSplatAutofocus(inSplat = true)
         settings?.let { camera.applySettings(it) }
         camera.setStills(stillSizes)
@@ -2632,6 +2838,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val s = splatSession ?: return
         splatSession = null
         processor.splatAutoCaptureHook = null
+        processor.stereoAccumulateSeedCloud = false
+        val seedPts = if (stereoDepth.seedCloudSize() > 0) {
+            runCatching { stereoDepth.exportSeedCloudPly(File(s.sessionDir, "stereo_init.ply")) }.getOrDefault(0)
+        } else 0
         setFusionPreviewVisible(false)
         syncMinimapPreview()
         camera.setStills(emptyList())
@@ -2658,11 +2868,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatFinishedDir = s.sessionDir
         splatFinishedCount = s.savedCount
         splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
-        val stereoSummary = if (s.secondarySavedCount > 0 && stereoRig != null) {
-            " (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
-                Locale.US, stereoRig!!.baselineMm,
-            )
-        } else ""
+        val stereoSummary = buildString {
+            if (s.secondarySavedCount > 0 && stereoRig != null) {
+                append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
+                    Locale.US, stereoRig!!.baselineMm,
+                ))
+            }
+            if (s.stereoMaskCount > 0) append(" · ${s.stereoMaskCount} instant stereo masks")
+            if (seedPts > 0) append(" · ${seedPts} metric seed pts")
+        }
         copyNote = "Saved $splatFinishedCount high-res photos ($splatFinishedResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
             "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
         wizard.finished()

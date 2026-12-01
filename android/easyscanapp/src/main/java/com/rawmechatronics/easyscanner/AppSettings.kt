@@ -52,6 +52,13 @@ data class AppSettings(
     val stereoUwVio: Boolean = true,
     val stereoLaserEnabled: Boolean = true,
     val stereoLaserDirect: Boolean = false,
+    /** Half-res (160x120, ~77ms NPU) CREStereo depth suite: laser masking, metric AF, hybrid TSDF, splat masks. */
+    val stereoDepthEnabled: Boolean = true,
+    val stereoLaserMask: Boolean = true,
+    val stereoAutofocus: Boolean = true,
+    val stereoHybridMesh: Boolean = true,
+    val stereoSplatMasks: Boolean = true,
+    val stereoTurntableMask: Boolean = false,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -217,6 +224,12 @@ data class AppSettings(
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),
                 stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
                 stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
+                stereoDepthEnabled = p.getBoolean("stereo_depth_enabled", true),
+                stereoLaserMask = p.getBoolean("stereo_laser_mask", true),
+                stereoAutofocus = p.getBoolean("stereo_autofocus", true),
+                stereoHybridMesh = p.getBoolean("stereo_hybrid_mesh", true),
+                stereoSplatMasks = p.getBoolean("stereo_splat_masks", true),
+                stereoTurntableMask = p.getBoolean("stereo_turntable_mask", false),
             )
         }
 

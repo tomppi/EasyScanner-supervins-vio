@@ -142,6 +142,39 @@ Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateDepth(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateMetricDepth(
+    JNIEnv* env, jclass, jlong handle,
+    jdoubleArray poseR, jdoubleArray poseT,
+    jdouble fx, jdouble fy, jdouble cx, jdouble cy, jint w, jint h,
+    jfloatArray depthM, jbyteArray rgb, jbooleanArray validMask, jint stride, jfloat baseWeight
+) {
+    auto vol = acquireVol(handle);
+    if (!vol || !depthM || w <= 0 || h <= 0) return 0;
+    Pose pose = readPose(env, poseR, poseT);
+    Camera cam;
+    cam.fx = fx; cam.fy = fy; cam.cx = cx; cam.cy = cy;
+    cam.width = w; cam.height = h;
+    cam.initLimits();
+    jfloat* dPtr = env->GetFloatArrayElements(depthM, nullptr);
+    jbyte* rgbPtr = rgb ? env->GetByteArrayElements(rgb, nullptr) : nullptr;
+    jboolean* maskPtr = validMask ? env->GetBooleanArrayElements(validMask, nullptr) : nullptr;
+    int validPx = 0;
+    {
+        std::lock_guard<std::mutex> lck(vol->mtx);
+        validPx = vol->integrateMetricDepth(
+            pose, cam, dPtr, nullptr,
+            reinterpret_cast<const uint8_t*>(rgbPtr),
+            w, h, baseWeight,
+            reinterpret_cast<const uint8_t*>(maskPtr),
+            stride);
+    }
+    if (maskPtr) env->ReleaseBooleanArrayElements(validMask, maskPtr, JNI_ABORT);
+    if (rgbPtr) env->ReleaseByteArrayElements(rgb, rgbPtr, JNI_ABORT);
+    env->ReleaseFloatArrayElements(depthM, dPtr, JNI_ABORT);
+    return validPx;
+}
+
+JNIEXPORT jint JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLiveTsdf_nativeIntegrateLaser(
     JNIEnv* env, jclass, jlong handle,
     jdoubleArray poseR, jdoubleArray poseT, jfloatArray laserCamM, jfloat laserWeight

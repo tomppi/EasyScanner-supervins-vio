@@ -33,6 +33,12 @@ object NativeLiveTsdf {
         rawDepth: FloatArray, scale: Double, offset: Double,
         rgb518: ByteArray, validMask518: BooleanArray?, stride: Int, da3Weight: Float,
     )
+    @JvmStatic external fun nativeIntegrateMetricDepth(
+        handle: Long,
+        poseR: DoubleArray, poseT: DoubleArray,
+        fx: Double, fy: Double, cx: Double, cy: Double, w: Int, h: Int,
+        depthM: FloatArray, rgb: ByteArray?, validMask: BooleanArray?, stride: Int, baseWeight: Float,
+    ): Int
     @JvmStatic external fun nativeIntegrateLaser(
         handle: Long,
         poseR: DoubleArray, poseT: DoubleArray, laserCamM: FloatArray, laserWeight: Float,

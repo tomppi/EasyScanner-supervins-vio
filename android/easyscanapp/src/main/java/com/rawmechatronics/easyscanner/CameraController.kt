@@ -233,6 +233,8 @@ class CameraController(
     private val uwImageListener: ImageReader.OnImageAvailableListener? = null,
     /** Optional callback reporting live stereo rig activation or fallback (camera thread). */
     private val onStereoStatus: ((active: Boolean, detail: String) -> Unit)? = null,
+    /** Optional callback when physical Wide/Ultrawide Camera2 crop regions or zoom change. */
+    private val onStreamCropsChanged: ((wideCrop: CreStereoRunner.StreamCrop?, uwCrop: CreStereoRunner.StreamCrop?) -> Unit)? = null,
 ) {
     private val thread = HandlerThread("es-camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -293,8 +295,22 @@ class CameraController(
     /** Measured hardware rolling-shutter readout duration for Ultrawide physical sensor (ns). */
     @Volatile var uwRollingShutterSkewNs: Long = 0L
         private set
+    /** Active physical SCALER_CROP_REGION / CONTROL_ZOOM_RATIO reported by Camera2 HAL. */
+    @Volatile var wideStreamCrop: CreStereoRunner.StreamCrop? = null
+        private set
+    @Volatile var uwStreamCrop: CreStereoRunner.StreamCrop? = null
+        private set
     @Volatile private var stillRollingShutterSkewNs: Long = 0L
     @Volatile private var uwStillRollingShutterSkewNs: Long = 0L
+
+    private fun extractStreamCrop(res: CaptureResult?): CreStereoRunner.StreamCrop? {
+        if (res == null) return null
+        val crop = res.get(CaptureResult.SCALER_CROP_REGION) ?: return null
+        val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { res.get(CaptureResult.CONTROL_ZOOM_RATIO) }.getOrNull() ?: 1.0f
+        } else 1.0f
+        return CreStereoRunner.StreamCrop(crop.left, crop.top, crop.width(), crop.height(), zoom)
+    }
 
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -306,13 +322,27 @@ class CameraController(
                 if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
             }
             val rig = activeStereoRig
-            if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val phys = result.physicalCameraTotalResults
-                phys[rig.widePhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
-                    if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
+            if (rig != null) {
+                var newWideCrop: CreStereoRunner.StreamCrop? = null
+                var newUwCrop: CreStereoRunner.StreamCrop? = null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val phys = result.physicalCameraTotalResults
+                    val pw = phys[rig.widePhysicalId]
+                    val pu = phys[rig.uwPhysicalId]
+                    pw?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                        if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
+                    }
+                    pu?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
+                        if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
+                    }
+                    newWideCrop = extractStreamCrop(pw)
+                    newUwCrop = extractStreamCrop(pu)
                 }
-                phys[rig.uwPhysicalId]?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
-                    if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
+                if (newWideCrop == null) newWideCrop = extractStreamCrop(result)
+                if (newWideCrop != wideStreamCrop || newUwCrop != uwStreamCrop) {
+                    wideStreamCrop = newWideCrop
+                    uwStreamCrop = newUwCrop
+                    onStreamCropsChanged?.invoke(newWideCrop, newUwCrop)
                 }
             }
         }

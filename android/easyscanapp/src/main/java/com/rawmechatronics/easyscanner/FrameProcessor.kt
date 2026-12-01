@@ -89,6 +89,16 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var stereoLaserDirect: Boolean = false
     /** Latest epipolar stereo laser result (point count + plane delta cross-check) for the HUD. */
     @Volatile var lastStereoLaser: StereoLaserTriangulator.Result? = null
+    /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
+    @Volatile var stereoDepthEngine: StereoDepthEngine? = null
+    @Volatile var stereoDepthEnabled: Boolean = false
+    @Volatile var stereoLaserMaskEnabled: Boolean = true
+    @Volatile var stereoTurntableMaskEnabled: Boolean = false
+    @Volatile var stereoAccumulateSeedCloud: Boolean = false
+    /** Nearest-cluster harmonic-mean focus diopters computed from triangulated laser points (works in dark laser exposure). */
+    @Volatile var lastLaserFocusDiopters: Float = Float.NaN
+    /** Latest stereo laser foreground/ghost filter counts for the HUD. */
+    @Volatile var lastStereoMaskStats: StereoDepthEngine.FilterStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
     @Volatile var uwDeliveredFrames: Long = 0L
     @Volatile private var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
     private val frameOmegaCam = DoubleArray(3)
@@ -267,10 +277,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (tt != null && tt.enabled) {
                 val uwGuess = rig?.uwInfo?.guess
                 if (stereoVioOnUltrawide && rig != null && uwSnap != null && uwGuess != null && uwGuess.width > 1.0) {
+                    val uwScale = activeUwFocalScale()
                     val sx = uwSnap.width.toDouble() / uwGuess.width
                     val sy = uwSnap.height.toDouble() / uwGuess.height
-                    val uFx = uwGuess.fx * sx
-                    val uFy = uwGuess.fy * sy
+                    val uFx = uwGuess.fx * sx * uwScale
+                    val uFy = uwGuess.fy * sy * uwScale
                     val uCx = (uwGuess.cx + 0.5) * sx - 0.5
                     val uCy = (uwGuess.cy + 0.5) * sy - 0.5
                     val vioForTagUw = frameVioPoseUw
@@ -392,6 +403,80 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     )
                 }
             }
+            val vioRigidForStereo = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            val sde = stereoDepthEngine
+            // Non-blocking half-res (160x120, ~77ms NPU) CREStereo dispatch: copy Wide YUV only when idle.
+            if (stereoDepthEnabled && sde != null && sde.enabled && sde.ready && !sde.isBusy() &&
+                rig != null && uwSnap != null
+            ) {
+                val wyDup = p[0].buffer.duplicate().also { it.rewind() }
+                val wuDup = p[1].buffer.duplicate().also { it.rewind() }
+                val wvDup = p[2].buffer.duplicate().also { it.rewind() }
+                val wyBytes = ByteArray(wyDup.remaining()).also { wyDup.get(it) }
+                val wuBytes = ByteArray(wuDup.remaining()).also { wuDup.get(it) }
+                val wvBytes = ByteArray(wvDup.remaining()).also { wvDup.get(it) }
+                sde.submitPair(
+                    wyBytes, wuBytes, wvBytes,
+                    p[0].rowStride, p[1].rowStride, p[1].pixelStride,
+                    img.timestamp,
+                    uwSnap,
+                    vioRigidForStereo,
+                    accumulateSeedCloud = stereoAccumulateSeedCloud,
+                )
+            }
+            // Live laser harmonic-mean focus + stereo foreground/ghost/3D-volume gating BEFORE VIO, TSDF, and recording.
+            run {
+                var rawCamPts: FloatArray? = null
+                var rawCamCount = 0
+                out.forEachLayer { kind, stride, count, offset ->
+                    if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && rawCamPts == null) {
+                        rawCamPts = FloatArray(count * 3)
+                        System.arraycopy(out.data, offset, rawCamPts!!, 0, count * 3)
+                        rawCamCount = count
+                    }
+                }
+                val pts = rawCamPts
+                if (pts != null && rawCamCount > 0) {
+                    val lFocus = StereoDepthEngine.focusDioptersFromLaserCamMm(pts, rawCamCount)?.first
+                    if (lFocus != null && lFocus.isFinite()) lastLaserFocusDiopters = lFocus
+                    if (stereoLaserMaskEnabled && sde != null) {
+                        val liveSnap = sde.freshSnapshot(maxAgeMs = 700L)
+                        val lockedVol = sde.lockedVolume
+                        if (liveSnap != null || lockedVol != null) {
+                            val stats = StereoDepthEngine.filterLaserPoints(
+                                pointsCamMm = pts,
+                                pointCount = rawCamCount,
+                                wideFx = out[FrameResult.H.FX].toDouble(),
+                                wideFy = out[FrameResult.H.FY].toDouble(),
+                                wideCx = out[FrameResult.H.CX].toDouble(),
+                                wideCy = out[FrameResult.H.CY].toDouble(),
+                                wideW = img.width,
+                                wideH = img.height,
+                                liveFrame = liveSnap,
+                                lockedVolume = lockedVol,
+                                worldFromCamPose = vioRigidForStereo,
+                            )
+                            lastStereoMaskStats = stats
+                            if (stats.kept < stats.total) {
+                                StereoLaserTriangulator.replaceLaserCamInResult(out, pts, stats.kept)
+                            }
+                        } else {
+                            lastStereoMaskStats = StereoDepthEngine.FilterStats(rawCamCount, rawCamCount, 0, 0)
+                        }
+                    }
+                } else {
+                    lastStereoMaskStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
+                }
+            }
+            // Markerless Turntable mode: suppress stationary room-background VIO features using live stereo mask.
+            vr?.let { v ->
+                if (stereoTurntableMaskEnabled && sde != null) {
+                    val fg = sde.freshSnapshot(maxAgeMs = 700L)?.foreground
+                    v.setForegroundKeepMask(fg?.mask, StereoDepthEngine.W, StereoDepthEngine.H)
+                } else {
+                    v.setForegroundKeepMask(null, 0, 0)
+                }
+            }
             updateAnchor(out, activePose16, img.width, img.height)
             vr?.let { v ->
                 var px: FloatArray? = null
@@ -449,7 +534,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "live mesh listener failed", t)
                 }
             }
-            val rangeEval = rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm)
+            val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
+                ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
+            val rangeEval = rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
             lastRangeEval = rangeEval
             val tSnap0 = System.nanoTime()
             var recordedThisFrame = false
@@ -568,11 +655,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val wideCam = StereoLaserTriangulator.CameraModel(
             wideW, wideH, wFx, wFy, wCx, wCy, arDist,
         )
+        val uwScale = activeUwFocalScale()
         val sx = uw.width.toDouble() / uwGuess.width
         val sy = uw.height.toDouble() / uwGuess.height
         val uwCam = StereoLaserTriangulator.CameraModel(
             uw.width, uw.height,
-            uwGuess.fx * sx, uwGuess.fy * sy,
+            uwGuess.fx * sx * uwScale, uwGuess.fy * sy * uwScale,
             (uwGuess.cx + 0.5) * sx - 0.5, (uwGuess.cy + 0.5) * sy - 0.5,
             uwGuess.dist,
         )
@@ -599,6 +687,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
+    private fun activeUwFocalScale(): Double =
+        CreStereoRunner.currentUwFocalScale().takeIf { it.isFinite() && it in 0.5..2.5 } ?: 1.0
+
     /** Projects Wide camera-frame 3D laser points (mm) into Ultrawide pixel coordinates to mask UW VIO features. */
     private fun projectLaserCamToUwPixels(
         camMm: FloatArray,
@@ -609,10 +700,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     ): FloatArray {
         val g = rig.uwInfo.guess ?: return FloatArray(0)
         if (g.width <= 1.0 || g.height <= 1.0) return FloatArray(0)
+        val uwScale = activeUwFocalScale()
         val sx = uwW.toDouble() / g.width
         val sy = uwH.toDouble() / g.height
-        val fx = g.fx * sx
-        val fy = g.fy * sy
+        val fx = g.fx * sx * uwScale
+        val fy = g.fy * sy * uwScale
         val cx = (g.cx + 0.5) * sx - 0.5
         val cy = (g.cy + 0.5) * sy - 0.5
         val t = rig.tUwFromWide

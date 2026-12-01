@@ -109,10 +109,14 @@ class LiveMeshController(
     @Volatile private var mvsHandle: Long = 0L
     @Volatile private var mvsTsdfHandle: Long = 0L
     @Volatile private var mvsKeyframeCount: Int = 0
+    @Volatile private var stereoFusedCount: Int = 0
+    @Volatile private var lastStereoFuseMs: Long = 0L
     @Volatile private var mvsLastMs: Int = 0
     @Volatile private var mvsHasFramed: Boolean = false
     @Volatile private var mvsHasLaser: Boolean = false
     @Volatile private var mvsLastPose: RigidPose? = null
+    /** Enable hybrid CREStereo half-res foreground depth fusion into the live TSDF. */
+    @Volatile var stereoHybridFusionEnabled: Boolean = true
     /** Live optical-center distance (mm) raycast to the active TSDF mesh (works even with laser OFF). */
     @Volatile var liveCenterDepthMm: Double = Double.NaN
         private set
@@ -218,6 +222,8 @@ class LiveMeshController(
         metricLaserScaled = false
         lastGoodPoseCentre = null
         mvsKeyframeCount = 0
+        stereoFusedCount = 0
+        lastStereoFuseMs = 0L
         mvsLastMs = 0
         mvsHasFramed = false
         mvsHasLaser = false
@@ -578,6 +584,62 @@ class LiveMeshController(
         }
     }
 
+    /**
+     * Hybrid Coarse-to-Fine live mesh fusion: fuses foreground-masked half-res CREStereo metric
+     * depth directly into the off-heap native TSDF at lower authority (`0.35f` vs laser `4.0f`)
+     * so sub-mm laser points always win where present while stereo provides an instant ~13 FPS
+     * coarse preview mesh and fills laser shadow holes.
+     */
+    fun onStereoDepthFrame(snap: StereoDepthEngine.DepthSnapshot) {
+        if (!active || !stereoHybridFusionEnabled || !NativeLiveTsdf.available) return
+        if (depthSource != DepthSource.MVS) return
+        val tsdfH = mvsTsdfHandle
+        if (tsdfH == 0L) return
+        val fg = snap.foreground ?: return
+        val widePose = snap.poseAtFrame ?: mvsLastPose ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastStereoFuseMs < 220L) return
+        lastStereoFuseMs = now
+
+        val gen = seedGeneration
+        val info = snap.rectInfo
+        val rectPose = info.rectLPoseFromWide(widePose)
+        val depthM = snap.output.depthMeters
+        val rgb = snap.output.rectLeftRgb
+        val mask = fg.mask
+        val fRect = info.fRectPx
+        val cx = CreStereoRunner.WIDTH * 0.5
+        val cy = CreStereoRunner.HEIGHT * 0.5
+
+        rebuildExec.execute {
+            try {
+                val validPx = withNativeReadLock {
+                    if (!active || seedGeneration != gen || mvsTsdfHandle != tsdfH) {
+                        0
+                    } else {
+                        // stride=2 matches native half-res 160x120 stereo grid (~2 ms TSDF fuse)
+                        NativeLiveTsdf.nativeIntegrateMetricDepth(
+                            tsdfH,
+                            rectPose.r, rectPose.t,
+                            fRect, fRect, cx, cy,
+                            CreStereoRunner.WIDTH, CreStereoRunner.HEIGHT,
+                            depthM, rgb, mask,
+                            /* stride = */ 2,
+                            /* baseWeight = */ 0.35f,
+                        )
+                    }
+                }
+                if (validPx >= 80 && active && seedGeneration == gen && mvsTsdfHandle == tsdfH) {
+                    stereoFusedCount++
+                    mvsLastMs = snap.output.inferMs.toInt()
+                    scheduleMvsRebuild(tsdfH, gen, widePose, reframe = !mvsHasFramed, force = false)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Stereo TSDF fuse failed", t)
+            }
+        }
+    }
+
     private fun scheduleCenterDepthRaycast(tsdfH: Long, gen: Int, pose: RigidPose) {
         if (tsdfH == 0L) return
         val now = SystemClock.elapsedRealtime()
@@ -658,6 +720,7 @@ class LiveMeshController(
                 val doReframe = reframe || !mvsHasFramed
                 mvsHasFramed = true
                 val kfs = mvsKeyframeCount
+                val stFrames = stereoFusedCount
                 val ms = mvsLastMs
                 main.post { onMeshVisible(true) }
                 meshView.updateNativeTsdf(
@@ -667,10 +730,12 @@ class LiveMeshController(
                     nativeLock = nativeRwLock,
                     isValid = { active && seedGeneration == gen && mvsTsdfHandle == tsdfH },
                 ) { tris, _, laserBlocks ->
+                    val prefix = if (stFrames > 0) "Stereo+Laser" else "MVS"
+                    val kfText = if (stFrames > 0) "${stFrames}st/${kfs}kf" else "${kfs} kf"
                     postStatus(String.format(
                         Locale.US,
-                        "MVS · %s · %d kf · %.1fk tris · %d laser · %dms",
-                        poseMode.label, kfs, tris / 1000f, laserBlocks, ms,
+                        "%s · %s · %s · %.1fk tris · %d laser · %dms",
+                        prefix, poseMode.label, kfText, tris / 1000f, laserBlocks, ms,
                     ))
                 }
             } catch (t: Throwable) {

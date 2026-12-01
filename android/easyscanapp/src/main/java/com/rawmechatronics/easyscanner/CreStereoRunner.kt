@@ -42,7 +42,55 @@ object CreStereoRunner {
         val fRectPx: Double,
         val baselineMeters: Double,
         val leftIsUw: Boolean,
-    )
+        /** 3x3 row-major rotation mapping rectified-left camera coordinates into Wide camera coordinates. */
+        val rWideFromRectL: DoubleArray = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        /** 3-vector translation (metres) mapping rectified-left camera coordinates into Wide camera coordinates. */
+        val tWideFromRectL: DoubleArray = doubleArrayOf(0.0, 0.0, 0.0),
+    ) {
+        /** Transforms a 3D point (metres) from Wide camera coordinates into Rectified-Left camera coordinates. */
+        fun wideToRectL(xw: Double, yw: Double, zw: Double): DoubleArray {
+            val dx = xw - tWideFromRectL[0]
+            val dy = yw - tWideFromRectL[1]
+            val dz = zw - tWideFromRectL[2]
+            val r = rWideFromRectL
+            return doubleArrayOf(
+                r[0] * dx + r[3] * dy + r[6] * dz,
+                r[1] * dx + r[4] * dy + r[7] * dz,
+                r[2] * dx + r[5] * dy + r[8] * dz,
+            )
+        }
+
+        /**
+         * Converts a Wide camera world-to-camera [RigidPose] into the exact Rectified-Left
+         * world-to-camera [RigidPose] so stereo depth aligns to the millimetre with Wide laser points.
+         */
+        fun rectLPoseFromWide(widePose: RigidPose): RigidPose {
+            val rw = rWideFromRectL
+            val tw = tWideFromRectL
+            val rc = widePose.r
+            val tc = widePose.t
+            // R_rectL = R_w_r^T * R_cw
+            val rOut = DoubleArray(9)
+            for (i in 0 until 3) {
+                val a0 = rw[i]
+                val a1 = rw[3 + i]
+                val a2 = rw[6 + i]
+                for (j in 0 until 3) {
+                    rOut[i * 3 + j] = a0 * rc[j] + a1 * rc[3 + j] + a2 * rc[6 + j]
+                }
+            }
+            // t_rectL = R_w_r^T * (t_cw - t_w_r)
+            val dx = tc[0] - tw[0]
+            val dy = tc[1] - tw[1]
+            val dz = tc[2] - tw[2]
+            val tOut = doubleArrayOf(
+                rw[0] * dx + rw[3] * dy + rw[6] * dz,
+                rw[1] * dx + rw[4] * dy + rw[7] * dz,
+                rw[2] * dx + rw[5] * dy + rw[8] * dz,
+            )
+            return RigidPose(rOut, tOut)
+        }
+    }
 
     /** Effective active-array crop / digital zoom applied by Camera2 HAL to a physical stream. */
     data class StreamCrop(
@@ -79,6 +127,8 @@ object CreStereoRunner {
         uwY: ByteArray, uwU: ByteArray, uwV: ByteArray, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
         outDisp: FloatArray, outDepthM: FloatArray, outRectLeftRgb: ByteArray, outStats: DoubleArray,
     ): Boolean
+    @JvmStatic private external fun nativeUwFocalScale(): Double
+    @JvmStatic private external fun nativeCurrentFRectPx(): Double
     @JvmStatic private external fun nativeRelease()
 
     /**
@@ -193,8 +243,16 @@ object CreStereoRunner {
         val ud = padDist5(ug.dist)
         val res = nativeConfigureRectify(wideW, wideH, wk, wd, uwW, uwH, uk, ud, rig.tWideFromUw) ?: return null
         if (res.size < 3) return null
-        return RectifyInfo(res[0], res[1], res[2] > 0.5)
+        val rWr = if (res.size >= 15) res.copyOfRange(3, 12) else doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        val tWr = if (res.size >= 15) res.copyOfRange(12, 15) else doubleArrayOf(0.0, 0.0, 0.0)
+        return RectifyInfo(res[0], res[1], res[2] > 0.5, rWr, tWr)
     }
+
+    /** Active Ultrawide focal multiplier (includes auto-calibrated HAL digital crop e.g. ~1.54x on Fold5). */
+    fun currentUwFocalScale(): Double = if (nativeLoaded) nativeUwFocalScale() else 1.0
+
+    /** Current rectified focal length in pixels (may update after one-shot auto-scale verification). */
+    fun currentFRectPx(): Double = if (nativeLoaded) nativeCurrentFRectPx() else 0.0
 
     fun infer(
         wideY: ByteArray, wideU: ByteArray, wideV: ByteArray, wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,

@@ -375,6 +375,7 @@ object EasyScanImport {
         session?.optJSONObject("board")?.let { meta.put("board", it) }
         scan.meta.writeText(meta.toString(1))
         writeHybridSidecar(scan, sessionDir, hybrid, hybridRows, laserRows)
+        copyStereoExtras(sessionDir, scan, images)
         return Result(
             scan = scan,
             images = images.size,
@@ -434,6 +435,7 @@ object EasyScanImport {
         meta.put("trackingMode", trackMode)
         if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
         scan.meta.writeText(meta.toString(1))
+        copyStereoExtras(sessionDir, scan, images)
         return Result(
             scan = scan,
             images = images.size,
@@ -445,6 +447,33 @@ object EasyScanImport {
             markerSizeMm = markerMm,
             trackingMode = trackMode,
         )
+    }
+
+    /** Copies any pre-captured CREStereo foreground masks (`masks/<name>.png`) and `stereo_init.ply`. */
+    private fun copyStereoExtras(sessionDir: File, scan: Scan, images: List<ScanImage>) {
+        val srcMasks = File(sessionDir, "masks")
+        if (srcMasks.isDirectory) {
+            val dstMasks = File(scan.dir, "masks")
+            var copied = 0
+            for (img in images) {
+                val src = File(srcMasks, "${img.file}.png")
+                if (src.isFile && src.length() > 0L) {
+                    if (!dstMasks.exists()) dstMasks.mkdirs()
+                    val dst = File(dstMasks, src.name)
+                    if (!dst.exists()) linkOrCopy(src, dst)
+                    copied++
+                }
+            }
+            if (copied > 0) {
+                android.util.Log.i("EasyScanImport", "Imported $copied instant CREStereo foreground masks into ${scan.name}")
+            }
+        }
+        val srcSeed = File(sessionDir, "stereo_init.ply")
+        if (srcSeed.isFile && srcSeed.length() > 64L) {
+            val dstSeed = File(scan.dir, "stereo_init.ply")
+            if (!dstSeed.exists()) linkOrCopy(srcSeed, dstSeed)
+            android.util.Log.i("EasyScanImport", "Imported stereo_init.ply (${srcSeed.length()} bytes) into ${scan.name}")
+        }
     }
 
     /**
