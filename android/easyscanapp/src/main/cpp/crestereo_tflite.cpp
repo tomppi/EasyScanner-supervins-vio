@@ -174,55 +174,20 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     return false;
   };
 
-  // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — Snapdragon 8 Gen 2 / Fold5).
-  // Use kHtpOptimizeForPrepare so CREStereo's 12k-tensor recurrent graph compiles in seconds
-  // instead of minutes on device, while caching the compiled binary in qnn-cache for instant reloads.
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kHtpBackend;
-    std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_320x240_prep_v2";
-    qopt.library_path = backend.c_str();
-    qopt.skel_library_dir = skelDir.c_str();
-    qopt.cache_dir = cacheDir.c_str();
-    qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
-    qopt.htp_options.precision = kHtpFp16;
-    qopt.htp_options.pd_session = kHtpUnsignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP", qopt)) return true;
-  }
-  // Tier 2: QNN Hexagon HTP FP16 (Signed PD).
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kHtpBackend;
-    std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_320x240_prep_v2_signed";
-    qopt.library_path = backend.c_str();
-    qopt.skel_library_dir = skelDir.c_str();
-    qopt.cache_dir = cacheDir.c_str();
-    qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
-    qopt.htp_options.precision = kHtpFp16;
-    qopt.htp_options.pd_session = kHtpSignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
-  }
-  // Tier 3: QNN Adreno GPU FP16.
+  // Tier 1: QNN Adreno GPU FP32 (native IEEE-754 float32 — CREStereo's internal x*255 correlation
+  // saturates QNN-HTP FP16 to ±65504 -> 131008.0 px on QAIRT 2.41; Adreno FP32 avoids saturation completely).
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kGpuBackend;
     std::string backend = skelDir + "/libQnnGpu.so";
-    std::string gpuCache = cacheDir + "/gpu";
+    std::string gpuCache = cacheDir + "/gpu_fp32";
     mkdir(gpuCache.c_str(), 0755);
     qopt.library_path = backend.c_str();
-    qopt.gpu_options.precision = kGpuFp16;
+    qopt.gpu_options.precision = kGpuFp32;
     qopt.gpu_options.performance_mode = kGpuHigh;
     qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
     qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-GPU", qopt)) return true;
+    if (tryDelegate("QNN-GPU-FP32", qopt)) return true;
   }
   return false;
 }
@@ -620,11 +585,15 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   // Diagnostic pass on raw disparity + rectified image brightness.
   float rawMin = 1e30f, rawMax = -1e30f;
   double rawSum = 0.0;
-  int nanCnt = 0, negCnt = 0, posCnt = 0, zeroCnt = 0;
+  int nanCnt = 0, satCnt = 0, negCnt = 0, posCnt = 0, zeroCnt = 0;
   for (int i = 0; i < N_FULL; ++i) {
     const float d = g_cre->dispOut[i];
     if (!std::isfinite(d)) {
       nanCnt++;
+    } else if (std::fabs(d) > 320.0f) {
+      satCnt++;
+      if (d < rawMin) rawMin = d;
+      if (d > rawMax) rawMax = d;
     } else {
       if (d < rawMin) rawMin = d;
       if (d > rawMax) rawMax = d;
@@ -644,73 +613,40 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
 
   g_cre->inferCount++;
   if (g_cre->inferCount <= 5 || (g_cre->inferCount % 15) == 0 || (posCnt == 0 && g_cre->inferCount <= 12)) {
-    const int finCnt = N_FULL - nanCnt;
-    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] pos=%d neg=%d zero=%d nan=%d meanL=%.0f meanR=%.0f",
+    const int finCnt = N_FULL - nanCnt - satCnt;
+    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] pos=%d neg=%d zero=%d sat=%d nan=%d meanL=%.0f meanR=%.0f",
          g_cre->inferCount, g_cre->backendName.c_str(), inferMs, rectMs,
-         finCnt > 0 ? rawMin : 0.f, finCnt > 0 ? rawMax : 0.f, finCnt > 0 ? (rawSum / finCnt) : 0.0,
-         posCnt, negCnt, zeroCnt, nanCnt, meanL, meanR);
+         (N_FULL - nanCnt) > 0 ? rawMin : 0.f, (N_FULL - nanCnt) > 0 ? rawMax : 0.f, finCnt > 0 ? (rawSum / finCnt) : 0.0,
+         posCnt, negCnt, zeroCnt, satCnt, nanCnt, meanL, meanR);
   }
 
-  // If QNN-HTP FP16 overflows to NaN/Inf on CREStereo's x*255 correlation layers, switch once to QNN-GPU FP32 (or CPU).
-  if (!g_cre->htpNanFallbackDone && nanCnt > N_FULL / 2 && g_cre->backendName.rfind("QNN-HTP", 0) == 0) {
+  // If a delegate overflows/saturates to NaN or >320px, fall back once to CPU FP32.
+  if (!g_cre->htpNanFallbackDone && (nanCnt + satCnt) > N_FULL / 2 && g_cre->usingQnn) {
     g_cre->htpNanFallbackDone = true;
-    CLOGW("CREStereo QNN-HTP FP16 produced %d/%d NaNs — falling back to QNN-GPU FP32!", nanCnt, N_FULL);
+    CLOGW("CREStereo %s produced %d NaN + %d saturated pixels — falling back to CPU-FP32",
+          g_cre->backendName.c_str(), nanCnt, satCnt);
     if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
     if (g_cre->qnn) { TfLiteQnnDelegateDelete(g_cre->qnn); g_cre->qnn = nullptr; }
-
-    auto slash = g_cre->savedModelPath.find_last_of('/');
-    std::string cacheDir = (slash != std::string::npos ? g_cre->savedModelPath.substr(0, slash) : ".") + "/qnn-cache/gpu";
-    mkdir(cacheDir.c_str(), 0755);
-    std::string gpuLib = g_cre->savedLibDir + "/libQnnGpu.so";
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kGpuBackend;
-    qopt.library_path = gpuLib.c_str();
-    qopt.gpu_options.precision = kGpuFp32;
-    qopt.gpu_options.performance_mode = kGpuHigh;
-    qopt.gpu_options.kernel_repo_dir = cacheDir.c_str();
-    qopt.log_level = kLogLevelWarn;
-
-    bool switched = false;
-    TfLiteDelegate* gpuDel = TfLiteQnnDelegateCreate(&qopt);
-    if (gpuDel) {
-      auto* opts = TfLiteInterpreterOptionsCreate();
-      TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-      TfLiteInterpreterOptionsAddDelegate(opts, gpuDel);
-      TfLiteInterpreter* interp = TfLiteInterpreterCreate(g_cre->model, opts);
-      TfLiteInterpreterOptionsDelete(opts);
-      if (interp && TfLiteInterpreterAllocateTensors(interp) == kTfLiteOk) {
-        g_cre->qnn = gpuDel;
-        g_cre->interp = interp;
-        g_cre->backendName = "QNN-GPU-FP32";
-        switched = mapCreStereoTensors(g_cre);
-      } else {
-        if (interp) TfLiteInterpreterDelete(interp);
-        TfLiteQnnDelegateDelete(gpuDel);
-      }
-    }
-    if (!switched) {
-      auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-      TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-      g_cre->interp = TfLiteInterpreterCreate(g_cre->model, cpuOpts);
-      TfLiteInterpreterOptionsDelete(cpuOpts);
-      if (g_cre->interp && TfLiteInterpreterAllocateTensors(g_cre->interp) == kTfLiteOk) {
-        g_cre->backendName = "CPU-FP32";
-        g_cre->usingQnn = false;
-        switched = mapCreStereoTensors(g_cre);
-      }
-    }
-    if (!switched) return JNI_FALSE;
-    CLOG("CREStereo switched to %s — re-running frame", g_cre->backendName.c_str());
+    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
+    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
+    g_cre->interp = TfLiteInterpreterCreate(g_cre->model, cpuOpts);
+    TfLiteInterpreterOptionsDelete(cpuOpts);
+    if (!g_cre->interp || TfLiteInterpreterAllocateTensors(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
+    g_cre->backendName = "CPU-FP32";
+    g_cre->usingQnn = false;
+    if (!mapCreStereoTensors(g_cre)) return JNI_FALSE;
+    CLOG("CREStereo switched to CPU-FP32 — re-running frame");
     TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
     TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
     TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
     TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
     if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
     TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
-    posCnt = 0; negCnt = 0; nanCnt = 0;
+    posCnt = 0; negCnt = 0; nanCnt = 0; satCnt = 0;
     for (int i = 0; i < N_FULL; ++i) {
       const float d = g_cre->dispOut[i];
       if (!std::isfinite(d)) nanCnt++;
+      else if (std::fabs(d) > 320.0f) satCnt++;
       else if (d > 0.35f) posCnt++;
       else if (d < -0.35f) negCnt++;
     }

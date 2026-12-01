@@ -346,12 +346,12 @@ class TrackingSelfTestActivity : Activity() {
                     updateButtonsUi()
                     return@execute
                 }
-                creStatus = "Compiling QNN HTP NPU (fast prepare)..."
+                creStatus = "Initializing CREStereo (QNN GPU FP32)..."
                 val compileStartMs = System.currentTimeMillis()
                 val ticker = Thread({
                     while (creInitializing && !destroyed) {
                         val sec = (System.currentTimeMillis() - compileStartMs) / 1000L
-                        creStatus = "Compiling QNN HTP (${sec}s · cached after 1st run)..."
+                        creStatus = "Compiling CREStereo GPU FP32 (${sec}s · cached after 1st run)..."
                         try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
                     }
                 }, "crestereo-ticker").apply { start() }
