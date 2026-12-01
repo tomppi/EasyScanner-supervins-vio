@@ -162,8 +162,14 @@ class FusionPreviewView @JvmOverloads constructor(
     ) {
         if (capturedWorldLaser != null) totalCapturedPoints += capturedWorldLaser.size / 3
         if (isKeyframe && vioPose != null) totalKeyframes++
-        // Bound pending live-only updates if GL is paused, never dropping captured batches.
-        if (capturedWorldLaser == null && !isKeyframe && queue.size > 4) return
+        // Keep the newest live pose/laser updates if GL is momentarily paused, never dropping captured batches.
+        if (capturedWorldLaser == null && !isKeyframe) {
+            while (queue.size >= 4) {
+                val head = queue.peek() ?: break
+                if (head.capturedLaser != null || head.isKeyframe) break
+                queue.poll()
+            }
+        }
         queue.add(PendingBatch(capturedWorldLaser, liveWorldLaser, vioPose, isKeyframe))
         requestRender()
     }

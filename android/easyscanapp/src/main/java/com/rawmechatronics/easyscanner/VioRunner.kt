@@ -599,18 +599,27 @@ class VioRunner(
                 if (!curIsUwOverride) {
                     wideBackup.writeText(curText)
                 }
-                val baseText = if (wideBackup.isFile) wideBackup.readText() else curText
-                val wideT = parseKalibrTcamImu(baseText)
-                val g = ov.uwIntrinsics
+                val uwKalibrFile = File(dir, "kalibr_imucam_chain_uw.yaml")
+                val hasDedicatedUwKalibr = uwKalibrFile.isFile && uwKalibrFile.length() > 50L
+                val baseText = when {
+                    hasDedicatedUwKalibr -> uwKalibrFile.readText()
+                    wideBackup.isFile -> wideBackup.readText()
+                    else -> curText
+                }
+                // Prefer calibrated live_intrinsics_uw.json, then dedicated UW Kalibr YAML intrinsics, else factory guess.
+                val g = loadCalibratedUwIntrinsics(ctx.filesDir) ?: ov.uwIntrinsics
                 val scaled = scaleIntrinsicsForVio(
                     g.fx, g.fy, g.cx, g.cy, g.width, g.height, GW.toDouble(), GH.toDouble(),
                 )
                 val fx = scaled[0]; val fy = scaled[1]; val cx = scaled[2]; val cy = scaled[3]
                 if (!fx.isFinite() || !fy.isFinite() || fx <= 0.0 || fy <= 0.0) return
                 var text = baseText
-                if (wideT != null) {
-                    val uwT = StereoCameraRig.composeImuToUw(wideT, ov.tUwFromWide)
-                    text = replaceKalibrTcamImu(text, uwT)
+                if (!hasDedicatedUwKalibr) {
+                    val wideT = parseKalibrTcamImu(baseText)
+                    if (wideT != null) {
+                        val uwT = StereoCameraRig.composeImuToUw(wideT, ov.tUwFromWide)
+                        text = replaceKalibrTcamImu(text, uwT)
+                    }
                 }
                 fun repl(key: String, value: String) {
                     val re = Regex("(?m)^(\\s*$key:).*$")
@@ -630,8 +639,8 @@ class VioRunner(
                 if (kf.exists()) kf.delete()
                 f.writeText(text)
                 Log.i(TAG, String.format(java.util.Locale.US,
-                    "VIO ULTRA-WIDE camera model: fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.4f,%.4f,%.4f,%.4f] T_uw_imu_composed=%s",
-                    fx, fy, cx, cy, d0, d1, d2, d3, wideT != null))
+                    "VIO ULTRA-WIDE camera model: fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.4f,%.4f,%.4f,%.4f] source=%s",
+                    fx, fy, cx, cy, d0, d1, d2, d3, if (hasDedicatedUwKalibr) "kalibr_uw_yaml" else "composed_from_wide"))
                 return
             }
 
@@ -967,6 +976,27 @@ class VioRunner(
         private const val VISUAL_FRAME_MIN_DT_SEC = 0.055
         internal const val UW_OVERRIDE_MARKER = "# stereo_uw_override"
         private val CONFIGS = listOf("estimator_config.yaml", "kalibr_imu_chain.yaml", "kalibr_imucam_chain.yaml")
+
+        /** Loads Kalibr-calibrated Ultrawide intrinsics from `files/live_intrinsics_uw.json` when installed. */
+        internal fun loadCalibratedUwIntrinsics(filesDir: File): IntrinsicsGuess? {
+            val f = File(filesDir, "live_intrinsics_uw.json")
+            if (!f.isFile || f.length() < 20L) return null
+            return runCatching {
+                val o = org.json.JSONObject(f.readText())
+                val fx = o.optDouble("fx", 0.0)
+                val fy = o.optDouble("fy", 0.0)
+                val cx = o.optDouble("cx", 0.0)
+                val cy = o.optDouble("cy", 0.0)
+                val w = o.optDouble("width", 0.0)
+                val h = o.optDouble("height", 0.0)
+                if (!fx.isFinite() || !fy.isFinite() || fx <= 10.0 || fy <= 10.0 || w <= 100.0 || h <= 100.0) {
+                    return@runCatching null
+                }
+                val da = o.optJSONArray("dist")
+                val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
+                IntrinsicsGuess(fx, fy, cx, cy, dist, w, h)
+            }.getOrNull()
+        }
 
         /** Parses the 4x4 row-major `T_cam_imu` block from `kalibr_imucam_chain.yaml`. */
         internal fun parseKalibrTcamImu(yaml: String): DoubleArray? {

@@ -98,21 +98,61 @@ class CalibrationActivity : android.app.Activity() {
             Toast.makeText(this, "Could not read the selected file", Toast.LENGTH_LONG).show()
             return
         }
-        val msg = applyLoadedCalibration(text)
-        body.text = msg + "\n\n" + describe()
-        Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+        val trimmed = text.trim()
+        val isImuOnly = !trimmed.startsWith("{") &&
+            trimmed.contains("accelerometer_noise_density") &&
+            trimmed.contains("gyroscope_noise_density") &&
+            !trimmed.contains("T_cam_imu")
+        if (isImuOnly) {
+            val msg = applyLoadedImuNoiseYaml(trimmed)
+            body.text = msg + "\n\n" + describe()
+            Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+            return
+        }
+        val looksUltrawide = detectUltrawideProfile(trimmed)
+        val choices = arrayOf(
+            if (!looksUltrawide) "Wide lens (Primary — detected)" else "Wide lens (Primary)",
+            if (looksUltrawide) "Ultrawide lens (Stereo Rig — detected)" else "Ultrawide lens (Stereo Rig)",
+        )
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Install calibration for which lens?")
+            .setItems(choices) { _, which ->
+                val forUw = which == 1
+                val msg = applyLoadedCalibration(trimmed, forUltrawide = forUw)
+                body.text = msg + "\n\n" + describe()
+                Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Heuristic: Ultrawide (~120° FOV) has fx / width < 0.50 (Fold5 UW ~0.39 vs Wide ~0.67). */
+    private fun detectUltrawideProfile(text: String): Boolean {
+        if (text.startsWith("{")) {
+            return runCatching {
+                val o = JSONObject(text)
+                val fx = o.optDouble("fx", 0.0)
+                val w = o.optDouble("width", 0.0)
+                fx > 10.0 && w > 100.0 && (fx / w) < 0.50
+            }.getOrDefault(false)
+        }
+        val intrMatch = Regex("(?m)^\\s*intrinsics\\s*:\\s*\\[([^\\]]+)\\]").find(text)
+        val resMatch = Regex("(?m)^\\s*resolution\\s*:\\s*\\[([^\\]]+)\\]").find(text)
+        val fx = intrMatch?.groupValues?.get(1)?.split(',')?.firstOrNull()?.trim()?.toDoubleOrNull() ?: return false
+        val w = resMatch?.groupValues?.get(1)?.split(',')?.firstOrNull()?.trim()?.toDoubleOrNull() ?: return false
+        return fx > 10.0 && w > 100.0 && (fx / w) < 0.50
     }
 
     /**
-     * Auto-detect and install any calibration file exported by `imucalib`:
-     * - `live_intrinsics.json` (fresh AprilGrid pinhole-radtan intrinsics),
+     * Auto-detect and install any calibration file exported by `imucalib` / Kalibr:
+     * - `live_intrinsics.json` / `live_intrinsics_uw.json` (camera intrinsics),
      * - `imu.yaml` / `kalibr_imu_chain.yaml` (stationary Allan-deviation IMU noise densities), or
-     * - `kalibr_imucam_chain.yaml` (camera-IMU extrinsics + timeshift).
+     * - `kalibr_imucam_chain.yaml` / `kalibr_imucam_chain_uw.yaml` (camera-IMU extrinsics + timeshift).
      */
-    private fun applyLoadedCalibration(text: String): String {
+    private fun applyLoadedCalibration(text: String, forUltrawide: Boolean = false): String {
         val trimmed = text.trim()
         if (trimmed.startsWith("{")) {
-            return applyLoadedIntrinsicsJson(trimmed)
+            return applyLoadedIntrinsicsJson(trimmed, forUltrawide)
         }
         val looksLikeImuOnly = trimmed.contains("accelerometer_noise_density") &&
             trimmed.contains("gyroscope_noise_density") &&
@@ -124,10 +164,11 @@ class CalibrationActivity : android.app.Activity() {
         if (!v.ok) return "Load failed: " + v.message
         val dir = File(filesDir, "openvins-config")
         dir.mkdirs()
-        val target = File(dir, "kalibr_imucam_chain.yaml")
+        val fileName = if (forUltrawide) "kalibr_imucam_chain_uw.yaml" else "kalibr_imucam_chain.yaml"
+        val target = File(dir, fileName)
         var backup: String? = null
         if (target.exists()) {
-            val bak = File(dir, "kalibr_imucam_chain.yaml.bak-load-" +
+            val bak = File(dir, "$fileName.bak-load-" +
                 SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()))
             try {
                 target.copyTo(bak, overwrite = true)
@@ -137,19 +178,49 @@ class CalibrationActivity : android.app.Activity() {
         }
         return try {
             target.writeText(text)
+            if (forUltrawide) {
+                extractIntrinsicsFromKalibrYaml(text)?.let { uwJson ->
+                    runCatching { File(filesDir, "live_intrinsics_uw.json").writeText(uwJson.toString(2)) }
+                }
+            } else {
+                // Keep Wide backup synced when user installs a new Wide Kalibr profile.
+                runCatching { File(dir, "kalibr_imucam_chain_wide.yaml").writeText(text) }
+            }
             val sb = StringBuilder()
-            sb.append("Loaded camera-IMU calibration profile.\n")
+            sb.append("Loaded ${if (forUltrawide) "Ultrawide" else "Wide"} camera-IMU calibration profile.\n")
             sb.append("  ").append(v.message).append('\n')
-            sb.append("  saved to files/openvins-config/kalibr_imucam_chain.yaml\n")
+            sb.append("  saved to files/openvins-config/").append(fileName).append('\n')
+            if (forUltrawide) sb.append("  also updated files/live_intrinsics_uw.json for Stereo Rig / Tags / Parallax\n")
             if (backup != null) sb.append("  previous profile kept as ").append(backup).append('\n')
-            sb.append("  Restart tracking (leave EasyScan and start the Scanner again) so the VIO reloads it.")
+            sb.append("  Restart tracking so VIO reloads it.")
             sb.toString()
         } catch (e: Exception) {
             "Load failed while writing the profile: " + (e.message ?: e.javaClass.simpleName)
         }
     }
 
-    private fun applyLoadedIntrinsicsJson(text: String): String {
+    private fun extractIntrinsicsFromKalibrYaml(yaml: String): JSONObject? {
+        val intrM = Regex("(?m)^\\s*intrinsics\\s*:\\s*\\[([^\\]]+)\\]").find(yaml) ?: return null
+        val resM = Regex("(?m)^\\s*resolution\\s*:\\s*\\[([^\\]]+)\\]").find(yaml) ?: return null
+        val intr = intrM.groupValues[1].split(',').mapNotNull { it.trim().toDoubleOrNull() }
+        val res = resM.groupValues[1].split(',').mapNotNull { it.trim().toIntOrNull() }
+        if (intr.size < 4 || res.size < 2 || intr[0] <= 10.0 || res[0] < 160) return null
+        val distM = Regex("(?m)^\\s*distortion_coeffs\\s*:\\s*\\[([^\\]]+)\\]").find(yaml)
+        val dist = distM?.groupValues?.get(1)?.split(',')?.mapNotNull { it.trim().toDoubleOrNull() } ?: emptyList()
+        return JSONObject().apply {
+            put("fx", intr[0]); put("fy", intr[1]); put("cx", intr[2]); put("cy", intr[3])
+            put("dist", org.json.JSONArray(listOf(
+                dist.getOrElse(0) { 0.0 }, dist.getOrElse(1) { 0.0 },
+                dist.getOrElse(2) { 0.0 }, dist.getOrElse(3) { 0.0 },
+                dist.getOrElse(4) { 0.0 },
+            )))
+            put("width", res[0]); put("height", res[1])
+            put("calibrated", true)
+            put("lens_role", "ultrawide")
+        }
+    }
+
+    private fun applyLoadedIntrinsicsJson(text: String, forUltrawide: Boolean = false): String {
         val o = try {
             JSONObject(text)
         } catch (e: Exception) {
@@ -164,11 +235,12 @@ class CalibrationActivity : android.app.Activity() {
         if (!fx.isFinite() || !fy.isFinite() || !cx.isFinite() || !cy.isFinite() ||
             fx <= 10.0 || fy <= 10.0 || w < 160 || h < 120
         ) {
-            return "Load failed: live_intrinsics.json is missing valid fx/fy/cx/cy/width/height"
+            return "Load failed: intrinsics JSON is missing valid fx/fy/cx/cy/width/height"
         }
-        val target = File(filesDir, "live_intrinsics.json")
+        val targetName = if (forUltrawide) "live_intrinsics_uw.json" else "live_intrinsics.json"
+        val target = File(filesDir, targetName)
         if (target.exists()) {
-            val bak = File(filesDir, "live_intrinsics.json.bak-" +
+            val bak = File(filesDir, "$targetName.bak-" +
                 SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()))
             runCatching { target.copyTo(bak, overwrite = true) }
         }
@@ -177,13 +249,13 @@ class CalibrationActivity : android.app.Activity() {
             target.writeText(o.toString(2))
             String.format(
                 Locale.US,
-                "Loaded calibrated camera intrinsics (%dx%d, fx=%.2f fy=%.2f cx=%.2f cy=%.2f).\n" +
-                    "  saved to files/live_intrinsics.json\n" +
+                "Loaded calibrated %s intrinsics (%dx%d, fx=%.2f fy=%.2f cx=%.2f cy=%.2f).\n" +
+                    "  saved to files/%s\n" +
                     "  Restart tracking so VIO and the scanner pick up the new camera model.",
-                w, h, fx, fy, cx, cy,
+                if (forUltrawide) "Ultrawide" else "Wide", w, h, fx, fy, cx, cy, targetName,
             )
         } catch (e: Exception) {
-            "Load failed while writing live_intrinsics.json: " + (e.message ?: e.javaClass.simpleName)
+            "Load failed while writing $targetName: " + (e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -273,6 +345,26 @@ class CalibrationActivity : android.app.Activity() {
             sb.append("  source %s  focus %s\n".format(
                 if (cam.optBoolean("calibrated")) "board" else "vendor",
                 cam.opt("focus_diopters") ?: "-"))
+        }
+
+        val uwCam = readJson(File(filesDir, "live_intrinsics_uw.json"))
+        if (uwCam != null) {
+            sb.append("\nUltrawide Stereo Rig (live_intrinsics_uw.json)\n")
+            sb.append("  fx %.2f  fy %.2f  cx %.2f  cy %.2f\n".format(
+                uwCam.optDouble("fx"), uwCam.optDouble("fy"), uwCam.optDouble("cx"), uwCam.optDouble("cy")))
+            sb.append("  dist %s  size %dx%d\n".format(
+                uwCam.optJSONArray("dist")?.toString() ?: "?",
+                uwCam.optInt("width"), uwCam.optInt("height")))
+        }
+        val uwYaml = yamlLines("kalibr_imucam_chain_uw.yaml")
+        if (uwYaml.isNotEmpty()) {
+            sb.append("\nUltrawide VIO camera-IMU (kalibr_imucam_chain_uw.yaml)\n")
+            for (line in uwYaml) {
+                if (line.contains("T_cam_imu") || line.startsWith("    - [") || line.contains("distortion_coeffs") ||
+                    line.contains("intrinsics") || line.contains("timeshift") || line.contains("resolution")) {
+                    sb.append("  ").append(line.trim()).append('\n')
+                }
+            }
         }
 
         sb.append("\nLaser plane (laser_plane.json)\n")

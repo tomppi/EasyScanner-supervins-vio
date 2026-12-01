@@ -28,7 +28,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var source: TripleBuffer<FrameResult>? = null
     @Volatile var vio: VioRunner? = null
     @Volatile var tagTracker: TagTracker? = null
-    @Volatile var hideMinimap: Boolean = false
+    @Volatile var hideMinimap: Boolean = true
     var sensorOrientation = 90
 
     private val m = Matrix()

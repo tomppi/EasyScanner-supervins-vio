@@ -178,7 +178,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             stereoRig = StereoCameraRig.discover(
                 mgr, settings!!.targetFps, settings!!.maxLongSide,
                 preferredLogicalId = settings!!.cameraId.takeIf { it.isNotBlank() },
-            )
+            )?.withCalibratedUwIntrinsics(filesDir)
         }
         b.overlay.source = processor.results
         val initSt = settings ?: AppSettings.load(this)
@@ -734,6 +734,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (visible) {
             b.overlay.hideMinimap = true
             b.fusionPreviewCard.visibility = View.VISIBLE
+            b.fusionPreviewView.visibility = View.VISIBLE
+            b.fusionPreviewView.requestRender()
             processor.fusionPreviewListener = { cap, live, pose, kf ->
                 val capturing = photoDir != null || splatSession != null
                 if (capturing) {
@@ -754,8 +756,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         } else {
             processor.fusionPreviewListener = null
             fusionPreviewExpanded = false
+            b.fusionPreviewView.visibility = View.GONE
             b.fusionPreviewCard.visibility = View.GONE
-            b.overlay.hideMinimap = false
+            // Keep the legacy blue 2D Canvas minimap permanently hidden so it never flashes or pokes out.
+            b.overlay.hideMinimap = true
         }
     }
 
@@ -1028,7 +1032,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             StereoCameraRig.discover(
                 mgr, st.targetFps, st.maxLongSide,
                 preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
-            )
+            )?.withCalibratedUwIntrinsics(filesDir)
         } else null
         stereoRig = rig
         stereoStatusText = if (rig != null) "Stereo: ${rig.summary}" else ""

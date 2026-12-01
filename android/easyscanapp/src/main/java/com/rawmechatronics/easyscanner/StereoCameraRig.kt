@@ -55,6 +55,12 @@ data class StereoCameraRig(
             java.util.Locale.US, baselineMm, relativeAngleDeg,
         )
 
+    /** Replaces factory Ultrawide intrinsics with Kalibr-calibrated `live_intrinsics_uw.json` when installed. */
+    fun withCalibratedUwIntrinsics(filesDir: java.io.File): StereoCameraRig {
+        val cal = VioRunner.loadCalibratedUwIntrinsics(filesDir) ?: return this
+        return copy(uwInfo = uwInfo.copy(guess = cal))
+    }
+
     companion object {
         private const val TAG = "EasyScanner"
         private const val MIN_BASELINE_M = 0.003 // 3 mm minimum physical separation
