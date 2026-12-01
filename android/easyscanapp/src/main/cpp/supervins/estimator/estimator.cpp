@@ -46,6 +46,12 @@ void Estimator::clearState()
     openExEstimation = 0;
     initP = Eigen::Vector3d(0, 0, 0);
     initR = Eigen::Matrix3d::Identity();
+    last_P.setZero();
+    last_P0.setZero();
+    back_P0.setZero();
+    last_R.setIdentity();
+    last_R0.setIdentity();
+    back_R0.setIdentity();
     inputImageCnt = 0;
     initFirstPoseFlag = false;
 
@@ -497,6 +503,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 {
                     optimization();
                     updateLatestStates();
+                    last_R = Rs[WINDOW_SIZE];
+                    last_P = Ps[WINDOW_SIZE];
+                    last_R0 = Rs[0];
+                    last_P0 = Ps[0];
                     solver_flag = NON_LINEAR;
                     slideWindow();
                     ROS_INFO("Initialization finish!");
@@ -556,6 +566,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                                 Vs[WINDOW_SIZE].norm() < 3.0)
                             {
                                 updateLatestStates();
+                                last_R = Rs[WINDOW_SIZE];
+                                last_P = Ps[WINDOW_SIZE];
+                                last_R0 = Rs[0];
+                                last_P0 = Ps[0];
                                 solver_flag = NON_LINEAR;
                                 slideWindow();
                                 stereoInitOk = true;
@@ -578,6 +592,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     {
                         optimization();
                         updateLatestStates();
+                        last_R = Rs[WINDOW_SIZE];
+                        last_P = Ps[WINDOW_SIZE];
+                        last_R0 = Rs[0];
+                        last_P0 = Ps[0];
                         solver_flag = NON_LINEAR;
                         slideWindow();
                         ROS_INFO("Stereo+IMU fallback mono Initialization finish!");
@@ -601,6 +619,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             {
                 optimization();
                 updateLatestStates();
+                last_R = Rs[WINDOW_SIZE];
+                last_P = Ps[WINDOW_SIZE];
+                last_R0 = Rs[0];
+                last_P0 = Ps[0];
                 solver_flag = NON_LINEAR;
                 slideWindow();
                 ROS_INFO("Initialization finish!");
