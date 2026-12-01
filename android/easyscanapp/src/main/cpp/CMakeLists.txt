@@ -65,6 +65,7 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/vio_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/loop_db_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tag_tracker_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp
 )
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(supervins_jni PRIVATE __ANDROID__)

@@ -77,6 +77,21 @@ internal object NativeLib {
         outStats: DoubleArray,
     ): Int
 
+    // Native C++ epipolar stereo laser triangulator (in libsupervins_jni.so).
+    @JvmStatic external fun nativeStereoLaserTriangulate(
+        widePx: FloatArray, wideOffset: Int, wideCount: Int,
+        wideCam11: DoubleArray,
+        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
+        uwW: Int, uwH: Int, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
+        uwCam11: DoubleArray,
+        tUwFromWide16: DoubleArray,
+        tWideFromUw16: DoubleArray,
+        mode: Int,
+        zMinM: Double, zMaxM: Double,
+        outPtsMm: FloatArray,
+        outWideIdx: IntArray?,
+    ): Int
+
     @JvmStatic external fun nativeCreate(filesDir: String): Long
     @JvmStatic external fun nativeDestroy(handle: Long)
     @JvmStatic external fun nativeConfigure(handle: Long, json: String)

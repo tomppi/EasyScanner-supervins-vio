@@ -199,6 +199,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     private var lastLogProcessed = 0L
     private var lastBoardMs = 0.0
     private var lastLaserMs = 0.0
+    private var lastStLaserMs = 0.0
     private var lastSnapMs = 0.0
     private var lastEngMs = 0.0
     private var lastVioMs = 0.0
@@ -206,6 +207,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     private var lastArLane = 0
     private val vioK = DoubleArray(11)
     private var handle = 0L
+    @Volatile private var desiredSkipBoard: Boolean = true
     private var loggedW = 0
     private var loggedH = 0
 
@@ -213,8 +215,26 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         handler.post {
             try {
                 handle = NativeLib.nativeCreate(filesDir)
+                if (handle != 0L) {
+                    val msg = NativeLib.nativeCommand(handle, Cmd.SKIP_BOARD.code, if (desiredSkipBoard) "1" else "0")
+                    Log.i(TAG, "init skipBoard=$desiredSkipBoard -> $msg")
+                }
             } catch (e: RuntimeException) {
                 report("native core failed to start: ${e.message}")
+            }
+        }
+    }
+
+    /** Persist and apply ChArUco board-detection skip flag even across async engine startup. */
+    fun setSkipBoard(skip: Boolean) {
+        desiredSkipBoard = skip
+        handler.post {
+            if (handle == 0L) return@post
+            try {
+                val msg = NativeLib.nativeCommand(handle, Cmd.SKIP_BOARD.code, if (desiredSkipBoard) "1" else "0")
+                Log.i(TAG, "setSkipBoard($desiredSkipBoard) -> $msg")
+            } catch (e: RuntimeException) {
+                report(e.message ?: "skip_board failed")
             }
         }
     }
@@ -423,9 +443,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             // Exp 3: Dual-camera epipolar stereo laser triangulation (Wide + Ultrawide).
             if (stereoLaserEnabled && rig != null && uwSnap != null) {
+                val tSt0 = System.nanoTime()
                 runStereoLaserTriangulation(out, img.width, img.height, img.timestamp, uwSnap, rig, haveVioTwist)
+                lastStLaserMs = (System.nanoTime() - tSt0) / 1e6
             } else {
                 lastStereoLaser = null
+                lastStLaserMs = 0.0
             }
             // Rolling-shutter compensation: un-skew every triangulated LASER_CAM point from its
             // sensor row time back to the frame midpoint pose using 480 Hz bias-corrected IMU twist.
@@ -659,10 +682,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 val pRate = (framesProcessed.toLong() - lastLogProcessed) / sec
                 val v = vio
                 val uwPart = if (stereoRig != null) " uw=%d".format(uwDeliveredFrames) else ""
-                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s".format(
-                    out.procMs, lastEngMs, lastBoardMs, lastLaserMs, lastVioMs,
+                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f stLaser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d skipB=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s".format(
+                    out.procMs, lastEngMs, lastBoardMs, lastLaserMs, lastStLaserMs, lastVioMs,
                     v?.tYConvMs ?: 0.0, v?.tFeatMs ?: 0.0, v?.tMaskMs ?: 0.0, v?.tFeedMs ?: 0.0,
-                    lastSnapMs, lastRestMs, lastArLane, v?.lastDetN ?: 0,
+                    lastSnapMs, lastRestMs, lastArLane, if (desiredSkipBoard) 1 else 0, v?.lastDetN ?: 0,
                     img.width, img.height, dRate, pRate, uwPart))
                 lastLogNs = now
                 lastLogDelivered = deliveredFrames

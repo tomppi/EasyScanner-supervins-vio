@@ -375,7 +375,7 @@ impl Engine {
             (n, pose_res, t0.elapsed())
         };
 
-        let sharpness = if ar.is_some() {
+        let sharpness = if ar.is_some() || (self.skip_board && !self.calib_active && !self.plane_active) {
             None
         } else {
             corner_bbox(&self.tracker.corners)
@@ -803,6 +803,9 @@ impl Engine {
                     self.scan_on = true;
                     self.plane_active = false;
                     self.calib_active = false;
+                    if stereo_or_ar {
+                        self.skip_board = true;
+                    }
                     "scanning…".to_string()
                 }
             }

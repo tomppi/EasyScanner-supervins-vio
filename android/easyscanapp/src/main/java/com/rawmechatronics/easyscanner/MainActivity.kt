@@ -117,7 +117,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var laserOnlyExportResult: LaserOnlyExporter.Result? = null
     private var pendingCaptureStep: Step = Step.FUSION
     private var splatLaserSuppressed = false
-    private var engineSkipBoard = false
+    private var engineSkipBoard: Boolean? = null
     /** Unsaved sessions are offered once per process. */
     private var pendingOffered = false
 
@@ -533,6 +533,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val kind = intent?.getStringExtra(EXTRA_CALIB_CAPTURE) ?: return
         intent.removeExtra(EXTRA_CALIB_CAPTURE)
         captureReturnToCalib = true
+        if (kind == "board") {
+            engineSkipBoard = false
+            processor.setSkipBoard(false)
+        }
         // Wait until the camera is open AND frames are actually being processed: a capture that
         // starts before the pipeline runs records an empty session.
         var tries = 0
@@ -2122,10 +2126,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             splatLaserSuppressed = inSplat
             processor.configure(nativeConfigForCurrentStep(st, inSplat))
         }
-        val freehand = !expert && (wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY || wizard.step == Step.SPLAT)
+        val freehand = !expert && !captureBoard && (
+            wizard.step == Step.FUSION ||
+                wizard.step == Step.LASER_ONLY ||
+                wizard.step == Step.SPLAT ||
+                wizard.step == Step.DONE
+        )
         if (freehand != engineSkipBoard) {
             engineSkipBoard = freehand
-            processor.command(Cmd.SKIP_BOARD, if (freehand) "1" else "0")
+            processor.setSkipBoard(freehand)
         }
     }
 
@@ -2583,6 +2592,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun performScanStart(laserOnly: Boolean = false) {
         if (liveMesh.active) stopLiveMesh()
         ensureLaserOn()
+        if (!expert && !captureBoard) {
+            engineSkipBoard = true
+            processor.setSkipBoard(true)
+        }
         lastCaptureKind = if (laserOnly) Step.LASER_ONLY else Step.FUSION
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
         val inf = info ?: return

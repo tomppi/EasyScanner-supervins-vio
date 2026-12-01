@@ -26,6 +26,15 @@ import kotlin.math.sqrt
  */
 object StereoLaserTriangulator {
 
+    /** True on Android when `libsupervins_jni.so` is loaded; false in JVM unit tests (falls back to Kotlin loop). */
+    private val hasNativeStereoLaser: Boolean by lazy {
+        try {
+            NativeLib.hasSuperVins
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     data class CameraModel(
         val width: Int,
         val height: Int,
@@ -109,21 +118,70 @@ object StereoLaserTriangulator {
         var outN = 0
         val planeDeltas = if (planeLaserCamMm != null && planeLaserCount > 0) DoubleArray(wideCount) else null
         var deltaN = 0
-
-        val normW = DoubleArray(2)
-        val normUw = DoubleArray(2)
-        val projNear = DoubleArray(2)
-        val projFar = DoubleArray(2)
-        val triPt = DoubleArray(3)
         val zMinM = zMinMm / 1000.0
         val zMaxM = zMaxMm / 1000.0
 
-        // Baseline center of UW in Wide frame (metres)
-        val cUwX = tWideFromUwEff[3]
-        val cUwY = tWideFromUwEff[7]
-        val cUwZ = tWideFromUwEff[11]
+        var usedNative = false
+        if (hasNativeStereoLaser) {
+            try {
+                val wideCam11 = doubleArrayOf(
+                    wideCam.width.toDouble(), wideCam.height.toDouble(),
+                    wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                    wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                    wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                    wideCam.dist.getOrElse(4) { 0.0 },
+                )
+                val uwCam11 = doubleArrayOf(
+                    uwCam.width.toDouble(), uwCam.height.toDouble(),
+                    uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
+                    uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
+                    uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
+                    uwCam.dist.getOrElse(4) { 0.0 },
+                )
+                val outIdx = if (planeDeltas != null) IntArray(wideCount) else null
+                outN = NativeLib.nativeStereoLaserTriangulate(
+                    widePx, wideOffset, wideCount,
+                    wideCam11,
+                    uw.y, uw.u, uw.v,
+                    uw.width, uw.height, uw.yStride, uw.uvStride, uw.uvPixelStride,
+                    uwCam11,
+                    tUwFromWideEff,
+                    tWideFromUwEff,
+                    mode,
+                    zMinM, zMaxM,
+                    out,
+                    outIdx,
+                )
+                usedNative = true
+                if (planeDeltas != null && planeLaserCamMm != null && outIdx != null) {
+                    for (k in 0 until outN) {
+                        val i = outIdx[k]
+                        val uW = widePx[wideOffset + i * 2].toDouble()
+                        val vW = widePx[wideOffset + i * 2 + 1].toDouble()
+                        val planeZ = findNearestPlaneZ(uW, vW, wideCam, planeLaserCamMm, planeLaserCount, i)
+                        if (planeZ.isFinite() && planeZ in zMinMm..zMaxMm) {
+                            planeDeltas[deltaN++] = out[k * 3 + 2].toDouble() - planeZ
+                        }
+                    }
+                }
+            } catch (_: UnsatisfiedLinkError) {
+                usedNative = false
+            }
+        }
 
-        for (i in 0 until wideCount) {
+        if (!usedNative) {
+            val normW = DoubleArray(2)
+            val normUw = DoubleArray(2)
+            val projNear = DoubleArray(2)
+            val projFar = DoubleArray(2)
+            val triPt = DoubleArray(3)
+
+            // Baseline center of UW in Wide frame (metres)
+            val cUwX = tWideFromUwEff[3]
+            val cUwY = tWideFromUwEff[7]
+            val cUwZ = tWideFromUwEff[11]
+
+            for (i in 0 until wideCount) {
             val uW = widePx[wideOffset + i * 2].toDouble()
             val vW = widePx[wideOffset + i * 2 + 1].toDouble()
             if (!uW.isFinite() || !vW.isFinite()) continue
@@ -266,6 +324,7 @@ object StereoLaserTriangulator {
                     planeDeltas[deltaN++] = (zm * 1000.0) - planeZ
                 }
             }
+        }
         }
 
         val trimmed = if (outN * 3 == out.size) out else out.copyOf(outN * 3)
