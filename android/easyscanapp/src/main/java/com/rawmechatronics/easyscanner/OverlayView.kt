@@ -312,6 +312,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (hideMinimap) return false
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             val r = minimapRect()
             if (!r.contains(e.x, e.y)) return false   // let the controls underneath have it

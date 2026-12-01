@@ -860,7 +860,7 @@ bool Estimator::relativePose(Matrix3d &relative_R, Vector3d &relative_T, int &l)
                 sum_parallax = sum_parallax + parallax;
             }
             average_parallax = 1.0 * sum_parallax / int(corres.size());
-            double parallax_px = average_parallax * 460.0;
+            double parallax_px = average_parallax * FOCAL_LENGTH;
             if (parallax_px > best_parallax_px)
                 best_parallax_px = parallax_px;
             if (parallax_px > 20.0)

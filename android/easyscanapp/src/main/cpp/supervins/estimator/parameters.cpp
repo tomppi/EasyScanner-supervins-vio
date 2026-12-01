@@ -9,6 +9,7 @@
 
 #include "parameters.h"
 
+double FOCAL_LENGTH = 460.0;
 double INIT_DEPTH;
 double MIN_PARALLAX;
 double ACC_N, ACC_W;
@@ -70,6 +71,7 @@ void clearParameters()
     ROLLING_SHUTTER = 0;
     TD = 0.0;
     G = Eigen::Vector3d(0.0, 0.0, 9.81);
+    FOCAL_LENGTH = 460.0;
     INIT_DEPTH = 5.0;
     BIAS_ACC_THRESHOLD = 0.1;
     BIAS_GYR_THRESHOLD = 0.1;
@@ -203,6 +205,7 @@ void readParameters(std::string config_file)
         TIC.push_back(T.block<3, 1>(0, 3));
     }
 
+    FOCAL_LENGTH = 460.0;
     INIT_DEPTH = 5.0;
     BIAS_ACC_THRESHOLD = 0.1;
     BIAS_GYR_THRESHOLD = 0.1;

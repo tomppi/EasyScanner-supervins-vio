@@ -86,6 +86,13 @@ internal class FusionPreviewStats {
         if (cz < camMinZ) camMinZ = cz; if (cz > camMaxZ) camMaxZ = cz
     }
 
+    /** Lowest Z (metres) seen across laser points or camera positions, for placing the reference floor grid. */
+    fun floorZ(): Float = when {
+        minZ.isFinite() -> minZ - 0.02f
+        camMinZ.isFinite() -> camMinZ - 0.05f
+        else -> -0.05f
+    }
+
     /** Returns `[cx, cy, cz, radius]` framing either the captured laser cloud or the camera path. */
     fun computeFraming(): FloatArray {
         if (sumN >= 10) {
@@ -141,8 +148,10 @@ class FusionPreviewView @JvmOverloads constructor(
 
     init {
         setEGLContextClientVersion(3)
-        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-        holder.setFormat(PixelFormat.TRANSLUCENT)
+        // Opaque RGB888 surface avoids translucent SurfaceView alpha-bleed glitches over TextureView on OneUI,
+        // while setZOrderMediaOverlay(true) keeps the card's badge & expand button rendered cleanly on top.
+        setEGLConfigChooser(8, 8, 8, 0, 16, 0)
+        holder.setFormat(PixelFormat.OPAQUE)
         setZOrderMediaOverlay(true)
         preserveEGLContextOnPause = true
         setRenderer(renderer)
@@ -267,6 +276,8 @@ class FusionPreviewView @JvmOverloads constructor(
         private var liveVbo = 0
         private var kfVbo = 0
         private var frustumVbo = 0
+        private var gridVbo = 0
+        private var axesVbo = 0
 
         private val stats = FusionPreviewStats()
         private var cloudCount = 0
@@ -275,6 +286,16 @@ class FusionPreviewView @JvmOverloads constructor(
         private var liveCount = 0
         private var kfCount = 0
         private var hasFrustum = false
+        private val kfCpu = FloatArray(MAX_KF_PTS * 3)
+        private var lastPoseCpu: RigidPose? = null
+        private var lastLiveCpu: FloatArray? = null
+        private val gridLines = FloatArray(256 * 3)
+        private val axesLines = FloatArray(6 * 3) // +X, +Y, +Z segments
+        private var gridVertCount = 0
+        private var lastGridKeyX = Int.MIN_VALUE
+        private var lastGridKeyY = Int.MIN_VALUE
+        private var lastGridKeyZ = Int.MIN_VALUE
+        private var lastGridStep = -1f
 
         private var viewW = 1
         private var viewH = 1
@@ -305,24 +326,36 @@ class FusionPreviewView @JvmOverloads constructor(
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             cloudProg = link(CLOUD_VS, CLOUD_FS)
             solidProg = link(SOLID_VS, SOLID_FS)
-            val ids = IntArray(4)
-            GLES30.glGenBuffers(4, ids, 0)
+            val ids = IntArray(6)
+            GLES30.glGenBuffers(6, ids, 0)
             cloudVbo = ids[0]; liveVbo = ids[1]; kfVbo = ids[2]; frustumVbo = ids[3]
+            gridVbo = ids[4]; axesVbo = ids[5]
 
-            // Reset GPU-backed counts on surface (re)creation so EGL context loss never draws empty VBOs.
-            stats.reset()
+            // GPU cloud VBO cannot survive full EGL context loss, so reset cloud counts;
+            // restore CPU-backed trajectory, live frustum, and live laser so expand/hide never wipes the minimap.
             cloudCount = 0
             cloudWriteCursor = 0
-            liveCount = 0
-            kfCount = 0
-            hasFrustum = false
+            lastGridStep = -1f
 
             // Pre-allocate GPU-resident VBOs (6 MB for 524k laser points, 96 KB for 8k keyframes).
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, cloudGpuCap * 12, null, GLES30.GL_DYNAMIC_DRAW)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, kfVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, MAX_KF_PTS * 12, null, GLES30.GL_DYNAMIC_DRAW)
+            if (kfCount > 0) {
+                var off = 0
+                while (off < kfCount) {
+                    val batch = min(kfCount - off, stageFloats / 3)
+                    stageBuf.clear()
+                    stageBuf.put(kfCpu, off * 3, batch * 3)
+                    stageBuf.flip()
+                    GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, off * 12, batch * 12, stageBuf)
+                    off += batch
+                }
+            }
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            lastPoseCpu?.let { uploadFrustum(it) }
+            lastLiveCpu?.let { uploadLiveLaser(it) }
         }
 
         override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -337,6 +370,9 @@ class FusionPreviewView @JvmOverloads constructor(
             liveCount = 0
             kfCount = 0
             hasFrustum = false
+            lastPoseCpu = null
+            lastLiveCpu = null
+            lastGridStep = -1f
             resetCamera()
         }
 
@@ -368,6 +404,87 @@ class FusionPreviewView @JvmOverloads constructor(
             panY += dy * dist * 0.9f
         }
 
+        private fun uploadLiveLaser(live: FloatArray) {
+            lastLiveCpu = live
+            val n = min(live.size / 3, stageFloats / 3)
+            liveCount = n
+            if (n > 0 && liveVbo != 0) {
+                stageBuf.clear()
+                stageBuf.put(live, 0, n * 3)
+                stageBuf.flip()
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, liveVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, n * 12, stageBuf, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }
+        }
+
+        private fun uploadFrustum(pose: RigidPose) {
+            lastPoseCpu = pose
+            if (frustumVbo == 0) return
+            buildFrustumLines(pose, (radius * 0.18f).coerceIn(0.032f, 0.11f))
+            stageBuf.clear()
+            stageBuf.put(frustumLines)
+            stageBuf.flip()
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, frustumVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, frustumLines.size * 4, stageBuf, GLES30.GL_DYNAMIC_DRAW)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            hasFrustum = true
+        }
+
+        private fun updateFloorGridAndAxes() {
+            if (gridVbo == 0 || axesVbo == 0) return
+            val step = when {
+                radius < 0.30f -> 0.05f
+                radius < 0.70f -> 0.10f
+                radius < 1.50f -> 0.20f
+                else -> 0.50f
+            }
+            val gx = kotlin.math.floor((centreX / step).toDouble()).toInt()
+            val gy = kotlin.math.floor((centreY / step).toDouble()).toInt()
+            val fz = stats.floorZ()
+            val gz = kotlin.math.round(fz * 100f).toInt()
+            if (gx == lastGridKeyX && gy == lastGridKeyY && gz == lastGridKeyZ && step == lastGridStep) return
+            lastGridKeyX = gx; lastGridKeyY = gy; lastGridKeyZ = gz; lastGridStep = step
+
+            val cx0 = gx * step
+            val cy0 = gy * step
+            val halfN = 6
+            val span = halfN * step
+            var o = 0
+            for (i in -halfN..halfN) {
+                val x = cx0 + i * step
+                gridLines[o++] = x; gridLines[o++] = cy0 - span; gridLines[o++] = fz
+                gridLines[o++] = x; gridLines[o++] = cy0 + span; gridLines[o++] = fz
+                val y = cy0 + i * step
+                gridLines[o++] = cx0 - span; gridLines[o++] = y; gridLines[o++] = fz
+                gridLines[o++] = cx0 + span; gridLines[o++] = y; gridLines[o++] = fz
+            }
+            gridVertCount = o / 3
+            stageBuf.clear()
+            stageBuf.put(gridLines, 0, o)
+            stageBuf.flip()
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, gridVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, o * 4, stageBuf, GLES30.GL_DYNAMIC_DRAW)
+
+            val axisLen = step * 2.0f
+            var ao = 0
+            // +X (red)
+            axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
+            axesLines[ao++] = cx0 + axisLen; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
+            // +Y (green)
+            axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
+            axesLines[ao++] = cx0; axesLines[ao++] = cy0 + axisLen; axesLines[ao++] = fz + 0.001f
+            // +Z (blue)
+            axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
+            axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f + axisLen
+            stageBuf.clear()
+            stageBuf.put(axesLines, 0, ao)
+            stageBuf.flip()
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, axesVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, ao * 4, stageBuf, GLES30.GL_DYNAMIC_DRAW)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
+
         private fun drainQueue() {
             var latestLive: FloatArray? = null
             var latestPose: RigidPose? = null
@@ -387,6 +504,9 @@ class FusionPreviewView @JvmOverloads constructor(
                     val cx = c[0].toFloat(); val cy = c[1].toFloat(); val cz = c[2].toFloat()
                     stats.recordCameraPosition(cx, cy, cz, b.isKeyframe)
                     if (b.isKeyframe && kfCount < MAX_KF_PTS) {
+                        kfCpu[kfCount * 3] = cx
+                        kfCpu[kfCount * 3 + 1] = cy
+                        kfCpu[kfCount * 3 + 2] = cz
                         stageBuf.clear()
                         stageBuf.put(cx).put(cy).put(cz)
                         stageBuf.flip()
@@ -400,27 +520,7 @@ class FusionPreviewView @JvmOverloads constructor(
             }
 
             if (latestLive != null) {
-                val n = min(latestLive.size / 3, stageFloats / 3)
-                liveCount = n
-                if (n > 0) {
-                    stageBuf.clear()
-                    stageBuf.put(latestLive, 0, n * 3)
-                    stageBuf.flip()
-                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, liveVbo)
-                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, n * 12, stageBuf, GLES30.GL_DYNAMIC_DRAW)
-                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-                }
-            }
-
-            if (latestPose != null) {
-                buildFrustumLines(latestPose, (radius * 0.14f).coerceIn(0.025f, 0.09f))
-                stageBuf.clear()
-                stageBuf.put(frustumLines)
-                stageBuf.flip()
-                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, frustumVbo)
-                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, frustumLines.size * 4, stageBuf, GLES30.GL_DYNAMIC_DRAW)
-                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
-                hasFrustum = true
+                uploadLiveLaser(latestLive)
             }
 
             if ((anyAdded || (latestPose != null && cloudCount == 0)) && !userMoved) {
@@ -432,6 +532,10 @@ class FusionPreviewView @JvmOverloads constructor(
                 centreZ += (f[2] - centreZ) * alpha
                 radius += (f[3] - radius) * alpha
                 dist = radius * 2.55f
+            }
+
+            if (latestPose != null) {
+                uploadFrustum(latestPose)
             }
         }
 
@@ -490,9 +594,8 @@ class FusionPreviewView @JvmOverloads constructor(
 
         override fun onDrawFrame(gl: GL10?) {
             drainQueue()
-            GLES30.glClearColor(0.05f, 0.06f, 0.09f, if (fullscreenMode) 0.96f else 0.88f)
+            GLES30.glClearColor(0.045f, 0.06f, 0.095f, 1.0f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-            if (cloudCount <= 0 && kfCount <= 0 && !hasFrustum && liveCount <= 0) return
 
             val aspect = viewW.toFloat() / viewH.toFloat()
             Matrix.perspectiveM(proj, 0, 48f, aspect, 0.01f, 25f)
@@ -513,6 +616,33 @@ class FusionPreviewView @JvmOverloads constructor(
             val ez = tz + dz * dist
             Matrix.setLookAtM(view, 0, ex, ey, ez, tx, ty, tz, 0f, 0f, 1f)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+
+            // 0. Reference floor grid + RGB world axes so motion and camera orientation read immediately.
+            updateFloorGridAndAxes()
+            if (gridVertCount > 0) {
+                GLES30.glUseProgram(solidProg)
+                GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(solidProg, "uMvp"), 1, false, mvp, 0)
+                val aPos = GLES30.glGetAttribLocation(solidProg, "aPos")
+                GLES30.glEnableVertexAttribArray(aPos)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, gridVbo)
+                GLES30.glVertexAttribPointer(aPos, 3, GLES30.GL_FLOAT, false, 12, 0)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.24f, 0.34f, 0.46f, 0.48f)
+                GLES30.glLineWidth(1.0f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, gridVertCount)
+
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, axesVbo)
+                GLES30.glVertexAttribPointer(aPos, 3, GLES30.GL_FLOAT, false, 12, 0)
+                GLES30.glLineWidth(2.2f)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.96f, 0.34f, 0.34f, 0.90f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 0, 2)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.32f, 0.90f, 0.46f, 0.90f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 2, 2)
+                GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.38f, 0.62f, 1.0f, 0.90f)
+                GLES30.glDrawArrays(GLES30.GL_LINES, 4, 2)
+                GLES30.glDisableVertexAttribArray(aPos)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+            }
+            if (cloudCount <= 0 && kfCount <= 0 && !hasFrustum && liveCount <= 0) return
 
             // 1. Captured laser point cloud (height-colored cyan -> emerald -> gold).
             if (cloudCount > 0) {

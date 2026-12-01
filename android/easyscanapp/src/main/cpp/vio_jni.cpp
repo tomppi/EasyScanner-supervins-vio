@@ -101,6 +101,7 @@ void applySuperVinsParametersLocked(const supervins::SuperVinsConfig &cfg) {
   GYR_N = cfg.gyr_n;
   GYR_W = cfg.gyr_w;
   G = Eigen::Vector3d(0.0, 0.0, cfg.g_norm);
+  FOCAL_LENGTH = std::clamp(0.5 * (cfg.fx + cfg.fy), 120.0, 2000.0);
   SOLVER_TIME = cfg.max_solver_time;
   NUM_ITERATIONS = cfg.max_num_iterations;
   MIN_PARALLAX = cfg.keyframe_parallax / FOCAL_LENGTH;

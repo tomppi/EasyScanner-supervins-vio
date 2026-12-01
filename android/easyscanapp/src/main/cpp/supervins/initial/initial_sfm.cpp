@@ -10,6 +10,7 @@
  *******************************************************/
 
 #include "initial_sfm.h"
+#include "../estimator/parameters.h"
 
 GlobalSFM::GlobalSFM(){}
 
@@ -142,12 +143,18 @@ void GlobalSFM::triangulateTwoFrames(int frame0, Eigen::Matrix<double, 3, 4> &Po
 		{
 			Vector3d point_3d;
 			triangulatePoint(Pose0, Pose1, point0, point1, point_3d);
-			//将三角化的空间点位置赋值给sfm_f[j]当中的元素，有了空间位置state就算'好'了，这个空间位置是在参考系下的
-			sfm_f[j].state = true;
-			sfm_f[j].position[0] = point_3d(0);
-			sfm_f[j].position[1] = point_3d(1);
-			sfm_f[j].position[2] = point_3d(2);
-			//cout << "trangulated : " << frame1 << "  3d point : "  << j << "  " << point_3d.transpose() << endl;
+			if (!point_3d.allFinite()) continue;
+			Vector4d p4(point_3d(0), point_3d(1), point_3d(2), 1.0);
+			Vector3d c0 = Pose0 * p4;
+			Vector3d c1 = Pose1 * p4;
+			if (c0(2) > 0.02 && c1(2) > 0.02 && c0(2) < 150.0 && c1(2) < 150.0)
+			{
+				//将三角化的空间点位置赋值给sfm_f[j]当中的元素，有了空间位置state就算'好'了，这个空间位置是在参考系下的
+				sfm_f[j].state = true;
+				sfm_f[j].position[0] = point_3d(0);
+				sfm_f[j].position[1] = point_3d(1);
+				sfm_f[j].position[2] = point_3d(2);
+			}
 		}							  
 	}
 }
@@ -321,11 +328,17 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 			point1 = sfm_f[j].observation.back().second;
 			Vector3d point_3d;
 			triangulatePoint(Pose[frame_0], Pose[frame_1], point0, point1, point_3d);
-			sfm_f[j].state = true;
-			sfm_f[j].position[0] = point_3d(0);
-			sfm_f[j].position[1] = point_3d(1);
-			sfm_f[j].position[2] = point_3d(2);
-			//cout << "trangulated : " << frame_0 << " " << frame_1 << "  3d point : "  << j << "  " << point_3d.transpose() << endl;
+			if (!point_3d.allFinite()) continue;
+			Vector4d p4(point_3d(0), point_3d(1), point_3d(2), 1.0);
+			Vector3d c0 = Pose[frame_0] * p4;
+			Vector3d c1 = Pose[frame_1] * p4;
+			if (c0(2) > 0.02 && c1(2) > 0.02 && c0(2) < 150.0 && c1(2) < 150.0)
+			{
+				sfm_f[j].state = true;
+				sfm_f[j].position[0] = point_3d(0);
+				sfm_f[j].position[1] = point_3d(1);
+				sfm_f[j].position[2] = point_3d(2);
+			}
 		}		
 	}
 
@@ -344,7 +357,11 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 */
 	//full BA
 	//至此，所有帧的位姿、特征点都有了初值，接下来用ceres对旋转、平移进行优化
-	ceres::Problem problem;
+	const double active_focal = std::max(120.0, FOCAL_LENGTH);
+	ceres::HuberLoss huber_loss(2.5 / active_focal);
+	ceres::Problem::Options prob_opts;
+	prob_opts.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+	ceres::Problem problem(prob_opts);
 	//LocalParameterization是流形参数化的一种，在新的ceres版本里已经是manifold了
 	ceres::LocalParameterization* local_parameterization = new ceres::QuaternionParameterization();
 	//cout << " begin full BA " << endl;
@@ -383,7 +400,7 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 												sfm_f[i].observation[j].second.x(),
 												sfm_f[i].observation[j].second.y());//重投影误差函数
 
-    		problem.AddResidualBlock(cost_function, NULL, c_rotation[l], c_translation[l], 
+    		problem.AddResidualBlock(cost_function, &huber_loss, c_rotation[l], c_translation[l],
     								sfm_f[i].position);//之前只添加了旋转和平移状态量，现在把特征点位置也作为状态量添加进来了
 		}
 
@@ -397,14 +414,16 @@ bool GlobalSFM::construct(int frame_num, Quaterniond* q, Vector3d* T, int l,
 	ceres::Solver::Summary summary;
 	ceres::Solve(options, &problem, &summary);
 	//std::cout << summary.BriefReport() << "\n";
-	if (summary.termination_type == ceres::CONVERGENCE || summary.final_cost < 5e-03)
+	const double focal_scale = 460.0 / active_focal;
+	const double max_ba_cost = 5e-03 * focal_scale * focal_scale;
+	if (summary.termination_type == ceres::CONVERGENCE || summary.final_cost < max_ba_cost)
 	{
 		//cout << "vision only BA converge" << endl;
 	}
 	else
 	{
-		ROS_WARN("GlobalSFM::construct BA failed: term=%d init_cost=%.5f final_cost=%.5f l=%d",
-		         (int)summary.termination_type, summary.initial_cost, summary.final_cost, l);
+		ROS_WARN("GlobalSFM::construct BA failed: term=%d init_cost=%.5f final_cost=%.5f max_cost=%.5f f=%.1f l=%d",
+		         (int)summary.termination_type, summary.initial_cost, summary.final_cost, max_ba_cost, active_focal, l);
 		return false;
 	}
 
