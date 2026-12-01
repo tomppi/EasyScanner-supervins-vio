@@ -346,9 +346,20 @@ class TrackingSelfTestActivity : Activity() {
                     updateButtonsUi()
                     return@execute
                 }
-                creStatus = "Compiling QNN HTP NPU graph..."
-                runOnUiThread { status.text = "CREStereo: compiling on QNN HTP NPU (cached after 1st run)..." }
-                val rc = CreStereoRunner.init(this, modelFile)
+                creStatus = "Compiling QNN HTP NPU (fast prepare)..."
+                val compileStartMs = System.currentTimeMillis()
+                val ticker = Thread({
+                    while (creInitializing && !destroyed) {
+                        val sec = (System.currentTimeMillis() - compileStartMs) / 1000L
+                        creStatus = "Compiling QNN HTP (${sec}s · cached after 1st run)..."
+                        try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+                    }
+                }, "crestereo-ticker").apply { start() }
+                val rc = try {
+                    CreStereoRunner.init(this, modelFile)
+                } finally {
+                    ticker.interrupt()
+                }
                 if (rc != 0) {
                     creReady = false
                     creEnabled = false
@@ -504,12 +515,8 @@ class TrackingSelfTestActivity : Activity() {
         val rig = stereoRig
         val stereoActive = rig != null && useTwoCamVio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
 
-        val camId = if (stereoActive) {
-            rig!!.logicalCameraId
-        } else {
-            rig?.widePhysicalId ?: mgr.cameraIdList.firstOrNull {
-                mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-            }
+        val camId = rig?.logicalCameraId ?: mgr.cameraIdList.firstOrNull {
+            mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
         }
         if (camId == null) {
             scheduleCameraRetry("no back camera")

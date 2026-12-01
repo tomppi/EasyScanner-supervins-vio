@@ -171,11 +171,13 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
   };
 
   // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — Snapdragon 8 Gen 2 / Fold5).
+  // Use kHtpOptimizeForPrepare so CREStereo's 12k-tensor recurrent graph compiles in seconds
+  // instead of minutes on device, while caching the compiled binary in qnn-cache for instant reloads.
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_320x240_v1";
+    std::string token = "crestereo_320x240_prep_v2";
     qopt.library_path = backend.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -183,7 +185,7 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpUnsignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
     qopt.log_level = kLogLevelWarn;
     if (tryDelegate("QNN-HTP", qopt)) return true;
   }
@@ -192,7 +194,7 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_320x240_v1_signed";
+    std::string token = "crestereo_320x240_prep_v2_signed";
     qopt.library_path = backend.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -200,7 +202,7 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpSignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
     qopt.log_level = kLogLevelWarn;
     if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
   }
