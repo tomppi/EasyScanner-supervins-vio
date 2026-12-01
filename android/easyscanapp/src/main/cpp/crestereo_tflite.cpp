@@ -1,0 +1,685 @@
+#include <jni.h>
+#include <android/log.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include "tensorflow/lite/core/c/c_api.h"
+#include "QnnTFLiteDelegate.h"
+
+#define CLOG(...) __android_log_print(ANDROID_LOG_INFO, "CRESTEREO", __VA_ARGS__)
+#define CLOGW(...) __android_log_print(ANDROID_LOG_WARN, "CRESTEREO", __VA_ARGS__)
+
+namespace {
+
+constexpr int W_FULL = 320;
+constexpr int H_FULL = 240;
+constexpr int W_HALF = 160;
+constexpr int H_HALF = 120;
+constexpr int N_FULL = W_FULL * H_FULL;
+constexpr int N_HALF = W_HALF * H_HALF;
+
+struct CreStereoEngine {
+  TfLiteModel* model = nullptr;
+  TfLiteInterpreter* interp = nullptr;
+  TfLiteDelegate* qnn = nullptr;
+
+  TfLiteTensor* leftFull = nullptr;
+  TfLiteTensor* rightFull = nullptr;
+  TfLiteTensor* leftHalf = nullptr;
+  TfLiteTensor* rightHalf = nullptr;
+  TfLiteTensor* outDisp = nullptr;
+
+  bool isNchwFull = true;
+  bool isNchwHalf = true;
+  bool ready = false;
+  bool usingQnn = false;
+  std::string backendName = "OFF";
+
+  // Precomputed rectification maps (320x240 float32 pixel coords into source Wide / UW frames).
+  bool rectifyReady = false;
+  bool leftIsUw = true;
+  double fRectPx = 216.0;
+  double baselineM = 0.01492;
+  int wideW = 0, wideH = 0;
+  int uwW = 0, uwH = 0;
+  cv::Mat mapLeftX, mapLeftY;
+  cv::Mat mapRightX, mapRightY;
+
+  // Reusable staging buffers (zero per-frame heap churn).
+  std::vector<uint8_t> rectLeftBgr = std::vector<uint8_t>(N_FULL * 3, 0);
+  std::vector<uint8_t> rectRightBgr = std::vector<uint8_t>(N_FULL * 3, 0);
+  std::vector<float> inLeftFull = std::vector<float>(N_FULL * 3, 0.f);
+  std::vector<float> inRightFull = std::vector<float>(N_FULL * 3, 0.f);
+  std::vector<float> inLeftHalf = std::vector<float>(N_HALF * 3, 0.f);
+  std::vector<float> inRightHalf = std::vector<float>(N_HALF * 3, 0.f);
+  std::vector<float> dispOut = std::vector<float>(N_FULL, 0.f);
+};
+
+std::mutex g_cre_mtx;
+CreStereoEngine* g_cre = nullptr;
+
+std::string tensorName(const TfLiteTensor* t) {
+  const char* n = t ? TfLiteTensorName(t) : nullptr;
+  return n ? std::string(n) : std::string();
+}
+
+bool isNchwShape(const TfLiteTensor* t, int h, int w) {
+  if (!t || TfLiteTensorNumDims(t) != 4) return true;
+  return TfLiteTensorDim(t, 1) == 3 && TfLiteTensorDim(t, 2) == h && TfLiteTensorDim(t, 3) == w;
+}
+
+bool isNhwcShape(const TfLiteTensor* t, int h, int w) {
+  if (!t || TfLiteTensorNumDims(t) != 4) return false;
+  return TfLiteTensorDim(t, 1) == h && TfLiteTensorDim(t, 2) == w && TfLiteTensorDim(t, 3) == 3;
+}
+
+bool mapCreStereoTensors(CreStereoEngine* e) {
+  int ni = TfLiteInterpreterGetInputTensorCount(e->interp);
+  for (int i = 0; i < ni; i++) {
+    auto* t = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, i));
+    std::string n = tensorName(t);
+    size_t bytes = TfLiteTensorByteSize(t);
+    CLOG("input[%d] name=%s bytes=%zu dims=%d (%d,%d,%d,%d)", i, n.c_str(), bytes,
+         TfLiteTensorNumDims(t),
+         TfLiteTensorNumDims(t) > 0 ? TfLiteTensorDim(t, 0) : -1,
+         TfLiteTensorNumDims(t) > 1 ? TfLiteTensorDim(t, 1) : -1,
+         TfLiteTensorNumDims(t) > 2 ? TfLiteTensorDim(t, 2) : -1,
+         TfLiteTensorNumDims(t) > 3 ? TfLiteTensorDim(t, 3) : -1);
+    if (n.find("left_image_dw2") != std::string::npos) e->leftHalf = t;
+    else if (n.find("right_image_dw2") != std::string::npos) e->rightHalf = t;
+    else if (n.find("left_image") != std::string::npos) e->leftFull = t;
+    else if (n.find("right_image") != std::string::npos) e->rightFull = t;
+  }
+  // Fallback positional mapping if names were stripped during export.
+  if ((!e->leftFull || !e->rightFull || !e->leftHalf || !e->rightHalf) && ni >= 4) {
+    e->leftFull = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 0));
+    e->rightFull = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 1));
+    e->leftHalf = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 2));
+    e->rightHalf = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 3));
+  }
+  int no = TfLiteInterpreterGetOutputTensorCount(e->interp);
+  for (int i = 0; i < no; i++) {
+    auto* t = const_cast<TfLiteTensor*>(TfLiteInterpreterGetOutputTensor(e->interp, i));
+    std::string n = tensorName(t);
+    if (n.find("disparity") != std::string::npos || TfLiteTensorByteSize(t) == (size_t)N_FULL * sizeof(float)) {
+      e->outDisp = t;
+      break;
+    }
+  }
+  if (!e->outDisp && no > 0) {
+    e->outDisp = const_cast<TfLiteTensor*>(TfLiteInterpreterGetOutputTensor(e->interp, 0));
+  }
+  if (!e->leftFull || !e->rightFull || !e->leftHalf || !e->rightHalf || !e->outDisp) return false;
+
+  const size_t fullBytes = (size_t)N_FULL * 3 * sizeof(float);
+  const size_t halfBytes = (size_t)N_HALF * 3 * sizeof(float);
+  const size_t outBytes = (size_t)N_FULL * sizeof(float);
+  if (TfLiteTensorByteSize(e->leftFull) != fullBytes ||
+      TfLiteTensorByteSize(e->rightFull) != fullBytes ||
+      TfLiteTensorByteSize(e->leftHalf) != halfBytes ||
+      TfLiteTensorByteSize(e->rightHalf) != halfBytes ||
+      TfLiteTensorByteSize(e->outDisp) != outBytes) {
+    CLOGW("CREStereo tensor size mismatch: lf=%zu rf=%zu lh=%zu rh=%zu out=%zu",
+          TfLiteTensorByteSize(e->leftFull), TfLiteTensorByteSize(e->rightFull),
+          TfLiteTensorByteSize(e->leftHalf), TfLiteTensorByteSize(e->rightHalf),
+          TfLiteTensorByteSize(e->outDisp));
+    return false;
+  }
+  e->isNchwFull = isNchwShape(e->leftFull, H_FULL, W_FULL) || !isNhwcShape(e->leftFull, H_FULL, W_FULL);
+  e->isNchwHalf = isNchwShape(e->leftHalf, H_HALF, W_HALF) || !isNhwcShape(e->leftHalf, H_HALF, W_HALF);
+  return true;
+}
+
+bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char* modelPath,
+                             std::chrono::steady_clock::time_point t0) {
+  std::string skelDir(libDir ? libDir : "");
+  std::string modelStr(modelPath ? modelPath : "");
+  auto slash = modelStr.find_last_of('/');
+  std::string cacheDir = (slash != std::string::npos ? modelStr.substr(0, slash) : ".") + "/qnn-cache";
+  mkdir(cacheDir.c_str(), 0755);
+
+  auto tryDelegate = [&](const char* label, TfLiteQnnDelegateOptions& qopt) -> bool {
+    TfLiteDelegate* del = TfLiteQnnDelegateCreate(&qopt);
+    if (!del) return false;
+    auto* opts = TfLiteInterpreterOptionsCreate();
+    TfLiteInterpreterOptionsSetNumThreads(opts, 4);
+    TfLiteInterpreterOptionsAddDelegate(opts, del);
+    TfLiteInterpreter* interp = TfLiteInterpreterCreate(e->model, opts);
+    TfLiteInterpreterOptionsDelete(opts);
+    if (interp && TfLiteInterpreterAllocateTensors(interp) == kTfLiteOk) {
+      e->qnn = del;
+      e->interp = interp;
+      e->usingQnn = true;
+      e->backendName = label;
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      CLOG("CREStereo %s delegate ready in %.0f ms", label, ms);
+      return true;
+    }
+    if (interp) TfLiteInterpreterDelete(interp);
+    TfLiteQnnDelegateDelete(del);
+    return false;
+  };
+
+  // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — Snapdragon 8 Gen 2 / Fold5).
+  {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kHtpBackend;
+    std::string backend = skelDir + "/libQnnHtp.so";
+    std::string token = "crestereo_320x240_v1";
+    qopt.library_path = backend.c_str();
+    qopt.skel_library_dir = skelDir.c_str();
+    qopt.cache_dir = cacheDir.c_str();
+    qopt.model_token = token.c_str();
+    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.precision = kHtpFp16;
+    qopt.htp_options.pd_session = kHtpUnsignedPd;
+    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.log_level = kLogLevelWarn;
+    if (tryDelegate("QNN-HTP", qopt)) return true;
+  }
+  // Tier 2: QNN Hexagon HTP FP16 (Signed PD).
+  {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kHtpBackend;
+    std::string backend = skelDir + "/libQnnHtp.so";
+    std::string token = "crestereo_320x240_v1_signed";
+    qopt.library_path = backend.c_str();
+    qopt.skel_library_dir = skelDir.c_str();
+    qopt.cache_dir = cacheDir.c_str();
+    qopt.model_token = token.c_str();
+    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.precision = kHtpFp16;
+    qopt.htp_options.pd_session = kHtpSignedPd;
+    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.log_level = kLogLevelWarn;
+    if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
+  }
+  // Tier 3: QNN Adreno GPU FP16.
+  {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kGpuBackend;
+    std::string backend = skelDir + "/libQnnGpu.so";
+    std::string gpuCache = cacheDir + "/gpu";
+    mkdir(gpuCache.c_str(), 0755);
+    qopt.library_path = backend.c_str();
+    qopt.gpu_options.precision = kGpuFp16;
+    qopt.gpu_options.performance_mode = kGpuHigh;
+    qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
+    qopt.log_level = kLogLevelWarn;
+    if (tryDelegate("QNN-GPU", qopt)) return true;
+  }
+  return false;
+}
+
+inline int clampInt(int v, int lo, int hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/**
+ * Fused bilinear YUV420 -> rectified 320x240 BGR888 sampler (only touches the 76,800 destination pixels,
+ * avoiding full-resolution YUV->RGB conversion overhead).
+ */
+void sampleRectifiedYuvToBgr(
+    const uint8_t* yPlane, int yLen, int yStride,
+    const uint8_t* uPlane, int uLen,
+    const uint8_t* vPlane, int vLen,
+    int uvStride, int uvPixStride,
+    int srcW, int srcH,
+    const cv::Mat& mapX, const cv::Mat& mapY,
+    uint8_t* dstBgr) {
+  const float* mx = mapX.ptr<float>(0);
+  const float* my = mapY.ptr<float>(0);
+  const int maxX = srcW - 1;
+  const int maxY = srcH - 1;
+  const int uvMaxIdx = std::min(uLen, vLen) - 1;
+  const int yMaxIdx = yLen - 1;
+  if (yMaxIdx < 0 || uvMaxIdx < 0) {
+    std::memset(dstBgr, 0, N_FULL * 3);
+    return;
+  }
+  for (int i = 0; i < N_FULL; ++i) {
+    const float fx = mx[i];
+    const float fy = my[i];
+    uint8_t* out = dstBgr + i * 3;
+    if (!(fx >= 0.f && fy >= 0.f && fx <= (float)maxX && fy <= (float)maxY)) {
+      out[0] = 0; out[1] = 0; out[2] = 0;
+      continue;
+    }
+    const int x0 = (int)fx;
+    const int y0 = (int)fy;
+    const int x1 = (x0 < maxX) ? (x0 + 1) : maxX;
+    const int y1 = (y0 < maxY) ? (y0 + 1) : maxY;
+    const float wx = fx - (float)x0;
+    const float wy = fy - (float)y0;
+
+    const int i00 = clampInt(y0 * yStride + x0, 0, yMaxIdx);
+    const int i10 = clampInt(y0 * yStride + x1, 0, yMaxIdx);
+    const int i01 = clampInt(y1 * yStride + x0, 0, yMaxIdx);
+    const int i11 = clampInt(y1 * yStride + x1, 0, yMaxIdx);
+    const float top = yPlane[i00] + (yPlane[i10] - yPlane[i00]) * wx;
+    const float bot = yPlane[i01] + (yPlane[i11] - yPlane[i01]) * wx;
+    const int yv = (int)(top + (bot - top) * wy + 0.5f);
+
+    const int uvIdx = clampInt((y0 >> 1) * uvStride + (x0 >> 1) * uvPixStride, 0, uvMaxIdx);
+    const int uv = (int)uPlane[uvIdx] - 128;
+    const int vv = (int)vPlane[uvIdx] - 128;
+
+    const int r = clampInt(yv + ((1436 * vv) >> 10), 0, 255);
+    const int g = clampInt(yv - ((352 * uv + 731 * vv) >> 10), 0, 255);
+    const int b = clampInt(yv + ((1815 * uv) >> 10), 0, 255);
+    out[0] = (uint8_t)b;
+    out[1] = (uint8_t)g;
+    out[2] = (uint8_t)r;
+  }
+}
+
+void packBgrToTensor(const uint8_t* bgr, int w, int h, bool nchw, std::vector<float>& dst) {
+  const int n = w * h;
+  constexpr float inv255 = 1.0f / 255.0f;
+  if (nchw) {
+    float* c0 = dst.data();
+    float* c1 = dst.data() + n;
+    float* c2 = dst.data() + 2 * n;
+    for (int i = 0; i < n; ++i) {
+      c0[i] = bgr[i * 3 + 0] * inv255;
+      c1[i] = bgr[i * 3 + 1] * inv255;
+      c2[i] = bgr[i * 3 + 2] * inv255;
+    }
+  } else {
+    for (int i = 0; i < n * 3; ++i) {
+      dst[i] = bgr[i] * inv255;
+    }
+  }
+}
+
+void downsample2x2PackBgr(const uint8_t* bgrFull, bool nchw, std::vector<float>& dstHalf) {
+  constexpr float inv1020 = 1.0f / (4.0f * 255.0f);
+  if (nchw) {
+    float* c0 = dstHalf.data();
+    float* c1 = dstHalf.data() + N_HALF;
+    float* c2 = dstHalf.data() + 2 * N_HALF;
+    for (int y = 0; y < H_HALF; ++y) {
+      const uint8_t* r0 = bgrFull + (y * 2) * W_FULL * 3;
+      const uint8_t* r1 = bgrFull + (y * 2 + 1) * W_FULL * 3;
+      const int outRow = y * W_HALF;
+      for (int x = 0; x < W_HALF; ++x) {
+        const int sx = x * 6;
+        const int idx = outRow + x;
+        c0[idx] = (r0[sx + 0] + r0[sx + 3] + r1[sx + 0] + r1[sx + 3]) * inv1020;
+        c1[idx] = (r0[sx + 1] + r0[sx + 4] + r1[sx + 1] + r1[sx + 4]) * inv1020;
+        c2[idx] = (r0[sx + 2] + r0[sx + 5] + r1[sx + 2] + r1[sx + 5]) * inv1020;
+      }
+    }
+  } else {
+    float* out = dstHalf.data();
+    for (int y = 0; y < H_HALF; ++y) {
+      const uint8_t* r0 = bgrFull + (y * 2) * W_FULL * 3;
+      const uint8_t* r1 = bgrFull + (y * 2 + 1) * W_FULL * 3;
+      for (int x = 0; x < W_HALF; ++x) {
+        const int sx = x * 6;
+        const int o = (y * W_HALF + x) * 3;
+        out[o + 0] = (r0[sx + 0] + r0[sx + 3] + r1[sx + 0] + r1[sx + 3]) * inv1020;
+        out[o + 1] = (r0[sx + 1] + r0[sx + 4] + r1[sx + 1] + r1[sx + 4]) * inv1020;
+        out[o + 2] = (r0[sx + 2] + r0[sx + 5] + r1[sx + 2] + r1[sx + 5]) * inv1020;
+      }
+    }
+  }
+}
+
+void destroyEngineLocked() {
+  if (!g_cre) return;
+  if (g_cre->interp) TfLiteInterpreterDelete(g_cre->interp);
+  if (g_cre->qnn) TfLiteQnnDelegateDelete(g_cre->qnn);
+  if (g_cre->model) TfLiteModelDelete(g_cre->model);
+  delete g_cre;
+  g_cre = nullptr;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
+    JNIEnv* env, jclass, jstring jLibDir, jstring jModelPath) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  if (g_cre && g_cre->ready) return 0;
+  destroyEngineLocked();
+
+  const char* libDir = jLibDir ? env->GetStringUTFChars(jLibDir, nullptr) : nullptr;
+  const char* modelPath = jModelPath ? env->GetStringUTFChars(jModelPath, nullptr) : nullptr;
+  auto releaseStrings = [&]() {
+    if (libDir) env->ReleaseStringUTFChars(jLibDir, libDir);
+    if (modelPath) env->ReleaseStringUTFChars(jModelPath, modelPath);
+  };
+
+  if (!modelPath || !modelPath[0]) {
+    releaseStrings();
+    return -1;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  auto* e = new CreStereoEngine();
+  e->model = TfLiteModelCreateFromFile(modelPath);
+  if (!e->model) {
+    CLOGW("CREStereo model load failed: %s", modelPath);
+    delete e;
+    releaseStrings();
+    return -1;
+  }
+
+  if (!initCreStereoQnnCascade(e, libDir, modelPath, t0)) {
+    CLOGW("CREStereo QNN HTP/GPU unavailable, falling back to CPU (4 threads)");
+    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
+    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
+    e->interp = TfLiteInterpreterCreate(e->model, cpuOpts);
+    TfLiteInterpreterOptionsDelete(cpuOpts);
+    if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
+      CLOGW("CREStereo CPU init failed");
+      if (e->interp) TfLiteInterpreterDelete(e->interp);
+      TfLiteModelDelete(e->model);
+      delete e;
+      releaseStrings();
+      return -2;
+    }
+    e->backendName = "CPU";
+  }
+
+  if (!mapCreStereoTensors(e)) {
+    if (e->interp) TfLiteInterpreterDelete(e->interp);
+    if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
+    TfLiteModelDelete(e->model);
+    delete e;
+    releaseStrings();
+    return -3;
+  }
+
+  e->ready = true;
+  g_cre = e;
+  CLOG("CREStereo ready (backend=%s, nchwFull=%d, nchwHalf=%d)",
+       e->backendName.c_str(), e->isNchwFull ? 1 : 0, e->isNchwHalf ? 1 : 0);
+  releaseStrings();
+  return 0;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeBackendName(JNIEnv* env, jclass) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  const char* name = (g_cre && g_cre->ready) ? g_cre->backendName.c_str() : "OFF";
+  return env->NewStringUTF(name);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
+    JNIEnv* env, jclass,
+    jint wideW, jint wideH, jdoubleArray jWideK, jdoubleArray jWideD,
+    jint uwW, jint uwH, jdoubleArray jUwK, jdoubleArray jUwD,
+    jdoubleArray jTWideFromUw) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  if (!g_cre || !g_cre->ready) return nullptr;
+  if (!jWideK || !jWideD || !jUwK || !jUwD || !jTWideFromUw) return nullptr;
+
+  double wk[4], wd[5], uk[4], ud[5], tWu[16];
+  env->GetDoubleArrayRegion(jWideK, 0, 4, wk);
+  env->GetDoubleArrayRegion(jWideD, 0, 5, wd);
+  env->GetDoubleArrayRegion(jUwK, 0, 4, uk);
+  env->GetDoubleArrayRegion(jUwD, 0, 5, ud);
+  env->GetDoubleArrayRegion(jTWideFromUw, 0, 16, tWu);
+
+  // R_wu, t_wu: X_wide = R_wu * X_uw + t_wu.
+  cv::Matx33d R_wu(
+      tWu[0], tWu[1], tWu[2],
+      tWu[4], tWu[5], tWu[6],
+      tWu[8], tWu[9], tWu[10]);
+  cv::Vec3d t_wu(tWu[3], tWu[7], tWu[11]);
+  cv::Matx33d R_uw = R_wu.t();
+  cv::Vec3d t_uw = -(R_uw * t_wu); // optical centre of Wide expressed in UW frame
+
+  const double B = cv::norm(t_wu);
+  if (B < 1e-4) return nullptr;
+
+  // Pick Left camera so the vector from O_left -> O_right aligns with +X (or +Y if vertical),
+  // guaranteeing horizontal rectified epipolar lines and positive disparity d = u_left - u_right = +f*B/Z.
+  const bool vertical = std::fabs(t_uw[1]) > std::fabs(t_uw[0]);
+  const bool leftIsUw = vertical ? (t_uw[1] >= 0.0) : (t_uw[0] >= 0.0);
+
+  cv::Vec3d bInLeft = leftIsUw ? t_uw : t_wu;
+  cv::Matx33d R_left_from_right = leftIsUw ? R_uw : R_wu;
+
+  cv::Vec3d e1 = bInLeft * (1.0 / B);
+  cv::Vec3d zRef(0.0, 0.0, 1.0);
+  cv::Vec3d e2 = zRef.cross(e1);
+  double e2n = cv::norm(e2);
+  if (e2n < 1e-6) {
+    e2 = cv::Vec3d(0.0, 1.0, 0.0);
+  } else {
+    e2 *= (1.0 / e2n);
+  }
+  cv::Vec3d e3 = e1.cross(e2);
+  e3 *= (1.0 / std::max(1e-9, cv::norm(e3)));
+  // Keep +Z_rect pointing forward into the scene.
+  if (e3.dot(zRef) < 0.0) {
+    e2 = -e2;
+    e3 = -e3;
+  }
+
+  cv::Matx33d R_rect_left(
+      e1[0], e1[1], e1[2],
+      e2[0], e2[1], e2[2],
+      e3[0], e3[1], e3[2]);
+  cv::Matx33d R_rect_right = R_rect_left * R_left_from_right;
+
+  // Match Wide's FOV at 320x240 (slight 2% inset keeps corners cleanly inside Wide's sensor).
+  const double fWide320 = wk[0] * ((double)W_FULL / std::max(1, (int)wideW));
+  const double fRect = std::clamp(fWide320 * 0.98, 120.0, 600.0);
+  cv::Mat K_rect = (cv::Mat_<double>(3, 3) <<
+      fRect, 0.0, W_FULL * 0.5,
+      0.0, fRect, H_FULL * 0.5,
+      0.0, 0.0, 1.0);
+
+  cv::Mat K_wide = (cv::Mat_<double>(3, 3) <<
+      wk[0], 0.0, wk[2],
+      0.0, wk[1], wk[3],
+      0.0, 0.0, 1.0);
+  cv::Mat D_wide = (cv::Mat_<double>(1, 5) << wd[0], wd[1], wd[2], wd[3], wd[4]);
+
+  cv::Mat K_uw = (cv::Mat_<double>(3, 3) <<
+      uk[0], 0.0, uk[2],
+      0.0, uk[1], uk[3],
+      0.0, 0.0, 1.0);
+  cv::Mat D_uw = (cv::Mat_<double>(1, 5) << ud[0], ud[1], ud[2], ud[3], ud[4]);
+
+  cv::Mat Rl(R_rect_left);
+  cv::Mat Rr(R_rect_right);
+  const cv::Mat& K_left = leftIsUw ? K_uw : K_wide;
+  const cv::Mat& D_left = leftIsUw ? D_uw : D_wide;
+  const cv::Mat& K_right = leftIsUw ? K_wide : K_uw;
+  const cv::Mat& D_right = leftIsUw ? D_wide : D_uw;
+
+  cv::initUndistortRectifyMap(K_left, D_left, Rl, K_rect, cv::Size(W_FULL, H_FULL), CV_32FC1,
+                              g_cre->mapLeftX, g_cre->mapLeftY);
+  cv::initUndistortRectifyMap(K_right, D_right, Rr, K_rect, cv::Size(W_FULL, H_FULL), CV_32FC1,
+                              g_cre->mapRightX, g_cre->mapRightY);
+
+  g_cre->leftIsUw = leftIsUw;
+  g_cre->fRectPx = fRect;
+  g_cre->baselineM = B;
+  g_cre->wideW = wideW;
+  g_cre->wideH = wideH;
+  g_cre->uwW = uwW;
+  g_cre->uwH = uwH;
+  g_cre->rectifyReady = true;
+
+  CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d uw=%dx%d",
+       leftIsUw ? "UW" : "WIDE", fRect, B * 1000.0, wideW, wideH, uwW, uwH);
+
+  jdoubleArray out = env->NewDoubleArray(3);
+  double info[3] = {fRect, B, leftIsUw ? 1.0 : 0.0};
+  env->SetDoubleArrayRegion(out, 0, 3, info);
+  return out;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
+    JNIEnv* env, jclass,
+    jbyteArray jWideY, jbyteArray jWideU, jbyteArray jWideV, jint wideYStride, jint wideUvStride, jint wideUvPixStride,
+    jbyteArray jUwY, jbyteArray jUwU, jbyteArray jUwV, jint uwYStride, jint uwUvStride, jint uwUvPixStride,
+    jfloatArray jOutDisp, jfloatArray jOutDepthM, jbyteArray jOutRectLeftRgb, jdoubleArray jOutStats) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  if (!g_cre || !g_cre->ready || !g_cre->rectifyReady) return JNI_FALSE;
+
+  auto t0 = std::chrono::steady_clock::now();
+
+  jbyte* wy = env->GetByteArrayElements(jWideY, nullptr);
+  jbyte* wu = env->GetByteArrayElements(jWideU, nullptr);
+  jbyte* wv = env->GetByteArrayElements(jWideV, nullptr);
+  jbyte* uy = env->GetByteArrayElements(jUwY, nullptr);
+  jbyte* uu = env->GetByteArrayElements(jUwU, nullptr);
+  jbyte* uv = env->GetByteArrayElements(jUwV, nullptr);
+  const int wyLen = env->GetArrayLength(jWideY);
+  const int wuLen = env->GetArrayLength(jWideU);
+  const int wvLen = env->GetArrayLength(jWideV);
+  const int uyLen = env->GetArrayLength(jUwY);
+  const int uuLen = env->GetArrayLength(jUwU);
+  const int uvLen = env->GetArrayLength(jUwV);
+
+  if (g_cre->leftIsUw) {
+    sampleRectifiedYuvToBgr(
+        reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
+        reinterpret_cast<const uint8_t*>(uu), uuLen,
+        reinterpret_cast<const uint8_t*>(uv), uvLen,
+        uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+        g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+    sampleRectifiedYuvToBgr(
+        reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
+        reinterpret_cast<const uint8_t*>(wu), wuLen,
+        reinterpret_cast<const uint8_t*>(wv), wvLen,
+        wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+        g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+  } else {
+    sampleRectifiedYuvToBgr(
+        reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
+        reinterpret_cast<const uint8_t*>(wu), wuLen,
+        reinterpret_cast<const uint8_t*>(wv), wvLen,
+        wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+        g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+    sampleRectifiedYuvToBgr(
+        reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
+        reinterpret_cast<const uint8_t*>(uu), uuLen,
+        reinterpret_cast<const uint8_t*>(uv), uvLen,
+        uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+        g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+  }
+
+  env->ReleaseByteArrayElements(jWideY, wy, JNI_ABORT);
+  env->ReleaseByteArrayElements(jWideU, wu, JNI_ABORT);
+  env->ReleaseByteArrayElements(jWideV, wv, JNI_ABORT);
+  env->ReleaseByteArrayElements(jUwY, uy, JNI_ABORT);
+  env->ReleaseByteArrayElements(jUwU, uu, JNI_ABORT);
+  env->ReleaseByteArrayElements(jUwV, uv, JNI_ABORT);
+
+  packBgrToTensor(g_cre->rectLeftBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inLeftFull);
+  packBgrToTensor(g_cre->rectRightBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inRightFull);
+  downsample2x2PackBgr(g_cre->rectLeftBgr.data(), g_cre->isNchwHalf, g_cre->inLeftHalf);
+  downsample2x2PackBgr(g_cre->rectRightBgr.data(), g_cre->isNchwHalf, g_cre->inRightHalf);
+
+  TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
+  TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+  TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
+  TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
+
+  auto t1 = std::chrono::steady_clock::now();
+  const double rectMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) {
+    CLOGW("CREStereo Invoke failed");
+    return JNI_FALSE;
+  }
+
+  auto t2 = std::chrono::steady_clock::now();
+  const double inferMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+  TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
+
+  const float fB = (float)(g_cre->fRectPx * g_cre->baselineM);
+  std::vector<float> depthOut(N_FULL, 0.f);
+  std::vector<float> validDepths;
+  validDepths.reserve(N_FULL / 4);
+  double dispSum = 0.0;
+  int validCount = 0;
+
+  for (int i = 0; i < N_FULL; ++i) {
+    const float d = g_cre->dispOut[i];
+    if (std::isfinite(d) && d > 0.35f) {
+      const float z = fB / d;
+      if (z >= 0.08f && z <= 6.0f) {
+        depthOut[i] = z;
+        dispSum += d;
+        validCount++;
+        if ((i & 3) == 0) validDepths.push_back(z);
+      }
+    }
+  }
+
+  // Median depth in central 24x24 patch for stable crosshair readout.
+  std::vector<float> centerVals;
+  centerVals.reserve(24 * 24);
+  for (int y = H_FULL / 2 - 12; y < H_FULL / 2 + 12; ++y) {
+    for (int x = W_FULL / 2 - 12; x < W_FULL / 2 + 12; ++x) {
+      const float z = depthOut[y * W_FULL + x];
+      if (z > 0.f) centerVals.push_back(z);
+    }
+  }
+  double centerM = 0.0;
+  if (!centerVals.empty()) {
+    std::nth_element(centerVals.begin(), centerVals.begin() + centerVals.size() / 2, centerVals.end());
+    centerM = centerVals[centerVals.size() / 2];
+  }
+
+  double p10 = 0.0, med = 0.0, p90 = 0.0;
+  if (!validDepths.empty()) {
+    std::sort(validDepths.begin(), validDepths.end());
+    p10 = validDepths[validDepths.size() / 10];
+    med = validDepths[validDepths.size() / 2];
+    p90 = validDepths[(validDepths.size() * 9) / 10];
+  }
+  const double validPct = 100.0 * (double)validCount / (double)N_FULL;
+  const double meanDisp = validCount > 0 ? dispSum / (double)validCount : 0.0;
+
+  if (jOutDisp && env->GetArrayLength(jOutDisp) >= N_FULL) {
+    env->SetFloatArrayRegion(jOutDisp, 0, N_FULL, g_cre->dispOut.data());
+  }
+  if (jOutDepthM && env->GetArrayLength(jOutDepthM) >= N_FULL) {
+    env->SetFloatArrayRegion(jOutDepthM, 0, N_FULL, depthOut.data());
+  }
+  if (jOutRectLeftRgb && env->GetArrayLength(jOutRectLeftRgb) >= N_FULL * 3) {
+    // Convert BGR -> RGB for Android Bitmap rendering.
+    std::vector<uint8_t> rgb(N_FULL * 3);
+    const uint8_t* bgr = g_cre->rectLeftBgr.data();
+    for (int i = 0; i < N_FULL; ++i) {
+      rgb[i * 3 + 0] = bgr[i * 3 + 2];
+      rgb[i * 3 + 1] = bgr[i * 3 + 1];
+      rgb[i * 3 + 2] = bgr[i * 3 + 0];
+    }
+    env->SetByteArrayRegion(jOutRectLeftRgb, 0, N_FULL * 3, reinterpret_cast<const jbyte*>(rgb.data()));
+  }
+  if (jOutStats && env->GetArrayLength(jOutStats) >= 8) {
+    double st[8] = {rectMs, inferMs, centerM, med, p10, p90, validPct, meanDisp};
+    env->SetDoubleArrayRegion(jOutStats, 0, 8, st);
+  }
+  return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeRelease(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  destroyEngineLocked();
+}

@@ -111,3 +111,13 @@ target_link_libraries(supervins_jni
 add_library(livemesh_jni SHARED live_tsdf_jni.cpp)
 target_compile_options(livemesh_jni PRIVATE -O3 -std=c++17)
 target_link_libraries(livemesh_jni GLESv3 log android)
+
+# ---------------- Qualcomm AI Hub CREStereo stereo depth (TFLite + QNN HTP NPU) ----------------
+add_library(crestereotflite SHARED crestereo_tflite.cpp)
+target_include_directories(crestereotflite PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
+  ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
+  ${THIRDPARTY}/opencv_include
+)
+target_compile_options(crestereotflite PRIVATE -O3 -std=c++17)
+target_link_libraries(crestereotflite ${TFLITE_LIB} ${QNN_DELEGATE_LIB} lib_opencv log android dl)

@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.YuvImage
@@ -18,76 +19,136 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import android.util.Size
 import android.view.Gravity
-import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
- * Tracking self-test: runs the SuperPoint front-end (TFLite + QNN delegate, NPU
- * when available) on the live camera and records a device-calibrated session.
- * This is the scanner running its own camera->feature->match->pose check; it
- * stores telemetry for later tracker development and ends in a pass/fail once
- * the camera-IMU-laser calibration and the tracker are wired in.
+ * Tracking self-test: live diagnostic harness for EasyScanner's 2-sensor Stereo VIO
+ * (Wide + 120° Ultrawide SuperVINS + XFeat + LighterGlue) and Qualcomm AI Hub CREStereo
+ * dense stereo depth on the QNN Hexagon HTP NPU.
  */
 class TrackingSelfTestActivity : Activity() {
+
+    private enum class ViewMode(val label: String) {
+        STEREO("STEREO"),
+        DEPTH("DEPTH"),
+        LG("LG"),
+    }
+
+    private class YuvSnapshot(
+        val y: ByteArray,
+        val u: ByteArray,
+        val v: ByteArray,
+        val yStride: Int,
+        val uvStride: Int,
+        val uvPixStride: Int,
+        val width: Int,
+        val height: Int,
+        val timestampNs: Long,
+    )
+
     private lateinit var image: ImageView
     private lateinit var status: TextView
-    private var reader: ImageReader? = null
+    private lateinit var btnCamMode: Button
+    private lateinit var btnCreStereo: Button
+    private lateinit var btnView: Button
+
+    private var wideReader: ImageReader? = null
+    private var uwReader: ImageReader? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
-    private var thread: HandlerThread? = null
-    private var handler: Handler? = null
-    @Volatile private var tflite = 0L
-    private val busy = AtomicBoolean(false)
-    private var frames = 0
-    private var saved = 0
-    private var failed = 0
-    private var totalInfer = 0.0
-    private var totalMatch = 0.0
-    private var lastKp = 0
-    private var lastMatches = 0
-    private var lastInliers = 0
-    private var lastRot = 0f
+    private var camThread: HandlerThread? = null
+    private var camHandler: Handler? = null
+    private val renderExec = Executors.newSingleThreadExecutor { r -> Thread(r, "selftest-render") }
+    private val creExec = Executors.newSingleThreadExecutor { r -> Thread(r, "selftest-crestereo") }
+
+    private var stereoRig: StereoCameraRig? = null
+    @Volatile private var useTwoCamVio = true
+    @Volatile private var viewMode = ViewMode.STEREO
+
+    private var vio: VioRunner? = null
+    private val vioLock = Any()
+
+    private val renderBusy = AtomicBoolean(false)
+    private val creBusy = AtomicBoolean(false)
+
+    // Latest captured frames from both physical sensors.
+    private val frameLock = Any()
+    private var latestWide: YuvSnapshot? = null
+    private var latestUw: YuvSnapshot? = null
+    private var wideFrames = 0L
+    private var uwFrames = 0L
+    private var lastFpsCheckNs = 0L
+    private var lastWideCount = 0L
+    private var lastUwCount = 0L
+    @Volatile private var wideFps = 0.0
+    @Volatile private var uwFps = 0.0
+
+    // VIO + LighterGlue diagnostic state.
+    private var lastVioPos = DoubleArray(3)
+    private var hasVioPose = false
+    private var prevLgFeat: FloatArray? = null
+    private var prevLgY: ByteArray? = null
+    private var prevLgW = 0
+    private var prevLgH = 0
+    private var lgPairs = 0
+    private var lgMs = 0.0
+    private var lgPrevKp: FloatArray? = null
+    private var lgCurKp: FloatArray? = null
+    private var lgPairData: IntArray? = null
+    private var lastLgFeatTs = 0L
+
+    // Qualcomm AI Hub CREStereo state.
+    @Volatile private var creEnabled = false
+    @Volatile private var creReady = false
+    @Volatile private var creInitializing = false
+    @Volatile private var creStatus = "OFF"
+    @Volatile private var creBackend = "OFF"
+    @Volatile private var creRectInfo: CreStereoRunner.RectifyInfo? = null
+    @Volatile private var lastCreOutput: CreStereoRunner.FrameOutput? = null
+    private var creFrameCount = 0L
+
+    // Recording & IMU gyro sanity counter.
     private var sessionDir: File? = null
     private var csv: FileOutputStream? = null
+    private var saved = 0
     private var sensors: SensorManager? = null
     @Volatile private var gyroAngle = 0.0
     private var gyroLastTs = 0L
     private var sensorOrientation = 90
     private var displayRotation = 0
     private var manualRot = 0
-    private var prevFeat: FloatArray? = null
-    private var lgPairs = 0
-    private var lgMs = 0.0
-    private var showLgView = true
-    private var lgPrevY: ByteArray? = null
-    private var lgPrevKp: FloatArray? = null
-    private var lgCurKp: FloatArray? = null
-    private var lgPairData: IntArray? = null
-    private var lastFrameY: ByteArray? = null
-    @Volatile private var lgInitDone = false
-    @Volatile private var lgInitOk = false
-    @Volatile private var lgBackend = "init..."
     private var cameraRetries = 0
     private var retryPending = false
-
-    // Native pointers on Android ARM64 have top-byte tags (0xb400...) so valid handles can be negative;
-    // only 0 and error codes -4..-1 indicate failure.
-    private fun isValidTfliteHandle(h: Long): Boolean = h != 0L && (h < -4L || h > 0L)
+    @Volatile private var destroyed = false
+    private var wideSize = Size(640, 480)
+    private var uwSize = Size(640, 480)
 
     private val gyro = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
@@ -95,7 +156,9 @@ class TrackingSelfTestActivity : Activity() {
             if (gyroLastTs != 0L) {
                 val dt = (e.timestamp - gyroLastTs) * 1e-9
                 if (dt > 0 && dt < 0.5) {
-                    gyroAngle += Math.sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble()) * dt
+                    gyroAngle += sqrt(
+                        (e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble(),
+                    ) * dt
                 }
             }
             gyroLastTs = e.timestamp
@@ -109,35 +172,68 @@ class TrackingSelfTestActivity : Activity() {
         root.setBackgroundColor(Color.BLACK)
         image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         root.addView(image, FrameLayout.LayoutParams(-1, -1))
+
         status = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xAA000000.toInt())
-            textSize = 13f
-            setPadding(24, 20, 24, 20)
-            text = "Tracking self-test: starting..."
+            setBackgroundColor(0xBB080B12.toInt())
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(20, 18, 20, 18)
+            text = "Tracking self-test: probing stereo rig & SuperVINS..."
         }
         root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        val bar = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        bar.addView(Button(this).apply { text = "ROT"; setOnClickListener { manualRot = (manualRot + 90) % 360 } })
-        bar.addView(Button(this).apply { text = "LG VIEW"; setOnClickListener { showLgView = !showLgView } })
-        bar.addView(Button(this).apply { text = "BACK"; setOnClickListener { finish() } })
-        root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        val barScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(0xCC080B12.toInt())
+        }
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(8, 6, 8, 8)
+        }
+        fun makeBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(22, 10, 22, 10)
+            setOnClickListener { onClick() }
+        }
+        btnCamMode = makeBtn("2-CAM VIO") { toggleCamMode() }
+        btnCreStereo = makeBtn("CREStereo: OFF") { toggleCreStereo() }
+        btnView = makeBtn("VIEW: STEREO") { cycleViewMode() }
+        val btnRot = makeBtn("ROT") { manualRot = (manualRot + 90) % 360 }
+        val btnBack = makeBtn("BACK") { finish() }
+        bar.addView(btnCamMode)
+        bar.addView(btnCreStereo)
+        bar.addView(btnView)
+        bar.addView(btnRot)
+        bar.addView(btnBack)
+        barScroll.addView(bar)
+        root.addView(barScroll, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         setContentView(root)
 
-        thread = HandlerThread("self-test").apply { start() }
-        handler = Handler(thread!!.looper)
-        handler!!.post { startRecording() }
-        // Load SuperPoint then LightGlue sequentially on a dedicated init thread so they never
-        // contend for the Hexagon HTP compiler and the camera preview opens immediately.
-        Thread({ initModel() }, "selftest-init").start()
+        camThread = HandlerThread("self-test-cam").apply { start() }
+        camHandler = Handler(camThread!!.looper)
+        camHandler!!.post { startRecording() }
+
         sensors = getSystemService(SensorManager::class.java)
         sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
             sensors?.registerListener(gyro, it, SensorManager.SENSOR_DELAY_GAME)
         }
+
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 9)
         } else {
-            handler!!.post { openCamera() }
+            camHandler!!.post { discoverAndStart() }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED && device == null) {
+            camHandler?.post { if (!destroyed && device == null) discoverAndStart() }
         }
     }
 
@@ -148,10 +244,163 @@ class TrackingSelfTestActivity : Activity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        creEnabled = false
+        closeCamera()
+        releaseVio()
+        creExec.execute {
+            runCatching { CreStereoRunner.release() }
+        }
+        creExec.shutdown()
+        renderExec.shutdown()
         try { csv?.flush(); csv?.close() } catch (_: Exception) {}
-        if (isValidTfliteHandle(tflite)) try { SpTflite.close(tflite) } catch (_: Exception) {}
-        thread?.quitSafely()
+        camThread?.quitSafely()
         super.onDestroy()
+    }
+
+    private fun updateButtonsUi() {
+        runOnUiThread {
+            val hasRig = stereoRig != null
+            btnCamMode.text = when {
+                !hasRig -> "1-CAM ONLY"
+                useTwoCamVio -> "2-CAM VIO"
+                else -> "1-CAM VIO"
+            }
+            btnCamMode.isEnabled = hasRig
+            btnCreStereo.text = when {
+                creInitializing -> "CREStereo: ..."
+                creEnabled && creReady -> "CREStereo: ON"
+                creEnabled -> "CREStereo: INIT"
+                else -> "CREStereo: OFF"
+            }
+            btnView.text = "VIEW: ${viewMode.label}"
+        }
+    }
+
+    private fun cycleViewMode() {
+        viewMode = when (viewMode) {
+            ViewMode.STEREO -> if (creEnabled || lastCreOutput != null) ViewMode.DEPTH else ViewMode.LG
+            ViewMode.DEPTH -> ViewMode.LG
+            ViewMode.LG -> ViewMode.STEREO
+        }
+        updateButtonsUi()
+    }
+
+    private fun toggleCamMode() {
+        if (stereoRig == null) return
+        useTwoCamVio = !useTwoCamVio
+        if (!useTwoCamVio && creEnabled) {
+            creEnabled = false
+            creStatus = "OFF (needs 2-CAM)"
+            if (viewMode == ViewMode.DEPTH) viewMode = ViewMode.STEREO
+        }
+        updateButtonsUi()
+        camHandler?.post {
+            closeCamera()
+            releaseVio()
+            synchronized(frameLock) {
+                latestWide = null
+                latestUw = null
+            }
+            startVioAndCamera()
+        }
+    }
+
+    private fun toggleCreStereo() {
+        if (creEnabled) {
+            creEnabled = false
+            creStatus = "OFF"
+            if (viewMode == ViewMode.DEPTH) viewMode = ViewMode.STEREO
+            updateButtonsUi()
+            return
+        }
+        val rig = stereoRig
+        if (rig == null || !useTwoCamVio) {
+            creStatus = "Needs 2-CAM stereo rig"
+            runOnUiThread {
+                status.text = "CREStereo requires 2-CAM stereo mode (Wide + Ultrawide)."
+            }
+            return
+        }
+        creEnabled = true
+        viewMode = ViewMode.DEPTH
+        updateButtonsUi()
+
+        if (creReady) {
+            creExec.execute { configureCreRectify(rig) }
+            return
+        }
+        if (creInitializing) return
+        creInitializing = true
+        creStatus = "Preparing model..."
+        updateButtonsUi()
+
+        creExec.execute {
+            try {
+                val modelFile = CreStereoRunner.ensureModel(this) { msg ->
+                    creStatus = msg
+                    runOnUiThread { status.text = "CREStereo: $msg" }
+                }
+                if (destroyed || !creEnabled) {
+                    creInitializing = false
+                    updateButtonsUi()
+                    return@execute
+                }
+                creStatus = "Compiling QNN HTP NPU graph..."
+                runOnUiThread { status.text = "CREStereo: compiling on QNN HTP NPU (cached after 1st run)..." }
+                val rc = CreStereoRunner.init(this, modelFile)
+                if (rc != 0) {
+                    creReady = false
+                    creEnabled = false
+                    creStatus = "Init ERR rc=$rc"
+                    Log.e(TAG, "CREStereo init failed rc=$rc")
+                } else {
+                    creBackend = CreStereoRunner.backendName()
+                    configureCreRectify(rig)
+                    creReady = creRectInfo != null
+                    creStatus = if (creReady) "READY [$creBackend]" else "Rectify ERR"
+                    Log.i(TAG, "CREStereo ready backend=$creBackend rect=$creRectInfo")
+                }
+            } catch (t: Throwable) {
+                creReady = false
+                creEnabled = false
+                creStatus = "ERR: ${t.message ?: t.javaClass.simpleName}"
+                Log.e(TAG, "CREStereo enable failed", t)
+            } finally {
+                creInitializing = false
+                updateButtonsUi()
+            }
+        }
+    }
+
+    private fun configureCreRectify(rig: StereoCameraRig) {
+        val calWide = loadCalibratedWideIntrinsics()
+        creRectInfo = CreStereoRunner.configureRectify(
+            rig = rig,
+            wideW = wideSize.width,
+            wideH = wideSize.height,
+            uwW = uwSize.width,
+            uwH = uwSize.height,
+            calibratedWide = calWide,
+        )
+    }
+
+    private fun loadCalibratedWideIntrinsics(): IntrinsicsGuess? {
+        val f = File(filesDir, "live_intrinsics.json")
+        if (!f.isFile || f.length() < 20L) return null
+        return runCatching {
+            val o = JSONObject(f.readText())
+            val fx = o.optDouble("fx", 0.0)
+            val fy = o.optDouble("fy", 0.0)
+            val cx = o.optDouble("cx", 0.0)
+            val cy = o.optDouble("cy", 0.0)
+            val w = o.optDouble("width", 0.0)
+            val h = o.optDouble("height", 0.0)
+            if (fx <= 10.0 || fy <= 10.0 || w <= 100.0 || h <= 100.0) return@runCatching null
+            val da = o.optJSONArray("dist")
+            val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
+            IntrinsicsGuess(fx, fy, cx, cy, dist, w, h)
+        }.getOrNull()
     }
 
     private fun startRecording() {
@@ -160,333 +409,680 @@ class TrackingSelfTestActivity : Activity() {
         dir.mkdirs()
         sessionDir = dir
         csv = FileOutputStream(File(dir, "frames.csv")).also {
-            it.write("frame,ts_ns,infer_ms,match_ms,kp,matches,inliers,rot_deg,gyro_deg,lg_pairs,lg_ms,jpeg\n".toByteArray())
+            it.write(
+                "frame,ts_ns,mode,vio_init,pos_x,pos_y,pos_z,path_m,speed_mps,kp,lg_pairs,lg_ms,cre_ms,cre_center_m,cre_valid_pct,gyro_deg\n"
+                    .toByteArray(),
+            )
         }
         Log.i(TAG, "self-test recording: " + dir.absolutePath)
     }
 
-    private fun cameraK(): DoubleArray = try {
+    private fun discoverAndStart() {
         val mgr = getSystemService(CameraManager::class.java)
-        val id = mgr.cameraIdList.firstOrNull { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
-        if (id != null) {
-            val c = mgr.getCameraCharacteristics(id)
-            val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            val k = c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
-            if (active != null && k != null && k[0] > 0f && k[2] > 0f && k[3] > 0f) {
-                val sx = 640.0 / active.width(); val sy = 480.0 / active.height()
-                return doubleArrayOf(k[0] * sx, k[1] * sy, k[2] * sx, k[3] * sy)
-            }
-            val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-            val phys = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            if (f != null && phys != null && phys.width > 0f) {
-                val fx = (f / phys.width * 640.0).toDouble()
-                return doubleArrayOf(fx, fx, 320.0, 240.0)
-            }
-        }
-        doubleArrayOf(600.0, 600.0, 320.0, 240.0)
-    } catch (e: Throwable) { doubleArrayOf(600.0, 600.0, 320.0, 240.0) }
+        val settings = AppSettings.load(this)
+        val rig = StereoCameraRig.discover(
+            mgr = mgr,
+            targetFps = settings.targetFps.coerceIn(15, 30),
+            maxLongSide = 960,
+            preferredLogicalId = settings.cameraId,
+        )?.withCalibratedUwIntrinsics(filesDir)
+        stereoRig = rig
+        useTwoCamVio = rig != null
+        updateButtonsUi()
+        startVioAndCamera()
+    }
 
-    private fun initModel() {
-        runOnUiThread { status.text = "Tracking self-test: loading XFeat on NPU..." }
-        try {
-            val model = AssetCopy.ensure(this, "xfeat.tflite", File(filesDir, "xfeat.tflite"))
-            val k = cameraK()
-            val t0 = System.currentTimeMillis()
-            tflite = SpTflite.create(applicationInfo.nativeLibraryDir, model.absolutePath, k[0], k[1], k[2], k[3])
-            Log.i(TAG, "self-test xfeat tflite=" + tflite + " ms=" + (System.currentTimeMillis() - t0))
-        } catch (e: Throwable) {
-            Log.e(TAG, "self-test model failed", e)
+    private fun startVioAndCamera() {
+        val rig = stereoRig
+        val stereoActive = rig != null && useTwoCamVio
+        val stereoVioCam = if (stereoActive && rig?.uwInfo?.guess != null) {
+            StereoVioCamera(
+                uwIntrinsics = rig.uwInfo.guess,
+                tUwFromWide = rig.tUwFromWide,
+                tWideFromUw = rig.tWideFromUw,
+            )
+        } else {
+            null
         }
-        lgBackend = "compiling NPU..."
-        try {
-            val lg = AssetCopy.ensure(this, "lighterglue.tflite", File(filesDir, "lighterglue.tflite"))
-            val t0 = System.currentTimeMillis()
-            SpTflite.setFeatureCap(400)
-            val rc = NativeLib.nativeVioLightGlueInit(applicationInfo.nativeLibraryDir, lg.absolutePath)
-            val qnn = NativeLib.nativeVioLightGlueReady()
-            val ms = System.currentTimeMillis() - t0
-            lgInitOk = (rc == 0)
-            lgBackend = when {
-                rc != 0 -> "ERR rc=" + rc
-                qnn -> "NPU"
-                else -> "CPU"
+
+        // Start full SuperVINS VIO (480 Hz IMU + XFeat + LighterGlue + Ceres) on a background init thread
+        // so camera frames appear immediately while HTP compiles/loads cached graphs.
+        Thread({
+            if (destroyed) return@Thread
+            try {
+                val runner = VioRunner(this, stereoVioCam)
+                runner.start(camHandler ?: Handler(mainLooper))
+                runner.tracking = true
+                synchronized(vioLock) {
+                    if (destroyed) {
+                        runner.release()
+                    } else {
+                        vio?.release()
+                        vio = runner
+                    }
+                }
+                Log.i(TAG, "Self-test VIO started (2-cam=${stereoVioCam != null})")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Self-test VIO start failed", t)
             }
-            lgInitDone = true
-            Log.i("LGSELFTEST", "lighterglue init=" + rc + " qnn=" + qnn + " ms=" + ms)
-        } catch (e: Throwable) {
-            lgInitOk = false
-            lgBackend = "ERR " + (e.message ?: e.javaClass.simpleName)
-            lgInitDone = true
-            Log.e("LGSELFTEST", "lighterglue init failed", e)
+        }, "selftest-vio-init").start()
+
+        openCamera()
+    }
+
+    private fun releaseVio() {
+        val old = synchronized(vioLock) {
+            val v = vio
+            vio = null
+            v
         }
+        try { old?.release() } catch (_: Throwable) {}
+        hasVioPose = false
+        prevLgFeat = null
+        prevLgY = null
+        lgPairData = null
     }
 
     private fun scheduleCameraRetry(reason: String) {
-        if (retryPending || cameraRetries >= 15) {
-            Log.e(TAG, "self-test camera unavailable after " + cameraRetries + " retries: " + reason)
+        if (destroyed || retryPending || cameraRetries >= 10) {
+            Log.e(TAG, "self-test camera unavailable: $reason")
             return
         }
         retryPending = true
         cameraRetries++
-        Log.w(TAG, "self-test camera retry " + cameraRetries + ": " + reason)
-        handler?.postDelayed({
+        Log.w(TAG, "self-test camera retry $cameraRetries: $reason")
+        camHandler?.postDelayed({
             retryPending = false
-            openCamera()
-        }, 1500)
+            if (!destroyed) openCamera()
+        }, 1200)
     }
 
     private fun openCamera() {
-        if (device != null) return
+        if (destroyed || device != null) return
         val mgr = getSystemService(CameraManager::class.java)
-        val id = mgr.cameraIdList.firstOrNull { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
-        if (id == null) {
+        val settings = AppSettings.load(this)
+        val rig = stereoRig
+        val stereoActive = rig != null && useTwoCamVio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+
+        val camId = if (stereoActive) {
+            rig!!.logicalCameraId
+        } else {
+            rig?.widePhysicalId ?: mgr.cameraIdList.firstOrNull {
+                mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            }
+        }
+        if (camId == null) {
             scheduleCameraRetry("no back camera")
             return
         }
-        sensorOrientation = mgr.getCameraCharacteristics(id).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        displayRotation = windowManager.defaultDisplay.rotation
-        val r = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 3)
-        reader = r
-        r.setOnImageAvailableListener({ ir -> onFrame(ir) }, handler)
+
+        val chars = mgr.getCameraCharacteristics(camId)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         @Suppress("DEPRECATION")
+        displayRotation = when (windowManager.defaultDisplay.rotation) {
+            android.view.Surface.ROTATION_90 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+
+        wideSize = if (stereoActive) {
+            rig!!.wideInfo.analysisSizes.firstOrNull { maxOf(it.width, it.height) <= 960 }
+                ?: rig.wideInfo.analysisSizes.lastOrNull()
+                ?: Size(640, 480)
+        } else {
+            Size(640, 480)
+        }
+        uwSize = if (stereoActive) rig!!.uwAnalysisSize else Size(640, 480)
+
+        val wr = ImageReader.newInstance(wideSize.width, wideSize.height, ImageFormat.YUV_420_888, 4)
+        wideReader = wr
+        wr.setOnImageAvailableListener({ ir -> onSensorImage(ir, isUw = false) }, camHandler)
+
+        val uwr = if (stereoActive) {
+            ImageReader.newInstance(uwSize.width, uwSize.height, ImageFormat.YUV_420_888, 4).also {
+                it.setOnImageAvailableListener({ ir -> onSensorImage(ir, isUw = true) }, camHandler)
+            }
+        } else null
+        uwReader = uwr
+
         try {
-        mgr.openCamera(id, object : CameraDevice.StateCallback() {
-            override fun onOpened(d: CameraDevice) {
-                device = d
-                @Suppress("DEPRECATION")
-                try {
-                    d.createCaptureSession(listOf(r.surface), object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            session = s
-                            val req = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                            req.addTarget(r.surface)
-                            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                            req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                            s.setRepeatingRequest(req.build(), null, handler)
-                        }
-                        override fun onConfigureFailed(s: CameraCaptureSession) {
-                            Log.e(TAG, "self-test configure failed")
-                            scheduleCameraRetry("configure failed")
-                        }
-                    }, handler)
-                } catch (e: Exception) {
-                    Log.e(TAG, "self-test session failed", e)
-                    try { d.close() } catch (_: Exception) {}
-                    device = null
+            mgr.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    if (destroyed) {
+                        runCatching { d.close() }
+                        return
+                    }
+                    device = d
+                    cameraRetries = 0
+                    configureSession(d, wr, uwr, if (stereoActive) rig else null, settings)
                 }
-            }
-            override fun onDisconnected(d: CameraDevice) {
-                try { d.close() } catch (_: Exception) {}
-                device = null
-                scheduleCameraRetry("camera disconnected")
-            }
-            override fun onError(d: CameraDevice, error: Int) {
-                Log.e(TAG, "self-test camera error " + error)
-                try { d.close() } catch (_: Exception) {}
-                device = null
-                scheduleCameraRetry("camera error " + error)
-            }
-        }, handler)
+
+                override fun onDisconnected(d: CameraDevice) {
+                    runCatching { d.close() }
+                    device = null
+                    scheduleCameraRetry("camera disconnected")
+                }
+
+                override fun onError(d: CameraDevice, error: Int) {
+                    Log.e(TAG, "self-test camera error $error")
+                    runCatching { d.close() }
+                    device = null
+                    if (error != CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
+                        scheduleCameraRetry("camera error $error")
+                    }
+                }
+            }, camHandler)
         } catch (e: Exception) {
             Log.e(TAG, "self-test openCamera failed", e)
             scheduleCameraRetry("openCamera exception")
         }
     }
 
+    private fun configureSession(
+        d: CameraDevice,
+        wr: ImageReader,
+        uwr: ImageReader?,
+        rig: StereoCameraRig?,
+        settings: AppSettings,
+    ) {
+        try {
+            val cb = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (destroyed || device !== d) {
+                        runCatching { s.close() }
+                        return
+                    }
+                    session = s
+                    val req = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                    req.addTarget(wr.surface)
+                    uwr?.let { req.addTarget(it.surface) }
+                    req.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                    if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching { req.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
+                    }
+                    val inf = rig?.wideInfo
+                    if (inf?.hasStabilizationOff == true) {
+                        req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                    }
+                    if (inf?.hasOisOff == true) {
+                        req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                    }
+                    if (inf?.hasDistortionOff == true) {
+                        req.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
+                    }
+                    if (settings.manualFocus && inf?.manualFocus == true) {
+                        req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                        req.set(CaptureRequest.LENS_FOCUS_DISTANCE, settings.focusDiopters.coerceIn(0f, inf.maxDiopters))
+                    } else {
+                        req.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                    }
+                    if (settings.manualExposure && inf?.manualSensor == true) {
+                        val exp = (settings.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
+                        val iso = inf.isoRange?.clamp(settings.iso) ?: settings.iso
+                        req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                        req.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                        req.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 1_000_000_000L / 30))
+                        SamsungCameraVendor.applyExposure(req, exp, iso)
+                    } else {
+                        req.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    }
+                    s.setRepeatingRequest(req.build(), null, camHandler)
+                    Log.i(TAG, "Self-test session active: wide=${wideSize.width}x${wideSize.height}" +
+                        if (uwr != null) " + uw=${uwSize.width}x${uwSize.height}" else " (1-cam)")
+                    if (creReady && rig != null) {
+                        creExec.execute { configureCreRectify(rig) }
+                    }
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    Log.e(TAG, "self-test configure failed")
+                    scheduleCameraRetry("configure failed")
+                }
+            }
+
+            if (rig != null && uwr != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val outputs = listOf(
+                    OutputConfiguration(wr.surface).apply { setPhysicalCameraId(rig.widePhysicalId) },
+                    OutputConfiguration(uwr.surface).apply { setPhysicalCameraId(rig.uwPhysicalId) },
+                )
+                val exec = java.util.concurrent.Executor { r -> camHandler?.post(r) }
+                d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, exec, cb))
+            } else {
+                @Suppress("DEPRECATION")
+                d.createCaptureSession(listOf(wr.surface), cb, camHandler)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "self-test session setup failed", e)
+            runCatching { d.close() }
+            device = null
+            scheduleCameraRetry("session exception")
+        }
+    }
+
     private fun closeCamera() {
         try { session?.close() } catch (_: Exception) {}
         try { device?.close() } catch (_: Exception) {}
-        try { reader?.close() } catch (_: Exception) {}
-        session = null; device = null; reader = null
+        try { wideReader?.close() } catch (_: Exception) {}
+        try { uwReader?.close() } catch (_: Exception) {}
+        session = null
+        device = null
+        wideReader = null
+        uwReader = null
     }
 
-    private fun onFrame(ir: ImageReader) {
-        val img = try { ir.acquireLatestImage() } catch (e: IllegalStateException) { null } ?: return
-        if (!busy.compareAndSet(false, true)) { img.close(); return }
-        val w = img.width; val h = img.height
+    private fun extractYuv(img: Image): YuvSnapshot {
         val planes = img.planes
-        val yp = planes[0]
-        val y = ByteArray(w * h)
-        for (row in 0 until h) { yp.buffer.position(row * yp.rowStride); yp.buffer.get(y, row * w, w) }
-        val up = planes[1].buffer.duplicate().also { it.rewind() }
-        val u = ByteArray(up.remaining()); up.get(u)
-        val vp = planes[2].buffer.duplicate().also { it.rewind() }
-        val v = ByteArray(vp.remaining()); vp.get(v)
-        val uvStride = planes[1].rowStride
-        val uvPixelStride = planes[1].pixelStride
-        val rgb = YuvRgb.toRgb(y, u, v, w, h, w, uvStride, uvPixelStride, 640, 480)
-        img.close()
-        frames++
-        handler?.post {
-            try {
-                val g0 = gyroAngle
-                val spHandle = tflite
-                if (!isValidTfliteHandle(spHandle)) {
-                    val bmp = drawPreviewOnly(y, w, h)
-                    runOnUiThread { image.setImageBitmap(bmp) }
-                    return@post
+        val yBuf = planes[0].buffer.duplicate().apply { rewind() }
+        val uBuf = planes[1].buffer.duplicate().apply { rewind() }
+        val vBuf = planes[2].buffer.duplicate().apply { rewind() }
+        val yBytes = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
+        val uBytes = ByteArray(uBuf.remaining()).also { uBuf.get(it) }
+        val vBytes = ByteArray(vBuf.remaining()).also { vBuf.get(it) }
+        return YuvSnapshot(
+            y = yBytes,
+            u = uBytes,
+            v = vBytes,
+            yStride = planes[0].rowStride,
+            uvStride = planes[1].rowStride,
+            uvPixStride = planes[1].pixelStride,
+            width = img.width,
+            height = img.height,
+            timestampNs = img.timestamp,
+        )
+    }
+
+    private fun onSensorImage(ir: ImageReader, isUw: Boolean) {
+        val img = try { ir.acquireLatestImage() } catch (_: IllegalStateException) { null } ?: return
+        val snap = try {
+            extractYuv(img)
+        } finally {
+            img.close()
+        }
+
+        val nowNs = System.nanoTime()
+        val pairedWide: YuvSnapshot?
+        val pairedUw: YuvSnapshot?
+        synchronized(frameLock) {
+            if (isUw) {
+                latestUw = snap
+                uwFrames++
+            } else {
+                latestWide = snap
+                wideFrames++
+            }
+            if (lastFpsCheckNs == 0L) lastFpsCheckNs = nowNs
+            val dtSec = (nowNs - lastFpsCheckNs) * 1e-9
+            if (dtSec >= 1.0) {
+                wideFps = (wideFrames - lastWideCount) / dtSec
+                uwFps = (uwFrames - lastUwCount) / dtSec
+                lastWideCount = wideFrames
+                lastUwCount = uwFrames
+                lastFpsCheckNs = nowNs
+            }
+            pairedWide = latestWide
+            pairedUw = latestUw
+        }
+
+        // Feed the active VIO sensor (Ultrawide in 2-CAM mode, Wide in 1-CAM mode).
+        val v = synchronized(vioLock) { vio }
+        if (v != null && v.tracking) {
+            val stereoVio = v.stereoVioCamera != null
+            if (stereoVio && isUw) {
+                v.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+            } else if (!stereoVio && !isUw) {
+                v.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+            }
+            // Query IMU-propagated pose on every Wide frame (expressed in Wide world coordinates).
+            if (!isUw) {
+                val omega = DoubleArray(3)
+                val vel = DoubleArray(3)
+                val rawPose = v.getPoseAndTwistAtFrame(snap.timestampNs, omega, vel)
+                if (rawPose != null) {
+                    val poseWide = v.stereoVioCamera?.let {
+                        StereoCameraRig.transformPoseUwToWide(rawPose, it.tWideFromUw)
+                    } ?: rawPose
+                    val rigid = RigidPose.fromRowMajor16(poseWide, 1.0)
+                    if (rigid != null) {
+                        lastVioPos = rigid.cameraCentre()
+                        hasVioPose = true
+                    }
                 }
-                val res = SpTflite.run(spHandle, y) ?: return@post
-                if (lgInitDone && lgInitOk) try {
-                    val feat = SpTflite.features(spHandle, y)
-                    if (feat != null && feat.isNotEmpty()) {
-                        val n = feat[0].toInt()
-                        val curKp = feat.copyOfRange(1, 1 + n * 2)
-                        val curD = feat.copyOfRange(1 + n * 2, 1 + n * 2 + n * 64)
-                        val pf = prevFeat
-                        if (pf != null && pf.isNotEmpty()) {
-                            val pn = pf[0].toInt()
+            }
+        }
+
+        // Dispatch async CREStereo inference whenever enabled and both Wide + UW frames are paired.
+        if (creEnabled && creReady && pairedWide != null && pairedUw != null) {
+            val dtMs = abs(pairedWide.timestampNs - pairedUw.timestampNs) * 1e-6
+            if (dtMs <= 45.0 && creBusy.compareAndSet(false, true)) {
+                creExec.execute {
+                    try {
+                        val out = CreStereoRunner.infer(
+                            pairedWide.y, pairedWide.u, pairedWide.v,
+                            pairedWide.yStride, pairedWide.uvStride, pairedWide.uvPixStride,
+                            pairedUw.y, pairedUw.u, pairedUw.v,
+                            pairedUw.yStride, pairedUw.uvStride, pairedUw.uvPixStride,
+                        )
+                        if (out != null) {
+                            lastCreOutput = out
+                            creFrameCount++
+                            creStatus = String.format(
+                                Locale.US, "[%s] %.0fms (rect %.1fms) · center %.1fcm · med %.1fcm · %.0f%%",
+                                creBackend, out.inferMs, out.rectifyMs,
+                                out.centerDepthM * 100.0, out.medianDepthM * 100.0, out.validPct,
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "CREStereo infer failed", t)
+                    } finally {
+                        creBusy.set(false)
+                    }
+                }
+            }
+        }
+
+        // Render preview + telemetry at UI cadence on background render executor.
+        if (!isUw && renderBusy.compareAndSet(false, true)) {
+            val wSnap = pairedWide ?: snap
+            val uSnap = pairedUw
+            renderExec.execute {
+                try {
+                    renderFrameAndHud(wSnap, uSnap)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "self-test render failed", t)
+                } finally {
+                    renderBusy.set(false)
+                }
+            }
+        }
+    }
+
+    private fun renderFrameAndHud(wide: YuvSnapshot, uw: YuvSnapshot?) {
+        val v = synchronized(vioLock) { vio }
+        val vioSnap = if (v?.stereoVioCamera != null && uw != null) uw else wide
+
+        // Update optional LighterGlue match pairs from VioRunner's latest XFeat packet when viewing LG.
+        if (viewMode == ViewMode.LG && v != null && NativeLib.nativeVioLightGlueReady()) {
+            val feat = v.lastFeaturePacked
+            val fts = v.lastFeatureTimestampNs
+            if (feat != null && feat.isNotEmpty() && fts != lastLgFeatTs) {
+                lastLgFeatTs = fts
+                val n = feat[0].toInt()
+                if (n > 0 && feat.size >= 1 + n * 2 + n * 64) {
+                    val curKp = feat.copyOfRange(1, 1 + n * 2)
+                    val curD = feat.copyOfRange(1 + n * 2, 1 + n * 2 + n * 64)
+                    val pf = prevLgFeat
+                    if (pf != null && pf.isNotEmpty()) {
+                        val pn = pf[0].toInt()
+                        if (pn > 0 && pf.size >= 1 + pn * 2 + pn * 64) {
                             val prevKp = pf.copyOfRange(1, 1 + pn * 2)
                             val prevD = pf.copyOfRange(1 + pn * 2, 1 + pn * 2 + pn * 64)
                             val t0 = System.nanoTime()
                             val pr = NativeLib.nativeVioLightGlueMatch(prevKp, prevD, curKp, curD)
                             lgMs = (System.nanoTime() - t0) / 1e6
                             lgPairs = pr?.getOrNull(0) ?: 0
-                            // Keep the pair indices and both keypoint sets for the
-                            // side-by-side LightGlue view.
-                            lgPrevY = lastFrameY?.copyOf()
-                            lgPrevKp = prevKp.copyOf()
-                            lgCurKp = curKp.copyOf()
+                            lgPrevKp = prevKp
+                            lgCurKp = curKp
                             lgPairData = pr
-                            Log.i("LGSELFTEST", "kp=" + n + " pairs=" + lgPairs + " ms=" + String.format(java.util.Locale.ROOT, "%.1f", lgMs))
                         }
-                        prevFeat = feat
                     }
-                } catch (e: Throwable) {
-                    Log.e("LGSELFTEST", "match failed", e)
+                    prevLgFeat = feat
                 }
-                val kpN = res[2].toInt(); val matchN = res[3].toInt(); val inl = res[4].toInt()
-                val rot = res[5]; val shownM = res[6].toInt()
-                totalInfer += res[0]; totalMatch += res[1]
-                lastKp = kpN; lastMatches = matchN; lastInliers = inl; lastRot = rot
-                val gyroDeg = (gyroAngle - g0) * 180.0 / Math.PI
-                val jpeg = encodeJpeg(y, w, h)
-                val name = "f%05d.jpg".format(saved)
-                File(sessionDir, name).writeBytes(jpeg)
-                csv?.write((saved.toString() + "," + System.nanoTime() + "," + String.format(java.util.Locale.ROOT, "%.1f", res[0]) + "," +
-                    String.format(java.util.Locale.ROOT, "%.1f", res[1]) + "," + kpN + "," + matchN + "," + inl + "," +
-                    String.format(java.util.Locale.ROOT, "%.3f", rot) + "," + String.format(java.util.Locale.ROOT, "%.3f", gyroDeg) + "," +
-                    lgPairs + "," + String.format(java.util.Locale.ROOT, "%.1f", lgMs) + "," + name + "\n").toByteArray())
-                if (saved % 10 == 0) csv?.flush()
-                saved++
-                lastFrameY = y.copyOf()
-                var bmp = if (showLgView) drawLgFrame(y, w, h) ?: drawFrame(y, w, h, res, kpN, shownM) else drawFrame(y, w, h, res, kpN, shownM)
+            }
+        }
+
         val auto = ((sensorOrientation - displayRotation + 360) % 360 + 360) % 360
         val dispRot = (auto + manualRot) % 360
-        if (dispRot != 0) {
-            val m = android.graphics.Matrix().apply { postRotate(dispRot.toFloat()) }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            bmp.recycle()
-            bmp = rotated
-        }
-                runOnUiThread {
-                    image.setImageBitmap(bmp)
-                    val n = if (saved > 0) saved else 1
-                    status.text = buildString {
-                        append("Tracking self-test   frames ").append(frames).append("   saved ").append(saved)
-                        append("\nkeypoints ").append(kpN).append("   matches ").append(matchN).append("   inliers ").append(inl)
-                        append("\ninfer ").append(String.format("%.1f", totalInfer / n)).append(" ms   match ").append(String.format("%.1f", totalMatch / n)).append(" ms")
-                        append("   rot ").append(String.format("%.1f", rot)).append(" deg   gyro ").append(String.format("%.1f", gyroDeg)).append(" deg")
-                        append("\nLightGlue [").append(lgBackend).append("]: ").append(lgPairs).append(" pairs   ").append(String.format("%.1f", lgMs)).append(" ms")
-                        append("\nrecording: ").append(sessionDir?.name ?: "?")
-                    }
+
+        val bmp = when (viewMode) {
+            ViewMode.DEPTH -> {
+                val cre = lastCreOutput
+                if (cre != null) {
+                    drawCreStereoPanels(cre, dispRot)
+                } else {
+                    drawStereoOrSingleView(wide, uw, v, dispRot)
                 }
-            } catch (e: Exception) {
-                failed++
-                Log.e(TAG, "self-test frame failed", e)
-            } finally {
-                busy.set(false)
+            }
+            ViewMode.LG -> {
+                drawLgPanels(vioSnap, dispRot) ?: drawStereoOrSingleView(wide, uw, v, dispRot)
+            }
+            ViewMode.STEREO -> {
+                drawStereoOrSingleView(wide, uw, v, dispRot)
+            }
+        }
+
+        // Save compact 640x480 Y copy for LG side-by-side prev frame.
+        val y640 = VioRunner.bilinearDownsampleY(vioSnap.y, vioSnap.yStride, vioSnap.width, vioSnap.height, 640, 480)
+        prevLgY = y640
+        prevLgW = 640
+        prevLgH = 480
+
+        // Record CSV row.
+        val cre = lastCreOutput
+        val modeTag = if (v?.stereoVioCamera != null) "2cam_uw" else "1cam_wide"
+        val vioInit = if (v?.initialized == true) 1 else 0
+        val pathM = v?.traveledMeters() ?: 0.0
+        val speedMps = v?.velocityNorm()?.takeIf { it.isFinite() } ?: 0.0
+        val kpN = v?.lastDetN ?: 0
+        val gyroDeg = gyroAngle * 180.0 / Math.PI
+        runCatching {
+            csv?.write(
+                String.format(
+                    Locale.US,
+                    "%d,%d,%s,%d,%.4f,%.4f,%.4f,%.4f,%.3f,%d,%d,%.1f,%.1f,%.4f,%.1f,%.2f\n",
+                    saved, wide.timestampNs, modeTag, vioInit,
+                    lastVioPos[0], lastVioPos[1], lastVioPos[2],
+                    pathM, speedMps, kpN, lgPairs, lgMs,
+                    cre?.inferMs ?: 0.0, cre?.centerDepthM ?: 0.0, cre?.validPct ?: 0.0, gyroDeg,
+                ).toByteArray(),
+            )
+            if (++saved % 15 == 0) csv?.flush()
+        }
+
+        val rig = stereoRig
+        val hudText = buildString {
+            if (rig != null && useTwoCamVio) {
+                append(String.format(Locale.US, "2-CAM VIO [UW 120° · %.2fmm]  W:%.0ffps UW:%.0ffps", rig.baselineMm, wideFps, uwFps))
+            } else {
+                append(String.format(Locale.US, "1-CAM VIO [WIDE]  W:%.0ffps", wideFps))
+            }
+            val vioState = when {
+                v == null -> "STARTING..."
+                v.initialized -> String.format(
+                    Locale.US, "TRACKING  pos=(%.2f,%.2f,%.2f)m  path=%.2fm  v=%.2fm/s",
+                    lastVioPos[0], lastVioPos[1], lastVioPos[2], pathM, speedMps,
+                )
+                v.initReadyToMove() -> "INIT (move phone gently)"
+                else -> "INIT (hold / move for parallax)"
+            }
+            append("\nVIO: ").append(vioState)
+            append(String.format(
+                Locale.US, "\nXFeat: %d kp (%.1fms)  Ceres: %.1fms  LG: %d pairs (%.1fms)",
+                kpN, v?.tFeatMs ?: 0.0, v?.tFeedMs ?: 0.0, lgPairs, lgMs,
+            ))
+            append("\nCREStereo: ").append(creStatus)
+        }
+
+        runOnUiThread {
+            if (!destroyed) {
+                image.setImageBitmap(bmp)
+                status.text = hudText
             }
         }
     }
 
-    private fun encodeJpeg(y: ByteArray, w: Int, h: Int): ByteArray {
-        val nv21 = ByteArray(w * h + w * h / 2)
-        System.arraycopy(y, 0, nv21, 0, w * h)
-        java.util.Arrays.fill(nv21, w * h, nv21.size, 0x80.toByte())
-        val bos = ByteArrayOutputStream(128 * 1024)
-        YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 85, bos)
-        return bos.toByteArray()
+    private fun rotateBitmap(src: Bitmap, deg: Int): Bitmap {
+        if (deg % 360 == 0) return src
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+        src.recycle()
+        return out
     }
 
-    private fun drawPreviewOnly(y: ByteArray, w: Int, h: Int): Bitmap {
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val px = IntArray(w * h)
-        for (i in 0 until w * h) {
+    private fun yuvToGrayBitmap(snap: YuvSnapshot, dstW: Int, dstH: Int): Bitmap {
+        val y = VioRunner.bilinearDownsampleY(snap.y, snap.yStride, snap.width, snap.height, dstW, dstH)
+        val bmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val px = IntArray(dstW * dstH)
+        for (i in 0 until dstW * dstH) {
             val v = y[i].toInt() and 0xff
             px[i] = (0xff shl 24) or (v shl 16) or (v shl 8) or v
         }
-        bmp.setPixels(px, 0, w, 0, 0, w, h)
+        bmp.setPixels(px, 0, dstW, 0, 0, dstW, dstH)
         return bmp
     }
 
-    /** Side-by-side previous/current frame with the actual LightGlue pairs drawn across. */
-    private fun drawLgFrame(cur: ByteArray, w: Int, h: Int): Bitmap? {
-        val prev = lgPrevY ?: return null
+    private fun combineSideBySide(left: Bitmap, right: Bitmap, leftTitle: String, rightTitle: String): Bitmap {
+        val w = left.width
+        val h = left.height
+        val out = Bitmap.createBitmap(w * 2, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        c.drawBitmap(left, 0f, 0f, null)
+        c.drawBitmap(right, w.toFloat(), 0f, null)
+        left.recycle()
+        right.recycle()
+        val div = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(56, 189, 248); strokeWidth = 2.5f; style = Paint.Style.STROKE
+        }
+        val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 18f; isFakeBoldText = true
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
+        }
+        c.drawLine(w.toFloat(), 0f, w.toFloat(), h.toFloat(), div)
+        c.drawText(leftTitle, 10f, 24f, label)
+        c.drawText(rightTitle, w + 10f, 24f, label)
+        return out
+    }
+
+    private fun drawStereoOrSingleView(wide: YuvSnapshot, uw: YuvSnapshot?, v: VioRunner?, dispRot: Int): Bitmap {
+        val kp = v?.lastKp
+        val uwDrivesVio = v?.stereoVioCamera != null
+        val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(0, 255, 190); style = Paint.Style.FILL
+        }
+
+        fun renderEye(snap: YuvSnapshot, drawKp: Boolean): Bitmap {
+            val b = yuvToGrayBitmap(snap, 320, 240)
+            if (drawKp && kp != null) {
+                val c = Canvas(b)
+                var i = 0
+                while (i + 1 < kp.size) {
+                    c.drawCircle(kp[i] * 0.5f, kp[i + 1] * 0.5f, 2.2f, dot)
+                    i += 2
+                }
+            }
+            return rotateBitmap(b, dispRot)
+        }
+
+        if (uw != null && useTwoCamVio) {
+            val left = renderEye(wide, !uwDrivesVio)
+            val right = renderEye(uw, uwDrivesVio)
+            return combineSideBySide(
+                left, right,
+                "Wide ${wide.width}x${wide.height}",
+                "UW 120° (VIO) ${uw.width}x${uw.height}",
+            )
+        }
+        return renderEye(wide, true)
+    }
+
+    private fun drawCreStereoPanels(out: CreStereoRunner.FrameOutput, dispRot: Int): Bitmap {
+        val w = CreStereoRunner.WIDTH
+        val h = CreStereoRunner.HEIGHT
+        val rgbBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val depthBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val rgbPx = IntArray(w * h)
+        val depthPx = IntArray(w * h)
+        val rgb = out.rectLeftRgb
+        val depth = out.depthMeters
+        for (i in 0 until w * h) {
+            val si = i * 3
+            val r = rgb[si].toInt() and 0xff
+            val g = rgb[si + 1].toInt() and 0xff
+            val b = rgb[si + 2].toInt() and 0xff
+            rgbPx[i] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+            depthPx[i] = CreStereoRunner.depthToColorArgb(depth[i])
+        }
+        rgbBmp.setPixels(rgbPx, 0, w, 0, 0, w, h)
+        depthBmp.setPixels(depthPx, 0, w, 0, 0, w, h)
+
+        val rotRgb = rotateBitmap(rgbBmp, dispRot)
+        val rotDepth = rotateBitmap(depthBmp, dispRot)
+        val centerTxt = if (out.centerDepthM > 0.0) {
+            String.format(Locale.US, "%.1f cm", out.centerDepthM * 100.0)
+        } else {
+            "-- cm"
+        }
+        val leftLabel = if (creRectInfo?.leftIsUw == true) "Rectified UW" else "Rectified Wide"
+        val combined = combineSideBySide(
+            rotRgb, rotDepth,
+            leftLabel,
+            "Depth [$creBackend] $centerTxt",
+        )
+        // Draw center crosshairs on both panels.
+        val c = Canvas(combined)
+        val cross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; strokeWidth = 2f; style = Paint.Style.STROKE
+        }
+        val pw = combined.width / 2f
+        val ph = combined.height.toFloat()
+        val cy = ph / 2f
+        c.drawLine(pw / 2f - 10f, cy, pw / 2f + 10f, cy, cross)
+        c.drawLine(pw / 2f, cy - 10f, pw / 2f, cy + 10f, cross)
+        c.drawLine(pw + pw / 2f - 10f, cy, pw + pw / 2f + 10f, cy, cross)
+        c.drawLine(pw + pw / 2f, cy - 10f, pw + pw / 2f, cy + 10f, cross)
+        return combined
+    }
+
+    private fun drawLgPanels(curSnap: YuvSnapshot, dispRot: Int): Bitmap? {
+        val prev = prevLgY ?: return null
         val pk = lgPrevKp ?: return null
         val ck = lgCurKp ?: return null
         val pairs = lgPairData ?: return null
         val count = pairs.getOrNull(0) ?: 0
         if (count <= 0) return null
 
+        val w = 320
+        val h = 240
+        val curY = VioRunner.bilinearDownsampleY(curSnap.y, curSnap.yStride, curSnap.width, curSnap.height, w, h)
+        val prevSmall = VioRunner.bilinearDownsampleY(prev, prevLgW, prevLgW, prevLgH, w, h)
+
         val bmp = Bitmap.createBitmap(w * 2, h, Bitmap.Config.ARGB_8888)
         val px = IntArray(w * 2 * h)
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val lv = prev[y * w + x].toInt() and 0xff
-                px[y * w * 2 + x] = (0xff shl 24) or (lv shl 16) or (lv shl 8) or lv
-                val rv = cur[y * w + x].toInt() and 0xff
-                px[y * w * 2 + w + x] = (0xff shl 24) or (rv shl 16) or (rv shl 8) or rv
+        for (yy in 0 until h) {
+            for (xx in 0 until w) {
+                val lv = prevSmall[yy * w + xx].toInt() and 0xff
+                px[yy * w * 2 + xx] = (0xff shl 24) or (lv shl 16) or (lv shl 8) or lv
+                val rv = curY[yy * w + xx].toInt() and 0xff
+                px[yy * w * 2 + w + xx] = (0xff shl 24) or (rv shl 16) or (rv shl 8) or rv
             }
         }
         bmp.setPixels(px, 0, w * 2, 0, 0, w * 2, h)
         val c = Canvas(bmp)
-        val green = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 255, 140); style = Paint.Style.STROKE; strokeWidth = 2f }
-        val yellow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 220, 60); style = Paint.Style.STROKE; strokeWidth = 2f }
-        val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textSize = 22f; style = Paint.Style.FILL
-            setShadowLayer(3f, 1f, 1f, Color.BLACK)
-        }
+        val green = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 255, 140); style = Paint.Style.STROKE; strokeWidth = 1.6f }
+        val yellow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 220, 60); style = Paint.Style.STROKE; strokeWidth = 1.4f }
         c.drawLine(w.toFloat(), 0f, w.toFloat(), h.toFloat(), green)
-        c.drawText("previous", 12f, 26f, label)
-        c.drawText("current  pairs=" + count, w + 12f, 26f, label)
         for (i in 0 until count) {
             val a = pairs[1 + i * 2]
             val b = pairs[2 + i * 2]
-            if (a < 0 || b < 0) continue
-            if (a * 2 + 1 >= pk.size || b * 2 + 1 >= ck.size) continue
-            val x0 = pk[a * 2]; val y0 = pk[a * 2 + 1]
-            val x1 = ck[b * 2]; val y1 = ck[b * 2 + 1]
-            c.drawCircle(x0, y0, 3f, green)
-            c.drawCircle(w + x1, y1, 3f, green)
+            if (a < 0 || b < 0 || a * 2 + 1 >= pk.size || b * 2 + 1 >= ck.size) continue
+            val x0 = pk[a * 2] * 0.5f; val y0 = pk[a * 2 + 1] * 0.5f
+            val x1 = ck[b * 2] * 0.5f; val y1 = ck[b * 2 + 1] * 0.5f
+            c.drawCircle(x0, y0, 2.2f, green)
+            c.drawCircle(w + x1, y1, 2.2f, green)
             c.drawLine(x0, y0, w + x1, y1, yellow)
         }
-        return bmp
-    }
-
-    private fun drawFrame(y: ByteArray, w: Int, h: Int, res: FloatArray, kpN: Int, shownM: Int): Bitmap {
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val px = IntArray(w * h)
-        for (i in 0 until w * h) {
-            val v = y[i].toInt() and 0xff
-            px[i] = (0xff shl 24) or (v shl 16) or (v shl 8) or v
-        }
-        bmp.setPixels(px, 0, w, 0, 0, w, h)
-        val c = Canvas(bmp)
-        val green = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 255, 140); style = Paint.Style.STROKE; strokeWidth = 3f }
-        val yellow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 220, 60); style = Paint.Style.STROKE; strokeWidth = 2f }
-        var p = 7
-        for (i in 0 until kpN) { c.drawCircle(res[p], res[p + 1], 5f, green); p += 3 }
-        for (i in 0 until shownM) {
-            c.drawLine(res[p], res[p + 1], res[p + 2], res[p + 3], yellow); p += 4
-        }
-        return bmp
+        return rotateBitmap(bmp, dispRot)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 9 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) handler!!.post { openCamera() }
+        if (requestCode == 9 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            camHandler?.post { discoverAndStart() }
+        }
     }
 
-    companion object { private const val TAG = "EasyScanner" }
+    companion object {
+        private const val TAG = "EasyScanner"
+    }
 }
