@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -29,6 +30,8 @@ constexpr int N_FULL = W_FULL * H_FULL;
 constexpr int N_HALF = W_HALF * H_HALF;
 
 struct CreStereoEngine {
+  std::vector<uint8_t> modelBytes;
+  bool iter4Int32Patched = false;
   TfLiteModel* model = nullptr;
   TfLiteInterpreter* interp = nullptr;
   TfLiteDelegate* qnn = nullptr;
@@ -187,13 +190,11 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
   //   1. Nodes 530..884: LinearAttention (contains 1/eps and Rank-6 reshapes that overflow HTP FP16).
   //   2. 4 tiny convex_upsample tails (2348..2362, 3868..3882, 8150..8165, 12431..12442) where HTP FP16
   //      saturates to 65504*2 = 131008.0 px.
-  //   3. 20 iter4 bilinear-sampler index/GatherV2 clusters (20 nodes each = 400 nodes): iter4 flattens
-  //      62x82 = 5084 feature indices in float before Cast->int32; IEEE-754 FP16 only represents exact
-  //      integers up to 2048 (step 2 above 2048, step 4 above 4096) and rounds 5083 UP to 5084 ->
-  //      out-of-bounds GatherV2 DMA crash (QNN Error 1100) plus massive iterative flow drift.
-  // Skipping these 813 nodes keeps 11,630 / 12,443 nodes (93.5%) on Hexagon HTP NPU (~700 ms/frame,
-  // 0.03 px agreement with CPU FP32 across bright & dark scenes, zero DMA errors, ~7.7 s cold compile
-  // cached to disk for <1 s warm reload).
+  //   3. When iter4's 20 GatherV2 index blocks are patched in-memory to INT32 (patchCreStereoIter4Int32),
+  //      ALL 80 heavy [1,60,80,256] GatherV2 ops stay on Hexagon HTP NPU (10 partitions, 12,030 / 12,443
+  //      = 96.7% NPU -> ~285 ms/frame with kHtpOptimizeForInference, 0.03 px agreement with CPU FP32,
+  //      cached to disk for <1 s warm reload). If an unrecognized model variant wasn't patched, fall back
+  //      to skipping the 20 iter4 gather clusters too (50 partitions, ~700 ms).
   static constexpr int kIter4GatherClusters[20][2] = {
       {8190, 8209},   {8407, 8426},   {8616, 8635},   {8833, 8852},   {9042, 9061},
       {9259, 9278},   {9468, 9487},   {9685, 9704},   {9894, 9913},   {10111, 10130},
@@ -201,22 +202,28 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
       {11389, 11408}, {11598, 11617}, {11815, 11834}, {12024, 12043}, {12241, 12260},
   };
   std::vector<int> htpSkipNodes;
-  htpSkipNodes.reserve(820);
+  htpSkipNodes.reserve(e->iter4Int32Patched ? 420 : 820);
   for (int i = 530; i < 885; ++i) htpSkipNodes.push_back(i);
   for (int i = 2348; i <= 2362; ++i) htpSkipNodes.push_back(i);
   for (int i = 3868; i <= 3882; ++i) htpSkipNodes.push_back(i);
   for (int i = 8150; i <= 8165; ++i) htpSkipNodes.push_back(i);
-  for (const auto& c : kIter4GatherClusters) {
-    for (int i = c[0]; i <= c[1]; ++i) htpSkipNodes.push_back(i);
+  if (!e->iter4Int32Patched) {
+    for (const auto& c : kIter4GatherClusters) {
+      for (int i = c[0]; i <= c[1]; ++i) htpSkipNodes.push_back(i);
+    }
   }
   for (int i = 12431; i <= 12442; ++i) htpSkipNodes.push_back(i);
+
+  const auto optStrat = e->iter4Int32Patched ? kHtpOptimizeForInference : kHtpOptimizeForPrepare;
+  const bool foldRelu = e->iter4Int32Patched;
+  const char* tokenBase = e->iter4Int32Patched ? "crestereo_htp_int32_opt_v5" : "crestereo_htp_fp16safe_v4";
 
   // Tier 1: QNN Hexagon HTP FP16 NPU (Unsigned PD — Snapdragon 8 Gen 2 / Fold5).
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_htp_fp16safe_v4";
+    std::string token(tokenBase);
     qopt.library_path = backend.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -224,9 +231,9 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpUnsignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
+    qopt.htp_options.optimization_strategy = optStrat;
     qopt.htp_options.useConvHmx = true;
-    qopt.htp_options.useFoldRelu = false;
+    qopt.htp_options.useFoldRelu = foldRelu;
     qopt.skip_options.skip_delegate_node_ids = htpSkipNodes.data();
     qopt.skip_options.skip_delegate_node_ids_nr = (uint32_t)htpSkipNodes.size();
     qopt.log_level = kLogLevelWarn;
@@ -237,7 +244,7 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = "crestereo_htp_fp16safe_v4_signed";
+    std::string token = std::string(tokenBase) + "_signed";
     qopt.library_path = backend.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -245,9 +252,9 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpSignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForPrepare;
+    qopt.htp_options.optimization_strategy = optStrat;
     qopt.htp_options.useConvHmx = true;
-    qopt.htp_options.useFoldRelu = false;
+    qopt.htp_options.useFoldRelu = foldRelu;
     qopt.skip_options.skip_delegate_node_ids = htpSkipNodes.data();
     qopt.skip_options.skip_delegate_node_ids_nr = (uint32_t)htpSkipNodes.size();
     qopt.log_level = kLogLevelWarn;
@@ -586,6 +593,188 @@ bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
   return changed;
 }
 
+// In-memory TFLite flatbuffer patcher for Qualcomm AI Hub CREStereo v0.67.0:
+// Moves the 4 Cast(float32->int32) ops in each of the 20 iter4 bilinear-sampler clusters BEFORE
+// Mul(y, 82) + Add(x) so flat gather indices (0..5083) stay exact INT32 on Hexagon HTP instead of
+// losing precision above 2048 in FP16 (which caused DMA Error 1100 and forced 80 GatherV2 ops to CPU).
+bool patchCreStereoIter4Int32(std::vector<uint8_t>& buf) {
+  auto rdU32 = [&](size_t o) -> uint32_t { uint32_t v; std::memcpy(&v, buf.data() + o, 4); return v; };
+  auto rdI32 = [&](size_t o) -> int32_t { int32_t v; std::memcpy(&v, buf.data() + o, 4); return v; };
+  auto rdU16 = [&](size_t o) -> uint16_t { uint16_t v; std::memcpy(&v, buf.data() + o, 2); return v; };
+  auto wrU32 = [&](size_t o, uint32_t v) { std::memcpy(buf.data() + o, &v, 4); };
+  auto wrI32 = [&](size_t o, int32_t v) { std::memcpy(buf.data() + o, &v, 4); };
+  auto fieldOff = [&](size_t tbl, int fi) -> size_t {
+    size_t vt = tbl - (size_t)rdI32(tbl);
+    uint16_t vlen = rdU16(vt);
+    size_t pos = 4 + 2 * (size_t)fi;
+    if (pos >= vlen) return 0;
+    uint16_t fo = rdU16(vt + pos);
+    return fo ? (tbl + fo) : 0;
+  };
+  auto vec = [&](size_t tbl, int fi) -> std::pair<uint32_t, size_t> {
+    size_t fo = fieldOff(tbl, fi);
+    if (!fo) return {0, 0};
+    size_t v = fo + rdU32(fo);
+    return {rdU32(v), v + 4};
+  };
+
+  if (buf.size() < 64) return false;
+  const size_t root = rdU32(0);
+  const auto opcVec = vec(root, 1);
+  const auto bufVec = vec(root, 4);
+  const auto sgVec = vec(root, 2);
+  if (sgVec.first < 1) return false;
+  std::vector<int32_t> opcodes(opcVec.first);
+  for (uint32_t i = 0; i < opcVec.first; ++i) {
+    size_t t = opcVec.second + 4 * i + rdU32(opcVec.second + 4 * i);
+    size_t f3 = fieldOff(t, 3), f0 = fieldOff(t, 0);
+    opcodes[i] = f3 ? rdI32(f3) : (f0 ? (int32_t)buf[f0] : 0);
+  }
+  const size_t sg = sgVec.second + rdU32(sgVec.second);
+  const auto tVec = vec(sg, 0);
+  const auto opsVec = vec(sg, 3);
+  const size_t tBase = tVec.second;
+  const size_t opsBase = opsVec.second;
+  if (opsVec.first != 12443 || tVec.first <= 216) return false;
+
+  // Verify constant tensor 216 is float32(82.0).
+  const size_t t216 = tBase + 4 * 216 + rdU32(tBase + 4 * 216);
+  const size_t fbi = fieldOff(t216, 2);
+  if (!fbi) return false;
+  const uint32_t bi216 = rdU32(fbi);
+  if (bi216 >= bufVec.first) return false;
+  const size_t b216 = bufVec.second + 4 * bi216 + rdU32(bufVec.second + 4 * bi216);
+  const auto b216Data = vec(b216, 0);
+  if (b216Data.first != 4) return false;
+  float val82 = 0.f;
+  std::memcpy(&val82, buf.data() + b216Data.second, 4);
+  if (std::fabs(val82 - 82.0f) > 1e-4f) return false;
+
+  static constexpr int kStarts[20] = {
+      8190,  8407,  8616,  8833,  9042,  9259,  9468,  9685,  9894,  10111,
+      10320, 10537, 10746, 10963, 11172, 11389, 11598, 11815, 12024, 12241,
+  };
+  static constexpr int kTmpl[20] = {
+      104, 18, 0, 22, 53, 36, 0, 22, 53, 36, 8, 18, 0, 22, 53, 36, 0, 22, 53, 36,
+  };
+  for (int s : kStarts) {
+    for (int k = 0; k < 20; ++k) {
+      size_t op = opsBase + 4 * (s + k) + rdU32(opsBase + 4 * (s + k));
+      size_t f0 = fieldOff(op, 0);
+      uint32_t oc = f0 ? rdU32(f0) : 0;
+      if (oc >= opcVec.first || opcodes[oc] != kTmpl[k]) return false;
+    }
+  }
+
+  buf.reserve(buf.size() + 32768);
+  while (buf.size() % 4) buf.push_back(0);
+  const size_t sharedVt = buf.size();
+  const uint16_t vt[6] = {12, 20, 4, 16, 8, 12};
+  buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(vt), reinterpret_cast<const uint8_t*>(vt) + 12);
+
+  auto setTensorInt32 = [&](int32_t ti) {
+    size_t slot = tBase + 4 * (size_t)ti;
+    size_t oldT = slot + rdU32(slot);
+    auto shVec = vec(oldT, 0);
+    std::vector<int32_t> shape(shVec.first);
+    for (uint32_t j = 0; j < shVec.first; ++j) shape[j] = rdI32(shVec.second + 4 * j);
+    size_t bf = fieldOff(oldT, 2);
+    uint32_t bufIdx = bf ? rdU32(bf) : 0;
+    size_t nf = fieldOff(oldT, 3);
+    std::string name;
+    if (nf) {
+      size_t ns = nf + rdU32(nf);
+      uint32_t nlen = rdU32(ns);
+      name.assign(reinterpret_cast<const char*>(buf.data() + ns + 4), nlen);
+    }
+    while (buf.size() % 4) buf.push_back(0);
+    size_t tbl = buf.size();
+    buf.resize(tbl + 20, 0);
+    size_t shOff = buf.size();
+    buf.resize(shOff + 4 + 4 * shape.size(), 0);
+    wrU32(shOff, (uint32_t)shape.size());
+    for (size_t j = 0; j < shape.size(); ++j) wrI32(shOff + 4 + 4 * j, shape[j]);
+    size_t nmOff = buf.size();
+    buf.resize(nmOff + 4 + name.size() + 1, 0);
+    wrU32(nmOff, (uint32_t)name.size());
+    if (!name.empty()) std::memcpy(buf.data() + nmOff + 4, name.data(), name.size());
+    while (buf.size() % 4) buf.push_back(0);
+
+    wrI32(tbl + 0, (int32_t)(tbl - sharedVt));
+    wrU32(tbl + 4, (uint32_t)(shOff - (tbl + 4)));
+    wrU32(tbl + 8, bufIdx);
+    wrU32(tbl + 12, (uint32_t)(nmOff - (tbl + 12)));
+    buf[tbl + 16] = 2;  // TensorType_INT32
+    wrU32(slot, (uint32_t)(tbl - slot));
+  };
+
+  setTensorInt32(216);
+  wrI32(b216Data.second, 82);
+
+  auto opVecs = [&](size_t op) {
+    return std::make_pair(vec(op, 1).second, vec(op, 2).second);
+  };
+
+  for (int s : kStarts) {
+    size_t p[20];
+    for (int k = 0; k < 20; ++k) p[k] = opsBase + 4 * (s + k) + rdU32(opsBase + 4 * (s + k));
+    int32_t y1 = rdI32(opVecs(p[0]).second);
+    int32_t y0 = rdI32(opVecs(p[10]).second);
+    int32_t x0 = rdI32(opVecs(p[2]).first + 4);
+    int32_t a0 = rdI32(opVecs(p[2]).second);
+    int32_t x1 = rdI32(opVecs(p[6]).first + 4);
+    int32_t a1 = rdI32(opVecs(p[6]).second);
+    int32_t y1m = rdI32(opVecs(p[1]).second);
+    int32_t y0m = rdI32(opVecs(p[11]).second);
+    int32_t a2 = rdI32(opVecs(p[12]).second);
+    int32_t a3 = rdI32(opVecs(p[16]).second);
+    int32_t r0 = rdI32(opVecs(p[3]).second);
+    int32_t r1 = rdI32(opVecs(p[7]).second);
+    int32_t r2 = rdI32(opVecs(p[13]).second);
+    int32_t r3 = rdI32(opVecs(p[17]).second);
+    int32_t c0 = rdI32(opVecs(p[4]).second);
+    int32_t c1 = rdI32(opVecs(p[8]).second);
+    int32_t c2 = rdI32(opVecs(p[14]).second);
+    int32_t c3 = rdI32(opVecs(p[18]).second);
+
+    for (int32_t ti : {y1m, y0m, a0, a1, a2, a3, r0, r1, r2, r3}) setTensorInt32(ti);
+
+    auto wire1 = [&](size_t op, int32_t i0, int32_t o0) {
+      auto io = opVecs(op);
+      wrI32(io.first, i0);
+      wrI32(io.second, o0);
+    };
+    auto wire2 = [&](size_t op, int32_t i0, int32_t i1, int32_t o0) {
+      auto io = opVecs(op);
+      wrI32(io.first, i0);
+      wrI32(io.first + 4, i1);
+      wrI32(io.second, o0);
+    };
+
+    wire1(p[4], y1, y1m);
+    wire1(p[8], y0, y0m);
+    wire1(p[14], x0, a0);
+    wire1(p[18], x1, a1);
+    wire2(p[1], y1m, 216, a2);
+    wire2(p[11], y0m, 216, a3);
+    wire1(p[3], a2, r0);
+    wire1(p[7], a3, r1);
+    wire1(p[13], a0, r2);
+    wire1(p[17], a1, r3);
+    wire2(p[2], r0, r2, c0);
+    wire2(p[6], r0, r3, c1);
+    wire2(p[12], r1, r2, c2);
+    wire2(p[16], r1, r3, c3);
+
+    static constexpr int kOrder[20] = {0, 10, 4, 8, 14, 18, 1, 11, 3, 7, 13, 17, 2, 6, 12, 16, 5, 9, 15, 19};
+    for (int nj = 0; nj < 20; ++nj) {
+      size_t slot = opsBase + 4 * (s + nj);
+      wrU32(slot, (uint32_t)(p[kOrder[nj]] - slot));
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -609,7 +798,27 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
 
   auto t0 = std::chrono::steady_clock::now();
   auto* e = new CreStereoEngine();
-  e->model = TfLiteModelCreateFromFile(modelPath);
+  {
+    std::ifstream ifs(modelPath, std::ios::binary | std::ios::ate);
+    if (ifs) {
+      const auto sz = ifs.tellg();
+      if (sz > 64) {
+        e->modelBytes.resize((size_t)sz);
+        ifs.seekg(0);
+        ifs.read(reinterpret_cast<char*>(e->modelBytes.data()), sz);
+        if (ifs && patchCreStereoIter4Int32(e->modelBytes)) {
+          e->iter4Int32Patched = true;
+          e->model = TfLiteModelCreate(e->modelBytes.data(), e->modelBytes.size());
+          CLOG("CREStereo iter4 INT32 gather-index patch applied (96.7%% HTP NPU, 10 partitions)");
+        } else {
+          e->modelBytes.clear();
+        }
+      }
+    }
+  }
+  if (!e->model) {
+    e->model = TfLiteModelCreateFromFile(modelPath);
+  }
   if (!e->model) {
     CLOGW("CREStereo model load failed: %s", modelPath);
     delete e;

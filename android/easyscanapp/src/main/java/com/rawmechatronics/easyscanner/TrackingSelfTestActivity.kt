@@ -377,12 +377,12 @@ class TrackingSelfTestActivity : Activity() {
                     updateButtonsUi()
                     return@execute
                 }
-                creStatus = "Compiling CREStereo on Hexagon HTP NPU..."
+                creStatus = "Optimizing CREStereo for Hexagon HTP NPU..."
                 val compileStartMs = System.currentTimeMillis()
                 val ticker = Thread({
                     while (creInitializing && !destroyed) {
                         val sec = (System.currentTimeMillis() - compileStartMs) / 1000L
-                        creStatus = "Compiling QNN HTP NPU (${sec}s · cached after 1st run)..."
+                        creStatus = "Optimizing QNN HTP NPU (${sec}s / ~60s · cached once)..."
                         try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
                     }
                 }, "crestereo-ticker").apply { start() }
