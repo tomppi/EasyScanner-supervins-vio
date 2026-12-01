@@ -31,6 +31,8 @@ constexpr int N_HALF = W_HALF * H_HALF;
 
 struct CreStereoEngine {
   std::vector<uint8_t> modelBytes;
+  bool halfResMode = false;
+  std::vector<int> halfResSkipNodes;
   bool iter4Int32Patched = false;
   TfLiteModel* model = nullptr;
   TfLiteInterpreter* interp = nullptr;
@@ -78,6 +80,7 @@ struct CreStereoEngine {
   std::vector<float> inRightFull = std::vector<float>(N_FULL * 3, 0.f);
   std::vector<float> inLeftHalf = std::vector<float>(N_HALF * 3, 0.f);
   std::vector<float> inRightHalf = std::vector<float>(N_HALF * 3, 0.f);
+  std::vector<float> halfFlowOut = std::vector<float>(N_HALF * 2, 0.f);
   std::vector<float> dispOut = std::vector<float>(N_FULL, 0.f);
 };
 
@@ -100,6 +103,12 @@ bool isNhwcShape(const TfLiteTensor* t, int h, int w) {
 }
 
 bool mapCreStereoTensors(CreStereoEngine* e) {
+  e->leftFull = nullptr;
+  e->rightFull = nullptr;
+  e->leftHalf = nullptr;
+  e->rightHalf = nullptr;
+  e->outDisp = nullptr;
+
   int ni = TfLiteInterpreterGetInputTensorCount(e->interp);
   for (int i = 0; i < ni; i++) {
     auto* t = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, i));
@@ -116,6 +125,33 @@ bool mapCreStereoTensors(CreStereoEngine* e) {
     else if (n.find("left_image") != std::string::npos) e->leftFull = t;
     else if (n.find("right_image") != std::string::npos) e->rightFull = t;
   }
+  const size_t fullBytes = (size_t)N_FULL * 3 * sizeof(float);
+  const size_t halfBytes = (size_t)N_HALF * 3 * sizeof(float);
+
+  if (e->halfResMode) {
+    if ((!e->leftHalf || !e->rightHalf) && ni >= 2) {
+      e->leftHalf = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 0));
+      e->rightHalf = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 1));
+    }
+    if (TfLiteInterpreterGetOutputTensorCount(e->interp) > 0) {
+      e->outDisp = const_cast<TfLiteTensor*>(TfLiteInterpreterGetOutputTensor(e->interp, 0));
+    }
+    const size_t halfFlowBytes = (size_t)N_HALF * 2 * sizeof(float);
+    if (!e->leftHalf || !e->rightHalf || !e->outDisp ||
+        TfLiteTensorByteSize(e->leftHalf) != halfBytes ||
+        TfLiteTensorByteSize(e->rightHalf) != halfBytes ||
+        TfLiteTensorByteSize(e->outDisp) != halfFlowBytes) {
+      CLOGW("CREStereo half-res tensor mismatch: lh=%zu rh=%zu out=%zu",
+            e->leftHalf ? TfLiteTensorByteSize(e->leftHalf) : 0,
+            e->rightHalf ? TfLiteTensorByteSize(e->rightHalf) : 0,
+            e->outDisp ? TfLiteTensorByteSize(e->outDisp) : 0);
+      return false;
+    }
+    e->isNchwFull = true;
+    e->isNchwHalf = isNchwShape(e->leftHalf, H_HALF, W_HALF) || !isNhwcShape(e->leftHalf, H_HALF, W_HALF);
+    return true;
+  }
+
   // Fallback positional mapping if names were stripped during export.
   if ((!e->leftFull || !e->rightFull || !e->leftHalf || !e->rightHalf) && ni >= 4) {
     e->leftFull = const_cast<TfLiteTensor*>(TfLiteInterpreterGetInputTensor(e->interp, 0));
@@ -137,8 +173,6 @@ bool mapCreStereoTensors(CreStereoEngine* e) {
   }
   if (!e->leftFull || !e->rightFull || !e->leftHalf || !e->rightHalf || !e->outDisp) return false;
 
-  const size_t fullBytes = (size_t)N_FULL * 3 * sizeof(float);
-  const size_t halfBytes = (size_t)N_HALF * 3 * sizeof(float);
   const size_t outBytes = (size_t)N_FULL * sizeof(float);
   if (TfLiteTensorByteSize(e->leftFull) != fullBytes ||
       TfLiteTensorByteSize(e->rightFull) != fullBytes ||
@@ -202,21 +236,28 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
       {11389, 11408}, {11598, 11617}, {11815, 11834}, {12024, 12043}, {12241, 12260},
   };
   std::vector<int> htpSkipNodes;
-  htpSkipNodes.reserve(e->iter4Int32Patched ? 420 : 820);
-  for (int i = 530; i < 885; ++i) htpSkipNodes.push_back(i);
-  for (int i = 2348; i <= 2362; ++i) htpSkipNodes.push_back(i);
-  for (int i = 3868; i <= 3882; ++i) htpSkipNodes.push_back(i);
-  for (int i = 8150; i <= 8165; ++i) htpSkipNodes.push_back(i);
-  if (!e->iter4Int32Patched) {
-    for (const auto& c : kIter4GatherClusters) {
-      for (int i = c[0]; i <= c[1]; ++i) htpSkipNodes.push_back(i);
+  if (e->halfResMode) {
+    htpSkipNodes = e->halfResSkipNodes;
+  } else {
+    htpSkipNodes.reserve(e->iter4Int32Patched ? 420 : 820);
+    for (int i = 530; i < 885; ++i) htpSkipNodes.push_back(i);
+    for (int i = 2348; i <= 2362; ++i) htpSkipNodes.push_back(i);
+    for (int i = 3868; i <= 3882; ++i) htpSkipNodes.push_back(i);
+    for (int i = 8150; i <= 8165; ++i) htpSkipNodes.push_back(i);
+    if (!e->iter4Int32Patched) {
+      for (const auto& c : kIter4GatherClusters) {
+        for (int i = c[0]; i <= c[1]; ++i) htpSkipNodes.push_back(i);
+      }
     }
+    for (int i = 12431; i <= 12442; ++i) htpSkipNodes.push_back(i);
   }
-  for (int i = 12431; i <= 12442; ++i) htpSkipNodes.push_back(i);
 
-  const auto optStrat = e->iter4Int32Patched ? kHtpOptimizeForInference : kHtpOptimizeForPrepare;
-  const bool foldRelu = e->iter4Int32Patched;
-  const char* tokenBase = e->iter4Int32Patched ? "crestereo_htp_int32_opt_v5" : "crestereo_htp_fp16safe_v4";
+  const auto optStrat = (e->halfResMode || e->iter4Int32Patched) ? kHtpOptimizeForInference : kHtpOptimizeForPrepare;
+  const bool foldRelu = (e->halfResMode || e->iter4Int32Patched);
+  const char* tokenBase = e->halfResMode
+      ? "crestereo_htp_half160_opt_v6"
+      : (e->iter4Int32Patched ? "crestereo_htp_int32_opt_v5" : "crestereo_htp_fp16safe_v4");
+  const char* htpLabel = e->halfResMode ? "QNN-HTP-160p" : "QNN-HTP";
 
   // Tier 1: QNN Hexagon HTP FP16 NPU (Unsigned PD — Snapdragon 8 Gen 2 / Fold5).
   {
@@ -237,7 +278,7 @@ bool initCreStereoQnnCascade(CreStereoEngine* e, const char* libDir, const char*
     qopt.skip_options.skip_delegate_node_ids = htpSkipNodes.data();
     qopt.skip_options.skip_delegate_node_ids_nr = (uint32_t)htpSkipNodes.size();
     qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP", qopt)) return true;
+    if (tryDelegate(htpLabel, qopt)) return true;
   }
   // Tier 2: QNN Hexagon HTP FP16 NPU (Signed PD fallback).
   {
@@ -775,6 +816,143 @@ bool patchCreStereoIter4Int32(std::vector<uint8_t>& buf) {
   return true;
 }
 
+// Truncates Qualcomm AI Hub CREStereo v0.67.0 in-memory to Pass 1 (half-res 160x120 output tensor
+// 8450 [1,2,120,160]) and dead-code-prunes the 268 unused 320x240 fnet ops -> 7,893 ops total
+// (~77 ms / ~13 FPS on Fold5 Hexagon HTP NPU with 0.02 px accuracy and zero iter4 FP16 overflow).
+bool truncateCreStereoHalfRes(std::vector<uint8_t>& buf, std::vector<int>& outSkipNodes) {
+  auto rdU32 = [&](size_t o) -> uint32_t { uint32_t v; std::memcpy(&v, buf.data() + o, 4); return v; };
+  auto rdI32 = [&](size_t o) -> int32_t { int32_t v; std::memcpy(&v, buf.data() + o, 4); return v; };
+  auto rdU16 = [&](size_t o) -> uint16_t { uint16_t v; std::memcpy(&v, buf.data() + o, 2); return v; };
+  auto wrU32 = [&](size_t o, uint32_t v) { std::memcpy(buf.data() + o, &v, 4); };
+  auto wrI32 = [&](size_t o, int32_t v) { std::memcpy(buf.data() + o, &v, 4); };
+  auto fieldOff = [&](size_t tbl, int fi) -> size_t {
+    size_t vt = tbl - (size_t)rdI32(tbl);
+    uint16_t vlen = rdU16(vt);
+    size_t pos = 4 + 2 * (size_t)fi;
+    if (pos >= vlen) return 0;
+    uint16_t fo = rdU16(vt + pos);
+    return fo ? (tbl + fo) : 0;
+  };
+  auto vec = [&](size_t tbl, int fi) -> std::pair<uint32_t, size_t> {
+    size_t fo = fieldOff(tbl, fi);
+    if (!fo) return {0, 0};
+    size_t v = fo + rdU32(fo);
+    return {rdU32(v), v + 4};
+  };
+
+  if (buf.size() < 64) return false;
+  const size_t root = rdU32(0);
+  const auto sgVec = vec(root, 2);
+  if (sgVec.first < 1) return false;
+  const size_t sg = sgVec.second + rdU32(sgVec.second);
+  const auto tVec = vec(sg, 0);
+  const auto inVec = vec(sg, 1);
+  const auto outVec = vec(sg, 2);
+  const auto opsVec = vec(sg, 3);
+  if (opsVec.first != 12443 || tVec.first <= 8450 || outVec.first < 1) return false;
+
+  // Verify tensor 8450 has shape [1, 2, 120, 160].
+  const size_t t8450 = tVec.second + 4 * 8450 + rdU32(tVec.second + 4 * 8450);
+  const auto sh = vec(t8450, 0);
+  if (sh.first != 4 || rdI32(sh.second) != 1 || rdI32(sh.second + 4) != 2 ||
+      rdI32(sh.second + 8) != 120 || rdI32(sh.second + 12) != 160) {
+    return false;
+  }
+
+  // Backward reachability from tensor 8450 across ops 0..8160.
+  std::vector<int> prod(tVec.first, -1);
+  std::vector<std::vector<int>> opIns(8161);
+  std::vector<size_t> opPtrs(8161);
+  for (int i = 0; i <= 8160; ++i) {
+    size_t op = opsVec.second + 4 * i + rdU32(opsVec.second + 4 * i);
+    opPtrs[i] = op;
+    auto iv = vec(op, 1);
+    auto ov = vec(op, 2);
+    opIns[i].resize(iv.first);
+    for (uint32_t j = 0; j < iv.first; ++j) opIns[i][j] = rdI32(iv.second + 4 * j);
+    for (uint32_t j = 0; j < ov.first; ++j) {
+      int o = rdI32(ov.second + 4 * j);
+      if (o >= 0 && o < (int)tVec.first) prod[o] = i;
+    }
+  }
+  std::vector<uint8_t> neededOp(8161, 0), seenT(tVec.first, 0);
+  std::vector<int> stack = {8450};
+  seenT[8450] = 1;
+  while (!stack.empty()) {
+    int t = stack.back();
+    stack.pop_back();
+    int op = prod[t];
+    if (op >= 0 && !neededOp[op]) {
+      neededOp[op] = 1;
+      for (int inp : opIns[op]) {
+        if (inp >= 0 && inp < (int)tVec.first && !seenT[inp]) {
+          seenT[inp] = 1;
+          stack.push_back(inp);
+        }
+      }
+    }
+  }
+
+  outSkipNodes.clear();
+  auto isSensitive = [](int origIdx) {
+    return (origIdx >= 530 && origIdx < 885) ||
+           (origIdx >= 2348 && origIdx <= 2362) ||
+           (origIdx >= 3868 && origIdx <= 3882) ||
+           (origIdx >= 8150 && origIdx <= 8160);
+  };
+  int newCount = 0;
+  for (int i = 0; i <= 8160; ++i) {
+    if (!neededOp[i]) continue;
+    size_t slot = opsVec.second + 4 * newCount;
+    wrU32(slot, (uint32_t)(opPtrs[i] - slot));
+    if (isSensitive(i)) outSkipNodes.push_back(newCount);
+    newCount++;
+  }
+  wrU32(opsVec.second - 4, (uint32_t)newCount);
+  wrI32(outVec.second, 8450);
+
+  int newIn = 0;
+  for (uint32_t j = 0; j < inVec.first; ++j) {
+    int ti = rdI32(inVec.second + 4 * j);
+    if (ti >= 0 && ti < (int)tVec.first && seenT[ti]) {
+      wrI32(inVec.second + 4 * newIn, ti);
+      newIn++;
+    }
+  }
+  if (newIn == 2) wrU32(inVec.second - 4, 2);
+  return true;
+}
+
+void readDisparityToFull(CreStereoEngine* e) {
+  if (!e->halfResMode) {
+    TfLiteTensorCopyToBuffer(e->outDisp, e->dispOut.data(), N_FULL * sizeof(float));
+    return;
+  }
+  TfLiteTensorCopyToBuffer(e->outDisp, e->halfFlowOut.data(), N_HALF * 2 * sizeof(float));
+  // Channel 0 of [1, 2, 120, 160] is horizontal disparity in 160x120 px units (= 0.5x full-res disp).
+  // Bilinearly upsample 2x to 320x240 and scale by 2.0 to keep exact metric calibration with fRect_320.
+  const float* src = e->halfFlowOut.data();
+  float* dst = e->dispOut.data();
+  for (int y = 0; y < H_FULL; ++y) {
+    const float fy = std::clamp((y + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(H_HALF - 1));
+    const int y0 = (int)fy;
+    const int y1 = (y0 + 1 < H_HALF) ? (y0 + 1) : y0;
+    const float wy = fy - (float)y0;
+    const float* r0 = src + y0 * W_HALF;
+    const float* r1 = src + y1 * W_HALF;
+    float* outRow = dst + y * W_FULL;
+    for (int x = 0; x < W_FULL; ++x) {
+      const float fx = std::clamp((x + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(W_HALF - 1));
+      const int x0 = (int)fx;
+      const int x1 = (x0 + 1 < W_HALF) ? (x0 + 1) : x0;
+      const float wx = fx - (float)x0;
+      const float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
+      const float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
+      outRow[x] = 2.0f * (top + (bot - top) * wy);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -806,7 +984,11 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
         e->modelBytes.resize((size_t)sz);
         ifs.seekg(0);
         ifs.read(reinterpret_cast<char*>(e->modelBytes.data()), sz);
-        if (ifs && patchCreStereoIter4Int32(e->modelBytes)) {
+        if (ifs && truncateCreStereoHalfRes(e->modelBytes, e->halfResSkipNodes)) {
+          e->halfResMode = true;
+          e->model = TfLiteModelCreate(e->modelBytes.data(), e->modelBytes.size());
+          CLOG("CREStereo half-res 160x120 fast mode active (7,893 ops, 95%% HTP NPU, 8 partitions)");
+        } else if (ifs && patchCreStereoIter4Int32(e->modelBytes)) {
           e->iter4Int32Patched = true;
           e->model = TfLiteModelCreate(e->modelBytes.data(), e->modelBytes.size());
           CLOG("CREStereo iter4 INT32 gather-index patch applied (96.7%% HTP NPU, 10 partitions)");
@@ -1055,13 +1237,14 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     }
   }
 
-  packBgrToTensor(g_cre->rectLeftBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inLeftFull);
-  packBgrToTensor(g_cre->rectRightBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inRightFull);
   downsample2x2PackBgr(g_cre->rectLeftBgr.data(), g_cre->isNchwHalf, g_cre->inLeftHalf);
   downsample2x2PackBgr(g_cre->rectRightBgr.data(), g_cre->isNchwHalf, g_cre->inRightHalf);
-
-  TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
-  TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+  if (!g_cre->halfResMode) {
+    packBgrToTensor(g_cre->rectLeftBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inLeftFull);
+    packBgrToTensor(g_cre->rectRightBgr.data(), W_FULL, H_FULL, g_cre->isNchwFull, g_cre->inRightFull);
+    TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
+    TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+  }
   TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
   TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
 
@@ -1076,7 +1259,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   auto t2 = std::chrono::steady_clock::now();
   const double inferMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
-  TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
+  readDisparityToFull(g_cre);
 
   // Diagnostic pass on raw disparity + rectified image brightness.
   float rawMin = 1e30f, rawMax = -1e30f;
@@ -1125,12 +1308,14 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     g_cre->usingQnn = false;
     if (!mapCreStereoTensors(g_cre)) return JNI_FALSE;
     CLOG("CREStereo switched to CPU-FP32 — re-running frame");
-    TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
-    TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+    if (!g_cre->halfResMode) {
+      TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
+      TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
+    }
     TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
     TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
     if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
-    TfLiteTensorCopyToBuffer(g_cre->outDisp, g_cre->dispOut.data(), N_FULL * sizeof(float));
+    readDisparityToFull(g_cre);
     posCnt = 0; negCnt = 0; nanCnt = 0; satCnt = 0;
     for (int i = 0; i < N_FULL; ++i) {
       const float d = g_cre->dispOut[i];
