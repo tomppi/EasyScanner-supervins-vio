@@ -390,18 +390,20 @@ class AutoLaserPlane {
     }
 
     companion object {
-        private const val MIN_Z_MM = 100.0
-        private const val MAX_Z_MM = 1100.0
+        // Fit the rigid laser plane strictly from close-range stereo points (150..550 mm) where
+        // 15 mm stereo disparity is high-SNR; once locked, ray-plane intersection covers 80..1100 mm.
+        private const val MIN_Z_MM = 150.0
+        private const val MAX_Z_MM = 550.0
         private const val BIN_WIDTH_MM = 20.0
         private const val MAX_PER_BIN = 45
         private const val MIN_FRAMES_TO_LOCK = 4
-        private const val MIN_POINTS_TO_LOCK = 160
+        private const val MIN_POINTS_TO_LOCK = 140
         private const val MIN_Z_BINS_TO_LOCK = 3
         private const val MIN_Z_SPAN_MM = 55.0
-        private const val MIN_INLIERS = 100
-        private const val MIN_INLIER_FRACTION = 0.60
+        private const val MIN_INLIERS = 80
+        private const val MIN_INLIER_FRACTION = 0.50
         private const val RANSAC_ITERS = 150
-        private const val RANSAC_INLIER_MM = 3.5
+        private const val RANSAC_INLIER_MM = 4.5
         private const val HUBER_MM = 1.2
         private const val MAX_LOCK_MAD_MM = 2.8
         private const val MIN_BASELINE_MM = 15.0
