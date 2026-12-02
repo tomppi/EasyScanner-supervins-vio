@@ -61,6 +61,11 @@
             android:title="Enable Wide + Ultrawide stereo rig"
             android:summary="Stream Wide and 120° Ultrawide simultaneously via Camera2 logical multi-camera for Stereo VIO and stereo laser triangulation"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="stereo_rig_pair"
+            android:title="Stereo camera pair"
+            android:dependency="stereo_rig_enabled"
+            app:useSimpleSummaryProvider="true" />
         <SwitchPreferenceCompat
             android:key="stereo_uw_vio"
             android:title="120° Ultrawide VIO &amp; Tag tracking"

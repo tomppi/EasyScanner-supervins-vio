@@ -50,6 +50,8 @@ data class AppSettings(
     val tagMaskLaser: Boolean = true,
     /** Experimental simultaneous Wide + Ultrawide logical multi-camera stereo rig (EasyScanner only). */
     val stereoRigEnabled: Boolean = false,
+    /** Selected stereo camera pair (`logicalId:primaryId:secondaryId`), or blank for Auto. */
+    val stereoRigPair: String = "",
     val stereoDualStills: Boolean = false,
     val stereoUwVio: Boolean = true,
     val stereoLaserEnabled: Boolean = true,
@@ -240,6 +242,7 @@ data class AppSettings(
                 tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
                 stereoRigEnabled = p.getBoolean("stereo_rig_enabled", false),
+                stereoRigPair = str("stereo_rig_pair", ""),
                 // Ultrawide is strictly for Stereo VIO and epipolar stereo laser triangulation — never JPEG detail stills.
                 stereoDualStills = false,
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),

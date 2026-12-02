@@ -74,6 +74,17 @@ data class CameraInfo(
     fun previewFor(analysis: Size): Size = if (analysis in textureSizes) analysis else previewSize
 
     companion object {
+        fun lensRoleLabel(focalMm: Float?, sensorWidthMm: Float?): String {
+            if (focalMm == null || sensorWidthMm == null || sensorWidthMm <= 0.1f) return "Back"
+            val fNorm = focalMm / sensorWidthMm
+            return when {
+                fNorm < 0.50f -> "Ultrawide"
+                fNorm <= 1.05f -> "Wide"
+                fNorm <= 1.85f -> "Tele"
+                else -> "Super-Tele"
+            }
+        }
+
         fun backCameraIds(mgr: CameraManager): List<String> = mgr.cameraIdList.filter {
             mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_BACK
         }
@@ -125,10 +136,15 @@ data class CameraInfo(
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val physSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val role = lensRoleLabel(focal, physSize?.width)
+            val isMulti = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in caps
             val label = buildString {
-                append("camera ").append(id)
-                focal?.let { append(" · f %.2f mm".format(it)) }
-                append(" · ").append(active.width()).append('x').append(active.height())
+                append("Camera ").append(id).append(" · ").append(role)
+                if (isMulti) append(" (multi)")
+                focal?.let { append(" · %.2f mm".format(java.util.Locale.US, it)) }
+                append(" · ").append(active.width()).append('×').append(active.height())
             }
             return CameraInfo(
                 id = id,

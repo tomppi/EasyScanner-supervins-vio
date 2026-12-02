@@ -469,6 +469,8 @@ class TrackingSelfTestActivity : Activity() {
             targetFps = settings.targetFps.coerceIn(15, 30),
             maxLongSide = 960,
             preferredLogicalId = settings.cameraId,
+            preferredPairKey = settings.stereoRigPair.takeIf { it.isNotBlank() },
+            filesDir = filesDir,
         )?.withCalibratedUwIntrinsics(filesDir)
         stereoRig = rig
         useTwoCamVio = rig != null

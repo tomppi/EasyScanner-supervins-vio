@@ -88,21 +88,58 @@ class SettingsActivity : AppCompatActivity() {
                 true
             }
             val mgr = requireContext().getSystemService(CameraManager::class.java)
-            val fps = AppSettings.load(requireContext()).targetFps
+            val st = AppSettings.load(requireContext())
+            val fps = st.targetFps
             val cams = CameraInfo.backCameraIds(mgr).map { CameraInfo.query(mgr, it, fps, 0) }
             findPreference<ListPreference>("camera_id")?.apply {
                 entries = cams.map { it.label }.toTypedArray()
                 entryValues = cams.map { it.id }.toTypedArray()
                 if (value == null && cams.isNotEmpty()) value = cams.first().id
             }
-            findPreference<SwitchPreferenceCompat>("stereo_rig_enabled")?.apply {
-                val rig = StereoCameraRig.discover(mgr, fps, 960)
-                if (rig != null) {
-                    summary = "Detected: ${rig.summary}"
+            val rigs = StereoCameraRig.discoverAll(
+                mgr = mgr,
+                targetFps = fps,
+                maxLongSide = 960,
+                preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
+                filesDir = requireContext().filesDir,
+            )
+            val stereoSwitch = findPreference<SwitchPreferenceCompat>("stereo_rig_enabled")
+            val stereoPairPref = findPreference<ListPreference>("stereo_rig_pair")
+            fun activeRigFor(pairKey: String?): StereoCameraRig? =
+                if (!pairKey.isNullOrBlank()) rigs.firstOrNull { it.pairKey == pairKey } ?: rigs.firstOrNull()
+                else rigs.firstOrNull()
+
+            stereoSwitch?.apply {
+                val active = activeRigFor(st.stereoRigPair)
+                if (active != null) {
+                    summary = "Active: ${active.pickerLabel}"
                     isEnabled = true
                 } else {
-                    summary = "Not supported on this device (requires back LOGICAL_MULTI_CAMERA with Wide + Ultrawide baseline)"
+                    summary = "Not supported on this device (requires back LOGICAL_MULTI_CAMERA; use Back camera below for single-camera mode)"
                     isChecked = false
+                    isEnabled = false
+                }
+            }
+            stereoPairPref?.apply {
+                if (rigs.isNotEmpty()) {
+                    val autoLabel = "Auto — ${rigs.first().pickerLabel}"
+                    entries = (listOf(autoLabel) + rigs.map { it.pickerLabel }).toTypedArray()
+                    entryValues = (listOf("") + rigs.map { it.pairKey }).toTypedArray()
+                    if (value == null || (value.isNotEmpty() && rigs.none { it.pairKey == value })) {
+                        value = ""
+                    }
+                    isEnabled = true
+                    setOnPreferenceChangeListener { _, newValue ->
+                        val chosen = activeRigFor(newValue?.toString())
+                        if (chosen != null) {
+                            stereoSwitch?.summary = "Active: ${chosen.pickerLabel}"
+                        }
+                        true
+                    }
+                } else {
+                    entries = arrayOf("No stereo logical camera pairs found")
+                    entryValues = arrayOf("")
+                    value = ""
                     isEnabled = false
                 }
             }

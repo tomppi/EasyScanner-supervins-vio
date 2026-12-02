@@ -50,9 +50,21 @@ data class StereoCameraRig(
 ) {
     val baselineMm: Double get() = baselineMeters * 1000.0
 
+    /** Stable preference key identifying this logical + physical stereo camera pair. */
+    val pairKey: String get() = "$logicalCameraId:$widePhysicalId:$uwPhysicalId"
+
     val summary: String
         get() = "Logical $logicalCameraId (Wide $widePhysicalId + UW $uwPhysicalId · %.2f mm · %.2f°)".format(
             java.util.Locale.US, baselineMm, relativeAngleDeg,
+        )
+
+    /** Human-readable label for the Settings stereo camera pair selector. */
+    val pickerLabel: String
+        get() = "Logical $logicalCameraId: ${wideInfo.label.substringAfter(" · ").substringBefore(" · ")} ($widePhysicalId, %.1fmm) + ${uwInfo.label.substringAfter(" · ").substringBefore(" · ")} ($uwPhysicalId, %.1fmm) · %.1f mm".format(
+            java.util.Locale.US,
+            wideInfo.focalLengthMm,
+            uwInfo.focalLengthMm,
+            baselineMm,
         )
 
     /**
@@ -86,23 +98,24 @@ data class StereoCameraRig(
         private const val MIN_BASELINE_M = 0.003 // 3 mm minimum physical separation
 
         /**
-         * Probes Android Camera2 for the best back-facing `LOGICAL_MULTI_CAMERA` pairing a
-         * Wide (`f ~ 3.5–7 mm`) and Ultrawide (`f ~ 1.0–2.8 mm`) physical sensor with a
-         * valid factory baseline (`LENS_POSE_TRANSLATION`). Returns null if unsupported.
+         * Enumerates ALL valid physical camera pairs across every back-facing
+         * `LOGICAL_MULTI_CAMERA` on this device, sorted best-first (Wide + Ultrawide prioritized).
          */
-        fun discover(
+        fun discoverAll(
             mgr: CameraManager,
             targetFps: Int,
             maxLongSide: Int,
             preferredLogicalId: String? = null,
-        ): StereoCameraRig? {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+            filesDir: java.io.File? = null,
+        ): List<StereoCameraRig> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
             val candidates = ArrayList<Pair<Int, StereoCameraRig>>()
+            val calExt = filesDir?.let { loadCalibratedStereoExtrinsics(it) }
             val ids = try {
                 mgr.cameraIdList.toList()
             } catch (e: Throwable) {
-                Log.w(TAG, "StereoCameraRig.discover: cameraIdList failed", e)
-                return null
+                Log.w(TAG, "StereoCameraRig.discoverAll: cameraIdList failed", e)
+                return emptyList()
             }
             for (logicalId in ids) {
                 val c = try {
@@ -136,82 +149,121 @@ data class StereoCameraRig(
                 }
                 if (physChars.size < 2) continue
 
-                // Ultrawide has the smallest focal/sensorWidth ratio; Wide is the standard ~0.60-0.80 lens.
-                val sorted = physChars.sortedBy { it.third }
-                val uwTriple = sorted.first()
-                // Prefer the standard Wide lens (~0.55..0.95) over a Tele lens (>1.2) when 3 cameras are present.
-                val wideTriple = sorted.drop(1).minByOrNull { abs(it.third - 0.66f) } ?: continue
-                if (wideTriple.third <= uwTriple.third * 1.25f) continue
-
-                val wideId = wideTriple.first
-                val wideChar = wideTriple.second
-                val uwId = uwTriple.first
-                val uwChar = uwTriple.second
-
-                val widePos = wideChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION) ?: floatArrayOf(0f, 0f, 0f)
-                val uwPos = uwChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION) ?: continue
-                val wideRot = wideChar.get(CameraCharacteristics.LENS_POSE_ROTATION) ?: continue
-                val uwRot = uwChar.get(CameraCharacteristics.LENS_POSE_ROTATION) ?: continue
-
-                val ext = computeExtrinsicFromAndroidPose(wideRot, widePos, uwRot, uwPos) ?: continue
-                if (ext.baselineMeters < MIN_BASELINE_M) continue
-
-                val wideInfo = try {
-                    CameraInfo.query(mgr, wideId, targetFps, maxLongSide)
-                } catch (e: Throwable) {
-                    Log.w(TAG, "StereoCameraRig: query wide $wideId failed", e)
-                    continue
-                }
-                val uwInfo = try {
-                    CameraInfo.query(mgr, uwId, targetFps, maxLongSide.coerceIn(640, 960))
-                } catch (e: Throwable) {
-                    Log.w(TAG, "StereoCameraRig: query uw $uwId failed", e)
-                    continue
-                }
-                val uwAnalysis = uwInfo.analysisSizes.firstOrNull { maxOf(it.width, it.height) <= 960 }
-                    ?: uwInfo.analysisSizes.lastOrNull()
-                    ?: continue
-                val uwStills = CameraController.pickSplatStillSizes(uwInfo, maxLongSide = 2048)
-
                 val hwLevel = c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: 0
                 val syncType = c.get(CameraCharacteristics.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE)
                     ?: CameraMetadata.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_APPROXIMATE
-                var score = 0
-                if (logicalId == preferredLogicalId) score += 100
-                if (logicalId == "0") score += 40
-                if (physIds.size == 2) score += 20 // cleaner 2-sensor logical group
-                if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3) score += 15
-                else if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL) score += 10
-                if (syncType == CameraMetadata.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_CALIBRATED) score += 10
 
-                val rig = StereoCameraRig(
-                    logicalCameraId = logicalId,
-                    widePhysicalId = wideId,
-                    uwPhysicalId = uwId,
-                    wideInfo = wideInfo,
-                    uwInfo = uwInfo,
-                    uwAnalysisSize = uwAnalysis,
-                    uwStillSizes = uwStills,
-                    tWideFromUw = ext.tWideFromUw,
-                    tUwFromWide = ext.tUwFromWide,
-                    baselineMeters = ext.baselineMeters,
-                    relativeAngleDeg = ext.relativeAngleDeg,
-                    wideLensPosRef = widePos.copyOf(3),
-                    uwLensPosRef = uwPos.copyOf(3),
-                    sensorSyncType = syncType,
-                )
-                candidates += score to rig
+                // Sort widest-FOV first so for every pair (i < j), i is the wider secondary VIO lens
+                // and j is the narrower primary laser/detail lens.
+                val sorted = physChars.sortedBy { it.third }
+                val wideInfoCache = HashMap<String, CameraInfo?>()
+                val uwInfoCache = HashMap<String, CameraInfo?>()
+
+                for (i in sorted.indices) {
+                    for (j in (i + 1) until sorted.size) {
+                        val uwTriple = sorted[i]
+                        val wideTriple = sorted[j]
+                        val wideId = wideTriple.first
+                        val wideChar = wideTriple.second
+                        val uwId = uwTriple.first
+                        val uwChar = uwTriple.second
+
+                        val widePos = wideChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION) ?: floatArrayOf(0f, 0f, 0f)
+                        val uwPos = uwChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION)
+                        val wideRot = wideChar.get(CameraCharacteristics.LENS_POSE_ROTATION)
+                        val uwRot = uwChar.get(CameraCharacteristics.LENS_POSE_ROTATION)
+
+                        val factoryExt = if (uwPos != null && wideRot != null && uwRot != null) {
+                            computeExtrinsicFromAndroidPose(wideRot, widePos, uwRot, uwPos)
+                                ?.takeIf { it.baselineMeters >= MIN_BASELINE_M }
+                        } else null
+                        val ext = factoryExt ?: calExt ?: continue
+
+                        val wideInfo = wideInfoCache.getOrPut(wideId) {
+                            try {
+                                CameraInfo.query(mgr, wideId, targetFps, maxLongSide)
+                            } catch (e: Throwable) {
+                                Log.w(TAG, "StereoCameraRig: query primary $wideId failed", e)
+                                null
+                            }
+                        } ?: continue
+                        val uwInfo = uwInfoCache.getOrPut(uwId) {
+                            try {
+                                CameraInfo.query(mgr, uwId, targetFps, maxLongSide.coerceIn(640, 960))
+                            } catch (e: Throwable) {
+                                Log.w(TAG, "StereoCameraRig: query secondary $uwId failed", e)
+                                null
+                            }
+                        } ?: continue
+                        val uwAnalysis = uwInfo.analysisSizes.firstOrNull { maxOf(it.width, it.height) <= 960 }
+                            ?: uwInfo.analysisSizes.lastOrNull()
+                            ?: continue
+                        val uwStills = CameraController.pickSplatStillSizes(uwInfo, maxLongSide = 2048)
+
+                        var score = 0
+                        val isStandardWideUw = uwTriple.third < 0.50f &&
+                            wideTriple.third in 0.50f..1.05f &&
+                            wideTriple.third > uwTriple.third * 1.25f
+                        if (isStandardWideUw) score += 80
+                        if (wideTriple.third in 0.50f..1.05f) score += 20
+                        if (factoryExt != null) score += 15
+                        if (logicalId == preferredLogicalId) score += 100
+                        if (logicalId == "0") score += 40
+                        if (physIds.size == 2) score += 20 // cleaner 2-sensor logical group
+                        if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3) score += 15
+                        else if (hwLevel == CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL) score += 10
+                        if (syncType == CameraMetadata.LOGICAL_MULTI_CAMERA_SENSOR_SYNC_TYPE_CALIBRATED) score += 10
+
+                        val rig = StereoCameraRig(
+                            logicalCameraId = logicalId,
+                            widePhysicalId = wideId,
+                            uwPhysicalId = uwId,
+                            wideInfo = wideInfo,
+                            uwInfo = uwInfo,
+                            uwAnalysisSize = uwAnalysis,
+                            uwStillSizes = uwStills,
+                            tWideFromUw = ext.tWideFromUw,
+                            tUwFromWide = ext.tUwFromWide,
+                            baselineMeters = ext.baselineMeters,
+                            relativeAngleDeg = ext.relativeAngleDeg,
+                            wideLensPosRef = widePos.copyOf(3),
+                            uwLensPosRef = (uwPos ?: floatArrayOf(0f, 0f, 0f)).copyOf(3),
+                            sensorSyncType = syncType,
+                        )
+                        candidates += score to rig
+                    }
+                }
             }
-            val best = candidates.maxByOrNull { it.first }?.second
-            if (best != null) {
-                Log.i(TAG, "StereoCameraRig discovered: ${best.summary} " +
-                    "uwAnalysis=${best.uwAnalysisSize.width}x${best.uwAnalysisSize.height} " +
+            return candidates.sortedByDescending { it.first }.map { it.second }
+        }
+
+        /**
+         * Probes Android Camera2 for the user-selected [preferredPairKey] (`logicalId:primaryId:secondaryId`)
+         * or the best back-facing `LOGICAL_MULTI_CAMERA` Wide + Ultrawide pair. Returns null if unsupported.
+         */
+        fun discover(
+            mgr: CameraManager,
+            targetFps: Int,
+            maxLongSide: Int,
+            preferredLogicalId: String? = null,
+            preferredPairKey: String? = null,
+            filesDir: java.io.File? = null,
+        ): StereoCameraRig? {
+            val all = discoverAll(mgr, targetFps, maxLongSide, preferredLogicalId, filesDir)
+            val chosen = if (!preferredPairKey.isNullOrBlank()) {
+                all.firstOrNull { it.pairKey == preferredPairKey } ?: all.firstOrNull()
+            } else {
+                all.firstOrNull()
+            }
+            if (chosen != null) {
+                Log.i(TAG, "StereoCameraRig selected (${if (!preferredPairKey.isNullOrBlank() && chosen.pairKey == preferredPairKey) "user" else "auto"}): " +
+                    "${chosen.summary} uwAnalysis=${chosen.uwAnalysisSize.width}x${chosen.uwAnalysisSize.height} " +
                     "t_wide_uw=(%.4f, %.4f, %.4f)m".format(
                         java.util.Locale.US,
-                        best.tWideFromUw[3], best.tWideFromUw[7], best.tWideFromUw[11],
+                        chosen.tWideFromUw[3], chosen.tWideFromUw[7], chosen.tWideFromUw[11],
                     ))
             }
-            return best
+            return chosen
         }
 
         data class ExtrinsicResult(

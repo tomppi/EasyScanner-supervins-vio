@@ -181,6 +181,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             stereoRig = StereoCameraRig.discover(
                 mgr, settings!!.targetFps, settings!!.maxLongSide,
                 preferredLogicalId = settings!!.cameraId.takeIf { it.isNotBlank() },
+                preferredPairKey = settings!!.stereoRigPair.takeIf { it.isNotBlank() },
+                filesDir = filesDir,
             )?.withCalibratedUwIntrinsics(filesDir)
         }
         b.overlay.source = processor.results
@@ -464,7 +466,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val existing = vio
         if (existing != null && !existing.released &&
             ((existing.stereoVioCamera != null) == (wantUwCam != null)) &&
-            ((existing.stereoSuperVinsRig != null) == (wantStereoVio != null))
+            (existing.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey)
         ) {
             onReady?.invoke()
             return
@@ -476,7 +478,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val cur = vio
             if (cur != null && !cur.released &&
                 ((cur.stereoVioCamera != null) == (wantUwCam != null)) &&
-                ((cur.stereoSuperVinsRig != null) == (wantStereoVio != null))
+                (cur.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey)
             ) {
                 main.post { onReady?.invoke() }
                 return@post
@@ -1249,6 +1251,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             StereoCameraRig.discover(
                 mgr, st.targetFps, st.maxLongSide,
                 preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
+                preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
+                filesDir = filesDir,
             )?.withCalibratedUwIntrinsics(filesDir)
         } else null
         stereoRig = rig
