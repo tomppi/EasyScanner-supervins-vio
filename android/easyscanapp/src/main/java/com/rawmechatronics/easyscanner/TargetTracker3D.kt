@@ -114,6 +114,15 @@ class TargetTracker3D {
         val focusDiopters: Float,
         /** True if target/box is currently in front of the camera and visible inside the frame. */
         val visible: Boolean,
+        /** Pure camera-space depth (metres) of the 3D Scan Box center (never perturbed by laser hits). */
+        val boxCenterDepthM: Double = Double.NaN,
+        /** Pure metric focus distance (diopters) of the 3D Scan Box center (`1 / boxCenterDepthM`). */
+        val boxFocusDiopters: Float = Float.NaN,
+        /** Normalized `[0..1]` camera-frame center & half-size of the 3D Scan Box itself (for Box AF). */
+        val boxNormCx: Float = normCx,
+        val boxNormCy: Float = normCy,
+        val boxNormHalfW: Float = normHalfW,
+        val boxNormHalfH: Float = normHalfH,
     )
 
     @Volatile
@@ -542,6 +551,10 @@ class TargetTracker3D {
 
         val dist = smoothedDistM
         val diopters = if (dist.isFinite() && dist > 0.08) (1.0 / dist).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
+        val pureBoxDepthM = if (ct.depthM.isFinite() && ct.depthM > 0.08) ct.depthM else Double.NaN
+        val pureBoxD = if (pureBoxDepthM.isFinite()) (1.0 / pureBoxDepthM).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
+        val pureBoxCx = (ct.uPx / frameW).coerceIn(0.05f, 0.95f)
+        val pureBoxCy = (ct.vPx / frameH).coerceIn(0.05f, 0.95f)
         val upd = FrameUpdate(
             locked = true,
             isLaserTarget = ct.isLaserTarget,
@@ -564,6 +577,12 @@ class TargetTracker3D {
             distanceM = dist,
             focusDiopters = diopters,
             visible = true,
+            boxCenterDepthM = pureBoxDepthM,
+            boxFocusDiopters = pureBoxD,
+            boxNormCx = pureBoxCx,
+            boxNormCy = pureBoxCy,
+            boxNormHalfW = 0.12f,
+            boxNormHalfH = 0.14f,
         )
         latest = upd
         return upd
@@ -724,6 +743,12 @@ class TargetTracker3D {
         val normHalfH = ((afB - afT) * 0.5f / frameH).coerceIn(0.04f, 0.30f)
         val visible = (allCornersInFront || inFront) && cubeR > cubeL + 4f && cubeB > cubeT + 4f &&
             projU in -frameW * 0.4f..frameW * 1.4f && projV in -frameH * 0.4f..frameH * 1.4f
+        val pureBoxDepthM = if (inFront && cz > 0.08) cz else Double.NaN
+        val pureBoxD = if (pureBoxDepthM.isFinite()) (1.0 / pureBoxDepthM).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
+        val pureBoxCx = ((cubeL + cubeR) * 0.5f / frameW).coerceIn(0.05f, 0.95f)
+        val pureBoxCy = ((cubeT + cubeB) * 0.5f / frameH).coerceIn(0.05f, 0.95f)
+        val pureBoxHalfW = ((cubeR - cubeL) * 0.5f / frameW).coerceIn(0.04f, 0.30f)
+        val pureBoxHalfH = ((cubeB - cubeT) * 0.5f / frameH).coerceIn(0.04f, 0.30f)
 
         val upd = FrameUpdate(
             locked = true,
@@ -747,6 +772,12 @@ class TargetTracker3D {
             distanceM = dist,
             focusDiopters = diopters,
             visible = visible,
+            boxCenterDepthM = pureBoxDepthM,
+            boxFocusDiopters = pureBoxD,
+            boxNormCx = pureBoxCx,
+            boxNormCy = pureBoxCy,
+            boxNormHalfW = pureBoxHalfW,
+            boxNormHalfH = pureBoxHalfH,
         )
         latest = upd
         return upd

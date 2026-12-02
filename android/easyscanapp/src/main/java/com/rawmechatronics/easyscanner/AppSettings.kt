@@ -66,6 +66,8 @@ data class AppSettings(
     val focusSweepNearCm: Int = DEFAULT_SWEEP_NEAR_CM,
     val focusSweepFarCm: Int = DEFAULT_SWEEP_FAR_CM,
     val focusSweepSpeedDps: Float = DEFAULT_SWEEP_SPEED_DPS,
+    /** When true, autofocus targets the 3D Scan Box itself instead of the live laser line. */
+    val boxAutofocusEnabled: Boolean = false,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -253,6 +255,7 @@ data class AppSettings(
                 focusSweepFarCm = p.getInt("focus_sweep_far_cm", DEFAULT_SWEEP_FAR_CM).coerceIn(15, 150),
                 focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
                     .coerceIn(0.5f, 12.0f),
+                boxAutofocusEnabled = p.getBoolean("box_autofocus_enabled", false),
             )
         }
 
@@ -297,6 +300,12 @@ data class AppSettings(
             if (farCm != null) ed.putInt("focus_sweep_far_cm", farCm.coerceIn(15, 150))
             if (speedDps != null) ed.putInt("focus_sweep_speed_tenths", (speedDps.coerceIn(0.5f, 12.0f) * 10f).toInt())
             ed.apply()
+        }
+
+        fun saveBoxAutofocus(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("box_autofocus_enabled", enabled)
+                .apply()
         }
 
         fun saveTagMode(ctx: Context, mode: TagTracker.Mode) {

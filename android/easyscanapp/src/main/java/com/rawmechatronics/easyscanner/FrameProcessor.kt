@@ -107,10 +107,21 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var wideFocalLengthMm: Float = 5.4f
     @Volatile var refFocusDiopters: Float = Float.NaN
     @Volatile var focusSweepListener: ((FocusSweepController.State) -> Unit)? = null
-    /** When true (and Focus Sweep is OFF), live laser points continuously drive camera autofocus. */
+    /** When true (and Box AF & Focus Sweep are OFF), live laser points continuously drive camera autofocus. */
     @Volatile var liveLaserAfEnabled: Boolean = true
     @Volatile var liveLaserAfListener: ((Float) -> Unit)? = null
     private var smoothedLiveLaserD: Double = Double.NaN
+    /** When true, autofocus targets the 3D Scan Box itself instead of the live laser line. */
+    @Volatile var boxAutofocusEnabled: Boolean = false
+    @Volatile var boxAfListener: ((normCx: Float, normCy: Float, normHalfW: Float, normHalfH: Float, diopters: Float) -> Unit)? = null
+    @Volatile var lastBoxFocusDiopters: Float = Float.NaN
+        private set
+    private var smoothedBoxFocusD: Double = Double.NaN
+
+    fun resetBoxFocusSmoothing() {
+        smoothedBoxFocusD = Double.NaN
+        lastBoxFocusDiopters = Float.NaN
+    }
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
     @Volatile var pendingBoxDepthNudgeM: Double = 0.0
     @Volatile var pendingAutoBoxCapture: ((AutoBoxFrameSnapshot) -> Unit)? = null
@@ -842,11 +853,13 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     clipLaserCamByDepth(out, 80f, maxLaserZ)
                 }
             }
-            // The laser itself is ALWAYS the autofocus source (never the 3D Scan Box center!):
-            // - Focus Sweep ON: continuously sweeps lens focus across the user-configured depth range
-            //   to discover & capture every depth along the laser line at peak optical sharpness.
-            // - Focus Sweep OFF: live laser points inside the box continuously drive camera focus.
-            if (focusSweep.enabled) {
+            // Autofocus dispatch:
+            // - Box AF ON: 3D Scan Box center drives focus (metric VCM + AF region), ignoring laser.
+            // - Focus Sweep ON: continuously sweeps lens focus across detected multi-depth laser points.
+            // - Default: live laser points inside the box continuously drive camera focus.
+            if (boxAutofocusEnabled) {
+                updateBoxAf(targetUpdate)
+            } else if (focusSweep.enabled) {
                 runFocusSweepPass(out, img.timestamp)
             } else {
                 updateLiveLaserAf(out)
@@ -1159,6 +1172,32 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         if (kept in 0 until camCount) {
             StereoLaserTriangulator.replaceLaserCamInResult(out, laserClipScratch, kept)
         }
+    }
+
+    /**
+     * Pure 3D Scan Box AF: drives camera focus strictly to the 3D Scan Box center (metric VCM
+     * diopters when available, plus 2D AF region) and ignores laser hits completely.
+     */
+    private fun updateBoxAf(upd: TargetTracker3D.FrameUpdate?) {
+        if (upd == null) {
+            smoothedBoxFocusD = Double.NaN
+            lastBoxFocusDiopters = Float.NaN
+            return
+        }
+        if (!upd.visible) return
+        val boxD = upd.boxFocusDiopters
+        val targetD = if (boxD.isFinite() && boxD > 0.2f) {
+            val clamped = boxD.toDouble().coerceIn(0.25, maxFocusDiopters.toDouble().coerceIn(2.0, 14.0))
+            smoothedBoxFocusD = if (smoothedBoxFocusD.isFinite()) {
+                smoothedBoxFocusD * 0.70 + clamped * 0.30
+            } else clamped
+            lastBoxFocusDiopters = smoothedBoxFocusD.toFloat()
+            lastBoxFocusDiopters
+        } else {
+            lastBoxFocusDiopters = Float.NaN
+            Float.NaN
+        }
+        boxAfListener?.invoke(upd.boxNormCx, upd.boxNormCy, upd.boxNormHalfW, upd.boxNormHalfH, targetD)
     }
 
     /**

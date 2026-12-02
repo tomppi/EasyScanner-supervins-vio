@@ -321,8 +321,8 @@ class CameraController(
             abs(normCx - lastPushedCx) >= 0.035f ||
             abs(normCy - lastPushedCy) >= 0.035f
         val movedFocus = targetDiopters.isFinite() &&
-            (!lastPushedDiopters.isFinite() || abs(targetDiopters - lastPushedDiopters) >= 0.10f)
-        if (trackingAfActive && (now - lastTrackingPushMs < 120L || (!movedBox && !movedFocus))) return
+            (!lastPushedDiopters.isFinite() || abs(targetDiopters - lastPushedDiopters) >= 0.04f)
+        if (trackingAfActive && (now - lastTrackingPushMs < 30L || (!movedBox && !movedFocus))) return
         lastTrackingPushMs = now
         lastPushedCx = normCx
         lastPushedCy = normCy
@@ -828,14 +828,12 @@ class CameraController(
             } else if (!forceAutofocus && liveLaserAfActive && liveLaserAfDiopters.isFinite() && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, liveLaserAfDiopters.coerceIn(0f, inf.maxDiopters))
+            } else if (!forceAutofocus && trackingAfActive && trackingFocusDiopters.isFinite() && inf.manualFocus) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, trackingFocusDiopters.coerceIn(0f, inf.maxDiopters))
             } else if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                val targetD = if (trackingAfActive && trackingFocusDiopters.isFinite()) {
-                    trackingFocusDiopters
-                } else {
-                    st.focusDiopters
-                }
-                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, targetD.coerceIn(0f, inf.maxDiopters))
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, st.focusDiopters.coerceIn(0f, inf.maxDiopters))
             } else {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 val aa = inf.activeArray

@@ -224,17 +224,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
         }
-        // The 3D Scan Box is strictly a registration volume — NEVER the autofocus source.
-        // Autofocus is ALWAYS driven by the live laser itself (either Live Laser AF or continuous Focus Sweep).
+        // Autofocus dispatch:
+        // - Box AF ON: 3D Scan Box center drives focus (ignoring laser).
+        // - Focus Sweep ON: laser-coupled multi-depth sweep.
+        // - Default: live laser points continuously drive camera focus.
         processor.targetUpdateListener = null
         processor.liveLaserAfListener = { laserD ->
-            if (!processor.focusSweep.enabled) {
+            if (!processor.boxAutofocusEnabled && !processor.focusSweep.enabled) {
                 camera.updateLiveLaserFocus(laserD)
+            }
+        }
+        processor.boxAfListener = { cx, cy, hw, hh, boxD ->
+            if (processor.boxAutofocusEnabled) {
+                camera.updateTrackingFocus(cx, cy, hw, hh, boxD)
             }
         }
         processor.actualFocusDioptersProvider = { camera.focusDiopters ?: Float.NaN }
         processor.focusSweepListener = { sw ->
-            if (sw.enabled && sw.targetDiopters.isFinite()) {
+            if (!processor.boxAutofocusEnabled && sw.enabled && sw.targetDiopters.isFinite()) {
                 camera.clearLiveLaserFocus()
                 camera.updateSweepFocus(sw.targetDiopters)
             } else {
@@ -242,7 +249,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         val initSt = settings ?: AppSettings.load(this)
-        processor.focusSweep.enabled = initSt.focusSweepEnabled
+        processor.boxAutofocusEnabled = initSt.boxAutofocusEnabled
+        processor.focusSweep.enabled = !initSt.boxAutofocusEnabled && initSt.focusSweepEnabled
         processor.focusSweep.nearCm = initSt.focusSweepNearCm
         processor.focusSweep.farCm = initSt.focusSweepFarCm
         processor.focusSweep.sweepRateDps = initSt.focusSweepSpeedDps.toDouble()
@@ -430,6 +438,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.targetUpdateListener = null
         processor.targetLockListener = null
         processor.liveLaserAfListener = null
+        processor.boxAfListener = null
         processor.focusSweepListener = null
         processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
@@ -1355,6 +1364,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.preferTagPose = st.tagMode == TagTracker.Mode.TAGS_ONLY
         }
         camera.forceAutofocus = shouldForceSplatAutofocus(inSplat)
+        processor.boxAutofocusEnabled = st.boxAutofocusEnabled
+        processor.focusSweep.enabled = !st.boxAutofocusEnabled && st.focusSweepEnabled
         processor.focusSweep.nearCm = st.focusSweepNearCm
         processor.focusSweep.farCm = st.focusSweepFarCm
         processor.focusSweep.sweepRateDps = st.focusSweepSpeedDps.toDouble()
@@ -1974,15 +1985,39 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         })
         syncSweepLabels()
 
-        val focusSweepSwitch = android.widget.Switch(this).apply {
+        var syncingSwitches = false
+        lateinit var focusSweepSwitch: android.widget.Switch
+        val boxAfSwitch = android.widget.Switch(this).apply {
+            text = "Focus on 3D Scan Box (instead of laser)"
+            isChecked = processor.boxAutofocusEnabled
+            setPadding(0, pad / 3, 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                if (syncingSwitches) return@setOnCheckedChangeListener
+                setBoxAutofocusEnabled(checked)
+                if (checked && focusSweepSwitch.isChecked) {
+                    syncingSwitches = true
+                    sweepEnabled = false
+                    focusSweepSwitch.isChecked = false
+                    syncingSwitches = false
+                }
+            }
+        }
+        focusSweepSwitch = android.widget.Switch(this).apply {
             text = "Focus sweep (unlocked depth scan)"
             isChecked = sweepEnabled
             setPadding(0, pad / 3, 0, 0)
             setOnCheckedChangeListener { _, checked ->
+                if (syncingSwitches) return@setOnCheckedChangeListener
                 sweepEnabled = checked
                 setFocusSweepEnabled(checked)
+                if (checked && boxAfSwitch.isChecked) {
+                    syncingSwitches = true
+                    boxAfSwitch.isChecked = false
+                    syncingSwitches = false
+                }
             }
         }
+        layout.addView(boxAfSwitch)
         layout.addView(focusSweepSwitch)
         layout.addView(sweepNearLabel)
         layout.addView(sweepNearSeek)
@@ -2055,7 +2090,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var autoBoxBusy: Boolean = false
     /** When true, the 3D Scan Box is frozen (XYZ dots hidden; taps cannot move the box). */
     private var scanBoxLocked: Boolean = false
-    private var scanBoxBar: LinearLayout? = null
+    private var scanBoxBar: android.widget.HorizontalScrollView? = null
     private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
     private var scanBoxAutoBtn: TextView? = null
     private var scanBoxMinusBtn: TextView? = null
@@ -2064,11 +2099,41 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var scanBoxNearBtn: TextView? = null
     private var scanBoxFarBtn: TextView? = null
     private var scanBoxLockBtn: TextView? = null
+    private var scanBoxAfBtn: TextView? = null
     private var scanBoxSweepBtn: TextView? = null
     private var scanBoxClearBtn: TextView? = null
 
+    private fun setBoxAutofocusEnabled(enabled: Boolean) {
+        AppSettings.saveBoxAutofocus(this, enabled)
+        if (enabled && processor.focusSweep.enabled) {
+            AppSettings.saveFocusSweep(this, false)
+            processor.focusSweep.enabled = false
+            camera.clearSweepFocus()
+        }
+        settings = AppSettings.load(this)
+        processor.boxAutofocusEnabled = enabled
+        processor.resetBoxFocusSmoothing()
+        if (enabled) {
+            camera.clearLiveLaserFocus()
+        } else {
+            camera.clearTrackingFocus()
+        }
+        updateScanBoxBar()
+        renderWizard()
+        notifyAutoBox(
+            if (enabled) "AF: Box — autofocus locked to 3D Scan Box (laser ignored for AF)"
+            else "AF: Laser — autofocus driven by live laser",
+        )
+    }
+
     private fun setFocusSweepEnabled(enabled: Boolean) {
         AppSettings.saveFocusSweep(this, enabled)
+        if (enabled && processor.boxAutofocusEnabled) {
+            AppSettings.saveBoxAutofocus(this, false)
+            processor.boxAutofocusEnabled = false
+            processor.resetBoxFocusSmoothing()
+            camera.clearTrackingFocus()
+        }
         settings = AppSettings.load(this)
         processor.focusSweep.enabled = enabled
         if (!enabled) {
@@ -2091,13 +2156,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             cornerRadius = 20f * d
             setStroke((1.2f * d).toInt(), android.graphics.Color.argb(180, 34, 229, 139))
         }
+        val scroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            background = bg
+            visibility = View.GONE
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
-            background = bg
-            visibility = View.GONE
         }
+        scroll.addView(bar)
         fun pillBtn(label: String, color: Int = android.graphics.Color.WHITE, onClick: () -> Unit): TextView =
             TextView(this).apply {
                 text = label
@@ -2136,6 +2206,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val lockBtn = pillBtn("Lock", android.graphics.Color.rgb(253, 224, 71)) {
             toggleScanBoxLock()
         }
+        val afBtn = pillBtn("AF: Laser", android.graphics.Color.rgb(148, 163, 184)) {
+            setBoxAutofocusEnabled(!processor.boxAutofocusEnabled)
+        }
         val sweepBtn = pillBtn("Sweep", android.graphics.Color.rgb(148, 163, 184)) {
             setFocusSweepEnabled(!processor.focusSweep.enabled)
         }.apply {
@@ -2154,15 +2227,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         bar.addView(nearBtn)
         bar.addView(farBtn)
         bar.addView(lockBtn)
+        bar.addView(afBtn)
         bar.addView(sweepBtn)
         bar.addView(clearBtn)
         val lp = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL,
-        ).apply { bottomMargin = (14 * d).toInt() }
-        b.previewFrame.addView(bar, lp)
-        scanBoxBar = bar
+        ).apply {
+            bottomMargin = (14 * d).toInt()
+            leftMargin = (8 * d).toInt()
+            rightMargin = (8 * d).toInt()
+        }
+        b.previewFrame.addView(scroll, lp)
+        scanBoxBar = scroll
         scanBoxBarBg = bg
         scanBoxAutoBtn = autoBtn
         scanBoxMinusBtn = minusBtn
@@ -2171,6 +2249,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxNearBtn = nearBtn
         scanBoxFarBtn = farBtn
         scanBoxLockBtn = lockBtn
+        scanBoxAfBtn = afBtn
         scanBoxSweepBtn = sweepBtn
         scanBoxClearBtn = clearBtn
         updateScanBoxBar()
@@ -2181,8 +2260,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxLocked = !scanBoxLocked
         updateScanBoxBar()
         renderWizard()
+        val afMode = if (processor.boxAutofocusEnabled) "Box AF active" else "Live Laser AF active"
         notifyAutoBox(
-            if (scanBoxLocked) "3D Box locked — pure registration volume (Live Laser AF active)"
+            if (scanBoxLocked) "3D Box locked ($afMode)"
             else "3D Box unlocked — drag X/Y/Z dots or pinch to adjust",
         )
     }
@@ -2205,6 +2285,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val bg = scanBoxBarBg
         val swState = processor.focusSweep.latest
         val showSweepToggle = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION
+        fun syncAfPill(visible: Boolean) {
+            scanBoxAfBtn?.apply {
+                visibility = if (visible) View.VISIBLE else View.GONE
+                if (processor.boxAutofocusEnabled) {
+                    text = "AF: Box"
+                    setTextColor(android.graphics.Color.rgb(52, 211, 153))
+                } else {
+                    text = "AF: Laser"
+                    setTextColor(android.graphics.Color.rgb(148, 163, 184))
+                }
+            }
+        }
         fun syncSweepPill(visible: Boolean) {
             scanBoxSweepBtn?.apply {
                 visibility = if (visible && showSweepToggle) View.VISIBLE else View.GONE
@@ -2231,6 +2323,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
                 scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(false)
                 syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(210, 250, 204, 21))
@@ -2252,6 +2345,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     text = "Unlock"
                     setTextColor(android.graphics.Color.rgb(253, 224, 71))
                 }
+                syncAfPill(true)
                 syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(220, 56, 189, 248))
@@ -2278,6 +2372,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     text = "Lock"
                     setTextColor(android.graphics.Color.rgb(253, 224, 71))
                 }
+                syncAfPill(true)
                 syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(190, 34, 229, 139))
@@ -2295,6 +2390,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
                 scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(false)
                 syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.6f * d).toInt(), android.graphics.Color.argb(220, 250, 204, 21))
@@ -2312,6 +2408,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
                 scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(true)
                 syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(170, 56, 189, 248))
@@ -2401,6 +2498,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.pendingTargetTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
+        processor.resetBoxFocusSmoothing()
+        camera.clearTrackingFocus()
         updateScanBoxBar()
         status("3D Scan Box cleared")
         renderWizard()
@@ -2955,7 +3054,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 } ?: ""
                 val sw = processor.focusSweep.latest
                 val liveLaserD = processor.lastLaserFocusDiopters
+                val boxFocusD = processor.lastBoxFocusDiopters
                 val focusNote = when {
+                    processor.boxAutofocusEnabled && processor.targetTracker.isLocked && boxFocusD.isFinite() && boxFocusD > 0.2f ->
+                        "Box AF ${(100f / boxFocusD).roundToInt()} cm"
+                    processor.boxAutofocusEnabled && processor.targetTracker.isLocked ->
+                        "Box AF (region)"
+                    processor.boxAutofocusEnabled ->
+                        "Box AF (place 3D box)"
                     sw.enabled && sw.sweeping -> "Laser Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm · ${sw.detectedDepthBins} depths)"
                     sw.enabled && sw.detectedDepthBins > 0 -> "Laser AF ${sw.activeCm} cm (1 depth · no sweep)"
                     sw.enabled -> "Laser Sweep (waiting for laser)"

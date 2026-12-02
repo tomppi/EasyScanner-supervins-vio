@@ -144,4 +144,34 @@ class TargetTracker3DTest {
         assertTrue("Expected box shifted left after moving camera right, got normCx=${finalUpd.normCx}",
             finalUpd.normCx in 0.28f..0.44f)
     }
+
+    @Test
+    fun pureBoxAfIgnoresOffCenterLaserPointsInsideBox() {
+        val fx = 720.0; val fy = 720.0; val cx = 480.0; val cy = 360.0
+        val tracker = TargetTracker3D()
+        tracker.setScanBox(
+            TargetTracker3D.Anchor(
+                wx = 0.0, wy = 0.0, wz = 0.40,
+                halfX = 0.10, halfY = 0.10, halfZ = 0.10,
+                isLaserTarget = true,
+            ),
+        )
+        // Laser points strike the front-left corner of the 3D box (x=-8cm, z=32cm) instead of box center (0, 0, 40cm).
+        val laserPts = FloatArray(12 * 3)
+        for (i in 0 until 12) {
+            laserPts[i * 3] = -80f
+            laserPts[i * 3 + 1] = -30f + i * 5f
+            laserPts[i * 3 + 2] = 320f
+        }
+        val upd = tracker.update(960, 720, fx, fy, cx, cy, identityPose, laserPts, 12)!!
+        assertTrue(upd.visible)
+        assertTrue(upd.laserInTarget)
+        // Pure box AF fields stay locked on the 3D box center (40 cm -> 2.5 D, screen center 0.5).
+        assertEquals(0.40, upd.boxCenterDepthM, 1e-4)
+        assertEquals(2.5f, upd.boxFocusDiopters, 0.02f)
+        assertEquals(0.5f, upd.boxNormCx, 0.02f)
+        assertEquals(0.5f, upd.boxNormCy, 0.02f)
+        // Meanwhile laser-weighted normCx moved left onto the laser stripe.
+        assertTrue("Expected laser-weighted normCx shifted left, got ${upd.normCx}", upd.normCx < 0.40f)
+    }
 }
