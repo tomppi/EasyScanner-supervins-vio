@@ -184,6 +184,32 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             )?.withCalibratedUwIntrinsics(filesDir)
         }
         b.overlay.source = processor.results
+        b.overlay.targetTracker = processor.targetTracker
+        b.overlay.onPreviewTap = { u, v ->
+            processor.pendingTargetTap = u to v
+        }
+        b.overlay.onPreviewDoubleTap = {
+            clearTrackedTarget()
+        }
+        processor.targetLockListener = { _, msg ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    status(msg)
+                    renderWizard()
+                }
+            }
+        }
+        processor.targetUpdateListener = { upd ->
+            if (upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled) {
+                camera.updateTrackingFocus(
+                    normCx = upd.normCx,
+                    normCy = upd.normCy,
+                    normHalfW = upd.normHalfW,
+                    normHalfH = upd.normHalfH,
+                    targetDiopters = upd.focusDiopters,
+                )
+            }
+        }
         val initSt = settings ?: AppSettings.load(this)
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
             mode = initSt.tagMode
@@ -359,6 +385,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.tagTracker = null
         processor.stereoDepthEngine = null
         b.overlay.tagTracker = null
+        b.overlay.targetTracker = null
+        b.overlay.onPreviewTap = null
+        b.overlay.onPreviewDoubleTap = null
+        processor.targetUpdateListener = null
+        processor.targetLockListener = null
         stereoDepth.release()
         liveMesh.release()
         tagTracker.release()
@@ -1814,6 +1845,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .setNegativeButton(android.R.string.cancel, null)
             .create()
 
+        val followAfSwitch = android.widget.Switch(this).apply {
+            text = "3D target follow-focus (Tracking AF)"
+            isChecked = processor.targetTracker.followFocusEnabled
+            setPadding(0, pad / 2, 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                processor.targetTracker.followFocusEnabled = checked
+                if (!checked) camera.clearTrackingFocus()
+            }
+        }
+        layout.addView(followAfSwitch)
+
+        if (processor.targetTracker.anchor != null) {
+            val clearTargetBtn = Button(this).apply {
+                text = "Clear 3D tracking target"
+                setOnClickListener {
+                    dlg.dismiss()
+                    clearTrackedTarget()
+                }
+            }
+            layout.addView(clearTargetBtn)
+        }
+
         if (stereoRig != null && st.stereoLaserEnabled) {
             val laserAfBtn = Button(this).apply {
                 text = "Laser AF & Lock Focus"
@@ -1863,6 +1916,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
+    private fun clearTrackedTarget() {
+        processor.pendingTargetTap = null
+        processor.targetTracker.clear()
+        camera.clearTrackingFocus()
+        status("3D target cleared")
+        renderWizard()
+    }
+
     private fun focusTargetMm(): Double? {
         val fromCalib = kFocusDiopters
         if (fromCalib.isFinite() && fromCalib > 0.01) return 1000.0 / fromCalib

@@ -28,10 +28,17 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var source: TripleBuffer<FrameResult>? = null
     @Volatile var vio: VioRunner? = null
     @Volatile var tagTracker: TagTracker? = null
+    @Volatile var targetTracker: TargetTracker3D? = null
     @Volatile var hideMinimap: Boolean = true
     var sensorOrientation = 90
+    /** Single tap on the open camera preview: analysis-frame `(u, v)` pixel coordinates. */
+    var onPreviewTap: ((Float, Float) -> Unit)? = null
+    /** Double-tap on the open camera preview (outside minimap): clears active 3D target. */
+    var onPreviewDoubleTap: (() -> Unit)? = null
 
     private val m = Matrix()
+    private val invM = Matrix()
+    private val tapBuf = FloatArray(2)
     private val dp = resources.displayMetrics.density
 
     private fun stroke(color: Int, widthDp: Float, round: Boolean = false) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -106,6 +113,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val ts = tagTracker?.takeIf { it.enabled }?.latest
         if (ts != null && ts.tags.isNotEmpty()) {
             drawTrackedTags(canvas, ts)
+        }
+
+        val tt = targetTracker
+        val tu = tt?.latest
+        if (tt != null && tu != null && tu.locked && tu.visible) {
+            drawTrackedTarget(canvas, tu, tt.followFocusEnabled)
         }
 
         val vs = vio
@@ -310,19 +323,69 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         canvas.drawText("drag · pinch · double-tap re-align", r.left + 6f * dp, r.bottom - 6f * dp, hint)
     }
 
+    private var previewTapPending = false
+    private var lastPreviewTapTime = 0L
+    private var lastPreviewTapX = 0f
+    private var lastPreviewTapY = 0f
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (hideMinimap) return false
+        val inMini = !hideMinimap && minimapRect().contains(e.x, e.y)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-            val r = minimapRect()
-            if (!r.contains(e.x, e.y)) return false   // let the controls underneath have it
-            dragging = true
-            pinch = false
-            downX = e.x
-            downY = e.y
-            lastX = e.x
-            lastY = e.y
-            downTime = e.eventTime
+            if (inMini) {
+                dragging = true
+                pinch = false
+                previewTapPending = false
+                downX = e.x
+                downY = e.y
+                lastX = e.x
+                lastY = e.y
+                downTime = e.eventTime
+                return true
+            }
+            if (onPreviewTap != null) {
+                previewTapPending = true
+                dragging = false
+                pinch = false
+                downX = e.x
+                downY = e.y
+                downTime = e.eventTime
+                return true
+            }
+            return false
+        }
+        if (previewTapPending) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (hypot(e.x - downX, e.y - downY) > 18f * dp) previewTapPending = false
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dt = e.eventTime - downTime
+                    val moved = hypot(e.x - downX, e.y - downY)
+                    previewTapPending = false
+                    if (dt < 320 && moved < 18f * dp) {
+                        val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
+                            hypot(e.x - lastPreviewTapX, e.y - lastPreviewTapY) < 48f * dp
+                        if (isDouble && targetTracker?.anchor != null && onPreviewDoubleTap != null) {
+                            lastPreviewTapTime = 0L
+                            onPreviewDoubleTap?.invoke()
+                        } else {
+                            lastPreviewTapTime = e.eventTime
+                            lastPreviewTapX = e.x
+                            lastPreviewTapY = e.y
+                            if (m.invert(invM)) {
+                                tapBuf[0] = e.x
+                                tapBuf[1] = e.y
+                                invM.mapPoints(tapBuf)
+                                onPreviewTap?.invoke(tapBuf[0], tapBuf[1])
+                            }
+                        }
+                        performClick()
+                        postInvalidateOnAnimation()
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> previewTapPending = false
+            }
             return true
         }
         if (!dragging && !pinch) return false
@@ -425,6 +488,81 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             // Upright ID badge above/beside center
             canvas.drawText("#${tag.id}", sx + 7f * dp, sy - 6f * dp, tagLabelPaint)
         }
+    }
+
+    private val targetCornerLaser = stroke(Color.rgb(34, 229, 139), 2.8f, round = true)
+    private val targetCornerVio = stroke(Color.rgb(56, 189, 248), 2.5f, round = true)
+    private val targetFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(32, 34, 229, 139)
+        style = Paint.Style.FILL
+    }
+    private val targetBadgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(185, 10, 14, 22)
+        style = Paint.Style.FILL
+    }
+    private val targetPtsBuf = FloatArray(8)
+
+    private fun drawTrackedTarget(canvas: Canvas, u: TargetTracker3D.FrameUpdate, followAf: Boolean) {
+        targetPtsBuf[0] = u.boxLeftPx; targetPtsBuf[1] = u.boxTopPx
+        targetPtsBuf[2] = u.boxRightPx; targetPtsBuf[3] = u.boxTopPx
+        targetPtsBuf[4] = u.boxRightPx; targetPtsBuf[5] = u.boxBottomPx
+        targetPtsBuf[6] = u.boxLeftPx; targetPtsBuf[7] = u.boxBottomPx
+        m.mapPoints(targetPtsBuf)
+
+        var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+        for (i in 0 until 4) {
+            val sx = targetPtsBuf[i * 2]
+            val sy = targetPtsBuf[i * 2 + 1]
+            if (sx < minX) minX = sx; if (sx > maxX) maxX = sx
+            if (sy < minY) minY = sy; if (sy > maxY) maxY = sy
+        }
+        val bw = (maxX - minX).coerceAtLeast(28f * dp)
+        val bh = (maxY - minY).coerceAtLeast(28f * dp)
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val l = cx - bw * 0.5f
+        val t = cy - bh * 0.5f
+        val r = cx + bw * 0.5f
+        val b = cy + bh * 0.5f
+
+        val activePaint = if (u.laserInTarget) targetCornerLaser else targetCornerVio
+        targetFillPaint.color = if (u.laserInTarget) Color.argb(28, 34, 229, 139) else Color.argb(24, 56, 189, 248)
+        canvas.drawRect(l, t, r, b, targetFillPaint)
+
+        // Crisp camera-style corner brackets
+        val arm = min(min(bw, bh) * 0.28f, 18f * dp)
+        // Top-left
+        canvas.drawLine(l, t, l + arm, t, activePaint)
+        canvas.drawLine(l, t, l, t + arm, activePaint)
+        // Top-right
+        canvas.drawLine(r, t, r - arm, t, activePaint)
+        canvas.drawLine(r, t, r, t + arm, activePaint)
+        // Bottom-right
+        canvas.drawLine(r, b, r - arm, b, activePaint)
+        canvas.drawLine(r, b, r, b - arm, activePaint)
+        // Bottom-left
+        canvas.drawLine(l, b, l + arm, b, activePaint)
+        canvas.drawLine(l, b, l, b - arm, activePaint)
+
+        // Small center crosshair
+        val cr = 4.5f * dp
+        canvas.drawLine(cx - cr, cy, cx + cr, cy, activePaint)
+        canvas.drawLine(cx, cy - cr, cx, cy + cr, activePaint)
+
+        // Compact status badge above box
+        val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
+        val kind = if (u.laserInTarget) "LASER LOCK" else if (u.isLaserTarget) "LASER 3D" else "TARGET 3D"
+        val afTag = if (followAf) " · AF" else ""
+        val label = "$kind · $distStr$afTag"
+        val tw = tagLabelPaint.measureText(label)
+        val padH = 6f * dp
+        val padV = 3f * dp
+        val badgeH = 15f * dp + padV
+        val by = (t - badgeH - 4f * dp).coerceAtLeast(4f * dp)
+        val bx = (cx - tw * 0.5f - padH).coerceIn(4f * dp, (width - tw - padH * 2f - 4f * dp).coerceAtLeast(4f * dp))
+        canvas.drawRoundRect(bx, by, bx + tw + padH * 2f, by + badgeH, 5f * dp, 5f * dp, targetBadgeBg)
+        canvas.drawText(label, bx + padH, by + badgeH - 4.5f * dp, tagLabelPaint)
     }
 
     private fun spacing(e: MotionEvent): Float {

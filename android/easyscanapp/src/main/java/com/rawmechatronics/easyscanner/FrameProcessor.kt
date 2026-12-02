@@ -98,6 +98,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
     /** True when the calibrated ChArUco `laser_plane.json` is actively supplying LASER_CAM. */
     @Volatile var usingCalibratedPlane: Boolean = false
+    /** 3D VIO-anchored target tracker (laser target or object target) for Tracking AF & 3D wall crop. */
+    val targetTracker = TargetTracker3D()
+    @Volatile var pendingTargetTap: Pair<Float, Float>? = null
+    @Volatile var targetUpdateListener: ((TargetTracker3D.FrameUpdate?) -> Unit)? = null
+    @Volatile var targetLockListener: ((TargetTracker3D.Anchor?, String) -> Unit)? = null
     private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
     private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
@@ -676,16 +681,80 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "frame listener failed", t)
                 }
             }
+            val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            // Process any tap-to-lock 3D target and update live 3D target tracking (laser or object).
+            val targetUpdate: TargetTracker3D.FrameUpdate? = run {
+                val tap = pendingTargetTap
+                val fx = out[FrameResult.H.FX].toDouble()
+                val fy = out[FrameResult.H.FY].toDouble()
+                val cx = out[FrameResult.H.CX].toDouble()
+                val cy = out[FrameResult.H.CY].toDouble()
+                var camOff = -1
+                var camCnt = 0
+                if (tap != null || targetTracker.anchor != null) {
+                    out.forEachLayer { kind, stride, count, offset ->
+                        if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                            camOff = offset
+                            camCnt = count
+                        }
+                    }
+                }
+                val camSlice = if (camOff >= 0 && camCnt > 0) {
+                    FloatArray(camCnt * 3).also { System.arraycopy(out.data, camOff, it, 0, camCnt * 3) }
+                } else null
+                if (tap != null) {
+                    pendingTargetTap = null
+                    if (vioRigid == null) {
+                        targetLockListener?.invoke(null, "Wait for VIO tracking before locking 3D target")
+                    } else {
+                        val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..2000.0 }
+                            ?.let { it * 0.001 } ?: 0.32
+                        val locked = targetTracker.lockFromTap(
+                            tapU = tap.first,
+                            tapV = tap.second,
+                            frameW = img.width,
+                            frameH = img.height,
+                            fx = fx, fy = fy, cx = cx, cy = cy,
+                            pose = vioRigid,
+                            laserCamMm = camSlice,
+                            laserCount = camCnt,
+                            fallbackDepthM = fallbackM,
+                        )
+                        val msg = if (locked != null) {
+                            val kind = if (locked.isLaserTarget) "Laser target" else "3D target"
+                            val cm = ((targetTracker.update(img.width, img.height, fx, fy, cx, cy, vioRigid, camSlice, camCnt)?.distanceM
+                                ?: fallbackM) * 100.0).toInt()
+                            "$kind locked at ~${cm} cm (double-tap to clear)"
+                        } else {
+                            "Could not lock target — aim at object first"
+                        }
+                        targetLockListener?.invoke(locked, msg)
+                    }
+                }
+                val upd = if (targetTracker.anchor != null && vioRigid != null) {
+                    targetTracker.update(img.width, img.height, fx, fy, cx, cy, vioRigid, camSlice, camCnt)
+                } else null
+                targetUpdateListener?.invoke(upd)
+                upd
+            }
             val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
                 ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
-            val rangeEval = rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
+            val rangeEval = if (targetUpdate != null && targetUpdate.distanceM.isFinite()) {
+                val src = if (targetUpdate.laserInTarget) "laser-target" else "target"
+                rangeGate.evaluateDistance(targetUpdate.distanceM * 1000.0, src, rangeGateEnabled, rangeMinMm, rangeMaxMm)
+            } else {
+                rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
+            }
             lastRangeEval = rangeEval
-            // Clip background-wall laser points beyond `laserMaxDepthMm` AFTER range evaluation
-            // (so the distance HUD still accurately reports "Too far" if you step back) and BEFORE
-            // Live Mesh TSDF, TrackerRecorder (.f32), and 3D preview receive LASER_CAM.
-            val maxLaserZ = laserMaxDepthMm.toFloat()
-            if (maxLaserZ < 1099f) {
-                clipLaserCamByDepth(out, 80f, maxLaserZ)
+            // Clip background-wall laser points AFTER range evaluation (so "Too far" stays accurate)
+            // and BEFORE Live Mesh TSDF, TrackerRecorder (.f32), and 3D preview receive LASER_CAM.
+            if (targetTracker.anchor != null && vioRigid != null) {
+                clipLaserCamByTarget3D(out, vioRigid)
+            } else {
+                val maxLaserZ = laserMaxDepthMm.toFloat()
+                if (maxLaserZ < 1099f) {
+                    clipLaserCamByDepth(out, 80f, maxLaserZ)
+                }
             }
             val meshHook = liveMeshListener
             if (meshHook != null) {
@@ -712,7 +781,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (activePose16 != null) {
                 lastVioPose16 = activePose16.copyOf()
             }
-            val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
             val splatHook = splatAutoCaptureHook
             if (splatHook != null) {
                 try {
@@ -942,6 +1010,27 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
         if (kept < camCount) {
             StereoLaserTriangulator.replaceLaserCamInResult(out, dst, kept)
+        }
+    }
+
+    /** Compacts `LASER_CAM` points in [out] to keep only points inside the locked 3D target sphere. */
+    private fun clipLaserCamByTarget3D(out: FrameResult, pose: RigidPose) {
+        var camOff = -1
+        var camCount = 0
+        out.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                camOff = offset
+                camCount = count
+            }
+        }
+        if (camOff < 0 || camCount <= 0) return
+        val needed = camCount * 3
+        if (laserClipScratch.size < needed) {
+            laserClipScratch = FloatArray(needed)
+        }
+        val kept = targetTracker.filterLaserPointsMm(out.data, camOff, camCount, pose, laserClipScratch)
+        if (kept in 0 until camCount) {
+            StereoLaserTriangulator.replaceLaserCamInResult(out, laserClipScratch, kept)
         }
     }
 

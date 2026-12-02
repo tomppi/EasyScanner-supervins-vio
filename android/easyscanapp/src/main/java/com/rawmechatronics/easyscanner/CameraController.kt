@@ -2,6 +2,7 @@ package com.rawmechatronics.easyscanner
 
 import android.annotation.SuppressLint
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureFailure
@@ -12,6 +13,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
@@ -57,6 +59,8 @@ data class CameraInfo(
     val hasOisOff: Boolean,
     val hasDistortionOff: Boolean,
     val hasStabilizationOff: Boolean,
+    val activeArray: Rect? = null,
+    val maxAfRegions: Int = 0,
 ) {
     /**
      * The preview stream next to an [analysis] stream: the same size when the
@@ -146,6 +150,8 @@ data class CameraInfo(
                     (c.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)),
                 hasStabilizationOff = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF in
                     (c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)),
+                activeArray = active,
+                maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
             )
         }
 
@@ -282,6 +288,61 @@ class CameraController(
             field = value
             handler.post { session?.let { repeat(it) } }
         }
+
+    // --- 3D Target Tracking AF (hardware CONTROL_AF_REGIONS in AF + smooth metric follow-focus in MF) ---
+    @Volatile private var trackingAfActive: Boolean = false
+    @Volatile private var trackingNormCx: Float = 0.5f
+    @Volatile private var trackingNormCy: Float = 0.5f
+    @Volatile private var trackingNormHalfW: Float = 0.12f
+    @Volatile private var trackingNormHalfH: Float = 0.12f
+    @Volatile private var trackingFocusDiopters: Float = Float.NaN
+    private var lastTrackingPushMs: Long = 0L
+    private var lastPushedCx: Float = Float.NaN
+    private var lastPushedCy: Float = Float.NaN
+    private var lastPushedDiopters: Float = Float.NaN
+
+    /**
+     * Smoothly updates the live Camera2 focus target (throttled to ~8 Hz with deadband so FPS is unaffected):
+     * - In Autofocus mode: sets hardware `CONTROL_AF_REGIONS` strictly to the tracked target box.
+     * - In Manual Focus mode: drives `LENS_FOCUS_DISTANCE` smoothly to [targetDiopters].
+     */
+    fun updateTrackingFocus(
+        normCx: Float,
+        normCy: Float,
+        normHalfW: Float,
+        normHalfH: Float,
+        targetDiopters: Float,
+    ) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val movedBox = !lastPushedCx.isFinite() ||
+            abs(normCx - lastPushedCx) >= 0.035f ||
+            abs(normCy - lastPushedCy) >= 0.035f
+        val movedFocus = targetDiopters.isFinite() &&
+            (!lastPushedDiopters.isFinite() || abs(targetDiopters - lastPushedDiopters) >= 0.10f)
+        if (trackingAfActive && (now - lastTrackingPushMs < 120L || (!movedBox && !movedFocus))) return
+        lastTrackingPushMs = now
+        lastPushedCx = normCx
+        lastPushedCy = normCy
+        if (targetDiopters.isFinite()) lastPushedDiopters = targetDiopters
+        trackingAfActive = true
+        trackingNormCx = normCx.coerceIn(0.05f, 0.95f)
+        trackingNormCy = normCy.coerceIn(0.05f, 0.95f)
+        trackingNormHalfW = normHalfW.coerceIn(0.04f, 0.30f)
+        trackingNormHalfH = normHalfH.coerceIn(0.04f, 0.30f)
+        trackingFocusDiopters = targetDiopters
+        handler.post { session?.let { repeat(it) } }
+    }
+
+    /** Clears active 3D target tracking focus and restores normal AF / locked manual focus. */
+    fun clearTrackingFocus() {
+        if (!trackingAfActive && !trackingFocusDiopters.isFinite()) return
+        trackingAfActive = false
+        trackingFocusDiopters = Float.NaN
+        lastPushedCx = Float.NaN
+        lastPushedCy = Float.NaN
+        lastPushedDiopters = Float.NaN
+        handler.post { session?.let { repeat(it) } }
+    }
 
     /** Lens focus of the last frame (diopters), for locking it where autofocus settled. */
     @Volatile var focusDiopters: Float? = null
@@ -701,9 +762,27 @@ class CameraController(
             }
             if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, st.focusDiopters.coerceIn(0f, inf.maxDiopters))
+                val targetD = if (trackingAfActive && trackingFocusDiopters.isFinite()) {
+                    trackingFocusDiopters
+                } else {
+                    st.focusDiopters
+                }
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, targetD.coerceIn(0f, inf.maxDiopters))
             } else {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                val aa = inf.activeArray
+                if (trackingAfActive && aa != null && inf.maxAfRegions > 0) {
+                    val w = aa.width().toFloat()
+                    val h = aa.height().toFloat()
+                    val l = (aa.left + ((trackingNormCx - trackingNormHalfW) * w).toInt()).coerceIn(aa.left, aa.right - 16)
+                    val t = (aa.top + ((trackingNormCy - trackingNormHalfH) * h).toInt()).coerceIn(aa.top, aa.bottom - 16)
+                    val rgt = (aa.left + ((trackingNormCx + trackingNormHalfW) * w).toInt()).coerceIn(l + 16, aa.right)
+                    val bot = (aa.top + ((trackingNormCy + trackingNormHalfH) * h).toInt()).coerceIn(t + 16, aa.bottom)
+                    b.set(
+                        CaptureRequest.CONTROL_AF_REGIONS,
+                        arrayOf(MeteringRectangle(l, t, rgt - l, bot - t, MeteringRectangle.METERING_WEIGHT_MAX)),
+                    )
+                }
             }
             if (st.manualExposure && inf.manualSensor) {
                 val exp = (st.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
