@@ -968,6 +968,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         updateLiveMeshButtons()
         liveMesh.nominalDepthM = (focusTargetMm()?.div(1000.0) ?: 0.50).coerceIn(0.25, 1.50)
         liveMesh.start(livePoseMode)
+        syncSplatCameraMode()
         renderButtons()
     }
 
@@ -977,6 +978,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.liveMeshView.visibility = View.GONE
         b.liveMeshBar.visibility = View.GONE
         b.liveMeshDistPill.visibility = View.GONE
+        syncSplatCameraMode()
         renderButtons()
     }
 
@@ -1021,6 +1023,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         liveMesh.setPoseMode(livePoseMode)
+        syncSplatCameraMode()
         updateLiveMeshButtons()
         renderButtons()
         status("Live pose source: " + livePoseMode.label)
@@ -1260,14 +1263,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }.getOrDefault(raw)
     }
 
-    /** Push calibrated focus distance ± tolerance into FrameProcessor's live capture gate. */
+    /** Push locked-focus distance ± tolerance into FrameProcessor's live capture gate (inactive in AF). */
     private fun syncRangeSettings() {
         val st = settings ?: return
         val inSplat = !expert && wizard.step == Step.SPLAT
         processor.applyRangeSettings(
             st,
             focusTargetMm() ?: 380.0,
-            laserEnabled = !inSplat && laserEnabled(),
+            laserEnabled = st.manualFocus && !inSplat && laserEnabled(),
         )
     }
 
@@ -1520,7 +1523,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val tolCm = st.captureToleranceCm
         val minCm = (targetCm - tolCm).coerceAtLeast(8)
         val maxCm = targetCm + tolCm
-        val gateOn = st.captureRangeEnabled && (laserEnabled() || ev.source == "board")
+        val gateOn = st.captureRangeEnabled && st.manualFocus && (laserEnabled() || ev.source == "board")
         val distCm = if (ev.distanceMm.isFinite()) (ev.distanceMm / 10.0).roundToInt() else -1
         val activeCapture = processor.recordingActive || scanOn || rangePausedByApp
         val nowMs = android.os.SystemClock.elapsedRealtime()
@@ -1610,7 +1613,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
         val skipped = processor.rangeSkippedFrames
         val subText = buildString {
-            append(if (gateOn) "Focus $targetCm ±$tolCm cm ($minCm–$maxCm)" else "Gate off · Focus $targetCm ±$tolCm cm")
+            append(
+                when {
+                    gateOn -> "Focus $targetCm ±$tolCm cm ($minCm–$maxCm)"
+                    !st.manualFocus -> "Autofocus (range gate off)"
+                    else -> "Gate off · Focus $targetCm ±$tolCm cm"
+                }
+            )
             if (activeCapture && skipped > 0) append(" · $skipped skipped")
             append(" · tap")
         }
@@ -1754,32 +1763,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .setNegativeButton(android.R.string.cancel, null)
             .create()
 
-        if (stereoRig != null && st.stereoDepthEnabled) {
-            val lockedVol = stereoDepth.lockedVolume
-            val stereoBtn = Button(this).apply {
-                text = if (lockedVol != null) {
-                    "Stereo AF & Re-lock Object (${lockedVol.sizeSummary})"
-                } else {
-                    "Stereo AF & Lock 3D Object Bounds"
-                }
+        if (stereoRig != null && st.stereoLaserEnabled) {
+            val laserAfBtn = Button(this).apply {
+                text = "Laser AF & Lock Focus"
                 setOnClickListener {
                     dlg.dismiss()
                     applyStereoAutofocusAndLock()
                 }
             }
-            layout.addView(stereoBtn)
-            if (lockedVol != null) {
-                val clearBtn = Button(this).apply {
-                    text = "Unlock 3D object bounds"
-                    setOnClickListener {
-                        stereoDepth.clearLockedVolume()
-                        status("Unlocked stereo 3D object bounds")
-                        dlg.dismiss()
-                        renderWizard()
-                    }
-                }
-                layout.addView(clearBtn)
-            }
+            layout.addView(laserAfBtn)
         }
 
         if (!expert && wizard.step == Step.FUSION && info?.stillSizes?.isNotEmpty() == true) {
@@ -2110,10 +2102,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             splatLaserSuppressed = inSplat
             processor.configure(nativeConfigForCurrentStep(st, inSplat))
         }
-        val freehand = !expert && !captureBoard && (
+        val liveMeshNeedsBoard = ::liveMesh.isInitialized && liveMesh.active &&
+            livePoseMode == LiveMeshController.PoseMode.BOARD
+        val freehand = !expert && !captureBoard && !liveMeshNeedsBoard && (
             wizard.step == Step.FUSION ||
                 wizard.step == Step.LASER_ONLY ||
                 wizard.step == Step.SPLAT ||
+                wizard.step == Step.FOCUS ||
                 wizard.step == Step.DONE
         )
         if (freehand != engineSkipBoard) {
@@ -2194,37 +2189,27 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 val kFocus = messages.optDouble("k_focus").toFloat()
                 val calibrated = if (kFocus.isNaN()) "" else "\n" + getString(R.string.focus_calibrated, focusText(kFocus))
-                val stereoAfOn = stereoRig != null && st.stereoDepthEnabled && st.stereoAutofocus
-                val stereoLine = if (stereoAfOn) {
-                    val snap = stereoDepth.freshSnapshot(maxAgeMs = 1200L)
-                    val fg = snap?.foreground
-                    val laserD = processor.lastLaserFocusDiopters
-                    when {
-                        fg != null -> "\nStereo 160p: obj %.0f cm (%.0f–%.0f cm) · optimal %s".format(
-                            Locale.US, fg.zMeanM * 100f, fg.zNearM * 100f, fg.zFarM * 100f, focusText(fg.optimalDiopters),
-                        )
-                        laserD.isFinite() && laserD > 0.2f -> "\nLaser AF: optimal %s (dark exposure)".format(
-                            Locale.US, focusText(laserD),
-                        )
-                        else -> "\nStereo 160p: ${stereoDepth.status}"
+                val laserAfOn = (stereoRig != null && st.stereoLaserEnabled) || r?.flag(H.PLANE_OK) == true
+                val laserD = processor.lastLaserFocusDiopters
+                val laserAfLine = if (laserAfOn) {
+                    if (laserD.isFinite() && laserD > 0.2f) {
+                        "\nLaser AF: optimal %s".format(Locale.US, focusText(laserD))
+                    } else {
+                        "\nLaser AF: aim laser stripe at object"
                     }
                 } else ""
-                body = getString(R.string.body_focus) + "\n\n" + live + calibrated + stereoLine
-                val hasStereoTarget = stereoAfOn && (
-                    stereoDepth.freshSnapshot(maxAgeMs = 1500L)?.foreground != null ||
-                        stereoDepth.smoothedFocusDiopters.isFinite() ||
-                        processor.lastLaserFocusDiopters.isFinite()
-                    )
+                body = getString(R.string.body_focus) + "\n\n" + live + calibrated + laserAfLine
+                val hasLaserAfTarget = laserAfOn && laserD.isFinite() && laserD > 0.2f
                 acts = listOf(
                     // not only once settled: some autofocus never reports it on a flat board
                     Act(getString(R.string.act_focus_lock), enabled = d != null && !st.manualFocus) {
                         d?.let { lockFocus(it) }
                     },
-                    if (stereoAfOn) Act("Stereo AF", enabled = hasStereoTarget) { applyStereoAutofocusAndLock() }
+                    if (laserAfOn) Act("Laser AF", enabled = hasLaserAfTarget) { applyStereoAutofocusAndLock() }
                     else if (!kFocus.isNaN()) Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) }
                     else null,
                     if (st.manualFocus) Act(getString(R.string.act_focus_auto)) { unlockFocus() }
-                    else if (stereoAfOn && !kFocus.isNaN()) Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) }
+                    else if (laserAfOn && !kFocus.isNaN()) Act(getString(R.string.act_focus_calibrated)) { lockFocus(kFocus) }
                     else null,
                     Act(getString(R.string.act_board_change)) { chooseBoard() },
                 )
@@ -2295,7 +2280,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val tolCm = st.captureToleranceCm
                 val loCm = (targetCm - tolCm).coerceAtLeast(8)
                 val hiCm = targetCm + tolCm
-                val rangeLabel = if (st.captureRangeEnabled) "±$tolCm cm" else "Off"
+                val rangeLabel = if (st.captureRangeEnabled && st.manualFocus) "±$tolCm cm" else "Off"
                 val capturingNow = scanOn || (processor.recordingActive && !rangePausedByApp)
                 val fs = fusionStillSession
                 val hdCount = fs?.savedCount ?: 0
@@ -2344,10 +2329,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                     " · Stereo %.1fmm (%s)%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, depthStr)
                 } ?: ""
+                val focusNote = if (st.manualFocus) "Focus $targetCm cm ($loCm–$hiCm cm)" else "Autofocus"
                 val line2 = if (isLaserOnly) {
-                    "$vioText · Focus $targetCm cm ($loCm–$hiCm cm)$stereoSuffix"
+                    "$vioText · $focusNote$stereoSuffix"
                 } else {
-                    "$vioText · HD $hdSize · Focus $targetCm cm ($loCm–$hiCm cm)$stereoSuffix"
+                    "$vioText · HD $hdSize · $focusNote$stereoSuffix"
                 }
                 body = "$line1\n$line2"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
@@ -2407,7 +2393,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     open -> "Paused · $pairStr ($targetSize)"
                     else -> getString(R.string.body_splat)
                 }
-                val line2 = "$vioText · $targetSize · Range gate off · Autofocus$stereoSplatNote"
+                val splatFocusLabel = if (shouldForceSplatAutofocus(inSplat = true) || !st.manualFocus) {
+                    "Autofocus"
+                } else {
+                    "Focus ${focusText(st.focusDiopters)}"
+                }
+                val line2 = "$vioText · $targetSize · Range gate off · $splatFocusLabel$stereoSplatNote"
                 body = "$line1\n$line2"
                 val trackLabel = if (vio?.tracking == true) "Stop VIO" else "Track VIO"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
@@ -2636,7 +2627,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.splatAutoCaptureHook = { pose ->
             val fs = fusionStillSession
             val st = settings
-            val rangeOk = st?.captureRangeEnabled != true || processor.lastRangeEval.allowCapture
+            val rangeOk = !(st?.captureRangeEnabled == true && st.manualFocus) || processor.lastRangeEval.allowCapture
             if (fs != null && processor.recordingActive && !rangePausedByApp && rangeOk &&
                 fs.shouldAutoCapture(android.os.SystemClock.elapsedRealtime(), pose)
             ) {
