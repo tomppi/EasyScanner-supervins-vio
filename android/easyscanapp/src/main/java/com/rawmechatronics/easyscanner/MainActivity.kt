@@ -2021,7 +2021,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val recordingOpen = photoDir != null || splatSession != null
         val locked = processor.targetTracker.isLocked
         val hasView1 = autoBoxView1 != null
-        val show = !liveMesh.active && inScanStep && !recordingOpen
+        val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
+        val show = !liveMeshActive && inScanStep && !recordingOpen
         bar.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
 
