@@ -256,6 +256,34 @@ class TargetTracker3D {
         return true
     }
 
+    /** Returns the camera-space `(zNearM, zFarM)` depth span of the locked 3D Scan Box's 8 corners. */
+    fun cameraDepthSpanM(pose: RigidPose?): Pair<Double, Double>? {
+        val a = anchor ?: return null
+        if (pose == null) return null
+        val cosY = cos(a.yawRad)
+        val sinY = sin(a.yawRad)
+        val sx = doubleArrayOf(-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
+        val sy = doubleArrayOf(-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0)
+        val sz = doubleArrayOf(-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)
+        var minZ = Double.POSITIVE_INFINITY
+        var maxZ = Double.NEGATIVE_INFINITY
+        for (k in 0 until 8) {
+            val lx = sx[k] * a.halfX
+            val ly = sy[k] * a.halfY
+            val lz = sz[k] * a.halfZ
+            val cc = pose.worldToCamera(
+                a.wx + cosY * lx - sinY * ly,
+                a.wy + sinY * lx + cosY * ly,
+                a.wz + lz,
+            )
+            if (cc[2].isFinite() && cc[2] > 0.06) {
+                if (cc[2] < minZ) minZ = cc[2]
+                if (cc[2] > maxZ) maxZ = cc[2]
+            }
+        }
+        return if (minZ.isFinite() && maxZ.isFinite() && maxZ >= minZ) minZ to maxZ else null
+    }
+
     /**
      * Nudges the 3D Scan Box closer (`deltaM < 0`) or farther (`deltaM > 0`) along the current
      * camera optical axis (`+Z_cam` in world frame), so the user can visually slide the 3D cube

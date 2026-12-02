@@ -333,6 +333,34 @@ class CameraController(
         handler.post { session?.let { repeat(it) } }
     }
 
+    // --- Multi-depth VCM Focus Sweep (smooth raster oscillation across near..far depths) ---
+    @Volatile private var sweepFocusActive: Boolean = false
+    @Volatile private var sweepFocusDiopters: Float = Float.NaN
+    private var lastSweepPushMs: Long = 0L
+    private var lastSweepPushedD: Float = Float.NaN
+
+    /** Drives `LENS_FOCUS_DISTANCE` smoothly during Focus Sweep (~18 Hz throttled, zero FPS drop). */
+    fun updateSweepFocus(targetDiopters: Float) {
+        if (!targetDiopters.isFinite()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val delta = if (lastSweepPushedD.isFinite()) abs(targetDiopters - lastSweepPushedD) else 10f
+        if (sweepFocusActive && (now - lastSweepPushMs < 55L || delta < 0.06f)) return
+        lastSweepPushMs = now
+        lastSweepPushedD = targetDiopters
+        sweepFocusActive = true
+        sweepFocusDiopters = targetDiopters
+        handler.post { session?.let { repeat(it) } }
+    }
+
+    /** Stops Focus Sweep override and restores normal AF / locked manual focus. */
+    fun clearSweepFocus() {
+        if (!sweepFocusActive && !sweepFocusDiopters.isFinite()) return
+        sweepFocusActive = false
+        sweepFocusDiopters = Float.NaN
+        lastSweepPushedD = Float.NaN
+        handler.post { session?.let { repeat(it) } }
+    }
+
     /** Clears active 3D target tracking focus and restores normal AF / locked manual focus. */
     fun clearTrackingFocus() {
         if (!trackingAfActive && !trackingFocusDiopters.isFinite()) return
@@ -390,6 +418,9 @@ class CameraController(
                     val phys = result.physicalCameraTotalResults
                     val pw = phys[rig.widePhysicalId]
                     val pu = phys[rig.uwPhysicalId]
+                    pw?.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { fd ->
+                        if (fd.isFinite() && fd > 0f) focusDiopters = fd
+                    }
                     pw?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                         if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
                     }
@@ -760,7 +791,10 @@ class CameraController(
             if (inf.hasDistortionOff) {
                 b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
             }
-            if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
+            if (!forceAutofocus && sweepFocusActive && sweepFocusDiopters.isFinite() && inf.manualFocus) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, sweepFocusDiopters.coerceIn(0f, inf.maxDiopters))
+            } else if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 val targetD = if (trackingAfActive && trackingFocusDiopters.isFinite()) {
                     trackingFocusDiopters

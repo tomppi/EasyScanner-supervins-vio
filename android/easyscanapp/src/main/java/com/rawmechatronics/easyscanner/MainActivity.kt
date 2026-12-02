@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         processor.targetUpdateListener = { upd ->
-            if (upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled) {
+            if (!processor.focusSweep.enabled && upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled) {
                 camera.updateTrackingFocus(
                     normCx = upd.normCx,
                     normCy = upd.normCy,
@@ -225,7 +225,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
             }
         }
+        processor.actualFocusDioptersProvider = { camera.focusDiopters ?: Float.NaN }
+        processor.focusSweepListener = { sw ->
+            if (sw.enabled && sw.targetDiopters.isFinite()) {
+                camera.updateSweepFocus(sw.targetDiopters)
+            } else {
+                camera.clearSweepFocus()
+            }
+        }
         val initSt = settings ?: AppSettings.load(this)
+        processor.focusSweep.enabled = initSt.focusSweepEnabled
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
             mode = initSt.tagMode
             maskLaser = initSt.tagMaskLaser
@@ -408,6 +417,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onGizmoAxisResize = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
+        processor.focusSweepListener = null
+        processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
         autoBoxExecutor.shutdownNow()
         stereoDepth.release()
@@ -1249,6 +1260,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.sensorOrientation = inf.sensorOrientation
         liveMesh.sensorOrientation = inf.sensorOrientation
         processor.sensorOrientation = inf.sensorOrientation
+        processor.maxFocusDiopters = inf.maxDiopters.takeIf { it > 1f } ?: 10f
 
         processor.configure(st.nativeConfig(inf))
         val sizes = inf.analysisSizes
@@ -1877,6 +1889,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         layout.addView(followAfSwitch)
 
+        val focusSweepSwitch = android.widget.Switch(this).apply {
+            text = "Focus sweep (raster multi-depth laser)"
+            isChecked = processor.focusSweep.enabled
+            setPadding(0, pad / 3, 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                setFocusSweepEnabled(checked)
+            }
+        }
+        layout.addView(focusSweepSwitch)
+
         if (processor.targetTracker.isLocked) {
             val clearTargetBtn = Button(this).apply {
                 text = "Clear 3D tracking target"
@@ -1947,7 +1969,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var scanBoxPlusBtn: TextView? = null
     private var scanBoxNearBtn: TextView? = null
     private var scanBoxFarBtn: TextView? = null
+    private var scanBoxSweepBtn: TextView? = null
     private var scanBoxClearBtn: TextView? = null
+
+    private fun setFocusSweepEnabled(enabled: Boolean) {
+        AppSettings.saveFocusSweep(this, enabled)
+        settings = AppSettings.load(this)
+        processor.focusSweep.enabled = enabled
+        if (!enabled) {
+            camera.clearSweepFocus()
+        } else {
+            camera.clearTrackingFocus()
+        }
+        updateScanBoxBar()
+        renderWizard()
+        notifyAutoBox(
+            if (enabled) "Focus Sweep ON — sweeps lens across all depths on the laser line"
+            else "Focus Sweep OFF",
+        )
+    }
 
     private fun setupScanBoxFloatingBar() {
         val d = resources.displayMetrics.density
@@ -1998,6 +2038,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val farBtn = pillBtn("Far", android.graphics.Color.rgb(125, 211, 252)) {
             processor.pendingBoxDepthNudgeM += 0.03
         }
+        val sweepBtn = pillBtn("Sweep", android.graphics.Color.rgb(148, 163, 184)) {
+            setFocusSweepEnabled(!processor.focusSweep.enabled)
+        }
         val clearBtn = pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
             clearTrackedTarget()
         }
@@ -2007,6 +2050,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         bar.addView(plusBtn)
         bar.addView(nearBtn)
         bar.addView(farBtn)
+        bar.addView(sweepBtn)
         bar.addView(clearBtn)
         val lp = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -2022,6 +2066,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxPlusBtn = plusBtn
         scanBoxNearBtn = nearBtn
         scanBoxFarBtn = farBtn
+        scanBoxSweepBtn = sweepBtn
         scanBoxClearBtn = clearBtn
         updateScanBoxBar()
     }
@@ -2040,6 +2085,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
         val d = resources.displayMetrics.density
         val bg = scanBoxBarBg
+        val swState = processor.focusSweep.latest
+        val showSweepToggle = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION
+        fun syncSweepPill(visible: Boolean) {
+            scanBoxSweepBtn?.apply {
+                visibility = if (visible && showSweepToggle) View.VISIBLE else View.GONE
+                if (swState.enabled) {
+                    text = if (swState.sweeping) "Sweep ${swState.nearCm}↔${swState.farCm}" else "Sweep ON"
+                    setTextColor(android.graphics.Color.rgb(56, 189, 248))
+                } else {
+                    text = "Sweep"
+                    setTextColor(android.graphics.Color.rgb(148, 163, 184))
+                }
+            }
+        }
         when {
             autoBoxBusy -> {
                 scanBoxAutoBtn?.apply {
@@ -2053,6 +2112,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(210, 250, 204, 21))
             }
@@ -2073,6 +2133,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.VISIBLE
                 scanBoxNearBtn?.visibility = View.VISIBLE
                 scanBoxFarBtn?.visibility = View.VISIBLE
+                syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(190, 34, 229, 139))
             }
@@ -2088,6 +2149,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.6f * d).toInt(), android.graphics.Color.argb(220, 250, 204, 21))
             }
@@ -2103,6 +2165,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(170, 56, 189, 248))
             }
@@ -2741,7 +2804,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                     " · Stereo %.1fmm (%s)%s%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, clipStr, depthStr)
                 } ?: ""
-                val focusNote = if (st.manualFocus) "Focus $targetCm cm ($loCm–$hiCm cm)" else "Autofocus"
+                val sw = processor.focusSweep.latest
+                val focusNote = when {
+                    sw.enabled && sw.sweeping -> "Focus Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm)"
+                    sw.enabled -> "Focus Sweep (single depth)"
+                    st.manualFocus -> "Focus $targetCm cm ($loCm–$hiCm cm)"
+                    else -> "Autofocus"
+                }
                 val line2 = if (isLaserOnly) {
                     "$vioText · $focusNote$stereoSuffix"
                 } else {

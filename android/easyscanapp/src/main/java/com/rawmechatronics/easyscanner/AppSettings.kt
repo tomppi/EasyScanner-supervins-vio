@@ -61,6 +61,8 @@ data class AppSettings(
     val stereoHybridMesh: Boolean = true,
     val stereoTurntableMask: Boolean = false,
     val stereoSuperVins: Boolean = true,
+    /** Multi-depth VCM focus sweep: oscillates lens focus across near..far depths when autofocus disagrees. */
+    val focusSweepEnabled: Boolean = false,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -243,6 +245,7 @@ data class AppSettings(
                 stereoHybridMesh = false,
                 stereoTurntableMask = false,
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
+                focusSweepEnabled = p.getBoolean("focus_sweep_enabled", false),
             )
         }
 
@@ -268,6 +271,12 @@ data class AppSettings(
         fun saveLaserMaxDepthCm(ctx: Context, maxDepthCm: Int) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putInt("laser_max_depth_cm", maxDepthCm.coerceIn(25, 110))
+                .apply()
+        }
+
+        fun saveFocusSweep(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("focus_sweep_enabled", enabled)
                 .apply()
         }
 

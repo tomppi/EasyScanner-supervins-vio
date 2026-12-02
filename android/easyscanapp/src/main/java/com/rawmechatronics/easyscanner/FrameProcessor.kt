@@ -100,6 +100,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var usingCalibratedPlane: Boolean = false
     /** 3D VIO-anchored Scan Box & target tracker for Tracking AF & strict 3D wall crop. */
     val targetTracker = TargetTracker3D()
+    /** Multi-depth VCM focus-sweep controller & optical DOF sharpness filter. */
+    val focusSweep = FocusSweepController()
+    @Volatile var actualFocusDioptersProvider: (() -> Float)? = null
+    @Volatile var maxFocusDiopters: Float = 10.0f
+    @Volatile var focusSweepListener: ((FocusSweepController.State) -> Unit)? = null
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
     @Volatile var pendingBoxDepthNudgeM: Double = 0.0
     @Volatile var pendingAutoBoxCapture: ((AutoBoxFrameSnapshot) -> Unit)? = null
@@ -805,6 +810,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     clipLaserCamByDepth(out, 80f, maxLaserZ)
                 }
             }
+            // Multi-depth raster Focus Sweep: detect depth spread across the cropped laser stripe /
+            // 3D Scan Box, oscillate VCM focus smoothly across [far, near], and keep only razor-sharp
+            // in-focus points matching the frame's actual physical lens focus plane.
+            if (focusSweep.enabled) {
+                runFocusSweepPass(out, img.timestamp, vioRigid)
+            }
             val meshHook = liveMeshListener
             if (meshHook != null) {
                 try {
@@ -1095,6 +1106,42 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val kept = targetTracker.filterLaserPointsMm(out.data, camOff, camCount, pose, laserClipScratch)
         if (kept in 0 until camCount) {
             StereoLaserTriangulator.replaceLaserCamInResult(out, laserClipScratch, kept)
+        }
+    }
+
+    /** Advances [focusSweep] from the current cropped `LASER_CAM` + 3D box span and applies the DOF sharpness gate. */
+    private fun runFocusSweepPass(out: FrameResult, timestampNs: Long, pose: RigidPose?) {
+        var camOff = -1
+        var camCount = 0
+        out.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                camOff = offset
+                camCount = count
+            }
+        }
+        val slice = if (camOff >= 0 && camCount > 0) {
+            FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
+        } else null
+        val boxSpan = targetTracker.cameraDepthSpanM(pose)
+        val actualD = actualFocusDioptersProvider?.invoke() ?: Float.NaN
+        val st = focusSweep.update(
+            nowNs = timestampNs,
+            laserCamMm = slice,
+            laserCount = camCount,
+            boxNearFarM = boxSpan,
+            maxDiopters = maxFocusDiopters,
+            actualLensDiopters = actualD,
+        )
+        focusSweepListener?.invoke(st)
+        if (st.sweeping && camOff >= 0 && camCount > 0) {
+            val needed = camCount * 3
+            if (laserClipScratch.size < needed) {
+                laserClipScratch = FloatArray(needed)
+            }
+            val kept = focusSweep.filterSharpLaserPointsMm(out.data, camOff, camCount, laserClipScratch)
+            if (kept in 0 until camCount) {
+                StereoLaserTriangulator.replaceLaserCamInResult(out, laserClipScratch, kept)
+            }
         }
     }
 
