@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.2.0] - 2026-12-02
+
+### Added
+- **Wide + Ultrawide Stereo Rig & Stereo SuperVINS**:
+  - Simultaneous logical multi-camera Wide + Ultrawide pipeline with paired Stereo+IMU SuperVINS, one-tap stereo Kalibr calibration loader, and Ultrawide digital-crop intrinsics handling.
+  - **Automatic Wide VIO pause inside the 3D Scan Box**: seamlessly drops to fixed-focus mono Ultrawide + IMU (`UW-VIO (in box)`) whenever the laser hits inside the active 3D Scan Box and switches back to full `Stereo-UW-VIO` on the next frame (~33 ms) outside the box with zero reset — preventing focus-breathing VIO drift while scanning.
+- **Calibration-Free Native Stereo Laser & Online AutoLaserPlane**:
+  - Native C++ JNI epipolar Wide + Ultrawide stereo laser triangulator with rolling-shutter laser un-skew, saturated-core luma centroid, and 1D stripe median / ridge filtering.
+  - Calibration-free online `AutoLaserPlane` RANSAC + VIO-orbit self-calibration (`VioLaserPlaneRefiner`) supporting inward-angled mounts and wide orbits, automatically frozen during active recording.
+- **3D AR Scan Box, 2-Angle NPU Auto Box & Interactive XYZ Gizmo**:
+  - World-space 3D wireframe AR Scan Box with strict 3D AABB background-wall crop, pinch resize, Near/Far depth nudge, instant pre-VIO tap-to-lock with automatic 3D promotion, and a **Lock / Unlock** toggle.
+  - **2-Angle NPU Auto Box (Long + Wide)**: builds a tight yaw-aligned 3D bounding box directly from two masked views using Qualcomm Hexagon HTP `u2net.bin` (with GrabCut fallback) and 8-corner perspective refinement.
+  - **Draggable external X / Y / Z gizmo dots**: drag any colored axis dot to shift the 3D box along that local axis, or hold still for 3 seconds to resize that axis interactively.
+- **Live Laser AF, Laser-Coupled Multi-Depth Focus Sweep & `AF: Box` Switch**:
+  - Full 30 Hz **Live Laser AF** with thin-lens focus-breathing compensation so multi-depth slices stay aligned.
+  - **Laser-Coupled Multi-Depth Focus Sweep** with adjustable Near / Far / Speed sliders and an optical DOF sharpness gate (stays idle without laser and holds steady single-depth AF on flat surfaces).
+  - One-tap **`AF: Box` / `AF: Laser`** switch on the floating Scan Box bar (and in the Band dialog) to focus strictly on the 3D Scan Box center instead of the laser.
+- **Hybrid 12 mm ArUco Tags, Unified Fusion & 3D Crop Box**:
+  - 12 mm `DICT_4X4_50` ArUco constellation tracker with printable A4 sticker sheet PDF, synchronous live tag anchoring, and SE(3) VIO + Tags hybrid tracking.
+  - Unified 1-button Fusion pipeline (HD Wide stills + 30 Hz laser + loop-closed incremental SfM + Cross3DGS + TSDF STL) and interactive 3D bounding-box crop editor for `.splat` and `.ply` files.
+
+### Fixed
+- **Memory & Throughput**: Pooled `NativeTsdfVolume` blocks into 256-block slabs to prevent Scudo VMA exhaustion, pooled YUV buffers, removed the 1200-frame / laser-point cutoffs, and unlocked uncapped 30 FPS capture.
+- **Tracking & Laser Reliability**: Fixed uninitialized `last_P`/`last_R` VIO jump, eliminated 14 Hz `LASER_CAM` flicker on Ultrawide lag, rejected printed red ink and impossible diagonal planes, and guarded `lateinit liveMesh` during `onCreate`.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
