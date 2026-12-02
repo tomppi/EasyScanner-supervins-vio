@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] - 2026-12-02
+
+### Added
+- **Stereo VIO Toggle Inside 3D Scan Box (`Pause Wide stereo VIO inside 3D box`)**: Added a persisted toggle in both the **Band / Focus dialog** and **Settings → Stereo Rig** so you can choose between pausing Wide (`cam1`) while the laser is inside the 3D Scan Box (`UW-VIO (in box)`, default) or keeping full **Stereo-UW-VIO (`UW + Wide`)** active continuously while laser-focusing.
+
 ## [1.2.0] - 2026-12-02
 
 ### Added
