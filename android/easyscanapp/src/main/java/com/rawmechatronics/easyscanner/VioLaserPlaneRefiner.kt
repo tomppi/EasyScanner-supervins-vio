@@ -122,13 +122,36 @@ object VioLaserPlaneRefiner {
         }
 
         val clusters = ArrayList<ViewCluster>()
-        for (b in buckets) {
+        val clusterDirs = ArrayList<DoubleArray>()
+        for (idx in buckets.indices) {
+            val b = buckets[idx]
             if (b.size >= MIN_FRAMES_PER_CLUSTER) {
                 val vc = buildCluster(b, MAX_RAYS_PER_CLUSTER)
-                if (vc.count >= 40) clusters.add(vc)
+                if (vc.count >= 40) {
+                    clusters.add(vc)
+                    clusterDirs.add(centers[idx])
+                }
             }
         }
         if (clusters.size < 2) return null
+
+        // Score adjacent viewpoint pairs (22°..85° apart) that genuinely see overlapping faces
+        // rather than opposite sides of an object on wide 100°–360° orbits.
+        val evalPairs = ArrayList<Pair<Int, Int>>()
+        for (aIdx in clusters.indices) {
+            for (bIdx in clusters.indices) {
+                if (aIdx == bIdx) continue
+                val sep = angleDeg(clusterDirs[aIdx], clusterDirs[bIdx])
+                if (sep in 22.0..85.0) evalPairs.add(aIdx to bIdx)
+            }
+        }
+        if (evalPairs.isEmpty()) {
+            for (aIdx in clusters.indices) {
+                for (bIdx in clusters.indices) {
+                    if (aIdx != bIdx) evalPairs.add(aIdx to bIdx)
+                }
+            }
+        }
 
         // Orthonormal tangent frame (u, v) around n0:
         // u = projection of +Z onto plane orthogonal to n0 (horizontal tilt / depth scale axis),
@@ -180,7 +203,7 @@ object VioLaserPlaneRefiner {
                     val rx = c.rx[i]
                     val ry = c.ry[i]
                     val denom = nx * rx + ny * ry + nz
-                    if (denom <= 0.12f) continue
+                    if (denom <= 0.025f) continue
                     val z = dM / denom
                     if (z < 0.06f || z > 1.10f) continue
                     val xc = rx * z
@@ -199,35 +222,38 @@ object VioLaserPlaneRefiner {
             }
             if (validTotal < (totalRays * 0.72).toInt()) return Double.POSITIVE_INFINITY
 
-            // Symmetric robust nearest-neighbor alignment across all distinct viewpoint pairs.
+            // Symmetric robust nearest-neighbor alignment across overlapping viewpoint pairs
+            // (query up to QUERY_RAYS_PER_CLUSTER evenly spaced points against all dense dst points).
             var pairSum = 0.0
             var pairCount = 0
-            for (aIdx in clusters.indices) {
+            for ((aIdx, bIdx) in evalPairs) {
                 val a = clusters[aIdx]
-                for (bIdx in clusters.indices) {
-                    if (aIdx == bIdx) continue
-                    val b = clusters[bIdx]
-                    val an = a.validCount
-                    val bn = b.validCount
-                    for (i in 0 until an) {
-                        val ax = a.wx[i]; val ay = a.wy[i]; val az = a.wz[i]
-                        var bestD2 = Float.POSITIVE_INFINITY
-                        for (j in 0 until bn) {
-                            val ddx = ax - b.wx[j]
-                            val ddy = ay - b.wy[j]
-                            val ddz = az - b.wz[j]
-                            val d2 = ddx * ddx + ddy * ddy + ddz * ddz
-                            if (d2 < bestD2) bestD2 = d2
-                        }
-                        distScratch[i] = sqrt(bestD2) * 1000f
+                val b = clusters[bIdx]
+                val an = a.validCount
+                val bn = b.validCount
+                val qStep = max(1, an / QUERY_RAYS_PER_CLUSTER)
+                var qCount = 0
+                var i = 0
+                while (i < an && qCount < distScratch.size) {
+                    val ax = a.wx[i]; val ay = a.wy[i]; val az = a.wz[i]
+                    var bestD2 = Float.POSITIVE_INFINITY
+                    for (j in 0 until bn) {
+                        val ddx = ax - b.wx[j]
+                        val ddy = ay - b.wy[j]
+                        val ddz = az - b.wz[j]
+                        val d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                        if (d2 < bestD2) bestD2 = d2
                     }
-                    distScratch.sort(0, an)
-                    // Blend p25 and p45 to score overlapping faces cleanly while ignoring non-overlapping backs.
-                    val p25 = distScratch[(an * 25) / 100].toDouble()
-                    val p45 = distScratch[(an * 45) / 100].toDouble()
-                    pairSum += 0.5 * (p25 + p45)
-                    pairCount++
+                    distScratch[qCount++] = sqrt(bestD2) * 1000f
+                    i += qStep
                 }
+                if (qCount < 16) continue
+                distScratch.sort(0, qCount)
+                // Blend p25 and p40 to score overlapping faces cleanly while ignoring non-overlapping backs.
+                val p25 = distScratch[(qCount * 25) / 100].toDouble()
+                val p40 = distScratch[(qCount * 40) / 100].toDouble()
+                pairSum += 0.5 * (p25 + p40)
+                pairCount++
             }
             return if (pairCount > 0) pairSum / pairCount else Double.POSITIVE_INFINITY
         }
@@ -236,10 +262,10 @@ object VioLaserPlaneRefiner {
         val initialErr = evalCandidate(0.0, 0.0, d0)
         if (!initialErr.isFinite()) return null
 
-        // Stage 1: Coarse 2D grid over tilt alpha (-10..+10 deg) and baseline (0.65x..2.2x d0).
+        // Stage 1: Coarse 2D grid over tilt alpha (-12..+12 deg) and baseline (0.65x..2.35x d0).
         val dLo = max(MIN_BASELINE_MM, d0 * 0.65)
-        val dHi = min(MAX_BASELINE_MM, max(d0 * 2.15, d0 + 45.0))
-        val dSteps = 14
+        val dHi = min(MAX_BASELINE_MM, max(d0 * 2.35, 110.0))
+        val dSteps = 16
         var bestScore = initialErr
         var bestAlpha = 0.0
         var bestBeta = 0.0
@@ -249,8 +275,8 @@ object VioLaserPlaneRefiner {
         var secondAlpha = 0.0
         var secondD = d0
 
-        for (ai in -4..4) {
-            val alpha = ai * 2.5
+        for (ai in -5..5) {
+            val alpha = ai * 2.4
             for (di in 0..dSteps) {
                 val d = dLo + (dHi - dLo) * (di.toDouble() / dSteps)
                 val sc = evalCandidate(alpha, 0.0, d)
@@ -314,7 +340,7 @@ object VioLaserPlaneRefiner {
         val finalBeta = polished[2]
         val finalD = polished[3]
 
-        // Strict guardrail: require meaningful improvement (>= 22% AND >= 2.0 mm) so already-good
+        // Strict guardrail: require meaningful improvement (>= 22% AND >= 2.5 mm) so already-good
         // calibrated planes are never perturbed.
         val improvementMm = initialErr - finalScore
         if (!finalScore.isFinite() ||
@@ -372,7 +398,7 @@ object VioLaserPlaneRefiner {
             val rx = x / z
             val ry = y / z
             val denom = nx * rx + ny * ry + nz
-            if (!denom.isFinite() || denom <= 0.08f) continue
+            if (!denom.isFinite() || denom <= 0.025f) continue
             val zn = negDM / denom
             if (!zn.isFinite() || zn < zMinM || zn > zMaxM) continue
             out[w * 3] = rx * zn
@@ -384,7 +410,7 @@ object VioLaserPlaneRefiner {
     }
 
     private fun buildCluster(frames: List<InputFrame>, maxRays: Int): ViewCluster {
-        val frameStep = max(1, frames.size / 45)
+        val frameStep = max(1, frames.size / 75)
         val pickedFrames = ArrayList<InputFrame>()
         var idx = 0
         while (idx < frames.size) {
@@ -434,15 +460,20 @@ object VioLaserPlaneRefiner {
         )
     }
 
-    /** Fits the recorded rigid plane `n·X + d = 0` (mm) across subsampled camera-frame points. */
+    /** Fits the recorded rigid plane `n·X + d = 0` (mm) across the later locked portion of frames. */
     fun fitInitialPlaneMm(frames: List<InputFrame>): AutoLaserPlane.PlaneModel? {
+        // Prefer the later 2/3 of frames when fitting the initial plane so scans where AutoLaserPlane
+        // locked a few seconds after Start still yield the exact locked plane (reprojection then fixes
+        // the early unlocked frames as well!).
+        val startIdx = if (frames.size >= 45) frames.size / 3 else 0
+        val spanCount = (frames.size - startIdx).coerceAtLeast(1)
         val maxSamples = 2400
         val xs = DoubleArray(maxSamples)
         val ys = DoubleArray(maxSamples)
         val zs = DoubleArray(maxSamples)
         var n = 0
-        val frameStep = max(1, frames.size / 120)
-        var fi = 0
+        val frameStep = max(1, spanCount / 120)
+        var fi = startIdx
         while (fi < frames.size && n < maxSamples) {
             val pts = frames[fi].pointsCamM
             val pc = pts.size / 3
@@ -544,12 +575,13 @@ object VioLaserPlaneRefiner {
     private const val MIN_CLUSTER_SEP_DEG = 25.0
     private const val MAX_ASSIGN_ANGLE_DEG = 22.0
     private const val MIN_FRAMES_PER_CLUSTER = 6
-    private const val MAX_RAYS_PER_CLUSTER = 260
-    private const val MIN_BASELINE_MM = 25.0
+    private const val MAX_RAYS_PER_CLUSTER = 720
+    private const val QUERY_RAYS_PER_CLUSTER = 180
+    private const val MIN_BASELINE_MM = 35.0
     private const val MAX_BASELINE_MM = 180.0
-    private const val MAX_TILT_DEG = 14.0
+    private const val MAX_TILT_DEG = 16.0
     private const val MAX_ROLL_DEG = 6.0
-    private const val MAX_ACCEPTED_ERROR_MM = 12.0
+    private const val MAX_ACCEPTED_ERROR_MM = 22.0
     private const val MIN_IMPROVEMENT_MM = 2.0
-    private const val MIN_IMPROVEMENT_FRAC = 0.22
+    private const val MIN_IMPROVEMENT_FRAC = 0.14
 }

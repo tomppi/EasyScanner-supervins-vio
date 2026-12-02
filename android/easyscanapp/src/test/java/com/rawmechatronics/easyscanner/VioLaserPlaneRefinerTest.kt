@@ -39,8 +39,9 @@ class VioLaserPlaneRefinerTest {
                 val laserShift = -0.075 + frac * 0.045
                 val aimX = 0.0 + laserShift * xx
                 val aimY = 0.0 + laserShift * xy
-                val cx = aimX - radius * zx
-                val cy = aimY - radius * zy
+                val rNow = radius + ((sub % 3) - 1) * 0.055
+                val cx = aimX - rNow * zx
+                val cy = aimY - rNow * zy
                 val cz = 0.07 + frac * 0.01
                 // Camera +Y = Z × X (points downward in OpenCV camera convention)
                 val yx = zy * xz - zz * xy
@@ -159,5 +160,43 @@ class VioLaserPlaneRefinerTest {
         assertTrue("Expected baseline > 56 mm on 141409, got ${res.refinedPlane.baselineMm}", res.refinedPlane.baselineMm > 56.0)
         assertTrue("Expected error cut sharply: ${res.initialErrorMm} -> ${res.refinedErrorMm}",
             res.refinedErrorMm < res.initialErrorMm * 0.65)
+    }
+
+    @Test
+    fun refinesRealFold5Scan153412WhenPresent() {
+        val dir = java.io.File("/tmp/scan_new")
+        org.junit.Assume.assumeTrue(dir.isDirectory && java.io.File(dir, "frames.csv").isFile)
+        val laserDir = java.io.File(dir, "laser")
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        java.io.File(dir, "frames.csv").bufferedReader().use { br ->
+            val hdr = br.readLine()!!.split(',')
+            val iFrame = hdr.indexOf("frame")
+            val iVio = hdr.indexOf("vio_pose16")
+            while (true) {
+                val line = br.readLine() ?: break
+                val cols = line.split(',')
+                val idx = cols.getOrNull(iFrame)?.trim()?.toIntOrNull() ?: continue
+                val f32 = java.io.File(laserDir, "f%05d.f32".format(idx))
+                if (!f32.isFile || f32.length() < 12L) continue
+                val vp = cols.getOrNull(iVio)?.trim()?.split(Regex("\\s+")) ?: continue
+                if (vp.size < 16) continue
+                val d = DoubleArray(16) { k -> vp[k].toDouble() }
+                val pose = RigidPose.fromRowMajor16(d, 1.0) ?: continue
+                val raw = f32.readBytes()
+                val n = raw.size / 12
+                val bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                val pts = FloatArray(n * 3) { bb.getFloat() * 0.001f }
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts))
+            }
+        }
+        val t0 = System.nanoTime()
+        val res = VioLaserPlaneRefiner.refine(frames)
+        val elapsedMs = (System.nanoTime() - t0) / 1e6
+        println("Real 153412 refine in %.1f ms: %s".format(elapsedMs, res))
+        assertNotNull("Expected real 153412 scan to refine", res)
+        res!!
+        assertTrue("Expected baseline > 60 mm on 153412, got ${res.refinedPlane.baselineMm}", res.refinedPlane.baselineMm > 60.0)
+        assertTrue("Expected clear error drop: ${res.initialErrorMm} -> ${res.refinedErrorMm}",
+            res.refinedErrorMm < res.initialErrorMm * 0.85)
     }
 }

@@ -225,7 +225,7 @@ class AutoLaserPlane {
             val xn = norm[0]
             val yn = norm[1]
             val denom = nx * xn + ny * yn + nz
-            if (!denom.isFinite() || denom <= 0.08) continue
+            if (!denom.isFinite() || denom <= 0.025) continue
             val z = negD / denom
             if (!z.isFinite() || z < zMinMm || z > zMaxMm) continue
             out[outN * 3] = (xn * z).toFloat()

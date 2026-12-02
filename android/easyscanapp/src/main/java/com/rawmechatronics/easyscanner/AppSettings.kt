@@ -166,9 +166,9 @@ data class AppSettings(
             }
             // Prefer calibrated laser_plane.json when valid (0.8 mm RMS, zero Wide OIS stereo bias),
             // falling back automatically to stereo AutoLaserPlane when uncalibrated or mounted differently.
-            if (!p.getBoolean("prefer_calib_plane_v1_migrated", false)) {
+            if (!p.getBoolean("prefer_calib_plane_v2_migrated", false)) {
                 p.edit()
-                    .putBoolean("prefer_calib_plane_v1_migrated", true)
+                    .putBoolean("prefer_calib_plane_v2_migrated", true)
                     .putBoolean("stereo_laser_direct", false)
                     .apply()
             }
