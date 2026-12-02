@@ -507,7 +507,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 TagTracker.maskLaserInPlace(out, tagSnap.tags)
             }
             // Exp 3: Dual-camera epipolar stereo laser triangulation (Wide + Ultrawide).
-            if (stereoLaserEnabled && rig != null && uwSnap != null) {
+            // Always invoke even if `uwSnap == null` so an already-locked `AutoLaserPlane` still
+            // triangulates 100% of Wide frames with zero dropped LASER_CAM flickers!
+            if (stereoLaserEnabled && rig != null) {
                 val tSt0 = System.nanoTime()
                 runStereoLaserTriangulation(out, img.width, img.height, img.timestamp, uwSnap, rig, haveVioTwist)
                 lastStLaserMs = (System.nanoTime() - tSt0) / 1e6
@@ -879,12 +881,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         wideW: Int,
         wideH: Int,
         wideTsNs: Long,
-        uw: StereoLaserTriangulator.UwYuvFrame,
+        uw: StereoLaserTriangulator.UwYuvFrame?,
         rig: StereoCameraRig,
         haveVioTwist: Boolean,
     ) {
-        val uwGuess = rig.uwInfo.guess ?: return
-        if (uwGuess.width <= 1.0 || uwGuess.height <= 1.0) return
         var rawOffset = -1
         var rawCount = 0
         var planePts: FloatArray? = null
@@ -913,37 +913,42 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val wideCam = StereoLaserTriangulator.CameraModel(
             wideW, wideH, wFx, wFy, wCx, wCy, arDist,
         )
-        val uwScale = activeUwFocalScale()
-        val sx = uw.width.toDouble() / uwGuess.width
-        val sy = uw.height.toDouble() / uwGuess.height
-        val uwCam = StereoLaserTriangulator.CameraModel(
-            uw.width, uw.height,
-            uwGuess.fx * sx * uwScale, uwGuess.fy * sy * uwScale,
-            (uwGuess.cx + 0.5) * sx - 0.5, (uwGuess.cy + 0.5) * sy - 0.5,
-            uwGuess.dist,
-        )
-        val dtSec = (uw.timestampNs - wideTsNs) * 1e-9
-        val res = StereoLaserTriangulator.triangulate(
-            widePx = out.data,
-            wideOffset = rawOffset,
-            wideCount = rawCount,
-            wideCam = wideCam,
-            uw = uw,
-            uwCam = uwCam,
-            tUwFromWide = rig.tUwFromWide,
-            laserColor = laserColor,
-            dtSec = dtSec,
-            omegaWide = if (haveVioTwist) frameOmegaCam else null,
-            velWide = if (haveVioTwist) frameVelCam else null,
-            planeLaserCamMm = planePts,
-            planeLaserCount = planeCount,
-        )
-        lastStereoLaser = res
+
+        val uwGuess = rig.uwInfo.guess
+        val res: StereoLaserTriangulator.Result? = if (uw != null && uwGuess != null && uwGuess.width > 1.0 && uwGuess.height > 1.0) {
+            val uwScale = activeUwFocalScale()
+            val sx = uw.width.toDouble() / uwGuess.width
+            val sy = uw.height.toDouble() / uwGuess.height
+            val uwCam = StereoLaserTriangulator.CameraModel(
+                uw.width, uw.height,
+                uwGuess.fx * sx * uwScale, uwGuess.fy * sy * uwScale,
+                (uwGuess.cx + 0.5) * sx - 0.5, (uwGuess.cy + 0.5) * sy - 0.5,
+                uwGuess.dist,
+            )
+            val dtSec = (uw.timestampNs - wideTsNs) * 1e-9
+            StereoLaserTriangulator.triangulate(
+                widePx = out.data,
+                wideOffset = rawOffset,
+                wideCount = rawCount,
+                wideCam = wideCam,
+                uw = uw,
+                uwCam = uwCam,
+                tUwFromWide = rig.tUwFromWide,
+                laserColor = laserColor,
+                dtSec = dtSec,
+                omegaWide = if (haveVioTwist) frameOmegaCam else null,
+                velWide = if (haveVioTwist) frameVelCam else null,
+                planeLaserCamMm = planePts,
+                planeLaserCount = planeCount,
+            )
+        } else null
+        if (res != null) lastStereoLaser = res
+
         val prevPlane = autoLaserPlane.lockedPlane
         // Freeze the rigid laser plane while actively recording so sweeping onto far walls or
         // reflections can NEVER unlock or refit the plane mid-scan.
         val allowRefit = !recordingActive
-        val activePlane = if (res.pointCount >= 16) {
+        val activePlane = if (res != null && res.pointCount >= 16) {
             autoLaserPlane.feedStereoPoints(res.pointsWideMm, res.pointCount, allowRefit = allowRefit)
         } else {
             prevPlane
@@ -970,10 +975,22 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 ),
             )
         }
-        val calibPlaneValid = !stereoLaserDirect &&
-            out.flag(FrameResult.H.PLANE_OK) &&
-            planeCount >= 4 &&
-            (!res.planeDeltaMedianMm.isFinite() || kotlin.math.abs(res.planeDeltaMedianMm) <= 55.0)
+        // Require the calibrated ChArUco laser_plane.json to actually cover >= 1/3 of the detected
+        // stripe AND agree with stereo within 45 mm so a stale opposite-side plane hitting a few
+        // edge pixels can NEVER hijack a frame and cause green/cyan flickering.
+        val minCalibPts = maxOf(8, rawCount / 3)
+        val calibPlaneValid = if (res != null) {
+            !stereoLaserDirect &&
+                out.flag(FrameResult.H.PLANE_OK) &&
+                planeCount >= minCalibPts &&
+                res.planeDeltaMedianMm.isFinite() &&
+                kotlin.math.abs(res.planeDeltaMedianMm) <= 45.0
+        } else {
+            usingCalibratedPlane &&
+                !stereoLaserDirect &&
+                out.flag(FrameResult.H.PLANE_OK) &&
+                planeCount >= minCalibPts
+        }
         val shouldInject = !calibPlaneValid
         usingCalibratedPlane = calibPlaneValid
         if (shouldInject) {
@@ -982,7 +999,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             } else null
             if (planeTri != null && planeTri.size >= 12) {
                 StereoLaserTriangulator.injectLaserCamIntoResult(out, planeTri, planeTri.size / 3)
-            } else if (res.pointCount >= 4) {
+            } else if (res != null && res.pointCount >= 4) {
                 StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
             }
         }

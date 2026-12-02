@@ -80,12 +80,19 @@ class TargetTracker3D {
     var followFocusEnabled: Boolean = true
 
     private var smoothedDistM: Double = Double.NaN
+    private var laserHoldFrames: Int = 0
+    private var lastLaserBoxL: Float = Float.NaN
+    private var lastLaserBoxT: Float = Float.NaN
+    private var lastLaserBoxR: Float = Float.NaN
+    private var lastLaserBoxB: Float = Float.NaN
 
     fun clear() {
         anchor = null
         camTarget = null
         latest = null
         smoothedDistM = Double.NaN
+        laserHoldFrames = 0
+        lastLaserBoxL = Float.NaN
     }
 
     /**
@@ -421,10 +428,18 @@ class TargetTracker3D {
             }
         }
 
-        if (inCount < 6 && inFront) {
+        if (inCount >= 6) {
+            laserHoldFrames = LASER_HOLD_FRAMES
+            lastLaserBoxL = boxL; lastLaserBoxT = boxT; lastLaserBoxR = boxR; lastLaserBoxB = boxB
+        } else if (laserHoldFrames > 0 && lastLaserBoxL.isFinite()) {
+            // Brief 1–5 frame dropout grace: hold steady on the laser box instead of flickering green↔cyan.
+            laserHoldFrames--
+            boxL = lastLaserBoxL; boxT = lastLaserBoxT; boxR = lastLaserBoxR; boxB = lastLaserBoxB
+        } else if (inFront) {
             smoothedDistM = if (smoothedDistM.isFinite()) smoothedDistM * 0.75 + cz * 0.25 else cz
         }
 
+        val laserActive = inCount >= 6 || laserHoldFrames > 0
         val dist = smoothedDistM
         val diopters = if (dist.isFinite() && dist > 0.08) (1.0 / dist).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
         val normCx = ((boxL + boxR) * 0.5f / frameW).coerceIn(0.05f, 0.95f)
@@ -437,7 +452,7 @@ class TargetTracker3D {
         val upd = FrameUpdate(
             locked = true,
             isLaserTarget = a.isLaserTarget,
-            laserInTarget = inCount >= 6,
+            laserInTarget = laserActive,
             laserInTargetCount = inCount,
             anchored3D = true,
             boxLeftPx = boxL,
@@ -593,5 +608,6 @@ class TargetTracker3D {
 
     companion object {
         const val DEFAULT_RADIUS_M = 0.20
+        private const val LASER_HOLD_FRAMES = 5
     }
 }
