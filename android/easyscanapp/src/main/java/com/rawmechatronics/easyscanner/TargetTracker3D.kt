@@ -236,6 +236,27 @@ class TargetTracker3D {
     }
 
     /**
+     * Resizes the locked 3D Scan Box symmetrically along one local upright axis:
+     * `axis = 0` -> `halfX` (Long), `axis = 1` -> `halfY` (Wide), `axis = 2` -> `halfZ` (Height).
+     * Dragging the `+axis` handle outward by `deltaM` moves that face 1-to-1 with the finger.
+     */
+    fun resizeAlongLocalAxis(axis: Int, deltaM: Double): Boolean {
+        if (!deltaM.isFinite() || deltaM == 0.0) return false
+        val a = anchor ?: return false
+        val step = deltaM.coerceIn(-0.30, 0.30)
+        val maxHalf = MAX_BOX_SIZE_M * 0.5
+        val next = when (axis) {
+            0 -> a.copy(halfX = (a.halfX + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+            1 -> a.copy(halfY = (a.halfY + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+            2 -> a.copy(halfZ = (a.halfZ + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+            else -> return false
+        }
+        anchor = next
+        preferredBoxSizeM = next.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+        return true
+    }
+
+    /**
      * Nudges the 3D Scan Box closer (`deltaM < 0`) or farther (`deltaM > 0`) along the current
      * camera optical axis (`+Z_cam` in world frame), so the user can visually slide the 3D cube
      * right over their object before pressing Start.

@@ -280,7 +280,20 @@ class TwoViewAutoBoxTest {
         // Verify projected gizmo handles are emitted in front of camera.
         val pose = lookAt(doubleArrayOf(0.0, -0.50, 0.25), doubleArrayOf(a.wx, a.wy, a.wz))
         val upd = tracker.update(640, 480, 520.0, 520.0, 320.0, 240.0, pose, null, 0)!!
-        assertTrue("Gizmo handles should be projected", upd.gizmoAxesPx != null && upd.gizmoAxesPx!!.size == 12)
-        assertTrue("Gizmo stem lengths should be positive", upd.gizmoStemLenM != null && upd.gizmoStemLenM!!.all { it > 0.04f })
+        assertTrue("Gizmo handles should be projected", upd.gizmoAxesPx != null && upd.gizmoAxesPx.size == 12)
+        assertTrue("Gizmo stem lengths should be positive", upd.gizmoStemLenM != null && upd.gizmoStemLenM.all { it > 0.04f })
+
+        // Verify per-axis resize adjusts only the targeted half-extent without moving center or yaw.
+        assertTrue(tracker.resizeAlongLocalAxis(0, +0.03))
+        assertTrue(tracker.resizeAlongLocalAxis(1, -0.01))
+        assertTrue(tracker.resizeAlongLocalAxis(2, +0.02))
+        val resized = tracker.anchor!!
+        assertEquals(0.13, resized.halfX, 1e-6)
+        assertEquals(0.05, resized.halfY, 1e-6)
+        assertEquals(0.10, resized.halfZ, 1e-6)
+        assertEquals(a.wx, resized.wx, 1e-6)
+        assertEquals(a.wy, resized.wy, 1e-6)
+        assertEquals(a.wz, resized.wz, 1e-6)
+        assertEquals(yaw, resized.yawRad, 1e-6)
     }
 }

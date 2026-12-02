@@ -198,6 +198,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onGizmoAxisDrag = { axis, deltaM ->
             processor.targetTracker.translateAlongLocalAxis(axis, deltaM)
         }
+        b.overlay.onGizmoAxisResize = { axis, deltaM ->
+            if (processor.targetTracker.resizeAlongLocalAxis(axis, deltaM)) {
+                updateScanBoxBar()
+            }
+        }
         setupScanBoxFloatingBar()
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
@@ -400,6 +405,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onPreviewDoubleTap = null
         b.overlay.onPreviewPinchScale = null
         b.overlay.onGizmoAxisDrag = null
+        b.overlay.onGizmoAxisResize = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
         processor.pendingAutoBoxCapture = null

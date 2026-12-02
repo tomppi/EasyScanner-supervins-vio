@@ -8,7 +8,9 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import com.rawmechatronics.easyscanner.FrameResult.Layer
@@ -39,6 +41,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var onPreviewPinchScale: ((Float) -> Unit)? = null
     /** Dragging one of the external 3D XYZ handle dots: `(axis 0=X/1=Y/2=Z, deltaMetres)`. */
     var onGizmoAxisDrag: ((Int, Double) -> Unit)? = null
+    /** Dragging an X/Y/Z dot after holding still for 3 seconds: resizes along `(axis, deltaMetres)`. */
+    var onGizmoAxisResize: ((Int, Double) -> Unit)? = null
     /** When true, the external X/Y/Z handle dots are shown and draggable around the 3D Scan Box. */
     @Volatile var gizmoEditable: Boolean = true
 
@@ -339,12 +343,29 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private var lastPreviewTapX = 0f
     private var lastPreviewTapY = 0f
     private var activeGizmoAxis = -1
+    private var gizmoHoldStill = false
+    private var gizmoResizeMode = false
+    private var gizmoHoldDownMs = 0L
     private var gizmoDragUx = 1f
     private var gizmoDragUy = 0f
     private var gizmoDragMetersPerPx = 0.0008f
     private val gizmoScreenPts = FloatArray(12)
     private val gizmoStemLens = FloatArray(3)
     private var gizmoScreenValid = false
+    private val gizmoArcRect = RectF()
+    private val gizmoHoldRunnable = Runnable {
+        if (activeGizmoAxis >= 0 && gizmoHoldStill && !gizmoResizeMode) {
+            gizmoResizeMode = true
+            gizmoHoldStill = false
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(gizmoHoldRunnable)
+        super.onDetachedFromWindow()
+    }
 
     private fun hitGizmoAxis(x: Float, y: Float): Int {
         if (!gizmoEditable || !gizmoScreenValid || onGizmoAxisDrag == null) return -1
@@ -372,6 +393,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             val hitAxis = hitGizmoAxis(e.x, e.y)
             if (hitAxis >= 0) {
                 activeGizmoAxis = hitAxis
+                gizmoHoldStill = onGizmoAxisResize != null
+                gizmoResizeMode = false
+                gizmoHoldDownMs = SystemClock.uptimeMillis()
                 val rx = gizmoScreenPts[hitAxis * 4]
                 val ry = gizmoScreenPts[hitAxis * 4 + 1]
                 val dx = gizmoScreenPts[hitAxis * 4 + 2]
@@ -387,12 +411,18 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     gizmoDragUy = if (hitAxis == 2) -1f else if (hitAxis == 1) 1f else 0f
                     gizmoDragMetersPerPx = 0.0008f
                 }
+                downX = e.x
+                downY = e.y
                 lastX = e.x
                 lastY = e.y
                 previewTapPending = false
                 previewPinchActive = false
                 dragging = false
                 pinch = false
+                removeCallbacks(gizmoHoldRunnable)
+                if (gizmoHoldStill) {
+                    postDelayed(gizmoHoldRunnable, GIZMO_RESIZE_HOLD_MS)
+                }
                 postInvalidateOnAnimation()
                 return true
             }
@@ -423,6 +453,18 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         if (activeGizmoAxis >= 0) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_MOVE -> {
+                    if (gizmoHoldStill && !gizmoResizeMode) {
+                        // Allow small natural thumb jitter (14 dp) while holding still for 3 seconds.
+                        if (hypot(e.x - downX, e.y - downY) <= 14f * dp) {
+                            lastX = e.x
+                            lastY = e.y
+                            postInvalidateOnAnimation()
+                            return true
+                        }
+                        // Moved intentionally before 3 s -> cancel hold timer and switch to Move drag.
+                        gizmoHoldStill = false
+                        removeCallbacks(gizmoHoldRunnable)
+                    }
                     val mx = e.x - lastX
                     val my = e.y - lastY
                     lastX = e.x
@@ -430,12 +472,19 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     val projPx = mx * gizmoDragUx + my * gizmoDragUy
                     val deltaM = (projPx * gizmoDragMetersPerPx).toDouble()
                     if (kotlin.math.abs(deltaM) > 1e-5) {
-                        onGizmoAxisDrag?.invoke(activeGizmoAxis, deltaM)
+                        if (gizmoResizeMode) {
+                            onGizmoAxisResize?.invoke(activeGizmoAxis, deltaM)
+                        } else {
+                            onGizmoAxisDrag?.invoke(activeGizmoAxis, deltaM)
+                        }
                         postInvalidateOnAnimation()
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    removeCallbacks(gizmoHoldRunnable)
                     activeGizmoAxis = -1
+                    gizmoHoldStill = false
+                    gizmoResizeMode = false
                     postInvalidateOnAnimation()
                 }
             }
@@ -640,6 +689,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         color = Color.WHITE
         strokeWidth = 2.4f * dp
     }
+    private val gizmoResizeRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.rgb(250, 204, 21)
+        strokeWidth = 3.2f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
     private val gizmoTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(10, 14, 22)
         textSize = 11.5f * dp
@@ -711,7 +766,31 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     gizmoDotFill.color = col
                     canvas.drawCircle(dx, dy, dotR, gizmoDotFill)
                     canvas.drawCircle(dx, dy, dotR, if (active) gizmoDotActiveRing else gizmoDotHalo)
-                    canvas.drawText(gizmoLetters[ax], dx, dy + textDy, gizmoTextPaint)
+
+                    if (active && gizmoResizeMode) {
+                        // Active RESIZE mode: glowing amber outer ring + "↔X" label + hint pill.
+                        canvas.drawCircle(dx, dy, dotR + 4.5f * dp, gizmoResizeRing)
+                        canvas.drawText("↔", dx, dy + textDy, gizmoTextPaint)
+                        val modeTag = "RESIZE ${gizmoLetters[ax]}"
+                        val mw = tagLabelPaint.measureText(modeTag)
+                        val mpH = 5f * dp
+                        val mh = 16f * dp
+                        val mx0 = (dx - mw * 0.5f - mpH).coerceIn(4f * dp, (width - mw - mpH * 2f - 4f * dp).coerceAtLeast(4f * dp))
+                        val my0 = (dy - dotR - mh - 9f * dp).coerceAtLeast(4f * dp)
+                        canvas.drawRoundRect(mx0, my0, mx0 + mw + mpH * 2f, my0 + mh, 4f * dp, 4f * dp, targetBadgeBg)
+                        canvas.drawText(modeTag, mx0 + mpH, my0 + mh - 4f * dp, tagLabelPaint)
+                    } else {
+                        canvas.drawText(gizmoLetters[ax], dx, dy + textDy, gizmoTextPaint)
+                        if (active && gizmoHoldStill) {
+                            // Live 0..3s circular progress ring counting up to Resize mode!
+                            val elapsed = (SystemClock.uptimeMillis() - gizmoHoldDownMs).coerceAtLeast(0L)
+                            val frac = (elapsed.toFloat() / GIZMO_RESIZE_HOLD_MS.toFloat()).coerceIn(0f, 1f)
+                            val ringR = dotR + 5f * dp
+                            gizmoArcRect.set(dx - ringR, dy - ringR, dx + ringR, dy + ringR)
+                            canvas.drawArc(gizmoArcRect, -90f, 360f * frac, false, gizmoResizeRing)
+                            if (frac < 1f) postInvalidateOnAnimation()
+                        }
+                    }
                 }
             } else {
                 gizmoScreenValid = false
@@ -776,5 +855,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private fun spacing(e: MotionEvent): Float {
         if (e.pointerCount < 2) return 1f
         return hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+    }
+
+    companion object {
+        private const val GIZMO_RESIZE_HOLD_MS = 3000L
     }
 }
