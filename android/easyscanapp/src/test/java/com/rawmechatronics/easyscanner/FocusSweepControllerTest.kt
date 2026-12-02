@@ -1,17 +1,16 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FocusSweepControllerTest {
 
     @Test
-    fun sweepsAcross20cmAnd25cmObjectsAndCapturesBothSharpSlices() {
+    fun continuouslySweepsAcross20cmAnd25cmObjectsAndCapturesBothSharpSlices() {
         val ctrl = FocusSweepController().apply { enabled = true }
 
-        // Simulate a laser stripe hitting Object A at 200 mm (5.0 D) and Object B at 250 mm (4.0 D).
+        // Laser stripe hitting Object A at 200 mm (5.0 D) and Object B at 250 mm (4.0 D).
         val pts = FloatArray(20 * 3)
         for (i in 0 until 10) {
             pts[i * 3] = -20f + i * 2f
@@ -34,17 +33,17 @@ class FocusSweepControllerTest {
 
         var tNs = 1_000_000_000L
         val dtNs = 33_333_333L // 30 FPS
-        var lensD = 4.0f
-        for (frame in 0 until 45) {
+        var lensD = 3.8f
+        for (frame in 0 until 90) {
             val st = ctrl.update(
                 nowNs = tNs,
                 laserCamMm = pts,
                 laserCount = 20,
-                boxNearFarM = null,
+                boxNearFarM = 0.19 to 0.27,
                 maxDiopters = 10f,
                 actualLensDiopters = lensD,
             )
-            assertTrue("Should detect 20cm vs 25cm disagreement and sweep", st.sweeping)
+            assertTrue("Focus sweep must actively scan across the depth corridor", st.sweeping)
             if (st.targetDiopters < minFocusD) minFocusD = st.targetDiopters
             if (st.targetDiopters > maxFocusD) maxFocusD = st.targetDiopters
 
@@ -64,7 +63,6 @@ class FocusSweepControllerTest {
                 if (countA == 0) sawObjectARejectedWhenAtB = true
             }
 
-            // Simulate physical VCM following commanded target on next frame.
             lensD = st.targetDiopters
             tNs += dtNs
         }
@@ -78,18 +76,33 @@ class FocusSweepControllerTest {
     }
 
     @Test
-    fun parksCalmlyOnFlatSingleDepthObject() {
+    fun proactivelyScansCorridorEvenWhenOnlyOneDepthInitiallyDetected() {
         val ctrl = FocusSweepController().apply { enabled = true }
-        val pts = FloatArray(16 * 3)
-        for (i in 0 until 16) {
-            pts[i * 3] = i * 3f
-            pts[i * 3 + 1] = 0f
-            pts[i * 3 + 2] = 250f + (i % 3) * 2f // flat 250..254 mm (~0.06 D spread)
+        // Initially only a blurred/single surface at 20 cm is visible — sweep MUST STILL scan
+        // through the 3D box's full 18..28 cm corridor to discover deeper features at 25 cm!
+        val pts = FloatArray(10 * 3)
+        for (i in 0 until 10) {
+            pts[i * 3] = i * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 200f
         }
-        val st = ctrl.update(1_000_000_000L, pts, 16, null, 10f, 4.0f)
-        assertFalse("Flat surface should not trigger sweep", st.sweeping)
-        assertEquals(4.0f, st.targetDiopters, 0.15f)
-        val dst = FloatArray(pts.size)
-        assertEquals(-1, ctrl.filterSharpLaserPointsMm(pts, 0, 16, dst))
+        var minD = Float.POSITIVE_INFINITY
+        var maxD = Float.NEGATIVE_INFINITY
+        var tNs = 1_000_000_000L
+        for (frame in 0 until 80) {
+            val st = ctrl.update(tNs, pts, 10, boxNearFarM = 0.18 to 0.28, maxDiopters = 10f, actualLensDiopters = 4.5f)
+            assertTrue("Must continuously scan even if only 20 cm initially detected", st.sweeping)
+            if (st.targetDiopters < minD) minD = st.targetDiopters
+            if (st.targetDiopters > maxD) maxD = st.targetDiopters
+            tNs += 33_333_333L
+        }
+        assertTrue("Proactive sweep must reach 28 cm (<= 3.7 D), got $minD", minD <= 3.7f)
+        assertTrue("Proactive sweep must reach 18 cm (>= 5.4 D), got $maxD", maxD >= 5.4f)
+    }
+
+    @Test
+    fun focusBreathingScaleMatchesThinLensEquation() {
+        // f = 5.4 mm: shifting from 3.0 D (33 cm) to 5.0 D (20 cm) increases effective focal length by ~1.06%
+        val scale = FocusSweepController.focusBreathingScale(actualDiopters = 5.0, refDiopters = 3.0, focalLengthMm = 5.4)
+        assertEquals((1.0 + 0.0054 * 5.0) / (1.0 + 0.0054 * 3.0), scale, 1e-6)
+        assertEquals(1.0, FocusSweepController.focusBreathingScale(4.0, 4.0, 5.4), 1e-9)
     }
 }

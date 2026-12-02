@@ -61,6 +61,8 @@ data class CameraInfo(
     val hasStabilizationOff: Boolean,
     val activeArray: Rect? = null,
     val maxAfRegions: Int = 0,
+    /** Physical lens focal length in mm (for thin-lens focus-breathing compensation). */
+    val focalLengthMm: Float = 5.4f,
 ) {
     /**
      * The preview stream next to an [analysis] stream: the same size when the
@@ -152,6 +154,7 @@ data class CameraInfo(
                     (c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)),
                 activeArray = active,
                 maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
+                focalLengthMm = focal ?: 5.4f,
             )
         }
 
@@ -352,12 +355,40 @@ class CameraController(
         handler.post { session?.let { repeat(it) } }
     }
 
-    /** Stops Focus Sweep override and restores normal AF / locked manual focus. */
+    /** Stops Focus Sweep override and restores live Laser AF / normal focus. */
     fun clearSweepFocus() {
         if (!sweepFocusActive && !sweepFocusDiopters.isFinite()) return
         sweepFocusActive = false
         sweepFocusDiopters = Float.NaN
         lastSweepPushedD = Float.NaN
+        handler.post { session?.let { repeat(it) } }
+    }
+
+    // --- Pure Live Laser AF (metric focus driven strictly by live laser points, never the 3D box) ---
+    @Volatile private var liveLaserAfActive: Boolean = false
+    @Volatile private var liveLaserAfDiopters: Float = Float.NaN
+    private var lastLaserAfPushMs: Long = 0L
+    private var lastLaserAfPushedD: Float = Float.NaN
+
+    /** Smoothly drives Wide VCM focus directly to the live laser's measured metric depth (~10 Hz throttled). */
+    fun updateLiveLaserFocus(targetDiopters: Float) {
+        if (!targetDiopters.isFinite() || targetDiopters <= 0.15f) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val delta = if (lastLaserAfPushedD.isFinite()) abs(targetDiopters - lastLaserAfPushedD) else 10f
+        if (liveLaserAfActive && (now - lastLaserAfPushMs < 95L || delta < 0.08f)) return
+        lastLaserAfPushMs = now
+        lastLaserAfPushedD = targetDiopters
+        liveLaserAfActive = true
+        liveLaserAfDiopters = targetDiopters
+        handler.post { session?.let { repeat(it) } }
+    }
+
+    /** Clears Live Laser AF override and restores normal AF / locked manual focus. */
+    fun clearLiveLaserFocus() {
+        if (!liveLaserAfActive && !liveLaserAfDiopters.isFinite()) return
+        liveLaserAfActive = false
+        liveLaserAfDiopters = Float.NaN
+        lastLaserAfPushedD = Float.NaN
         handler.post { session?.let { repeat(it) } }
     }
 
@@ -794,6 +825,9 @@ class CameraController(
             if (!forceAutofocus && sweepFocusActive && sweepFocusDiopters.isFinite() && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, sweepFocusDiopters.coerceIn(0f, inf.maxDiopters))
+            } else if (!forceAutofocus && liveLaserAfActive && liveLaserAfDiopters.isFinite() && inf.manualFocus) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, liveLaserAfDiopters.coerceIn(0f, inf.maxDiopters))
             } else if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 val targetD = if (trackingAfActive && trackingFocusDiopters.isFinite()) {

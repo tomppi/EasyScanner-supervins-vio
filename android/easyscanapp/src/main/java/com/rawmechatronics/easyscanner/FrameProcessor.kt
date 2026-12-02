@@ -104,12 +104,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val focusSweep = FocusSweepController()
     @Volatile var actualFocusDioptersProvider: (() -> Float)? = null
     @Volatile var maxFocusDiopters: Float = 10.0f
+    @Volatile var wideFocalLengthMm: Float = 5.4f
+    @Volatile var refFocusDiopters: Float = Float.NaN
     @Volatile var focusSweepListener: ((FocusSweepController.State) -> Unit)? = null
+    /** When true (and Focus Sweep is OFF), live laser points continuously drive camera autofocus. */
+    @Volatile var liveLaserAfEnabled: Boolean = true
+    @Volatile var liveLaserAfListener: ((Float) -> Unit)? = null
+    private var smoothedLiveLaserD: Double = Double.NaN
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
-    /** Tap-to-Laser-AF when the 3D Scan Box is locked: `(u, v)` in analysis pixels. */
-    @Volatile var pendingLaserAfTap: Pair<Float, Float>? = null
-    /** Called when [pendingLaserAfTap] resolves: `(u, v, frameW, frameH, focusDiopters, distCm)`. */
-    @Volatile var laserAfTapListener: ((Float, Float, Int, Int, Float, Int) -> Unit)? = null
     @Volatile var pendingBoxDepthNudgeM: Double = 0.0
     @Volatile var pendingAutoBoxCapture: ((AutoBoxFrameSnapshot) -> Unit)? = null
     @Volatile var sensorOrientation: Int = 90
@@ -808,26 +810,20 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             // and BEFORE Live Mesh TSDF, TrackerRecorder (.f32), and 3D preview receive LASER_CAM.
             if (targetTracker.anchor != null && vioRigid != null) {
                 clipLaserCamByTarget3D(out, vioRigid)
-                // Recompute lastLaserFocusDiopters strictly from the laser inside the 3D Scan Box so
-                // "Laser AF & Lock Focus" always focuses on the object inside the box, never background walls.
-                updateBoxCroppedLaserFocus(out)
             } else {
                 val maxLaserZ = laserMaxDepthMm.toFloat()
                 if (maxLaserZ < 1099f) {
                     clipLaserCamByDepth(out, 80f, maxLaserZ)
                 }
             }
-            // Dedicated tap-to-Laser-AF when the 3D Scan Box is locked (never moves or replaces the box!).
-            val afTap = pendingLaserAfTap
-            if (afTap != null) {
-                pendingLaserAfTap = null
-                resolveLaserAfTap(out, afTap.first, afTap.second, img.width, img.height)
-            }
-            // Multi-depth raster Focus Sweep: detect depth spread across the cropped laser stripe /
-            // 3D Scan Box, oscillate VCM focus smoothly across [far, near], and keep only razor-sharp
-            // in-focus points matching the frame's actual physical lens focus plane.
+            // The laser itself is ALWAYS the autofocus source (never the 3D Scan Box center!):
+            // - Focus Sweep ON: continuously sweeps lens focus across the 3D box / working depth corridor
+            //   to discover & capture every depth along the laser line at peak optical sharpness.
+            // - Focus Sweep OFF: live laser points inside the box continuously drive camera focus.
             if (focusSweep.enabled) {
                 runFocusSweepPass(out, img.timestamp, vioRigid)
+            } else {
+                updateLiveLaserAf(out)
             }
             val meshHook = liveMeshListener
             if (meshHook != null) {
@@ -965,11 +961,21 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             return
         }
         refreshArDist()
-        val wFx = out[FrameResult.H.FX].toDouble()
-        val wFy = out[FrameResult.H.FY].toDouble()
+        val wFxBase = out[FrameResult.H.FX].toDouble()
+        val wFyBase = out[FrameResult.H.FY].toDouble()
         val wCx = out[FrameResult.H.CX].toDouble()
         val wCy = out[FrameResult.H.CY].toDouble()
-        if (!wFx.isFinite() || wFx <= 10.0 || !wFy.isFinite() || wFy <= 10.0) return
+        if (!wFxBase.isFinite() || wFxBase <= 10.0 || !wFyBase.isFinite() || wFyBase <= 10.0) return
+
+        // Compensate thin-lens focus breathing so multi-depth slices (e.g. 20 cm vs 25 cm during
+        // Focus Sweep or live Laser AF) stay aligned to < 0.2 mm with zero scale seam.
+        val actualFocusD = actualFocusDioptersProvider?.invoke()?.toDouble() ?: Double.NaN
+        val refD = refFocusDiopters.toDouble()
+        val breathScale = if (actualFocusD.isFinite() && refD.isFinite()) {
+            FocusSweepController.focusBreathingScale(actualFocusD, refD, wideFocalLengthMm.toDouble())
+        } else 1.0
+        val wFx = wFxBase * breathScale
+        val wFy = wFyBase * breathScale
 
         val wideCam = StereoLaserTriangulator.CameraModel(
             wideW, wideH, wFx, wFy, wCx, wCy, arDist,
@@ -1122,8 +1128,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    /** Updates [lastLaserFocusDiopters] from the already-cropped `LASER_CAM` points inside the 3D Scan Box. */
-    private fun updateBoxCroppedLaserFocus(out: FrameResult) {
+    /**
+     * Pure Live Laser AF: measures depth strictly from the live laser points (cropped to the 3D
+     * Scan Box when present) and drives camera focus smoothly onto the laser line itself.
+     * When the laser is absent on a frame, focus holds steady (never jumping to box center or wall).
+     */
+    private fun updateLiveLaserAf(out: FrameResult) {
         var camOff = -1
         var camCount = 0
         out.forEachLayer { kind, stride, count, offset ->
@@ -1132,73 +1142,21 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 camCount = count
             }
         }
-        if (camOff >= 0 && camCount >= 3) {
-            val slice = FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
-            val boxFocus = StereoDepthEngine.focusDioptersFromLaserCamMm(slice, camCount)?.first
-            if (boxFocus != null && boxFocus.isFinite()) lastLaserFocusDiopters = boxFocus
+        if (camOff < 0 || camCount < 4) return
+        val slice = FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
+        val laserD = StereoDepthEngine.focusDioptersFromLaserCamMm(slice, camCount)?.first ?: return
+        if (!laserD.isFinite() || laserD <= 0.2f) return
+        lastLaserFocusDiopters = laserD
+        val d = laserD.toDouble().coerceIn(0.25, maxFocusDiopters.toDouble().coerceIn(2.0, 14.0))
+        smoothedLiveLaserD = if (smoothedLiveLaserD.isFinite()) {
+            smoothedLiveLaserD * 0.65 + d * 0.35
+        } else d
+        if (liveLaserAfEnabled) {
+            liveLaserAfListener?.invoke(smoothedLiveLaserD.toFloat())
         }
     }
 
-    /** Resolves a viewfinder tap `(tapU, tapV)` to the nearest laser depth inside the locked 3D box. */
-    private fun resolveLaserAfTap(out: FrameResult, tapU: Float, tapV: Float, frameW: Int, frameH: Int) {
-        val fx = out[FrameResult.H.FX].toDouble().takeIf { it.isFinite() && it > 10.0 } ?: (frameW * 0.72)
-        val fy = out[FrameResult.H.FY].toDouble().takeIf { it.isFinite() && it > 10.0 } ?: fx
-        val cx = out[FrameResult.H.CX].toDouble().takeIf { it.isFinite() && it > 1.0 } ?: (frameW * 0.5)
-        val cy = out[FrameResult.H.CY].toDouble().takeIf { it.isFinite() && it > 1.0 } ?: (frameH * 0.5)
-
-        var camOff = -1
-        var camCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
-                camOff = offset
-                camCount = count
-            }
-        }
-        var bestDiopters = Float.NaN
-        var bestDistCm = -1
-        var bestU = tapU
-        var bestV = tapV
-        if (camOff >= 0 && camCount > 0) {
-            val radiusPx = maxOf(frameW, frameH) * 0.16f
-            val radius2 = radiusPx * radiusPx
-            val zs = DoubleArray(minOf(camCount, 256))
-            var nNear = 0
-            var su = 0.0; var sv = 0.0
-            for (i in 0 until camCount) {
-                val b = camOff + i * 3
-                val x = out.data[b] * 0.001
-                val y = out.data[b + 1] * 0.001
-                val z = out.data[b + 2] * 0.001
-                if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z !in 0.07..1.80) continue
-                val u = (fx * (x / z) + cx).toFloat()
-                val v = (fy * (y / z) + cy).toFloat()
-                val du = u - tapU
-                val dv = v - tapV
-                if (du * du + dv * dv <= radius2 && nNear < zs.size) {
-                    zs[nNear++] = z
-                    su += u
-                    sv += v
-                }
-            }
-            if (nNear >= 2) {
-                zs.sort(0, nNear)
-                val medZ = zs[nNear / 2]
-                bestDiopters = (1.0 / medZ).toFloat().coerceIn(0.2f, 12.0f)
-                bestDistCm = (medZ * 100.0).toInt()
-                bestU = (su / nNear).toFloat()
-                bestV = (sv / nNear).toFloat()
-            } else if (lastLaserFocusDiopters.isFinite() && lastLaserFocusDiopters > 0.2f) {
-                bestDiopters = lastLaserFocusDiopters
-                bestDistCm = (100f / lastLaserFocusDiopters).toInt()
-            }
-        } else if (lastLaserFocusDiopters.isFinite() && lastLaserFocusDiopters > 0.2f) {
-            bestDiopters = lastLaserFocusDiopters
-            bestDistCm = (100f / lastLaserFocusDiopters).toInt()
-        }
-        laserAfTapListener?.invoke(bestU, bestV, frameW, frameH, bestDiopters, bestDistCm)
-    }
-
-    /** Advances [focusSweep] from the current cropped `LASER_CAM` + 3D box span and applies the DOF sharpness gate. */
+    /** Advances continuous depth-scanning [focusSweep] and applies the tight optical DOF sharpness gate. */
     private fun runFocusSweepPass(out: FrameResult, timestampNs: Long, pose: RigidPose?) {
         var camOff = -1
         var camCount = 0
@@ -1212,12 +1170,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
         } else null
         val boxSpan = targetTracker.cameraDepthSpanM(pose)
+        val fallbackSpan = rangeMinMm to minOf(rangeMaxMm, laserMaxDepthMm)
         val actualD = actualFocusDioptersProvider?.invoke() ?: Float.NaN
         val st = focusSweep.update(
             nowNs = timestampNs,
             laserCamMm = slice,
             laserCount = camCount,
             boxNearFarM = boxSpan,
+            fallbackRangeMm = fallbackSpan,
             maxDiopters = maxFocusDiopters,
             actualLensDiopters = actualD,
         )

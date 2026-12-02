@@ -186,10 +186,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.source = processor.results
         b.overlay.targetTracker = processor.targetTracker
         b.overlay.onPreviewTap = { u, v ->
-            if (scanBoxLocked && processor.targetTracker.isLocked) {
-                // Box is locked -> tap selects Laser AF right where the user tapped, never moving the box!
-                processor.pendingLaserAfTap = u to v
-            } else {
+            // When the 3D Scan Box is locked, ignore preview taps completely so the box stays frozen
+            // and never interferes with live Laser AF.
+            if (!scanBoxLocked) {
                 processor.pendingTargetTap = u to v
             }
         }
@@ -215,54 +214,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         setupScanBoxFloatingBar()
-        processor.laserAfTapListener = { u, v, fw, fh, diopters, distCm ->
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                val normU = (u / fw.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                val normV = (v / fh.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                manualLaserAfOverride = true
-                if (diopters.isFinite() && diopters > 0.2f) {
-                    if (processor.focusSweep.enabled) {
-                        setFocusSweepEnabled(false)
-                    }
-                    lockFocus(diopters)
-                    camera.updateTrackingFocus(normU, normV, 0.08f, 0.08f, diopters)
-                    b.overlay.showLaserAfPulse(u, v, "Laser AF ${distCm}cm")
-                    notifyAutoBox("Laser AF locked at ${distCm} cm (${focusText(diopters)})")
-                } else {
-                    camera.updateTrackingFocus(normU, normV, 0.08f, 0.08f, Float.NaN)
-                    b.overlay.showLaserAfPulse(u, v, "AF target")
-                    notifyAutoBox("AF aimed at tapped point (sweep laser onto spot for exact depth)")
-                }
-            }
-        }
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     autoBoxView1 = null
-                    manualLaserAfOverride = false
                     status(msg)
                     updateScanBoxBar()
                     renderWizard()
                 }
             }
         }
-        processor.targetUpdateListener = { upd ->
-            if (!processor.focusSweep.enabled && !manualLaserAfOverride &&
-                upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled
-            ) {
-                camera.updateTrackingFocus(
-                    normCx = upd.normCx,
-                    normCy = upd.normCy,
-                    normHalfW = upd.normHalfW,
-                    normHalfH = upd.normHalfH,
-                    targetDiopters = upd.focusDiopters,
-                )
+        // The 3D Scan Box is strictly a registration volume — NEVER the autofocus source.
+        // Autofocus is ALWAYS driven by the live laser itself (either Live Laser AF or continuous Focus Sweep).
+        processor.targetUpdateListener = null
+        processor.liveLaserAfListener = { laserD ->
+            if (!processor.focusSweep.enabled) {
+                camera.updateLiveLaserFocus(laserD)
             }
         }
         processor.actualFocusDioptersProvider = { camera.focusDiopters ?: Float.NaN }
         processor.focusSweepListener = { sw ->
             if (sw.enabled && sw.targetDiopters.isFinite()) {
+                camera.clearLiveLaserFocus()
                 camera.updateSweepFocus(sw.targetDiopters)
             } else {
                 camera.clearSweepFocus()
@@ -270,6 +243,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val initSt = settings ?: AppSettings.load(this)
         processor.focusSweep.enabled = initSt.focusSweepEnabled
+        processor.refFocusDiopters = initSt.focusDiopters
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
             mode = initSt.tagMode
             maskLaser = initSt.tagMaskLaser
@@ -452,7 +426,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onGizmoAxisResize = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
-        processor.laserAfTapListener = null
+        processor.liveLaserAfListener = null
         processor.focusSweepListener = null
         processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
@@ -609,8 +583,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val targetCm = (100f / laserD).roundToInt().coerceIn(8, 200)
         val clipCm = (targetCm + 22).coerceIn(30, 95)
         AppSettings.saveLaserMaxDepthCm(this, clipCm)
-        manualLaserAfOverride = true
-        camera.clearTrackingFocus()
+        processor.refFocusDiopters = laserD
+        camera.clearLiveLaserFocus()
         lockFocus(laserD)
         status("Laser AF locked at ${focusText(laserD)} · wall clip ≤${clipCm} cm")
         renderWizard()
@@ -1299,6 +1273,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         liveMesh.sensorOrientation = inf.sensorOrientation
         processor.sensorOrientation = inf.sensorOrientation
         processor.maxFocusDiopters = inf.maxDiopters.takeIf { it > 1f } ?: 10f
+        processor.wideFocalLengthMm = inf.focalLengthMm
 
         processor.configure(st.nativeConfig(inf))
         val sizes = inf.analysisSizes
@@ -1917,18 +1892,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .create()
 
         val followAfSwitch = android.widget.Switch(this).apply {
-            text = "3D target follow-focus (Tracking AF)"
-            isChecked = processor.targetTracker.followFocusEnabled
+            text = "Live Laser AF (laser drives focus)"
+            isChecked = processor.liveLaserAfEnabled
             setPadding(0, pad / 2, 0, 0)
             setOnCheckedChangeListener { _, checked ->
-                processor.targetTracker.followFocusEnabled = checked
-                if (!checked) camera.clearTrackingFocus()
+                processor.liveLaserAfEnabled = checked
+                if (!checked) camera.clearLiveLaserFocus()
             }
         }
         layout.addView(followAfSwitch)
 
         val focusSweepSwitch = android.widget.Switch(this).apply {
-            text = "Focus sweep (raster multi-depth laser)"
+            text = "Focus sweep (continuous depth scan)"
             isChecked = processor.focusSweep.enabled
             setPadding(0, pad / 3, 0, 0)
             setOnCheckedChangeListener { _, checked ->
@@ -1999,10 +1974,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
     private var autoBoxBusy: Boolean = false
-    /** When true, the 3D Scan Box is frozen (XYZ dots hidden) and tapping selects Laser AF. */
+    /** When true, the 3D Scan Box is frozen (XYZ dots hidden; taps cannot move the box). */
     private var scanBoxLocked: Boolean = false
-    /** True after the user manually selects Laser AF so box follow-focus won't override it. */
-    @Volatile private var manualLaserAfOverride: Boolean = false
     private var scanBoxBar: LinearLayout? = null
     private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
     private var scanBoxAutoBtn: TextView? = null
@@ -2022,13 +1995,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (!enabled) {
             camera.clearSweepFocus()
         } else {
-            camera.clearTrackingFocus()
+            camera.clearLiveLaserFocus()
         }
         updateScanBoxBar()
         renderWizard()
         notifyAutoBox(
-            if (enabled) "Focus Sweep ON — sweeps lens across all depths on the laser line"
-            else "Focus Sweep OFF",
+            if (enabled) "Focus Sweep ON — continuously scanning lens focus across the laser depth"
+            else "Focus Sweep OFF — Live Laser AF active",
         )
     }
 
@@ -2125,7 +2098,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         updateScanBoxBar()
         renderWizard()
         notifyAutoBox(
-            if (scanBoxLocked) "3D Box locked — tap the laser line to select Laser AF"
+            if (scanBoxLocked) "3D Box locked — pure registration volume (Live Laser AF active)"
             else "3D Box unlocked — drag X/Y/Z dots or pinch to adjust",
         )
     }
@@ -2340,13 +2313,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         autoBoxView1 = null
         autoBoxBusy = false
         scanBoxLocked = false
-        manualLaserAfOverride = false
         processor.pendingAutoBoxCapture = null
         processor.pendingTargetTap = null
-        processor.pendingLaserAfTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
-        camera.clearTrackingFocus()
         updateScanBoxBar()
         status("3D Scan Box cleared")
         renderWizard()
@@ -2898,9 +2868,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     " · Stereo %.1fmm (%s)%s%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, clipStr, depthStr)
                 } ?: ""
                 val sw = processor.focusSweep.latest
+                val liveLaserD = processor.lastLaserFocusDiopters
                 val focusNote = when {
                     sw.enabled && sw.sweeping -> "Focus Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm)"
-                    sw.enabled -> "Focus Sweep (single depth)"
+                    sw.enabled -> "Focus Sweep (ready)"
+                    processor.liveLaserAfEnabled && liveLaserD.isFinite() && liveLaserD > 0.2f ->
+                        "Live Laser AF ${(100f / liveLaserD).roundToInt()} cm"
+                    processor.liveLaserAfEnabled -> "Live Laser AF (aim laser)"
                     st.manualFocus -> "Focus $targetCm cm ($loCm–$hiCm cm)"
                     else -> "Autofocus"
                 }
