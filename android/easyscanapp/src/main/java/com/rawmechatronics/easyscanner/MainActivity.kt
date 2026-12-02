@@ -2954,8 +2954,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val sw = processor.focusSweep.latest
                 val liveLaserD = processor.lastLaserFocusDiopters
                 val focusNote = when {
-                    sw.enabled && sw.sweeping -> "Focus Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm)"
-                    sw.enabled -> "Focus Sweep (ready)"
+                    sw.enabled && sw.sweeping -> "Laser Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm · ${sw.detectedDepthBins} depths)"
+                    sw.enabled && sw.detectedDepthBins > 0 -> "Laser AF ${sw.activeCm} cm (1 depth · no sweep)"
+                    sw.enabled -> "Laser Sweep (waiting for laser)"
                     processor.liveLaserAfEnabled && liveLaserD.isFinite() && liveLaserD > 0.2f ->
                         "Live Laser AF ${(100f / liveLaserD).roundToInt()} cm"
                     processor.liveLaserAfEnabled -> "Live Laser AF (aim laser)"

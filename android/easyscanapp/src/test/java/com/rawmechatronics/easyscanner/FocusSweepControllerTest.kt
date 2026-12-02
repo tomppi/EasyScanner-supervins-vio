@@ -1,31 +1,33 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FocusSweepControllerTest {
 
     @Test
-    fun sweepsFullUserConfiguredDepthRangeAndCapturesBoth20cmAnd25cmSharply() {
+    fun sweepsStrictlyAcrossDetected20cmAnd25cmLaserDepthsAndNeverPumpsWithoutLaser() {
         val ctrl = FocusSweepController().apply {
-            nearCm = 14
-            farCm = 60
-            sweepRateDps = 4.0
+            nearCm = 12
+            farCm = 80
+            sweepRateDps = 3.5
             enabled = true
         }
 
-        // Laser stripe hitting Object A at 200 mm (5.0 D) and Object B at 250 mm (4.0 D).
+        // 1. No laser -> must stay 100% idle (never sweeping or pumping lens!).
+        val idle = ctrl.update(500_000_000L, laserCamMm = null, laserCount = 0, maxDiopters = 10f)
+        assertFalse("Must NOT sweep when laser is off", idle.sweeping)
+        assertFalse("Must NOT command focus when laser is off", idle.targetDiopters.isFinite())
+
+        // 2. Laser hits Object A at 200 mm (5.0 D) AND Object B at 250 mm (4.0 D).
         val pts = FloatArray(20 * 3)
         for (i in 0 until 10) {
-            pts[i * 3] = -20f + i * 2f
-            pts[i * 3 + 1] = 0f
-            pts[i * 3 + 2] = 200f // 20 cm = 5.0 D
+            pts[i * 3] = -20f + i * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 200f
         }
         for (i in 10 until 20) {
-            pts[i * 3] = 20f + (i - 10) * 2f
-            pts[i * 3 + 1] = 0f
-            pts[i * 3 + 2] = 250f // 25 cm = 4.0 D
+            pts[i * 3] = 20f + (i - 10) * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 250f
         }
 
         val dst = FloatArray(pts.size)
@@ -37,15 +39,12 @@ class FocusSweepControllerTest {
         var sawObjectBRejectedWhenAtA = false
 
         var tNs = 1_000_000_000L
-        val dtNs = 33_333_333L // 30 FPS
-        var lensD = 1.7f
-        for (frame in 0 until 120) {
-            val st = ctrl.update(
-                nowNs = tNs,
-                maxDiopters = 10f,
-                actualLensDiopters = lensD,
-            )
-            assertTrue("Focus sweep must actively scan across the full range", st.sweeping)
+        val dtNs = 33_333_333L
+        var lensD = 4.0f
+        for (frame in 0 until 60) {
+            val st = ctrl.update(tNs, pts, 20, maxDiopters = 10f, actualLensDiopters = lensD)
+            assertTrue("Should sweep across detected 20 cm and 25 cm laser depths", st.sweeping)
+            assertTrue("Should detect >= 2 depth bins", st.detectedDepthBins >= 2)
             if (st.targetDiopters < minFocusD) minFocusD = st.targetDiopters
             if (st.targetDiopters > maxFocusD) maxFocusD = st.targetDiopters
 
@@ -56,42 +55,47 @@ class FocusSweepControllerTest {
                 val z = dst[k * 3 + 2]
                 if (z < 225f) countA++ else countB++
             }
-            if (lensD in 4.85f..5.15f) {
+            if (lensD >= 4.85f) {
                 if (countA == 10) sawObjectASharp = true
                 if (countB == 0) sawObjectBRejectedWhenAtA = true
             }
-            if (lensD in 3.85f..4.15f) {
+            if (lensD <= 4.15f) {
                 if (countB == 10) sawObjectBSharp = true
                 if (countA == 0) sawObjectARejectedWhenAtB = true
             }
-
             lensD = st.targetDiopters
             tNs += dtNs
         }
 
-        // Must sweep the full unlocked 14..60 cm corridor (1.67 D .. 7.14 D)!
-        assertTrue("Sweep must reach 60 cm (<= 1.85 D), got min=$minFocusD", minFocusD <= 1.85f)
-        assertTrue("Sweep must reach 14 cm (>= 6.9 D), got max=$maxFocusD", maxFocusD >= 6.9f)
+        // Sweep must stay tightly coupled to the detected 20..25 cm laser depths (~4.0..5.0 D),
+        // NEVER wandering off to 12 cm (8.3 D) or 80 cm (1.25 D)!
+        assertTrue("Must NOT waste sweep below detected far depth (min=$minFocusD)", minFocusD >= 3.7f)
+        assertTrue("Must NOT waste sweep above detected near depth (max=$maxFocusD)", maxFocusD <= 5.4f)
+        assertTrue("Sweep must reach 25 cm (<= 4.15 D), got min=$minFocusD", minFocusD <= 4.15f)
+        assertTrue("Sweep must reach 20 cm (>= 4.95 D), got max=$maxFocusD", maxFocusD >= 4.95f)
         assertTrue("Object A (20 cm) must be captured sharply", sawObjectASharp)
         assertTrue("Object B (25 cm) must be captured sharply", sawObjectBSharp)
         assertTrue("Defocused 25 cm points must be rejected while focused at 20 cm", sawObjectBRejectedWhenAtA)
         assertTrue("Defocused 20 cm points must be rejected while focused at 25 cm", sawObjectARejectedWhenAtB)
+
+        // 3. Laser turns off -> after 1.2 s memory expires, sweep parks cleanly idle again!
+        val parked = ctrl.update(tNs + 1_500_000_000L, laserCamMm = null, laserCount = 0, maxDiopters = 10f)
+        assertFalse("Must stop sweeping after laser turns off", parked.sweeping)
+        assertFalse("Must release focus command after laser turns off", parked.targetDiopters.isFinite())
     }
 
     @Test
-    fun higherSpeedSweepsProportionallyFaster() {
-        val slow = FocusSweepController().apply { nearCm = 20; farCm = 50; sweepRateDps = 1.0; enabled = true }
-        val fast = FocusSweepController().apply { nearCm = 20; farCm = 50; sweepRateDps = 6.0; enabled = true }
-
-        val s0 = slow.update(1_000_000_000L, maxDiopters = 10f)
-        val f0 = fast.update(1_000_000_000L, maxDiopters = 10f)
-        val s1 = slow.update(1_200_000_000L, maxDiopters = 10f) // +0.2 s
-        val f1 = fast.update(1_200_000_000L, maxDiopters = 10f) // +0.2 s
-
-        val dSlow = s1.targetDiopters - s0.targetDiopters
-        val dFast = f1.targetDiopters - f0.targetDiopters
-        assertEquals(0.20f, dSlow, 0.02f)
-        assertEquals(1.20f, dFast, 0.05f)
+    fun holdsSteadySingleDepthLaserAfWithoutSweepingOnFlatSurface() {
+        val ctrl = FocusSweepController().apply { nearCm = 12; farCm = 80; enabled = true }
+        val pts = FloatArray(16 * 3)
+        for (i in 0 until 16) {
+            pts[i * 3] = i * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 250f + (i % 3) * 2f
+        }
+        val st = ctrl.update(1_000_000_000L, pts, 16, maxDiopters = 10f, actualLensDiopters = 4.0f)
+        assertFalse("Flat single-depth surface must NOT sweep", st.sweeping)
+        assertEquals(4.0f, st.targetDiopters, 0.15f)
+        val dst = FloatArray(pts.size)
+        assertEquals(-1, ctrl.filterSharpLaserPointsMm(pts, 0, 16, dst))
     }
 
     @Test

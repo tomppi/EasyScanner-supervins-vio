@@ -94,7 +94,7 @@ object LaserStripeFilter {
         val scale = (max(planes.width, planes.height) / 960f).coerceAtLeast(0.6f)
         val coreOff = max(1, (2.5f * scale).roundToInt())
         val shDist = max(8, (14f * scale).roundToInt())
-        val shOuter = shDist + max(2, (3f * scale).roundToInt())
+        val shOuter = shDist + max(6, (10f * scale).roundToInt())
 
         var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
@@ -181,15 +181,16 @@ object LaserStripeFilter {
             keep.fill(false)
             return keep
         }
-        // Find densest minor-axis band (band width ±110 px * scale accommodates large 3D depth steps
-        // while still stripping detached red objects on the other side of the frame).
+        // Find densest minor-axis band: ±220 px * scale preserves large multi-object 3D depth jumps
+        // (e.g. 15 cm foreground + 40 cm background = ~160 px triangulation parallax shift) while
+        // still rejecting distant unrelated red objects/LEDs on the opposite edge of the frame.
         val minorVals = FloatArray(keptN)
         var w = 0
         for (i in 0 until count) {
             if (keep[i]) minorVals[w++] = if (horizontal) coords[offset + i * 2 + 1] else coords[offset + i * 2]
         }
         minorVals.sort()
-        val bandHalf = 110f * scale
+        val bandHalf = 220f * scale
         var bestCount = 0
         var bestCenter = minorVals[keptN / 2]
         var rIdx = 0
@@ -382,7 +383,9 @@ object LaserStripeFilter {
         // Real laser stripes have strong laser-hue chroma and bright dominant channel.
         if (peakResp < MIN_CORE_RESPONSE || peakDom < MIN_DOM_CHANNEL) return false
 
-        // Two-tap average on each perpendicular shoulder to ignore single-pixel sensor noise.
+        // Sample both the tight shoulder (sharp stripe) and wide outer shoulder (slightly defocused
+        // secondary depth on the laser line) and take the cleaner/lower background shoulder on each
+        // side so defocused segments at a second depth are still detected for multi-depth Focus Sweep!
         val lx2 = (px - nx * shOuter).roundToInt().coerceIn(0, p.width - 1)
         val ly2 = (py - ny * shOuter).roundToInt().coerceIn(0, p.height - 1)
         val rx2 = (px + nx * shOuter).roundToInt().coerceIn(0, p.width - 1)
@@ -393,11 +396,11 @@ object LaserStripeFilter {
         val r1 = sampleMetrics(p, rx1, ry1, mode)
         val r2 = sampleMetrics(p, rx2, ry2, mode)
 
-        val leftResp = ((l1 and 0xff) + (l2 and 0xff)) / 2
-        val rightResp = ((r1 and 0xff) + (r2 and 0xff)) / 2
+        val leftResp = min(l1 and 0xff, l2 and 0xff)
+        val rightResp = min(r1 and 0xff, r2 and 0xff)
         val maxShoulderResp = max(leftResp, rightResp)
-        val leftDom = (((l1 ushr 8) and 0xff) + ((l2 ushr 8) and 0xff)) / 2
-        val rightDom = (((r1 ushr 8) and 0xff) + ((r2 ushr 8) and 0xff)) / 2
+        val leftDom = min((l1 ushr 8) and 0xff, (l2 ushr 8) and 0xff)
+        val rightDom = min((r1 ushr 8) and 0xff, (r2 ushr 8) and 0xff)
         val maxShoulderDom = max(leftDom, rightDom)
 
         // Self-luminous check: a real laser ADDS photons to the surface, so its dominant channel

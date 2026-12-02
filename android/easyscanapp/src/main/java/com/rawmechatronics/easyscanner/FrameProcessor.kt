@@ -1160,7 +1160,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    /** Advances continuous depth-scanning [focusSweep] and applies the tight optical DOF sharpness gate. */
+    /** Detects all distinct depths on the live laser line, drives focus sweep only when multi-depth, and applies DOF sharpness gate. */
     private fun runFocusSweepPass(out: FrameResult, timestampNs: Long) {
         var camOff = -1
         var camCount = 0
@@ -1170,9 +1170,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 camCount = count
             }
         }
+        val slice = if (camOff >= 0 && camCount > 0) {
+            FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
+        } else null
         val actualD = actualFocusDioptersProvider?.invoke() ?: Float.NaN
         val st = focusSweep.update(
             nowNs = timestampNs,
+            laserCamMm = slice,
+            laserCount = camCount,
             maxDiopters = maxFocusDiopters,
             actualLensDiopters = actualD,
         )
