@@ -614,10 +614,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             badgeAnchorTop = t
         }
 
-        val sizeCm = (u.boxSizeM * 100.0).toInt()
         val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
         val ptsStr = if (u.laserInTargetCount > 0) " · ${u.laserInTargetCount} pts" else ""
-        val kind = if (u.anchored3D) "3D BOX ${sizeCm}cm" else "LOCK (move to anchor 3D)"
+        val kind = if (u.anchored3D) "3D BOX ${u.boxDimsLabel}" else "LOCK (move to anchor 3D)"
         val afTag = if (followAf) " · AF" else ""
         val label = "$kind · $distStr$ptsStr$afTag"
         val tw = tagLabelPaint.measureText(label)

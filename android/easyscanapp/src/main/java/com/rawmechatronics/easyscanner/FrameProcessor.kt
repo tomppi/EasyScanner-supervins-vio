@@ -102,6 +102,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val targetTracker = TargetTracker3D()
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
     @Volatile var pendingBoxDepthNudgeM: Double = 0.0
+    @Volatile var pendingAutoBoxCapture: ((AutoBoxFrameSnapshot) -> Unit)? = null
+    @Volatile var sensorOrientation: Int = 90
     @Volatile var targetUpdateListener: ((TargetTracker3D.FrameUpdate?) -> Unit)? = null
     @Volatile var targetLockListener: ((TargetTracker3D.Anchor?, String) -> Unit)? = null
     private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
@@ -685,6 +687,35 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
             val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            // One-shot Wide RGB+Pose snapshot for 2-Angle NPU Auto Box (only allocates on user tap).
+            val autoBoxCb = pendingAutoBoxCapture
+            if (autoBoxCb != null) {
+                pendingAutoBoxCapture = null
+                val yDup = p[0].buffer.duplicate().also { it.rewind() }
+                val uDup = p[1].buffer.duplicate().also { it.rewind() }
+                val vDup = p[2].buffer.duplicate().also { it.rewind() }
+                val snap = AutoBoxFrameSnapshot(
+                    width = img.width,
+                    height = img.height,
+                    y = ByteArray(yDup.remaining()).also { yDup.get(it) },
+                    yStride = p[0].rowStride,
+                    u = ByteArray(uDup.remaining()).also { uDup.get(it) },
+                    v = ByteArray(vDup.remaining()).also { vDup.get(it) },
+                    uvStride = p[1].rowStride,
+                    uvPixelStride = p[1].pixelStride,
+                    fx = out[FrameResult.H.FX].toDouble(),
+                    fy = out[FrameResult.H.FY].toDouble(),
+                    cx = out[FrameResult.H.CX].toDouble(),
+                    cy = out[FrameResult.H.CY].toDouble(),
+                    pose = vioRigid,
+                    sensorOrientation = sensorOrientation,
+                )
+                try {
+                    autoBoxCb(snap)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "AutoBox snapshot callback failed", t)
+                }
+            }
             // Process any tap-to-lock target and update live tracking (works immediately even pre-VIO!).
             val targetUpdate: TargetTracker3D.FrameUpdate? = run {
                 val tap = pendingTargetTap

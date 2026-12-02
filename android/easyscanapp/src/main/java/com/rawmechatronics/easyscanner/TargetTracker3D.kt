@@ -1,8 +1,11 @@
 package com.rawmechatronics.easyscanner
 
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -29,12 +32,35 @@ class TargetTracker3D {
         val halfY: Double,
         val halfZ: Double,
         val isLaserTarget: Boolean,
+        /** Upright yaw angle around world +Z (gravity) in radians; 0 = world axis-aligned. */
+        val yawRad: Double = 0.0,
     ) {
         val sizeM: Double get() = max(halfX, max(halfY, halfZ)) * 2.0
         val radiusM: Double get() = max(halfX, max(halfY, halfZ))
+        val isNonCubic: Boolean
+            get() = abs(halfX - halfY) > 0.008 || abs(halfX - halfZ) > 0.008 || abs(halfY - halfZ) > 0.008
 
-        fun contains(x: Double, y: Double, z: Double): Boolean =
-            abs(x - wx) <= halfX && abs(y - wy) <= halfY && abs(z - wz) <= halfZ
+        fun dimsLabelCm(): String {
+            val lx = (halfX * 200.0).roundToInt()
+            val ly = (halfY * 200.0).roundToInt()
+            val lz = (halfZ * 200.0).roundToInt()
+            return if (isNonCubic) "${lx}×${ly}×${lz}cm" else "${(sizeM * 100.0).roundToInt()}cm"
+        }
+
+        fun contains(x: Double, y: Double, z: Double): Boolean {
+            val dz = z - wz
+            if (abs(dz) > halfZ) return false
+            val dx = x - wx
+            val dy = y - wy
+            if (yawRad == 0.0) {
+                return abs(dx) <= halfX && abs(dy) <= halfY
+            }
+            val c = cos(yawRad)
+            val s = sin(yawRad)
+            val lx = c * dx + s * dy
+            val ly = -s * dx + c * dy
+            return abs(lx) <= halfX && abs(ly) <= halfY
+        }
     }
 
     private data class CameraSpaceTarget(
@@ -55,6 +81,8 @@ class TargetTracker3D {
         val anchored3D: Boolean,
         /** Full cube edge size in metres (e.g. `0.24` = 24 cm box). */
         val boxSizeM: Double,
+        /** Human-readable box dimension label (e.g. `"24cm"` or `"22×11×14cm"`). */
+        val boxDimsLabel: String,
         /**
          * Projected 8 corners of the 3D wireframe cube in analysis pixels (`[u0,v0, ..., u7,v7]`),
          * or `null` if pre-VIO or any corner is behind the camera.
@@ -118,13 +146,43 @@ class TargetTracker3D {
         lastLaserBoxL = Float.NaN
     }
 
-    /** Resizes the active 3D Scan Box by multiplicative [factor] (e.g. two-finger pinch). */
+    /** Directly bolts a pre-computed 3D Scan Box (e.g. from 2-view NPU visual hull) into world space. */
+    fun setScanBox(newAnchor: Anchor) {
+        val clamped = newAnchor.copy(
+            halfX = newAnchor.halfX.coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+            halfY = newAnchor.halfY.coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+            halfZ = newAnchor.halfZ.coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+        )
+        anchor = clamped
+        camTarget = null
+        preferredBoxSizeM = clamped.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+        smoothedDistM = Double.NaN
+        laserHoldFrames = 0
+        lastLaserBoxL = Float.NaN
+    }
+
+    /** Resizes the active 3D Scan Box by multiplicative [factor] (preserving rectangular aspect ratio). */
     fun scaleBox(factor: Double): Double {
+        if (!factor.isFinite() || factor <= 0.0) return preferredBoxSizeM
+        val a = anchor
+        if (a != null && a.isNonCubic) {
+            val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
+            val nextMax = (curMax * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            val ratio = nextMax / curMax
+            val updated = a.copy(
+                halfX = (a.halfX * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+                halfY = (a.halfY * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+                halfZ = (a.halfZ * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+            )
+            anchor = updated
+            preferredBoxSizeM = updated.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            return preferredBoxSizeM
+        }
         val next = (preferredBoxSizeM * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
         return setBoxSizeM(next)
     }
 
-    /** Sets the 3D Scan Box full edge size in metres (clamped to `[10 cm, 80 cm]`). */
+    /** Sets the 3D Scan Box full edge size in metres (clamped to `[10 cm, 90 cm]`). */
     fun setBoxSizeM(sizeM: Double): Double {
         val clamped = sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
         preferredBoxSizeM = clamped
@@ -138,8 +196,16 @@ class TargetTracker3D {
         return clamped
     }
 
-    /** Adjusts the 3D Scan Box size by [deltaM] (e.g. `+0.04` or `-0.04` m). */
-    fun adjustBoxSizeM(deltaM: Double): Double = setBoxSizeM(preferredBoxSizeM + deltaM)
+    /** Adjusts the 3D Scan Box size by [deltaM] (e.g. `+0.04` or `-0.04` m), preserving aspect ratio if rectangular. */
+    fun adjustBoxSizeM(deltaM: Double): Double {
+        val a = anchor
+        if (a != null && a.isNonCubic) {
+            val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
+            val nextMax = (curMax + deltaM).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            return scaleBox(nextMax / curMax)
+        }
+        return setBoxSizeM(preferredBoxSizeM + deltaM)
+    }
 
     /**
      * Nudges the 3D Scan Box closer (`deltaM < 0`) or farther (`deltaM > 0`) along the current
@@ -406,6 +472,7 @@ class TargetTracker3D {
             laserInTargetCount = inCount,
             anchored3D = false,
             boxSizeM = ct.halfExtentM * 2.0,
+            boxDimsLabel = "${(ct.halfExtentM * 200.0).roundToInt()}cm",
             cornersPx = null,
             boxLeftPx = boxL,
             boxTopPx = boxT,
@@ -443,11 +510,16 @@ class TargetTracker3D {
         val sx = doubleArrayOf(-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
         val sy = doubleArrayOf(-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0)
         val sz = doubleArrayOf(-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)
+        val cosY = cos(a.yawRad)
+        val sinY = sin(a.yawRad)
         for (k in 0 until 8) {
+            val lx = sx[k] * a.halfX
+            val ly = sy[k] * a.halfY
+            val lz = sz[k] * a.halfZ
             val cc = pose.worldToCamera(
-                a.wx + sx[k] * a.halfX,
-                a.wy + sy[k] * a.halfY,
-                a.wz + sz[k] * a.halfZ,
+                a.wx + cosY * lx - sinY * ly,
+                a.wy + sinY * lx + cosY * ly,
+                a.wz + lz,
             )
             if (!cc[2].isFinite() || cc[2] <= 0.04) {
                 allCornersInFront = false
@@ -553,6 +625,7 @@ class TargetTracker3D {
             laserInTargetCount = inCount,
             anchored3D = true,
             boxSizeM = a.sizeM,
+            boxDimsLabel = a.dimsLabelCm(),
             cornersPx = if (allCornersInFront) corners else null,
             boxLeftPx = cubeL,
             boxTopPx = cubeT,
@@ -716,7 +789,8 @@ class TargetTracker3D {
     companion object {
         const val DEFAULT_BOX_SIZE_M = 0.24
         const val MIN_BOX_SIZE_M = 0.10
-        const val MAX_BOX_SIZE_M = 0.80
+        const val MAX_BOX_SIZE_M = 0.90
+        const val MIN_AXIS_HALF_M = 0.03
         private const val LASER_HOLD_FRAMES = 5
     }
 }

@@ -199,6 +199,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
+                    autoBoxView1 = null
                     status(msg)
                     updateScanBoxBar()
                     renderWizard()
@@ -396,6 +397,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onPreviewDoubleTap = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
+        processor.pendingAutoBoxCapture = null
+        autoBoxExecutor.shutdownNow()
         stereoDepth.release()
         liveMesh.release()
         tagTracker.release()
@@ -1234,6 +1237,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.previewFrame.requestLayout()
         b.overlay.sensorOrientation = inf.sensorOrientation
         liveMesh.sensorOrientation = inf.sensorOrientation
+        processor.sensorOrientation = inf.sensorOrientation
 
         processor.configure(st.nativeConfig(inf))
         val sizes = inf.analysisSizes
@@ -1921,20 +1925,31 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         dlg.show()
     }
 
+    private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
+    private var autoBoxBusy: Boolean = false
     private var scanBoxBar: LinearLayout? = null
+    private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
+    private var scanBoxAutoBtn: TextView? = null
+    private var scanBoxMinusBtn: TextView? = null
     private var scanBoxSizeLabel: TextView? = null
+    private var scanBoxPlusBtn: TextView? = null
+    private var scanBoxNearBtn: TextView? = null
+    private var scanBoxFarBtn: TextView? = null
+    private var scanBoxClearBtn: TextView? = null
 
     private fun setupScanBoxFloatingBar() {
         val d = resources.displayMetrics.density
+        val bg = android.graphics.drawable.GradientDrawable().apply {
+            setColor(android.graphics.Color.argb(210, 10, 16, 26))
+            cornerRadius = 20f * d
+            setStroke((1.2f * d).toInt(), android.graphics.Color.argb(180, 34, 229, 139))
+        }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.argb(205, 10, 16, 26))
-                cornerRadius = 20f * d
-                setStroke((1.2f * d).toInt(), android.graphics.Color.argb(180, 34, 229, 139))
-            }
+            background = bg
             visibility = View.GONE
         }
         fun pillBtn(label: String, color: Int = android.graphics.Color.WHITE, onClick: () -> Unit): TextView =
@@ -1948,6 +1963,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 isFocusable = true
                 setOnClickListener { onClick() }
             }
+        val autoBtn = pillBtn("Auto Box 1/2 (Long)", android.graphics.Color.rgb(125, 211, 252)) {
+            onAutoBoxPressed()
+        }
+        val minusBtn = pillBtn("−") {
+            processor.targetTracker.adjustBoxSizeM(-0.04)
+            updateScanBoxBar()
+        }
         val sizeTxt = TextView(this).apply {
             text = "Box 24cm"
             textSize = 12f
@@ -1955,24 +1977,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding((4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt())
         }
-        bar.addView(pillBtn("−") {
-            processor.targetTracker.adjustBoxSizeM(-0.04)
-            updateScanBoxBar()
-        })
-        bar.addView(sizeTxt)
-        bar.addView(pillBtn("+") {
+        val plusBtn = pillBtn("+") {
             processor.targetTracker.adjustBoxSizeM(+0.04)
             updateScanBoxBar()
-        })
-        bar.addView(pillBtn("Near", android.graphics.Color.rgb(125, 211, 252)) {
+        }
+        val nearBtn = pillBtn("Near", android.graphics.Color.rgb(125, 211, 252)) {
             processor.pendingBoxDepthNudgeM -= 0.03
-        })
-        bar.addView(pillBtn("Far", android.graphics.Color.rgb(125, 211, 252)) {
+        }
+        val farBtn = pillBtn("Far", android.graphics.Color.rgb(125, 211, 252)) {
             processor.pendingBoxDepthNudgeM += 0.03
-        })
-        bar.addView(pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
+        }
+        val clearBtn = pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
             clearTrackedTarget()
-        })
+        }
+        bar.addView(autoBtn)
+        bar.addView(minusBtn)
+        bar.addView(sizeTxt)
+        bar.addView(plusBtn)
+        bar.addView(nearBtn)
+        bar.addView(farBtn)
+        bar.addView(clearBtn)
         val lp = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -1980,20 +2004,176 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         ).apply { bottomMargin = (14 * d).toInt() }
         b.previewFrame.addView(bar, lp)
         scanBoxBar = bar
+        scanBoxBarBg = bg
+        scanBoxAutoBtn = autoBtn
+        scanBoxMinusBtn = minusBtn
         scanBoxSizeLabel = sizeTxt
+        scanBoxPlusBtn = plusBtn
+        scanBoxNearBtn = nearBtn
+        scanBoxFarBtn = farBtn
+        scanBoxClearBtn = clearBtn
+        updateScanBoxBar()
     }
 
     private fun updateScanBoxBar() {
         val bar = scanBoxBar ?: return
+        val inScanStep = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
+        val recordingOpen = photoDir != null || splatSession != null
         val locked = processor.targetTracker.isLocked
-        bar.visibility = if (locked && !liveMesh.active) View.VISIBLE else View.GONE
-        if (locked) {
-            val cm = (processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()
-            scanBoxSizeLabel?.text = "Box ${cm}cm"
+        val hasView1 = autoBoxView1 != null
+        val show = !liveMesh.active && inScanStep && !recordingOpen
+        bar.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+
+        val d = resources.displayMetrics.density
+        val bg = scanBoxBarBg
+        when {
+            autoBoxBusy -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = if (hasView1) "Auto Box 2/2 · NPU…" else "Auto Box 1/2 · NPU…"
+                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
+                    isEnabled = false
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.visibility = View.GONE
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxClearBtn?.visibility = View.GONE
+                bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(210, 250, 204, 21))
+            }
+            locked && !hasView1 -> {
+                val dims = processor.targetTracker.anchor?.dimsLabelCm()
+                    ?: "${(processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()}cm"
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "Auto"
+                    setTextColor(android.graphics.Color.rgb(125, 211, 252))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.VISIBLE
+                scanBoxSizeLabel?.apply {
+                    visibility = View.VISIBLE
+                    text = dims
+                }
+                scanBoxPlusBtn?.visibility = View.VISIBLE
+                scanBoxNearBtn?.visibility = View.VISIBLE
+                scanBoxFarBtn?.visibility = View.VISIBLE
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(190, 34, 229, 139))
+            }
+            hasView1 -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "Auto Box 2/2 (Wide)"
+                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.visibility = View.GONE
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.6f * d).toInt(), android.graphics.Color.argb(220, 250, 204, 21))
+            }
+            else -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "Auto Box 1/2 (Long)"
+                    setTextColor(android.graphics.Color.rgb(167, 243, 208))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.visibility = View.GONE
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxClearBtn?.visibility = View.GONE
+                bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(170, 56, 189, 248))
+            }
+        }
+    }
+
+    private fun notifyAutoBox(msg: String) {
+        status(msg)
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun onAutoBoxPressed() {
+        if (autoBoxBusy) return
+        // If a box was already locked and user tapped "Auto", start a fresh 2-angle capture.
+        if (processor.targetTracker.isLocked && autoBoxView1 == null) {
+            processor.targetTracker.clear()
+            camera.clearTrackingFocus()
+        }
+        val vr = vio
+        if (vr == null || !vr.tracking) {
+            if (vr != null) toggleVioTracking() else ensureVio()
+            notifyAutoBox("Starting VIO — move phone slightly, then tap Auto Box 1/2 (Long)")
+            updateScanBoxBar()
+            return
+        }
+        autoBoxBusy = true
+        updateScanBoxBar()
+        val isSecondView = autoBoxView1 != null
+        status(if (isSecondView) "Auto Box 2/2 — finding wide silhouette on NPU…" else "Auto Box 1/2 — finding long silhouette on NPU…")
+
+        processor.pendingAutoBoxCapture = { snap ->
+            if (snap.pose == null) {
+                runOnUiThread {
+                    autoBoxBusy = false
+                    updateScanBoxBar()
+                    notifyAutoBox("VIO pose not ready — move phone slightly, then tap Auto Box again")
+                }
+            } else {
+                autoBoxExecutor.execute {
+                    val out = AutoBoxMasker.segmentSnapshot(applicationContext, snap)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        autoBoxBusy = false
+                        if (out == null) {
+                            updateScanBoxBar()
+                            notifyAutoBox("No clear object mask detected — center the object and retry")
+                            return@runOnUiThread
+                        }
+                        val first = autoBoxView1
+                        if (first == null) {
+                            autoBoxView1 = out.viewMask
+                            updateScanBoxBar()
+                            renderWizard()
+                            notifyAutoBox(
+                                "Long side locked (${out.source} · ${out.elapsedMs}ms) — move ~60–90° to the side and tap 2/2 (Wide)",
+                            )
+                        } else {
+                            when (val solved = TwoViewAutoBox.solve(first, out.viewMask)) {
+                                is TwoViewAutoBox.Result.Success -> {
+                                    autoBoxView1 = null
+                                    processor.targetTracker.setScanBox(solved.anchor)
+                                    updateScanBoxBar()
+                                    renderWizard()
+                                    notifyAutoBox(
+                                        "3D Auto Box ${solved.anchor.dimsLabelCm()} locked (${out.source} · ${solved.separationDeg.roundToInt()}° · ${out.elapsedMs}ms)",
+                                    )
+                                }
+                                is TwoViewAutoBox.Result.Failure -> {
+                                    if (!solved.keepFirstView) autoBoxView1 = null
+                                    updateScanBoxBar()
+                                    notifyAutoBox(solved.reason)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     private fun clearTrackedTarget() {
+        autoBoxView1 = null
+        autoBoxBusy = false
+        processor.pendingAutoBoxCapture = null
         processor.pendingTargetTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
@@ -2505,6 +2685,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     open && capturingNow -> "Fusion capturing · $recFrames sweeps · $hdCount/$hdMax HD ($hdSize) · $laserPts pts/frame"
                     open && !isLaserOnly -> "Paused · $recFrames sweeps · $hdCount/$hdMax HD ($hdSize)"
                     open -> "Paused · $recFrames frames recorded"
+                    autoBoxView1 != null -> "Auto Box 1/2 (Long) saved — move ~60–90° to the side and tap Auto Box 2/2 (Wide)"
                     isLaserOnly -> getString(R.string.body_laser_only)
                     else -> "Full-rate 30 Hz laser sweeps + simultaneous $hdSize HD stills (no DA3). Sweep slowly around the object."
                 }
@@ -2680,6 +2861,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             btn.setIfChanged(a?.label ?: "")
             btn.isEnabled = a?.enabled == true
         }
+        updateScanBoxBar()
     }
 
     private fun TextView.setIfChanged(s: String) {
