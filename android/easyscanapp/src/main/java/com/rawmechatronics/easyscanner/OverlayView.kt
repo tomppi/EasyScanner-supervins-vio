@@ -33,8 +33,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var sensorOrientation = 90
     /** Single tap on the open camera preview: analysis-frame `(u, v)` pixel coordinates. */
     var onPreviewTap: ((Float, Float) -> Unit)? = null
-    /** Double-tap on the open camera preview (outside minimap): clears active 3D target. */
+    /** Double-tap on the open camera preview (outside minimap): clears active 3D Scan Box. */
     var onPreviewDoubleTap: (() -> Unit)? = null
+    /** Two-finger pinch on the open camera preview: multiplicative scale factor for the 3D Scan Box. */
+    var onPreviewPinchScale: ((Float) -> Unit)? = null
 
     private val m = Matrix()
     private val invM = Matrix()
@@ -324,6 +326,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     }
 
     private var previewTapPending = false
+    private var previewPinchActive = false
+    private var previewPinchLastDist = 1f
     private var lastPreviewTapTime = 0L
     private var lastPreviewTapX = 0f
     private var lastPreviewTapY = 0f
@@ -336,6 +340,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 dragging = true
                 pinch = false
                 previewTapPending = false
+                previewPinchActive = false
                 downX = e.x
                 downY = e.y
                 lastX = e.x
@@ -345,6 +350,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
             if (onPreviewTap != null) {
                 previewTapPending = true
+                previewPinchActive = false
                 dragging = false
                 pinch = false
                 downX = e.x
@@ -354,16 +360,38 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
             return false
         }
-        if (previewTapPending) {
+        if (previewTapPending || previewPinchActive) {
             when (e.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (e.pointerCount >= 2 && targetTracker?.isLocked == true && onPreviewPinchScale != null) {
+                        previewTapPending = false
+                        previewPinchActive = true
+                        previewPinchLastDist = spacing(e).coerceAtLeast(1f)
+                    }
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    if (hypot(e.x - downX, e.y - downY) > 18f * dp) previewTapPending = false
+                    if (previewPinchActive && e.pointerCount >= 2) {
+                        val d = spacing(e).coerceAtLeast(1f)
+                        val ratio = (d / previewPinchLastDist).coerceIn(0.85f, 1.18f)
+                        if (kotlin.math.abs(ratio - 1f) >= 0.015f) {
+                            previewPinchLastDist = d
+                            onPreviewPinchScale?.invoke(ratio)
+                            postInvalidateOnAnimation()
+                        }
+                    } else if (previewTapPending && hypot(e.x - downX, e.y - downY) > 18f * dp) {
+                        previewTapPending = false
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (e.pointerCount - 1 < 2) previewPinchActive = false
                 }
                 MotionEvent.ACTION_UP -> {
                     val dt = e.eventTime - downTime
                     val moved = hypot(e.x - downX, e.y - downY)
+                    val wasTap = previewTapPending
                     previewTapPending = false
-                    if (dt < 320 && moved < 18f * dp) {
+                    previewPinchActive = false
+                    if (wasTap && dt < 320 && moved < 18f * dp) {
                         val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
                             hypot(e.x - lastPreviewTapX, e.y - lastPreviewTapY) < 48f * dp
                         if (isDouble && targetTracker?.isLocked == true && onPreviewDoubleTap != null) {
@@ -384,7 +412,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                         postInvalidateOnAnimation()
                     }
                 }
-                MotionEvent.ACTION_CANCEL -> previewTapPending = false
+                MotionEvent.ACTION_CANCEL -> {
+                    previewTapPending = false
+                    previewPinchActive = false
+                }
             }
             return true
         }
@@ -492,80 +523,109 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
     private val targetCornerLaser = stroke(Color.rgb(34, 229, 139), 2.8f, round = true)
     private val targetCornerVio = stroke(Color.rgb(56, 189, 248), 2.5f, round = true)
+    private val targetCubeDimLaser = stroke(Color.argb(175, 34, 229, 139), 1.8f, round = true)
+    private val targetCubeDimVio = stroke(Color.argb(175, 56, 189, 248), 1.8f, round = true)
     private val targetFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(32, 34, 229, 139)
+        color = Color.argb(38, 34, 229, 139)
         style = Paint.Style.FILL
     }
     private val targetBadgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(185, 10, 14, 22)
+        color = Color.argb(195, 10, 14, 22)
         style = Paint.Style.FILL
     }
     private val targetPtsBuf = FloatArray(8)
+    private val cubeScreenPts = FloatArray(16)
+    private val cubeFootprintPath = Path()
 
     private fun drawTrackedTarget(canvas: Canvas, u: TargetTracker3D.FrameUpdate, followAf: Boolean) {
-        targetPtsBuf[0] = u.boxLeftPx; targetPtsBuf[1] = u.boxTopPx
-        targetPtsBuf[2] = u.boxRightPx; targetPtsBuf[3] = u.boxTopPx
-        targetPtsBuf[4] = u.boxRightPx; targetPtsBuf[5] = u.boxBottomPx
-        targetPtsBuf[6] = u.boxLeftPx; targetPtsBuf[7] = u.boxBottomPx
-        m.mapPoints(targetPtsBuf)
-
-        var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
-        var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
-        for (i in 0 until 4) {
-            val sx = targetPtsBuf[i * 2]
-            val sy = targetPtsBuf[i * 2 + 1]
-            if (sx < minX) minX = sx; if (sx > maxX) maxX = sx
-            if (sy < minY) minY = sy; if (sy > maxY) maxY = sy
-        }
-        val bw = (maxX - minX).coerceAtLeast(28f * dp)
-        val bh = (maxY - minY).coerceAtLeast(28f * dp)
-        val cx = (minX + maxX) * 0.5f
-        val cy = (minY + maxY) * 0.5f
-        val l = cx - bw * 0.5f
-        val t = cy - bh * 0.5f
-        val r = cx + bw * 0.5f
-        val b = cy + bh * 0.5f
-
         val activePaint = if (u.laserInTarget) targetCornerLaser else targetCornerVio
-        targetFillPaint.color = if (u.laserInTarget) Color.argb(28, 34, 229, 139) else Color.argb(24, 56, 189, 248)
-        canvas.drawRect(l, t, r, b, targetFillPaint)
+        val dimPaint = if (u.laserInTarget) targetCubeDimLaser else targetCubeDimVio
+        targetFillPaint.color = if (u.laserInTarget) Color.argb(36, 34, 229, 139) else Color.argb(28, 56, 189, 248)
 
-        // Crisp camera-style corner brackets
-        val arm = min(min(bw, bh) * 0.28f, 18f * dp)
-        // Top-left
-        canvas.drawLine(l, t, l + arm, t, activePaint)
-        canvas.drawLine(l, t, l, t + arm, activePaint)
-        // Top-right
-        canvas.drawLine(r, t, r - arm, t, activePaint)
-        canvas.drawLine(r, t, r, t + arm, activePaint)
-        // Bottom-right
-        canvas.drawLine(r, b, r - arm, b, activePaint)
-        canvas.drawLine(r, b, r, b - arm, activePaint)
-        // Bottom-left
-        canvas.drawLine(l, b, l + arm, b, activePaint)
-        canvas.drawLine(l, b, l, b - arm, activePaint)
+        val badgeAnchorCx: Float
+        val badgeAnchorTop: Float
+        val c3d = u.cornersPx
+        if (c3d != null && c3d.size == 16) {
+            // Draw the true 3D AR perspective wireframe Scan Box around the object!
+            System.arraycopy(c3d, 0, cubeScreenPts, 0, 16)
+            m.mapPoints(cubeScreenPts)
 
-        // Small center crosshair
-        val cr = 4.5f * dp
-        canvas.drawLine(cx - cr, cy, cx + cr, cy, activePaint)
-        canvas.drawLine(cx, cy - cr, cx, cy + cr, activePaint)
+            // Translucent bottom face (floor footprint sitting on the table: corners 0-1-2-3)
+            cubeFootprintPath.reset()
+            cubeFootprintPath.moveTo(cubeScreenPts[0], cubeScreenPts[1])
+            cubeFootprintPath.lineTo(cubeScreenPts[2], cubeScreenPts[3])
+            cubeFootprintPath.lineTo(cubeScreenPts[4], cubeScreenPts[5])
+            cubeFootprintPath.lineTo(cubeScreenPts[6], cubeScreenPts[7])
+            cubeFootprintPath.close()
+            canvas.drawPath(cubeFootprintPath, targetFillPaint)
 
-        // Compact status badge above box
-        val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
-        val kind = when {
-            u.laserInTarget && u.anchored3D -> "LASER 3D"
-            u.laserInTarget -> "LASER LOCK"
-            u.anchored3D -> "TARGET 3D"
-            else -> "TARGET"
+            // Bottom ring (0-1-2-3), 4 vertical pillars (0-4, 1-5, 2-6, 3-7), top ring (4-5-6-7)
+            fun edge(a: Int, b: Int, p: Paint) {
+                canvas.drawLine(
+                    cubeScreenPts[a * 2], cubeScreenPts[a * 2 + 1],
+                    cubeScreenPts[b * 2], cubeScreenPts[b * 2 + 1],
+                    p,
+                )
+            }
+            for (i in 0 until 4) {
+                val j = (i + 1) and 3
+                edge(i, j, dimPaint)
+                edge(i, i + 4, dimPaint)
+                edge(i + 4, j + 4, activePaint)
+            }
+
+            var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            for (i in 0 until 8) {
+                val sx = cubeScreenPts[i * 2]; val sy = cubeScreenPts[i * 2 + 1]
+                if (sx < minX) minX = sx; if (sx > maxX) maxX = sx
+                if (sy < minY) minY = sy
+            }
+            badgeAnchorCx = (minX + maxX) * 0.5f
+            badgeAnchorTop = minY
+        } else {
+            // Pre-VIO fallback: crisp 2D corner brackets until VIO promotes it to 3D wireframe
+            targetPtsBuf[0] = u.boxLeftPx; targetPtsBuf[1] = u.boxTopPx
+            targetPtsBuf[2] = u.boxRightPx; targetPtsBuf[3] = u.boxTopPx
+            targetPtsBuf[4] = u.boxRightPx; targetPtsBuf[5] = u.boxBottomPx
+            targetPtsBuf[6] = u.boxLeftPx; targetPtsBuf[7] = u.boxBottomPx
+            m.mapPoints(targetPtsBuf)
+
+            var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+            for (i in 0 until 4) {
+                val sx = targetPtsBuf[i * 2]; val sy = targetPtsBuf[i * 2 + 1]
+                if (sx < minX) minX = sx; if (sx > maxX) maxX = sx
+                if (sy < minY) minY = sy; if (sy > maxY) maxY = sy
+            }
+            val bw = (maxX - minX).coerceAtLeast(32f * dp)
+            val bh = (maxY - minY).coerceAtLeast(32f * dp)
+            val cx = (minX + maxX) * 0.5f; val cy = (minY + maxY) * 0.5f
+            val l = cx - bw * 0.5f; val t = cy - bh * 0.5f
+            val r = cx + bw * 0.5f; val b = cy + bh * 0.5f
+            canvas.drawRect(l, t, r, b, targetFillPaint)
+
+            val arm = min(min(bw, bh) * 0.28f, 18f * dp)
+            canvas.drawLine(l, t, l + arm, t, activePaint); canvas.drawLine(l, t, l, t + arm, activePaint)
+            canvas.drawLine(r, t, r - arm, t, activePaint); canvas.drawLine(r, t, r, t + arm, activePaint)
+            canvas.drawLine(r, b, r - arm, b, activePaint); canvas.drawLine(r, b, r, b - arm, activePaint)
+            canvas.drawLine(l, b, l + arm, b, activePaint); canvas.drawLine(l, b, l, b - arm, activePaint)
+            badgeAnchorCx = cx
+            badgeAnchorTop = t
         }
+
+        val sizeCm = (u.boxSizeM * 100.0).toInt()
+        val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
+        val ptsStr = if (u.laserInTargetCount > 0) " · ${u.laserInTargetCount} pts" else ""
+        val kind = if (u.anchored3D) "3D BOX ${sizeCm}cm" else "LOCK (move to anchor 3D)"
         val afTag = if (followAf) " · AF" else ""
-        val label = "$kind · $distStr$afTag"
+        val label = "$kind · $distStr$ptsStr$afTag"
         val tw = tagLabelPaint.measureText(label)
         val padH = 6f * dp
         val padV = 3f * dp
         val badgeH = 15f * dp + padV
-        val by = (t - badgeH - 4f * dp).coerceAtLeast(4f * dp)
-        val bx = (cx - tw * 0.5f - padH).coerceIn(4f * dp, (width - tw - padH * 2f - 4f * dp).coerceAtLeast(4f * dp))
+        val by = (badgeAnchorTop - badgeH - 5f * dp).coerceAtLeast(4f * dp)
+        val bx = (badgeAnchorCx - tw * 0.5f - padH).coerceIn(4f * dp, (width - tw - padH * 2f - 4f * dp).coerceAtLeast(4f * dp))
         canvas.drawRoundRect(bx, by, bx + tw + padH * 2f, by + badgeH, 5f * dp, 5f * dp, targetBadgeBg)
         canvas.drawText(label, bx + padH, by + badgeH - 4.5f * dp, tagLabelPaint)
     }

@@ -6,16 +6,18 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * 3D VIO-anchored + instant 2D/laser target tracker for live subject/laser tracking autofocus
- * and 3D background cropping.
+ * 3D world-space AR Scan Box & target tracker.
  *
- * Works immediately on tap — even BEFORE VIO has initialized:
- * - **With VIO live**: anchors a 3D world-space target `(wx, wy, wz)` that survives full 360° orbits
- *   and crops background walls in 3D world space, while live in-target laser points refine the 2D
- *   reticle box and metric distance on every frame.
- * - **Before VIO initializes (e.g. holding still before starting a scan)**: immediately tracks the
- *   tapped laser stripe (or tapped screen region) in camera space and drives Tracking AF right away,
- *   then automatically promotes to a full 3D world-space anchor the instant VIO comes online.
+ * Before starting a scan, the user taps the object on the viewfinder to place a visible 3D
+ * wireframe cube encapsulating ONLY the object (never drifting onto background walls). The user
+ * can pinch or tap `−/+` and `Near/Far` to fit the 3D box snugly around the object before pressing
+ * Start. Once placed:
+ * - **Strict 3D AABB crop**: ONLY laser points strictly inside the 3D box are tracked, focused,
+ *   shown in live preview, and recorded into `.f32` / PLY / STL.
+ * - **Zero drift onto background walls**: The 3D box stays bolted to world space via VIO across
+ *   full 360° orbits; laser hits on distant walls outside the box are 100% ignored.
+ * - **Pre-VIO instant lock**: Tapping before VIO initializes shows an immediate preview reticle
+ *   and automatically promotes into the full 3D AR wireframe cube as soon as VIO poses arrive.
  */
 class TargetTracker3D {
 
@@ -23,27 +25,44 @@ class TargetTracker3D {
         val wx: Double,
         val wy: Double,
         val wz: Double,
-        val radiusM: Double,
+        val halfX: Double,
+        val halfY: Double,
+        val halfZ: Double,
         val isLaserTarget: Boolean,
-    )
+    ) {
+        val sizeM: Double get() = max(halfX, max(halfY, halfZ)) * 2.0
+        val radiusM: Double get() = max(halfX, max(halfY, halfZ))
+
+        fun contains(x: Double, y: Double, z: Double): Boolean =
+            abs(x - wx) <= halfX && abs(y - wy) <= halfY && abs(z - wz) <= halfZ
+    }
 
     private data class CameraSpaceTarget(
         var uPx: Float,
         var vPx: Float,
         var depthM: Double,
-        val radiusM: Double,
+        var halfExtentM: Double,
         val isLaserTarget: Boolean,
     )
 
     data class FrameUpdate(
         val locked: Boolean,
         val isLaserTarget: Boolean,
-        /** True when live laser points were found inside the target volume/region on this frame. */
+        /** True when live laser points were found strictly inside the 3D Scan Box. */
         val laserInTarget: Boolean,
         val laserInTargetCount: Int,
         /** True when anchored in 3D VIO world space (false while waiting for VIO init). */
         val anchored3D: Boolean,
-        /** Target bounding box in analysis-frame pixels `[left, top, right, bottom]` (sensor orientation). */
+        /** Full cube edge size in metres (e.g. `0.24` = 24 cm box). */
+        val boxSizeM: Double,
+        /**
+         * Projected 8 corners of the 3D wireframe cube in analysis pixels (`[u0,v0, ..., u7,v7]`),
+         * or `null` if pre-VIO or any corner is behind the camera.
+         * Order: bottom face (z - halfZ) `0:(-,-), 1:(+,-), 2:(+,+), 3:(-,+)`,
+         *        top face    (z + halfZ) `4:(-,-), 5:(+,-), 6:(+,+), 7:(-,+)`.
+         */
+        val cornersPx: FloatArray?,
+        /** Target 2D bounding box in analysis-frame pixels `[left, top, right, bottom]` (sensor orientation). */
         val boxLeftPx: Float,
         val boxTopPx: Float,
         val boxRightPx: Float,
@@ -53,11 +72,11 @@ class TargetTracker3D {
         val normCy: Float,
         val normHalfW: Float,
         val normHalfH: Float,
-        /** Smoothed distance from camera to the tracked target (metres), or NaN if unknown. */
+        /** Smoothed distance from camera to the tracked target/box (metres), or NaN if unknown. */
         val distanceM: Double,
         /** Recommended focus distance in diopters (`1 / distanceM`), clamped to `[0.2, 10.0]`. */
         val focusDiopters: Float,
-        /** True if target is currently in front of the camera and visible inside the frame. */
+        /** True if target/box is currently in front of the camera and visible inside the frame. */
         val visible: Boolean,
     )
 
@@ -68,7 +87,11 @@ class TargetTracker3D {
     @Volatile
     private var camTarget: CameraSpaceTarget? = null
 
-    /** True whenever either a 3D world anchor OR a pre-VIO camera-space target is active. */
+    /** Default full edge size (metres) for newly placed 3D Scan Boxes (remembered across taps). */
+    @Volatile
+    var preferredBoxSizeM: Double = DEFAULT_BOX_SIZE_M
+
+    /** True whenever either a 3D world Scan Box OR a pre-VIO camera-space target is active. */
     val isLocked: Boolean
         get() = anchor != null || camTarget != null
 
@@ -95,10 +118,63 @@ class TargetTracker3D {
         lastLaserBoxL = Float.NaN
     }
 
+    /** Resizes the active 3D Scan Box by multiplicative [factor] (e.g. two-finger pinch). */
+    fun scaleBox(factor: Double): Double {
+        val next = (preferredBoxSizeM * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+        return setBoxSizeM(next)
+    }
+
+    /** Sets the 3D Scan Box full edge size in metres (clamped to `[10 cm, 80 cm]`). */
+    fun setBoxSizeM(sizeM: Double): Double {
+        val clamped = sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+        preferredBoxSizeM = clamped
+        val h = clamped * 0.5
+        anchor?.let { a ->
+            anchor = a.copy(halfX = h, halfY = h, halfZ = h)
+        }
+        camTarget?.let { ct ->
+            ct.halfExtentM = h
+        }
+        return clamped
+    }
+
+    /** Adjusts the 3D Scan Box size by [deltaM] (e.g. `+0.04` or `-0.04` m). */
+    fun adjustBoxSizeM(deltaM: Double): Double = setBoxSizeM(preferredBoxSizeM + deltaM)
+
     /**
-     * Locks a target immediately from a user tap at analysis pixel `(tapU, tapV)`.
-     * Works even when `pose == null` (pre-VIO): tracks live laser / 2D box immediately and
-     * auto-promotes to a full 3D VIO anchor as soon as VIO poses arrive.
+     * Nudges the 3D Scan Box closer (`deltaM < 0`) or farther (`deltaM > 0`) along the current
+     * camera optical axis (`+Z_cam` in world frame), so the user can visually slide the 3D cube
+     * right over their object before pressing Start.
+     */
+    fun nudgeDepthAlongView(deltaM: Double, pose: RigidPose?): Boolean {
+        val a = anchor
+        if (a != null && pose != null) {
+            val r = pose.r
+            val vx = r[6]; val vy = r[7]; val vz = r[8]
+            val len = sqrt(vx * vx + vy * vy + vz * vz)
+            if (len < 0.5) return false
+            val nx = a.wx + (vx / len) * deltaM
+            val ny = a.wy + (vy / len) * deltaM
+            val nz = a.wz + (vz / len) * deltaM
+            val newCam = pose.worldToCamera(nx, ny, nz)
+            if (newCam[2] < 0.08) return false
+            anchor = a.copy(wx = nx, wy = ny, wz = nz)
+            smoothedDistM = newCam[2]
+            return true
+        }
+        val ct = camTarget ?: return false
+        ct.depthM = (ct.depthM + deltaM).coerceIn(0.10, 1.50)
+        smoothedDistM = ct.depthM
+        return true
+    }
+
+    /**
+     * Places the 3D Scan Box from a user tap at analysis pixel `(tapU, tapV)`.
+     *
+     * Always prefers the **nearest foreground laser cluster** (so a wall behind the object is
+     * never selected), and offsets the box center slightly inward (`+0.35 * halfExtent`) along
+     * the camera ray so the front face of the cube lands just in front of the object's front
+     * surface and encapsulates the entire object behind it.
      */
     fun lockFromTap(
         tapU: Float,
@@ -114,8 +190,8 @@ class TargetTracker3D {
         laserCount: Int,
         laserRawPx: FloatArray? = null,
         laserRawCount: Int = 0,
-        fallbackDepthM: Double = 0.32,
-        radiusM: Double = DEFAULT_RADIUS_M,
+        fallbackDepthM: Double = 0.30,
+        boxSizeM: Double = preferredBoxSizeM,
     ): FrameUpdate? {
         if (frameW <= 0 || frameH <= 0) return null
         val effFx = if (fx.isFinite() && fx > 10.0) fx else frameW * 0.72
@@ -124,29 +200,39 @@ class TargetTracker3D {
         val effCy = if (cy.isFinite() && cy > 1.0) cy else frameH * 0.5
         val clampedU = tapU.coerceIn(0f, frameW.toFloat())
         val clampedV = tapV.coerceIn(0f, frameH.toFloat())
-        val rad = radiusM.coerceIn(0.08, 0.50)
+        val clampedSize = boxSizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+        preferredBoxSizeM = clampedSize
+        val half = clampedSize * 0.5
 
-        // 1. Try locking directly onto triangulated 3D LASER_CAM points near the tap.
+        // 1. Prefer the nearest foreground laser cluster near the tap (or globally if tap was slightly off).
         val picked3D = if (laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
-            pickLaserNearTap(clampedU, clampedV, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
+            pickForegroundLaserNearTap(clampedU, clampedV, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
         } else null
 
         if (picked3D != null) {
-            val uProj = (effFx * (picked3D[0] / picked3D[2]) + effCx).toFloat().coerceIn(0f, frameW.toFloat())
-            val vProj = (effFy * (picked3D[1] / picked3D[2]) + effCy).toFloat().coerceIn(0f, frameH.toFloat())
-            smoothedDistM = picked3D[2]
+            // Offset center slightly inward (+35% of half-extent along Z) so the front face sits
+            // cleanly in front of the object and the cube encapsulates the body behind the front face.
+            val zFront = picked3D[2]
+            val zCenter = zFront + half * 0.35
+            val scale = zCenter / zFront.coerceAtLeast(0.08)
+            val xCenter = picked3D[0] * scale
+            val yCenter = picked3D[1] * scale
+            val uProj = (effFx * (xCenter / zCenter) + effCx).toFloat().coerceIn(0f, frameW.toFloat())
+            val vProj = (effFy * (yCenter / zCenter) + effCy).toFloat().coerceIn(0f, frameH.toFloat())
+            smoothedDistM = zFront
+            laserHoldFrames = LASER_HOLD_FRAMES
             if (pose != null) {
-                val wp = pose.cameraToWorld(picked3D[0], picked3D[1], picked3D[2])
-                anchor = Anchor(wp[0], wp[1], wp[2], rad, isLaserTarget = true)
+                val wp = pose.cameraToWorld(xCenter, yCenter, zCenter)
+                anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = true)
                 camTarget = null
             } else {
                 anchor = null
-                camTarget = CameraSpaceTarget(uProj, vProj, picked3D[2], rad, isLaserTarget = true)
+                camTarget = CameraSpaceTarget(uProj, vProj, zCenter, half, isLaserTarget = true)
             }
             return update(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount)
         }
 
-        // 2. Check if 2D LASER_RAW pixels are near the tap (e.g. before stereo plane locks).
+        // 2. Fallback: 2D LASER_RAW pixels or tapped ray at fallbackDepthM.
         val nearRaw = if (laserRawPx != null && laserRawCount >= 4 && laserRawPx.size >= laserRawCount * 2) {
             pickRawLaserNearTap(clampedU, clampedV, frameW, frameH, laserRawPx, laserRawCount)
         } else null
@@ -154,25 +240,26 @@ class TargetTracker3D {
         val lockU = nearRaw?.first ?: clampedU
         val lockV = nearRaw?.second ?: clampedV
         val isLaser = nearRaw != null
-        val zM = if (fallbackDepthM.isFinite() && fallbackDepthM in 0.10..2.00) fallbackDepthM else 0.32
-        smoothedDistM = if (isLaser && !fallbackDepthM.isFinite()) Double.NaN else zM
+        val zM = if (fallbackDepthM.isFinite() && fallbackDepthM in 0.10..1.50) fallbackDepthM else 0.30
+        smoothedDistM = zM
+        laserHoldFrames = 0
 
         if (pose != null) {
             val xM = ((lockU.toDouble() - effCx) / effFx) * zM
             val yM = ((lockV.toDouble() - effCy) / effFy) * zM
             val wp = pose.cameraToWorld(xM, yM, zM)
-            anchor = Anchor(wp[0], wp[1], wp[2], rad, isLaserTarget = isLaser)
+            anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = isLaser)
             camTarget = null
         } else {
             anchor = null
-            camTarget = CameraSpaceTarget(lockU, lockV, zM, rad, isLaserTarget = isLaser)
+            camTarget = CameraSpaceTarget(lockU, lockV, zM, half, isLaserTarget = isLaser)
         }
         return update(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount)
     }
 
     /**
-     * Updates the tracked target box & metric distance for the current frame.
-     * Automatically promotes a pre-VIO camera-space target to a 3D world anchor once VIO is live.
+     * Projects the locked 3D Scan Box into the current camera frame, evaluates live laser points
+     * strictly INSIDE the 3D box, and promotes a pre-VIO tap target into a 3D Scan Box on VIO init.
      */
     fun update(
         frameW: Int,
@@ -193,22 +280,27 @@ class TargetTracker3D {
         val effCx = if (cx.isFinite() && cx > 1.0) cx else frameW * 0.5
         val effCy = if (cy.isFinite() && cy > 1.0) cy else frameH * 0.5
 
-        // Auto-promote pre-VIO camera-space target to 3D world anchor as soon as VIO pose arrives!
+        // Auto-promote pre-VIO tap target to a fixed 3D Scan Box as soon as VIO pose arrives.
         val ct = camTarget
         if (anchor == null && ct != null && pose != null) {
+            val half = ct.halfExtentM
             val picked3D = if (ct.isLaserTarget && laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
-                pickLaserNearTap(ct.uPx, ct.vPx, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
+                pickForegroundLaserNearTap(ct.uPx, ct.vPx, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
             } else null
             val xM: Double; val yM: Double; val zM: Double
             if (picked3D != null) {
-                xM = picked3D[0]; yM = picked3D[1]; zM = picked3D[2]
+                val zFront = picked3D[2]
+                zM = zFront + half * 0.35
+                val sc = zM / zFront.coerceAtLeast(0.08)
+                xM = picked3D[0] * sc
+                yM = picked3D[1] * sc
             } else {
-                zM = ct.depthM.takeIf { it.isFinite() && it in 0.08..2.0 } ?: 0.32
+                zM = ct.depthM.takeIf { it.isFinite() && it in 0.08..1.50 } ?: 0.30
                 xM = ((ct.uPx.toDouble() - effCx) / effFx) * zM
                 yM = ((ct.vPx.toDouble() - effCy) / effFy) * zM
             }
             val wp = pose.cameraToWorld(xM, yM, zM)
-            anchor = Anchor(wp[0], wp[1], wp[2], ct.radiusM, ct.isLaserTarget)
+            anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, ct.isLaserTarget)
             camTarget = null
         }
 
@@ -236,13 +328,12 @@ class TargetTracker3D {
         laserRawPx: FloatArray?,
         laserRawCount: Int,
     ): FrameUpdate {
-        var boxL = (ct.uPx - frameW * 0.10f).coerceIn(0f, frameW.toFloat())
-        var boxT = (ct.vPx - frameH * 0.12f).coerceIn(0f, frameH.toFloat())
-        var boxR = (ct.uPx + frameW * 0.10f).coerceIn(0f, frameW.toFloat())
-        var boxB = (ct.vPx + frameH * 0.12f).coerceIn(0f, frameH.toFloat())
+        var boxL = (ct.uPx - frameW * 0.12f).coerceIn(0f, frameW.toFloat())
+        var boxT = (ct.vPx - frameH * 0.14f).coerceIn(0f, frameH.toFloat())
+        var boxR = (ct.uPx + frameW * 0.12f).coerceIn(0f, frameW.toFloat())
+        var boxB = (ct.vPx + frameH * 0.14f).coerceIn(0f, frameH.toFloat())
         var inCount = 0
 
-        // Track live 3D LASER_CAM foreground cluster near ct in camera space!
         if (ct.isLaserTarget && laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
             val searchR = max(frameW, frameH) * 0.22f
             val searchR2 = searchR * searchR
@@ -255,8 +346,8 @@ class TargetTracker3D {
                 val lx = laserCamMm[i * 3] * 0.001
                 val ly = laserCamMm[i * 3 + 1] * 0.001
                 val lz = laserCamMm[i * 3 + 2] * 0.001
-                if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..2.0 &&
-                    (!ct.depthM.isFinite() || abs(lz - ct.depthM) <= ct.radiusM)
+                if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..1.8 &&
+                    abs(lz - ct.depthM) <= ct.halfExtentM * 1.2
                 ) {
                     val u = (fx * (lx / lz) + cx).toFloat()
                     val v = (fy * (ly / lz) + cy).toFloat()
@@ -280,9 +371,6 @@ class TargetTracker3D {
                 boxT = (minV - padY).coerceIn(0f, frameH.toFloat())
                 boxR = (maxU + padX).coerceIn(0f, frameW.toFloat())
                 boxB = (maxV + padY).coerceIn(0f, frameH.toFloat())
-                ct.uPx = ct.uPx * 0.6f + (minU + maxU) * 0.2f
-                ct.vPx = ct.vPx * 0.6f + (minV + maxV) * 0.2f
-                ct.depthM = ct.depthM * 0.7 + medZ * 0.3
                 smoothedDistM = if (smoothedDistM.isFinite()) smoothedDistM * 0.65 + medZ * 0.35 else medZ
             }
         } else if (ct.isLaserTarget && laserRawPx != null && laserRawCount >= 4 && laserRawPx.size >= laserRawCount * 2) {
@@ -306,8 +394,6 @@ class TargetTracker3D {
                 boxT = (minV - padY).coerceIn(0f, frameH.toFloat())
                 boxR = (maxU + padX).coerceIn(0f, frameW.toFloat())
                 boxB = (maxV + padY).coerceIn(0f, frameH.toFloat())
-                ct.uPx = ct.uPx * 0.6f + (minU + maxU) * 0.2f
-                ct.vPx = ct.vPx * 0.6f + (minV + maxV) * 0.2f
             }
         }
 
@@ -319,6 +405,8 @@ class TargetTracker3D {
             laserInTarget = inCount >= 6,
             laserInTargetCount = inCount,
             anchored3D = false,
+            boxSizeM = ct.halfExtentM * 2.0,
+            cornersPx = null,
             boxLeftPx = boxL,
             boxTopPx = boxT,
             boxRightPx = boxR,
@@ -347,25 +435,60 @@ class TargetTracker3D {
         laserCamMm: FloatArray?,
         laserCount: Int,
     ): FrameUpdate {
-        val camPos = pose.worldToCamera(a.wx, a.wy, a.wz)
-        val cz = camPos[2]
-        val inFront = cz.isFinite() && cz > 0.06
-        val projU = if (inFront) (fx * (camPos[0] / cz) + cx).toFloat() else (frameW * 0.5f)
-        val projV = if (inFront) (fy * (camPos[1] / cz) + cy).toFloat() else (frameH * 0.5f)
+        // Project all 8 corners of the fixed 3D Scan Box into analysis pixels.
+        val corners = FloatArray(16)
+        var allCornersInFront = true
+        var cMinU = Float.POSITIVE_INFINITY; var cMaxU = Float.NEGATIVE_INFINITY
+        var cMinV = Float.POSITIVE_INFINITY; var cMaxV = Float.NEGATIVE_INFINITY
+        val sx = doubleArrayOf(-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
+        val sy = doubleArrayOf(-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0)
+        val sz = doubleArrayOf(-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)
+        for (k in 0 until 8) {
+            val cc = pose.worldToCamera(
+                a.wx + sx[k] * a.halfX,
+                a.wy + sy[k] * a.halfY,
+                a.wz + sz[k] * a.halfZ,
+            )
+            if (!cc[2].isFinite() || cc[2] <= 0.04) {
+                allCornersInFront = false
+                break
+            }
+            val u = (fx * (cc[0] / cc[2]) + cx).toFloat()
+            val v = (fy * (cc[1] / cc[2]) + cy).toFloat()
+            corners[k * 2] = u
+            corners[k * 2 + 1] = v
+            if (u < cMinU) cMinU = u; if (u > cMaxU) cMaxU = u
+            if (v < cMinV) cMinV = v; if (v > cMaxV) cMaxV = v
+        }
 
-        val halfPxX = if (inFront) ((fx * (a.radiusM * 0.55) / cz).toFloat()).coerceIn(frameW * 0.06f, frameW * 0.35f) else frameW * 0.12f
-        val halfPxY = if (inFront) ((fy * (a.radiusM * 0.55) / cz).toFloat()).coerceIn(frameH * 0.06f, frameH * 0.35f) else frameH * 0.12f
-        var boxL = (projU - halfPxX).coerceIn(0f, frameW.toFloat())
-        var boxT = (projV - halfPxY).coerceIn(0f, frameH.toFloat())
-        var boxR = (projU + halfPxX).coerceIn(0f, frameW.toFloat())
-        var boxB = (projV + halfPxY).coerceIn(0f, frameH.toFloat())
+        val camCenter = pose.worldToCamera(a.wx, a.wy, a.wz)
+        val cz = camCenter[2]
+        val inFront = cz.isFinite() && cz > 0.05
+        val projU = if (inFront) (fx * (camCenter[0] / cz) + cx).toFloat() else frameW * 0.5f
+        val projV = if (inFront) (fy * (camCenter[1] / cz) + cy).toFloat() else frameH * 0.5f
 
+        val cubeL: Float; val cubeT: Float; val cubeR: Float; val cubeB: Float
+        if (allCornersInFront) {
+            cubeL = cMinU.coerceIn(0f, frameW.toFloat())
+            cubeT = cMinV.coerceIn(0f, frameH.toFloat())
+            cubeR = cMaxU.coerceIn(0f, frameW.toFloat())
+            cubeB = cMaxV.coerceIn(0f, frameH.toFloat())
+        } else {
+            val halfPxX = if (inFront) ((fx * a.halfX / cz).toFloat()).coerceIn(frameW * 0.06f, frameW * 0.40f) else frameW * 0.14f
+            val halfPxY = if (inFront) ((fy * a.halfY / cz).toFloat()).coerceIn(frameH * 0.06f, frameH * 0.40f) else frameH * 0.14f
+            cubeL = (projU - halfPxX).coerceIn(0f, frameW.toFloat())
+            cubeT = (projV - halfPxY).coerceIn(0f, frameH.toFloat())
+            cubeR = (projU + halfPxX).coerceIn(0f, frameW.toFloat())
+            cubeB = (projV + halfPxY).coerceIn(0f, frameH.toFloat())
+        }
+
+        var afL = cubeL; var afT = cubeT; var afR = cubeR; var afB = cubeB
         var inCount = 0
-        var laserMinU = Float.POSITIVE_INFINITY
-        var laserMaxU = Float.NEGATIVE_INFINITY
-        var laserMinV = Float.POSITIVE_INFINITY
-        var laserMaxV = Float.NEGATIVE_INFINITY
-        val r2 = a.radiusM * a.radiusM
+        var laserMinU = Float.POSITIVE_INFINITY; var laserMaxU = Float.NEGATIVE_INFINITY
+        var laserMinV = Float.POSITIVE_INFINITY; var laserMaxV = Float.NEGATIVE_INFINITY
+
+        // Strictly count & measure ONLY laser points inside the fixed 3D Scan Box AABB.
+        // The 3D box itself NEVER moves or drifts — wall hits outside the box are 100% ignored!
         if (laserCamMm != null && laserCount > 0 && laserCamMm.size >= laserCount * 3) {
             val zs = DoubleArray(min(laserCount, 512))
             val step = max(1, laserCount / zs.size)
@@ -374,19 +497,14 @@ class TargetTracker3D {
                 val lx = laserCamMm[i * 3] * 0.001
                 val ly = laserCamMm[i * 3 + 1] * 0.001
                 val lz = laserCamMm[i * 3 + 2] * 0.001
-                if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..2.5) {
+                if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..2.0) {
                     val wp = pose.cameraToWorld(lx, ly, lz)
-                    val dx = wp[0] - a.wx
-                    val dy = wp[1] - a.wy
-                    val dz = wp[2] - a.wz
-                    if (dx * dx + dy * dy + dz * dz <= r2) {
+                    if (a.contains(wp[0], wp[1], wp[2])) {
                         val u = (fx * (lx / lz) + cx).toFloat()
                         val v = (fy * (ly / lz) + cy).toFloat()
                         if (u in 0f..frameW.toFloat() && v in 0f..frameH.toFloat()) {
-                            if (u < laserMinU) laserMinU = u
-                            if (u > laserMaxU) laserMaxU = u
-                            if (v < laserMinV) laserMinV = v
-                            if (v > laserMaxV) laserMaxV = v
+                            if (u < laserMinU) laserMinU = u; if (u > laserMaxU) laserMaxU = u
+                            if (v < laserMinV) laserMinV = v; if (v > laserMaxV) laserMaxV = v
                             if (inCount < zs.size) zs[inCount] = lz
                             inCount++
                         }
@@ -398,43 +516,22 @@ class TargetTracker3D {
                 val nZ = min(inCount, zs.size)
                 zs.sort(0, nZ)
                 val medZ = zs[nZ / 2]
-                val padX = max(frameW * 0.055f, (laserMaxU - laserMinU) * 0.18f)
-                val padY = max(frameH * 0.055f, (laserMaxV - laserMinV) * 0.18f)
-                boxL = (laserMinU - padX).coerceIn(0f, frameW.toFloat())
-                boxT = (laserMinV - padY).coerceIn(0f, frameH.toFloat())
-                boxR = (laserMaxU + padX).coerceIn(0f, frameW.toFloat())
-                boxB = (laserMaxV + padY).coerceIn(0f, frameH.toFloat())
+                val padX = max(frameW * 0.05f, (laserMaxU - laserMinU) * 0.16f)
+                val padY = max(frameH * 0.05f, (laserMaxV - laserMinV) * 0.16f)
+                afL = (laserMinU - padX).coerceIn(cubeL, cubeR)
+                afT = (laserMinV - padY).coerceIn(cubeT, cubeB)
+                afR = (laserMaxU + padX).coerceIn(cubeL, cubeR)
+                afB = (laserMaxV + padY).coerceIn(cubeT, cubeB)
                 smoothedDistM = if (smoothedDistM.isFinite()) smoothedDistM * 0.65 + medZ * 0.35 else medZ
-                if (a.isLaserTarget && inCount >= 12) {
-                    val midU = 0.5 * (laserMinU + laserMaxU)
-                    val midV = 0.5 * (laserMinV + laserMaxV)
-                    val mx = ((midU - cx) / fx) * medZ
-                    val my = ((midV - cy) / fy) * medZ
-                    val mWorld = pose.cameraToWorld(mx, my, medZ)
-                    val shift = sqrt(
-                        (mWorld[0] - a.wx) * (mWorld[0] - a.wx) +
-                            (mWorld[1] - a.wy) * (mWorld[1] - a.wy) +
-                            (mWorld[2] - a.wz) * (mWorld[2] - a.wz),
-                    )
-                    if (shift < a.radiusM * 0.75) {
-                        val alpha = 0.04
-                        anchor = a.copy(
-                            wx = a.wx * (1.0 - alpha) + mWorld[0] * alpha,
-                            wy = a.wy * (1.0 - alpha) + mWorld[1] * alpha,
-                            wz = a.wz * (1.0 - alpha) + mWorld[2] * alpha,
-                        )
-                    }
-                }
             }
         }
 
         if (inCount >= 6) {
             laserHoldFrames = LASER_HOLD_FRAMES
-            lastLaserBoxL = boxL; lastLaserBoxT = boxT; lastLaserBoxR = boxR; lastLaserBoxB = boxB
+            lastLaserBoxL = afL; lastLaserBoxT = afT; lastLaserBoxR = afR; lastLaserBoxB = afB
         } else if (laserHoldFrames > 0 && lastLaserBoxL.isFinite()) {
-            // Brief 1–5 frame dropout grace: hold steady on the laser box instead of flickering green↔cyan.
             laserHoldFrames--
-            boxL = lastLaserBoxL; boxT = lastLaserBoxT; boxR = lastLaserBoxR; boxB = lastLaserBoxB
+            afL = lastLaserBoxL; afT = lastLaserBoxT; afR = lastLaserBoxR; afB = lastLaserBoxB
         } else if (inFront) {
             smoothedDistM = if (smoothedDistM.isFinite()) smoothedDistM * 0.75 + cz * 0.25 else cz
         }
@@ -442,12 +539,12 @@ class TargetTracker3D {
         val laserActive = inCount >= 6 || laserHoldFrames > 0
         val dist = smoothedDistM
         val diopters = if (dist.isFinite() && dist > 0.08) (1.0 / dist).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
-        val normCx = ((boxL + boxR) * 0.5f / frameW).coerceIn(0.05f, 0.95f)
-        val normCy = ((boxT + boxB) * 0.5f / frameH).coerceIn(0.05f, 0.95f)
-        val normHalfW = ((boxR - boxL) * 0.5f / frameW).coerceIn(0.04f, 0.30f)
-        val normHalfH = ((boxB - boxT) * 0.5f / frameH).coerceIn(0.04f, 0.30f)
-        val visible = inFront && boxR > boxL + 4f && boxB > boxT + 4f &&
-            projU in -frameW * 0.2f..frameW * 1.2f && projV in -frameH * 0.2f..frameH * 1.2f
+        val normCx = ((afL + afR) * 0.5f / frameW).coerceIn(0.05f, 0.95f)
+        val normCy = ((afT + afB) * 0.5f / frameH).coerceIn(0.05f, 0.95f)
+        val normHalfW = ((afR - afL) * 0.5f / frameW).coerceIn(0.04f, 0.30f)
+        val normHalfH = ((afB - afT) * 0.5f / frameH).coerceIn(0.04f, 0.30f)
+        val visible = (allCornersInFront || inFront) && cubeR > cubeL + 4f && cubeB > cubeT + 4f &&
+            projU in -frameW * 0.4f..frameW * 1.4f && projV in -frameH * 0.4f..frameH * 1.4f
 
         val upd = FrameUpdate(
             locked = true,
@@ -455,10 +552,12 @@ class TargetTracker3D {
             laserInTarget = laserActive,
             laserInTargetCount = inCount,
             anchored3D = true,
-            boxLeftPx = boxL,
-            boxTopPx = boxT,
-            boxRightPx = boxR,
-            boxBottomPx = boxB,
+            boxSizeM = a.sizeM,
+            cornersPx = if (allCornersInFront) corners else null,
+            boxLeftPx = cubeL,
+            boxTopPx = cubeT,
+            boxRightPx = cubeR,
+            boxBottomPx = cubeB,
             normCx = normCx,
             normCy = normCy,
             normHalfW = normHalfW,
@@ -472,9 +571,9 @@ class TargetTracker3D {
     }
 
     /**
-     * Filters camera-frame `LASER_CAM` points (`[x0, y0, z0, ...]` in mm) into [dstMm], keeping only
-     * points inside the locked 3D world-space target sphere (`radiusM`).
-     * Returns the number of kept points, or `-1` if no 3D target is locked or pose is unavailable.
+     * Strictly filters camera-frame `LASER_CAM` points (`[x0, y0, z0, ...]` in mm) into [dstMm],
+     * keeping ONLY points inside the locked 3D world-space Scan Box AABB.
+     * Returns the number of kept points, or `-1` if no 3D box is locked or pose is unavailable.
      */
     fun filterLaserPointsMm(
         srcMm: FloatArray,
@@ -485,7 +584,6 @@ class TargetTracker3D {
     ): Int {
         val a = anchor ?: return -1
         if (pose == null || srcCount <= 0) return -1
-        val r2 = a.radiusM * a.radiusM
         var kept = 0
         for (i in 0 until srcCount) {
             val b = srcOffset + i * 3
@@ -494,10 +592,7 @@ class TargetTracker3D {
             val zm = srcMm[b + 2] * 0.001
             if (!xm.isFinite() || !ym.isFinite() || !zm.isFinite() || zm < 0.05) continue
             val wp = pose.cameraToWorld(xm, ym, zm)
-            val dx = wp[0] - a.wx
-            val dy = wp[1] - a.wy
-            val dz = wp[2] - a.wz
-            if (dx * dx + dy * dy + dz * dz <= r2) {
+            if (a.contains(wp[0], wp[1], wp[2])) {
                 val w = kept * 3
                 dstMm[w] = srcMm[b]
                 dstMm[w + 1] = srcMm[b + 1]
@@ -529,7 +624,11 @@ class TargetTracker3D {
         return if (n >= 4) (su / n) to (sv / n) else null
     }
 
-    private fun pickLaserNearTap(
+    /**
+     * Picks the **nearest foreground laser cluster** near `(tapU, tapV)` (never latching onto a
+     * distant background wall if a closer object cluster exists!).
+     */
+    private fun pickForegroundLaserNearTap(
         tapU: Float,
         tapV: Float,
         frameW: Int,
@@ -541,9 +640,24 @@ class TargetTracker3D {
         ptsMm: FloatArray,
         count: Int,
     ): DoubleArray? {
-        val maxTapDistPx = max(frameW, frameH) * 0.18f
-        val maxTapD2 = maxTapDistPx * maxTapDistPx
+        // Compute global nearest foreground cluster depth first so tapping slightly off the object
+        // onto the wall behind it still snaps to the closer foreground object when present!
+        val allZ = DoubleArray(min(count, 512))
+        var allN = 0
+        val step = max(1, count / allZ.size)
+        var kAll = 0
+        while (kAll < count && allN < allZ.size) {
+            val z = ptsMm[kAll * 3 + 2].toDouble()
+            if (z.isFinite() && z in 80.0..1500.0) allZ[allN++] = z
+            kAll += step
+        }
+        val globalFgMm = if (allN >= 4) {
+            allZ.sort(0, allN)
+            CaptureRangeGate.nearestClusterDepthMm(allZ, allN)
+        } else Double.NaN
 
+        val maxTapDistPx = max(frameW, frameH) * 0.20f
+        val maxTapD2 = maxTapDistPx * maxTapDistPx
         val nearIdx = IntArray(min(count, 256))
         var nearN = 0
         val nearZ = DoubleArray(nearIdx.size)
@@ -551,7 +665,7 @@ class TargetTracker3D {
             val x = ptsMm[i * 3] * 0.001
             val y = ptsMm[i * 3 + 1] * 0.001
             val z = ptsMm[i * 3 + 2] * 0.001
-            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z !in 0.08..1.80) continue
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z !in 0.08..1.50) continue
             val u = (fx * (x / z) + cx).toFloat()
             val v = (fy * (y / z) + cy).toFloat()
             val du = u - tapU
@@ -564,35 +678,28 @@ class TargetTracker3D {
         }
         if (nearN >= 4) {
             nearZ.sort(0, nearN)
-            val fgZMm = CaptureRangeGate.nearestClusterDepthMm(nearZ, nearN)
-            val fgZM = fgZMm * 0.001
-            var sx = 0.0; var sy = 0.0; var sz = 0.0; var n = 0
-            for (k in 0 until nearN) {
-                val i = nearIdx[k]
-                val z = ptsMm[i * 3 + 2] * 0.001
-                if (abs(z - fgZM) <= 0.08) {
-                    sx += ptsMm[i * 3] * 0.001
-                    sy += ptsMm[i * 3 + 1] * 0.001
-                    sz += z
-                    n++
+            val tapFgMm = CaptureRangeGate.nearestClusterDepthMm(nearZ, nearN)
+            // If the tap landed on a far wall (> 14 cm behind a clear foreground object), snap to
+            // the foreground object instead of locking onto the back wall!
+            if (!globalFgMm.isFinite() || tapFgMm <= globalFgMm + 140.0) {
+                val fgZM = tapFgMm * 0.001
+                var sx = 0.0; var sy = 0.0; var sz = 0.0; var n = 0
+                for (k in 0 until nearN) {
+                    val i = nearIdx[k]
+                    val z = ptsMm[i * 3 + 2] * 0.001
+                    if (abs(z - fgZM) <= 0.08) {
+                        sx += ptsMm[i * 3] * 0.001
+                        sy += ptsMm[i * 3 + 1] * 0.001
+                        sz += z
+                        n++
+                    }
                 }
+                if (n >= 2) return doubleArrayOf(sx / n, sy / n, sz / n)
             }
-            if (n >= 2) return doubleArrayOf(sx / n, sy / n, sz / n)
         }
 
-        // Fallback: lock onto the nearest foreground laser cluster in the frame.
-        val allZ = DoubleArray(min(count, 512))
-        var allN = 0
-        val step = max(1, count / allZ.size)
-        var i = 0
-        while (i < count && allN < allZ.size) {
-            val z = ptsMm[i * 3 + 2].toDouble()
-            if (z.isFinite() && z in 80.0..1800.0) allZ[allN++] = z
-            i += step
-        }
-        if (allN < 4) return null
-        allZ.sort(0, allN)
-        val fgZM = CaptureRangeGate.nearestClusterDepthMm(allZ, allN) * 0.001
+        if (!globalFgMm.isFinite()) return null
+        val fgZM = globalFgMm * 0.001
         var sx = 0.0; var sy = 0.0; var sz = 0.0; var n = 0
         for (k in 0 until count) {
             val z = ptsMm[k * 3 + 2] * 0.001
@@ -607,7 +714,9 @@ class TargetTracker3D {
     }
 
     companion object {
-        const val DEFAULT_RADIUS_M = 0.20
+        const val DEFAULT_BOX_SIZE_M = 0.24
+        const val MIN_BOX_SIZE_M = 0.10
+        const val MAX_BOX_SIZE_M = 0.80
         private const val LASER_HOLD_FRAMES = 5
     }
 }

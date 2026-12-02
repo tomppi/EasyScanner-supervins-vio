@@ -98,9 +98,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
     /** True when the calibrated ChArUco `laser_plane.json` is actively supplying LASER_CAM. */
     @Volatile var usingCalibratedPlane: Boolean = false
-    /** 3D VIO-anchored target tracker (laser target or object target) for Tracking AF & 3D wall crop. */
+    /** 3D VIO-anchored Scan Box & target tracker for Tracking AF & strict 3D wall crop. */
     val targetTracker = TargetTracker3D()
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
+    @Volatile var pendingBoxDepthNudgeM: Double = 0.0
     @Volatile var targetUpdateListener: ((TargetTracker3D.FrameUpdate?) -> Unit)? = null
     @Volatile var targetLockListener: ((TargetTracker3D.Anchor?, String) -> Unit)? = null
     private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
@@ -714,10 +715,15 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 val rawSlice = if (rawOff >= 0 && rawCnt > 0) {
                     FloatArray(rawCnt * 2).also { System.arraycopy(out.data, rawOff, it, 0, rawCnt * 2) }
                 } else null
+                val nudge = pendingBoxDepthNudgeM
+                if (nudge != 0.0) {
+                    pendingBoxDepthNudgeM = 0.0
+                    targetTracker.nudgeDepthAlongView(nudge, vioRigid)
+                }
                 if (tap != null) {
                     pendingTargetTap = null
-                    val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..2000.0 }
-                        ?.let { it * 0.001 } ?: 0.32
+                    val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..1500.0 }
+                        ?.let { it * 0.001 } ?: 0.30
                     val lockedUpd = targetTracker.lockFromTap(
                         tapU = tap.first,
                         tapV = tap.second,
@@ -732,11 +738,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         fallbackDepthM = fallbackM,
                     )
                     val msg = if (lockedUpd != null) {
-                        val kind = if (lockedUpd.isLaserTarget) "Laser target" else "Target"
-                        val cmStr = if (lockedUpd.distanceM.isFinite()) " at ~${(lockedUpd.distanceM * 100.0).toInt()} cm" else ""
-                        "$kind locked$cmStr (double-tap to clear)"
+                        val sizeCm = (lockedUpd.boxSizeM * 100.0).toInt()
+                        val cmStr = if (lockedUpd.distanceM.isFinite()) " at ${(lockedUpd.distanceM * 100.0).toInt()} cm" else ""
+                        "3D Scan Box (${sizeCm} cm) placed$cmStr — pinch or use Near/Far to fit"
                     } else {
-                        "Could not lock target"
+                        "Could not place 3D Scan Box"
                     }
                     targetLockListener?.invoke(targetTracker.anchor, msg)
                 }

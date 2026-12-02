@@ -191,10 +191,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onPreviewDoubleTap = {
             clearTrackedTarget()
         }
+        b.overlay.onPreviewPinchScale = { ratio ->
+            processor.targetTracker.scaleBox(ratio.toDouble())
+            updateScanBoxBar()
+        }
+        setupScanBoxFloatingBar()
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     status(msg)
+                    updateScanBoxBar()
                     renderWizard()
                 }
             }
@@ -1915,15 +1921,89 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         dlg.show()
     }
 
-    /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
+    private var scanBoxBar: LinearLayout? = null
+    private var scanBoxSizeLabel: TextView? = null
+
+    private fun setupScanBoxFloatingBar() {
+        val d = resources.displayMetrics.density
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(android.graphics.Color.argb(205, 10, 16, 26))
+                cornerRadius = 20f * d
+                setStroke((1.2f * d).toInt(), android.graphics.Color.argb(180, 34, 229, 139))
+            }
+            visibility = View.GONE
+        }
+        fun pillBtn(label: String, color: Int = android.graphics.Color.WHITE, onClick: () -> Unit): TextView =
+            TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTextColor(color)
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setPadding((8 * d).toInt(), (5 * d).toInt(), (8 * d).toInt(), (5 * d).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        val sizeTxt = TextView(this).apply {
+            text = "Box 24cm"
+            textSize = 12f
+            setTextColor(android.graphics.Color.rgb(167, 243, 208))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding((4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt())
+        }
+        bar.addView(pillBtn("−") {
+            processor.targetTracker.adjustBoxSizeM(-0.04)
+            updateScanBoxBar()
+        })
+        bar.addView(sizeTxt)
+        bar.addView(pillBtn("+") {
+            processor.targetTracker.adjustBoxSizeM(+0.04)
+            updateScanBoxBar()
+        })
+        bar.addView(pillBtn("Near", android.graphics.Color.rgb(125, 211, 252)) {
+            processor.pendingBoxDepthNudgeM -= 0.03
+        })
+        bar.addView(pillBtn("Far", android.graphics.Color.rgb(125, 211, 252)) {
+            processor.pendingBoxDepthNudgeM += 0.03
+        })
+        bar.addView(pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
+            clearTrackedTarget()
+        })
+        val lp = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL,
+        ).apply { bottomMargin = (14 * d).toInt() }
+        b.previewFrame.addView(bar, lp)
+        scanBoxBar = bar
+        scanBoxSizeLabel = sizeTxt
+    }
+
+    private fun updateScanBoxBar() {
+        val bar = scanBoxBar ?: return
+        val locked = processor.targetTracker.isLocked
+        bar.visibility = if (locked && !liveMesh.active) View.VISIBLE else View.GONE
+        if (locked) {
+            val cm = (processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()
+            scanBoxSizeLabel?.text = "Box ${cm}cm"
+        }
+    }
+
     private fun clearTrackedTarget() {
         processor.pendingTargetTap = null
+        processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
         camera.clearTrackingFocus()
-        status("3D target cleared")
+        updateScanBoxBar()
+        status("3D Scan Box cleared")
         renderWizard()
     }
 
+    /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
     private fun focusTargetMm(): Double? {
         val fromCalib = kFocusDiopters
         if (fromCalib.isFinite() && fromCalib > 0.01) return 1000.0 / fromCalib
