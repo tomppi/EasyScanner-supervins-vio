@@ -682,7 +682,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
             val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-            // Process any tap-to-lock 3D target and update live 3D target tracking (laser or object).
+            // Process any tap-to-lock target and update live tracking (works immediately even pre-VIO!).
             val targetUpdate: TargetTracker3D.FrameUpdate? = run {
                 val tap = pendingTargetTap
                 val fx = out[FrameResult.H.FX].toDouble()
@@ -691,48 +691,58 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 val cy = out[FrameResult.H.CY].toDouble()
                 var camOff = -1
                 var camCnt = 0
-                if (tap != null || targetTracker.anchor != null) {
+                var rawOff = -1
+                var rawCnt = 0
+                if (tap != null || targetTracker.isLocked) {
                     out.forEachLayer { kind, stride, count, offset ->
                         if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
                             camOff = offset
                             camCnt = count
+                        } else if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                            stride == 2 && count > 0 && rawOff < 0
+                        ) {
+                            rawOff = offset
+                            rawCnt = count
                         }
                     }
                 }
                 val camSlice = if (camOff >= 0 && camCnt > 0) {
                     FloatArray(camCnt * 3).also { System.arraycopy(out.data, camOff, it, 0, camCnt * 3) }
                 } else null
+                val rawSlice = if (rawOff >= 0 && rawCnt > 0) {
+                    FloatArray(rawCnt * 2).also { System.arraycopy(out.data, rawOff, it, 0, rawCnt * 2) }
+                } else null
                 if (tap != null) {
                     pendingTargetTap = null
-                    if (vioRigid == null) {
-                        targetLockListener?.invoke(null, "Wait for VIO tracking before locking 3D target")
+                    val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..2000.0 }
+                        ?.let { it * 0.001 } ?: 0.32
+                    val lockedUpd = targetTracker.lockFromTap(
+                        tapU = tap.first,
+                        tapV = tap.second,
+                        frameW = img.width,
+                        frameH = img.height,
+                        fx = fx, fy = fy, cx = cx, cy = cy,
+                        pose = vioRigid,
+                        laserCamMm = camSlice,
+                        laserCount = camCnt,
+                        laserRawPx = rawSlice,
+                        laserRawCount = rawCnt,
+                        fallbackDepthM = fallbackM,
+                    )
+                    val msg = if (lockedUpd != null) {
+                        val kind = if (lockedUpd.isLaserTarget) "Laser target" else "Target"
+                        val cmStr = if (lockedUpd.distanceM.isFinite()) " at ~${(lockedUpd.distanceM * 100.0).toInt()} cm" else ""
+                        "$kind locked$cmStr (double-tap to clear)"
                     } else {
-                        val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..2000.0 }
-                            ?.let { it * 0.001 } ?: 0.32
-                        val locked = targetTracker.lockFromTap(
-                            tapU = tap.first,
-                            tapV = tap.second,
-                            frameW = img.width,
-                            frameH = img.height,
-                            fx = fx, fy = fy, cx = cx, cy = cy,
-                            pose = vioRigid,
-                            laserCamMm = camSlice,
-                            laserCount = camCnt,
-                            fallbackDepthM = fallbackM,
-                        )
-                        val msg = if (locked != null) {
-                            val kind = if (locked.isLaserTarget) "Laser target" else "3D target"
-                            val cm = ((targetTracker.update(img.width, img.height, fx, fy, cx, cy, vioRigid, camSlice, camCnt)?.distanceM
-                                ?: fallbackM) * 100.0).toInt()
-                            "$kind locked at ~${cm} cm (double-tap to clear)"
-                        } else {
-                            "Could not lock target — aim at object first"
-                        }
-                        targetLockListener?.invoke(locked, msg)
+                        "Could not lock target"
                     }
+                    targetLockListener?.invoke(targetTracker.anchor, msg)
                 }
-                val upd = if (targetTracker.anchor != null && vioRigid != null) {
-                    targetTracker.update(img.width, img.height, fx, fy, cx, cy, vioRigid, camSlice, camCnt)
+                val upd = if (targetTracker.isLocked) {
+                    targetTracker.update(
+                        img.width, img.height, fx, fy, cx, cy, vioRigid,
+                        camSlice, camCnt, rawSlice, rawCnt,
+                    )
                 } else null
                 targetUpdateListener?.invoke(upd)
                 upd

@@ -1856,7 +1856,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         layout.addView(followAfSwitch)
 
-        if (processor.targetTracker.anchor != null) {
+        if (processor.targetTracker.isLocked) {
             val clearTargetBtn = Button(this).apply {
                 text = "Clear 3D tracking target"
                 setOnClickListener {

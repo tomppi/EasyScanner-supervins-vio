@@ -366,7 +366,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     if (dt < 320 && moved < 18f * dp) {
                         val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
                             hypot(e.x - lastPreviewTapX, e.y - lastPreviewTapY) < 48f * dp
-                        if (isDouble && targetTracker?.anchor != null && onPreviewDoubleTap != null) {
+                        if (isDouble && targetTracker?.isLocked == true && onPreviewDoubleTap != null) {
                             lastPreviewTapTime = 0L
                             onPreviewDoubleTap?.invoke()
                         } else {
@@ -552,7 +552,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
         // Compact status badge above box
         val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
-        val kind = if (u.laserInTarget) "LASER LOCK" else if (u.isLaserTarget) "LASER 3D" else "TARGET 3D"
+        val kind = when {
+            u.laserInTarget && u.anchored3D -> "LASER 3D"
+            u.laserInTarget -> "LASER LOCK"
+            u.anchored3D -> "TARGET 3D"
+            else -> "TARGET"
+        }
         val afTag = if (followAf) " · AF" else ""
         val label = "$kind · $distStr$afTag"
         val tw = tagLabelPaint.measureText(label)
