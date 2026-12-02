@@ -168,9 +168,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val vr = vio
             if (vr != null && vr.tracking) {
                 if (vr.stereoSuperVinsRig != null) {
-                    // If Wide arrived 1–2 ms earlier for the same frame, pair and dispatch immediately.
+                    // If Wide arrived slightly earlier for the same frame, pair and dispatch immediately
+                    // (16 ms window accommodates ~8.8 ms APPROXIMATE inter-camera offset + exposure jitter
+                    // without ever cross-pairing adjacent 33.3 ms frames).
                     val wf = latestWideForStereo
-                    if (wf != null && kotlin.math.abs(wf.timestampNs - snap.timestampNs) <= 10_000_000L &&
+                    if (wf != null && kotlin.math.abs(wf.timestampNs - snap.timestampNs) <= STEREO_PAIR_MAX_GAP_NS &&
                         snap.timestampNs != lastStereoPairTsNs
                     ) {
                         lastStereoPairTsNs = snap.timestampNs
@@ -580,7 +582,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
                     if (v.stereoSuperVinsRig != null && v.tracking) {
                         val wideBytes = copyWideYIntoPool(p[0].buffer)
-                        val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
+                        val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
                         if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
                             lastStereoPairTsNs = pairedUw.timestampNs
                             v.dispatchVisualFramePair(
@@ -605,7 +607,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     if (v.tracking) {
                         if (v.stereoSuperVinsRig != null) {
                             val wideBytes = copyWideYIntoPool(p[0].buffer)
-                            val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
+                            val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
                             if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
                                 lastStereoPairTsNs = pairedUw.timestampNs
                                 v.dispatchVisualFramePair(
@@ -719,7 +721,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (!visualDispatched && vrFin != null && vrFin.tracking) {
                 runCatching {
                     val p0 = img.planes[0]
-                    val uwFin = latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= 10_000_000L }
+                    val uwFin = latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
                     if (vrFin.stereoSuperVinsRig != null) {
                         val wideBytes = copyWideYIntoPool(p0.buffer)
                         if (uwFin != null && uwFin.timestampNs != lastStereoPairTsNs) {
@@ -1088,6 +1090,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     private companion object {
         const val TAG = "EasyScanner"
+        const val STEREO_PAIR_MAX_GAP_NS = 16_000_000L
     }
 }
 

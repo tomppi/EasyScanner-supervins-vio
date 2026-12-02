@@ -777,45 +777,65 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** The warm-up IS the OpenVINS static initialisation: still -> move -> initialized = tracking. */
+    private fun launchPendingCaptureStep() {
+        when (pendingCaptureStep) {
+            Step.LASER_ONLY -> performScanStart(laserOnly = true)
+            Step.SPLAT -> startSplatCapture()
+            else -> performScanStart(laserOnly = false)
+        }
+    }
+
     private fun startWarmup() {
         val v = vio ?: return
-        if (v.initialized) {
-            v.warmupDone = true
-            if (pendingScanStart) { pendingScanStart = false; performScanStart() }
+        if (v.initialized && v.warmupDone) {
+            if (pendingScanStart) {
+                pendingScanStart = false
+                launchPendingCaptureStep()
+            }
             return
         }
         warmupActive = true
         vio?.warmupDone = false
         if (v.tracking != true) v.startTrackingSilent()
         val warmupStartMs = System.currentTimeMillis()
+        var initLockedAtMs = if (v.initialized) warmupStartMs else 0L
+        val settleMs = 5_000L
         val tick = object : Runnable {
             override fun run() {
                 if (!warmupActive || vio?.tracking != true) return
+                val now = System.currentTimeMillis()
                 val init = v.initialized
-                val ready = v.initReadyToMove()
-                val elapsedMs = System.currentTimeMillis() - warmupStartMs
-                val line = when {
-                    init -> "TRACKING - the minimap moves when you move"
-                    ready -> "now move & tilt smoothly (>10 deg) to initialise"
-                    elapsedMs >= 1500L -> "move & tilt phone smoothly (>10 deg) or rest still 1 s"
-                    else -> "hold still 1 s, then move & tilt smoothly"
-                }
-                banner("VIO INIT\n" + line)
                 if (init) {
+                    if (initLockedAtMs == 0L) initLockedAtMs = now
+                    val settledMs = now - initLockedAtMs
+                    val remainMs = settleMs - settledMs
+                    if (remainMs > 0L) {
+                        val secsLeft = ((remainMs + 999L) / 1000L).toInt().coerceIn(1, 5)
+                        banner("VIO WARM-UP (${secsLeft}s)\nMove the camera around gently to settle tracking")
+                        main.postDelayed(this, 100)
+                        return
+                    }
                     v.warmupDone = true
                     warmupActive = false
-                    banner("VIO TRACKING\nminimap movement is the tracking indicator")
                     if (pendingScanStart) {
                         pendingScanStart = false
-                        when (pendingCaptureStep) {
-                            Step.LASER_ONLY -> performScanStart(laserOnly = true)
-                            Step.SPLAT -> startSplatCapture()
-                            else -> performScanStart(laserOnly = false)
-                        }
+                        banner("VIO READY\nStarting capture…")
+                        launchPendingCaptureStep()
+                    } else {
+                        banner("VIO TRACKING\nminimap movement is the tracking indicator")
                     }
-                    main.postDelayed({ if (vio?.tracking == true && !captureActive) banner(null) }, 3000)
+                    main.postDelayed({ if (vio?.tracking == true && !captureActive) banner(null) }, 2500)
                     return
                 }
+                initLockedAtMs = 0L
+                val ready = v.initReadyToMove()
+                val elapsedMs = now - warmupStartMs
+                val line = when {
+                    ready -> "Move & tilt the camera around smoothly (>10°)"
+                    elapsedMs >= 1500L -> "Move & tilt the camera around gently"
+                    else -> "Hold still 1 s, then move the camera around gently"
+                }
+                banner("VIO INIT\n" + line)
                 main.postDelayed(this, 100)
             }
         }
