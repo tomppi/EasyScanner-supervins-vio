@@ -68,6 +68,8 @@ data class AppSettings(
     val focusSweepSpeedDps: Float = DEFAULT_SWEEP_SPEED_DPS,
     /** When true, autofocus targets the 3D Scan Box itself instead of the live laser line. */
     val boxAutofocusEnabled: Boolean = false,
+    /** When true, pauses Wide cam1 in Stereo SuperVINS while laser hits inside the 3D Scan Box (false = keep Stereo VIO ON). */
+    val pauseWideVioInBox: Boolean = true,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -256,6 +258,7 @@ data class AppSettings(
                 focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
                     .coerceIn(0.5f, 12.0f),
                 boxAutofocusEnabled = p.getBoolean("box_autofocus_enabled", false),
+                pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", true),
             )
         }
 
@@ -305,6 +308,12 @@ data class AppSettings(
         fun saveBoxAutofocus(ctx: Context, enabled: Boolean) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("box_autofocus_enabled", enabled)
+                .apply()
+        }
+
+        fun savePauseWideVioInBox(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("pause_wide_vio_in_box", enabled)
                 .apply()
         }
 

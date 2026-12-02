@@ -85,6 +85,12 @@
             android:summary="Enable 2-camera Stereo+IMU SuperVINS matching live synchronized Wide + Ultrawide frames for fast scale lock and lower drift"
             android:dependency="stereo_rig_enabled"
             android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="pause_wide_vio_in_box"
+            android:title="Pause Wide stereo VIO inside 3D box"
+            android:summary="Drop to fixed-focus Ultrawide + IMU while the laser hits inside the 3D Scan Box; turn off to keep full Stereo VIO active while laser-focusing"
+            android:dependency="stereo_supervins"
+            android:defaultValue="true" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Camera">

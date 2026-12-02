@@ -140,6 +140,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastLaserFocusDiopters: Float = Float.NaN
     /** Latest stereo laser foreground/ghost filter counts for the HUD. */
     @Volatile var lastStereoMaskStats: StereoDepthEngine.FilterStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
+    /** When true, pauses Wide cam1 in Stereo SuperVINS while laser hits inside the 3D Scan Box (false = keep Stereo VIO ON). */
+    @Volatile var pauseWideVioInBoxEnabled: Boolean = true
+        set(value) {
+            field = value
+            if (!value) wideVioPausedByBoxLaser = false
+        }
     /** True while a 3D Scan Box is active and the laser is hitting inside it (Wide VIO paused -> Mono UW VIO). */
     @Volatile var wideVioPausedByBoxLaser: Boolean = false
         private set
@@ -825,8 +831,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         camSlice, camCnt, rawSlice, rawCnt,
                     )
                 } else null
-                // Pause Wide stereo VIO while laser is inside the 3D Scan Box; resume stereo outside!
-                wideVioPausedByBoxLaser = targetTracker.anchor != null && upd?.laserInTarget == true
+                // Optionally pause Wide stereo VIO while laser is inside the 3D Scan Box; resume stereo outside!
+                wideVioPausedByBoxLaser = pauseWideVioInBoxEnabled && targetTracker.anchor != null && upd?.laserInTarget == true
                 targetUpdateListener?.invoke(upd)
                 upd
             }

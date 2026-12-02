@@ -250,6 +250,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val initSt = settings ?: AppSettings.load(this)
         processor.boxAutofocusEnabled = initSt.boxAutofocusEnabled
+        processor.pauseWideVioInBoxEnabled = initSt.pauseWideVioInBox
         processor.focusSweep.enabled = !initSt.boxAutofocusEnabled && initSt.focusSweepEnabled
         processor.focusSweep.nearCm = initSt.focusSweepNearCm
         processor.focusSweep.farCm = initSt.focusSweepFarCm
@@ -1365,6 +1366,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         camera.forceAutofocus = shouldForceSplatAutofocus(inSplat)
         processor.boxAutofocusEnabled = st.boxAutofocusEnabled
+        processor.pauseWideVioInBoxEnabled = st.pauseWideVioInBox
         processor.focusSweep.enabled = !st.boxAutofocusEnabled && st.focusSweepEnabled
         processor.focusSweep.nearCm = st.focusSweepNearCm
         processor.focusSweep.farCm = st.focusSweepFarCm
@@ -2018,6 +2020,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         layout.addView(boxAfSwitch)
+        if (stereoRig != null && st.stereoSuperVins) {
+            val pauseWideVioSwitch = android.widget.Switch(this).apply {
+                text = "Pause Wide stereo VIO inside 3D box"
+                isChecked = processor.pauseWideVioInBoxEnabled
+                setPadding(0, pad / 3, 0, 0)
+                setOnCheckedChangeListener { _, checked ->
+                    AppSettings.savePauseWideVioInBox(this@MainActivity, checked)
+                    settings = AppSettings.load(this@MainActivity)
+                    processor.pauseWideVioInBoxEnabled = checked
+                    renderWizard()
+                    notifyAutoBox(
+                        if (checked) "Stereo VIO: pauses Wide inside 3D box (mono UW + IMU)"
+                        else "Stereo VIO: stays full UW + Wide ON inside 3D box",
+                    )
+                }
+            }
+            layout.addView(pauseWideVioSwitch)
+        }
         layout.addView(focusSweepSwitch)
         layout.addView(sweepNearLabel)
         layout.addView(sweepNearSeek)
