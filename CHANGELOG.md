@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.2] - 2026-12-02
+
+### Added
+- **Stereo Camera Pair Selector (`Settings → Stereo Rig → Stereo camera pair`)**: Enumerates every valid physical camera pair across all back-facing `LOGICAL_MULTI_CAMERA` sensors on the device (with `Auto` picking the best Wide + Ultrawide pair), allows pairing even when a vendor HAL omits factory `LENS_POSE_*` extrinsics (using Kalibr `stereo_extrinsics.json`), and cleanly restarts SuperVINS VIO when switching pairs.
+- **Clearer Back Camera Selector (`Settings → Camera → Back camera`)**: Labels every back camera dynamically with its lens role (`Ultrawide`, `Wide`, `Tele`, `Super-Tele`, `(multi)`), focal length in mm, and native resolution.
+
 ## [1.2.1] - 2026-12-02
 
 ### Added
