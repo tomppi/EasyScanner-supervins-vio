@@ -243,6 +243,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val initSt = settings ?: AppSettings.load(this)
         processor.focusSweep.enabled = initSt.focusSweepEnabled
+        processor.focusSweep.nearCm = initSt.focusSweepNearCm
+        processor.focusSweep.farCm = initSt.focusSweepFarCm
+        processor.focusSweep.sweepRateDps = initSt.focusSweepSpeedDps.toDouble()
         processor.refFocusDiopters = initSt.focusDiopters
         tagTracker = TagTracker(initSt.tagSizeMm).apply {
             mode = initSt.tagMode
@@ -1352,6 +1355,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.preferTagPose = st.tagMode == TagTracker.Mode.TAGS_ONLY
         }
         camera.forceAutofocus = shouldForceSplatAutofocus(inSplat)
+        processor.focusSweep.nearCm = st.focusSweepNearCm
+        processor.focusSweep.farCm = st.focusSweepFarCm
+        processor.focusSweep.sweepRateDps = st.focusSweepSpeedDps.toDouble()
         syncRangeSettings()
         camera.applySettings(st)
         processor.configure(nativeConfigForCurrentStep(st, inSplat))
@@ -1880,11 +1886,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         layout.addView(clipSeek)
         layout.addView(note)
 
+        var sweepEnabled = processor.focusSweep.enabled
+        var sweepNearCm = processor.focusSweep.nearCm.coerceIn(10, 80)
+        var sweepFarCm = processor.focusSweep.farCm.coerceIn(sweepNearCm + 4, 150)
+        var sweepSpeedTenths = (processor.focusSweep.sweepRateDps * 10.0).roundToInt().coerceIn(5, 80)
+
+        val scroll = android.widget.ScrollView(this).apply { addView(layout) }
         val dlg = AlertDialog.Builder(this)
             .setTitle(if (!expert && wizard.step == Step.FUSION) "Fusion capture settings" else "Focus capture range")
-            .setView(layout)
+            .setView(scroll)
             .setPositiveButton("Apply") { _, _ ->
                 AppSettings.saveCaptureRange(this, enabled, tolCm, maxDepthCm)
+                AppSettings.saveFocusSweep(this, sweepEnabled, sweepNearCm, sweepFarCm, sweepSpeedTenths / 10f)
                 applySettingsLive()
                 renderWizard()
             }
@@ -1902,15 +1915,81 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         layout.addView(followAfSwitch)
 
+        val sweepNearLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
+        val sweepNearSeek = android.widget.SeekBar(this).apply {
+            max = 70 // 10..80 cm
+            progress = (sweepNearCm - 10).coerceIn(0, 70)
+        }
+        val sweepFarLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
+        val sweepFarSeek = android.widget.SeekBar(this).apply {
+            max = 135 // 15..150 cm
+            progress = (sweepFarCm - 15).coerceIn(0, 135)
+        }
+        val sweepSpeedLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
+        val sweepSpeedSeek = android.widget.SeekBar(this).apply {
+            max = 75 // 0.5..8.0 D/s in 0.1 steps
+            progress = (sweepSpeedTenths - 5).coerceIn(0, 75)
+        }
+        fun syncSweepLabels() {
+            val speed = sweepSpeedTenths / 10f
+            sweepNearLabel.text = "Sweep near: $sweepNearCm cm"
+            sweepFarLabel.text = "Sweep far: $sweepFarCm cm"
+            sweepSpeedLabel.text = String.format(Locale.US, "Sweep speed: %.1f D/s", speed)
+            processor.focusSweep.nearCm = sweepNearCm
+            processor.focusSweep.farCm = sweepFarCm
+            processor.focusSweep.sweepRateDps = speed.toDouble()
+            updateScanBoxBar()
+        }
+        sweepNearSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                sweepNearCm = (10 + progress).coerceIn(10, 80)
+                if (sweepFarCm < sweepNearCm + 4) {
+                    sweepFarCm = (sweepNearCm + 4).coerceAtMost(150)
+                    sweepFarSeek.progress = (sweepFarCm - 15).coerceIn(0, 135)
+                }
+                syncSweepLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        sweepFarSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                sweepFarCm = (15 + progress).coerceIn(15, 150)
+                if (sweepNearCm > sweepFarCm - 4) {
+                    sweepNearCm = (sweepFarCm - 4).coerceAtLeast(10)
+                    sweepNearSeek.progress = (sweepNearCm - 10).coerceIn(0, 70)
+                }
+                syncSweepLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        sweepSpeedSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                sweepSpeedTenths = (5 + progress).coerceIn(5, 80)
+                syncSweepLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        syncSweepLabels()
+
         val focusSweepSwitch = android.widget.Switch(this).apply {
-            text = "Focus sweep (continuous depth scan)"
-            isChecked = processor.focusSweep.enabled
+            text = "Focus sweep (unlocked depth scan)"
+            isChecked = sweepEnabled
             setPadding(0, pad / 3, 0, 0)
             setOnCheckedChangeListener { _, checked ->
+                sweepEnabled = checked
                 setFocusSweepEnabled(checked)
             }
         }
         layout.addView(focusSweepSwitch)
+        layout.addView(sweepNearLabel)
+        layout.addView(sweepNearSeek)
+        layout.addView(sweepFarLabel)
+        layout.addView(sweepFarSeek)
+        layout.addView(sweepSpeedLabel)
+        layout.addView(sweepSpeedSeek)
 
         if (processor.targetTracker.isLocked) {
             val clearTargetBtn = Button(this).apply {
@@ -2059,6 +2138,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val sweepBtn = pillBtn("Sweep", android.graphics.Color.rgb(148, 163, 184)) {
             setFocusSweepEnabled(!processor.focusSweep.enabled)
+        }.apply {
+            setOnLongClickListener {
+                showRangeDialog()
+                true
+            }
         }
         val clearBtn = pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
             clearTrackedTarget()

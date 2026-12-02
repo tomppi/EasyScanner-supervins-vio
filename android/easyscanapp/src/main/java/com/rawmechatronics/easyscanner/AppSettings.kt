@@ -61,8 +61,11 @@ data class AppSettings(
     val stereoHybridMesh: Boolean = true,
     val stereoTurntableMask: Boolean = false,
     val stereoSuperVins: Boolean = true,
-    /** Multi-depth VCM focus sweep: oscillates lens focus across near..far depths when autofocus disagrees. */
+    /** Multi-depth VCM focus sweep: oscillates lens focus across near..far depths when enabled. */
     val focusSweepEnabled: Boolean = false,
+    val focusSweepNearCm: Int = DEFAULT_SWEEP_NEAR_CM,
+    val focusSweepFarCm: Int = DEFAULT_SWEEP_FAR_CM,
+    val focusSweepSpeedDps: Float = DEFAULT_SWEEP_SPEED_DPS,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -246,12 +249,19 @@ data class AppSettings(
                 stereoTurntableMask = false,
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
                 focusSweepEnabled = p.getBoolean("focus_sweep_enabled", false),
+                focusSweepNearCm = p.getInt("focus_sweep_near_cm", DEFAULT_SWEEP_NEAR_CM).coerceIn(10, 80),
+                focusSweepFarCm = p.getInt("focus_sweep_far_cm", DEFAULT_SWEEP_FAR_CM).coerceIn(15, 150),
+                focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
+                    .coerceIn(0.5f, 8.0f),
             )
         }
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
         const val DEFAULT_LASER_MAX_DEPTH_CM = 55
+        const val DEFAULT_SWEEP_NEAR_CM = 12
+        const val DEFAULT_SWEEP_FAR_CM = 60
+        const val DEFAULT_SWEEP_SPEED_DPS = 3.0f
 
         fun saveCaptureRange(
             ctx: Context,
@@ -274,10 +284,19 @@ data class AppSettings(
                 .apply()
         }
 
-        fun saveFocusSweep(ctx: Context, enabled: Boolean) {
-            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+        fun saveFocusSweep(
+            ctx: Context,
+            enabled: Boolean,
+            nearCm: Int? = null,
+            farCm: Int? = null,
+            speedDps: Float? = null,
+        ) {
+            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("focus_sweep_enabled", enabled)
-                .apply()
+            if (nearCm != null) ed.putInt("focus_sweep_near_cm", nearCm.coerceIn(10, 80))
+            if (farCm != null) ed.putInt("focus_sweep_far_cm", farCm.coerceIn(15, 150))
+            if (speedDps != null) ed.putInt("focus_sweep_speed_tenths", (speedDps.coerceIn(0.5f, 8.0f) * 10f).toInt())
+            ed.apply()
         }
 
         fun saveTagMode(ctx: Context, mode: TagTracker.Mode) {
