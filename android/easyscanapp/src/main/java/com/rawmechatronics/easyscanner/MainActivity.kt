@@ -2944,6 +2944,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         }
                     } else ""
                     val vioTag = when {
+                        vio?.stereoSuperVinsRig != null && vio?.stereoVioCamera != null && processor.wideVioPausedByBoxLaser ->
+                            "UW-VIO (in box)"
                         vio?.stereoSuperVinsRig != null && vio?.stereoVioCamera != null -> "Stereo-UW-VIO"
                         vio?.stereoSuperVinsRig != null -> "Stereo-VIO"
                         vio?.stereoVioCamera != null -> "UW-VIO"

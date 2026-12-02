@@ -129,6 +129,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastLaserFocusDiopters: Float = Float.NaN
     /** Latest stereo laser foreground/ghost filter counts for the HUD. */
     @Volatile var lastStereoMaskStats: StereoDepthEngine.FilterStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
+    /** True while a 3D Scan Box is active and the laser is hitting inside it (Wide VIO paused -> Mono UW VIO). */
+    @Volatile var wideVioPausedByBoxLaser: Boolean = false
+        private set
     @Volatile var uwDeliveredFrames: Long = 0L
     @Volatile private var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
     private val frameOmegaCam = DoubleArray(3)
@@ -198,26 +201,33 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val vr = vio
             if (vr != null && vr.tracking) {
                 if (vr.stereoSuperVinsRig != null) {
-                    // If Wide arrived slightly earlier for the same frame, pair and dispatch immediately
-                    // (16 ms window accommodates ~8.8 ms APPROXIMATE inter-camera offset + exposure jitter
-                    // without ever cross-pairing adjacent 33.3 ms frames).
-                    val wf = latestWideForStereo
-                    if (wf != null && kotlin.math.abs(wf.timestampNs - snap.timestampNs) <= STEREO_PAIR_MAX_GAP_NS &&
-                        snap.timestampNs != lastStereoPairTsNs
-                    ) {
-                        lastStereoPairTsNs = snap.timestampNs
-                        if (vr.stereoVioCamera != null) {
-                            vr.dispatchVisualFramePair(
-                                snap.y, snap.yStride, snap.width, snap.height,
-                                wf.y, wf.yStride, wf.width, wf.height,
-                                snap.timestampNs,
-                            )
-                        } else {
-                            vr.dispatchVisualFramePair(
-                                wf.y, wf.yStride, wf.width, wf.height,
-                                snap.y, snap.yStride, snap.width, snap.height,
-                                wf.timestampNs,
-                            )
+                    if (vr.stereoVioCamera != null && wideVioPausedByBoxLaser) {
+                        // Laser is inside the 3D Scan Box -> switch off Wide stereo VIO on the fly
+                        // and run pure fixed-focus Ultrawide + IMU with zero reset.
+                        if (snap.timestampNs != lastStereoPairTsNs) {
+                            lastStereoPairTsNs = snap.timestampNs
+                            vr.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+                        }
+                    } else {
+                        // Laser is outside the 3D Scan Box (or no box) -> full Stereo VIO (UW + Wide).
+                        val wf = latestWideForStereo
+                        if (wf != null && kotlin.math.abs(wf.timestampNs - snap.timestampNs) <= STEREO_PAIR_MAX_GAP_NS &&
+                            snap.timestampNs != lastStereoPairTsNs
+                        ) {
+                            lastStereoPairTsNs = snap.timestampNs
+                            if (vr.stereoVioCamera != null) {
+                                vr.dispatchVisualFramePair(
+                                    snap.y, snap.yStride, snap.width, snap.height,
+                                    wf.y, wf.yStride, wf.width, wf.height,
+                                    snap.timestampNs,
+                                )
+                            } else {
+                                vr.dispatchVisualFramePair(
+                                    wf.y, wf.yStride, wf.width, wf.height,
+                                    snap.y, snap.yStride, snap.width, snap.height,
+                                    wf.timestampNs,
+                                )
+                            }
                         }
                     }
                 } else if (stereoVioOnUltrawide && vr.stereoVioCamera != null) {
@@ -640,20 +650,29 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     } else FloatArray(0)
                     v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
                     if (v.stereoSuperVinsRig != null && v.tracking) {
-                        val wideBytes = copyWideYIntoPool(p[0].buffer)
-                        val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
-                        if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
-                            lastStereoPairTsNs = pairedUw.timestampNs
-                            v.dispatchVisualFramePair(
-                                pairedUw.y, pairedUw.yStride, pairedUw.width, pairedUw.height,
-                                wideBytes, p[0].rowStride, img.width, img.height,
-                                pairedUw.timestampNs,
-                            )
+                        if (wideVioPausedByBoxLaser) {
+                            // Laser inside 3D box: UW-only VIO dispatched on arrival (or here if pending).
+                            if (uwSnap != null && uwSnap.timestampNs != lastStereoPairTsNs) {
+                                lastStereoPairTsNs = uwSnap.timestampNs
+                                v.dispatchVisualFrameBytes(uwSnap.y, uwSnap.yStride, uwSnap.width, uwSnap.height, uwSnap.timestampNs)
+                            }
                             visualDispatched = true
                         } else {
-                            // UW for this frame hasn't arrived yet: cache Wide so uwImageListener pairs it 1–2 ms later.
-                            latestWideForStereo = WideYFrame(wideBytes, p[0].rowStride, img.width, img.height, img.timestamp)
-                            visualDispatched = true
+                            val wideBytes = copyWideYIntoPool(p[0].buffer)
+                            val pairedUw = uwSnap?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
+                            if (pairedUw != null && pairedUw.timestampNs != lastStereoPairTsNs) {
+                                lastStereoPairTsNs = pairedUw.timestampNs
+                                v.dispatchVisualFramePair(
+                                    pairedUw.y, pairedUw.yStride, pairedUw.width, pairedUw.height,
+                                    wideBytes, p[0].rowStride, img.width, img.height,
+                                    pairedUw.timestampNs,
+                                )
+                                visualDispatched = true
+                            } else {
+                                // UW for this frame hasn't arrived yet: cache Wide so uwImageListener pairs it 1–2 ms later.
+                                latestWideForStereo = WideYFrame(wideBytes, p[0].rowStride, img.width, img.height, img.timestamp)
+                                visualDispatched = true
+                            }
                         }
                     } else {
                         // Mono UW visual frames are dispatched directly from uwImageListener at UW's exact timestamp.
@@ -795,6 +814,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         camSlice, camCnt, rawSlice, rawCnt,
                     )
                 } else null
+                // Pause Wide stereo VIO while laser is inside the 3D Scan Box; resume stereo outside!
+                wideVioPausedByBoxLaser = targetTracker.anchor != null && upd?.laserInTarget == true
                 targetUpdateListener?.invoke(upd)
                 upd
             }
@@ -909,24 +930,31 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     val p0 = img.planes[0]
                     val uwFin = latestUwFrame?.takeIf { kotlin.math.abs(it.timestampNs - img.timestamp) <= STEREO_PAIR_MAX_GAP_NS }
                     if (vrFin.stereoSuperVinsRig != null) {
-                        val wideBytes = copyWideYIntoPool(p0.buffer)
-                        if (uwFin != null && uwFin.timestampNs != lastStereoPairTsNs) {
-                            lastStereoPairTsNs = uwFin.timestampNs
-                            if (vrFin.stereoVioCamera != null) {
-                                vrFin.dispatchVisualFramePair(
-                                    uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
-                                    wideBytes, p0.rowStride, img.width, img.height,
-                                    uwFin.timestampNs,
-                                )
-                            } else {
-                                vrFin.dispatchVisualFramePair(
-                                    wideBytes, p0.rowStride, img.width, img.height,
-                                    uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
-                                    img.timestamp,
-                                )
+                        if (vrFin.stereoVioCamera != null && wideVioPausedByBoxLaser) {
+                            if (uwFin != null && uwFin.timestampNs != lastStereoPairTsNs) {
+                                lastStereoPairTsNs = uwFin.timestampNs
+                                vrFin.dispatchVisualFrameBytes(uwFin.y, uwFin.yStride, uwFin.width, uwFin.height, uwFin.timestampNs)
                             }
                         } else {
-                            latestWideForStereo = WideYFrame(wideBytes, p0.rowStride, img.width, img.height, img.timestamp)
+                            val wideBytes = copyWideYIntoPool(p0.buffer)
+                            if (uwFin != null && uwFin.timestampNs != lastStereoPairTsNs) {
+                                lastStereoPairTsNs = uwFin.timestampNs
+                                if (vrFin.stereoVioCamera != null) {
+                                    vrFin.dispatchVisualFramePair(
+                                        uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
+                                        wideBytes, p0.rowStride, img.width, img.height,
+                                        uwFin.timestampNs,
+                                    )
+                                } else {
+                                    vrFin.dispatchVisualFramePair(
+                                        wideBytes, p0.rowStride, img.width, img.height,
+                                        uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
+                                        img.timestamp,
+                                    )
+                                }
+                            } else {
+                                latestWideForStereo = WideYFrame(wideBytes, p0.rowStride, img.width, img.height, img.timestamp)
+                            }
                         }
                     } else if (vrFin.stereoVioCamera == null) {
                         vrFin.dispatchVisualFrame(p0.buffer, p0.rowStride, img.width, img.height, img.timestamp)
