@@ -515,6 +515,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         uvPixelStride = p[1].pixelStride,
                     ),
                     laserColor,
+                    skipSpatialBand = targetTracker.anchor != null,
                 )
             }
             if (!tagUsedUw && tt != null && tt.enabled && tt.maskLaser && tagSnap != null && tagSnap.tags.isNotEmpty()) {

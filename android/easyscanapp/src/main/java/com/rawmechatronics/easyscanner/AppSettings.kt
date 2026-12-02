@@ -252,7 +252,7 @@ data class AppSettings(
                 focusSweepNearCm = p.getInt("focus_sweep_near_cm", DEFAULT_SWEEP_NEAR_CM).coerceIn(10, 80),
                 focusSweepFarCm = p.getInt("focus_sweep_far_cm", DEFAULT_SWEEP_FAR_CM).coerceIn(15, 150),
                 focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
-                    .coerceIn(0.5f, 8.0f),
+                    .coerceIn(0.5f, 12.0f),
             )
         }
 
@@ -295,7 +295,7 @@ data class AppSettings(
                 .putBoolean("focus_sweep_enabled", enabled)
             if (nearCm != null) ed.putInt("focus_sweep_near_cm", nearCm.coerceIn(10, 80))
             if (farCm != null) ed.putInt("focus_sweep_far_cm", farCm.coerceIn(15, 150))
-            if (speedDps != null) ed.putInt("focus_sweep_speed_tenths", (speedDps.coerceIn(0.5f, 8.0f) * 10f).toInt())
+            if (speedDps != null) ed.putInt("focus_sweep_speed_tenths", (speedDps.coerceIn(0.5f, 12.0f) * 10f).toInt())
             ed.apply()
         }
 

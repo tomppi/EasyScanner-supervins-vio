@@ -1889,7 +1889,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         var sweepEnabled = processor.focusSweep.enabled
         var sweepNearCm = processor.focusSweep.nearCm.coerceIn(10, 80)
         var sweepFarCm = processor.focusSweep.farCm.coerceIn(sweepNearCm + 4, 150)
-        var sweepSpeedTenths = (processor.focusSweep.sweepRateDps * 10.0).roundToInt().coerceIn(5, 80)
+        var sweepSpeedTenths = (processor.focusSweep.sweepRateDps * 10.0).roundToInt().coerceIn(5, 120)
 
         val scroll = android.widget.ScrollView(this).apply { addView(layout) }
         val dlg = AlertDialog.Builder(this)
@@ -1927,8 +1927,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val sweepSpeedLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
         val sweepSpeedSeek = android.widget.SeekBar(this).apply {
-            max = 75 // 0.5..8.0 D/s in 0.1 steps
-            progress = (sweepSpeedTenths - 5).coerceIn(0, 75)
+            max = 115 // 0.5..12.0 D/s in 0.1 steps
+            progress = (sweepSpeedTenths - 5).coerceIn(0, 115)
         }
         fun syncSweepLabels() {
             val speed = sweepSpeedTenths / 10f
@@ -1966,7 +1966,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         })
         sweepSpeedSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
-                sweepSpeedTenths = (5 + progress).coerceIn(5, 80)
+                sweepSpeedTenths = (5 + progress).coerceIn(5, 120)
                 syncSweepLabels()
             }
             override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}

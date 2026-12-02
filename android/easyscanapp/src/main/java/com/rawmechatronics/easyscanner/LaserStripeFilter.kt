@@ -42,7 +42,12 @@ object LaserStripeFilter {
      * `LASER_RAW`, `LASER_IN`, `LASER_OUT`, and `LASER_CAM`. If fewer than [MIN_PASS_POINTS]
      * survive overall, all laser layers are cleared.
      */
-    fun filterInPlace(result: FrameResult, planes: YuvPlanes, color: String): Verdict {
+    fun filterInPlace(
+        result: FrameResult,
+        planes: YuvPlanes,
+        color: String,
+        skipSpatialBand: Boolean = false,
+    ): Verdict {
         var rawOffset = -1
         var rawCount = 0
         var hasAnyLaser = false
@@ -63,7 +68,7 @@ object LaserStripeFilter {
             return Verdict(false, 0, rawCount)
         }
 
-        val keep = computeKeepMask(result.data, rawOffset, rawCount, planes, color)
+        val keep = computeKeepMask(result.data, rawOffset, rawCount, planes, color, skipSpatialBand)
         var keptCount = 0
         for (k in keep) if (k) keptCount++
         if (keptCount < MIN_PASS_POINTS) {
@@ -83,6 +88,7 @@ object LaserStripeFilter {
         count: Int,
         planes: YuvPlanes,
         color: String,
+        skipSpatialBand: Boolean = false,
     ): BooleanArray {
         val rawPass = BooleanArray(count)
         if (count < MIN_PASS_POINTS || planes.width < 16 || planes.height < 16) return rawPass
@@ -181,6 +187,9 @@ object LaserStripeFilter {
             keep.fill(false)
             return keep
         }
+        // When a 3D Scan Box is active, the 3D box itself strictly excludes the room — keep 100%
+        // of every verified laser ridge pixel across the entire frame with no spatial band cap!
+        if (skipSpatialBand) return keep
         // Find densest minor-axis band: ±220 px * scale preserves large multi-object 3D depth jumps
         // (e.g. 15 cm foreground + 40 cm background = ~160 px triangulation parallax shift) while
         // still rejecting distant unrelated red objects/LEDs on the opposite edge of the frame.

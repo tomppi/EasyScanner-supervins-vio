@@ -193,7 +193,7 @@ class FocusSweepController {
         val sweepFrac: Double
         val targetD: Double
         if (sweepingActive) {
-            val rate = sweepRateDps.coerceIn(0.5, 8.0)
+            val rate = sweepRateDps.coerceIn(0.5, 12.0)
             phase = (phase + (rate / effSpanD) * dtSec) % 2.0
             sweepFrac = if (phase <= 1.0) phase else 2.0 - phase
             targetD = (sweepLoD + sweepFrac * effSpanD).coerceIn(BIN_MIN_D, maxD)

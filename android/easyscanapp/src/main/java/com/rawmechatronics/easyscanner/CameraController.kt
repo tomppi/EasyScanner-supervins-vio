@@ -342,12 +342,12 @@ class CameraController(
     private var lastSweepPushMs: Long = 0L
     private var lastSweepPushedD: Float = Float.NaN
 
-    /** Drives `LENS_FOCUS_DISTANCE` smoothly during Focus Sweep (~18 Hz throttled, zero FPS drop). */
+    /** Drives `LENS_FOCUS_DISTANCE` at full 30 Hz camera frame rate during Focus Sweep. */
     fun updateSweepFocus(targetDiopters: Float) {
         if (!targetDiopters.isFinite()) return
         val now = android.os.SystemClock.elapsedRealtime()
         val delta = if (lastSweepPushedD.isFinite()) abs(targetDiopters - lastSweepPushedD) else 10f
-        if (sweepFocusActive && (now - lastSweepPushMs < 55L || delta < 0.06f)) return
+        if (sweepFocusActive && (now - lastSweepPushMs < 20L || delta < 0.02f)) return
         lastSweepPushMs = now
         lastSweepPushedD = targetDiopters
         sweepFocusActive = true
@@ -370,12 +370,12 @@ class CameraController(
     private var lastLaserAfPushMs: Long = 0L
     private var lastLaserAfPushedD: Float = Float.NaN
 
-    /** Smoothly drives Wide VCM focus directly to the live laser's measured metric depth (~10 Hz throttled). */
+    /** Smoothly drives Wide VCM focus directly to the live laser's measured metric depth at full 30 Hz. */
     fun updateLiveLaserFocus(targetDiopters: Float) {
         if (!targetDiopters.isFinite() || targetDiopters <= 0.15f) return
         val now = android.os.SystemClock.elapsedRealtime()
         val delta = if (lastLaserAfPushedD.isFinite()) abs(targetDiopters - lastLaserAfPushedD) else 10f
-        if (liveLaserAfActive && (now - lastLaserAfPushMs < 95L || delta < 0.08f)) return
+        if (liveLaserAfActive && (now - lastLaserAfPushMs < 30L || delta < 0.04f)) return
         lastLaserAfPushMs = now
         lastLaserAfPushedD = targetDiopters
         liveLaserAfActive = true
