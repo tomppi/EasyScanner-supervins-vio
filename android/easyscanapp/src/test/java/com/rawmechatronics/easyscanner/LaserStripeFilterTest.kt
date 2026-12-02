@@ -225,6 +225,40 @@ class LaserStripeFilterTest {
     }
 
     @Test
+    fun rejectsPrintedRedInkStripeOnWhitePaperAndCardboard() {
+        // Printed narrow red stripe (205, 35, 35) on white/beige paper (210, 200, 190):
+        // strong red chroma ridge, BUT NOT self-luminous (R is not brighter than surrounding paper!).
+        val planes = makeYuv(640, 480) { _, y ->
+            if (abs(y - 240) <= 2) intArrayOf(205, 35, 35) else intArrayOf(210, 200, 190)
+        }
+        val pts = (60 until 580 step 4).map { it.toFloat() to 240f }
+        val res = makeResult(pts)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertFalse("printed red ink on light paper must be rejected: $verdict", verdict.accepted)
+    }
+
+    @Test
+    fun stripsDetachedFalseRedBlobFarFromMainLaserStripe() {
+        // Real bright vertical red laser at x = 440 (y in 40..440), plus a small bright red LED/blob
+        // at x = 100 (y in 200..232) — only the dominant laser stripe at x = 440 should survive!
+        val planes = makeYuv(640, 480) { x, y ->
+            val dMain = abs(x - 440).toDouble()
+            val dBlob = if (y in 200..232) abs(x - 100).toDouble() else 99.0
+            val k = maxOf(exp(-dMain * dMain / 3.5), exp(-dBlob * dBlob / 3.5))
+            val bg = intArrayOf(50, 52, 50)
+            val laser = intArrayOf(255, 25, 35)
+            IntArray(3) { (bg[it] * (1.0 - k) + laser[it] * k).toInt() }
+        }
+        val pts = ArrayList<Pair<Float, Float>>()
+        for (y in 40 until 440 step 4) pts.add(440f to y.toFloat())
+        for (y in 200..232 step 4) pts.add(100f to y.toFloat())
+        val res = makeResult(pts, includePoseAndCam = false)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertTrue(verdict.accepted)
+        assertTrue("expected detached blob stripped (~90..102 pts), got ${verdict.passedPoints}", verdict.passedPoints in 85..102)
+    }
+
+    @Test
     fun rollingShutterUnskewRecoversExactMidpointPointUnderTranslationAndRotation() {
         // Stationary world point P = (0, 0, 500 mm) at midpoint t_mid (R=I, c=0).
         // Camera moves with velCam = (+0.20 m/s, 0, 0) and rotates yaw omegaCam = (0, +0.50 rad/s, 0).

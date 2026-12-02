@@ -158,6 +158,68 @@ object LaserStripeFilter {
                 }
             }
         }
+
+        // Spatial single-stripe coherence: reject detached red blobs/LEDs/logos far from the
+        // dominant laser line, and require minimum major-axis elongation so small red spots fail.
+        var keptN = 0
+        var kMinX = Float.POSITIVE_INFINITY; var kMaxX = Float.NEGATIVE_INFINITY
+        var kMinY = Float.POSITIVE_INFINITY; var kMaxY = Float.NEGATIVE_INFINITY
+        for (i in 0 until count) {
+            if (!keep[i]) continue
+            val px = coords[offset + i * 2]; val py = coords[offset + i * 2 + 1]
+            if (px < kMinX) kMinX = px; if (px > kMaxX) kMaxX = px
+            if (py < kMinY) kMinY = py; if (py > kMaxY) kMaxY = py
+            keptN++
+        }
+        if (keptN < MIN_PASS_POINTS) {
+            keep.fill(false)
+            return keep
+        }
+        val horizontal = (kMaxX - kMinX) >= (kMaxY - kMinY)
+        val majorSpan = if (horizontal) (kMaxX - kMinX) else (kMaxY - kMinY)
+        if (majorSpan < MIN_STRIPE_SPAN_PX * scale) {
+            keep.fill(false)
+            return keep
+        }
+        // Find densest minor-axis band (band width ±110 px * scale accommodates large 3D depth steps
+        // while still stripping detached red objects on the other side of the frame).
+        val minorVals = FloatArray(keptN)
+        var w = 0
+        for (i in 0 until count) {
+            if (keep[i]) minorVals[w++] = if (horizontal) coords[offset + i * 2 + 1] else coords[offset + i * 2]
+        }
+        minorVals.sort()
+        val bandHalf = 110f * scale
+        var bestCount = 0
+        var bestCenter = minorVals[keptN / 2]
+        var rIdx = 0
+        for (lIdx in 0 until keptN) {
+            val lo = minorVals[lIdx]
+            val hi = lo + bandHalf * 2f
+            while (rIdx < keptN && minorVals[rIdx] <= hi) rIdx++
+            if (rIdx - lIdx > bestCount) {
+                bestCount = rIdx - lIdx
+                bestCenter = minorVals[(lIdx + rIdx) / 2]
+            }
+        }
+        var postSpanMin = Float.POSITIVE_INFINITY
+        var postSpanMax = Float.NEGATIVE_INFINITY
+        var finalKept = 0
+        for (i in 0 until count) {
+            if (!keep[i]) continue
+            val minor = if (horizontal) coords[offset + i * 2 + 1] else coords[offset + i * 2]
+            if (abs(minor - bestCenter) > bandHalf) {
+                keep[i] = false
+            } else {
+                val major = if (horizontal) coords[offset + i * 2] else coords[offset + i * 2 + 1]
+                if (major < postSpanMin) postSpanMin = major
+                if (major > postSpanMax) postSpanMax = major
+                finalKept++
+            }
+        }
+        if (finalKept < MIN_PASS_POINTS || (postSpanMax - postSpanMin) < MIN_STRIPE_SPAN_PX * scale) {
+            keep.fill(false)
+        }
         return keep
     }
 
@@ -334,10 +396,19 @@ object LaserStripeFilter {
         val leftResp = ((l1 and 0xff) + (l2 and 0xff)) / 2
         val rightResp = ((r1 and 0xff) + (r2 and 0xff)) / 2
         val maxShoulderResp = max(leftResp, rightResp)
+        val leftDom = (((l1 ushr 8) and 0xff) + ((l2 ushr 8) and 0xff)) / 2
+        val rightDom = (((r1 ushr 8) and 0xff) + ((r2 ushr 8) and 0xff)) / 2
+        val maxShoulderDom = max(leftDom, rightDom)
 
-        // Strict narrow-ridge check: peak must stand clearly above BOTH shoulders.
-        // Rejects broad colored objects (both shoulders high) AND color step edges (one shoulder high).
-        if (peakResp - maxShoulderResp >= MIN_CHROMA_CONTRAST &&
+        // Self-luminous check: a real laser ADDS photons to the surface, so its dominant channel
+        // must be brighter than BOTH shoulders (rejects printed red ink, logos, and warm edges on
+        // light surfaces which absorb G/B without exceeding the surrounding surface's red level).
+        val domProminent = (peakDom - maxShoulderDom) >= MIN_DOM_CONTRAST ||
+            (peakDom >= 245 && maxShoulderDom <= 232)
+
+        // Strict narrow-ridge check: peak must stand clearly above BOTH shoulders in chroma & dominant channel.
+        if (domProminent &&
+            peakResp - maxShoulderResp >= MIN_CHROMA_CONTRAST &&
             maxShoulderResp <= (peakResp * MAX_SHOULDER_RATIO).toInt()
         ) {
             return true
@@ -418,10 +489,11 @@ object LaserStripeFilter {
     private const val MODE_AUTO = 2
 
     private const val MIN_PASS_POINTS = 10
-    private const val MIN_PASS_FRACTION = 0.25f
-    private const val MIN_CORE_SAT = 65
-    private const val MIN_CORE_RESPONSE = 32
-    private const val MIN_DOM_CHANNEL = 98
-    private const val MIN_CHROMA_CONTRAST = 22
-    private const val MAX_SHOULDER_RATIO = 0.75f
+    private const val MIN_STRIPE_SPAN_PX = 32f
+    private const val MIN_CORE_SAT = 72
+    private const val MIN_CORE_RESPONSE = 44
+    private const val MIN_DOM_CHANNEL = 118
+    private const val MIN_CHROMA_CONTRAST = 32
+    private const val MIN_DOM_CONTRAST = 24
+    private const val MAX_SHOULDER_RATIO = 0.65f
 }

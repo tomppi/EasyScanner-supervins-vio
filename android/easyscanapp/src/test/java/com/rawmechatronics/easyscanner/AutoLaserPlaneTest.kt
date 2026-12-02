@@ -174,4 +174,17 @@ class AutoLaserPlaneTest {
         assertEquals(AutoLaserPlane.SOURCE_VIO_ORBIT, after!!.source)
         assertEquals(75.0, after.baselineMm, 0.05)
     }
+
+    @Test
+    fun rejectsPhysicallyImpossibleTinyBaselineOrDiagonalPlane() {
+        val solver = AutoLaserPlane()
+        // Bogus 15.5 mm 37°-diagonal plane observed from false room hits must be rejected!
+        solver.seedPlane(
+            AutoLaserPlane.PlaneModel(
+                nx = -0.798, ny = 0.603, nz = 0.019, dMm = -15.5,
+                residualMadMm = 0.9, inlierCount = 142, zSpanMm = 186.0,
+            ),
+        )
+        assertNull("Diagonal 15.5 mm garbage plane must be rejected", solver.lockedPlane)
+    }
 }

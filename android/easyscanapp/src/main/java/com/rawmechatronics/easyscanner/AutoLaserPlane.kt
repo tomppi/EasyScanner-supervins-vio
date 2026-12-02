@@ -80,9 +80,16 @@ class AutoLaserPlane {
         if (d > 0.0) {
             nx = -nx; ny = -ny; nz = -nz; d = -d
         }
-        if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) return
+        if (!isPhysicallyPlausible(nx, ny, d)) return
         reset()
         lockedPlane = model.copy(nx = nx, ny = ny, nz = nz, dMm = d)
+    }
+
+    private fun isPhysicallyPlausible(nx: Double, ny: Double, dMm: Double): Boolean {
+        if (-dMm < MIN_BASELINE_MM || -dMm > MAX_BASELINE_MM) return false
+        // A physical line laser mounted vertically or horizontally beside the camera has
+        // |nx| >= 0.85 or |ny| >= 0.85; reject wild diagonal garbage fits from false room hits.
+        return max(abs(nx), abs(ny)) >= MIN_MAJOR_AXIS_NORMAL
     }
 
     fun loadFromFile(file: File): PlaneModel? {
@@ -316,7 +323,7 @@ class AutoLaserPlane {
             if (d > 0.0) {
                 nx = -nx; ny = -ny; nz = -nz; d = -d
             }
-            if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) continue
+            if (!isPhysicallyPlausible(nx, ny, d)) continue
             var cnt = 0
             for (k in 0 until total) {
                 if (abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d) <= RANSAC_INLIER_MM) cnt++
@@ -352,7 +359,7 @@ class AutoLaserPlane {
             }
         }
 
-        if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) return existing
+        if (!isPhysicallyPlausible(nx, ny, d)) return existing
 
         val errs = DoubleArray(total)
         var inlierCnt = 0
@@ -487,13 +494,14 @@ class AutoLaserPlane {
         private const val MIN_Z_BINS_TO_LOCK = 3
         private const val MIN_Z_SPAN_MM = 55.0
         private const val MIN_INLIERS = 80
-        private const val MIN_INLIER_FRACTION = 0.50
+        private const val MIN_INLIER_FRACTION = 0.56
         private const val RANSAC_ITERS = 150
         private const val RANSAC_INLIER_MM = 4.5
         private const val HUBER_MM = 1.2
-        private const val MAX_LOCK_MAD_MM = 2.8
-        private const val MIN_BASELINE_MM = 15.0
+        private const val MAX_LOCK_MAD_MM = 2.2
+        private const val MIN_BASELINE_MM = 38.0
         private const val MAX_BASELINE_MM = 450.0
+        private const val MIN_MAJOR_AXIS_NORMAL = 0.85
         private const val MIN_DRIFT_SAMPLES = 36
         private const val DRIFT_UNLOCK_MM = 18.0
         private const val DRIFT_STRIKES_TO_UNLOCK = 8
