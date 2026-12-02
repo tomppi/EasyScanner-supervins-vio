@@ -195,6 +195,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.targetTracker.scaleBox(ratio.toDouble())
             updateScanBoxBar()
         }
+        b.overlay.onGizmoAxisDrag = { axis, deltaM ->
+            processor.targetTracker.translateAlongLocalAxis(axis, deltaM)
+        }
         setupScanBoxFloatingBar()
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
@@ -395,6 +398,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.targetTracker = null
         b.overlay.onPreviewTap = null
         b.overlay.onPreviewDoubleTap = null
+        b.overlay.onPreviewPinchScale = null
+        b.overlay.onGizmoAxisDrag = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
         processor.pendingAutoBoxCapture = null
@@ -2022,6 +2027,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val locked = processor.targetTracker.isLocked
         val hasView1 = autoBoxView1 != null
         val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
+        b.overlay.gizmoEditable = !recordingOpen && !liveMeshActive
         val show = !liveMeshActive && inScanStep && !recordingOpen
         bar.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return

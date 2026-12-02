@@ -256,4 +256,31 @@ class TwoViewAutoBoxTest {
         assertEquals(0.10, a.halfZ, 1e-4)
         assertEquals(0.4, a.yawRad, 1e-6)
     }
+
+    @Test
+    fun xyzGizmoTranslatesAlongOrientedLocalAxesAndProjectsHandles() {
+        val tracker = TargetTracker3D()
+        val yaw = Math.toRadians(30.0)
+        tracker.setScanBox(
+            TargetTracker3D.Anchor(
+                wx = 0.0, wy = 0.0, wz = 0.10,
+                halfX = 0.10, halfY = 0.06, halfZ = 0.08,
+                isLaserTarget = true, yawRad = yaw,
+            ),
+        )
+        // Translate +5 cm along local X, -3 cm along local Y, +4 cm along world Z.
+        assertTrue(tracker.translateAlongLocalAxis(0, +0.05))
+        assertTrue(tracker.translateAlongLocalAxis(1, -0.03))
+        assertTrue(tracker.translateAlongLocalAxis(2, +0.04))
+        val a = tracker.anchor!!
+        assertEquals(cos(yaw) * 0.05 - sin(yaw) * (-0.03), a.wx, 1e-6)
+        assertEquals(sin(yaw) * 0.05 + cos(yaw) * (-0.03), a.wy, 1e-6)
+        assertEquals(0.14, a.wz, 1e-6)
+
+        // Verify projected gizmo handles are emitted in front of camera.
+        val pose = lookAt(doubleArrayOf(0.0, -0.50, 0.25), doubleArrayOf(a.wx, a.wy, a.wz))
+        val upd = tracker.update(640, 480, 520.0, 520.0, 320.0, 240.0, pose, null, 0)!!
+        assertTrue("Gizmo handles should be projected", upd.gizmoAxesPx != null && upd.gizmoAxesPx!!.size == 12)
+        assertTrue("Gizmo stem lengths should be positive", upd.gizmoStemLenM != null && upd.gizmoStemLenM!!.all { it > 0.04f })
+    }
 }

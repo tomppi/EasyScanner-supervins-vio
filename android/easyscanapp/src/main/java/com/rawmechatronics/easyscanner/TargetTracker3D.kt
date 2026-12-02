@@ -90,6 +90,14 @@ class TargetTracker3D {
          *        top face    (z + halfZ) `4:(-,-), 5:(+,-), 6:(+,+), 7:(-,+)`.
          */
         val cornersPx: FloatArray?,
+        /**
+         * Projected XYZ translation gizmo handles outside the 3D box in analysis pixels (12 floats):
+         * `[xRootU, xRootV, xDotU, xDotV, yRootU, yRootV, yDotU, yDotV, zRootU, zRootV, zDotU, zDotV]`,
+         * or `null` if pre-VIO or handles are behind the camera.
+         */
+        val gizmoAxesPx: FloatArray?,
+        /** Physical 3D stem length (metres) from each face root to its XYZ dot (`[lenX, lenY, lenZ]`). */
+        val gizmoStemLenM: FloatArray?,
         /** Target 2D bounding box in analysis-frame pixels `[left, top, right, bottom]` (sensor orientation). */
         val boxLeftPx: Float,
         val boxTopPx: Float,
@@ -205,6 +213,26 @@ class TargetTracker3D {
             return scaleBox(nextMax / curMax)
         }
         return setBoxSizeM(preferredBoxSizeM + deltaM)
+    }
+
+    /**
+     * Translates the locked 3D Scan Box along one of its local upright axes:
+     * `axis = 0` -> local `+X` (Long), `axis = 1` -> local `+Y` (Wide), `axis = 2` -> world `+Z` (Height).
+     */
+    fun translateAlongLocalAxis(axis: Int, deltaM: Double): Boolean {
+        if (!deltaM.isFinite() || deltaM == 0.0) return false
+        val a = anchor ?: return false
+        val step = deltaM.coerceIn(-0.40, 0.40)
+        val c = cos(a.yawRad)
+        val s = sin(a.yawRad)
+        val next = when (axis) {
+            0 -> a.copy(wx = a.wx + c * step, wy = a.wy + s * step)
+            1 -> a.copy(wx = a.wx - s * step, wy = a.wy + c * step)
+            2 -> a.copy(wz = a.wz + step)
+            else -> return false
+        }
+        anchor = next
+        return true
     }
 
     /**
@@ -474,6 +502,8 @@ class TargetTracker3D {
             boxSizeM = ct.halfExtentM * 2.0,
             boxDimsLabel = "${(ct.halfExtentM * 200.0).roundToInt()}cm",
             cornersPx = null,
+            gizmoAxesPx = null,
+            gizmoStemLenM = null,
             boxLeftPx = boxL,
             boxTopPx = boxT,
             boxRightPx = boxR,
@@ -536,6 +566,34 @@ class TargetTracker3D {
         val camCenter = pose.worldToCamera(a.wx, a.wy, a.wz)
         val cz = camCenter[2]
         val inFront = cz.isFinite() && cz > 0.05
+
+        // Project 3 external XYZ gizmo handle dots outside the +X, +Y, +Z faces of the box.
+        val stemM = (a.sizeM * 0.28).coerceIn(0.045, 0.11)
+        val gizmoPx = FloatArray(12)
+        val gizmoLens = floatArrayOf(stemM.toFloat(), stemM.toFloat(), stemM.toFloat())
+        var allGizmoInFront = true
+        val roots = arrayOf(
+            doubleArrayOf(a.wx + cosY * a.halfX, a.wy + sinY * a.halfX, a.wz),
+            doubleArrayOf(a.wx - sinY * a.halfY, a.wy + cosY * a.halfY, a.wz),
+            doubleArrayOf(a.wx, a.wy, a.wz + a.halfZ),
+        )
+        val tips = arrayOf(
+            doubleArrayOf(a.wx + cosY * (a.halfX + stemM), a.wy + sinY * (a.halfX + stemM), a.wz),
+            doubleArrayOf(a.wx - sinY * (a.halfY + stemM), a.wy + cosY * (a.halfY + stemM), a.wz),
+            doubleArrayOf(a.wx, a.wy, a.wz + a.halfZ + stemM),
+        )
+        for (ax in 0 until 3) {
+            val cr = pose.worldToCamera(roots[ax][0], roots[ax][1], roots[ax][2])
+            val ct = pose.worldToCamera(tips[ax][0], tips[ax][1], tips[ax][2])
+            if (!cr[2].isFinite() || cr[2] <= 0.04 || !ct[2].isFinite() || ct[2] <= 0.04) {
+                allGizmoInFront = false
+                break
+            }
+            gizmoPx[ax * 4] = (fx * (cr[0] / cr[2]) + cx).toFloat()
+            gizmoPx[ax * 4 + 1] = (fy * (cr[1] / cr[2]) + cy).toFloat()
+            gizmoPx[ax * 4 + 2] = (fx * (ct[0] / ct[2]) + cx).toFloat()
+            gizmoPx[ax * 4 + 3] = (fy * (ct[1] / ct[2]) + cy).toFloat()
+        }
         val projU = if (inFront) (fx * (camCenter[0] / cz) + cx).toFloat() else frameW * 0.5f
         val projV = if (inFront) (fy * (camCenter[1] / cz) + cy).toFloat() else frameH * 0.5f
 
@@ -627,6 +685,8 @@ class TargetTracker3D {
             boxSizeM = a.sizeM,
             boxDimsLabel = a.dimsLabelCm(),
             cornersPx = if (allCornersInFront) corners else null,
+            gizmoAxesPx = if (allGizmoInFront) gizmoPx else null,
+            gizmoStemLenM = if (allGizmoInFront) gizmoLens else null,
             boxLeftPx = cubeL,
             boxTopPx = cubeT,
             boxRightPx = cubeR,

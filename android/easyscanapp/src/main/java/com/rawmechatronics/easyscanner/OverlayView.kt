@@ -37,6 +37,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var onPreviewDoubleTap: (() -> Unit)? = null
     /** Two-finger pinch on the open camera preview: multiplicative scale factor for the 3D Scan Box. */
     var onPreviewPinchScale: ((Float) -> Unit)? = null
+    /** Dragging one of the external 3D XYZ handle dots: `(axis 0=X/1=Y/2=Z, deltaMetres)`. */
+    var onGizmoAxisDrag: ((Int, Double) -> Unit)? = null
+    /** When true, the external X/Y/Z handle dots are shown and draggable around the 3D Scan Box. */
+    @Volatile var gizmoEditable: Boolean = true
 
     private val m = Matrix()
     private val invM = Matrix()
@@ -121,6 +125,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val tu = tt?.latest
         if (tt != null && tu != null && tu.locked && tu.visible) {
             drawTrackedTarget(canvas, tu, tt.followFocusEnabled)
+        } else {
+            gizmoScreenValid = false
+            activeGizmoAxis = -1
         }
 
         val vs = vio
@@ -331,11 +338,64 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private var lastPreviewTapTime = 0L
     private var lastPreviewTapX = 0f
     private var lastPreviewTapY = 0f
+    private var activeGizmoAxis = -1
+    private var gizmoDragUx = 1f
+    private var gizmoDragUy = 0f
+    private var gizmoDragMetersPerPx = 0.0008f
+    private val gizmoScreenPts = FloatArray(12)
+    private val gizmoStemLens = FloatArray(3)
+    private var gizmoScreenValid = false
+
+    private fun hitGizmoAxis(x: Float, y: Float): Int {
+        if (!gizmoEditable || !gizmoScreenValid || onGizmoAxisDrag == null) return -1
+        val hitR = 32f * dp
+        var bestAxis = -1
+        var bestDist = hitR
+        for (ax in 0 until 3) {
+            val dx = gizmoScreenPts[ax * 4 + 2]
+            val dy = gizmoScreenPts[ax * 4 + 3]
+            val dist = hypot(x - dx, y - dy)
+            if (dist <= bestDist) {
+                bestDist = dist
+                bestAxis = ax
+            }
+        }
+        return bestAxis
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val inMini = !hideMinimap && minimapRect().contains(e.x, e.y)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Offer touch to the 3D XYZ handle dots FIRST so dragging an axis dot never gets
+            // stolen by tap-to-place or pinch!
+            val hitAxis = hitGizmoAxis(e.x, e.y)
+            if (hitAxis >= 0) {
+                activeGizmoAxis = hitAxis
+                val rx = gizmoScreenPts[hitAxis * 4]
+                val ry = gizmoScreenPts[hitAxis * 4 + 1]
+                val dx = gizmoScreenPts[hitAxis * 4 + 2]
+                val dy = gizmoScreenPts[hitAxis * 4 + 3]
+                val lenPx = hypot(dx - rx, dy - ry)
+                if (lenPx >= 8f * dp) {
+                    gizmoDragUx = (dx - rx) / lenPx
+                    gizmoDragUy = (dy - ry) / lenPx
+                    gizmoDragMetersPerPx = (gizmoStemLens[hitAxis] / lenPx).coerceIn(0.00015f, 0.0035f)
+                } else {
+                    // Fallback screen axis if handle points nearly straight at/away from camera.
+                    gizmoDragUx = if (hitAxis == 0) 1f else 0f
+                    gizmoDragUy = if (hitAxis == 2) -1f else if (hitAxis == 1) 1f else 0f
+                    gizmoDragMetersPerPx = 0.0008f
+                }
+                lastX = e.x
+                lastY = e.y
+                previewTapPending = false
+                previewPinchActive = false
+                dragging = false
+                pinch = false
+                postInvalidateOnAnimation()
+                return true
+            }
             if (inMini) {
                 dragging = true
                 pinch = false
@@ -359,6 +419,27 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 return true
             }
             return false
+        }
+        if (activeGizmoAxis >= 0) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val mx = e.x - lastX
+                    val my = e.y - lastY
+                    lastX = e.x
+                    lastY = e.y
+                    val projPx = mx * gizmoDragUx + my * gizmoDragUy
+                    val deltaM = (projPx * gizmoDragMetersPerPx).toDouble()
+                    if (kotlin.math.abs(deltaM) > 1e-5) {
+                        onGizmoAxisDrag?.invoke(activeGizmoAxis, deltaM)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    activeGizmoAxis = -1
+                    postInvalidateOnAnimation()
+                }
+            }
+            return true
         }
         if (previewTapPending || previewPinchActive) {
             when (e.actionMasked) {
@@ -536,6 +617,35 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private val targetPtsBuf = FloatArray(8)
     private val cubeScreenPts = FloatArray(16)
     private val cubeFootprintPath = Path()
+    private val gizmoColors = intArrayOf(
+        Color.rgb(255, 77, 94),   // X (Red)
+        Color.rgb(34, 229, 139),  // Y (Green)
+        Color.rgb(56, 189, 248),  // Z (Blue)
+    )
+    private val gizmoLetters = arrayOf("X", "Y", "Z")
+    private val gizmoStemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val gizmoDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val gizmoDotHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(235, 10, 14, 22)
+        strokeWidth = 2.2f * dp
+    }
+    private val gizmoDotActiveRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.WHITE
+        strokeWidth = 2.4f * dp
+    }
+    private val gizmoTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(10, 14, 22)
+        textSize = 11.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
 
     private fun drawTrackedTarget(canvas: Canvas, u: TargetTracker3D.FrameUpdate, followAf: Boolean) {
         val activePaint = if (u.laserInTarget) targetCornerLaser else targetCornerVio
@@ -574,6 +684,39 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 edge(i + 4, j + 4, activePaint)
             }
 
+            // Draw draggable external X / Y / Z handle dots outside the +X, +Y, +Z faces.
+            val gPx = u.gizmoAxesPx
+            val gLen = u.gizmoStemLenM
+            if (gizmoEditable && gPx != null && gPx.size == 12 && gLen != null && gLen.size == 3) {
+                System.arraycopy(gPx, 0, gizmoScreenPts, 0, 12)
+                m.mapPoints(gizmoScreenPts)
+                System.arraycopy(gLen, 0, gizmoStemLens, 0, 3)
+                gizmoScreenValid = true
+
+                val fm = gizmoTextPaint.fontMetrics
+                val textDy = -(fm.ascent + fm.descent) * 0.5f
+                for (ax in 0 until 3) {
+                    val rx = gizmoScreenPts[ax * 4]
+                    val ry = gizmoScreenPts[ax * 4 + 1]
+                    val dx = gizmoScreenPts[ax * 4 + 2]
+                    val dy = gizmoScreenPts[ax * 4 + 3]
+                    val active = ax == activeGizmoAxis
+                    val col = gizmoColors[ax]
+
+                    gizmoStemPaint.color = col
+                    gizmoStemPaint.strokeWidth = (if (active) 3.6f else 2.2f) * dp
+                    canvas.drawLine(rx, ry, dx, dy, gizmoStemPaint)
+
+                    val dotR = (if (active) 15f else 12f) * dp
+                    gizmoDotFill.color = col
+                    canvas.drawCircle(dx, dy, dotR, gizmoDotFill)
+                    canvas.drawCircle(dx, dy, dotR, if (active) gizmoDotActiveRing else gizmoDotHalo)
+                    canvas.drawText(gizmoLetters[ax], dx, dy + textDy, gizmoTextPaint)
+                }
+            } else {
+                gizmoScreenValid = false
+            }
+
             var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
             var minY = Float.POSITIVE_INFINITY
             for (i in 0 until 8) {
@@ -584,6 +727,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             badgeAnchorCx = (minX + maxX) * 0.5f
             badgeAnchorTop = minY
         } else {
+            gizmoScreenValid = false
             // Pre-VIO fallback: crisp 2D corner brackets until VIO promotes it to 3D wireframe
             targetPtsBuf[0] = u.boxLeftPx; targetPtsBuf[1] = u.boxTopPx
             targetPtsBuf[2] = u.boxRightPx; targetPtsBuf[3] = u.boxTopPx
