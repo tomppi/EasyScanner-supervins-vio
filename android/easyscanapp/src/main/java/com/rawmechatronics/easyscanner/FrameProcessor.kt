@@ -89,6 +89,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var stereoLaserDirect: Boolean = false
     /** Latest epipolar stereo laser result (point count + plane delta cross-check) for the HUD. */
     @Volatile var lastStereoLaser: StereoLaserTriangulator.Result? = null
+    /** Calibration-free online rigid laser plane auto-fitted from live Wide+UW stereo points. */
+    val autoLaserPlane = AutoLaserPlane()
+    private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
     @Volatile var stereoDepthEngine: StereoDepthEngine? = null
     @Volatile var stereoDepthEnabled: Boolean = false
@@ -817,9 +820,37 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             planeLaserCount = planeCount,
         )
         lastStereoLaser = res
-        val shouldInject = res.pointCount >= 4 && (stereoLaserDirect || !out.flag(FrameResult.H.PLANE_OK) || planeCount == 0)
+        val prevPlane = autoLaserPlane.lockedPlane
+        val activePlane = if (res.pointCount >= 16) {
+            autoLaserPlane.feedStereoPoints(res.pointsWideMm, res.pointCount)
+        } else {
+            prevPlane
+        }
+        if (activePlane != null &&
+            (!lastLoggedAutoPlaneBaselineMm.isFinite() ||
+                kotlin.math.abs(activePlane.baselineMm - lastLoggedAutoPlaneBaselineMm) > 2.0)
+        ) {
+            lastLoggedAutoPlaneBaselineMm = activePlane.baselineMm
+            Log.i(
+                TAG,
+                "AutoLaserPlane locked: baseline=%.1fmm mad=%.2fmm inliers=%d zSpan=%.0fmm n=(%.3f,%.3f,%.3f)".format(
+                    java.util.Locale.US,
+                    activePlane.baselineMm, activePlane.residualMadMm,
+                    activePlane.inlierCount, activePlane.zSpanMm,
+                    activePlane.nx, activePlane.ny, activePlane.nz,
+                ),
+            )
+        }
+        val shouldInject = stereoLaserDirect || !out.flag(FrameResult.H.PLANE_OK) || planeCount == 0
         if (shouldInject) {
-            StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
+            val planeTri = if (activePlane != null) {
+                autoLaserPlane.triangulateWidePixels(out.data, rawOffset, rawCount, wideCam)
+            } else null
+            if (planeTri != null && planeTri.size >= 12) {
+                StereoLaserTriangulator.injectLaserCamIntoResult(out, planeTri, planeTri.size / 3)
+            } else if (res.pointCount >= 4) {
+                StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
+            }
         }
     }
 

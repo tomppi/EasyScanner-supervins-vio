@@ -342,8 +342,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
   };
 
   std::vector<float> outPts((size_t)wideCount * 3);
-  std::vector<jint> outIdx;
-  if (wantIdx) outIdx.resize((size_t)wideCount);
+  std::vector<jint> outIdx((size_t)wideCount);
 
   const double cUwX = tWU[3];
   const double cUwY = tWU[7];
@@ -440,7 +439,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
     const double leftY = sampleLumaBilinear(uw, peakFx - ux * shOff, peakFy - uy * shOff);
     const double rightY = sampleLumaBilinear(uw, peakFx + ux * shOff, peakFy + uy * shOff);
     const double shoulderY = std::max(leftY, rightY);
-    const bool useFullResLuma = (peakY - shoulderY) >= 24.0;
+    // Keep real laser cores consistently on full-res luma Y (12+ luma rise) so pixels do not
+    // toggle between 1x1 Y and 2x2 subsampled chroma across the stripe (+14 mm phase jumps).
+    const bool useFullResLuma = (peakY - shoulderY) >= 12.0;
 
     const double floorVal = useFullResLuma
         ? (shoulderY + (peakY - shoulderY) * 0.25)
@@ -481,8 +482,47 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
     outPts[outN * 3] = (float)(tx * 1000.0);
     outPts[outN * 3 + 1] = (float)(ty * 1000.0);
     outPts[outN * 3 + 2] = (float)(tz * 1000.0);
-    if (wantIdx) outIdx[outN] = i;
+    outIdx[outN] = i;
     outN++;
+  }
+
+  // 5-point ray-preserving 1D depth median filter along contiguous Wide stripe pixels:
+  // kills isolated 1-2 px Ultrawide disparity spikes (+-14 mm) while preserving sharp step edges.
+  if (outN >= 5) {
+    std::vector<float> medZ((size_t)outN);
+    for (int k = 0; k < outN; ++k) {
+      const int ik = outIdx[k];
+      const float uk = widePx[ik * 2];
+      const float vk = widePx[ik * 2 + 1];
+      float win[5];
+      int wn = 0;
+      for (int d = -2; d <= 2; ++d) {
+        const int j = k + d;
+        if (j < 0 || j >= outN) continue;
+        const int ij = outIdx[j];
+        const float du = widePx[ij * 2] - uk;
+        const float dv = widePx[ij * 2 + 1] - vk;
+        if (du * du + dv * dv <= 100.0f) {  // within 10 px along contiguous stripe
+          win[wn++] = outPts[j * 3 + 2];
+        }
+      }
+      if (wn >= 3) {
+        std::sort(win, win + wn);
+        medZ[k] = win[wn / 2];
+      } else {
+        medZ[k] = outPts[k * 3 + 2];
+      }
+    }
+    for (int k = 0; k < outN; ++k) {
+      const float oldZ = outPts[k * 3 + 2];
+      const float newZ = medZ[k];
+      if (oldZ > 1.0f && std::fabs(newZ - oldZ) > 0.1f) {
+        const float scale = newZ / oldZ;
+        outPts[k * 3] *= scale;
+        outPts[k * 3 + 1] *= scale;
+        outPts[k * 3 + 2] = newZ;
+      }
+    }
   }
 
   if (outN > 0) {

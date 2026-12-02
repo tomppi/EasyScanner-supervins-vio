@@ -1,0 +1,412 @@
+package com.rawmechatronics.easyscanner
+
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Calibration-free online rigid laser-plane solver bootstrapped directly from
+ * Wide + Ultrawide stereo laser triangulation.
+ *
+ * A line laser mounted rigidly on the phone emits one fixed 3D plane `n·X + d = 0`
+ * in the Wide camera frame, typically at ~80–150 mm baseline from the Wide lens
+ * (6–10× wider than the 15 mm Wide↔Ultrawide stereo baseline). Raw per-pixel
+ * 15 mm stereo triangulation has ~10–20 mm/px depth sensitivity, whereas intersecting
+ * sub-pixel Wide laser rays against the auto-fitted rigid plane yields <0.2 mm noise
+ * with zero ChArUco board calibration.
+ *
+ * Safety invariants:
+ * - Depth-bins incoming stereo samples (20 mm Z buckets) and refuses to lock until
+ *   the laser has spanned >= 55 mm in depth across >= 3 buckets (preventing plane tilt
+ *   ambiguity from a single flat wall).
+ * - Continuously cross-checks locked plane against live stereo points and automatically
+ *   unlocks & refits if the laser physically shifts (> 12 mm median drift for 5 checks).
+ */
+class AutoLaserPlane {
+
+    data class PlaneModel(
+        /** Unit normal of the laser sheet in Wide camera frame (sign chosen so `dMm < 0`). */
+        val nx: Double,
+        val ny: Double,
+        val nz: Double,
+        /** Signed plane offset in mm (`n·X + dMm = 0`); `|dMm|` is camera-to-laser baseline. */
+        val dMm: Double,
+        /** Median absolute point-to-plane residual of stereo inliers (mm). */
+        val residualMadMm: Double,
+        /** Number of depth-balanced stereo inliers supporting this fit. */
+        val inlierCount: Int,
+        /** Robust depth span `z90 - z10` (mm) of the observations used to lock the plane. */
+        val zSpanMm: Double,
+    ) {
+        val baselineMm: Double get() = abs(dMm)
+    }
+
+    @Volatile
+    var lockedPlane: PlaneModel? = null
+        private set
+
+    private val numBins = ((MAX_Z_MM - MIN_Z_MM) / BIN_WIDTH_MM).toInt()
+    private val binPts = Array(numBins) { FloatArray(MAX_PER_BIN * 3) }
+    private val binCount = IntArray(numBins)
+    private val binCursor = IntArray(numBins)
+
+    private var framesSeen = 0
+    private var framesSinceRefine = 0
+    private var driftStrikeCount = 0
+
+    fun reset() {
+        lockedPlane = null
+        binCount.fill(0)
+        binCursor.fill(0)
+        framesSeen = 0
+        framesSinceRefine = 0
+        driftStrikeCount = 0
+    }
+
+    /**
+     * Feeds newly triangulated Wide-frame stereo laser points (`[x0, y0, z0, ...]`, mm)
+     * into the depth-binned reservoir, attempts RANSAC lock when depth span is sufficient,
+     * and monitors an already-locked plane for physical bumps or refines it smoothly.
+     */
+    fun feedStereoPoints(pointsWideMm: FloatArray, count: Int): PlaneModel? {
+        if (count < 16 || pointsWideMm.size < count * 3) return lockedPlane
+        framesSeen++
+
+        val cur = lockedPlane
+        if (cur != null) {
+            // Check live stereo points against the locked plane every frame to detect laser bumps.
+            val medErr = medianAbsPlaneError(cur, pointsWideMm, count)
+            if (medErr.isFinite() && medErr > DRIFT_UNLOCK_MM) {
+                driftStrikeCount++
+                if (driftStrikeCount >= DRIFT_STRIKES_TO_UNLOCK) {
+                    reset()
+                    ingestPoints(pointsWideMm, count, maxTake = 80)
+                    return trySolveAndUpdate()
+                }
+                return cur
+            } else {
+                driftStrikeCount = 0
+            }
+            // Gently enrich depth bins and refine periodically to tighten accuracy as more depths appear.
+            if (framesSeen % 4 == 0) {
+                ingestPoints(pointsWideMm, count, maxTake = 48)
+            }
+            framesSinceRefine++
+            if (framesSinceRefine >= 24) {
+                framesSinceRefine = 0
+                trySolveAndUpdate(existing = cur)
+            }
+            return lockedPlane
+        }
+
+        // Not yet locked: accumulate depth-balanced points and attempt RANSAC lock.
+        ingestPoints(pointsWideMm, count, maxTake = 80)
+        if (framesSeen >= MIN_FRAMES_TO_LOCK) {
+            return trySolveAndUpdate()
+        }
+        return null
+    }
+
+    /**
+     * Intersects undistorted Wide laser stripe pixels `[u0, v0, ...]` with the locked rigid
+     * laser plane, returning packed Wide camera-frame 3D points `[x0, y0, z0, ...]` in mm.
+     */
+    fun triangulateWidePixels(
+        widePx: FloatArray,
+        wideOffset: Int,
+        wideCount: Int,
+        wideCam: StereoLaserTriangulator.CameraModel,
+        zMinMm: Double = 80.0,
+        zMaxMm: Double = 1100.0,
+    ): FloatArray? {
+        val plane = lockedPlane ?: return null
+        if (wideCount <= 0 || wideOffset < 0 || wideOffset + wideCount * 2 > widePx.size) return null
+        val out = FloatArray(wideCount * 3)
+        val norm = DoubleArray(2)
+        var outN = 0
+        val nx = plane.nx
+        val ny = plane.ny
+        val nz = plane.nz
+        val negD = -plane.dMm // positive since dMm < 0
+
+        for (i in 0 until wideCount) {
+            val u = widePx[wideOffset + i * 2].toDouble()
+            val v = widePx[wideOffset + i * 2 + 1].toDouble()
+            if (!u.isFinite() || !v.isFinite()) continue
+            StereoLaserTriangulator.undistortPixel(u, v, wideCam, norm)
+            val xn = norm[0]
+            val yn = norm[1]
+            val denom = nx * xn + ny * yn + nz
+            if (!denom.isFinite() || denom <= 0.08) continue
+            val z = negD / denom
+            if (!z.isFinite() || z < zMinMm || z > zMaxMm) continue
+            out[outN * 3] = (xn * z).toFloat()
+            out[outN * 3 + 1] = (yn * z).toFloat()
+            out[outN * 3 + 2] = z.toFloat()
+            outN++
+        }
+        if (outN < 4) return null
+        return if (outN * 3 == out.size) out else out.copyOf(outN * 3)
+    }
+
+    private fun ingestPoints(pts: FloatArray, count: Int, maxTake: Int) {
+        val step = max(1, count / maxTake)
+        var i = 0
+        while (i < count) {
+            val x = pts[i * 3]
+            val y = pts[i * 3 + 1]
+            val z = pts[i * 3 + 2]
+            if (x.isFinite() && y.isFinite() && z.isFinite() && z >= MIN_Z_MM && z < MAX_Z_MM) {
+                val b = ((z - MIN_Z_MM) / BIN_WIDTH_MM).toInt()
+                if (b in 0 until numBins) {
+                    val slot = binCursor[b]
+                    val arr = binPts[b]
+                    arr[slot * 3] = x
+                    arr[slot * 3 + 1] = y
+                    arr[slot * 3 + 2] = z
+                    binCursor[b] = (slot + 1) % MAX_PER_BIN
+                    if (binCount[b] < MAX_PER_BIN) binCount[b]++
+                }
+            }
+            i += step
+        }
+    }
+
+    private fun trySolveAndUpdate(existing: PlaneModel? = null): PlaneModel? {
+        var total = 0
+        var activeBins = 0
+        for (b in 0 until numBins) {
+            val c = binCount[b]
+            if (c > 0) {
+                total += c
+                if (c >= 4) activeBins++
+            }
+        }
+        if (total < MIN_POINTS_TO_LOCK || activeBins < MIN_Z_BINS_TO_LOCK) return existing
+
+        val xs = DoubleArray(total)
+        val ys = DoubleArray(total)
+        val zs = DoubleArray(total)
+        var w = 0
+        for (b in 0 until numBins) {
+            val c = binCount[b]
+            val arr = binPts[b]
+            for (k in 0 until c) {
+                xs[w] = arr[k * 3].toDouble()
+                ys[w] = arr[k * 3 + 1].toDouble()
+                zs[w] = arr[k * 3 + 2].toDouble()
+                w++
+            }
+        }
+
+        val zSorted = zs.copyOf().also { it.sort() }
+        val zSpan = zSorted[(total * 9) / 10] - zSorted[total / 10]
+        if (zSpan < MIN_Z_SPAN_MM) return existing
+
+        // Deterministic RANSAC over 3-point hypotheses with large non-collinear triangle area.
+        var bestInliers = 0
+        var bestNx = 0.0
+        var bestNy = 0.0
+        var bestNz = 0.0
+        var bestD = 0.0
+        var rng = 0x5DEECE66DL xor total.toLong()
+        fun nextInt(bound: Int): Int {
+            rng = (rng * 6364136223846793005L + 1442695040888963407L)
+            return ((rng ushr 17) % bound).toInt()
+        }
+
+        for (iter in 0 until RANSAC_ITERS) {
+            val i0 = nextInt(total)
+            val i1 = nextInt(total)
+            val i2 = nextInt(total)
+            if (i0 == i1 || i1 == i2 || i0 == i2) continue
+            val ax = xs[i1] - xs[i0]; val ay = ys[i1] - ys[i0]; val az = zs[i1] - zs[i0]
+            val bx = xs[i2] - xs[i0]; val by = ys[i2] - ys[i0]; val bz = zs[i2] - zs[i0]
+            val cx = ay * bz - az * by
+            val cy = az * bx - ax * bz
+            val cz = ax * by - ay * bx
+            val area2 = sqrt(cx * cx + cy * cy + cz * cz)
+            // Require wide non-degenerate triangle (>= 1500 mm² ≈ 50 mm × 30 mm).
+            if (area2 < 1500.0) continue
+            var nx = cx / area2
+            var ny = cy / area2
+            var nz = cz / area2
+            var d = -(nx * xs[i0] + ny * ys[i0] + nz * zs[i0])
+            if (d > 0.0) {
+                nx = -nx; ny = -ny; nz = -nz; d = -d
+            }
+            if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) continue
+            var cnt = 0
+            for (k in 0 until total) {
+                if (abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d) <= RANSAC_INLIER_MM) cnt++
+            }
+            if (cnt > bestInliers) {
+                bestInliers = cnt
+                bestNx = nx; bestNy = ny; bestNz = nz; bestD = d
+            }
+        }
+        if (bestInliers < max(MIN_INLIERS, (total * MIN_INLIER_FRACTION).toInt())) return existing
+
+        // Refine on RANSAC inliers with 2 Huber-weighted SVD passes.
+        var nx = bestNx; var ny = bestNy; var nz = bestNz; var d = bestD
+        val weights = DoubleArray(total)
+        for (pass in 0 until 2) {
+            val thresh = if (pass == 0) RANSAC_INLIER_MM * 1.4 else RANSAC_INLIER_MM * 1.1
+            var wSum = 0.0
+            for (k in 0 until total) {
+                val e = abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d)
+                if (e <= thresh) {
+                    val wk = if (e <= HUBER_MM) 1.0 else (HUBER_MM / e)
+                    weights[k] = wk
+                    wSum += wk
+                } else {
+                    weights[k] = 0.0
+                }
+            }
+            if (wSum < MIN_INLIERS) return existing
+            val fit = fitWeightedPlane(xs, ys, zs, weights, total) ?: return existing
+            nx = fit[0]; ny = fit[1]; nz = fit[2]; d = fit[3]
+            if (d > 0.0) {
+                nx = -nx; ny = -ny; nz = -nz; d = -d
+            }
+        }
+
+        if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) return existing
+
+        val errs = DoubleArray(total)
+        var inlierCnt = 0
+        for (k in 0 until total) {
+            val e = abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d)
+            if (e <= RANSAC_INLIER_MM * 1.2) {
+                errs[inlierCnt++] = e
+            }
+        }
+        if (inlierCnt < max(MIN_INLIERS, (total * MIN_INLIER_FRACTION).toInt())) return existing
+        errs.sort(0, inlierCnt)
+        val madMm = errs[inlierCnt / 2]
+        if (!madMm.isFinite() || madMm > MAX_LOCK_MAD_MM) return existing
+
+        // When refining an already-locked plane, only accept if it doesn't worsen residual significantly.
+        if (existing != null && madMm > existing.residualMadMm + 0.8 && zSpan <= existing.zSpanMm + 15.0) {
+            return existing
+        }
+
+        val model = PlaneModel(
+            nx = nx, ny = ny, nz = nz, dMm = d,
+            residualMadMm = madMm,
+            inlierCount = inlierCnt,
+            zSpanMm = zSpan,
+        )
+        lockedPlane = model
+        return model
+    }
+
+    private fun medianAbsPlaneError(p: PlaneModel, pts: FloatArray, count: Int): Double {
+        val sampleN = min(count, 160)
+        val step = max(1, count / sampleN)
+        val errs = DoubleArray(sampleN)
+        var n = 0
+        var i = 0
+        while (i < count && n < sampleN) {
+            val x = pts[i * 3].toDouble()
+            val y = pts[i * 3 + 1].toDouble()
+            val z = pts[i * 3 + 2].toDouble()
+            if (x.isFinite() && y.isFinite() && z.isFinite() && z in MIN_Z_MM..MAX_Z_MM) {
+                errs[n++] = abs(p.nx * x + p.ny * y + p.nz * z + p.dMm)
+            }
+            i += step
+        }
+        if (n < 12) return Double.NaN
+        errs.sort(0, n)
+        return errs[n / 2]
+    }
+
+    /** Exact weighted 3×3 covariance smallest-eigenvector plane fit via Jacobi eigendecomposition. */
+    private fun fitWeightedPlane(
+        xs: DoubleArray, ys: DoubleArray, zs: DoubleArray, weights: DoubleArray, n: Int,
+    ): DoubleArray? {
+        var wSum = 0.0
+        var mx = 0.0; var my = 0.0; var mz = 0.0
+        for (i in 0 until n) {
+            val w = weights[i]
+            if (w <= 0.0) continue
+            wSum += w
+            mx += w * xs[i]; my += w * ys[i]; mz += w * zs[i]
+        }
+        if (wSum <= 1e-6) return null
+        mx /= wSum; my /= wSum; mz /= wSum
+
+        val a = Array(3) { DoubleArray(3) }
+        for (i in 0 until n) {
+            val w = weights[i]
+            if (w <= 0.0) continue
+            val dx = xs[i] - mx; val dy = ys[i] - my; val dz = zs[i] - mz
+            a[0][0] += w * dx * dx; a[0][1] += w * dx * dy; a[0][2] += w * dx * dz
+            a[1][1] += w * dy * dy; a[1][2] += w * dy * dz; a[2][2] += w * dz * dz
+        }
+        a[1][0] = a[0][1]; a[2][0] = a[0][2]; a[2][1] = a[1][2]
+
+        val v = arrayOf(
+            doubleArrayOf(1.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1.0, 0.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
+        for (iter in 0 until 24) {
+            var p = 0; var q = 1
+            var maxOff = abs(a[0][1])
+            if (abs(a[0][2]) > maxOff) { p = 0; q = 2; maxOff = abs(a[0][2]) }
+            if (abs(a[1][2]) > maxOff) { p = 1; q = 2; maxOff = abs(a[1][2]) }
+            if (maxOff < 1e-12) break
+            val tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+            val t = (if (tau >= 0.0) 1.0 else -1.0) / (abs(tau) + hypot(1.0, tau))
+            val c = 1.0 / hypot(1.0, t)
+            val s = t * c
+            val app = a[p][p]; val aqq = a[q][q]; val apq = a[p][q]
+            a[p][p] = app - t * apq
+            a[q][q] = aqq + t * apq
+            a[p][q] = 0.0; a[q][p] = 0.0
+            for (r in 0 until 3) {
+                if (r != p && r != q) {
+                    val arp = a[r][p]; val arq = a[r][q]
+                    a[r][p] = c * arp - s * arq; a[p][r] = a[r][p]
+                    a[r][q] = s * arp + c * arq; a[q][r] = a[r][q]
+                }
+                val vrp = v[r][p]; val vrq = v[r][q]
+                v[r][p] = c * vrp - s * vrq
+                v[r][q] = s * vrp + c * vrq
+            }
+        }
+        var minIdx = 0
+        if (a[1][1] < a[minIdx][minIdx]) minIdx = 1
+        if (a[2][2] < a[minIdx][minIdx]) minIdx = 2
+        val nx = v[0][minIdx]; val ny = v[1][minIdx]; val nz = v[2][minIdx]
+        val len = sqrt(nx * nx + ny * ny + nz * nz)
+        if (!len.isFinite() || len < 1e-9) return null
+        val unx = nx / len; val uny = ny / len; val unz = nz / len
+        val d = -(unx * mx + uny * my + unz * mz)
+        return doubleArrayOf(unx, uny, unz, d)
+    }
+
+    companion object {
+        private const val MIN_Z_MM = 100.0
+        private const val MAX_Z_MM = 1100.0
+        private const val BIN_WIDTH_MM = 20.0
+        private const val MAX_PER_BIN = 45
+        private const val MIN_FRAMES_TO_LOCK = 4
+        private const val MIN_POINTS_TO_LOCK = 160
+        private const val MIN_Z_BINS_TO_LOCK = 3
+        private const val MIN_Z_SPAN_MM = 55.0
+        private const val MIN_INLIERS = 100
+        private const val MIN_INLIER_FRACTION = 0.60
+        private const val RANSAC_ITERS = 150
+        private const val RANSAC_INLIER_MM = 3.5
+        private const val HUBER_MM = 1.2
+        private const val MAX_LOCK_MAD_MM = 2.8
+        private const val MIN_BASELINE_MM = 15.0
+        private const val MAX_BASELINE_MM = 450.0
+        private const val DRIFT_UNLOCK_MM = 12.0
+        private const val DRIFT_STRIKES_TO_UNLOCK = 5
+    }
+}

@@ -1173,6 +1173,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         liveMesh.stereoHybridFusionEnabled = false
         stereoDepth.enabled = false
         processor.lastStereoLaser = null
+        processor.autoLaserPlane.reset()
         // Sync VIO camera model (Wide vs 120° Ultrawide) if Settings changed while away.
         ensureVio()
 
@@ -2322,11 +2323,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
                 val stereoSuffix = stereoRig?.let { rig ->
                     val sl = processor.lastStereoLaser
+                    val ap = processor.autoLaserPlane.lockedPlane
                     val slStr = when {
+                        ap != null ->
+                            " · AutoPlane %.0fmm (±%.1fmm)".format(Locale.US, ap.baselineMm, ap.residualMadMm)
                         sl != null && sl.planeDeltaMedianMm.isFinite() ->
                             " · Stereo ${sl.pointCount} pts (Δ%+.1f mm)".format(Locale.US, sl.planeDeltaMedianMm)
                         sl != null && sl.pointCount > 0 ->
-                            " · Stereo ${sl.pointCount} pts"
+                            " · Stereo ${sl.pointCount} pts (fitting plane…)"
                         else -> ""
                     }
                     val depthStr = if (st.stereoDepthEnabled) {
@@ -2705,7 +2709,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.recordingActive = false
         processor.command(Cmd.PHOTOS_STOP) {
             Thread {
-                val res = runCatching { LaserOnlyExporter.export(dir, filesDir, preferredVoxelMm = 0.5f) }
+                val res = runCatching { LaserOnlyExporter.export(dir, filesDir, preferredVoxelMm = 1.2f) }
                 runOnUiThread {
                     if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
                     res.onSuccess { out ->
@@ -2725,7 +2729,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         endPhotos()
         copied = null
         exporting = dir
-        copyNote = "Building metric laser cloud and 0.5 mm STL…"
+        copyNote = "Building metric laser cloud and STL…"
         wizard.finished()
     }
 

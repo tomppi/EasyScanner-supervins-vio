@@ -146,7 +146,7 @@ class CaptureModesTest {
         assertTrue(res.plyFile.isFile && res.plyFile.length() > 60L)
         assertNotNull(res.splatName)
         assertTrue(File(filesDir, "splats/${res.splatName}").isFile)
-        assertTrue("default laser-only voxel should be <= 0.6 mm for small scan", res.voxelMm <= 0.6f)
+        assertTrue("default laser-only voxel should be in 0.8..1.5 mm for handheld VIO scan", res.voxelMm in 0.8f..1.5f)
     }
 
     @Test

@@ -37,7 +37,7 @@ object LaserOnlyExporter {
     fun export(
         sessionDir: File,
         filesDir: File,
-        preferredVoxelMm: Float = 0.5f,
+        preferredVoxelMm: Float = 1.2f,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
         require(csv.isFile) { "Missing frames.csv in ${sessionDir.name}" }
@@ -106,7 +106,7 @@ object LaserOnlyExporter {
         val splatOk = runCatching { SplatExporter.convert(plyFile, splatFile, voxelMm = 0f) > 0 }.getOrDefault(false)
 
         val spanM = robustSpanMetres(worldXyzM)
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
+        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 320.0).toFloat()).coerceIn(0.8f, 4.0f)
         val voxelM = voxelMm * 0.001f
         val scansDir = File(filesDir, "scans").apply { mkdirs() }
         val stlOut = File(scansDir, "laser-only-${sessionDir.name}.stl")
@@ -167,7 +167,7 @@ object LaserOnlyExporter {
             val x = bb.getFloat() * 0.001f
             val y = bb.getFloat() * 0.001f
             val z = bb.getFloat() * 0.001f
-            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 0.03f || z > 5.0f) continue
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 0.08f || z > 1.10f) continue
             out[kept * 3] = x
             out[kept * 3 + 1] = y
             out[kept * 3 + 2] = z
