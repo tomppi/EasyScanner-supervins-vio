@@ -2371,8 +2371,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val sl = processor.lastStereoLaser
                     val ap = processor.autoLaserPlane.lockedPlane
                     val slStr = when {
+                        processor.usingCalibratedPlane ->
+                            " · Plane: Calib"
                         ap != null && processor.recordingActive ->
                             " · Plane %.0fmm (LOCKED)".format(Locale.US, ap.baselineMm)
+                        ap != null && ap.source == AutoLaserPlane.SOURCE_VIO_ORBIT ->
+                            " · Plane %.0fmm (VIO-fit)".format(Locale.US, ap.baselineMm)
                         ap != null ->
                             " · Plane %.0fmm (±%.1fmm)".format(Locale.US, ap.baselineMm, ap.residualMadMm)
                         sl != null && sl.planeDeltaMedianMm.isFinite() ->
@@ -2763,10 +2767,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
                     res.onSuccess { out ->
                         laserOnlyExportResult = out
+                        if (out.planeRefinedSummary != null) {
+                            processor.loadSavedAutoLaserPlane()
+                        }
                         val stlPart = if (out.triangles > 0) {
                             "${out.triangles} tris (${String.format(Locale.US, "%.1f", out.voxelMm)} mm STL)"
                         } else "point cloud only"
-                        copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart."
+                        val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
+                        copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart.$planeNote"
                         renderWizard()
                     }.onFailure { err ->
                         copyNote = "Laser-only export failed: ${err.message ?: err.javaClass.simpleName}"

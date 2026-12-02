@@ -96,6 +96,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Calibration-free online rigid laser plane auto-fitted from live Wide+UW stereo points. */
     val autoLaserPlane = AutoLaserPlane()
     val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
+    /** True when the calibrated ChArUco `laser_plane.json` is actively supplying LASER_CAM. */
+    @Volatile var usingCalibratedPlane: Boolean = false
     private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
     private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
@@ -890,7 +892,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 ),
             )
         }
-        val shouldInject = stereoLaserDirect || !out.flag(FrameResult.H.PLANE_OK) || planeCount == 0
+        val calibPlaneValid = !stereoLaserDirect &&
+            out.flag(FrameResult.H.PLANE_OK) &&
+            planeCount >= 4 &&
+            (!res.planeDeltaMedianMm.isFinite() || kotlin.math.abs(res.planeDeltaMedianMm) <= 55.0)
+        val shouldInject = !calibPlaneValid
+        usingCalibratedPlane = calibPlaneValid
         if (shouldInject) {
             val planeTri = if (activePlane != null) {
                 autoLaserPlane.triangulateWidePixels(out.data, rawOffset, rawCount, wideCam)

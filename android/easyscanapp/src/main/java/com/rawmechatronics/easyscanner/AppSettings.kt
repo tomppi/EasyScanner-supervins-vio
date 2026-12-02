@@ -164,6 +164,14 @@ data class AppSettings(
                 }
                 ed.apply()
             }
+            // Prefer calibrated laser_plane.json when valid (0.8 mm RMS, zero Wide OIS stereo bias),
+            // falling back automatically to stereo AutoLaserPlane when uncalibrated or mounted differently.
+            if (!p.getBoolean("prefer_calib_plane_v1_migrated", false)) {
+                p.edit()
+                    .putBoolean("prefer_calib_plane_v1_migrated", true)
+                    .putBoolean("stereo_laser_direct", false)
+                    .apply()
+            }
             fun str(k: String, d: String) = p.getString(k, d) ?: d
             fun int(k: String, d: Int) = str(k, d.toString()).trim().toIntOrNull() ?: d
             fun dbl(k: String, d: Double) = str(k, d.toString()).trim().replace(',', '.').toDoubleOrNull() ?: d
@@ -227,7 +235,7 @@ data class AppSettings(
                 stereoDualStills = false,
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),
                 stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
-                stereoLaserDirect = p.getBoolean("stereo_laser_direct", true),
+                stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
                 // CREStereo dense NPU stereo depth is disabled in favor of direct Wide+UW stereo laser triangulation.
                 stereoDepthEnabled = false,
                 stereoLaserMask = false,

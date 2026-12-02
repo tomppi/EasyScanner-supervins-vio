@@ -27,6 +27,7 @@ object LaserOnlyExporter {
         val triangles: Int,
         val voxelMm: Float,
         val poseSource: String,
+        val planeRefinedSummary: String? = null,
     )
 
     private data class PosedLaserFrame(
@@ -76,10 +77,46 @@ object LaserOnlyExporter {
         }
         require(frames.isNotEmpty()) { "No posed laser frames to export" }
 
-        val worldXyzM = ArrayList<Float>(frames.size * 300)
+        // Calibration-free VIO-orbit plane self-calibration: when a VIO scan orbited >= 25°
+        // and multi-view passes show a systematic laser-plane baseline/tilt mismatch (e.g. from
+        // short-baseline Wide↔UW stereo OIS bias), refine the rigid plane so passes snap together
+        // and persist it to `auto_laser_plane.json` for future scans.
+        var planeRefinedSummary: String? = null
+        val activeFrames: List<PosedLaserFrame> = if (vioFrames > 0 && boardFrames == 0) {
+            val ref = runCatching {
+                VioLaserPlaneRefiner.refine(
+                    frames.map { VioLaserPlaneRefiner.InputFrame(it.pose, it.pointsCamM) },
+                )
+            }.getOrNull()
+            if (ref != null) {
+                val reprojected = frames.mapNotNull { f ->
+                    val np = VioLaserPlaneRefiner.reprojectFramePointsMeters(f.pointsCamM, ref.refinedPlane)
+                    if (np.size >= 3) PosedLaserFrame(f.pose, np) else null
+                }
+                if (reprojected.size >= frames.size / 2) {
+                    runCatching {
+                        AutoLaserPlane().apply { seedPlane(ref.refinedPlane) }
+                            .saveToFile(File(filesDir, "auto_laser_plane.json"))
+                    }
+                    planeRefinedSummary = "Plane VIO-calibrated %.0f→%.0f mm (error %.1f→%.1f mm)".format(
+                        java.util.Locale.US,
+                        ref.initialPlane.baselineMm,
+                        ref.refinedPlane.baselineMm,
+                        ref.initialErrorMm,
+                        ref.refinedErrorMm,
+                    )
+                    runCatching { Log.i(TAG, "$planeRefinedSummary (span=%.0f deg, clusters=%d)".format(
+                        java.util.Locale.US, ref.viewAngleSpanDeg, ref.clusterCount,
+                    )) }
+                    reprojected
+                } else frames
+            } else frames
+        } else frames
+
+        val worldXyzM = ArrayList<Float>(activeFrames.size * 300)
         var minZ = Float.POSITIVE_INFINITY
         var maxZ = Float.NEGATIVE_INFINITY
-        for (f in frames) {
+        for (f in activeFrames) {
             val pts = f.pointsCamM
             var i = 0
             while (i + 2 < pts.size) {
@@ -114,7 +151,7 @@ object LaserOnlyExporter {
         if (NativeLiveTsdf.available) {
             val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, max(4.0, spanM * 3.0))
             try {
-                for (f in frames) {
+                for (f in activeFrames) {
                     NativeLiveTsdf.nativeIntegrateLaser(handle, f.pose.r, f.pose.t, f.pointsCamM, 12.0f)
                 }
                 val tris = NativeLiveTsdf.nativeWriteMeshStl(handle, stlOut.absolutePath, true)
@@ -130,17 +167,18 @@ object LaserOnlyExporter {
             else -> "board+vio"
         }
         runCatching {
-            Log.i(TAG, "exported ${sessionDir.name}: frames=${frames.size} pts=$ptCount tris=$triangles voxel=${voxelMm}mm ($poseSource)")
+            Log.i(TAG, "exported ${sessionDir.name}: frames=${activeFrames.size} pts=$ptCount tris=$triangles voxel=${voxelMm}mm ($poseSource)")
         }
         return Result(
             plyFile = plyFile,
             stlFile = stlOut.takeIf { it.isFile && it.length() > 84L && triangles > 0 },
             splatName = if (splatOk && splatFile.isFile) splatFile.name else null,
             points = ptCount,
-            frames = frames.size,
+            frames = activeFrames.size,
             triangles = triangles,
             voxelMm = voxelMm,
             poseSource = poseSource,
+            planeRefinedSummary = planeRefinedSummary,
         )
     }
 

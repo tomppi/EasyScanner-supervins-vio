@@ -41,6 +41,8 @@ class AutoLaserPlane {
         val inlierCount: Int,
         /** Robust depth span `z90 - z10` (mm) of the observations used to lock the plane. */
         val zSpanMm: Double,
+        /** Calibration origin: `"stereo"` (15 mm Wide↔UW) or `"vio_orbit"` (multi-view VIO self-calibrated). */
+        val source: String = "stereo",
     ) {
         val baselineMm: Double get() = abs(dMm)
     }
@@ -98,7 +100,8 @@ class AutoLaserPlane {
             val mad = num("residual_mad_mm") ?: 1.5
             val inliers = num("inlier_count")?.toInt() ?: MIN_INLIERS
             val zSpan = num("z_span_mm") ?: MIN_Z_SPAN_MM
-            val m = PlaneModel(nx, ny, nz, dMm, mad, inliers, zSpan)
+            val src = Regex(""""source"\s*:\s*"([^"]+)"""").find(text)?.groupValues?.get(1) ?: "stereo"
+            val m = PlaneModel(nx, ny, nz, dMm, mad, inliers, zSpan, source = src)
             seedPlane(m)
             lockedPlane
         }.getOrNull()
@@ -116,7 +119,8 @@ class AutoLaserPlane {
                 append(String.format(Locale.US, "  \"baseline_mm\": %.6f,\n", p.baselineMm))
                 append(String.format(Locale.US, "  \"residual_mad_mm\": %.6f,\n", p.residualMadMm))
                 append("  \"inlier_count\": ${p.inlierCount},\n")
-                append(String.format(Locale.US, "  \"z_span_mm\": %.4f\n", p.zSpanMm))
+                append(String.format(Locale.US, "  \"z_span_mm\": %.4f,\n", p.zSpanMm))
+                append("  \"source\": \"${p.source}\"\n")
                 append("}\n")
             }
             val tmp = File(file.parentFile, "${file.name}.tmp")
@@ -143,7 +147,9 @@ class AutoLaserPlane {
         allowRefit: Boolean = true,
     ): PlaneModel? {
         val cur = lockedPlane
-        if (cur != null && !allowRefit) return cur
+        // Never overwrite a frozen plane during recording, and never let biased 15 mm stereo
+        // overwrite a high-accuracy multi-view VIO-orbit self-calibrated plane (use manual Re-lock).
+        if (cur != null && (!allowRefit || cur.source == SOURCE_VIO_ORBIT)) return cur
         if (count < 16 || pointsWideMm.size < count * 3) return cur
         framesSeen++
 
@@ -468,6 +474,8 @@ class AutoLaserPlane {
     }
 
     companion object {
+        const val SOURCE_STEREO = "stereo"
+        const val SOURCE_VIO_ORBIT = "vio_orbit"
         // Fit the rigid laser plane strictly from close-range stereo points (140..500 mm) where
         // 15 mm stereo disparity is high-SNR; once locked, ray-plane intersection covers 80..1100 mm.
         private const val MIN_Z_MM = 140.0

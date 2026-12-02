@@ -75,10 +75,10 @@
             android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="stereo_laser_direct"
-            android:title="Prefer stereo laser over calibrated plane"
-            android:summary="Use epipolar Wide + Ultrawide stereo laser depth as primary source even when an older laser plane file exists"
+            android:title="Force stereo auto-plane over calibrated plane"
+            android:summary="Ignore laser_plane.json and always fit the laser plane from Wide + Ultrawide stereo"
             android:dependency="stereo_laser_enabled"
-            android:defaultValue="true" />
+            android:defaultValue="false" />
         <SwitchPreferenceCompat
             android:key="stereo_supervins"
             android:title="Stereo + IMU SuperVINS (instant metric VIO)"

@@ -153,4 +153,25 @@ class AutoLaserPlaneTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun vioOrbitPlaneIsNeverOverwrittenByBiasedStereo() {
+        val solver = AutoLaserPlane()
+        val vioPlane = AutoLaserPlane.PlaneModel(
+            nx = 0.998, ny = 0.0, nz = 0.063, dMm = -75.0,
+            residualMadMm = 2.5, inlierCount = 600, zSpanMm = 180.0,
+            source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+        )
+        solver.seedPlane(vioPlane)
+        val rng = Random(55)
+        // Feed 25 frames of biased 46 mm stereo points while idle -> must keep VIO-orbit plane!
+        repeat(25) {
+            val biased = synthPlaneFrame(0.996, 0.0, -0.055, -46.0, 200.0, 420.0, 200, noiseMm = 2.0, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(biased, 200, allowRefit = true)
+        }
+        val after = solver.lockedPlane
+        assertNotNull(after)
+        assertEquals(AutoLaserPlane.SOURCE_VIO_ORBIT, after!!.source)
+        assertEquals(75.0, after.baselineMm, 0.05)
+    }
 }
