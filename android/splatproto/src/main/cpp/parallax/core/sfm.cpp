@@ -210,10 +210,41 @@ public:
     }
 
     bool reconstruct() {
-        if (vioReady() && reconstructFromVio()) {
-            usedVio_ = true;
+        // Always try loop-closed incremental visual SfM first so multi-pass orbits snap together
+        // via PnP + global BA instead of baking raw VIO drift into double surfaces.
+        const bool imageOk = reconstructImageSfm();
+        const int vioCount = [&]() {
+            int c = 0;
+            for (const auto& im : s_.images) if (im.input.hasVio) ++c;
+            return c;
+        }();
+        const int minReg = std::max(3, (std::max(vioCount, int(s_.images.size())) * 7) / 10);
+        if (imageOk && registered() >= minReg) {
+            usedVio_ = false;
             return true;
         }
+        if (vioReady()) {
+            // Reset partial visual SfM state before falling back to VIO-seeded BA.
+            for (auto& im : s_.images) {
+                im.registered = false;
+                im.rs = false;
+            }
+            s_.points.clear();
+            for (auto& tr : s_.tracks) tr.point = -1;
+            s_.cameras = s_.priors;
+            for (auto& im : s_.images) {
+                undistortKeypoints(s_.cameras[im.camera], im.pixels, im.normalized);
+            }
+            if (reconstructFromVio()) {
+                usedVio_ = true;
+                return true;
+            }
+        }
+        return imageOk;
+    }
+
+    bool reconstructImageSfm() {
+        order_.clear();
         auto init = rankInitialPairs();
         bool started = false;
         for (size_t c = 0; c < init.size() && c < 6 && !started; ++c) started = tryInitialise(s_.pairs[init[c]]);
@@ -794,6 +825,48 @@ double estimateMarkerScale(const State& s, std::string& log) {
     return s.opt.markerSizeMm * 1e-3 / edges[edges.size() / 2];
 }
 
+// Metric scale from local short-window SuperVINS camera displacements (1..4 keyframes apart),
+// which carry accurate metric scale while avoiding long-term VIO drift.
+double estimateVioScale(const State& s, std::string& log) {
+    std::vector<int> idx;
+    for (size_t i = 0; i < s.images.size(); ++i) {
+        if (s.images[i].registered && s.images[i].input.hasVio) idx.push_back(int(i));
+    }
+    if (idx.size() < 3) return 0;
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+        return s.images[a].input.time < s.images[b].input.time;
+    });
+    auto vioCentre = [&](int i) -> cv::Vec3d {
+        const auto& in = s.images[i].input;
+        const cv::Matx33d R(in.vioR[0], in.vioR[1], in.vioR[2],
+                            in.vioR[3], in.vioR[4], in.vioR[5],
+                            in.vioR[6], in.vioR[7], in.vioR[8]);
+        const cv::Vec3d t(in.vioT[0], in.vioT[1], in.vioT[2]);
+        return -(R.t() * t);
+    };
+    std::vector<double> ratios;
+    for (size_t a = 0; a < idx.size(); ++a) {
+        const cv::Vec3d caSfm = s.images[idx[a]].centre();
+        const cv::Vec3d caVio = vioCentre(idx[a]);
+        const size_t bEnd = std::min(idx.size(), a + 5);
+        for (size_t b = a + 1; b < bEnd; ++b) {
+            const double dSfm = cv::norm(s.images[idx[b]].centre() - caSfm);
+            const double dVio = cv::norm(vioCentre(idx[b]) - caVio);
+            if (dVio >= 0.015 && dVio <= 2.0 && dSfm > 1e-6) {
+                const double r = dVio / dSfm;
+                if (std::isfinite(r) && r > 1e-4 && r < 1e4) ratios.push_back(r);
+            }
+        }
+    }
+    if (ratios.size() < 3) return 0;
+    std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+    const double med = ratios[ratios.size() / 2];
+    std::ostringstream ss;
+    ss << "SuperVINS local scale applied: " << med << " (" << ratios.size() << " local pairs)\n";
+    log += ss.str();
+    return med;
+}
+
 }  // namespace
 
 Result Reconstructor::run(const std::string& outputDir, const std::string& imageRoot, const ProgressFn& progress) {
@@ -834,8 +907,12 @@ Result Reconstructor::run(const std::string& outputDir, const std::string& image
         // factory metadata. Prefer the marker when both exist.
         const double rigScale = estimateMetricScale(s, log);
         const double markerScale = estimateMarkerScale(s, log);
-        double scale = markerScale > 0 ? markerScale : rigScale;
-        res.scaleSource = markerScale > 0 ? "marker" : (rigScale > 0 ? "rig" : "none");
+        const double vioScale = (!pipe.usedVio() && markerScale <= 0 && rigScale <= 0)
+            ? estimateVioScale(s, log)
+            : 0.0;
+        double scale = markerScale > 0 ? markerScale : (rigScale > 0 ? rigScale : vioScale);
+        res.scaleSource = markerScale > 0 ? "marker"
+            : (rigScale > 0 ? "rig" : (vioScale > 0 ? "vio" : "none"));
         if (markerScale > 0 && rigScale > 0) {
             std::ostringstream ss;
             ss << "rig scale differs from marker scale by " << 100.0 * (rigScale / markerScale - 1.0) << " %\n";
@@ -859,8 +936,13 @@ Result Reconstructor::run(const std::string& outputDir, const std::string& image
         cv::Vec3d up(0, 0, 0);
         int ups = 0;
         for (const auto& im : s.images) {
-            const cv::Vec3d u(im.input.upX, im.input.upY, im.input.upZ);
-            if (!im.registered || cv::norm(u) < 1e-6) continue;
+            if (!im.registered) continue;
+            // Prefer SuperVINS IMU gravity-up (`vioR * (0,0,1)`) when present, since VIO world +Z
+            // is true vertical whereas placeholder `up=[0,1,0]` ignores phone orientation.
+            cv::Vec3d u = im.input.hasVio
+                ? cv::Vec3d(im.input.vioR[2], im.input.vioR[5], im.input.vioR[8])
+                : cv::Vec3d(im.input.upX, im.input.upY, im.input.upZ);
+            if (cv::norm(u) < 1e-6) continue;
             up += im.R.t() * cv::normalize(u);
             ++ups;
         }
