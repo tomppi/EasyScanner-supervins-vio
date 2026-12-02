@@ -45,6 +45,24 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     var onGizmoAxisResize: ((Int, Double) -> Unit)? = null
     /** When true, the external X/Y/Z handle dots are shown and draggable around the 3D Scan Box. */
     @Volatile var gizmoEditable: Boolean = true
+    /** When true, the 3D Scan Box is locked so taps select Laser AF instead of moving the box. */
+    @Volatile var scanBoxLocked: Boolean = false
+
+    private var afPulseU = Float.NaN
+    private var afPulseV = Float.NaN
+    private var afPulseUntilMs = 0L
+    private var afPulseLabel = ""
+    private val afPulseBuf = FloatArray(2)
+    private val afPulsePaint = stroke(Color.rgb(56, 189, 248), 2.5f, round = true)
+
+    /** Flashes a crisp cyan Laser AF reticle at analysis pixel `(u, v)` for 1.8 s. */
+    fun showLaserAfPulse(u: Float, v: Float, label: String) {
+        afPulseU = u
+        afPulseV = v
+        afPulseLabel = label
+        afPulseUntilMs = SystemClock.uptimeMillis() + 1800L
+        postInvalidateOnAnimation()
+    }
 
     private val m = Matrix()
     private val invM = Matrix()
@@ -132,6 +150,31 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         } else {
             gizmoScreenValid = false
             activeGizmoAxis = -1
+        }
+        val nowMs = SystemClock.uptimeMillis()
+        if (nowMs < afPulseUntilMs && afPulseU.isFinite() && afPulseV.isFinite()) {
+            afPulseBuf[0] = afPulseU
+            afPulseBuf[1] = afPulseV
+            m.mapPoints(afPulseBuf)
+            val sx = afPulseBuf[0]
+            val sy = afPulseBuf[1]
+            val rPx = 18f * dp
+            val arm = 6f * dp
+            canvas.drawCircle(sx, sy, rPx, afPulsePaint)
+            canvas.drawLine(sx - rPx - arm, sy, sx - rPx + arm, sy, afPulsePaint)
+            canvas.drawLine(sx + rPx - arm, sy, sx + rPx + arm, sy, afPulsePaint)
+            canvas.drawLine(sx, sy - rPx - arm, sx, sy - rPx + arm, afPulsePaint)
+            canvas.drawLine(sx, sy + rPx - arm, sx, sy + rPx + arm, afPulsePaint)
+            if (afPulseLabel.isNotEmpty()) {
+                val tw = tagLabelPaint.measureText(afPulseLabel)
+                val padH = 5f * dp
+                val bh = 16f * dp
+                val bx = (sx - tw * 0.5f - padH).coerceIn(4f * dp, (width - tw - padH * 2f - 4f * dp).coerceAtLeast(4f * dp))
+                val by = (sy - rPx - bh - 6f * dp).coerceAtLeast(4f * dp)
+                canvas.drawRoundRect(bx, by, bx + tw + padH * 2f, by + bh, 4f * dp, 4f * dp, targetBadgeBg)
+                canvas.drawText(afPulseLabel, bx + padH, by + bh - 4f * dp, tagLabelPaint)
+            }
+            postInvalidateOnAnimation()
         }
 
         val vs = vio
@@ -839,7 +882,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
         val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
         val ptsStr = if (u.laserInTargetCount > 0) " · ${u.laserInTargetCount} pts" else ""
-        val kind = if (u.anchored3D) "3D BOX ${u.boxDimsLabel}" else "LOCK (move to anchor 3D)"
+        val kind = when {
+            u.anchored3D && scanBoxLocked -> "LOCKED BOX ${u.boxDimsLabel}"
+            u.anchored3D -> "3D BOX ${u.boxDimsLabel}"
+            else -> "LOCK (move to anchor 3D)"
+        }
         val afTag = if (followAf) " · AF" else ""
         val label = "$kind · $distStr$ptsStr$afTag"
         val tw = tagLabelPaint.measureText(label)

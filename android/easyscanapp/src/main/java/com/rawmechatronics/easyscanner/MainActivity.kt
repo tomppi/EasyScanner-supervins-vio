@@ -186,28 +186,61 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.source = processor.results
         b.overlay.targetTracker = processor.targetTracker
         b.overlay.onPreviewTap = { u, v ->
-            processor.pendingTargetTap = u to v
+            if (scanBoxLocked && processor.targetTracker.isLocked) {
+                // Box is locked -> tap selects Laser AF right where the user tapped, never moving the box!
+                processor.pendingLaserAfTap = u to v
+            } else {
+                processor.pendingTargetTap = u to v
+            }
         }
         b.overlay.onPreviewDoubleTap = {
-            clearTrackedTarget()
+            if (!scanBoxLocked) {
+                clearTrackedTarget()
+            }
         }
         b.overlay.onPreviewPinchScale = { ratio ->
-            processor.targetTracker.scaleBox(ratio.toDouble())
-            updateScanBoxBar()
+            if (!scanBoxLocked) {
+                processor.targetTracker.scaleBox(ratio.toDouble())
+                updateScanBoxBar()
+            }
         }
         b.overlay.onGizmoAxisDrag = { axis, deltaM ->
-            processor.targetTracker.translateAlongLocalAxis(axis, deltaM)
+            if (!scanBoxLocked) {
+                processor.targetTracker.translateAlongLocalAxis(axis, deltaM)
+            }
         }
         b.overlay.onGizmoAxisResize = { axis, deltaM ->
-            if (processor.targetTracker.resizeAlongLocalAxis(axis, deltaM)) {
+            if (!scanBoxLocked && processor.targetTracker.resizeAlongLocalAxis(axis, deltaM)) {
                 updateScanBoxBar()
             }
         }
         setupScanBoxFloatingBar()
+        processor.laserAfTapListener = { u, v, fw, fh, diopters, distCm ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val normU = (u / fw.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                val normV = (v / fh.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                manualLaserAfOverride = true
+                if (diopters.isFinite() && diopters > 0.2f) {
+                    if (processor.focusSweep.enabled) {
+                        setFocusSweepEnabled(false)
+                    }
+                    lockFocus(diopters)
+                    camera.updateTrackingFocus(normU, normV, 0.08f, 0.08f, diopters)
+                    b.overlay.showLaserAfPulse(u, v, "Laser AF ${distCm}cm")
+                    notifyAutoBox("Laser AF locked at ${distCm} cm (${focusText(diopters)})")
+                } else {
+                    camera.updateTrackingFocus(normU, normV, 0.08f, 0.08f, Float.NaN)
+                    b.overlay.showLaserAfPulse(u, v, "AF target")
+                    notifyAutoBox("AF aimed at tapped point (sweep laser onto spot for exact depth)")
+                }
+            }
+        }
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
                     autoBoxView1 = null
+                    manualLaserAfOverride = false
                     status(msg)
                     updateScanBoxBar()
                     renderWizard()
@@ -215,7 +248,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         processor.targetUpdateListener = { upd ->
-            if (!processor.focusSweep.enabled && upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled) {
+            if (!processor.focusSweep.enabled && !manualLaserAfOverride &&
+                upd != null && upd.locked && upd.visible && processor.targetTracker.followFocusEnabled
+            ) {
                 camera.updateTrackingFocus(
                     normCx = upd.normCx,
                     normCy = upd.normCy,
@@ -417,6 +452,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onGizmoAxisResize = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
+        processor.laserAfTapListener = null
         processor.focusSweepListener = null
         processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
@@ -573,6 +609,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val targetCm = (100f / laserD).roundToInt().coerceIn(8, 200)
         val clipCm = (targetCm + 22).coerceIn(30, 95)
         AppSettings.saveLaserMaxDepthCm(this, clipCm)
+        manualLaserAfOverride = true
+        camera.clearTrackingFocus()
         lockFocus(laserD)
         status("Laser AF locked at ${focusText(laserD)} · wall clip ≤${clipCm} cm")
         renderWizard()
@@ -1961,6 +1999,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
     private var autoBoxBusy: Boolean = false
+    /** When true, the 3D Scan Box is frozen (XYZ dots hidden) and tapping selects Laser AF. */
+    private var scanBoxLocked: Boolean = false
+    /** True after the user manually selects Laser AF so box follow-focus won't override it. */
+    @Volatile private var manualLaserAfOverride: Boolean = false
     private var scanBoxBar: LinearLayout? = null
     private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
     private var scanBoxAutoBtn: TextView? = null
@@ -1969,6 +2011,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var scanBoxPlusBtn: TextView? = null
     private var scanBoxNearBtn: TextView? = null
     private var scanBoxFarBtn: TextView? = null
+    private var scanBoxLockBtn: TextView? = null
     private var scanBoxSweepBtn: TextView? = null
     private var scanBoxClearBtn: TextView? = null
 
@@ -2038,6 +2081,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val farBtn = pillBtn("Far", android.graphics.Color.rgb(125, 211, 252)) {
             processor.pendingBoxDepthNudgeM += 0.03
         }
+        val lockBtn = pillBtn("Lock", android.graphics.Color.rgb(253, 224, 71)) {
+            toggleScanBoxLock()
+        }
         val sweepBtn = pillBtn("Sweep", android.graphics.Color.rgb(148, 163, 184)) {
             setFocusSweepEnabled(!processor.focusSweep.enabled)
         }
@@ -2050,6 +2096,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         bar.addView(plusBtn)
         bar.addView(nearBtn)
         bar.addView(farBtn)
+        bar.addView(lockBtn)
         bar.addView(sweepBtn)
         bar.addView(clearBtn)
         val lp = android.widget.FrameLayout.LayoutParams(
@@ -2066,9 +2113,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxPlusBtn = plusBtn
         scanBoxNearBtn = nearBtn
         scanBoxFarBtn = farBtn
+        scanBoxLockBtn = lockBtn
         scanBoxSweepBtn = sweepBtn
         scanBoxClearBtn = clearBtn
         updateScanBoxBar()
+    }
+
+    private fun toggleScanBoxLock() {
+        if (!processor.targetTracker.isLocked) return
+        scanBoxLocked = !scanBoxLocked
+        updateScanBoxBar()
+        renderWizard()
+        notifyAutoBox(
+            if (scanBoxLocked) "3D Box locked — tap the laser line to select Laser AF"
+            else "3D Box unlocked — drag X/Y/Z dots or pinch to adjust",
+        )
     }
 
     private fun updateScanBoxBar() {
@@ -2076,9 +2135,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val inScanStep = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
         val recordingOpen = photoDir != null || splatSession != null
         val locked = processor.targetTracker.isLocked
+        if (!locked) scanBoxLocked = false
         val hasView1 = autoBoxView1 != null
         val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
-        b.overlay.gizmoEditable = !recordingOpen && !liveMeshActive
+        b.overlay.scanBoxLocked = scanBoxLocked && locked
+        b.overlay.gizmoEditable = !recordingOpen && !liveMeshActive && !scanBoxLocked
         val show = !liveMeshActive && inScanStep && !recordingOpen
         bar.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
@@ -2112,9 +2173,31 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
                 syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(210, 250, 204, 21))
+            }
+            locked && !hasView1 && scanBoxLocked -> {
+                val dims = processor.targetTracker.anchor?.dimsLabelCm()
+                    ?: "${(processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()}cm"
+                scanBoxAutoBtn?.visibility = View.GONE
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.apply {
+                    visibility = View.VISIBLE
+                    text = "🔒 $dims"
+                }
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "Unlock"
+                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
+                }
+                syncSweepPill(true)
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(220, 56, 189, 248))
             }
             locked && !hasView1 -> {
                 val dims = processor.targetTracker.anchor?.dimsLabelCm()
@@ -2133,6 +2216,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.VISIBLE
                 scanBoxNearBtn?.visibility = View.VISIBLE
                 scanBoxFarBtn?.visibility = View.VISIBLE
+                scanBoxLockBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "Lock"
+                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
+                }
                 syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(190, 34, 229, 139))
@@ -2149,6 +2237,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
                 syncSweepPill(false)
                 scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.6f * d).toInt(), android.graphics.Color.argb(220, 250, 204, 21))
@@ -2165,6 +2254,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
                 scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
                 syncSweepPill(true)
                 scanBoxClearBtn?.visibility = View.GONE
                 bg?.setStroke((1.2f * d).toInt(), android.graphics.Color.argb(170, 56, 189, 248))
@@ -2249,8 +2339,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun clearTrackedTarget() {
         autoBoxView1 = null
         autoBoxBusy = false
+        scanBoxLocked = false
+        manualLaserAfOverride = false
         processor.pendingAutoBoxCapture = null
         processor.pendingTargetTap = null
+        processor.pendingLaserAfTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
         camera.clearTrackingFocus()
