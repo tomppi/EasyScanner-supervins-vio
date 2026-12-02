@@ -2,6 +2,7 @@ package com.rawmechatronics.easyscanner
 
 import android.media.ImageReader
 
+import java.io.File
 import java.nio.ByteBuffer
 import android.os.Handler
 import android.os.HandlerThread
@@ -64,6 +65,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var rangeGateEnabled = true
     @Volatile var rangeMinMm = 200.0
     @Volatile var rangeMaxMm = 550.0
+    /** Reject laser 3D points farther than this depth (mm) to keep back walls out of clouds & STLs. */
+    @Volatile var laserMaxDepthMm = AppSettings.DEFAULT_LASER_MAX_DEPTH_CM * 10.0
+    private var laserClipScratch = FloatArray(0)
     /** True while an active Fusion scan is unpaused by the user (manual Pause sets false). */
     @Volatile var recordingActive = false
     @Volatile var lastRangeEval: CaptureRangeGate.Eval =
@@ -91,6 +95,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastStereoLaser: StereoLaserTriangulator.Result? = null
     /** Calibration-free online rigid laser plane auto-fitted from live Wide+UW stereo points. */
     val autoLaserPlane = AutoLaserPlane()
+    val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
+    private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
     private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
     @Volatile var stereoDepthEngine: StereoDepthEngine? = null
@@ -210,7 +216,33 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         rangeGateEnabled = st.captureRangeEnabled && laserEnabled
         rangeMinMm = (targetFocusMm - tolMm).coerceAtLeast(80.0)
         rangeMaxMm = (targetFocusMm + tolMm).coerceAtLeast(rangeMinMm + 40.0)
+        laserMaxDepthMm = (st.laserMaxDepthCm * 10.0).coerceIn(250.0, 1100.0)
         laserColor = st.laserColor
+    }
+
+    /** Loads a previously stereo-locked rigid laser plane from disk if present. */
+    fun loadSavedAutoLaserPlane(): AutoLaserPlane.PlaneModel? {
+        val loaded = autoLaserPlane.loadFromFile(autoLaserPlaneFile)
+        if (loaded != null) {
+            lastSavedAutoPlaneRef = loaded
+            lastLoggedAutoPlaneBaselineMm = loaded.baselineMm
+            Log.i(
+                TAG,
+                "Loaded saved AutoLaserPlane: baseline=%.1fmm mad=%.2fmm n=(%.3f,%.3f,%.3f)".format(
+                    java.util.Locale.US,
+                    loaded.baselineMm, loaded.residualMadMm, loaded.nx, loaded.ny, loaded.nz,
+                ),
+            )
+        }
+        return loaded
+    }
+
+    /** Clears the locked rigid laser plane in memory and on disk so stereo re-fits fresh. */
+    fun clearAutoLaserPlane() {
+        autoLaserPlane.reset()
+        lastSavedAutoPlaneRef = null
+        lastLoggedAutoPlaneBaselineMm = Double.NaN
+        runCatching { autoLaserPlaneFile.delete() }
     }
 
     fun resetRangeGate() {
@@ -642,6 +674,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "frame listener failed", t)
                 }
             }
+            val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
+                ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
+            val rangeEval = rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
+            lastRangeEval = rangeEval
+            // Clip background-wall laser points beyond `laserMaxDepthMm` AFTER range evaluation
+            // (so the distance HUD still accurately reports "Too far" if you step back) and BEFORE
+            // Live Mesh TSDF, TrackerRecorder (.f32), and 3D preview receive LASER_CAM.
+            val maxLaserZ = laserMaxDepthMm.toFloat()
+            if (maxLaserZ < 1099f) {
+                clipLaserCamByDepth(out, 80f, maxLaserZ)
+            }
             val meshHook = liveMeshListener
             if (meshHook != null) {
                 try {
@@ -650,10 +693,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     Log.w(TAG, "live mesh listener failed", t)
                 }
             }
-            val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
-                ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
-            val rangeEval = rangeGate.evaluate(out, rangeGateEnabled, rangeMinMm, rangeMaxMm, stereoFallbackMm, "stereo")
-            lastRangeEval = rangeEval
             val tSnap0 = System.nanoTime()
             var recordedThisFrame = false
             var keyframeThisFrame = false
@@ -821,10 +860,20 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         )
         lastStereoLaser = res
         val prevPlane = autoLaserPlane.lockedPlane
+        // Freeze the rigid laser plane while actively recording so sweeping onto far walls or
+        // reflections can NEVER unlock or refit the plane mid-scan.
+        val allowRefit = !recordingActive
         val activePlane = if (res.pointCount >= 16) {
-            autoLaserPlane.feedStereoPoints(res.pointsWideMm, res.pointCount)
+            autoLaserPlane.feedStereoPoints(res.pointsWideMm, res.pointCount, allowRefit = allowRefit)
         } else {
             prevPlane
+        }
+        if (activePlane != null && activePlane !== lastSavedAutoPlaneRef && allowRefit &&
+            activePlane.residualMadMm <= 2.4
+        ) {
+            if (autoLaserPlane.saveToFile(autoLaserPlaneFile)) {
+                lastSavedAutoPlaneRef = activePlane
+            }
         }
         if (activePlane != null &&
             (!lastLoggedAutoPlaneBaselineMm.isFinite() ||
@@ -851,6 +900,41 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             } else if (res.pointCount >= 4) {
                 StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
             }
+        }
+    }
+
+    /** Compacts `LASER_CAM` points in [out] to keep only `z in [minMm, maxMm]`. */
+    private fun clipLaserCamByDepth(out: FrameResult, minMm: Float, maxMm: Float) {
+        var camOff = -1
+        var camCount = 0
+        out.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                camOff = offset
+                camCount = count
+            }
+        }
+        if (camOff < 0 || camCount <= 0) return
+        val needed = camCount * 3
+        if (laserClipScratch.size < needed) {
+            laserClipScratch = FloatArray(needed)
+        }
+        val dst = laserClipScratch
+        var kept = 0
+        for (i in 0 until camCount) {
+            val b = camOff + i * 3
+            val x = out.data[b]
+            val y = out.data[b + 1]
+            val z = out.data[b + 2]
+            if (x.isFinite() && y.isFinite() && z.isFinite() && z in minMm..maxMm) {
+                val w = kept * 3
+                dst[w] = x
+                dst[w + 1] = y
+                dst[w + 2] = z
+                kept++
+            }
+        }
+        if (kept < camCount) {
+            StereoLaserTriangulator.replaceLaserCamInResult(out, dst, kept)
         }
     }
 

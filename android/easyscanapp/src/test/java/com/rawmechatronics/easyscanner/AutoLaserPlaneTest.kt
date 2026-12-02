@@ -96,12 +96,61 @@ class AutoLaserPlaneTest {
         assertEquals(110.0, solver.lockedPlane!!.baselineMm, 1.5)
 
         // Physically shift laser baseline by 35 mm -> must detect drift and refit to ~145 mm.
-        repeat(12) {
+        repeat(16) {
             val pts = synthPlaneFrame(0.985, 0.0, 0.172, -145.0, 240.0, 420.0, 200, noiseMm = 2.0, outlierFrac = 0.05, rng = rng)
-            solver.feedStereoPoints(pts, 200)
+            solver.feedStereoPoints(pts, 200, allowRefit = true)
         }
         val refit = solver.lockedPlane
         assertNotNull("Expected AutoLaserPlane to refit after physical laser shift", refit)
         assertEquals(145.0, refit!!.baselineMm, 2.0)
+    }
+
+    @Test
+    fun neverUnlocksOrRefitsWhenFrozenDuringRecording() {
+        val solver = AutoLaserPlane()
+        val rng = Random(123)
+        repeat(8) {
+            val pts = synthPlaneFrame(0.985, 0.0, 0.172, -110.0, 220.0, 400.0, 200, noiseMm = 2.0, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(pts, 200, allowRefit = true)
+        }
+        val locked = solver.lockedPlane
+        assertNotNull(locked)
+        locked!!
+
+        // Feed 40 frames of shifted / wall garbage while frozen (recordingActive = true).
+        repeat(40) {
+            val bogus = synthPlaneFrame(0.985, 0.0, 0.172, -250.0, 200.0, 450.0, 200, noiseMm = 5.0, outlierFrac = 0.2, rng = rng)
+            solver.feedStereoPoints(bogus, 200, allowRefit = false)
+        }
+        val after = solver.lockedPlane
+        assertNotNull(after)
+        assertEquals(locked.baselineMm, after!!.baselineMm, 1e-9)
+        assertEquals(locked.nx, after.nx, 1e-9)
+        assertEquals(locked.ny, after.ny, 1e-9)
+        assertEquals(locked.nz, after.nz, 1e-9)
+    }
+
+    @Test
+    fun savesAndReloadsLockedPlaneAcrossRestarts() {
+        val solver = AutoLaserPlane()
+        val rng = Random(77)
+        repeat(8) {
+            val pts = synthPlaneFrame(0.985, 0.01, 0.172, -92.0, 200.0, 400.0, 200, noiseMm = 1.5, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(pts, 200)
+        }
+        val locked = solver.lockedPlane!!
+        val tmp = java.io.File.createTempFile("auto_laser_plane_test", ".json")
+        try {
+            assertTrue(solver.saveToFile(tmp))
+            val restoredSolver = AutoLaserPlane()
+            val reloaded = restoredSolver.loadFromFile(tmp)
+            assertNotNull(reloaded)
+            assertEquals(locked.baselineMm, reloaded!!.baselineMm, 1e-6)
+            assertEquals(locked.nx, reloaded.nx, 1e-6)
+            assertEquals(locked.ny, reloaded.ny, 1e-6)
+            assertEquals(locked.nz, reloaded.nz, 1e-6)
+        } finally {
+            tmp.delete()
+        }
     }
 }

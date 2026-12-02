@@ -235,10 +235,38 @@ class StereoDepthEngine {
             }
             if (n < 6) return null
             zs.sort(0, n)
-            // Use 15th..55th percentile to lock onto the foreground object and ignore distant table/wall.
-            val zNear = zs[(n * 15) / 100]
-            val zFar = zs[(n * 55) / 100].coerceAtMost(zNear + 0.25f)
-            val zMed = zs[(n * 30) / 100]
+            // Find the nearest dense foreground cluster so a 23 cm box always beats a 63 cm back wall.
+            val start = if (n >= 16) max(2, n / 20) else 0
+            val minCluster = max(4, (n * 12) / 100)
+            var clusterStart = start
+            var clusterEnd = n
+            var found = false
+            var j = start
+            for (i in start until n) {
+                val z0 = zs[i]
+                val limit = z0 + max(0.06f, z0 * 0.22f)
+                if (j < i) j = i
+                while (j < n && zs[j] <= limit) j++
+                if (j - i >= minCluster) {
+                    clusterStart = i
+                    clusterEnd = j
+                    found = true
+                    break
+                }
+            }
+            val zNear: Float
+            val zFar: Float
+            val zMed: Float
+            if (found) {
+                val len = clusterEnd - clusterStart
+                zNear = zs[clusterStart + (len * 15) / 100]
+                zFar = zs[clusterStart + (len * 85) / 100].coerceAtMost(zNear + 0.18f)
+                zMed = zs[clusterStart + len / 2]
+            } else {
+                zNear = zs[(n * 15) / 100]
+                zFar = zs[(n * 45) / 100].coerceAtMost(zNear + 0.18f)
+                zMed = zs[(n * 25) / 100]
+            }
             return harmonicFocusDiopters(zNear, zFar, maxDiopters) to zMed
         }
 

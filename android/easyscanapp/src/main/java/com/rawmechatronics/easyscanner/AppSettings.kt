@@ -41,6 +41,8 @@ data class AppSettings(
     /** Pause laser & keyframe recording automatically outside calibrated focus ± [captureToleranceCm]. */
     val captureRangeEnabled: Boolean,
     val captureToleranceCm: Int,
+    /** Drop laser points farther than this distance (cm) to reject background room walls (110 = full range). */
+    val laserMaxDepthCm: Int = DEFAULT_LASER_MAX_DEPTH_CM,
     /** Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker settings. */
     val tagTrackerEnabled: Boolean = false,
     val tagTurntableOnly: Boolean = false,
@@ -215,6 +217,7 @@ data class AppSettings(
                 boardConfirmed = p.getString("board_confirmed", null),
                 captureRangeEnabled = p.getBoolean("capture_range_enabled", true),
                 captureToleranceCm = p.getInt("capture_tolerance_cm", 12).coerceIn(4, 40),
+                laserMaxDepthCm = p.getInt("laser_max_depth_cm", DEFAULT_LASER_MAX_DEPTH_CM).coerceIn(25, 110),
                 tagTrackerEnabled = p.getBoolean("tag_tracker_enabled", false),
                 tagTurntableOnly = p.getBoolean("tag_turntable_only", false),
                 tagSizeMm = dbl("tag_size_mm", TagSheetPdf.DEFAULT_TAG_SIZE_MM).coerceIn(4.0, 200.0),
@@ -237,11 +240,26 @@ data class AppSettings(
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
+        const val DEFAULT_LASER_MAX_DEPTH_CM = 55
 
-        fun saveCaptureRange(ctx: Context, enabled: Boolean, toleranceCm: Int) {
-            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+        fun saveCaptureRange(
+            ctx: Context,
+            enabled: Boolean,
+            toleranceCm: Int,
+            laserMaxDepthCm: Int? = null,
+        ) {
+            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("capture_range_enabled", enabled)
                 .putInt("capture_tolerance_cm", toleranceCm.coerceIn(4, 40))
+            if (laserMaxDepthCm != null) {
+                ed.putInt("laser_max_depth_cm", laserMaxDepthCm.coerceIn(25, 110))
+            }
+            ed.apply()
+        }
+
+        fun saveLaserMaxDepthCm(ctx: Context, maxDepthCm: Int) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putInt("laser_max_depth_cm", maxDepthCm.coerceIn(25, 110))
                 .apply()
         }
 

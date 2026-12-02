@@ -508,8 +508,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             status("Laser AF: aim the laser stripe at the object first")
             return false
         }
+        val targetCm = (100f / laserD).roundToInt().coerceIn(8, 200)
+        val clipCm = (targetCm + 22).coerceIn(30, 95)
+        AppSettings.saveLaserMaxDepthCm(this, clipCm)
         lockFocus(laserD)
-        status("Laser AF locked at ${focusText(laserD)}")
+        status("Laser AF locked at ${focusText(laserD)} · wall clip ≤${clipCm} cm")
         renderWizard()
         return true
     }
@@ -1173,7 +1176,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         liveMesh.stereoHybridFusionEnabled = false
         stereoDepth.enabled = false
         processor.lastStereoLaser = null
-        processor.autoLaserPlane.reset()
+        if (rig != null) {
+            processor.loadSavedAutoLaserPlane()
+        } else {
+            processor.autoLaserPlane.reset()
+        }
         // Sync VIO camera model (Wide vs 120° Ultrawide) if Settings changed while away.
         ensureVio()
 
@@ -1715,6 +1722,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val st = settings ?: return
         var enabled = st.captureRangeEnabled
         var tolCm = st.captureToleranceCm
+        var maxDepthCm = st.laserMaxDepthCm
         val targetMm = focusTargetMm() ?: 380.0
         val targetCm = (targetMm / 10.0).roundToInt()
         val targetDiopters = 1000.0 / targetMm
@@ -1740,6 +1748,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             max = 36 // 4..40 cm
             progress = (tolCm - 4).coerceIn(0, 36)
         }
+        val clipLabel = TextView(this).apply {
+            setPadding(0, pad / 2, 0, 4)
+        }
+        val clipSeek = android.widget.SeekBar(this).apply {
+            max = 85 // 25..110 cm
+            progress = (maxDepthCm - 25).coerceIn(0, 85)
+        }
         val note = TextView(this).apply {
             textSize = 12f
             setPadding(0, pad / 2, 0, 0)
@@ -1748,10 +1763,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val lo = (targetCm - tolCm).coerceAtLeast(8)
             val hi = targetCm + tolCm
             tolLabel.text = "Allowed tolerance: ±$tolCm cm  ($lo–$hi cm)"
-            note.text = if (enabled) {
-                "Captures only when the 7-frame smoothed distance is within $lo–$hi cm."
+            clipLabel.text = if (maxDepthCm >= 110) {
+                "Background wall clip: Off (up to 110 cm)"
             } else {
-                "Gate disabled — all distances are recorded (indicator stays visible)."
+                "Background wall clip: drop laser > $maxDepthCm cm"
+            }
+            note.text = if (enabled) {
+                "Captures when foreground cluster is within $lo–$hi cm; ignores walls beyond $maxDepthCm cm."
+            } else {
+                "Range pause disabled — laser points past $maxDepthCm cm are still clipped."
             }
         }
         toggle.setOnCheckedChangeListener { _, checked ->
@@ -1766,18 +1786,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
             override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
         })
+        clipSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                maxDepthCm = 25 + p
+                syncLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
         syncLabels()
         layout.addView(focusHeader)
         layout.addView(toggle)
         layout.addView(tolLabel)
         layout.addView(tolSeek)
+        layout.addView(clipLabel)
+        layout.addView(clipSeek)
         layout.addView(note)
 
         val dlg = AlertDialog.Builder(this)
             .setTitle(if (!expert && wizard.step == Step.FUSION) "Fusion capture settings" else "Focus capture range")
             .setView(layout)
             .setPositiveButton("Apply") { _, _ ->
-                AppSettings.saveCaptureRange(this, enabled, tolCm)
+                AppSettings.saveCaptureRange(this, enabled, tolCm, maxDepthCm)
                 applySettingsLive()
                 renderWizard()
             }
@@ -1793,6 +1823,22 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
             layout.addView(laserAfBtn)
+
+            val relockBtn = Button(this).apply {
+                val ap = processor.autoLaserPlane.lockedPlane
+                text = if (ap != null) {
+                    "Re-lock laser plane (now %.0f mm)".format(Locale.US, ap.baselineMm)
+                } else {
+                    "Re-lock laser plane"
+                }
+                setOnClickListener {
+                    dlg.dismiss()
+                    processor.clearAutoLaserPlane()
+                    status("Laser plane cleared — sweep across object (15–45 cm) to lock")
+                    renderWizard()
+                }
+            }
+            layout.addView(relockBtn)
         }
 
         if (!expert && wizard.step == Step.FUSION && info?.stillSizes?.isNotEmpty() == true) {
@@ -2325,14 +2371,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val sl = processor.lastStereoLaser
                     val ap = processor.autoLaserPlane.lockedPlane
                     val slStr = when {
+                        ap != null && processor.recordingActive ->
+                            " · Plane %.0fmm (LOCKED)".format(Locale.US, ap.baselineMm)
                         ap != null ->
-                            " · AutoPlane %.0fmm (±%.1fmm)".format(Locale.US, ap.baselineMm, ap.residualMadMm)
+                            " · Plane %.0fmm (±%.1fmm)".format(Locale.US, ap.baselineMm, ap.residualMadMm)
                         sl != null && sl.planeDeltaMedianMm.isFinite() ->
                             " · Stereo ${sl.pointCount} pts (Δ%+.1f mm)".format(Locale.US, sl.planeDeltaMedianMm)
                         sl != null && sl.pointCount > 0 ->
                             " · Stereo ${sl.pointCount} pts (fitting plane…)"
                         else -> ""
                     }
+                    val clipStr = if (st.laserMaxDepthCm < 110) " · Clip ≤${st.laserMaxDepthCm}cm" else ""
                     val depthStr = if (st.stereoDepthEnabled) {
                         val fg = stereoDepth.freshSnapshot(maxAgeMs = 1000L)?.foreground
                         val vol = stereoDepth.lockedVolume
@@ -2351,7 +2400,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         vio?.stereoVioCamera != null -> "UW-VIO"
                         else -> "Wide-VIO"
                     }
-                    " · Stereo %.1fmm (%s)%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, depthStr)
+                    " · Stereo %.1fmm (%s)%s%s%s".format(Locale.US, rig.baselineMm, vioTag, slStr, clipStr, depthStr)
                 } ?: ""
                 val focusNote = if (st.manualFocus) "Focus $targetCm cm ($loCm–$hiCm cm)" else "Autofocus"
                 val line2 = if (isLaserOnly) {

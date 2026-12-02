@@ -64,7 +64,7 @@ class CaptureRangeGate(
         }
         if (count >= 3) {
             zScratch.sort(0, count)
-            return zScratch[count / 2] to "laser"
+            return nearestClusterDepthMm(zScratch, count) to "laser"
         }
         if (r.flag(FrameResult.H.DETECTED)) {
             val d = r[FrameResult.H.DISTANCE].toDouble()
@@ -191,5 +191,34 @@ class CaptureRangeGate(
         val count = n - 2 * trim
         for (i in trim until n - trim) sum += sortBuf[i]
         return sum / count
+    }
+
+    companion object {
+        /**
+         * Finds the median depth (mm) of the nearest dense foreground cluster in a sorted
+         * depth array [sorted]`[0 until count]`.
+         *
+         * This prevents a distant room wall (e.g. 63 cm covering >50% of the laser stripe)
+         * from overriding a closer scanned object (e.g. 23 cm covering 20–40% of the stripe),
+         * while still trimming 1–2 stray specular near-outliers.
+         */
+        fun nearestClusterDepthMm(sorted: DoubleArray, count: Int): Double {
+            if (count <= 0) return Double.NaN
+            if (count < 8) return sorted[count / 2]
+            val start = maxOf(2, count / 20)
+            val minCluster = maxOf(6, (count * 12) / 100)
+            var j = start
+            for (i in start until count) {
+                val z0 = sorted[i]
+                val limit = z0 + maxOf(55.0, z0 * 0.18)
+                if (j < i) j = i
+                while (j < count && sorted[j] <= limit) j++
+                val clusterLen = j - i
+                if (clusterLen >= minCluster) {
+                    return sorted[i + clusterLen / 2]
+                }
+            }
+            return sorted[(count * 20) / 100]
+        }
     }
 }

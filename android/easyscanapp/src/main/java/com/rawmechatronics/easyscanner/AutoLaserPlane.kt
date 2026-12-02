@@ -1,5 +1,7 @@
 package com.rawmechatronics.easyscanner
 
+import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -65,19 +67,90 @@ class AutoLaserPlane {
         driftStrikeCount = 0
     }
 
+    /** Seeds a previously locked rigid laser plane (e.g. loaded from disk across app restarts). */
+    fun seedPlane(model: PlaneModel) {
+        val len = sqrt(model.nx * model.nx + model.ny * model.ny + model.nz * model.nz)
+        if (!len.isFinite() || len < 1e-6 || !model.dMm.isFinite()) return
+        var nx = model.nx / len
+        var ny = model.ny / len
+        var nz = model.nz / len
+        var d = model.dMm / len
+        if (d > 0.0) {
+            nx = -nx; ny = -ny; nz = -nz; d = -d
+        }
+        if (-d < MIN_BASELINE_MM || -d > MAX_BASELINE_MM) return
+        reset()
+        lockedPlane = model.copy(nx = nx, ny = ny, nz = nz, dMm = d)
+    }
+
+    fun loadFromFile(file: File): PlaneModel? {
+        if (!file.isFile) return null
+        return runCatching {
+            val text = file.readText()
+            fun num(key: String): Double? {
+                val m = Regex(""""$key"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""").find(text)
+                return m?.groupValues?.get(1)?.toDoubleOrNull()
+            }
+            val nx = num("nx") ?: return null
+            val ny = num("ny") ?: return null
+            val nz = num("nz") ?: return null
+            val dMm = num("d_mm") ?: return null
+            val mad = num("residual_mad_mm") ?: 1.5
+            val inliers = num("inlier_count")?.toInt() ?: MIN_INLIERS
+            val zSpan = num("z_span_mm") ?: MIN_Z_SPAN_MM
+            val m = PlaneModel(nx, ny, nz, dMm, mad, inliers, zSpan)
+            seedPlane(m)
+            lockedPlane
+        }.getOrNull()
+    }
+
+    fun saveToFile(file: File): Boolean {
+        val p = lockedPlane ?: return false
+        return runCatching {
+            val json = buildString {
+                append("{\n")
+                append(String.format(Locale.US, "  \"nx\": %.9f,\n", p.nx))
+                append(String.format(Locale.US, "  \"ny\": %.9f,\n", p.ny))
+                append(String.format(Locale.US, "  \"nz\": %.9f,\n", p.nz))
+                append(String.format(Locale.US, "  \"d_mm\": %.6f,\n", p.dMm))
+                append(String.format(Locale.US, "  \"baseline_mm\": %.6f,\n", p.baselineMm))
+                append(String.format(Locale.US, "  \"residual_mad_mm\": %.6f,\n", p.residualMadMm))
+                append("  \"inlier_count\": ${p.inlierCount},\n")
+                append(String.format(Locale.US, "  \"z_span_mm\": %.4f\n", p.zSpanMm))
+                append("}\n")
+            }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(json)
+            if (!tmp.renameTo(file)) {
+                file.writeText(json)
+                tmp.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     /**
      * Feeds newly triangulated Wide-frame stereo laser points (`[x0, y0, z0, ...]`, mm)
      * into the depth-binned reservoir, attempts RANSAC lock when depth span is sufficient,
-     * and monitors an already-locked plane for physical bumps or refines it smoothly.
+     * and monitors an already-locked plane for physical bumps while idle.
+     *
+     * When [allowRefit] is `false` (during active scan recording), an already-locked plane is
+     * strictly frozen so sweeping onto far walls or reflections can never unlock or alter it mid-scan.
      */
-    fun feedStereoPoints(pointsWideMm: FloatArray, count: Int): PlaneModel? {
-        if (count < 16 || pointsWideMm.size < count * 3) return lockedPlane
+    fun feedStereoPoints(
+        pointsWideMm: FloatArray,
+        count: Int,
+        allowRefit: Boolean = true,
+    ): PlaneModel? {
+        val cur = lockedPlane
+        if (cur != null && !allowRefit) return cur
+        if (count < 16 || pointsWideMm.size < count * 3) return cur
         framesSeen++
 
-        val cur = lockedPlane
         if (cur != null) {
-            // Check live stereo points against the locked plane every frame to detect laser bumps.
-            val medErr = medianAbsPlaneError(cur, pointsWideMm, count)
+            // Only evaluate drift on frames with strong close-range stereo coverage so far walls
+            // or sparse reflections never trigger a false unlock.
+            val medErr = medianAbsPlaneError(cur, pointsWideMm, count, minSamples = MIN_DRIFT_SAMPLES)
             if (medErr.isFinite() && medErr > DRIFT_UNLOCK_MM) {
                 driftStrikeCount++
                 if (driftStrikeCount >= DRIFT_STRIKES_TO_UNLOCK) {
@@ -86,10 +159,10 @@ class AutoLaserPlane {
                     return trySolveAndUpdate()
                 }
                 return cur
-            } else {
+            } else if (medErr.isFinite()) {
                 driftStrikeCount = 0
             }
-            // Gently enrich depth bins and refine periodically to tighten accuracy as more depths appear.
+            // Gently enrich depth bins and refine periodically while idle to tighten accuracy.
             if (framesSeen % 4 == 0) {
                 ingestPoints(pointsWideMm, count, maxTake = 48)
             }
@@ -303,7 +376,12 @@ class AutoLaserPlane {
         return model
     }
 
-    private fun medianAbsPlaneError(p: PlaneModel, pts: FloatArray, count: Int): Double {
+    private fun medianAbsPlaneError(
+        p: PlaneModel,
+        pts: FloatArray,
+        count: Int,
+        minSamples: Int = 12,
+    ): Double {
         val sampleN = min(count, 160)
         val step = max(1, count / sampleN)
         val errs = DoubleArray(sampleN)
@@ -318,7 +396,7 @@ class AutoLaserPlane {
             }
             i += step
         }
-        if (n < 12) return Double.NaN
+        if (n < minSamples) return Double.NaN
         errs.sort(0, n)
         return errs[n / 2]
     }
@@ -390,10 +468,10 @@ class AutoLaserPlane {
     }
 
     companion object {
-        // Fit the rigid laser plane strictly from close-range stereo points (150..550 mm) where
+        // Fit the rigid laser plane strictly from close-range stereo points (140..500 mm) where
         // 15 mm stereo disparity is high-SNR; once locked, ray-plane intersection covers 80..1100 mm.
-        private const val MIN_Z_MM = 150.0
-        private const val MAX_Z_MM = 550.0
+        private const val MIN_Z_MM = 140.0
+        private const val MAX_Z_MM = 500.0
         private const val BIN_WIDTH_MM = 20.0
         private const val MAX_PER_BIN = 45
         private const val MIN_FRAMES_TO_LOCK = 4
@@ -408,7 +486,8 @@ class AutoLaserPlane {
         private const val MAX_LOCK_MAD_MM = 2.8
         private const val MIN_BASELINE_MM = 15.0
         private const val MAX_BASELINE_MM = 450.0
-        private const val DRIFT_UNLOCK_MM = 12.0
-        private const val DRIFT_STRIKES_TO_UNLOCK = 5
+        private const val MIN_DRIFT_SAMPLES = 36
+        private const val DRIFT_UNLOCK_MM = 18.0
+        private const val DRIFT_STRIKES_TO_UNLOCK = 8
     }
 }
