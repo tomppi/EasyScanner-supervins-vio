@@ -102,7 +102,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val targetTracker = TargetTracker3D()
     /** Multi-depth VCM focus-sweep controller & optical DOF sharpness filter. */
     val focusSweep = FocusSweepController()
-    @Volatile var actualFocusDioptersProvider: (() -> Float)? = null
+    @Volatile var actualFocusDioptersProvider: ((Long) -> Float)? = null
     @Volatile var maxFocusDiopters: Float = 10.0f
     @Volatile var wideFocalLengthMm: Float = 5.4f
     @Volatile var refFocusDiopters: Float = Float.NaN
@@ -866,7 +866,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (boxAutofocusEnabled) {
                 updateBoxAf(targetUpdate)
             } else if (focusSweep.enabled) {
-                runFocusSweepPass(out, img.timestamp)
+                runFocusSweepPass(out, img.timestamp, haveVioTwist)
             } else {
                 updateLiveLaserAf(out)
             }
@@ -1019,9 +1019,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val wCy = out[FrameResult.H.CY].toDouble()
         if (!wFxBase.isFinite() || wFxBase <= 10.0 || !wFyBase.isFinite() || wFyBase <= 10.0) return
 
-        // Compensate thin-lens focus breathing so multi-depth slices (e.g. 20 cm vs 25 cm during
-        // Focus Sweep or live Laser AF) stay aligned to < 0.2 mm with zero scale seam.
-        val actualFocusD = actualFocusDioptersProvider?.invoke()?.toDouble() ?: Double.NaN
+        // Compensate thin-lens focus breathing using the timestamp-matched physical lens focus so
+        // multi-depth slices stay aligned to < 0.2 mm with zero forward/reverse sweep seam.
+        val actualFocusD = actualFocusDioptersProvider?.invoke(wideTsNs)?.toDouble() ?: Double.NaN
         val refD = refFocusDiopters.toDouble()
         val breathScale = if (actualFocusD.isFinite() && refD.isFinite()) {
             FocusSweepController.focusBreathingScale(actualFocusD, refD, wideFocalLengthMm.toDouble())
@@ -1234,8 +1234,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    /** Detects all distinct depths on the live laser line, drives focus sweep only when multi-depth, and applies DOF sharpness gate. */
-    private fun runFocusSweepPass(out: FrameResult, timestampNs: Long) {
+    /** Detects all distinct depths on the live laser line, drives focus sweep only when multi-depth, and applies dynamic DOF sharpness gate. */
+    private fun runFocusSweepPass(out: FrameResult, timestampNs: Long, haveVioTwist: Boolean) {
         var camOff = -1
         var camCount = 0
         out.forEachLayer { kind, stride, count, offset ->
@@ -1247,13 +1247,29 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val slice = if (camOff >= 0 && camCount > 0) {
             FloatArray(camCount * 3).also { System.arraycopy(out.data, camOff, it, 0, camCount * 3) }
         } else null
-        val actualD = actualFocusDioptersProvider?.invoke() ?: Float.NaN
+        val actualD = actualFocusDioptersProvider?.invoke(timestampNs) ?: Float.NaN
+        val handSpeed = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
+            kotlin.math.sqrt(
+                frameVelCam[0] * frameVelCam[0] +
+                    frameVelCam[1] * frameVelCam[1] +
+                    frameVelCam[2] * frameVelCam[2],
+            )
+        } else Double.NaN
+        val handOmega = if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
+            kotlin.math.sqrt(
+                frameOmegaCam[0] * frameOmegaCam[0] +
+                    frameOmegaCam[1] * frameOmegaCam[1] +
+                    frameOmegaCam[2] * frameOmegaCam[2],
+            )
+        } else Double.NaN
         val st = focusSweep.update(
             nowNs = timestampNs,
             laserCamMm = slice,
             laserCount = camCount,
             maxDiopters = maxFocusDiopters,
             actualLensDiopters = actualD,
+            handSpeedMps = handSpeed,
+            handOmegaRadps = handOmega,
         )
         focusSweepListener?.invoke(st)
         if (st.sweeping && camOff >= 0 && camCount > 0) {

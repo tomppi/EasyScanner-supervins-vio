@@ -241,7 +241,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 camera.updateTrackingFocus(cx, cy, hw, hh, boxD)
             }
         }
-        processor.actualFocusDioptersProvider = { camera.focusDiopters ?: Float.NaN }
+        processor.actualFocusDioptersProvider = { tsNs -> camera.focusDioptersAt(tsNs) }
         processor.focusSweepListener = { sw ->
             if (!processor.boxAutofocusEnabled && sw.enabled && sw.targetDiopters.isFinite()) {
                 camera.clearLiveLaserFocus()
@@ -1291,6 +1291,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.sensorOrientation = inf.sensorOrientation
         processor.maxFocusDiopters = inf.maxDiopters.takeIf { it > 1f } ?: 10f
         processor.wideFocalLengthMm = inf.focalLengthMm
+        processor.focusSweep.configureOptics(
+            focalLengthMm = inf.focalLengthMm.toDouble(),
+            apertureFNumber = inf.apertureFNumber.toDouble(),
+            sensorWidthMm = inf.sensorWidthMm.toDouble(),
+            analysisWidthPx = analysisSize?.let { maxOf(it.width, it.height) } ?: 960,
+        )
 
         processor.configure(st.nativeConfig(inf))
         val sizes = inf.analysisSizes
@@ -3086,7 +3092,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         "Box AF (region)"
                     processor.boxAutofocusEnabled ->
                         "Box AF (place 3D box)"
-                    sw.enabled && sw.sweeping -> "Laser Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm · ${sw.detectedDepthBins} depths)"
+                    sw.enabled && sw.sweeping -> "Laser Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm · ±%.2fD · ${sw.detectedDepthBins} depths)".format(Locale.US, sw.activeDofHalfBandD)
                     sw.enabled && sw.detectedDepthBins > 0 -> "Laser AF ${sw.activeCm} cm (1 depth · no sweep)"
                     sw.enabled -> "Laser Sweep (waiting for laser)"
                     processor.liveLaserAfEnabled && liveLaserD.isFinite() && liveLaserD > 0.2f ->

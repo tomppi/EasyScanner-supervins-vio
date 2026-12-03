@@ -38,6 +38,8 @@ class FocusSweepController {
         val nearDiopters: Float,
         /** Normalized sweep position `0.0` (far) .. `1.0` (near). */
         val sweepFrac: Float,
+        /** Dynamically adapted optical DOF half-band (diopters) used for sharpness gating on this frame. */
+        val activeDofHalfBandD: Float = DEFAULT_DOF_HALF_BAND_D.toFloat(),
     ) {
         val nearCm: Int get() = if (nearDiopters > 0.1f) (100f / nearDiopters).toInt() else 0
         val farCm: Int get() = if (farDiopters > 0.1f) (100f / farDiopters).toInt() else 0
@@ -60,11 +62,17 @@ class FocusSweepController {
     @Volatile
     var farCm: Int = DEFAULT_FAR_CM
 
-    /** Half-width of the sharp optical DOF slice around active focus (diopters). */
+    /** Half-width of the sharp optical DOF slice around active focus (diopters; dynamically adapted on the fly). */
     @Volatile
     var dofHalfBandD: Double = DEFAULT_DOF_HALF_BAND_D
 
-    /** Focus sweep speed in diopters per second (`0.5..8.0 D/s`, default `3.0 D/s`). */
+    /** Camera optical parameters for automatic per-lens DOF calculation (set from CameraInfo). */
+    @Volatile var lensFocalLengthMm: Double = 5.4
+    @Volatile var lensApertureFNumber: Double = 1.8
+    @Volatile var sensorWidthMm: Double = 7.5
+    @Volatile var analysisWidthPx: Int = 960
+
+    /** Focus sweep speed in diopters per second (`0.5..12.0 D/s`, default `3.0 D/s`). */
     @Volatile
     var sweepRateDps: Double = DEFAULT_SWEEP_RATE_DPS
 
@@ -80,6 +88,20 @@ class FocusSweepController {
     private var lastUpdateNs: Long = -1L
     private var lastCommandedD: Double = Double.NaN
     private var prevCommandedD: Double = Double.NaN
+    private var smoothedDynamicDofD: Double = Double.NaN
+
+    fun configureOptics(
+        focalLengthMm: Double,
+        apertureFNumber: Double,
+        sensorWidthMm: Double,
+        analysisWidthPx: Int,
+    ) {
+        if (focalLengthMm.isFinite() && focalLengthMm in 1.5..25.0) lensFocalLengthMm = focalLengthMm
+        if (apertureFNumber.isFinite() && apertureFNumber in 0.7..16.0) lensApertureFNumber = apertureFNumber
+        if (sensorWidthMm.isFinite() && sensorWidthMm in 1.5..40.0) this.sensorWidthMm = sensorWidthMm
+        if (analysisWidthPx >= 320) this.analysisWidthPx = analysisWidthPx
+        smoothedDynamicDofD = Double.NaN
+    }
 
     fun reset() {
         binCounts.fill(0)
@@ -89,6 +111,7 @@ class FocusSweepController {
         lastUpdateNs = -1L
         lastCommandedD = Double.NaN
         prevCommandedD = Double.NaN
+        smoothedDynamicDofD = Double.NaN
         latest = State(enabled, false, 0, Float.NaN, Float.NaN, Float.NaN, Float.NaN, 0.5f)
     }
 
@@ -96,7 +119,9 @@ class FocusSweepController {
      * Detects all distinct depths currently on the laser line and advances focus accordingly:
      * - 0 laser depths -> idle (`targetDiopters = NaN`, zero lens movement).
      * - 1 laser depth  -> holds steady Live Laser AF at that depth (`sweeping = false`).
-     * - 2+ laser depths spanning `>= 0.35 D` -> sweeps strictly through `[farDetectedD ↔ nearDetectedD]`.
+     * - 2+ laser depths spanning `>= 0.35 D` -> sweeps strictly through `[farDetectedD ↔ nearDetectedD]`
+     *   and dynamically adapts the optical DOF sharpness slice to the camera lens, sweep speed,
+     *   hand velocity, and detected depth span.
      */
     fun update(
         nowNs: Long,
@@ -104,6 +129,8 @@ class FocusSweepController {
         laserCount: Int,
         maxDiopters: Float = 10.0f,
         actualLensDiopters: Float = Float.NaN,
+        handSpeedMps: Double = Double.NaN,
+        handOmegaRadps: Double = Double.NaN,
     ): State {
         if (!enabled) {
             val off = State(false, false, 0, Float.NaN, Float.NaN, Float.NaN, Float.NaN, 0.5f)
@@ -212,6 +239,25 @@ class FocusSweepController {
         prevCommandedD = if (lastCommandedD.isFinite()) lastCommandedD else targetD
         lastCommandedD = targetD
 
+        val opticalBaseD = opticalDofHalfBandD(
+            focalLengthMm = lensFocalLengthMm,
+            apertureFNumber = lensApertureFNumber,
+            sensorWidthMm = sensorWidthMm,
+            analysisWidthPx = analysisWidthPx,
+        )
+        val rawDynamicDofD = computeDynamicDofHalfBandD(
+            opticalBaseD = opticalBaseD,
+            sweepRateDps = sweepRateDps,
+            dtSec = dtSec,
+            spanD = spanD,
+            handSpeedMps = handSpeedMps,
+            handOmegaRadps = handOmegaRadps,
+        )
+        smoothedDynamicDofD = if (smoothedDynamicDofD.isFinite()) {
+            smoothedDynamicDofD * 0.80 + rawDynamicDofD * 0.20
+        } else rawDynamicDofD
+        dofHalfBandD = smoothedDynamicDofD
+
         val st = State(
             enabled = true,
             sweeping = sweepingActive,
@@ -221,6 +267,7 @@ class FocusSweepController {
             farDiopters = detFarD.toFloat(),
             nearDiopters = detNearD.toFloat(),
             sweepFrac = sweepFrac.toFloat(),
+            activeDofHalfBandD = smoothedDynamicDofD.toFloat(),
         )
         latest = st
         return st
@@ -228,8 +275,8 @@ class FocusSweepController {
 
     /**
      * When actively sweeping across multiple detected laser depths, keeps only laser points whose
-     * 3D depth falls inside the sharp optical Depth-of-Field slice (`±0.45 D`) around the frame's
-     * actual physical lens focus distance.
+     * 3D depth falls inside the dynamically adapted optical Depth-of-Field slice around the frame's
+     * timestamp-matched physical lens focus distance.
      *
      * Returns `-1` (pass-through) whenever not sweeping (e.g. single-depth surface or disabled).
      */
@@ -242,7 +289,7 @@ class FocusSweepController {
         val st = latest
         if (!st.enabled || !st.sweeping || !st.activeFocusDiopters.isFinite() || srcCount <= 0) return -1
         val focusD = st.activeFocusDiopters.toDouble()
-        val tolD = dofHalfBandD.coerceIn(0.20, 1.50)
+        val tolD = st.activeDofHalfBandD.toDouble().coerceIn(MIN_DOF_HALF_BAND_D, MAX_DOF_HALF_BAND_D)
         var kept = 0
         for (i in 0 until srcCount) {
             val b = srcOffset + i * 3
@@ -274,7 +321,71 @@ class FocusSweepController {
         const val SWEEP_STOP_SPAN_D = 0.22
         const val SWEEP_END_PAD_D = 0.08
         const val DEFAULT_DOF_HALF_BAND_D = 0.45
+        const val MIN_DOF_HALF_BAND_D = 0.22
+        const val MAX_DOF_HALF_BAND_D = 0.85
+        const val COC_ANALYSIS_PX = 0.85
         const val DEFAULT_SWEEP_RATE_DPS = 3.0
+
+        /**
+         * Physical thin-lens optical Depth-of-Field half-band (diopters) for a sub-pixel
+         * circle of confusion (`COC_ANALYSIS_PX` analysis pixels):
+         * `ΔD_opt = (c_mm * N) / f_mm^2 * 1000`.
+         */
+        fun opticalDofHalfBandD(
+            focalLengthMm: Double = 5.4,
+            apertureFNumber: Double = 1.8,
+            sensorWidthMm: Double = 7.5,
+            analysisWidthPx: Int = 960,
+        ): Double {
+            if (!focalLengthMm.isFinite() || focalLengthMm !in 1.5..25.0 ||
+                !apertureFNumber.isFinite() || apertureFNumber !in 0.7..16.0 ||
+                !sensorWidthMm.isFinite() || sensorWidthMm !in 1.5..40.0
+            ) return DEFAULT_DOF_HALF_BAND_D
+            val pitchMm = sensorWidthMm / analysisWidthPx.coerceAtLeast(320).toDouble()
+            val cocMm = COC_ANALYSIS_PX * pitchMm
+            val dofD = (1000.0 * cocMm * apertureFNumber) / (focalLengthMm * focalLengthMm)
+            return dofD.coerceIn(MIN_DOF_HALF_BAND_D, 0.70)
+        }
+
+        /**
+         * Dynamically adapts the optical DOF sharpness slice on the fly from:
+         * 1. Camera optical base DOF (`opticalBaseD`)
+         * 2. Hand motion from VIO (`handSpeedMps`, `handOmegaRadps`) — tightens when steady, widens when orbiting fast
+         * 3. Sweep-speed frame-to-frame overlap (`sweepRateDps * dtSec`) — guarantees zero striped gaps at high sweep speeds
+         * 4. Detected depth span (`spanD`) — keeps shallow indents dense while staying crisp on deep cavities
+         */
+        fun computeDynamicDofHalfBandD(
+            opticalBaseD: Double,
+            sweepRateDps: Double,
+            dtSec: Double,
+            spanD: Double,
+            handSpeedMps: Double = Double.NaN,
+            handOmegaRadps: Double = Double.NaN,
+        ): Double {
+            val base = if (opticalBaseD.isFinite()) opticalBaseD.coerceIn(MIN_DOF_HALF_BAND_D, 0.70) else DEFAULT_DOF_HALF_BAND_D
+            val motionFrac = if (handSpeedMps.isFinite() || handOmegaRadps.isFinite()) {
+                val vNorm = if (handSpeedMps.isFinite()) (abs(handSpeedMps) / 0.18).coerceIn(0.0, 1.0) else 0.0
+                val wNorm = if (handOmegaRadps.isFinite()) (abs(handOmegaRadps) / 0.75).coerceIn(0.0, 1.0) else 0.0
+                max(vNorm, wNorm)
+            } else {
+                0.35 // neutral ~1.0x when VIO velocity is unavailable
+            }
+            val motionScale = 0.78 + 0.67 * motionFrac // 0.78x steady -> 1.45x fast handheld motion
+            var target = base * motionScale
+
+            // Frame-overlap guard: consecutive 30 FPS sweep frames must overlap cleanly.
+            val sweepStepD = sweepRateDps.coerceIn(0.5, 12.0) * dtSec.coerceIn(0.005, 0.10)
+            val overlapFloor = 0.85 * sweepStepD + 0.18
+            if (target < overlapFloor) target = overlapFloor
+
+            // Shallow-indent density guard: don't discard half the stripe on a mild <= 0.90 D ramp.
+            if (spanD.isFinite() && spanD in 0.30..0.90) {
+                val shallowFloor = 0.55 * spanD
+                if (target < shallowFloor) target = shallowFloor
+            }
+
+            return target.coerceIn(MIN_DOF_HALF_BAND_D, MAX_DOF_HALF_BAND_D)
+        }
 
         /**
          * Thin-lens focus-breathing focal-length scale factor:
@@ -292,5 +403,105 @@ class FocusSweepController {
             val scale = (1.0 + fM * actualDiopters) / (1.0 + fM * refDiopters)
             return scale.coerceIn(0.95, 1.05)
         }
+    }
+}
+
+/**
+ * Thread-safe timestamp-indexed ring buffer of Camera2 `(SENSOR_TIMESTAMP_NS -> LENS_FOCUS_DISTANCE)`
+ * for zero-lag per-frame focus matching across `ImageReader` and `TotalCaptureResult`.
+ */
+class FocusHistory(private val capacity: Int = 32) {
+    private val timestamps = LongArray(capacity)
+    private val diopters = FloatArray(capacity)
+    private var count = 0
+    private var head = 0
+
+    @Synchronized
+    fun record(timestampNs: Long, focusDiopters: Float) {
+        if (timestampNs <= 0L || !focusDiopters.isFinite() || focusDiopters < 0f) return
+        timestamps[head] = timestampNs
+        diopters[head] = focusDiopters
+        head = (head + 1) % capacity
+        if (count < capacity) count++
+    }
+
+    @Synchronized
+    fun clear() {
+        count = 0
+        head = 0
+    }
+
+    @Synchronized
+    fun lookup(timestampNs: Long, maxDiopters: Float = 14f): Float {
+        if (count == 0 || timestampNs <= 0L) return Float.NaN
+        var exactIdx = -1
+        var bestExactDiff = EXACT_TOL_NS + 1L
+        var beforeIdx = -1
+        var beforeTs = Long.MIN_VALUE
+        var prevBeforeIdx = -1
+        var prevBeforeTs = Long.MIN_VALUE
+        var afterIdx = -1
+        var afterTs = Long.MAX_VALUE
+        var nearestIdx = -1
+        var nearestDiff = Long.MAX_VALUE
+
+        for (k in 0 until count) {
+            val ts = timestamps[k]
+            val diff = abs(ts - timestampNs)
+            if (diff < nearestDiff) {
+                nearestDiff = diff
+                nearestIdx = k
+            }
+            if (diff <= EXACT_TOL_NS && diff < bestExactDiff) {
+                bestExactDiff = diff
+                exactIdx = k
+            }
+            if (ts <= timestampNs) {
+                if (ts > beforeTs) {
+                    prevBeforeTs = beforeTs
+                    prevBeforeIdx = beforeIdx
+                    beforeTs = ts
+                    beforeIdx = k
+                } else if (ts > prevBeforeTs && ts < beforeTs) {
+                    prevBeforeTs = ts
+                    prevBeforeIdx = k
+                }
+            } else if (ts < afterTs) {
+                afterTs = ts
+                afterIdx = k
+            }
+        }
+
+        if (exactIdx >= 0) return diopters[exactIdx]
+
+        // Interpolate cleanly when bracketed by capture results within 100 ms.
+        if (beforeIdx >= 0 && afterIdx >= 0) {
+            val span = afterTs - beforeTs
+            if (span in 1L..MAX_INTERP_SPAN_NS) {
+                val t = (timestampNs - beforeTs).toDouble() / span.toDouble()
+                return (diopters[beforeIdx] + t * (diopters[afterIdx] - diopters[beforeIdx])).toFloat()
+            }
+        }
+
+        // ImageReader slightly ahead of onCaptureCompleted (<= 45 ms): bounded linear extrapolation.
+        if (beforeIdx >= 0 && afterIdx < 0) {
+            val dtForward = timestampNs - beforeTs
+            if (dtForward in 1L..MAX_EXTRAP_NS && prevBeforeIdx >= 0) {
+                val dtBase = beforeTs - prevBeforeTs
+                if (dtBase in 1_000_000L..80_000_000L) {
+                    val slope = (diopters[beforeIdx] - diopters[prevBeforeIdx]).toDouble() / dtBase.toDouble()
+                    val delta = (slope * dtForward.toDouble()).coerceIn(-0.50, 0.50)
+                    return (diopters[beforeIdx] + delta).toFloat().coerceIn(0f, maxDiopters.coerceAtLeast(1f))
+                }
+            }
+        }
+
+        return if (nearestIdx >= 0 && nearestDiff <= MAX_INTERP_SPAN_NS) diopters[nearestIdx] else Float.NaN
+    }
+
+    companion object {
+        private const val EXACT_TOL_NS = 2_000_000L // 2 ms exact SENSOR_TIMESTAMP match
+        private const val MAX_INTERP_SPAN_NS = 100_000_000L // 100 ms
+        private const val MAX_EXTRAP_NS = 45_000_000L // <= 1.35 frames at 30 FPS
     }
 }

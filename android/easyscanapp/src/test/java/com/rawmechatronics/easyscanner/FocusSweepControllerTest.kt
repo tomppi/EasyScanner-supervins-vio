@@ -104,4 +104,50 @@ class FocusSweepControllerTest {
         assertEquals((1.0 + 0.0054 * 5.0) / (1.0 + 0.0054 * 3.0), scale, 1e-6)
         assertEquals(1.0, FocusSweepController.focusBreathingScale(4.0, 4.0, 5.4), 1e-9)
     }
+
+    @Test
+    fun dynamicDofAdaptsToLensOpticsHandMotionAndSweepSpeed() {
+        val fold5Dof = FocusSweepController.opticalDofHalfBandD(
+            focalLengthMm = 5.4, apertureFNumber = 1.8, sensorWidthMm = 7.5, analysisWidthPx = 960,
+        )
+        val oneInchDof = FocusSweepController.opticalDofHalfBandD(
+            focalLengthMm = 8.7, apertureFNumber = 1.6, sensorWidthMm = 13.2, analysisWidthPx = 960,
+        )
+        assertTrue("Fold5 Wide optical DOF ($fold5Dof) should be in 0.35..0.50 D", fold5Dof in 0.35..0.50)
+        assertTrue("1-inch lens ($oneInchDof) must have shallower optical DOF than Fold5 ($fold5Dof)", oneInchDof < fold5Dof - 0.10)
+
+        // Steady hand tightens DOF for crisp edges; fast hand widens DOF to avoid gaps.
+        val steadyDof = FocusSweepController.computeDynamicDofHalfBandD(
+            opticalBaseD = fold5Dof, sweepRateDps = 3.0, dtSec = 1.0 / 30.0, spanD = 2.5,
+            handSpeedMps = 0.01, handOmegaRadps = 0.02,
+        )
+        val fastHandDof = FocusSweepController.computeDynamicDofHalfBandD(
+            opticalBaseD = fold5Dof, sweepRateDps = 3.0, dtSec = 1.0 / 30.0, spanD = 2.5,
+            handSpeedMps = 0.22, handOmegaRadps = 0.85,
+        )
+        assertTrue("Steady hand ($steadyDof) should be tighter than optical base ($fold5Dof)", steadyDof < fold5Dof)
+        assertTrue("Fast hand ($fastHandDof) should be wider than steady ($steadyDof)", fastHandDof > steadyDof + 0.20)
+
+        // Very fast sweep (12 D/s at 30 FPS = 0.40 D/frame) guarantees overlap floor even when holding still.
+        val fastSweepDof = FocusSweepController.computeDynamicDofHalfBandD(
+            opticalBaseD = oneInchDof, sweepRateDps = 12.0, dtSec = 1.0 / 30.0, spanD = 3.0,
+            handSpeedMps = 0.0, handOmegaRadps = 0.0,
+        )
+        assertTrue("Fast 12 D/s sweep ($fastSweepDof) must widen to guarantee frame overlap (>= 0.48 D)", fastSweepDof >= 0.48)
+    }
+
+    @Test
+    fun focusHistoryMatchesExactTimestampInterpolatesAndExtrapolates() {
+        val hist = FocusHistory(capacity = 16)
+        hist.record(1_000_000_000L, 4.00f)
+        hist.record(1_033_333_333L, 4.30f)
+        hist.record(1_066_666_666L, 4.60f)
+
+        // Exact SENSOR_TIMESTAMP match (even with older/newer entries present).
+        assertEquals(4.30f, hist.lookup(1_033_333_333L), 1e-4f)
+        // Midpoint interpolation.
+        assertEquals(4.45f, hist.lookup(1_050_000_000L), 0.01f)
+        // ImageReader arriving 1 frame (~33.3 ms) ahead of onCaptureCompleted -> linear extrapolation.
+        assertEquals(4.90f, hist.lookup(1_100_000_000L), 0.02f)
+    }
 }

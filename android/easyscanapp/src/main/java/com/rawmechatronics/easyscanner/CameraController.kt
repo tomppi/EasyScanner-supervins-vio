@@ -61,8 +61,12 @@ data class CameraInfo(
     val hasStabilizationOff: Boolean,
     val activeArray: Rect? = null,
     val maxAfRegions: Int = 0,
-    /** Physical lens focal length in mm (for thin-lens focus-breathing compensation). */
+    /** Physical lens focal length in mm (for thin-lens focus-breathing compensation & optical DOF). */
     val focalLengthMm: Float = 5.4f,
+    /** Physical lens aperture f-number (e.g. 1.8 for f/1.8) for dynamic optical DOF calculation. */
+    val apertureFNumber: Float = 1.8f,
+    /** Physical sensor width in mm (for analysis pixel pitch & circle-of-confusion DOF calculation). */
+    val sensorWidthMm: Float = 7.5f,
 ) {
     /**
      * The preview stream next to an [analysis] stream: the same size when the
@@ -136,6 +140,7 @@ data class CameraInfo(
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val aperture = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
             val physSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             val role = lensRoleLabel(focal, physSize?.width)
             val isMulti = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
@@ -171,6 +176,8 @@ data class CameraInfo(
                 activeArray = active,
                 maxAfRegions = c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
                 focalLengthMm = focal ?: 5.4f,
+                apertureFNumber = aperture?.takeIf { it.isFinite() && it in 0.7f..16f } ?: 1.8f,
+                sensorWidthMm = physSize?.width?.takeIf { it.isFinite() && it in 1.5f..40f } ?: 7.5f,
             )
         }
 
@@ -422,6 +429,19 @@ class CameraController(
     /** Lens focus of the last frame (diopters), for locking it where autofocus settled. */
     @Volatile var focusDiopters: Float? = null
         private set
+    /** Timestamp-indexed ring buffer of `(SENSOR_TIMESTAMP_NS -> LENS_FOCUS_DISTANCE)` for zero-lag focus lookup. */
+    private val focusHistory = FocusHistory()
+
+    /**
+     * Returns the exact physical `LENS_FOCUS_DISTANCE` (diopters) captured at [timestampNs]
+     * (matching Camera2 `SENSOR_TIMESTAMP`, with linear interpolation/bounded extrapolation if
+     * `ImageReader` delivers a frame slightly before `onCaptureCompleted`).
+     */
+    fun focusDioptersAt(timestampNs: Long): Float {
+        val exact = focusHistory.lookup(timestampNs, maxDiopters = info?.maxDiopters ?: 14f)
+        if (exact.isFinite()) return exact
+        return focusDiopters ?: Float.NaN
+    }
     /** Autofocus had settled (or the focus is manual) at [focusDiopters]. */
     @Volatile var focusSettled = false
         private set
@@ -451,7 +471,9 @@ class CameraController(
     private val frameCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             val af = result.get(CaptureResult.CONTROL_AF_STATE)
-            focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            var frameTsNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+            var frameFocusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            focusDiopters = frameFocusD
             focusSettled = request.get(CaptureRequest.CONTROL_AF_MODE) == CameraMetadata.CONTROL_AF_MODE_OFF ||
                 af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
@@ -465,8 +487,14 @@ class CameraController(
                     val phys = result.physicalCameraTotalResults
                     val pw = phys[rig.widePhysicalId]
                     val pu = phys[rig.uwPhysicalId]
+                    pw?.get(CaptureResult.SENSOR_TIMESTAMP)?.let { pts ->
+                        if (pts > 0L) frameTsNs = pts
+                    }
                     pw?.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { fd ->
-                        if (fd.isFinite() && fd > 0f) focusDiopters = fd
+                        if (fd.isFinite() && fd > 0f) {
+                            focusDiopters = fd
+                            frameFocusD = fd
+                        }
                     }
                     pw?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                         if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
@@ -483,6 +511,10 @@ class CameraController(
                     uwStreamCrop = newUwCrop
                     onStreamCropsChanged?.invoke(newWideCrop, newUwCrop)
                 }
+            }
+            val fd = frameFocusD
+            if (frameTsNs > 0L && fd != null && fd.isFinite() && fd >= 0f) {
+                focusHistory.record(frameTsNs, fd)
             }
         }
     }
