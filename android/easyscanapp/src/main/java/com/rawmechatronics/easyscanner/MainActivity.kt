@@ -1258,6 +1258,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         stereoRig = rig
         stereoStatusText = if (rig != null) "Stereo: ${rig.summary}" else ""
         processor.stereoRig = rig
+        processor.updateTargetFps(st.targetFps)
         processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
         processor.stereoLaserEnabled = rig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = rig != null && st.stereoLaserDirect
@@ -1381,6 +1382,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.focusSweep.nearCm = st.focusSweepNearCm
         processor.focusSweep.farCm = st.focusSweepFarCm
         processor.focusSweep.sweepRateDps = st.focusSweepSpeedDps.toDouble()
+        processor.updateTargetFps(st.targetFps)
         syncRangeSettings()
         camera.applySettings(st)
         processor.configure(nativeConfigForCurrentStep(st, inSplat))

@@ -304,6 +304,7 @@ class CameraController(
     private var stereoUwYuvWanted = false
     private var stereoDualJpegActive = false
     private var previewPhysicalRefused = false
+    private var highFpsRefused = false
     @Volatile private var loggedPhysicalStreams = false
     private val rigCounter = AtomicInteger(0)
     @Volatile private var pendingWideRigGroup = -1
@@ -347,7 +348,7 @@ class CameraController(
             abs(normCy - lastPushedCy) >= 0.035f
         val movedFocus = targetDiopters.isFinite() &&
             (!lastPushedDiopters.isFinite() || abs(targetDiopters - lastPushedDiopters) >= 0.04f)
-        if (trackingAfActive && (now - lastTrackingPushMs < 30L || (!movedBox && !movedFocus))) return
+        if (trackingAfActive && (now - lastTrackingPushMs < 14L || (!movedBox && !movedFocus))) return
         lastTrackingPushMs = now
         lastPushedCx = normCx
         lastPushedCy = normCy
@@ -372,7 +373,7 @@ class CameraController(
         if (!targetDiopters.isFinite()) return
         val now = android.os.SystemClock.elapsedRealtime()
         val delta = if (lastSweepPushedD.isFinite()) abs(targetDiopters - lastSweepPushedD) else 10f
-        if (sweepFocusActive && (now - lastSweepPushMs < 20L || delta < 0.02f)) return
+        if (sweepFocusActive && (now - lastSweepPushMs < 12L || delta < 0.02f)) return
         lastSweepPushMs = now
         lastSweepPushedD = targetDiopters
         sweepFocusActive = true
@@ -400,7 +401,7 @@ class CameraController(
         if (!targetDiopters.isFinite() || targetDiopters <= 0.15f) return
         val now = android.os.SystemClock.elapsedRealtime()
         val delta = if (lastLaserAfPushedD.isFinite()) abs(targetDiopters - lastLaserAfPushedD) else 10f
-        if (liveLaserAfActive && (now - lastLaserAfPushMs < 30L || delta < 0.04f)) return
+        if (liveLaserAfActive && (now - lastLaserAfPushMs < 14L || delta < 0.04f)) return
         lastLaserAfPushMs = now
         lastLaserAfPushedD = targetDiopters
         liveLaserAfActive = true
@@ -554,6 +555,7 @@ class CameraController(
         this.stereoUwYuvWanted = stereoRig != null && stereoUwYuv
         this.stereoDualJpegActive = false
         this.previewPhysicalRefused = false
+        this.highFpsRefused = false
         this.loggedPhysicalStreams = false
         this.rigCounter.set(0)
         preview = Surface(texture)
@@ -692,8 +694,14 @@ class CameraController(
 
     /** New focus / exposure / fps settings on the running session. */
     fun applySettings(s: AppSettings) = handler.post {
+        val oldFps = settings?.targetFps ?: 30
         settings = s
-        session?.let { repeat(it) }
+        if (oldFps != s.targetFps && (oldFps > 30 || s.targetFps > 30) && session != null) {
+            highFpsRefused = false
+            startSession()
+        } else {
+            session?.let { repeat(it) }
+        }
     }
 
     fun close() = handler.post { closeNow() }
@@ -715,7 +723,9 @@ class CameraController(
         retireReader()
         inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
 
-        val yuvMaxImages = if (rig != null) 4 else 3
+        val targetFps = settings?.targetFps ?: 30
+        val tryingHighFps = targetFps > 30 && !highFpsRefused
+        val yuvMaxImages = if (rig != null || tryingHighFps) 6 else 3
         val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, yuvMaxImages)
         r.setOnImageAvailableListener(imageListener, imageHandler)
         reader = r
@@ -796,6 +806,13 @@ class CameraController(
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (reader !== r) return
+                    // Fallback 0: if 60+ fps session parameters were refused, fall back cleanly to 30 fps.
+                    if (tryingHighFps) {
+                        Log.w(TAG, "HAL refused ${targetFps}fps session — falling back to 30fps")
+                        highFpsRefused = true
+                        startSession()
+                        return
+                    }
                     // Fallback 1: if dual physical JPEG streams were refused, step down UW still size or drop UW JPEG.
                     if (uwStillSize != null) {
                         Log.w(TAG, "HAL refused dual physical JPEG with UW ${uwStillSize.width}x${uwStillSize.height}; stepping down")
@@ -841,6 +858,24 @@ class CameraController(
                     onSizeFailed(size)
                 }
             })
+        if (tryingHighFps) {
+            runCatching {
+                val sb = if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD, setOf(rig.widePhysicalId, rig.uwPhysicalId))
+                } else {
+                    d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                }
+                val rFps = Range(targetFps, targetFps)
+                sb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rFps)
+                SamsungCameraVendor.applyHighFps(sb, targetFps)
+                if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { sb.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rFps, rig.widePhysicalId) }
+                    runCatching { sb.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rFps, rig.uwPhysicalId) }
+                }
+                cfg.sessionParameters = sb.build()
+                Log.i(TAG, "Configuring ${targetFps}fps Camera2 session (stereo=${rig != null})")
+            }.onFailure { Log.w(TAG, "sessionParameters for ${targetFps}fps failed", it) }
+        }
         try {
             d.createCaptureSession(cfg)
         } catch (e: Exception) {
@@ -877,7 +912,13 @@ class CameraController(
         val r = reader ?: return null
         val inf = info ?: return null
         val st = settings ?: return null
-        return d.createCaptureRequest(template).also { b ->
+        val rig = activeStereoRig
+        val reqBuilder = if (rig != null && st.targetFps > 30 && !highFpsRefused && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            d.createCaptureRequest(template, setOf(rig.widePhysicalId, rig.uwPhysicalId))
+        } else {
+            d.createCaptureRequest(template)
+        }
+        return reqBuilder.also { b ->
             preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
             uwReader?.let { b.addTarget(it.surface) }
@@ -886,7 +927,22 @@ class CameraController(
                 // Keep logical camera locked at 1.0x so the HAL does not digitally crop or switch sensors.
                 runCatching { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
             }
-            pickFpsRange(inf.fpsRanges, st.targetFps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            val fpsRange = if (st.targetFps > 30 && !highFpsRefused) {
+                Range(st.targetFps, st.targetFps)
+            } else {
+                pickFpsRange(inf.fpsRanges, st.targetFps)
+            }
+            fpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            if (st.targetFps > 30 && !highFpsRefused) {
+                SamsungCameraVendor.applyHighFps(b, st.targetFps)
+                if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && fpsRange != null) {
+                    val durNs = 1_000_000_000L / st.targetFps
+                    runCatching { b.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange, rig.widePhysicalId) }
+                    runCatching { b.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange, rig.uwPhysicalId) }
+                    runCatching { b.setPhysicalCameraKey(CaptureRequest.SENSOR_FRAME_DURATION, durNs, rig.widePhysicalId) }
+                    runCatching { b.setPhysicalCameraKey(CaptureRequest.SENSOR_FRAME_DURATION, durNs, rig.uwPhysicalId) }
+                }
+            }
             // geometry must stay fixed for the calibration to hold
             if (inf.hasStabilizationOff) {
                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)

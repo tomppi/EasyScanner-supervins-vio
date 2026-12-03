@@ -35,11 +35,21 @@ object SamsungCameraVendor {
     private val gain = key("samsung.android.sensor.gain", Int::class.javaObjectType)
     private val sensitivity = key("samsung.android.sensor.sensitivityInternal", Int::class.javaObjectType)
     private val targetPictureSize = key("samsung.android.scaler.targetPictureSize", Size::class.java)
+    private val recordingMinFps = key("samsung.android.control.recordingMinFps", Int::class.javaObjectType)
+    private val recordingMaxFps = key("samsung.android.control.recordingMaxFps", Int::class.javaObjectType)
+    private val disableFpsLimits = key("org.quic.camera.manualExposure.disableFPSLimits", Byte::class.javaObjectType)
+    private val previewFps = key("org.quic.camera2.streamBasedFPS.info.PreviewFPS", Int::class.javaObjectType)
+    private val videoFps = key("org.quic.camera2.streamBasedFPS.info.VideoFPS", Int::class.javaObjectType)
 
     @Volatile private var exposureTimeUnsupported = false
     @Volatile private var gainUnsupported = false
     @Volatile private var sensitivityUnsupported = false
     @Volatile private var targetPictureSizeUnsupported = false
+    @Volatile private var recordingMinFpsUnsupported = false
+    @Volatile private var recordingMaxFpsUnsupported = false
+    @Volatile private var disableFpsLimitsUnsupported = false
+    @Volatile private var previewFpsUnsupported = false
+    @Volatile private var videoFpsUnsupported = false
 
     val available: Boolean
         get() = exposureTime != null && gain != null && sensitivity != null
@@ -73,6 +83,26 @@ object SamsungCameraVendor {
             safeSet(builder, targetPictureSize, size, targetPictureSizeUnsupported) {
                 targetPictureSizeUnsupported = true
             }
+        }
+    }
+
+    /** Request 60 Hz sensor readout mode via Samsung session keys & QCOM manual-exposure FPS unlock. */
+    fun applyHighFps(builder: CaptureRequest.Builder, targetFps: Int) {
+        if (targetFps <= 30) return
+        safeSet(builder, recordingMinFps, targetFps, recordingMinFpsUnsupported) {
+            recordingMinFpsUnsupported = true
+        }
+        safeSet(builder, recordingMaxFps, targetFps, recordingMaxFpsUnsupported) {
+            recordingMaxFpsUnsupported = true
+        }
+        safeSet(builder, disableFpsLimits, 1.toByte(), disableFpsLimitsUnsupported) {
+            disableFpsLimitsUnsupported = true
+        }
+        safeSet(builder, previewFps, targetFps, previewFpsUnsupported) {
+            previewFpsUnsupported = true
+        }
+        safeSet(builder, videoFps, targetFps, videoFpsUnsupported) {
+            videoFpsUnsupported = true
         }
     }
 }
