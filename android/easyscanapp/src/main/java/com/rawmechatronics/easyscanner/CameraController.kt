@@ -303,6 +303,8 @@ class CameraController(
     private var stereoDualStillsWanted = false
     private var stereoUwYuvWanted = false
     private var stereoDualJpegActive = false
+    private var previewPhysicalRefused = false
+    @Volatile private var loggedPhysicalStreams = false
     private val rigCounter = AtomicInteger(0)
     @Volatile private var pendingWideRigGroup = -1
     @Volatile private var pendingUwRigGroup = -1
@@ -502,6 +504,17 @@ class CameraController(
                     pu?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                         if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
                     }
+                    if (!loggedPhysicalStreams) {
+                        loggedPhysicalStreams = true
+                        val activePhys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                        val pwFocal = pw?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                        val puFocal = pu?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                        Log.i(
+                            TAG,
+                            "Stereo physical results: keys=${phys.keys} active=$activePhys " +
+                                "primary(${rig.widePhysicalId}) f=$pwFocal mm, secondary(${rig.uwPhysicalId}) f=$puFocal mm",
+                        )
+                    }
                     newWideCrop = extractStreamCrop(pw)
                     newUwCrop = extractStreamCrop(pu)
                 }
@@ -540,6 +553,8 @@ class CameraController(
         this.stereoDualStillsWanted = stereoRig != null && stereoDualStills
         this.stereoUwYuvWanted = stereoRig != null && stereoUwYuv
         this.stereoDualJpegActive = false
+        this.previewPhysicalRefused = false
+        this.loggedPhysicalStreams = false
         this.rigCounter.set(0)
         preview = Surface(texture)
         val openCameraId = stereoRig?.logicalCameraId ?: info.id
@@ -724,7 +739,12 @@ class CameraController(
         uwStillReader = uwSr
 
         val outputs = ArrayList<OutputConfiguration>(5)
-        outputs += OutputConfiguration(surface)
+        val pinPreviewPhysical = rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !previewPhysicalRefused
+        outputs += OutputConfiguration(surface).apply {
+            if (pinPreviewPhysical && rig != null) {
+                setPhysicalCameraId(rig.widePhysicalId)
+            }
+        }
         outputs += OutputConfiguration(r.surface).apply {
             if (rig != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 setPhysicalCameraId(rig.widePhysicalId)
@@ -794,6 +814,13 @@ class CameraController(
                             stillWanted = false
                             onStillFailed("the camera cannot add photos to a ${size.width}x${size.height} analysis stream", true)
                         }
+                        startSession()
+                        return
+                    }
+                    // Fallback 2b: if pinning preview SurfaceTexture to a physical camera was refused, retry with logical preview.
+                    if (pinPreviewPhysical && rig != null) {
+                        Log.w(TAG, "HAL refused physical preview on ${rig.widePhysicalId}; retrying with logical preview")
+                        previewPhysicalRefused = true
                         startSession()
                         return
                     }
