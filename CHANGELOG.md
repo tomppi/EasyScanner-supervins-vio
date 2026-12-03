@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.3] - 2026-12-03
+
+### Added
+- **Timestamp-Exact `LENS_FOCUS_DISTANCE` Matching (`FocusHistory`)**: Matches each frame's `SENSOR_TIMESTAMP` to its exact physical Wide `TotalCaptureResult` focus distance (with interpolation and bounded 1-frame extrapolation), eliminating 1-frame focus lag and forward/reverse Focus Sweep seams.
+- **Dynamic On-the-Fly Optical DOF Sharpness Gate**: Automatically computes each lens's physical thin-lens DOF (`f`, aperture `N`, sensor width, analysis resolution) and adapts live to VIO hand speed, sweep-speed frame-to-frame overlap, and detected depth span, with live `±<dof>D` HUD readout.
+
+### Fixed
+- **Physical Stereo Viewfinder Switching**: Pinned the stereo preview `OutputConfiguration` to the selected primary physical camera (`setPhysicalCameraId(rig.widePhysicalId)`, with automatic fallback if a HAL refuses physical preview) so switching stereo pairs (e.g. `Logical 20: Tele 52 + Ultrawide 58`) switches both the viewfinder and analysis stream to the chosen physical lens.
+
 ## [1.2.2] - 2026-12-02
 
 ### Added
