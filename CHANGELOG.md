@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.3.0] - 2026-12-07
+
+### Added
+- **Universal VIO Virtual-Anchor Loop Closure & Adaptive DCS Pose-Graph Solver (`vio_loop_closure.h`, `VioLoopTrajectoryPolisher`)**:
+  - Dense 5 cm XFeat + LighterGlue virtual-anchor loop closure across Laser-Only, Fusion, and Splat modes with bidirectional 6-DoF PnP, epipolar verification boost, and retroactive full-session trajectory polishing.
+  - Time- and distance-aware calibrated-IMU yaw/position drift gates so slow tabletop scans close reliably while blocking short-duration ultrawide PnP yaw hallucinations.
+  - Tight graph-confirmation (`16 mm / 0.85°`) and trial-solve consensus guards (`8.5 mm / 1.0°`) paired with an **Adaptive Empirical-Bayes + Dynamic Covariance Scaling (DCS)** 4-DoF pose-graph solver (`2.5 mm` base, automatically adapting `2.0–4.8 mm` per scan).
+- **SuperVINS ZUPT Anti-Snap & Guided ChArUco ZUPT Auto-Tune (`zupt_factor.h`, `zupt_autotune.h`, `ZuptCalibration`)**:
+  - Visual-flow-gated Zero-Velocity Update (ZUPT) Ceres factor in SuperVINS cutting slow-speed trajectory snaps dramatically without introducing odometry deadbands.
+  - Interactive 2-step Staging → Guided 40 s ChArUco ZUPT Auto-Tune with 3 s countdown, `"→ Next"` move lookahead cues, live color-coded optical speed coach (`cm/s`), 4-thread parallel Ceres replay solver, and clean post-solve VIO handoff.
+- **On-Device Live Laser CNN Stripe Segmenter (`laser_stripe_seg.tflite`, `LaserCnnNpu`, `LiveLaserCnnFilter`)**:
+  - Embedded 660 KB TFLite/NPU laser stripe segmentation model with post-processing and live stripe filtering.
+- **Full Rig Calibration, Focus Intrinsics, Live TSDF / Rough Mesh & Dome Coverage**:
+  - Native rig calibration solver (`rig_calib_jni.cpp`, `FullRigCalibController`, `VioSurfaceLaserCalibrator`, `RigCalibrationWriter`), per-focus-distance intrinsics model (`FocusIntrinsicsModel`), live TSDF/MVS rough mesh preview (`RoughMeshBuilder`, `live_tsdf.h`, `live_mvs.h`), laser AF spot tracking (`LaserAfSpotTracker`), and dome coverage HUD (`DomeCoverageTracker`).
+- **EG-Splat Evidence Optimizer & SplatProto Upgrades (`EgSplatEvidenceOptimizer`, `LaserMvsFusion`, `NpuMasker`)**:
+  - Evidence-guided Gaussian Splatting configuration (`setEgSplatConfig`, `setTrainingSchedule` via `splatproto-payload-v3`), improved Laser-MVS fusion, and enhanced NPU masking.
+
 ## [1.2.3] - 2026-12-03
 
 ### Added
