@@ -115,6 +115,8 @@ pub mod layer {
     pub const LASER_CAM: f32 = 13.0;
     /// Board pose: row-major 4x4, board -> camera, translation in mm.
     pub const POSE: f32 = 14.0;
+    /// ChArUco corner triples `[id, u, v]` for offline calibration (`corners.csv`).
+    pub const CORNERS_ID: f32 = 15.0;
 }
 
 #[derive(Default)]

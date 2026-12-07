@@ -1,0 +1,388 @@
+package com.rawmechatronics.easyscanner
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.random.Random
+
+class VioSurfaceLaserCalibratorTest {
+
+    /** Builds a world->camera RigidPose (metres) looking roughly downward (-Z_w) at a table Z_w = 0. */
+    private fun makePoseLookingAtTable(
+        camPosWM: DoubleArray,
+        yawRad: Double = 0.0,
+        tiltFromDownRad: Double = 0.15,
+    ): RigidPose {
+        // Camera +Z looks mostly along (sin(tilt)*cos(yaw), sin(tilt)*sin(yaw), -cos(tilt))
+        val zc = doubleArrayOf(
+            sin(tiltFromDownRad) * cos(yawRad),
+            sin(tiltFromDownRad) * sin(yawRad),
+            -cos(tiltFromDownRad),
+        )
+        val upHint = doubleArrayOf(-sin(yawRad), cos(yawRad), 0.0)
+        // x_c = normalize(upHint × z_c)
+        val rx0 = upHint[1] * zc[2] - upHint[2] * zc[1]
+        val ry0 = upHint[2] * zc[0] - upHint[0] * zc[2]
+        val rz0 = upHint[0] * zc[1] - upHint[1] * zc[0]
+        val rLen = sqrt(rx0 * rx0 + ry0 * ry0 + rz0 * rz0)
+        val xc = doubleArrayOf(rx0 / rLen, ry0 / rLen, rz0 / rLen)
+        // y_c = z_c × x_c
+        val yc = doubleArrayOf(
+            zc[1] * xc[2] - zc[2] * xc[1],
+            zc[2] * xc[0] - zc[0] * xc[2],
+            zc[0] * xc[1] - zc[1] * xc[0],
+        )
+        // Rows of R_cw are xc, yc, zc
+        val r = doubleArrayOf(
+            xc[0], xc[1], xc[2],
+            yc[0], yc[1], yc[2],
+            zc[0], zc[1], zc[2],
+        )
+        // t_cw = -R_cw * C_w
+        val t = doubleArrayOf(
+            -(r[0] * camPosWM[0] + r[1] * camPosWM[1] + r[2] * camPosWM[2]),
+            -(r[3] * camPosWM[0] + r[4] * camPosWM[1] + r[5] * camPosWM[2]),
+            -(r[6] * camPosWM[0] + r[7] * camPosWM[1] + r[8] * camPosWM[2]),
+        )
+        return RigidPose(r, t)
+    }
+
+    /** Distorts a normalized ray (xn, yn) using Brown-Conrady model into pixel (u, v). */
+    private fun projectDistorted(
+        xn: Double,
+        yn: Double,
+        cam: StereoLaserTriangulator.CameraModel,
+    ): Pair<Float, Float> {
+        val r2 = xn * xn + yn * yn
+        val k1 = cam.dist.getOrElse(0) { 0.0 }
+        val k2 = cam.dist.getOrElse(1) { 0.0 }
+        val p1 = cam.dist.getOrElse(2) { 0.0 }
+        val p2 = cam.dist.getOrElse(3) { 0.0 }
+        val k3 = cam.dist.getOrElse(4) { 0.0 }
+        val rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        val xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+        val yd = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+        return Pair((cam.fx * xd + cam.cx).toFloat(), (cam.fy * yd + cam.cy).toFloat())
+    }
+
+    /**
+     * Synthesizes distorted Wide laser pixels from the exact 3D intersection of a rigid camera-frame
+     * laser plane `(lx, ly, lz, ldMm)` with a flat world table `Z_w = 0`.
+     */
+    private fun synthLaserPixelsOnTable(
+        pose: RigidPose,
+        cam: StereoLaserTriangulator.CameraModel,
+        lx: Double,
+        ly: Double,
+        lz: Double,
+        ldMm: Double,
+        pxNoise: Double,
+        rng: Random,
+        includeTableEdgeSpillover: Boolean = false,
+    ): FloatArray {
+        val r = pose.r
+        val tx = pose.t[0] * 1000.0
+        val ty = pose.t[1] * 1000.0
+        val tz = pose.t[2] * 1000.0
+        // Table plane in world: n_w = (0, 0, 1), d_w = 0 -> in cam frame: n_c = col 2 of R_cw
+        val ncx = r[2]; val ncy = r[5]; val ncz = r[8]
+        val dc = -(ncx * tx + ncy * ty + ncz * tz)
+
+        val pxList = ArrayList<Float>(160)
+        // Sweep camera-frame y_c across the field of view and solve the 2x2 linear system:
+        //   lx * x + lz * z = -(ly * y + ldMm)
+        //   ncx * x + ncz * z = -(ncy * y + dc)
+        val det = lx * ncz - lz * ncx
+        if (abs(det) < 1e-6) return FloatArray(0)
+        for (i in 0 until 80) {
+            val yc = -110.0 + 220.0 * (i / 79.0)
+            val rhs1 = -(ly * yc + ldMm)
+            val rhs2 = -(ncy * yc + dc)
+            val xc = (rhs1 * ncz - lz * rhs2) / det
+            val zc = (lx * rhs2 - ncx * rhs1) / det
+            if (zc < 120.0 || zc > 600.0) continue
+            val (u, v) = projectDistorted(xc / zc, yc / zc, cam)
+            if (u in 20f..(cam.width - 20f) && v in 20f..(cam.height - 20f)) {
+                pxList.add((u + (rng.nextDouble() - 0.5) * 2.0 * pxNoise).toFloat())
+                pxList.add((v + (rng.nextDouble() - 0.5) * 2.0 * pxNoise).toFloat())
+            }
+        }
+        if (includeTableEdgeSpillover) {
+            // Add bogus laser rays hitting a wall well outside the 120 mm table landmark patch
+            // (world X ≈ +0.30 m when projected onto Z_w = 0).
+            for (i in 0 until 20) {
+                val wx = 300.0
+                val wy = -80.0 + 8.0 * i
+                val wz = 0.0
+                val xc = r[0] * wx + r[1] * wy + r[2] * wz + tx
+                val yc = r[3] * wx + r[4] * wy + r[5] * wz + ty
+                val zc = r[6] * wx + r[7] * wy + r[8] * wz + tz
+                if (zc > 120.0) {
+                    val (u, v) = projectDistorted(xc / zc, yc / zc, cam)
+                    if (u in 10f..(cam.width - 10f) && v in 10f..(cam.height - 10f)) {
+                        pxList.add(u)
+                        pxList.add(v)
+                    }
+                }
+            }
+        }
+        return pxList.toFloatArray()
+    }
+
+    private fun synthFlatTableLandmarksM(
+        count: Int,
+        halfExtentM: Double,
+        noiseM: Double,
+        outlierCount: Int,
+        rng: Random,
+    ): FloatArray {
+        val out = FloatArray((count + outlierCount) * 3)
+        for (i in 0 until count) {
+            out[i * 3] = ((rng.nextDouble() - 0.5) * 2.0 * halfExtentM).toFloat()
+            out[i * 3 + 1] = ((rng.nextDouble() - 0.5) * 2.0 * halfExtentM).toFloat()
+            out[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 2.0 * noiseM).toFloat()
+        }
+        for (i in 0 until outlierCount) {
+            val k = count + i
+            out[k * 3] = ((rng.nextDouble() - 0.5) * 2.0 * halfExtentM).toFloat()
+            out[k * 3 + 1] = ((rng.nextDouble() - 0.5) * 2.0 * halfExtentM).toFloat()
+            out[k * 3 + 2] = (0.04 + rng.nextDouble() * 0.12).toFloat()
+        }
+        return out
+    }
+
+    @Test
+    fun recoversExactTiltedLaserPlaneFromFlatTableVioLandmarksWithDistortion() {
+        // Matches real Fold5 laser geometry observed on 182948: n ≈ (0.9939, -0.030, +0.106), d = -62 mm.
+        val rawN = doubleArrayOf(0.9939, -0.030, 0.106)
+        val nLen = sqrt(rawN[0] * rawN[0] + rawN[1] * rawN[1] + rawN[2] * rawN[2])
+        val lx = rawN[0] / nLen; val ly = rawN[1] / nLen; val lz = rawN[2] / nLen
+        val ldMm = -62.0
+
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920,
+            height = 1440,
+            fx = 1320.0,
+            fy = 1320.0,
+            cx = 958.0,
+            cy = 725.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(42)
+        val landmarks = synthFlatTableLandmarksM(count = 140, halfExtentM = 0.28, noiseM = 0.0012, outlierCount = 12, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+
+        // Smooth hand sweep from 170 mm to 440 mm above the table with gentle tilts.
+        for (step in 0 until 24) {
+            val hM = 0.17 + 0.27 * (step / 23.0)
+            val tilt = 0.05 + 0.22 * sin(step * 0.4)
+            val yaw = step * 0.25
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.02 * sin(step * 0.3), 0.02 * cos(step * 0.3), hM), yaw, abs(tilt))
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.35, rng = rng)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam)
+        }
+
+        val plane = cal.lockedPlane
+        assertNotNull("Expected VIO-surface calibrator to lock rigid laser plane", plane)
+        plane!!
+        assertEquals(AutoLaserPlane.SOURCE_VIO_SURFACE, plane.source)
+        val cosAng = abs(plane.nx * lx + plane.ny * ly + plane.nz * lz)
+        assertTrue("Expected normal alignment > 0.999, got $cosAng", cosAng > 0.999)
+        assertEquals(62.0, plane.baselineMm, 1.0)
+        assertTrue("Expected zSpan >= 140 mm, got ${plane.zSpanMm}", plane.zSpanMm >= 140.0)
+        assertTrue("Expected low MAD <= 1.2 mm, got ${plane.residualMadMm}", plane.residualMadMm <= 1.2)
+
+        // Seed into AutoLaserPlane and verify sub-mm ray-plane triangulation + stereo protection.
+        val ap = AutoLaserPlane()
+        ap.seedPlane(plane)
+        val zTrue = 280.0
+        val yTrue = 15.0
+        val xTrue = -(ly * yTrue + lz * zTrue + ldMm) / lx
+        val (u, v) = projectDistorted(xTrue / zTrue, yTrue / zTrue, cam)
+        val tri = ap.triangulateWidePixels(floatArrayOf(u, v, u, v, u, v, u, v), 0, 4, cam)
+        assertNotNull(tri)
+        assertEquals(zTrue, tri!![2].toDouble(), 0.8)
+
+        // Biased 15 mm stereo frames (d = -38 mm) must NOT overwrite SOURCE_VIO_SURFACE.
+        val biasedStereo = FloatArray(180 * 3)
+        for (i in 0 until 180) {
+            val z = 200.0 + 200.0 * (i / 179.0)
+            val y = -80.0 + 160.0 * ((i % 20) / 19.0)
+            val x = 38.0 - 0.014 * z
+            biasedStereo[i * 3] = x.toFloat()
+            biasedStereo[i * 3 + 1] = y.toFloat()
+            biasedStereo[i * 3 + 2] = z.toFloat()
+        }
+        repeat(15) {
+            ap.feedStereoPoints(biasedStereo, 180, allowRefit = true, lowMotion = true)
+        }
+        assertEquals(AutoLaserPlane.SOURCE_VIO_SURFACE, ap.lockedPlane!!.source)
+        assertEquals(62.0, ap.lockedPlane!!.baselineMm, 1.0)
+    }
+
+    @Test
+    fun rejectsCluttered3dSceneAndNeverLocks() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rng = Random(7)
+        // Random 3D cloud simulating crib slats + wooden block + laundry basket (not a flat surface).
+        val cluttered = FloatArray(160 * 3)
+        for (i in 0 until 160) {
+            cluttered[i * 3] = ((rng.nextDouble() - 0.5) * 0.45).toFloat()
+            cluttered[i * 3 + 1] = ((rng.nextDouble() - 0.5) * 0.45).toFloat()
+            cluttered[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 0.30).toFloat()
+        }
+        val cal = VioSurfaceLaserCalibrator()
+        for (step in 0 until 20) {
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.20 + 0.012 * step))
+            val px = synthLaserPixelsOnTable(pose, cam, 0.994, 0.0, 0.106, -62.0, 0.2, rng)
+            cal.feed(cluttered, pose, px, 0, px.size / 2, cam)
+        }
+        assertFalse("Cluttered 3D scene must not be accepted as flat surface", cal.lastStatus.surfaceDetected)
+        assertNull("Must not lock plane on non-flat 3D clutter", cal.lockedPlane)
+        assertEquals(0, cal.lastStatus.totalPoints)
+    }
+
+    @Test
+    fun refusesToLockWithoutSufficientDepthSpan() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rng = Random(11)
+        val landmarks = synthFlatTableLandmarksM(count = 120, halfExtentM = 0.25, noiseM = 0.001, outlierCount = 0, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+        // Hover at nearly constant height 240..270 mm (< 120 mm required span).
+        for (step in 0 until 20) {
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.24 + 0.03 * (step / 19.0)), tiltFromDownRad = 0.04)
+            val px = synthLaserPixelsOnTable(pose, cam, 0.994, 0.0, 0.106, -62.0, 0.2, rng)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam)
+        }
+        assertTrue("Flat surface should be detected", cal.lastStatus.surfaceDetected)
+        assertTrue("Points should accumulate while hovering", cal.lastStatus.totalPoints >= 60)
+        assertNull("Must not lock laser plane with shallow <120 mm depth span", cal.lockedPlane)
+    }
+
+    @Test
+    fun ignoresTableEdgeSpilloverAndDropsWorldCacheOnVioReboot() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rng = Random(99)
+        // Small tabletop patch (120 mm half-extent) with spillover rays outside the patch.
+        val smallTable = synthFlatTableLandmarksM(count = 90, halfExtentM = 0.12, noiseM = 0.001, outlierCount = 0, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+        for (step in 0 until 20) {
+            val hM = 0.17 + 0.25 * (step / 19.0)
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = step * 0.15, tiltFromDownRad = 0.10)
+            val px = synthLaserPixelsOnTable(
+                pose, cam, 0.994, -0.02, 0.105, -62.0, 0.3, rng,
+                includeTableEdgeSpillover = true,
+            )
+            cal.feed(smallTable, pose, px, 0, px.size / 2, cam, vioRebootEpoch = 1)
+        }
+        val locked = cal.lockedPlane
+        assertNotNull("Expected lock despite table-edge spillover rays", locked)
+        assertEquals(62.0, locked!!.baselineMm, 1.5)
+
+        // After VIO reboot (epoch 1 -> 2), shifted world coordinates with too few landmarks (<14)
+        // must drop the stale world surface cache cleanly instead of mis-intersecting.
+        val sparsePostReboot = synthFlatTableLandmarksM(count = 8, halfExtentM = 0.10, noiseM = 0.001, outlierCount = 0, rng = rng)
+        val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.25))
+        val px = synthLaserPixelsOnTable(pose, cam, 0.994, -0.02, 0.105, -62.0, 0.2, rng)
+        cal.feed(sparsePostReboot, pose, px, 0, px.size / 2, cam, vioRebootEpoch = 2)
+        assertFalse("Stale world surface cache must clear on VIO reboot", cal.lastStatus.surfaceDetected)
+    }
+
+    @Test
+    fun refitOverlayProjectsVioInliersOffPlaneAndLighterGlueMarksAccurately() {
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920,
+            height = 1440,
+            fx = 1320.0,
+            fy = 1320.0,
+            cx = 960.0,
+            cy = 720.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(123)
+        // 60 flat table landmarks (Z = 0) + 12 off-plane points (Z = +40..160 mm) inside Wide FOV
+        val landmarks = synthFlatTableLandmarksM(count = 60, halfExtentM = 0.14, noiseM = 0.001, outlierCount = 12, rng = rng)
+        // 25 saved LighterGlue virtual-anchor 3D marks on & around the table
+        val lgAnchors = synthFlatTableLandmarksM(count = 20, halfExtentM = 0.14, noiseM = 0.002, outlierCount = 5, rng = rng)
+        val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.35), yawRad = 0.2, tiltFromDownRad = 0.08)
+
+        val cal = VioSurfaceLaserCalibrator()
+        val ov = cal.updateRefitOverlay(landmarks, lgAnchors, pose, cam, vioRebootEpoch = 1)
+        assertTrue("Expected flat surface detected in refit overlay", ov.surfaceDetected)
+        assertTrue("Expected >= 40 flat-surface VIO inliers projected, got ${ov.surfaceInlierCount}", ov.surfaceInlierCount >= 40)
+        assertTrue("Expected >= 5 off-plane VIO points projected, got ${ov.offPlaneCount}", ov.offPlaneCount >= 5)
+        assertTrue("Expected >= 15 saved LighterGlue marks projected, got ${ov.anchorMarkCount}", ov.anchorMarkCount >= 15)
+        // Verify every projected coordinate lands inside the Wide image bounds.
+        for (i in 0 until ov.surfaceInlierCount) {
+            assertTrue(ov.surfaceInlierPx[i * 2] in 0f..1920f)
+            assertTrue(ov.surfaceInlierPx[i * 2 + 1] in 0f..1440f)
+        }
+        for (i in 0 until ov.anchorMarkCount) {
+            assertTrue(ov.anchorMarkPx[i * 2] in 0f..1920f)
+            assertTrue(ov.anchorMarkPx[i * 2 + 1] in 0f..1440f)
+        }
+    }
+
+    @Test
+    fun locksAccuratelyWithRealisticNoisyUwLandmarksAndLighterGlueAnchors() {
+        val rawN = doubleArrayOf(0.9939, -0.030, 0.106)
+        val nLen = sqrt(rawN[0] * rawN[0] + rawN[1] * rawN[1] + rawN[2] * rawN[2])
+        val lx = rawN[0] / nLen; val ly = rawN[1] / nLen; val lz = rawN[2] / nLen
+        val ldMm = -62.0
+
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920,
+            height = 1440,
+            fx = 1320.0,
+            fy = 1320.0,
+            cx = 958.0,
+            cy = 725.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(314)
+        // Realistic 640x480 120° UW SuperVINS noise (±6 mm on desk) with 45% room-clutter outliers
+        // — previously rejected 100% by the 2.5 mm MAD / 65% inlier gate.
+        val noisyLm = synthFlatTableLandmarksM(count = 45, halfExtentM = 0.28, noiseM = 0.006, outlierCount = 35, rng = rng)
+        // Persistent drift-corrected LighterGlue virtual-anchor 3D marks across the swept desk.
+        val lgAnchors = synthFlatTableLandmarksM(count = 80, halfExtentM = 0.30, noiseM = 0.004, outlierCount = 18, rng = rng)
+        val clutterBurst = FloatArray(50 * 3) { ((rng.nextDouble() - 0.5) * 0.40).toFloat() }
+        val cal = VioSurfaceLaserCalibrator()
+
+        for (step in 0 until 24) {
+            val hM = 0.17 + 0.27 * (step / 23.0)
+            val tilt = 0.06 + 0.18 * sin(step * 0.35)
+            val yaw = step * 0.22
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.02 * sin(step * 0.3), 0.02 * cos(step * 0.3), hM), yaw, abs(tilt))
+            // Overlay calls on cluttered frames must never wipe cachedSurface or stall feed().
+            if (step % 3 == 1) {
+                cal.updateRefitOverlay(clutterBurst, FloatArray(0), pose, cam)
+            }
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.5, rng = rng)
+            cal.feed(noisyLm, pose, px, 0, px.size / 2, cam, loopAnchorPointsM = lgAnchors)
+        }
+
+        val plane = cal.lockedPlane
+        assertNotNull("Expected VIO-surface calibrator to lock with realistic noisy UW landmarks + LG anchors (diag=${cal.lastDiag})", plane)
+        plane!!
+        assertEquals(AutoLaserPlane.SOURCE_VIO_SURFACE, plane.source)
+        val cosAng = abs(plane.nx * lx + plane.ny * ly + plane.nz * lz)
+        assertTrue("Expected normal alignment > 0.998, got $cosAng", cosAng > 0.998)
+        assertEquals(62.0, plane.baselineMm, 1.8)
+        assertTrue("Expected zSpan >= 110 mm, got ${plane.zSpanMm}", plane.zSpanMm >= 110.0)
+    }
+
+    @Test
+    fun laserLoopClosureDefaultsToOffToPreventOverProcessing() {
+        assertFalse(
+            "Blind 1D-stripe ICP loop closure must be OFF by default",
+            AppSettings.DEFAULT_LASER_LOOP_CLOSURE,
+        )
+    }
+}

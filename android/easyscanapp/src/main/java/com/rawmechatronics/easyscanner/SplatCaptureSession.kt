@@ -46,12 +46,14 @@ class SplatCaptureSession(
         val omegaCam: FloatArray? = null,
         val cameraIndex: Int = 0,
         val rigGroup: Int = -1,
+        val focusDiopters: Float = Float.NaN,
     )
 
     val photosDir = File(sessionDir, "splat_photos").apply { mkdirs() }
     val masksDir = File(sessionDir, "masks")
     private val lock = Any()
     private val entries = ArrayList<Entry>()
+    private var nextIndex: Int = 0
 
     @Volatile var paused: Boolean = false
     @Volatile var savedCount: Int = 0
@@ -133,6 +135,7 @@ class SplatCaptureSession(
         vioPose16: DoubleArray?,
         omegaCam: FloatArray? = null,
         stereoDepthEngine: StereoDepthEngine? = null,
+        focusDiopters: Float = Float.NaN,
     ): Entry? {
         val index: Int
         val camIdx = still.cameraIndex.coerceAtLeast(0)
@@ -144,7 +147,7 @@ class SplatCaptureSession(
                 // Secondary rig camera (e.g. Ultrawide) pairs with a primary still; allow up to maxPhotos pairs.
                 if (secondarySavedCount >= maxPhotos) return null
             }
-            index = entries.size
+            index = nextIndex++
         }
         val name = if (camIdx == 0) {
             "s%04d.jpg".format(Locale.US, index)
@@ -158,6 +161,7 @@ class SplatCaptureSession(
 
         val poseCopy = vioPose16?.takeIf { it.size == 16 }?.copyOf()
         val omegaCopy = omegaCam?.takeIf { it.size == 3 && it.all(Float::isFinite) }?.copyOf()
+        val focusCopy = if (focusDiopters.isFinite() && focusDiopters >= 0f) focusDiopters else Float.NaN
         val entry = Entry(
             file = "splat_photos/$name",
             timestampNs = still.timestampNs,
@@ -168,6 +172,7 @@ class SplatCaptureSession(
             omegaCam = omegaCopy,
             cameraIndex = camIdx,
             rigGroup = still.rigGroup,
+            focusDiopters = focusCopy,
         )
         synchronized(lock) {
             entries.add(entry)
@@ -278,6 +283,9 @@ class SplatCaptureSession(
             sb.append("\"sensor_timestamp_ns\": ").append(e.timestampNs).append(", ")
             sb.append("\"width\": ").append(e.width).append(", ")
             sb.append("\"height\": ").append(e.height).append(", ")
+            if (e.focusDiopters.isFinite() && e.focusDiopters >= 0f) {
+                sb.append("\"focus_d\": ").append(String.format(Locale.US, "%.4f", e.focusDiopters)).append(", ")
+            }
             if (e.rollingShutterSkewNs > 0L) {
                 sb.append("\"rolling_shutter_skew_ns\": ").append(e.rollingShutterSkewNs).append(", ")
             }

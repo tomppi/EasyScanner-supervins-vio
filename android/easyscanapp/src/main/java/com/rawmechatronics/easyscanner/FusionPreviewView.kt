@@ -12,6 +12,7 @@ import android.view.MotionEvent
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
@@ -53,13 +54,18 @@ internal class FusionPreviewStats {
     private var sumN = 0
 
     fun reset() {
-        totalLaserPoints = 0
+        resetLaserCloud()
         keyframeCount = 0
-        minX = Float.POSITIVE_INFINITY; minY = Float.POSITIVE_INFINITY; minZ = Float.POSITIVE_INFINITY
-        maxX = Float.NEGATIVE_INFINITY; maxY = Float.NEGATIVE_INFINITY; maxZ = Float.NEGATIVE_INFINITY
         camMinX = Float.POSITIVE_INFINITY; camMinY = Float.POSITIVE_INFINITY; camMinZ = Float.POSITIVE_INFINITY
         camMaxX = Float.NEGATIVE_INFINITY; camMaxY = Float.NEGATIVE_INFINITY; camMaxZ = Float.NEGATIVE_INFINITY
         camCount = 0
+    }
+
+    /** Clears only laser point cloud stats (used on EGL context loss when GPU cloud VBO is recreated). */
+    fun resetLaserCloud() {
+        totalLaserPoints = 0
+        minX = Float.POSITIVE_INFINITY; minY = Float.POSITIVE_INFINITY; minZ = Float.POSITIVE_INFINITY
+        maxX = Float.NEGATIVE_INFINITY; maxY = Float.NEGATIVE_INFINITY; maxZ = Float.NEGATIVE_INFINITY
         sumX = 0.0; sumY = 0.0; sumZ = 0.0; sumN = 0
     }
 
@@ -139,12 +145,19 @@ class FusionPreviewView @JvmOverloads constructor(
     )
 
     private val queue = ConcurrentLinkedQueue<PendingBatch>()
-    private val renderer = PreviewRenderer(queue)
+    private val totalCapturedPointsAtomic = AtomicInteger(0)
+    private val totalKeyframesAtomic = AtomicInteger(0)
+    private val renderer = PreviewRenderer(
+        queue = queue,
+        onCloudLost = { lostPts ->
+            totalCapturedPointsAtomic.updateAndGet { cur -> (cur - lostPts).coerceAtLeast(0) }
+        },
+    )
 
-    @Volatile var totalCapturedPoints: Int = 0
-        private set
-    @Volatile var totalKeyframes: Int = 0
-        private set
+    val totalCapturedPoints: Int
+        get() = totalCapturedPointsAtomic.get()
+    val totalKeyframes: Int
+        get() = totalKeyframesAtomic.get()
 
     init {
         setEGLContextClientVersion(3)
@@ -169,8 +182,8 @@ class FusionPreviewView @JvmOverloads constructor(
         vioPose: RigidPose?,
         isKeyframe: Boolean,
     ) {
-        if (capturedWorldLaser != null) totalCapturedPoints += capturedWorldLaser.size / 3
-        if (isKeyframe && vioPose != null) totalKeyframes++
+        if (capturedWorldLaser != null) totalCapturedPointsAtomic.addAndGet(capturedWorldLaser.size / 3)
+        if (isKeyframe && vioPose != null) totalKeyframesAtomic.incrementAndGet()
         // Keep the newest live pose/laser updates if GL is momentarily paused, never dropping captured batches.
         if (capturedWorldLaser == null && !isKeyframe) {
             while (queue.size >= 4) {
@@ -185,8 +198,8 @@ class FusionPreviewView @JvmOverloads constructor(
 
     fun clearPreview() {
         queue.clear()
-        totalCapturedPoints = 0
-        totalKeyframes = 0
+        totalCapturedPointsAtomic.set(0)
+        totalKeyframesAtomic.set(0)
         queueEvent {
             renderer.clear()
             requestRender()
@@ -211,6 +224,7 @@ class FusionPreviewView @JvmOverloads constructor(
     private var lastX = 0f
     private var lastY = 0f
     private var orbiting = false
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var lastSpan = 0f
     private var lastFocusX = 0f
     private var lastFocusY = 0f
@@ -228,6 +242,7 @@ class FusionPreviewView @JvmOverloads constructor(
         taps.onTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                activePointerId = e.getPointerId(0)
                 lastX = e.x; lastY = e.y; orbiting = true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -253,15 +268,50 @@ class FusionPreviewView @JvmOverloads constructor(
                     }
                     lastSpan = sp; lastFocusX = fx; lastFocusY = fy
                 } else if (orbiting) {
-                    val dx = (e.x - lastX) / width.coerceAtLeast(1)
-                    val dy = (e.y - lastY) / height.coerceAtLeast(1)
-                    lastX = e.x; lastY = e.y
+                    val idx = e.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                    val px = e.getX(idx)
+                    val py = e.getY(idx)
+                    val dx = (px - lastX) / width.coerceAtLeast(1)
+                    val dy = (py - lastY) / height.coerceAtLeast(1)
+                    lastX = px; lastY = py
                     queueEvent { renderer.orbit(dx, dy) }
                     requestRender()
                 }
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIdx = e.actionIndex
+                val remaining = e.pointerCount - 1
+                if (remaining >= 2) {
+                    var i0 = -1
+                    var i1 = -1
+                    for (i in 0 until e.pointerCount) {
+                        if (i == upIdx) continue
+                        if (i0 < 0) i0 = i else { i1 = i; break }
+                    }
+                    if (i0 >= 0 && i1 >= 0) {
+                        val dx = e.getX(i0) - e.getX(i1)
+                        val dy = e.getY(i0) - e.getY(i1)
+                        lastSpan = sqrt(dx * dx + dy * dy)
+                        lastFocusX = (e.getX(i0) + e.getX(i1)) / 2f
+                        lastFocusY = (e.getY(i0) + e.getY(i1)) / 2f
+                    }
+                    orbiting = false
+                } else {
+                    lastSpan = 0f
+                    val remIdx = if (upIdx == 0) 1 else 0
+                    if (remIdx < e.pointerCount) {
+                        activePointerId = e.getPointerId(remIdx)
+                        lastX = e.getX(remIdx)
+                        lastY = e.getY(remIdx)
+                        orbiting = true
+                    } else {
+                        orbiting = false
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                orbiting = false; lastSpan = 0f
+                orbiting = false; lastSpan = 0f; activePointerId = MotionEvent.INVALID_POINTER_ID
             }
         }
         return true
@@ -269,6 +319,7 @@ class FusionPreviewView @JvmOverloads constructor(
 
     private class PreviewRenderer(
         private val queue: ConcurrentLinkedQueue<PendingBatch>,
+        private val onCloudLost: (Int) -> Unit,
     ) : Renderer {
         private var cloudProg = 0
         private var solidProg = 0
@@ -281,6 +332,7 @@ class FusionPreviewView @JvmOverloads constructor(
 
         private val stats = FusionPreviewStats()
         private var cloudCount = 0
+        private var uploadedCloudPoints = 0
         private var cloudWriteCursor = 0
         private var cloudGpuCap = MAX_CLOUD_PTS
         private var liveCount = 0
@@ -308,8 +360,10 @@ class FusionPreviewView @JvmOverloads constructor(
         private var yaw = 0.55f
         private var pitch = 0.45f
         private var dist = 0.9f
-        private var panX = 0f
-        private var panY = 0f
+        // World-space pan offset so orbiting after panning never swings the target in a circle.
+        private var panWx = 0f
+        private var panWy = 0f
+        private var panWz = 0f
 
         private val proj = FloatArray(16)
         private val view = FloatArray(16)
@@ -331,10 +385,16 @@ class FusionPreviewView @JvmOverloads constructor(
             cloudVbo = ids[0]; liveVbo = ids[1]; kfVbo = ids[2]; frustumVbo = ids[3]
             gridVbo = ids[4]; axesVbo = ids[5]
 
-            // GPU cloud VBO cannot survive full EGL context loss, so reset cloud counts;
+            // GPU cloud VBO cannot survive full EGL context loss, so reset cloud counts & badge counter;
             // restore CPU-backed trajectory, live frustum, and live laser so expand/hide never wipes the minimap.
+            val lostPts = uploadedCloudPoints
             cloudCount = 0
+            uploadedCloudPoints = 0
             cloudWriteCursor = 0
+            if (lostPts > 0) {
+                stats.resetLaserCloud()
+                onCloudLost(lostPts)
+            }
             lastGridStep = -1f
 
             // Pre-allocate GPU-resident VBOs (6 MB for 524k laser points, 96 KB for 8k keyframes).
@@ -366,6 +426,7 @@ class FusionPreviewView @JvmOverloads constructor(
         fun clear() {
             stats.reset()
             cloudCount = 0
+            uploadedCloudPoints = 0
             cloudWriteCursor = 0
             liveCount = 0
             kfCount = 0
@@ -380,8 +441,9 @@ class FusionPreviewView @JvmOverloads constructor(
             userMoved = false
             yaw = 0.55f
             pitch = 0.45f
-            panX = 0f
-            panY = 0f
+            panWx = 0f
+            panWy = 0f
+            panWz = 0f
             val f = stats.computeFraming()
             centreX = f[0]; centreY = f[1]; centreZ = f[2]; radius = f[3]
             dist = radius * 2.5f
@@ -400,8 +462,16 @@ class FusionPreviewView @JvmOverloads constructor(
 
         fun pan(dx: Float, dy: Float) {
             userMoved = true
-            panX -= dx * dist * 0.9f
-            panY += dy * dist * 0.9f
+            val cp = cos(pitch); val sp = sin(pitch)
+            val cy = cos(yaw); val sy = sin(yaw)
+            // Current screen right & up axes in world coordinates (Z-up)
+            val rx = cy; val ry = sy; val rz = 0f
+            val ux = -sp * sy; val uy = sp * cy; val uz = cp
+            val stepX = -dx * dist * 0.9f
+            val stepY = dy * dist * 0.9f
+            panWx += rx * stepX + ux * stepY
+            panWy += ry * stepX + uy * stepY
+            panWz += rz * stepX + uz * stepY
         }
 
         private fun uploadLiveLaser(live: FloatArray) {
@@ -494,6 +564,7 @@ class FusionPreviewView @JvmOverloads constructor(
                 val b = queue.poll() ?: break
                 if (b.capturedLaser != null && b.capturedLaser.size >= 3) {
                     uploadCloudChunk(b.capturedLaser)
+                    uploadedCloudPoints += b.capturedLaser.size / 3
                     stats.recordLaserPoints(b.capturedLaser)
                     anyAdded = true
                 }
@@ -598,19 +669,17 @@ class FusionPreviewView @JvmOverloads constructor(
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
             val aspect = viewW.toFloat() / viewH.toFloat()
-            Matrix.perspectiveM(proj, 0, 48f, aspect, 0.01f, 25f)
+            val farClip = max(25f, dist + radius * 10f)
+            Matrix.perspectiveM(proj, 0, 48f, aspect, 0.01f, farClip)
             val cp = cos(pitch); val sp = sin(pitch)
             val cy = cos(yaw); val sy = sin(yaw)
             // SuperVINS world has +Z roughly up (gravity aligned) -> orbit around Z-up!
             val dx = cp * sy
             val dy = -cp * cy
             val dz = sp
-            // Right and up vectors for screen-space panning
-            val rx = cy; val ry = sy; val rz = 0f
-            val ux = -sp * sy; val uy = sp * cy; val uz = cp
-            val tx = centreX + rx * panX + ux * panY
-            val ty = centreY + ry * panX + uy * panY
-            val tz = centreZ + rz * panX + uz * panY
+            val tx = centreX + panWx
+            val ty = centreY + panWy
+            val tz = centreZ + panWz
             val ex = tx + dx * dist
             val ey = ty + dy * dist
             val ez = tz + dz * dist

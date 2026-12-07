@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -69,7 +70,7 @@ object CalibSolver {
             val rows = cf.readLines().size
             if (rows <= 2) { stillSession = s2; break }
         }
-        val noiseImu = stillSession?.let { parseImu(File(it, "imu.csv")) } ?: imu
+        val noiseImu = (stillSession?.let { parseImu(File(it, "imu.csv")) } ?: imu).sortedBy { it.ts }
         val noiseDur = if (noiseImu.size >= 2) noiseImu.last().ts - noiseImu.first().ts else 0.0
         if (noiseImu.size < 500 || noiseDur < 5.0) {
             return Result(false, "IMU noise recording too short: " + noiseImu.size + " samples, " + "%.1f".format(noiseDur) + " s. Record the still capture for at least 10 s with the phone untouched.")
@@ -318,43 +319,102 @@ object CalibSolver {
     // ---------------------------------------------------------------- IMU noise
 
     internal fun estimateNoise(imu: List<Imu>): ImuNoise {
-        val gyro = imu.filter { it.type == 'g' }
-        val accel = imu.filter { it.type == 'a' }
-        val dts = gyro.zipWithNext { a, b -> b.ts - a.ts }.filter { it > 0 }
-        val dt = if (dts.isEmpty()) 1.0 / 480.0 else dts.sorted()[dts.size / 2]
-        val win = (5.0 / dt).toInt().coerceAtLeast(50)
-        var bestScore = Double.MAX_VALUE
-        var best = 0
-        var i = 0
-        while (i + win <= accel.size) {
-            var score = 0.0
-            for (k in 0..2) {
-                var mean = 0.0
-                for (j in i until i + win) mean += comp(accel[j], k)
-                mean /= win
-                var v = 0.0
-                for (j in i until i + win) { val d = comp(accel[j], k) - mean; v += d * d }
-                score += sqrt(v / win)
+        val gyro = imu.filter { it.type == 'g' }.sortedBy { it.ts }
+        val accel = imu.filter { it.type == 'a' }.sortedBy { it.ts }
+
+        fun medianDt(list: List<Imu>): Double {
+            val dts = ArrayList<Double>(list.size)
+            for (j in 1 until list.size) {
+                val d = list[j].ts - list[j - 1].ts
+                if (d > 1e-6 && d < 1.0) dts.add(d)
             }
-            if (score < bestScore) { bestScore = score; best = i }
-            i += win / 2
+            if (dts.isEmpty()) return 1.0 / 480.0
+            dts.sort()
+            return dts[dts.size / 2]
         }
-        val a0 = best
-        val a1 = (best + win).coerceAtMost(accel.size)
-        val g0 = best.coerceAtMost(gyro.size)
-        val g1 = (best + win).coerceAtMost(gyro.size)
-        fun nd(list: List<Double>): Double {
-            if (list.size < 3) return 0.0
-            var s = 0.0
-            for (j in 1 until list.size) { val d = list[j] - list[j - 1]; s += d * d }
-            return sqrt(s / (list.size - 1)) / sqrt(2.0) * sqrt(dt)
+
+        val dtGyro = medianDt(gyro)
+        val dtAccel = medianDt(accel)
+
+        // Search quietest 5 s window in accel using accel's own sample rate (dtAccel).
+        val winA = (5.0 / dtAccel).toInt().coerceAtLeast(50).coerceAtMost(accel.size)
+        var bestScore = Double.MAX_VALUE
+        var bestA = 0
+        if (winA > 0) {
+            var i = 0
+            val step = (winA / 2).coerceAtLeast(1)
+            while (i + winA <= accel.size) {
+                var score = 0.0
+                for (k in 0..2) {
+                    var mean = 0.0
+                    for (j in i until i + winA) mean += comp(accel[j], k)
+                    mean /= winA
+                    var v = 0.0
+                    for (j in i until i + winA) { val d = comp(accel[j], k) - mean; v += d * d }
+                    score += sqrt(v / winA)
+                }
+                if (score < bestScore) { bestScore = score; bestA = i }
+                i += step
+            }
         }
-        val accelNd = (0..2).map { k -> nd((a0 until a1).map { comp(accel[it], k) }) }.average()
-        val gyroNd = (0..2).map { k -> nd((g0 until g1).map { comp(gyro[it], k) }) }.average()
+        val a0 = bestA
+        val a1 = (bestA + winA).coerceAtMost(accel.size)
+
+        // Match gyro window by timestamp [tStart, tEnd] rather than accel array index (handles asymmetric rates).
+        val g0: Int
+        val g1: Int
+        if (a1 > a0 && gyro.isNotEmpty()) {
+            val tStart = accel[a0].ts
+            val tEnd = accel[a1 - 1].ts
+            val lo = lowerBound(gyro, tStart)
+            var hi = lowerBound(gyro, tEnd)
+            while (hi < gyro.size && gyro[hi].ts <= tEnd) hi++
+            if (hi - lo >= 10) {
+                g0 = lo
+                g1 = hi
+            } else {
+                g0 = 0
+                g1 = gyro.size
+            }
+        } else {
+            g0 = 0
+            g1 = gyro.size
+        }
+
+        // Multi-sample Allan bin averaging at tau ~ 0.10 s (within 0.05..0.15 s) so internal MEMS
+        // low-pass filters (40-100 Hz) do not attenuate continuous-time white-noise density.
+        fun allanNd(list: List<Imu>, from: Int, to: Int, k: Int, dt: Double): Double {
+            val n = to - from
+            if (n < 3 || !dt.isFinite() || dt <= 0.0) return 0.0
+            val targetBin = (0.10 / dt).roundToInt().coerceAtLeast(1)
+            val maxBin = (n / 8).coerceAtLeast(1)
+            val m = targetBin.coerceAtMost(maxBin).coerceAtLeast(1)
+            val nBins = n / m
+            if (nBins < 2) return 0.0
+            val tau = m * dt
+            var prevMean = 0.0
+            var sumSq = 0.0
+            for (b in 0 until nBins) {
+                var sum = 0.0
+                val base = from + b * m
+                for (j in 0 until m) sum += comp(list[base + j], k)
+                val mean = sum / m
+                if (b > 0) {
+                    val d = mean - prevMean
+                    sumSq += d * d
+                }
+                prevMean = mean
+            }
+            return sqrt(sumSq / (2.0 * (nBins - 1)) * tau)
+        }
+
+        val accelNd = (0..2).map { k -> allanNd(accel, a0, a1, k, dtAccel) }.average()
+        val gyroNd = (0..2).map { k -> allanNd(gyro, g0, g1, k, dtGyro) }.average()
         val bias = DoubleArray(3) { k ->
             if (g1 <= g0) 0.0 else (g0 until g1).map { comp(gyro[it], k) }.average()
         }
-        return ImuNoise(accelNd, gyroNd, 1.0 / dt, bias)
+        val rateHz = if (gyro.size >= 2) 1.0 / dtGyro else 1.0 / dtAccel
+        return ImuNoise(accelNd, gyroNd, rateHz, bias)
     }
 
     private fun comp(s: Imu, k: Int) = when (k) { 0 -> s.x; 1 -> s.y; else -> s.z }

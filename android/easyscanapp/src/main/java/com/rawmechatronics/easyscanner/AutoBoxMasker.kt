@@ -34,6 +34,9 @@ data class AutoBoxFrameSnapshot(
     val cy: Double,
     val pose: RigidPose?,
     val sensorOrientation: Int,
+    val uw: StereoLaserTriangulator.UwYuvFrame? = null,
+    val stereoRig: StereoCameraRig? = null,
+    val wideDist: DoubleArray = DoubleArray(5),
 )
 
 /**
@@ -57,9 +60,22 @@ object AutoBoxMasker {
         val stats: TwoViewAutoBox.MaskStats,
         val source: String,
         val elapsedMs: Long,
+        val stereoDepthM: FloatArray? = null,
+        val stereoRectInfo: CreStereoRunner.RectifyInfo? = null,
     )
 
-    fun segmentSnapshot(context: Context, snap: AutoBoxFrameSnapshot): Output? {
+    private val stereoInitLock = Any()
+    @Volatile private var oneShotStereoReady = false
+    @Volatile private var oneShotStereoAttempted = false
+    @Volatile private var devicePkgReady = false
+    private var oneShotRectKey: String = ""
+    private var oneShotRectInfo: CreStereoRunner.RectifyInfo? = null
+
+    fun segmentSnapshot(
+        context: Context,
+        snap: AutoBoxFrameSnapshot,
+        includeStereo: Boolean = true,
+    ): Output? {
         val pose = snap.pose ?: return null
         val t0 = System.currentTimeMillis()
         if (!OpenCVLoader.initLocal()) {
@@ -67,36 +83,36 @@ object AutoBoxMasker {
             return null
         }
 
-        val bgrSensor = yuvToBgrMat(snap)
-        val upright = rotateForDisplay(bgrSensor, snap.sensorOrientation)
-        if (upright !== bgrSensor) bgrSensor.release()
-
-        // If the camera is in dark manual laser exposure, lift brightness on our temporary copy
-        // so U2-Net still clearly sees the object silhouette against the room.
-        val boosted = boostIfDark(upright)
-        if (boosted !== upright) upright.release()
-
+        // Pass 1: Full-frame 320x320 U2-Net with STRICT crosshair lock (never falls back to an
+        // unrelated off-center background blob like nearby furniture).
         var source = "NPU U2-Net"
-        var alphaUpright: Mat? = runU2NetOnce(context, boosted)
-        if (alphaUpright == null) {
-            source = "GrabCut"
-            alphaUpright = runGrabCutFallback(boosted)
+        var maskSensor: Mat? = runSingleMaskPass(context, snap, cropFrac = 1.0) { s -> source = s }
+
+        // Pass 2 (small-object / furniture-leakage rescue): if full-frame U2-Net missed the small
+        // object under the crosshair (or leaked into a >35% furniture blob), automatically retry on
+        // a 2x center crop (50%x50% around crosshair -> 4x object pixel area, cropping out clutter)
+        // and place the exact mask back into the center [80..240, 80..240] of the 320x320 sensor mask.
+        val needZoomRetry = if (maskSensor == null) {
+            true
+        } else {
+            val fullFrac = Core.countNonZero(maskSensor).toDouble() / (MASK_SIZE * MASK_SIZE).toDouble()
+            fullFrac > 0.35
         }
-        boosted.release()
-        val alphaRaw = alphaUpright ?: return null
-
-        val cleanedUpright = cleanCenteredForegroundMask(alphaRaw)
-        alphaRaw.release()
-        if (cleanedUpright == null) return null
-
-        // Rotate the 320x320 mask back into sensor orientation so (mx, my) aligns 1-to-1 with
-        // camera intrinsics (fx, fy, cx, cy) and sensor pixel coordinates (u, v).
-        val maskSensor = unrotateFromDisplay(cleanedUpright, snap.sensorOrientation)
-        if (maskSensor !== cleanedUpright) cleanedUpright.release()
+        if (needZoomRetry) {
+            var zoomSrc = source
+            val zoomedSensor = runSingleMaskPass(context, snap, cropFrac = 0.5) { s -> zoomSrc = "$s 2×" }
+            if (zoomedSensor != null) {
+                maskSensor?.release()
+                maskSensor = embedCenterCropMask(zoomedSensor, cropFrac = 0.5)
+                zoomedSensor.release()
+                source = zoomSrc
+            }
+        }
+        val finalMaskSensor = maskSensor ?: return null
 
         val bytes = ByteArray(MASK_SIZE * MASK_SIZE)
-        maskSensor.get(0, 0, bytes)
-        maskSensor.release()
+        finalMaskSensor.get(0, 0, bytes)
+        finalMaskSensor.release()
 
         val fx = if (snap.fx.isFinite() && snap.fx > 10.0) snap.fx else snap.width * 0.72
         val fy = if (snap.fy.isFinite() && snap.fy > 10.0) snap.fy else fx
@@ -114,28 +130,166 @@ object AutoBoxMasker {
             maskW = MASK_SIZE,
             maskH = MASK_SIZE,
             mask = bytes,
+            dist = snap.wideDist.copyOf(),
         )
         val stats = TwoViewAutoBox.extractMaskStats(viewMask) ?: return null
+        val stereoPair = if (includeStereo) runOneShotStereoDepth(context, snap, fx, fy, cx, cy) else null
         val elapsed = System.currentTimeMillis() - t0
+        val finalSource = if (stereoPair != null) "$source + Stereo" else source
         Log.i(
             TAG,
-            "AutoBox mask ($source): area=%.1f%% bbox=[%.0f..%.0f, %.0f..%.0f] in %d ms".format(
+            "AutoBox mask ($finalSource): area=%.1f%% bbox=[%.0f..%.0f, %.0f..%.0f] in %d ms".format(
                 java.util.Locale.US,
                 stats.areaFrac * 100.0, stats.minU, stats.maxU, stats.minV, stats.maxV, elapsed,
             ),
         )
-        return Output(viewMask, stats, source, elapsed)
+        return Output(
+            viewMask = viewMask,
+            stats = stats,
+            source = finalSource,
+            elapsedMs = elapsed,
+            stereoDepthM = stereoPair?.first,
+            stereoRectInfo = stereoPair?.second,
+        )
+    }
+
+    /**
+     * One-shot CREStereo metric depth on the tapped Wide+UW snapshot (only when `crestereo.tflite`
+     * is already present locally; stays 100% idle during 60 fps scanning and never blocks on download).
+     */
+    private fun runOneShotStereoDepth(
+        context: Context,
+        snap: AutoBoxFrameSnapshot,
+        wideFx: Double,
+        wideFy: Double,
+        wideCx: Double,
+        wideCy: Double,
+    ): Pair<FloatArray, CreStereoRunner.RectifyInfo>? {
+        val uw = snap.uw ?: return null
+        val rig = snap.stereoRig ?: return null
+        if (!CreStereoRunner.nativeLoaded) return null
+        val modelFile = File(context.filesDir, CreStereoRunner.MODEL_FILENAME)
+        if (!modelFile.isFile || modelFile.length() < 10_000_000L) return null
+
+        return synchronized(stereoInitLock) {
+            runCatching {
+                fun ensureStereoReady(): Boolean {
+                    val backend = CreStereoRunner.backendName()
+                    val nativeAlive = backend != "OFF" && backend != "NO_NATIVE" && backend != "FAILED"
+                    if (!nativeAlive) {
+                        if (oneShotStereoReady) {
+                            // Process-global g_cre was released externally (e.g. Activity destroy); allow re-init.
+                            oneShotStereoReady = false
+                            oneShotStereoAttempted = false
+                            oneShotRectKey = ""
+                            oneShotRectInfo = null
+                        }
+                        if (!oneShotStereoAttempted) {
+                            oneShotStereoAttempted = true
+                            val rc = CreStereoRunner.init(context.applicationContext, modelFile)
+                            oneShotStereoReady = (rc == 0)
+                            Log.i(TAG, "One-shot CREStereo init rc=$rc backend=${CreStereoRunner.backendName()}")
+                        }
+                    } else {
+                        oneShotStereoReady = true
+                    }
+                    return oneShotStereoReady
+                }
+
+                if (!ensureStereoReady()) return@runCatching null
+
+                val wideDistHash = snap.wideDist.contentHashCode()
+                val uwDistHash = rig.uwInfo.guess?.dist?.contentHashCode() ?: 0
+                val extrHash = rig.tWideFromUw.contentHashCode()
+                val rectKey = String.format(
+                    java.util.Locale.US,
+                    "%dx%d_%dx%d_%s_%s_%.1f_%.1f_%.1f_%.1f_%d_%d_%d",
+                    snap.width, snap.height, uw.width, uw.height,
+                    rig.wideInfo.id, rig.uwInfo.id,
+                    wideFx, wideFy, wideCx, wideCy,
+                    wideDistHash, uwDistHash, extrHash,
+                )
+
+                fun configureRectIfNeeded(force: Boolean): CreStereoRunner.RectifyInfo? {
+                    var info = oneShotRectInfo
+                    if (force || info == null || oneShotRectKey != rectKey || CreStereoRunner.currentFRectPx() <= 0.0) {
+                        val calWide = IntrinsicsGuess(
+                            fx = wideFx,
+                            fy = wideFy,
+                            cx = wideCx,
+                            cy = wideCy,
+                            dist = snap.wideDist,
+                            width = snap.width.toDouble(),
+                            height = snap.height.toDouble(),
+                        )
+                        info = CreStereoRunner.configureRectify(
+                            rig = rig,
+                            wideW = snap.width,
+                            wideH = snap.height,
+                            uwW = uw.width,
+                            uwH = uw.height,
+                            calibratedWide = calWide,
+                        )
+                        if (info != null) {
+                            oneShotRectInfo = info
+                            oneShotRectKey = rectKey
+                        }
+                    }
+                    return info
+                }
+
+                var rInfo = configureRectIfNeeded(force = false)
+                var out = if (rInfo != null) {
+                    CreStereoRunner.infer(
+                        snap.y, snap.u, snap.v, snap.yStride, snap.uvStride, snap.uvPixelStride,
+                        uw.y, uw.u, uw.v, uw.yStride, uw.uvStride, uw.uvPixelStride,
+                    )
+                } else null
+
+                // If native g_cre was destroyed or clobbered concurrently, reset and retry init once.
+                if (out == null) {
+                    oneShotStereoReady = false
+                    oneShotStereoAttempted = false
+                    oneShotRectKey = ""
+                    oneShotRectInfo = null
+                    if (ensureStereoReady()) {
+                        rInfo = configureRectIfNeeded(force = true)
+                        if (rInfo != null) {
+                            out = CreStereoRunner.infer(
+                                snap.y, snap.u, snap.v, snap.yStride, snap.uvStride, snap.uvPixelStride,
+                                uw.y, uw.u, uw.v, uw.yStride, uw.uvStride, uw.uvPixelStride,
+                            )
+                        }
+                    }
+                }
+
+                val finalOut = out ?: return@runCatching null
+                val finalInfo = rInfo ?: return@runCatching null
+                val liveF = CreStereoRunner.currentFRectPx()
+                val effInfo = if (liveF > 50.0 && kotlin.math.abs(liveF - finalInfo.fRectPx) > 0.5) {
+                    finalInfo.copy(fRectPx = liveF).also { oneShotRectInfo = it }
+                } else finalInfo
+                finalOut.depthMeters to effInfo
+            }.onFailure {
+                Log.w(TAG, "One-shot CREStereo depth failed: ${it.message}")
+            }.getOrNull()
+        }
     }
 
     private fun runU2NetOnce(context: Context, bgrUpright: Mat): Mat? = runCatching {
         val pkg = stageAssetsIfPresent(context) ?: return null
         if (!ensureDevicePkg(pkg)) return null
 
-        val small = Mat()
-        Imgproc.resize(bgrUpright, small, Size(MASK_SIZE.toDouble(), MASK_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        val small = if (bgrUpright.cols() == MASK_SIZE && bgrUpright.rows() == MASK_SIZE) {
+            bgrUpright
+        } else {
+            Mat().also {
+                Imgproc.resize(bgrUpright, it, Size(MASK_SIZE.toDouble(), MASK_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            }
+        }
         val rgb = Mat()
         Imgproc.cvtColor(small, rgb, Imgproc.COLOR_BGR2RGB)
-        small.release()
+        if (small !== bgrUpright) small.release()
         val rgbBytes = ByteArray(MASK_SIZE * MASK_SIZE * 3)
         rgb.get(0, 0, rgbBytes)
         rgb.release()
@@ -145,11 +299,12 @@ object AutoBoxMasker {
         val inputFile = File(work, "in.raw")
         inputFile.writeBytes(rgbBytes)
         val listFile = File(work, "list.txt")
-        listFile.writeText(inputFile.absolutePath + "\n")
+        if (!listFile.isFile) listFile.writeText(inputFile.absolutePath + "\n")
         val outDir = File(work, "out")
-        runShell("rm -rf '${outDir.absolutePath}' && mkdir -p '${outDir.absolutePath}'")
 
-        val cmd = "cd '$DEVICE_PKG' && " +
+        // Single shell invocation: clear previous output + run QNN HTP U2-Net context binary.
+        val cmd = "rm -rf '${outDir.absolutePath}' && mkdir -p '${outDir.absolutePath}' && " +
+            "cd '$DEVICE_PKG' && " +
             "LD_LIBRARY_PATH='$DEVICE_PKG' ADSP_LIBRARY_PATH='$DEVICE_PKG/skel' " +
             "./bin/qnn-net-run --backend libQnnHtp.so --retrieve_context models/u2net.bin " +
             "--input_list '${listFile.absolutePath}' --output_dir '${outDir.absolutePath}' " +
@@ -157,6 +312,7 @@ object AutoBoxMasker {
             "--use_native_input_files --use_native_output_files"
         val res = runShell(cmd)
         if (res.code != 0) {
+            devicePkgReady = false
             Log.w(TAG, "qnn-net-run failed (${res.code}): ${res.out.takeLast(240)}")
             return null
         }
@@ -196,16 +352,68 @@ object AutoBoxMasker {
     }.getOrNull()
 
     /**
-     * Thresholds, morphologically cleans, and keeps the single best center-weighted connected
-     * foreground component so corner clutter or detached blobs never bloat the 3D Scan Box.
+     * Runs one U2-Net (or GrabCut fallback) pass over a centered [cropFrac] fraction (`1.0` full
+     * frame, `0.5` 2× zoom crop) of [snap] and returns a 320×320 binary mask in sensor orientation
+     * strictly covering the center crosshair, or null if the crosshair missed the object.
+     */
+    private fun runSingleMaskPass(
+        context: Context,
+        snap: AutoBoxFrameSnapshot,
+        cropFrac: Double,
+        onSource: (String) -> Unit,
+    ): Mat? {
+        val bgrSensor = yuvToBgr320Mat(snap, cropFrac)
+        val upright = rotateForDisplay(bgrSensor, snap.sensorOrientation)
+        if (upright !== bgrSensor) bgrSensor.release()
+
+        val boosted = boostIfDark(upright)
+        if (boosted !== upright) upright.release()
+
+        var srcLabel = "NPU U2-Net"
+        var alphaUpright: Mat? = runU2NetOnce(context, boosted)
+        if (alphaUpright == null) {
+            srcLabel = "GrabCut"
+            alphaUpright = runGrabCutFallback(boosted)
+        }
+        boosted.release()
+        val alphaRaw = alphaUpright ?: return null
+        onSource(srcLabel)
+
+        val cleanedUpright = cleanCenteredForegroundMask(alphaRaw)
+        alphaRaw.release()
+        if (cleanedUpright == null) return null
+
+        val maskSensor = unrotateFromDisplay(cleanedUpright, snap.sensorOrientation)
+        if (maskSensor !== cleanedUpright) cleanedUpright.release()
+        return maskSensor
+    }
+
+    /** Places a 320×320 center-crop mask back into exact full-frame 320×320 sensor coordinates. */
+    private fun embedCenterCropMask(cropMaskSensor: Mat, cropFrac: Double): Mat {
+        val subSize = (MASK_SIZE * cropFrac).toInt().coerceIn(32, MASK_SIZE)
+        val off = (MASK_SIZE - subSize) / 2
+        val resized = Mat()
+        Imgproc.resize(cropMaskSensor, resized, Size(subSize.toDouble(), subSize.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+        val full = Mat.zeros(MASK_SIZE, MASK_SIZE, CvType.CV_8UC1)
+        val roi = full.submat(off, off + subSize, off, off + subSize)
+        resized.copyTo(roi)
+        roi.release()
+        resized.release()
+        return full
+    }
+
+    /**
+     * Thresholds, morphologically cleans, and STRICTLY selects the foreground component covering
+     * the center aiming crosshair (`±14 px` on 320×320). Never falls back to an unrelated giant
+     * background object elsewhere in the frame.
      */
     private fun cleanCenteredForegroundMask(alpha: Mat): Mat? {
         val bin = Mat()
         Imgproc.threshold(alpha, bin, 128.0, 255.0, Imgproc.THRESH_BINARY)
         val totalPx = alpha.rows() * alpha.cols()
-        if (Core.countNonZero(bin) < totalPx * 0.008) {
+        if (Core.countNonZero(bin) < totalPx * 0.003) {
             // Retry with slightly softer threshold for low-contrast / dark objects.
-            Imgproc.threshold(alpha, bin, 90.0, 255.0, Imgproc.THRESH_BINARY)
+            Imgproc.threshold(alpha, bin, 85.0, 255.0, Imgproc.THRESH_BINARY)
         }
         val kOpen = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
         val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
@@ -223,43 +431,57 @@ object AutoBoxMasker {
             return null
         }
 
-        val halfW = alpha.cols() * 0.5
-        val halfH = alpha.rows() * 0.5
+        val lblData = IntArray(totalPx)
+        labels.get(0, 0, lblData)
+        labels.release()
+
+        // STRICT crosshair selection: only accept a foreground component that actually touches
+        // the center aiming reticle (±14 px on 320x320). Never grab unrelated off-center clutter.
+        val rows = alpha.rows()
+        val cols = alpha.cols()
+        val cxInt = cols / 2
+        val cyInt = rows / 2
+        val aimVotes = IntArray(numLabels)
+        val radius = 14
+        val r2 = radius * radius
+        for (dy in -radius..radius) {
+            val yy = (cyInt + dy).coerceIn(0, rows - 1)
+            val rowOff = yy * cols
+            for (dx in -radius..radius) {
+                if (dx * dx + dy * dy > r2) continue
+                val lbl = lblData[rowOff + (cxInt + dx).coerceIn(0, cols - 1)]
+                if (lbl in 1 until numLabels) aimVotes[lbl]++
+            }
+        }
         var bestId = -1
-        var bestScore = -1.0
+        var bestVotes = 0
         for (id in 1 until numLabels) {
             val area = stats.get(id, Imgproc.CC_STAT_AREA)[0]
-            if (area < totalPx * 0.004) continue
-            val cx = centroids.get(id, 0)[0]
-            val cy = centroids.get(id, 1)[0]
-            val dx = (cx - halfW) / halfW
-            val dy = (cy - halfH) / halfH
-            val d2 = dx * dx + dy * dy
-            val score = area * (0.30 + 0.70 * exp(-2.2 * d2))
-            if (score > bestScore) {
-                bestScore = score
+            val areaFrac = area / totalPx.toDouble()
+            if (aimVotes[id] > bestVotes && areaFrac in 0.002..0.72) {
+                bestVotes = aimVotes[id]
                 bestId = id
             }
         }
         stats.release(); centroids.release()
-        if (bestId < 0) {
-            labels.release()
+        if (bestId < 0 || bestVotes < 6) {
             return null
         }
 
-        val lblData = IntArray(totalPx)
-        labels.get(0, 0, lblData)
-        labels.release()
         val outBytes = ByteArray(totalPx)
         for (i in 0 until totalPx) {
             if (lblData[i] == bestId) outBytes[i] = 255.toByte()
         }
-        val out = Mat(alpha.rows(), alpha.cols(), CvType.CV_8UC1)
+        val out = Mat(rows, cols, CvType.CV_8UC1)
         out.put(0, 0, outBytes)
         return out
     }
 
-    private fun yuvToBgrMat(snap: AutoBoxFrameSnapshot): Mat {
+    /**
+     * Direct pixel-centered 320x320 YUV420 -> BGR conversion over a centered [cropFrac] window
+     * (`1.0` = full sensor frame, `0.5` = 2× zoom crop around the center crosshair).
+     */
+    private fun yuvToBgr320Mat(snap: AutoBoxFrameSnapshot, cropFrac: Double = 1.0): Mat {
         val w = snap.width
         val h = snap.height
         val y = snap.y
@@ -268,14 +490,24 @@ object AutoBoxMasker {
         val yStride = snap.yStride
         val uvStride = snap.uvStride
         val uvPix = snap.uvPixelStride
-        val bgr = ByteArray(w * h * 3)
+        val outW = MASK_SIZE
+        val outH = MASK_SIZE
+        val f = cropFrac.coerceIn(0.25, 1.0)
+        val x0 = (1.0 - f) * 0.5 * w
+        val y0 = (1.0 - f) * 0.5 * h
+        val spanW = f * w
+        val spanH = f * h
+        val bgr = ByteArray(outW * outH * 3)
+        val colLut = IntArray(outW) { x -> (x0 + (x + 0.5) * spanW / outW).toInt().coerceIn(0, w - 1) }
+        val uvColLut = IntArray(outW) { x -> (colLut[x] ushr 1) * uvPix }
         var dst = 0
-        for (row in 0 until h) {
+        for (dy in 0 until outH) {
+            val row = (y0 + (dy + 0.5) * spanH / outH).toInt().coerceIn(0, h - 1)
             val yRow = row * yStride
             val uvRow = (row ushr 1) * uvStride
-            for (col in 0 until w) {
-                val yIdx = yRow + col
-                val uvIdx = uvRow + (col ushr 1) * uvPix
+            for (dx in 0 until outW) {
+                val yIdx = yRow + colLut[dx]
+                val uvIdx = uvRow + uvColLut[dx]
                 val yv = if (yIdx in y.indices) (y[yIdx].toInt() and 0xFF) else 0
                 val uv = if (uvIdx in u.indices) (u[uvIdx].toInt() and 0xFF) - 128 else 0
                 val vv = if (uvIdx in v.indices) (v[uvIdx].toInt() and 0xFF) - 128 else 0
@@ -287,7 +519,7 @@ object AutoBoxMasker {
                 bgr[dst++] = r.toByte()
             }
         }
-        val mat = Mat(h, w, CvType.CV_8UC3)
+        val mat = Mat(outH, outW, CvType.CV_8UC3)
         mat.put(0, 0, bgr)
         return mat
     }
@@ -368,15 +600,20 @@ object AutoBoxMasker {
     }
 
     private fun ensureDevicePkg(pkg: File): Boolean {
+        if (devicePkgReady) return true
         val marker = "$DEVICE_PKG/.version"
         val current = runShell("cat '$marker' 2>/dev/null").out.trim()
-        if (current == PKG_VERSION) return true
+        if (current == PKG_VERSION) {
+            devicePkgReady = true
+            return true
+        }
         val staged = runShell(
             "rm -rf '$DEVICE_PKG' && mkdir -p /data/local/tmp && " +
                 "cp -r '${pkg.absolutePath}' '$DEVICE_PKG' && " +
                 "chmod -R 755 '$DEVICE_PKG' && " +
                 "echo -n '$PKG_VERSION' > '$DEVICE_PKG/.version'",
         )
+        if (staged.code == 0) devicePkgReady = true
         return staged.code == 0
     }
 

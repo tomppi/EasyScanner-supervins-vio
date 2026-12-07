@@ -234,4 +234,93 @@ class CalibSolverTest {
         assertTrue("scale factor wrong: " + scale, abs(scale - 1.0) < 0.02)
     }
 
+    @Test
+    fun estimateNoiseHandlesAsymmetricRatesUnsortedInputAndMatchesGyroByTimestamp() {
+        val rng = java.util.Random(42)
+        val dtA = 1.0 / 200.0 // 200 Hz accel
+        val dtG = 1.0 / 400.0 // 400 Hz gyro
+        val trueAccelNd = 2.0e-3
+        val trueGyroNd = 3.0e-4
+        val trueBias = doubleArrayOf(0.012, -0.008, 0.005)
+        val sigmaA = trueAccelNd / sqrt(dtA)
+        val sigmaG = trueGyroNd / sqrt(dtG)
+
+        val imu = ArrayList<CalibSolver.Imu>(8000)
+        // 12 seconds total: first 4 s bumped/moved, last 8 s genuinely stationary.
+        for (i in 0 until 2400) {
+            val t = 10.0 + i * dtA
+            val bump = if (t < 14.0) 1.5 * sin(20.0 * t) else 0.0
+            imu.add(
+                CalibSolver.Imu(
+                    'a', t,
+                    bump + sigmaA * rng.nextGaussian(),
+                    bump * 0.5 + sigmaA * rng.nextGaussian(),
+                    9.81 + sigmaA * rng.nextGaussian(),
+                ),
+            )
+        }
+        for (i in 0 until 4800) {
+            val t = 10.0 + i * dtG
+            val bumpG = if (t < 14.0) 0.50 else 0.0
+            imu.add(
+                CalibSolver.Imu(
+                    'g', t,
+                    trueBias[0] + bumpG + sigmaG * rng.nextGaussian(),
+                    trueBias[1] - bumpG + sigmaG * rng.nextGaussian(),
+                    trueBias[2] + bumpG + sigmaG * rng.nextGaussian(),
+                ),
+            )
+        }
+        // Shuffle to prove estimateNoise() sorts both streams by timestamp.
+        imu.shuffle(rng)
+
+        val n = CalibSolver.estimateNoise(imu)
+        assertTrue("expected gyro rate ~400 Hz, got ${n.rateHz}", abs(n.rateHz - 400.0) < 2.0)
+        assertTrue("accelNd out of expected band for 2e-3: ${n.accelNd}", n.accelNd in 1.2e-3..3.2e-3)
+        assertTrue("gyroNd out of expected band for 3e-4: ${n.gyroNd}", n.gyroNd in 1.8e-4..4.8e-4)
+        assertTrue("bias[0] wrong (gyro window not timestamp-matched): ${n.bias[0]}", abs(n.bias[0] - trueBias[0]) < 0.002)
+        assertTrue("bias[1] wrong (gyro window not timestamp-matched): ${n.bias[1]}", abs(n.bias[1] - trueBias[1]) < 0.002)
+        assertTrue("bias[2] wrong (gyro window not timestamp-matched): ${n.bias[2]}", abs(n.bias[2] - trueBias[2]) < 0.002)
+    }
+
+    @Test
+    fun estimateNoiseRecoversWhiteNoiseDensityUnderMemsLowPassFilter() {
+        val rng = java.util.Random(99)
+        val dt = 1.0 / 480.0
+        val trueAccelNd = 2.5e-3
+        val trueGyroNd = 3.5e-4
+        val sigmaA = trueAccelNd / sqrt(dt)
+        val sigmaG = trueGyroNd / sqrt(dt)
+        // Simulate 50 Hz 1st-order MEMS hardware LPF that causes 1-step diff to underestimate ~4-5x.
+        val tauLpf = 1.0 / (2.0 * Math.PI * 50.0)
+        val alpha = dt / (tauLpf + dt)
+
+        val aState = doubleArrayOf(0.0, 0.0, 9.81)
+        val gState = doubleArrayOf(0.0, 0.0, 0.0)
+        val imu = ArrayList<CalibSolver.Imu>(9600)
+        for (i in 0 until 4800) {
+            val t = 50.0 + i * dt
+            val rawA = doubleArrayOf(
+                sigmaA * rng.nextGaussian(),
+                sigmaA * rng.nextGaussian(),
+                9.81 + sigmaA * rng.nextGaussian(),
+            )
+            val rawG = doubleArrayOf(
+                sigmaG * rng.nextGaussian(),
+                sigmaG * rng.nextGaussian(),
+                sigmaG * rng.nextGaussian(),
+            )
+            for (k in 0..2) {
+                aState[k] += alpha * (rawA[k] - aState[k])
+                gState[k] += alpha * (rawG[k] - gState[k])
+            }
+            imu.add(CalibSolver.Imu('a', t, aState[0], aState[1], aState[2]))
+            imu.add(CalibSolver.Imu('g', t, gState[0], gState[1], gState[2]))
+        }
+
+        val n = CalibSolver.estimateNoise(imu)
+        assertTrue("LPF-filtered accelNd underestimated or wrong: ${n.accelNd}", n.accelNd in 1.5e-3..3.8e-3)
+        assertTrue("LPF-filtered gyroNd underestimated or wrong: ${n.gyroNd}", n.gyroNd in 2.0e-4..5.5e-4)
+    }
+
 }

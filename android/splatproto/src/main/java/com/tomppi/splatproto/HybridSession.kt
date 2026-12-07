@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 
 /**
  * First consumer of the unified EasyScanner hybrid session
@@ -32,6 +33,8 @@ class HybridSession(
         val laserPoints: Int,
         /** The 640x480 analysis JPEG written for this frame, or null. */
         val jpeg: File?,
+        /** Timestamp-matched physical lens focus distance in diopters (NaN if absent). */
+        val focusDiopters: Double = Double.NaN,
     )
 
     /** The nearest analysis frame to a still, with the signed/absolute time gap. */
@@ -94,8 +97,12 @@ class HybridSession(
             val iPose = idx("pose16")
             val iVio = idx("vio_pose16")
             val iJpeg = idx("jpeg")
+            val iFocus = idx("focus_d")
             if (iFrame < 0 || iTs < 0) return emptyList()
             val laserDir = File(sessionDir, laserDirName)
+            val cnnDir = File(sessionDir, "laser_cnn").takeIf {
+                it.isDirectory && File(it, "report.json").isFile
+            }
             val out = ArrayList<Frame>(lines.size - 1)
             for (line in lines.drop(1)) {
                 if (line.isBlank()) continue
@@ -103,20 +110,38 @@ class HybridSession(
                 if (p.size <= maxOf(iFrame, iTs)) continue
                 val frame = p[iFrame].toIntOrNull() ?: continue
                 val ts = p[iTs].toLongOrNull() ?: continue
-                // Older/TrackerRecorder rows carry one extra scalar before the
-                // board pose (the header/row column count can differ). Find the
-                // two 16-float matrices by content, not by a fixed offset.
-                val boardAt = firstMatrix(p, iPose)
-                val board = boardAt?.second
-                val vio = if (boardAt != null) firstMatrix(p, boardAt.first + 1)?.second else firstMatrix(p, iVio)?.second
-                val laser = File(laserDir, "f%05d.f32".format(frame))
+                // Read pose16 and vio_pose16 directly at their header indices when the row
+                // aligns with the header; allow the legacy +1 shift (one extra scalar before
+                // pose16) ONLY when p.size == header.size + 1, and never let boardPose consume
+                // the vio_pose16 column.
+                val legacyShift = if (p.size == header.size + 1) {
+                    val jpegAtHeader = iJpeg >= 0 && p.getOrNull(iJpeg)?.endsWith(".jpg", true) == true
+                    val jpegShifted = iJpeg >= 0 && p.getOrNull(iJpeg + 1)?.endsWith(".jpg", true) == true
+                    val poseCellIsScalar = iPose >= 0 &&
+                        p.getOrNull(iPose)?.let { it.isNotBlank() && parse16(it) == null } == true
+                    if (jpegShifted || (!jpegAtHeader && poseCellIsScalar)) 1 else 0
+                } else 0
+                val poseCol = if (iPose >= 0) iPose + legacyShift else -1
+                val vioCol = if (iVio >= 0) iVio + legacyShift else -1
+                val board = if (poseCol >= 0 && poseCol != vioCol) {
+                    p.getOrNull(poseCol)?.let(::parse16)
+                } else null
+                val vio = if (vioCol >= 0) p.getOrNull(vioCol)?.let(::parse16) else null
+                val fname = "f%05d.f32".format(Locale.US, frame)
+                val cnnFile = cnnDir?.let { File(it, fname) }
+                val laser = if (cnnFile != null && cnnFile.isFile) cnnFile else File(laserDir, fname)
                 val points = if (laser.isFile && laser.length() > 0L && laser.length() % 12L == 0L)
                     (laser.length() / 12L).toInt() else 0
-                val jpegName = p.getOrNull(iJpeg)?.takeIf { it.endsWith(".jpg", true) }
+                val jpegCol = if (iJpeg >= 0) iJpeg + legacyShift else -1
+                val jpegName = (if (jpegCol >= 0) p.getOrNull(jpegCol) else null)?.takeIf { it.endsWith(".jpg", true) }
                     ?: p.lastOrNull { it.endsWith(".jpg", true) }
                 val jpeg = jpegName?.let { File(sessionDir, it) }?.takeIf { it.isFile }
+                val focusCol = if (iFocus >= 0) iFocus + legacyShift else -1
+                val focusD = if (focusCol >= 0) {
+                    p.getOrNull(focusCol)?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: Double.NaN
+                } else Double.NaN
                 out.add(Frame(frame, ts, board, vio,
-                    laser.takeIf { points > 0 }, points, jpeg))
+                    laser.takeIf { points > 0 }, points, jpeg, focusD))
             }
             out.sortBy { it.timestampNs }
             return out
@@ -126,18 +151,6 @@ class HybridSession(
             if (s.isBlank()) return null
             val v = s.trim().split(' ').mapNotNull { it.toDoubleOrNull() }
             return if (v.size == 16) DoubleArray(16) { v[it] } else null
-        }
-
-        /** First field at or after [from] that holds exactly 16 numbers. */
-        private fun firstMatrix(p: List<String>, from: Int): Pair<Int, DoubleArray>? {
-            if (from < 0) return null
-            var i = from
-            while (i < p.size && i < from + 4) {
-                val m = parse16(p[i])
-                if (m != null) return i to m
-                i++
-            }
-            return null
         }
     }
 }

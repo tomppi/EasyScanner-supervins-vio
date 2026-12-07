@@ -87,6 +87,9 @@ class VioRunner(
 
     @Volatile var initialized = false
         private set
+    /** Monotonic wall-clock ms (`SystemClock.elapsedRealtime`) when [initialized] last became true. */
+    @Volatile var initializedAtMs = 0L
+        private set
     /** Set by release(): the native VIO/SuperPoint context is gone and must be recreated. */
     @Volatile var released = false
         private set
@@ -97,9 +100,126 @@ class VioRunner(
     @Volatile var tFeedMs = 0.0
     @Volatile var lastDetN = 0
     @Volatile var lastSpeedMps = 0.0
+    // Live Universal VIO Virtual-Anchor Loop Closure diagnostics (5 cm keyframes + LighterGlue + 4-DoF pose graph).
+    @Volatile var loopClosureEnabled = true
+        private set
+    @Volatile var loopAnchorCount = 0
+        private set
+    @Volatile var loopClosureCount = 0
+        private set
+    @Volatile var loopLastInliers = 0
+        private set
+    @Volatile var loopDriftMm = 0f
+        private set
+    @Volatile var loopDriftYawDeg = 0f
+        private set
+    private val loopStatusBuf = FloatArray(6)
+    /** Calibrated Kalibr shutter-midpoint offset `td_UW - td_Wide` (seconds) for stereo laser sync. */
+    @Volatile var stereoUwMinusWideTdSec: Double = 0.0
+        private set
+    @Volatile private var zuptActiveCached: Boolean = false
+    @Volatile var zuptEnabledCached: Boolean = true
+        private set
+    @Volatile private var rebootEpochCached: Int = 0
+    @Volatile private var liveTdSecCached: Double = 0.0
+    @Volatile private var gravCam0Cached: DoubleArray = doubleArrayOf(0.0, 0.0, 1.0)
+    @Volatile private var stereoObsCached: Int = 0
+    @Volatile private var landmarkCountCached: Int = 0
     @Volatile private var fgKeepMask: BooleanArray? = null
     @Volatile private var fgKeepW: Int = 0
     @Volatile private var fgKeepH: Int = 0
+
+    private fun refreshDiagnostics(): Boolean {
+        val rl = handleLock.readLock()
+        rl.lock()
+        val buf = DoubleArray(8)
+        val ok = try {
+            val h = vio
+            h != 0L && NativeLib.hasSuperVins && NativeLib.nativeVioGetDiagnostics(h, buf)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            rl.unlock()
+        }
+        if (ok) {
+            zuptActiveCached = buf[0] > 0.5
+            if (buf[1].isFinite()) liveTdSecCached = buf[1]
+            if (buf[2].isFinite()) rebootEpochCached = buf[2].toInt().coerceAtLeast(0)
+            if (buf[3].isFinite() && buf[4].isFinite() && buf[5].isFinite()) {
+                gravCam0Cached = doubleArrayOf(buf[3], buf[4], buf[5])
+            }
+            if (buf[6].isFinite()) stereoObsCached = buf[6].toInt().coerceAtLeast(0)
+            if (buf[7].isFinite()) landmarkCountCached = buf[7].toInt().coerceAtLeast(0)
+        }
+        return ok
+    }
+
+    /** True while SuperVINS ZUPT (Zero-Velocity Update) is active on the newest window frame. */
+    val isZuptActive: Boolean
+        get() {
+            if (vio != 0L) refreshDiagnostics()
+            return zuptActiveCached
+        }
+
+    /** Monotonic counter incremented every time SuperVINS reboots (`NON_LINEAR -> INITIAL`). */
+    val rebootEpoch: Int
+        get() {
+            if (vio != 0L) refreshDiagnostics()
+            return rebootEpochCached
+        }
+
+    /** Live online-estimated camera-IMU time offset `td` (seconds; `t_imu = t_cam + td`). */
+    val liveTdSec: Double
+        get() {
+            if (vio != 0L) refreshDiagnostics()
+            return liveTdSecCached
+        }
+
+    /**
+     * Returns a snapshot of converged SuperVINS 3D landmarks packed as `[x0, y0, z0, ...]`
+     * in drift-corrected VIO world metres (up to [maxPts] points). Empty array if not initialized.
+     */
+    fun getWorldLandmarks(maxPts: Int = 256): FloatArray {
+        val cap = maxPts.coerceIn(0, 1024)
+        if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return FloatArray(0)
+        val tmp = FloatArray(cap * 3)
+        val rl = handleLock.readLock()
+        rl.lock()
+        val count = try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioGetLandmarksWorld(h, tmp, cap) else 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            rl.unlock()
+        }
+        if (count <= 0) return FloatArray(0)
+        val floats = (count * 3).coerceAtMost(tmp.size)
+        return if (floats == tmp.size) tmp else tmp.copyOf(floats)
+    }
+
+    /**
+     * Returns spatially deduplicated 3D world positions `[x0, y0, z0, ...]` (metres, drift-corrected)
+     * of saved LighterGlue virtual-anchor points across captured keyframes (up to [maxPts]).
+     */
+    fun getLoopAnchorPointsWorld(maxPts: Int = 384): FloatArray {
+        val cap = maxPts.coerceIn(0, 1024)
+        if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return FloatArray(0)
+        val tmp = FloatArray(cap * 3)
+        val rl = handleLock.readLock()
+        rl.lock()
+        val count = try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioGetLoopAnchorPointsWorld(h, tmp, cap) else 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            rl.unlock()
+        }
+        if (count <= 0) return FloatArray(0)
+        val floats = (count * 3).coerceAtMost(tmp.size)
+        return if (floats == tmp.size) tmp else tmp.copyOf(floats)
+    }
 
     /** Optional CREStereo foreground keep-mask for Markerless Turntable background suppression. */
     fun setForegroundKeepMask(mask: BooleanArray?, w: Int, h: Int) {
@@ -109,6 +229,264 @@ class VioRunner(
     }
     /** Start feeding VIO without the warm-up banner (calibration captures). */
     fun startTrackingSilent() { tracking = true }
+
+    /** Enable or disable Universal Virtual-Anchor Loop Closure at runtime. */
+    fun setLoopClosureEnabled(enabled: Boolean) {
+        loopClosureEnabled = enabled
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioSetLoopClosure(h, enabled)
+        } finally {
+            rl.unlock()
+        }
+        if (enabled && !LoopMatcher.isReady()) {
+            val appCtx = ctx.applicationContext ?: ctx
+            Thread({ runCatching { LoopMatcher.init(appCtx) } }, "vio-loop-lg-init").start()
+        }
+    }
+
+    /** Clear the virtual-anchor keyframe map when starting a brand-new scan session. */
+    fun resetLoopMap() {
+        loopAnchorCount = 0
+        loopClosureCount = 0
+        loopLastInliers = 0
+        loopDriftMm = 0f
+        loopDriftYawDeg = 0f
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioResetLoopMap(h)
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /**
+     * Export per-keyframe 4-DoF residual trajectory deltas `[ts, dyaw, dtx, dty, dtz, ...]` from
+     * the solved universal pose graph so any scan mode (Laser-Only, Fusion, Splat) can upgrade
+     * already-recorded `vio_pose16` rows retroactively.
+     */
+    fun exportPoseGraphDeltas(): DoubleArray? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            if (NativeLib.nativeVioGetLoopStatus(h, loopStatusBuf)) {
+                loopAnchorCount = loopStatusBuf[1].toInt()
+                loopClosureCount = loopStatusBuf[2].toInt()
+                loopLastInliers = loopStatusBuf[3].toInt()
+                loopDriftMm = loopStatusBuf[4]
+                loopDriftYawDeg = loopStatusBuf[5]
+            }
+            return NativeLib.nativeVioGetPoseGraphDeltas(h)
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Export JSON array of verified loop-closure events for permanent session diagnostics. */
+    fun exportLoopEventsJson(): String? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            return runCatching { NativeLib.nativeVioGetLoopEventsJson(h) }.getOrNull()
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Export JSON object of candidate-rejection telemetry & per-KF near-3D anchor stats. */
+    fun exportLoopDiagJson(): String? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            return runCatching { NativeLib.nativeVioGetLoopDiagJson(h) }.getOrNull()
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Export compact binary trace (`vio_loop_trace.bin`, ~500 KB) of keyframes + LightGlue pairs for offline replay. */
+    fun exportLoopTraceBytes(): ByteArray? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            return runCatching { NativeLib.nativeVioGetLoopTraceBytes(h) }.getOrNull()
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    private val imuNoiseFloor: ZuptCalibration.ImuNoiseFloor? by lazy {
+        ZuptCalibration.readImuNoiseFloor(ctx.filesDir)
+    }
+
+    /** Push calibrated (or temporarily disabled) ZUPT thresholds live into SuperVINS & 60 Hz propagation. */
+    fun applyZuptConfig(cfg: ZuptCalibration.Config) {
+        val eff = cfg.resolved(imuNoiseFloor)
+        zuptEnabledCached = eff.enabled
+        if (!eff.enabled) zuptActiveCached = false
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return
+            NativeLib.nativeVioSetZuptConfig(
+                h,
+                eff.enabled,
+                eff.autoAdjust,
+                eff.maxMeanGyroRadps,
+                eff.maxPeakGyroRadps,
+                eff.maxAccStdMps2,
+                eff.maxGravErrMps2,
+                eff.maxFlowCohRatePxps,
+                eff.maxFlowMedRatePxps,
+                eff.maxFlowP75RatePxps,
+                eff.sigmaVelMps,
+                eff.sigmaPosM,
+            )
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    private val motionMetricsBuf = DoubleArray(17)
+
+    /** Read live newest-interval IMU + depth-normalized coherent flow + soft-ZUPT & auto-adapter limits. */
+    fun getMotionMetrics(): ZuptCalibration.MotionSample? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            if (!NativeLib.nativeVioGetMotionMetrics(h, motionMetricsBuf)) return null
+            val zuptW = motionMetricsBuf[7].coerceIn(0.0, 1.0)
+            val ancDisp = motionMetricsBuf[10]
+            return ZuptCalibration.MotionSample(
+                meanGyroRadps = motionMetricsBuf[0],
+                peakGyroRadps = motionMetricsBuf[1],
+                accStdMps2 = motionMetricsBuf[2],
+                flowCohRatePxps = motionMetricsBuf[3],
+                flowMedRatePxps = motionMetricsBuf[4],
+                flowP75RatePxps = motionMetricsBuf[5],
+                flowCount = motionMetricsBuf[6].toInt(),
+                zuptActive = zuptW >= 0.04,
+                zuptWeight = zuptW,
+                sceneDepthM = motionMetricsBuf[8],
+                visSpeedMps = motionMetricsBuf[9],
+                anchorDispPx = if (ancDisp >= 0.0) ancDisp else 0.0,
+                anchorActive = ancDisp >= 0.0,
+                anchorBroken = motionMetricsBuf[11] > 0.5,
+                liveMaxMeanGyroRadps = motionMetricsBuf[12],
+                liveMaxAccStdMps2 = motionMetricsBuf[13],
+                liveMaxFlowCohRatePxps = motionMetricsBuf[14],
+                liveMaxFlowMedRatePxps = motionMetricsBuf[15],
+                liveMaxFlowP75RatePxps = motionMetricsBuf[16],
+            )
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Begin buffering live `(IMU + tracked featureFrame)` packets in C++ for ChArUco ZUPT auto-tuning. */
+    fun startZuptAutoTuneRecord() {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioZuptTuneStartRecord(h)
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Stop buffering ZUPT auto-tune packets; returns `(imuCount, frameCount)`. */
+    fun stopZuptAutoTuneRecord(): Pair<Int, Int> {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return 0 to 0
+            val c = NativeLib.nativeVioZuptTuneStopRecord(h)
+            return if (c.size >= 2) c[0] to c[1] else 0 to 0
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Cancel any active ZUPT auto-tune recording or headless Ceres replay solve. */
+    fun cancelZuptAutoTune() {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioZuptTuneCancel(h)
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /** Poll `(trialsDone, trialsTotal)` while headless ZUPT auto-tune replay is running. */
+    fun zuptAutoTuneProgress(): Pair<Int, Int> {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return 0 to 0
+            val p = NativeLib.nativeVioZuptTuneGetProgress(h)
+            return if (p.size >= 2) p[0] to p[1] else 0 to 0
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    /**
+     * Run headless SuperVINS replay sweep on the calling background thread against recorded
+     * ChArUco Wide-camera ground-truth centers `[gtTs]` (sec) and `[gtXyz]` (metres, 3*N).
+     */
+    fun runZuptAutoTune(
+        gtTs: DoubleArray,
+        gtXyz: DoubleArray,
+        currentCfg: ZuptCalibration.Config,
+    ): ZuptCalibration.AutoTuneResult? {
+        val eff = currentCfg.resolved(imuNoiseFloor)
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            val out = DoubleArray(24)
+            val ok = NativeLib.nativeVioZuptTuneRun(
+                h,
+                gtTs,
+                gtXyz,
+                eff.enabled,
+                eff.autoAdjust,
+                eff.maxFlowCohRatePxps,
+                eff.maxFlowMedRatePxps,
+                eff.maxFlowP75RatePxps,
+                eff.maxMeanGyroRadps,
+                eff.maxPeakGyroRadps,
+                eff.maxAccStdMps2,
+                eff.sigmaVelMps,
+                eff.sigmaPosM,
+                out,
+            )
+            return if (ok) ZuptCalibration.AutoTuneResult.fromNative(out) else null
+        } finally {
+            rl.unlock()
+        }
+    }
 
     /** OpenVINS static-init stage: after stillness it asks the user to move. */
     fun initReadyToMove(): Boolean {
@@ -136,7 +514,7 @@ class VioRunner(
     @Volatile var lastFeatureTimestampNs: Long = 0L
     /** true when the engine actually received a VIO pose this frame (real capture, not just init). */
     @Volatile var poseApplied = false
-    /** the 5 s warm-up completed; nothing (scan or calibration) starts before this */
+    /** the 10 s warm-up completed; nothing (scan or calibration) starts before this */
     @Volatile var warmupDone = false
     @Volatile var lastPoseAppliedNs = 0L
 
@@ -151,6 +529,7 @@ class VioRunner(
     }
     // drawn by the UI thread while the VIO thread appends: must be thread-safe
     private val trajectory = java.util.concurrent.CopyOnWriteArrayList<FloatArray>()
+    private val odometer = VioOdometer()
     @Volatile private var laserPx = FloatArray(0)
     private var laserW = 0
     private var laserH = 0
@@ -216,6 +595,10 @@ class VioRunner(
             Log.e(TAG, "SuperVINS create failed (config/parse error) - marker-free pose disabled")
             return
         }
+        val zuptCfg = ZuptCalibration.load(ctx.filesDir)
+        applyZuptConfig(zuptCfg)
+        Log.i(TAG, "ZUPT loaded: ${zuptCfg.summary()}")
+        configureOdometerNoiseFloor(dir)
         // Load XFeat (64-D descriptors, 640x480 grayscale) on QNN HTP NPU.
         var spHandle = 0L
         try {
@@ -256,6 +639,21 @@ class VioRunner(
         } catch (e: Exception) {
             NativeLib.nativeVioSetLightGlue(0)
             Log.w(TAG, "LighterGlue init failed", e)
+        }
+        // Universal VIO Virtual-Anchor Loop Closure: enable 5 cm keyframe map + init separate
+        // LighterGlue loop matcher asynchronously so VIO startup never blocks.
+        val loopOn = runCatching { AppSettings.load(ctx).vioLoopClosure }.getOrDefault(true)
+        loopClosureEnabled = loopOn
+        val vHandleInit = vio
+        if (vHandleInit != 0L) {
+            runCatching { NativeLib.nativeVioSetLoopClosure(vHandleInit, loopOn) }
+        }
+        if (loopOn && !LoopMatcher.isReady()) {
+            val appCtx = ctx.applicationContext ?: ctx
+            Thread({
+                val ok = runCatching { LoopMatcher.init(appCtx) }.getOrDefault(false)
+                Log.i(TAG, "Universal VIO LoopMatcher async init ready=$ok")
+            }, "vio-loop-lg-init").start()
         }
         // Track-continuity PyrLK bridge for LighterGlue (on by default so single-frame blur
         // doesn't break 10-frame sliding-window tracks; disable via "0" in Settings -> Development).
@@ -397,12 +795,64 @@ class VioRunner(
         val timestampSec = timestampNs * 1e-9
         if (!(timestampSec > lastFrameTs)) return null
         lastFrameTs = timestampSec
+        if (!initialized) {
+            val rl = handleLock.readLock()
+            rl.lock()
+            val nowInit = try {
+                val h = vio
+                h != 0L && NativeLib.nativeVioInitialized(h)
+            } finally {
+                rl.unlock()
+            }
+            if (nowInit) {
+                initialized = true
+                if (initializedAtMs == 0L) initializedAtMs = android.os.SystemClock.elapsedRealtime()
+                Log.i(TAG, "VIO initialized=true")
+            }
+        }
         return if (initialized) cameraPoseAndTwistAtFrame(timestampSec, omegaCamOut, velCamOut) else null
+    }
+
+    /** Re-queries the world-to-camera pose at [timestampNs] without the monotonic timestamp gate (used right after a loop-map reset). */
+    fun queryPoseAtTimestamp(timestampNs: Long): DoubleArray? {
+        if (!tracking || !initialized || vio == 0L || sp == 0L) return null
+        return cameraPoseAndTwistAtFrame(timestampNs * 1e-9, DoubleArray(3), DoubleArray(3))
+    }
+
+    /**
+     * Queries the world-to-camera 4x4 pose at [tsNs] WITHOUT mutating [trajectory],
+     * [lastFrameTs], or the native loop-closer smooth drift EMA. Safe for out-of-order
+     * auxiliary lookups (e.g. Ultrawide tag fallback or delayed still frames).
+     */
+    fun queryPoseAtTimestampReadOnly(tsNs: Long): DoubleArray? {
+        if (!tracking || !initialized || vio == 0L || sp == 0L || !NativeLib.hasSuperVins) return null
+        val p = DoubleArray(3)
+        val q = DoubleArray(4)
+        val rl = handleLock.readLock()
+        rl.lock()
+        val ok = try {
+            val h = vio
+            h != 0L && NativeLib.nativeVioGetPoseAtFrameReadOnly(h, tsNs * 1e-9, p, q)
+        } finally {
+            rl.unlock()
+        }
+        if (!ok) return null
+        return worldToCameraPose16(p, q)
+    }
+
+    /** Fast lock-free pre-check so 60 Hz camera callers skip 2.76 MB Y-plane copies on skipped frames. */
+    fun canDispatchVisualFrame(timestampNs: Long): Boolean {
+        if (!tracking || vio == 0L || sp == 0L || visualHandler == null || visualBusy.get()) return false
+        val timestampSec = timestampNs * 1e-9
+        val last = lastVisualDispatchTs
+        return last < 0.0 || (timestampSec - last) >= VISUAL_FRAME_MIN_DT_SEC
     }
 
     // Reusable buffers owned exclusively by the single in-flight visual frame while `visualBusy == true`.
     private var vioY0Pool = ByteArray(0)
     private var vioY1Pool = ByteArray(0)
+    private val vioGray0Pool = ByteArray(GW * GH)
+    private val vioGray1Pool = ByteArray(GW * GH)
 
     /**
      * Dispatches the current Camera2 Y-plane onto `vio-vis` (~12–15 Hz) AFTER laser detection
@@ -466,17 +916,23 @@ class VioRunner(
         }
     }
 
+    /** Multi-focus Wide intrinsics curve `K(D)` for per-frame cam1 focus-breathing & VCM center compensation. */
+    @Volatile var focusIntrinsicsModel: FocusIntrinsicsModel? = null
+
     /**
-     * Dispatches a synchronized stereo `(cam0, cam1)` grayscale pair onto `vio-vis` (~12–15 Hz)
+     * Dispatches a synchronized stereo `(cam0, cam1)` grayscale pair onto `vio-vis` (~12–20 Hz)
      * for true paired-image Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`).
      */
     fun dispatchVisualFramePair(
         y0Bytes: ByteArray, y0Stride: Int, w0: Int, h0: Int,
         y1Bytes: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
         timestampNs: Long,
+        cam1TimestampNs: Long = timestampNs,
+        cam1FocusDiopters: Float = Float.NaN,
     ) {
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
+        val cam1DtSec = ((cam1TimestampNs - timestampNs) * 1e-9).coerceIn(-0.05, 0.05)
         val vh = visualHandler ?: return
         if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
             visualBusy.compareAndSet(false, true)
@@ -492,7 +948,10 @@ class VioRunner(
             lastVisualDispatchTs = timestampSec
             val posted = vh.post {
                 try {
-                    runVisualFrame(c0, y0Stride, w0, h0, c1, y1Stride, w1, h1, timestampNs, timestampSec)
+                    runVisualFrame(
+                        c0, y0Stride, w0, h0, c1, y1Stride, w1, h1,
+                        timestampNs, timestampSec, cam1DtSec, cam1FocusDiopters,
+                    )
                 } catch (t: Throwable) {
                     Log.w(TAG, "async VIO stereo visual frame failed", t)
                 } finally {
@@ -520,6 +979,8 @@ class VioRunner(
         y: ByteArray, yStride: Int, width: Int, height: Int,
         y1: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
         timestampNs: Long, timestampSec: Double,
+        cam1DtSec: Double = 0.0,
+        cam1FocusDiopters: Float = Float.NaN,
     ) = synchronized(visualLock) {
         if (!tracking) return@synchronized
         val vHandle = vio
@@ -527,9 +988,17 @@ class VioRunner(
         if (vHandle == 0L || sHandle == 0L) return@synchronized
         val tStage0 = System.nanoTime()
 
-        val gray = bilinearDownsampleY(y, yStride, width, height, GW, GH)
+        val gray = if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y, yStride, width, height, vioGray0Pool, GW, GH)) {
+            vioGray0Pool
+        } else {
+            bilinearDownsampleY(y, yStride, width, height, GW, GH)
+        }
         val gray1 = if (y1 != null && w1 > 0 && h1 > 0 && y1Stride >= w1) {
-            bilinearDownsampleY(y1, y1Stride, w1, h1, GW, GH)
+            if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1Pool, GW, GH)) {
+                vioGray1Pool
+            } else {
+                bilinearDownsampleY(y1, y1Stride, w1, h1, GW, GH)
+            }
         } else null
         tYConvMs = (System.nanoTime() - tStage0) / 1e6
         val tFeat0 = System.nanoTime()
@@ -622,7 +1091,19 @@ class VioRunner(
         }
         val tFeed0 = System.nanoTime()
         val fed = if (gray1 != null) {
-            NativeLib.nativeVioFeedStereoFrame(vHandle, gray, gray1, timestampSec, kp, desc)
+            // When cam0 is fixed-focus UW and cam1 is VCM autofocus Wide, pass exact per-frame K1(D)
+            // focus breathing + VCM principal-point shift into C++ stereo epipolar/Ceres normalization.
+            val cam1Corr = if (stereoVioCamera != null && cam1FocusDiopters.isFinite()) {
+                focusIntrinsicsModel?.correctionAt(cam1FocusDiopters.toDouble(), GW, GH)
+                    ?: FocusIntrinsicsModel.FrameCorrection.IDENTITY
+            } else {
+                FocusIntrinsicsModel.FrameCorrection.IDENTITY
+            }
+            NativeLib.nativeVioFeedStereoFrame(
+                vHandle, gray, gray1, timestampSec, cam1DtSec,
+                cam1Corr.fxScale, cam1Corr.fyScale, cam1Corr.dCxPx, cam1Corr.dCyPx,
+                kp, desc,
+            )
         } else {
             NativeLib.nativeVioFeedFrame(vHandle, gray, timestampSec, kp, desc)
         }
@@ -634,10 +1115,21 @@ class VioRunner(
         val now = NativeLib.nativeVioInitialized(vHandle)
         if (now != initialized) {
             initialized = now
+            initializedAtMs = if (now) android.os.SystemClock.elapsedRealtime() else 0L
+            if (!now) resetOdometer()
             Log.i(TAG, "VIO initialized=" + now)
         }
         if (now && NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)) {
             lastSpeedMps = Math.sqrt(stVel[0] * stVel[0] + stVel[1] * stVel[1] + stVel[2] * stVel[2])
+        }
+        refreshDiagnostics()
+        if (now && frameCount % 10 == 0 && NativeLib.nativeVioGetLoopStatus(vHandle, loopStatusBuf)) {
+            loopClosureEnabled = loopStatusBuf[0] > 0.5f
+            loopAnchorCount = loopStatusBuf[1].toInt()
+            loopClosureCount = loopStatusBuf[2].toInt()
+            loopLastInliers = loopStatusBuf[3].toInt()
+            loopDriftMm = loopStatusBuf[4]
+            loopDriftYawDeg = loopStatusBuf[5]
         }
         tFeedMs = (System.nanoTime() - tFeed0) / 1e6
         frameCount++
@@ -680,6 +1172,17 @@ class VioRunner(
      */
     private fun syncStereoSuperVinsConfig(dir: File) {
         val outFile = File(dir, "supervins_stereo.yaml")
+        val stereoKalibr = runCatching {
+            val f = File(dir, "kalibr_imucam_chain_stereo.yaml")
+            if (f.isFile) VioCalibrationProfile.parseStereoKalibrYaml(f.readText()) else null
+        }.getOrNull()
+        // Kalibr convention: t_imu = t_cam + td, with cam0=Wide and cam1=UW in stereo YAML.
+        // True elapsed time t_uw_true - t_wide_true = (ts_uw - ts_wide) + (td_UW - td_Wide).
+        stereoUwMinusWideTdSec = if (stereoKalibr != null) {
+            (stereoKalibr.cam1.timeshiftS - stereoKalibr.cam0.timeshiftS).coerceIn(-0.05, 0.05)
+        } else {
+            0.0
+        }
         val rig = stereoSuperVinsRig
         if (rig == null) {
             if (outFile.exists()) outFile.delete()
@@ -692,10 +1195,6 @@ class VioRunner(
             return
         }
         val cam0IsUw = stereoVioCamera != null
-        val stereoKalibr = runCatching {
-            val f = File(dir, "kalibr_imucam_chain_stereo.yaml")
-            if (f.isFile) VioCalibrationProfile.parseStereoKalibrYaml(f.readText()) else null
-        }.getOrNull()
 
         val tCam1Imu: DoubleArray
         val cam1Scaled: DoubleArray
@@ -929,6 +1428,18 @@ class VioRunner(
             rl.unlock()
         }
         if (!ok) return null
+        if (poseLogCount++ % 60 == 0) {
+            android.util.Log.i(TAG, "pose log p=(%.3f,%.3f,%.3f) q=(%.3f,%.3f,%.3f,%.3f) traj=%d".format(
+                p[0], p[1], p[2], q[0], q[1], q[2], q[3], trajectory.size))
+        }
+        odometer.addPoint(p[0], p[1], p[2], timestampSec)
+        if (trajectory.size > 4000) trajectory.removeAt(0)
+        trajectory.add(floatArrayOf(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()))
+        return worldToCameraPose16(p, q)
+    }
+
+    /** Converts camera-in-world `(p, q_wxyz)` into EasyScanner's 4x4 row-major world-to-camera pose. */
+    private fun worldToCameraPose16(p: DoubleArray, q: DoubleArray): DoubleArray {
         val w = q[0]
         val x = q[1]
         val y = q[2]
@@ -943,12 +1454,6 @@ class VioRunner(
         val r20 = 2.0 * (x * z - y * w)
         val r21 = 2.0 * (y * z + x * w)
         val r22 = 1.0 - 2.0 * (x * x + y * y)
-        if (poseLogCount++ % 60 == 0) {
-            android.util.Log.i(TAG, "pose log p=(%.3f,%.3f,%.3f) q=(%.3f,%.3f,%.3f,%.3f) traj=%d".format(
-                p[0], p[1], p[2], q[0], q[1], q[2], q[3], trajectory.size))
-        }
-        if (trajectory.size > 4000) trajectory.removeAt(0)
-        trajectory.add(floatArrayOf(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()))
         val out = DoubleArray(16)
         // engine wants world -> camera: transpose
         out[0] = r00
@@ -1070,17 +1575,40 @@ class VioRunner(
         }
     }
 
-    /** Path length (sum of camera-position steps) in metres. */
-    fun traveledMeters(): Double {
-        var sum = 0.0
-        var px = 0.0; var py = 0.0; var pz = 0.0
-        var have = false
-        for (p in trajectory) {
-            if (p.size < 3 || !p[0].isFinite() || !p[1].isFinite() || !p[2].isFinite()) continue
-            if (have) sum += kotlin.math.sqrt((p[0]-px)*(p[0]-px) + (p[1]-py)*(p[1]-py) + (p[2]-pz)*(p[2]-pz)).toDouble()
-            px = p[0].toDouble(); py = p[1].toDouble(); pz = p[2].toDouble(); have = true
-        }
-        return sum
+    /** Cumulative path length (sum of all camera-position steps since VIO start/reset), metres. */
+    fun traveledMeters(): Double = odometer.totalMeters()
+
+    /** Reset cumulative odometer and breadcrumb trail (e.g. on VIO reboot or teardown). */
+    fun resetOdometer() {
+        odometer.reset()
+        trajectory.clear()
+    }
+
+    /** Seeds `VioOdometer`'s measurement-noise floor from calibrated IMU noise + `T_cam_imu` lever arm. */
+    private fun configureOdometerNoiseFloor(configDir: File) {
+        val imuFloor = ZuptCalibration.readImuNoiseFloor(ctx.filesDir) ?: return
+        val leverArmM = runCatching {
+            val f = File(configDir, "kalibr_imucam_chain.yaml")
+            if (!f.isFile) null else parseKalibrTcamImu(f.readText())?.let { t ->
+                kotlin.math.sqrt(t[3] * t[3] + t[7] * t[7] + t[11] * t[11]).coerceIn(0.005, 0.25)
+            }
+        }.getOrNull() ?: VioOdometer.DEFAULT_LEVER_ARM_M
+        odometer.configureFromImuNoise(
+            accSampleSigmaMps2 = imuFloor.accSampleSigmaMps2,
+            gyroSampleSigmaRadps = imuFloor.gyroSampleSigmaRadps,
+            leverArmM = leverArmM,
+        )
+        Log.i(
+            TAG,
+            String.format(
+                java.util.Locale.US,
+                "Odometer calibrated-floor KF: floor=%.2f mm (accSig=%.3f m/s^2 gyrSig=%.4f rad/s lever=%.1f mm)",
+                odometer.imuNoiseFloorMeters() * 1000.0,
+                imuFloor.accSampleSigmaMps2,
+                imuFloor.gyroSampleSigmaRadps,
+                leverArmM * 1000.0,
+            ),
+        )
     }
 
     /** Straight-line displacement from the first trajectory point, metres. */
@@ -1141,6 +1669,7 @@ class VioRunner(
         imuThread?.quitSafely()
         try { imuThread?.join(300) } catch (_: InterruptedException) {}
         imuThread = null
+        cancelZuptAutoTune()
         synchronized(imuLock) {
             val wl = handleLock.writeLock()
             wl.lock()
@@ -1157,7 +1686,15 @@ class VioRunner(
             sp = 0L
         }
         initialized = false
+        initializedAtMs = 0L
         tracking = false
+        resetOdometer()
+        zuptActiveCached = false
+        rebootEpochCached = 0
+        liveTdSecCached = 0.0
+        gravCam0Cached = doubleArrayOf(0.0, 0.0, 1.0)
+        stereoObsCached = 0
+        landmarkCountCached = 0
         visualBusy.set(false)
         lastKp = null
         lastSpeedMps = 0.0
@@ -1187,7 +1724,7 @@ class VioRunner(
         private const val TAG = "VioRunner"
         const val GW = 640
         const val GH = 480
-        private const val VISUAL_FRAME_MIN_DT_SEC = 0.055
+        private const val VISUAL_FRAME_MIN_DT_SEC = 0.042
         internal const val UW_OVERRIDE_MARKER = "# stereo_uw_override"
         private val CONFIGS = listOf("estimator_config.yaml", "kalibr_imu_chain.yaml", "kalibr_imucam_chain.yaml")
 
@@ -1264,6 +1801,31 @@ class VioRunner(
                 for (yy in 0 until dstH) System.arraycopy(y, yy * yStride, out, yy * dstW, dstW)
                 return out
             }
+            // Fast exact pixel-centered 3x3 path for 1920x1440 -> 640x480:
+            // (xx + 0.5) * 3 - 0.5 == 3*xx + 1.0 (exact integer center of each 3x3 block).
+            if (srcW == dstW * 3 && srcH == dstH * 3) {
+                for (yy in 0 until dstH) {
+                    val row0 = (yy * 3) * yStride
+                    val row1 = row0 + yStride
+                    val row2 = row1 + yStride
+                    val outRow = yy * dstW
+                    var sx = 0
+                    for (xx in 0 until dstW) {
+                        val sum = (y[row0 + sx].toInt() and 0xff) +
+                            (y[row0 + sx + 1].toInt() and 0xff) +
+                            (y[row0 + sx + 2].toInt() and 0xff) +
+                            (y[row1 + sx].toInt() and 0xff) +
+                            (y[row1 + sx + 1].toInt() and 0xff) +
+                            (y[row1 + sx + 2].toInt() and 0xff) +
+                            (y[row2 + sx].toInt() and 0xff) +
+                            (y[row2 + sx + 1].toInt() and 0xff) +
+                            (y[row2 + sx + 2].toInt() and 0xff)
+                        out[outRow + xx] = ((sum + 4) / 9).toByte()
+                        sx += 3
+                    }
+                }
+                return out
+            }
             val scaleX = srcW.toDouble() / dstW
             val scaleY = srcH.toDouble() / dstH
             val x0Lut = IntArray(dstW)
@@ -1313,6 +1875,210 @@ class VioRunner(
             } else {
                 out[0] = aCur[0]; out[1] = aCur[1]; out[2] = aCur[2]
             }
+        }
+    }
+}
+
+/**
+ * Thread-safe cumulative camera path odometer in metres with a calibrated-floor 3D Kalman filter
+ * (zero deadband).
+ *
+ * Strictly readout-only — never alters live VIO, laser, mesh, or splat poses. Decouples total
+ * traveled distance from the fixed 4,000-point minimap breadcrumb ring buffer so the mm readout
+ * never ticks downward as older poses roll off the minimap tail.
+ *
+ * Filtering the 3D position *before* summing Euclidean step lengths lets high-frequency zero-mean
+ * IMU/solver jitter cancel instead of rectifying into phantom distance, while steady unidirectional
+ * creep or drift (even 1 mm/s) passes through 1:1 with no deadband. Measurement noise `R` is
+ * floored by the device's calibrated IMU noise (`kalibr_imu_chain.yaml` + `T_cam_imu` lever arm)
+ * and adapted upward online from velocity-immune second differences to cover visual re-linearization
+ * chatter. Process noise `Q` boosts smoothly above the 3-DOF chi-square innovation knee so real
+ * scanning and sharp corners track with minimal lag and zero overshoot.
+ */
+internal class VioOdometer {
+    companion object {
+        internal const val DEFAULT_ACC_SAMPLE_SIGMA_MPS2 = 0.044
+        internal const val DEFAULT_GYRO_SAMPLE_SIGMA_RADPS = 0.0066
+        internal const val DEFAULT_LEVER_ARM_M = 0.04
+        private const val DEFAULT_DT_SEC = 1.0 / 60.0
+        private const val MIN_DT_SEC = 0.005
+        private const val MAX_DT_SEC = 0.50
+        private const val KEYFRAME_HORIZON_SEC = 0.10
+        private const val TAU_STILL_SEC = 0.60
+        private const val ONLINE_R_TAU_SEC = 0.50
+        private const val MAX_ONLINE_SIGMA_M = 0.005
+        private const val NIS_KNEE = 3.0
+        private const val MAX_Q_BOOST = 6000.0
+
+        /**
+         * Propagates calibrated IMU sample noise (`noise_density * sqrt(rate)`) over a typical
+         * 0.10 s VIO keyframe-correction horizon using the same effective vibration scaling as
+         * `supervins_config.h`.
+         */
+        internal fun computeImuPositionFloorMeters(
+            accSampleSigmaMps2: Double,
+            gyroSampleSigmaRadps: Double,
+            leverArmM: Double = DEFAULT_LEVER_ARM_M,
+        ): Double {
+            val accSig = if (accSampleSigmaMps2.isFinite() && accSampleSigmaMps2 > 0.0) {
+                accSampleSigmaMps2
+            } else {
+                DEFAULT_ACC_SAMPLE_SIGMA_MPS2
+            }
+            val gyrSig = if (gyroSampleSigmaRadps.isFinite() && gyroSampleSigmaRadps > 0.0) {
+                gyroSampleSigmaRadps
+            } else {
+                DEFAULT_GYRO_SAMPLE_SIGMA_RADPS
+            }
+            val lever = if (leverArmM.isFinite() && leverArmM > 0.0) {
+                leverArmM.coerceIn(0.005, 0.25)
+            } else {
+                DEFAULT_LEVER_ARM_M
+            }
+            val accEff = (accSig * 3.5).coerceIn(0.12, 0.60)
+            val gyrEff = (gyrSig * 0.9).coerceIn(0.003, 0.04)
+            val sigAcc = 0.5 * accEff * KEYFRAME_HORIZON_SEC * KEYFRAME_HORIZON_SEC
+            val sigGyr = lever * gyrEff * KEYFRAME_HORIZON_SEC
+            return kotlin.math.sqrt(sigAcc * sigAcc + sigGyr * sigGyr)
+        }
+    }
+
+    private val lock = Any()
+    @Volatile private var totalM = 0.0
+    @Volatile private var sigmaImuFloorM = computeImuPositionFloorMeters(
+        DEFAULT_ACC_SAMPLE_SIGMA_MPS2,
+        DEFAULT_GYRO_SAMPLE_SIGMA_RADPS,
+        DEFAULT_LEVER_ARM_M,
+    )
+    private var rImuFloor = sigmaImuFloorM * sigmaImuFloorM
+    private var rOnline = rImuFloor
+    private var initialized = false
+    private var px = 0.0
+    private var py = 0.0
+    private var pz = 0.0
+    private var pVar = rImuFloor * 0.05
+    private var lastTs = Double.NaN
+    private var hasZ1 = false
+    private var z1x = 0.0
+    private var z1y = 0.0
+    private var z1z = 0.0
+    private var hasZ2 = false
+    private var z2x = 0.0
+    private var z2y = 0.0
+    private var z2z = 0.0
+    private var dt1 = Double.NaN
+
+    fun configureFromImuNoise(
+        accSampleSigmaMps2: Double,
+        gyroSampleSigmaRadps: Double,
+        leverArmM: Double = DEFAULT_LEVER_ARM_M,
+    ) {
+        val sig = computeImuPositionFloorMeters(accSampleSigmaMps2, gyroSampleSigmaRadps, leverArmM)
+        synchronized(lock) {
+            sigmaImuFloorM = sig
+            rImuFloor = sig * sig
+            if (rOnline < rImuFloor) rOnline = rImuFloor
+            if (!initialized) pVar = rImuFloor * 0.05
+        }
+    }
+
+    fun imuNoiseFloorMeters(): Double = sigmaImuFloorM
+
+    fun currentNoiseSigmaMeters(): Double = synchronized(lock) {
+        kotlin.math.sqrt(kotlin.math.max(rImuFloor, rOnline))
+    }
+
+    fun addPoint(x: Double, y: Double, z: Double, timestampSec: Double = Double.NaN) {
+        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
+        synchronized(lock) {
+            if (!initialized) {
+                px = x; py = y; pz = z
+                pVar = rImuFloor * 0.05
+                rOnline = rImuFloor
+                lastTs = if (timestampSec.isFinite()) timestampSec else Double.NaN
+                z1x = x; z1y = y; z1z = z
+                hasZ1 = true
+                hasZ2 = false
+                dt1 = Double.NaN
+                initialized = true
+                return
+            }
+
+            val dt = if (timestampSec.isFinite() && lastTs.isFinite()) {
+                val rawDt = timestampSec - lastTs
+                lastTs = timestampSec
+                if (rawDt > 0.0) rawDt.coerceIn(MIN_DT_SEC, MAX_DT_SEC) else MIN_DT_SEC
+            } else {
+                if (timestampSec.isFinite()) lastTs = timestampSec
+                DEFAULT_DT_SEC
+            }
+
+            // Velocity-immune 2nd-difference variance estimator for online visual/solver chatter.
+            if (hasZ2 && dt1.isFinite() && dt1 > 0.0) {
+                val rho = dt / dt1
+                val ddx = (x - z1x) - rho * (z1x - z2x)
+                val ddy = (y - z1y) - rho * (z1y - z2y)
+                val ddz = (z - z1z) - rho * (z1z - z2z)
+                val denom = 3.0 * (1.0 + (1.0 + rho) * (1.0 + rho) + rho * rho)
+                val rInst = (ddx * ddx + ddy * ddy + ddz * ddz) / denom
+                val rCap = kotlin.math.max(9.0 * rOnline, 9.0 * rImuFloor)
+                val rInstCapped = kotlin.math.min(rInst, rCap)
+                val alphaR = 1.0 - kotlin.math.exp(-dt / ONLINE_R_TAU_SEC)
+                rOnline = ((1.0 - alphaR) * rOnline + alphaR * rInstCapped)
+                    .coerceIn(0.0, MAX_ONLINE_SIGMA_M * MAX_ONLINE_SIGMA_M)
+            }
+
+            if (hasZ1) {
+                z2x = z1x; z2y = z1y; z2z = z1z
+                hasZ2 = true
+            }
+            z1x = x; z1y = y; z1z = z
+            hasZ1 = true
+            dt1 = dt
+
+            val rEff = kotlin.math.max(rImuFloor, rOnline)
+            val qdBase = rEff * (dt * dt) / (TAU_STILL_SEC * (TAU_STILL_SEC + dt))
+
+            val pPredBase = pVar + qdBase
+            val vx = x - px
+            val vy = y - py
+            val vz = z - pz
+            val nu2 = vx * vx + vy * vy + vz * vz
+            val nis = nu2 / (3.0 * (pPredBase + rEff))
+
+            val boost = if (nis > NIS_KNEE) {
+                val excess = nis - NIS_KNEE
+                (1.0 + 12.0 * excess * excess).coerceAtMost(MAX_Q_BOOST)
+            } else {
+                1.0
+            }
+
+            val pPred = pVar + qdBase * boost
+            val k = (pPred / (pPred + rEff)).coerceIn(0.0, 1.0)
+            val nx = px + k * vx
+            val ny = py + k * vy
+            val nz = pz + k * vz
+            pVar = (1.0 - k) * pPred
+
+            val step = kotlin.math.sqrt((nx - px) * (nx - px) + (ny - py) * (ny - py) + (nz - pz) * (nz - pz))
+            if (step.isFinite()) totalM += step
+            px = nx; py = ny; pz = nz
+        }
+    }
+
+    fun totalMeters(): Double = totalM
+
+    fun reset() {
+        synchronized(lock) {
+            totalM = 0.0
+            initialized = false
+            px = 0.0; py = 0.0; pz = 0.0
+            pVar = rImuFloor * 0.05
+            rOnline = rImuFloor
+            lastTs = Double.NaN
+            hasZ1 = false
+            hasZ2 = false
+            dt1 = Double.NaN
         }
     }
 }

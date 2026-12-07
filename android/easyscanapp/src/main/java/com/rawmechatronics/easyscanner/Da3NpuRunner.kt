@@ -2,26 +2,37 @@ package com.rawmechatronics.easyscanner
 
 import android.content.Context
 import android.media.Image
+import android.os.Process
 import android.util.Log
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Callable
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Single-frame Depth-Anything-3 inference on the Qualcomm Hexagon HTP.
  *
- * Shares the exact staging layout (`/data/local/tmp/splatproto-masker` +
- * `filesDir/masker/pkg`) with `NpuMasker` so the QNN runtime and models are
- * staged once and reused by both EasyScanner's live mesh and splatproto.
+ * Uses its own isolated staging tree (`filesDir/da3_npu/pkg` -> `/data/local/tmp/easyscanner-da3`,
+ * omitting unrelated U2Net weights) with atomic swaps so it never races `NpuMasker` or
+ * `AutoBoxMasker` on `/data/local/tmp/splatproto-masker` (P1-57).
  */
 object Da3NpuRunner {
     private const val TAG = "Da3NpuRunner"
     private const val SIZE = AdaptiveDepthMesh.SIZE
-    private const val PKG_VERSION = "splatproto-masker-v3"
+    private const val PKG_VERSION = "easyscanner-da3-v1"
     private const val ASSET_ROOT = "masker"
-    private const val DEVICE_PKG = "/data/local/tmp/splatproto-masker"
+    private const val DEVICE_PKG = "/data/local/tmp/easyscanner-da3"
     private const val DA3_CONTEXT = "models/da3_depth_fp16.bin"
+    private const val WORKER_INIT_TIMEOUT_MS = 15_000L
+    private const val WORKER_INFER_TIMEOUT_MS = 10_000L
+    private const val SHELL_DEFAULT_TIMEOUT_MS = 30_000L
 
     private val stageLock = Any()
 
@@ -34,28 +45,42 @@ object Da3NpuRunner {
      */
     class PersistentSession(private val context: Context) {
         private val lock = Any()
-        private var proc: Process? = null
-        private var stdin: java.io.BufferedWriter? = null
-        private var stdout: java.io.BufferedReader? = null
+        private val readExec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "da3-worker-read").apply { isDaemon = true }
+        }
+        @Volatile private var closed = false
+        @Volatile private var workerPid = -1
+        @Volatile private var activeProc: java.lang.Process? = null
+        @Volatile private var activeStdin: BufferedWriter? = null
+        private var proc: java.lang.Process? = null
+        private var stdin: BufferedWriter? = null
+        private var stdout: BufferedReader? = null
         private var workerReady = false
         private var workDir: File? = null
         private var inFile: File? = null
         private var outFile: File? = null
 
         fun warmUp() = synchronized(lock) {
+            if (closed) return@synchronized
             stageNpu(context)
+            if (closed) return@synchronized
             ensureWorkerLocked()
         }
 
         fun infer(rgb518: ByteArray): FloatArray = synchronized(lock) {
+            check(!closed) { "DA3 session closed" }
             require(rgb518.size >= SIZE * SIZE * 3) { "rgb518 too small" }
             stageNpu(context)
+            check(!closed) { "DA3 session closed" }
             if (!ensureWorkerLocked()) {
+                check(!closed) { "DA3 session closed" }
                 Log.w(TAG, "da3-worker unavailable; falling back to qnn-net-run")
                 return@synchronized runSingleFrame(context, rgb518)
             }
             val wIn = inFile!!
             val wOut = outFile!!
+            // Remove any stale root-owned output before inference so failures never return stale depth.
+            removeFileSafely(wOut)
             val buffer = ByteBuffer.allocate(SIZE * SIZE * 3 * 2).order(ByteOrder.LITTLE_ENDIAN)
             for (c in 0 until 3) {
                 for (p in 0 until SIZE * SIZE) {
@@ -64,6 +89,7 @@ object Da3NpuRunner {
             }
             wIn.writeBytes(buffer.array())
             val ok = inferInWorkerLocked(wIn, wOut)
+            if (closed) error("DA3 session closed")
             if (!ok || !wOut.isFile || wOut.length() < SIZE * SIZE * 2L) {
                 Log.w(TAG, "da3-worker infer failed; restarting and falling back once")
                 closeWorkerLocked()
@@ -76,15 +102,80 @@ object Da3NpuRunner {
             depth
         }
 
-        fun close() = synchronized(lock) {
-            closeWorkerLocked()
-            workDir?.deleteRecursively()
-            workDir = null
+        /**
+         * Closes the persistent HTP worker off the calling (UI) thread (P1-57).
+         * Signals and terminates the root worker PID immediately outside [lock] so any
+         * blocked `readLine()` wakes promptly without stalling the Main thread.
+         */
+        fun closeAsync(executor: Executor? = null) {
+            closed = true
+            workerReady = false
+            val teardown = Runnable {
+                signalWorkerStopOutsideLock()
+                synchronized(lock) {
+                    closeWorkerLocked()
+                    workDir?.let { removeDirSafely(it) }
+                    workDir = null
+                    inFile = null
+                    outFile = null
+                }
+                readExec.shutdownNow()
+            }
+            if (executor != null) {
+                runCatching { executor.execute(teardown) }.onFailure {
+                    Thread(teardown, "da3-npu-close").apply { isDaemon = true }.start()
+                }
+            } else {
+                Thread(teardown, "da3-npu-close").apply { isDaemon = true }.start()
+            }
+        }
+
+        fun close() {
+            closed = true
+            workerReady = false
+            signalWorkerStopOutsideLock()
+            synchronized(lock) {
+                closeWorkerLocked()
+                workDir?.let { removeDirSafely(it) }
+                workDir = null
+                inFile = null
+                outFile = null
+            }
+            readExec.shutdownNow()
+        }
+
+        private fun signalWorkerStopOutsideLock() {
+            val pid = workerPid
+            val w = activeStdin
+            val p = activeProc
+            runCatching { w?.write("QUIT\n"); w?.flush() }
+            if (pid > 1) {
+                killRootPid(pid)
+            }
+            runCatching { p?.destroyForcibly() }
+        }
+
+        private fun readLineWithTimeout(reader: BufferedReader, timeoutMs: Long): String? {
+            if (timeoutMs <= 0L || closed || readExec.isShutdown) return null
+            val fut = runCatching { readExec.submit(Callable { reader.readLine() }) }.getOrNull() ?: return null
+            return try {
+                fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                fut.cancel(true)
+                Log.w(TAG, "da3-worker readLine timed out after ${timeoutMs}ms")
+                null
+            } catch (_: Throwable) {
+                fut.cancel(true)
+                null
+            }
         }
 
         private fun ensureWorkerLocked(): Boolean {
+            if (closed) return false
             if (workDir == null) {
-                val w = File(context.filesDir, "da3live_session").apply { deleteRecursively(); mkdirs() }
+                val w = File(context.filesDir, "da3live_session")
+                removeDirSafely(w)
+                w.mkdirs()
                 workDir = w
                 inFile = File(w, "in.raw")
                 outFile = File(w, "out.raw")
@@ -92,25 +183,41 @@ object Da3NpuRunner {
             if (workerReady && proc?.isAlive == true) return true
             closeWorkerLocked()
             return runCatching {
-                val cmd = "cd '" + DEVICE_PKG + "' && " +
+                // Print $$ before exec so workerPid tracks the exact UID-0 da3-worker PID (P1-57).
+                val cmd = "echo \"__DA3_PID__ $$\" && " +
+                    "cd '" + DEVICE_PKG + "' && " +
                     "LD_LIBRARY_PATH='" + DEVICE_PKG + "' ADSP_LIBRARY_PATH='" + DEVICE_PKG + "/skel' " +
                     "exec ./bin/da3-worker '" + DA3_CONTEXT + "'"
                 val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
                 val w = p.outputStream.bufferedWriter()
                 val r = p.inputStream.bufferedReader()
-                while (true) {
-                    val line = r.readLine() ?: break
+                proc = p
+                stdin = w
+                stdout = r
+                activeProc = p
+                activeStdin = w
+                val deadlineMs = System.currentTimeMillis() + WORKER_INIT_TIMEOUT_MS
+                while (!closed) {
+                    val remaining = deadlineMs - System.currentTimeMillis()
+                    if (remaining <= 0L) break
+                    val line = readLineWithTimeout(r, remaining) ?: break
+                    if (line.startsWith("__DA3_PID__")) {
+                        val parsed = line.substringAfter("__DA3_PID__").trim().toIntOrNull()
+                        if (parsed != null && parsed > 1) workerPid = parsed
+                        continue
+                    }
                     if (line.startsWith("__DA3_READY__")) {
-                        Log.i(TAG, "persistent QNN session ready: " + line)
-                        proc = p; stdin = w; stdout = r; workerReady = true
+                        Log.i(TAG, "persistent QNN session ready (pid=$workerPid): $line")
+                        workerReady = true
                         return@runCatching true
                     }
-                    Log.d(TAG, "da3-worker init: " + line)
+                    Log.d(TAG, "da3-worker init: $line")
                 }
-                p.destroy()
+                closeWorkerLocked()
                 false
             }.getOrElse {
                 Log.w(TAG, "da3-worker launch failed", it)
+                closeWorkerLocked()
                 false
             }
         }
@@ -120,14 +227,24 @@ object Da3NpuRunner {
             val r = stdout ?: return false
             w.write("INFER " + inRaw.absolutePath + " " + outRaw.absolutePath + "\n")
             w.flush()
-            while (true) {
-                val line = r.readLine() ?: return false
+            val deadlineMs = System.currentTimeMillis() + WORKER_INFER_TIMEOUT_MS
+            while (!closed) {
+                val remaining = deadlineMs - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    Log.w(TAG, "da3-worker INFER timed out after ${WORKER_INFER_TIMEOUT_MS}ms")
+                    closeWorkerLocked()
+                    return false
+                }
+                val line = readLineWithTimeout(r, remaining) ?: run {
+                    closeWorkerLocked()
+                    return false
+                }
                 if (line.startsWith("__DA3_OK__")) {
                     Log.i(TAG, "da3-worker graphExecute " + line.substringAfter("__DA3_OK__").trim() + " ms")
                     return true
                 }
                 if (line.startsWith("__DA3_ERR__")) {
-                    Log.w(TAG, "da3-worker error: " + line)
+                    Log.w(TAG, "da3-worker error: $line")
                     return false
                 }
             }
@@ -136,11 +253,28 @@ object Da3NpuRunner {
 
         private fun closeWorkerLocked() {
             workerReady = false
-            runCatching { stdin?.write("QUIT\n"); stdin?.flush() }
-            runCatching { stdin?.close() }
-            runCatching { stdout?.close() }
-            runCatching { proc?.destroy() }
-            proc = null; stdin = null; stdout = null
+            val pid = workerPid
+            workerPid = -1
+            val w = stdin
+            val r = stdout
+            val p = proc
+            stdin = null
+            stdout = null
+            proc = null
+            activeStdin = null
+            activeProc = null
+            runCatching { w?.write("QUIT\n"); w?.flush() }
+            runCatching { w?.close() }
+            runCatching { r?.close() }
+            if (p != null) {
+                val exited = runCatching { p.waitFor(250L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                if (!exited) {
+                    if (pid > 1) killRootPid(pid)
+                    runCatching { p.destroyForcibly() }
+                }
+            } else if (pid > 1) {
+                killRootPid(pid)
+            }
         }
     }
 
@@ -192,64 +326,77 @@ object Da3NpuRunner {
         require(rgb518.size >= SIZE * SIZE * 3) { "rgb518 too small" }
         stageNpu(context)
         val work = File(context.filesDir, "da3live")
-        work.deleteRecursively()
+        // Root-owned Result_0/ cannot be deleted by Java deleteRecursively(); always clean via su (P1-57).
+        removeDirSafely(work)
         work.mkdirs()
-        val inFile = File(work, "f0.raw")
-        val outDir = File(work, "out").apply { mkdirs() }
-        val listFile = File(work, "list.txt")
-        val buffer = ByteBuffer.allocate(SIZE * SIZE * 3 * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (c in 0 until 3) {
-            for (p in 0 until SIZE * SIZE) {
-                buffer.putShort(halfLookup[rgb518[p * 3 + c].toInt() and 0xff])
+        try {
+            val inFile = File(work, "f0.raw")
+            val outDir = File(work, "out").apply { mkdirs() }
+            val listFile = File(work, "list.txt")
+            val buffer = ByteBuffer.allocate(SIZE * SIZE * 3 * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (c in 0 until 3) {
+                for (p in 0 until SIZE * SIZE) {
+                    buffer.putShort(halfLookup[rgb518[p * 3 + c].toInt() and 0xff])
+                }
             }
-        }
-        inFile.writeBytes(buffer.array())
-        listFile.writeText(inFile.absolutePath + "\n")
+            inFile.writeBytes(buffer.array())
+            listFile.writeText(inFile.absolutePath + "\n")
 
-        val cmd = "cd '" + DEVICE_PKG + "' && " +
-            "LD_LIBRARY_PATH='" + DEVICE_PKG + "' ADSP_LIBRARY_PATH='" + DEVICE_PKG + "/skel' " +
-            "./bin/qnn-net-run --backend libQnnHtp.so --retrieve_context " + DA3_CONTEXT + " " +
-            "--input_list '" + listFile.absolutePath + "' --output_dir '" + outDir.absolutePath + "' " +
-            "--config_file models/htp_ext.json --log_level error " +
-            "--use_native_input_files --use_native_output_files"
-        val res = runShell(cmd)
-        if (res.code != 0) {
-            error("DA3 NPU failed (code " + res.code + "): " + res.out.takeLast(240))
+            val cmd = "cd '" + DEVICE_PKG + "' && " +
+                "LD_LIBRARY_PATH='" + DEVICE_PKG + "' ADSP_LIBRARY_PATH='" + DEVICE_PKG + "/skel' " +
+                "./bin/qnn-net-run --backend libQnnHtp.so --retrieve_context " + DA3_CONTEXT + " " +
+                "--input_list '" + listFile.absolutePath + "' --output_dir '" + outDir.absolutePath + "' " +
+                "--config_file models/htp_ext.json --log_level error " +
+                "--use_native_input_files --use_native_output_files"
+            val res = runShell(cmd, timeoutMs = 25_000L)
+            if (res.code != 0) {
+                error("DA3 NPU failed (code " + res.code + "): " + res.out.takeLast(240))
+            }
+            val rawDepth = File(outDir, "Result_0/depth_estimates_native.raw")
+            if (!rawDepth.isFile || rawDepth.length() < SIZE * SIZE * 2L) {
+                error("DA3 NPU produced no depth output")
+            }
+            val bytes = rawDepth.readBytes()
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val depth = FloatArray(SIZE * SIZE)
+            for (i in depth.indices) {
+                depth[i] = halfToFloat(bb.short.toInt() and 0xffff)
+            }
+            return depth
+        } finally {
+            removeDirSafely(work)
         }
-        val rawDepth = File(outDir, "Result_0/depth_estimates_native.raw")
-        if (!rawDepth.isFile || rawDepth.length() < SIZE * SIZE * 2L) {
-            error("DA3 NPU produced no depth output")
-        }
-        val bytes = rawDepth.readBytes()
-        work.deleteRecursively()
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val depth = FloatArray(SIZE * SIZE)
-        for (i in depth.indices) {
-            depth[i] = halfToFloat(bb.short.toInt() and 0xffff)
-        }
-        return depth
     }
 
     fun stageNpu(context: Context) = synchronized(stageLock) {
-        val root = File(context.filesDir, "masker")
+        val root = File(context.filesDir, "da3_npu")
         val pkg = File(root, "pkg")
         val marker = File(root, "staged")
         if (!marker.isFile || marker.readText() != PKG_VERSION) {
+            val tmpPkg = File(root, "pkg.tmp")
+            tmpPkg.deleteRecursively()
+            tmpPkg.mkdirs()
+            copyAsset(context, ASSET_ROOT, tmpPkg)
             pkg.deleteRecursively()
-            pkg.mkdirs()
-            copyAsset(context, ASSET_ROOT, pkg)
+            if (!tmpPkg.renameTo(pkg)) {
+                tmpPkg.copyRecursively(pkg, overwrite = true)
+                tmpPkg.deleteRecursively()
+            }
             marker.writeText(PKG_VERSION)
         }
         val devMarker = DEVICE_PKG + "/.version"
-        val current = runShell("cat '" + devMarker + "' 2>/dev/null").out.trim()
+        val current = runShell("cat '" + devMarker + "' 2>/dev/null", timeoutMs = 5_000L).out.trim()
         if (current != PKG_VERSION) {
+            val devTmp = DEVICE_PKG + ".tmp." + Process.myPid()
             val staged = runShell(
-                "rm -rf '" + DEVICE_PKG + "' && mkdir -p /data/local/tmp && " +
-                    "cp -r '" + pkg.absolutePath + "' '" + DEVICE_PKG + "' && " +
-                    "chmod -R 755 '" + DEVICE_PKG + "' && " +
-                    "echo -n '" + PKG_VERSION + "' > '" + devMarker + "'",
+                "rm -rf '" + devTmp + "' && mkdir -p /data/local/tmp && " +
+                    "cp -r '" + pkg.absolutePath + "' '" + devTmp + "' && " +
+                    "chmod -R 755 '" + devTmp + "' && " +
+                    "echo -n '" + PKG_VERSION + "' > '" + devTmp + "/.version' && " +
+                    "rm -rf '" + DEVICE_PKG + "' && mv '" + devTmp + "' '" + DEVICE_PKG + "'",
+                timeoutMs = 30_000L,
             )
-            require(staged.code == 0) { "Could not stage NPU payload: " + staged.out.takeLast(240) }
+            require(staged.code == 0) { "Could not stage DA3 NPU payload: " + staged.out.takeLast(240) }
         }
     }
 
@@ -264,18 +411,59 @@ object Da3NpuRunner {
         } else {
             target.mkdirs()
             for (child in children) {
-                if (child == "LICENSES" || child == "SOURCE.md" || child == "SHA256SUMS") continue
+                // Skip docs/checksums and unrelated U2Net weights (~44 MB saved).
+                if (child == "LICENSES" || child == "SOURCE.md" || child == "SHA256SUMS" || child == "u2net.bin") continue
                 copyAsset(context, path + "/" + child, File(target, child))
             }
         }
     }
 
+    private fun killRootPid(pid: Int) {
+        if (pid <= 1) return
+        runShell("kill -TERM $pid 2>/dev/null; sleep 0.1; kill -KILL $pid 2>/dev/null", timeoutMs = 3_000L)
+    }
+
+    private fun removeFileSafely(file: File) {
+        if (!file.exists()) return
+        if (!file.delete() && file.exists()) {
+            runShell("rm -f '" + file.absolutePath + "'", timeoutMs = 3_000L)
+        }
+    }
+
+    private fun removeDirSafely(dir: File) {
+        if (!dir.exists()) return
+        dir.deleteRecursively()
+        if (dir.exists()) {
+            runShell("rm -rf '" + dir.absolutePath + "'", timeoutMs = 5_000L)
+        }
+    }
+
     private data class ShellResult(val code: Int, val out: String)
 
-    private fun runShell(command: String): ShellResult = runCatching {
+    private fun runShell(command: String, timeoutMs: Long = SHELL_DEFAULT_TIMEOUT_MS): ShellResult = runCatching {
         val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-        val out = process.inputStream.bufferedReader().readText()
-        ShellResult(process.waitFor(), out)
+        val sb = StringBuilder()
+        val drainer = Thread({
+            runCatching {
+                process.inputStream.bufferedReader().use { r ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        if (sb.length < 32768) sb.append(buf, 0, n)
+                    }
+                }
+            }
+        }, "da3-shell-drain").apply { isDaemon = true }
+        drainer.start()
+        val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            drainer.join(300L)
+            return@runCatching ShellResult(-1, "shell timeout after ${timeoutMs}ms: ${sb.toString().takeLast(200)}")
+        }
+        drainer.join(500L)
+        ShellResult(process.exitValue(), sb.toString())
     }.getOrElse {
         Log.e(TAG, "shell failed", it)
         ShellResult(-1, "shell failed: " + it.message)
@@ -283,7 +471,7 @@ object Da3NpuRunner {
 
     private val halfLookup: ShortArray = ShortArray(256) { floatToHalf(it / 255f) }
 
-    private fun floatToHalf(value: Float): Short {
+    internal fun floatToHalf(value: Float): Short {
         val bits = java.lang.Float.floatToIntBits(value)
         val sign = (bits ushr 16) and 0x8000
         val exponent = (bits ushr 23) and 0xff
@@ -294,13 +482,18 @@ object Da3NpuRunner {
         if (e <= 0) {
             if (e < -10) return sign.toShort()
             mantissa = (mantissa or 0x800000) ushr (1 - e)
-            return (sign or (mantissa ushr 13)).toShort()
+            return (sign or ((mantissa + 0x1000) ushr 13)).toShort()
         }
-        mantissa = (mantissa + 0x1000) ushr 13
-        return (sign or (e shl 10) or mantissa).toShort()
+        mantissa += 0x1000
+        if (mantissa >= 0x800000) {
+            mantissa = 0
+            e += 1
+            if (e >= 0x1f) return (sign or 0x7c00).toShort()
+        }
+        return (sign or (e shl 10) or (mantissa ushr 13)).toShort()
     }
 
-    private fun halfToFloat(bits: Int): Float {
+    internal fun halfToFloat(bits: Int): Float {
         val sign = if (bits and 0x8000 != 0) -1f else 1f
         val exponent = (bits ushr 10) and 0x1f
         val mantissa = bits and 0x3ff

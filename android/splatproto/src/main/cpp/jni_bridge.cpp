@@ -35,7 +35,12 @@ bool frameFrom(JNIEnv* env, jobject y, jobject u, jobject v, jint w, jint h, jin
 }
 
 std::string str(JNIEnv* env, jstring s) {
+    if (!s) return {};
     const char* c = env->GetStringUTFChars(s, nullptr);
+    if (!c) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return {};
+    }
     std::string out(c);
     env->ReleaseStringUTFChars(s, c);
     return out;
@@ -111,28 +116,53 @@ JNIEXPORT jboolean JNICALL Java_com_tomppi_splatproto_NativeCore_saveJpeg(JNIEnv
 // cameraFlags: per camera, bit 0 = calibrated, bit 1 = has lens position.
 // images: paths; imageCams/imageRig per image; imageUp: 3 floats per image;
 // imageMotion: 6 doubles per image: time (s), rolling-shutter skew (s), gyro x y z, has gyro.
-// options: [dense(0/1), featureMaxSide, maxFeatures, denseMaxSide, maxDenseImages, markerSizeMm(optional)]
+// options: [dense(0/1), featureMaxSide, maxFeatures, denseMaxSide, maxDenseImages,
+//           markerSizeMm, matchWindow, ratioTest*1000, maxReprojError*1000,
+//           minTriAngleDeg*1000, rollingShutterMode(0=default,1=off,2=on)]
+//           Any non-positive value in slots 1..10 preserves parallax::Options defaults.
 JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
     JNIEnv* env, jobject, jdoubleArray cameras, jintArray cameraFlags, jobjectArray images, jintArray imageCams,
     jintArray imageRig, jfloatArray imageUp, jdoubleArray imageMotion, jdoubleArray imageVio,
     jintArray imageVioFlags, jstring outDir, jstring imageRoot, jintArray options, jobject progress) {
+    if (!cameras || !cameraFlags || !images || !imageCams || !imageRig || !imageUp || !imageMotion || !progress) {
+        return env->NewStringUTF("{\"ok\":false,\"message\":\"missing required JNI reconstruction argument\"}");
+    }
     Options opt;
-    {
-        jint o[6] = {1, 0, 0, 0, 0, 0};
-        env->GetIntArrayRegion(options, 0, std::min<jsize>(6, env->GetArrayLength(options)), o);
+    if (options) {
+        jint o[11] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const jsize len = std::min<jsize>(11, env->GetArrayLength(options));
+        if (len > 0) env->GetIntArrayRegion(options, 0, len, o);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF("{\"ok\":false,\"message\":\"invalid options array\"}");
+        }
         opt.dense = o[0] != 0;
-        opt.featureMaxSide = o[1];
-        opt.maxFeatures = o[2];
-        opt.denseMaxSide = o[3];
-        opt.maxDenseImages = o[4];
-        opt.markerSizeMm = o[5];
+        if (len > 1 && o[1] > 0) opt.featureMaxSide = o[1];
+        if (len > 2 && o[2] > 0) opt.maxFeatures = o[2];
+        if (len > 3 && o[3] > 0) opt.denseMaxSide = o[3];
+        if (len > 4 && o[4] > 0) opt.maxDenseImages = o[4];
+        if (len > 5 && o[5] > 0) opt.markerSizeMm = o[5];
+        if (len > 6 && o[6] > 0) opt.matchWindow = o[6];
+        if (len > 7 && o[7] > 0) opt.ratioTest = static_cast<float>(o[7]) / 1000.0f;
+        if (len > 8 && o[8] > 0) opt.maxReprojError = static_cast<double>(o[8]) / 1000.0;
+        if (len > 9 && o[9] > 0) opt.minTriAngleDeg = static_cast<double>(o[9]) / 1000.0;
+        if (len > 10 && o[10] > 0) opt.rollingShutter = (o[10] >= 2);
     }
     Reconstructor rec(opt);
     const int nc = env->GetArrayLength(cameraFlags);
+    if (nc < 0 || env->GetArrayLength(cameras) < nc * 15) {
+        return env->NewStringUTF("{\"ok\":false,\"message\":\"invalid camera array length\"}");
+    }
     std::vector<jdouble> c(size_t(nc) * 15);
     std::vector<jint> flags(nc);
-    env->GetDoubleArrayRegion(cameras, 0, jsize(c.size()), c.data());
-    env->GetIntArrayRegion(cameraFlags, 0, nc, flags.data());
+    if (nc > 0) {
+        env->GetDoubleArrayRegion(cameras, 0, jsize(c.size()), c.data());
+        env->GetIntArrayRegion(cameraFlags, 0, nc, flags.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF("{\"ok\":false,\"message\":\"camera copy failed\"}");
+        }
+    }
     for (int k = 0; k < nc; ++k) {
         const double* p = &c[size_t(k) * 15];
         CameraModel m;
@@ -147,17 +177,31 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         rec.addCamera(m);
     }
     const int ni = env->GetArrayLength(images);
+    if (ni < 0 || env->GetArrayLength(imageCams) < ni || env->GetArrayLength(imageRig) < ni ||
+        env->GetArrayLength(imageUp) < ni * 3 || env->GetArrayLength(imageMotion) < ni * 6) {
+        return env->NewStringUTF("{\"ok\":false,\"message\":\"invalid image metadata array length\"}");
+    }
     std::vector<jint> cams(ni), rig(ni);
     std::vector<jfloat> up(size_t(ni) * 3);
-    env->GetIntArrayRegion(imageCams, 0, ni, cams.data());
-    env->GetIntArrayRegion(imageRig, 0, ni, rig.data());
-    env->GetFloatArrayRegion(imageUp, 0, ni * 3, up.data());
     std::vector<jdouble> motion(size_t(ni) * 6);
-    env->GetDoubleArrayRegion(imageMotion, 0, ni * 6, motion.data());
     std::vector<jdouble> vio(size_t(ni) * 16, 0.0);
-    if (imageVio) env->GetDoubleArrayRegion(imageVio, 0, ni * 16, vio.data());
     std::vector<jint> vioFlags(ni, 0);
-    if (imageVioFlags) env->GetIntArrayRegion(imageVioFlags, 0, ni, vioFlags.data());
+    if (ni > 0) {
+        env->GetIntArrayRegion(imageCams, 0, ni, cams.data());
+        env->GetIntArrayRegion(imageRig, 0, ni, rig.data());
+        env->GetFloatArrayRegion(imageUp, 0, ni * 3, up.data());
+        env->GetDoubleArrayRegion(imageMotion, 0, ni * 6, motion.data());
+        if (imageVio && env->GetArrayLength(imageVio) >= ni * 16) {
+            env->GetDoubleArrayRegion(imageVio, 0, ni * 16, vio.data());
+        }
+        if (imageVioFlags && env->GetArrayLength(imageVioFlags) >= ni) {
+            env->GetIntArrayRegion(imageVioFlags, 0, ni, vioFlags.data());
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF("{\"ok\":false,\"message\":\"image metadata copy failed\"}");
+        }
+    }
     for (int i = 0; i < ni; ++i) {
         auto js = static_cast<jstring>(env->GetObjectArrayElement(images, i));
         ImageInput in;
@@ -197,7 +241,10 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         }
         return keep == JNI_TRUE;
     };
-    LOGI("reconstructing %d images, %d cameras", ni, nc);
+    LOGI("reconstructing %d images, %d cameras (feat=%d/%d win=%d ratio=%.3f reproj=%.2f tri=%.2f rs=%d dense=%d/%d/%d marker=%.0fmm)",
+         ni, nc, opt.featureMaxSide, opt.maxFeatures, opt.matchWindow, opt.ratioTest,
+         opt.maxReprojError, opt.minTriAngleDeg, opt.rollingShutter ? 1 : 0,
+         opt.dense ? 1 : 0, opt.denseMaxSide, opt.maxDenseImages, opt.markerSizeMm);
     const Result r = rec.run(str(env, outDir), str(env, imageRoot), fn);
     LOGI("done: ok=%d registered=%d dense=%d", r.ok, r.imagesRegistered, r.densePoints);
     return env->NewStringUTF(resultToJson(r).c_str());

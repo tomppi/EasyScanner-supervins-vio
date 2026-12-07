@@ -2,8 +2,10 @@ package com.rawmechatronics.easyscanner
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -31,6 +33,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var vio: VioRunner? = null
     @Volatile var tagTracker: TagTracker? = null
     @Volatile var targetTracker: TargetTracker3D? = null
+    @Volatile var vioSurfaceCalibrator: VioSurfaceLaserCalibrator? = null
+    @Volatile var showPlaneRefitMarks: Boolean = false
+    @Volatile var laserAfTracker: LaserAfSpotTracker? = null
+    /** When true (and [showAimCrosshair] is false), draws the center "Position laser here" AF crosshair. */
+    @Volatile var showLaserAfCrosshair: Boolean = false
     @Volatile var hideMinimap: Boolean = true
     var sensorOrientation = 90
     /** Single tap on the open camera preview: analysis-frame `(u, v)` pixel coordinates. */
@@ -47,6 +54,16 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var gizmoEditable: Boolean = true
     /** When true, the 3D Scan Box is locked (pure registration volume; taps cannot move it). */
     @Volatile var scanBoxLocked: Boolean = false
+    /** When true, draws a center aiming crosshair for capturing multi-view Rough Mesh points. */
+    @Volatile var showAimCrosshair: Boolean = false
+    /** True while Rough Mesh is actively auto-streaming views as the user orbits. */
+    @Volatile var aimStreaming: Boolean = false
+    /** Number of Rough Mesh views captured so far (`0..aimViewTarget`). */
+    @Volatile var aimViewCount: Int = 0
+    /** Target number of views for Rough Mesh capture. */
+    @Volatile var aimViewTarget: Int = RoughMeshBuilder.STREAM_MAX_VIEWS
+    /** Horizontal orbit coverage in degrees (`0..360`). */
+    @Volatile var aimCoverageDeg: Int = 0
 
     private val m = Matrix()
     private val invM = Matrix()
@@ -80,6 +97,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private val miniRect = RectF()
     private val proj = FloatArray(3)
     private var dragging = false
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var lastX = 0f
     private var lastY = 0f
     private var pinch = false
@@ -87,76 +105,847 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private var pinchZoom0 = 1f
     private var downX = 0f
     private var downY = 0f
+    /** Live dual-camera preview snapshot shown during Full Rig Calibration (Wide corners + live UW PiP). */
+    data class RigDualPreviewSnapshot(
+        val showUwPip: Boolean,
+        val uwBitmap: Bitmap?,
+        val wideNormCorners: FloatArray,
+        val uwNormCorners: FloatArray,
+        val uwQuadCounts: IntArray,
+        val uwMeanLuma: Int,
+        val headerText: String,
+        val footerText: String,
+        val showEdgeGuides: Boolean,
+        val uwDetected: Boolean,
+    )
+
+    /** Optional live Half-Ball Dome calibration HUD shown during Focus Curve or Full Rig Calibration. */
+    @Volatile var domeGuide: DomeCoverageTracker.Snapshot? = null
+    /** Optional live Ultrawide PiP + dual ChArUco corner overlay shown during Full Rig Calibration. */
+    @Volatile var rigDualPreview: RigDualPreviewSnapshot? = null
+
+    private val uwPipRect = RectF()
+    private val uwImgRect = RectF()
+    private val uwPipClipPath = Path()
+    private var uwPipExpanded = false
+    private val rotTmp = FloatArray(2)
+    private val spDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 255, 190)
+        style = Paint.Style.FILL
+    }
+    private val refitHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(185, 6, 10, 18)
+        style = Paint.Style.FILL
+    }
+    private val refitSurfacePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.FILL
+    }
+    private val refitOffPlanePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(190, 245, 158, 11)
+        style = Paint.Style.FILL
+    }
+    private val refitAnchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.7f * dp
+        strokeJoin = Paint.Join.MITER
+    }
+    private val refitLegendBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 8, 12, 22)
+        style = Paint.Style.FILL
+    }
+    private val refitLegendBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.1f * dp
+    }
+    private val refitLegendTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(226, 232, 240)
+        textSize = 10.5f * dp
+        isFakeBoldText = true
+    }
+    private val refitLegendSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(148, 163, 184)
+        textSize = 9.5f * dp
+    }
+    private val refitLegendRect = RectF()
+    private val refitPtBuf = FloatArray(2)
+    private val refitDiamondPath = Path()
+
+    // Hoisted Live Laser AF center-spot crosshair paints & scratch buffers (zero per-frame allocs).
+    private val laserAfPtBuf = FloatArray(2)
+    private val laserAfSpanBuf = FloatArray(4)
+    private val laserAfArcRect = RectF()
+    private val laserAfBadgeRect = RectF()
+    private val laserAfSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeWidth = 4.5f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val laserAfHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(170, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.6f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val laserAfRingIdlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(200, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(7f * dp, 5f * dp), 0f)
+    }
+    private val laserAfRingLockedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.9f * dp
+    }
+    private val laserAfRingHoldPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 245, 158, 11)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
+    }
+    private val laserAfJumpArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(250, 204, 21)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.2f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val laserAfTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val laserAfReadHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 6, 10, 18)
+        style = Paint.Style.FILL
+    }
+    private val laserAfReadDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val laserAfBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(195, 8, 12, 22)
+        style = Paint.Style.FILL
+    }
+    private val laserAfBadgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.1f * dp
+    }
+    private val laserAfBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(241, 245, 249)
+        textSize = 9.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+    private val rigWideHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(170, 8, 12, 20)
+        style = Paint.Style.FILL
+    }
+    private val rigWideDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    private val uwBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val uwWideFovDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.1f * dp
+        pathEffect = DashPathEffect(floatArrayOf(5f * dp, 4f * dp), 0f)
+    }
+    private val uwCardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(220, 8, 12, 20)
+        style = Paint.Style.FILL
+    }
+    private val uwCardBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * dp
+    }
+    private val uwWaitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(148, 163, 184)
+        textSize = 10f * dp
+        textAlign = Paint.Align.CENTER
+    }
+    private val uwCornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val uwCornerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 5, 10, 18)
+        style = Paint.Style.FILL
+    }
+    private val uwCornerDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.FILL
+    }
+    private val uwHdrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 9.0f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.LEFT
+    }
+    private val uwExpPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(148, 163, 184)
+        textSize = 10f * dp
+        textAlign = Paint.Align.RIGHT
+    }
+    private val uwFtrPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(203, 213, 225)
+        textSize = 8.2f * dp
+        textAlign = Paint.Align.CENTER
+    }
+
+    // Hoisted Half-Ball Dome HUD paints & scratch rects (zero per-frame allocations at 60 fps).
+    private val domeCardRect = RectF()
+    private val domeOvalOuter = RectF()
+    private val domeBarRect = RectF()
+    private val domeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(196, 8, 12, 20)
+        style = Paint.Style.FILL
+    }
+    private val domeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.3f * dp
+    }
+    private val domeTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(125, 211, 252)
+        textSize = 9.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+    private val domeFillEmpty = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 51, 65, 85)
+        style = Paint.Style.FILL
+    }
+    private val domeFillDone = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 34, 197, 94)
+        style = Paint.Style.FILL
+    }
+    private val domeFillTarget = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(135, 250, 204, 21)
+        style = Paint.Style.FILL
+    }
+    private val domeLineStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 148, 163, 184)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.0f * dp
+    }
+    private val domeDotHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 253, 224, 71)
+        style = Paint.Style.FILL
+    }
+    private val domeDotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(254, 240, 138)
+        style = Paint.Style.FILL
+    }
+    private val domeReadoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 8.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.RIGHT
+    }
+    private val domeAxisLabels = arrayOf("P", "R", "Y", "M")
+    private val domeBarBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(120, 71, 85, 105) }
+    private val domeBarFgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(34, 229, 139) }
+    private val domeProgressFgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(56, 189, 248) }
+    private val domeAxisLblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(203, 213, 225)
+        textSize = 7.5f * dp
+        textAlign = Paint.Align.CENTER
+    }
+    private val domeSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(226, 232, 240)
+        textSize = 8.2f * dp
+        textAlign = Paint.Align.CENTER
+    }
+
+    // Hoisted 3D minimap paints & path.
+    private val miniPath = Path()
+    private val miniBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(168, 8, 10, 16)
+        style = Paint.Style.FILL
+    }
+    private val miniGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(64, 130, 170, 190)
+        style = Paint.Style.STROKE
+        strokeWidth = 1f
+    }
+    private val miniAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * dp
+    }
+    private val miniPathPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 210, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.2f * dp
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val miniDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 214, 74)
+        style = Paint.Style.FILL
+    }
+    private val miniHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 214, 74)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val miniBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(170, 0, 190, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * dp
+    }
+    private val miniTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(225, 0, 210, 255)
+        textSize = 9f * dp
+        isFakeBoldText = true
+    }
+    private val miniDistancePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(225, 235, 240, 250)
+        textSize = 8.5f * dp
+        isFakeBoldText = true
+    }
+    private val miniLivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(90, 235, 140)
+        textSize = 8.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.RIGHT
+    }
+    private val miniHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 210, 220, 235)
+        textSize = 7.5f * dp
+    }
+
     private var downTime = 0L
     private var lastTapTime = 0L
     private var lastTapX = 0f
     private var lastTapY = 0f
 
     override fun onDraw(canvas: Canvas) {
-        val r = source?.latest() ?: return
-        val fw = r[FrameResult.H.FRAME_W]
-        val fh = r[FrameResult.H.FRAME_H]
-        if (fw <= 0f || fh <= 0f) return
+        val r = source?.latest()
+        val fw = r?.get(FrameResult.H.FRAME_W) ?: 0f
+        val fh = r?.get(FrameResult.H.FRAME_H) ?: 0f
+        val hasFrame = r != null && fw > 0f && fh > 0f && width > 0 && height > 0
         val rot = ((sensorOrientation % 360) + 360) % 360
-        val (rw, rh) = if (rot % 180 == 0) fw to fh else fh to fw
-        val s = minOf(width / rw, height / rh)
-        m.reset()
-        m.postRotate(rot.toFloat())
-        when (rot) {
-            90 -> m.postTranslate(fh, 0f)
-            180 -> m.postTranslate(fw, fh)
-            270 -> m.postTranslate(0f, fw)
-        }
-        m.postScale(s, s)
-        m.postTranslate((width - rw * s) / 2f, (height - rh * s) / 2f)
+        if (hasFrame) {
+            val rw = if (rot % 180 == 0) fw else fh
+            val rh = if (rot % 180 == 0) fh else fw
+            val s = minOf(width / rw, height / rh)
+            if (s > 0f) {
+                m.reset()
+                m.postRotate(rot.toFloat())
+                when (rot) {
+                    90 -> m.postTranslate(fh, 0f)
+                    180 -> m.postTranslate(fw, fh)
+                    270 -> m.postTranslate(0f, fw)
+                }
+                m.postScale(s, s)
+                m.postTranslate((width - rw * s) / 2f, (height - rh * s) / 2f)
 
-        canvas.save()
-        canvas.concat(m)
-        r.forEachLayer { kind, stride, count, offset ->
-            val paint = paints[kind] ?: return@forEachLayer
-            val base = paint.strokeWidth
-            paint.strokeWidth = base / s // widths are in screen pixels
-            if (stride == 4) canvas.drawLines(r.data, offset, count * 4, paint)
-            else if (stride == 2) canvas.drawPoints(r.data, offset, count * 2, paint)
-            paint.strokeWidth = base
-        }
-        canvas.restore()
-
-        val ts = tagTracker?.takeIf { it.enabled }?.latest
-        if (ts != null && ts.tags.isNotEmpty()) {
-            drawTrackedTags(canvas, ts)
-        }
-
-        val tt = targetTracker
-        val tu = tt?.latest
-        if (tt != null && tu != null && tu.locked && tu.visible) {
-            drawTrackedTarget(canvas, tu, tt.followFocusEnabled)
-        } else {
-            gizmoScreenValid = false
-            activeGizmoAxis = -1
-        }
-
-        val vs = vio
-        if (vs != null) {
-            val kp = vs.lastKp
-            if (vs.spOverlay && kp != null) {
                 canvas.save()
                 canvas.concat(m)
-                val sx = fw / 640f
-                val sy = fh / 480f
-                val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.rgb(0, 255, 190)
-                    style = Paint.Style.FILL
-                }
-                var i = 0
-                while (i + 1 < kp.size) {
-                    canvas.drawCircle(kp[i] * sx, kp[i + 1] * sy, 2.5f * dp, dot)
-                    i += 2
+                r!!.forEachLayer { kind, stride, count, offset ->
+                    val paint = paints[kind] ?: return@forEachLayer
+                    val base = paint.strokeWidth
+                    paint.strokeWidth = base / s // widths are in screen pixels
+                    if (stride == 4) canvas.drawLines(r.data, offset, count * 4, paint)
+                    else if (stride == 2) canvas.drawPoints(r.data, offset, count * 2, paint)
+                    paint.strokeWidth = base
                 }
                 canvas.restore()
+
+                val ts = tagTracker?.takeIf { it.enabled }?.latest
+                if (ts != null && !ts.isUltrawide && ts.tags.isNotEmpty()) {
+                    drawTrackedTags(canvas, ts)
+                }
+
+                val tt = targetTracker
+                val tu = tt?.latest
+                if (tt != null && tu != null && tu.locked && tu.visible) {
+                    drawTrackedTarget(canvas, tu, tt.followFocusEnabled)
+                } else {
+                    gizmoScreenValid = false
+                    activeGizmoAxis = -1
+                }
+
+                if (showAimCrosshair) {
+                    drawAimCrosshair(canvas, fw, fh)
+                } else if (showLaserAfCrosshair) {
+                    drawLaserAfTarget(canvas)
+                }
+
+                if (showPlaneRefitMarks) {
+                    val ov = vioSurfaceCalibrator?.lastOverlay
+                    if (ov != null) {
+                        drawPlaneRefitMarks(canvas, ov)
+                    } else {
+                        drawPlaneRefitWaitingPill(canvas)
+                    }
+                }
+
+                val vs = vio
+                if (vs != null) {
+                    val kp = vs.lastKp
+                    if (vs.spOverlay && kp != null) {
+                        canvas.save()
+                        canvas.concat(m)
+                        val sx = fw / 640f
+                        val sy = fh / 480f
+                        val dotRadius = 2.5f * dp / s
+                        var i = 0
+                        while (i + 1 < kp.size) {
+                            canvas.drawCircle(kp[i] * sx, kp[i + 1] * sy, dotRadius, spDotPaint)
+                            i += 2
+                        }
+                        canvas.restore()
+                    }
+                }
             }
-            if (!hideMinimap) drawMiniMap3D(canvas, vs)
         }
+
+        val dual = rigDualPreview
+        if (dual != null) {
+            drawRigWideCorners(canvas, dual, rot)
+            if (dual.showUwPip) {
+                drawRigUwPip(canvas, dual, rot)
+            } else {
+                uwPipRect.setEmpty()
+            }
+        } else {
+            uwPipRect.setEmpty()
+            uwPipExpanded = false
+        }
+
+        val dg = domeGuide
+        val vs = vio
+        val showMini = dg == null && hasFrame && vs != null && !hideMinimap
+        if (dg != null) {
+            miniRect.setEmpty()
+            drawHalfBallDomeHud(canvas, dg)
+        } else if (showMini) {
+            if (!drawMiniMap3D(canvas, vs!!)) {
+                miniRect.setEmpty()
+            }
+        } else {
+            miniRect.setEmpty()
+        }
+    }
+
+    /**
+     * Draws converged VIO 3D landmarks (emerald = on flat surface, amber = off-plane) and saved
+     * LighterGlue virtual-anchor 3D marks (cyan hollow diamonds) in screen space while refitting
+     * the laser plane, plus a compact status/legend pill. Zero per-frame allocations.
+     */
+    private fun drawPlaneRefitMarks(canvas: Canvas, ov: VioSurfaceLaserCalibrator.RefitOverlay) {
+        // 1. Saved LighterGlue virtual-anchor 3D marks (cyan hollow diamonds with dark halo).
+        val ancPx = ov.anchorMarkPx
+        val ancN = ov.anchorMarkCount
+        val dR = 4.2f * dp
+        val ancHaloR = 5.4f * dp
+        var i = 0
+        while (i < ancN && i * 2 + 1 < ancPx.size) {
+            refitPtBuf[0] = ancPx[i * 2]
+            refitPtBuf[1] = ancPx[i * 2 + 1]
+            m.mapPoints(refitPtBuf)
+            val sx = refitPtBuf[0]
+            val sy = refitPtBuf[1]
+            canvas.drawCircle(sx, sy, ancHaloR, refitHaloPaint)
+            refitDiamondPath.rewind()
+            refitDiamondPath.moveTo(sx, sy - dR)
+            refitDiamondPath.lineTo(sx + dR, sy)
+            refitDiamondPath.lineTo(sx, sy + dR)
+            refitDiamondPath.lineTo(sx - dR, sy)
+            refitDiamondPath.close()
+            canvas.drawPath(refitDiamondPath, refitAnchorPaint)
+            i++
+        }
+
+        // 2. Off-plane VIO 3D landmarks (dim amber dots).
+        val offPx = ov.offPlanePx
+        val offN = ov.offPlaneCount
+        val offHaloR = 3.2f * dp
+        val offR = 2.1f * dp
+        i = 0
+        while (i < offN && i * 2 + 1 < offPx.size) {
+            refitPtBuf[0] = offPx[i * 2]
+            refitPtBuf[1] = offPx[i * 2 + 1]
+            m.mapPoints(refitPtBuf)
+            val sx = refitPtBuf[0]
+            val sy = refitPtBuf[1]
+            canvas.drawCircle(sx, sy, offHaloR, refitHaloPaint)
+            canvas.drawCircle(sx, sy, offR, refitOffPlanePaint)
+            i++
+        }
+
+        // 3. Flat-surface VIO 3D inlier landmarks (bright emerald circles on top).
+        val inPx = ov.surfaceInlierPx
+        val inN = ov.surfaceInlierCount
+        val inHaloR = 5.0f * dp
+        val inR = 3.5f * dp
+        i = 0
+        while (i < inN && i * 2 + 1 < inPx.size) {
+            refitPtBuf[0] = inPx[i * 2]
+            refitPtBuf[1] = inPx[i * 2 + 1]
+            m.mapPoints(refitPtBuf)
+            val sx = refitPtBuf[0]
+            val sy = refitPtBuf[1]
+            canvas.drawCircle(sx, sy, inHaloR, refitHaloPaint)
+            canvas.drawCircle(sx, sy, inR, refitSurfacePaint)
+            i++
+        }
+
+        // 4. Compact legend & live flat-surface progress pill near bottom-left of preview.
+        val line1 = when {
+            ov.lockedBaselineMm.isFinite() ->
+                String.format(
+                    java.util.Locale.US,
+                    "VIO-Surface Plane Locked · %.0f mm (%.0f mm span)",
+                    ov.lockedBaselineMm,
+                    ov.zSpanMm,
+                )
+            ov.surfaceDetected ->
+                String.format(
+                    java.util.Locale.US,
+                    "Flat Surface (±%.1f mm) · %d/%d bins · %.0f/%.0f mm span",
+                    ov.surfaceMadMm,
+                    ov.activeBins,
+                    ov.requiredBins,
+                    ov.zSpanMm,
+                    ov.requiredSpanMm,
+                )
+            else ->
+                "Aim at flat textured desk/wall · sweep 16–45 cm"
+        }
+        val line2 = "VIO flat: ${ov.surfaceInlierCount}   LighterGlue marks: ${ov.anchorMarkCount}   off-plane: ${ov.offPlaneCount}"
+        val padH = 10f * dp
+        val padV = 7f * dp
+        val swatchGap = 10f * dp
+        val w1 = refitLegendTitlePaint.measureText(line1)
+        val w2 = refitLegendSubPaint.measureText(line2) + 3f * swatchGap
+        val boxW = (maxOf(w1, w2) + padH * 2f).coerceAtMost(width - 24f * dp)
+        val boxH = 38f * dp
+        val left = 12f * dp
+        val bottom = height - 12f * dp
+        refitLegendRect.set(left, bottom - boxH, left + boxW, bottom)
+        refitLegendBorderPaint.color = when {
+            ov.lockedBaselineMm.isFinite() -> Color.rgb(34, 229, 139)
+            ov.surfaceDetected -> Color.argb(210, 34, 229, 139)
+            else -> Color.argb(180, 56, 189, 248)
+        }
+        canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBgPaint)
+        canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBorderPaint)
+        val y1 = refitLegendRect.top + padV + 9.5f * dp
+        canvas.drawText(line1, refitLegendRect.left + padH, y1, refitLegendTitlePaint)
+
+        // Draw colored swatches inline with legend counts on row 2.
+        var cx = refitLegendRect.left + padH
+        val cy = refitLegendRect.bottom - padV - 3.5f * dp
+        val textY2 = refitLegendRect.bottom - padV
+        // Green circle: VIO flat
+        canvas.drawCircle(cx + 3.5f * dp, cy, 3.2f * dp, refitSurfacePaint)
+        cx += 9.5f * dp
+        val s1 = "VIO flat ${ov.surfaceInlierCount}"
+        canvas.drawText(s1, cx, textY2, refitLegendSubPaint)
+        cx += refitLegendSubPaint.measureText(s1) + 10f * dp
+        // Cyan diamond: LighterGlue marks
+        val mr = 3.5f * dp
+        refitDiamondPath.rewind()
+        refitDiamondPath.moveTo(cx + mr, cy - mr)
+        refitDiamondPath.lineTo(cx + 2f * mr, cy)
+        refitDiamondPath.lineTo(cx + mr, cy + mr)
+        refitDiamondPath.lineTo(cx, cy)
+        refitDiamondPath.close()
+        canvas.drawPath(refitDiamondPath, refitAnchorPaint)
+        cx += 2f * mr + 5f * dp
+        val s2 = "LG marks ${ov.anchorMarkCount}"
+        canvas.drawText(s2, cx, textY2, refitLegendSubPaint)
+        cx += refitLegendSubPaint.measureText(s2) + 10f * dp
+        // Amber dot: off-plane
+        canvas.drawCircle(cx + 3f * dp, cy, 2.3f * dp, refitOffPlanePaint)
+        cx += 8f * dp
+        canvas.drawText("off ${ov.offPlaneCount}", cx, textY2, refitLegendSubPaint)
+    }
+
+    /** Shown on the preview while SuperVINS VIO is starting/initializing for plane refitting. */
+    private fun drawPlaneRefitWaitingPill(canvas: Canvas) {
+        val v = vio
+        val line1 = when {
+            v == null || !v.tracking -> "Starting SuperVINS VIO for plane refit…"
+            !v.initialized -> "SuperVINS VIO initializing — move & tilt gently (>10°)"
+            else -> "SuperVINS VIO active — aim at flat textured desk/wall"
+        }
+        val line2 = "Green = VIO flat surface · Cyan ◇ = LighterGlue marks"
+        val padH = 10f * dp
+        val padV = 7f * dp
+        val w1 = refitLegendTitlePaint.measureText(line1)
+        val w2 = refitLegendSubPaint.measureText(line2)
+        val boxW = (maxOf(w1, w2) + padH * 2f).coerceAtMost(width - 24f * dp)
+        val boxH = 38f * dp
+        val left = 12f * dp
+        val bottom = height - 12f * dp
+        refitLegendRect.set(left, bottom - boxH, left + boxW, bottom)
+        refitLegendBorderPaint.color = Color.argb(190, 245, 158, 11)
+        canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBgPaint)
+        canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBorderPaint)
+        canvas.drawText(line1, refitLegendRect.left + padH, refitLegendRect.top + padV + 9.5f * dp, refitLegendTitlePaint)
+        canvas.drawText(line2, refitLegendRect.left + padH, refitLegendRect.bottom - padV, refitLegendSubPaint)
+    }
+
+    private fun rotateNormPoint(nx: Float, ny: Float, rot: Int, out: FloatArray) {
+        when (rot) {
+            90 -> { out[0] = 1f - ny; out[1] = nx }
+            180 -> { out[0] = 1f - nx; out[1] = 1f - ny }
+            270 -> { out[0] = ny; out[1] = 1f - nx }
+            else -> { out[0] = nx; out[1] = ny }
+        }
+    }
+
+    /** Draws live detected Wide ChArUco corners directly on the main Wide preview during Full Rig Calibration. */
+    private fun drawRigWideCorners(canvas: Canvas, dual: RigDualPreviewSnapshot, rot: Int) {
+        val pts = dual.wideNormCorners
+        if (pts.size < 2 || width <= 0 || height <= 0) return
+        val r = source?.latest()
+        val fw = (r?.get(FrameResult.H.FRAME_W) ?: 0f).takeIf { it > 0f } ?: 1920f
+        val fh = (r?.get(FrameResult.H.FRAME_H) ?: 0f).takeIf { it > 0f } ?: 1440f
+        val rw = if (rot % 180 == 0) fw else fh
+        val rh = if (rot % 180 == 0) fh else fw
+        val s = minOf(width / rw, height / rh)
+        val dx0 = (width - rw * s) * 0.5f
+        val dy0 = (height - rh * s) * 0.5f
+        val drawW = rw * s
+        val drawH = rh * s
+
+        var i = 0
+        while (i + 1 < pts.size) {
+            rotateNormPoint(pts[i], pts[i + 1], rot, rotTmp)
+            val sx = dx0 + rotTmp[0] * drawW
+            val sy = dy0 + rotTmp[1] * drawH
+            canvas.drawCircle(sx, sy, 4.6f * dp, rigWideHaloPaint)
+            canvas.drawCircle(sx, sy, 3.0f * dp, rigWideDotPaint)
+            i += 2
+        }
+    }
+
+    /**
+     * Live Picture-in-Picture preview of the 120° Ultrawide camera in the bottom-left corner during
+     * Full Rig Calibration so the user sees BOTH Wide (main view) and Ultrawide (PiP) simultaneously,
+     * including live detected UW ChArUco corners, Wide's inner FOV box, and 4-corner edge targets.
+     * Tap the card to toggle normal / enlarged size.
+     */
+    private fun drawRigUwPip(canvas: Canvas, dual: RigDualPreviewSnapshot, rot: Int) {
+        val bmp = dual.uwBitmap
+        if (width < 120 || height < 120) {
+            uwPipRect.setEmpty()
+            return
+        }
+        val margin = 10f * dp
+        val domeW = min(width * 0.44f, 176f * dp)
+        val aspect = if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+            bmp.width.toFloat() / bmp.height.toFloat()
+        } else if (rot % 180 == 0) {
+            4f / 3f
+        } else {
+            3f / 4f
+        }
+        val headerH = 18f * dp
+        val footerH = 17f * dp
+        val availCompactW = (width - domeW - 3f * margin).coerceAtLeast(116f * dp)
+        val maxW = if (uwPipExpanded) {
+            min(width * 0.64f, 260f * dp)
+        } else {
+            min(availCompactW, 174f * dp)
+        }
+        val maxImgH = if (uwPipExpanded) height * 0.56f else height * 0.36f
+        var imgW = maxW
+        var imgH = imgW / aspect
+        if (imgH > maxImgH) {
+            imgH = maxImgH
+            imgW = imgH * aspect
+        }
+        val cardW = imgW
+        val cardH = headerH + imgH + footerH
+        val left = margin
+        val top = (height - cardH - margin).coerceAtLeast(margin)
+        uwPipRect.set(left, top, left + cardW, top + cardH)
+        uwImgRect.set(left, top + headerH, left + imgW, top + headerH + imgH)
+        val radius = 10f * dp
+
+        uwCardBorderPaint.color = when {
+            dual.uwDetected -> Color.argb(225, 34, 229, 139)
+            dual.uwMeanLuma in 0..25 || dual.uwMeanLuma >= 215 -> Color.argb(225, 250, 204, 21)
+            else -> Color.argb(180, 148, 163, 184)
+        }
+
+        // Clip rounded card interior so image & overlays stay crisp inside rounded corners.
+        uwPipClipPath.reset()
+        uwPipClipPath.addRoundRect(uwPipRect, radius, radius, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(uwPipClipPath)
+        canvas.drawRect(uwPipRect, uwCardBgPaint)
+
+        if (bmp != null && !bmp.isRecycled) {
+            canvas.drawBitmap(bmp, null, uwImgRect, uwBmpPaint)
+        } else {
+            canvas.drawText("Waiting for UW…", uwImgRect.centerX(), uwImgRect.centerY() + 3f * dp, uwWaitPaint)
+        }
+
+        // Dashed inner box (~55% x 55%) showing Wide's narrower 70° FOV inside UW's 120° frame.
+        val insetX = uwImgRect.width() * 0.225f
+        val insetY = uwImgRect.height() * 0.225f
+        canvas.drawRect(
+            uwImgRect.left + insetX,
+            uwImgRect.top + insetY,
+            uwImgRect.right - insetX,
+            uwImgRect.bottom - insetY,
+            uwWideFovDashPaint,
+        )
+
+        // Step 2 outer-edge 4-corner indicators: turn bright green as each UW outer quadrant collects >= 6 corners!
+        if (dual.showEdgeGuides && dual.uwQuadCounts.size >= 4) {
+            val arm = min(uwImgRect.width(), uwImgRect.height()) * 0.14f
+            val pad = 5f * dp
+            for (q in 0 until 4) {
+                val repX = if ((q and 1) != 0) 0.75f else 0.25f
+                val repY = if ((q and 2) != 0) 0.75f else 0.25f
+                rotateNormPoint(repX, repY, rot, rotTmp)
+                val isRight = rotTmp[0] >= 0.5f
+                val isBottom = rotTmp[1] >= 0.5f
+                val covered = dual.uwQuadCounts[q] >= 6
+                uwCornerPaint.color = if (covered) Color.rgb(34, 229, 139) else Color.argb(170, 250, 204, 21)
+                val cx = if (isRight) uwImgRect.right - pad else uwImgRect.left + pad
+                val cy = if (isBottom) uwImgRect.bottom - pad else uwImgRect.top + pad
+                val sx = if (isRight) -arm else arm
+                val sy = if (isBottom) -arm else arm
+                canvas.drawLine(cx, cy, cx + sx, cy, uwCornerPaint)
+                canvas.drawLine(cx, cy, cx, cy + sy, uwCornerPaint)
+            }
+        }
+
+        // Live detected UW ChArUco corners rendered directly on the UW image!
+        val uPts = dual.uwNormCorners
+        if (uPts.size >= 2) {
+            var i = 0
+            while (i + 1 < uPts.size) {
+                rotateNormPoint(uPts[i], uPts[i + 1], rot, rotTmp)
+                val px = uwImgRect.left + rotTmp[0] * uwImgRect.width()
+                val py = uwImgRect.top + rotTmp[1] * uwImgRect.height()
+                canvas.drawCircle(px, py, 3.6f * dp, uwCornerHaloPaint)
+                canvas.drawCircle(px, py, 2.3f * dp, uwCornerDotPaint)
+                i += 2
+            }
+        }
+
+        // Header bar.
+        uwHdrPaint.color = if (dual.uwDetected) Color.rgb(134, 239, 172) else Color.rgb(226, 232, 240)
+        canvas.drawText(dual.headerText, left + 7f * dp, top + 12.5f * dp, uwHdrPaint)
+        canvas.drawText(if (uwPipExpanded) "⤡" else "⤢", uwPipRect.right - 6f * dp, top + 13f * dp, uwExpPaint)
+
+        // Footer bar.
+        canvas.drawText(dual.footerText, uwPipRect.centerX(), uwPipRect.bottom - 5f * dp, uwFtrPaint)
+        canvas.restore()
+
+        canvas.drawRoundRect(uwPipRect, radius, radius, uwCardBorderPaint)
+    }
+
+    /**
+     * Compact translucent Half-Ball (hemisphere) dome guide in the bottom-right corner so the user
+     * can see which tilt angles around the flat board are covered while keeping the board in view.
+     */
+    private fun drawHalfBallDomeHud(canvas: Canvas, dg: DomeCoverageTracker.Snapshot) {
+        val margin = 10f * dp
+        val boxW = min(width * 0.44f, 176f * dp)
+        val hasAxes = dg.axisProgress != null && dg.axisProgress.size >= 4
+        val boxH = if (hasAxes) boxW + 34f * dp else boxW + 24f * dp
+        val left = (width - boxW - margin).coerceAtLeast(margin)
+        val top = (height - boxH - margin).coerceAtLeast(margin)
+        domeCardRect.set(left, top, left + boxW, top + boxH)
+
+        canvas.drawRoundRect(domeCardRect, 10f * dp, 10f * dp, domeBgPaint)
+        canvas.drawRoundRect(domeCardRect, 10f * dp, 10f * dp, domeBorderPaint)
+
+        val cx = domeCardRect.centerX()
+        canvas.drawText(dg.title, cx, top + 13f * dp, domeTitlePaint)
+
+        // Hemisphere disk centered below title.
+        val domeR = (boxW * 0.35f).coerceAtLeast(28f * dp)
+        val domeCy = top + 18f * dp + domeR + 4f * dp
+        val innerR = domeR * 0.34f
+        domeOvalOuter.set(cx - domeR, domeCy - domeR, cx + domeR, domeCy + domeR)
+
+        // Draw 8 tilted half-ball wedges around the outer ring.
+        for (i in 0 until 8) {
+            val sector = 1 + i
+            val startDeg = i * 45f - 22.5f
+            val p = when {
+                dg.sectorCounts.getOrElse(sector) { 0 } > 0 -> domeFillDone
+                dg.targetSector == sector -> domeFillTarget
+                else -> domeFillEmpty
+            }
+            canvas.drawArc(domeOvalOuter, startDeg, 45f, true, p)
+            canvas.drawArc(domeOvalOuter, startDeg, 45f, true, domeLineStroke)
+        }
+        // Center overhead circle.
+        val centerFill = when {
+            dg.sectorCounts.getOrElse(0) { 0 } > 0 -> domeFillDone
+            dg.targetSector == 0 -> domeFillTarget
+            else -> domeFillEmpty
+        }
+        canvas.drawCircle(cx, domeCy, innerR, centerFill)
+        canvas.drawCircle(cx, domeCy, innerR, domeLineStroke)
+        // Outer dome rim.
+        canvas.drawCircle(cx, domeCy, domeR, domeBorderPaint)
+
+        // Live camera tilt dot on the half-ball.
+        if (dg.boardVisible && dg.liveX.isFinite() && dg.liveY.isFinite()) {
+            val dotX = cx + dg.liveX.coerceIn(-1f, 1f) * domeR * 0.92f
+            val dotY = domeCy + dg.liveY.coerceIn(-1f, 1f) * domeR * 0.92f
+            canvas.drawCircle(dotX, dotY, 7f * dp, domeDotHalo)
+            canvas.drawCircle(dotX, dotY, 4f * dp, domeDotFill)
+        }
+
+        // Tilt readout inside top-right corner of the card.
+        domeReadoutPaint.color = if (dg.boardVisible) Color.rgb(134, 239, 172) else Color.rgb(248, 113, 113)
+        val tiltStr = if (dg.boardVisible && dg.liveTiltDeg.isFinite()) {
+            String.format(java.util.Locale.US, "%.0f°", dg.liveTiltDeg)
+        } else "—"
+        canvas.drawText(tiltStr, domeCardRect.right - 6f * dp, top + 25f * dp, domeReadoutPaint)
+
+        // Optional 4-axis excitation bars for Step 3 (6-DoF Camera-IMU motion).
+        val axes = dg.axisProgress
+        var textY = domeCy + domeR + 13f * dp
+        if (axes != null && axes.size >= 4) {
+            val barW = (boxW - 20f * dp) / 4f
+            val barH = 5f * dp
+            val barTop = domeCy + domeR + 6f * dp
+            for (k in 0 until 4) {
+                val bx = left + 10f * dp + k * barW + 2f * dp
+                val bw = barW - 4f * dp
+                domeBarRect.set(bx, barTop, bx + bw, barTop + barH)
+                canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeBarBgPaint)
+                val fill = axes[k].coerceIn(0f, 1f)
+                if (fill > 0.01f) {
+                    domeBarRect.set(bx, barTop, bx + bw * fill, barTop + barH)
+                    canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeBarFgPaint)
+                }
+                canvas.drawText(domeAxisLabels[k], bx + bw * 0.5f, barTop + barH + 8.5f * dp, domeAxisLblPaint)
+            }
+            textY = barTop + barH + 19f * dp
+        } else {
+            // Overall progress bar.
+            val pLeft = left + 12f * dp
+            val pRight = domeCardRect.right - 12f * dp
+            val pTop = domeCy + domeR + 6f * dp
+            domeBarRect.set(pLeft, pTop, pRight, pTop + 4f * dp)
+            canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeBarBgPaint)
+            if (dg.progressFrac > 0.01f) {
+                domeBarRect.set(pLeft, pTop, pLeft + (pRight - pLeft) * dg.progressFrac, pTop + 4f * dp)
+                canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeProgressFgPaint)
+            }
+            textY = pTop + 14f * dp
+        }
+
+        canvas.drawText(dg.subtitle, cx, textY.coerceAtMost(domeCardRect.bottom - 5f * dp), domeSubPaint)
     }
 
     /** Square minimap in the bottom-right corner of the preview. */
@@ -167,10 +956,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         return miniRect
     }
 
-    private fun drawMiniMap3D(canvas: Canvas, vs: VioRunner) {
-        if (!vs.initialized) return
+    private fun drawMiniMap3D(canvas: Canvas, vs: VioRunner): Boolean {
+        if (!vs.initialized) return false
         val pts = vs.trajectoryPoints()
-        if (pts.size < 2 || !vs.trajectoryHasData()) return   // no box, no empty map: absence means "not tracking yet"
+        if (pts.size < 2 || !vs.trajectoryHasData()) return false   // no box, no empty map: absence means "not tracking yet"
         mini.fit(pts)
         if (!mini.aligned) {
             // first real ground direction becomes "up" so walking forward moves up
@@ -191,17 +980,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             if (!mini.alignToDirection(bx - ax, by - ay)) mini.useNorthUp()
         }
         val r = minimapRect()
-        if (r.width() <= 1f) return
+        if (r.width() <= 1f) return false
         val cx = r.centerX()
         val cy = r.centerY()
         val size = r.width()
 
         // panel
-        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(168, 8, 10, 16)
-            style = Paint.Style.FILL
-        }
-        canvas.drawRect(r, bg)
+        canvas.drawRect(r, miniBgPaint)
 
         canvas.save()
         canvas.clipRect(r)
@@ -210,45 +995,36 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val step = mini.gridStep()
         val floorZ = mini.minZ - 0.04f * mini.radius
         val n = (mini.radius * 1.6f / step).toInt().coerceIn(2, 14)
-        val grid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(64, 130, 170, 190)
-            style = Paint.Style.STROKE
-            strokeWidth = 1f
-        }
         for (i in -n..n) {
             val x = mini.cx + i * step
             val y0 = mini.cy - n * step
             val y1 = mini.cy + n * step
             mini.project(x, y0, floorZ, size, proj); val ax = cx + proj[0]; val ay = cy + proj[1]
             mini.project(x, y1, floorZ, size, proj); val bx = cx + proj[0]; val by = cy + proj[1]
-            canvas.drawLine(ax, ay, bx, by, grid)
+            canvas.drawLine(ax, ay, bx, by, miniGridPaint)
             val y = mini.cy + i * step
             val x0 = mini.cx - n * step
             val x1 = mini.cx + n * step
             mini.project(x0, y, floorZ, size, proj); val cxx = cx + proj[0]; val cyy = cy + proj[1]
             mini.project(x1, y, floorZ, size, proj); val dxx = cx + proj[0]; val dyy = cy + proj[1]
-            canvas.drawLine(cxx, cyy, dxx, dyy, grid)
+            canvas.drawLine(cxx, cyy, dxx, dyy, miniGridPaint)
         }
 
         // world axes at the floor centre: +X red, +Y green, +Z blue
         val axisLen = step * 2.2f
         fun axis(dx: Float, dy: Float, dz: Float, color: Int) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = color
-                style = Paint.Style.STROKE
-                strokeWidth = 1.4f * dp
-            }
+            miniAxisPaint.color = color
             mini.project(mini.cx, mini.cy, floorZ, size, proj)
             val x0 = cx + proj[0]; val y0 = cy + proj[1]
             mini.project(mini.cx + dx, mini.cy + dy, floorZ + dz, size, proj)
-            canvas.drawLine(x0, y0, cx + proj[0], cy + proj[1], paint)
+            canvas.drawLine(x0, y0, cx + proj[0], cy + proj[1], miniAxisPaint)
         }
         axis(axisLen, 0f, 0f, Color.argb(200, 255, 96, 96))
         axis(0f, axisLen, 0f, Color.argb(200, 96, 230, 110))
         axis(0f, 0f, axisLen, Color.argb(200, 110, 150, 255))
 
         // tracked path
-        val path = Path()
+        miniPath.reset()
         var started = false
         var lastPX = 0f
         var lastPY = 0f
@@ -261,81 +1037,40 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             val x = cx + proj[0]
             val y = cy + proj[1]
             if (!started) {
-                path.moveTo(x, y)
+                miniPath.moveTo(x, y)
                 started = true
             } else {
-                path.lineTo(x, y)
+                miniPath.lineTo(x, y)
             }
             prevPX = lastPX; prevPY = lastPY
             lastPX = x; lastPY = y
             haveLast = true
         }
-        val pathPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(0, 210, 255)
-            style = Paint.Style.STROKE
-            strokeWidth = 2.2f * dp
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        canvas.drawPath(path, pathPaint)
+        canvas.drawPath(miniPath, miniPathPaint)
 
         // current position and heading
         if (haveLast) {
-            val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(255, 214, 74)
-                style = Paint.Style.FILL
-            }
-            canvas.drawCircle(lastPX, lastPY, 3.6f * dp, dot)
+            canvas.drawCircle(lastPX, lastPY, 3.6f * dp, miniDotPaint)
             if (hypot(lastPX - prevPX, lastPY - prevPY) > 1f) {
                 val dx = lastPX - prevPX
                 val dy = lastPY - prevPY
                 val len = hypot(dx, dy)
-                val head = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.rgb(255, 214, 74)
-                    style = Paint.Style.STROKE
-                    strokeWidth = 2f * dp
-                    strokeCap = Paint.Cap.ROUND
-                }
-                canvas.drawLine(lastPX, lastPY, lastPX + dx / len * 10f * dp, lastPY + dy / len * 10f * dp, head)
+                canvas.drawLine(lastPX, lastPY, lastPX + dx / len * 10f * dp, lastPY + dy / len * 10f * dp, miniHeadPaint)
             }
         }
         canvas.restore()
 
         // border and captions
-        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(170, 0, 190, 255)
-            style = Paint.Style.STROKE
-            strokeWidth = 1.2f * dp
-        }
-        canvas.drawRect(r, border)
-        val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(225, 0, 210, 255)
-            textSize = 9f * dp
-            isFakeBoldText = true
-        }
-        canvas.drawText("3D MAP", r.left + 6f * dp, r.top + 12f * dp, title)
-        val distance = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(225, 235, 240, 250)
-            textSize = 8.5f * dp
-            isFakeBoldText = true
-        }
+        canvas.drawRect(r, miniBorderPaint)
+        canvas.drawText("3D MAP", r.left + 6f * dp, r.top + 12f * dp, miniTitlePaint)
         canvas.drawText(
-            String.format(java.util.Locale.US, "%.2f m path  ·  %.2f m net", vs.traveledMeters(), vs.netMeters()),
-            r.left + 6f * dp, r.top + 23f * dp, distance)
+            String.format(java.util.Locale.US, "%.0f mm path  ·  %.0f mm net", vs.traveledMeters() * 1000.0, vs.netMeters() * 1000.0),
+            r.left + 6f * dp, r.top + 23f * dp, miniDistancePaint)
         if (vs.poseIsLive()) {
-            val live = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(90, 235, 140)
-                textSize = 8.5f * dp
-                isFakeBoldText = true
-                textAlign = Paint.Align.RIGHT
-            }
-            canvas.drawText("TRACKING", r.right - 6f * dp, r.top + 12f * dp, live)
+            canvas.drawText("TRACKING", r.right - 6f * dp, r.top + 12f * dp, miniLivePaint)
         }
-        val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(140, 210, 220, 235)
-            textSize = 7.5f * dp
-        }
-        canvas.drawText("drag · pinch · double-tap re-align", r.left + 6f * dp, r.bottom - 6f * dp, hint)
+        canvas.drawText("drag · pinch · double-tap re-align", r.left + 6f * dp, r.bottom - 6f * dp, miniHintPaint)
+        return true
     }
 
     private var previewTapPending = false
@@ -388,13 +1123,21 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val inMini = !hideMinimap && minimapRect().contains(e.x, e.y)
+        val inMini = !hideMinimap && domeGuide == null && !miniRect.isEmpty && miniRect.contains(e.x, e.y)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Tap the live Ultrawide PiP during Full Rig Calibration to toggle compact / enlarged size.
+            if (rigDualPreview != null && !uwPipRect.isEmpty && uwPipRect.contains(e.x, e.y)) {
+                uwPipExpanded = !uwPipExpanded
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                postInvalidateOnAnimation()
+                return true
+            }
             // Offer touch to the 3D XYZ handle dots FIRST so dragging an axis dot never gets
             // stolen by tap-to-place or pinch!
             val hitAxis = hitGizmoAxis(e.x, e.y)
             if (hitAxis >= 0) {
                 activeGizmoAxis = hitAxis
+                activePointerId = e.getPointerId(0)
                 gizmoHoldStill = onGizmoAxisResize != null
                 gizmoResizeMode = false
                 gizmoHoldDownMs = SystemClock.uptimeMillis()
@@ -431,6 +1174,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             if (inMini) {
                 dragging = true
                 pinch = false
+                activePointerId = e.getPointerId(0)
                 previewTapPending = false
                 previewPinchActive = false
                 downX = e.x
@@ -440,9 +1184,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 downTime = e.eventTime
                 return true
             }
-            if (onPreviewTap != null) {
+            if (onPreviewTap != null || onPreviewDoubleTap != null || onPreviewPinchScale != null) {
                 previewTapPending = true
                 previewPinchActive = false
+                activePointerId = e.getPointerId(0)
                 dragging = false
                 pinch = false
                 downX = e.x
@@ -455,11 +1200,15 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         if (activeGizmoAxis >= 0) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_MOVE -> {
+                    val idx = e.findPointerIndex(activePointerId)
+                    if (idx < 0) return true
+                    val px = e.getX(idx)
+                    val py = e.getY(idx)
                     if (gizmoHoldStill && !gizmoResizeMode) {
                         // Allow small natural thumb jitter (14 dp) while holding still for 3 seconds.
-                        if (hypot(e.x - downX, e.y - downY) <= 14f * dp) {
-                            lastX = e.x
-                            lastY = e.y
+                        if (hypot(px - downX, py - downY) <= 14f * dp) {
+                            lastX = px
+                            lastY = py
                             postInvalidateOnAnimation()
                             return true
                         }
@@ -467,10 +1216,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                         gizmoHoldStill = false
                         removeCallbacks(gizmoHoldRunnable)
                     }
-                    val mx = e.x - lastX
-                    val my = e.y - lastY
-                    lastX = e.x
-                    lastY = e.y
+                    val mx = px - lastX
+                    val my = py - lastY
+                    lastX = px
+                    lastY = py
                     val projPx = mx * gizmoDragUx + my * gizmoDragUy
                     val deltaM = (projPx * gizmoDragMetersPerPx).toDouble()
                     if (kotlin.math.abs(deltaM) > 1e-5) {
@@ -482,9 +1231,25 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                         postInvalidateOnAnimation()
                     }
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val upIdx = e.actionIndex
+                    if (e.getPointerId(upIdx) == activePointerId) {
+                        val newIdx = if (upIdx == 0) 1 else 0
+                        if (newIdx < e.pointerCount) {
+                            activePointerId = e.getPointerId(newIdx)
+                            lastX = e.getX(newIdx)
+                            lastY = e.getY(newIdx)
+                            if (gizmoHoldStill && !gizmoResizeMode) {
+                                gizmoHoldStill = false
+                                removeCallbacks(gizmoHoldRunnable)
+                            }
+                        }
+                    }
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(gizmoHoldRunnable)
                     activeGizmoAxis = -1
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     gizmoHoldStill = false
                     gizmoResizeMode = false
                     postInvalidateOnAnimation()
@@ -510,32 +1275,43 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                             onPreviewPinchScale?.invoke(ratio)
                             postInvalidateOnAnimation()
                         }
-                    } else if (previewTapPending && hypot(e.x - downX, e.y - downY) > 18f * dp) {
-                        previewTapPending = false
+                    } else if (previewTapPending) {
+                        val idx = e.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                        if (hypot(e.getX(idx) - downX, e.getY(idx) - downY) > 18f * dp) {
+                            previewTapPending = false
+                        }
                     }
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
-                    if (e.pointerCount - 1 < 2) previewPinchActive = false
+                    if (e.pointerCount - 1 < 2) {
+                        previewPinchActive = false
+                    } else if (previewPinchActive) {
+                        previewPinchLastDist = spacingExcluding(e, e.actionIndex).coerceAtLeast(1f)
+                    }
                 }
                 MotionEvent.ACTION_UP -> {
+                    val idx = e.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                    val upX = e.getX(idx)
+                    val upY = e.getY(idx)
                     val dt = e.eventTime - downTime
-                    val moved = hypot(e.x - downX, e.y - downY)
+                    val moved = hypot(upX - downX, upY - downY)
                     val wasTap = previewTapPending
                     previewTapPending = false
                     previewPinchActive = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     if (wasTap && dt < 320 && moved < 18f * dp) {
                         val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
-                            hypot(e.x - lastPreviewTapX, e.y - lastPreviewTapY) < 48f * dp
+                            hypot(upX - lastPreviewTapX, upY - lastPreviewTapY) < 48f * dp
                         if (isDouble && targetTracker?.isLocked == true && onPreviewDoubleTap != null) {
                             lastPreviewTapTime = 0L
                             onPreviewDoubleTap?.invoke()
                         } else {
                             lastPreviewTapTime = e.eventTime
-                            lastPreviewTapX = e.x
-                            lastPreviewTapY = e.y
-                            if (m.invert(invM)) {
-                                tapBuf[0] = e.x
-                                tapBuf[1] = e.y
+                            lastPreviewTapX = upX
+                            lastPreviewTapY = upY
+                            if (onPreviewTap != null && m.invert(invM)) {
+                                tapBuf[0] = upX
+                                tapBuf[1] = upY
                                 invM.mapPoints(tapBuf)
                                 onPreviewTap?.invoke(tapBuf[0], tapBuf[1])
                             }
@@ -547,6 +1323,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 MotionEvent.ACTION_CANCEL -> {
                     previewTapPending = false
                     previewPinchActive = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                 }
             }
             return true
@@ -565,42 +1342,73 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 if (pinch && e.pointerCount >= 2) {
                     mini.zoomTo(pinchZoom0 * spacing(e) / pinchDist0)
                 } else if (dragging) {
-                    mini.markUserRotated()
-                    mini.orbit(e.x - lastX, e.y - lastY, dp)
-                    lastX = e.x
-                    lastY = e.y
+                    val idx = e.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                        val px = e.getX(idx)
+                        val py = e.getY(idx)
+                        mini.markUserRotated()
+                        mini.orbit(px - lastX, py - lastY, dp)
+                        lastX = px
+                        lastY = py
+                    }
                 }
                 postInvalidateOnAnimation()
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (e.pointerCount - 1 < 2) pinch = false
+                val upIdx = e.actionIndex
+                val upId = e.getPointerId(upIdx)
+                if (e.pointerCount - 1 < 2) {
+                    pinch = false
+                    val remIdx = if (upIdx == 0) 1 else 0
+                    if (remIdx < e.pointerCount) {
+                        activePointerId = e.getPointerId(remIdx)
+                        lastX = e.getX(remIdx)
+                        lastY = e.getY(remIdx)
+                    }
+                } else {
+                    if (upId == activePointerId) {
+                        val newIdx = if (upIdx == 0) 1 else 0
+                        if (newIdx < e.pointerCount) {
+                            activePointerId = e.getPointerId(newIdx)
+                            lastX = e.getX(newIdx)
+                            lastY = e.getY(newIdx)
+                        }
+                    }
+                    pinchDist0 = spacingExcluding(e, upIdx).coerceAtLeast(1f)
+                    pinchZoom0 = mini.zoom
+                }
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                val idx = e.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
+                val upX = e.getX(idx)
+                val upY = e.getY(idx)
                 val dt = e.eventTime - downTime
-                val moved = hypot(e.x - downX, e.y - downY)
+                val moved = hypot(upX - downX, upY - downY)
                 if (!pinch && dt < 280 && moved < 14f * dp) {
                     val doubleTap = e.eventTime - lastTapTime < 320 &&
-                        hypot(e.x - lastTapX, e.y - lastTapY) < 32f * dp
+                        hypot(upX - lastTapX, upY - lastTapY) < 32f * dp
                     if (doubleTap) {
                         mini.resetOrbit()
                         lastTapTime = 0L
                     } else {
                         lastTapTime = e.eventTime
-                        lastTapX = e.x
-                        lastTapY = e.y
+                        lastTapX = upX
+                        lastTapY = upY
                     }
                     performClick()
                 }
                 dragging = false
                 pinch = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 postInvalidateOnAnimation()
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
                 dragging = false
                 pinch = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
                 return true
             }
         }
@@ -665,6 +1473,29 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         color = Color.argb(195, 10, 14, 22)
         style = Paint.Style.FILL
     }
+    private val roughMeshDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(145, 56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    private val roughSliceDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 250, 204, 21)
+        style = Paint.Style.FILL
+    }
+    private val roughSliceHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(140, 245, 158, 11)
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f * dp
+    }
+    private val aimHaloPaint = stroke(Color.argb(185, 8, 12, 20), 3.6f, round = true)
+    private val aimStrokePaint = stroke(Color.argb(230, 56, 189, 248), 1.8f, round = true)
+    private val aimActiveStrokePaint = stroke(Color.argb(240, 250, 204, 21), 2.0f, round = true)
+    private val aimDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val aimCenterPt = FloatArray(2)
+    private var meshScreenPts = FloatArray(0)
+    private var sliceScreenPts = FloatArray(0)
     private val targetPtsBuf = FloatArray(8)
     private val cubeScreenPts = FloatArray(16)
     private val cubeFootprintPath = Path()
@@ -704,7 +1535,183 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         textAlign = Paint.Align.CENTER
     }
 
+    private fun drawAimCrosshair(canvas: Canvas, fw: Float, fh: Float) {
+        aimCenterPt[0] = fw * 0.5f
+        aimCenterPt[1] = fh * 0.5f
+        m.mapPoints(aimCenterPt)
+        val cx = aimCenterPt[0]
+        val cy = aimCenterPt[1]
+        val rInner = 8f * dp
+        val rOuter = 22f * dp
+        val ringR = 16f * dp
+        val strokeP = if (aimStreaming || aimViewCount > 0) aimActiveStrokePaint else aimStrokePaint
+
+        // Subtle dark halo + crisp open-center reticle ticks
+        canvas.drawCircle(cx, cy, ringR, aimHaloPaint)
+        canvas.drawLine(cx - rOuter, cy, cx - rInner, cy, aimHaloPaint)
+        canvas.drawLine(cx + rInner, cy, cx + rOuter, cy, aimHaloPaint)
+        canvas.drawLine(cx, cy - rOuter, cx, cy - rInner, aimHaloPaint)
+        canvas.drawLine(cx, cy + rInner, cx, cy + rOuter, aimHaloPaint)
+
+        canvas.drawCircle(cx, cy, ringR, strokeP)
+        canvas.drawLine(cx - rOuter, cy, cx - rInner, cy, strokeP)
+        canvas.drawLine(cx + rInner, cy, cx + rOuter, cy, strokeP)
+        canvas.drawLine(cx, cy - rOuter, cx, cy - rInner, strokeP)
+        canvas.drawLine(cx, cy + rInner, cx, cy + rOuter, strokeP)
+        canvas.drawCircle(cx, cy, 2.2f * dp, aimDotPaint)
+
+        // Compact aim / stream progress badge directly beneath the reticle
+        val tag = when {
+            aimStreaming && aimViewCount >= 2 && aimCoverageDeg > 0 ->
+                "STREAM ${aimViewCount}v · ${aimCoverageDeg}°"
+            aimStreaming && aimViewCount > 0 ->
+                "STREAM ${aimViewCount}v · ORBIT"
+            aimStreaming ->
+                "STREAM · AIM OBJECT"
+            aimViewCount > 0 ->
+                "MESH ${aimViewCount}/${aimViewTarget.coerceAtLeast(2)}"
+            else ->
+                "AIM CENTER"
+        }
+        val tw = tagLabelPaint.measureText(tag)
+        val padH = 5f * dp
+        val padV = 2.5f * dp
+        val bh = 13f * dp + padV
+        val bx = cx - tw * 0.5f - padH
+        val by = cy + rOuter + 6f * dp
+        canvas.drawRoundRect(bx, by, bx + tw + padH * 2f, by + bh, 4f * dp, 4f * dp, targetBadgeBg)
+        canvas.drawText(tag, bx + padH, by + bh - 3.5f * dp, tagLabelPaint)
+    }
+
+    /**
+     * Draws a floating Laser AF target reticle directly on top of the detected **object break**
+     * along the live laser line (follows the laser naturally as the phone tilts), plus a subtle
+     * segment highlight and an amber countdown arc whenever the large-jump hold delay is blocking
+     * a sudden jump to a background wall. Zero per-frame allocations.
+     */
+    private fun drawLaserAfTarget(canvas: Canvas) {
+        val hud = laserAfTracker?.hudState ?: return
+        if (!hud.hasLaser || !hud.readU.isFinite() || !hud.readV.isFinite()) return
+
+        laserAfPtBuf[0] = hud.readU
+        laserAfPtBuf[1] = hud.readV
+        m.mapPoints(laserAfPtBuf)
+        val rx = laserAfPtBuf[0]
+        val ry = laserAfPtBuf[1]
+        if (!rx.isFinite() || !ry.isFinite()) return
+
+        val isObject = hud.mode == LaserAfSpotTracker.DetectionMode.OBJECT_BREAK
+        val ringR = (if (isObject) 20f else 14f) * dp
+        val tickOuter = ringR + 6f * dp
+        val tickInner = (ringR - 6f * dp).coerceAtLeast(6f * dp)
+
+        val accentColor = when {
+            hud.holdingJump -> Color.rgb(250, 204, 21)
+            isObject -> Color.rgb(34, 229, 139)
+            else -> Color.rgb(56, 189, 248)
+        }
+        laserAfTickPaint.color = accentColor
+        laserAfReadDotPaint.color = accentColor
+        laserAfBadgeBorderPaint.color = accentColor
+
+        // Subtle emerald glow spanning the detected object break along the laser line.
+        if (isObject && !hud.holdingJump &&
+            hud.spanU0.isFinite() && hud.spanV0.isFinite() &&
+            hud.spanU1.isFinite() && hud.spanV1.isFinite()
+        ) {
+            laserAfSpanBuf[0] = hud.spanU0
+            laserAfSpanBuf[1] = hud.spanV0
+            laserAfSpanBuf[2] = hud.spanU1
+            laserAfSpanBuf[3] = hud.spanV1
+            m.mapPoints(laserAfSpanBuf)
+            val dx = laserAfSpanBuf[2] - laserAfSpanBuf[0]
+            val dy = laserAfSpanBuf[3] - laserAfSpanBuf[1]
+            if (dx * dx + dy * dy >= (8f * dp) * (8f * dp)) {
+                canvas.drawLine(
+                    laserAfSpanBuf[0], laserAfSpanBuf[1],
+                    laserAfSpanBuf[2], laserAfSpanBuf[3],
+                    laserAfSpanPaint,
+                )
+            }
+        }
+
+        // High-contrast dark halo + open-center floating target reticle on the laser read point.
+        canvas.drawLine(rx - tickOuter, ry, rx - tickInner, ry, laserAfHaloPaint)
+        canvas.drawLine(rx + tickInner, ry, rx + tickOuter, ry, laserAfHaloPaint)
+        canvas.drawLine(rx, ry - tickOuter, rx, ry - tickInner, laserAfHaloPaint)
+        canvas.drawLine(rx, ry + tickInner, rx, ry + tickOuter, laserAfHaloPaint)
+
+        val ringPaint = when {
+            hud.holdingJump -> laserAfRingHoldPaint
+            isObject -> laserAfRingLockedPaint
+            else -> laserAfRingIdlePaint
+        }
+        canvas.drawCircle(rx, ry, ringR, ringPaint)
+
+        canvas.drawLine(rx - tickOuter, ry, rx - tickInner, ry, laserAfTickPaint)
+        canvas.drawLine(rx + tickInner, ry, rx + tickOuter, ry, laserAfTickPaint)
+        canvas.drawLine(rx, ry - tickOuter, rx, ry - tickInner, laserAfTickPaint)
+        canvas.drawLine(rx, ry + tickInner, rx, ry + tickOuter, laserAfTickPaint)
+        canvas.drawCircle(rx, ry, 3.6f * dp, laserAfReadHaloPaint)
+        canvas.drawCircle(rx, ry, 2.1f * dp, laserAfReadDotPaint)
+
+        // Radial amber progress arc when holding back a sudden large depth jump (e.g. 25 -> 50 cm).
+        if (hud.holdingJump && hud.jumpProgress > 0.01f) {
+            laserAfArcRect.set(rx - ringR, ry - ringR, rx + ringR, ry + ringR)
+            canvas.drawArc(laserAfArcRect, -90f, 360f * hud.jumpProgress, false, laserAfJumpArcPaint)
+        }
+
+        // Compact floating pill right beneath the reticle (clamped cleanly inside preview bounds).
+        val label = when {
+            hud.holdingJump && hud.focusCm > 0 && hud.pendingCm > 0 ->
+                if (isObject) "HOLD ${hud.focusCm}→${hud.pendingCm} cm"
+                else "HOLD ${hud.focusCm}→${hud.pendingCm} cm · FLAT"
+            isObject && hud.focusCm > 0 ->
+                "OBJ AF · ${hud.focusCm} cm"
+            hud.focusCm > 0 ->
+                "FLAT · ${hud.focusCm} cm"
+            else ->
+                "LASER AF"
+        }
+        val tw = laserAfBadgeTextPaint.measureText(label)
+        val padH = 8f * dp
+        val bh = 18f * dp
+        val bw = tw + padH * 2f
+        val bx = (rx - bw * 0.5f).coerceIn(8f * dp, (width - bw - 8f * dp).coerceAtLeast(8f * dp))
+        val by = (ry + tickOuter + 6f * dp).coerceIn(8f * dp, (height - bh - 8f * dp).coerceAtLeast(8f * dp))
+        laserAfBadgeRect.set(bx, by, bx + bw, by + bh)
+        canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBgPaint)
+        canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBorderPaint)
+        canvas.drawText(label, bx + bw * 0.5f, by + bh - 5.2f * dp, laserAfBadgeTextPaint)
+    }
+
     private fun drawTrackedTarget(canvas: Canvas, u: TargetTracker3D.FrameUpdate, followAf: Boolean) {
+        val rm = targetTracker?.roughMesh
+        val slice = targetTracker?.latestMeshSlice
+        if (slice != null && slice.meshPreviewCount > 0) {
+            val need = slice.meshPreviewCount * 2
+            if (meshScreenPts.size < need) meshScreenPts = FloatArray(need)
+            System.arraycopy(slice.meshPreviewPx, 0, meshScreenPts, 0, need)
+            m.mapPoints(meshScreenPts, 0, meshScreenPts, 0, slice.meshPreviewCount)
+            val dotR = 2.1f * dp
+            for (i in 0 until slice.meshPreviewCount) {
+                canvas.drawCircle(meshScreenPts[i * 2], meshScreenPts[i * 2 + 1], dotR, roughMeshDotPaint)
+            }
+        }
+        if (slice != null && slice.onLaserPlane && slice.sliceCount > 0) {
+            val need = slice.sliceCount * 2
+            if (sliceScreenPts.size < need) sliceScreenPts = FloatArray(need)
+            System.arraycopy(slice.slicePtsPx, 0, sliceScreenPts, 0, need)
+            m.mapPoints(sliceScreenPts, 0, sliceScreenPts, 0, slice.sliceCount)
+            val sR = 3.2f * dp
+            for (i in 0 until slice.sliceCount) {
+                val sx = sliceScreenPts[i * 2]
+                val sy = sliceScreenPts[i * 2 + 1]
+                canvas.drawCircle(sx, sy, sR + 1.5f * dp, roughSliceHaloPaint)
+                canvas.drawCircle(sx, sy, sR, roughSliceDotPaint)
+            }
+        }
+
         val activePaint = if (u.laserInTarget) targetCornerLaser else targetCornerVio
         val dimPaint = if (u.laserInTarget) targetCubeDimLaser else targetCubeDimVio
         targetFillPaint.color = if (u.laserInTarget) Color.argb(36, 34, 229, 139) else Color.argb(28, 56, 189, 248)
@@ -839,14 +1846,41 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             badgeAnchorTop = t
         }
 
-        val distStr = if (u.distanceM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", u.distanceM * 100.0) else "—"
-        val ptsStr = if (u.laserInTargetCount > 0) " · ${u.laserInTargetCount} pts" else ""
+        val activeDistM = if (slice != null && slice.valid && slice.surfaceDepthM.isFinite()) {
+            slice.surfaceDepthM
+        } else {
+            u.distanceM
+        }
+        val distStr = if (activeDistM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", activeDistM * 100.0) else "—"
+        val sliceTag = when {
+            slice != null && slice.liveLaserTrimmed -> " · Mesh+Laser"
+            slice != null && slice.onLaserPlane -> " · Laser Slice"
+            rm != null -> " · Front"
+            u.laserInTargetCount > 0 -> " · ${u.laserInTargetCount} pts"
+            else -> ""
+        }
         val kind = when {
+            rm != null && scanBoxLocked -> "MESH ${rm.viewCount}v ${u.boxDimsLabel}"
+            rm != null -> "MESH ${rm.viewCount}/${aimViewTarget} ${u.boxDimsLabel}"
             u.anchored3D && scanBoxLocked -> "LOCKED BOX ${u.boxDimsLabel}"
             u.anchored3D -> "3D BOX ${u.boxDimsLabel}"
             else -> "LOCK (move to anchor 3D)"
         }
-        val label = "$kind · $distStr$ptsStr"
+        val tagBadge = tagTracker?.takeIf { it.enabled }?.let { tt ->
+            val ts = tt.latest
+            when {
+                ts == null -> " · 0T"
+                ts.isHybridLocked || ts.poseSource == TagTracker.POSE_SRC_TAGS_ONLY -> {
+                    val vis = ts.visibleMappedTags.coerceAtLeast(ts.visibleTags)
+                    val uwNote = if (ts.isUltrawide) " UW" else ""
+                    " · ${vis}T$uwNote✓"
+                }
+                ts.totalMappedTags > 0 -> " · ${ts.totalMappedTags}T~"
+                ts.visibleTags > 0 -> " · ${ts.visibleTags}T…"
+                else -> " · 0T"
+            }
+        } ?: ""
+        val label = "$kind · $distStr$sliceTag$tagBadge"
         val tw = tagLabelPaint.measureText(label)
         val padH = 6f * dp
         val padV = 3f * dp
@@ -860,6 +1894,17 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private fun spacing(e: MotionEvent): Float {
         if (e.pointerCount < 2) return 1f
         return hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+    }
+
+    private fun spacingExcluding(e: MotionEvent, skipIdx: Int): Float {
+        var i0 = -1
+        var i1 = -1
+        for (i in 0 until e.pointerCount) {
+            if (i == skipIdx) continue
+            if (i0 < 0) i0 = i else { i1 = i; break }
+        }
+        if (i0 < 0 || i1 < 0) return 1f
+        return hypot(e.getX(i0) - e.getX(i1), e.getY(i0) - e.getY(i1))
     }
 
     companion object {

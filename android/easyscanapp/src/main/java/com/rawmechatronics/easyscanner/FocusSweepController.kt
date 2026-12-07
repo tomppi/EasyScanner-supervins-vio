@@ -76,6 +76,33 @@ class FocusSweepController {
     @Volatile
     var sweepRateDps: Double = DEFAULT_SWEEP_RATE_DPS
 
+    /** Calibrated reference focus (diopters) used for hard VIO-safe focus drift capping (`NaN` = uncapped). */
+    @Volatile
+    var refFocusDiopters: Double = Double.NaN
+
+    /** Max allowed focus travel `±D` around [refFocusDiopters] when no empirical `K(D)` curve is active. */
+    @Volatile
+    var maxFocusDriftD: Double = DEFAULT_MAX_FOCUS_DRIFT_D
+
+    /**
+     * Empirical calibrated `K(D)` diopter range `(minD, maxD)` from `FocusIntrinsicsModel`.
+     * When set, sweep bounds clamp cleanly to `[minD - CALIB_EXTRAP_PAD_D .. maxD + CALIB_EXTRAP_PAD_D]`
+     * instead of a symmetric `refFocusDiopters ± maxFocusDriftD` band, so Focus Sweep uses the full
+     * calibrated 20–60 cm intrinsics curve without drifting into uncalibrated macro distances.
+     */
+    @Volatile
+    var calibratedRangeDiopters: Pair<Double, Double>? = null
+
+    private fun clampToAllowedBand(diopters: Double, minD: Double, maxD: Double): Double {
+        val cal = calibratedRangeDiopters
+        if (cal != null && cal.first.isFinite() && cal.second.isFinite() && cal.second >= cal.first) {
+            val lo = max(minD, cal.first - CALIB_EXTRAP_PAD_D)
+            val hi = min(maxD, cal.second + CALIB_EXTRAP_PAD_D)
+            return if (lo <= hi) diopters.coerceIn(lo, hi) else diopters.coerceIn(minD, maxD)
+        }
+        return clampToVioSafeBand(diopters, refFocusDiopters, maxFocusDriftD, minD, maxD)
+    }
+
     @Volatile
     var latest: State = State(false, false, 0, Float.NaN, Float.NaN, Float.NaN, Float.NaN, 0.5f)
         private set
@@ -202,8 +229,16 @@ class FocusSweepController {
             return idle
         }
 
-        val detFarD = (BIN_MIN_D + (loBin + 0.5) * BIN_STEP_D).coerceIn(BIN_MIN_D, maxD)
-        val detNearD = (BIN_MIN_D + (hiBin + 0.5) * BIN_STEP_D).coerceIn(detFarD, maxD)
+        val detFarD = clampToAllowedBand(
+            BIN_MIN_D + (loBin + 0.5) * BIN_STEP_D,
+            BIN_MIN_D,
+            maxD,
+        )
+        val detNearD = clampToAllowedBand(
+            BIN_MIN_D + (hiBin + 0.5) * BIN_STEP_D,
+            detFarD,
+            maxD,
+        )
         val spanD = detNearD - detFarD
 
         // Case B vs C: Sweep ONLY when multiple distinct depths exist on the laser line!
@@ -213,8 +248,8 @@ class FocusSweepController {
             spanD >= SWEEP_TRIGGER_SPAN_D
         }
 
-        val sweepLoD = (detFarD - SWEEP_END_PAD_D).coerceIn(BIN_MIN_D, maxD)
-        val sweepHiD = (detNearD + SWEEP_END_PAD_D).coerceIn(sweepLoD, maxD)
+        val sweepLoD = clampToAllowedBand(detFarD - SWEEP_END_PAD_D, BIN_MIN_D, maxD)
+        val sweepHiD = clampToAllowedBand(detNearD + SWEEP_END_PAD_D, sweepLoD, maxD)
         val effSpanD = (sweepHiD - sweepLoD).coerceAtLeast(0.05)
 
         val sweepFrac: Double
@@ -223,11 +258,15 @@ class FocusSweepController {
             val rate = sweepRateDps.coerceIn(0.5, 12.0)
             phase = (phase + (rate / effSpanD) * dtSec) % 2.0
             sweepFrac = if (phase <= 1.0) phase else 2.0 - phase
-            targetD = (sweepLoD + sweepFrac * effSpanD).coerceIn(BIN_MIN_D, maxD)
+            targetD = clampToAllowedBand(sweepLoD + sweepFrac * effSpanD, BIN_MIN_D, maxD)
         } else {
             // Single depth on the laser line -> park steadily at exact laser depth (no pumping!).
             sweepFrac = 0.5
-            targetD = (if (sumN >= 4) sumD / sumN else 0.5 * (detFarD + detNearD)).coerceIn(BIN_MIN_D, maxD)
+            targetD = clampToAllowedBand(
+                if (sumN >= 4) sumD / sumN else 0.5 * (detFarD + detNearD),
+                BIN_MIN_D,
+                maxD,
+            )
         }
 
         val activeFocusD = when {
@@ -325,6 +364,38 @@ class FocusSweepController {
         const val MAX_DOF_HALF_BAND_D = 0.85
         const val COC_ANALYSIS_PX = 0.85
         const val DEFAULT_SWEEP_RATE_DPS = 3.0
+        /** Hard VIO-safe cap (±1.6 D ≈ < 0.9% focal breathing on a 5.4 mm lens; ~18–45 cm around 3.8 D). */
+        const val DEFAULT_MAX_FOCUS_DRIFT_D = 1.6
+        /** Safe extrapolation margin outside calibrated `K(D)` stops (matches Live Laser AF). */
+        const val CALIB_EXTRAP_PAD_D = 0.35
+
+        /**
+         * Clamps a desired laser-AF/sweep focus distance [diopters] into `[minD, maxD]` AND,
+         * when [refDiopters] is calibrated and [maxDriftD] > 0, hard-caps travel to
+         * `[refDiopters - maxDriftD, refDiopters + maxDriftD]` so Wide focus never drifts far
+         * enough to upset Stereo VIO.
+         */
+        fun clampToVioSafeBand(
+            diopters: Double,
+            refDiopters: Double,
+            maxDriftD: Double,
+            minD: Double,
+            maxD: Double,
+        ): Double {
+            val hiBound = maxD.coerceAtLeast(minD)
+            var lo = minD
+            var hi = hiBound
+            if (refDiopters.isFinite() && refDiopters > 0.1 && maxDriftD.isFinite() && maxDriftD > 0.05) {
+                lo = max(lo, refDiopters - maxDriftD)
+                hi = min(hi, refDiopters + maxDriftD)
+                if (hi < lo) {
+                    val mid = refDiopters.coerceIn(minD, hiBound)
+                    lo = mid
+                    hi = mid
+                }
+            }
+            return diopters.coerceIn(lo, hi)
+        }
 
         /**
          * Physical thin-lens optical Depth-of-Field half-band (diopters) for a sub-pixel
@@ -410,7 +481,7 @@ class FocusSweepController {
  * Thread-safe timestamp-indexed ring buffer of Camera2 `(SENSOR_TIMESTAMP_NS -> LENS_FOCUS_DISTANCE)`
  * for zero-lag per-frame focus matching across `ImageReader` and `TotalCaptureResult`.
  */
-class FocusHistory(private val capacity: Int = 32) {
+class FocusHistory(private val capacity: Int = 128) {
     private val timestamps = LongArray(capacity)
     private val diopters = FloatArray(capacity)
     private var count = 0

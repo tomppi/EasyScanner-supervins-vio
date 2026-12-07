@@ -17,7 +17,7 @@ import java.io.IOException
 object SplatLibrary {
 
     /** The formats the viewers can load. */
-    val EXTENSIONS: Set<String> = setOf("sog", "ply", "spz", "splat", "ksplat")
+    val EXTENSIONS: Set<String> = setOf("sog", "ply", "spz", "splat")
 
     data class Entry(
         val file: File,
@@ -32,7 +32,6 @@ object SplatLibrary {
     fun listEntries(context: Context): List<Entry> {
         val out = ArrayList<Entry>()
         val seenCanonical = HashSet<String>()
-        val seenNames = HashSet<String>()
 
         fun addFile(file: File, displayName: String, badge: String? = null) {
             if (!file.isFile || file.length() < 300L || !isSupported(file.name)) return
@@ -48,7 +47,6 @@ object SplatLibrary {
                 canDelete = isInsideAppStorage(context, file),
                 modifiedMs = file.lastModified(),
             )
-            seenNames.add(file.name.lowercase())
         }
 
         // 1. Primary splat folder (trained Cross3DGS *-splat.ply, imported .sog/.ply, CloudView .splat)
@@ -63,14 +61,12 @@ object SplatLibrary {
         if (scansRoot.isDirectory) {
             scansRoot.listFiles()?.forEach { child ->
                 if (child.isFile && child.extension.lowercase() == "ply") {
-                    if (child.name.lowercase() !in seenNames) {
-                        addFile(child, child.name, "Live Mesh")
-                    }
+                    addFile(child, child.name, "Live Mesh")
                 } else if (child.isDirectory) {
                     val exportsDir = File(child, "exports")
                     val scanName = child.name
                     val exportedSplat = File(exportsDir, "splat.ply")
-                    if (exportedSplat.isFile && "${scanName}-splat.ply".lowercase() !in seenNames) {
+                    if (exportedSplat.isFile) {
                         addFile(exportedSplat, "$scanName-splat.ply", "Splat")
                     }
                     val laserRefined = File(exportsDir, "laser-ba-refined.ply")
@@ -129,20 +125,55 @@ object SplatLibrary {
         name.substringAfterLast('.', "").lowercase() in EXTENSIONS
 
     /**
-     * Distinguishes 3D Gaussian Splat scenes (`.sog`/`.spz`/`.ksplat`, or `.ply` with Gaussian
+     * Distinguishes 3D Gaussian Splat scenes (`.sog`/`.spz`, or `.ply` with Gaussian
      * attributes like `f_dc_0` / `opacity` / `scale_0`) from plain XYZ/RGB laser point clouds.
+     * Probes up to 64 KB of the PLY header, stopping strictly at the `end_header` line.
      */
     fun isGaussianSplat(file: File): Boolean {
         val ext = file.extension.lowercase()
-        if (ext in setOf("sog", "spz", "ksplat")) return true
+        if (ext in setOf("sog", "spz")) return true
         if (ext != "ply") return false
         return runCatching {
-            val buf = ByteArray(2048)
-            val n = file.inputStream().use { it.read(buf) }
-            if (n <= 0) return@runCatching false
-            val header = String(buf, 0, n, Charsets.US_ASCII)
-            header.contains("f_dc_0") ||
-                (header.contains("opacity") && header.contains("scale_0"))
+            var hasFdc0 = false
+            var hasOpacity = false
+            var hasScale0 = false
+            val maxHeaderBytes = 64 * 1024
+            java.io.BufferedInputStream(file.inputStream(), 8 * 1024).use { bis ->
+                val lineBuf = StringBuilder(128)
+                var bytesRead = 0
+                fun inspectLine(raw: String): Boolean {
+                    val line = raw.trim()
+                    if (line == "end_header") return true
+                    if (line.startsWith("property ")) {
+                        var k = line.length - 1
+                        while (k >= 0 && !line[k].isWhitespace()) k--
+                        val propName = line.substring(k + 1)
+                        when (propName) {
+                            "f_dc_0" -> hasFdc0 = true
+                            "opacity" -> hasOpacity = true
+                            "scale_0" -> hasScale0 = true
+                        }
+                    }
+                    return false
+                }
+                while (bytesRead < maxHeaderBytes) {
+                    val b = bis.read()
+                    if (b < 0) break
+                    bytesRead++
+                    if (b == '\n'.code) {
+                        val reachedEnd = inspectLine(lineBuf.toString())
+                        lineBuf.setLength(0)
+                        if (hasFdc0 || (hasOpacity && hasScale0)) return@runCatching true
+                        if (reachedEnd) break
+                    } else if (b != '\r'.code && lineBuf.length < 512) {
+                        lineBuf.append(b.toChar())
+                    }
+                }
+                if (lineBuf.isNotEmpty()) {
+                    inspectLine(lineBuf.toString())
+                }
+                hasFdc0 || (hasOpacity && hasScale0)
+            }
         }.getOrDefault(false)
     }
 

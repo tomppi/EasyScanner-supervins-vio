@@ -11,6 +11,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
@@ -90,33 +91,34 @@ class LiveMeshView @JvmOverloads constructor(
         onUploaded: (triangles: Int, activeBlocks: Int, laserBlocks: Int) -> Unit = { _, _, _ -> },
     ) {
         queueEvent {
-            val stats = IntArray(6)
-            val ok = if (nativeLock != null) {
-                val rl = nativeLock.readLock()
-                rl.lock()
-                try {
-                    if (!isValid()) false
-                    else renderer.uploadNativeTsdf(handle, refPose, reframe, stats)
-                } finally {
-                    rl.unlock()
-                }
-            } else {
-                if (!isValid()) false
-                else renderer.uploadNativeTsdf(handle, refPose, reframe, stats)
-            }
+            renderer.requestNativeTsdfUpload(handle, refPose, reframe, nativeLock, isValid, onUploaded)
             requestRender()
-            if (ok) onUploaded(stats[0] / 3, stats[2], stats[3])
         }
     }
 
+    private class LiveFrameSlot(
+        val livePose: RigidPose?,
+        val camera: DepthCamera?,
+        val sensorOrientation: Int,
+        val laserWorld: FloatArray,
+    )
+    @Volatile private var pendingLiveFrame: LiveFrameSlot? = null
+    private val liveFrameQueued = AtomicBoolean(false)
+
     fun updateLiveFrame(livePose: RigidPose?, camera: DepthCamera?, sensorOrientation: Int, laserWorld: FloatArray) {
+        if (visibility != VISIBLE) return
+        pendingLiveFrame = LiveFrameSlot(livePose, camera, sensorOrientation, laserWorld)
+        if (!liveFrameQueued.compareAndSet(false, true)) return
         queueEvent {
-            renderer.updateLive(livePose, camera, sensorOrientation, laserWorld)
+            liveFrameQueued.set(false)
+            val slot = pendingLiveFrame ?: return@queueEvent
+            renderer.updateLive(slot.livePose, slot.camera, slot.sensorOrientation, slot.laserWorld)
             requestRender()
         }
     }
 
     fun clearMesh() {
+        pendingLiveFrame = null
         queueEvent {
             renderer.clear()
             requestRender()
@@ -183,6 +185,18 @@ class LiveMeshView @JvmOverloads constructor(
                     requestRender()
                 }
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (e.pointerCount == 2) {
+                    val rem = if (e.actionIndex == 0) 1 else 0
+                    lastX = e.getX(rem)
+                    lastY = e.getY(rem)
+                    orbiting = true
+                    lastSpan = 0f
+                } else {
+                    orbiting = false
+                    lastSpan = 0f
+                }
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 orbiting = false; lastSpan = 0f
             }
@@ -191,6 +205,25 @@ class LiveMeshView @JvmOverloads constructor(
     }
 
     private class MeshRenderer : Renderer {
+        private class PendingNativeUpload(
+            val handle: Long,
+            val refPose: RigidPose,
+            val reframe: Boolean,
+            val nativeLock: java.util.concurrent.locks.ReentrantReadWriteLock?,
+            val isValid: () -> Boolean,
+            val onUploaded: (triangles: Int, activeBlocks: Int, laserBlocks: Int) -> Unit,
+        )
+
+        private class PendingMeshUpload(
+            val mesh: AdaptiveDepthMesh.MeshData,
+            val refPose: RigidPose,
+            val reframe: Boolean,
+        )
+
+        private var surfaceReady = false
+        private var pendingNativeUpload: PendingNativeUpload? = null
+        private var pendingMeshUpload: PendingMeshUpload? = null
+
         private var meshProgram = 0
         private var laserProgram = 0
         private var meshVbo = 0
@@ -214,8 +247,9 @@ class LiveMeshView @JvmOverloads constructor(
         private var yaw = 0f
         private var pitch = 0.15f
         private var dist = 0.6f
-        private var panX = 0f
-        private var panY = 0f
+        private var panWorldX = 0f
+        private var panWorldY = 0f
+        private var panWorldZ = 0f
 
         private var livePose: RigidPose? = null
         private var liveCamera: DepthCamera? = null
@@ -227,6 +261,10 @@ class LiveMeshView @JvmOverloads constructor(
         private val rotMat = FloatArray(16)
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            // Fresh EGL context creates empty 0-byte VBO/IBO objects; never draw stale counts.
+            indexCount = 0
+            laserCount = 0
+            surfaceReady = false
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
@@ -235,6 +273,18 @@ class LiveMeshView @JvmOverloads constructor(
             val ids = IntArray(3)
             GLES30.glGenBuffers(3, ids, 0)
             meshVbo = ids[0]; meshIbo = ids[1]; laserVbo = ids[2]
+            surfaceReady = (meshVbo != 0 && meshIbo != 0 && laserVbo != 0)
+            if (surfaceReady) {
+                val pn = pendingNativeUpload
+                val pm = pendingMeshUpload
+                pendingNativeUpload = null
+                pendingMeshUpload = null
+                if (pn != null) {
+                    executeNativeTsdfUpload(pn.handle, pn.refPose, pn.reframe, pn.nativeLock, pn.isValid, pn.onUploaded)
+                } else if (pm != null) {
+                    uploadMesh(pm.mesh, pm.refPose, pm.reframe)
+                }
+            }
         }
 
         override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -248,11 +298,58 @@ class LiveMeshView @JvmOverloads constructor(
         private val chunkIndices = 16384
         private val stageIb = ByteBuffer.allocateDirect(chunkIndices * 4).order(ByteOrder.nativeOrder()).asIntBuffer()
 
+        fun requestNativeTsdfUpload(
+            handle: Long,
+            refPose: RigidPose,
+            reframe: Boolean,
+            nativeLock: java.util.concurrent.locks.ReentrantReadWriteLock?,
+            isValid: () -> Boolean,
+            onUploaded: (triangles: Int, activeBlocks: Int, laserBlocks: Int) -> Unit,
+        ) {
+            if (!surfaceReady || meshVbo == 0 || meshIbo == 0) {
+                val keepReframe = reframe || (pendingNativeUpload?.reframe == true) || !hasMesh
+                pendingNativeUpload = PendingNativeUpload(handle, refPose, keepReframe, nativeLock, isValid, onUploaded)
+                pendingMeshUpload = null
+                return
+            }
+            pendingNativeUpload = null
+            pendingMeshUpload = null
+            executeNativeTsdfUpload(handle, refPose, reframe, nativeLock, isValid, onUploaded)
+        }
+
+        private fun executeNativeTsdfUpload(
+            handle: Long,
+            refPose: RigidPose,
+            reframe: Boolean,
+            nativeLock: java.util.concurrent.locks.ReentrantReadWriteLock?,
+            isValid: () -> Boolean,
+            onUploaded: (triangles: Int, activeBlocks: Int, laserBlocks: Int) -> Unit,
+        ) {
+            val stats = IntArray(6)
+            val ok = if (nativeLock != null) {
+                val rl = nativeLock.readLock()
+                rl.lock()
+                try {
+                    if (!isValid()) false
+                    else uploadNativeTsdf(handle, refPose, reframe, stats)
+                } finally {
+                    rl.unlock()
+                }
+            } else {
+                if (!isValid()) false
+                else uploadNativeTsdf(handle, refPose, reframe, stats)
+            }
+            if (ok) onUploaded(stats[0] / 3, stats[2], stats[3])
+        }
+
         fun uploadNativeTsdf(handle: Long, refPose: RigidPose, reframe: Boolean, outStats6: IntArray): Boolean {
-            if (handle == 0L || meshVbo == 0 || meshIbo == 0) return false
+            if (!surfaceReady || handle == 0L || meshVbo == 0 || meshIbo == 0) return false
             val bounds = FloatArray(6)
             val ok = NativeLiveTsdf.nativeUploadToGpu(handle, meshVbo, meshIbo, outStats6, bounds)
-            if (!ok) return false
+            if (!ok) {
+                indexCount = 0
+                return false
+            }
             indexCount = outStats6[0]
             if (indexCount > 0 && (!hasMesh || reframe)) {
                 frameFromBounds(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5], refPose)
@@ -261,12 +358,31 @@ class LiveMeshView @JvmOverloads constructor(
         }
 
         fun uploadMesh(mesh: AdaptiveDepthMesh.MeshData, refPose: RigidPose, reframe: Boolean) {
+            if (!surfaceReady || meshVbo == 0 || meshIbo == 0) {
+                val keepReframe = reframe || (pendingMeshUpload?.reframe == true) || !hasMesh
+                pendingMeshUpload = PendingMeshUpload(mesh, refPose, keepReframe)
+                pendingNativeUpload = null
+                return
+            }
+            pendingMeshUpload = null
+            pendingNativeUpload = null
             val vCount = mesh.vertexCount
             val iCount = mesh.indices.size
             if (vCount == 0 || iCount == 0) { indexCount = 0; return }
             // Stream into GPU VBO in 64 KB chunks so Java heap never holds a whole-mesh direct ByteBuffer.
+            while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, meshVbo)
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vCount * 40, null, GLES30.GL_DYNAMIC_DRAW)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
+                GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+                while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+                indexCount = 0
+                return
+            }
             var vStart = 0
             while (vStart < vCount) {
                 val batch = min(chunkVerts, vCount - vStart)
@@ -287,6 +403,16 @@ class LiveMeshView @JvmOverloads constructor(
 
             GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
             GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, iCount * 4, null, GLES30.GL_DYNAMIC_DRAW)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, meshVbo)
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 0, null, GLES30.GL_DYNAMIC_DRAW)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+                indexCount = 0
+                return
+            }
             var iStart = 0
             while (iStart < iCount) {
                 val batch = min(chunkIndices, iCount - iStart)
@@ -334,6 +460,10 @@ class LiveMeshView @JvmOverloads constructor(
             livePose = pose
             liveCamera = cam
             liveSensorRot = sensorRot
+            if (!surfaceReady || laserVbo == 0) {
+                laserCount = 0
+                return
+            }
             val n = laserWorld.size / 3
             laserCount = n
             if (n > 0) {
@@ -355,11 +485,14 @@ class LiveMeshView @JvmOverloads constructor(
         }
 
         fun clear() {
+            pendingNativeUpload = null
+            pendingMeshUpload = null
             indexCount = 0; laserCount = 0; hasMesh = false
         }
 
         fun resetOrbit() {
-            yaw = 0f; pitch = 0.15f; dist = radius * 2.4f; panX = 0f; panY = 0f
+            yaw = 0f; pitch = 0.15f; dist = radius * 2.4f
+            panWorldX = 0f; panWorldY = 0f; panWorldZ = 0f
         }
 
         fun orbit(dx: Float, dy: Float) {
@@ -371,9 +504,51 @@ class LiveMeshView @JvmOverloads constructor(
             dist = (dist / factor).coerceIn(radius * 0.4f, radius * 10f)
         }
 
+        /** Computes current orbit camera unit vectors (target->eye dir, screen right, screen up). */
+        private fun computeOrbitBasis(orbitDirOut: FloatArray, camRightOut: FloatArray, camUpOut: FloatArray) {
+            val cp = cos(pitch); val sp = sin(pitch)
+            val cy = cos(yaw); val sy = sin(yaw)
+            val ox = cp * sy
+            val oy = sp
+            val oz = cp * cy
+            val dx = refCamRight[0] * ox + refCamUp[0] * oy + refCamBack[0] * oz
+            val dy = refCamRight[1] * ox + refCamUp[1] * oy + refCamBack[1] * oz
+            val dz = refCamRight[2] * ox + refCamUp[2] * oy + refCamBack[2] * oz
+            val dLen = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-6f)
+            val ndx = dx / dLen; val ndy = dy / dLen; val ndz = dz / dLen
+            orbitDirOut[0] = ndx; orbitDirOut[1] = ndy; orbitDirOut[2] = ndz
+
+            // OpenGL lookAt screen right = normalize(forward x up) = normalize(refCamUp x orbitDir).
+            var rx = refCamUp[1] * ndz - refCamUp[2] * ndy
+            var ry = refCamUp[2] * ndx - refCamUp[0] * ndz
+            var rz = refCamUp[0] * ndy - refCamUp[1] * ndx
+            val rLen = sqrt(rx * rx + ry * ry + rz * rz)
+            if (rLen > 1e-5f) {
+                rx /= rLen; ry /= rLen; rz /= rLen
+            } else {
+                rx = refCamRight[0]; ry = refCamRight[1]; rz = refCamRight[2]
+            }
+            camRightOut[0] = rx; camRightOut[1] = ry; camRightOut[2] = rz
+
+            // Screen up = normalize(right x forward) = normalize(orbitDir x right).
+            val ux = ndy * rz - ndz * ry
+            val uy = ndz * rx - ndx * rz
+            val uz = ndx * ry - ndy * rx
+            val uLen = sqrt(ux * ux + uy * uy + uz * uz).coerceAtLeast(1e-6f)
+            camUpOut[0] = ux / uLen; camUpOut[1] = uy / uLen; camUpOut[2] = uz / uLen
+        }
+
+        private val tmpOrbitDir = FloatArray(3)
+        private val tmpCamRight = FloatArray(3)
+        private val tmpCamUp = FloatArray(3)
+
         fun pan(dx: Float, dy: Float) {
-            panX -= dx * dist * 0.9f
-            panY += dy * dist * 0.9f
+            // Pan in world space along current screen right/up axes derived from orbitDir (P2-52).
+            computeOrbitBasis(tmpOrbitDir, tmpCamRight, tmpCamUp)
+            val scale = dist * 0.9f
+            panWorldX += (-tmpCamRight[0] * dx + tmpCamUp[0] * dy) * scale
+            panWorldY += (-tmpCamRight[1] * dx + tmpCamUp[1] * dy) * scale
+            panWorldZ += (-tmpCamRight[2] * dx + tmpCamUp[2] * dy) * scale
         }
 
         override fun onDrawFrame(gl: GL10?) {
@@ -394,7 +569,7 @@ class LiveMeshView @JvmOverloads constructor(
             }
             if (!builtCamera) return
 
-            if (indexCount > 0) {
+            if (surfaceReady && indexCount > 0 && meshVbo != 0 && meshIbo != 0) {
                 GLES30.glUseProgram(meshProgram)
                 GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(meshProgram, "uMvp"), 1, false, mvp, 0)
                 GLES30.glUniform3fv(GLES30.glGetUniformLocation(meshProgram, "uLightDir"), 1, lightDir, 0)
@@ -424,7 +599,7 @@ class LiveMeshView @JvmOverloads constructor(
                 GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, 0)
             }
 
-            if (laserCount > 0) {
+            if (surfaceReady && laserCount > 0 && laserVbo != 0) {
                 GLES30.glUseProgram(laserProgram)
                 GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(laserProgram, "uMvp"), 1, false, mvp, 0)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, laserVbo)
@@ -441,35 +616,28 @@ class LiveMeshView @JvmOverloads constructor(
 
         private fun buildOrbitMatrices(lightOut: FloatArray) {
             val aspect = viewW.toFloat() / viewH.toFloat()
-            Matrix.perspectiveM(proj, 0, 48f, aspect, 0.01f, 30f)
-            val cp = cos(pitch); val sp = sin(pitch)
-            val cy = cos(yaw); val sy = sin(yaw)
-            // Orbit direction in reference-camera basis (right, up, back).
-            val ox = cp * sy
-            val oy = sp
-            val oz = cp * cy
-            val dx = refCamRight[0] * ox + refCamUp[0] * oy + refCamBack[0] * oz
-            val dy = refCamRight[1] * ox + refCamUp[1] * oy + refCamBack[1] * oz
-            val dz = refCamRight[2] * ox + refCamUp[2] * oy + refCamBack[2] * oz
-            val tx = centreX + refCamRight[0] * panX + refCamUp[0] * panY
-            val ty = centreY + refCamRight[1] * panX + refCamUp[1] * panY
-            val tz = centreZ + refCamRight[2] * panX + refCamUp[2] * panY
+            Matrix.perspectiveM(proj, 0, 48f, aspect, 0.01f, max(30f, dist + radius * 10f))
+            computeOrbitBasis(tmpOrbitDir, tmpCamRight, tmpCamUp)
+            val dx = tmpOrbitDir[0]; val dy = tmpOrbitDir[1]; val dz = tmpOrbitDir[2]
+            val tx = centreX + panWorldX
+            val ty = centreY + panWorldY
+            val tz = centreZ + panWorldZ
             val ex = tx + dx * dist
             val ey = ty + dy * dist
             val ez = tz + dz * dist
             Matrix.setLookAtM(view, 0, ex, ey, ez, tx, ty, tz, refCamUp[0], refCamUp[1], refCamUp[2])
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
-            // Headlamp slightly offset from eye for crisp relief shading.
-            val lx = dx + refCamUp[0] * 0.25f + refCamRight[0] * 0.2f
-            val ly = dy + refCamUp[1] * 0.25f + refCamRight[1] * 0.2f
-            val lz = dz + refCamUp[2] * 0.25f + refCamRight[2] * 0.2f
+            // Headlamp slightly offset from current screen up/right for crisp relief shading.
+            val lx = dx + tmpCamUp[0] * 0.25f + tmpCamRight[0] * 0.2f
+            val ly = dy + tmpCamUp[1] * 0.25f + tmpCamRight[1] * 0.2f
+            val lz = dz + tmpCamUp[2] * 0.25f + tmpCamRight[2] * 0.2f
             val len = sqrt(lx * lx + ly * ly + lz * lz).coerceAtLeast(1e-6f)
             lightOut[0] = lx / len; lightOut[1] = ly / len; lightOut[2] = lz / len
         }
 
         private fun buildArMatrices(pose: RigidPose, cam: DepthCamera, sensorRot: Int, lightOut: FloatArray): Boolean {
             val w = cam.width.toFloat(); val h = cam.height.toFloat()
-            if (w <= 1f || h <= 1f) return false
+            if (w <= 1f || h <= 1f || viewW <= 0 || viewH <= 0) return false
             val near = 0.03f; val far = 15f
             // OpenGL column-major projection from camera intrinsics (sensor coordinates, Y down -> NDC Y up).
             val fx = cam.fx.toFloat(); val fy = cam.fy.toFloat()
@@ -482,9 +650,15 @@ class LiveMeshView @JvmOverloads constructor(
             pMat[10] = -(far + near) / (far - near)
             pMat[11] = -1f
             pMat[14] = -2f * far * near / (far - near)
-            // Match TextureView sensor rotation in NDC.
-            Matrix.setIdentityM(rotMat, 0)
+            // Match OverlayView's exact aspect-preserving centered fit after sensor rotation (P2-52).
             val rot = ((sensorRot % 360) + 360) % 360
+            val rw = if (rot % 180 == 0) w else h
+            val rh = if (rot % 180 == 0) h else w
+            val fitScale = min(viewW.toFloat() / rw, viewH.toFloat() / rh)
+            val ndcScaleX = (rw * fitScale) / viewW.toFloat()
+            val ndcScaleY = (rh * fitScale) / viewH.toFloat()
+            Matrix.setIdentityM(rotMat, 0)
+            Matrix.scaleM(rotMat, 0, ndcScaleX, ndcScaleY, 1f)
             if (rot != 0) Matrix.rotateM(rotMat, 0, -rot.toFloat(), 0f, 0f, 1f)
             Matrix.multiplyMM(proj, 0, rotMat, 0, pMat, 0)
 
@@ -513,15 +687,21 @@ class LiveMeshView @JvmOverloads constructor(
         }
 
         private fun link(vs: String, fs: String): Int {
+            val vShader = compile(GLES30.GL_VERTEX_SHADER, vs)
+            val fShader = compile(GLES30.GL_FRAGMENT_SHADER, fs)
             val p = GLES30.glCreateProgram()
-            GLES30.glAttachShader(p, compile(GLES30.GL_VERTEX_SHADER, vs))
-            GLES30.glAttachShader(p, compile(GLES30.GL_FRAGMENT_SHADER, fs))
+            GLES30.glAttachShader(p, vShader)
+            GLES30.glAttachShader(p, fShader)
             GLES30.glLinkProgram(p)
             val status = IntArray(1)
             GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, status, 0)
             if (status[0] == 0) {
                 android.util.Log.e("LiveMeshView", "program link failed: " + GLES30.glGetProgramInfoLog(p))
             }
+            GLES30.glDetachShader(p, vShader)
+            GLES30.glDetachShader(p, fShader)
+            GLES30.glDeleteShader(vShader)
+            GLES30.glDeleteShader(fShader)
             return p
         }
     }

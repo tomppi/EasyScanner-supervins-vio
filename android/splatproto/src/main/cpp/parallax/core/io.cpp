@@ -70,8 +70,15 @@ bool writeColmap(const State& s, const std::string& dir, const std::string& imag
             "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n";
     for (size_t c = 0; c < s.cameras.size(); ++c) {
         const CameraModel& m = s.cameras[c];
-        std::snprintf(line, sizeof line, "%zu OPENCV %d %d %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n", c + 1,
-                      m.width, m.height, m.fx, m.fy, m.cx + 0.5, m.cy + 0.5, m.k1, m.k2, m.p1, m.p2);
+        if (std::abs(m.k3) > 1e-12) {
+            std::snprintf(line, sizeof line,
+                          "%zu FULL_OPENCV %d %d %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g 0 0 0\n",
+                          c + 1, m.width, m.height, m.fx, m.fy, m.cx + 0.5, m.cy + 0.5,
+                          m.k1, m.k2, m.p1, m.p2, m.k3);
+        } else {
+            std::snprintf(line, sizeof line, "%zu OPENCV %d %d %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",
+                          c + 1, m.width, m.height, m.fx, m.fy, m.cx + 0.5, m.cy + 0.5, m.k1, m.k2, m.p1, m.p2);
+        }
         cams << line;
     }
 

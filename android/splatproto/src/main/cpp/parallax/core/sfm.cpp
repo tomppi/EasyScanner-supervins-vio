@@ -224,10 +224,41 @@ public:
             return true;
         }
         if (vioReady()) {
+            // Snapshot partial visual SfM state before resetting for VIO-seeded BA, so a failed
+            // VIO fallback never destroys a valid partial visual reconstruction (P1-11).
+            struct ImageSnap {
+                bool registered;
+                cv::Matx33d R;
+                cv::Vec3d t;
+                bool rs;
+                cv::Vec3d omega;
+                cv::Vec3d velocity;
+                std::vector<cv::Point2d> normalized;
+            };
+            std::vector<ImageSnap> savedImages;
+            std::vector<CameraModel> savedCameras;
+            std::vector<Point3D> savedPoints;
+            std::vector<int> savedTrackPoints;
+            std::vector<int> savedOrder;
+            const double savedRms = rms_;
+            if (imageOk) {
+                savedImages.reserve(s_.images.size());
+                for (const auto& im : s_.images) {
+                    savedImages.push_back({im.registered, im.R, im.t, im.rs, im.omega, im.velocity, im.normalized});
+                }
+                savedCameras = s_.cameras;
+                savedPoints = s_.points;
+                savedTrackPoints.resize(s_.tracks.size());
+                for (size_t k = 0; k < s_.tracks.size(); ++k) savedTrackPoints[k] = s_.tracks[k].point;
+                savedOrder = order_;
+            }
+
             // Reset partial visual SfM state before falling back to VIO-seeded BA.
             for (auto& im : s_.images) {
                 im.registered = false;
                 im.rs = false;
+                im.omega = {0, 0, 0};
+                im.velocity = {0, 0, 0};
             }
             s_.points.clear();
             for (auto& tr : s_.tracks) tr.point = -1;
@@ -239,6 +270,27 @@ public:
                 usedVio_ = true;
                 return true;
             }
+            // VIO fallback failed — restore partial visual SfM reconstruction if one succeeded.
+            if (imageOk) {
+                for (size_t i = 0; i < s_.images.size(); ++i) {
+                    Image& im = s_.images[i];
+                    im.registered = savedImages[i].registered;
+                    im.R = savedImages[i].R;
+                    im.t = savedImages[i].t;
+                    im.rs = savedImages[i].rs;
+                    im.omega = savedImages[i].omega;
+                    im.velocity = savedImages[i].velocity;
+                    im.normalized = std::move(savedImages[i].normalized);
+                }
+                s_.cameras = std::move(savedCameras);
+                s_.points = std::move(savedPoints);
+                for (size_t k = 0; k < s_.tracks.size(); ++k) s_.tracks[k].point = savedTrackPoints[k];
+                order_ = std::move(savedOrder);
+                rms_ = savedRms;
+                usedVio_ = false;
+                return registered() >= 2;
+            }
+            return false;
         }
         return imageOk;
     }

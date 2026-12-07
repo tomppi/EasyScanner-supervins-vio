@@ -113,6 +113,7 @@ void setReacqEnabled(int enabled) {
 void SuperVinsFrontend::reset(const CameraModel &cam) {
   cam_ = cam;
   prev_gray_.release();
+  prev_pyr_.clear();
   prev_ts_ = -1.0;
   next_id_ = 1;
   inlier_hist_ = 1.0f;
@@ -177,8 +178,15 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   int lg_refined = 0;
   int klt_carried = 0;
 
+  // Build the optical-flow pyramid ONCE per frame and reuse it across LightGlue sub-pixel
+  // refinement, KLT track-continuity bridge, and next frame's prev_pyr_ (8x fewer pyramid builds).
+  constexpr int kLkWin = 15;
+  constexpr int kLkMaxLevel = 3;
+  std::vector<cv::Mat> cur_pyr;
+  cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(kLkWin, kLkWin), kLkMaxLevel, true);
+
   // Step 2: Frame-to-frame matching against previous frame.
-  if (!prev_gray_.empty() && prev_gray_.size() == gray.size() && !prev_kp_.empty()) {
+  if (!prev_gray_.empty() && prev_gray_.size() == gray.size() && !prev_pyr_.empty() && !prev_kp_.empty()) {
     std::vector<char> prev_matched(prev_kp_.size(), 0);
     std::vector<char> prev_gated(prev_kp_.size(), 0);
 
@@ -241,15 +249,15 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         lk_fwd.push_back(det_kp[b]);
       }
 
-      // Refine LightGlue integer keypoints to sub-pixel accuracy with seeded PyrLK.
-      // If PyrLK cannot refine a point cleanly, keep the LightGlue match itself.
+      // Refine LightGlue integer keypoints to sub-pixel accuracy with seeded PyrLK (levels 0..1
+      // suffice since shifts > 2 px are rejected) reusing prebuilt prev_pyr_/cur_pyr.
       if (!cand_a.empty()) {
-        auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 25, 0.01);
+        auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
         std::vector<uchar> st1, st2;
         std::vector<float> err;
-        cv::calcOpticalFlowPyrLK(prev_gray_, gray, lk_prev, lk_fwd, st1, err, cv::Size(21, 21), 3, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(kLkWin, kLkWin), 1, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
         std::vector<cv::Point2f> lk_bwd = lk_prev;
-        cv::calcOpticalFlowPyrLK(gray, prev_gray_, lk_fwd, lk_bwd, st2, err, cv::Size(21, 21), 3, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(kLkWin, kLkWin), 1, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
         // Sub-pixel refine LightGlue fallback seeds (where PyrLK could not lock) so no raw integer
         // SuperPoint grid coordinates enter Ceres.
@@ -309,12 +317,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           std::vector<cv::Point2f> um_prev;
           um_prev.reserve(um_idx.size());
           for (int idx : um_idx) um_prev.push_back(prev_kp_[idx]);
-          auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 25, 0.01);
+          auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
           std::vector<float> err;
-          cv::calcOpticalFlowPyrLK(prev_gray_, gray, um_prev, um_fwd, st1, err, cv::Size(21, 21), 3, crit);
-          cv::calcOpticalFlowPyrLK(gray, prev_gray_, um_fwd, um_bwd, st2, err, cv::Size(21, 21), 3, crit);
+          cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(kLkWin, kLkWin), kLkMaxLevel, crit);
+          cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(kLkWin, kLkWin), kLkMaxLevel, crit);
           for (size_t k = 0; k < um_idx.size() && klt_carried < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
             if (!inBounds(um_fwd[k], W, H) || laserBandHit(um_fwd[k].x, um_fwd[k].y)) continue;
@@ -347,12 +355,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
     } else if (!use_lg) {
       // KLT fallback when LightGlue NPU is unavailable or explicitly disabled in settings.
-      auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 25, 0.01);
+      auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
       std::vector<cv::Point2f> fwd, bwd;
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      cv::calcOpticalFlowPyrLK(prev_gray_, gray, prev_kp_, fwd, st1, err, cv::Size(15, 15), 2, crit);
-      cv::calcOpticalFlowPyrLK(gray, prev_gray_, fwd, bwd, st2, err, cv::Size(15, 15), 2, crit);
+      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_kp_, fwd, st1, err, cv::Size(kLkWin, kLkWin), 2, crit);
+      cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(kLkWin, kLkWin), 2, crit);
       for (size_t i = 0; i < prev_kp_.size(); ++i) {
         if (!st1[i] || !st2[i]) continue;
         if (!inBounds(fwd[i], W, H) || laserBandHit(fwd[i].x, fwd[i].y)) continue;
@@ -540,6 +548,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   }
 
   prev_gray_ = gray.clone();
+  prev_pyr_ = std::move(cur_pyr);
   prev_ts_ = timestamp;
   prev_kp_ = std::move(all_kp);
   prev_un_ = std::move(all_un);

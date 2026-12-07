@@ -83,14 +83,14 @@ void RefineGravity(map<double, ImageFrame> &all_image_frame, Vector3d &g, Vector
     int n_state = all_frame_count * 3 + 2 + 1;
 
     MatrixXd A{n_state, n_state};
-    A.setZero();
     VectorXd b{n_state};
-    b.setZero();
 
     map<double, ImageFrame>::iterator frame_i;
     map<double, ImageFrame>::iterator frame_j;
     for(int k = 0; k < 4; k++)
     {
+        A.setZero();
+        b.setZero();
         MatrixXd lxly(3, 2);
         lxly = TangentBasis(g0);
         int i = 0;

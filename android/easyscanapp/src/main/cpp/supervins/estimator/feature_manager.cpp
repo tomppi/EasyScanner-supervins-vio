@@ -40,7 +40,7 @@ int FeatureManager::getFeatureCount()
     for (auto &it : feature)
     {
         it.used_num = it.feature_per_frame.size();
-        if (it.used_num >= 4)
+        if (it.isUsableForOpt())
         {
             cnt++;
         }
@@ -152,7 +152,7 @@ void FeatureManager::setDepth(const VectorXd &x)
     for (auto &it_per_id : feature)
     {
         it_per_id.used_num = it_per_id.feature_per_frame.size();
-        if (it_per_id.used_num < 4)
+        if (!it_per_id.isUsableForOpt())
             continue;
 
         it_per_id.estimated_depth = 1.0 / x(++feature_index);
@@ -190,7 +190,7 @@ VectorXd FeatureManager::getDepthVector()
     for (auto &it_per_id : feature)
     {
         it_per_id.used_num = it_per_id.feature_per_frame.size();
-        if (it_per_id.used_num < 4)
+        if (!it_per_id.isUsableForOpt())
             continue;
 #if 1
         dep_vec(++feature_index) = 1. / it_per_id.estimated_depth;
@@ -334,76 +334,50 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         if (it_per_id.estimated_depth > 0)
             continue;
 
-        if(STEREO && it_per_id.feature_per_frame[0].is_stereo)
+        if(STEREO && it_per_id.hasStereoObservation())
         {
-            int imu_i = it_per_id.start_frame;
+            int stereo_obs_idx = -1;
+            for (int k = 0; k < (int)it_per_id.feature_per_frame.size(); ++k)
+            {
+                if (it_per_id.feature_per_frame[k].is_stereo)
+                {
+                    stereo_obs_idx = k;
+                    break;
+                }
+            }
+            int imu_s = it_per_id.start_frame + stereo_obs_idx;
             Eigen::Matrix<double, 3, 4> leftPose;
-            Eigen::Vector3d t0 = Ps[imu_i] + Rs[imu_i] * tic[0];
-            Eigen::Matrix3d R0 = Rs[imu_i] * ric[0];
-            leftPose.leftCols<3>() = R0.transpose();
-            leftPose.rightCols<1>() = -R0.transpose() * t0;
-            //cout << "left pose " << leftPose << endl;
-
-            Eigen::Matrix<double, 3, 4> rightPose;
-            Eigen::Vector3d t1 = Ps[imu_i] + Rs[imu_i] * tic[1];
-            Eigen::Matrix3d R1 = Rs[imu_i] * ric[1];
-            rightPose.leftCols<3>() = R1.transpose();
-            rightPose.rightCols<1>() = -R1.transpose() * t1;
-            //cout << "right pose " << rightPose << endl;
-
-            Eigen::Vector2d point0, point1;
-            Eigen::Vector3d point3d;
-            point0 = it_per_id.feature_per_frame[0].point.head(2);
-            point1 = it_per_id.feature_per_frame[0].pointRight.head(2);
-            //cout << "point0 " << point0.transpose() << endl;
-            //cout << "point1 " << point1.transpose() << endl;
-
-            triangulatePoint(leftPose, rightPose, point0, point1, point3d);
-            Eigen::Vector3d localPoint;
-            localPoint = leftPose.leftCols<3>() * point3d + leftPose.rightCols<1>();
-            double depth = localPoint.z();
-            if (depth > 0)
-                it_per_id.estimated_depth = depth;
-            else
-                it_per_id.estimated_depth = INIT_DEPTH;
-            /*
-            Vector3d ptsGt = pts_gt[it_per_id.feature_id];
-            printf("stereo %d pts: %f %f %f gt: %f %f %f \n",it_per_id.feature_id, point3d.x(), point3d.y(), point3d.z(),
-                                                            ptsGt.x(), ptsGt.y(), ptsGt.z());
-            */
-            continue;
-        }
-        else if (STEREO && it_per_id.feature_per_frame.size() > 1)
-        {
-            int imu_i = it_per_id.start_frame;
-            Eigen::Matrix<double, 3, 4> leftPose;
-            Eigen::Vector3d t0 = Ps[imu_i] + Rs[imu_i] * tic[0];
-            Eigen::Matrix3d R0 = Rs[imu_i] * ric[0];
+            Eigen::Vector3d t0 = Ps[imu_s] + Rs[imu_s] * tic[0];
+            Eigen::Matrix3d R0 = Rs[imu_s] * ric[0];
             leftPose.leftCols<3>() = R0.transpose();
             leftPose.rightCols<1>() = -R0.transpose() * t0;
 
-            imu_i++;
             Eigen::Matrix<double, 3, 4> rightPose;
-            Eigen::Vector3d t1 = Ps[imu_i] + Rs[imu_i] * tic[0];
-            Eigen::Matrix3d R1 = Rs[imu_i] * ric[0];
+            Eigen::Vector3d t1 = Ps[imu_s] + Rs[imu_s] * tic[1];
+            Eigen::Matrix3d R1 = Rs[imu_s] * ric[1];
             rightPose.leftCols<3>() = R1.transpose();
             rightPose.rightCols<1>() = -R1.transpose() * t1;
 
-            Eigen::Vector2d point0, point1;
+            Eigen::Vector2d point0 = it_per_id.feature_per_frame[stereo_obs_idx].point.head(2);
+            Eigen::Vector2d point1 = it_per_id.feature_per_frame[stereo_obs_idx].pointRight.head(2);
             Eigen::Vector3d point3d;
-            point0 = it_per_id.feature_per_frame[0].point.head(2);
-            point1 = it_per_id.feature_per_frame[1].point.head(2);
             triangulatePoint(leftPose, rightPose, point0, point1, point3d);
-            Eigen::Vector3d localPoint;
-            localPoint = leftPose.leftCols<3>() * point3d + leftPose.rightCols<1>();
-            double depth = localPoint.z();
-            if (depth > 0.1 && depth < 50.0)
+
+            // Transform triangulated 3D world point back into start_frame's cam0 so estimated_depth
+            // is always parameterized in the host frame (start_frame).
+            int imu_host = it_per_id.start_frame;
+            Eigen::Vector3d t_host = Ps[imu_host] + Rs[imu_host] * tic[0];
+            Eigen::Matrix3d R_host = Rs[imu_host] * ric[0];
+            Eigen::Vector3d hostPoint = R_host.transpose() * (point3d - t_host);
+            double depth = hostPoint.z();
+            if (std::isfinite(depth) && depth > 0.08 && depth < 20.0)
                 it_per_id.estimated_depth = depth;
             else
                 it_per_id.estimated_depth = INIT_DEPTH;
             continue;
         }
-        // Monocular multi-view SVD triangulation over all frames observing this feature.
+        // Monocular multi-view SVD triangulation over all frames observing this feature
+        // (including non-stereo peripheral UW features in STEREO mode once used_num >= 4).
         it_per_id.used_num = it_per_id.feature_per_frame.size();
         if (it_per_id.used_num < 4)
             continue;
@@ -418,6 +392,7 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         Eigen::Matrix3d R0 = Rs[imu_i] * ric[0];
         P0.leftCols<3>() = Eigen::Matrix3d::Identity();
         P0.rightCols<1>() = Eigen::Vector3d::Zero();
+        double max_baseline_sq = 0.0;
 
         for (auto &it_per_frame : it_per_id.feature_per_frame)
         {
@@ -426,6 +401,7 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
             Eigen::Vector3d t1 = Ps[imu_j] + Rs[imu_j] * tic[0];
             Eigen::Matrix3d R1 = Rs[imu_j] * ric[0];
             Eigen::Vector3d t = R0.transpose() * (t1 - t0);
+            max_baseline_sq = std::max(max_baseline_sq, t.squaredNorm());
             Eigen::Matrix3d R = R0.transpose() * R1;
             Eigen::Matrix<double, 3, 4> P;
             P.leftCols<3>() = R.transpose();
@@ -441,7 +417,7 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         Eigen::Vector4d svd_V = Eigen::JacobiSVD<Eigen::MatrixXd>(svd_A, Eigen::ComputeThinV).matrixV().rightCols<1>();
         double svd_method = (std::fabs(svd_V[3]) > 1e-9) ? (svd_V[2] / svd_V[3]) : -1.0;
 
-        if (std::isfinite(svd_method) && svd_method > 0.1 && svd_method < 50.0)
+        if (max_baseline_sq >= (0.003 * 0.003) && std::isfinite(svd_method) && svd_method > 0.1 && svd_method < 50.0)
         {
             it_per_id.estimated_depth = svd_method;
         }
@@ -545,7 +521,16 @@ void FeatureManager::removeFront(int frame_count)
                 continue;
             it->feature_per_frame.erase(it->feature_per_frame.begin() + j);
             if (it->feature_per_frame.size() == 0)
+            {
                 feature.erase(it);
+            }
+            else if (j == 0)
+            {
+                // Host observation was erased (start_frame == WINDOW_SIZE - 1); reset depth so it
+                // is re-triangulated in its new host frame rather than keeping a stale frame's depth.
+                it->estimated_depth = -1.0;
+                it->solve_flag = 0;
+            }
         }
     }
 }
@@ -565,18 +550,26 @@ double FeatureManager::compensatedParallax2(const FeaturePerId &it_per_id, int f
     double ans = 0;
     Vector3d p_j = frame_j.point;
 
-    double u_j = p_j(0);
-    double v_j = p_j(1);
+    double dep_j = p_j(2);
+    double u_j = (std::fabs(dep_j) > 1e-6) ? (p_j(0) / dep_j) : p_j(0);
+    double v_j = (std::fabs(dep_j) > 1e-6) ? (p_j(1) / dep_j) : p_j(1);
 
     Vector3d p_i = frame_i.point;
-    Vector3d p_i_comp;
+    Vector3d p_i_comp = p_i;
 
-    //int r_i = frame_count - 2;
-    //int r_j = frame_count - 1;
-    //p_i_comp = ric[camera_id_j].transpose() * Rs[r_j].transpose() * Rs[r_i] * ric[camera_id_i] * p_i;
-    p_i_comp = p_i;
+    const int r_i = frame_count - 2;
+    const int r_j = frame_count - 1;
+    if (Rs != nullptr && r_i >= 0 && r_j <= WINDOW_SIZE &&
+        Rs[r_i].allFinite() && Rs[r_j].allFinite() && ric[0].allFinite())
+    {
+        const Vector3d rot_comp = ric[0].transpose() * Rs[r_j].transpose() * Rs[r_i] * ric[0] * p_i;
+        if (rot_comp.allFinite() && rot_comp.z() > 0.1)
+        {
+            p_i_comp = rot_comp;
+        }
+    }
     double dep_i = p_i(2);
-    
+
     double u_i = p_i(0) / dep_i;
     double v_i = p_i(1) / dep_i;
     double du = u_i - u_j, dv = v_i - v_j;

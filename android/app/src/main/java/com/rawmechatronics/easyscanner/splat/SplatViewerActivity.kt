@@ -3,6 +3,7 @@ package com.rawmechatronics.easyscanner.splat
 import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -16,13 +17,18 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,14 +40,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.doOnLayout
 import androidx.webkit.WebViewAssetLoader
-import androidx.compose.ui.unit.dp
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A trained Gaussian-splat or point-cloud scene, rendered by the vendored Aholo viewer,
@@ -60,12 +71,14 @@ class SplatViewerActivity : ComponentActivity() {
     @Volatile private var currentSourceFile: File? = null
     @Volatile private var currentViewFile: File? = null
     @Volatile private var currentTransform: SplatPlyCropper.PreviewTransform = SplatPlyCropper.PreviewTransform.IDENTITY
+    private val cropInFlight = AtomicBoolean(false)
     private var activeWebView: WebView? = null
     private var headerTitle by mutableStateOf("")
     private var pointSubtitle by mutableStateOf<String?>(null)
     private var showRawToggle by mutableStateOf(false)
     private var rawNoLimit by mutableStateOf(false)
     private var rebuildingRaw by mutableStateOf(false)
+    private var preparingInitial by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +92,7 @@ class SplatViewerActivity : ComponentActivity() {
         val file = when {
             !rawPath.isNullOrBlank() -> File(rawPath).takeIf { SplatLibrary.isInsideAppStorage(this, it) }
             !fileName.isNullOrBlank() -> File(SplatLibrary.directory(this), fileName)
+                .takeIf { SplatLibrary.isInsideAppStorage(this, it) }
             else -> null
         }
         if (file == null || !file.isFile || !SplatLibrary.isSupported(file.name)) {
@@ -90,8 +104,7 @@ class SplatViewerActivity : ComponentActivity() {
         val startCrop = intent.getBooleanExtra(EXTRA_START_CROP, false)
         headerTitle = initialTitle
         currentSourceFile = file
-        val prepared = prepareViewFile(file, noLimit = false)
-        applyPreparedMeta(prepared)
+        preparingInitial = true
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -101,12 +114,47 @@ class SplatViewerActivity : ComponentActivity() {
                     showRawToggle = showRawToggle,
                     rawNoLimit = rawNoLimit,
                     rebuildingRaw = rebuildingRaw,
+                    preparingInitial = preparingInitial,
                     startCrop = startCrop,
                     onToggleRaw = { toggleRawNoLimit() },
                     onClose = { finish() },
                 )
             }
         }
+
+        // Prepare large PLY -> cached .splat off the Main UI thread so opening never triggers ANR.
+        Thread({
+            val prepared = prepareViewFile(file, noLimit = false)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                applyPreparedMeta(prepared)
+                preparingInitial = false
+            }
+        }, "splat-prepare").start()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeWebView?.onResume()
+    }
+
+    override fun onPause() {
+        activeWebView?.onPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        val wv = activeWebView
+        activeWebView = null
+        if (wv != null) {
+            runCatching { wv.removeJavascriptInterface("SplatHost") }
+            runCatching { wv.stopLoading() }
+            runCatching { wv.loadUrl("about:blank") }
+            runCatching { wv.onPause() }
+            runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+            runCatching { wv.destroy() }
+        }
+        super.onDestroy()
     }
 
     private fun applyPreparedMeta(prepared: PreparedView) {
@@ -125,16 +173,26 @@ class SplatViewerActivity : ComponentActivity() {
     }
 
     private fun toggleRawNoLimit() {
-        if (rebuildingRaw) return
+        if (rebuildingRaw || preparingInitial) return
         val src = currentSourceFile ?: return
         val nextRaw = !rawNoLimit
-        rawNoLimit = nextRaw
         rebuildingRaw = true
-        Thread {
-            val prepared = prepareViewFile(src, noLimit = nextRaw)
+        Thread({
+            val outcome = runCatching { prepareViewFile(src, noLimit = nextRaw) }
             runOnUiThread {
                 rebuildingRaw = false
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                val prepared = outcome.getOrNull()
+                if (prepared == null || !prepared.isPointCloudPly) {
+                    val errMsg = if (nextRaw) {
+                        "Could not load full raw point cloud (keeping current view)"
+                    } else {
+                        "Could not rebuild point cloud view"
+                    }
+                    Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                rawNoLimit = nextRaw
                 applyPreparedMeta(prepared)
                 val msg = if (nextRaw) {
                     String.format(Locale.US, "Raw mode ON: loaded all %,d pts", prepared.displayedPoints)
@@ -144,7 +202,7 @@ class SplatViewerActivity : ComponentActivity() {
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 activeWebView?.loadUrl(viewerUrl(prepared.viewFile, headerTitle, startCrop = false))
             }
-        }.start()
+        }, "splat-raw-toggle").start()
     }
 
     private fun prepareViewFile(file: File, noLimit: Boolean = rawNoLimit): PreparedView {
@@ -162,6 +220,7 @@ class SplatViewerActivity : ComponentActivity() {
         showRawToggle: Boolean,
         rawNoLimit: Boolean,
         rebuildingRaw: Boolean,
+        preparingInitial: Boolean,
         startCrop: Boolean,
         onToggleRaw: () -> Unit,
         onClose: () -> Unit,
@@ -202,7 +261,7 @@ class SplatViewerActivity : ComponentActivity() {
                 if (showRawToggle) {
                     TextButton(
                         onClick = onToggleRaw,
-                        enabled = !rebuildingRaw,
+                        enabled = !rebuildingRaw && !preparingInitial,
                     ) {
                         Text(
                             text = when {
@@ -216,12 +275,34 @@ class SplatViewerActivity : ComponentActivity() {
                 }
                 TextButton(onClick = onClose) { Text("Close") }
             }
-            AndroidView(
-                factory = { context -> splatWebView(context, title, startCrop) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
+            if (preparingInitial) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        CircularProgressIndicator(color = ComposeColor(0xFF5EEAD4))
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "Preparing 3D scene…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ComposeColor(0xFF94A3B8),
+                        )
+                    }
+                }
+            } else {
+                AndroidView(
+                    factory = { context -> splatWebView(context, title, startCrop) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                )
+            }
         }
     }
 
@@ -294,58 +375,71 @@ class SplatViewerActivity : ComponentActivity() {
 
     private fun handleApplyCrop(payloadJson: String) {
         val src = currentSourceFile ?: return
+        if (!cropInFlight.compareAndSet(false, true)) {
+            Log.w(TAG, "Ignoring concurrent applyCrop while another crop is already running")
+            return
+        }
         val xform = currentTransform
-        Thread {
-            val outcome = runCatching {
-                val j = JSONObject(payloadJson)
-                val box = SplatPlyCropper.CropBox(
-                    cx = j.getDouble("cx"),
-                    cy = j.getDouble("cy"),
-                    cz = j.getDouble("cz"),
-                    hx = j.getDouble("hx"),
-                    hy = j.getDouble("hy"),
-                    hz = j.getDouble("hz"),
-                    rxDeg = j.optDouble("rxDeg", 0.0),
-                    ryDeg = j.optDouble("ryDeg", 0.0),
-                    rzDeg = j.optDouble("rzDeg", 0.0),
-                    invert = j.optBoolean("invert", false),
-                )
-                // Always save as a new copy in SplatLibrary's primary folder so the original file
-                // is never modified and the cropped copy appears immediately in Scans & Splats.
-                val target = SplatPlyCropper.nextCroppedFile(
-                    source = src,
-                    outDir = SplatLibrary.directory(this),
-                    stemHint = headerTitle.substringBeforeLast('.'),
-                )
-                val res = SplatPlyCropper.crop(src, target, box, xform)
-                val nextPrepared = prepareViewFile(target)
-                Triple(res, target, nextPrepared)
-            }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                outcome.onSuccess { (res, target, nextPrepared) ->
-                    currentSourceFile = target
-                    applyPreparedMeta(nextPrepared)
-                    val newTitle = SplatLibrary.titleOf(target)
-                    headerTitle = newTitle
-                    setResult(RESULT_OK)
-                    val faceNote = if (res.originalFaces > 0) " · ${res.keptFaces} faces" else ""
-                    val msg = String.format(
-                        Locale.US,
-                        "Saved %s: %,d / %,d pts kept%s",
-                        target.name, res.keptCount, res.originalCount, faceNote,
+        try {
+            Thread({
+                val outcome = runCatching {
+                    val j = JSONObject(payloadJson)
+                    val box = SplatPlyCropper.CropBox(
+                        cx = j.getDouble("cx"),
+                        cy = j.getDouble("cy"),
+                        cz = j.getDouble("cz"),
+                        hx = j.getDouble("hx"),
+                        hy = j.getDouble("hy"),
+                        hz = j.getDouble("hz"),
+                        rxDeg = j.optDouble("rxDeg", 0.0),
+                        ryDeg = j.optDouble("ryDeg", 0.0),
+                        rzDeg = j.optDouble("rzDeg", 0.0),
+                        invert = j.optBoolean("invert", false),
                     )
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                    activeWebView?.loadUrl(viewerUrl(nextPrepared.viewFile, newTitle, startCrop = false))
-                }.onFailure { err ->
-                    Log.w(TAG, "crop failed", err)
-                    val msg = err.message ?: err.javaClass.simpleName
-                    Toast.makeText(this, "Crop failed: $msg", Toast.LENGTH_LONG).show()
-                    val quoted = JSONObject.quote(msg)
-                    activeWebView?.evaluateJavascript("window.__onCropDone && window.__onCropDone(false, $quoted);", null)
+                    // Always save as a new copy in SplatLibrary's primary folder so the original file
+                    // is never modified and the cropped copy appears immediately in Scans & Splats.
+                    val target = SplatPlyCropper.nextCroppedFile(
+                        source = src,
+                        outDir = SplatLibrary.directory(this),
+                        stemHint = headerTitle.substringBeforeLast('.'),
+                    )
+                    val res = SplatPlyCropper.crop(src, target, box, xform)
+                    val nextPrepared = prepareViewFile(target)
+                    Triple(res, target, nextPrepared)
                 }
-            }
-        }.start()
+                runOnUiThread {
+                    try {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        outcome.onSuccess { (res, target, nextPrepared) ->
+                            currentSourceFile = target
+                            applyPreparedMeta(nextPrepared)
+                            val newTitle = SplatLibrary.titleOf(target)
+                            headerTitle = newTitle
+                            setResult(RESULT_OK)
+                            val faceNote = if (res.originalFaces > 0) " · ${res.keptFaces} faces" else ""
+                            val msg = String.format(
+                                Locale.US,
+                                "Saved %s: %,d / %,d pts kept%s",
+                                target.name, res.keptCount, res.originalCount, faceNote,
+                            )
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                            activeWebView?.loadUrl(viewerUrl(nextPrepared.viewFile, newTitle, startCrop = false))
+                        }.onFailure { err ->
+                            Log.w(TAG, "crop failed", err)
+                            val msg = err.message ?: err.javaClass.simpleName
+                            Toast.makeText(this, "Crop failed: $msg", Toast.LENGTH_LONG).show()
+                            val quoted = JSONObject.quote(msg)
+                            activeWebView?.evaluateJavascript("window.__onCropDone && window.__onCropDone(false, $quoted);", null)
+                        }
+                    } finally {
+                        cropInFlight.set(false)
+                    }
+                }
+            }, "splat-crop").start()
+        } catch (t: Throwable) {
+            cropInFlight.set(false)
+            Log.w(TAG, "Failed to start crop thread", t)
+        }
     }
 
     /** The response for one scene file, or null when the name points outside the allowed folder. */
@@ -377,7 +471,7 @@ class SplatViewerActivity : ComponentActivity() {
     private fun convertPointCloudPlyToSplat(ply: File, noLimit: Boolean = false): PreparedView? = runCatching {
         val outDir = File(cacheDir, "aholo-ply").apply { mkdirs() }
         val modeTag = if (noLimit) "raw" else "1m"
-        val key = "v2_${modeTag}_${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
+        val key = "v3_${modeTag}_${ply.absolutePath.hashCode().toUInt()}_${ply.length()}_${ply.lastModified()}"
         val out = File(outDir, "$key.splat")
         val xformFile = File(outDir, "$key.xform")
         if (out.isFile && out.length() >= 32L && xformFile.isFile) {
@@ -389,6 +483,10 @@ class SplatViewerActivity : ComponentActivity() {
                 val dispN = parts[3].toIntOrNull()
                 val totN = parts[4].toIntOrNull()
                 if (ox != null && oy != null && oz != null && dispN != null && totN != null) {
+                    val now = System.currentTimeMillis()
+                    out.setLastModified(now)
+                    xformFile.setLastModified(now)
+                    prunePlyCache(outDir, keepKey = key)
                     return@runCatching PreparedView(
                         out,
                         SplatPlyCropper.PreviewTransform(ox, oy, oz, swapFlipYz = true),
@@ -400,26 +498,7 @@ class SplatViewerActivity : ComponentActivity() {
             }
         }
 
-        val data = ply.readBytes()
-        val endMarker = "end_header".toByteArray(Charsets.US_ASCII)
-        var headerEnd = -1
-        outer@ for (i in 0..(data.size - endMarker.size).coerceAtMost(65536)) {
-            for (j in endMarker.indices) if (data[i + j] != endMarker[j]) continue@outer
-            headerEnd = i
-            break
-        }
-        if (headerEnd < 0) return@runCatching null
-        val header = String(data, 0, headerEnd, Charsets.US_ASCII)
-        val lines = header.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-        val isBinaryLe = lines.any { it.startsWith("format binary_little_endian") }
-        val isAscii = lines.any { it.startsWith("format ascii") }
-        if (!isBinaryLe && !isAscii) return@runCatching null
-
-        var vertexCount = 0
-        var inVertex = false
         data class Prop(val name: String, val type: String, val offset: Int, val size: Int)
-        val props = ArrayList<Prop>()
-        var stride = 0
         fun typeSize(t: String): Int = when (t) {
             "char", "uchar", "int8", "uint8" -> 1
             "short", "ushort", "int16", "uint16" -> 2
@@ -427,102 +506,156 @@ class SplatViewerActivity : ComponentActivity() {
             "double", "float64" -> 8
             else -> 0
         }
-        for (line in lines) {
-            if (line.startsWith("element ")) {
-                val parts = line.split(Regex("\\s+"))
-                inVertex = parts.size >= 3 && parts[1] == "vertex"
-                if (inVertex) vertexCount = parts[2].toIntOrNull() ?: 0
-            } else if (inVertex && line.startsWith("property ") && !line.startsWith("property list")) {
-                val parts = line.split(Regex("\\s+"))
-                if (parts.size >= 3) {
-                    val sz = typeSize(parts[1])
-                    if (sz <= 0) return@runCatching null
-                    props += Prop(parts[2], parts[1], stride, sz)
-                    stride += sz
-                }
-            }
-        }
-        if (vertexCount <= 0 || props.isEmpty()) return@runCatching null
 
-        val px = props.firstOrNull { it.name == "x" } ?: return@runCatching null
-        val py = props.firstOrNull { it.name == "y" } ?: return@runCatching null
-        val pz = props.firstOrNull { it.name == "z" } ?: return@runCatching null
-        val pr = props.firstOrNull { it.name == "red" || it.name == "r" }
-        val pg = props.firstOrNull { it.name == "green" || it.name == "g" }
-        val pb = props.firstOrNull { it.name == "blue" || it.name == "b" }
+        var vertexCount = 0
+        val props = ArrayList<Prop>()
+        var stride = 0
+        var isBinaryLe = false
+        var isAscii = false
 
-        var payloadStart = headerEnd + endMarker.size
-        while (payloadStart < data.size && (data[payloadStart] == '\r'.code.toByte() || data[payloadStart] == '\n'.code.toByte())) {
-            payloadStart++
-        }
-
-        val maxPts = if (noLimit) Int.MAX_VALUE else DEFAULT_PLY_MAX_POINTS
-        val step = if (noLimit) 1 else (vertexCount / maxPts).coerceAtLeast(1)
-        val estCount = (vertexCount + step - 1) / step
-        val xs = FloatArray(estCount)
-        val ys = FloatArray(estCount)
-        val zs = FloatArray(estCount)
-        val rs = ByteArray(estCount)
-        val gs = ByteArray(estCount)
-        val bs = ByteArray(estCount)
+        var xs = FloatArray(0)
+        var ys = FloatArray(0)
+        var zs = FloatArray(0)
+        var rs = ByteArray(0)
+        var gs = ByteArray(0)
+        var bs = ByteArray(0)
         var n = 0
 
-        if (isBinaryLe) {
-            val bb = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            fun readFloat(base: Int, p: Prop): Float = when (p.type) {
-                "float", "float32" -> bb.getFloat(base + p.offset)
-                "double", "float64" -> bb.getDouble(base + p.offset).toFloat()
-                else -> 0f
-            }
-            fun readByte(base: Int, p: Prop?): Byte {
-                if (p == null) return 0xD8.toByte()
-                return when (p.type) {
-                    "uchar", "uint8", "char", "int8" -> data[base + p.offset]
-                    "float", "float32" -> (bb.getFloat(base + p.offset).coerceIn(0f, 1f) * 255f).toInt().toByte()
-                    else -> 0xD8.toByte()
+        BufferedInputStream(FileInputStream(ply), 64 * 1024).use { bis ->
+            val lines = ArrayList<String>(32)
+            val lineBuf = StringBuilder(128)
+            var headerBytes = 0
+            var foundEnd = false
+            val maxHeaderBytes = 256 * 1024
+            while (headerBytes < maxHeaderBytes) {
+                val b = bis.read()
+                if (b < 0) break
+                headerBytes++
+                if (b == '\n'.code) {
+                    val trimmed = lineBuf.toString().trim()
+                    lineBuf.setLength(0)
+                    if (trimmed == "end_header") {
+                        foundEnd = true
+                        break
+                    }
+                    if (trimmed.isNotEmpty()) lines.add(trimmed)
+                } else if (b != '\r'.code) {
+                    lineBuf.append(b.toChar())
                 }
             }
-            var i = 0
-            while (i < vertexCount && n < estCount) {
-                val base = payloadStart + i * stride
-                if (base + stride > data.size) break
-                val x = readFloat(base, px)
-                val y = readFloat(base, py)
-                val z = readFloat(base, pz)
-                if (x.isFinite() && y.isFinite() && z.isFinite()) {
-                    xs[n] = x; ys[n] = y; zs[n] = z
-                    rs[n] = readByte(base, pr)
-                    gs[n] = readByte(base, pg)
-                    bs[n] = readByte(base, pb)
-                    n++
-                }
-                i += step
+            if (!foundEnd && lineBuf.toString().trim() == "end_header") {
+                foundEnd = true
             }
-        } else {
-            val ix = props.indexOf(px); val iy = props.indexOf(py); val iz = props.indexOf(pz)
-            val ir = pr?.let { props.indexOf(it) } ?: -1
-            val ig = pg?.let { props.indexOf(it) } ?: -1
-            val ib = pb?.let { props.indexOf(it) } ?: -1
-            val body = String(data, payloadStart, data.size - payloadStart, Charsets.US_ASCII)
-            var idx = 0
-            for (line in body.lineSequence()) {
-                if (idx >= vertexCount || n >= estCount) break
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) continue
-                if (idx % step == 0) {
-                    val cols = trimmed.split(Regex("\\s+"))
-                    val x = cols.getOrNull(ix)?.toFloatOrNull()
-                    val y = cols.getOrNull(iy)?.toFloatOrNull()
-                    val z = cols.getOrNull(iz)?.toFloatOrNull()
-                    if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
-                        xs[n] = x; ys[n] = y; zs[n] = z
-                        rs[n] = (cols.getOrNull(ir)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                        gs[n] = (cols.getOrNull(ig)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                        bs[n] = (cols.getOrNull(ib)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
-                        n++
+            if (!foundEnd) return@runCatching null
+
+            isBinaryLe = lines.any { it.startsWith("format binary_little_endian") }
+            isAscii = lines.any { it.startsWith("format ascii") }
+            if (!isBinaryLe && !isAscii) return@runCatching null
+
+            var inVertex = false
+            for (line in lines) {
+                if (line.startsWith("comment ")) continue
+                if (line.startsWith("element ")) {
+                    val parts = line.split(Regex("\\s+"))
+                    inVertex = parts.size >= 3 && parts[1] == "vertex"
+                    if (inVertex) vertexCount = parts[2].toIntOrNull() ?: 0
+                } else if (inVertex && line.startsWith("property ")) {
+                    if (line.startsWith("property list")) return@runCatching null
+                    val parts = line.split(Regex("\\s+"))
+                    if (parts.size >= 3) {
+                        val sz = typeSize(parts[1])
+                        if (sz <= 0) return@runCatching null
+                        props += Prop(parts[2], parts[1], stride, sz)
+                        stride += sz
                     }
                 }
-                idx++
+            }
+            if (vertexCount <= 0 || props.isEmpty()) return@runCatching null
+
+            val px = props.firstOrNull { it.name == "x" } ?: return@runCatching null
+            val py = props.firstOrNull { it.name == "y" } ?: return@runCatching null
+            val pz = props.firstOrNull { it.name == "z" } ?: return@runCatching null
+            val pr = props.firstOrNull { it.name == "red" || it.name == "r" }
+            val pg = props.firstOrNull { it.name == "green" || it.name == "g" }
+            val pb = props.firstOrNull { it.name == "blue" || it.name == "b" }
+
+            val maxPts = if (noLimit) Int.MAX_VALUE else DEFAULT_PLY_MAX_POINTS
+            val step = if (noLimit || vertexCount <= maxPts) 1 else ((vertexCount.toLong() + maxPts.toLong() - 1L) / maxPts.toLong()).toInt().coerceAtLeast(1)
+            val estCount = ((vertexCount.toLong() + step.toLong() - 1L) / step.toLong()).toInt()
+            xs = FloatArray(estCount)
+            ys = FloatArray(estCount)
+            zs = FloatArray(estCount)
+            rs = ByteArray(estCount)
+            gs = ByteArray(estCount)
+            bs = ByteArray(estCount)
+
+            if (isBinaryLe) {
+                val recBytes = ByteArray(stride)
+                val bb = java.nio.ByteBuffer.wrap(recBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                fun readFloat(p: Prop): Float = when (p.type) {
+                    "float", "float32" -> bb.getFloat(p.offset)
+                    "double", "float64" -> bb.getDouble(p.offset).toFloat()
+                    "char", "int8" -> recBytes[p.offset].toFloat()
+                    "uchar", "uint8" -> (recBytes[p.offset].toInt() and 0xFF).toFloat()
+                    "short", "int16" -> bb.getShort(p.offset).toFloat()
+                    "ushort", "uint16" -> (bb.getShort(p.offset).toInt() and 0xFFFF).toFloat()
+                    "int", "int32" -> bb.getInt(p.offset).toFloat()
+                    "uint", "uint32" -> (bb.getInt(p.offset).toLong() and 0xFFFFFFFFL).toFloat()
+                    else -> 0f
+                }
+                fun readByte(p: Prop?): Byte {
+                    if (p == null) return 0xD8.toByte()
+                    return when (p.type) {
+                        "uchar", "uint8", "char", "int8" -> recBytes[p.offset]
+                        "float", "float32" -> (bb.getFloat(p.offset).coerceIn(0f, 1f) * 255f).toInt().toByte()
+                        else -> 0xD8.toByte()
+                    }
+                }
+                val skipBetween = (step.toLong() - 1L) * stride.toLong()
+                var i = 0
+                while (i < vertexCount && n < estCount) {
+                    if (!readExact(bis, recBytes, stride)) break
+                    val x = readFloat(px)
+                    val y = readFloat(py)
+                    val z = readFloat(pz)
+                    if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                        xs[n] = x; ys[n] = y; zs[n] = z
+                        rs[n] = readByte(pr)
+                        gs[n] = readByte(pg)
+                        bs[n] = readByte(pb)
+                        n++
+                    }
+                    i += step
+                    if (skipBetween > 0L && i < vertexCount && n < estCount) {
+                        if (!skipExact(bis, skipBetween)) break
+                    }
+                }
+            } else {
+                val ix = props.indexOf(px); val iy = props.indexOf(py); val iz = props.indexOf(pz)
+                val ir = pr?.let { props.indexOf(it) } ?: -1
+                val ig = pg?.let { props.indexOf(it) } ?: -1
+                val ib = pb?.let { props.indexOf(it) } ?: -1
+                val reader = BufferedReader(InputStreamReader(bis, Charsets.US_ASCII), 64 * 1024)
+                var idx = 0
+                while (idx < vertexCount && n < estCount) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    if (idx % step == 0) {
+                        val cols = trimmed.split(Regex("\\s+"))
+                        val x = cols.getOrNull(ix)?.toFloatOrNull()
+                        val y = cols.getOrNull(iy)?.toFloatOrNull()
+                        val z = cols.getOrNull(iz)?.toFloatOrNull()
+                        if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                            xs[n] = x; ys[n] = y; zs[n] = z
+                            rs[n] = (cols.getOrNull(ir)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
+                            gs[n] = (cols.getOrNull(ig)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
+                            bs[n] = (cols.getOrNull(ib)?.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
+                            n++
+                        }
+                    }
+                    idx++
+                }
             }
         }
         if (n == 0) return@runCatching null
@@ -563,21 +696,29 @@ class SplatViewerActivity : ComponentActivity() {
         val ptScale = (p95Span / kotlin.math.sqrt(n.toFloat()).coerceAtLeast(25f) * 0.28f)
             .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
 
-        val buf = java.nio.ByteBuffer.allocate(n * 32).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until n) {
-            buf.putFloat(xs[i] - cx)
-            buf.putFloat(-(zs[i] - cz))
-            buf.putFloat(-(ys[i] - cy))
-            buf.putFloat(ptScale); buf.putFloat(ptScale); buf.putFloat(ptScale)
-            buf.put(rs[i]); buf.put(gs[i]); buf.put(bs[i]); buf.put(0xFF.toByte())
-            buf.put(128.toByte()); buf.put(128.toByte()); buf.put(128.toByte()); buf.put(0xFF.toByte())
-        }
         val tmp = File(outDir, "$key.part")
-        tmp.writeBytes(buf.array())
+        val rec = ByteArray(32)
+        val recBuf = java.nio.ByteBuffer.wrap(rec).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        java.io.BufferedOutputStream(java.io.FileOutputStream(tmp), 64 * 1024).use { bos ->
+            for (i in 0 until n) {
+                recBuf.clear()
+                // Right-handed (det = +1) Z-up -> Aholo COLMAP Y-down (camera.up = (0, -1, 0)):
+                // (x, y, z) -> (x - cx, -(z - cz), +(y - cy)).
+                recBuf.putFloat(xs[i] - cx)
+                recBuf.putFloat(-(zs[i] - cz))
+                recBuf.putFloat(ys[i] - cy)
+                recBuf.putFloat(ptScale); recBuf.putFloat(ptScale); recBuf.putFloat(ptScale)
+                recBuf.put(rs[i]); recBuf.put(gs[i]); recBuf.put(bs[i]); recBuf.put(0xFF.toByte())
+                // Identity quaternion (w=1, x=0, y=0, z=0) packed as (255, 128, 128, 128).
+                recBuf.put(0xFF.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte())
+                bos.write(rec, 0, 32)
+            }
+        }
         tmp.renameTo(out)
         xformFile.writeText(
             String.format(Locale.US, "%.8f,%.8f,%.8f,%d,%d", cx.toDouble(), cy.toDouble(), cz.toDouble(), n, vertexCount),
         )
+        prunePlyCache(outDir, keepKey = key)
         PreparedView(
             out,
             SplatPlyCropper.PreviewTransform(cx.toDouble(), cy.toDouble(), cz.toDouble(), swapFlipYz = true),
@@ -586,6 +727,89 @@ class SplatViewerActivity : ComponentActivity() {
             totalPoints = vertexCount,
         )
     }.onFailure { Log.w(TAG, "PLY -> .splat conversion failed for ${ply.name}", it) }.getOrNull()
+
+    private fun readExact(input: InputStream, dst: ByteArray, len: Int): Boolean {
+        var off = 0
+        while (off < len) {
+            val r = input.read(dst, off, len - off)
+            if (r < 0) return false
+            off += r
+        }
+        return true
+    }
+
+    private fun skipExact(input: InputStream, bytes: Long): Boolean {
+        var rem = bytes
+        while (rem > 0L) {
+            val skipped = input.skip(rem)
+            if (skipped > 0L) {
+                rem -= skipped
+            } else {
+                if (input.read() < 0) return false
+                rem--
+            }
+        }
+        return true
+    }
+
+    /** LRU-evicts cached `.splat`/`.xform` files in `cacheDir/aholo-ply` past [MAX_CACHE_FILES] or [MAX_CACHE_BYTES]. */
+    private fun prunePlyCache(outDir: File, keepKey: String? = null) {
+        runCatching {
+            val now = System.currentTimeMillis()
+            val keepSplat = keepKey?.let { "$it.splat" }
+            val keepXform = keepKey?.let { "$it.xform" }
+            val keepPart = keepKey?.let { "$it.part" }
+            val allFiles = outDir.listFiles() ?: return
+
+            for (f in allFiles) {
+                if (f.isFile && f.name.endsWith(".part") && f.name != keepPart && now - f.lastModified() > 60_000L) {
+                    f.delete()
+                }
+            }
+
+            val splats = allFiles
+                .filter { it.isFile && it.name.endsWith(".splat") }
+                .sortedByDescending { it.lastModified() }
+
+            var keptFiles = 0
+            var keptBytes = 0L
+            val survivingStems = HashSet<String>()
+
+            if (keepKey != null && keepSplat != null && keepXform != null) {
+                val kf = File(outDir, keepSplat)
+                if (kf.isFile) {
+                    val kx = File(outDir, keepXform)
+                    keptFiles++
+                    keptBytes += kf.length() + (if (kx.isFile) kx.length() else 0L)
+                    survivingStems.add(keepKey)
+                }
+            }
+
+            for (sf in splats) {
+                if (sf.name == keepSplat) continue
+                val stem = sf.name.removeSuffix(".splat")
+                val xf = File(outDir, "$stem.xform")
+                val entryBytes = sf.length() + (if (xf.isFile) xf.length() else 0L)
+                if (keptFiles < MAX_CACHE_FILES && keptBytes + entryBytes <= MAX_CACHE_BYTES) {
+                    keptFiles++
+                    keptBytes += entryBytes
+                    survivingStems.add(stem)
+                } else {
+                    sf.delete()
+                    xf.delete()
+                }
+            }
+
+            for (f in allFiles) {
+                if (f.isFile && f.name.endsWith(".xform")) {
+                    val stem = f.name.removeSuffix(".xform")
+                    if (stem !in survivingStems) {
+                        f.delete()
+                    }
+                }
+            }
+        }
+    }
 
     private fun textAssetMime(path: String): String? = when (path.substringAfterLast('.', "").lowercase()) {
         "js", "mjs" -> "text/javascript"
@@ -597,6 +821,8 @@ class SplatViewerActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "SplatViewer"
+        private const val MAX_CACHE_FILES = 6
+        private const val MAX_CACHE_BYTES = 300L * 1024L * 1024L
         const val DEFAULT_PLY_MAX_POINTS = 1_000_000
         const val EXTRA_FILE = "splat_file"
         const val EXTRA_PATH = "splat_path"

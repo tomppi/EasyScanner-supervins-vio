@@ -47,18 +47,23 @@ object LaserStripeFilter {
         planes: YuvPlanes,
         color: String,
         skipSpatialBand: Boolean = false,
+        dist: DoubleArray? = null,
     ): Verdict {
         var rawOffset = -1
         var rawCount = 0
         var hasAnyLaser = false
+        var hasInOrOut = false
         result.forEachLayer { kind, stride, count, offset ->
             if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
                 rawOffset = offset
                 rawCount = count
                 hasAnyLaser = true
-            } else if (kind == FrameResult.Layer.LASER_CAM || kind == FrameResult.Layer.LASER_IN ||
-                kind == FrameResult.Layer.LASER_OUT || kind == FrameResult.Layer.LASER_FIT
-            ) {
+            } else if (kind == FrameResult.Layer.LASER_IN || kind == FrameResult.Layer.LASER_OUT) {
+                if (count > 0) {
+                    hasAnyLaser = true
+                    hasInOrOut = true
+                }
+            } else if (kind == FrameResult.Layer.LASER_CAM || kind == FrameResult.Layer.LASER_FIT) {
                 if (count > 0) hasAnyLaser = true
             }
         }
@@ -75,8 +80,8 @@ object LaserStripeFilter {
             result.clearLaserLayers()
             return Verdict(false, keptCount, rawCount)
         }
-        if (keptCount < rawCount) {
-            compactLaserLayers(result, rawOffset, rawCount, keep, keptCount)
+        if (keptCount < rawCount || hasInOrOut) {
+            compactLaserLayers(result, rawOffset, rawCount, keep, keptCount, dist)
         }
         return Verdict(true, keptCount, rawCount)
     }
@@ -98,9 +103,13 @@ object LaserStripeFilter {
             else -> MODE_RED
         }
         val scale = (max(planes.width, planes.height) / 960f).coerceAtLeast(0.6f)
-        val coreOff = max(1, (2.5f * scale).roundToInt())
-        val shDist = max(8, (14f * scale).roundToInt())
-        val shOuter = shDist + max(6, (10f * scale).roundToInt())
+        val coreOff = max(1, (1.5f * scale).roundToInt())
+        val midDist = max(2, (2.5f * scale).roundToInt())
+        val shDist = max(4, (6.5f * scale).roundToInt())
+        val shOuter = shDist + max(3, (4.5f * scale).roundToInt())
+        val minSegPts = max(8, (14f * scale).roundToInt())
+        val minSegSpan = MIN_STRIPE_SPAN_PX * scale
+        val maxSegGap2 = (16f * scale) * (16f * scale)
 
         var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
@@ -131,7 +140,7 @@ object LaserStripeFilter {
                 nx = globalNx
                 ny = globalNy
             }
-            if (isRidgePoint(planes, px, py, nx, ny, coreOff, shDist, shOuter, mode)) {
+            if (isRidgePoint(planes, px, py, nx, ny, coreOff, midDist, shDist, shOuter, mode)) {
                 rawPass[i] = true
             }
         }
@@ -164,6 +173,42 @@ object LaserStripeFilter {
                 }
             }
         }
+
+        // Contiguous ridge-run filter: keep only genuine continuous laser segments (>= minSegPts
+        // and >= minSegSpan px), stripping tiny scattered sticker/corner fragments that would
+        // otherwise add up across unrelated objects in the frame.
+        val segKeep = BooleanArray(count)
+        val runIdx = IntArray(count)
+        var runLen = 0
+        fun flushRun() {
+            if (runLen >= minSegPts) {
+                var rx0 = Float.POSITIVE_INFINITY; var rx1 = Float.NEGATIVE_INFINITY
+                var ry0 = Float.POSITIVE_INFINITY; var ry1 = Float.NEGATIVE_INFINITY
+                for (r in 0 until runLen) {
+                    val idx = runIdx[r]
+                    val x = coords[offset + idx * 2]
+                    val y = coords[offset + idx * 2 + 1]
+                    if (x < rx0) rx0 = x; if (x > rx1) rx1 = x
+                    if (y < ry0) ry0 = y; if (y > ry1) ry1 = y
+                }
+                if (max(rx1 - rx0, ry1 - ry0) >= minSegSpan) {
+                    for (r in 0 until runLen) segKeep[runIdx[r]] = true
+                }
+            }
+            runLen = 0
+        }
+        for (i in 0 until count) {
+            if (!keep[i]) continue
+            if (runLen > 0) {
+                val prev = runIdx[runLen - 1]
+                val dx = coords[offset + i * 2] - coords[offset + prev * 2]
+                val dy = coords[offset + i * 2 + 1] - coords[offset + prev * 2 + 1]
+                if (dx * dx + dy * dy > maxSegGap2) flushRun()
+            }
+            runIdx[runLen++] = i
+        }
+        flushRun()
+        System.arraycopy(segKeep, 0, keep, 0, count)
 
         // Spatial single-stripe coherence: reject detached red blobs/LEDs/logos far from the
         // dominant laser line, and require minimum major-axis elongation so small red spots fail.
@@ -233,15 +278,20 @@ object LaserStripeFilter {
         return keep
     }
 
-    /** Compacts `LASER_RAW` and `LASER_CAM` layers in-place to keep only points passing [keep]. */
+    /**
+     * Compacts `LASER_RAW`, `LASER_IN`, `LASER_OUT`, `LASER_FIT`, and `LASER_CAM` layers in-place
+     * to keep only points passing [keep], and emits `LASER_RAW` strictly before any `LASER_IN` /
+     * `LASER_OUT` layer so downstream consumers never read unfiltered `LASER_IN`.
+     */
     private fun compactLaserLayers(
         r: FrameResult,
         rawOffset: Int,
         rawCount: Int,
         keep: BooleanArray,
         keptRawCount: Int,
+        dist: DoubleArray? = null,
     ) {
-        // Snapshot kept 2D pixel positions in case LASER_CAM count differs from LASER_RAW count.
+        // Snapshot kept 2D pixel positions in case LASER_CAM / LASER_IN / LASER_OUT counts differ from LASER_RAW.
         val keptX = FloatArray(keptRawCount)
         val keptY = FloatArray(keptRawCount)
         var kw = 0
@@ -257,6 +307,12 @@ object LaserStripeFilter {
         val cx = r[FrameResult.H.CX]
         val cy = r[FrameResult.H.CY]
         val hasK = fx > 10f && fy > 10f
+        val stripFit = keptRawCount < rawCount
+
+        var inBuf = FloatArray(0)
+        var inCount = 0
+        var outBuf = FloatArray(0)
+        var outCount = 0
 
         var read = FrameResult.H.LEN
         var write = FrameResult.H.LEN
@@ -267,20 +323,41 @@ object LaserStripeFilter {
             val count = data[read + 2].toInt()
             val total = 3 + stride * count
             val srcBase = read + 3
-            if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count == rawCount) {
-                val headerWrite = write
-                data[write++] = kind.toFloat()
-                data[write++] = stride.toFloat()
-                write++
-                var kept = 0
-                for (i in 0 until count) {
-                    if (!keep[i]) continue
-                    val off = srcBase + i * 2
-                    data[write++] = data[off]
-                    data[write++] = data[off + 1]
-                    kept++
+            if (kind == FrameResult.Layer.LASER_RAW) {
+                // Emitted below strictly before any LASER_IN / LASER_OUT layer.
+            } else if (kind == FrameResult.Layer.LASER_IN) {
+                if (stride == 2 && count > 0 && keptRawCount > 0) {
+                    val req = (inCount + count) * 2
+                    if (inBuf.size < req) inBuf = inBuf.copyOf(max(req, inBuf.size * 2))
+                    for (i in 0 until count) {
+                        val px = data[srcBase + i * 2]
+                        val py = data[srcBase + i * 2 + 1]
+                        if (isNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f)) {
+                            inBuf[inCount * 2] = px
+                            inBuf[inCount * 2 + 1] = py
+                            inCount++
+                        }
+                    }
                 }
-                if (kept == 0) write = headerWrite else data[headerWrite + 2] = kept.toFloat()
+            } else if (kind == FrameResult.Layer.LASER_OUT) {
+                if (stride == 2 && count > 0 && keptRawCount > 0) {
+                    val req = (outCount + count) * 2
+                    if (outBuf.size < req) outBuf = outBuf.copyOf(max(req, outBuf.size * 2))
+                    for (i in 0 until count) {
+                        val px = data[srcBase + i * 2]
+                        val py = data[srcBase + i * 2 + 1]
+                        if (isNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f)) {
+                            outBuf[outCount * 2] = px
+                            outBuf[outCount * 2 + 1] = py
+                            outCount++
+                        }
+                    }
+                }
+            } else if (kind == FrameResult.Layer.LASER_FIT) {
+                if (!stripFit) {
+                    if (write != read) System.arraycopy(data, read, data, write, total)
+                    write += total
+                }
             } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
                 val headerWrite = write
                 data[write++] = kind.toFloat()
@@ -297,12 +374,32 @@ object LaserStripeFilter {
                         kept++
                     }
                 } else if (hasK) {
+                    val k1 = dist?.getOrElse(0) { 0.0 } ?: 0.0
+                    val k2 = dist?.getOrElse(1) { 0.0 } ?: 0.0
+                    val p1 = dist?.getOrElse(2) { 0.0 } ?: 0.0
+                    val p2 = dist?.getOrElse(3) { 0.0 } ?: 0.0
+                    val k3 = dist?.getOrElse(4) { 0.0 } ?: 0.0
+                    val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
+                        abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
                     for (i in 0 until count) {
                         val off = srcBase + i * 3
                         val lz = data[off + 2]
                         if (lz <= 1f) continue
-                        val px = fx * (data[off] / lz) + cx
-                        val py = fy * (data[off + 1] / lz) + cy
+                        val xn = data[off].toDouble() / lz.toDouble()
+                        val yn = data[off + 1].toDouble() / lz.toDouble()
+                        val xd: Double
+                        val yd: Double
+                        if (hasDist) {
+                            val r2 = xn * xn + yn * yn
+                            val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                            xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                            yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+                        } else {
+                            xd = xn
+                            yd = yn
+                        }
+                        val px = (fx * xd + cx).toFloat()
+                        val py = (fy * yd + cy).toFloat()
                         var near = false
                         for (j in 0 until keptRawCount) {
                             val dx = px - keptX[j]
@@ -332,10 +429,59 @@ object LaserStripeFilter {
             }
             read += total
         }
-        r.length = write
-        if (data.size >= FrameResult.H.LEN) {
-            data[FrameResult.H.LASER_POINTS] = keptRawCount.toFloat()
+
+        val rawLayerFloats = if (keptRawCount > 0) 3 + keptRawCount * 2 else 0
+        val inLayerFloats = if (inCount > 0) 3 + inCount * 2 else 0
+        val outLayerFloats = if (outCount > 0) 3 + outCount * 2 else 0
+        val needed = write + rawLayerFloats + inLayerFloats + outLayerFloats
+        if (needed > r.data.size) {
+            r.data = r.data.copyOf(max(needed, r.data.size * 2))
         }
+        val dst = r.data
+        if (keptRawCount > 0) {
+            dst[write++] = FrameResult.Layer.LASER_RAW.toFloat()
+            dst[write++] = 2f
+            dst[write++] = keptRawCount.toFloat()
+            for (i in 0 until keptRawCount) {
+                dst[write++] = keptX[i]
+                dst[write++] = keptY[i]
+            }
+        }
+        if (inCount > 0) {
+            dst[write++] = FrameResult.Layer.LASER_IN.toFloat()
+            dst[write++] = 2f
+            dst[write++] = inCount.toFloat()
+            System.arraycopy(inBuf, 0, dst, write, inCount * 2)
+            write += inCount * 2
+        }
+        if (outCount > 0) {
+            dst[write++] = FrameResult.Layer.LASER_OUT.toFloat()
+            dst[write++] = 2f
+            dst[write++] = outCount.toFloat()
+            System.arraycopy(outBuf, 0, dst, write, outCount * 2)
+            write += outCount * 2
+        }
+        r.length = write
+        if (dst.size >= FrameResult.H.LEN) {
+            dst[FrameResult.H.LASER_POINTS] = keptRawCount.toFloat()
+        }
+    }
+
+    private fun isNearKeptPoint(
+        kx: FloatArray,
+        ky: FloatArray,
+        kCount: Int,
+        x: Float,
+        y: Float,
+        dist2: Float,
+    ): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        for (j in 0 until kCount) {
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            if (dx * dx + dy * dy <= dist2) return true
+        }
+        return false
     }
 
     /** Core narrow-ridge check on `[x0, y0, x1, y1, ...]` pixel coordinates. */
@@ -359,6 +505,7 @@ object LaserStripeFilter {
         nx: Float,
         ny: Float,
         coreOff: Int,
+        midDist: Int,
         shDist: Int,
         shOuter: Int,
         mode: Int,
@@ -374,23 +521,104 @@ object LaserStripeFilter {
             return false
         }
 
-        // Peak response, dominant channel, and luma across the narrow core [-coreOff..+coreOff].
+        val c0 = sampleRgb(p, px.roundToInt().coerceIn(0, p.width - 1), py.roundToInt().coerceIn(0, p.height - 1))
+        val c0R = (c0 ushr 16) and 0xff
+        val c0G = (c0 ushr 8) and 0xff
+        val c0B = c0 and 0xff
+        val c0Resp = pixelResponse(c0R, c0G, c0B, mode)
+
+        // Peak response, dominant channel, and luma across the tight core [-coreOff..+coreOff].
+        // Only expand to ±2*coreOff when the center is white-hot saturated (luma >= 215) to pick
+        // up its flanking magenta/red halo without widening non-saturated sticker searches.
         var peakResp = 0
         var peakDom = 0
         var peakLuma = 0
+        var coreR = c0R
+        var coreG = c0G
+        var coreB = c0B
+        var isGreenCore = (mode == MODE_GREEN)
         for (k in -1..1) {
             val sx = (px + nx * (k * coreOff)).roundToInt().coerceIn(0, p.width - 1)
             val sy = (py + ny * (k * coreOff)).roundToInt().coerceIn(0, p.height - 1)
-            val packed = sampleMetrics(p, sx, sy, mode)
-            val resp = packed and 0xff
-            val dom = (packed ushr 8) and 0xff
-            val luma = (packed ushr 16) and 0xff
-            if (resp > peakResp) peakResp = resp
+            val rgb = sampleRgb(p, sx, sy)
+            val r = (rgb ushr 16) and 0xff
+            val g = (rgb ushr 8) and 0xff
+            val b = rgb and 0xff
+            val yv = (rgb ushr 24) and 0xff
+            val resp: Int
+            val dom: Int
+            val greenHere: Boolean
+            when (mode) {
+                MODE_GREEN -> { resp = greenResponse(r, g, b); dom = g; greenHere = true }
+                MODE_AUTO -> {
+                    val rr = redResponse(r, g, b); val gg = greenResponse(r, g, b)
+                    if (rr >= gg) { resp = rr; dom = r; greenHere = false } else { resp = gg; dom = g; greenHere = true }
+                }
+                else -> { resp = redResponse(r, g, b); dom = r; greenHere = false }
+            }
+            if (resp > peakResp) {
+                peakResp = resp
+                coreR = r; coreG = g; coreB = b
+                isGreenCore = greenHere
+            }
             if (dom > peakDom) peakDom = dom
-            if (luma > peakLuma) peakLuma = luma
+            if (yv > peakLuma) peakLuma = yv
+        }
+        if (peakLuma >= 215 && peakResp < MIN_CORE_RESPONSE) {
+            for (k in intArrayOf(-2, 2)) {
+                val sx = (px + nx * (k * coreOff)).roundToInt().coerceIn(0, p.width - 1)
+                val sy = (py + ny * (k * coreOff)).roundToInt().coerceIn(0, p.height - 1)
+                val rgb = sampleRgb(p, sx, sy)
+                val r = (rgb ushr 16) and 0xff
+                val g = (rgb ushr 8) and 0xff
+                val b = rgb and 0xff
+                val resp: Int
+                val dom: Int
+                val greenHere: Boolean
+                when (mode) {
+                    MODE_GREEN -> { resp = greenResponse(r, g, b); dom = g; greenHere = true }
+                    MODE_AUTO -> {
+                        val rr = redResponse(r, g, b); val gg = greenResponse(r, g, b)
+                        if (rr >= gg) { resp = rr; dom = r; greenHere = false } else { resp = gg; dom = g; greenHere = true }
+                    }
+                    else -> { resp = redResponse(r, g, b); dom = r; greenHere = false }
+                }
+                if (resp > peakResp) {
+                    peakResp = resp
+                    coreR = r; coreG = g; coreB = b
+                    isGreenCore = greenHere
+                }
+                if (dom > peakDom) peakDom = dom
+            }
         }
         // Real laser stripes have strong laser-hue chroma and bright dominant channel.
         if (peakResp < MIN_CORE_RESPONSE || peakDom < MIN_DOM_CHANNEL) return false
+
+        // Gaussian beam peakedness check (for non-saturated stripes):
+        // A flat-top printed red/green sticker band stays flat or concave across ±midDist,
+        // whereas a real laser beam peaks at the center and tapers steeply on both flanks.
+        if (peakDom < 220) {
+            val ml = sampleRgb(
+                p,
+                (px - nx * midDist).roundToInt().coerceIn(0, p.width - 1),
+                (py - ny * midDist).roundToInt().coerceIn(0, p.height - 1),
+            )
+            val mr = sampleRgb(
+                p,
+                (px + nx * midDist).roundToInt().coerceIn(0, p.width - 1),
+                (py + ny * midDist).roundToInt().coerceIn(0, p.height - 1),
+            )
+            val mlR = (ml ushr 16) and 0xff; val mlG = (ml ushr 8) and 0xff; val mlB = ml and 0xff
+            val mrR = (mr ushr 16) and 0xff; val mrG = (mr ushr 8) and 0xff; val mrB = mr and 0xff
+            val respMl = if (isGreenCore) greenResponse(mlR, mlG, mlB) else redResponse(mlR, mlG, mlB)
+            val respMr = if (isGreenCore) greenResponse(mrR, mrG, mrB) else redResponse(mrR, mrG, mrB)
+            val minMidResp = min(respMl, respMr)
+            val dom0 = if (isGreenCore) c0G else c0R
+            val avgMidDom = if (isGreenCore) (mlG + mrG) / 2 else (mlR + mrR) / 2
+            if (minMidResp * 100 >= max(1, c0Resp) * 65 && dom0 <= avgMidDom + 12) {
+                return false
+            }
+        }
 
         // Sample both the tight shoulder (sharp stripe) and wide outer shoulder (slightly defocused
         // secondary depth on the laser line) and take the cleaner/lower background shoulder on each
@@ -400,23 +628,51 @@ object LaserStripeFilter {
         val rx2 = (px + nx * shOuter).roundToInt().coerceIn(0, p.width - 1)
         val ry2 = (py + ny * shOuter).roundToInt().coerceIn(0, p.height - 1)
 
-        val l1 = sampleMetrics(p, lx1, ly1, mode)
-        val l2 = sampleMetrics(p, lx2, ly2, mode)
-        val r1 = sampleMetrics(p, rx1, ry1, mode)
-        val r2 = sampleMetrics(p, rx2, ry2, mode)
+        val l1 = sampleRgb(p, lx1, ly1)
+        val l2 = sampleRgb(p, lx2, ly2)
+        val r1 = sampleRgb(p, rx1, ry1)
+        val r2 = sampleRgb(p, rx2, ry2)
 
-        val leftResp = min(l1 and 0xff, l2 and 0xff)
-        val rightResp = min(r1 and 0xff, r2 and 0xff)
+        val l1R = (l1 ushr 16) and 0xff; val l1G = (l1 ushr 8) and 0xff; val l1B = l1 and 0xff; val l1Y = (l1 ushr 24) and 0xff
+        val l2R = (l2 ushr 16) and 0xff; val l2G = (l2 ushr 8) and 0xff; val l2B = l2 and 0xff; val l2Y = (l2 ushr 24) and 0xff
+        val r1R = (r1 ushr 16) and 0xff; val r1G = (r1 ushr 8) and 0xff; val r1B = r1 and 0xff; val r1Y = (r1 ushr 24) and 0xff
+        val r2R = (r2 ushr 16) and 0xff; val r2G = (r2 ushr 8) and 0xff; val r2B = r2 and 0xff; val r2Y = (r2 ushr 24) and 0xff
+
+        // Subtractive-ink rejection on colored plastic: a real red laser ADDS photons and never
+        // absorbs blue below both shoulders when sitting on a blue plastic surface.
+        if (!isGreenCore && peakLuma < 215) {
+            val lb = max(l1B, l2B); val lr = min(l1R, l2R)
+            val rb = max(r1B, r2B); val rr = min(r1R, r2R)
+            if (lb > lr + 12 && rb > rr + 12 && coreB + 12 < min(lb, rb)) {
+                return false
+            }
+        }
+
+        val respL1 = if (isGreenCore) greenResponse(l1R, l1G, l1B) else redResponse(l1R, l1G, l1B)
+        val respL2 = if (isGreenCore) greenResponse(l2R, l2G, l2B) else redResponse(l2R, l2G, l2B)
+        val respR1 = if (isGreenCore) greenResponse(r1R, r1G, r1B) else redResponse(r1R, r1G, r1B)
+        val respR2 = if (isGreenCore) greenResponse(r2R, r2G, r2B) else redResponse(r2R, r2G, r2B)
+        val leftResp = min(respL1, respL2)
+        val rightResp = min(respR1, respR2)
         val maxShoulderResp = max(leftResp, rightResp)
-        val leftDom = min((l1 ushr 8) and 0xff, (l2 ushr 8) and 0xff)
-        val rightDom = min((r1 ushr 8) and 0xff, (r2 ushr 8) and 0xff)
+
+        val leftDom = if (isGreenCore) min(l1G, l2G) else min(l1R, l2R)
+        val rightDom = if (isGreenCore) min(r1G, r2G) else min(r1R, r2R)
         val maxShoulderDom = max(leftDom, rightDom)
+        val dDom = peakDom - maxShoulderDom
+
+        // Spectral purity check: a 650 nm red laser adds R (never large G like orange/tan stickers);
+        // a 520 nm green laser adds G (never large R).
+        val maxShOrth = if (isGreenCore) max(min(l1R, l2R), min(r1R, r2R)) else max(min(l1G, l2G), min(r1G, r2G))
+        val coreOrth = if (isGreenCore) coreR else coreG
+        val dOrth = max(0, coreOrth - maxShOrth)
+        val spectralOk = peakLuma >= 215 || dOrth.toFloat() <= 0.32f * max(1, dDom).toFloat()
 
         // Self-luminous check: a real laser ADDS photons to the surface, so its dominant channel
         // must be brighter than BOTH shoulders (rejects printed red ink, logos, and warm edges on
         // light surfaces which absorb G/B without exceeding the surrounding surface's red level).
-        val domProminent = (peakDom - maxShoulderDom) >= MIN_DOM_CONTRAST ||
-            (peakDom >= 245 && maxShoulderDom <= 232)
+        val domProminent = spectralOk && (dDom >= MIN_DOM_CONTRAST ||
+            (peakDom >= 245 && maxShoulderDom <= 232))
 
         // Strict narrow-ridge check: peak must stand clearly above BOTH shoulders in chroma & dominant channel.
         if (domProminent &&
@@ -428,14 +684,14 @@ object LaserStripeFilter {
 
         // Fallback for an oversaturated white-hot laser core crossing a red/green object:
         // luma spikes sharply above both shoulders while still carrying strong laser-hue halo.
-        val leftLuma = (((l1 ushr 16) and 0xff) + ((l2 ushr 16) and 0xff)) / 2
-        val rightLuma = (((r1 ushr 16) and 0xff) + ((r2 ushr 16) and 0xff)) / 2
+        val leftLuma = (l1Y + l2Y) / 2
+        val rightLuma = (r1Y + r2Y) / 2
         val maxShoulderLuma = max(leftLuma, rightLuma)
         return peakLuma >= 215 && (peakLuma - maxShoulderLuma) >= 48 && peakResp >= MIN_CORE_RESPONSE
     }
 
-    /** Returns `(luma << 16) | (domChan << 8) | response` from JFIF BT.601 YUV. */
-    private fun sampleMetrics(p: YuvPlanes, x: Int, y: Int, mode: Int): Int {
+    /** Returns `(luma << 24) | (r << 16) | (g << 8) | b` from JFIF BT.601 YUV. */
+    private fun sampleRgb(p: YuvPlanes, x: Int, y: Int): Int {
         val yIdx = y * p.yStride + x
         val uvIdx = (y ushr 1) * p.uvStride + (x ushr 1) * p.uvPixelStride
         if (yIdx < 0 || yIdx >= p.y.limit() ||
@@ -449,25 +705,13 @@ object LaserStripeFilter {
         val r = (yv + ((359 * cr + 128) shr 8)).coerceIn(0, 255)
         val g = (yv - ((88 * cb + 183 * cr + 128) shr 8)).coerceIn(0, 255)
         val b = (yv + ((454 * cb + 128) shr 8)).coerceIn(0, 255)
+        return (yv shl 24) or (r shl 16) or (g shl 8) or b
+    }
 
-        val resp: Int
-        val dom: Int
-        when (mode) {
-            MODE_GREEN -> {
-                resp = greenResponse(r, g, b)
-                dom = g
-            }
-            MODE_AUTO -> {
-                val rr = redResponse(r, g, b)
-                val gg = greenResponse(r, g, b)
-                if (rr >= gg) { resp = rr; dom = r } else { resp = gg; dom = g }
-            }
-            else -> {
-                resp = redResponse(r, g, b)
-                dom = r
-            }
-        }
-        return (yv shl 16) or (dom shl 8) or resp
+    private fun pixelResponse(r: Int, g: Int, b: Int, mode: Int): Int = when (mode) {
+        MODE_GREEN -> greenResponse(r, g, b)
+        MODE_AUTO -> max(redResponse(r, g, b), greenResponse(r, g, b))
+        else -> redResponse(r, g, b)
     }
 
     private fun redResponse(r: Int, g: Int, b: Int): Int {
@@ -475,10 +719,14 @@ object LaserStripeFilter {
         val mn = min(r, min(g, b))
         val c = mx - mn
         if (c == 0 || 510 * c < (2 * MIN_CORE_SAT - 1) * mx) return 0
-        val ok = when {
-            r == mx -> g < b || 60 * (g - b) < 29 * c
-            g == mx -> false
-            else -> 60 * (r - g) >= 59 * c
+        val ok = if (r == mx) {
+            if (g >= b) {
+                60 * (g - b) < 18 * c
+            } else {
+                r >= 165 || 10 * (r - b) >= 3 * c
+            }
+        } else {
+            false
         }
         return if (ok) c else 0
     }
@@ -501,11 +749,11 @@ object LaserStripeFilter {
     private const val MODE_AUTO = 2
 
     private const val MIN_PASS_POINTS = 10
-    private const val MIN_STRIPE_SPAN_PX = 32f
+    private const val MIN_STRIPE_SPAN_PX = 30f
     private const val MIN_CORE_SAT = 72
-    private const val MIN_CORE_RESPONSE = 44
-    private const val MIN_DOM_CHANNEL = 118
-    private const val MIN_CHROMA_CONTRAST = 32
-    private const val MIN_DOM_CONTRAST = 24
-    private const val MAX_SHOULDER_RATIO = 0.65f
+    private const val MIN_CORE_RESPONSE = 48
+    private const val MIN_DOM_CHANNEL = 125
+    private const val MIN_CHROMA_CONTRAST = 34
+    private const val MIN_DOM_CONTRAST = 30
+    private const val MAX_SHOULDER_RATIO = 0.60f
 }

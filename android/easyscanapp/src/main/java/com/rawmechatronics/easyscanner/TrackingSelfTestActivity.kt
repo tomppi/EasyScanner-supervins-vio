@@ -45,8 +45,12 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -99,6 +103,7 @@ class TrackingSelfTestActivity : Activity() {
 
     private var vio: VioRunner? = null
     private val vioLock = Any()
+    private val vioGen = AtomicInteger(0)
 
     private val renderBusy = AtomicBoolean(false)
     private val creBusy = AtomicBoolean(false)
@@ -116,10 +121,11 @@ class TrackingSelfTestActivity : Activity() {
     @Volatile private var uwFps = 0.0
 
     // VIO + LighterGlue diagnostic state.
-    private var lastVioPos = DoubleArray(3)
-    private var hasVioPose = false
+    @Volatile private var lastVioPos = DoubleArray(3)
+    @Volatile private var hasVioPose = false
     private var prevLgFeat: FloatArray? = null
     private var prevLgY: ByteArray? = null
+    private var curLgY: ByteArray? = null
     private var prevLgW = 0
     private var prevLgH = 0
     private var lgPairs = 0
@@ -133,6 +139,7 @@ class TrackingSelfTestActivity : Activity() {
     @Volatile private var creEnabled = false
     @Volatile private var creReady = false
     @Volatile private var creInitializing = false
+    @Volatile private var creInitializedHere = false
     @Volatile private var creStatus = "OFF"
     @Volatile private var creBackend = "OFF"
     @Volatile private var creRectInfo: CreStereoRunner.RectifyInfo? = null
@@ -143,6 +150,7 @@ class TrackingSelfTestActivity : Activity() {
     @Volatile private var loggedPhysicalCrops = false
 
     // Recording & IMU gyro sanity counter.
+    private val csvLock = Any()
     private var sessionDir: File? = null
     private var csv: FileOutputStream? = null
     private var saved = 0
@@ -154,6 +162,9 @@ class TrackingSelfTestActivity : Activity() {
     private var manualRot = 0
     private var cameraRetries = 0
     private var retryPending = false
+    private var cameraRetryRunnable: Runnable? = null
+    @Volatile private var cameraOpening = false
+    @Volatile private var paused = false
     @Volatile private var destroyed = false
     private var wideSize = Size(640, 480)
     private var uwSize = Size(640, 480)
@@ -223,48 +234,89 @@ class TrackingSelfTestActivity : Activity() {
         barScroll.addView(bar)
         root.addView(barScroll, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         setContentView(root)
+        padBelowBars(root)
 
         camThread = HandlerThread("self-test-cam").apply { start() }
         camHandler = Handler(camThread!!.looper)
         camHandler!!.post { startRecording() }
 
         sensors = getSystemService(SensorManager::class.java)
-        sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
-            sensors?.registerListener(gyro, it, SensorManager.SENSOR_DELAY_GAME)
-        }
 
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 9)
-        } else {
-            camHandler!!.post { discoverAndStart() }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED && device == null) {
-            camHandler?.post { if (!destroyed && device == null) discoverAndStart() }
+        paused = false
+        gyroLastTs = 0L
+        sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensors?.registerListener(gyro, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            camHandler?.post {
+                if (!destroyed && !paused && device == null && !cameraOpening) {
+                    discoverAndStart()
+                }
+            }
         }
     }
 
     override fun onPause() {
+        paused = true
         try { sensors?.unregisterListener(gyro) } catch (_: Exception) {}
-        closeCamera()
+        gyroLastTs = 0L
+        val latch = CountDownLatch(1)
+        val posted = camHandler?.post {
+            try {
+                closeCamera()
+                releaseVio()
+            } finally {
+                latch.countDown()
+            }
+        } ?: false
+        if (posted) {
+            runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
         destroyed = true
+        paused = true
         creEnabled = false
-        closeCamera()
-        releaseVio()
-        creExec.execute {
-            runCatching { CreStereoRunner.release() }
+        val thread = camThread
+        val handler = camHandler
+        if (handler != null && thread != null && thread.isAlive) {
+            handler.removeCallbacksAndMessages(null)
+            handler.post {
+                closeCamera()
+                releaseVio()
+            }
+            thread.quitSafely()
+            runCatching { thread.join(2000L) }
+        } else {
+            closeCamera()
+            releaseVio()
+        }
+        camHandler = null
+        camThread = null
+        if (creInitializedHere) {
+            runCatching {
+                creExec.execute {
+                    runCatching { CreStereoRunner.release() }
+                }
+            }
         }
         creExec.shutdown()
         renderExec.shutdown()
-        try { csv?.flush(); csv?.close() } catch (_: Exception) {}
-        camThread?.quitSafely()
+        runCatching { renderExec.awaitTermination(1500L, TimeUnit.MILLISECONDS) }
+        runCatching { creExec.awaitTermination(1500L, TimeUnit.MILLISECONDS) }
+        synchronized(csvLock) {
+            try { csv?.flush(); csv?.close() } catch (_: Exception) {}
+            csv = null
+        }
         super.onDestroy()
     }
 
@@ -387,6 +439,7 @@ class TrackingSelfTestActivity : Activity() {
                     }
                 }, "crestereo-ticker").apply { start() }
                 val rc = try {
+                    creInitializedHere = true
                     CreStereoRunner.init(this, modelFile)
                 } finally {
                     ticker.interrupt()
@@ -452,11 +505,13 @@ class TrackingSelfTestActivity : Activity() {
         val dir = File(root, "tracker-selftest/session-" + System.currentTimeMillis())
         dir.mkdirs()
         sessionDir = dir
-        csv = FileOutputStream(File(dir, "frames.csv")).also {
-            it.write(
-                "frame,ts_ns,mode,vio_init,pos_x,pos_y,pos_z,path_m,speed_mps,kp,lg_pairs,lg_ms,cre_ms,cre_center_m,cre_valid_pct,gyro_deg\n"
-                    .toByteArray(),
-            )
+        synchronized(csvLock) {
+            csv = FileOutputStream(File(dir, "frames.csv")).also {
+                it.write(
+                    "frame,ts_ns,mode,vio_init,pos_x,pos_y,pos_z,path_m,speed_mps,kp,lg_pairs,lg_ms,cre_ms,cre_center_m,cre_valid_pct,gyro_deg\n"
+                        .toByteArray(),
+                )
+            }
         }
         Log.i(TAG, "self-test recording: " + dir.absolutePath)
     }
@@ -493,14 +548,19 @@ class TrackingSelfTestActivity : Activity() {
 
         // Start full SuperVINS VIO (480 Hz IMU + XFeat + LighterGlue + Ceres) on a background init thread
         // so camera frames appear immediately while HTP compiles/loads cached graphs.
+        val gen = vioGen.incrementAndGet()
         Thread({
-            if (destroyed) return@Thread
+            if (destroyed || paused || vioGen.get() != gen) return@Thread
             try {
                 val runner = VioRunner(this, stereoVioCam)
+                if (destroyed || paused || vioGen.get() != gen) {
+                    runner.release()
+                    return@Thread
+                }
                 runner.start(camHandler ?: Handler(mainLooper))
                 runner.tracking = true
                 synchronized(vioLock) {
-                    if (destroyed) {
+                    if (destroyed || paused || vioGen.get() != gen) {
                         runner.release()
                     } else {
                         vio?.release()
@@ -517,6 +577,7 @@ class TrackingSelfTestActivity : Activity() {
     }
 
     private fun releaseVio() {
+        vioGen.incrementAndGet()
         val old = synchronized(vioLock) {
             val v = vio
             vio = null
@@ -526,25 +587,31 @@ class TrackingSelfTestActivity : Activity() {
         hasVioPose = false
         prevLgFeat = null
         prevLgY = null
+        curLgY = null
         lgPairData = null
+        lastLgFeatTs = 0L
     }
 
     private fun scheduleCameraRetry(reason: String) {
-        if (destroyed || retryPending || cameraRetries >= 10) {
+        if (destroyed || paused || retryPending || cameraRetries >= 10) {
             Log.e(TAG, "self-test camera unavailable: $reason")
             return
         }
         retryPending = true
         cameraRetries++
         Log.w(TAG, "self-test camera retry $cameraRetries: $reason")
-        camHandler?.postDelayed({
+        val r = Runnable {
             retryPending = false
-            if (!destroyed) openCamera()
-        }, 1200)
+            cameraRetryRunnable = null
+            if (!destroyed && !paused) openCamera()
+        }
+        cameraRetryRunnable = r
+        camHandler?.postDelayed(r, 1200)
     }
 
     private fun openCamera() {
-        if (destroyed || device != null) return
+        if (destroyed || paused || device != null || cameraOpening) return
+        cameraOpening = true
         val mgr = getSystemService(CameraManager::class.java)
         val settings = AppSettings.load(this)
         val rig = stereoRig
@@ -554,6 +621,7 @@ class TrackingSelfTestActivity : Activity() {
             mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
         }
         if (camId == null) {
+            cameraOpening = false
             scheduleCameraRetry("no back camera")
             return
         }
@@ -577,6 +645,11 @@ class TrackingSelfTestActivity : Activity() {
         }
         uwSize = if (stereoActive) rig!!.uwAnalysisSize else Size(640, 480)
 
+        try { wideReader?.close() } catch (_: Exception) {}
+        try { uwReader?.close() } catch (_: Exception) {}
+        wideReader = null
+        uwReader = null
+
         val wr = ImageReader.newInstance(wideSize.width, wideSize.height, ImageFormat.YUV_420_888, 4)
         wideReader = wr
         wr.setOnImageAvailableListener({ ir -> onSensorImage(ir, isUw = false) }, camHandler)
@@ -591,8 +664,10 @@ class TrackingSelfTestActivity : Activity() {
         try {
             mgr.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
-                    if (destroyed) {
+                    cameraOpening = false
+                    if (destroyed || paused) {
                         runCatching { d.close() }
+                        closeCamera()
                         return
                     }
                     device = d
@@ -601,21 +676,25 @@ class TrackingSelfTestActivity : Activity() {
                 }
 
                 override fun onDisconnected(d: CameraDevice) {
+                    cameraOpening = false
                     runCatching { d.close() }
-                    device = null
-                    scheduleCameraRetry("camera disconnected")
+                    if (device === d) device = null
+                    if (!destroyed && !paused) scheduleCameraRetry("camera disconnected")
                 }
 
                 override fun onError(d: CameraDevice, error: Int) {
+                    cameraOpening = false
                     Log.e(TAG, "self-test camera error $error")
                     runCatching { d.close() }
-                    device = null
-                    if (error != CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
+                    if (device === d) device = null
+                    if (!destroyed && !paused && error != CameraDevice.StateCallback.ERROR_CAMERA_DISABLED) {
                         scheduleCameraRetry("camera error $error")
                     }
                 }
             }, camHandler)
         } catch (e: Exception) {
+            cameraOpening = false
+            closeCamera()
             Log.e(TAG, "self-test openCamera failed", e)
             scheduleCameraRetry("openCamera exception")
         }
@@ -640,8 +719,8 @@ class TrackingSelfTestActivity : Activity() {
                     Log.i(TAG, "Self-test session active: wide=${wideSize.width}x${wideSize.height}" +
                         (if (uwr != null) " + uw=${uwSize.width}x${uwSize.height}" else " (1-cam)") +
                         " ae=${if (useAutoExposure) "AUTO" else "LASER"}")
-                    if (creReady && rig != null) {
-                        creExec.execute { configureCreRectify(rig) }
+                    if (creReady && rig != null && !destroyed && !creExec.isShutdown) {
+                        runCatching { creExec.execute { configureCreRectify(rig) } }
                     }
                 }
 
@@ -763,8 +842,8 @@ class TrackingSelfTestActivity : Activity() {
                     uwStreamCrop = uc
                     loggedPhysicalCrops = true
                     Log.i(TAG, "Self-test physical crops: logical=$logCrop z=$logZoom wide=$wc uw=$uc")
-                    if (creReady) {
-                        creExec.execute { configureCreRectify(rig) }
+                    if (creReady && !destroyed && !creExec.isShutdown) {
+                        runCatching { creExec.execute { configureCreRectify(rig) } }
                     }
                 }
             }
@@ -775,6 +854,10 @@ class TrackingSelfTestActivity : Activity() {
     }
 
     private fun closeCamera() {
+        cameraRetryRunnable?.let { camHandler?.removeCallbacks(it) }
+        cameraRetryRunnable = null
+        retryPending = false
+        cameraOpening = false
         try { session?.close() } catch (_: Exception) {}
         try { device?.close() } catch (_: Exception) {}
         try { wideReader?.close() } catch (_: Exception) {}
@@ -866,48 +949,56 @@ class TrackingSelfTestActivity : Activity() {
         }
 
         // Dispatch async CREStereo inference whenever enabled and both Wide + UW frames are paired.
-        if (creEnabled && creReady && pairedWide != null && pairedUw != null) {
+        if (!destroyed && !creExec.isShutdown && creEnabled && creReady && pairedWide != null && pairedUw != null) {
             val dtMs = abs(pairedWide.timestampNs - pairedUw.timestampNs) * 1e-6
             if (dtMs <= 45.0 && creBusy.compareAndSet(false, true)) {
-                creExec.execute {
-                    try {
-                        val out = CreStereoRunner.infer(
-                            pairedWide.y, pairedWide.u, pairedWide.v,
-                            pairedWide.yStride, pairedWide.uvStride, pairedWide.uvPixStride,
-                            pairedUw.y, pairedUw.u, pairedUw.v,
-                            pairedUw.yStride, pairedUw.uvStride, pairedUw.uvPixStride,
-                        )
-                        if (out != null) {
-                            creBackend = CreStereoRunner.backendName()
-                            lastCreOutput = out
-                            creFrameCount++
-                            creStatus = String.format(
-                                Locale.US, "[%s] %.0fms (rect %.1fms) · center %.1fcm · med %.1fcm · %.0f%%",
-                                creBackend, out.inferMs, out.rectifyMs,
-                                out.centerDepthM * 100.0, out.medianDepthM * 100.0, out.validPct,
+                try {
+                    creExec.execute {
+                        try {
+                            val out = CreStereoRunner.infer(
+                                pairedWide.y, pairedWide.u, pairedWide.v,
+                                pairedWide.yStride, pairedWide.uvStride, pairedWide.uvPixStride,
+                                pairedUw.y, pairedUw.u, pairedUw.v,
+                                pairedUw.yStride, pairedUw.uvStride, pairedUw.uvPixStride,
                             )
+                            if (out != null) {
+                                creBackend = CreStereoRunner.backendName()
+                                lastCreOutput = out
+                                creFrameCount++
+                                creStatus = String.format(
+                                    Locale.US, "[%s] %.0fms (rect %.1fms) · center %.1fcm · med %.1fcm · %.0f%%",
+                                    creBackend, out.inferMs, out.rectifyMs,
+                                    out.centerDepthM * 100.0, out.medianDepthM * 100.0, out.validPct,
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "CREStereo infer failed", t)
+                        } finally {
+                            creBusy.set(false)
                         }
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "CREStereo infer failed", t)
-                    } finally {
-                        creBusy.set(false)
                     }
+                } catch (_: RejectedExecutionException) {
+                    creBusy.set(false)
                 }
             }
         }
 
         // Render preview + telemetry at UI cadence on background render executor.
-        if (!isUw && renderBusy.compareAndSet(false, true)) {
+        if (!destroyed && !renderExec.isShutdown && !isUw && renderBusy.compareAndSet(false, true)) {
             val wSnap = pairedWide ?: snap
             val uSnap = pairedUw
-            renderExec.execute {
-                try {
-                    renderFrameAndHud(wSnap, uSnap)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "self-test render failed", t)
-                } finally {
-                    renderBusy.set(false)
+            try {
+                renderExec.execute {
+                    try {
+                        renderFrameAndHud(wSnap, uSnap)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "self-test render failed", t)
+                    } finally {
+                        renderBusy.set(false)
+                    }
                 }
+            } catch (_: RejectedExecutionException) {
+                renderBusy.set(false)
             }
         }
     }
@@ -922,6 +1013,12 @@ class TrackingSelfTestActivity : Activity() {
             val fts = v.lastFeatureTimestampNs
             if (feat != null && feat.isNotEmpty() && fts != lastLgFeatTs) {
                 lastLgFeatTs = fts
+                // Capture paired Y images strictly when feature packet advances so LG lines stay aligned.
+                val y640 = VioRunner.bilinearDownsampleY(vioSnap.y, vioSnap.yStride, vioSnap.width, vioSnap.height, 640, 480)
+                prevLgY = curLgY
+                curLgY = y640
+                prevLgW = 640
+                prevLgH = 480
                 val n = feat[0].toInt()
                 if (n > 0 && feat.size >= 1 + n * 2 + n * 64) {
                     val curKp = feat.copyOfRange(1, 1 + n * 2)
@@ -966,13 +1063,8 @@ class TrackingSelfTestActivity : Activity() {
             }
         }
 
-        // Save compact 640x480 Y copy for LG side-by-side prev frame.
-        val y640 = VioRunner.bilinearDownsampleY(vioSnap.y, vioSnap.yStride, vioSnap.width, vioSnap.height, 640, 480)
-        prevLgY = y640
-        prevLgW = 640
-        prevLgH = 480
-
-        // Record CSV row.
+        // Record CSV row (snapshot volatile VIO position once for consistent XYZ across CSV + HUD).
+        val vioPos = lastVioPos
         val cre = lastCreOutput
         val modeTag = if (v?.stereoVioCamera != null) "2cam_uw" else "1cam_wide"
         val vioInit = if (v?.initialized == true) 1 else 0
@@ -981,17 +1073,19 @@ class TrackingSelfTestActivity : Activity() {
         val kpN = v?.lastDetN ?: 0
         val gyroDeg = gyroAngle * 180.0 / Math.PI
         runCatching {
-            csv?.write(
-                String.format(
-                    Locale.US,
-                    "%d,%d,%s,%d,%.4f,%.4f,%.4f,%.4f,%.3f,%d,%d,%.1f,%.1f,%.4f,%.1f,%.2f\n",
-                    saved, wide.timestampNs, modeTag, vioInit,
-                    lastVioPos[0], lastVioPos[1], lastVioPos[2],
-                    pathM, speedMps, kpN, lgPairs, lgMs,
-                    cre?.inferMs ?: 0.0, cre?.centerDepthM ?: 0.0, cre?.validPct ?: 0.0, gyroDeg,
-                ).toByteArray(),
-            )
-            if (++saved % 15 == 0) csv?.flush()
+            synchronized(csvLock) {
+                csv?.write(
+                    String.format(
+                        Locale.US,
+                        "%d,%d,%s,%d,%.4f,%.4f,%.4f,%.4f,%.3f,%d,%d,%.1f,%.1f,%.4f,%.1f,%.2f\n",
+                        saved, wide.timestampNs, modeTag, vioInit,
+                        vioPos[0], vioPos[1], vioPos[2],
+                        pathM, speedMps, kpN, lgPairs, lgMs,
+                        cre?.inferMs ?: 0.0, cre?.centerDepthM ?: 0.0, cre?.validPct ?: 0.0, gyroDeg,
+                    ).toByteArray(),
+                )
+                if (++saved % 15 == 0) csv?.flush()
+            }
         }
 
         val rig = stereoRig
@@ -1005,7 +1099,7 @@ class TrackingSelfTestActivity : Activity() {
                 v == null -> "STARTING..."
                 v.initialized -> String.format(
                     Locale.US, "TRACKING  pos=(%.2f,%.2f,%.2f)m  path=%.2fm  v=%.2fm/s",
-                    lastVioPos[0], lastVioPos[1], lastVioPos[2], pathM, speedMps,
+                    vioPos[0], vioPos[1], vioPos[2], pathM, speedMps,
                 )
                 v.initReadyToMove() -> "INIT (move phone gently)"
                 else -> "INIT (hold / move for parallax)"
@@ -1158,7 +1252,12 @@ class TrackingSelfTestActivity : Activity() {
 
         val w = 320
         val h = 240
-        val curY = VioRunner.bilinearDownsampleY(curSnap.y, curSnap.yStride, curSnap.width, curSnap.height, w, h)
+        val curSrc = curLgY
+        val curY = if (curSrc != null && prevLgW > 0 && prevLgH > 0) {
+            VioRunner.bilinearDownsampleY(curSrc, prevLgW, prevLgW, prevLgH, w, h)
+        } else {
+            VioRunner.bilinearDownsampleY(curSnap.y, curSnap.yStride, curSnap.width, curSnap.height, w, h)
+        }
         val prevSmall = VioRunner.bilinearDownsampleY(prev, prevLgW, prevLgW, prevLgH, w, h)
 
         val bmp = Bitmap.createBitmap(w * 2, h, Bitmap.Config.ARGB_8888)
@@ -1192,7 +1291,11 @@ class TrackingSelfTestActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 9 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            camHandler?.post { discoverAndStart() }
+            camHandler?.post {
+                if (!destroyed && !paused && device == null && !cameraOpening) {
+                    discoverAndStart()
+                }
+            }
         }
     }
 

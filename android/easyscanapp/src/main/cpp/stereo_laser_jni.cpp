@@ -119,36 +119,58 @@ inline double evalLaserScoreYuv(double yv, double uVal, double vVal, int mode) {
   if (mode == MODE_GREEN) {
     if (g == mx && c > 0.0 && 510.0 * c >= 100.0 * mx) chromaScore = c;
   } else if (mode == MODE_AUTO) {
-    if ((r == mx || g == mx) && c > 0.0 && 510.0 * c >= 100.0 * mx) chromaScore = c;
+    if (c > 0.0 && 510.0 * c >= 100.0 * mx) {
+      if (g == mx) {
+        chromaScore = c;
+      } else if (r == mx && ((g >= b && 60.0 * (g - b) < 18.0 * c) ||
+                             (g < b && (r >= 165.0 || 10.0 * (r - b) >= 3.0 * c)))) {
+        chromaScore = c;
+      }
+    }
   } else {
-    if (r == mx && c > 0.0 && 510.0 * c >= 100.0 * mx && (g < b || 60.0 * (g - b) < 35.0 * c)) {
+    if (r == mx && c > 0.0 && 510.0 * c >= 100.0 * mx &&
+        ((g >= b && 60.0 * (g - b) < 18.0 * c) ||
+         (g < b && (r >= 165.0 || 10.0 * (r - b) >= 3.0 * c)))) {
       chromaScore = c;
     }
   }
   double whiteCoreBoost = 0.0;
   if (yv >= 215.0) {
     double bias = 0.0;
+    bool satCore = false;
     if (mode == MODE_GREEN) {
       bias = std::max(0.0, g - std::max(r, b));
+      satCore = (yv >= 242.0 && g >= 240.0 && g >= r && g >= b);
     } else if (mode == MODE_AUTO) {
-      bias = std::max(0.0, std::max(r - std::min(g, b), g - std::min(r, b)));
+      bias = std::max(0.0, std::max(r - std::max(g, b), g - std::max(r, b)));
+      satCore = (yv >= 242.0 && ((r >= 240.0 && r >= g && r >= b) ||
+                                 (g >= 240.0 && g >= r && g >= b)));
     } else {
-      bias = std::max(0.0, r - std::min(g, b));
+      bias = std::max(0.0, r - std::max(g, b));
+      satCore = (yv >= 242.0 && r >= 240.0 && r >= g && r >= b);
     }
-    if (bias >= 8.0 || yv >= 242.0) whiteCoreBoost = std::max(0.0, yv - 160.0);
+    if (bias >= 8.0 || satCore) {
+      whiteCoreBoost = std::max(0.0, yv - 160.0);
+    }
   }
   return std::max(chromaScore, whiteCoreBoost);
 }
 
+struct FastLaserSample {
+  int score;
+  int chroma;
+  int yv;
+};
+
 // Pure-integer fixed-point BT.601 laser score for the coarse epipolar scan (~5x faster than double+lround).
-inline int sampleLaserScoreFast(const UwFrameView &uw, double fx, double fy, int mode) {
+inline FastLaserSample sampleLaserFastFull(const UwFrameView &uw, double fx, double fy, int mode) {
   const int xi = (int)(fx + 0.5);
   const int yi = (int)(fy + 0.5);
-  if (xi < 0 || xi >= uw.w || yi < 0 || yi >= uw.h) return 0;
+  if (xi < 0 || xi >= uw.w || yi < 0 || yi >= uw.h) return {0, 0, 0};
   const int yIdx = yi * uw.yStride + xi;
-  if (yIdx >= uw.yLen) return 0;
+  if (yIdx < 0 || yIdx >= uw.yLen) return {0, 0, 0};
   const int uvIdx = (yi >> 1) * uw.uvStride + (xi >> 1) * uw.uvPixStride;
-  if (uvIdx >= uw.uLen || uvIdx >= uw.vLen) return 0;
+  if (uvIdx < 0 || uvIdx >= uw.uLen || uvIdx >= uw.vLen) return {0, 0, 0};
 
   const int yv = uw.y[yIdx];
   const int cb = (int)uw.u[uvIdx] - 128;
@@ -169,31 +191,50 @@ inline int sampleLaserScoreFast(const UwFrameView &uw, double fx, double fy, int
     if (mode == MODE_GREEN) {
       if (g == mx) chromaScore = c;
     } else if (mode == MODE_AUTO) {
-      if (r == mx || g == mx) chromaScore = c;
+      if (g == mx) {
+        chromaScore = c;
+      } else if (r == mx && ((g >= b && 60 * (g - b) < 18 * c) ||
+                             (g < b && (r >= 165 || 10 * (r - b) >= 3 * c)))) {
+        chromaScore = c;
+      }
     } else {
-      if (r == mx && (g < b || 60 * (g - b) < 35 * c)) chromaScore = c;
+      if (r == mx && ((g >= b && 60 * (g - b) < 18 * c) ||
+                      (g < b && (r >= 165 || 10 * (r - b) >= 3 * c)))) {
+        chromaScore = c;
+      }
     }
   }
   int whiteCoreBoost = 0;
   if (yv >= 215) {
     int bias = 0;
+    bool satCore = false;
     if (mode == MODE_GREEN) {
       const int rb = r > b ? r : b;
       bias = g > rb ? (g - rb) : 0;
+      satCore = (yv >= 242 && g >= 240 && g >= r && g >= b);
     } else if (mode == MODE_AUTO) {
-      const int gb = g < b ? g : b;
-      const int rb = r < b ? r : b;
+      const int gb = g > b ? g : b;
+      const int rb = r > b ? r : b;
       const int b1 = r > gb ? (r - gb) : 0;
       const int b2 = g > rb ? (g - rb) : 0;
       bias = b1 > b2 ? b1 : b2;
+      satCore = (yv >= 242 && ((r >= 240 && r >= g && r >= b) ||
+                               (g >= 240 && g >= r && g >= b)));
     } else {
-      const int gb = g < b ? g : b;
+      const int gb = g > b ? g : b;
       bias = r > gb ? (r - gb) : 0;
+      satCore = (yv >= 242 && r >= 240 && r >= g && r >= b);
     }
-    if (bias >= 8 || yv >= 242) whiteCoreBoost = yv - 160;
+    if (bias >= 8 || satCore) {
+      whiteCoreBoost = yv - 160;
+    }
   }
   const int sc = chromaScore > whiteCoreBoost ? chromaScore : whiteCoreBoost;
-  return sc > 255 ? 255 : sc;
+  return {sc > 255 ? 255 : sc, chromaScore > 255 ? 255 : chromaScore, yv};
+}
+
+inline int sampleLaserScoreFast(const UwFrameView &uw, double fx, double fy, int mode) {
+  return sampleLaserFastFull(uw, fx, fy, mode).score;
 }
 
 // Exact bilinear luma Y sample for <0.05 px sub-pixel peak refinement.
@@ -250,6 +291,63 @@ inline double sampleLaserScoreFloat(const UwFrameView &uw, double fx, double fy,
   return evalLaserScoreYuv(yv, uVal, vVal, mode);
 }
 
+inline void rodrigues3(double rx, double ry, double rz, double *out9) {
+  const double theta = std::sqrt(rx * rx + ry * ry + rz * rz);
+  if (theta < 1e-9) {
+    out9[0] = 1.0; out9[1] = -rz; out9[2] = ry;
+    out9[3] = rz;  out9[4] = 1.0; out9[5] = -rx;
+    out9[6] = -ry; out9[7] = rx;  out9[8] = 1.0;
+    return;
+  }
+  const double kx = rx / theta, ky = ry / theta, kz = rz / theta;
+  const double c = std::cos(theta), s = std::sin(theta), c1 = 1.0 - c;
+  out9[0] = c + kx * kx * c1;      out9[1] = kx * ky * c1 - kz * s; out9[2] = kx * kz * c1 + ky * s;
+  out9[3] = ky * kx * c1 + kz * s; out9[4] = c + ky * ky * c1;      out9[5] = ky * kz * c1 - kx * s;
+  out9[6] = kz * kx * c1 - ky * s; out9[7] = kz * ky * c1 + kx * s; out9[8] = c + kz * kz * c1;
+}
+
+inline void compensateSyncTransformSe3(
+    const double *tUwW, double dtSec,
+    const double *omegaW, const double *velW,
+    double *out16) {
+  if (!std::isfinite(dtSec) || std::fabs(dtSec) < 1e-6 || std::fabs(dtSec) > 0.05) {
+    std::copy(tUwW, tUwW + 16, out16);
+    return;
+  }
+  double drT[9];
+  rodrigues3(-omegaW[0] * dtSec, -omegaW[1] * dtSec, -omegaW[2] * dtSec, drT);
+  double rEff[9];
+  for (int r = 0; r < 3; ++r) {
+    const double a0 = tUwW[r * 4 + 0];
+    const double a1 = tUwW[r * 4 + 1];
+    const double a2 = tUwW[r * 4 + 2];
+    for (int c = 0; c < 3; ++c) {
+      rEff[r * 3 + c] = a0 * drT[0 * 3 + c] + a1 * drT[1 * 3 + c] + a2 * drT[2 * 3 + c];
+    }
+  }
+  const double sx = velW[0] * dtSec;
+  const double sy = velW[1] * dtSec;
+  const double sz = velW[2] * dtSec;
+  out16[0] = rEff[0]; out16[1] = rEff[1]; out16[2] = rEff[2];
+  out16[3] = tUwW[3] - (rEff[0] * sx + rEff[1] * sy + rEff[2] * sz);
+  out16[4] = rEff[3]; out16[5] = rEff[4]; out16[6] = rEff[5];
+  out16[7] = tUwW[7] - (rEff[3] * sx + rEff[4] * sy + rEff[5] * sz);
+  out16[8] = rEff[6]; out16[9] = rEff[7]; out16[10] = rEff[8];
+  out16[11] = tUwW[11] - (rEff[6] * sx + rEff[7] * sy + rEff[8] * sz);
+  out16[12] = 0.0; out16[13] = 0.0; out16[14] = 0.0; out16[15] = 1.0;
+}
+
+inline void invertSe3(const double *m, double *inv) {
+  inv[0] = m[0]; inv[1] = m[4]; inv[2]  = m[8];
+  inv[4] = m[1]; inv[5] = m[5]; inv[6]  = m[9];
+  inv[8] = m[2]; inv[9] = m[6]; inv[10] = m[10];
+  const double tx = m[3], ty = m[7], tz = m[11];
+  inv[3]  = -(inv[0] * tx + inv[1] * ty + inv[2]  * tz);
+  inv[7]  = -(inv[4] * tx + inv[5] * ty + inv[6]  * tz);
+  inv[11] = -(inv[8] * tx + inv[9] * ty + inv[10] * tz);
+  inv[12] = 0.0; inv[13] = 0.0; inv[14] = 0.0; inv[15] = 1.0;
+}
+
 inline double triangulateTwoRays(
     double d1x, double d1y, double d1z,
     double c2x, double c2y, double c2z,
@@ -274,6 +372,224 @@ inline double triangulateTwoRays(
   return std::sqrt(ex * ex + ey * ey + ez * ez);
 }
 
+inline bool locateUwLaserPeak(
+    double dxW, double dyW, double zMinM, double zMaxM,
+    const double *tUwW, const CamModel &uwCam,
+    const UwFrameView &uw, int mode,
+    double &outUUw, double &outVUw) {
+  double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
+  if (!projectWideRayPointToUw(dxW, dyW, zMinM, tUwW, uwCam, nearU, nearV)) return false;
+  if (!projectWideRayPointToUw(dxW, dyW, zMaxM, tUwW, uwCam, farU, farV)) return false;
+
+  const double segDx = farU - nearU;
+  const double segDy = farV - nearV;
+  const double segLen = std::sqrt(segDx * segDx + segDy * segDy);
+  if (!std::isfinite(segLen) || segLen < 0.5 || segLen > 240.0) return false;
+
+  const double ux = segDx / segLen;
+  const double uy = segDy / segLen;
+  const double px = -uy;
+  const double py = ux;
+
+  const int steps = std::clamp((int)std::lround(segLen), 4, 180);
+  const double invSteps = 1.0 / (double)steps;
+  const bool unitSteps = (segLen >= 3.5);
+
+  int scores[184];
+  int perps[184];
+  int chromas[184];
+  int lumas[184];
+  int lumaPerps[184];
+  bool bracketedCore[184];
+
+  for (int s = 0; s <= steps; ++s) {
+    const double frac = s * invSteps;
+    const double bx = nearU + segDx * frac;
+    const double by = nearV + segDy * frac;
+    int localBest = 0;
+    int localP = 0;
+    int localChroma = 0;
+    int localY = 0;
+    int localYP = 0;
+    for (int po = -1; po <= 1; ++po) {
+      const double fx = bx + px * po;
+      const double fy = by + py * po;
+      if (fx < 1.0 || fx >= uw.w - 2.0 || fy < 1.0 || fy >= uw.h - 2.0) continue;
+      const FastLaserSample smp = sampleLaserFastFull(uw, fx, fy, mode);
+      if (smp.score > localBest) {
+        localBest = smp.score;
+        localP = po;
+      }
+      if (smp.chroma > localChroma) localChroma = smp.chroma;
+      if (smp.yv > localY) {
+        localY = smp.yv;
+        localYP = po;
+      }
+    }
+    scores[s] = localBest;
+    perps[s] = localP;
+    chromas[s] = localChroma;
+    lumas[s] = localY;
+    lumaPerps[s] = localYP;
+    bracketedCore[s] = false;
+  }
+
+  // Chroma-bracketed white-hot laser core boost (P1-29):
+  // Score saturated white-hot cores (Y >= 215) bracketed on both sides by laser-chroma halos
+  // ABOVE flanking halos (255 + (Y - 215)) so peak search locks onto the true beam center
+  // rather than +-1.5..2 px side halos (preventing 10-43 mm stereo depth bias).
+  for (int s = 0; s <= steps; ++s) {
+    if (lumas[s] < 215) continue;
+    const double bx = nearU + segDx * (s * invSteps) + px * lumaPerps[s];
+    const double by = nearV + segDy * (s * invSteps) + py * lumaPerps[s];
+    bool hasLeftChroma = false;
+    for (int d = 1; d <= 4; ++d) {
+      if (unitSteps && s - d >= 0) {
+        if (chromas[s - d] >= MIN_UW_PEAK_SCORE) { hasLeftChroma = true; break; }
+      } else {
+        const double lx = bx - ux * d;
+        const double ly = by - uy * d;
+        if (lx >= 1.0 && lx < uw.w - 2.0 && ly >= 1.0 && ly < uw.h - 2.0 &&
+            sampleLaserFastFull(uw, lx, ly, mode).chroma >= MIN_UW_PEAK_SCORE) {
+          hasLeftChroma = true;
+          break;
+        }
+      }
+    }
+    if (!hasLeftChroma) continue;
+    bool hasRightChroma = false;
+    for (int d = 1; d <= 4; ++d) {
+      if (unitSteps && s + d <= steps) {
+        if (chromas[s + d] >= MIN_UW_PEAK_SCORE) { hasRightChroma = true; break; }
+      } else {
+        const double rx = bx + ux * d;
+        const double ry = by + uy * d;
+        if (rx >= 1.0 && rx < uw.w - 2.0 && ry >= 1.0 && ry < uw.h - 2.0 &&
+            sampleLaserFastFull(uw, rx, ry, mode).chroma >= MIN_UW_PEAK_SCORE) {
+          hasRightChroma = true;
+          break;
+        }
+      }
+    }
+    if (!hasRightChroma) continue;
+    const int coreScore = 255 + (lumas[s] - 215);
+    if (coreScore > scores[s]) {
+      scores[s] = coreScore;
+      perps[s] = lumaPerps[s];
+    }
+    bracketedCore[s] = true;
+  }
+
+  int bestScore = 0;
+  int bestStep = -1;
+  for (int s = 0; s <= steps; ++s) {
+    if (scores[s] > bestScore) {
+      bestScore = scores[s];
+      bestStep = s;
+    }
+  }
+  if (bestStep < 0 || bestScore < MIN_UW_PEAK_SCORE) return false;
+
+  // Center on flat-top plateau midpoint (critical for 2-5 px saturated white cores).
+  const bool isBracketedWhiteCore = bracketedCore[bestStep];
+  int pLo = bestStep, pHi = bestStep;
+  while (pLo > 0 && scores[pLo - 1] >= bestScore - 2) --pLo;
+  while (pHi < steps && scores[pHi + 1] >= bestScore - 2) ++pHi;
+  const double centerStep = 0.5 * (double)(pLo + pHi);
+  const int bestPerp = perps[(pLo + pHi) / 2];
+
+  int coreLo = pLo, coreHi = pHi;
+  if (isBracketedWhiteCore) {
+    while (coreLo > 0 && bracketedCore[coreLo - 1]) --coreLo;
+    while (coreHi < steps && bracketedCore[coreHi + 1]) ++coreHi;
+  }
+
+  const int coreHalf = (coreHi - coreLo + 1) / 2;
+  const int shOff = std::max(4, std::min(12, std::max(steps / 3, coreHalf + 4)));
+  const double peakFx = nearU + segDx * (centerStep * invSteps) + px * bestPerp;
+  const double peakFy = nearV + segDy * (centerStep * invSteps) + py * bestPerp;
+  const int centerIdx = std::clamp((int)std::lround(centerStep), 0, steps);
+
+  int leftSh = 0;
+  if (unitSteps && centerIdx - shOff >= 0) {
+    leftSh = scores[centerIdx - shOff];
+  } else {
+    const double lx = peakFx - ux * shOff;
+    const double ly = peakFy - uy * shOff;
+    if (lx >= 1.0 && lx < uw.w - 2.0 && ly >= 1.0 && ly < uw.h - 2.0) {
+      leftSh = sampleLaserScoreFast(uw, lx, ly, mode);
+    }
+  }
+  int rightSh = 0;
+  if (unitSteps && centerIdx + shOff <= steps) {
+    rightSh = scores[centerIdx + shOff];
+  } else {
+    const double rx = peakFx + ux * shOff;
+    const double ry = peakFy + uy * shOff;
+    if (rx >= 1.0 && rx < uw.w - 2.0 && ry >= 1.0 && ry < uw.h - 2.0) {
+      rightSh = sampleLaserScoreFast(uw, rx, ry, mode);
+    }
+  }
+  const int maxSh = std::max(leftSh, rightSh);
+  if (bestScore - maxSh < MIN_UW_CONTRAST || maxSh > (int)((float)bestScore * MAX_SHOULDER_RATIO)) {
+    return false;
+  }
+
+  const double peakY = sampleLumaBilinear(uw, peakFx, peakFy);
+  const double leftY = sampleLumaBilinear(uw, peakFx - ux * shOff, peakFy - uy * shOff);
+  const double rightY = sampleLumaBilinear(uw, peakFx + ux * shOff, peakFy + uy * shOff);
+  const double shoulderY = std::max(leftY, rightY);
+  const double lumaRise = peakY - shoulderY;
+  // Keep real laser cores consistently on full-res luma Y (12+ luma rise, or >=4 on bracketed white core)
+  // so pixels do not toggle between 1x1 Y and 2x2 subsampled chroma across the stripe (+14 mm phase jumps).
+  const bool useFullResLuma = (lumaRise >= 12.0) || (isBracketedWhiteCore && lumaRise >= 4.0);
+
+  double subStep = centerStep;
+  if (isBracketedWhiteCore && !useFullResLuma) {
+    subStep = 0.5 * (double)(coreLo + coreHi);
+  } else {
+    const double floorVal = useFullResLuma
+        ? (shoulderY + lumaRise * 0.25)
+        : std::max((double)maxSh, (double)bestScore * 0.35);
+    const double halfWinSteps = isBracketedWhiteCore
+        ? std::clamp(0.5 * (double)(coreHi - coreLo) + 2.0, 2.0, 6.0)
+        : 2.0;
+    const int qMax = std::clamp((int)std::lround(halfWinSteps * 4.0), 8, 24);
+
+    double wSum = 0.0;
+    double sSum = 0.0;
+    auto accumAtQ = [&](int q) -> bool {
+      const double st = centerStep + q * 0.25;
+      if (st < 0.0 || st > (double)steps) return false;
+      const double frac = st * invSteps;
+      const double fx = nearU + segDx * frac + px * bestPerp;
+      const double fy = nearV + segDy * frac + py * bestPerp;
+      if (fx < 1.0 || fx >= uw.w - 2.0 || fy < 1.0 || fy >= uw.h - 2.0) return false;
+      const double sc = useFullResLuma
+          ? sampleLumaBilinear(uw, fx, fy)
+          : sampleLaserScoreFloat(uw, fx, fy, mode);
+      const double w = sc - floorVal;
+      if (w <= 0.0) return false;
+      wSum += w;
+      sSum += w * st;
+      return true;
+    };
+    accumAtQ(0);
+    for (int q = -1; q >= -qMax; --q) {
+      if (!accumAtQ(q) && wSum > 0.0) break;
+    }
+    for (int q = 1; q <= qMax; ++q) {
+      if (!accumAtQ(q) && wSum > 0.0) break;
+    }
+    if (wSum <= 1e-6) return false;
+    subStep = sSum / wSum;
+  }
+
+  outUUw = nearU + segDx * (subStep * invSteps) + px * bestPerp;
+  outVUw = nearV + segDy * (subStep * invSteps) + py * bestPerp;
+  return true;
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -294,15 +610,22 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
       !tUwFromWide16J || !tWideFromUw16J || !outPtsMmJ || wideCount <= 0) {
     return 0;
   }
+  if (uwYStride <= 0 || uwUvStride <= 0 || uwUvPixStride <= 0 ||
+      !std::isfinite(zMinM) || !std::isfinite(zMaxM) || zMinM <= 0.01 || zMaxM <= zMinM) {
+    return 0;
+  }
   const jsize widePxLen = env->GetArrayLength(widePxJ);
   if (wideOffset < 0 || wideOffset + wideCount * 2 > widePxLen) return 0;
-  if (env->GetArrayLength(wideCam11J) < 11 || env->GetArrayLength(uwCam11J) < 11) return 0;
+  const jsize wideCamLen = env->GetArrayLength(wideCam11J);
+  if (wideCamLen < 11 || env->GetArrayLength(uwCam11J) < 11) return 0;
   if (env->GetArrayLength(tUwFromWide16J) < 16 || env->GetArrayLength(tWideFromUw16J) < 16) return 0;
   if (env->GetArrayLength(outPtsMmJ) < wideCount * 3) return 0;
   const bool wantIdx = (outWideIdxJ != nullptr && env->GetArrayLength(outWideIdxJ) >= wideCount);
 
-  double wCamArr[11], uCamArr[11], tUwW[16], tWU[16];
-  env->GetDoubleArrayRegion(wideCam11J, 0, 11, wCamArr);
+  double wCamArr[19] = {0.0};
+  double uCamArr[11], tUwW[16], tWU[16];
+  const jsize wideCopyLen = wideCamLen >= 19 ? 19 : 11;
+  env->GetDoubleArrayRegion(wideCam11J, 0, wideCopyLen, wCamArr);
   env->GetDoubleArrayRegion(uwCam11J, 0, 11, uCamArr);
   env->GetDoubleArrayRegion(tUwFromWide16J, 0, 16, tUwW);
   env->GetDoubleArrayRegion(tWideFromUw16J, 0, 16, tWU);
@@ -312,6 +635,28 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
   wideCam.load(wCamArr);
   uwCam.load(uCamArr);
   if (wideCam.fx <= 10.0 || uwCam.fx <= 10.0 || uwW < 4 || uwH < 4) return 0;
+
+  // Optional differential Wide<->UW rolling-shutter parameters packed in wideCam11[11..18]:
+  // [wideSkewSec, uwSkewSec, wx, wy, wz, vx, vy, vz].
+  bool hasDiffRs = false;
+  double wideSkewSec = 0.0, uwSkewSec = 0.0;
+  double omegaW[3] = {0.0, 0.0, 0.0};
+  double velW[3] = {0.0, 0.0, 0.0};
+  if (wideCopyLen >= 19) {
+    wideSkewSec = wCamArr[11];
+    uwSkewSec = wCamArr[12];
+    omegaW[0] = wCamArr[13]; omegaW[1] = wCamArr[14]; omegaW[2] = wCamArr[15];
+    velW[0] = wCamArr[16]; velW[1] = wCamArr[17]; velW[2] = wCamArr[18];
+    const bool allFin = std::isfinite(wideSkewSec) && std::isfinite(uwSkewSec) &&
+        std::isfinite(omegaW[0]) && std::isfinite(omegaW[1]) && std::isfinite(omegaW[2]) &&
+        std::isfinite(velW[0]) && std::isfinite(velW[1]) && std::isfinite(velW[2]);
+    const bool skewOk = (std::fabs(wideSkewSec) >= 1e-4 || std::fabs(uwSkewSec) >= 1e-4) &&
+        std::fabs(wideSkewSec) <= 0.05 && std::fabs(uwSkewSec) <= 0.05;
+    const bool twistNonZero =
+        (omegaW[0] * omegaW[0] + omegaW[1] * omegaW[1] + omegaW[2] * omegaW[2] > 1e-8) ||
+        (velW[0] * velW[0] + velW[1] * velW[1] + velW[2] * velW[2] > 1e-8);
+    hasDiffRs = allFin && skewOk && twistNonZero && wideCam.h > 1 && uwH > 1;
+  }
 
   std::vector<float> widePx((size_t)wideCount * 2);
   env->GetFloatArrayRegion(widePxJ, wideOffset, wideCount * 2, widePx.data());
@@ -344,12 +689,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
   std::vector<float> outPts((size_t)wideCount * 3);
   std::vector<jint> outIdx((size_t)wideCount);
 
-  const double cUwX = tWU[3];
-  const double cUwY = tWU[7];
-  const double cUwZ = tWU[11];
-
   int outN = 0;
-  int scores[184];
 
   for (int i = 0; i < wideCount; ++i) {
     const double uW = (double)widePx[i * 2];
@@ -359,120 +699,49 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
     double dxW = 0.0, dyW = 0.0;
     undistortPixel(uW, vW, wideCam, dxW, dyW);
 
-    double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
-    if (!projectWideRayPointToUw(dxW, dyW, zMinM, tUwW, uwCam, nearU, nearV)) continue;
-    if (!projectWideRayPointToUw(dxW, dyW, zMaxM, tUwW, uwCam, farU, farV)) continue;
+    const double *tWUPtr = tWU;
+    double tUwWRow[16], tWURow[16];
+    double uUw = 0.0, vUw = 0.0;
 
-    const double segDx = farU - nearU;
-    const double segDy = farV - nearV;
-    const double segLen = std::sqrt(segDx * segDx + segDy * segDy);
-    if (!std::isfinite(segLen) || segLen < 1.5 || segLen > 240.0) continue;
-
-    const double ux = segDx / segLen;
-    const double uy = segDy / segLen;
-    const double px = -uy;
-    const double py = ux;
-
-    const int steps = std::clamp((int)std::lround(segLen), 4, 180);
-    const double invSteps = 1.0 / (double)steps;
-
-    int bestScore = 0;
-    int bestStep = -1;
-    int bestPerp = 0;
-
-    for (int s = 0; s <= steps; ++s) {
-      const double frac = s * invSteps;
-      const double bx = nearU + segDx * frac;
-      const double by = nearV + segDy * frac;
-      int localBest = 0;
-      int localP = 0;
-      for (int po = -1; po <= 1; ++po) {
-        const double fx = bx + px * po;
-        const double fy = by + py * po;
-        if (fx < 1.0 || fx >= uwW - 2.0 || fy < 1.0 || fy >= uwH - 2.0) continue;
-        const int sc = sampleLaserScoreFast(uw, fx, fy, mode);
-        if (sc > localBest) {
-          localBest = sc;
-          localP = po;
+    if (hasDiffRs) {
+      double nearU0 = 0.0, nearV0 = 0.0, farU0 = 0.0, farV0 = 0.0;
+      if (!projectWideRayPointToUw(dxW, dyW, zMinM, tUwW, uwCam, nearU0, nearV0)) continue;
+      if (!projectWideRayPointToUw(dxW, dyW, zMaxM, tUwW, uwCam, farU0, farV0)) continue;
+      const double vUwInit = std::clamp(0.5 * (nearV0 + farV0), 0.0, (double)(uwH - 1));
+      const double dtRow0 = (vUwInit / (double)uwH - 0.5) * uwSkewSec -
+                            (vW / (double)wideCam.h - 0.5) * wideSkewSec;
+      compensateSyncTransformSe3(tUwW, dtRow0, omegaW, velW, tUwWRow);
+      if (!locateUwLaserPeak(dxW, dyW, zMinM, zMaxM, tUwWRow, uwCam, uw, mode, uUw, vUw)) continue;
+      double dtRow = (std::clamp(vUw, 0.0, (double)(uwH - 1)) / (double)uwH - 0.5) * uwSkewSec -
+                     (vW / (double)wideCam.h - 0.5) * wideSkewSec;
+      // 1-step refine around located v_uw when epipolar vertical span shifts row time.
+      if (std::fabs(dtRow - dtRow0) > 1e-4) {
+        compensateSyncTransformSe3(tUwW, dtRow, omegaW, velW, tUwWRow);
+        double uRef = uUw, vRef = vUw;
+        if (locateUwLaserPeak(dxW, dyW, zMinM, zMaxM, tUwWRow, uwCam, uw, mode, uRef, vRef)) {
+          uUw = uRef;
+          vUw = vRef;
+          dtRow = (std::clamp(vUw, 0.0, (double)(uwH - 1)) / (double)uwH - 0.5) * uwSkewSec -
+                  (vW / (double)wideCam.h - 0.5) * wideSkewSec;
+          compensateSyncTransformSe3(tUwW, dtRow, omegaW, velW, tUwWRow);
         }
+      } else if (std::fabs(dtRow - dtRow0) > 1e-6) {
+        compensateSyncTransformSe3(tUwW, dtRow, omegaW, velW, tUwWRow);
       }
-      scores[s] = localBest;
-      if (localBest > bestScore) {
-        bestScore = localBest;
-        bestStep = s;
-        bestPerp = localP;
-      }
-    }
-
-    if (bestStep < 0 || bestScore < MIN_UW_PEAK_SCORE) continue;
-
-    const int shOff = std::max(4, std::min(10, steps / 3));
-    int leftSh = 0;
-    if (bestStep - shOff >= 0) {
-      leftSh = scores[bestStep - shOff];
+      invertSe3(tUwWRow, tWURow);
+      tWUPtr = tWURow;
     } else {
-      const double lx = nearU + segDx * (bestStep * invSteps) - ux * shOff;
-      const double ly = nearV + segDy * (bestStep * invSteps) - uy * shOff;
-      if (lx >= 1.0 && lx < uwW - 2.0 && ly >= 1.0 && ly < uwH - 2.0) {
-        leftSh = sampleLaserScoreFast(uw, lx, ly, mode);
-      }
+      if (!locateUwLaserPeak(dxW, dyW, zMinM, zMaxM, tUwW, uwCam, uw, mode, uUw, vUw)) continue;
     }
-    int rightSh = 0;
-    if (bestStep + shOff <= steps) {
-      rightSh = scores[bestStep + shOff];
-    } else {
-      const double rx = nearU + segDx * (bestStep * invSteps) + ux * shOff;
-      const double ry = nearV + segDy * (bestStep * invSteps) + uy * shOff;
-      if (rx >= 1.0 && rx < uwW - 2.0 && ry >= 1.0 && ry < uwH - 2.0) {
-        rightSh = sampleLaserScoreFast(uw, rx, ry, mode);
-      }
-    }
-    const int maxSh = std::max(leftSh, rightSh);
-    if (bestScore - maxSh < MIN_UW_CONTRAST || maxSh > (int)((float)bestScore * MAX_SHOULDER_RATIO)) {
-      continue;
-    }
-
-    const double centerStep = (double)bestStep;
-    const double peakFx = nearU + segDx * (centerStep * invSteps) + px * bestPerp;
-    const double peakFy = nearV + segDy * (centerStep * invSteps) + py * bestPerp;
-    const double peakY = sampleLumaBilinear(uw, peakFx, peakFy);
-    const double leftY = sampleLumaBilinear(uw, peakFx - ux * shOff, peakFy - uy * shOff);
-    const double rightY = sampleLumaBilinear(uw, peakFx + ux * shOff, peakFy + uy * shOff);
-    const double shoulderY = std::max(leftY, rightY);
-    // Keep real laser cores consistently on full-res luma Y (12+ luma rise) so pixels do not
-    // toggle between 1x1 Y and 2x2 subsampled chroma across the stripe (+14 mm phase jumps).
-    const bool useFullResLuma = (peakY - shoulderY) >= 12.0;
-
-    const double floorVal = useFullResLuma
-        ? (shoulderY + (peakY - shoulderY) * 0.25)
-        : std::max((double)maxSh, (double)bestScore * 0.35);
-
-    double wSum = 0.0;
-    double sSum = 0.0;
-    for (int q = -8; q <= 8; ++q) {
-      const double st = centerStep + q * 0.25;
-      if (st < 0.0 || st > (double)steps) continue;
-      const double frac = st * invSteps;
-      const double fx = nearU + segDx * frac + px * bestPerp;
-      const double fy = nearV + segDy * frac + py * bestPerp;
-      if (fx < 1.0 || fx >= uwW - 2.0 || fy < 1.0 || fy >= uwH - 2.0) continue;
-      const double sc = useFullResLuma
-          ? sampleLumaBilinear(uw, fx, fy)
-          : sampleLaserScoreFloat(uw, fx, fy, mode);
-      const double w = sc > floorVal ? (sc - floorVal) : 0.0;
-      wSum += w;
-      sSum += w * st;
-    }
-    if (wSum <= 1e-6) continue;
-    const double subStep = sSum / wSum;
-    const double uUw = nearU + segDx * (subStep * invSteps) + px * bestPerp;
-    const double vUw = nearV + segDy * (subStep * invSteps) + py * bestPerp;
 
     double nxUw = 0.0, nyUw = 0.0;
     undistortPixel(uUw, vUw, uwCam, nxUw, nyUw);
-    const double rUwX = tWU[0] * nxUw + tWU[1] * nyUw + tWU[2];
-    const double rUwY = tWU[4] * nxUw + tWU[5] * nyUw + tWU[6];
-    const double rUwZ = tWU[8] * nxUw + tWU[9] * nyUw + tWU[10];
+    const double cUwX = tWUPtr[3];
+    const double cUwY = tWUPtr[7];
+    const double cUwZ = tWUPtr[11];
+    const double rUwX = tWUPtr[0] * nxUw + tWUPtr[1] * nyUw + tWUPtr[2];
+    const double rUwY = tWUPtr[4] * nxUw + tWUPtr[5] * nyUw + tWUPtr[6];
+    const double rUwZ = tWUPtr[8] * nxUw + tWUPtr[9] * nyUw + tWUPtr[10];
 
     double tx = 0.0, ty = 0.0, tz = 0.0;
     const double missM = triangulateTwoRays(dxW, dyW, 1.0, cUwX, cUwY, cUwZ, rUwX, rUwY, rUwZ, tx, ty, tz);

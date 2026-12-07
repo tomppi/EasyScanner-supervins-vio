@@ -17,26 +17,37 @@ object VendorIntrinsics {
     fun ensure(ctx: Context, st: AppSettings) {
         val out = File(ctx.filesDir, "live_intrinsics.json")
         if (out.exists()) return
-        val mgr = ctx.getSystemService(CameraManager::class.java)
-        val id = st.cameraId
-        val c = try { mgr.getCameraCharacteristics(id) } catch (e: Throwable) { return }
-        val active = c.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
-            ?: c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val mgr = ctx.getSystemService(CameraManager::class.java) ?: return
+        val id = st.cameraId.takeIf { it.isNotBlank() }
+            ?: try { CameraInfo.backCameraIds(mgr).firstOrNull() } catch (_: Throwable) { null }
+            ?: return
+        val c = try { mgr.getCameraCharacteristics(id) } catch (_: Throwable) { return }
+        val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val pre = c.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE) ?: active
         val k = c.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION) ?: return
-        if (k.size < 4 || k[0] <= 0f || k[1] <= 0f) return
+        if (k.size < 4 || !k[0].isFinite() || !k[1].isFinite() || !k[2].isFinite() || !k[3].isFinite() ||
+            k[0] <= 0f || k[1] <= 0f
+        ) return
+        val w = active.width()
+        val h = active.height()
+        if (w <= 0 || h <= 0) return
+        val rawCx = k[2].toDouble() - (active.left - pre.left).toDouble()
+        val rawCy = k[3].toDouble() - (active.top - pre.top).toDouble()
+        val cx = if (kotlin.math.abs(rawCx - 0.5 * w) <= 0.08 * w) rawCx else 0.5 * w
+        val cy = if (kotlin.math.abs(rawCy - 0.5 * h) <= 0.08 * h) rawCy else 0.5 * h
         val rawDist = c.get(CameraCharacteristics.LENS_DISTORTION)
         val dist = androidDistortionToOpenCv(rawDist)
         val json = JSONObject().apply {
             put("fx", k[0].toDouble())
             put("fy", k[1].toDouble())
-            put("cx", k[2].toDouble())
-            put("cy", k[3].toDouble())
+            put("cx", cx)
+            put("cy", cy)
             put("dist", JSONArray(dist.toList()))
-            put("calibrated", true)
-            put("width", active.width())
-            put("height", active.height())
+            put("calibrated", false)
+            put("source", "vendor")
+            put("width", w)
+            put("height", h)
             put("camera_id", id)
-            if (st.manualFocus) put("focus_diopters", st.focusDiopters.toDouble())
             put("rms_px", JSONObject.NULL)
         }
         try { out.writeText(json.toString(2)) } catch (_: Throwable) {}

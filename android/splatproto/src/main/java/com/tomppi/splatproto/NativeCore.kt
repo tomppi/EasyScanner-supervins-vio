@@ -44,7 +44,23 @@ object NativeCore {
         yStride: Int, uvStride: Int, uvPixelStride: Int, path: String, quality: Int,
     ): Boolean
 
-    /** Runs the whole pipeline; blocks for minutes. Returns the report as JSON. */
+    /**
+     * Runs the whole pipeline; blocks for minutes. Returns the report as JSON.
+     *
+     * [options] layout (length 6 legacy, or length 11 with all SfM knobs — non-positive values
+     * preserve `parallax::Options` defaults):
+     * - `[0]` dense (0/1)
+     * - `[1]` featureMaxSide (px)
+     * - `[2]` maxFeatures
+     * - `[3]` denseMaxSide (px)
+     * - `[4]` maxDenseImages
+     * - `[5]` markerSizeMm
+     * - `[6]` matchWindow (sequential circular neighbour count)
+     * - `[7]` ratioTest * 1000 (e.g. 800 -> 0.8f)
+     * - `[8]` maxReprojError * 1000 (px, e.g. 4000 -> 4.0)
+     * - `[9]` minTriAngleDeg * 1000 (deg, e.g. 1500 -> 1.5)
+     * - `[10]` rollingShutterMode (0 = C++ default, 1 = disabled/false, 2 = enabled/true)
+     */
     external fun reconstruct(
         cameras: DoubleArray, cameraFlags: IntArray,
         images: Array<String>, imageCams: IntArray, imageRig: IntArray, imageUp: FloatArray,

@@ -1,5 +1,6 @@
 package com.rawmechatronics.easyscanner
 
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -54,7 +55,8 @@ data class DepthCamera(
         val x = xc / zc
         val y = yc / zc
         val r2 = x * x + y * y
-        if (!r2.isFinite() || r2 > 4.0) return null
+        val rMax = maxMonotonicR
+        if (!r2.isFinite() || r2 > rMax * rMax) return null
         val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
         val xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
         val yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
@@ -81,19 +83,19 @@ data class DepthCamera(
         }
         var x = x0
         var y = y0
-        repeat(12) {
+        for (it in 0 until 12) {
             val r2 = x * x + y * y
             val rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
             val dRadDr2 = k1 + r2 * (2.0 * k2 + r2 * 3.0 * k3)
             val fxv = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x) - x0
             val fyv = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y - y0
-            if (fxv * fxv + fyv * fyv < 1e-22) return doubleArrayOf(x, y)
+            if (fxv * fxv + fyv * fyv < 1e-22) break
             val j00 = rad + 2.0 * x * x * dRadDr2 + 2.0 * p1 * y + 6.0 * p2 * x
             val j01 = 2.0 * x * y * dRadDr2 + 2.0 * p1 * x + 2.0 * p2 * y
             val j10 = j01
             val j11 = rad + 2.0 * y * y * dRadDr2 + 2.0 * p2 * x + 6.0 * p1 * y
             val det = j00 * j11 - j01 * j10
-            if (abs(det) < 1e-12 || !det.isFinite()) return@repeat
+            if (abs(det) < 1e-12 || !det.isFinite()) break
             var nx = x - (j11 * fxv - j01 * fyv) / det
             var ny = y - (-j10 * fxv + j00 * fyv) / det
             val nr = hypot(nx, ny)
@@ -469,8 +471,9 @@ class AdaptiveDepthMesh(
                 triCap = (triCap * 3) / 2 + 1024
                 indices = indices.copyOf(triCap)
             }
-            indices[iCount++] = a; indices[iCount++] = b; indices[iCount++] = d
-            indices[iCount++] = a; indices[iCount++] = d; indices[iCount++] = c
+            // Outward CCW winding facing the reference camera (-Z in OpenCV camera frame).
+            indices[iCount++] = a; indices[iCount++] = d; indices[iCount++] = b
+            indices[iCount++] = a; indices[iCount++] = c; indices[iCount++] = d
         }
 
         val ringV = IntArray(BLOCK * 4)
@@ -532,7 +535,7 @@ class AdaptiveDepthMesh(
                         if (ok && rn >= 4) {
                             for (k in 0 until rn) {
                                 val next = if (k + 1 < rn) k + 1 else 0
-                                emitTri(cv, ringV[k], ringV[next], cd, ringD[k], ringD[next])
+                                emitTri(cv, ringV[next], ringV[k], cd, ringD[next], ringD[k])
                             }
                         }
                     }
@@ -651,7 +654,7 @@ class AdaptiveDepthMesh(
             val scale = if (toMillimetres) 1000f else 1f
             val faces = mesh.triangleCount
             file.parentFile?.mkdirs()
-            FileOutputStream(file).use { out ->
+            BufferedOutputStream(FileOutputStream(file), 65536).use { out ->
                 val header = "ply\nformat binary_little_endian 1.0\n" +
                     "comment EasyScanner adaptive DA3 + laser mesh (" +
                     (if (toMillimetres) "mm" else "m") + ", refinedBlocks=" + mesh.refinedBlocks + ")\n" +
@@ -662,28 +665,40 @@ class AdaptiveDepthMesh(
                     "element face " + faces + "\n" +
                     "property list uchar int vertex_indices\nend_header\n"
                 out.write(header.toByteArray(Charsets.US_ASCII))
-                val vb = ByteBuffer.allocate(mesh.vertexCount * 27).order(ByteOrder.LITTLE_ENDIAN)
+                val chunk = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
                 for (k in 0 until mesh.vertexCount) {
+                    if (chunk.remaining() < 27) {
+                        out.write(chunk.array(), 0, chunk.position())
+                        chunk.clear()
+                    }
                     val o = k * 3
-                    vb.putFloat(mesh.positions[o] * scale)
-                    vb.putFloat(mesh.positions[o + 1] * scale)
-                    vb.putFloat(mesh.positions[o + 2] * scale)
-                    vb.putFloat(mesh.normals[o])
-                    vb.putFloat(mesh.normals[o + 1])
-                    vb.putFloat(mesh.normals[o + 2])
-                    vb.put(mesh.colors[o])
-                    vb.put(mesh.colors[o + 1])
-                    vb.put(mesh.colors[o + 2])
+                    chunk.putFloat(mesh.positions[o] * scale)
+                    chunk.putFloat(mesh.positions[o + 1] * scale)
+                    chunk.putFloat(mesh.positions[o + 2] * scale)
+                    chunk.putFloat(mesh.normals[o])
+                    chunk.putFloat(mesh.normals[o + 1])
+                    chunk.putFloat(mesh.normals[o + 2])
+                    chunk.put(mesh.colors[o])
+                    chunk.put(mesh.colors[o + 1])
+                    chunk.put(mesh.colors[o + 2])
                 }
-                out.write(vb.array())
-                val fb = ByteBuffer.allocate(faces * 13).order(ByteOrder.LITTLE_ENDIAN)
+                if (chunk.position() > 0) {
+                    out.write(chunk.array(), 0, chunk.position())
+                    chunk.clear()
+                }
                 for (i in 0 until faces) {
-                    fb.put(3)
-                    fb.putInt(mesh.indices[i * 3])
-                    fb.putInt(mesh.indices[i * 3 + 1])
-                    fb.putInt(mesh.indices[i * 3 + 2])
+                    if (chunk.remaining() < 13) {
+                        out.write(chunk.array(), 0, chunk.position())
+                        chunk.clear()
+                    }
+                    chunk.put(3)
+                    chunk.putInt(mesh.indices[i * 3])
+                    chunk.putInt(mesh.indices[i * 3 + 1])
+                    chunk.putInt(mesh.indices[i * 3 + 2])
                 }
-                out.write(fb.array())
+                if (chunk.position() > 0) {
+                    out.write(chunk.array(), 0, chunk.position())
+                }
             }
         }
     }

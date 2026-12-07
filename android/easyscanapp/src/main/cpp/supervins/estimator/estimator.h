@@ -9,6 +9,7 @@
 
 #pragma once
  
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <ceres/ceres.h>
@@ -33,6 +34,7 @@
 #include "../factor/projectionTwoFrameTwoCamFactor.h"
 #include "../factor/projectionOneFrameTwoCamFactor.h"
 #include "../factor/laser_depth_factor.h"
+#include "../factor/zupt_factor.h"
 #include <deque>
 
 class Estimator
@@ -40,7 +42,11 @@ class Estimator
   public:
     Estimator();
     ~Estimator();
-    void setParameter();
+    void setParameter(bool init_static_factors = true);
+    /** Configure internal Ceres / marginalization thread count (1 for parallel replay workers, 2 for live). */
+    void setCeresNumThreads(int n) { ceres_num_threads_ = (n < 1) ? 1 : n; }
+    /** Soft cold-start IMU bias prior (m/s^2, rad/s); kept mutable in Ceres, never hard-locked. */
+    void setInitialBiasPrior(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg);
 
     // interface
     void initFirstPose(Eigen::Vector3d p, Eigen::Matrix3d r);
@@ -79,6 +85,11 @@ class Estimator
     void fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Eigen::Vector3d angular_velocity);
     bool IMUAvailable(double t);
     void initFirstIMUPose(vector<pair<double, Eigen::Vector3d>> &accVector);
+    /** Visual-inertial motion metrics and Soft-ZUPT evaluator on interval [i -> j]. */
+    bool computeIntervalMotionSample(int i, int j, ZuptMotionSample &out) const;
+    ZuptEvalResult evaluateIntervalZupt(int i, int j) const;
+    bool isIntervalStationary(int i, int j) const;
+    void setZuptConfig(const ZuptConfig &cfg);
 
     enum SolverFlag
     {
@@ -113,7 +124,7 @@ class Estimator
 
     //VINS-Fusion中将特征追踪器放入了estimator中，不再单独使用一个节点发布特征提取和追踪结果
 
-    SolverFlag solver_flag;
+    std::atomic<SolverFlag> solver_flag{INITIAL};
     MarginalizationFlag  marginalization_flag;
     Vector3d g;
 
@@ -186,10 +197,44 @@ class Estimator
         double ts = 0.0;
         std::vector<Eigen::Vector3d> ray_depth; // (x_c/z_c, y_c/z_c, z_m)
     };
+    struct VisualFeat {
+        int id = 0;
+        Eigen::Vector3d ray = Eigen::Vector3d(0.0, 0.0, 1.0);
+        double depth_m = -1.0; // <= 0 if unconverged
+    };
+    struct RecentVisualFrame {
+        double ts = 0.0;
+        Eigen::Quaterniond q_cum = Eigen::Quaterniond::Identity();
+        double scene_depth_m = 0.30;
+        std::vector<VisualFeat> feats; // sorted by feature id
+    };
+    struct ZuptLockAnchor {
+        bool active = false;
+        RecentVisualFrame frame;
+    };
+    void recordRecentVisualFrame();
     std::mutex mLaserBuf;
     std::deque<LaserScanFrame> laser_scans_;
+    std::deque<RecentVisualFrame> recent_vis_frames_;
+    ZuptLockAnchor zupt_lock_anchor_;
+    ZuptAutoAdapter zupt_auto_adapter_;
+    double zupt_anchor_cooldown_until_ts_ = 0.0;
     int last_laser_factors_ = 0;
+    int last_zupt_count_ = 0;
+    bool last_zupt_newest_ = false;
+    double last_zupt_weight_ = 0.0;
+    ZuptConfig zupt_cfg_;
+    ZuptConfig last_effective_zupt_cfg_;
+    ZuptMotionSample last_motion_sample_;
+    double last_ceres_ms_ = 0.0;
+    double last_marg_ms_ = 0.0;
 
     // Predicted next-frame camera-frame 3D positions keyed by feature id (populated by predictPtsInNextFrame).
     std::map<int, Eigen::Vector3d> latest_predicted_pts;
+
+    // Optional soft cold-start IMU bias prior (re-applied on clearState/reboot, never locked in Ceres).
+    Eigen::Vector3d prior_ba_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d prior_bg_ = Eigen::Vector3d::Zero();
+    bool has_bias_prior_ = false;
+    int ceres_num_threads_ = 2;
 };

@@ -1,6 +1,7 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -225,5 +226,100 @@ class TsdfVolumeTest {
             "puzzle piece must extend into uncovered +X space (${seedMesh.boundsMax[0]} -> ${extended.boundsMax[0]})",
             extended.boundsMax[0] > seedMesh.boundsMax[0] + 0.12f,
         )
+    }
+
+    @Test
+    fun spatialSurfaceFindsCorrespondencesAt85mmBeyondOld75mmClamp() {
+        val surf = LaserIcp.SpatialSurface(cellSizeM = 0.025)
+        surf.addPoints(
+            positions = floatArrayOf(0.082f, 0.0f, 0.0f),
+            normals = floatArrayOf(0.0f, 0.0f, -1.0f),
+        )
+        // 82 mm exceeds the old 3 * 25 mm = 75 mm radius clamp; must match within 88 mm (P1-47).
+        assertEquals(0, surf.findNearest(0.0, 0.0, 0.0, maxDistM = 0.088))
+        assertEquals(
+            0,
+            surf.findNearestCompatible(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, hasSrcNormal = true, maxDistM = 0.088, minNormalDot = 0.25),
+        )
+        assertEquals(
+            -1,
+            surf.findNearestCompatible(0.0, 0.0, 0.0, 0.0, 0.0, 1.0, hasSrcNormal = true, maxDistM = 0.088, minNormalDot = 0.25),
+        )
+    }
+
+    @Test
+    fun laserIcpFinalAcceptancePassRejectsBackFacingThinWallAndNormalLessFrontier() {
+        val gridPts = ArrayList<Float>()
+        val frontNormals = ArrayList<Float>()
+        val backNormals = ArrayList<Float>()
+        val srcPts = ArrayList<Float>()
+        for (iy in -4..5) for (ix in -4..5) {
+            val x = ix * 0.01f
+            val y = iy * 0.01f
+            gridPts.add(x); gridPts.add(y); gridPts.add(0.50f)
+            frontNormals.add(0f); frontNormals.add(0f); frontNormals.add(-1f)
+            backNormals.add(0f); backNormals.add(0f); backNormals.add(1f)
+            // Source wall offset 4 mm behind target (inside maxCorrDistM = 25 mm).
+            srcPts.add(x); srcPts.add(y); srcPts.add(0.504f)
+        }
+        val tgtPos = FloatArray(gridPts.size) { gridPts[it] }
+        val tgtNorm = FloatArray(frontNormals.size) { frontNormals[it] }
+        val srcPos = FloatArray(srcPts.size) { srcPts[it] }
+        val srcBackNorm = FloatArray(backNormals.size) { backNormals[it] }
+
+        val surfWithNormals = LaserIcp.SpatialSurface(cellSizeM = 0.025)
+        surfWithNormals.addPoints(tgtPos, tgtNorm)
+
+        val cfg = LaserIcp.Config(minInliers = 10, maxCorrDistM = 0.025)
+        // Back-facing source normals must be rejected in both iterations and final acceptance pass (P1-47).
+        val rejected = LaserIcp.align(surfWithNormals, srcPos, idPose(), cfg, sourceNormalsCamM = srcBackNorm)
+        assertFalse("back-facing thin wall must be rejected", rejected.accepted)
+        assertEquals(0, rejected.inlierCount)
+
+        // Mixed 60 front-facing + 40 back-facing points: enters the final acceptance pass (lastInliers=60 >= 10)
+        // and MUST NOT inflate finalInliers to 100 via normal-blind findNearest (P1-47).
+        val mixedNormals = tgtNorm.copyOf()
+        for (i in 60 until 100) {
+            mixedNormals[i * 3] = 0f; mixedNormals[i * 3 + 1] = 0f; mixedNormals[i * 3 + 2] = 1f
+        }
+        val mixedCfg = LaserIcp.Config(minInliers = 10, maxCorrDistM = 0.025, minOverlapFraction = 0.75)
+        val mixedRes = LaserIcp.align(surfWithNormals, srcPos, idPose(), mixedCfg, sourceNormalsCamM = mixedNormals)
+        assertFalse("back-facing points must not inflate final overlap", mixedRes.accepted)
+        assertEquals("only the 60 normal-compatible points may count as final inliers", 60, mixedRes.inlierCount)
+
+        // Matching front-facing normals must converge and be accepted.
+        val accepted = LaserIcp.align(surfWithNormals, srcPos, idPose(), cfg, sourceNormalsCamM = tgtNorm)
+        assertTrue("front-facing wall should be accepted: ${accepted.reason}", accepted.accepted)
+        assertEquals(100, accepted.inlierCount)
+
+        // In pure point-to-plane mode with a VIO prior, normal-less frontier voxels must also be skipped
+        // in the final acceptance pass even when >= minInliers normal-bearing points converged (P1-47).
+        val surfMixedFrontier = LaserIcp.SpatialSurface(cellSizeM = 0.025)
+        surfMixedFrontier.addPoints(tgtPos.copyOfRange(0, 60 * 3), tgtNorm.copyOfRange(0, 60 * 3))
+        surfMixedFrontier.addPoints(tgtPos.copyOfRange(60 * 3, 100 * 3), normals = null)
+        val frontierCfg = LaserIcp.Config(
+            minInliers = 10,
+            maxCorrDistM = 0.025,
+            minOverlapFraction = 0.75,
+            pointToPointWeight = 0.0,
+            priorWeightTrans = 10.0,
+        )
+        val frontierRes = LaserIcp.align(surfMixedFrontier, srcPos, idPose(), frontierCfg)
+        assertFalse("normal-less frontier must be skipped in final acceptance pass", frontierRes.accepted)
+        assertEquals("only the 60 normal-bearing points may count in pure point-to-plane prior mode", 60, frontierRes.inlierCount)
+    }
+
+    @Test
+    fun da3FloatToHalfCarriesRoundingOverflowOnOddExponent() {
+        // 0x3ffff000 = 1.9995117f (fp16 unbiased exp 0 -> biased e = 15 = odd):
+        // mantissa rounds to 1.0 -> must carry to 2.0f, not drop carry via bitwise OR (P3-18).
+        val nearTwo = Float.fromBits(0x3ffff000)
+        val halfBits = Da3NpuRunner.floatToHalf(nearTwo).toInt() and 0xffff
+        assertEquals(2.0f, Da3NpuRunner.halfToFloat(halfBits), 1e-4f)
+
+        // Exact values and overflow to +Inf.
+        assertEquals(0.0f, Da3NpuRunner.halfToFloat(Da3NpuRunner.floatToHalf(0.0f).toInt() and 0xffff), 0f)
+        assertEquals(1.0f, Da3NpuRunner.halfToFloat(Da3NpuRunner.floatToHalf(1.0f).toInt() and 0xffff), 0f)
+        assertTrue(Da3NpuRunner.halfToFloat(Da3NpuRunner.floatToHalf(100000f).toInt() and 0xffff).isInfinite())
     }
 }

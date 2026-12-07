@@ -1,49 +1,163 @@
 package com.rawmechatronics.easyscanner
 
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.floor
 
 /**
- * Converts an EasyScanner binary PLY cloud (x,y,z float + rgb uchar, 15 bytes
- * per vertex, Z-up) into the 32-byte .splat format used by web splat viewers.
- * Each point becomes an isotropic gaussian; the scale is estimated from the
- * point spacing, colours keep their RGB and the cloud is Y-up, centred.
+ * Converts a binary little-endian (or ASCII) PLY point cloud (Z-up, arbitrary vertex schema
+ * including 15-byte XYZ+RGB and 27-byte oriented XYZ+NXYZ+RGB clouds) into the 32-byte `.splat`
+ * format used by Aholo / web splat viewers.
+ *
+ * Output coordinates use the right-handed (`det = +1`) Z-up -> COLMAP Y-down rotation
+ * `(x - cx, -(z - cz), +(y - cy))` centred at the cloud midpoint, with isotropic Gaussian scales
+ * estimated from the 5th–95th percentile object span and identity quaternion `(255, 128, 128, 128)`.
  */
 object SplatExporter {
+
+    private data class PlyProp(
+        val name: String,
+        val type: String,
+        val offset: Int,
+        val size: Int,
+    )
+
+    private fun plyTypeSize(t: String): Int = when (t) {
+        "char", "uchar", "int8", "uint8" -> 1
+        "short", "ushort", "int16", "uint16" -> 2
+        "int", "uint", "int32", "uint32", "float", "float32" -> 4
+        "double", "float64" -> 8
+        else -> 0
+    }
+
     fun convert(ply: File, out: File, voxelMm: Float = 3f): Int {
         if (!ply.exists()) return -1
         val data = ply.readBytes()
-        val headerEnd = indexOf(data, "end_header\n".toByteArray())
-        if (headerEnd < 0) return -1
+        val headerBounds = findEndHeader(data) ?: return -1
+        val headerEnd = headerBounds.first
+        val start = headerBounds.second
         val header = String(data, 0, headerEnd, Charsets.US_ASCII)
-        val n = header.lineSequence()
-            .firstOrNull { it.startsWith("element vertex ") }
-            ?.split(" ")?.last()?.toIntOrNull() ?: return -1
-        val start = headerEnd + "end_header\n".length
-        val stride = 15
-        if (start + n * stride > data.size) return -1
+        val lines = header.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val isAscii = lines.any { it.startsWith("format ascii") }
+        val isBigEndian = lines.any { it.startsWith("format binary_big_endian") }
+        if (isBigEndian) return -1
+
+        var section = ""
+        var n = -1
+        val props = ArrayList<PlyProp>()
+        var stride = 0
+        for (line in lines) {
+            if (line.startsWith("comment ")) continue
+            if (line.startsWith("element ")) {
+                val parts = line.split(Regex("\\s+"))
+                section = parts.getOrNull(1).orEmpty()
+                if (section == "vertex") {
+                    n = parts.getOrNull(2)?.toIntOrNull() ?: return -1
+                }
+            } else if (section == "vertex" && line.startsWith("property ")) {
+                val parts = line.split(Regex("\\s+"))
+                if (parts.size < 3 || parts[1] == "list") return -1
+                val sz = plyTypeSize(parts[1])
+                if (sz <= 0) return -1
+                props += PlyProp(parts[2], parts[1], stride, sz)
+                stride += sz
+            }
+        }
+        if (n <= 0 || props.isEmpty()) return -1
+
+        val px = props.firstOrNull { it.name == "x" } ?: return -1
+        val py = props.firstOrNull { it.name == "y" } ?: return -1
+        val pz = props.firstOrNull { it.name == "z" } ?: return -1
+        val pr = props.firstOrNull { it.name == "red" || it.name == "r" }
+        val pg = props.firstOrNull { it.name == "green" || it.name == "g" }
+        val pb = props.firstOrNull { it.name == "blue" || it.name == "b" }
+
+        val xs: FloatArray
+        val ys: FloatArray
+        val zs: FloatArray
+        val rs: ByteArray
+        val gs: ByteArray
+        val bs: ByteArray
+        var validCount = 0
+
+        if (!isAscii) {
+            if (stride <= 0 || start.toLong() + n.toLong() * stride.toLong() > data.size.toLong()) return -1
+            val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+            xs = FloatArray(n); ys = FloatArray(n); zs = FloatArray(n)
+            rs = ByteArray(n); gs = ByteArray(n); bs = ByteArray(n)
+            for (i in 0 until n) {
+                val o = start + i * stride
+                val x = readCoordFloat(bb, data, o, px)
+                val y = readCoordFloat(bb, data, o, py)
+                val z = readCoordFloat(bb, data, o, pz)
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                xs[validCount] = x; ys[validCount] = y; zs[validCount] = z
+                rs[validCount] = readColorByte(bb, data, o, pr)
+                gs[validCount] = readColorByte(bb, data, o, pg)
+                bs[validCount] = readColorByte(bb, data, o, pb)
+                validCount++
+            }
+        } else {
+            val ix = props.indexOf(px); val iy = props.indexOf(py); val iz = props.indexOf(pz)
+            val ir = pr?.let { props.indexOf(it) } ?: -1
+            val ig = pg?.let { props.indexOf(it) } ?: -1
+            val ib = pb?.let { props.indexOf(it) } ?: -1
+            val isFloatR = pr?.type == "float" || pr?.type == "float32" || pr?.type == "double" || pr?.type == "float64"
+            val isFloatG = pg?.type == "float" || pg?.type == "float32" || pg?.type == "double" || pg?.type == "float64"
+            val isFloatB = pb?.type == "float" || pb?.type == "float32" || pb?.type == "double" || pb?.type == "float64"
+            xs = FloatArray(n); ys = FloatArray(n); zs = FloatArray(n)
+            rs = ByteArray(n); gs = ByteArray(n); bs = ByteArray(n)
+            val body = String(data, start, data.size - start, Charsets.US_ASCII)
+            var idx = 0
+            for (rawLine in body.lineSequence()) {
+                if (idx >= n) break
+                val t = rawLine.trim()
+                if (t.isEmpty()) continue
+                val cols = t.split(Regex("\\s+"))
+                val x = cols.getOrNull(ix)?.toFloatOrNull()
+                val y = cols.getOrNull(iy)?.toFloatOrNull()
+                val z = cols.getOrNull(iz)?.toFloatOrNull()
+                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                    xs[validCount] = x; ys[validCount] = y; zs[validCount] = z
+                    rs[validCount] = parseAsciiColor(cols.getOrNull(ir), isFloatR)
+                    gs[validCount] = parseAsciiColor(cols.getOrNull(ig), isFloatG)
+                    bs[validCount] = parseAsciiColor(cols.getOrNull(ib), isFloatB)
+                    validCount++
+                }
+                idx++
+            }
+        }
+
+        if (validCount == 0) return 0
+
         var minx = Float.MAX_VALUE; var miny = Float.MAX_VALUE; var minz = Float.MAX_VALUE
         var maxx = -Float.MAX_VALUE; var maxy = -Float.MAX_VALUE; var maxz = -Float.MAX_VALUE
-        val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until n) {
-            val o = start + i * stride
-            val x = bb.getFloat(o); val y = bb.getFloat(o + 4); val z = bb.getFloat(o + 8)
+        for (i in 0 until validCount) {
+            val x = xs[i]; val y = ys[i]; val z = zs[i]
             if (x < minx) minx = x; if (x > maxx) maxx = x
             if (y < miny) miny = y; if (y > maxy) maxy = y
             if (z < minz) minz = z; if (z > maxz) maxz = z
         }
         val cx = (minx + maxx) / 2f; val cy = (miny + maxy) / 2f; val cz = (minz + maxz) / 2f
-        val seen = HashSet<Int>()
-        val sel = ArrayList<Int>(Math.min(n, 80000))
-        for (i in 0 until n) {
-            if (voxelMm <= 0f) { sel.add(i); continue }
-            val o = start + i * stride
-            val kx = Math.floor((bb.getFloat(o) / voxelMm).toDouble()).toInt() + 512
-            val ky = Math.floor((bb.getFloat(o + 4) / voxelMm).toDouble()).toInt() + 512
-            val kz = Math.floor((bb.getFloat(o + 8) / voxelMm).toDouble()).toInt() + 512
-            val key = (kx shl 20) or (ky shl 10) or kz
+
+        val seen = if (voxelMm > 0f) HashSet<Long>() else null
+        val sel = ArrayList<Int>(Math.min(validCount, 80000))
+        for (i in 0 until validCount) {
+            if (seen == null) {
+                sel.add(i)
+                continue
+            }
+            // Mask each axis to 21 signed-safe bits in a 64-bit key so negative coordinates never
+            // clobber adjacent fields and large clouds (>3 m) never collide across 10-bit wraparound.
+            val kx = floor((xs[i] / voxelMm).toDouble()).toInt()
+            val ky = floor((ys[i] / voxelMm).toDouble()).toInt()
+            val kz = floor((zs[i] / voxelMm).toDouble()).toInt()
+            val key = ((kx.toLong() and 0x1FFFFFL) shl 42) or
+                ((ky.toLong() and 0x1FFFFFL) shl 21) or
+                (kz.toLong() and 0x1FFFFFL)
             if (seen.add(key)) sel.add(i)
         }
         if (sel.isEmpty()) return 0
@@ -57,8 +171,8 @@ object SplatExporter {
         var sn = 0
         var siSample = 0
         while (siSample < sel.size && sn < sampleCap) {
-            val o = start + sel[siSample] * stride
-            sx[sn] = bb.getFloat(o); sy[sn] = bb.getFloat(o + 4); sz[sn] = bb.getFloat(o + 8)
+            val idx = sel[siSample]
+            sx[sn] = xs[idx]; sy[sn] = ys[idx]; sz[sn] = zs[idx]
             sn++
             siSample += sampleStep
         }
@@ -73,33 +187,88 @@ object SplatExporter {
         val densityScale = (p95Span / kotlin.math.sqrt(sel.size.toFloat()).coerceAtLeast(25f) * 0.28f)
             .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
         val scaleOut = if (voxelMm > 0f) minOf(voxelMm * 0.35f, densityScale).coerceAtLeast(p95Span * 0.00035f) else densityScale
-        val buf = ByteBuffer.allocate(sel.size * 32).order(ByteOrder.LITTLE_ENDIAN)
-        for (si in 0 until sel.size) {
-            val i = sel[si]
-            val o = start + i * stride
-            val x = bb.getFloat(o); val y = bb.getFloat(o + 4); val z = bb.getFloat(o + 8)
-            val r = data[o + 12].toInt() and 0xff
-            val g = data[o + 13].toInt() and 0xff
-            val b = data[o + 14].toInt() and 0xff
-            // AR PLYs are Z-up with the height stored negated (engine frame), so
-            // flip Z to get a Y-up. Centred at the cloud midpoint.
-            buf.putFloat(x - cx)
-            buf.putFloat(-(z - cz))
-            buf.putFloat(-(y - cy))
-            buf.putFloat(scaleOut); buf.putFloat(scaleOut); buf.putFloat(scaleOut)
-            buf.put(r.toByte()); buf.put(g.toByte()); buf.put(b.toByte()); buf.put(0xff.toByte())
-            // identity quaternion packed as (128,128,128,255)
-            buf.put(128.toByte()); buf.put(128.toByte()); buf.put(128.toByte()); buf.put(0xff.toByte())
+
+        val rec = ByteArray(32)
+        val recBuf = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN)
+        BufferedOutputStream(FileOutputStream(out), 64 * 1024).use { bos ->
+            for (si in 0 until sel.size) {
+                val i = sel[si]
+                recBuf.clear()
+                // Right-handed (det = +1) Z-up -> Aholo COLMAP Y-down (camera.up = (0, -1, 0)):
+                // (x, y, z) -> (x - cx, -(z - cz), +(y - cy)).
+                recBuf.putFloat(xs[i] - cx)
+                recBuf.putFloat(-(zs[i] - cz))
+                recBuf.putFloat(ys[i] - cy)
+                recBuf.putFloat(scaleOut); recBuf.putFloat(scaleOut); recBuf.putFloat(scaleOut)
+                recBuf.put(rs[i]); recBuf.put(gs[i]); recBuf.put(bs[i]); recBuf.put(0xff.toByte())
+                // Identity quaternion (w=1, x=0, y=0, z=0) packed as (255, 128, 128, 128).
+                recBuf.put(0xff.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte())
+                bos.write(rec, 0, 32)
+            }
         }
-        FileOutputStream(out).use { it.write(buf.array()) }
         return sel.size
     }
 
-    private fun indexOf(hay: ByteArray, needle: ByteArray): Int {
-        outer@ for (i in 0..hay.size - needle.size) {
-            for (j in needle.indices) if (hay[i + j] != needle[j]) continue@outer
-            return i
+    private fun readCoordFloat(bb: ByteBuffer, data: ByteArray, base: Int, p: PlyProp): Float = when (p.type) {
+        "float", "float32" -> bb.getFloat(base + p.offset)
+        "double", "float64" -> bb.getDouble(base + p.offset).toFloat()
+        "char", "int8" -> data[base + p.offset].toFloat()
+        "uchar", "uint8" -> (data[base + p.offset].toInt() and 0xff).toFloat()
+        "short", "int16" -> bb.getShort(base + p.offset).toFloat()
+        "ushort", "uint16" -> (bb.getShort(base + p.offset).toInt() and 0xffff).toFloat()
+        "int", "int32" -> bb.getInt(base + p.offset).toFloat()
+        "uint", "uint32" -> (bb.getInt(base + p.offset).toLong() and 0xffffffffL).toFloat()
+        else -> Float.NaN
+    }
+
+    private fun readColorByte(bb: ByteBuffer, data: ByteArray, base: Int, p: PlyProp?): Byte {
+        if (p == null) return 0xd8.toByte()
+        return when (p.type) {
+            "uchar", "uint8", "char", "int8" -> data[base + p.offset]
+            "ushort", "uint16" -> ((bb.getShort(base + p.offset).toInt() and 0xffff) ushr 8).toByte()
+            "float", "float32" -> (bb.getFloat(base + p.offset).coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
+            "double", "float64" -> (bb.getDouble(base + p.offset).coerceIn(0.0, 1.0) * 255.0).toInt().coerceIn(0, 255).toByte()
+            "int", "uint", "int32", "uint32" -> bb.getInt(base + p.offset).coerceIn(0, 255).toByte()
+            else -> 0xd8.toByte()
         }
-        return -1
+    }
+
+    private fun parseAsciiColor(token: String?, isFloat: Boolean): Byte {
+        if (token == null) return 0xd8.toByte()
+        return if (isFloat) {
+            val f = token.toFloatOrNull() ?: return 0xd8.toByte()
+            (f.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
+        } else {
+            (token.toIntOrNull() ?: 216).coerceIn(0, 255).toByte()
+        }
+    }
+
+    /** Matches `end_header` strictly on its own line and returns `(headerEnd, payloadStart)`. */
+    private fun findEndHeader(data: ByteArray): Pair<Int, Int>? {
+        val marker = "end_header".toByteArray(Charsets.US_ASCII)
+        val limit = (data.size - marker.size).coerceAtMost(256 * 1024)
+        var i = 0
+        while (i <= limit) {
+            val atLineStart = i == 0 || data[i - 1] == '\n'.code.toByte()
+            if (atLineStart) {
+                var matched = true
+                for (j in marker.indices) {
+                    if (data[i + j] != marker[j]) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) {
+                    val after = i + marker.size
+                    if (after == data.size) return i to after
+                    if (data[after] == '\n'.code.toByte()) return i to (after + 1)
+                    if (data[after] == '\r'.code.toByte() && after + 1 < data.size && data[after + 1] == '\n'.code.toByte()) {
+                        return i to (after + 2)
+                    }
+                }
+            }
+            i++
+        }
+        return null
     }
 }

@@ -1,6 +1,7 @@
 package com.tomppi.splatproto
 
 import android.content.Context
+import kotlin.math.roundToInt
 
 /** User-tunable pipeline settings: Parallax SfM + U2Net NPU masking + Cross3DGS training. */
 data class PipelineSettings(
@@ -29,6 +30,8 @@ data class PipelineSettings(
     val densityStrategy: String = "mcmc",
     val mcmcCloneOffset: Float = 0.5f,
     val mcmcGradientSampling: Float = 1.5f,
+    /** EGSplat-style multiview Angular Support pruning, opacity attenuation & fixed-topology polish. */
+    val egsplatEvidenceGuided: Boolean = true,
     /** U2Net NPU masking knobs; defaults are tuned on captured scans. */
     val maskTta: Boolean = true,
     val maskTwoPass: Boolean = true,
@@ -41,6 +44,59 @@ data class PipelineSettings(
 ) {
     companion object {
         private const val PREFS = "pipeline_settings"
+
+        // Option array slot layout shared with NativeCore.reconstruct() and jni_bridge.cpp (P2-16).
+        const val OPT_DENSE = 0
+        const val OPT_FEATURE_MAX_SIDE = 1
+        const val OPT_MAX_FEATURES = 2
+        const val OPT_DENSE_MAX_SIDE = 3
+        const val OPT_MAX_DENSE_IMAGES = 4
+        const val OPT_MARKER_SIZE_MM = 5
+        const val OPT_MATCH_WINDOW = 6
+        const val OPT_RATIO_TEST_MILLI = 7
+        const val OPT_MAX_REPROJ_MILLI = 8
+        const val OPT_MIN_TRI_ANGLE_MILLI = 9
+        const val OPT_ROLLING_SHUTTER_MODE = 10
+        const val OPT_COUNT = 11
+
+        const val SFM_FLOAT_SCALE = 1000
+        const val ROLLING_SHUTTER_DEFAULT = 0
+        const val ROLLING_SHUTTER_OFF = 1
+        const val ROLLING_SHUTTER_ON = 2
+
+        /**
+         * Packs all Parallax SfM/MVS parameters into the `IntArray` consumed by `NativeCore.reconstruct`
+         * and `jni_bridge.cpp`. Non-positive numeric slots (`<= 0`) preserve `parallax::Options` defaults.
+         */
+        fun packNativeOptions(
+            dense: Boolean = true,
+            featureMaxSide: Int = 0,
+            maxFeatures: Int = 0,
+            denseMaxSide: Int = 0,
+            maxDenseImages: Int = 0,
+            markerSizeMm: Int = 0,
+            matchWindow: Int = 0,
+            ratioTest: Float = 0f,
+            maxReprojError: Float = 0f,
+            minTriAngleDeg: Float = 0f,
+            rollingShutter: Boolean? = null,
+        ): IntArray = intArrayOf(
+            if (dense) 1 else 0,
+            featureMaxSide.coerceAtLeast(0),
+            maxFeatures.coerceAtLeast(0),
+            denseMaxSide.coerceAtLeast(0),
+            maxDenseImages.coerceAtLeast(0),
+            markerSizeMm.coerceAtLeast(0),
+            matchWindow.coerceAtLeast(0),
+            if (ratioTest.isFinite() && ratioTest > 0f) (ratioTest * SFM_FLOAT_SCALE).roundToInt() else 0,
+            if (maxReprojError.isFinite() && maxReprojError > 0f) (maxReprojError * SFM_FLOAT_SCALE).roundToInt() else 0,
+            if (minTriAngleDeg.isFinite() && minTriAngleDeg > 0f) (minTriAngleDeg * SFM_FLOAT_SCALE).roundToInt() else 0,
+            when (rollingShutter) {
+                null -> ROLLING_SHUTTER_DEFAULT
+                false -> ROLLING_SHUTTER_OFF
+                true -> ROLLING_SHUTTER_ON
+            },
+        )
 
         fun load(context: Context): PipelineSettings {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -67,6 +123,7 @@ data class PipelineSettings(
                 densityStrategy = p.getString("densityStrategy", d.densityStrategy) ?: d.densityStrategy,
                 mcmcCloneOffset = p.getFloat("mcmcCloneOffset", d.mcmcCloneOffset),
                 mcmcGradientSampling = p.getFloat("mcmcGradientSampling", d.mcmcGradientSampling),
+                egsplatEvidenceGuided = p.getBoolean("egsplatEvidenceGuided", d.egsplatEvidenceGuided),
                 maskTta = p.getBoolean("maskTta", d.maskTta),
                 maskTwoPass = p.getBoolean("maskTwoPass", d.maskTwoPass),
                 maskCropMargin = p.getFloat("maskCropMargin", d.maskCropMargin),
@@ -77,6 +134,24 @@ data class PipelineSettings(
             )
         }
     }
+
+    /**
+     * Converts this settings snapshot into the full 11-slot `options` array forwarded through
+     * `ReconstructionService` -> `NativeCore.reconstruct` -> `jni_bridge.cpp` -> `parallax::Options`.
+     */
+    fun toNativeOptions(markerSizeMm: Int = 0): IntArray = packNativeOptions(
+        dense = sfmDense,
+        featureMaxSide = sfmFeatureSide,
+        maxFeatures = sfmMaxFeatures,
+        denseMaxSide = sfmDenseMaxSide,
+        maxDenseImages = sfmDenseMaxImages,
+        markerSizeMm = markerSizeMm,
+        matchWindow = sfmMatchWindow,
+        ratioTest = sfmRatio,
+        maxReprojError = sfmMaxReproj,
+        minTriAngleDeg = sfmMinTriAngle,
+        rollingShutter = sfmRollingShutter,
+    )
 
     fun save(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -101,6 +176,7 @@ data class PipelineSettings(
             .putString("densityStrategy", densityStrategy)
             .putFloat("mcmcCloneOffset", mcmcCloneOffset)
             .putFloat("mcmcGradientSampling", mcmcGradientSampling)
+            .putBoolean("egsplatEvidenceGuided", egsplatEvidenceGuided)
             .putBoolean("maskTta", maskTta)
             .putBoolean("maskTwoPass", maskTwoPass)
             .putFloat("maskCropMargin", maskCropMargin)

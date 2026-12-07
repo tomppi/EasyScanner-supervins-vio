@@ -40,6 +40,11 @@ object SamsungCameraVendor {
     private val disableFpsLimits = key("org.quic.camera.manualExposure.disableFPSLimits", Byte::class.javaObjectType)
     private val previewFps = key("org.quic.camera2.streamBasedFPS.info.PreviewFPS", Int::class.javaObjectType)
     private val videoFps = key("org.quic.camera2.streamBasedFPS.info.VideoFPS", Int::class.javaObjectType)
+    private val enableMfnr = key("org.codeaurora.qcamera3.sessionParameters.enableMFNR", Int::class.javaObjectType)
+    private val enableMctfRef = key("org.codeaurora.qcamera3.sessionParameters.enableMCTFwithReferenceFrame", Byte::class.javaObjectType)
+    private val enableAutoHdr = key("org.codeaurora.qcamera3.sessionParameters.EnableAutoHDR", Int::class.javaObjectType)
+    private val enableMfHdr = key("org.codeaurora.qcamera3.sessionParameters.EnableMFHDR", Int::class.javaObjectType)
+    private val enableVsr = key("org.codeaurora.qcamera3.sessionParameters.EnableVSR", Int::class.javaObjectType)
 
     @Volatile private var exposureTimeUnsupported = false
     @Volatile private var gainUnsupported = false
@@ -50,6 +55,11 @@ object SamsungCameraVendor {
     @Volatile private var disableFpsLimitsUnsupported = false
     @Volatile private var previewFpsUnsupported = false
     @Volatile private var videoFpsUnsupported = false
+    @Volatile private var enableMfnrUnsupported = false
+    @Volatile private var enableMctfRefUnsupported = false
+    @Volatile private var enableAutoHdrUnsupported = false
+    @Volatile private var enableMfHdrUnsupported = false
+    @Volatile private var enableVsrUnsupported = false
 
     val available: Boolean
         get() = exposureTime != null && gain != null && sensitivity != null
@@ -104,5 +114,14 @@ object SamsungCameraVendor {
         safeSet(builder, videoFps, targetFps, videoFpsUnsupported) {
             videoFpsUnsupported = true
         }
+    }
+
+    /** Disable multi-frame ISP features (MFNR/MCTF/AutoHDR/VSR) to minimize dual-camera 60 Hz pipeline latency. */
+    fun applyLowLatency(builder: CaptureRequest.Builder) {
+        safeSet(builder, enableMfnr, 0, enableMfnrUnsupported) { enableMfnrUnsupported = true }
+        safeSet(builder, enableMctfRef, 0.toByte(), enableMctfRefUnsupported) { enableMctfRefUnsupported = true }
+        safeSet(builder, enableAutoHdr, 0, enableAutoHdrUnsupported) { enableAutoHdrUnsupported = true }
+        safeSet(builder, enableMfHdr, 0, enableMfHdrUnsupported) { enableMfHdrUnsupported = true }
+        safeSet(builder, enableVsr, 0, enableVsrUnsupported) { enableVsrUnsupported = true }
     }
 }

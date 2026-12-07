@@ -47,8 +47,32 @@ class AutoLaserPlane {
         val baselineMm: Double get() = abs(dMm)
     }
 
+    data class FitProgress(
+        val framesSeen: Int,
+        val totalPoints: Int,
+        val requiredPoints: Int,
+        val activeBins: Int,
+        val requiredBins: Int,
+        val zSpanMm: Double,
+        val requiredSpanMm: Double,
+        val locked: PlaneModel?,
+    )
+
     @Volatile
     var lockedPlane: PlaneModel? = null
+        private set
+
+    @Volatile
+    var lastProgress: FitProgress = FitProgress(
+        framesSeen = 0,
+        totalPoints = 0,
+        requiredPoints = MIN_POINTS_TO_LOCK,
+        activeBins = 0,
+        requiredBins = MIN_Z_BINS_TO_LOCK,
+        zSpanMm = 0.0,
+        requiredSpanMm = MIN_Z_SPAN_MM,
+        locked = null,
+    )
         private set
 
     private val numBins = ((MAX_Z_MM - MIN_Z_MM) / BIN_WIDTH_MM).toInt()
@@ -67,6 +91,7 @@ class AutoLaserPlane {
         framesSeen = 0
         framesSinceRefine = 0
         driftStrikeCount = 0
+        lastProgress = FitProgress(0, 0, MIN_POINTS_TO_LOCK, 0, MIN_Z_BINS_TO_LOCK, 0.0, MIN_Z_SPAN_MM, null)
     }
 
     /** Seeds a previously locked rigid laser plane (e.g. loaded from disk across app restarts). */
@@ -82,7 +107,18 @@ class AutoLaserPlane {
         }
         if (!isPhysicallyPlausible(nx, ny, d)) return
         reset()
-        lockedPlane = model.copy(nx = nx, ny = ny, nz = nz, dMm = d)
+        val seeded = model.copy(nx = nx, ny = ny, nz = nz, dMm = d)
+        lockedPlane = seeded
+        lastProgress = FitProgress(
+            framesSeen = 0,
+            totalPoints = seeded.inlierCount,
+            requiredPoints = MIN_POINTS_TO_LOCK,
+            activeBins = MIN_Z_BINS_TO_LOCK,
+            requiredBins = MIN_Z_BINS_TO_LOCK,
+            zSpanMm = seeded.zSpanMm,
+            requiredSpanMm = MIN_Z_SPAN_MM,
+            locked = seeded,
+        )
     }
 
     private fun isPhysicallyPlausible(nx: Double, ny: Double, dMm: Double): Boolean {
@@ -147,34 +183,59 @@ class AutoLaserPlane {
      *
      * When [allowRefit] is `false` (during active scan recording), an already-locked plane is
      * strictly frozen so sweeping onto far walls or reflections can never unlock or alter it mid-scan.
+     *
+     * When [lowMotion] is `false` (brisk hand motion / non-ZUPT), noisy high-motion stereo frames
+     * are skipped once the plane is locked or partially populated, while cold-start frames still
+     * ingest immediately so initial fit feedback stays responsive.
      */
     fun feedStereoPoints(
         pointsWideMm: FloatArray,
         count: Int,
         allowRefit: Boolean = true,
+        lowMotion: Boolean = true,
     ): PlaneModel? {
         val cur = lockedPlane
-        // Never overwrite a frozen plane during recording, and never let biased 15 mm stereo
-        // overwrite a high-accuracy multi-view VIO-orbit self-calibrated plane (use manual Re-lock).
-        if (cur != null && (!allowRefit || cur.source == SOURCE_VIO_ORBIT)) return cur
+        // Never overwrite a frozen plane during recording.
+        if (cur != null && !allowRefit) return cur
         if (count < 16 || pointsWideMm.size < count * 3) return cur
+
+        if (!lowMotion) {
+            if (cur != null) return cur
+            if (currentBinPointCount() >= PARTIAL_POPULATION_POINTS) return null
+        }
+
         framesSeen++
 
         if (cur != null) {
-            // Only evaluate drift on frames with strong close-range stereo coverage so far walls
-            // or sparse reflections never trigger a false unlock.
+            // Protect accurate VIO-calibrated planes (VIO flat-surface or VIO-orbit) from biased
+            // 15 mm stereo jitter, while still allowing untrusted noisy VIO-fits (> 6 mm MAD) or
+            // gross physical remounts (> 55 mm) to unlock cleanly while idle.
+            val isVioPlane = cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE
             val medErr = medianAbsPlaneError(cur, pointsWideMm, count, minSamples = MIN_DRIFT_SAMPLES)
-            if (medErr.isFinite() && medErr > DRIFT_UNLOCK_MM) {
+            val unlockThresh = when {
+                !isVioPlane -> DRIFT_UNLOCK_MM
+                cur.residualMadMm > UNTRUSTED_VIO_MAD_MM -> DRIFT_UNLOCK_MM
+                else -> VIO_GROSS_DRIFT_UNLOCK_MM
+            }
+            val strikesNeeded = if (isVioPlane && cur.residualMadMm <= UNTRUSTED_VIO_MAD_MM) {
+                VIO_DRIFT_STRIKES_TO_UNLOCK
+            } else {
+                DRIFT_STRIKES_TO_UNLOCK
+            }
+            if (medErr.isFinite() && medErr > unlockThresh) {
                 driftStrikeCount++
-                if (driftStrikeCount >= DRIFT_STRIKES_TO_UNLOCK) {
+                if (driftStrikeCount >= strikesNeeded) {
                     reset()
                     ingestPoints(pointsWideMm, count, maxTake = 80)
-                    return trySolveAndUpdate()
+                    val solved = trySolveAndUpdate()
+                    updateProgressSnapshot()
+                    return solved
                 }
                 return cur
             } else if (medErr.isFinite()) {
                 driftStrikeCount = 0
             }
+            if (isVioPlane) return cur
             // Gently enrich depth bins and refine periodically while idle to tighten accuracy.
             if (framesSeen % 4 == 0) {
                 ingestPoints(pointsWideMm, count, maxTake = 48)
@@ -184,15 +245,56 @@ class AutoLaserPlane {
                 framesSinceRefine = 0
                 trySolveAndUpdate(existing = cur)
             }
+            updateProgressSnapshot()
             return lockedPlane
         }
 
         // Not yet locked: accumulate depth-balanced points and attempt RANSAC lock.
         ingestPoints(pointsWideMm, count, maxTake = 80)
-        if (framesSeen >= MIN_FRAMES_TO_LOCK) {
-            return trySolveAndUpdate()
+        val solved = if (framesSeen >= MIN_FRAMES_TO_LOCK) trySolveAndUpdate() else null
+        updateProgressSnapshot()
+        return solved
+    }
+
+    private fun currentBinPointCount(): Int {
+        var total = 0
+        for (b in 0 until numBins) total += binCount[b]
+        return total
+    }
+
+    private fun updateProgressSnapshot() {
+        var total = 0
+        var activeBins = 0
+        var zMin = Double.POSITIVE_INFINITY
+        var zMax = Double.NEGATIVE_INFINITY
+        for (b in 0 until numBins) {
+            val c = binCount[b]
+            if (c > 0) {
+                total += c
+                if (c >= 4) activeBins++
+                val arr = binPts[b]
+                for (k in 0 until c) {
+                    val z = arr[k * 3 + 2].toDouble()
+                    if (z < zMin) zMin = z
+                    if (z > zMax) zMax = z
+                }
+            }
         }
-        return null
+        val locked = lockedPlane
+        // Preserve seeded stats after loadFromFile/seedPlane when depth bins are still empty (P2-30).
+        val effTotal = if (locked != null && total == 0) locked.inlierCount else total
+        val effActiveBins = if (locked != null && total == 0) MIN_Z_BINS_TO_LOCK else activeBins
+        val span = if (total >= 2 && zMax > zMin) zMax - zMin else (locked?.zSpanMm ?: 0.0)
+        lastProgress = FitProgress(
+            framesSeen = framesSeen,
+            totalPoints = effTotal,
+            requiredPoints = MIN_POINTS_TO_LOCK,
+            activeBins = effActiveBins,
+            requiredBins = MIN_Z_BINS_TO_LOCK,
+            zSpanMm = span,
+            requiredSpanMm = MIN_Z_SPAN_MM,
+            locked = locked,
+        )
     }
 
     /**
@@ -483,6 +585,12 @@ class AutoLaserPlane {
     companion object {
         const val SOURCE_STEREO = "stereo"
         const val SOURCE_VIO_ORBIT = "vio_orbit"
+        const val SOURCE_VIO_SURFACE = "vio_surface"
+        /** Max refined multi-view MAD error (mm) allowed before persisting a VIO-orbit self-calibrated plane. */
+        const val MAX_TRUSTED_VIO_MAD_MM = 4.5
+        private const val UNTRUSTED_VIO_MAD_MM = 6.0
+        private const val VIO_GROSS_DRIFT_UNLOCK_MM = 55.0
+        private const val VIO_DRIFT_STRIKES_TO_UNLOCK = 10
         // Fit the rigid laser plane strictly from close-range stereo points (140..500 mm) where
         // 15 mm stereo disparity is high-SNR; once locked, ray-plane intersection covers 80..1100 mm.
         private const val MIN_Z_MM = 140.0
@@ -491,8 +599,9 @@ class AutoLaserPlane {
         private const val MAX_PER_BIN = 45
         private const val MIN_FRAMES_TO_LOCK = 4
         private const val MIN_POINTS_TO_LOCK = 140
-        private const val MIN_Z_BINS_TO_LOCK = 3
-        private const val MIN_Z_SPAN_MM = 55.0
+        private const val PARTIAL_POPULATION_POINTS = 48
+        private const val MIN_Z_BINS_TO_LOCK = 5
+        private const val MIN_Z_SPAN_MM = 110.0
         private const val MIN_INLIERS = 80
         private const val MIN_INLIER_FRACTION = 0.56
         private const val RANSAC_ITERS = 150

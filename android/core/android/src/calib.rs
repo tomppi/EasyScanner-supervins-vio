@@ -27,8 +27,16 @@ pub enum CalibState {
 }
 
 pub enum Outcome {
-    Solved { k: Intrinsics, rms: f64 },
-    Rejected { rms: f64, reason: String },
+    Solved {
+        k: Intrinsics,
+        rms: f64,
+        camera_id: String,
+        focus_diopters: Option<f64>,
+    },
+    Rejected {
+        rms: f64,
+        reason: String,
+    },
 }
 
 struct View {
@@ -36,19 +44,41 @@ struct View {
     ids: Vec<i32>,
 }
 
+pub fn focus_matches(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.is_finite() && y.is_finite() && (x - y).abs() <= 0.05,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub struct LiveCalibrator {
     pub target: usize,
     min_corners: usize,
     views: Vec<View>,
     wh: Option<(u32, u32)>,
+    captured_camera_id: Option<String>,
+    captured_focus_diopters: Option<Option<f64>>,
     solved_at: usize,
-    job: Option<JoinHandle<Outcome>>,
+    generation: u64,
+    job: Option<(u64, JoinHandle<Outcome>)>,
     pub last_rms: Option<f64>,
 }
 
 impl LiveCalibrator {
     pub fn new(target: usize) -> Self {
-        LiveCalibrator { target, min_corners: 8, views: Vec::new(), wh: None, solved_at: 0, job: None, last_rms: None }
+        LiveCalibrator {
+            target,
+            min_corners: 8,
+            views: Vec::new(),
+            wh: None,
+            captured_camera_id: None,
+            captured_focus_diopters: None,
+            solved_at: 0,
+            generation: 0,
+            job: None,
+            last_rms: None,
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -56,21 +86,33 @@ impl LiveCalibrator {
     }
 
     pub fn solving(&self) -> bool {
-        self.job.is_some()
+        self.job.as_ref().is_some_and(|(job_gen, _)| *job_gen == self.generation)
     }
 
     /// Store one detected view. Rejects too few corners and near-duplicates
     /// (same corner count, centroid moved less than ~8 px at 1920 px), so
     /// holding the board still does not flood the set. Views must share one
-    /// resolution; a different one starts the set over.
-    pub fn capture(&mut self, corners: &Vector<Point2f>, ids: &Vector<i32>, wh: (u32, u32)) -> bool {
-        if self.job.is_some() || corners.len() < self.min_corners {
+    /// resolution, camera id, and focus setting; a change starts the set over.
+    pub fn capture(
+        &mut self,
+        corners: &Vector<Point2f>,
+        ids: &Vector<i32>,
+        wh: (u32, u32),
+        camera_id: &str,
+        focus_diopters: Option<f64>,
+    ) -> bool {
+        if self.solving() || corners.len() < self.min_corners {
             return false;
         }
-        if self.wh != Some(wh) {
+        let meta_changed = self.wh != Some(wh)
+            || self.captured_camera_id.as_deref() != Some(camera_id)
+            || self.captured_focus_diopters.is_none_or(|f| !focus_matches(f, focus_diopters));
+        if meta_changed {
             self.views.clear();
             self.solved_at = 0;
             self.wh = Some(wh);
+            self.captured_camera_id = Some(camera_id.to_string());
+            self.captured_focus_diopters = Some(focus_diopters);
         }
         let c: Vec<Point2f> = corners.to_vec();
         let centroid = mean(&c);
@@ -82,40 +124,70 @@ impl LiveCalibrator {
         if dup {
             return false;
         }
+        let max_views = (self.target * 3).max(128);
+        if self.views.len() >= max_views {
+            self.views.remove(0);
+            self.solved_at = self.solved_at.saturating_sub(1);
+        }
         self.views.push(View { corners: c, ids: ids.to_vec() });
         true
     }
 
     pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.views.clear();
+        self.wh = None;
+        self.captured_camera_id = None;
+        self.captured_focus_diopters = None;
         self.solved_at = 0;
         self.last_rms = None;
     }
 
     /// Start a background solve once the set reaches the target, and again
     /// every `target/12` new views after a rejected attempt.
-    pub fn maybe_solve(&mut self, spec: BoardSpec, seed: Intrinsics) -> bool {
+    pub fn maybe_solve(
+        &mut self,
+        spec: BoardSpec,
+        seed: Intrinsics,
+        camera_id: &str,
+        focus_diopters: Option<f64>,
+    ) -> bool {
         let step = (self.target / 12).max(1);
         let Some(wh) = self.wh else { return false };
-        if self.job.is_some() || self.views.len() < self.target || self.views.len() - self.solved_at < step {
+        if self.solving() || self.views.len() < self.target || self.views.len().saturating_sub(self.solved_at) < step {
+            return false;
+        }
+        if self.captured_camera_id.as_deref() != Some(camera_id)
+            || self.captured_focus_diopters.is_none_or(|f| !focus_matches(f, focus_diopters))
+        {
             return false;
         }
         self.solved_at = self.views.len();
         let views: Vec<(Vec<Point2f>, Vec<i32>)> = self.views.iter().map(|v| (v.corners.clone(), v.ids.clone())).collect();
         let (min_corners, min_views) = (self.min_corners, self.target);
-        self.job = Some(std::thread::spawn(move || match solve(spec, &views, wh, seed, min_corners, min_views) {
-            Ok(o) => o,
-            Err(e) => Outcome::Rejected { rms: f64::INFINITY, reason: format!("calibrateCamera failed: {e}") },
-        }));
+        let job_gen = self.generation;
+        let cap_cam_id = self.captured_camera_id.clone().unwrap_or_else(|| camera_id.to_string());
+        let cap_focus = self.captured_focus_diopters.unwrap_or(focus_diopters);
+        let handle = std::thread::spawn(move || {
+            match solve(spec, &views, wh, seed, min_corners, min_views, cap_cam_id, cap_focus) {
+                Ok(o) => o,
+                Err(e) => Outcome::Rejected { rms: f64::INFINITY, reason: format!("calibrateCamera failed: {e}") },
+            }
+        });
+        self.job = Some((job_gen, handle));
         true
     }
 
-    /// The finished background solve, if any.
+    /// The finished background solve, if any. Discards results from superseded generations.
     pub fn poll(&mut self) -> Option<Outcome> {
-        if !self.job.as_ref()?.is_finished() {
+        if !self.job.as_ref()?.1.is_finished() {
             return None;
         }
-        let out = self.job.take()?.join().unwrap_or(Outcome::Rejected { rms: f64::INFINITY, reason: "solver panicked".into() });
+        let (job_gen, handle) = self.job.take()?;
+        let out = handle.join().unwrap_or(Outcome::Rejected { rms: f64::INFINITY, reason: "solver panicked".into() });
+        if job_gen != self.generation {
+            return None;
+        }
         match &out {
             Outcome::Solved { rms, .. } | Outcome::Rejected { rms, .. } => self.last_rms = rms.is_finite().then_some(*rms),
         }
@@ -128,6 +200,7 @@ fn mean(c: &[Point2f]) -> (f32, f32) {
     (c.iter().map(|p| p.x).sum::<f32>() / n, c.iter().map(|p| p.y).sum::<f32>() / n)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve(
     spec: BoardSpec,
     views: &[(Vec<Point2f>, Vec<i32>)],
@@ -135,6 +208,8 @@ fn solve(
     seed: Intrinsics,
     min_corners: usize,
     min_views: usize,
+    camera_id: String,
+    focus_diopters: Option<f64>,
 ) -> opencv::Result<Outcome> {
     let board = make_board(&spec)?;
     let mut obj_all: Vector<Vector<Point3f>> = Vector::new();
@@ -181,7 +256,7 @@ fn solve(
         criteria,
     )?;
 
-    let gate = MAX_RMS_PX * (w as f64 / 1920.0).max(1.0);
+    let gate = MAX_RMS_PX * (w.max(h) as f64 / 1920.0).max(1.0);
     if !rms.is_finite() || rms > gate {
         return Ok(Outcome::Rejected { rms, reason: format!("rms {rms:.2} px > {gate:.2}") });
     }
@@ -207,5 +282,5 @@ fn solve(
             ),
         });
     }
-    Ok(Outcome::Solved { k: out, rms })
+    Ok(Outcome::Solved { k: out, rms, camera_id, focus_diopters })
 }

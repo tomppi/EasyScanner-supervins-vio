@@ -81,6 +81,8 @@ class PatchMap(
     ) {
         /** Current world->camera pose after any loop correction. */
         var pose: RigidPose = mesh.refPose
+        /** Pre-snap sequential odometry transform from the preceding patch (`T_cur <- prev`). */
+        var odomFromPrev: RigidPose? = null
         /** Pose-graph edge to an earlier patch, when a visual link was found. */
         var visualOldId: Int = -1
         var visualRel: RigidPose? = null
@@ -88,6 +90,8 @@ class PatchMap(
 
     class Submap(val id: Int, voxelSizeM: Float) {
         val patches = ArrayList<PatchEntry>()
+        /** Serializes TSDF mutations/rebuilds and laserFrames updates on this submap. */
+        val tsdfLock = Any()
         val tsdf = if (NativeLiveTsdf.available) {
             TsdfVolume(voxelSizeM = 0.003f, maxBlocks = 40_000, maxIntegrateDepthM = 2.0)
         } else {
@@ -148,8 +152,9 @@ class PatchMap(
     fun allSubmapsSnapshot(): List<Pair<Int, List<PatchEntry>>> = synchronized(lock) {
         submaps.map { it.id to it.patches.toList() }
     }
-    fun activeTsdfStats(): TsdfVolume.Stats? = synchronized(lock) {
-        if (activeSubmapIndex < 0) null else submaps[activeSubmapIndex].tsdf.stats()
+    fun activeTsdfStats(): TsdfVolume.Stats? {
+        val sub = synchronized(lock) { if (activeSubmapIndex < 0) null else submaps[activeSubmapIndex] } ?: return null
+        return sub.tsdf.stats()
     }
     fun activeNativeTsdfHandle(): Long = synchronized(lock) {
         if (activeSubmapIndex < 0) 0L else submaps[activeSubmapIndex].tsdf.nativeHandle()
@@ -162,14 +167,18 @@ class PatchMap(
         val sub = synchronized(lock) { if (activeSubmapIndex < 0) null else submaps[activeSubmapIndex] } ?: return -1
         return sub.tsdf.writeNativeMeshPly(file, toMillimetres)
     }
-    fun release() = synchronized(lock) {
-        for (s in submaps) s.tsdf.release()
-        submaps.clear()
-        activeSubmapIndex = -1
-        activePoseState = null
-        cachedPatchCount = 0
-        cachedSubmapCount = 0
-        lastRejectedView = null
+    fun release() {
+        val toRelease = synchronized(lock) {
+            val copy = submaps.toList()
+            submaps.clear()
+            activeSubmapIndex = -1
+            activePoseState = null
+            cachedPatchCount = 0
+            cachedSubmapCount = 0
+            lastRejectedView = null
+            copy
+        }
+        for (s in toRelease) s.tsdf.release()
     }
 
     /**
@@ -425,15 +434,16 @@ class PatchMap(
 
         val cfg = icpConfigOverride ?: icpConfig
         val usedMarker = boardPose != null && anchorW != null && anchorB != null
-        val loopCandidates = loopCandidates(featDesc, featCount)
-        logI("patch search db=" + LoopDb.isLoaded() + " candidates=" + loopCandidates.size + " features=" + featCount)
-        val visualLink = visualPose(featKp, featDesc, featCount, camera, rawPose, loopCandidates)
-        val visualPose = visualLink?.pose
-        val initPose = visualPose ?: if (usedMarker) {
+        val odomPose = if (usedMarker) {
             LaserIcp.poseFromSharedBoard(anchorW, anchorB, boardPose)
         } else {
             LaserIcp.compose(rawPose, runningCorr)
         }
+        val loopCandidates = loopCandidates(featDesc, featCount)
+        logI("patch search db=" + LoopDb.isLoaded() + " candidates=" + loopCandidates.size + " features=" + featCount)
+        val visualLink = visualPose(featKp, featDesc, featCount, camera, odomPose, loopCandidates)
+        val visualPose = visualLink?.pose
+        val initPose = visualPose ?: odomPose
 
         // Run ICP outside PatchMap.lock so camera frames & VIO never block.
         val target = buildSubmapSurface(activeSub, existingPatches, cfg.maxCorrDistM)
@@ -461,11 +471,18 @@ class PatchMap(
                 }
             }
             val placedMesh = AdaptiveDepthMesh(reg.refinedPose, camera, rawDepth, scale, offset, rgb518, validMask518)
-            activeSub.tsdf.integrateDepthMap(reg.refinedPose, camera, rawDepth, scale, offset, rgb518, validMask518)
-            if (laserCamM.size >= 3) {
-                placedMesh.addLaserFrame(reg.refinedPose, laserCamM)
-                activeSub.tsdf.integrateLaserFrame(reg.refinedPose, laserCamM)
+            synchronized(activeSub.tsdfLock) {
+                activeSub.tsdf.integrateDepthMap(reg.refinedPose, camera, rawDepth, scale, offset, rgb518, validMask518)
+                if (laserCamM.size >= 3) {
+                    placedMesh.addLaserFrame(reg.refinedPose, laserCamM)
+                    activeSub.tsdf.integrateLaserFrame(reg.refinedPose, laserCamM)
+                }
             }
+            // Store the pre-visual-snap sequential odometry delta from the previous patch so
+            // optimizeAndRebuild() preserves the true loop-closure residual instead of baking in a seam.
+            val prevPose = existingPatches.lastOrNull()?.pose
+            val preSnapPose = if (visualPose != null) odomPose else reg.refinedPose
+            val odomFromPrev = prevPose?.let { LaserIcp.compose(preSnapPose, LaserIcp.invert(it)) }
             synchronized(lock) {
                 activeSub.submapToRawVio = LaserIcp.compose(LaserIcp.invert(rawPose), reg.refinedPose)
                 if (boardPose != null && activeSub.anchorBoardToCam == null) {
@@ -478,6 +495,7 @@ class PatchMap(
                     if (laserCamM.size >= 3) mutableListOf(reg.refinedPose to laserCamM.copyOf()) else mutableListOf(),
                     featKp, featDesc, featCount,
                 )
+                entry.odomFromPrev = odomFromPrev
                 entry.visualOldId = visualLink?.oldId ?: -1
                 entry.visualRel = visualLink?.rel
                 activeSub.patches.add(entry)
@@ -517,10 +535,11 @@ class PatchMap(
             newSub.anchorWorldToCam = rawPose
             newSub.anchorBoardToCam = boardPose
         }
-        synchronized(lock) {
+        val toRelease = ArrayList<Submap>()
+        val outcome = synchronized(lock) {
             // Release TSDF memory of older inactive submaps beyond 2 so memory stays bounded.
             if (submaps.size >= 2) {
-                for (i in 0 until submaps.size - 1) submaps[i].tsdf.release()
+                for (i in 0 until submaps.size - 1) toRelease.add(submaps[i])
             }
             val entry = PatchEntry(
                 nextPatchId++, newSub.id, newMesh, rawPose, boardPose, reg,
@@ -535,13 +554,15 @@ class PatchMap(
             submaps.add(newSub)
             activeSubmapIndex = submaps.lastIndex
             publishPoseStateLocked()
-            return AddPatchOutcome(
+            AddPatchOutcome(
                 patchId = entry.id, submapId = newSub.id, fusedIntoActiveSubmap = false,
                 createdNewSubmap = true, registration = reg,
                 patchCount = submaps.sumOf { it.patches.size }, submapCount = submaps.size,
                 visualOldId = entry.visualOldId, visualRel = entry.visualRel,
             )
         }
+        for (s in toRelease) s.tsdf.release()
+        return outcome
     }
 
     /**
@@ -576,20 +597,22 @@ class PatchMap(
         var oob = 0
         var newBlocks = 0
         var latestWorld = FloatArray(0)
-        for (p in candidates) {
-            synchronized(p.laserFrames) {
-                if (p.laserFrames.size < 600) p.laserFrames.add(framePose to laserCamM.copyOf())
+        synchronized(sub.tsdfLock) {
+            for (p in candidates) {
+                synchronized(p.laserFrames) {
+                    if (p.laserFrames.size < 600) p.laserFrames.add(framePose to laserCamM.copyOf())
+                }
+                val (st, worldPts) = p.mesh.addLaserFrame(framePose, laserCamM)
+                accepted += st.acceptedPoints
+                outliers += st.rejectedOutliers
+                oob += st.rejectedOutOfBounds
+                newBlocks += st.newlyRefinedBlocks
+                if (worldPts.size > latestWorld.size) latestWorld = worldPts
             }
-            val (st, worldPts) = p.mesh.addLaserFrame(framePose, laserCamM)
-            accepted += st.acceptedPoints
-            outliers += st.rejectedOutliers
-            oob += st.rejectedOutOfBounds
-            newBlocks += st.newlyRefinedBlocks
-            if (worldPts.size > latestWorld.size) latestWorld = worldPts
-        }
-        // Carve every accepted metric laser point into the volumetric TSDF (high authority weight).
-        if (accepted > 0) {
-            sub.tsdf.integrateLaserFrame(framePose, laserCamM)
+            // Carve every accepted metric laser point into the volumetric TSDF (high authority weight).
+            if (accepted > 0) {
+                sub.tsdf.integrateLaserFrame(framePose, laserCamM)
+            }
         }
         val (totBlocks, totCells) = synchronized(lock) {
             val patches = if (activeSubmapIndex >= 0 && submaps[activeSubmapIndex] === sub) sub.patches else emptyList()
@@ -602,13 +625,16 @@ class PatchMap(
     private fun applyGlobalLoopCorrection(sub: Submap, correction: RigidPose) {
         val patches = synchronized(lock) { sub.patches.toList() }
         val inv = LaserIcp.invert(correction)
-        sub.tsdf.clear()
-        for (p in patches) {
-            p.pose = LaserIcp.compose(p.pose, inv)
-            if (p.rawDepth.isEmpty() || p.camera == null) continue
-            sub.tsdf.integrateDepthMap(p.pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
-            for ((laserPose, points) in p.laserFrames) {
-                if (points.size >= 3) sub.tsdf.integrateLaserFrame(LaserIcp.compose(laserPose, inv), points)
+        synchronized(sub.tsdfLock) {
+            sub.tsdf.clear()
+            for (p in patches) {
+                p.pose = LaserIcp.compose(p.pose, inv)
+                if (p.rawDepth.isEmpty() || p.camera == null) continue
+                sub.tsdf.integrateDepthMap(p.pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
+                val lfCopy = synchronized(p.laserFrames) { p.laserFrames.toList() }
+                for ((laserPose, points) in lfCopy) {
+                    if (points.size >= 3) sub.tsdf.integrateLaserFrame(LaserIcp.compose(laserPose, inv), points)
+                }
             }
         }
     }
@@ -677,7 +703,8 @@ class PatchMap(
         val edges = ArrayList<PatchPoseGraph.Edge>()
         for (i in 0 until patches.size - 1) {
             val a = patches[i]; val b = patches[i + 1]
-            edges.add(PatchPoseGraph.Edge(i, i + 1, LaserIcp.compose(b.pose, LaserIcp.invert(a.pose)), 1.0))
+            val odomRel = b.odomFromPrev ?: LaserIcp.compose(b.pose, LaserIcp.invert(a.pose))
+            edges.add(PatchPoseGraph.Edge(i, i + 1, odomRel, 1.0))
         }
         for (i in patches.indices) {
             val p = patches[i]
@@ -688,20 +715,29 @@ class PatchMap(
         if (edges.size < patches.size - 1) return 0
         logI("pose graph nodes=" + patches.size + " edges=" + edges.size + " visual=" + patches.count { it.visualOldId >= 0 })
         val solved = PatchPoseGraph.optimize(patches.map { it.pose }, edges)
-        sub.tsdf.clear()
-        for (i in patches.indices) {
-            val p = patches[i]
-            val old = p.pose
-            val newPose = solved[i]
-            p.pose = newPose
-            if (p.rawDepth.isEmpty() || p.camera == null) continue
-            sub.tsdf.integrateDepthMap(p.pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
-            val invOld = LaserIcp.invert(old)
-            for (k in p.laserFrames.indices) {
-                val (laserPose, points) = p.laserFrames[k]
-                if (points.size >= 3) {
-                    val attached = LaserIcp.compose(LaserIcp.compose(laserPose, invOld), newPose)
-                    p.laserFrames[k] = attached to points
+        synchronized(sub.tsdfLock) {
+            sub.tsdf.clear()
+            for (i in patches.indices) {
+                val p = patches[i]
+                val old = p.pose
+                val newPose = solved[i]
+                p.pose = newPose
+                if (p.rawDepth.isEmpty() || p.camera == null) continue
+                sub.tsdf.integrateDepthMap(p.pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
+                val invOld = LaserIcp.invert(old)
+                val updatedFrames = synchronized(p.laserFrames) {
+                    val out = ArrayList<Pair<RigidPose, FloatArray>>(p.laserFrames.size)
+                    for (k in p.laserFrames.indices) {
+                        val (laserPose, points) = p.laserFrames[k]
+                        if (points.size >= 3) {
+                            val attached = LaserIcp.compose(LaserIcp.compose(laserPose, invOld), newPose)
+                            p.laserFrames[k] = attached to points
+                            out.add(attached to points)
+                        }
+                    }
+                    out
+                }
+                for ((attached, points) in updatedFrames) {
                     sub.tsdf.integrateLaserFrame(attached, points)
                 }
             }
@@ -729,16 +765,19 @@ class PatchMap(
             sub = submaps[activeSubmapIndex]
             patches = sub.patches.toList()
         }
-        sub.tsdf.clear()
         var applied = 0
-        for (p in patches) {
-            if (p.rawDepth.isEmpty() || p.camera == null) continue
-            val pose = correction(p.rawPose)
-            sub.tsdf.integrateDepthMap(pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
-            for ((laserPose, points) in p.laserFrames) {
-                if (points.size >= 3) sub.tsdf.integrateLaserFrame(correction(laserPose), points)
+        synchronized(sub.tsdfLock) {
+            sub.tsdf.clear()
+            for (p in patches) {
+                if (p.rawDepth.isEmpty() || p.camera == null) continue
+                val pose = correction(p.rawPose)
+                sub.tsdf.integrateDepthMap(pose, p.camera, p.rawDepth, p.scale, p.offset, p.rgb518, p.validMask)
+                val lfCopy = synchronized(p.laserFrames) { p.laserFrames.toList() }
+                for ((laserPose, points) in lfCopy) {
+                    if (points.size >= 3) sub.tsdf.integrateLaserFrame(correction(laserPose), points)
+                }
+                applied++
             }
-            applied++
         }
         return applied
     }
@@ -760,7 +799,9 @@ class PatchMap(
         if (!LoopDb.isLoaded() || n < 12) return emptyList()
         val byId = HashMap<Int, PatchEntry>()
         synchronized(lock) {
-            for (s in submaps) for (p in s.patches) if (p.dbId >= 0) byId[p.dbId] = p
+            if (activeSubmapIndex < 0) return emptyList()
+            val activeSub = submaps[activeSubmapIndex]
+            for (p in activeSub.patches) if (p.dbId >= 0) byId[p.dbId] = p
         }
         if (byId.isEmpty()) return emptyList()
         return try {
@@ -772,7 +813,7 @@ class PatchMap(
 
     private fun visualPose(
         kpNew: FloatArray, descNew: FloatArray, nNew: Int,
-        camera: DepthCamera, rawPose: RigidPose, loopCandidates: List<PatchEntry>,
+        camera: DepthCamera, priorPose: RigidPose, loopCandidates: List<PatchEntry>,
     ): VisualLink? {
         if (nNew < 12 || descNew.isEmpty() || !LoopMatcher.isReady()) return null
         if (!OpenCVLoader.initLocal()) return null
@@ -813,17 +854,25 @@ class PatchMap(
                 imgP.add(Point(uv[0], uv[1]))
             }
             if (objP.size < 8) continue
+            var obj: MatOfPoint3f? = null
+            var img: MatOfPoint2f? = null
+            var k: Mat? = null
+            var dist: MatOfDouble? = null
+            var rvec: Mat? = null
+            var tvec: Mat? = null
+            var inliers: Mat? = null
+            var r: Mat? = null
             try {
-                val obj = MatOfPoint3f().apply { fromArray(*objP.toTypedArray()) }
-                val img = MatOfPoint2f().apply { fromArray(*imgP.toTypedArray()) }
-                val k = Mat.eye(3, 3, CvType.CV_64F)
-                val dist = MatOfDouble()
-                val rvec = Mat()
-                val tvec = Mat()
-                val inliers = Mat()
+                obj = MatOfPoint3f().apply { fromArray(*objP.toTypedArray()) }
+                img = MatOfPoint2f().apply { fromArray(*imgP.toTypedArray()) }
+                k = Mat.eye(3, 3, CvType.CV_64F)
+                dist = MatOfDouble()
+                rvec = Mat()
+                tvec = Mat()
+                inliers = Mat()
                 val ok = Calib3d.solvePnPRansac(obj, img, k, dist, rvec, tvec, false, 100, 0.005f, 0.99, inliers)
                 if (!ok || inliers.rows() < 8) continue
-                val r = Mat()
+                r = Mat()
                 Calib3d.Rodrigues(rvec, r)
                 val rd = DoubleArray(9)
                 r.get(0, 0, rd)
@@ -831,15 +880,24 @@ class PatchMap(
                 tvec.get(0, 0, td)
                 val rel = RigidPose(rd, td)
                 val pose = LaserIcp.compose(rel, old.pose)
-                // Reject a visual pose that disagrees wildly with the VIO prior.
+                // Reject a visual pose that disagrees wildly with the submap-aligned VIO prior.
                 val cNew = pose.cameraCentre()
-                val cRaw = rawPose.cameraCentre()
-                val dx = cNew[0] - cRaw[0]; val dy = cNew[1] - cRaw[1]; val dz = cNew[2] - cRaw[2]
+                val cPrior = priorPose.cameraCentre()
+                val dx = cNew[0] - cPrior[0]; val dy = cNew[1] - cPrior[1]; val dz = cNew[2] - cPrior[2]
                 if (kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) > 0.75) continue
                 logI("visual link old=" + old.id + " inliers=" + inliers.rows() + " pairs=" + count)
                 return VisualLink(pose, old.id, rel)
             } catch (_: Throwable) {
                 continue
+            } finally {
+                obj?.release()
+                img?.release()
+                k?.release()
+                dist?.release()
+                rvec?.release()
+                tvec?.release()
+                inliers?.release()
+                r?.release()
             }
         }
         return null

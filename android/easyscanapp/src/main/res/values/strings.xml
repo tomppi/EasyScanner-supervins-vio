@@ -40,6 +40,7 @@
     <string name="no_camera">No back camera found.</string>
 
     <!-- guided steps -->
+    <string name="step_calibrate">Calibrate</string>
     <string name="step_board">Board</string>
     <string name="step_focus">Focus</string>
     <string name="step_camera">Camera</string>
@@ -49,6 +50,10 @@
     <string name="step_splat">Splat</string>
     <string name="step_scan">Fusion</string>
     <string name="step_locked">Finish %1$s first</string>
+    <string name="title_calibrate_board">Calibrate · Board-Guided</string>
+    <string name="title_calibrate_board_free">Calibrate · Board-Free</string>
+    <string name="calib_mode_board">Board-Guided</string>
+    <string name="calib_mode_board_free">Board-Free</string>
 
     <string name="title_board">1 · Board</string>
     <string name="body_board">Lay the printed board flat and point the phone at it. The board\'s numbers are printed on the sheet.\nBoard: %1$s</string>

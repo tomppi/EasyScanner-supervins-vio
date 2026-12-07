@@ -57,7 +57,8 @@ class TsdfVolume(
     )
 
     private val lock = Any()
-    private var nativeHandle: Long = if (NativeLiveTsdf.available) {
+    private val nativeRwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+    @Volatile private var nativeHandle: Long = if (NativeLiveTsdf.available) {
         NativeLiveTsdf.nativeCreate(voxelSizeM, truncationM, maxBlocks, maxIntegrateDepthM)
     } else 0L
     private val blocks = HashMap<Long, VoxelBlock>()
@@ -66,60 +67,86 @@ class TsdfVolume(
     private var lastDirtyRebuilt = 0
     private val invVoxel = 1.0 / voxelSizeM.toDouble()
 
-    val isNative: Boolean get() = nativeHandle != 0L
-    fun nativeHandle(): Long = synchronized(lock) { nativeHandle }
-
-    fun prepareNativeMesh(): Int {
-        val h = nativeHandle()
-        return if (h != 0L) NativeLiveTsdf.nativePrepareMesh(h) else 0
+    private inline fun <T> withNativeReadLock(block: (Long) -> T): T {
+        val rl = nativeRwLock.readLock()
+        rl.lock()
+        return try {
+            block(nativeHandle)
+        } finally {
+            rl.unlock()
+        }
     }
 
-    fun sampleSurfaceForIcp(maxPoints: Int = 6000): Pair<FloatArray, FloatArray>? {
-        val h = nativeHandle()
-        if (h == 0L) return null
+    val isNative: Boolean get() = nativeHandle != 0L
+    fun nativeHandle(): Long = withNativeReadLock { it }
+
+    fun prepareNativeMesh(): Int = withNativeReadLock { h ->
+        if (h != 0L) NativeLiveTsdf.nativePrepareMesh(h) else 0
+    }
+
+    fun sampleSurfaceForIcp(maxPoints: Int = 6000): Pair<FloatArray, FloatArray>? = withNativeReadLock { h ->
+        if (h == 0L) return@withNativeReadLock null
         val pos = FloatArray(maxPoints * 3)
         val norm = FloatArray(maxPoints * 3)
         val n = NativeLiveTsdf.nativeSampleSurface(h, maxPoints, pos, norm)
-        if (n <= 0) return null
-        return (if (n == maxPoints) pos else pos.copyOf(n * 3)) to (if (n == maxPoints) norm else norm.copyOf(n * 3))
+        if (n <= 0) null
+        else (if (n == maxPoints) pos else pos.copyOf(n * 3)) to (if (n == maxPoints) norm else norm.copyOf(n * 3))
     }
 
     fun writeNativeMeshPly(file: java.io.File, toMillimetres: Boolean): Int {
-        val h = nativeHandle()
-        if (h == 0L) return -1
         file.parentFile?.mkdirs()
-        return NativeLiveTsdf.nativeWriteMeshPly(h, file.absolutePath, toMillimetres)
-    }
-
-    fun stats(): Stats = synchronized(lock) {
-        if (nativeHandle != 0L) {
-            val out = IntArray(5)
-            NativeLiveTsdf.nativeGetStats(nativeHandle, out)
-            return@synchronized Stats(out[0], out[1], out[2], out[3], out[4])
+        return withNativeReadLock { h ->
+            if (h == 0L) -1 else NativeLiveTsdf.nativeWriteMeshPly(h, file.absolutePath, toMillimetres)
         }
-        Stats(
-            activeBlocks = blocks.size,
-            laserBlocks = blocks.values.count { it.hasLaser },
-            totalLaserHits = totalLaserHits,
-            integratedPatches = integratedPatches,
-            lastDirtyRebuilt = lastDirtyRebuilt,
-        )
     }
 
-    fun clear() = synchronized(lock) {
-        if (nativeHandle != 0L) NativeLiveTsdf.nativeClear(nativeHandle)
-        blocks.clear()
-        totalLaserHits = 0
-        integratedPatches = 0
-        lastDirtyRebuilt = 0
-    }
-
-    fun release() = synchronized(lock) {
-        if (nativeHandle != 0L) {
-            NativeLiveTsdf.nativeDestroy(nativeHandle)
-            nativeHandle = 0L
+    fun stats(): Stats {
+        val nativeStats = withNativeReadLock { h ->
+            if (h != 0L) {
+                val out = IntArray(5)
+                NativeLiveTsdf.nativeGetStats(h, out)
+                Stats(out[0], out[1], out[2], out[3], out[4])
+            } else null
         }
-        blocks.clear()
+        if (nativeStats != null) return nativeStats
+        return synchronized(lock) {
+            Stats(
+                activeBlocks = blocks.size,
+                laserBlocks = blocks.values.count { it.hasLaser },
+                totalLaserHits = totalLaserHits,
+                integratedPatches = integratedPatches,
+                lastDirtyRebuilt = lastDirtyRebuilt,
+            )
+        }
+    }
+
+    fun clear() {
+        withNativeReadLock { h ->
+            if (h != 0L) NativeLiveTsdf.nativeClear(h)
+        }
+        synchronized(lock) {
+            blocks.clear()
+            totalLaserHits = 0
+            integratedPatches = 0
+            lastDirtyRebuilt = 0
+        }
+    }
+
+    fun release() {
+        val wl = nativeRwLock.writeLock()
+        wl.lock()
+        try {
+            val h = nativeHandle
+            if (h != 0L) {
+                nativeHandle = 0L
+                NativeLiveTsdf.nativeDestroy(h)
+            }
+        } finally {
+            wl.unlock()
+        }
+        synchronized(lock) {
+            blocks.clear()
+        }
     }
 
     /** Direct analytic scalar-field setter (used for exact verification tests). */
@@ -156,15 +183,17 @@ class TsdfVolume(
         offset: Double = 0.0,
         validMask518: BooleanArray? = null,
     ): Float {
-        val h = nativeHandle()
-        if (h != 0L) {
-            val cam11 = doubleArrayOf(
-                camera.fx, camera.fy, camera.cx, camera.cy,
-                camera.width.toDouble(), camera.height.toDouble(),
-                camera.k1, camera.k2, camera.p1, camera.p2, camera.k3,
-            )
-            return NativeLiveTsdf.nativeEstimateNovelty(h, pose.r, pose.t, cam11, rawDepth, scale, offset, validMask518)
+        val nativeRes = withNativeReadLock { h ->
+            if (h != 0L) {
+                val cam11 = doubleArrayOf(
+                    camera.fx, camera.fy, camera.cx, camera.cy,
+                    camera.width.toDouble(), camera.height.toDouble(),
+                    camera.k1, camera.k2, camera.p1, camera.p2, camera.k3,
+                )
+                NativeLiveTsdf.nativeEstimateNovelty(h, pose.r, pose.t, cam11, rawDepth, scale, offset, validMask518)
+            } else null
         }
+        if (nativeRes != null) return nativeRes
         return synchronized(lock) {
             if (integratedPatches == 0 || blocks.isEmpty()) return@synchronized 1.0f
             val occ = buildPuzzleOccupancyLocked(pose, camera, rawDepth, scale, offset)
@@ -273,16 +302,18 @@ class TsdfVolume(
         stride: Int = 2,
         da3Weight: Float = DA3_PRIOR_WEIGHT,
     ) {
-        val h = nativeHandle()
-        if (h != 0L) {
-            val cam11 = doubleArrayOf(
-                camera.fx, camera.fy, camera.cx, camera.cy,
-                camera.width.toDouble(), camera.height.toDouble(),
-                camera.k1, camera.k2, camera.p1, camera.p2, camera.k3,
-            )
-            NativeLiveTsdf.nativeIntegrateDepth(h, pose.r, pose.t, cam11, rawDepth, scale, offset, rgb518, validMask518, stride, da3Weight)
-            return
+        val ranNative = withNativeReadLock { h ->
+            if (h != 0L) {
+                val cam11 = doubleArrayOf(
+                    camera.fx, camera.fy, camera.cx, camera.cy,
+                    camera.width.toDouble(), camera.height.toDouble(),
+                    camera.k1, camera.k2, camera.p1, camera.p2, camera.k3,
+                )
+                NativeLiveTsdf.nativeIntegrateDepth(h, pose.r, pose.t, cam11, rawDepth, scale, offset, rgb518, validMask518, stride, da3Weight)
+                true
+            } else false
         }
+        if (ranNative) return
         synchronized(lock) {
         val puzzleMode = integratedPatches > 0 && blocks.isNotEmpty()
         val occ = if (puzzleMode) buildPuzzleOccupancyLocked(pose, camera, rawDepth, scale, offset) else null
@@ -403,10 +434,11 @@ class TsdfVolume(
         laserCamM: FloatArray,
         laserWeightVal: Float = LASER_AUTHORITY_WEIGHT,
     ): Int {
-        val h = nativeHandle()
-        if (h != 0L) {
-            return NativeLiveTsdf.nativeIntegrateLaser(h, pose.r, pose.t, laserCamM, laserWeightVal)
+        val nativeHits = withNativeReadLock { h ->
+            if (h != 0L) NativeLiveTsdf.nativeIntegrateLaser(h, pose.r, pose.t, laserCamM, laserWeightVal)
+            else null
         }
+        if (nativeHits != null) return nativeHits
         return synchronized(lock) {
         val camC = pose.cameraCentre()
         val cx = camC[0]; val cy = camC[1]; val cz = camC[2]

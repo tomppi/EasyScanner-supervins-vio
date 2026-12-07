@@ -260,12 +260,12 @@ impl Intrinsics {
             return *self;
         }
         if self.same_aspect(w as u32, h as u32) {
-            let s = w / self.width;
+            let s = (w / self.width).max(h / self.height);
             return Intrinsics {
                 fx: self.fx * s,
                 fy: self.fy * s,
-                cx: (self.cx + 0.5) * s - 0.5,
-                cy: (self.cy + 0.5) * s - 0.5,
+                cx: (self.cx + 0.5 - 0.5 * self.width) * s + 0.5 * w - 0.5,
+                cy: (self.cy + 0.5 - 0.5 * self.height) * s + 0.5 * h - 0.5,
                 dist: self.dist,
                 width: w,
                 height: h,
@@ -375,9 +375,10 @@ impl Pose {
 
     /// Sign of the "up" side of the board (toward the camera, where objects
     /// sit). OpenCV's board +Z points away from a viewer looking at the
-    /// pattern, so up is −Z whenever `R[2][2] > 0`.
+    /// pattern, so up is −Z whenever the camera lies on the board's −Z side
+    /// (`camera_position()[2] < 0.0`).
     pub fn up_sign(&self) -> f64 {
-        if self.r[2][2] > 0.0 { -1.0 } else { 1.0 }
+        if self.camera_position()[2] < 0.0 { -1.0 } else { 1.0 }
     }
 }
 
@@ -563,5 +564,43 @@ mod tests {
         assert!(close(da, db, 1e-9) && close(da + db, rotation_distance(&a.r, &b.r), 1e-9));
         assert!(norm(sub(Pose::lerp(&a, &b, 0.0).t, a.t)) < 1e-9);
         assert!(norm(sub(Pose::lerp(&a, &b, 1.0).t, b.t)) < 1e-9);
+    }
+
+    #[test]
+    fn up_sign_handles_oblique_off_axis_board_views() {
+        // Front-facing OpenCV board: camera at -Z_board -> up_sign = -1.0
+        let frontal = Pose { r: IDENTITY, t: [0.0, 0.0, 400.0] };
+        assert_eq!(frontal.up_sign(), -1.0);
+        // Z-up world/AR frame: camera at +Z_world -> up_sign = +1.0
+        let z_up = Pose { r: rodrigues([std::f64::consts::PI, 0.0, 0.0]), t: [0.0, 0.0, 400.0] };
+        assert_eq!(z_up.up_sign(), 1.0);
+        // Oblique 105-deg yawed board off optical axis: R[2][2] = cos(105 deg) < 0,
+        // yet camera_position()[2] = -dot(n, t) = -102.6 mm < 0 (front -Z face!).
+        let oblique = Pose {
+            r: rodrigues([0.0, 105.0f64.to_radians(), 0.0]),
+            t: [200.0, 0.0, 350.0],
+        };
+        assert!(oblique.r[2][2] < 0.0);
+        assert!(oblique.camera_position()[2] < 0.0);
+        assert_eq!(oblique.up_sign(), -1.0);
+    }
+
+    #[test]
+    fn for_frame_uses_centered_cover_scale_within_aspect_tolerance() {
+        // Samsung 4080x3072 active array cropped/scaled by Camera2 to 4000x3000 (0.39% aspect diff)
+        let active = Intrinsics {
+            fx: 3200.0,
+            fy: 3200.0,
+            cx: 2039.5,
+            cy: 1535.5,
+            dist: [0.0; 5],
+            width: 4080.0,
+            height: 3072.0,
+        };
+        let out = active.for_frame(4000, 3000);
+        let expected_s = 4000.0 / 4080.0;
+        assert!(close(out.fx, 3200.0 * expected_s, 1e-9));
+        assert!(close(out.cx, 1999.5, 1e-9), "cx={}", out.cx);
+        assert!(close(out.cy, 1499.5, 1e-9), "cy={}", out.cy);
     }
 }

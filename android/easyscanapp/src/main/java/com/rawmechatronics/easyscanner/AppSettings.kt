@@ -18,6 +18,10 @@ data class AppSettings(
     val exposureUs: Int,
     val iso: Int,
     val exposureComp: Int,
+    val uwManualExposure: Boolean = false,
+    val uwExposureUs: Int = 8000,
+    val uwIso: Int = 800,
+    val uwExposureComp: Int = 0,
     val board: Board,
     val laserEnabled: Boolean,
     val laserColor: String,
@@ -63,6 +67,10 @@ data class AppSettings(
     val stereoHybridMesh: Boolean = true,
     val stereoTurntableMask: Boolean = false,
     val stereoSuperVins: Boolean = true,
+    /** Single authoritative laser focus mode (replaces conflicting in-memory Live Laser AF / Box AF / Sweep toggles). */
+    val focusMode: FocusMode = FocusMode.LIVE_LASER_AF,
+    /** Selected workflow inside the unified Calibrate step (Board-Guided vs Board-Free). */
+    val calibWorkflow: CalibWorkflow = CalibWorkflow.BOARD_FREE,
     /** Multi-depth VCM focus sweep: oscillates lens focus across near..far depths when enabled. */
     val focusSweepEnabled: Boolean = false,
     val focusSweepNearCm: Int = DEFAULT_SWEEP_NEAR_CM,
@@ -72,6 +80,14 @@ data class AppSettings(
     val boxAutofocusEnabled: Boolean = false,
     /** When true, pauses Wide cam1 in Stereo SuperVINS while laser hits inside the 3D Scan Box (false = keep Stereo VIO ON). */
     val pauseWideVioInBox: Boolean = true,
+    /** Optional offline 6-DoF ICP laser loop closer (off by default — SuperVINS + LighterGlue already close loops without sliding planar walls). */
+    val laserLoopClosure: Boolean = DEFAULT_LASER_LOOP_CLOSURE,
+    /** Live real-time Hexagon HTP NPU CNN laser stripe gating & dark-surface recovery during capture. */
+    val laserCnnLive: Boolean = true,
+    /** Post-processing Hexagon HTP NPU CNN laser stripe segmentation (reflection removal + dark-surface recovery). */
+    val laserCnnPostProcess: Boolean = true,
+    /** Universal VIO LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph across all modes). */
+    val vioLoopClosure: Boolean = true,
 ) {
     val tagMode: TagTracker.Mode
         get() = when {
@@ -79,6 +95,46 @@ data class AppSettings(
             tagTurntableOnly -> TagTracker.Mode.TAGS_ONLY
             else -> TagTracker.Mode.VIO_PLUS_TAGS
         }
+
+    enum class FocusMode(val prefValue: String, val label: String) {
+        LOCKED("locked", "Locked"),
+        LIVE_LASER_AF("laser_af", "Laser AF"),
+        BOX_AF("box_af", "Box AF"),
+        FOCUS_SWEEP("sweep", "Sweep");
+
+        companion object {
+            fun fromPref(
+                pref: String?,
+                manualFocus: Boolean,
+                boxAf: Boolean,
+                focusSweep: Boolean,
+            ): FocusMode = when (pref) {
+                LOCKED.prefValue -> LOCKED
+                LIVE_LASER_AF.prefValue -> LIVE_LASER_AF
+                BOX_AF.prefValue -> BOX_AF
+                FOCUS_SWEEP.prefValue -> FOCUS_SWEEP
+                else -> when {
+                    boxAf -> BOX_AF
+                    focusSweep -> FOCUS_SWEEP
+                    manualFocus -> LOCKED
+                    else -> LIVE_LASER_AF
+                }
+            }
+        }
+    }
+
+    enum class CalibWorkflow(val prefValue: String, val label: String) {
+        BOARD_GUIDED("board", "Board-Guided"),
+        BOARD_FREE("board_free", "Board-Free");
+
+        companion object {
+            fun fromPref(pref: String?, stereoRigEnabled: Boolean): CalibWorkflow = when (pref) {
+                BOARD_GUIDED.prefValue -> BOARD_GUIDED
+                BOARD_FREE.prefValue -> BOARD_FREE
+                else -> if (stereoRigEnabled) BOARD_FREE else BOARD_GUIDED
+            }
+        }
+    }
     data class Board(val squaresX: Int, val squaresY: Int, val squareMm: Double, val markerMm: Double, val dict: Int) {
         /** Identifies the board, so changing any number un-confirms it. */
         val key get() = "${squaresX}x$squaresY/$squareMm/$markerMm/$dict"
@@ -183,20 +239,46 @@ data class AppSettings(
                     .putBoolean("stereo_laser_direct", false)
                     .apply()
             }
+            // Disable blind 1D-stripe ICP loop closure by default: SuperVINS + LighterGlue already
+            // close loops cleanly, whereas running strip ICP on top slides flat walls 15–34 mm.
+            if (!p.getBoolean("disable_laser_icp_loop_v1_migrated", false)) {
+                p.edit()
+                    .putBoolean("disable_laser_icp_loop_v1_migrated", true)
+                    .putBoolean("laser_loop_closure", false)
+                    .apply()
+            }
             fun str(k: String, d: String) = p.getString(k, d) ?: d
             fun int(k: String, d: Int) = str(k, d.toString()).trim().toIntOrNull() ?: d
             fun dbl(k: String, d: Double) = str(k, d.toString()).trim().replace(',', '.').toDoubleOrNull() ?: d
+            val manualFocusVal = p.getBoolean("manual_focus", false)
+            val stereoRigVal = p.getBoolean("stereo_rig_enabled", false)
+            val boxAfVal = p.getBoolean("box_autofocus_enabled", false)
+            val focusSweepVal = p.getBoolean("focus_sweep_enabled", false)
+            val resolvedFocusMode = FocusMode.fromPref(
+                p.getString("laser_focus_mode", null),
+                manualFocus = manualFocusVal,
+                boxAf = boxAfVal,
+                focusSweep = focusSweepVal,
+            )
+            val resolvedCalibWorkflow = CalibWorkflow.fromPref(
+                p.getString("calib_workflow", null),
+                stereoRigEnabled = stereoRigVal,
+            )
             return AppSettings(
                 targetFps = int("target_fps", 30).coerceIn(5, 120),
                 autoResolution = p.getBoolean("auto_resolution", true),
                 maxLongSide = int("max_long_side", 1920),
                 cameraId = str("camera_id", ""),
-                manualFocus = p.getBoolean("manual_focus", false),
+                manualFocus = manualFocusVal,
                 focusDiopters = p.getInt("focus_tenths", 30) / 10f,
                 manualExposure = p.getBoolean("manual_exposure", false),
                 exposureUs = p.getInt("exposure_us", 8000),
                 iso = p.getInt("iso", 400),
                 exposureComp = p.getInt("exposure_comp", 0),
+                uwManualExposure = p.getBoolean("uw_manual_exposure", false),
+                uwExposureUs = p.getInt("uw_exposure_us", 8000),
+                uwIso = p.getInt("uw_iso", 800),
+                uwExposureComp = p.getInt("uw_exposure_comp", 0),
                 board = Board(
                     squaresX = int("board_squares_x", 8),
                     squaresY = int("board_squares_y", 8),
@@ -255,22 +337,35 @@ data class AppSettings(
                 stereoHybridMesh = false,
                 stereoTurntableMask = false,
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
-                focusSweepEnabled = p.getBoolean("focus_sweep_enabled", false),
+                focusMode = resolvedFocusMode,
+                calibWorkflow = resolvedCalibWorkflow,
+                focusSweepEnabled = resolvedFocusMode == FocusMode.FOCUS_SWEEP,
                 focusSweepNearCm = p.getInt("focus_sweep_near_cm", DEFAULT_SWEEP_NEAR_CM).coerceIn(10, 80),
                 focusSweepFarCm = p.getInt("focus_sweep_far_cm", DEFAULT_SWEEP_FAR_CM).coerceIn(15, 150),
                 focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
                     .coerceIn(0.5f, 12.0f),
-                boxAutofocusEnabled = p.getBoolean("box_autofocus_enabled", false),
+                boxAutofocusEnabled = resolvedFocusMode == FocusMode.BOX_AF,
                 pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", true),
+                laserLoopClosure = p.getBoolean("laser_loop_closure", false),
+                laserCnnLive = p.getBoolean("laser_cnn_live", true),
+                laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
+                vioLoopClosure = p.getBoolean("vio_loop_closure", true),
             )
         }
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
         const val DEFAULT_LASER_MAX_DEPTH_CM = 55
+        const val DEFAULT_LASER_LOOP_CLOSURE = false
         const val DEFAULT_SWEEP_NEAR_CM = 12
         const val DEFAULT_SWEEP_FAR_CM = 60
         const val DEFAULT_SWEEP_SPEED_DPS = 3.0f
+
+        fun saveCalibViews(ctx: Context, views: Int) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putInt("calib_views", views.coerceIn(12, 128))
+                .apply()
+        }
 
         fun saveCaptureRange(
             ctx: Context,
@@ -293,6 +388,30 @@ data class AppSettings(
                 .apply()
         }
 
+        fun saveFocusMode(ctx: Context, mode: FocusMode, lockDioptersTenths: Int? = null) {
+            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("laser_focus_mode", mode.prefValue)
+                .putBoolean("box_autofocus_enabled", mode == FocusMode.BOX_AF)
+                .putBoolean("focus_sweep_enabled", mode == FocusMode.FOCUS_SWEEP)
+            if (mode == FocusMode.LOCKED && lockDioptersTenths != null) {
+                ed.putBoolean("manual_focus", true)
+                ed.putInt("focus_tenths", lockDioptersTenths.coerceIn(0, 100))
+            }
+            ed.apply()
+        }
+
+        fun saveCalibWorkflow(ctx: Context, workflow: CalibWorkflow) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("calib_workflow", workflow.prefValue)
+                .apply()
+        }
+
+        fun saveStereoLaserDirect(ctx: Context, forceAutoPlane: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("stereo_laser_direct", forceAutoPlane)
+                .apply()
+        }
+
         fun saveFocusSweep(
             ctx: Context,
             enabled: Boolean,
@@ -300,8 +419,14 @@ data class AppSettings(
             farCm: Int? = null,
             speedDps: Float? = null,
         ) {
-            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
-                .putBoolean("focus_sweep_enabled", enabled)
+            val p = PreferenceManager.getDefaultSharedPreferences(ctx)
+            val ed = p.edit().putBoolean("focus_sweep_enabled", enabled)
+            if (enabled) {
+                ed.putString("laser_focus_mode", FocusMode.FOCUS_SWEEP.prefValue)
+                ed.putBoolean("box_autofocus_enabled", false)
+            } else if (p.getString("laser_focus_mode", null) == FocusMode.FOCUS_SWEEP.prefValue) {
+                ed.putString("laser_focus_mode", FocusMode.LIVE_LASER_AF.prefValue)
+            }
             if (nearCm != null) ed.putInt("focus_sweep_near_cm", nearCm.coerceIn(10, 80))
             if (farCm != null) ed.putInt("focus_sweep_far_cm", farCm.coerceIn(15, 150))
             if (speedDps != null) ed.putInt("focus_sweep_speed_tenths", (speedDps.coerceIn(0.5f, 12.0f) * 10f).toInt())
@@ -309,14 +434,26 @@ data class AppSettings(
         }
 
         fun saveBoxAutofocus(ctx: Context, enabled: Boolean) {
-            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
-                .putBoolean("box_autofocus_enabled", enabled)
-                .apply()
+            val p = PreferenceManager.getDefaultSharedPreferences(ctx)
+            val ed = p.edit().putBoolean("box_autofocus_enabled", enabled)
+            if (enabled) {
+                ed.putString("laser_focus_mode", FocusMode.BOX_AF.prefValue)
+                ed.putBoolean("focus_sweep_enabled", false)
+            } else if (p.getString("laser_focus_mode", null) == FocusMode.BOX_AF.prefValue) {
+                ed.putString("laser_focus_mode", FocusMode.LIVE_LASER_AF.prefValue)
+            }
+            ed.apply()
         }
 
         fun savePauseWideVioInBox(ctx: Context, enabled: Boolean) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("pause_wide_vio_in_box", enabled)
+                .apply()
+        }
+
+        fun saveLaserLoopClosure(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("laser_loop_closure", enabled)
                 .apply()
         }
 

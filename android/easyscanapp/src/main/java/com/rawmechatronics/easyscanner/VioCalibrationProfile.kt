@@ -45,6 +45,150 @@ object VioCalibrationProfile {
         val relativeAngleDeg: Double,
     )
 
+    data class ResolvedStereoRoles(
+        val wide: CamSection,
+        val uw: CamSection,
+        /** True when input `cam0` was Wide; false when input `cam0` was Ultrawide. */
+        val cam0WasWide: Boolean,
+        /** 4x4 row-major SE(3): X_wide = T_wide_from_uw * X_uw (metres). */
+        val tWideFromUw: DoubleArray,
+        /** 4x4 row-major SE(3): X_uw = T_uw_from_wide * X_wide (metres). */
+        val tUwFromWide: DoubleArray,
+    )
+
+    private val MATRIX_ROW = Regex("^-\\s*\\[([^\\]]*)\\]")
+
+    /**
+     * Resolves which camera section in a stereo Kalibr YAML is Wide (narrower FOV, larger `fx / width`)
+     * vs Ultrawide (wider FOV, smaller `fx / width`), flipping the relative stereo transform whenever
+     * the file was recorded with `cam0 = UW, cam1 = Wide`.
+     */
+    fun resolveWideAndUw(p: StereoKalibrProfile): ResolvedStereoRoles {
+        val ratio0 = p.cam0.fx / p.cam0.width.toDouble()
+        val ratio1 = p.cam1.fx / p.cam1.width.toDouble()
+        val cam0IsWide = ratio0 >= ratio1
+        return if (cam0IsWide) {
+            ResolvedStereoRoles(
+                wide = p.cam0,
+                uw = p.cam1,
+                cam0WasWide = true,
+                tWideFromUw = p.tCam0FromCam1,
+                tUwFromWide = p.tCam1FromCam0,
+            )
+        } else {
+            ResolvedStereoRoles(
+                wide = p.cam1,
+                uw = p.cam0,
+                cam0WasWide = false,
+                tWideFromUw = p.tCam1FromCam0,
+                tUwFromWide = p.tCam0FromCam1,
+            )
+        }
+    }
+
+    /**
+     * Formats a canonical stereo Kalibr YAML with `cam0 = Wide`, `cam1 = Ultrawide`, and
+     * `T_cn_cnm1 = T_uw_from_wide` (the convention expected by `VioRunner.syncStereoSuperVinsConfig`).
+     */
+    fun formatCanonicalStereoYaml(r: ResolvedStereoRoles): String {
+        fun us(fmt: String, vararg args: Any): String = String.format(java.util.Locale.US, fmt, *args)
+        fun appendMat4(sb: StringBuilder, m: DoubleArray) {
+            for (row in 0..2) {
+                sb.append(
+                    us(
+                        "    - [%.12f, %.12f, %.12f, %.12f]\n",
+                        m[row * 4], m[row * 4 + 1], m[row * 4 + 2], m[row * 4 + 3],
+                    ),
+                )
+            }
+            sb.append("    - [0.0, 0.0, 0.0, 1.0]\n")
+        }
+        val sb = StringBuilder(1400)
+        sb.append("%YAML:1.0\n\n")
+        sb.append("cam0:\n")
+        sb.append("  T_cam_imu:\n")
+        appendMat4(sb, r.wide.tCamImu16)
+        sb.append("  cam_overlaps: [1]\n")
+        sb.append("  camera_model: pinhole\n")
+        sb.append(
+            us(
+                "  distortion_coeffs: [%.12f, %.12f, %.12f, %.12f]\n",
+                r.wide.dist.getOrElse(0) { 0.0 },
+                r.wide.dist.getOrElse(1) { 0.0 },
+                r.wide.dist.getOrElse(2) { 0.0 },
+                r.wide.dist.getOrElse(3) { 0.0 },
+            ),
+        )
+        sb.append("  distortion_model: radtan\n")
+        sb.append(us("  intrinsics: [%.9f, %.9f, %.9f, %.9f]\n", r.wide.fx, r.wide.fy, r.wide.cx, r.wide.cy))
+        sb.append(us("  resolution: [%d, %d]\n", r.wide.width, r.wide.height))
+        sb.append("  rostopic: /cam0/image_raw\n")
+        sb.append(us("  timeshift_cam_imu: %.9f\n", r.wide.timeshiftS))
+
+        sb.append("cam1:\n")
+        sb.append("  T_cam_imu:\n")
+        appendMat4(sb, r.uw.tCamImu16)
+        sb.append("  T_cn_cnm1:\n")
+        appendMat4(sb, r.tUwFromWide)
+        sb.append("  cam_overlaps: [0]\n")
+        sb.append("  camera_model: pinhole\n")
+        sb.append(
+            us(
+                "  distortion_coeffs: [%.12f, %.12f, %.12f, %.12f]\n",
+                r.uw.dist.getOrElse(0) { 0.0 },
+                r.uw.dist.getOrElse(1) { 0.0 },
+                r.uw.dist.getOrElse(2) { 0.0 },
+                r.uw.dist.getOrElse(3) { 0.0 },
+            ),
+        )
+        sb.append("  distortion_model: radtan\n")
+        sb.append(us("  intrinsics: [%.9f, %.9f, %.9f, %.9f]\n", r.uw.fx, r.uw.fy, r.uw.cx, r.uw.cy))
+        sb.append(us("  resolution: [%d, %d]\n", r.uw.width, r.uw.height))
+        sb.append("  rostopic: /cam1/image_raw\n")
+        sb.append(us("  timeshift_cam_imu: %.9f\n", r.uw.timeshiftS))
+        return sb.toString()
+    }
+
+    private fun extractScalarField(text: String, key: String): String? {
+        val m = Regex("(?m)^\\s*$key\\s*:\\s*([^#\\r\\n]+)").find(text) ?: return null
+        return m.groupValues[1].trim().trim('"', '\'').lowercase(java.util.Locale.US)
+    }
+
+    private fun toStandaloneCam0Yaml(key: String, section: String): String {
+        val sb = StringBuilder(section.length + 16)
+        sb.append("%YAML:1.0\n\n")
+        var skippingCn = false
+        var replacedHeader = false
+        for (raw in section.lineSequence()) {
+            val trimmed = raw.trim()
+            if (!replacedHeader && raw.startsWith("$key:")) {
+                sb.append("cam0:").append(raw.removePrefix("$key:")).append('\n')
+                replacedHeader = true
+                continue
+            }
+            if (trimmed.startsWith("T_cn_cnm1:")) {
+                skippingCn = true
+                continue
+            }
+            if (skippingCn) {
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || MATRIX_ROW.containsMatchIn(trimmed)) {
+                    continue
+                }
+                skippingCn = false
+            }
+            if (trimmed.startsWith("cam_overlaps:")) {
+                sb.append("  cam_overlaps: []\n")
+                continue
+            }
+            if (trimmed.startsWith("rostopic:")) {
+                sb.append("  rostopic: /cam0/image_raw\n")
+                continue
+            }
+            sb.append(raw).append('\n')
+        }
+        return sb.toString()
+    }
+
     /** Splits a multi-camera Kalibr YAML into top-level `cam0:` / `cam1:` sections. */
     fun splitCamSections(text: String): Map<String, String> {
         val out = LinkedHashMap<String, StringBuilder>()
@@ -101,6 +245,9 @@ object VioCalibrationProfile {
     }
 
     private fun parseCamSection(key: String, section: String): CamSection? {
+        val camModel = extractScalarField(section, "camera_model")
+        val distModel = extractScalarField(section, "distortion_model")
+        if (camModel != "pinhole" || distModel != "radtan") return null
         val tCamImu = parseMatrix4(section, "T_cam_imu:") ?: return null
         if (!isValidSe3Rotation(tCamImu)) return null
         val tCnCnm1 = parseMatrix4(section, "T_cn_cnm1:")?.takeIf(::isValidSe3Rotation)
@@ -116,8 +263,8 @@ object VioCalibrationProfile {
         val dist = DoubleArray(5) { i -> distList.getOrElse(i) { 0.0 } }
         val tsM = Regex("(?m)^\\s*timeshift_cam_imu\\s*:\\s*([-+0-9.eE]+)").find(section)
         val td = tsM?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it.isFinite() && abs(it) <= 0.2 } ?: 0.0
-        // Rewrite standalone YAML with `cam0:` header so single-cam consumers can read cam1 directly too.
-        val standaloneYaml = "%YAML:1.0\n\n" + section.replaceFirst(Regex("^$key:"), "cam0:")
+        // Rewrite standalone YAML with `cam0:` header (stripping T_cn_cnm1) so single-cam consumers can read either camera cleanly.
+        val standaloneYaml = toStandaloneCam0Yaml(key, section)
         return CamSection(
             key = key,
             fx = intr[0], fy = intr[1], cx = intr[2], cy = intr[3],
@@ -141,12 +288,13 @@ object VioCalibrationProfile {
                 continue
             }
             if (!active) continue
-            if (line.startsWith("- [")) {
-                val body = line.removePrefix("- [").substringBefore(']')
-                val values = body.split(',').mapNotNull { it.trim().toDoubleOrNull() }
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val m = MATRIX_ROW.find(line)
+            if (m != null) {
+                val values = m.groupValues[1].split(',').mapNotNull { it.trim().toDoubleOrNull() }
                 if (values.size >= 4) rows.add(values.take(4).toDoubleArray())
                 if (rows.size == 4) break
-            } else if (line.isNotEmpty()) {
+            } else {
                 active = false
             }
         }
@@ -195,7 +343,15 @@ object VioCalibrationProfile {
 
     fun validate(text: String): Result {
         if (text.isBlank()) return Result(false, "file is empty")
-        if (text.length > 256 * 1024) return Result(false, "file is too large for a camera-IMU profile")
+        if (text.length > 512 * 1024) return Result(false, "file is too large for a camera-IMU profile")
+        val camModel = extractScalarField(text, "camera_model")
+        if (camModel != "pinhole") {
+            return Result(false, "unsupported or missing camera_model '${camModel ?: "none"}' (expected pinhole)")
+        }
+        val distModel = extractScalarField(text, "distortion_model")
+        if (distModel != "radtan") {
+            return Result(false, "unsupported or missing distortion_model '${distModel ?: "none"}' (expected radtan)")
+        }
         val rows = ArrayList<DoubleArray>()
         var inPose = false
         for (raw in text.lineSequence()) {
@@ -205,14 +361,15 @@ object VioCalibrationProfile {
                 continue
             }
             if (!inPose) continue
-            if (line.startsWith("- [")) {
-                val body = line.removePrefix("- [").substringBefore(']')
-                val values = body.split(',').map { it.trim().toDoubleOrNull() }
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val m = MATRIX_ROW.find(line)
+            if (m != null) {
+                val values = m.groupValues[1].split(',').map { it.trim().toDoubleOrNull() }
                 if (values.size >= 4 && values.take(4).all { it != null }) {
                     rows.add(values.take(4).map { it!! }.toDoubleArray())
                 }
                 if (rows.size == 4) break
-            } else if (line.isNotEmpty()) {
+            } else {
                 inPose = false
             }
         }

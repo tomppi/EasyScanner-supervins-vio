@@ -1,0 +1,344 @@
+package com.rawmechatronics.easyscanner
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class FocusIntrinsicsModelTest {
+
+    @Test
+    fun recoversEmpiricalBreathingAndVcmCenterShiftAcross20To60Cm() {
+        // Simulate Fold5 Wide lens calibrated at 3 stops across 20..60 cm (1.8 D, 3.0 D, 4.5 D)
+        // plus Kalibr reference at 3.8 D:
+        //   true fx(D) = 670.75 * (1 + 0.0065 * (D - 3.8))
+        //   true fy(D) = 668.58 * (1 + 0.0062 * (D - 3.8))
+        //   true cx(D) = 489.0 - 1.5 * (D - 3.8)
+        //   true cy(D) = 362.7 + 0.9 * (D - 3.8)
+        fun makeStop(d: Double, w: Double, h: Double, src: String): FocusIntrinsicsModel.Anchor {
+            val sx = w / 960.0
+            val sy = h / 720.0
+            val fx960 = 670.75 * (1.0 + 0.0065 * (d - 3.8))
+            val fy960 = 668.58 * (1.0 + 0.0062 * (d - 3.8))
+            val cx960 = 489.0 - 1.5 * (d - 3.8)
+            val cy960 = 362.7 + 0.9 * (d - 3.8)
+            return FocusIntrinsicsModel.Anchor(
+                focusDiopters = d,
+                fx = fx960 * sx,
+                fy = fy960 * sy,
+                cx = (cx960 + 0.5) * sx - 0.5,
+                cy = (cy960 + 0.5) * sy - 0.5,
+                width = w,
+                height = h,
+                rmsPx = 0.45,
+                source = src,
+            )
+        }
+
+        // Mix resolutions (1920x1440 from in-app ChArUco + 960x720 from Kalibr) to test normalization!
+        val model = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                makeStop(1.8, 1920.0, 1440.0, "charuco"),
+                makeStop(3.0, 1920.0, 1440.0, "charuco"),
+                makeStop(3.8, 960.0, 720.0, "kalibr"),
+                makeStop(4.5, 1920.0, 1440.0, "charuco"),
+            ),
+        )
+
+        assertTrue("Expected empirical curve to fit", model.hasEmpiricalCurve)
+        val curve = model.fittedCurve!!
+        assertEquals(0.0065, curve.fxFracPerD, 2e-4)
+        assertEquals(0.0062, curve.fyFracPerD, 2e-4)
+        assertEquals(-1.5, curve.cxPx960PerD, 0.05)
+        assertEquals(0.9, curve.cyPx720PerD, 0.05)
+
+        // Exact identity at Kalibr reference 3.8 D (preserves Kalibr stereo extrinsics untouched!).
+        val atRef = model.correctionAt(3.8, 1920, 1440)
+        assertTrue("Correction at refDiopters must be identity", atRef.isIdentity)
+
+        // At 1.8 D (55 cm), evaluate for 1920x1440 (2x canonical) and 640x480 (2/3 canonical).
+        val c1920 = model.correctionAt(1.8, 1920, 1440)
+        assertTrue(c1920.usedEmpiricalCurve)
+        assertEquals(1.0 + 0.0065 * (-2.0), c1920.fxScale, 5e-4)
+        assertEquals(1.0 + 0.0062 * (-2.0), c1920.fyScale, 5e-4)
+        assertEquals((-1.5 * (-2.0)) * 2.0, c1920.dCxPx, 0.1) // +6.0 px @ 1920w
+        assertEquals((0.9 * (-2.0)) * 2.0, c1920.dCyPx, 0.1)  // -3.6 px @ 1440h
+
+        val c640 = model.correctionAt(4.8, 640, 480)
+        assertEquals(1.0 + 0.0065 * 1.0, c640.fxScale, 5e-4)
+        assertEquals((-1.5 * 1.0) * (640.0 / 960.0), c640.dCxPx, 0.05) // -1.0 px @ 640w
+        assertEquals((0.9 * 1.0) * (480.0 / 720.0), c640.dCyPx, 0.05)  // +0.6 px @ 480h
+    }
+
+    @Test
+    fun fallsBackToThinLensAnchoredAtKalibrRefWhenUnderTwoStops() {
+        val model = FocusIntrinsicsModel(refDiopters = 3.8, focalLengthMm = 5.4, anchors = emptyList())
+        assertFalse(model.hasEmpiricalCurve)
+        val c = model.correctionAt(2.2, 960, 720)
+        assertFalse(c.usedEmpiricalCurve)
+        val expected = FocusSweepController.focusBreathingScale(2.2, 3.8, 5.4)
+        assertEquals(expected, c.fxScale, 1e-9)
+        assertEquals(expected, c.fyScale, 1e-9)
+        assertEquals(0.0, c.dCxPx, 1e-9)
+        assertEquals(0.0, c.dCyPx, 1e-9)
+    }
+
+    @Test
+    fun rejectsImplausibleOutlierStopAndPersistsJsonRoundTrip() {
+        val bad = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(2.0, 670.0, 670.0, 480.0, 360.0, 960.0, 720.0),
+                FocusIntrinsicsModel.Anchor(4.5, 820.0, 820.0, 480.0, 360.0, 960.0, 720.0), // +9%/D impossible!
+            ),
+        )
+        assertNull("Implausible +9%/D slope must be rejected", bad.fittedCurve)
+
+        val tmp = java.nio.file.Files.createTempDirectory("focus-curve-test").toFile()
+        try {
+            val good = FocusIntrinsicsModel(
+                refDiopters = 3.8,
+                focalLengthMm = 5.4,
+                anchors = listOf(
+                    FocusIntrinsicsModel.Anchor(1.8, 662.0, 660.0, 492.0, 361.0, 960.0, 720.0, 0.4, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(4.5, 674.0, 672.0, 488.0, 364.0, 960.0, 720.0, 0.5, "focus_curve"),
+                ),
+            )
+            val file = File(tmp, FocusIntrinsicsModel.FILE_NAME)
+            assertTrue(good.saveToFile(file))
+            val reloaded = FocusIntrinsicsModel.load(tmp, 5.4)
+            assertNotNull(reloaded.fittedCurve)
+            assertEquals(2, reloaded.anchors.size)
+            val gCurve = good.fittedCurve!!
+            val rCurve = reloaded.fittedCurve!!
+            assertEquals(gCurve.fxFracPerD, rCurve.fxFracPerD, 1e-6)
+            assertEquals(gCurve.cxPx960PerD, rCurve.cxPx960PerD, 1e-6)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fitsRealFold5SamePipelineFocusCurveWithoutKalibrOffsetDistortionAndRejectsBackwardsSlope() {
+        // Real Fold5 3-stop dataset + Kalibr 3.8D anchor (which has a +10 px static distortion-model offset).
+        val fold5 = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 1280.015, 1277.411, 975.990, 715.224, 1920.0, 1440.0, 0.45, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 1310.380, 1307.968, 968.744, 710.253, 1920.0, 1440.0, 0.47, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.8, 670.749, 668.582, 488.985, 362.710, 960.0, 720.0, 0.54, "kalibr_stereo_60hz"),
+                FocusIntrinsicsModel.Anchor(4.5, 1327.686, 1324.827, 964.017, 720.359, 1920.0, 1440.0, 0.80, "focus_curve"),
+            ),
+        )
+        val c = fold5.fittedCurve
+        assertNotNull("Expected clean 3-stop Fold5 curve to pass validation", c)
+        c!!
+        assertEquals(3, c.anchorCount)
+        assertTrue("Expected tight residual <= 3.5 px (got ${c.maxResidualPx960})", c.maxResidualPx960 < 3.5)
+        assertEquals(0.0144, c.fxFracPerD, 0.001)
+        assertEquals(0.0144, c.fyFracPerD, 0.001)
+        assertEquals(-2.33, c.cxPx960PerD, 0.15)
+        assertTrue("Exact identity at Kalibr 3.8D must still hold", fold5.correctionAt(3.8, 1920, 1440).isIdentity)
+
+        // Backwards negative breathing from a blurry mis-positioned stop must be rejected!
+        val backwards = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 1310.0, 1308.0, 974.7, 724.2, 1920.0, 1440.0, 0.55, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 1300.7, 1298.2, 968.8, 720.7, 1920.0, 1440.0, 0.54, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 1266.2, 1260.7, 982.0, 703.0, 1920.0, 1440.0, 0.88, "focus_curve"),
+            ),
+        )
+        assertNull("Backwards negative focus-breathing fit must be rejected", backwards.fittedCurve)
+
+        // Factory 0D + Kalibr 3.8D auto-breathing fallback when no multi-stop curve exists.
+        val autoFk = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(3.8, 670.75, 668.58, 488.99, 362.71, 960.0, 720.0, 0.54, "kalibr"),
+            ),
+            factoryInfinityFx960 = 648.27,
+            factoryInfinityFy960 = 647.69,
+        )
+        assertNotNull("Expected Factory(0D)+Kalibr(3.8D) auto-breathing slope", autoFk.factoryKalibrSlopePerD)
+        assertEquals(0.0088, autoFk.factoryKalibrSlopePerD!!.first, 0.001)
+    }
+
+    @Test
+    fun piecewiseLinearInterpolationHitsNonLinearVcmKnotsAndSuggestsGapStops() {
+        // Real 40-view Fold5 3-stop dataset (1.8 D, 3.0 D, 4.5 D) with curved VCM cx rail:
+        //   1.8 -> 3.0 D: +3.57 px/D (@960w)
+        //   3.0 -> 4.5 D: +4.07 px/D (@960w)
+        val model = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 1322.73, 1318.73, 966.23, 716.07, 1920.0, 1440.0, 0.37, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 1323.78, 1320.76, 974.79, 714.91, 1920.0, 1440.0, 0.57, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.8, 670.75, 668.58, 488.99, 362.71, 960.0, 720.0, 0.54, "kalibr_stereo_60hz"),
+                FocusIntrinsicsModel.Anchor(4.5, 1325.79, 1321.64, 986.99, 715.61, 1920.0, 1440.0, 0.59, "focus_curve"),
+            ),
+        )
+        assertTrue(model.hasEmpiricalCurve)
+        assertEquals(3, model.curveKnots.size)
+        assertTrue("Identity at Kalibr 3.8D must still hold", model.correctionAt(3.8, 960, 720).isIdentity)
+
+        // Exact local piecewise-linear slopes on each interval (zero linear-fit compromise at knots!):
+        val c18 = model.correctionAt(1.8, 960, 720)
+        val c30 = model.correctionAt(3.0, 960, 720)
+        val c45 = model.correctionAt(4.5, 960, 720)
+        assertEquals((974.79 - 966.23) * 0.5, c30.dCxPx - c18.dCxPx, 0.02)
+        assertEquals((986.99 - 974.79) * 0.5, c45.dCxPx - c30.dCxPx, 0.02)
+
+        // Gap suggestion for [1.8, 3.0, 4.5 D] -> [3.8 D (~26 cm), 2.4 D (~42 cm)] in exact 0.1 D steps!
+        val gaps = model.suggestedGapStops()
+        assertEquals(2, gaps.size)
+        assertEquals(3.8f, gaps[0], 1e-4f)
+        assertEquals(2.4f, gaps[1], 1e-4f)
+
+        // Filling the 2 gaps keeps all 3 original stops -> 5 piecewise knots; next suggestion extends edges!
+        val filled = model
+            .withAnchor(FocusIntrinsicsModel.Anchor(3.8, 1324.80, 1321.25, 981.30, 715.28, 1920.0, 1440.0, 0.48, "focus_curve"))
+            .withAnchor(FocusIntrinsicsModel.Anchor(2.4, 1323.25, 1319.75, 970.50, 715.49, 1920.0, 1440.0, 0.42, "focus_curve"))
+        assertTrue(filled.hasEmpiricalCurve)
+        assertEquals(5, filled.curveKnots.size)
+        val ext = filled.suggestedGapStops()
+        assertEquals(5.5f, ext[0], 1e-4f)
+        assertEquals(1.4f, ext[1], 1e-4f)
+
+        // A blurry outlier gap stop with a wild +25 px jump must fail validation with a clear reason!
+        val poisoned = model.withAnchor(
+            FocusIntrinsicsModel.Anchor(3.8, 1324.80, 1321.25, 1020.0, 715.28, 1920.0, 1440.0, 0.90, "focus_curve"),
+        )
+        assertNull("Blurry outlier gap stop must be rejected", poisoned.fittedCurve)
+        assertTrue("Expected descriptive rejectionReason", poisoned.rejectionReason.contains("center"))
+
+        // Realistic Fold5 table-board 3-stop curve (+1.29%/D) + a 3.8 D gap stop with normal
+        // ~1.3% (~18 px @ 1920) focal-length ChArUco variance MUST pass (not penalized by small 0.7 D spacing!).
+        val table3 = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 1305.25, 1302.43, 970.92, 718.99, 1920.0, 1440.0, 0.35, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 1325.53, 1323.35, 976.09, 721.49, 1920.0, 1440.0, 0.56, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 1351.52, 1347.56, 985.04, 717.89, 1920.0, 1440.0, 0.58, "focus_curve"),
+            ),
+        )
+        assertTrue(table3.hasEmpiricalCurve)
+        val withRealisticGap = table3.withAnchor(
+            FocusIntrinsicsModel.Anchor(3.8, 1321.0, 1318.5, 981.0, 719.2, 1920.0, 1440.0, 0.45, "focus_curve"),
+        )
+        assertTrue(
+            "Realistic gap stop within ±1.5% fx must pass (reason=${withRealisticGap.rejectionReason})",
+            withRealisticGap.hasEmpiricalCurve,
+        )
+        // Smooth linear (fx, fy) evaluation (RT-P1-34): even though the raw 3.8 D knot dipped
+        // below 3.0 D (1321.0 < 1325.53), evaluated fxScale/fyScale must remain strictly monotonic
+        // with no negative local slope on [3.0..3.8 D] and no +1.4% refDiopters dip bias, while
+        // (cx, cy) retains exact piecewise-linear curved VCM rail interpolation.
+        val g18 = withRealisticGap.correctionAt(1.8, 1920, 1440)
+        val g30 = withRealisticGap.correctionAt(3.0, 1920, 1440)
+        val g38 = withRealisticGap.correctionAt(3.8, 1920, 1440)
+        val g45 = withRealisticGap.correctionAt(4.5, 1920, 1440)
+        assertTrue("Exact identity at refDiopters 3.8 D", g38.isIdentity)
+        assertTrue("fxScale must increase monotonically across noisy knot (1.8->3.0->3.8->4.5 D)",
+            g18.fxScale < g30.fxScale && g30.fxScale < g38.fxScale && g38.fxScale < g45.fxScale)
+        assertTrue("fyScale must increase monotonically across noisy knot (1.8->3.0->3.8->4.5 D)",
+            g18.fyScale < g30.fyScale && g30.fyScale < g38.fyScale && g38.fyScale < g45.fyScale)
+        // Check exact piecewise-linear cx/cy preservation across curved VCM rail knots.
+        assertEquals(976.09 - 981.0, g30.dCxPx, 0.05)
+        assertEquals(985.04 - 981.0, g45.dCxPx, 0.05)
+    }
+
+    @Test
+    fun singleStopFocalGuardCatchesParallelMotionBlowupOnStop1() {
+        val kalibrRef = FocusIntrinsicsModel.Anchor(
+            focusDiopters = 3.8,
+            fx = 670.75, fy = 668.58, cx = 488.99, cy = 362.71,
+            width = 960.0, height = 720.0, rmsPx = 0.54, source = "kalibr",
+        )
+        // Real 20:50 Fold5 parallel-motion degenerate stop: fx inflated to 2029 (+51% off 1341)!
+        val badParallel = FocusIntrinsicsModel.Anchor(
+            focusDiopters = 4.5,
+            fx = 2029.1, fy = 2027.8, cx = 1020.0, cy = 720.0,
+            width = 1920.0, height = 1440.0, rmsPx = 0.30, source = "focus_curve",
+        )
+        val err = FocusIntrinsicsModel.validateSingleStopAgainstRef(badParallel, kalibrRef)
+        assertTrue("Expected parallel-motion stop to be rejected", err != null && err.contains("half-ball"))
+
+        // Real 20:36 Fold5 half-ball tilted stops (1.8 D -> 1305, 4.5 D -> 1351) MUST pass!
+        val goodFar = FocusIntrinsicsModel.Anchor(1.8, 1305.25, 1302.43, 970.92, 718.99, 1920.0, 1440.0, 0.35, "focus_curve")
+        val goodNear = FocusIntrinsicsModel.Anchor(4.5, 1351.52, 1347.56, 985.04, 717.89, 1920.0, 1440.0, 0.58, "focus_curve")
+        assertNull(FocusIntrinsicsModel.validateSingleStopAgainstRef(goodFar, kalibrRef))
+        assertNull(FocusIntrinsicsModel.validateSingleStopAgainstRef(goodNear, kalibrRef))
+    }
+
+    @Test
+    fun boxAndLaserAfClampToCalibratedFocusCurveRange() {
+        // With calibrated K(D) curve [1.8 .. 4.5 D], both Box AF and Live Laser AF clamp to [1.45 .. 4.85 D].
+        val calRange = 1.8 to 4.5
+        assertEquals(
+            4.85,
+            FrameProcessor.clampAfDioptersToModel(
+                rawD = 8.0,
+                maxFocusDiopters = 10.0,
+                refFocusDiopters = 3.8,
+                maxDriftD = 1.6,
+                calibratedRangeDiopters = calRange,
+            ),
+            1e-6,
+        )
+        assertEquals(
+            1.45,
+            FrameProcessor.clampAfDioptersToModel(
+                rawD = 0.6,
+                maxFocusDiopters = 10.0,
+                refFocusDiopters = 3.8,
+                maxDriftD = 1.6,
+                calibratedRangeDiopters = calRange,
+            ),
+            1e-6,
+        )
+        assertEquals(
+            3.1,
+            FrameProcessor.clampAfDioptersToModel(
+                rawD = 3.1,
+                maxFocusDiopters = 10.0,
+                refFocusDiopters = 3.8,
+                maxDriftD = 1.6,
+                calibratedRangeDiopters = calRange,
+            ),
+            1e-6,
+        )
+        // Without empirical curve, falls back to VIO-safe ±1.6 D around 3.8 D -> [2.2 .. 5.4 D].
+        assertEquals(
+            5.4,
+            FrameProcessor.clampAfDioptersToModel(
+                rawD = 8.0,
+                maxFocusDiopters = 10.0,
+                refFocusDiopters = 3.8,
+                maxDriftD = 1.6,
+                calibratedRangeDiopters = null,
+            ),
+            1e-6,
+        )
+        assertEquals(
+            2.2,
+            FrameProcessor.clampAfDioptersToModel(
+                rawD = 0.8,
+                maxFocusDiopters = 10.0,
+                refFocusDiopters = 3.8,
+                maxDriftD = 1.6,
+                calibratedRangeDiopters = null,
+            ),
+            1e-6,
+        )
+    }
+}

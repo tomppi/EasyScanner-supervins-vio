@@ -3,6 +3,7 @@ package com.tomppi.splatproto
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -156,8 +157,8 @@ class LaserMvsFusionTest {
         assertEquals(0.1f, cb.getFloat(16), 1e-4f)
         assertEquals(0.0f, cb.getFloat(20), 1e-4f)
         assertEquals(0.5f, cb.getFloat(24), 1e-4f)
-        // Tight laser linear scale (0.0012 m) sits in scales_opacity right after 4 means (offset 16 + 4*16 = 80).
-        assertEquals(0.0012f, cb.getFloat(80), 1e-5f)
+        // Tight laser linear scale (0.0014 m) sits in scales_opacity right after 4 means (offset 16 + 4*16 = 80).
+        assertEquals(0.0014f, cb.getFloat(80), 1e-5f)
     }
 
     @Test
@@ -788,5 +789,475 @@ class LaserMvsFusionTest {
         assertEquals(truePose.centre()[0], c[0], 0.0015)
         assertEquals(truePose.centre()[1], c[1], 0.0015)
         assertEquals(truePose.centre()[2], c[2], 0.0015)
+    }
+
+    @Test
+    fun loadBaLaserFramesMapsPass2Sweeps1500FramesAfterPass1WithSpatialColorSources() {
+        val scanDir = tmp.newFolder("scan-pass2-sim3")
+        val sparseDir = File(scanDir, "sparse/0").apply { mkdirs() }
+        val imagesDir = File(scanDir, "images").apply { mkdirs() }
+        val hybridLaserDir = File(scanDir, "hybrid/laser").apply { mkdirs() }
+
+        // 5 Pass-1 keyframes orbiting the object: frames 0..120.
+        // s0000 is at (-0.25, 0, 0), s0002 is at (0.0, 0.25, 0) yaw +45 deg, s0004 is at (+0.25, 0, 0) yaw -30 deg.
+        val pass1Poses = listOf(
+            "s0000.jpg" to Triple(0, 1_000_000_000L, poseFromCentreAndYawZ(-0.25, 0.00, 0.00, Math.toRadians(20.0))),
+            "s0001.jpg" to Triple(30, 2_000_000_000L, poseFromCentreAndYawZ(-0.12, 0.18, 0.02, Math.toRadians(35.0))),
+            "s0002.jpg" to Triple(60, 3_000_000_000L, poseFromCentreAndYawZ(0.00, 0.25, 0.00, Math.toRadians(45.0))),
+            "s0003.jpg" to Triple(90, 4_000_000_000L, poseFromCentreAndYawZ(0.14, 0.16, -0.02, Math.toRadians(10.0))),
+            "s0004.jpg" to Triple(120, 5_000_000_000L, poseFromCentreAndYawZ(0.25, 0.00, 0.00, Math.toRadians(-30.0))),
+        )
+        // Pass-2 laser frame at frame 1650 (1,530 frames AFTER last Pass-1 photo!) hovering right next to s0000!
+        val pass2TruePose = poseFromCentreAndYawZ(-0.24, 0.01, 0.00, Math.toRadians(18.0))
+
+        // Put VIO in an arbitrary world rotated 70 deg around Z and shifted by (-1.2, +0.8, -0.3) m.
+        val qWorld = doubleArrayOf(cos(Math.toRadians(35.0)), 0.0, 0.0, sin(Math.toRadians(35.0)))
+        val rw = LaserMvsFusion.quatToMat(qWorld)
+        fun toVioWorld(ba: LaserMvsFusion.CameraPose): LaserMvsFusion.CameraPose {
+            val rVio = DoubleArray(9)
+            for (i in 0 until 3) for (j in 0 until 3) {
+                rVio[i * 3 + j] = ba.r[i * 3] * rw[j] + ba.r[i * 3 + 1] * rw[3 + j] + ba.r[i * 3 + 2] * rw[6 + j]
+            }
+            val c = ba.centre()
+            val cv = doubleArrayOf(
+                rw[0] * c[0] + rw[3] * c[1] + rw[6] * c[2] - 1.2,
+                rw[1] * c[0] + rw[4] * c[1] + rw[7] * c[2] + 0.8,
+                rw[2] * c[0] + rw[5] * c[1] + rw[8] * c[2] - 0.3,
+            )
+            val tVio = doubleArrayOf(
+                -(rVio[0] * cv[0] + rVio[1] * cv[1] + rVio[2] * cv[2]),
+                -(rVio[3] * cv[0] + rVio[4] * cv[1] + rVio[5] * cv[2]),
+                -(rVio[6] * cv[0] + rVio[7] * cv[1] + rVio[8] * cv[2]),
+            )
+            return LaserMvsFusion.CameraPose(rVio, tVio, LaserMvsFusion.matToQuat(rVio))
+        }
+
+        File(sparseDir, "cameras.txt").writeText("1 PINHOLE 640 480 500 500 320 240\n")
+        val imgTxt = StringBuilder()
+        val imagesArr = JSONArray()
+        pass1Poses.forEachIndexed { idx, (name, meta) ->
+            val (frame, ts, p) = meta
+            File(imagesDir, name).writeBytes(byteArrayOf(1, 2, 3))
+            imgTxt.append("${idx + 1} ${p.q[0]} ${p.q[1]} ${p.q[2]} ${p.q[3]} ${p.t[0]} ${p.t[1]} ${p.t[2]} 1 $name\n\n")
+            imagesArr.put(
+                JSONObject().put("file", name).put("frame", frame).put("sensor_timestamp_ns", ts)
+                    .put("vio_pose16", poseToRowMajor16(toVioWorld(p))),
+            )
+        }
+        File(sparseDir, "images.txt").writeText(imgTxt.toString())
+
+        val f1650 = File(hybridLaserDir, "f01650.f32")
+        val lbb = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+        lbb.putFloat(0f); lbb.putFloat(0f); lbb.putFloat(350f)
+        f1650.writeBytes(lbb.array())
+
+        val hybridJson = JSONObject()
+            .put("images", imagesArr)
+            .put(
+                "laser_frames",
+                JSONArray().put(
+                    JSONObject().put("frame", 1650).put("sensor_timestamp_ns", 35_000_000_000L)
+                        .put("laser", "hybrid/laser/f01650.f32")
+                        .put("vio_pose16", poseToRowMajor16(toVioWorld(pass2TruePose)))
+                        .put("focus_d", 4.15),
+                ),
+            )
+        File(scanDir, "hybrid/hybrid.json").writeText(hybridJson.toString())
+
+        val poses = LaserMvsFusion.readColmapPoses(File(sparseDir, "images.txt"))!!
+        val frames = LaserMvsFusion.loadBaLaserFramesTyped(Scan(scanDir), poses, scale = 1.0, vioToPoseScale = 1.0)
+        assertEquals("Pass-2 laser frame 1,530 frames after Pass 1 must resolve via global Sim(3)", 1, frames.size)
+        val lf = frames[0]
+        assertTrue(lf.vioAnchored)
+        assertEquals(4.15, lf.focusDiopters, 1e-4)
+        val c = lf.pose.centre()
+        assertEquals(-0.24, c[0], 0.0005)
+        assertEquals(0.01, c[1], 0.0005)
+        assertEquals(0.00, c[2], 0.0005)
+        // Spatially closest Pass-1 photo near (-0.24, 0.01, 0) is s0000.jpg — NOT temporally last s0004.jpg!
+        assertEquals("s0000.jpg", lf.colorSources.first().file.name)
+    }
+
+    @Test
+    fun resolveMetricScaleProtectsMarkerAndVioBaWorldsFromBiasedLaser() {
+        val scanDir = tmp.newFolder("scan-marker-scale-protect")
+        File(scanDir, "report.json").writeText(
+            JSONObject().put("ok", true).put("scaleSource", "marker").put("poseSource", "image-sfm").toString(),
+        )
+        val dense = buildThreeFaceCornerCloud(scaleDiv = 1.0)
+        val intr = Intrinsics(640, 480, 500.0, 500.0, 320.0, 240.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+        val idPose = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        // Deliberately biased laser depth (+20% off: 0.48 m instead of 0.40 m).
+        val biasedPts = FloatArray(100 * 3)
+        for (i in 0 until 100) {
+            biasedPts[i * 3] = -0.04f + (i % 10) * 0.008f
+            biasedPts[i * 3 + 1] = -0.04f + (i / 10) * 0.008f
+            biasedPts[i * 3 + 2] = 0.48f
+        }
+        val lf = LaserMvsFusion.LaserFrame(0, 100L, idPose, biasedPts, null, null, isExactKeyframe = true)
+        val markerRes = LaserMvsFusion.resolveMetricScale(Scan(scanDir), mapOf("f0.jpg" to idPose), listOf(lf), dense, intr)
+        assertEquals(1.0, markerRes.scale, 1e-6)
+        assertEquals("marker-ba", markerRes.source)
+
+        File(scanDir, "report.json").writeText(
+            JSONObject().put("ok", true).put("scaleSource", "vio").put("poseSource", "vio").toString(),
+        )
+        val vioRes = LaserMvsFusion.resolveMetricScale(Scan(scanDir), mapOf("f0.jpg" to idPose), listOf(lf), dense, intr)
+        assertEquals(1.0, vioRes.scale, 1e-6)
+        assertEquals("vio-ba", vioRes.source)
+    }
+
+    @Test
+    fun calibrateLaserPlaneAgainstSurfaceRecovers20PercentBaselineAnd3DegTilt() {
+        val dense = buildThreeFaceCornerCloud(scaleDiv = 1.0)
+        val surface = LaserMvsFusion.SurfaceIndex.fromClouds(dense, null, cellM = 0.006)
+
+        // True camera-frame laser plane: vertical sheet tilted slightly in Z, offset 65 mm along +X.
+        //   n_true = normalize(0.985, 0.0, -0.172), d_true = 0.065 m
+        val nTrue = doubleArrayOf(0.985, 0.0, -0.1725)
+        val nTrueLen = kotlin.math.sqrt(nTrue[0] * nTrue[0] + nTrue[1] * nTrue[1] + nTrue[2] * nTrue[2])
+        nTrue[0] /= nTrueLen; nTrue[1] /= nTrueLen; nTrue[2] /= nTrueLen
+        val dTrue = 0.065
+
+        // Recorded (erroneous!) laser plane: +20% baseline error AND ~3.2 deg tilt error!
+        val nBad = doubleArrayOf(0.985, 0.045, -0.135)
+        val nBadLen = kotlin.math.sqrt(nBad[0] * nBad[0] + nBad[1] * nBad[1] + nBad[2] * nBad[2])
+        nBad[0] /= nBadLen; nBad[1] /= nBadLen; nBad[2] /= nBadLen
+        val dBad = dTrue * 1.20
+
+        // Sweep camera across varying X AND Z distances (28..50 cm, like a handheld scan) so both
+        // baseline d and tilt normal n are jointly observable on the 3-face BA shell.
+        val frames = ArrayList<LaserMvsFusion.LaserFrame>()
+        val camPoses = listOf(
+            -0.18 to -0.10, // z_wall = 50 cm
+            -0.16 to -0.06, // z_wall = 46 cm
+            -0.14 to 0.00,  // z_wall = 40 cm
+            -0.12 to 0.05,  // z_wall = 35 cm
+            -0.10 to 0.10,  // z_wall = 30 cm
+            -0.08 to 0.12,  // z_wall = 28 cm
+            -0.06 to -0.04, // z_wall = 44 cm
+        )
+        for ((idx, cxCz) in camPoses.withIndex()) {
+            val (cx, cz) = cxCz
+            val pose = poseFromCentreAndYawZ(cx, -0.02, cz, 0.0)
+            val badPts = ArrayList<Float>()
+            // Back wall at world z = 0.40: camera-frame z = 0.40 - cz
+            for (k in 0 until 24) {
+                val yWorld = -0.045 + k * (0.09 / 23.0)
+                val yCam = yWorld - (-0.02)
+                val zCam = 0.40 - cz
+                val xCam = (dTrue - nTrue[1] * yCam - nTrue[2] * zCam) / nTrue[0]
+                val xWorld = xCam + cx
+                if (xWorld in -0.055..0.055) {
+                    val u = xCam / zCam; val v = yCam / zCam
+                    val zBad = dBad / (nBad[0] * u + nBad[1] * v + nBad[2])
+                    badPts.add((u * zBad).toFloat()); badPts.add((v * zBad).toFloat()); badPts.add(zBad.toFloat())
+                }
+            }
+            // Floor at world y = 0.06 (y_cam = 0.08), z_world in 0.345..0.395
+            for (k in 0 until 12) {
+                val zWorld = 0.345 + k * (0.05 / 11.0)
+                val zCam = zWorld - cz
+                val yCam = 0.06 - (-0.02)
+                val xCam = (dTrue - nTrue[1] * yCam - nTrue[2] * zCam) / nTrue[0]
+                val xWorld = xCam + cx
+                if (xWorld in -0.055..0.055) {
+                    val u = xCam / zCam; val v = yCam / zCam
+                    val zBad = dBad / (nBad[0] * u + nBad[1] * v + nBad[2])
+                    badPts.add((u * zBad).toFloat()); badPts.add((v * zBad).toFloat()); badPts.add(zBad.toFloat())
+                }
+            }
+            if (badPts.size >= 30) {
+                frames += LaserMvsFusion.LaserFrame(
+                    frame = 1000 + idx * 5,
+                    timestampNs = idx * 33_000_000L,
+                    pose = pose,
+                    pointsCamM = badPts.toFloatArray(),
+                    keyframeFile = null,
+                    keyframePose = null,
+                    vioAnchored = true,
+                    isExactKeyframe = false, // Pure Pass-2 frames!
+                )
+            }
+        }
+        assertTrue("expected >= 4 Pass-2 sweep frames", frames.size >= 4)
+
+        val cal = LaserMvsFusion.calibrateLaserPlaneAgainstSurface(frames, surface)
+        assertTrue("ray-plane self-calibration must converge and be accepted", cal.applied)
+        assertTrue("post-cal median residual must be < 0.8 mm, was ${cal.afterMedianMm}", cal.afterMedianMm < 0.8)
+        assertEquals(1.0 / 1.20, cal.scaleRatio, 0.05)
+    }
+
+    @Test
+    fun fuseFills40mmHoleInDenseCloudAndWritesOrientedZUpPly() {
+        val scanDir = tmp.newFolder("scan-gap-fill")
+        val sparseDir = File(scanDir, "sparse/0").apply { mkdirs() }
+        val imagesDir = File(scanDir, "images").apply { mkdirs() }
+        val hybridLaserDir = File(scanDir, "hybrid/laser").apply { mkdirs() }
+        val splatsDir = tmp.newFolder("splats-out")
+
+        // Write report.json marking metric ArUco BA.
+        File(scanDir, "report.json").writeText(
+            JSONObject().put("ok", true).put("scaleSource", "marker").put("poseSource", "vio").toString(),
+        )
+        File(sparseDir, "cameras.txt").writeText("1 PINHOLE 640 480 500 500 320 240\n")
+
+        // Build a 120x120 mm back wall at z = 0.40 m WITH A 40x40 mm HOLE cut out at |x|<0.02, |y|<0.02,
+        // plus right/floor walls for 3D ICP locking.
+        val densePts = ArrayList<Float>()
+        val denseRgb = ArrayList<Byte>()
+        fun addDense(x: Float, y: Float, z: Float, nx: Float, ny: Float, nz: Float) {
+            densePts.add(x); densePts.add(y); densePts.add(z)
+            densePts.add(nx); densePts.add(ny); densePts.add(nz)
+            denseRgb.add(160.toByte()); denseRgb.add(170.toByte()); denseRgb.add(180.toByte())
+        }
+        val g = 35
+        for (a in 0 until g) {
+            for (b in 0 until g) {
+                val u = -0.06f + a * (0.12f / (g - 1))
+                val v = -0.06f + b * (0.12f / (g - 1))
+                // 40 mm x 40 mm MVS HOLE in the center of the back wall!
+                if (kotlin.math.abs(u) >= 0.020f || kotlin.math.abs(v) >= 0.020f) {
+                    addDense(u, v, 0.40f, 0f, 0f, -1f)
+                }
+                addDense(0.06f, u, 0.34f + (v + 0.06f) * 0.5f, -1f, 0f, 0f)
+                addDense(u, 0.06f, 0.34f + (v + 0.06f) * 0.5f, 0f, -1f, 0f)
+            }
+        }
+        val denseCount = densePts.size / 6
+        val denseHdr = "ply\nformat binary_little_endian 1.0\n" +
+            "element vertex $denseCount\n" +
+            "property float x\nproperty float y\nproperty float z\n" +
+            "property float nx\nproperty float ny\nproperty float nz\n" +
+            "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+        FileOutputStream(File(scanDir, "dense.ply")).use { os ->
+            os.write(denseHdr.toByteArray(Charsets.US_ASCII))
+            val bb = ByteBuffer.allocate(denseCount * 27).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until denseCount) {
+                for (k in 0 until 6) bb.putFloat(densePts[i * 6 + k])
+                bb.put(denseRgb[i * 3]); bb.put(denseRgb[i * 3 + 1]); bb.put(denseRgb[i * 3 + 2])
+            }
+            os.write(bb.array())
+        }
+
+        // 4 Pass-1 keyframes (frames 0, 20, 40, 60) + 10 Pass-2 laser sweeps (frames 500..509)
+        // sweeping straight across the rim AND the center of the 40 mm hole!
+        val pass1 = listOf(
+            "s0000.jpg" to Triple(0, 1_000_000_000L, poseFromCentreAndYawZ(-0.04, 0.0, 0.0, 0.0)),
+            "s0001.jpg" to Triple(20, 2_000_000_000L, poseFromCentreAndYawZ(-0.01, 0.02, 0.0, 0.0)),
+            "s0002.jpg" to Triple(40, 3_000_000_000L, poseFromCentreAndYawZ(0.02, -0.02, 0.0, 0.0)),
+            "s0003.jpg" to Triple(60, 4_000_000_000L, poseFromCentreAndYawZ(0.04, 0.0, 0.0, 0.0)),
+        )
+        val imgTxt = StringBuilder()
+        val imagesArr = JSONArray()
+        pass1.forEachIndexed { idx, (name, meta) ->
+            val (frame, ts, p) = meta
+            File(imagesDir, name).writeBytes(byteArrayOf(1, 2, 3))
+            imgTxt.append("${idx + 1} ${p.q[0]} ${p.q[1]} ${p.q[2]} ${p.q[3]} ${p.t[0]} ${p.t[1]} ${p.t[2]} 1 $name\n\n")
+            imagesArr.put(
+                JSONObject().put("file", name).put("frame", frame).put("sensor_timestamp_ns", ts)
+                    .put("vio_pose16", poseToRowMajor16(p)),
+            )
+        }
+        File(sparseDir, "images.txt").writeText(imgTxt.toString())
+
+        val laserArr = JSONArray()
+        for (sIdx in 0 until 10) {
+            val frameNum = 500 + sIdx
+            val xLine = -0.022 + sIdx * 0.005 // sweeps from -22 mm across 0 mm hole center to +23 mm!
+            val camPose = poseFromCentreAndYawZ(xLine, 0.0, 0.0, 0.0)
+            // Vertical laser line in camera frame at x_cam = 0, y_cam in [-50..+50 mm], z = 400 mm (covers rim + hole!).
+            val nLine = 41
+            val lbb = ByteBuffer.allocate(nLine * 12).order(ByteOrder.LITTLE_ENDIAN)
+            for (k in 0 until nLine) {
+                val yMm = -50f + k * 2.5f
+                lbb.putFloat(0f); lbb.putFloat(yMm); lbb.putFloat(400f)
+            }
+            val rel = "hybrid/laser/f00$frameNum.f32"
+            File(scanDir, rel).writeBytes(lbb.array())
+            laserArr.put(
+                JSONObject().put("frame", frameNum).put("sensor_timestamp_ns", (10 + sIdx) * 1_000_000_000L)
+                    .put("laser", rel).put("vio_pose16", poseToRowMajor16(camPose)),
+            )
+        }
+        File(scanDir, "hybrid/hybrid.json").writeText(
+            JSONObject().put("images", imagesArr).put("laser_frames", laserArr).toString(),
+        )
+
+        val res = LaserMvsFusion.fuse(
+            scan = Scan(scanDir),
+            splatsDir = splatsDir,
+            preferredVoxelMm = 0.6f,
+            generateStl = false,
+        )
+
+        assertEquals("generateStl=false must defer meshing until after cloud editing", 0, res.triangles)
+        assertEquals("marker-ba", res.scaleSource)
+        // Inside a 40x40 mm hole, points > 12 mm from the rim occupy [-8..+8 mm]^2 (4 lines * 7 pts = 28 pure-gap hits).
+        assertTrue("Pass-2 laser must fill the 40 mm MVS hole (gapFillPoints=${res.gapFillPoints})", res.gapFillPoints >= 25)
+        assertNotNull("editable fused .ply must be saved in splatsDir", res.editableCloudPlyFile)
+
+        // Read back the editable fused .ply and verify BOTH hole points AND unit outward normals exist!
+        val fusedCloud = LaserMvsFusion.readParallaxPly(res.editableCloudPlyFile!!, maxPoints = 500_000)
+        assertNotNull(fusedCloud)
+        assertTrue("fused cloud must contain oriented normals for direct crop & STL meshing", fusedCloud!!.hasNormals)
+        var holeCenterPts = 0
+        var validUnitNormals = 0
+        for (i in 0 until fusedCloud.count) {
+            val fo = i * 6
+            val xMm = fusedCloud.xyzNxyz[fo]
+            val yMm = fusedCloud.xyzNxyz[fo + 1]
+            val zMm = fusedCloud.xyzNxyz[fo + 2]
+            val nx = fusedCloud.xyzNxyz[fo + 3]
+            val ny = fusedCloud.xyzNxyz[fo + 4]
+            val nz = fusedCloud.xyzNxyz[fo + 5]
+            val nl = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+            if (nl in 0.95f..1.05f) validUnitNormals++
+            if (kotlin.math.abs(xMm) < 12f && kotlin.math.abs(yMm) < 12f && kotlin.math.abs(zMm - 400f) < 2.5f) {
+                holeCenterPts++
+            }
+        }
+        assertTrue("expected laser fill inside the 40 mm hole center, found $holeCenterPts", holeCenterPts >= 30)
+        assertEquals("every point in fused-cloud.ply must have a valid unit normal", fusedCloud.count, validUnitNormals)
+    }
+
+    @Test
+    fun readPrimaryIntrinsicsSubtractsColmapHalfPixelAndParsesDistortion() {
+        val scanDir = tmp.newFolder("scan-intrinsics-opencv")
+        val sparseDir = File(scanDir, "sparse/0").apply { mkdirs() }
+        // Put camera 2 (Ultrawide) before camera 1 (Wide) to verify camId == 1 is preferred.
+        File(sparseDir, "cameras.txt").writeText(
+            "# CAMERA_ID MODEL WIDTH HEIGHT PARAMS[]\n" +
+                "2 OPENCV 1280 960 620.0 620.0 640.5 480.5 -0.28 0.09 0.001 -0.002\n" +
+                "1 OPENCV 1920 1440 1480.5 1479.25 960.5 720.5 -0.05 0.02 0.0005 -0.0004\n",
+        )
+        // Provide k3 via scan.json for camera index 0 (COLMAP camera_id = 1).
+        val scanJson = JSONObject()
+            .put(
+                "cameras",
+                JSONArray().put(
+                    JSONObject()
+                        .put("index", 0).put("label", "Wide").put("cameraId", "0")
+                        .put("sensorOrientation", 90)
+                        .put("width", 1920).put("height", 1440)
+                        .put("fx", 1480.0).put("fy", 1480.0).put("cx", 960.0).put("cy", 720.0)
+                        .put("k1", -0.05).put("k2", 0.02).put("p1", 0.0005).put("p2", -0.0004).put("k3", -0.012)
+                        .put("calibrated", true),
+                ),
+            )
+            .put("images", JSONArray())
+        File(scanDir, "scan.json").writeText(scanJson.toString())
+
+        val opencvIntr = LaserMvsFusion.readPrimaryIntrinsics(Scan(scanDir))
+        assertNotNull(opencvIntr)
+        assertEquals(1920, opencvIntr!!.width)
+        assertEquals(1440, opencvIntr.height)
+        assertEquals(1480.5, opencvIntr.fx, 1e-9)
+        assertEquals(1479.25, opencvIntr.fy, 1e-9)
+        assertEquals(960.0, opencvIntr.cx, 1e-9)
+        assertEquals(720.0, opencvIntr.cy, 1e-9)
+        assertEquals(-0.05, opencvIntr.k1, 1e-9)
+        assertEquals(0.02, opencvIntr.k2, 1e-9)
+        assertEquals(0.0005, opencvIntr.p1, 1e-9)
+        assertEquals(-0.0004, opencvIntr.p2, 1e-9)
+        assertEquals(-0.012, opencvIntr.k3, 1e-9)
+
+        // FULL_OPENCV carries k3 directly in cameras.txt.
+        File(sparseDir, "cameras.txt").writeText(
+            "1 FULL_OPENCV 1920 1440 1500.0 1500.0 958.5 718.5 -0.04 0.015 0.001 -0.001 0.008 0 0 0\n",
+        )
+        val fullIntr = LaserMvsFusion.readPrimaryIntrinsics(Scan(scanDir))
+        assertNotNull(fullIntr)
+        assertEquals(958.0, fullIntr!!.cx, 1e-9)
+        assertEquals(718.0, fullIntr.cy, 1e-9)
+        assertEquals(-0.04, fullIntr.k1, 1e-9)
+        assertEquals(0.015, fullIntr.k2, 1e-9)
+        assertEquals(0.001, fullIntr.p1, 1e-9)
+        assertEquals(-0.001, fullIntr.p2, 1e-9)
+        assertEquals(0.008, fullIntr.k3, 1e-9)
+    }
+
+    @Test
+    fun isPointInMaskForegroundAppliesBrownConradyDistortion() {
+        val intr = Intrinsics(
+            width = 200, height = 200,
+            fx = 100.0, fy = 100.0, cx = 100.0, cy = 100.0,
+            k1 = -0.30, k2 = 0.0, p1 = 0.0, p2 = 0.0, k3 = 0.0,
+            calibrated = true,
+        )
+        val identity = poseFromCentreAndYawZ(0.0, 0.0, 0.0, 0.0)
+        // For (x=0.7, y=0, z=1): pinhole u = 170, distorted u = 100 + 100 * 0.7 * (1 - 0.30 * 0.49) = 159.71.
+        val mask = ByteArray(200 * 200) { idx ->
+            val x = idx % 200
+            val y = idx / 200
+            if (x in 155..164 && y in 95..105) 1 else 0
+        }
+        val views = listOf(LaserMvsFusion.MaskView(identity, mask, 200, 200))
+
+        assertTrue(
+            "distorted projection (u=160) must land inside foreground mask [155..164]",
+            LaserMvsFusion.isPointInMaskForeground(0.7, 0.0, 1.0, views, intr),
+        )
+        // For (x=0.6, y=0, z=1): pinhole u = 160 (inside), but distorted u = 100 + 100 * 0.6 * (1 - 0.30 * 0.36) = 153.52 (outside!).
+        assertFalse(
+            "point whose distorted projection (u=154) falls outside mask must be rejected",
+            LaserMvsFusion.isPointInMaskForeground(0.6, 0.0, 1.0, views, intr),
+        )
+    }
+
+    @Test
+    fun filterLaserFramesByMasksAppliesPointScaleForNonMetricColmap() {
+        // Non-metric COLMAP scan where 1 COLMAP unit = 2.0 m (laserScale = 2.0, invScale = 0.5).
+        val intr = Intrinsics(200, 200, 50.0, 50.0, 50.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+        val laserCamColmap = poseFromCentreAndYawZ(0.5, 0.0, 0.0, 0.0)
+        // Side mask view at C2 = (0.25, 0, 0) in COLMAP units:
+        //   True object at W_colmap = (0.5, 0, 0.25) -> cam2 = (0.25, 0, 0.25) -> u = 50 + 50*1.0 = 100.
+        //   Unscaled bug (pointScale=1.0) maps metric z=0.50 to W_bug = (0.5, 0, 0.50) -> cam2 = (0.25, 0, 0.50) -> u = 75 (outside!).
+        val sideViewColmap = poseFromCentreAndYawZ(0.25, 0.0, 0.0, 0.0)
+        val mask = ByteArray(200 * 200) { idx ->
+            val x = idx % 200
+            val y = idx / 200
+            if (x in 90..110 && y in 90..110) 1 else 0
+        }
+        val views = listOf(LaserMvsFusion.MaskView(sideViewColmap, mask, 200, 200))
+
+        // 40 foreground object points at metric cam (0, 0, 0.50 m) + 40 background points at metric cam (-0.40 m, 0, 0.50 m).
+        val pts = FloatArray(80 * 3)
+        for (i in 0 until 40) {
+            pts[i * 3] = 0.0f; pts[i * 3 + 1] = 0.0f; pts[i * 3 + 2] = 0.50f
+        }
+        for (i in 40 until 80) {
+            pts[i * 3] = -0.40f; pts[i * 3 + 1] = 0.0f; pts[i * 3 + 2] = 0.50f
+        }
+        val lf = LaserMvsFusion.LaserFrame(0, 1_000_000L, laserCamColmap, pts, null, laserCamColmap)
+
+        val (filtered, applied) = LaserMvsFusion.filterLaserFramesByMasks(
+            listOf(lf), views, intr, pointScale = 0.5,
+        )
+        assertTrue("non-metric mask culling must apply when pointScale = invScale", applied)
+        assertEquals(1, filtered.size)
+        assertEquals(40, filtered[0].pointsCamM.size / 3)
+        // Surviving points must stay in metric metres (z = 0.50 m).
+        assertEquals(0.50f, filtered[0].pointsCamM[2], 1e-6f)
+    }
+
+    @Test
+    fun readColmapPosesFiltersOnlyCameraId1ForWideIntrinsics() {
+        val imagesTxt = tmp.newFile("images_multi_cam.txt")
+        imagesTxt.writeText(
+            "# IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME\n" +
+                "1 1 0 0 0 0 0 0 1 s0000.jpg\n" +
+                "100 100 1\n" +
+                "2 1 0 0 0 0.02 0 0 2 s0000_c1.jpg\n" +
+                "200 200 2\n" +
+                "3 1 0 0 0 -0.1 0 0 1 s0001.jpg\n" +
+                "150 150 3\n",
+        )
+        val primary = LaserMvsFusion.readColmapPoses(imagesTxt, onlyCameraId = 1)
+        assertNotNull(primary)
+        assertEquals(2, primary!!.size)
+        assertTrue(primary.containsKey("s0000.jpg"))
+        assertTrue(primary.containsKey("s0001.jpg"))
+        assertFalse("Ultrawide camera_id=2 pose must be excluded when onlyCameraId=1", primary.containsKey("s0000_c1.jpg"))
     }
 }

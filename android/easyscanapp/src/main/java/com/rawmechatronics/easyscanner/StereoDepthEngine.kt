@@ -216,58 +216,147 @@ class StereoDepthEngine {
         }
 
         /**
-         * Computes nearest-cluster harmonic-mean focus diopters directly from camera-frame
-         * `LASER_CAM` 3D points (millimetres) — works in pitch-black `1/500s` laser exposure!
+         * Computes closest-point focus diopters directly from camera-frame `LASER_CAM` 3D points
+         * (millimetres) — works in pitch-black `1/500s` laser exposure!
+         *
+         * Always tracks the **closest real laser point** inside `[80 mm .. maxDepthM]`: skips only
+         * isolated 1–4 pixel near specular glints by requiring a tight `minFront` cluster (`3..5`
+         * points within `max(15 mm, 4% of z)`), then focuses directly on that closest front
+         * (`1 / zClosest`) without pulling focus backward toward sloped tabletops or distant walls.
          */
         fun focusDioptersFromLaserCamMm(
             laserCamMm: FloatArray,
             pointCount: Int,
             maxDiopters: Float = 10f,
+            maxDepthM: Float = 1.20f,
         ): Pair<Float, Float>? {
-            if (pointCount < 6 || laserCamMm.size < pointCount * 3) return null
+            if (pointCount < 3 || laserCamMm.size < pointCount * 3) return null
+            val maxZ = maxDepthM.coerceIn(0.25f, 2.50f)
             val zs = FloatArray(pointCount)
             var n = 0
             for (i in 0 until pointCount) {
                 val zM = laserCamMm[i * 3 + 2] * 0.001f
-                if (zM.isFinite() && zM in 0.08f..2.50f) {
+                if (zM.isFinite() && zM in 0.08f..maxZ) {
                     zs[n++] = zM
                 }
             }
-            if (n < 6) return null
+            if (n < 3) return null
             zs.sort(0, n)
-            // Find the nearest dense foreground cluster so a 23 cm box always beats a 63 cm back wall.
-            val start = if (n >= 16) max(2, n / 20) else 0
-            val minCluster = max(4, (n * 12) / 100)
-            var clusterStart = start
-            var clusterEnd = n
-            var found = false
-            var j = start
-            for (i in start until n) {
+            // Require only 3..5 contiguous laser points within ±15 mm (or 4% of depth) so even a
+            // tiny closest corner/tip always wins over a tabletop or wall behind it, while 1–4
+            // stray specular glints are still rejected cleanly.
+            val minFront = when {
+                n >= 120 -> 5
+                n >= 20 -> 4
+                else -> 3
+            }.coerceAtMost(n)
+            var frontStart = -1
+            var frontEnd = -1
+            for (i in 0..(n - minFront)) {
                 val z0 = zs[i]
-                val limit = z0 + max(0.06f, z0 * 0.22f)
-                if (j < i) j = i
-                while (j < n && zs[j] <= limit) j++
-                if (j - i >= minCluster) {
-                    clusterStart = i
-                    clusterEnd = j
-                    found = true
+                val band = max(0.015f, z0 * 0.04f)
+                if (zs[i + minFront - 1] <= z0 + band) {
+                    var j = i + minFront
+                    val capEnd = min(n, i + 12)
+                    while (j < capEnd && zs[j] <= z0 + band) j++
+                    frontStart = i
+                    frontEnd = j
                     break
                 }
             }
-            val zNear: Float
-            val zFar: Float
-            val zMed: Float
-            if (found) {
-                val len = clusterEnd - clusterStart
-                zNear = zs[clusterStart + (len * 15) / 100]
-                zFar = zs[clusterStart + (len * 85) / 100].coerceAtMost(zNear + 0.18f)
-                zMed = zs[clusterStart + len / 2]
+            val zClosest = if (frontStart >= 0) {
+                zs[frontStart + (frontEnd - frontStart) / 2]
             } else {
-                zNear = zs[(n * 15) / 100]
-                zFar = zs[(n * 45) / 100].coerceAtMost(zNear + 0.18f)
-                zMed = zs[(n * 25) / 100]
+                val fallbackIdx = if (n >= 20) min(n - 1, 3) else 0
+                zs[fallbackIdx]
             }
-            return harmonicFocusDiopters(zNear, zFar, maxDiopters) to zMed
+            val diopters = (1f / zClosest.coerceAtLeast(0.08f)).coerceIn(0.15f, maxDiopters)
+            return diopters to zClosest
+        }
+
+        /**
+         * Un-rectifies a `rectW x rectH` Rectified-Left binary foreground mask (`fg.mask`) back into
+         * raw Wide camera sensor coordinates `(wideW x wideH)` using [rectInfo] and Wide intrinsics
+         * [wideK] (`[fx, fy, cx, cy]` at `wideW x wideH`). Handles arbitrary 90-degree camera-stack
+         * rectification rotations (`rWideFromRectL`), UW-to-Wide baseline parallax (`tWideFromRectL`)
+         * at [refDepthM], and optional Wide Brown-Conrady distortion [wideD] (P2-26).
+         */
+        fun projectRectMaskToWide(
+            fgMask: BooleanArray,
+            rectInfo: CreStereoRunner.RectifyInfo,
+            wideK: DoubleArray,
+            wideW: Int,
+            wideH: Int,
+            refDepthM: Double = 0.50,
+            wideD: DoubleArray? = null,
+            rectW: Int = W,
+            rectH: Int = H,
+        ): BooleanArray {
+            if (wideW <= 0 || wideH <= 0) return BooleanArray(0)
+            val out = BooleanArray(wideW * wideH)
+            if (wideK.size < 4 || fgMask.size < rectW * rectH || rectInfo.fRectPx <= 1.0) return out
+            val fx = wideK[0]
+            val fy = wideK[1]
+            val cx = wideK[2]
+            val cy = wideK[3]
+            if (!fx.isFinite() || !fy.isFinite() || fx <= 1.0 || fy <= 1.0) return out
+
+            val invFx = 1.0 / fx
+            val invFy = 1.0 / fy
+            val fRect = rectInfo.fRectPx
+            val rectCx = rectW * 0.5
+            val rectCy = rectH * 0.5
+            val r = rectInfo.rWideFromRectL
+            val t = rectInfo.tWideFromRectL
+            val useParallax = refDepthM.isFinite() && refDepthM > 0.05 &&
+                (abs(t[0]) > 1e-6 || abs(t[1]) > 1e-6 || abs(t[2]) > 1e-6)
+            val zRef = if (useParallax) refDepthM else 1.0
+            val tx = if (useParallax) t[0] else 0.0
+            val ty = if (useParallax) t[1] else 0.0
+            val tz = if (useParallax) t[2] else 0.0
+
+            val k1 = wideD?.getOrElse(0) { 0.0 } ?: 0.0
+            val k2 = wideD?.getOrElse(1) { 0.0 } ?: 0.0
+            val p1 = wideD?.getOrElse(2) { 0.0 } ?: 0.0
+            val p2 = wideD?.getOrElse(3) { 0.0 } ?: 0.0
+            val k3 = wideD?.getOrElse(4) { 0.0 } ?: 0.0
+            val hasDist = abs(k1) > 1e-9 || abs(k2) > 1e-9 || abs(p1) > 1e-9 || abs(p2) > 1e-9 || abs(k3) > 1e-9
+
+            for (vw in 0 until wideH) {
+                val yd = (vw - cy) * invFy
+                val outRow = vw * wideW
+                for (uw in 0 until wideW) {
+                    val xd = (uw - cx) * invFx
+                    var xn = xd
+                    var yn = yd
+                    if (hasDist) {
+                        // 3 fixed-point undistortion iterations (accurate to < 0.05 px on Wide).
+                        for (iter in 0 until 3) {
+                            val r2 = xn * xn + yn * yn
+                            val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                            if (radial <= 0.1) break
+                            val dx = 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                            val dy = p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+                            xn = (xd - dx) / radial
+                            yn = (yd - dy) / radial
+                        }
+                    }
+                    val dxW = xn * zRef - tx
+                    val dyW = yn * zRef - ty
+                    val dzW = zRef - tz
+                    // X_rectL = R_wide_from_rectL^T * (X_wide - t_wide_from_rectL)
+                    val xr = r[0] * dxW + r[3] * dyW + r[6] * dzW
+                    val yr = r[1] * dxW + r[4] * dyW + r[7] * dzW
+                    val zr = r[2] * dxW + r[5] * dyW + r[8] * dzW
+                    if (zr <= 1e-4) continue
+                    val ur = (fRect * (xr / zr) + rectCx).roundToInt()
+                    val vr = (fRect * (yr / zr) + rectCy).roundToInt()
+                    if (ur in 0 until rectW && vr in 0 until rectH && fgMask[vr * rectW + ur]) {
+                        out[outRow + uw] = true
+                    }
+                }
+            }
+            return out
         }
 
         /**
@@ -304,6 +393,8 @@ class StereoDepthEngine {
             var rejGhost = 0
             val fg = liveFrame?.foreground
             val depthMap = liveFrame?.output?.depthMeters
+            val snapPose = liveFrame?.poseAtFrame
+            val canTransformToSnap = worldFromCamPose != null && snapPose != null
             val sx = W.toDouble() / max(1, wideW)
             val sy = H.toDouble() / max(1, wideH)
 
@@ -320,61 +411,95 @@ class StereoDepthEngine {
                 }
 
                 var ok = true
+                var wp: DoubleArray? = null
                 if (useVol && lockedVolume != null && worldFromCamPose != null) {
-                    val wp = worldFromCamPose.cameraToWorld(xM.toDouble(), yM.toDouble(), zM.toDouble())
+                    wp = worldFromCamPose.cameraToWorld(xM.toDouble(), yM.toDouble(), zM.toDouble())
                     if (!lockedVolume.contains(wp[0].toFloat(), wp[1].toFloat(), wp[2].toFloat())) {
                         ok = false
                         rejMask++
                     }
                 }
                 if (ok && useLiveMask && fg != null && depthMap != null) {
+                    // Transform X_curr into liveFrame's Wide camera frame via liveFrame.poseAtFrame
+                    // so stale snapshots (up to ~600 ms old) stay geometrically aligned (P2-25).
+                    val xSnap: Double
+                    val ySnap: Double
+                    val zSnap: Double
+                    if (canTransformToSnap && worldFromCamPose != null && snapPose != null) {
+                        val worldPt = wp ?: worldFromCamPose.cameraToWorld(xM.toDouble(), yM.toDouble(), zM.toDouble())
+                        val camSnap = snapPose.worldToCamera(worldPt[0], worldPt[1], worldPt[2])
+                        xSnap = camSnap[0]
+                        ySnap = camSnap[1]
+                        zSnap = camSnap[2]
+                    } else {
+                        xSnap = xM.toDouble()
+                        ySnap = yM.toDouble()
+                        zSnap = zM.toDouble()
+                    }
+
                     val rInfo = liveFrame.rectInfo
-                    val u: Int
-                    val v: Int
-                    val zCompare: Float
+                    var inFov = true
+                    var u = 0
+                    var v = 0
+                    var zCompare = zSnap.toFloat()
                     if (rInfo.fRectPx > 50.0) {
                         // Exact projection from Wide camera frame into Rectified-Left 320x240 frame.
-                        val pr = rInfo.wideToRectL(xM.toDouble(), yM.toDouble(), zM.toDouble())
+                        val pr = rInfo.wideToRectL(xSnap, ySnap, zSnap)
                         val zr = pr[2]
-                        if (zr <= 0.05) {
-                            ok = false
-                            rejMask++
-                            continue
+                        if (!zr.isFinite() || zr <= 0.05) {
+                            // Behind stale snapshot camera: pass through unmasked (P2-25).
+                            inFov = false
+                        } else {
+                            u = (rInfo.fRectPx * (pr[0] / zr) + W * 0.5).roundToInt()
+                            v = (rInfo.fRectPx * (pr[1] / zr) + H * 0.5).roundToInt()
+                            zCompare = zr.toFloat()
+                            if (u !in 0 until W || v !in 0 until H) {
+                                // Out-of-FOV relative to stereo frame: pass through unmasked rather
+                                // than clamping onto dead fg.mask == false borders (P2-25).
+                                inFov = false
+                            }
                         }
-                        u = (rInfo.fRectPx * (pr[0] / zr) + W * 0.5).roundToInt().coerceIn(0, W - 1)
-                        v = (rInfo.fRectPx * (pr[1] / zr) + H * 0.5).roundToInt().coerceIn(0, H - 1)
-                        zCompare = zr.toFloat()
                     } else {
-                        val uW = wideFx * (xM / zM) + wideCx
-                        val vW = wideFy * (yM / zM) + wideCy
-                        u = (uW * sx).roundToInt().coerceIn(0, W - 1)
-                        v = (vW * sy).roundToInt().coerceIn(0, H - 1)
-                        zCompare = zM
-                    }
-                    val idx = v * W + u
-                    // Check a 3x3 neighborhood to tolerate slight epipolar offset near object silhouettes.
-                    var inFg = fg.mask[idx]
-                    if (!inFg) {
-                        outer@ for (dy in -1..1) {
-                            val yy = (v + dy).coerceIn(0, H - 1)
-                            for (dx in -1..1) {
-                                val xx = (u + dx).coerceIn(0, W - 1)
-                                if (fg.mask[yy * W + xx]) {
-                                    inFg = true
-                                    break@outer
-                                }
+                        if (!zSnap.isFinite() || zSnap <= 0.05) {
+                            inFov = false
+                        } else {
+                            val uW = wideFx * (xSnap / zSnap) + wideCx
+                            val vW = wideFy * (ySnap / zSnap) + wideCy
+                            u = (uW * sx).roundToInt()
+                            v = (vW * sy).roundToInt()
+                            zCompare = zSnap.toFloat()
+                            if (u !in 0 until W || v !in 0 until H) {
+                                inFov = false
                             }
                         }
                     }
-                    if (!inFg && (zCompare < fg.zNearM - 0.04f || zCompare > fg.zFarM + 0.04f)) {
-                        ok = false
-                        rejMask++
-                    } else {
-                        // Reject specular/double-bounce ghosts whose depth disagrees strongly with stereo surface.
-                        val zStereo = depthMap[idx]
-                        if (zStereo.isFinite() && zStereo > 0.08f && abs(zCompare - zStereo) > maxStereoDeltaM) {
+
+                    if (inFov) {
+                        val idx = v * W + u
+                        // Check a 3x3 neighborhood to tolerate slight epipolar offset near object silhouettes.
+                        var inFg = fg.mask[idx]
+                        if (!inFg) {
+                            outer@ for (dy in -1..1) {
+                                val yy = (v + dy).coerceIn(0, H - 1)
+                                for (dx in -1..1) {
+                                    val xx = (u + dx).coerceIn(0, W - 1)
+                                    if (fg.mask[yy * W + xx]) {
+                                        inFg = true
+                                        break@outer
+                                    }
+                                }
+                            }
+                        }
+                        if (!inFg && (zCompare < fg.zNearM - 0.04f || zCompare > fg.zFarM + 0.04f)) {
                             ok = false
-                            rejGhost++
+                            rejMask++
+                        } else {
+                            // Reject specular/double-bounce ghosts whose depth disagrees strongly with stereo surface.
+                            val zStereo = depthMap[idx]
+                            if (zStereo.isFinite() && zStereo > 0.08f && abs(zCompare - zStereo) > maxStereoDeltaM) {
+                                ok = false
+                                rejGhost++
+                            }
                         }
                     }
                 }
@@ -445,9 +570,26 @@ class StereoDepthEngine {
         val rejectedGhost: Int,
     )
 
+    private data class RectifyRequest(
+        val rig: StereoCameraRig,
+        val wideW: Int,
+        val wideH: Int,
+        val uwW: Int,
+        val uwH: Int,
+        val calibratedWide: IntrinsicsGuess?,
+        val wideCrop: CreStereoRunner.StreamCrop?,
+        val uwCrop: CreStereoRunner.StreamCrop?,
+    )
+
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "easyscan-crestereo") }
     private val busy = AtomicBoolean(false)
     private val initializing = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
+    @Volatile private var pendingRectify: RectifyRequest? = null
+    @Volatile private var lastWideK: DoubleArray? = null
+    @Volatile private var lastWideD: DoubleArray? = null
+    @Volatile private var lastWideW: Int = 0
+    @Volatile private var lastWideH: Int = 0
     @Volatile var ready: Boolean = false
         private set
     @Volatile var enabled: Boolean = false
@@ -471,6 +613,41 @@ class StereoDepthEngine {
     private val seedVoxels = HashMap<Long, FloatArray>(8192)
     private val seedVoxelM = 0.004f // 4 mm voxel grid keeps seed cloud crisp and < 60k points
 
+    private fun executeSafe(block: () -> Unit): Boolean {
+        if (released.get() || exec.isShutdown) return false
+        return runCatching {
+            exec.execute(block)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyRectifyLocked(req: RectifyRequest): CreStereoRunner.RectifyInfo? {
+        if (released.get()) {
+            ready = false
+            return null
+        }
+        val info = CreStereoRunner.configureRectify(
+            req.rig, req.wideW, req.wideH, req.uwW, req.uwH,
+            req.calibratedWide, req.wideCrop, req.uwCrop,
+        )
+        rectInfo = info
+        ready = (info != null) && !released.get()
+        if (info != null) {
+            val wg = req.calibratedWide ?: req.rig.wideInfo.guess
+            if (wg != null && req.wideW > 0 && req.wideH > 0) {
+                val activeW = req.rig.wideInfo.activeArray?.width() ?: 0
+                val activeH = req.rig.wideInfo.activeArray?.height() ?: 0
+                lastWideK = CreStereoRunner.scaleK(wg, req.wideW, req.wideH, req.wideCrop, activeW, activeH)
+                lastWideD = CreStereoRunner.padDist5(wg.dist)
+                lastWideW = req.wideW
+                lastWideH = req.wideH
+            }
+        } else {
+            status = "Rectify ERR"
+        }
+        return info
+    }
+
     fun initAsync(
         ctx: Context,
         rig: StereoCameraRig,
@@ -483,37 +660,39 @@ class StereoDepthEngine {
         uwCrop: CreStereoRunner.StreamCrop?,
         onStateChanged: (String) -> Unit = {},
     ) {
+        if (released.get()) return
+        val initReq = RectifyRequest(rig, wideW, wideH, uwW, uwH, calibratedWide, wideCrop, uwCrop)
         if (ready) {
-            exec.execute {
-                rectInfo = CreStereoRunner.configureRectify(
-                    rig, wideW, wideH, uwW, uwH, calibratedWide, wideCrop, uwCrop,
-                )
-            }
+            pendingRectify = initReq
+            executeSafe { applyRectifyLocked(pendingRectify ?: initReq) }
             return
         }
-        if (!initializing.compareAndSet(false, true)) return
+        if (!initializing.compareAndSet(false, true)) {
+            pendingRectify = initReq
+            return
+        }
         status = "Preparing CREStereo..."
         onStateChanged(status)
         val appCtx = ctx.applicationContext
-        exec.execute {
+        val submitted = executeSafe {
             try {
+                if (released.get()) return@executeSafe
                 val modelFile = CreStereoRunner.ensureModel(appCtx) { msg ->
                     status = msg
                     onStateChanged(msg)
                 }
+                if (released.get()) return@executeSafe
                 status = "Optimizing CREStereo 160p on NPU..."
                 onStateChanged(status)
                 val rc = CreStereoRunner.init(appCtx, modelFile)
-                if (rc == 0) {
+                if (rc == 0 && !released.get()) {
                     backend = CreStereoRunner.backendName()
-                    rectInfo = CreStereoRunner.configureRectify(
-                        rig, wideW, wideH, uwW, uwH, calibratedWide, wideCrop, uwCrop,
-                    )
-                    ready = rectInfo != null
+                    val effectiveReq = pendingRectify ?: initReq
+                    applyRectifyLocked(effectiveReq)
                     status = if (ready) "READY [$backend]" else "Rectify ERR"
                 } else {
                     ready = false
-                    status = "Init ERR rc=$rc"
+                    status = if (released.get()) "OFF" else "Init ERR rc=$rc"
                 }
             } catch (t: Throwable) {
                 ready = false
@@ -523,6 +702,11 @@ class StereoDepthEngine {
                 initializing.set(false)
                 onStateChanged(status)
             }
+        }
+        if (!submitted) {
+            initializing.set(false)
+            ready = false
+            status = "OFF"
         }
     }
 
@@ -536,11 +720,12 @@ class StereoDepthEngine {
         wideCrop: CreStereoRunner.StreamCrop?,
         uwCrop: CreStereoRunner.StreamCrop?,
     ) {
+        if (released.get()) return
+        val req = RectifyRequest(rig, wideW, wideH, uwW, uwH, calibratedWide, wideCrop, uwCrop)
+        pendingRectify = req
         if (!ready) return
-        exec.execute {
-            rectInfo = CreStereoRunner.configureRectify(
-                rig, wideW, wideH, uwW, uwH, calibratedWide, wideCrop, uwCrop,
-            )
+        executeSafe {
+            applyRectifyLocked(pendingRectify ?: req)
         }
     }
 
@@ -559,17 +744,20 @@ class StereoDepthEngine {
         poseAtFrame: RigidPose?,
         accumulateSeedCloud: Boolean,
     ) {
-        if (!enabled || !ready) return
+        if (released.get() || !enabled || !ready) return
         val dtMs = abs(wideTsNs - uw.timestampNs) * 1e-6
         if (dtMs > 45.0) return
         if (!busy.compareAndSet(false, true)) return
 
-        exec.execute {
+        val submitted = executeSafe {
             try {
+                if (released.get()) return@executeSafe
                 val out = CreStereoRunner.infer(
                     wideY, wideU, wideV, wideYStride, wideUvStride, wideUvPixStride,
                     uw.y, uw.u, uw.v, uw.yStride, uw.uvStride, uw.uvPixelStride,
                 )
+                // Refresh backend name post-inference in case QNN fell back to CPU-FP32 (P2-37).
+                backend = CreStereoRunner.backendName()
                 val curInfo = rectInfo
                 if (out != null && curInfo != null) {
                     val liveFRect = CreStereoRunner.currentFRectPx()
@@ -612,6 +800,9 @@ class StereoDepthEngine {
             } finally {
                 busy.set(false)
             }
+        }
+        if (!submitted) {
+            busy.set(false)
         }
     }
 
@@ -682,18 +873,66 @@ class StereoDepthEngine {
     /**
      * Writes an instant foreground mask PNG (`255 = keep`, `0 = ignore`) matching `splatproto`'s
      * `masks/<imageName>.png` convention from the latest CREStereo foreground segmentation.
+     * Un-rectifies the Rectified-Left mask into Wide sensor coordinates when Wide intrinsics are
+     * known (P2-26).
      */
-    fun writeForegroundMaskPng(outFile: File, maxAgeMs: Long = 1200L): Boolean {
+    fun writeForegroundMaskPng(
+        outFile: File,
+        maxAgeMs: Long = 1200L,
+        wideK: DoubleArray? = null,
+        wideW: Int = 0,
+        wideH: Int = 0,
+        wideD: DoubleArray? = null,
+    ): Boolean {
         val snap = freshSnapshot(maxAgeMs) ?: return false
         val fg = snap.foreground ?: return false
         return runCatching {
-            outFile.parentFile?.mkdirs()
-            val pixels = IntArray(PIXELS)
-            for (i in 0 until PIXELS) {
-                pixels[i] = if (fg.mask[i]) Color.WHITE else Color.BLACK
+            val effMask: BooleanArray
+            val outW: Int
+            val outH: Int
+            val srcK = wideK ?: lastWideK
+            val srcW = if (wideW > 0) wideW else lastWideW
+            val srcH = if (wideH > 0) wideH else lastWideH
+            if (srcK != null && srcK.size >= 4 && srcW > 0 && srcH > 0) {
+                // Keep exported PNG compact (~320px long side) while preserving Wide aspect ratio.
+                val scale = if (wideW > 0 && wideH > 0) {
+                    1.0
+                } else {
+                    val longSide = max(srcW, srcH).toDouble()
+                    if (longSide > W) W.toDouble() / longSide else 1.0
+                }
+                outW = (srcW * scale).roundToInt().coerceAtLeast(16)
+                outH = (srcH * scale).roundToInt().coerceAtLeast(16)
+                val sx = outW.toDouble() / srcW.toDouble()
+                val sy = outH.toDouble() / srcH.toDouble()
+                val scaledK = doubleArrayOf(
+                    srcK[0] * sx,
+                    srcK[1] * sy,
+                    (srcK[2] + 0.5) * sx - 0.5,
+                    (srcK[3] + 0.5) * sy - 0.5,
+                )
+                effMask = projectRectMaskToWide(
+                    fgMask = fg.mask,
+                    rectInfo = snap.rectInfo,
+                    wideK = scaledK,
+                    wideW = outW,
+                    wideH = outH,
+                    refDepthM = fg.zMeanM.toDouble(),
+                    wideD = wideD ?: lastWideD,
+                )
+            } else {
+                effMask = fg.mask
+                outW = W
+                outH = H
             }
-            val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
-            bmp.setPixels(pixels, 0, W, 0, 0, W, H)
+            outFile.parentFile?.mkdirs()
+            val total = outW * outH
+            val pixels = IntArray(total)
+            for (i in 0 until total) {
+                pixels[i] = if (effMask[i]) Color.WHITE else Color.BLACK
+            }
+            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(pixels, 0, outW, 0, 0, outW, outH)
             FileOutputStream(outFile).use { fos ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
@@ -801,9 +1040,11 @@ class StereoDepthEngine {
     }
 
     fun release() {
+        if (!released.compareAndSet(false, true)) return
         enabled = false
         ready = false
-        exec.execute { runCatching { CreStereoRunner.release() } }
+        pendingRectify = null
+        runCatching { exec.execute { runCatching { CreStereoRunner.release() } } }
         exec.shutdown()
     }
 }

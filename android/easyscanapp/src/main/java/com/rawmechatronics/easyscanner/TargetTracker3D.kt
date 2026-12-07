@@ -61,13 +61,33 @@ class TargetTracker3D {
             val ly = -s * dx + c * dy
             return abs(lx) <= halfX && abs(ly) <= halfY
         }
+
+        fun toJson(): org.json.JSONObject = org.json.JSONObject().apply {
+            put("schema", "easyscanner.scan_box.v1")
+            put("units", "m")
+            put("frame", "z_up")
+            put("center_m", org.json.JSONArray().apply {
+                put(wx); put(wy); put(wz)
+            })
+            put("half_extents_m", org.json.JSONArray().apply {
+                put(halfX); put(halfY); put(halfZ)
+            })
+            put("wx", wx)
+            put("wy", wy)
+            put("wz", wz)
+            put("half_x", halfX)
+            put("half_y", halfY)
+            put("half_z", halfZ)
+            put("yaw_rad", yawRad)
+            put("is_laser_target", isLaserTarget)
+        }
     }
 
     private data class CameraSpaceTarget(
-        var uPx: Float,
-        var vPx: Float,
-        var depthM: Double,
-        var halfExtentM: Double,
+        val uPx: Float,
+        val vPx: Float,
+        val depthM: Double,
+        val halfExtentM: Double,
         val isLaserTarget: Boolean,
     )
 
@@ -125,6 +145,8 @@ class TargetTracker3D {
         val boxNormHalfH: Float = normHalfH,
     )
 
+    private val stateLock = Any()
+
     @Volatile
     var anchor: Anchor? = null
         private set
@@ -138,11 +160,20 @@ class TargetTracker3D {
 
     /** True whenever either a 3D world Scan Box OR a pre-VIO camera-space target is active. */
     val isLocked: Boolean
-        get() = anchor != null || camTarget != null
+        get() = synchronized(stateLock) { anchor != null || camTarget != null }
 
     @Volatile
     var latest: FrameUpdate? = null
         private set
+
+    /** Optional multi-view hybrid 3D rough surface mesh for laser-plane front-surface AF. */
+    @Volatile
+    var roughMesh: RoughMesh3D? = null
+        private set
+
+    /** Latest live 60 Hz laser-plane x rough-mesh intersection & preview projection. */
+    @Volatile
+    var latestMeshSlice: RoughMesh3D.FocusSliceResult? = null
 
     @Volatile
     var followFocusEnabled: Boolean = true
@@ -154,17 +185,34 @@ class TargetTracker3D {
     private var lastLaserBoxR: Float = Float.NaN
     private var lastLaserBoxB: Float = Float.NaN
 
-    fun clear() {
+    fun clear() = synchronized(stateLock) {
         anchor = null
         camTarget = null
         latest = null
+        roughMesh = null
+        latestMeshSlice = null
         smoothedDistM = Double.NaN
         laserHoldFrames = 0
         lastLaserBoxL = Float.NaN
     }
 
+    /** Bolts a multi-view hybrid [RoughMesh3D] and its bounding box into world space. */
+    fun setRoughMesh(mesh: RoughMesh3D) = synchronized(stateLock) {
+        roughMesh = mesh
+        latestMeshSlice = null
+        setScanBoxLocked(mesh.anchor, clearMesh = false)
+    }
+
     /** Directly bolts a pre-computed 3D Scan Box (e.g. from 2-view NPU visual hull) into world space. */
-    fun setScanBox(newAnchor: Anchor) {
+    fun setScanBox(newAnchor: Anchor, clearMesh: Boolean = true) = synchronized(stateLock) {
+        setScanBoxLocked(newAnchor, clearMesh)
+    }
+
+    private fun setScanBoxLocked(newAnchor: Anchor, clearMesh: Boolean) {
+        if (clearMesh) {
+            roughMesh = null
+            latestMeshSlice = null
+        }
         val clamped = newAnchor.copy(
             halfX = newAnchor.halfX.coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
             halfY = newAnchor.halfY.coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
@@ -180,48 +228,59 @@ class TargetTracker3D {
 
     /** Resizes the active 3D Scan Box by multiplicative [factor] (preserving rectangular aspect ratio). */
     fun scaleBox(factor: Double): Double {
-        if (!factor.isFinite() || factor <= 0.0) return preferredBoxSizeM
-        val a = anchor
-        if (a != null && a.isNonCubic) {
-            val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
-            val nextMax = (curMax * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-            val ratio = nextMax / curMax
-            val updated = a.copy(
-                halfX = (a.halfX * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
-                halfY = (a.halfY * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
-                halfZ = (a.halfZ * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
-            )
-            anchor = updated
-            preferredBoxSizeM = updated.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-            return preferredBoxSizeM
+        synchronized(stateLock) {
+            if (!factor.isFinite() || factor <= 0.0) return preferredBoxSizeM
+            val a = anchor
+            if (a != null && a.isNonCubic) {
+                val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
+                val nextMax = (curMax * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+                val ratio = nextMax / curMax
+                val updated = a.copy(
+                    halfX = (a.halfX * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+                    halfY = (a.halfY * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+                    halfZ = (a.halfZ * ratio).coerceIn(MIN_AXIS_HALF_M, MAX_BOX_SIZE_M * 0.5),
+                )
+                anchor = updated
+                roughMesh = roughMesh?.withAnchor(updated)
+                preferredBoxSizeM = updated.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+                return preferredBoxSizeM
+            }
+            val next = (preferredBoxSizeM * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            return setBoxSizeMLocked(next)
         }
-        val next = (preferredBoxSizeM * factor).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-        return setBoxSizeM(next)
     }
 
     /** Sets the 3D Scan Box full edge size in metres (clamped to `[10 cm, 90 cm]`). */
     fun setBoxSizeM(sizeM: Double): Double {
+        return synchronized(stateLock) { setBoxSizeMLocked(sizeM) }
+    }
+
+    private fun setBoxSizeMLocked(sizeM: Double): Double {
         val clamped = sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
         preferredBoxSizeM = clamped
         val h = clamped * 0.5
         anchor?.let { a ->
-            anchor = a.copy(halfX = h, halfY = h, halfZ = h)
+            val updated = a.copy(halfX = h, halfY = h, halfZ = h)
+            anchor = updated
+            roughMesh = roughMesh?.withAnchor(updated)
         }
         camTarget?.let { ct ->
-            ct.halfExtentM = h
+            camTarget = ct.copy(halfExtentM = h)
         }
         return clamped
     }
 
     /** Adjusts the 3D Scan Box size by [deltaM] (e.g. `+0.04` or `-0.04` m), preserving aspect ratio if rectangular. */
     fun adjustBoxSizeM(deltaM: Double): Double {
-        val a = anchor
-        if (a != null && a.isNonCubic) {
-            val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
-            val nextMax = (curMax + deltaM).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-            return scaleBox(nextMax / curMax)
+        synchronized(stateLock) {
+            val a = anchor
+            if (a != null && a.isNonCubic) {
+                val curMax = a.sizeM.coerceAtLeast(MIN_BOX_SIZE_M)
+                val nextMax = (curMax + deltaM).coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+                return scaleBox(nextMax / curMax)
+            }
+            return setBoxSizeMLocked(preferredBoxSizeM + deltaM)
         }
-        return setBoxSizeM(preferredBoxSizeM + deltaM)
     }
 
     /**
@@ -229,19 +288,25 @@ class TargetTracker3D {
      * `axis = 0` -> local `+X` (Long), `axis = 1` -> local `+Y` (Wide), `axis = 2` -> world `+Z` (Height).
      */
     fun translateAlongLocalAxis(axis: Int, deltaM: Double): Boolean {
-        if (!deltaM.isFinite() || deltaM == 0.0) return false
-        val a = anchor ?: return false
-        val step = deltaM.coerceIn(-0.40, 0.40)
-        val c = cos(a.yawRad)
-        val s = sin(a.yawRad)
-        val next = when (axis) {
-            0 -> a.copy(wx = a.wx + c * step, wy = a.wy + s * step)
-            1 -> a.copy(wx = a.wx - s * step, wy = a.wy + c * step)
-            2 -> a.copy(wz = a.wz + step)
-            else -> return false
+        synchronized(stateLock) {
+            if (!deltaM.isFinite() || deltaM == 0.0) return false
+            val a = anchor ?: return false
+            val step = deltaM.coerceIn(-0.40, 0.40)
+            val c = cos(a.yawRad)
+            val s = sin(a.yawRad)
+            val next = when (axis) {
+                0 -> a.copy(wx = a.wx + c * step, wy = a.wy + s * step)
+                1 -> a.copy(wx = a.wx - s * step, wy = a.wy + c * step)
+                2 -> a.copy(wz = a.wz + step)
+                else -> return false
+            }
+            val dWx = next.wx - a.wx
+            val dWy = next.wy - a.wy
+            val dWz = next.wz - a.wz
+            anchor = next
+            roughMesh = roughMesh?.translated(dWx, dWy, dWz)
+            return true
         }
-        anchor = next
-        return true
     }
 
     /**
@@ -250,24 +315,27 @@ class TargetTracker3D {
      * Dragging the `+axis` handle outward by `deltaM` moves that face 1-to-1 with the finger.
      */
     fun resizeAlongLocalAxis(axis: Int, deltaM: Double): Boolean {
-        if (!deltaM.isFinite() || deltaM == 0.0) return false
-        val a = anchor ?: return false
-        val step = deltaM.coerceIn(-0.30, 0.30)
-        val maxHalf = MAX_BOX_SIZE_M * 0.5
-        val next = when (axis) {
-            0 -> a.copy(halfX = (a.halfX + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
-            1 -> a.copy(halfY = (a.halfY + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
-            2 -> a.copy(halfZ = (a.halfZ + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
-            else -> return false
+        synchronized(stateLock) {
+            if (!deltaM.isFinite() || deltaM == 0.0) return false
+            val a = anchor ?: return false
+            val step = deltaM.coerceIn(-0.30, 0.30)
+            val maxHalf = MAX_BOX_SIZE_M * 0.5
+            val next = when (axis) {
+                0 -> a.copy(halfX = (a.halfX + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+                1 -> a.copy(halfY = (a.halfY + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+                2 -> a.copy(halfZ = (a.halfZ + step).coerceIn(MIN_AXIS_HALF_M, maxHalf))
+                else -> return false
+            }
+            anchor = next
+            roughMesh = roughMesh?.withAnchor(next)
+            preferredBoxSizeM = next.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            return true
         }
-        anchor = next
-        preferredBoxSizeM = next.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-        return true
     }
 
     /** Returns the camera-space `(zNearM, zFarM)` depth span of the locked 3D Scan Box's 8 corners. */
     fun cameraDepthSpanM(pose: RigidPose?): Pair<Double, Double>? {
-        val a = anchor ?: return null
+        val a = synchronized(stateLock) { anchor } ?: return null
         if (pose == null) return null
         val cosY = cos(a.yawRad)
         val sinY = sin(a.yawRad)
@@ -299,34 +367,42 @@ class TargetTracker3D {
      * right over their object before pressing Start.
      */
     fun nudgeDepthAlongView(deltaM: Double, pose: RigidPose?): Boolean {
-        val a = anchor
-        if (a != null && pose != null) {
-            val r = pose.r
-            val vx = r[6]; val vy = r[7]; val vz = r[8]
-            val len = sqrt(vx * vx + vy * vy + vz * vz)
-            if (len < 0.5) return false
-            val nx = a.wx + (vx / len) * deltaM
-            val ny = a.wy + (vy / len) * deltaM
-            val nz = a.wz + (vz / len) * deltaM
-            val newCam = pose.worldToCamera(nx, ny, nz)
-            if (newCam[2] < 0.08) return false
-            anchor = a.copy(wx = nx, wy = ny, wz = nz)
-            smoothedDistM = newCam[2]
+        synchronized(stateLock) {
+            val a = anchor
+            if (a != null && pose != null) {
+                val r = pose.r
+                val vx = r[6]; val vy = r[7]; val vz = r[8]
+                val len = sqrt(vx * vx + vy * vy + vz * vz)
+                if (len < 0.5) return false
+                val nx = a.wx + (vx / len) * deltaM
+                val ny = a.wy + (vy / len) * deltaM
+                val nz = a.wz + (vz / len) * deltaM
+                val newCam = pose.worldToCamera(nx, ny, nz)
+                if (newCam[2] < 0.08) return false
+                val dWx = nx - a.wx
+                val dWy = ny - a.wy
+                val dWz = nz - a.wz
+                anchor = a.copy(wx = nx, wy = ny, wz = nz)
+                roughMesh = roughMesh?.translated(dWx, dWy, dWz)
+                smoothedDistM = newCam[2]
+                return true
+            }
+            val ct = camTarget ?: return false
+            val newDepth = (ct.depthM + deltaM).coerceIn(0.10, 1.50)
+            camTarget = ct.copy(depthM = newDepth)
+            smoothedDistM = newDepth
             return true
         }
-        val ct = camTarget ?: return false
-        ct.depthM = (ct.depthM + deltaM).coerceIn(0.10, 1.50)
-        smoothedDistM = ct.depthM
-        return true
     }
 
     /**
      * Places the 3D Scan Box from a user tap at analysis pixel `(tapU, tapV)`.
      *
      * Always prefers the **nearest foreground laser cluster** (so a wall behind the object is
-     * never selected), and offsets the box center slightly inward (`+0.35 * halfExtent`) along
-     * the camera ray so the front face of the cube lands just in front of the object's front
-     * surface and encapsulates the entire object behind it.
+     * never selected), then nearest converged metric VIO 3D landmarks inside a screen-space cone
+     * around the tap when the laser is off, and offsets the box center slightly inward
+     * (`+0.35 * halfExtent`) along the camera ray so the front face of the cube lands just in
+     * front of the object's front surface and encapsulates the entire object behind it.
      */
     fun lockFromTap(
         tapU: Float,
@@ -344,69 +420,91 @@ class TargetTracker3D {
         laserRawCount: Int = 0,
         fallbackDepthM: Double = 0.30,
         boxSizeM: Double = preferredBoxSizeM,
+        dist: DoubleArray? = null,
+        vioLandmarksWorldM: FloatArray? = null,
     ): FrameUpdate? {
-        if (frameW <= 0 || frameH <= 0) return null
-        val effFx = if (fx.isFinite() && fx > 10.0) fx else frameW * 0.72
-        val effFy = if (fy.isFinite() && fy > 10.0) fy else effFx
-        val effCx = if (cx.isFinite() && cx > 1.0) cx else frameW * 0.5
-        val effCy = if (cy.isFinite() && cy > 1.0) cy else frameH * 0.5
-        val clampedU = tapU.coerceIn(0f, frameW.toFloat())
-        val clampedV = tapV.coerceIn(0f, frameH.toFloat())
-        val clampedSize = boxSizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
-        preferredBoxSizeM = clampedSize
-        val half = clampedSize * 0.5
+        synchronized(stateLock) {
+            if (frameW <= 0 || frameH <= 0) return null
+            roughMesh = null
+            latestMeshSlice = null
+            val effFx = if (fx.isFinite() && fx > 10.0) fx else frameW * 0.72
+            val effFy = if (fy.isFinite() && fy > 10.0) fy else effFx
+            val effCx = if (cx.isFinite() && cx > 1.0) cx else frameW * 0.5
+            val effCy = if (cy.isFinite() && cy > 1.0) cy else frameH * 0.5
+            val clampedU = tapU.coerceIn(0f, frameW.toFloat())
+            val clampedV = tapV.coerceIn(0f, frameH.toFloat())
+            val clampedSize = boxSizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            preferredBoxSizeM = clampedSize
+            val half = clampedSize * 0.5
 
-        // 1. Prefer the nearest foreground laser cluster near the tap (or globally if tap was slightly off).
-        val picked3D = if (laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
-            pickForegroundLaserNearTap(clampedU, clampedV, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
-        } else null
+            // 1. Prefer the nearest foreground laser cluster near the tap (or globally if tap was slightly off).
+            val picked3D = if (laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
+                pickForegroundLaserNearTap(clampedU, clampedV, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount, dist)
+            } else null
 
-        if (picked3D != null) {
-            // Offset center slightly inward (+35% of half-extent along Z) so the front face sits
-            // cleanly in front of the object and the cube encapsulates the body behind the front face.
-            val zFront = picked3D[2]
-            val zCenter = zFront + half * 0.35
-            val scale = zCenter / zFront.coerceAtLeast(0.08)
-            val xCenter = picked3D[0] * scale
-            val yCenter = picked3D[1] * scale
-            val uProj = (effFx * (xCenter / zCenter) + effCx).toFloat().coerceIn(0f, frameW.toFloat())
-            val vProj = (effFy * (yCenter / zCenter) + effCy).toFloat().coerceIn(0f, frameH.toFloat())
-            smoothedDistM = zFront
-            laserHoldFrames = LASER_HOLD_FRAMES
+            if (picked3D != null) {
+                // Offset center slightly inward (+35% of half-extent along Z) so the front face sits
+                // cleanly in front of the object and the cube encapsulates the body behind the front face.
+                val zFront = picked3D[2]
+                val zCenter = zFront + half * 0.35
+                val scale = zCenter / zFront.coerceAtLeast(0.08)
+                val xCenter = picked3D[0] * scale
+                val yCenter = picked3D[1] * scale
+                val uvProj = projectCamPoint(xCenter, yCenter, zCenter, effFx, effFy, effCx, effCy, dist)
+                val uProj = uvProj.first.coerceIn(0f, frameW.toFloat())
+                val vProj = uvProj.second.coerceIn(0f, frameH.toFloat())
+                smoothedDistM = zFront
+                laserHoldFrames = LASER_HOLD_FRAMES
+                if (pose != null) {
+                    val wp = pose.cameraToWorld(xCenter, yCenter, zCenter)
+                    anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = true)
+                    camTarget = null
+                } else {
+                    anchor = null
+                    camTarget = CameraSpaceTarget(uProj, vProj, zCenter, half, isLaserTarget = true)
+                }
+                return updateLocked(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount, dist)
+            }
+
+            // 2. Laser-off / pre-plane fallback: 2D LASER_RAW pixels, then converged metric VIO 3D
+            //    landmarks inside a screen-space cone around the tap, else fallbackDepthM.
+            val nearRaw = if (laserRawPx != null && laserRawCount >= 4 && laserRawPx.size >= laserRawCount * 2) {
+                pickRawLaserNearTap(clampedU, clampedV, frameW, frameH, laserRawPx, laserRawCount)
+            } else null
+
+            val lockU = nearRaw?.first ?: clampedU
+            val lockV = nearRaw?.second ?: clampedV
+            val isLaser = nearRaw != null
+
+            val vioFrontM = if (pose != null && vioLandmarksWorldM != null && vioLandmarksWorldM.size >= 3) {
+                pickVioLandmarkDepthNearTap(
+                    lockU, lockV, frameW, frameH, effFx, effFy, effCx, effCy, pose, vioLandmarksWorldM, dist,
+                )
+            } else Double.NaN
+
+            val zM: Double
+            if (vioFrontM.isFinite() && vioFrontM in 0.10..1.80) {
+                zM = (vioFrontM + half * 0.35).coerceIn(0.10, 1.80)
+                smoothedDistM = vioFrontM
+            } else {
+                zM = if (fallbackDepthM.isFinite() && fallbackDepthM in 0.10..1.50) fallbackDepthM else 0.30
+                smoothedDistM = zM
+            }
+            laserHoldFrames = 0
+
             if (pose != null) {
-                val wp = pose.cameraToWorld(xCenter, yCenter, zCenter)
-                anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = true)
+                val ray = undistortPixelToRay(lockU.toDouble(), lockV.toDouble(), effFx, effFy, effCx, effCy, dist)
+                val xM = ray.first * zM
+                val yM = ray.second * zM
+                val wp = pose.cameraToWorld(xM, yM, zM)
+                anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = isLaser)
                 camTarget = null
             } else {
                 anchor = null
-                camTarget = CameraSpaceTarget(uProj, vProj, zCenter, half, isLaserTarget = true)
+                camTarget = CameraSpaceTarget(lockU, lockV, zM, half, isLaserTarget = isLaser)
             }
-            return update(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount)
+            return updateLocked(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount, dist)
         }
-
-        // 2. Fallback: 2D LASER_RAW pixels or tapped ray at fallbackDepthM.
-        val nearRaw = if (laserRawPx != null && laserRawCount >= 4 && laserRawPx.size >= laserRawCount * 2) {
-            pickRawLaserNearTap(clampedU, clampedV, frameW, frameH, laserRawPx, laserRawCount)
-        } else null
-
-        val lockU = nearRaw?.first ?: clampedU
-        val lockV = nearRaw?.second ?: clampedV
-        val isLaser = nearRaw != null
-        val zM = if (fallbackDepthM.isFinite() && fallbackDepthM in 0.10..1.50) fallbackDepthM else 0.30
-        smoothedDistM = zM
-        laserHoldFrames = 0
-
-        if (pose != null) {
-            val xM = ((lockU.toDouble() - effCx) / effFx) * zM
-            val yM = ((lockV.toDouble() - effCy) / effFy) * zM
-            val wp = pose.cameraToWorld(xM, yM, zM)
-            anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, isLaserTarget = isLaser)
-            camTarget = null
-        } else {
-            anchor = null
-            camTarget = CameraSpaceTarget(lockU, lockV, zM, half, isLaserTarget = isLaser)
-        }
-        return update(frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount)
     }
 
     /**
@@ -425,6 +523,24 @@ class TargetTracker3D {
         laserCount: Int,
         laserRawPx: FloatArray? = null,
         laserRawCount: Int = 0,
+        dist: DoubleArray? = null,
+    ): FrameUpdate? = synchronized(stateLock) {
+        updateLocked(frameW, frameH, fx, fy, cx, cy, pose, laserCamMm, laserCount, laserRawPx, laserRawCount, dist)
+    }
+
+    private fun updateLocked(
+        frameW: Int,
+        frameH: Int,
+        fx: Double,
+        fy: Double,
+        cx: Double,
+        cy: Double,
+        pose: RigidPose?,
+        laserCamMm: FloatArray?,
+        laserCount: Int,
+        laserRawPx: FloatArray?,
+        laserRawCount: Int,
+        dist: DoubleArray?,
     ): FrameUpdate? {
         if (frameW <= 0 || frameH <= 0) return latest
         val effFx = if (fx.isFinite() && fx > 10.0) fx else frameW * 0.72
@@ -437,7 +553,7 @@ class TargetTracker3D {
         if (anchor == null && ct != null && pose != null) {
             val half = ct.halfExtentM
             val picked3D = if (ct.isLaserTarget && laserCamMm != null && laserCount >= 4 && laserCamMm.size >= laserCount * 3) {
-                pickForegroundLaserNearTap(ct.uPx, ct.vPx, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount)
+                pickForegroundLaserNearTap(ct.uPx, ct.vPx, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount, dist)
             } else null
             val xM: Double; val yM: Double; val zM: Double
             if (picked3D != null) {
@@ -448,8 +564,9 @@ class TargetTracker3D {
                 yM = picked3D[1] * sc
             } else {
                 zM = ct.depthM.takeIf { it.isFinite() && it in 0.08..1.50 } ?: 0.30
-                xM = ((ct.uPx.toDouble() - effCx) / effFx) * zM
-                yM = ((ct.vPx.toDouble() - effCy) / effFy) * zM
+                val ray = undistortPixelToRay(ct.uPx.toDouble(), ct.vPx.toDouble(), effFx, effFy, effCx, effCy, dist)
+                xM = ray.first * zM
+                yM = ray.second * zM
             }
             val wp = pose.cameraToWorld(xM, yM, zM)
             anchor = Anchor(wp[0], wp[1], wp[2], half, half, half, ct.isLaserTarget)
@@ -458,13 +575,43 @@ class TargetTracker3D {
 
         val a = anchor
         if (a != null && pose != null) {
-            return updateAnchored3D(a, frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount)
+            return updateAnchored3D(a, frameW, frameH, effFx, effFy, effCx, effCy, pose, laserCamMm, laserCount, dist)
+        }
+        if (a != null) {
+            val prev = latest
+            val distM = smoothedDistM
+            val diopters = if (distM.isFinite() && distM > 0.08) (1.0 / distM).toFloat().coerceIn(0.2f, 10.0f) else Float.NaN
+            val hidden = FrameUpdate(
+                locked = true,
+                isLaserTarget = a.isLaserTarget,
+                laserInTarget = false,
+                laserInTargetCount = 0,
+                anchored3D = true,
+                boxSizeM = a.sizeM,
+                boxDimsLabel = a.dimsLabelCm(),
+                cornersPx = null,
+                gizmoAxesPx = null,
+                gizmoStemLenM = null,
+                boxLeftPx = prev?.boxLeftPx ?: 0f,
+                boxTopPx = prev?.boxTopPx ?: 0f,
+                boxRightPx = prev?.boxRightPx ?: 0f,
+                boxBottomPx = prev?.boxBottomPx ?: 0f,
+                normCx = prev?.normCx ?: 0.5f,
+                normCy = prev?.normCy ?: 0.5f,
+                normHalfW = prev?.normHalfW ?: 0.12f,
+                normHalfH = prev?.normHalfH ?: 0.12f,
+                distanceM = distM,
+                focusDiopters = diopters,
+                visible = false,
+            )
+            latest = hidden
+            return hidden
         }
         val activeCam = camTarget ?: run {
             latest = null
             return null
         }
-        return updateCameraSpace(activeCam, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount, laserRawPx, laserRawCount)
+        return updateCameraSpace(activeCam, frameW, frameH, effFx, effFy, effCx, effCy, laserCamMm, laserCount, laserRawPx, laserRawCount, dist)
     }
 
     private fun updateCameraSpace(
@@ -479,6 +626,7 @@ class TargetTracker3D {
         laserCount: Int,
         laserRawPx: FloatArray?,
         laserRawCount: Int,
+        dist: DoubleArray? = null,
     ): FrameUpdate {
         var boxL = (ct.uPx - frameW * 0.12f).coerceIn(0f, frameW.toFloat())
         var boxT = (ct.vPx - frameH * 0.14f).coerceIn(0f, frameH.toFloat())
@@ -491,8 +639,10 @@ class TargetTracker3D {
             val searchR2 = searchR * searchR
             var minU = Float.POSITIVE_INFINITY; var maxU = Float.NEGATIVE_INFINITY
             var minV = Float.POSITIVE_INFINITY; var maxV = Float.NEGATIVE_INFINITY
-            val zs = DoubleArray(min(laserCount, 512))
-            val step = max(1, laserCount / zs.size)
+            val cap = min(laserCount, 512)
+            val zs = DoubleArray(cap)
+            val step = (laserCount + cap - 1) / cap
+            val uvScratch = DoubleArray(2)
             var i = 0
             while (i < laserCount) {
                 val lx = laserCamMm[i * 3] * 0.001
@@ -501,8 +651,9 @@ class TargetTracker3D {
                 if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..1.8 &&
                     abs(lz - ct.depthM) <= ct.halfExtentM * 1.2
                 ) {
-                    val u = (fx * (lx / lz) + cx).toFloat()
-                    val v = (fy * (ly / lz) + cy).toFloat()
+                    projectCamPointInto(lx, ly, lz, fx, fy, cx, cy, dist, uvScratch)
+                    val u = uvScratch[0].toFloat()
+                    val v = uvScratch[1].toFloat()
                     val du = u - ct.uPx; val dv = v - ct.vPx
                     if (du * du + dv * dv <= searchR2 && u in 0f..frameW.toFloat() && v in 0f..frameH.toFloat()) {
                         if (u < minU) minU = u; if (u > maxU) maxU = u
@@ -599,8 +750,9 @@ class TargetTracker3D {
         pose: RigidPose,
         laserCamMm: FloatArray?,
         laserCount: Int,
+        dist: DoubleArray? = null,
     ): FrameUpdate {
-        // Project all 8 corners of the fixed 3D Scan Box into analysis pixels.
+        // Project all 8 corners of the fixed 3D Scan Box into analysis pixels (applying calibrated lens distortion).
         val corners = FloatArray(16)
         var allCornersInFront = true
         var cMinU = Float.POSITIVE_INFINITY; var cMaxU = Float.NEGATIVE_INFINITY
@@ -623,8 +775,9 @@ class TargetTracker3D {
                 allCornersInFront = false
                 break
             }
-            val u = (fx * (cc[0] / cc[2]) + cx).toFloat()
-            val v = (fy * (cc[1] / cc[2]) + cy).toFloat()
+            val uv = projectCamPoint(cc[0], cc[1], cc[2], fx, fy, cx, cy, dist)
+            val u = uv.first
+            val v = uv.second
             corners[k * 2] = u
             corners[k * 2 + 1] = v
             if (u < cMinU) cMinU = u; if (u > cMaxU) cMaxU = u
@@ -657,13 +810,16 @@ class TargetTracker3D {
                 allGizmoInFront = false
                 break
             }
-            gizmoPx[ax * 4] = (fx * (cr[0] / cr[2]) + cx).toFloat()
-            gizmoPx[ax * 4 + 1] = (fy * (cr[1] / cr[2]) + cy).toFloat()
-            gizmoPx[ax * 4 + 2] = (fx * (ct[0] / ct[2]) + cx).toFloat()
-            gizmoPx[ax * 4 + 3] = (fy * (ct[1] / ct[2]) + cy).toFloat()
+            val rUv = projectCamPoint(cr[0], cr[1], cr[2], fx, fy, cx, cy, dist)
+            val tUv = projectCamPoint(ct[0], ct[1], ct[2], fx, fy, cx, cy, dist)
+            gizmoPx[ax * 4] = rUv.first
+            gizmoPx[ax * 4 + 1] = rUv.second
+            gizmoPx[ax * 4 + 2] = tUv.first
+            gizmoPx[ax * 4 + 3] = tUv.second
         }
-        val projU = if (inFront) (fx * (camCenter[0] / cz) + cx).toFloat() else frameW * 0.5f
-        val projV = if (inFront) (fy * (camCenter[1] / cz) + cy).toFloat() else frameH * 0.5f
+        val centerUv = if (inFront) projectCamPoint(camCenter[0], camCenter[1], cz, fx, fy, cx, cy, dist) else null
+        val projU = centerUv?.first ?: (frameW * 0.5f)
+        val projV = centerUv?.second ?: (frameH * 0.5f)
 
         val cubeL: Float; val cubeT: Float; val cubeR: Float; val cubeB: Float
         if (allCornersInFront) {
@@ -688,8 +844,10 @@ class TargetTracker3D {
         // Strictly count & measure ONLY laser points inside the fixed 3D Scan Box AABB.
         // The 3D box itself NEVER moves or drifts — wall hits outside the box are 100% ignored!
         if (laserCamMm != null && laserCount > 0 && laserCamMm.size >= laserCount * 3) {
-            val zs = DoubleArray(min(laserCount, 512))
-            val step = max(1, laserCount / zs.size)
+            val cap = min(laserCount, 512)
+            val zs = DoubleArray(cap)
+            val step = (laserCount + cap - 1) / cap
+            val uvScratch = DoubleArray(2)
             var i = 0
             while (i < laserCount) {
                 val lx = laserCamMm[i * 3] * 0.001
@@ -698,8 +856,9 @@ class TargetTracker3D {
                 if (lx.isFinite() && ly.isFinite() && lz.isFinite() && lz in 0.06..2.0) {
                     val wp = pose.cameraToWorld(lx, ly, lz)
                     if (a.contains(wp[0], wp[1], wp[2])) {
-                        val u = (fx * (lx / lz) + cx).toFloat()
-                        val v = (fy * (ly / lz) + cy).toFloat()
+                        projectCamPointInto(lx, ly, lz, fx, fy, cx, cy, dist, uvScratch)
+                        val u = uvScratch[0].toFloat()
+                        val v = uvScratch[1].toFloat()
                         if (u in 0f..frameW.toFloat() && v in 0f..frameH.toFloat()) {
                             if (u < laserMinU) laserMinU = u; if (u > laserMaxU) laserMaxU = u
                             if (v < laserMinV) laserMinV = v; if (v > laserMaxV) laserMaxV = v
@@ -795,7 +954,7 @@ class TargetTracker3D {
         pose: RigidPose?,
         dstMm: FloatArray,
     ): Int {
-        val a = anchor ?: return -1
+        val a = synchronized(stateLock) { anchor } ?: return -1
         if (pose == null || srcCount <= 0) return -1
         var kept = 0
         for (i in 0 until srcCount) {
@@ -838,6 +997,76 @@ class TargetTracker3D {
     }
 
     /**
+     * Snaps a laser-off tap to the nearest foreground metric depth (m) among converged VIO world
+     * 3D landmarks projecting inside a screen-space cone around `(tapU, tapV)`.
+     * Returns `Double.NaN` if no valid landmark lands in the cone.
+     */
+    private fun pickVioLandmarkDepthNearTap(
+        tapU: Float,
+        tapV: Float,
+        frameW: Int,
+        frameH: Int,
+        fx: Double,
+        fy: Double,
+        cx: Double,
+        cy: Double,
+        pose: RigidPose,
+        landmarksWorldM: FloatArray,
+        dist: DoubleArray?,
+    ): Double {
+        val count = landmarksWorldM.size / 3
+        if (count <= 0) return Double.NaN
+        val coneR = max(frameW, frameH) * 0.14f
+        val coneR2 = coneR * coneR
+        val zs = DoubleArray(min(count, 256))
+        var n = 0
+        val uvScratch = DoubleArray(2)
+        val step = if (count > zs.size) (count + zs.size - 1) / zs.size else 1
+        var i = 0
+        while (i < count) {
+            val b = i * 3
+            val wx = landmarksWorldM[b].toDouble()
+            val wy = landmarksWorldM[b + 1].toDouble()
+            val wz = landmarksWorldM[b + 2].toDouble()
+            if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+                val cc = pose.worldToCamera(wx, wy, wz)
+                val zc = cc[2]
+                if (zc.isFinite() && zc in 0.10..1.80) {
+                    projectCamPointInto(cc[0], cc[1], zc, fx, fy, cx, cy, dist, uvScratch)
+                    val u = uvScratch[0].toFloat()
+                    val v = uvScratch[1].toFloat()
+                    if (u.isFinite() && v.isFinite()) {
+                        val du = u - tapU
+                        val dv = v - tapV
+                        if (du * du + dv * dv <= coneR2 && n < zs.size) {
+                            zs[n++] = zc
+                        }
+                    }
+                }
+            }
+            i += step
+        }
+        if (n == 0) return Double.NaN
+        zs.sort(0, n)
+        if (n == 1) return zs[0]
+        if (n == 2) return if (abs(zs[1] - zs[0]) <= 0.12) 0.5 * (zs[0] + zs[1]) else zs[0]
+        // Nearest foreground cluster inside the tap cone (rejects single near outliers & far walls).
+        val minCluster = if (n >= 6) max(3, n / 4) else 2
+        var j = 0
+        for (idx in 0 until n) {
+            val z0 = zs[idx]
+            val limit = z0 + max(0.06, z0 * 0.18)
+            if (j < idx) j = idx
+            while (j < n && zs[j] <= limit) j++
+            val len = j - idx
+            if (len >= minCluster) {
+                return zs[idx + len / 2]
+            }
+        }
+        return zs[n / 4]
+    }
+
+    /**
      * Picks the **nearest foreground laser cluster** near `(tapU, tapV)` (never latching onto a
      * distant background wall if a closer object cluster exists!).
      */
@@ -852,12 +1081,14 @@ class TargetTracker3D {
         cy: Double,
         ptsMm: FloatArray,
         count: Int,
+        dist: DoubleArray? = null,
     ): DoubleArray? {
         // Compute global nearest foreground cluster depth first so tapping slightly off the object
         // onto the wall behind it still snaps to the closer foreground object when present!
-        val allZ = DoubleArray(min(count, 512))
+        val allCap = min(count, 512)
+        val allZ = DoubleArray(allCap)
         var allN = 0
-        val step = max(1, count / allZ.size)
+        val step = (count + allCap - 1) / allCap
         var kAll = 0
         while (kAll < count && allN < allZ.size) {
             val z = ptsMm[kAll * 3 + 2].toDouble()
@@ -871,23 +1102,30 @@ class TargetTracker3D {
 
         val maxTapDistPx = max(frameW, frameH) * 0.20f
         val maxTapD2 = maxTapDistPx * maxTapDistPx
-        val nearIdx = IntArray(min(count, 256))
+        val nearCap = min(count, 256)
+        val nearIdx = IntArray(nearCap)
         var nearN = 0
-        val nearZ = DoubleArray(nearIdx.size)
-        for (i in 0 until count) {
+        val nearZ = DoubleArray(nearCap)
+        val nearStep = (count + nearCap - 1) / nearCap
+        val uvScratch = DoubleArray(2)
+        var i = 0
+        while (i < count) {
             val x = ptsMm[i * 3] * 0.001
             val y = ptsMm[i * 3 + 1] * 0.001
             val z = ptsMm[i * 3 + 2] * 0.001
-            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z !in 0.08..1.50) continue
-            val u = (fx * (x / z) + cx).toFloat()
-            val v = (fy * (y / z) + cy).toFloat()
-            val du = u - tapU
-            val dv = v - tapV
-            if (du * du + dv * dv <= maxTapD2 && nearN < nearIdx.size) {
-                nearIdx[nearN] = i
-                nearZ[nearN] = z * 1000.0
-                nearN++
+            if (x.isFinite() && y.isFinite() && z.isFinite() && z in 0.08..1.50) {
+                projectCamPointInto(x, y, z, fx, fy, cx, cy, dist, uvScratch)
+                val u = uvScratch[0].toFloat()
+                val v = uvScratch[1].toFloat()
+                val du = u - tapU
+                val dv = v - tapV
+                if (du * du + dv * dv <= maxTapD2 && nearN < nearIdx.size) {
+                    nearIdx[nearN] = i
+                    nearZ[nearN] = z * 1000.0
+                    nearN++
+                }
             }
+            i += nearStep
         }
         if (nearN >= 4) {
             nearZ.sort(0, nearN)
@@ -898,11 +1136,11 @@ class TargetTracker3D {
                 val fgZM = tapFgMm * 0.001
                 var sx = 0.0; var sy = 0.0; var sz = 0.0; var n = 0
                 for (k in 0 until nearN) {
-                    val i = nearIdx[k]
-                    val z = ptsMm[i * 3 + 2] * 0.001
+                    val idx = nearIdx[k]
+                    val z = ptsMm[idx * 3 + 2] * 0.001
                     if (abs(z - fgZM) <= 0.08) {
-                        sx += ptsMm[i * 3] * 0.001
-                        sy += ptsMm[i * 3 + 1] * 0.001
+                        sx += ptsMm[idx * 3] * 0.001
+                        sy += ptsMm[idx * 3 + 1] * 0.001
                         sz += z
                         n++
                     }
@@ -932,5 +1170,92 @@ class TargetTracker3D {
         const val MAX_BOX_SIZE_M = 0.90
         const val MIN_AXIS_HALF_M = 0.03
         private const val LASER_HOLD_FRAMES = 5
+
+        /** Allocation-free camera-space 3D `(x, y, z)` -> distorted pixel `(outUv[0], outUv[1])`. */
+        internal fun projectCamPointInto(
+            x: Double,
+            y: Double,
+            z: Double,
+            fx: Double,
+            fy: Double,
+            cx: Double,
+            cy: Double,
+            dist: DoubleArray?,
+            outUv: DoubleArray,
+        ) {
+            val xn = x / z
+            val yn = y / z
+            if (dist == null || dist.isEmpty()) {
+                outUv[0] = fx * xn + cx
+                outUv[1] = fy * yn + cy
+                return
+            }
+            val k1 = dist.getOrElse(0) { 0.0 }
+            val k2 = dist.getOrElse(1) { 0.0 }
+            val p1 = dist.getOrElse(2) { 0.0 }
+            val p2 = dist.getOrElse(3) { 0.0 }
+            val k3 = dist.getOrElse(4) { 0.0 }
+            if (k1 == 0.0 && k2 == 0.0 && p1 == 0.0 && p2 == 0.0 && k3 == 0.0) {
+                outUv[0] = fx * xn + cx
+                outUv[1] = fy * yn + cy
+                return
+            }
+            val r2 = (xn * xn + yn * yn).coerceAtMost(2.5)
+            val r4 = r2 * r2
+            val rad = (1.0 + k1 * r2 + k2 * r4 + k3 * r4 * r2).coerceIn(0.6, 1.4)
+            val xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+            val yd = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            outUv[0] = fx * xd + cx
+            outUv[1] = fy * yd + cy
+        }
+
+        /** Projects a camera-space 3D point `(x, y, z)` to distorted analysis pixel `(u, v)`. */
+        internal fun projectCamPoint(
+            x: Double,
+            y: Double,
+            z: Double,
+            fx: Double,
+            fy: Double,
+            cx: Double,
+            cy: Double,
+            dist: DoubleArray?,
+        ): Pair<Float, Float> {
+            val out = DoubleArray(2)
+            projectCamPointInto(x, y, z, fx, fy, cx, cy, dist, out)
+            return out[0].toFloat() to out[1].toFloat()
+        }
+
+        /** Undistorts a tapped pixel `(u, v)` back to a pinhole normalized camera ray `(x/z, y/z)`. */
+        internal fun undistortPixelToRay(
+            u: Double,
+            v: Double,
+            fx: Double,
+            fy: Double,
+            cx: Double,
+            cy: Double,
+            dist: DoubleArray?,
+        ): Pair<Double, Double> {
+            val xd = (u - cx) / fx
+            val yd = (v - cy) / fy
+            if (dist == null || dist.isEmpty()) return xd to yd
+            val k1 = dist.getOrElse(0) { 0.0 }
+            val k2 = dist.getOrElse(1) { 0.0 }
+            val p1 = dist.getOrElse(2) { 0.0 }
+            val p2 = dist.getOrElse(3) { 0.0 }
+            val k3 = dist.getOrElse(4) { 0.0 }
+            if (k1 == 0.0 && k2 == 0.0 && p1 == 0.0 && p2 == 0.0 && k3 == 0.0) return xd to yd
+            var x = xd
+            var y = yd
+            for (iter in 0 until 5) {
+                val r2 = (x * x + y * y).coerceAtMost(2.5)
+                val r4 = r2 * r2
+                val rad = (1.0 + k1 * r2 + k2 * r4 + k3 * r4 * r2).coerceIn(0.6, 1.4)
+                val dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+                val dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+                x = (xd - dx) / rad
+                y = (yd - dy) / rad
+            }
+            return x to y
+        }
     }
 }

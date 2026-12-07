@@ -93,7 +93,8 @@ bool verifySizes(const LGEngine* e) {
          TfLiteTensorByteSize(e->mscores0) == MAX_KP * sizeof(float);
 }
 bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
-                    const std::string& tokenPrefix, std::chrono::steady_clock::time_point t0) {
+                    const std::string& tokenPrefix, std::chrono::steady_clock::time_point t0,
+                    bool allowHtp = true) {
   std::string skelDir(libDir ? libDir : "");
   std::string modelStr(modelPath ? modelPath : "");
   auto slash = modelStr.find_last_of('/');
@@ -123,46 +124,48 @@ bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
     return false;
   };
 
-  // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — V69/V73/V75/V79/V81).
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kHtpBackend;
-    std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = tokenPrefix + baseName + "_400_v1";
-    qopt.library_path = backend.c_str();
-    qopt.skel_library_dir = skelDir.c_str();
-    qopt.cache_dir = cacheDir.c_str();
-    qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
-    qopt.htp_options.precision = kHtpFp16;
-    qopt.htp_options.pd_session = kHtpUnsignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP", qopt)) return true;
+  if (allowHtp) {
+    // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — V69/V73/V75/V79/V81).
+    {
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kHtpBackend;
+      std::string backend = skelDir + "/libQnnHtp.so";
+      std::string token = tokenPrefix + baseName + "_400_v1";
+      qopt.library_path = backend.c_str();
+      qopt.skel_library_dir = skelDir.c_str();
+      qopt.cache_dir = cacheDir.c_str();
+      qopt.model_token = token.c_str();
+      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.precision = kHtpFp16;
+      qopt.htp_options.pd_session = kHtpUnsignedPd;
+      qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+      qopt.log_level = kLogLevelWarn;
+      if (tryDelegate("QNN-HTP", qopt)) return true;
+    }
+    // Tier 2: QNN Hexagon HTP FP16 (Signed PD fallback).
+    {
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kHtpBackend;
+      std::string backend = skelDir + "/libQnnHtp.so";
+      std::string token = tokenPrefix + baseName + "_400_v1_signed";
+      qopt.library_path = backend.c_str();
+      qopt.skel_library_dir = skelDir.c_str();
+      qopt.cache_dir = cacheDir.c_str();
+      qopt.model_token = token.c_str();
+      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.precision = kHtpFp16;
+      qopt.htp_options.pd_session = kHtpSignedPd;
+      qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+      qopt.log_level = kLogLevelWarn;
+      if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
+    }
   }
-  // Tier 2: QNN Hexagon HTP FP16 (Signed PD fallback).
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kHtpBackend;
-    std::string backend = skelDir + "/libQnnHtp.so";
-    std::string token = tokenPrefix + baseName + "_400_v1_signed";
-    qopt.library_path = backend.c_str();
-    qopt.skel_library_dir = skelDir.c_str();
-    qopt.cache_dir = cacheDir.c_str();
-    qopt.model_token = token.c_str();
-    qopt.htp_options.performance_mode = kHtpBurst;
-    qopt.htp_options.precision = kHtpFp16;
-    qopt.htp_options.pd_session = kHtpSignedPd;
-    qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
-  }
-  // Tier 3: QNN Adreno GPU FP16 (SD 888 / 865 / 870 / 7xx / 6xx).
+  // Tier 3 (or Tier 1 when allowHtp=false): QNN Adreno GPU FP16.
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kGpuBackend;
     std::string backend = skelDir + "/libQnnGpu.so";
-    std::string gpuCache = cacheDir + "/gpu";
+    std::string gpuCache = cacheDir + (allowHtp ? "/gpu" : "/gpu_loop");
     mkdir(gpuCache.c_str(), 0755);
     qopt.library_path = backend.c_str();
     qopt.gpu_options.precision = kGpuFp16;
@@ -308,11 +311,12 @@ extern "C" void sp_lightglue_close() {
 }
 
 // ---------------------------------------------------------------------------
-// Independent CPU LightGlue instance for live-mesh patch matching.
+// Independent Adreno GPU FP16 -> CPU LightGlue instance for loop closure &
+// live-mesh patch matching.
 //
-// VIO owns the NPU instance above. Live-mesh patch verification must never
-// contend for that engine or block the camera path, so this is a separate
-// interpreter with its own mutex. It runs at patch cadence, not every frame.
+// Live VIO owns the Hexagon HTP NPU exclusively. Loop / patch verification
+// must never contend for HTP or block the camera path, so this separate
+// interpreter runs on QNN Adreno GPU FP16 with XNNPACK CPU fallback only.
 // ---------------------------------------------------------------------------
 namespace {
 std::mutex g_loop_mtx;
@@ -327,8 +331,8 @@ int loopInit(const char* libDir, const char* modelPath) {
   e->model = TfLiteModelCreateFromFile(modelPath);
   if (!e->model) { LOGW("loop model create failed: %s", modelPath); delete e; return -1; }
 
-  if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_loop_", t0)) {
-    LOGW("loop QNN HTP/GPU unavailable, retrying LighterGlue on CPU");
+  if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_loop_", t0, /*allowHtp=*/false)) {
+    LOGW("loop QNN GPU unavailable, retrying LighterGlue on CPU");
     auto* opts = TfLiteInterpreterOptionsCreate();
     TfLiteInterpreterOptionsSetNumThreads(opts, 4);
     e->interp = TfLiteInterpreterCreate(e->model, opts);

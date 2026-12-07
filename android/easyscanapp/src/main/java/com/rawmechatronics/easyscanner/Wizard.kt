@@ -1,7 +1,7 @@
 package com.rawmechatronics.easyscanner
 
-/** The guided flow's steps: calibration prerequisites followed by the three capture modes. */
-enum class Step { BOARD, FOCUS, CAMERA, LASER, FUSION, LASER_ONLY, SPLAT, DONE }
+/** The guided flow's steps: unified calibration followed by the three capture modes (legacy substeps kept for compatibility). */
+enum class Step { CALIBRATE, BOARD, FOCUS, CAMERA, LASER, FUSION, LASER_ONLY, SPLAT, DONE }
 
 /** What the guided flow needs to know, refreshed from every frame result. */
 data class Readiness(
@@ -15,6 +15,7 @@ data class Readiness(
     val planeReady: Boolean,
 ) {
     fun done(s: Step) = when (s) {
+        Step.CALIBRATE -> focusLocked && planeReady
         Step.BOARD -> boardConfirmed
         Step.FOCUS -> focusLocked
         Step.CAMERA -> calibrated
@@ -33,6 +34,8 @@ data class Readiness(
         }
 
     fun isCaptureStep(s: Step) = s == Step.FUSION || s == Step.LASER_ONLY || s == Step.SPLAT
+
+    fun isCalibStep(s: Step) = s == Step.CALIBRATE || s == Step.BOARD || s == Step.FOCUS || s == Step.CAMERA || s == Step.LASER
 }
 
 /**
@@ -67,7 +70,7 @@ class Wizard {
      */
     fun open(s: Step, r: Readiness): Boolean {
         if (s == Step.DONE) return false
-        if (r.isCaptureStep(s)) {
+        if (r.isCaptureStep(s) || s == Step.CALIBRATE) {
             step = s
             userSelected = true
             return true

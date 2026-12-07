@@ -219,6 +219,9 @@ bool MotionEstimator::solveRelativeRT(const vector<pair<Vector3d, Vector3d>> &co
         cv::Mat mask;
         const double ransac_thresh = 0.4 / std::max(120.0, FOCAL_LENGTH);
         cv::Mat E = cv::findFundamentalMat(ll, rr, cv::FM_RANSAC, ransac_thresh, 0.99, mask);
+        if (E.empty() || E.rows != 3 || E.cols != 3 || E.channels() != 1 ||
+            mask.empty() || mask.rows != static_cast<int>(ll.size()) || mask.cols != 1)
+            return false;
         cv::Mat cameraMatrix = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
         cv::Mat rot, trans;
         int inlier_cnt = cv::recoverPose(E, ll, rr, cameraMatrix, rot, trans, mask);

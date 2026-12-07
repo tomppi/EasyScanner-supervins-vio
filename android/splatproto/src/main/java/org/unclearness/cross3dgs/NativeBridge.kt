@@ -41,6 +41,35 @@ object NativeBridge {
 
     external fun setTileBinCapacity(value: Int): Boolean
 
+    external fun setTrainingSchedule(
+        maxSteps: Int,
+        mcmcRefineStart: Int,
+        mcmcRefineStop: Int,
+        mcmcRefineEvery: Int,
+        mcmcGrowFactor: Float,
+        mcmcOpacityDecay: Float,
+        mcmcOpacityDecayStop: Int,
+        scalesLrFinal: Float,
+        scaleRegularizer: Float,
+        opacityRegularizer: Float,
+        enableMip3dFilter: Boolean,
+        fullDepthSort: Boolean,
+    ): Boolean
+
+    external fun setEgSplatConfig(
+        enableEgSplat: Boolean,
+        supportMode: Int,
+        lambdaPrior: Float,
+        anisotropyBeta: Float,
+        anisotropyKappa: Float,
+        etaMin: Float,
+        pruneOpacity: Float,
+        depthTolScale: Float,
+        supportEvery: Int,
+        attenuateEps: Float,
+        attenuateGamma: Float,
+    ): Boolean
+
     external fun requestStop()
     /**
      * Bounded failure probe (subgroup_radix | cas_scatter |

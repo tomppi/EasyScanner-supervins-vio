@@ -50,6 +50,7 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation("com.google.ar:core:1.49.0")
     implementation("org.opencv:opencv:4.14.0")
     implementation("androidx.core:core-ktx:1.13.1")

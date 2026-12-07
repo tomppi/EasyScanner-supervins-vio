@@ -147,46 +147,96 @@ int MarginalizationInfo::globalSize(int size) const
     return size == 6 ? 7 : size;
 }
 
-void* ThreadsConstructA(void* threadsstruct)
+static void accumulateFactorRange(
+    const std::vector<ResidualBlockInfo *> &factors,
+    size_t start_idx,
+    size_t end_idx,
+    const std::unordered_map<long, int> &block_size,
+    const std::unordered_map<long, int> &block_idx,
+    Eigen::MatrixXd &A,
+    Eigen::VectorXd &b)
 {
-    ThreadsStruct* p = ((ThreadsStruct*)threadsstruct);
-    for (auto it : p->sub_factors)
+    for (size_t f = start_idx; f < end_idx; ++f)
     {
-        for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
+        ResidualBlockInfo *it = factors[f];
+        const int nb = static_cast<int>(it->parameter_blocks.size());
+        int idxs[8];
+        int sizes[8];
+        std::vector<int> idxs_dyn, sizes_dyn;
+        int *idx_arr = idxs;
+        int *size_arr = sizes;
+        if (nb > 8)
         {
-            int idx_i = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[i])];
-            int size_i = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];
-            if (size_i == 7)
-                size_i = 6;
-            Eigen::MatrixXd jacobian_i = it->jacobians[i].leftCols(size_i);
-            for (int j = i; j < static_cast<int>(it->parameter_blocks.size()); j++)
+            idxs_dyn.resize(nb);
+            sizes_dyn.resize(nb);
+            idx_arr = idxs_dyn.data();
+            size_arr = sizes_dyn.data();
+        }
+        for (int i = 0; i < nb; ++i)
+        {
+            const long key = reinterpret_cast<long>(it->parameter_blocks[i]);
+            idx_arr[i] = block_idx.at(key);
+            int sz = block_size.at(key);
+            size_arr[i] = (sz == 7) ? 6 : sz;
+        }
+        for (int i = 0; i < nb; ++i)
+        {
+            const int idx_i = idx_arr[i];
+            const int size_i = size_arr[i];
+            const auto J_i = it->jacobians[i].leftCols(size_i);
+            for (int j = i; j < nb; ++j)
             {
-                int idx_j = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[j])];
-                int size_j = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[j])];
-                if (size_j == 7)
-                    size_j = 6;
-                Eigen::MatrixXd jacobian_j = it->jacobians[j].leftCols(size_j);
+                const int idx_j = idx_arr[j];
+                const int size_j = size_arr[j];
+                const auto J_j = it->jacobians[j].leftCols(size_j);
                 if (i == j)
-                    p->A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
+                {
+                    A.block(idx_i, idx_j, size_i, size_j).noalias() += J_i.transpose() * J_j;
+                }
                 else
                 {
-                    p->A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
-                    p->A.block(idx_j, idx_i, size_j, size_i) = p->A.block(idx_i, idx_j, size_i, size_j).transpose();
+                    A.block(idx_i, idx_j, size_i, size_j).noalias() += J_i.transpose() * J_j;
+                    A.block(idx_j, idx_i, size_j, size_i) = A.block(idx_i, idx_j, size_i, size_j).transpose();
                 }
             }
-            p->b.segment(idx_i, size_i) += jacobian_i.transpose() * it->residuals;
+            b.segment(idx_i, size_i).noalias() += J_i.transpose() * it->residuals;
         }
     }
+}
+
+void* ThreadsConstructA(void* threadsstruct)
+{
+    ThreadsStruct* p = static_cast<ThreadsStruct*>(threadsstruct);
+    accumulateFactorRange(*p->factors, p->start_idx, p->end_idx,
+                          *p->parameter_block_size, *p->parameter_block_idx,
+                          p->A, p->b);
     return threadsstruct;
 }
 
-void MarginalizationInfo::marginalize()
+void MarginalizationInfo::marginalize(bool single_thread)
 {
+    // Partition dropped variables into scalar feature blocks [0 .. m_f) followed by
+    // pose/speed-bias blocks [m_f .. m), so exact diagonal-feature Schur elimination
+    // collapses Amm eigendecomposition from ~(100+15)x(100+15) down to 15x15.
     int pos = 0;
     for (auto &it : parameter_block_idx)
     {
-        it.second = pos;
-        pos += localSize(parameter_block_size[it.first]);
+        const int sz = localSize(parameter_block_size[it.first]);
+        if (sz == 1)
+        {
+            it.second = pos;
+            pos += sz;
+        }
+    }
+    const int m_f = pos;
+    for (auto &it : parameter_block_idx)
+    {
+        const int sz = localSize(parameter_block_size[it.first]);
+        if (sz != 1)
+        {
+            it.second = pos;
+            pos += sz;
+        }
     }
 
     m = pos;
@@ -202,99 +252,148 @@ void MarginalizationInfo::marginalize()
 
     n = pos - m;
     //ROS_INFO("marginalization, pos: %d, m: %d, n: %d, size: %d", pos, m, n, (int)parameter_block_idx.size());
-    if(m == 0)
+    if (m == 0)
     {
         valid = false;
         printf("unstable tracking...\n");
         return;
     }
 
-    TicToc t_summing;
-    Eigen::MatrixXd A(pos, pos);
-    Eigen::VectorXd b(pos);
-    A.setZero();
-    b.setZero();
-    /*
-    for (auto it : factors)
+    Eigen::MatrixXd A = Eigen::MatrixXd::Zero(pos, pos);
+    Eigen::VectorXd b = Eigen::VectorXd::Zero(pos);
+
+    if (!single_thread && factors.size() >= 64)
     {
-        for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
+        // Calling thread accumulates [0, mid) directly into A/b while 1 worker thread accumulates [mid, end).
+        const size_t mid = factors.size() / 2;
+        ThreadsStruct worker;
+        worker.factors = &factors;
+        worker.start_idx = mid;
+        worker.end_idx = factors.size();
+        worker.A = Eigen::MatrixXd::Zero(pos, pos);
+        worker.b = Eigen::VectorXd::Zero(pos);
+        worker.parameter_block_size = &parameter_block_size;
+        worker.parameter_block_idx = &parameter_block_idx;
+
+        pthread_t tid;
+        const int ret = pthread_create(&tid, NULL, ThreadsConstructA, static_cast<void *>(&worker));
+        if (ret == 0)
         {
-            int idx_i = parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[i])];
-            int size_i = localSize(parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])]);
-            Eigen::MatrixXd jacobian_i = it->jacobians[i].leftCols(size_i);
-            for (int j = i; j < static_cast<int>(it->parameter_blocks.size()); j++)
+            accumulateFactorRange(factors, 0, mid, parameter_block_size, parameter_block_idx, A, b);
+            pthread_join(tid, NULL);
+            A += worker.A;
+            b += worker.b;
+        }
+        else
+        {
+            accumulateFactorRange(factors, 0, factors.size(), parameter_block_size, parameter_block_idx, A, b);
+        }
+    }
+    else
+    {
+        accumulateFactorRange(factors, 0, factors.size(), parameter_block_size, parameter_block_idx, A, b);
+    }
+
+    // Verify dropped scalar block A[0..m_f, 0..m_f] is strictly diagonal (always true for
+    // feature inverse depths in VINS-Fusion). If so, apply exact two-step Schur complement:
+    // sparse rank-1 elimination of all m_f features, then tiny m_p x m_p (<=15x15) eigensolve.
+    bool diag_f = (m_f > 0);
+    for (int r = 0; r < m_f && diag_f; ++r)
+    {
+        for (int c = r + 1; c < m_f; ++c)
+        {
+            if (std::abs(A(r, c)) > 1e-12 || std::abs(A(c, r)) > 1e-12)
             {
-                int idx_j = parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[j])];
-                int size_j = localSize(parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[j])]);
-                Eigen::MatrixXd jacobian_j = it->jacobians[j].leftCols(size_j);
-                if (i == j)
-                    A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
-                else
+                diag_f = false;
+                break;
+            }
+        }
+    }
+
+    if (diag_f)
+    {
+        const int m_p = m - m_f;
+        const int rem = m_p + n;
+        Eigen::MatrixXd A_rem = 0.5 * (A.block(m_f, m_f, rem, rem) + A.block(m_f, m_f, rem, rem).transpose());
+        Eigen::VectorXd b_rem = b.segment(m_f, rem);
+
+        std::vector<int> nz_idx;
+        std::vector<double> nz_val;
+        nz_idx.reserve(rem);
+        nz_val.reserve(rem);
+        for (int k = 0; k < m_f; ++k)
+        {
+            const double dk = A(k, k);
+            if (dk <= eps) continue;
+            const double inv_dk = 1.0 / dk;
+            const double bk = b(k);
+            nz_idx.clear();
+            nz_val.clear();
+            for (int i = 0; i < rem; ++i)
+            {
+                const double v = 0.5 * (A(m_f + i, k) + A(k, m_f + i));
+                if (v != 0.0)
                 {
-                    A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
-                    A.block(idx_j, idx_i, size_j, size_i) = A.block(idx_i, idx_j, size_i, size_j).transpose();
+                    nz_idx.push_back(i);
+                    nz_val.push_back(v);
                 }
             }
-            b.segment(idx_i, size_i) += jacobian_i.transpose() * it->residuals;
+            const size_t nnz = nz_idx.size();
+            for (size_t a = 0; a < nnz; ++a)
+            {
+                const int ia = nz_idx[a];
+                const double va_inv = nz_val[a] * inv_dk;
+                b_rem(ia) -= va_inv * bk;
+                A_rem(ia, ia) -= va_inv * nz_val[a];
+                for (size_t c = a + 1; c < nnz; ++c)
+                {
+                    const int ic = nz_idx[c];
+                    const double delta = va_inv * nz_val[c];
+                    A_rem(ia, ic) -= delta;
+                    A_rem(ic, ia) -= delta;
+                }
+            }
         }
-    }
-    ROS_INFO("summing up costs %f ms", t_summing.toc());
-    */
-    //multi thread
 
-
-    TicToc t_thread_summing;
-    pthread_t tids[NUM_THREADS];
-    ThreadsStruct threadsstruct[NUM_THREADS];
-    int i = 0;
-    for (auto it : factors)
-    {
-        threadsstruct[i].sub_factors.push_back(it);
-        i++;
-        i = i % NUM_THREADS;
-    }
-    for (int i = 0; i < NUM_THREADS; i++)
-    {
-        TicToc zero_matrix;
-        threadsstruct[i].A = Eigen::MatrixXd::Zero(pos,pos);
-        threadsstruct[i].b = Eigen::VectorXd::Zero(pos);
-        threadsstruct[i].parameter_block_size = parameter_block_size;
-        threadsstruct[i].parameter_block_idx = parameter_block_idx;
-        int ret = pthread_create( &tids[i], NULL, ThreadsConstructA ,(void*)&(threadsstruct[i]));
-        if (ret != 0)
+        if (m_p > 0)
         {
-            ROS_WARN("pthread_create error");
-            ROS_BREAK();
+            Eigen::MatrixXd Amm_p = 0.5 * (A_rem.block(0, 0, m_p, m_p) + A_rem.block(0, 0, m_p, m_p).transpose());
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(Amm_p);
+            Eigen::MatrixXd Amm_p_inv = saes.eigenvectors() *
+                Eigen::VectorXd((saes.eigenvalues().array() > eps).select(saes.eigenvalues().array().inverse(), 0)).asDiagonal() *
+                saes.eigenvectors().transpose();
+            Eigen::VectorXd bmm_p = b_rem.segment(0, m_p);
+            Eigen::MatrixXd Amr_p = A_rem.block(0, m_p, m_p, n);
+            Eigen::MatrixXd Arm_p = A_rem.block(m_p, 0, n, m_p);
+            Eigen::MatrixXd Arr_p = A_rem.block(m_p, m_p, n, n);
+            Eigen::VectorXd brr_p = b_rem.segment(m_p, n);
+            A = Arr_p - Arm_p * Amm_p_inv * Amr_p;
+            b = brr_p - Arm_p * Amm_p_inv * bmm_p;
+        }
+        else
+        {
+            A = std::move(A_rem);
+            b = std::move(b_rem);
         }
     }
-    for( int i = NUM_THREADS - 1; i >= 0; i--)  
+    else
     {
-        pthread_join( tids[i], NULL ); 
-        A += threadsstruct[i].A;
-        b += threadsstruct[i].b;
+        Eigen::MatrixXd Amm = 0.5 * (A.block(0, 0, m, m) + A.block(0, 0, m, m).transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(Amm);
+        Eigen::MatrixXd Amm_inv = saes.eigenvectors() *
+            Eigen::VectorXd((saes.eigenvalues().array() > eps).select(saes.eigenvalues().array().inverse(), 0)).asDiagonal() *
+            saes.eigenvectors().transpose();
+
+        Eigen::VectorXd bmm = b.segment(0, m);
+        Eigen::MatrixXd Amr = A.block(0, m, m, n);
+        Eigen::MatrixXd Arm = A.block(m, 0, n, m);
+        Eigen::MatrixXd Arr = A.block(m, m, n, n);
+        Eigen::VectorXd brr = b.segment(m, n);
+        A = Arr - Arm * Amm_inv * Amr;
+        b = brr - Arm * Amm_inv * bmm;
     }
-    //ROS_DEBUG("thread summing up costs %f ms", t_thread_summing.toc());
-    //ROS_INFO("A diff %f , b diff %f ", (A - tmp_A).sum(), (b - tmp_b).sum());
 
-
-    //TODO
-    Eigen::MatrixXd Amm = 0.5 * (A.block(0, 0, m, m) + A.block(0, 0, m, m).transpose());
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(Amm);
-
-    //ROS_ASSERT_MSG(saes.eigenvalues().minCoeff() >= -1e-4, "min eigenvalue %f", saes.eigenvalues().minCoeff());
-
-    Eigen::MatrixXd Amm_inv = saes.eigenvectors() * Eigen::VectorXd((saes.eigenvalues().array() > eps).select(saes.eigenvalues().array().inverse(), 0)).asDiagonal() * saes.eigenvectors().transpose();
-    //printf("error1: %f\n", (Amm * Amm_inv - Eigen::MatrixXd::Identity(m, m)).sum());
-
-    Eigen::VectorXd bmm = b.segment(0, m);
-    Eigen::MatrixXd Amr = A.block(0, m, m, n);
-    Eigen::MatrixXd Arm = A.block(m, 0, n, m);
-    Eigen::MatrixXd Arr = A.block(m, m, n, n);
-    Eigen::VectorXd brr = b.segment(m, n);
-    A = Arr - Arm * Amm_inv * Amr;
-    b = brr - Arm * Amm_inv * bmm;
-
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes2(A);
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes2(0.5 * (A + A.transpose()));
     Eigen::VectorXd S = Eigen::VectorXd((saes2.eigenvalues().array() > eps).select(saes2.eigenvalues().array(), 0));
     Eigen::VectorXd S_inv = Eigen::VectorXd((saes2.eigenvalues().array() > eps).select(saes2.eigenvalues().array().inverse(), 0));
 

@@ -57,4 +57,50 @@ class HybridSessionTest {
         assertEquals(0, s.frames.size)
         assertNull(s.nearest(123L))
     }
+
+    @Test
+    fun boardless25ColumnVioRowKeepsVioPoseOutOfBoardPose() {
+        val dir = kotlin.io.path.createTempDirectory("hybrid-vio-boardless-").toFile()
+        File(dir, "frames.csv").writeText(
+            "frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance," +
+                "reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg,focus_d\n" +
+                "7,2000000000,1,0,0,0,0,0,0,0,0,0,0,1400,1400,960,720,2,42,3.5,42,," +
+                "1 0 0 0.12 0 1 0 -0.25 0 0 1 0.45 0 0 0 1,f00007.jpg,3.250\n",
+        )
+        val s = HybridSession.load(dir)
+        assertEquals(1, s.frames.size)
+        val f = s.frames[0]
+        assertNull("boardless VIO row must not steal vio_pose16 into boardPose", f.boardPose)
+        assertNotNull("vio_pose16 must stay in vioPose", f.vioPose)
+        assertEquals(0.12, f.vioPose!![3], 1e-9)
+        assertEquals(-0.25, f.vioPose!![7], 1e-9)
+        assertEquals(0.45, f.vioPose!![11], 1e-9)
+        assertEquals(3.25, f.focusDiopters, 1e-6)
+    }
+
+    @Test
+    fun legacyShiftedRowParsesBoardAndVioWithoutStealingVio() {
+        val dir = kotlin.io.path.createTempDirectory("hybrid-legacy-shift-").toFile()
+        File(dir, "frames.csv").writeText(
+            // 23-column legacy header missing laser_cam_count; 24-column rows with extra scalar before pose16.
+            "frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance," +
+                "reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,pose16,vio_pose16,jpeg\n" +
+                "1,1000000000,1,1,36,0,0,0,0,0,0,0,0,640,480,320,240,2,2,1.0,2," +
+                "1 0 0 100 0 1 0 200 0 0 1 300 0 0 0 1,1 0 0 0.1 0 1 0 0.2 0 0 1 0.3 0 0 0 1,f00001.jpg\n" +
+                "2,1033333333,1,0,0,0,0,0,0,0,0,0,0,640,480,320,240,2,2,1.0,2,," +
+                "1 0 0 0.4 0 1 0 0.5 0 0 1 0.6 0 0 0 1,f00002.jpg\n",
+        )
+        val s = HybridSession.load(dir)
+        assertEquals(2, s.frames.size)
+        val f1 = s.frames[0]
+        assertNotNull(f1.boardPose)
+        assertEquals(100.0, f1.boardPose!![3], 1e-9)
+        assertNotNull(f1.vioPose)
+        assertEquals(0.1, f1.vioPose!![3], 1e-9)
+
+        val f2 = s.frames[1]
+        assertNull("boardless legacy shifted row must leave boardPose null", f2.boardPose)
+        assertNotNull(f2.vioPose)
+        assertEquals(0.4, f2.vioPose!![3], 1e-9)
+    }
 }

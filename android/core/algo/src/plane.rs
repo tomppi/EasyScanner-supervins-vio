@@ -123,7 +123,7 @@ impl PlaneCalibrator {
         }
         let Some((cen, s)) = mean_scatter(cam_pts) else { return self.lines.len() };
         let (vals, vecs) = sym3_eigen(&s);
-        if vals[0] < 1e-12 {
+        if vals[0] < 1e-12 || vals[1] / vals[0] >= 0.02 {
             return self.lines.len();
         }
         let dir = vecs[0];
@@ -189,7 +189,7 @@ impl PlaneCalibrator {
     }
 
     /// Fit + validate. `force` accepts the best fit even when it fails the
-    /// quality gate (residual ≤ 6 mm, ≥ 40 % inliers).
+    /// quality gate (residual ≤ 1.2 mm, ≥ 60 % inliers).
     pub fn solve(&mut self, force: bool) -> Option<PlaneFit> {
         if self.n_lines() < 3 {
             return None;
@@ -207,7 +207,7 @@ impl PlaneCalibrator {
         };
         let fit = fit_plane_ransac(&sample, 3.0, 250, &mut self.rng)?;
         self.last_rms = Some(fit.rms_mm);
-        if !force && (fit.rms_mm > 6.0 || (fit.inliers as f64) < 0.4 * sample.len() as f64) {
+        if !force && (fit.rms_mm > 1.2 || (fit.inliers as f64) < 0.6 * sample.len() as f64) {
             return None;
         }
         Some(fit)
@@ -272,5 +272,39 @@ mod tests {
     fn rng_below_stays_in_range() {
         let mut r = Rng::new(42);
         assert!((0..10_000).all(|_| r.below(7) < 7));
+    }
+
+    #[test]
+    fn calibrator_rejects_noisy_fit_above_1_2_mm_rms_unless_forced() {
+        let n = normalize([0.8, -0.2, -0.5]).unwrap();
+        let d = -160.0;
+        let mut cal = PlaneCalibrator::new(5);
+        for k in 0..6 {
+            let along = normalize(sub([1.0, k as f64 * 0.5, 0.2], scale(n, dot([1.0, k as f64 * 0.5, 0.2], n)))).unwrap();
+            let base = add(scale(n, d), scale(normalize(cross(n, along)).unwrap(), k as f64 * 25.0));
+            // Offset alternating lines by ±2.2 mm along n (strictly inside 3.0 mm RANSAC tol, RMS ≈ 2.2 mm > 1.2 mm)
+            let off = if k % 2 == 0 { 2.2 } else { -2.2 };
+            let pts: Vec<V3> = (0..60)
+                .map(|i| add(add(base, scale(along, i as f64 * 3.0 - 90.0)), scale(n, off)))
+                .collect();
+            cal.add(&pts);
+        }
+        assert!(cal.ready());
+        assert!(cal.solve(false).is_none(), "noisy plane with RMS > 1.2 mm must be rejected");
+        let forced = cal.solve(true).unwrap();
+        assert!(forced.rms_mm > 1.2, "expected RMS > 1.2 mm, got {}", forced.rms_mm);
+    }
+
+    #[test]
+    fn calibrator_rejects_non_linear_blob() {
+        let mut cal = PlaneCalibrator::new(5);
+        // 2-D circular ring (vals[1]/vals[0] ≈ 1.0 >= 0.02): must not be accepted as a laser line.
+        let ring: Vec<V3> = (0..32)
+            .map(|i| {
+                let th = i as f64 * std::f64::consts::TAU / 32.0;
+                [50.0 * th.cos(), 50.0 * th.sin(), 400.0]
+            })
+            .collect();
+        assert_eq!(cal.add(&ring), 0);
     }
 }

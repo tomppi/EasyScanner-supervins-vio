@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="${GITHUB_REPOSITORY:-}"
 if [ -z "$REPO" ]; then REPO="tomppi/EasyScanner"; fi
 VERSION="${SPLATPROTO_PAYLOAD_VERSION:-}"
-if [ -z "$VERSION" ]; then VERSION="v2"; fi
+if [ -z "$VERSION" ]; then VERSION="v3"; fi
 TAG="${SPLATPROTO_PAYLOAD_TAG:-}"
 if [ -z "$TAG" ]; then TAG="splatproto-payload-$VERSION"; fi
 ASSET="splatproto-payload-arm64-$VERSION.tar.gz"
@@ -29,7 +29,7 @@ DOWNLOAD_DIR="$ROOT/.build/splatproto-payload-download"
 JNI_DST="$ROOT/android/splatproto/src/main/jniLibs/arm64-v8a"
 ASSET_DST="$ROOT/android/splatproto/src/main/assets/masker"
 
-SPLATPROTO_PAYLOAD_SHA256_PINNED="d584cdde3c054b02044b258966cf67ea3327cf5ab78eb84e3dee4383c7eace34"
+SPLATPROTO_PAYLOAD_SHA256_PINNED="3b872e885d78cc59ac5f26e142ec41eca4c2919b8894ca192dcb94193d236598"
 
 sha256_of () {
   if command -v sha256sum >/dev/null 2>&1; then

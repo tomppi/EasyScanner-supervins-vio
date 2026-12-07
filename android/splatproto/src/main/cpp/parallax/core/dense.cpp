@@ -45,7 +45,7 @@ struct View {
 
 View denseView(const CameraModel& c, int maxSide) {
     View v;
-    const int capped = std::min(std::max(160, maxSide), 720);
+    const int capped = std::min(std::max(160, maxSide), 1280);
     v.scale = std::min(1.0, capped / double(std::max(c.width, c.height)));
     v.size = cv::Size(int(std::lround(c.width * v.scale)), int(std::lround(c.height * v.scale)));
     v.K = {c.fx * v.scale, 0, (c.cx + 0.5) * v.scale - 0.5, 0, c.fy * v.scale, (c.cy + 0.5) * v.scale - 0.5, 0, 0, 1};
@@ -343,6 +343,7 @@ struct RefResult {
 struct Voxel {
     float X[3] = {0, 0, 0}, n[3] = {0, 0, 0}, c[3] = {0, 0, 0};
     int count = 0, views = 0, lastView = -1;
+    bool hasLaser = false;
 };
 
 }  // namespace
@@ -747,7 +748,40 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
                 }
             }
         }
-        cv::medianBlur(rr.depth, rr.depth, 3);
+        // Validity-aware 3x3 median filter (P2-20): never fill invalid (0.0f) holes with
+        // neighbor depths (leaving bogus default normals) and never erode laser-seeded stripes.
+        {
+            cv::Mat filtered(H, W, CV_32F, cv::Scalar(0.0f));
+            for (int y = kPatchMargin; y < H - kPatchMargin; ++y) {
+                const float* dPrev = rr.depth.ptr<float>(y - 1);
+                const float* dCurr = rr.depth.ptr<float>(y);
+                const float* dNext = rr.depth.ptr<float>(y + 1);
+                const uint8_t* lRow = rr.laserMask.ptr<uint8_t>(y);
+                float* outRow = filtered.ptr<float>(y);
+                for (int x = kPatchMargin; x < W - kPatchMargin; ++x) {
+                    const float zc = dCurr[x];
+                    if (zc <= 0.0f) continue;
+                    if (lRow[x] != 0) {
+                        outRow[x] = zc;
+                        continue;
+                    }
+                    float vals[9];
+                    int cnt = 0;
+                    const float nbrs[9] = {
+                        dPrev[x - 1], dPrev[x], dPrev[x + 1],
+                        dCurr[x - 1], zc,       dCurr[x + 1],
+                        dNext[x - 1], dNext[x], dNext[x + 1],
+                    };
+                    for (int k = 0; k < 9; ++k) {
+                        if (nbrs[k] > 0.0f) vals[cnt++] = nbrs[k];
+                    }
+                    if (cnt < 3) continue;
+                    std::nth_element(vals, vals + cnt / 2, vals + cnt);
+                    outRow[x] = vals[cnt / 2];
+                }
+            }
+            rr.depth = std::move(filtered);
+        }
         refResults[r] = std::move(rr);
     }
 
@@ -837,7 +871,8 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
                     ++agree;
                     nAccum += nbw;
                 }
-                const int reqAgree = (lmRow[x] != 0) ? 1 : minConsistent;
+                const bool isLaserPx = (lmRow[x] != 0);
+                const int reqAgree = isLaserPx ? 1 : minConsistent;
                 if (agree < reqAgree) continue;
 
                 const double nLen = cv::norm(nAccum);
@@ -867,6 +902,7 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
                 vx.c[1] += c[1];
                 vx.c[2] += c[0];
                 vx.count++;
+                if (isLaserPx) vx.hasLaser = true;
                 if (vx.lastView != int(r)) { vx.views++; vx.lastView = int(r); }
             }
         }
@@ -876,7 +912,7 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
     std::vector<DensePoint> out;
     out.reserve(voxels.size());
     for (const auto& v : voxels) {
-        if (v.views < minVoxelViews) continue;
+        if (v.views < (v.hasLaser ? 1 : minVoxelViews)) continue;
         const float inv = 1.0f / v.count;
         DensePoint p;
         p.X = cv::Vec3f(v.X[0] * inv, v.X[1] * inv, v.X[2] * inv);

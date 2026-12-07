@@ -99,6 +99,9 @@ object CreStereoRunner {
         val cropWidth: Int,
         val cropHeight: Int,
         val zoomRatio: Float = 1.0f,
+        /** Active-array dimensions (px) in which cropLeft/Top/Width/Height are expressed; 0 = infer. */
+        val activeWidth: Int = 0,
+        val activeHeight: Int = 0,
     )
 
     data class FrameOutput(
@@ -120,7 +123,7 @@ object CreStereoRunner {
     @JvmStatic private external fun nativeConfigureRectify(
         wideW: Int, wideH: Int, wideK: DoubleArray, wideD: DoubleArray,
         uwW: Int, uwH: Int, uwK: DoubleArray, uwD: DoubleArray,
-        tWideFromUw: DoubleArray,
+        tWideFromUw: DoubleArray, uwCalibrated: Boolean,
     ): DoubleArray?
     @JvmStatic private external fun nativeInfer(
         wideY: ByteArray, wideU: ByteArray, wideV: ByteArray, wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
@@ -135,9 +138,11 @@ object CreStereoRunner {
      * Ensures `files/crestereo.tflite` is available locally: uses an existing file or bundled asset
      * when present, otherwise downloads and extracts the official Qualcomm AI Hub TFLite zip.
      */
+    @Synchronized
     fun ensureModel(ctx: Context, onProgress: (String) -> Unit = {}): File {
         val out = File(ctx.filesDir, MODEL_FILENAME)
         if (out.isFile && out.length() >= MIN_MODEL_BYTES) return out
+        if (out.exists()) out.delete()
 
         // Check bundled assets first (optional offline packaging).
         runCatching {
@@ -145,8 +150,10 @@ object CreStereoRunner {
                 val tmp = File(ctx.filesDir, "$MODEL_FILENAME.tmp")
                 FileOutputStream(tmp).use { inp.copyTo(it) }
                 if (tmp.length() >= MIN_MODEL_BYTES) {
-                    tmp.renameTo(out)
-                    return out
+                    if (out.exists()) out.delete()
+                    if (tmp.renameTo(out)) {
+                        return out
+                    }
                 }
                 tmp.delete()
             }
@@ -233,15 +240,21 @@ object CreStereoRunner {
         calibratedWide: IntrinsicsGuess? = null,
         wideCrop: StreamCrop? = null,
         uwCrop: StreamCrop? = null,
+        uwCalibrated: Boolean? = null,
     ): RectifyInfo? {
         if (!nativeLoaded) return null
         val wg = calibratedWide ?: rig.wideInfo.guess ?: return null
         val ug = rig.uwInfo.guess ?: return null
-        val wk = scaleK(wg, wideW, wideH, wideCrop)
-        val uk = scaleK(ug, uwW, uwH, uwCrop)
+        val wideActiveW = rig.wideInfo.activeArray?.width() ?: 0
+        val wideActiveH = rig.wideInfo.activeArray?.height() ?: 0
+        val uwActiveW = rig.uwInfo.activeArray?.width() ?: 0
+        val uwActiveH = rig.uwInfo.activeArray?.height() ?: 0
+        val wk = scaleK(wg, wideW, wideH, wideCrop, wideActiveW, wideActiveH)
+        val uk = scaleK(ug, uwW, uwH, uwCrop, uwActiveW, uwActiveH)
         val wd = padDist5(wg.dist)
         val ud = padDist5(ug.dist)
-        val res = nativeConfigureRectify(wideW, wideH, wk, wd, uwW, uwH, uk, ud, rig.tWideFromUw) ?: return null
+        val isUwCal = uwCalibrated ?: isCalibratedStreamIntrinsics(ug, uwActiveW, uwActiveH)
+        val res = nativeConfigureRectify(wideW, wideH, wk, wd, uwW, uwH, uk, ud, rig.tWideFromUw, isUwCal) ?: return null
         if (res.size < 3) return null
         val rWr = if (res.size >= 15) res.copyOfRange(3, 12) else doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
         val tWr = if (res.size >= 15) res.copyOfRange(12, 15) else doubleArrayOf(0.0, 0.0, 0.0)
@@ -288,39 +301,94 @@ object CreStereoRunner {
         if (nativeLoaded) nativeRelease()
     }
 
-    internal fun scaleK(g: IntrinsicsGuess, dstW: Int, dstH: Int, crop: StreamCrop? = null): DoubleArray {
+    /**
+     * Returns true when [g] represents Kalibr/ChArUco-calibrated stream intrinsics rather than
+     * factory active-array `LENS_INTRINSIC_CALIBRATION` (which always has `width == activeW`
+     * and zero tangential distortion `p1 == p2 == 0`). Used to skip runtime UW auto-scale over
+     * already-calibrated Kalibr UW intrinsics (P1-33).
+     */
+    internal fun isCalibratedStreamIntrinsics(
+        g: IntrinsicsGuess,
+        activeW: Int = 0,
+        activeH: Int = 0,
+    ): Boolean {
+        val p1 = g.dist.getOrElse(2) { 0.0 }
+        val p2 = g.dist.getOrElse(3) { 0.0 }
+        if (kotlin.math.abs(p1) > 1e-9 || kotlin.math.abs(p2) > 1e-9) return true
+        if (activeW > 0 && activeH > 0) {
+            if (g.width < activeW * 0.95 || g.height < activeH * 0.95) return true
+        }
+        return false
+    }
+
+    internal fun scaleK(
+        g: IntrinsicsGuess,
+        dstW: Int,
+        dstH: Int,
+        crop: StreamCrop? = null,
+        activeW: Int = 0,
+        activeH: Int = 0,
+    ): DoubleArray {
         val aw = g.width.coerceAtLeast(1.0)
         val ah = g.height.coerceAtLeast(1.0)
-        if (crop != null && crop.cropWidth > 0 && crop.cropHeight > 0 &&
-            (crop.cropWidth < aw * 0.99 || crop.cropHeight < ah * 0.99)
-        ) {
-            val sx = dstW.toDouble() / crop.cropWidth.toDouble()
-            val sy = dstH.toDouble() / crop.cropHeight.toDouble()
-            return doubleArrayOf(
-                g.fx * sx,
-                g.fy * sy,
-                (g.cx - crop.cropLeft + 0.5) * sx - 0.5,
-                (g.cy - crop.cropTop + 0.5) * sy - 0.5,
-            )
+        var u0 = 0.0
+        var v0 = 0.0
+        var fracW = 1.0
+        var fracH = 1.0
+
+        if (crop != null) {
+            if (crop.cropWidth > 0 && crop.cropHeight > 0) {
+                // Normalize SCALER_CROP_REGION to fractional [0..1] active-array coordinates so
+                // calibrated analysis-res intrinsics never compare/subtract active-array pixels
+                // directly against analysis-resolution cx/cy (P1-32).
+                val aaW = when {
+                    crop.activeWidth > 0 -> crop.activeWidth.toDouble()
+                    activeW > 0 -> activeW.toDouble()
+                    crop.cropLeft + crop.cropWidth > aw * 1.01 -> (crop.cropLeft * 2 + crop.cropWidth).toDouble()
+                    else -> aw
+                }.coerceAtLeast(1.0)
+                val aaH = when {
+                    crop.activeHeight > 0 -> crop.activeHeight.toDouble()
+                    activeH > 0 -> activeH.toDouble()
+                    crop.cropTop + crop.cropHeight > ah * 1.01 -> (crop.cropTop * 2 + crop.cropHeight).toDouble()
+                    else -> ah
+                }.coerceAtLeast(1.0)
+                val cu0 = (crop.cropLeft.toDouble() / aaW).coerceIn(0.0, 1.0)
+                val cv0 = (crop.cropTop.toDouble() / aaH).coerceIn(0.0, 1.0)
+                val cw = (crop.cropWidth.toDouble() / aaW).coerceIn(1e-4, (1.0 - cu0).coerceAtLeast(1e-4))
+                val ch = (crop.cropHeight.toDouble() / aaH).coerceIn(1e-4, (1.0 - cv0).coerceAtLeast(1e-4))
+                if (cw < 0.99 || ch < 0.99 || cu0 > 0.005 || cv0 > 0.005) {
+                    u0 = cu0
+                    v0 = cv0
+                    fracW = cw
+                    fracH = ch
+                }
+            }
+            // Compose digital zoomRatio on top of SCALER_CROP_REGION rather than treating them
+            // as mutually exclusive early returns (P1-32).
+            if (crop.zoomRatio.isFinite() && crop.zoomRatio > 1.005f) {
+                val z = crop.zoomRatio.toDouble()
+                val newW = fracW / z
+                val newH = fracH / z
+                u0 += (fracW - newW) * 0.5
+                v0 += (fracH - newH) * 0.5
+                fracW = newW
+                fracH = newH
+            }
         }
-        if (crop != null && crop.zoomRatio > 1.01f) {
-            val z = crop.zoomRatio.toDouble()
-            val cropW = aw / z
-            val cropH = ah / z
-            val cropL = (aw - cropW) * 0.5
-            val cropT = (ah - cropH) * 0.5
-            val sx = dstW.toDouble() / cropW
-            val sy = dstH.toDouble() / cropH
-            return doubleArrayOf(
-                g.fx * sx,
-                g.fy * sy,
-                (g.cx - cropL + 0.5) * sx - 0.5,
-                (g.cy - cropT + 0.5) * sy - 0.5,
-            )
-        }
-        val sx = dstW.toDouble() / aw
-        val sy = dstH.toDouble() / ah
-        return doubleArrayOf(g.fx * sx, g.fy * sy, (g.cx + 0.5) * sx - 0.5, (g.cy + 0.5) * sy - 0.5)
+
+        val cropL = u0 * aw
+        val cropT = v0 * ah
+        val cropW = (fracW * aw).coerceAtLeast(1.0)
+        val cropH = (fracH * ah).coerceAtLeast(1.0)
+        val sx = dstW.toDouble() / cropW
+        val sy = dstH.toDouble() / cropH
+        return doubleArrayOf(
+            g.fx * sx,
+            g.fy * sy,
+            (g.cx - cropL + 0.5) * sx - 0.5,
+            (g.cy - cropT + 0.5) * sy - 0.5,
+        )
     }
 
     internal fun padDist5(d: DoubleArray): DoubleArray = DoubleArray(5) { i -> d.getOrElse(i) { 0.0 } }

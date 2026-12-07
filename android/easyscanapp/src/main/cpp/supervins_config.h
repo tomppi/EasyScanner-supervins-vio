@@ -146,11 +146,16 @@ inline void convertKalibrImuNoiseToSuperVins(
     double &acc_n_out, double &acc_w_out, double &gyr_n_out, double &gyr_w_out) {
   const double rate = std::max(50.0, std::min(2000.0, update_rate_hz > 0.0 ? update_rate_hz : 400.0));
   const double root_f = std::sqrt(rate);
-  // 3x margin over discrete white-noise floor prevents overconfident IMU weighting on handheld phones.
-  acc_n_out = std::max(0.06, std::min(1.0, acc_nd * root_f * 3.0));
-  gyr_n_out = std::max(0.003, std::min(0.1, gyr_nd * root_f * 2.0));
-  acc_w_out = std::max(0.0004, std::min(0.05, acc_rw));
-  gyr_w_out = std::max(0.00005, std::min(0.01, gyr_rw));
+  // kalibr_imu_chain.yaml stores continuous-time noise densities [unit/sqrt(Hz)] and random walks
+  // [unit/(s*sqrt(Hz))]. IntegrationBase multiplies ALL noise blocks (including bias random walk
+  // blocks 12..17) by discrete dt rather than sqrt(dt), so all four parameters scale by sqrt(rate).
+  // Previously omitting sqrt(rate) on acc_w/gyr_w made sigma_ba ~2.3e-5 m/s^2/s at 480 Hz (43x too
+  // stiff), freezing ba and letting tiny 0.03-0.04 m/s^2 residual accel biases double-integrate
+  // into runaway Z drift over stationary holds.
+  acc_n_out = std::max(0.12, std::min(0.60, acc_nd * root_f * 3.5));
+  gyr_n_out = std::max(0.003, std::min(0.04, gyr_nd * root_f * 0.9));
+  acc_w_out = std::max(0.006, std::min(0.12, acc_rw * root_f * 2.5));
+  gyr_w_out = std::max(0.0004, std::min(0.015, gyr_rw * root_f * 1.5));
 }
 
 /// Parse kalibr_imucam_chain.yaml text into SuperVinsConfig (camera model, extrinsic, timeshift).

@@ -1,11 +1,15 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class StereoCameraRigTest {
 
@@ -29,8 +33,10 @@ class StereoCameraRigTest {
         assertEquals(-0.01492089, ext.tWideFromUw[3], 1e-6)
         assertEquals(0.0, ext.tWideFromUw[7], 1e-6)
         assertEquals(0.0, ext.tWideFromUw[11], 1e-6)
-        // Relative factory tilt on Fold5 is ~0.15-0.25 degrees.
+        // Relative factory tilt on Fold5 is ~0.15-0.35 degrees and follows AOSP R_wide<-uw = R_w * R_u^T.
         assertTrue("expected small relative tilt, got ${ext.relativeAngleDeg}", ext.relativeAngleDeg in 0.05..0.5)
+        assertEquals(0.004847, ext.tWideFromUw[2], 1e-4)
+        assertEquals(0.000316, ext.tWideFromUw[6], 1e-4)
 
         // Inverse round-trip: T_wide_uw * T_uw_wide == I
         val prod = StereoCameraRig.mul4x4(ext.tWideFromUw, ext.tUwFromWide)
@@ -42,19 +48,90 @@ class StereoCameraRigTest {
 
     @Test
     fun glAxisHalPoseAutoNormalizesToOpenCvAxes() {
-        // Android GL camera axes (+Y up, +Z out of front screen / backwards): R_ref_cam = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]]
-        // Unit quaternion (x=0, y=0, z=-0.70710677, w=0.70710677) rotates +X_cam -> -Y_ref, +Y_cam -> +X_ref, +Z_cam -> +Z_ref.
-        val glRot = floatArrayOf(0f, 0f, -0.70710677f, 0.70710677f)
+        // AOSP Camera2 spec (P_c = R * (P_ref - t)) for a Pixel-like portrait GL back camera (+X_cam = -Y_ref,
+        // +Y_cam = +X_ref, +Z_cam = +Z_ref): R_cam<-ref = [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+        // unit quaternion (x=0, y=0, z=+0.70710677, w=+0.70710677).
+        val glRot = floatArrayOf(0f, 0f, 0.70710677f, 0.70710677f)
         val ext = StereoCameraRig.computeExtrinsicFromAndroidPose(
             glRot, floatArrayOf(0f, 0f, 0f),
             glRot, floatArrayOf(0f, 0.015f, 0f),
+            poseReference = StereoCameraRig.POSE_REF_GYROSCOPE,
         )
         assertNotNull(ext)
         ext!!
         assertEquals(0.015, ext.baselineMeters, 1e-6)
-        // Even with GL axes input, after OpenCV normalization +X_cv is still -Y_ref -> t_wide_uw.x = -0.015 m.
+        // After pre-multiplying diag(1, -1, -1) for GL->OpenCV, +X_cv is still -Y_ref -> t_wide_uw.x = -0.015 m.
         assertEquals(-0.015, ext.tWideFromUw[3], 1e-6)
+        assertEquals(0.0, ext.tWideFromUw[7], 1e-6)
+        assertEquals(0.0, ext.tWideFromUw[11], 1e-6)
         assertEquals(0.0, ext.relativeAngleDeg, 1e-4)
+    }
+
+    @Test
+    fun poseReferenceUndefinedReturnsNullAndPrimaryCameraPreservesAxes() {
+        val identity = floatArrayOf(0f, 0f, 0f, 1f)
+        // UNDEFINED pose reference (e.g. variable hinge foldable) must never be trusted.
+        assertNull(
+            StereoCameraRig.computeExtrinsicFromAndroidPose(
+                fold5WideRot, fold5WidePos, fold5UwRot, fold5UwPos,
+                poseReference = StereoCameraRig.POSE_REF_UNDEFINED,
+            ),
+        )
+
+        // PRIMARY_CAMERA reference with R_wide = I, R_uw = Rz(+5 deg), t_uw = (0, +0.015, 0):
+        // must NOT trigger GL r[8] > 0 flip (which would negate t_y), and R_wide<-uw = R_w * R_u^T = Rz(-5 deg).
+        val halfRad = Math.toRadians(5.0) * 0.5
+        val uwRot = floatArrayOf(0f, 0f, sin(halfRad).toFloat(), cos(halfRad).toFloat())
+        val ext = StereoCameraRig.computeExtrinsicFromAndroidPose(
+            identity, floatArrayOf(0f, 0f, 0f),
+            uwRot, floatArrayOf(0f, 0.015f, 0f),
+            poseReference = StereoCameraRig.POSE_REF_PRIMARY_CAMERA,
+        )
+        assertNotNull(ext)
+        ext!!
+        assertEquals(0.015, ext.baselineMeters, 1e-6)
+        assertEquals(0.0, ext.tWideFromUw[3], 1e-6)
+        assertEquals(0.015, ext.tWideFromUw[7], 1e-6)
+        assertEquals(5.0, ext.relativeAngleDeg, 1e-3)
+        // R_wide<-uw = Rz(-5 deg) has R[0, 1] = +sin(5 deg), R[1, 0] = -sin(5 deg).
+        assertEquals(sin(Math.toRadians(5.0)), ext.tWideFromUw[1], 1e-5)
+        assertEquals(-sin(Math.toRadians(5.0)), ext.tWideFromUw[4], 1e-5)
+    }
+
+    @Test
+    fun loadCalibratedStereoExtrinsicsChecksPairKeyWithLegacyFallback() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("stereo-pairkey-test-").toFile()
+        try {
+            val tMat = """[1,0,0,-0.015, 0,1,0,0, 0,0,1,0, 0,0,0,1]"""
+            // 1. Legacy Fold5 file without pair_key remains 100% backward compatible.
+            File(tmpDir, "stereo_extrinsics.json").writeText("""{"t_wide_from_uw":$tMat}""")
+            val legacy = StereoCameraRig.loadCalibratedStereoExtrinsics(tmpDir, expectedPairKey = "0:56:2")
+            assertNotNull("Legacy file without pair_key must load cleanly", legacy)
+            assertNull(legacy!!.pairKey)
+            assertEquals(0.015, legacy.baselineMeters, 1e-6)
+
+            // 2. Tagged file with pair_key matches identical pair and rejects different pair.
+            File(tmpDir, "stereo_extrinsics.json").writeText(
+                """{"pair_key":"0:56:2","t_wide_from_uw":$tMat}""",
+            )
+            val matched = StereoCameraRig.loadCalibratedStereoExtrinsics(tmpDir, expectedPairKey = "0:56:2")
+            assertNotNull(matched)
+            assertEquals("0:56:2", matched!!.pairKey)
+            assertNull(
+                "Mismatched stereo pair_key must be rejected",
+                StereoCameraRig.loadCalibratedStereoExtrinsics(tmpDir, expectedPairKey = "0:56:52"),
+            )
+
+            // 3. camera_id check for live_intrinsics_uw.json: legacy omits camera_id -> allowed; mismatched -> rejected.
+            val uwFile = File(tmpDir, "live_intrinsics_uw.json")
+            uwFile.writeText("""{"fx":378.0,"fy":378.0,"cx":480.0,"cy":360.0,"width":960,"height":720}""")
+            assertTrue(StereoCameraRig.matchesStoredCameraId(uwFile, "2"))
+            uwFile.writeText("""{"camera_id":"2","fx":378.0,"fy":378.0,"cx":480.0,"cy":360.0,"width":960,"height":720}""")
+            assertTrue(StereoCameraRig.matchesStoredCameraId(uwFile, "2"))
+            assertFalse(StereoCameraRig.matchesStoredCameraId(uwFile, "52"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

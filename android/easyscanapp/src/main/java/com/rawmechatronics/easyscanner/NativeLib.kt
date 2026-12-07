@@ -33,6 +33,52 @@ internal object NativeLib {
     @JvmStatic external fun nativeLoopLightGlueInit(libDir: String, modelPath: String): Int
     @JvmStatic external fun nativeLoopLightGlueReady(): Boolean
     @JvmStatic external fun nativeLoopLightGlueMatch(kp0: FloatArray, d0: FloatArray, kp1: FloatArray, d1: FloatArray): IntArray?
+    @JvmStatic external fun nativeVioSetLoopClosure(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
+    @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
+    @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
+    @JvmStatic external fun nativeVioGetLoopEventsJson(handle: Long): String?
+    @JvmStatic external fun nativeVioGetLoopDiagJson(handle: Long): String?
+    @JvmStatic external fun nativeVioGetLoopTraceBytes(handle: Long): ByteArray?
+    @JvmStatic external fun nativeVioSetZuptConfig(
+        handle: Long,
+        enabled: Boolean,
+        autoAdjust: Boolean,
+        maxMeanGyroRadps: Double,
+        maxPeakGyroRadps: Double,
+        maxAccStdMps2: Double,
+        maxGravErrMps2: Double,
+        maxFlowCohRatePxps: Double,
+        maxFlowMedRatePxps: Double,
+        maxFlowP75RatePxps: Double,
+        sigmaVelMps: Double,
+        sigmaPosM: Double,
+    )
+    @JvmStatic external fun nativeVioGetMotionMetrics(handle: Long, out8: DoubleArray): Boolean
+    @JvmStatic external fun nativeVioZuptTuneStartRecord(handle: Long)
+    @JvmStatic external fun nativeVioZuptTuneStopRecord(handle: Long): IntArray
+    @JvmStatic external fun nativeVioZuptTuneCancel(handle: Long)
+    @JvmStatic external fun nativeVioZuptTuneGetProgress(handle: Long): IntArray
+    @JvmStatic external fun nativeVioZuptTuneRun(
+        handle: Long,
+        gtTs: DoubleArray,
+        gtXyz: DoubleArray,
+        curEnabled: Boolean,
+        curAutoAdjust: Boolean,
+        curFlowCoh: Double,
+        curFlowMed: Double,
+        curFlowP75: Double,
+        curMeanGyro: Double,
+        curPeakGyro: Double,
+        curAccStd: Double,
+        curSigmaVel: Double,
+        curSigmaPos: Double,
+        outResult24: DoubleArray,
+    ): Boolean
+    @JvmStatic external fun nativeDownsampleGray(
+        src: ByteArray, srcStride: Int, srcW: Int, srcH: Int,
+        dst: ByteArray, dstW: Int, dstH: Int,
+    ): Boolean
     @JvmStatic external fun nativeVioSetLaserBand(handle: Long, cx: Double, cy: Double, nx: Double, ny: Double, hw: Double, on: Boolean)
     @JvmStatic external fun nativeVioFeedLaserPoints(handle: Long, timestampSec: Double, xyzMm: FloatArray, count: Int)
     @JvmStatic external fun nativeVioCreate(configDir: String): Long
@@ -46,17 +92,28 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioGetPoseAtFrame(
         handle: Long, timestampSec: Double, position: DoubleArray, quaternion: DoubleArray,
     ): Boolean
+    @JvmStatic external fun nativeVioGetPoseAtFrameReadOnly(
+        handle: Long, timestampSec: Double, position: DoubleArray, quaternion: DoubleArray,
+    ): Boolean
     @JvmStatic external fun nativeVioGetPoseAndTwistAtFrame(
         handle: Long, timestampSec: Double,
         position: DoubleArray, quaternion: DoubleArray,
         omegaCam: DoubleArray, velCam: DoubleArray,
     ): Boolean
+    @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
+    @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
+    @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
     @JvmStatic external fun nativeVioFeedStereoFrame(
         handle: Long,
         gray0_640x480: ByteArray,
         gray1_640x480: ByteArray,
         tsSec: Double,
+        cam1DtSec: Double,
+        cam1FxScale: Double,
+        cam1FyScale: Double,
+        cam1DCxPx: Double,
+        cam1DCyPx: Double,
         kp: FloatArray,
         desc: FloatArray,
     ): Boolean
@@ -71,11 +128,59 @@ internal object NativeLib {
         y: ByteBuffer, yStride: Int, width: Int, height: Int,
         fx: Double, fy: Double, cx: Double, cy: Double,
         dist5: DoubleArray?,
+        mode: Int,
         vioPose16: DoubleArray?,
+        omegaCam3: FloatArray?,
+        velCam3: FloatArray?,
+        readoutSec: Double,
         outPose16: DoubleArray,
         outDetections: FloatArray,
         outStats: DoubleArray,
     ): Int
+    @JvmStatic external fun nativeTagApplyVioDrift(
+        handle: Long,
+        vioPose16: DoubleArray,
+        outPose16: DoubleArray,
+        outStats: DoubleArray,
+    ): Boolean
+
+    // Native C++ on-phone full Stereo + Camera-IMU Rig Calibrator (in libsupervins_jni.so).
+    @JvmStatic external fun nativeRigCalibCreate(
+        squaresX: Int, squaresY: Int, squareMm: Float, markerMm: Float, dictId: Int,
+    ): Long
+    @JvmStatic external fun nativeRigCalibDestroy(handle: Long)
+    @JvmStatic external fun nativeRigCalibClear(handle: Long, clearStereo: Boolean, clearMotion: Boolean)
+    @JvmStatic external fun nativeRigCalibFeedStereoPair(
+        handle: Long,
+        wideY: ByteBuffer, wideStride: Int, wideW: Int, wideH: Int, wideGuess4: DoubleArray?,
+        uwY: ByteArray?, uwStride: Int, uwW: Int, uwH: Int, uwGuess4: DoubleArray?,
+        recordView: Boolean,
+        outCamPosMm3: FloatArray?,
+    ): IntArray
+    @JvmStatic external fun nativeRigCalibSolveStereo(
+        handle: Long,
+        wideGuess4: DoubleArray?,
+        uwGuess4: DoubleArray?,
+    ): String
+    @JvmStatic external fun nativeRigCalibFeedMotionFrame(
+        handle: Long,
+        tsWideSec: Double, wideY: ByteBuffer?, wideStride: Int, wideW: Int, wideH: Int,
+        tsUwSec: Double, uwY: ByteArray?, uwStride: Int, uwW: Int, uwH: Int,
+        outPoseRpy3: FloatArray?,
+        outCamPosMm3: FloatArray?,
+    ): Int
+    @JvmStatic external fun nativeRigCalibSolveCamImu(
+        handle: Long,
+        imuFlat7: DoubleArray,
+        sampleCount: Int,
+        bgInit3: DoubleArray?,
+    ): String
+    @JvmStatic external fun nativeRigCalibGetLiveOverlay(
+        handle: Long,
+        outWideNormXY: FloatArray?,
+        outUwNormXY: FloatArray?,
+        outStats6: IntArray,
+    )
 
     // Native C++ epipolar stereo laser triangulator (in libsupervins_jni.so).
     @JvmStatic external fun nativeStereoLaserTriangulate(
@@ -97,6 +202,26 @@ internal object NativeLib {
     @JvmStatic external fun nativeConfigure(handle: Long, json: String)
     @JvmStatic external fun nativeCommand(handle: Long, code: Int, arg: String?): String
     @JvmStatic external fun nativeMessages(handle: Long): String
+    /** One-shot external laser ROI hint for the next nativeProcess/nativeProcessAr call (x0 < 0 clears; x1 <= x0 skips). */
+    @JvmStatic external fun nativeSetLaserRoi(handle: Long, x0: Int, y0: Int, x1: Int, y1: Int)
+    /** Per-frame focus-dependent K(D) override applied atop `k_base.for_frame(w, h)` without mutating `k_base`. */
+    @JvmStatic external fun nativeSetLiveIntrinsics(
+        handle: Long,
+        fxScale: Double,
+        fyScale: Double,
+        dCxPx: Double,
+        dCyPx: Double,
+        active: Boolean,
+    )
+    /** Dynamic laser plane override (`n·X = d`, camera frame mm; pass `dMm = -plane.dMm` from AutoLaserPlane). */
+    @JvmStatic external fun nativeSetLaserPlane(
+        handle: Long,
+        nx: Double,
+        ny: Double,
+        nz: Double,
+        dMm: Double,
+        active: Boolean,
+    )
 
     /** Process one YUV frame with an external (ARCore) camera pose + intrinsics. */
     @JvmStatic external fun nativeProcessAr(

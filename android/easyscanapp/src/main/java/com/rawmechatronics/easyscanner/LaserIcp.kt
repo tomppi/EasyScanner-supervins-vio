@@ -1,7 +1,9 @@
 package com.rawmechatronics.easyscanner
 
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -31,6 +33,13 @@ object LaserIcp {
         val maxCorrectionTranslationM: Double = 0.08,
         val maxCorrectionRotationDeg: Double = 12.0,
         val pointToPointWeight: Double = 0.08,
+        /**
+         * Optional quadratic prior anchoring the solution to [initialPose] along unconstrained
+         * tangent directions (e.g., lateral slide on a flat wall) while letting strong surface
+         * normal constraints snap walls cleanly. `0.0` disables the prior (default).
+         */
+        val priorWeightTrans: Double = 0.0,
+        val priorWeightRot: Double = 0.0,
     )
 
     data class Result(
@@ -89,11 +98,25 @@ object LaserIcp {
         }
 
         /** Exact nearest neighbor within [maxDistM] (auto-expands cell radius for coarse stage). */
-        fun findNearest(qx: Double, qy: Double, qz: Double, maxDistM: Double): Int {
+        fun findNearest(qx: Double, qy: Double, qz: Double, maxDistM: Double): Int =
+            findNearestCompatible(qx, qy, qz, 0.0, 0.0, 0.0, hasSrcNormal = false, maxDistM = maxDistM, minNormalDot = -2.0)
+
+        /**
+         * Nearest neighbor within [maxDistM] that also respects oriented surface normals when both
+         * source and target have valid normals (`n_src · n_tgt >= minNormalDot`). Prevents coarse
+         * ICP stages on thin objects/boxes from matching opposite or orthogonal faces.
+         */
+        fun findNearestCompatible(
+            qx: Double, qy: Double, qz: Double,
+            snx: Double, sny: Double, snz: Double,
+            hasSrcNormal: Boolean,
+            maxDistM: Double,
+            minNormalDot: Double = 0.25,
+        ): Int {
             val ix = floor(qx / cellSizeM).toInt()
             val iy = floor(qy / cellSizeM).toInt()
             val iz = floor(qz / cellSizeM).toInt()
-            val rad = kotlin.math.ceil(maxDistM / cellSizeM).toInt().coerceIn(1, 3)
+            val rad = kotlin.math.ceil(maxDistM / cellSizeM).toInt().coerceIn(1, 5)
             var bestIdx = -1
             var bestD2 = maxDistM * maxDistM
             for (dz in -rad..rad) for (dy in -rad..rad) for (dx in -rad..rad) {
@@ -104,10 +127,13 @@ object LaserIcp {
                     val ey = qy - py[idx]
                     val ez = qz - pz[idx]
                     val d2 = ex * ex + ey * ey + ez * ez
-                    if (d2 < bestD2) {
-                        bestD2 = d2
-                        bestIdx = idx
+                    if (d2 >= bestD2) continue
+                    if (hasSrcNormal && hasNormal[idx]) {
+                        val dot = snx * nx[idx] + sny * ny[idx] + snz * nz[idx]
+                        if (dot < minNormalDot) continue
                     }
+                    bestD2 = d2
+                    bestIdx = idx
                 }
             }
             return bestIdx
@@ -209,6 +235,7 @@ object LaserIcp {
         initialPose: RigidPose,
         config: Config = Config(),
         usedMarkerAnchor: Boolean = false,
+        sourceNormalsCamM: FloatArray? = null,
     ): Result {
         val srcCount = sourceCamM.size / 3
         if (srcCount < config.minInliers || target.size < config.minInliers) {
@@ -220,9 +247,14 @@ object LaserIcp {
             )
         }
 
-        // Project source points to initial world coordinates.
+        // Project source points (and optional oriented normals) to initial world coordinates.
         val initWorld = DoubleArray(srcCount * 3)
+        val hasSrcNormals = sourceNormalsCamM != null && sourceNormalsCamM.size >= srcCount * 3
+        val initWorldNormals = if (hasSrcNormals) DoubleArray(srcCount * 3) else null
+        val initHasNormal = if (hasSrcNormals) BooleanArray(srcCount) else null
+        val rInit = initialPose.r
         var validSrc = 0
+        var c0x = 0.0; var c0y = 0.0; var c0z = 0.0
         for (i in 0 until srcCount) {
             val x = sourceCamM[i * 3].toDouble()
             val y = sourceCamM[i * 3 + 1].toDouble()
@@ -232,6 +264,22 @@ object LaserIcp {
             initWorld[validSrc * 3] = w[0]
             initWorld[validSrc * 3 + 1] = w[1]
             initWorld[validSrc * 3 + 2] = w[2]
+            c0x += w[0]; c0y += w[1]; c0z += w[2]
+            if (hasSrcNormals && initWorldNormals != null && initHasNormal != null) {
+                val lnx = sourceNormalsCamM!![i * 3].toDouble()
+                val lny = sourceNormalsCamM[i * 3 + 1].toDouble()
+                val lnz = sourceNormalsCamM[i * 3 + 2].toDouble()
+                val nLen = sqrt(lnx * lnx + lny * lny + lnz * lnz)
+                if (nLen > 0.5 && nLen.isFinite()) {
+                    val invN = 1.0 / nLen
+                    val ux = lnx * invN; val uy = lny * invN; val uz = lnz * invN
+                    // R_world_from_cam = R^T
+                    initWorldNormals[validSrc * 3] = rInit[0] * ux + rInit[3] * uy + rInit[6] * uz
+                    initWorldNormals[validSrc * 3 + 1] = rInit[1] * ux + rInit[4] * uy + rInit[7] * uz
+                    initWorldNormals[validSrc * 3 + 2] = rInit[2] * ux + rInit[5] * uy + rInit[8] * uz
+                    initHasNormal[validSrc] = true
+                }
+            }
             validSrc++
         }
         if (validSrc < config.minInliers) {
@@ -242,6 +290,7 @@ object LaserIcp {
                 usedMarkerAnchor = usedMarkerAnchor, reason = "insufficient valid points",
             )
         }
+        c0x /= validSrc; c0y /= validSrc; c0z /= validSrc
 
         // Accumulate rigid world correction (dR, dt): p' = dR * p_init + dt.
         var dR = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -255,13 +304,34 @@ object LaserIcp {
         val gVec = DoubleArray(6)
         val jRow = DoubleArray(6)
 
-        // Two-stage coarse-to-fine correspondence radius: first 5 iterations pull in up to
-        // 3x maxCorrDistM (e.g. 10 cm) of VIO drift before polishing at the strict fine radius.
-        val coarseDist = (config.maxCorrDistM * 2.8).coerceAtMost(0.11)
-        val coarseIters = 5
-        val totalIters = config.maxIterations + coarseIters
+        // Three-stage coarse-to-fine correspondence radius & Huber scale: wide pull-in (up to
+        // ~8.5 cm) for global 360° loop closure; tighter local pull-in for short Stage A strips.
+        val isLocalPrior = config.priorWeightTrans > 0.0 && config.maxCorrectionTranslationM <= 0.050
+        val coarseDist = if (isLocalPrior) {
+            (config.maxCorrDistM * 1.8).coerceAtMost(0.032)
+        } else {
+            (config.maxCorrDistM * 3.4).coerceAtMost(0.088)
+        }
+        val midDist = if (isLocalPrior) {
+            (config.maxCorrDistM * 1.3).coerceAtMost(0.022)
+        } else {
+            (config.maxCorrDistM * 1.8).coerceAtMost(0.048)
+        }
+        val coarseIters = if (isLocalPrior) 3 else 6
+        val midIters = if (isLocalPrior) 3 else 5
+        val preFineIters = coarseIters + midIters
+        val totalIters = config.maxIterations + preFineIters
         for (iter in 0 until totalIters) {
-            val iterCorrDist = if (iter < coarseIters) coarseDist else config.maxCorrDistM
+            val iterCorrDist = when {
+                iter < coarseIters -> coarseDist
+                iter < preFineIters -> midDist
+                else -> config.maxCorrDistM
+            }
+            val iterHuber = when {
+                iter < coarseIters -> kotlin.math.max(config.huberDeltaM, coarseDist * 0.20)
+                iter < preFineIters -> kotlin.math.max(config.huberDeltaM, midDist * 0.18)
+                else -> config.huberDeltaM
+            }
             // Centroid of currently transformed source points for well-conditioned rotation Jacobian.
             var cx = 0.0; var cy = 0.0; var cz = 0.0
             for (i in 0 until validSrc) {
@@ -282,20 +352,35 @@ object LaserIcp {
                 val px = dR[0] * ox + dR[1] * oy + dR[2] * oz + dt[0]
                 val py = dR[3] * ox + dR[4] * oy + dR[5] * oz + dt[1]
                 val pz = dR[6] * ox + dR[7] * oy + dR[8] * oz + dt[2]
-                val tid = target.findNearest(px, py, pz, iterCorrDist)
+                val tid = if (initHasNormal != null && initHasNormal[i] && initWorldNormals != null) {
+                    val onx = initWorldNormals[i * 3]
+                    val ony = initWorldNormals[i * 3 + 1]
+                    val onz = initWorldNormals[i * 3 + 2]
+                    val snx = dR[0] * onx + dR[1] * ony + dR[2] * onz
+                    val sny = dR[3] * onx + dR[4] * ony + dR[5] * onz
+                    val snz = dR[6] * onx + dR[7] * ony + dR[8] * onz
+                    target.findNearestCompatible(px, py, pz, snx, sny, snz, hasSrcNormal = true, maxDistM = iterCorrDist, minNormalDot = 0.25)
+                } else {
+                    target.findNearest(px, py, pz, iterCorrDist)
+                }
                 if (tid < 0) continue
+                val usePlane = target.hasNormal(tid)
+                // In pure point-to-plane mode with a VIO prior, skip normal-less frontier voxels so
+                // leading edges of a growing submap never pull new strips backward/inward.
+                if (!usePlane && config.pointToPointWeight <= 0.0 && config.priorWeightTrans > 0.0) {
+                    continue
+                }
                 inliers++
                 val qx = target.pointX(tid); val qy = target.pointY(tid); val qz = target.pointZ(tid)
                 val ex = px - qx; val ey = py - qy; val ez = pz - qz
                 val dist = sqrt(ex * ex + ey * ey + ez * ez)
                 val pcx = px - cx; val pcy = py - cy; val pcz = pz - cz
 
-                val usePlane = target.hasNormal(tid)
                 if (usePlane) {
                     val nx = target.normalX(tid); val ny = target.normalY(tid); val nz = target.normalZ(tid)
                     val rPlane = nx * ex + ny * ey + nz * ez
                     residuals.add(abs(rPlane) * 1000.0)
-                    val w = huberWeight(abs(rPlane), config.huberDeltaM)
+                    val w = huberWeight(abs(rPlane), iterHuber)
                     // J_plane = [(p_c x n)^T, n^T]
                     jRow[0] = pcy * nz - pcz * ny
                     jRow[1] = pcz * nx - pcx * nz
@@ -306,7 +391,7 @@ object LaserIcp {
                     residuals.add(dist * 1000.0)
                 }
                 // Point-to-point term (primary when no normal, gentle stabilizer on planes).
-                val wPt = (if (usePlane) config.pointToPointWeight else 1.0) * huberWeight(dist, config.huberDeltaM)
+                val wPt = (if (usePlane) config.pointToPointWeight else 1.0) * huberWeight(dist, iterHuber)
                 if (wPt > 0.0) {
                     // x row: d(px)/d(w, t) = [0, pcz, -pcy, 1, 0, 0]
                     jRow[0] = 0.0; jRow[1] = pcz; jRow[2] = -pcy; jRow[3] = 1.0; jRow[4] = 0.0; jRow[5] = 0.0
@@ -326,12 +411,69 @@ object LaserIcp {
             if (iter == 0) initialMedMm = medMm
             finalMedMm = medMm
 
+            // Optional quadratic prior toward initialPose around the source centroid: prevents
+            // unconstrained lateral slide on flat walls while letting strong normal constraints win.
+            if (config.priorWeightRot > 0.0) {
+                val vx = 0.5 * (dR[7] - dR[5])
+                val vy = 0.5 * (dR[2] - dR[6])
+                val vz = 0.5 * (dR[3] - dR[1])
+                val sinTh = sqrt(vx * vx + vy * vy + vz * vz)
+                val cosTh = ((dR[0] + dR[4] + dR[8] - 1.0) * 0.5).coerceIn(-1.0, 1.0)
+                val th = atan2(sinTh, cosTh)
+                val wx: Double; val wy: Double; val wz: Double
+                if (sinTh > 1e-7) {
+                    val sc = th / sinTh
+                    wx = vx * sc
+                    wy = vy * sc
+                    wz = vz * sc
+                } else if (cosTh > 0.0) {
+                    wx = vx
+                    wy = vy
+                    wz = vz
+                } else {
+                    val ax = sqrt(((dR[0] + 1.0) * 0.5).coerceAtLeast(0.0))
+                    val ay = sqrt(((dR[4] + 1.0) * 0.5).coerceAtLeast(0.0))
+                    val az = sqrt(((dR[8] + 1.0) * 0.5).coerceAtLeast(0.0))
+                    val sy = if (dR[1] + dR[3] < 0.0) -ay else ay
+                    val sz = if (dR[2] + dR[6] < 0.0) -az else az
+                    val aLen = sqrt(ax * ax + sy * sy + sz * sz).coerceAtLeast(1e-12)
+                    wx = th * ax / aLen
+                    wy = th * sy / aLen
+                    wz = th * sz / aLen
+                }
+                val wr = config.priorWeightRot
+                hMat[0] += wr; gVec[0] -= wr * wx
+                hMat[7] += wr; gVec[1] -= wr * wy
+                hMat[14] += wr; gVec[2] -= wr * wz
+            }
+            if (config.priorWeightTrans > 0.0) {
+                // Centroid displacement from initialPose: cx - c0x, cy - c0y, cz - c0z.
+                val wt = config.priorWeightTrans
+                hMat[21] += wt; gVec[3] -= wt * (cx - c0x)
+                hMat[28] += wt; gVec[4] -= wt * (cy - c0y)
+                hMat[35] += wt; gVec[5] -= wt * (cz - c0z)
+            }
+
             // Levenberg-Marquardt damping for numerical stability.
             for (d in 0 until 6) hMat[d * 6 + d] += 1e-4
             val xi = solveSymmetric6x6(hMat, gVec) ?: break
-            val wNorm = sqrt(xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2])
-            val tNorm = sqrt(xi[3] * xi[3] + xi[4] * xi[4] + xi[5] * xi[5])
+            var wNorm = sqrt(xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2])
+            var tNorm = sqrt(xi[3] * xi[3] + xi[4] * xi[4] + xi[5] * xi[5])
             if (!wNorm.isFinite() || !tNorm.isFinite()) break
+
+            // Trust-region clamp per Gauss-Newton step so coarse iterations never overshoot/flip.
+            val maxWStep = 0.14 // ~8 deg per iteration
+            val maxTStep = 0.025 // 25 mm per iteration
+            if (wNorm > maxWStep) {
+                val s = maxWStep / wNorm
+                xi[0] *= s; xi[1] *= s; xi[2] *= s
+                wNorm = maxWStep
+            }
+            if (tNorm > maxTStep) {
+                val s = maxTStep / tNorm
+                xi[3] *= s; xi[4] *= s; xi[5] *= s
+                tNorm = maxTStep
+            }
 
             // Apply incremental step around centroid c: p'' = R_step * (p' - c) + c + t_step.
             val rStep = rodrigues(xi[0], xi[1], xi[2])
@@ -343,7 +485,7 @@ object LaserIcp {
                 rStep[6] * dtMinusC[0] + rStep[7] * dtMinusC[1] + rStep[8] * dtMinusC[2] + cz + xi[5],
             )
 
-            if (iter >= coarseIters && wNorm < 1e-4 && tNorm < 1e-5) break
+            if (iter >= preFineIters && wNorm < 1e-4 && tNorm < 1e-5) break
         }
 
         val overlap = lastInliers.toDouble() / validSrc
@@ -351,7 +493,8 @@ object LaserIcp {
         val corrTrans = translationDeltaM(initialPose, refined)
         val corrRot = rotationDeltaDeg(initialPose, refined)
 
-        // Re-evaluate final median residual at the converged pose.
+        // Re-evaluate final median residual at the converged pose using the exact same
+        // normal-compatibility and frontier-skip rules used during ICP iterations (P1-47).
         if (lastInliers >= config.minInliers) {
             residuals.clear()
             var finalInliers = 0
@@ -360,29 +503,46 @@ object LaserIcp {
                 val px = dR[0] * ox + dR[1] * oy + dR[2] * oz + dt[0]
                 val py = dR[3] * ox + dR[4] * oy + dR[5] * oz + dt[1]
                 val pz = dR[6] * ox + dR[7] * oy + dR[8] * oz + dt[2]
-                val tid = target.findNearest(px, py, pz, config.maxCorrDistM)
+                val tid = if (initHasNormal != null && initHasNormal[i] && initWorldNormals != null) {
+                    val onx = initWorldNormals[i * 3]
+                    val ony = initWorldNormals[i * 3 + 1]
+                    val onz = initWorldNormals[i * 3 + 2]
+                    val snx = dR[0] * onx + dR[1] * ony + dR[2] * onz
+                    val sny = dR[3] * onx + dR[4] * ony + dR[5] * onz
+                    val snz = dR[6] * onx + dR[7] * ony + dR[8] * onz
+                    target.findNearestCompatible(
+                        px, py, pz, snx, sny, snz,
+                        hasSrcNormal = true, maxDistM = config.maxCorrDistM, minNormalDot = 0.25,
+                    )
+                } else {
+                    target.findNearest(px, py, pz, config.maxCorrDistM)
+                }
                 if (tid < 0) continue
+                val usePlane = target.hasNormal(tid)
+                if (!usePlane && config.pointToPointWeight <= 0.0 && config.priorWeightTrans > 0.0) {
+                    continue
+                }
                 finalInliers++
                 val ex = px - target.pointX(tid); val ey = py - target.pointY(tid); val ez = pz - target.pointZ(tid)
-                val err = if (target.hasNormal(tid)) {
+                val err = if (usePlane) {
                     abs(target.normalX(tid) * ex + target.normalY(tid) * ey + target.normalZ(tid) * ez)
                 } else sqrt(ex * ex + ey * ey + ez * ez)
                 residuals.add(err * 1000.0)
             }
             lastInliers = finalInliers
-            if (residuals.isNotEmpty()) finalMedMm = median(residuals)
+            finalMedMm = if (residuals.isNotEmpty()) median(residuals) else Double.NaN
         }
 
         val finalOverlap = lastInliers.toDouble() / validSrc
         val reason = when {
             lastInliers < config.minInliers -> "too few correspondences ($lastInliers/${config.minInliers})"
-            finalOverlap < config.minOverlapFraction -> String.format("low overlap (%.0f%%)", finalOverlap * 100.0)
+            finalOverlap < config.minOverlapFraction -> String.format(Locale.US, "low overlap (%.0f%%)", finalOverlap * 100.0)
             !finalMedMm.isFinite() || finalMedMm > config.maxMedianResidualMm ->
-                String.format("residual too high (%.1f mm)", finalMedMm)
+                String.format(Locale.US, "residual too high (%.1f mm)", finalMedMm)
             corrTrans > config.maxCorrectionTranslationM ->
-                String.format("translation jump too large (%.1f mm)", corrTrans * 1000.0)
+                String.format(Locale.US, "translation jump too large (%.1f mm)", corrTrans * 1000.0)
             corrRot > config.maxCorrectionRotationDeg ->
-                String.format("rotation jump too large (%.1f deg)", corrRot)
+                String.format(Locale.US, "rotation jump too large (%.1f deg)", corrRot)
             else -> "ok"
         }
         val accepted = reason == "ok"

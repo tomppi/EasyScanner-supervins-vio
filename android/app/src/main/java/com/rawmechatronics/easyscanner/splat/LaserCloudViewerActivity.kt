@@ -16,6 +16,8 @@ import java.nio.ByteOrder
  */
 class LaserCloudViewerActivity : Activity() {
 
+    private var cloudView: CloudView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val rawPath = intent.getStringExtra(EXTRA_PATH)
@@ -28,6 +30,7 @@ class LaserCloudViewerActivity : Activity() {
         val label = intent.getStringExtra(EXTRA_TITLE) ?: file.name
         val root = FrameLayout(this)
         val view = CloudView(this)
+        cloudView = view
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         val bar = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -41,6 +44,7 @@ class LaserCloudViewerActivity : Activity() {
         Thread {
             val cloud = try { load(file) } catch (_: Exception) { null }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (cloud == null) {
                     bar.text = "$label - could not read"
                 } else {
@@ -49,6 +53,16 @@ class LaserCloudViewerActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        cloudView?.onResume()
+    }
+
+    override fun onPause() {
+        cloudView?.onPause()
+        super.onPause()
     }
 
     private fun load(file: File): PlyCloud? = when (file.extension.lowercase()) {
@@ -62,8 +76,8 @@ class LaserCloudViewerActivity : Activity() {
         val bytes = file.readBytes()
         if (bytes.size < 32) return null
         val n = bytes.size / 32
-        val stride = maxOf(1, n / MAX_POINTS)
-        val keep = (n + stride - 1) / stride
+        val stride = if (n <= MAX_POINTS) 1 else ((n.toLong() + MAX_POINTS.toLong() - 1L) / MAX_POINTS.toLong()).toInt().coerceAtLeast(1)
+        val keep = ((n.toLong() + stride.toLong() - 1L) / stride.toLong()).toInt()
         val xyz = FloatArray(keep * 3)
         val rgb = ByteArray(keep * 3)
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -72,10 +86,11 @@ class LaserCloudViewerActivity : Activity() {
         while (i < n && k < keep) {
             val o = i * 32
             val x = bb.getFloat(o); val y = bb.getFloat(o + 4); val z = bb.getFloat(o + 8)
-            // our .splat is Y-up; CloudView is Z-up: (x, z, y)
+            // .splat is right-handed COLMAP Y-down; CloudView is right-handed Z-up:
+            // exact det = +1 inverse (sx, +sz, -sy).
             xyz[k * 3] = x
             xyz[k * 3 + 1] = z
-            xyz[k * 3 + 2] = y
+            xyz[k * 3 + 2] = -y
             rgb[k * 3] = bytes[o + 24]
             rgb[k * 3 + 1] = bytes[o + 25]
             rgb[k * 3 + 2] = bytes[o + 26]

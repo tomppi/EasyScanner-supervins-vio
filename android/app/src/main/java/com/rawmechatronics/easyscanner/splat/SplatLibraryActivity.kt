@@ -48,11 +48,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -454,9 +456,14 @@ class SplatLibraryActivity : ComponentActivity() {
                 text = { Text("Delete ${target.displayName} from app storage?") },
                 confirmButton = {
                     TextButton(onClick = {
-                        SplatLibrary.delete(this@SplatLibraryActivity, target.file)
+                        val toDelete = target
                         deleteTarget = null
-                        reload()
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                SplatLibrary.delete(this@SplatLibraryActivity, toDelete.file)
+                            }
+                            reload()
+                        }
                     }) { Text("Delete") }
                 },
                 dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
@@ -471,9 +478,16 @@ class SplatLibraryActivity : ComponentActivity() {
                 text = { Text("Delete ${target.id} ($mb) including its captured images, masks, and exports?") },
                 confirmButton = {
                     TextButton(onClick = {
-                        target.dir.deleteRecursively()
+                        val toDelete = target
                         deleteSessionTarget = null
-                        reload()
+                        statusBanner = "Deleting ${toDelete.id}…"
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                toDelete.dir.deleteRecursively()
+                            }
+                            statusBanner = if (ok) "Deleted ${toDelete.id}" else "Could not fully delete ${toDelete.id}"
+                            reload()
+                        }
                     }) { Text("Delete") }
                 },
                 dismissButton = { TextButton(onClick = { deleteSessionTarget = null }) { Text("Cancel") } },
@@ -671,7 +685,7 @@ class SplatLibraryActivity : ComponentActivity() {
                                 Text("Redo / Mask")
                             }
                             OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_FUSE) }) {
-                                Text("Re-mesh STL")
+                                Text("Fuse Cloud (.ply)")
                             }
                         } else if (session.kind == ScanKind.SPLAT_ONLY && session.reconstructed) {
                             Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_TRAIN) }) {
@@ -709,6 +723,7 @@ class SplatLibraryActivity : ComponentActivity() {
         onDismiss: () -> Unit,
     ) {
         var s by remember { mutableStateOf(current) }
+        var voxelPresetRev by remember { mutableIntStateOf(0) }
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text("Pipeline settings") },
@@ -737,17 +752,31 @@ class SplatLibraryActivity : ComponentActivity() {
                         for (preset in listOf(0.5f, 1.0f, 1.5f)) {
                             val selected = kotlin.math.abs(s.fusionVoxelMm - preset) < 0.05f
                             if (selected) {
-                                Button(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
+                                Button(
+                                    onClick = {
+                                        s = s.copy(fusionVoxelMm = preset)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
                                     Text("${preset}mm")
                                 }
                             } else {
-                                TextButton(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
+                                TextButton(
+                                    onClick = {
+                                        s = s.copy(fusionVoxelMm = preset)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
                                     Text("${preset}mm")
                                 }
                             }
                         }
                     }
-                    SettingsNumberField("Fusion voxel (mm)", s.fusionVoxelMm) { s = s.copy(fusionVoxelMm = it.coerceIn(0.4f, 6.0f)) }
+                    SettingsNumberField("Fusion voxel (mm)", s.fusionVoxelMm, resetKey = voxelPresetRev) {
+                        s = s.copy(fusionVoxelMm = it.coerceIn(0.4f, 6.0f))
+                    }
                     Text("Cross3DGS training (Vulkan)", style = MaterialTheme.typography.titleSmall)
                     SettingsNumberField("Steps", s.trainSteps.toFloat()) { s = s.copy(trainSteps = it.toInt().coerceIn(100, 100000)) }
                     SettingsNumberField("Max splats", s.maxSplats.toFloat()) { s = s.copy(maxSplats = it.toInt().coerceIn(1000, 2_000_000)) }
@@ -765,18 +794,33 @@ class SplatLibraryActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun SettingsNumberField(label: String, value: Float, onChange: (Float) -> Unit) {
-        val initial = if (value == value.toInt().toFloat()) value.toInt().toString() else value.toString()
-        var textValue by remember(value) { mutableStateOf(initial) }
+    private fun SettingsNumberField(
+        label: String,
+        value: Float,
+        resetKey: Any = Unit,
+        onChange: (Float) -> Unit,
+    ) {
+        fun formatNum(v: Float): String = if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString()
+        var textValue by remember(resetKey) { mutableStateOf(formatNum(value)) }
+        var hadFocus by remember { mutableStateOf(false) }
         OutlinedTextField(
             value = textValue,
             onValueChange = { input ->
                 textValue = input
-                input.toFloatOrNull()?.let(onChange)
+                input.trim().toFloatOrNull()?.takeIf { it.isFinite() }?.let(onChange)
             },
             label = { Text(label) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { state ->
+                    if (state.isFocused) {
+                        hadFocus = true
+                    } else if (hadFocus) {
+                        hadFocus = false
+                        textValue = formatNum(value)
+                    }
+                },
         )
     }
 
@@ -808,7 +852,13 @@ class SplatLibraryActivity : ComponentActivity() {
                         PointCloudToMeshConverter.DetailPreset.entries.forEach { preset ->
                             FilterChip(
                                 selected = meshDetail == preset,
-                                onClick = { if (!meshing) meshDetail = preset },
+                                onClick = {
+                                    if (!meshing && meshDetail != preset) {
+                                        meshDetail = preset
+                                        meshResult = null
+                                        meshError = null
+                                    }
+                                },
                                 label = { Text(preset.label) },
                             )
                         }
@@ -816,7 +866,13 @@ class SplatLibraryActivity : ComponentActivity() {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
                             checked = meshCleanFloaters,
-                            onCheckedChange = { if (!meshing) meshCleanFloaters = it },
+                            onCheckedChange = { checked ->
+                                if (!meshing && meshCleanFloaters != checked) {
+                                    meshCleanFloaters = checked
+                                    meshResult = null
+                                    meshError = null
+                                }
+                            },
                         )
                         Text("Remove floaters & outliers")
                     }

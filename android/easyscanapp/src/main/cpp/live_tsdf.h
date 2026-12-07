@@ -10,7 +10,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -61,7 +60,7 @@ struct Camera {
         if (!std::isfinite(xc) || !std::isfinite(yc) || !std::isfinite(zc) || zc <= 1e-6) return false;
         double x = xc / zc, y = yc / zc;
         double r2 = x * x + y * y;
-        if (!std::isfinite(r2) || r2 > 4.0) return false;
+        if (!std::isfinite(r2) || r2 > maxMonotonicR * maxMonotonicR) return false;
         double rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
         double xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
         double yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
@@ -348,6 +347,7 @@ public:
             buildPuzzleOccupancyLocked(pose, cam, rawDepth, scale, offset, occ);
         }
         const double trunc = trunc_;
+        const int halo = std::max(1, static_cast<int>(std::ceil(trunc_ * invVoxel_)));
         const int allocStride = std::max(2, stride);
         std::unordered_set<VoxelBlock*> touched;
         touched.reserve(1024);
@@ -371,15 +371,13 @@ public:
                 int gx = static_cast<int>(std::floor(wx * invVoxel_));
                 int gyv = static_cast<int>(std::floor(wy * invVoxel_));
                 int gz = static_cast<int>(std::floor(wz * invVoxel_));
-                int bx = floorDiv8(gx), by = floorDiv8(gyv), bz = floorDiv8(gz);
-                int lx = floorMod8(gx), ly = floorMod8(gyv), lz = floorMod8(gz);
-                int dx0 = lx <= 2 ? -1 : 0, dx1 = lx >= kBlockDim - 3 ? 1 : 0;
-                int dy0 = ly <= 2 ? -1 : 0, dy1 = ly >= kBlockDim - 3 ? 1 : 0;
-                int dz0 = lz <= 2 ? -1 : 0, dz1 = lz >= kBlockDim - 3 ? 1 : 0;
-                for (int dz = dz0; dz <= dz1; ++dz)
-                    for (int dy = dy0; dy <= dy1; ++dy)
-                        for (int dx = dx0; dx <= dx1; ++dx) {
-                            if (VoxelBlock* b = getOrCreate(bx + dx, by + dy, bz + dz)) touched.insert(b);
+                int bx0 = floorDiv8(gx - halo), bx1 = floorDiv8(gx + halo);
+                int by0 = floorDiv8(gyv - halo), by1 = floorDiv8(gyv + halo);
+                int bz0 = floorDiv8(gz - halo), bz1 = floorDiv8(gz + halo);
+                for (int bz = bz0; bz <= bz1; ++bz)
+                    for (int by = by0; by <= by1; ++by)
+                        for (int bx = bx0; bx <= bx1; ++bx) {
+                            if (VoxelBlock* b = getOrCreate(bx, by, bz)) touched.insert(b);
                         }
             }
         }
@@ -408,7 +406,7 @@ public:
                         float dRaw = sampleDepthBilinear(rawDepth, u, v, cam);
                         if (!(dRaw > 0.0f) || !std::isfinite(dRaw)) continue;
                         double dMetric = dRaw * scale + offset;
-                        if (dMetric > maxDepth_) continue;
+                        if (!std::isfinite(dMetric) || dMetric <= 0.08 || dMetric > maxDepth_) continue;
                         double sdf = dMetric - zc;
                         if (sdf < -trunc || sdf > trunc) continue;
                         float tsdfSample = std::clamp(static_cast<float>(sdf / trunc), -1.0f, 1.0f);
@@ -463,6 +461,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         if (!depthM || w <= 0 || h <= 0) return 0;
         const double trunc = trunc_;
+        const int halo = std::max(1, static_cast<int>(std::ceil(trunc_ * invVoxel_)));
         const int step = std::max(1, stride);
         std::unordered_set<VoxelBlock*> touched;
         touched.reserve(512);
@@ -477,22 +476,20 @@ public:
                 float z = depthM[pIdx];
                 if (!(z > 0.08f) || !std::isfinite(z) || z > maxDepth_) continue;
                 ++validPx;
-                double rx = (x - cam.cx) / cam.fx;
-                double ry = (y - cam.cy) / cam.fy;
+                double rx, ry;
+                cam.undistort(static_cast<double>(x), static_cast<double>(y), rx, ry);
                 double wx, wy, wz;
                 pose.cameraToWorld(rx * z, ry * z, z, wx, wy, wz);
                 int gx = static_cast<int>(std::floor(wx * invVoxel_));
                 int gy = static_cast<int>(std::floor(wy * invVoxel_));
                 int gz = static_cast<int>(std::floor(wz * invVoxel_));
-                int bx = floorDiv8(gx), by = floorDiv8(gy), bz = floorDiv8(gz);
-                int lx = floorMod8(gx), ly = floorMod8(gy), lz = floorMod8(gz);
-                int dx0 = lx <= 2 ? -1 : 0, dx1 = lx >= kBlockDim - 3 ? 1 : 0;
-                int dy0 = ly <= 2 ? -1 : 0, dy1 = ly >= kBlockDim - 3 ? 1 : 0;
-                int dz0 = lz <= 2 ? -1 : 0, dz1 = lz >= kBlockDim - 3 ? 1 : 0;
-                for (int dz = dz0; dz <= dz1; ++dz)
-                    for (int dy = dy0; dy <= dy1; ++dy)
-                        for (int dx = dx0; dx <= dx1; ++dx) {
-                            if (VoxelBlock* b = getOrCreate(bx + dx, by + dy, bz + dz)) touched.insert(b);
+                int bx0 = floorDiv8(gx - halo), bx1 = floorDiv8(gx + halo);
+                int by0 = floorDiv8(gy - halo), by1 = floorDiv8(gy + halo);
+                int bz0 = floorDiv8(gz - halo), bz1 = floorDiv8(gz + halo);
+                for (int bz = bz0; bz <= bz1; ++bz)
+                    for (int by = by0; by <= by1; ++by)
+                        for (int bx = bx0; bx <= bx1; ++bx) {
+                            if (VoxelBlock* b = getOrCreate(bx, by, bz)) touched.insert(b);
                         }
             }
         }
@@ -510,15 +507,15 @@ public:
                         double xc, yc, zc;
                         pose.worldToCamera(wx, wy, wz, xc, yc, zc);
                         if (zc <= 0.08 || zc > maxDepth_ + trunc) continue;
-                        double u = cam.fx * (xc / zc) + cam.cx;
-                        double v = cam.fy * (yc / zc) + cam.cy;
+                        double u, v;
+                        if (!cam.project(xc, yc, zc, u, v)) continue;
                         int px = static_cast<int>(std::lround(u));
                         int py = static_cast<int>(std::lround(v));
                         if (px < 0 || px >= w || py < 0 || py >= h) continue;
                         int pIdx = py * w + px;
                         if (validMask && validMask[pIdx] == 0) continue;
                         float dMetric = depthM[pIdx];
-                        if (!(dMetric > 0.08f) || dMetric > maxDepth_) continue;
+                        if (!std::isfinite(dMetric) || !(dMetric > 0.08f) || dMetric > maxDepth_) continue;
                         double sdf = dMetric - zc;
                         if (sdf < -trunc || sdf > trunc) continue;
                         int vIdx = localIdx(lx, ly, lz);
@@ -664,7 +661,11 @@ public:
             double nx = p[3], ny = p[4], nz = p[5];
             if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) continue;
             if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) continue;
-            if (std::abs(px) > maxDepth_ || std::abs(py) > maxDepth_ || std::abs(pz) > maxDepth_) continue;
+            // Bound world coordinates to the 20-bit packEdgeKey voxel range (±500k voxels)
+            // instead of origin-centered maxDepth_ so off-origin VIO/COLMAP clouds never clip.
+            if (std::abs(px) * invVoxel_ > 500000.0 ||
+                std::abs(py) * invVoxel_ > 500000.0 ||
+                std::abs(pz) * invVoxel_ > 500000.0) continue;
             double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
             if (nl < 1e-4) continue;
             nx /= nl; ny /= nl; nz /= nl;
@@ -722,7 +723,7 @@ public:
                                 uint64_t bkey = packBlockKey(blk->bx, blk->by, blk->bz);
                                 auto& bn = blockNormals_[bkey];
                                 if (!bn) bn = normalPool_.emplace();
-                                float nEffW = triW * pointWeight;
+                                float nEffW = effW;
                                 bn->nx[vIdx] += static_cast<float>(nx) * nEffW;
                                 bn->ny[vIdx] += static_cast<float>(ny) * nEffW;
                                 bn->nz[vIdx] += static_cast<float>(nz) * nEffW;
@@ -1301,8 +1302,8 @@ public:
             "TrioSlicer Laser+MVS TSDF (%s, blocks=%d, laser=%d)",
             toMillimetres ? "mm" : "m", m.activeBlocks, m.laserBlocks);
         out.write(hdr, 80);
-        uint32_t triCount = static_cast<uint32_t>(fc);
-        out.write(reinterpret_cast<const char*>(&triCount), 4);
+        uint32_t emitted = 0;
+        out.write(reinterpret_cast<const char*>(&emitted), 4);
         const float s = toMillimetres ? 1000.0f : 1.0f;
         std::vector<uint8_t> chunk;
         chunk.reserve(65536);
@@ -1322,27 +1323,27 @@ public:
             float ny = e1z * e2x - e1x * e2z;
             float nz = e1x * e2y - e1y * e2x;
             float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
-            if (nl > 1e-12f) { nx /= nl; ny /= nl; nz /= nl; } else { nx = 0; ny = 0; nz = 1; }
-            // Align triangle winding with outward TSDF vertex normals so slicers see positive volume.
-            float vnx = a.nx + b.nx + c.nx, vny = a.ny + b.ny + c.ny, vnz = a.nz + b.nz + c.nz;
-            const bool flip = (nx * vnx + ny * vny + nz * vnz) < 0.0f;
-            if (flip) { nx = -nx; ny = -ny; nz = -nz; }
-            const GpuVertex& v1 = flip ? c : b;
-            const GpuVertex& v2 = flip ? b : c;
+            if (!std::isfinite(nl) || nl <= 1e-12f) continue;
+            nx /= nl; ny /= nl; nz /= nl;
+            // Preserve manifold outward CCW winding directly from Marching Cubes / Dual Contouring.
             float f12[12] = {
                 nx, ny, nz,
                 a.x * s, a.y * s, a.z * s,
-                v1.x * s, v1.y * s, v1.z * s,
-                v2.x * s, v2.y * s, v2.z * s,
+                b.x * s, b.y * s, b.z * s,
+                c.x * s, c.y * s, c.z * s,
             };
             const uint8_t* fp = reinterpret_cast<const uint8_t*>(f12);
             chunk.insert(chunk.end(), fp, fp + 48);
             chunk.push_back(0);
             chunk.push_back(0);
+            ++emitted;
             if (chunk.size() >= 64000) flushChunk();
         }
         flushChunk();
-        return out.good() ? static_cast<int>(fc) : -1;
+        out.seekp(80);
+        out.write(reinterpret_cast<const char*>(&emitted), 4);
+        out.flush();
+        return out.good() ? static_cast<int>(emitted) : -1;
     }
 
 private:
@@ -1444,11 +1445,19 @@ private:
     void markDirtyAround(VoxelBlock* blk, int lx, int ly, int lz) {
         blk->dirty = true;
         dirtyVersion_++;
-        int mx = lx == 0 ? -1 : 0, my = ly == 0 ? -1 : 0, mz = lz == 0 ? -1 : 0;
-        if (mx == 0 && my == 0 && mz == 0) return;
-        for (int dz = mz; dz <= 0; ++dz)
-            for (int dy = my; dy <= 0; ++dy)
-                for (int dx = mx; dx <= 0; ++dx) {
+        // Central-difference gradientLocked(gx +- 1) needs neighbor -1 when l <= 1
+        // (cx = 8 in blk - 1 reads l = 0 and its +1 gradient reads l = 1) and
+        // neighbor +1 when l == kBlockDim - 1 (lx = 0 in blk + 1 reads l = 7).
+        const int dx0 = (lx <= 1) ? -1 : 0;
+        const int dx1 = (lx == kBlockDim - 1) ? 1 : 0;
+        const int dy0 = (ly <= 1) ? -1 : 0;
+        const int dy1 = (ly == kBlockDim - 1) ? 1 : 0;
+        const int dz0 = (lz <= 1) ? -1 : 0;
+        const int dz1 = (lz == kBlockDim - 1) ? 1 : 0;
+        if (dx0 == 0 && dx1 == 0 && dy0 == 0 && dy1 == 0 && dz0 == 0 && dz1 == 0) return;
+        for (int dz = dz0; dz <= dz1; ++dz)
+            for (int dy = dy0; dy <= dy1; ++dy)
+                for (int dx = dx0; dx <= dx1; ++dx) {
                     if (dx == 0 && dy == 0 && dz == 0) continue;
                     auto it = blocks_.find(packBlockKey(blk->bx + dx, blk->by + dy, blk->bz + dz));
                     if (it != blocks_.end()) it->second->dirty = true;

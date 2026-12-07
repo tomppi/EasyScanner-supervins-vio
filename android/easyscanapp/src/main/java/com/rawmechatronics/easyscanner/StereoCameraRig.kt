@@ -69,16 +69,21 @@ data class StereoCameraRig(
 
     /**
      * Replaces factory Ultrawide intrinsics and factory `LENS_POSE_*` stereo extrinsics with
-     * Kalibr-calibrated `live_intrinsics_uw.json` and `stereo_extrinsics.json` when installed.
+     * Kalibr-calibrated `live_intrinsics_uw.json` and `stereo_extrinsics.json` when installed
+     * and matching this rig's `uwPhysicalId` / `pairKey` (legacy files omitting those fields remain accepted).
      */
     fun withCalibratedUwIntrinsics(filesDir: java.io.File): StereoCameraRig {
         var cur = this
-        VioRunner.loadCalibratedUwIntrinsics(filesDir)?.let { cal ->
-            cur = cur.copy(uwInfo = cur.uwInfo.copy(guess = cal))
+        val uwFile = java.io.File(filesDir, "live_intrinsics_uw.json")
+        if (matchesStoredCameraId(uwFile, uwPhysicalId)) {
+            VioRunner.loadCalibratedUwIntrinsics(filesDir)?.let { cal ->
+                cur = cur.copy(uwInfo = cur.uwInfo.copy(guess = cal))
+            }
+        } else {
+            logW("Ignoring live_intrinsics_uw.json: stored camera_id does not match UW '$uwPhysicalId'")
         }
-        loadCalibratedStereoExtrinsics(filesDir)?.let { ext ->
-            Log.i(
-                TAG,
+        loadCalibratedStereoExtrinsics(filesDir, expectedPairKey = pairKey)?.let { ext ->
+            logI(
                 "Loaded calibrated stereo rig extrinsics: B=%.2f mm, angle=%.2f° (replacing factory %.2f mm)".format(
                     java.util.Locale.US, ext.baselineMeters * 1000.0, ext.relativeAngleDeg, cur.baselineMm,
                 ),
@@ -96,6 +101,25 @@ data class StereoCameraRig(
     companion object {
         private const val TAG = "EasyScanner"
         private const val MIN_BASELINE_M = 0.003 // 3 mm minimum physical separation
+        const val POSE_REF_PRIMARY_CAMERA = 0 // CameraMetadata.LENS_POSE_REFERENCE_PRIMARY_CAMERA
+        const val POSE_REF_GYROSCOPE = 1      // CameraMetadata.LENS_POSE_REFERENCE_GYROSCOPE
+        const val POSE_REF_UNDEFINED = 2      // CameraMetadata.LENS_POSE_REFERENCE_UNDEFINED (API 30+)
+
+        private fun logI(msg: String) { runCatching { Log.i(TAG, msg) } }
+        private fun logW(msg: String) { runCatching { Log.w(TAG, msg) } }
+
+        /**
+         * Returns true if [file] either omits `camera_id` (backward compatibility with existing
+         * Fold5 files) or its stored `camera_id` matches [expectedCameraId].
+         */
+        internal fun matchesStoredCameraId(file: java.io.File, expectedCameraId: String?): Boolean {
+            if (!file.isFile || expectedCameraId.isNullOrBlank()) return true
+            return runCatching {
+                val j = org.json.JSONObject(file.readText())
+                val stored = j.optString("camera_id", "").trim()
+                stored.isEmpty() || stored == expectedCameraId
+            }.getOrDefault(true)
+        }
 
         /**
          * Enumerates ALL valid physical camera pairs across every back-facing
@@ -172,12 +196,20 @@ data class StereoCameraRig(
                         val uwPos = uwChar.get(CameraCharacteristics.LENS_POSE_TRANSLATION)
                         val wideRot = wideChar.get(CameraCharacteristics.LENS_POSE_ROTATION)
                         val uwRot = uwChar.get(CameraCharacteristics.LENS_POSE_ROTATION)
+                        val widePoseRef = wideChar.get(CameraCharacteristics.LENS_POSE_REFERENCE)
+                        val uwPoseRef = uwChar.get(CameraCharacteristics.LENS_POSE_REFERENCE)
+                        val poseRefValid = widePoseRef != POSE_REF_UNDEFINED &&
+                            uwPoseRef != POSE_REF_UNDEFINED &&
+                            (widePoseRef == null || uwPoseRef == null || widePoseRef == uwPoseRef)
+                        val poseRef = widePoseRef ?: uwPoseRef ?: POSE_REF_GYROSCOPE
 
-                        val factoryExt = if (uwPos != null && wideRot != null && uwRot != null) {
-                            computeExtrinsicFromAndroidPose(wideRot, widePos, uwRot, uwPos)
+                        val factoryExt = if (poseRefValid && uwPos != null && wideRot != null && uwRot != null) {
+                            computeExtrinsicFromAndroidPose(wideRot, widePos, uwRot, uwPos, poseRef)
                                 ?.takeIf { it.baselineMeters >= MIN_BASELINE_M }
                         } else null
-                        val ext = factoryExt ?: calExt ?: continue
+                        val candidatePairKey = "$logicalId:$wideId:$uwId"
+                        val matchingCalExt = calExt?.takeIf { it.pairKey == null || it.pairKey == candidatePairKey }
+                        val ext = factoryExt ?: matchingCalExt ?: continue
 
                         val wideInfo = wideInfoCache.getOrPut(wideId) {
                             try {
@@ -271,61 +303,78 @@ data class StereoCameraRig(
             val tUwFromWide: DoubleArray,
             val baselineMeters: Double,
             val relativeAngleDeg: Double,
+            val pairKey: String? = null,
         )
 
-        /** Loads Kalibr-calibrated stereo extrinsics from `files/stereo_extrinsics.json` if present. */
-        fun loadCalibratedStereoExtrinsics(filesDir: java.io.File): ExtrinsicResult? {
+        /**
+         * Loads Kalibr-calibrated stereo extrinsics from `files/stereo_extrinsics.json` if present.
+         * If the file records a `pair_key` and [expectedPairKey] is supplied, mismatched pairs are
+         * rejected; legacy files without `pair_key` remain 100% backward-compatible.
+         */
+        fun loadCalibratedStereoExtrinsics(
+            filesDir: java.io.File,
+            expectedPairKey: String? = null,
+        ): ExtrinsicResult? {
             val f = java.io.File(filesDir, "stereo_extrinsics.json")
             if (!f.isFile) return null
             return runCatching {
                 val j = org.json.JSONObject(f.readText())
-                val arrWu = j.optJSONArray("t_wide_from_uw") ?: return null
-                if (arrWu.length() < 16) return null
+                val storedPairKey = j.optString("pair_key", "").trim().takeIf { it.isNotEmpty() }
+                if (storedPairKey != null && !expectedPairKey.isNullOrBlank() && storedPairKey != expectedPairKey) {
+                    logW("Ignoring stereo_extrinsics.json for pair '$storedPairKey' (active pair '$expectedPairKey')")
+                    return@runCatching null
+                }
+                val arrWu = j.optJSONArray("t_wide_from_uw") ?: return@runCatching null
+                if (arrWu.length() < 16) return@runCatching null
                 val tWu = DoubleArray(16) { k -> arrWu.getDouble(k) }
-                if (!tWu.all(Double::isFinite)) return null
+                if (!tWu.all(Double::isFinite)) return@runCatching null
                 val tUw = invertSe3(tWu)
                 val b = sqrt(tWu[3] * tWu[3] + tWu[7] * tWu[7] + tWu[11] * tWu[11])
-                if (!b.isFinite() || b < MIN_BASELINE_M || b > 1.0) return null
+                if (!b.isFinite() || b < MIN_BASELINE_M || b > 1.0) return@runCatching null
                 val trace = (tWu[0] + tWu[5] + tWu[10]).coerceIn(-1.0, 3.0)
                 val angle = Math.toDegrees(acos(((trace - 1.0) * 0.5).coerceIn(-1.0, 1.0)))
-                ExtrinsicResult(tWu, tUw, b, angle)
+                ExtrinsicResult(tWu, tUw, b, angle, pairKey = storedPairKey)
             }.getOrNull()
         }
 
         /**
          * Computes the rigid SE(3) transform between Wide and Ultrawide in OpenCV camera axes
          * (`+X` right, `+Y` down, `+Z` forward into the scene) from Android Camera2
-         * `LENS_POSE_ROTATION` `(x, y, z, w)` and `LENS_POSE_TRANSLATION` `(x, y, z)` (metres).
+         * `LENS_POSE_ROTATION` `(x, y, z, w)` and `LENS_POSE_TRANSLATION` `(x, y, z)` (metres)
+         * following the AOSP Camera2 convention `P_c = R * (P_ref - t)`.
          *
-         * Automatically detects whether the vendor HAL's `LENS_POSE_ROTATION` already maps
-         * OpenCV camera axes (`R[:, 2].z < 0`, e.g. Samsung Fold5) or Android GL camera axes
-         * (`+Y` up, `+Z` backwards into phone, `R[:, 2].z > 0`), normalizing both to OpenCV axes.
+         * Returns null when [poseReference] is [POSE_REF_UNDEFINED]. For [POSE_REF_GYROSCOPE],
+         * automatically detects Android GL camera axes (`R[2,2] > 0`, `+Y` up / `+Z` backwards)
+         * vs OpenCV camera axes (`R[2,2] <= 0`, e.g. Samsung Fold5) and pre-multiplies by
+         * `diag(1, -1, -1)` to normalize GL HALs to OpenCV axes. For [POSE_REF_PRIMARY_CAMERA],
+         * skips the `R[2,2] > 0` flip heuristic since `R_primary = I` always has `R[2,2] = +1`.
          */
         fun computeExtrinsicFromAndroidPose(
             wideRotXyzw: FloatArray,
             widePosRef: FloatArray,
             uwRotXyzw: FloatArray,
             uwPosRef: FloatArray,
+            poseReference: Int = POSE_REF_GYROSCOPE,
         ): ExtrinsicResult? {
+            if (poseReference == POSE_REF_UNDEFINED) return null
             if (wideRotXyzw.size < 4 || uwRotXyzw.size < 4 || widePosRef.size < 3 || uwPosRef.size < 3) return null
             if (!wideRotXyzw.all(Float::isFinite) || !uwRotXyzw.all(Float::isFinite) ||
                 !widePosRef.all(Float::isFinite) || !uwPosRef.all(Float::isFinite)
             ) return null
 
-            val rRefWideRaw = quatXyzwToRot3(wideRotXyzw) ?: return null
-            val rRefUwRaw = quatXyzwToRot3(uwRotXyzw) ?: return null
+            val rWideRefRaw = quatXyzwToRot3(wideRotXyzw) ?: return null
+            val rUwRefRaw = quatXyzwToRot3(uwRotXyzw) ?: return null
 
-            // Back cameras look along -Z_ref (out the back of the phone). If R * [0, 0, 1] points
-            // along +Z_ref (towards the screen), the HAL used Android GL axes (+Y up, +Z back);
-            // post-multiply by diag(1, -1, -1) to convert to OpenCV (+Y down, +Z forward).
-            val flipGlToCv = rRefWideRaw[8] > 0.0
-            val rRefWide = if (flipGlToCv) flipColsYZ(rRefWideRaw) else rRefWideRaw
-            val rRefUw = if (flipGlToCv) flipColsYZ(rRefUwRaw) else rRefUwRaw
+            // In GYROSCOPE reference, back cameras look along -Z_ref (out the back of the phone).
+            // If R_cam<-ref maps +Z_ref onto +Z_cam (r[8] > 0), the HAL used Android GL camera axes
+            // (+Y up, +Z back); pre-multiply by diag(1, -1, -1) to convert to OpenCV (+Y down, +Z forward).
+            val flipGlToCv = (poseReference != POSE_REF_PRIMARY_CAMERA) && (rWideRefRaw[8] > 0.0)
+            val rWideRef = if (flipGlToCv) flipRowsYZ(rWideRefRaw) else rWideRefRaw
+            val rUwRef = if (flipGlToCv) flipRowsYZ(rUwRefRaw) else rUwRefRaw
 
-            // X_ref = R_ref_wide * X_wide + t_ref_wide = R_ref_uw * X_uw + t_ref_uw
-            // => X_wide = R_ref_wide^T * R_ref_uw * X_uw + R_ref_wide^T * (t_ref_uw - t_ref_wide)
-            val rWideRef = transpose3(rRefWide)
-            val rWideUw = mul3(rWideRef, rRefUw)
+            // AOSP Camera2 spec: P_wide = R_w * (P_ref - t_w), P_uw = R_u * (P_ref - t_u)
+            // => P_wide = (R_w * R_u^T) * P_uw + R_w * (t_u - t_w)
+            val rWideUw = mul3(rWideRef, transpose3(rUwRef))
             val dRef = doubleArrayOf(
                 uwPosRef[0].toDouble() - widePosRef[0].toDouble(),
                 uwPosRef[1].toDouble() - widePosRef[1].toDouble(),
@@ -411,10 +460,10 @@ data class StereoCameraRig(
             )
         }
 
-        private fun flipColsYZ(r: DoubleArray): DoubleArray = doubleArrayOf(
-            r[0], -r[1], -r[2],
-            r[3], -r[4], -r[5],
-            r[6], -r[7], -r[8],
+        private fun flipRowsYZ(r: DoubleArray): DoubleArray = doubleArrayOf(
+            r[0], r[1], r[2],
+            -r[3], -r[4], -r[5],
+            -r[6], -r[7], -r[8],
         )
 
         fun transpose3(r: DoubleArray): DoubleArray = doubleArrayOf(

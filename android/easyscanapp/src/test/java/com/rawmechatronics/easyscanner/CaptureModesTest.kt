@@ -164,4 +164,49 @@ class CaptureModesTest {
         assertTrue(json.contains("\"height\": 1536"))
         assertEquals(2, SessionExport.photoCount(dir))
     }
+
+    @Test
+    fun unifiedCalibrateStepAndFocusModeResolutionAreConsistent() {
+        val w = Wizard()
+        val partial = Readiness(boardConfirmed = true, focusLocked = true, calibrated = true, planeReady = false)
+        val ready = Readiness(boardConfirmed = true, focusLocked = true, calibrated = true, planeReady = true)
+
+        assertFalse(partial.done(Step.CALIBRATE))
+        assertTrue(ready.done(Step.CALIBRATE))
+        assertTrue(w.open(Step.CALIBRATE, partial))
+        assertEquals(Step.CALIBRATE, w.step)
+        assertEquals(Step.CALIBRATE, w.update(partial))
+        assertTrue(partial.isCalibStep(Step.CALIBRATE))
+        assertFalse(partial.isCalibStep(Step.FUSION))
+
+        // FocusMode single source of truth: explicit pref wins, legacy prefs migrate deterministically.
+        assertEquals(
+            AppSettings.FocusMode.LOCKED,
+            AppSettings.FocusMode.fromPref("locked", manualFocus = false, boxAf = true, focusSweep = true),
+        )
+        assertEquals(
+            AppSettings.FocusMode.LIVE_LASER_AF,
+            AppSettings.FocusMode.fromPref("laser_af", manualFocus = true, boxAf = false, focusSweep = false),
+        )
+        assertEquals(
+            AppSettings.FocusMode.BOX_AF,
+            AppSettings.FocusMode.fromPref(null, manualFocus = true, boxAf = true, focusSweep = false),
+        )
+        assertEquals(
+            AppSettings.FocusMode.FOCUS_SWEEP,
+            AppSettings.FocusMode.fromPref(null, manualFocus = false, boxAf = false, focusSweep = true),
+        )
+        assertEquals(
+            AppSettings.FocusMode.LOCKED,
+            AppSettings.FocusMode.fromPref(null, manualFocus = true, boxAf = false, focusSweep = false),
+        )
+        assertEquals(
+            AppSettings.CalibWorkflow.BOARD_FREE,
+            AppSettings.CalibWorkflow.fromPref(null, stereoRigEnabled = true),
+        )
+        assertEquals(
+            AppSettings.CalibWorkflow.BOARD_GUIDED,
+            AppSettings.CalibWorkflow.fromPref(null, stereoRigEnabled = false),
+        )
+    }
 }

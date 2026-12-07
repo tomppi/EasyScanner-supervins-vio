@@ -99,7 +99,9 @@ object Cross3dgsCheckpoint {
             val logit = bb.getFloat(base + oOpac)
             if (!logit.isFinite()) return DEFAULT_LINEAR_OPACITY
             val alpha = 1.0f / (1.0f + exp(-logit.coerceIn(-12f, 12f)))
-            return alpha.coerceIn(0.05f, 0.99f)
+            // Preserve trained/EGSplat-attenuated low opacities (down to 0.001) without clamping
+            // faint splats back up into visible 0.05 haze while staying safely inside (0, 1).
+            return alpha.coerceIn(0.001f, 0.995f)
         }
 
         out.parentFile?.mkdirs()

@@ -64,10 +64,16 @@ class LiveMeshController(
     )
 
     private class PendingMvsLaser(
-        val tsdfHandle: Long,
-        val generation: Int,
+        val session: MvsSession,
         val pose: RigidPose,
         val laserCamM: FloatArray,
+    )
+
+    private data class MvsSession(
+        val mvsHandle: Long,
+        val tsdfHandle: Long,
+        val generation: Int,
+        val startedWallMs: Long,
     )
 
     private val main = Handler(Looper.getMainLooper())
@@ -104,10 +110,10 @@ class LiveMeshController(
     @Volatile private var lastIcpSummary = ""
     @Volatile private var metricLaserScaled = false
     @Volatile private var da3WarmedUp = false
+    @Volatile private var consecutiveDa3Failures = 0
 
-    // Native Coarse Plane-Sweep MVS + direct TSDF handles (used when depthSource == DepthSource.MVS).
-    @Volatile private var mvsHandle: Long = 0L
-    @Volatile private var mvsTsdfHandle: Long = 0L
+    // Atomic native Coarse Plane-Sweep MVS + direct TSDF session (used when depthSource == DepthSource.MVS).
+    @Volatile private var mvsSession: MvsSession? = null
     @Volatile private var mvsKeyframeCount: Int = 0
     @Volatile private var stereoFusedCount: Int = 0
     @Volatile private var lastStereoFuseMs: Long = 0L
@@ -130,7 +136,8 @@ class LiveMeshController(
     @Volatile var featureProvider: (() -> FloatArray?)? = null
     /** Latest 4x4 row-major 3D tag constellation pose (world->camera, metres). */
     @Volatile var tagPoseProvider: (() -> DoubleArray?)? = null
-    private var lastGoodPoseCentre: DoubleArray? = null
+    @Volatile private var lastGoodPoseCentre: DoubleArray? = null
+    private val lifecycleLock = Any()
 
     fun start(mode: PoseMode) {
         poseMode = mode
@@ -141,16 +148,18 @@ class LiveMeshController(
     }
 
     private fun warmUpDa3IfNeeded() {
-        if (da3WarmedUp) return
+        if (da3WarmedUp || npuExec.isShutdown) return
         da3WarmedUp = true
-        npuExec.execute {
-            runCatching { npuSession.warmUp() }
-            // Separate QNN LighterGlue engine for patch matching; 64-D XFeat MNN loop index on CPU.
-            runCatching { LoopMatcher.init(ctx) }
-            runCatching {
-                LoopDb.load("xfeat64")
-                LoopDb.clear()
-                Log.i(TAG, "loop matcher=" + LoopMatcher.isReady() + " db=" + LoopDb.isLoaded())
+        runCatching {
+            npuExec.execute {
+                runCatching { npuSession.warmUp() }
+                // Separate QNN LighterGlue engine for patch matching; 64-D XFeat MNN loop index on CPU.
+                runCatching { LoopMatcher.init(ctx) }
+                runCatching {
+                    LoopDb.load("xfeat64")
+                    LoopDb.clear()
+                    Log.i(TAG, "loop matcher=" + LoopMatcher.isReady() + " db=" + LoopDb.isLoaded())
+                }
             }
         }
     }
@@ -206,39 +215,61 @@ class LiveMeshController(
 
     /** Clears all patches/submaps and seeds a fresh live mesh. */
     fun resetMap() {
-        if (!active) return
-        seedGeneration++
-        val oldMap = map
-        map = newLiveMap()
-        releaseNativeAsync(oldMap, takeMvsHandles())
-        lastPatchFinishedMs = 0L
-        lastCoverageCheckMs = 0L
-        pending = null
-        laserQueue.clear()
-        mvsLaserQueue.clear()
-        manualPatchRequested = false
-        bgPatchInFlight.set(false)
-        lastIcpSummary = ""
-        metricLaserScaled = false
-        lastGoodPoseCentre = null
-        mvsKeyframeCount = 0
-        stereoFusedCount = 0
-        lastStereoFuseMs = 0L
-        mvsLastMs = 0
-        mvsHasFramed = false
-        mvsHasLaser = false
-        mvsLastPose = null
-        liveCenterDepthMm = Double.NaN
-        lastRaycastMs = 0L
+        val oldMap: PatchMap
+        val oldSession: MvsSession?
+        val newSession: MvsSession?
+        synchronized(lifecycleLock) {
+            if (!active) return
+            val newGen = ++seedGeneration
+            oldMap = map
+            oldSession = mvsSession
+            if (depthSource == DepthSource.MVS && !NativeLiveTsdf.available) {
+                // Keep depthSource coherent when native TSDF/MVS library is unavailable (P1-56).
+                depthSource = DepthSource.DA3
+            }
+            newSession = if (depthSource == DepthSource.MVS && NativeLiveTsdf.available) {
+                MvsSession(
+                    mvsHandle = NativeLiveTsdf.nativeMvsCreate(),
+                    tsdfHandle = NativeLiveTsdf.nativeCreate(0.004f, 0.016f, 40_000, 1.5),
+                    generation = newGen,
+                    startedWallMs = System.currentTimeMillis(),
+                )
+            } else {
+                null
+            }
+            map = newLiveMap()
+            lastPatchFinishedMs = 0L
+            lastCoverageCheckMs = 0L
+            pending = null
+            laserQueue.clear()
+            mvsLaserQueue.clear()
+            manualPatchRequested = false
+            bgPatchInFlight.set(false)
+            consecutiveDa3Failures = 0
+            lastIcpSummary = ""
+            metricLaserScaled = false
+            lastGoodPoseCentre = null
+            mvsKeyframeCount = 0
+            stereoFusedCount = 0
+            lastStereoFuseMs = 0L
+            mvsLastMs = 0
+            mvsHasFramed = false
+            mvsHasLaser = false
+            mvsLastPose = null
+            liveCenterDepthMm = Double.NaN
+            lastRaycastMs = 0L
+            // Atomic transition: publish new MvsSession + state before releasing old handles (P1-56).
+            mvsSession = newSession
+            state = if (newSession != null) State.LIVE_REFINING else State.WAITING_SEED
+        }
+        clearLoopDbAsync()
+        releaseNativeAsync(oldMap, oldSession)
         meshView.clearMesh()
         main.post { onMeshVisible(false) }
-        if (depthSource == DepthSource.MVS && NativeLiveTsdf.available) {
-            mvsHandle = NativeLiveTsdf.nativeMvsCreate()
-            mvsTsdfHandle = NativeLiveTsdf.nativeCreate(0.004f, 0.016f, 40_000, 1.5)
-            state = State.LIVE_REFINING
+        if (newSession != null) {
             postStatus("MVS · waiting for " + poseMode.label + " pose — move gently (~4 cm)…")
         } else {
-            state = State.WAITING_SEED
+            warmUpDa3IfNeeded()
             postStatus("Waiting for " + poseMode.label + " pose + calibrated frame…")
         }
     }
@@ -246,28 +277,38 @@ class LiveMeshController(
     fun reseed() = resetMap()
 
     fun stop() {
-        active = false
-        seedGeneration++
-        state = State.IDLE
-        pending = null
-        laserQueue.clear()
-        mvsLaserQueue.clear()
-        manualPatchRequested = false
-        bgPatchInFlight.set(false)
-        val oldMap = map
-        map = newLiveMap()
-        releaseNativeAsync(oldMap, takeMvsHandles())
-        liveCenterDepthMm = Double.NaN
+        val oldMap: PatchMap
+        val oldSession: MvsSession?
+        synchronized(lifecycleLock) {
+            active = false
+            seedGeneration++
+            state = State.IDLE
+            pending = null
+            laserQueue.clear()
+            mvsLaserQueue.clear()
+            manualPatchRequested = false
+            bgPatchInFlight.set(false)
+            consecutiveDa3Failures = 0
+            oldMap = map
+            map = newLiveMap()
+            oldSession = mvsSession
+            mvsSession = null
+            liveCenterDepthMm = Double.NaN
+        }
+        clearLoopDbAsync()
+        releaseNativeAsync(oldMap, oldSession)
         meshView.clearMesh()
         main.post { onMeshVisible(false) }
     }
 
-    private fun takeMvsHandles(): Pair<Long, Long> {
-        val mh = mvsHandle
-        val th = mvsTsdfHandle
-        mvsHandle = 0L
-        mvsTsdfHandle = 0L
-        return mh to th
+    /** Clears process-global C++ LoopDb on [npuExec] so destroyed scans never pollute future queries (P1-46). */
+    private fun clearLoopDbAsync() {
+        if (npuExec.isShutdown) return
+        runCatching {
+            npuExec.execute {
+                runCatching { LoopDb.clear() }
+            }
+        }
     }
 
     /**
@@ -275,18 +316,22 @@ class LiveMeshController(
      * that no worker thread (`camera`, `npuExec`, `rebuildExec`, or GL thread) can dereference
      * a destroyed handle, without ever blocking the UI thread.
      */
-    private fun releaseNativeAsync(oldMap: PatchMap?, handles: Pair<Long, Long>) {
-        val (mh, th) = handles
+    private fun releaseNativeAsync(oldMap: PatchMap?, oldSession: MvsSession?) {
+        val mh = oldSession?.mvsHandle ?: 0L
+        val th = oldSession?.tsdfHandle ?: 0L
         if (oldMap == null && mh == 0L && th == 0L) return
-        cleanupExec.execute {
-            val wl = nativeRwLock.writeLock()
-            wl.lock()
-            try {
-                if (mh != 0L) runCatching { NativeLiveTsdf.nativeMvsDestroy(mh) }
-                if (th != 0L) runCatching { NativeLiveTsdf.nativeDestroy(th) }
-                runCatching { oldMap?.release() }
-            } finally {
-                wl.unlock()
+        if (cleanupExec.isShutdown) return
+        runCatching {
+            cleanupExec.execute {
+                val wl = nativeRwLock.writeLock()
+                wl.lock()
+                try {
+                    if (mh != 0L) runCatching { NativeLiveTsdf.nativeMvsDestroy(mh) }
+                    if (th != 0L) runCatching { NativeLiveTsdf.nativeDestroy(th) }
+                    runCatching { oldMap?.release() }
+                } finally {
+                    wl.unlock()
+                }
             }
         }
     }
@@ -308,7 +353,9 @@ class LiveMeshController(
     fun applyPoseCorrections(correction: (RigidPose) -> RigidPose): Int {
         if (!active) return 0
         val curMap = map
-        val n = curMap.applyPoseCorrections(correction)
+        val n = withNativeReadLock {
+            if (!active || map !== curMap) 0 else curMap.applyPoseCorrections(correction)
+        }
         if (n > 0) scheduleRebuild(curMap, reframe = true)
         return n
     }
@@ -321,16 +368,19 @@ class LiveMeshController(
 
         val mode = poseMode
         val boardPose = extractBoardPose(r)
+        val tagPoseArr = if (mode == PoseMode.VIO_TAGS || mode == PoseMode.TAGS) tagPoseProvider?.invoke() else null
         val rawPose = when (mode) {
             PoseMode.VIO -> vioPose?.let { RigidPose.fromRowMajor16(it, 1.0) }
-            PoseMode.VIO_TAGS -> (tagPoseProvider?.invoke() ?: vioPose)?.let { RigidPose.fromRowMajor16(it, 1.0) }
-            PoseMode.TAGS -> tagPoseProvider?.invoke()?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            PoseMode.VIO_TAGS -> (tagPoseArr ?: vioPose)?.let { RigidPose.fromRowMajor16(it, 1.0) }
+            PoseMode.TAGS -> tagPoseArr?.let { RigidPose.fromRowMajor16(it, 1.0) }
             PoseMode.BOARD -> boardPose
         }
+        val rawPoseFromVio = (mode == PoseMode.VIO) || (mode == PoseMode.VIO_TAGS && tagPoseArr == null)
         val liveCam = extractCamera(r, img.width, img.height)
 
-        if (depthSource == DepthSource.MVS && mvsHandle != 0L && mvsTsdfHandle != 0L) {
-            onFrameMvs(img, r, rawPose, liveCam, mode)
+        if (depthSource == DepthSource.MVS) {
+            val sess = mvsSession ?: return
+            onFrameMvs(img, r, rawPose, rawPoseFromVio, liveCam, mode, sess)
             return
         }
 
@@ -351,13 +401,20 @@ class LiveMeshController(
                     )
                     return
                 }
+                val wantsManual = manualPatchRequested
+                val fails = consecutiveDa3Failures
+                if (!wantsManual) {
+                    if (fails >= MAX_AUTO_DA3_RETRIES) return
+                    if (fails > 0 && SystemClock.elapsedRealtime() - lastPatchFinishedMs < DA3_RETRY_COOLDOWN_MS) return
+                }
+                if (!bgPatchInFlight.compareAndSet(false, true)) return
+                manualPatchRequested = false
                 val rgb518 = Da3NpuRunner.extractRgb518(img)
                 val seedLaser = extractLaserMeters(r)
                 val seedFeatures = featureProvider?.invoke()?.copyOf()
                 val gen = seedGeneration
                 val capturedMap = map
                 state = State.RUNNING_DA3
-                bgPatchInFlight.set(true)
                 postStatus("Running Depth-Anything-3 on NPU (" + mode.label + ")…")
                 npuExec.execute {
                     runPatchOnNpu(gen, capturedMap, rgb518, rawPose, boardPose, liveCam, seedLaser, seedFeatures, isInitial = true)
@@ -382,8 +439,24 @@ class LiveMeshController(
                     meshView.updateLiveFrame(subPose, liveCam, sensorOrientation, worldLaser)
                     if (p.pairs.size >= MIN_SCALE_PAIRS) {
                         val scale = AdaptiveDepthMesh.fitScale(p.pairs, MIN_SCALE_PAIRS)
-                        if (scale != null && scale > 0.0 && scale.isFinite()) {
-                            commitPatch(p, scale, ScaleSource.LASER)
+                        if (scale != null && scale > 0.0 && scale.isFinite() &&
+                            bgPatchInFlight.compareAndSet(false, true)
+                        ) {
+                            // Dispatch commitPatch onto npuExec instead of stalling the 60 Hz camera thread (P2-50).
+                            val capturedMap = p.targetMap
+                            val gen = p.generation
+                            pending = null
+                            state = State.RUNNING_DA3
+                            npuExec.execute {
+                                try {
+                                    commitPatch(p, scale, ScaleSource.LASER)
+                                } finally {
+                                    if (isCurrent(capturedMap, gen)) {
+                                        lastPatchFinishedMs = SystemClock.elapsedRealtime()
+                                        bgPatchInFlight.set(false)
+                                    }
+                                }
+                            }
                             return
                         }
                         if (p.pairs.size > 400) p.pairs.subList(0, 200).clear()
@@ -399,10 +472,10 @@ class LiveMeshController(
                     throttledStatus(mode.label + " pose lost — " + curMap.patchCount() + " patches")
                     return
                 }
-                // Guard against OpenVINS velocity divergence so we never spam 0%-overlap submaps 50m away.
-                if (mode == PoseMode.VIO) {
+                // Guard against OpenVINS velocity divergence whenever rawPose comes from VIO (including VIO_TAGS fallback).
+                val cNow = rawPose.cameraCentre()
+                if (rawPoseFromVio) {
                     val speed = vioSpeedProvider?.invoke() ?: 0.0
-                    val cNow = rawPose.cameraCentre()
                     val prevC = lastGoodPoseCentre
                     val stepJump = if (prevC != null) {
                         val dx = cNow[0] - prevC[0]; val dy = cNow[1] - prevC[1]; val dz = cNow[2] - prevC[2]
@@ -416,8 +489,8 @@ class LiveMeshController(
                         ))
                         return
                     }
-                    lastGoodPoseCentre = cNow
                 }
+                lastGoodPoseCentre = cNow
                 val laserCamM = extractLaserMeters(r)
                 val subPose = curMap.poseInActiveSubmap(rawPose, boardPose)
                 val da3Tsdf = curMap.activeNativeTsdfHandle()
@@ -473,8 +546,10 @@ class LiveMeshController(
         img: Image,
         r: FrameResult,
         rawPose: RigidPose?,
+        rawPoseFromVio: Boolean,
         liveCam: DepthCamera?,
         mode: PoseMode,
+        sess: MvsSession,
     ) {
         if (liveCam == null) {
             throttledStatus("MVS · waiting for calibrated camera K…")
@@ -491,9 +566,9 @@ class LiveMeshController(
             )
             return
         }
-        if (mode == PoseMode.VIO) {
+        val cNow = rawPose.cameraCentre()
+        if (rawPoseFromVio) {
             val speed = vioSpeedProvider?.invoke() ?: 0.0
-            val cNow = rawPose.cameraCentre()
             val prevC = lastGoodPoseCentre
             val stepJump = if (prevC != null) {
                 val dx = cNow[0] - prevC[0]; val dy = cNow[1] - prevC[1]; val dz = cNow[2] - prevC[2]
@@ -505,13 +580,13 @@ class LiveMeshController(
                 ))
                 return
             }
-            lastGoodPoseCentre = cNow
         }
+        lastGoodPoseCentre = cNow
 
-        val mvsH = mvsHandle
-        val tsdfH = mvsTsdfHandle
+        val mvsH = sess.mvsHandle
+        val tsdfH = sess.tsdfHandle
         if (mvsH == 0L || tsdfH == 0L) return
-        val gen = seedGeneration
+        val gen = sess.generation
         mvsLastPose = rawPose
         scheduleCenterDepthRaycast(tsdfH, gen, rawPose)
 
@@ -520,14 +595,14 @@ class LiveMeshController(
         if (laserCamM.size >= 3) {
             val laserWorld = transformLaserToWorld(rawPose, laserCamM)
             meshView.updateLiveFrame(rawPose, liveCam, sensorOrientation, laserWorld)
-            enqueueMvsLaserCarving(tsdfH, gen, rawPose, laserCamM)
+            enqueueMvsLaserCarving(sess, rawPose, laserCamM)
         } else {
             meshView.updateLiveFrame(rawPose, liveCam, sensorOrientation, FloatArray(0))
         }
 
         // 2. Plane-sweep MVS keyframe capture whenever the camera moves >= 3.2 cm or rotates >= 8 deg.
         val shouldAcceptMvs = !bgPatchInFlight.get() && withNativeReadLock {
-            active && seedGeneration == gen && mvsHandle == mvsH &&
+            active && seedGeneration == gen && mvsSession === sess &&
                 NativeLiveTsdf.nativeMvsShouldAccept(mvsH, rawPose.r, rawPose.t, 0.032, 8.0)
         }
         if (shouldAcceptMvs && bgPatchInFlight.compareAndSet(false, true)) {
@@ -549,7 +624,7 @@ class LiveMeshController(
                 try {
                     val st = IntArray(4)
                     val ran = withNativeReadLock {
-                        if (!active || seedGeneration != gen || mvsHandle != mvsH || mvsTsdfHandle != tsdfH) {
+                        if (!active || seedGeneration != gen || mvsSession !== sess) {
                             false
                         } else {
                             NativeLiveTsdf.nativeMvsPushAndFuse(
@@ -558,7 +633,7 @@ class LiveMeshController(
                             true
                         }
                     }
-                    if (!ran || !active || seedGeneration != gen || mvsTsdfHandle != tsdfH) return@execute
+                    if (!ran || !active || seedGeneration != gen || mvsSession !== sess) return@execute
                     mvsKeyframeCount = st[0]
                     mvsLastMs = st[2]
                     Log.i(TAG, String.format(
@@ -568,7 +643,7 @@ class LiveMeshController(
                     if (st[0] <= 1) {
                         postStatus("MVS · 1 kf — move phone sideways (~4 cm) to build rough mesh")
                     } else if (st[1] >= 60) {
-                        scheduleMvsRebuild(tsdfH, gen, rawPose, reframe = !mvsHasFramed, force = true)
+                        scheduleMvsRebuild(sess, rawPose, reframe = !mvsHasFramed, force = true)
                     } else if (!mvsHasFramed && !mvsHasLaser) {
                         postStatus(String.format(
                             Locale.US, "MVS · %d kf — move sideways over textured area (%d views)",
@@ -578,7 +653,7 @@ class LiveMeshController(
                 } catch (t: Throwable) {
                     Log.e(TAG, "MVS keyframe fuse failed", t)
                 } finally {
-                    bgPatchInFlight.set(false)
+                    if (seedGeneration == gen) bgPatchInFlight.set(false)
                 }
             }
         }
@@ -593,15 +668,43 @@ class LiveMeshController(
     fun onStereoDepthFrame(snap: StereoDepthEngine.DepthSnapshot) {
         if (!active || !stereoHybridFusionEnabled || !NativeLiveTsdf.available) return
         if (depthSource != DepthSource.MVS) return
-        val tsdfH = mvsTsdfHandle
+        // DepthSnapshot.poseAtFrame is VIO/Tag-world, never Board-world: reject PoseMode.BOARD (P1-22).
+        val mode = poseMode
+        if (mode == PoseMode.BOARD) return
+        val sess = mvsSession ?: return
+        val tsdfH = sess.tsdfHandle
         if (tsdfH == 0L) return
+        // Reject in-flight snapshots captured prior to the active session reset/mode switch.
+        if (snap.capturedAtMs < sess.startedWallMs) return
         val fg = snap.foreground ?: return
-        val widePose = snap.poseAtFrame ?: mvsLastPose ?: return
+        // Never fall back to ~77ms-stale mvsLastPose; require exact frame pose (P1-22).
+        val widePose = snap.poseAtFrame ?: return
+
+        // Enforce VIO divergence & pose-frame consistency guards before fusing (P1-22).
+        if (mode == PoseMode.VIO || mode == PoseMode.VIO_TAGS) {
+            val speed = vioSpeedProvider?.invoke() ?: 0.0
+            if (speed > 1.5) return
+        }
+        val cSnap = widePose.cameraCentre()
+        val prevC = lastGoodPoseCentre
+        if (prevC != null) {
+            val dx = cSnap[0] - prevC[0]; val dy = cSnap[1] - prevC[1]; val dz = cSnap[2] - prevC[2]
+            if (kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) > 0.35) return
+        }
+        val refLast = mvsLastPose
+        if (refLast != null) {
+            if (LaserIcp.translationDeltaM(widePose, refLast) > 0.35 ||
+                LaserIcp.rotationDeltaDeg(widePose, refLast) > 35.0
+            ) {
+                return
+            }
+        }
+
         val now = SystemClock.elapsedRealtime()
         if (now - lastStereoFuseMs < 220L) return
         lastStereoFuseMs = now
 
-        val gen = seedGeneration
+        val gen = sess.generation
         val info = snap.rectInfo
         val rectPose = info.rectLPoseFromWide(widePose)
         val depthM = snap.output.depthMeters
@@ -614,7 +717,7 @@ class LiveMeshController(
         rebuildExec.execute {
             try {
                 val validPx = withNativeReadLock {
-                    if (!active || seedGeneration != gen || mvsTsdfHandle != tsdfH) {
+                    if (!active || seedGeneration != gen || mvsSession !== sess) {
                         0
                     } else {
                         // stride=2 matches native half-res 160x120 stereo grid (~2 ms TSDF fuse)
@@ -629,10 +732,10 @@ class LiveMeshController(
                         )
                     }
                 }
-                if (validPx >= 80 && active && seedGeneration == gen && mvsTsdfHandle == tsdfH) {
+                if (validPx >= 80 && active && seedGeneration == gen && mvsSession === sess) {
                     stereoFusedCount++
                     mvsLastMs = snap.output.inferMs.toInt()
-                    scheduleMvsRebuild(tsdfH, gen, widePose, reframe = !mvsHasFramed, force = false)
+                    scheduleMvsRebuild(sess, widePose, reframe = !mvsHasFramed, force = false)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Stereo TSDF fuse failed", t)
@@ -650,7 +753,7 @@ class LiveMeshController(
             try {
                 val dM = withNativeReadLock {
                     val live = active && seedGeneration == gen &&
-                        (mvsTsdfHandle == tsdfH || map.activeNativeTsdfHandle() == tsdfH)
+                        (mvsSession?.tsdfHandle == tsdfH || map.activeNativeTsdfHandle() == tsdfH)
                     if (!live) Double.NaN
                     else NativeLiveTsdf.nativeRaycastCenterDepthM(tsdfH, pose.r, pose.t).toDouble()
                 }
@@ -663,44 +766,60 @@ class LiveMeshController(
         }
     }
 
-    private fun enqueueMvsLaserCarving(tsdfH: Long, gen: Int, pose: RigidPose, laserCamM: FloatArray) {
-        mvsLaserQueue.add(PendingMvsLaser(tsdfH, gen, pose, laserCamM))
+    private fun enqueueMvsLaserCarving(sess: MvsSession, pose: RigidPose, laserCamM: FloatArray) {
+        mvsLaserQueue.add(PendingMvsLaser(sess, pose, laserCamM))
+        scheduleMvsLaserDrain()
+    }
+
+    private fun scheduleMvsLaserDrain() {
+        if (!active || mvsLaserQueue.isEmpty() || rebuildExec.isShutdown) return
         if (!mvsLaserDrainScheduled.compareAndSet(false, true)) return
-        rebuildExec.execute {
-            try {
-                var hits = 0
-                var lastPose = pose
-                while (true) {
-                    val item = mvsLaserQueue.poll() ?: break
-                    val n = withNativeReadLock {
-                        if (!active || seedGeneration != item.generation || mvsTsdfHandle != item.tsdfHandle) {
-                            0
-                        } else {
-                            NativeLiveTsdf.nativeIntegrateLaser(
-                                item.tsdfHandle, item.pose.r, item.pose.t, item.laserCamM, TsdfVolume.LASER_AUTHORITY_WEIGHT,
-                            )
+        try {
+            rebuildExec.execute {
+                try {
+                    var hits = 0
+                    var lastPose: RigidPose? = null
+                    var lastSess: MvsSession? = null
+                    while (true) {
+                        val item = mvsLaserQueue.poll() ?: break
+                        val n = withNativeReadLock {
+                            if (!active || seedGeneration != item.session.generation || mvsSession !== item.session) {
+                                0
+                            } else {
+                                NativeLiveTsdf.nativeIntegrateLaser(
+                                    item.session.tsdfHandle, item.pose.r, item.pose.t, item.laserCamM, TsdfVolume.LASER_AUTHORITY_WEIGHT,
+                                )
+                            }
+                        }
+                        if (n > 0) {
+                            hits += n
+                            lastPose = item.pose
+                            lastSess = item.session
                         }
                     }
-                    if (n > 0) {
-                        hits += n
-                        lastPose = item.pose
+                    val s = lastSess
+                    val p = lastPose
+                    if (hits > 0 && s != null && p != null && active && seedGeneration == s.generation && mvsSession === s) {
+                        mvsHasLaser = true
+                        scheduleMvsRebuild(s, p, reframe = !mvsHasFramed, force = false)
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "MVS laser carving failed", t)
+                } finally {
+                    mvsLaserDrainScheduled.set(false)
+                    // Re-check queue after clearing flag so trailing laser frames are never stranded (P1-56).
+                    if (mvsLaserQueue.isNotEmpty() && active) {
+                        scheduleMvsLaserDrain()
                     }
                 }
-                if (hits > 0 && active && seedGeneration == gen && mvsTsdfHandle == tsdfH) {
-                    mvsHasLaser = true
-                    scheduleMvsRebuild(tsdfH, gen, lastPose, reframe = !mvsHasFramed, force = false)
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "MVS laser carving failed", t)
-            } finally {
-                mvsLaserDrainScheduled.set(false)
             }
+        } catch (_: Throwable) {
+            mvsLaserDrainScheduled.set(false)
         }
     }
 
     private fun scheduleMvsRebuild(
-        tsdfH: Long,
-        gen: Int,
+        sess: MvsSession,
         refPose: RigidPose,
         reframe: Boolean,
         force: Boolean,
@@ -709,16 +828,17 @@ class LiveMeshController(
             if (!reframe && System.currentTimeMillis() - lastRebuildMs < REBUILD_MIN_PERIOD_MS) return
             if (!rebuildScheduled.compareAndSet(false, true)) return
         }
+        val tsdfH = sess.tsdfHandle
+        val gen = sess.generation
         rebuildExec.execute {
             try {
                 val preTris = withNativeReadLock {
-                    if (!active || seedGeneration != gen || mvsTsdfHandle != tsdfH) 0
+                    if (!active || seedGeneration != gen || mvsSession !== sess) 0
                     else NativeLiveTsdf.nativePrepareMesh(tsdfH)
                 }
                 if (preTris <= 0) return@execute
                 lastRebuildMs = System.currentTimeMillis()
                 val doReframe = reframe || !mvsHasFramed
-                mvsHasFramed = true
                 val kfs = mvsKeyframeCount
                 val stFrames = stereoFusedCount
                 val ms = mvsLastMs
@@ -728,8 +848,11 @@ class LiveMeshController(
                     refPose = refPose,
                     reframe = doReframe,
                     nativeLock = nativeRwLock,
-                    isValid = { active && seedGeneration == gen && mvsTsdfHandle == tsdfH },
+                    isValid = { active && seedGeneration == gen && mvsSession === sess },
                 ) { tris, _, laserBlocks ->
+                    if (tris > 0 && active && seedGeneration == gen && mvsSession === sess) {
+                        mvsHasFramed = true
+                    }
                     val prefix = if (stFrames > 0) "Stereo+Laser" else "MVS"
                     val kfText = if (stFrames > 0) "${stFrames}st/${kfs}kf" else "${kfs} kf"
                     postStatus(String.format(
@@ -772,46 +895,45 @@ class LiveMeshController(
         laserCamM: FloatArray,
     ) {
         laserQueue.add(PendingLaser(curMap, gen, rawPose, boardPose, laserCamM))
+        scheduleLaserDrain()
+    }
+
+    private fun scheduleLaserDrain() {
+        if (!active || laserQueue.isEmpty() || rebuildExec.isShutdown) return
         if (!laserDrainScheduled.compareAndSet(false, true)) return
-        rebuildExec.execute {
-            try {
-                var anyAccepted = false
-                while (true) {
-                    val item = laserQueue.poll() ?: break
-                    if (!isCurrent(item.targetMap, item.generation)) continue
-                    val (stats, _) = item.targetMap.addLaserFrame(item.rawPose, item.boardPose, item.laserCamM)
-                    if (stats.acceptedPoints > 0) anyAccepted = true
-                }
-                if (anyAccepted && isCurrent(curMap, gen)) {
-                    scheduleRebuild(curMap, reframe = false)
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "background laser carving failed", t)
-            } finally {
-                laserDrainScheduled.set(false)
-                if (laserQueue.isNotEmpty() && active) {
-                    val next = laserQueue.peek()
-                    if (next != null && isCurrent(next.targetMap, next.generation) &&
-                        laserDrainScheduled.compareAndSet(false, true)
-                    ) {
-                        rebuildExec.execute {
-                            try {
-                                var accepted = false
-                                while (true) {
-                                    val item = laserQueue.poll() ?: break
-                                    if (!isCurrent(item.targetMap, item.generation)) continue
-                                    if (item.targetMap.addLaserFrame(item.rawPose, item.boardPose, item.laserCamM).first.acceptedPoints > 0) {
-                                        accepted = true
-                                    }
-                                }
-                                if (accepted && isCurrent(curMap, gen)) scheduleRebuild(curMap, reframe = false)
-                            } finally {
-                                laserDrainScheduled.set(false)
-                            }
+        try {
+            rebuildExec.execute {
+                try {
+                    var lastMap: PatchMap? = null
+                    var lastGen = -1
+                    var anyAccepted = false
+                    while (true) {
+                        val item = laserQueue.poll() ?: break
+                        val stats = withNativeReadLock {
+                            if (!isCurrent(item.targetMap, item.generation)) null
+                            else item.targetMap.addLaserFrame(item.rawPose, item.boardPose, item.laserCamM).first
                         }
+                        if (stats != null && stats.acceptedPoints > 0) {
+                            anyAccepted = true
+                            lastMap = item.targetMap
+                            lastGen = item.generation
+                        }
+                    }
+                    val targetMap = lastMap
+                    if (anyAccepted && targetMap != null && isCurrent(targetMap, lastGen)) {
+                        scheduleRebuild(targetMap, reframe = false)
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "background laser carving failed", t)
+                } finally {
+                    laserDrainScheduled.set(false)
+                    if (laserQueue.isNotEmpty() && active) {
+                        scheduleLaserDrain()
                     }
                 }
             }
+        } catch (_: Throwable) {
+            laserDrainScheduled.set(false)
         }
     }
 
@@ -833,11 +955,23 @@ class LiveMeshController(
             val rawDepth = runCatching { npuSession.infer(rgb518) }.getOrElse { e ->
                 Log.e(TAG, "DA3 live patch failed", e)
                 if (isCurrent(capturedMap, gen)) {
-                    if (isInitial) state = State.IDLE
-                    postStatus("DA3 failed: " + (e.message ?: e.javaClass.simpleName))
+                    val fails = ++consecutiveDa3Failures
+                    if (isInitial) {
+                        // Recover back to WAITING_SEED with backoff instead of wedging in IDLE while active (P1-56).
+                        state = State.WAITING_SEED
+                        val errMsg = e.message ?: e.javaClass.simpleName
+                        if (fails >= MAX_AUTO_DA3_RETRIES) {
+                            postStatus("DA3 unavailable ($errMsg) — tap Reset or switch to MVS")
+                        } else {
+                            postStatus("DA3 failed ($errMsg) — retrying…")
+                        }
+                    } else {
+                        postStatus("DA3 failed: " + (e.message ?: e.javaClass.simpleName))
+                    }
                 }
                 return
             }
+            consecutiveDa3Failures = 0
             val elapsedMs = (System.nanoTime() - t0) / 1e6
             Log.i(TAG, String.format(Locale.US, "DA3 live inference %.0f ms (initial=%b)", elapsedMs, isInitial))
             if (!isCurrent(capturedMap, gen)) return
@@ -849,7 +983,10 @@ class LiveMeshController(
                 commitPatch(patch, laserScale, ScaleSource.LASER, isManual = isManual)
             } else {
                 val attachScale = if (!isInitial) {
-                    capturedMap.estimateScaleFromExistingSurface(rawPose, boardPose, cam, rawDepth)
+                    withNativeReadLock {
+                        if (!isCurrent(capturedMap, gen)) null
+                        else capturedMap.estimateScaleFromExistingSurface(rawPose, boardPose, cam, rawDepth)
+                    }
                 } else null
                 val targetDepth = nominalDepthM.coerceIn(0.25, 1.50)
                 val scale = attachScale ?: estimateNominalScale(rawDepth, targetDepth)
@@ -928,22 +1065,28 @@ class LiveMeshController(
         }
         // Puzzle rule: skip pasting redundant patches over areas already covered by existing pieces.
         val minNovelty = if (patch.isInitial) 0f else if (isManual) 0.03f else 0.08f
-        val outcome = curMap.addPatch(
-            rawPose = patch.rawPose,
-            boardPose = patch.boardPose,
-            camera = patch.camera,
-            rawDepth = patch.rawDepth,
-            scale = scale,
-            offset = 0.0,
-            rgb518 = patch.rgb518,
-            laserCamM = seedLaser,
-            features = patch.features,
-            icpConfigOverride = icpCfg,
-            minNoveltyFraction = minNovelty,
-        )
+        val outcome = withNativeReadLock {
+            if (!isCurrent(curMap, patch.generation)) null
+            else curMap.addPatch(
+                rawPose = patch.rawPose,
+                boardPose = patch.boardPose,
+                camera = patch.camera,
+                rawDepth = patch.rawDepth,
+                scale = scale,
+                offset = 0.0,
+                rgb518 = patch.rgb518,
+                laserCamM = seedLaser,
+                features = patch.features,
+                icpConfigOverride = icpCfg,
+                minNoveltyFraction = minNovelty,
+            )
+        } ?: return
         if (!isCurrent(curMap, patch.generation)) return
         if (outcome.visualOldId >= 0) {
-            val solved = curMap.optimizeAndRebuild()
+            val solved = withNativeReadLock {
+                if (!isCurrent(curMap, patch.generation)) 0
+                else curMap.optimizeAndRebuild()
+            }
             Log.i(TAG, "patch pose graph solved=" + solved + " old=" + outcome.visualOldId)
         }
         val patchId = outcome.patchId
@@ -976,7 +1119,11 @@ class LiveMeshController(
         // Only apply the candidate's buffered laser points after that candidate is registered.
         for (k in 1 until patch.bufferedLaser.size) {
             val (fp, lp) = patch.bufferedLaser[k]
-            curMap.addLaserFrame(fp, null, lp)
+            withNativeReadLock {
+                if (isCurrent(curMap, patch.generation)) {
+                    curMap.addLaserFrame(fp, null, lp)
+                }
+            }
         }
         lastIcpSummary = if (reg == null) "" else String.format(
             Locale.US, "%s %.1fmm", if (reg.usedMarkerAnchor) "Board+ICP" else "ICP", reg.finalMedianResidualMm,
@@ -999,12 +1146,15 @@ class LiveMeshController(
                 val modeStr = curMap.motionMode().takeIf { it != "unknown" } ?: "-"
                 val icpPart = if (lastIcpSummary.isNotEmpty()) " · " + lastIcpSummary else ""
                 val scaleTag = if (metricLaserScaled) "" else " · rough"
-                val nativeHandle = if (tsdfOn) curMap.activeNativeTsdfHandle() else 0L
+                val (nativeHandle, preTris) = withNativeReadLock {
+                    if (!active || map !== curMap || !tsdfOn) 0L to 0
+                    else {
+                        val h = curMap.activeNativeTsdfHandle()
+                        if (h != 0L) h to curMap.prepareActiveNativeTsdf() else 0L to 0
+                    }
+                }
                 if (nativeHandle != 0L) {
                     // Off-heap native C++ Marching Cubes -> direct GLES3 GPU VBO upload (0 B Java heap!).
-                    val preTris = withNativeReadLock {
-                        if (!active || map !== curMap) 0 else curMap.prepareActiveNativeTsdf()
-                    }
                     lastRebuildMs = System.currentTimeMillis()
                     if (preTris > 0) {
                         val pCount = curMap.patchCount()
@@ -1046,11 +1196,13 @@ class LiveMeshController(
         }
     }
 
-    /** Saves the active submap's refined adaptive mesh in millimetres as a binary PLY. */
+    /** Saves the active submap's refined adaptive mesh in millimetres as a binary PLY
+     *  (preferring sharp-edge Dual Contouring with Marching Cubes fallback). */
     fun saveMeshPly(onDone: (File?, String) -> Unit) {
         if (depthSource == DepthSource.MVS) {
-            val tsdfH = mvsTsdfHandle
-            if (tsdfH == 0L || (!mvsHasFramed && !mvsHasLaser)) {
+            val sess = mvsSession
+            val tsdfH = sess?.tsdfHandle ?: 0L
+            if (sess == null || tsdfH == 0L || (!mvsHasFramed && !mvsHasLaser)) {
                 main.post { onDone(null, "No live MVS mesh to save yet") }
                 return
             }
@@ -1061,8 +1213,11 @@ class LiveMeshController(
                     val dir = File(ctx.filesDir, "scans").apply { mkdirs() }
                     val file = File(dir, "live-mesh-" + stamp + ".ply")
                     val (tris, st) = withNativeReadLock {
-                        check(active && mvsTsdfHandle == tsdfH) { "MVS session closed" }
-                        val t = NativeLiveTsdf.nativeWriteMeshPly(tsdfH, file.absolutePath, true)
+                        check(active && mvsSession === sess) { "MVS session closed" }
+                        var t = NativeLiveTsdf.nativeWriteMeshPlyDualContouring(tsdfH, file.absolutePath, true)
+                        if (t <= 0) {
+                            t = NativeLiveTsdf.nativeWriteMeshPly(tsdfH, file.absolutePath, true)
+                        }
                         val arr = IntArray(5)
                         NativeLiveTsdf.nativeGetStats(tsdfH, arr)
                         t to arr
@@ -1093,10 +1248,21 @@ class LiveMeshController(
                 val file = File(dir, "live-mesh-" + stamp + ".ply")
                 val traj = File(dir, "live-mesh-" + stamp + ".trajectory.txt")
                 val trajN = curMap.writeTrajectory(traj)
-                if (useTsdf && curMap.activeNativeTsdfHandle() != 0L) {
-                    val tris = curMap.writeActiveNativeMeshPly(file, toMillimetres = true)
+                val nativeSave = withNativeReadLock {
+                    check(active && map === curMap) { "Live mesh session closed" }
+                    val h = if (useTsdf) curMap.activeNativeTsdfHandle() else 0L
+                    if (h != 0L) {
+                        var tris = NativeLiveTsdf.nativeWriteMeshPlyDualContouring(h, file.absolutePath, true)
+                        if (tris <= 0) {
+                            tris = NativeLiveTsdf.nativeWriteMeshPly(h, file.absolutePath, true)
+                        }
+                        val st = curMap.activeTsdfStats()
+                        tris to st
+                    } else null
+                }
+                if (nativeSave != null) {
+                    val (tris, st) = nativeSave
                     require(tris > 0) { "empty TSDF mesh" }
-                    val st = curMap.activeTsdfStats()
                     file to String.format(
                         Locale.US,
                         "Saved %s (%d patches, %d tris, %d laser blocks, %d poses)",
@@ -1121,9 +1287,11 @@ class LiveMeshController(
 
     fun release() {
         stop()
-        npuSession.close()
+        // Close DA3 HTP worker asynchronously off the Main UI thread (P1-57) and let cleanupExec drain (P3-20).
+        npuSession.closeAsync(cleanupExec)
         npuExec.shutdownNow()
         rebuildExec.shutdownNow()
+        cleanupExec.shutdown()
     }
 
     private fun extractBoardPose(r: FrameResult): RigidPose? {
@@ -1203,6 +1371,8 @@ class LiveMeshController(
         private const val MIN_SCALE_PAIRS = 20
         private const val REBUILD_MIN_PERIOD_MS = 250L
         private const val AUTO_PATCH_COOLDOWN_MS = 1400L
+        private const val DA3_RETRY_COOLDOWN_MS = 3000L
+        private const val MAX_AUTO_DA3_RETRIES = 3
 
         private fun newLiveMap() = PatchMap(registrationFailure = PatchMap.RegistrationFailure.KEEP_ACTIVE_MAP)
     }

@@ -18,7 +18,7 @@ object LoopDb {
     ): Int
     private external fun nativeClear()
 
-    private var loaded = false
+    @Volatile private var loaded = false
 
     init {
         try {

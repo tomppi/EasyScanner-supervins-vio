@@ -42,9 +42,16 @@ class TrackerRecorder(
     private val imageEveryN: Int = 1,
     /** When set, record into this existing session directory instead of a new tracker-debug one. */
     private val targetDir: File? = null,
+    /**
+     * Write a compact 384x288 laser JPEG into `laser_img/fNNNNN.jpg` every Nth active laser frame
+     * for offline Hexagon HTP NPU CNN stripe segmentation (0 = disabled). Never modifies `frames.csv`'s
+     * `jpeg` column so clean Pass-1 photogrammetry keyframes are unaffected.
+     */
+    private val laserImgEveryN: Int = 0,
 ) {
     /** Accepted frames counted before the row index; JPEGs are decimated with imageEveryN. */
     private var captureCount = 0L
+    @Volatile private var accepting = true
     @Volatile var sessionDir: File? = null
         private set
     @Volatile var savedFrames = 0
@@ -54,16 +61,37 @@ class TrackerRecorder(
 
     private val lock = Any()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "es-tracker-rec") }
-    private val queue = ArrayBlockingQueue<Frame>(if (imageEveryN == 0) 32 else 8)
+    private val queue = ArrayBlockingQueue<Frame>(if (imageEveryN == 0) 64 else 12)
     private var framesWriter: BufferedWriter? = null
     private var imuWriter: BufferedWriter? = null
     private var cornersWriter: BufferedWriter? = null
     private var imuRunning = false
     private var sensorManager: SensorManager? = null
     private var laserFilesWritten = 0
+    private var laserImgsWritten = 0
+    private var laserImgInfoWritten = false
     private var loggedLaserLayer = false
 
-    private data class Frame(val nv21: ByteArray, val w: Int, val h: Int, val result: FloatArray, val tsNs: Long, val procMs: Double, val vioPose: DoubleArray?)
+    private data class Frame(
+        val nv21: ByteArray,
+        val w: Int,
+        val h: Int,
+        val result: FloatArray,
+        val tsNs: Long,
+        val procMs: Double,
+        val vioPose: DoubleArray?,
+        val focusD: Float = Float.NaN,
+        val laserNv21: ByteArray = ByteArray(0),
+        val laserW: Int = 0,
+        val laserH: Int = 0,
+        val omegaX: Float = Float.NaN,
+        val omegaY: Float = Float.NaN,
+        val omegaZ: Float = Float.NaN,
+        val velX: Float = Float.NaN,
+        val velY: Float = Float.NaN,
+        val velZ: Float = Float.NaN,
+        val skewSec: Double = 0.0,
+    )
 
     private val imuListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
@@ -87,7 +115,7 @@ class TrackerRecorder(
         val dir = targetDir ?: File(root, "tracker-debug/" + dirPrefix + System.currentTimeMillis())
         dir.mkdirs()
         framesWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "frames.csv")), Charsets.UTF_8))
-        framesWriter?.write("frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance,reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg\n")
+        framesWriter?.write("frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance,reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg,focus_d,omega_x,omega_y,omega_z,vel_x,vel_y,vel_z,skew_s\n")
         framesWriter?.flush()
         imuWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(File(dir, "imu.csv")), Charsets.UTF_8))
         imuWriter?.write("type,ts_ns,x,y,z\n")
@@ -97,6 +125,7 @@ class TrackerRecorder(
         cornersWriter?.flush()
         File(dir, "meta.json").writeText(metaJson)
         startImu()
+        accepting = true
         io.execute { drainLoop() }
         sessionDir = dir
         Log.i(TAG, "tracker recording: " + dir.absolutePath)
@@ -125,36 +154,75 @@ class TrackerRecorder(
     enum class CaptureStatus { SKIPPED, DROPPED, LASER_ONLY, KEYFRAME }
 
     /** Copy the planes while the Image is valid; encode and write on the IO thread. */
-    fun capture(img: Image, r: FrameResult, procMs: Double, vioPose: DoubleArray? = null): CaptureStatus {
-        if (sessionDir == null) return CaptureStatus.SKIPPED
+    fun capture(
+        img: Image,
+        r: FrameResult,
+        procMs: Double,
+        vioPose: DoubleArray? = null,
+        focusD: Float = Float.NaN,
+        omegaCam: FloatArray? = null,
+        velCam: FloatArray? = null,
+        skewSec: Double = 0.0,
+    ): CaptureStatus {
+        if (!accepting || sessionDir == null) return CaptureStatus.SKIPPED
         if (!recordFrames) return CaptureStatus.SKIPPED
         if (r.length <= FrameResult.H.SCAN_ON) return CaptureStatus.SKIPPED
         if (gateOnScan && r[FrameResult.H.SCAN_ON] < 0.5f) return CaptureStatus.SKIPPED
         val w = img.width
         val h = img.height
+        if (w <= 0 || h <= 0) return CaptureStatus.SKIPPED
         val wantImage = imageEveryN > 0 && (imageEveryN == 1 || captureCount % imageEveryN == 0L)
+        val laserActive = r.length > FrameResult.H.LASER_STATE && r[FrameResult.H.LASER_STATE] >= 0.5f
+        val wantLaserImg = laserImgEveryN > 0 && laserActive &&
+            (laserImgEveryN == 1 || captureCount % laserImgEveryN == 0L)
         captureCount++
         val nv21: ByteArray
         if (wantImage) {
             nv21 = ByteArray(w * h + w * h / 2)
             val planes = img.planes
             val y = planes[0]; val u = planes[1]; val v = planes[2]
+            val yBuf = y.buffer.duplicate()
+            val uBuf = u.buffer.duplicate()
+            val vBuf = v.buffer.duplicate()
             for (row in 0 until h) {
-                y.buffer.position(row * y.rowStride)
-                y.buffer.get(nv21, row * w, w)
+                yBuf.position(row * y.rowStride)
+                yBuf.get(nv21, row * w, w)
             }
             var p = w * h
             for (row in 0 until h / 2) {
-                val uvRow = row * u.rowStride
+                val uRow = row * u.rowStride
+                val vRow = row * v.rowStride
                 for (col in 0 until w / 2) {
-                    nv21[p++] = v.buffer.get(uvRow + col * v.pixelStride)
-                    nv21[p++] = u.buffer.get(uvRow + col * u.pixelStride)
+                    nv21[p++] = vBuf.get(vRow + col * v.pixelStride)
+                    nv21[p++] = uBuf.get(uRow + col * u.pixelStride)
                 }
             }
         } else {
             nv21 = ByteArray(0)
         }
-        val frame = Frame(nv21, w, h, r.data.copyOf(r.length), r.timestampNs, procMs, vioPose)
+        val laserNv21 = if (wantLaserImg) {
+            runCatching { LaserCnnNpu.downsampleImageToNv21(img, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H) }
+                .getOrDefault(ByteArray(0))
+        } else ByteArray(0)
+        val ox = if (omegaCam != null && omegaCam.size >= 3) omegaCam[0] else Float.NaN
+        val oy = if (omegaCam != null && omegaCam.size >= 3) omegaCam[1] else Float.NaN
+        val oz = if (omegaCam != null && omegaCam.size >= 3) omegaCam[2] else Float.NaN
+        val vx = if (velCam != null && velCam.size >= 3) velCam[0] else Float.NaN
+        val vy = if (velCam != null && velCam.size >= 3) velCam[1] else Float.NaN
+        val vz = if (velCam != null && velCam.size >= 3) velCam[2] else Float.NaN
+        val frame = Frame(
+            nv21, w, h, r.data.copyOf(r.length), r.timestampNs, procMs, vioPose?.copyOf(), focusD,
+            laserNv21 = laserNv21,
+            laserW = if (laserNv21.isNotEmpty()) LaserCnnNpu.CNN_W else 0,
+            laserH = if (laserNv21.isNotEmpty()) LaserCnnNpu.CNN_H else 0,
+            omegaX = ox,
+            omegaY = oy,
+            omegaZ = oz,
+            velX = vx,
+            velY = vy,
+            velZ = vz,
+            skewSec = skewSec,
+        )
         if (!queue.offer(frame)) {
             droppedFrames++
             return CaptureStatus.DROPPED
@@ -164,10 +232,13 @@ class TrackerRecorder(
 
     private fun drainLoop() {
         while (true) {
-            val f = try { queue.poll(200, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { null } ?: continue
-            if (f.w == 0) {
-                if (sessionDir == null) return else continue
-            }
+            val f = try {
+                queue.poll(200, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                if (!accepting && queue.isEmpty()) return
+                null
+            } ?: continue
+            if (f.w == 0) return
             writeFrame(f)
         }
     }
@@ -179,11 +250,31 @@ class TrackerRecorder(
             val name = if (f.nv21.isNotEmpty()) {
                 val bos = ByteArrayOutputStream(256 * 1024)
                 YuvImage(f.nv21, ImageFormat.NV21, f.w, f.h, null).compressToJpeg(Rect(0, 0, f.w, f.h), 88, bos)
-                val n = "f%05d.jpg".format(idx)
+                val n = "f%05d.jpg".format(Locale.US, idx)
                 File(dir, n).writeBytes(bos.toByteArray())
                 n
             } else ""
-            val laserDir = File(dir, "laser").apply { mkdirs() }
+            if (f.laserNv21.isNotEmpty() && f.laserW > 0 && f.laserH > 0) {
+                val laserImgDir = File(dir, "laser_img").apply { mkdirs() }
+                if (!laserImgInfoWritten) {
+                    laserImgInfoWritten = true
+                    runCatching {
+                        File(laserImgDir, "info.json").writeText(
+                            """{"src_w":${f.w},"src_h":${f.h},"dst_w":${f.laserW},"dst_h":${f.laserH}}"""
+                        )
+                    }
+                }
+                val bos = ByteArrayOutputStream(32 * 1024)
+                YuvImage(f.laserNv21, ImageFormat.NV21, f.laserW, f.laserH, null)
+                    .compressToJpeg(Rect(0, 0, f.laserW, f.laserH), 88, bos)
+                runCatching {
+                    File(laserImgDir, "f%05d.jpg".format(Locale.US, idx)).writeBytes(bos.toByteArray())
+                    laserImgsWritten++
+                }.onFailure { e ->
+                    Log.w(TAG, "laser_img write failed idx=$idx", e)
+                }
+            }
+            var laserDir: File? = null
             var laserCamCount = 0
             var poseStr = ""
             val corners = StringBuilder(1024)
@@ -194,14 +285,15 @@ class TrackerRecorder(
                 val count = f.result[li + 2].toInt()
                 val off = li + 3
                 if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
+                    val lDir = laserDir ?: File(dir, "laser").apply { mkdirs() }.also { laserDir = it }
                     if (!loggedLaserLayer) {
                         loggedLaserLayer = true
-                        Log.i(TAG, "laser layer first: count=$count dir=${laserDir.absolutePath} canWrite=${laserDir.canWrite()}")
+                        Log.i(TAG, "laser layer first: count=$count dir=${lDir.absolutePath} canWrite=${lDir.canWrite()}")
                     }
                     val bb = java.nio.ByteBuffer.allocate(count * 3 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                     for (k in 0 until count * 3) bb.putFloat(f.result[off + k])
                     try {
-                        File(laserDir, "f%05d.f32".format(idx)).writeBytes(bb.array())
+                        File(lDir, "f%05d.f32".format(Locale.US, idx)).writeBytes(bb.array())
                         laserCamCount = count
                         laserFilesWritten++
                     } catch (e: Exception) {
@@ -254,7 +346,23 @@ class TrackerRecorder(
                 for (k in 0 until 16) { if (k > 0) sb2.append(' '); sb2.append(vp[k]) }
             }
             row.append(sb2.toString())
-            row.append(',').append(name).append('\n')
+            row.append(',').append(name)
+            row.append(',').append(if (f.focusD.isFinite() && f.focusD > 0f) String.format(Locale.US, "%.3f", f.focusD) else "")
+            fun appendTwist(v: Float) {
+                row.append(',')
+                if (v.isFinite()) row.append(String.format(Locale.US, "%.5f", v))
+            }
+            appendTwist(f.omegaX)
+            appendTwist(f.omegaY)
+            appendTwist(f.omegaZ)
+            appendTwist(f.velX)
+            appendTwist(f.velY)
+            appendTwist(f.velZ)
+            row.append(',')
+            if (f.skewSec.isFinite() && f.skewSec > 0.0) {
+                row.append(String.format(Locale.US, "%.6f", f.skewSec))
+            }
+            row.append('\n')
             synchronized(lock) {
                 framesWriter?.write(row.toString())
                 if (corners.isNotEmpty()) cornersWriter?.write(corners.toString())
@@ -270,13 +378,21 @@ class TrackerRecorder(
     }
 
     fun stop() {
+        accepting = false
         stopImu()
         val dir = sessionDir
-        sessionDir = null
-        queue.clear()
-        queue.offer(Frame(ByteArray(0), 0, 0, FloatArray(0), 0, 0.0, null))
+        if (dir != null) {
+            // Let all queued frames flush cleanly to disk before signaling drainLoop to exit.
+            val sentinel = Frame(ByteArray(0), 0, 0, FloatArray(0), 0, 0.0, null)
+            val offered = try { queue.offer(sentinel, 2, TimeUnit.SECONDS) } catch (_: InterruptedException) { false }
+            if (!offered) {
+                queue.clear()
+                queue.offer(sentinel)
+            }
+        }
         io.shutdown()
-        try { io.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        try { io.awaitTermination(5, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        sessionDir = null
         synchronized(lock) {
             try { framesWriter?.flush(); framesWriter?.close() } catch (_: Exception) {}
             try { imuWriter?.flush(); imuWriter?.close() } catch (_: Exception) {}
@@ -285,7 +401,7 @@ class TrackerRecorder(
             imuWriter = null
             cornersWriter = null
         }
-        if (dir != null) Log.i(TAG, "tracker recording stopped: " + dir.absolutePath + " frames=" + savedFrames + " laserFiles=" + laserFilesWritten + " dropped=" + droppedFrames)
+        if (dir != null) Log.i(TAG, "tracker recording stopped: " + dir.absolutePath + " frames=" + savedFrames + " laserFiles=" + laserFilesWritten + " laserImgs=" + laserImgsWritten + " dropped=" + droppedFrames)
     }
 
     companion object {

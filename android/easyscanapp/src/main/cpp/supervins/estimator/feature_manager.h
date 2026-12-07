@@ -74,6 +74,22 @@ class FeaturePerId
     {
     }
 
+    bool hasStereoObservation() const
+    {
+        for (const auto &f : feature_per_frame)
+        {
+            if (f.is_stereo) return true;
+        }
+        return false;
+    }
+
+    bool isUsableForOpt() const
+    {
+        const int n = static_cast<int>(feature_per_frame.size());
+        if (n >= 4) return true;
+        return STEREO && n >= 2 && hasStereoObservation();
+    }
+
     int endFrame();
 };
 

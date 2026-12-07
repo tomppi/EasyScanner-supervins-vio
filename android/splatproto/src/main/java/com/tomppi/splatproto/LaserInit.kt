@@ -10,104 +10,264 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Builds a combined, U2Net-masked Gaussian initialization PLY (`init.ply`) in the exact COLMAP
  * world that Cross3DGS trains in:
  *
- * 1. **BA-aligned laser sweeps** (fine-detail authority): tight ~1.2 mm Gaussians with glare-free
- *    multi-view HD RGB sampled from a bounded `RGB_565` LRU cache.
- * 2. **Masked Dense MVS (`dense.ply`)** (macro surface coverage): broader ~2.4 mm Gaussians filling
- *    areas the laser did not sweep so Cross3DGS starts with both sharp laser details and complete
- *    object coverage from iteration 0.
+ * 1. **SfM Sparse Points (`sparse.ply`)** (scene-wide background & macro structure): depth-scaled
+ *    semi-transparent Gaussians (`alpha ~ 0.12`) so full-room scans never miss background walls or
+ *    shelves outside the close-range stereo/laser volume.
+ * 2. **BA-aligned laser sweeps** (fine-detail authority): tight ~1.4 mm semi-transparent Gaussians
+ *    (`alpha ~ 0.25`) with glare-free multi-view HD RGB sampled from a bounded `RGB_565` LRU cache.
+ * 3. **Cleaned Dense MVS (`dense.ply`)** (macro object coverage): semi-transparent Gaussians
+ *    (`alpha ~ 0.12`) with near-camera lens-blocking floater culling so noisy close-range MVS blobs
+ *    never form an opaque fog curtain in front of cameras.
  */
 object LaserInit {
     private const val TAG = "LaserInit"
     private const val SH_C0 = 0.28209479177387814f
     private const val DEFAULT_GRAY = 0x9A
 
+    data class Options(
+        /** Initial linear opacity alpha for verified laser points (3DGS standard: semi-transparent). */
+        val laserInitAlpha: Float = 0.20f,
+        /** Initial linear opacity alpha for dense MVS points (low so gradients flow through layers). */
+        val mvsInitAlpha: Float = 0.12f,
+        /** Initial linear opacity alpha for SfM sparse background points. */
+        val sparseInitAlpha: Float = 0.12f,
+        /** Always include SfM sparse points for wide scene/background coverage. */
+        val includeSparse: Boolean = true,
+        /** Include dense MVS points when laser is absent (or when [preferLaserOverDense] is false). */
+        val includeDense: Boolean = true,
+        /** When verified BA laser sweeps exist, prefer crisp laser + sparse over noisy dense MVS. */
+        val preferLaserOverDense: Boolean = true,
+        /** Include BA-aligned laser points. */
+        val includeLaser: Boolean = true,
+        /** Hard near-camera clearance floor in meters to strip lens-blocking MVS floaters. */
+        val minCamClearanceM: Double = 0.08,
+        /** Adaptive near-camera clearance as a fraction of median dense-point camera distance. */
+        val minCamMedianFrac: Double = 0.40,
+        /** Upper cap on adaptive near-camera clearance in meters. */
+        val maxCamClearanceM: Double = 0.14,
+        /** Share of post-sparse budget allocated to verified laser vs dense MVS. */
+        val laserBudgetFrac: Float = 0.55f,
+        /** Metric Gaussian radius for verified laser points (meters). */
+        val laserScaleM: Double = 0.0014,
+        /** Metric Gaussian radius for dense MVS points (meters). */
+        val mvsScaleM: Double = 0.0028,
+        /** Depth-proportional scale factor for sparse SfM points (`scale = factor * nearestCamDist`). */
+        val sparseDepthScaleFactor: Double = 0.0075,
+    )
+
     fun build(
         scan: Scan,
         out: File,
-        maxGaussians: Int = 250_000,
+        maxGaussians: Int = 100_000,
         useMasks: Boolean = true,
+        options: Options = Options(),
     ): Boolean {
-        val poses = LaserMvsFusion.readColmapPoses(File(scan.dir, "sparse/0/images.txt")) ?: return false
-        if (poses.isEmpty()) return false
+        val allPoses = LaserMvsFusion.readColmapPoses(File(scan.dir, "sparse/0/images.txt")) ?: return false
+        if (allPoses.isEmpty()) return false
+        val primaryPoses = LaserMvsFusion.readColmapPoses(File(scan.dir, "sparse/0/images.txt"), onlyCameraId = 1)
+            ?.takeIf { it.isNotEmpty() } ?: allPoses
         val intr = LaserMvsFusion.readPrimaryIntrinsics(scan)
-        val rawDense = LaserMvsFusion.readParallaxPly(scan.dense, maxPoints = 1_200_000)
-            ?: LaserMvsFusion.readParallaxPly(scan.sparse, maxPoints = 1_200_000)
 
-        val unscaledFrames = LaserMvsFusion.loadBaLaserFramesTyped(scan, poses, scale = 1.0, vioToPoseScale = 1.0)
-        // `laserScale = z_laser_m / z_colmap`: divide metric laser coordinates by `laserScale`
-        // so the initial Gaussians land in COLMAP's native coordinate scale that Cross3DGS trains in.
-        val laserScale = if (unscaledFrames.isNotEmpty() && intr != null && rawDense != null && rawDense.count >= 20) {
-            LaserMvsFusion.estimateLaserScale(unscaledFrames, rawDense.xyzNxyz, 6, rawDense.count, intr)
-        } else 1.0
+        val rawDense = if (options.includeDense) {
+            LaserMvsFusion.readParallaxPly(scan.dense, maxPoints = 1_200_000)
+        } else null
+        val rawSparse = if (options.includeSparse || rawDense == null) {
+            LaserMvsFusion.readParallaxPly(scan.sparse, maxPoints = 150_000)
+        } else null
+
+        val unscaledFrames = if (options.includeLaser) {
+            LaserMvsFusion.loadBaLaserFramesTyped(scan, allPoses, scale = 1.0, vioToPoseScale = 1.0)
+        } else emptyList()
+
+        // Resolve metric scale (protecting exact ArUco/VIO BA worlds while still supporting arbitrary
+        // COLMAP scales when neither markers nor VIO exist): divide metric laser points by `laserScale`
+        // so initial Gaussians land in COLMAP's native coordinate frame that Cross3DGS trains in.
+        val scaleCloud = rawDense ?: rawSparse
+        val scaleRes = LaserMvsFusion.resolveMetricScale(scan, allPoses, unscaledFrames, scaleCloud, intr)
+        val laserScale = scaleRes.scale
         val invScale = 1.0 / laserScale
         val scaledFrames = if (unscaledFrames.isNotEmpty() && abs(laserScale - 1.0) > 1e-4) {
-            LaserMvsFusion.loadBaLaserFramesTyped(scan, poses, scale = 1.0, vioToPoseScale = invScale)
+            LaserMvsFusion.loadBaLaserFramesTyped(scan, allPoses, scale = 1.0, vioToPoseScale = invScale)
         } else unscaledFrames
 
         val maskViews = if (useMasks && intr != null) {
-            LaserMvsFusion.loadMaskViews(scan, poses, scale = 1.0, maxViews = 16)
+            LaserMvsFusion.loadMaskViews(scan, primaryPoses, scale = 1.0, maxViews = 16)
         } else emptyList()
 
         val maskedFrames = if (maskViews.isNotEmpty() && intr != null && scaledFrames.isNotEmpty()) {
-            LaserMvsFusion.filterLaserFramesByMasks(scaledFrames, maskViews, intr).first
+            LaserMvsFusion.filterLaserFramesByMasks(scaledFrames, maskViews, intr, pointScale = invScale).first
         } else scaledFrames
 
         val dense = if (rawDense != null && maskViews.isNotEmpty() && intr != null) {
-            LaserMvsFusion.filterByMasks(scan, rawDense, poses, intr, scale = 1.0, preloadedViews = maskViews).first
+            LaserMvsFusion.filterByMasks(scan, rawDense, primaryPoses, intr, scale = 1.0, preloadedViews = maskViews).first
         } else rawDense
 
-        // Gate laser frames against BA dense cloud (in COLMAP units) so stray air/table laser hits
-        // or drifted laser frames are never seeded into Cross3DGS.
-        val frames = if (maskedFrames.isNotEmpty() && dense != null && dense.count >= 500) {
-            val invF = invScale.toFloat()
-            val colmapFrames = if (abs(invScale - 1.0) > 1e-4) {
-                maskedFrames.map { lf ->
-                    val scaled = FloatArray(lf.pointsCamM.size) { i -> lf.pointsCamM[i] * invF }
-                    lf.copy(pointsCamM = scaled)
+        val sparse = if (rawSparse != null && maskViews.isNotEmpty() && intr != null) {
+            LaserMvsFusion.filterByMasks(scan, rawSparse, primaryPoses, intr, scale = 1.0, preloadedViews = maskViews).first
+        } else rawSparse
+
+        // Precompute primary camera centers for near-camera floater culling & depth-proportional sparse scales.
+        val camCentres = DoubleArray(primaryPoses.size * 3)
+        run {
+            var ci = 0
+            for (p in primaryPoses.values) {
+                val c = p.centre()
+                camCentres[ci * 3] = c[0]
+                camCentres[ci * 3 + 1] = c[1]
+                camCentres[ci * 3 + 2] = c[2]
+                ci++
+            }
+        }
+        val minCamClearance = computeNearCamClearance(dense ?: sparse, camCentres, invScale, options)
+        val minCamClearanceSq = minCamClearance * minCamClearance
+
+        // Self-calibrate laser plane in metric space against BA dense cloud and keep gap-fill points
+        // inside the padded object AABB while dropping only stray air hits and actively contradicting frames.
+        val frames = if (maskedFrames.isNotEmpty() && dense != null && dense.count >= 200) {
+            val metricDense = if (abs(laserScale - 1.0) > 1e-4) {
+                val s = laserScale.toFloat()
+                val arr = dense.xyzNxyz.copyOf()
+                for (i in 0 until dense.count) {
+                    arr[i * 6] *= s; arr[i * 6 + 1] *= s; arr[i * 6 + 2] *= s
                 }
+                dense.copy(xyzNxyz = arr)
+            } else dense
+            val metricFrames = if (abs(laserScale - 1.0) > 1e-4) {
+                maskedFrames.map { lf -> lf.copy(pose = lf.pose.scaled(laserScale)) }
             } else maskedFrames
-            val (gatedColmap, gated) = LaserMvsFusion.filterLaserFramesBySurface(
-                laserFrames = colmapFrames,
-                dense = dense,
-                splatSurfels = null,
-                cellM = 0.015 * invScale,
-                minFrameInlierFrac = 0.35,
-            )
-            if (gated) {
-                if (abs(invScale - 1.0) > 1e-4) {
-                    val fwdF = laserScale.toFloat()
-                    gatedColmap.map { lf ->
-                        lf.copy(pointsCamM = FloatArray(lf.pointsCamM.size) { i -> lf.pointsCamM[i] * fwdF })
+
+            val surface = LaserMvsFusion.SurfaceIndex.fromClouds(metricDense, null, cellM = 0.006, maxPoints = 200_000)
+            val planeCal = if (!surface.isEmpty()) {
+                LaserMvsFusion.calibrateLaserPlaneAgainstSurface(metricFrames, surface)
+            } else null
+            val calMetricFrames = if (planeCal != null && planeCal.applied) {
+                LaserMvsFusion.applyLaserPlaneCalibration(metricFrames, planeCal)
+            } else metricFrames
+
+            val bounds = LaserMvsFusion.computePaddedObjectBounds(metricDense, null, padM = 0.050)
+            val keptMetric = ArrayList<LaserMvsFusion.LaserFrame>(calMetricFrames.size)
+            for (lf in calMetricFrames) {
+                val r = lf.pose.r; val t = lf.pose.t
+                val pts = lf.pointsCamM
+                val n = pts.size / 3
+                if (n <= 0) continue
+                val keptPts = FloatArray(pts.size)
+                val p2pErrs = ArrayList<Double>(n)
+                var kept = 0
+                for (i in 0 until n) {
+                    val px = pts[i * 3].toDouble(); val py = pts[i * 3 + 1].toDouble(); val pz = pts[i * 3 + 2].toDouble()
+                    if (pz !in 0.08..1.50) continue
+                    val dx = px - t[0]; val dy = py - t[1]; val dz = pz - t[2]
+                    val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                    val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                    val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                    if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
+                    if (bounds != null &&
+                        (wx !in bounds[0]..bounds[1] || wy !in bounds[2]..bounds[3] || wz !in bounds[4]..bounds[5])
+                    ) continue
+                    if (!surface.isEmpty()) {
+                        val hit = surface.findNearest(wx, wy, wz, 0.018)
+                        if (hit != null) {
+                            val ar = abs(hit.signedP2p)
+                            p2pErrs.add(ar)
+                            if (ar > 0.009) continue
+                        }
                     }
-                } else gatedColmap
-            } else maskedFrames
+                    keptPts[kept * 3] = pts[i * 3]
+                    keptPts[kept * 3 + 1] = pts[i * 3 + 1]
+                    keptPts[kept * 3 + 2] = pts[i * 3 + 2]
+                    kept++
+                }
+                val contradicted = if (p2pErrs.size >= 15) {
+                    p2pErrs.sort()
+                    p2pErrs[p2pErrs.size / 2] > 0.010
+                } else false
+                if (!contradicted && kept > 0) {
+                    keptMetric += lf.copy(pointsCamM = if (kept == n) keptPts else keptPts.copyOf(kept * 3))
+                }
+            }
+            val finalMetric = keptMetric.ifEmpty { calMetricFrames }
+            if (abs(laserScale - 1.0) > 1e-4) {
+                finalMetric.map { lf -> lf.copy(pose = lf.pose.scaled(invScale)) }
+            } else finalMetric
         } else maskedFrames
 
         val hasLaser = frames.isNotEmpty()
         val hasDense = dense != null && dense.count > 0
-        if (!hasLaser && !hasDense) return false
+        val hasSparse = sparse != null && sparse.count > 0
+        if (!hasLaser && !hasDense && !hasSparse) return false
 
         val budget = maxGaussians.coerceAtLeast(1_000)
-        val laserBudget = if (hasDense) (budget * 3) / 5 else budget
 
-        val pts = ArrayList<Float>()
-        val shDc = ArrayList<Float>()
-        val logScales = ArrayList<Float>()
-        val opacities = ArrayList<Float>()
+        val pts = ArrayList<Float>(budget * 3)
+        val shDc = ArrayList<Float>(budget * 3)
+        val logScales = ArrayList<Float>(budget)
+        val opacities = ArrayList<Float>(budget)
 
-        val laserScaleColmap = (0.0012 * invScale).toFloat().coerceIn(1e-4f, 0.25f)
+        var sparseCount = 0
+        var culledNearCam = 0
+
+        // 1. SfM Sparse points FIRST: guarantees macro & background coverage across the whole scene.
+        if (hasSparse) {
+            val sp = sparse
+            val sparseBudget = if (hasLaser || hasDense) min(sp.count, (budget * 0.35f).toInt().coerceAtLeast(4_000)) else budget
+            val spStride = if (sp.count > sparseBudget && sparseBudget > 0) {
+                (sp.count + sparseBudget - 1) / sparseBudget
+            } else 1
+            val sparseOpacityLogit = logit(options.sparseInitAlpha)
+            val minSpScale = (0.002 * invScale).toFloat().coerceIn(2e-4f, 0.1f)
+            val maxSpScale = (0.045 * invScale).toFloat().coerceIn(minSpScale, 0.5f)
+            var i = 0
+            while (i < sp.count) {
+                val wx = sp.xyzNxyz[i * 6]
+                val wy = sp.xyzNxyz[i * 6 + 1]
+                val wz = sp.xyzNxyz[i * 6 + 2]
+                if (wx.isFinite() && wy.isFinite() && wz.isFinite() &&
+                    abs(wx) <= 1000f && abs(wy) <= 1000f && abs(wz) <= 1000f
+                ) {
+                    val dSq = nearestCamDistSq(wx.toDouble(), wy.toDouble(), wz.toDouble(), camCentres)
+                    if (dSq < minCamClearanceSq) {
+                        culledNearCam++
+                    } else {
+                        val cr = sp.rgb[i * 3].toInt() and 0xFF
+                        val cg = sp.rgb[i * 3 + 1].toInt() and 0xFF
+                        val cb = sp.rgb[i * 3 + 2].toInt() and 0xFF
+                        val scale = (sqrt(dSq) * options.sparseDepthScaleFactor).toFloat().coerceIn(minSpScale, maxSpScale)
+                        pts.add(wx); pts.add(wy); pts.add(wz)
+                        shDc.add(((cr / 255f) - 0.5f) / SH_C0)
+                        shDc.add(((cg / 255f) - 0.5f) / SH_C0)
+                        shDc.add(((cb / 255f) - 0.5f) / SH_C0)
+                        logScales.add(ln(scale))
+                        opacities.add(sparseOpacityLogit)
+                        sparseCount++
+                    }
+                }
+                i += spStride
+            }
+        }
+
+        val totalLaserPts = if (hasLaser) frames.sumOf { it.pointsCamM.size / 3 } else 0
+        val emitDense = hasDense && (!options.preferLaserOverDense || totalLaserPts < 2_000)
+        val remAfterSparse = (budget - sparseCount).coerceAtLeast(0)
+        val laserBudget = if (emitDense) {
+            (remAfterSparse * options.laserBudgetFrac.coerceIn(0.1f, 0.9f)).toInt()
+        } else remAfterSparse
+
+        val laserScaleColmap = (options.laserScaleM * invScale).toFloat().coerceIn(1e-4f, 0.25f)
         val laserLogScale = ln(laserScaleColmap)
-        val laserOpacity = 2.0f // sigmoid(2.0) ~ 0.88
+        val laserOpacity = logit(options.laserInitAlpha)
 
+        // 2. BA-aligned Laser sweeps (fine object detail authority).
         var laserCount = 0
-        if (hasLaser) {
-            val totalLaserPts = frames.sumOf { it.pointsCamM.size / 3 }
+        if (hasLaser && laserBudget > 0) {
             val laserStride = if (totalLaserPts > laserBudget && laserBudget > 0) {
                 (totalLaserPts + laserBudget - 1) / laserBudget
             } else 1
@@ -132,6 +292,7 @@ object LaserInit {
             }
 
             val rgbScratch = IntArray(3)
+            val uvScratch = DoubleArray(2)
             var globalIdx = 0
             for (lf in frames) {
                 val r = lf.pose.r
@@ -141,8 +302,6 @@ object LaserInit {
                     val p = lf.keyframePose
                     if (f != null && p != null) listOf(LaserMvsFusion.ColorSource(f, p)) else emptyList()
                 }
-                // Never sample laser Gaussian RGB from secondary fixed-focus Ultrawide (_c1/_c2) stills
-                // when primary autofocused Wide sources exist.
                 val sources = rawSources.filter { !it.file.name.contains("_c1.") && !it.file.name.contains("_c2.") }
                     .ifEmpty { rawSources }
                 val loadedSources = if (intr != null) {
@@ -167,6 +326,10 @@ object LaserInit {
                     val wz = r[2] * dx + r[5] * dy + r[8] * dz
                     if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
                     if (abs(wx) > 1000.0 || abs(wy) > 1000.0 || abs(wz) > 1000.0) continue
+                    if (nearestCamDistSq(wx, wy, wz, camCentres) < minCamClearanceSq) {
+                        culledNearCam++
+                        continue
+                    }
 
                     var cr = DEFAULT_GRAY; var cg = DEFAULT_GRAY; var cb = DEFAULT_GRAY
                     if (intr != null && loadedSources.isNotEmpty()) {
@@ -174,11 +337,12 @@ object LaserInit {
                         for ((kp, bmp) in loadedSources) {
                             val kr = kp.r; val kt = kp.t
                             val cz = kr[6] * wx + kr[7] * wy + kr[8] * wz + kt[2]
-                            if (cz <= 0.02) continue
+                            if (cz <= 0.04) continue
                             val cx = kr[0] * wx + kr[1] * wy + kr[2] * wz + kt[0]
                             val cy = kr[3] * wx + kr[4] * wy + kr[5] * wz + kt[1]
-                            val u = ((intr.fx * cx / cz + intr.cx) * bmp.width / max(1, intr.width)).roundToInt()
-                            val v = ((intr.fy * cy / cz + intr.cy) * bmp.height / max(1, intr.height)).roundToInt()
+                            if (!LaserMvsFusion.projectDistorted(cx, cy, cz, intr, uvScratch, minZ = 0.04)) continue
+                            val u = (uvScratch[0] * bmp.width / max(1, intr.width)).roundToInt()
+                            val v = (uvScratch[1] * bmp.height / max(1, intr.height)).roundToInt()
                             if (u in 0 until bmp.width && v in 0 until bmp.height) {
                                 rgbScratch[sampled++] = bmp.getPixel(u, v)
                                 if (sampled == rgbScratch.size) break
@@ -207,20 +371,21 @@ object LaserInit {
             bitmaps.clear()
         }
 
+        // 3. Cleaned Dense MVS points (with strict near-camera floater culling and low initial opacity).
         var mvsCount = 0
-        val mvsBudget = (budget - laserCount).coerceAtLeast(0)
-        if (dense != null && dense.count > 0 && mvsBudget > 0) {
+        val mvsBudget = (budget - sparseCount - laserCount).coerceAtLeast(0)
+        if (emitDense && dense != null && dense.count > 0 && mvsBudget > 0) {
             val mvsStride = if (dense.count > mvsBudget) {
                 (dense.count + mvsBudget - 1) / mvsBudget
             } else 1
             val mvsScaleColmap = if (hasLaser) {
-                (0.0024 * invScale).toFloat().coerceIn(2e-4f, 0.25f)
+                (options.mvsScaleM * invScale).toFloat().coerceIn(2e-4f, 0.25f)
             } else {
                 val span = LaserMvsFusion.robustSpanMetres(dense, emptyList())
                 (span / 160.0).toFloat().coerceIn(0.0015f, 0.08f)
             }
             val mvsLogScale = ln(mvsScaleColmap)
-            val mvsOpacity = 0.85f // sigmoid(0.85) ~ 0.70
+            val mvsOpacity = logit(options.mvsInitAlpha)
 
             var i = 0
             while (i < dense.count) {
@@ -230,16 +395,21 @@ object LaserInit {
                 if (wx.isFinite() && wy.isFinite() && wz.isFinite() &&
                     abs(wx) <= 1000f && abs(wy) <= 1000f && abs(wz) <= 1000f
                 ) {
-                    val cr = dense.rgb[i * 3].toInt() and 0xFF
-                    val cg = dense.rgb[i * 3 + 1].toInt() and 0xFF
-                    val cb = dense.rgb[i * 3 + 2].toInt() and 0xFF
-                    pts.add(wx); pts.add(wy); pts.add(wz)
-                    shDc.add(((cr / 255f) - 0.5f) / SH_C0)
-                    shDc.add(((cg / 255f) - 0.5f) / SH_C0)
-                    shDc.add(((cb / 255f) - 0.5f) / SH_C0)
-                    logScales.add(mvsLogScale)
-                    opacities.add(mvsOpacity)
-                    mvsCount++
+                    val dSq = nearestCamDistSq(wx.toDouble(), wy.toDouble(), wz.toDouble(), camCentres)
+                    if (dSq < minCamClearanceSq) {
+                        culledNearCam++
+                    } else {
+                        val cr = dense.rgb[i * 3].toInt() and 0xFF
+                        val cg = dense.rgb[i * 3 + 1].toInt() and 0xFF
+                        val cb = dense.rgb[i * 3 + 2].toInt() and 0xFF
+                        pts.add(wx); pts.add(wy); pts.add(wz)
+                        shDc.add(((cr / 255f) - 0.5f) / SH_C0)
+                        shDc.add(((cg / 255f) - 0.5f) / SH_C0)
+                        shDc.add(((cb / 255f) - 0.5f) / SH_C0)
+                        logScales.add(mvsLogScale)
+                        opacities.add(mvsOpacity)
+                        mvsCount++
+                    }
                 }
                 i += mvsStride
             }
@@ -251,8 +421,11 @@ object LaserInit {
         runCatching {
             Log.i(
                 TAG,
-                "built combined Cross3DGS init: total=$count (laser=$laserCount mvs=$mvsCount) " +
-                    "laserScale=%.4f masked=${maskViews.isNotEmpty()}".format(laserScale),
+                (
+                    "built Cross3DGS init: total=$count (sparse=$sparseCount laser=$laserCount mvs=$mvsCount " +
+                        "culledNearCam=$culledNearCam clearance=%.3f) alpha=(sp=%.2f las=%.2f mvs=%.2f) " +
+                        "laserScale=%.4f masked=${maskViews.isNotEmpty()}"
+                    ).format(minCamClearance, options.sparseInitAlpha, options.laserInitAlpha, options.mvsInitAlpha, laserScale),
             )
         }
 
@@ -284,5 +457,53 @@ object LaserInit {
             if (chunk.position() > 0) os.write(chunk.array(), 0, chunk.position())
         }
         return true
+    }
+
+    /** Pure-math helper (unit-testable): squared distance from `(wx,wy,wz)` to the nearest camera center. */
+    internal fun nearestCamDistSq(wx: Double, wy: Double, wz: Double, camCentres: DoubleArray): Double {
+        val n = camCentres.size / 3
+        if (n <= 0) return Double.POSITIVE_INFINITY
+        var best = Double.POSITIVE_INFINITY
+        for (i in 0 until n) {
+            val dx = wx - camCentres[i * 3]
+            val dy = wy - camCentres[i * 3 + 1]
+            val dz = wz - camCentres[i * 3 + 2]
+            val d2 = dx * dx + dy * dy + dz * dz
+            if (d2 < best) best = d2
+        }
+        return best
+    }
+
+    /** Pure-math helper (unit-testable): computes near-camera floater rejection clearance in COLMAP units. */
+    internal fun computeNearCamClearance(
+        cloud: LaserMvsFusion.DenseCloud?,
+        camCentres: DoubleArray,
+        invScale: Double,
+        options: Options,
+    ): Double {
+        val hardMin = options.minCamClearanceM * invScale
+        if (cloud == null || cloud.count < 32 || camCentres.size < 3) return hardMin
+        val step = max(1, cloud.count / 2048)
+        val dists = ArrayList<Double>(2048)
+        var i = 0
+        while (i < cloud.count) {
+            val x = cloud.xyzNxyz[i * 6].toDouble()
+            val y = cloud.xyzNxyz[i * 6 + 1].toDouble()
+            val z = cloud.xyzNxyz[i * 6 + 2].toDouble()
+            if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                dists.add(sqrt(nearestCamDistSq(x, y, z, camCentres)))
+            }
+            i += step
+        }
+        if (dists.size < 16) return hardMin
+        dists.sort()
+        val med = dists[dists.size / 2]
+        val adaptive = (med * options.minCamMedianFrac).coerceAtMost(options.maxCamClearanceM * invScale)
+        return max(hardMin, adaptive)
+    }
+
+    internal fun logit(alpha: Float): Float {
+        val a = alpha.coerceIn(1e-3f, 1f - 1e-3f)
+        return ln(a / (1f - a))
     }
 }

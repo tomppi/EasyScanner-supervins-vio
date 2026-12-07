@@ -96,10 +96,14 @@ public:
 
   int lastTrackedCount() const { return last_tracked_; }
   int lastTotalCount() const { return last_total_; }
+  const std::vector<int> &prevIds() const { return prev_ids_; }
+  const std::vector<cv::Point2f> &prevKp() const { return prev_kp_; }
+  const std::vector<std::vector<float>> &prevDesc() const { return prev_desc_; }
 
 private:
   CameraModel cam_;
   cv::Mat prev_gray_;
+  std::vector<cv::Mat> prev_pyr_;
   double prev_ts_ = -1.0;
   int next_id_ = 1;
   float inlier_hist_ = 1.0f;

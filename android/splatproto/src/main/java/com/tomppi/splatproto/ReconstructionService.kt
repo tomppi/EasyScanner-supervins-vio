@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -77,24 +78,17 @@ class ReconstructionService : Service() {
             startForeground(NOTIFICATION, n)
         }
         val ps = PipelineSettings.load(this)
-        val processing = Processing(
-            name = "settings",
-            featureMaxSide = ps.sfmFeatureSide,
-            maxFeatures = ps.sfmMaxFeatures,
-            denseMaxSide = ps.sfmDenseMaxSide,
-            maxDenseImages = ps.sfmDenseMaxImages,
-            dense = ps.sfmDense,
-        )
         val scanMetaMarkerMm = runCatching {
-            if (scan.meta.isFile) org.json.JSONObject(scan.meta.readText()).optDouble("markerSizeMm", 0.0) else 0.0
+            if (scan.meta.isFile) JSONObject(scan.meta.readText()).optDouble("markerSizeMm", 0.0) else 0.0
         }.getOrDefault(0.0)
         val markerMm = when {
             scanMetaMarkerMm.isFinite() && scanMetaMarkerMm > 0.0 -> kotlin.math.round(scanMetaMarkerMm).toInt()
             ps.sfmMarkerMm > 0f -> kotlin.math.round(ps.sfmMarkerMm).toInt()
             else -> Settings.markerSizeMm(this)
         }
+        val nativeOptions = ps.toNativeOptions(markerMm)
         thread(name = "parallax-reconstruction") {
-            val result = Reconstruction.run(scan, processing, markerMm) { stage, f ->
+            val result = runWithNativeOptions(scan, nativeOptions) { stage, f ->
                 _state.value = Job.Running(scan, stage, f, cancel)
                 val now = System.currentTimeMillis()
                 if (now - lastNotified > 500) {
@@ -108,6 +102,64 @@ class ReconstructionService : Service() {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Runs Parallax reconstruction through [NativeCore.reconstruct] forwarding the complete
+     * 11-slot [nativeOptions] (including `sfmMatchWindow`, `sfmRatio`, `sfmMaxReproj`,
+     * `sfmMinTriAngle`, and `sfmRollingShutter`, P2-16).
+     */
+    private fun runWithNativeOptions(
+        scan: Scan,
+        nativeOptions: IntArray,
+        progress: NativeCore.Progress,
+    ): Result<JSONObject> {
+        val loaded = scan.load() ?: return Result.failure(IllegalStateException("scan.json is missing or damaged"))
+        val cams = loaded.cameras
+        val imgs = loaded.images.filter { File(scan.imagesDir, it.file).exists() }
+        if (imgs.size < 3) return Result.failure(IllegalStateException("Need at least three keyframes"))
+        val camArr = DoubleArray(cams.size * 15)
+        val flags = IntArray(cams.size)
+        cams.forEachIndexed { k, c ->
+            val i = c.intr
+            val p = c.position
+            doubleArrayOf(
+                c.index.toDouble(), i.width.toDouble(), i.height.toDouble(), i.fx, i.fy, i.cx, i.cy,
+                i.k1, i.k2, i.p1, i.p2, i.k3,
+                p?.get(0)?.toDouble() ?: 0.0, p?.get(1)?.toDouble() ?: 0.0, p?.get(2)?.toDouble() ?: 0.0,
+            ).copyInto(camArr, k * 15)
+            flags[k] = (if (i.calibrated) 1 else 0) or (if (p != null) 2 else 0)
+        }
+        val up = FloatArray(imgs.size * 3)
+        imgs.forEachIndexed { k, im -> im.up.copyInto(up, k * 3) }
+        val motion = DoubleArray(imgs.size * 6)
+        imgs.forEachIndexed { k, im ->
+            val g = im.gyro
+            doubleArrayOf(
+                im.timestampNs / 1e9, im.rsSkewNs / 1e9,
+                g?.get(0)?.toDouble() ?: 0.0, g?.get(1)?.toDouble() ?: 0.0, g?.get(2)?.toDouble() ?: 0.0,
+                if (g != null) 1.0 else 0.0,
+            ).copyInto(motion, k * 6)
+        }
+        val imageVio = DoubleArray(imgs.size * 16)
+        val imageVioFlags = IntArray(imgs.size)
+        imgs.forEachIndexed { k, im ->
+            val vp = im.vioPose
+            if (vp != null && vp.size == 16 && vp.all { it.isFinite() }) {
+                vp.copyInto(imageVio, k * 16)
+                imageVioFlags[k] = 1
+            }
+        }
+        val json = NativeCore.reconstruct(
+            camArr, flags,
+            imgs.map { File(scan.imagesDir, it.file).absolutePath }.toTypedArray(),
+            imgs.map { it.camera }.toIntArray(), imgs.map { it.rig }.toIntArray(), up, motion,
+            imageVio, imageVioFlags,
+            scan.dir.absolutePath, scan.imagesDir.absolutePath, nativeOptions, progress,
+        )
+        val report = runCatching { JSONObject(json) }.getOrElse { return Result.failure(it) }
+        return if (report.optBoolean("ok")) Result.success(report)
+        else Result.failure(IllegalStateException(report.optString("message", "Reconstruction failed")))
     }
 
     private fun notification(scan: Scan, stage: String, fraction: Float): Notification {

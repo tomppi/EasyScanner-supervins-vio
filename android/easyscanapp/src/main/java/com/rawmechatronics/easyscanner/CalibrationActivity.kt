@@ -50,6 +50,17 @@ class CalibrationActivity : android.app.Activity() {
         body.setPadding(0, pad, 0, pad)
         col.addView(body)
 
+        val fullRigBtn = Button(this)
+        fullRigBtn.text = "Full On-Phone Calibration (Cameras + Stereo + IMU)"
+        fullRigBtn.setOnClickListener {
+            val i = Intent(this, MainActivity::class.java).apply {
+                putExtra("full_rig_calib", true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(i)
+        }
+        col.addView(fullRigBtn)
+
         val load = Button(this)
         load.text = "Load calibrations… (YAML / JSON)"
         load.setOnClickListener {
@@ -64,6 +75,65 @@ class CalibrationActivity : android.app.Activity() {
             }
         }
         col.addView(load)
+
+        val focusCurveBtn = Button(this)
+        val existingCurve = FocusIntrinsicsModel.load(filesDir)
+        val savedFocusStops = existingCurve.anchors.count { it.source == "focus_curve" }
+        focusCurveBtn.text = if (savedFocusStops >= 2 && existingCurve.hasEmpiricalCurve) {
+            "Fill / Calibrate 20–60 cm Focus Curve ($savedFocusStops stops saved)"
+        } else {
+            "Calibrate 20–60 cm Focus Curve (3 stops)"
+        }
+        focusCurveBtn.setOnClickListener {
+            val i = Intent(this, MainActivity::class.java).apply {
+                putExtra("focus_curve_calib", true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(i)
+        }
+        col.addView(focusCurveBtn)
+
+        val zuptCalibBtn = Button(this)
+        val existingZupt = ZuptCalibration.load(filesDir)
+        zuptCalibBtn.text = if (existingZupt.calibrated) {
+            "Recalibrate ZUPT (Hold Still vs Very Slow Creep)"
+        } else {
+            "Calibrate ZUPT (Hold Still vs Very Slow Creep · 5 cycles)"
+        }
+        zuptCalibBtn.setOnClickListener {
+            val i = Intent(this, MainActivity::class.java).apply {
+                putExtra("zupt_calib", true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(i)
+        }
+        col.addView(zuptCalibBtn)
+
+        val clearZuptBtn = Button(this)
+        clearZuptBtn.text = "Reset ZUPT calibration to defaults"
+        clearZuptBtn.setOnClickListener {
+            val existed = ZuptCalibration.clear(filesDir)
+            zuptCalibBtn.text = "Calibrate ZUPT (Hold Still vs Very Slow Creep · 5 cycles)"
+            body.text = (if (existed) "Cleared zupt_calib.json (using tightened default ZUPT thresholds).\n\n"
+            else "No saved ZUPT calibration to clear.\n\n") + describe()
+        }
+        col.addView(clearZuptBtn)
+
+        val restoreBackupBtn = Button(this)
+        restoreBackupBtn.text = "Restore Previous Calibration Backup…"
+        restoreBackupBtn.setOnClickListener { showRestoreBackupDialog() }
+        col.addView(restoreBackupBtn)
+
+        val clearFocusCurveBtn = Button(this)
+        clearFocusCurveBtn.text = "Clear 20–60 cm Focus Curve"
+        clearFocusCurveBtn.setOnClickListener {
+            val f = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
+            val existed = f.exists() && f.delete()
+            focusCurveBtn.text = "Calibrate 20–60 cm Focus Curve (3 stops)"
+            body.text = (if (existed) "Cleared wide_focus_curve.json (using single-focus Kalibr + thin-lens fallback).\n\n"
+            else "No saved focus curve to clear.\n\n") + describe()
+        }
+        col.addView(clearFocusCurveBtn)
 
         val refresh = Button(this)
         refresh.text = "Refresh"
@@ -110,11 +180,25 @@ class CalibrationActivity : android.app.Activity() {
             return
         }
         // Auto-detect stereo Kalibr camchain-imucam.yaml (cam0 + cam1 + T_cn_cnm1) and install both lenses + rig extrinsics in one tap!
-        val stereoProfile = VioCalibrationProfile.parseStereoKalibrYaml(trimmed)
-        if (stereoProfile != null) {
-            val msg = applyLoadedStereoKalibr(trimmed, stereoProfile)
+        val stereoSections = VioCalibrationProfile.splitCamSections(trimmed)
+        if (stereoSections.containsKey("cam0") && stereoSections.containsKey("cam1")) {
+            val stereoProfile = VioCalibrationProfile.parseStereoKalibrYaml(trimmed)
+            if (stereoProfile != null) {
+                val msg = applyLoadedStereoKalibr(trimmed, stereoProfile)
+                body.text = msg + "\n\n" + describe()
+                Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+                return
+            }
+            val c0Check = VioCalibrationProfile.validate(stereoSections["cam0"]!!)
+            val c1Check = VioCalibrationProfile.validate(stereoSections["cam1"]!!)
+            val reason = when {
+                !c0Check.ok -> "cam0: ${c0Check.message}"
+                !c1Check.ok -> "cam1: ${c1Check.message}"
+                else -> "invalid stereo intrinsics, baseline, or pinhole/radtan model"
+            }
+            val msg = "Load failed (stereo Kalibr YAML): $reason"
             body.text = msg + "\n\n" + describe()
-            Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return
         }
         val looksUltrawide = detectUltrawideProfile(trimmed)
@@ -187,18 +271,34 @@ class CalibrationActivity : android.app.Activity() {
         return try {
             target.writeText(text)
             if (forUltrawide) {
-                extractIntrinsicsFromKalibrYaml(text)?.let { uwJson ->
+                extractIntrinsicsFromKalibrYaml(text, lensRole = "ultrawide")?.let { uwJson ->
                     runCatching { File(filesDir, "live_intrinsics_uw.json").writeText(uwJson.toString(2)) }
                 }
             } else {
-                // Keep Wide backup synced when user installs a new Wide Kalibr profile.
+                // Keep Wide backup and live_intrinsics.json synced when user installs a new Wide Kalibr profile,
+                // and remove any stale stereo YAML so VioRunner.syncVioIntrinsics doesn't clobber or mismatch it.
                 runCatching { File(dir, "kalibr_imucam_chain_wide.yaml").writeText(text) }
+                extractIntrinsicsFromKalibrYaml(text, lensRole = "wide")?.let { wideJson ->
+                    runCatching { File(filesDir, "live_intrinsics.json").writeText(wideJson.toString(2)) }
+                }
+                val staleStereo = File(dir, "kalibr_imucam_chain_stereo.yaml")
+                if (staleStereo.exists()) {
+                    runCatching {
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        staleStereo.copyTo(File(dir, "kalibr_imucam_chain_stereo.yaml.bak-wide-$stamp"), overwrite = true)
+                        staleStereo.delete()
+                    }
+                }
             }
             val sb = StringBuilder()
             sb.append("Loaded ${if (forUltrawide) "Ultrawide" else "Wide"} camera-IMU calibration profile.\n")
             sb.append("  ").append(v.message).append('\n')
             sb.append("  saved to files/openvins-config/").append(fileName).append('\n')
-            if (forUltrawide) sb.append("  also updated files/live_intrinsics_uw.json for Stereo Rig / Tags / Parallax\n")
+            if (forUltrawide) {
+                sb.append("  also updated files/live_intrinsics_uw.json for Stereo Rig / Tags / Parallax\n")
+            } else {
+                sb.append("  also updated files/live_intrinsics.json and cleared stale stereo YAML\n")
+            }
             if (backup != null) sb.append("  previous profile kept as ").append(backup).append('\n')
             sb.append("  Restart tracking so VIO reloads it.")
             sb.toString()
@@ -211,6 +311,16 @@ class CalibrationActivity : android.app.Activity() {
         fullYaml: String,
         p: VioCalibrationProfile.StereoKalibrProfile,
     ): String {
+        val resolved = VioCalibrationProfile.resolveWideAndUw(p)
+        val wideCam = resolved.wide
+        val uwCam = resolved.uw
+        // VioRunner.syncStereoSuperVinsConfig assumes cam0=Wide, cam1=UW in kalibr_imucam_chain_stereo.yaml;
+        // rewrite into canonical cam0=Wide / cam1=UW order whenever the imported file had cam0=UW.
+        val canonicalStereoYaml = if (resolved.cam0WasWide) {
+            fullYaml
+        } else {
+            VioCalibrationProfile.formatCanonicalStereoYaml(resolved)
+        }
         val dir = File(filesDir, "openvins-config").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         fun backupAndWrite(file: File, content: String) {
@@ -228,30 +338,32 @@ class CalibrationActivity : android.app.Activity() {
             put("source", "kalibr_stereo")
         }
         return try {
-            backupAndWrite(File(dir, "kalibr_imucam_chain_stereo.yaml"), fullYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain.yaml"), p.cam0.rawSectionYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain_wide.yaml"), p.cam0.rawSectionYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain_uw.yaml"), p.cam1.rawSectionYaml)
-            backupAndWrite(File(filesDir, "live_intrinsics.json"), camJson(p.cam0, "wide").toString(2))
-            backupAndWrite(File(filesDir, "live_intrinsics_uw.json"), camJson(p.cam1, "ultrawide").toString(2))
+            backupAndWrite(File(dir, "kalibr_imucam_chain_stereo.yaml"), canonicalStereoYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain.yaml"), wideCam.rawSectionYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_wide.yaml"), wideCam.rawSectionYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_uw.yaml"), uwCam.rawSectionYaml)
+            backupAndWrite(File(filesDir, "live_intrinsics.json"), camJson(wideCam, "wide").toString(2))
+            backupAndWrite(File(filesDir, "live_intrinsics_uw.json"), camJson(uwCam, "ultrawide").toString(2))
             val extJson = JSONObject().apply {
                 put("source", "kalibr_stereo")
                 put("baseline_meters", p.baselineMeters)
                 put("relative_angle_deg", p.relativeAngleDeg)
-                put("t_wide_from_uw", org.json.JSONArray(p.tCam0FromCam1.toList()))
-                put("t_uw_from_wide", org.json.JSONArray(p.tCam1FromCam0.toList()))
+                put("t_wide_from_uw", org.json.JSONArray(resolved.tWideFromUw.toList()))
+                put("t_uw_from_wide", org.json.JSONArray(resolved.tUwFromWide.toList()))
             }
             backupAndWrite(File(filesDir, "stereo_extrinsics.json"), extJson.toString(2))
+            val swapNote = if (resolved.cam0WasWide) "" else " (auto-mapped cam1->Wide, cam0->UW by fx/width)"
             String.format(
                 Locale.US,
-                "Loaded STEREO Kalibr camera-IMU calibration (Wide + Ultrawide)!\n" +
-                    "  cam0 (Wide): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
-                    "  cam1 (UW):   %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
+                "Loaded STEREO Kalibr camera-IMU calibration (Wide + Ultrawide)%s!\n" +
+                    "  Wide (%s): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
+                    "  UW   (%s): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
                     "  baseline: %.2f mm · angle: %.2f°\n" +
                     "  saved kalibr_imucam_chain_stereo.yaml, live_intrinsics[_uw].json, stereo_extrinsics.json\n" +
                     "  Restart EasyScanner to apply across CREStereo, Stereo Laser, and Stereo SuperVINS.",
-                p.cam0.width, p.cam0.height, p.cam0.fx, p.cam0.fy, p.cam0.timeshiftS * 1000.0,
-                p.cam1.width, p.cam1.height, p.cam1.fx, p.cam1.fy, p.cam1.timeshiftS * 1000.0,
+                swapNote,
+                wideCam.key, wideCam.width, wideCam.height, wideCam.fx, wideCam.fy, wideCam.timeshiftS * 1000.0,
+                uwCam.key, uwCam.width, uwCam.height, uwCam.fx, uwCam.fy, uwCam.timeshiftS * 1000.0,
                 p.baselineMeters * 1000.0, p.relativeAngleDeg,
             )
         } catch (e: Exception) {
@@ -259,7 +371,7 @@ class CalibrationActivity : android.app.Activity() {
         }
     }
 
-    private fun extractIntrinsicsFromKalibrYaml(yaml: String): JSONObject? {
+    private fun extractIntrinsicsFromKalibrYaml(yaml: String, lensRole: String = "ultrawide"): JSONObject? {
         val intrM = Regex("(?m)^\\s*intrinsics\\s*:\\s*\\[([^\\]]+)\\]").find(yaml) ?: return null
         val resM = Regex("(?m)^\\s*resolution\\s*:\\s*\\[([^\\]]+)\\]").find(yaml) ?: return null
         val intr = intrM.groupValues[1].split(',').mapNotNull { it.trim().toDoubleOrNull() }
@@ -276,7 +388,8 @@ class CalibrationActivity : android.app.Activity() {
             )))
             put("width", res[0]); put("height", res[1])
             put("calibrated", true)
-            put("lens_role", "ultrawide")
+            put("lens_role", lensRole)
+            put("source", "kalibr")
         }
     }
 
@@ -386,6 +499,11 @@ class CalibrationActivity : android.app.Activity() {
         startActivity(i)
     }
 
+    override fun onResume() {
+        super.onResume()
+        render()
+    }
+
     private fun render() {
         body.text = describe()
     }
@@ -405,6 +523,18 @@ class CalibrationActivity : android.app.Activity() {
             sb.append("  source %s  focus %s\n".format(
                 if (cam.optBoolean("calibrated")) "board" else "vendor",
                 cam.opt("focus_diopters") ?: "-"))
+        }
+
+        val focusModel = FocusIntrinsicsModel.load(filesDir)
+        sb.append("\nWide Autofocus Intrinsics Curve (wide_focus_curve.json)\n")
+        sb.append("  ").append(focusModel.summaryText().replace("\n", "\n  ")).append('\n')
+        for (a in focusModel.anchors) {
+            val cm = if (a.focusDiopters > 0.05) 100.0 / a.focusDiopters else 0.0
+            sb.append(String.format(
+                Locale.US,
+                "    stop %.2f D (~%.0f cm): fx=%.1f fy=%.1f cx=%.1f cy=%.1f (%.0fx%.0f rms=%.2f %s)\n",
+                a.focusDiopters, cm, a.fx, a.fy, a.cx, a.cy, a.width, a.height, a.rmsPx, a.source,
+            ))
         }
 
         val uwCam = readJson(File(filesDir, "live_intrinsics_uw.json"))
@@ -465,6 +595,28 @@ class CalibrationActivity : android.app.Activity() {
             }
         }
 
+        sb.append("\nVIO ZUPT stationarity (zupt_calib.json)\n")
+        val zuptFloor = ZuptCalibration.readImuNoiseFloor(filesDir)
+        val zuptCfg = ZuptCalibration.load(filesDir)
+        sb.append("  ").append(zuptCfg.summary(zuptFloor)).append('\n')
+        zuptFloor?.let { floor ->
+            sb.append(String.format(
+                Locale.US,
+                "  stationary IMU floor (%.0f Hz): gyro σ=%.2f°/s (min %.2f°/s) · acc σ=%.3f m/s² (min %.3f)\n",
+                floor.updateRateHz,
+                floor.gyroSampleSigmaRadps * (180.0 / kotlin.math.PI),
+                floor.minMeanGyroRadps * (180.0 / kotlin.math.PI),
+                floor.accSampleSigmaMps2,
+                floor.minAccStdMps2,
+            ))
+        }
+        if (zuptCfg.note.isNotBlank()) {
+            sb.append("  note: ").append(zuptCfg.note).append('\n')
+        }
+        if (zuptCfg.diagnostics.isNotBlank()) {
+            sb.append("  data: ").append(zuptCfg.diagnostics).append('\n')
+        }
+
         sb.append("\nVIO estimator (estimator_config.yaml, selected)\n")
         for (line in yamlLines("estimator_config.yaml")) {
             val t = line.trim()
@@ -496,14 +648,36 @@ class CalibrationActivity : android.app.Activity() {
         return sb.toString()
     }
 
-    private companion object {
-        const val GUIDANCE = """Camera-IMU Calibration Profiles
-Capture an AprilGrid + IMU ROS 1 .bag with the imucalib app, solve it offline with Kalibr on your PC, then tap "Load calibrations…" to install any of:
-• *-camchain-imucam.yaml / kalibr_imucam_chain.yaml (camera-IMU extrinsics & timeshift)
-• imu.yaml / kalibr_imu_chain.yaml (stationary Allan-deviation IMU noise parameters)
-• live_intrinsics.json (camera intrinsics)
+    private fun showRestoreBackupDialog() {
+        val backups = RigCalibrationWriter.listBackups(filesDir)
+        if (backups.isEmpty()) {
+            Toast.makeText(this, "No calibration backups saved yet.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = backups.map { dir ->
+            val stamp = dir.name.removePrefix(RigCalibrationWriter.BACKUP_PREFIX)
+            "Backup $stamp"
+        }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Restore Calibration Backup")
+            .setItems(labels) { _, which ->
+                val dir = backups[which]
+                val restored = RigCalibrationWriter.restoreBackup(filesDir, dir)
+                val msg = "Restored $restored files from ${dir.name}. Return to camera to reload VIO & intrinsics."
+                body.text = msg + "\n\n" + describe()
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
 
-Each file is auto-detected, validated, and saved as active (backing up the previous profile). Restart EasyScan after loading or resetting so VIO reloads it."""
+    private companion object {
+        const val GUIDANCE = """On-Phone Full Rig Calibration & Kalibr Profiles
+Tap "Full On-Phone Calibration" to calibrate Wide & Ultrawide intrinsics, stereo baseline/angle, IMU noise floor, and 6-DoF Camera↔IMU extrinsics & timeshift directly on your phone (no PC required):
+• Lay the ChArUco board flat on a table and move in a HALF-BALL (dome) shape over it (tilting 30°–45° across all sides while keeping the board in sight).
+• Every save backs up your previous calibration automatically (1-tap restore below).
+
+You can also tap "Load calibrations…" to import external Kalibr YAML/JSON files (*-camchain-imucam.yaml, imu.yaml, live_intrinsics.json)."""
     }
 
     private fun readJson(f: File): JSONObject? {

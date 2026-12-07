@@ -91,6 +91,7 @@ class PipelineActivity : ComponentActivity() {
         val ply: String? = null,
         val hasMasks: Boolean = false,
         val fusedStl: String? = null,
+        val fusedCloudPly: String? = null,
         val fusedCloudSplat: String? = null,
         val laserOnlyPly: String? = null,
     )
@@ -112,6 +113,42 @@ class PipelineActivity : ComponentActivity() {
 
     private fun scanHasMasks(dir: File?): Boolean =
         dir != null && File(dir, "masks").listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.isNotEmpty() == true
+
+    /**
+     * Resolves the newest editable fused cloud `.ply` for [scan], preferring any cropped copy
+     * (`fused-<scan>-cropped*.ply`) saved from SplatViewerActivity over the raw `fused-<scan>.ply`.
+     */
+    private fun latestEditableFusedPly(scan: Scan): File? {
+        val splatsDir = File(filesDir, "splats")
+        val prefix = "fused-${scan.name}"
+        val cropped = splatsDir.listFiles { f ->
+            f.isFile && f.length() > 32L && f.name.endsWith(".ply", true) &&
+                f.name.startsWith("$prefix-cropped")
+        }?.maxByOrNull { it.lastModified() }
+        if (cropped != null) return cropped
+        val libraryCopy = File(splatsDir, "$prefix.ply").takeIf { it.isFile && it.length() > 32L }
+        if (libraryCopy != null) return libraryCopy
+        return File(scan.dir, "exports/fused-cloud.ply").takeIf { it.isFile && it.length() > 32L }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val scan = lastScan ?: return
+        if (state.value.scanKind != ScanKind.FUSED) return
+        val phase = state.value.phase
+        if (phase != "done" && phase != "ready") return
+        val latest = latestEditableFusedPly(scan) ?: return
+        if (latest.absolutePath != state.value.fusedCloudPly) {
+            val isCropped = latest.name.contains("-cropped")
+            state.value = state.value.copy(
+                fusedCloudPly = latest.absolutePath,
+                status = if (isCropped) "Cropped cloud ready (${latest.name})" else state.value.status,
+                detail = if (isCropped) {
+                    "Press Build STL to mesh your edited cloud (${latest.name})"
+                } else state.value.detail,
+            )
+        }
+    }
 
     private fun hasTrioSlicerPlate(): Boolean =
         packageManager.resolveActivity(Intent().setClassName(packageName, "com.tomppi.enderslicer.MainActivity"), 0) != null
@@ -164,12 +201,52 @@ class PipelineActivity : ComponentActivity() {
                         File(it, "session.json").isFile
                     )
             }
-        val incomingScanDir = intent?.getStringExtra(EXTRA_SCAN_DIR)
+                val incomingScanDir = intent?.getStringExtra(EXTRA_SCAN_DIR)
             ?.let { File(it) }
             ?.takeIf { it.isDirectory }
         val action = intent?.getStringExtra(EXTRA_ACTION) ?: ACTION_REDO
+        val benchFileRel = intent?.getStringExtra(EXTRA_BENCH_FILE)
 
         when {
+            action == ACTION_BENCH && !benchFileRel.isNullOrBlank() -> {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(true)
+                    setTurnScreenOn(true)
+                }
+                val cfgFile = File(filesDir, benchFileRel)
+                state.value = state.value.copy(
+                    phase = "training",
+                    progress = 0f,
+                    status = "Running Splat Tuning Bench…",
+                    detail = benchFileRel,
+                )
+                scope.launch(Dispatchers.Default) {
+                    runCatching {
+                        val raw = cfgFile.readText().trim()
+                        val scansRoot = File(filesDir, "scans")
+                        if (raw.startsWith("[")) {
+                            val arr = org.json.JSONArray(raw)
+                            for (i in 0 until arr.length()) {
+                                SplatBenchRunner.runFromJson(scansRoot, arr.getJSONObject(i).toString()) { msg ->
+                                    state.value = state.value.copy(
+                                        progress = (i + 0.5f) / arr.length().coerceAtLeast(1),
+                                        detail = "[${i + 1}/${arr.length()}] $msg",
+                                    )
+                                }
+                            }
+                        } else {
+                            SplatBenchRunner.runFromJson(scansRoot, raw) { msg ->
+                                state.value = state.value.copy(detail = msg)
+                            }
+                        }
+                        Log.i("SplatBench", "SPLAT_BENCH_ALL_DONE")
+                        state.value = state.value.copy(phase = "done", progress = 1f, status = "Bench complete")
+                    }.onFailure { e ->
+                        Log.e("SplatBench", "SPLAT_BENCH_ERROR", e)
+                        state.value = state.value.copy(phase = "error", status = "Bench error: ${e.message}")
+                    }
+                }
+            }
             incomingSession != null -> {
                 val incomingSplatOnly = intent?.getBooleanExtra(EXTRA_SPLAT_ONLY, false) == true ||
                     (File(incomingSession, "splat_session.json").isFile && !File(incomingSession, "frames.csv").isFile)
@@ -193,7 +270,7 @@ class PipelineActivity : ComponentActivity() {
                     }
                     ACTION_FUSE -> {
                         openScanReady(scan)
-                        fuseAndMesh(scan)
+                        fuseCloudOnly(scan)
                     }
                     ACTION_TRAIN -> {
                         openScanReady(scan)
@@ -248,6 +325,7 @@ class PipelineActivity : ComponentActivity() {
                     scanDir = job.scan.dir
                     val existingStl = File(job.scan.dir, "exports/fused-mesh.stl")
                         .takeIf { it.isFile && it.length() > 84L }?.absolutePath
+                    val existingCloudPly = latestEditableFusedPly(job.scan)?.absolutePath
                     val existingCloud = File(filesDir, "splats/fused-${job.scan.name}.splat")
                         .takeIf { it.isFile && it.length() > 0L }?.name
                     val existingLaser = File(job.scan.dir, "exports/laser-ba-refined.ply")
@@ -260,10 +338,11 @@ class PipelineActivity : ComponentActivity() {
                         phase = "ready",
                         scanKind = kind,
                         progress = 1f,
-                        status = if (kind == ScanKind.FUSED) "Reconstructed — ready for All-in-One Fusion" else "Reconstructed — ready to train",
+                        status = if (kind == ScanKind.FUSED) "Reconstructed — ready to fuse editable cloud (.ply)" else "Reconstructed — ready to train",
                         detail = summary,
                         ply = existingSplat,
                         fusedStl = existingStl,
+                        fusedCloudPly = existingCloudPly,
                         fusedCloudSplat = existingCloud,
                         laserOnlyPly = existingLaser,
                         hasMasks = scanHasMasks(job.scan.dir),
@@ -411,15 +490,19 @@ class PipelineActivity : ComponentActivity() {
                                 }
                             }
                             ScanKind.FUSED -> {
-                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Fuse & Train") }
+                                Button(onClick = { lastScan?.let { fuseCloudOnly(it) } }) { Text("Fuse Cloud (.ply)") }
+                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Fuse & Train Splat") }
+                                s.fusedCloudPly?.let { cloudPlyPath ->
+                                    Button(onClick = { openSplat3DView(File(cloudPlyPath), startCrop = true) }) { Text("Edit / Crop Cloud") }
+                                    Button(onClick = { lastScan?.let { buildStlFromCloud(it) } }) {
+                                        Text(if (s.fusedStl != null) "Rebuild STL" else "Build STL")
+                                    }
+                                }
                                 s.fusedStl?.let { stlPath ->
                                     Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
                                 }
                                 s.ply?.let { plyPath ->
                                     Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("View Splat") }
-                                }
-                                s.fusedCloudSplat?.let { splatName ->
-                                    Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
                                 }
                                 s.laserOnlyPly?.let { laserPlyPath ->
                                     Button(onClick = { openLaserOnlyCloud(File(laserPlyPath)) }) { Text("Laser only") }
@@ -440,24 +523,42 @@ class PipelineActivity : ComponentActivity() {
                         Button(onClick = { finish() }) { Text("Done") }
                     }
                     "done" -> {
-                        s.fusedStl?.let { stlPath ->
-                            Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
-                        }
-                        s.ply?.let { plyPath ->
-                            Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
-                        }
-                        s.fusedCloudSplat?.let { splatName ->
-                            Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
-                        }
                         if (s.scanKind == ScanKind.FUSED) {
-                            Button(onClick = { lastScan?.let { runUnifiedFusion(it, warmStart = true) } }) { Text("Refine & Re-fuse") }
-                            Button(onClick = { lastScan?.let { fuseAndMesh(it) } }) { Text("Re-mesh STL") }
+                            s.fusedCloudPly?.let { cloudPlyPath ->
+                                Button(onClick = { openSplat3DView(File(cloudPlyPath), startCrop = true) }) { Text("Edit / Crop Cloud") }
+                                Button(onClick = { lastScan?.let { buildStlFromCloud(it) } }) {
+                                    Text(if (s.fusedStl != null) "Rebuild STL" else "Build STL")
+                                }
+                            }
+                            s.fusedStl?.let { stlPath ->
+                                Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
+                            }
+                            s.ply?.let { plyPath ->
+                                Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
+                            }
+                            if (s.ply == null) {
+                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Train Splat") }
+                            } else {
+                                Button(onClick = { lastScan?.let { runUnifiedFusion(it, warmStart = true) } }) { Text("Refine & Re-fuse") }
+                            }
+                            if (s.fusedCloudPly == null) {
+                                Button(onClick = { lastScan?.let { fuseCloudOnly(it) } }) { Text("Fuse Cloud (.ply)") }
+                            }
                             if (s.hasMasks) {
                                 Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false) } }) {
                                     Text("Retrain unmasked")
                                 }
                             }
                         } else {
+                            s.fusedStl?.let { stlPath ->
+                                Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
+                            }
+                            s.ply?.let { plyPath ->
+                                Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
+                            }
+                            s.fusedCloudSplat?.let { splatName ->
+                                Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
+                            }
                             Button(onClick = { train(null, warmStart = true) }) { Text("Refine splat") }
                             if (s.hasMasks) {
                                 Button(onClick = { train(useMasksOverride = false) }) { Text("Retrain unmasked") }
@@ -723,6 +824,7 @@ class PipelineActivity : ComponentActivity() {
             detail = "Resuming ${kind.badge.lowercase()} scan ${scan.name} — press Auto mask or Skip masks",
             ply = null,
             fusedStl = null,
+            fusedCloudPly = null,
             fusedCloudSplat = null,
             laserOnlyPly = null,
         )
@@ -748,6 +850,9 @@ class PipelineActivity : ComponentActivity() {
             File(exportsDir, "fused-mesh.stl").takeIf { it.isFile && it.length() > 84L }?.absolutePath
                 ?: File(exportsDir, "laser-only.stl").takeIf { it.isFile && it.length() > 84L }?.absolutePath
         } else null
+        val existingCloudPly = if (kind == ScanKind.FUSED) {
+            latestEditableFusedPly(scan)?.absolutePath
+        } else null
         val existingCloud = if (kind == ScanKind.FUSED) {
             File(filesDir, "splats/fused-${scan.name}.splat").takeIf { it.isFile && it.length() > 0L }?.name
         } else null
@@ -761,7 +866,7 @@ class PipelineActivity : ComponentActivity() {
         }
         val readyDetail = when (kind) {
             ScanKind.SPLAT_ONLY -> "Ready to train Cross3DGS on ${scan.name}"
-            ScanKind.FUSED -> "Ready for All-in-One Fusion (Laser + Cross3DGS + TSDF STL) on ${scan.name}"
+            ScanKind.FUSED -> "Fuse editable cloud (.ply) first, crop in 3D, then build STL for ${scan.name}"
             ScanKind.LASER_ONLY -> "Laser cloud / STL exports for ${scan.name}"
         }
         state.value = state.value.copy(
@@ -772,6 +877,7 @@ class PipelineActivity : ComponentActivity() {
             detail = readyDetail,
             ply = existingSplat,
             fusedStl = existingStl,
+            fusedCloudPly = existingCloudPly,
             fusedCloudSplat = existingCloud,
             laserOnlyPly = existingLaser,
             hasMasks = scanHasMasks(scan.dir),
@@ -780,7 +886,16 @@ class PipelineActivity : ComponentActivity() {
 
     private fun importEasyScannerSessionDir(src: File) {
         Thread {
-            val r = runCatching { EasyScanImport.import(this, src) }
+            val r = runCatching {
+                EasyScanImport.import(this, src) { msg ->
+                    runOnUiThread {
+                        state.value = state.value.copy(
+                            status = "Importing Fusion session…",
+                            detail = msg,
+                        )
+                    }
+                }
+            }
             runOnUiThread {
                 r.onSuccess {
                     val intentMarkerMm = intent?.getIntExtra(EXTRA_MARKER_SIZE_MM, 0) ?: 0
@@ -801,10 +916,11 @@ class PipelineActivity : ComponentActivity() {
                         ScanKind.FUSED -> {
                             resumeScan(it.scan)
                             val resTag = if (it.imageWidth > 0 && it.imageHeight > 0) " · ${it.imageWidth}×${it.imageHeight}" else ""
+                            val cnnNote = it.cnnSummary?.let { s -> "$s · " } ?: ""
                             state.value = state.value.copy(
                                 scanKind = ScanKind.FUSED,
                                 status = "HD Fusion ready (${it.images} photos$resTag, ${it.laserFrames} laser)",
-                                detail = "Auto mask object or press Skip masks to run BA + Dense MVS + Laser Fusion",
+                                detail = "${cnnNote}Auto mask object or press Skip masks to run BA + Dense MVS + Laser Fusion",
                             )
                         }
                         ScanKind.LASER_ONLY -> {
@@ -858,7 +974,7 @@ class PipelineActivity : ComponentActivity() {
                 }
             } else {
                 val scanForInit = Scan(dir)
-                val initCap = (settings.maxSplats * 3 / 4).coerceIn(20_000, 300_000)
+                val initCap = minOf(40_000, (settings.maxSplats / 3).coerceAtLeast(20_000))
                 val laserPly = LaserInit.build(scanForInit, initTarget, maxGaussians = initCap, useMasks = useMasks)
                 val checkpoint = File(dir, "laser_init.chk")
                 val laserUsed = laserPly && Cross3dgsCheckpoint.fromPly(initTarget, checkpoint)
@@ -905,11 +1021,12 @@ class PipelineActivity : ComponentActivity() {
             val splatsDir = File(filesDir, "splats").apply { mkdirs() }
             val target = File(splatsDir, "${dir.name}-splat.ply")
             ply.copyTo(target, overwrite = true)
+            val egNote = result.egsplatSummary?.let { "\n$it" } ?: ""
             state.value = state.value.copy(
                 phase = "done",
                 progress = 1f,
                 status = "Trained (Cross3DGS)",
-                detail = "Saved ${target.name} — open 3D View to inspect or crop",
+                detail = "Saved ${target.name} — open 3D View to inspect or crop$egNote",
                 ply = target.absolutePath,
                 hasMasks = useMasks && scanHasMasks(dir),
             )
@@ -970,7 +1087,7 @@ class PipelineActivity : ComponentActivity() {
                     }
                 }
             } else {
-                val initCap = (settings.maxSplats * 3 / 4).coerceIn(20_000, 300_000)
+                val initCap = minOf(40_000, (settings.maxSplats / 3).coerceAtLeast(20_000))
                 val built = LaserInit.build(scan, initTarget, maxGaussians = initCap, useMasks = useMasks)
                 val checkpoint = File(dir, "laser_init.chk")
                 if (built && Cross3dgsCheckpoint.fromPly(initTarget, checkpoint)) {
@@ -1025,11 +1142,11 @@ class PipelineActivity : ComponentActivity() {
             val savedSplat = File(splatsDir, "${dir.name}-splat.ply")
             trainedPly.copyTo(savedSplat, overwrite = true)
 
-            // Stage 3: Triple-Authority TSDF Dual Contouring (Laser + Dense MVS + Trained Cross3DGS).
+            // Stage 3: Align Pass-2 laser gap-fill + Pass-1 MVS + Cross3DGS surfels into editable .ply FIRST.
             state.value = state.value.copy(
                 progress = 0.72f,
-                status = "All-in-One Fusion (3/3): Meshing Laser + MVS + Splat…",
-                detail = "Fusing sharp laser sweeps with trained Cross3DGS surfels…",
+                status = "Fusion (3/3): Building editable fused cloud (.ply)…",
+                detail = "Aligning laser gap-fill sweeps with Pass-1 MVS + Cross3DGS surfels…",
                 ply = savedSplat.absolutePath,
             )
             val fuseRes = runCatching {
@@ -1038,6 +1155,7 @@ class PipelineActivity : ComponentActivity() {
                     splatsDir = splatsDir,
                     preferredVoxelMm = settings.fusionVoxelMm,
                     splatPly = trainedPly,
+                    generateStl = false,
                 ) { fraction, msg ->
                     state.value = state.value.copy(
                         progress = 0.72f + fraction * 0.28f,
@@ -1047,36 +1165,33 @@ class PipelineActivity : ComponentActivity() {
             }
             withContext(Dispatchers.Main) {
                 fuseRes.onSuccess { out ->
-                    val parts = ArrayList<String>(9)
-                    if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
-                    if (out.laserPoints > 0) parts += "${out.laserPoints} laser"
-                    if (out.postIcpMedianMm > 0f) {
-                        parts += String.format(Locale.US, "ICP %.2f→%.2f mm", out.preIcpMedianMm, out.postIcpMedianMm)
-                    }
-                    if (out.mvsPoints > 0) parts += "${out.mvsPoints} MVS"
-                    if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
-                    if (out.laserPoints > 0) parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
-                    if (out.maskFiltered) parts += "masked"
-                    val stlPath = out.stlFile.takeIf { it.isFile && it.length() > 84L && out.triangles > 0 }?.absolutePath
+                    val cloudPath = out.editableCloudPlyFile?.absolutePath ?: out.cloudPlyFile.absolutePath
                     val splatName = out.previewSplatFile?.takeIf { it.isFile }?.name
                     val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+                    val fusionDetail = buildString {
+                        append(formatFusionSummary(out))
+                        if (!trainResult.egsplatSummary.isNullOrBlank()) {
+                            append(" · ")
+                            append(trainResult.egsplatSummary)
+                        }
+                    }
                     state.value = state.value.copy(
                         phase = "done",
                         progress = 1f,
-                        status = if (stlPath != null) "All-in-One Fusion ready (Splat + STL)" else "Cross3DGS trained (mesh empty)",
-                        detail = parts.joinToString(" · "),
+                        status = "Fused Cloud (.ply) + Splat ready — Edit / Crop, then Build STL",
+                        detail = fusionDetail,
                         ply = savedSplat.absolutePath,
-                        fusedStl = stlPath,
+                        fusedCloudPly = cloudPath,
                         fusedCloudSplat = splatName,
                         laserOnlyPly = laserPlyPath,
                         hasMasks = useMasks && scanHasMasks(dir),
                     )
                 }.onFailure { err ->
-                    Log.e("Pipeline", "Unified fusion TSDF stage failed", err)
+                    Log.e("Pipeline", "Unified fusion cloud stage failed", err)
                     state.value = state.value.copy(
                         phase = "done",
                         progress = 1f,
-                        status = "Splat trained — TSDF mesh failed",
+                        status = "Splat trained — cloud fusion failed",
                         detail = err.message ?: err.javaClass.simpleName,
                         ply = savedSplat.absolutePath,
                         hasMasks = useMasks && scanHasMasks(dir),
@@ -1086,7 +1201,35 @@ class PipelineActivity : ComponentActivity() {
         }
     }
 
-    private fun fuseAndMesh(scan: Scan) {
+    private fun formatFusionSummary(out: LaserMvsFusion.Result): String {
+        val parts = ArrayList<String>(10)
+        if (out.laserPoints > 0) {
+            val gapTag = if (out.gapFillPoints > 0) " (+${out.gapFillPoints} gap fill)" else ""
+            parts += "${out.laserPoints} laser$gapTag"
+        }
+        if (out.planeCalApplied) {
+            parts += String.format(Locale.US, "plane %.1f→%.1f mm", out.planeCalBeforeMm, out.planeCalAfterMm)
+        }
+        if (out.postIcpMedianMm > 0f) {
+            parts += String.format(Locale.US, "ICP %.2f→%.2f mm", out.preIcpMedianMm, out.postIcpMedianMm)
+        }
+        if (out.mvsPoints > 0) parts += "${out.mvsPoints} MVS"
+        if (out.splatPoints > 0) parts += "${out.splatPoints} splat"
+        if (out.scaleSource.isNotBlank()) {
+            parts += String.format(Locale.US, "scale %.3fx (%s)", out.laserScale, out.scaleSource)
+        } else if (out.laserPoints > 0) {
+            parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
+        }
+        if (out.maskFiltered) parts += "masked"
+        return parts.joinToString(" · ")
+    }
+
+    /**
+     * Fast Cloud-First fusion (~5-10 s): aligns Pass-2 laser sweeps (with ray-plane self-cal +
+     * gap preservation + glare-free Pass-1 HD RGB) onto the Pass-1 BA shell and exports an editable
+     * Z-up oriented binary `.ply` BEFORE meshing to `.stl`.
+     */
+    private fun fuseCloudOnly(scan: Scan) {
         if (scan.kind() != ScanKind.FUSED) {
             state.value = state.value.copy(
                 phase = "ready",
@@ -1102,10 +1245,8 @@ class PipelineActivity : ComponentActivity() {
             phase = "training",
             scanKind = ScanKind.FUSED,
             progress = 0f,
-            status = "Meshing Laser + MVS + Splat…",
-            detail = "Preparing bundle-adjusted TSDF fusion for ${scan.name}",
-            fusedStl = null,
-            fusedCloudSplat = null,
+            status = "Fusing editable cloud (.ply)…",
+            detail = "Aligning laser gap-fill sweeps onto Pass-1 BA shell for ${scan.name}",
         )
         scope.launch(Dispatchers.Default) {
             val res = runCatching {
@@ -1113,46 +1254,100 @@ class PipelineActivity : ComponentActivity() {
                     scan = scan,
                     splatsDir = File(filesDir, "splats"),
                     preferredVoxelMm = settings.fusionVoxelMm,
+                    generateStl = false,
                 ) { fraction, msg ->
                     state.value = state.value.copy(progress = fraction, detail = msg)
                 }
             }
             withContext(Dispatchers.Main) {
                 res.onSuccess { out ->
-                    val parts = ArrayList<String>(9)
-                    if (out.triangles > 0) parts += "${out.triangles} tris (${String.format(Locale.US, "%.2g", out.voxelMm)} mm)"
-                    if (out.laserPoints > 0) parts += "${out.laserPoints} laser pts"
-                    if (out.postIcpMedianMm > 0f) {
-                        parts += String.format(Locale.US, "ICP %.2f→%.2f mm", out.preIcpMedianMm, out.postIcpMedianMm)
-                    }
-                    parts += "${out.mvsPoints} MVS pts"
-                    if (out.splatPoints > 0) parts += "${out.splatPoints} splat surfels"
-                    if (out.laserPoints > 0) {
-                        parts += String.format(Locale.US, "scale %.3fx", out.laserScale)
-                    }
-                    if (out.maskFiltered) parts += "masked"
-                    val stlPath = out.stlFile.takeIf { it.isFile && it.length() > 84L && out.triangles > 0 }?.absolutePath
+                    val cloudPath = out.editableCloudPlyFile?.absolutePath ?: out.cloudPlyFile.absolutePath
                     val splatName = out.previewSplatFile?.takeIf { it.isFile }?.name
                     val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
                     state.value = state.value.copy(
                         phase = "done",
                         progress = 1f,
-                        status = when {
-                            stlPath != null && out.splatPoints > 0 -> "Fused Laser + MVS + Splat mesh ready"
-                            stlPath != null -> "Fused STL mesh ready"
-                            else -> "Fused cloud ready"
-                        },
-                        detail = parts.joinToString(" · "),
-                        fusedStl = stlPath,
+                        status = "Editable fused cloud ready — Edit / Crop, then Build STL",
+                        detail = formatFusionSummary(out),
+                        fusedCloudPly = cloudPath,
                         fusedCloudSplat = splatName,
                         laserOnlyPly = laserPlyPath,
                     )
                 }.onFailure { err ->
-                    Log.e("Pipeline", "Laser+MVS fusion failed", err)
+                    Log.e("Pipeline", "Laser+MVS cloud fusion failed", err)
                     state.value = state.value.copy(
                         phase = "ready",
                         progress = 0f,
-                        status = "Fusion failed",
+                        status = "Cloud fusion failed",
+                        detail = err.message ?: err.javaClass.simpleName,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Meshes the latest editable fused `.ply` (preferring any user-cropped `fused-<scan>-cropped*.ply`
+     * from SplatViewerActivity) into an exact-mm upright binary `.stl` via NativeLiveTsdf Dual Contouring.
+     */
+    private fun buildStlFromCloud(scan: Scan) {
+        val cloudFile = latestEditableFusedPly(scan)
+        if (cloudFile == null || !cloudFile.isFile) {
+            fuseCloudOnly(scan)
+            return
+        }
+        lastScan = scan
+        scanDir = scan.dir
+        val exports = File(scan.dir, "exports").apply { mkdirs() }
+        val stlOut = File(exports, "fused-mesh.stl")
+        val meshPlyOut = File(exports, "fused-mesh.ply")
+        state.value = state.value.copy(
+            phase = "training",
+            scanKind = ScanKind.FUSED,
+            progress = 0f,
+            status = "Building STL from ${cloudFile.name}…",
+            detail = "Dual Contouring at ${String.format(Locale.US, "%.2g", settings.fusionVoxelMm)} mm voxels",
+            fusedCloudPly = cloudFile.absolutePath,
+        )
+        scope.launch(Dispatchers.Default) {
+            val res = runCatching {
+                LaserMvsFusion.meshFromCloudPly(
+                    cloudPly = cloudFile,
+                    stlOut = stlOut,
+                    meshPlyOut = meshPlyOut,
+                    preferredVoxelMm = settings.fusionVoxelMm,
+                ) { fraction, msg ->
+                    state.value = state.value.copy(progress = fraction, detail = msg)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                res.onSuccess { out ->
+                    val stlPath = out.stlFile.takeIf { it.isFile && it.length() > 84L && out.triangles > 0 }?.absolutePath
+                    val authorityTag = if (out.laserPoints > 0 || out.mvsPoints > 0 || out.splatPoints > 0) {
+                        val buckets = ArrayList<String>(3)
+                        if (out.laserPoints > 0) buckets += "${out.laserPoints} laser"
+                        if (out.mvsPoints > 0) buckets += "${out.mvsPoints} MVS"
+                        if (out.splatPoints > 0) buckets += "${out.splatPoints} splat"
+                        " (${buckets.joinToString(" / ")})"
+                    } else ""
+                    state.value = state.value.copy(
+                        phase = "done",
+                        progress = 1f,
+                        status = if (stlPath != null) "STL mesh ready (${out.triangles} tris)" else "STL mesh was empty",
+                        detail = String.format(
+                            Locale.US,
+                            "From %s · %,d pts%s · %.2g mm voxels",
+                            cloudFile.name, out.inputPoints, authorityTag, out.voxelMm,
+                        ),
+                        fusedStl = stlPath,
+                        fusedCloudPly = cloudFile.absolutePath,
+                    )
+                }.onFailure { err ->
+                    Log.e("Pipeline", "Build STL from cloud PLY failed", err)
+                    state.value = state.value.copy(
+                        phase = "done",
+                        progress = 0f,
+                        status = "Build STL failed",
                         detail = err.message ?: err.javaClass.simpleName,
                     )
                 }
@@ -1263,7 +1458,7 @@ class PipelineActivity : ComponentActivity() {
         }
     }
 
-    private fun openSplat3DView(ply: File) {
+    private fun openSplat3DView(ply: File, startCrop: Boolean = false) {
         val candidates = listOf(
             "com.tomppi.enderslicer.splat.SplatViewerActivity",
             "com.rawmechatronics.easyscanner.splat.SplatViewerActivity",
@@ -1273,7 +1468,8 @@ class PipelineActivity : ComponentActivity() {
                 startActivity(
                     Intent().setClassName(packageName, cls)
                         .putExtra("splat_path", ply.absolutePath)
-                        .putExtra("splat_title", ply.name),
+                        .putExtra("splat_title", ply.name)
+                        .putExtra("splat_start_crop", startCrop),
                 )
                 true
             }.getOrDefault(false)
@@ -1409,6 +1605,9 @@ class PipelineActivity : ComponentActivity() {
                         SettingsToggle("Use U2Net masks (black bg)", s.useMasks) { v -> s = s.copy(useMasks = v) }
                         SettingsToggle("MCMC densification", s.densityStrategy != "fixed") { v ->
                             s = s.copy(densityStrategy = if (v) "mcmc" else "fixed")
+                        }
+                        SettingsToggle("EGSplat evidence pruning + fixed polish", s.egsplatEvidenceGuided) { v ->
+                            s = s.copy(egsplatEvidenceGuided = v)
                         }
                         SettingsNumber("SSIM weight", s.ssimWeight) { v -> s = s.copy(ssimWeight = v.coerceIn(0f, 1f)) }
                         SettingsNumber("MCMC clone offset", s.mcmcCloneOffset) { v -> s = s.copy(mcmcCloneOffset = v.coerceIn(0.05f, 2f)) }
@@ -1558,11 +1757,13 @@ class PipelineActivity : ComponentActivity() {
         const val EXTRA_SPLAT_ONLY = "com.tomppi.splatproto.SPLAT_ONLY"
         const val EXTRA_MARKER_SIZE_MM = "com.tomppi.splatproto.MARKER_SIZE_MM"
         const val EXTRA_IMPORT_STL_PATH = "com.tomppi.enderslicer.IMPORT_STL_PATH"
+        const val EXTRA_BENCH_FILE = "com.tomppi.splatproto.BENCH_FILE"
 
         const val ACTION_REDO = "redo"
         const val ACTION_FUSE_TRAIN = "fuse_train"
         const val ACTION_FUSE = "fuse"
         const val ACTION_TRAIN = "train"
         const val ACTION_EXPORT_PC = "export_pc"
+        const val ACTION_BENCH = "bench"
     }
 }

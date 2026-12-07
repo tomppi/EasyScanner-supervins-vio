@@ -150,4 +150,108 @@ class FocusSweepControllerTest {
         // ImageReader arriving 1 frame (~33.3 ms) ahead of onCaptureCompleted -> linear extrapolation.
         assertEquals(4.90f, hist.lookup(1_100_000_000L), 0.02f)
     }
+
+    @Test
+    fun vioSafeFocusDriftCapBoundsSweepAndSingleDepthAroundReference() {
+        // Static clamp checks around refFocus = 3.8 D with ±1.6 D VIO-safe band -> [2.2, 5.4] D.
+        assertEquals(5.4, FocusSweepController.clampToVioSafeBand(8.3, 3.8, 1.6, 0.5, 10.0), 1e-4)
+        assertEquals(2.2, FocusSweepController.clampToVioSafeBand(1.1, 3.8, 1.6, 0.5, 10.0), 1e-4)
+        assertEquals(4.1, FocusSweepController.clampToVioSafeBand(4.1, 3.8, 1.6, 0.5, 10.0), 1e-4)
+        // Drift cap <= 0 disables the cap (passes through hardware clamp).
+        assertEquals(8.3, FocusSweepController.clampToVioSafeBand(8.3, 3.8, 0.0, 0.5, 10.0), 1e-4)
+
+        // Live sweep with near (12.5 cm = 8.0 D) and far (75 cm = 1.33 D) hits must never leave [2.2, 5.4] D!
+        val ctrl = FocusSweepController().apply {
+            nearCm = 12
+            farCm = 80
+            sweepRateDps = 6.0
+            enabled = true
+            refFocusDiopters = 3.8
+            maxFocusDriftD = 1.6
+        }
+        val pts = FloatArray(20 * 3)
+        for (i in 0 until 10) {
+            pts[i * 3] = -20f + i * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 125f // 8.0 D
+        }
+        for (i in 10 until 20) {
+            pts[i * 3] = 20f + (i - 10) * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 750f // 1.33 D
+        }
+        var tNs = 1_000_000_000L
+        var lensD = 3.8f
+        var sawSweeping = false
+        for (frame in 0 until 80) {
+            val st = ctrl.update(tNs, pts, 20, maxDiopters = 10f, actualLensDiopters = lensD)
+            if (st.sweeping) sawSweeping = true
+            assertTrue("Target focus ${st.targetDiopters} D exceeded VIO-safe upper bound 5.4 D", st.targetDiopters <= 5.401f)
+            assertTrue("Target focus ${st.targetDiopters} D dropped below VIO-safe lower bound 2.2 D", st.targetDiopters >= 2.199f)
+            lensD = st.targetDiopters
+            tNs += 33_333_333L
+        }
+        assertTrue("Focus sweep must stay active inside the VIO-safe band", sawSweeping)
+    }
+
+    @Test
+    fun calibratedRangeDioptersAllowsAsymmetric20To60CmSweepAndBlocksUnmappedMacro() {
+        val ctrl = FocusSweepController().apply {
+            nearCm = 12
+            farCm = 75
+            sweepRateDps = 6.0
+            enabled = true
+            refFocusDiopters = 3.8
+            maxFocusDriftD = 1.6
+            // Empirical K(D) calibrated over 1.8..4.5 D (22..56 cm) -> allowed band [1.45..4.85] D.
+            calibratedRangeDiopters = 1.8 to 4.5
+        }
+        val pts = FloatArray(20 * 3)
+        for (i in 0 until 10) {
+            pts[i * 3] = -20f + i * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 140f // 7.14 D (too close)
+        }
+        for (i in 10 until 20) {
+            pts[i * 3] = 20f + (i - 10) * 2f; pts[i * 3 + 1] = 0f; pts[i * 3 + 2] = 600f // 1.67 D (inside 1.8-0.35!)
+        }
+        var tNs = 1_000_000_000L
+        var lensD = 3.0f
+        var minTarget = Float.POSITIVE_INFINITY
+        var maxTarget = Float.NEGATIVE_INFINITY
+        for (frame in 0 until 90) {
+            val st = ctrl.update(tNs, pts, 20, maxDiopters = 10f, actualLensDiopters = lensD)
+            if (st.targetDiopters < minTarget) minTarget = st.targetDiopters
+            if (st.targetDiopters > maxTarget) maxTarget = st.targetDiopters
+            assertTrue("Target ${st.targetDiopters} exceeded cal upper 4.85 D", st.targetDiopters <= 4.851f)
+            assertTrue("Target ${st.targetDiopters} dropped below cal lower 1.45 D", st.targetDiopters >= 1.449f)
+            lensD = st.targetDiopters
+            tNs += 33_333_333L
+        }
+        assertTrue("Sweep must reach calibrated far 1.67 D (<= 1.80 D), got min=$minTarget", minTarget <= 1.80f)
+        assertTrue("Sweep must reach calibrated near 4.85 D (>= 4.65 D), got max=$maxTarget", maxTarget >= 4.65f)
+    }
+
+    @Test
+    fun liveLaserAfForegroundObjectAlwaysBeatsLargeBackgroundWall() {
+        // 300-point laser stripe: only 20 points (6.7%) hit a small 36 mm object at 26 cm (3.85 D),
+        // while 280 points (93.3%) hit a background wall at 68 cm (1.47 D)!
+        val nTotal = 300
+        val pts = FloatArray(nTotal * 3)
+        for (i in 0 until 20) {
+            pts[i * 3] = -15f + i * 1.5f
+            pts[i * 3 + 1] = 0f
+            pts[i * 3 + 2] = 255f + (i % 5) * 2f // 255..263 mm (~26 cm)
+        }
+        for (i in 20 until nTotal) {
+            pts[i * 3] = -200f + i * 1.5f
+            pts[i * 3 + 1] = 0f
+            pts[i * 3 + 2] = 670f + (i % 10) * 2f // 670..688 mm (~68 cm wall)
+        }
+        val res = StereoDepthEngine.focusDioptersFromLaserCamMm(pts, nTotal, maxDiopters = 10f, maxDepthM = 1.20f)
+        assertTrue("Expected valid AF focus", res != null)
+        val (focusD, medZ) = res!!
+        assertEquals("Small foreground object (~26 cm) must beat 93% wall!", 0.26f, medZ, 0.03f)
+        assertEquals(3.85f, focusD, 0.25f)
+
+        // When ONLY the 68 cm wall is hit and working depth clip is 55 cm, AF must return null (hold focus!).
+        val wallOnly = FloatArray(280 * 3)
+        System.arraycopy(pts, 20 * 3, wallOnly, 0, 280 * 3)
+        val wallBlocked = StereoDepthEngine.focusDioptersFromLaserCamMm(wallOnly, 280, maxDiopters = 10f, maxDepthM = 0.55f)
+        assertTrue("Wall beyond maxDepthM (55 cm) must be ignored by Live Laser AF", wallBlocked == null)
+    }
 }

@@ -187,4 +187,99 @@ class AutoLaserPlaneTest {
         )
         assertNull("Diagonal 15.5 mm garbage plane must be rejected", solver.lockedPlane)
     }
+
+    @Test
+    fun reportsFitProgressAndUnlocksUntrustedNoisyVioOrbitPlane() {
+        val solver = AutoLaserPlane()
+        val rng = Random(314)
+        // 1. Feed single-depth frame -> progress updates while staying unlocked.
+        val flat = synthPlaneFrame(0.998, 0.0, 0.06, -85.0, 300.0, 310.0, 120, noiseMm = 1.5, outlierFrac = 0.0, rng = rng)
+        solver.feedStereoPoints(flat, 120)
+        val p1 = solver.lastProgress
+        assertNull(p1.locked)
+        assertTrue("Expected points ingested into progress snapshot, got ${p1.totalPoints}", p1.totalPoints >= 40)
+        assertTrue("Expected < 3 active bins on flat wall, got ${p1.activeBins}", p1.activeBins < p1.requiredBins)
+
+        // 2. Seed a noisy stale VIO-orbit plane (179.5 mm baseline, 16.4 mm MAD like an unguarded noisy export).
+        val noisyVio = AutoLaserPlane.PlaneModel(
+            nx = 0.866, ny = -0.067, nz = 0.496, dMm = -179.5,
+            residualMadMm = 16.4, inlierCount = 2880, zSpanMm = 53.8,
+            source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+        )
+        solver.seedPlane(noisyVio)
+        assertNotNull(solver.lockedPlane)
+
+        // Clean 85 mm stereo sweeps while idle must unlock the noisy VIO-fit and refit cleanly to ~85 mm.
+        repeat(18) {
+            val clean = synthPlaneFrame(0.998, -0.01, -0.06, -85.0, 210.0, 410.0, 200, noiseMm = 2.0, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(clean, 200, allowRefit = true)
+        }
+        val refit = solver.lockedPlane
+        assertNotNull("Expected stereo to recover from noisy 16.4 mm VIO-fit", refit)
+        assertEquals(AutoLaserPlane.SOURCE_STEREO, refit!!.source)
+        assertEquals(85.0, refit.baselineMm, 2.5)
+        assertNotNull(solver.lastProgress.locked)
+    }
+
+    @Test
+    fun seededPlanePreservesProgressStatsWhenBinsAreEmpty() {
+        // P2-30: After seedPlane loads from disk (binCount all 0), feeding stereo points on frames
+        // before bin enrichment (frames 1..3) must preserve seeded inlierCount & activeBins instead
+        // of resetting lastProgress.totalPoints and activeBins to 0.
+        val solver = AutoLaserPlane()
+        val seeded = AutoLaserPlane.PlaneModel(
+            nx = 0.985, ny = 0.0, nz = 0.172, dMm = -110.0,
+            residualMadMm = 1.2, inlierCount = 320, zSpanMm = 165.0,
+            source = AutoLaserPlane.SOURCE_STEREO,
+        )
+        solver.seedPlane(seeded)
+        val rng = Random(2026)
+        val pts = synthPlaneFrame(0.985, 0.0, 0.172, -110.0, 240.0, 400.0, 120, noiseMm = 1.5, outlierFrac = 0.0, rng = rng)
+        // Frame 1..3 do not ingest into bins (framesSeen % 4 != 0); seeded stats must remain preserved!
+        repeat(3) {
+            solver.feedStereoPoints(pts, 120, allowRefit = true, lowMotion = true)
+            val prog = solver.lastProgress
+            assertNotNull(prog.locked)
+            assertEquals("Seeded totalPoints must not reset to 0 when bins are empty", 320, prog.totalPoints)
+            assertEquals("Seeded activeBins must not reset to 0 when bins are empty", prog.requiredBins, prog.activeBins)
+        }
+    }
+
+    @Test
+    fun lowMotionGateKeepsColdStartResponsiveAndSkipsNoisyHighMotionIngestion() {
+        val solver = AutoLaserPlane()
+        val rng = Random(404)
+
+        // 1. Cold-start (empty bins): even when lowMotion = false, first frame ingests immediately
+        //    so UI progress responds right away.
+        val coldPts = synthPlaneFrame(0.985, 0.0, 0.172, -110.0, 220.0, 420.0, 160, noiseMm = 2.0, outlierFrac = 0.0, rng = rng)
+        solver.feedStereoPoints(coldPts, 160, allowRefit = true, lowMotion = false)
+        val afterCold = solver.lastProgress.totalPoints
+        assertTrue("Cold-start must stay responsive even when !lowMotion, got $afterCold pts", afterCold >= 48)
+
+        // 2. Once partially populated (>= 48 pts), noisy high-motion frames (lowMotion = false) are skipped:
+        //    neither adding noisy points nor locking onto garbage geometry.
+        repeat(20) {
+            val noisyMotion = synthPlaneFrame(0.985, 0.0, 0.172, -240.0, 200.0, 460.0, 200, noiseMm = 15.0, outlierFrac = 0.3, rng = rng)
+            solver.feedStereoPoints(noisyMotion, 200, allowRefit = true, lowMotion = false)
+        }
+        assertEquals("High-motion frames must be skipped once partially populated", afterCold, solver.lastProgress.totalPoints)
+        assertNull("Must not lock plane on skipped high-motion frames", solver.lockedPlane)
+
+        // 3. Clean low-motion frames (lowMotion = true) populate and lock the accurate 110 mm plane cleanly.
+        repeat(8) {
+            val clean = synthPlaneFrame(0.985, 0.0, 0.172, -110.0, 220.0, 420.0, 200, noiseMm = 1.8, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(clean, 200, allowRefit = true, lowMotion = true)
+        }
+        val locked = solver.lockedPlane
+        assertNotNull("Expected accurate plane lock once low-motion frames arrive", locked)
+        assertEquals(110.0, locked!!.baselineMm, 2.0)
+
+        // 4. Once locked, high-motion shifted frames (lowMotion = false) must not unlock or shift the plane.
+        repeat(20) {
+            val shiftedMotion = synthPlaneFrame(0.985, 0.0, 0.172, -175.0, 220.0, 420.0, 200, noiseMm = 3.0, outlierFrac = 0.05, rng = rng)
+            solver.feedStereoPoints(shiftedMotion, 200, allowRefit = true, lowMotion = false)
+        }
+        assertEquals(locked.baselineMm, solver.lockedPlane!!.baselineMm, 1e-6)
+    }
 }

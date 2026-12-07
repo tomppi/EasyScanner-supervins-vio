@@ -1,10 +1,17 @@
 package com.rawmechatronics.easyscanner.splat
 
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.BitSet
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
@@ -79,8 +86,9 @@ object SplatPlyCropper {
 
     /**
      * Maps raw file `(x, y, z)` coordinates into viewer coordinates when the viewer displayed
-     * a recentered / axis-swapped preview `.splat` for a non-Gaussian PLY point cloud:
-     * `vx = x - offX`, `vy = -(z - offZ)`, `vz = -(y - offY)`.
+     * a recentered / right-handed Z-up -> COLMAP Y-down (`det = +1`) preview `.splat` for a
+     * non-Gaussian PLY point cloud:
+     * `vx = x - offX`, `vy = -(z - offZ)`, `vz = +(y - offY)`.
      */
     data class PreviewTransform(
         val offX: Double = 0.0,
@@ -90,7 +98,7 @@ object SplatPlyCropper {
     ) {
         fun keepRawPoint(box: CropBox, x: Double, y: Double, z: Double): Boolean {
             return if (swapFlipYz) {
-                box.keepViewerPoint(x - offX, -(z - offZ), -(y - offY))
+                box.keepViewerPoint(x - offX, -(z - offZ), y - offY)
             } else {
                 box.keepViewerPoint(x - offX, y - offY, z - offZ)
             }
@@ -110,7 +118,7 @@ object SplatPlyCropper {
     )
 
     /**
-     * Crops [input] into [output] atomically (via a `.tmp` sibling + rename).
+     * Crops [input] into [output] atomically (via a `.tmp` sibling + POSIX atomic rename).
      * [output] may equal [input] for safe in-place overwrite.
      */
     fun crop(
@@ -131,9 +139,6 @@ object SplatPlyCropper {
             if (res.keptCount <= 0) {
                 tmp.delete()
                 throw IllegalStateException("Nothing inside the crop box (0 of ${res.originalCount} points kept).")
-            }
-            if (output.exists() && output.canonicalPath != tmp.canonicalPath) {
-                output.delete()
             }
             check(tmp.renameTo(output)) { "Could not save cropped file to ${output.name}" }
             return res
@@ -169,21 +174,33 @@ object SplatPlyCropper {
         box: CropBox,
         transform: PreviewTransform,
     ): CropResult {
-        val data = input.readBytes()
         val stride = 32
-        val count = data.size / stride
-        require(count > 0) { "Empty .splat file" }
-        val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val countLong = input.length() / stride.toLong()
+        require(countLong > 0L && countLong <= Int.MAX_VALUE.toLong()) { "Empty .splat file" }
+        val count = countLong.toInt()
+        val chunkRecs = 2048 // 64 KB
+        val buf = ByteArray(chunkRecs * stride)
+        val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
         var kept = 0
-        BufferedOutputStream(FileOutputStream(tmp), 64 * 1024).use { out ->
-            for (i in 0 until count) {
-                val base = i * stride
-                val x = bb.getFloat(base).toDouble()
-                val y = bb.getFloat(base + 4).toDouble()
-                val z = bb.getFloat(base + 8).toDouble()
-                if (transform.keepRawPoint(box, x, y, z)) {
-                    out.write(data, base, stride)
-                    kept++
+        var processed = 0
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            BufferedOutputStream(FileOutputStream(tmp), IO_BUF_BYTES).use { out ->
+                while (processed < count) {
+                    val wantRecs = minOf(chunkRecs, count - processed)
+                    val gotBytes = readAtMost(bis, buf, wantRecs * stride)
+                    val gotRecs = gotBytes / stride
+                    if (gotRecs <= 0) break
+                    for (r in 0 until gotRecs) {
+                        val base = r * stride
+                        val x = bb.getFloat(base).toDouble()
+                        val y = bb.getFloat(base + 4).toDouble()
+                        val z = bb.getFloat(base + 8).toDouble()
+                        if (transform.keepRawPoint(box, x, y, z)) {
+                            out.write(buf, base, stride)
+                            kept++
+                        }
+                    }
+                    processed += gotRecs
                 }
             }
         }
@@ -208,6 +225,36 @@ object SplatPlyCropper {
         else -> 0
     }
 
+    private fun readPlyHeader(input: File): Pair<List<String>, Long> {
+        val rawLines = ArrayList<String>(32)
+        val lineBuf = StringBuilder(128)
+        var offset = 0L
+        var foundEnd = false
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            while (offset < MAX_HEADER_BYTES) {
+                val b = bis.read()
+                if (b < 0) break
+                offset++
+                if (b == '\n'.code) {
+                    val line = lineBuf.toString()
+                    lineBuf.setLength(0)
+                    if (line.trim() == "end_header") {
+                        foundEnd = true
+                        break
+                    }
+                    if (line.isNotEmpty()) rawLines.add(line)
+                } else if (b != '\r'.code) {
+                    lineBuf.append(b.toChar())
+                }
+            }
+            if (!foundEnd && lineBuf.toString().trim() == "end_header") {
+                foundEnd = true
+            }
+        }
+        require(foundEnd) { "Invalid PLY: missing end_header" }
+        return rawLines to offset
+    }
+
     private fun cropPly(
         input: File,
         tmp: File,
@@ -215,27 +262,10 @@ object SplatPlyCropper {
         box: CropBox,
         transform: PreviewTransform,
     ): CropResult {
-        val data = input.readBytes()
-        val endMarker = "end_header".toByteArray(Charsets.US_ASCII)
-        var headerEnd = -1
-        val limit = (data.size - endMarker.size).coerceAtMost(256 * 1024)
-        outer@ for (i in 0..limit) {
-            for (j in endMarker.indices) {
-                if (data[i + j] != endMarker[j]) continue@outer
-            }
-            headerEnd = i
-            break
-        }
-        require(headerEnd >= 0) { "Invalid PLY: missing end_header" }
-        val rawHeader = String(data, 0, headerEnd, Charsets.US_ASCII)
-        val rawLines = rawHeader.replace("\r\n", "\n").split("\n").filter { it.isNotEmpty() }
+        val (rawLines, payloadStart) = readPlyHeader(input)
         val isBinaryLe = rawLines.any { it.trim().startsWith("format binary_little_endian") }
         val isAscii = rawLines.any { it.trim().startsWith("format ascii") }
         require(isBinaryLe || isAscii) { "Unsupported PLY format (only binary_little_endian and ascii are supported)" }
-
-        var payloadStart = headerEnd + endMarker.size
-        if (payloadStart < data.size && data[payloadStart] == '\r'.code.toByte()) payloadStart++
-        if (payloadStart < data.size && data[payloadStart] == '\n'.code.toByte()) payloadStart++
 
         var vertexCount = 0
         var faceCount = 0
@@ -244,20 +274,30 @@ object SplatPlyCropper {
         val fProps = ArrayList<PlyProp>()
         var vStride = 0
         var otherElements = false
+        var seenVertex = false
+        var faceBeforeVertex = false
 
         for (line in rawLines) {
             val t = line.trim()
+            if (t.startsWith("comment ")) continue
             if (t.startsWith("element ")) {
                 val p = t.split(Regex("\\s+"))
                 section = p.getOrNull(1) ?: ""
                 when (section) {
-                    "vertex" -> vertexCount = p.getOrNull(2)?.toIntOrNull() ?: 0
-                    "face" -> faceCount = p.getOrNull(2)?.toIntOrNull() ?: 0
+                    "vertex" -> {
+                        vertexCount = p.getOrNull(2)?.toIntOrNull() ?: 0
+                        seenVertex = true
+                    }
+                    "face" -> {
+                        faceCount = p.getOrNull(2)?.toIntOrNull() ?: 0
+                        if (!seenVertex) faceBeforeVertex = true
+                    }
                     else -> otherElements = true
                 }
             } else if (t.startsWith("property ")) {
                 val p = t.split(Regex("\\s+"))
-                if (section == "vertex" && p.size >= 3 && p[1] != "list") {
+                if (section == "vertex") {
+                    require(p.size >= 3 && p[1] != "list") { "Unsupported vertex property declaration: $t" }
                     val sz = plyTypeSize(p[1])
                     require(sz > 0) { "Unsupported vertex property type: ${p[1]}" }
                     vProps += PlyProp(p[2], p[1], vStride, sz)
@@ -271,27 +311,39 @@ object SplatPlyCropper {
                 }
             }
         }
-        require(vertexCount > 0 && vProps.isNotEmpty()) { "PLY has no vertices" }
+        require(vertexCount > 0 && vProps.isNotEmpty() && vStride > 0) { "PLY has no vertices" }
         val px = vProps.firstOrNull { it.name == "x" } ?: error("PLY missing x property")
         val py = vProps.firstOrNull { it.name == "y" } ?: error("PLY missing y property")
         val pz = vProps.firstOrNull { it.name == "z" } ?: error("PLY missing z property")
 
         if (isBinaryLe) {
             return cropBinaryPly(
-                data, payloadStart, rawLines, vertexCount, faceCount, otherElements,
+                input, payloadStart, rawLines, vertexCount, faceCount, otherElements || faceBeforeVertex,
                 vStride, px, py, pz, fProps, tmp, finalOut, box, transform,
             )
         }
         return cropAsciiPly(
-            data, payloadStart, rawLines, vertexCount, faceCount,
+            input, payloadStart, rawLines, vertexCount, faceCount,
             vProps.indexOf(px), vProps.indexOf(py), vProps.indexOf(pz),
             tmp, finalOut, box, transform,
         )
     }
 
+    private fun readCoord(data: ByteArray, bb: ByteBuffer, base: Int, p: PlyProp): Double = when (p.type) {
+        "float", "float32" -> bb.getFloat(base + p.offset).toDouble()
+        "double", "float64" -> bb.getDouble(base + p.offset)
+        "char", "int8" -> data[base + p.offset].toDouble()
+        "uchar", "uint8" -> (data[base + p.offset].toInt() and 0xFF).toDouble()
+        "short", "int16" -> bb.getShort(base + p.offset).toDouble()
+        "ushort", "uint16" -> (bb.getShort(base + p.offset).toInt() and 0xFFFF).toDouble()
+        "int", "int32" -> bb.getInt(base + p.offset).toDouble()
+        "uint", "uint32" -> (bb.getInt(base + p.offset).toLong() and 0xFFFFFFFFL).toDouble()
+        else -> 0.0
+    }
+
     private fun cropBinaryPly(
-        data: ByteArray,
-        payloadStart: Int,
+        input: File,
+        payloadStart: Long,
         rawLines: List<String>,
         vertexCount: Int,
         faceCount: Int,
@@ -306,88 +358,147 @@ object SplatPlyCropper {
         box: CropBox,
         transform: PreviewTransform,
     ): CropResult {
-        val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        fun readCoord(base: Int, p: PlyProp): Double = when (p.type) {
-            "float", "float32" -> bb.getFloat(base + p.offset).toDouble()
-            "double", "float64" -> bb.getDouble(base + p.offset)
-            else -> 0.0
-        }
+        val fp = fProps.firstOrNull()
+        val cntSz = fp?.let { plyTypeSize(it.listCountType) } ?: 0
+        val itemSz = fp?.let { plyTypeSize(it.listItemType) } ?: 0
+        val canRemapFaces = faceCount > 0 && !otherElements && fProps.size == 1 &&
+            fp != null && fp.isList && cntSz > 0 && itemSz > 0
 
-        val remap = IntArray(vertexCount) { -1 }
+        val chunkRecs = (IO_BUF_BYTES / vStride).coerceAtLeast(1)
+        val buf = ByteArray(chunkRecs * vStride)
+        val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+
+        val remap: IntArray? = if (canRemapFaces) IntArray(vertexCount) { -1 } else null
+        val keptBits: BitSet? = if (!canRemapFaces) BitSet(vertexCount) else null
+
         var kept = 0
-        for (i in 0 until vertexCount) {
-            val base = payloadStart + i * vStride
-            if (base + vStride > data.size) break
-            val x = readCoord(base, px)
-            val y = readCoord(base, py)
-            val z = readCoord(base, pz)
-            if (transform.keepRawPoint(box, x, y, z)) {
-                remap[i] = kept++
-            }
-        }
-        if (kept == 0) {
-            return CropResult(finalOut, vertexCount, 0, faceCount, 0)
-        }
-
-        // Optional binary face remapping (when single vertex_indices list property is present).
-        val facesStart = payloadStart + vertexCount * vStride
-        val canRemapFaces = faceCount > 0 && !otherElements && fProps.size == 1 && fProps[0].isList
-        val keptFaceBytes = java.io.ByteArrayOutputStream()
         var keptFaces = 0
-        if (canRemapFaces) {
-            val fp = fProps[0]
-            val cntSz = plyTypeSize(fp.listCountType)
-            val itemSz = plyTypeSize(fp.listItemType)
-            var pos = facesStart
-            val itemOut = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-            for (f in 0 until faceCount) {
-                if (pos + cntSz > data.size) break
-                val nIdx = readUnsignedInt(data, bb, pos, fp.listCountType)
-                pos += cntSz
-                if (nIdx <= 0 || pos + nIdx * itemSz > data.size) break
-                var allKept = true
-                val newIds = IntArray(nIdx)
-                for (k in 0 until nIdx) {
-                    val oldId = readSignedInt(data, bb, pos + k * itemSz, fp.listItemType)
-                    val mapped = if (oldId in 0 until vertexCount) remap[oldId] else -1
-                    if (mapped < 0) {
-                        allKept = false
-                        break
+        var actualVerts = 0
+
+        // Pass 1: stream vertices (and optionally count kept faces) with ~64 KB working buffer.
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            require(skipExact(bis, payloadStart)) { "Unexpected EOF before PLY payload" }
+            while (actualVerts < vertexCount) {
+                val wantRecs = minOf(chunkRecs, vertexCount - actualVerts)
+                val gotBytes = readAtMost(bis, buf, wantRecs * vStride)
+                val gotRecs = gotBytes / vStride
+                if (gotRecs <= 0) break
+                for (r in 0 until gotRecs) {
+                    val base = r * vStride
+                    val x = readCoord(buf, bb, base, px)
+                    val y = readCoord(buf, bb, base, py)
+                    val z = readCoord(buf, bb, base, pz)
+                    if (transform.keepRawPoint(box, x, y, z)) {
+                        if (remap != null) {
+                            remap[actualVerts + r] = kept
+                        } else {
+                            keptBits!!.set(actualVerts + r)
+                        }
+                        kept++
                     }
-                    newIds[k] = mapped
                 }
-                pos += nIdx * itemSz
-                if (allKept) {
-                    writeInt(keptFaceBytes, itemOut, nIdx, fp.listCountType)
-                    for (id in newIds) writeInt(keptFaceBytes, itemOut, id, fp.listItemType)
-                    keptFaces++
+                actualVerts += gotRecs
+            }
+            if (kept == 0) {
+                return CropResult(finalOut, vertexCount, 0, faceCount, 0)
+            }
+            if (canRemapFaces && actualVerts == vertexCount && fp != null && remap != null) {
+                val cntBuf = ByteArray(cntSz)
+                val cntBb = ByteBuffer.wrap(cntBuf).order(ByteOrder.LITTLE_ENDIAN)
+                var itemBuf = ByteArray(16 * itemSz)
+                var itemBb = ByteBuffer.wrap(itemBuf).order(ByteOrder.LITTLE_ENDIAN)
+                for (f in 0 until faceCount) {
+                    if (!readExact(bis, cntBuf, cntSz)) break
+                    val nIdx = readUnsignedInt(cntBuf, cntBb, 0, fp.listCountType)
+                    if (nIdx <= 0 || nIdx > MAX_FACE_VERTS) break
+                    val needBytes = nIdx * itemSz
+                    if (needBytes > itemBuf.size) {
+                        itemBuf = ByteArray(needBytes)
+                        itemBb = ByteBuffer.wrap(itemBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    }
+                    if (!readExact(bis, itemBuf, needBytes)) break
+                    var allKept = true
+                    for (k in 0 until nIdx) {
+                        val oldId = readSignedInt(itemBuf, itemBb, k * itemSz, fp.listItemType)
+                        if (oldId !in 0 until vertexCount || remap[oldId] < 0) {
+                            allKept = false
+                            break
+                        }
+                    }
+                    if (allKept) keptFaces++
                 }
             }
         }
 
+        val emitFaces = canRemapFaces && actualVerts == vertexCount && keptFaces > 0 && fp != null && remap != null
         val headerOut = buildUpdatedPlyHeader(
             rawLines,
             keptVertices = kept,
             dropFaces = faceCount > 0 && !canRemapFaces,
-            keptFaces = if (canRemapFaces) keptFaces else 0,
+            keptFaces = if (emitFaces) keptFaces else 0,
         )
-        BufferedOutputStream(FileOutputStream(tmp), 64 * 1024).use { out ->
-            out.write(headerOut.toByteArray(Charsets.US_ASCII))
-            for (i in 0 until vertexCount) {
-                if (remap[i] >= 0) {
-                    out.write(data, payloadStart + i * vStride, vStride)
+
+        // Pass 2: stream kept vertices and remapped faces directly to output file.
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            require(skipExact(bis, payloadStart)) { "Unexpected EOF before PLY payload" }
+            BufferedOutputStream(FileOutputStream(tmp), IO_BUF_BYTES).use { out ->
+                out.write(headerOut.toByteArray(Charsets.US_ASCII))
+                var vIdx = 0
+                while (vIdx < actualVerts) {
+                    val wantRecs = minOf(chunkRecs, actualVerts - vIdx)
+                    val gotBytes = readAtMost(bis, buf, wantRecs * vStride)
+                    val gotRecs = gotBytes / vStride
+                    if (gotRecs <= 0) break
+                    for (r in 0 until gotRecs) {
+                        val isKept = if (remap != null) remap[vIdx + r] >= 0 else keptBits!!.get(vIdx + r)
+                        if (isKept) {
+                            out.write(buf, r * vStride, vStride)
+                        }
+                    }
+                    vIdx += gotRecs
+                }
+                if (emitFaces && fp != null && remap != null) {
+                    val cntBuf = ByteArray(cntSz)
+                    val cntBb = ByteBuffer.wrap(cntBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    var itemBuf = ByteArray(16 * itemSz)
+                    var itemBb = ByteBuffer.wrap(itemBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    var newIds = IntArray(16)
+                    val itemOut = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                    for (f in 0 until faceCount) {
+                        if (!readExact(bis, cntBuf, cntSz)) break
+                        val nIdx = readUnsignedInt(cntBuf, cntBb, 0, fp.listCountType)
+                        if (nIdx <= 0 || nIdx > MAX_FACE_VERTS) break
+                        val needBytes = nIdx * itemSz
+                        if (needBytes > itemBuf.size) {
+                            itemBuf = ByteArray(needBytes)
+                            itemBb = ByteBuffer.wrap(itemBuf).order(ByteOrder.LITTLE_ENDIAN)
+                        }
+                        if (!readExact(bis, itemBuf, needBytes)) break
+                        if (nIdx > newIds.size) newIds = IntArray(nIdx)
+                        var allKept = true
+                        for (k in 0 until nIdx) {
+                            val oldId = readSignedInt(itemBuf, itemBb, k * itemSz, fp.listItemType)
+                            val mapped = if (oldId in 0 until vertexCount) remap[oldId] else -1
+                            if (mapped < 0) {
+                                allKept = false
+                                break
+                            }
+                            newIds[k] = mapped
+                        }
+                        if (allKept) {
+                            writeInt(out, itemOut, nIdx, fp.listCountType)
+                            for (k in 0 until nIdx) writeInt(out, itemOut, newIds[k], fp.listItemType)
+                        }
+                    }
                 }
             }
-            if (canRemapFaces && keptFaces > 0) {
-                out.write(keptFaceBytes.toByteArray())
-            }
         }
-        return CropResult(finalOut, vertexCount, kept, faceCount, keptFaces)
+        return CropResult(finalOut, vertexCount, kept, faceCount, if (emitFaces) keptFaces else 0)
     }
 
     private fun cropAsciiPly(
-        data: ByteArray,
-        payloadStart: Int,
+        input: File,
+        payloadStart: Long,
         rawLines: List<String>,
         vertexCount: Int,
         faceCount: Int,
@@ -399,71 +510,148 @@ object SplatPlyCropper {
         box: CropBox,
         transform: PreviewTransform,
     ): CropResult {
-        val body = String(data, payloadStart, data.size - payloadStart, Charsets.US_ASCII)
-        val lines = body.replace("\r\n", "\n").split("\n")
-        val remap = IntArray(vertexCount) { -1 }
-        val keptVertexLines = ArrayList<String>()
-        var li = 0
-        var vRead = 0
-        while (li < lines.size && vRead < vertexCount) {
-            val l = lines[li++].trim()
-            if (l.isEmpty()) continue
-            val cols = l.split(Regex("\\s+"))
-            val x = cols.getOrNull(ix)?.toDoubleOrNull()
-            val y = cols.getOrNull(iy)?.toDoubleOrNull()
-            val z = cols.getOrNull(iz)?.toDoubleOrNull()
-            if (x != null && y != null && z != null && transform.keepRawPoint(box, x, y, z)) {
-                remap[vRead] = keptVertexLines.size
-                keptVertexLines.add(l)
-            }
-            vRead++
-        }
-        val kept = keptVertexLines.size
-        if (kept == 0) return CropResult(finalOut, vertexCount, 0, faceCount, 0)
+        val remap: IntArray? = if (faceCount > 0) IntArray(vertexCount) { -1 } else null
+        val keptBits: BitSet? = if (faceCount == 0) BitSet(vertexCount) else null
+        var kept = 0
+        var keptFaces = 0
 
-        val keptFaceLines = ArrayList<String>()
-        var fRead = 0
-        while (li < lines.size && fRead < faceCount) {
-            val l = lines[li++].trim()
-            if (l.isEmpty()) continue
-            val cols = l.split(Regex("\\s+"))
-            val nIdx = cols.firstOrNull()?.toIntOrNull() ?: 0
-            if (nIdx > 0 && cols.size >= 1 + nIdx) {
-                var ok = true
-                val sb = StringBuilder().append(nIdx)
-                for (k in 0 until nIdx) {
-                    val oldId = cols[1 + k].toIntOrNull() ?: -1
-                    val mapped = if (oldId in 0 until vertexCount) remap[oldId] else -1
-                    if (mapped < 0) { ok = false; break }
-                    sb.append(' ').append(mapped)
+        // Pass 1: stream ASCII lines to determine kept vertices and count remappable faces.
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            require(skipExact(bis, payloadStart)) { "Unexpected EOF before PLY payload" }
+            val reader = BufferedReader(InputStreamReader(bis, Charsets.US_ASCII), IO_BUF_BYTES)
+            var vRead = 0
+            while (vRead < vertexCount) {
+                val rawLine = reader.readLine() ?: break
+                val l = rawLine.trim()
+                if (l.isEmpty()) continue
+                val cols = l.split(WHITESPACE_REGEX)
+                val x = cols.getOrNull(ix)?.toDoubleOrNull()
+                val y = cols.getOrNull(iy)?.toDoubleOrNull()
+                val z = cols.getOrNull(iz)?.toDoubleOrNull()
+                if (x != null && y != null && z != null && transform.keepRawPoint(box, x, y, z)) {
+                    if (remap != null) remap[vRead] = kept else keptBits!!.set(vRead)
+                    kept++
                 }
-                if (ok) {
-                    for (k in 1 + nIdx until cols.size) sb.append(' ').append(cols[k])
-                    keptFaceLines.add(sb.toString())
+                vRead++
+            }
+            if (kept == 0) return CropResult(finalOut, vertexCount, 0, faceCount, 0)
+
+            if (faceCount > 0 && remap != null) {
+                var fRead = 0
+                while (fRead < faceCount) {
+                    val rawLine = reader.readLine() ?: break
+                    val l = rawLine.trim()
+                    if (l.isEmpty()) continue
+                    val cols = l.split(WHITESPACE_REGEX)
+                    val nIdx = cols.firstOrNull()?.toIntOrNull() ?: 0
+                    if (nIdx > 0 && cols.size >= 1 + nIdx) {
+                        var ok = true
+                        for (k in 0 until nIdx) {
+                            val oldId = cols[1 + k].toIntOrNull() ?: -1
+                            if (oldId !in 0 until vertexCount || remap[oldId] < 0) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if (ok) keptFaces++
+                    }
+                    fRead++
                 }
             }
-            fRead++
         }
 
         val headerOut = buildUpdatedPlyHeader(
             rawLines,
             keptVertices = kept,
             dropFaces = false,
-            keptFaces = keptFaceLines.size,
+            keptFaces = keptFaces,
         )
-        BufferedOutputStream(FileOutputStream(tmp), 64 * 1024).use { out ->
-            out.write(headerOut.toByteArray(Charsets.US_ASCII))
-            for (l in keptVertexLines) {
-                out.write(l.toByteArray(Charsets.US_ASCII))
-                out.write('\n'.code)
-            }
-            for (l in keptFaceLines) {
-                out.write(l.toByteArray(Charsets.US_ASCII))
-                out.write('\n'.code)
+
+        // Pass 2: stream kept vertex and face lines directly to output file.
+        BufferedInputStream(FileInputStream(input), IO_BUF_BYTES).use { bis ->
+            require(skipExact(bis, payloadStart)) { "Unexpected EOF before PLY payload" }
+            val reader = BufferedReader(InputStreamReader(bis, Charsets.US_ASCII), IO_BUF_BYTES)
+            BufferedOutputStream(FileOutputStream(tmp), IO_BUF_BYTES).use { out ->
+                out.write(headerOut.toByteArray(Charsets.US_ASCII))
+                var vRead = 0
+                while (vRead < vertexCount) {
+                    val rawLine = reader.readLine() ?: break
+                    val l = rawLine.trim()
+                    if (l.isEmpty()) continue
+                    val isKept = if (remap != null) remap[vRead] >= 0 else keptBits!!.get(vRead)
+                    if (isKept) {
+                        out.write(l.toByteArray(Charsets.US_ASCII))
+                        out.write('\n'.code)
+                    }
+                    vRead++
+                }
+                if (keptFaces > 0 && remap != null) {
+                    val sb = StringBuilder(64)
+                    var fRead = 0
+                    while (fRead < faceCount) {
+                        val rawLine = reader.readLine() ?: break
+                        val l = rawLine.trim()
+                        if (l.isEmpty()) continue
+                        val cols = l.split(WHITESPACE_REGEX)
+                        val nIdx = cols.firstOrNull()?.toIntOrNull() ?: 0
+                        if (nIdx > 0 && cols.size >= 1 + nIdx) {
+                            var ok = true
+                            sb.setLength(0)
+                            sb.append(nIdx)
+                            for (k in 0 until nIdx) {
+                                val oldId = cols[1 + k].toIntOrNull() ?: -1
+                                val mapped = if (oldId in 0 until vertexCount) remap[oldId] else -1
+                                if (mapped < 0) {
+                                    ok = false
+                                    break
+                                }
+                                sb.append(' ').append(mapped)
+                            }
+                            if (ok) {
+                                for (k in 1 + nIdx until cols.size) sb.append(' ').append(cols[k])
+                                out.write(sb.toString().toByteArray(Charsets.US_ASCII))
+                                out.write('\n'.code)
+                            }
+                        }
+                        fRead++
+                    }
+                }
             }
         }
-        return CropResult(finalOut, vertexCount, kept, faceCount, keptFaceLines.size)
+        return CropResult(finalOut, vertexCount, kept, faceCount, keptFaces)
     }
+
+    private fun readAtMost(input: InputStream, buf: ByteArray, len: Int): Int {
+        var total = 0
+        while (total < len) {
+            val r = input.read(buf, total, len - total)
+            if (r < 0) break
+            total += r
+        }
+        return total
+    }
+
+    private fun readExact(input: InputStream, buf: ByteArray, len: Int): Boolean =
+        readAtMost(input, buf, len) == len
+
+    private fun skipExact(input: InputStream, bytes: Long): Boolean {
+        var rem = bytes
+        while (rem > 0L) {
+            val skipped = input.skip(rem)
+            if (skipped > 0L) {
+                rem -= skipped
+            } else {
+                if (input.read() < 0) return false
+                rem--
+            }
+        }
+        return true
+    }
+
+    private const val IO_BUF_BYTES = 64 * 1024
+    private const val MAX_HEADER_BYTES = 256L * 1024L
+    private const val MAX_FACE_VERTS = 1_000_000
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     private fun buildUpdatedPlyHeader(
         rawLines: List<String>,
@@ -523,7 +711,7 @@ object SplatPlyCropper {
         else -> -1
     }
 
-    private fun writeInt(out: java.io.ByteArrayOutputStream, tmp: ByteBuffer, v: Int, type: String) {
+    private fun writeInt(out: OutputStream, tmp: ByteBuffer, v: Int, type: String) {
         tmp.clear()
         when (type) {
             "uchar", "uint8", "char", "int8" -> out.write(v and 0xFF)

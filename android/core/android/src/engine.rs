@@ -28,7 +28,7 @@ use scan_algo::overlay;
 use serde::Deserialize;
 
 use crate::board::{BoardTracker, PoseResult, corner_bbox, distance};
-use crate::calib::{CalibState, LiveCalibrator, Outcome};
+use crate::calib::{CalibState, LiveCalibrator, Outcome, focus_matches};
 use crate::frame_out::{FrameOut, ev, h, layer, photo_state};
 
 /// Commands from the app (`NativeCore.Cmd`).
@@ -145,14 +145,25 @@ pub struct Engine {
     calib_state: CalibState,
     plane: Option<SavedPlane>,
     plane_cal: PlaneCalibrator,
+    /// Camera intrinsics used to accumulate all lines currently in `plane_cal` (reset on model change).
+    plane_fitted_k: Option<Intrinsics>,
     plane_active: bool,
     plane_solved_at: usize,
+    /// Per-frame focus-dependent K(D) correction `(fx_scale, fy_scale, d_cx_px, d_cy_px)` applied
+    /// atop `k_base.for_frame(w, h)` without mutating `k_base`.
+    live_k_override: Option<(f64, f64, f64, f64)>,
+    /// Dynamic external laser plane override (`n·X = d`, camera frame mm) injected from Kotlin
+    /// (e.g. calibration-free `AutoLaserPlane`).
+    ext_plane: Option<(V3, f64)>,
     scan_on: bool,
     /// Pose comes from an external tracker (ARCore): no board, plane model check skipped.
     ar_mode: bool,
     /// Freehand VIO/Tags capture: skip per-frame ChArUco board detection and keep full-frame laser ROI.
     skip_board: bool,
     cloud: PointCloud,
+    /// Latched Z-up sign of the frame in which `cloud` points were accumulated:
+    /// `< 0` for OpenCV board frame (objects at `-Z`), `> 0` for Z-up AR/world frame (objects at `+Z`).
+    cloud_up: Option<f64>,
     /// Frame number that produced each cloud point (same order as the cloud).
     point_frames: Vec<u32>,
     /// The cloud has points the open session (or, with none open, any session) has not written.
@@ -164,6 +175,16 @@ pub struct Engine {
     /// Camera-frame laser points for this frame (mm), for the offline recorder.
     laser_cam: Vec<[f32; 3]>,
     full_roi: Roi,
+    /// Dynamic tracked stripe corridor ROI for freehand 60 FPS VIO capture (auto-falls back to full_roi).
+    tracked_roi: Roi,
+    tracked_roi_valid: bool,
+    tracked_roi_vertical: bool,
+    tracked_roi_bounds: (u32, u32),
+    tracked_roi_age: u32,
+    /// Optional one-shot external ROI supplied by the GPU LaserStripeUNet CNN for the next frame.
+    ext_roi_active: bool,
+    ext_roi_empty: bool,
+    ext_roi: Roi,
     last_wh: (u32, u32),
     focus_max: f64,
     msgs: Messages,
@@ -171,6 +192,7 @@ pub struct Engine {
     out: FrameOut,
     segs: Vec<[f32; 4]>,
     pts: Vec<[f32; 2]>,
+    corners_id: Vec<[f32; 3]>,
     pts_in: Vec<[f32; 2]>,
     pts_out: Vec<[f32; 2]>,
     track: PoseTrack,
@@ -192,6 +214,7 @@ impl Engine {
             calib: LiveCalibrator::new(cfg.calib_views),
             plane_cal: PlaneCalibrator::new(cfg.plane_views),
             cloud: PointCloud::new(cfg.max_cloud_points),
+            cloud_up: None,
             point_frames: Vec::new(),
             dir,
             tracker,
@@ -200,8 +223,11 @@ impl Engine {
             calib_active: false,
             calib_state: CalibState::Idle,
             plane: None,
+            plane_fitted_k: None,
             plane_active: false,
             plane_solved_at: 0,
+            live_k_override: None,
+            ext_plane: None,
             scan_on: false,
             ar_mode: false,
             skip_board: false,
@@ -212,6 +238,14 @@ impl Engine {
             laser_px: Vec::new(),
             laser_cam: Vec::new(),
             full_roi: Roi::default(),
+            tracked_roi: Roi::default(),
+            tracked_roi_valid: false,
+            tracked_roi_vertical: true,
+            tracked_roi_bounds: (0, 0),
+            tracked_roi_age: 0,
+            ext_roi_active: false,
+            ext_roi_empty: false,
+            ext_roi: Roi::default(),
             last_wh: (0, 0),
             focus_max: 1e-6,
             msgs: Messages::default(),
@@ -219,6 +253,7 @@ impl Engine {
             out: FrameOut::default(),
             segs: Vec::new(),
             pts: Vec::new(),
+            corners_id: Vec::new(),
             pts_in: Vec::new(),
             pts_out: Vec::new(),
             track: PoseTrack::new(TRACK_FRAMES),
@@ -241,15 +276,27 @@ impl Engine {
         if cfg.board != self.cfg.board || cfg.detector != self.cfg.detector {
             self.tracker =
                 BoardTracker::new(cfg.board, cfg.detector.aruco3, cfg.detector.roi_tracking).map_err(|e| e.to_string())?;
+        } else {
+            self.tracker.reset_pose_history();
         }
-        if cfg.board != self.cfg.board {
-            // a different board invalidates collected views and lines, and
-            // the frame an open photo session's poses are in
+        let board_changed = cfg.board != self.cfg.board;
+        let camera_changed = cfg.camera.id != self.cfg.camera.id;
+        let focus_changed = !focus_matches(cfg.camera.focus_diopters, self.cfg.camera.focus_diopters);
+        if board_changed || camera_changed || focus_changed {
+            // A different board, camera, or locked focus invalidates in-progress calibration views,
+            // in-flight solves (generation bump), and accumulated laser-plane lines.
             self.calib.reset();
+            if self.calib_state == CalibState::Solving {
+                self.calib_state = if self.calib_active { CalibState::Collecting } else { CalibState::Idle };
+            }
             self.plane_cal.reset();
+            self.plane_fitted_k = None;
+            self.plane_solved_at = 0;
+        }
+        if board_changed {
             self.close_photos("board changed");
         }
-        if cfg.camera.id != self.cfg.camera.id {
+        if camera_changed {
             self.close_photos("camera changed");
         }
         self.calib.target = cfg.calib_views.max(4);
@@ -290,6 +337,20 @@ impl Engine {
             (None, Some(g)) => g.into(),
             (None, None) => default_guess(),
         };
+        if let Some(p) = self.plane {
+            let ok = p.fits(&self.k_base);
+            if ok {
+                log::info!(
+                    "Loaded laser_plane.json (cam={}): OK n=({:.4},{:.4},{:.4}) d={:.2}mm",
+                    self.cfg.camera.id, p.n[0], p.n[1], p.n[2], p.d
+                );
+            } else {
+                log::warn!(
+                    "Loaded laser_plane.json (cam={}): STALE vs k_base(fx={:.1},fy={:.1},cx={:.1},cy={:.1}) plane_k={:?}",
+                    self.cfg.camera.id, self.k_base.fx, self.k_base.fy, self.k_base.cx, self.k_base.cy, p.k
+                );
+            }
+        }
     }
 
     fn volume(&self) -> Volume {
@@ -305,6 +366,78 @@ impl Engine {
             min_sat: self.cfg.laser.min_sat,
             ..LaserParams::default()
         }
+    }
+
+    /// One-shot external laser ROI hint for the very next `process`/`process_ar` call.
+    /// - `x0 < 0`: clear hint (use default auto/tracked ROI).
+    /// - `x1 <= x0 || y1 <= y0`: empty ROI (skip `laser.detect` on the next freehand frame).
+    /// - Otherwise: restrict `laser.detect` to `[x0..x1, y0..y1]` on the next freehand frame.
+    pub fn set_next_laser_roi(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if x0 < 0 {
+            self.ext_roi_active = false;
+            self.ext_roi_empty = false;
+            return;
+        }
+        self.ext_roi_active = true;
+        if x1 <= x0 || y1 <= y0 {
+            self.ext_roi_empty = true;
+            return;
+        }
+        let uy0 = y0.max(0) as usize;
+        let uy1 = y1.max(0) as usize;
+        let ux0 = x0.max(0) as u32;
+        let ux1 = x1.max(0) as u32;
+        if ux1 <= ux0 || uy1 <= uy0 {
+            self.ext_roi_empty = true;
+            return;
+        }
+        self.ext_roi_empty = false;
+        self.ext_roi.y0 = uy0;
+        self.ext_roi.spans.clear();
+        self.ext_roi.spans.resize(uy1 - uy0, (ux0, ux1));
+    }
+
+    /// Apply per-frame focus-dependent K(D) correction `(fx_scale, fy_scale, d_cx_px, d_cy_px)`
+    /// atop `k_base.for_frame(w, h)` without mutating `k_base`. When `active == false`, clears
+    /// the override back to static `k_base`.
+    pub fn set_live_intrinsics(
+        &mut self,
+        fx_scale: f64,
+        fy_scale: f64,
+        d_cx_px: f64,
+        d_cy_px: f64,
+        active: bool,
+    ) {
+        if !active
+            || !fx_scale.is_finite()
+            || !fy_scale.is_finite()
+            || !d_cx_px.is_finite()
+            || !d_cy_px.is_finite()
+            || fx_scale <= 0.5
+            || fx_scale >= 2.0
+            || fy_scale <= 0.5
+            || fy_scale >= 2.0
+        {
+            self.live_k_override = None;
+            return;
+        }
+        self.live_k_override = Some((fx_scale, fy_scale, d_cx_px, d_cy_px));
+    }
+
+    /// Override the active laser plane (`n·X = d`, camera frame mm) supplied dynamically by Kotlin
+    /// (e.g. calibration-free `AutoLaserPlane`, passing `d_mm = -plane.dMm`). When `active == false`,
+    /// clears the override and falls back to saved `laser_plane.json`.
+    pub fn set_laser_plane(&mut self, nx: f64, ny: f64, nz: f64, d_mm: f64, active: bool) {
+        if !active || !nx.is_finite() || !ny.is_finite() || !nz.is_finite() || !d_mm.is_finite() {
+            self.ext_plane = None;
+            return;
+        }
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if !len.is_finite() || len < 1e-6 {
+            self.ext_plane = None;
+            return;
+        }
+        self.ext_plane = Some(([nx / len, ny / len, nz / len], d_mm / len));
     }
 
     /// One analysis frame; `ts_ns` is its sensor timestamp, the clock the
@@ -348,7 +481,16 @@ impl Engine {
 
         let k = match &ar {
             Some((_, k, _)) => *k,
-            None => self.k_base.for_frame(w, hgt),
+            None => {
+                let mut base = self.k_base.for_frame(w, hgt);
+                if let Some((fx_s, fy_s, d_cx, d_cy)) = self.live_k_override {
+                    base.fx *= fx_s;
+                    base.fy *= fy_s;
+                    base.cx += d_cx;
+                    base.cy += d_cy;
+                }
+                base
+            }
         };
         // Laser-plane calibration in AR mode: use the same board detection and
         // plane fit as the board app, with ARCore's per-frame K and the board
@@ -362,8 +504,10 @@ impl Engine {
             let pose_res = self.tracker.solve_pose(&k)?;
             (n, pose_res, t0.elapsed())
         } else if let Some((pose, _, _)) = ar {
+            self.tracker.clear_detections();
             (0usize, Some(PoseResult { pose, reproj_rms: f64::NAN, margin: None }), t0.elapsed())
         } else if self.skip_board && !self.calib_active && !self.plane_active {
+            self.tracker.clear_detections();
             (0usize, None, t0.elapsed())
         } else {
             // the luma plane IS the grey image ArUco wants - wrapped, not copied
@@ -388,7 +532,13 @@ impl Engine {
 
         // ── live intrinsics calibration: every genuinely new view ──
         if ar.is_none() && self.calib_active && pose_res.is_some() && !self.calib.solving() {
-            if self.calib.capture(&self.tracker.corners, &self.tracker.ids, (w, hgt)) {
+            if self.calib.capture(
+                &self.tracker.corners,
+                &self.tracker.ids,
+                (w, hgt),
+                &self.cfg.camera.id,
+                self.cfg.camera.focus_diopters,
+            ) {
                 let (n, t) = (self.calib.count(), self.calib.target);
                 self.msgs.calib = if n < t {
                     format!("collecting {n}/{t} — move the board")
@@ -397,7 +547,12 @@ impl Engine {
                 };
                 self.events |= ev::MESSAGES;
             }
-            if self.calib.maybe_solve(self.cfg.board, self.k_base) {
+            if self.calib.maybe_solve(
+                self.cfg.board,
+                self.k_base,
+                &self.cfg.camera.id,
+                self.cfg.camera.focus_diopters,
+            ) {
                 self.calib_state = CalibState::Solving;
                 self.msgs.calib = format!("solving over {} views… keep the board steady", self.calib.count());
                 self.events |= ev::MESSAGES;
@@ -416,22 +571,131 @@ impl Engine {
         let mut found = false;
         let mut roi_frac = f64::NAN;
         let mut board_stripe: Option<BoardStripe> = None;
+        let use_ext_roi = self.ext_roi_active;
+        let ext_roi_empty = self.ext_roi_empty;
+        self.ext_roi_active = false;
+        self.ext_roi_empty = false;
         if self.cfg.laser.enabled {
             if self.full_roi.spans.len() != f.height || self.full_roi.spans.first().map(|s| s.1) != Some(w) {
                 self.full_roi = Roi::full(f.width, f.height);
+                self.tracked_roi_valid = false;
             }
             let volume_roi;
-            let roi = match pose {
-                Some(p) => {
-                    volume_roi = vol.roi(&p, &k, f.width, f.height, up);
-                    volume_roi.as_ref()
+            // Use the fast tracked stripe corridor in freehand/VIO modes (without_board) too,
+            // and honor GPU-CNN external laser ROI in BOTH freehand and board laser-plane modes
+            // (avoiding 20-26 ms full 1920x1440 CPU laser scans while keeping full-res laser.rs subpixel centroids).
+            let use_freehand_corridor =
+                (pose.is_none() || (ar.is_some() && !ar_plane_cal)) && self.cfg.laser.without_board;
+            if use_ext_roi && !self.calib_active && (pose.is_some() || self.cfg.laser.without_board) {
+                self.tracked_roi_valid = false;
+                if ext_roi_empty {
+                    roi_frac = 0.0;
+                    found = false;
+                } else {
+                    let cy0 = self.ext_roi.y0.min(f.height);
+                    let cy1 = self.ext_roi.y1().min(f.height);
+                    if cy1 > cy0 {
+                        let (sx0, sx1) = self.ext_roi.spans[0];
+                        let cx0 = sx0.min(w);
+                        let cx1 = sx1.min(w);
+                        if cx1 > cx0 {
+                            self.ext_roi.y0 = cy0;
+                            self.ext_roi.spans.truncate(cy1 - cy0);
+                            if cx0 != sx0 || cx1 != sx1 {
+                                self.ext_roi.spans.fill((cx0, cx1));
+                            }
+                            roi_frac = self.ext_roi.area() as f64 / (f.width * f.height) as f64;
+                            found = self.laser.detect(f, &self.ext_roi, &params, &mut self.laser_px);
+                        } else {
+                            roi_frac = 0.0;
+                            found = false;
+                        }
+                    } else {
+                        roi_frac = 0.0;
+                        found = false;
+                    }
                 }
-                None if self.cfg.laser.without_board => Some(&self.full_roi),
-                None => None,
-            };
-            if let Some(roi) = roi {
-                roi_frac = roi.area() as f64 / (f.width * f.height) as f64;
-                found = self.laser.detect(f, roi, &params, &mut self.laser_px);
+            } else if use_freehand_corridor {
+                let try_tracked = self.tracked_roi_valid && self.tracked_roi_age < 12;
+                if try_tracked {
+                    roi_frac = self.tracked_roi.area() as f64 / (f.width * f.height) as f64;
+                    found = self.laser.detect(f, &self.tracked_roi, &params, &mut self.laser_px);
+                    self.tracked_roi_age += 1;
+                    // Check if stripe missed, dropped short, or approached within 50 px of a clipped edge.
+                    let edge_pad = 50.0f32;
+                    let (b_lo, b_hi) = self.tracked_roi_bounds;
+                    let max_dim = if self.tracked_roi_vertical { f.width as u32 } else { f.height as u32 };
+                    let near_edge = found && self.laser_px.iter().any(|p| {
+                        let c = if self.tracked_roi_vertical { p[0] } else { p[1] };
+                        (b_lo > 0 && c < b_lo as f32 + edge_pad)
+                            || (b_hi < max_dim && c > b_hi as f32 - edge_pad)
+                    });
+                    if !found || self.laser_px.len() < 40 || near_edge {
+                        roi_frac = 1.0;
+                        found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
+                        self.tracked_roi_age = 0;
+                    }
+                } else {
+                    roi_frac = 1.0;
+                    found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
+                    self.tracked_roi_age = 0;
+                }
+                // Update tracked corridor from current frame's detected stripe.
+                if found && self.laser_px.len() >= 40 {
+                    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for p in &self.laser_px {
+                        if p[0] < min_x { min_x = p[0]; }
+                        if p[0] > max_x { max_x = p[0]; }
+                        if p[1] < min_y { min_y = p[1]; }
+                        if p[1] > max_y { max_y = p[1]; }
+                    }
+                    let vertical = (max_y - min_y) >= (max_x - min_x);
+                    if vertical {
+                        let pad = (f.width / 10).max(180);
+                        let x0 = (min_x.floor() as isize - pad as isize).clamp(0, f.width as isize) as u32;
+                        let x1 = (max_x.ceil() as isize + pad as isize).clamp(0, f.width as isize) as u32;
+                        if x1 > x0 && ((x1 - x0) as usize) * 4 < f.width * 3 {
+                            self.tracked_roi.y0 = 0;
+                            self.tracked_roi.spans.clear();
+                            self.tracked_roi.spans.resize(f.height, (x0, x1));
+                            self.tracked_roi_vertical = true;
+                            self.tracked_roi_bounds = (x0, x1);
+                            self.tracked_roi_valid = true;
+                        } else {
+                            self.tracked_roi_valid = false;
+                        }
+                    } else {
+                        let pad = (f.height / 10).max(144);
+                        let y0 = (min_y.floor() as isize - pad as isize).clamp(0, f.height as isize) as usize;
+                        let y1 = (max_y.ceil() as isize + pad as isize).clamp(0, f.height as isize) as usize;
+                        if y1 > y0 && (y1 - y0) * 4 < f.height * 3 {
+                            self.tracked_roi.y0 = y0;
+                            self.tracked_roi.spans.clear();
+                            self.tracked_roi.spans.resize(y1 - y0, (0, w));
+                            self.tracked_roi_vertical = false;
+                            self.tracked_roi_bounds = (y0 as u32, y1 as u32);
+                            self.tracked_roi_valid = true;
+                        } else {
+                            self.tracked_roi_valid = false;
+                        }
+                    }
+                } else {
+                    self.tracked_roi_valid = false;
+                }
+            } else {
+                self.tracked_roi_valid = false;
+                let roi = match pose {
+                    Some(p) => {
+                        volume_roi = vol.roi(&p, &k, f.width, f.height, up);
+                        volume_roi.as_ref()
+                    }
+                    None => None,
+                };
+                if let Some(roi) = roi {
+                    roi_frac = roi.area() as f64 / (f.width * f.height) as f64;
+                    found = self.laser.detect(f, roi, &params, &mut self.laser_px);
+                }
             }
             if let (true, Some(p)) = (found, pose) {
                 board_stripe = stripe::on_board(&self.laser_px, &k, &p, &vol);
@@ -442,7 +706,29 @@ impl Engine {
         }
 
         // ── laser-plane calibration: on-board stripes across tilts ──
-        if self.plane_active && let Some(s) = &board_stripe {
+        if self.plane_active
+            && let Some(s) = &board_stripe
+            && let Some(pr) = &pose_res
+            && n_corners >= 12
+            && pr.reproj_rms <= 1.5
+            && pr.margin.unwrap_or(99.0) >= 2.0
+            && s.length_mm >= 30.0
+        {
+            // Track base camera calibration (`self.k_base`) rather than focus-breathing `k`
+            // (`live_k_override`): each frame's `s.cam_pts` are already metric 3D camera-frame
+            // points computed with that frame's exact `K(D)`, so focus breathing lies on the
+            // same rigid physical laser sheet and must neither reset `plane_cal` nor cause
+            // `SavedPlane::fits(&self.k_base)` to fail after saving.
+            let model_k = if ar.is_some() { k } else { self.k_base };
+            if let Some(prev_k) = self.plane_fitted_k {
+                if !prev_k.same_model(&model_k) {
+                    self.plane_cal.reset();
+                    self.plane_solved_at = 0;
+                    self.plane_fitted_k = Some(model_k);
+                }
+            } else {
+                self.plane_fitted_k = Some(model_k);
+            }
             let n_lines = self.plane_cal.add(&s.cam_pts);
             let last = self.plane_cal.last_rms.map(|r| format!(" — last fit {r:.1}mm")).unwrap_or_default();
             self.msgs.plane = format!("vary board tilt{last}");
@@ -453,7 +739,7 @@ impl Engine {
                     Some(fit) => self.accept_plane(fit, false),
                     None => {
                         self.msgs.plane =
-                            format!("fit {:.1}mm > 6 — vary tilt or force", self.plane_cal.last_rms.unwrap_or(f64::NAN));
+                            format!("fit {:.1}mm > 1.2 — vary tilt or force", self.plane_cal.last_rms.unwrap_or(f64::NAN));
                     }
                 }
             }
@@ -462,7 +748,9 @@ impl Engine {
         // ── classify by 3-D volume membership; accumulate the scan ──
         self.pts_in.clear();
         self.pts_out.clear();
-        let plane = if ar.is_some() {
+        let plane = if let Some(ext) = self.ext_plane {
+            Some(ext)
+        } else if ar.is_some() {
             // the saved plane is a physical sheet in camera coordinates; with
             // ARCore per-frame intrinsics the saved camera model need not match
             self.plane.as_ref().map(|p| (p.n, p.d))
@@ -476,7 +764,14 @@ impl Engine {
             let mut inside = vec![false; self.laser_px.len()];
             let mut pushed = false;
             let frame_id = self.frame_no.min(u32::MAX as u64) as u32;
-            let (cloud, frames, px, scan_on, laser_cam) = (&mut self.cloud, &mut self.point_frames, &self.laser_px, self.scan_on, &mut self.laser_cam);
+            let (cloud, cloud_up, frames, px, scan_on, laser_cam) = (
+                &mut self.cloud,
+                &mut self.cloud_up,
+                &mut self.point_frames,
+                &self.laser_px,
+                self.scan_on,
+                &mut self.laser_cam,
+            );
             stripe::to_laser_plane(px, &k, n, d, |i, x| {
                 // Camera-frame metric laser points depend only on calibrated K and laser plane,
                 // so emit them even when the calibration board is out of view (freehand VIO mode).
@@ -489,6 +784,7 @@ impl Engine {
                             let (u, v) = (px[i][0].round() as usize, px[i][1].round() as usize);
                             if cloud.push(b, f.rgb_at(u.min(f.width - 1), v.min(f.height - 1))) {
                                 frames.push(frame_id);
+                                cloud_up.get_or_insert(up);
                             }
                             pushed = true;
                         }
@@ -557,7 +853,13 @@ impl Engine {
 
     fn poll_calibration(&mut self) {
         match self.calib.poll() {
-            Some(Outcome::Solved { k, rms }) => {
+            Some(Outcome::Solved { k, rms, camera_id, focus_diopters }) => {
+                if camera_id != self.cfg.camera.id
+                    || !focus_matches(focus_diopters, self.cfg.camera.focus_diopters)
+                {
+                    // Discard solve whose captured camera/focus no longer matches active config.
+                    return;
+                }
                 let file = IntrinsicsFile {
                     fx: k.fx,
                     fy: k.fy,
@@ -567,8 +869,8 @@ impl Engine {
                     calibrated: true,
                     width: k.width as u32,
                     height: k.height as u32,
-                    camera_id: Some(self.cfg.camera.id.clone()),
-                    focus_diopters: self.cfg.camera.focus_diopters,
+                    camera_id: Some(camera_id),
+                    focus_diopters,
                     rms_px: Some(rms),
                 };
                 let saved = config::save_intrinsics(&self.dir, &file);
@@ -599,11 +901,20 @@ impl Engine {
             // the points so far are triangulated with the old plane: they end that scan
             self.close_photos("laser plane re-fitted");
         }
-        let plane = SavedPlane { n: fit.n, d: fit.d, k: Some(self.k_base) };
+        let fitted_k = self.plane_fitted_k.unwrap_or(self.k_base);
+        let plane = SavedPlane { n: fit.n, d: fit.d, k: Some(fitted_k) };
         let saved = config::save_plane(&self.dir, &self.cfg.camera.id, &plane, fit.rms_mm, self.plane_cal.count());
+        if saved.is_ok() {
+            log::info!(
+                "Saved laser_plane.json (cam={}, forced={}): n=({:.4},{:.4},{:.4}) d={:.2}mm rms={:.2}mm pts={} fits_k_base={}",
+                self.cfg.camera.id, forced, plane.n[0], plane.n[1], plane.n[2], plane.d,
+                fit.rms_mm, self.plane_cal.count(), plane.fits(&self.k_base)
+            );
+        }
         self.plane = Some(plane);
         self.plane_active = false;
         self.plane_cal.reset();
+        self.plane_fitted_k = None;
         self.plane_solved_at = 0;
         let tag = if forced { " (forced)" } else { "" };
         self.msgs.plane = match saved {
@@ -691,6 +1002,17 @@ impl Engine {
             self.pts.extend(self.tracker.corners.iter().map(|p| [p.x, p.y]));
             self.out.points(layer::CORNERS, &self.pts);
         }
+        if !self.tracker.corners.is_empty() && self.tracker.corners.len() == self.tracker.ids.len() {
+            self.corners_id.clear();
+            self.corners_id.extend(
+                self.tracker
+                    .ids
+                    .iter()
+                    .zip(self.tracker.corners.iter())
+                    .map(|(id, p)| [id as f32, p.x, p.y]),
+            );
+            self.out.points3(layer::CORNERS_ID, &self.corners_id);
+        }
         if let Some(p) = pose {
             let (nx, ny, sq) = (b.squares_x as usize, b.squares_y as usize, b.square_mm as f64);
             if draw.grid {
@@ -758,7 +1080,13 @@ impl Engine {
             cmd::CALIB_CAPTURE => {
                 if solving || self.tracker.corners.len() < 4 {
                     "no board to capture".to_string()
-                } else if self.calib.capture(&self.tracker.corners, &self.tracker.ids, self.last_wh) {
+                } else if self.calib.capture(
+                    &self.tracker.corners,
+                    &self.tracker.ids,
+                    self.last_wh,
+                    &self.cfg.camera.id,
+                    self.cfg.camera.focus_diopters,
+                ) {
                     format!("captured {}/{}", self.calib.count(), self.calib.target)
                 } else {
                     "view rejected (too few corners or a near-duplicate)".to_string()
@@ -773,6 +1101,7 @@ impl Engine {
             cmd::PLANE_START => {
                 self.plane_active = true;
                 self.plane_cal.reset();
+                self.plane_fitted_k = None;
                 self.plane_solved_at = 0;
                 self.calib_active = false;
                 self.scan_on = false;
@@ -794,7 +1123,7 @@ impl Engine {
                 }
             }
             cmd::SCAN_START => {
-                let stereo_or_ar = self.ar_mode || arg.trim().eq_ignore_ascii_case("stereo");
+                let stereo_or_ar = self.ar_mode || self.ext_plane.is_some() || arg.trim().eq_ignore_ascii_case("stereo");
                 if !stereo_or_ar && self.plane.is_none() {
                     "calibrate the laser plane first".to_string()
                 } else if !stereo_or_ar && self.usable_plane().is_none() {
@@ -805,6 +1134,7 @@ impl Engine {
                     self.calib_active = false;
                     if stereo_or_ar {
                         self.skip_board = true;
+                        self.tracker.clear_detections();
                     }
                     "scanning…".to_string()
                 }
@@ -823,6 +1153,7 @@ impl Engine {
             }
             cmd::CLOUD_CLEAR => {
                 self.cloud.clear();
+                self.cloud_up = None;
                 self.point_frames.clear();
                 self.preview.clear();
                 self.cloud_unsaved = false;
@@ -842,6 +1173,11 @@ impl Engine {
             }
             cmd::SKIP_BOARD => {
                 self.skip_board = arg != "0";
+                if self.skip_board {
+                    self.tracker.clear_detections();
+                } else {
+                    self.tracker.reset_pose_history();
+                }
                 format!("freehand skip-board {}", if self.skip_board { "on" } else { "off" })
             }
             cmd::EXPORT_PLY => self.export_ply(arg),
@@ -905,9 +1241,14 @@ impl Engine {
     fn write_scan_ply(&self, path: &Path) -> std::io::Result<usize> {
         let tmp = path.with_extension("ply.tmp");
         let mut w = BufWriter::new(fs::File::create(&tmp)?);
-        // Z up over the board: OpenCV's board +Z points away from the camera, so
-        // in the board frame objects sit at -Z and viewers show them upside down
-        let n = self.cloud.write_ply_in(&mut w, &FaceOutFrame::cornered(self.cfg.board.height_mm()))?;
+        // OpenCV's board +Z points away from the camera (`cloud_up < 0`), so objects
+        // sit at -Z and need `FaceOutFrame::cornered` to stand upright on +Z. External
+        // AR/world frames (`cloud_up > 0`) already store objects on +Z and must skip the flip.
+        let n = if self.cloud_up.is_some_and(|u| u > 0.0) {
+            self.cloud.write_ply(&mut w)?
+        } else {
+            self.cloud.write_ply_in(&mut w, &FaceOutFrame::cornered(self.cfg.board.height_mm()))?
+        };
         w.flush()?;
         drop(w);
         fs::rename(&tmp, path)?;
@@ -1004,6 +1345,7 @@ impl Engine {
                 );
                 if a.fresh && !self.cloud_unsaved {
                     self.cloud.clear();
+                    self.cloud_up = None;
                     self.point_frames.clear();
                     self.preview.clear();
                 }

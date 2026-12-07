@@ -2,10 +2,13 @@ package com.tomppi.splatproto
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import com.rawmechatronics.easyscanner.AppSettings
+import com.rawmechatronics.easyscanner.LaserCnnPostProcessor
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
+import java.util.Locale
 
 /**
  * Imports an EasyScanner hybrid session into a splat Scan.
@@ -30,6 +33,7 @@ object EasyScanImport {
         val imageHeight: Int = 0,
         val markerSizeMm: Double = 0.0,
         val trackingMode: String = "off",
+        val cnnSummary: String? = null,
     )
 
     private fun readSessionMarkerMeta(sessionDir: File, splatDoc: JSONObject? = null): Pair<Double, String> {
@@ -51,13 +55,29 @@ object EasyScanImport {
         return markerMm to trackMode.ifBlank { "off" }
     }
 
-    fun import(ctx: Context, sessionDir: File): Result {
+    fun import(
+        ctx: Context,
+        sessionDir: File,
+        onStatus: ((String) -> Unit)? = null,
+    ): Result {
+        // Optional Hexagon HTP NPU CNN laser stripe segmentation post-processing for Fusion Pass 2.
+        var cnnSummary: String? = null
+        val useCnn = runCatching { AppSettings.load(ctx).laserCnnPostProcess }.getOrDefault(true)
+        if (useCnn && File(sessionDir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
+            val cnnRes = runCatching {
+                LaserCnnPostProcessor.refineSession(ctx.applicationContext ?: ctx, sessionDir) { done, total, backend ->
+                    onStatus?.invoke("CNN stripe segmentation ($backend): $done / $total frames…")
+                }
+            }.getOrNull()
+            cnnSummary = cnnRes?.summary()
+        }
+
         val splatManifest = File(sessionDir, "splat_session.json")
         if (splatManifest.isFile) {
             val hybrid = HybridSession.load(sessionDir)
             val hasLaser = hybrid.frames.any { it.laser != null && it.laserPoints > 0 }
             return if (hasLaser) {
-                importHighResFused(ctx, sessionDir, splatManifest, hybrid)
+                importHighResFused(ctx, sessionDir, splatManifest, hybrid, cnnSummary)
             } else {
                 importSplatOnly(ctx, sessionDir, splatManifest)
             }
@@ -107,12 +127,13 @@ object EasyScanImport {
                 val name = src.name
                 val dst = File(scan.imagesDir, name)
                 if (!dst.exists()) linkOrCopy(src, dst)
-                images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), f.timestampNs,
-                    0L, 0, 0f, false, 0L, null, f.vioPose)
+                val framePose = f.vioPose ?: f.boardPose?.let { boardPoseMmToMetres(it) }
+                images += ScanImage(name, 0, -1, floatArrayOf(0f, 0f, 0f), f.timestampNs,
+                    0L, 0, 0f, false, 0L, null, framePose)
                 var laserRel: String? = null
                 if (f.laser != null) {
                     val ldir = File(scan.dir, "hybrid/laser").apply { mkdirs() }
-                    val ldst = File(ldir, "f%05d.f32".format(f.index))
+                    val ldst = File(ldir, "f%05d.f32".format(Locale.US, f.index))
                     if (!ldst.exists()) linkOrCopy(f.laser, ldst)
                     laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
                 }
@@ -163,7 +184,7 @@ object EasyScanImport {
                     vio[11] = t.getDouble(2) / 1000.0
                     vio[15] = 1.0
                 }
-                images += ScanImage(name, 0, -1, floatArrayOf(0f, 1f, 0f), ts,
+                images += ScanImage(name, 0, -1, floatArrayOf(0f, 0f, 0f), ts,
                     0L, 0, 0f, false, 0L, null, vio)
                 val near = hybrid.nearest(ts)
                 var laserRel: String? = null
@@ -194,7 +215,7 @@ object EasyScanImport {
             var laserRel: String? = null
             if (f.laser != null && f.laserPoints > 0) {
                 val ldir = File(scan.dir, "hybrid/laser").apply { mkdirs() }
-                val ldst = File(ldir, "f%05d.f32".format(f.index))
+                val ldst = File(ldir, "f%05d.f32".format(Locale.US, f.index))
                 if (!ldst.exists()) linkOrCopy(f.laser, ldst)
                 laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
                 laserFramesWithPoints++
@@ -206,6 +227,7 @@ object EasyScanImport {
                 .put("laser_points", f.laserPoints)
                 .put("board_pose16", f.boardPose?.joinToString(" ") ?: JSONObject.NULL)
                 .put("vio_pose16", f.vioPose?.joinToString(" ") ?: JSONObject.NULL)
+                .apply { if (f.focusDiopters.isFinite()) put("focus_d", f.focusDiopters) }
         }
         val laserOnlyMeta = runCatching {
             val mf = File(sessionDir, "meta.json")
@@ -222,15 +244,19 @@ object EasyScanImport {
                     val dst = File(exportsDir, "laser-only.stl")
                     if (!dst.exists()) linkOrCopy(src, dst)
                 }
+                val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir)
                 val cam = ScanCamera(0, "EasyScanner Laser", cameraId, null, 0, intr, null)
                 scan.write(listOf(cam), emptyList())
                 val meta = JSONObject(scan.meta.readText())
                 meta.put("source", "easyscan_laser")
                 meta.put("mode", ScanKind.LASER_ONLY.wire)
                 meta.put("sourceSession", sessionDir.name)
+                meta.put("trackingMode", trackMode)
+                if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
                 session?.optJSONObject("board")?.let { meta.put("board", it) }
                 scan.meta.writeText(meta.toString(1))
                 if (hybrid.frames.isNotEmpty()) writeHybridSidecar(scan, sessionDir, hybrid, hybridRows, laserRows)
+                copySessionRoiExtras(sessionDir, scan)
                 return Result(
                     scan = scan,
                     images = 0,
@@ -240,6 +266,9 @@ object EasyScanImport {
                     kind = ScanKind.LASER_ONLY,
                     imageWidth = intr.width,
                     imageHeight = intr.height,
+                    markerSizeMm = markerMm,
+                    trackingMode = trackMode,
+                    cnnSummary = cnnSummary,
                 )
             }
             error("no readable photos or frame JPEGs")
@@ -259,6 +288,7 @@ object EasyScanImport {
         if (resolvedKind == ScanKind.FUSED && hybrid.frames.isNotEmpty()) {
             writeHybridSidecar(scan, sessionDir, hybrid, hybridRows, laserRows)
         }
+        copySessionRoiExtras(sessionDir, scan)
         return Result(
             scan = scan,
             images = images.size,
@@ -270,6 +300,7 @@ object EasyScanImport {
             imageHeight = intr.height,
             markerSizeMm = markerMm,
             trackingMode = trackMode,
+            cnnSummary = cnnSummary,
         )
     }
 
@@ -283,6 +314,7 @@ object EasyScanImport {
         sessionDir: File,
         manifestFile: File,
         hybrid: HybridSession,
+        cnnSummary: String? = null,
     ): Result {
         val doc = JSONObject(manifestFile.readText())
         val rawArr = doc.optJSONArray("images") ?: error("splat_session.json has no images")
@@ -321,19 +353,19 @@ object EasyScanImport {
             val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val stillVio = parsePose16(row.optString("vio_pose16", ""))
             val near = if (camIdx == 0) hybrid.nearest(ts, toleranceNs = 250_000_000L) else null
-            val matchedVio = near?.frame?.vioPose ?: stillVio
-            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
+            val matchedVio = stillVio ?: near?.frame?.vioPose
+            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
             if (camIdx == 0) {
                 var laserRel: String? = null
                 val nf = near?.frame
                 if (nf != null && nf.laser != null && nf.laserPoints > 0) {
-                    val ldst = File(ldir, "f%05d.f32".format(nf.index))
+                    val ldst = File(ldir, "f%05d.f32".format(Locale.US, nf.index))
                     if (!ldst.exists()) linkOrCopy(nf.laser, ldst)
                     laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
                 }
                 hybridRows += JSONObject()
                     .put("file", name)
-                    .put("sensor_timestamp_ns", nf?.timestampNs ?: ts)
+                    .put("sensor_timestamp_ns", if (ts > 0L) ts else (nf?.timestampNs ?: 0L))
                     .put("frame", nf?.index ?: -1)
                     .put("time_gap_ns", near?.gapNs ?: 0L)
                     .put("laser", laserRel ?: JSONObject.NULL)
@@ -350,7 +382,7 @@ object EasyScanImport {
         for (f in hybrid.frames) {
             var laserRel: String? = null
             if (f.laser != null && f.laserPoints > 0) {
-                val ldst = File(ldir, "f%05d.f32".format(f.index))
+                val ldst = File(ldir, "f%05d.f32".format(Locale.US, f.index))
                 if (!ldst.exists()) linkOrCopy(f.laser, ldst)
                 laserRel = ldst.relativeTo(scan.dir).path.replace(File.separatorChar, '/')
                 laserFramesWithPoints++
@@ -362,6 +394,7 @@ object EasyScanImport {
                 .put("laser_points", f.laserPoints)
                 .put("board_pose16", f.boardPose?.joinToString(" ") ?: JSONObject.NULL)
                 .put("vio_pose16", f.vioPose?.joinToString(" ") ?: JSONObject.NULL)
+                .apply { if (f.focusDiopters.isFinite()) put("focus_d", f.focusDiopters) }
         }
 
         val (markerMm, trackMode) = readSessionMarkerMeta(sessionDir, doc)
@@ -387,6 +420,7 @@ object EasyScanImport {
             imageHeight = primaryIntr.height,
             markerSizeMm = markerMm,
             trackingMode = trackMode,
+            cnnSummary = cnnSummary,
         )
     }
 
@@ -422,7 +456,7 @@ object EasyScanImport {
             val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
             val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val vioPose = parsePose16(row.optString("vio_pose16", ""))
-            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 1f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
+            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
 
@@ -449,7 +483,25 @@ object EasyScanImport {
         )
     }
 
-    /** Copies any pre-captured CREStereo foreground masks (`masks/<name>.png`) and `stereo_init.ply`. */
+    /**
+     * Copies session-level 3D ROI artifacts (`rough_mesh.ply`, `scan_box.json`) into `scan.dir`
+     * when present so `NpuMasker` (root-free GrabCut projection) and `PcDatasetExporter` can
+     * consume them directly.
+     */
+    internal fun copySessionRoiExtras(sessionDir: File, scan: Scan) {
+        val srcRough = File(sessionDir, "rough_mesh.ply")
+        if (srcRough.isFile && srcRough.length() > 32L) {
+            val dstRough = File(scan.dir, "rough_mesh.ply")
+            if (!dstRough.exists()) linkOrCopy(srcRough, dstRough)
+        }
+        val srcBox = File(sessionDir, "scan_box.json")
+        if (srcBox.isFile && srcBox.length() > 2L) {
+            val dstBox = File(scan.dir, "scan_box.json")
+            if (!dstBox.exists()) linkOrCopy(srcBox, dstBox)
+        }
+    }
+
+    /** Copies any pre-captured CREStereo foreground masks (`masks/<name>.png`), `stereo_init.ply`, and ROI extras. */
     private fun copyStereoExtras(sessionDir: File, scan: Scan, images: List<ScanImage>) {
         val srcMasks = File(sessionDir, "masks")
         if (srcMasks.isDirectory) {
@@ -474,47 +526,64 @@ object EasyScanImport {
             if (!dstSeed.exists()) linkOrCopy(srcSeed, dstSeed)
             android.util.Log.i("EasyScanImport", "Imported stereo_init.ply (${srcSeed.length()} bytes) into ${scan.name}")
         }
+        copySessionRoiExtras(sessionDir, scan)
     }
 
     /**
      * Uniformly decimates [allEntries] while keeping simultaneous multi-camera rig pairs intact.
-     * In stereo rig mode, caps at [maxGroups] rig pairs (e.g. up to 60 pairs = 120 images) so
-     * Parallax's rig matching and metric baseline scale estimator receive complete paired views.
+     * In stereo rig mode, caps rig pairs at `min(maxGroups, 60)` AND merges unpaired single-camera
+     * entries into the remaining budget up to [maxGroups] total groups while preserving capture order (P2-17).
      */
     internal fun selectSplatEntries(allEntries: List<JSONObject>, maxGroups: Int): List<JSONObject> {
+        if (allEntries.isEmpty() || maxGroups <= 0) return emptyList()
+        fun <T> sampleUniform(items: List<T>, cap: Int): List<T> {
+            if (cap <= 0 || items.isEmpty()) return emptyList()
+            if (items.size <= cap) return items
+            if (cap == 1) return listOf(items.first())
+            val picked = ArrayList<T>(cap)
+            for (k in 0 until cap) {
+                val idx = ((k.toDouble() * (items.size - 1)) / (cap - 1)).toInt()
+                picked.add(items[idx])
+            }
+            return picked
+        }
+
         val hasRig = allEntries.any { it.optInt("rig", -1) >= 0 }
         if (hasRig) {
             val rigCap = minOf(maxGroups, 60)
             val orderedGroups = LinkedHashMap<Int, MutableList<JSONObject>>()
-            val singles = ArrayList<JSONObject>()
-            for (row in allEntries) {
+            val singleIndices = ArrayList<Int>()
+            allEntries.forEachIndexed { idx, row ->
                 val rg = row.optInt("rig", -1)
                 if (rg >= 0) {
                     orderedGroups.getOrPut(rg) { ArrayList(2) }.add(row)
                 } else {
-                    singles.add(row)
+                    singleIndices.add(idx)
                 }
             }
-            val groupKeys = orderedGroups.keys.toList()
-            val pickedKeys = if (groupKeys.size > rigCap) {
-                (0 until rigCap).map { k ->
-                    val idx = ((k.toDouble() * (groupKeys.size - 1)) / (rigCap - 1)).toInt()
-                    groupKeys[idx]
+            val pickedRigKeys = sampleUniform(orderedGroups.keys.toList(), rigCap).toHashSet()
+            val remSingles = (maxGroups - pickedRigKeys.size).coerceAtLeast(0)
+            val pickedSingleIdx = sampleUniform(singleIndices, remSingles).toHashSet()
+
+            val out = ArrayList<JSONObject>(pickedRigKeys.size * 2 + pickedSingleIdx.size)
+            allEntries.forEachIndexed { idx, row ->
+                val rg = row.optInt("rig", -1)
+                if ((rg >= 0 && rg in pickedRigKeys) || (rg < 0 && idx in pickedSingleIdx)) {
+                    out.add(row)
                 }
-            } else groupKeys
-            val out = ArrayList<JSONObject>(pickedKeys.size * 2)
-            for (rg in pickedKeys) {
-                orderedGroups[rg]?.let { out.addAll(it) }
             }
-            if (out.isNotEmpty()) return out
-            return singles.take(maxGroups)
+            return out
         }
-        if (allEntries.size <= maxGroups) return allEntries
-        val out = ArrayList<JSONObject>(maxGroups)
-        for (k in 0 until maxGroups) {
-            val idx = ((k.toDouble() * (allEntries.size - 1)) / (maxGroups - 1)).toInt()
-            out.add(allEntries[idx])
-        }
+        return sampleUniform(allEntries, maxGroups)
+    }
+
+    internal fun boardPoseMmToMetres(poseMm: DoubleArray): DoubleArray? {
+        if (poseMm.size < 16) return null
+        for (i in 0 until 16) if (!poseMm[i].isFinite()) return null
+        val out = poseMm.copyOf(16)
+        out[3] /= 1000.0
+        out[7] /= 1000.0
+        out[11] /= 1000.0
         return out
     }
 

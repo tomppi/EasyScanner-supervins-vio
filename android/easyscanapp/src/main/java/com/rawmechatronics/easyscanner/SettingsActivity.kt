@@ -25,6 +25,28 @@ class SettingsActivity : AppCompatActivity() {
                 startActivity(android.content.Intent(requireContext(), CalibrationActivity::class.java))
                 true
             }
+            findPreference<SwitchPreferenceCompat>("vio_zupt_enabled")?.setOnPreferenceChangeListener { pref, newValue ->
+                val enabled = (newValue == true)
+                val updated = ZuptCalibration.setEnabled(requireContext().filesDir, enabled)
+                pref.summary = if (updated.enabled) {
+                    "ON — ${updated.summary()}"
+                } else {
+                    "OFF — unconstrained VIO (${updated.summary()})"
+                }
+                true
+            }
+            findPreference<androidx.preference.Preference>("vio_zupt_calibrate")?.setOnPreferenceClickListener {
+                val i = android.content.Intent(requireContext(), MainActivity::class.java).apply {
+                    putExtra("zupt_calib", true)
+                    addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                }
+                startActivity(i)
+                true
+            }
+            syncZuptPreference()
             val flood = File(requireContext().filesDir, "flood.txt")
             val floodValues = HashMap<String, String>()
             runCatching {
@@ -36,14 +58,20 @@ class SettingsActivity : AppCompatActivity() {
             fun writeFlood() {
                 runCatching {
                     flood.writeText(
-                        "max_features=" + (floodValues["max_features"] ?: "100") + "\n" +
-                            "min_dist=" + (floodValues["min_dist"] ?: "4") + "\n" +
-                            "max_tracks=" + (floodValues["max_tracks"] ?: "100") + "\n" +
+                        "max_features=" + (floodValues["max_features"] ?: "400") + "\n" +
+                            "min_dist=" + (floodValues["min_dist"] ?: "8") + "\n" +
+                            "max_tracks=" + (floodValues["max_tracks"] ?: "180") + "\n" +
                             "reacq=" + (floodValues["reacq"] ?: "0") + "\n" +
-                            "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.05") + "\n",
+                            "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.10") + "\n",
                     )
                 }
             }
+            val floodDefaults = mapOf(
+                "max_features" to "400",
+                "min_dist" to "8",
+                "max_tracks" to "180",
+                "lg_threshold" to "0.10",
+            )
             val specs = listOf(
                 Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 400)?.toString() }),
                 Triple("vio_min_dist", "min_dist", { v: String -> v.toFloatOrNull()?.coerceIn(2f, 60f)?.toString() }),
@@ -52,7 +80,7 @@ class SettingsActivity : AppCompatActivity() {
             )
             for ((key, fileKey, normalize) in specs) {
                 findPreference<EditTextPreference>(key)?.apply {
-                    text = floodValues[fileKey]
+                    text = floodValues[fileKey] ?: floodDefaults[fileKey]
                     setOnPreferenceChangeListener { _, value ->
                         val n = normalize(value?.toString() ?: return@setOnPreferenceChangeListener false)
                             ?: return@setOnPreferenceChangeListener false
@@ -82,6 +110,21 @@ class SettingsActivity : AppCompatActivity() {
                 startActivity(android.content.Intent(requireContext(), TrackingSelfTestActivity::class.java))
                 true
             }
+            findPreference<androidx.preference.Preference>("laser_cnn_selftest")?.setOnPreferenceClickListener { pref ->
+                pref.summary = "Running Hexagon HTP NPU benchmark…"
+                val appCtx = requireContext().applicationContext
+                Thread {
+                    val res = runCatching { LaserCnnNpu.runSelfTest(appCtx) }
+                        .getOrElse { "Error: ${it.message}" }
+                    activity?.runOnUiThread {
+                        if (isAdded) {
+                            pref.summary = res
+                            android.widget.Toast.makeText(requireContext(), res, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
+                true
+            }
             findPreference<androidx.preference.Preference>("print_tag_sheet")?.setOnPreferenceClickListener {
                 val sizeMm = AppSettings.load(requireContext()).tagSizeMm
                 TagSheetExporter.saveAndShareA4Pdf(requireContext(), sizeMm)
@@ -90,7 +133,9 @@ class SettingsActivity : AppCompatActivity() {
             val mgr = requireContext().getSystemService(CameraManager::class.java)
             val st = AppSettings.load(requireContext())
             val fps = st.targetFps
-            val cams = CameraInfo.backCameraIds(mgr).map { CameraInfo.query(mgr, it, fps, 0) }
+            val cams = CameraInfo.backCameraIds(mgr).mapNotNull { id ->
+                runCatching { CameraInfo.query(mgr, id, fps, 0) }.getOrNull()
+            }
             findPreference<ListPreference>("camera_id")?.apply {
                 entries = cams.map { it.label }.toTypedArray()
                 entryValues = cams.map { it.id }.toTypedArray()
@@ -141,6 +186,24 @@ class SettingsActivity : AppCompatActivity() {
                     entryValues = arrayOf("")
                     value = ""
                     isEnabled = false
+                }
+            }
+        }
+
+        override fun onResume() {
+            super.onResume()
+            syncZuptPreference()
+        }
+
+        private fun syncZuptPreference() {
+            val ctx = context ?: return
+            val cfg = ZuptCalibration.load(ctx.filesDir)
+            findPreference<SwitchPreferenceCompat>("vio_zupt_enabled")?.apply {
+                isChecked = cfg.enabled
+                summary = if (cfg.enabled) {
+                    "ON — ${cfg.summary()}"
+                } else {
+                    "OFF — unconstrained VIO (${cfg.summary()})"
                 }
             }
         }

@@ -11,6 +11,7 @@ import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -18,7 +19,8 @@ import kotlin.math.roundToInt
 /**
  * Prepares the pinhole training image set (`cross3dgs/images`) for Cross3DGS:
  * 1. Undistorts each frame using the exact BA-refined intrinsics from `sparse/0/cameras.txt`
- *    (falling back to `scan.json`), matching the PINHOLE model written into `cameras.bin`.
+ *    (supporting `FULL_OPENCV`, `OPENCV` with `scan.json` `k3` fallback, and `PINHOLE`),
+ *    matching the PINHOLE model written into `cameras.bin`.
  * 2. When [useMasks] is true and U2Net masks exist (`masks/<file>.png`), undistorts each mask
  *    and composites background pixels to pure black `(0, 0, 0)` (Cross3DGS's render background).
  * 3. Downscales the longest side to [maxResolution] when larger (Cross3DGS automatically scales
@@ -27,15 +29,43 @@ import kotlin.math.roundToInt
 object Cross3dgsUndistort {
     private const val TAG = "Cross3dgsUndistort"
 
-    private data class CamParams(
+    internal data class CamParams(
         val fx: Double, val fy: Double, val cx: Double, val cy: Double,
         val k1: Double, val k2: Double, val p1: Double, val p2: Double, val k3: Double,
+        /** True when `k3` was explicitly supplied (e.g. `FULL_OPENCV` or `scan.json`) or model is distortion-free `PINHOLE`. */
+        val k3Explicit: Boolean = true,
     ) {
         val hasDistortion: Boolean
             get() = abs(k1) > 1e-7 || abs(k2) > 1e-7 || abs(p1) > 1e-7 || abs(p2) > 1e-7 || abs(k3) > 1e-7
 
         fun signature(): String =
-            "%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.5f,%.5f".format(fx, fy, cx, cy, k1, k2, p1, p2, k3)
+            "%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,%.5f,%.5f,%.5f".format(Locale.US, fx, fy, cx, cy, k1, k2, p1, p2, k3)
+    }
+
+    internal fun resolveCameraParams(
+        loaded: Scan.Loaded,
+        txtCams: Map<Int, CamParams>,
+    ): LinkedHashMap<Int, CamParams> {
+        val camsByIdx = LinkedHashMap<Int, CamParams>()
+        for (sc in loaded.cameras) {
+            val fromTxt = txtCams[sc.index + 1]
+            camsByIdx[sc.index] = if (fromTxt != null) {
+                // Legacy 8-param COLMAP OPENCV omits k3; merge scan.json's k3 so corners stay undistorted (P1-12).
+                if (!fromTxt.k3Explicit && abs(sc.intr.k3) > 1e-12) {
+                    fromTxt.copy(k3 = sc.intr.k3, k3Explicit = true)
+                } else {
+                    fromTxt
+                }
+            } else {
+                sc.intr.let {
+                    CamParams(it.fx, it.fy, it.cx, it.cy, it.k1, it.k2, it.p1, it.p2, it.k3, k3Explicit = true)
+                }
+            }
+        }
+        if (camsByIdx.isEmpty()) {
+            txtCams.forEach { (colmapId, cp) -> camsByIdx[(colmapId - 1).coerceAtLeast(0)] = cp }
+        }
+        return camsByIdx
     }
 
     fun ensure(
@@ -52,16 +82,7 @@ object Cross3dgsUndistort {
             loaded.images
         }
         val txtCams = readCamerasTxt(File(scan.dir, "sparse/0/cameras.txt"))
-        val camsByIdx = LinkedHashMap<Int, CamParams>()
-        for (sc in loaded.cameras) {
-            val fromTxt = txtCams[sc.index + 1]
-            camsByIdx[sc.index] = fromTxt ?: sc.intr.let {
-                CamParams(it.fx, it.fy, it.cx, it.cy, it.k1, it.k2, it.p1, it.p2, it.k3)
-            }
-        }
-        if (camsByIdx.isEmpty()) {
-            txtCams.forEach { (colmapId, cp) -> camsByIdx[(colmapId - 1).coerceAtLeast(0)] = cp }
-        }
+        val camsByIdx = resolveCameraParams(loaded, txtCams)
         val fallbackCam = camsByIdx.values.firstOrNull() ?: return false
 
         val masksDir = File(scan.dir, "masks")
@@ -105,8 +126,14 @@ object Cross3dgsUndistort {
             for (im in targetImages) {
                 val srcFile = File(scan.imagesDir, im.file)
                 if (!srcFile.isFile) continue
-                val src = Imgcodecs.imread(srcFile.absolutePath, Imgcodecs.IMREAD_COLOR)
-                if (src == null || src.empty()) continue
+                val src = Imgcodecs.imread(
+                    srcFile.absolutePath,
+                    Imgcodecs.IMREAD_COLOR or Imgcodecs.IMREAD_IGNORE_ORIENTATION,
+                )
+                if (src == null || src.empty()) {
+                    src?.release()
+                    continue
+                }
                 val cam = camsByIdx[im.camera] ?: fallbackCam
                 val (k, dist) = matsByIdx[im.camera] ?: matsByIdx.values.first()
                 val undist = Mat()
@@ -189,7 +216,7 @@ object Cross3dgsUndistort {
         return byStem.takeIf { it.isFile }
     }
 
-    private fun readCamerasTxt(file: File): Map<Int, CamParams> {
+    internal fun readCamerasTxt(file: File): Map<Int, CamParams> {
         if (!file.isFile) return emptyMap()
         return runCatching {
             val out = LinkedHashMap<Int, CamParams>()
@@ -198,21 +225,41 @@ object Cross3dgsUndistort {
                     val s = line.trim()
                     if (s.isEmpty() || s.startsWith("#")) continue
                     val p = s.split(Regex("\\s+"))
-                    if (p.size < 8) continue
+                    if (p.size < 7) continue
                     val camId = p[0].toIntOrNull() ?: continue
                     val model = p[1]
                     val params = p.drop(4).mapNotNull { it.toDoubleOrNull() }
-                    if (model == "OPENCV" && params.size >= 8) {
-                        // cameras.txt stores COLMAP pixel-centre cx+0.5, cy+0.5; OpenCV undistort uses pixel-origin cx, cy.
-                        out[camId] = CamParams(
-                            params[0], params[1], params[2] - 0.5, params[3] - 0.5,
-                            params[4], params[5], params[6], params[7], 0.0,
-                        )
-                    } else if (model == "PINHOLE" && params.size >= 4) {
-                        out[camId] = CamParams(
-                            params[0], params[1], params[2] - 0.5, params[3] - 0.5,
-                            0.0, 0.0, 0.0, 0.0, 0.0,
-                        )
+                    when {
+                        // COLMAP FULL_OPENCV: fx, fy, cx, cy, k1, k2, p1, p2, k3[, k4, k5, k6] (P1-12).
+                        model == "FULL_OPENCV" && params.size >= 9 -> {
+                            out[camId] = CamParams(
+                                params[0], params[1], params[2] - 0.5, params[3] - 0.5,
+                                params[4], params[5], params[6], params[7], params[8],
+                                k3Explicit = true,
+                            )
+                        }
+                        model == "OPENCV" && params.size >= 8 -> {
+                            // cameras.txt stores COLMAP pixel-centre cx+0.5, cy+0.5; OpenCV undistort uses pixel-origin cx, cy.
+                            out[camId] = CamParams(
+                                params[0], params[1], params[2] - 0.5, params[3] - 0.5,
+                                params[4], params[5], params[6], params[7], 0.0,
+                                k3Explicit = false,
+                            )
+                        }
+                        model == "PINHOLE" && params.size >= 4 -> {
+                            out[camId] = CamParams(
+                                params[0], params[1], params[2] - 0.5, params[3] - 0.5,
+                                0.0, 0.0, 0.0, 0.0, 0.0,
+                                k3Explicit = true,
+                            )
+                        }
+                        model == "SIMPLE_PINHOLE" && params.size >= 3 -> {
+                            out[camId] = CamParams(
+                                params[0], params[0], params[1] - 0.5, params[2] - 0.5,
+                                0.0, 0.0, 0.0, 0.0, 0.0,
+                                k3Explicit = true,
+                            )
+                        }
                     }
                 }
             }

@@ -164,10 +164,17 @@ object PcDatasetExporter {
             }
         }
 
-        // 4. Dense & sparse clouds
+        // 4. Dense & sparse clouds + rough mesh / stereo seed cloud when present
         val hasDensePly = scan.dense.isFile && scan.dense.length() > 80L
         if (hasDensePly) entries += ("dense.ply" to scan.dense)
         if (scan.sparse.isFile && scan.sparse.length() > 80L) entries += ("sparse.ply" to scan.sparse)
+        val roughMeshFile = File(scan.dir, "rough_mesh.ply")
+        val hasRoughMesh = roughMeshFile.isFile && roughMeshFile.length() > 80L
+        if (hasRoughMesh) entries += ("rough_mesh.ply" to roughMeshFile)
+        val stereoInitFile = File(scan.dir, "stereo_init.ply")
+        if (stereoInitFile.isFile && stereoInitFile.length() > 80L) {
+            entries += ("stereo_init.ply" to stereoInitFile)
+        }
 
         // 5. Additional exports (laser PLYs, fused STL, trained splat)
         val exportsDir = File(scan.dir, "exports")
@@ -181,9 +188,33 @@ object PcDatasetExporter {
             }
         }
 
-        // 6. Metadata
+        // 6. Hybrid laser/VIO/IMU session data (P2-18)
+        var hybridCount = 0
+        val hybridDir = File(scan.dir, "hybrid")
+        if (hybridDir.isDirectory) {
+            val basePath = hybridDir.toPath()
+            hybridDir.walkTopDown()
+                .onEnter { dir -> dir == hybridDir || !dir.name.startsWith(".") }
+                .filter { f -> f.isFile && !f.name.startsWith(".") }
+                .sortedBy { f -> basePath.relativize(f.toPath()).toString().replace('\\', '/') }
+                .forEach { f ->
+                    val rel = basePath.relativize(f.toPath()).toString().replace('\\', '/')
+                    entries += ("hybrid/$rel" to f)
+                    hybridCount++
+                }
+        }
+
+        // 7. Metadata, ROI scan box, and quality/loop reports (P2-18)
         if (scan.meta.isFile) entries += ("scan.json" to scan.meta)
         if (scan.report.isFile) entries += ("report.json" to scan.report)
+        val scanBoxFile = File(scan.dir, "scan_box.json")
+        val hasScanBox = scanBoxFile.isFile
+        if (hasScanBox) entries += ("scan_box.json" to scanBoxFile)
+        val vioLoopReportFile = File(scan.dir, "vio_loop_report.json")
+        val hasVioLoopReport = vioLoopReportFile.isFile
+        if (hasVioLoopReport) entries += ("vio_loop_report.json" to vioLoopReportFile)
+        val laserCnnReportFile = File(scan.dir, "laser_cnn/report.json")
+        if (laserCnnReportFile.isFile) entries += ("laser_cnn/report.json" to laserCnnReportFile)
 
         require(entries.isNotEmpty()) { "Scan ${scan.name} has no images or point clouds to export" }
 
@@ -191,8 +222,18 @@ object PcDatasetExporter {
             val zos = ZipOutputStream(BufferedOutputStream(output, 65536))
             try {
                 // Write README.txt first so opening the ZIP immediately shows instructions.
-                val readmeBytes = buildReadme(scan.name, imageCount, maskCount, hasColmap, hasDensePly, extraClouds)
-                    .toByteArray(Charsets.UTF_8)
+                val readmeBytes = buildReadme(
+                    scan.name,
+                    imageCount,
+                    maskCount,
+                    hasColmap,
+                    hasDensePly,
+                    extraClouds,
+                    hybridCount = hybridCount,
+                    hasRoughMesh = hasRoughMesh,
+                    hasScanBox = hasScanBox,
+                    hasVioLoopReport = hasVioLoopReport,
+                ).toByteArray(Charsets.UTF_8)
                 val readmeEntry = ZipEntry("README.txt")
                 zos.putNextEntry(readmeEntry)
                 zos.write(readmeBytes)
@@ -261,6 +302,10 @@ object PcDatasetExporter {
         hasColmap: Boolean,
         hasDensePly: Boolean,
         extraClouds: Int,
+        hybridCount: Int = 0,
+        hasRoughMesh: Boolean = false,
+        hasScanBox: Boolean = false,
+        hasVioLoopReport: Boolean = false,
     ): String = buildString {
         appendLine("EasyScanner PC Export — $scanName")
         appendLine("======================================")
@@ -272,7 +317,11 @@ object PcDatasetExporter {
             appendLine("- sparse/0/     Standard COLMAP camera poses & sparse 3D points (.txt and .bin)")
         }
         if (hasDensePly) appendLine("- dense.ply     Oriented dense MVS point cloud")
+        if (hasRoughMesh) appendLine("- rough_mesh.ply Live visual-hull rough mesh (metres, Z-up)")
         if (extraClouds > 0) appendLine("- exports/      $extraClouds exported PLY / STL / splat file(s)")
+        if (hybridCount > 0) appendLine("- hybrid/       $hybridCount hybrid laser/VIO session file(s)")
+        if (hasScanBox) appendLine("- scan_box.json Locked 3D ROI bounding box")
+        if (hasVioLoopReport) appendLine("- vio_loop_report.json SuperVINS loop-closure telemetry")
         appendLine("- scan.json     Camera intrinsics and SuperVINS VIO poses")
         appendLine()
         appendLine("How to open on PC:")

@@ -195,30 +195,28 @@ class CaptureRangeGate(
 
     companion object {
         /**
-         * Finds the median depth (mm) of the nearest dense foreground cluster in a sorted
-         * depth array [sorted]`[0 until count]`.
+         * Finds the closest real laser surface depth (mm) in a sorted depth array
+         * [sorted]`[0 until count]`.
          *
-         * This prevents a distant room wall (e.g. 63 cm covering >50% of the laser stripe)
-         * from overriding a closer scanned object (e.g. 23 cm covering 20–40% of the stripe),
-         * while still trimming 1–2 stray specular near-outliers.
+         * Rejects 1–4 stray near specular glints by requiring a tight `minFront` cluster
+         * (`3..5` points within `max(15 mm, 4% of z)`), then returns the median of that tight
+         * closest front so even a tiny closest edge/tip beats a tabletop or wall behind it.
          */
         fun nearestClusterDepthMm(sorted: DoubleArray, count: Int): Double {
             if (count <= 0) return Double.NaN
             if (count < 8) return sorted[count / 2]
-            val start = maxOf(2, count / 20)
-            val minCluster = maxOf(6, (count * 12) / 100)
-            var j = start
-            for (i in start until count) {
+            val minFront = if (count >= 120) 5 else 4
+            for (i in 0..(count - minFront)) {
                 val z0 = sorted[i]
-                val limit = z0 + maxOf(55.0, z0 * 0.18)
-                if (j < i) j = i
-                while (j < count && sorted[j] <= limit) j++
-                val clusterLen = j - i
-                if (clusterLen >= minCluster) {
-                    return sorted[i + clusterLen / 2]
+                val band = maxOf(15.0, z0 * 0.04)
+                if (sorted[i + minFront - 1] <= z0 + band) {
+                    var j = i + minFront
+                    val capEnd = minOf(count, i + 12)
+                    while (j < capEnd && sorted[j] <= z0 + band) j++
+                    return sorted[i + (j - i) / 2]
                 }
             }
-            return sorted[(count * 20) / 100]
+            return sorted[minOf(count - 1, 3)]
         }
     }
 }

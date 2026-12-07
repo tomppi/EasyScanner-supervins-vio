@@ -19,7 +19,7 @@
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
 
-const int NUM_THREADS = 4;
+const int NUM_THREADS = 2;
 
 struct ResidualBlockInfo
 {
@@ -45,11 +45,13 @@ struct ResidualBlockInfo
 
 struct ThreadsStruct
 {
-    std::vector<ResidualBlockInfo *> sub_factors;
+    const std::vector<ResidualBlockInfo *> *factors = nullptr;
+    size_t start_idx = 0;
+    size_t end_idx = 0;
     Eigen::MatrixXd A;
     Eigen::VectorXd b;
-    std::unordered_map<long, int> parameter_block_size; //global size
-    std::unordered_map<long, int> parameter_block_idx; //local size
+    const std::unordered_map<long, int> *parameter_block_size = nullptr; // global size (read-only)
+    const std::unordered_map<long, int> *parameter_block_idx = nullptr;  // local offset (read-only)
 };
 
 class MarginalizationInfo
@@ -61,7 +63,7 @@ class MarginalizationInfo
     int globalSize(int size) const;
     void addResidualBlockInfo(ResidualBlockInfo *residual_block_info);
     void preMarginalize();
-    void marginalize();
+    void marginalize(bool single_thread = false);
     std::vector<double *> getParameterBlocks(std::unordered_map<long, double *> &addr_shift);
 
     std::vector<ResidualBlockInfo *> factors;

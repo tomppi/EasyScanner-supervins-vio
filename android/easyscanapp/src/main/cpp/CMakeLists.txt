@@ -6,11 +6,13 @@ set(QNN_DELEGATE_LIB ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/arm64-v8a/libQnnTFLi
 
 add_library(sptflite SHARED sp_tflite.cpp npu_matmul.cpp)
 target_include_directories(sptflite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite)
+target_compile_definitions(sptflite PRIVATE NDEBUG)
 target_compile_options(sptflite PRIVATE -O3 -ffast-math -std=c++17)
 target_link_libraries(sptflite ${TFLITE_LIB} ${QNN_DELEGATE_LIB} log android dl)
 
 add_library(lgtflite SHARED lg_tflite.cpp)
 target_include_directories(lgtflite PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite)
+target_compile_definitions(lgtflite PRIVATE NDEBUG)
 target_compile_options(lgtflite PRIVATE -O3 -ffast-math -std=c++17)
 target_link_libraries(lgtflite ${TFLITE_LIB} ${QNN_DELEGATE_LIB} log android dl)
 
@@ -38,7 +40,7 @@ file(GLOB SUPERVINS_SRC
 
 add_library(supervins_core STATIC ${SUPERVINS_SRC})
 set_target_properties(supervins_core PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED ON)
-target_compile_definitions(supervins_core PRIVATE __ANDROID__)
+target_compile_definitions(supervins_core PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_core PRIVATE
   -O3 -fexceptions -frtti -Wno-unused-parameter
   -include ${SUPERVINS}/estimator/ros_stub.h
@@ -66,9 +68,10 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/loop_db_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tag_tracker_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/rig_calib_jni.cpp
 )
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_compile_definitions(supervins_jni PRIVATE __ANDROID__)
+target_compile_definitions(supervins_jni PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_jni PRIVATE
   -O3 -Wno-unused-parameter
   $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>
@@ -110,11 +113,13 @@ target_link_libraries(supervins_jni
 
 # ---------------- Off-heap native TSDF + Marching Cubes + Direct GPU VBO upload ----------------
 add_library(livemesh_jni SHARED live_tsdf_jni.cpp)
+target_compile_definitions(livemesh_jni PRIVATE NDEBUG)
 target_compile_options(livemesh_jni PRIVATE -O3 -std=c++17)
 target_link_libraries(livemesh_jni GLESv3 log android)
 
 # ---------------- Qualcomm AI Hub CREStereo stereo depth (TFLite + QNN HTP NPU) ----------------
 add_library(crestereotflite SHARED crestereo_tflite.cpp)
+target_compile_definitions(crestereotflite PRIVATE NDEBUG)
 target_include_directories(crestereotflite PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
   ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
@@ -122,3 +127,13 @@ target_include_directories(crestereotflite PRIVATE
 )
 target_compile_options(crestereotflite PRIVATE -O3 -std=c++17)
 target_link_libraries(crestereotflite ${TFLITE_LIB} ${QNN_DELEGATE_LIB} lib_opencv log android dl)
+
+# ---------------- Post-Processing Laser Stripe Segmentation CNN (TFLite + QNN HTP HMX NPU) ----------------
+add_library(lasercnntflite SHARED laser_cnn_tflite.cpp)
+target_compile_definitions(lasercnntflite PRIVATE NDEBUG)
+target_include_directories(lasercnntflite PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
+  ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
+)
+target_compile_options(lasercnntflite PRIVATE -O3 -std=c++17)
+target_link_libraries(lasercnntflite ${TFLITE_LIB} ${QNN_DELEGATE_LIB} log android dl)

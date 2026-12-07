@@ -65,11 +65,23 @@ public:
         double dx = c1[0] - c0[0], dy = c1[1] - c0[1], dz = c1[2] - c0[2];
         double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (dist >= minTransM) return true;
+        // Require a translation baseline before accepting pure rotation on the 2nd keyframe
+        // (zero baseline cannot triangulate against the lone first keyframe).
+        if (keyframes_.size() < 2) return false;
         double tr = 0.0;
         for (int i = 0; i < 9; ++i) tr += last.r[i] * pose.r[i];
         double cosA = std::clamp((tr - 1.0) * 0.5, -1.0, 1.0);
         double deg = std::acos(cosA) * (180.0 / 3.14159265358979323846);
-        return deg >= minRotDeg;
+        if (deg < minRotDeg) return false;
+        if (dist >= 0.015) return true;
+        // Allow pure rotation only when another stored KF already provides >= 3.2 cm baseline.
+        for (const Keyframe& k : keyframes_) {
+            double bx = c1[0] - k.centre[0];
+            double by = c1[1] - k.centre[1];
+            double bz = c1[2] - k.centre[2];
+            if (bx * bx + by * by + bz * bz >= 0.032 * 0.032) return true;
+        }
+        return false;
     }
 
     /**
@@ -87,20 +99,23 @@ public:
     ) {
         std::lock_guard<std::mutex> op(opMtx_);
         MvsStats st;
-        if (!gray160x120 || !rgb160x120 || fullCam.width <= 0.0 || fullCam.height <= 0.0) {
+        if (!gray160x120 || !rgb160x120 || fullCam.width <= 0 || fullCam.height <= 0 ||
+            fullCam.fx <= 0.0 || fullCam.fy <= 0.0) {
             st.keyframeCount = static_cast<int>(keyframes_.size());
             return st;
         }
 
-        const double sx = static_cast<double>(kW) / fullCam.width;
-        const double sy = static_cast<double>(kH) / fullCam.height;
+        const double sx = static_cast<double>(kW) / static_cast<double>(fullCam.width);
+        const double sy = static_cast<double>(kH) / static_cast<double>(fullCam.height);
         Camera scaledCam = fullCam;
         scaledCam.fx = fullCam.fx * sx;
         scaledCam.fy = fullCam.fy * sy;
-        scaledCam.cx = fullCam.cx * sx;
-        scaledCam.cy = fullCam.cy * sy;
+        // Pixel-center mapping: downscaled pixel dx samples full-res u = (dx + 0.5)/sx - 0.5.
+        scaledCam.cx = (fullCam.cx + 0.5) * sx - 0.5;
+        scaledCam.cy = (fullCam.cy + 0.5) * sy - 0.5;
         scaledCam.width = kW;
         scaledCam.height = kH;
+        scaledCam.initLimits();
 
         Keyframe kf;
         kf.pose = pose;
@@ -119,15 +134,18 @@ public:
         {
             std::lock_guard<std::mutex> g(kfMtx_);
             neighbors = selectNeighbors(kf);
-            keyframes_.push_back(std::move(kf));
-            if (static_cast<int>(keyframes_.size()) > kMaxKeyframes) {
-                keyframes_.pop_front();
+            if (static_cast<int>(keyframes_.size()) >= kMaxKeyframes) {
+                const int evictIdx = chooseEvictionIndex(kf, neighbors);
+                keyframes_.erase(keyframes_.begin() + evictIdx);
                 std::vector<int> shifted;
+                shifted.reserve(neighbors.size());
                 for (int idx : neighbors) {
-                    if (idx > 0) shifted.push_back(idx - 1);
+                    if (idx == evictIdx) continue;
+                    shifted.push_back(idx > evictIdx ? idx - 1 : idx);
                 }
                 neighbors.swap(shifted);
             }
+            keyframes_.push_back(std::move(kf));
             hasLastKf_ = true;
             st.keyframeCount = static_cast<int>(keyframes_.size());
         }
@@ -157,41 +175,50 @@ public:
         return st;
     }
 
-    /** Downscales an arbitrary YUV_420_888 camera frame directly into 160x120 gray + RGB. */
+    /** Downscales an arbitrary YUV_420_888 camera frame directly into 160x120 gray + RGB
+     *  at exact pixel-center coordinates `(dx + 0.5) * srcW / kW - 0.5`. */
     static void downscaleYuvTo160x120(
         const uint8_t* yPlane, int yStride,
         const uint8_t* uPlane, const uint8_t* vPlane, int uvStride, int uvPixStride,
         int srcW, int srcH,
         uint8_t* outGray, uint8_t* outRgb
     ) {
+        if (!yPlane || !uPlane || !vPlane || !outGray || !outRgb || srcW <= 0 || srcH <= 0) return;
         const int cw = std::max(1, srcW / 2);
         const int ch = std::max(1, srcH / 2);
+        const float scaleX = static_cast<float>(srcW) / static_cast<float>(kW);
+        const float scaleY = static_cast<float>(srcH) / static_cast<float>(kH);
+        const float maxX = static_cast<float>(srcW - 1);
+        const float maxY = static_cast<float>(srcH - 1);
         for (int dy = 0; dy < kH; ++dy) {
-            int sy = std::min(srcH - 1, (dy * srcH + srcH / 2) / kH);
-            int sy0 = std::max(0, sy - 1);
-            int sy1 = std::min(srcH - 1, sy + 1);
-            int cy = std::min(ch - 1, sy >> 1);
+            const float fy = std::clamp((static_cast<float>(dy) + 0.5f) * scaleY - 0.5f, 0.0f, maxY);
+            const int sy0 = static_cast<int>(fy);
+            const int sy1 = std::min(srcH - 1, sy0 + 1);
+            const float wy = fy - static_cast<float>(sy0);
+            const int cy = std::clamp(static_cast<int>(fy * 0.5f), 0, ch - 1);
             const uint8_t* yRow0 = yPlane + sy0 * yStride;
-            const uint8_t* yRowM = yPlane + sy * yStride;
             const uint8_t* yRow1 = yPlane + sy1 * yStride;
             const uint8_t* uRow = uPlane + cy * uvStride;
             const uint8_t* vRow = vPlane + cy * uvStride;
-            int outRow = dy * kW;
+            const int outRow = dy * kW;
             for (int dx = 0; dx < kW; ++dx) {
-                int sx = std::min(srcW - 1, (dx * srcW + srcW / 2) / kW);
-                int sx0 = std::max(0, sx - 1);
-                int sx1 = std::min(srcW - 1, sx + 1);
-                // 3x3 cross box filter suppresses aliasing before plane-sweep matching.
-                int yv = (2 * yRowM[sx] + yRowM[sx0] + yRowM[sx1] + yRow0[sx] + yRow1[sx] + 3) / 6;
+                const float fx = std::clamp((static_cast<float>(dx) + 0.5f) * scaleX - 0.5f, 0.0f, maxX);
+                const int sx0 = static_cast<int>(fx);
+                const int sx1 = std::min(srcW - 1, sx0 + 1);
+                const float wx = fx - static_cast<float>(sx0);
+                // Bilinear sample centered strictly at (fx, fy) — zero half-pixel shift vs scaledCam.
+                const float top = static_cast<float>(yRow0[sx0]) + wx * (static_cast<float>(yRow0[sx1]) - static_cast<float>(yRow0[sx0]));
+                const float bot = static_cast<float>(yRow1[sx0]) + wx * (static_cast<float>(yRow1[sx1]) - static_cast<float>(yRow1[sx0]));
+                const int yv = std::clamp(static_cast<int>(std::lround(top + wy * (bot - top))), 0, 255);
                 outGray[outRow + dx] = static_cast<uint8_t>(yv);
 
-                int cx = std::min(cw - 1, sx >> 1);
-                int cb = static_cast<int>(uRow[cx * uvPixStride]) - 128;
-                int cr = static_cast<int>(vRow[cx * uvPixStride]) - 128;
-                int r = std::clamp(yv + ((359 * cr + 128) >> 8), 0, 255);
-                int g = std::clamp(yv - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
-                int b = std::clamp(yv + ((454 * cb + 128) >> 8), 0, 255);
-                int o3 = (outRow + dx) * 3;
+                const int cx = std::clamp(static_cast<int>(fx * 0.5f), 0, cw - 1);
+                const int cb = static_cast<int>(uRow[cx * uvPixStride]) - 128;
+                const int cr = static_cast<int>(vRow[cx * uvPixStride]) - 128;
+                const int r = std::clamp(yv + ((359 * cr + 128) >> 8), 0, 255);
+                const int g = std::clamp(yv - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
+                const int b = std::clamp(yv + ((454 * cb + 128) >> 8), 0, 255);
+                const int o3 = (outRow + dx) * 3;
                 outRgb[o3] = static_cast<uint8_t>(r);
                 outRgb[o3 + 1] = static_cast<uint8_t>(g);
                 outRgb[o3 + 2] = static_cast<uint8_t>(b);
@@ -217,6 +244,9 @@ private:
         float r[9];
         float t[3];
         float fx, fy, cx, cy;
+        float k1, k2, p1, p2, k3;
+        float maxR2;
+        bool hasDistortion;
         const uint8_t* gray;
     };
 
@@ -247,6 +277,55 @@ private:
                 }
             }
         }
+    }
+
+    /**
+     * Picks an eviction slot when the keyframe ring is full without evicting spatially diverse
+     * baseline neighbors for pure-rotation / near-colocated frames (P2-49).
+     */
+    int chooseEvictionIndex(const Keyframe& incoming, const std::vector<int>& neighbors) const {
+        const int n = static_cast<int>(keyframes_.size());
+        if (n <= 1) return 0;
+        constexpr double kRedundantBaselineM = 0.025;
+        constexpr double kRedundantBaselineSq = kRedundantBaselineM * kRedundantBaselineM;
+
+        auto isNeighbor = [&](int idx) -> bool {
+            for (int nb : neighbors) if (nb == idx) return true;
+            return false;
+        };
+
+        // 1. If incoming KF lacks translation baseline vs an existing KF (pure rotation / jitter),
+        // replace that colocated KF directly so spatially diverse baseline KFs are never evicted.
+        int closestIdx = -1;
+        double minDistSq = kRedundantBaselineSq;
+        for (int i = 0; i < n; ++i) {
+            const Keyframe& k = keyframes_[i];
+            double dx = incoming.centre[0] - k.centre[0];
+            double dy = incoming.centre[1] - k.centre[1];
+            double dz = incoming.centre[2] - k.centre[2];
+            double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < minDistSq) {
+                minDistSq = d2;
+                closestIdx = i;
+            }
+        }
+        if (closestIdx >= 0) return closestIdx;
+
+        // 2. Incoming KF adds genuine translation baseline: first evict any older redundant pair member
+        // that is not an active neighbor, otherwise evict the oldest non-neighbor keyframe.
+        for (int i = 0; i < n; ++i) {
+            if (isNeighbor(i)) continue;
+            for (int j = i + 1; j < n; ++j) {
+                double dx = keyframes_[i].centre[0] - keyframes_[j].centre[0];
+                double dy = keyframes_[i].centre[1] - keyframes_[j].centre[1];
+                double dz = keyframes_[i].centre[2] - keyframes_[j].centre[2];
+                if (dx * dx + dy * dy + dz * dz < kRedundantBaselineSq) return i;
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            if (!isNeighbor(i)) return i;
+        }
+        return 0;
     }
 
     std::vector<int> selectNeighbors(const Keyframe& ref) const {
@@ -322,6 +401,14 @@ private:
             rp.fy = static_cast<float>(src.cam.fy);
             rp.cx = static_cast<float>(src.cam.cx);
             rp.cy = static_cast<float>(src.cam.cy);
+            rp.k1 = static_cast<float>(src.cam.k1);
+            rp.k2 = static_cast<float>(src.cam.k2);
+            rp.p1 = static_cast<float>(src.cam.p1);
+            rp.p2 = static_cast<float>(src.cam.p2);
+            rp.k3 = static_cast<float>(src.cam.k3);
+            rp.maxR2 = static_cast<float>(src.cam.maxMonotonicR * src.cam.maxMonotonicR);
+            rp.hasDistortion = (src.cam.k1 != 0.0 || src.cam.k2 != 0.0 ||
+                                src.cam.p1 != 0.0 || src.cam.p2 != 0.0 || src.cam.k3 != 0.0);
             rp.gray = src.gray.data();
             rels.push_back(rp);
         }
@@ -334,10 +421,18 @@ private:
             invDepths[d] = invMin + frac * (invMax - invMin);
         }
 
-        const float invFx = static_cast<float>(1.0 / ref.cam.fx);
-        const float invFy = static_cast<float>(1.0 / ref.cam.fy);
-        const float rcx = static_cast<float>(ref.cam.cx);
-        const float rcy = static_cast<float>(ref.cam.cy);
+        // Precompute undistorted reference camera rays for all 160x120 pixels (Brown-Conrady exact).
+        std::vector<float> refRayX(kW * kH);
+        std::vector<float> refRayY(kW * kH);
+        for (int y = 0; y < kH; ++y) {
+            const int row = y * kW;
+            for (int x = 0; x < kW; ++x) {
+                double rx, ry;
+                ref.cam.undistort(static_cast<double>(x), static_cast<double>(y), rx, ry);
+                refRayX[row + x] = static_cast<float>(rx);
+                refRayY[row + x] = static_cast<float>(ry);
+            }
+        }
         const int nSrc = static_cast<int>(rels.size());
 
         auto processBand = [&](int yStart, int yEnd) {
@@ -345,7 +440,6 @@ private:
             float refPatch[9];
             float srcPatch[9];
             for (int y = yStart; y < yEnd; ++y) {
-                const float ry0 = (static_cast<float>(y) - rcy) * invFy;
                 for (int x = 3; x < kW - 3; ++x) {
                     const int idx = y * kW + x;
                     if (!ref.hasTexture[idx]) continue;
@@ -356,7 +450,12 @@ private:
                         refPatch[k] = static_cast<float>(ref.gray[(y + kTapDy[k]) * kW + (x + kTapDx[k])]) - meanR;
                     }
 
-                    const float rx0 = (static_cast<float>(x) - rcx) * invFx;
+                    const float rx0 = refRayX[idx];
+                    const float ry0 = refRayY[idx];
+                    const float drxDx = 0.5f * (refRayX[idx + 1] - refRayX[idx - 1]);
+                    const float dryDx = 0.5f * (refRayY[idx + 1] - refRayY[idx - 1]);
+                    const float drxDy = 0.5f * (refRayX[idx + kW] - refRayX[idx - kW]);
+                    const float dryDy = 0.5f * (refRayY[idx + kW] - refRayY[idx - kW]);
                     // Precompute rotated ray + tap ray derivatives per source view.
                     float bestScore = -1.0f;
                     int bestD = -1;
@@ -367,28 +466,51 @@ private:
                         int validViews = 0;
                         for (int s = 0; s < nSrc; ++s) {
                             const RelPose& rp = rels[s];
-                            // Project center first for quick bounds rejection.
+                            // Project center first for quick bounds rejection (with Brown-Conrady distortion).
                             float pxC = rp.r[0] * rx0 + rp.r[1] * ry0 + rp.r[2] + rp.t[0] * invZ;
                             float pyC = rp.r[3] * rx0 + rp.r[4] * ry0 + rp.r[5] + rp.t[1] * invZ;
                             float pzC = rp.r[6] * rx0 + rp.r[7] * ry0 + rp.r[8] + rp.t[2] * invZ;
                             if (pzC <= 0.05f) continue;
                             float invPzC = 1.0f / pzC;
-                            float uc = rp.fx * pxC * invPzC + rp.cx;
-                            float vc = rp.fy * pyC * invPzC + rp.cy;
+                            float xn = pxC * invPzC;
+                            float yn = pyC * invPzC;
+                            float r2 = xn * xn + yn * yn;
+                            if (!std::isfinite(r2) || r2 > rp.maxR2) continue;
+
+                            float uc, vc;
+                            float j00 = 1.0f, j01 = 0.0f, j11 = 1.0f;
+                            if (rp.hasDistortion) {
+                                float rad = 1.0f + r2 * (rp.k1 + r2 * (rp.k2 + r2 * rp.k3));
+                                float dr = rp.k1 + r2 * (2.0f * rp.k2 + r2 * 3.0f * rp.k3);
+                                float xd = xn * rad + 2.0f * rp.p1 * xn * yn + rp.p2 * (r2 + 2.0f * xn * xn);
+                                float yd = yn * rad + rp.p1 * (r2 + 2.0f * yn * yn) + 2.0f * rp.p2 * xn * yn;
+                                uc = rp.fx * xd + rp.cx;
+                                vc = rp.fy * yd + rp.cy;
+                                j00 = rad + 2.0f * xn * xn * dr + 2.0f * rp.p1 * yn + 6.0f * rp.p2 * xn;
+                                j01 = 2.0f * xn * yn * dr + 2.0f * rp.p1 * xn + 2.0f * rp.p2 * yn;
+                                j11 = rad + 2.0f * yn * yn * dr + 2.0f * rp.p2 * xn + 6.0f * rp.p1 * yn;
+                            } else {
+                                uc = rp.fx * xn + rp.cx;
+                                vc = rp.fy * yn + rp.cy;
+                            }
                             if (uc < 3.0f || uc >= kW - 4.0f || vc < 3.0f || vc >= kH - 4.0f) continue;
 
-                            // Project 9-tap patch via local linearized homography at depth 1/invZ
-                            // (exact within 0.02 px across a +-2 px patch and 4x faster than 9 divisions).
-                            float dpxDx = rp.r[0] * invFx;
-                            float dpyDx = rp.r[3] * invFx;
-                            float dpzDx = rp.r[6] * invFx;
-                            float dpxDy = rp.r[1] * invFy;
-                            float dpyDy = rp.r[4] * invFy;
-                            float dpzDy = rp.r[7] * invFy;
-                            float duDx = rp.fx * (dpxDx - pxC * invPzC * dpzDx) * invPzC;
-                            float dvDx = rp.fy * (dpyDx - pyC * invPzC * dpzDx) * invPzC;
-                            float duDy = rp.fx * (dpxDy - pxC * invPzC * dpzDy) * invPzC;
-                            float dvDy = rp.fy * (dpyDy - pyC * invPzC * dpzDy) * invPzC;
+                            // Project 9-tap patch via local linearized homography + distortion Jacobian
+                            // at depth 1/invZ (exact within 0.02 px across +-2 px patch).
+                            float dpxDx = rp.r[0] * drxDx + rp.r[1] * dryDx;
+                            float dpyDx = rp.r[3] * drxDx + rp.r[4] * dryDx;
+                            float dpzDx = rp.r[6] * drxDx + rp.r[7] * dryDx;
+                            float dpxDy = rp.r[0] * drxDy + rp.r[1] * dryDy;
+                            float dpyDy = rp.r[3] * drxDy + rp.r[4] * dryDy;
+                            float dpzDy = rp.r[6] * drxDy + rp.r[7] * dryDy;
+                            float dxnDx = (dpxDx - xn * dpzDx) * invPzC;
+                            float dynDx = (dpyDx - yn * dpzDx) * invPzC;
+                            float dxnDy = (dpxDy - xn * dpzDy) * invPzC;
+                            float dynDy = (dpyDy - yn * dpzDy) * invPzC;
+                            float duDx = rp.fx * (j00 * dxnDx + j01 * dynDx);
+                            float dvDx = rp.fy * (j01 * dxnDx + j11 * dynDx);
+                            float duDy = rp.fx * (j00 * dxnDy + j01 * dynDy);
+                            float dvDy = rp.fy * (j01 * dxnDy + j11 * dynDy);
 
                             bool inside = true;
                             float sumS = 0.0f;
@@ -416,7 +538,13 @@ private:
                             if (ncc > top1) { top2 = top1; top1 = ncc; }
                             else if (ncc > top2) { top2 = ncc; }
                         }
-                        float agg = validViews >= 2 ? 0.5f * (top1 + top2) : top1;
+                        // Reject single-view occlusion matches whenever >= 2 source views exist (P2-49).
+                        float agg = -1.0f;
+                        if (nSrc >= 2) {
+                            if (validViews >= 2) agg = 0.5f * (top1 + top2);
+                        } else if (validViews == 1) {
+                            agg = top1;
+                        }
                         scores[d] = agg;
                         if (agg > bestScore) {
                             bestScore = agg;
@@ -438,8 +566,13 @@ private:
                     float sm = scores[bestD - 1];
                     float s0 = scores[bestD];
                     float sp = scores[bestD + 1];
-                    float denom = sm - 2.0f * s0 + sp;
-                    float delta = std::abs(denom) > 1e-5f ? std::clamp(0.5f * (sm - sp) / denom, -0.5f, 0.5f) : 0.0f;
+                    float delta = 0.0f;
+                    if (sm > -0.5f && sp > -0.5f) {
+                        float denom = sm - 2.0f * s0 + sp;
+                        if (std::abs(denom) > 1e-5f) {
+                            delta = std::clamp(0.5f * (sm - sp) / denom, -0.5f, 0.5f);
+                        }
+                    }
                     float step = (invMax - invMin) / static_cast<float>(kNumPlanes - 1);
                     float invZ = invDepths[bestD] + delta * step;
                     if (invZ > 1e-4f) {

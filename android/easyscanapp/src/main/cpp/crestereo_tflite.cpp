@@ -68,12 +68,15 @@ struct CreStereoEngine {
   cv::Mat savedRl, savedRr;
   double uwFocalScale = 1.0;
   double rightShiftY = 0.0;
+  bool uwCalibrated = false;
   bool scaleVerified = false;
   int scaleAttempts = 0;
   cv::Mat mapLeftX, mapLeftY;
   cv::Mat mapRightX, mapRightY;
 
-  // Reusable staging buffers (zero per-frame heap churn).
+  // Reusable staging buffers (zero per-frame heap churn, avoids pinning Java arrays via JNI).
+  std::vector<uint8_t> tmpWideY, tmpWideU, tmpWideV;
+  std::vector<uint8_t> tmpUwY, tmpUwU, tmpUwV;
   std::vector<uint8_t> rectLeftBgr = std::vector<uint8_t>(N_FULL * 3, 0);
   std::vector<uint8_t> rectRightBgr = std::vector<uint8_t>(N_FULL * 3, 0);
   std::vector<float> inLeftFull = std::vector<float>(N_FULL * 3, 0.f);
@@ -82,6 +85,8 @@ struct CreStereoEngine {
   std::vector<float> inRightHalf = std::vector<float>(N_HALF * 3, 0.f);
   std::vector<float> halfFlowOut = std::vector<float>(N_HALF * 2, 0.f);
   std::vector<float> dispOut = std::vector<float>(N_FULL, 0.f);
+  std::vector<float> depthOutTmp = std::vector<float>(N_FULL, 0.f);
+  std::vector<uint8_t> outRgbTmp = std::vector<uint8_t>(N_FULL * 3, 0);
 };
 
 std::mutex g_cre_mtx;
@@ -514,7 +519,7 @@ void rebuildRectifyMaps(CreStereoEngine* e, int& outOobL, int& outOobR) {
  * Returns true if the maps were updated and the caller should re-sample the current frame.
  */
 bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
-  if (e->scaleVerified || e->scaleAttempts >= 8) return false;
+  if (e->uwCalibrated || e->scaleVerified || e->scaleAttempts >= 8) return false;
   const uint8_t* wideBgr = e->leftIsUw ? e->rectRightBgr.data() : e->rectLeftBgr.data();
   const uint8_t* uwBgr = e->leftIsUw ? e->rectLeftBgr.data() : e->rectRightBgr.data();
 
@@ -524,12 +529,14 @@ bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
   Sample pts[15 * 15];
   int nPts = 0;
   double meanW = 0.0;
+  // Use +-0.20*W/H grid radius so high UW HAL digital crop factors (up to 1.85x) and close-range
+  // horizontal disparity stay well inside the 320x240 rectified bounds (P1-33).
   for (int j = -7; j <= 7; ++j) {
-    float gy = j * (H_FULL * 0.28f / 7.0f);
-    int iy = clampInt((int)(cy + gy), 0, H_FULL - 1);
+    float gy = j * (H_FULL * 0.20f / 7.0f);
+    int iy = clampInt((int)std::lround(cy + gy), 0, H_FULL - 1);
     for (int i = -7; i <= 7; ++i) {
-      float gx = i * (W_FULL * 0.28f / 7.0f);
-      int ix = clampInt((int)(cx + gx), 0, W_FULL - 1);
+      float gx = i * (W_FULL * 0.20f / 7.0f);
+      int ix = clampInt((int)std::lround(cx + gx), 0, W_FULL - 1);
       float v = (float)wideBgr[(iy * W_FULL + ix) * 3 + 1];
       pts[nPts++] = {gx, gy, v};
       meanW += v;
@@ -545,34 +552,49 @@ bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
   if (meanW < 25.0 || varW < 2500.0) return false;
   e->scaleAttempts++;
 
+  const int minValid = (nPts * 3) / 4;  // Allow >= 75% in-bounds samples (P1-33).
   auto evalNcc = [&](float s, float ox, float oy) -> double {
-    double sumU = 0.0;
+    double sumW = 0.0, sumU = 0.0;
+    float wvals[15 * 15];
     float uvals[15 * 15];
+    int valid = 0;
     for (int k = 0; k < nPts; ++k) {
-      int ix = (int)(cx + pts[k].gx * s + ox + 0.5f);
-      int iy = (int)(cy + pts[k].gy * s + oy + 0.5f);
-      if (ix < 0 || ix >= W_FULL || iy < 0 || iy >= H_FULL) return -1.0;
-      float v = (float)uwBgr[(iy * W_FULL + ix) * 3 + 1];
-      uvals[k] = v;
-      sumU += v;
+      int ix = (int)std::lround(cx + pts[k].gx * s + ox);
+      int iy = (int)std::lround(cy + pts[k].gy * s + oy);
+      if (ix < 0 || ix >= W_FULL || iy < 0 || iy >= H_FULL) continue;
+      float wv = pts[k].val;
+      float uv = (float)uwBgr[(iy * W_FULL + ix) * 3 + 1];
+      wvals[valid] = wv;
+      uvals[valid] = uv;
+      sumW += wv;
+      sumU += uv;
+      valid++;
     }
-    double meanU = sumU / nPts;
-    double num = 0.0, varU = 0.0;
-    for (int k = 0; k < nPts; ++k) {
-      double a = pts[k].val - meanW;
-      double b = uvals[k] - meanU;
+    if (valid < minValid) return -1.0;
+    double mW = sumW / valid;
+    double mU = sumU / valid;
+    double num = 0.0, vW = 0.0, vU = 0.0;
+    for (int k = 0; k < valid; ++k) {
+      double a = wvals[k] - mW;
+      double b = uvals[k] - mU;
       num += a * b;
-      varU += b * b;
+      vW += a * a;
+      vU += b * b;
     }
-    double den = std::sqrt(varW * varU);
+    double den = std::sqrt(vW * vU);
     return den > 1e-6 ? (num / den) : -1.0;
   };
+
+  // Mirror horizontal disparity offset range when Wide is Left (!leftIsUw) so positive
+  // disparity u_left - u_right > 0 maps to negative ox = u_uw - u_wide (P1-33).
+  const int oxMin = e->leftIsUw ? -16 : -32;
+  const int oxMax = e->leftIsUw ? 32 : 16;
 
   // Baseline at s = 1.00.
   double r1 = -1.0;
   int ox1 = 0, oy1 = 0;
   for (int oy = -8; oy <= 8; oy += 2) {
-    for (int ox = -16; ox <= 32; ox += 2) {
+    for (int ox = oxMin; ox <= oxMax; ox += 2) {
       double r = evalNcc(1.0f, (float)ox, (float)oy);
       if (r > r1) { r1 = r; ox1 = ox; oy1 = oy; }
     }
@@ -585,7 +607,7 @@ bool verifyAndCalibrateUwScale(CreStereoEngine* e) {
   for (int si = 85; si <= 185; si += 5) {
     float s = si * 0.01f;
     for (int oy = -8; oy <= 8; oy += 4) {
-      for (int ox = -16; ox <= 32; ox += 4) {
+      for (int ox = oxMin; ox <= oxMax; ox += 4) {
         double r = evalNcc(s, (float)ox, (float)oy);
         if (r > rBest) { rBest = r; sBest = s; oxBest = ox; oyBest = oy; }
       }
@@ -962,8 +984,20 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
   if (g_cre && g_cre->ready) return 0;
   destroyEngineLocked();
 
+  if (!jModelPath) return -1;
   const char* libDir = jLibDir ? env->GetStringUTFChars(jLibDir, nullptr) : nullptr;
-  const char* modelPath = jModelPath ? env->GetStringUTFChars(jModelPath, nullptr) : nullptr;
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (libDir) env->ReleaseStringUTFChars(jLibDir, libDir);
+    return -1;
+  }
+  const char* modelPath = env->GetStringUTFChars(jModelPath, nullptr);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (libDir) env->ReleaseStringUTFChars(jLibDir, libDir);
+    if (modelPath) env->ReleaseStringUTFChars(jModelPath, modelPath);
+    return -1;
+  }
   auto releaseStrings = [&]() {
     if (libDir) env->ReleaseStringUTFChars(jLibDir, libDir);
     if (modelPath) env->ReleaseStringUTFChars(jModelPath, modelPath);
@@ -980,7 +1014,8 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
     std::ifstream ifs(modelPath, std::ios::binary | std::ios::ate);
     if (ifs) {
       const auto sz = ifs.tellg();
-      if (sz > 64) {
+      constexpr std::streamoff kMaxModelBytes = 256LL * 1024LL * 1024LL;
+      if (sz > 64 && sz <= kMaxModelBytes) {
         e->modelBytes.resize((size_t)sz);
         ifs.seekg(0);
         ifs.read(reinterpret_cast<char*>(e->modelBytes.data()), sz);
@@ -1056,10 +1091,16 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
     JNIEnv* env, jclass,
     jint wideW, jint wideH, jdoubleArray jWideK, jdoubleArray jWideD,
     jint uwW, jint uwH, jdoubleArray jUwK, jdoubleArray jUwD,
-    jdoubleArray jTWideFromUw) {
+    jdoubleArray jTWideFromUw, jboolean jUwCalibrated) {
   std::lock_guard<std::mutex> lck(g_cre_mtx);
   if (!g_cre || !g_cre->ready) return nullptr;
+  if (wideW <= 0 || wideH <= 0 || uwW <= 0 || uwH <= 0) return nullptr;
   if (!jWideK || !jWideD || !jUwK || !jUwD || !jTWideFromUw) return nullptr;
+  if (env->GetArrayLength(jWideK) < 4 || env->GetArrayLength(jWideD) < 5 ||
+      env->GetArrayLength(jUwK) < 4 || env->GetArrayLength(jUwD) < 5 ||
+      env->GetArrayLength(jTWideFromUw) < 16) {
+    return nullptr;
+  }
 
   double wk[4], wd[5], uk[4], ud[5], tWu[16];
   env->GetDoubleArrayRegion(jWideK, 0, 4, wk);
@@ -1067,6 +1108,19 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
   env->GetDoubleArrayRegion(jUwK, 0, 4, uk);
   env->GetDoubleArrayRegion(jUwD, 0, 5, ud);
   env->GetDoubleArrayRegion(jTWideFromUw, 0, 16, tWu);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+  auto allFinite = [](const double* a, int n) {
+    for (int i = 0; i < n; ++i) if (!std::isfinite(a[i])) return false;
+    return true;
+  };
+  if (!allFinite(wk, 4) || !allFinite(wd, 5) || !allFinite(uk, 4) ||
+      !allFinite(ud, 5) || !allFinite(tWu, 16) ||
+      wk[0] <= 1.0 || wk[1] <= 1.0 || uk[0] <= 1.0 || uk[1] <= 1.0) {
+    return nullptr;
+  }
 
   // R_wu, t_wu: X_wide = R_wu * X_uw + t_wu.
   cv::Matx33d R_wu(
@@ -1125,15 +1179,17 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
   g_cre->uwH = uwH;
   g_cre->uwFocalScale = 1.0;
   g_cre->rightShiftY = 0.0;
-  g_cre->scaleVerified = false;
+  g_cre->uwCalibrated = (jUwCalibrated == JNI_TRUE);
+  g_cre->scaleVerified = g_cre->uwCalibrated;
   g_cre->scaleAttempts = 0;
 
   int oobL = 0, oobR = 0;
   rebuildRectifyMaps(g_cre, oobL, oobR);
   g_cre->rectifyReady = true;
 
-  CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d(fx=%.1f) uw=%dx%d(fx=%.1f) oobL=%d oobR=%d",
-       leftIsUw ? "UW" : "WIDE", g_cre->fRectPx, B * 1000.0, wideW, wideH, wk[0], uwW, uwH, uk[0], oobL, oobR);
+  CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d(fx=%.1f) uw=%dx%d(fx=%.1f cal=%d) oobL=%d oobR=%d",
+       leftIsUw ? "UW" : "WIDE", g_cre->fRectPx, B * 1000.0, wideW, wideH, wk[0], uwW, uwH, uk[0],
+       g_cre->uwCalibrated ? 1 : 0, oobL, oobR);
 
   // Transform from Rectified-Left camera frame into Wide camera frame:
   //   X_wide = R_wide_from_rectL * X_rectL + t_wide_from_rectL
@@ -1142,6 +1198,10 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
   const cv::Vec3d t_wide_from_rectL = leftIsUw ? t_wu : cv::Vec3d(0.0, 0.0, 0.0);
 
   jdoubleArray out = env->NewDoubleArray(15);
+  if (!out || env->ExceptionCheck()) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return nullptr;
+  }
   double info[15] = {
       g_cre->fRectPx, B, leftIsUw ? 1.0 : 0.0,
       R_wide_from_rectL(0, 0), R_wide_from_rectL(0, 1), R_wide_from_rectL(0, 2),
@@ -1150,6 +1210,10 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
       t_wide_from_rectL[0], t_wide_from_rectL[1], t_wide_from_rectL[2],
   };
   env->SetDoubleArrayRegion(out, 0, 15, info);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
   return out;
 }
 
@@ -1173,47 +1237,75 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     jfloatArray jOutDisp, jfloatArray jOutDepthM, jbyteArray jOutRectLeftRgb, jdoubleArray jOutStats) {
   std::lock_guard<std::mutex> lck(g_cre_mtx);
   if (!g_cre || !g_cre->ready || !g_cre->rectifyReady) return JNI_FALSE;
+  if (!jWideY || !jWideU || !jWideV || !jUwY || !jUwU || !jUwV) return JNI_FALSE;
+  if (wideYStride <= 0 || wideUvStride <= 0 || wideUvPixStride <= 0 ||
+      uwYStride <= 0 || uwUvStride <= 0 || uwUvPixStride <= 0) {
+    return JNI_FALSE;
+  }
 
-  auto t0 = std::chrono::steady_clock::now();
-
-  jbyte* wy = env->GetByteArrayElements(jWideY, nullptr);
-  jbyte* wu = env->GetByteArrayElements(jWideU, nullptr);
-  jbyte* wv = env->GetByteArrayElements(jWideV, nullptr);
-  jbyte* uy = env->GetByteArrayElements(jUwY, nullptr);
-  jbyte* uu = env->GetByteArrayElements(jUwU, nullptr);
-  jbyte* uv = env->GetByteArrayElements(jUwV, nullptr);
   const int wyLen = env->GetArrayLength(jWideY);
   const int wuLen = env->GetArrayLength(jWideU);
   const int wvLen = env->GetArrayLength(jWideV);
   const int uyLen = env->GetArrayLength(jUwY);
   const int uuLen = env->GetArrayLength(jUwU);
   const int uvLen = env->GetArrayLength(jUwV);
+  if (wyLen <= 0 || wuLen <= 0 || wvLen <= 0 || uyLen <= 0 || uuLen <= 0 || uvLen <= 0) {
+    return JNI_FALSE;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+
+  // Copy planes into reusable native buffers via GetByteArrayRegion instead of pinning ~5 MB
+  // of Java arrays across rectification and scale verification (P2-35).
+  g_cre->tmpWideY.resize((size_t)wyLen);
+  g_cre->tmpWideU.resize((size_t)wuLen);
+  g_cre->tmpWideV.resize((size_t)wvLen);
+  g_cre->tmpUwY.resize((size_t)uyLen);
+  g_cre->tmpUwU.resize((size_t)uuLen);
+  g_cre->tmpUwV.resize((size_t)uvLen);
+  env->GetByteArrayRegion(jWideY, 0, wyLen, reinterpret_cast<jbyte*>(g_cre->tmpWideY.data()));
+  env->GetByteArrayRegion(jWideU, 0, wuLen, reinterpret_cast<jbyte*>(g_cre->tmpWideU.data()));
+  env->GetByteArrayRegion(jWideV, 0, wvLen, reinterpret_cast<jbyte*>(g_cre->tmpWideV.data()));
+  env->GetByteArrayRegion(jUwY, 0, uyLen, reinterpret_cast<jbyte*>(g_cre->tmpUwY.data()));
+  env->GetByteArrayRegion(jUwU, 0, uuLen, reinterpret_cast<jbyte*>(g_cre->tmpUwU.data()));
+  env->GetByteArrayRegion(jUwV, 0, uvLen, reinterpret_cast<jbyte*>(g_cre->tmpUwV.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+
+  const uint8_t* wy = g_cre->tmpWideY.data();
+  const uint8_t* wu = g_cre->tmpWideU.data();
+  const uint8_t* wv = g_cre->tmpWideV.data();
+  const uint8_t* uy = g_cre->tmpUwY.data();
+  const uint8_t* uu = g_cre->tmpUwU.data();
+  const uint8_t* uv = g_cre->tmpUwV.data();
 
   auto samplePair = [&]() {
     if (g_cre->leftIsUw) {
       sampleRectifiedYuvToBgr(
-          reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
-          reinterpret_cast<const uint8_t*>(uu), uuLen,
-          reinterpret_cast<const uint8_t*>(uv), uvLen,
+          uy, uyLen, uwYStride,
+          uu, uuLen,
+          uv, uvLen,
           uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
           g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
       sampleRectifiedYuvToBgr(
-          reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
-          reinterpret_cast<const uint8_t*>(wu), wuLen,
-          reinterpret_cast<const uint8_t*>(wv), wvLen,
+          wy, wyLen, wideYStride,
+          wu, wuLen,
+          wv, wvLen,
           wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
           g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
     } else {
       sampleRectifiedYuvToBgr(
-          reinterpret_cast<const uint8_t*>(wy), wyLen, wideYStride,
-          reinterpret_cast<const uint8_t*>(wu), wuLen,
-          reinterpret_cast<const uint8_t*>(wv), wvLen,
+          wy, wyLen, wideYStride,
+          wu, wuLen,
+          wv, wvLen,
           wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
           g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
       sampleRectifiedYuvToBgr(
-          reinterpret_cast<const uint8_t*>(uy), uyLen, uwYStride,
-          reinterpret_cast<const uint8_t*>(uu), uuLen,
-          reinterpret_cast<const uint8_t*>(uv), uvLen,
+          uy, uyLen, uwYStride,
+          uu, uuLen,
+          uv, uvLen,
           uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
           g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
     }
@@ -1223,13 +1315,6 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   if (!g_cre->scaleVerified && verifyAndCalibrateUwScale(g_cre)) {
     samplePair();
   }
-
-  env->ReleaseByteArrayElements(jWideY, wy, JNI_ABORT);
-  env->ReleaseByteArrayElements(jWideU, wu, JNI_ABORT);
-  env->ReleaseByteArrayElements(jWideV, wv, JNI_ABORT);
-  env->ReleaseByteArrayElements(jUwY, uy, JNI_ABORT);
-  env->ReleaseByteArrayElements(jUwU, uu, JNI_ABORT);
-  env->ReleaseByteArrayElements(jUwV, uv, JNI_ABORT);
 
   // Photometric balance between Ultrawide (f/2.2) and Wide (f/1.8): match both rectified views
   // to the same target mean (lifting very dark frames modestly, capped at 4x to limit sensor noise).
@@ -1281,7 +1366,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   }
 
   auto t2 = std::chrono::steady_clock::now();
-  const double inferMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  double inferMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
   readDisparityToFull(g_cre);
 
@@ -1321,16 +1406,37 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     g_cre->htpNanFallbackDone = true;
     CLOGW("CREStereo %s produced %d NaN + %d overflow pixels — falling back to CPU-FP32",
           g_cre->backendName.c_str(), nanCnt, satCnt);
+    g_cre->ready = false;
+    g_cre->leftFull = nullptr;
+    g_cre->rightFull = nullptr;
+    g_cre->leftHalf = nullptr;
+    g_cre->rightHalf = nullptr;
+    g_cre->outDisp = nullptr;
     if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
     if (g_cre->qnn) { TfLiteQnnDelegateDelete(g_cre->qnn); g_cre->qnn = nullptr; }
+    g_cre->usingQnn = false;
     auto* cpuOpts = TfLiteInterpreterOptionsCreate();
     TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
     g_cre->interp = TfLiteInterpreterCreate(g_cre->model, cpuOpts);
     TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!g_cre->interp || TfLiteInterpreterAllocateTensors(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
+    if (!g_cre->interp || TfLiteInterpreterAllocateTensors(g_cre->interp) != kTfLiteOk) {
+      if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
+      g_cre->backendName = "FAILED";
+      return JNI_FALSE;
+    }
+    if (!mapCreStereoTensors(g_cre)) {
+      TfLiteInterpreterDelete(g_cre->interp);
+      g_cre->interp = nullptr;
+      g_cre->leftFull = nullptr;
+      g_cre->rightFull = nullptr;
+      g_cre->leftHalf = nullptr;
+      g_cre->rightHalf = nullptr;
+      g_cre->outDisp = nullptr;
+      g_cre->backendName = "FAILED";
+      return JNI_FALSE;
+    }
     g_cre->backendName = "CPU-FP32";
-    g_cre->usingQnn = false;
-    if (!mapCreStereoTensors(g_cre)) return JNI_FALSE;
+    g_cre->ready = true;
     CLOG("CREStereo switched to CPU-FP32 — re-running frame");
     if (!g_cre->halfResMode) {
       TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
@@ -1338,7 +1444,10 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     }
     TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
     TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
+    auto tCpu0 = std::chrono::steady_clock::now();
     if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
+    auto tCpu1 = std::chrono::steady_clock::now();
+    inferMs = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count();
     readDisparityToFull(g_cre);
     posCnt = 0; negCnt = 0; nanCnt = 0; satCnt = 0;
     for (int i = 0; i < N_FULL; ++i) {
@@ -1357,7 +1466,8 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   }
 
   const float fB = (float)(g_cre->fRectPx * g_cre->baselineM);
-  std::vector<float> depthOut(N_FULL, 0.f);
+  std::fill(g_cre->depthOutTmp.begin(), g_cre->depthOutTmp.end(), 0.f);
+  float* depthOut = g_cre->depthOutTmp.data();
   std::vector<float> validDepths;
   validDepths.reserve(N_FULL / 4);
   double dispSum = 0.0;
@@ -1365,6 +1475,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
 
   for (int i = 0; i < N_FULL; ++i) {
     const float d = g_cre->dispOut[i] * dispSign;
+    g_cre->dispOut[i] = d;  // Export sign-corrected disparity consistent with depthMeters (P2-37).
     if (std::isfinite(d) && d > 0.35f) {
       const float z = fB / d;
       if (z >= 0.08f && z <= 6.0f) {
@@ -1465,24 +1576,28 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
 
   if (jOutDisp && env->GetArrayLength(jOutDisp) >= N_FULL) {
     env->SetFloatArrayRegion(jOutDisp, 0, N_FULL, g_cre->dispOut.data());
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
   }
   if (jOutDepthM && env->GetArrayLength(jOutDepthM) >= N_FULL) {
-    env->SetFloatArrayRegion(jOutDepthM, 0, N_FULL, depthOut.data());
+    env->SetFloatArrayRegion(jOutDepthM, 0, N_FULL, g_cre->depthOutTmp.data());
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
   }
   if (jOutRectLeftRgb && env->GetArrayLength(jOutRectLeftRgb) >= N_FULL * 3) {
     // Convert BGR -> RGB for Android Bitmap rendering.
-    std::vector<uint8_t> rgb(N_FULL * 3);
+    uint8_t* rgb = g_cre->outRgbTmp.data();
     const uint8_t* bgr = g_cre->rectLeftBgr.data();
     for (int i = 0; i < N_FULL; ++i) {
       rgb[i * 3 + 0] = bgr[i * 3 + 2];
       rgb[i * 3 + 1] = bgr[i * 3 + 1];
       rgb[i * 3 + 2] = bgr[i * 3 + 0];
     }
-    env->SetByteArrayRegion(jOutRectLeftRgb, 0, N_FULL * 3, reinterpret_cast<const jbyte*>(rgb.data()));
+    env->SetByteArrayRegion(jOutRectLeftRgb, 0, N_FULL * 3, reinterpret_cast<const jbyte*>(rgb));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
   }
   if (jOutStats && env->GetArrayLength(jOutStats) >= 8) {
     double st[8] = {rectMs, inferMs, centerM, med, p10, p90, validPct, meanDisp};
     env->SetDoubleArrayRegion(jOutStats, 0, 8, st);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
   }
   return JNI_TRUE;
 }

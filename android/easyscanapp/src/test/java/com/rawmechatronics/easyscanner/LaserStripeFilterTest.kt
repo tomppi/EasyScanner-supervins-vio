@@ -313,4 +313,303 @@ class LaserStripeFilterTest {
             assertTrue("point $i residual too high: ($errX, $errY, $errZ) mm", errX < 0.05 && errY < 0.05 && errZ < 0.05)
         }
     }
+
+    @Test
+    fun rejectsFlatPrintedRedStickerOnBluePlastic() {
+        // Real 20261205-110703 failure mode: a flat 14-px painted red sticker stripe (R=155, G=25, B=25)
+        // on dark blue plastic (R=15, G=45, B=115). Subtractive red ink absorbs blue (B drops 115->25)
+        // and forms a flat boxcar profile rather than a peaked Gaussian laser ridge.
+        val planes = makeYuv(640, 480) { _, y ->
+            if (abs(y - 240) <= 6) intArrayOf(155, 25, 25) else intArrayOf(15, 45, 115)
+        }
+        val pts = (120 until 520 step 4).map { it.toFloat() to 240f }
+        val res = makeResult(pts)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertFalse("flat printed red stripe on blue plastic must be rejected: $verdict", verdict.accepted)
+    }
+
+    @Test
+    fun rejectsOrangeStickerAndWarmLitBluePlastic() {
+        // Narrow orange sticker edge (H ≈ +25°) on warm-lit dark blue plastic (71, 42, 70):
+        // both the orange stripe and warm-lit blue plastic must be rejected.
+        val planes = makeYuv(640, 480) { _, y ->
+            if (abs(y - 240) <= 2) intArrayOf(175, 92, 15) else intArrayOf(71, 42, 70)
+        }
+        val pts = (80 until 560 step 4).map { it.toFloat() to 240f }
+        val res = makeResult(pts)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertFalse("orange sticker over warm-lit blue plastic must be rejected: $verdict", verdict.accepted)
+    }
+
+    @Test
+    fun rejectsScatteredShortFalseFragmentsAcrossFrame() {
+        // 5 isolated 4-point red scraps separated by 80 px each (total 20 pts across 360 px span):
+        // contiguous ridge-run filtering must strip every tiny fragment instead of summing them.
+        val planes = makeYuv(640, 480) { x, y ->
+            val inScrap = (0 until 5).any { k -> x in (80 + k * 90)..(90 + k * 90) }
+            if (inScrap) {
+                val d = abs(y - 240).toDouble()
+                val k = exp(-d * d / 2.5)
+                val bg = intArrayOf(40, 42, 40)
+                val red = intArrayOf(180, 20, 25)
+                IntArray(3) { (bg[it] * (1.0 - k) + red[it] * k).toInt() }
+            } else {
+                intArrayOf(40, 42, 40)
+            }
+        }
+        val pts = ArrayList<Pair<Float, Float>>()
+        for (k in 0 until 5) {
+            for (dx in 0 until 4) pts.add((80 + k * 90 + dx * 2).toFloat() to 240f)
+        }
+        val res = makeResult(pts, includePoseAndCam = false)
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertFalse("scattered short red fragments must be rejected: $verdict", verdict.accepted)
+    }
+
+    @Test
+    fun filtersLaserInOutFitAndEmitsLaserRawBeforeLaserIn() {
+        val planes = makeYuv(640, 480) { x, y ->
+            if (x < 160) {
+                val d = abs(y - 240).toDouble()
+                val k = exp(-d * d / 3.5)
+                val bg = intArrayOf(65, 68, 66)
+                val laser = intArrayOf(255, 25, 40)
+                IntArray(3) { (bg[it] * (1.0 - k) + laser[it] * k).toInt() }
+            } else {
+                intArrayOf(215, 55, 50)
+            }
+        }
+        val pts = (40 until 600 step 4).map { it.toFloat() to 240f }
+        val r = FrameResult(8192)
+        r.data[FrameResult.H.FRAME_W] = 640f
+        r.data[FrameResult.H.FRAME_H] = 480f
+        r.data[FrameResult.H.LASER_STATE] = 2f
+        r.data[FrameResult.H.LASER_POINTS] = pts.size.toFloat()
+        var p = FrameResult.H.LEN
+        r.data[p++] = FrameResult.Layer.POSE.toFloat(); r.data[p++] = 16f; r.data[p++] = 1f
+        for (k in 0 until 16) r.data[p++] = if (k % 5 == 0) 1f else 0f
+        // Adversarial ordering: unfiltered LASER_IN, LASER_OUT, LASER_FIT before LASER_RAW.
+        r.data[p++] = FrameResult.Layer.LASER_IN.toFloat(); r.data[p++] = 2f; r.data[p++] = pts.size.toFloat()
+        for ((x, y) in pts) { r.data[p++] = x; r.data[p++] = y }
+        val outPts = (200 until 400 step 4).map { it.toFloat() to 240f }
+        r.data[p++] = FrameResult.Layer.LASER_OUT.toFloat(); r.data[p++] = 2f; r.data[p++] = outPts.size.toFloat()
+        for ((x, y) in outPts) { r.data[p++] = x; r.data[p++] = y }
+        r.data[p++] = FrameResult.Layer.LASER_FIT.toFloat(); r.data[p++] = 4f; r.data[p++] = 1f
+        r.data[p++] = 40f; r.data[p++] = 240f; r.data[p++] = 596f; r.data[p++] = 240f
+        r.data[p++] = FrameResult.Layer.LASER_RAW.toFloat(); r.data[p++] = 2f; r.data[p++] = pts.size.toFloat()
+        for ((x, y) in pts) { r.data[p++] = x; r.data[p++] = y }
+        r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat(); r.data[p++] = 3f; r.data[p++] = pts.size.toFloat()
+        for (k in pts.indices) { r.data[p++] = 10f; r.data[p++] = 20f; r.data[p++] = 400f }
+        r.data[p++] = FrameResult.Layer.CORNERS.toFloat(); r.data[p++] = 2f; r.data[p++] = 1f
+        r.data[p++] = 100f; r.data[p++] = 120f
+        r.length = p
+
+        val verdict = LaserStripeFilter.filterInPlace(r, planes, "red")
+        assertTrue(verdict.accepted)
+        assertTrue("expected ~25..35 kept points, got ${verdict.passedPoints}", verdict.passedPoints in 20..40)
+
+        var first2dKind = -1
+        var keptRaw = 0
+        var keptIn = 0
+        var keptOut = 0
+        var keptFit = 0
+        var keptCam = 0
+        var sawPose = false
+        var sawCorners = false
+        r.forEachLayer { kind, stride, count, offset ->
+            if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                stride == 2 && count > 0 && first2dKind < 0
+            ) {
+                first2dKind = kind
+            }
+            when (kind) {
+                FrameResult.Layer.LASER_RAW -> {
+                    keptRaw = count
+                    for (i in 0 until count) {
+                        assertTrue("LASER_RAW kept false point x=${r.data[offset + i * 2]}", r.data[offset + i * 2] < 165f)
+                    }
+                }
+                FrameResult.Layer.LASER_IN -> {
+                    keptIn = count
+                    for (i in 0 until count) {
+                        assertTrue("LASER_IN kept false point x=${r.data[offset + i * 2]}", r.data[offset + i * 2] < 165f)
+                    }
+                }
+                FrameResult.Layer.LASER_OUT -> keptOut = count
+                FrameResult.Layer.LASER_FIT -> keptFit = count
+                FrameResult.Layer.LASER_CAM -> keptCam = count
+                FrameResult.Layer.POSE -> if (count == 1) sawPose = true
+                FrameResult.Layer.CORNERS -> if (count == 1) sawCorners = true
+            }
+        }
+        assertEquals("Filtered LASER_RAW must precede LASER_IN", FrameResult.Layer.LASER_RAW, first2dKind)
+        assertEquals(verdict.passedPoints, keptRaw)
+        assertEquals(verdict.passedPoints, keptIn)
+        assertEquals("False red-bg points in LASER_OUT must be stripped", 0, keptOut)
+        assertEquals("Pre-filter LASER_FIT must be stripped", 0, keptFit)
+        assertEquals(verdict.passedPoints, keptCam)
+        assertTrue(sawPose)
+        assertTrue(sawCorners)
+    }
+
+    @Test
+    fun poseOmegaRingInterpolatesSe3AndEnforcesTimeWindows() {
+        fun poseFromYawAndCenter(yawDeg: Double, cx: Double, cy: Double, cz: Double): DoubleArray {
+            val a = Math.toRadians(yawDeg)
+            val c = kotlin.math.cos(a)
+            val s = kotlin.math.sin(a)
+            val tx = -(c * cx - s * cy)
+            val ty = -(s * cx + c * cy)
+            val tz = -cz
+            return doubleArrayOf(
+                c, -s, 0.0, tx,
+                s, c, 0.0, ty,
+                0.0, 0.0, 1.0, tz,
+                0.0, 0.0, 0.0, 1.0,
+            )
+        }
+
+        val ring = PoseOmegaRing(64)
+        val t0 = 1_000_000_000L
+        val t1 = 1_040_000_000L
+        val p0 = poseFromYawAndCenter(0.0, 1.0, 0.0, 0.0)
+        val p1 = poseFromYawAndCenter(20.0, 1.0, 0.4, 0.2)
+        ring.record(t0, p0, floatArrayOf(0.1f, 0.2f, 0.3f))
+        ring.record(t1, p1, floatArrayOf(0.5f, 0.6f, 0.7f))
+
+        // Exact match returns defensive copy.
+        val exact = ring.query(t0)
+        assertTrue(exact != null)
+        assertEquals(1.0, exact!!.first[0], 1e-9)
+        assertEquals(0.2f, exact.second[1], 1e-6f)
+        exact.first[0] = 99.0
+        assertEquals(1.0, ring.query(t0)!!.first[0], 1e-9)
+
+        // Midpoint SE(3) interpolation (20 ms between brackets <= 150 ms): exact 10 deg yaw & midpoint camera center.
+        val mid = ring.query(1_020_000_000L)
+        assertTrue(mid != null)
+        val midRigid = RigidPose.fromRowMajor16(mid!!.first, 1.0)
+        assertTrue("Interpolated pose must be a valid SE(3) matrix", midRigid != null)
+        val midCenter = midRigid!!.cameraCentre()
+        assertEquals(1.0, midCenter[0], 1e-5)
+        assertEquals(0.2, midCenter[1], 1e-5)
+        assertEquals(0.1, midCenter[2], 1e-5)
+        assertEquals(kotlin.math.cos(Math.toRadians(10.0)), mid.first[0], 1e-5)
+        assertEquals(kotlin.math.sin(Math.toRadians(10.0)), mid.first[4], 1e-5)
+        assertEquals(0.3f, mid.second[0], 1e-4f)
+        assertEquals(0.4f, mid.second[1], 1e-4f)
+        assertEquals(0.5f, mid.second[2], 1e-4f)
+
+        // Nearest fallback within 250 ms.
+        val near = ring.query(t1 + 200_000_000L)
+        assertTrue(near != null)
+        assertEquals(p1[0], near!!.first[0], 1e-9)
+        assertEquals(0.7f, near.second[2], 1e-6f)
+
+        // Beyond 250 ms returns null.
+        assertTrue(ring.query(t1 + 300_000_000L) == null)
+
+        // Ring wrap-around past 64 slots keeps newest entries and evicts oldest.
+        for (i in 0 until 80) {
+            val ts = 2_000_000_000L + i * 10_000_000L
+            ring.record(ts, poseFromYawAndCenter(i.toDouble(), i * 0.01, 0.0, 0.0), floatArrayOf(i.toFloat(), 0f, 0f))
+        }
+        assertEquals(79f, ring.query(2_000_000_000L + 79 * 10_000_000L)!!.second[0], 1e-5f)
+        assertTrue(ring.query(t0) == null)
+
+        // Clear wipes all entries.
+        ring.clear()
+        assertTrue(ring.query(2_000_000_000L + 79 * 10_000_000L) == null)
+    }
+
+    @Test
+    fun autoModeWhiteHotGreenLaserPassesOverWarmRedSurfaceAndRejectsFlatGreenBand() {
+        // P1-35: White-hot saturated green laser (white center at d<=1, green halo at d=2..4)
+        // crossing a warm red background (185, 70, 60). In MODE_AUTO, the +-2 halo rescue loop
+        // must update isGreenCore=true / coreR,G,B / peakDom so green shoulder checks run cleanly.
+        val greenOverRedPlanes = makeYuv(640, 480) { _, y ->
+            val d = abs(y - 240)
+            when {
+                d <= 1 -> intArrayOf(248, 255, 248) // white-hot core
+                d <= 3 -> intArrayOf(45, 255, 55)   // saturated green halo
+                else -> intArrayOf(185, 70, 60)     // warm red surface
+            }
+        }
+        val pts = (80 until 560 step 4).map { it.toFloat() to 240f }
+        val resPass = makeResult(pts)
+        val verdictPass = LaserStripeFilter.filterInPlace(resPass, greenOverRedPlanes, "auto")
+        assertTrue("white-hot green laser in MODE_AUTO over warm red background must pass: $verdictPass", verdictPass.accepted)
+
+        // Conversely, a flat bright-green surface with a mild white crease in the middle (high green on both
+        // shoulders, luma rise < 48) must be rejected in MODE_AUTO once isGreenCore is properly updated to green.
+        val flatGreenWithWhiteCrease = makeYuv(640, 480) { _, y ->
+            val d = abs(y - 240)
+            when {
+                d <= 1 -> intArrayOf(225, 232, 225) // mild white crease (Y≈229)
+                else -> intArrayOf(120, 240, 120)   // bright flat green band across both shoulders (Y≈190)
+            }
+        }
+        val resReject = makeResult(pts)
+        val verdictReject = LaserStripeFilter.filterInPlace(resReject, flatGreenWithWhiteCrease, "auto")
+        assertFalse("flat green band with mild white crease must be rejected in MODE_AUTO: $verdictReject", verdictReject.accepted)
+    }
+
+    @Test
+    fun compactLaserLayersMatchesDistortedEdgeLaserCamPoints() {
+        val w = 640
+        val h = 480
+        val dist = doubleArrayOf(-0.30, 0.08, 0.0, 0.0, 0.0)
+        val fx = 500.0; val fy = 500.0; val cx = w / 2.0; val cy = h / 2.0
+        val camModel = StereoLaserTriangulator.CameraModel(w, h, fx, fy, cx, cy, dist)
+
+        val zMm = 400.0
+        val stripeX = 576f
+        val rawPts = ArrayList<Pair<Float, Float>>()
+        val camPts = ArrayList<Float>()
+        val norm = DoubleArray(2)
+        for (i in 0 until 25) {
+            val vPx = 120.0 + i * 8.0
+            StereoLaserTriangulator.undistortPixel(stripeX.toDouble(), vPx, camModel, norm)
+            rawPts += stripeX to vPx.toFloat()
+            camPts += (norm[0] * zMm).toFloat(); camPts += (norm[1] * zMm).toFloat(); camPts += zMm.toFloat()
+        }
+        assertTrue(abs((fx * (camPts[0] / zMm) + cx) - stripeX) > 15.0)
+
+        val planes = makeYuv(w, h) { x, _ ->
+            val d = abs(x - stripeX).toDouble()
+            val k = exp(-d * d / 3.5)
+            val bg = intArrayOf(50, 52, 50)
+            val laser = intArrayOf(255, 25, 35)
+            IntArray(3) { (bg[it] * (1.0 - k) + laser[it] * k).toInt() }
+        }
+
+        // Add 10 false-positive points on the opposite side so keptCount < rawCount AND LASER_CAM.count != rawCount!
+        val allRaw = ArrayList<Pair<Float, Float>>(rawPts)
+        for (i in 0 until 10) allRaw += 100f to (120f + i * 8f)
+
+        val r = FrameResult(8192)
+        r.data[FrameResult.H.FRAME_W] = w.toFloat()
+        r.data[FrameResult.H.FRAME_H] = h.toFloat()
+        r.data[FrameResult.H.FX] = fx.toFloat()
+        r.data[FrameResult.H.FY] = fy.toFloat()
+        r.data[FrameResult.H.CX] = cx.toFloat()
+        r.data[FrameResult.H.CY] = cy.toFloat()
+        r.data[FrameResult.H.LASER_STATE] = 2f
+        r.data[FrameResult.H.LASER_POINTS] = allRaw.size.toFloat()
+        var p = FrameResult.H.LEN
+        r.data[p++] = FrameResult.Layer.LASER_RAW.toFloat(); r.data[p++] = 2f; r.data[p++] = allRaw.size.toFloat()
+        for ((x, y) in allRaw) { r.data[p++] = x; r.data[p++] = y }
+        r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat(); r.data[p++] = 3f; r.data[p++] = (camPts.size / 3).toFloat()
+        for (v in camPts) r.data[p++] = v
+        r.length = p
+
+        val verdict = LaserStripeFilter.filterInPlace(r, planes, "red", skipSpatialBand = false, dist = dist)
+        assertTrue(verdict.accepted)
+        assertEquals(25, verdict.passedPoints)
+        var keptCam = 0
+        r.forEachLayer { kind, _, count, _ ->
+            if (kind == FrameResult.Layer.LASER_CAM) keptCam = count
+        }
+        assertEquals("Distorted edge LASER_CAM points must survive compaction", 25, keptCam)
+    }
 }

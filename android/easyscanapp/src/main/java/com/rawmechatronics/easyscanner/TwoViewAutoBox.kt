@@ -46,6 +46,8 @@ object TwoViewAutoBox {
         val maskH: Int,
         /** Row-major foreground mask (`maskW * maskH`) in sensor orientation; non-zero = foreground. */
         val mask: ByteArray,
+        /** Calibrated Brown-Conrady distortion `[k1, k2, p1, p2, k3]` for raw Wide sensor pixels. */
+        val dist: DoubleArray = DoubleArray(5),
     )
 
     data class MaskStats(
@@ -289,14 +291,15 @@ object TwoViewAutoBox {
 
         val r1 = view1.pose.r; val t1 = view1.pose.t
         val r2 = view2.pose.r; val t2 = view2.pose.t
-        val fx1 = view1.fx; val fy1 = view1.fy; val cx1 = view1.cx; val cy1 = view1.cy
-        val fx2 = view2.fx; val fy2 = view2.fy; val cx2 = view2.cx; val cy2 = view2.cy
+        val fx1 = view1.fx; val fy1 = view1.fy; val cx1 = view1.cx; val cy1 = view1.cy; val d1 = view1.dist
+        val fx2 = view2.fx; val fy2 = view2.fy; val cx2 = view2.cx; val cy2 = view2.cy; val d2 = view2.dist
         val sx1 = view1.maskW.toDouble() / view1.frameW.toDouble()
         val sy1 = view1.maskH.toDouble() / view1.frameH.toDouble()
         val sx2 = view2.maskW.toDouble() / view2.frameW.toDouble()
         val sy2 = view2.maskH.toDouble() / view2.frameH.toDouble()
         val mw1 = view1.maskW; val mh1 = view1.maskH; val m1 = view1.mask
         val mw2 = view2.maskW; val mh2 = view2.maskH; val m2 = view2.mask
+        val uvScratch = DoubleArray(2)
 
         var minX = Double.POSITIVE_INFINITY; var maxX = Double.NEGATIVE_INFINITY
         var minY = Double.POSITIVE_INFINITY; var maxY = Double.NEGATIVE_INFINITY
@@ -326,21 +329,25 @@ object TwoViewAutoBox {
 
                     val zc1 = baseZ1 + r1[8] * wz
                     if (zc1 <= 0.05) continue
-                    val u1 = fx1 * ((baseX1 + r1[2] * wz) / zc1) + cx1
-                    val mx1 = (u1 * sx1).toInt()
+                    TargetTracker3D.projectCamPointInto(
+                        baseX1 + r1[2] * wz, baseY1 + r1[5] * wz, zc1,
+                        fx1, fy1, cx1, cy1, d1, uvScratch,
+                    )
+                    val mx1 = kotlin.math.floor(uvScratch[0] * sx1).toInt()
                     if (mx1 < 0 || mx1 >= mw1) continue
-                    val v1 = fy1 * ((baseY1 + r1[5] * wz) / zc1) + cy1
-                    val my1 = (v1 * sy1).toInt()
+                    val my1 = kotlin.math.floor(uvScratch[1] * sy1).toInt()
                     if (my1 < 0 || my1 >= mh1) continue
                     if ((m1[my1 * mw1 + mx1].toInt() and 0xFF) < 128) continue
 
                     val zc2 = baseZ2 + r2[8] * wz
                     if (zc2 <= 0.05) continue
-                    val u2 = fx2 * ((baseX2 + r2[2] * wz) / zc2) + cx2
-                    val mx2 = (u2 * sx2).toInt()
+                    TargetTracker3D.projectCamPointInto(
+                        baseX2 + r2[2] * wz, baseY2 + r2[5] * wz, zc2,
+                        fx2, fy2, cx2, cy2, d2, uvScratch,
+                    )
+                    val mx2 = kotlin.math.floor(uvScratch[0] * sx2).toInt()
                     if (mx2 < 0 || mx2 >= mw2) continue
-                    val v2 = fy2 * ((baseY2 + r2[5] * wz) / zc2) + cy2
-                    val my2 = (v2 * sy2).toInt()
+                    val my2 = kotlin.math.floor(uvScratch[1] * sy2).toInt()
                     if (my2 < 0 || my2 >= mh2) continue
                     if ((m2[my2 * mw2 + mx2].toInt() and 0xFF) < 128) continue
 
@@ -404,6 +411,7 @@ object TwoViewAutoBox {
         val b = doubleArrayOf(seed.minX, seed.maxX, seed.minY, seed.maxY, seed.minZ, seed.maxZ)
         val r1 = view1.pose.r; val t1 = view1.pose.t
         val r2 = view2.pose.r; val t2 = view2.pose.t
+        val uvScratch = DoubleArray(2)
 
         fun projBboxCost(p: DoubleArray): Double {
             if (p[1] - p[0] < 0.02 || p[3] - p[2] < 0.02 || p[5] - p[4] < 0.02) return 1e18
@@ -421,15 +429,25 @@ object TwoViewAutoBox {
                         val wz = p0z + p[4 + iz]
                         val z1 = r1[6] * wx + r1[7] * wy + r1[8] * wz + t1[2]
                         if (z1 <= 0.04) return 1e18
-                        val u1 = view1.fx * ((r1[0] * wx + r1[1] * wy + r1[2] * wz + t1[0]) / z1) + view1.cx
-                        val v1 = view1.fy * ((r1[3] * wx + r1[4] * wy + r1[5] * wz + t1[1]) / z1) + view1.cy
+                        TargetTracker3D.projectCamPointInto(
+                            r1[0] * wx + r1[1] * wy + r1[2] * wz + t1[0],
+                            r1[3] * wx + r1[4] * wy + r1[5] * wz + t1[1],
+                            z1,
+                            view1.fx, view1.fy, view1.cx, view1.cy, view1.dist, uvScratch,
+                        )
+                        val u1 = uvScratch[0]; val v1 = uvScratch[1]
                         if (u1 < minU1) minU1 = u1; if (u1 > maxU1) maxU1 = u1
                         if (v1 < minV1) minV1 = v1; if (v1 > maxV1) maxV1 = v1
 
                         val z2 = r2[6] * wx + r2[7] * wy + r2[8] * wz + t2[2]
                         if (z2 <= 0.04) return 1e18
-                        val u2 = view2.fx * ((r2[0] * wx + r2[1] * wy + r2[2] * wz + t2[0]) / z2) + view2.cx
-                        val v2 = view2.fy * ((r2[3] * wx + r2[4] * wy + r2[5] * wz + t2[1]) / z2) + view2.cy
+                        TargetTracker3D.projectCamPointInto(
+                            r2[0] * wx + r2[1] * wy + r2[2] * wz + t2[0],
+                            r2[3] * wx + r2[4] * wy + r2[5] * wz + t2[1],
+                            z2,
+                            view2.fx, view2.fy, view2.cx, view2.cy, view2.dist, uvScratch,
+                        )
+                        val u2 = uvScratch[0]; val v2 = uvScratch[1]
                         if (u2 < minU2) minU2 = u2; if (u2 > maxU2) maxU2 = u2
                         if (v2 < minV2) minV2 = v2; if (v2 > maxV2) maxV2 = v2
                     }
@@ -505,8 +523,9 @@ object TwoViewAutoBox {
     }
 
     private fun pixelRayWorld(view: ViewMask, u: Double, v: Double): DoubleArray {
-        val dx = (u - view.cx) / view.fx
-        val dy = (v - view.cy) / view.fy
+        val ray = TargetTracker3D.undistortPixelToRay(u, v, view.fx, view.fy, view.cx, view.cy, view.dist)
+        val dx = ray.first
+        val dy = ray.second
         val inv = 1.0 / sqrt(dx * dx + dy * dy + 1.0)
         val cx = dx * inv
         val cy = dy * inv

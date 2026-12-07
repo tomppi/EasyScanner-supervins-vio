@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use jni::JNIEnv;
 use jni::objects::{ JByteBuffer, JClass, JFloatArray, JString, JDoubleArray };
-use jni::sys::{jdouble, jint, jlong, jstring};
+use jni::sys::{jboolean, jdouble, jint, jlong, jstring};
 use scan_algo::laser::YuvFrame;
 
 use engine::Engine;
@@ -131,6 +131,38 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeMess
     })
 }
 
+fn validate_frame_geometry(
+    width: jint,
+    height: jint,
+    y_stride: jint,
+    uv_stride: jint,
+    uv_pixel_stride: jint,
+    yb_len: usize,
+    ub_len: usize,
+    vb_len: usize,
+) -> Result<(usize, usize, usize, usize, usize), String> {
+    if width < 16 || height < 16 || y_stride < width || uv_stride <= 0 || uv_pixel_stride <= 0 {
+        return Err(format!(
+            "bad frame geometry {width}x{height} y_stride {y_stride} uv_stride {uv_stride} ps {uv_pixel_stride}"
+        ));
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (ys, uvs, ps) = (y_stride as usize, uv_stride as usize, uv_pixel_stride as usize);
+    let y_need = (h - 1)
+        .checked_mul(ys)
+        .and_then(|v| v.checked_add(w))
+        .ok_or_else(|| "y plane size overflow".to_string())?;
+    let uv_need = (h / 2 - 1)
+        .checked_mul(uvs)
+        .and_then(|v| (w / 2 - 1).checked_mul(ps).and_then(|u| v.checked_add(u)))
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "uv plane size overflow".to_string())?;
+    if yb_len < y_need || ub_len < uv_need || vb_len < uv_need {
+        return Err("image planes smaller than their geometry".into());
+    }
+    Ok((w, h, ys, uvs, ps))
+}
+
 /// Process one YUV_420_888 frame with a camera pose and intrinsics supplied by an
 /// external tracker (ARCore). `pose` is 16 row-major doubles, scan-frame -> camera
 /// (R | t); `intrinsics` is [fx, fy, cx, cy, width, height, k1, k2, p1, p2, k3].
@@ -155,11 +187,6 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeProc
     out: JFloatArray<'l>,
 ) -> jint {
     guard(&mut env, 0, |env| {
-        let (w, h) = (width as usize, height as usize);
-        let (ys, uvs, ps) = (y_stride as usize, uv_stride as usize, uv_pixel_stride as usize);
-        if w < 16 || h < 16 || ys < w || ps == 0 {
-            return Err(format!("bad frame geometry {w}x{h} stride {ys} ps {ps}"));
-        }
         if env.get_array_length(&pose).map_err(|e| e.to_string())? < 16 {
             return Err("pose needs 16 doubles".into());
         }
@@ -170,11 +197,15 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeProc
         env.get_double_array_region(&pose, 0, &mut p).map_err(|e| e.to_string())?;
         let mut ik = [0f64; 11];
         env.get_double_array_region(&intrinsics, 0, &mut ik).map_err(|e| e.to_string())?;
-        let (yb, ub, vb) = (buffer(env, &y)?, buffer(env, &u)?, buffer(env, &v)?);
-        let uv_need = (h / 2 - 1) * uvs + (w / 2 - 1) * ps + 1;
-        if yb.len() < (h - 1) * ys + w || ub.len() < uv_need || vb.len() < uv_need {
-            return Err("image planes smaller than their geometry".into());
+        if !p.iter().all(|v| v.is_finite()) || !ik.iter().all(|v| v.is_finite()) || !up_sign.is_finite()
+            || ik[0] <= 0.0 || ik[1] <= 0.0
+        {
+            return Err("non-finite or non-positive AR pose/intrinsics".into());
         }
+        let (yb, ub, vb) = (buffer(env, &y)?, buffer(env, &u)?, buffer(env, &v)?);
+        let (w, h, ys, uvs, ps) = validate_frame_geometry(
+            width, height, y_stride, uv_stride, uv_pixel_stride, yb.len(), ub.len(), vb.len(),
+        )?;
         let camera_pose = scan_algo::geom::Pose {
             r: [[p[0], p[1], p[2]], [p[4], p[5], p[6]], [p[8], p[9], p[10]]],
             t: [p[3], p[7], p[11]],
@@ -212,6 +243,58 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeProc
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserRoi<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    handle: jlong,
+    x0: jint,
+    y0: jint,
+    x1: jint,
+    y1: jint,
+) {
+    guard(&mut env, (), |_| {
+        unsafe { engine(handle) }?.set_next_laser_roi(x0, y0, x1, y1);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLiveIntrinsics<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    handle: jlong,
+    fx_scale: jdouble,
+    fy_scale: jdouble,
+    d_cx_px: jdouble,
+    d_cy_px: jdouble,
+    active: jboolean,
+) {
+    guard(&mut env, (), |_| {
+        unsafe { engine(handle) }?.set_live_intrinsics(fx_scale, fy_scale, d_cx_px, d_cy_px, active != 0);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserPlane<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    handle: jlong,
+    nx: jdouble,
+    ny: jdouble,
+    nz: jdouble,
+    d_mm: jdouble,
+    active: jboolean,
+) {
+    guard(&mut env, (), |_| {
+        unsafe { engine(handle) }?.set_laser_plane(nx, ny, nz, d_mm, active != 0);
+        Ok(())
+    })
+}
+
 /// Process one YUV_420_888 frame (`timestamp_ns`: its sensor timestamp).
 /// Returns the number of floats written to `out`, or `-needed` when `out` is
 /// too small (nothing written).
@@ -233,16 +316,10 @@ pub extern "system" fn Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeProc
     out: JFloatArray<'l>,
 ) -> jint {
     guard(&mut env, 0, |env| {
-        let (w, h) = (width as usize, height as usize);
-        let (ys, uvs, ps) = (y_stride as usize, uv_stride as usize, uv_pixel_stride as usize);
-        if w < 16 || h < 16 || ys < w || ps == 0 {
-            return Err(format!("bad frame geometry {w}x{h} stride {ys} ps {ps}"));
-        }
         let (yb, ub, vb) = (buffer(env, &y)?, buffer(env, &u)?, buffer(env, &v)?);
-        let uv_need = (h / 2 - 1) * uvs + (w / 2 - 1) * ps + 1;
-        if yb.len() < (h - 1) * ys + w || ub.len() < uv_need || vb.len() < uv_need {
-            return Err("image planes smaller than their geometry".into());
-        }
+        let (w, h, ys, uvs, ps) = validate_frame_geometry(
+            width, height, y_stride, uv_stride, uv_pixel_stride, yb.len(), ub.len(), vb.len(),
+        )?;
         let frame = YuvFrame { width: w, height: h, y: yb, y_stride: ys, u: ub, v: vb, uv_stride: uvs, uv_pixel_stride: ps };
         let data = unsafe { engine(handle) }?.process(&frame, timestamp_ns).map_err(|e| e.to_string())?;
         let cap = env.get_array_length(&out).map_err(|e| e.to_string())? as usize;
@@ -334,6 +411,53 @@ pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeProc
     Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeProcessAr(
         env, cls, handle, y, y_stride, u, v, uv_stride, uv_pixel_stride, width, height,
         timestamp_ns, pose, intrinsics, up_sign, out,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetLaserRoi<'l>(
+    env: JNIEnv<'l>,
+    cls: JClass<'l>,
+    handle: jlong,
+    x0: jint,
+    y0: jint,
+    x1: jint,
+    y1: jint,
+) {
+    Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserRoi(env, cls, handle, x0, y0, x1, y1)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetLiveIntrinsics<'l>(
+    env: JNIEnv<'l>,
+    cls: JClass<'l>,
+    handle: jlong,
+    fx_scale: jdouble,
+    fy_scale: jdouble,
+    d_cx_px: jdouble,
+    d_cy_px: jdouble,
+    active: jboolean,
+) {
+    Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLiveIntrinsics(
+        env, cls, handle, fx_scale, fy_scale, d_cx_px, d_cy_px, active,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetLaserPlane<'l>(
+    env: JNIEnv<'l>,
+    cls: JClass<'l>,
+    handle: jlong,
+    nx: jdouble,
+    ny: jdouble,
+    nz: jdouble,
+    d_mm: jdouble,
+    active: jboolean,
+) {
+    Java_com_tomppi_enderslicer_easyscan_NativeLib_nativeSetLaserPlane(
+        env, cls, handle, nx, ny, nz, d_mm, active,
     )
 }
 
