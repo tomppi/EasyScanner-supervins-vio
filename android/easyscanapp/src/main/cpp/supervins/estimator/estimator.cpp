@@ -122,6 +122,7 @@ void Estimator::clearState()
     f_manager.clearState();
 
     failure_occur = 0;
+    stereo_init_fail_streak_ = 0;
 }
 
 void Estimator::inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m)
@@ -377,7 +378,9 @@ void Estimator::processMeasurements()
                 std::lock_guard<std::recursive_mutex> processLock(mProcess);
                 const bool was_non_linear = (solver_flag == NON_LINEAR);
                 processImage(feature.second, feature.first);
-                if (!(was_non_linear && solver_flag == INITIAL))
+                const bool reset_occurred = (was_non_linear && solver_flag == INITIAL) ||
+                                            (frame_count == 0 && prevTime < 0.0);
+                if (!reset_occurred)
                     prevTime = curTime;
             }
         }
@@ -562,19 +565,30 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         }
 
         // stereo + IMU initilization
-        // 双目视觉惯性初始化
+        // Strictly Stereo+IMU (no silent mono fallback): if stereo cannot initialize, roll back
+        // cleanly without leaking a marginalization prior and report the exact failure reason.
         if (STEREO && USE_IMU)
         {
             f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
             f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
             if (frame_count == WINDOW_SIZE)
             {
+                // Defensive invariant: an uninitialized estimator must never carry a stale prior.
+                if (last_marginalization_info != nullptr)
+                {
+                    delete last_marginalization_info;
+                    last_marginalization_info = nullptr;
+                    last_marginalization_parameter_blocks.clear();
+                }
+
                 int triangulated = 0;
                 for (const auto &it_per_id : f_manager.feature)
                 {
                     if (it_per_id.estimated_depth > 0) triangulated++;
                 }
                 bool stereoInitOk = false;
+                bool finiteOk = true;
+                double maxBa = 0.0, maxBg = 0.0, maxV = 0.0;
                 if (triangulated >= 8)
                 {
                     // Align all_image_frame strictly by window timestamp Headers[k] so sliding before
@@ -594,41 +608,90 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     }
                     if (matched == WINDOW_SIZE + 1)
                     {
+                        Vector3d pBackup[WINDOW_SIZE + 1];
+                        Vector3d vBackup[WINDOW_SIZE + 1];
+                        Matrix3d rBackup[WINDOW_SIZE + 1];
                         Vector3d bgBackup[WINDOW_SIZE + 1];
                         Vector3d baBackup[WINDOW_SIZE + 1];
                         for (int k = 0; k <= WINDOW_SIZE; k++)
                         {
+                            pBackup[k] = Ps[k];
+                            vBackup[k] = Vs[k];
+                            rBackup[k] = Rs[k];
                             bgBackup[k] = Bgs[k];
                             baBackup[k] = Bas[k];
                         }
+                        const double tdBackup = td;
+                        const int openExBackup = openExEstimation;
+                        Vector3d ticBackup[2] = {tic[0], tic[1]};
+                        Matrix3d ricBackup[2] = {ric[0], ric[1]};
+                        const VectorXd depthBackup = f_manager.getDepthVector();
+
                         solveGyroscopeBias(window_frames, Bgs);
-                        if (Bgs[0].allFinite() && Bgs[0].norm() < 0.25)
+                        // Short-baseline stereo PnP can produce noisy frame-to-frame rotation jitter
+                        // (>0.08 rad/s fake delta_bg). Only apply solveGyroscopeBias when realistic;
+                        // otherwise keep the prior/zero bg and let Ceres solve Bgs jointly with IMU.
+                        if (!Bgs[0].allFinite() || Bgs[0].norm() >= 0.08)
                         {
                             for (int k = 0; k <= WINDOW_SIZE; k++)
                             {
-                                pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
+                                Bgs[k] = bgBackup[k];
                             }
-                            optimization();
-                            if (Ps[WINDOW_SIZE].allFinite() && Vs[WINDOW_SIZE].allFinite() &&
-                                Rs[WINDOW_SIZE].allFinite() &&
-                                Bas[WINDOW_SIZE].norm() < 1.5 &&
-                                Bgs[WINDOW_SIZE].norm() < 0.25 &&
-                                Vs[WINDOW_SIZE].norm() < 3.0)
+                            for (auto it = window_frames.begin(); std::next(it) != window_frames.end(); ++it)
                             {
-                                last_R = Rs[WINDOW_SIZE];
-                                last_P = Ps[WINDOW_SIZE];
-                                last_R0 = Rs[0];
-                                last_P0 = Ps[0];
-                                solver_flag = NON_LINEAR;
-                                slideWindow();
-                                stereoInitOk = true;
-                                ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated)", triangulated);
+                                auto nextIt = std::next(it);
+                                if (nextIt->second.pre_integration != nullptr)
+                                    nextIt->second.pre_integration->repropagate(baBackup[0], bgBackup[0]);
                             }
+                        }
+                        for (int k = 0; k <= WINDOW_SIZE; k++)
+                        {
+                            if (pre_integrations[k] != nullptr)
+                                pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
+                        }
+                        optimization();
+
+                        for (int k = 0; k <= WINDOW_SIZE; k++)
+                        {
+                            if (!Ps[k].allFinite() || !Vs[k].allFinite() || !Rs[k].allFinite() ||
+                                !Bas[k].allFinite() || !Bgs[k].allFinite())
+                            {
+                                finiteOk = false;
+                                break;
+                            }
+                            maxBa = std::max(maxBa, Bas[k].norm());
+                            maxBg = std::max(maxBg, Bgs[k].norm());
+                            maxV = std::max(maxV, Vs[k].norm());
+                        }
+                        if (finiteOk && maxBa < 1.5 && maxBg < 0.25 && maxV < 3.0)
+                        {
+                            last_R = Rs[WINDOW_SIZE];
+                            last_P = Ps[WINDOW_SIZE];
+                            last_R0 = Rs[0];
+                            last_P0 = Ps[0];
+                            solver_flag = NON_LINEAR;
+                            stereo_init_fail_streak_ = 0;
+                            slideWindow();
+                            stereoInitOk = true;
+                            ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated, max|ba|=%.3f max|bg|=%.4f max|v|=%.2f)",
+                                     triangulated, maxBa, maxBg, maxV);
                         }
                         if (!stereoInitOk)
                         {
+                            // Full rollback: delete the marginalization prior created by the trial
+                            // optimization() and restore all poses, velocities, biases, extrinsics,
+                            // td, depths, and pre-integrations so the next attempt starts clean.
+                            if (last_marginalization_info != nullptr)
+                            {
+                                delete last_marginalization_info;
+                                last_marginalization_info = nullptr;
+                                last_marginalization_parameter_blocks.clear();
+                            }
                             for (int k = 0; k <= WINDOW_SIZE; k++)
                             {
+                                Ps[k] = pBackup[k];
+                                Vs[k] = vBackup[k];
+                                Rs[k] = rBackup[k];
                                 Bgs[k] = bgBackup[k];
                                 Bas[k] = baBackup[k];
                                 if (pre_integrations[k] != nullptr)
@@ -636,30 +699,49 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                                     pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
                                 }
                             }
+                            for (auto it = window_frames.begin(); std::next(it) != window_frames.end(); ++it)
+                            {
+                                auto nextIt = std::next(it);
+                                if (nextIt->second.pre_integration != nullptr)
+                                    nextIt->second.pre_integration->repropagate(baBackup[0], bgBackup[0]);
+                            }
+                            td = tdBackup;
+                            openExEstimation = openExBackup;
+                            tic[0] = ticBackup[0];
+                            tic[1] = ticBackup[1];
+                            ric[0] = ricBackup[0];
+                            ric[1] = ricBackup[1];
+                            f_manager.setDepth(depthBackup);
                         }
                     }
                 }
                 if (!stereoInitOk)
                 {
-                    // Distant/low-parallax startup or noisy stereo init: fall back to monocular SFM init.
-                    bool monoOk = (ESTIMATE_EXTRINSIC != 2 && (header - initial_timestamp) > 0.1)
-                        ? initialStructure() : false;
-                    initial_timestamp = header;
-                    if (monoOk)
+                    ++stereo_init_fail_streak_;
+                    if (stereo_init_fail_streak_ == 1 || (stereo_init_fail_streak_ % 10) == 0)
                     {
-                        optimization();
-                        last_R = Rs[WINDOW_SIZE];
-                        last_P = Ps[WINDOW_SIZE];
-                        last_R0 = Rs[0];
-                        last_P0 = Ps[0];
-                        solver_flag = NON_LINEAR;
-                        slideWindow();
-                        ROS_INFO("Stereo+IMU fallback mono Initialization finish!");
+                        if (triangulated < 8)
+                        {
+                            ROS_WARN("Stereo+IMU init waiting: too few stereo triangulated features (%d < 8, streak=%d)",
+                                     triangulated, stereo_init_fail_streak_);
+                        }
+                        else
+                        {
+                            ROS_WARN("Stereo+IMU init deferred (streak=%d, tri=%d, finite=%d, max|ba|=%.2f max|bg|=%.3f max|v|=%.2f)",
+                                     stereo_init_fail_streak_, triangulated, finiteOk ? 1 : 0, maxBa, maxBg, maxV);
+                        }
                     }
-                    else
+                    // If stereo features exist but bias/velocity fail persistently (e.g. initFirstIMUPose
+                    // captured a tilted gravity vector while moving), re-acquire a fresh gravity pose.
+                    if (triangulated >= 8 && stereo_init_fail_streak_ >= 25)
                     {
-                        slideWindow();
+                        ROS_WARN("Stereo+IMU init failed %d consecutive times — resetting initial IMU gravity pose",
+                                 stereo_init_fail_streak_);
+                        clearState();
+                        setParameter(false);
+                        return;
                     }
+                    slideWindow();
                 }
             }
         }
@@ -1887,14 +1969,19 @@ void Estimator::optimization()
     options.linear_solver_type = ceres::DENSE_SCHUR;
     options.num_threads = ceres_num_threads_;
     options.trust_region_strategy_type = ceres::DOGLEG;
-    options.max_num_iterations = NUM_ITERATIONS;
-    // options.use_explicit_schur_complement = true;
-    // options.minimizer_progress_to_stdout = true;
-    // options.use_nonmonotonic_steps = true;
-    if (marginalization_flag == MARGIN_OLD)
-        options.max_solver_time_in_seconds = SOLVER_TIME * 4.0 / 5.0;
+    if (solver_flag == INITIAL)
+    {
+        options.max_num_iterations = std::max(NUM_ITERATIONS, 15);
+        options.max_solver_time_in_seconds = std::max(SOLVER_TIME, 0.08);
+    }
     else
-        options.max_solver_time_in_seconds = SOLVER_TIME;
+    {
+        options.max_num_iterations = NUM_ITERATIONS;
+        if (marginalization_flag == MARGIN_OLD)
+            options.max_solver_time_in_seconds = SOLVER_TIME * 4.0 / 5.0;
+        else
+            options.max_solver_time_in_seconds = SOLVER_TIME;
+    }
     TicToc t_solver;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);

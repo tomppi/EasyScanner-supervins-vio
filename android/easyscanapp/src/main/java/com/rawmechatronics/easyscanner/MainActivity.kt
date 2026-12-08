@@ -147,6 +147,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var hybridRecorder: TrackerRecorder? = null
     /** Marker-free pose source (OpenVINS + SuperPoint on the NPU). */
     @Volatile private var vio: VioRunner? = null
+    /** True while [ensureVio] is asynchronously creating/loading SuperVINS on `es-proc`. */
+    @Volatile private var vioStarting = false
+    private var vioStartGen = 0
     /** Live DA3/MVS coarse mesh + real-time metric laser detail refinement. */
     private lateinit var liveMesh: LiveMeshController
     /** Real-time sub-pixel ArUco (DICT_4X4_50) 12 mm tag constellation tracker. */
@@ -667,6 +670,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (existing != null && !existing.released) {
             stopVio()
         }
+        val gen = ++vioStartGen
+        vioStarting = true
+        if (stepViews.isNotEmpty() && settings != null) renderWizard()
         processor.handler.post {
             val cur = vio
             if (cur != null && !cur.released &&
@@ -674,7 +680,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 (cur.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey)
             ) {
                 syncVioLoopClosureForTagMode(cur, st)
-                main.post { onReady?.invoke() }
+                main.post {
+                    if (gen == vioStartGen) vioStarting = false
+                    if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
+                    onReady?.invoke()
+                }
                 return@post
             }
             try {
@@ -689,10 +699,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     "VIO ready (camera=${if (wantUwCam != null) "Ultrawide 120deg" else "Wide"}, " +
                         "stereoSuperVins=${wantStereoVio != null})",
                 )
-                main.post { onReady?.invoke() }
+                main.post {
+                    if (gen == vioStartGen) vioStarting = false
+                    if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
+                    onReady?.invoke()
+                }
             } catch (e: Throwable) {
                 Log.e(TAG, "VIO start failed", e)
-                main.post { onReady?.invoke() }
+                main.post {
+                    if (gen == vioStartGen) vioStarting = false
+                    if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
+                    onReady?.invoke()
+                }
             }
         }
     }
@@ -2443,9 +2461,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun toggleVioTracking() {
         val v = vio
         if (v == null || v.released) {
+            banner("VIO STARTING\nLoading SuperVINS neural tracker…")
             status("Starting SuperVINS VIO…")
             ensureVio {
-                if (!isFinishing && !isDestroyed && vio?.tracking != true) toggleVioTracking()
+                if (isFinishing || isDestroyed) return@ensureVio
+                val readyVio = vio
+                if (readyVio == null || readyVio.released) {
+                    banner(null)
+                    Toast.makeText(this, "SuperVINS VIO failed to start — check logs", Toast.LENGTH_LONG).show()
+                    renderWizard()
+                    return@ensureVio
+                }
+                if (!readyVio.tracking) {
+                    readyVio.tracking = true
+                    startWarmup()
+                    status("VIO tracking started")
+                }
+                renderWizard()
             }
             return
         }
@@ -2461,6 +2493,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             startWarmup()
             status("VIO tracking started")
         }
+        renderWizard()
     }
 
     /** Automatically starts & warms up SuperVINS VIO so board-free VIO-surface plane refitting has live 3D landmarks. */
@@ -2558,14 +2591,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     return
                 }
                 initLockedAtMs = 0L
-                val ready = v.initReadyToMove()
                 val elapsedMs = now - warmupStartMs
-                val line = when {
-                    ready -> "Move & tilt the camera around smoothly (>10°)"
-                    elapsedMs >= 1500L -> "Move & tilt the camera around gently"
-                    else -> "Hold still 1 s, then move the camera around gently"
+                if (v.stereoSuperVinsRig != null) {
+                    val sObs = v.stereoObsCount
+                    when {
+                        elapsedMs >= 3500L && sObs < 8 ->
+                            banner("STEREO VIO FAILED\nLow stereo matches ($sObs) — check Stereo Rig calibration or lens")
+                        elapsedMs >= 5000L ->
+                            banner("STEREO VIO INIT FAILED\nHold steady on textured scene (stereo=$sObs)")
+                        elapsedMs >= 1500L ->
+                            banner("STEREO VIO INIT\nHold steady briefly, then move gently (stereo=$sObs)")
+                        else ->
+                            banner("STEREO VIO INIT\nInitializing Wide + Ultrawide stereo…")
+                    }
+                } else {
+                    val ready = v.initReadyToMove()
+                    val line = when {
+                        ready -> "Move & tilt the camera around smoothly (>10°)"
+                        elapsedMs >= 1500L -> "Move & tilt the camera around gently"
+                        else -> "Hold still 1 s, then move the camera around gently"
+                    }
+                    banner("VIO INIT\n" + line)
                 }
-                banner("VIO INIT\n" + line)
                 main.postDelayed(this, 100)
             }
         }
@@ -2902,6 +2949,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun stopVio() {
+        vioStartGen++
+        vioStarting = false
         val v = vio ?: return
         vio = null
         processor.vio = null
@@ -4938,7 +4987,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (wizard.step != prevStep) {
             planeRefitMarksRequested = false
-            stopVioAfterFinishedScan()
+            if (shouldKeepVioStopped()) {
+                stopVioAfterFinishedScan()
+            } else if (vio == null || vio?.released == true) {
+                ensureVio()
+            }
             b.fusionPreviewView.clearPreview()
             syncMinimapPreview()
         }
@@ -5445,6 +5498,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val laserPts = f(H.LASER_POINTS).let { if (it.isNaN()) 0 else it.toInt() }
                 val vioText = when {
                     tagTracker.enabled -> tagStatusSummary()
+                    vioStarting -> "VIO starting…"
                     vio == null -> "VIO off"
                     vio?.tracking != true -> "VIO paused"
                     vio?.initialized == true -> vioLoopLabel(vio!!, "SuperVINS OK")
@@ -5640,6 +5694,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     ?: "high-res"
                 val vioText = when {
                     tagTracker.enabled -> tagStatusSummary()
+                    vioStarting -> "VIO starting…"
                     vio == null -> "VIO off"
                     vio?.tracking != true -> "VIO off (timer)"
                     vio?.initialized == true -> vioLoopLabel(vio!!, "SuperVINS motion")
@@ -5673,7 +5728,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
                 val line2 = "$vioText · $targetSize · Range gate off · $splatFocusLabel$stereoSplatNote"
                 body = "$line1\n$line2"
-                val trackLabel = if (vio?.tracking == true) "Stop VIO" else "Track VIO"
+                val trackLabel = when {
+                    vioStarting -> "Starting VIO…"
+                    vio?.tracking == true -> "Stop VIO"
+                    else -> "Track VIO"
+                }
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
                 acts = listOf(
                     Act(getString(if (running) R.string.act_pause else if (open) R.string.act_resume else R.string.act_start_splat)) {
@@ -5683,7 +5742,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         showSplatResolutionDialog()
                     }
                     else Act(getString(R.string.act_finish), enabled = count >= 3) { finishSplatScan() },
-                    if (!open) Act(trackLabel, enabled = true) { toggleVioTracking() }
+                    if (!open) Act(trackLabel, enabled = !vioStarting) { toggleVioTracking() }
                     else Act("Snap", enabled = count < maxPhotos) { snapSplatPhoto() },
                     if (!open) Act(poseBtnLabel) { showTagModeDialog() }
                     else Act(getString(R.string.act_discard)) { discardSplatScan() },

@@ -155,23 +155,40 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
   }
   if (target.empty()) return 0;
 
-  cpu_set_t mask;
-  CPU_ZERO(&mask);
-  std::string list;
-  for (int cpu : target) {
-    if (cpu < 0 || cpu >= CPU_SETSIZE) continue;
-    CPU_SET(cpu, &mask);
-    if (!list.empty()) list += ",";
-    list += std::to_string(cpu);
-  }
-  if (list.empty()) return 0;
+  auto tryPin = [&](const std::vector<int> &cpus, const char *label) -> int {
+    if (cpus.empty()) return 0;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    std::string list;
+    for (int cpu : cpus) {
+      if (cpu < 0 || cpu >= CPU_SETSIZE) continue;
+      CPU_SET(cpu, &mask);
+      if (!list.empty()) list += ",";
+      list += std::to_string(cpu);
+    }
+    if (list.empty()) return 0;
+    if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+      CPU_TOPO_LOGI("CPU affinity [%s]: pinned to %s {%s} (%zu/%d cores, src=%s, nice=%d)",
+                    tag, label, list.c_str(), cpus.size(), topo.total_cpus, topo.source, nice_val);
+      return (int)cpus.size();
+    }
+    return 0;
+  };
 
-  if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
-    CPU_TOPO_LOGI("CPU affinity [%s]: pinned to %s {%s} (%zu/%d cores, src=%s, nice=%d)",
-                  tag, cname, list.c_str(), target.size(), topo.total_cpus, topo.source, nice_val);
-    return (int)target.size();
+  if (int n = tryPin(target, cname); n > 0) {
+    return n;
   }
-  CPU_TOPO_LOGW("CPU affinity [%s]: sched_setaffinity(%s) failed (errno=%d)", tag, cname, errno);
+  const int primary_err = errno;
+  // On Android/Samsung, thermal or foreground cpuset changes can temporarily gate PRIME cpu7
+  // (returning EINVAL). Fall back to BIG+PRIME so latency-sensitive VIO threads stay off LITTLE.
+  if ((cluster == CpuCluster::PRIME || cluster == CpuCluster::BIG) &&
+      !topo.fast_all.empty() && topo.fast_all != target) {
+    const char *fb_label = (cluster == CpuCluster::PRIME) ? "PRIME->BIG+PRIME" : "BIG->BIG+PRIME";
+    if (int n = tryPin(topo.fast_all, fb_label); n > 0) {
+      return n;
+    }
+  }
+  CPU_TOPO_LOGW("CPU affinity [%s]: sched_setaffinity(%s) failed (errno=%d)", tag, cname, primary_err);
   return 0;
 #else
   (void)cluster;

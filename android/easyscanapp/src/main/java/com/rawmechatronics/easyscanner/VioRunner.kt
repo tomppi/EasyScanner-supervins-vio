@@ -175,6 +175,13 @@ class VioRunner(
             return liveTdSecCached
         }
 
+    /** Live stereo feature observation count from the newest SuperVINS frame (available even during init). */
+    val stereoObsCount: Int
+        get() {
+            if (vio != 0L) refreshDiagnostics()
+            return stereoObsCached
+        }
+
     /**
      * Returns a snapshot of converged SuperVINS 3D landmarks packed as `[x0, y0, z0, ...]`
      * in drift-corrected VIO world metres (up to [maxPts] points). Empty array if not initialized.

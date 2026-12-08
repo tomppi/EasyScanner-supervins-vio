@@ -237,6 +237,7 @@ class Estimator
     Eigen::Vector3d prior_ba_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d prior_bg_ = Eigen::Vector3d::Zero();
     bool has_bias_prior_ = false;
+    int stereo_init_fail_streak_ = 0;
     int ceres_num_threads_ = 4;
     // Persistent Ceres thread-pool context created lazily on the pinned VIO backend thread so
     // worker threads stay warm on Big+Prime cores across frames instead of respawning per solve.

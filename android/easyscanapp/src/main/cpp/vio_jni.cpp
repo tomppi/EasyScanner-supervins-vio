@@ -517,7 +517,7 @@ void backendWorkerLoop(VioState *st) {
         st->R_IC = R_IC_cur;
         st->t_IC = t_IC_cur;
         st->grav_cam0 = grav_cam0_cur;
-        st->stereo_obs_snapshot = is_init ? job.stereo_obs : 0;
+        st->stereo_obs_snapshot = job.stereo_obs;
         st->landmarks_world_xyz.swap(landmarks_world_tmp);
         if (is_init) {
           if (!st->state_history.empty() && job.ts <= st->state_history.back().pose_cam_ts) {
@@ -1750,7 +1750,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetDiagnostics(
     out8[3] = std::isfinite(st->grav_cam0.x()) ? st->grav_cam0.x() : 0.0;
     out8[4] = std::isfinite(st->grav_cam0.y()) ? st->grav_cam0.y() : 0.0;
     out8[5] = std::isfinite(st->grav_cam0.z()) ? st->grav_cam0.z() : 1.0;
-    out8[6] = static_cast<double>(st->initialized ? st->stereo_obs_snapshot : 0);
+    out8[6] = static_cast<double>(st->stereo_obs_snapshot);
     out8[7] = static_cast<double>(st->initialized ? (st->landmarks_world_xyz.size() / 3) : 0);
   }
   env->SetDoubleArrayRegion(out8J, 0, 8, out8);
