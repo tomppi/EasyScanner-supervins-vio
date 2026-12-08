@@ -354,7 +354,17 @@ object EasyScanImport {
             val stillVio = parsePose16(row.optString("vio_pose16", ""))
             val near = if (camIdx == 0) hybrid.nearest(ts, toleranceNs = 250_000_000L) else null
             val matchedVio = stillVio ?: near?.frame?.vioPose
-            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, matchedVio)
+            val focusD: Float = row.optDouble("focus_d", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }?.toFloat()
+                ?: near?.frame?.focusDiopters?.takeIf { it.isFinite() && it >= 0.0 }?.toFloat()
+                ?: 0f
+            val rowFx = row.optDouble("fx", Double.NaN)
+            val rowFy = row.optDouble("fy", Double.NaN)
+            val rowCx = row.optDouble("cx", Double.NaN)
+            val rowCy = row.optDouble("cy", Double.NaN)
+            images += ScanImage(
+                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, focusD, false,
+                rsSkewNs, omegaCam, matchedVio, rowFx, rowFy, rowCx, rowCy,
+            )
             if (camIdx == 0) {
                 var laserRel: String? = null
                 val nf = near?.frame
@@ -456,7 +466,15 @@ object EasyScanImport {
             val rsSkewNs = row.optLong("rolling_shutter_skew_ns", 0L).coerceAtLeast(0L)
             val omegaCam = parseFloat3(row.optJSONArray("omega_cam"))
             val vioPose = parsePose16(row.optString("vio_pose16", ""))
-            images += ScanImage(name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, 0f, false, rsSkewNs, omegaCam, vioPose)
+            val focusD = row.optDouble("focus_d", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }?.toFloat() ?: 0f
+            val rowFx = row.optDouble("fx", Double.NaN)
+            val rowFy = row.optDouble("fy", Double.NaN)
+            val rowCx = row.optDouble("cx", Double.NaN)
+            val rowCy = row.optDouble("cy", Double.NaN)
+            images += ScanImage(
+                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, focusD, false,
+                rsSkewNs, omegaCam, vioPose, rowFx, rowFy, rowCx, rowCy,
+            )
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
 
@@ -498,6 +516,21 @@ object EasyScanImport {
         if (srcBox.isFile && srcBox.length() > 2L) {
             val dstBox = File(scan.dir, "scan_box.json")
             if (!dstBox.exists()) linkOrCopy(srcBox, dstBox)
+        }
+        // Copy VIO loop-closure diagnostics, focus-breathing curve, and LaserCNN report so
+        // PcDatasetExporter and downstream tools see full capture provenance.
+        for (extra in listOf("vio_loop_report.json", "vio_loop_trace.bin", "wide_focus_curve.json")) {
+            val src = File(sessionDir, extra)
+            if (src.isFile && src.length() > 0L) {
+                val dst = File(scan.dir, extra)
+                if (!dst.exists()) linkOrCopy(src, dst)
+            }
+        }
+        val srcCnnReport = File(sessionDir, "laser_cnn/report.json")
+        if (srcCnnReport.isFile && srcCnnReport.length() > 2L) {
+            val dstCnnDir = File(scan.dir, "laser_cnn").apply { mkdirs() }
+            val dstCnn = File(dstCnnDir, "report.json")
+            if (!dstCnn.exists()) linkOrCopy(srcCnnReport, dstCnn)
         }
     }
 
@@ -826,6 +859,8 @@ object EasyScanImport {
                     if (!dst.exists()) linkOrCopy(src, dst)
                 }
             }
+            val poseFrame = hybrid.manifest?.optString("pose_frame", "")?.takeIf { it.isNotBlank() }
+                ?: if (hybrid.frames.any { it.vioPose != null && it.boardPose == null }) "vio" else "board"
             val doc = JSONObject()
                 .put("schema", "easyscanner.hybrid_scan.v1")
                 .put("source_session", sessionDir.name)
@@ -833,7 +868,7 @@ object EasyScanImport {
                 .put("frames", "hybrid/frames.csv")
                 .put("imu", "hybrid/imu.csv")
                 .put("laser_root", "hybrid/laser")
-                .put("frame", "board")
+                .put("frame", poseFrame)
                 .put("images", JSONArray(rows))
                 .put("laser_frames", JSONArray(laserRows))
             File(dir, "hybrid.json").writeText(doc.toString(2))

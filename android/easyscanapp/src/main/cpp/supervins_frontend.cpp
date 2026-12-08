@@ -15,6 +15,7 @@ extern "C" int sp_lightglue_ready();
 extern "C" int sp_lightglue_match(const float *kp0, const float *desc0, int n0,
                                   const float *kp1, const float *desc1, int n1,
                                   int *pairs, int maxPairs);
+extern "C" float sp_lightglue_last_avg_score();
 
 namespace supervins {
 
@@ -23,11 +24,11 @@ namespace {
 constexpr int LG_MAX_KP = 400;
 constexpr int DESC_DIM = 64;
 
-std::atomic<int> g_max_tracks{180};
-std::atomic<float> g_min_dist{8.0f};
+std::atomic<int> g_max_tracks{400};
+std::atomic<float> g_min_dist{5.0f};
 std::atomic<int> g_lightglue_on{1};
-std::atomic<int> g_klt_fallback_on{1};
-std::atomic<float> g_ransac_px{3.0f};
+std::atomic<int> g_klt_fallback_on{0};
+std::atomic<float> g_ransac_px{6.0f};
 std::atomic<int> g_reacq_enabled{0};
 
 std::atomic<float> g_band_cx{0.f}, g_band_cy{0.f}, g_band_nx{0.f}, g_band_ny{1.f}, g_band_hw{0.f};
@@ -114,9 +115,10 @@ void SuperVinsFrontend::reset(const CameraModel &cam) {
   cam_ = cam;
   prev_gray_.release();
   prev_pyr_.clear();
+  prev_pyr_max_level_ = 0;
   prev_ts_ = -1.0;
   next_id_ = 1;
-  inlier_hist_ = 1.0f;
+  inlier_rate_hist_.clear();
   log_counter_ = 0;
   last_tracked_ = 0;
   last_total_ = 0;
@@ -177,13 +179,18 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   int lg_gated = 0;
   int lg_refined = 0;
   int klt_carried = 0;
+  float lg_avg_conf = 0.0f;
+  bool f_degenerate = false;
 
-  // Build the optical-flow pyramid ONCE per frame and reuse it across LightGlue sub-pixel
-  // refinement, KLT track-continuity bridge, and next frame's prev_pyr_ (8x fewer pyramid builds).
+  // Build the optical-flow pyramid ONCE per frame: only level 1 is needed when pure LighterGlue +
+  // seeded sub-pixel refinement runs (bridge OFF); level 3 is built only when KLT bridge/fallback
+  // is active.
   constexpr int kLkWin = 15;
-  constexpr int kLkMaxLevel = 3;
+  const bool klt_bridge_on = (g_klt_fallback_on.load(std::memory_order_relaxed) != 0);
+  const int cur_pyr_max_level = (use_lg && !klt_bridge_on) ? 1 : 3;
   std::vector<cv::Mat> cur_pyr;
-  cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(kLkWin, kLkWin), kLkMaxLevel, true);
+  cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(kLkWin, kLkWin), cur_pyr_max_level, true);
+  const int shared_pyr_level = std::min(prev_pyr_max_level_, cur_pyr_max_level);
 
   // Step 2: Frame-to-frame matching against previous frame.
   if (!prev_gray_.empty() && prev_gray_.size() == gray.size() && !prev_pyr_.empty() && !prev_kp_.empty()) {
@@ -212,6 +219,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       std::vector<int> pairs((size_t)n_prev * 2, -1);
       const int np = sp_lightglue_match(pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur, pairs.data(), n_prev);
       lg_matches = np;
+      lg_avg_conf = sp_lightglue_last_avg_score();
 
       std::vector<int> cand_a, cand_b;
       std::vector<cv::Point2f> lk_prev, lk_seed, lk_fwd;
@@ -252,12 +260,13 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       // Refine LightGlue integer keypoints to sub-pixel accuracy with seeded PyrLK (levels 0..1
       // suffice since shifts > 2 px are rejected) reusing prebuilt prev_pyr_/cur_pyr.
       if (!cand_a.empty()) {
+        const int ref_level = std::min(1, shared_pyr_level);
         auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
         std::vector<uchar> st1, st2;
         std::vector<float> err;
-        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(kLkWin, kLkWin), 1, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(kLkWin, kLkWin), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
         std::vector<cv::Point2f> lk_bwd = lk_prev;
-        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(kLkWin, kLkWin), 1, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(kLkWin, kLkWin), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
         // Sub-pixel refine LightGlue fallback seeds (where PyrLK could not lock) so no raw integer
         // SuperPoint grid coordinates enter Ceres.
@@ -296,11 +305,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         }
       }
 
-      // Track-continuity PyrLK bridge for existing tracks that temporarily fell out of
-      // SuperPoint's top-100 or suffered single-frame motion blur. Preserves the track's
-      // SuperPoint descriptor (or refreshes it if a nearby unused detection matches) so
-      // LightGlue can re-match it on the next sharp frame, and passes through F-RANSAC.
-      if (g_klt_fallback_on.load(std::memory_order_relaxed) != 0) {
+      // Optional track-continuity PyrLK bridge (OFF by default; togglable in Settings -> Development).
+      if (klt_bridge_on) {
         std::vector<int> um_idx;
         um_idx.reserve(prev_kp_.size());
         for (size_t i = 0; i < prev_kp_.size(); ++i) {
@@ -321,8 +327,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
           std::vector<float> err;
-          cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(kLkWin, kLkWin), kLkMaxLevel, crit);
-          cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(kLkWin, kLkWin), kLkMaxLevel, crit);
+          cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(kLkWin, kLkWin), shared_pyr_level, crit);
+          cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(kLkWin, kLkWin), shared_pyr_level, crit);
           for (size_t k = 0; k < um_idx.size() && klt_carried < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
             if (!inBounds(um_fwd[k], W, H) || laserBandHit(um_fwd[k].x, um_fwd[k].y)) continue;
@@ -355,12 +361,13 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
     } else if (!use_lg) {
       // KLT fallback when LightGlue NPU is unavailable or explicitly disabled in settings.
+      const int fb_level = std::min(2, shared_pyr_level);
       auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
       std::vector<cv::Point2f> fwd, bwd;
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_kp_, fwd, st1, err, cv::Size(kLkWin, kLkWin), 2, crit);
-      cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(kLkWin, kLkWin), 2, crit);
+      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_kp_, fwd, st1, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
+      cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
       for (size_t i = 0; i < prev_kp_.size(); ++i) {
         if (!st1[i] || !st2[i]) continue;
         if (!inBounds(fwd[i], W, H) || laserBandHit(fwd[i].x, fwd[i].y)) continue;
@@ -376,13 +383,17 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
     }
 
-    // Step 3: SuperVINS Fundamental-matrix RANSAC on undistorted coordinates.
+    // Step 3: Upstream SuperVINS Fundamental-matrix RANSAC with degeneracy guard.
+    // On small motion (< 1.5 px) or degenerate planar/pure-rotation frames (high LightGlue
+    // confidence with sudden inlier drop > 25% below sliding history), accept all matches instead
+    // of letting a degenerate F-matrix wipe valid LightGlue tracks.
     if (tracked_kp.size() >= 8) {
       float disp_sum = 0.0f;
       for (size_t i = 0; i < tracked_kp.size(); ++i) {
         disp_sum += (float)cv::norm(tracked_kp[i] - tracked_prev_kp[i]);
       }
-      if (disp_sum / (float)tracked_kp.size() > 0.5f) {
+      const float avg_disp = disp_sum / (float)tracked_kp.size();
+      if (avg_disp >= 1.5f) {
         const double max_f = std::max(cam_.fx, cam_.fy);
         if (max_f > 1.0) {
           std::vector<cv::Point2f> pts0(tracked_kp.size()), pts1(tracked_kp.size());
@@ -390,16 +401,24 @@ FeaturePacket SuperVinsFrontend::trackFrame(
             pts0[i] = cv::Point2f((float)tracked_prev_un[i].x(), (float)tracked_prev_un[i].y());
             pts1[i] = cv::Point2f((float)tracked_un[i].x(), (float)tracked_un[i].y());
           }
-          const float base_px = g_ransac_px.load(std::memory_order_relaxed);
-          const double ransac_px = inlier_hist_ < 0.55f ? (double)base_px * 1.33
-                                 : (inlier_hist_ > 0.85f ? (double)base_px * 0.85 : (double)base_px);
+          const double ransac_px = std::max(1.0, (double)g_ransac_px.load(std::memory_order_relaxed));
           std::vector<uchar> mask;
-          cv::findFundamentalMat(pts0, pts1, cv::FM_RANSAC, ransac_px / max_f, 0.999, mask);
-          if (mask.size() == tracked_kp.size()) {
-            size_t inliers = 0;
+          cv::Mat F = cv::findFundamentalMat(pts0, pts1, cv::FM_RANSAC, ransac_px / max_f, 0.99, mask);
+          size_t inliers = 0;
+          if (!F.empty() && mask.size() == tracked_kp.size()) {
             for (uchar m : mask) if (m) inliers++;
-            inlier_hist_ = 0.8f * inlier_hist_ + 0.2f * ((float)inliers / (float)tracked_kp.size());
-            if (inliers >= 8 && inliers < tracked_kp.size()) {
+          }
+          const float cur_rate = (float)inliers / (float)tracked_kp.size();
+          const float hist_rate = historicalInlierRate();
+          const bool accept_all =
+              F.empty() || mask.size() != tracked_kp.size() || inliers < 8 ||
+              (use_lg && lg_avg_conf >= 0.45f && cur_rate < (hist_rate - 0.25f));
+          if (accept_all) {
+            f_degenerate = true;
+          } else {
+            inlier_rate_hist_.push_back(cur_rate);
+            if (inlier_rate_hist_.size() > kInlierHistWindow) inlier_rate_hist_.pop_front();
+            if (inliers < tracked_kp.size()) {
               std::vector<cv::Point2f> fk, fpk;
               std::vector<Eigen::Vector2d> fun, fpun;
               std::vector<int> fid, fa;
@@ -426,6 +445,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
             }
           }
         }
+      } else {
+        f_degenerate = true;
       }
     }
   }
@@ -541,14 +562,16 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     int age4 = 0;
     for (int a : all_age) if (a >= 4) age4++;
     __android_log_print(ANDROID_LOG_INFO, FTAG,
-                        "mode=%s det=%d/%d lg=%d gated=%d ref=%d klt=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
+                        "mode=%s det=%d/%d lg=%d conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
                         use_lg ? "LightGlue" : "KLT", (int)det_kp.size(), n_det,
-                        lg_matches, lg_gated, lg_refined, klt_carried,
-                        kept_tracked, age4, added, last_total_, inlier_hist_);
+                        lg_matches, lg_avg_conf, lg_gated, lg_refined, klt_carried,
+                        f_degenerate ? 1 : 0,
+                        kept_tracked, age4, added, last_total_, historicalInlierRate());
   }
 
   prev_gray_ = gray.clone();
   prev_pyr_ = std::move(cur_pyr);
+  prev_pyr_max_level_ = cur_pyr_max_level;
   prev_ts_ = timestamp;
   prev_kp_ = std::move(all_kp);
   prev_un_ = std::move(all_un);

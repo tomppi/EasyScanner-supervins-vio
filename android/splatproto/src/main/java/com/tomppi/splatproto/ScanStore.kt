@@ -39,7 +39,15 @@ data class ScanImage(
     val gyro: FloatArray? = null,
     /** VIO camera pose at capture: 16 doubles, world -> camera (row-major), or null. */
     val vioPose: DoubleArray? = null,
-)
+    /** Optional per-frame focus-breathing intrinsics (pixels at full image resolution). */
+    val fx: Double = Double.NaN,
+    val fy: Double = Double.NaN,
+    val cx: Double = Double.NaN,
+    val cy: Double = Double.NaN,
+) {
+    val hasFocusIntrinsics: Boolean
+        get() = fx.isFinite() && fy.isFinite() && cx.isFinite() && cy.isFinite() && fx > 10.0 && fy > 10.0
+}
 
 /**
  * One scan on disk:
@@ -135,6 +143,9 @@ class Scan(val dir: File) {
                 put("rollingShutterSkewNs", i.rsSkewNs)
                 i.gyro?.let { g -> put("gyro", JSONArray().apply { g.forEach { put(it.toDouble()) } }) }
                 i.vioPose?.let { vp -> put("vioPose", JSONArray().apply { vp.forEach { put(it) } }) }
+                if (i.hasFocusIntrinsics) {
+                    put("fx", i.fx); put("fy", i.fy); put("cx", i.cx); put("cy", i.cy)
+                }
             })
         })
         val tmp = File(dir, "scan.json.tmp")
@@ -169,7 +180,11 @@ class Scan(val dir: File) {
                     i.getInt("iso"), i.getDouble("focusDiopters").toFloat(), i.getBoolean("torch"),
                     i.optLong("rollingShutterSkewNs", 0L),
                     i.optJSONArray("gyro")?.let { g -> FloatArray(3) { g.getDouble(it).toFloat() } },
-                    i.optJSONArray("vioPose")?.let { vp -> DoubleArray(vp.length()) { vp.getDouble(it) } })
+                    i.optJSONArray("vioPose")?.let { vp -> DoubleArray(vp.length()) { vp.getDouble(it) } },
+                    i.optDouble("fx", Double.NaN),
+                    i.optDouble("fy", Double.NaN),
+                    i.optDouble("cx", Double.NaN),
+                    i.optDouble("cy", Double.NaN))
             }
         }
         Loaded(cams, imgs)

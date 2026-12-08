@@ -10,6 +10,7 @@
 #pragma once
  
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <mutex>
 #include <ceres/ceres.h>
@@ -236,5 +237,8 @@ class Estimator
     Eigen::Vector3d prior_ba_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d prior_bg_ = Eigen::Vector3d::Zero();
     bool has_bias_prior_ = false;
-    int ceres_num_threads_ = 2;
+    int ceres_num_threads_ = 4;
+    // Persistent Ceres thread-pool context created lazily on the pinned VIO backend thread so
+    // worker threads stay warm on Big+Prime cores across frames instead of respawning per solve.
+    std::unique_ptr<ceres::Context> ceres_context_;
 };

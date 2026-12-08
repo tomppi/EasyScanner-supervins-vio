@@ -88,10 +88,24 @@ class SplatCaptureSession(
         minRotDeg: Double = DEFAULT_MIN_ROT_DEG,
         fallbackIntervalMs: Long = DEFAULT_FALLBACK_INTERVAL_MS,
         minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
+        speedMS: Double = Double.NaN,
+        omegaDegS: Double = Double.NaN,
+        maxSpeedMS: Double = DEFAULT_MAX_SPEED_MS,
+        maxOmegaDegS: Double = DEFAULT_MAX_OMEGA_DEG_S,
     ): Boolean = synchronized(lock) {
         if (paused || primarySavedCount >= maxPhotos) return false
         if (stillInFlightSinceMs > 0L && nowMs - stillInFlightSinceMs < STILL_TIMEOUT_MS) return false
         if (lastTriggerMs > 0L && nowMs - lastTriggerMs < minIntervalMs) return false
+
+        // Motion-blur gate: hold off triggering a high-res JPEG while the user is whipping the
+        // phone faster than maxSpeedMS / maxOmegaDegS, unless > 2x fallbackIntervalMs has elapsed
+        // since the last photo (so continuous smooth orbits never starve).
+        val sinceLastMs = if (lastTriggerMs > 0L) (nowMs - lastTriggerMs) else Long.MAX_VALUE
+        if (primarySavedCount > 0 && sinceLastMs < fallbackIntervalMs * 2L) {
+            val tooFastLin = speedMS.isFinite() && speedMS > maxSpeedMS
+            val tooFastRot = omegaDegS.isFinite() && omegaDegS > maxOmegaDegS
+            if (tooFastLin || tooFastRot) return false
+        }
 
         val prev = lastCapturedPose
         val trigger = when {
@@ -201,6 +215,7 @@ class SplatCaptureSession(
         markerSizeMm: Double = 0.0,
         trackingMode: String = "off",
         cameras: List<CameraSpec> = emptyList(),
+        focusModel: FocusIntrinsicsModel? = null,
     ): File {
         val snap = snapshotEntries()
         val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -232,6 +247,10 @@ class SplatCaptureSession(
         sb.append("  \"height\": ").append(lastHeight).append(",\n")
         sb.append("  \"photo_count\": ").append(snap.size).append(",\n")
         sb.append("  \"tracking_mode\": ").append(esc(trackingMode)).append(",\n")
+        if (focusModel != null && focusModel.refDiopters.isFinite() && focusModel.refDiopters >= 0.0) {
+            sb.append("  \"focus_ref_d\": ").append(String.format(Locale.US, "%.4f", focusModel.refDiopters)).append(",\n")
+        }
+        val cam0Ref = cameras.firstOrNull { it.index == 0 }
         if (markerSizeMm.isFinite() && markerSizeMm > 0.0) {
             sb.append("  \"marker_size_mm\": ").append(String.format(Locale.US, "%.2f", markerSizeMm)).append(",\n")
         }
@@ -285,6 +304,23 @@ class SplatCaptureSession(
             sb.append("\"height\": ").append(e.height).append(", ")
             if (e.focusDiopters.isFinite() && e.focusDiopters >= 0f) {
                 sb.append("\"focus_d\": ").append(String.format(Locale.US, "%.4f", e.focusDiopters)).append(", ")
+                if (e.cameraIndex == 0 && focusModel != null && cam0Ref != null &&
+                    cam0Ref.width > 0 && cam0Ref.height > 0 && e.width > 0 && e.height > 0
+                ) {
+                    val sx = e.width.toDouble() / cam0Ref.width.toDouble()
+                    val sy = e.height.toDouble() / cam0Ref.height.toDouble()
+                    val fc = focusModel.correctionAt(e.focusDiopters.toDouble(), e.width, e.height)
+                    val fxI = cam0Ref.fx * sx * fc.fxScale
+                    val fyI = cam0Ref.fy * sy * fc.fyScale
+                    val cxI = (cam0Ref.cx + 0.5) * sx - 0.5 + fc.dCxPx
+                    val cyI = (cam0Ref.cy + 0.5) * sy - 0.5 + fc.dCyPx
+                    if (fxI.isFinite() && fyI.isFinite() && cxI.isFinite() && cyI.isFinite()) {
+                        sb.append("\"fx\": ").append(String.format(Locale.US, "%.4f", fxI)).append(", ")
+                        sb.append("\"fy\": ").append(String.format(Locale.US, "%.4f", fyI)).append(", ")
+                        sb.append("\"cx\": ").append(String.format(Locale.US, "%.4f", cxI)).append(", ")
+                        sb.append("\"cy\": ").append(String.format(Locale.US, "%.4f", cyI)).append(", ")
+                    }
+                }
             }
             if (e.rollingShutterSkewNs > 0L) {
                 sb.append("\"rolling_shutter_skew_ns\": ").append(e.rollingShutterSkewNs).append(", ")
@@ -324,6 +360,8 @@ class SplatCaptureSession(
         const val DEFAULT_MIN_ROT_DEG = 9.0
         const val DEFAULT_FALLBACK_INTERVAL_MS = 950L
         const val DEFAULT_MIN_INTERVAL_MS = 380L
+        const val DEFAULT_MAX_SPEED_MS = 0.20
+        const val DEFAULT_MAX_OMEGA_DEG_S = 25.0
         private const val STILL_TIMEOUT_MS = 2500L
     }
 }

@@ -64,10 +64,10 @@ struct SuperVinsConfig {
   double max_solver_time = 0.04;
   int max_num_iterations = 8;
   double keyframe_parallax = 10.0;
-  int max_cnt = 100;
-  int min_dist = 20;
-  double ransac_reproj_px = 3.0;
-  float matcher_threshold = 0.15f;
+  int max_cnt = 400;
+  int min_dist = 5;
+  double ransac_reproj_px = 6.0;
+  float matcher_threshold = 0.08f;
 };
 
 namespace detail {

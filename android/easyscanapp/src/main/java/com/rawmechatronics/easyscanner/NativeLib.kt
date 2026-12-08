@@ -23,6 +23,7 @@ internal object NativeLib {
     }
 
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
+    @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
     @JvmStatic external fun nativeVioLightGlueInit(libDir: String, modelPath: String): Int
     @JvmStatic external fun nativeVioLightGlueReady(): Boolean

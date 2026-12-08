@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -271,11 +273,12 @@ std::unordered_map<std::string, std::string> parseHybridLaserMap(const std::stri
         if (pos == std::string::npos) return {};
         pos = obj.find(':', pos + pat.size());
         if (pos == std::string::npos) return {};
-        pos = obj.find('"', pos + 1);
-        if (pos == std::string::npos) return {};
-        size_t end = obj.find('"', pos + 1);
+        size_t v = pos + 1;
+        while (v < obj.size() && (obj[v] == ' ' || obj[v] == '\t' || obj[v] == '\r' || obj[v] == '\n')) ++v;
+        if (v >= obj.size() || obj[v] != '"') return {};
+        size_t end = obj.find('"', v + 1);
         if (end == std::string::npos) return {};
-        return obj.substr(pos + 1, end - pos - 1);
+        return obj.substr(v + 1, end - v - 1);
     };
     size_t pos = text.find("\"images\"");
     if (pos == std::string::npos) return out;
@@ -295,6 +298,132 @@ std::unordered_map<std::string, std::string> parseHybridLaserMap(const std::stri
         cur = oe + 1;
     }
     return out;
+}
+
+struct TwoPassLaserFrame {
+    std::string path;
+    cv::Matx33d R;  // world -> camera (VIO metres)
+    cv::Vec3d t;
+};
+
+// Parses outputDir/hybrid/hybrid.json "laser_frames" array for 2-pass HD Fusion (where Pass 1
+// photos suppress the laser and Pass 2 records separate VIO-posed laser sweeps).
+std::vector<TwoPassLaserFrame> parseHybridLaserFrames(const std::string& outputDir) {
+    std::vector<TwoPassLaserFrame> out;
+    if (outputDir.empty()) return out;
+    std::ifstream in(outputDir + "/hybrid/hybrid.json");
+    if (!in) return out;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto findStrField = [](const std::string& obj, const char* key) -> std::string {
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t pos = obj.find(pat);
+        if (pos == std::string::npos) return {};
+        pos = obj.find(':', pos + pat.size());
+        if (pos == std::string::npos) return {};
+        // Skip whitespace and check for JSON null before searching for quotes.
+        size_t v = pos + 1;
+        while (v < obj.size() && (obj[v] == ' ' || obj[v] == '\t' || obj[v] == '\r' || obj[v] == '\n')) ++v;
+        if (v >= obj.size() || obj[v] != '"') return {};
+        size_t end = obj.find('"', v + 1);
+        if (end == std::string::npos) return {};
+        return obj.substr(v + 1, end - v - 1);
+    };
+    size_t pos = text.find("\"laser_frames\"");
+    if (pos == std::string::npos) return out;
+    size_t arrStart = text.find('[', pos);
+    if (arrStart == std::string::npos) return out;
+    size_t cur = arrStart + 1;
+    while (cur < text.size()) {
+        size_t ob = text.find('{', cur);
+        size_t cb = text.find(']', cur);
+        if (ob == std::string::npos || (cb != std::string::npos && cb < ob)) break;
+        size_t oe = text.find('}', ob);
+        if (oe == std::string::npos) break;
+        const std::string obj = text.substr(ob, oe - ob + 1);
+        const std::string laser = findStrField(obj, "laser");
+        const std::string poseStr = findStrField(obj, "vio_pose16");
+        if (!laser.empty() && !poseStr.empty()) {
+            std::istringstream ss(poseStr);
+            double m[16];
+            bool ok = true;
+            for (int k = 0; k < 16; ++k) {
+                if (!(ss >> m[k]) || !std::isfinite(m[k])) { ok = false; break; }
+            }
+            if (ok) {
+                TwoPassLaserFrame lf;
+                lf.path = outputDir + "/" + laser;
+                lf.R = cv::Matx33d(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
+                lf.t = cv::Vec3d(m[3], m[7], m[11]);
+                out.push_back(std::move(lf));
+            }
+        }
+        cur = oe + 1;
+    }
+    return out;
+}
+
+// Umeyama Sim(3) fit mapping VIO world centres -> BA world centres: X_ba = s * R * X_vio + t.
+bool fitSim3VioToBa(const State& s, double maxRadius,
+                    double& outScale, cv::Matx33d& outR, cv::Vec3d& outT) {
+    std::vector<cv::Vec3d> cVio, cBa;
+    for (const auto& im : s.images) {
+        if (!im.registered || !im.input.hasVio) continue;
+        const cv::Matx33d Rv(im.input.vioR[0], im.input.vioR[1], im.input.vioR[2],
+                             im.input.vioR[3], im.input.vioR[4], im.input.vioR[5],
+                             im.input.vioR[6], im.input.vioR[7], im.input.vioR[8]);
+        const cv::Vec3d tv(im.input.vioT[0], im.input.vioT[1], im.input.vioT[2]);
+        const cv::Vec3d cv0 = -(Rv.t() * tv);
+        const cv::Vec3d cb0 = im.centre();
+        if (std::isfinite(cv0[0]) && std::isfinite(cb0[0])) {
+            cVio.push_back(cv0);
+            cBa.push_back(cb0);
+        }
+    }
+    const int N = int(cVio.size());
+    if (N < 4) return false;
+    cv::Vec3d muV(0, 0, 0), muB(0, 0, 0);
+    for (int i = 0; i < N; ++i) { muV += cVio[i]; muB += cBa[i]; }
+    muV /= double(N);
+    muB /= double(N);
+
+    cv::Mat cov = cv::Mat::zeros(3, 3, CV_64F);
+    double varV = 0.0;
+    for (int i = 0; i < N; ++i) {
+        const cv::Vec3d dv = cVio[i] - muV;
+        const cv::Vec3d db = cBa[i] - muB;
+        varV += dv.dot(dv);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                cov.at<double>(r, c) += db[r] * dv[c];
+    }
+    if (varV < 1e-6) return false;
+
+    cv::Mat w, u, vt;
+    cv::SVD::compute(cov, w, u, vt);
+    cv::Mat Rmat = u * vt;
+    if (cv::determinant(Rmat) < 0.0) {
+        for (int r = 0; r < 3; ++r) u.at<double>(r, 2) *= -1.0;
+        Rmat = u * vt;
+    }
+    cv::Matx33d R(Rmat);
+    double num = 0.0;
+    for (int i = 0; i < N; ++i) {
+        num += (cBa[i] - muB).dot(R * (cVio[i] - muV));
+    }
+    const double scale = num / varV;
+    if (!std::isfinite(scale) || scale <= 1e-4) return false;
+    const cv::Vec3d t = muB - scale * (R * muV);
+
+    std::vector<double> errs;
+    errs.reserve(N);
+    for (int i = 0; i < N; ++i) {
+        errs.push_back(cv::norm((scale * (R * cVio[i]) + t) - cBa[i]));
+    }
+    if (percentile(errs, 0.5) > std::max(0.05, 0.12 * maxRadius)) return false;
+    outScale = scale;
+    outR = R;
+    outT = t;
+    return true;
 }
 
 std::string basenameOf(const std::string& p) {
@@ -390,7 +519,7 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
             auto pts = loadLaserBinMetres(it->second);
             if (pts.empty()) continue;
             const Image& A = s.images[ri];
-            const CameraModel& ca = s.cameras[A.camera];
+            const CameraModel ca = imageCamera(s, A);
             const View rv = denseView(ca, s.opt.denseMaxSide);
             const double fx = rv.K(0, 0), fy = rv.K(1, 1), ux = rv.K(0, 2), uy = rv.K(1, 2);
             // Bin laser depths onto a coarse 8-px grid to estimate BA-units per metre robustly.
@@ -415,6 +544,68 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
         }
         if (ratios.size() >= 15) baPerMetre = percentile(ratios, 0.5);
     }
+    if (laserCamPts.empty() || baPerMetre <= 0.0) {
+        // 2-pass HD Fusion: Pass 1 photos suppress the laser while Pass 2 records VIO-posed
+        // sweeps in "laser_frames". Align Pass 2 VIO -> BA via Sim(3) and z-buffer project
+        // front-visible laser points into every Pass 1 reference view as PatchMatch depth seeds.
+        const auto twoPass = parseHybridLaserFrames(outputDir);
+        double simScale = 0.0;
+        cv::Matx33d simR = cv::Matx33d::eye();
+        cv::Vec3d simT(0, 0, 0);
+        if (!twoPass.empty() && fitSim3VioToBa(s, maxRadius, simScale, simR, simT)) {
+            std::vector<cv::Vec3f> worldLaserBa;
+            worldLaserBa.reserve(60000);
+            const size_t maxFrames = 140;
+            const size_t step = std::max<size_t>(1, twoPass.size() / maxFrames);
+            for (size_t fi = 0; fi < twoPass.size() && worldLaserBa.size() < 80000; fi += step) {
+                const auto& lf = twoPass[fi];
+                const auto pts = loadLaserBinMetres(lf.path);
+                if (pts.empty()) continue;
+                const cv::Matx33d Rw = lf.R.t();
+                const size_t pStep = (pts.size() > 600) ? (pts.size() / 600) : 1;
+                for (size_t pi = 0; pi < pts.size() && worldLaserBa.size() < 80000; pi += pStep) {
+                    const cv::Vec3d pc(pts[pi][0], pts[pi][1], pts[pi][2]);
+                    const cv::Vec3d pwVio = Rw * (pc - lf.t);
+                    const cv::Vec3d pwBa = simScale * (simR * pwVio) + simT;
+                    if (std::isfinite(pwBa[0]) && std::isfinite(pwBa[1]) && std::isfinite(pwBa[2])) {
+                        worldLaserBa.emplace_back(float(pwBa[0]), float(pwBa[1]), float(pwBa[2]));
+                    }
+                }
+            }
+            if (worldLaserBa.size() >= 100) {
+                const double invScale = 1.0 / simScale;
+                for (int ri : refs) {
+                    const Image& A = s.images[ri];
+                    const CameraModel ca = imageCamera(s, A);
+                    const View rv = denseView(ca, s.opt.denseMaxSide);
+                    const double fx = rv.K(0, 0), fy = rv.K(1, 1), ux = rv.K(0, 2), uy = rv.K(1, 2);
+                    const int gw = (rv.size.width + 1) / 2, gh = (rv.size.height + 1) / 2;
+                    std::vector<float> bestZ(size_t(gw) * gh, std::numeric_limits<float>::max());
+                    std::vector<cv::Vec3f> bestPt(size_t(gw) * gh, cv::Vec3f(0, 0, 0));
+                    for (const auto& pw : worldLaserBa) {
+                        const cv::Vec3d pc = A.R * cv::Vec3d(pw[0], pw[1], pw[2]) + A.t;
+                        if (pc[2] <= 1e-3) continue;
+                        const int px = int(std::lround(fx * pc[0] / pc[2] + ux));
+                        const int py = int(std::lround(fy * pc[1] / pc[2] + uy));
+                        if (px < 0 || px >= rv.size.width || py < 0 || py >= rv.size.height) continue;
+                        const size_t cell = size_t(py / 2) * gw + size_t(px / 2);
+                        const float zm = float(pc[2] * invScale);
+                        if (zm > 0.05f && zm < 4.0f && zm < bestZ[cell]) {
+                            bestZ[cell] = zm;
+                            bestPt[cell] = cv::Vec3f(float(pc[0] * invScale), float(pc[1] * invScale), zm);
+                        }
+                    }
+                    std::vector<cv::Vec3f> visPts;
+                    visPts.reserve(2048);
+                    for (size_t c = 0; c < bestZ.size(); ++c) {
+                        if (bestZ[c] < 10.0f) visPts.push_back(bestPt[c]);
+                    }
+                    if (!visPts.empty()) laserCamPts.emplace(ri, std::move(visPts));
+                }
+                if (!laserCamPts.empty()) baPerMetre = simScale;
+            }
+        }
+    }
 
     // Undistorted grayscale image cache (kept compact by capping to 24 most recent images).
     std::unordered_map<int, CachedGray> grayCache;
@@ -423,7 +614,7 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
         auto it = grayCache.find(idx);
         if (it != grayCache.end() && (!needColor || !it->second.color8u.empty())) return &it->second;
         const Image& im = s.images[idx];
-        const CameraModel& cm = s.cameras[im.camera];
+        const CameraModel cm = imageCamera(s, im);
         const View vw = denseView(cm, s.opt.denseMaxSide);
         cv::Mat full = cv::imread(im.input.path,
                                   (needColor ? cv::IMREAD_COLOR : cv::IMREAD_GRAYSCALE) | cv::IMREAD_IGNORE_ORIENTATION);
@@ -596,7 +787,10 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
                         for (int dx = -2; dx <= 2; ++dx) {
                             const int xx = px + dx;
                             if (xx < kPatchMargin || xx >= W - kPatchMargin) continue;
-                            laserSeed.at<float>(yy, xx) = zBa;
+                            float& cur = laserSeed.at<float>(yy, xx);
+                            if (cur <= 0.0f || zBa < cur) {
+                                cur = zBa;
+                            }
                             laserMask.at<uint8_t>(yy, xx) = 1;
                         }
                     }

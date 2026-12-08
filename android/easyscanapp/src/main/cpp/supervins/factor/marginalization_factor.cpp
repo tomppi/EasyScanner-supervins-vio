@@ -213,7 +213,7 @@ void* ThreadsConstructA(void* threadsstruct)
     return threadsstruct;
 }
 
-void MarginalizationInfo::marginalize(bool single_thread)
+void MarginalizationInfo::marginalize(int num_threads)
 {
     // Partition dropped variables into scalar feature blocks [0 .. m_f) followed by
     // pose/speed-bias blocks [m_f .. m), so exact diagonal-feature Schur elimination
@@ -262,31 +262,50 @@ void MarginalizationInfo::marginalize(bool single_thread)
     Eigen::MatrixXd A = Eigen::MatrixXd::Zero(pos, pos);
     Eigen::VectorXd b = Eigen::VectorXd::Zero(pos);
 
-    if (!single_thread && factors.size() >= 64)
+    const int use_threads = std::max(1, std::min(4, num_threads));
+    if (use_threads > 1 && factors.size() >= 64)
     {
-        // Calling thread accumulates [0, mid) directly into A/b while 1 worker thread accumulates [mid, end).
-        const size_t mid = factors.size() / 2;
-        ThreadsStruct worker;
-        worker.factors = &factors;
-        worker.start_idx = mid;
-        worker.end_idx = factors.size();
-        worker.A = Eigen::MatrixXd::Zero(pos, pos);
-        worker.b = Eigen::VectorXd::Zero(pos);
-        worker.parameter_block_size = &parameter_block_size;
-        worker.parameter_block_idx = &parameter_block_idx;
+        // Calling thread accumulates slice 0 directly into A/b while (use_threads - 1) workers
+        // accumulate the remaining slices in parallel.
+        const int n_workers = use_threads - 1;
+        std::vector<ThreadsStruct> workers(static_cast<size_t>(n_workers));
+        std::vector<pthread_t> tids(static_cast<size_t>(n_workers));
+        std::vector<bool> launched(static_cast<size_t>(n_workers), false);
+        const size_t total_f = factors.size();
+        const size_t slice0_end = total_f / static_cast<size_t>(use_threads);
 
-        pthread_t tid;
-        const int ret = pthread_create(&tid, NULL, ThreadsConstructA, static_cast<void *>(&worker));
-        if (ret == 0)
+        for (int w = 0; w < n_workers; ++w)
         {
-            accumulateFactorRange(factors, 0, mid, parameter_block_size, parameter_block_idx, A, b);
-            pthread_join(tid, NULL);
-            A += worker.A;
-            b += worker.b;
+            const size_t s = (total_f * static_cast<size_t>(w + 1)) / static_cast<size_t>(use_threads);
+            const size_t e = (total_f * static_cast<size_t>(w + 2)) / static_cast<size_t>(use_threads);
+            workers[w].factors = &factors;
+            workers[w].start_idx = s;
+            workers[w].end_idx = e;
+            workers[w].A = Eigen::MatrixXd::Zero(pos, pos);
+            workers[w].b = Eigen::VectorXd::Zero(pos);
+            workers[w].parameter_block_size = &parameter_block_size;
+            workers[w].parameter_block_idx = &parameter_block_idx;
+            if (pthread_create(&tids[w], NULL, ThreadsConstructA, static_cast<void *>(&workers[w])) == 0)
+            {
+                launched[w] = true;
+            }
         }
-        else
+
+        accumulateFactorRange(factors, 0, slice0_end, parameter_block_size, parameter_block_idx, A, b);
+
+        for (int w = 0; w < n_workers; ++w)
         {
-            accumulateFactorRange(factors, 0, factors.size(), parameter_block_size, parameter_block_idx, A, b);
+            if (launched[w])
+            {
+                pthread_join(tids[w], NULL);
+                A += workers[w].A;
+                b += workers[w].b;
+            }
+            else
+            {
+                accumulateFactorRange(factors, workers[w].start_idx, workers[w].end_idx,
+                                      parameter_block_size, parameter_block_idx, A, b);
+            }
         }
     }
     else

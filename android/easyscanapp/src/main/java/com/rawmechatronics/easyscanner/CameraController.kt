@@ -1046,10 +1046,18 @@ class CameraController(
             emptyList()
         }
         if (sizes == stillSizes && effectiveUw == uwStillSizes) return@post
+        val uwChanged = (effectiveUw != uwStillSizes)
+        // Re-allow 60 fps when dropping JPEG stills (e.g. Fusion Pass 1 -> Pass 2 or scan finish),
+        // so a HAL refusal on 60 fps + JPEG never leaves Pass 2 or Laser-Only stuck at 30 fps.
+        if (sizes.isEmpty()) {
+            highFpsRefused = false
+        }
         stillSizes = sizes
         uwStillSizes = effectiveUw
         stillWanted = false
-        startSession()
+        // In concurrent Wide+UW stereo, UW has its own independent CameraCaptureSession without
+        // JPEG streams; keep it streaming continuously so VIO never sees a mid-trajectory dropout.
+        startSession(keepConcurrentUw = !uwChanged)
     }
 
     /** Take one still (or a synchronized Wide + Ultrawide stereo pair) with the current focus and exposure. */
@@ -1103,6 +1111,7 @@ class CameraController(
                     val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
                     var wSkew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                         ?.takeIf { it in 1_000_000L..60_000_000L } ?: 0L
+                    var wFocusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
                     var uSkew = 0L
                     var wTs = ts
                     var uTs = ts
@@ -1117,12 +1126,16 @@ class CameraController(
                             pw.get(CaptureResult.SENSOR_TIMESTAMP)?.takeIf { it > 0L }?.let { wTs = it }
                             pw.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                                 ?.takeIf { it in 1_000_000L..60_000_000L }?.let { wSkew = it }
+                            pw.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { wFocusD = it }
                         }
                         phys?.get(rig.uwPhysicalId)?.let { pu ->
                             pu.get(CaptureResult.SENSOR_TIMESTAMP)?.takeIf { it > 0L }?.let { uTs = it }
                             pu.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                                 ?.takeIf { it in 1_000_000L..60_000_000L }?.let { uSkew = it }
                         }
+                    }
+                    if (wTs > 0L && wFocusD != null && wFocusD.isFinite() && wFocusD >= 0f) {
+                        focusHistory.record(wTs, wFocusD)
                     }
                     if (wSkew > 0L) stillRollingShutterSkewNs = wSkew
                     if (uSkew > 0L) uwStillRollingShutterSkewNs = uSkew
@@ -1188,13 +1201,14 @@ class CameraController(
         stillThread.quitSafely()
     }
 
-    private fun startSession() {
+    private fun startSession(keepConcurrentUw: Boolean = false) {
         val d = device ?: return
         val size = analysisSize ?: return
         val surface = preview ?: return
         val inf = info ?: return
         val rig = activeStereoRig
-        if (concurrentStereoActive && uwDevice != null) {
+        val preserveUw = keepConcurrentUw && concurrentStereoActive && uwDevice != null && uwSession != null && uwReader != null
+        if (concurrentStereoActive && uwDevice != null && !preserveUw) {
             runCatching { uwSession?.stopRepeating() }
             uwSession?.close()
             uwSession = null
@@ -1202,7 +1216,7 @@ class CameraController(
         runCatching { session?.stopRepeating() }
         session?.close()
         session = null
-        retireReader()
+        retireReader(keepUwReader = preserveUw)
         inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
 
         val targetFps = settings?.targetFps ?: 30
@@ -1212,7 +1226,9 @@ class CameraController(
         r.setOnImageAvailableListener(imageListener, wideDrainHandler)
         reader = r
 
-        val uwr = if (rig != null && stereoUwYuvWanted && uwImageListener != null) {
+        val uwr = if (preserveUw) {
+            uwReader
+        } else if (rig != null && stereoUwYuvWanted && uwImageListener != null) {
             val usz = rig.uwAnalysisSize
             ImageReader.newInstance(usz.width, usz.height, ImageFormat.YUV_420_888, yuvMaxImages).also {
                 it.setOnImageAvailableListener(uwImageListener, uwImageHandler)
@@ -1293,7 +1309,7 @@ class CameraController(
                     if (tryingHighFps) {
                         Log.w(TAG, "HAL refused ${targetFps}fps session — falling back to 30fps")
                         highFpsRefused = true
-                        startSession()
+                        startSession(keepConcurrentUw = preserveUw)
                         return
                     }
                     // Fallback 1: if dual physical JPEG streams were refused, step down UW still size or drop UW JPEG.
@@ -1371,7 +1387,7 @@ class CameraController(
         }
         try {
             d.createCaptureSession(cfg)
-            if (concurrentStereoActive && uwDevice != null && uwr != null) {
+            if (concurrentStereoActive && uwDevice != null && uwr != null && !preserveUw) {
                 startUwConcurrentSession()
             }
         } catch (e: Exception) {
@@ -1568,7 +1584,7 @@ class CameraController(
     }
 
     /** Close the old readers on their threads, after any image they are still handling. */
-    private fun retireReader() {
+    private fun retireReader(keepUwReader: Boolean = false) {
         uwStillReader?.let { old ->
             uwStillReader = null
             old.setOnImageAvailableListener(null, null)
@@ -1579,10 +1595,12 @@ class CameraController(
             old.setOnImageAvailableListener(null, null)
             stillHandler.post { old.close() }
         }
-        uwReader?.let { old ->
-            uwReader = null
-            old.setOnImageAvailableListener(null, null)
-            uwImageHandler.post { old.close() }
+        if (!keepUwReader) {
+            uwReader?.let { old ->
+                uwReader = null
+                old.setOnImageAvailableListener(null, null)
+                uwImageHandler.post { old.close() }
+            }
         }
         val old = reader ?: return
         reader = null

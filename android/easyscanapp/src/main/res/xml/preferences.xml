@@ -380,9 +380,9 @@
             android:title="ZUPT calibration &amp; live tuning"
             android:summary="Open live Auto-Adjust, Manual sliders &amp; 5-cycle Hold-Still calibration" />
         <EditTextPreference android:key="vio_max_features" android:title="XFeat features" android:summary="Top XFeat keypoints fed into LighterGlue (default 400)" android:defaultValue="400" />
-        <EditTextPreference android:key="vio_min_dist" android:title="Feature spacing (px)" android:summary="Minimum distance when adding new tracked points (default 8)" android:defaultValue="8" />
-        <EditTextPreference android:key="vio_max_tracks" android:title="Maximum tracks" android:summary="Cap on tracked points carried between frames (Ceres VIO budget 180)" android:defaultValue="180" />
-        <EditTextPreference android:key="vio_lg_threshold" android:title="LighterGlue VIO threshold" android:summary="Lower accepts more matches (default 0.10; loop matcher stays 0.20)" android:defaultValue="0.10" />
+        <EditTextPreference android:key="vio_min_dist" android:title="Feature spacing (px)" android:summary="Minimum distance when adding new tracked points (default 5)" android:defaultValue="5" />
+        <EditTextPreference android:key="vio_max_tracks" android:title="Maximum tracks" android:summary="Cap on tracked points carried between frames (default 400)" android:defaultValue="400" />
+        <EditTextPreference android:key="vio_lg_threshold" android:title="LighterGlue VIO threshold" android:summary="Lower accepts more matches (default 0.08; loop matcher stays 0.20)" android:defaultValue="0.08" />
     </PreferenceCategory>
     <PreferenceCategory android:title="Development">
         <SwitchPreferenceCompat
@@ -403,8 +403,8 @@
         <SwitchPreferenceCompat
             android:key="klt_fallback"
             android:title="Keep KLT track bridge"
-            android:summary="When LightGlue is active, bridge tracks temporarily missing from SuperPoint top-100 with F-RANSAC verified pyramidal KLT so tracks survive across the 10-frame window. On by default; restart the scan after changing."
-            android:defaultValue="true" />
+            android:summary="When LightGlue is active, bridge unmatched tracks with 3-level pyramidal KLT. Off by default (upstream SuperVINS pure-LightGlue tracking); restart the scan after changing."
+            android:defaultValue="false" />
         <Preference
             android:key="tracking_selftest"
             android:title="Tracking self-test"

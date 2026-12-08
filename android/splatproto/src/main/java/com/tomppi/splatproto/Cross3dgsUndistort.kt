@@ -93,9 +93,16 @@ object Cross3dgsUndistort {
 
         val outDir = File(scan.dir, "cross3dgs/images").apply { mkdirs() }
         val metaFile = File(scan.dir, "cross3dgs/.meta")
+        val baseByIdx = loaded.cameras.associateBy { it.index }
         val camsSig = camsByIdx.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value.signature()}" }
+        val focusSig = targetImages.count { it.hasFocusIntrinsics }.let { cnt ->
+            if (cnt == 0) "0" else {
+                val sum = targetImages.filter { it.hasFocusIntrinsics }.sumOf { it.fx + it.fy + it.cx + it.cy }
+                "$cnt:${"%.2f".format(Locale.US, sum)}"
+            }
+        }
         val expectedStamp = "maxRes=$maxResolution\nuseMasks=$effectiveMasks\nmasks=$maskCount\n" +
-            "primaryOnly=$primaryCameraOnly\nimages=${targetImages.size}\ncams=$camsSig\n"
+            "primaryOnly=$primaryCameraOnly\nimages=${targetImages.size}\ncams=$camsSig\nfocus=$focusSig\n"
         val existingCount = outDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", true) }?.size ?: 0
         if (metaFile.isFile && runCatching { metaFile.readText() }.getOrNull() == expectedStamp &&
             existingCount == targetImages.size
@@ -135,12 +142,36 @@ object Cross3dgsUndistort {
                     continue
                 }
                 val cam = camsByIdx[im.camera] ?: fallbackCam
-                val (k, dist) = matsByIdx[im.camera] ?: matsByIdx.values.first()
+                val (kCanon, dist) = matsByIdx[im.camera] ?: matsByIdx.values.first()
+                // When FocusIntrinsicsModel recorded per-frame K(D), warp from K_i -> canonical
+                // K_canon in the same Calib3d.undistort pass so every image matches cameras.bin
+                // with zero focus-breathing scale error or VCM principal-point shift.
+                var kPerFrame: Mat? = null
+                val baseIntr = baseByIdx[im.camera]?.intr
+                if (im.hasFocusIntrinsics && baseIntr != null && baseIntr.fx > 10.0 && baseIntr.fy > 10.0) {
+                    val fxs = im.fx / baseIntr.fx
+                    val fys = im.fy / baseIntr.fy
+                    val dcx = im.cx - baseIntr.cx
+                    val dcy = im.cy - baseIntr.cy
+                    val nonTrivial = abs(fxs - 1.0) > 1e-4 || abs(fys - 1.0) > 1e-4 ||
+                        abs(dcx) > 0.05 || abs(dcy) > 0.05
+                    if (nonTrivial && fxs in 0.90..1.10 && fys in 0.90..1.10 &&
+                        abs(dcx) <= 40.0 && abs(dcy) <= 40.0
+                    ) {
+                        kPerFrame = Mat(3, 3, CvType.CV_64F).apply {
+                            put(0, 0, cam.fx * fxs); put(0, 1, 0.0); put(0, 2, cam.cx + dcx)
+                            put(1, 0, 0.0); put(1, 1, cam.fy * fys); put(1, 2, cam.cy + dcy)
+                            put(2, 0, 0.0); put(2, 1, 0.0); put(2, 2, 1.0)
+                        }
+                    }
+                }
+                val kSrc = kPerFrame ?: kCanon
+                val needWarp = cam.hasDistortion || kPerFrame != null
                 val undist = Mat()
                 val finalImg = Mat()
                 try {
-                    if (cam.hasDistortion) {
-                        Calib3d.undistort(src, undist, k, dist)
+                    if (needWarp) {
+                        Calib3d.undistort(src, undist, kSrc, dist, kCanon)
                     } else {
                         src.copyTo(undist)
                     }
@@ -157,8 +188,8 @@ object Cross3dgsUndistort {
                                     } else {
                                         rawMask.copyTo(alignedMask)
                                     }
-                                    val undistMask = if (cam.hasDistortion) {
-                                        Mat().also { Calib3d.undistort(alignedMask, it, k, dist) }
+                                    val undistMask = if (needWarp) {
+                                        Mat().also { Calib3d.undistort(alignedMask, it, kSrc, dist, kCanon) }
                                     } else {
                                         alignedMask
                                     }
@@ -194,7 +225,7 @@ object Cross3dgsUndistort {
                         written++
                     }
                 } finally {
-                    src.release(); undist.release(); finalImg.release()
+                    src.release(); undist.release(); finalImg.release(); kPerFrame?.release()
                 }
             }
         } finally {

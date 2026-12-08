@@ -130,16 +130,35 @@ class ReconstructionService : Service() {
             ).copyInto(camArr, k * 15)
             flags[k] = (if (i.calibrated) 1 else 0) or (if (p != null) 2 else 0)
         }
+        val camByIdx = cams.associateBy { it.index }
         val up = FloatArray(imgs.size * 3)
         imgs.forEachIndexed { k, im -> im.up.copyInto(up, k * 3) }
-        val motion = DoubleArray(imgs.size * 6)
+        // Extended 10-double stride per image:
+        // [time, rsSkew, gx, gy, gz, hasGyro, fxScale, fyScale, dCxPx, dCyPx]
+        // where (fxScale, fyScale, dCxPx, dCyPx) apply FocusIntrinsicsModel K(D) per photo.
+        val motion = DoubleArray(imgs.size * 10)
         imgs.forEachIndexed { k, im ->
             val g = im.gyro
+            val base = camByIdx[im.camera]?.intr
+            var fxScale = 1.0
+            var fyScale = 1.0
+            var dCxPx = 0.0
+            var dCyPx = 0.0
+            if (im.hasFocusIntrinsics && base != null && base.fx > 10.0 && base.fy > 10.0) {
+                val fxs = im.fx / base.fx
+                val fys = im.fy / base.fy
+                val dcx = im.cx - base.cx
+                val dcy = im.cy - base.cy
+                if (fxs in 0.90..1.10 && fys in 0.90..1.10 && kotlin.math.abs(dcx) <= 40.0 && kotlin.math.abs(dcy) <= 40.0) {
+                    fxScale = fxs; fyScale = fys; dCxPx = dcx; dCyPx = dcy
+                }
+            }
             doubleArrayOf(
                 im.timestampNs / 1e9, im.rsSkewNs / 1e9,
                 g?.get(0)?.toDouble() ?: 0.0, g?.get(1)?.toDouble() ?: 0.0, g?.get(2)?.toDouble() ?: 0.0,
                 if (g != null) 1.0 else 0.0,
-            ).copyInto(motion, k * 6)
+                fxScale, fyScale, dCxPx, dCyPx,
+            ).copyInto(motion, k * 10)
         }
         val imageVio = DoubleArray(imgs.size * 16)
         val imageVioFlags = IntArray(imgs.size)

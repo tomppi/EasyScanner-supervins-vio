@@ -3,7 +3,7 @@ package com.tomppi.splatproto
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
-import com.rawmechatronics.easyscanner.NativeLiveTsdf
+import com.rawmechatronics.easyscanner.NativePoissonMesher
 import com.rawmechatronics.easyscanner.SplatExporter
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -44,7 +44,7 @@ import kotlin.math.sqrt
  * 4. **Per-point residual & incidence-angle gating + glare-free HD RGB**: strips grazing rays
  *    (`cos theta < 0.20`) and isolated outliers (`|p2p| > 5 mm`), weights each laser hit by
  *    `cos(incidence)`, and samples laser-glare-free HD RGB from neighboring BA keyframes.
- * 5. **Multi-sweep consensus TSDF + QEF Dual Contouring + island pruning**: integrates weighted
+ * 5. **Weighted Screened Poisson + Kazhdan SurfaceTrimmer density trimming**: integrates weighted
  *    colored laser sweeps + Dense MVS + Cross3DGS surfels into the native off-heap TSDF and
  *    exports metric binary STL (`fused-mesh.stl`), colored mesh PLY (`fused-mesh.ply`), and
  *    merged point cloud (`fused-cloud.ply` + `.splat`).
@@ -3291,6 +3291,16 @@ object LaserMvsFusion {
         preferredVoxelMm: Float = 0.5f,
         splatPly: File? = null,
         generateStl: Boolean = true,
+        allowExistingSplatFallback: Boolean = true,
+        poissonMaxDepth: Int = 9,
+        poissonTrimLevel: Float = 0.50f,
+        poissonSamplesPerNode: Float = 1.5f,
+        poissonPointWeight: Float = 4.0f,
+        poissonDegree: Int = 1,
+        poissonBoundary: Int = NativePoissonMesher.BOUNDARY_NEUMANN,
+        poissonScale: Float = 1.15f,
+        poissonHoleFillRatio: Float = 0.001f,
+        poissonIslandRatio: Float = 0.005f,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): Result {
         onProgress(0.04f, "Loading bundle-adjusted poses…")
@@ -3335,7 +3345,9 @@ object LaserMvsFusion {
         val maxDepthM = max(4.0, spanM * 3.0)
 
         val resolvedSplat = splatPly?.takeIf { it.isFile && it.length() > 0L }
-            ?: File(exports, "splat.ply").takeIf { it.isFile && it.length() > 0L }
+            ?: if (allowExistingSplatFallback) {
+                File(exports, "splat.ply").takeIf { it.isFile && it.length() > 0L }
+            } else null
         val splatSurfels = if (resolvedSplat != null) {
             onProgress(0.32f, "Sampling Cross3DGS surface surfels…")
             readCross3dgsSurfels(resolvedSplat, poses, intr, laserScale, maskViews, voxelM)
@@ -3388,6 +3400,7 @@ object LaserMvsFusion {
         val worldLaserCamC = ArrayList<Float>()
         val worldLaserFallbackN = ArrayList<Float>()
         val worldLaserRgb = ArrayList<Byte>()
+        val worldLaserW = ArrayList<Float>()
         val cleanFrames = ArrayList<LaserFrame>(icpFrames.size)
         val cleanRgbs = ArrayList<ByteArray>(icpFrames.size)
         val cleanWeights = ArrayList<FloatArray>(icpFrames.size)
@@ -3503,6 +3516,7 @@ object LaserMvsFusion {
                     worldLaserCamC.add(camC[0].toFloat()); worldLaserCamC.add(camC[1].toFloat()); worldLaserCamC.add(camC[2].toFloat())
                     worldLaserFallbackN.add(fbNx); worldLaserFallbackN.add(fbNy); worldLaserFallbackN.add(fbNz)
                     worldLaserRgb.add(rb); worldLaserRgb.add(gb); worldLaserRgb.add(bb)
+                    worldLaserW.add(incidenceWeight * 4.5f)
                 }
                 if (kept > 0) {
                     cleanFrames.add(lf.copy(pointsCamM = if (kept == n) keptCam else keptCam.copyOf(kept * 3)))
@@ -3541,39 +3555,75 @@ object LaserMvsFusion {
         val stlFile = File(exports, "fused-mesh.stl")
         val meshPlyFile = File(exports, "fused-mesh.ply")
         var triangles = 0
-        if (generateStl && NativeLiveTsdf.available) {
-            onProgress(0.76f, "Fusing into native TSDF (${String.format("%.2f", voxelMm)} mm voxels)…")
-            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, maxDepthM)
-            try {
+        var finalCellMm = voxelMm
+        if (generateStl && NativePoissonMesher.available) {
+            val laserN = worldLaserXyz.size / 3
+            val mvsN = if (filteredDense.count > 0 && filteredDense.hasNormals) filteredDense.count else 0
+            val splatN = splatSurfels?.count ?: 0
+            val totalN = laserN + mvsN + splatN
+            if (totalN >= 12) {
+                val maxDepth = poissonMaxDepth.coerceIn(5, 12).let { if (totalN > 900_000) min(it, 10) else it }
+                val depth = NativePoissonMesher.depthForVoxel(
+                    spanM = spanM.toFloat(),
+                    targetVoxelM = voxelM,
+                    minDepth = min(6, maxDepth),
+                    maxDepth = maxDepth,
+                    scale = poissonScale,
+                )
+                finalCellMm = NativePoissonMesher.effectiveCellMm(spanM.toFloat(), depth, poissonScale)
+                onProgress(0.76f, "Packing $totalN weighted points (Laser 4.5 / MVS 2.5 / Splat 1.0)…")
+                val packed = FloatArray(totalN * 6)
+                val rgb = ByteArray(totalN * 3)
+                val weights = FloatArray(totalN)
+                var dst = 0
                 // Pass 1: ICP-snapped, incidence-weighted, HD-colored laser sweeps (base weight = 4.5).
-                for (fi in cleanFrames.indices) {
-                    val lf = cleanFrames[fi]
-                    NativeLiveTsdf.nativeIntegrateLaserWeighted(
-                        handle, lf.pose.r, lf.pose.t, lf.pointsCamM, cleanRgbs[fi], cleanWeights[fi], 4.5f,
-                    )
+                for (i in 0 until laserN) {
+                    val i3 = i * 3; val d6 = dst * 6; val d3 = dst * 3
+                    packed[d6] = worldLaserXyz[i3]; packed[d6 + 1] = worldLaserXyz[i3 + 1]; packed[d6 + 2] = worldLaserXyz[i3 + 2]
+                    packed[d6 + 3] = worldLaserNxyz[i3]; packed[d6 + 4] = worldLaserNxyz[i3 + 1]; packed[d6 + 5] = worldLaserNxyz[i3 + 2]
+                    rgb[d3] = worldLaserRgb[i3]; rgb[d3 + 1] = worldLaserRgb[i3 + 1]; rgb[d3 + 2] = worldLaserRgb[i3 + 2]
+                    weights[dst] = if (i < worldLaserW.size) worldLaserW[i] else 4.5f
+                    dst++
                 }
                 // Pass 2: Dense MVS oriented point cloud (metric multi-view surface, weight = 2.5).
-                onProgress(0.84f, "Integrating ${filteredDense.count} MVS points…")
-                if (filteredDense.count > 0 && filteredDense.hasNormals) {
-                    NativeLiveTsdf.nativeIntegrateOrientedPoints(
-                        handle, filteredDense.xyzNxyz, filteredDense.rgb, filteredDense.count, 2.5f,
-                    )
+                if (mvsN > 0) {
+                    System.arraycopy(filteredDense.xyzNxyz, 0, packed, dst * 6, mvsN * 6)
+                    System.arraycopy(filteredDense.rgb, 0, rgb, dst * 3, mvsN * 3)
+                    java.util.Arrays.fill(weights, dst, dst + mvsN, 2.5f)
+                    dst += mvsN
                 }
                 // Pass 3: Trained Cross3DGS opaque surfels (macro gap fill, weight = 1.0).
-                if (splatSurfels != null && splatSurfels.count > 0) {
-                    onProgress(0.89f, "Integrating ${splatSurfels.count} Cross3DGS surfels…")
-                    NativeLiveTsdf.nativeIntegrateOrientedPoints(
-                        handle, splatSurfels.xyzNxyz, splatSurfels.rgb, splatSurfels.count, 1.0f,
-                    )
+                if (splatN > 0 && splatSurfels != null) {
+                    System.arraycopy(splatSurfels.xyzNxyz, 0, packed, dst * 6, splatN * 6)
+                    System.arraycopy(splatSurfels.rgb, 0, rgb, dst * 3, splatN * 3)
+                    java.util.Arrays.fill(weights, dst, dst + splatN, 1.0f)
+                    dst += splatN
                 }
-                onProgress(0.94f, "Extracting sharp-edge Dual Contouring mesh…")
-                var stlTris = NativeLiveTsdf.nativeWriteMeshStlDualContouring(handle, stlFile.absolutePath, true)
-                var plyTris = NativeLiveTsdf.nativeWriteMeshPlyDualContouring(handle, meshPlyFile.absolutePath, true)
-                if (stlTris <= 0) stlTris = NativeLiveTsdf.nativeWriteMeshStl(handle, stlFile.absolutePath, true)
-                if (plyTris <= 0) NativeLiveTsdf.nativeWriteMeshPly(handle, meshPlyFile.absolutePath, true)
+                onProgress(0.84f, "Screened Poisson reconstruction + density trimming (depth $depth)…")
+                val stats = FloatArray(5)
+                val extraParams = NativePoissonMesher.packExtraParams(
+                    scale = poissonScale,
+                    holeFillRatio = poissonHoleFillRatio,
+                    degree = poissonDegree,
+                    boundaryType = poissonBoundary,
+                )
+                val stlTris = NativePoissonMesher.nativeReconstructOriented(
+                    xyzNxyz = packed,
+                    rgb = rgb,
+                    weights = weights,
+                    count = dst,
+                    depth = depth,
+                    samplesPerNode = poissonSamplesPerNode.coerceIn(1f, 40f),
+                    pointWeight = poissonPointWeight.coerceIn(0f, 16f),
+                    trimLevel = poissonTrimLevel.coerceIn(0f, 1f),
+                    islandAreaRatio = poissonIslandRatio.coerceIn(0f, 0.15f),
+                    outStlPath = stlFile.absolutePath,
+                    outPlyPath = meshPlyFile.absolutePath,
+                    toMillimetres = true,
+                    extraParams = extraParams,
+                    outStats5 = stats,
+                )
                 triangles = max(0, stlTris)
-            } finally {
-                NativeLiveTsdf.nativeDestroy(handle)
             }
         }
 
@@ -3602,7 +3652,7 @@ object LaserMvsFusion {
             laserPoints = laserPtCount,
             mvsPoints = filteredDense.count,
             laserScale = laserScale,
-            voxelMm = voxelMm,
+            voxelMm = finalCellMm,
             maskFiltered = maskFiltered,
             vioAnchoredFrames = vioAnchoredCount,
             splatPoints = splatPtCount,
@@ -3622,17 +3672,27 @@ object LaserMvsFusion {
     /**
      * Meshes an editable Z-up binary `.ply` cloud (such as `fused-<scan>.ply` or a user-cropped
      * `fused-<scan>-cropped.ply` saved by SplatViewerActivity) directly into an exact-mm upright
-     * binary `.stl` (and optional colored `.ply` mesh) using NativeLiveTsdf QEF Dual Contouring.
+     * binary `.stl` (and optional colored `.ply` mesh) using [NativePoissonMesher] (Screened
+     * Poisson Surface Reconstruction + Kazhdan SurfaceTrimmer density trimming).
      */
     fun meshFromCloudPly(
         cloudPly: File,
         stlOut: File,
         meshPlyOut: File? = null,
         preferredVoxelMm: Float = 0.6f,
+        poissonMaxDepth: Int = 9,
+        poissonTrimLevel: Float = 0.50f,
+        poissonSamplesPerNode: Float = 1.5f,
+        poissonPointWeight: Float = 4.0f,
+        poissonDegree: Int = 1,
+        poissonBoundary: Int = NativePoissonMesher.BOUNDARY_NEUMANN,
+        poissonScale: Float = 1.15f,
+        poissonHoleFillRatio: Float = 0.001f,
+        poissonIslandRatio: Float = 0.005f,
         onProgress: (Float, String) -> Unit = { _, _ -> },
     ): MeshResult {
         require(cloudPly.isFile && cloudPly.length() > 32L) { "Cloud PLY not found: ${cloudPly.name}" }
-        require(NativeLiveTsdf.available) { "Native TSDF library is unavailable" }
+        require(NativePoissonMesher.available) { "Native Poisson mesher is unavailable" }
 
         onProgress(0.08f, "Reading ${cloudPly.name}…")
         val raw = readParallaxPly(cloudPly, maxPoints = 1_500_000)
@@ -3688,93 +3748,71 @@ object LaserMvsFusion {
             }
         }
 
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
-        val voxelM = voxelMm * 0.001f
-        val maxDepthM = max(4.0, spanM * 3.0)
+        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
+        val maxDepth = poissonMaxDepth.coerceIn(5, 12).let { if (raw.count > 900_000) min(it, 10) else it }
+        val depth = NativePoissonMesher.depthForVoxel(
+            spanM = spanM.toFloat(),
+            targetVoxelM = targetVoxelMm * 0.001f,
+            minDepth = min(6, maxDepth),
+            maxDepth = maxDepth,
+            scale = poissonScale,
+        )
+        val finalCellMm = NativePoissonMesher.effectiveCellMm(spanM.toFloat(), depth, poissonScale)
         stlOut.parentFile?.mkdirs()
         meshPlyOut?.parentFile?.mkdirs()
 
-        onProgress(0.45f, "Integrating into native TSDF (${String.format(Locale.US, "%.2f", voxelMm)} mm voxels)…")
-        val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, maxDepthM)
-        var triangles = 0
         var laserCount = 0
         var mvsCount = 0
         var splatCount = 0
-        try {
-            val wArr = raw.weights
-            val useAuthorityBuckets = wArr != null && wArr.size == raw.count && wArr.any { it > 0f }
-            if (useAuthorityBuckets && wArr != null) {
-                for (i in 0 until raw.count) {
-                    val w = wArr[i]
-                    when {
-                        w >= 3.5f -> laserCount++
-                        w >= 1.8f -> mvsCount++
-                        else -> splatCount++
-                    }
+        val wArr = raw.weights
+        val useAuthorityWeights = wArr != null && wArr.size == raw.count && wArr.any { it > 0f }
+        // Triple-Authority weighted Screened Poisson (Laser 4.5f > Dense MVS 2.5f > Cross3DGS 1.0f).
+        val poissonWeights: FloatArray? = if (useAuthorityWeights) {
+            FloatArray(raw.count) { i ->
+                val w = wArr[i]
+                when {
+                    w >= 3.5f -> { laserCount++; 4.5f }
+                    w >= 1.8f -> { mvsCount++; 2.5f }
+                    else -> { splatCount++; 1.0f }
                 }
-                val laserXyz = if (laserCount > 0) FloatArray(laserCount * 6) else FloatArray(0)
-                val laserRgb = if (laserCount > 0) ByteArray(laserCount * 3) else ByteArray(0)
-                val mvsXyz = if (mvsCount > 0) FloatArray(mvsCount * 6) else FloatArray(0)
-                val mvsRgb = if (mvsCount > 0) ByteArray(mvsCount * 3) else ByteArray(0)
-                val splatXyz = if (splatCount > 0) FloatArray(splatCount * 6) else FloatArray(0)
-                val splatRgb = if (splatCount > 0) ByteArray(splatCount * 3) else ByteArray(0)
-                var li = 0; var mi = 0; var si = 0
-                for (i in 0 until raw.count) {
-                    val fo = i * 6; val co = i * 3
-                    val w = wArr[i]
-                    when {
-                        w >= 3.5f -> {
-                            System.arraycopy(xyzNxyz, fo, laserXyz, li * 6, 6)
-                            System.arraycopy(raw.rgb, co, laserRgb, li * 3, 3)
-                            li++
-                        }
-                        w >= 1.8f -> {
-                            System.arraycopy(xyzNxyz, fo, mvsXyz, mi * 6, 6)
-                            System.arraycopy(raw.rgb, co, mvsRgb, mi * 3, 3)
-                            mi++
-                        }
-                        else -> {
-                            System.arraycopy(xyzNxyz, fo, splatXyz, si * 6, 6)
-                            System.arraycopy(raw.rgb, co, splatRgb, si * 3, 3)
-                            si++
-                        }
-                    }
-                }
-                // Triple-Authority weighted integration (Plug-in #1 & P1-16):
-                // Laser (4.5f) > Dense MVS (2.5f) > Cross3DGS surfels (1.0f).
-                if (laserCount > 0) {
-                    onProgress(0.50f, "Integrating $laserCount laser points (weight 4.5)…")
-                    NativeLiveTsdf.nativeIntegrateOrientedPoints(handle, laserXyz, laserRgb, laserCount, 4.5f)
-                }
-                if (mvsCount > 0) {
-                    onProgress(0.62f, "Integrating $mvsCount MVS points (weight 2.5)…")
-                    NativeLiveTsdf.nativeIntegrateOrientedPoints(handle, mvsXyz, mvsRgb, mvsCount, 2.5f)
-                }
-                if (splatCount > 0) {
-                    onProgress(0.72f, "Integrating $splatCount splat surfels (weight 1.0)…")
-                    NativeLiveTsdf.nativeIntegrateOrientedPoints(handle, splatXyz, splatRgb, splatCount, 1.0f)
-                }
-            } else {
-                NativeLiveTsdf.nativeIntegrateOrientedPoints(handle, xyzNxyz, raw.rgb, raw.count, 3.0f)
             }
-            onProgress(0.80f, "Extracting sharp-edge Dual Contouring STL…")
-            var stlTris = NativeLiveTsdf.nativeWriteMeshStlDualContouring(handle, stlOut.absolutePath, true)
-            if (stlTris <= 0) stlTris = NativeLiveTsdf.nativeWriteMeshStl(handle, stlOut.absolutePath, true)
-            if (meshPlyOut != null) {
-                var plyTris = NativeLiveTsdf.nativeWriteMeshPlyDualContouring(handle, meshPlyOut.absolutePath, true)
-                if (plyTris <= 0) NativeLiveTsdf.nativeWriteMeshPly(handle, meshPlyOut.absolutePath, true)
-            }
-            triangles = max(0, stlTris)
-        } finally {
-            NativeLiveTsdf.nativeDestroy(handle)
-        }
+        } else null
+
+        val trimLabel = if (poissonTrimLevel <= 0.001f) "watertight" else "trim %.2f".format(Locale.US, poissonTrimLevel)
+        onProgress(0.55f, "Screened Poisson (d=$depth, $trimLabel, ${raw.count} pts)…")
+        val stats = FloatArray(5)
+        val extraParams = NativePoissonMesher.packExtraParams(
+            scale = poissonScale,
+            holeFillRatio = poissonHoleFillRatio,
+            degree = poissonDegree,
+            boundaryType = poissonBoundary,
+        )
+        val triangles = max(
+            0,
+            NativePoissonMesher.nativeReconstructOriented(
+                xyzNxyz = xyzNxyz,
+                rgb = if (meshPlyOut != null) raw.rgb else null,
+                weights = poissonWeights,
+                count = raw.count,
+                depth = depth,
+                samplesPerNode = poissonSamplesPerNode.coerceIn(1f, 40f),
+                pointWeight = poissonPointWeight.coerceIn(0f, 16f),
+                trimLevel = poissonTrimLevel.coerceIn(0f, 1f),
+                islandAreaRatio = poissonIslandRatio.coerceIn(0f, 0.15f),
+                outStlPath = stlOut.absolutePath,
+                outPlyPath = meshPlyOut?.absolutePath,
+                toMillimetres = true,
+                extraParams = extraParams,
+                outStats5 = stats,
+            ),
+        )
         onProgress(1.0f, "STL mesh ready ($triangles triangles)")
         return MeshResult(
             stlFile = stlOut,
             meshPlyFile = meshPlyOut?.takeIf { it.isFile && it.length() > 0L },
             triangles = triangles,
             inputPoints = raw.count,
-            voxelMm = voxelMm,
+            voxelMm = finalCellMm,
             laserPoints = laserCount,
             mvsPoints = mvsCount,
             splatPoints = splatCount,

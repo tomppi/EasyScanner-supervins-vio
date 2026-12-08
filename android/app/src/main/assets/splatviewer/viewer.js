@@ -584,7 +584,9 @@ function qFromBasis(r, u, b) {
 
 function orientationFromYawPitch(yaw, pitch, worldUp) {
     const cp = Math.cos(pitch);
-    const back = new Vector3(Math.sin(yaw) * cp, Math.sin(pitch), Math.cos(yaw) * cp).normalize();
+    const back = (Math.abs(worldUp.z) > 0.5)
+        ? new Vector3(Math.sin(yaw) * cp, -Math.cos(yaw) * cp, Math.sin(pitch)).normalize()
+        : new Vector3(Math.sin(yaw) * cp, Math.sin(pitch), Math.cos(yaw) * cp).normalize();
     const forward = back.clone().multiplyScalar(-1);
     const right = new Vector3().crossVectors(forward, worldUp).normalize();
     const up = new Vector3().crossVectors(right, forward).normalize();
@@ -1328,7 +1330,11 @@ async function main() {
         }, false);
     }
     const camera = new PerspectiveCamera(60, viewWidth / Math.max(1, viewHeight), 0.001, 100000);
-    camera.up.set(0, -1, 0);
+    if (params.get('up') === 'z') {
+        camera.up.set(0, 0, 1);
+    } else {
+        camera.up.set(0, -1, 0);
+    }
 
     const framed = bounds && isFinite(bounds.radius) && bounds.radius > 0;
     const center = framed ? new Vector3(bounds.cx, bounds.cy, bounds.cz) : new Vector3(0, 0, 0);

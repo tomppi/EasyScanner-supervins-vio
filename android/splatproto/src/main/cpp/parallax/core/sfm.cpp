@@ -174,7 +174,7 @@ public:
                 const auto& corners = im.markers.at(mid);
                 std::vector<cv::Point2f> px(corners.begin(), corners.end());
                 std::vector<cv::Point2d> norm;
-                undistortKeypoints(s_.cameras[im.camera], px, norm);
+                undistortKeypoints(imageCamera(s_, im), px, norm);
                 for (int c = 0; c < 4; ++c) {
                     const int kpIdx = int(im.pixels.size());
                     im.pixels.push_back(corners[c]);
@@ -264,7 +264,7 @@ public:
             for (auto& tr : s_.tracks) tr.point = -1;
             s_.cameras = s_.priors;
             for (auto& im : s_.images) {
-                undistortKeypoints(s_.cameras[im.camera], im.pixels, im.normalized);
+                undistortKeypoints(imageCamera(s_, im), im.pixels, im.normalized);
             }
             if (reconstructFromVio()) {
                 usedVio_ = true;
@@ -608,7 +608,7 @@ private:
             kp.push_back(k);
         }
         if (obj.size() < 20) return false;
-        const double f = s_.cameras[im.camera].fx;
+        const double f = imageCamera(s_, im).fx;
         cv::Mat rvec, tvec, inl;
         // Minimal P3P hypotheses inside RANSAC, then Levenberg-Marquardt on the inliers.
         if (!cv::solvePnPRansac(obj, img, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec, false, 2000,
@@ -690,7 +690,7 @@ private:
             // intrinsics, or later registrations would use the initial calibration.
             cv::parallel_for_(cv::Range(0, int(s_.images.size())), [&](const cv::Range& rg) {
                 for (int i = rg.start; i < rg.end; ++i)
-                    undistortKeypoints(s_.cameras[s_.images[i].camera], s_.images[i].pixels, s_.images[i].normalized);
+                    undistortKeypoints(imageCamera(s_, s_.images[i]), s_.images[i].pixels, s_.images[i].normalized);
             });
         }
         filterPoints(false);
@@ -845,7 +845,7 @@ double estimateMarkerScale(const State& s, std::string& log) {
             for (int i : kv.second) {
                 const Image& im = s.images[i];
                 std::vector<cv::Point2d> n;
-                undistortKeypoints(s.cameras[im.camera], {im.markers.at(kv.first)[c]}, n);
+                undistortKeypoints(imageCamera(s, im), {im.markers.at(kv.first)[c]}, n);
                 for (int k = 0; k < 4; ++k) {
                     const double p0 = k < 3 ? im.R(0, k) : im.t[0], p1 = k < 3 ? im.R(1, k) : im.t[1],
                                  p2 = k < 3 ? im.R(2, k) : im.t[2];

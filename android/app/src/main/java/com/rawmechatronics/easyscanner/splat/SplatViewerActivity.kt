@@ -308,10 +308,14 @@ class SplatViewerActivity : ComponentActivity() {
 
     private fun viewerUrl(viewFile: File, displayTitle: String, startCrop: Boolean): String {
         val cropParam = if (startCrop) "&crop=1" else ""
+        // Trained Cross3DGS Gaussian .ply files are Z-up verbatim; non-Gaussian .ply point clouds
+        // are pre-converted to Y-down .splat caches.
+        val upParam = if (viewFile.extension.lowercase() == "ply" && SplatLibrary.isGaussianSplat(viewFile)) "&up=z" else ""
         return "https://" + WebViewAssetLoader.DEFAULT_DOMAIN + "/assets/splatviewer/index.html" +
             "?splat=/splats/" + android.net.Uri.encode(viewFile.name) +
             "&name=" + android.net.Uri.encode(displayTitle) +
             cropParam +
+            upParam +
             "&v=" + System.currentTimeMillis()
     }
 

@@ -1058,7 +1058,8 @@ void Estimator::vector2double()
     }
 
     VectorXd dep = f_manager.getDepthVector();
-    for (int i = 0; i < f_manager.getFeatureCount(); i++)
+    const int n_feat = std::min(f_manager.getFeatureCount(), NUM_OF_F);
+    for (int i = 0; i < n_feat; i++)
         para_Feature[i][0] = dep(i);
 
     para_Td[0][0] = td;
@@ -1147,7 +1148,8 @@ void Estimator::double2vector()
     }
 
     VectorXd dep = f_manager.getDepthVector();
-    for (int i = 0; i < f_manager.getFeatureCount(); i++)
+    const int n_feat = std::min(f_manager.getFeatureCount(), NUM_OF_F);
+    for (int i = 0; i < n_feat; i++)
         dep(i) = para_Feature[i][0];
     f_manager.setDepth(dep);
 
@@ -1533,7 +1535,13 @@ void Estimator::optimization()
     }
     vector2double();
 
-    ceres::Problem problem;
+    if (!ceres_context_)
+    {
+        ceres_context_.reset(ceres::Context::Create());
+    }
+    ceres::Problem::Options problem_options;
+    problem_options.context = ceres_context_.get();
+    ceres::Problem problem(problem_options);
     ceres::LossFunction *loss_function;
     // loss_function = NULL;
     loss_function = new ceres::HuberLoss(1.0);
@@ -1703,6 +1711,8 @@ void Estimator::optimization()
             continue;
 
         ++feature_index;
+        if (feature_index >= NUM_OF_F)
+            break;
 
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
 
@@ -1806,7 +1816,7 @@ void Estimator::optimization()
                 if (!it_per_id.isUsableForOpt())
                     continue;
                 ++f_idx;
-                if (laser_factor_cnt >= kMaxLaserFactors)
+                if (f_idx >= NUM_OF_F || laser_factor_cnt >= kMaxLaserFactors)
                     break;
 
                 const double inv_dep = para_Feature[f_idx][0];
@@ -1977,6 +1987,8 @@ void Estimator::optimization()
                     continue;
 
                 ++feature_index;
+                if (feature_index >= NUM_OF_F)
+                    break;
 
                 int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
                 if (imu_i != 0)
@@ -2028,7 +2040,7 @@ void Estimator::optimization()
         ROS_DEBUG("pre marginalization %f ms", t_pre_margin.toc());
 
         TicToc t_margin;
-        marginalization_info->marginalize(ceres_num_threads_ <= 1);
+        marginalization_info->marginalize(ceres_num_threads_);
         ROS_DEBUG("marginalization %f ms", t_margin.toc());
 
         std::unordered_map<long, double *> addr_shift;
@@ -2083,7 +2095,7 @@ void Estimator::optimization()
 
             TicToc t_margin;
             ROS_DEBUG("begin marginalization");
-            marginalization_info->marginalize(ceres_num_threads_ <= 1);
+            marginalization_info->marginalize(ceres_num_threads_);
             ROS_DEBUG("end marginalization, %f ms", t_margin.toc());
 
             std::unordered_map<long, double *> addr_shift;

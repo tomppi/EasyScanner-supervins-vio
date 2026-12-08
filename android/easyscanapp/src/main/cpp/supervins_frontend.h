@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -101,12 +102,21 @@ public:
   const std::vector<std::vector<float>> &prevDesc() const { return prev_desc_; }
 
 private:
+  float historicalInlierRate() const {
+    if (inlier_rate_hist_.empty()) return 0.90f;
+    float sum = 0.0f;
+    for (float r : inlier_rate_hist_) sum += r;
+    return sum / static_cast<float>(inlier_rate_hist_.size());
+  }
+
   CameraModel cam_;
   cv::Mat prev_gray_;
   std::vector<cv::Mat> prev_pyr_;
+  int prev_pyr_max_level_ = 0;
   double prev_ts_ = -1.0;
   int next_id_ = 1;
-  float inlier_hist_ = 1.0f;
+  std::deque<float> inlier_rate_hist_;
+  static constexpr size_t kInlierHistWindow = 15;
   int log_counter_ = 0;
   int last_tracked_ = 0;
   int last_total_ = 0;

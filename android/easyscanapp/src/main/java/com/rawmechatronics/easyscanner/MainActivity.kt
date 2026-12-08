@@ -2884,7 +2884,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun shouldKeepVioStopped(): Boolean =
         fullRigCalibActive ||
             (!expert && readiness.isCalibStep(wizard.step) && !planeRefitMarksRequested) ||
-            (!expert && wizard.step == Step.DONE && (lastCaptureKind == Step.LASER_ONLY || lastCaptureKind == Step.SPLAT))
+            (!expert && wizard.step == Step.DONE && (lastCaptureKind == Step.LASER_ONLY || lastCaptureKind == Step.SPLAT || lastCaptureKind == Step.FUSION))
 
     /**
      * Fully tears down VIO (SuperPoint/LightGlue NPU, Ceres, 480 Hz IMU, loop closer) once a
@@ -3443,7 +3443,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val minCm = (targetCm - tolCm).coerceAtLeast(8)
         val maxCm = targetCm + tolCm
         val suppressLaser = shouldSuppressLaser()
-        val gateOn = !suppressLaser && st.captureRangeEnabled && st.manualFocus && (laserEnabled() || ev.source == "board")
+        val gateOn = !suppressLaser && st.captureRangeEnabled && (st.focusMode == AppSettings.FocusMode.LOCKED && st.manualFocus) && (laserEnabled() || ev.source == "board")
         val distCm = if (ev.distanceMm.isFinite()) (ev.distanceMm / 10.0).roundToInt() else -1
         val activeCapture = !userPausedScan && (processor.recordingActive || scanOn || rangePausedByApp)
         val nowMs = android.os.SystemClock.elapsedRealtime()
@@ -6615,7 +6615,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 it.onStillFailed()
             }
             if (splatSession == null) processor.splatAutoCaptureHook = null
+            camera.clearLiveLaserFocus()
             camera.setStills(emptyList())
+            processor.resetRangeGate()
+            scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
             ensureLaserOn()
             syncSplatCameraMode()
             processor.recordingActive = true
@@ -6721,8 +6724,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     fusionStillSession = SplatCaptureSession(dir)
                     camera.setStills(stillSizes)
                     attachFusionStillAutoCaptureHook()
+                    status("Pass 1/2: Turn laser OFF — capture clean 360° Splat photos")
+                } else {
+                    Log.w(TAG, "Fusion start: no supported JPEG still sizes for camera ${inf.id}")
+                    Toast.makeText(this, "No high-res photo resolution available for Fusion Pass 1", Toast.LENGTH_LONG).show()
+                    processor.recordingActive = false
+                    endPhotos()
+                    processor.command(Cmd.PHOTOS_STOP)
+                    renderWizard()
+                    return@startPhotos
                 }
-                status("Pass 1/2: Turn laser OFF — capture clean 360° Splat photos")
             }
             setFusionPreviewVisible(true, reset = true)
             if (laserOnly) {
@@ -6739,7 +6750,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.splatAutoCaptureHook = { pose ->
             val fs = fusionStillSession
             if (fs != null && fusionPass == FusionPass.PHOTOS && processor.recordingActive && !rangePausedByApp &&
-                fs.shouldAutoCapture(android.os.SystemClock.elapsedRealtime(), pose)
+                fs.shouldAutoCapture(
+                    android.os.SystemClock.elapsedRealtime(),
+                    pose,
+                    speedMS = processor.lastVioSpeedMS,
+                    omegaDegS = processor.lastVioOmegaDegS,
+                )
             ) {
                 camera.captureStill()
             }
@@ -6759,6 +6775,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val fs = fusionStillSession
         val camId = info?.id ?: "0"
         val savedFilesDir = filesDir
+        val focusModelSnap = processor.focusIntrinsicsModel
+        val stNow = settings ?: AppSettings.load(this)
+        val liveCnnHandled = (processor.isLiveLaserCnnActive || processor.lastLaserCnnActive) &&
+            !File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory
+        val useCnnPost = stNow.laserCnnPostProcess && !liveCnnHandled
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val allowVioLoopPolish = !::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF
@@ -6768,12 +6789,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
+        // Fusion capture is finished — tear down VIO immediately so Done screen uses zero NPU/CPU/IMU.
+        stopVioAfterFinishedScan()
         val recFlushed = endPhotos()
         processor.command(Cmd.PHOTOS_STOP) {
             Thread({
                 recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
                 if (hasSeedCloud) {
                     runCatching { stereoDepth.exportSeedCloudPly(File(dir, "stereo_init.ply")) }
+                }
+                runCatching {
+                    val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
+                    if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
                 }
                 if (fs != null && fs.savedCount > 0) {
                     val liveIntr = runCatching {
@@ -6789,15 +6816,34 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             markerSizeMm = activeMarkerMm,
                             trackingMode = activeTrackMode,
                             cameras = camSpecs,
+                            focusModel = focusModelSnap,
                         )
                     }
                 }
-                if (allowVioLoopPolish) {
+                val vioPolish = if (allowVioLoopPolish) {
                     runCatching {
                         VioLoopTrajectoryPolisher.polishSession(dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace)
+                    }.getOrNull()
+                } else null
+                val cnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
+                    runCatching {
+                        LaserCnnPostProcessor.refineSession(applicationContext, dir) { _, _, msg ->
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed && exporting == dir) {
+                                    copyNote = msg
+                                    renderWizard()
+                                }
+                            }
+                        }
+                    }.getOrNull()
+                } else null
+                val extraNote = buildString {
+                    if (vioPolish != null) append("\n").append(vioPolish.summary())
+                    if (cnnReport != null && cnnReport.processedFrames > 0) {
+                        append("\nLaser CNN (${cnnReport.backend}): kept ${cnnReport.keptPoints}/${cnnReport.inputPoints} pts")
                     }
                 }
-                runOnUiThread { exportSession(dir) }
+                runOnUiThread { exportSession(dir, extraNote) }
             }, "es-fusion-finish").start()
         }
         copied = null
@@ -7054,7 +7100,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun attachSplatAutoCaptureHook() {
         processor.splatAutoCaptureHook = { pose ->
             val s = splatSession
-            if (s != null && s.shouldAutoCapture(android.os.SystemClock.elapsedRealtime(), pose)) {
+            if (s != null && s.shouldAutoCapture(
+                    android.os.SystemClock.elapsedRealtime(),
+                    pose,
+                    speedMS = processor.lastVioSpeedMS,
+                    omegaDegS = processor.lastVioOmegaDegS,
+                )
+            ) {
                 camera.captureStill()
             }
         }
@@ -7089,6 +7141,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val hasSeedCloud = stereoDepth.seedCloudSize() > 0
         val rigBaselineMm = stereoRig?.baselineMm
         val savedFilesDir = filesDir
+        val focusModelSnap = processor.focusIntrinsicsModel
 
         // Standalone Splat-Only scan is finished — tear down VIO immediately to free NPU/CPU/IMU resources.
         stopVioAfterFinishedScan()
@@ -7116,6 +7169,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val f = File(savedFilesDir, "live_intrinsics.json")
                     if (f.isFile) f.readText() else null
                 }.getOrNull()
+                runCatching {
+                    val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
+                    if (fcFile.isFile) fcFile.copyTo(File(s.sessionDir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
+                }
                 val camSpecs = buildSplatCameraSpecs(s, liveIntr)
                 runCatching {
                     s.writeManifest(
@@ -7124,6 +7181,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         markerSizeMm = activeMarkerMm,
                         trackingMode = activeTrackMode,
                         cameras = camSpecs,
+                        focusModel = focusModelSnap,
                     )
                 }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
 
@@ -7358,16 +7416,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
-    private fun exportSession(dir: File) = Thread {
+    private fun exportSession(dir: File, extraNote: String = "") = Thread {
         val res = runCatching { SessionExport.copyToDownloads(this, dir) }
         runOnUiThread {
             // a later Finish owns the Saved step now
             if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
             copied = res.getOrNull()
             copyNote = res.fold(
-                { savedText(it) },
+                { savedText(it) + extraNote },
                 // the core leaves no session behind when nothing was captured
-                { if (dir.exists()) getString(R.string.done_failed, it.message, dir.absolutePath) else getString(R.string.done_empty) },
+                { if (dir.exists()) getString(R.string.done_failed, it.message, dir.absolutePath) + extraNote else getString(R.string.done_empty) },
             )
             renderWizard()
         }

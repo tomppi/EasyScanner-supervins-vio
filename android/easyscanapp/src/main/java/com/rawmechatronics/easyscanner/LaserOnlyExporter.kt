@@ -13,8 +13,8 @@ import kotlin.math.min
  * Exports a finished Laser-Only capture session directly into:
  * 1. A metric binary PLY point cloud (`laser-only.ply`, millimetres) in the session folder,
  * 2. A CloudView `.splat` preview in `filesDir/splats/laser-only-<id>.splat`, and
- * 3. A metric binary STL mesh (`filesDir/scans/laser-only-<id>.stl`, 1.0 mm TSDF voxels)
- *    ready to send straight to TrioSlicer's build plate without running photogrammetry.
+ * 3. A metric binary STL mesh (`filesDir/scans/laser-only-<id>.stl`) built via native
+ *    Screened Poisson Surface Reconstruction with density trimming, ready for TrioSlicer's build plate.
  */
 object LaserOnlyExporter {
     private const val TAG = "LaserOnlyExporter"
@@ -230,10 +230,15 @@ object LaserOnlyExporter {
         } else planeRefinedFrames
 
         val worldXyzM = ArrayList<Float>(activeFrames.size * 300)
+        val worldCamM = ArrayList<Float>(activeFrames.size * 300)
         var minZ = Float.POSITIVE_INFINITY
         var maxZ = Float.NEGATIVE_INFINITY
         for (f in activeFrames) {
             val pts = f.pointsCamM
+            val camWorld = f.pose.cameraToWorld(0.0, 0.0, 0.0)
+            val cx = camWorld[0].toFloat()
+            val cy = camWorld[1].toFloat()
+            val cz = camWorld[2].toFloat()
             var i = 0
             while (i + 2 < pts.size) {
                 val wp = f.pose.cameraToWorld(pts[i].toDouble(), pts[i + 1].toDouble(), pts[i + 2].toDouble())
@@ -242,6 +247,7 @@ object LaserOnlyExporter {
                 val wz = wp[2].toFloat()
                 if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
                     worldXyzM.add(wx); worldXyzM.add(wy); worldXyzM.add(wz)
+                    worldCamM.add(cx); worldCamM.add(cy); worldCamM.add(cz)
                     if (wz < minZ) minZ = wz
                     if (wz > maxZ) maxZ = wz
                 }
@@ -258,26 +264,40 @@ object LaserOnlyExporter {
         val splatFile = File(splatsDir, "laser-only-${sessionDir.name}.splat")
         val splatOk = runCatching { SplatExporter.convert(plyFile, splatFile, voxelMm = 0f) > 0 }.getOrDefault(false)
 
-        val spanM = robustSpanMetres(worldXyzM)
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 320.0).toFloat()).coerceIn(0.8f, 4.0f)
-        val voxelM = voxelMm * 0.001f
+        val spanM = robustSpanMetres(worldXyzM).toFloat()
+        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 320.0).toFloat()).coerceIn(0.5f, 4.0f)
+        val maxDepth = if (preferredVoxelMm <= 0.6f) 10 else 9
+        val depth = NativePoissonMesher.depthForVoxel(
+            spanM = spanM,
+            targetVoxelM = targetVoxelMm * 0.001f,
+            minDepth = 7,
+            maxDepth = maxDepth,
+        )
+        val voxelMm = NativePoissonMesher.effectiveCellMm(spanM, depth)
         val scansDir = File(filesDir, "scans").apply { mkdirs() }
         val stlOut = File(scansDir, "laser-only-${sessionDir.name}.stl")
         var triangles = 0
-        if (NativeLiveTsdf.available) {
-            val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 262144, max(4.0, spanM * 3.0))
-            try {
-                for (f in activeFrames) {
-                    NativeLiveTsdf.nativeIntegrateLaser(handle, f.pose.r, f.pose.t, f.pointsCamM, 12.0f)
-                }
-                var tris = NativeLiveTsdf.nativeWriteMeshStlDualContouring(handle, stlOut.absolutePath, true)
-                if (tris <= 0) {
-                    tris = NativeLiveTsdf.nativeWriteMeshStl(handle, stlOut.absolutePath, true)
-                }
-                triangles = max(0, tris)
-            } finally {
-                NativeLiveTsdf.nativeDestroy(handle)
-            }
+        if (NativePoissonMesher.available && ptCount >= 12) {
+            onStatus?.invoke("Screened Poisson meshing (depth $depth, $ptCount pts)…")
+            val stats = FloatArray(5)
+            val tris = NativePoissonMesher.nativeReconstructFromCameraPoints(
+                worldXyz = worldXyzM.toFloatArray(),
+                camCenters = worldCamM.toFloatArray(),
+                rgb = null,
+                weights = null,
+                count = ptCount,
+                depth = depth,
+                samplesPerNode = 2.0f,
+                pointWeight = 4.0f,
+                trimLevel = 0.65f,
+                islandAreaRatio = 0.005f,
+                outStlPath = stlOut.absolutePath,
+                outPlyPath = null,
+                toMillimetres = true,
+                extraParams = null,
+                outStats5 = stats,
+            )
+            triangles = max(0, tris)
         }
 
         val poseSource = when {
@@ -286,7 +306,7 @@ object LaserOnlyExporter {
             else -> "board+vio"
         }
         runCatching {
-            Log.i(TAG, "exported ${sessionDir.name}: frames=${activeFrames.size} pts=$ptCount tris=$triangles voxel=${voxelMm}mm ($poseSource)")
+            Log.i(TAG, "exported ${sessionDir.name}: frames=${activeFrames.size} pts=$ptCount tris=$triangles poissonDepth=$depth cell=${String.format(java.util.Locale.US, "%.2f", voxelMm)}mm ($poseSource)")
         }
         return Result(
             plyFile = plyFile,

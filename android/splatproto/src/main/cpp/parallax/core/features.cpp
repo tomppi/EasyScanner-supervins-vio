@@ -84,7 +84,7 @@ bool extractFeatures(State& s, int imageIndex) {
     // Randomised kd-trees (Muja & Lowe), built once per image and shared by all its pairs.
     if (desc.rows >= 8) im.index = std::make_shared<cv::flann::Index>(im.descriptors, cv::flann::KDTreeIndexParams(4));
     im.track.assign(kps.size(), -1);
-    undistortKeypoints(s.cameras[im.camera], im.pixels, im.normalized);
+    undistortKeypoints(imageCamera(s, im), im.pixels, im.normalized);
     return true;
 }
 

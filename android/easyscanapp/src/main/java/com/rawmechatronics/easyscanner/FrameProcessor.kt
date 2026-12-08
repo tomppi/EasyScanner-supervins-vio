@@ -153,6 +153,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastVioPose16: DoubleArray? = null
     /** Latest camera-frame angular velocity (rad/s) from 480 Hz IMU for HD still rolling-shutter BA. */
     @Volatile var lastVioOmegaCam: FloatArray? = null
+    /** Latest linear speed (m/s) & angular speed (deg/s) for HD photo motion-blur gating. */
+    @Volatile var lastVioSpeedMS: Double = Double.NaN
+    @Volatile var lastVioOmegaDegS: Double = Double.NaN
     /** Thread-safe 64-slot ring buffer of `(tsNs, activePose16, omegaCam3)` for exact-timestamp still lookup. */
     private val poseOmegaRing = PoseOmegaRing(64)
     private var lastRecordedTagMode: TagTracker.Mode? = null
@@ -615,6 +618,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     init {
         handler.post {
             try {
+                // Keep the 60 Hz laser tracker / triangulator on the highest-clock PRIME core
+                // (e.g. Fold5 cpu7 @ 3.36 GHz) so its URGENT_DISPLAY priority never preempts
+                // 4-thread Ceres on the 4 BIG cores.
+                if (NativeLib.hasSuperVins) {
+                    runCatching { NativeLib.nativePinCurrentThreadToPrime("es-proc") }
+                }
                 handle = NativeLib.nativeCreate(filesDir)
                 if (handle != 0L) {
                     val msg = NativeLib.nativeCommand(handle, Cmd.SKIP_BOARD.code, if (desiredSkipBoard) "1" else "0")
@@ -875,9 +884,19 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 frameVelCamFloat[0] = frameVelCam[0].toFloat()
                 frameVelCamFloat[1] = frameVelCam[1].toFloat()
                 frameVelCamFloat[2] = frameVelCam[2].toFloat()
+                lastVioSpeedMS = kotlin.math.sqrt(
+                    frameVelCam[0] * frameVelCam[0] + frameVelCam[1] * frameVelCam[1] + frameVelCam[2] * frameVelCam[2],
+                )
+                lastVioOmegaDegS = Math.toDegrees(
+                    kotlin.math.sqrt(
+                        frameOmegaCam[0] * frameOmegaCam[0] + frameOmegaCam[1] * frameOmegaCam[1] + frameOmegaCam[2] * frameOmegaCam[2],
+                    ),
+                )
             } else {
                 frameOmegaCamFloat.fill(0f)
                 frameVelCamFloat.fill(0f)
+                lastVioSpeedMS = Double.NaN
+                lastVioOmegaDegS = Double.NaN
             }
             val wideSkewNs = rollingShutterSkewNsProvider?.invoke() ?: 0L
             val wideSkewSec = if (wideSkewNs in 1_000_000L..40_000_000L) wideSkewNs * 1e-9 else 0.0

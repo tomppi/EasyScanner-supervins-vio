@@ -21,6 +21,7 @@
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
+#include "cpu_topology.h"
 #include "supervins/estimator/estimator.h"
 #include "supervins/estimator/parameters.h"
 #include "supervins/utility/landmark_quality.h"
@@ -263,6 +264,8 @@ constexpr int STEREO_LK_WIN = 15;
 constexpr int STEREO_LK_LEVELS = 3;
 
 void stereoWorkerLoop(VioState *st) {
+  // Runs during vio-vis's 15 ms QNN-HTP wait; pin to PRIME so it never preempts Ceres on BIG cores.
+  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::PRIME, "vio-stereo", -4);
   for (;;) {
     cv::Mat g0, g1;
     {
@@ -344,6 +347,9 @@ void stereoWorkerLoop(VioState *st) {
 }
 
 void backendWorkerLoop(VioState *st) {
+  // Pin BEFORE Estimator::optimization() creates its persistent ceres::Context ThreadPool and
+  // marginalize() spawns worker pthreads so all 4 solver threads run 1:1 on the 4 BIG cores.
+  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG, "vio-backend", -4);
   for (;;) {
     BackendJob job;
     {
@@ -746,10 +752,12 @@ bool loadImuBiasPrior(
 }
 
 bool buildSystem(VioState *st, const std::string &config_dir) {
-  // Cap OpenCV's internal thread pool so remap/PyrLK don't oversubscribe cores against Ceres + Rayon.
+  // When VIO frontend/stereo run on a dedicated single PRIME core (e.g. Fold5 cpu7 @ 3.36 GHz),
+  // keep OpenCV single-threaded so remap/PyrLK run inline with zero worker-thread contention.
+  const int cv_target_threads = (supervins::cachedCpuTopology().prime.size() == 1) ? 1 : 2;
   const int prev_cv_threads = cv::getNumThreads();
-  if (prev_cv_threads > 2 || prev_cv_threads <= 0) {
-    cv::setNumThreads(2);
+  if (prev_cv_threads != cv_target_threads) {
+    cv::setNumThreads(cv_target_threads);
   }
   supervins::SuperVinsConfig cfg;
   if (!supervins::loadSuperVinsConfigFromDir(config_dir, cfg)) {
@@ -795,6 +803,7 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
       sp_loop_lightglue_match, sp_loop_lightglue_ready, cfg.fx);
   supervins::setTrackCaps(cfg.max_cnt, (float)cfg.min_dist);
   supervins::setRansacThresholdPx((float)cfg.ransac_reproj_px);
+  sp_lightglue_set_vio_threshold(cfg.matcher_threshold);
   st->est = std::move(est);
   st->current_td = cfg.td;
   st->R_IC = cfg.R_IC;
@@ -974,6 +983,11 @@ static jboolean feedFrameInternal(
     jdouble ts, jdouble cam1DtSec,
     jdouble cam1FxScale, jdouble cam1FyScale, jdouble cam1DCxPx, jdouble cam1DCyPx,
     jfloatArray kpJ, jfloatArray descJ) {
+  thread_local bool t_vis_pinned = false;
+  if (!t_vis_pinned) {
+    t_vis_pinned = true;
+    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::PRIME, "vio-vis", -4);
+  }
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || st->shutting_down.load(std::memory_order_relaxed) || !std::isfinite(ts)) return JNI_FALSE;
   if (!gray0J || env->GetArrayLength(gray0J) != CAM_W * CAM_H) return JNI_FALSE;
@@ -1142,11 +1156,34 @@ static jboolean feedFrameInternal(
         std::vector<int> cand_ids;
         std::vector<cv::Point2f> pts_r0;
         std::vector<cv::Point2f> pts_r1;
+        std::vector<cv::Point2f> pts_r1_seed;
         if (!stereo_motion_too_fast) {
           cand_ids.reserve(packet.size());
           pts_r0.reserve(packet.size());
           pts_r1.reserve(packet.size());
+          pts_r1_seed.reserve(packet.size());
         }
+
+        // Compute median rectified scene depth from active Ceres landmarks so even brand-new
+        // stereo points start near true close-range disparity (~20-35 px at 20-35 cm) instead of
+        // jumping cold from zero disparity (Z = inf).
+        double med_depth_m = 0.45;
+        if (!stereo_motion_too_fast && !predicted_pts.empty()) {
+          std::vector<double> zs;
+          zs.reserve(predicted_pts.size());
+          for (const auto &pkv : predicted_pts) {
+            const Eigen::Vector3d pr = st->R_r0_c0 * pkv.second;
+            if (pr.allFinite() && pr.z() >= 0.12 && pr.z() <= 2.50) {
+              zs.push_back(pr.z());
+            }
+          }
+          if (zs.size() >= 5) {
+            std::nth_element(zs.begin(), zs.begin() + zs.size() / 2, zs.end());
+            med_depth_m = std::clamp(zs[zs.size() / 2], 0.15, 2.20);
+          }
+        }
+        const double Tx_seed = st->rect_p1_tx / st->rect_fx;
+        const double Ty_seed = st->rect_p1_ty / st->rect_fy;
 
         const bool have_mask = !st->rect_overlap_mask.empty();
         for (const auto &kv : packet) {
@@ -1156,15 +1193,30 @@ static jboolean feedFrameInternal(
           const Eigen::Vector3d ray0(obs0[0], obs0[1], 1.0);
           const Eigen::Vector3d p_r0 = st->R_r0_c0 * ray0;
           if (p_r0.z() <= 0.1) continue;
-          const double u0 = st->rect_fx * (p_r0.x() / p_r0.z()) + st->rect_cx;
-          const double v0 = st->rect_fy * (p_r0.y() / p_r0.z()) + st->rect_cy;
+          const double inv_zr0 = 1.0 / p_r0.z();
+          const double xr0 = p_r0.x() * inv_zr0;
+          const double yr0 = p_r0.y() * inv_zr0;
+          const double u0 = st->rect_fx * xr0 + st->rect_cx;
+          const double v0 = st->rect_fy * yr0 + st->rect_cy;
           if (!std::isfinite(u0) || !std::isfinite(v0) ||
               u0 < 8.0 || u0 > CAM_W - 9.0 || v0 < 8.0 || v0 > CAM_H - 9.0) {
             continue;
           }
-          const Eigen::Vector3d p_guess = R_dt_fwd * p_r0;
+
+          // Per-landmark 3D depth seed from Ceres (or median scene depth for newly born tracks).
+          double z_seed = med_depth_m;
+          auto it_p = predicted_pts.find(kv.first);
+          if (it_p != predicted_pts.end()) {
+            const Eigen::Vector3d pr_pred = st->R_r0_c0 * it_p->second;
+            if (pr_pred.allFinite() && pr_pred.z() >= 0.12 && pr_pred.z() <= 2.50) {
+              z_seed = pr_pred.z();
+            }
+          }
+          const Eigen::Vector3d p_r0_3d(xr0 * z_seed, yr0 * z_seed, z_seed);
+          const Eigen::Vector3d p_r1_sync = p_r0_3d + Eigen::Vector3d(Tx_seed, Ty_seed, 0.0) - dp_r1;
+          const Eigen::Vector3d p_guess = R_dt_fwd * p_r1_sync;
           double ug = u0, vg = v0;
-          if (p_guess.z() > 0.1) {
+          if (p_guess.allFinite() && p_guess.z() > 0.08) {
             const double tu = st->rect_fx * (p_guess.x() / p_guess.z()) + st->rect_cx;
             const double tv = st->rect_fy * (p_guess.y() / p_guess.z()) + st->rect_cy;
             if (std::isfinite(tu) && std::isfinite(tv) &&
@@ -1179,18 +1231,26 @@ static jboolean feedFrameInternal(
           cand_ids.push_back(kv.first);
           pts_r0.emplace_back((float)u0, (float)v0);
           pts_r1.emplace_back((float)ug, (float)vg);
+          pts_r1_seed.emplace_back((float)ug, (float)vg);
         }
 
         if (!pts_r0.empty() && !pyr0.empty() && !pyr1.empty()) {
           std::vector<uchar> st_fwd, st_bwd;
           std::vector<float> err_fwd, err_bwd;
-          std::vector<cv::Point2f> pts_r0_back;
           const auto term = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
           cv::calcOpticalFlowPyrLK(pyr0, pyr1, pts_r0, pts_r1, st_fwd, err_fwd,
                                    cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), STEREO_LK_LEVELS, term,
                                    cv::OPTFLOW_USE_INITIAL_FLOW);
+          // Seed backward stereo PyrLK by subtracting ONLY the predicted disparity shift (not
+          // snapping to pts_r0), so large close-range disparities (>25 px) pass FB check while
+          // bogus forward jumps still start far from pts_r0 and fail FB verification.
+          std::vector<cv::Point2f> pts_r0_back(pts_r0.size());
+          for (size_t k = 0; k < pts_r0.size(); ++k) {
+            pts_r0_back[k] = pts_r1[k] - (pts_r1_seed[k] - pts_r0[k]);
+          }
           cv::calcOpticalFlowPyrLK(pyr1, pyr0, pts_r1, pts_r0_back, st_bwd, err_bwd,
-                                   cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), STEREO_LK_LEVELS, term);
+                                   cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), STEREO_LK_LEVELS, term,
+                                   cv::OPTFLOW_USE_INITIAL_FLOW);
 
           const double dt_frame = (st->prev_cam1_ts > 0.0) ? (ts - st->prev_cam1_ts) : 0.0;
           const bool valid_dt = (dt_frame > 1e-4 && dt_frame < 0.5);
@@ -2480,4 +2540,14 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeDownsampleGray(
   env->ReleasePrimitiveArrayCritical(dstJ, dstPtr, 0);
   env->ReleasePrimitiveArrayCritical(srcJ, srcPtr, JNI_ABORT);
   return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToPrime(
+    JNIEnv *env, jclass, jstring tagJ) {
+  const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
+  const std::string tag = raw ? raw : "prime";
+  if (raw) env->ReleaseStringUTFChars(tagJ, raw);
+  // Keep caller's existing Android HandlerThread priority (nice_val = 0 leaves priority unchanged).
+  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::PRIME, tag.c_str(), 0);
 }

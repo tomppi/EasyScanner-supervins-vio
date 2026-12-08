@@ -39,8 +39,26 @@ data class PipelineSettings(
     val maskThreshold: Float = 0.55f,
     val maskGuidedRadius: Int = 8,
     val maskClosePx: Int = 3,
-    /** Target TSDF voxel size (mm) for post-process Laser + Dense MVS STL fusion. */
+    /** Target finest octree cell width (mm) for post-process Laser + Dense MVS Poisson STL fusion. */
     val fusionVoxelMm: Float = 0.5f,
+    /** Max Screened Poisson octree depth (5..12) for Fusion STL meshing. */
+    val poissonMaxDepth: Int = 9,
+    /** Adaptive density trimming level: 0.0 = watertight / close all holes; 0.01..1.0 = SurfaceTrimmer strength. */
+    val poissonTrimLevel: Float = 0.50f,
+    /** Kazhdan --samplesPerNode smoothness (1.0 crisp .. 40.0 ultra smooth). */
+    val poissonSamplesPerNode: Float = 1.5f,
+    /** Kazhdan --pointWeight screening fidelity (0.0 unscreened smooth .. 16.0 tight lock). */
+    val poissonPointWeight: Float = 4.0f,
+    /** B-spline FEM degree: 1 = Linear (fast), 2 = Quadratic (C1 smooth). */
+    val poissonDegree: Int = 1,
+    /** Boundary condition: 0 = Neumann (natural close), 1 = Dirichlet (tight closed shell). */
+    val poissonBoundary: Int = 0,
+    /** Bounding cube padding scale factor (1.05..2.00). */
+    val poissonScale: Float = 1.15f,
+    /** Trimmed hole merge ratio (0.0..0.05). */
+    val poissonHoleFillRatio: Float = 0.001f,
+    /** Disconnected floating island prune ratio (0.0..0.10). */
+    val poissonIslandRatio: Float = 0.005f,
 ) {
     companion object {
         private const val PREFS = "pipeline_settings"
@@ -131,6 +149,15 @@ data class PipelineSettings(
                 maskGuidedRadius = p.getInt("maskGuidedRadius", d.maskGuidedRadius),
                 maskClosePx = p.getInt("maskClosePx", d.maskClosePx),
                 fusionVoxelMm = p.getFloat("fusionVoxelMm", d.fusionVoxelMm).coerceIn(0.4f, 6.0f),
+                poissonMaxDepth = p.getInt("poissonMaxDepth", d.poissonMaxDepth).coerceIn(5, 12),
+                poissonTrimLevel = p.getFloat("poissonTrimLevel", d.poissonTrimLevel).coerceIn(0f, 1f),
+                poissonSamplesPerNode = p.getFloat("poissonSamplesPerNode", d.poissonSamplesPerNode).coerceIn(1f, 40f),
+                poissonPointWeight = p.getFloat("poissonPointWeight", d.poissonPointWeight).coerceIn(0f, 16f),
+                poissonDegree = p.getInt("poissonDegree", d.poissonDegree).coerceIn(1, 2),
+                poissonBoundary = p.getInt("poissonBoundary", d.poissonBoundary).coerceIn(0, 1),
+                poissonScale = p.getFloat("poissonScale", d.poissonScale).coerceIn(1.05f, 2.0f),
+                poissonHoleFillRatio = p.getFloat("poissonHoleFillRatio", d.poissonHoleFillRatio).coerceIn(0f, 0.05f),
+                poissonIslandRatio = p.getFloat("poissonIslandRatio", d.poissonIslandRatio).coerceIn(0f, 0.10f),
             )
         }
     }
@@ -184,6 +211,15 @@ data class PipelineSettings(
             .putInt("maskGuidedRadius", maskGuidedRadius)
             .putInt("maskClosePx", maskClosePx)
             .putFloat("fusionVoxelMm", fusionVoxelMm.coerceIn(0.4f, 6.0f))
+            .putInt("poissonMaxDepth", poissonMaxDepth.coerceIn(5, 12))
+            .putFloat("poissonTrimLevel", poissonTrimLevel.coerceIn(0f, 1f))
+            .putFloat("poissonSamplesPerNode", poissonSamplesPerNode.coerceIn(1f, 40f))
+            .putFloat("poissonPointWeight", poissonPointWeight.coerceIn(0f, 16f))
+            .putInt("poissonDegree", poissonDegree.coerceIn(1, 2))
+            .putInt("poissonBoundary", poissonBoundary.coerceIn(0, 1))
+            .putFloat("poissonScale", poissonScale.coerceIn(1.05f, 2.0f))
+            .putFloat("poissonHoleFillRatio", poissonHoleFillRatio.coerceIn(0f, 0.05f))
+            .putFloat("poissonIslandRatio", poissonIslandRatio.coerceIn(0f, 0.10f))
             .apply()
     }
 }

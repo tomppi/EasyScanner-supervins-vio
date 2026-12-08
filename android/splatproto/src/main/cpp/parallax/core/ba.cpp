@@ -218,7 +218,7 @@ double bundleAdjust(State& s, const BAOptions& o) {
         double cost = 0;
         for (auto& t : terms) {
             const Image& im = s.images[t.image];
-            const CameraModel& c = P.cam[im.camera];
+            const CameraModel c = imageCamera(P.cam[im.camera], im.input);
             double Jx[2][3], Ji[2][3];
             const auto is = intrSlot.find(im.camera);
             const bool intr = is != intrSlot.end();

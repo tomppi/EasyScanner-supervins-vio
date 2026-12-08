@@ -59,18 +59,18 @@ class SettingsActivity : AppCompatActivity() {
                 runCatching {
                     flood.writeText(
                         "max_features=" + (floodValues["max_features"] ?: "400") + "\n" +
-                            "min_dist=" + (floodValues["min_dist"] ?: "8") + "\n" +
-                            "max_tracks=" + (floodValues["max_tracks"] ?: "180") + "\n" +
+                            "min_dist=" + (floodValues["min_dist"] ?: "5") + "\n" +
+                            "max_tracks=" + (floodValues["max_tracks"] ?: "400") + "\n" +
                             "reacq=" + (floodValues["reacq"] ?: "0") + "\n" +
-                            "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.10") + "\n",
+                            "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.08") + "\n",
                     )
                 }
             }
             val floodDefaults = mapOf(
                 "max_features" to "400",
-                "min_dist" to "8",
-                "max_tracks" to "180",
-                "lg_threshold" to "0.10",
+                "min_dist" to "5",
+                "max_tracks" to "400",
+                "lg_threshold" to "0.08",
             )
             val specs = listOf(
                 Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 400)?.toString() }),
@@ -100,7 +100,7 @@ class SettingsActivity : AppCompatActivity() {
             }
             findPreference<SwitchPreferenceCompat>("klt_fallback")?.apply {
                 val flag = File(requireContext().filesDir, "klt_fallback.txt")
-                isChecked = !flag.exists() || flag.readText().trim() != "0"
+                isChecked = flag.exists() && flag.readText().trim() == "1"
                 setOnPreferenceChangeListener { _, newValue ->
                     flag.writeText(if (newValue == true) "1" else "0")
                     true

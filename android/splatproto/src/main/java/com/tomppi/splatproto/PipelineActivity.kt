@@ -121,9 +121,10 @@ class PipelineActivity : ComponentActivity() {
     private fun latestEditableFusedPly(scan: Scan): File? {
         val splatsDir = File(filesDir, "splats")
         val prefix = "fused-${scan.name}"
+        val altPrefix = "${scan.name}-fused-cloud"
         val cropped = splatsDir.listFiles { f ->
             f.isFile && f.length() > 32L && f.name.endsWith(".ply", true) &&
-                f.name.startsWith("$prefix-cropped")
+                (f.name.startsWith("$prefix-cropped") || f.name.startsWith("$altPrefix-cropped"))
         }?.maxByOrNull { it.lastModified() }
         if (cropped != null) return cropped
         val libraryCopy = File(splatsDir, "$prefix.ply").takeIf { it.isFile && it.length() > 32L }
@@ -634,17 +635,10 @@ class PipelineActivity : ComponentActivity() {
     private fun autoMask() {
         val scan = lastScan ?: return
         checkRoot { rootOk ->
-            if (!rootOk) {
-                state.value = state.value.copy(
-                    status = "Masking needs root (NPU masker cannot run inside the app sandbox)",
-                    detail = "Masking disabled on this device — press Skip masks",
-                )
-                return@checkRoot
-            }
             val keyframe = firstKeyframe(scan) ?: return@checkRoot
             state.value = state.value.copy(
-                status = "Segmenting first keyframe (NPU)…",
-                detail = "U2Net on the NPU",
+                status = if (rootOk) "Segmenting first keyframe (NPU)…" else "Segmenting first keyframe (GrabCut)…",
+                detail = if (rootOk) "U2Net on the NPU" else "Root-free GrabCut + 3D box/rough-mesh prior",
             )
             scope.launch(Dispatchers.IO) {
                 val logger: (String) -> Unit = { message -> dbg("u2net: $message") }
@@ -661,8 +655,9 @@ class PipelineActivity : ComponentActivity() {
                     } else {
                         seedMask.value = segmented.first
                         maskPreview.value = bitmap
+                        val tag = if (rootOk) "U2Net" else "GrabCut"
                         state.value = state.value.copy(
-                            status = "Auto mask: U2Net ${String.format(Locale.US, "%.1f", segmented.second * 100)}%",
+                            status = "Auto mask: $tag ${String.format(Locale.US, "%.1f", segmented.second * 100)}%",
                             detail = "Auto mask ready — tap parts to add/remove, press Mask & continue",
                         )
                     }
@@ -673,13 +668,6 @@ class PipelineActivity : ComponentActivity() {
 
     private fun startMasking() {
         val scan = lastScan ?: return
-        if (hasRoot == false) {
-            state.value = state.value.copy(
-                status = "Masking needs root (NPU masker cannot run inside the app sandbox)",
-                detail = "Masking disabled on this device — press Skip masks",
-            )
-            return
-        }
         val seed = seedMask.value
         val images = (scan.imagesDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", true) } ?: emptyArray())
             .sortedBy { it.name }
@@ -687,12 +675,13 @@ class PipelineActivity : ComponentActivity() {
             state.value = state.value.copy(status = "No keyframes to mask")
             return
         }
-        dbg("mask: u2net scan frames=${images.size} seed=${seed != null}")
+        val usingRootNpu = hasRoot != false
+        dbg("mask: scan frames=${images.size} seed=${seed != null} rootNpu=$usingRootNpu")
         state.value = state.value.copy(
             phase = "masking",
             progress = 0f,
             status = "Masking frames",
-            detail = "U2Net on the NPU",
+            detail = if (usingRootNpu) "U2Net on the NPU" else "Root-free GrabCut + 3D prior",
         )
         scope.launch(Dispatchers.IO) {
             val logger: (String) -> Unit = { message -> dbg("mask: $message") }
@@ -1254,6 +1243,8 @@ class PipelineActivity : ComponentActivity() {
                     scan = scan,
                     splatsDir = File(filesDir, "splats"),
                     preferredVoxelMm = settings.fusionVoxelMm,
+                    splatPly = null,
+                    allowExistingSplatFallback = false,
                     generateStl = false,
                 ) { fraction, msg ->
                     state.value = state.value.copy(progress = fraction, detail = msg)
@@ -1288,7 +1279,8 @@ class PipelineActivity : ComponentActivity() {
 
     /**
      * Meshes the latest editable fused `.ply` (preferring any user-cropped `fused-<scan>-cropped*.ply`
-     * from SplatViewerActivity) into an exact-mm upright binary `.stl` via NativeLiveTsdf Dual Contouring.
+     * from SplatViewerActivity) into an exact-mm upright binary `.stl` via NativePoissonMesher
+     * (Screened Poisson + Kazhdan SurfaceTrimmer density trimming).
      */
     private fun buildStlFromCloud(scan: Scan) {
         val cloudFile = latestEditableFusedPly(scan)
@@ -1306,7 +1298,7 @@ class PipelineActivity : ComponentActivity() {
             scanKind = ScanKind.FUSED,
             progress = 0f,
             status = "Building STL from ${cloudFile.name}…",
-            detail = "Dual Contouring at ${String.format(Locale.US, "%.2g", settings.fusionVoxelMm)} mm voxels",
+            detail = "Screened Poisson + density trimming (~${String.format(Locale.US, "%.2g", settings.fusionVoxelMm)} mm target)",
             fusedCloudPly = cloudFile.absolutePath,
         )
         scope.launch(Dispatchers.Default) {
@@ -1316,6 +1308,15 @@ class PipelineActivity : ComponentActivity() {
                     stlOut = stlOut,
                     meshPlyOut = meshPlyOut,
                     preferredVoxelMm = settings.fusionVoxelMm,
+                    poissonMaxDepth = settings.poissonMaxDepth,
+                    poissonTrimLevel = settings.poissonTrimLevel,
+                    poissonSamplesPerNode = settings.poissonSamplesPerNode,
+                    poissonPointWeight = settings.poissonPointWeight,
+                    poissonDegree = settings.poissonDegree,
+                    poissonBoundary = settings.poissonBoundary,
+                    poissonScale = settings.poissonScale,
+                    poissonHoleFillRatio = settings.poissonHoleFillRatio,
+                    poissonIslandRatio = settings.poissonIslandRatio,
                 ) { fraction, msg ->
                     state.value = state.value.copy(progress = fraction, detail = msg)
                 }
@@ -1594,6 +1595,51 @@ class PipelineActivity : ComponentActivity() {
                         }
                         SettingsNumber("Fusion voxel (mm)", s.fusionVoxelMm) { v ->
                             s = s.copy(fusionVoxelMm = v.coerceIn(0.4f, 6.0f))
+                        }
+                        Text("Poisson Surface & Trimming", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for ((label, trimVal) in listOf("Solid" to 0.0f, "Gentle" to 0.25f, "Bal" to 0.50f, "Firm" to 0.65f)) {
+                                val selected = kotlin.math.abs(s.poissonTrimLevel - trimVal) < 0.04f
+                                if (selected) {
+                                    Button(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label)
+                                    }
+                                } else {
+                                    TextButton(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        }
+                        SettingsNumber("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat()) { v ->
+                            s = s.copy(poissonMaxDepth = v.toInt().coerceIn(5, 12))
+                        }
+                        SettingsNumber("Density trim (0=solid .. 1.0)", s.poissonTrimLevel) { v ->
+                            s = s.copy(poissonTrimLevel = v.coerceIn(0f, 1f))
+                        }
+                        SettingsNumber("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode) { v ->
+                            s = s.copy(poissonSamplesPerNode = v.coerceIn(1f, 40f))
+                        }
+                        SettingsNumber("Point fidelity (weight 0-16)", s.poissonPointWeight) { v ->
+                            s = s.copy(poissonPointWeight = v.coerceIn(0f, 16f))
+                        }
+                        SettingsToggle("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
+                            s = s.copy(poissonDegree = if (q) 2 else 1)
+                        }
+                        SettingsToggle("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
+                            s = s.copy(poissonBoundary = if (d) 1 else 0)
+                        }
+                        SettingsNumber("Bounding padding scale (1.05-2.0)", s.poissonScale) { v ->
+                            s = s.copy(poissonScale = v.coerceIn(1.05f, 2.0f))
+                        }
+                        SettingsNumber("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f) { v ->
+                            s = s.copy(poissonHoleFillRatio = (v / 100f).coerceIn(0f, 0.05f))
+                        }
+                        SettingsNumber("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f) { v ->
+                            s = s.copy(poissonIslandRatio = (v / 100f).coerceIn(0f, 0.10f))
                         }
                     }
                     if (showSplat) {

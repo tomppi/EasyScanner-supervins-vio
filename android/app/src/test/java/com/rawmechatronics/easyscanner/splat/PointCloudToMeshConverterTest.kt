@@ -323,4 +323,44 @@ class PointCloudToMeshConverterTest {
             assertEquals((pts[i][2] - cz) * 0.001f, back.xyzM[i * 3 + 2], 1e-4f)
         }
     }
+
+    @Test
+    fun parseGaussianSplatPlyPreservesZUpWithout90DegRotation() {
+        val ply = File(tmp.root, "zup_gaussians.ply")
+        val n = 20
+        val header = """
+            ply
+            format binary_little_endian 1.0
+            element vertex $n
+            property float x
+            property float y
+            property float z
+            property float opacity
+            end_header
+        """.trimIndent() + "\n"
+        // Tall vertical pillar along +Z (x in [-0.01,0.01], y in [-0.01,0.01], z in [0.0, 0.20]).
+        val bb = ByteBuffer.allocate(n * 16).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until n) {
+            val x = if (i % 2 == 0) -0.01f else 0.01f
+            val y = if ((i / 2) % 2 == 0) -0.01f else 0.01f
+            val z = i * 0.01f
+            bb.putFloat(x).putFloat(y).putFloat(z).putFloat(2.0f)
+        }
+        ply.writeBytes(header.toByteArray(Charsets.US_ASCII) + bb.array())
+
+        val parsed = PointCloudToMeshConverter.parseGaussianSplatPly(ply, filterFloaters = false)
+        assertEquals(n, parsed.count)
+        var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+        for (i in 0 until parsed.count) {
+            minX = minOf(minX, parsed.xyzM[i * 3]); maxX = maxOf(maxX, parsed.xyzM[i * 3])
+            minY = minOf(minY, parsed.xyzM[i * 3 + 1]); maxY = maxOf(maxY, parsed.xyzM[i * 3 + 1])
+            minZ = minOf(minZ, parsed.xyzM[i * 3 + 2]); maxZ = maxOf(maxZ, parsed.xyzM[i * 3 + 2])
+        }
+        // Tall axis must remain Z (~0.19 m), NOT rotated into Y!
+        assertTrue("Expected Z span ~0.19 m, got ${maxZ - minZ}", (maxZ - minZ) > 0.15f)
+        assertTrue("Expected Y span ~0.02 m, got ${maxY - minY}", (maxY - minY) < 0.05f)
+        assertTrue("Expected X span ~0.02 m, got ${maxX - minX}", (maxX - minX) < 0.05f)
+    }
 }

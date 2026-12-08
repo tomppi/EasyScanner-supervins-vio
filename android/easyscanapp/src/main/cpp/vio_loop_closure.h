@@ -21,6 +21,7 @@
 
 #ifndef VIO_LOOP_HOST_TEST
 #include <android/log.h>
+#include "cpu_topology.h"
 #include <opencv2/calib3d/calib3d.hpp>
 #include <opencv2/core.hpp>
 #define VLLOG(...) __android_log_print(ANDROID_LOG_INFO, "VioLoopClosure", __VA_ARGS__)
@@ -1049,6 +1050,10 @@ public:
 
 private:
   void workerLoop() {
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST)
+    // Keep background CPU loop matching + PnP on LITTLE cores so it never steals Big/Prime from VIO.
+    pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", 10);
+#endif
     while (true) {
       VirtualAnchorKeyframe kf;
       {

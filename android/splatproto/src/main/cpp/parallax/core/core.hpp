@@ -41,6 +41,11 @@ struct ImageInput {
     bool hasVio = false;
     double vioR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double vioT[3] = {0, 0, 0};
+    // Optional per-frame FocusIntrinsicsModel K(D) correction relative to the lens anchor K_ref:
+    // fx_i = fx * fxScale, fy_i = fy * fyScale, cx_i = cx + dCxPx, cy_i = cy + dCyPx.
+    bool hasFocusIntr = false;
+    double fxScale = 1.0, fyScale = 1.0;
+    double dCxPx = 0.0, dCyPx = 0.0;
 };
 
 struct Options {

@@ -40,6 +40,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -111,6 +112,17 @@ class SplatLibraryActivity : ComponentActivity() {
     private var pipelineSettings by mutableStateOf(PipelineSettings())
     private var meshTarget by mutableStateOf<SplatLibrary.Entry?>(null)
     private var meshDetail by mutableStateOf(PointCloudToMeshConverter.DetailPreset.MEDIUM)
+    private var meshOctreeDepth by mutableIntStateOf(PointCloudToMeshConverter.DetailPreset.MEDIUM.poissonMaxDepth)
+    private var meshTrimLevel by mutableFloatStateOf(0.50f)
+    private var meshSamplesPerNode by mutableFloatStateOf(2.0f)
+    private var meshPointWeight by mutableFloatStateOf(4.0f)
+    private var meshScale by mutableFloatStateOf(1.15f)
+    private var meshHoleFillRatio by mutableFloatStateOf(0.001f)
+    private var meshIslandAreaRatio by mutableFloatStateOf(0.005f)
+    private var meshDegree by mutableIntStateOf(1)
+    private var meshBoundaryType by mutableIntStateOf(0) // 0=Neumann, 1=Dirichlet
+    private var meshNormalRadiusScale by mutableFloatStateOf(1.0f)
+    private var meshNormalSmoothPasses by mutableIntStateOf(1)
     private var meshCleanFloaters by mutableStateOf(true)
     private var meshing by mutableStateOf(false)
     private var meshProgress by mutableFloatStateOf(0f)
@@ -315,7 +327,19 @@ class SplatLibraryActivity : ComponentActivity() {
         meshError = null
         val opts = PointCloudToMeshConverter.Options(
             detail = meshDetail,
+            octreeDepth = meshOctreeDepth,
+            trimLevel = meshTrimLevel,
+            samplesPerNode = meshSamplesPerNode,
+            pointWeight = meshPointWeight,
+            scale = meshScale,
+            holeFillRatio = meshHoleFillRatio,
+            islandAreaRatio = meshIslandAreaRatio,
+            degree = meshDegree,
+            boundaryType = meshBoundaryType,
+            normalRadiusScale = meshNormalRadiusScale,
+            normalSmoothPasses = meshNormalSmoothPasses,
             cleanFloaters = meshCleanFloaters,
+            removeIslands = meshIslandAreaRatio > 0.0001f,
         )
         scope.launch {
             val res = withContext(Dispatchers.Default) {
@@ -733,16 +757,24 @@ class SplatLibraryActivity : ComponentActivity() {
                         .heightIn(max = 520.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    Text("Masking (U2Net NPU)", style = MaterialTheme.typography.titleSmall)
+                    Text("Masking (U2Net NPU / GrabCut)", style = MaterialTheme.typography.titleSmall)
                     SettingsToggleRow("Flip TTA", s.maskTta) { s = s.copy(maskTta = it) }
                     SettingsToggleRow("Two-pass crop", s.maskTwoPass) { s = s.copy(maskTwoPass = it) }
+                    SettingsNumberField("Crop margin", s.maskCropMargin) { s = s.copy(maskCropMargin = it.coerceIn(1f, 3f)) }
                     SettingsNumberField("Mask threshold", s.maskThreshold) { s = s.copy(maskThreshold = it.coerceIn(0.2f, 0.9f)) }
+                    SettingsNumberField("Guided radius", s.maskGuidedRadius.toFloat()) { s = s.copy(maskGuidedRadius = it.toInt().coerceIn(1, 20)) }
+                    SettingsNumberField("Close px", s.maskClosePx.toFloat()) { s = s.copy(maskClosePx = it.toInt().coerceIn(0, 9)) }
                     Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
                     SettingsNumberField("Feature side", s.sfmFeatureSide.toFloat()) { s = s.copy(sfmFeatureSide = it.toInt().coerceAtLeast(256)) }
                     SettingsNumberField("Max features", s.sfmMaxFeatures.toFloat()) { s = s.copy(sfmMaxFeatures = it.toInt().coerceAtLeast(100)) }
+                    SettingsNumberField("Match window", s.sfmMatchWindow.toFloat()) { s = s.copy(sfmMatchWindow = it.toInt().coerceIn(1, 50)) }
+                    SettingsNumberField("Ratio test", s.sfmRatio) { s = s.copy(sfmRatio = it) }
+                    SettingsNumberField("Max reproj (px)", s.sfmMaxReproj) { s = s.copy(sfmMaxReproj = it) }
+                    SettingsNumberField("Min tri angle", s.sfmMinTriAngle) { s = s.copy(sfmMinTriAngle = it) }
                     SettingsToggleRow("Dense stereo", s.sfmDense) { s = s.copy(sfmDense = it) }
                     SettingsNumberField("Dense side", s.sfmDenseMaxSide.toFloat()) { s = s.copy(sfmDenseMaxSide = it.toInt().coerceAtLeast(256)) }
                     SettingsNumberField("Dense images", s.sfmDenseMaxImages.toFloat()) { s = s.copy(sfmDenseMaxImages = it.toInt().coerceIn(1, 200)) }
+                    SettingsToggleRow("Rolling shutter", s.sfmRollingShutter) { s = s.copy(sfmRollingShutter = it) }
                     SettingsNumberField("Marker (mm)", s.sfmMarkerMm) { s = s.copy(sfmMarkerMm = it) }
                     Text("Laser + MVS Fusion (STL)", style = MaterialTheme.typography.titleSmall)
                     Row(
@@ -777,6 +809,59 @@ class SplatLibraryActivity : ComponentActivity() {
                     SettingsNumberField("Fusion voxel (mm)", s.fusionVoxelMm, resetKey = voxelPresetRev) {
                         s = s.copy(fusionVoxelMm = it.coerceIn(0.4f, 6.0f))
                     }
+                    Text("Poisson Surface & Trimming", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        for ((label, trimVal) in listOf("Solid" to 0.0f, "Gentle" to 0.25f, "Bal" to 0.50f, "Firm" to 0.65f)) {
+                            val selected = kotlin.math.abs(s.poissonTrimLevel - trimVal) < 0.04f
+                            if (selected) {
+                                Button(
+                                    onClick = {
+                                        s = s.copy(poissonTrimLevel = trimVal)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label) }
+                            } else {
+                                TextButton(
+                                    onClick = {
+                                        s = s.copy(poissonTrimLevel = trimVal)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label) }
+                            }
+                        }
+                    }
+                    SettingsNumberField("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat(), resetKey = voxelPresetRev) {
+                        s = s.copy(poissonMaxDepth = it.toInt().coerceIn(5, 12))
+                    }
+                    SettingsNumberField("Density trim (0=solid .. 1.0)", s.poissonTrimLevel, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonTrimLevel = it.coerceIn(0f, 1f))
+                    }
+                    SettingsNumberField("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonSamplesPerNode = it.coerceIn(1f, 40f))
+                    }
+                    SettingsNumberField("Point fidelity (weight 0-16)", s.poissonPointWeight, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonPointWeight = it.coerceIn(0f, 16f))
+                    }
+                    SettingsToggleRow("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
+                        s = s.copy(poissonDegree = if (q) 2 else 1)
+                    }
+                    SettingsToggleRow("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
+                        s = s.copy(poissonBoundary = if (d) 1 else 0)
+                    }
+                    SettingsNumberField("Bounding padding scale (1.05-2.0)", s.poissonScale, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonScale = it.coerceIn(1.05f, 2.0f))
+                    }
+                    SettingsNumberField("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonHoleFillRatio = (it / 100f).coerceIn(0f, 0.05f))
+                    }
+                    SettingsNumberField("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f, resetKey = voxelPresetRev) {
+                        s = s.copy(poissonIslandRatio = (it / 100f).coerceIn(0f, 0.10f))
+                    }
                     Text("Cross3DGS training (Vulkan)", style = MaterialTheme.typography.titleSmall)
                     SettingsNumberField("Steps", s.trainSteps.toFloat()) { s = s.copy(trainSteps = it.toInt().coerceIn(100, 100000)) }
                     SettingsNumberField("Max splats", s.maxSplats.toFloat()) { s = s.copy(maxSplats = it.toInt().coerceIn(1000, 2_000_000)) }
@@ -786,6 +871,12 @@ class SplatLibraryActivity : ComponentActivity() {
                     SettingsToggleRow("MCMC densification", s.densityStrategy != "fixed") {
                         s = s.copy(densityStrategy = if (it) "mcmc" else "fixed")
                     }
+                    SettingsToggleRow("In-loop GPU EG-Splat pruning", s.egsplatEvidenceGuided) {
+                        s = s.copy(egsplatEvidenceGuided = it)
+                    }
+                    SettingsNumberField("SSIM weight", s.ssimWeight) { s = s.copy(ssimWeight = it.coerceIn(0f, 1f)) }
+                    SettingsNumberField("MCMC clone offset", s.mcmcCloneOffset) { s = s.copy(mcmcCloneOffset = it.coerceIn(0.05f, 2f)) }
+                    SettingsNumberField("MCMC grad sampling", s.mcmcGradientSampling) { s = s.copy(mcmcGradientSampling = it.coerceIn(0.1f, 5f)) }
                 }
             },
             confirmButton = { TextButton(onClick = { onSave(s) }) { Text("Save") } },
@@ -838,44 +929,330 @@ class SplatLibraryActivity : ComponentActivity() {
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun MeshDialog(entry: SplatLibrary.Entry) {
+        fun clearOutput() {
+            meshResult = null
+            meshError = null
+        }
+        val trimHint = when {
+            meshTrimLevel <= 0.001f -> "Off — closes open bottom & holes (watertight solid)"
+            meshTrimLevel <= 0.35f -> "Gentle — trims distant balloons, bridges thin walls"
+            meshTrimLevel <= 0.60f -> "Balanced — trims unscanned back/bottom cleanly"
+            meshTrimLevel <= 0.80f -> "Firm — tight trim around scanned boundaries"
+            else -> "Strict — keeps highest-density surface only"
+        }
+        val smoothHint = when {
+            meshSamplesPerNode <= 1.6f -> "Crisp"
+            meshSamplesPerNode <= 4.0f -> "Balanced"
+            meshSamplesPerNode <= 10.0f -> "Smooth"
+            meshSamplesPerNode <= 20.0f -> "Heavy denoise"
+            else -> "Ultra smooth / wide bridges"
+        }
+        val fidelityHint = when {
+            meshPointWeight <= 0.05f -> "Unscreened (max hole closing & smoothing)"
+            meshPointWeight <= 2.2f -> "Loose / bridges gaps"
+            meshPointWeight <= 5.5f -> "Balanced"
+            meshPointWeight <= 10.0f -> "Tight lock"
+            else -> "Ultra-tight lock"
+        }
+        val depthHint = if (meshOctreeDepth >= 11) " (high RAM / slower)" else ""
         AlertDialog(
             onDismissRequest = { if (!meshing) meshTarget = null },
-            title = { Text("Convert to STL Mesh") },
+            title = { Text("Convert to STL (Screened Poisson)") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 560.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
                         text = entry.displayName,
                         style = MaterialTheme.typography.bodyMedium,
                         color = ComposeColor(0xFFB7C2D0),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                    Text("Detail / Octree Depth", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PointCloudToMeshConverter.DetailPreset.entries.forEach { preset ->
                             FilterChip(
-                                selected = meshDetail == preset,
+                                selected = meshOctreeDepth == preset.poissonMaxDepth,
                                 onClick = {
-                                    if (!meshing && meshDetail != preset) {
+                                    if (!meshing) {
                                         meshDetail = preset
-                                        meshResult = null
-                                        meshError = null
+                                        meshOctreeDepth = preset.poissonMaxDepth
+                                        clearOutput()
+                                    }
+                                },
+                                label = { Text("${preset.label} (d${preset.poissonMaxDepth})") },
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Octree depth: $meshOctreeDepth (${1 shl meshOctreeDepth}³ grid)$depthHint",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshOctreeDepth.toFloat(),
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val d = kotlin.math.round(v).toInt().coerceIn(5, 12)
+                                if (d != meshOctreeDepth) {
+                                    meshOctreeDepth = d
+                                    PointCloudToMeshConverter.DetailPreset.entries
+                                        .firstOrNull { it.poissonMaxDepth == d }
+                                        ?.let { meshDetail = it }
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 5f..12f,
+                        steps = 6,
+                        enabled = !meshing,
+                    )
+
+                    Text("Surface Closing & Density Trimming", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PointCloudToMeshConverter.TrimPreset.entries.forEach { preset ->
+                            FilterChip(
+                                selected = kotlin.math.abs(meshTrimLevel - preset.trimLevel) < 0.03f,
+                                onClick = {
+                                    if (!meshing) {
+                                        meshTrimLevel = preset.trimLevel
+                                        clearOutput()
                                     }
                                 },
                                 label = { Text(preset.label) },
                             )
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = meshCleanFloaters,
-                            onCheckedChange = { checked ->
-                                if (!meshing && meshCleanFloaters != checked) {
-                                    meshCleanFloaters = checked
-                                    meshResult = null
-                                    meshError = null
+                    Text(
+                        text = "Density trim: ${if (meshTrimLevel <= 0.001f) "Off" else String.format(Locale.US, "%.2f", meshTrimLevel)} · $trimHint",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshTrimLevel,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snapped = (kotlin.math.round(v * 50f) / 50f).coerceIn(0f, 1.0f)
+                                if (snapped != meshTrimLevel) {
+                                    meshTrimLevel = snapped
+                                    clearOutput()
                                 }
-                            },
+                            }
+                        },
+                        valueRange = 0f..1.0f,
+                        enabled = !meshing,
+                    )
+
+                    Text(
+                        text = "Smoothness (samples/node): ${String.format(Locale.US, "%.1f", meshSamplesPerNode)} ($smoothHint)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshSamplesPerNode,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(1f, 40f)
+                                if (snapped != meshSamplesPerNode) {
+                                    meshSamplesPerNode = snapped
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 1f..40f,
+                        enabled = !meshing,
+                    )
+
+                    Text(
+                        text = "Surface Fidelity (point weight): ${String.format(Locale.US, "%.1f", meshPointWeight)} · $fidelityHint",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshPointWeight,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 16f)
+                                if (snapped != meshPointWeight) {
+                                    meshPointWeight = snapped
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 0f..16f,
+                        enabled = !meshing,
+                    )
+
+                    Text("Solver & Boundary Mode", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = meshBoundaryType == 0,
+                            onClick = { if (!meshing && meshBoundaryType != 0) { meshBoundaryType = 0; clearOutput() } },
+                            label = { Text("Neumann") },
                         )
-                        Text("Remove floaters & outliers")
+                        FilterChip(
+                            selected = meshBoundaryType == 1,
+                            onClick = { if (!meshing && meshBoundaryType != 1) { meshBoundaryType = 1; clearOutput() } },
+                            label = { Text("Dirichlet (tight close)") },
+                        )
+                        FilterChip(
+                            selected = meshDegree == 1,
+                            onClick = { if (!meshing && meshDegree != 1) { meshDegree = 1; clearOutput() } },
+                            label = { Text("Linear (d1 fast)") },
+                        )
+                        FilterChip(
+                            selected = meshDegree == 2,
+                            onClick = { if (!meshing && meshDegree != 2) { meshDegree = 2; clearOutput() } },
+                            label = { Text("Quadratic (d2 smooth)") },
+                        )
                     }
+
+                    Text(
+                        text = "Bounding Padding (scale): ${String.format(Locale.US, "%.2f", meshScale)}×",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshScale,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(1.05f, 2.0f)
+                                if (snapped != meshScale) {
+                                    meshScale = snapped
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 1.05f..2.0f,
+                        enabled = !meshing,
+                    )
+
+                    Text(
+                        text = "Hole Fill Ratio (trim merge): ${String.format(Locale.US, "%.1f", meshHoleFillRatio * 100f)}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshHoleFillRatio * 100f,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snappedPct = (kotlin.math.round(v * 10f) / 10f).coerceIn(0f, 5.0f)
+                                val r = snappedPct / 100f
+                                if (kotlin.math.abs(r - meshHoleFillRatio) > 1e-5f) {
+                                    meshHoleFillRatio = r
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 0f..5.0f,
+                        enabled = !meshing,
+                    )
+
+                    Text(
+                        text = "Island Pruning: ${if (meshIslandAreaRatio <= 0.0001f) "Off" else "${String.format(Locale.US, "%.1f", meshIslandAreaRatio * 100f)}% area"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshIslandAreaRatio * 100f,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snappedPct = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 10.0f)
+                                val r = snappedPct / 100f
+                                if (kotlin.math.abs(r - meshIslandAreaRatio) > 1e-5f) {
+                                    meshIslandAreaRatio = r
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 0f..10.0f,
+                        enabled = !meshing,
+                    )
+
+                    Text("Normal Estimation (unoriented clouds)", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        text = "PCA Neighborhood Radius: ${String.format(Locale.US, "%.2f", meshNormalRadiusScale)}×",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshNormalRadiusScale,
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val snapped = (kotlin.math.round(v * 4f) / 4f).coerceIn(0.5f, 3.0f)
+                                if (snapped != meshNormalRadiusScale) {
+                                    meshNormalRadiusScale = snapped
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 0.5f..3.0f,
+                        enabled = !meshing,
+                    )
+                    Text(
+                        text = "Normal Smooth Passes: $meshNormalSmoothPasses",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ComposeColor(0xFFCFD8E3),
+                    )
+                    Slider(
+                        value = meshNormalSmoothPasses.toFloat(),
+                        onValueChange = { v ->
+                            if (!meshing) {
+                                val p = kotlin.math.round(v).toInt().coerceIn(0, 5)
+                                if (p != meshNormalSmoothPasses) {
+                                    meshNormalSmoothPasses = p
+                                    clearOutput()
+                                }
+                            }
+                        },
+                        valueRange = 0f..5f,
+                        steps = 4,
+                        enabled = !meshing,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = meshCleanFloaters,
+                                onCheckedChange = { checked ->
+                                    if (!meshing && meshCleanFloaters != checked) {
+                                        meshCleanFloaters = checked
+                                        clearOutput()
+                                    }
+                                },
+                            )
+                            Text("Remove floaters")
+                        }
+                        TextButton(
+                            enabled = !meshing,
+                            onClick = {
+                                meshDetail = PointCloudToMeshConverter.DetailPreset.MEDIUM
+                                meshOctreeDepth = 9
+                                meshTrimLevel = 0.50f
+                                meshSamplesPerNode = 2.0f
+                                meshPointWeight = 4.0f
+                                meshScale = 1.15f
+                                meshHoleFillRatio = 0.001f
+                                meshIslandAreaRatio = 0.005f
+                                meshDegree = 1
+                                meshBoundaryType = 0
+                                meshNormalRadiusScale = 1.0f
+                                meshNormalSmoothPasses = 1
+                                meshCleanFloaters = true
+                                clearOutput()
+                            },
+                        ) { Text("Reset") }
+                    }
+
                     if (meshing) {
                         LinearProgressIndicator(
                             progress = { meshProgress.coerceIn(0f, 1f) },
@@ -894,8 +1271,10 @@ class SplatLibraryActivity : ComponentActivity() {
                             res.sizeMm[1],
                             res.sizeMm[2],
                         )
+                        val trimTag = if (res.trimLevel <= 0.001f) "watertight" else "trim ${String.format(Locale.US, "%.2f", res.trimLevel)}"
+                        val depthTag = if (res.octreeDepth > 0) "d=${res.octreeDepth} (${String.format(Locale.US, "%.2f", res.voxelMm)} mm)" else "${String.format(Locale.US, "%.2f", res.voxelMm)} mm"
                         Text(
-                            text = "${res.triangles} triangles · $dim\n${res.sourceNote}",
+                            text = "${res.triangles} triangles · $depthTag · $trimTag\n$dim · ${res.sourceNote}",
                             color = ComposeColor(0xFFA5F0B5),
                             style = MaterialTheme.typography.bodySmall,
                         )
@@ -905,11 +1284,16 @@ class SplatLibraryActivity : ComponentActivity() {
             confirmButton = {
                 val done = meshResult
                 if (done != null) {
-                    Button(onClick = {
-                        saveAndShareFile(done.stlFile, StlExport.STL_MIME, "Share STL Mesh")
-                        meshTarget = null
-                    }) {
-                        Text("Save & Share STL")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { runMeshConversion(entry) }) {
+                            Text("Re-run")
+                        }
+                        Button(onClick = {
+                            saveAndShareFile(done.stlFile, StlExport.STL_MIME, "Share STL Mesh")
+                            meshTarget = null
+                        }) {
+                            Text("Save & Share")
+                        }
                     }
                 } else {
                     Button(

@@ -655,11 +655,11 @@ class VioRunner(
                 Log.i(TAG, "Universal VIO LoopMatcher async init ready=$ok")
             }, "vio-loop-lg-init").start()
         }
-        // Track-continuity PyrLK bridge for LighterGlue (on by default so single-frame blur
-        // doesn't break 10-frame sliding-window tracks; disable via "0" in Settings -> Development).
+        // Optional track-continuity PyrLK bridge for LighterGlue (OFF by default to match upstream
+        // SuperVINS pure-LightGlue tracking; enable via "1" in Settings -> Development for A/B).
         try {
             val kf = File(ctx.filesDir, "klt_fallback.txt")
-            val on = !kf.exists() || kf.readText().trim() != "0"
+            val on = kf.exists() && kf.readText().trim() == "1"
             NativeLib.nativeVioSetKltFallback(if (on) 1 else 0)
             Log.i(TAG, "KLT track bridge=" + on)
         } catch (e: Exception) {
@@ -669,11 +669,11 @@ class VioRunner(
         try {
             val f = java.io.File(ctx.filesDir, "flood.txt")
             if (f.exists()) {
-                var mt = 180
-                var md = 8.0f
+                var mt = 400
+                var md = 5.0f
                 var mf = 400
                 var rq = 0
-                var lt = 0.10f
+                var lt = 0.08f
                 for (line in f.readLines()) {
                     val p = line.split('=')
                     if (p.size == 2) {
@@ -696,7 +696,7 @@ class VioRunner(
             Log.w(TAG, "flood.txt read failed", e)
         }
         // Dedicated visual VIO thread (XFeat + LighterGlue + Ceres) so 30 Hz camera/laser capture never stalls.
-        val tVis = android.os.HandlerThread("vio-vis", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        val tVis = android.os.HandlerThread("vio-vis", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         visualThread = tVis
         visualHandler = android.os.Handler(tVis.looper)
         visualBusy.set(false)

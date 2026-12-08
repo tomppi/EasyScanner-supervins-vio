@@ -2,7 +2,7 @@ package com.rawmechatronics.easyscanner.splat
 
 import android.content.Context
 import android.util.Log
-import com.rawmechatronics.easyscanner.NativeLiveTsdf
+import com.rawmechatronics.easyscanner.NativePoissonMesher
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -18,33 +18,60 @@ import kotlin.math.sqrt
 
 /**
  * Converts a point cloud (`.ply` or `.splat`), triangle-mesh `.ply`, or 3D Gaussian Splat `.ply`
- * into a printable binary `.stl` mesh on-device using [NativeLiveTsdf] (Dual Contouring +
- * Marching Cubes fallback).
+ * into a printable binary `.stl` mesh on-device using [NativePoissonMesher] (Screened Poisson
+ * Surface Reconstruction + Kazhdan SurfaceTrimmer density trimming).
  *
  * Strategy by input kind:
  * - **Triangle-mesh `.ply`** (`element face > 0`): converts faces directly to binary STL.
  * - **Trained 3DGS `.ply` with companion `dense.ply`** (`files/scans/<id>/dense.ply`): uses the
  *   dense, gravity-aligned, view-consistent oriented MVS surface points (typically 500k–1.5M pts)
- *   rotated from COLMAP Y-down to TrioSlicer Z-up so the resulting STL is solid and sits upright.
+ *   in Z-up so the resulting STL is solid and sits upright.
  * - **Standalone 3DGS `.ply`** (no companion `dense.ply`): adapts opacity filtering to Cross3DGS /
  *   MCMC opacity distributions, samples a 5-point tangent surfel disk across each flat Gaussian
- *   so voxels don't have pinholes, and rotates Y-down to Z-up.
+ *   so surfaces don't have pinholes, and rotates Y-down to Z-up.
  * - **Laser / Fusion `.ply` & `.splat` point clouds**: spatial floater cleanup + adaptive local
- *   3x3 covariance PCA normal estimation + Dual Contouring STL extraction.
+ *   3x3 covariance PCA normal estimation + Screened Poisson reconstruction with density trimming.
  */
 object PointCloudToMeshConverter {
 
     private const val TAG = "PointCloudToMesh"
 
-    enum class DetailPreset(val label: String, val targetVoxelsAcross: Int, val minVoxelMm: Float) {
-        COARSE("Coarse", 120, 2.0f),
-        MEDIUM("Medium", 200, 1.2f),
-        FINE("Fine", 280, 0.8f),
+    enum class DetailPreset(
+        val label: String,
+        val targetVoxelsAcross: Int,
+        val minVoxelMm: Float,
+        val poissonMaxDepth: Int,
+    ) {
+        DRAFT("Draft", 90, 2.5f, 7),
+        COARSE("Coarse", 120, 2.0f, 8),
+        MEDIUM("Medium", 200, 1.2f, 9),
+        FINE("Fine", 280, 0.8f, 10),
+        ULTRA("Ultra", 400, 0.4f, 11),
+    }
+
+    enum class TrimPreset(val label: String, val trimLevel: Float) {
+        WATERTIGHT("Close / Solid", 0.0f),
+        GENTLE("Gentle", 0.25f),
+        BALANCED("Balanced", 0.50f),
+        FIRM("Firm", 0.70f),
+        STRICT("Strict", 0.90f),
     }
 
     data class Options(
         val detail: DetailPreset = DetailPreset.MEDIUM,
+        val octreeDepth: Int? = null,           // 5..12 (null = auto from detail preset)
+        val trimLevel: Float = 0.50f,           // 0.0 = watertight / close all holes .. 1.0 = strict trim
+        val samplesPerNode: Float = 2.0f,       // 1.0 crisp .. 40.0 ultra smooth
+        val pointWeight: Float = 4.0f,          // 0.0 unscreened smooth .. 16.0 tight lock
+        val scale: Float = 1.15f,               // 1.05..2.00 bounding cube padding
+        val holeFillRatio: Float = 0.001f,      // 0.0..0.05 (0%..5% hole merge when trimming)
+        val islandAreaRatio: Float = 0.005f,    // 0.0..0.10 (0%..10% disconnected island pruning)
+        val degree: Int = 1,                    // 1 = Linear (fast), 2 = Quadratic (C1 smooth)
+        val boundaryType: Int = NativePoissonMesher.BOUNDARY_NEUMANN, // 0=Neumann, 1=Dirichlet
+        val normalRadiusScale: Float = 1.0f,    // 0.5..3.0 PCA neighborhood multiplier
+        val normalSmoothPasses: Int = 1,        // 0..5 bilateral normal smoothing passes
         val cleanFloaters: Boolean = true,
+        val removeIslands: Boolean = true,
     )
 
     data class Result(
@@ -56,6 +83,8 @@ object PointCloudToMeshConverter {
         val sizeMm: FloatArray,
         val sourceNote: String,
         val directMeshCopy: Boolean = false,
+        val octreeDepth: Int = 0,
+        val trimLevel: Float = 0f,
     )
 
     internal data class OrientedCloud(
@@ -94,7 +123,7 @@ object PointCloudToMeshConverter {
             }
         }
 
-        require(NativeLiveTsdf.available) { "Native TSDF mesher is unavailable on this device" }
+        require(NativePoissonMesher.available) { "Native Poisson mesher is unavailable on this device" }
 
         val isGaussian = ext == "ply" && SplatLibrary.isGaussianSplat(source)
         val companionDense = if (isGaussian) findCompanionDensePly(context, source) else null
@@ -103,11 +132,11 @@ object PointCloudToMeshConverter {
         val parsed: OrientedCloud
         if (companionDense != null) {
             onProgress(0.22f, "Reading dense MVS surface (${companionDense.name})…")
-            // Parallax dense.ply is COLMAP Y-down gravity-aligned; rotate Y-down -> Z-up for build plate.
+            // Parallax sfm.cpp gravity-aligns dense.ply to Z-up (+Z up); keep native Z-up directly.
             parsed = parsePointCloudPly(
                 ply = companionDense,
                 filterFloaters = options.cleanFloaters,
-                yDownToZUp = true,
+                yDownToZUp = false,
                 maxKeep = 350_000,
             )
             sourceNote = "Dense MVS surface (${parsed.inputCount} pts)"
@@ -134,72 +163,148 @@ object PointCloudToMeshConverter {
         }
         require(cleaned.count >= 30) { "Too few points remained after floater cleanup (${cleaned.count})" }
 
-        val oriented = if (cleaned.hasNormals) {
-            cleaned
-        } else {
-            onProgress(0.58f, "Estimating surface normals (${cleaned.count} pts)…")
-            estimateNormalsPca(cleaned)
-        }
-
-        val (robMin, robMax) = computeRobustBounds(oriented.xyzM, oriented.count)
+        val (robMin, robMax) = computeRobustBounds(cleaned.xyzM, cleaned.count)
         val sx = (robMax[0] - robMin[0]).coerceAtLeast(0.01f)
         val sy = (robMax[1] - robMin[1]).coerceAtLeast(0.01f)
         val sz = (robMax[2] - robMin[2]).coerceAtLeast(0.01f)
         val spanM = maxOf(sx, sy, sz)
 
+        val scale = options.scale.coerceIn(1.05f, 2.0f)
         val voxelM = max(
             options.detail.minVoxelMm * 0.001f,
             spanM / options.detail.targetVoxelsAcross.toFloat(),
-        ).coerceIn(0.00075f, 0.025f)
-        val voxelMm = voxelM * 1000f
+        ).coerceIn(0.0003f, 0.025f)
+        val depth = options.octreeDepth?.coerceIn(5, 12)
+            ?: NativePoissonMesher.depthForVoxel(
+                spanM = spanM,
+                targetVoxelM = voxelM,
+                minDepth = (options.detail.poissonMaxDepth - 1).coerceAtLeast(5),
+                maxDepth = options.detail.poissonMaxDepth,
+                scale = scale,
+            )
+        val voxelMm = NativePoissonMesher.effectiveCellMm(spanM, depth, scale)
+        val trimLevel = options.trimLevel.coerceIn(0f, 1.0f)
+        val samplesPerNode = options.samplesPerNode.coerceIn(1f, 40f)
+        val pointWeight = options.pointWeight.coerceIn(0f, 16f)
+        val islandRatio = if (options.removeIslands) options.islandAreaRatio.coerceIn(0f, 0.15f) else 0f
+        val holeFillRatio = options.holeFillRatio.coerceIn(0f, 0.10f)
+        val degree = options.degree.coerceIn(1, 2)
+        val boundaryType = options.boundaryType.coerceIn(0, 1)
+        val extraParams = NativePoissonMesher.packExtraParams(
+            scale = scale,
+            holeFillRatio = holeFillRatio,
+            degree = degree,
+            boundaryType = boundaryType,
+            normalRadiusScale = options.normalRadiusScale.coerceIn(0.5f, 3.0f),
+            normalSmoothPasses = options.normalSmoothPasses.coerceIn(0, 5),
+        )
+        val trimNote = if (trimLevel <= 0.001f) "watertight" else "trim %.2f".format(java.util.Locale.US, trimLevel)
 
-        onProgress(0.74f, "Integrating ${oriented.count} points (${String.format("%.2f", voxelMm)} mm voxels)…")
-        val packed = FloatArray(oriented.count * 6)
-        for (i in 0 until oriented.count) {
-            val p3 = i * 3
-            val p6 = i * 6
-            packed[p6] = oriented.xyzM[p3]
-            packed[p6 + 1] = oriented.xyzM[p3 + 1]
-            packed[p6 + 2] = oriented.xyzM[p3 + 2]
-            packed[p6 + 3] = oriented.nxyz[p3]
-            packed[p6 + 4] = oriented.nxyz[p3 + 1]
-            packed[p6 + 5] = oriented.nxyz[p3 + 2]
-        }
-
-        val maxDepthM = max(4.0, spanM * 2.5)
-        var triangles = 0
-        val handle = NativeLiveTsdf.nativeCreate(voxelM, voxelM * 4.0f, 131072, maxDepthM)
-        try {
-            NativeLiveTsdf.nativeIntegrateOrientedPoints(handle, packed, oriented.rgb, oriented.count, 3.0f)
-            onProgress(0.88f, "Extracting Dual Contouring STL mesh…")
-            var tris = NativeLiveTsdf.nativeWriteMeshStlDualContouring(handle, outStl.absolutePath, true)
-            if (tris <= 0) {
-                tris = NativeLiveTsdf.nativeWriteMeshStl(handle, outStl.absolutePath, true)
+        val stats = FloatArray(5)
+        val triangles: Int
+        if (cleaned.hasNormals) {
+            onProgress(0.68f, "Screened Poisson (d=$depth, $trimNote, ${cleaned.count} pts)…")
+            val packed = FloatArray(cleaned.count * 6)
+            for (i in 0 until cleaned.count) {
+                val p3 = i * 3
+                val p6 = i * 6
+                packed[p6] = cleaned.xyzM[p3]
+                packed[p6 + 1] = cleaned.xyzM[p3 + 1]
+                packed[p6 + 2] = cleaned.xyzM[p3 + 2]
+                packed[p6 + 3] = cleaned.nxyz[p3]
+                packed[p6 + 4] = cleaned.nxyz[p3 + 1]
+                packed[p6 + 5] = cleaned.nxyz[p3 + 2]
             }
-            triangles = max(0, tris)
-        } finally {
-            NativeLiveTsdf.nativeDestroy(handle)
+            triangles = max(
+                0,
+                NativePoissonMesher.nativeReconstructOriented(
+                    xyzNxyz = packed,
+                    rgb = null,
+                    weights = null,
+                    count = cleaned.count,
+                    depth = depth,
+                    samplesPerNode = samplesPerNode,
+                    pointWeight = pointWeight,
+                    trimLevel = trimLevel,
+                    islandAreaRatio = islandRatio,
+                    outStlPath = outStl.absolutePath,
+                    outPlyPath = null,
+                    toMillimetres = true,
+                    extraParams = extraParams,
+                    outStats5 = stats,
+                ),
+            )
+        } else {
+            // Compute smooth multi-threaded strided PCA normals in native C++ oriented outward from
+            // the robust cloud center, avoiding 1D-stripe bias on dense laser/.splat scans.
+            onProgress(0.60f, "Estimating smooth normals & Screened Poisson (d=$depth, $trimNote)…")
+            val centX = (robMin[0] + robMax[0]) * 0.5f
+            val centY = (robMin[1] + robMax[1]) * 0.5f
+            val centZ = (robMin[2] + robMax[2]) * 0.5f
+            val camRef = FloatArray(cleaned.count * 3)
+            for (i in 0 until cleaned.count) {
+                val p3 = i * 3
+                val px = cleaned.xyzM[p3]
+                val py = cleaned.xyzM[p3 + 1]
+                val pz = cleaned.xyzM[p3 + 2]
+                val rx = px - centX
+                val ry = py - centY
+                val rz = pz - centZ
+                if (rx * rx + ry * ry + rz * rz > 1e-8f) {
+                    camRef[p3] = px + rx
+                    camRef[p3 + 1] = py + ry
+                    camRef[p3 + 2] = pz + rz
+                } else {
+                    camRef[p3] = px
+                    camRef[p3 + 1] = py
+                    camRef[p3 + 2] = pz + 1f
+                }
+            }
+            triangles = max(
+                0,
+                NativePoissonMesher.nativeReconstructFromCameraPoints(
+                    worldXyz = cleaned.xyzM,
+                    camCenters = camRef,
+                    rgb = null,
+                    weights = null,
+                    count = cleaned.count,
+                    depth = depth,
+                    samplesPerNode = samplesPerNode,
+                    pointWeight = pointWeight,
+                    trimLevel = trimLevel,
+                    islandAreaRatio = islandRatio,
+                    outStlPath = outStl.absolutePath,
+                    outPlyPath = null,
+                    toMillimetres = true,
+                    extraParams = extraParams,
+                    outStats5 = stats,
+                ),
+            )
         }
 
         require(triangles > 0 && outStl.isFile && outStl.length() > 84L) {
-            "TSDF extracted 0 triangles — try Coarse detail or disable floater filtering"
+            "Poisson reconstruction extracted 0 triangles (d=$depth, $trimNote) — try Close/Solid trim or lower depth"
         }
 
         onProgress(1f, "STL mesh ready")
         Log.i(
             TAG,
-            "meshed ${source.name} ($sourceNote) -> ${outStl.name} " +
-                "pts=${oriented.count}/${parsed.inputCount} voxel=${String.format("%.2f", voxelMm)}mm tris=$triangles",
+            "Poisson meshed ${source.name} ($sourceNote) -> ${outStl.name} " +
+                "pts=${cleaned.count}/${parsed.inputCount} d=$depth cell=${String.format("%.2f", voxelMm)}mm " +
+                "spn=$samplesPerNode pw=$pointWeight trim=$trimLevel " +
+                "tris=${stats[0].toInt()}->$triangles trimTh=${String.format("%.2f", stats[4])}",
         )
         return Result(
             stlFile = outStl,
             triangles = triangles,
             inputPoints = parsed.inputCount,
-            keptPoints = oriented.count,
+            keptPoints = cleaned.count,
             voxelMm = voxelMm,
             sizeMm = floatArrayOf(sx * 1000f, sy * 1000f, sz * 1000f),
             sourceNote = sourceNote,
             directMeshCopy = false,
+            octreeDepth = depth,
+            trimLevel = trimLevel,
         )
     }
 
@@ -461,10 +566,11 @@ object PointCloudToMeshConverter {
 
         fun pushPoint(gx: Float, gy: Float, gz: Float, r: Byte, g: Byte, b: Byte) {
             if (kept >= cap) return
-            // Rotate COLMAP Y-down -> TrioSlicer Z-up: (x, y, z) -> (x, z, -y)
+            // Cross3DGS trains on Parallax's Z-up COLMAP scene (normalize_world=false) and exports
+            // splat.ply verbatim in Z-up; keep native Z-up directly for the build plate.
             xyzM[kept * 3] = (gx - cx) * toMetres
-            xyzM[kept * 3 + 1] = (gz - cz) * toMetres
-            xyzM[kept * 3 + 2] = -(gy - cy) * toMetres
+            xyzM[kept * 3 + 1] = (gy - cy) * toMetres
+            xyzM[kept * 3 + 2] = (gz - cz) * toMetres
             rgb[kept * 3] = r
             rgb[kept * 3 + 1] = g
             rgb[kept * 3 + 2] = b

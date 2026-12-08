@@ -1,6 +1,7 @@
 // Parallax: JNI bridge for io.github.foadsf.parallax.NativeCore.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <algorithm>
+#include <cmath>
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <jni.h>
@@ -177,20 +178,22 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         rec.addCamera(m);
     }
     const int ni = env->GetArrayLength(images);
+    const int motionLen = imageMotion ? env->GetArrayLength(imageMotion) : 0;
+    const int mStride = (ni > 0 && motionLen >= ni * 10) ? 10 : 6;
     if (ni < 0 || env->GetArrayLength(imageCams) < ni || env->GetArrayLength(imageRig) < ni ||
-        env->GetArrayLength(imageUp) < ni * 3 || env->GetArrayLength(imageMotion) < ni * 6) {
+        env->GetArrayLength(imageUp) < ni * 3 || motionLen < ni * 6) {
         return env->NewStringUTF("{\"ok\":false,\"message\":\"invalid image metadata array length\"}");
     }
     std::vector<jint> cams(ni), rig(ni);
     std::vector<jfloat> up(size_t(ni) * 3);
-    std::vector<jdouble> motion(size_t(ni) * 6);
+    std::vector<jdouble> motion(size_t(ni) * size_t(mStride));
     std::vector<jdouble> vio(size_t(ni) * 16, 0.0);
     std::vector<jint> vioFlags(ni, 0);
     if (ni > 0) {
         env->GetIntArrayRegion(imageCams, 0, ni, cams.data());
         env->GetIntArrayRegion(imageRig, 0, ni, rig.data());
         env->GetFloatArrayRegion(imageUp, 0, ni * 3, up.data());
-        env->GetDoubleArrayRegion(imageMotion, 0, ni * 6, motion.data());
+        env->GetDoubleArrayRegion(imageMotion, 0, ni * mStride, motion.data());
         if (imageVio && env->GetArrayLength(imageVio) >= ni * 16) {
             env->GetDoubleArrayRegion(imageVio, 0, ni * 16, vio.data());
         }
@@ -202,6 +205,7 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
             return env->NewStringUTF("{\"ok\":false,\"message\":\"image metadata copy failed\"}");
         }
     }
+    int focusIntrCount = 0;
     for (int i = 0; i < ni; ++i) {
         auto js = static_cast<jstring>(env->GetObjectArrayElement(images, i));
         ImageInput in;
@@ -212,11 +216,26 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         in.upX = up[3 * i];
         in.upY = up[3 * i + 1];
         in.upZ = up[3 * i + 2];
-        const double* mo = &motion[size_t(i) * 6];
+        const double* mo = &motion[size_t(i) * size_t(mStride)];
         in.time = mo[0];
         in.rollingShutterSkew = mo[1];
         in.gyroX = mo[2]; in.gyroY = mo[3]; in.gyroZ = mo[4];
         in.hasGyro = mo[5] > 0.5;
+        if (mStride >= 10) {
+            const double fxs = mo[6], fys = mo[7], dcx = mo[8], dcy = mo[9];
+            if (std::isfinite(fxs) && std::isfinite(fys) && std::isfinite(dcx) && std::isfinite(dcy) &&
+                fxs >= 0.90 && fxs <= 1.10 && fys >= 0.90 && fys <= 1.10 &&
+                std::abs(dcx) <= 40.0 && std::abs(dcy) <= 40.0 &&
+                (std::abs(fxs - 1.0) > 1e-5 || std::abs(fys - 1.0) > 1e-5 ||
+                 std::abs(dcx) > 0.01 || std::abs(dcy) > 0.01)) {
+                in.hasFocusIntr = true;
+                in.fxScale = fxs;
+                in.fyScale = fys;
+                in.dCxPx = dcx;
+                in.dCyPx = dcy;
+                ++focusIntrCount;
+            }
+        }
         if (vioFlags[i] > 0) {
             in.hasVio = true;
             const double* v = &vio[size_t(i) * 16];
@@ -241,8 +260,8 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         }
         return keep == JNI_TRUE;
     };
-    LOGI("reconstructing %d images, %d cameras (feat=%d/%d win=%d ratio=%.3f reproj=%.2f tri=%.2f rs=%d dense=%d/%d/%d marker=%.0fmm)",
-         ni, nc, opt.featureMaxSide, opt.maxFeatures, opt.matchWindow, opt.ratioTest,
+    LOGI("reconstructing %d images (%d focus-K), %d cameras (feat=%d/%d win=%d ratio=%.3f reproj=%.2f tri=%.2f rs=%d dense=%d/%d/%d marker=%.0fmm)",
+         ni, focusIntrCount, nc, opt.featureMaxSide, opt.maxFeatures, opt.matchWindow, opt.ratioTest,
          opt.maxReprojError, opt.minTriAngleDeg, opt.rollingShutter ? 1 : 0,
          opt.dense ? 1 : 0, opt.denseMaxSide, opt.maxDenseImages, opt.markerSizeMm);
     const Result r = rec.run(str(env, outDir), str(env, imageRoot), fn);

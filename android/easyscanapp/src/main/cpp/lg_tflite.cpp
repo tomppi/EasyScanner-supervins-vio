@@ -9,6 +9,7 @@
 #include <vector>
 #include <sys/stat.h>
 
+#include "cpu_topology.h"
 #include "tensorflow/lite/core/c/c_api.h"
 #include "QnnTFLiteDelegate.h"
 
@@ -18,8 +19,9 @@
 namespace {
 constexpr int MAX_KP = 400;
 constexpr int DESC_DIM = 64;
-std::atomic<float> g_vio_score_thresh{0.10f};
+std::atomic<float> g_vio_score_thresh{0.08f};
 std::atomic<float> g_loop_score_thresh{0.20f};
+std::atomic<float> g_last_vio_avg_score{0.0f};
 
 struct LGEngine {
   TfLiteModel* model = nullptr;
@@ -272,6 +274,7 @@ extern "C" int sp_lightglue_match(const float* kp0, const float* desc0, int n0,
   int count = 0;
   int raw_valid = 0;
   float max_s = 0.f;
+  float score_sum = 0.f;
   for (int i = 0; i < n0 && count < maxPairs; i++) {
     int32_t j = e->m0[i];
     if (j >= 0 && j < n1) {
@@ -280,16 +283,23 @@ extern "C" int sp_lightglue_match(const float* kp0, const float* desc0, int n0,
       if (e->ms0[i] >= thresh) {
         pairs[count * 2] = i;
         pairs[count * 2 + 1] = (int)j;
+        score_sum += e->ms0[i];
         count++;
       }
     }
   }
+  const float avg_s = (count > 0) ? (score_sum / (float)count) : 0.f;
+  g_last_vio_avg_score.store(avg_s, std::memory_order_relaxed);
   static int lg_stat_cnt = 0;
   if (++lg_stat_cnt % 30 == 1) {
-    LOG("LighterGlue [%s] infer=%.2fms n0=%d n1=%d raw=%d kept=%d thresh=%.2f maxScore=%.2f",
-        e->backendName.c_str(), inferMs, n0, n1, raw_valid, count, thresh, max_s);
+    LOG("LighterGlue [%s] infer=%.2fms n0=%d n1=%d raw=%d kept=%d thresh=%.2f avg=%.2f max=%.2f",
+        e->backendName.c_str(), inferMs, n0, n1, raw_valid, count, thresh, avg_s, max_s);
   }
   return count;
+}
+
+extern "C" float sp_lightglue_last_avg_score() {
+  return g_last_vio_avg_score.load(std::memory_order_relaxed);
 }
 
 extern "C" void sp_lightglue_set_vio_threshold(float v) {
@@ -333,8 +343,12 @@ int loopInit(const char* libDir, const char* modelPath) {
 
   if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_loop_", t0, /*allowHtp=*/false)) {
     LOGW("loop QNN GPU unavailable, retrying LighterGlue on CPU");
+    // Pin BEFORE TfLiteInterpreterCreate so XNNPACK's worker thread pool inherits LITTLE-core
+    // affinity (e.g. cpu0..2 on Fold5) and never steals Big/Prime cores from real-time VIO/Ceres.
+    const int little_cores = supervins::pinCurrentThreadToCluster(supervins::CpuCluster::LITTLE, "loop-lg-init", 10);
+    const int loop_threads = (little_cores > 0) ? std::max(1, std::min(3, little_cores)) : 3;
     auto* opts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(opts, 4);
+    TfLiteInterpreterOptionsSetNumThreads(opts, loop_threads);
     e->interp = TfLiteInterpreterCreate(e->model, opts);
     TfLiteInterpreterOptionsDelete(opts);
     if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
@@ -343,7 +357,7 @@ int loopInit(const char* libDir, const char* modelPath) {
       TfLiteModelDelete(e->model); delete e;
       return -3;
     }
-    e->backendName = "CPU";
+    e->backendName = "CPU-LITTLE";
   }
   mapIO(e);
   if (!e->kp0 || !e->d0 || !e->n0 || !e->kp1 || !e->d1 || !e->n1 || !e->matches0 || !e->mscores0 || !verifySizes(e)) {

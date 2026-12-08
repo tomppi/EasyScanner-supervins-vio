@@ -65,7 +65,7 @@ bool verifyPair(const State& s, int a, int b, const std::vector<std::pair<int, i
         pa.push_back(A.normalized[m.first]);
         pb.push_back(B.normalized[m.second]);
     }
-    const double f = 0.5 * (s.cameras[A.camera].fx + s.cameras[B.camera].fx);
+    const double f = 0.5 * (imageCamera(s, A).fx + imageCamera(s, B).fx);
     const double thr = 1.5 / f;  // 1.5 px in normalized units
     cv::Mat mask;
     // Nister's five-point solver inside RANSAC on calibrated (normalized) coordinates.
@@ -104,7 +104,7 @@ double reprojectionError(const State& s, const Point3D& p, const Observation& o)
     bool front = false;
     const cv::Point2f& obs = im.pixels[o.keypoint];
     const RowMotion m = rowMotion(s, im, obs.y, im.R);
-    const cv::Point2d uv = camToPixel(s.cameras[im.camera], m.A * (im.R * p.X + im.t + m.offset), &front);
+    const cv::Point2d uv = camToPixel(imageCamera(s, im), m.A * (im.R * p.X + im.t + m.offset), &front);
     if (!front) return 1e9;
     return cv::norm(uv - cv::Point2d(im.pixels[o.keypoint]));
 }

@@ -78,6 +78,22 @@ struct State {
     std::vector<Point3D> points;
 };
 
+// Returns the per-image effective CameraModel after applying FocusIntrinsicsModel K(D) shifts.
+inline CameraModel imageCamera(const CameraModel& base, const ImageInput& in) {
+    CameraModel c = base;
+    if (in.hasFocusIntr) {
+        c.fx *= in.fxScale;
+        c.fy *= in.fyScale;
+        c.cx += in.dCxPx;
+        c.cy += in.dCyPx;
+    }
+    return c;
+}
+
+inline CameraModel imageCamera(const State& s, const Image& im) {
+    return imageCamera(s.cameras[im.camera], im.input);
+}
+
 // features.cpp
 bool extractFeatures(State& s, int imageIndex);
 std::vector<std::pair<int, int>> matchDescriptors(const Image& a, const Image& b, float ratio);

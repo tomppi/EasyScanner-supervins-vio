@@ -19,7 +19,7 @@
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
 
-const int NUM_THREADS = 2;
+const int NUM_THREADS = 4;
 
 struct ResidualBlockInfo
 {
@@ -63,7 +63,7 @@ class MarginalizationInfo
     int globalSize(int size) const;
     void addResidualBlockInfo(ResidualBlockInfo *residual_block_info);
     void preMarginalize();
-    void marginalize(bool single_thread = false);
+    void marginalize(int num_threads = NUM_THREADS);
     std::vector<double *> getParameterBlocks(std::unordered_map<long, double *> &addr_shift);
 
     std::vector<ResidualBlockInfo *> factors;
