@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.1] - 2026-12-08
+
+### Fixed
+- **Strict Stereo+IMU VIO Initialization & Clean Rollback (`estimator.cpp`, `estimator.h`, `vio_jni.cpp`, `VioRunner`)**:
+  - Removed the silent monocular `initialStructure()` fallback when Stereo VIO is enabled so stereo initialization failures are surfaced explicitly instead of silently dropping to mono.
+  - Fixed a `last_marginalization_info` leak whenever a trial Stereo+IMU `optimization()` failed its bias/velocity check (previously poisoning later init attempts and causing immediate post-init `big IMU acc bias` reboots); deferred attempts now delete the trial prior and restore full window poses, velocities, biases, extrinsics, `td`, depths, and pre-integrations cleanly.
+  - Guarded against noisy short-baseline stereo PnP gyro-bias spikes (`|bg| >= 0.08 rad/s`) before cold-start optimization, expanded the one-time `INITIAL` Ceres budget (15 iterations / 80 ms), validated all window frames (`0..WINDOW_SIZE`), and exposed live `stereoObsCount` during init so `STEREO VIO FAILED` / `STEREO VIO INIT FAILED` banners clearly report low stereo matches or delayed convergence.
+- **Splat-Only `Track VIO` Button & Tab Switching (`MainActivity`)**:
+  - Kept the loaded SuperVINS/XFeat/LightGlue NPU session alive when switching between scan tabs (`Fusion`, `Laser Only`, `Splat Only`), reserving full teardown for Calibrate and Done (`shouldKeepVioStopped()`).
+  - Added `vioStarting` UI state (`Starting VIO…` / `VIO starting…`, disabled against double-taps), fixed the potential retry recursion if VIO creation fails, and surfaced an explicit Toast on startup error.
+- **Heterogeneous CPU Affinity Fallback (`cpu_topology.h`)**:
+  - Added automatic `PRIME → BIG+PRIME` fallback when Android/vendor cpuset policies temporarily gate CPU 7 (`EINVAL`), keeping `vio-vis` and `vio-stereo` off LITTLE cores.
+
 ## [1.4.0] - 2026-12-08
 
 ### Added
