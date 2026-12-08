@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.4.0] - 2026-12-08
+
+### Added
+- **Native On-Device Screened Poisson Surface Reconstruction & Density Trimming (`libpoisson_jni.so`, `poisson_mesher.h`, `NativePoissonMesher`)**:
+  - Replaced TSDF Dual Contouring across all four cloud-to-STL exporters (`PointCloudToMeshConverter`, `LaserOnlyExporter`, `LaserMvsFusion.fuse`, `LaserMvsFusion.meshFromCloudPly`) with vendored MIT-licensed Kazhdan `PoissonRecon` v18.76 (`SANITIZED_PR` ARM64-safe atomics & Clang fix) and Kazhdan `SurfaceTrimmer` edge-splitting density trimming, keeping `NativeLiveTsdf` intact for real-time live mesh streaming.
+  - Added multi-threaded strided PCA normal estimation with multi-pass edge-preserving bilateral normal smoothing, `Degree 1 (Linear)` / `Degree 2 (Quadratic)` B-spline solvers, `Neumann` / `Dirichlet` boundary conditions, hole-fill & floating-island cleanup, and automatic multi-stage extraction fallback.
+  - Expanded both the **Convert to STL** dialog (`SplatLibraryActivity`) and **Pipeline Settings** (`PipelineActivity`, `PipelineSettings`) with full live controls: Octree Depth (`5–12`), Density Trim (`0.00–1.00`), Samples/Node (`1–40`), Point Weight (`0–16`), Boundary (`Neumann` / `Dirichlet`), B-Spline Degree (`1` / `2`), Bounding Scale (`1.05–2.00`), Hole-Fill Ratio (`0–5%`), Island Area Ratio (`0–10%`), Normal Radius (`0.5–3.0×`), Bilateral Smooth Passes (`0–5`), Floater Removal toggle, and one-tap **Reset**.
+- **SuperVINS 400-Keypoint LightGlue, 4-Thread Ceres & 3-Cluster CPU Pinning (`cpu_topology.h`, `supervins_frontend.cpp`, `estimator.cpp`, `marginalization_factor.cpp`, `vio_jni.cpp`, `FrameProcessor`)**:
+  - Upgraded SuperVINS frontend to 400-keypoint LightGlue tracking with a 4-thread Ceres + marginalization backend (`4T`), boosting tracked feature age and stereo observations ~3× while cutting raw VIO drift.
+  - Added dynamic heterogeneous CPU topology pinning: `PRIME` core dedicated to `es-proc` (laser tracking), `vio-vis`, and `vio-stereo` (1T OpenCV); `BIG` cluster dedicated to 4T Ceres/marginalization `vio-backend`; `LITTLE` cluster dedicated to background 3T XNNPACK `LoopMatcher` and `nice=+10` `VioLoopCloser`.
+- **Fusion Capture & Splat Pipeline Parity (`Parallax`, `Cross3dgsUndistort`, `EasyScanImport`, `SplatCaptureSession`, `CameraController`)**:
+  - End-to-end per-frame `FocusIntrinsicsModel` `K(D)` propagated into Parallax C++ SfM, bundle adjustment, dense MVS, and `Cross3dgsUndistort`.
+  - Two-pass Fusion `"laser_frames"` Sim(3) z-buffered depth seeding in `dense.cpp`, motion-blur sharpness gate on HD auto-capture, loop-closure & laser CNN summary reporting on Fusion completion, and `EasyScanImport` forwarding of loop/CNN reports and focus curves.
+
+### Fixed
+- **Fusion & Splat Capture Reliability**: Eliminated Ultrawide frame dropouts during `setStills()`, reset `highFpsRefused` cleanly across sessions, stopped VIO cleanly after finished Fusion scans, prevented `Fuse Only` from loading stale `splat.ply`, replaced root-dependent masking with root-free GrabCut masking, aligned STL export and `SplatViewer` 90° Z-up orientation, and brought Splat/Fusion settings dialogs into parity.
+
 ## [1.3.0] - 2026-12-07
 
 ### Added
