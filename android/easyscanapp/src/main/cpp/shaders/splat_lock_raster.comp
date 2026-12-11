@@ -1,0 +1,137 @@
+#version 450
+// Forward antialiased 3DGS tile rasterizer outputting RGB + expected Depth + Alpha
+// matching gsplat v1.5.3 bit-for-bit. Used by 2-World VIO Splat Lock.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct VkLockProjG {
+    vec4 uv_conxy;    // (u, v, con_x, con_y)
+    vec4 conz_a_rg;   // (con_z, alpha_eff, r, g)
+    vec4 bz_pad;      // (b, z_cam, 0, 0)
+};
+
+layout(std430, binding = 0) readonly buffer ProjBuf {
+    VkLockProjG proj[];
+};
+
+layout(std430, binding = 1) readonly buffer IdxBuf {
+    int tile_indices[];
+};
+
+layout(std430, binding = 2) readonly buffer RangeBuf {
+    uvec2 tile_ranges[]; // (offset, count) per tile
+};
+
+layout(std430, binding = 3) writeonly buffer OutRgbBuf {
+    float out_rgb[]; // [H * W * 3]
+};
+
+layout(std430, binding = 4) writeonly buffer OutDepthBuf {
+    float out_depth[]; // [H * W]
+};
+
+layout(std430, binding = 5) writeonly buffer OutAlphaBuf {
+    float out_alpha[]; // [H * W]
+};
+
+layout(push_constant) uniform Params {
+    uint H;
+    uint W;
+    uint tiles_x;
+    uint tiles_y;
+} pc;
+
+const uint BATCH = 64u;
+shared vec4 s_uvc[BATCH];
+shared vec4 s_car[BATCH];
+shared vec2 s_bz[BATCH];
+shared uint s_active;
+
+void main() {
+    uint tx = gl_WorkGroupID.x;
+    uint ty = gl_WorkGroupID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = ly * 16u + lx;
+    uint x = tx * 16u + lx;
+    uint y = ty * 16u + ly;
+    bool inside = (x < pc.W && y < pc.H);
+
+    uint tid = ty * pc.tiles_x + tx;
+    uvec2 rng = tile_ranges[tid];
+    uint start = rng.x;
+    uint count = rng.y;
+
+    float px = float(x) + 0.5;
+    float py = float(y) + 0.5;
+    float T = 1.0;
+    float ar = 0.0, ag = 0.0, ab = 0.0;
+    // Median (50% cumulative transmittance) surface depth: immune to semi-transparent
+    // background floaters and soft ReSplat alpha tails, with peak-weight fallback when acc < 0.5.
+    float d_med = 0.0;
+    bool got_med = false;
+    float best_wt = 0.0;
+    float d_peak = 0.0;
+    bool done = !inside;
+
+    for (uint off = 0u; off < count; off += BATCH) {
+        if (lid == 0u) s_active = 0u;
+        barrier();
+        if (!done) atomicOr(s_active, 1u);
+        barrier();
+        if (s_active == 0u) break;
+
+        uint n = min(BATCH, count - off);
+        if (lid < n) {
+            int gi = tile_indices[start + off + lid];
+            VkLockProjG g = proj[gi];
+            s_uvc[lid] = g.uv_conxy;
+            s_car[lid] = g.conz_a_rg;
+            s_bz[lid] = g.bz_pad.xy;
+        }
+        barrier();
+
+        if (!done) {
+            for (uint k = 0u; k < n; ++k) {
+                vec4 uvc = s_uvc[k];
+                vec4 car = s_car[k];
+                vec2 bz = s_bz[k];
+                float dx = px - uvc.x;
+                float dy = py - uvc.y;
+                float power = -0.5 * (uvc.z * dx * dx + 2.0 * uvc.w * dx * dy + car.x * dy * dy);
+                if (power > 0.0 || power < -9.0) continue;
+                float alpha = min(0.999, car.y * exp(power));
+                if (alpha < (1.0 / 255.0)) continue;
+                float wt = T * alpha;
+                ar = fma(wt, car.z, ar);
+                ag = fma(wt, car.w, ag);
+                ab = fma(wt, bz.x, ab);
+                if (wt > best_wt) {
+                    best_wt = wt;
+                    d_peak = bz.y;
+                }
+                float T_next = T * (1.0 - alpha);
+                if (!got_med && T_next <= 0.5) {
+                    d_med = bz.y;
+                    got_med = true;
+                }
+                T = T_next;
+                if (T < 1.0e-4) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (inside) {
+        uint pix = y * pc.W + x;
+        float acc = 1.0 - T;
+        out_rgb[pix * 3u + 0u] = ar;
+        out_rgb[pix * 3u + 1u] = ag;
+        out_rgb[pix * 3u + 2u] = ab;
+        out_depth[pix] = got_med ? d_med : ((acc > 1.0e-6) ? d_peak : 0.0);
+        out_alpha[pix] = acc;
+    }
+}

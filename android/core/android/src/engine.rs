@@ -851,6 +851,16 @@ impl Engine {
         self.events = 0;
     }
 
+    fn canonical_intrinsics(k: Intrinsics) -> (Intrinsics, f64) {
+        if k.width <= 0.0 || k.height <= 0.0 {
+            return (k, 1.0);
+        }
+        let cw: u32 = 960;
+        let ch: u32 = ((k.height * cw as f64 / k.width).round() as u32).max(120);
+        let sc = cw as f64 / k.width;
+        (k.for_frame(cw, ch), sc)
+    }
+
     fn poll_calibration(&mut self) {
         match self.calib.poll() {
             Some(Outcome::Solved { k, rms, camera_id, focus_diopters }) => {
@@ -860,29 +870,31 @@ impl Engine {
                     // Discard solve whose captured camera/focus no longer matches active config.
                     return;
                 }
+                let (k_canon, sc) = Self::canonical_intrinsics(k);
+                let rms_canon = rms * sc;
                 let file = IntrinsicsFile {
-                    fx: k.fx,
-                    fy: k.fy,
-                    cx: k.cx,
-                    cy: k.cy,
-                    dist: k.dist.to_vec(),
+                    fx: k_canon.fx,
+                    fy: k_canon.fy,
+                    cx: k_canon.cx,
+                    cy: k_canon.cy,
+                    dist: k_canon.dist.to_vec(),
                     calibrated: true,
-                    width: k.width as u32,
-                    height: k.height as u32,
+                    width: k_canon.width as u32,
+                    height: k_canon.height as u32,
                     camera_id: Some(camera_id),
                     focus_diopters,
-                    rms_px: Some(rms),
+                    rms_px: Some(rms_canon),
                 };
                 let saved = config::save_intrinsics(&self.dir, &file);
                 self.close_photos("camera re-calibrated");
-                self.k_base = k;
+                self.k_base = k_canon;
                 self.k_file = Some(file);
                 self.calib_active = false;
                 self.calib.reset();
                 self.calib_state = CalibState::Saved;
                 self.msgs.calib = match saved {
-                    Ok(()) => format!("SAVED | fx {:.0} cx {:.0} rms {rms:.2}px", k.fx, k.cx),
-                    Err(e) => format!("solved (rms {rms:.2}px) but NOT saved: {e}"),
+                    Ok(()) => format!("SAVED | fx {:.0} cx {:.0} rms {rms_canon:.2}px", k_canon.fx, k_canon.cx),
+                    Err(e) => format!("solved (rms {rms_canon:.2}px) but NOT saved: {e}"),
                 };
                 self.events |= ev::MESSAGES | ev::INTRINSICS_SAVED;
             }
@@ -901,7 +913,7 @@ impl Engine {
             // the points so far are triangulated with the old plane: they end that scan
             self.close_photos("laser plane re-fitted");
         }
-        let fitted_k = self.plane_fitted_k.unwrap_or(self.k_base);
+        let (fitted_k, _) = Self::canonical_intrinsics(self.plane_fitted_k.unwrap_or(self.k_base));
         let plane = SavedPlane { n: fit.n, d: fit.d, k: Some(fitted_k) };
         let saved = config::save_plane(&self.dir, &self.cfg.camera.id, &plane, fit.rms_mm, self.plane_cal.count());
         if saved.is_ok() {

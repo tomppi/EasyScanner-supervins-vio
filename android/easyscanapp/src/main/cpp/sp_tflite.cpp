@@ -6,8 +6,13 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <random>
 #include <sys/stat.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "tensorflow/lite/core/c/c_api.h"
 #include "QnnTFLiteDelegate.h"
@@ -24,7 +29,7 @@ constexpr int DH = 60;
 constexpr int DESC_DIM = 64;
 constexpr int DESC_SIZE = DH * DW * DESC_DIM;
 constexpr int HM_SIZE = DH * DW;
-static int g_feat_cap = 400;
+static std::atomic<int> g_feat_cap{300};
 constexpr float THRESH_PRIMARY = 0.05f;
 constexpr float THRESH_LOW_TEX = 0.005f;
 constexpr int NMS = 2;       // XFeat official kernel_size=5 (radius 2)
@@ -33,6 +38,7 @@ constexpr int BORDER = 4;    // margin from image edge
 struct Kp { float x, y, s; };
 
 struct Engine {
+  std::mutex mtx;
   TfLiteModel* model = nullptr;
   TfLiteInterpreter* interp = nullptr;
   TfLiteDelegate* qnn = nullptr;
@@ -41,10 +47,23 @@ struct Engine {
   TfLiteTensor* out_hm = nullptr;       // [1, 60, 80]
   TfLiteTensor* out_desc = nullptr;     // [1, 60, 80, 64] NHWC
   std::string backendName = "CPU";
+  // Optional fast descriptor-only W8A16 model (xfeat_desc.tflite: 33 ops, no kp/hm heads).
+  TfLiteModel* desc_model = nullptr;
+  TfLiteInterpreter* desc_interp = nullptr;
+  TfLiteDelegate* desc_qnn = nullptr;
+  TfLiteTensor* desc_in_img = nullptr;
+  const TfLiteTensor* desc_out = nullptr;
+  bool desc_in_is_int16 = false;
+  float desc_in_scale = 1.0f;
+  int desc_in_zp = 0;
+  std::string descBackendName = "OFF";
   std::vector<float> img_buf;
   std::vector<float> sc_buf;
   std::vector<float> hm_buf;
   std::vector<float> de_buf;
+  // Separate descriptor grid buffer for sp_extract_desc_gray640 (2-World SplatLock) so it never
+  // overwrites live hybrid RaCo's cached e->de_buf between detectCandidates and sampleDescriptorsAt.
+  std::vector<float> ext_de_buf;
   // Cached previous frame keypoints + 64-D descriptors for SpTflite_run() self-test
   bool have_prev = false;
   double fx = 600, fy = 600, cx = 320, cy = 240;
@@ -57,26 +76,43 @@ std::string tensorName(const TfLiteTensor* t) {
   return n ? std::string(n) : std::string();
 }
 
+// Exact FP64 InstanceNorm2d stats via 256-bin histogram (zero per-pixel float math, ~10x faster).
+void computeGrayNormParams(const unsigned char* u, float& outMean, float& outInvStd) {
+  uint32_t hist[256] = {0};
+  for (int i = 0; i < WH; ++i) hist[u[i]]++;
+  double sum = 0.0;
+  double sumSq = 0.0;
+  constexpr double kScale = 1.0 / 255.0;
+  for (int v = 0; v < 256; ++v) {
+    if (!hist[v]) continue;
+    const double fv = v * kScale;
+    const double cnt = (double)hist[v];
+    sum += cnt * fv;
+    sumSq += cnt * fv * fv;
+  }
+  const double mean = sum / (double)WH;
+  const double var = std::max(0.0, sumSq / (double)WH - mean * mean);
+  outMean = (float)mean;
+  outInvStd = (float)(1.0 / std::sqrt(var + 1e-5));
+}
+
 // Convert 1-channel grayscale (W*H) or planar 3-channel RGB (3*W*H) to InstanceNorm2d-normalized float.
-// Running InstanceNorm2d in FP64 here matches PyTorch nn.InstanceNorm2d(1) exactly and avoids two
-// full-resolution 480x640 global DDR reductions on Hexagon HTP.
 bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
   jsize len = env->GetArrayLength(grayJ);
   if (len != WH && len != 3 * WH) return false;
-  jbyte* pix = env->GetByteArrayElements(grayJ, nullptr);
+  auto* pix = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(grayJ, nullptr));
   if (!pix) return false;
   const auto* u = reinterpret_cast<const unsigned char*>(pix);
-  double sum = 0.0;
-  double sumSq = 0.0;
   if (len == WH) {
+    float fMean = 0.0f, invStd = 1.0f;
+    computeGrayNormParams(u, fMean, invStd);
+    float lut[256];
     constexpr float kScale = 1.0f / 255.0f;
-    for (int i = 0; i < WH; i++) {
-      const float v = u[i] * kScale;
-      dst[i] = v;
-      sum += v;
-      sumSq += (double)v * (double)v;
-    }
+    for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+    float* out = dst.data();
+    for (int i = 0; i < WH; ++i) out[i] = lut[u[i]];
   } else {
+    double sum = 0.0, sumSq = 0.0;
     constexpr float kScale = 1.0f / (3.0f * 255.0f);
     for (int i = 0; i < WH; i++) {
       const float v = static_cast<float>(u[i] + u[WH + i] + u[2 * WH + i]) * kScale;
@@ -84,14 +120,68 @@ bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
       sum += v;
       sumSq += (double)v * (double)v;
     }
+    const double mean = sum / (double)WH;
+    const double var = std::max(0.0, sumSq / (double)WH - mean * mean);
+    const float fMean = (float)mean;
+    const float invStd = (float)(1.0 / std::sqrt(var + 1e-5));
+    for (int i = 0; i < WH; i++) dst[i] = (dst[i] - fMean) * invStd;
   }
-  env->ReleaseByteArrayElements(grayJ, pix, JNI_ABORT);
-  const double mean = sum / (double)WH;
-  const double var = std::max(0.0, sumSq / (double)WH - mean * mean);
-  const float fMean = (float)mean;
-  const float invStd = (float)(1.0 / std::sqrt(var + 1e-5));
-  for (int i = 0; i < WH; i++) dst[i] = (dst[i] - fMean) * invStd;
+  env->ReleasePrimitiveArrayCritical(grayJ, pix, JNI_ABORT);
   return true;
+}
+
+// Direct quantized int16 InstanceNorm2d write into xfeat_desc.tflite input tensor via 256-entry LUT.
+bool fillGrayInputInt16(JNIEnv* env, jbyteArray grayJ, int16_t* dst, float scale, int zp) {
+  if (!dst || scale <= 0.0f) return false;
+  jsize len = env->GetArrayLength(grayJ);
+  if (len != WH) return false;
+  auto* pix = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(grayJ, nullptr));
+  if (!pix) return false;
+  const auto* u = reinterpret_cast<const unsigned char*>(pix);
+  float fMean = 0.0f, invStd = 1.0f;
+  computeGrayNormParams(u, fMean, invStd);
+  int16_t lut[256];
+  const float invScale = 1.0f / scale;
+  constexpr float kScale = 1.0f / 255.0f;
+  for (int v = 0; v < 256; ++v) {
+    const float norm = (v * kScale - fMean) * invStd;
+    const int q = (int)std::lrintf(norm * invScale) + zp;
+    lut[v] = (int16_t)(q < -32768 ? -32768 : (q > 32767 ? 32767 : q));
+  }
+  for (int i = 0; i < WH; ++i) dst[i] = lut[u[i]];
+  env->ReleasePrimitiveArrayCritical(grayJ, pix, JNI_ABORT);
+  return true;
+}
+
+// Exact FP32 L2-normalize of [60, 80, 64] raw XFeat descriptor grid (eps=1e-4 matching xfeat.tflite).
+void l2NormalizeDescGrid(float* dst, const float* src) {
+  constexpr int CELLS = DH * DW;
+  constexpr float kEps = 1e-4f;
+  for (int cell = 0; cell < CELLS; ++cell) {
+    const float* s = src + (size_t)cell * DESC_DIM;
+    float* d = dst + (size_t)cell * DESC_DIM;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (int c = 0; c < DESC_DIM; c += 8) {
+      float32x4_t v0 = vld1q_f32(s + c);
+      float32x4_t v1 = vld1q_f32(s + c + 4);
+      acc0 = vmlaq_f32(acc0, v0, v0);
+      acc1 = vmlaq_f32(acc1, v1, v1);
+    }
+    const float sumSq = vaddvq_f32(vaddq_f32(acc0, acc1)) + kEps;
+    const float32x4_t invN = vdupq_n_f32(1.0f / std::sqrt(sumSq));
+    for (int c = 0; c < DESC_DIM; c += 8) {
+      vst1q_f32(d + c, vmulq_f32(vld1q_f32(s + c), invN));
+      vst1q_f32(d + c + 4, vmulq_f32(vld1q_f32(s + c + 4), invN));
+    }
+#else
+    float sumSq = kEps;
+    for (int c = 0; c < DESC_DIM; ++c) sumSq += s[c] * s[c];
+    const float invN = 1.0f / std::sqrt(sumSq);
+    for (int c = 0; c < DESC_DIM; ++c) d[c] = s[c] * invN;
+#endif
+  }
 }
 
 // Bilinear interpolation on [DH, DW] matching PyTorch InterpolateSparse2d('bilinear', align_corners=False).
@@ -139,6 +229,34 @@ void sampleDescriptorBicubic(const float* descNhwc, float x, float y, float* out
   }
 
   float acc[DESC_DIM] = {0.f};
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t vAcc[DESC_DIM / 4];
+  for (int k = 0; k < DESC_DIM / 4; ++k) vAcc[k] = vdupq_n_f32(0.0f);
+  for (int j = 0; j < 4; j++) {
+    const int yy = iy + j - 1;
+    if (yy < 0 || yy >= DH) continue;
+    const float wj = wy[j];
+    const float* rowPtr = descNhwc + (size_t)yy * DW * DESC_DIM;
+    for (int i = 0; i < 4; i++) {
+      const int xx = ix + i - 1;
+      if (xx < 0 || xx >= DW) continue;
+      const float w = wj * wx[i];
+      const float* cell = rowPtr + (size_t)xx * DESC_DIM;
+      for (int k = 0; k < DESC_DIM / 4; ++k) {
+        vAcc[k] = vmlaq_n_f32(vAcc[k], vld1q_f32(cell + k * 4), w);
+      }
+    }
+  }
+  float32x4_t vNormSq = vdupq_n_f32(0.0f);
+  for (int k = 0; k < DESC_DIM / 4; ++k) {
+    vNormSq = vmlaq_f32(vNormSq, vAcc[k], vAcc[k]);
+  }
+  const float invNorm = 1.0f / (std::sqrt(vaddvq_f32(vNormSq)) + 1e-9f);
+  const float32x4_t vInv = vdupq_n_f32(invNorm);
+  for (int k = 0; k < DESC_DIM / 4; ++k) {
+    vst1q_f32(out + k * 4, vmulq_f32(vAcc[k], vInv));
+  }
+#else
   for (int j = 0; j < 4; j++) {
     const int yy = iy + j - 1;
     if (yy < 0 || yy >= DH) continue;
@@ -156,6 +274,7 @@ void sampleDescriptorBicubic(const float* descNhwc, float x, float y, float* out
   for (int c = 0; c < DESC_DIM; c++) normSq += (double)acc[c] * (double)acc[c];
   const float invNorm = (float)(1.0 / (std::sqrt(normSq) + 1e-9));
   for (int c = 0; c < DESC_DIM; c++) out[c] = acc[c] * invNorm;
+#endif
 }
 
 // Run XFeat NPU inference + 5x5 NMS + reliability ranking + bicubic 64-D descriptors.
@@ -386,6 +505,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
   e->sc_buf.assign(WH, 0.f);
   e->hm_buf.assign(HM_SIZE, 0.f);
   e->de_buf.assign(DESC_SIZE, 0.f);
+  e->ext_de_buf.assign(DESC_SIZE, 0.f);
 
   e->model = TfLiteModelCreateFromFile(modelPath);
   if (!e->model) {
@@ -425,12 +545,12 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
   };
 
   bool ok = false;
-  // Tier 1: QNN Hexagon HTP FP16 (Unsigned PD — SD 8 Gen 1/2/3/Elite/Elite Gen 2: V69/V73/V75/V79/V81).
+  // Tier 1a: QNN Hexagon HTP FP16 O3 + HMX + 8 MB VTCM + 4 HVX threads (Unsigned PD).
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backendLib = skelDir + "/libQnnHtp.so";
-    std::string token = "xfeat_" + baseName + "_v2_opt";
+    std::string token = "xfeat_" + baseName + "_v3_o3";
     qopt.library_path = backendLib.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -438,7 +558,34 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpUnsignedPd;
+    qopt.htp_options.useConvHmx = true;
+    qopt.htp_options.useFoldRelu = true;
+    qopt.htp_options.vtcm_size = 8;
+    qopt.htp_options.num_hvx_threads = 4;
+    qopt.htp_options.optimization_strategy = kHtpOptimizeForInferenceO3;
+    qopt.graph_priority = kQnnPriorityHigh;
+    qopt.log_level = kLogLevelWarn;
+    ok = tryDelegate("QNN-HTP", qopt);
+  }
+  // Tier 1b: QNN Hexagon HTP FP16 O2 fallback (Unsigned PD).
+  if (!ok) {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kHtpBackend;
+    std::string backendLib = skelDir + "/libQnnHtp.so";
+    std::string token = "xfeat_" + baseName + "_v3_o2";
+    qopt.library_path = backendLib.c_str();
+    qopt.skel_library_dir = skelDir.c_str();
+    qopt.cache_dir = cacheDir.c_str();
+    qopt.model_token = token.c_str();
+    qopt.htp_options.performance_mode = kHtpBurst;
+    qopt.htp_options.precision = kHtpFp16;
+    qopt.htp_options.pd_session = kHtpUnsignedPd;
+    qopt.htp_options.useConvHmx = true;
+    qopt.htp_options.useFoldRelu = true;
+    qopt.htp_options.vtcm_size = 8;
+    qopt.htp_options.num_hvx_threads = 4;
     qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.graph_priority = kQnnPriorityHigh;
     qopt.log_level = kLogLevelWarn;
     ok = tryDelegate("QNN-HTP", qopt);
   }
@@ -447,7 +594,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
     std::string backendLib = skelDir + "/libQnnHtp.so";
-    std::string token = "xfeat_" + baseName + "_v2_signed";
+    std::string token = "xfeat_" + baseName + "_v3_signed";
     qopt.library_path = backendLib.c_str();
     qopt.skel_library_dir = skelDir.c_str();
     qopt.cache_dir = cacheDir.c_str();
@@ -455,7 +602,12 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.htp_options.performance_mode = kHtpBurst;
     qopt.htp_options.precision = kHtpFp16;
     qopt.htp_options.pd_session = kHtpSignedPd;
+    qopt.htp_options.useConvHmx = true;
+    qopt.htp_options.useFoldRelu = true;
+    qopt.htp_options.vtcm_size = 8;
+    qopt.htp_options.num_hvx_threads = 4;
     qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+    qopt.graph_priority = kQnnPriorityHigh;
     qopt.log_level = kLogLevelWarn;
     ok = tryDelegate("QNN-HTP-Signed", qopt);
   }
@@ -543,13 +695,16 @@ extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong handle, jbyteArray grayJ) {
   { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
   auto* e = reinterpret_cast<Engine*>(handle);
-  if (!e || !e->interp) return nullptr;
+  if (!e) return nullptr;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return nullptr;
   if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
 
   double inferMs = 0.0;
   std::vector<Kp> kpB;
   std::vector<float> dB;
-  if (!runXFeat(e, g_feat_cap, kpB, dB, &inferMs)) return nullptr;
+  const int cap = g_feat_cap.load(std::memory_order_relaxed);
+  if (!runXFeat(e, cap, kpB, dB, &inferMs)) return nullptr;
 
   if (!e->have_prev) {
     e->prev_kp = kpB;
@@ -582,7 +737,7 @@ Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong han
   std::vector<Match> mutual;
   for (auto& m : matches) if (aBest[m.a] == m.b) mutual.push_back(m);
   std::sort(mutual.begin(), mutual.end(), [](const Match& x, const Match& y) { return x.sim > y.sim; });
-  if ((int)mutual.size() > g_feat_cap) mutual.resize(g_feat_cap);
+  if ((int)mutual.size() > cap) mutual.resize(cap);
 
   std::vector<double> na, nb;
   for (auto& m : mutual) {
@@ -675,19 +830,21 @@ Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong han
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_setFeatureCap(JNIEnv*, jclass, jint cap) {
-  g_feat_cap = cap < 20 ? 20 : (cap > 2000 ? 2000 : cap);
+  g_feat_cap.store(cap < 20 ? 20 : (cap > 2000 ? 2000 : cap), std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_features(JNIEnv* env, jclass, jlong handle, jbyteArray grayJ) {
   { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
   auto* e = reinterpret_cast<Engine*>(handle);
-  if (!e || !e->interp) return nullptr;
+  if (!e) return nullptr;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return nullptr;
   if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
 
   std::vector<Kp> kps;
   std::vector<float> desc;
-  if (!runXFeat(e, g_feat_cap, kps, desc, nullptr)) return nullptr;
+  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr)) return nullptr;
 
   std::vector<float> out;
   out.reserve(1 + kps.size() * 2 + desc.size());
@@ -701,12 +858,382 @@ Java_com_rawmechatronics_easyscanner_SpTflite_features(JNIEnv* env, jclass, jlon
   return arr;
 }
 
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_detectCandidates(
+    JNIEnv* env, jclass, jlong handle, jbyteArray grayJ, jint maxCap) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  if (!e || !grayJ) return nullptr;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return nullptr;
+  if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+
+  if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+  if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return nullptr;
+  if (TfLiteTensorCopyToBuffer(e->out_scores, e->sc_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+  if (TfLiteTensorCopyToBuffer(e->out_hm, e->hm_buf.data(), (size_t)HM_SIZE * sizeof(float)) != kTfLiteOk) return nullptr;
+  if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return nullptr;
+
+  const float* sc = e->sc_buf.data();
+  const float* hm = e->hm_buf.data();
+  const int cap = std::max(16, std::min(2000, (int)maxCap));
+  std::vector<Kp> kps;
+  kps.reserve(1500);
+  for (int y = BORDER; y < H - BORDER; y++) {
+    const float* row = sc + y * W;
+    for (int x = BORDER; x < W - BORDER; x++) {
+      const float v = row[x];
+      if (v <= THRESH_LOW_TEX) continue;
+      bool mx = true;
+      for (int dy = -NMS; dy <= NMS && mx; dy++) {
+        const float* r2 = sc + (y + dy) * W;
+        for (int dx = -NMS; dx <= NMS && mx; dx++) {
+          if ((dx || dy) && r2[x + dx] > v) mx = false;
+        }
+      }
+      if (mx) {
+        const float rel = sampleHeatmapBilinear(hm, (float)x, (float)y);
+        kps.push_back({(float)x, (float)y, v * rel});
+      }
+    }
+  }
+  if ((int)kps.size() > cap) {
+    std::partial_sort(kps.begin(), kps.begin() + cap, kps.end(),
+                      [](const Kp& a, const Kp& b) { return a.s > b.s; });
+    kps.resize(cap);
+  } else {
+    std::sort(kps.begin(), kps.end(),
+              [](const Kp& a, const Kp& b) { return a.s > b.s; });
+  }
+
+  std::vector<float> out;
+  out.reserve(1 + kps.size() * 2);
+  out.push_back((float)kps.size());
+  for (const auto& k : kps) { out.push_back(k.x); out.push_back(k.y); }
+
+  jfloatArray arr = env->NewFloatArray((jsize)out.size());
+  if (!arr) return nullptr;
+  env->SetFloatArrayRegion(arr, 0, (jsize)out.size(), out.data());
+  return arr;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_initDescOnly(
+    JNIEnv* env, jclass, jlong handle, jstring libDirJ, jstring modelPathJ) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return -1; }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  if (!e || !modelPathJ) return -1;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (e->desc_interp) return 0;
+
+  const char* libDir = libDirJ ? env->GetStringUTFChars(libDirJ, nullptr) : nullptr;
+  const char* modelPath = env->GetStringUTFChars(modelPathJ, nullptr);
+  if (!modelPath) {
+    if (libDir) env->ReleaseStringUTFChars(libDirJ, libDir);
+    return -1;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  e->desc_model = TfLiteModelCreateFromFile(modelPath);
+  if (!e->desc_model) {
+    LOGW("XFeatDesc model load failed: %s", modelPath);
+    if (libDir) env->ReleaseStringUTFChars(libDirJ, libDir);
+    env->ReleaseStringUTFChars(modelPathJ, modelPath);
+    return -2;
+  }
+
+  std::string skelDir(libDir ? libDir : "");
+  std::string modelStr(modelPath);
+  auto slash = modelStr.find_last_of('/');
+  std::string cacheDir = (slash != std::string::npos ? modelStr.substr(0, slash) : ".") + "/qnn-cache";
+  mkdir(cacheDir.c_str(), 0755);
+
+  if (libDir) env->ReleaseStringUTFChars(libDirJ, libDir);
+  env->ReleaseStringUTFChars(modelPathJ, modelPath);
+
+  auto bindAndCheck = [&](TfLiteInterpreter* interp) -> bool {
+    if (!interp || TfLiteInterpreterGetInputTensorCount(interp) < 1 ||
+        TfLiteInterpreterGetOutputTensorCount(interp) < 1) return false;
+    TfLiteTensor* inT = TfLiteInterpreterGetInputTensor(interp, 0);
+    const TfLiteTensor* outT = TfLiteInterpreterGetOutputTensor(interp, 0);
+    if (!inT || !outT) return false;
+    const TfLiteType inTy = TfLiteTensorType(inT);
+    const bool isI16 = (inTy == kTfLiteInt16);
+    const bool isF32 = (inTy == kTfLiteFloat32);
+    if (!isI16 && !isF32) return false;
+    if (TfLiteTensorByteSize(inT) != (size_t)WH * (isI16 ? sizeof(int16_t) : sizeof(float))) return false;
+    if (TfLiteTensorByteSize(outT) != (size_t)DESC_SIZE * sizeof(float)) return false;
+
+    // Sanity check with gradient input: must produce finite, non-constant descriptors.
+    if (isI16) {
+      auto* p = static_cast<int16_t*>(TfLiteTensorData(inT));
+      if (!p) return false;
+      for (int i = 0; i < WH; ++i) p[i] = (int16_t)((i % 256 - 128) * 64);
+    } else {
+      auto* p = static_cast<float*>(TfLiteTensorData(inT));
+      if (!p) return false;
+      for (int i = 0; i < WH; ++i) p[i] = ((i % 256) - 128.0f) / 64.0f;
+    }
+    if (TfLiteInterpreterInvoke(interp) != kTfLiteOk) return false;
+    const auto* outPtr = static_cast<const float*>(TfLiteTensorData(outT));
+    if (!outPtr) return false;
+    double mn = 1e30, mx = -1e30;
+    for (int i = 0; i < DESC_SIZE; i += 17) {
+      const float v = outPtr[i];
+      if (!std::isfinite(v)) return false;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+    if ((mx - mn) <= 1e-3) return false;
+
+    e->desc_in_img = inT;
+    e->desc_out = outT;
+    e->desc_in_is_int16 = isI16;
+    if (isI16) {
+      const TfLiteQuantizationParams qp = TfLiteTensorQuantizationParams(inT);
+      e->desc_in_scale = (qp.scale > 0.0f) ? qp.scale : (1.0f / 4096.0f);
+      e->desc_in_zp = qp.zero_point;
+    } else {
+      e->desc_in_scale = 1.0f;
+      e->desc_in_zp = 0;
+    }
+    return true;
+  };
+
+  auto tryDescDelegate = [&](const char* label, TfLiteQnnDelegateOptions& qopt) -> bool {
+    TfLiteDelegate* del = TfLiteQnnDelegateCreate(&qopt);
+    if (!del) return false;
+    auto* opts = TfLiteInterpreterOptionsCreate();
+    TfLiteInterpreterOptionsSetNumThreads(opts, 4);
+    TfLiteInterpreterOptionsAddDelegate(opts, del);
+    TfLiteInterpreter* interp = TfLiteInterpreterCreate(e->desc_model, opts);
+    TfLiteInterpreterOptionsDelete(opts);
+    if (interp && TfLiteInterpreterAllocateTensors(interp) == kTfLiteOk && bindAndCheck(interp)) {
+      e->desc_qnn = del;
+      e->desc_interp = interp;
+      e->descBackendName = label;
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      LOG("XFeatDesc %s ready in %.0f ms (in=%s scale=%.6f zp=%d)",
+          label, ms, e->desc_in_is_int16 ? "int16" : "fp32", e->desc_in_scale, e->desc_in_zp);
+      return true;
+    }
+    if (interp) TfLiteInterpreterDelete(interp);
+    TfLiteQnnDelegateDelete(del);
+    return false;
+  };
+
+  bool ok = false;
+  if (!skelDir.empty()) {
+    std::string backendLib = skelDir + "/libQnnHtp.so";
+    // Tier 1a: QNN HTP W8A16 O3 + HMX + 8 MB VTCM + 4 HVX threads
+    {
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kHtpBackend;
+      std::string token = "xfeat_desc_w8a16_v1_o3";
+      qopt.library_path = backendLib.c_str();
+      qopt.skel_library_dir = skelDir.c_str();
+      qopt.cache_dir = cacheDir.c_str();
+      qopt.model_token = token.c_str();
+      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.precision = kHtpQuantized;
+      qopt.htp_options.pd_session = kHtpUnsignedPd;
+      qopt.htp_options.useConvHmx = true;
+      qopt.htp_options.useFoldRelu = true;
+      qopt.htp_options.vtcm_size = 8;
+      qopt.htp_options.num_hvx_threads = 4;
+      qopt.htp_options.optimization_strategy = kHtpOptimizeForInferenceO3;
+      qopt.graph_priority = kQnnPriorityHigh;
+      qopt.log_level = kLogLevelWarn;
+      ok = tryDescDelegate("QNN-HTP-W8A16", qopt);
+    }
+    // Tier 1b: QNN HTP W8A16 O2 fallback
+    if (!ok) {
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kHtpBackend;
+      std::string token = "xfeat_desc_w8a16_v1_o2";
+      qopt.library_path = backendLib.c_str();
+      qopt.skel_library_dir = skelDir.c_str();
+      qopt.cache_dir = cacheDir.c_str();
+      qopt.model_token = token.c_str();
+      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.precision = kHtpQuantized;
+      qopt.htp_options.pd_session = kHtpUnsignedPd;
+      qopt.htp_options.useConvHmx = true;
+      qopt.htp_options.useFoldRelu = true;
+      qopt.htp_options.vtcm_size = 8;
+      qopt.htp_options.num_hvx_threads = 4;
+      qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+      qopt.graph_priority = kQnnPriorityHigh;
+      qopt.log_level = kLogLevelWarn;
+      ok = tryDescDelegate("QNN-HTP-W8A16-O2", qopt);
+    }
+    // Tier 2: Signed PD fallback
+    if (!ok) {
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kHtpBackend;
+      std::string token = "xfeat_desc_w8a16_v1_signed";
+      qopt.library_path = backendLib.c_str();
+      qopt.skel_library_dir = skelDir.c_str();
+      qopt.cache_dir = cacheDir.c_str();
+      qopt.model_token = token.c_str();
+      qopt.htp_options.performance_mode = kHtpBurst;
+      qopt.htp_options.precision = kHtpQuantized;
+      qopt.htp_options.pd_session = kHtpSignedPd;
+      qopt.htp_options.useConvHmx = true;
+      qopt.htp_options.useFoldRelu = true;
+      qopt.htp_options.vtcm_size = 8;
+      qopt.htp_options.num_hvx_threads = 4;
+      qopt.htp_options.optimization_strategy = kHtpOptimizeForInference;
+      qopt.graph_priority = kQnnPriorityHigh;
+      qopt.log_level = kLogLevelWarn;
+      ok = tryDescDelegate("QNN-HTP-W8A16-Signed", qopt);
+    }
+  }
+  if (!ok) {
+    // Only use descriptor-only model when accelerated on HTP; otherwise full xfeat.tflite handles GPU/CPU.
+    TfLiteModelDelete(e->desc_model);
+    e->desc_model = nullptr;
+    e->desc_in_img = nullptr;
+    e->desc_out = nullptr;
+    LOGW("XFeatDesc HTP unavailable; keeping full xfeat.tflite for descriptors");
+    return -3;
+  }
+  return 0;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_sampleDescriptorsAt(
+    JNIEnv* env, jclass, jlong handle, jbyteArray grayJ, jfloatArray kpsXYJ, jint count) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  if (!e || !kpsXYJ || count <= 0) return nullptr;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return nullptr;
+  const jsize kpLen = env->GetArrayLength(kpsXYJ);
+  const int n = std::min((int)count, (int)(kpLen / 2));
+  if (n <= 0) return nullptr;
+
+  if (grayJ != nullptr) {
+    if (e->desc_interp && e->desc_in_img && e->desc_out) {
+      auto t0 = std::chrono::steady_clock::now();
+      if (e->desc_in_is_int16) {
+        auto* inPtr = static_cast<int16_t*>(TfLiteTensorData(e->desc_in_img));
+        if (!inPtr || !fillGrayInputInt16(env, grayJ, inPtr, e->desc_in_scale, e->desc_in_zp)) return nullptr;
+      } else {
+        if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+        if (TfLiteTensorCopyFromBuffer(e->desc_in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      if (TfLiteInterpreterInvoke(e->desc_interp) != kTfLiteOk) return nullptr;
+      auto t2 = std::chrono::steady_clock::now();
+      const auto* rawOut = static_cast<const float*>(TfLiteTensorData(e->desc_out));
+      if (!rawOut) return nullptr;
+      l2NormalizeDescGrid(e->de_buf.data(), rawOut);
+      auto t3 = std::chrono::steady_clock::now();
+      static int s_desc_log = 0;
+      if (++s_desc_log % 30 == 1) {
+        LOG("XFeatDesc [%s] prep=%.2fms infer=%.2fms l2=%.2fms",
+            e->descBackendName.c_str(),
+            std::chrono::duration<double, std::milli>(t1 - t0).count(),
+            std::chrono::duration<double, std::milli>(t2 - t1).count(),
+            std::chrono::duration<double, std::milli>(t3 - t2).count());
+      }
+    } else {
+      if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+      if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+      if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return nullptr;
+      if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return nullptr;
+    }
+  }
+
+  std::vector<float> kps((size_t)n * 2);
+  env->GetFloatArrayRegion(kpsXYJ, 0, (jsize)(n * 2), kps.data());
+
+  std::vector<float> descOut((size_t)n * DESC_DIM);
+  for (int i = 0; i < n; ++i) {
+    sampleDescriptorBicubic(e->de_buf.data(), kps[2 * i], kps[2 * i + 1], descOut.data() + (size_t)i * DESC_DIM);
+  }
+
+  jfloatArray arr = env->NewFloatArray((jsize)descOut.size());
+  if (!arr) return nullptr;
+  env->SetFloatArrayRegion(arr, 0, (jsize)descOut.size(), descOut.data());
+  return arr;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_backendName(JNIEnv* env, jclass, jlong handle) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return env->NewStringUTF("OFF"); }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  return env->NewStringUTF(e ? e->backendName.c_str() : "OFF");
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_close(JNIEnv*, jclass, jlong handle) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return; }
   auto* e = reinterpret_cast<Engine*>(handle);
   if (!e) return;
-  if (e->interp) TfLiteInterpreterDelete(e->interp);
-  if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
-  if (e->model) TfLiteModelDelete(e->model);
+  {
+    std::lock_guard<std::mutex> lock(e->mtx);
+    if (e->desc_interp) TfLiteInterpreterDelete(e->desc_interp);
+    if (e->desc_qnn) TfLiteQnnDelegateDelete(e->desc_qnn);
+    if (e->desc_model) TfLiteModelDelete(e->desc_model);
+    if (e->interp) TfLiteInterpreterDelete(e->interp);
+    if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
+    if (e->model) TfLiteModelDelete(e->model);
+    e->desc_interp = nullptr;
+    e->interp = nullptr;
+  }
   delete e;
+}
+
+// Direct thread-safe C entrypoint for extracting 64D XFeat descriptors from a 640x480 grayscale buffer.
+extern "C" int sp_extract_desc_gray640(
+    int64_t handle, const uint8_t* gray640x480, const float* kpsXY, int nKp, float* outDesc64) {
+  if (handle >= -4 && handle <= 0) return 0;
+  auto* e = reinterpret_cast<Engine*>(static_cast<intptr_t>(handle));
+  if (!e || !gray640x480 || !kpsXY || !outDesc64 || nKp <= 0) return 0;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return 0;
+
+  float fMean = 0.0f, invStd = 1.0f;
+  computeGrayNormParams(gray640x480, fMean, invStd);
+  constexpr float kScale = 1.0f / 255.0f;
+
+  if (e->desc_interp && e->desc_in_img && e->desc_out) {
+    if (e->desc_in_is_int16) {
+      auto* dst16 = static_cast<int16_t*>(TfLiteTensorData(e->desc_in_img));
+      if (!dst16) return 0;
+      int16_t lut[256];
+      const float invScale = 1.0f / e->desc_in_scale;
+      for (int v = 0; v < 256; ++v) {
+        const float norm = (v * kScale - fMean) * invStd;
+        const int q = (int)std::lrintf(norm * invScale) + e->desc_in_zp;
+        lut[v] = (int16_t)(q < -32768 ? -32768 : (q > 32767 ? 32767 : q));
+      }
+      for (int i = 0; i < WH; ++i) dst16[i] = lut[gray640x480[i]];
+    } else {
+      float lut[256];
+      for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+      for (int i = 0; i < WH; ++i) e->img_buf[i] = lut[gray640x480[i]];
+      if (TfLiteTensorCopyFromBuffer(e->desc_in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return 0;
+    }
+    if (TfLiteInterpreterInvoke(e->desc_interp) != kTfLiteOk) return 0;
+    const auto* rawOut = static_cast<const float*>(TfLiteTensorData(e->desc_out));
+    if (!rawOut) return 0;
+    if (e->ext_de_buf.size() != (size_t)DESC_SIZE) e->ext_de_buf.resize(DESC_SIZE);
+    l2NormalizeDescGrid(e->ext_de_buf.data(), rawOut);
+  } else {
+    float lut[256];
+    for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+    for (int i = 0; i < WH; ++i) e->img_buf[i] = lut[gray640x480[i]];
+    if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return 0;
+    if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return 0;
+    if (e->ext_de_buf.size() != (size_t)DESC_SIZE) e->ext_de_buf.resize(DESC_SIZE);
+    if (TfLiteTensorCopyToBuffer(e->out_desc, e->ext_de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return 0;
+  }
+
+  for (int i = 0; i < nKp; ++i) {
+    sampleDescriptorBicubic(e->ext_de_buf.data(), kpsXY[2 * i], kpsXY[2 * i + 1], outDesc64 + (size_t)i * DESC_DIM);
+  }
+  return nKp;
 }

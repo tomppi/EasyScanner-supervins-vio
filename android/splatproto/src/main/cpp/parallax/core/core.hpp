@@ -3,11 +3,33 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace parallax {
+
+enum class FeatureMode : int {
+    Hybrid = 0,      // RootSIFT + XFeat/LighterGlue (best accuracy + glossy/low-texture coverage)
+    NeuralOnly = 1,  // XFeat + LighterGlue NPU only (fastest, full-res cornerSubPix refined)
+    SiftOnly = 2,    // Classic RootSIFT + FLANN only
+};
+
+// Optional learned-feature frontend callbacks (always invoked synchronously on the caller's thread,
+// never from OpenCV parallel_for_ worker threads, keeping JNI/NPU interpreters single-threaded).
+struct NeuralFrontend {
+    // Primary RaCo-C + XFeatDesc extractor (returns keypoint count; fills outKp640 [2*N],
+    // outDesc64 [64*N], and optionally outCov3 [3*N = sxx, sxy, syy in 640x480 px^2]).
+    std::function<int(const uint8_t* rgb640x480, const uint8_t* gray640x480,
+                      std::vector<float>& outKp640, std::vector<float>& outDesc64,
+                      std::vector<float>& outCov3)> extractRaCo;
+    std::function<int(const uint8_t* gray640x480, std::vector<float>& outKp640, std::vector<float>& outDesc64)> extractXFeat;
+    std::function<std::vector<std::pair<int, int>>(
+        const float* kp0, const float* desc0, int n0,
+        const float* kp1, const float* desc1, int n1)> matchLighterGlue;
+};
 
 // Pinhole camera with OpenCV / Brown-Conrady distortion, in pixels of the saved image.
 struct CameraModel {
@@ -46,6 +68,10 @@ struct ImageInput {
     bool hasFocusIntr = false;
     double fxScale = 1.0, fyScale = 1.0;
     double dCxPx = 0.0, dCyPx = 0.0;
+    // Optional capture-time quality telemetry (Splat Capture v2):
+    // sharpness <= 0 means unknown; pixelSmearPx < 0 means unknown.
+    double sharpness = 0.0;
+    double pixelSmearPx = -1.0;
 };
 
 struct Options {
@@ -62,6 +88,7 @@ struct Options {
     // Printed ArUco marker (DICT_4X4_50) of this edge length in the scene gives metric scale
     // to single-camera scans; 0 disables detection.
     double markerSizeMm = 0;
+    FeatureMode featureMode = FeatureMode::Hybrid;
 };
 
 struct Result {
@@ -86,6 +113,7 @@ public:
     explicit Reconstructor(Options options = {}) : opt_(options) {}
     void addCamera(const CameraModel& camera) { cameras_.push_back(camera); }
     void addImage(const ImageInput& image) { images_.push_back(image); }
+    void setNeuralFrontend(NeuralFrontend frontend) { neural_ = std::move(frontend); }
     // Writes sparse.ply, dense.ply, sparse/0/{cameras,images,points3D}.txt and report.json
     // into outputDir. Image paths in images.txt are relative to imageRoot.
     Result run(const std::string& outputDir, const std::string& imageRoot, const ProgressFn& progress);
@@ -94,6 +122,7 @@ private:
     Options opt_;
     std::vector<CameraModel> cameras_;
     std::vector<ImageInput> images_;
+    NeuralFrontend neural_;
 };
 
 std::string resultToJson(const Result& r);

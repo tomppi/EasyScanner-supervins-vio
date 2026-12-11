@@ -33,6 +33,8 @@ struct SuperVinsConfig {
   // Optional stereo secondary camera (cam1) extrinsic + calibrated intrinsics (640x480)
   // body_T_cam1 = inv(T_cam1_imu)
   bool stereo_enabled = false;
+  // True when cam0 is the Ultrawide camera (so analysis/Wide camera is cam1 in stereo mode).
+  bool cam0_is_uw = false;
   Eigen::Matrix3d R_IC1 = Eigen::Matrix3d::Identity();
   Eigen::Vector3d t_IC1 = Eigen::Vector3d::Zero();
   bool has_cam1_extrinsic = false;
@@ -44,6 +46,8 @@ struct SuperVinsConfig {
   double cam1_k2 = 0.0;
   double cam1_p1 = 0.0;
   double cam1_p2 = 0.0;
+  int cam1_width = 640;
+  int cam1_height = 480;
   bool has_cam1_intrinsics = false;
   // Calibrated exposure-midpoint offset (td_cam1 - td_cam0) in seconds for synchronized stereo pairs.
   double inter_cam_dt_sec = 0.0;
@@ -64,7 +68,7 @@ struct SuperVinsConfig {
   double max_solver_time = 0.04;
   int max_num_iterations = 8;
   double keyframe_parallax = 10.0;
-  int max_cnt = 400;
+  int max_cnt = 300;
   int min_dist = 5;
   double ransac_reproj_px = 6.0;
   float matcher_threshold = 0.08f;
@@ -137,10 +141,11 @@ inline bool invertKalibrTcamImu(const Eigen::Matrix4d &T_cam_imu, Eigen::Matrix3
   return true;
 }
 
-/// Convert Kalibr continuous-time Allan noise densities into VINS-Fusion IntegrationBase noise params.
-/// IntegrationBase integrates discrete covariance as V * noise * V^T (scaling by dt^2 rather than dt),
-/// so raw continuous density sigma_c [unit/sqrt(Hz)] must be scaled by sqrt(update_rate) plus
-/// smartphone vibration/non-linearity margin.
+/// Convert Kalibr continuous-time Allan noise densities into raw discrete-time VINS-Fusion
+/// IntegrationBase noise params (1.0x calibrated sensor floor, zero hidden multiplier).
+/// IntegrationBase integrates discrete covariance as V * noise * V^T (scaling by dt^2 rather than
+/// dt), so raw continuous density sigma_c [unit/sqrt(Hz)] scales by sqrt(update_rate).
+/// Any runtime accelerometer/gyro trust scale is applied once via nativeVioSetImuAndLaserTrust.
 inline void convertKalibrImuNoiseToSuperVins(
     double acc_nd, double acc_rw, double gyr_nd, double gyr_rw, double update_rate_hz,
     double &acc_n_out, double &acc_w_out, double &gyr_n_out, double &gyr_w_out) {
@@ -149,13 +154,12 @@ inline void convertKalibrImuNoiseToSuperVins(
   // kalibr_imu_chain.yaml stores continuous-time noise densities [unit/sqrt(Hz)] and random walks
   // [unit/(s*sqrt(Hz))]. IntegrationBase multiplies ALL noise blocks (including bias random walk
   // blocks 12..17) by discrete dt rather than sqrt(dt), so all four parameters scale by sqrt(rate).
-  // Previously omitting sqrt(rate) on acc_w/gyr_w made sigma_ba ~2.3e-5 m/s^2/s at 480 Hz (43x too
-  // stiff), freezing ba and letting tiny 0.03-0.04 m/s^2 residual accel biases double-integrate
-  // into runaway Z drift over stationary holds.
-  acc_n_out = std::max(0.12, std::min(0.60, acc_nd * root_f * 3.5));
-  gyr_n_out = std::max(0.003, std::min(0.04, gyr_nd * root_f * 0.9));
-  acc_w_out = std::max(0.006, std::min(0.12, acc_rw * root_f * 2.5));
-  gyr_w_out = std::max(0.0004, std::min(0.015, gyr_rw * root_f * 1.5));
+  // Keep exact 1.0x discrete Kalibr values here (no hidden 3.5x/2.5x inflation that would stack
+  // with AppSettings.vioAccNoiseScale or lock out < 1.75x in the 30 cm ChArUco IMU Trust tuner).
+  acc_n_out = std::max(0.03, std::min(0.40, acc_nd * root_f));
+  gyr_n_out = std::max(0.002, std::min(0.04, gyr_nd * root_f));
+  acc_w_out = std::max(0.002, std::min(0.03, acc_rw * root_f));
+  gyr_w_out = std::max(0.0002, std::min(0.010, gyr_rw * root_f));
 }
 
 /// Parse kalibr_imucam_chain.yaml text into SuperVinsConfig (camera model, extrinsic, timeshift).
@@ -285,6 +289,10 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
       cfg.stereo_enabled = (v >= 0.5);
       continue;
     }
+    if (detail::parseScalarAfterColon(clean, "cam0_is_uw", v)) {
+      cfg.cam0_is_uw = (v >= 0.5);
+      continue;
+    }
     if (detail::parseScalarAfterColon(clean, "inter_cam_dt_sec", v)) {
       if (std::fabs(v) <= 0.05) cfg.inter_cam_dt_sec = v;
       continue;
@@ -307,6 +315,14 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
         cfg.cam1_k2 = vals[1];
         cfg.cam1_p1 = vals[2];
         cfg.cam1_p2 = vals[3];
+      }
+      continue;
+    }
+    if (clean.rfind("cam1_resolution:", 0) == 0) {
+      auto vals = detail::parseBracketList(clean);
+      if (vals.size() >= 2 && vals[0] > 0 && vals[1] > 0) {
+        cfg.cam1_width = (int)std::lround(vals[0]);
+        cfg.cam1_height = (int)std::lround(vals[1]);
       }
       continue;
     }
@@ -338,6 +354,32 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
   return cfg.stereo_enabled && cfg.has_cam1_extrinsic && cfg.has_cam1_intrinsics;
 }
 
+/// Exact pixel-centre intrinsics scaling matching `geom.rs::Intrinsics::for_frame` and `VioRunner.scaleIntrinsicsForVio`.
+inline void scaleIntrinsicsPixelCenter(
+    double &fx, double &fy, double &cx, double &cy,
+    int &width, int &height, int dst_w, int dst_h) {
+  if (width <= 0 || height <= 0 || dst_w <= 0 || dst_h <= 0) return;
+  if (width == dst_w && height == dst_h) return;
+  const double sx = static_cast<double>(dst_w) / static_cast<double>(width);
+  const double sy = static_cast<double>(dst_h) / static_cast<double>(height);
+  fx *= sx;
+  fy *= sy;
+  cx = (cx + 0.5) * sx - 0.5;
+  cy = (cy + 0.5) * sy - 0.5;
+  width = dst_w;
+  height = dst_h;
+}
+
+/// Normalize parsed disk calibration (e.g. canonical 960x720 YAML) into SuperVINS's internal tracker frame (640x480).
+inline void normalizeConfigToTrackerResolution(SuperVinsConfig &cfg, int dst_w = 640, int dst_h = 480) {
+  scaleIntrinsicsPixelCenter(cfg.fx, cfg.fy, cfg.cx, cfg.cy, cfg.width, cfg.height, dst_w, dst_h);
+  if (cfg.has_cam1_intrinsics) {
+    scaleIntrinsicsPixelCenter(
+        cfg.cam1_fx, cfg.cam1_fy, cfg.cam1_cx, cfg.cam1_cy,
+        cfg.cam1_width, cfg.cam1_height, dst_w, dst_h);
+  }
+}
+
 /// Load complete SuperVinsConfig from EasyScanner's calibration directory.
 inline bool loadSuperVinsConfigFromDir(const std::string &config_dir, SuperVinsConfig &cfg) {
   std::string txt;
@@ -353,7 +395,11 @@ inline bool loadSuperVinsConfigFromDir(const std::string &config_dir, SuperVinsC
   if (!readTextFile(config_dir + "/kalibr_imucam_chain.yaml", txt)) {
     return false;
   }
-  return parseKalibrImucamYaml(txt, cfg);
+  if (!parseKalibrImucamYaml(txt, cfg)) {
+    return false;
+  }
+  normalizeConfigToTrackerResolution(cfg, 640, 480);
+  return true;
 }
 
 /// Convert SuperVINS body-in-world (R_WI, p_IinW) + camera-in-body (R_IC, t_IC)

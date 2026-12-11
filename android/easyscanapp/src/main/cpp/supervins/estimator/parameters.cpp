@@ -12,8 +12,9 @@
 double FOCAL_LENGTH = 460.0;
 double INIT_DEPTH;
 double MIN_PARALLAX;
-double ACC_N, ACC_W;
-double GYR_N, GYR_W;
+std::atomic<double> ACC_N{0.08}, ACC_W{0.0004};
+std::atomic<double> GYR_N{0.004}, GYR_W{0.0002};
+thread_local ImuNoiseThreadOverride g_tl_imu_noise{};
 
 std::vector<Eigen::Matrix3d> RIC;
 std::vector<Eigen::Vector3d> TIC;
@@ -127,10 +128,10 @@ void readParameters(std::string config_file)
     {
         fsSettings["imu_topic"] >> IMU_TOPIC;
         printf("IMU_TOPIC: %s\n", IMU_TOPIC.c_str());
-        ACC_N = fsSettings["acc_n"];
-        ACC_W = fsSettings["acc_w"];
-        GYR_N = fsSettings["gyr_n"];
-        GYR_W = fsSettings["gyr_w"];
+        ACC_N.store(static_cast<double>(fsSettings["acc_n"]), std::memory_order_relaxed);
+        ACC_W.store(static_cast<double>(fsSettings["acc_w"]), std::memory_order_relaxed);
+        GYR_N.store(static_cast<double>(fsSettings["gyr_n"]), std::memory_order_relaxed);
+        GYR_W.store(static_cast<double>(fsSettings["gyr_w"]), std::memory_order_relaxed);
         G.z() = fsSettings["g_norm"];
     }
 

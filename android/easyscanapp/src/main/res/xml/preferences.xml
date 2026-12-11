@@ -369,6 +369,18 @@
         <SwitchPreferenceCompat android:key="draw_volume" android:title="Draw the working volume" android:defaultValue="true" />
         <SwitchPreferenceCompat android:key="draw_cloud" android:title="Draw the scan cloud" android:defaultValue="true" />
     </PreferenceCategory>
+    <PreferenceCategory android:title="2-World Splat Lock">
+        <SwitchPreferenceCompat
+            android:key="splat_lock_vio_loop_closure"
+            android:title="2-World VIO loop closure"
+            android:summary="Keep Universal VIO virtual-anchor loop closure &amp; export pose-graph polishing active during 2-World scans (closes unlocked/backside segments onto splat anchors)"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="splat_lock_periodic_relock"
+            android:title="2-World periodic SfM &amp; LightGlue snaps"
+            android:summary="Run periodic Real-Photo SfM (1.5 s) and KLT-miss LightGlue re-locking while 2-World is locked; turn off for pure 640×480 KLT tracking after initial lock"
+            android:defaultValue="true" />
+    </PreferenceCategory>
     <PreferenceCategory android:title="VIO tuning (SuperVINS)">
         <SwitchPreferenceCompat
             android:key="vio_zupt_enabled"
@@ -379,9 +391,54 @@
             android:key="vio_zupt_calibrate"
             android:title="ZUPT calibration &amp; live tuning"
             android:summary="Open live Auto-Adjust, Manual sliders &amp; 5-cycle Hold-Still calibration" />
-        <EditTextPreference android:key="vio_max_features" android:title="XFeat features" android:summary="Top XFeat keypoints fed into LighterGlue (default 400)" android:defaultValue="400" />
+        <ListPreference
+            android:key="vio_acc_noise_scale"
+            android:title="Accelerometer trust (ACC_N scale)"
+            android:defaultValue="3.0"
+            android:entries="@array/vio_acc_noise_scale_labels"
+            android:entryValues="@array/vio_acc_noise_scale_values" />
+        <Preference
+            android:key="vio_acc_trust_calibrate"
+            android:title="Calibrate accelerometer trust (ChArUco 30 cm)"
+            android:summary="Slide 30 cm across the ChArUco board to calibrate ACC_N against known metric travel" />
+        <ListPreference
+            android:key="vio_gyr_noise_scale"
+            android:title="Gyroscope trust (GYR_N scale)"
+            android:defaultValue="1.0"
+            android:entries="@array/vio_gyr_noise_scale_labels"
+            android:entryValues="@array/vio_gyr_noise_scale_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_laser_depth_trust"
+            android:title="Laser depth trust in VIO"
+            android:defaultValue="tight"
+            android:entries="@array/vio_laser_depth_trust_labels"
+            android:entryValues="@array/vio_laser_depth_trust_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_stereo_lk_levels"
+            android:title="Stereo PyrLK pyramid levels"
+            android:defaultValue="2"
+            android:entries="@array/vio_stereo_lk_levels_labels"
+            android:entryValues="@array/vio_stereo_lk_levels_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_stereo_epi_px"
+            android:title="Stereo epipolar gate (960×720 px)"
+            android:defaultValue="3.0"
+            android:entries="@array/vio_stereo_epi_px_labels"
+            android:entryValues="@array/vio_stereo_epi_px_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_uw_fov_crop"
+            android:title="Ultrawide VIO FOV (RaCo crop)"
+            android:defaultValue="1.0"
+            android:entries="@array/vio_uw_fov_crop_labels"
+            android:entryValues="@array/vio_uw_fov_crop_values"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="vio_max_features" android:title="XFeat features" android:summary="Top XFeat keypoints fed into LighterGlue (default 300)" android:defaultValue="300" />
         <EditTextPreference android:key="vio_min_dist" android:title="Feature spacing (px)" android:summary="Minimum distance when adding new tracked points (default 5)" android:defaultValue="5" />
-        <EditTextPreference android:key="vio_max_tracks" android:title="Maximum tracks" android:summary="Cap on tracked points carried between frames (default 400)" android:defaultValue="400" />
+        <EditTextPreference android:key="vio_max_tracks" android:title="Maximum tracks" android:summary="Cap on tracked points carried between frames (default 300)" android:defaultValue="300" />
         <EditTextPreference android:key="vio_lg_threshold" android:title="LighterGlue VIO threshold" android:summary="Lower accepts more matches (default 0.08; loop matcher stays 0.20)" android:defaultValue="0.08" />
     </PreferenceCategory>
     <PreferenceCategory android:title="Development">

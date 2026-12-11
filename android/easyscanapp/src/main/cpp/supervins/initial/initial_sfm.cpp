@@ -11,6 +11,8 @@
 
 #include "initial_sfm.h"
 #include "../estimator/parameters.h"
+#include <PoseLib/robust.h>
+#include <algorithm>
 
 GlobalSFM::GlobalSFM(){}
 
@@ -79,32 +81,75 @@ bool GlobalSFM::solveFrameByPnP(Matrix3d &R_initial, Vector3d &P_initial, int i,
 		}
 	}
 
-	//把Eigen变量转换为OpenCV
-	cv::Mat r, rvec, t, D, tmp_r;
-	cv::eigen2cv(R_initial, tmp_r);
-	cv::Rodrigues(tmp_r, rvec);
-	cv::eigen2cv(P_initial, t);
-	//K是内参，由于观测点是在归一化相机系下的，所以内参设置为单位矩阵
-	cv::Mat K = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
-	bool pnp_succ;
-	//求解PnP
-	pnp_succ = cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, 1);
-	if (!pnp_succ)
+	// PoseLib LambdaTwist P3P MSAC LO-RANSAC (seeded from R_initial, P_initial) + Cauchy LM refinement.
+	std::vector<poselib::Point2D> pImg;
+	std::vector<poselib::Point3D> pObj;
+	pImg.reserve(pts_2_vector.size());
+	pObj.reserve(pts_3_vector.size());
+	for (size_t k = 0; k < pts_2_vector.size(); ++k)
 	{
-		pnp_succ = cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, false, cv::SOLVEPNP_EPNP);
+		pImg.emplace_back(pts_2_vector[k].x, pts_2_vector[k].y);
+		pObj.emplace_back(pts_3_vector[k].x, pts_3_vector[k].y, pts_3_vector[k].z);
 	}
-	if(!pnp_succ)
+	const double reprojThresh = 3.0 / std::max(120.0, FOCAL_LENGTH);
+	poselib::RansacOptions ransacOpt;
+	ransacOpt.max_iterations = 500;
+	ransacOpt.min_iterations = 30;
+	ransacOpt.success_prob = 0.995;
+	ransacOpt.max_reproj_error = reprojThresh;
+	ransacOpt.score_initial_model = true;
+	ransacOpt.seed = 42;
+
+	poselib::CameraPose pose(R_initial, P_initial);
+	std::vector<char> inliers;
+	const poselib::RansacStats stats = poselib::ransac_pnp(pImg, pObj, ransacOpt, &pose, &inliers);
+
+	poselib::BundleOptions bundleOpt;
+	bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+	bundleOpt.loss_scale = reprojThresh;
+
+	if (stats.num_inliers >= 6 && inliers.size() == pObj.size())
 	{
-		ROS_WARN("GlobalSFM::solveFrameByPnP frame=%d solvePnP failed (pts=%zu)", i, pts_2_vector.size());
+		std::vector<poselib::Point2D> inl2D;
+		std::vector<poselib::Point3D> inl3D;
+		inl2D.reserve(stats.num_inliers);
+		inl3D.reserve(stats.num_inliers);
+		for (size_t k = 0; k < inliers.size(); ++k)
+		{
+			if (inliers[k])
+			{
+				inl2D.push_back(pImg[k]);
+				inl3D.push_back(pObj[k]);
+			}
+		}
+		poselib::bundle_adjust(inl2D, inl3D, &pose, bundleOpt);
+	}
+	else if (pObj.size() >= 6)
+	{
+		// Small-point fallback: robust Cauchy BA directly from prior pose.
+		pose = poselib::CameraPose(R_initial, P_initial);
+		const poselib::BundleStats bStats = poselib::bundle_adjust(pImg, pObj, &pose, bundleOpt);
+		if (bStats.iterations == 0 && !std::isfinite(bStats.cost))
+		{
+			ROS_WARN("GlobalSFM::solveFrameByPnP frame=%d PoseLib PnP failed (pts=%zu inl=%zu)",
+			         i, pObj.size(), stats.num_inliers);
+			return false;
+		}
+	}
+	else
+	{
+		ROS_WARN("GlobalSFM::solveFrameByPnP frame=%d PoseLib PnP insufficient inliers (pts=%zu inl=%zu)",
+		         i, pObj.size(), stats.num_inliers);
 		return false;
 	}
-	//把OpenCV变量转换为Eigen
-	cv::Rodrigues(rvec, r);
-	//cout << "r " << endl << r << endl;
-	MatrixXd R_pnp;
-	cv::cv2eigen(r, R_pnp);
-	MatrixXd T_pnp;
-	cv::cv2eigen(t, T_pnp);
+
+	const Matrix3d R_pnp = pose.R();
+	const Vector3d T_pnp = pose.t;
+	if (!R_pnp.allFinite() || !T_pnp.allFinite())
+	{
+		ROS_WARN("GlobalSFM::solveFrameByPnP frame=%d non-finite PoseLib pose", i);
+		return false;
+	}
 	R_initial = R_pnp;
 	P_initial = T_pnp;
 	return true;

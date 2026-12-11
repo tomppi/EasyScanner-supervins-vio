@@ -59,12 +59,17 @@ and Apache-2.0 §4(b) modification record below.
 - **License**: BSD-style — Copyright (c) 2016 Rafael Muñoz-Salinas; Copyright (c) 2011 Dorian
   Galvez-Lopez (`android/easyscanapp/src/main/cpp/dbow3/LICENSE.txt`).
 
-## Aholo Viewer (WebGL2 Gaussian Splat Renderer)
+## PocketSplat (Native Android Vulkan 1.3 Gaussian Splat Viewer)
 
-- **Project**: `manycoretech/aholo-viewer` — https://github.com/manycoretech/aholo-viewer
-- **Package**: `@manycore/aholo-viewer` 1.13.0
-- **License**: MIT License, Copyright (c) 2026 MANYCORE, INC. — license text ships in
-  `android/app/src/main/assets/splatviewer/aholo/LICENSE`.
+- **Project**: `Artemarius/pocketsplat` — https://github.com/Artemarius/pocketsplat
+- **License**: MIT License, Copyright (c) 2026 Artem Shamsuarov — full upstream text preserved at
+  `android/pocketsplat/upstream/LICENSE` and transitive dependency notices at
+  `android/pocketsplat/upstream/THIRD_PARTY.md` (`glm` MIT, `nianticlabs/spz` MIT, `volk` MIT,
+  `VulkanMemoryAllocator` MIT, `vk-bootstrap` MIT, `Vulkan-Headers` Apache-2.0/MIT, `zstd` BSD-3,
+  `zlib` zlib).
+- **Artifact**: Vendored into `:pocketsplat` (`libpocketsplat.so`) with modifications for Android
+  `minSdk 29` `dlsym` thermal/frame-rate loading, native 32-byte `.splat` loading, background color
+  and quality controls, and robust AABB export for the EasyScanner 3D crop editor.
 
 ## Depth Anything 3 (DA3 Monocular Depth)
 
@@ -73,6 +78,26 @@ and Apache-2.0 §4(b) modification record below.
 - **Artifact**: `assets/masker/models/da3_depth_fp16.bin` (QAIRT HTP FP16 context binary) and
   `assets/masker/bin/da3-worker` in release asset `splatproto-payload-v2`.
 
+## DiffMVS / CasDiffMVS (Confidence-Aware Diffusion Multi-View Stereo)
+
+- **Project**: `cvg/diffmvs` — https://github.com/cvg/diffmvs
+- **Authors**: Fangjinhua Wang, Qingshan Xu, Yew-Soon Ong, Marc Pollefeys (ETH Zurich CVG,
+  IEEE TPAMI 2025, `arXiv:2509.15220`)
+- **License**: Apache License 2.0 (`Apache-2.0`)
+- **Artifact**: Pretrained `CasDiffMVS_MVG` weights exported to 6 NHWC TFLite sub-models under
+  `android/splatproto/src/main/assets/diffmvs/`, executed on-device in
+  `android/splatproto/src/main/cpp/parallax/core/diffmvs.cpp` via TFLite + Qualcomm QNN HTP.
+
+## PoseLib (Minimal Geometric Solvers & LO-RANSAC)
+
+- **Project**: `PoseLib/PoseLib` — https://github.com/PoseLib/PoseLib
+- **Pinned release**: `v2.0.5` (Viktor Larsson and contributors, ETH Zurich CVG)
+- **License**: BSD 3-Clause License (`BSD-3-Clause`, full text at
+  `android/splatproto/src/main/cpp/thirdparty/poselib/LICENSE`)
+- **Artifact**: Vendored C++ library compiled statically into `libparallaxcore.so` (Parallax SfM)
+  and `libsupervins_jni.so` (SuperVINS VIO + 360° laser loop closure) for calibrated two-view
+  relative pose, homography, and PnP LO-RANSAC + Cauchy non-linear refinement.
+
 ## U2Net-Segmentation (Object Masking)
 
 - **Original project**: `xuebinqin/U-2-Net` (`Apache-2.0`)
@@ -80,8 +105,13 @@ and Apache-2.0 §4(b) modification record below.
   2025 Qualcomm Technologies, Inc.)
 - **Artifact**: `assets/masker/models/u2net.bin` in release asset `splatproto-payload-v2`.
 
-## XFeat, LighterGlue, and SuperPoint (Feature Extraction & Matching)
+## XFeat, LighterGlue, RaCo, and SuperPoint (Feature Extraction & Matching)
 
+- **RaCo (Ranking and Covariance for Practical Learned Keypoints)**: `cvg/RaCo` — https://github.com/cvg/RaCo
+  (Abhiram Shenoi, Philipp Lindenberger, Paul-Edouard Sarlin, Marc Pollefeys, ETH Zurich CVG, 3DV 2026),
+  Apache License 2.0 (`Apache-2.0`). Pretrained `raco.pth` exported to NHWC TFLite variants
+  (`android/easyscanapp/src/main/assets/raco.tflite`, `raco_fast.tflite`, `raco_ranker.tflite`)
+  and executed on-device via TFLite + Qualcomm QNN HTP in `android/easyscanapp/src/main/cpp/raco_tflite.cpp`.
 - **XFeat & LighterGlue**: `verlab/accelerated_features` — Apache License 2.0, Copyright VeRLab
   (Universidade Federal de Minas Gerais) and contributors (`xfeat.tflite`, `lighterglue.tflite`).
 - **SuperPoint**: pre-converted TFLite / QNN context assets (`superpoint.tflite`,

@@ -316,10 +316,14 @@ fn live_calibration_converges_from_a_wrong_guess() {
     }
     assert!(saved, "calibration never saved: {}", e.messages());
     let f = config::load_intrinsics(&dir, "test").unwrap();
-    eprintln!("calibrated fx {:.2} fy {:.2} cx {:.2} cy {:.2} rms {:?} in {:.1}s", f.fx, f.fy, f.cx, f.cy, f.rms_px, start.elapsed().as_secs_f64());
-    assert!((f.fx / k.fx - 1.0).abs() < 0.005, "fx {}", f.fx);
-    assert!((f.fy / k.fy - 1.0).abs() < 0.005, "fy {}", f.fy);
-    assert!((f.cx - k.cx).abs() < 3.0 && (f.cy - k.cy).abs() < 3.0);
+    assert_eq!(f.width, 960, "saved live_intrinsics.json must be canonical 960w");
+    assert_eq!(f.height, 720, "saved live_intrinsics.json must be canonical 720h");
+    let fk = f.intrinsics().for_frame(W, H);
+    eprintln!("calibrated fx {:.2} fy {:.2} cx {:.2} cy {:.2} (960x720 -> {}x{} fx {:.2}) rms {:?} in {:.1}s",
+        f.fx, f.fy, f.cx, f.cy, W, H, fk.fx, f.rms_px, start.elapsed().as_secs_f64());
+    assert!((fk.fx / k.fx - 1.0).abs() < 0.005, "fx {}", fk.fx);
+    assert!((fk.fy / k.fy - 1.0).abs() < 0.005, "fy {}", fk.fy);
+    assert!((fk.cx - k.cx).abs() < 3.0 && (fk.cy - k.cy).abs() < 3.0);
 }
 
 #[test]

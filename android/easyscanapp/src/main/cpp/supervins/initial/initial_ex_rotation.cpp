@@ -10,6 +10,8 @@
  *******************************************************/
 
 #include "initial_ex_rotation.h"
+#include <PoseLib/robust.h>
+#include <algorithm>
 
 InitialEXRotation::InitialEXRotation(){
     frame_count = 0;
@@ -81,30 +83,46 @@ Matrix3d InitialEXRotation::solveRelativeR(const vector<pair<Vector3d, Vector3d>
 {
     if (corres.size() >= 9)
     {
-        vector<cv::Point2f> ll, rr;
-        for (int i = 0; i < int(corres.size()); i++)
+        std::vector<poselib::Point2D> ll, rr;
+        ll.reserve(corres.size());
+        rr.reserve(corres.size());
+        for (size_t i = 0; i < corres.size(); i++)
         {
-            ll.push_back(cv::Point2f(corres[i].first(0), corres[i].first(1)));
-            rr.push_back(cv::Point2f(corres[i].second(0), corres[i].second(1)));
+            ll.emplace_back(corres[i].first(0), corres[i].first(1));
+            rr.emplace_back(corres[i].second(0), corres[i].second(1));
         }
-        cv::Mat E = cv::findFundamentalMat(ll, rr);
-        cv::Mat_<double> R1, R2, t1, t2;
-        decomposeE(E, R1, R2, t1, t2);
+        const double ransac_thresh = 1.0 / std::max(120.0, FOCAL_LENGTH);
+        poselib::RansacOptions ransacOpt;
+        ransacOpt.max_iterations = 500;
+        ransacOpt.min_iterations = 30;
+        ransacOpt.success_prob = 0.995;
+        ransacOpt.max_epipolar_error = ransac_thresh;
+        ransacOpt.seed = 42;
 
-        if (determinant(R1) + 1.0 < 1e-09)
+        poselib::CameraPose relPose;
+        std::vector<char> inliers;
+        const poselib::RansacStats stats = poselib::ransac_relpose(ll, rr, ransacOpt, &relPose, &inliers);
+        if (stats.num_inliers >= 8 && inliers.size() == corres.size())
         {
-            E = -E;
-            decomposeE(E, R1, R2, t1, t2);
+            std::vector<poselib::Point2D> llInl, rrInl;
+            llInl.reserve(stats.num_inliers);
+            rrInl.reserve(stats.num_inliers);
+            for (size_t i = 0; i < inliers.size(); ++i)
+            {
+                if (inliers[i])
+                {
+                    llInl.push_back(ll[i]);
+                    rrInl.push_back(rr[i]);
+                }
+            }
+            poselib::BundleOptions bundleOpt;
+            bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+            bundleOpt.loss_scale = ransac_thresh;
+            poselib::refine_relpose(llInl, rrInl, &relPose, bundleOpt);
+            const Matrix3d ans_R = relPose.R().transpose();
+            if (ans_R.allFinite())
+                return ans_R;
         }
-        double ratio1 = max(testTriangulation(ll, rr, R1, t1), testTriangulation(ll, rr, R1, t2));
-        double ratio2 = max(testTriangulation(ll, rr, R2, t1), testTriangulation(ll, rr, R2, t2));
-        cv::Mat_<double> ans_R_cv = ratio1 > ratio2 ? R1 : R2;
-
-        Matrix3d ans_R_eigen;
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++)
-                ans_R_eigen(j, i) = ans_R_cv(i, j);
-        return ans_R_eigen;
     }
     return Matrix3d::Identity();
 }

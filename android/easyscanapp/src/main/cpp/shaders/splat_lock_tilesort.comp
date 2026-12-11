@@ -1,0 +1,77 @@
+#version 450
+// Pass 4: Fast per-tile shared-memory Bitonic Sort (front-to-back ascending z_key, <= 2048/tile).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TileRangesBuf {
+    uvec2 tile_ranges[];
+};
+
+layout(std430, binding = 1) buffer TileIdxBuf {
+    int tile_indices[];
+};
+
+layout(std430, binding = 2) readonly buffer TileKeyBuf {
+    uint tile_keys[];
+};
+
+layout(push_constant) uniform SortParams {
+    uint tiles_x;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+const uint MAX_TILE_N = 2048u;
+shared uint s_key[MAX_TILE_N];
+shared int  s_val[MAX_TILE_N];
+
+void main() {
+    uint tid = gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
+    uvec2 rng = tile_ranges[tid];
+    uint start = rng.x;
+    uint cnt = min(rng.y, MAX_TILE_N);
+    if (cnt <= 1u) return;
+
+    uint lid = gl_LocalInvocationID.x;
+    uint N = 2u;
+    while (N < cnt && N < MAX_TILE_N) {
+        N <<= 1u;
+    }
+
+    for (uint i = lid; i < N; i += 256u) {
+        if (i < cnt) {
+            s_key[i] = tile_keys[start + i];
+            s_val[i] = tile_indices[start + i];
+        } else {
+            s_key[i] = 0xFFFFFFFFu;
+            s_val[i] = -1;
+        }
+    }
+    barrier();
+
+    for (uint k = 2u; k <= N; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = lid; i < N; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) == 0u);
+                    uint ki = s_key[i];
+                    uint kj = s_key[ixj];
+                    if (asc ? (ki > kj) : (ki < kj)) {
+                        s_key[i] = kj;
+                        s_key[ixj] = ki;
+                        int vi = s_val[i];
+                        s_val[i] = s_val[ixj];
+                        s_val[ixj] = vi;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = lid; i < cnt; i += 256u) {
+        tile_indices[start + i] = s_val[i];
+    }
+}

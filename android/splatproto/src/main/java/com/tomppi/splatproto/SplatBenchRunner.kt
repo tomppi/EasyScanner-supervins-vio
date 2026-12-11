@@ -1,5 +1,6 @@
 package com.tomppi.splatproto
 
+import android.content.Context
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
@@ -17,11 +18,101 @@ object SplatBenchRunner {
         scansRoot: File,
         configJson: String,
         onStatus: (String) -> Unit,
+        context: Context? = null,
     ): String {
         val cfg = JSONObject(configJson)
+        val engine = cfg.optString("engine", "cross3dgs")
+        if (engine == "resplat_audit" && context != null) {
+            val extRoot = context.getExternalFilesDir(null) ?: context.filesDir
+            val modelDir = ResplatRunner.resolveModelDir(context)
+                ?: return JSONObject().put("error", "resplat_models not found").toString()
+            val cacheDir = File(context.cacheDir, "resplat_qnn_cache").apply { mkdirs() }
+            val outDir = File(extRoot, "resplat_bench/audit").apply { mkdirs() }
+            val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+            val resJson = NativeCore.auditResplatHtp(modelDir.absolutePath, libDir, cacheDir.absolutePath)
+            runCatching { File(outDir, "audit.json").writeText(resJson) }
+            Log.i(TAG, "SPLAT_BENCH_DONE $resJson")
+            return resJson
+        }
+        if (engine == "resplat_bundle" && context != null) {
+            val tag = cfg.optString("tag", "resplat_bench")
+            val extRoot = context.getExternalFilesDir(null) ?: context.filesDir
+            val bundleRel = cfg.optString("bundle", "resplat_bench/pc_bench_115623_16v_bundle.bin")
+            val bundleFile = File(bundleRel).takeIf { it.isAbsolute } ?: File(extRoot, bundleRel)
+            val modelDir = ResplatRunner.resolveModelDir(context)
+            if (modelDir == null) {
+                val err = JSONObject().put("tag", tag).put("error", "resplat_models not found").toString()
+                Log.e(TAG, "SPLAT_BENCH_DONE $err")
+                return err
+            }
+            val outDir = File(extRoot, cfg.optString("outDir", "resplat_bench/out_$tag")).apply { mkdirs() }
+            val cacheDir = File(context.cacheDir, cfg.optString("cacheDir", "resplat_qnn_cache")).apply { mkdirs() }
+            if (cfg.optBoolean("clearCache", false)) {
+                cacheDir.listFiles()?.forEach { it.delete() }
+            }
+            val numRefine = cfg.optInt("numRefine", 4)
+            val maxViews = cfg.optInt("maxViews", 16)
+            val numThreads = cfg.optInt("numThreads", 6)
+            val useHtp = cfg.optBoolean("useHtp", true)
+            val libDir = context.applicationInfo.nativeLibraryDir ?: ""
+            onStatus("ReSplat Bench [$tag]: V=$maxViews r=$numRefine HTP=$useHtp…")
+            Log.i(TAG, "Starting ReSplat bench [$tag] bundle=${bundleFile.absolutePath} models=${modelDir.absolutePath} lib=$libDir")
+            val resJson = NativeCore.runResplatBench(
+                bundlePath = bundleFile.absolutePath,
+                modelDir = modelDir.absolutePath,
+                nativeLibDir = libDir,
+                cacheDir = cacheDir.absolutePath,
+                outDir = outDir.absolutePath,
+                numRefine = numRefine,
+                maxViews = maxViews,
+                numThreads = numThreads,
+                useHtp = useHtp,
+            )
+            runCatching { File(outDir, "summary.json").writeText(JSONObject(resJson).toString(2)) }
+            Log.i(TAG, "SPLAT_BENCH_DONE $resJson")
+            onStatus("ReSplat Bench [$tag] DONE")
+            return resJson
+        }
         val scanName = cfg.getString("scan")
         val tag = cfg.optString("tag", "run_${System.currentTimeMillis()}")
-        val scanDir = File(scansRoot, scanName)
+        var scanDir = File(scansRoot, scanName)
+        val importSession = cfg.optString("importSession", "")
+        val forceReconstruct = cfg.optBoolean("forceReconstruct", false)
+        if ((importSession.isNotBlank() || forceReconstruct) && context != null &&
+            (forceReconstruct || !File(scanDir, "sparse/0/images.txt").isFile)
+        ) {
+            if (importSession.isNotBlank() && !File(scanDir, "scan.json").isFile) {
+                val srcDir = File(importSession)
+                if (!srcDir.isDirectory) {
+                    val err = JSONObject().put("tag", tag).put("error", "importSession not found: $importSession").toString()
+                    Log.e(TAG, "SPLAT_BENCH_DONE $err")
+                    return err
+                }
+                onStatus("Bench [$tag]: importing ${srcDir.name}…")
+                val imported = EasyScanImport.import(context, srcDir) { msg ->
+                    Log.i(TAG, "import: $msg")
+                }
+                if (imported.scan.dir != scanDir) {
+                    if (scanDir.exists()) scanDir.deleteRecursively()
+                    if (!imported.scan.dir.renameTo(scanDir)) {
+                        imported.scan.dir.copyRecursively(scanDir, overwrite = true)
+                        imported.scan.dir.deleteRecursively()
+                    }
+                }
+            }
+            onStatus("Bench [$tag]: running Parallax SfM + CasDiffMVS…")
+            val reconOpts = PipelineSettings().toNativeOptions()
+            val reconRes = ReconstructionService.runReconstructSync(context, Scan(scanDir), reconOpts) { stage, frac ->
+                Log.i(TAG, String.format(Locale.US, "reconstruct [%s]: %s %.0f%%", scanName, stage, frac * 100f))
+                true
+            }
+            if (reconRes.isFailure) {
+                val err = JSONObject().put("tag", tag).put("error", "reconstruct failed: ${reconRes.exceptionOrNull()?.message}").toString()
+                Log.e(TAG, "SPLAT_BENCH_DONE $err")
+                return err
+            }
+            Log.i(TAG, "Reconstructed $scanName: ${reconRes.getOrNull()}")
+        }
         if (!scanDir.isDirectory) {
             val err = JSONObject().put("tag", tag).put("error", "scan dir not found: ${scanDir.absolutePath}").toString()
             Log.e(TAG, "SPLAT_BENCH_DONE $err")
@@ -50,7 +141,8 @@ object SplatBenchRunner {
         val viewOrder = cfg.optString("viewOrder", "random")
         val adamMoments = cfg.optString("adamMoments", "fp32")
         val fullImageSsim = cfg.optBoolean("fullImageSsim", true)
-        val schedule = Cross3dgsTrainer.ScheduleOverrides(
+        val useDefaultSchedule = cfg.optBoolean("useDefaultSchedule", false)
+        val schedule = if (useDefaultSchedule) null else Cross3dgsTrainer.ScheduleOverrides(
             maxSteps = cfg.optInt("maxSteps", 0),
             mcmcRefineStart = cfg.optInt("mcmcRefineStart", 0),
             mcmcRefineStop = cfg.optInt("mcmcRefineStop", 0),
@@ -65,17 +157,18 @@ object SplatBenchRunner {
             fullDepthSort = cfg.optBoolean("fullDepthSort", false),
             enableEgSplatGpu = cfg.optBoolean("enableEgSplatGpu", false),
             egSupportMode = when (cfg.opt("egSupportMode")?.toString()?.lowercase(Locale.US)) {
-                "0", "paper" -> 0
-                else -> 1
+                "0", "paper", "sparse" -> 0
+                "1", "dense", "physical", "absolute" -> 1
+                else -> -1
             },
-            egLambdaPrior = cfg.optDouble("egLambdaPrior", 0.1).toFloat(),
-            egAnisotropyBeta = cfg.optDouble("egAnisotropyBeta", 0.1).toFloat(),
+            egLambdaPrior = cfg.optDouble("egLambdaPrior", 0.12).toFloat(),
+            egAnisotropyBeta = cfg.optDouble("egAnisotropyBeta", 0.12).toFloat(),
             egAnisotropyKappa = cfg.optDouble("egAnisotropyKappa", 4.0).toFloat(),
             egEtaMin = cfg.optDouble("egEtaMin", 0.0).toFloat(),
             egPruneOpacity = cfg.optDouble("egPruneOpacity", 0.02).toFloat(),
-            egDepthTolScale = cfg.optDouble("egDepthTolScale", 0.5).toFloat(),
-            egSupportEvery = cfg.optInt("egSupportEvery", 250),
-            egAttenuateEps = cfg.optDouble("egAttenuateEps", 0.1).toFloat(),
+            egDepthTolScale = cfg.optDouble("egDepthTolScale", 0.06).toFloat(),
+            egSupportEvery = cfg.optInt("egSupportEvery", 200),
+            egAttenuateEps = cfg.optDouble("egAttenuateEps", 0.10).toFloat(),
             egAttenuateGamma = cfg.optDouble("egAttenuateGamma", 2.0).toFloat(),
         )
         val initCap = cfg.optInt("initCap", (maxSplats / 3).coerceIn(20_000, 120_000))
@@ -107,7 +200,7 @@ object SplatBenchRunner {
             densityStrategy = densityStrategy,
             mcmcCloneOffset = mcmcCloneOffset,
             mcmcGradientSampling = mcmcGradientSampling,
-            egsplatEvidenceGuided = egsplatTwoStage,
+            egsplatEvidenceGuided = if (useDefaultSchedule) cfg.optBoolean("egsplatEvidenceGuided", true) else egsplatTwoStage,
         )
 
         val t0 = System.nanoTime()

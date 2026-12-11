@@ -88,7 +88,41 @@ data class AppSettings(
     val laserCnnPostProcess: Boolean = true,
     /** Universal VIO LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph across all modes). */
     val vioLoopClosure: Boolean = true,
+    /** Keep Universal VIO Virtual-Anchor Loop Closure & export pose-graph polishing active while 2-World is active. */
+    val splatLockVioLoopClosure: Boolean = true,
+    /** Run periodic Real-Photo SfM (1.5 s) and KLT-miss LightGlue re-locking while 2-World is locked. */
+    val splatLockPeriodicRelock: Boolean = true,
+    /** Multiplier on calibrated SuperVINS ACC_N (higher = softer accel trust so stereo/laser/2W dominate). */
+    val vioAccNoiseScale: Float = DEFAULT_VIO_ACC_NOISE_SCALE,
+    /** Multiplier on calibrated SuperVINS GYR_N (higher = softer gyro trust; 1.0 keeps calibrated MEMS gyro tight). */
+    val vioGyrNoiseScale: Float = DEFAULT_VIO_GYR_NOISE_SCALE,
+    /** How tightly SuperVINS Ceres trusts triangulated laser depth factors. */
+    val vioLaserDepthTrust: LaserDepthTrust = LaserDepthTrust.TIGHT,
+    /** OpenCV PyrLK maxLevel (1..4 => 2..5 pyramid levels) for 960x720 stereo matching. */
+    val vioStereoLkLevels: Int = DEFAULT_VIO_STEREO_LK_LEVELS,
+    /** Center crop fraction (0.50..1.0) applied to Ultrawide before RaCo detection (maps back to full 640x480). */
+    val vioUwFovCrop: Float = DEFAULT_VIO_UW_FOV_CROP,
+    /** Max perpendicular epipolar error (px at 960x720) for accepting paired stereo PyrLK observations. */
+    val vioStereoEpiPx: Float = DEFAULT_VIO_STEREO_EPI_PX,
 ) {
+    enum class LaserDepthTrust(
+        val prefValue: String,
+        val enabled: Boolean,
+        val sigmaMinMm: Float,
+        val sigmaRel: Float,
+        val hostRel: Float,
+        val cauchyDelta: Float,
+    ) {
+        OFF("off", false, 18.0f, 0.050f, 0.060f, 0.75f),
+        CONSERVATIVE("conservative", true, 18.0f, 0.050f, 0.060f, 0.75f),
+        TIGHT("tight", true, 5.0f, 0.018f, 0.022f, 1.25f),
+        VERY_TIGHT("very_tight", true, 3.0f, 0.010f, 0.014f, 1.25f);
+
+        companion object {
+            fun fromPref(v: String?): LaserDepthTrust =
+                entries.firstOrNull { it.prefValue == v } ?: TIGHT
+        }
+    }
     val tagMode: TagTracker.Mode
         get() = when {
             !tagTrackerEnabled -> TagTracker.Mode.OFF
@@ -350,6 +384,26 @@ data class AppSettings(
                 laserCnnLive = p.getBoolean("laser_cnn_live", true),
                 laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
                 vioLoopClosure = p.getBoolean("vio_loop_closure", true),
+                splatLockVioLoopClosure = p.getBoolean("splat_lock_vio_loop_closure", true),
+                splatLockPeriodicRelock = p.getBoolean("splat_lock_periodic_relock", true),
+                vioAccNoiseScale = run {
+                    val raw = p.getString("vio_acc_noise_scale", null)
+                    val parsed = if (raw == ImuTrustCalibration.PREF_CALIBRATED_VALUE) {
+                        ImuTrustCalibration.load(ctx.filesDir)?.accScale ?: DEFAULT_VIO_ACC_NOISE_SCALE
+                    } else {
+                        raw?.toFloatOrNull() ?: DEFAULT_VIO_ACC_NOISE_SCALE
+                    }
+                    parsed.coerceIn(0.8f, 16.0f)
+                },
+                vioGyrNoiseScale = (p.getString("vio_gyr_noise_scale", null)?.toFloatOrNull()
+                    ?: DEFAULT_VIO_GYR_NOISE_SCALE).coerceIn(0.4f, 6.0f),
+                vioLaserDepthTrust = LaserDepthTrust.fromPref(p.getString("vio_laser_depth_trust", null)),
+                vioStereoLkLevels = (p.getString("vio_stereo_lk_levels", null)?.toIntOrNull()
+                    ?: DEFAULT_VIO_STEREO_LK_LEVELS).coerceIn(1, 4),
+                vioUwFovCrop = (p.getString("vio_uw_fov_crop", null)?.toFloatOrNull()
+                    ?: DEFAULT_VIO_UW_FOV_CROP).coerceIn(0.50f, 1.0f),
+                vioStereoEpiPx = (p.getString("vio_stereo_epi_px", null)?.toFloatOrNull()
+                    ?: DEFAULT_VIO_STEREO_EPI_PX).coerceIn(1.0f, 8.0f),
             )
         }
 
@@ -360,6 +414,11 @@ data class AppSettings(
         const val DEFAULT_SWEEP_NEAR_CM = 12
         const val DEFAULT_SWEEP_FAR_CM = 60
         const val DEFAULT_SWEEP_SPEED_DPS = 3.0f
+        const val DEFAULT_VIO_ACC_NOISE_SCALE = 3.0f
+        const val DEFAULT_VIO_GYR_NOISE_SCALE = 1.0f
+        const val DEFAULT_VIO_STEREO_LK_LEVELS = 2
+        const val DEFAULT_VIO_UW_FOV_CROP = 1.0f
+        const val DEFAULT_VIO_STEREO_EPI_PX = 3.0f
 
         fun saveCalibViews(ctx: Context, views: Int) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()

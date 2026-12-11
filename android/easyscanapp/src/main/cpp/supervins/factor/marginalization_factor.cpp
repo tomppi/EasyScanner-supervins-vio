@@ -412,15 +412,8 @@ void MarginalizationInfo::marginalize(int num_threads)
         b = brr - Arm * Amm_inv * bmm;
     }
 
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes2(0.5 * (A + A.transpose()));
-    Eigen::VectorXd S = Eigen::VectorXd((saes2.eigenvalues().array() > eps).select(saes2.eigenvalues().array(), 0));
-    Eigen::VectorXd S_inv = Eigen::VectorXd((saes2.eigenvalues().array() > eps).select(saes2.eigenvalues().array().inverse(), 0));
-
-    Eigen::VectorXd S_sqrt = S.cwiseSqrt();
-    Eigen::VectorXd S_inv_sqrt = S_inv.cwiseSqrt();
-
-    linearized_jacobians = S_sqrt.asDiagonal() * saes2.eigenvectors().transpose();
-    linearized_residuals = S_inv_sqrt.asDiagonal() * saes2.eigenvectors().transpose() * b;
+    Eigen::MatrixXd A_sym = 0.5 * (A + A.transpose());
+    factorPrior(A_sym, b);
     //std::cout << A << std::endl
     //          << std::endl;
     //std::cout << linearized_jacobians << std::endl;
@@ -475,25 +468,34 @@ bool MarginalizationFactor::Evaluate(double const *const *parameters, double *re
     int n = marginalization_info->n;
     int m = marginalization_info->m;
     Eigen::VectorXd dx(n);
-    for (int i = 0; i < static_cast<int>(marginalization_info->keep_block_size.size()); i++)
+    const int n_blocks = static_cast<int>(marginalization_info->keep_block_size.size());
+    for (int i = 0; i < n_blocks; i++)
     {
-        int size = marginalization_info->keep_block_size[i];
-        int idx = marginalization_info->keep_block_idx[i] - m;
-        Eigen::VectorXd x = Eigen::Map<const Eigen::VectorXd>(parameters[i], size);
-        Eigen::VectorXd x0 = Eigen::Map<const Eigen::VectorXd>(marginalization_info->keep_block_data[i], size);
+        const int size = marginalization_info->keep_block_size[i];
+        const int idx = marginalization_info->keep_block_idx[i] - m;
+        const double *px = parameters[i];
+        const double *px0 = marginalization_info->keep_block_data[i];
         if (size != 7)
-            dx.segment(idx, size) = x - x0;
+        {
+            dx.segment(idx, size) = Eigen::Map<const Eigen::VectorXd>(px, size)
+                                  - Eigen::Map<const Eigen::VectorXd>(px0, size);
+        }
         else
         {
-            dx.segment<3>(idx + 0) = x.head<3>() - x0.head<3>();
-            dx.segment<3>(idx + 3) = 2.0 * Utility::positify(Eigen::Quaterniond(x0(6), x0(3), x0(4), x0(5)).inverse() * Eigen::Quaterniond(x(6), x(3), x(4), x(5))).vec();
-            if (!((Eigen::Quaterniond(x0(6), x0(3), x0(4), x0(5)).inverse() * Eigen::Quaterniond(x(6), x(3), x(4), x(5))).w() >= 0))
-            {
-                dx.segment<3>(idx + 3) = 2.0 * -Utility::positify(Eigen::Quaterniond(x0(6), x0(3), x0(4), x0(5)).inverse() * Eigen::Quaterniond(x(6), x(3), x(4), x(5))).vec();
-            }
+            dx(idx + 0) = px[0] - px0[0];
+            dx(idx + 1) = px[1] - px0[1];
+            dx(idx + 2) = px[2] - px0[2];
+            const Eigen::Quaterniond dq =
+                Eigen::Quaterniond(px0[6], px0[3], px0[4], px0[5]).inverse() *
+                Eigen::Quaterniond(px[6], px[3], px[4], px[5]);
+            const double sgn = (dq.w() >= 0.0) ? 2.0 : -2.0;
+            dx(idx + 3) = sgn * dq.x();
+            dx(idx + 4) = sgn * dq.y();
+            dx(idx + 5) = sgn * dq.z();
         }
     }
-    Eigen::Map<Eigen::VectorXd>(residuals, n) = marginalization_info->linearized_residuals + marginalization_info->linearized_jacobians * dx;
+    Eigen::Map<Eigen::VectorXd>(residuals, n).noalias() =
+        marginalization_info->linearized_residuals + marginalization_info->linearized_jacobians * dx;
     if (jacobians)
     {
 

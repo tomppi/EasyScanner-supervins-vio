@@ -95,9 +95,13 @@ class LaserCrossDepthFactor : public ceres::SizedCostFunction<1, 7, 7, 7, 1> {
                 j_ex(0, 6) = 0.0;
             }
             if (jacobians[3]) {
-                const Eigen::Vector3d d_pcj_d_inv =
-                    ric.transpose() * Rj.transpose() * Ri * ric * pts_i_ * (-1.0 / (inv_dep_i * inv_dep_i));
-                jacobians[3][0] = (reduce * d_pcj_d_inv)(0, 0);
+                if (parameters[3][0] <= 1e-4) {
+                    jacobians[3][0] = 0.0;
+                } else {
+                    const Eigen::Vector3d d_pcj_d_inv =
+                        ric.transpose() * Rj.transpose() * Ri * ric * pts_i_ * (-1.0 / (inv_dep_i * inv_dep_i));
+                    jacobians[3][0] = (reduce * d_pcj_d_inv)(0, 0);
+                }
             }
         }
         return true;

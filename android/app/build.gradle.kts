@@ -47,8 +47,8 @@ android {
         applicationId = "com.rawmechatronics.easyscanner"
         minSdk = rustApi
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.4.1"
+        versionCode = 58
+        versionName = "1.5.0"
         ndk { abiFilters += rustAbis }
     }
 
@@ -112,6 +112,7 @@ val opencvAar: Configuration by configurations.creating
 dependencies {
     implementation(project(":easyscanapp"))
     implementation(project(":splatproto"))
+    implementation(project(":pocketsplat"))
 
     implementation("org.opencv:opencv:$opencvVersion")
     opencvAar("org.opencv:opencv:$opencvVersion@aar")
@@ -122,7 +123,6 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.webkit:webkit:1.16.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     testImplementation("junit:junit:4.13.2")

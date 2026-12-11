@@ -1,0 +1,81 @@
+#version 460
+// Pass: SH1 palette assignment, shared-memory tiles (Phase 10; A/B against palette_assign.comp).
+//   Inputs, output and push constants as palette_assign.comp: points (AoS, 9 floats), centroids
+//   (splatcore::CentroidSoa: 9 rows of `stride`, then the half norms), labels (uint per point).
+//   Per tile the workgroup copies kTile centroids (9 rows + half norms) into shared memory, then
+//   every invocation scores its point against them - one global read per centroid per workgroup
+//   instead of one per invocation.
+//   Sync:    two workgroup barriers per tile (tile loaded / tile consumed); every invocation reaches
+//            them, including those past `count` (they load but do not score or write). No
+//            inter-workgroup communication. Host-side sync as palette_assign.comp.
+// Scores and tie order are the CPU kernel's (core/src/palette.cpp), as in palette_assign.comp:
+// same products, same summation tree, `precise`, tiles in ascending order, strictly smaller wins.
+// Per-invocation state across the barriers is scalars only (x0..x8, best, best_j): the Adreno 750
+// miscompiles per-invocation arrays carried across barriers (CLAUDE.md, docs/sorting.md §8).
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint kTile = 256u;
+
+layout(std430, set = 0, binding = 0) readonly buffer Points { float points[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Centroids { float cents[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Labels { uint labels[]; };
+
+layout(push_constant) uniform Push {
+    uint base;
+    uint count;
+    uint k;
+    uint stride;
+} pc;
+
+shared float tile_c[9u * kTile];  // dimension d of tile entry t at d * kTile + t
+shared float tile_h[kTile];
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint lanes = gl_WorkGroupSize.x;
+    const bool valid = i < pc.count;
+    const uint p = (pc.base + (valid ? i : 0u)) * 9u;
+    const float x0 = points[p + 0u], x1 = points[p + 1u], x2 = points[p + 2u];
+    const float x3 = points[p + 3u], x4 = points[p + 4u], x5 = points[p + 5u];
+    const float x6 = points[p + 6u], x7 = points[p + 7u], x8 = points[p + 8u];
+    const uint s = pc.stride;
+    float best = uintBitsToFloat(0x7f800000u);  // +inf
+    uint best_j = 0u;
+    for (uint t0 = 0u; t0 < pc.k; t0 += kTile) {
+        const uint n = min(kTile, pc.k - t0);
+        barrier();  // the previous tile is consumed
+        for (uint e = lane; e < 10u * kTile; e += lanes) {
+            const uint row = e / kTile;
+            const uint t = e - row * kTile;
+            if (t < n) {
+                if (row < 9u) {
+                    tile_c[row * kTile + t] = cents[row * s + t0 + t];
+                } else {
+                    tile_h[t] = cents[9u * s + t0 + t];
+                }
+            }
+        }
+        barrier();  // the tile is loaded
+        if (valid) {
+            for (uint t = 0u; t < n; ++t) {
+                precise float m0 = x0 * tile_c[t];
+                precise float m1 = x1 * tile_c[kTile + t];
+                precise float m2 = x2 * tile_c[2u * kTile + t];
+                precise float m3 = x3 * tile_c[3u * kTile + t];
+                precise float m4 = x4 * tile_c[4u * kTile + t];
+                precise float m5 = x5 * tile_c[5u * kTile + t];
+                precise float m6 = x6 * tile_c[6u * kTile + t];
+                precise float m7 = x7 * tile_c[7u * kTile + t];
+                precise float m8 = x8 * tile_c[8u * kTile + t];
+                precise float dot = ((m0 + m1) + (m2 + m3)) + ((m4 + m5) + (m6 + m7)) + m8;
+                precise float score = tile_h[t] - dot;
+                if (score < best) {
+                    best = score;
+                    best_j = t0 + t;
+                }
+            }
+        }
+    }
+    if (valid) labels[pc.base + i] = best_j;
+}

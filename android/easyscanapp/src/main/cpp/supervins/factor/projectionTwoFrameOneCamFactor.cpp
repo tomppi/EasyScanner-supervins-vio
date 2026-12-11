@@ -10,15 +10,70 @@
  *******************************************************/
 
 #include "projectionTwoFrameOneCamFactor.h"
+#include <algorithm>
+#include <cmath>
 
 Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::sqrt_info;
 double ProjectionTwoFrameOneCamFactor::sum_t;
 
+Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(double sxx, double sxy, double syy)
+{
+    if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
+        sxx <= 0.0 || syy <= 0.0)
+    {
+        return sqrt_info;
+    }
+    const double det = sxx * syy - sxy * sxy;
+    if (!std::isfinite(det) || det <= 1e-8)
+    {
+        return sqrt_info;
+    }
+    // Add 0.75 px optical/subpixel floor in quadrature so RaCo-C's median geometric mean (~1.45 px)
+    // matches SuperVINS's tuned 1.5 px baseline while preserving full directional anisotropy.
+    constexpr double kFloorVar = 0.75 * 0.75;
+    constexpr double kMinSigma = 0.85;
+    constexpr double kMaxSigma = 5.0;
+    const double a = sxx + kFloorVar;
+    const double b = sxy;
+    const double c = syy + kFloorVar;
+
+    const double tr = a + c;
+    const double diff = a - c;
+    const double disc = std::sqrt(diff * diff + 4.0 * b * b);
+    const double lam1 = std::max(0.5 * (tr + disc), 1e-6);
+    const double lam2 = std::max(0.5 * (tr - disc), 1e-6);
+    const double sig1 = std::min(kMaxSigma, std::max(kMinSigma, std::sqrt(lam1)));
+    const double sig2 = std::min(kMaxSigma, std::max(kMinSigma, std::sqrt(lam2)));
+
+    double vx = 1.0, vy = 0.0;
+    if (std::fabs(b) > 1e-9 || std::fabs(diff) > 1e-9)
+    {
+        const double ang = 0.5 * std::atan2(2.0 * b, diff);
+        vx = std::cos(ang);
+        vy = std::sin(ang);
+    }
+    // Symmetric inverse square root: FOCAL_LENGTH * (v1 v1^T / sig1 + v2 v2^T / sig2)
+    const double w1 = FOCAL_LENGTH / sig1;
+    const double w2 = FOCAL_LENGTH / sig2;
+    Eigen::Matrix2d W;
+    W(0, 0) = w1 * vx * vx + w2 * vy * vy;
+    W(0, 1) = (w1 - w2) * vx * vy;
+    W(1, 0) = W(0, 1);
+    W(1, 1) = w1 * vy * vy + w2 * vx * vx;
+    if (!W.allFinite())
+    {
+        return sqrt_info;
+    }
+    return W;
+}
+
 ProjectionTwoFrameOneCamFactor::ProjectionTwoFrameOneCamFactor(const Eigen::Vector3d &_pts_i, const Eigen::Vector3d &_pts_j, 
                                        const Eigen::Vector2d &_velocity_i, const Eigen::Vector2d &_velocity_j,
-                                       const double _td_i, const double _td_j) : 
+                                       const double _td_i, const double _td_j,
+                                       const Eigen::Matrix2d *_sqrt_info_override) : 
                                        pts_i(_pts_i), pts_j(_pts_j), 
-                                       td_i(_td_i), td_j(_td_j)
+                                       td_i(_td_i), td_j(_td_j),
+                                       sqrt_info_local((_sqrt_info_override && _sqrt_info_override->allFinite()) ? *_sqrt_info_override : sqrt_info)
 {
     velocity_i.x() = _velocity_i.x();
     velocity_i.y() = _velocity_i.y();
@@ -72,7 +127,7 @@ bool ProjectionTwoFrameOneCamFactor::Evaluate(double const *const *parameters, d
     residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
 
-    residual = sqrt_info * residual;
+    residual = sqrt_info_local * residual;
 
     if (jacobians)
     {
@@ -95,7 +150,7 @@ bool ProjectionTwoFrameOneCamFactor::Evaluate(double const *const *parameters, d
         reduce << 1. / dep_j, 0, -pts_camera_j(0) / (dep_j * dep_j),
             0, 1. / dep_j, -pts_camera_j(1) / (dep_j * dep_j);
 #endif
-        reduce = sqrt_info * reduce;
+        reduce = sqrt_info_local * reduce;
 
         if (jacobians[0])
         {
@@ -140,7 +195,7 @@ bool ProjectionTwoFrameOneCamFactor::Evaluate(double const *const *parameters, d
         {
             Eigen::Map<Eigen::Vector2d> jacobian_td(jacobians[4]);
             jacobian_td = reduce * ric.transpose() * Rj.transpose() * Ri * ric * velocity_i / inv_dep_i * -1.0  +
-                          sqrt_info * velocity_j.head(2);
+                          sqrt_info_local * velocity_j.head(2);
         }
     }
 
@@ -201,7 +256,7 @@ void ProjectionTwoFrameOneCamFactor::check(double **parameters)
     double dep_j = pts_camera_j.z();
     residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
-    residual = sqrt_info * residual;
+    residual = sqrt_info_local * residual;
 
     puts("num");
     std::cout << residual.transpose() << std::endl;
@@ -258,7 +313,7 @@ void ProjectionTwoFrameOneCamFactor::check(double **parameters)
         double dep_j = pts_camera_j.z();
         tmp_residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
-        tmp_residual = sqrt_info * tmp_residual;
+        tmp_residual = sqrt_info_local * tmp_residual;
 
         num_jacobian.col(k) = (tmp_residual - residual) / eps;
     }

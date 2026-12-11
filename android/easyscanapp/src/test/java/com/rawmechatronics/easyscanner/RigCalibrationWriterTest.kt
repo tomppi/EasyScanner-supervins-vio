@@ -277,16 +277,19 @@ class RigCalibrationWriterTest {
         assertTrue(mainCheck.ok)
         assertTrue(wideCheck.ok)
         assertTrue(uwCheck.ok)
+        // Base (Wide) moves to 12.5 ms; delta-shift preserves calibrated UW - Wide shutter offset (-2.61 ms).
+        val expectedUwMs = 12.5 + (4.33 - 6.94)
         assertEquals(12.5, mainCheck.timeshiftMs, 1e-6)
         assertEquals(12.5, wideCheck.timeshiftMs, 1e-6)
-        assertEquals(12.5, uwCheck.timeshiftMs, 1e-6)
+        assertEquals(expectedUwMs, uwCheck.timeshiftMs, 1e-6)
 
         val stereo = VioCalibrationProfile.parseStereoKalibrYaml(
             File(vioDir, "kalibr_imucam_chain_stereo.yaml").readText(),
         )
         assertNotNull("Updated stereo YAML must still parse cleanly", stereo)
         assertEquals(0.0125, stereo!!.cam0.timeshiftS, 1e-9)
-        assertEquals(0.0125, stereo.cam1.timeshiftS, 1e-9)
+        assertEquals(expectedUwMs * 1e-3, stereo.cam1.timeshiftS, 1e-9)
+        assertEquals(0.00433 - 0.00694, stereo.cam1.timeshiftS - stereo.cam0.timeshiftS, 1e-9)
     }
 
     @Test
@@ -335,5 +338,88 @@ class RigCalibrationWriterTest {
         // Verify StereoCameraRig enforces pair_key written by RigCalibrationWriter.
         assertNotNull(StereoCameraRig.loadCalibratedStereoExtrinsics(dir, expectedPairKey = "0:56:2"))
         assertNull(StereoCameraRig.loadCalibratedStereoExtrinsics(dir, expectedPairKey = "0:56:52"))
+    }
+
+    @Test
+    fun canonicalResolutionAndMigrationNormalizeAllIntrinsicsFilesTo960x720Idempotently() {
+        assertEquals(960 to 720, RigCalibrationWriter.canonicalResolution(640, 480))
+        assertEquals(960 to 720, RigCalibrationWriter.canonicalResolution(960, 720))
+        assertEquals(960 to 720, RigCalibrationWriter.canonicalResolution(1920, 1440))
+        assertEquals(960 to 720, RigCalibrationWriter.canonicalResolution(4080, 3060))
+
+        val dir = tmp.newFolder("files_canonical")
+        val vioDir = File(dir, "openvins-config").apply { mkdirs() }
+
+        // Seed mixed-resolution files: 1920x1440 live_intrinsics, 640x480 kalibr YAML, 4080x3060 laser_plane, 1920x1440 focus curve.
+        File(dir, "live_intrinsics.json").writeText(
+            """{"fx":1320.0,"fy":1318.0,"cx":959.5,"cy":719.5,"dist":[0.02,0,0,0,0],"width":1920,"height":1440,"rms_px":0.40,"calibrated":true,"focus_diopters":3.8}""",
+        )
+        File(dir, "laser_plane.json").writeText(
+            """{"n":[-1,0,0],"d":-84.0,"frame":"opencv_camera_mm","k":{"fx":2754.0,"fy":2754.0,"cx":2039.5,"cy":1529.5,"dist":[0,0,0,0,0],"width":4080.0,"height":3060.0}}""",
+        )
+        File(dir, FocusIntrinsicsModel.FILE_NAME).writeText(
+            """{"schema":"easyscanner.wide_focus_curve.v1","ref_focus_diopters":3.8,"focal_length_mm":5.4,"anchors":[{"focus_diopters":1.8,"fx":1310.0,"fy":1308.0,"cx":959.5,"cy":719.5,"width":1920,"height":1440,"rms_px":0.36,"source":"focus_curve"},{"focus_diopters":4.5,"fx":1334.0,"fy":1332.0,"cx":957.5,"cy":719.5,"width":1920,"height":1440,"rms_px":0.48,"source":"focus_curve"}]}""",
+        )
+        File(vioDir, "kalibr_imucam_chain.yaml").writeText(
+            """%YAML:1.0
+
+cam0:
+  T_cam_imu:
+    - [0.0, -1.0, 0.0, 0.007]
+    - [-1.0, 0.0, 0.0, 0.015]
+    - [0.0, 0.0, -1.0, 0.002]
+    - [0.0, 0.0, 0.0, 1.0]
+  camera_model: pinhole
+  distortion_coeffs: [-0.012, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [253.07, 253.69, 319.5, 239.5]
+  resolution: [640, 480]
+  timeshift_cam_imu: 0.0069
+# stereo_uw_override
+""",
+        )
+
+        val migrated = RigCalibrationWriter.canonicalizeExistingFiles(dir)
+        assertEquals(4, migrated.size)
+
+        // Verify live_intrinsics.json -> exact 960x720 with pixel-centre math.
+        val live = JSONObject(File(dir, "live_intrinsics.json").readText())
+        assertEquals(960, live.getInt("width"))
+        assertEquals(720, live.getInt("height"))
+        assertEquals(660.0, live.getDouble("fx"), 1e-6)
+        assertEquals(479.5, live.getDouble("cx"), 1e-6)
+        assertEquals(359.5, live.getDouble("cy"), 1e-6)
+        assertEquals(0.20, live.getDouble("rms_px"), 1e-6)
+        assertEquals(3.8, live.getDouble("focus_diopters"), 1e-6)
+
+        // Verify laser_plane.json embedded k -> exact 960x720.
+        val planeK = JSONObject(File(dir, "laser_plane.json").readText()).getJSONObject("k")
+        assertEquals(960, planeK.getInt("width"))
+        assertEquals(720, planeK.getInt("height"))
+        assertEquals(2754.0 * (960.0 / 4080.0), planeK.getDouble("fx"), 1e-6)
+        assertEquals(479.5, planeK.getDouble("cx"), 1e-6)
+        assertEquals(359.5, planeK.getDouble("cy"), 1e-6)
+
+        // Verify wide_focus_curve.json -> all anchors 960x720.
+        val curveArr = JSONObject(File(dir, FocusIntrinsicsModel.FILE_NAME).readText()).getJSONArray("anchors")
+        assertEquals(2, curveArr.length())
+        for (i in 0 until curveArr.length()) {
+            assertEquals(960.0, curveArr.getJSONObject(i).getDouble("width"), 1e-6)
+            assertEquals(720.0, curveArr.getJSONObject(i).getDouble("height"), 1e-6)
+        }
+
+        // Verify kalibr_imucam_chain.yaml -> 960x720, preserving # stereo_uw_override and timeshift.
+        val yaml = File(vioDir, "kalibr_imucam_chain.yaml").readText()
+        assertTrue(yaml.contains("resolution: [960, 720]"))
+        assertTrue(yaml.contains("# stereo_uw_override"))
+        assertTrue(VioCalibrationProfile.validate(yaml).ok)
+        val intrLine = yaml.lines().first { it.trim().startsWith("intrinsics:") }
+        val intrVals = intrLine.substringAfter("[").substringBefore("]").split(",").map { it.trim().toDouble() }
+        assertEquals(253.07 * 1.5, intrVals[0], 1e-5)
+        assertEquals(479.5, intrVals[2], 1e-5)
+        assertEquals(359.5, intrVals[3], 1e-5)
+
+        // Second pass must be a complete no-op!
+        assertTrue("Second migration pass must be empty", RigCalibrationWriter.canonicalizeExistingFiles(dir).isEmpty())
     }
 }

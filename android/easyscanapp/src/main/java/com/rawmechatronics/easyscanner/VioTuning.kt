@@ -44,7 +44,20 @@ object VioTuning {
 
     internal fun writeMs(vioDir: File, ms: Double): Boolean {
         if (!ms.isFinite()) return false
-        val sec = String.format(Locale.US, "%.9f", ms / 1000.0)
+        val targetSec = ms / 1000.0
+        // Measure the existing base timeshift so stereo cam1 - cam0 (inter_cam_dt_sec) and
+        // per-lens Wide/UW offsets are preserved via delta shift instead of zeroed out.
+        var oldBaseSec: Double? = null
+        for (name in CHAIN_FILES) {
+            val f = File(vioDir, name)
+            if (!f.isFile) continue
+            val v = runCatching { line.find(f.readText())?.groupValues?.get(2)?.toDoubleOrNull() }.getOrNull()
+            if (v != null && v.isFinite()) {
+                oldBaseSec = v
+                break
+            }
+        }
+        val deltaSec = oldBaseSec?.let { targetSec - it }
         var anyUpdated = false
         for (name in CHAIN_FILES) {
             val f = File(vioDir, name)
@@ -52,8 +65,15 @@ object VioTuning {
             try {
                 val text = f.readText()
                 if (!line.containsMatchIn(text)) continue
-                // Update ALL timeshift_cam_imu lines in the file (covering both cam0 and cam1 in _stereo.yaml).
-                val updated = line.replace(text) { m -> m.groupValues[1] + sec }
+                val updated = line.replace(text) { m ->
+                    val oldVal = m.groupValues[2].toDoubleOrNull()
+                    val newSec = if (deltaSec != null && oldVal != null && oldVal.isFinite()) {
+                        (oldVal + deltaSec).coerceIn(-0.2, 0.2)
+                    } else {
+                        targetSec
+                    }
+                    m.groupValues[1] + String.format(Locale.US, "%.9f", newSec)
+                }
                 f.writeText(updated)
                 anyUpdated = true
             } catch (_: Exception) {

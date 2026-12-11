@@ -155,6 +155,22 @@ class SplatPlyCropperTest {
     }
 
     @Test
+    fun pocketSplatRubTransformMapsDirectAndPointCloudCoords() {
+        // Direct RDF .ply/.splat loaded by PocketSplat (RDF -> RUB: (x, -y, -z)).
+        val direct = SplatPlyCropper.PreviewTransform.POCKET_SPLAT_RUB
+        val directBox = SplatPlyCropper.CropBox(cx = 1.0, cy = -2.0, cz = -3.0, hx = 0.25, hy = 0.25, hz = 0.25)
+        assertTrue(direct.keepRawPoint(directBox, 1.0, 2.0, 3.0))
+        assertTrue(!direct.keepRawPoint(directBox, 1.0, -2.0, 3.0))
+
+        // Plain Z-up point-cloud .ply -> preview .splat -> PocketSplat RUB:
+        // (x, y, z) -> (x - offX, +(z - offZ), -(y - offY)).
+        val cloud = SplatPlyCropper.PreviewTransform(10.0, 20.0, 30.0, swapFlipYz = true, flipRub = true)
+        val uprightBox = SplatPlyCropper.CropBox(cx = 1.0, cy = 4.0, cz = -2.0, hx = 0.25, hy = 0.25, hz = 0.25)
+        assertTrue(cloud.keepRawPoint(uprightBox, 11.0, 22.0, 34.0))
+        assertTrue(!cloud.keepRawPoint(uprightBox, 11.0, 18.0, 34.0))
+    }
+
+    @Test
     fun inPlaceCropPreservesOriginalOnEmptySelectionAndReplacesAtomically() {
         val file = File(tmp.root, "inplace.splat")
         val raw = ByteBuffer.allocate(2 * 32).order(ByteOrder.LITTLE_ENDIAN)

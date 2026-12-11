@@ -1,0 +1,125 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Zero-spill Adreno 740 1D Wave64 FlashAttention-2 compute shader for ReSplat cross-view SDPA.
+//
+// Uses 1D local_size_x = 64 (NEVER 2D!) so gl_SubgroupInvocationID == gl_LocalInvocationID.x is
+// strictly linear by Vulkan spec with zero 2D quad-swizzle risk on Adreno GPUs.
+//   lane = tid & 15u  (0..15 -> channels [lane*4 .. lane*4+3], D <= 64)
+//   qy   = tid >> 4u  (0..3  -> 4 queries per Wave64)
+// Per-thread registers: ~24 GPRs -> zero DRAM scratch spilling, 4 KB shared memory,
+// 4-cycle hardware subgroupShuffleXor dot reduction, and ~6-12 ms chunked q_offset submits.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QkvBuf {
+    float qkv[]; // [L, 3, H, D]
+};
+
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    float out_data[]; // [L, H, D]
+};
+
+layout(push_constant) uniform Params {
+    uint L;
+    uint H;
+    uint D;
+    uint head_offset;
+    uint q_offset;
+    uint q_count;
+    float inv_sqrt_d;
+} pc;
+
+const uint BK = 8u;
+shared vec4 sK[BK][16];
+shared vec4 sV[BK][16];
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x; // 0..63 strictly linear Wave64 lane
+    uint lane    = tid & 15u;              // 0..15 -> channels [lane*4 .. lane*4+3]
+    uint qy      = tid >> 4u;              // 0..3  -> 4 queries per Wave64
+    uint q_local = gl_WorkGroupID.x * 4u + qy;
+    uint q_idx   = pc.q_offset + q_local;
+    uint head    = pc.head_offset + gl_WorkGroupID.y;
+
+    uint L  = pc.L;
+    uint H  = pc.H;
+    uint D  = pc.D;
+    uint D4 = D >> 2u; // 8 for D=32, 16 for D=64
+    uint stride_tok = 3u * H * D;
+
+    bool q_valid = (q_local < pc.q_count) && (q_idx < L);
+    bool d_valid = (lane < D4);
+
+    vec4 q_reg = vec4(0.0);
+    vec4 o_reg = vec4(0.0);
+    if (q_valid && d_valid) {
+        uint q_base = q_idx * stride_tok + head * D + (lane << 2u);
+        q_reg = vec4(qkv[q_base], qkv[q_base + 1u], qkv[q_base + 2u], qkv[q_base + 3u]) * pc.inv_sqrt_d;
+    }
+
+    float m_i = -3.402823e38;
+    float l_i = 0.0;
+
+    uint col_off = (lane << 2u);
+    uint k_h_off = (H + head) * D + col_off;
+    uint v_h_off = (2u * H + head) * D + col_off;
+
+    for (uint k0 = 0u; k0 < L; k0 += BK) {
+        uint bk = min(BK, L - k0);
+        // 4 query rows x 16 lanes load bk <= 8 rows of K and V coalesced into 4 KB shared memory
+        if (d_valid) {
+            for (uint r = qy; r < bk; r += 4u) {
+                uint tok_off = (k0 + r) * stride_tok;
+                uint kb = tok_off + k_h_off;
+                uint vb = tok_off + v_h_off;
+                sK[r][lane] = vec4(qkv[kb], qkv[kb + 1u], qkv[kb + 2u], qkv[kb + 3u]);
+                sV[r][lane] = vec4(qkv[vb], qkv[vb + 1u], qkv[vb + 2u], qkv[vb + 3u]);
+            }
+        }
+        barrier();
+
+        // Uniform across all 64 linear Wave64 lanes so subgroupShuffleXor never diverges!
+        float sc[BK];
+        float m_blk = -3.402823e38;
+        for (uint j = 0u; j < bk; ++j) {
+            float s = (q_valid && d_valid) ? dot(q_reg, sK[j][lane]) : 0.0;
+            // 16-lane butterfly sum reduction inside linear Wave64 (bits 4..5 untouched -> never crosses qy)
+            s += subgroupShuffleXor(s, 8u);
+            s += subgroupShuffleXor(s, 4u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 1u);
+            sc[j] = s;
+            m_blk = max(m_blk, s);
+        }
+
+        if (q_valid) {
+            float m_new = max(m_i, m_blk);
+            float alpha = (m_i > -1.0e30) ? exp(m_i - m_new) : 0.0;
+            if (alpha != 1.0) {
+                l_i *= alpha;
+                o_reg *= alpha;
+            }
+            float lb = 0.0;
+            for (uint j = 0u; j < bk; ++j) {
+                float p = exp(sc[j] - m_new);
+                lb += p;
+                if (d_valid) {
+                    o_reg = fma(vec4(p), sV[j][lane], o_reg);
+                }
+            }
+            l_i += lb;
+            m_i = m_new;
+        }
+        barrier();
+    }
+
+    if (q_valid && d_valid) {
+        vec4 res = o_reg * (1.0 / max(l_i, 1.0e-12));
+        uint out_base = (q_idx * H + head) * D + (lane << 2u);
+        out_data[out_base + 0u] = res.x;
+        out_data[out_base + 1u] = res.y;
+        out_data[out_base + 2u] = res.z;
+        out_data[out_base + 3u] = res.w;
+    }
+}

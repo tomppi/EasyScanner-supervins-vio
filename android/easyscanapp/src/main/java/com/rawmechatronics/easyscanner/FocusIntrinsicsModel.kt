@@ -289,11 +289,12 @@ class FocusIntrinsicsModel(
         return if (ext.isNotEmpty()) ext.take(maxNewStops).toFloatArray() else floatArrayOf(3.8f, 2.4f)
     }
 
-    /** Returns a copy with [anchor] inserted/replaced (merges stops within 0.20 D of the same source). */
+    /** Returns a copy with [anchor] normalized to canonical 960×720 and inserted/replaced (merges stops within 0.20 D of the same source). */
     fun withAnchor(anchor: Anchor): FocusIntrinsicsModel {
-        val kept = anchors.filterNot {
-            abs(it.focusDiopters - anchor.focusDiopters) < 0.20 && it.source == anchor.source
-        } + anchor
+        val norm = anchor.normalized()
+        val kept = anchors.map { it.normalized() }.filterNot {
+            abs(it.focusDiopters - norm.focusDiopters) < 0.20 && it.source == norm.source
+        } + norm
         return FocusIntrinsicsModel(
             refDiopters = refDiopters,
             focalLengthMm = focalLengthMm,
@@ -308,7 +309,8 @@ class FocusIntrinsicsModel(
         if (refDiopters.isFinite()) put("ref_focus_diopters", refDiopters)
         put("focal_length_mm", focalLengthMm)
         val arr = JSONArray()
-        for (a in anchors) {
+        for (raw in anchors) {
+            val a = raw.normalized()
             arr.put(JSONObject().apply {
                 put("focus_diopters", a.focusDiopters)
                 put("fx", a.fx); put("fy", a.fy)
@@ -449,7 +451,7 @@ class FocusIntrinsicsModel(
                 }
             }
             val refD = baseAnchor?.focusDiopters ?: Double.NaN
-            val initialAnchors = if (baseAnchor != null) listOf(baseAnchor) else emptyList()
+            val initialAnchors = if (baseAnchor != null) listOf(baseAnchor.normalized()) else emptyList()
             return FocusIntrinsicsModel(refD, focalLengthMm, initialAnchors, facFx960, facFy960)
         }
 
@@ -497,7 +499,7 @@ class FocusIntrinsicsModel(
                     if (d.isFinite() && fx.isFinite() && fy.isFinite() && cx.isFinite() && cy.isFinite() &&
                         w.isFinite() && h.isFinite() && fx > 50.0 && fy > 50.0 && w >= 160.0 && h >= 120.0 && d in 0.2..12.0
                     ) {
-                        anchors.add(Anchor(d, fx, fy, cx, cy, w, h, rms, src))
+                        anchors.add(Anchor(d, fx, fy, cx, cy, w, h, rms, src).normalized())
                     }
                 }
             }

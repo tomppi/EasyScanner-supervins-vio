@@ -37,16 +37,21 @@ object VendorIntrinsics {
         val cy = if (kotlin.math.abs(rawCy - 0.5 * h) <= 0.08 * h) rawCy else 0.5 * h
         val rawDist = c.get(CameraCharacteristics.LENS_DISTORTION)
         val dist = androidDistortionToOpenCv(rawDist)
+        val (cw, ch) = RigCalibrationWriter.canonicalResolution(w, h)
+        val scaled = VioRunner.scaleIntrinsicsForVio(
+            k[0].toDouble(), k[1].toDouble(), cx, cy,
+            w.toDouble(), h.toDouble(), cw.toDouble(), ch.toDouble(),
+        )
         val json = JSONObject().apply {
-            put("fx", k[0].toDouble())
-            put("fy", k[1].toDouble())
-            put("cx", cx)
-            put("cy", cy)
+            put("fx", scaled[0])
+            put("fy", scaled[1])
+            put("cx", scaled[2])
+            put("cy", scaled[3])
             put("dist", JSONArray(dist.toList()))
             put("calibrated", false)
             put("source", "vendor")
-            put("width", w)
-            put("height", h)
+            put("width", cw)
+            put("height", ch)
             put("camera_id", id)
             put("rms_px", JSONObject.NULL)
         }

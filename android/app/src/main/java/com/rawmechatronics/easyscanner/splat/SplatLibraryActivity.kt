@@ -60,8 +60,10 @@ import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rawmechatronics.easyscanner.MainActivity
 import com.rawmechatronics.easyscanner.ScanLibrary
 import com.rawmechatronics.easyscanner.ScanViewActivity
+import com.rawmechatronics.easyscanner.SplatWorldLock
 import com.tomppi.splatproto.PipelineActivity
 import com.tomppi.splatproto.PipelineSettings
 import com.tomppi.splatproto.Scan
@@ -278,6 +280,14 @@ class SplatLibraryActivity : ComponentActivity() {
         )
     }
 
+    private fun openSplatLockVio(entry: SplatLibrary.Entry) {
+        startActivity(
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(SplatWorldLock.EXTRA_SPLAT_LOCK_PLY, entry.file.absolutePath),
+        )
+    }
+
     private fun launchSessionAction(session: SessionCardItem, action: String) {
         val intent = if (session.isRawCapture) {
             Intent(this, PipelineActivity::class.java)
@@ -436,7 +446,7 @@ class SplatLibraryActivity : ComponentActivity() {
                     if (entries.isEmpty()) {
                         EmptyState(
                             title = "No splats or point clouds yet.",
-                            body = "Capture a Laser, Fusion, Live Mesh, or Splat scan, train/fuse from the Sessions tab, or import a .ply / .splat / .sog file.",
+                            body = "Capture a Laser, Fusion, Live Mesh, or Splat scan, train/fuse from the Sessions tab, or import a .ply / .splat / .spz / .pspk file.",
                         )
                     } else {
                         LazyColumn(
@@ -601,6 +611,11 @@ class SplatLibraryActivity : ComponentActivity() {
                 ) {
                     Button(onClick = { openAholo(entry, startCrop = false) }) {
                         Text("3D View")
+                    }
+                    if (entry.isGaussianSplat && ext == "ply") {
+                        OutlinedButton(onClick = { openSplatLockVio(entry) }) {
+                            Text("Lock VIO")
+                        }
                     }
                     if (ext in setOf("ply", "splat")) {
                         OutlinedButton(onClick = { openAholo(entry, startCrop = true) }) {

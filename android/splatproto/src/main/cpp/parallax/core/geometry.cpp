@@ -1,6 +1,7 @@
 // Parallax: camera model, two-view verification and multi-view triangulation.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <opencv2/calib3d.hpp>
+#include <PoseLib/robust.h>
 
 #include "internal.hpp"
 
@@ -54,40 +55,75 @@ void undistortKeypoints(const CameraModel& c, const std::vector<cv::Point2f>& px
 }
 
 bool verifyPair(const State& s, int a, int b, const std::vector<std::pair<int, int>>& matches,
-                PairGeometry& out) {
-    if (matches.size() < 30) return false;
+                PairGeometry& out, bool hasNeuralMatches) {
     const Image& A = s.images[a];
     const Image& B = s.images[b];
-    std::vector<cv::Point2d> pa, pb;
+    const bool neuralOnly = hasNeuralMatches && A.siftCount == 0 && B.siftCount == 0;
+    const size_t minRaw = neuralOnly ? 16 : (hasNeuralMatches ? 20 : 30);
+    const size_t minInl = neuralOnly ? 14 : (hasNeuralMatches ? 16 : 25);
+    if (matches.size() < minRaw) return false;
+    std::vector<poselib::Point2D> pa, pb;
     pa.reserve(matches.size());
     pb.reserve(matches.size());
     for (const auto& m : matches) {
-        pa.push_back(A.normalized[m.first]);
-        pb.push_back(B.normalized[m.second]);
+        const auto& aPt = A.normalized[m.first];
+        const auto& bPt = B.normalized[m.second];
+        pa.emplace_back(aPt.x, aPt.y);
+        pb.emplace_back(bPt.x, bPt.y);
     }
-    const double f = 0.5 * (imageCamera(s, A).fx + imageCamera(s, B).fx);
-    const double thr = 1.5 / f;  // 1.5 px in normalized units
-    cv::Mat mask;
-    // Nister's five-point solver inside RANSAC on calibrated (normalized) coordinates.
-    cv::Mat E = cv::findEssentialMat(pa, pb, cv::Mat::eye(3, 3, CV_64F), cv::RANSAC, 0.9999, thr, 4000, mask);
-    if (E.empty() || E.rows < 3) return false;
-    if (E.rows > 3) E = E.rowRange(0, 3).clone();
+    const double invF = 0.5 * (1.0 / imageCamera(s, A).fx + 1.0 / imageCamera(s, B).fx);
+    const double thrPx = neuralOnly ? 2.2 : (hasNeuralMatches ? 1.8 : 1.5);
+    const double thr = thrPx * invF;  // Sampson threshold in calibrated (normalized) units
 
+    // PoseLib 5-pt LO-RANSAC (MSAC + cheirality + non-linear Sampson refinement).
+    poselib::RansacOptions ransacOpt;
+    ransacOpt.max_iterations = 4000;
+    ransacOpt.min_iterations = 200;
+    ransacOpt.success_prob = 0.9999;
+    ransacOpt.max_epipolar_error = thr;
+    ransacOpt.seed = 42;
+
+    poselib::CameraPose relPose;
+    std::vector<char> inliers;
+    const poselib::RansacStats stats = poselib::ransac_relpose(pa, pb, ransacOpt, &relPose, &inliers);
+    if (stats.num_inliers < minInl || inliers.size() != matches.size()) return false;
+
+    std::vector<poselib::Point2D> paInl, pbInl;
+    paInl.reserve(stats.num_inliers);
+    pbInl.reserve(stats.num_inliers);
     out = PairGeometry{};
     out.a = a;
     out.b = b;
-    for (size_t i = 0; i < matches.size(); ++i)
-        if (mask.at<uchar>(int(i))) out.inliers.push_back(matches[i]);
-    if (out.inliers.size() < 25) return false;
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (inliers[i]) {
+            out.inliers.push_back(matches[i]);
+            paInl.push_back(pa[i]);
+            pbInl.push_back(pb[i]);
+        }
+    }
+    if (out.inliers.size() < minInl) return false;
 
-    cv::Mat R, t, poseMask = mask.clone();
-    cv::recoverPose(E, pa, pb, cv::Mat::eye(3, 3, CV_64F), R, t, poseMask);
-    out.R = cv::Matx33d(R);
-    out.t = cv::Vec3d(t);
+    poselib::BundleOptions bundleOpt;
+    bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+    bundleOpt.loss_scale = thr;
+    poselib::refine_relpose(paInl, pbInl, &relPose, bundleOpt);
 
-    cv::Mat hmask;
-    cv::Mat H = cv::findHomography(pa, pb, cv::RANSAC, 4.0 / f, hmask, 2000, 0.999);
-    out.homographyInliers = H.empty() ? 0 : cv::countNonZero(hmask);
+    const Eigen::Matrix3d Re = relPose.R();
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) out.R(r, c) = Re(r, c);
+    out.t = cv::Vec3d(relPose.t(0), relPose.t(1), relPose.t(2));
+
+    // PoseLib LO-RANSAC homography check for planar-degeneracy scoring.
+    poselib::RansacOptions hOpt;
+    hOpt.max_iterations = 2000;
+    hOpt.min_iterations = 100;
+    hOpt.success_prob = 0.999;
+    hOpt.max_reproj_error = 4.0 * invF;
+    hOpt.seed = 42;
+    Eigen::Matrix3d H;
+    std::vector<char> hInliers;
+    const poselib::RansacStats hStats = poselib::ransac_homography(pa, pb, hOpt, &H, &hInliers);
+    out.homographyInliers = int(hStats.num_inliers);
     return true;
 }
 

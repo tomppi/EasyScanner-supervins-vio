@@ -11,6 +11,7 @@
 
 #include "solve_5pts.h"
 #include "../estimator/parameters.h"
+#include <PoseLib/robust.h>
 
 
 namespace cv {
@@ -210,38 +211,49 @@ bool MotionEstimator::solveRelativeRT(const vector<pair<Vector3d, Vector3d>> &co
 {
     if (corres.size() >= 15)
     {
-        vector<cv::Point2f> ll, rr;
-        for (int i = 0; i < int(corres.size()); i++)
+        std::vector<poselib::Point2D> ll, rr;
+        ll.reserve(corres.size());
+        rr.reserve(corres.size());
+        for (size_t i = 0; i < corres.size(); i++)
         {
-            ll.push_back(cv::Point2f(corres[i].first(0), corres[i].first(1)));
-            rr.push_back(cv::Point2f(corres[i].second(0), corres[i].second(1)));
+            ll.emplace_back(corres[i].first(0), corres[i].first(1));
+            rr.emplace_back(corres[i].second(0), corres[i].second(1));
         }
-        cv::Mat mask;
-        const double ransac_thresh = 0.4 / std::max(120.0, FOCAL_LENGTH);
-        cv::Mat E = cv::findFundamentalMat(ll, rr, cv::FM_RANSAC, ransac_thresh, 0.99, mask);
-        if (E.empty() || E.rows != 3 || E.cols != 3 || E.channels() != 1 ||
-            mask.empty() || mask.rows != static_cast<int>(ll.size()) || mask.cols != 1)
+        const double ransac_thresh = 0.8 / std::max(120.0, FOCAL_LENGTH);
+        poselib::RansacOptions ransacOpt;
+        ransacOpt.max_iterations = 1000;
+        ransacOpt.min_iterations = 50;
+        ransacOpt.success_prob = 0.995;
+        ransacOpt.max_epipolar_error = ransac_thresh;
+        ransacOpt.seed = 42;
+
+        poselib::CameraPose relPose;
+        std::vector<char> inliers;
+        const poselib::RansacStats stats = poselib::ransac_relpose(ll, rr, ransacOpt, &relPose, &inliers);
+        if (stats.num_inliers <= 12 || inliers.size() != corres.size())
             return false;
-        cv::Mat cameraMatrix = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
-        cv::Mat rot, trans;
-        int inlier_cnt = cv::recoverPose(E, ll, rr, cameraMatrix, rot, trans, mask);
-        //cout << "inlier_cnt " << inlier_cnt << endl;
 
-        Eigen::Matrix3d R;
-        Eigen::Vector3d T;
-        for (int i = 0; i < 3; i++)
-        {   
-            T(i) = trans.at<double>(i, 0);
-            for (int j = 0; j < 3; j++)
-                R(i, j) = rot.at<double>(i, j);
+        std::vector<poselib::Point2D> llInl, rrInl;
+        llInl.reserve(stats.num_inliers);
+        rrInl.reserve(stats.num_inliers);
+        for (size_t i = 0; i < inliers.size(); ++i)
+        {
+            if (inliers[i])
+            {
+                llInl.push_back(ll[i]);
+                rrInl.push_back(rr[i]);
+            }
         }
+        poselib::BundleOptions bundleOpt;
+        bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+        bundleOpt.loss_scale = ransac_thresh;
+        poselib::refine_relpose(llInl, rrInl, &relPose, bundleOpt);
 
+        const Eigen::Matrix3d R = relPose.R();
+        const Eigen::Vector3d T = relPose.t;
         Rotation = R.transpose();
         Translation = -R.transpose() * T;
-        if(inlier_cnt > 12)
-            return true;
-        else
-            return false;
+        return Rotation.allFinite() && Translation.allFinite();
     }
     return false;
 }

@@ -3,9 +3,11 @@
 #include <atomic>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -73,33 +75,43 @@ struct CameraModel {
   }
 };
 
-using FeaturePacket = std::map<int, std::vector<std::pair<int, Eigen::Matrix<double, 7, 1>>>>;
+using FeaturePacket = std::map<int, std::vector<std::pair<int, Eigen::Matrix<double, 10, 1>>>>;
 
 /// SuperVINS front-end tracker:
-///  - Spatially spaced SuperPoint detections (min_dist px, laser-band masked)
+///  - Spatially spaced RaCo-C / XFeat detections (min_dist px, laser-band masked)
 ///  - LightGlue NPU frame-to-frame matching (with optional KLT fallback)
 ///  - SuperVINS 3D landmark prediction gating
 ///  - Sub-pixel PyrLK refinement (preserving LightGlue matches when PyrLK rejects)
-///  - Adaptive Fundamental-matrix RANSAC (3 px base)
-///  - Exact Brown-Conrady undistortion + normalized feature velocity for estimate_td
+///  - PoseLib v2.0.5 5-pt Essential LO-RANSAC + Cauchy refinement (with 4-pt Homography fallback)
+///  - Exact Brown-Conrady undistortion + normalized velocity + optional 2x2 RaCo-C spatial covariance
 class SuperVinsFrontend {
 public:
   void reset(const CameraModel &cam);
 
-  /// Process one camera frame and emit SuperVINS feature observations with normalized velocities.
+  /// Process one camera frame and emit SuperVINS feature observations with normalized velocities
+  /// and optional 2x2 spatial covariances [sxx, sxy, syy] in canonical 640x480 px^2.
+  /// `gray` may be 960x720 (native high-res PyrLK refinement) or 640x480; keypoints are mapped
+  /// with exact pixel-centered scaling so sub-pixel PyrLK runs at `gray`'s full resolution.
   FeaturePacket trackFrame(
       double timestamp,
       const cv::Mat &gray,
       const float *kp_xy,
       const float *desc,
       int n_det,
-      const std::map<int, Eigen::Vector3d> &predicted_pts_cam);
+      const std::map<int, Eigen::Vector3d> &predicted_pts_cam,
+      const float *kp_cov = nullptr,
+      const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr = {},
+      const Eigen::Vector3d *omega_cam0 = nullptr,
+      const Eigen::Vector3d *vel_cam0 = nullptr,
+      double med_depth_m = 0.45);
 
   int lastTrackedCount() const { return last_tracked_; }
   int lastTotalCount() const { return last_total_; }
   const std::vector<int> &prevIds() const { return prev_ids_; }
+  const std::vector<int> &prevAge() const { return prev_age_; }
   const std::vector<cv::Point2f> &prevKp() const { return prev_kp_; }
   const std::vector<std::vector<float>> &prevDesc() const { return prev_desc_; }
+  const std::vector<Eigen::Vector3f> &prevCov() const { return prev_cov_; }
 
 private:
   float historicalInlierRate() const {
@@ -110,7 +122,7 @@ private:
   }
 
   CameraModel cam_;
-  cv::Mat prev_gray_;
+  cv::Size prev_size_{0, 0};
   std::vector<cv::Mat> prev_pyr_;
   int prev_pyr_max_level_ = 0;
   double prev_ts_ = -1.0;
@@ -126,6 +138,10 @@ private:
   std::vector<int> prev_ids_;
   std::vector<int> prev_age_;
   std::vector<std::vector<float>> prev_desc_;
+  std::vector<Eigen::Vector3f> prev_cov_;
+  // Feature IDs emitted into the previous Ceres FeaturePacket (sticky top-200 selection prevents
+  // frame-gap discontinuities in FeatureManager while keeping all 300 tracks alive for LighterGlue).
+  std::unordered_set<int> emitted_ids_;
 };
 
 void setLaserBand(float cx, float cy, float nx, float ny, float half_width, int on);
@@ -134,5 +150,6 @@ void setLightGlueEnabled(int enabled);
 void setKltFallbackEnabled(int enabled);
 void setRansacThresholdPx(float px);
 void setReacqEnabled(int enabled);
+bool wantsCam0SeedPyr();
 
 }  // namespace supervins

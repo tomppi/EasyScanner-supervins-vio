@@ -1,0 +1,75 @@
+#version 450
+// Pass 3: Scatter projected Gaussians into per-tile index & IEEE-754 monotonic z-key arrays.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct VkLockProjG {
+    vec4 uv_conxy;
+    vec4 conz_a_rg;
+    vec4 bz_pad; // (b, z_cam, 0, 0)
+};
+
+layout(std430, binding = 0) readonly buffer CountersBuf {
+    uint counters[]; // [0] = num_proj
+};
+
+layout(std430, binding = 1) readonly buffer ProjBuf {
+    VkLockProjG proj[];
+};
+
+layout(std430, binding = 2) readonly buffer RectBuf {
+    uint proj_rect[];
+};
+
+layout(std430, binding = 3) readonly buffer TileRangesBuf {
+    uvec2 tile_ranges[];
+};
+
+layout(std430, binding = 4) buffer TileCursorBuf {
+    uint tile_cursor[];
+};
+
+layout(std430, binding = 5) writeonly buffer TileIdxBuf {
+    int tile_indices[];
+};
+
+layout(std430, binding = 6) writeonly buffer TileKeyBuf {
+    uint tile_keys[];
+};
+
+layout(push_constant) uniform BinParams {
+    uint tiles_x;
+    uint tiles_y;
+    uint max_proj;
+    uint pad;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint num_proj = min(counters[0], pc.max_proj);
+    if (gid >= num_proj) return;
+
+    uint rect = proj_rect[gid];
+    uint tx0 = rect & 0xFFu;
+    uint tx1 = (rect >> 8u) & 0xFFu;
+    uint ty0 = (rect >> 16u) & 0xFFu;
+    uint ty1 = (rect >> 24u) & 0xFFu;
+
+    // z_cam > 0 -> IEEE-754 positive float bit pattern is strictly monotonic!
+    uint z_key = floatBitsToUint(proj[gid].bz_pad.y);
+
+    for (uint ty_i = ty0; ty_i <= ty1; ++ty_i) {
+        uint row_off = ty_i * pc.tiles_x;
+        for (uint tx_i = tx0; tx_i <= tx1; ++tx_i) {
+            uint tid = row_off + tx_i;
+            uvec2 rng = tile_ranges[tid];
+            if (rng.y == 0u) continue;
+            uint pos = atomicAdd(tile_cursor[tid], 1u);
+            if (pos < rng.y) {
+                uint dst = rng.x + pos;
+                tile_indices[dst] = int(gid);
+                tile_keys[dst] = z_key;
+            }
+        }
+    }
+}

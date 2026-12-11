@@ -1,5 +1,6 @@
 package com.rawmechatronics.easyscanner
 
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -166,12 +167,205 @@ object RigCalibrationWriter {
         val hasStereo: Boolean,
     )
 
-    /** Scales resolutions wider than 960 px down to 960 px preserving exact aspect ratio (e.g. 1920x1440 -> 960x720). */
+    const val CANONICAL_WIDTH = 960
+    const val CANONICAL_HEIGHT_4X3 = 720
+
+    /**
+     * Single canonical storage resolution for all calibration & intrinsics files (`960` px wide,
+     * preserving exact aspect ratio: `640×480`, `960×720`, `1920×1440`, `4080×3060` -> `960×720`).
+     */
     fun canonicalResolution(w: Int, h: Int): Pair<Int, Int> {
-        if (w <= 960) return w to h
-        val targetW = 960
+        if (w <= 0 || h <= 0) return CANONICAL_WIDTH to CANONICAL_HEIGHT_4X3
+        val targetW = CANONICAL_WIDTH
         val targetH = ((h.toDouble() * targetW.toDouble() / w.toDouble()).roundToInt()).coerceAtLeast(120)
         return targetW to targetH
+    }
+
+    /**
+     * Scales a JSON intrinsics object (`live_intrinsics[_uw].json`) to [canonicalResolution] in place.
+     * Returns updated pretty-printed JSON if the resolution changed, or `null` if already canonical / invalid.
+     */
+    fun canonicalizeIntrinsicsJsonText(jsonText: String): String? {
+        val o = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        if (!canonicalizeIntrinsicsJsonObject(o)) return null
+        return o.toString(2) + "\n"
+    }
+
+    private fun canonicalizeIntrinsicsJsonObject(o: JSONObject): Boolean {
+        val w = o.optDouble("width", Double.NaN)
+        val h = o.optDouble("height", Double.NaN)
+        val fx = o.optDouble("fx", Double.NaN)
+        val fy = o.optDouble("fy", Double.NaN)
+        val cx = o.optDouble("cx", Double.NaN)
+        val cy = o.optDouble("cy", Double.NaN)
+        if (!w.isFinite() || !h.isFinite() || !fx.isFinite() || !fy.isFinite() ||
+            !cx.isFinite() || !cy.isFinite() || w < 160.0 || h < 120.0 || fx <= 10.0 || fy <= 10.0
+        ) {
+            return false
+        }
+        val (cw, ch) = canonicalResolution(w.roundToInt(), h.roundToInt())
+        if (abs(w - cw.toDouble()) < 0.5 && abs(h - ch.toDouble()) < 0.5) return false
+        val sx = cw.toDouble() / w
+        val sy = ch.toDouble() / h
+        o.put("fx", fx * sx)
+        o.put("fy", fy * sy)
+        o.put("cx", (cx + 0.5) * sx - 0.5)
+        o.put("cy", (cy + 0.5) * sy - 0.5)
+        o.put("width", cw)
+        o.put("height", ch)
+        if (o.has("rms_px") && !o.isNull("rms_px")) {
+            val rms = o.optDouble("rms_px", Double.NaN)
+            if (rms.isFinite() && rms > 0.0) {
+                o.put("rms_px", rms * 0.5 * (sx + sy))
+            }
+        }
+        return true
+    }
+
+    /**
+     * Scales the embedded `k` intrinsics inside `laser_plane.json` to [canonicalResolution].
+     * Returns updated pretty-printed JSON if `k` changed, or `null` if already canonical / absent.
+     */
+    fun canonicalizeLaserPlaneJsonText(jsonText: String): String? {
+        val o = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        val k = o.optJSONObject("k") ?: return null
+        if (!canonicalizeIntrinsicsJsonObject(k)) return null
+        return o.toString(2) + "\n"
+    }
+
+    /**
+     * Scales every `camN:` section in a single-camera or stereo Kalibr YAML (`kalibr_imucam_chain*.yaml`)
+     * to [canonicalResolution] using exact pixel-center math while preserving all extrinsics, distortion,
+     * timeshift, and comments untouched. Returns updated YAML text or `null` if already canonical.
+     */
+    fun canonicalizeKalibrYamlText(yamlText: String): String? {
+        val lines = yamlText.split("\n")
+        val sectionStarts = ArrayList<Int>()
+        val camHeaderRe = Regex("^cam\\d+\\s*:.*$")
+        for (i in lines.indices) {
+            if (camHeaderRe.matches(lines[i].trimEnd('\r'))) sectionStarts.add(i)
+        }
+        if (sectionStarts.isEmpty()) return null
+
+        val intrRe = Regex("^(\\s*intrinsics\\s*:\\s*)\\[([^\\]]+)\\](.*)$")
+        val resRe = Regex("^(\\s*resolution\\s*:\\s*)\\[([^\\]]+)\\](.*)$")
+        val out = lines.toMutableList()
+        var anyChanged = false
+
+        for (sIdx in sectionStarts.indices) {
+            val start = sectionStarts[sIdx]
+            val end = if (sIdx + 1 < sectionStarts.size) sectionStarts[sIdx + 1] else lines.size
+            var intrLineIdx = -1
+            var resLineIdx = -1
+            var intrMatch: MatchResult? = null
+            var resMatch: MatchResult? = null
+            for (i in start until end) {
+                val raw = out[i].trimEnd('\r')
+                if (intrLineIdx < 0) {
+                    intrRe.matchEntire(raw)?.let { intrLineIdx = i; intrMatch = it }
+                }
+                if (resLineIdx < 0) {
+                    resRe.matchEntire(raw)?.let { resLineIdx = i; resMatch = it }
+                }
+            }
+            val im = intrMatch ?: continue
+            val rm = resMatch ?: continue
+            val iv = im.groupValues[2].split(',').mapNotNull { it.trim().toDoubleOrNull() }
+            val rv = rm.groupValues[2].split(',').mapNotNull { it.trim().toDoubleOrNull() }
+            if (iv.size < 4 || rv.size < 2) continue
+            val srcW = rv[0].roundToInt()
+            val srcH = rv[1].roundToInt()
+            if (srcW < 160 || srcH < 120 || iv[0] <= 10.0 || iv[1] <= 10.0) continue
+            val (cw, ch) = canonicalResolution(srcW, srcH)
+            if (srcW == cw && srcH == ch) continue
+            val sx = cw.toDouble() / rv[0]
+            val sy = ch.toDouble() / rv[1]
+            val fx = iv[0] * sx
+            val fy = iv[1] * sy
+            val cx = (iv[2] + 0.5) * sx - 0.5
+            val cy = (iv[3] + 0.5) * sy - 0.5
+            out[intrLineIdx] = im.groupValues[1] +
+                us("[%.9f, %.9f, %.9f, %.9f]", fx, fy, cx, cy) +
+                im.groupValues[3]
+            out[resLineIdx] = rm.groupValues[1] +
+                us("[%d, %d]", cw, ch) +
+                rm.groupValues[3]
+            anyChanged = true
+        }
+        return if (anyChanged) out.joinToString("\n") else null
+    }
+
+    /**
+     * One-time idempotent migration that normalizes any pre-existing calibration/intrinsics files
+     * on disk (`live_intrinsics[_uw].json`, `wide_focus_curve.json`, `laser_plane.json`, and
+     * `openvins-config/kalibr_imucam_chain*.yaml`) to the single canonical `960×720` resolution.
+     * No-op (zero writes) once files are already canonical.
+     */
+    fun canonicalizeExistingFiles(filesDir: File): List<String> {
+        val migrated = ArrayList<String>()
+        fun writeAtomic(target: File, text: String, label: String) {
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(target)) {
+                target.writeText(text)
+                tmp.delete()
+            }
+            migrated.add(label)
+        }
+        for (name in listOf("live_intrinsics.json", "live_intrinsics_uw.json")) {
+            val f = File(filesDir, name)
+            if (f.isFile && f.length() > 20L) {
+                runCatching {
+                    canonicalizeIntrinsicsJsonText(f.readText())?.let { writeAtomic(f, it, name) }
+                }
+            }
+        }
+        val planeFile = File(filesDir, "laser_plane.json")
+        if (planeFile.isFile && planeFile.length() > 20L) {
+            runCatching {
+                canonicalizeLaserPlaneJsonText(planeFile.readText())?.let { writeAtomic(planeFile, it, "laser_plane.json") }
+            }
+        }
+        val curveFile = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
+        if (curveFile.isFile && curveFile.length() > 20L) {
+            runCatching {
+                val raw = JSONObject(curveFile.readText())
+                val arr = raw.optJSONArray("anchors")
+                var needsMigrate = false
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val a = arr.optJSONObject(i) ?: continue
+                        val w = a.optDouble("width", 0.0)
+                        val h = a.optDouble("height", 0.0)
+                        if (abs(w - FocusIntrinsicsModel.REF_W) >= 0.5 || abs(h - FocusIntrinsicsModel.REF_H) >= 0.5) {
+                            needsMigrate = true
+                            break
+                        }
+                    }
+                }
+                if (needsMigrate) {
+                    val model = FocusIntrinsicsModel.fromJson(raw)
+                    writeAtomic(curveFile, model.toJson().toString(2) + "\n", FocusIntrinsicsModel.FILE_NAME)
+                }
+            }
+        }
+        val vioDir = File(filesDir, "openvins-config")
+        if (vioDir.isDirectory) {
+            for (name in listOf(
+                "kalibr_imucam_chain.yaml",
+                "kalibr_imucam_chain_wide.yaml",
+                "kalibr_imucam_chain_uw.yaml",
+                "kalibr_imucam_chain_stereo.yaml",
+            )) {
+                val f = File(vioDir, name)
+                if (f.isFile && f.length() > 40L) {
+                    runCatching {
+                        canonicalizeKalibrYamlText(f.readText())?.let { writeAtomic(f, it, "openvins-config/$name") }
+                    }
+                }
+            }
+        }
+        return migrated
     }
 
     private fun us(fmt: String, vararg args: Any): String = String.format(Locale.US, fmt, *args)

@@ -22,7 +22,49 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
 {
   public:
     IMUFactor() = delete;
-    IMUFactor(IntegrationBase* _pre_integration):pre_integration(_pre_integration)
+    static Eigen::Matrix<double, 15, 15> computeSqrtInfo(const IntegrationBase *pi)
+    {
+        // Symmetrize & add tiny PSD diagonal floor before inverting so degenerate short intervals
+        // (e.g. N=1 rank-12 covariance or near-zero dt) can never produce 1e46 / Inf / NaN sqrt_info.
+        Eigen::Matrix<double, 15, 15> cov = 0.5 * (pi->covariance + pi->covariance.transpose());
+        cov.diagonal().segment<3>(O_P).array() += 1e-12;
+        cov.diagonal().segment<3>(O_R).array() += 1e-12;
+        cov.diagonal().segment<3>(O_V).array() += 1e-10;
+        cov.diagonal().segment<3>(O_BA).array() += 1e-10;
+        cov.diagonal().segment<3>(O_BG).array() += 1e-12;
+        Eigen::Matrix<double, 15, 15> sqrt_info;
+        Eigen::LLT<Eigen::Matrix<double, 15, 15>> cov_llt(cov);
+        if (cov_llt.info() == Eigen::Success)
+        {
+            Eigen::Matrix<double, 15, 15> cov_inv = cov_llt.solve(Eigen::Matrix<double, 15, 15>::Identity());
+            cov_inv = 0.5 * (cov_inv + cov_inv.transpose());
+            Eigen::LLT<Eigen::Matrix<double, 15, 15>> info_llt(cov_inv);
+            if (info_llt.info() == Eigen::Success)
+            {
+                sqrt_info = info_llt.matrixL().transpose();
+            }
+            else
+            {
+                sqrt_info = Eigen::Matrix<double, 15, 15>::Zero();
+                for (int d = 0; d < 15; ++d)
+                    sqrt_info(d, d) = 1.0 / std::sqrt(std::max(1e-10, cov(d, d)));
+            }
+        }
+        else
+        {
+            sqrt_info = Eigen::Matrix<double, 15, 15>::Zero();
+            for (int d = 0; d < 15; ++d)
+                sqrt_info(d, d) = 1.0 / std::sqrt(std::max(1e-10, cov(d, d)));
+        }
+        if (!sqrt_info.allFinite())
+        {
+            sqrt_info = Eigen::Matrix<double, 15, 15>::Identity();
+        }
+        return sqrt_info;
+    }
+    IMUFactor(IntegrationBase* _pre_integration)
+        : pre_integration(_pre_integration),
+          sqrt_info_(computeSqrtInfo(_pre_integration))
     {
     }
     virtual bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const
@@ -42,36 +84,11 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
         Eigen::Vector3d Baj(parameters[3][3], parameters[3][4], parameters[3][5]);
         Eigen::Vector3d Bgj(parameters[3][6], parameters[3][7], parameters[3][8]);
 
-//Eigen::Matrix<double, 15, 15> Fd;
-//Eigen::Matrix<double, 15, 12> Gd;
-
-//Eigen::Vector3d pPj = Pi + Vi * sum_t - 0.5 * g * sum_t * sum_t + corrected_delta_p;
-//Eigen::Quaterniond pQj = Qi * delta_q;
-//Eigen::Vector3d pVj = Vi - g * sum_t + corrected_delta_v;
-//Eigen::Vector3d pBaj = Bai;
-//Eigen::Vector3d pBgj = Bgi;
-
-//Vi + Qi * delta_v - g * sum_dt = Vj;
-//Qi * delta_q = Qj;
-
-//delta_p = Qi.inverse() * (0.5 * g * sum_dt * sum_dt + Pj - Pi);
-//delta_v = Qi.inverse() * (g * sum_dt + Vj - Vi);
-//delta_q = Qi.inverse() * Qj;
-
-#if 0
-        if ((Bai - pre_integration->linearized_ba).norm() > 0.10 ||
-            (Bgi - pre_integration->linearized_bg).norm() > 0.01)
-        {
-            pre_integration->repropagate(Bai, Bgi);
-        }
-#endif
-
         Eigen::Map<Eigen::Matrix<double, 15, 1>> residual(residuals);
         residual = pre_integration->evaluate(Pi, Qi, Vi, Bai, Bgi,
                                             Pj, Qj, Vj, Baj, Bgj);
 
-        Eigen::Matrix<double, 15, 15> sqrt_info = Eigen::LLT<Eigen::Matrix<double, 15, 15>>(pre_integration->covariance.inverse()).matrixL().transpose();
-        //sqrt_info.setIdentity();
+        const Eigen::Matrix<double, 15, 15> &sqrt_info = sqrt_info_;
         residual = sqrt_info * residual;
 
         if (jacobians)
@@ -193,6 +210,7 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
     //void checkTransition();
     //void checkJacobian(double **parameters);
     IntegrationBase* pre_integration;
+    Eigen::Matrix<double, 15, 15> sqrt_info_;
 
 };
 

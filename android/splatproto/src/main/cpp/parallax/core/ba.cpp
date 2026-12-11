@@ -26,10 +26,59 @@ struct ObsTerm {
     int idx[9];      // global indices of those parameters (-1 never stored)
     double Jc[2][9];
     double Jp[2][3];
-    double r[2];
-    double baseWeight = 1.0;  // 1.0 for SIFT points, >1.0 for sub-pixel ArUco marker corners
+    double r[2];      // whitened residual (W * r_raw) used in Mahalanobis cost & normal equations
+    double r_raw[2];  // unwhitened pixel residual used for true pixel RMS reporting
+    // Upper-triangular RaCo 2x2 whitening matrix W (W^T W = Sigma_rel^{-1}); identity for SIFT/markers.
+    double W00 = 1.0, W01 = 0.0, W11 = 1.0;
+    bool hasAniso = false;
+    double baseWeight = 1.0;  // 1.0 for SIFT/RaCo points, >1.0 for sub-pixel ArUco marker corners
     double w = 0;    // robust IRLS weight * baseWeight, 0 when the point is behind the camera
 };
+
+// Computes regularized upper-triangular Cholesky whitening W (W^T W = Sigma_rel^{-1}) from RaCo's
+// 640x480 2x2 pixel covariance (sxx, sxy, syy), normalized to RaCo's nominal variance (1.5 px^2)
+// so Huber pixel thresholds and SIFT/RaCo relative weights stay calibrated at any image resolution.
+static bool computeRacoWhitening(const cv::Vec3f& cov640, double& W00, double& W01, double& W11) {
+    W00 = 1.0; W01 = 0.0; W11 = 1.0;
+    const double sxx0 = double(cov640[0]);
+    const double sxy0 = double(cov640[1]);
+    const double syy0 = double(cov640[2]);
+    if (!std::isfinite(sxx0) || !std::isfinite(sxy0) || !std::isfinite(syy0) ||
+        sxx0 <= 1e-6 || syy0 <= 1e-6) {
+        return false;
+    }
+    constexpr double kRefVar = 1.5;
+    constexpr double kMinEig = 0.35;
+    constexpr double kMaxEig = 6.0;
+    const double a = (sxx0 + 0.25) / kRefVar;
+    const double b = sxy0 / kRefVar;
+    const double d = (syy0 + 0.25) / kRefVar;
+    const double tr = a + d;
+    const double diff = a - d;
+    const double disc = std::hypot(diff, 2.0 * b);
+    const double lamMax = std::clamp(0.5 * (tr + disc), kMinEig, kMaxEig);
+    const double lamMin = std::clamp(0.5 * (tr - disc), kMinEig, kMaxEig);
+
+    double cxx, cxy, cyy;
+    if (disc > 1e-12) {
+        const double th = 0.5 * std::atan2(2.0 * b, diff);
+        const double c = std::cos(th), sn = std::sin(th);
+        cxx = lamMax * c * c + lamMin * sn * sn;
+        cxy = (lamMax - lamMin) * c * sn;
+        cyy = lamMax * sn * sn + lamMin * c * c;
+    } else {
+        cxx = cyy = lamMax;
+        cxy = 0.0;
+    }
+    const double det = std::max(cxx * cyy - cxy * cxy, 1e-9);
+    const double ixx = cyy / det;
+    const double ixy = -cxy / det;
+    const double iyy = cxx / det;
+    W00 = std::sqrt(std::max(ixx, 1e-6));
+    W01 = ixy / W00;
+    W11 = std::sqrt(std::max(iyy - W01 * W01, 1e-6));
+    return std::isfinite(W00) && std::isfinite(W01) && std::isfinite(W11);
+}
 
 struct MarkerGroup {
     int id = -1;
@@ -162,13 +211,20 @@ double bundleAdjust(State& s, const BAOptions& o) {
 
     std::vector<ObsTerm> terms;
     for (size_t k = 0; k < pts.size(); ++k) {
-        const double bw = s.points[pts[k]].markerId >= 0 ? o.markerCornerWeight : 1.0;
+        const bool isMarker = s.points[pts[k]].markerId >= 0;
+        const double bw = isMarker ? o.markerCornerWeight : 1.0;
         for (const auto& ob : s.points[pts[k]].obs) {
             ObsTerm t{};
             t.point = int(k);
             t.image = ob.image;
             t.keypoint = ob.keypoint;
             t.baseWeight = bw;
+            if (!isMarker) {
+                const auto& covs = s.images[ob.image].kpCov640;
+                if (ob.keypoint >= 0 && ob.keypoint < int(covs.size())) {
+                    t.hasAniso = computeRacoWhitening(covs[ob.keypoint], t.W00, t.W01, t.W11);
+                }
+            }
             terms.push_back(t);
         }
     }
@@ -227,15 +283,36 @@ double bundleAdjust(State& s, const BAOptions& o) {
             // Rolling shutter: x = A y with y = R X + t + offset (identity for a global shutter).
             const RowMotion m = rowMotion(s, im, obs.y, R);
             const cv::Vec3d y = R * P.X[t.point] + P.t[t.image] + m.offset;
-            if (!linearise(c, m.A * y, obs, t.r, Jx, intr ? Ji : nullptr)) {
+            if (!linearise(c, m.A * y, obs, t.r_raw, Jx, intr ? Ji : nullptr)) {
                 t.w = 0;
                 cost += t.baseWeight * huberCost(50.0, o.huberPx);  // constant penalty, keeps the cost comparable
                 continue;
+            }
+            if (t.hasAniso) {
+                t.r[0] = t.W00 * t.r_raw[0] + t.W01 * t.r_raw[1];
+                t.r[1] = t.W11 * t.r_raw[1];
+            } else {
+                t.r[0] = t.r_raw[0];
+                t.r[1] = t.r_raw[1];
             }
             const double e = std::sqrt(t.r[0] * t.r[0] + t.r[1] * t.r[1]);
             cost += t.baseWeight * huberCost(e, o.huberPx);
             if (!withJacobians) continue;
             t.w = t.baseWeight * (e <= o.huberPx ? 1.0 : o.huberPx / e);
+            if (t.hasAniso) {
+                for (int q = 0; q < 3; ++q) {
+                    const double j0 = Jx[0][q], j1 = Jx[1][q];
+                    Jx[0][q] = t.W00 * j0 + t.W01 * j1;
+                    Jx[1][q] = t.W11 * j1;
+                }
+                if (intr) {
+                    for (int q = 0; q < 3; ++q) {
+                        const double j0 = Ji[0][q], j1 = Ji[1][q];
+                        Ji[0][q] = t.W00 * j0 + t.W01 * j1;
+                        Ji[1][q] = t.W11 * j1;
+                    }
+                }
+            }
             // Chain through A: d(u,v)/dy = Jx A.
             double JA[2][3];
             for (int r = 0; r < 2; ++r)
@@ -281,6 +358,21 @@ double bundleAdjust(State& s, const BAOptions& o) {
     auto priorOf = [&](int cam) -> const CameraModel* {
         return cam < int(s.priors.size()) && s.priors[cam].calibrated ? &s.priors[cam] : nullptr;
     };
+    const bool useVioPriors = !o.vioPriors.empty() && o.vioPriorSigmaPos > 1e-6 && o.vioPriorSigmaRotRad > 1e-6 &&
+                              std::isfinite(o.vioPriorSigmaPos) && std::isfinite(o.vioPriorSigmaRotRad);
+    const double vioSigPos = o.vioPriorSigmaPos;
+    const double vioSigRot = o.vioPriorSigmaRotRad;
+    const double vioHuber = std::max(0.5, o.vioPriorHuberSigma);
+    int activeVioPriors = 0;
+    if (useVioPriors) {
+        for (const auto& kv : poseSlot) {
+            if (kv.first >= 0 && kv.first < int(o.vioPriors.size()) && o.vioPriors[kv.first].valid) {
+                ++activeVioPriors;
+            }
+        }
+    }
+    if (o.outVioPriorsActive) *o.outVioPriorsActive = activeVioPriors;
+
     auto priorCost = [&](const Params& P) {
         double c = 0;
         for (const auto& kv : intrSlot)
@@ -294,6 +386,20 @@ double bundleAdjust(State& s, const BAOptions& o) {
             for (int k = 0; k < 4; ++k) {
                 const cv::Vec3d d = P.X[g.slot[k]] - g.target[k];
                 c += wMarker * d.dot(d);
+            }
+        }
+        if (activeVioPriors > 0) {
+            for (const auto& kv : poseSlot) {
+                const int img = kv.first;
+                if (img < 0 || img >= int(o.vioPriors.size()) || !o.vioPriors[img].valid) continue;
+                const VioPosePrior& vp = o.vioPriors[img];
+                const cv::Vec3d Ccur = -(P.R[img].t() * P.t[img]);
+                const double uPos = cv::norm(Ccur - vp.C) / vioSigPos;
+                if (std::isfinite(uPos)) c += huberCost(uPos, vioHuber);
+                cv::Vec3d eRot;
+                cv::Rodrigues(cv::Mat(P.R[img] * vp.R.t()), eRot);
+                const double uRot = cv::norm(eRot) / vioSigRot;
+                if (std::isfinite(uRot)) c += huberCost(uRot, vioHuber);
             }
         }
         return c;
@@ -351,6 +457,42 @@ double bundleAdjust(State& s, const BAOptions& o) {
                 C.at<double>(b + 2, b + 2) += 1 / (kSigmaK * kSigmaK);
                 gc.at<double>(b + 2) += (c1.k2 - p0->k2) / (kSigmaK * kSigmaK);
             }
+        // Soft Huber-weighted VIO pose priors: pure diagonal 6x6 blocks in C keep Schur complement exact.
+        // Under left perturbation R' = exp(w) R, t' = exp(w) t + dt:
+        //   C' = -(R')^T t' = C - R^T dt  =>  dC/dw = 0, dC/d(dt) = -R^T,  J_t^T J_t = (1/sig^2) I
+        //   Log(R' R_p^T) ~= eRot + w     =>  deRot/dw = I, deRot/d(dt) = 0, J_w^T J_w = (1/sig^2) I
+        if (activeVioPriors > 0) {
+            for (const auto& kv : poseSlot) {
+                const int img = kv.first;
+                if (img < 0 || img >= int(o.vioPriors.size()) || !o.vioPriors[img].valid) continue;
+                const VioPosePrior& vp = o.vioPriors[img];
+                const int b = 6 * kv.second;
+                const cv::Matx33d& R = cur.R[img];
+                const cv::Vec3d Ccur = -(R.t() * cur.t[img]);
+                const cv::Vec3d dC = Ccur - vp.C;
+                const double uPos = cv::norm(dC) / vioSigPos;
+                if (std::isfinite(uPos)) {
+                    const double wPos = uPos <= vioHuber ? 1.0 : (vioHuber / uPos);
+                    const double invVarPos = wPos / (vioSigPos * vioSigPos);
+                    const cv::Vec3d gPos = -(R * dC) * invVarPos;
+                    for (int a = 0; a < 3; ++a) {
+                        C.at<double>(b + 3 + a, b + 3 + a) += invVarPos;
+                        gc.at<double>(b + 3 + a) += gPos[a];
+                    }
+                }
+                cv::Vec3d eRot;
+                cv::Rodrigues(cv::Mat(R * vp.R.t()), eRot);
+                const double uRot = cv::norm(eRot) / vioSigRot;
+                if (std::isfinite(uRot)) {
+                    const double wRot = uRot <= vioHuber ? 1.0 : (vioHuber / uRot);
+                    const double invVarRot = wRot / (vioSigRot * vioSigRot);
+                    for (int a = 0; a < 3; ++a) {
+                        C.at<double>(b + a, b + a) += invVarRot;
+                        gc.at<double>(b + a) += eRot[a] * invVarRot;
+                    }
+                }
+            }
+        }
         // Per point: merged coupling rows E_j (camera index -> 3-vector).
         std::vector<std::vector<std::pair<int, cv::Vec3d>>> Ej(np);
         for (const auto& t : terms) {
@@ -459,7 +601,7 @@ double bundleAdjust(State& s, const BAOptions& o) {
     int cnt = 0;
     for (const auto& t : terms) {
         if (t.w == 0) continue;
-        se += t.r[0] * t.r[0] + t.r[1] * t.r[1];
+        se += t.r_raw[0] * t.r_raw[0] + t.r_raw[1] * t.r_raw[1];
         ++cnt;
     }
     return cnt ? std::sqrt(se / cnt) : 0;

@@ -60,9 +60,10 @@ class VioIntrinsicsAndImuTest {
         assertEquals(4.0f, out[1], 1e-4f)
         assertEquals(9.8f, out[2], 1e-4f)
 
-        // Slight lead (gyro 0.5 ms past newest accel) -> bounded linear extrapolation.
+        // Slight lead (gyro 0.5 ms past newest accel) -> clamped to [0, 1] (no overshoot extrapolation).
         VioRunner.interpolateAccelToGyro(a0, 10.000, a1, 10.002, 10.0025, out)
-        assertEquals(3.5f, out[0], 1e-4f)
+        assertEquals(3.0f, out[0], 1e-4f)
+        assertEquals(6.0f, out[1], 1e-4f)
 
         // Large timestamp gap -> falls back safely to latest sample without exploding.
         VioRunner.interpolateAccelToGyro(a0, 10.000, a1, 10.200, 10.201, out)

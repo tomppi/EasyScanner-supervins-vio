@@ -3,6 +3,7 @@ package com.rawmechatronics.easyscanner
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -28,6 +29,12 @@ import kotlin.math.sqrt
  */
 class AutoLaserPlane {
 
+    enum class QualityGrade(val label: String) {
+        GOOD("GOOD"),
+        FAIR("FAIR"),
+        BAD("BAD"),
+    }
+
     data class PlaneModel(
         /** Unit normal of the laser sheet in Wide camera frame (sign chosen so `dMm < 0`). */
         val nx: Double,
@@ -35,16 +42,112 @@ class AutoLaserPlane {
         val nz: Double,
         /** Signed plane offset in mm (`n·X + dMm = 0`); `|dMm|` is camera-to-laser baseline. */
         val dMm: Double,
-        /** Median absolute point-to-plane residual of stereo inliers (mm). */
+        /** Median absolute point-to-plane residual of inliers (mm). */
         val residualMadMm: Double,
-        /** Number of depth-balanced stereo inliers supporting this fit. */
+        /** Number of depth-balanced inliers supporting this fit. */
         val inlierCount: Int,
         /** Robust depth span `z90 - z10` (mm) of the observations used to lock the plane. */
         val zSpanMm: Double,
-        /** Calibration origin: `"stereo"` (15 mm Wide↔UW) or `"vio_orbit"` (multi-view VIO self-calibrated). */
+        /** Calibration origin: `"stereo"`, `"vio_surface"`, or `"vio_orbit"`. */
         val source: String = "stereo",
+        /** Total candidate laser points evaluated during the fit (`inlierCount / totalPoints` = inlier ratio). */
+        val totalPoints: Int = inlierCount,
+        /** Number of populated 20 mm depth bins contributing to the fit. */
+        val activeBins: Int = 0,
+        /** Number of accepted frames contributing to the fit. */
+        val framesAccepted: Int = 0,
+        /** Robust near depth `z10` (mm) of the observations. */
+        val zMinMm: Double = Double.NaN,
+        /** Robust far depth `z90` (mm) of the observations. */
+        val zMaxMm: Double = Double.NaN,
+        /** Robust span along the stripe's long axis (`y90 - y10` for vertical stripe, mm) constraining roll. */
+        val ySpanMm: Double = Double.NaN,
+        /** Median VIO flat-surface plane MAD (mm) across accepted calibration frames. */
+        val surfaceMadMm: Double = Double.NaN,
+        /** Max absolute median signed residual across near / mid / far depth thirds (mm; detects VIO bow/drift). */
+        val maxBinBiasMm: Double = Double.NaN,
+        /** Estimated 1-σ yaw (toe-in) angle uncertainty (deg) accounting for frame correlation. */
+        val sigmaYawDeg: Double = Double.NaN,
+        /** Estimated 1-σ roll angle uncertainty (deg) accounting for frame correlation. */
+        val sigmaRollDeg: Double = Double.NaN,
+        /** Estimated 1-σ radial depth bias at 300 mm working distance (mm). */
+        val estErr30cmMm: Double = Double.NaN,
     ) {
         val baselineMm: Double get() = abs(dMm)
+        val verticalStripe: Boolean get() = abs(nx) >= abs(ny)
+
+        /** Signed laser-sheet toe-in angle (deg) toward camera optical axis (`atan2(nz, |major|)`). */
+        val yawDeg: Double
+            get() = Math.toDegrees(atan2(nz, if (verticalStripe) abs(nx) else abs(ny)))
+
+        /** Signed laser-sheet roll angle (deg) around camera optical axis (`atan2(minor, |major|)`). */
+        val rollDeg: Double
+            get() = Math.toDegrees(atan2(if (verticalStripe) ny else nx, if (verticalStripe) abs(nx) else abs(ny)))
+
+        val inlierFrac: Double
+            get() = if (totalPoints > 0) (inlierCount.toDouble() / totalPoints).coerceIn(0.0, 1.0) else 1.0
+
+        fun qualityGrade(): QualityGrade = when (source) {
+            SOURCE_VIO_SURFACE -> when {
+                !residualMadMm.isFinite() || residualMadMm > 1.5 ||
+                    zSpanMm < 130.0 ||
+                    (totalPoints > 0 && inlierFrac < 0.68) ||
+                    (maxBinBiasMm.isFinite() && maxBinBiasMm > 1.5) ||
+                    (estErr30cmMm.isFinite() && estErr30cmMm > 3.5) -> QualityGrade.BAD
+                residualMadMm <= 0.9 &&
+                    zSpanMm >= 200.0 &&
+                    (activeBins == 0 || activeBins >= 9) &&
+                    (!ySpanMm.isFinite() || ySpanMm >= 100.0) &&
+                    (totalPoints == 0 || inlierFrac >= 0.80) &&
+                    (!maxBinBiasMm.isFinite() || maxBinBiasMm <= 0.8) &&
+                    (!estErr30cmMm.isFinite() || estErr30cmMm <= 2.0) &&
+                    (!surfaceMadMm.isFinite() || surfaceMadMm <= 2.0) -> QualityGrade.GOOD
+                else -> QualityGrade.FAIR
+            }
+            SOURCE_VIO_ORBIT -> when {
+                !residualMadMm.isFinite() || residualMadMm > MAX_TRUSTED_VIO_MAD_MM -> QualityGrade.BAD
+                residualMadMm <= 2.2 -> QualityGrade.GOOD
+                else -> QualityGrade.FAIR
+            }
+            else -> when {
+                !residualMadMm.isFinite() || residualMadMm > 1.8 || zSpanMm < 110.0 -> QualityGrade.BAD
+                else -> QualityGrade.FAIR
+            }
+        }
+
+        /** Human-readable list of weak fit metrics explaining a FAIR or BAD verdict. */
+        fun weakReasons(): List<String> {
+            val out = ArrayList<String>(4)
+            when (source) {
+                SOURCE_VIO_SURFACE -> {
+                    if (residualMadMm > 0.9) out += String.format(Locale.US, "MAD %.2fmm", residualMadMm)
+                    if (zSpanMm < 200.0) out += String.format(Locale.US, "Z-span %.0fmm<200", zSpanMm)
+                    if (activeBins in 1..8) out += "bins $activeBins<9"
+                    if (maxBinBiasMm.isFinite() && maxBinBiasMm > 0.8) {
+                        out += String.format(Locale.US, "bias %.1fmm", maxBinBiasMm)
+                    }
+                    if (estErr30cmMm.isFinite() && estErr30cmMm > 2.0) {
+                        out += String.format(Locale.US, "@30cm ±%.1fmm", estErr30cmMm)
+                    }
+                    if (totalPoints > 0 && inlierFrac < 0.80) {
+                        out += String.format(Locale.US, "inl %.0f%%", inlierFrac * 100.0)
+                    }
+                    if (ySpanMm.isFinite() && ySpanMm < 100.0) {
+                        out += String.format(Locale.US, "Y-span %.0fmm", ySpanMm)
+                    }
+                    if (surfaceMadMm.isFinite() && surfaceMadMm > 2.0) {
+                        out += String.format(Locale.US, "surf %.1fmm", surfaceMadMm)
+                    }
+                }
+                SOURCE_VIO_ORBIT -> {
+                    if (residualMadMm > 2.2) out += String.format(Locale.US, "align %.1fmm", residualMadMm)
+                }
+                else -> {
+                    out += "16mm stereo — sweep VIO-surface"
+                }
+            }
+            return out
+        }
     }
 
     data class FitProgress(
@@ -144,7 +247,25 @@ class AutoLaserPlane {
             val inliers = num("inlier_count")?.toInt() ?: MIN_INLIERS
             val zSpan = num("z_span_mm") ?: MIN_Z_SPAN_MM
             val src = Regex(""""source"\s*:\s*"([^"]+)"""").find(text)?.groupValues?.get(1) ?: "stereo"
-            val m = PlaneModel(nx, ny, nz, dMm, mad, inliers, zSpan, source = src)
+            val totalPts = num("total_points")?.toInt() ?: inliers
+            val activeBins = num("active_bins")?.toInt() ?: 0
+            val framesAcc = num("frames_accepted")?.toInt() ?: 0
+            val zMin = num("z_min_mm") ?: Double.NaN
+            val zMax = num("z_max_mm") ?: Double.NaN
+            val ySpan = num("y_span_mm") ?: Double.NaN
+            val surfMad = num("surface_mad_mm") ?: Double.NaN
+            val maxBias = num("max_bin_bias_mm") ?: Double.NaN
+            val sigYaw = num("sigma_yaw_deg") ?: Double.NaN
+            val sigRoll = num("sigma_roll_deg") ?: Double.NaN
+            val est30 = num("est_err_30cm_mm") ?: Double.NaN
+            val m = PlaneModel(
+                nx = nx, ny = ny, nz = nz, dMm = dMm,
+                residualMadMm = mad, inlierCount = inliers, zSpanMm = zSpan, source = src,
+                totalPoints = totalPts, activeBins = activeBins, framesAccepted = framesAcc,
+                zMinMm = zMin, zMaxMm = zMax, ySpanMm = ySpan, surfaceMadMm = surfMad,
+                maxBinBiasMm = maxBias, sigmaYawDeg = sigYaw, sigmaRollDeg = sigRoll,
+                estErr30cmMm = est30,
+            )
             seedPlane(m)
             lockedPlane
         }.getOrNull()
@@ -160,9 +281,23 @@ class AutoLaserPlane {
                 append(String.format(Locale.US, "  \"nz\": %.9f,\n", p.nz))
                 append(String.format(Locale.US, "  \"d_mm\": %.6f,\n", p.dMm))
                 append(String.format(Locale.US, "  \"baseline_mm\": %.6f,\n", p.baselineMm))
+                append(String.format(Locale.US, "  \"yaw_deg\": %.4f,\n", p.yawDeg))
+                append(String.format(Locale.US, "  \"roll_deg\": %.4f,\n", p.rollDeg))
                 append(String.format(Locale.US, "  \"residual_mad_mm\": %.6f,\n", p.residualMadMm))
                 append("  \"inlier_count\": ${p.inlierCount},\n")
+                append("  \"total_points\": ${p.totalPoints},\n")
+                append("  \"active_bins\": ${p.activeBins},\n")
+                append("  \"frames_accepted\": ${p.framesAccepted},\n")
                 append(String.format(Locale.US, "  \"z_span_mm\": %.4f,\n", p.zSpanMm))
+                if (p.zMinMm.isFinite()) append(String.format(Locale.US, "  \"z_min_mm\": %.2f,\n", p.zMinMm))
+                if (p.zMaxMm.isFinite()) append(String.format(Locale.US, "  \"z_max_mm\": %.2f,\n", p.zMaxMm))
+                if (p.ySpanMm.isFinite()) append(String.format(Locale.US, "  \"y_span_mm\": %.2f,\n", p.ySpanMm))
+                if (p.surfaceMadMm.isFinite()) append(String.format(Locale.US, "  \"surface_mad_mm\": %.4f,\n", p.surfaceMadMm))
+                if (p.maxBinBiasMm.isFinite()) append(String.format(Locale.US, "  \"max_bin_bias_mm\": %.4f,\n", p.maxBinBiasMm))
+                if (p.sigmaYawDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_yaw_deg\": %.4f,\n", p.sigmaYawDeg))
+                if (p.sigmaRollDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_roll_deg\": %.4f,\n", p.sigmaRollDeg))
+                if (p.estErr30cmMm.isFinite()) append(String.format(Locale.US, "  \"est_err_30cm_mm\": %.4f,\n", p.estErr30cmMm))
+                append("  \"quality_grade\": \"${p.qualityGrade().label}\",\n")
                 append("  \"source\": \"${p.source}\"\n")
                 append("}\n")
             }

@@ -11,8 +11,10 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <PoseLib/robust.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
@@ -23,6 +25,313 @@
 #include "internal.hpp"
 
 namespace parallax {
+
+namespace {
+
+bool extractVioPose(const ImageInput& in, cv::Matx33d& R, cv::Vec3d& C, cv::Vec3d& viewDir) {
+    if (!in.hasVio) return false;
+    for (int k = 0; k < 9; ++k) if (!std::isfinite(in.vioR[k])) return false;
+    for (int k = 0; k < 3; ++k) if (!std::isfinite(in.vioT[k])) return false;
+    R = cv::Matx33d(in.vioR[0], in.vioR[1], in.vioR[2],
+                    in.vioR[3], in.vioR[4], in.vioR[5],
+                    in.vioR[6], in.vioR[7], in.vioR[8]);
+    const cv::Vec3d t(in.vioT[0], in.vioT[1], in.vioT[2]);
+    C = -(R.t() * t);
+    // Row 2 of world->camera R is camera optical axis (+Z_cam) expressed in world coordinates.
+    cv::Vec3d d(R(2, 0), R(2, 1), R(2, 2));
+    const double dn = cv::norm(d);
+    if (!std::isfinite(C[0]) || !std::isfinite(C[1]) || !std::isfinite(C[2]) || !std::isfinite(dn) || dn < 1e-6) {
+        return false;
+    }
+    viewDir = d * (1.0 / dn);
+    return true;
+}
+
+double rotationDiffDeg(const cv::Matx33d& A, const cv::Matx33d& B) {
+    const cv::Matx33d dR = A * B.t();
+    const double tr = dR(0, 0) + dR(1, 1) + dR(2, 2);
+    const double c = std::clamp((tr - 1.0) * 0.5, -1.0, 1.0);
+    return std::acos(c) * (180.0 / kPi);
+}
+
+bool solveUmeyamaSim3(const std::vector<cv::Vec3d>& src,
+                      const std::vector<cv::Vec3d>& dst,
+                      const std::vector<int>& subset,
+                      double& outScale,
+                      cv::Matx33d& outR,
+                      cv::Vec3d& outT) {
+    const int m = int(subset.size());
+    if (m < 4) return false;
+    cv::Vec3d muS(0, 0, 0), muD(0, 0, 0);
+    for (int idx : subset) { muS += src[idx]; muD += dst[idx]; }
+    muS *= (1.0 / double(m));
+    muD *= (1.0 / double(m));
+
+    cv::Mat cov = cv::Mat::zeros(3, 3, CV_64F);
+    double varS = 0.0;
+    for (int idx : subset) {
+        const cv::Vec3d ds = src[idx] - muS;
+        const cv::Vec3d dd = dst[idx] - muD;
+        varS += ds.dot(ds);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                cov.at<double>(r, c) += dd[r] * ds[c];
+    }
+    if (!std::isfinite(varS) || varS < 1e-6) return false;
+
+    cv::Mat w, u, vt;
+    cv::SVD::compute(cov, w, u, vt);
+    cv::Mat Rmat = u * vt;
+    if (cv::determinant(Rmat) < 0.0) {
+        for (int r = 0; r < 3; ++r) u.at<double>(r, 2) *= -1.0;
+        Rmat = u * vt;
+    }
+    const cv::Matx33d R(Rmat);
+    double num = 0.0;
+    for (int idx : subset) {
+        num += (dst[idx] - muD).dot(R * (src[idx] - muS));
+    }
+    const double sc = num / varS;
+    if (!std::isfinite(sc) || sc <= 1e-4 || sc > 1e5) return false;
+    outScale = sc;
+    outR = R;
+    outT = muD - sc * (R * muS);
+    return std::isfinite(outT[0]) && std::isfinite(outT[1]) && std::isfinite(outT[2]);
+}
+
+}  // namespace
+
+bool vioHasSpatialMotion(const State& s) {
+    const int n = int(s.images.size());
+    if (n < 3) return false;
+    std::vector<cv::Vec3d> centres;
+    std::vector<cv::Vec3d> dirs;
+    centres.reserve(n);
+    dirs.reserve(n);
+    for (const auto& im : s.images) {
+        cv::Matx33d R;
+        cv::Vec3d C, d;
+        if (extractVioPose(im.input, R, C, d)) {
+            centres.push_back(C);
+            dirs.push_back(d);
+        }
+    }
+    // Require >= 80% valid VIO poses.
+    if (int(centres.size()) * 5 < n * 4) return false;
+
+    cv::Vec3d meanC(0, 0, 0), meanD(0, 0, 0);
+    for (size_t i = 0; i < centres.size(); ++i) {
+        meanC += centres[i];
+        meanD += dirs[i];
+    }
+    meanC *= (1.0 / double(centres.size()));
+    const double meanDn = cv::norm(meanD);
+    const cv::Vec3d refD = meanDn > 1e-6 ? (meanD * (1.0 / meanDn)) : dirs[0];
+
+    double maxDist = 0.0;
+    double maxAngDeg = 0.0;
+    for (size_t i = 0; i < centres.size(); ++i) {
+        maxDist = std::max(maxDist, cv::norm(centres[i] - meanC));
+        const double ca = std::clamp(dirs[i].dot(refD), -1.0, 1.0);
+        maxAngDeg = std::max(maxAngDeg, std::acos(ca) * (180.0 / kPi));
+    }
+    // Guard against static-phone turntable captures where VIO was left running.
+    return maxDist >= 0.05 || maxAngDeg >= 20.0;
+}
+
+std::vector<std::pair<int, int>> selectVioCovisiblePairs(const State& s, int* outDroppedOpposite) {
+    const int n = int(s.images.size());
+    const int w = std::max(2, s.opt.matchWindow);
+    std::vector<char> hasPose(n, 0);
+    std::vector<cv::Vec3d> C(n, cv::Vec3d(0, 0, 0));
+    std::vector<cv::Vec3d> D(n, cv::Vec3d(0, 0, 1));
+    cv::Vec3d meanC(0, 0, 0);
+    int vioCnt = 0;
+    for (int i = 0; i < n; ++i) {
+        cv::Matx33d R;
+        if (extractVioPose(s.images[i].input, R, C[i], D[i])) {
+            hasPose[i] = 1;
+            meanC += C[i];
+            ++vioCnt;
+        }
+    }
+    if (vioCnt > 0) meanC *= (1.0 / double(vioCnt));
+
+    std::vector<double> radii;
+    radii.reserve(vioCnt);
+    for (int i = 0; i < n; ++i) if (hasPose[i]) radii.push_back(cv::norm(C[i] - meanC));
+    double orbitRad = 0.30;
+    if (!radii.empty()) {
+        std::nth_element(radii.begin(), radii.begin() + radii.size() / 2, radii.end());
+        orbitRad = std::max(0.12, radii[radii.size() / 2]);
+    }
+
+    constexpr double kMinViewCos = 0.25;      // ~75.5 deg hard opposite-side cull
+    constexpr double kLoopViewCos = 0.70;     // ~45.6 deg same-facing loop/cross-ring candidate
+    const int kSpatial = std::clamp(w + 2, 10, 16);
+    const int kLoop = 3;
+
+    std::set<std::pair<int, int>> pairs;
+    // 1. Always preserve simultaneous multi-camera rig pairs.
+    for (int i = 0; i < n; ++i) {
+        if (s.images[i].input.rigGroup < 0) continue;
+        for (int j = i + 1; j < n; ++j) {
+            if (s.images[i].input.rigGroup == s.images[j].input.rigGroup) pairs.insert({i, j});
+        }
+    }
+
+    int droppedOpp = 0;
+    std::vector<std::pair<double, int>> spatialCands;
+    std::vector<std::pair<double, int>> loopCands;
+    spatialCands.reserve(n);
+    loopCands.reserve(n);
+
+    for (int i = 0; i < n; ++i) {
+        if (!hasPose[i]) {
+            // Non-VIO straggler: fall back to classic sequential window.
+            for (int k = 1; k <= w; ++k) {
+                if (n > 2 * w + 1) pairs.insert(std::minmax(i, (i + k) % n));
+                else if (i + k < n) pairs.insert({i, i + k});
+            }
+            continue;
+        }
+
+        // 2. Short sequential backbone keeps temporal connectivity intact across rapid turns.
+        const int seqSpan = std::min(4, w);
+        for (int k = 1; k <= seqSpan; ++k) {
+            const int j = (n > 2 * w + 1) ? ((i + k) % n) : (i + k);
+            if (j >= n || j == i) continue;
+            if (k <= 2 || !hasPose[j] || D[i].dot(D[j]) >= kMinViewCos) {
+                pairs.insert(std::minmax(i, j));
+            }
+        }
+
+        // 3. 3D spatial + angular covisible neighbors (catches Mid<->Low<->High<->Zenith rings
+        //    and 360-degree revisits while skipping opposite sides of the subject).
+        spatialCands.clear();
+        loopCands.clear();
+        for (int j = 0; j < n; ++j) {
+            if (j == i || !hasPose[j]) continue;
+            const double cosAng = std::clamp(D[i].dot(D[j]), -1.0, 1.0);
+            if (cosAng < kMinViewCos) {
+                if (j > i) ++droppedOpp;
+                continue;
+            }
+            const double angRad = std::acos(cosAng);
+            const cv::Vec3d rel = C[j] - C[i];
+            const double distNorm = cv::norm(rel) / orbitRad;
+            const double along = rel.dot(D[i]);
+            const double perpNorm = cv::norm(rel - along * D[i]) / orbitRad;
+            const double score = angRad + 0.60 * distNorm + 0.20 * perpNorm;
+            spatialCands.emplace_back(score, j);
+
+            const int gap = std::abs(i - j);
+            const int circGap = std::min(gap, n - gap);
+            if (circGap > w && cosAng >= kLoopViewCos) {
+                loopCands.emplace_back(score, j);
+            }
+        }
+
+        if (int(spatialCands.size()) > kSpatial) {
+            std::nth_element(spatialCands.begin(), spatialCands.begin() + kSpatial, spatialCands.end());
+            spatialCands.resize(kSpatial);
+        }
+        for (const auto& sc : spatialCands) pairs.insert(std::minmax(i, sc.second));
+
+        if (int(loopCands.size()) > kLoop) {
+            std::nth_element(loopCands.begin(), loopCands.begin() + kLoop, loopCands.end());
+            loopCands.resize(kLoop);
+        }
+        for (const auto& lc : loopCands) pairs.insert(std::minmax(i, lc.second));
+    }
+
+    if (outDroppedOpposite) *outDroppedOpposite = droppedOpp;
+    return {pairs.begin(), pairs.end()};
+}
+
+bool fitValidatedVioSim3(const State& s, VioSim3& out) {
+    std::vector<cv::Vec3d> cVio, cBa;
+    std::vector<cv::Matx33d> rVio, rBa;
+    cVio.reserve(s.images.size());
+    cBa.reserve(s.images.size());
+    rVio.reserve(s.images.size());
+    rBa.reserve(s.images.size());
+    for (const auto& im : s.images) {
+        if (!im.registered) continue;
+        cv::Matx33d Rv;
+        cv::Vec3d Cv, Dv;
+        if (!extractVioPose(im.input, Rv, Cv, Dv)) continue;
+        const cv::Vec3d Cb = im.centre();
+        if (!std::isfinite(Cb[0]) || !std::isfinite(Cb[1]) || !std::isfinite(Cb[2])) continue;
+        cVio.push_back(Cv);
+        cBa.push_back(Cb);
+        rVio.push_back(Rv);
+        rBa.push_back(im.R);
+    }
+    const int m = int(cVio.size());
+    if (m < 5) return false;
+
+    auto medianRadius = [](const std::vector<cv::Vec3d>& pts) -> double {
+        cv::Vec3d mean(0, 0, 0);
+        for (const auto& p : pts) mean += p;
+        mean *= (1.0 / double(pts.size()));
+        std::vector<double> d;
+        d.reserve(pts.size());
+        for (const auto& p : pts) d.push_back(cv::norm(p - mean));
+        std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+        return d[d.size() / 2];
+    };
+    const double vioSpread = medianRadius(cVio);
+    const double baSpread = medianRadius(cBa);
+    // Reject stationary/turntable VIO or degenerate BA camera clouds.
+    if (vioSpread < 0.03 || baSpread < 1e-4) return false;
+
+    std::vector<int> allIdx(m);
+    std::iota(allIdx.begin(), allIdx.end(), 0);
+    double sc = 1.0;
+    cv::Matx33d R = cv::Matx33d::eye();
+    cv::Vec3d t(0, 0, 0);
+    if (!solveUmeyamaSim3(cVio, cBa, allIdx, sc, R, t)) return false;
+
+    std::vector<double> errs(m);
+    for (int k = 0; k < m; ++k) errs[k] = cv::norm((sc * (R * cVio[k]) + t) - cBa[k]);
+    std::vector<double> sortedErrs = errs;
+    std::nth_element(sortedErrs.begin(), sortedErrs.begin() + m / 2, sortedErrs.end());
+    const double medErr1 = sortedErrs[m / 2];
+    const double thr = std::max(2.5 * medErr1, 0.04 * baSpread);
+
+    std::vector<int> inliers;
+    inliers.reserve(m);
+    for (int k = 0; k < m; ++k) if (errs[k] <= thr) inliers.push_back(k);
+    if (int(inliers.size()) < 5 || int(inliers.size()) * 5 < m * 3) return false;
+
+    if (!solveUmeyamaSim3(cVio, cBa, inliers, sc, R, t)) return false;
+
+    std::vector<double> posErrs, rotErrs;
+    posErrs.reserve(inliers.size());
+    rotErrs.reserve(inliers.size());
+    for (int k : inliers) {
+        posErrs.push_back(cv::norm((sc * (R * cVio[k]) + t) - cBa[k]));
+        const cv::Matx33d rPred = rVio[k] * R.t();
+        rotErrs.push_back(rotationDiffDeg(rBa[k], rPred));
+    }
+    std::nth_element(posErrs.begin(), posErrs.begin() + posErrs.size() / 2, posErrs.end());
+    std::nth_element(rotErrs.begin(), rotErrs.begin() + rotErrs.size() / 2, rotErrs.end());
+    const double medPos = posErrs[posErrs.size() / 2];
+    const double medRot = rotErrs[rotErrs.size() / 2];
+
+    // Require genuine geometric agreement between VIO and visual SfM before enabling VIO priors/rescue.
+    if (medPos > 0.12 * baSpread || medRot > 25.0) return false;
+
+    out.scale = sc;
+    out.R = R;
+    out.t = t;
+    out.inliers = int(inliers.size());
+    out.medianErr = medPos;
+    out.orbitRadius = baSpread;
+    return true;
+}
+
 namespace {
 
 struct Cancelled {};
@@ -37,15 +346,50 @@ public:
         if (progress_ && !progress_(stage, f)) throw Cancelled{};
     }
 
+    bool neuralActive() const {
+        return s_.opt.featureMode != FeatureMode::SiftOnly &&
+               (bool(s_.neural.extractRaCo) || bool(s_.neural.extractXFeat)) &&
+               bool(s_.neural.matchLighterGlue);
+    }
+
     bool extract() {
         const int n = int(s_.images.size());
         std::vector<char> ok(n, 0);
-        const int chunk = std::max(1, cv::getNumThreads());
+        const bool useNeural = neuralActive();
+        const bool runSift = !useNeural || s_.opt.featureMode != FeatureMode::NeuralOnly;
+        const int chunk = std::max(1, std::min(8, cv::getNumThreads()));
+        long long totalSift = 0;
+        long long totalNeural = 0;
+
         for (int start = 0; start < n; start += chunk) {
             const int end = std::min(n, start + chunk);
+            const int count = end - start;
+            std::vector<cv::Mat> g640(useNeural ? count : 0);
+            std::vector<cv::Mat> gFull(useNeural ? count : 0);
+            std::vector<cv::Mat> bgrFull(useNeural ? count : 0);
+
             cv::parallel_for_(cv::Range(start, end), [&](const cv::Range& r) {
-                for (int i = r.start; i < r.end; ++i) ok[i] = extractFeatures(s_, i) ? 1 : 0;
+                for (int i = r.start; i < r.end; ++i) {
+                    const int loc = i - start;
+                    ok[i] = extractFeatures(
+                        s_, i, runSift,
+                        useNeural ? &g640[loc] : nullptr,
+                        useNeural ? &gFull[loc] : nullptr,
+                        useNeural ? &bgrFull[loc] : nullptr) ? 1 : 0;
+                }
             });
+            if (useNeural) {
+                // Run XFeat on the calling JNI thread (serialized on Hexagon HTP NPU, ~3 ms/img)
+                // then drop chunk full-res images immediately to keep peak RAM tight.
+                for (int i = start; i < end; ++i) {
+                    if (!ok[i]) continue;
+                    const int loc = i - start;
+                    totalNeural += appendNeuralFeatures(s_, i, g640[loc], gFull[loc], bgrFull[loc]);
+                }
+            }
+            for (int i = start; i < end; ++i) {
+                if (ok[i]) totalSift += s_.images[i].siftCount;
+            }
             report("Detecting features", 0.20f * end / n);
         }
         for (int i = 0; i < n; ++i)
@@ -53,10 +397,29 @@ public:
                 log_ += "cannot read " + s_.images[i].input.path + "\n";
                 return false;
             }
+        int racoImgs = 0;
+        for (int i = 0; i < n; ++i) if (s_.images[i].usedRaCo) ++racoImgs;
+        std::ostringstream ss;
+        const char* modeName = useNeural
+            ? (racoImgs > 0
+                ? (runSift ? "hybrid(RootSIFT+RaCo-C/NPU)" : "raco-c(NPU)")
+                : (runSift ? "hybrid(RootSIFT+XFeat/NPU)" : "xfeat(NPU)"))
+            : "sift";
+        ss << "features [" << modeName << "]: avg_sift=" << (n > 0 ? totalSift / n : 0)
+           << (racoImgs > 0 ? " avg_raco=" : " avg_xfeat=") << (n > 0 ? totalNeural / n : 0) << "\n";
+        log_ += ss.str();
         return true;
     }
 
-    std::vector<std::pair<int, int>> candidatePairs() const {
+    std::vector<std::pair<int, int>> candidatePairs() {
+        if (vioHasSpatialMotion(s_)) {
+            int droppedOpp = 0;
+            auto covis = selectVioCovisiblePairs(s_, &droppedOpp);
+            std::ostringstream ss;
+            ss << "VIO covisible pairs: " << covis.size() << " (pruned " << droppedOpp << " opposite-side pairs)\n";
+            log_ += ss.str();
+            return covis;
+        }
         const int n = int(s_.images.size());
         const int w = s_.opt.matchWindow;
         std::set<std::pair<int, int>> pairs;
@@ -80,14 +443,82 @@ public:
         const auto cand = candidatePairs();
         std::vector<PairGeometry> geo(cand.size());
         std::vector<char> ok(cand.size(), 0);
+        const bool useNeural = neuralActive();
+        const bool runSift = !useNeural || s_.opt.featureMode != FeatureMode::NeuralOnly;
         const int chunk = std::max(4, 2 * cv::getNumThreads());
+        long long totalLgMatches = 0;
+        int pairsWithLg = 0;
+
         for (int start = 0; start < int(cand.size()); start += chunk) {
             const int end = std::min(int(cand.size()), start + chunk);
+            const int count = end - start;
+            std::vector<std::vector<std::pair<int, int>>> lgChunk(useNeural ? count : 0);
+
+            if (useNeural) {
+                // Run LighterGlue synchronously on the calling JNI thread (Hexagon HTP NPU / GPU, ~3.5 ms/pair).
+                for (int k = start; k < end; ++k) {
+                    const Image& A = s_.images[cand[k].first];
+                    const Image& B = s_.images[cand[k].second];
+                    const int na = int(A.xfeatKp640.size()) / 2;
+                    const int nb = int(B.xfeatKp640.size()) / 2;
+                    if (na >= 8 && nb >= 8 &&
+                        int(A.xfeatDesc64.size()) >= na * 64 && int(B.xfeatDesc64.size()) >= nb * 64) {
+                        auto lg = s_.neural.matchLighterGlue(
+                            A.xfeatKp640.data(), A.xfeatDesc64.data(), na,
+                            B.xfeatKp640.data(), B.xfeatDesc64.data(), nb);
+                        if (!lg.empty()) {
+                            totalLgMatches += static_cast<long long>(lg.size());
+                            ++pairsWithLg;
+                            lgChunk[k - start] = std::move(lg);
+                        }
+                    }
+                }
+            }
+
             cv::parallel_for_(cv::Range(start, end), [&](const cv::Range& r) {
                 for (int k = r.start; k < r.end; ++k) {
                     const int a = cand[k].first, b = cand[k].second;
-                    const auto m = matchDescriptors(s_.images[a], s_.images[b], s_.opt.ratioTest);
-                    ok[k] = verifyPair(s_, a, b, m, geo[k]) ? 1 : 0;
+                    const Image& A = s_.images[a];
+                    const Image& B = s_.images[b];
+                    std::vector<std::pair<int, int>> m;
+                    if (runSift) {
+                        m = matchDescriptors(A, B, s_.opt.ratioTest);
+                    }
+                    bool hasLg = false;
+                    if (useNeural) {
+                        const auto& lg = lgChunk[k - start];
+                        if (!lg.empty()) {
+                            hasLg = true;
+                            const int offA = A.siftCount;
+                            const int offB = B.siftCount;
+                            const int maxA = int(A.pixels.size());
+                            const int maxB = int(B.pixels.size());
+                            const size_t siftEnd = m.size();
+                            m.reserve(siftEnd + lg.size());
+                            for (const auto& pr : lg) {
+                                const int ia = offA + pr.first;
+                                const int ib = offB + pr.second;
+                                if (ia < offA || ia >= maxA || ib < offB || ib >= maxB) continue;
+                                // Deduplicate any LighterGlue match that lands on top of an existing SIFT corner.
+                                bool dup = false;
+                                if (siftEnd > 0) {
+                                    const cv::Point2f& pa = A.pixels[ia];
+                                    const cv::Point2f& pb = B.pixels[ib];
+                                    for (size_t sIdx = 0; sIdx < siftEnd; ++sIdx) {
+                                        const cv::Point2f& sa = A.pixels[m[sIdx].first];
+                                        const float dxa = pa.x - sa.x, dya = pa.y - sa.y;
+                                        if (dxa * dxa + dya * dya <= 9.0f) {
+                                            const cv::Point2f& sb = B.pixels[m[sIdx].second];
+                                            const float dxb = pb.x - sb.x, dyb = pb.y - sb.y;
+                                            if (dxb * dxb + dyb * dyb <= 9.0f) { dup = true; break; }
+                                        }
+                                    }
+                                }
+                                if (!dup) m.emplace_back(ia, ib);
+                            }
+                        }
+                    }
+                    ok[k] = verifyPair(s_, a, b, m, geo[k], hasLg) ? 1 : 0;
                 }
             });
             report("Matching images", 0.20f + 0.25f * end / std::max<size_t>(1, cand.size()));
@@ -95,7 +526,12 @@ public:
         for (size_t k = 0; k < cand.size(); ++k)
             if (ok[k]) s_.pairs.push_back(std::move(geo[k]));
         std::ostringstream ss;
-        ss << "verified pairs: " << s_.pairs.size() << " of " << cand.size() << "\n";
+        ss << "verified pairs: " << s_.pairs.size() << " of " << cand.size();
+        if (useNeural) {
+            ss << " (LighterGlue matched " << pairsWithLg << " pairs, avg="
+               << (pairsWithLg > 0 ? totalLgMatches / pairsWithLg : 0) << ")";
+        }
+        ss << "\n";
         log_ += ss.str();
     }
 
@@ -178,6 +614,7 @@ public:
                 for (int c = 0; c < 4; ++c) {
                     const int kpIdx = int(im.pixels.size());
                     im.pixels.push_back(corners[c]);
+                    im.kpCov640.emplace_back(0.f, 0.f, 0.f);
                     im.normalized.push_back(norm[c]);
                     im.colors.push_back(cv::Vec3b(240, 240, 240));
                     im.track.push_back(trackIds[c]);
@@ -341,17 +778,42 @@ public:
             globalBA(registered() >= 8, 10);
             if (registered() == before || registered() == n) break;
         }
-        // Final refinement: retriangulate, then refine intrinsics jointly with everything else.
+        // Rescue glossy/weakly-textured frames that fell just below visual-only AP3P thresholds
+        // using a validated Sim(3) alignment of the SuperVINS trajectory.
+        rescueUnregisteredFromVio();
+
+        // Final refinement: retriangulate, then refine intrinsics jointly with everything else,
+        // regularising weakly-tracked views with soft Huber-weighted VIO pose priors when validated.
         for (size_t k = 0; k < s_.tracks.size(); ++k) triangulateTrack(s_, int(k));
-        globalBA(false, 10);
+        std::vector<VioPosePrior> vioPriors;
+        double vioSigPos = 0.03;
+        auto refreshSim3VioPriors = [&]() -> const std::vector<VioPosePrior>* {
+            vioPriors.clear();
+            if (!vioHasSpatialMotion(s_)) return nullptr;
+            VioSim3 sim3;
+            if (!fitValidatedVioSim3(s_, sim3)) return nullptr;
+            vioPriors = buildSim3VioPriors(sim3);
+            vioSigPos = 0.03 * sim3.scale;
+            return &vioPriors;
+        };
+        int activeVioPriors = 0;
+        const auto* vp0 = refreshSim3VioPriors();
+        globalBA(false, 10, false, nullptr, vp0, vioSigPos, &activeVioPriors);
         // Rolling shutter: model each row's capture time once the poses are good enough to
         // give the camera velocity; re-estimate it after the first refinement.
         estimateMotion();
-        rms_ = globalBA(true, 25);
+        const auto* vp1 = refreshSim3VioPriors();
+        rms_ = globalBA(true, 25, false, nullptr, vp1, vioSigPos, &activeVioPriors);
         filterPoints(true);
         estimateMotion();
-        rms_ = globalBA(true, 10);
+        const auto* vp2 = refreshSim3VioPriors();
+        rms_ = globalBA(true, 10, false, nullptr, vp2, vioSigPos, &activeVioPriors);
         filterPoints(true);
+        if (activeVioPriors > 0) {
+            std::ostringstream ss;
+            ss << "VIO soft BA priors active: " << activeVioPriors << " cameras\n";
+            log_ += ss.str();
+        }
         return registered() >= 2;
     }
 
@@ -415,11 +877,14 @@ public:
         const auto rawPoints = s_.points;
 
         int rigidMarkers = 0;
-        globalBA(false, 12, /*rigidMarkers=*/true, &rigidMarkers);
+        int activeVioPriors = 0;
+        const auto directVioPriors = vioHasSpatialMotion(s_) ? buildDirectMetricVioPriors() : std::vector<VioPosePrior>{};
+        const auto* vpPtr = directVioPriors.empty() ? nullptr : &directVioPriors;
+        globalBA(false, 12, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, 0.03, &activeVioPriors);
         filterPoints(true);
         for (size_t k = 0; k < s_.tracks.size(); ++k) triangulateTrack(s_, int(k));
         estimateMotion();
-        const double baRms = globalBA(registered() >= 8, 15, /*rigidMarkers=*/true, &rigidMarkers);
+        const double baRms = globalBA(registered() >= 8, 15, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, 0.03, &activeVioPriors);
         filterPoints(true);
         int validAfter = 0;
         for (const auto& p : s_.points) validAfter += p.valid;
@@ -441,7 +906,7 @@ public:
             std::ostringstream ss;
             ss << "SuperVINS poses seeded + BA refined: valid=" << validAfter
                << " (from " << valid << ") rms=" << baRms << "px scale_restore=" << restoreScale
-               << " rigid_markers=" << rigidMarkers << "\n";
+               << " rigid_markers=" << rigidMarkers << " vio_priors=" << activeVioPriors << "\n";
             log_ += ss.str();
         } else {
             for (size_t i = 0; i < s_.images.size(); ++i) { s_.images[i].R = rawR[i]; s_.images[i].t = rawT[i]; }
@@ -510,6 +975,15 @@ public:
 
 private:
     std::vector<int> rankInitialPairs() {
+        std::vector<double> sharps;
+        for (const auto& im : s_.images) {
+            if (im.input.sharpness > 0.0 && std::isfinite(im.input.sharpness)) sharps.push_back(im.input.sharpness);
+        }
+        double medSharp = 0.0;
+        if (!sharps.empty()) {
+            std::nth_element(sharps.begin(), sharps.begin() + sharps.size() / 2, sharps.end());
+            medSharp = sharps[sharps.size() / 2];
+        }
         std::vector<int> idx(s_.pairs.size());
         std::iota(idx.begin(), idx.end(), 0);
         std::sort(idx.begin(), idx.end(), [&](int x, int y) { return s_.pairs[x].inliers.size() > s_.pairs[y].inliers.size(); });
@@ -519,8 +993,12 @@ private:
             const PairGeometry& p = s_.pairs[k];
             const double hRatio = double(p.homographyInliers) / std::max<size_t>(1, p.inliers.size());
             const double angle = medianAngle(p);
-            // Prefer wide baselines (Beder & Steffen 2006) that a homography does not explain.
-            double score = double(p.inliers.size()) * std::min(angle, 8.0) / 8.0;
+            // Prefer wide baselines (Beder & Steffen 2006) that a homography does not explain,
+            // nudging selection toward sharper, lower-smear views when capture telemetry is available.
+            const double qA = imageQualityWeight(s_.images[p.a].input, medSharp);
+            const double qB = imageQualityWeight(s_.images[p.b].input, medSharp);
+            const double qual = std::clamp(0.5 * (qA + qB), 0.70, 1.20);
+            double score = double(p.inliers.size()) * (std::min(angle, 8.0) / 8.0) * qual;
             if (angle < 2.0 || hRatio > 0.85) score *= 0.05;
             scored.emplace_back(score, k);
         }
@@ -595,8 +1073,8 @@ private:
 
     bool registerImage(int i) {
         Image& im = s_.images[i];
-        std::vector<cv::Point3d> obj;
-        std::vector<cv::Point2d> img;
+        std::vector<poselib::Point3D> obj;
+        std::vector<poselib::Point2D> img;
         std::vector<int> kp;
         for (int k = 0; k < int(im.track.size()); ++k) {
             const int t = im.track[k];
@@ -604,28 +1082,46 @@ private:
             const Point3D& p = s_.points[s_.tracks[t].point];
             if (!p.valid) continue;
             obj.emplace_back(p.X[0], p.X[1], p.X[2]);
-            img.push_back(im.normalized[k]);
+            img.emplace_back(im.normalized[k].x, im.normalized[k].y);
             kp.push_back(k);
         }
         if (obj.size() < 20) return false;
         const double f = imageCamera(s_, im).fx;
-        cv::Mat rvec, tvec, inl;
-        // Minimal P3P hypotheses inside RANSAC, then Levenberg-Marquardt on the inliers.
-        if (!cv::solvePnPRansac(obj, img, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec, false, 2000,
-                                3.0 / f, 0.9999, inl, cv::SOLVEPNP_AP3P))
-            return false;
-        if (inl.rows < 20 || inl.rows < 0.2 * double(obj.size())) return false;
-        std::vector<cv::Point3d> o2;
-        std::vector<cv::Point2d> i2;
-        for (int r = 0; r < inl.rows; ++r) {
-            o2.push_back(obj[inl.at<int>(r)]);
-            i2.push_back(img[inl.at<int>(r)]);
+        const double thr = 3.0 / f;
+
+        // PoseLib LambdaTwist P3P + MSAC LO-RANSAC + Cauchy non-linear LM refinement.
+        poselib::RansacOptions ransacOpt;
+        ransacOpt.max_iterations = 2000;
+        ransacOpt.min_iterations = 100;
+        ransacOpt.success_prob = 0.9999;
+        ransacOpt.max_reproj_error = thr;
+        ransacOpt.seed = 42;
+
+        poselib::CameraPose pose;
+        std::vector<char> inliers;
+        const poselib::RansacStats stats = poselib::ransac_pnp(img, obj, ransacOpt, &pose, &inliers);
+        if (stats.num_inliers < 20 || double(stats.num_inliers) < 0.2 * double(obj.size())) return false;
+
+        std::vector<poselib::Point3D> o2;
+        std::vector<poselib::Point2D> i2;
+        o2.reserve(stats.num_inliers);
+        i2.reserve(stats.num_inliers);
+        for (size_t r = 0; r < inliers.size(); ++r) {
+            if (inliers[r]) {
+                o2.push_back(obj[r]);
+                i2.push_back(img[r]);
+            }
         }
-        cv::solvePnPRefineLM(o2, i2, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec);
-        cv::Matx33d R;
-        cv::Rodrigues(rvec, R);
-        im.R = R;
-        im.t = cv::Vec3d(tvec);
+        poselib::BundleOptions bundleOpt;
+        bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+        bundleOpt.loss_scale = thr;
+        poselib::bundle_adjust(i2, o2, &pose, bundleOpt);
+
+        const Eigen::Matrix3d Re = pose.R();
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) im.R(r, c) = Re(r, c);
+        im.t = cv::Vec3d(pose.t(0), pose.t(1), pose.t(2));
+
         std::vector<int> good;
         for (size_t q = 0; q < kp.size(); ++q)
             if (reprojectionError(s_, s_.points[s_.tracks[im.track[kp[q]]].point], {i, kp[q]}) < s_.opt.maxReprojError)
@@ -664,7 +1160,133 @@ private:
         return false;
     }
 
-    double globalBA(bool intrinsics, int iterations, bool rigidMarkers = false, int* outRigidMarkers = nullptr) {
+    std::vector<VioPosePrior> buildDirectMetricVioPriors() const {
+        std::vector<VioPosePrior> out(s_.images.size());
+        for (size_t i = 0; i < s_.images.size(); ++i) {
+            cv::Matx33d Rv;
+            cv::Vec3d Cv, Dv;
+            if (extractVioPose(s_.images[i].input, Rv, Cv, Dv)) {
+                out[i].valid = true;
+                out[i].R = Rv;
+                out[i].C = Cv;
+            }
+        }
+        return out;
+    }
+
+    std::vector<VioPosePrior> buildSim3VioPriors(const VioSim3& sim3) const {
+        std::vector<VioPosePrior> out(s_.images.size());
+        for (size_t i = 0; i < s_.images.size(); ++i) {
+            cv::Matx33d Rv;
+            cv::Vec3d Cv, Dv;
+            if (extractVioPose(s_.images[i].input, Rv, Cv, Dv)) {
+                out[i].valid = true;
+                out[i].R = Rv * sim3.R.t();
+                out[i].C = sim3.scale * (sim3.R * Cv) + sim3.t;
+            }
+        }
+        return out;
+    }
+
+    int rescueUnregisteredFromVio() {
+        if (registered() >= int(s_.images.size()) || !vioHasSpatialMotion(s_)) return 0;
+        VioSim3 sim3;
+        if (!fitValidatedVioSim3(s_, sim3)) return 0;
+
+        const double seedGatePx = std::max(25.0, 5.0 * s_.opt.maxReprojError);
+        const double maxJumpPos = std::max(0.15 * sim3.scale, 0.25 * sim3.orbitRadius);
+        int rescued = 0;
+
+        for (size_t i = 0; i < s_.images.size(); ++i) {
+            Image& im = s_.images[i];
+            if (im.registered) continue;
+            cv::Matx33d Rv;
+            cv::Vec3d Cv, Dv;
+            if (!extractVioPose(im.input, Rv, Cv, Dv)) continue;
+
+            const cv::Matx33d rSeed = Rv * sim3.R.t();
+            const cv::Vec3d cSeed = sim3.scale * (sim3.R * Cv) + sim3.t;
+            const cv::Vec3d tSeed = -(rSeed * cSeed);
+            im.R = rSeed;
+            im.t = tSeed;
+
+            std::vector<cv::Point3d> obj;
+            std::vector<cv::Point2d> img;
+            std::vector<int> kp;
+            for (int k = 0; k < int(im.track.size()); ++k) {
+                const int tr = im.track[k];
+                if (tr < 0 || s_.tracks[tr].point < 0) continue;
+                const Point3D& p = s_.points[s_.tracks[tr].point];
+                if (!p.valid) continue;
+                if (reprojectionError(s_, p, {int(i), k}) < seedGatePx) {
+                    obj.emplace_back(p.X[0], p.X[1], p.X[2]);
+                    img.push_back(im.normalized[k]);
+                    kp.push_back(k);
+                }
+            }
+            if (int(obj.size()) < 6) continue;
+
+            // VIO-initialized PoseLib Cauchy LM PnP refinement (robust to outliers, anchored to VIO seed).
+            std::vector<poselib::Point3D> pObj;
+            std::vector<poselib::Point2D> pImg;
+            pObj.reserve(obj.size());
+            pImg.reserve(img.size());
+            for (size_t q = 0; q < obj.size(); ++q) {
+                pObj.emplace_back(obj[q].x, obj[q].y, obj[q].z);
+                pImg.emplace_back(img[q].x, img[q].y);
+            }
+            Eigen::Matrix3d rSeedE;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) rSeedE(r, c) = rSeed(r, c);
+            poselib::CameraPose pose(rSeedE, Eigen::Vector3d(tSeed[0], tSeed[1], tSeed[2]));
+            poselib::BundleOptions bundleOpt;
+            bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+            bundleOpt.loss_scale = std::max(3.0, s_.opt.maxReprojError) / imageCamera(s_, im).fx;
+            poselib::bundle_adjust(pImg, pObj, &pose, bundleOpt);
+            const Eigen::Matrix3d rRefE = pose.R();
+            cv::Matx33d rRef;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) rRef(r, c) = rRefE(r, c);
+            const cv::Vec3d tRef(pose.t(0), pose.t(1), pose.t(2));
+            const cv::Vec3d cRef = -(rRef.t() * tRef);
+            if (std::isfinite(cRef[0]) && std::isfinite(cRef[1]) && std::isfinite(cRef[2]) &&
+                cv::norm(cRef - cSeed) <= maxJumpPos && rotationDiffDeg(rRef, rSeed) <= 20.0) {
+                im.R = rRef;
+                im.t = tRef;
+            }
+
+            std::vector<int> good;
+            for (size_t q = 0; q < kp.size(); ++q) {
+                const Point3D& p = s_.points[s_.tracks[im.track[kp[q]]].point];
+                if (reprojectionError(s_, p, {int(i), kp[q]}) < s_.opt.maxReprojError) {
+                    good.push_back(kp[q]);
+                }
+            }
+            if (int(good.size()) < 6) continue;
+
+            for (int k : good) {
+                auto& obs = s_.points[s_.tracks[im.track[k]].point].obs;
+                bool exists = false;
+                for (const auto& ob : obs) if (ob.image == int(i)) { exists = true; break; }
+                if (!exists) obs.push_back({int(i), k});
+            }
+            im.registered = true;
+            order_.push_back(int(i));
+            for (int tr : im.track) if (tr >= 0) triangulateTrack(s_, tr);
+            ++rescued;
+        }
+        if (rescued > 0) {
+            std::ostringstream ss;
+            ss << "VIO rescued " << rescued << " weak/glossy cameras (sim3 inliers=" << sim3.inliers
+               << ", medErr=" << sim3.medianErr << ")\n";
+            log_ += ss.str();
+        }
+        return rescued;
+    }
+
+    double globalBA(bool intrinsics, int iterations, bool rigidMarkers = false, int* outRigidMarkers = nullptr,
+                    const std::vector<VioPosePrior>* vioPriors = nullptr, double vioSigmaPos = 0.03,
+                    int* outVioPriorsActive = nullptr) {
         completeTracks();
         BAOptions o;
         for (size_t i = 0; i < s_.images.size(); ++i)
@@ -673,6 +1295,15 @@ private:
         const bool useRigidMarkers = rigidMarkers && hasCompleteMarkerPoints();
         o.rigidMarkerAnchors = useRigidMarkers;
         o.outRigidMarkers = outRigidMarkers;
+        if (vioPriors && !vioPriors->empty() && vioSigmaPos > 1e-6 && std::isfinite(vioSigmaPos)) {
+            o.vioPriors = *vioPriors;
+            o.vioPriorSigmaPos = vioSigmaPos;
+            o.vioPriorSigmaRotRad = 3.0 * kPi / 180.0;
+            o.vioPriorHuberSigma = 2.0;
+            o.outVioPriorsActive = outVioPriorsActive;
+        } else if (outVioPriorsActive) {
+            *outVioPriorsActive = 0;
+        }
         // The seventh gauge freedom (scale): hold the largest translation component of the
         // second initial image when metric markers are not locking global scale inside BA.
         if (!useRigidMarkers && order_.size() > 1 && s_.images[order_[1]].registered) {
@@ -925,6 +1556,7 @@ Result Reconstructor::run(const std::string& outputDir, const std::string& image
     Result res;
     State s;
     s.opt = opt_;
+    s.neural = neural_;
     s.cameras = cameras_;
     s.priors = cameras_;
     std::unordered_map<int, int> camIndex;

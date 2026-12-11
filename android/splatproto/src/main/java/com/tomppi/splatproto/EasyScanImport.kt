@@ -21,7 +21,7 @@ import java.util.Locale
  */
 object EasyScanImport {
     private const val MAX_KEYFRAMES = 50
-    private const val MAX_SPLAT_KEYFRAMES = 80
+    internal const val MAX_SPLAT_KEYFRAMES = 240
     class Result(
         val scan: Scan,
         val images: Int,
@@ -361,9 +361,16 @@ object EasyScanImport {
             val rowFy = row.optDouble("fy", Double.NaN)
             val rowCx = row.optDouble("cx", Double.NaN)
             val rowCy = row.optDouble("cy", Double.NaN)
+            val expNs = row.optLong("exposure_ns", 0L).coerceAtLeast(0L)
+            val iso = row.optInt("iso", 0).coerceAtLeast(0)
+            val sharp = row.optDouble("sharpness", Double.NaN).toFloat()
+            val smear = row.optDouble("pixel_smear_px", Double.NaN).toFloat()
+            val aeLock = row.optBoolean("ae_locked", false)
+            val capSrc = row.optString("capture_source", "hd_jpeg").ifBlank { "hd_jpeg" }
             images += ScanImage(
-                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, focusD, false,
+                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, expNs, iso, focusD, false,
                 rsSkewNs, omegaCam, matchedVio, rowFx, rowFy, rowCx, rowCy,
+                sharp, smear, aeLock, capSrc,
             )
             if (camIdx == 0) {
                 var laserRel: String? = null
@@ -413,6 +420,11 @@ object EasyScanImport {
         meta.put("source", "easyscan_fused_hd")
         meta.put("mode", ScanKind.FUSED.wire)
         meta.put("sourceSession", sessionDir.name)
+        if (doc.optBoolean("photometry_locked", false)) meta.put("photometryLocked", true)
+        val domeCov = doc.optInt("dome_covered_cells", 0)
+        if (domeCov > 0) meta.put("domeCoveredCells", domeCov)
+        val rejBlur = doc.optInt("rejected_blurry", 0)
+        if (rejBlur > 0) meta.put("rejectedBlurry", rejBlur)
         meta.put("trackingMode", trackMode)
         if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
         session?.optJSONObject("board")?.let { meta.put("board", it) }
@@ -471,9 +483,16 @@ object EasyScanImport {
             val rowFy = row.optDouble("fy", Double.NaN)
             val rowCx = row.optDouble("cx", Double.NaN)
             val rowCy = row.optDouble("cy", Double.NaN)
+            val expNs = row.optLong("exposure_ns", 0L).coerceAtLeast(0L)
+            val iso = row.optInt("iso", 0).coerceAtLeast(0)
+            val sharp = row.optDouble("sharpness", Double.NaN).toFloat()
+            val smear = row.optDouble("pixel_smear_px", Double.NaN).toFloat()
+            val aeLock = row.optBoolean("ae_locked", false)
+            val capSrc = row.optString("capture_source", "hd_jpeg").ifBlank { "hd_jpeg" }
             images += ScanImage(
-                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, 0L, 0, focusD, false,
+                name, camIdx, rigIdx, floatArrayOf(0f, 0f, 0f), ts, expNs, iso, focusD, false,
                 rsSkewNs, omegaCam, vioPose, rowFx, rowFy, rowCx, rowCy,
+                sharp, smear, aeLock, capSrc,
             )
         }
         if (images.isEmpty()) error("No readable high-res photos in Splat session")
@@ -486,6 +505,11 @@ object EasyScanImport {
         meta.put("sourceSession", sessionDir.name)
         meta.put("trackingMode", trackMode)
         if (markerMm > 0.0) meta.put("markerSizeMm", markerMm)
+        if (doc.optBoolean("photometry_locked", false)) meta.put("photometryLocked", true)
+        val domeCov = doc.optInt("dome_covered_cells", 0)
+        if (domeCov > 0) meta.put("domeCoveredCells", domeCov)
+        val rejBlur = doc.optInt("rejected_blurry", 0)
+        if (rejBlur > 0) meta.put("rejectedBlurry", rejBlur)
         scan.meta.writeText(meta.toString(1))
         copyStereoExtras(sessionDir, scan, images)
         return Result(
@@ -563,27 +587,55 @@ object EasyScanImport {
     }
 
     /**
-     * Uniformly decimates [allEntries] while keeping simultaneous multi-camera rig pairs intact.
-     * In stereo rig mode, caps rig pairs at `min(maxGroups, 60)` AND merges unpaired single-camera
-     * entries into the remaining budget up to [maxGroups] total groups while preserving capture order (P2-17).
+     * Quality-aware decimation of [allEntries] while keeping simultaneous multi-camera rig pairs intact.
+     * When `allEntries` exceeds [maxGroups], partitions into [maxGroups] strata and selects the
+     * sharpest, lowest-smear entry in each stratum (falling back to uniform spacing when capture
+     * telemetry is absent).
      */
     internal fun selectSplatEntries(allEntries: List<JSONObject>, maxGroups: Int): List<JSONObject> {
         if (allEntries.isEmpty() || maxGroups <= 0) return emptyList()
-        fun <T> sampleUniform(items: List<T>, cap: Int): List<T> {
+        fun rowQuality(row: JSONObject): Double {
+            val sh = row.optDouble("sharpness", Double.NaN)
+            if (!sh.isFinite() || sh <= 0.0) return Double.NaN
+            val sm = row.optDouble("pixel_smear_px", Double.NaN)
+            val smearPenalty = if (sm.isFinite() && sm > 0.0) (1.0 + 0.5 * sm) else 1.0
+            return sh / smearPenalty
+        }
+        fun <T> sampleQualityStratified(items: List<T>, cap: Int, qualityOf: (T) -> Double): List<T> {
             if (cap <= 0 || items.isEmpty()) return emptyList()
             if (items.size <= cap) return items
-            if (cap == 1) return listOf(items.first())
+            if (cap == 1) {
+                var best = items.first()
+                var bestQ = qualityOf(best)
+                for (i in 1 until items.size) {
+                    val q = qualityOf(items[i])
+                    if (q.isFinite() && (!bestQ.isFinite() || q > bestQ)) { best = items[i]; bestQ = q }
+                }
+                return listOf(best)
+            }
             val picked = ArrayList<T>(cap)
             for (k in 0 until cap) {
-                val idx = ((k.toDouble() * (items.size - 1)) / (cap - 1)).toInt()
-                picked.add(items[idx])
+                val start = (k * items.size) / cap
+                val end = (((k + 1) * items.size) / cap).coerceAtLeast(start + 1).coerceAtMost(items.size)
+                var bestIdx = -1
+                var bestQ = Double.NEGATIVE_INFINITY
+                for (i in start until end) {
+                    val q = qualityOf(items[i])
+                    if (q.isFinite() && q > bestQ) { bestQ = q; bestIdx = i }
+                }
+                if (bestIdx >= 0) {
+                    picked.add(items[bestIdx])
+                } else {
+                    val fallbackIdx = ((k.toDouble() * (items.size - 1)) / (cap - 1)).toInt()
+                    picked.add(items[fallbackIdx])
+                }
             }
             return picked
         }
 
         val hasRig = allEntries.any { it.optInt("rig", -1) >= 0 }
         if (hasRig) {
-            val rigCap = minOf(maxGroups, 60)
+            val rigCap = minOf(maxGroups, 120)
             val orderedGroups = LinkedHashMap<Int, MutableList<JSONObject>>()
             val singleIndices = ArrayList<Int>()
             allEntries.forEachIndexed { idx, row ->
@@ -594,9 +646,14 @@ object EasyScanImport {
                     singleIndices.add(idx)
                 }
             }
-            val pickedRigKeys = sampleUniform(orderedGroups.keys.toList(), rigCap).toHashSet()
+            val pickedRigKeys = sampleQualityStratified(orderedGroups.keys.toList(), rigCap) { key ->
+                val primary = orderedGroups[key]?.firstOrNull { it.optInt("camera", 0) == 0 } ?: orderedGroups[key]?.firstOrNull()
+                if (primary != null) rowQuality(primary) else Double.NaN
+            }.toHashSet()
             val remSingles = (maxGroups - pickedRigKeys.size).coerceAtLeast(0)
-            val pickedSingleIdx = sampleUniform(singleIndices, remSingles).toHashSet()
+            val pickedSingleIdx = sampleQualityStratified(singleIndices, remSingles) { idx ->
+                rowQuality(allEntries[idx])
+            }.toHashSet()
 
             val out = ArrayList<JSONObject>(pickedRigKeys.size * 2 + pickedSingleIdx.size)
             allEntries.forEachIndexed { idx, row ->
@@ -607,7 +664,7 @@ object EasyScanImport {
             }
             return out
         }
-        return sampleUniform(allEntries, maxGroups)
+        return sampleQualityStratified(allEntries, maxGroups, ::rowQuality)
     }
 
     internal fun boardPoseMmToMetres(poseMm: DoubleArray): DoubleArray? {

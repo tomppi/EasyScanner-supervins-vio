@@ -8,6 +8,7 @@
  *******************************************************/
 
 #include "feature_manager.h"
+#include <PoseLib/robust.h>
 
 int FeaturePerId::endFrame()
 {
@@ -49,7 +50,7 @@ int FeatureManager::getFeatureCount()
 }
 
 
-bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, double td)
+bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &image, double td, double cam0_readout_sec)
 {
     ROS_DEBUG("input feature: %d", (int)image.size());
     ROS_DEBUG("num of feature: %d", getFeatureCount());
@@ -61,7 +62,7 @@ bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vec
     long_track_num = 0;
     for (auto &id_pts : image)//遍历左目相机每个特征
     {
-        FeaturePerFrame f_per_fra(id_pts.second[0].second, td);//构建左目观测，即每帧的特征
+        FeaturePerFrame f_per_fra(id_pts.second[0].second, td, cam0_readout_sec);//构建左目观测，即每帧的特征
         assert(id_pts.second[0].first == 0);
         if(id_pts.second.size() == 2)
         {
@@ -193,7 +194,12 @@ VectorXd FeatureManager::getDepthVector()
         if (!it_per_id.isUsableForOpt())
             continue;
 #if 1
-        dep_vec(++feature_index) = 1. / it_per_id.estimated_depth;
+        // Un-triangulated features keep estimated_depth == -1.0 so PnP and the stereo init guard
+        // never mistake them for triangulated landmarks; seed Ceres positively with 1/INIT_DEPTH.
+        const double d = (std::isfinite(it_per_id.estimated_depth) && it_per_id.estimated_depth > 0.0)
+                             ? it_per_id.estimated_depth
+                             : INIT_DEPTH;
+        dep_vec(++feature_index) = 1.0 / d;
 #else
         dep_vec(++feature_index) = it_per_id->estimated_depth;
 #endif
@@ -233,43 +239,54 @@ bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P,
     {
         return false;
     }
-    cv::Mat r, rvec, t, D, tmp_r;
-    cv::eigen2cv(R_initial, tmp_r);
-    cv::Rodrigues(tmp_r, rvec);
-    cv::eigen2cv(P_initial, t);
-    cv::Mat K = (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
-    cv::Mat inliers;
     const double reprojThresh = 4.0 / std::max(150.0, FOCAL_LENGTH);
-    bool pnp_succ = cv::solvePnPRansac(
-        pts3D, pts2D, K, D, rvec, t, true, 100, (float)reprojThresh, 0.99, inliers, cv::SOLVEPNP_EPNP);
-    if (!pnp_succ || inliers.rows < 6)
+    std::vector<poselib::Point3D> pObj;
+    std::vector<poselib::Point2D> pImg;
+    pObj.reserve(pts3D.size());
+    pImg.reserve(pts2D.size());
+    for (size_t k = 0; k < pts3D.size(); ++k)
+    {
+        pObj.emplace_back(pts3D[k].x, pts3D[k].y, pts3D[k].z);
+        pImg.emplace_back(pts2D[k].x, pts2D[k].y);
+    }
+    // PoseLib LambdaTwist P3P MSAC LO-RANSAC (seeded from VIO prior) + Cauchy LM refinement.
+    poselib::RansacOptions ransacOpt;
+    ransacOpt.max_iterations = 300;
+    ransacOpt.min_iterations = 30;
+    ransacOpt.success_prob = 0.99;
+    ransacOpt.max_reproj_error = reprojThresh;
+    ransacOpt.score_initial_model = true;
+    ransacOpt.seed = 42;
+
+    poselib::CameraPose pose(R_initial, P_initial);
+    std::vector<char> inliers;
+    const poselib::RansacStats stats = poselib::ransac_pnp(pImg, pObj, ransacOpt, &pose, &inliers);
+    if (stats.num_inliers < 6 || inliers.size() != pts3D.size())
     {
         return false;
     }
-    // Refine on RANSAC inliers only so outliers never corrupt stereo+IMU init poses.
-    vector<cv::Point3f> inlier3D;
-    vector<cv::Point2f> inlier2D;
-    inlier3D.reserve((size_t)inliers.rows);
-    inlier2D.reserve((size_t)inliers.rows);
-    for (int k = 0; k < inliers.rows; ++k)
+    std::vector<poselib::Point3D> inlier3D;
+    std::vector<poselib::Point2D> inlier2D;
+    inlier3D.reserve(stats.num_inliers);
+    inlier2D.reserve(stats.num_inliers);
+    for (size_t k = 0; k < inliers.size(); ++k)
     {
-        const int idx = inliers.at<int>(k, 0);
-        if (idx >= 0 && idx < (int)pts3D.size())
+        if (inliers[k])
         {
-            inlier3D.push_back(pts3D[idx]);
-            inlier2D.push_back(pts2D[idx]);
+            inlier3D.push_back(pObj[k]);
+            inlier2D.push_back(pImg[k]);
         }
     }
     if ((int)inlier3D.size() >= 6)
     {
-        cv::solvePnP(inlier3D, inlier2D, K, D, rvec, t, true, cv::SOLVEPNP_ITERATIVE);
+        poselib::BundleOptions bundleOpt;
+        bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+        bundleOpt.loss_scale = reprojThresh;
+        poselib::bundle_adjust(inlier2D, inlier3D, &pose, bundleOpt);
     }
 
-    cv::Rodrigues(rvec, r);
-    Eigen::MatrixXd R_pnp;
-    cv::cv2eigen(r, R_pnp);
-    Eigen::MatrixXd T_pnp;
-    cv::cv2eigen(t, T_pnp);
+    const Eigen::Matrix3d R_pnp = pose.R();
+    const Eigen::Vector3d T_pnp = pose.t;
 
     // cam_T_w ---> w_T_cam
     Eigen::Matrix3d R_out = R_pnp.transpose();
@@ -327,8 +344,9 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
     }
 }
 
-void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vector3d tic[], Matrix3d ric[])
+void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vector3d tic[], Matrix3d ric[], double td)
 {
+    (void)frameCnt;
     for (auto &it_per_id : feature)
     {
         if (it_per_id.estimated_depth > 0)
@@ -371,10 +389,12 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
             Eigen::Vector3d hostPoint = R_host.transpose() * (point3d - t_host);
             double depth = hostPoint.z();
             if (std::isfinite(depth) && depth > 0.08 && depth < 20.0)
+            {
                 it_per_id.estimated_depth = depth;
-            else
-                it_per_id.estimated_depth = INIT_DEPTH;
-            continue;
+                continue;
+            }
+            // Leave estimated_depth = -1.0 on failed stereo so later stereo obs or mono SVD can retry
+            // instead of poisoning initFramePoseByPnP / stereo init guard with INIT_DEPTH (5.0 m).
         }
         // Monocular multi-view SVD triangulation over all frames observing this feature
         // (including non-stereo peripheral UW features in STEREO mode once used_num >= 4).
@@ -406,7 +426,15 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
             Eigen::Matrix<double, 3, 4> P;
             P.leftCols<3>() = R.transpose();
             P.rightCols<1>() = -R.transpose() * t;
-            Eigen::Vector3d f = it_per_frame.point.normalized();
+            // Apply rolling-shutter center-row warp matching Ceres projection factors.
+            Eigen::Vector3d pt_rs = it_per_frame.point;
+            if (ROLLING_SHUTTER && std::isfinite(td) && std::isfinite(it_per_frame.cur_td))
+            {
+                const double dt_rs = td - it_per_frame.cur_td;
+                pt_rs.x() -= dt_rs * it_per_frame.velocity.x();
+                pt_rs.y() -= dt_rs * it_per_frame.velocity.y();
+            }
+            Eigen::Vector3d f = pt_rs.normalized();
             svd_A.row(svd_idx++) = f[0] * P.row(2) - f[2] * P.row(0);
             svd_A.row(svd_idx++) = f[1] * P.row(2) - f[2] * P.row(1);
 
@@ -421,11 +449,8 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         {
             it_per_id.estimated_depth = svd_method;
         }
-        else
-        {
-            it_per_id.estimated_depth = INIT_DEPTH;
-        }
-
+        // Else leave estimated_depth = -1.0 so it retries once baseline >= 3 mm instead of
+        // stamping fake 5.0 m depth onto stationary tracks (P0-05).
     }
 }
 
@@ -446,7 +471,7 @@ void FeatureManager::removeOutlier(set<int> &outlierIndex)
     }
 }
 
-void FeatureManager::removeBackShiftDepth(Eigen::Matrix3d marg_R, Eigen::Vector3d marg_P, Eigen::Matrix3d new_R, Eigen::Vector3d new_P)
+void FeatureManager::removeBackShiftDepth(Eigen::Matrix3d marg_R, Eigen::Vector3d marg_P, Eigen::Matrix3d new_R, Eigen::Vector3d new_P, double td)
 {
     for (auto it = feature.begin(), it_next = feature.begin();
          it != feature.end(); it = it_next)
@@ -457,32 +482,32 @@ void FeatureManager::removeBackShiftDepth(Eigen::Matrix3d marg_R, Eigen::Vector3
             it->start_frame--;
         else
         {
-            Eigen::Vector3d uv_i = it->feature_per_frame[0].point;  
+            Eigen::Vector3d uv_i = it->feature_per_frame[0].point;
+            if (ROLLING_SHUTTER && std::isfinite(td) && std::isfinite(it->feature_per_frame[0].cur_td))
+            {
+                const double dt_rs = td - it->feature_per_frame[0].cur_td;
+                uv_i.x() -= dt_rs * it->feature_per_frame[0].velocity.x();
+                uv_i.y() -= dt_rs * it->feature_per_frame[0].velocity.y();
+            }
             it->feature_per_frame.erase(it->feature_per_frame.begin());
+            ++it->host_epoch;
             if (it->feature_per_frame.size() < 2)
             {
                 feature.erase(it);
                 continue;
             }
-            else
+            else if (it->estimated_depth > 0.0)
             {
                 Eigen::Vector3d pts_i = uv_i * it->estimated_depth;
                 Eigen::Vector3d w_pts_i = marg_R * pts_i + marg_P;
                 Eigen::Vector3d pts_j = new_R.transpose() * (w_pts_i - new_P);
                 double dep_j = pts_j(2);
-                if (dep_j > 0)
+                if (std::isfinite(dep_j) && dep_j > 0.05)
                     it->estimated_depth = dep_j;
                 else
-                    it->estimated_depth = INIT_DEPTH;
+                    it->estimated_depth = -1.0;
             }
         }
-        // remove tracking-lost feature after marginalize
-        /*
-        if (it->endFrame() < WINDOW_SIZE - 1)
-        {
-            feature.erase(it);
-        }
-        */
     }
 }
 
@@ -498,6 +523,7 @@ void FeatureManager::removeBack()
         else
         {
             it->feature_per_frame.erase(it->feature_per_frame.begin());
+            ++it->host_epoch;
             if (it->feature_per_frame.size() == 0)
                 feature.erase(it);
         }
@@ -528,6 +554,7 @@ void FeatureManager::removeFront(int frame_count)
             {
                 // Host observation was erased (start_frame == WINDOW_SIZE - 1); reset depth so it
                 // is re-triangulated in its new host frame rather than keeping a stale frame's depth.
+                ++it->host_epoch;
                 it->estimated_depth = -1.0;
                 it->solve_flag = 0;
             }

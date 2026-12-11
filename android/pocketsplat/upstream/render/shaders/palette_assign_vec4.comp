@@ -1,0 +1,68 @@
+#version 460
+// Pass: SH1 palette assignment, four centroids per step (Phase 10; A/B against palette_assign.comp).
+//   Inputs, output, push constants and host-side sync as palette_assign.comp. No barriers.
+//   The centroid buffer is read as vec4: CentroidSoa rows are padded to a multiple of 8 entries, so
+//   every row starts 16-byte aligned and four consecutive entries of one dimension are one vec4
+//   load (the flat-array convention of CLAUDE.md is about vec3 padding; this view has none). The
+//   direct kernel spends ten scalar loads per pair; this one ten vec4 loads per four pairs.
+// Scores and ties are the CPU kernel's: each lane of the vec4 arithmetic is the scalar product,
+// summed as the same tree, `precise` (no fused multiply-add); the four lanes are compared in
+// entry order with strictly smaller winning. Entries past k in the last vec4 are padding with a
+// +inf half norm and never win. The point lives in nine scalars (Adreno 750, CLAUDE.md).
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Points { float points[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Centroids { vec4 cents4[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Labels { uint labels[]; };
+
+layout(push_constant) uniform Push {
+    uint base;
+    uint count;
+    uint k;
+    uint stride;  // a multiple of 8
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    const uint p = (pc.base + i) * 9u;
+    const float x0 = points[p + 0u], x1 = points[p + 1u], x2 = points[p + 2u];
+    const float x3 = points[p + 3u], x4 = points[p + 4u], x5 = points[p + 5u];
+    const float x6 = points[p + 6u], x7 = points[p + 7u], x8 = points[p + 8u];
+    const uint s4 = pc.stride / 4u;
+    float best = uintBitsToFloat(0x7f800000u);  // +inf
+    uint best_j = 0u;
+    const uint quads = (pc.k + 3u) / 4u;
+    for (uint q = 0u; q < quads; ++q) {
+        precise vec4 t0 = x0 * cents4[q];
+        precise vec4 t1 = x1 * cents4[s4 + q];
+        precise vec4 t2 = x2 * cents4[2u * s4 + q];
+        precise vec4 t3 = x3 * cents4[3u * s4 + q];
+        precise vec4 t4 = x4 * cents4[4u * s4 + q];
+        precise vec4 t5 = x5 * cents4[5u * s4 + q];
+        precise vec4 t6 = x6 * cents4[6u * s4 + q];
+        precise vec4 t7 = x7 * cents4[7u * s4 + q];
+        precise vec4 t8 = x8 * cents4[8u * s4 + q];
+        precise vec4 dot = ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7)) + t8;
+        precise vec4 score = cents4[9u * s4 + q] - dot;
+        const uint j = 4u * q;
+        if (score.x < best) {
+            best = score.x;
+            best_j = j;
+        }
+        if (score.y < best) {
+            best = score.y;
+            best_j = j + 1u;
+        }
+        if (score.z < best) {
+            best = score.z;
+            best_j = j + 2u;
+        }
+        if (score.w < best) {
+            best = score.w;
+            best_j = j + 3u;
+        }
+    }
+    labels[pc.base + i] = best_j;
+}

@@ -402,4 +402,109 @@ class Cross3dgsPipelineTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun cross3dgsDefaultScheduleMatchesTrainingHorizonAndPaperEgSplatDefaults() {
+        val eg4k = Cross3dgsTrainer.resolveDefaultSchedule(totalIters = 4000, useInLoopGpuEgSplat = true)
+        assertEquals("maxSteps must match totalIters so means_lr decays to 0.01x", 4000, eg4k.maxSteps)
+        assertTrue("GPU EGSplat must be enabled", eg4k.enableEgSplatGpu)
+        assertEquals("Default egSupportMode must be auto (-1)", -1, eg4k.egSupportMode)
+        assertEquals(0.12f, eg4k.egLambdaPrior, 1e-6f)
+        assertEquals(0.12f, eg4k.egAnisotropyBeta, 1e-6f)
+        assertEquals(4.0f, eg4k.egAnisotropyKappa, 1e-6f)
+        assertEquals(0.06f, eg4k.egDepthTolScale, 1e-6f)
+        assertEquals(3000, eg4k.mcmcRefineStop)
+        assertEquals(200, eg4k.mcmcRefineEvery)
+        assertEquals("EGSplat refresh must run in lockstep with MCMC", eg4k.mcmcRefineEvery, eg4k.egSupportEvery)
+        assertEquals("Auto growth factor (0f) lets native trainer calibrate per view/init count", 0f, eg4k.mcmcGrowFactor, 1e-6f)
+        assertEquals(0.0015f, eg4k.mcmcOpacityDecay, 1e-6f)
+        assertTrue("Opacity decay must stop before refineStop so real surfaces recover full opacity", eg4k.mcmcOpacityDecayStop in eg4k.mcmcRefineStart until eg4k.mcmcRefineStop)
+        assertTrue(eg4k.mcmcRefineStart in 200..500)
+        assertTrue(eg4k.mcmcRefineStop > eg4k.mcmcRefineStart)
+
+        val plain4k = Cross3dgsTrainer.resolveDefaultSchedule(totalIters = 4000, useInLoopGpuEgSplat = false)
+        assertEquals("Non-EGSplat maxSteps must also match totalIters", 4000, plain4k.maxSteps)
+        assertTrue(!plain4k.enableEgSplatGpu)
+
+        val shortRun = Cross3dgsTrainer.resolveDefaultSchedule(totalIters = 1500, useInLoopGpuEgSplat = true)
+        assertEquals(1500, shortRun.maxSteps)
+        assertEquals(200, shortRun.mcmcRefineStart)
+        assertEquals(1125, shortRun.mcmcRefineStop)
+        assertEquals(150, shortRun.mcmcRefineEvery)
+        assertEquals(150, shortRun.egSupportEvery)
+
+        val telemetry = Cross3dgsTrainer.EgRunTelemetry(
+            initLogLine = "EGSplat init(mode=0/auto-sparse): views=18 masked=0(png=0) maxScale=0.058 valid=92% low=50% tau=(0.18,0.44) meanEta=0.64 cooldownEvery=50 rho=0.70 (40ms)",
+            lastLogLine = "EGSplat refresh@1950 n=52000 valid=88% low=52% tau=(0.16,0.42) meanEta=0.63 [attenuated=24200] (19ms)",
+            attenuatedPasses = 6,
+            lastAttenuatedCount = 24200,
+        )
+        val summary = Cross3dgsTrainer.formatEgSplatSummary(
+            telemetry = telemetry,
+            deadPruned = 8500,
+            resultMessage = "Finished 2000/2000 in 38.42 s; L1 0.031200, PSNR 26.842 dB",
+        )
+        assertTrue(summary.contains("EGSplat v4 (sparse Q20/50)"))
+        assertTrue(summary.contains("valid 88%"))
+        assertTrue(summary.contains("gated 52%"))
+        assertTrue(summary.contains("6× atten (24200)"))
+        assertTrue(summary.contains("-8500 dead"))
+        assertTrue(summary.contains("26.842 dB"))
+    }
+
+    @Test
+    fun laserInitDenseSorRemovesMidAirConfettiWhileKeepingDenseSurface() {
+        // Dense flat surface (1200 points on 20x20cm tabletop at z=0) + 120 isolated mid-air confetti points at z=+0.15..0.25m.
+        val surfCount = 1200
+        val airCount = 120
+        val total = surfCount + airCount
+        val xyz = FloatArray(total * 6)
+        val rgb = ByteArray(total * 3)
+        var idx = 0
+        for (iy in 0 until 30) {
+            for (ix in 0 until 40) {
+                xyz[idx * 6] = -0.10f + ix * 0.005f
+                xyz[idx * 6 + 1] = -0.075f + iy * 0.005f
+                xyz[idx * 6 + 2] = 0.0f
+                xyz[idx * 6 + 5] = 1.0f
+                rgb[idx * 3] = 180.toByte(); rgb[idx * 3 + 1] = 140.toByte(); rgb[idx * 3 + 2] = 90.toByte()
+                idx++
+            }
+        }
+        for (k in 0 until airCount) {
+            // Spread isolated confetti across empty air 15-35 cm above the surface.
+            xyz[idx * 6] = -0.18f + ((k * 37) % 100) * 0.0036f
+            xyz[idx * 6 + 1] = -0.18f + ((k * 53) % 100) * 0.0036f
+            xyz[idx * 6 + 2] = 0.14f + (k % 20) * 0.011f
+            xyz[idx * 6 + 5] = 1.0f
+            idx++
+        }
+        val raw = LaserMvsFusion.DenseCloud(xyz, rgb, total, true)
+        val clean = LaserInit.filterDenseOutliers(raw)
+        var surfKept = 0
+        var airKept = 0
+        for (i in 0 until clean.count) {
+            if (clean.xyzNxyz[i * 6 + 2] < 0.05f) surfKept++ else airKept++
+        }
+        assertTrue("Dense SOR must preserve >= 95% of real surface points, got $surfKept/$surfCount", surfKept >= 1140)
+        assertTrue("Dense SOR must strip >= 85% of isolated mid-air confetti, got $airKept/$airCount", airKept <= 18)
+    }
+
+    @Test
+    fun diffMvsBundledModelAssetsExistWithValidTfliteMagic() {
+        assertEquals(6, DiffMvsAssets.MODEL_FILES.size)
+        val assetsDir = File("src/main/assets/diffmvs")
+        assertTrue("Expected bundled CasDiffMVS assets dir at ${assetsDir.absolutePath}", assetsDir.isDirectory)
+        var totalBytes = 0L
+        for (name in DiffMvsAssets.MODEL_FILES) {
+            val f = File(assetsDir, name)
+            assertTrue("Missing CasDiffMVS TFLite model: $name", f.isFile && f.length() > 1024L)
+            val header = ByteArray(8)
+            f.inputStream().use { assertEquals(8, it.read(header)) }
+            val magic = String(header, 4, 4, Charsets.US_ASCII)
+            assertEquals("Expected TFL3 flatbuffer magic in $name", "TFL3", magic)
+            totalBytes += f.length()
+        }
+        assertTrue("Expected compact CasDiffMVS bundle (< 6 MB), got $totalBytes bytes", totalBytes in 2_000_000L..6_000_000L)
+    }
 }

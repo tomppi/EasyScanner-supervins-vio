@@ -46,11 +46,15 @@ void solveGyroscopeBias(map<double, ImageFrame> &all_image_frame, Vector3d* Bgs)
     for (int i = 0; i <= WINDOW_SIZE; i++)
         Bgs[i] += delta_bg;
 
-    //重新进行预积分测量值计算
+    //重新进行预积分测量值计算 (preserve calibrated linearized_ba prior instead of wiping to zero)
     for (frame_i = all_image_frame.begin(); next(frame_i) != all_image_frame.end( ); frame_i++)
     {
         frame_j = next(frame_i);
-        frame_j->second.pre_integration->repropagate(Vector3d::Zero(), Bgs[0]);
+        if (frame_j->second.pre_integration != nullptr)
+        {
+            const Vector3d keep_ba = frame_j->second.pre_integration->linearized_ba;
+            frame_j->second.pre_integration->repropagate(keep_ba, Bgs[0]);
+        }
     }
 }
 

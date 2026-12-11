@@ -24,6 +24,8 @@ internal object NativeLib {
 
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
+    @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
+    @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double): Boolean
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
     @JvmStatic external fun nativeVioLightGlueInit(libDir: String, modelPath: String): Int
     @JvmStatic external fun nativeVioLightGlueReady(): Boolean
@@ -34,10 +36,55 @@ internal object NativeLib {
     @JvmStatic external fun nativeLoopLightGlueInit(libDir: String, modelPath: String): Int
     @JvmStatic external fun nativeLoopLightGlueReady(): Boolean
     @JvmStatic external fun nativeLoopLightGlueMatch(kp0: FloatArray, d0: FloatArray, kp1: FloatArray, d1: FloatArray): IntArray?
+
+    // cvg/RaCo HTP-optimized variants (0=Fast Opt A, 1=Ranker Opt B, 2=Cov Opt C) & PoseLib LO-RANSAC (in libsupervins_jni.so).
+    @JvmStatic external fun nativeRaCoInit(libDir: String, modelPath: String): Int
+    @JvmStatic external fun nativeRaCoInitVariant(variant: Int, libDir: String, modelPath: String): Int
+    @JvmStatic external fun nativeRaCoReady(): Boolean
+    @JvmStatic external fun nativeRaCoVariantReady(variant: Int): Boolean
+    @JvmStatic external fun nativeRaCoBackend(): String
+    @JvmStatic external fun nativeRaCoVariantBackend(variant: Int): String
+    @JvmStatic external fun nativeRaCoRelease()
+    @JvmStatic external fun nativeRaCoDetectVariantYuv(
+        variant: Int,
+        y: ByteArray, u: ByteArray?, v: ByteArray?,
+        yStride: Int, uvStride: Int, uvPixStride: Int,
+        srcW: Int, srcH: Int, maxKp: Int,
+        extraKpsXY: FloatArray?, extraCount: Int, mergeMode: Int,
+    ): FloatArray?
+    @JvmStatic external fun nativeRaCoDetectVariantYuvCrop(
+        variant: Int,
+        y: ByteArray, u: ByteArray?, v: ByteArray?,
+        yStride: Int, uvStride: Int, uvPixStride: Int,
+        srcW: Int, srcH: Int, maxKp: Int,
+        extraKpsXY: FloatArray?, extraCount: Int, mergeMode: Int,
+        cropFrac: Float,
+    ): FloatArray?
+    @JvmStatic external fun nativeRaCoDetectRgb640(rgb640: ByteArray, maxKp: Int): FloatArray?
+    @JvmStatic external fun nativePoseLibVerifyMatches(
+        kp0: FloatArray, kp1: FloatArray, pairs: IntArray,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        dist4: DoubleArray?, ransacPx: Double,
+    ): FloatArray?
     @JvmStatic external fun nativeVioSetLoopClosure(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeVioSetImuAndLaserTrust(
+        handle: Long,
+        accScale: Float,
+        gyrScale: Float,
+        laserEnabled: Boolean,
+        laserSigmaMinMm: Float,
+        laserSigmaRel: Float,
+        laserHostRel: Float,
+        laserCauchyDelta: Float,
+    )
+    @JvmStatic external fun nativeVioSetStereoLkLevels(handle: Long, maxLevel: Int)
+    @JvmStatic external fun nativeVioSetStereoEpiPx(handle: Long, maxEpiPx: Float)
     @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
     @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
+    @JvmStatic external fun nativeVioSnapshotGlobalBa(handle: Long): Long
+    @JvmStatic external fun nativeGlobalBaSolveAndFree(snapHandle: Long, outMeta2: Array<String?>?): DoubleArray?
+    @JvmStatic external fun nativeGlobalBaFree(snapHandle: Long)
     @JvmStatic external fun nativeVioGetLoopEventsJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetLoopDiagJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetLoopTraceBytes(handle: Long): ByteArray?
@@ -76,17 +123,33 @@ internal object NativeLib {
         curSigmaPos: Double,
         outResult24: DoubleArray,
     ): Boolean
+    @JvmStatic external fun nativeVioImuTrustTuneRun(
+        handle: Long,
+        gtTs: DoubleArray,
+        gtXyz: DoubleArray,
+        curAccScale: Double,
+        curGyrScale: Double,
+        outResult22: DoubleArray,
+    ): Boolean
     @JvmStatic external fun nativeDownsampleGray(
         src: ByteArray, srcStride: Int, srcW: Int, srcH: Int,
         dst: ByteArray, dstW: Int, dstH: Int,
     ): Boolean
     @JvmStatic external fun nativeVioSetLaserBand(handle: Long, cx: Double, cy: Double, nx: Double, ny: Double, hw: Double, on: Boolean)
+    @JvmStatic external fun nativeVioSetObjectScanBox(
+        handle: Long,
+        wx: Double, wy: Double, wz: Double,
+        hx: Double, hy: Double, hz: Double,
+        yawRad: Double,
+        active: Boolean,
+    )
     @JvmStatic external fun nativeVioFeedLaserPoints(handle: Long, timestampSec: Double, xyzMm: FloatArray, count: Int)
     @JvmStatic external fun nativeVioCreate(configDir: String): Long
     @JvmStatic external fun nativeVioDestroy(handle: Long)
     @JvmStatic external fun nativeVioFeedImu(handle: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float, timestampSec: Double)
     @JvmStatic external fun nativeVioFeedFrame(
-        handle: Long, gray: ByteArray, timestampSec: Double, kp: FloatArray, desc: FloatArray,
+        handle: Long, gray: ByteArray, timestampSec: Double, cam0ReadoutSec: Double,
+        kp: FloatArray, desc: FloatArray, cov: FloatArray?,
     ): Boolean
     @JvmStatic external fun nativeVioInitialized(handle: Long): Boolean
     @JvmStatic external fun nativeVioInitReadyToMove(handle: Long): Boolean
@@ -104,19 +167,70 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
     @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
+    @JvmStatic external fun nativeVioSplatLockLoad(
+        handle: Long,
+        spHandle: Long,
+        plyPath: String,
+        sfmMapPath: String?,
+        kfC2ws16: FloatArray?,
+        kfKnorms4: FloatArray?,
+        numKf: Int,
+    ): Boolean
+    @JvmStatic external fun nativeVioSplatLockClear(handle: Long)
+    @JvmStatic external fun nativeVioSplatLockSetPeriodicRelock(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeVioSplatLockHotSwap(
+        handle: Long,
+        plyPath: String,
+        newKfC2ws16: FloatArray?,
+        newKfKnorms4: FloatArray?,
+        numNewKf: Int,
+    ): Boolean
+    @JvmStatic external fun nativeVioSplatLockGetStatus(handle: Long, out12: FloatArray): Boolean
+    @JvmStatic external fun nativeVioSplatLockGetAlignment(handle: Long, out16: DoubleArray): Boolean
+    @JvmStatic external fun nativeVioSplatLockSetLaserMask(
+        handle: Long,
+        pts640: FloatArray?,
+        nPts: Int,
+        cx: Double,
+        cy: Double,
+        nx: Double,
+        ny: Double,
+        hw: Double,
+        bandOn: Boolean,
+    )
+    @JvmStatic external fun nativeVioSplatLockGetPreview(handle: Long, outRgba: ByteArray, w: Int, h: Int, mode: Int): Boolean
+    @JvmStatic external fun nativeVioSplatLockSubmitYuv(
+        handle: Long,
+        y: ByteArray, u: ByteArray?, v: ByteArray?,
+        yStride: Int, uvStride: Int, uvPixStride: Int,
+        srcW: Int, srcH: Int,
+    )
+    @JvmStatic external fun nativeVioSplatLockFilterLaserPoints(
+        handle: Long,
+        c2wLive16: DoubleArray,
+        ptsCamMm: FloatArray,
+        count: Int,
+        maxDepthErrMm: Float,
+        outKeepMask: ByteArray,
+        outStats4: FloatArray,
+    ): Boolean
+    @JvmStatic external fun nativeVioSplatLockGetPoints(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
     @JvmStatic external fun nativeVioFeedStereoFrame(
         handle: Long,
-        gray0_640x480: ByteArray,
-        gray1_640x480: ByteArray,
+        gray0: ByteArray,
+        gray1: ByteArray,
         tsSec: Double,
         cam1DtSec: Double,
         cam1FxScale: Double,
         cam1FyScale: Double,
         cam1DCxPx: Double,
         cam1DCyPx: Double,
+        cam0ReadoutSec: Double,
+        cam1ReadoutSec: Double,
         kp: FloatArray,
         desc: FloatArray,
+        cov: FloatArray?,
     ): Boolean
 
     // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).

@@ -1,0 +1,58 @@
+#version 460
+// Pass: SH1 palette assignment WITHOUT `precise` - a measurement of what bit-identity costs (Phase 10).
+// palettegpu --kernel fast only: the compiler may fuse multiply-adds, so scores - and on near ties
+// labels - can differ from the CPU kernel's. Never used by PaletteAssignService or the hosts.
+//   Inputs:  points    - `count` SH1 vectors, 9 floats each (AoS), starting at point `base`
+//            centroids - splatcore::CentroidSoa: 9 rows of `stride` floats (dimension d of entry j
+//                        at d * stride + j), then the `stride` half squared norms (padding: +inf)
+//   Output:  labels    - one uint per point (index base + i): the entry with the smallest half_norm[j] - x.c_j,
+//                        lowest index on ties
+//   Sync:    the host writes points and centroids before the submit and reads labels after the
+//            fence; nothing inside the dispatch is shared, so there are no barriers.
+// The scores must equal the CPU kernel's bit for bit (core/src/palette.cpp): the same products,
+// summed as the same tree, with `precise` so no fused multiply-add changes a rounding. The point
+// lives in nine scalars, not an array (the Adreno 750 miscompiles per-invocation arrays, CLAUDE.md).
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Points { float points[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Centroids { float cents[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Labels { uint labels[]; };
+
+layout(push_constant) uniform Push {
+    uint base;    // first point of this dispatch in `points`
+    uint count;   // points in this dispatch
+    uint k;       // palette entries
+    uint stride;  // CentroidSoa::stride (k rounded up to a multiple of 8)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    const uint p = (pc.base + i) * 9u;
+    const float x0 = points[p + 0u], x1 = points[p + 1u], x2 = points[p + 2u];
+    const float x3 = points[p + 3u], x4 = points[p + 4u], x5 = points[p + 5u];
+    const float x6 = points[p + 6u], x7 = points[p + 7u], x8 = points[p + 8u];
+    const uint s = pc.stride;
+    const uint hn = 9u * s;
+    float best = uintBitsToFloat(0x7f800000u);  // +inf
+    uint best_j = 0u;
+    for (uint j = 0u; j < pc.k; ++j) {
+        float t0 = x0 * cents[j];
+        float t1 = x1 * cents[s + j];
+        float t2 = x2 * cents[2u * s + j];
+        float t3 = x3 * cents[3u * s + j];
+        float t4 = x4 * cents[4u * s + j];
+        float t5 = x5 * cents[5u * s + j];
+        float t6 = x6 * cents[6u * s + j];
+        float t7 = x7 * cents[7u * s + j];
+        float t8 = x8 * cents[8u * s + j];
+        float dot = ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7)) + t8;
+        float score = cents[hn + j] - dot;
+        if (score < best) {
+            best = score;
+            best_j = j;
+        }
+    }
+    labels[pc.base + i] = best_j;
+}

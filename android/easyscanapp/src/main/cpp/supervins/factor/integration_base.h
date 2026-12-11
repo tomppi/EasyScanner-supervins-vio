@@ -27,13 +27,22 @@ class IntegrationBase
           sum_dt{0.0}, delta_p{Eigen::Vector3d::Zero()}, delta_q{Eigen::Quaterniond::Identity()}, delta_v{Eigen::Vector3d::Zero()}
 
     {
+        refreshNoise();
+    }
+
+    void refreshNoise()
+    {
+        const double an = effectiveAccN();
+        const double gn = effectiveGyrN();
+        const double aw = effectiveAccW();
+        const double gw = effectiveGyrW();
         noise = Eigen::Matrix<double, 18, 18>::Zero();
-        noise.block<3, 3>(0, 0) =  (ACC_N * ACC_N) * Eigen::Matrix3d::Identity();
-        noise.block<3, 3>(3, 3) =  (GYR_N * GYR_N) * Eigen::Matrix3d::Identity();
-        noise.block<3, 3>(6, 6) =  (ACC_N * ACC_N) * Eigen::Matrix3d::Identity();
-        noise.block<3, 3>(9, 9) =  (GYR_N * GYR_N) * Eigen::Matrix3d::Identity();
-        noise.block<3, 3>(12, 12) =  (ACC_W * ACC_W) * Eigen::Matrix3d::Identity();
-        noise.block<3, 3>(15, 15) =  (GYR_W * GYR_W) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(0, 0) =  (an * an) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(3, 3) =  (gn * gn) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(6, 6) =  (an * an) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(9, 9) =  (gn * gn) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(12, 12) =  (aw * aw) * Eigen::Matrix3d::Identity();
+        noise.block<3, 3>(15, 15) =  (gw * gw) * Eigen::Matrix3d::Identity();
     }
 
     void push_back(double dt, const Eigen::Vector3d &acc, const Eigen::Vector3d &gyr)
@@ -46,6 +55,7 @@ class IntegrationBase
 
     void repropagate(const Eigen::Vector3d &_linearized_ba, const Eigen::Vector3d &_linearized_bg)
     {
+        refreshNoise();
         sum_dt = 0.0;
         acc_0 = linearized_acc;
         gyr_0 = linearized_gyr;
@@ -287,11 +297,15 @@ class IntegrationBase
             U.block<3, 3>(12, 9) = MatrixXd::Identity(3,3);
 
             // put outside
+            const double an = effectiveAccN();
+            const double gn = effectiveGyrN();
+            const double aw = effectiveAccW();
+            const double gw = effectiveGyrW();
             Eigen::Matrix<double, 12, 12> noise = Eigen::Matrix<double, 12, 12>::Zero();
-            noise.block<3, 3>(0, 0) =  (ACC_N * ACC_N) * Eigen::Matrix3d::Identity();
-            noise.block<3, 3>(3, 3) =  (GYR_N * GYR_N) * Eigen::Matrix3d::Identity();
-            noise.block<3, 3>(6, 6) =  (ACC_W * ACC_W) * Eigen::Matrix3d::Identity();
-            noise.block<3, 3>(9, 9) =  (GYR_W * GYR_W) * Eigen::Matrix3d::Identity();
+            noise.block<3, 3>(0, 0) =  (an * an) * Eigen::Matrix3d::Identity();
+            noise.block<3, 3>(3, 3) =  (gn * gn) * Eigen::Matrix3d::Identity();
+            noise.block<3, 3>(6, 6) =  (aw * aw) * Eigen::Matrix3d::Identity();
+            noise.block<3, 3>(9, 9) =  (gw * gw) * Eigen::Matrix3d::Identity();
 
             //write F directly
             MatrixXd F, V;

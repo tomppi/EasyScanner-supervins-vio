@@ -47,12 +47,22 @@ class SplatCaptureSession(
         val cameraIndex: Int = 0,
         val rigGroup: Int = -1,
         val focusDiopters: Float = Float.NaN,
+        val exposureNs: Long = 0L,
+        val iso: Int = 0,
+        val sharpness: Float = Float.NaN,
+        val pixelSmearPx: Float = Float.NaN,
+        val aeLocked: Boolean = false,
+        val captureSource: String = "hd_jpeg",
     )
 
     val photosDir = File(sessionDir, "splat_photos").apply { mkdirs() }
     val masksDir = File(sessionDir, "masks")
+    /** 3-ring + zenith dome coverage tracker centered on the scanned object. */
+    val dome = SplatDomeTracker()
     private val lock = Any()
     private val entries = ArrayList<Entry>()
+    private val capturedPrimaryPoses = ArrayList<RigidPose>()
+    private val acceptedSharpness = ArrayList<Float>()
     private var nextIndex: Int = 0
 
     @Volatile var paused: Boolean = false
@@ -63,6 +73,12 @@ class SplatCaptureSession(
     @Volatile var secondarySavedCount: Int = 0
         private set
     @Volatile var stereoMaskCount: Int = 0
+        private set
+    @Volatile var rejectedBlurryCount: Int = 0
+        private set
+    @Volatile var lastSharpness: Float = Float.NaN
+        private set
+    @Volatile var lastPixelSmearPx: Float = Float.NaN
         private set
     @Volatile var lastWidth: Int = 0
         private set
@@ -79,7 +95,12 @@ class SplatCaptureSession(
 
     /**
      * Returns true when a new high-resolution still should be triggered automatically.
-     * Enforces [minIntervalMs] and prevents overlapping still requests (with a 2.5 s timeout).
+     *
+     * Enforces:
+     * - [minIntervalMs] and non-overlapping in-flight window (`2.5 s` timeout),
+     * - AF settlement ([focusSettled]) and exposure-scaled motion-blur gating ([pixelSmearPx], [speedMS], [omegaDegS]),
+     * - 3D viewpoint novelty against **all** previously captured poses (when [dedupAllPoses] is true)
+     *   with optional distance-adaptive spacing around [targetDistM], preventing wasted duplicate shots.
      */
     fun shouldAutoCapture(
         nowMs: Long,
@@ -92,34 +113,43 @@ class SplatCaptureSession(
         omegaDegS: Double = Double.NaN,
         maxSpeedMS: Double = DEFAULT_MAX_SPEED_MS,
         maxOmegaDegS: Double = DEFAULT_MAX_OMEGA_DEG_S,
+        focusSettled: Boolean = true,
+        pixelSmearPx: Double = Double.NaN,
+        maxSmearPx: Double = DEFAULT_MAX_SMEAR_PX,
+        targetDistM: Double = Double.NaN,
+        dedupAllPoses: Boolean = true,
     ): Boolean = synchronized(lock) {
         if (paused || primarySavedCount >= maxPhotos) return false
         if (stillInFlightSinceMs > 0L && nowMs - stillInFlightSinceMs < STILL_TIMEOUT_MS) return false
         if (lastTriggerMs > 0L && nowMs - lastTriggerMs < minIntervalMs) return false
 
-        // Motion-blur gate: hold off triggering a high-res JPEG while the user is whipping the
-        // phone faster than maxSpeedMS / maxOmegaDegS, unless > 2x fallbackIntervalMs has elapsed
-        // since the last photo (so continuous smooth orbits never starve).
         val sinceLastMs = if (lastTriggerMs > 0L) (nowMs - lastTriggerMs) else Long.MAX_VALUE
-        if (primarySavedCount > 0 && sinceLastMs < fallbackIntervalMs * 2L) {
+        // Focus-settled & motion-blur gate: hold off triggering while AF is hunting or pixel smear /
+        // camera speed exceeds thresholds, unless > 2.5x fallbackIntervalMs has elapsed so smooth
+        // continuous orbits never starve.
+        if (primarySavedCount > 0 && sinceLastMs < (fallbackIntervalMs * 5L) / 2L) {
+            if (!focusSettled) return false
+            val tooMuchSmear = pixelSmearPx.isFinite() && maxSmearPx.isFinite() && maxSmearPx > 0.0 && pixelSmearPx > maxSmearPx
             val tooFastLin = speedMS.isFinite() && speedMS > maxSpeedMS
             val tooFastRot = omegaDegS.isFinite() && omegaDegS > maxOmegaDegS
-            if (tooFastLin || tooFastRot) return false
+            if (tooMuchSmear || tooFastLin || tooFastRot) return false
+        }
+
+        val effMinDistM = if (targetDistM.isFinite() && targetDistM > 0.10) {
+            computeAdaptiveMinDistM(targetDistM, targetAngleDeg = minRotDeg)
+        } else {
+            minDistM
         }
 
         val prev = lastCapturedPose
         val trigger = when {
-            primarySavedCount == 0 && lastTriggerMs == 0L -> true
+            primarySavedCount == 0 && lastTriggerMs == 0L -> focusSettled || sinceLastMs >= fallbackIntervalMs
             pose != null && prev != null -> {
-                val c0 = prev.cameraCentre()
-                val c1 = pose.cameraCentre()
-                val dist = sqrt(
-                    (c1[0] - c0[0]) * (c1[0] - c0[0]) +
-                        (c1[1] - c0[1]) * (c1[1] - c0[1]) +
-                        (c1[2] - c0[2]) * (c1[2] - c0[2]),
-                )
-                val rotDeg = rotationAngleDeg(prev.r, pose.r)
-                dist >= minDistM || rotDeg >= minRotDeg
+                if (dedupAllPoses && capturedPrimaryPoses.isNotEmpty()) {
+                    isNovelPose(pose, capturedPrimaryPoses, effMinDistM, minRotDeg)
+                } else {
+                    poseSeparated(pose, prev, effMinDistM, minRotDeg)
+                }
             }
             else -> nowMs - lastTriggerMs >= fallbackIntervalMs
         }
@@ -128,6 +158,34 @@ class SplatCaptureSession(
             stillInFlightSinceMs = nowMs
         }
         trigger
+    }
+
+    /**
+     * Checks whether an auto-captured frame's sharpness is severely below the session's rolling
+     * median sharpness (`< ratio * median`, once >= 3 sharp shots establish the scene baseline).
+     * Manual snaps are never rejected.
+     */
+    fun shouldRejectForBlur(
+        sharpness: Float,
+        isManual: Boolean = false,
+        minRelativeRatio: Float = DEFAULT_MIN_SHARPNESS_RATIO,
+    ): Boolean = synchronized(lock) {
+        if (isManual || !sharpness.isFinite() || sharpness <= 0f) return false
+        if (acceptedSharpness.size < 3) return false
+        val sorted = acceptedSharpness.sorted()
+        val median = sorted[sorted.size / 2]
+        if (median <= 0f) return false
+        val reject = sharpness < median * minRelativeRatio
+        if (reject) {
+            rejectedBlurryCount++
+            stillInFlightSinceMs = 0L
+        }
+        reject
+    }
+
+    fun noteBlurryRejected() = synchronized(lock) {
+        rejectedBlurryCount++
+        stillInFlightSinceMs = 0L
     }
 
     /** Marks a manual snap request in flight so auto-capture waits for it to finish. */
@@ -175,7 +233,13 @@ class SplatCaptureSession(
 
         val poseCopy = vioPose16?.takeIf { it.size == 16 }?.copyOf()
         val omegaCopy = omegaCam?.takeIf { it.size == 3 && it.all(Float::isFinite) }?.copyOf()
-        val focusCopy = if (focusDiopters.isFinite() && focusDiopters >= 0f) focusDiopters else Float.NaN
+        val effFocus = if (focusDiopters.isFinite() && focusDiopters >= 0f) {
+            focusDiopters
+        } else if (still.focusDiopters.isFinite() && still.focusDiopters >= 0f) {
+            still.focusDiopters
+        } else {
+            Float.NaN
+        }
         val entry = Entry(
             file = "splat_photos/$name",
             timestampNs = still.timestampNs,
@@ -186,8 +250,15 @@ class SplatCaptureSession(
             omegaCam = omegaCopy,
             cameraIndex = camIdx,
             rigGroup = still.rigGroup,
-            focusDiopters = focusCopy,
+            focusDiopters = effFocus,
+            exposureNs = still.exposureNs.coerceAtLeast(0L),
+            iso = still.iso.coerceAtLeast(0),
+            sharpness = still.sharpness,
+            pixelSmearPx = still.pixelSmearPx,
+            aeLocked = still.aeLocked,
+            captureSource = still.captureSource,
         )
+        val parsedPose = if (camIdx == 0) poseCopy?.let { RigidPose.fromRowMajor16(it, 1.0) } else null
         synchronized(lock) {
             entries.add(entry)
             savedCount = entries.size
@@ -195,12 +266,24 @@ class SplatCaptureSession(
                 primarySavedCount++
                 lastWidth = still.width
                 lastHeight = still.height
-                poseCopy?.let { RigidPose.fromRowMajor16(it, 1.0) }?.let { lastCapturedPose = it }
+                if (still.sharpness.isFinite() && still.sharpness > 0f) {
+                    lastSharpness = still.sharpness
+                    acceptedSharpness.add(still.sharpness)
+                    if (acceptedSharpness.size > 24) acceptedSharpness.removeAt(0)
+                }
+                if (still.pixelSmearPx.isFinite()) lastPixelSmearPx = still.pixelSmearPx
+                if (parsedPose != null) {
+                    lastCapturedPose = parsedPose
+                    capturedPrimaryPoses.add(parsedPose)
+                }
             } else {
                 secondarySavedCount++
                 lastUwWidth = still.width
                 lastUwHeight = still.height
             }
+        }
+        if (parsedPose != null) {
+            dome.updateFromPose(parsedPose, recordShot = true, focusDiopters = effFocus)
         }
         return entry
     }
@@ -247,6 +330,17 @@ class SplatCaptureSession(
         sb.append("  \"height\": ").append(lastHeight).append(",\n")
         sb.append("  \"photo_count\": ").append(snap.size).append(",\n")
         sb.append("  \"tracking_mode\": ").append(esc(trackingMode)).append(",\n")
+        val domeCov = dome.coveredCount()
+        if (domeCov > 0) {
+            sb.append("  \"dome_covered_cells\": ").append(domeCov).append(",\n")
+            sb.append("  \"dome_total_cells\": ").append(SplatDomeTracker.TOTAL_CELLS).append(",\n")
+        }
+        if (rejectedBlurryCount > 0) {
+            sb.append("  \"rejected_blurry\": ").append(rejectedBlurryCount).append(",\n")
+        }
+        if (snap.any { it.aeLocked }) {
+            sb.append("  \"photometry_locked\": true,\n")
+        }
         if (focusModel != null && focusModel.refDiopters.isFinite() && focusModel.refDiopters >= 0.0) {
             sb.append("  \"focus_ref_d\": ").append(String.format(Locale.US, "%.4f", focusModel.refDiopters)).append(",\n")
         }
@@ -325,6 +419,24 @@ class SplatCaptureSession(
             if (e.rollingShutterSkewNs > 0L) {
                 sb.append("\"rolling_shutter_skew_ns\": ").append(e.rollingShutterSkewNs).append(", ")
             }
+            if (e.exposureNs > 0L) {
+                sb.append("\"exposure_ns\": ").append(e.exposureNs).append(", ")
+            }
+            if (e.iso > 0) {
+                sb.append("\"iso\": ").append(e.iso).append(", ")
+            }
+            if (e.sharpness.isFinite() && e.sharpness > 0f) {
+                sb.append("\"sharpness\": ").append(String.format(Locale.US, "%.2f", e.sharpness)).append(", ")
+            }
+            if (e.pixelSmearPx.isFinite()) {
+                sb.append("\"pixel_smear_px\": ").append(String.format(Locale.US, "%.2f", e.pixelSmearPx)).append(", ")
+            }
+            if (e.aeLocked) {
+                sb.append("\"ae_locked\": true, ")
+            }
+            if (e.captureSource.isNotEmpty() && e.captureSource != "hd_jpeg") {
+                sb.append("\"capture_source\": ").append(esc(e.captureSource)).append(", ")
+            }
             val om = e.omegaCam
             if (om != null && om.size == 3) {
                 sb.append("\"omega_cam\": [")
@@ -347,6 +459,30 @@ class SplatCaptureSession(
         return out
     }
 
+    private fun poseSeparated(a: RigidPose, b: RigidPose, minDistM: Double, minRotDeg: Double): Boolean {
+        val c0 = b.cameraCentre()
+        val c1 = a.cameraCentre()
+        val dx = c1[0] - c0[0]
+        val dy = c1[1] - c0[1]
+        val dz = c1[2] - c0[2]
+        val dist = sqrt(dx * dx + dy * dy + dz * dz)
+        if (dist >= minDistM) return true
+        return rotationAngleDeg(b.r, a.r) >= minRotDeg
+    }
+
+    /** True iff [candidate] is separated by >= [minDistM] OR >= [minRotDeg] from EVERY pose in [existing]. */
+    private fun isNovelPose(
+        candidate: RigidPose,
+        existing: List<RigidPose>,
+        minDistM: Double,
+        minRotDeg: Double,
+    ): Boolean {
+        for (i in existing.indices) {
+            if (!poseSeparated(candidate, existing[i], minDistM, minRotDeg)) return false
+        }
+        return true
+    }
+
     private fun rotationAngleDeg(ra: DoubleArray, rb: DoubleArray): Double {
         var tr = 0.0
         for (i in 0 until 9) tr += ra[i] * rb[i]
@@ -355,13 +491,27 @@ class SplatCaptureSession(
 
     companion object {
         const val MANIFEST_NAME = "splat_session.json"
-        const val DEFAULT_MAX_PHOTOS = 80
+        const val DEFAULT_MAX_PHOTOS = 120
         const val DEFAULT_MIN_DIST_M = 0.045
-        const val DEFAULT_MIN_ROT_DEG = 9.0
+        const val DEFAULT_MIN_ROT_DEG = 10.0
         const val DEFAULT_FALLBACK_INTERVAL_MS = 950L
         const val DEFAULT_MIN_INTERVAL_MS = 380L
         const val DEFAULT_MAX_SPEED_MS = 0.20
         const val DEFAULT_MAX_OMEGA_DEG_S = 25.0
+        const val DEFAULT_MAX_SMEAR_PX = 1.5
+        const val DEFAULT_MIN_SHARPNESS_RATIO = 0.32f
         private const val STILL_TIMEOUT_MS = 2500L
+
+        /**
+         * Distance-adaptive chord spacing around a subject at [targetDistM] metres:
+         * `chord = 2 * d * sin(angle / 2)`, clamped to `[3.5 cm, 35 cm]` so tabletop parts
+         * get crisp dense spacing while larger objects/scenes don't exhaust photo budget early.
+         */
+        fun computeAdaptiveMinDistM(targetDistM: Double, targetAngleDeg: Double = DEFAULT_MIN_ROT_DEG): Double {
+            if (!targetDistM.isFinite() || targetDistM <= 0.05) return DEFAULT_MIN_DIST_M
+            val angRad = Math.toRadians(targetAngleDeg.coerceIn(4.0, 30.0))
+            val chord = 2.0 * targetDistM * kotlin.math.sin(angRad * 0.5)
+            return chord.coerceIn(0.035, 0.35)
+        }
     }
 }

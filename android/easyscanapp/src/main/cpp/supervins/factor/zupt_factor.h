@@ -129,6 +129,40 @@ class BiasContinuityFactor : public ceres::SizedCostFunction<6, 9, 9> {
 };
 
 /**
+ * Gentle soft prior on para_SpeedBias[0].ba (indices 3..5) around prior_ba_ (or 0).
+ *
+ * Added ONLY to the live Ceres Problem (never to MarginalizationInfo so it never double-counts
+ * or locks ba across slides). Eliminates the unobservable (gravity-tilt, ba) near-nullspace
+ * during stationary / low-rotation windows (lifting min Hessian eigenvalues ~7000x) while staying
+ * weak enough (sigma = 0.35 m/s^2) that real motion freely solves true ~0.1-0.2 m/s^2 MEMS bias.
+ */
+class AccelBiasPriorFactor : public ceres::SizedCostFunction<3, 9> {
+  public:
+    AccelBiasPriorFactor(const Eigen::Vector3d &prior_ba, double sigma_ba = 0.35)
+        : prior_ba_(prior_ba.allFinite() ? prior_ba : Eigen::Vector3d::Zero()),
+          inv_sigma_(1.0 / std::max(0.05, sigma_ba)) {}
+
+    bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const override {
+        const double *sb = parameters[0];
+        residuals[0] = (sb[3] - prior_ba_.x()) * inv_sigma_;
+        residuals[1] = (sb[4] - prior_ba_.y()) * inv_sigma_;
+        residuals[2] = (sb[5] - prior_ba_.z()) * inv_sigma_;
+        if (jacobians && jacobians[0]) {
+            Eigen::Map<Eigen::Matrix<double, 3, 9, Eigen::RowMajor>> J(jacobians[0]);
+            J.setZero();
+            J(0, 3) = inv_sigma_;
+            J(1, 4) = inv_sigma_;
+            J(2, 5) = inv_sigma_;
+        }
+        return true;
+    }
+
+  private:
+    Eigen::Vector3d prior_ba_;
+    double inv_sigma_;
+};
+
+/**
  * Runtime-configurable ZUPT thresholds & factor weights (loaded from files/zupt_calib.json
  * after the 5-cycle Hold-Still vs Very-Slow-Creep calibration, or handheld-safe defaults).
  *

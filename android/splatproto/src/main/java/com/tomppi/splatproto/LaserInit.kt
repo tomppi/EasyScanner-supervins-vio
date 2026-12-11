@@ -106,9 +106,10 @@ object LaserInit {
             LaserMvsFusion.filterLaserFramesByMasks(scaledFrames, maskViews, intr, pointScale = invScale).first
         } else scaledFrames
 
-        val dense = if (rawDense != null && maskViews.isNotEmpty() && intr != null) {
+        val maskedDense = if (rawDense != null && maskViews.isNotEmpty() && intr != null) {
             LaserMvsFusion.filterByMasks(scan, rawDense, primaryPoses, intr, scale = 1.0, preloadedViews = maskViews).first
         } else rawDense
+        val dense = maskedDense?.let { filterDenseOutliers(it) }
 
         val sparse = if (rawSparse != null && maskViews.isNotEmpty() && intr != null) {
             LaserMvsFusion.filterByMasks(scan, rawSparse, primaryPoses, intr, scale = 1.0, preloadedViews = maskViews).first
@@ -505,5 +506,105 @@ object LaserInit {
     internal fun logit(alpha: Float): Float {
         val a = alpha.coerceIn(1e-3f, 1f - 1e-3f)
         return ln(a / (1f - a))
+    }
+
+    /**
+     * Adaptive 3D voxel-neighborhood density filter (SOR) for raw dense MVS clouds.
+     *
+     * PatchMatch MVS on dim/grainy or transparent-object scans can emit thousands of isolated
+     * mid-air confetti points around the object. Real reconstructed surfaces have ~50-100x higher
+     * 3x3x3-voxel neighborhood density than isolated air confetti; dropping points below 6% of the
+     * median local density strips MVS confetti before Cross3DGS initialization AND keeps the
+     * EGSplat geometric scaffold clean so empty air stays empty.
+     */
+    internal fun filterDenseOutliers(cloud: LaserMvsFusion.DenseCloud): LaserMvsFusion.DenseCloud {
+        val n = cloud.count
+        if (n < 1_000) return cloud
+        val span = LaserMvsFusion.robustSpanMetres(cloud, emptyList())
+        if (!span.isFinite() || span <= 1e-4) return cloud
+        val cell = (span / 25.0).coerceIn(0.006, 0.04)
+        val invCell = 1.0 / cell
+
+        fun packKey(ix: Int, iy: Int, iz: Int): Long =
+            ((ix.toLong() and 0x1FFFFFL) shl 42) or
+                ((iy.toLong() and 0x1FFFFFL) shl 21) or
+                (iz.toLong() and 0x1FFFFFL)
+
+        val grid = HashMap<Long, Int>(min(n, 65_536))
+        val cxs = IntArray(n)
+        val cys = IntArray(n)
+        val czs = IntArray(n)
+        for (i in 0 until n) {
+            val x = cloud.xyzNxyz[i * 6]
+            val y = cloud.xyzNxyz[i * 6 + 1]
+            val z = cloud.xyzNxyz[i * 6 + 2]
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) {
+                cxs[i] = Int.MIN_VALUE
+                continue
+            }
+            val ix = kotlin.math.floor(x * invCell).toInt()
+            val iy = kotlin.math.floor(y * invCell).toInt()
+            val iz = kotlin.math.floor(z * invCell).toInt()
+            cxs[i] = ix; cys[i] = iy; czs[i] = iz
+            val key = packKey(ix, iy, iz)
+            grid[key] = (grid[key] ?: 0) + 1
+        }
+
+        val nbrCounts = IntArray(n)
+        val sampleStep = max(1, n / 4096)
+        val sample = IntArray((n + sampleStep - 1) / sampleStep)
+        var sIdx = 0
+        for (i in 0 until n) {
+            val ix = cxs[i]
+            if (ix == Int.MIN_VALUE) continue
+            val iy = cys[i]
+            val iz = czs[i]
+            var tot = 0
+            for (dx in -1..1) {
+                for (dy in -1..1) {
+                    for (dz in -1..1) {
+                        tot += grid[packKey(ix + dx, iy + dy, iz + dz)] ?: 0
+                    }
+                }
+            }
+            nbrCounts[i] = tot
+            if (i % sampleStep == 0 && sIdx < sample.size) {
+                sample[sIdx++] = tot
+            }
+        }
+        if (sIdx < 16) return cloud
+        sample.sort(0, sIdx)
+        val med = sample[sIdx / 2]
+        val thresh = max(8, (0.06 * med).roundToInt())
+
+        var kept = 0
+        for (i in 0 until n) {
+            if (nbrCounts[i] >= thresh) kept++
+        }
+        // Safety rail: never discard more than two thirds of a legitimately sparse cloud.
+        if (kept >= n || kept < max(200, n / 3)) return cloud
+
+        val outXyz = FloatArray(kept * 6)
+        val outRgb = ByteArray(kept * 3)
+        var dst = 0
+        for (i in 0 until n) {
+            if (nbrCounts[i] < thresh) continue
+            System.arraycopy(cloud.xyzNxyz, i * 6, outXyz, dst * 6, 6)
+            outRgb[dst * 3] = cloud.rgb[i * 3]
+            outRgb[dst * 3 + 1] = cloud.rgb[i * 3 + 1]
+            outRgb[dst * 3 + 2] = cloud.rgb[i * 3 + 2]
+            dst++
+        }
+        runCatching {
+            Log.i(
+                TAG,
+                String.format(
+                    java.util.Locale.US,
+                    "dense SOR kept %d/%d (%.1f%%, cell=%.1fmm, med=%d, thresh=%d)",
+                    kept, n, kept * 100.0 / n, cell * 1000.0, med, thresh,
+                ),
+            )
+        }
+        return LaserMvsFusion.DenseCloud(outXyz, outRgb, kept, cloud.hasNormals)
     }
 }

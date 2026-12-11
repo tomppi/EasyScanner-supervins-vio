@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.5.0] - 2026-12-11
+
+### Added
+- **RaCo-C NPU Frontend, Anisotropic Covariance & 3-Pillar RaCo Integration (`raco_tflite.cpp`, `RaCoFrontend`, `RaCoCovarianceMath`, `raco_object_roi.h`, `NeuralFeatureBridge`)**:
+  - Added Hexagon HTP W8A16 RaCo-C keypoint/covariance detection + `xfeat_desc` descriptors across live SuperVINS VIO, offline Splat SfM/BA (`features.cpp`, `sfm.cpp`, `ba.cpp` with eigen-clamped 2×2 Cholesky covariance whitening), and a **3D-Scan-Box RaCo Feature Quota** prioritizing tracks on the scanned object.
+  - Added **Offline Global 6-DoF RaCo-C + LighterGlue Bundle Adjustment** (`offline_global_raco_ba.h`) with Sparse Schur-Complement LM, PoseLib 5-pt LO-RANSAC pair verification, anisotropic RaCo covariance, relative VIO odometry & gravity priors, 2-World fixed-anchor pinning, and full 6-DoF SE(3) quaternion SLERP trajectory polishing (`VioLoopTrajectoryPolisher`) across Laser-Only, Fusion, and Splat finish paths.
+- **Fast Schur-Complement VIO Backend, Rolling-Shutter Stereo & IMU Trust Calibration (`fast_schur_lm.h`, `ImuTrustCalibration`, `imu_trust_autotune.h`, `RigCalibrationWriter`)**:
+  - Replaced heavy live sliding-window Ceres solves with a dedicated custom **Fast Schur-Complement LM** solver featuring Triggs/Huber robust loss and LITTLE-core offloading.
+  - Unified canonical `960×720` stereo intrinsics & PyrLK resolution, enabled per-row rolling-shutter compensation, added central-FOV Ultrawide feature cropping, exposed `STEREO_LK_LEVELS` and stereo epipolar tolerances in Settings, tightened laser-depth factors (`laser_depth_factor.h`), and added guided known-distance **IMU Trust Calibration**.
+- **2-World Splat World Lock, Native PocketSplat Vulkan Viewer & ReSplat/DiffMVS (`splat_lock_engine.cpp`, `splat_lock_vulkan.cpp`, `android/pocketsplat`, `resplat`, `diffmvs.cpp`, `thirdparty/poselib`)**:
+  - Added zero-stall **2-World Splat World Lock** with pose-guided 64-D XFeat Mutual-NN SfM anchor snapping, Vulkan Gaussian render-and-match, cross-world loop closure & drift recovery, and a Settings toggle for 2-World loop closure.
+  - Replaced the legacy WebView (`aholo`) splat viewer with the native Vulkan **PocketSplat** renderer (`SplatViewerActivity`), integrated **PoseLib** LO-RANSAC, **DiffMVS** dense stereo, **ReSplat** Vulkan live refinement, and dome-guided lucky-frame Splat capture (`SplatDomeTracker`, `SplatLuckyFrameSelector`).
+- **Auto Laser Plane Quality Diagnostics, Live Depth-Bin HUD & Post-Global-BA 3-DoF Self-Calibration (`AutoLaserPlane`, `VioSurfaceLaserCalibrator`, `VioLaserPlaneRefiner`, `OverlayView`, `LaserOnlyExporter`, `CalibrationActivity`)**:
+  - Exposed live and persisted plane quality grading (`GOOD` / `FAIR` / `BAD`), baseline/yaw/roll geometry, tangent-plane Fisher uncertainties (`σYaw`, `σRoll`, `@30cm ±mm`), near/mid/far depth-third bias, vertical stripe span, weak-metric hints, and a 22-bin (`12–56 cm`) depth-coverage bar on the Refit HUD and Calibration Diagnostics screen.
+  - Added orientation-balanced dual-phase multi-view voxel planarity **Post-Global-BA 3-DoF Laser Plane Self-Calibration** (`VioLaserPlaneRefiner.refinePostGlobalBa`).
+
+### Fixed
+- **VIO Tracking & Calibration Bugs**: Removed hidden double-scaled IMU acceleration weighting, resolved duplicate tracking/loop-closure conflicts, and fixed `VioSurfaceLaserCalibrator` live `zSpanMm` reporting (`Z90 − Z10`).
+- **Stale Board Plane Guard (`LaserOnlyExporter`)**: Verified whether `laser_plane.json` was actually active (and matches recorded laser points within `1.5° / 3 mm`) so a stale `laser_plane.json` on disk no longer blocks auto-plane self-calibration; updated `hybrid.json` to record `files/auto_laser_plane.json` when auto-plane is active.
+
 ## [1.4.1] - 2026-12-08
 
 ### Fixed

@@ -57,4 +57,92 @@
         <item>green</item>
         <item>auto</item>
     </string-array>
+
+    <string-array name="vio_acc_noise_scale_labels">
+        <item>Calibrated (30 cm ChArUco)</item>
+        <item>Raw Kalibr floor (1.0× — ~0.045 m/s²)</item>
+        <item>Tight (2.0× — ~0.09 m/s²)</item>
+        <item>Balanced / stereo+laser lead (3.0× — ~0.13 m/s², default)</item>
+        <item>Soft / vision+laser lead (5.0× — ~0.22 m/s²)</item>
+        <item>Very soft (8.0× — ~0.35 m/s²)</item>
+        <item>Minimal accel weight (12.0× — ~0.53 m/s²)</item>
+    </string-array>
+    <string-array name="vio_acc_noise_scale_values">
+        <item>calibrated</item>
+        <item>1.0</item>
+        <item>2.0</item>
+        <item>3.0</item>
+        <item>5.0</item>
+        <item>8.0</item>
+        <item>12.0</item>
+    </string-array>
+
+    <string-array name="vio_gyr_noise_scale_labels">
+        <item>Extra tight (0.6×)</item>
+        <item>Calibrated (1.0×, default)</item>
+        <item>Balanced (1.5×)</item>
+        <item>Soft (2.5×)</item>
+        <item>Very soft (4.0×)</item>
+    </string-array>
+    <string-array name="vio_gyr_noise_scale_values">
+        <item>0.6</item>
+        <item>1.0</item>
+        <item>1.5</item>
+        <item>2.5</item>
+        <item>4.0</item>
+    </string-array>
+
+    <string-array name="vio_laser_depth_trust_labels">
+        <item>Off (ignore laser depth in VIO)</item>
+        <item>Conservative (18 mm / 5.0%, legacy)</item>
+        <item>Tight (5 mm / 1.8%, default)</item>
+        <item>Very tight (3 mm / 1.0%)</item>
+    </string-array>
+    <string-array name="vio_laser_depth_trust_values">
+        <item>off</item>
+        <item>conservative</item>
+        <item>tight</item>
+        <item>very_tight</item>
+    </string-array>
+
+    <string-array name="vio_stereo_lk_levels_labels">
+        <item>1 (2 levels · fastest, ±20–30 px)</item>
+        <item>2 (3 levels · balanced, ±40–60 px, default)</item>
+        <item>3 (4 levels · macro/close-up, ±80–120 px)</item>
+        <item>4 (5 levels · max range, ±160+ px)</item>
+    </string-array>
+    <string-array name="vio_stereo_lk_levels_values">
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </string-array>
+
+    <string-array name="vio_uw_fov_crop_labels">
+        <item>Full Ultrawide (~103° HFOV, default)</item>
+        <item>90° HFOV (1.27× sharper · ~53% stereo overlap)</item>
+        <item>80° HFOV (1.51× sharper · ~76% stereo overlap)</item>
+        <item>72° HFOV (Wide match · ~95% stereo overlap)</item>
+    </string-array>
+    <string-array name="vio_uw_fov_crop_values">
+        <item>1.0</item>
+        <item>0.79</item>
+        <item>0.66</item>
+        <item>0.58</item>
+    </string-array>
+
+    <string-array name="vio_stereo_epi_px_labels">
+        <item>1.8 px (strict · 1.2 px @ 640×480)</item>
+        <item>2.5 px (tight · 1.7 px @ 640×480)</item>
+        <item>3.0 px (balanced · 2.0 px @ 640×480, default)</item>
+        <item>4.0 px (relaxed · 2.7 px @ 640×480)</item>
+        <item>5.0 px (wide VCM tolerance · 3.3 px @ 640×480)</item>
+    </string-array>
+    <string-array name="vio_stereo_epi_px_values">
+        <item>1.8</item>
+        <item>2.5</item>
+        <item>3.0</item>
+        <item>4.0</item>
+        <item>5.0</item>
+    </string-array>
 </resources>

@@ -1,0 +1,110 @@
+#version 450
+// Forward antialiased 3DGS tile rasterizer matching gsplat v1.5.3 bit-for-bit.
+// 16x16 workgroup = 1 thread per pixel, cooperative shared-memory batching of 64 Gaussians.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct VkProjG {
+    vec4 uv_conxy;    // (u, v, con_x, con_y)
+    vec4 conz_a_rg;   // (con_z, alpha_eff, r, g)
+    vec4 b_pad;       // (b, 0, 0, 0)
+};
+
+layout(std430, binding = 0) readonly buffer ProjBuf {
+    VkProjG proj[];
+};
+
+layout(std430, binding = 1) readonly buffer IdxBuf {
+    int tile_indices[];
+};
+
+layout(std430, binding = 2) readonly buffer RangeBuf {
+    uvec2 tile_ranges[]; // (offset, count) per tile
+};
+
+layout(std430, binding = 3) writeonly buffer OutRgbBuf {
+    float out_rgb[]; // [H * W * 3]
+};
+
+layout(push_constant) uniform Params {
+    uint H;
+    uint W;
+    uint tiles_x;
+    uint tiles_y;
+} pc;
+
+const uint BATCH = 64u;
+shared vec4 s_uvc[BATCH];
+shared vec4 s_car[BATCH];
+shared float s_b[BATCH];
+shared uint s_active;
+
+void main() {
+    uint tx = gl_WorkGroupID.x;
+    uint ty = gl_WorkGroupID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = ly * 16u + lx;
+    uint x = tx * 16u + lx;
+    uint y = ty * 16u + ly;
+    bool inside = (x < pc.W && y < pc.H);
+
+    uint tid = ty * pc.tiles_x + tx;
+    uvec2 rng = tile_ranges[tid];
+    uint start = rng.x;
+    uint count = rng.y;
+
+    float px = float(x) + 0.5;
+    float py = float(y) + 0.5;
+    float T = 1.0;
+    float ar = 0.0, ag = 0.0, ab = 0.0;
+    bool done = !inside;
+
+    for (uint off = 0u; off < count; off += BATCH) {
+        if (lid == 0u) s_active = 0u;
+        barrier();
+        if (!done) atomicOr(s_active, 1u);
+        barrier();
+        if (s_active == 0u) break;
+
+        uint n = min(BATCH, count - off);
+        if (lid < n) {
+            int gi = tile_indices[start + off + lid];
+            VkProjG g = proj[gi];
+            s_uvc[lid] = g.uv_conxy;
+            s_car[lid] = g.conz_a_rg;
+            s_b[lid] = g.b_pad.x;
+        }
+        barrier();
+
+        if (!done) {
+            for (uint k = 0u; k < n; ++k) {
+                vec4 uvc = s_uvc[k];
+                vec4 car = s_car[k];
+                float dx = px - uvc.x;
+                float dy = py - uvc.y;
+                float power = -0.5 * (uvc.z * dx * dx + 2.0 * uvc.w * dx * dy + car.x * dy * dy);
+                if (power > 0.0 || power < -9.0) continue;
+                float alpha = min(0.999, car.y * exp(power));
+                if (alpha < (1.0 / 255.0)) continue;
+                float wt = T * alpha;
+                ar = fma(wt, car.z, ar);
+                ag = fma(wt, car.w, ag);
+                ab = fma(wt, s_b[k], ab);
+                T *= (1.0 - alpha);
+                if (T < 1.0e-4) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (inside) {
+        uint pidx = (y * pc.W + x) * 3u;
+        out_rgb[pidx + 0u] = ar;
+        out_rgb[pidx + 1u] = ag;
+        out_rgb[pidx + 2u] = ab;
+    }
+}

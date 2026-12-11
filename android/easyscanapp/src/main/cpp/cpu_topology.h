@@ -25,10 +25,12 @@
 namespace supervins {
 
 enum class CpuCluster {
-  LITTLE,   // Efficiency cores (e.g. cpu0..2 Cortex-A510 on Snapdragon 8 Gen 2)
-  BIG,      // Performance cluster (e.g. cpu3..6 Cortex-A715/A710 on Snapdragon 8 Gen 2)
-  PRIME,    // Highest-clock single/prime cluster (e.g. cpu7 Cortex-X3 on Snapdragon 8 Gen 2)
-  FAST_ALL  // All non-LITTLE cores (BIG + PRIME)
+  LITTLE,        // Efficiency cores (e.g. cpu0..2 Cortex-A510 on Snapdragon 8 Gen 2)
+  BIG,           // All performance cores (e.g. cpu3..6 Cortex-A715/A710 on Snapdragon 8 Gen 2)
+  BIG_DEDICATED, // Single dedicated high-IPC BIG core (e.g. cpu3 Cortex-A715) for vio-vis
+  BIG_POOL,      // Remaining BIG cores (e.g. cpu4..6) for 3-thread Ceres BA
+  PRIME,         // Highest-clock single/prime cluster (e.g. cpu7 Cortex-X3 on Snapdragon 8 Gen 2)
+  FAST_ALL       // All non-LITTLE cores (BIG + PRIME)
 };
 
 struct CpuTopology {
@@ -144,6 +146,28 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
       target = (topo.big.size() >= 4) ? topo.big : topo.fast_all;
       cname = (topo.big.size() >= 4) ? "BIG" : "BIG+PRIME";
       break;
+    case CpuCluster::BIG_DEDICATED:
+      // Single isolated fastest BIG core (topo.big.back() picks highest-scored BIG tier on 4-tier
+      // SoCs, and same BIG tier on 3-tier SoCs like Snapdragon 8 Gen 2) for zero-preemption vio-vis.
+      if (!topo.big.empty()) {
+        target = {topo.big.back()};
+        cname = "BIG_DEDICATED";
+      } else {
+        target = !topo.prime.empty() ? topo.prime : topo.fast_all;
+        cname = "BIG_DEDICATED->PRIME";
+      }
+      break;
+    case CpuCluster::BIG_POOL:
+      // Remaining BIG cores (disjoint from BIG_DEDICATED = topo.big.back()) paired 1:1 with
+      // 3-thread Ceres BA and vio-stereo so they never share a core with vio-vis or PRIME.
+      if (topo.big.size() >= 2) {
+        target.assign(topo.big.begin(), topo.big.end() - 1);
+        cname = "BIG_POOL";
+      } else {
+        target = topo.fast_all;
+        cname = "BIG_POOL->BIG+PRIME";
+      }
+      break;
     case CpuCluster::PRIME:
       target = !topo.prime.empty() ? topo.prime : topo.fast_all;
       cname = "PRIME";
@@ -181,7 +205,8 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
   const int primary_err = errno;
   // On Android/Samsung, thermal or foreground cpuset changes can temporarily gate PRIME cpu7
   // (returning EINVAL). Fall back to BIG+PRIME so latency-sensitive VIO threads stay off LITTLE.
-  if ((cluster == CpuCluster::PRIME || cluster == CpuCluster::BIG) &&
+  if ((cluster == CpuCluster::PRIME || cluster == CpuCluster::BIG ||
+       cluster == CpuCluster::BIG_DEDICATED || cluster == CpuCluster::BIG_POOL) &&
       !topo.fast_all.empty() && topo.fast_all != target) {
     const char *fb_label = (cluster == CpuCluster::PRIME) ? "PRIME->BIG+PRIME" : "BIG->BIG+PRIME";
     if (int n = tryPin(topo.fast_all, fb_label); n > 0) {

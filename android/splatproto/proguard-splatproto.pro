@@ -5,6 +5,19 @@
 -keepclasseswithmembers,allowoptimization class com.tomppi.splatproto.NativeCore {
     native <methods>;
 }
+-keep interface com.tomppi.splatproto.NativeCore$Progress {
+    *;
+}
+-keep class * implements com.tomppi.splatproto.NativeCore$Progress {
+    boolean onProgress(java.lang.String, float);
+}
+-keep interface com.tomppi.splatproto.NativeCore$NeuralFrontend {
+    *;
+}
+-keep class * implements com.tomppi.splatproto.NativeCore$NeuralFrontend {
+    float[] extractXFeat(byte[]);
+    int[] matchLighterGlue(float[], float[], float[], float[]);
+}
 -keepclasseswithmembers,allowoptimization class org.unclearness.cross3dgs.NativeBridge {
     native <methods>;
 }
@@ -15,4 +28,7 @@
     void onLog(java.lang.String);
     void onProgress(int, int, float, double);
     void onFinished(int, java.lang.String, java.lang.String);
+}
+-keep class com.tomppi.splatproto.ResplatLiveRefiner {
+    *;
 }

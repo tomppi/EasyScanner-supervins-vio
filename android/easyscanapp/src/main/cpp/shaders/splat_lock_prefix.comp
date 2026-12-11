@@ -1,0 +1,36 @@
+#version 450
+// Pass 2: Exclusive prefix sum over tile counts with safe per-tile & global capacity clamping.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TileCountsBuf {
+    uint tile_counts[];
+};
+
+layout(std430, binding = 1) writeonly buffer TileRangesBuf {
+    uvec2 tile_ranges[]; // (offset, clamped_count)
+};
+
+layout(std430, binding = 2) writeonly buffer TileCursorBuf {
+    uint tile_cursor[];
+};
+
+layout(push_constant) uniform PrefixParams {
+    uint num_tiles;
+    uint max_per_tile;
+    uint max_total_indices;
+    uint pad;
+} pc;
+
+void main() {
+    uint off = 0u;
+    for (uint t = 0u; t < pc.num_tiles; ++t) {
+        uint c = min(tile_counts[t], pc.max_per_tile);
+        if (off + c > pc.max_total_indices) {
+            c = (off < pc.max_total_indices) ? (pc.max_total_indices - off) : 0u;
+        }
+        tile_ranges[t] = uvec2(off, c);
+        tile_cursor[t] = 0u;
+        off += c;
+    }
+}

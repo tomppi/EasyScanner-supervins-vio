@@ -191,12 +191,16 @@ object EgSplatEvidenceOptimizer {
 
     /**
      * Post-Fixed-Topology Cleanup: strips dead near-zero-opacity Gaussians (`alpha < minAlpha`)
-     * left behind after fixed-topology appearance refinement without touching any surviving splats.
+     * AND truly isolated mid-air dust specks (<= 2 neighbors inside a 3x3x3 adaptive voxel cube)
+     * left behind after fixed-topology refinement without touching solid surfaces.
      */
     fun pruneDeadOpacityPly(ply: File, minAlpha: Float = 0.015f): Int {
         if (!ply.isFile) return 0
         val parsed = parseBinaryPly(ply) ?: return 0
         val oOpac = parsed.propOffsets["opacity"] ?: return 0
+        val ox = parsed.propOffsets["x"]
+        val oy = parsed.propOffsets["y"]
+        val oz = parsed.propOffsets["z"]
         val n = parsed.count
         val bb = ByteBuffer.wrap(parsed.bytes).order(ByteOrder.LITTLE_ENDIAN)
         val keep = BooleanArray(n)
@@ -207,6 +211,80 @@ object EgSplatEvidenceOptimizer {
             if (alpha >= minAlpha && logit.isFinite()) {
                 keep[i] = true
                 kept++
+            }
+        }
+        // Strip isolated floating mid-air specks (<= 2 neighbors in a 3x3x3 cube, capped at 15% of survivors).
+        if (kept >= 1_000 && ox != null && oy != null && oz != null) {
+            val sampleStep = max(1, kept / 2048)
+            val xs = ArrayList<Float>(2048)
+            val ys = ArrayList<Float>(2048)
+            val zs = ArrayList<Float>(2048)
+            var seen = 0
+            for (i in 0 until n) {
+                if (!keep[i]) continue
+                if (seen % sampleStep == 0) {
+                    val base = parsed.dataStart + i * parsed.stride
+                    val x = bb.getFloat(base + ox); val y = bb.getFloat(base + oy); val z = bb.getFloat(base + oz)
+                    if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                        xs.add(x); ys.add(y); zs.add(z)
+                    }
+                }
+                seen++
+            }
+            if (xs.size >= 32) {
+                xs.sort(); ys.sort(); zs.sort()
+                val q05 = (xs.size - 1) * 5 / 100
+                val q95 = (xs.size - 1) * 95 / 100
+                val span = max(xs[q95] - xs[q05], max(ys[q95] - ys[q05], zs[q95] - zs[q05])).toDouble()
+                if (span.isFinite() && span > 1e-4) {
+                    val cell = (span / 20.0).coerceIn(0.012, 0.05)
+                    val invCell = 1.0 / cell
+                    fun packKey(ix: Int, iy: Int, iz: Int): Long =
+                        ((ix.toLong() and 0x1FFFFFL) shl 42) or
+                            ((iy.toLong() and 0x1FFFFFL) shl 21) or
+                            (iz.toLong() and 0x1FFFFFL)
+                    val grid = HashMap<Long, Int>(min(kept, 65_536))
+                    for (i in 0 until n) {
+                        if (!keep[i]) continue
+                        val base = parsed.dataStart + i * parsed.stride
+                        val x = bb.getFloat(base + ox); val y = bb.getFloat(base + oy); val z = bb.getFloat(base + oz)
+                        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                        val key = packKey(
+                            kotlin.math.floor(x * invCell).toInt(),
+                            kotlin.math.floor(y * invCell).toInt(),
+                            kotlin.math.floor(z * invCell).toInt(),
+                        )
+                        grid[key] = (grid[key] ?: 0) + 1
+                    }
+                    val isolated = ArrayList<Int>(kept / 32)
+                    for (i in 0 until n) {
+                        if (!keep[i]) continue
+                        val base = parsed.dataStart + i * parsed.stride
+                        val x = bb.getFloat(base + ox); val y = bb.getFloat(base + oy); val z = bb.getFloat(base + oz)
+                        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) {
+                            isolated.add(i)
+                            continue
+                        }
+                        val ix = kotlin.math.floor(x * invCell).toInt()
+                        val iy = kotlin.math.floor(y * invCell).toInt()
+                        val iz = kotlin.math.floor(z * invCell).toInt()
+                        var tot = 0
+                        for (dx in -1..1) {
+                            for (dy in -1..1) {
+                                for (dz in -1..1) {
+                                    tot += grid[packKey(ix + dx, iy + dy, iz + dz)] ?: 0
+                                }
+                            }
+                        }
+                        if (tot <= 3) isolated.add(i)
+                    }
+                    if (isolated.isNotEmpty() && isolated.size <= (kept * 15) / 100) {
+                        for (idx in isolated) {
+                            keep[idx] = false
+                            kept--
+                        }
+                    }
+                }
             }
         }
         val removed = n - kept

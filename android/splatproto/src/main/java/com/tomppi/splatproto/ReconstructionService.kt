@@ -33,17 +33,105 @@ class ReconstructionService : Service() {
         private const val CHANNEL = "reconstruction"
         private const val NOTIFICATION = 1
         private const val EXTRA_SCAN = "scan"
+        private const val EXTRA_SKIP_DENSE = "skip_dense"
         private const val ACTION_CANCEL = "com.tomppi.splatproto.CANCEL"
 
         private val _state = MutableStateFlow<Job>(Job.Idle)
         val state: StateFlow<Job> = _state
         @Volatile private var cancel = false
 
-        fun start(ctx: Context, scan: Scan) {
+        internal fun runReconstructSync(
+            context: Context,
+            scan: Scan,
+            nativeOptions: IntArray,
+            progress: NativeCore.Progress,
+        ): Result<JSONObject> {
+            val loaded = scan.load() ?: return Result.failure(IllegalStateException("scan.json is missing or damaged"))
+            val cams = loaded.cameras
+            val imgs = loaded.images.filter { File(scan.imagesDir, it.file).exists() }
+            if (imgs.size < 3) return Result.failure(IllegalStateException("Need at least three keyframes"))
+            val camArr = DoubleArray(cams.size * 15)
+            val flags = IntArray(cams.size)
+            cams.forEachIndexed { k, c ->
+                val i = c.intr
+                val p = c.position
+                doubleArrayOf(
+                    c.index.toDouble(), i.width.toDouble(), i.height.toDouble(), i.fx, i.fy, i.cx, i.cy,
+                    i.k1, i.k2, i.p1, i.p2, i.k3,
+                    p?.get(0)?.toDouble() ?: 0.0, p?.get(1)?.toDouble() ?: 0.0, p?.get(2)?.toDouble() ?: 0.0,
+                ).copyInto(camArr, k * 15)
+                flags[k] = (if (i.calibrated) 1 else 0) or (if (p != null) 2 else 0)
+            }
+            val camByIdx = cams.associateBy { it.index }
+            val up = FloatArray(imgs.size * 3)
+            imgs.forEachIndexed { k, im -> im.up.copyInto(up, k * 3) }
+            val motion = DoubleArray(imgs.size * 12)
+            imgs.forEachIndexed { k, im ->
+                val g = im.gyro
+                val base = camByIdx[im.camera]?.intr
+                var fxScale = 1.0
+                var fyScale = 1.0
+                var dCxPx = 0.0
+                var dCyPx = 0.0
+                if (im.hasFocusIntrinsics && base != null && base.fx > 10.0 && base.fy > 10.0) {
+                    val fxs = im.fx / base.fx
+                    val fys = im.fy / base.fy
+                    val dcx = im.cx - base.cx
+                    val dcy = im.cy - base.cy
+                    if (fxs in 0.90..1.10 && fys in 0.90..1.10 && kotlin.math.abs(dcx) <= 40.0 && kotlin.math.abs(dcy) <= 40.0) {
+                        fxScale = fxs; fyScale = fys; dCxPx = dcx; dCyPx = dcy
+                    }
+                }
+                val sharpVal = if (im.sharpness.isFinite() && im.sharpness > 0f) im.sharpness.toDouble() else 0.0
+                val smearVal = if (im.pixelSmearPx.isFinite() && im.pixelSmearPx >= 0f) im.pixelSmearPx.toDouble() else -1.0
+                doubleArrayOf(
+                    im.timestampNs / 1e9, im.rsSkewNs / 1e9,
+                    g?.get(0)?.toDouble() ?: 0.0, g?.get(1)?.toDouble() ?: 0.0, g?.get(2)?.toDouble() ?: 0.0,
+                    if (g != null) 1.0 else 0.0,
+                    fxScale, fyScale, dCxPx, dCyPx,
+                    sharpVal, smearVal,
+                ).copyInto(motion, k * 12)
+            }
+            val imageVio = DoubleArray(imgs.size * 16)
+            val imageVioFlags = IntArray(imgs.size)
+            imgs.forEachIndexed { k, im ->
+                val vp = im.vioPose
+                if (vp != null && vp.size == 16 && vp.all { it.isFinite() }) {
+                    vp.copyInto(imageVio, k * 16)
+                    imageVioFlags[k] = 1
+                }
+            }
+            val wantNeural = nativeOptions.size <= PipelineSettings.OPT_FEATURE_MODE ||
+                nativeOptions[PipelineSettings.OPT_FEATURE_MODE] != PipelineSettings.FEATURE_MODE_SIFT_ONLY
+            val wantDense = nativeOptions.isEmpty() || nativeOptions[0] != 0
+            if (wantDense) {
+                DiffMvsAssets.ensureAndConfigure(context)
+            }
+            val neuralBridge = if (wantNeural) NeuralFeatureBridge.open(context) else null
+            val json = try {
+                NativeCore.reconstruct(
+                    camArr, flags,
+                    imgs.map { File(scan.imagesDir, it.file).absolutePath }.toTypedArray(),
+                    imgs.map { it.camera }.toIntArray(), imgs.map { it.rig }.toIntArray(), up, motion,
+                    imageVio, imageVioFlags,
+                    scan.dir.absolutePath, scan.imagesDir.absolutePath, nativeOptions, progress,
+                    neuralBridge,
+                )
+            } finally {
+                neuralBridge?.close()
+            }
+            val report = runCatching { JSONObject(json) }.getOrElse { return Result.failure(it) }
+            return if (report.optBoolean("ok")) Result.success(report)
+            else Result.failure(IllegalStateException(report.optString("message", "Reconstruction failed")))
+        }
+
+        fun start(ctx: Context, scan: Scan, skipDense: Boolean = false) {
             if (_state.value is Job.Running) return
             cancel = false
             _state.value = Job.Running(scan, "Starting", 0f)
-            val i = Intent(ctx, ReconstructionService::class.java).putExtra(EXTRA_SCAN, scan.dir.absolutePath)
+            val i = Intent(ctx, ReconstructionService::class.java)
+                .putExtra(EXTRA_SCAN, scan.dir.absolutePath)
+                .putExtra(EXTRA_SKIP_DENSE, skipDense)
             runCatching { ctx.startForegroundService(i) }.onFailure {
                 _state.value = Job.Failed(scan, "Could not start the reconstruction service: ${it.message}")
             }
@@ -86,7 +174,10 @@ class ReconstructionService : Service() {
             ps.sfmMarkerMm > 0f -> kotlin.math.round(ps.sfmMarkerMm).toInt()
             else -> Settings.markerSizeMm(this)
         }
-        val nativeOptions = ps.toNativeOptions(markerMm)
+        val skipDense = intent?.getBooleanExtra(EXTRA_SKIP_DENSE, false) == true
+        val nativeOptions = ps.toNativeOptions(markerMm).also { opts ->
+            if (skipDense && opts.isNotEmpty()) opts[0] = 0
+        }
         thread(name = "parallax-reconstruction") {
             val result = runWithNativeOptions(scan, nativeOptions) { stage, f ->
                 _state.value = Job.Running(scan, stage, f, cancel)
@@ -113,73 +204,7 @@ class ReconstructionService : Service() {
         scan: Scan,
         nativeOptions: IntArray,
         progress: NativeCore.Progress,
-    ): Result<JSONObject> {
-        val loaded = scan.load() ?: return Result.failure(IllegalStateException("scan.json is missing or damaged"))
-        val cams = loaded.cameras
-        val imgs = loaded.images.filter { File(scan.imagesDir, it.file).exists() }
-        if (imgs.size < 3) return Result.failure(IllegalStateException("Need at least three keyframes"))
-        val camArr = DoubleArray(cams.size * 15)
-        val flags = IntArray(cams.size)
-        cams.forEachIndexed { k, c ->
-            val i = c.intr
-            val p = c.position
-            doubleArrayOf(
-                c.index.toDouble(), i.width.toDouble(), i.height.toDouble(), i.fx, i.fy, i.cx, i.cy,
-                i.k1, i.k2, i.p1, i.p2, i.k3,
-                p?.get(0)?.toDouble() ?: 0.0, p?.get(1)?.toDouble() ?: 0.0, p?.get(2)?.toDouble() ?: 0.0,
-            ).copyInto(camArr, k * 15)
-            flags[k] = (if (i.calibrated) 1 else 0) or (if (p != null) 2 else 0)
-        }
-        val camByIdx = cams.associateBy { it.index }
-        val up = FloatArray(imgs.size * 3)
-        imgs.forEachIndexed { k, im -> im.up.copyInto(up, k * 3) }
-        // Extended 10-double stride per image:
-        // [time, rsSkew, gx, gy, gz, hasGyro, fxScale, fyScale, dCxPx, dCyPx]
-        // where (fxScale, fyScale, dCxPx, dCyPx) apply FocusIntrinsicsModel K(D) per photo.
-        val motion = DoubleArray(imgs.size * 10)
-        imgs.forEachIndexed { k, im ->
-            val g = im.gyro
-            val base = camByIdx[im.camera]?.intr
-            var fxScale = 1.0
-            var fyScale = 1.0
-            var dCxPx = 0.0
-            var dCyPx = 0.0
-            if (im.hasFocusIntrinsics && base != null && base.fx > 10.0 && base.fy > 10.0) {
-                val fxs = im.fx / base.fx
-                val fys = im.fy / base.fy
-                val dcx = im.cx - base.cx
-                val dcy = im.cy - base.cy
-                if (fxs in 0.90..1.10 && fys in 0.90..1.10 && kotlin.math.abs(dcx) <= 40.0 && kotlin.math.abs(dcy) <= 40.0) {
-                    fxScale = fxs; fyScale = fys; dCxPx = dcx; dCyPx = dcy
-                }
-            }
-            doubleArrayOf(
-                im.timestampNs / 1e9, im.rsSkewNs / 1e9,
-                g?.get(0)?.toDouble() ?: 0.0, g?.get(1)?.toDouble() ?: 0.0, g?.get(2)?.toDouble() ?: 0.0,
-                if (g != null) 1.0 else 0.0,
-                fxScale, fyScale, dCxPx, dCyPx,
-            ).copyInto(motion, k * 10)
-        }
-        val imageVio = DoubleArray(imgs.size * 16)
-        val imageVioFlags = IntArray(imgs.size)
-        imgs.forEachIndexed { k, im ->
-            val vp = im.vioPose
-            if (vp != null && vp.size == 16 && vp.all { it.isFinite() }) {
-                vp.copyInto(imageVio, k * 16)
-                imageVioFlags[k] = 1
-            }
-        }
-        val json = NativeCore.reconstruct(
-            camArr, flags,
-            imgs.map { File(scan.imagesDir, it.file).absolutePath }.toTypedArray(),
-            imgs.map { it.camera }.toIntArray(), imgs.map { it.rig }.toIntArray(), up, motion,
-            imageVio, imageVioFlags,
-            scan.dir.absolutePath, scan.imagesDir.absolutePath, nativeOptions, progress,
-        )
-        val report = runCatching { JSONObject(json) }.getOrElse { return Result.failure(it) }
-        return if (report.optBoolean("ok")) Result.success(report)
-        else Result.failure(IllegalStateException(report.optString("message", "Reconstruction failed")))
-    }
+    ): Result<JSONObject> = runReconstructSync(this, scan, nativeOptions, progress)
 
     private fun notification(scan: Scan, stage: String, fraction: Float): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, PipelineActivity::class.java)

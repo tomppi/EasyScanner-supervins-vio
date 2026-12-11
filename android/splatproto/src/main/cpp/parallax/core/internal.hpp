@@ -5,7 +5,9 @@
 #include <opencv2/core.hpp>
 #include <opencv2/flann.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -22,10 +24,16 @@ constexpr double kPi = 3.14159265358979323846;
 struct Image {
     ImageInput input;
     int camera = 0;                       // index into State::cameras
-    std::vector<cv::Point2f> pixels;      // keypoints, full-resolution pixels
+    std::vector<cv::Point2f> pixels;      // keypoints, full-resolution pixels ([0..siftCount-1]=SIFT, [siftCount..]=RaCo/XFeat)
+    std::vector<cv::Vec3f> kpCov640;      // per-keypoint RaCo 2x2 cov (sxx, sxy, syy) in 640x480 px^2; (0,0,0) = isotropic
     std::vector<cv::Point2d> normalized;  // undistorted, normalized image coordinates
-    cv::Mat descriptors;                  // RootSIFT, CV_32F
+    cv::Mat descriptors;                  // RootSIFT, CV_32F (rows == siftCount)
     std::shared_ptr<cv::flann::Index> index;  // kd-trees over descriptors, built once
+    int siftCount = 0;                    // number of leading RootSIFT keypoints in `pixels`
+    bool usedRaCo = false;                // true when neural keypoints came from RaCo-C
+    std::vector<float> xfeatKp640;        // 2 * neuralCount floats in 640x480 space for LighterGlue
+    std::vector<float> xfeatDesc64;       // 64 * neuralCount L2-normalised descriptors for LighterGlue
+    int fullWidth = 0, fullHeight = 0;    // decoded image dimensions
     std::vector<int> track;               // per keypoint: track id or -1
     std::vector<cv::Vec3b> colors;        // per keypoint RGB, sampled at extraction
     std::map<int, std::array<cv::Point2f, 4>> markers;  // ArUco id -> corners, full-resolution pixels
@@ -70,6 +78,7 @@ struct PairGeometry {
 
 struct State {
     Options opt;
+    NeuralFrontend neural;
     std::vector<CameraModel> cameras;
     std::vector<CameraModel> priors;   // intrinsics as supplied, for the calibration prior
     std::vector<Image> images;
@@ -77,6 +86,19 @@ struct State {
     std::vector<Track> tracks;
     std::vector<Point3D> points;
 };
+
+// Relative capture quality weight combining sharpness vs session median and physical pixel smear.
+inline double imageQualityWeight(const ImageInput& in, double medSharp) {
+    double sharpFactor = 1.0;
+    if (in.sharpness > 0.0 && medSharp > 0.0 && std::isfinite(in.sharpness)) {
+        sharpFactor = std::clamp(in.sharpness / medSharp, 0.45, 1.35);
+    }
+    double smearFactor = 1.0;
+    if (in.pixelSmearPx >= 0.0 && std::isfinite(in.pixelSmearPx)) {
+        smearFactor = 1.0 / (1.0 + 0.40 * in.pixelSmearPx);
+    }
+    return sharpFactor * smearFactor;
+}
 
 // Returns the per-image effective CameraModel after applying FocusIntrinsicsModel K(D) shifts.
 inline CameraModel imageCamera(const CameraModel& base, const ImageInput& in) {
@@ -95,7 +117,9 @@ inline CameraModel imageCamera(const State& s, const Image& im) {
 }
 
 // features.cpp
-bool extractFeatures(State& s, int imageIndex);
+bool extractFeatures(State& s, int imageIndex, bool runSift = true,
+                     cv::Mat* outGray640 = nullptr, cv::Mat* outGrayFull = nullptr, cv::Mat* outBgrFull = nullptr);
+int appendNeuralFeatures(State& s, int imageIndex, const cv::Mat& gray640, const cv::Mat& grayFull, const cv::Mat& bgrFull);
 std::vector<std::pair<int, int>> matchDescriptors(const Image& a, const Image& b, float ratio);
 
 // geometry.cpp
@@ -115,12 +139,18 @@ cv::Point2d projectPoint(const CameraModel& c, const cv::Matx33d& R, const cv::V
 void undistortKeypoints(const CameraModel& c, const std::vector<cv::Point2f>& px,
                         std::vector<cv::Point2d>& normalized);
 bool verifyPair(const State& s, int a, int b, const std::vector<std::pair<int, int>>& matches,
-                PairGeometry& out);
+                PairGeometry& out, bool hasNeuralMatches = false);
 bool triangulateTrack(State& s, int trackId);
 double reprojectionError(const State& s, const Point3D& p, const Observation& o);
 double triangulationAngleDeg(const cv::Vec3d& X, const cv::Vec3d& c1, const cv::Vec3d& c2);
 
 // ba.cpp
+struct VioPosePrior {
+    bool valid = false;
+    cv::Matx33d R = cv::Matx33d::eye();  // world -> camera, in BA's coordinate frame
+    cv::Vec3d C = {0, 0, 0};             // camera centre, in BA's coordinate frame
+};
+
 struct BAOptions {
     std::vector<int> variableImages;  // poses optimised; others observing the points stay fixed
     int fixedGaugeImage = -1;         // never moved
@@ -136,8 +166,29 @@ struct BAOptions {
     bool rigidMarkerAnchors = false;
     double markerAnchorSigmaM = 0.0005;  // 0.5 mm corner rigidity sigma
     int* outRigidMarkers = nullptr;      // optional: receives number of active rigid marker anchors
+    // Optional soft Huber-weighted VIO pose priors (indexed by image index, in BA's frame/scale).
+    // Regularises glossy/textureless views with weak visual tracks without pulling well-constrained
+    // cameras off sub-pixel visual accuracy.
+    std::vector<VioPosePrior> vioPriors;
+    double vioPriorSigmaPos = 0.03;      // 1-sigma position prior in BA world units
+    double vioPriorSigmaRotRad = 0.0524; // ~3.0 degrees in radians
+    double vioPriorHuberSigma = 2.0;     // Huber knee in multiples of sigma
+    int* outVioPriorsActive = nullptr;   // optional: receives count of active VIO pose priors
 };
 double bundleAdjust(State& s, const BAOptions& o);  // returns RMS reprojection error, pixels
+
+// sfm.cpp — exposed helpers for VIO-guided covisible pair selection and Sim(3) validation/testing.
+struct VioSim3 {
+    double scale = 1.0;
+    cv::Matx33d R = cv::Matx33d::eye();
+    cv::Vec3d t = {0, 0, 0};
+    int inliers = 0;
+    double medianErr = 0.0;
+    double orbitRadius = 0.0;
+};
+bool vioHasSpatialMotion(const State& s);
+std::vector<std::pair<int, int>> selectVioCovisiblePairs(const State& s, int* outDroppedOpposite = nullptr);
+bool fitValidatedVioSim3(const State& s, VioSim3& out);
 
 // dense.cpp
 struct DensePoint {

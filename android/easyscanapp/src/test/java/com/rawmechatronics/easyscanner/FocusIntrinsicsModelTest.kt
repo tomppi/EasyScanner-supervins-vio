@@ -341,4 +341,22 @@ class FocusIntrinsicsModelTest {
             1e-6,
         )
     }
+
+    @Test
+    fun toJsonAndWithAnchorAlwaysSerializeCanonical960x720() {
+        val m = FocusIntrinsicsModel(refDiopters = 3.8, focalLengthMm = 5.4)
+            .withAnchor(FocusIntrinsicsModel.Anchor(1.8, 1310.0, 1308.0, 959.5, 719.5, 1920.0, 1440.0, 0.40, "focus_curve"))
+            .withAnchor(FocusIntrinsicsModel.Anchor(4.5, 1334.0, 1332.0, 963.5, 721.5, 1920.0, 1440.0, 0.50, "focus_curve"))
+        assertEquals(2, m.anchors.size)
+        for (a in m.anchors) {
+            assertEquals(960.0, a.width, 1e-9)
+            assertEquals(720.0, a.height, 1e-9)
+        }
+        val json = m.toJson()
+        val arr = json.getJSONArray("anchors")
+        assertEquals(960.0, arr.getJSONObject(0).getDouble("width"), 1e-9)
+        assertEquals(720.0, arr.getJSONObject(0).getDouble("height"), 1e-9)
+        assertEquals(655.0, arr.getJSONObject(0).getDouble("fx"), 1e-6)
+        assertEquals(479.5, arr.getJSONObject(0).getDouble("cx"), 1e-6)
+    }
 }

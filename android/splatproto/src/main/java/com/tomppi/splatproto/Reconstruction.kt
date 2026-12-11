@@ -51,6 +51,7 @@ object Reconstruction {
             imgs.map { it.camera }.toIntArray(), imgs.map { it.rig }.toIntArray(), up, motion,
             imageVio, imageVioFlags,
             scan.dir.absolutePath, scan.imagesDir.absolutePath, options, progress,
+            null,
         )
         val report = runCatching { JSONObject(json) }.getOrElse { return Result.failure(it) }
         return if (report.optBoolean("ok")) Result.success(report)

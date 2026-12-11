@@ -92,6 +92,7 @@ object Cross3dgsUndistort {
         val effectiveMasks = useMasks && maskCount > 0
 
         val outDir = File(scan.dir, "cross3dgs/images").apply { mkdirs() }
+        val masksOutDir = File(scan.dir, "cross3dgs/masks")
         val metaFile = File(scan.dir, "cross3dgs/.meta")
         val baseByIdx = loaded.cameras.associateBy { it.index }
         val camsSig = camsByIdx.entries.sortedBy { it.key }.joinToString(";") { "${it.key}:${it.value.signature()}" }
@@ -102,16 +103,24 @@ object Cross3dgsUndistort {
             }
         }
         val expectedStamp = "maxRes=$maxResolution\nuseMasks=$effectiveMasks\nmasks=$maskCount\n" +
-            "primaryOnly=$primaryCameraOnly\nimages=${targetImages.size}\ncams=$camsSig\nfocus=$focusSig\n"
+            "egMasks=1\nprimaryOnly=$primaryCameraOnly\nimages=${targetImages.size}\ncams=$camsSig\nfocus=$focusSig\n"
         val existingCount = outDir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", true) }?.size ?: 0
+        val masksReady = !effectiveMasks ||
+            (masksOutDir.isDirectory && (masksOutDir.listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.size ?: 0) > 0)
         if (metaFile.isFile && runCatching { metaFile.readText() }.getOrNull() == expectedStamp &&
-            existingCount == targetImages.size
+            existingCount == targetImages.size && masksReady
         ) {
             return true
         }
 
         if (!OpenCVLoader.initLocal()) return false
         outDir.listFiles()?.forEach { it.delete() }
+        if (effectiveMasks) {
+            masksOutDir.mkdirs()
+            masksOutDir.listFiles()?.forEach { it.delete() }
+        } else if (masksOutDir.exists()) {
+            masksOutDir.deleteRecursively()
+        }
 
         val matsByIdx = HashMap<Int, Pair<Mat, Mat>>()
         for ((idx, cam) in camsByIdx) {
@@ -169,6 +178,7 @@ object Cross3dgsUndistort {
                 val needWarp = cam.hasDistortion || kPerFrame != null
                 val undist = Mat()
                 val finalImg = Mat()
+                var undistBinMask: Mat? = null
                 try {
                     if (needWarp) {
                         Calib3d.undistort(src, undist, kSrc, dist, kCanon)
@@ -199,6 +209,7 @@ object Cross3dgsUndistort {
                                         try {
                                             undist.copyTo(maskedOut, binMask)
                                             maskedOut.copyTo(undist)
+                                            undistBinMask = binMask.clone()
                                             masked++
                                         } finally {
                                             maskedOut.release()
@@ -218,14 +229,28 @@ object Cross3dgsUndistort {
                         val w = (undist.cols() * scale).roundToInt().coerceAtLeast(16)
                         val h = (undist.rows() * scale).roundToInt().coerceAtLeast(16)
                         Imgproc.resize(undist, finalImg, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                        undistBinMask?.let { bm ->
+                            val scaledMask = Mat()
+                            val finalMask = Mat()
+                            try {
+                                Imgproc.resize(bm, scaledMask, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                                Imgproc.threshold(scaledMask, finalMask, 127.0, 255.0, Imgproc.THRESH_BINARY)
+                                Imgcodecs.imwrite(File(masksOutDir, "${im.file}.png").absolutePath, finalMask)
+                            } finally {
+                                scaledMask.release(); finalMask.release()
+                            }
+                        }
                     } else {
                         undist.copyTo(finalImg)
+                        undistBinMask?.let { bm ->
+                            Imgcodecs.imwrite(File(masksOutDir, "${im.file}.png").absolutePath, bm)
+                        }
                     }
                     if (Imgcodecs.imwrite(File(outDir, im.file).absolutePath, finalImg, jpegParams)) {
                         written++
                     }
                 } finally {
-                    src.release(); undist.release(); finalImg.release(); kPerFrame?.release()
+                    src.release(); undist.release(); finalImg.release(); kPerFrame?.release(); undistBinMask?.release()
                 }
             }
         } finally {

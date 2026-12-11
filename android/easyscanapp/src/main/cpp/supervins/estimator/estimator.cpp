@@ -9,6 +9,45 @@
 
 #include "estimator.h"
 
+namespace {
+inline const Eigen::Matrix2d &anisotropicSqrtInfoForPair(
+    const FeaturePerId &feat, const FeaturePerFrame &fj, bool &usedAniso)
+{
+    if (fj.cached_aniso_epoch == feat.host_epoch)
+    {
+        usedAniso = fj.cached_aniso_used;
+        return fj.cached_aniso_W;
+    }
+    const FeaturePerFrame &fi = feat.feature_per_frame[0];
+    if (fi.has_cov && fj.has_cov)
+    {
+        fj.cached_aniso_used = true;
+        fj.cached_aniso_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(
+            0.5 * (fi.cov_xx + fj.cov_xx),
+            0.5 * (fi.cov_xy + fj.cov_xy),
+            0.5 * (fi.cov_yy + fj.cov_yy));
+    }
+    else if (fj.has_cov)
+    {
+        fj.cached_aniso_used = true;
+        fj.cached_aniso_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(fj.cov_xx, fj.cov_xy, fj.cov_yy);
+    }
+    else if (fi.has_cov)
+    {
+        fj.cached_aniso_used = true;
+        fj.cached_aniso_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(fi.cov_xx, fi.cov_xy, fi.cov_yy);
+    }
+    else
+    {
+        fj.cached_aniso_used = false;
+        fj.cached_aniso_W = ProjectionTwoFrameOneCamFactor::sqrt_info;
+    }
+    fj.cached_aniso_epoch = feat.host_epoch;
+    usedAniso = fj.cached_aniso_used;
+    return fj.cached_aniso_W;
+}
+} // namespace
+
 Estimator::Estimator() : f_manager{Rs}
 {
     ROS_INFO("init begins");
@@ -99,7 +138,14 @@ void Estimator::clearState()
         std::lock_guard<std::mutex> llk(mLaserBuf);
         laser_scans_.clear();
     }
+    {
+        std::lock_guard<std::mutex> slk(mSplatBuf);
+        splat_obs_frames_.clear();
+    }
     last_laser_factors_ = 0;
+    last_splat_factors_ = 0;
+    last_splat_frames_ = 0;
+    last_opt_used_splat_ = false;
     last_zupt_count_ = 0;
     last_zupt_newest_ = false;
     last_zupt_weight_ = 0.0;
@@ -123,21 +169,51 @@ void Estimator::clearState()
 
     failure_occur = 0;
     stereo_init_fail_streak_ = 0;
+    reset_counter_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void Estimator::inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m)
 {
     if (!std::isfinite(t) || ray_depth_m.empty()) return;
     std::lock_guard<std::mutex> llk(mLaserBuf);
-    // Thin 60 Hz camera laser scans to ~30 Hz (<= 16 ms from any keyframe) and retain 6 seconds
-    // (180 frames) so older keyframes across the entire 10-frame sliding window find their scans.
-    if (!laser_scans_.empty() && t - laser_scans_.back().ts < 0.028) return;
+    // Retain up to 60 Hz camera laser scans (<= 8 ms from any keyframe) for 6 seconds (360 frames)
+    // so 5 mm tight laser depth factors pair cleanly with window keyframes without 25 ms motion lag.
+    if (!laser_scans_.empty() && t - laser_scans_.back().ts < 0.014) return;
     LaserScanFrame f;
     f.ts = t;
     f.ray_depth = ray_depth_m;
     laser_scans_.push_back(std::move(f));
-    while (laser_scans_.size() > 180)
+    while (laser_scans_.size() > 360)
         laser_scans_.pop_front();
+}
+
+void Estimator::inputSplatObservations(SplatObsFrame &&frame)
+{
+    if (!std::isfinite(frame.ts) || frame.obs.size() < 6) return;
+    std::lock_guard<std::mutex> slk(mSplatBuf);
+    if (frame.anchor_epoch != active_splat_anchor_epoch_)
+    {
+        splat_obs_frames_.clear();
+        active_splat_anchor_epoch_ = frame.anchor_epoch;
+    }
+    for (auto &existing : splat_obs_frames_)
+    {
+        if (std::abs(existing.ts - frame.ts) < 0.002)
+        {
+            existing = std::move(frame);
+            return;
+        }
+    }
+    splat_obs_frames_.push_back(std::move(frame));
+    while (splat_obs_frames_.size() > 64)
+        splat_obs_frames_.pop_front();
+}
+
+void Estimator::clearSplatObservations()
+{
+    std::lock_guard<std::mutex> slk(mSplatBuf);
+    splat_obs_frames_.clear();
+    ++active_splat_anchor_epoch_;
 }
 
 void Estimator::setInitialBiasPrior(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg)
@@ -180,10 +256,10 @@ void Estimator::setParameter(bool init_static_factors)
     if (init_static_factors)
     {
         ProjectionTwoFrameOneCamFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Matrix2d::Identity();
-        // Smartphone stereo baseline (~15 mm) benefits from a balanced 2.5 px stereo noise model
-        // so stereo pins metric scale without overpowering 480 Hz IMU pre-integration.
-        ProjectionTwoFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 2.5 * Matrix2d::Identity();
-        ProjectionOneFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 2.5 * Matrix2d::Identity();
+        // 960x720 stereo PyrLK + per-row rolling shutter sync cuts ~15 mm stereo disparity noise
+        // by ~1.5x, allowing a tighter 1.8 px stereo weight without overpowering 480 Hz IMU.
+        ProjectionTwoFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 1.8 * Matrix2d::Identity();
+        ProjectionOneFrameTwoCamFactor::sqrt_info = FOCAL_LENGTH / 1.8 * Matrix2d::Identity();
     }
     td = TD;
     g = G;
@@ -253,11 +329,12 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vec
     // printf("input imu with time %f \n", t);
 }
 
-void Estimator::inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame)
+void Estimator::inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &featureFrame,
+                             double cam0_readout_sec)
 {
     {
         std::lock_guard<std::mutex> bufLock(mBuf);
-        featureBuf.push(make_pair(t, featureFrame));
+        featureBuf.push(FeatureBufEntry{t, featureFrame, cam0_readout_sec});
     }
 
     if (!MULTIPLE_THREAD)
@@ -278,16 +355,24 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
         printf("not receive imu\n");
         return false;
     }
-    // printf("get imu from %f %f\n", t0, t1);
-    // printf("imu fornt time %f   imu end time %f\n", accBuf.front().first, accBuf.back().first);
+    if (t0 >= 0.0 && t1 <= t0)
+    {
+        return false;
+    }
     if (t1 <= accBuf.back().first)
     {
+        // Reject stale pre-reset frames older than the earliest available IMU sample instead of
+        // returning a single future sample (which creates a rank-12 singular N=1 covariance).
+        if (accBuf.front().first >= t1)
+        {
+            return false;
+        }
         while (!accBuf.empty() && accBuf.front().first <= t0)
         {
             accBuf.pop();
             gyrBuf.pop();
         }
-        if (accBuf.empty())
+        if (accBuf.empty() || accBuf.front().first >= t1)
             return false;
         while (!accBuf.empty() && accBuf.front().first < t1)
         {
@@ -314,6 +399,7 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
 /// @return
 bool Estimator::IMUAvailable(double t)
 {
+    std::lock_guard<std::mutex> bufLock(mBuf);
     if (!accBuf.empty() && t <= accBuf.back().first) // 加速度计buffer不为空，最新的imu数据时间戳大于t（队列是先进先出的，.front是最老的，.back是新的），则有可用imu数据
         return true;
     else
@@ -324,41 +410,68 @@ void Estimator::processMeasurements()
 {
     while (1)
     {
-        // std_msgs::Header des_header;
-        // des_header.frame_id = "world";
-        // // 发布每一帧特征描述符的数据
-        // pubSuperPointDescriptors(*this, des_header);
-
-        // printf("process measurments\n");
-        pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>>> feature; // 特征，double是时间戳，后面那个map和feature_tracker.track_image返回的featureframe一样，意思是这个时间戳下的所有特征
-        vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;                     // double是时间戳
-        if (!featureBuf.empty())
+        FeatureBufEntry feature;
+        vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
+        bool has_feature = false;
         {
-            feature = featureBuf.front(); // 因为每追踪完一帧图像就把featureframe推入先进先出的buffer，所以要取最老的feature出来
-            curTime = feature.first + td; // 当前时刻由特征（其实就是图像时间戳）加上一个固定延迟
+            std::lock_guard<std::mutex> bufLock(mBuf);
+            if (!featureBuf.empty())
+            {
+                feature = featureBuf.front();
+                has_feature = true;
+            }
+        }
+        if (has_feature)
+        {
+            curTime = feature.ts + td;
+            if (prevTime >= 0.0 && curTime <= prevTime + 1e-5)
+            {
+                // Online td step pushed curTime <= prevTime: clamp forward slightly or skip if
+                // frame timestamp itself is non-monotonic so IMU interval stays strictly positive.
+                if (feature.ts + td <= prevTime - 0.05)
+                {
+                    std::lock_guard<std::mutex> bufLock(mBuf);
+                    if (!featureBuf.empty()) featureBuf.pop();
+                    if (!MULTIPLE_THREAD) return;
+                    continue;
+                }
+                curTime = prevTime + 1e-3;
+            }
             while (1)
             {
-                if ((!USE_IMU || IMUAvailable(feature.first + td))) // 检查是否使用IMU，并检查是否有可用IMU数据
+                if ((!USE_IMU || IMUAvailable(curTime)))
                     break;
-                else // 如果没有就等待IMU数据
+                else
                 {
                     printf("wait for imu ... \n");
-                    if (!MULTIPLE_THREAD) // 非多线程时直接返回，等待IMU数据到来以后再接下去运行；如果多线程，则接着往下运行
+                    if (!MULTIPLE_THREAD)
                         return;
                     std::chrono::milliseconds dura(5);
                     std::this_thread::sleep_for(dura);
                 }
             }
+            bool imu_ok = !USE_IMU;
             {
                 std::lock_guard<std::mutex> bufLock(mBuf);
                 if (USE_IMU)
-                    getIMUInterval(prevTime, curTime, accVector, gyrVector); // 获取上一帧和当前帧之间的IMU数据
+                    imu_ok = getIMUInterval(prevTime, curTime, accVector, gyrVector);
 
-                featureBuf.pop(); // 弹出最老的特征，因为已经赋予feature这个变量了
+                if (!featureBuf.empty())
+                    featureBuf.pop();
+            }
+            if (USE_IMU && (!imu_ok || accVector.empty()))
+            {
+                // Stale pre-reset frame (curTime <= accBuf.front()) or empty IMU gap: drop cleanly
+                // without calling processImage() with a null or singular pre_integration.
+                if (!MULTIPLE_THREAD)
+                    return;
+                continue;
             }
 
+            double imu_proc_ms = 0.0;
             if (USE_IMU && !accVector.empty())
             {
+                TicToc t_imu_proc;
                 if (!initFirstPoseFlag)
                     initFirstIMUPose(accVector);
                 for (size_t i = 0; i < accVector.size(); i++)
@@ -373,12 +486,14 @@ void Estimator::processMeasurements()
                     if (dt < 0.0) dt = 0.0;
                     processIMU(accVector[i].first, dt, accVector[i].second, gyrVector[i].second);
                 }
+                imu_proc_ms = t_imu_proc.toc();
             }
             {
                 std::lock_guard<std::recursive_mutex> processLock(mProcess);
-                const bool was_non_linear = (solver_flag == NON_LINEAR);
-                processImage(feature.second, feature.first);
-                const bool reset_occurred = (was_non_linear && solver_flag == INITIAL) ||
+                last_ceres_diag_.imu_ms = imu_proc_ms;
+                const uint64_t resets_before = reset_counter_.load(std::memory_order_relaxed);
+                processImage(feature.features, feature.ts, feature.cam0_readout_sec);
+                const bool reset_occurred = (reset_counter_.load(std::memory_order_relaxed) != resets_before) ||
                                             (frame_count == 0 && prevTime < 0.0);
                 if (!reset_occurred)
                     prevTime = curTime;
@@ -462,9 +577,9 @@ void Estimator::processIMU(double t, double dt, const Vector3d &linear_accelerat
     {
         // 第frame_count个预积分量计算
         pre_integrations[frame_count]->push_back(dt, linear_acceleration, angular_velocity);
-        // if(solver_flag != NON_LINEAR)
-        // 临时预积分量计算
-        tmp_pre_integration->push_back(dt, linear_acceleration, angular_velocity);
+        // Only run tmp_pre_integration during INITIAL (eliminates duplicate 480 Hz 15x15 propagation in NON_LINEAR).
+        if (solver_flag != NON_LINEAR && tmp_pre_integration != nullptr)
+            tmp_pre_integration->push_back(dt, linear_acceleration, angular_velocity);
         // 第frame_count帧和上一帧之间的IMU数据存储
         dt_buf[frame_count].push_back(dt);
         linear_acceleration_buf[frame_count].push_back(linear_acceleration);
@@ -487,11 +602,18 @@ void Estimator::processIMU(double t, double dt, const Vector3d &linear_accelerat
 /// @brief 处理图像帧，状态估计
 /// @param image
 /// @param header
-void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header)
+void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &image, const double header,
+                             double cam0_readout_sec)
 {
+    TicToc t_pre_opt;
+    {
+        const double saved_imu_ms = last_ceres_diag_.imu_ms;
+        last_ceres_diag_ = CeresDiag{};
+        last_ceres_diag_.imu_ms = saved_imu_ms;
+    }
     ROS_DEBUG("new image coming ------------------------------------------");
     ROS_DEBUG("Adding feature points %lu", image.size());
-    if (f_manager.addFeatureCheckParallax(frame_count, image, td)) // 检查特征的视差来判断边缘化情况（判断是否为加入滑窗的关键帧），同时这个函数也会将特征推入feature_manager
+    if (f_manager.addFeatureCheckParallax(frame_count, image, td, cam0_readout_sec)) // 检查特征的视差来判断边缘化情况（判断是否为加入滑窗的关键帧），同时这个函数也会将特征推入feature_manager
     {
         marginalization_flag = MARGIN_OLD; // 要是当前帧特征质量好，就把最老的关键帧边缘化掉
         // printf("keyframe\n");
@@ -507,15 +629,18 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     ROS_DEBUG("number of feature: %d", f_manager.getFeatureCount());
     Headers[frame_count] = header;
 
-    ImageFrame imageframe(image, header);                                                        // 构建当前图像帧
-    imageframe.pre_integration = tmp_pre_integration;                                            // 赋予当前图像帧的预积分量临时预积分量
-    all_image_frame.insert(make_pair(header, imageframe));                                       // 插入到所有图像帧库里
-    tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]}; // 上一个临时预积分已经完成了它的使命，马上要去用于当前帧状态估计了，所以现在要新建一个为下一帧服务
+    if (solver_flag != NON_LINEAR)
+    {
+        ImageFrame imageframe(image, header);
+        imageframe.pre_integration = tmp_pre_integration;
+        all_image_frame.insert(make_pair(header, imageframe));
+        tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]};
+    }
 
     if (ESTIMATE_EXTRINSIC == 2) // 如果要在线标定外参，就要找当前帧和上一帧之间的特征关联，结合预积分量进行外参优化
     {
         ROS_INFO("calibrating extrinsic param, rotation movement is needed");
-        if (frame_count != 0)
+        if (frame_count != 0 && pre_integrations[frame_count] != nullptr)
         {
             vector<pair<Vector3d, Vector3d>> corres = f_manager.getCorresponding(frame_count - 1, frame_count);
             Matrix3d calib_ric;
@@ -556,6 +681,20 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     last_R0 = Rs[0];
                     last_P0 = Ps[0];
                     solver_flag = NON_LINEAR;
+                    for (auto &kv : all_image_frame)
+                    {
+                        if (kv.second.pre_integration != nullptr && kv.second.pre_integration != tmp_pre_integration)
+                        {
+                            delete kv.second.pre_integration;
+                            kv.second.pre_integration = nullptr;
+                        }
+                    }
+                    all_image_frame.clear();
+                    if (tmp_pre_integration != nullptr)
+                    {
+                        delete tmp_pre_integration;
+                        tmp_pre_integration = nullptr;
+                    }
                     slideWindow();
                     ROS_INFO("Initialization finish!");
                 }
@@ -570,7 +709,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         if (STEREO && USE_IMU)
         {
             f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
-            f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+            f_manager.triangulate(frame_count, Ps, Rs, tic, ric, td);
             if (frame_count == WINDOW_SIZE)
             {
                 // Defensive invariant: an uninitialized estimator must never carry a stale prior.
@@ -591,127 +730,153 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 double maxBa = 0.0, maxBg = 0.0, maxV = 0.0;
                 if (triangulated >= 8)
                 {
-                    // Align all_image_frame strictly by window timestamp Headers[k] so sliding before
-                    // init never desyncs Rs[k] from IMU pre-integration segments.
-                    map<double, ImageFrame> window_frames;
-                    int matched = 0;
+                    Vector3d pBackup[WINDOW_SIZE + 1];
+                    Vector3d vBackup[WINDOW_SIZE + 1];
+                    Matrix3d rBackup[WINDOW_SIZE + 1];
+                    Vector3d bgBackup[WINDOW_SIZE + 1];
+                    Vector3d baBackup[WINDOW_SIZE + 1];
                     for (int k = 0; k <= WINDOW_SIZE; k++)
                     {
-                        auto it = all_image_frame.find(Headers[k]);
-                        if (it != all_image_frame.end())
-                        {
-                            it->second.R = Rs[k];
-                            it->second.T = Ps[k];
-                            window_frames.insert(*it);
-                            matched++;
-                        }
+                        pBackup[k] = Ps[k];
+                        vBackup[k] = Vs[k];
+                        rBackup[k] = Rs[k];
+                        bgBackup[k] = Bgs[k];
+                        baBackup[k] = Bas[k];
                     }
-                    if (matched == WINDOW_SIZE + 1)
+                    const double tdBackup = td;
+                    const int openExBackup = openExEstimation;
+                    Vector3d ticBackup[2] = {tic[0], tic[1]};
+                    Matrix3d ricBackup[2] = {ric[0], ric[1]};
+                    // Save raw per-feature depth & solve_flag so rollback never stamps INIT_DEPTH onto
+                    // un-triangulated (-1.0) features (P0-05).
+                    std::vector<std::pair<double, int>> featDepthBackup;
+                    featDepthBackup.reserve(f_manager.feature.size());
+                    for (const auto &f : f_manager.feature)
                     {
-                        Vector3d pBackup[WINDOW_SIZE + 1];
-                        Vector3d vBackup[WINDOW_SIZE + 1];
-                        Matrix3d rBackup[WINDOW_SIZE + 1];
-                        Vector3d bgBackup[WINDOW_SIZE + 1];
-                        Vector3d baBackup[WINDOW_SIZE + 1];
-                        for (int k = 0; k <= WINDOW_SIZE; k++)
-                        {
-                            pBackup[k] = Ps[k];
-                            vBackup[k] = Vs[k];
-                            rBackup[k] = Rs[k];
-                            bgBackup[k] = Bgs[k];
-                            baBackup[k] = Bas[k];
-                        }
-                        const double tdBackup = td;
-                        const int openExBackup = openExEstimation;
-                        Vector3d ticBackup[2] = {tic[0], tic[1]};
-                        Matrix3d ricBackup[2] = {ric[0], ric[1]};
-                        const VectorXd depthBackup = f_manager.getDepthVector();
+                        featDepthBackup.emplace_back(f.estimated_depth, f.solve_flag);
+                    }
 
-                        solveGyroscopeBias(window_frames, Bgs);
-                        // Short-baseline stereo PnP can produce noisy frame-to-frame rotation jitter
-                        // (>0.08 rad/s fake delta_bg). Only apply solveGyroscopeBias when realistic;
-                        // otherwise keep the prior/zero bg and let Ceres solve Bgs jointly with IMU.
-                        if (!Bgs[0].allFinite() || Bgs[0].norm() >= 0.08)
+                    // Solve initial gyro bias directly from merged pre_integrations[1..WINDOW_SIZE]
+                    // and Rs[0..WINDOW_SIZE] so MARGIN_SECOND_NEW slides during INITIAL never desync
+                    // multi-frame Rs rotations from unmerged 1-frame all_image_frame preintegrations (P0-06).
+                    {
+                        Matrix3d A_bg = Matrix3d::Zero();
+                        Vector3d b_bg = Vector3d::Zero();
+                        int bg_segs = 0;
+                        for (int k = 0; k < WINDOW_SIZE; k++)
                         {
-                            for (int k = 0; k <= WINDOW_SIZE; k++)
-                            {
-                                Bgs[k] = bgBackup[k];
-                            }
-                            for (auto it = window_frames.begin(); std::next(it) != window_frames.end(); ++it)
-                            {
-                                auto nextIt = std::next(it);
-                                if (nextIt->second.pre_integration != nullptr)
-                                    nextIt->second.pre_integration->repropagate(baBackup[0], bgBackup[0]);
-                            }
+                            if (pre_integrations[k + 1] == nullptr ||
+                                pre_integrations[k + 1]->sum_dt < 1e-4 ||
+                                pre_integrations[k + 1]->sum_dt >= 10.0)
+                                continue;
+                            const Eigen::Quaterniond q_ij(Rs[k].transpose() * Rs[k + 1]);
+                            const Matrix3d J_bg = pre_integrations[k + 1]->jacobian.block<3, 3>(O_R, O_BG);
+                            const Vector3d r_q = 2.0 * (pre_integrations[k + 1]->delta_q.inverse() * q_ij).vec();
+                            A_bg += J_bg.transpose() * J_bg;
+                            b_bg += J_bg.transpose() * r_q;
+                            ++bg_segs;
                         }
-                        for (int k = 0; k <= WINDOW_SIZE; k++)
+                        if (bg_segs >= 4)
                         {
-                            if (pre_integrations[k] != nullptr)
-                                pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
-                        }
-                        optimization();
-
-                        for (int k = 0; k <= WINDOW_SIZE; k++)
-                        {
-                            if (!Ps[k].allFinite() || !Vs[k].allFinite() || !Rs[k].allFinite() ||
-                                !Bas[k].allFinite() || !Bgs[k].allFinite())
+                            const Vector3d delta_bg = A_bg.ldlt().solve(b_bg);
+                            ROS_INFO("solveGyroscopeBias: delta_bg=(%.4f,%.4f,%.4f) |dbg|=%.4f",
+                                     delta_bg.x(), delta_bg.y(), delta_bg.z(), delta_bg.norm());
+                            if (delta_bg.allFinite() && delta_bg.norm() < 0.08)
                             {
-                                finiteOk = false;
-                                break;
-                            }
-                            maxBa = std::max(maxBa, Bas[k].norm());
-                            maxBg = std::max(maxBg, Bgs[k].norm());
-                            maxV = std::max(maxV, Vs[k].norm());
-                        }
-                        if (finiteOk && maxBa < 1.5 && maxBg < 0.25 && maxV < 3.0)
-                        {
-                            last_R = Rs[WINDOW_SIZE];
-                            last_P = Ps[WINDOW_SIZE];
-                            last_R0 = Rs[0];
-                            last_P0 = Ps[0];
-                            solver_flag = NON_LINEAR;
-                            stereo_init_fail_streak_ = 0;
-                            slideWindow();
-                            stereoInitOk = true;
-                            ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated, max|ba|=%.3f max|bg|=%.4f max|v|=%.2f)",
-                                     triangulated, maxBa, maxBg, maxV);
-                        }
-                        if (!stereoInitOk)
-                        {
-                            // Full rollback: delete the marginalization prior created by the trial
-                            // optimization() and restore all poses, velocities, biases, extrinsics,
-                            // td, depths, and pre-integrations so the next attempt starts clean.
-                            if (last_marginalization_info != nullptr)
-                            {
-                                delete last_marginalization_info;
-                                last_marginalization_info = nullptr;
-                                last_marginalization_parameter_blocks.clear();
-                            }
-                            for (int k = 0; k <= WINDOW_SIZE; k++)
-                            {
-                                Ps[k] = pBackup[k];
-                                Vs[k] = vBackup[k];
-                                Rs[k] = rBackup[k];
-                                Bgs[k] = bgBackup[k];
-                                Bas[k] = baBackup[k];
-                                if (pre_integrations[k] != nullptr)
+                                const Vector3d new_bg = Bgs[0] + delta_bg;
+                                if (new_bg.allFinite() && new_bg.norm() < 0.25)
                                 {
-                                    pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
+                                    for (int k = 0; k <= WINDOW_SIZE; k++)
+                                        Bgs[k] = new_bg;
                                 }
                             }
-                            for (auto it = window_frames.begin(); std::next(it) != window_frames.end(); ++it)
+                        }
+                    }
+                    for (int k = 0; k <= WINDOW_SIZE; k++)
+                    {
+                        if (pre_integrations[k] != nullptr)
+                            pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
+                    }
+                    optimization();
+
+                    for (int k = 0; k <= WINDOW_SIZE; k++)
+                    {
+                        if (!Ps[k].allFinite() || !Vs[k].allFinite() || !Rs[k].allFinite() ||
+                            !Bas[k].allFinite() || !Bgs[k].allFinite())
+                        {
+                            finiteOk = false;
+                            break;
+                        }
+                        maxBa = std::max(maxBa, Bas[k].norm());
+                        maxBg = std::max(maxBg, Bgs[k].norm());
+                        maxV = std::max(maxV, Vs[k].norm());
+                    }
+                    if (finiteOk && maxBa < 1.5 && maxBg < 0.25 && maxV < 3.0)
+                    {
+                        last_R = Rs[WINDOW_SIZE];
+                        last_P = Ps[WINDOW_SIZE];
+                        last_R0 = Rs[0];
+                        last_P0 = Ps[0];
+                        solver_flag = NON_LINEAR;
+                        stereo_init_fail_streak_ = 0;
+                        // Release init-only history/tmp_pre_integration now that we are NON_LINEAR (P2-04).
+                        for (auto &kv : all_image_frame)
+                        {
+                            if (kv.second.pre_integration != nullptr && kv.second.pre_integration != tmp_pre_integration)
                             {
-                                auto nextIt = std::next(it);
-                                if (nextIt->second.pre_integration != nullptr)
-                                    nextIt->second.pre_integration->repropagate(baBackup[0], bgBackup[0]);
+                                delete kv.second.pre_integration;
+                                kv.second.pre_integration = nullptr;
                             }
-                            td = tdBackup;
-                            openExEstimation = openExBackup;
-                            tic[0] = ticBackup[0];
-                            tic[1] = ticBackup[1];
-                            ric[0] = ricBackup[0];
-                            ric[1] = ricBackup[1];
-                            f_manager.setDepth(depthBackup);
+                        }
+                        all_image_frame.clear();
+                        if (tmp_pre_integration != nullptr)
+                        {
+                            delete tmp_pre_integration;
+                            tmp_pre_integration = nullptr;
+                        }
+                        slideWindow();
+                        stereoInitOk = true;
+                        ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated, max|ba|=%.3f max|bg|=%.4f max|v|=%.2f)",
+                                 triangulated, maxBa, maxBg, maxV);
+                    }
+                    if (!stereoInitOk)
+                    {
+                        // Full rollback: delete the marginalization prior created by the trial
+                        // optimization() and restore all poses, velocities, biases, extrinsics,
+                        // td, depths, and pre-integrations so the next attempt starts clean.
+                        if (last_marginalization_info != nullptr)
+                        {
+                            delete last_marginalization_info;
+                            last_marginalization_info = nullptr;
+                            last_marginalization_parameter_blocks.clear();
+                        }
+                        for (int k = 0; k <= WINDOW_SIZE; k++)
+                        {
+                            Ps[k] = pBackup[k];
+                            Vs[k] = vBackup[k];
+                            Rs[k] = rBackup[k];
+                            Bgs[k] = bgBackup[k];
+                            Bas[k] = baBackup[k];
+                            if (pre_integrations[k] != nullptr)
+                            {
+                                pre_integrations[k]->repropagate(Bas[k], Bgs[k]);
+                            }
+                        }
+                        td = tdBackup;
+                        openExEstimation = openExBackup;
+                        tic[0] = ticBackup[0];
+                        tic[1] = ticBackup[1];
+                        ric[0] = ricBackup[0];
+                        ric[1] = ricBackup[1];
+                        size_t fi = 0;
+                        for (auto &f : f_manager.feature)
+                        {
+                            if (fi < featDepthBackup.size())
+                            {
+                                f.estimated_depth = featDepthBackup[fi].first;
+                                f.solve_flag = featDepthBackup[fi].second;
+                            }
+                            ++fi;
                         }
                     }
                 }
@@ -741,6 +906,12 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                         setParameter(false);
                         return;
                     }
+                    // After 3 consecutive failures while stationary, force MARGIN_OLD so a bad
+                    // frame 0 slides out immediately instead of pinning for 25 frames (P0-06).
+                    if (stereo_init_fail_streak_ >= 3)
+                    {
+                        marginalization_flag = MARGIN_OLD;
+                    }
                     slideWindow();
                 }
             }
@@ -750,7 +921,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         if (STEREO && !USE_IMU)
         {
             f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
-            f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+            f_manager.triangulate(frame_count, Ps, Rs, tic, ric, td);
             optimization();
 
             if (frame_count == WINDOW_SIZE)
@@ -782,8 +953,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         TicToc t_solve;
         if (!USE_IMU)
             f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
-        f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+        f_manager.triangulate(frame_count, Ps, Rs, tic, ric, td);
+        last_ceres_diag_.pre_opt_ms = t_pre_opt.toc();
         optimization();
+        TicToc t_post_opt;
         set<int> removeIndex;
         outliersRejection(removeIndex);
         f_manager.removeOutlier(removeIndex);
@@ -799,13 +972,15 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
             ROS_WARN("failure detection!");
             failure_occur = 1;
             clearState();
-            setParameter();
+            // Do not rewrite static factor sqrt_info on reboot (prevents parallel replay race, P1-10).
+            setParameter(false);
             ROS_WARN("system reboot!");
             return;
         }
 
         slideWindow();
         f_manager.removeFailures();
+        last_ceres_diag_.post_opt_ms = t_post_opt.toc();
         // prepare output of VINS
         key_poses.clear();
         for (int i = 0; i <= WINDOW_SIZE; i++)
@@ -828,25 +1003,29 @@ bool Estimator::initialStructure()
     {
         map<double, ImageFrame>::iterator frame_it;
         Vector3d sum_g = Vector3d::Zero();
-        // 遍历现有的所有帧
+        int valid_g = 0;
+        if (all_image_frame.size() < 2) return false;
         for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
         {
-            double dt = frame_it->second.pre_integration->sum_dt;            // 取出每帧预积分的时间间隔
-            Vector3d tmp_g = frame_it->second.pre_integration->delta_v / dt; // 用速度变化量除以时间间隔得到每帧的平均速度变化量
-            sum_g += tmp_g;                                                  // 将所有帧的平均速度变化值累加
-        }
-        Vector3d aver_g;
-        aver_g = sum_g * 1.0 / ((int)all_image_frame.size() - 1); // 算所有帧的平均速度变化量
-        double var = 0;                                           // 新建一个变量用来保存方差
-        for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
-        {
+            if (frame_it->second.pre_integration == nullptr) continue;
             double dt = frame_it->second.pre_integration->sum_dt;
+            if (dt <= 1e-6) continue;
+            Vector3d tmp_g = frame_it->second.pre_integration->delta_v / dt;
+            sum_g += tmp_g;
+            ++valid_g;
+        }
+        if (valid_g < 2) return false;
+        Vector3d aver_g = sum_g / valid_g;
+        double var = 0;
+        for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
+        {
+            if (frame_it->second.pre_integration == nullptr) continue;
+            double dt = frame_it->second.pre_integration->sum_dt;
+            if (dt <= 1e-6) continue;
             Vector3d tmp_g = frame_it->second.pre_integration->delta_v / dt;
             var += (tmp_g - aver_g).transpose() * (tmp_g - aver_g);
-            // cout << "frame g " << tmp_g.transpose() << endl;
         }
-        var = sqrt(var / ((int)all_image_frame.size() - 1)); // 计算所有帧速度变化量的方差
-        // ROS_WARN("IMU variation %f!", var);
+        var = sqrt(var / valid_g);
         if (var < 0.15)
         {
             ROS_INFO("IMU excitation not enough! var=%.3f", var);
@@ -1009,20 +1188,23 @@ bool Estimator::visualInitialAlign()
     // 根据新的bias重新积分
     for (int i = 0; i <= WINDOW_SIZE; i++)
     {
-        pre_integrations[i]->repropagate(Bas[i], Bgs[i]);
+        if (pre_integrations[i] != nullptr)
+            pre_integrations[i]->repropagate(Bas[i], Bgs[i]);
     }
     // 根据新的尺度因子重新放缩平移
     for (int i = frame_count; i >= 0; i--)
         Ps[i] = s * Ps[i] - Rs[i] * TIC[0] - (s * Ps[0] - Rs[0] * TIC[0]);
     int kv = -1;
+    int fi = 0;
     map<double, ImageFrame>::iterator frame_i;
-    // 更新速度
-    for (frame_i = all_image_frame.begin(); frame_i != all_image_frame.end(); frame_i++)
+    // Index x by all_image_frame index `fi` (not keyframe counter `kv`) so non-keyframe slots never shift Vs (P0-06).
+    for (frame_i = all_image_frame.begin(); frame_i != all_image_frame.end(); frame_i++, fi++)
     {
         if (frame_i->second.is_key_frame)
         {
             kv++;
-            Vs[kv] = frame_i->second.R * x.segment<3>(kv * 3);
+            if (kv <= frame_count && (fi * 3 + 3) <= x.size())
+                Vs[kv] = frame_i->second.R * x.segment<3>(fi * 3);
         }
     }
 
@@ -1042,7 +1224,7 @@ bool Estimator::visualInitialAlign()
     ROS_DEBUG_STREAM("my R0  " << Utility::R2ypr(Rs[0]).transpose());
 
     f_manager.clearDepth();
-    f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
+    f_manager.triangulate(frame_count, Ps, Rs, tic, ric, td);
 
     return true;
 }
@@ -1149,58 +1331,84 @@ void Estimator::vector2double()
 
 void Estimator::double2vector()
 {
-    Vector3d origin_R0 = Utility::R2ypr(Rs[0]);
-    Vector3d origin_P0 = Ps[0];
-
+    const bool had_failure = failure_occur;
+    Matrix3d origin_R0_mat = had_failure ? last_R0 : Rs[0];
+    Vector3d origin_P0 = had_failure ? last_P0 : Ps[0];
     if (failure_occur)
     {
-        origin_R0 = Utility::R2ypr(last_R0);
-        origin_P0 = last_P0;
         failure_occur = 0;
     }
 
     if (USE_IMU)
     {
-        Vector3d origin_R00 = Utility::R2ypr(Quaterniond(para_Pose[0][6],
-                                                         para_Pose[0][3],
-                                                         para_Pose[0][4],
-                                                         para_Pose[0][5])
-                                                 .toRotationMatrix());
-        double y_diff = origin_R0.x() - origin_R00.x();
-        // TODO
-        Matrix3d rot_diff = Utility::ypr2R(Vector3d(y_diff, 0, 0));
-        if (abs(abs(origin_R0.y()) - 90) < 1.0 || abs(abs(origin_R00.y()) - 90) < 1.0)
+        bool splat_gauge_safe = false;
+        if (last_opt_used_splat_ && !had_failure)
         {
-            ROS_DEBUG("euler singular point!");
-            rot_diff = Rs[0] * Quaterniond(para_Pose[0][6],
-                                           para_Pose[0][3],
-                                           para_Pose[0][4],
-                                           para_Pose[0][5])
-                                   .toRotationMatrix()
-                                   .transpose();
+            // Evaluate the 2-World gauge jump at the newest active pose (where live splat factors
+            // directly observe the camera) rather than oldest slot 0 (which amplifies window lever arm).
+            const int nw = std::max(0, std::min(WINDOW_SIZE, frame_count));
+            const Eigen::Vector3d pn_new(para_Pose[nw][0], para_Pose[nw][1], para_Pose[nw][2]);
+            const Eigen::Quaterniond qn_new(para_Pose[nw][6], para_Pose[nw][3], para_Pose[nw][4], para_Pose[nw][5]);
+            if (pn_new.allFinite() && qn_new.coeffs().allFinite() && qn_new.norm() > 1e-6)
+            {
+                const Eigen::Matrix3d Rn_new = qn_new.normalized().toRotationMatrix();
+                const double dpn = (pn_new - Ps[nw]).norm();
+                const double dthetan = Eigen::AngleAxisd(Rs[nw].transpose() * Rn_new).angle();
+                splat_gauge_safe = (dpn < 0.08 && dthetan < (6.5 * M_PI / 180.0));
+            }
         }
 
-        for (int i = 0; i <= WINDOW_SIZE; i++)
+        if (splat_gauge_safe)
         {
+            // Global (X, Y, Z, yaw) gauge is directly observed by tightly-coupled 2-World
+            // SplatLandmarkReprojFactors; keep Ceres's solved world-frame poses & velocities intact!
+            for (int i = 0; i <= WINDOW_SIZE; i++)
+            {
+                Rs[i] = Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
+                Ps[i] = Vector3d(para_Pose[i][0], para_Pose[i][1], para_Pose[i][2]);
+                Vs[i] = Vector3d(para_SpeedBias[i][0], para_SpeedBias[i][1], para_SpeedBias[i][2]);
+                Bas[i] = Vector3d(para_SpeedBias[i][3], para_SpeedBias[i][4], para_SpeedBias[i][5]);
+                Bgs[i] = Vector3d(para_SpeedBias[i][6], para_SpeedBias[i][7], para_SpeedBias[i][8]);
+            }
+        }
+        else
+        {
+            // Singularity-free optimal Z-axis (yaw-only) rotation aligning R0_ceres -> origin_R0_mat
+            // without ever using Euler R2ypr (which hits gimbal lock at Android upright pitch ~ -89.1 deg
+            // and previously tilted the entire world off fixed gravity G=(0,0,9.81), P0-02).
+            const Matrix3d R0_ceres = Quaterniond(
+                para_Pose[0][6], para_Pose[0][3], para_Pose[0][4], para_Pose[0][5])
+                .normalized().toRotationMatrix();
+            const Matrix3d M = origin_R0_mat * R0_ceres.transpose();
+            const double psi = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+            const double c = std::cos(psi);
+            const double s = std::sin(psi);
+            Matrix3d rot_diff = Matrix3d::Identity();
+            rot_diff(0, 0) = c;  rot_diff(0, 1) = -s;
+            rot_diff(1, 0) = s;  rot_diff(1, 1) = c;
 
-            Rs[i] = rot_diff * Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
+            for (int i = 0; i <= WINDOW_SIZE; i++)
+            {
 
-            Ps[i] = rot_diff * Vector3d(para_Pose[i][0] - para_Pose[0][0],
-                                        para_Pose[i][1] - para_Pose[0][1],
-                                        para_Pose[i][2] - para_Pose[0][2]) +
-                    origin_P0;
+                Rs[i] = rot_diff * Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
 
-            Vs[i] = rot_diff * Vector3d(para_SpeedBias[i][0],
-                                        para_SpeedBias[i][1],
-                                        para_SpeedBias[i][2]);
+                Ps[i] = rot_diff * Vector3d(para_Pose[i][0] - para_Pose[0][0],
+                                            para_Pose[i][1] - para_Pose[0][1],
+                                            para_Pose[i][2] - para_Pose[0][2]) +
+                        origin_P0;
 
-            Bas[i] = Vector3d(para_SpeedBias[i][3],
-                              para_SpeedBias[i][4],
-                              para_SpeedBias[i][5]);
+                Vs[i] = rot_diff * Vector3d(para_SpeedBias[i][0],
+                                            para_SpeedBias[i][1],
+                                            para_SpeedBias[i][2]);
 
-            Bgs[i] = Vector3d(para_SpeedBias[i][6],
-                              para_SpeedBias[i][7],
-                              para_SpeedBias[i][8]);
+                Bas[i] = Vector3d(para_SpeedBias[i][3],
+                                  para_SpeedBias[i][4],
+                                  para_SpeedBias[i][5]);
+
+                Bgs[i] = Vector3d(para_SpeedBias[i][6],
+                                  para_SpeedBias[i][7],
+                                  para_SpeedBias[i][8]);
+            }
         }
     }
     else
@@ -1274,7 +1482,7 @@ bool Estimator::failureDetection()
     return false;
 }
 
-void Estimator::setZuptConfig(const ZuptConfig &cfg)
+ZuptConfig Estimator::setZuptConfig(const ZuptConfig &cfg)
 {
     std::lock_guard<std::recursive_mutex> processLock(mProcess);
     const bool switched_to_auto = cfg.auto_adjust && !zupt_cfg_.auto_adjust;
@@ -1292,6 +1500,7 @@ void Estimator::setZuptConfig(const ZuptConfig &cfg)
         last_zupt_newest_ = false;
         last_zupt_weight_ = 0.0;
     }
+    return last_effective_zupt_cfg_;
 }
 
 void Estimator::recordRecentVisualFrame()
@@ -1617,54 +1826,79 @@ void Estimator::optimization()
     }
     vector2double();
 
-    if (!ceres_context_)
+    const bool use_fast_lm = use_fast_lm_solver_;
+    const bool est_ex = ((ESTIMATE_EXTRINSIC && frame_count == WINDOW_SIZE && Vs[0].norm() > 0.2) || openExEstimation);
+    if (est_ex)
     {
-        ceres_context_.reset(ceres::Context::Create());
+        openExEstimation = 1;
     }
-    ceres::Problem::Options problem_options;
-    problem_options.context = ceres_context_.get();
-    ceres::Problem problem(problem_options);
-    ceres::LossFunction *loss_function;
-    // loss_function = NULL;
-    loss_function = new ceres::HuberLoss(1.0);
-    // loss_function = new ceres::CauchyLoss(1.0 / FOCAL_LENGTH);
-    // ceres::LossFunction* loss_function = new ceres::HuberLoss(1.0);
-    for (int i = 0; i < frame_count + 1; i++)
-    {
-        ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
-        problem.AddParameterBlock(para_Pose[i], SIZE_POSE, local_parameterization);
-        if (USE_IMU)
-            problem.AddParameterBlock(para_SpeedBias[i], SIZE_SPEEDBIAS);
-    }
-    if (!USE_IMU)
-        problem.SetParameterBlockConstant(para_Pose[0]);
+    const bool est_td = (ESTIMATE_TD && !(Vs[0].norm() < 0.2));
 
-    for (int i = 0; i < NUM_OF_CAM; i++)
+    struct ProblemDtorTimer {
+        double *out_ms = nullptr;
+        TicToc t;
+        bool armed = false;
+        void arm(double *dst) { out_ms = dst; t.tic(); armed = true; }
+        ~ProblemDtorTimer() { if (armed && out_ms) *out_ms = t.toc(); }
+    } prob_dtor_timer;
+    std::unique_ptr<ceres::Problem> ceres_problem;
+    ceres::LossFunction *loss_function = nullptr;
+    auto getVisualLoss = [&]() -> ceres::LossFunction * {
+        if (!loss_function) loss_function = new ceres::HuberLoss(1.0);
+        return loss_function;
+    };
+
+    if (use_fast_lm)
     {
-        ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
-        problem.AddParameterBlock(para_Ex_Pose[i], SIZE_POSE, local_parameterization);
-        if ((ESTIMATE_EXTRINSIC && frame_count == WINDOW_SIZE && Vs[0].norm() > 0.2) || openExEstimation)
+        fast_lm_solver_.reset(frame_count + 1, NUM_OF_CAM, USE_IMU != 0, est_ex, est_td);
+        fast_lm_solver_.setInitialState(para_Pose, para_SpeedBias, para_Ex_Pose, para_Td[0][0]);
+        fast_lm_solver_.setVisualSqrtInfo(
+            ProjectionTwoFrameTwoCamFactor::sqrt_info,
+            ProjectionOneFrameTwoCamFactor::sqrt_info,
+            1.0);
+        if (last_marginalization_info && last_marginalization_info->valid)
         {
-            // ROS_INFO("estimate extinsic param");
-            openExEstimation = 1;
-        }
-        else
-        {
-            // ROS_INFO("fix extinsic param");
-            problem.SetParameterBlockConstant(para_Ex_Pose[i]);
+            fast_lm_solver_.setMarginalizationPrior(
+                last_marginalization_info, last_marginalization_parameter_blocks,
+                para_Pose, para_SpeedBias, para_Ex_Pose, para_Td);
         }
     }
-    problem.AddParameterBlock(para_Td[0], 1);
-
-    if (!ESTIMATE_TD || Vs[0].norm() < 0.2)
-        problem.SetParameterBlockConstant(para_Td[0]);
-
-    if (last_marginalization_info && last_marginalization_info->valid)
+    else
     {
-        // construct new marginlization_factor
-        MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-        problem.AddResidualBlock(marginalization_factor, NULL,
-                                 last_marginalization_parameter_blocks);
+        if (!ceres_context_)
+        {
+            ceres_context_.reset(ceres::Context::Create());
+        }
+        ceres::Problem::Options problem_options;
+        problem_options.context = ceres_context_.get();
+        ceres_problem.reset(new ceres::Problem(problem_options));
+        for (int i = 0; i < frame_count + 1; i++)
+        {
+            ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
+            ceres_problem->AddParameterBlock(para_Pose[i], SIZE_POSE, local_parameterization);
+            if (USE_IMU)
+                ceres_problem->AddParameterBlock(para_SpeedBias[i], SIZE_SPEEDBIAS);
+        }
+        if (!USE_IMU)
+            ceres_problem->SetParameterBlockConstant(para_Pose[0]);
+
+        for (int i = 0; i < NUM_OF_CAM; i++)
+        {
+            ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
+            ceres_problem->AddParameterBlock(para_Ex_Pose[i], SIZE_POSE, local_parameterization);
+            if (!est_ex)
+                ceres_problem->SetParameterBlockConstant(para_Ex_Pose[i]);
+        }
+        ceres_problem->AddParameterBlock(para_Td[0], 1);
+        if (!est_td)
+            ceres_problem->SetParameterBlockConstant(para_Td[0]);
+
+        if (last_marginalization_info && last_marginalization_info->valid)
+        {
+            MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
+            ceres_problem->AddResidualBlock(marginalization_factor, NULL,
+                                            last_marginalization_parameter_blocks);
+        }
     }
     int zupt_cnt = 0;
     ZuptMotionSample newest_sample;
@@ -1727,25 +1961,50 @@ void Estimator::optimization()
         }
     }
     last_effective_zupt_cfg_ = eff_zupt_cfg;
+    ZuptEvalResult cached_ev01;
+    bool has_cached_ev01 = false;
+    auto isUsableImuPreint = [](const IntegrationBase *pi) -> bool {
+        return pi != nullptr && pi->sum_dt < 10.0 && pi->sum_dt >= 1e-4 && pi->dt_buf.size() >= 2;
+    };
     if (USE_IMU)
     {
+        // Soft accel-bias prior on oldest slot para_SpeedBias[0] (NEVER marginalized so it never
+        // double-counts): lifts the stationary (gravity-tilt, ba) nullspace ~7000x while remaining
+        // gentle enough (sigma = 0.35 m/s^2) for real motion to solve true MEMS bias freely (P0-01).
+        const Eigen::Vector3d ba_anchor = has_bias_prior_ ? prior_ba_ : Eigen::Vector3d::Zero();
+        if (use_fast_lm)
+            fast_lm_solver_.setAccelBiasPrior(ba_anchor, 0.35);
+        else
+            ceres_problem->AddResidualBlock(new AccelBiasPriorFactor(ba_anchor, 0.35), NULL, para_SpeedBias[0]);
+
         ceres::LossFunction *zupt_loss = nullptr;
+        bool any_zupt = false;
         double zupt_vel_sigma[WINDOW_SIZE + 1];
         for (int k = 0; k <= WINDOW_SIZE; ++k) zupt_vel_sigma[k] = 0.0;
         for (int i = 0; i < frame_count; i++)
         {
             int j = i + 1;
-            if (pre_integrations[j]->sum_dt >= 10.0)
+            if (!isUsableImuPreint(pre_integrations[j]))
             {
-                // Long stationary hold (>=10 s under MARGIN_SECOND_NEW): keep (ba, bg) tied across
-                // the skipped IMUFactor so speed/bias blocks never detach from the sliding window.
-                BiasContinuityFactor *bc = new BiasContinuityFactor(0.05, 0.005);
-                problem.AddResidualBlock(bc, NULL, para_SpeedBias[i], para_SpeedBias[j]);
+                // Long stationary hold (>=10 s under MARGIN_SECOND_NEW) or degenerate <2-sample
+                // interval: tie (ba, bg) smoothly without invoking a singular IMUFactor (P0-03).
+                if (use_fast_lm)
+                    fast_lm_solver_.addBiasContinuityFactor(i, j, 0.05, 0.005);
+                else
+                {
+                    BiasContinuityFactor *bc = new BiasContinuityFactor(0.05, 0.005);
+                    ceres_problem->AddResidualBlock(bc, NULL, para_SpeedBias[i], para_SpeedBias[j]);
+                }
             }
             else
             {
-                IMUFactor *imu_factor = new IMUFactor(pre_integrations[j]);
-                problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
+                if (use_fast_lm)
+                    fast_lm_solver_.addImuFactor(i, j, pre_integrations[j]);
+                else
+                {
+                    IMUFactor *imu_factor = new IMUFactor(pre_integrations[j]);
+                    ceres_problem->AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
+                }
             }
 
             // Tightly-coupled Continuous Soft-ZUPT: smoothly grades velocity & pose stiffness with
@@ -1753,28 +2012,40 @@ void Estimator::optimization()
             if (solver_flag == NON_LINEAR && eff_zupt_cfg.enabled)
             {
                 const ZuptEvalResult ev = (j == frame_count) ? newest_eval : evaluateIntervalZupt(i, j);
+                if (i == 0 && j == 1)
+                {
+                    cached_ev01 = ev;
+                    has_cached_ev01 = true;
+                }
                 if (ev.active && ev.sigma_vel_eff > 0.0)
                 {
-                    if (!zupt_loss) zupt_loss = new ceres::HuberLoss(1.5);
+                    any_zupt = true;
+                    if (!use_fast_lm && !zupt_loss) zupt_loss = new ceres::HuberLoss(1.5);
                     if (zupt_vel_sigma[i] <= 0.0 || ev.sigma_vel_eff < zupt_vel_sigma[i])
                         zupt_vel_sigma[i] = ev.sigma_vel_eff;
                     if (zupt_vel_sigma[j] <= 0.0 || ev.sigma_vel_eff < zupt_vel_sigma[j])
                         zupt_vel_sigma[j] = ev.sigma_vel_eff;
                     if (ev.sigma_pos_eff > 0.0)
                     {
-                        problem.AddResidualBlock(new ZuptPoseDispFactor(ev.sigma_pos_eff), zupt_loss, para_Pose[i], para_Pose[j]);
+                        if (use_fast_lm)
+                            fast_lm_solver_.addZuptPoseDispFactor(i, j, ev.sigma_pos_eff, 1.5);
+                        else
+                            ceres_problem->AddResidualBlock(new ZuptPoseDispFactor(ev.sigma_pos_eff), zupt_loss, para_Pose[i], para_Pose[j]);
                     }
                     ++zupt_cnt;
                 }
             }
         }
-        if (zupt_loss)
+        if (any_zupt)
         {
             for (int k = 0; k <= frame_count; ++k)
             {
                 if (zupt_vel_sigma[k] > 0.0)
                 {
-                    problem.AddResidualBlock(new ZuptVelocityFactor(zupt_vel_sigma[k]), zupt_loss, para_SpeedBias[k]);
+                    if (use_fast_lm)
+                        fast_lm_solver_.addZuptVelocityFactor(k, zupt_vel_sigma[k], 1.5);
+                    else
+                        ceres_problem->AddResidualBlock(new ZuptVelocityFactor(zupt_vel_sigma[k]), zupt_loss, para_SpeedBias[k]);
                 }
             }
         }
@@ -1785,6 +2056,9 @@ void Estimator::optimization()
     last_zupt_newest_ = newest_eval.seg_freeze;
 
     int f_m_cnt = 0;
+    int vis_mono_cnt = 0;
+    int vis_st2_cnt = 0;
+    int vis_st1_cnt = 0;
     int feature_index = -1;
     for (auto &it_per_id : f_manager.feature)
     {
@@ -1797,34 +2071,72 @@ void Estimator::optimization()
             break;
 
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
+        const FeaturePerFrame &f0 = it_per_id.feature_per_frame[0];
+        const Vector3d &pts_i = f0.point;
 
-        Vector3d pts_i = it_per_id.feature_per_frame[0].point;
+        if (use_fast_lm)
+        {
+            fast_lm_solver_.beginFeature(imu_i, pts_i, f0.velocity, f0.cur_td, para_Feature[feature_index][0]);
+        }
 
         for (auto &it_per_frame : it_per_id.feature_per_frame)
         {
             imu_j++;
             if (imu_i != imu_j)
             {
-                Vector3d pts_j = it_per_frame.point;
-                ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
-                                                                                          it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                problem.AddResidualBlock(f_td, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
+                const Vector3d &pts_j = it_per_frame.point;
+                bool usedAniso = false;
+                const Eigen::Matrix2d &sqrtInfoAniso = anisotropicSqrtInfoForPair(
+                    it_per_id, it_per_frame, usedAniso);
+                if (use_fast_lm)
+                {
+                    fast_lm_solver_.addMonoObs(
+                        feature_index, imu_j, pts_j, it_per_frame.velocity,
+                        it_per_frame.cur_td, sqrtInfoAniso);
+                }
+                else
+                {
+                    ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(
+                        pts_i, pts_j, f0.velocity, it_per_frame.velocity,
+                        f0.cur_td, it_per_frame.cur_td,
+                        usedAniso ? &sqrtInfoAniso : nullptr);
+                    ceres_problem->AddResidualBlock(f_td, getVisualLoss(), para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
+                }
+                ++vis_mono_cnt;
             }
 
             if (STEREO && it_per_frame.is_stereo)
             {
-                Vector3d pts_j_right = it_per_frame.pointRight;
+                const Vector3d &pts_j_right = it_per_frame.pointRight;
                 if (imu_i != imu_j)
                 {
-                    ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                           it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    if (use_fast_lm)
+                    {
+                        fast_lm_solver_.addStereo2Obs(
+                            feature_index, imu_j, pts_j_right,
+                            it_per_frame.velocityRight, it_per_frame.cur_td);
+                    }
+                    else
+                    {
+                        ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
+                                                                                               f0.cur_td, it_per_frame.cur_td);
+                        ceres_problem->AddResidualBlock(f, getVisualLoss(), para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    }
+                    ++vis_st2_cnt;
                 }
                 else
                 {
-                    ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                           it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    if (use_fast_lm)
+                    {
+                        fast_lm_solver_.addStereo1Obs(feature_index, pts_j_right);
+                    }
+                    else
+                    {
+                        ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
+                                                                                               f0.cur_td, it_per_frame.cur_td);
+                        ceres_problem->AddResidualBlock(f, getVisualLoss(), para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    }
+                    ++vis_st1_cnt;
                 }
             }
             f_m_cnt++;
@@ -1845,7 +2157,7 @@ void Estimator::optimization()
                 for (int w = 0; w <= frame_count; ++w)
                 {
                     const double hw = Headers[w];
-                    double best_dt = 0.025;
+                    double best_dt = 0.012;
                     const LaserScanFrame *best_scan = nullptr;
                     for (const auto &sc : laser_scans_)
                     {
@@ -1864,8 +2176,15 @@ void Estimator::optimization()
                 }
             }
         }
-        if (any_laser)
+        if (any_laser && laser_depth_enabled_.load(std::memory_order_acquire))
         {
+            const double laser_sig_min = laser_sigma_min_m_.load(std::memory_order_acquire);
+            const double laser_sig_rel = laser_sigma_rel_.load(std::memory_order_acquire);
+            const double laser_host_rel = laser_host_rel_.load(std::memory_order_acquire);
+            const double laser_cauchy = laser_cauchy_delta_.load(std::memory_order_acquire);
+            const double ratio_min = (laser_sig_min <= 0.008) ? 0.72 : 0.68;
+            const double ratio_max = (laser_sig_min <= 0.008) ? 1.38 : 1.48;
+
             auto matchLaserDepth = [](const std::vector<Eigen::Vector3d> &scan, const Eigen::Vector3d &ray,
                                       double radius_rad, double max_spread_m, double &z_out) -> bool {
                 const double r2 = radius_rad * radius_rad;
@@ -1890,7 +2209,7 @@ void Estimator::optimization()
             // the live laser stripe are masked out on frame w, matching landmarks observed on OTHER
             // window frames into window_laser[w] locks metric scale with zero laser-pixel tracking!
             ceres::LossFunction *laser_loss = nullptr;
-            constexpr int kMaxLaserFactors = 48;
+            constexpr int kMaxLaserFactors = 72;
             int f_idx = -1;
             for (auto &it_per_id : f_manager.feature)
             {
@@ -1911,20 +2230,27 @@ void Estimator::optimization()
                 const Vector3d &pts_i = it_per_id.feature_per_frame[0].point;
                 const Vector3d pts_w = Rs[imu_i] * (ric[0] * (pts_i * z_est) + tic[0]) + Ps[imu_i];
 
-                // 1) Host-frame laser depth constraint (gentle unary inverse-depth prior).
+                // 1) Host-frame laser depth constraint (calibrated inverse-depth prior).
                 if (!window_laser[imu_i].empty())
                 {
                     double z_l = 0.0;
                     if (matchLaserDepth(window_laser[imu_i], pts_i, 0.020, 0.014, z_l))
                     {
                         const double ratio = z_est / z_l;
-                        if (ratio >= 0.68 && ratio <= 1.48)
+                        if (ratio >= ratio_min && ratio <= ratio_max)
                         {
                             const double inv_l = 1.0 / z_l;
-                            const double sigma_inv = 0.06 * inv_l;
-                            if (!laser_loss) laser_loss = new ceres::CauchyLoss(0.75);
-                            auto *lf = new LaserHostInvDepthFactor(inv_l, sigma_inv);
-                            problem.AddResidualBlock(lf, laser_loss, para_Feature[f_idx]);
+                            const double sigma_inv = std::max(laser_sig_min / z_l, laser_host_rel) * inv_l;
+                            if (use_fast_lm)
+                            {
+                                fast_lm_solver_.addLaserHostFactor(f_idx, inv_l, sigma_inv, laser_cauchy);
+                            }
+                            else
+                            {
+                                if (!laser_loss) laser_loss = new ceres::CauchyLoss(laser_cauchy);
+                                auto *lf = new LaserHostInvDepthFactor(inv_l, sigma_inv);
+                                ceres_problem->AddResidualBlock(lf, laser_loss, para_Feature[f_idx]);
+                            }
                             ++laser_factor_cnt;
                         }
                     }
@@ -1946,12 +2272,19 @@ void Estimator::optimization()
                     if (!matchLaserDepth(window_laser[imu_j], ray_j, 0.020, 0.014, z_lj))
                         continue;
                     const double ratio = pts_cj.z() / z_lj;
-                    if (ratio < 0.68 || ratio > 1.48)
+                    if (ratio < ratio_min || ratio > ratio_max)
                         continue;
-                    const double sigma_z = std::max(0.018, 0.05 * z_lj);
-                    if (!laser_loss) laser_loss = new ceres::CauchyLoss(0.75);
-                    auto *cf = new LaserCrossDepthFactor(pts_i, z_lj, sigma_z);
-                    problem.AddResidualBlock(cf, laser_loss, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[f_idx]);
+                    const double sigma_z = std::max(laser_sig_min, laser_sig_rel * z_lj);
+                    if (use_fast_lm)
+                    {
+                        fast_lm_solver_.addLaserCrossFactor(f_idx, imu_j, z_lj, sigma_z, laser_cauchy);
+                    }
+                    else
+                    {
+                        if (!laser_loss) laser_loss = new ceres::CauchyLoss(laser_cauchy);
+                        auto *cf = new LaserCrossDepthFactor(pts_i, z_lj, sigma_z);
+                        ceres_problem->AddResidualBlock(cf, laser_loss, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[f_idx]);
+                    }
                     added_cross = true;
                     ++laser_factor_cnt;
                 }
@@ -1960,35 +2293,251 @@ void Estimator::optimization()
     }
     last_laser_factors_ = laser_factor_cnt;
 
-    ROS_DEBUG("visual measurement count: %d laser depth factors: %d", f_m_cnt, laser_factor_cnt);
+    // Tightly-coupled 2-World Gaussian Splat Virtual-Eye KLT 2D-3D reprojection factors.
+    // Anchors global (X, Y, Z, yaw) + metric scale directly inside the Ceres sliding window
+    // alongside IMUFactor and real stereo tracks, without touching MarginalizationInfo so the
+    // relative prior stays clean and toggling 2W / relocalizing leaves zero stale bias.
+    int splat_factor_cnt = 0;
+    int splat_frame_cnt = 0;
+    last_opt_used_splat_ = false;
+    if (solver_flag == NON_LINEAR && USE_IMU && frame_count >= 1)
+    {
+        std::vector<SplatObsFrame> window_splat(frame_count + 1);
+        bool any_splat = false;
+        {
+            std::lock_guard<std::mutex> slk(mSplatBuf);
+            if (!splat_obs_frames_.empty())
+            {
+                const uint32_t cur_epoch = active_splat_anchor_epoch_;
+                for (int w = 0; w <= frame_count; ++w)
+                {
+                    const double hw = Headers[w];
+                    double best_dt = 0.004;
+                    const SplatObsFrame *best = nullptr;
+                    for (const auto &sf : splat_obs_frames_)
+                    {
+                        if (sf.anchor_epoch != cur_epoch) continue;
+                        const double dt = std::abs(sf.ts - hw);
+                        if (dt < best_dt)
+                        {
+                            best_dt = dt;
+                            best = &sf;
+                        }
+                    }
+                    if (best && best->obs.size() >= 6)
+                    {
+                        window_splat[w] = *best;
+                        any_splat = true;
+                    }
+                }
+                // Retain only entries matching active window keyframes or freshly arrived (< 0.25 s old)
+                // so stationary keyframes survive multi-minute holds while slid-out frames are reclaimed.
+                const double newest_ts = Headers[frame_count];
+                std::deque<SplatObsFrame> kept;
+                for (auto &sf : splat_obs_frames_)
+                {
+                    if (sf.anchor_epoch != cur_epoch) continue;
+                    bool keep = (sf.ts > newest_ts - 0.25);
+                    if (!keep)
+                    {
+                        for (int w = 0; w <= frame_count; ++w)
+                        {
+                            if (std::abs(sf.ts - Headers[w]) < 0.004)
+                            {
+                                keep = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (keep) kept.push_back(std::move(sf));
+                }
+                splat_obs_frames_.swap(kept);
+            }
+        }
+
+        if (any_splat)
+        {
+            ceres::LossFunction *splat_loss = nullptr;
+            constexpr int kMaxSplatPerFrame = 24;
+            constexpr int kMaxSplatTotal = 220;
+            std::vector<size_t> valid_idx;
+            std::vector<double> valid_errs;
+            valid_idx.reserve(32);
+            valid_errs.reserve(32);
+
+            // Walk newest -> oldest so recent frames always get priority under the total cap.
+            for (int w = frame_count; w >= 0 && splat_factor_cnt < kMaxSplatTotal; --w)
+            {
+                const auto &sf = window_splat[w];
+                if (sf.obs.size() < 6) continue;
+                if (!Rs[w].allFinite() || !Ps[w].allFinite() ||
+                    !ric[0].allFinite() || !tic[0].allFinite())
+                    continue;
+
+                valid_idx.clear();
+                valid_errs.clear();
+                for (size_t i = 0; i < sf.obs.size(); ++i)
+                {
+                    const auto &o = sf.obs[i];
+                    if (!o.p_w_vio.allFinite() || !o.uv_norm.allFinite()) continue;
+                    const Eigen::Vector3d pts_imu = Rs[w].transpose() * (o.p_w_vio - Ps[w]);
+                    const Eigen::Vector3d pts_cam = ric[0].transpose() * (pts_imu - tic[0]);
+                    if (!pts_cam.allFinite() || pts_cam.z() <= 0.05 || pts_cam.z() > 15.0) continue;
+                    const Eigen::Vector2d pred_uv(pts_cam.x() / pts_cam.z(), pts_cam.y() / pts_cam.z());
+                    const double err_px = (pred_uv - o.uv_norm).norm() * FOCAL_LENGTH;
+                    if (!std::isfinite(err_px) || err_px > 65.0) continue;
+                    valid_idx.push_back(i);
+                    valid_errs.push_back(err_px);
+                }
+                if (valid_idx.size() < 6) continue;
+
+                const size_t mid = valid_errs.size() / 2;
+                std::nth_element(valid_errs.begin(), valid_errs.begin() + mid, valid_errs.end());
+                const double med_err_px = valid_errs[mid];
+                if (med_err_px > 50.0) continue;
+
+                if (!use_fast_lm && !splat_loss) splat_loss = new ceres::HuberLoss(1.5);
+                const double floor_px = (sf.source_kind == 2)
+                    ? 0.85   // Real-photo Sparse-SfM 3D anchors (sub-mm bundle-adjusted!)
+                    : (sf.source_kind == 1 || sf.is_klt)
+                        ? 1.25   // Full 640x480 median-depth laser-masked Virtual-Eye KLT
+                        : 1.90;  // Splat LightGlue fallback
+                int added_frame = 0;
+                for (size_t idx_o : valid_idx)
+                {
+                    if (added_frame >= kMaxSplatPerFrame || splat_factor_cnt >= kMaxSplatTotal) break;
+                    const auto &o = sf.obs[idx_o];
+                    const Eigen::Matrix2d W = SplatLandmarkReprojFactor::computeAnisotropicSqrtInfo(
+                        o.cov_xx, o.cov_xy, o.cov_yy, floor_px, FOCAL_LENGTH);
+                    if (use_fast_lm)
+                    {
+                        fast_lm_solver_.addSplatFactor(w, o.p_w_vio, o.uv_norm, W, 1.5);
+                    }
+                    else
+                    {
+                        auto *fac = new SplatLandmarkReprojFactor(o.p_w_vio, o.uv_norm, W);
+                        ceres_problem->AddResidualBlock(fac, splat_loss, para_Pose[w], para_Ex_Pose[0]);
+                    }
+                    ++added_frame;
+                    ++splat_factor_cnt;
+                }
+                if (added_frame > 0) ++splat_frame_cnt;
+            }
+        }
+    }
+    last_splat_factors_ = splat_factor_cnt;
+    last_splat_frames_ = splat_frame_cnt;
+    last_opt_used_splat_ = (splat_factor_cnt >= 6);
+
+    ROS_DEBUG("visual measurement count: %d laser depth factors: %d splat factors: %d (%d frames)",
+              f_m_cnt, laser_factor_cnt, splat_factor_cnt, splat_frame_cnt);
     // printf("prepare for ceres: %f \n", t_prepare.toc());
 
-    ceres::Solver::Options options;
-    options.logging_type = ceres::SILENT;
-
-    options.linear_solver_type = ceres::DENSE_SCHUR;
-    options.num_threads = ceres_num_threads_;
-    options.trust_region_strategy_type = ceres::DOGLEG;
+    const double base_solver_time = (solver_time_override_sec_ > 0.0) ? solver_time_override_sec_ : SOLVER_TIME;
+    int max_iters = NUM_ITERATIONS;
+    double max_time_sec = base_solver_time;
     if (solver_flag == INITIAL)
     {
-        options.max_num_iterations = std::max(NUM_ITERATIONS, 15);
-        options.max_solver_time_in_seconds = std::max(SOLVER_TIME, 0.08);
+        max_iters = std::max(NUM_ITERATIONS, 15);
+        max_time_sec = std::max(base_solver_time, 0.08);
+    }
+    else if (marginalization_flag == MARGIN_OLD)
+    {
+        max_time_sec = base_solver_time * 4.0 / 5.0;
+    }
+
+    last_ceres_diag_.build_ms = t_prepare.toc();
+    if (use_fast_lm)
+    {
+        FastSchurLmSolver::Options lm_opt;
+        lm_opt.max_iterations = max_iters;
+        lm_opt.max_time_sec = max_time_sec;
+        TicToc t_solver;
+        const FastSchurLmSolver::Summary sum = fast_lm_solver_.solve(lm_opt);
+        fast_lm_solver_.writeBackState(para_Pose, para_SpeedBias, para_Ex_Pose, para_Td[0][0], para_Feature);
+        last_ceres_ms_ = t_solver.toc();
+        auto &d = last_ceres_diag_;
+        d.ceres_ms = last_ceres_ms_;
+        d.pre_ms = sum.pre_ms;
+        d.res_ms = sum.res_ms;
+        d.jac_ms = sum.jac_ms;
+        d.lin_ms = sum.lin_ms;
+        d.tr_other_ms = sum.tr_other_ms;
+        d.post_ms = 0.0;
+        d.feat_cnt = feature_index + 1;
+        d.mono_cnt = vis_mono_cnt;
+        d.st2_cnt = vis_st2_cnt;
+        d.st1_cnt = vis_st1_cnt;
+        d.rblk = sum.num_residual_blocks;
+        d.res_dim = sum.num_residuals;
+        d.peff = sum.num_eff_params;
+        d.e_blk = sum.e_blocks;
+        d.f_blk = sum.f_blocks;
+        d.marg_n = (last_marginalization_info && last_marginalization_info->valid) ? last_marginalization_info->n : 0;
+        d.threads_used = 1;
+        d.ok_steps = sum.ok_steps;
+        d.fail_steps = sum.fail_steps;
+        d.lin_solves = sum.lin_solves;
+        d.jac_evals = sum.jac_evals;
+        d.res_evals = sum.res_evals;
+        d.term_type = (sum.term == FastSchurLmSolver::TERM_CONVERGENCE)
+            ? static_cast<int>(ceres::CONVERGENCE)
+            : (sum.term == FastSchurLmSolver::TERM_NO_CONVERGENCE)
+                ? static_cast<int>(ceres::NO_CONVERGENCE)
+                : static_cast<int>(ceres::FAILURE);
+        d.is_margin_old = (marginalization_flag == MARGIN_OLD);
+        std::snprintf(d.schur_given, sizeof(d.schur_given), "1x1");
+        std::snprintf(d.schur_used, sizeof(d.schur_used), "fastLMm");
     }
     else
     {
-        options.max_num_iterations = NUM_ITERATIONS;
-        if (marginalization_flag == MARGIN_OLD)
-            options.max_solver_time_in_seconds = SOLVER_TIME * 4.0 / 5.0;
-        else
-            options.max_solver_time_in_seconds = SOLVER_TIME;
+        ceres::Solver::Options options;
+        options.logging_type = ceres::SILENT;
+        options.linear_solver_type = ceres::DENSE_SCHUR;
+        options.num_threads = ceres_num_threads_;
+        options.trust_region_strategy_type = ceres::DOGLEG;
+        options.max_num_iterations = max_iters;
+        options.max_solver_time_in_seconds = max_time_sec;
+        TicToc t_solver;
+        ceres::Solver::Summary summary;
+        ceres::Solve(options, ceres_problem.get(), &summary);
+        last_ceres_ms_ = t_solver.toc();
+        {
+            auto &d = last_ceres_diag_;
+            d.ceres_ms = last_ceres_ms_;
+            d.pre_ms = summary.preprocessor_time_in_seconds * 1e3;
+            d.res_ms = summary.residual_evaluation_time_in_seconds * 1e3;
+            d.jac_ms = summary.jacobian_evaluation_time_in_seconds * 1e3;
+            d.lin_ms = summary.linear_solver_time_in_seconds * 1e3;
+            const double tr_oth = summary.minimizer_time_in_seconds
+                - summary.residual_evaluation_time_in_seconds
+                - summary.jacobian_evaluation_time_in_seconds
+                - summary.linear_solver_time_in_seconds;
+            d.tr_other_ms = (tr_oth > 0.0) ? (tr_oth * 1e3) : 0.0;
+            d.post_ms = summary.postprocessor_time_in_seconds * 1e3;
+            d.feat_cnt = feature_index + 1;
+            d.mono_cnt = vis_mono_cnt;
+            d.st2_cnt = vis_st2_cnt;
+            d.st1_cnt = vis_st1_cnt;
+            d.rblk = summary.num_residual_blocks_reduced;
+            d.res_dim = summary.num_residuals_reduced;
+            d.peff = summary.num_effective_parameters_reduced;
+            d.e_blk = summary.linear_solver_ordering_used.size() >= 1 ? summary.linear_solver_ordering_used[0] : -1;
+            d.f_blk = summary.linear_solver_ordering_used.size() >= 2 ? summary.linear_solver_ordering_used[1] : -1;
+            d.marg_n = (last_marginalization_info && last_marginalization_info->valid) ? last_marginalization_info->n : 0;
+            d.threads_used = summary.num_threads_used;
+            d.ok_steps = summary.num_successful_steps;
+            d.fail_steps = summary.num_unsuccessful_steps;
+            d.lin_solves = summary.num_linear_solves;
+            d.jac_evals = summary.num_jacobian_evaluations;
+            d.res_evals = summary.num_residual_evaluations;
+            d.term_type = static_cast<int>(summary.termination_type);
+            d.is_margin_old = (marginalization_flag == MARGIN_OLD);
+            std::snprintf(d.schur_given, sizeof(d.schur_given), "%s", summary.schur_structure_given.c_str());
+            std::snprintf(d.schur_used, sizeof(d.schur_used), "%s", summary.schur_structure_used.c_str());
+        }
+        ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
     }
-    TicToc t_solver;
-    ceres::Solver::Summary summary;
-    ceres::Solve(options, &problem, &summary);
-    last_ceres_ms_ = t_solver.toc();
-    // cout << summary.BriefReport() << endl;
-    ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
-    // printf("solver costs: %f \n", last_ceres_ms_);
 
     double2vector();
     // printf("frame_count: %d \n", frame_count);
@@ -1996,6 +2545,8 @@ void Estimator::optimization()
     if (frame_count < WINDOW_SIZE)
     {
         last_marg_ms_ = 0.0;
+        last_ceres_diag_.marg_ms = 0.0;
+        prob_dtor_timer.arm(&last_ceres_diag_.dtor_ms);
         return;
     }
 
@@ -2005,144 +2556,174 @@ void Estimator::optimization()
         MarginalizationInfo *marginalization_info = new MarginalizationInfo();
         vector2double();
 
-        if (last_marginalization_info && last_marginalization_info->valid)
+        vector<double *> parameter_blocks;
+        if (use_fast_lm)
         {
-            vector<int> drop_set;
-            for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size()); i++)
+            bool zupt_m_active = false;
+            double zupt_m_sig_vel = 0.0;
+            double zupt_m_sig_pos = 0.0;
+            if (USE_IMU && solver_flag == NON_LINEAR && eff_zupt_cfg.enabled)
             {
-                if (last_marginalization_parameter_blocks[i] == para_Pose[0] ||
-                    last_marginalization_parameter_blocks[i] == para_SpeedBias[0])
-                    drop_set.push_back(i);
-            }
-            // construct new marginlization_factor
-            MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(marginalization_factor, NULL,
-                                                                           last_marginalization_parameter_blocks,
-                                                                           drop_set);
-            marginalization_info->addResidualBlockInfo(residual_block_info);
-        }
-
-        ceres::HuberLoss zupt_marg_loss(1.5);
-        if (USE_IMU)
-        {
-            if (pre_integrations[1]->sum_dt < 10.0)
-            {
-                IMUFactor *imu_factor = new IMUFactor(pre_integrations[1]);
-                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(imu_factor, NULL,
-                                                                               vector<double *>{para_Pose[0], para_SpeedBias[0], para_Pose[1], para_SpeedBias[1]},
-                                                                               vector<int>{0, 1});
-                marginalization_info->addResidualBlockInfo(residual_block_info);
-            }
-            else
-            {
-                BiasContinuityFactor *bc_factor = new BiasContinuityFactor(0.05, 0.005);
-                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(bc_factor, NULL,
-                                                                               vector<double *>{para_SpeedBias[0], para_SpeedBias[1]},
-                                                                               vector<int>{0});
-                marginalization_info->addResidualBlockInfo(residual_block_info);
-            }
-
-            if (solver_flag == NON_LINEAR && eff_zupt_cfg.enabled)
-            {
-                const ZuptEvalResult ev01 = evaluateIntervalZupt(0, 1);
+                const ZuptEvalResult ev01 = has_cached_ev01 ? cached_ev01 : evaluateIntervalZupt(0, 1);
                 if (ev01.active && ev01.sigma_vel_eff > 0.0)
                 {
-                    ZuptVelocityFactor *zv_factor = new ZuptVelocityFactor(ev01.sigma_vel_eff);
-                    ResidualBlockInfo *zv_info = new ResidualBlockInfo(zv_factor, &zupt_marg_loss,
-                                                                       vector<double *>{para_SpeedBias[0]},
-                                                                       vector<int>{0});
-                    marginalization_info->addResidualBlockInfo(zv_info);
+                    zupt_m_active = true;
+                    zupt_m_sig_vel = ev01.sigma_vel_eff;
+                    zupt_m_sig_pos = ev01.sigma_pos_eff;
+                }
+            }
+            parameter_blocks = fast_lm_solver_.marginalizeOld(
+                para_Pose, para_SpeedBias, para_Ex_Pose, para_Td, para_Feature,
+                zupt_m_active, zupt_m_sig_vel, zupt_m_sig_pos, marginalization_info);
+        }
+        else
+        {
+            if (last_marginalization_info && last_marginalization_info->valid)
+            {
+                vector<int> drop_set;
+                for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size()); i++)
+                {
+                    if (last_marginalization_parameter_blocks[i] == para_Pose[0] ||
+                        last_marginalization_parameter_blocks[i] == para_SpeedBias[0])
+                        drop_set.push_back(i);
+                }
+                // construct new marginlization_factor
+                MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
+                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(marginalization_factor, NULL,
+                                                                               last_marginalization_parameter_blocks,
+                                                                               drop_set);
+                marginalization_info->addResidualBlockInfo(residual_block_info);
+            }
 
-                    if (ev01.sigma_pos_eff > 0.0)
+            ceres::HuberLoss zupt_marg_loss(1.5);
+            ceres::HuberLoss visual_marg_loss(1.0);
+            ceres::LossFunction *marg_vis_loss_ptr = loss_function ? loss_function : static_cast<ceres::LossFunction *>(&visual_marg_loss);
+            if (USE_IMU)
+            {
+                if (isUsableImuPreint(pre_integrations[1]))
+                {
+                    IMUFactor *imu_factor = new IMUFactor(pre_integrations[1]);
+                    ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(imu_factor, NULL,
+                                                                                   vector<double *>{para_Pose[0], para_SpeedBias[0], para_Pose[1], para_SpeedBias[1]},
+                                                                                   vector<int>{0, 1});
+                    marginalization_info->addResidualBlockInfo(residual_block_info);
+                }
+                else
+                {
+                    BiasContinuityFactor *bc_factor = new BiasContinuityFactor(0.05, 0.005);
+                    ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(bc_factor, NULL,
+                                                                                   vector<double *>{para_SpeedBias[0], para_SpeedBias[1]},
+                                                                                   vector<int>{0});
+                    marginalization_info->addResidualBlockInfo(residual_block_info);
+                }
+
+                if (solver_flag == NON_LINEAR && eff_zupt_cfg.enabled)
+                {
+                    const ZuptEvalResult ev01 = has_cached_ev01 ? cached_ev01 : evaluateIntervalZupt(0, 1);
+                    if (ev01.active && ev01.sigma_vel_eff > 0.0)
                     {
-                        ZuptPoseDispFactor *zp_factor = new ZuptPoseDispFactor(ev01.sigma_pos_eff);
-                        ResidualBlockInfo *zp_info = new ResidualBlockInfo(zp_factor, &zupt_marg_loss,
-                                                                           vector<double *>{para_Pose[0], para_Pose[1]},
+                        ZuptVelocityFactor *zv_factor = new ZuptVelocityFactor(ev01.sigma_vel_eff);
+                        ResidualBlockInfo *zv_info = new ResidualBlockInfo(zv_factor, &zupt_marg_loss,
+                                                                           vector<double *>{para_SpeedBias[0]},
                                                                            vector<int>{0});
-                        marginalization_info->addResidualBlockInfo(zp_info);
+                        marginalization_info->addResidualBlockInfo(zv_info);
+
+                        if (ev01.sigma_pos_eff > 0.0)
+                        {
+                            ZuptPoseDispFactor *zp_factor = new ZuptPoseDispFactor(ev01.sigma_pos_eff);
+                            ResidualBlockInfo *zp_info = new ResidualBlockInfo(zp_factor, &zupt_marg_loss,
+                                                                               vector<double *>{para_Pose[0], para_Pose[1]},
+                                                                               vector<int>{0});
+                            marginalization_info->addResidualBlockInfo(zp_info);
+                        }
                     }
                 }
             }
-        }
 
-        {
-            int feature_index = -1;
-            for (auto &it_per_id : f_manager.feature)
             {
-                it_per_id.used_num = it_per_id.feature_per_frame.size();
-                if (!it_per_id.isUsableForOpt())
-                    continue;
-
-                ++feature_index;
-                if (feature_index >= NUM_OF_F)
-                    break;
-
-                int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
-                if (imu_i != 0)
-                    continue;
-
-                Vector3d pts_i = it_per_id.feature_per_frame[0].point;
-
-                for (auto &it_per_frame : it_per_id.feature_per_frame)
+                int feature_index = -1;
+                for (auto &it_per_id : f_manager.feature)
                 {
-                    imu_j++;
-                    if (imu_i != imu_j)
+                    it_per_id.used_num = it_per_id.feature_per_frame.size();
+                    if (!it_per_id.isUsableForOpt())
+                        continue;
+
+                    ++feature_index;
+                    if (feature_index >= NUM_OF_F)
+                        break;
+
+                    int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
+                    if (imu_i != 0)
+                        continue;
+
+                    Vector3d pts_i = it_per_id.feature_per_frame[0].point;
+
+                    for (auto &it_per_frame : it_per_id.feature_per_frame)
                     {
-                        Vector3d pts_j = it_per_frame.point;
-                        ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
-                                                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                        ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f_td, loss_function,
-                                                                                       vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]},
-                                                                                       vector<int>{0, 3});
-                        marginalization_info->addResidualBlockInfo(residual_block_info);
-                    }
-                    if (STEREO && it_per_frame.is_stereo)
-                    {
-                        Vector3d pts_j_right = it_per_frame.pointRight;
+                        imu_j++;
                         if (imu_i != imu_j)
                         {
-                            ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                                   it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, loss_function,
-                                                                                           vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
-                                                                                           vector<int>{0, 4});
+                            Vector3d pts_j = it_per_frame.point;
+                            bool usedAniso = false;
+                            const Eigen::Matrix2d &sqrtInfoAniso = anisotropicSqrtInfoForPair(
+                                it_per_id, it_per_frame, usedAniso);
+                            ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(
+                                pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
+                                it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td,
+                                usedAniso ? &sqrtInfoAniso : nullptr);
+                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f_td, marg_vis_loss_ptr,
+                                                                                           vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]},
+                                                                                           vector<int>{0, 3});
                             marginalization_info->addResidualBlockInfo(residual_block_info);
                         }
-                        else
+                        if (STEREO && it_per_frame.is_stereo)
                         {
-                            ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                                   it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                            ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, loss_function,
-                                                                                           vector<double *>{para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
-                                                                                           vector<int>{2});
-                            marginalization_info->addResidualBlockInfo(residual_block_info);
+                            Vector3d pts_j_right = it_per_frame.pointRight;
+                            if (imu_i != imu_j)
+                            {
+                                ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
+                                                                                                       it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
+                                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, marg_vis_loss_ptr,
+                                                                                               vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
+                                                                                               vector<int>{0, 4});
+                                marginalization_info->addResidualBlockInfo(residual_block_info);
+                            }
+                            else
+                            {
+                                ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
+                                                                                                       it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
+                                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, marg_vis_loss_ptr,
+                                                                                               vector<double *>{para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
+                                                                                               vector<int>{2});
+                                marginalization_info->addResidualBlockInfo(residual_block_info);
+                            }
                         }
                     }
                 }
             }
+
+            TicToc t_pre_margin;
+            marginalization_info->preMarginalize();
+            ROS_DEBUG("pre marginalization %f ms", t_pre_margin.toc());
+
+            TicToc t_margin;
+            marginalization_info->marginalize(ceres_num_threads_);
+            ROS_DEBUG("marginalization %f ms", t_margin.toc());
+
+            std::unordered_map<long, double *> addr_shift;
+            for (int i = 1; i <= WINDOW_SIZE; i++)
+            {
+                addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i - 1];
+                if (USE_IMU)
+                    addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i - 1];
+            }
+            for (int i = 0; i < NUM_OF_CAM; i++)
+                addr_shift[reinterpret_cast<long>(para_Ex_Pose[i])] = para_Ex_Pose[i];
+
+            addr_shift[reinterpret_cast<long>(para_Td[0])] = para_Td[0];
+
+            parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);
         }
-
-        TicToc t_pre_margin;
-        marginalization_info->preMarginalize();
-        ROS_DEBUG("pre marginalization %f ms", t_pre_margin.toc());
-
-        TicToc t_margin;
-        marginalization_info->marginalize(ceres_num_threads_);
-        ROS_DEBUG("marginalization %f ms", t_margin.toc());
-
-        std::unordered_map<long, double *> addr_shift;
-        for (int i = 1; i <= WINDOW_SIZE; i++)
-        {
-            addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i - 1];
-            if (USE_IMU)
-                addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i - 1];
-        }
-        for (int i = 0; i < NUM_OF_CAM; i++)
-            addr_shift[reinterpret_cast<long>(para_Ex_Pose[i])] = para_Ex_Pose[i];
-
-        addr_shift[reinterpret_cast<long>(para_Td[0])] = para_Td[0];
-
-        vector<double *> parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);
 
         if (last_marginalization_info)
             delete last_marginalization_info;
@@ -2157,58 +2738,68 @@ void Estimator::optimization()
 
             MarginalizationInfo *marginalization_info = new MarginalizationInfo();
             vector2double();
-            if (last_marginalization_info && last_marginalization_info->valid)
+            vector<double *> parameter_blocks;
+            if (use_fast_lm)
             {
-                vector<int> drop_set;
-                for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size()); i++)
-                {
-                    ROS_ASSERT(last_marginalization_parameter_blocks[i] != para_SpeedBias[WINDOW_SIZE - 1]);
-                    if (last_marginalization_parameter_blocks[i] == para_Pose[WINDOW_SIZE - 1])
-                        drop_set.push_back(i);
-                }
-                // construct new marginlization_factor
-                MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-                ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(marginalization_factor, NULL,
-                                                                               last_marginalization_parameter_blocks,
-                                                                               drop_set);
-
-                marginalization_info->addResidualBlockInfo(residual_block_info);
+                parameter_blocks = fast_lm_solver_.marginalizeSecondNew(
+                    para_Pose, para_SpeedBias, para_Ex_Pose, para_Td, para_Feature,
+                    WINDOW_SIZE - 1, marginalization_info);
             }
-
-            TicToc t_pre_margin;
-            ROS_DEBUG("begin marginalization");
-            marginalization_info->preMarginalize();
-            ROS_DEBUG("end pre marginalization, %f ms", t_pre_margin.toc());
-
-            TicToc t_margin;
-            ROS_DEBUG("begin marginalization");
-            marginalization_info->marginalize(ceres_num_threads_);
-            ROS_DEBUG("end marginalization, %f ms", t_margin.toc());
-
-            std::unordered_map<long, double *> addr_shift;
-            for (int i = 0; i <= WINDOW_SIZE; i++)
+            else
             {
-                if (i == WINDOW_SIZE - 1)
-                    continue;
-                else if (i == WINDOW_SIZE)
+                if (last_marginalization_info && last_marginalization_info->valid)
                 {
-                    addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i - 1];
-                    if (USE_IMU)
-                        addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i - 1];
+                    vector<int> drop_set;
+                    for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size()); i++)
+                    {
+                        ROS_ASSERT(last_marginalization_parameter_blocks[i] != para_SpeedBias[WINDOW_SIZE - 1]);
+                        if (last_marginalization_parameter_blocks[i] == para_Pose[WINDOW_SIZE - 1])
+                            drop_set.push_back(i);
+                    }
+                    // construct new marginlization_factor
+                    MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
+                    ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(marginalization_factor, NULL,
+                                                                                   last_marginalization_parameter_blocks,
+                                                                                   drop_set);
+
+                    marginalization_info->addResidualBlockInfo(residual_block_info);
                 }
-                else
+
+                TicToc t_pre_margin;
+                ROS_DEBUG("begin marginalization");
+                marginalization_info->preMarginalize();
+                ROS_DEBUG("end pre marginalization, %f ms", t_pre_margin.toc());
+
+                TicToc t_margin;
+                ROS_DEBUG("begin marginalization");
+                marginalization_info->marginalize(ceres_num_threads_);
+                ROS_DEBUG("end marginalization, %f ms", t_margin.toc());
+
+                std::unordered_map<long, double *> addr_shift;
+                for (int i = 0; i <= WINDOW_SIZE; i++)
                 {
-                    addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i];
-                    if (USE_IMU)
-                        addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i];
+                    if (i == WINDOW_SIZE - 1)
+                        continue;
+                    else if (i == WINDOW_SIZE)
+                    {
+                        addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i - 1];
+                        if (USE_IMU)
+                            addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i - 1];
+                    }
+                    else
+                    {
+                        addr_shift[reinterpret_cast<long>(para_Pose[i])] = para_Pose[i];
+                        if (USE_IMU)
+                            addr_shift[reinterpret_cast<long>(para_SpeedBias[i])] = para_SpeedBias[i];
+                    }
                 }
+                for (int i = 0; i < NUM_OF_CAM; i++)
+                    addr_shift[reinterpret_cast<long>(para_Ex_Pose[i])] = para_Ex_Pose[i];
+
+                addr_shift[reinterpret_cast<long>(para_Td[0])] = para_Td[0];
+
+                parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);
             }
-            for (int i = 0; i < NUM_OF_CAM; i++)
-                addr_shift[reinterpret_cast<long>(para_Ex_Pose[i])] = para_Ex_Pose[i];
-
-            addr_shift[reinterpret_cast<long>(para_Td[0])] = para_Td[0];
-
-            vector<double *> parameter_blocks = marginalization_info->getParameterBlocks(addr_shift);
             if (last_marginalization_info)
                 delete last_marginalization_info;
             last_marginalization_info = marginalization_info;
@@ -2216,6 +2807,8 @@ void Estimator::optimization()
         }
     }
     last_marg_ms_ = t_whole_marginalization.toc();
+    last_ceres_diag_.marg_ms = last_marg_ms_;
+    prob_dtor_timer.arm(&last_ceres_diag_.dtor_ms);
     // printf("whole marginalization costs: %f \n", last_marg_ms_);
     // printf("whole time for ceres: %f \n", t_whole.toc());
 }
@@ -2346,7 +2939,7 @@ void Estimator::slideWindowOld()
         R1 = Rs[0] * ric[0];
         P0 = back_P0 + back_R0 * tic[0];
         P1 = Ps[0] + Rs[0] * tic[0];
-        f_manager.removeBackShiftDepth(R0, P0, R1, P1);
+        f_manager.removeBackShiftDepth(R0, P0, R1, P1, td);
     }
     else
         f_manager.removeBack();
@@ -2406,10 +2999,12 @@ double Estimator::reprojectionError(Matrix3d &Ri, Vector3d &Pi, Matrix3d &rici, 
 {
     Vector3d pts_w = Ri * (rici * (depth * uvi) + tici) + Pi;
     Vector3d pts_cj = ricj.transpose() * (Rj.transpose() * (pts_w - Pj) - ticj);
+    if (!pts_cj.allFinite() || pts_cj.z() <= 1e-4)
+        return 1e6;
     Vector2d residual = (pts_cj / pts_cj.z()).head<2>() - uvj.head<2>();
-    double rx = residual.x();
-    double ry = residual.y();
-    return sqrt(rx * rx + ry * ry);
+    if (!residual.allFinite())
+        return 1e6;
+    return residual.norm();
 }
 
 void Estimator::outliersRejection(set<int> &removeIndex)
@@ -2425,48 +3020,83 @@ void Estimator::outliersRejection(set<int> &removeIndex)
             continue;
         feature_index++;
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
-        Vector3d pts_i = it_per_id.feature_per_frame[0].point;
+        const auto &f0 = it_per_id.feature_per_frame[0];
+        // Apply per-row rolling-shutter center-row warp matching Ceres projection factors (P1-03).
+        const double dt_i = (ROLLING_SHUTTER && std::isfinite(td) && std::isfinite(f0.cur_td)) ? (td - f0.cur_td) : 0.0;
+        Vector3d pts_i = f0.point;
+        pts_i.x() -= dt_i * f0.velocity.x();
+        pts_i.y() -= dt_i * f0.velocity.y();
+        Vector3d pts_i_raw = f0.point;
         double depth = it_per_id.estimated_depth;
+        bool hardOutlier = false;
         for (auto &it_per_frame : it_per_id.feature_per_frame)
         {
             imu_j++;
+            const double dt_j = (ROLLING_SHUTTER && std::isfinite(td) && std::isfinite(it_per_frame.cur_td)) ? (td - it_per_frame.cur_td) : 0.0;
             if (imu_i != imu_j)
             {
                 Vector3d pts_j = it_per_frame.point;
-                double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
-                                                     Rs[imu_j], Ps[imu_j], ric[0], tic[0],
-                                                     depth, pts_i, pts_j);
-                err += tmp_error;
-                errCnt++;
-                // printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
-            }
-            // need to rewrite projecton factor.........
-            if (STEREO && it_per_frame.is_stereo)
-            {
-
-                Vector3d pts_j_right = it_per_frame.pointRight;
-                if (imu_i != imu_j)
+                pts_j.x() -= dt_j * it_per_frame.velocity.x();
+                pts_j.y() -= dt_j * it_per_frame.velocity.y();
+                bool usedAniso = false;
+                const Eigen::Matrix2d &W = anisotropicSqrtInfoForPair(
+                    it_per_id, it_per_frame, usedAniso);
+                if (usedAniso)
                 {
-                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
-                                                         Rs[imu_j], Ps[imu_j], ric[1], tic[1],
-                                                         depth, pts_i, pts_j_right);
-                    err += tmp_error;
-                    errCnt++;
-                    // printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
+                    Vector3d pts_w = Rs[imu_i] * (ric[0] * (depth * pts_i) + tic[0]) + Ps[imu_i];
+                    Vector3d pts_cj = ric[0].transpose() * (Rs[imu_j].transpose() * (pts_w - Ps[imu_j]) - tic[0]);
+                    if (!pts_cj.allFinite() || pts_cj.z() <= 1e-4)
+                    {
+                        hardOutlier = true;
+                        err += 1.0;
+                    }
+                    else
+                    {
+                        Vector2d res = (pts_cj / pts_cj.z()).head<2>() - pts_j.head<2>();
+                        // Hard Euclidean cap (7.5 px) prevents gross outliers from hiding inside wide ellipses.
+                        if (res.norm() * FOCAL_LENGTH > 7.5) hardOutlier = true;
+                        // Anisotropic Mahalanobis distance scaled to match isotropic FOCAL_LENGTH * err > 3.0 (2.0 sigma).
+                        const double tmp_error = 1.5 * (W * res).norm() / FOCAL_LENGTH;
+                        err += tmp_error;
+                    }
                 }
                 else
                 {
                     double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
+                                                         Rs[imu_j], Ps[imu_j], ric[0], tic[0],
+                                                         depth, pts_i, pts_j);
+                    err += tmp_error;
+                }
+                errCnt++;
+                // printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
+            }
+            if (STEREO && it_per_frame.is_stereo)
+            {
+                if (imu_i != imu_j)
+                {
+                    Vector3d pts_j_right = it_per_frame.pointRight;
+                    pts_j_right.x() -= dt_j * it_per_frame.velocityRight.x();
+                    pts_j_right.y() -= dt_j * it_per_frame.velocityRight.y();
+                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
                                                          Rs[imu_j], Ps[imu_j], ric[1], tic[1],
                                                          depth, pts_i, pts_j_right);
                     err += tmp_error;
                     errCnt++;
-                    // printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
+                }
+                else
+                {
+                    // Same-frame stereo obs are already synchronized to t_obs0 (matching ProjectionOneFrameTwoCamFactor).
+                    Vector3d pts_j_right_raw = it_per_frame.pointRight;
+                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
+                                                         Rs[imu_j], Ps[imu_j], ric[1], tic[1],
+                                                         depth, pts_i_raw, pts_j_right_raw);
+                    err += tmp_error;
+                    errCnt++;
                 }
             }
         }
-        double ave_err = err / errCnt;
-        if (ave_err * FOCAL_LENGTH > 3)
+        double ave_err = (errCnt > 0) ? (err / errCnt) : 0.0;
+        if (hardOutlier || ave_err * FOCAL_LENGTH > 3)
             removeIndex.insert(it_per_id.feature_id);
     }
 }

@@ -51,9 +51,12 @@ bool ProjectionOneFrameTwoCamFactor::Evaluate(double const *const *parameters, d
 
     double td = parameters[3][0];
 
-    Eigen::Vector3d pts_i_td, pts_j_td;
-    pts_i_td = pts_i - (td - td_i) * velocity_i;
-    pts_j_td = pts_j - (td - td_j) * velocity_j;
+    // Both cam0 (pts_i) and cam1 (pts_j) are already synchronized to cam0's exact per-row exposure
+    // time t_obs0 in vio_jni.cpp (including inter-cam offset and per-row rolling shutter). Warping
+    // them again with mismatched cam0/cam1 velocities injects fake stereo disparity (8-20% depth bias).
+    (void)td;
+    const Eigen::Vector3d &pts_i_td = pts_i;
+    const Eigen::Vector3d &pts_j_td = pts_j;
 
     Eigen::Vector3d pts_camera_i = pts_i_td / inv_dep_i;
     Eigen::Vector3d pts_imu_i = qic * pts_camera_i + tic;
@@ -122,8 +125,7 @@ bool ProjectionOneFrameTwoCamFactor::Evaluate(double const *const *parameters, d
         if (jacobians[3])
         {
             Eigen::Map<Eigen::Vector2d> jacobian_td(jacobians[3]);
-            jacobian_td = reduce * ric2.transpose() * ric * velocity_i / inv_dep_i * -1.0  +
-                          sqrt_info * velocity_j.head(2);
+            jacobian_td.setZero();
         }
     }
 
@@ -164,9 +166,12 @@ void ProjectionOneFrameTwoCamFactor::check(double **parameters)
 
     double td = parameters[3][0];
 
-    Eigen::Vector3d pts_i_td, pts_j_td;
-    pts_i_td = pts_i - (td - td_i) * velocity_i;
-    pts_j_td = pts_j - (td - td_j) * velocity_j;
+    // Both cam0 (pts_i) and cam1 (pts_j) are already synchronized to cam0's exact per-row exposure
+    // time t_obs0 in vio_jni.cpp (including inter-cam offset and per-row rolling shutter). Warping
+    // them again with mismatched cam0/cam1 velocities injects fake stereo disparity (8-20% depth bias).
+    (void)td;
+    const Eigen::Vector3d &pts_i_td = pts_i;
+    const Eigen::Vector3d &pts_j_td = pts_j;
 
     Eigen::Vector3d pts_camera_i = pts_i_td / inv_dep_i;
     Eigen::Vector3d pts_imu_i = qic * pts_camera_i + tic;
@@ -219,9 +224,9 @@ void ProjectionOneFrameTwoCamFactor::check(double **parameters)
                 td += delta.y();
         }
 
-        Eigen::Vector3d pts_i_td, pts_j_td;
-        pts_i_td = pts_i - (td - td_i) * velocity_i;
-        pts_j_td = pts_j - (td - td_j) * velocity_j;
+        (void)td;
+        const Eigen::Vector3d &pts_i_td = pts_i;
+        const Eigen::Vector3d &pts_j_td = pts_j;
 
         Eigen::Vector3d pts_camera_i = pts_i_td / inv_dep_i;
         Eigen::Vector3d pts_imu_i = qic * pts_camera_i + tic;

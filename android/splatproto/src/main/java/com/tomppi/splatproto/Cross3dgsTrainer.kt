@@ -40,17 +40,94 @@ object Cross3dgsTrainer {
         val fullDepthSort: Boolean = false,
         // True in-loop GPU EGSplat (arXiv:2612.05541v1, Eqs. 1-11 + Algorithm 1).
         val enableEgSplatGpu: Boolean = false,
-        val egSupportMode: Int = 1, // 0=paper (Q20/Q50+baseline/d), 1=absolute (distance-invariant)
-        val egLambdaPrior: Float = 0.1f,
-        val egAnisotropyBeta: Float = 0.1f,
+        val egSupportMode: Int = -1, // -1=auto (<=30 views: paper Q20/Q50, >30 views: physical dense), 0=paper, 1=dense
+        val egLambdaPrior: Float = 0.12f,
+        val egAnisotropyBeta: Float = 0.12f,
         val egAnisotropyKappa: Float = 4.0f,
         val egEtaMin: Float = 0.0f,
         val egPruneOpacity: Float = 0.02f,
-        val egDepthTolScale: Float = 0.5f,
-        val egSupportEvery: Int = 250,
-        val egAttenuateEps: Float = 0.1f,
+        val egDepthTolScale: Float = 0.06f,
+        val egSupportEvery: Int = 200,
+        val egAttenuateEps: Float = 0.10f,
         val egAttenuateGamma: Float = 2.0f,
     )
+
+    internal fun resolveDefaultSchedule(
+        totalIters: Int,
+        useInLoopGpuEgSplat: Boolean,
+    ): ScheduleOverrides {
+        val iters = totalIters.coerceAtLeast(100)
+        if (!useInLoopGpuEgSplat) {
+            return ScheduleOverrides(maxSteps = iters)
+        }
+        val refineStart = minOf(500, maxOf(200, iters / 8))
+        val refineStop = maxOf(refineStart + 200, (iters * 0.75f).toInt())
+        val refineEvery = if (iters >= 3000) 200 else 150
+        val decayStop = refineStart + ((refineStop - refineStart) * 2) / 3
+        return ScheduleOverrides(
+            maxSteps = iters,
+            mcmcRefineStart = refineStart,
+            mcmcRefineStop = refineStop,
+            mcmcRefineEvery = refineEvery,
+            mcmcGrowFactor = 0f, // auto view- & init-density-calibrated growth in native trainer
+            mcmcOpacityDecay = 0.0015f,
+            mcmcOpacityDecayStop = decayStop,
+            enableEgSplatGpu = true,
+            egSupportMode = -1,
+            egLambdaPrior = 0.12f,
+            egAnisotropyBeta = 0.12f,
+            egAnisotropyKappa = 4.0f,
+            egEtaMin = 0.0f,
+            egPruneOpacity = 0.02f,
+            egDepthTolScale = 0.06f,
+            egSupportEvery = refineEvery, // lockstep: refresh immediately before every MCMC step
+            egAttenuateEps = 0.10f,
+            egAttenuateGamma = 2.0f,
+        )
+    }
+
+    internal data class EgRunTelemetry(
+        var initLogLine: String? = null,
+        var lastLogLine: String? = null,
+        var attenuatedPasses: Int = 0,
+        var lastAttenuatedCount: Int = 0,
+    )
+
+    internal fun formatEgSplatSummary(
+        telemetry: EgRunTelemetry,
+        deadPruned: Int,
+        resultMessage: String,
+    ): String {
+        val parts = ArrayList<String>(7)
+        val modeTag = telemetry.initLogLine?.let { init ->
+            Regex("""mode=\d+/([a-z-]+)""").find(init)?.groupValues?.getOrNull(1)
+        }
+        parts += when (modeTag) {
+            "auto-sparse", "paper" -> "EGSplat v4 (sparse Q20/50)"
+            "auto-dense", "dense" -> "EGSplat v4 (dense)"
+            else -> "EGSplat v4"
+        }
+        val line = telemetry.lastLogLine ?: telemetry.initLogLine
+        if (line != null) {
+            Regex("""valid=(\d+%)""").find(line)?.groupValues?.getOrNull(1)?.let { parts += "valid $it" }
+            Regex("""low=(\d+%)""").find(line)?.groupValues?.getOrNull(1)?.let { parts += "gated $it" }
+            Regex("""meanEta=([0-9.]+)""").find(line)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let {
+                parts += String.format(java.util.Locale.US, "η̄ %.2f", it)
+            }
+        }
+        if (telemetry.attenuatedPasses > 0) {
+            parts += if (telemetry.lastAttenuatedCount > 0) {
+                "${telemetry.attenuatedPasses}× atten (${telemetry.lastAttenuatedCount})"
+            } else {
+                "${telemetry.attenuatedPasses}× atten"
+            }
+        }
+        if (deadPruned > 0) parts += "-$deadPruned dead"
+        Regex("""PSNR\s+([0-9.]+)\s*dB""").find(resultMessage)?.groupValues?.getOrNull(1)?.let {
+            parts += "${it} dB"
+        }
+        return parts.joinToString(" · ")
+    }
 
     fun train(
         scanDir: File,
@@ -70,30 +147,7 @@ object Cross3dgsTrainer {
             settings.egsplatEvidenceGuided &&
             settings.densityStrategy != "fixed" &&
             !legacyTwoStage
-        val resolvedSchedule = schedule ?: if (useInLoopGpuEgSplat) {
-            val refineStart = minOf(500, maxOf(200, totalIters / 6))
-            val refineStop = maxOf(refineStart + 200, (totalIters * 0.85f).toInt())
-            ScheduleOverrides(
-                maxSteps = 30_000,
-                mcmcRefineStart = refineStart,
-                mcmcRefineStop = refineStop,
-                mcmcRefineEvery = 100,
-                mcmcGrowFactor = 1.06f,
-                enableEgSplatGpu = true,
-                egSupportMode = 1,
-                egLambdaPrior = 0.15f,
-                egAnisotropyBeta = 0.08f,
-                egAnisotropyKappa = 6.0f,
-                egEtaMin = 0.0f,
-                egPruneOpacity = 0.02f,
-                egDepthTolScale = 0.22f,
-                egSupportEvery = 250,
-                egAttenuateEps = 0.10f,
-                egAttenuateGamma = 2.0f,
-            )
-        } else {
-            ScheduleOverrides(maxSteps = 30_000)
-        }
+        val resolvedSchedule = schedule ?: resolveDefaultSchedule(totalIters, useInLoopGpuEgSplat)
 
         val wantTwoStage = legacyTwoStage &&
             settings.egsplatEvidenceGuided &&
@@ -101,6 +155,7 @@ object Cross3dgsTrainer {
             totalIters >= 800
 
         if (!wantTwoStage) {
+            val egTelemetry = EgRunTelemetry()
             val res = trainSingleStage(
                 scanDir = scanDir,
                 outputDir = outputDir,
@@ -113,20 +168,16 @@ object Cross3dgsTrainer {
                 adamMoments = adamMoments,
                 fullImageSsim = fullImageSsim,
                 schedule = resolvedSchedule,
+                egTelemetry = egTelemetry,
                 onProgress = onProgress,
             )
-            if (res.exitCode == 0 && useInLoopGpuEgSplat) {
+            if (res.exitCode == 0 && resolvedSchedule.enableEgSplatGpu) {
                 val finalPly = res.plyPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.isFile }
                     ?: File(outputDir, "splat.ply").takeIf { it.isFile }
                 val deadPruned = if (finalPly != null) {
-                    runCatching { EgSplatEvidenceOptimizer.pruneDeadOpacityPly(finalPly, minAlpha = 0.01f) }.getOrDefault(0)
+                    runCatching { EgSplatEvidenceOptimizer.pruneDeadOpacityPly(finalPly, minAlpha = 0.02f) }.getOrDefault(0)
                 } else 0
-                val summary = if (deadPruned > 0) {
-                    "GPU EGSplat v3 (in-loop) · -$deadPruned dead"
-                } else {
-                    "GPU EGSplat v3 (in-loop)"
-                }
-                return res.copy(egsplatSummary = summary)
+                return res.copy(egsplatSummary = formatEgSplatSummary(egTelemetry, deadPruned, res.message))
             }
             return res
         }
@@ -225,6 +276,7 @@ object Cross3dgsTrainer {
         adamMoments: String = "fp32",
         fullImageSsim: Boolean = true,
         schedule: ScheduleOverrides = ScheduleOverrides(),
+        egTelemetry: EgRunTelemetry? = null,
         onProgress: (iter: Int, total: Int, loss: Float, elapsedSeconds: Double) -> Boolean,
     ): Result {
         val sparseDir = File(scanDir, "sparse/0")
@@ -278,6 +330,19 @@ object Cross3dgsTrainer {
         val listener = object : NativeBridge.Listener {
             override fun onLog(line: String) {
                 Log.i("Cross3dgs", line)
+                if (egTelemetry != null && line.startsWith("EGSplat ")) {
+                    if (line.startsWith("EGSplat init(")) {
+                        egTelemetry.initLogLine = line
+                    }
+                    egTelemetry.lastLogLine = line
+                    val attMatch = Regex("""\[attenuated(?:=(\d+))?]""").find(line)
+                    if (attMatch != null) {
+                        egTelemetry.attenuatedPasses++
+                        attMatch.groupValues.getOrNull(1)?.toIntOrNull()?.let {
+                            egTelemetry.lastAttenuatedCount = it
+                        }
+                    }
+                }
             }
 
             override fun onProgress(iteration: Int, total: Int, loss: Float, elapsedSeconds: Double) {

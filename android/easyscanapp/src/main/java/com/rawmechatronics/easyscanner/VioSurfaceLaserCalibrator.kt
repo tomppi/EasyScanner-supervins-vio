@@ -40,6 +40,9 @@ class VioSurfaceLaserCalibrator {
         val zSpanMm: Double,
         val requiredSpanMm: Double,
         val locked: AutoLaserPlane.PlaneModel?,
+        val zMinMm: Double = Double.NaN,
+        val zMaxMm: Double = Double.NaN,
+        val binFill: FloatArray = FloatArray(0),
     )
 
     /** Lightweight per-frame diagnostic snapshot logged at 1 Hz during board-free plane refit. */
@@ -76,6 +79,12 @@ class VioSurfaceLaserCalibrator {
         val totalPoints: Int,
         val requiredPoints: Int,
         val lockedBaselineMm: Double,
+        val zMinMm: Double = Double.NaN,
+        val zMaxMm: Double = Double.NaN,
+        val binFill: FloatArray = FloatArray(0),
+        val lockedPlane: AutoLaserPlane.PlaneModel? = null,
+        val framesAccepted: Int = 0,
+        val rejectReason: String = "idle",
     )
 
     private data class WorldPlane(
@@ -131,6 +140,9 @@ class VioSurfaceLaserCalibrator {
     private var lastFitInlierFrac = 0.0
     private var lastFitMadMm = Double.NaN
     private var lastFitReason = "idle"
+    private val surfMadRing = DoubleArray(64)
+    private var surfMadCount = 0
+    private var surfMadCursor = 0
 
     // Short-term cache of the currently viewed flat world surface so close-range sweeps
     // (150–190 mm, where fewer VIO landmarks fit inside the narrow frustum) still retain full
@@ -150,6 +162,8 @@ class VioSurfaceLaserCalibrator {
         framesAccepted = 0
         framesSinceRefine = 0
         consecutiveSurfaceMisses = 0
+        surfMadCount = 0
+        surfMadCursor = 0
         clearSurfaceCache()
         lastStatus = Status(
             surfaceDetected = false,
@@ -268,6 +282,12 @@ class VioSurfaceLaserCalibrator {
             totalPoints = st.totalPoints,
             requiredPoints = st.requiredPoints,
             lockedBaselineMm = st.locked?.baselineMm ?: Double.NaN,
+            zMinMm = st.zMinMm,
+            zMaxMm = st.zMaxMm,
+            binFill = st.binFill,
+            lockedPlane = st.locked,
+            framesAccepted = st.framesAccepted,
+            rejectReason = lastDiag.rejectReason,
         )
         lastOverlay = ov
         return ov
@@ -515,6 +535,11 @@ class VioSurfaceLaserCalibrator {
 
         if (added >= MIN_ADDED_PER_FRAME) {
             framesAccepted++
+            if (surface.madMm.isFinite()) {
+                surfMadRing[surfMadCursor] = surface.madMm
+                surfMadCursor = (surfMadCursor + 1) % surfMadRing.size
+                if (surfMadCount < surfMadRing.size) surfMadCount++
+            }
             if (curLocked == null) {
                 if (framesAccepted >= MIN_FRAMES_TO_LOCK) {
                     trySolveLaserPlane(existing = null)
@@ -843,7 +868,9 @@ class VioSurfaceLaserCalibrator {
         }
 
         val zSorted = zs.copyOf().also { it.sort() }
-        val zSpan = zSorted[(total * 9) / 10] - zSorted[total / 10]
+        val zMinMm = zSorted[total / 10]
+        val zMaxMm = zSorted[(total * 9) / 10]
+        val zSpan = zMaxMm - zMinMm
         if (zSpan < MIN_Z_SPAN_MM) return existing
 
         var bestInliers = 0
@@ -884,6 +911,7 @@ class VioSurfaceLaserCalibrator {
         if (bestInliers < minInliers) return existing
 
         var nx = bestNx; var ny = bestNy; var nz = bestNz; var d = bestD
+        var meanX = 0.0; var meanY = 0.0; var meanZ = 0.0
         val weights = DoubleArray(total)
         for (pass in 0 until 2) {
             val thresh = if (pass == 0) LASER_INLIER_MM * 1.4 else LASER_INLIER_MM * 1.1
@@ -901,26 +929,114 @@ class VioSurfaceLaserCalibrator {
             if (wSum < MIN_LASER_INLIERS) return existing
             val fit = fitWeightedPlaneWithSpread(xs, ys, zs, weights, total) ?: return existing
             nx = fit[0]; ny = fit[1]; nz = fit[2]; d = fit[3]
+            meanX = fit[6]; meanY = fit[7]; meanZ = fit[8]
             if (d > 0.0) {
                 nx = -nx; ny = -ny; nz = -nz; d = -d
             }
         }
         if (!isPhysicallyPlausible(nx, ny, d)) return existing
 
+        val verticalStripe = abs(nx) >= abs(ny)
         val errs = DoubleArray(total)
+        val inlZ = DoubleArray(total)
+        val inlLong = DoubleArray(total)
+        val inlSigned = DoubleArray(total)
         var inl = 0
         for (k in 0 until total) {
-            val e = abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d)
-            if (e <= LASER_INLIER_MM * 1.2) errs[inl++] = e
+            val sr = nx * xs[k] + ny * ys[k] + nz * zs[k] + d
+            val e = abs(sr)
+            if (e <= LASER_INLIER_MM * 1.2) {
+                errs[inl] = e
+                inlZ[inl] = zs[k]
+                inlLong[inl] = if (verticalStripe) ys[k] else xs[k]
+                inlSigned[inl] = sr
+                inl++
+            }
         }
         if (inl < minInliers) return existing
         errs.sort(0, inl)
         val madMm = errs[inl / 2]
         if (!madMm.isFinite() || madMm > MAX_LOCK_MAD_MM) return existing
 
-        if (existing != null && madMm > existing.residualMadMm + 0.5 && zSpan <= existing.zSpanMm + 15.0) {
-            return existing
+        // Vertical / long-axis span of inliers (constrains laser-sheet roll).
+        inlLong.sort(0, inl)
+        val ySpanMm = inlLong[(inl * 9) / 10] - inlLong[inl / 10]
+
+        // Near / mid / far depth-third median signed residual (catches VIO bowing / scale drift).
+        val inlZSorted = inlZ.copyOf(inl).also { it.sort() }
+        val z33 = inlZSorted[inl / 3]
+        val z66 = inlZSorted[(inl * 2) / 3]
+        val nearR = DoubleArray(inl)
+        val midR = DoubleArray(inl)
+        val farR = DoubleArray(inl)
+        var nNear = 0; var nMid = 0; var nFar = 0
+        for (k in 0 until inl) {
+            val z = inlZ[k]
+            when {
+                z <= z33 -> nearR[nNear++] = inlSigned[k]
+                z >= z66 -> farR[nFar++] = inlSigned[k]
+                else -> midR[nMid++] = inlSigned[k]
+            }
         }
+        var maxBinBiasMm = 0.0
+        if (nNear >= 8) { nearR.sort(0, nNear); maxBinBiasMm = max(maxBinBiasMm, abs(nearR[nNear / 2])) }
+        if (nMid >= 8) { midR.sort(0, nMid); maxBinBiasMm = max(maxBinBiasMm, abs(midR[nMid / 2])) }
+        if (nFar >= 8) { farR.sort(0, nFar); maxBinBiasMm = max(maxBinBiasMm, abs(farR[nFar / 2])) }
+
+        // Tangent-plane Fisher covariance for (yaw, roll, offset) uncertainty, scaled to effective
+        // independent frames so correlated pixels within one frame do not understate uncertainty.
+        var ezx = -nz * nx; var ezy = -nz * ny; var ezz = 1.0 - nz * nz
+        val ezLen = sqrt(ezx * ezx + ezy * ezy + ezz * ezz)
+        if (ezLen > 1e-6) {
+            ezx /= ezLen; ezy /= ezLen; ezz /= ezLen
+        } else {
+            ezx = 0.0; ezy = 0.0; ezz = 1.0
+        }
+        val eyx = ny * ezz - nz * ezy
+        val eyy = nz * ezx - nx * ezz
+        val eyz = nx * ezy - ny * ezx
+        var wSumCov = 0.0
+        var sUU = 0.0; var sVV = 0.0; var sUV = 0.0
+        for (k in 0 until total) {
+            val wk = weights[k]
+            if (wk <= 0.0) continue
+            val dx = xs[k] - meanX; val dy = ys[k] - meanY; val dz = zs[k] - meanZ
+            val uk = dx * ezx + dy * ezy + dz * ezz
+            val vk = dx * eyx + dy * eyy + dz * eyz
+            wSumCov += wk
+            sUU += wk * uk * uk
+            sVV += wk * vk * vk
+            sUV += wk * uk * vk
+        }
+        val cUU = if (wSumCov > 1e-6) sUU / wSumCov else 0.0
+        val cVV = if (wSumCov > 1e-6) sVV / wSumCov else 0.0
+        val cUV = if (wSumCov > 1e-6) sUV / wSumCov else 0.0
+        val nEff = max(3.0, min(framesAccepted.toDouble(), activeBins * 2.5))
+        val sigmaPerp = max(0.25, 1.4826 * madMm)
+        val detCov = cUU * cVV - cUV * cUV
+        val varFactor = (sigmaPerp * sigmaPerp) / nEff
+        val sigmaYawRad = when {
+            detCov > 1.0 && cVV > 0.0 -> sqrt((varFactor * (cVV / detCov)).coerceAtLeast(0.0))
+            cUU > 1.0 -> sqrt(varFactor / cUU)
+            else -> Double.NaN
+        }
+        val sigmaRollRad = when {
+            detCov > 1.0 && cUU > 0.0 -> sqrt((varFactor * (cUU / detCov)).coerceAtLeast(0.0))
+            cVV > 1.0 -> sqrt(varFactor / cVV)
+            else -> Double.NaN
+        }
+        val sigmaYawDeg = if (sigmaYawRad.isFinite()) Math.toDegrees(sigmaYawRad) else Double.NaN
+        val sigmaRollDeg = if (sigmaRollRad.isFinite()) Math.toDegrees(sigmaRollRad) else Double.NaN
+        val sigmaDmMm = sigmaPerp / sqrt(nEff)
+        val leverMm = max(abs(200.0 - meanZ), abs(350.0 - meanZ)).coerceAtLeast(60.0)
+        val sigmaPerpScan = if (sigmaYawRad.isFinite()) hypot(sigmaDmMm, leverMm * sigmaYawRad) else sigmaDmMm
+        val sigmaPerpTotal = hypot(sigmaPerpScan, maxBinBiasMm)
+        val estErr30cmMm = sigmaPerpTotal * (300.0 / abs(d).coerceAtLeast(25.0))
+
+        val surfMadMed = if (surfMadCount > 0) {
+            val copy = surfMadRing.copyOf(surfMadCount).also { it.sort() }
+            copy[surfMadCount / 2]
+        } else Double.NaN
 
         val model = AutoLaserPlane.PlaneModel(
             nx = nx,
@@ -931,7 +1047,28 @@ class VioSurfaceLaserCalibrator {
             inlierCount = inl,
             zSpanMm = zSpan,
             source = AutoLaserPlane.SOURCE_VIO_SURFACE,
+            totalPoints = total,
+            activeBins = activeBins,
+            framesAccepted = framesAccepted,
+            zMinMm = zMinMm,
+            zMaxMm = zMaxMm,
+            ySpanMm = ySpanMm,
+            surfaceMadMm = surfMadMed,
+            maxBinBiasMm = maxBinBiasMm,
+            sigmaYawDeg = sigmaYawDeg,
+            sigmaRollDeg = sigmaRollDeg,
+            estErr30cmMm = estErr30cmMm,
         )
+
+        if (existing != null) {
+            val oldRank = existing.qualityGrade().ordinal // 0=GOOD, 1=FAIR, 2=BAD
+            val newRank = model.qualityGrade().ordinal
+            val gradeWorsened = newRank > oldRank
+            val gradeImproved = newRank < oldRank
+            if (!gradeImproved && (gradeWorsened || (madMm > existing.residualMadMm + 0.5 && zSpan <= existing.zSpanMm + 15.0))) {
+                return existing
+            }
+        }
         lockedPlane = model
         return model
     }
@@ -948,23 +1085,52 @@ class VioSurfaceLaserCalibrator {
     ) {
         var total = 0
         var activeBins = 0
-        var zMin = Double.POSITIVE_INFINITY
-        var zMax = Double.NEGATIVE_INFINITY
+        val binFill = FloatArray(numBins)
         for (b in 0 until numBins) {
             val c = binCount[b]
+            binFill[b] = (c.toFloat() / MAX_PER_BIN).coerceIn(0f, 1f)
             if (c > 0) {
                 total += c
                 if (c >= 4) activeBins++
-                val arr = binPts[b]
-                for (k in 0 until c) {
-                    val z = arr[k * 3 + 2].toDouble()
-                    if (z < zMin) zMin = z
-                    if (z > zMax) zMax = z
-                }
             }
         }
         val locked = lockedPlane
-        val span = if (total >= 2 && zMax > zMin) zMax - zMin else (locked?.zSpanMm ?: 0.0)
+        var zMinMm = Double.NaN
+        var zMaxMm = Double.NaN
+        val span = if (total >= 10) {
+            val zs = DoubleArray(total)
+            var w = 0
+            for (b in 0 until numBins) {
+                val c = binCount[b]
+                val arr = binPts[b]
+                for (k in 0 until c) {
+                    zs[w++] = arr[k * 3 + 2].toDouble()
+                }
+            }
+            zs.sort()
+            zMinMm = zs[total / 10]
+            zMaxMm = zs[(total * 9) / 10]
+            (zMaxMm - zMinMm).coerceAtLeast(0.0)
+        } else if (total >= 2) {
+            var lo = Double.POSITIVE_INFINITY
+            var hi = Double.NEGATIVE_INFINITY
+            for (b in 0 until numBins) {
+                val c = binCount[b]
+                val arr = binPts[b]
+                for (k in 0 until c) {
+                    val z = arr[k * 3 + 2].toDouble()
+                    if (z < lo) lo = z
+                    if (z > hi) hi = z
+                }
+            }
+            zMinMm = lo
+            zMaxMm = hi
+            (hi - lo).coerceAtLeast(0.0)
+        } else {
+            zMinMm = locked?.zMinMm ?: Double.NaN
+            zMaxMm = locked?.zMaxMm ?: Double.NaN
+            locked?.zSpanMm ?: 0.0
+        }
         lastStatus = Status(
             surfaceDetected = surfaceDetected,
             surfaceInliers = surfaceInliers,
@@ -977,6 +1143,9 @@ class VioSurfaceLaserCalibrator {
             zSpanMm = span,
             requiredSpanMm = MIN_Z_SPAN_MM,
             locked = locked,
+            zMinMm = zMinMm,
+            zMaxMm = zMaxMm,
+            binFill = binFill,
         )
     }
 
@@ -1095,9 +1264,9 @@ class VioSurfaceLaserCalibrator {
         private const val MIN_ADDED_PER_FRAME = 5
         private const val MIN_SURFACE_VIEW_COS = 0.35 // <= ~69 deg from surface normal
         private const val MIN_RAY_SURFACE_COS = 0.30
-        private const val MIN_Z_MM = 120.0
-        private const val MAX_Z_MM = 560.0
-        private const val BIN_WIDTH_MM = 20.0
+        internal const val MIN_Z_MM = 120.0
+        internal const val MAX_Z_MM = 560.0
+        internal const val BIN_WIDTH_MM = 20.0
         private const val MAX_PER_BIN = 45
         private const val MIN_FRAMES_TO_LOCK = 6
         private const val MIN_POINTS_TO_LOCK = 120
@@ -1109,7 +1278,7 @@ class VioSurfaceLaserCalibrator {
         private const val MIN_LASER_INLIERS = 75
         private const val MIN_LASER_INLIER_FRAC = 0.55
         private const val MAX_LOCK_MAD_MM = 3.5
-        private const val REFINE_EVERY_FRAMES = 12
+        private const val REFINE_EVERY_FRAMES = 6
         private const val MIN_BASELINE_MM = 38.0
         private const val MAX_BASELINE_MM = 450.0
         private const val MIN_MAJOR_AXIS_NORMAL = 0.85

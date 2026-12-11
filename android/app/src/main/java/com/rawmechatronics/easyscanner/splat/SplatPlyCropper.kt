@@ -85,27 +85,34 @@ object SplatPlyCropper {
     }
 
     /**
-     * Maps raw file `(x, y, z)` coordinates into viewer coordinates when the viewer displayed
-     * a recentered / right-handed Z-up -> COLMAP Y-down (`det = +1`) preview `.splat` for a
-     * non-Gaussian PLY point cloud:
-     * `vx = x - offX`, `vy = -(z - offZ)`, `vz = +(y - offY)`.
+     * Maps raw file `(x, y, z)` coordinates into viewer coordinates:
+     * - When `swapFlipYz = true`, applies the Z-up -> COLMAP RDF preview conversion:
+     *   `px = x - offX`, `py = -(z - offZ)`, `pz = +(y - offY)`.
+     * - When `flipRub = true`, applies PocketSplat's RDF -> RUB convention (`(px, -py, -pz)`),
+     *   turning a plain Z-up point cloud into upright Y-up RUB `(x - offX, +(z - offZ), -(y - offY))`
+     *   and a raw RDF `.ply`/`.splat` into `(x - offX, -(y - offY), -(z - offZ))`.
      */
     data class PreviewTransform(
         val offX: Double = 0.0,
         val offY: Double = 0.0,
         val offZ: Double = 0.0,
         val swapFlipYz: Boolean = false,
+        val flipRub: Boolean = false,
     ) {
         fun keepRawPoint(box: CropBox, x: Double, y: Double, z: Double): Boolean {
-            return if (swapFlipYz) {
-                box.keepViewerPoint(x - offX, -(z - offZ), y - offY)
+            val px = x - offX
+            val py = if (swapFlipYz) -(z - offZ) else (y - offY)
+            val pz = if (swapFlipYz) (y - offY) else (z - offZ)
+            return if (flipRub) {
+                box.keepViewerPoint(px, -py, -pz)
             } else {
-                box.keepViewerPoint(x - offX, y - offY, z - offZ)
+                box.keepViewerPoint(px, py, pz)
             }
         }
 
         companion object {
             val IDENTITY = PreviewTransform()
+            val POCKET_SPLAT_RUB = PreviewTransform(flipRub = true)
         }
     }
 

@@ -15,6 +15,7 @@
 #include "../utility/utility.h"
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/eigen.hpp>
+#include <atomic>
 #include <fstream>
 #include <map>
 
@@ -29,8 +30,32 @@ extern double INIT_DEPTH;
 extern double MIN_PARALLAX;
 extern int ESTIMATE_EXTRINSIC;
 
-extern double ACC_N, ACC_W;
-extern double GYR_N, GYR_W;
+extern std::atomic<double> ACC_N, ACC_W;
+extern std::atomic<double> GYR_N, GYR_W;
+
+struct ImuNoiseThreadOverride {
+    double acc_n = -1.0;
+    double acc_w = -1.0;
+    double gyr_n = -1.0;
+    double gyr_w = -1.0;
+};
+extern thread_local ImuNoiseThreadOverride g_tl_imu_noise;
+
+inline double effectiveAccN() { return (g_tl_imu_noise.acc_n > 0.0) ? g_tl_imu_noise.acc_n : ACC_N.load(std::memory_order_relaxed); }
+inline double effectiveAccW() { return (g_tl_imu_noise.acc_w > 0.0) ? g_tl_imu_noise.acc_w : ACC_W.load(std::memory_order_relaxed); }
+inline double effectiveGyrN() { return (g_tl_imu_noise.gyr_n > 0.0) ? g_tl_imu_noise.gyr_n : GYR_N.load(std::memory_order_relaxed); }
+inline double effectiveGyrW() { return (g_tl_imu_noise.gyr_w > 0.0) ? g_tl_imu_noise.gyr_w : GYR_W.load(std::memory_order_relaxed); }
+
+struct ScopedImuNoiseOverride {
+    ImuNoiseThreadOverride prev;
+    ScopedImuNoiseOverride(double an, double aw, double gn, double gw) : prev(g_tl_imu_noise) {
+        g_tl_imu_noise.acc_n = an;
+        g_tl_imu_noise.acc_w = aw;
+        g_tl_imu_noise.gyr_n = gn;
+        g_tl_imu_noise.gyr_w = gw;
+    }
+    ~ScopedImuNoiseOverride() { g_tl_imu_noise = prev; }
+};
 
 extern std::vector<Eigen::Matrix3d> RIC;
 extern std::vector<Eigen::Vector3d> TIC;

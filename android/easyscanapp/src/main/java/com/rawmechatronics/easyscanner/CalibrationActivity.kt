@@ -22,11 +22,13 @@ import java.util.Locale
 class CalibrationActivity : android.app.Activity() {
 
     private lateinit var body: TextView
+    private lateinit var imuTrustBtn: Button
 
     private val REQUEST_LOAD = 41
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { RigCalibrationWriter.canonicalizeExistingFiles(filesDir) }
         val scroll = ScrollView(this)
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
@@ -119,6 +121,26 @@ class CalibrationActivity : android.app.Activity() {
         }
         col.addView(clearZuptBtn)
 
+        imuTrustBtn = Button(this)
+        imuTrustBtn.setOnClickListener {
+            val i = Intent(this, MainActivity::class.java).apply {
+                putExtra("imu_trust_calib", true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(i)
+        }
+        col.addView(imuTrustBtn)
+
+        val clearImuTrustBtn = Button(this)
+        clearImuTrustBtn.text = "Reset Accelerometer Trust calibration to default (3.5×)"
+        clearImuTrustBtn.setOnClickListener {
+            val existed = ImuTrustCalibration.clear(this)
+            render()
+            body.text = (if (existed) "Cleared imu_trust_calib.json (reset accelerometer trust to 3.5× preset).\n\n"
+            else "No saved accelerometer trust calibration to clear.\n\n") + describe()
+        }
+        col.addView(clearImuTrustBtn)
+
         val restoreBackupBtn = Button(this)
         restoreBackupBtn.text = "Restore Previous Calibration Backup…"
         restoreBackupBtn.setOnClickListener { showRestoreBackupDialog() }
@@ -145,7 +167,8 @@ class CalibrationActivity : android.app.Activity() {
         reset.setOnClickListener {
             val dir = File(filesDir, "openvins-config")
             dir.listFiles()?.forEach { it.delete() }
-            body.text = "VIO calibration reset. Restart tracking to reload the bundled defaults.\n\n" + describe()
+            runCatching { File(filesDir, "imu_bias_prior.json").delete() }
+            body.text = "VIO calibration reset (including IMU bias prior). Restart tracking to reload the bundled defaults.\n\n" + describe()
         }
         col.addView(reset)
 
@@ -269,16 +292,25 @@ class CalibrationActivity : android.app.Activity() {
             }
         }
         return try {
-            target.writeText(text)
+            val canonicalText = RigCalibrationWriter.canonicalizeKalibrYamlText(text) ?: text
+            target.writeText(canonicalText)
             if (forUltrawide) {
-                extractIntrinsicsFromKalibrYaml(text, lensRole = "ultrawide")?.let { uwJson ->
+                extractIntrinsicsFromKalibrYaml(canonicalText, lensRole = "ultrawide")?.let { uwJson ->
                     runCatching { File(filesDir, "live_intrinsics_uw.json").writeText(uwJson.toString(2)) }
+                }
+                val staleStereo = File(dir, "kalibr_imucam_chain_stereo.yaml")
+                if (staleStereo.exists()) {
+                    runCatching {
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        staleStereo.copyTo(File(dir, "kalibr_imucam_chain_stereo.yaml.bak-uw-$stamp"), overwrite = true)
+                        staleStereo.delete()
+                    }
                 }
             } else {
                 // Keep Wide backup and live_intrinsics.json synced when user installs a new Wide Kalibr profile,
                 // and remove any stale stereo YAML so VioRunner.syncVioIntrinsics doesn't clobber or mismatch it.
-                runCatching { File(dir, "kalibr_imucam_chain_wide.yaml").writeText(text) }
-                extractIntrinsicsFromKalibrYaml(text, lensRole = "wide")?.let { wideJson ->
+                runCatching { File(dir, "kalibr_imucam_chain_wide.yaml").writeText(canonicalText) }
+                extractIntrinsicsFromKalibrYaml(canonicalText, lensRole = "wide")?.let { wideJson ->
                     runCatching { File(filesDir, "live_intrinsics.json").writeText(wideJson.toString(2)) }
                 }
                 val staleStereo = File(dir, "kalibr_imucam_chain_stereo.yaml")
@@ -315,12 +347,18 @@ class CalibrationActivity : android.app.Activity() {
         val wideCam = resolved.wide
         val uwCam = resolved.uw
         // VioRunner.syncStereoSuperVinsConfig assumes cam0=Wide, cam1=UW in kalibr_imucam_chain_stereo.yaml;
-        // rewrite into canonical cam0=Wide / cam1=UW order whenever the imported file had cam0=UW.
-        val canonicalStereoYaml = if (resolved.cam0WasWide) {
+        // rewrite into canonical cam0=Wide / cam1=UW order and normalize all saved files to 960x720.
+        val rawCanonicalStereoYaml = if (resolved.cam0WasWide) {
             fullYaml
         } else {
             VioCalibrationProfile.formatCanonicalStereoYaml(resolved)
         }
+        val canonicalStereoYaml = RigCalibrationWriter.canonicalizeKalibrYamlText(rawCanonicalStereoYaml)
+            ?: rawCanonicalStereoYaml
+        val wideYaml = RigCalibrationWriter.canonicalizeKalibrYamlText(wideCam.rawSectionYaml)
+            ?: wideCam.rawSectionYaml
+        val uwYaml = RigCalibrationWriter.canonicalizeKalibrYamlText(uwCam.rawSectionYaml)
+            ?: uwCam.rawSectionYaml
         val dir = File(filesDir, "openvins-config").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         fun backupAndWrite(file: File, content: String) {
@@ -329,19 +367,27 @@ class CalibrationActivity : android.app.Activity() {
             }
             file.writeText(content)
         }
-        fun camJson(c: VioCalibrationProfile.CamSection, role: String): JSONObject = JSONObject().apply {
-            put("fx", c.fx); put("fy", c.fy); put("cx", c.cx); put("cy", c.cy)
-            put("dist", org.json.JSONArray(c.dist.toList()))
-            put("width", c.width); put("height", c.height)
-            put("calibrated", true)
-            put("lens_role", role)
-            put("source", "kalibr_stereo")
+        fun camJson(c: VioCalibrationProfile.CamSection, role: String): JSONObject {
+            val (cw, ch) = RigCalibrationWriter.canonicalResolution(c.width, c.height)
+            val sc = VioRunner.scaleIntrinsicsForVio(
+                c.fx, c.fy, c.cx, c.cy,
+                c.width.toDouble(), c.height.toDouble(),
+                cw.toDouble(), ch.toDouble(),
+            )
+            return JSONObject().apply {
+                put("fx", sc[0]); put("fy", sc[1]); put("cx", sc[2]); put("cy", sc[3])
+                put("dist", org.json.JSONArray(c.dist.toList()))
+                put("width", cw); put("height", ch)
+                put("calibrated", true)
+                put("lens_role", role)
+                put("source", "kalibr_stereo")
+            }
         }
         return try {
             backupAndWrite(File(dir, "kalibr_imucam_chain_stereo.yaml"), canonicalStereoYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain.yaml"), wideCam.rawSectionYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain_wide.yaml"), wideCam.rawSectionYaml)
-            backupAndWrite(File(dir, "kalibr_imucam_chain_uw.yaml"), uwCam.rawSectionYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain.yaml"), wideYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_wide.yaml"), wideYaml)
+            backupAndWrite(File(dir, "kalibr_imucam_chain_uw.yaml"), uwYaml)
             backupAndWrite(File(filesDir, "live_intrinsics.json"), camJson(wideCam, "wide").toString(2))
             backupAndWrite(File(filesDir, "live_intrinsics_uw.json"), camJson(uwCam, "ultrawide").toString(2))
             val extJson = JSONObject().apply {
@@ -418,14 +464,22 @@ class CalibrationActivity : android.app.Activity() {
             runCatching { target.copyTo(bak, overwrite = true) }
         }
         o.put("calibrated", true)
+        val outText = RigCalibrationWriter.canonicalizeIntrinsicsJsonText(o.toString(2)) ?: (o.toString(2) + "\n")
+        val saved = JSONObject(outText)
+        val sw = saved.optInt("width", w)
+        val sh = saved.optInt("height", h)
+        val sfx = saved.optDouble("fx", fx)
+        val sfy = saved.optDouble("fy", fy)
+        val scx = saved.optDouble("cx", cx)
+        val scy = saved.optDouble("cy", cy)
         return try {
-            target.writeText(o.toString(2))
+            target.writeText(outText)
             String.format(
                 Locale.US,
                 "Loaded calibrated %s intrinsics (%dx%d, fx=%.2f fy=%.2f cx=%.2f cy=%.2f).\n" +
                     "  saved to files/%s\n" +
                     "  Restart tracking so VIO and the scanner pick up the new camera model.",
-                if (forUltrawide) "Ultrawide" else "Wide", w, h, fx, fy, cx, cy, targetName,
+                if (forUltrawide) "Ultrawide" else "Wide", sw, sh, sfx, sfy, scx, scy, targetName,
             )
         } catch (e: Exception) {
             "Load failed while writing $targetName: " + (e.message ?: e.javaClass.simpleName)
@@ -480,6 +534,7 @@ class CalibrationActivity : android.app.Activity() {
         )
         return try {
             target.writeText(yaml)
+            runCatching { File(filesDir, "imu_bias_prior.json").delete() }
             String.format(
                 Locale.US,
                 "Loaded IMU noise profile (%.0f Hz, acc=%.3e / rw=%.3e, gyro=%.3e / rw=%.3e).\n" +
@@ -505,6 +560,14 @@ class CalibrationActivity : android.app.Activity() {
     }
 
     private fun render() {
+        val savedImuTrust = ImuTrustCalibration.load(filesDir)
+        if (::imuTrustBtn.isInitialized) {
+            imuTrustBtn.text = if (savedImuTrust != null) {
+                String.format(Locale.US, "Recalibrate Accelerometer Trust (30 cm · %.2f×)", savedImuTrust.accScale)
+            } else {
+                "Calibrate Accelerometer Trust (ChArUco 30 cm Travel)"
+            }
+        }
         body.text = describe()
     }
 
@@ -580,6 +643,46 @@ class CalibrationActivity : android.app.Activity() {
             }
         }
 
+        sb.append("\nAuto laser plane (auto_laser_plane.json)\n")
+        val autoPlane = AutoLaserPlane().loadFromFile(File(filesDir, "auto_laser_plane.json"))
+        if (autoPlane == null) {
+            sb.append("  not fitted\n")
+        } else {
+            val grade = autoPlane.qualityGrade()
+            sb.append(String.format(
+                Locale.US,
+                "  grade: %s (source=%s)\n  baseline: %.2f mm · yaw: %+.2f° · roll: %+.2f°\n  n: (%.5f, %.5f, %.5f)  d: %.3f mm\n",
+                grade.label, autoPlane.source,
+                autoPlane.baselineMm, autoPlane.yawDeg, autoPlane.rollDeg,
+                autoPlane.nx, autoPlane.ny, autoPlane.nz, autoPlane.dMm,
+            ))
+            sb.append(String.format(
+                Locale.US,
+                "  plane MAD: %.2f mm · inliers: %d/%d (%.0f%%) · bins: %d · frames: %d\n",
+                autoPlane.residualMadMm, autoPlane.inlierCount, autoPlane.totalPoints,
+                autoPlane.inlierFrac * 100.0, autoPlane.activeBins, autoPlane.framesAccepted,
+            ))
+            val zRange = if (autoPlane.zMinMm.isFinite() && autoPlane.zMaxMm.isFinite()) {
+                String.format(Locale.US, "%.0f–%.0f mm (span %.0f mm)", autoPlane.zMinMm, autoPlane.zMaxMm, autoPlane.zSpanMm)
+            } else {
+                String.format(Locale.US, "span %.0f mm", autoPlane.zSpanMm)
+            }
+            sb.append("  Z range: $zRange")
+            if (autoPlane.ySpanMm.isFinite()) sb.append(String.format(Locale.US, " · Y span: %.0f mm", autoPlane.ySpanMm))
+            if (autoPlane.surfaceMadMm.isFinite()) sb.append(String.format(Locale.US, " · surf MAD: %.2f mm", autoPlane.surfaceMadMm))
+            sb.append('\n')
+            if (autoPlane.maxBinBiasMm.isFinite() || autoPlane.estErr30cmMm.isFinite() || autoPlane.sigmaYawDeg.isFinite()) {
+                sb.append("  quality:")
+                if (autoPlane.maxBinBiasMm.isFinite()) sb.append(String.format(Locale.US, " bias=%.2f mm", autoPlane.maxBinBiasMm))
+                if (autoPlane.sigmaYawDeg.isFinite()) sb.append(String.format(Locale.US, " · σYaw=%.2f°", autoPlane.sigmaYawDeg))
+                if (autoPlane.sigmaRollDeg.isFinite()) sb.append(String.format(Locale.US, " · σRoll=%.2f°", autoPlane.sigmaRollDeg))
+                if (autoPlane.estErr30cmMm.isFinite()) sb.append(String.format(Locale.US, " · est @30cm=±%.1f mm", autoPlane.estErr30cmMm))
+                sb.append('\n')
+            }
+            val weak = autoPlane.weakReasons()
+            if (weak.isNotEmpty()) sb.append("  weak: ").append(weak.joinToString(" · ")).append('\n')
+        }
+
         sb.append("\nVIO camera-IMU (kalibr_imucam_chain.yaml)\n")
         for (line in yamlLines("kalibr_imucam_chain.yaml")) {
             if (line.contains("T_cam_imu") || line.startsWith("    - [") || line.contains("distortion_coeffs") ||
@@ -615,6 +718,35 @@ class CalibrationActivity : android.app.Activity() {
         }
         if (zuptCfg.diagnostics.isNotBlank()) {
             sb.append("  data: ").append(zuptCfg.diagnostics).append('\n')
+        }
+
+        sb.append("\nVIO Accelerometer trust (imu_trust_calib.json)\n")
+        val imuTrustSaved = ImuTrustCalibration.load(filesDir)
+        val curSettings = AppSettings.load(this)
+        if (imuTrustSaved != null) {
+            sb.append("  ").append(imuTrustSaved.shortSummary()).append('\n')
+            sb.append(String.format(
+                Locale.US,
+                "  travel: %.1f cm span (%.1f cm path) · VIO %.1f cm · scale %.4f · step %.2f mm\n",
+                imuTrustSaved.gtSpanCm, imuTrustSaved.gtPathCm, imuTrustSaved.vioSpanCm,
+                imuTrustSaved.scaleRatio, imuTrustSaved.stepRmsMm,
+            ))
+            sb.append(String.format(
+                Locale.US,
+                "  vs 1.0× tight: dist err %.1f mm (%.2f%% scale) · ATE %.1f mm\n",
+                imuTrustSaved.tight1xDistErrMm, imuTrustSaved.tight1xScaleErrPct, imuTrustSaved.tight1xAteMm,
+            ))
+            sb.append(String.format(
+                Locale.US,
+                "  active VIO trust: ACC_N %.2f× · GYR_N %.2f× · laser %s\n",
+                curSettings.vioAccNoiseScale, curSettings.vioGyrNoiseScale, curSettings.vioLaserDepthTrust.prefValue,
+            ))
+        } else {
+            sb.append(String.format(
+                Locale.US,
+                "  not calibrated — active VIO trust: ACC_N %.2f× · GYR_N %.2f× · laser %s\n",
+                curSettings.vioAccNoiseScale, curSettings.vioGyrNoiseScale, curSettings.vioLaserDepthTrust.prefValue,
+            ))
         }
 
         sb.append("\nVIO estimator (estimator_config.yaml, selected)\n")

@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "diffmvs.hpp"
 #include "internal.hpp"
 
 namespace parallax {
@@ -210,10 +211,11 @@ inline float evalHypothesis(
                 viewCost = std::clamp(1.0f - ncc, 0.0f, 2.0f);
             }
         } else {
-            // Weakly textured patch: soft SAD fallback (still lets laser-seeded planes win cleanly).
+            // Weakly textured patch: keep penalty above non-laser maxCost (0.48) so dark/clear-air
+            // noise never spawns confetti without a real metric laser seed.
             float sad = 0.0f;
             for (int k = 0; k < kPatchTaps; ++k) sad += rp.w[k] * std::abs(svVal[k] - rp.val[k]);
-            viewCost = std::min(1.5f, (sad / std::max(rp.wSum, 1e-6f)) * (1.0f / 25.0f) + 0.35f);
+            viewCost = std::min(1.5f, (sad / std::max(rp.wSum, 1e-6f)) * (1.0f / 25.0f) + 0.55f);
         }
         costs[validViews++] = viewCost;
     }
@@ -479,6 +481,16 @@ struct Voxel {
 
 std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progress, float p0, float p1,
                                          const std::string& outputDir) {
+    // Primary dense MVS: on-device CasDiffMVS_MVG (confidence-aware diffusion MVS via TFLite + QNN HTP).
+    // Falls back to classic PatchMatch MVS only when model assets are unavailable (e.g., host tests).
+    {
+        bool diffAvail = false;
+        bool diffCancelled = false;
+        auto diffPts = diffMvsReconstruct(s, progress, p0, p1, outputDir, diffAvail, diffCancelled);
+        if (diffCancelled) return {};
+        if (diffAvail && !diffPts.empty()) return diffPts;
+    }
+
     std::vector<int> reg;
     for (size_t i = 0; i < s.images.size(); ++i)
         if (s.images[i].registered) reg.push_back(int(i));
@@ -494,11 +506,39 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
         v.erase(std::unique(v.begin(), v.end()), v.end());
     }
 
+    std::vector<double> sharps;
+    for (int ri : reg) {
+        const double sh = s.images[ri].input.sharpness;
+        if (sh > 0.0 && std::isfinite(sh)) sharps.push_back(sh);
+    }
+    const double medSharp = sharps.empty() ? 0.0 : percentile(sharps, 0.5);
+
     std::vector<int> refs;
     const int maxRefs = std::max(2, s.opt.maxDenseImages);
-    for (int k = 0; k < int(reg.size()); ++k)
-        if (int(reg.size()) <= maxRefs || (k * maxRefs) / int(reg.size()) != ((k - 1) * maxRefs) / int(reg.size()))
-            refs.push_back(reg[k]);
+    if (int(reg.size()) <= maxRefs) {
+        refs = reg;
+    } else {
+        // Partition registered cameras into `maxRefs` contiguous strata and pick the sharpest,
+        // lowest-smear, best-tracked view inside each stratum instead of a blind index stride.
+        refs.reserve(maxRefs);
+        for (int b = 0; b < maxRefs; ++b) {
+            const int start = (b * int(reg.size())) / maxRefs;
+            const int end = std::max(start + 1, std::min(int(reg.size()), ((b + 1) * int(reg.size())) / maxRefs));
+            int bestImg = reg[start];
+            double bestScore = -1.0;
+            for (int k = start; k < end; ++k) {
+                const int img = reg[k];
+                const double q = imageQualityWeight(s.images[img].input, medSharp);
+                const double trackBonus = 1.0 + 0.12 * std::log1p(double(seen[img].size()));
+                const double sc = q * trackBonus;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestImg = img;
+                }
+            }
+            refs.push_back(bestImg);
+        }
+    }
 
     std::unordered_map<int, int> imgToRef;
     for (int r = 0; r < int(refs.size()); ++r) imgToRef[refs[r]] = r;
@@ -674,7 +714,8 @@ std::vector<DensePoint> denseReconstruct(const State& s, const ProgressFn& progr
                 ang.push_back(triangulationAngleDeg(s.points[sh[q]].X, Ca, Cb));
             const double a = percentile(ang, 0.5);
             if (a < 2.0 || a > 45.0) continue;
-            const double sc = double(sh.size()) * std::exp(-std::pow((a - 12.0) / 10.0, 2));
+            const double qual = std::clamp(imageQualityWeight(s.images[nj].input, medSharp), 0.55, 1.25);
+            const double sc = double(sh.size()) * std::exp(-std::pow((a - 12.0) / 10.0, 2)) * qual;
             cands.push_back({sc, nj, b / bl});
         }
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });

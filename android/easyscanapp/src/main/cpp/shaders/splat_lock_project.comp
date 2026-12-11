@@ -1,0 +1,207 @@
+#version 450
+// Pass 1: Parallel 3DGS camera projection, clamped EWA covariance, SH evaluation,
+// frustum/opacity culling, and per-tile histogram counting on Vulkan GPU.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct VkLockProjG {
+    vec4 uv_conxy;    // (u, v, con_x, con_y)
+    vec4 conz_a_rg;   // (con_z, alpha_eff, r, g)
+    vec4 bz_pad;      // (b, z_cam, 0, 0)
+};
+
+layout(std430, binding = 0) readonly buffer SceneMeanOpBuf {
+    vec4 scene_mean_op[]; // (wx, wy, wz, opacity)
+};
+
+layout(std430, binding = 1) readonly buffer SceneCovABuf {
+    vec4 scene_cov_a[]; // (c00, c01, c02, c11)
+};
+
+layout(std430, binding = 2) readonly buffer SceneCovBBuf {
+    vec4 scene_cov_b[]; // (c12, c22, 0, 0)
+};
+
+layout(std430, binding = 3) readonly buffer SceneShBuf {
+    uint scene_sh_half[]; // packed fp16 pairs, stride = sh_stride_u32 per Gaussian
+};
+
+layout(std430, binding = 4) writeonly buffer ProjBuf {
+    VkLockProjG proj[];
+};
+
+layout(std430, binding = 5) writeonly buffer RectBuf {
+    uint proj_rect[]; // tx0 | (tx1<<8) | (ty0<<16) | (ty1<<24)
+};
+
+layout(std430, binding = 6) buffer CountersBuf {
+    uint counters[]; // [0] = num_proj
+};
+
+layout(std430, binding = 7) buffer TileCountsBuf {
+    uint tile_counts[];
+};
+
+layout(push_constant) uniform ProjectParams {
+    vec4 m0;        // (R00, R01, R02, tx)
+    vec4 m1;        // (R10, R11, R12, ty)
+    vec4 m2;        // (R20, R21, R22, tz)
+    vec4 cam_w_eps; // (cam_wx, cam_wy, cam_wz, eps2d)
+    vec4 intr;      // (fx, fy, cx, cy)
+    uvec4 dims;     // (G, H, W, tiles_x)
+    uvec4 cfg;      // (tiles_y, sh_deg, sh_stride_u32, max_proj)
+} pc;
+
+float readSh(uint base_u32, uint idx) {
+    vec2 p = unpackHalf2x16(scene_sh_half[base_u32 + (idx >> 1u)]);
+    return ((idx & 1u) == 0u) ? p.x : p.y;
+}
+
+vec3 readSh3(uint base_u32, uint coeff) {
+    uint off = coeff * 3u;
+    return vec3(readSh(base_u32, off), readSh(base_u32, off + 1u), readSh(base_u32, off + 2u));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint G = pc.dims.x;
+    if (i >= G) return;
+
+    vec4 mo = scene_mean_op[i];
+    float op = mo.w;
+    if (!(op > (1.0 / 255.0))) return;
+
+    vec3 w = mo.xyz;
+    float pz = dot(pc.m2.xyz, w) + pc.m2.w;
+    if (pz <= 0.02 || pz >= 100.0) return;
+
+    float px = dot(pc.m0.xyz, w) + pc.m0.w;
+    float py = dot(pc.m1.xyz, w) + pc.m1.w;
+
+    float fx = pc.intr.x;
+    float fy = pc.intr.y;
+    float cx = pc.intr.z;
+    float cy = pc.intr.w;
+    float H = float(pc.dims.y);
+    float W = float(pc.dims.z);
+    uint tiles_x = pc.dims.w;
+    uint tiles_y = pc.cfg.x;
+
+    float inv_z = 1.0 / pz;
+    float u = fx * px * inv_z + cx;
+    float v = fy * py * inv_z + cy;
+
+    // Clamped EWA Jacobian matching gsplat v1.5.3
+    float tan_fovx = 0.5 * W / max(1.0, fx);
+    float tan_fovy = 0.5 * H / max(1.0, fy);
+    float lim_x_pos = (W - cx) / max(1.0, fx) + 0.3 * tan_fovx;
+    float lim_x_neg = cx / max(1.0, fx) + 0.3 * tan_fovx;
+    float lim_y_pos = (H - cy) / max(1.0, fy) + 0.3 * tan_fovy;
+    float lim_y_neg = cy / max(1.0, fy) + 0.3 * tan_fovy;
+
+    float rz_x = clamp(px * inv_z, -lim_x_neg, lim_x_pos);
+    float rz_y = clamp(py * inv_z, -lim_y_neg, lim_y_pos);
+    float j00 = fx * inv_z;
+    float j02 = -fx * rz_x * inv_z;
+    float j11 = fy * inv_z;
+    float j12 = -fy * rz_y * inv_z;
+
+    vec3 t0 = j00 * pc.m0.xyz + j02 * pc.m2.xyz;
+    vec3 t1 = j11 * pc.m1.xyz + j12 * pc.m2.xyz;
+
+    vec4 ca = scene_cov_a[i]; // c00, c01, c02, c11
+    vec2 cb2 = scene_cov_b[i].xy; // c12, c22
+    vec3 cov_r0 = vec3(ca.x, ca.y, ca.z);
+    vec3 cov_r1 = vec3(ca.y, ca.w, cb2.x);
+    vec3 cov_r2 = vec3(ca.z, cb2.x, cb2.y);
+
+    vec3 m0v = vec3(dot(t0, cov_r0), dot(t0, cov_r1), dot(t0, cov_r2));
+    vec3 m1v = vec3(dot(t1, cov_r0), dot(t1, cov_r1), dot(t1, cov_r2));
+
+    float a_raw = dot(m0v, t0);
+    float b_val = dot(m0v, t1);
+    float c_raw = dot(m1v, t1);
+    float det_orig = max(0.0, a_raw * c_raw - b_val * b_val);
+
+    float eps2d = pc.cam_w_eps.w;
+    float ab = a_raw + eps2d;
+    float cb = c_raw + eps2d;
+    float det_blur = ab * cb - b_val * b_val;
+    if (!(det_blur > 1.0e-10)) return;
+
+    float comp = sqrt(max(0.0, det_orig / det_blur));
+    float alpha_eff = op * comp;
+    if (alpha_eff < (1.0 / 255.0)) return;
+
+    float mid = 0.5 * (ab + cb);
+    float disc = sqrt(max(0.0, mid * mid - det_blur));
+    float lam_max = mid + disc;
+    float rad_raw = ceil(3.0 * sqrt(max(0.0, lam_max)));
+    float max_dim = max(W, H);
+    if (rad_raw <= 0.0 || rad_raw > max_dim) return;
+    float max_rad = (W <= 360.0) ? 96.0 : 160.0;
+    float rad = min(max_rad, rad_raw);
+
+    int x0 = max(0, int(floor(u - rad)));
+    int x1 = min(int(pc.dims.z) - 1, int(ceil(u + rad)));
+    int y0 = max(0, int(floor(v - rad)));
+    int y1 = min(int(pc.dims.y) - 1, int(ceil(v + rad)));
+    if (x0 > x1 || y0 > y1) return;
+
+    uint tx0 = uint(x0) >> 4u;
+    uint tx1 = min(tiles_x - 1u, uint(x1) >> 4u);
+    uint ty0 = uint(y0) >> 4u;
+    uint ty1 = min(tiles_y - 1u, uint(y1) >> 4u);
+
+    // Evaluate SH matching splat_lock_engine.cpp evalSH bit-for-bit
+    uint sh_deg = pc.cfg.y;
+    uint base_u32 = i * pc.cfg.z;
+    vec3 rgb = 0.28209479177387814 * readSh3(base_u32, 0u);
+    if (sh_deg >= 1u) {
+        vec3 d = normalize(w - pc.cam_w_eps.xyz);
+        rgb += 0.4886025119029199 * (-d.y * readSh3(base_u32, 1u)
+                                     + d.z * readSh3(base_u32, 2u)
+                                     - d.x * readSh3(base_u32, 3u));
+        if (sh_deg >= 2u) {
+            float xx = d.x * d.x;
+            float yy = d.y * d.y;
+            float zz = d.z * d.z;
+            float xy = d.x * d.y;
+            float yz = d.y * d.z;
+            float xz = d.x * d.z;
+            rgb += 1.0925484305920792 * xy * readSh3(base_u32, 4u)
+                 - 1.0925484305920792 * yz * readSh3(base_u32, 5u)
+                 + 0.31539156525252005 * (2.0 * zz - xx - yy) * readSh3(base_u32, 6u)
+                 - 1.0925484305920792 * xz * readSh3(base_u32, 7u)
+                 + 0.5462742152960396 * (xx - yy) * readSh3(base_u32, 8u);
+            if (sh_deg >= 3u) {
+                rgb += -0.5900435899266435 * d.y * (3.0 * xx - yy) * readSh3(base_u32, 9u)
+                     +  2.890611442640554  * d.x * d.y * d.z       * readSh3(base_u32, 10u)
+                     + -0.4570457994644658 * d.y * (4.0 * zz - xx - yy) * readSh3(base_u32, 11u)
+                     +  0.3731763325901154 * d.z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * readSh3(base_u32, 12u)
+                     + -0.4570457994644658 * d.x * (4.0 * zz - xx - yy) * readSh3(base_u32, 13u)
+                     +  1.445305721320277  * d.z * (xx - yy)       * readSh3(base_u32, 14u)
+                     + -0.5900435899266435 * d.x * (xx - 3.0 * yy) * readSh3(base_u32, 15u);
+            }
+        }
+    }
+    rgb = max(vec3(0.0), rgb + vec3(0.5));
+
+    uint out_idx = atomicAdd(counters[0], 1u);
+    if (out_idx >= pc.cfg.w) return;
+
+    float inv_det = 1.0 / det_blur;
+    VkLockProjG pg;
+    pg.uv_conxy = vec4(u, v, cb * inv_det, -b_val * inv_det);
+    pg.conz_a_rg = vec4(ab * inv_det, alpha_eff, rgb.r, rgb.g);
+    pg.bz_pad = vec4(rgb.b, pz, 0.0, 0.0);
+    proj[out_idx] = pg;
+    proj_rect[out_idx] = tx0 | (tx1 << 8u) | (ty0 << 16u) | (ty1 << 24u);
+
+    for (uint ty_i = ty0; ty_i <= ty1; ++ty_i) {
+        uint row_off = ty_i * tiles_x;
+        for (uint tx_i = tx0; tx_i <= tx1; ++tx_i) {
+            atomicAdd(tile_counts[row_off + tx_i], 1u);
+        }
+    }
+}

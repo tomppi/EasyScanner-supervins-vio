@@ -44,6 +44,14 @@ data class ScanImage(
     val fy: Double = Double.NaN,
     val cx: Double = Double.NaN,
     val cy: Double = Double.NaN,
+    /** Capture-time focus sharpness score (central-ROI Laplacian energy), NaN if unknown. */
+    val sharpness: Float = Float.NaN,
+    /** Capture-time estimated motion smear (pixels), NaN if unknown. */
+    val pixelSmearPx: Float = Float.NaN,
+    /** True when AE+AWB photometric lock was active at capture time. */
+    val aeLocked: Boolean = false,
+    /** Capture origin: `"lucky_yuv"` or `"hd_jpeg"`. */
+    val captureSource: String = "hd_jpeg",
 ) {
     val hasFocusIntrinsics: Boolean
         get() = fx.isFinite() && fy.isFinite() && cx.isFinite() && cy.isFinite() && fx > 10.0 && fy > 10.0
@@ -146,6 +154,10 @@ class Scan(val dir: File) {
                 if (i.hasFocusIntrinsics) {
                     put("fx", i.fx); put("fy", i.fy); put("cx", i.cx); put("cy", i.cy)
                 }
+                if (i.sharpness.isFinite() && i.sharpness > 0f) put("sharpness", i.sharpness.toDouble())
+                if (i.pixelSmearPx.isFinite() && i.pixelSmearPx >= 0f) put("pixelSmearPx", i.pixelSmearPx.toDouble())
+                if (i.aeLocked) put("aeLocked", true)
+                if (i.captureSource.isNotEmpty() && i.captureSource != "hd_jpeg") put("captureSource", i.captureSource)
             })
         })
         val tmp = File(dir, "scan.json.tmp")
@@ -184,7 +196,11 @@ class Scan(val dir: File) {
                     i.optDouble("fx", Double.NaN),
                     i.optDouble("fy", Double.NaN),
                     i.optDouble("cx", Double.NaN),
-                    i.optDouble("cy", Double.NaN))
+                    i.optDouble("cy", Double.NaN),
+                    i.optDouble("sharpness", Double.NaN).toFloat(),
+                    i.optDouble("pixelSmearPx", Double.NaN).toFloat(),
+                    i.optBoolean("aeLocked", false),
+                    i.optString("captureSource", "hd_jpeg").ifBlank { "hd_jpeg" })
             }
         }
         Loaded(cams, imgs)

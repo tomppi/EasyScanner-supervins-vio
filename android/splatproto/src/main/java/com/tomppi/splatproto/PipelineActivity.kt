@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -110,6 +111,7 @@ class PipelineActivity : ComponentActivity() {
     private var maskFirstFrame by mutableStateOf<ImageBitmap?>(null)
     private var lastScan: Scan? = null
     private var scanDir: File? = null
+    @Volatile private var autoRunResplatAfterRecon = false
 
     private fun scanHasMasks(dir: File?): Boolean =
         dir != null && File(dir, "masks").listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.isNotEmpty() == true
@@ -214,7 +216,9 @@ class PipelineActivity : ComponentActivity() {
                     setShowWhenLocked(true)
                     setTurnScreenOn(true)
                 }
-                val cfgFile = File(filesDir, benchFileRel)
+                val cfgFile = File(filesDir, benchFileRel).takeIf { it.isFile }
+                    ?: getExternalFilesDir(null)?.let { File(it, benchFileRel) }?.takeIf { it.isFile }
+                    ?: File(filesDir, benchFileRel)
                 state.value = state.value.copy(
                     phase = "training",
                     progress = 0f,
@@ -228,17 +232,17 @@ class PipelineActivity : ComponentActivity() {
                         if (raw.startsWith("[")) {
                             val arr = org.json.JSONArray(raw)
                             for (i in 0 until arr.length()) {
-                                SplatBenchRunner.runFromJson(scansRoot, arr.getJSONObject(i).toString()) { msg ->
+                                SplatBenchRunner.runFromJson(scansRoot, arr.getJSONObject(i).toString(), { msg ->
                                     state.value = state.value.copy(
                                         progress = (i + 0.5f) / arr.length().coerceAtLeast(1),
                                         detail = "[${i + 1}/${arr.length()}] $msg",
                                     )
-                                }
+                                }, context = this@PipelineActivity)
                             }
                         } else {
-                            SplatBenchRunner.runFromJson(scansRoot, raw) { msg ->
+                            SplatBenchRunner.runFromJson(scansRoot, raw, { msg ->
                                 state.value = state.value.copy(detail = msg)
-                            }
+                            }, context = this@PipelineActivity)
                         }
                         Log.i("SplatBench", "SPLAT_BENCH_ALL_DONE")
                         state.value = state.value.copy(phase = "done", progress = 1f, status = "Bench complete")
@@ -349,8 +353,13 @@ class PipelineActivity : ComponentActivity() {
                         hasMasks = scanHasMasks(job.scan.dir),
                     )
                     ReconstructionService.acknowledge()
+                    if (autoRunResplatAfterRecon) {
+                        autoRunResplatAfterRecon = false
+                        train(useMasksOverride = false)
+                    }
                 }
                 is com.tomppi.splatproto.Job.Failed -> {
+                    autoRunResplatAfterRecon = false
                     Log.e("Pipeline", "reconstruction failed: ${job.message}")
                     state.value = state.value.copy(
                         phase = "error",
@@ -363,7 +372,11 @@ class PipelineActivity : ComponentActivity() {
                     state.value = state.value.copy(
                         phase = "reconstructing",
                         progress = job.fraction,
-                        status = if (job.cancelling) "Cancelling…" else "Reconstructing",
+                        status = when {
+                            job.cancelling -> "Cancelling…"
+                            autoRunResplatAfterRecon -> "ReSplat (1/2): Sparse SfM"
+                            else -> "Reconstructing"
+                        },
                         detail = job.stage,
                     )
                 }
@@ -480,6 +493,9 @@ class PipelineActivity : ComponentActivity() {
                             maskPreview.value = null
                         }) { Text("Clear mask") }
                         Button(onClick = ::skipMasking) { Text("Skip masks") }
+                        if (ResplatRunner.isAvailable(this@PipelineActivity)) {
+                            Button(onClick = ::startResplatDirect) { Text("ReSplat") }
+                        }
                         Button(onClick = { finish() }) { Text("Back") }
                     }
                     "ready" -> {
@@ -536,6 +552,9 @@ class PipelineActivity : ComponentActivity() {
                             }
                             s.ply?.let { plyPath ->
                                 Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
+                                if (plyPath.endsWith(".ply", true)) {
+                                    Button(onClick = { openSplatLockVio(plyPath) }) { Text("Lock VIO") }
+                                }
                             }
                             if (s.ply == null) {
                                 Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Train Splat") }
@@ -556,6 +575,9 @@ class PipelineActivity : ComponentActivity() {
                             }
                             s.ply?.let { plyPath ->
                                 Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
+                                if (plyPath.endsWith(".ply", true)) {
+                                    Button(onClick = { openSplatLockVio(plyPath) }) { Text("Lock VIO") }
+                                }
                             }
                             s.fusedCloudSplat?.let { splatName ->
                                 Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
@@ -706,6 +728,7 @@ class PipelineActivity : ComponentActivity() {
                         detail = "Continuing without masks",
                     )
                 }
+                autoRunResplatAfterRecon = false
                 ReconstructionService.start(this@PipelineActivity, scan)
                 state.value = state.value.copy(
                     phase = "reconstructing",
@@ -719,6 +742,7 @@ class PipelineActivity : ComponentActivity() {
 
     private fun skipMasking() {
         val scan = lastScan ?: return
+        autoRunResplatAfterRecon = false
         val existingMasks = File(scan.dir, "masks")
             .listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.size ?: 0
         ReconstructionService.start(this, scan)
@@ -727,6 +751,19 @@ class PipelineActivity : ComponentActivity() {
             progress = 0f,
             status = "Reconstructing",
             detail = if (existingMasks > 0) "Using $existingMasks stereo foreground masks" else "No masks",
+        )
+    }
+
+    /** Fast one-tap ReSplat path: skips masking & Dense MVS, runs only Sparse SfM + BA then ReSplat. */
+    private fun startResplatDirect() {
+        val scan = lastScan ?: return
+        autoRunResplatAfterRecon = true
+        ReconstructionService.start(this, scan, skipDense = true)
+        state.value = state.value.copy(
+            phase = "reconstructing",
+            progress = 0f,
+            status = "ReSplat (1/2): Sparse SfM + BA",
+            detail = "Skipping masks & dense MVS — refining poses for ReSplat",
         )
     }
 
@@ -800,6 +837,7 @@ class PipelineActivity : ComponentActivity() {
         }
         lastScan = scan
         scanDir = scan.dir
+        autoRunResplatAfterRecon = false
         maskFirstFrame = null
         maskPoints.value = emptyList()
         maskNegatives.value = emptyList()
@@ -828,6 +866,7 @@ class PipelineActivity : ComponentActivity() {
         syncScanMarkerSize(scan)
         lastScan = scan
         scanDir = scan.dir
+        autoRunResplatAfterRecon = false
         val kind = scan.kind()
         val pose = scan.reportJson()?.optString("poseSource", "")?.takeIf { it.isNotBlank() }
         val exportsDir = File(scan.dir, "exports")
@@ -899,7 +938,11 @@ class PipelineActivity : ComponentActivity() {
                             state.value = state.value.copy(
                                 scanKind = ScanKind.SPLAT_ONLY,
                                 status = "High-res Splat ready (${it.images} photos$resTag)",
-                                detail = "Auto mask object or press Skip masks to reconstruct & train Cross3DGS",
+                                detail = if (ResplatRunner.isAvailable(this@PipelineActivity)) {
+                                    "Press ReSplat (fast sparse-only), or Auto mask / Skip masks for full pipeline"
+                                } else {
+                                    "Auto mask object or press Skip masks to reconstruct & train Cross3DGS"
+                                },
                             )
                         }
                         ScanKind.FUSED -> {
@@ -935,6 +978,62 @@ class PipelineActivity : ComponentActivity() {
         val dir = scanDir ?: return
         val exports = File(dir, "exports").apply { mkdirs() }
         val useMasks = useMasksOverride ?: settings.useMasks
+        if (ResplatRunner.isAvailable(this)) {
+            state.value = state.value.copy(
+                phase = "training",
+                progress = 0f,
+                status = "Reconstructing 3DGS (ReSplat QNN HTP)",
+                detail = "Preparing valid-ROI upright views…",
+            )
+            scope.launch(Dispatchers.Default) {
+                val res = ResplatRunner.run(
+                    context = this@PipelineActivity,
+                    scan = Scan(dir),
+                    outputDir = exports,
+                    maxViews = 16,
+                    numRefine = 4,
+                ) { stage, frac ->
+                    state.value = state.value.copy(
+                        progress = frac.coerceIn(0f, 1f),
+                        detail = stage,
+                    )
+                    true
+                }
+                val ply = res.plyFile
+                if (!res.ok || ply == null) {
+                    state.value = state.value.copy(
+                        phase = "error",
+                        status = "ReSplat failed",
+                        detail = res.message,
+                    )
+                    return@launch
+                }
+                val splatsDir = File(filesDir, "splats").apply { mkdirs() }
+                val target = File(splatsDir, "${dir.name}-splat.ply")
+                ply.copyTo(target, overwrite = true)
+                val kfSrc = File(ply.parentFile, ply.nameWithoutExtension + ".keyframes.json")
+                if (kfSrc.isFile) {
+                    kfSrc.copyTo(File(splatsDir, "${dir.name}-splat.keyframes.json"), overwrite = true)
+                }
+                val stSrc = File(ply.parentFile, ply.nameWithoutExtension + ".resplat.state")
+                if (stSrc.isFile) {
+                    stSrc.copyTo(File(splatsDir, "${dir.name}-splat.resplat.state"), overwrite = true)
+                }
+                val sfmSrc = File(ply.parentFile, ply.nameWithoutExtension + ".sfmmap.bin")
+                if (sfmSrc.isFile) {
+                    sfmSrc.copyTo(File(splatsDir, "${dir.name}-splat.sfmmap.bin"), overwrite = true)
+                }
+                state.value = state.value.copy(
+                    phase = "done",
+                    progress = 1f,
+                    status = "Done (ReSplat-Small)",
+                    detail = "${res.message} — open 3D View to inspect",
+                    ply = target.absolutePath,
+                    hasMasks = useMasks && scanHasMasks(dir),
+                )
+            }
+            return
+        }
         val steps = settings.trainSteps
         state.value = state.value.copy(
             phase = "training",
@@ -1041,6 +1140,7 @@ class PipelineActivity : ComponentActivity() {
         }
         lastScan = scan
         scanDir = scan.dir
+        autoRunResplatAfterRecon = false
         val dir = scan.dir
         val exports = File(dir, "exports").apply { mkdirs() }
         val splatsDir = File(filesDir, "splats").apply { mkdirs() }
@@ -1058,6 +1158,39 @@ class PipelineActivity : ComponentActivity() {
         )
 
         scope.launch(Dispatchers.Default) {
+            val useResplat = ResplatRunner.isAvailable(this@PipelineActivity)
+            val trainedPly: File?
+            var splatSummaryNote: String? = null
+            if (useResplat) {
+                state.value = state.value.copy(
+                    progress = 0.05f,
+                    status = "All-in-One Fusion (1/2): ReSplat-Small (QNN HTP)…",
+                    detail = "Feed-forward 3DGS + recurrent refinement for ${scan.name}",
+                )
+                val rsRes = ResplatRunner.run(
+                    context = this@PipelineActivity,
+                    scan = scan,
+                    outputDir = exports,
+                    maxViews = 16,
+                    numRefine = 4,
+                ) { stage, frac ->
+                    state.value = state.value.copy(
+                        progress = 0.05f + frac.coerceIn(0f, 1f) * 0.65f,
+                        detail = stage,
+                    )
+                    true
+                }
+                if (!rsRes.ok || rsRes.plyFile == null) {
+                    state.value = state.value.copy(
+                        phase = "error",
+                        status = "ReSplat failed",
+                        detail = rsRes.message,
+                    )
+                    return@launch
+                }
+                trainedPly = rsRes.plyFile
+                splatSummaryNote = rsRes.message
+            } else {
             // Stage 1: Combined masked Laser + MVS checkpoint (or warm start).
             val initTarget = File(dir, "init.ply")
             var cross3dgsInit = ""
@@ -1116,11 +1249,13 @@ class PipelineActivity : ComponentActivity() {
                 )
                 return@launch
             }
-            val trainedPly = File(exports, "splat.ply").takeIf { it.isFile }
+            trainedPly = File(exports, "splat.ply").takeIf { it.isFile }
                 ?: exports.listFiles { f ->
                     f.isFile && f.extension == "ply" &&
                         !f.name.startsWith("laser-") && !f.name.startsWith("fused-")
                 }?.maxByOrNull { it.lastModified() }
+            splatSummaryNote = trainResult.egsplatSummary
+            }
             if (trainedPly == null) {
                 state.value = state.value.copy(
                     phase = "error",
@@ -1130,6 +1265,18 @@ class PipelineActivity : ComponentActivity() {
             }
             val savedSplat = File(splatsDir, "${dir.name}-splat.ply")
             trainedPly.copyTo(savedSplat, overwrite = true)
+            val kfSrc = File(trainedPly.parentFile, trainedPly.nameWithoutExtension + ".keyframes.json")
+            if (kfSrc.isFile) {
+                kfSrc.copyTo(File(splatsDir, "${dir.name}-splat.keyframes.json"), overwrite = true)
+            }
+            val stSrc = File(trainedPly.parentFile, trainedPly.nameWithoutExtension + ".resplat.state")
+            if (stSrc.isFile) {
+                stSrc.copyTo(File(splatsDir, "${dir.name}-splat.resplat.state"), overwrite = true)
+            }
+            val sfmSrc = File(trainedPly.parentFile, trainedPly.nameWithoutExtension + ".sfmmap.bin")
+            if (sfmSrc.isFile) {
+                sfmSrc.copyTo(File(splatsDir, "${dir.name}-splat.sfmmap.bin"), overwrite = true)
+            }
 
             // Stage 3: Align Pass-2 laser gap-fill + Pass-1 MVS + Cross3DGS surfels into editable .ply FIRST.
             state.value = state.value.copy(
@@ -1159,9 +1306,9 @@ class PipelineActivity : ComponentActivity() {
                     val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
                     val fusionDetail = buildString {
                         append(formatFusionSummary(out))
-                        if (!trainResult.egsplatSummary.isNullOrBlank()) {
+                        if (!splatSummaryNote.isNullOrBlank()) {
                             append(" · ")
-                            append(trainResult.egsplatSummary)
+                            append(splatSummaryNote)
                         }
                     }
                     state.value = state.value.copy(
@@ -1230,6 +1377,7 @@ class PipelineActivity : ComponentActivity() {
         }
         lastScan = scan
         scanDir = scan.dir
+        autoRunResplatAfterRecon = false
         state.value = state.value.copy(
             phase = "training",
             scanKind = ScanKind.FUSED,
@@ -1290,6 +1438,7 @@ class PipelineActivity : ComponentActivity() {
         }
         lastScan = scan
         scanDir = scan.dir
+        autoRunResplatAfterRecon = false
         val exports = File(scan.dir, "exports").apply { mkdirs() }
         val stlOut = File(exports, "fused-mesh.stl")
         val meshPlyOut = File(exports, "fused-mesh.ply")
@@ -1459,6 +1608,15 @@ class PipelineActivity : ComponentActivity() {
         }
     }
 
+    private fun openSplatLockVio(plyPath: String) {
+        val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.MainActivity")
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(com.rawmechatronics.easyscanner.SplatWorldLock.EXTRA_SPLAT_LOCK_PLY, plyPath)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "Could not open VIO Splat Lock: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun openSplat3DView(ply: File, startCrop: Boolean = false) {
         val candidates = listOf(
             "com.tomppi.enderslicer.splat.SplatViewerActivity",
@@ -1562,6 +1720,28 @@ class PipelineActivity : ComponentActivity() {
                         SettingsNumber("Guided radius", s.maskGuidedRadius.toFloat()) { v -> s = s.copy(maskGuidedRadius = v.toInt().coerceIn(1, 20)) }
                         SettingsNumber("Close px", s.maskClosePx.toFloat()) { v -> s = s.copy(maskClosePx = v.toInt().coerceIn(0, 9)) }
                         Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
+                        Text("Feature Matcher", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val modes = listOf(
+                                PipelineSettings.FEATURE_MODE_HYBRID to "Hybrid NPU",
+                                PipelineSettings.FEATURE_MODE_NEURAL_ONLY to "XFeat Fast",
+                                PipelineSettings.FEATURE_MODE_SIFT_ONLY to "SIFT",
+                            )
+                            for ((modeVal, label) in modes) {
+                                if (s.sfmFeatureMode == modeVal) {
+                                    Button(onClick = { s = s.copy(sfmFeatureMode = modeVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label, maxLines = 1)
+                                    }
+                                } else {
+                                    TextButton(onClick = { s = s.copy(sfmFeatureMode = modeVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
                         SettingsNumber("Feature side", s.sfmFeatureSide.toFloat()) { v -> s = s.copy(sfmFeatureSide = v.toInt().coerceAtLeast(256)) }
                         SettingsNumber("Max features", s.sfmMaxFeatures.toFloat()) { v -> s = s.copy(sfmMaxFeatures = v.toInt().coerceAtLeast(100)) }
                         SettingsNumber("Match window", s.sfmMatchWindow.toFloat()) { v -> s = s.copy(sfmMatchWindow = v.toInt().coerceIn(1, 50)) }

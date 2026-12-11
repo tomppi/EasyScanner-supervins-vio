@@ -15,6 +15,8 @@ data class PipelineSettings(
     val sfmDenseMaxSide: Int = 1280,
     val sfmDenseMaxImages: Int = 64,
     val sfmRollingShutter: Boolean = false,
+    /** Feature frontend: 0 = Hybrid (SIFT + XFeat/LighterGlue NPU), 1 = XFeat+LighterGlue Fast (NPU), 2 = SIFT Classic. */
+    val sfmFeatureMode: Int = FEATURE_MODE_HYBRID,
     /** Experimental: enable optical image stabilisation while capturing. */
     val ois: Boolean = false,
     val sfmMarkerMm: Float = 0f,
@@ -75,12 +77,18 @@ data class PipelineSettings(
         const val OPT_MAX_REPROJ_MILLI = 8
         const val OPT_MIN_TRI_ANGLE_MILLI = 9
         const val OPT_ROLLING_SHUTTER_MODE = 10
-        const val OPT_COUNT = 11
+        const val OPT_FEATURE_MODE = 11
+        const val OPT_COUNT = 12
 
         const val SFM_FLOAT_SCALE = 1000
         const val ROLLING_SHUTTER_DEFAULT = 0
         const val ROLLING_SHUTTER_OFF = 1
         const val ROLLING_SHUTTER_ON = 2
+
+        /** 0 = Hybrid SIFT + XFeat/LighterGlue (NPU), 1 = XFeat+LighterGlue Fast (NPU), 2 = SIFT Classic. */
+        const val FEATURE_MODE_HYBRID = 0
+        const val FEATURE_MODE_NEURAL_ONLY = 1
+        const val FEATURE_MODE_SIFT_ONLY = 2
 
         /**
          * Packs all Parallax SfM/MVS parameters into the `IntArray` consumed by `NativeCore.reconstruct`
@@ -98,6 +106,7 @@ data class PipelineSettings(
             maxReprojError: Float = 0f,
             minTriAngleDeg: Float = 0f,
             rollingShutter: Boolean? = null,
+            featureMode: Int = FEATURE_MODE_HYBRID,
         ): IntArray = intArrayOf(
             if (dense) 1 else 0,
             featureMaxSide.coerceAtLeast(0),
@@ -114,6 +123,7 @@ data class PipelineSettings(
                 false -> ROLLING_SHUTTER_OFF
                 true -> ROLLING_SHUTTER_ON
             },
+            featureMode.coerceIn(FEATURE_MODE_HYBRID, FEATURE_MODE_SIFT_ONLY),
         )
 
         fun load(context: Context): PipelineSettings {
@@ -130,6 +140,7 @@ data class PipelineSettings(
                 sfmDenseMaxSide = p.getInt("sfmDenseMaxSide", d.sfmDenseMaxSide),
                 sfmDenseMaxImages = p.getInt("sfmDenseMaxImages", d.sfmDenseMaxImages),
                 sfmRollingShutter = p.getBoolean("sfmRollingShutter", d.sfmRollingShutter),
+                sfmFeatureMode = p.getInt("sfmFeatureMode", d.sfmFeatureMode).coerceIn(FEATURE_MODE_HYBRID, FEATURE_MODE_SIFT_ONLY),
                 ois = p.getBoolean("ois", d.ois),
                 sfmMarkerMm = p.getFloat("sfmMarkerMm", d.sfmMarkerMm),
                 trainSteps = p.getInt("trainSteps", d.trainSteps),
@@ -178,6 +189,7 @@ data class PipelineSettings(
         maxReprojError = sfmMaxReproj,
         minTriAngleDeg = sfmMinTriAngle,
         rollingShutter = sfmRollingShutter,
+        featureMode = sfmFeatureMode,
     )
 
     fun save(context: Context) {
@@ -192,6 +204,7 @@ data class PipelineSettings(
             .putInt("sfmDenseMaxSide", sfmDenseMaxSide)
             .putInt("sfmDenseMaxImages", sfmDenseMaxImages)
             .putBoolean("sfmRollingShutter", sfmRollingShutter)
+            .putInt("sfmFeatureMode", sfmFeatureMode.coerceIn(FEATURE_MODE_HYBRID, FEATURE_MODE_SIFT_ONLY))
             .putBoolean("ois", ois)
             .putFloat("sfmMarkerMm", sfmMarkerMm)
             .putInt("trainSteps", trainSteps)

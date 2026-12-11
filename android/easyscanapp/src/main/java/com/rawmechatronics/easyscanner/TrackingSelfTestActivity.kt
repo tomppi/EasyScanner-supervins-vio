@@ -39,6 +39,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.TextView
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -82,6 +83,7 @@ class TrackingSelfTestActivity : Activity() {
     private lateinit var image: ImageView
     private lateinit var status: TextView
     private lateinit var btnCamMode: Button
+    private lateinit var btnDetector: Button
     private lateinit var btnCreStereo: Button
     private lateinit var btnView: Button
     private lateinit var btnExposure: Button
@@ -94,12 +96,20 @@ class TrackingSelfTestActivity : Activity() {
     private var camHandler: Handler? = null
     private val renderExec = Executors.newSingleThreadExecutor { r -> Thread(r, "selftest-render") }
     private val creExec = Executors.newSingleThreadExecutor { r -> Thread(r, "selftest-crestereo") }
+    private val racoExec = Executors.newSingleThreadExecutor { r -> Thread(r, "selftest-raco") }
 
     private var stereoRig: StereoCameraRig? = null
     @Volatile private var useTwoCamVio = true
     @Volatile private var viewMode = ViewMode.STEREO
     /** Default to Auto-Exposure in self-test so VIO & CREStereo see normal room lighting (not 1/500s dark laser exposure). */
     @Volatile private var useAutoExposure = true
+
+    // cvg/RaCo (NPU) + XFeat hybrid + PoseLib self-test detector state (defaults to SuperVINS's RaCo-C).
+    @Volatile private var selectedDetectorMode: VioDetectorMode = VioRunner.DEFAULT_DETECTOR_MODE
+    @Volatile private var racoInitializing = false
+    @Volatile private var racoBackend = "OFF"
+    @Volatile private var racoStatus = ""
+    private val racoInitGen = AtomicInteger(0)
 
     private var vio: VioRunner? = null
     private val vioLock = Any()
@@ -120,10 +130,12 @@ class TrackingSelfTestActivity : Activity() {
     @Volatile private var wideFps = 0.0
     @Volatile private var uwFps = 0.0
 
-    // VIO + LighterGlue diagnostic state.
+    // VIO + LighterGlue + PoseLib diagnostic state.
     @Volatile private var lastVioPos = DoubleArray(3)
     @Volatile private var hasVioPose = false
     private var prevLgFeat: FloatArray? = null
+    private var prevLgCovs: FloatArray? = null
+    private var prevLgDetTag: String = "XFeat"
     private var prevLgY: ByteArray? = null
     private var curLgY: ByteArray? = null
     private var prevLgW = 0
@@ -132,7 +144,15 @@ class TrackingSelfTestActivity : Activity() {
     private var lgMs = 0.0
     private var lgPrevKp: FloatArray? = null
     private var lgCurKp: FloatArray? = null
+    private var lgPrevCovs: FloatArray? = null
+    private var lgCurCovs: FloatArray? = null
     private var lgPairData: IntArray? = null
+    private var plInliers = 0
+    private var plRotDeg = 0.0
+    private var plMs = 0.0
+    private var plSolverTag = ""
+    private var plInlierMask: FloatArray? = null
+    private var lastMedSigmaPx = 0.0
     private var lastLgFeatTs = 0L
 
     // Qualcomm AI Hub CREStereo state.
@@ -220,12 +240,14 @@ class TrackingSelfTestActivity : Activity() {
             setOnClickListener { onClick() }
         }
         btnCamMode = makeBtn("2-CAM VIO") { toggleCamMode() }
+        btnDetector = makeBtn("MODEL: XFeat ▾") { showDetectorMenu() }
         btnCreStereo = makeBtn("CREStereo: OFF") { toggleCreStereo() }
         btnView = makeBtn("VIEW: STEREO") { cycleViewMode() }
         btnExposure = makeBtn("AE: AUTO") { toggleExposureMode() }
         val btnRot = makeBtn("ROT") { manualRot = (manualRot + 90) % 360 }
         val btnBack = makeBtn("BACK") { finish() }
         bar.addView(btnCamMode)
+        bar.addView(btnDetector)
         bar.addView(btnCreStereo)
         bar.addView(btnView)
         bar.addView(btnExposure)
@@ -309,10 +331,13 @@ class TrackingSelfTestActivity : Activity() {
                 }
             }
         }
+        // Keep the global RaCo-C HTP singleton warm across activities (shared with MainActivity's SuperVINS).
         creExec.shutdown()
+        racoExec.shutdown()
         renderExec.shutdown()
         runCatching { renderExec.awaitTermination(1500L, TimeUnit.MILLISECONDS) }
         runCatching { creExec.awaitTermination(1500L, TimeUnit.MILLISECONDS) }
+        runCatching { racoExec.awaitTermination(1500L, TimeUnit.MILLISECONDS) }
         synchronized(csvLock) {
             try { csv?.flush(); csv?.close() } catch (_: Exception) {}
             csv = null
@@ -329,6 +354,11 @@ class TrackingSelfTestActivity : Activity() {
                 else -> "1-CAM VIO"
             }
             btnCamMode.isEnabled = hasRig
+            btnDetector.text = if (racoInitializing) {
+                "MODEL: ${selectedDetectorMode.shortLabel}..."
+            } else {
+                "MODEL: ${selectedDetectorMode.shortLabel} ▾"
+            }
             btnCreStereo.text = when {
                 creInitializing -> "CREStereo: ..."
                 creEnabled && creReady -> "CREStereo: ON"
@@ -358,6 +388,132 @@ class TrackingSelfTestActivity : Activity() {
             ViewMode.LG -> ViewMode.STEREO
         }
         updateButtonsUi()
+    }
+
+    private fun resetLgMatchState() {
+        prevLgFeat = null
+        prevLgCovs = null
+        prevLgY = null
+        curLgY = null
+        lgPrevKp = null
+        lgCurKp = null
+        lgPrevCovs = null
+        lgCurCovs = null
+        lgPairData = null
+        plInlierMask = null
+        lgPairs = 0
+        plInliers = 0
+        plRotDeg = 0.0
+        plMs = 0.0
+        plSolverTag = ""
+        lastMedSigmaPx = 0.0
+        lastLgFeatTs = 0L
+    }
+
+    private fun showDetectorMenu() {
+        val popup = PopupMenu(this, btnDetector)
+        val modes = VioDetectorMode.values()
+        for (i in modes.indices) {
+            val m = modes[i]
+            val item = popup.menu.add(1, i, i, m.menuLabel)
+            item.isCheckable = true
+            item.isChecked = (m == selectedDetectorMode)
+        }
+        popup.menu.setGroupCheckable(1, true, true)
+        popup.setOnMenuItemClickListener { item ->
+            val idx = item.itemId
+            if (idx in modes.indices) {
+                selectDetectorMode(modes[idx])
+                true
+            } else {
+                false
+            }
+        }
+        popup.show()
+    }
+
+    private fun selectDetectorMode(mode: VioDetectorMode) {
+        selectedDetectorMode = mode
+        val gen = racoInitGen.incrementAndGet()
+        if (mode == VioDetectorMode.XFEAT) {
+            racoInitializing = false
+            racoStatus = ""
+            synchronized(vioLock) { vio?.detectorMode = VioDetectorMode.XFEAT }
+            resetLgMatchState()
+            updateButtonsUi()
+            return
+        }
+        if (viewMode == ViewMode.STEREO) {
+            viewMode = ViewMode.LG
+        }
+        val variant = mode.racoVariant
+        val assetName = mode.assetName ?: return
+        if (NativeLib.nativeRaCoVariantReady(variant)) {
+            racoInitializing = false
+            racoBackend = NativeLib.nativeRaCoVariantBackend(variant)
+            racoStatus = ""
+            resetLgMatchState()
+            synchronized(vioLock) { vio?.detectorMode = mode }
+            updateButtonsUi()
+            return
+        }
+
+        racoInitializing = true
+        racoStatus = "Copying $assetName..."
+        updateButtonsUi()
+
+        racoExec.execute {
+            try {
+                val modelFile = AssetCopy.ensure(this, assetName, File(filesDir, "${VioRunner.RACO_DISK_PREFIX}$assetName"))
+                if (destroyed || racoInitGen.get() != gen) {
+                    if (racoInitGen.get() == gen) {
+                        racoInitializing = false
+                        racoStatus = ""
+                        updateButtonsUi()
+                    }
+                    return@execute
+                }
+                val startMs = System.currentTimeMillis()
+                racoStatus = "Optimizing ${mode.shortLabel} for Hexagon HTP NPU..."
+                val ticker = Thread({
+                    while (racoInitializing && !destroyed && racoInitGen.get() == gen) {
+                        val sec = (System.currentTimeMillis() - startMs) / 1000L
+                        racoStatus = "Optimizing ${mode.shortLabel} QNN HTP (${sec}s · cached once)..."
+                        try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+                    }
+                }, "raco-htp-ticker").apply { start() }
+                val rc = try {
+                    NativeLib.nativeRaCoInitVariant(variant, applicationInfo.nativeLibraryDir, modelFile.absolutePath)
+                } finally {
+                    ticker.interrupt()
+                }
+                if (destroyed || racoInitGen.get() != gen) return@execute
+                if (rc != 0 || !NativeLib.nativeRaCoVariantReady(variant)) {
+                    selectedDetectorMode = VioDetectorMode.XFEAT
+                    synchronized(vioLock) { vio?.detectorMode = VioDetectorMode.XFEAT }
+                    racoStatus = "${mode.shortLabel} init ERR rc=$rc"
+                    Log.e(TAG, "RaCo variant $variant ($assetName) init failed rc=$rc")
+                } else {
+                    racoBackend = NativeLib.nativeRaCoVariantBackend(variant)
+                    racoStatus = ""
+                    resetLgMatchState()
+                    synchronized(vioLock) { vio?.detectorMode = mode }
+                    Log.i(TAG, "RaCo variant $variant (${mode.shortLabel}) ready backend=$racoBackend")
+                }
+            } catch (t: Throwable) {
+                if (racoInitGen.get() == gen) {
+                    selectedDetectorMode = VioDetectorMode.XFEAT
+                    synchronized(vioLock) { vio?.detectorMode = VioDetectorMode.XFEAT }
+                    racoStatus = "${mode.shortLabel} ERR: ${t.message ?: t.javaClass.simpleName}"
+                }
+                Log.e(TAG, "RaCo mode ${mode.shortLabel} failed", t)
+            } finally {
+                if (racoInitGen.get() == gen) {
+                    racoInitializing = false
+                    updateButtonsUi()
+                }
+            }
+        }
     }
 
     private fun toggleCamMode() {
@@ -558,6 +714,20 @@ class TrackingSelfTestActivity : Activity() {
                     return@Thread
                 }
                 runner.start(camHandler ?: Handler(mainLooper))
+                runner.spOverlay = true
+                val curMode = selectedDetectorMode
+                if (curMode == VioDetectorMode.RACO_COV) {
+                    if (NativeLib.nativeRaCoVariantReady(curMode.racoVariant)) {
+                        racoBackend = NativeLib.nativeRaCoVariantBackend(curMode.racoVariant)
+                        racoStatus = ""
+                    }
+                    selectedDetectorMode = runner.detectorMode
+                    updateButtonsUi()
+                } else {
+                    runner.detectorMode = if (curMode != VioDetectorMode.XFEAT &&
+                        NativeLib.nativeRaCoVariantReady(curMode.racoVariant)
+                    ) curMode else VioDetectorMode.XFEAT
+                }
                 runner.tracking = true
                 synchronized(vioLock) {
                     if (destroyed || paused || vioGen.get() != gen) {
@@ -585,11 +755,7 @@ class TrackingSelfTestActivity : Activity() {
         }
         try { old?.release() } catch (_: Throwable) {}
         hasVioPose = false
-        prevLgFeat = null
-        prevLgY = null
-        curLgY = null
-        lgPairData = null
-        lastLgFeatTs = 0L
+        resetLgMatchState()
     }
 
     private fun scheduleCameraRetry(reason: String) {
@@ -926,9 +1092,15 @@ class TrackingSelfTestActivity : Activity() {
         if (v != null && v.tracking) {
             val stereoVio = v.stereoVioCamera != null
             if (stereoVio && isUw) {
-                v.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+                v.dispatchVisualFrameBytes(
+                    snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs,
+                    snap.u, snap.v, snap.uvStride, snap.uvPixStride,
+                )
             } else if (!stereoVio && !isUw) {
-                v.dispatchVisualFrameBytes(snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs)
+                v.dispatchVisualFrameBytes(
+                    snap.y, snap.yStride, snap.width, snap.height, snap.timestampNs,
+                    snap.u, snap.v, snap.uvStride, snap.uvPixStride,
+                )
             }
             // Query IMU-propagated pose on every Wide frame (expressed in Wide world coordinates).
             if (!isUw) {
@@ -1007,19 +1179,28 @@ class TrackingSelfTestActivity : Activity() {
         val v = synchronized(vioLock) { vio }
         val vioSnap = if (v?.stereoVioCamera != null && uw != null) uw else wide
 
-        // Update optional LighterGlue match pairs from VioRunner's latest XFeat packet when viewing LG.
+        // Update LighterGlue + PoseLib match pairs from VioRunner's latest XFeat or RaCo packet when viewing LG.
         if (viewMode == ViewMode.LG && v != null && NativeLib.nativeVioLightGlueReady()) {
             val feat = v.lastFeaturePacked
+            val covs = v.lastFeatureCovs
+            val detTag = v.lastDetectorTag
             val fts = v.lastFeatureTimestampNs
             if (feat != null && feat.isNotEmpty() && fts != lastLgFeatTs) {
                 lastLgFeatTs = fts
                 // Capture paired Y images strictly when feature packet advances so LG lines stay aligned.
                 val y640 = VioRunner.bilinearDownsampleY(vioSnap.y, vioSnap.yStride, vioSnap.width, vioSnap.height, 640, 480)
+                if (detTag != prevLgDetTag) {
+                    prevLgFeat = null
+                    prevLgCovs = null
+                    prevLgY = null
+                    prevLgDetTag = detTag
+                }
                 prevLgY = curLgY
                 curLgY = y640
                 prevLgW = 640
                 prevLgH = 480
                 val n = feat[0].toInt()
+                lastMedSigmaPx = RaCoCovarianceMath.medianRmsSigmaPx(covs, n)
                 if (n > 0 && feat.size >= 1 + n * 2 + n * 64) {
                     val curKp = feat.copyOfRange(1, 1 + n * 2)
                     val curD = feat.copyOfRange(1 + n * 2, 1 + n * 2 + n * 64)
@@ -1035,10 +1216,44 @@ class TrackingSelfTestActivity : Activity() {
                             lgPairs = pr?.getOrNull(0) ?: 0
                             lgPrevKp = prevKp
                             lgCurKp = curKp
+                            lgPrevCovs = prevLgCovs
+                            lgCurCovs = covs
                             lgPairData = pr
+
+                            if (pr != null && lgPairs >= 5) {
+                                val intr = activeVioIntrinsics640(v)
+                                val pl = NativeLib.nativePoseLibVerifyMatches(
+                                    prevKp, curKp, pr,
+                                    intr.fx, intr.fy, intr.cx, intr.cy, intr.dist, 2.5,
+                                )
+                                if (pl != null && pl.size >= 5) {
+                                    plInliers = pl[0].toInt()
+                                    plRotDeg = pl[2].toDouble()
+                                    plMs = pl[3].toDouble()
+                                    plSolverTag = when (pl[4].toInt()) {
+                                        1 -> "PL-E"
+                                        2 -> "PL-H"
+                                        else -> "PL-0"
+                                    }
+                                    plInlierMask = if (pl.size > 5) pl.copyOfRange(5, pl.size) else null
+                                } else {
+                                    plInliers = 0
+                                    plRotDeg = 0.0
+                                    plMs = 0.0
+                                    plSolverTag = ""
+                                    plInlierMask = null
+                                }
+                            } else {
+                                plInliers = 0
+                                plRotDeg = 0.0
+                                plMs = 0.0
+                                plSolverTag = ""
+                                plInlierMask = null
+                            }
                         }
                     }
                     prevLgFeat = feat
+                    prevLgCovs = covs
                 }
             }
         }
@@ -1105,10 +1320,34 @@ class TrackingSelfTestActivity : Activity() {
                 else -> "INIT (hold / move for parallax)"
             }
             append("\nVIO: ").append(vioState)
-            append(String.format(
-                Locale.US, "\nXFeat: %d kp (%.1fms)  Ceres: %.1fms  LG: %d pairs (%.1fms)",
-                kpN, v?.tFeatMs ?: 0.0, v?.tFeedMs ?: 0.0, lgPairs, lgMs,
-            ))
+            val activeDet = v?.lastDetectorTag ?: selectedDetectorMode.shortLabel
+            if (activeDet != VioDetectorMode.XFEAT.shortLabel) {
+                append(String.format(
+                    Locale.US, "\n%s [%s]: %d kp (RaCo %.1f+%.1fms · XF %.1fms)  Ceres: %.1fms",
+                    activeDet, racoBackend, kpN, v?.lastRaCoInferMs ?: 0.0, v?.lastRaCoPostMs ?: 0.0,
+                    v?.lastDescMs ?: 0.0, v?.tFeedMs ?: 0.0,
+                ))
+            } else {
+                append(String.format(
+                    Locale.US, "\nXFeat: %d kp (%.1fms)  Ceres: %.1fms",
+                    kpN, v?.tFeatMs ?: 0.0, v?.tFeedMs ?: 0.0,
+                ))
+            }
+            if (racoStatus.isNotEmpty()) {
+                append("\nModel: ").append(racoStatus)
+            } else if (viewMode == ViewMode.LG) {
+                val pct = if (lgPairs > 0) (100.0 * plInliers / lgPairs) else 0.0
+                val tag = if (plSolverTag.isNotEmpty()) "[$plSolverTag] " else ""
+                val sigTxt = if (lastMedSigmaPx > 0.0) {
+                    String.format(Locale.US, "  med σ=%.2fpx", lastMedSigmaPx)
+                } else ""
+                append(String.format(
+                    Locale.US, "\nLG+PoseLib %s%d/%d inl (%.0f%%)  ΔR=%.1f°  LG %.1fms + PL %.1fms%s",
+                    tag, plInliers, lgPairs, pct, plRotDeg, lgMs, plMs, sigTxt,
+                ))
+            } else {
+                append(String.format(Locale.US, "  LG: %d pairs (%.1fms)", lgPairs, lgMs))
+            }
             append("\nCREStereo: ").append(creStatus)
         }
 
@@ -1242,6 +1481,27 @@ class TrackingSelfTestActivity : Activity() {
         return combined
     }
 
+    private data class ScaledIntrinsics(
+        val fx: Double,
+        val fy: Double,
+        val cx: Double,
+        val cy: Double,
+        val dist: DoubleArray?,
+    )
+
+    private fun activeVioIntrinsics640(v: VioRunner): ScaledIntrinsics {
+        val g = v.stereoVioCamera?.uwIntrinsics
+            ?: loadCalibratedWideIntrinsics()
+            ?: stereoRig?.wideInfo?.guess
+        if (g != null && g.width > 10.0 && g.height > 10.0 && g.fx > 10.0 && g.fy > 10.0) {
+            val sx = 640.0 / g.width
+            val sy = 480.0 / g.height
+            val d4 = if (g.dist.size >= 4) doubleArrayOf(g.dist[0], g.dist[1], g.dist[2], g.dist[3]) else null
+            return ScaledIntrinsics(g.fx * sx, g.fy * sy, g.cx * sx, g.cy * sy, d4)
+        }
+        return ScaledIntrinsics(520.0, 520.0, 320.0, 240.0, null)
+    }
+
     private fun drawLgPanels(curSnap: YuvSnapshot, dispRot: Int): Bitmap? {
         val prev = prevLgY ?: return null
         val pk = lgPrevKp ?: return null
@@ -1272,20 +1532,70 @@ class TrackingSelfTestActivity : Activity() {
         }
         bmp.setPixels(px, 0, w * 2, 0, 0, w * 2, h)
         val c = Canvas(bmp)
-        val green = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 255, 140); style = Paint.Style.STROKE; strokeWidth = 1.6f }
-        val yellow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 220, 60); style = Paint.Style.STROKE; strokeWidth = 1.4f }
-        c.drawLine(w.toFloat(), 0f, w.toFloat(), h.toFloat(), green)
+        val div = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(56, 189, 248); style = Paint.Style.STROKE; strokeWidth = 2.0f }
+        val inlLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 48, 255, 130); style = Paint.Style.STROKE; strokeWidth = 1.4f }
+        val outLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 245, 70, 70); style = Paint.Style.STROKE; strokeWidth = 1.0f }
+        val inlDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(48, 255, 130); style = Paint.Style.FILL }
+        val outDot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(245, 70, 70); style = Paint.Style.FILL }
+        val covPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 56, 215, 255); style = Paint.Style.STROKE; strokeWidth = 1.2f }
+        c.drawLine(w.toFloat(), 0f, w.toFloat(), h.toFloat(), div)
+
+        val mask = plInlierMask
+        val hasMask = mask != null && mask.size >= count
+        val pCov = lgPrevCovs
+        val cCov = lgCurCovs
+
+        fun drawCovEllipse(cxPx: Float, cyPx: Float, covArr: FloatArray?, idx: Int) {
+            if (covArr == null || idx * 3 + 2 >= covArr.size) return
+            val e = RaCoCovarianceMath.decompose(covArr[idx * 3], covArr[idx * 3 + 1], covArr[idx * 3 + 2])
+            // Scale 640x480 -> 320x240 (0.5x) and draw 2.5-sigma uncertainty ellipse (clamped for legibility).
+            val rx = (e.sigmaMajorPx * 0.5f * 2.5f).coerceIn(1.5f, 16f)
+            val ry = (e.sigmaMinorPx * 0.5f * 2.5f).coerceIn(1.5f, 16f)
+            c.save()
+            c.translate(cxPx, cyPx)
+            c.rotate(e.angleDeg)
+            c.drawOval(-rx, -ry, rx, ry, covPaint)
+            c.restore()
+        }
+
+        // Pass 1: PoseLib rejected outliers in red underneath.
+        if (hasMask && mask != null) {
+            for (i in 0 until count) {
+                if (mask[i] > 0.5f) continue
+                val a = pairs[1 + i * 2]
+                val b = pairs[2 + i * 2]
+                if (a < 0 || b < 0 || a * 2 + 1 >= pk.size || b * 2 + 1 >= ck.size) continue
+                val x0 = pk[a * 2] * 0.5f; val y0 = pk[a * 2 + 1] * 0.5f
+                val x1 = ck[b * 2] * 0.5f; val y1 = ck[b * 2 + 1] * 0.5f
+                c.drawLine(x0, y0, w + x1, y1, outLine)
+                c.drawCircle(x0, y0, 1.8f, outDot)
+                c.drawCircle(w + x1, y1, 1.8f, outDot)
+            }
+        }
+
+        // Pass 2: PoseLib geometric inliers in bright green (+ cyan RaCo 2.5σ covariance ellipses).
         for (i in 0 until count) {
+            if (hasMask && mask != null && mask[i] <= 0.5f) continue
             val a = pairs[1 + i * 2]
             val b = pairs[2 + i * 2]
             if (a < 0 || b < 0 || a * 2 + 1 >= pk.size || b * 2 + 1 >= ck.size) continue
             val x0 = pk[a * 2] * 0.5f; val y0 = pk[a * 2 + 1] * 0.5f
             val x1 = ck[b * 2] * 0.5f; val y1 = ck[b * 2 + 1] * 0.5f
-            c.drawCircle(x0, y0, 2.2f, green)
-            c.drawCircle(w + x1, y1, 2.2f, green)
-            c.drawLine(x0, y0, w + x1, y1, yellow)
+            c.drawLine(x0, y0, w + x1, y1, inlLine)
+            c.drawCircle(x0, y0, 2.0f, inlDot)
+            c.drawCircle(w + x1, y1, 2.0f, inlDot)
+            drawCovEllipse(x0, y0, pCov, a)
+            drawCovEllipse(w + x1, y1, cCov, b)
         }
-        return rotateBitmap(bmp, dispRot)
+        val rotated = rotateBitmap(bmp, dispRot)
+        val rc = Canvas(rotated)
+        val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 15f; isFakeBoldText = true
+            setShadowLayer(3f, 1f, 1f, Color.BLACK)
+        }
+        val hdr = "$prevLgDetTag + LG + PoseLib ($plInliers/$count inl)"
+        rc.drawText(hdr, 10f, 20f, label)
+        return rotated
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

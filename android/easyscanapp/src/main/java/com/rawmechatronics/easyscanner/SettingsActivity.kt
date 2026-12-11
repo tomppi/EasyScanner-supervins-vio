@@ -46,7 +46,23 @@ class SettingsActivity : AppCompatActivity() {
                 startActivity(i)
                 true
             }
+            findPreference<androidx.preference.Preference>("vio_acc_trust_calibrate")?.setOnPreferenceClickListener {
+                val i = android.content.Intent(requireContext(), MainActivity::class.java).apply {
+                    putExtra("imu_trust_calib", true)
+                    addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    )
+                }
+                startActivity(i)
+                true
+            }
+            findPreference<ListPreference>("vio_acc_noise_scale")?.setOnPreferenceChangeListener { _, newValue ->
+                syncImuTrustPreference(overrideValue = newValue?.toString())
+                true
+            }
             syncZuptPreference()
+            syncImuTrustPreference()
             val flood = File(requireContext().filesDir, "flood.txt")
             val floodValues = HashMap<String, String>()
             runCatching {
@@ -58,24 +74,24 @@ class SettingsActivity : AppCompatActivity() {
             fun writeFlood() {
                 runCatching {
                     flood.writeText(
-                        "max_features=" + (floodValues["max_features"] ?: "400") + "\n" +
+                        "max_features=" + (floodValues["max_features"] ?: "300") + "\n" +
                             "min_dist=" + (floodValues["min_dist"] ?: "5") + "\n" +
-                            "max_tracks=" + (floodValues["max_tracks"] ?: "400") + "\n" +
+                            "max_tracks=" + (floodValues["max_tracks"] ?: "300") + "\n" +
                             "reacq=" + (floodValues["reacq"] ?: "0") + "\n" +
                             "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.08") + "\n",
                     )
                 }
             }
             val floodDefaults = mapOf(
-                "max_features" to "400",
+                "max_features" to "300",
                 "min_dist" to "5",
-                "max_tracks" to "400",
+                "max_tracks" to "300",
                 "lg_threshold" to "0.08",
             )
             val specs = listOf(
-                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 400)?.toString() }),
+                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 300)?.toString() }),
                 Triple("vio_min_dist", "min_dist", { v: String -> v.toFloatOrNull()?.coerceIn(2f, 60f)?.toString() }),
-                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 400)?.toString() }),
+                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 300)?.toString() }),
                 Triple("vio_lg_threshold", "lg_threshold", { v: String -> v.toFloatOrNull()?.coerceIn(0.01f, 0.9f)?.toString() }),
             )
             for ((key, fileKey, normalize) in specs) {
@@ -193,6 +209,32 @@ class SettingsActivity : AppCompatActivity() {
         override fun onResume() {
             super.onResume()
             syncZuptPreference()
+            syncImuTrustPreference()
+        }
+
+        private fun syncImuTrustPreference(overrideValue: String? = null) {
+            val ctx = context ?: return
+            val saved = ImuTrustCalibration.load(ctx.filesDir)
+            val prefVal = overrideValue
+                ?: androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+                    .getString("vio_acc_noise_scale", "3.0")
+                ?: "3.0"
+            findPreference<ListPreference>("vio_acc_noise_scale")?.apply {
+                if (overrideValue == null && value != prefVal) {
+                    value = prefVal
+                }
+                val idx = findIndexOfValue(prefVal)
+                summary = if (prefVal == ImuTrustCalibration.PREF_CALIBRATED_VALUE) {
+                    saved?.shortSummary() ?: "Not calibrated yet — falls back to 3.0× until calibrated"
+                } else if (idx >= 0 && entries != null && idx < entries.size) {
+                    entries[idx]
+                } else {
+                    prefVal
+                }
+            }
+            findPreference<androidx.preference.Preference>("vio_acc_trust_calibrate")?.summary =
+                saved?.shortSummary()
+                    ?: "Slide 30 cm across the ChArUco board to calibrate ACC_N against known metric travel"
         }
 
         private fun syncZuptPreference() {

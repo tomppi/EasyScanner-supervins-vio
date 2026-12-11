@@ -121,6 +121,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
     /** Optional live Half-Ball Dome calibration HUD shown during Focus Curve or Full Rig Calibration. */
     @Volatile var domeGuide: DomeCoverageTracker.Snapshot? = null
+    /** Optional live 3-ring Splat Dome coverage HUD shown in the bottom-left corner during Splat / Fusion Pass 1 capture. */
+    @Volatile var splatDomeGuide: SplatDomeTracker.Snapshot? = null
     /** Optional live Ultrawide PiP + dual ChArUco corner overlay shown during Full Rig Calibration. */
     @Volatile var rigDualPreview: RigDualPreviewSnapshot? = null
 
@@ -169,7 +171,27 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         color = Color.rgb(148, 163, 184)
         textSize = 9.5f * dp
     }
+    private val refitLegendHintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(251, 191, 36)
+        textSize = 9.2f * dp
+        isFakeBoldText = true
+    }
+    private val refitBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.FILL
+    }
+    private val refitBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(6, 10, 18)
+        textSize = 9.0f * dp
+        isFakeBoldText = true
+    }
+    private val refitBinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(30, 41, 59)
+        style = Paint.Style.FILL
+    }
     private val refitLegendRect = RectF()
+    private val refitBadgeRect = RectF()
+    private val refitBinRect = RectF()
     private val refitPtBuf = FloatArray(2)
     private val refitDiamondPath = Path()
 
@@ -530,6 +552,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         } else {
             miniRect.setEmpty()
         }
+
+        val sd = splatDomeGuide
+        if (sd != null && dg == null) {
+            drawSplatDomeHud(canvas, sd)
+        }
     }
 
     /**
@@ -595,50 +622,173 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             i++
         }
 
-        // 4. Compact legend & live flat-surface progress pill near bottom-left of preview.
-        val line1 = when {
-            ov.lockedBaselineMm.isFinite() ->
-                String.format(
-                    java.util.Locale.US,
-                    "VIO-Surface Plane Locked · %.0f mm (%.0f mm span)",
-                    ov.lockedBaselineMm,
-                    ov.zSpanMm,
-                )
-            ov.surfaceDetected ->
-                String.format(
-                    java.util.Locale.US,
-                    "Flat Surface (±%.1f mm) · %d/%d bins · %.0f/%.0f mm span",
-                    ov.surfaceMadMm,
-                    ov.activeBins,
-                    ov.requiredBins,
-                    ov.zSpanMm,
-                    ov.requiredSpanMm,
-                )
-            else ->
-                "Aim at flat textured desk/wall · sweep 16–45 cm"
+        // 4. Compact diagnostic & depth-bin coverage HUD card near bottom-left of preview.
+        val loc = java.util.Locale.US
+        val lp = ov.lockedPlane
+        val grade = lp?.qualityGrade()
+        val badgeText: String? = when (grade) {
+            AutoLaserPlane.QualityGrade.GOOD -> "GOOD"
+            AutoLaserPlane.QualityGrade.FAIR -> "FAIR"
+            AutoLaserPlane.QualityGrade.BAD -> "BAD"
+            null -> if (ov.surfaceDetected) "SWEEP" else null
         }
-        val line2 = "VIO flat: ${ov.surfaceInlierCount}   LighterGlue marks: ${ov.anchorMarkCount}   off-plane: ${ov.offPlaneCount}"
+        val accentColor = when (grade) {
+            AutoLaserPlane.QualityGrade.GOOD -> Color.rgb(34, 229, 139)
+            AutoLaserPlane.QualityGrade.FAIR -> Color.rgb(245, 158, 11)
+            AutoLaserPlane.QualityGrade.BAD -> Color.rgb(239, 68, 68)
+            null -> if (ov.surfaceDetected) Color.rgb(56, 189, 248) else Color.argb(190, 56, 189, 248)
+        }
+        val zRangeStr = if (ov.zMinMm.isFinite() && ov.zMaxMm.isFinite() && ov.zMaxMm > ov.zMinMm) {
+            String.format(loc, "%.0f–%.0fcm", ov.zMinMm / 10.0, ov.zMaxMm / 10.0)
+        } else {
+            String.format(loc, "%.0fmm", ov.zSpanMm)
+        }
+        val line1 = when {
+            lp != null -> String.format(
+                loc,
+                "B %.1fmm · Yaw %+.2f° · Roll %+.2f°",
+                lp.baselineMm,
+                lp.yawDeg,
+                lp.rollDeg,
+            )
+            ov.surfaceDetected -> String.format(
+                loc,
+                "Flat ±%.1fmm · %d/%d bins · %s (%.0f/%.0fmm)",
+                ov.surfaceMadMm,
+                ov.activeBins,
+                ov.requiredBins,
+                zRangeStr,
+                ov.zSpanMm,
+                ov.requiredSpanMm,
+            )
+            else -> {
+                val why = when (ov.rejectReason) {
+                    "motion_fast" -> " (move slower)"
+                    "mad_high" -> " (surface not flat)"
+                    "few_laser_px" -> " (laser not visible)"
+                    "few_landmarks", "too_few_front" -> " (need textured surface)"
+                    "not_2d_spread" -> " (need wider flat area)"
+                    "grazing_view" -> " (face surface more squarely)"
+                    else -> ""
+                }
+                "Aim at flat textured desk/wall · sweep 15–45 cm$why"
+            }
+        }
+        val line2 = if (lp != null) {
+            val biasPart = if (lp.maxBinBiasMm.isFinite()) String.format(loc, " · Bias %.1fmm", lp.maxBinBiasMm) else ""
+            val errPart = if (lp.estErr30cmMm.isFinite()) String.format(loc, " · @30cm ±%.1fmm", lp.estErr30cmMm) else ""
+            String.format(
+                loc,
+                "MAD %.2fmm · Inl %.0f%% · %s (%db/%df)%s%s",
+                lp.residualMadMm,
+                lp.inlierFrac * 100.0,
+                zRangeStr,
+                lp.activeBins,
+                lp.framesAccepted,
+                biasPart,
+                errPart,
+            )
+        } else {
+            String.format(
+                loc,
+                "Pts %d/%d · Frames %d · Target ≥200mm span & ≥9 bins",
+                ov.totalPoints,
+                ov.requiredPoints,
+                ov.framesAccepted,
+            )
+        }
+        val line3: String? = if (lp != null) {
+            val weak = lp.weakReasons()
+            if (grade == AutoLaserPlane.QualityGrade.GOOD) {
+                val sYaw = if (lp.sigmaYawDeg.isFinite()) String.format(loc, "σYaw %.2f°", lp.sigmaYawDeg) else ""
+                val sRoll = if (lp.sigmaRollDeg.isFinite()) String.format(loc, " · σRoll %.2f°", lp.sigmaRollDeg) else ""
+                val ySp = if (lp.ySpanMm.isFinite()) String.format(loc, " · Y %.0fmm", lp.ySpanMm) else ""
+                "Ready to scan ($sYaw$sRoll$ySp)"
+            } else if (weak.isNotEmpty()) {
+                "Keep sweeping: " + weak.take(3).joinToString(" · ")
+            } else null
+        } else null
+
         val padH = 10f * dp
         val padV = 7f * dp
-        val swatchGap = 10f * dp
-        val w1 = refitLegendTitlePaint.measureText(line1)
-        val w2 = refitLegendSubPaint.measureText(line2) + 3f * swatchGap
-        val boxW = (maxOf(w1, w2) + padH * 2f).coerceAtMost(width - 24f * dp)
-        val boxH = 38f * dp
+        val rowGap = 13.5f * dp
+        val badgePadX = 5f * dp
+        val badgeW = if (badgeText != null) refitBadgeTextPaint.measureText(badgeText) + badgePadX * 2f + 6f * dp else 0f
+        val bins = ov.binFill
+        val showBinBar = bins.isNotEmpty()
+        val binBarH = if (showBinBar) 13f * dp else 0f
+        val line3H = if (line3 != null) rowGap else 0f
+        val legendW = refitLegendSubPaint.measureText(
+            "VIO flat ${ov.surfaceInlierCount}   LG marks ${ov.anchorMarkCount}   off ${ov.offPlaneCount}",
+        ) + 34f * dp
+        val w1 = badgeW + refitLegendTitlePaint.measureText(line1)
+        val w2 = refitLegendSubPaint.measureText(line2)
+        val w3 = if (line3 != null) refitLegendHintPaint.measureText(line3) else 0f
+        val minBarW = if (showBinBar) 235f * dp else 0f
+        val boxW = (maxOf(w1, w2, w3, legendW, minBarW) + padH * 2f).coerceAtMost(width - 24f * dp)
+        val boxH = padV * 2f + 11f * dp + rowGap + line3H + binBarH + rowGap + 2f * dp
         val left = 12f * dp
         val bottom = height - 12f * dp
         refitLegendRect.set(left, bottom - boxH, left + boxW, bottom)
-        refitLegendBorderPaint.color = when {
-            ov.lockedBaselineMm.isFinite() -> Color.rgb(34, 229, 139)
-            ov.surfaceDetected -> Color.argb(210, 34, 229, 139)
-            else -> Color.argb(180, 56, 189, 248)
-        }
+        refitLegendBorderPaint.color = accentColor
         canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBgPaint)
         canvas.drawRoundRect(refitLegendRect, 8f * dp, 8f * dp, refitLegendBorderPaint)
-        val y1 = refitLegendRect.top + padV + 9.5f * dp
-        canvas.drawText(line1, refitLegendRect.left + padH, y1, refitLegendTitlePaint)
 
-        // Draw colored swatches inline with legend counts on row 2.
+        var yCursor = refitLegendRect.top + padV + 9.5f * dp
+        var titleX = refitLegendRect.left + padH
+        if (badgeText != null) {
+            val bw = refitBadgeTextPaint.measureText(badgeText) + badgePadX * 2f
+            refitBadgeRect.set(titleX, yCursor - 9.5f * dp, titleX + bw, yCursor + 2.2f * dp)
+            refitBadgeBgPaint.color = accentColor
+            canvas.drawRoundRect(refitBadgeRect, 3.5f * dp, 3.5f * dp, refitBadgeBgPaint)
+            canvas.drawText(badgeText, titleX + badgePadX, yCursor - 0.8f * dp, refitBadgeTextPaint)
+            titleX += bw + 6f * dp
+        }
+        canvas.drawText(line1, titleX, yCursor, refitLegendTitlePaint)
+
+        yCursor += rowGap
+        canvas.drawText(line2, refitLegendRect.left + padH, yCursor, refitLegendSubPaint)
+
+        if (line3 != null) {
+            yCursor += rowGap
+            refitLegendHintPaint.color = when (grade) {
+                AutoLaserPlane.QualityGrade.GOOD -> Color.rgb(34, 229, 139)
+                AutoLaserPlane.QualityGrade.BAD -> Color.rgb(248, 113, 113)
+                else -> Color.rgb(251, 191, 36)
+            }
+            canvas.drawText(line3, refitLegendRect.left + padH, yCursor, refitLegendHintPaint)
+        }
+
+        if (showBinBar) {
+            yCursor += 5f * dp
+            val labelLeft = "12cm"
+            val labelRight = "56cm"
+            val lw = refitLegendSubPaint.measureText(labelLeft) + 4f * dp
+            val rw = refitLegendSubPaint.measureText(labelRight) + 4f * dp
+            val barLeft = refitLegendRect.left + padH + lw
+            val barRight = (refitLegendRect.right - padH - rw).coerceAtLeast(barLeft + 44f * dp)
+            val barTop = yCursor
+            val barBottom = yCursor + 7.5f * dp
+            canvas.drawText(labelLeft, refitLegendRect.left + padH, barBottom - 0.5f * dp, refitLegendSubPaint)
+            canvas.drawText(labelRight, barRight + 4f * dp, barBottom - 0.5f * dp, refitLegendSubPaint)
+            val nBins = bins.size
+            val gap = 1.5f * dp
+            val cellW = ((barRight - barLeft) - gap * (nBins - 1)) / nBins.toFloat()
+            for (b in 0 until nBins) {
+                val fill = bins[b].coerceIn(0f, 1f)
+                val bx = barLeft + b * (cellW + gap)
+                refitBinRect.set(bx, barTop, bx + cellW, barBottom)
+                refitBinPaint.color = when {
+                    fill <= 0.01f -> Color.rgb(30, 41, 59)
+                    fill < 0.35f -> Color.argb((140 + (fill * 300f).toInt()).coerceAtMost(240), 245, 158, 11)
+                    else -> Color.argb((155 + (fill * 100f).toInt()).coerceAtMost(255), 34, 229, 139)
+                }
+                canvas.drawRoundRect(refitBinRect, 1.5f * dp, 1.5f * dp, refitBinPaint)
+            }
+            yCursor = barBottom + 1.5f * dp
+        }
+
+        // Draw colored swatches inline with legend counts on the bottom row.
         var cx = refitLegendRect.left + padH
         val cy = refitLegendRect.bottom - padV - 3.5f * dp
         val textY2 = refitLegendRect.bottom - padV
@@ -946,6 +1096,96 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         }
 
         canvas.drawText(dg.subtitle, cx, textY.coerceAtMost(domeCardRect.bottom - 5f * dp), domeSubPaint)
+    }
+
+    /**
+     * Compact 3-ring + zenith Splat Dome coverage radar in the bottom-left corner (opposite
+     * `fusionPreviewCard` in bottom-right) guiding full 360° × multi-elevation 3DGS capture.
+     */
+    private fun drawSplatDomeHud(canvas: Canvas, sd: SplatDomeTracker.Snapshot) {
+        val margin = 10f * dp
+        val boxW = min(width * 0.42f, 162f * dp)
+        val hasTelem = sd.telemetry.isNotEmpty()
+        val boxH = if (hasTelem) boxW + 30f * dp else boxW + 20f * dp
+        val left = margin
+        val top = (height - boxH - margin).coerceAtLeast(margin)
+        domeCardRect.set(left, top, left + boxW, top + boxH)
+
+        canvas.drawRoundRect(domeCardRect, 10f * dp, 10f * dp, domeBgPaint)
+        canvas.drawRoundRect(domeCardRect, 10f * dp, 10f * dp, domeBorderPaint)
+
+        val cx = domeCardRect.centerX()
+        canvas.drawText(sd.title, cx, top + 13f * dp, domeTitlePaint)
+
+        val domeR = (boxW * 0.36f).coerceAtLeast(28f * dp)
+        val domeCy = top + 18f * dp + domeR + 2f * dp
+        val rLow = domeR
+        val rMid = domeR * 0.72f
+        val rHigh = domeR * 0.44f
+        val rZenith = domeR * 0.19f
+
+        fun drawRing(radius: Float, baseCell: Int) {
+            domeOvalOuter.set(cx - radius, domeCy - radius, cx + radius, domeCy + radius)
+            for (i in 0 until 8) {
+                val cell = baseCell + i
+                val startDeg = i * 45f - 22.5f
+                val fill = when {
+                    sd.cellCounts.getOrElse(cell) { 0 } > 0 -> domeFillDone
+                    sd.targetCell == cell -> domeFillTarget
+                    else -> domeFillEmpty
+                }
+                canvas.drawArc(domeOvalOuter, startDeg, 45f, true, fill)
+                canvas.drawArc(domeOvalOuter, startDeg, 45f, true, domeLineStroke)
+            }
+        }
+
+        // Paint outer -> inner so concentric rings cleanly nest with zero Path allocations.
+        drawRing(rLow, 17)
+        drawRing(rMid, 9)
+        drawRing(rHigh, 1)
+
+        val zenFill = when {
+            sd.cellCounts.getOrElse(0) { 0 } > 0 -> domeFillDone
+            sd.targetCell == 0 -> domeFillTarget
+            else -> domeFillEmpty
+        }
+        canvas.drawCircle(cx, domeCy, rZenith, zenFill)
+        canvas.drawCircle(cx, domeCy, rZenith, domeLineStroke)
+        canvas.drawCircle(cx, domeCy, rHigh, domeLineStroke)
+        canvas.drawCircle(cx, domeCy, rMid, domeLineStroke)
+        canvas.drawCircle(cx, domeCy, rLow, domeBorderPaint)
+
+        if (sd.poseValid && sd.liveX.isFinite() && sd.liveY.isFinite()) {
+            val dotX = cx + sd.liveX.coerceIn(-1f, 1f) * domeR * 0.94f
+            val dotY = domeCy + sd.liveY.coerceIn(-1f, 1f) * domeR * 0.94f
+            canvas.drawCircle(dotX, dotY, 6.5f * dp, domeDotHalo)
+            canvas.drawCircle(dotX, dotY, 3.8f * dp, domeDotFill)
+        }
+
+        domeReadoutPaint.color = if (sd.poseValid) Color.rgb(134, 239, 172) else Color.rgb(248, 113, 113)
+        val readout = if (sd.poseValid && sd.liveElevDeg.isFinite()) {
+            if (sd.liveDistM.isFinite()) {
+                String.format(java.util.Locale.US, "%.0f° · %.0fcm", sd.liveElevDeg, sd.liveDistM * 100f)
+            } else {
+                String.format(java.util.Locale.US, "%.0f°", sd.liveElevDeg)
+            }
+        } else "—"
+        canvas.drawText(readout, domeCardRect.right - 6f * dp, top + 24f * dp, domeReadoutPaint)
+
+        val pLeft = left + 10f * dp
+        val pRight = domeCardRect.right - 10f * dp
+        val pTop = domeCy + domeR + 5f * dp
+        domeBarRect.set(pLeft, pTop, pRight, pTop + 4f * dp)
+        canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeBarBgPaint)
+        if (sd.progressFrac > 0.01f) {
+            domeBarRect.set(pLeft, pTop, pLeft + (pRight - pLeft) * sd.progressFrac.coerceIn(0f, 1f), pTop + 4f * dp)
+            canvas.drawRoundRect(domeBarRect, 2f * dp, 2f * dp, domeProgressFgPaint)
+        }
+        val subY = pTop + 13.5f * dp
+        canvas.drawText(sd.subtitle, cx, subY, domeSubPaint)
+        if (hasTelem) {
+            canvas.drawText(sd.telemetry, cx, (subY + 11f * dp).coerceAtMost(domeCardRect.bottom - 4f * dp), domeAxisLblPaint)
+        }
     }
 
     /** Square minimap in the bottom-right corner of the preview. */

@@ -137,6 +137,12 @@ data class CameraInfo(
                 .maxByOrNull { it.width * it.height }
                 ?: analysis.first()
 
+            val tsSource = c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            if (tsSource != CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME) {
+                Log.w("CameraController", "Camera $id SENSOR_INFO_TIMESTAMP_SOURCE=$tsSource (not REALTIME; VIO IMU clock sync may drift)")
+            } else {
+                Log.i("CameraController", "Camera $id SENSOR_INFO_TIMESTAMP_SOURCE=REALTIME")
+            }
             val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
@@ -221,7 +227,7 @@ data class CameraInfo(
     }
 }
 
-/** A JPEG still, the sensor timestamp of its exposure, hardware rolling-shutter skew, and optional stereo rig metadata. */
+/** A JPEG still, the sensor timestamp of its exposure, hardware rolling-shutter skew, and optional stereo rig / photometric metadata. */
 class Still(
     val jpeg: ByteArray,
     val timestampNs: Long,
@@ -234,6 +240,20 @@ class Still(
     val physicalId: String? = null,
     /** Shared rig-pair index (>= 0) linking simultaneous multi-camera stills; -1 when single-camera. */
     val rigGroup: Int = -1,
+    /** Sensor exposure time (ns) of this still, or 0 if unavailable. */
+    val exposureNs: Long = 0L,
+    /** Sensor ISO sensitivity of this still, or 0 if unavailable. */
+    val iso: Int = 0,
+    /** Exact physical `LENS_FOCUS_DISTANCE` (diopters) of this still, or NaN if unavailable. */
+    val focusDiopters: Float = Float.NaN,
+    /** Relative focus-sharpness score (Tenengrad/Laplacian) measured at capture time, or NaN. */
+    val sharpness: Float = Float.NaN,
+    /** Estimated physical pixel motion smear during exposure (pixels), or NaN. */
+    val pixelSmearPx: Float = Float.NaN,
+    /** True when photometric AE/AWB lock was active for this capture. */
+    val aeLocked: Boolean = false,
+    /** Capture source tag: `"hd_jpeg"` (Camera2 JPEG still) or `"lucky_yuv"` (60 Hz sharp burst YUV). */
+    val captureSource: String = "hd_jpeg",
 )
 
 /**
@@ -324,11 +344,34 @@ class CameraController(
     private val rigCounter = AtomicInteger(0)
     @Volatile private var pendingWideRigGroup = -1
     @Volatile private var pendingUwRigGroup = -1
-    private val stillMetaLock = Any()
+    private data class StillMeta(
+        val skewNs: Long,
+        val focusDiopters: Float,
+        val exposureNs: Long,
+        val iso: Int,
+        val aeLocked: Boolean,
+    )
+
+    private val stillMetaLock = java.util.concurrent.locks.ReentrantLock()
+    private val stillMetaCond = stillMetaLock.newCondition()
     private val pendingWideRigGroups = ArrayDeque<Int>()
     private val pendingUwRigGroups = ArrayDeque<Int>()
-    private val wideStillSkewByTs = LinkedHashMap<Long, Long>(16)
-    private val uwStillSkewByTs = LinkedHashMap<Long, Long>(16)
+    private val wideStillMetaByTs = LinkedHashMap<Long, StillMeta>(16)
+    private val uwStillMetaByTs = LinkedHashMap<Long, StillMeta>(16)
+
+    // --- Splat Capture v2 Photometric Lock (locked manual exp/ISO or AE_LOCK + AWB_LOCK + optional AF lock) ---
+    @Volatile var splatPhotometryLocked: Boolean = false
+        private set
+    @Volatile var splatLockedExposureNs: Long = 0L
+        private set
+    @Volatile var splatLockedIso: Int = 0
+        private set
+    @Volatile var splatFocusLockDiopters: Float = Float.NaN
+        private set
+    @Volatile var splatPhotometryLabel: String = ""
+        private set
+    @Volatile private var splatAeFallbackLock: Boolean = false
+    private var splatRemeterToken: Int = 0
 
     /** When true (Splat-only mode), temporarily uses continuous autofocus without changing saved laser focus. */
     @Volatile var forceAutofocus: Boolean = false
@@ -447,6 +490,109 @@ class CameraController(
         lastPushedCy = Float.NaN
         lastPushedDiopters = Float.NaN
         handler.post { session?.let { repeat(it) } }
+    }
+
+    /**
+     * Locks Wide exposure, ISO, and white balance (plus optionally lens focus) for photometrically
+     * consistent 3D Gaussian Splatting orbits.
+     *
+     * When [maxShutterNs] > 0 and manual sensor control is available, caps exposure at
+     * [maxShutterNs] (e.g. 8 ms = 1/125 s) and scales ISO proportionally to keep brightness matched
+     * while preventing handheld motion blur.
+     */
+    fun lockSplatPhotometry(
+        maxShutterNs: Long = DEFAULT_SPLAT_MAX_SHUTTER_NS,
+        lockFocus: Boolean = false,
+        onLocked: ((String) -> Unit)? = null,
+    ) = handler.post {
+        splatRemeterToken++
+        applySplatPhotometryLockLocked(maxShutterNs, lockFocus, onLocked)
+    }
+
+    /**
+     * Briefly releases AE/AWB lock for ~450 ms so the camera can re-meter on new lighting,
+     * then re-locks exposure/ISO/AWB (and optionally focus) cleanly.
+     */
+    fun remeterSplatPhotometry(
+        maxShutterNs: Long = DEFAULT_SPLAT_MAX_SHUTTER_NS,
+        lockFocus: Boolean = false,
+        onLocked: ((String) -> Unit)? = null,
+    ) = handler.post {
+        val tok = ++splatRemeterToken
+        splatPhotometryLocked = false
+        splatAeFallbackLock = false
+        splatLockedExposureNs = 0L
+        splatLockedIso = 0
+        if (lockFocus) splatFocusLockDiopters = Float.NaN
+        splatPhotometryLabel = "Re-metering…"
+        session?.let { repeat(it) }
+        handler.postDelayed({
+            if (tok == splatRemeterToken) {
+                applySplatPhotometryLockLocked(maxShutterNs, lockFocus, onLocked)
+            }
+        }, 450L)
+    }
+
+    /** Releases Splat AE/AWB/focus lock and restores normal repeating camera settings. */
+    fun clearSplatPhotometryLock() = handler.post {
+        splatRemeterToken++
+        val wasLocked = splatPhotometryLocked || splatFocusLockDiopters.isFinite() || splatPhotometryLabel.isNotEmpty()
+        splatPhotometryLocked = false
+        splatAeFallbackLock = false
+        splatLockedExposureNs = 0L
+        splatLockedIso = 0
+        splatFocusLockDiopters = Float.NaN
+        splatPhotometryLabel = ""
+        if (wasLocked) session?.let { repeat(it) }
+    }
+
+    private fun applySplatPhotometryLockLocked(
+        maxShutterNs: Long,
+        lockFocus: Boolean,
+        onLocked: ((String) -> Unit)?,
+    ) {
+        val inf = info
+        val curExp = wideExposureNs
+        val curIso = wideIso
+        val curFocus = focusDiopters
+        if (lockFocus && inf != null && inf.manualFocus && curFocus != null && curFocus.isFinite() && curFocus >= 0f) {
+            splatFocusLockDiopters = curFocus.coerceIn(0f, inf.maxDiopters)
+        } else if (!lockFocus) {
+            splatFocusLockDiopters = Float.NaN
+        }
+
+        val label: String
+        if (inf != null && inf.manualSensor && curExp > 0L && curIso > 0) {
+            val (cappedExp, cappedIso) = computeCappedExposureIso(
+                meteredExpNs = curExp,
+                meteredIso = curIso,
+                maxShutterNs = maxShutterNs,
+                minExpNs = inf.exposureRangeNs?.lower ?: 100_000L,
+                maxExpNs = inf.exposureRangeNs?.upper ?: 100_000_000L,
+                minIso = inf.isoRange?.lower ?: 25,
+                maxIso = inf.isoRange?.upper ?: 6400,
+            )
+            splatLockedExposureNs = cappedExp
+            splatLockedIso = cappedIso
+            splatAeFallbackLock = false
+            splatPhotometryLocked = true
+            val denom = (1_000_000_000.0 / cappedExp.coerceAtLeast(1L)).toInt().coerceAtLeast(1)
+            val afTag = if (splatFocusLockDiopters.isFinite()) {
+                if (splatFocusLockDiopters > 0.05f) " · AF ${(100f / splatFocusLockDiopters).toInt()}cm" else " · AF ∞"
+            } else ""
+            label = "Lock 1/${denom}s ISO $cappedIso · AWB$afTag"
+        } else {
+            splatLockedExposureNs = 0L
+            splatLockedIso = 0
+            splatAeFallbackLock = true
+            splatPhotometryLocked = true
+            val afTag = if (splatFocusLockDiopters.isFinite()) " · AF lock" else ""
+            label = "AE+AWB locked$afTag"
+        }
+        splatPhotometryLabel = label
+        Log.i(TAG, "Splat photometry locked: $label (meteredExp=${curExp / 1_000_000.0}ms meteredIso=$curIso)")
+        session?.let { repeat(it) }
+        onLocked?.invoke(label)
     }
 
     /** Lens focus of the last frame (diopters), for locking it where autofocus settled. */
@@ -1077,7 +1223,10 @@ class CameraController(
         var queuedWide = false
         var queuedUw = false
         try {
-            val b = request(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            // When Splat photometry lock is active, use TEMPLATE_PREVIEW instead of TEMPLATE_STILL_CAPTURE
+            // so vendor HALs (Samsung) don't inject multi-frame HDR/tone-mapping shifts between angles.
+            val template = if (splatPhotometryLocked) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_STILL_CAPTURE
+            val b = request(template)
             if (b == null) {
                 onStillFailed("camera not ready", false)
                 return
@@ -1094,7 +1243,8 @@ class CameraController(
                 SamsungCameraVendor.applyTargetSize(b, stillSizes.firstOrNull())
             }
             val builtReq = b.build()
-            synchronized(stillMetaLock) {
+            stillMetaLock.lock()
+            try {
                 pendingWideRigGroup = rg
                 pendingWideRigGroups.addLast(rg)
                 while (pendingWideRigGroups.size > 16) pendingWideRigGroups.removeFirst()
@@ -1105,14 +1255,21 @@ class CameraController(
                     while (pendingUwRigGroups.size > 16) pendingUwRigGroups.removeFirst()
                     queuedUw = true
                 }
+            } finally {
+                stillMetaLock.unlock()
             }
+            val lockedAtTrigger = splatPhotometryLocked
             s.capture(builtReq, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                     val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
                     var wSkew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                         ?.takeIf { it in 1_000_000L..60_000_000L } ?: 0L
                     var wFocusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                    var wExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    var wIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
                     var uSkew = 0L
+                    var uExpNs = 0L
+                    var uIso = 0
                     var wTs = ts
                     var uTs = ts
                     if (rig != null && !concurrentStereoActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1127,11 +1284,15 @@ class CameraController(
                             pw.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                                 ?.takeIf { it in 1_000_000L..60_000_000L }?.let { wSkew = it }
                             pw.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { wFocusD = it }
+                            pw.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }?.let { wExpNs = it }
+                            pw.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }?.let { wIso = it }
                         }
                         phys?.get(rig.uwPhysicalId)?.let { pu ->
                             pu.get(CaptureResult.SENSOR_TIMESTAMP)?.takeIf { it > 0L }?.let { uTs = it }
                             pu.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)
                                 ?.takeIf { it in 1_000_000L..60_000_000L }?.let { uSkew = it }
+                            pu.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }?.let { uExpNs = it }
+                            pu.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }?.let { uIso = it }
                         }
                     }
                     if (wTs > 0L && wFocusD != null && wFocusD.isFinite() && wFocusD >= 0f) {
@@ -1139,30 +1300,53 @@ class CameraController(
                     }
                     if (wSkew > 0L) stillRollingShutterSkewNs = wSkew
                     if (uSkew > 0L) uwStillRollingShutterSkewNs = uSkew
-                    synchronized(stillMetaLock) {
-                        if (wTs > 0L && wSkew > 0L) {
-                            wideStillSkewByTs[wTs] = wSkew
-                            if (wideStillSkewByTs.size > 16) wideStillSkewByTs.remove(wideStillSkewByTs.keys.first())
+                    stillMetaLock.lock()
+                    try {
+                        if (wTs > 0L) {
+                            wideStillMetaByTs[wTs] = StillMeta(
+                                skewNs = wSkew,
+                                focusDiopters = wFocusD?.takeIf { it.isFinite() && it >= 0f } ?: Float.NaN,
+                                exposureNs = wExpNs,
+                                iso = wIso,
+                                aeLocked = lockedAtTrigger,
+                            )
+                            if (wideStillMetaByTs.size > 16) wideStillMetaByTs.remove(wideStillMetaByTs.keys.first())
                         }
-                        if (uTs > 0L && uSkew > 0L) {
-                            uwStillSkewByTs[uTs] = uSkew
-                            if (uwStillSkewByTs.size > 16) uwStillSkewByTs.remove(uwStillSkewByTs.keys.first())
+                        if (uTs > 0L && uwSr != null) {
+                            uwStillMetaByTs[uTs] = StillMeta(
+                                skewNs = uSkew,
+                                focusDiopters = Float.NaN,
+                                exposureNs = uExpNs,
+                                iso = uIso,
+                                aeLocked = lockedAtTrigger,
+                            )
+                            if (uwStillMetaByTs.size > 16) uwStillMetaByTs.remove(uwStillMetaByTs.keys.first())
                         }
+                        stillMetaCond.signalAll()
+                    } finally {
+                        stillMetaLock.unlock()
                     }
                 }
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                    synchronized(stillMetaLock) {
+                    stillMetaLock.lock()
+                    try {
                         if (pendingWideRigGroups.isNotEmpty()) pendingWideRigGroups.removeFirst()
                         if (uwSr != null && pendingUwRigGroups.isNotEmpty()) pendingUwRigGroups.removeFirst()
+                        stillMetaCond.signalAll()
+                    } finally {
+                        stillMetaLock.unlock()
                     }
                     onStillFailed("still capture failed (reason ${failure.reason})", false)
                 }
             }, handler)
         } catch (e: Exception) {
             if (queuedWide || queuedUw) {
-                synchronized(stillMetaLock) {
+                stillMetaLock.lock()
+                try {
                     if (queuedWide && pendingWideRigGroups.isNotEmpty()) pendingWideRigGroups.removeLast()
                     if (queuedUw && pendingUwRigGroups.isNotEmpty()) pendingUwRigGroups.removeLast()
+                } finally {
+                    stillMetaLock.unlock()
                 }
             }
             Log.w(TAG, "still capture failed", e)
@@ -1484,7 +1668,10 @@ class CameraController(
             if (inf.hasDistortionOff) {
                 b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
             }
-            if (!forceAutofocus && sweepFocusActive && sweepFocusDiopters.isFinite() && inf.manualFocus) {
+            if (splatFocusLockDiopters.isFinite() && splatFocusLockDiopters >= 0f && inf.manualFocus) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, splatFocusLockDiopters.coerceIn(0f, inf.maxDiopters))
+            } else if (!forceAutofocus && sweepFocusActive && sweepFocusDiopters.isFinite() && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, sweepFocusDiopters.coerceIn(0f, inf.maxDiopters))
             } else if (!forceAutofocus && liveLaserAfActive && liveLaserAfDiopters.isFinite() && inf.manualFocus) {
@@ -1512,8 +1699,24 @@ class CameraController(
                     )
                 }
             }
-            if (st.manualExposure && inf.manualSensor) {
+            if (splatPhotometryLocked) {
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                val lExp = splatLockedExposureNs
+                val lIso = splatLockedIso
+                if (!splatAeFallbackLock && lExp > 0L && lIso > 0 && inf.manualSensor) {
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lExp)
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, lIso)
+                    b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(lExp, 1_000_000_000L / effectiveFps))
+                    SamsungCameraVendor.applyExposure(b, lExp, lIso)
+                } else {
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                    b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, inf.aeCompRange.clamp(st.exposureComp))
+                }
+            } else if (st.manualExposure && inf.manualSensor) {
                 val exp = (st.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, false)
                 b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, inf.isoRange?.clamp(st.iso) ?: st.iso)
@@ -1523,6 +1726,8 @@ class CameraController(
                 val iso = inf.isoRange?.clamp(st.iso) ?: st.iso
                 SamsungCameraVendor.applyExposure(b, exp, iso)
             } else {
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+                b.set(CaptureRequest.CONTROL_AE_LOCK, false)
                 b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                 b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, inf.aeCompRange.clamp(st.exposureComp))
             }
@@ -1558,16 +1763,31 @@ class CameraController(
             val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
             val rig = activeStereoRig
             val ts = img.timestamp
-            val matchedSkew: Long
+            val meta: StillMeta?
             val rg: Int
-            synchronized(stillMetaLock) {
-                matchedSkew = if (isUw) uwStillSkewByTs.remove(ts) ?: 0L else wideStillSkewByTs.remove(ts) ?: 0L
+            stillMetaLock.lock()
+            try {
+                val map = if (isUw) uwStillMetaByTs else wideStillMetaByTs
+                // Wait briefly (up to 120 ms) if ImageReader delivered the JPEG ahead of
+                // TotalCaptureResult on es-camera so focus/exposure/ISO/skew pair deterministically.
+                var remNs = 120_000_000L
+                while (ts > 0L && !map.containsKey(ts) && remNs > 0L) {
+                    remNs = try {
+                        stillMetaCond.awaitNanos(remNs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                meta = map.remove(ts)
                 rg = if (isUw) {
                     if (pendingUwRigGroups.isNotEmpty()) pendingUwRigGroups.removeFirst() else pendingUwRigGroup
                 } else {
                     if (pendingWideRigGroups.isNotEmpty()) pendingWideRigGroups.removeFirst() else pendingWideRigGroup
                 }
+            } finally {
+                stillMetaLock.unlock()
             }
+            val matchedSkew = meta?.skewNs ?: 0L
             val skewNs = if (matchedSkew > 0L) {
                 matchedSkew
             } else if (isUw) {
@@ -1575,9 +1795,30 @@ class CameraController(
             } else {
                 stillRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
             }
+            val expNs = meta?.exposureNs?.takeIf { it > 0L } ?: (if (isUw) uwExposureNs else wideExposureNs)
+            val isoVal = meta?.iso?.takeIf { it > 0 } ?: (if (isUw) uwIso else wideIso)
+            val focusD = meta?.focusDiopters?.takeIf { it.isFinite() && it >= 0f }
+                ?: if (!isUw) focusDioptersAt(ts) else Float.NaN
+            val locked = meta?.aeLocked ?: splatPhotometryLocked
             val camIdx = if (isUw) 1 else 0
             val physId = if (isUw) rig?.uwPhysicalId else (rig?.widePhysicalId ?: info?.id)
-            onStill(Still(bytes, ts, img.width, img.height, skewNs, camIdx, physId, rg))
+            onStill(
+                Still(
+                    jpeg = bytes,
+                    timestampNs = ts,
+                    width = img.width,
+                    height = img.height,
+                    rollingShutterSkewNs = skewNs,
+                    cameraIndex = camIdx,
+                    physicalId = physId,
+                    rigGroup = rg,
+                    exposureNs = expNs,
+                    iso = isoVal,
+                    focusDiopters = focusD,
+                    aeLocked = locked,
+                    captureSource = "hd_jpeg",
+                ),
+            )
         } finally {
             img.close()
         }
@@ -1642,13 +1883,24 @@ class CameraController(
         uwIso = 0
         wideStreamCrop = null
         uwStreamCrop = null
-        synchronized(stillMetaLock) {
+        splatRemeterToken++
+        splatPhotometryLocked = false
+        splatAeFallbackLock = false
+        splatLockedExposureNs = 0L
+        splatLockedIso = 0
+        splatFocusLockDiopters = Float.NaN
+        splatPhotometryLabel = ""
+        stillMetaLock.lock()
+        try {
             pendingWideRigGroup = -1
             pendingUwRigGroup = -1
             pendingWideRigGroups.clear()
             pendingUwRigGroups.clear()
-            wideStillSkewByTs.clear()
-            uwStillSkewByTs.clear()
+            wideStillMetaByTs.clear()
+            uwStillMetaByTs.clear()
+            stillMetaCond.signalAll()
+        } finally {
+            stillMetaLock.unlock()
         }
         retireReader()
         preview?.release()
@@ -1658,6 +1910,38 @@ class CameraController(
 
     companion object {
         private const val TAG = "EasyScanner"
+        /** Default handheld shutter ceiling for locked Splat capture: 1/125 s (8 ms). */
+        const val DEFAULT_SPLAT_MAX_SHUTTER_NS = 8_000_000L
+
+        /**
+         * Caps a metered `(expNs, iso)` pair at [maxShutterNs] while preserving brightness by
+         * scaling ISO proportionally within `[minIso, maxIso]`.
+         */
+        fun computeCappedExposureIso(
+            meteredExpNs: Long,
+            meteredIso: Int,
+            maxShutterNs: Long,
+            minExpNs: Long = 100_000L,
+            maxExpNs: Long = 100_000_000L,
+            minIso: Int = 25,
+            maxIso: Int = 6400,
+        ): Pair<Long, Int> {
+            val safeMinExp = minExpNs.coerceAtLeast(1L)
+            val safeMaxExp = maxExpNs.coerceAtLeast(safeMinExp)
+            val safeMinIso = minIso.coerceAtLeast(1)
+            val safeMaxIso = maxIso.coerceAtLeast(safeMinIso)
+            val clampedMeteredExp = meteredExpNs.coerceIn(safeMinExp, safeMaxExp)
+            val clampedMeteredIso = meteredIso.coerceIn(safeMinIso, safeMaxIso)
+            if (maxShutterNs <= 0L || clampedMeteredExp <= maxShutterNs) {
+                return clampedMeteredExp to clampedMeteredIso
+            }
+            val cappedExp = maxShutterNs.coerceIn(safeMinExp, safeMaxExp)
+            val gainRatio = clampedMeteredExp.toDouble() / cappedExp.toDouble()
+            val scaledIso = kotlin.math.round(clampedMeteredIso.toDouble() * gainRatio)
+                .toInt()
+                .coerceIn(safeMinIso, safeMaxIso)
+            return cappedExp to scaledIso
+        }
 
         /** A steady `[fps, fps]` when offered, else the closest range reaching fps. */
         fun pickFpsRange(ranges: Array<Range<Int>>, fps: Int): Range<Int>? =

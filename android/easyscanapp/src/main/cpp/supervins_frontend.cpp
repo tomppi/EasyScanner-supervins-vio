@@ -1,6 +1,8 @@
 #include "supervins_frontend.h"
+#include "raco_object_roi.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -8,6 +10,7 @@
 #include <opencv2/calib3d/calib3d.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
+#include <PoseLib/robust.h>
 
 #define FTAG "SuperVinsTrack"
 
@@ -21,10 +24,11 @@ namespace supervins {
 
 namespace {
 
-constexpr int LG_MAX_KP = 400;
+constexpr int LG_MAX_KP = 300;
+constexpr int CERES_MAX_FEATURES = 200;
 constexpr int DESC_DIM = 64;
 
-std::atomic<int> g_max_tracks{400};
+std::atomic<int> g_max_tracks{300};
 std::atomic<float> g_min_dist{5.0f};
 std::atomic<int> g_lightglue_on{1};
 std::atomic<int> g_klt_fallback_on{0};
@@ -45,33 +49,44 @@ inline bool inBounds(const cv::Point2f &p, int w, int h) {
   return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 2.0f && p.y >= 2.0f && p.x <= w - 3.0f && p.y <= h - 3.0f;
 }
 
-// Refine integer-grid SuperPoint detections (8x8 heatmap quantization) to true sub-pixel corners
-// via local gradient-orthogonality cornerSubPix, clamped tightly to the original detection so
-// SuperPoint's descriptor correspondence is never drifted onto a neighboring texture edge.
-void refineCornerSubPixSafe(const cv::Mat &gray, std::vector<cv::Point2f> &pts, float maxShiftPx = 1.25f) {
-  if (pts.empty() || gray.empty() || gray.type() != CV_8UC1) return;
-  const int W = gray.cols, H = gray.rows;
+// Refine integer-grid XFeat detections to true sub-pixel corners in `gray`'s native resolution
+// (960x720 or 640x480) via exact pixel-centered scaling and local gradient-orthogonality
+// cornerSubPix, clamped tightly in canonical 640x480 px.
+void refineCornerSubPixSafe(
+    const cv::Mat &gray, std::vector<cv::Point2f> &pts,
+    int canonW, int canonH, float maxShiftPx = 1.25f) {
+  if (pts.empty() || gray.empty() || gray.type() != CV_8UC1 || canonW <= 0 || canonH <= 0) return;
+  const int pyrW = gray.cols, pyrH = gray.rows;
+  const float sx = (float)pyrW / (float)canonW;
+  const float sy = (float)pyrH / (float)canonH;
+  const float invSx = 1.0f / sx;
+  const float invSy = 1.0f / sy;
+  const int winHalf = (sx > 1.25f) ? 5 : 4;
+  const float margin = (float)(winHalf + 1);
   std::vector<cv::Point2f> work;
   std::vector<size_t> mapIdx;
   work.reserve(pts.size());
   mapIdx.reserve(pts.size());
   for (size_t i = 0; i < pts.size(); ++i) {
     const cv::Point2f &p = pts[i];
-    if (std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 5.0f && p.y >= 5.0f && p.x <= W - 6.0f && p.y <= H - 6.0f) {
-      work.push_back(p);
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+    const float px = (p.x + 0.5f) * sx - 0.5f;
+    const float py = (p.y + 0.5f) * sy - 0.5f;
+    if (px >= margin && py >= margin && px <= pyrW - margin - 1.0f && py <= pyrH - margin - 1.0f) {
+      work.emplace_back(px, py);
       mapIdx.push_back(i);
     }
   }
   if (work.empty()) return;
   auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 15, 0.01);
-  cv::cornerSubPix(gray, work, cv::Size(4, 4), cv::Size(-1, -1), crit);
+  cv::cornerSubPix(gray, work, cv::Size(winHalf, winHalf), cv::Size(-1, -1), crit);
   const float maxShift2 = maxShiftPx * maxShiftPx;
   for (size_t k = 0; k < work.size(); ++k) {
     const size_t idx = mapIdx[k];
     const cv::Point2f &orig = pts[idx];
-    const cv::Point2f &ref = work[k];
+    const cv::Point2f ref((work[k].x + 0.5f) * invSx - 0.5f, (work[k].y + 0.5f) * invSy - 0.5f);
     const float dx = ref.x - orig.x, dy = ref.y - orig.y;
-    if (inBounds(ref, W, H) && !laserBandHit(ref.x, ref.y) && (dx * dx + dy * dy) <= maxShift2) {
+    if (inBounds(ref, canonW, canonH) && !laserBandHit(ref.x, ref.y) && (dx * dx + dy * dy) <= maxShift2) {
       pts[idx] = ref;
     }
   }
@@ -89,7 +104,7 @@ void setLaserBand(float cx, float cy, float nx, float ny, float half_width, int 
 }
 
 void setTrackCaps(int maxTracks, float minNewDist) {
-  const int mt = std::max(20, std::min(400, maxTracks));
+  const int mt = std::max(20, std::min(LG_MAX_KP, maxTracks));
   const float md = std::max(2.0f, std::min(60.0f, minNewDist));
   g_max_tracks.store(mt, std::memory_order_relaxed);
   g_min_dist.store(md, std::memory_order_relaxed);
@@ -111,9 +126,15 @@ void setReacqEnabled(int enabled) {
   g_reacq_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
+bool wantsCam0SeedPyr() {
+  return g_lightglue_on.load(std::memory_order_relaxed) != 0 &&
+         sp_lightglue_ready() != 0 &&
+         g_klt_fallback_on.load(std::memory_order_relaxed) == 0;
+}
+
 void SuperVinsFrontend::reset(const CameraModel &cam) {
   cam_ = cam;
-  prev_gray_.release();
+  prev_size_ = cv::Size(0, 0);
   prev_pyr_.clear();
   prev_pyr_max_level_ = 0;
   prev_ts_ = -1.0;
@@ -127,6 +148,8 @@ void SuperVinsFrontend::reset(const CameraModel &cam) {
   prev_ids_.clear();
   prev_age_.clear();
   prev_desc_.clear();
+  prev_cov_.clear();
+  emitted_ids_.clear();
 }
 
 FeaturePacket SuperVinsFrontend::trackFrame(
@@ -135,27 +158,47 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     const float *kp_xy,
     const float *desc,
     int n_det,
-    const std::map<int, Eigen::Vector3d> &predicted_pts_cam) {
+    const std::map<int, Eigen::Vector3d> &predicted_pts_cam,
+    const float *kp_cov,
+    const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr,
+    const Eigen::Vector3d *omega_cam0,
+    const Eigen::Vector3d *vel_cam0,
+    double med_depth_m) {
   FeaturePacket packet;
   if (gray.empty() || gray.channels() != 1) return packet;
 
-  const int W = gray.cols;
-  const int H = gray.rows;
+  const int W = (cam_.width > 0) ? cam_.width : 640;
+  const int H = (cam_.height > 0) ? cam_.height : 480;
+  const int pyrW = gray.cols;
+  const int pyrH = gray.rows;
+  const float sx = (float)pyrW / (float)W;
+  const float sy = (float)pyrH / (float)H;
+  const float invSx = 1.0f / sx;
+  const float invSy = 1.0f / sy;
+  const bool hiResPyr = (sx > 1.25f && sy > 1.25f);
+  auto toPyr = [&](const cv::Point2f &p) -> cv::Point2f {
+    return cv::Point2f((p.x + 0.5f) * sx - 0.5f, (p.y + 0.5f) * sy - 0.5f);
+  };
+  auto fromPyr = [&](const cv::Point2f &p) -> cv::Point2f {
+    return cv::Point2f((p.x + 0.5f) * invSx - 0.5f, (p.y + 0.5f) * invSy - 0.5f);
+  };
   const float min_dist = g_min_dist.load(std::memory_order_relaxed);
   const float min_dist2 = min_dist * min_dist;
   const int cfg_max_tracks = g_max_tracks.load(std::memory_order_relaxed);
   const bool use_lg = g_lightglue_on.load(std::memory_order_relaxed) != 0 && sp_lightglue_ready() != 0;
   const int max_tracks = use_lg ? std::min(cfg_max_tracks, LG_MAX_KP) : cfg_max_tracks;
 
-  // Step 1: Collect top score-ranked SuperPoint detections (native NMS-4) after bounds & laser-band mask.
+  // Step 1: Collect top score-ranked RaCo-C / XFeat detections after bounds & laser-band mask.
   // Do NOT apply greedy large-radius suppression before LightGlue: swapping score order between nearby
   // corners across frames destroys repeatability and halves LightGlue match counts. Spatial spacing
   // (min_dist) is enforced in Step 4 when adding NEW untracked points.
   std::vector<cv::Point2f> det_kp;
   std::vector<std::vector<float>> det_desc;
+  std::vector<Eigen::Vector3f> det_cov;
   const int det_cap = use_lg ? LG_MAX_KP : std::max(cfg_max_tracks, 150);
   det_kp.reserve(std::min(std::max(n_det, 0), det_cap));
   det_desc.reserve(std::min(std::max(n_det, 0), det_cap));
+  det_cov.reserve(std::min(std::max(n_det, 0), det_cap));
 
   for (int i = 0; i < n_det && (int)det_kp.size() < det_cap; ++i) {
     cv::Point2f p(kp_xy[2 * i], kp_xy[2 * i + 1]);
@@ -164,6 +207,11 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     std::vector<float> d(DESC_DIM);
     std::memcpy(d.data(), desc + (size_t)i * DESC_DIM, DESC_DIM * sizeof(float));
     det_desc.push_back(std::move(d));
+    if (kp_cov != nullptr) {
+      det_cov.emplace_back(kp_cov[3 * i], kp_cov[3 * i + 1], kp_cov[3 * i + 2]);
+    } else {
+      det_cov.emplace_back(0.0f, 0.0f, 0.0f);
+    }
   }
 
   std::vector<cv::Point2f> tracked_kp;
@@ -173,6 +221,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   std::vector<int> tracked_ids;
   std::vector<int> tracked_age;
   std::vector<std::vector<float>> tracked_desc;
+  std::vector<Eigen::Vector3f> tracked_cov;
   std::vector<char> det_used(det_kp.size(), 0);
 
   int lg_matches = 0;
@@ -181,19 +230,32 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   int klt_carried = 0;
   float lg_avg_conf = 0.0f;
   bool f_degenerate = false;
+  const char *pl_mode = "none";
 
-  // Build the optical-flow pyramid ONCE per frame: only level 1 is needed when pure LighterGlue +
-  // seeded sub-pixel refinement runs (bridge OFF); level 3 is built only when KLT bridge/fallback
-  // is active.
-  constexpr int kLkWin = 15;
+  // Defer optical-flow pyramid acquisition until AFTER LighterGlue HTP inference completes:
+  // when pure LighterGlue + seeded sub-pixel refinement runs, shifts > 2 px are rejected so a
+  // level-0 pyramid suffices (15x15 at 960x720 or 11x11 at 640x480, built on stereo_thread during HTP wait).
+  const int kLkWin = hiResPyr ? 21 : 15;
+  const int kSeedLkWin = hiResPyr ? 15 : 11;
   const bool klt_bridge_on = (g_klt_fallback_on.load(std::memory_order_relaxed) != 0);
-  const int cur_pyr_max_level = (use_lg && !klt_bridge_on) ? 1 : 3;
+  const bool seed_only_pyr = (use_lg && !klt_bridge_on);
+  const int cur_pyr_max_level = seed_only_pyr ? 0 : 3;
+  const int cur_pyr_win = seed_only_pyr ? kSeedLkWin : kLkWin;
   std::vector<cv::Mat> cur_pyr;
-  cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(kLkWin, kLkWin), cur_pyr_max_level, true);
+  auto ensureCurPyr = [&]() {
+    if (!cur_pyr.empty()) return;
+    if (seed_only_pyr && await_cam0_pyr && await_cam0_pyr(cur_pyr) && !cur_pyr.empty() &&
+        cur_pyr[0].cols == pyrW && cur_pyr[0].rows == pyrH) {
+      return;
+    }
+    cur_pyr.clear();
+    cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(cur_pyr_win, cur_pyr_win), cur_pyr_max_level, true);
+  };
   const int shared_pyr_level = std::min(prev_pyr_max_level_, cur_pyr_max_level);
+  double lg_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
 
   // Step 2: Frame-to-frame matching against previous frame.
-  if (!prev_gray_.empty() && prev_gray_.size() == gray.size() && !prev_pyr_.empty() && !prev_kp_.empty()) {
+  if (prev_size_ == gray.size() && !prev_pyr_.empty() && !prev_kp_.empty()) {
     std::vector<char> prev_matched(prev_kp_.size(), 0);
     std::vector<char> prev_gated(prev_kp_.size(), 0);
 
@@ -217,7 +279,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
 
       std::vector<int> pairs((size_t)n_prev * 2, -1);
+      const auto t_lg0 = std::chrono::steady_clock::now();
       const int np = sp_lightglue_match(pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur, pairs.data(), n_prev);
+      lg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lg0).count();
       lg_matches = np;
       lg_avg_conf = sp_lightglue_last_avg_score();
 
@@ -252,47 +316,57 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         det_used[b] = 1;
         cand_a.push_back(a);
         cand_b.push_back(b);
-        lk_prev.push_back(prev_kp_[a]);
+        lk_prev.push_back(toPyr(prev_kp_[a]));
         lk_seed.push_back(det_kp[b]);
-        lk_fwd.push_back(det_kp[b]);
+        lk_fwd.push_back(toPyr(det_kp[b]));
       }
 
-      // Refine LightGlue integer keypoints to sub-pixel accuracy with seeded PyrLK (levels 0..1
-      // suffice since shifts > 2 px are rejected) reusing prebuilt prev_pyr_/cur_pyr.
+      // Refine LightGlue matches to sub-pixel accuracy with seeded PyrLK at full `gray` resolution
+      // (960x720 -> 1.5x sharper sub-pixel corner lock than 640x480), reusing prebuilt pyramids.
       if (!cand_a.empty()) {
-        const int ref_level = std::min(1, shared_pyr_level);
-        auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
+        const auto t_lk0 = std::chrono::steady_clock::now();
+        ensureCurPyr();
+        const int ref_level = std::min(0, shared_pyr_level);
+        const int ref_win = seed_only_pyr ? kSeedLkWin : kLkWin;
+        const float maxFbCanonPx = hiResPyr ? 0.35f : 0.40f;
+        auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
         std::vector<uchar> st1, st2;
         std::vector<float> err;
-        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(kLkWin, kLkWin), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
         std::vector<cv::Point2f> lk_bwd = lk_prev;
-        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(kLkWin, kLkWin), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
-        // Sub-pixel refine LightGlue fallback seeds (where PyrLK could not lock) so no raw integer
-        // SuperPoint grid coordinates enter Ceres.
+        // Evaluate PyrLK acceptance against the original LightGlue seed BEFORE cornerSubPix
+        // mutates lk_seed[k], so rejected PyrLK matches are never re-accepted after fallback refinement.
+        std::vector<char> lk_accepted(cand_a.size(), 0);
         std::vector<cv::Point2f> fallback_seeds;
         std::vector<size_t> fallback_k;
         for (size_t k = 0; k < cand_a.size(); ++k) {
-          const bool lkOk = st1[k] && st2[k] && inBounds(lk_fwd[k], W, H) && !laserBandHit(lk_fwd[k].x, lk_fwd[k].y) &&
-                            cv::norm(lk_fwd[k] - lk_seed[k]) <= 2.0f && cv::norm(lk_bwd[k] - lk_prev[k]) <= 0.40f;
-          if (!lkOk) {
+          const cv::Point2f fwdCanon = fromPyr(lk_fwd[k]);
+          const cv::Point2f bwdCanon = fromPyr(lk_bwd[k]);
+          const bool lkOk = st1[k] && st2[k] && inBounds(fwdCanon, W, H) && !laserBandHit(fwdCanon.x, fwdCanon.y) &&
+                            cv::norm(fwdCanon - lk_seed[k]) <= 2.0f && cv::norm(bwdCanon - prev_kp_[cand_a[k]]) <= maxFbCanonPx;
+          if (lkOk) {
+            lk_accepted[k] = 1;
+          } else if (kp_cov == nullptr) {
+            // Sub-pixel refine integer-grid XFeat fallback seeds only (RaCo-C kp_cov!=nullptr already
+            // emits continuous 3x3 softmax sub-pixel peaks aligned with its 2x2 covariance ellipse).
             fallback_seeds.push_back(lk_seed[k]);
             fallback_k.push_back(k);
           }
         }
-        if (!fallback_seeds.empty()) {
-          refineCornerSubPixSafe(gray, fallback_seeds, 1.0f);
+        if (kp_cov == nullptr && !fallback_seeds.empty()) {
+          refineCornerSubPixSafe(gray, fallback_seeds, W, H, 1.0f);
           for (size_t j = 0; j < fallback_k.size(); ++j) lk_seed[fallback_k[j]] = fallback_seeds[j];
         }
+        lk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lk0).count();
 
         for (size_t k = 0; k < cand_a.size(); ++k) {
           const int a = cand_a[k];
           const int b = cand_b[k];
           cv::Point2f pt = lk_seed[k];
-          if (st1[k] && st2[k] && inBounds(lk_fwd[k], W, H) && !laserBandHit(lk_fwd[k].x, lk_fwd[k].y) &&
-              cv::norm(lk_fwd[k] - lk_seed[k]) <= 2.0f &&
-              cv::norm(lk_bwd[k] - lk_prev[k]) <= 0.40f) {
-            pt = lk_fwd[k];
+          if (lk_accepted[k]) {
+            pt = fromPyr(lk_fwd[k]);
             lg_refined++;
           }
           tracked_kp.push_back(pt);
@@ -302,6 +376,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           tracked_ids.push_back(prev_ids_[a]);
           tracked_age.push_back(prev_age_[a] + 1);
           tracked_desc.push_back(det_desc[b]);
+          tracked_cov.push_back(det_cov[b]);
         }
       }
 
@@ -320,9 +395,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         });
         const int bridge_cap = std::max(0, max_tracks - 15 - (int)tracked_kp.size());
         if (!um_idx.empty() && bridge_cap > 0) {
+          ensureCurPyr();
           std::vector<cv::Point2f> um_prev;
           um_prev.reserve(um_idx.size());
-          for (int idx : um_idx) um_prev.push_back(prev_kp_[idx]);
+          for (int idx : um_idx) um_prev.push_back(toPyr(prev_kp_[idx]));
           auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
@@ -331,16 +407,18 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(kLkWin, kLkWin), shared_pyr_level, crit);
           for (size_t k = 0; k < um_idx.size() && klt_carried < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
-            if (!inBounds(um_fwd[k], W, H) || laserBandHit(um_fwd[k].x, um_fwd[k].y)) continue;
-            if (cv::norm(um_bwd[k] - um_prev[k]) > 0.5f) continue;
+            const cv::Point2f fwdCanon = fromPyr(um_fwd[k]);
+            const cv::Point2f bwdCanon = fromPyr(um_bwd[k]);
+            if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
             const int a = um_idx[k];
+            if (cv::norm(bwdCanon - prev_kp_[a]) > 0.5f) continue;
             // Refresh descriptor from an unused nearby SuperPoint detection if within 4 px.
             int near_det = -1;
             float best_d2 = 16.0f;
             for (size_t b = 0; b < det_kp.size(); ++b) {
               if (det_used[b]) continue;
-              const float dx = um_fwd[k].x - det_kp[b].x;
-              const float dy = um_fwd[k].y - det_kp[b].y;
+              const float dx = fwdCanon.x - det_kp[b].x;
+              const float dy = fwdCanon.y - det_kp[b].y;
               const float d2 = dx * dx + dy * dy;
               if (d2 < best_d2) {
                 best_d2 = d2;
@@ -348,106 +426,218 @@ FeaturePacket SuperVinsFrontend::trackFrame(
               }
             }
             if (near_det >= 0) det_used[near_det] = 1;
-            tracked_kp.push_back(um_fwd[k]);
-            tracked_un.push_back(cam_.undistort(um_fwd[k].x, um_fwd[k].y));
+            tracked_kp.push_back(fwdCanon);
+            tracked_un.push_back(cam_.undistort(fwdCanon.x, fwdCanon.y));
             tracked_prev_kp.push_back(prev_kp_[a]);
             tracked_prev_un.push_back(prev_un_[a]);
             tracked_ids.push_back(prev_ids_[a]);
             tracked_age.push_back(prev_age_[a] + 1);
             tracked_desc.push_back(near_det >= 0 ? det_desc[near_det] : prev_desc_[a]);
+            const Eigen::Vector3f carriedCov = (a < (int)prev_cov_.size())
+                ? Eigen::Vector3f(prev_cov_[a] * 1.15f)
+                : Eigen::Vector3f(0.0f, 0.0f, 0.0f);
+            tracked_cov.push_back(near_det >= 0 ? det_cov[near_det] : carriedCov);
             klt_carried++;
           }
         }
       }
     } else if (!use_lg) {
       // KLT fallback when LightGlue NPU is unavailable or explicitly disabled in settings.
+      ensureCurPyr();
       const int fb_level = std::min(2, shared_pyr_level);
       auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
+      std::vector<cv::Point2f> prev_pyr_pts;
+      prev_pyr_pts.reserve(prev_kp_.size());
+      for (const auto &p : prev_kp_) prev_pyr_pts.push_back(toPyr(p));
       std::vector<cv::Point2f> fwd, bwd;
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_kp_, fwd, st1, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
+      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
       cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
       for (size_t i = 0; i < prev_kp_.size(); ++i) {
         if (!st1[i] || !st2[i]) continue;
-        if (!inBounds(fwd[i], W, H) || laserBandHit(fwd[i].x, fwd[i].y)) continue;
-        if (cv::norm(bwd[i] - prev_kp_[i]) > 0.5f) continue;
-        tracked_kp.push_back(fwd[i]);
-        tracked_un.push_back(cam_.undistort(fwd[i].x, fwd[i].y));
+        const cv::Point2f fwdCanon = fromPyr(fwd[i]);
+        const cv::Point2f bwdCanon = fromPyr(bwd[i]);
+        if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
+        if (cv::norm(bwdCanon - prev_kp_[i]) > 0.5f) continue;
+        tracked_kp.push_back(fwdCanon);
+        tracked_un.push_back(cam_.undistort(fwdCanon.x, fwdCanon.y));
         tracked_prev_kp.push_back(prev_kp_[i]);
         tracked_prev_un.push_back(prev_un_[i]);
         tracked_ids.push_back(prev_ids_[i]);
         tracked_age.push_back(prev_age_[i] + 1);
         tracked_desc.push_back(prev_desc_[i]);
+        tracked_cov.push_back(i < prev_cov_.size()
+            ? Eigen::Vector3f(prev_cov_[i] * 1.15f)
+            : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
         klt_carried++;
       }
     }
 
-    // Step 3: Upstream SuperVINS Fundamental-matrix RANSAC with degeneracy guard.
-    // On small motion (< 1.5 px) or degenerate planar/pure-rotation frames (high LightGlue
-    // confidence with sudden inlier drop > 25% below sliding history), accept all matches instead
-    // of letting a degenerate F-matrix wipe valid LightGlue tracks.
+    // Step 3: PoseLib v2.0.5 geometric verification:
+    //  - Moving frames (avg_disp >= 1.5 px): 5-pt calibrated Essential LO-RANSAC + Cauchy nonlinear
+    //    refinement + exact Sampson-error inlier mask.
+    //  - Stationary / pure-rotation / planar-degenerate frames (avg_disp < 1.5 px or Essential
+    //    degeneracy guard): 4-pt Homography LO-RANSAC + Cauchy bundle refinement catches gross
+    //    LighterGlue outliers without killing valid tracks when translation baseline is near zero.
     if (tracked_kp.size() >= 8) {
+      const auto t_pl0 = std::chrono::steady_clock::now();
       float disp_sum = 0.0f;
       for (size_t i = 0; i < tracked_kp.size(); ++i) {
         disp_sum += (float)cv::norm(tracked_kp[i] - tracked_prev_kp[i]);
       }
       const float avg_disp = disp_sum / (float)tracked_kp.size();
-      if (avg_disp >= 1.5f) {
-        const double max_f = std::max(cam_.fx, cam_.fy);
-        if (max_f > 1.0) {
-          std::vector<cv::Point2f> pts0(tracked_kp.size()), pts1(tracked_kp.size());
-          for (size_t i = 0; i < tracked_kp.size(); ++i) {
-            pts0[i] = cv::Point2f((float)tracked_prev_un[i].x(), (float)tracked_prev_un[i].y());
-            pts1[i] = cv::Point2f((float)tracked_un[i].x(), (float)tracked_un[i].y());
-          }
-          const double ransac_px = std::max(1.0, (double)g_ransac_px.load(std::memory_order_relaxed));
-          std::vector<uchar> mask;
-          cv::Mat F = cv::findFundamentalMat(pts0, pts1, cv::FM_RANSAC, ransac_px / max_f, 0.99, mask);
-          size_t inliers = 0;
-          if (!F.empty() && mask.size() == tracked_kp.size()) {
-            for (uchar m : mask) if (m) inliers++;
-          }
-          const float cur_rate = (float)inliers / (float)tracked_kp.size();
-          const float hist_rate = historicalInlierRate();
-          const bool accept_all =
-              F.empty() || mask.size() != tracked_kp.size() || inliers < 8 ||
-              (use_lg && lg_avg_conf >= 0.45f && cur_rate < (hist_rate - 0.25f));
-          if (accept_all) {
-            f_degenerate = true;
-          } else {
-            inlier_rate_hist_.push_back(cur_rate);
-            if (inlier_rate_hist_.size() > kInlierHistWindow) inlier_rate_hist_.pop_front();
-            if (inliers < tracked_kp.size()) {
-              std::vector<cv::Point2f> fk, fpk;
-              std::vector<Eigen::Vector2d> fun, fpun;
-              std::vector<int> fid, fa;
-              std::vector<std::vector<float>> fd;
-              fk.reserve(inliers); fpk.reserve(inliers); fun.reserve(inliers); fpun.reserve(inliers);
-              fid.reserve(inliers); fa.reserve(inliers); fd.reserve(inliers);
-              for (size_t i = 0; i < tracked_kp.size(); ++i) {
-                if (!mask[i]) continue;
-                fk.push_back(tracked_kp[i]);
-                fpk.push_back(tracked_prev_kp[i]);
-                fun.push_back(tracked_un[i]);
-                fpun.push_back(tracked_prev_un[i]);
-                fid.push_back(tracked_ids[i]);
-                fa.push_back(tracked_age[i]);
-                fd.push_back(std::move(tracked_desc[i]));
+      const double max_f = std::max(cam_.fx, cam_.fy);
+      if (max_f > 1.0) {
+        std::vector<poselib::Point2D> pts0, pts1;
+        pts0.reserve(tracked_kp.size());
+        pts1.reserve(tracked_kp.size());
+        for (size_t i = 0; i < tracked_kp.size(); ++i) {
+          pts0.emplace_back(tracked_prev_un[i].x(), tracked_prev_un[i].y());
+          pts1.emplace_back(tracked_un[i].x(), tracked_un[i].y());
+        }
+        const double ransac_px = std::max(1.0, (double)g_ransac_px.load(std::memory_order_relaxed));
+        const double norm_thresh = ransac_px / max_f;
+        const float hist_rate = historicalInlierRate();
+
+        poselib::RansacOptions ransacOpt;
+        ransacOpt.max_iterations = 150;
+        ransacOpt.min_iterations = 10;
+        ransacOpt.success_prob = 0.99;
+        ransacOpt.max_epipolar_error = norm_thresh;
+        ransacOpt.max_reproj_error = norm_thresh;
+        ransacOpt.seed = 42;
+
+        poselib::BundleOptions bundleOpt;
+        bundleOpt.max_iterations = 12;
+        bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
+        bundleOpt.loss_scale = norm_thresh;
+
+        std::vector<char> chosen_mask;
+        size_t chosen_inliers = 0;
+        bool verified = false;
+
+        if (avg_disp >= 1.5f) {
+          poselib::CameraPose relPose;
+          std::vector<char> maskE;
+          const poselib::RansacStats statsE = poselib::ransac_relpose(pts0, pts1, ransacOpt, &relPose, &maskE);
+          size_t inlE = (maskE.size() == tracked_kp.size()) ? statsE.num_inliers : 0;
+          if (inlE >= 8) {
+            std::vector<poselib::Point2D> inl0, inl1;
+            inl0.reserve(inlE);
+            inl1.reserve(inlE);
+            for (size_t i = 0; i < tracked_kp.size(); ++i) {
+              if (maskE[i]) {
+                inl0.push_back(pts0[i]);
+                inl1.push_back(pts1[i]);
               }
-              tracked_kp = std::move(fk);
-              tracked_prev_kp = std::move(fpk);
-              tracked_un = std::move(fun);
-              tracked_prev_un = std::move(fpun);
-              tracked_ids = std::move(fid);
-              tracked_age = std::move(fa);
-              tracked_desc = std::move(fd);
             }
+            poselib::refine_relpose(inl0, inl1, &relPose, bundleOpt);
+            const Eigen::Matrix3d R = relPose.R();
+            const Eigen::Vector3d t = relPose.t;
+            if (R.allFinite() && t.allFinite()) {
+              Eigen::Matrix3d tx;
+              tx << 0.0, -t.z(), t.y(),
+                    t.z(), 0.0, -t.x(),
+                    -t.y(), t.x(), 0.0;
+              const Eigen::Matrix3d E = tx * R;
+              const Eigen::Matrix3d Et = E.transpose();
+              const double thr2 = norm_thresh * norm_thresh;
+              std::vector<char> refMask(tracked_kp.size(), 0);
+              size_t refInl = 0;
+              for (size_t i = 0; i < tracked_kp.size(); ++i) {
+                const Eigen::Vector3d x0(pts0[i].x(), pts0[i].y(), 1.0);
+                const Eigen::Vector3d x1(pts1[i].x(), pts1[i].y(), 1.0);
+                const Eigen::Vector3d Ex0 = E * x0;
+                const Eigen::Vector3d Etx1 = Et * x1;
+                const double num = x1.dot(Ex0);
+                const double den = Ex0.x() * Ex0.x() + Ex0.y() * Ex0.y() +
+                                   Etx1.x() * Etx1.x() + Etx1.y() * Etx1.y();
+                if (den > 1e-18 && (num * num) <= thr2 * den) {
+                  refMask[i] = 1;
+                  refInl++;
+                }
+              }
+              if (refInl >= inlE) {
+                maskE = std::move(refMask);
+                inlE = refInl;
+              }
+            }
+          }
+          const float rateE = (float)inlE / (float)tracked_kp.size();
+          const bool badE =
+              maskE.size() != tracked_kp.size() || inlE < 8 ||
+              (use_lg && lg_avg_conf >= 0.45f && rateE < (hist_rate - 0.25f));
+          if (!badE) {
+            chosen_mask = std::move(maskE);
+            chosen_inliers = inlE;
+            verified = true;
+            pl_mode = "PL-E";
+          }
+        }
+
+        // Stationary, pure-rotation, or planar-degenerate fallback: PoseLib 4-pt Homography LO-RANSAC + Cauchy BA.
+        if (!verified) {
+          Eigen::Matrix3d Hmat = Eigen::Matrix3d::Identity();
+          std::vector<char> maskH;
+          const poselib::RansacStats statsH = poselib::estimate_homography(
+              pts0, pts1, ransacOpt, bundleOpt, &Hmat, &maskH);
+          const size_t inlH = (maskH.size() == tracked_kp.size()) ? statsH.num_inliers : 0;
+          const float rateH = (float)inlH / (float)tracked_kp.size();
+          const bool badH =
+              maskH.size() != tracked_kp.size() || inlH < 8 ||
+              (use_lg && lg_avg_conf >= 0.45f && rateH < (hist_rate - 0.25f));
+          if (!badH) {
+            chosen_mask = std::move(maskH);
+            chosen_inliers = inlH;
+            verified = true;
+            pl_mode = "PL-H";
+          }
+        }
+
+        if (!verified) {
+          f_degenerate = true;
+          pl_mode = "deg";
+        } else {
+          const float cur_rate = (float)chosen_inliers / (float)tracked_kp.size();
+          inlier_rate_hist_.push_back(cur_rate);
+          if (inlier_rate_hist_.size() > kInlierHistWindow) inlier_rate_hist_.pop_front();
+          if (chosen_inliers < tracked_kp.size()) {
+            std::vector<cv::Point2f> fk, fpk;
+            std::vector<Eigen::Vector2d> fun, fpun;
+            std::vector<int> fid, fa;
+            std::vector<std::vector<float>> fd;
+            std::vector<Eigen::Vector3f> fc;
+            fk.reserve(chosen_inliers); fpk.reserve(chosen_inliers);
+            fun.reserve(chosen_inliers); fpun.reserve(chosen_inliers);
+            fid.reserve(chosen_inliers); fa.reserve(chosen_inliers);
+            fd.reserve(chosen_inliers); fc.reserve(chosen_inliers);
+            for (size_t i = 0; i < tracked_kp.size(); ++i) {
+              if (!chosen_mask[i]) continue;
+              fk.push_back(tracked_kp[i]);
+              fpk.push_back(tracked_prev_kp[i]);
+              fun.push_back(tracked_un[i]);
+              fpun.push_back(tracked_prev_un[i]);
+              fid.push_back(tracked_ids[i]);
+              fa.push_back(tracked_age[i]);
+              fd.push_back(std::move(tracked_desc[i]));
+              fc.push_back(tracked_cov[i]);
+            }
+            tracked_kp = std::move(fk);
+            tracked_prev_kp = std::move(fpk);
+            tracked_un = std::move(fun);
+            tracked_prev_un = std::move(fpun);
+            tracked_ids = std::move(fid);
+            tracked_age = std::move(fa);
+            tracked_desc = std::move(fd);
+            tracked_cov = std::move(fc);
           }
         }
       } else {
         f_degenerate = true;
+        pl_mode = "deg";
       }
+      pl_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pl0).count();
     }
   }
 
@@ -464,12 +654,14 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   std::vector<int> all_ids;
   std::vector<int> all_age;
   std::vector<std::vector<float>> all_desc;
+  std::vector<Eigen::Vector3f> all_cov;
   all_kp.reserve(max_tracks);
   all_un.reserve(max_tracks);
   all_vel.reserve(max_tracks);
   all_ids.reserve(max_tracks);
   all_age.reserve(max_tracks);
   all_desc.reserve(max_tracks);
+  all_cov.reserve(max_tracks);
 
   const double dt = (prev_ts_ > 0.0) ? (timestamp - prev_ts_) : 0.0;
   const bool valid_dt = (dt > 1e-4 && dt < 1.0);
@@ -499,62 +691,196 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     all_ids.push_back(tracked_ids[idx]);
     all_age.push_back(tracked_age[idx]);
     all_desc.push_back(std::move(tracked_desc[idx]));
+    all_cov.push_back(tracked_cov[idx]);
   }
   const int kept_tracked = (int)all_kp.size();
 
-  // Refine newly born SuperPoint keypoints to sub-pixel corners BEFORE they enter Ceres/PyrLK,
-  // eliminating the initial ~0.5 px 8x8-grid quantization bias on frame 0 of every new track.
+  // Refine newly born keypoints to sub-pixel corners BEFORE they enter Ceres/PyrLK.
+  const ObjectRoi2D obj_roi = getObjectRoi640();
+  const bool obj_roi_quota_on = obj_roi.validForQuota((float)W, (float)H);
   std::vector<cv::Point2f> new_pts;
   std::vector<size_t> new_det_idx;
   new_pts.reserve(std::max(0, max_tracks - (int)all_kp.size()));
   new_det_idx.reserve(std::max(0, max_tracks - (int)all_kp.size()));
-  for (size_t b = 0; b < det_kp.size() && (int)(all_kp.size() + new_pts.size()) < max_tracks; ++b) {
-    if (det_used[b]) continue;
+  auto tryAddNewDet = [&](size_t b) -> bool {
+    if (det_used[b]) return false;
     const cv::Point2f &pt = det_kp[b];
-    bool near = false;
     for (const auto &q : all_kp) {
       const float dx = pt.x - q.x;
       const float dy = pt.y - q.y;
-      if (dx * dx + dy * dy < min_dist2) {
-        near = true;
-        break;
-      }
+      if (dx * dx + dy * dy < min_dist2) return false;
     }
-    if (!near) {
-      for (const auto &q : new_pts) {
-        const float dx = pt.x - q.x;
-        const float dy = pt.y - q.y;
-        if (dx * dx + dy * dy < min_dist2) {
-          near = true;
-          break;
-        }
-      }
+    for (const auto &q : new_pts) {
+      const float dx = pt.x - q.x;
+      const float dy = pt.y - q.y;
+      if (dx * dx + dy * dy < min_dist2) return false;
     }
-    if (near) continue;
+    det_used[b] = 1;
     new_pts.push_back(pt);
     new_det_idx.push_back(b);
+    return true;
+  };
+  if (obj_roi_quota_on) {
+    int cur_obj_tracks = 0;
+    for (const auto &q : all_kp) if (obj_roi.contains(q.x, q.y)) ++cur_obj_tracks;
+    const int obj_track_quota = std::max(1, (max_tracks * 35) / 100);
+    for (size_t b = 0; b < det_kp.size() &&
+         (int)(all_kp.size() + new_pts.size()) < max_tracks &&
+         cur_obj_tracks < obj_track_quota; ++b) {
+      if (det_used[b]) continue;
+      if (!obj_roi.contains(det_kp[b].x, det_kp[b].y)) continue;
+      if (tryAddNewDet(b)) ++cur_obj_tracks;
+    }
   }
-  refineCornerSubPixSafe(gray, new_pts, 1.25f);
+  for (size_t b = 0; b < det_kp.size() && (int)(all_kp.size() + new_pts.size()) < max_tracks; ++b) {
+    tryAddNewDet(b);
+  }
+  if (kp_cov == nullptr) {
+    refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f);
+  }
+  const bool haveInitOmega = (omega_cam0 != nullptr && omega_cam0->allFinite());
+  const bool haveInitVel = (vel_cam0 != nullptr && vel_cam0->allFinite() &&
+                            std::isfinite(med_depth_m) && med_depth_m >= 0.12 && med_depth_m <= 4.0);
+  const double invMedZ = haveInitVel ? (1.0 / med_depth_m) : 0.0;
   int added = 0;
   for (size_t j = 0; j < new_pts.size(); ++j) {
     const cv::Point2f &pt = new_pts[j];
+    const size_t b = new_det_idx[j];
+    const Eigen::Vector2d un = cam_.undistort(pt.x, pt.y);
+    Eigen::Vector2d initVel = Eigen::Vector2d::Zero();
+    if (haveInitOmega) {
+      const double x = un.x(), y = un.y();
+      const double wx = omega_cam0->x(), wy = omega_cam0->y(), wz = omega_cam0->z();
+      double vx = x * y * wx - (1.0 + x * x) * wy + y * wz;
+      double vy = (1.0 + y * y) * wx - x * y * wy - x * wz;
+      if (haveInitVel) {
+        vx += (-vel_cam0->x() + x * vel_cam0->z()) * invMedZ;
+        vy += (-vel_cam0->y() + y * vel_cam0->z()) * invMedZ;
+      }
+      if (std::isfinite(vx) && std::isfinite(vy)) {
+        initVel.x() = std::clamp(vx, -5.0, 5.0);
+        initVel.y() = std::clamp(vy, -5.0, 5.0);
+      }
+    }
     all_kp.push_back(pt);
-    all_un.push_back(cam_.undistort(pt.x, pt.y));
-    all_vel.push_back(Eigen::Vector2d::Zero());
+    all_un.push_back(un);
+    all_vel.push_back(initVel);
     all_ids.push_back(next_id_++);
     all_age.push_back(1);
-    all_desc.push_back(det_desc[new_det_idx[j]]);
+    all_desc.push_back(det_desc[b]);
+    all_cov.push_back(det_cov[b]);
     added++;
   }
 
-  // Step 5: Build SuperVINS feature packet [un_x, un_y, 1.0, u_px, v_px, vx, vy].
-  for (size_t i = 0; i < all_kp.size(); ++i) {
-    Eigen::Matrix<double, 7, 1> feat;
+  // Step 5: Sticky Top-200 selection for SuperVINS Ceres BA + stereo matching.
+  // Keep ALL 300 tracks in prev_* for dense LighterGlue matching, PoseLib verification, and
+  // LoopMatcher keyframes, while emitting at most CERES_MAX_FEATURES (200) to FeatureManager:
+  //  1) Continuing Ceres tracks (in emitted_ids_) are ALWAYS kept first (zero frame-gap holes).
+  //  2) Vacant slots are filled from the 300-track pool ranked by (age desc, lowest RaCo-C
+  //     2x2 covariance trace), preferring spatially well-spread (>= 14 px) promotions first.
+  const int ceres_cap = std::min((int)all_kp.size(), CERES_MAX_FEATURES);
+  std::vector<size_t> emit_idx;
+  emit_idx.reserve(ceres_cap);
+  if ((int)all_kp.size() <= ceres_cap) {
+    for (size_t i = 0; i < all_kp.size(); ++i) emit_idx.push_back(i);
+  } else {
+    auto covTrace = [&](size_t i) -> float {
+      const Eigen::Vector3f &c = all_cov[i];
+      return (c.x() > 0.0f && c.z() > 0.0f) ? (c.x() + c.z()) : 4.5f;
+    };
+    std::vector<size_t> continuing;
+    std::vector<size_t> candidates;
+    continuing.reserve(ceres_cap);
+    candidates.reserve(all_kp.size());
+    for (size_t i = 0; i < all_kp.size(); ++i) {
+      if (emitted_ids_.count(all_ids[i]) > 0) {
+        continuing.push_back(i);
+      } else {
+        candidates.push_back(i);
+      }
+    }
+    if ((int)continuing.size() > ceres_cap) {
+      std::stable_sort(continuing.begin(), continuing.end(), [&](size_t a, size_t b) {
+        if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
+        return covTrace(a) < covTrace(b);
+      });
+      continuing.resize(ceres_cap);
+    }
+    emit_idx = std::move(continuing);
+
+    if ((int)emit_idx.size() < ceres_cap && !candidates.empty()) {
+      std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+        if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
+        return covTrace(a) < covTrace(b);
+      });
+      constexpr float kSpreadDist2 = 14.0f * 14.0f;
+      constexpr float kObjSpreadDist2 = 10.0f * 10.0f;
+      std::vector<char> cand_picked(candidates.size(), 0);
+      // Pass 0 (when 3D Scan Box active): ensure up to 35% of Ceres tracks sit on the scanned object.
+      if (obj_roi_quota_on) {
+        int obj_emitted = 0;
+        for (size_t ei : emit_idx) if (obj_roi.contains(all_kp[ei].x, all_kp[ei].y)) ++obj_emitted;
+        const int obj_ceres_quota = std::max(1, (ceres_cap * 35) / 100);
+        for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap && obj_emitted < obj_ceres_quota; ++ci) {
+          const cv::Point2f &pt = all_kp[candidates[ci]];
+          if (!obj_roi.contains(pt.x, pt.y)) continue;
+          bool near = false;
+          for (size_t ei : emit_idx) {
+            const float dx = pt.x - all_kp[ei].x;
+            const float dy = pt.y - all_kp[ei].y;
+            if (dx * dx + dy * dy < kObjSpreadDist2) {
+              near = true;
+              break;
+            }
+          }
+          if (!near) {
+            emit_idx.push_back(candidates[ci]);
+            cand_picked[ci] = 1;
+            ++obj_emitted;
+          }
+        }
+      }
+      // Pass 1: spatially spread promotions across the 640x480 image.
+      for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+        if (cand_picked[ci]) continue;
+        const cv::Point2f &pt = all_kp[candidates[ci]];
+        bool near = false;
+        for (size_t ei : emit_idx) {
+          const float dx = pt.x - all_kp[ei].x;
+          const float dy = pt.y - all_kp[ei].y;
+          if (dx * dx + dy * dy < kSpreadDist2) {
+            near = true;
+            break;
+          }
+        }
+        if (!near) {
+          emit_idx.push_back(candidates[ci]);
+          cand_picked[ci] = 1;
+        }
+      }
+      // Pass 2: fill any remaining slots by (age desc, lowest covariance trace).
+      for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+        if (!cand_picked[ci]) emit_idx.push_back(candidates[ci]);
+      }
+    }
+  }
+
+  std::unordered_set<int> next_emitted;
+  next_emitted.reserve(emit_idx.size() * 2 + 16);
+  int cov_cnt = 0;
+  int obj_emit_cnt = 0;
+  for (size_t i : emit_idx) {
+    Eigen::Matrix<double, 10, 1> feat;
     feat << all_un[i].x(), all_un[i].y(), 1.0,
             (double)all_kp[i].x, (double)all_kp[i].y,
-            all_vel[i].x(), all_vel[i].y();
+            all_vel[i].x(), all_vel[i].y(),
+            (double)all_cov[i].x(), (double)all_cov[i].y(), (double)all_cov[i].z();
+    if (all_cov[i].x() > 0.0f && all_cov[i].z() > 0.0f) cov_cnt++;
+    if (obj_roi.active && obj_roi.contains(all_kp[i].x, all_kp[i].y)) obj_emit_cnt++;
     packet[all_ids[i]].emplace_back(0, feat);
+    next_emitted.insert(all_ids[i]);
   }
+  emitted_ids_ = std::move(next_emitted);
 
   last_tracked_ = kept_tracked;
   last_total_ = (int)all_kp.size();
@@ -562,14 +888,16 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     int age4 = 0;
     for (int a : all_age) if (a >= 4) age4++;
     __android_log_print(ANDROID_LOG_INFO, FTAG,
-                        "mode=%s det=%d/%d lg=%d conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
-                        use_lg ? "LightGlue" : "KLT", (int)det_kp.size(), n_det,
-                        lg_matches, lg_avg_conf, lg_gated, lg_refined, klt_carried,
+                        "mode=%s pl=%s cov=%d/%zu obj=%d det=%d/%d lg=%d(%.1fms) lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
+                        use_lg ? "LightGlue" : "KLT", pl_mode, cov_cnt, emit_idx.size(), obj_emit_cnt,
+                        (int)det_kp.size(), n_det,
+                        lg_matches, lg_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_refined, klt_carried,
                         f_degenerate ? 1 : 0,
                         kept_tracked, age4, added, last_total_, historicalInlierRate());
   }
 
-  prev_gray_ = gray.clone();
+  ensureCurPyr();
+  prev_size_ = gray.size();
   prev_pyr_ = std::move(cur_pyr);
   prev_pyr_max_level_ = cur_pyr_max_level;
   prev_ts_ = timestamp;
@@ -578,6 +906,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   prev_ids_ = std::move(all_ids);
   prev_age_ = std::move(all_age);
   prev_desc_ = std::move(all_desc);
+  prev_cov_ = std::move(all_cov);
   return packet;
 }
 

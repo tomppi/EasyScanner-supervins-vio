@@ -124,6 +124,51 @@ void testRadtanUndistortProjectRoundTrip() {
   }
 }
 
+void testCanonical960x720NormalizesTo640x480TrackerInMemory() {
+  const std::string cam0_960 = R"(%YAML:1.0
+cam0:
+  T_cam_imu:
+    - [0.0, -1.0, 0.0, 0.007]
+    - [-1.0, 0.0, 0.0, 0.015]
+    - [0.0, 0.0, -1.0, 0.002]
+    - [0.0, 0.0, 0.0, 1.0]
+  distortion_coeffs: [-0.015, 0.002, 0.0, 0.0]
+  intrinsics: [379.605, 380.535, 467.08, 355.09]
+  resolution: [960, 720]
+  timeshift_cam_imu: 0.0069
+)";
+  const std::string stereo_960 = R"(%YAML:1.0
+stereo_enabled: 1
+cam0_is_uw: 1
+cam1_intrinsics: [656.97, 657.99, 478.24, 362.31]
+cam1_distortion_coeffs: [0.0117, 0.0, 0.0, 0.0]
+cam1_resolution: [960, 720]
+inter_cam_dt_sec: 0.00579
+T_cam1_imu:
+  - [0.0, -1.0, 0.0, -0.008]
+  - [-1.0, 0.0, 0.0, 0.015]
+  - [0.0, 0.0, -1.0, 0.005]
+  - [0.0, 0.0, 0.0, 1.0]
+)";
+  supervins::SuperVinsConfig cfg;
+  assert(supervins::parseKalibrImucamYaml(cam0_960, cfg));
+  assert(supervins::parseSuperVinsStereoYaml(stereo_960, cfg));
+  assert(cfg.width == 960 && cfg.height == 720);
+  assert(cfg.cam1_width == 960 && cfg.cam1_height == 720);
+  supervins::normalizeConfigToTrackerResolution(cfg, 640, 480);
+  assert(cfg.width == 640 && cfg.height == 480);
+  assert(cfg.cam1_width == 640 && cfg.cam1_height == 480);
+  const double s = 640.0 / 960.0;
+  assert(near(cfg.fx, 379.605 * s, 1e-6));
+  assert(near(cfg.fy, 380.535 * s, 1e-6));
+  assert(near(cfg.cx, (467.08 + 0.5) * s - 0.5, 1e-6));
+  assert(near(cfg.cy, (355.09 + 0.5) * s - 0.5, 1e-6));
+  assert(near(cfg.cam1_fx, 656.97 * s, 1e-6));
+  assert(near(cfg.cam1_fy, 657.99 * s, 1e-6));
+  assert(near(cfg.cam1_cx, (478.24 + 0.5) * s - 0.5, 1e-6));
+  assert(near(cfg.cam1_cy, (362.31 + 0.5) * s - 0.5, 1e-6));
+}
+
 }  // namespace
 
 int main() {
@@ -131,6 +176,7 @@ int main() {
   testImuNoiseConversion();
   testCameraPoseConversionMatchesEasyScanConvention();
   testRadtanUndistortProjectRoundTrip();
+  testCanonical960x720NormalizesTo640x480TrackerInMemory();
   std::cout << "supervins_config_test: ALL PASSED\n";
   return 0;
 }

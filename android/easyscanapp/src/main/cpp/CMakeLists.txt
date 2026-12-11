@@ -38,8 +38,61 @@ file(GLOB SUPERVINS_SRC
   ${SUPERVINS}/utility/*.cpp
 )
 
+# ---------------- PoseLib v2.0.5 (BSD-3-Clause, shared with :splatproto) ----------------
+set(POSELIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../splatproto/src/main/cpp/thirdparty/poselib")
+add_library(poselib_vio STATIC
+  "${POSELIB_DIR}/PoseLib/solvers/gp3p.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/gp4ps.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p1p2ll.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p2p1ll.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p2p2pl.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p3ll.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p3p.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p3p_lambdatwist.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p4pf.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p5lp_radial.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/p6lp.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/ugp2p.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/ugp3ps.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/up1p2pl.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/up2p.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/up1p1ll.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/up4pl.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/ugp4pl.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_upright_3pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_upright_planar_2pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_upright_planar_3pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_8pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_5pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_7pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/relpose_6pt_focal.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/gen_relpose_upright_4pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/gen_relpose_5p1pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/gen_relpose_6pt.cc"
+  "${POSELIB_DIR}/PoseLib/solvers/homography_4pt.cc"
+  "${POSELIB_DIR}/PoseLib/misc/qep.cc"
+  "${POSELIB_DIR}/PoseLib/misc/univariate.cc"
+  "${POSELIB_DIR}/PoseLib/misc/essential.cc"
+  "${POSELIB_DIR}/PoseLib/misc/re3q3.cc"
+  "${POSELIB_DIR}/PoseLib/misc/colmap_models.cc"
+  "${POSELIB_DIR}/PoseLib/misc/decompositions.cc"
+  "${POSELIB_DIR}/PoseLib/robust.cc"
+  "${POSELIB_DIR}/PoseLib/robust/ransac.cc"
+  "${POSELIB_DIR}/PoseLib/robust/bundle.cc"
+  "${POSELIB_DIR}/PoseLib/robust/utils.cc"
+  "${POSELIB_DIR}/PoseLib/robust/sampling.cc"
+  "${POSELIB_DIR}/PoseLib/robust/estimators/absolute_pose.cc"
+  "${POSELIB_DIR}/PoseLib/robust/estimators/relative_pose.cc"
+  "${POSELIB_DIR}/PoseLib/robust/estimators/hybrid_pose.cc"
+  "${POSELIB_DIR}/PoseLib/robust/estimators/homography.cc"
+)
+set_target_properties(poselib_vio PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(poselib_vio PUBLIC "${POSELIB_DIR}" "${THIRDPARTY}")
+target_compile_definitions(poselib_vio PUBLIC MAX_STURM_RECURSION_DEPTH_LIMIT=300 COLMAP_SRC_UTIL_ALIGNMENT_H_)
+target_compile_options(poselib_vio PRIVATE -O3 -fvisibility=hidden -Wno-sign-compare -Wno-unused-parameter -Wno-unused-variable)
+
 add_library(supervins_core STATIC ${SUPERVINS_SRC})
-set_target_properties(supervins_core PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED ON)
+set_target_properties(supervins_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(supervins_core PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_core PRIVATE
   -O3 -fexceptions -frtti -Wno-unused-parameter
@@ -56,10 +109,32 @@ target_include_directories(supervins_core PRIVATE
   ${CERES_ANDROID_DIR}/include
   ${CERES_ANDROID_DIR}/include/ceres/internal/miniglog
 )
+target_link_libraries(supervins_core PUBLIC poselib_vio)
 
 file(GLOB DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/*.cpp)
 list(APPEND DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c PROPERTIES LANGUAGE C)
+
+# ---------------- Vulkan Compute 3DGS Full GPU Pipeline (Project+Prefix+Bin+TileSort+Raster) for 20 Hz 2-World Splat Lock ----------------
+set(SL_GLSLC "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64/glslc")
+set(SL_EMBED_PY "${CMAKE_CURRENT_SOURCE_DIR}/../../../../splatproto/src/main/cpp/embed_spirv.py")
+set(SL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${SL_GEN_DIR}")
+set(SL_SHADER_HDRS "")
+foreach(SL_SH IN ITEMS splat_lock_raster splat_lock_project splat_lock_prefix splat_lock_bin splat_lock_tilesort)
+  set(SL_SPV "${SL_GEN_DIR}/${SL_SH}.spv")
+  set(SL_HDR "${SL_GEN_DIR}/${SL_SH}_spv.h")
+  add_custom_command(
+    OUTPUT "${SL_HDR}"
+    COMMAND "${SL_GLSLC}" --target-env=vulkan1.1 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SL_SH}.comp" -o "${SL_SPV}"
+    COMMAND python3 "${SL_EMBED_PY}" "${SL_SPV}" "${SL_HDR}" "${SL_SH}_spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SL_SH}.comp" "${SL_EMBED_PY}"
+    COMMENT "Embedding shader ${SL_SH}"
+    VERBATIM
+  )
+  list(APPEND SL_SHADER_HDRS "${SL_HDR}")
+endforeach()
+add_custom_target(splat_lock_shaders DEPENDS ${SL_SHADER_HDRS})
 
 add_library(supervins_jni SHARED
   ${DBOW3_SRC}
@@ -69,7 +144,11 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/tag_tracker_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/rig_calib_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/raco_tflite.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/splat_lock_vulkan.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/splat_lock_engine.cpp
 )
+add_dependencies(supervins_jni splat_lock_shaders)
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(supervins_jni PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_jni PRIVATE
@@ -81,6 +160,9 @@ target_compile_options(supervins_jni PRIVATE
 )
 target_include_directories(supervins_jni PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${SL_GEN_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
+  ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
   ${CMAKE_CURRENT_SOURCE_DIR}/dbow3
   ${SUPERVINS}
   ${SUPERVINS}/estimator
@@ -106,6 +188,9 @@ target_link_libraries(supervins_jni
   ceres_android
   sptflite
   lgtflite
+  ${TFLITE_LIB}
+  ${QNN_DELEGATE_LIB}
+  vulkan
   log
   android
   dl

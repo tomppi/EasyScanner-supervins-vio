@@ -47,6 +47,8 @@ object LaserOnlyExporter {
         context: Context? = null,
         cnnPostProcessEnabled: Boolean = true,
         planeRefinementEnabled: Boolean = false,
+        usingBoardCalibratedPlane: Boolean? = null,
+        globalBaAccepted: Boolean = false,
         onStatus: ((String) -> Unit)? = null,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
@@ -122,25 +124,37 @@ object LaserOnlyExporter {
         }
         require(frames.isNotEmpty()) { "No posed laser frames to export" }
 
-        // Scale-preserving 1-DoF laser-plane roll self-calibration for stereo-bootstrapped planes
-        // (skipped when already calibrated via VIO flat-surface so we don't over-process clean planes).
-        // Full 3-DoF baseline/tilt refinement remains opt-in (`planeRefinementEnabled = false`).
+        // Rigid laser-plane self-calibration for board-free auto-planes:
+        // - Skips genuine ChArUco board-calibrated scans (verifying that `laser_plane.json` actually
+        //   matches the recorded points rather than blindly trusting a stale file on disk).
+        // - After 6-DoF Global RaCo-C BA (`globalBaAccepted`), runs orientation-balanced multi-view
+        //   voxel planarity 3-DoF refinement (`refinePostGlobalBa`), falling back to 1-DoF roll-only.
+        // - Without Global BA, keeps conservative 1-DoF scale-preserving roll refinement unless
+        //   full 3-DoF (`planeRefinementEnabled = true`) was explicitly requested.
         var planeRefinedSummary: String? = null
-        val savedAutoPlane = runCatching {
-            val f = File(filesDir, "auto_laser_plane.json")
-            if (f.isFile) AutoLaserPlane().loadFromFile(f) else null
-        }.getOrNull()
-        val alreadyCalibratedPlane = !planeRefinementEnabled && (
-            savedAutoPlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
-                File(filesDir, "laser_plane.json").isFile
-            )
-        val planeRefinedFrames: List<PosedLaserFrame> = if (vioFrames > 0 && boardFrames == 0 && !alreadyCalibratedPlane) {
-            val vioInputs = frames.map { VioLaserPlaneRefiner.InputFrame(it.pose, it.pointsCamM) }
+        val vioInputsForPlane = if (vioFrames > 0 && boardFrames == 0) {
+            frames.map { VioLaserPlaneRefiner.InputFrame(it.pose, it.pointsCamM) }
+        } else null
+        val isBoardCalibrated = usingBoardCalibratedPlane ?: (
+            vioInputsForPlane != null && matchesBoardLaserPlaneFile(File(filesDir, "laser_plane.json"), vioInputsForPlane)
+        )
+        val alreadyCalibratedPlane = !planeRefinementEnabled && isBoardCalibrated
+        val planeRefinedFrames: List<PosedLaserFrame> = if (vioInputsForPlane != null && !alreadyCalibratedPlane) {
+            var usedPostBa3Dof = false
             val ref = runCatching {
-                if (planeRefinementEnabled) {
-                    VioLaserPlaneRefiner.refine(vioInputs)
-                } else {
-                    VioLaserPlaneRefiner.refineRollOnly(vioInputs)
+                when {
+                    planeRefinementEnabled -> VioLaserPlaneRefiner.refine(vioInputsForPlane)
+                    globalBaAccepted -> {
+                        onStatus?.invoke("Refining 3-DoF laser plane from 6-DoF scan…")
+                        val r3 = VioLaserPlaneRefiner.refinePostGlobalBa(vioInputsForPlane)
+                        if (r3 != null) {
+                            usedPostBa3Dof = true
+                            r3
+                        } else {
+                            VioLaserPlaneRefiner.refineRollOnly(vioInputsForPlane)
+                        }
+                    }
+                    else -> VioLaserPlaneRefiner.refineRollOnly(vioInputsForPlane)
                 }
             }.getOrNull()
             if (ref != null) {
@@ -149,15 +163,29 @@ object LaserOnlyExporter {
                     if (np.size >= 3) PosedLaserFrame(f.pose, np, f.timestampSec) else null
                 }
                 if (reprojected.size >= frames.size / 2) {
-                    val isRollOnly = !planeRefinementEnabled
+                    val isRollOnly = !planeRefinementEnabled && !usedPostBa3Dof
                     val persisted = if (isRollOnly) {
                         val existingFile = File(filesDir, "auto_laser_plane.json")
                         val existing = if (existingFile.isFile) AutoLaserPlane().loadFromFile(existingFile) else null
                         val sameRig = existing != null &&
                             kotlin.math.abs(existing.baselineMm - ref.refinedPlane.baselineMm) <= 3.0
-                        if (sameRig && ref.refinedErrorMm <= 0.8) {
+                        if (sameRig && ref.refinedErrorMm <= 1.2) {
+                            val toSave = if (existing?.source == AutoLaserPlane.SOURCE_VIO_SURFACE) {
+                                ref.refinedPlane.copy(
+                                    zSpanMm = existing.zSpanMm,
+                                    source = AutoLaserPlane.SOURCE_VIO_SURFACE,
+                                )
+                            } else ref.refinedPlane
                             runCatching {
-                                AutoLaserPlane().apply { seedPlane(ref.refinedPlane) }.saveToFile(existingFile)
+                                AutoLaserPlane().apply { seedPlane(toSave) }.saveToFile(existingFile)
+                            }.getOrDefault(false)
+                        } else false
+                    } else if (usedPostBa3Dof) {
+                        val ok = ref.refinedErrorMm.isFinite() && ref.refinedErrorMm <= 1.8
+                        if (ok) {
+                            runCatching {
+                                AutoLaserPlane().apply { seedPlane(ref.refinedPlane) }
+                                    .saveToFile(File(filesDir, "auto_laser_plane.json"))
                             }.getOrDefault(false)
                         } else false
                     } else {
@@ -171,30 +199,45 @@ object LaserOnlyExporter {
                         }
                         ok
                     }
-                    planeRefinedSummary = if (isRollOnly) {
-                        val rollDeg = Math.toDegrees(
-                            kotlin.math.acos(
-                                (ref.initialPlane.nx * ref.refinedPlane.nx +
-                                    ref.initialPlane.ny * ref.refinedPlane.ny +
-                                    ref.initialPlane.nz * ref.refinedPlane.nz).coerceIn(-1.0, 1.0),
-                            ),
-                        )
-                        "Plane roll calibrated %.2f° (stripe %.1f→%.2f mm%s)".format(
-                            java.util.Locale.US,
-                            rollDeg,
-                            ref.initialErrorMm,
-                            ref.refinedErrorMm,
-                            if (persisted) ", saved" else "",
-                        )
-                    } else {
-                        "Plane VIO-calibrated %.0f→%.0f mm (error %.1f→%.1f mm%s)".format(
-                            java.util.Locale.US,
-                            ref.initialPlane.baselineMm,
-                            ref.refinedPlane.baselineMm,
-                            ref.initialErrorMm,
-                            ref.refinedErrorMm,
-                            if (persisted) ", saved" else ", session-only",
-                        )
+                    planeRefinedSummary = when {
+                        usedPostBa3Dof ->
+                            "Plane 3-DoF calibrated %.1f→%.1f mm · yaw %+.2f→%+.2f° · roll %+.2f→%+.2f° (thick %.2f→%.2f mm%s)".format(
+                                java.util.Locale.US,
+                                ref.initialPlane.baselineMm,
+                                ref.refinedPlane.baselineMm,
+                                ref.initialPlane.yawDeg,
+                                ref.refinedPlane.yawDeg,
+                                ref.initialPlane.rollDeg,
+                                ref.refinedPlane.rollDeg,
+                                ref.initialErrorMm,
+                                ref.refinedErrorMm,
+                                if (persisted) ", saved" else ", session-only",
+                            )
+                        isRollOnly -> {
+                            val rollDeg = Math.toDegrees(
+                                kotlin.math.acos(
+                                    (ref.initialPlane.nx * ref.refinedPlane.nx +
+                                        ref.initialPlane.ny * ref.refinedPlane.ny +
+                                        ref.initialPlane.nz * ref.refinedPlane.nz).coerceIn(-1.0, 1.0),
+                                ),
+                            )
+                            "Plane roll calibrated %.2f° (stripe %.1f→%.2f mm%s)".format(
+                                java.util.Locale.US,
+                                rollDeg,
+                                ref.initialErrorMm,
+                                ref.refinedErrorMm,
+                                if (persisted) ", saved" else "",
+                            )
+                        }
+                        else ->
+                            "Plane VIO-calibrated %.0f→%.0f mm (error %.1f→%.1f mm%s)".format(
+                                java.util.Locale.US,
+                                ref.initialPlane.baselineMm,
+                                ref.refinedPlane.baselineMm,
+                                ref.initialErrorMm,
+                                ref.refinedErrorMm,
+                                if (persisted) ", saved" else ", session-only",
+                            )
                     }
                     runCatching { Log.i(TAG, "$planeRefinedSummary (span=%.0f deg, samples=%d)".format(
                         java.util.Locale.US, ref.viewAngleSpanDeg, ref.clusterCount,
@@ -401,5 +444,36 @@ object LaserOnlyExporter {
             }
             if (chunk.position() > 0) os.write(chunk.array(), 0, chunk.position())
         }
+    }
+
+    /**
+     * Returns `true` only when [boardPlaneFile] exists AND its plane normal & baseline actually
+     * match the rigid laser plane recorded in [vioInputs] (within `<= 1.5°` and `<= 3.0 mm`).
+     * Prevents a stale/overridden `laser_plane.json` left on disk from blocking auto-plane
+     * self-calibration on a board-free capture.
+     */
+    internal fun matchesBoardLaserPlaneFile(
+        boardPlaneFile: File,
+        vioInputs: List<VioLaserPlaneRefiner.InputFrame>,
+    ): Boolean {
+        if (!boardPlaneFile.isFile) return false
+        return runCatching {
+            val text = boardPlaneFile.readText()
+            val nMatch = Regex(""""(?:normal|n)"\s*:\s*\[\s*([^,\]]+)\s*,\s*([^,\]]+)\s*,\s*([^,\]]+)\s*]""").find(text)
+                ?: return false
+            val nx = nMatch.groupValues[1].trim().toDoubleOrNull() ?: return false
+            val ny = nMatch.groupValues[2].trim().toDoubleOrNull() ?: return false
+            val nz = nMatch.groupValues[3].trim().toDoubleOrNull() ?: return false
+            val dMatch = Regex(""""d"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)""").find(text)
+                ?: return false
+            val dMm = dMatch.groupValues[1].toDoubleOrNull() ?: return false
+            val nLen = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+            if (!nLen.isFinite() || nLen < 1e-6) return false
+            val unx = nx / nLen; val uny = ny / nLen; val unz = nz / nLen
+            val rec = VioLaserPlaneRefiner.fitInitialPlaneMm(vioInputs) ?: return false
+            val cosAng = kotlin.math.abs(unx * rec.nx + uny * rec.ny + unz * rec.nz)
+            val dDiffMm = kotlin.math.abs(kotlin.math.abs(dMm) - rec.baselineMm)
+            cosAng >= 0.999657 && dDiffMm <= 3.0 // <= 1.5 deg and <= 3.0 mm
+        }.getOrDefault(false)
     }
 }

@@ -66,15 +66,15 @@ object DeviceProbe {
             prop("ro.build.version.oneui").isNotEmpty() -> "Samsung One UI ${prop("ro.build.version.oneui")}"
             prop("ro.e.version").isNotEmpty() -> "/e/OS ${prop("ro.e.version")}"
             prop("ro.modversion").isNotEmpty() -> prop("ro.modversion")
-            else -> Build.DISPLAY
+            else -> Build.DISPLAY ?: "unknown"
         }
-        return "$name (${Build.TYPE}, ${Build.TAGS})"
+        return "$name (${Build.TYPE ?: "unknown"}, ${Build.TAGS ?: "unknown"})"
     }
 
     fun soc(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.SOC_MODEL != Build.UNKNOWN) {
-            return "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Build.SOC_MODEL != null && Build.SOC_MODEL != Build.UNKNOWN) {
+            return "${Build.SOC_MANUFACTURER ?: ""} ${Build.SOC_MODEL}".trim()
         }
-        return prop("ro.board.platform").ifEmpty { Build.HARDWARE }
+        return prop("ro.board.platform").ifEmpty { Build.HARDWARE ?: "unknown" }
     }
 }

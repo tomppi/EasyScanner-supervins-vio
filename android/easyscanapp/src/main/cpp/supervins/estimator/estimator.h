@@ -10,6 +10,7 @@
 #pragma once
  
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <thread>
 #include <mutex>
@@ -22,6 +23,7 @@
 
 #include "parameters.h"
 #include "feature_manager.h"
+#include "fast_schur_lm.h"
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
 #include "../initial/solve_5pts.h"
@@ -35,6 +37,7 @@
 #include "../factor/projectionTwoFrameTwoCamFactor.h"
 #include "../factor/projectionOneFrameTwoCamFactor.h"
 #include "../factor/laser_depth_factor.h"
+#include "../factor/splat_landmark_factor.h"
 #include "../factor/zupt_factor.h"
 #include <deque>
 
@@ -46,18 +49,28 @@ class Estimator
     void setParameter(bool init_static_factors = true);
     /** Configure internal Ceres / marginalization thread count (1 for parallel replay workers, 2 for live). */
     void setCeresNumThreads(int n) { ceres_num_threads_ = (n < 1) ? 1 : n; }
+    /** Optional per-instance Ceres max_solver_time override (sec; <= 0 uses global SOLVER_TIME). */
+    void setSolverTimeOverride(double sec) { solver_time_override_sec_ = sec; }
+    /** Monotonic counter incremented on every clearState() (reboot or init reset). */
+    uint64_t resetCount() const { return reset_counter_.load(std::memory_order_acquire); }
     /** Soft cold-start IMU bias prior (m/s^2, rad/s); kept mutable in Ceres, never hard-locked. */
     void setInitialBiasPrior(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg);
 
     // interface
     void initFirstPose(Eigen::Vector3d p, Eigen::Matrix3d r);
     void inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity);
-    void inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame);
+    void inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &featureFrame,
+                      double cam0_readout_sec = 0.0);
     /** Stores calibrated camera-frame laser points (x/z, y/z, z_m) for tight metric depth coupling in Ceres. */
     void inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m);
+    /** Stores PoseLib-verified Virtual-Eye 2D-3D splat observations (mapped into W_vio) for tight Ceres coupling. */
+    void inputSplatObservations(SplatObsFrame &&frame);
+    /** Flushes buffered 2-World splat observations (called on relocalization, reboot, or 2W disable). */
+    void clearSplatObservations();
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
     void processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
-    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header);
+    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &image, const double header,
+                      double cam0_readout_sec = 0.0);
     void processMeasurements();
     void changeSensorType(int use_imu, int use_stereo);
 
@@ -90,7 +103,15 @@ class Estimator
     bool computeIntervalMotionSample(int i, int j, ZuptMotionSample &out) const;
     ZuptEvalResult evaluateIntervalZupt(int i, int j) const;
     bool isIntervalStationary(int i, int j) const;
-    void setZuptConfig(const ZuptConfig &cfg);
+    ZuptConfig setZuptConfig(const ZuptConfig &cfg);
+    void setLaserDepthTrust(bool enabled, double sigma_min_m, double sigma_rel,
+                            double host_rel, double cauchy_delta) {
+        laser_depth_enabled_.store(enabled, std::memory_order_release);
+        laser_sigma_min_m_.store(std::max(0.0015, std::min(0.050, sigma_min_m)), std::memory_order_release);
+        laser_sigma_rel_.store(std::max(0.005, std::min(0.15, sigma_rel)), std::memory_order_release);
+        laser_host_rel_.store(std::max(0.008, std::min(0.20, host_rel)), std::memory_order_release);
+        laser_cauchy_delta_.store(std::max(0.40, std::min(3.0, cauchy_delta)), std::memory_order_release);
+    }
 
     enum SolverFlag
     {
@@ -112,7 +133,12 @@ class Estimator
     std::mutex mSuperPointDescriptors;
     queue<pair<double, Eigen::Vector3d>> accBuf;
     queue<pair<double, Eigen::Vector3d>> gyrBuf;
-    queue<pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > > featureBuf;
+    struct FeatureBufEntry {
+        double ts = 0.0;
+        map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> features;
+        double cam0_readout_sec = 0.0;
+    };
+    queue<FeatureBufEntry> featureBuf;
 
     // new code
     queue<pair<double, cv::Mat>> SuperPointDescriptorsBuf;
@@ -216,11 +242,22 @@ class Estimator
     void recordRecentVisualFrame();
     std::mutex mLaserBuf;
     std::deque<LaserScanFrame> laser_scans_;
+    std::mutex mSplatBuf;
+    std::deque<SplatObsFrame> splat_obs_frames_;
+    uint32_t active_splat_anchor_epoch_ = 0;
     std::deque<RecentVisualFrame> recent_vis_frames_;
     ZuptLockAnchor zupt_lock_anchor_;
     ZuptAutoAdapter zupt_auto_adapter_;
     double zupt_anchor_cooldown_until_ts_ = 0.0;
     int last_laser_factors_ = 0;
+    std::atomic<bool> laser_depth_enabled_{true};
+    std::atomic<double> laser_sigma_min_m_{0.005};
+    std::atomic<double> laser_sigma_rel_{0.018};
+    std::atomic<double> laser_host_rel_{0.022};
+    std::atomic<double> laser_cauchy_delta_{1.25};
+    int last_splat_factors_ = 0;
+    int last_splat_frames_ = 0;
+    bool last_opt_used_splat_ = false;
     int last_zupt_count_ = 0;
     bool last_zupt_newest_ = false;
     double last_zupt_weight_ = 0.0;
@@ -229,6 +266,42 @@ class Estimator
     ZuptMotionSample last_motion_sample_;
     double last_ceres_ms_ = 0.0;
     double last_marg_ms_ = 0.0;
+    struct CeresDiag {
+        double imu_ms = 0.0;
+        double pre_opt_ms = 0.0;
+        double build_ms = 0.0;
+        double ceres_ms = 0.0;
+        double pre_ms = 0.0;
+        double res_ms = 0.0;
+        double jac_ms = 0.0;
+        double lin_ms = 0.0;
+        double tr_other_ms = 0.0;
+        double post_ms = 0.0;
+        double marg_ms = 0.0;
+        double dtor_ms = 0.0;
+        double post_opt_ms = 0.0;
+        int feat_cnt = 0;
+        int mono_cnt = 0;
+        int st2_cnt = 0;
+        int st1_cnt = 0;
+        int rblk = 0;
+        int res_dim = 0;
+        int peff = 0;
+        int e_blk = -1;
+        int f_blk = -1;
+        int marg_n = 0;
+        int threads_used = 0;
+        int ok_steps = 0;
+        int fail_steps = 0;
+        int lin_solves = 0;
+        int jac_evals = 0;
+        int res_evals = 0;
+        int term_type = 0;
+        bool is_margin_old = false;
+        char schur_given[24] = {0};
+        char schur_used[24] = {0};
+    };
+    CeresDiag last_ceres_diag_;
 
     // Predicted next-frame camera-frame 3D positions keyed by feature id (populated by predictPtsInNextFrame).
     std::map<int, Eigen::Vector3d> latest_predicted_pts;
@@ -239,7 +312,12 @@ class Estimator
     bool has_bias_prior_ = false;
     int stereo_init_fail_streak_ = 0;
     int ceres_num_threads_ = 4;
+    double solver_time_override_sec_ = -1.0;
+    std::atomic<uint64_t> reset_counter_{0};
     // Persistent Ceres thread-pool context created lazily on the pinned VIO backend thread so
     // worker threads stay warm on Big+Prime cores across frames instead of respawning per solve.
     std::unique_ptr<ceres::Context> ceres_context_;
+    // Persistent zero-allocation Eigen LM + exact 1x1 Schur solver (replaces Ceres in optimization()).
+    FastSchurLmSolver fast_lm_solver_;
+    bool use_fast_lm_solver_ = true;
 };

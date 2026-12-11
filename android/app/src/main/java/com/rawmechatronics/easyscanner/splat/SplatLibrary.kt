@@ -16,8 +16,8 @@ import java.io.IOException
  */
 object SplatLibrary {
 
-    /** The formats the viewers can load. */
-    val EXTENSIONS: Set<String> = setOf("sog", "ply", "spz", "splat")
+    /** The formats the PocketSplat viewer can load. */
+    val EXTENSIONS: Set<String> = setOf("ply", "splat", "spz", "pspk")
 
     data class Entry(
         val file: File,
@@ -125,13 +125,13 @@ object SplatLibrary {
         name.substringAfterLast('.', "").lowercase() in EXTENSIONS
 
     /**
-     * Distinguishes 3D Gaussian Splat scenes (`.sog`/`.spz`, or `.ply` with Gaussian
+     * Distinguishes 3D Gaussian Splat scenes (`.spz`/`.pspk`, or `.ply` with Gaussian
      * attributes like `f_dc_0` / `opacity` / `scale_0`) from plain XYZ/RGB laser point clouds.
      * Probes up to 64 KB of the PLY header, stopping strictly at the `end_header` line.
      */
     fun isGaussianSplat(file: File): Boolean {
         val ext = file.extension.lowercase()
-        if (ext in setOf("sog", "spz")) return true
+        if (ext in setOf("spz", "pspk")) return true
         if (ext != "ply") return false
         return runCatching {
             var hasFdc0 = false
@@ -262,6 +262,12 @@ object SplatLibrary {
     /** Remove one splat/PLY inside the app's own scan/splat storage. */
     fun delete(context: Context, file: File): Boolean {
         if (!isInsideAppStorage(context, file)) return false
+        val kfSidecar = File(file.parentFile, file.nameWithoutExtension + ".keyframes.json")
+        if (kfSidecar.isFile) kfSidecar.delete()
+        val stateSidecar = File(file.parentFile, file.nameWithoutExtension + ".resplat.state")
+        if (stateSidecar.isFile) stateSidecar.delete()
+        val sfmSidecar = File(file.parentFile, file.nameWithoutExtension + ".sfmmap.bin")
+        if (sfmSidecar.isFile) sfmSidecar.delete()
         return file.delete()
     }
 
