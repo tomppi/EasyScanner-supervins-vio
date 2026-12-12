@@ -8453,12 +8453,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         }.getOrNull()
                     } else null
                     val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
-                    val noVisualClosure = !globalBaOk && (vioPolish?.loopCount ?: 0) == 0 && vioLoops == 0
                     // Never stack blind 1D-stripe ICP on top of a visual 6-DoF Global BA or LighterGlue loop-closed trajectory.
-                    val runLaserIcpLoop = useLoopClosure && noVisualClosure
-                    // Guarded 3-DoF XYZ progressive fallback (0.00° gyro-locked) activates ONLY when
-                    // visual Global BA did not accept and online visual loops == 0.
-                    val runXyzLaserFallback = !wasSplatLocked && allowVioLoopPolish && noVisualClosure
+                    val runLaserIcpLoop = useLoopClosure &&
+                        !globalBaOk &&
+                        (vioPolish?.loopCount ?: 0) == 0 &&
+                        vioLoops == 0
                     val res = runCatching {
                         LaserOnlyExporter.export(
                             dir,
@@ -8469,7 +8468,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             cnnPostProcessEnabled = useCnnPost,
                             usingBoardCalibratedPlane = usedBoardPlane,
                             globalBaAccepted = globalBaOk,
-                            xyzDriftFallbackEnabled = runXyzLaserFallback,
                             onStatus = { msg ->
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed && exporting == dir) {

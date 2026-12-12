@@ -49,7 +49,6 @@ object LaserOnlyExporter {
         planeRefinementEnabled: Boolean = false,
         usingBoardCalibratedPlane: Boolean? = null,
         globalBaAccepted: Boolean = false,
-        xyzDriftFallbackEnabled: Boolean = false,
         onStatus: ((String) -> Unit)? = null,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
@@ -193,23 +192,16 @@ object LaserOnlyExporter {
             } else frames
         } else frames
 
-        // Optional tag-free geometric loop closure + guarded 3-DoF XYZ gyro-locked fallback:
-        // - If opt-in 6-DoF laser loop closure is enabled, run it first.
-        // - If visual Global BA & online loops both produced 0 closures (xyzDriftFallbackEnabled),
-        //   run the guarded 3-DoF XYZ progressive drift alignment (0.00° gyro locked).
+        // Optional tag-free geometric loop closure + Stage A local strip alignment: repairs
+        // single-frame VIO jumps, aligns short strips to a local submap, and closes 360° loops.
         var loopClosureSummary: String? = null
-        val activeFrames: List<PosedLaserFrame> = if ((loopClosureEnabled || xyzDriftFallbackEnabled) && vioFrames > 0 && boardFrames == 0) {
-            val inputFrames = planeRefinedFrames.map {
-                LaserSweepLoopCloser.InputFrame(it.pose, it.pointsCamM, it.timestampSec)
-            }
-            var lc: LaserSweepLoopCloser.Result? = if (loopClosureEnabled) {
-                onStatus?.invoke("Running 6-DoF laser loop closure…")
-                runCatching { LaserSweepLoopCloser.refine(inputFrames) }.getOrNull()
-            } else null
-            if (lc == null && xyzDriftFallbackEnabled) {
-                onStatus?.invoke("Aligning laser sweeps (3-DoF XYZ, gyro-locked)…")
-                lc = runCatching { LaserSweepLoopCloser.refineTranslationOnly3DoF(inputFrames) }.getOrNull()
-            }
+        val activeFrames: List<PosedLaserFrame> = if (loopClosureEnabled && vioFrames > 0 && boardFrames == 0) {
+            onStatus?.invoke("Running 6-DoF laser loop closure…")
+            val lc = runCatching {
+                LaserSweepLoopCloser.refine(
+                    planeRefinedFrames.map { LaserSweepLoopCloser.InputFrame(it.pose, it.pointsCamM, it.timestampSec) },
+                )
+            }.getOrNull()
             if (lc != null && lc.refinedFrames.size == planeRefinedFrames.size) {
                 loopClosureSummary = lc.summary()
                 runCatching {

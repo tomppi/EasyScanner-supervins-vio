@@ -1213,18 +1213,8 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
 
   st->cfg = cfg;
   st->frontend.reset(cam);
-  // Live VioLoopCloser uses pure-C++ 64-D XFeat Mutual-NN (< 0.8 ms on LITTLE core) instead of
-  // GPU/XNNPACK LighterGlue, eliminating 42-54 s live vio-loop stalls under 60 Hz camera/OpenGL load
-  // while keeping full QNN-HTP / LighterGlue dedicated to offline OfflineGlobalRacoBa after VIO stops.
   st->loop_closer = std::make_unique<supervins::VioLoopCloser>(
-      +[](const float * /*kp0*/, const float *desc0, int n0,
-          const float * /*kp1*/, const float *desc1, int n1,
-          int *out_pairs, int max_pairs) -> int {
-        return supervins::OfflineGlobalRacoBa::matchMnn64(
-            desc0, n0, desc1, n1, out_pairs, max_pairs, 0.78f, 0.90f);
-      },
-      +[]() -> int { return 1; },
-      cfg.fx);
+      sp_loop_lightglue_match, sp_loop_lightglue_ready, cfg.fx);
   {
     splatlock::CameraModel640 sl_cam;
     sl_cam.fx = cfg.fx; sl_cam.fy = cfg.fy;

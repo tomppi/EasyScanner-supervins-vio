@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.5.10] - 2026-12-12
+
+### Fixed
+- **Restored `v1.5.0` Visual Loop-Closure & Global 6-DoF RaCo-C BA Stack (`vio_jni.cpp`, `vio_loop_closure.h`, `offline_global_raco_ba.h`, `LaserSweepLoopCloser`, `LaserOnlyExporter`, `MainActivity`)**:
+  - Restored neural QNN Adreno GPU FP16 LighterGlue (`sp_loop_lightglue_match` / `sp_loop_lightglue_ready`) for live `VioLoopCloser` instead of `matchMnn64`, together with `v1.5.0`'s keyframe queue (`6`) and `PRIME` `nice +10` worker loop.
+  - Restored `v1.5.0`'s Global 6-DoF RaCo-C + LighterGlue BA rotation prior (`odom_rot_base_rad = 0.008`, `odom_rot_rel = 0.04`, Huber `kPriorHuber = 2.5`) and removed the overly restrictive post-`v1.5.0` `sparse_kf_gap`, `pair_yaw`, `odom_twist_exceeded`, and `total_rot_exceeded` rejection gates.
+  - Removed the 3-DoF XYZ fallback (`refineTranslationOnly3DoF` / `xyzDriftFallbackEnabled`) from `LaserSweepLoopCloser` and `LaserOnlyExporter`.
+  - Kept all `v1.5.9` improvements intact: high-res Wide (`1920×1440` / `4080×3060`) capture & coarse warm-wood laser pre-filter, `PRIME` `vio-vis` / 4-core `BIG` `es-proc` + `es-laser-0..2` CPU pinning, post-capture viewfinder freeze + auto-resume, 512 MB export OOM fix, and board-free multi-angle `AutoLaserPlane` calibration.
+
 ## [1.5.9] - 2026-12-12
 
 ### Added

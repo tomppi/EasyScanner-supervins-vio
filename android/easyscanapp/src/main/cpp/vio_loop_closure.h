@@ -750,7 +750,7 @@ public:
     {
       std::lock_guard<std::mutex> lk(q_mtx_);
       if (reset_gen_.load(std::memory_order_acquire) != g) return;
-      if (pending_.size() >= 16) pending_.pop_front();
+      if (pending_.size() >= 6) pending_.pop_front();
       pending_.push_back(std::move(kf));
     }
     q_cv_.notify_one();
@@ -1401,9 +1401,9 @@ public:
 private:
   void workerLoop() {
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST)
-    // Run live loop closure (pure-C++ MNN64 + PnP + 4-DoF pose graph) on LITTLE cores at nice +4
-    // so it never contends with es-proc/VIO on PRIME/BIG or starves under heavy camera load.
-    pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", 4);
+    // Run bursty loop closure (PnP + 4-DoF pose graph, ~1-2% duty) on PRIME at low priority
+    // (nice +10) so it races to idle quickly while yielding immediately to es-proc (URGENT_DISPLAY).
+    pinCurrentThreadToCluster(CpuCluster::PRIME, "vio-loop", 10);
 #endif
     while (true) {
       VirtualAnchorKeyframe kf;
