@@ -1135,7 +1135,11 @@ class VioRunner(
         // Dedicated visual VIO thread (RaCo-C + XFeatDesc + LighterGlue + Ceres) so 60 Hz camera capture never stalls.
         val tVis = android.os.HandlerThread("vio-vis", android.os.Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         visualThread = tVis
-        visualHandler = android.os.Handler(tVis.looper)
+        val visHandler = android.os.Handler(tVis.looper)
+        visualHandler = visHandler
+        if (NativeLib.hasSuperVins) {
+            visHandler.post { runCatching { NativeLib.nativePinCurrentThreadToPrime("vio-vis") } }
+        }
         val cam1Exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "vio-cam1-ds").apply { isDaemon = true }
         }
@@ -1470,16 +1474,33 @@ class VioRunner(
             }
         }
         if (acquired) {
-            val yDup = yBuf.duplicate().also { it.rewind() }
-            val n = yDup.remaining()
-            if (vioY0Pool.size != n) vioY0Pool = ByteArray(n)
-            yDup.get(vioY0Pool)
+            val needUv = (detectorMode != VioDetectorMode.XFEAT || splatLockPlyPath != null) &&
+                uBuf != null && vBuf != null && uvStride > 0 && uvPixStride > 0
+            val downsampledY = !needUv && (width > PYR_W || height > PYR_H) && yBuf.isDirect && NativeLib.hasSuperVins && run {
+                val needBytes = PYR_W * PYR_H
+                if (vioY0Pool.size != needBytes) vioY0Pool = ByteArray(needBytes)
+                NativeLib.nativeDownsampleGrayBuffer(yBuf, yStride, width, height, vioY0Pool, PYR_W, PYR_H)
+            }
+            val dispatchW: Int
+            val dispatchH: Int
+            val dispatchStride: Int
+            if (downsampledY) {
+                dispatchW = PYR_W
+                dispatchH = PYR_H
+                dispatchStride = PYR_W
+            } else {
+                val yDup = yBuf.duplicate().also { it.rewind() }
+                val n = yDup.remaining()
+                if (vioY0Pool.size != n) vioY0Pool = ByteArray(n)
+                yDup.get(vioY0Pool)
+                dispatchW = width
+                dispatchH = height
+                dispatchStride = yStride
+            }
             val yBytes = vioY0Pool
             val copyU: ByteArray?
             val copyV: ByteArray?
-            if ((detectorMode != VioDetectorMode.XFEAT || splatLockPlyPath != null) &&
-                uBuf != null && vBuf != null && uvStride > 0 && uvPixStride > 0
-            ) {
+            if (needUv && uBuf != null && vBuf != null) {
                 val uDup = uBuf.duplicate().also { it.rewind() }
                 val vDup = vBuf.duplicate().also { it.rewind() }
                 val un = uDup.remaining()
@@ -1497,7 +1518,7 @@ class VioRunner(
             val posted = vh.post {
                 try {
                     runVisualFrame(
-                        yBytes, yStride, width, height, null, 0, 0, 0, timestampNs, timestampSec,
+                        yBytes, dispatchStride, dispatchW, dispatchH, null, 0, 0, 0, timestampNs, timestampSec,
                         cam0ReadoutSec = cam0ReadoutSec,
                         u0 = copyU, v0 = copyV, uv0Stride = uvStride, uv0PixStride = uvPixStride,
                     )
@@ -1733,7 +1754,9 @@ class VioRunner(
                 runCatching {
                     cam1Exec.submit<ByteArray?> {
                         val g1Hi: ByteArray? = if (haveCam1 && y1 != null) {
-                            if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
+                            if (w1 == PYR_W && h1 == PYR_H && y1Stride == PYR_W && y1.size == PYR_W * PYR_H) {
+                                y1
+                            } else if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
                                 vioGray1HiPool
                             } else {
                                 bilinearDownsampleY(y1, y1Stride, w1, h1, PYR_W, PYR_H)
@@ -1770,7 +1793,9 @@ class VioRunner(
             bilinearDownsampleY(gray0Hi, PYR_W, PYR_W, PYR_H, GW, GH)
         }
         val gray1HiSync = if (cam1Future == null && haveCam1 && y1 != null) {
-            if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
+            if (w1 == PYR_W && h1 == PYR_H && y1Stride == PYR_W && y1.size == PYR_W * PYR_H) {
+                y1
+            } else if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
                 vioGray1HiPool
             } else {
                 bilinearDownsampleY(y1, y1Stride, w1, h1, PYR_W, PYR_H)

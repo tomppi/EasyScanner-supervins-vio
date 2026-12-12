@@ -669,7 +669,9 @@ class CalibrationActivity : android.app.Activity() {
             }
             sb.append("  Z range: $zRange")
             if (autoPlane.ySpanMm.isFinite()) sb.append(String.format(Locale.US, " · Y span: %.0f mm", autoPlane.ySpanMm))
+            if (autoPlane.azimuthSpanDeg.isFinite()) sb.append(String.format(Locale.US, " · Az span: %.0f°", autoPlane.azimuthSpanDeg))
             if (autoPlane.surfaceMadMm.isFinite()) sb.append(String.format(Locale.US, " · surf MAD: %.2f mm", autoPlane.surfaceMadMm))
+            if (autoPlane.deskMadMm.isFinite()) sb.append(String.format(Locale.US, " · desk MAD: %.2f mm", autoPlane.deskMadMm))
             sb.append('\n')
             if (autoPlane.maxBinBiasMm.isFinite() || autoPlane.estErr30cmMm.isFinite() || autoPlane.sigmaYawDeg.isFinite()) {
                 sb.append("  quality:")

@@ -9,18 +9,18 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * JNI bridge to `liblasercnntflite.so` — executes `laser_stripe_seg.tflite` (4-level compact U-Net)
- * on Qualcomm Hexagon HTP FP16 NPU (HMX parallel MAC array) with QNN-GPU and CPU-4T fallbacks.
+ * JNI bridge to `liblasercnntflite.so` — executes full-resolution `960x720` `laser_stripe_seg.tflite`
+ * (4-level compact U-Net) on Qualcomm Hexagon HTP FP16 NPU (HMX parallel MAC array) with Adreno
+ * QNN-GPU-FP16 and CPU-4T fallbacks during offline post-processing (after VIO stops).
  *
- * Also exposes a native full-coverage area-box YUV_420_888 -> 384x288 NV21 downsampler so
- * `TrackerRecorder` can record compact laser frames at 60 FPS without dropping frames or losing
- * thin 2-px laser stripes.
+ * Also exposes a fast native YUV_420_888 -> NV21 copier/downsampler (`< 0.3 ms` for 1:1 960x720)
+ * so `TrackerRecorder` can record full-resolution laser frames at 60 FPS without dropping frames.
  */
 object LaserCnnNpu {
     private const val TAG = "LaserCnnNpu"
     const val MODEL_ASSET = "laser_stripe_seg.tflite"
-    const val CNN_W = 384
-    const val CNN_H = 288
+    const val CNN_W = 960
+    const val CNN_H = 720
     const val CNN_PIXELS = CNN_W * CNN_H
 
     val available: Boolean = runCatching {
@@ -142,7 +142,12 @@ object LaserCnnNpu {
         return ok
     }
 
-    fun backend(): String = if (!available || !initialized) "OFF" else cachedBackend
+    fun backend(): String {
+        if (!available || !initialized) return "OFF"
+        val cur = runCatching { nativeBackend() }.getOrDefault(cachedBackend)
+        cachedBackend = cur
+        return cur
+    }
 
     /**
      * Zero-copy live segmentation straight from Camera2 `YUV_420_888` DirectByteBuffers on the
@@ -319,26 +324,34 @@ object LaserCnnNpu {
     }
 
     /**
-     * On-device Hexagon HTP NPU verification benchmark: synthesizes a challenging 384x288 test
+     * On-device full-resolution QNN verification benchmark: synthesizes a challenging 960x720 test
      * frame (continuous red laser stripe across a matte-black band + brighter overlapping specular
      * bounce), runs warm-up + 10 timed inferences on the active delegate, and reports backend,
      * average latency (ms/frame), and probability separation.
      */
     fun runSelfTest(ctx: Context): String {
         if (!ensureReady(ctx)) return "LaserCNN unavailable (native=$available)"
-        val be = backend()
         val w = CNN_W
         val h = CNN_H
+        val scale = w.toDouble() / 384.0
         val argb = IntArray(w * h)
+        val darkY0 = (100 * scale).toInt()
+        val darkY1 = (185 * scale).toInt()
+        val bncY0 = (90 * scale).toInt()
+        val bncY1 = (190 * scale).toInt()
+        val primX = 150.0 * scale
+        val bncX = 225.0 * scale
+        val primSig = 1.0 * scale
+        val bncSig = 1.8 * scale
         for (y in 0 until h) {
-            val isDarkBand = y in 100..185
+            val isDarkBand = y in darkY0..darkY1
             val bg = if (isDarkBand) 15.0 else 170.0
-            val alb = if (isDarkBand) 0.11 else 1.35
+            val alb = if (isDarkBand) 0.14 else 1.35
             for (x in 0 until w) {
-                val dp = (x - 150.0) / 1.1
+                val dp = (x - primX) / primSig
                 val prim = 180.0 * alb * kotlin.math.exp(-0.5 * dp * dp)
-                val db = (x - 225.0) / 1.8
-                val bounce = if (y in 90..190) 260.0 * kotlin.math.exp(-0.5 * db * db) else 0.0
+                val db = (x - bncX) / bncSig
+                val bounce = if (y in bncY0..bncY1) 260.0 * kotlin.math.exp(-0.5 * db * db) else 0.0
                 val r = (bg + prim + bounce).toInt().coerceIn(0, 255)
                 val g = (bg + 0.15 * (prim + bounce)).toInt().coerceIn(0, 255)
                 val b = (bg + 0.15 * (prim + bounce)).toInt().coerceIn(0, 255)
@@ -349,6 +362,7 @@ object LaserCnnNpu {
         val excess = FloatArray(CNN_PIXELS)
         // Warm-up run
         val warmMs = segmentArgb(argb, w, h, false, prob, excess)
+        val be = backend()
         if (warmMs < 0.0) return "LaserCNN invoke failed ($warmMs) on $be"
         val runs = 10
         var sumMs = 0.0
@@ -361,20 +375,32 @@ object LaserCnnNpu {
         var primSum = 0.0; var primN = 0
         var darkSum = 0.0; var darkN = 0
         var bounceSum = 0.0; var bounceN = 0
-        for (y in 30..255) {
+        val yLo = (30 * scale).toInt()
+        val yHi = (255 * scale).toInt()
+        val dLo = (110 * scale).toInt()
+        val dHi = (175 * scale).toInt()
+        val bLo = (100 * scale).toInt()
+        val bHi = (180 * scale).toInt()
+        val px0 = (primX - 3.5 * scale).toInt().coerceAtLeast(0)
+        val px1 = (primX + 3.5 * scale).toInt().coerceAtMost(w - 1)
+        val bx0 = (bncX - 4.0 * scale).toInt().coerceAtLeast(0)
+        val bx1 = (bncX + 4.0 * scale).toInt().coerceAtMost(w - 1)
+        for (y in yLo..yHi) {
             var mp = 0f
-            for (x in 147..153) mp = maxOf(mp, prob[y * w + x])
-            if (y in 110..175) { darkSum += mp; darkN++ } else { primSum += mp; primN++ }
-            if (y in 100..180) {
+            for (x in px0..px1) mp = maxOf(mp, prob[y * w + x])
+            if (y in dLo..dHi) { darkSum += mp; darkN++ } else { primSum += mp; primN++ }
+            if (y in bLo..bHi) {
                 var mb = 0f
-                for (x in 221..229) mb = maxOf(mb, prob[y * w + x])
+                for (x in bx0..bx1) mb = maxOf(mb, prob[y * w + x])
                 bounceSum += mb; bounceN++
             }
         }
         val summary = String.format(
             java.util.Locale.US,
-            "%s: %.2f ms/frame · stripe=%.2f · dark=%.2f · bounce=%.2f",
-            be,
+            "%s (%dx%d): %.2f ms/frame · stripe=%.2f · dark=%.2f · bounce=%.2f",
+            backend(),
+            w,
+            h,
             avgMs,
             if (primN > 0) primSum / primN else 0.0,
             if (darkN > 0) darkSum / darkN else 0.0,

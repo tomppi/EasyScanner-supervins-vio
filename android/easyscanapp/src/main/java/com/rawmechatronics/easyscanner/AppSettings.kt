@@ -82,9 +82,9 @@ data class AppSettings(
     val pauseWideVioInBox: Boolean = true,
     /** Optional offline 6-DoF ICP laser loop closer (off by default — SuperVINS + LighterGlue already close loops without sliding planar walls). */
     val laserLoopClosure: Boolean = DEFAULT_LASER_LOOP_CLOSURE,
-    /** Live real-time Hexagon HTP NPU CNN laser stripe gating & dark-surface recovery during capture. */
-    val laserCnnLive: Boolean = true,
-    /** Post-processing Hexagon HTP NPU CNN laser stripe segmentation (reflection removal + dark-surface recovery). */
+    /** Deprecated: live 60 Hz CNN is disabled; QNN Laser CNN runs only as full-res 960x720 post-processing (Off or Post). */
+    val laserCnnLive: Boolean = false,
+    /** Full-resolution (960x720) QNN CNN laser stripe refiner run after capture stops (Off or Post-Processing only). */
     val laserCnnPostProcess: Boolean = true,
     /** Universal VIO LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph across all modes). */
     val vioLoopClosure: Boolean = true,
@@ -104,7 +104,20 @@ data class AppSettings(
     val vioUwFovCrop: Float = DEFAULT_VIO_UW_FOV_CROP,
     /** Max perpendicular epipolar error (px at 960x720) for accepting paired stereo PyrLK observations. */
     val vioStereoEpiPx: Float = DEFAULT_VIO_STEREO_EPI_PX,
+    /** Target Screened Poisson STL voxel size in mm (`0f` = Auto scaled to Wide resolution). */
+    val laserStlVoxelMm: Float = DEFAULT_LASER_STL_VOXEL_MM,
 ) {
+    /** Resolves target STL mesh cell size (mm) for the active Wide capture resolution. */
+    fun resolvedLaserStlVoxelMm(wideLongSidePx: Int): Float {
+        if (laserStlVoxelMm > 0f && laserStlVoxelMm.isFinite()) {
+            return laserStlVoxelMm.coerceIn(0.25f, 4.0f)
+        }
+        return when {
+            wideLongSidePx >= 3000 -> 0.4f
+            wideLongSidePx >= 1600 -> 0.5f
+            else -> 0.8f
+        }
+    }
     enum class LaserDepthTrust(
         val prefValue: String,
         val enabled: Boolean,
@@ -381,7 +394,7 @@ data class AppSettings(
                 boxAutofocusEnabled = resolvedFocusMode == FocusMode.BOX_AF,
                 pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", true),
                 laserLoopClosure = p.getBoolean("laser_loop_closure", false),
-                laserCnnLive = p.getBoolean("laser_cnn_live", true),
+                laserCnnLive = false,
                 laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
                 vioLoopClosure = p.getBoolean("vio_loop_closure", true),
                 splatLockVioLoopClosure = p.getBoolean("splat_lock_vio_loop_closure", true),
@@ -404,8 +417,18 @@ data class AppSettings(
                     ?: DEFAULT_VIO_UW_FOV_CROP).coerceIn(0.50f, 1.0f),
                 vioStereoEpiPx = (p.getString("vio_stereo_epi_px", null)?.toFloatOrNull()
                     ?: DEFAULT_VIO_STEREO_EPI_PX).coerceIn(1.0f, 8.0f),
+                laserStlVoxelMm = run {
+                    val raw = p.getString("laser_stl_voxel_mm", "auto")?.trim() ?: "auto"
+                    if (raw.equals("auto", ignoreCase = true)) {
+                        DEFAULT_LASER_STL_VOXEL_MM
+                    } else {
+                        (raw.toFloatOrNull() ?: DEFAULT_LASER_STL_VOXEL_MM).coerceIn(0.25f, 4.0f)
+                    }
+                },
             )
         }
+
+        const val DEFAULT_LASER_STL_VOXEL_MM = 0f
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60

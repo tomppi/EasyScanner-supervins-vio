@@ -379,6 +379,234 @@ class VioSurfaceLaserCalibratorTest {
     }
 
     @Test
+    fun singleDirectionSweepIsFairUntilRotatedAcrossAnglesAndDeskPolishNailsTruePlane() {
+        // Real Fold5 geometry: B=68.8 mm, yaw=+18.4 deg, roll=-2.5 deg
+        val yr = Math.toRadians(18.4); val rr = Math.toRadians(-2.5)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -68.8
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1320.0, fy = 1320.0, cx = 958.0, cy = 725.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(77)
+        val landmarks = synthFlatTableLandmarksM(count = 220, halfExtentM = 0.32, noiseM = 0.0012, outlierCount = 10, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+
+        // Phase 1: Sweep 15..45 cm from ONE viewing direction only (azSpan ~ 10 deg).
+        for (step in 0 until 24) {
+            val hM = 0.15 + 0.30 * (step / 23.0)
+            val yaw = Math.toRadians(10.0 * (step / 23.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.12)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.35, rng = rng)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam)
+        }
+        val phase1 = cal.lockedPlane
+        assertNotNull("Expected lock after wide depth sweep", phase1)
+        phase1!!
+        assertEquals(
+            "Single-direction sweep must stay FAIR until user rotates >= 75 deg",
+            AutoLaserPlane.QualityGrade.FAIR,
+            phase1.qualityGrade(),
+        )
+        assertTrue(
+            "Expected weakReasons to prompt rotation, got ${phase1.weakReasons()}",
+            phase1.weakReasons().any { it.contains("rotate") },
+        )
+
+        // Phase 2: Rotate 180 deg across the desk while sweeping depth — must NOT overwrite Phase 1's
+        // quadrant and must upgrade cleanly to GOOD with sub-mm desk verification!
+        for (step in 0 until 24) {
+            val hM = 0.16 + 0.28 * (step / 23.0)
+            val yaw = Math.toRadians(45.0 + 165.0 * (step / 23.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.14)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.35, rng = rng)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam)
+        }
+        val phase2 = cal.lockedPlane
+        assertNotNull(phase2)
+        phase2!!
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, phase2.qualityGrade())
+        assertTrue("Expected azimuthSpan >= 140 deg, got ${phase2.azimuthSpanDeg}", phase2.azimuthSpanDeg >= 140.0)
+        assertTrue("Expected deskMad <= 0.6 mm, got ${phase2.deskMadMm}", phase2.deskMadMm <= 0.6)
+        assertEquals(68.8, phase2.baselineMm, 0.6)
+        assertEquals(18.4, phase2.yawDeg, 0.20)
+        assertEquals(-2.5, phase2.rollDeg, 0.25)
+    }
+
+    @Test
+    fun fusedDeskReintersectionHealsNoisyEarlyFramesWithoutStaleTilt() {
+        val yr = Math.toRadians(15.0); val rr = Math.toRadians(2.0)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -72.0
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1320.0, fy = 1320.0, cx = 960.0, cy = 720.0,
+        )
+        val rng = Random(2026)
+        val cal = VioSurfaceLaserCalibrator()
+        // Early frames only see a small, slightly tilted noisy landmark subset (~1.2 deg noisy tilt),
+        // simulating close-range startup before the full desk is mapped.
+        val earlyNoisy = FloatArray(28 * 3)
+        for (i in 0 until 28) {
+            val x = (rng.nextDouble() - 0.5) * 0.14
+            val y = (rng.nextDouble() - 0.5) * 0.14
+            val z = x * 0.022 + (rng.nextDouble() - 0.5) * 0.002 // ~1.25 deg tilt on small early patch
+            earlyNoisy[i * 3] = x.toFloat()
+            earlyNoisy[i * 3 + 1] = y.toFloat()
+            earlyNoisy[i * 3 + 2] = z.toFloat()
+        }
+        for (step in 0 until 8) {
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.16 + 0.015 * step), yawRad = 0.0, tiltFromDownRad = 0.10)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.25, rng = rng)
+            cal.feed(earlyNoisy, pose, px, 0, px.size / 2, cam)
+        }
+        // Then full 60x60 cm flat desk landmarks come into view across a 210 deg multi-depth sweep.
+        val fullDesk = synthFlatTableLandmarksM(count = 260, halfExtentM = 0.32, noiseM = 0.0008, outlierCount = 12, rng = rng)
+        for (step in 0 until 32) {
+            val hM = 0.15 + 0.30 * (step / 31.0)
+            val yaw = Math.toRadians(210.0 * (step / 31.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.14)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.25, rng = rng)
+            cal.feed(fullDesk, pose, px, 0, px.size / 2, cam)
+        }
+        val plane = cal.lockedPlane
+        assertNotNull(plane)
+        plane!!
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, plane.qualityGrade())
+        assertEquals(72.0, plane.baselineMm, 0.8)
+        assertEquals(15.0, plane.yawDeg, 0.25)
+        assertEquals(2.0, plane.rollDeg, 0.25)
+        assertTrue("Expected crisp fused-desk verification MAD <= 0.6 mm, got ${plane.deskMadMm}", plane.deskMadMm <= 0.6)
+    }
+
+    @Test
+    fun locksGoodAcrossMidCalibration35mmLiveLoopClosureWorldShift() {
+        // Replicates real Fold5 logcat (2026-12-12 13:16): live VioLoopClosure shifted world coords
+        // by +35 mm mid-calibration (LOOP #43..#49). Camera-frame surface planes must remain 100%
+        // invariant across the shift, never sandwiching cachedSupport or failing to lock!
+        val yr = Math.toRadians(18.4); val rr = Math.toRadians(-2.5)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -68.8
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1320.0, fy = 1320.0, cx = 958.0, cy = 725.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(909)
+        val lmEpoch0 = synthFlatTableLandmarksM(count = 200, halfExtentM = 0.30, noiseM = 0.0012, outlierCount = 10, rng = rng)
+        // Post-loop-closure world frame shifted by (+22 mm X, -15 mm Y, +25 mm Z) -> ||shift|| = 36.5 mm!
+        val shiftX = 0.022; val shiftY = -0.015; val shiftZ = 0.025
+        val lmEpoch1 = FloatArray(lmEpoch0.size) { idx ->
+            when (idx % 3) {
+                0 -> (lmEpoch0[idx] + shiftX).toFloat()
+                1 -> (lmEpoch0[idx] + shiftY).toFloat()
+                else -> (lmEpoch0[idx] + shiftZ).toFloat()
+            }
+        }
+        val cal = VioSurfaceLaserCalibrator()
+
+        // First half (epoch 0): 15..45 cm sweep from 0..80 deg azimuth.
+        for (step in 0 until 18) {
+            val hM = 0.15 + 0.30 * (step / 17.0)
+            val yaw = Math.toRadians(80.0 * (step / 17.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.12)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.35, rng = rng)
+            cal.feed(lmEpoch0, pose, px, 0, px.size / 2, cam, loopClosureEpoch = 0)
+        }
+        // Second half (epoch 1, shifted +36.5 mm in world coords): 15..45 cm sweep from 110..220 deg.
+        for (step in 0 until 24) {
+            val hM = 0.16 + 0.28 * (step / 23.0)
+            val yaw = Math.toRadians(110.0 + 110.0 * (step / 23.0))
+            val poseOrig = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.13)
+            // Pixel observations are identical physical camera rays; world camera position shifts by (shiftX, shiftY, shiftZ).
+            val px = synthLaserPixelsOnTable(poseOrig, cam, lx, ly, lz, ldMm, pxNoise = 0.35, rng = rng)
+            val poseShifted = makePoseLookingAtTable(doubleArrayOf(shiftX, shiftY, hM + shiftZ), yawRad = yaw, tiltFromDownRad = 0.13)
+            cal.feed(lmEpoch1, poseShifted, px, 0, px.size / 2, cam, loopClosureEpoch = 1)
+        }
+
+        val plane = cal.lockedPlane
+        assertNotNull("Must lock cleanly across a 36.5 mm live loop-closure world shift (diag=${cal.lastDiag})", plane)
+        plane!!
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, plane.qualityGrade())
+        assertEquals(68.8, plane.baselineMm, 0.7)
+        assertEquals(18.4, plane.yawDeg, 0.25)
+        assertEquals(-2.5, plane.rollDeg, 0.25)
+        assertTrue("Expected crisp deskMad <= 0.7 mm across loop shift, got ${plane.deskMadMm}", plane.deskMadMm <= 0.7)
+        assertTrue("Expected crisp surfaceMad <= 2.0 mm (no sandwiching), got ${plane.surfaceMadMm}", plane.surfaceMadMm <= 2.0)
+        assertTrue("Expected azimuthSpan >= 150 deg, got ${plane.azimuthSpanDeg}", plane.azimuthSpanDeg >= 150.0)
+    }
+
+    @Test
+    fun upgradesSingleAngleFairLockToMultiAngleGoodWithRealUwScatter() {
+        // Replicates real Fold5 v1.5.5 logcat (2026-12-12 13:36):
+        // Phase 1 locks FAIR at az=8° with realistic 640x480 120° UW landmark scatter (surfaceMad ~4.0-4.6mm).
+        // Phase 2 rotates 90..115° across a live 22mm loop-closure shift — must NEVER stall on
+        // solve=keep_prev, and must upgrade to GOOD with accurate baseline/yaw/roll.
+        val yr = Math.toRadians(8.95); val rr = Math.toRadians(-0.85)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -71.1
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1320.0, fy = 1320.0, cx = 958.0, cy = 725.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(1336)
+        // Uniform ±8.0 mm UW landmark scatter -> MAD ≈ 3.8–4.4 mm (matches Fold5 anc=255..320, mad=4.0-4.6mm).
+        val lmEpoch0 = synthFlatTableLandmarksM(count = 260, halfExtentM = 0.32, noiseM = 0.0080, outlierCount = 12, rng = rng)
+        val shiftX = 0.014; val shiftY = -0.011; val shiftZ = 0.013 // ||shift|| = 22.0 mm
+        val lmEpoch1 = FloatArray(lmEpoch0.size) { idx ->
+            when (idx % 3) {
+                0 -> (lmEpoch0[idx] + shiftX).toFloat()
+                1 -> (lmEpoch0[idx] + shiftY).toFloat()
+                else -> (lmEpoch0[idx] + shiftZ).toFloat()
+            }
+        }
+        val cal = VioSurfaceLaserCalibrator()
+
+        // Phase 1: narrow single-angle sweep (az=0..8°, 17..48 cm).
+        for (step in 0 until 20) {
+            val hM = 0.17 + 0.31 * (step / 19.0)
+            val yaw = Math.toRadians(8.0 * (step / 19.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.12)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, pxNoise = 0.45, rng = rng)
+            cal.feed(lmEpoch0, pose, px, 0, px.size / 2, cam, loopClosureEpoch = 21)
+        }
+        val phase1 = cal.lockedPlane
+        assertNotNull("Phase 1 must lock on narrow sweep", phase1)
+        phase1!!
+        assertEquals(AutoLaserPlane.QualityGrade.FAIR, phase1.qualityGrade())
+        assertTrue("Phase 1 azimuth must be narrow (< 30°), got ${phase1.azimuthSpanDeg}", phase1.azimuthSpanDeg < 30.0)
+        assertTrue("Phase 1 surfaceMad should reflect realistic UW scatter (> 2.0 mm), got ${phase1.surfaceMadMm}", phase1.surfaceMadMm > 2.0)
+
+        // Phase 2: live loop closure shifts world by 22 mm while user rotates to 90..115° and sweeps 17..48 cm.
+        for (step in 0 until 32) {
+            val hM = 0.17 + 0.31 * ((step % 16) / 15.0)
+            val yaw = Math.toRadians(90.0 + 25.0 * (step / 31.0))
+            val poseOrig = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.12)
+            val px = synthLaserPixelsOnTable(poseOrig, cam, lx, ly, lz, ldMm, pxNoise = 0.45, rng = rng)
+            val poseShifted = makePoseLookingAtTable(doubleArrayOf(shiftX, shiftY, hM + shiftZ), yawRad = yaw, tiltFromDownRad = 0.12)
+            cal.feed(lmEpoch1, poseShifted, px, 0, px.size / 2, cam, loopClosureEpoch = 22)
+        }
+
+        val phase2 = cal.lockedPlane
+        assertNotNull("Phase 2 must remain locked", phase2)
+        phase2!!
+        assertTrue(
+            "Multi-angle rotation must NOT stall on keep_prev (az=${phase2.azimuthSpanDeg}, diag=${cal.lastDiag}, weak=${phase2.weakReasons()})",
+            phase2.azimuthSpanDeg >= 85.0,
+        )
+        assertEquals(
+            "Expected GOOD after 90°+ rotation with real UW scatter (weak=${phase2.weakReasons()}, mad=${phase2.residualMadMm}, desk=${phase2.deskMadMm}, surf=${phase2.surfaceMadMm}, e30=${phase2.estErr30cmMm})",
+            AutoLaserPlane.QualityGrade.GOOD,
+            phase2.qualityGrade(),
+        )
+        assertEquals(71.1, phase2.baselineMm, 1.0)
+        assertEquals(8.95, phase2.yawDeg, 0.35)
+        assertEquals(-0.85, phase2.rollDeg, 0.35)
+    }
+
+    @Test
     fun laserLoopClosureDefaultsToOffToPreventOverProcessing() {
         assertFalse(
             "Blind 1D-stripe ICP loop closure must be OFF by default",

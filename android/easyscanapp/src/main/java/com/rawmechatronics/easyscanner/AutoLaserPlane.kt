@@ -72,6 +72,10 @@ class AutoLaserPlane {
         val sigmaRollDeg: Double = Double.NaN,
         /** Estimated 1-σ radial depth bias at 300 mm working distance (mm). */
         val estErr30cmMm: Double = Double.NaN,
+        /** Viewing-angle azimuth sweep span around the calibration surface normal (deg, 0–360°). */
+        val azimuthSpanDeg: Double = Double.NaN,
+        /** End-to-end 3D world-desk reconstruction MAD (mm) verified across all calibration rays. */
+        val deskMadMm: Double = Double.NaN,
     ) {
         val baselineMm: Double get() = abs(dMm)
         val verticalStripe: Boolean get() = abs(nx) >= abs(ny)
@@ -93,15 +97,18 @@ class AutoLaserPlane {
                     zSpanMm < 130.0 ||
                     (totalPoints > 0 && inlierFrac < 0.68) ||
                     (maxBinBiasMm.isFinite() && maxBinBiasMm > 1.5) ||
-                    (estErr30cmMm.isFinite() && estErr30cmMm > 3.5) -> QualityGrade.BAD
+                    (estErr30cmMm.isFinite() && estErr30cmMm > MAX_BAD_EST_ERR_30CM_MM) ||
+                    (deskMadMm.isFinite() && deskMadMm > MAX_BAD_DESK_MAD_MM) -> QualityGrade.BAD
                 residualMadMm <= 0.9 &&
                     zSpanMm >= 200.0 &&
                     (activeBins == 0 || activeBins >= 9) &&
                     (!ySpanMm.isFinite() || ySpanMm >= 100.0) &&
                     (totalPoints == 0 || inlierFrac >= 0.80) &&
                     (!maxBinBiasMm.isFinite() || maxBinBiasMm <= 0.8) &&
-                    (!estErr30cmMm.isFinite() || estErr30cmMm <= 2.0) &&
-                    (!surfaceMadMm.isFinite() || surfaceMadMm <= 2.0) -> QualityGrade.GOOD
+                    (!estErr30cmMm.isFinite() || estErr30cmMm <= MAX_GOOD_EST_ERR_30CM_MM) &&
+                    (!surfaceMadMm.isFinite() || surfaceMadMm <= MAX_GOOD_SURFACE_MAD_MM) &&
+                    (!azimuthSpanDeg.isFinite() || azimuthSpanDeg >= MIN_GOOD_AZIMUTH_SPAN_DEG) &&
+                    (!deskMadMm.isFinite() || deskMadMm <= MAX_GOOD_DESK_MAD_MM) -> QualityGrade.GOOD
                 else -> QualityGrade.FAIR
             }
             SOURCE_VIO_ORBIT -> when {
@@ -117,16 +124,22 @@ class AutoLaserPlane {
 
         /** Human-readable list of weak fit metrics explaining a FAIR or BAD verdict. */
         fun weakReasons(): List<String> {
-            val out = ArrayList<String>(4)
+            val out = ArrayList<String>(6)
             when (source) {
                 SOURCE_VIO_SURFACE -> {
+                    if (azimuthSpanDeg.isFinite() && azimuthSpanDeg < MIN_GOOD_AZIMUTH_SPAN_DEG) {
+                        out += String.format(Locale.US, "rotate %.0f°<%.0f°", azimuthSpanDeg, MIN_GOOD_AZIMUTH_SPAN_DEG)
+                    }
+                    if (deskMadMm.isFinite() && deskMadMm > MAX_GOOD_DESK_MAD_MM) {
+                        out += String.format(Locale.US, "desk ±%.1fmm", deskMadMm)
+                    }
                     if (residualMadMm > 0.9) out += String.format(Locale.US, "MAD %.2fmm", residualMadMm)
                     if (zSpanMm < 200.0) out += String.format(Locale.US, "Z-span %.0fmm<200", zSpanMm)
                     if (activeBins in 1..8) out += "bins $activeBins<9"
                     if (maxBinBiasMm.isFinite() && maxBinBiasMm > 0.8) {
                         out += String.format(Locale.US, "bias %.1fmm", maxBinBiasMm)
                     }
-                    if (estErr30cmMm.isFinite() && estErr30cmMm > 2.0) {
+                    if (estErr30cmMm.isFinite() && estErr30cmMm > MAX_GOOD_EST_ERR_30CM_MM) {
                         out += String.format(Locale.US, "@30cm ±%.1fmm", estErr30cmMm)
                     }
                     if (totalPoints > 0 && inlierFrac < 0.80) {
@@ -135,7 +148,7 @@ class AutoLaserPlane {
                     if (ySpanMm.isFinite() && ySpanMm < 100.0) {
                         out += String.format(Locale.US, "Y-span %.0fmm", ySpanMm)
                     }
-                    if (surfaceMadMm.isFinite() && surfaceMadMm > 2.0) {
+                    if (surfaceMadMm.isFinite() && surfaceMadMm > MAX_GOOD_SURFACE_MAD_MM) {
                         out += String.format(Locale.US, "surf %.1fmm", surfaceMadMm)
                     }
                 }
@@ -258,13 +271,15 @@ class AutoLaserPlane {
             val sigYaw = num("sigma_yaw_deg") ?: Double.NaN
             val sigRoll = num("sigma_roll_deg") ?: Double.NaN
             val est30 = num("est_err_30cm_mm") ?: Double.NaN
+            val azSpan = num("azimuth_span_deg") ?: Double.NaN
+            val deskMad = num("desk_mad_mm") ?: Double.NaN
             val m = PlaneModel(
                 nx = nx, ny = ny, nz = nz, dMm = dMm,
                 residualMadMm = mad, inlierCount = inliers, zSpanMm = zSpan, source = src,
                 totalPoints = totalPts, activeBins = activeBins, framesAccepted = framesAcc,
                 zMinMm = zMin, zMaxMm = zMax, ySpanMm = ySpan, surfaceMadMm = surfMad,
                 maxBinBiasMm = maxBias, sigmaYawDeg = sigYaw, sigmaRollDeg = sigRoll,
-                estErr30cmMm = est30,
+                estErr30cmMm = est30, azimuthSpanDeg = azSpan, deskMadMm = deskMad,
             )
             seedPlane(m)
             lockedPlane
@@ -297,6 +312,8 @@ class AutoLaserPlane {
                 if (p.sigmaYawDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_yaw_deg\": %.4f,\n", p.sigmaYawDeg))
                 if (p.sigmaRollDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_roll_deg\": %.4f,\n", p.sigmaRollDeg))
                 if (p.estErr30cmMm.isFinite()) append(String.format(Locale.US, "  \"est_err_30cm_mm\": %.4f,\n", p.estErr30cmMm))
+                if (p.azimuthSpanDeg.isFinite()) append(String.format(Locale.US, "  \"azimuth_span_deg\": %.2f,\n", p.azimuthSpanDeg))
+                if (p.deskMadMm.isFinite()) append(String.format(Locale.US, "  \"desk_mad_mm\": %.4f,\n", p.deskMadMm))
                 append("  \"quality_grade\": \"${p.qualityGrade().label}\",\n")
                 append("  \"source\": \"${p.source}\"\n")
                 append("}\n")
@@ -721,6 +738,21 @@ class AutoLaserPlane {
         const val SOURCE_STEREO = "stereo"
         const val SOURCE_VIO_ORBIT = "vio_orbit"
         const val SOURCE_VIO_SURFACE = "vio_surface"
+        const val MIN_GOOD_AZIMUTH_SPAN_DEG = 75.0
+        /**
+         * World-space desk triangulation MAD scales by `Z_avg / B ≈ 3.2×` relative to camera-frame
+         * laser plane MAD (`0.9 mm` plane MAD ↔ `~2.8 mm` desk MAD across 17–48 cm).
+         */
+        const val MAX_GOOD_DESK_MAD_MM = 2.8
+        const val MAX_BAD_DESK_MAD_MM = 5.0
+        /**
+         * Worst-case depth error at 30 cm (`hypot(sigmaPerp, maxBinBias) * 300 / B ≈ 4.24×`).
+         * Consistent with `maxBinBiasMm` bounds (`0.8 mm` GOOD / `1.5 mm` BAD) at `B ≈ 70 mm`.
+         */
+        const val MAX_GOOD_EST_ERR_30CM_MM = 3.0
+        const val MAX_BAD_EST_ERR_30CM_MM = 5.0
+        /** Individual 640×480 UW landmark scatter around the flat desk (`N ≈ 100..250` -> plane SE `~0.4 mm`). */
+        const val MAX_GOOD_SURFACE_MAD_MM = 5.0
         /** Max refined multi-view MAD error (mm) allowed before persisting a VIO-orbit self-calibrated plane. */
         const val MAX_TRUSTED_VIO_MAD_MM = 4.5
         private const val UNTRUSTED_VIO_MAD_MM = 6.0

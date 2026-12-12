@@ -53,8 +53,8 @@ class LaserCnnPostProcessorTest {
 
     @Test
     fun gatesOutSpecularBouncesWhileKeepingExactFullResStripeCoords() {
-        val w = LaserCnnNpu.CNN_W
-        val h = LaserCnnNpu.CNN_H
+        val w = 384
+        val h = 288
         val prob = FloatArray(w * h)
 
         // Primary vertical stripe around u_cnn = 160 (u_src = 800) across rows 40..240.
@@ -92,8 +92,8 @@ class LaserCnnPostProcessorTest {
 
     @Test
     fun recoversMissingMatteBlackStripeSegmentOntoExactCapturePlane() {
-        val w = LaserCnnNpu.CNN_W
-        val h = LaserCnnNpu.CNN_H
+        val w = 384
+        val h = 288
         val prob = FloatArray(w * h)
         val excess = FloatArray(w * h)
 
@@ -175,8 +175,8 @@ class LaserCnnPostProcessorTest {
 
     @Test
     fun primaryContourSuppressorKillsOverlappingMirrorBounceButPreservesCleanDepthStep() {
-        val w = LaserCnnNpu.CNN_W
-        val h = LaserCnnNpu.CNN_H
+        val w = 384
+        val h = 288
         val prob = FloatArray(w * h)
 
         // Primary vertical contour with a clean object-edge step: rows 20..140 at x=150, rows 145..260 at x=190.
@@ -212,8 +212,8 @@ class LaserCnnPostProcessorTest {
 
     @Test
     fun physicsExcessRidgeGateKillsMonochromeAndWarmStepEdgesWhileKeepingRealLaserStripe() {
-        val w = LaserCnnNpu.CNN_W
-        val h = LaserCnnNpu.CNN_H
+        val w = 384
+        val h = 288
         val prob = FloatArray(w * h)
         val excess = FloatArray(w * h)
 
@@ -264,8 +264,8 @@ class LaserCnnPostProcessorTest {
 
     @Test
     fun splitGateAndRecoveryKeepsWarmWoodFullResPointsWhileBlockingMonochromeRecovery() {
-        val w = LaserCnnNpu.CNN_W
-        val h = LaserCnnNpu.CNN_H
+        val w = 384
+        val h = 288
         val gateProb = FloatArray(w * h)
         val recoverProb = FloatArray(w * h)
         val excess = FloatArray(w * h)
@@ -301,5 +301,132 @@ class LaserCnnPostProcessorTest {
 
         // Recovery map must have zeroed the monochrome off-stripe edge at x=60!
         assertEquals("Monochrome edge must be zeroed in recovery map", 0.0f, recoverProb[120 * w + 60], 1e-6f)
+    }
+
+    @Test
+    fun fullRes960x720PipelineScalesRidgeGateBounceSuppressionAndRecoveryCleanly() {
+        assertEquals(960, LaserCnnNpu.CNN_W)
+        assertEquals(720, LaserCnnNpu.CNN_H)
+        val w = LaserCnnNpu.CNN_W
+        val h = LaserCnnNpu.CNN_H
+        val intr960 = LaserCnnPostProcessor.IntrinsicsModel(
+            fx = 670.0, fy = 669.0, cx = 480.0, cy = 360.0,
+            srcW = 960, srcH = 720,
+            dist = doubleArrayOf(0.04, -0.05, -0.0002, 0.0008, 0.0),
+        )
+        fun rayPlane960(u: Double, v: Double): FloatArray {
+            val ray = LaserCnnPostProcessor.undistortPixelToRay(u, v, intr960)
+            val z = testPlane.dMm / (testPlane.nx * ray[0] + testPlane.ny * ray[1] + testPlane.nz)
+            return floatArrayOf((ray[0] * z).toFloat(), (ray[1] * z).toFloat(), z.toFloat())
+        }
+
+        val gateProb = FloatArray(w * h)
+        val recoverProb = FloatArray(w * h)
+        val excess = FloatArray(w * h)
+
+        // 1. Real full-res 960x720 wide laser stripe at x=450.3 (sigma = 3.2 px -> FWHM ~7.5 px) across y=80..620.
+        val trueX = 450.3
+        for (y in 80..620) {
+            for (dx in -9..9) {
+                val x = 450 + dx
+                val d = x - trueX
+                val g = exp(-0.5 * d * d / (3.2 * 3.2)).toFloat()
+                gateProb[y * w + x] = exp(-0.5 * d * d / (2.2 * 2.2)).toFloat()
+                excess[y * w + x] = 0.24f * g
+            }
+        }
+        // 2. Bright overlapping mirror bounce at x=540 (rows 150..360) -> must be suppressed!
+        for (y in 150..360) {
+            for (dx in -6..6) {
+                val x = 540 + dx
+                val g = exp(-0.5 * dx * dx / (2.5 * 2.5)).toFloat()
+                gateProb[y * w + x] = maxOf(gateProb[y * w + x], 0.98f * g)
+                excess[y * w + x] = maxOf(excess[y * w + x], 0.30f * g)
+            }
+        }
+        // 3. Warm wooden step edge at x=150 (left x<150 warm wood excess=0.18, right shadow excess=0.0) -> must be zeroed in recovery!
+        for (y in 100..500) {
+            for (x in 50 until 150) excess[y * w + x] = 0.18f
+            gateProb[y * w + 150] = 0.90f
+        }
+
+        LaserCnnPostProcessor.prepareGateAndRecoveryMaps(gateProb, excess, w, h, recoverProb)
+
+        // Wide 960x720 primary stripe survives scaled flankRadiusPx=15, bounce & step edge are killed!
+        assertTrue("Primary stripe must survive gateProb", gateProb[250 * w + 450] > 0.95f)
+        assertTrue("Wide 960x720 stripe must survive scaled excess ridge gate (r=15)", recoverProb[250 * w + 450] > 0.95f)
+        assertEquals("Overlapping mirror bounce must be suppressed", 0.0f, gateProb[250 * w + 540], 1e-6f)
+        assertEquals("Warm wood step edge must be zeroed in recovery map", 0.0f, recoverProb[250 * w + 150], 1e-6f)
+
+        // Full-res gating: real points on rows 80..250 and 401..620 (matte-black gap on 251..400 = 150 rows!) + 50 bounce points.
+        val pts = ArrayList<Float>()
+        val realPts = ArrayList<DoubleArray>()
+        for (y in 80..620) {
+            if (y in 251..400) continue
+            val p = rayPlane960(trueX, y.toDouble())
+            pts.add(p[0]); pts.add(p[1]); pts.add(p[2])
+            realPts += doubleArrayOf(p[0].toDouble(), p[1].toDouble(), p[2].toDouble())
+        }
+        val expectedReal = realPts.size
+        for (i in 0 until 50) {
+            val p = rayPlane960(540.0, 160.0 + i * 3.0)
+            pts.add(p[0]); pts.add(p[1]); pts.add(p[2])
+        }
+
+        val gated = LaserCnnPostProcessor.gateFullResPoints(pts.toFloatArray(), intr960, gateProb, w, h)
+        assertEquals("Should keep all real full-res points and strip all bounce points", expectedReal, gated.keptMm.size / 3)
+
+        val fitted = LaserCnnPostProcessor.fitCaptureLaserPlane(realPts)
+        assertNotNull(fitted)
+        val rec2d = LaserCnnPostProcessor.extractRecoveryPixels(
+            recoverProb, excess, w, h,
+            gated.coveredCols, gated.coveredRows,
+            verifiedCenterX = gated.verifiedCenterX,
+            verifiedCenterY = gated.verifiedCenterY,
+        )
+        assertEquals("Should recover every single 1:1 row across the 150-row matte-black gap", 150, rec2d.size / 2)
+        val rec3d = LaserCnnPostProcessor.triangulateRecoveryPixels(rec2d, intr960, fitted!!, w, h)
+        assertEquals(150, rec3d.size / 3)
+        for (i in 0 until 150) {
+            val uCnn = rec2d[i * 2].toDouble()
+            assertTrue("960x720 subpixel centroid bias too high: $uCnn", abs(uCnn - trueX) < 0.25)
+            val err = abs(testPlane.nx * rec3d[i * 3] + testPlane.ny * rec3d[i * 3 + 1] + testPlane.nz * rec3d[i * 3 + 2] - testPlane.dMm)
+            assertTrue("Recovered 3D point off capture plane by $err mm", err < 0.05)
+        }
+    }
+
+    @Test
+    fun fullRes960x720RecoverySnapsToRawOpticalExcessPeakNotBlurredCnnBlob() {
+        val w = LaserCnnNpu.CNN_W
+        val h = LaserCnnNpu.CNN_H
+        val prob = FloatArray(w * h)
+        val excess = FloatArray(w * h)
+        val trueOpticalX = 420.4
+        // Deliberately shift and broaden the CNN probability blob by +2.2 px while the raw
+        // 960x720 optical excess ridge sits crisply at trueOpticalX = 420.4!
+        for (y in 120..320) {
+            for (dx in -10..10) {
+                val x = 422 + dx
+                val dp = x - (trueOpticalX + 2.2)
+                prob[y * w + x] = exp(-0.5 * dp * dp / (3.8 * 3.8)).toFloat()
+            }
+            for (dx in -5..5) {
+                val x = 420 + dx
+                val de = x - trueOpticalX
+                excess[y * w + x] = 0.20f * exp(-0.5 * de * de / (1.4 * 1.4)).toFloat()
+            }
+        }
+        val rec = LaserCnnPostProcessor.extractRecoveryPixels(
+            prob, excess, w, h,
+            coveredCols = BooleanArray(w),
+            coveredRows = BooleanArray(h),
+        )
+        assertTrue("Expected >= 180 recovered rows, got ${rec.size / 2}", rec.size / 2 >= 180)
+        var meanErr = 0.0
+        for (i in 0 until rec.size / 2) {
+            meanErr += abs(rec[i * 2].toDouble() - trueOpticalX)
+        }
+        meanErr /= (rec.size / 2)
+        assertTrue("Recovery must snap to sharp raw optical peak (<0.20 px), got $meanErr px", meanErr < 0.20)
     }
 }

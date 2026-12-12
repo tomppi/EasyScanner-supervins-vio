@@ -347,9 +347,9 @@ constexpr int STEREO_LK_WIN = 21;  // 960x720 window (~14 px angular equivalent 
 constexpr int STEREO_LK_DEFAULT_LEVELS = 2;  // default maxLevel=2 (3 pyramid levels 0..2); configurable 1..4 live in Settings
 
 void stereoWorkerLoop(VioState *st) {
-  // Runs on BIG_POOL (cpu4..6 on Fold5) during RaCo-C's ~18 ms HTP wait: 3-4x faster than LITTLE
-  // cores (eliminates 20-27 ms vio-vis stalls) while keeping vio-vis isolated on BIG_DEDICATED.
-  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_POOL, "vio-stereo", -4);
+  // Runs on BIG cluster (cpu3..6 on Fold5) during RaCo-C's HTP wait: 3-4x faster than LITTLE
+  // cores while keeping vio-vis completely isolated on dedicated PRIME cpu7.
+  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG, "vio-stereo", -4);
   for (;;) {
     cv::Mat g0, g1;
     {
@@ -1213,8 +1213,18 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
 
   st->cfg = cfg;
   st->frontend.reset(cam);
+  // Live VioLoopCloser uses pure-C++ 64-D XFeat Mutual-NN (< 0.8 ms on LITTLE core) instead of
+  // GPU/XNNPACK LighterGlue, eliminating 42-54 s live vio-loop stalls under 60 Hz camera/OpenGL load
+  // while keeping full QNN-HTP / LighterGlue dedicated to offline OfflineGlobalRacoBa after VIO stops.
   st->loop_closer = std::make_unique<supervins::VioLoopCloser>(
-      sp_loop_lightglue_match, sp_loop_lightglue_ready, cfg.fx);
+      +[](const float * /*kp0*/, const float *desc0, int n0,
+          const float * /*kp1*/, const float *desc1, int n1,
+          int *out_pairs, int max_pairs) -> int {
+        return supervins::OfflineGlobalRacoBa::matchMnn64(
+            desc0, n0, desc1, n1, out_pairs, max_pairs, 0.78f, 0.90f);
+      },
+      +[]() -> int { return 1; },
+      cfg.fx);
   {
     splatlock::CameraModel640 sl_cam;
     sl_cam.fx = cfg.fx; sl_cam.fy = cfg.fy;
@@ -1477,9 +1487,9 @@ static jboolean feedFrameInternal(
   thread_local bool t_vis_pinned = false;
   if (!t_vis_pinned) {
     t_vis_pinned = true;
-    // Dedicated single high-IPC BIG core (e.g. Fold5 cpu3 Cortex-A715): zero CFS preemption
-    // against es-proc/vio-stereo/Ceres and far cooler than FastRPC spin-polling on PRIME cpu7.
-    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_DEDICATED, "vio-vis", -8);
+    // Dedicated PRIME core (e.g. Fold5 cpu7 Cortex-X3 @ 3.36 GHz): zero CFS preemption against
+    // es-proc + 3-thread Rayon laser / vio-stereo on BIG (cpu3..6) and Ceres on LITTLE (cpu0..2).
+    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::PRIME, "vio-vis", -8);
   }
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || st->shutting_down.load(std::memory_order_relaxed) || !std::isfinite(ts)) return JNI_FALSE;
@@ -3944,6 +3954,43 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeDownsampleGray(
   return JNI_TRUE;
 }
 
+/**
+ * Zero-copy direct-ByteBuffer variant of nativeDownsampleGray: reads directly from Camera2's
+ * native Y plane (e.g. 4080x3060 = 12.5 MB) and writes the NEON-downsampled 960x720 (691 KB)
+ * grayscale frame straight into a Java pool, avoiding 100 MB+ heap pools and full-res copies.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeDownsampleGrayBuffer(
+    JNIEnv *env, jclass,
+    jobject srcBufJ, jint srcStride, jint srcW, jint srcH,
+    jbyteArray dstJ, jint dstW, jint dstH) {
+  if (!srcBufJ || !dstJ || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || srcStride < srcW) {
+    return JNI_FALSE;
+  }
+  void *rawSrc = env->GetDirectBufferAddress(srcBufJ);
+  const jlong srcCap = env->GetDirectBufferCapacity(srcBufJ);
+  const jsize dstLen = env->GetArrayLength(dstJ);
+  const int64_t needSrc = (int64_t)(srcH - 1) * srcStride + srcW;
+  const int64_t needDst = (int64_t)dstW * dstH;
+  if (!rawSrc || srcCap < needSrc || dstLen < needDst) return JNI_FALSE;
+
+  jbyte *dstPtr = static_cast<jbyte *>(env->GetPrimitiveArrayCritical(dstJ, nullptr));
+  if (!dstPtr) return JNI_FALSE;
+
+  const cv::Mat srcMat(srcH, srcW, CV_8UC1, reinterpret_cast<uint8_t *>(rawSrc), (size_t)srcStride);
+  cv::Mat dstMat(dstH, dstW, CV_8UC1, reinterpret_cast<uint8_t *>(dstPtr), (size_t)dstW);
+  if (srcW == dstW && srcH == dstH) {
+    srcMat.copyTo(dstMat);
+  } else if (srcW >= dstW * 2 && srcH >= dstH * 2) {
+    cv::resize(srcMat, dstMat, cv::Size(dstW, dstH), 0.0, 0.0, cv::INTER_AREA);
+  } else {
+    cv::resize(srcMat, dstMat, cv::Size(dstW, dstH), 0.0, 0.0, cv::INTER_LINEAR);
+  }
+
+  env->ReleasePrimitiveArrayCritical(dstJ, dstPtr, 0);
+  return JNI_TRUE;
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToPrime(
     JNIEnv *env, jclass, jstring tagJ) {
@@ -3952,6 +3999,16 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToPrime(
   if (raw) env->ReleaseStringUTFChars(tagJ, raw);
   // Keep caller's existing Android HandlerThread priority (nice_val = 0 leaves priority unchanged).
   return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::PRIME, tag.c_str(), 0);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToBig(
+    JNIEnv *env, jclass, jstring tagJ) {
+  const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
+  const std::string tag = raw ? raw : "big";
+  if (raw) env->ReleaseStringUTFChars(tagJ, raw);
+  // Keep caller's existing Android HandlerThread priority (nice_val = 0 leaves priority unchanged).
+  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG, tag.c_str(), 0);
 }
 
 extern "C" JNIEXPORT jint JNICALL

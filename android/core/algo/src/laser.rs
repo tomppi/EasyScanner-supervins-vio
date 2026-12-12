@@ -375,6 +375,10 @@ pub struct LaserDetector {
     /// Per-row dirty `[lo, hi)` column span in `resp` from the previous frame,
     /// so we clear only pixels actually written rather than zeroing megabytes of DRAM.
     row_dirty: Vec<(u32, u32)>,
+    /// Reusable coarse 64-bucket horizontal activity bitmask per 16-row strip (1.5 KB at 4080x3060)
+    /// used on >3.5 MP frames to skip empty background regions before full-res chroma upsampling.
+    coarse_raw: Vec<u64>,
+    coarse_masks: Vec<u64>,
     row_peaks: Vec<LinePeaks>,
     col_peaks: Vec<LinePeaks>,
     bands: Vec<Band>,
@@ -453,9 +457,13 @@ impl LaserDetector {
         self.row_peaks.resize(h, LinePeaks::default());
         self.col_peaks.resize(w, LinePeaks::default());
         INIT_LASER_RAYON.call_once(|| {
-            // Cap Rayon workers to 3 cores so 60 Hz laser extraction never starves SuperVINS
-            // Ceres optimization, Camera2 HAL, or 480 Hz IMU ingestion on mobile SoCs.
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(3).build_global();
+            // Cap Rayon workers to 3 cores on the BIG cluster (inheriting es-proc's BIG affinity)
+            // so 60 Hz laser extraction runs in true 3-way parallel with 1 BIG core free for
+            // es-proc wakeup / vio-stereo and never touches vio-vis (PRIME) or Ceres (LITTLE).
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .thread_name(|i| format!("es-laser-{i}"))
+                .build_global();
         });
         let rows = y1 - y0;
         let n_bands = rayon::current_num_threads().min(rows.div_ceil(32)).max(1);
@@ -489,9 +497,184 @@ impl LaserDetector {
         } else {
             (128 * 4, 384 * 4)
         };
-        let halo_r = (win * 2).clamp(5, 10);
+        let hi_scale = (w.max(h) as f32 / 1920.0).max(1.0);
+        let halo_r = (win * 2).clamp(5, (10.0 * hi_scale).round() as usize);
         let halo_min = p.thresh.max(70);
         let max_plat_r = (win * 2).max(12);
+
+        // ── coarse-to-fine 4K chroma pre-filter (>3.5 MP): lossless criss-cross chroma probe ──
+        // On 4000x3000 / 4080x3060 frames, probes every 4th chroma row across all columns
+        // (catches any 1-px vertical/diagonal stripe >= 8 px tall) and every 4th chroma column
+        // across all rows (catches any 1-px horizontal/diagonal stripe >= 8 px wide) using the
+        // exact convex chroma inequality, producing a 64-bucket bitmask per 16-row strip (1.5 KB).
+        let use_coarse = roi.area() >= 600_000 && w >= 1920;
+        let bucket_w = w.div_ceil(64).max(1);
+        let n_strips = h.div_ceil(16);
+        let mut coarse_any = true;
+        if use_coarse {
+            self.coarse_raw.clear();
+            self.coarse_raw.resize(n_strips, 0);
+            self.coarse_masks.clear();
+            self.coarse_masks.resize(n_strips, 0);
+            let red_cut1: u16 = red_cut4 >> 2;
+            let grn_v_cut1: u16 = grn_v_cut4 >> 2;
+            let grn_s_cut1: u16 = grn_s_cut4 >> 2;
+            let ps = f.uv_pixel_stride;
+            let s0 = y0 >> 4;
+            let s1 = ((y1 - 1) >> 4).min(n_strips - 1);
+            let strip_chunk = (s1 - s0 + 1).div_ceil(n_bands).max(1);
+            self.coarse_raw[s0..=s1]
+                .par_chunks_mut(strip_chunk)
+                .enumerate()
+                .for_each(|(bi, out_chunk)| {
+                    let sb0 = s0 + bi * strip_chunk;
+                    for (si, out_m) in out_chunk.iter_mut().enumerate() {
+                        let strip = sb0 + si;
+                        let ly_start = (strip << 4).max(y0);
+                        let ly_end = ((strip + 1) << 4).min(y1);
+                        if ly_end <= ly_start {
+                            continue;
+                        }
+                        let cy_start = (ly_start >> 1).min(ch - 1);
+                        let cy_end = ((ly_end - 1) >> 1).min(ch - 1);
+                        let mut m = 0u64;
+                        for cy in cy_start..=cy_end {
+                            let y_even = (cy << 1).max(ly_start);
+                            let y_odd = ((cy << 1) + 1).min(ly_end - 1);
+                            let (a0, a1) = roi.spans[y_even - roi.y0];
+                            let (b0, b1) = roi.spans[y_odd - roi.y0];
+                            let rx0 = (a0.min(b0) as usize).min(w);
+                            let rx1 = (a1.max(b1) as usize).min(w);
+                            if rx1 <= rx0 {
+                                continue;
+                            }
+                            let cx0 = (rx0 >> 1).min(cw - 1);
+                            let cx1 = ((rx1 - 1) >> 1).min(cw - 1);
+                            let row_off = cy * f.uv_stride;
+                            let u_row = &f.u[row_off..=row_off + cx1 * ps];
+                            let v_row = &f.v[row_off..=row_off + cx1 * ps];
+                            let y_row0 = &f.y[y_even * f.y_stride..y_even * f.y_stride + w];
+                            let y_row1 = &f.y[y_odd * f.y_stride..y_odd * f.y_stride + w];
+                            let step = if (cy & 3) == 0 { 1usize } else { 4usize };
+                            let mut cx = cx0;
+                            if is_red {
+                                if ps == 2 {
+                                    while cx <= cx1 {
+                                        let o = cx << 1;
+                                        let uu = u_row[o] as u16;
+                                        let vv = v_row[o] as u16;
+                                        if 6 * vv + uu > red_cut1 {
+                                            let cb = uu as i32 - 128;
+                                            let cr = vv as i32 - 128;
+                                            let skip_warm = if 2907 * cr + 4058 * cb <= -5_120
+                                                && 183 * cr + 542 * cb <= -1_024
+                                            {
+                                                let y_clamp = (((-454 * cb + 255) >> 8) + 2).clamp(1, 254) as u8;
+                                                let lx0 = cx << 1;
+                                                let lx1 = (lx0 + 1).min(w - 1);
+                                                y_row0[lx0] >= y_clamp
+                                                    && y_row0[lx1] >= y_clamp
+                                                    && y_row1[lx0] >= y_clamp
+                                                    && y_row1[lx1] >= y_clamp
+                                            } else {
+                                                false
+                                            };
+                                            if !skip_warm {
+                                                let b = ((cx << 1) / bucket_w).min(63);
+                                                m |= 1u64 << b;
+                                            }
+                                        }
+                                        cx += step;
+                                    }
+                                } else {
+                                    while cx <= cx1 {
+                                        let o = cx * ps;
+                                        let uu = u_row[o] as u16;
+                                        let vv = v_row[o] as u16;
+                                        if 6 * vv + uu > red_cut1 {
+                                            let cb = uu as i32 - 128;
+                                            let cr = vv as i32 - 128;
+                                            let skip_warm = if 2907 * cr + 4058 * cb <= -5_120
+                                                && 183 * cr + 542 * cb <= -1_024
+                                            {
+                                                let y_clamp = (((-454 * cb + 255) >> 8) + 2).clamp(1, 254) as u8;
+                                                let lx0 = cx << 1;
+                                                let lx1 = (lx0 + 1).min(w - 1);
+                                                y_row0[lx0] >= y_clamp
+                                                    && y_row0[lx1] >= y_clamp
+                                                    && y_row1[lx0] >= y_clamp
+                                                    && y_row1[lx1] >= y_clamp
+                                            } else {
+                                                false
+                                            };
+                                            if !skip_warm {
+                                                let b = ((cx << 1) / bucket_w).min(63);
+                                                m |= 1u64 << b;
+                                            }
+                                        }
+                                        cx += step;
+                                    }
+                                }
+                            } else if ps == 2 {
+                                while cx <= cx1 {
+                                    let o = cx << 1;
+                                    let vv = v_row[o] as u16;
+                                    let uu = u_row[o] as u16;
+                                    if vv < grn_v_cut1 || 2 * vv + uu < grn_s_cut1 {
+                                        let b = ((cx << 1) / bucket_w).min(63);
+                                        m |= 1u64 << b;
+                                    }
+                                    cx += step;
+                                }
+                            } else {
+                                while cx <= cx1 {
+                                    let o = cx * ps;
+                                    let vv = v_row[o] as u16;
+                                    let uu = u_row[o] as u16;
+                                    if vv < grn_v_cut1 || 2 * vv + uu < grn_s_cut1 {
+                                        let b = ((cx << 1) / bucket_w).min(63);
+                                        m |= 1u64 << b;
+                                    }
+                                    cx += step;
+                                }
+                            }
+                        }
+                        *out_m = m;
+                    }
+                });
+            let pad_b = ((halo_r + win + 4).div_ceil(bucket_w)).clamp(1, 4);
+            let pad_s = (halo_r + 8).div_ceil(16).clamp(1, 3);
+            let mut any_bits = 0u64;
+            for s in s0..=s1 {
+                let raw = self.coarse_raw[s];
+                if raw == 0 {
+                    continue;
+                }
+                let mut dil = raw;
+                for d in 1..=pad_b {
+                    dil |= (raw << d) | (raw >> d);
+                }
+                any_bits |= dil;
+                let lo = s.saturating_sub(pad_s);
+                let hi = (s + pad_s).min(n_strips - 1);
+                for ds in lo..=hi {
+                    self.coarse_masks[ds] |= dil;
+                }
+            }
+            coarse_any = any_bits != 0;
+        }
+        if !coarse_any {
+            // Still clear any leftover dirty spans inside y0..y1 so resp stays clean.
+            for y in y0..y1 {
+                let (lo, hi) = self.row_dirty[y];
+                if lo < hi {
+                    self.resp[y * w + lo as usize..y * w + hi as usize].fill(0);
+                    self.row_dirty[y] = (0, 0);
+                }
+            }
+            return false;
+        }
+        let coarse_masks_ref: &[u64] = if use_coarse { &self.coarse_masks } else { &[] };
 
         // ── pass 1 (parallel by row bands): response map, per-band column
         //    peaks + vertical spans, histogram, and Top-3 row-axis peaks + FWHM. ──
@@ -536,65 +719,138 @@ impl LaserDetector {
                     if sx1 <= sx0 {
                         continue;
                     }
+                    let row_coarse_mask = if use_coarse {
+                        let m = coarse_masks_ref[y >> 4];
+                        if m == 0 {
+                            continue;
+                        }
+                        m
+                    } else {
+                        u64::MAX
+                    };
                     // vertical half of the triangle filter: 3/4 own chroma row,
                     // 1/4 the neighbour on this luma row's side
                     let cy = (y >> 1).min(ch - 1);
                     let cyn = if y & 1 == 0 { cy.saturating_sub(1) } else { (cy + 1).min(ch - 1) };
                     let (r0, r1) = (cy * f.uv_stride, cyn * f.uv_stride);
-                    let c0 = (sx0 >> 1).min(cw - 1).saturating_sub(1);
-                    let c1 = (((sx1 - 1) >> 1) + 1).min(cw - 1);
-                    let mut row_has_cand = false;
-                    let u_r0 = &f.u[r0..=r0 + c1 * ps];
-                    let u_r1 = &f.u[r1..=r1 + c1 * ps];
-                    let v_r0 = &f.v[r0..=r0 + c1 * ps];
-                    let v_r1 = &f.v[r1..=r1 + c1 * ps];
-                    if is_red {
-                        if ps == 2 {
+                    let y_row = &f.y[y * f.y_stride..y * f.y_stride + w];
+                    let (mut best, mut best_x) = (0u8, 0usize);
+                    let mut dirty_lo = w as u32;
+                    let mut dirty_hi = 0u32;
+
+                    // Process either the whole row span [sx0..sx1) (<=3.5 MP) or only active
+                    // 64-bucket runs from the coarse 4K chroma pre-filter.
+                    let mut rem_mask = row_coarse_mask;
+                    while rem_mask != 0 {
+                        let (run_sx0, run_sx1) = if use_coarse {
+                            let b0 = rem_mask.trailing_zeros() as usize;
+                            let shifted = rem_mask >> b0;
+                            let run_bits = (!shifted).trailing_zeros() as usize;
+                            let b1 = (b0 + run_bits).min(64);
+                            if b1 >= 64 {
+                                rem_mask = 0;
+                            } else {
+                                rem_mask &= !0u64 << b1;
+                            }
+                            let rx0 = (b0 * bucket_w).max(sx0);
+                            let rx1 = (b1 * bucket_w).min(sx1);
+                            if rx1 <= rx0 {
+                                continue;
+                            }
+                            (rx0, rx1)
+                        } else {
+                            rem_mask = 0;
+                            (sx0, sx1)
+                        };
+                        let c0 = (run_sx0 >> 1).min(cw - 1).saturating_sub(1);
+                        let c1 = (((run_sx1 - 1) >> 1) + 1).min(cw - 1);
+                        let mut row_has_cand = false;
+                        let u_r0 = &f.u[r0..=r0 + c1 * ps];
+                        let u_r1 = &f.u[r1..=r1 + c1 * ps];
+                        let v_r0 = &f.v[r0..=r0 + c1 * ps];
+                        let v_r1 = &f.v[r1..=r1 + c1 * ps];
+                        if is_red {
+                            if ps == 2 {
+                                for cx in c0..=c1 {
+                                    let o = cx << 1;
+                                    let u4 = 3 * u_r0[o] as u16 + u_r1[o] as u16;
+                                    let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
+                                    band.u4[cx] = u4;
+                                    band.v4[cx] = v4;
+                                    if 6 * v4 + u4 <= red_cut4 {
+                                        band.cand[cx] = 0;
+                                    } else {
+                                        let cb4 = u4 as i32 - 512;
+                                        let cr4 = v4 as i32 - 512;
+                                        if 2907 * cr4 + 4058 * cb4 <= -20_480
+                                            && 183 * cr4 + 542 * cb4 <= -4_096
+                                        {
+                                            // Warm orange/wood/yellow convex half-space: response is
+                                            // mathematically 0 whenever B is unclamped (Y >= y_clamp).
+                                            let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
+                                            band.cand[cx] = y_clamp;
+                                        } else {
+                                            band.cand[cx] = 255;
+                                        }
+                                        row_has_cand = true;
+                                    }
+                                }
+                            } else if ps == 1 {
+                                for cx in c0..=c1 {
+                                    let u4 = 3 * u_r0[cx] as u16 + u_r1[cx] as u16;
+                                    let v4 = 3 * v_r0[cx] as u16 + v_r1[cx] as u16;
+                                    band.u4[cx] = u4;
+                                    band.v4[cx] = v4;
+                                    if 6 * v4 + u4 <= red_cut4 {
+                                        band.cand[cx] = 0;
+                                    } else {
+                                        let cb4 = u4 as i32 - 512;
+                                        let cr4 = v4 as i32 - 512;
+                                        if 2907 * cr4 + 4058 * cb4 <= -20_480
+                                            && 183 * cr4 + 542 * cb4 <= -4_096
+                                        {
+                                            let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
+                                            band.cand[cx] = y_clamp;
+                                        } else {
+                                            band.cand[cx] = 255;
+                                        }
+                                        row_has_cand = true;
+                                    }
+                                }
+                            } else {
+                                for cx in c0..=c1 {
+                                    let o = cx * ps;
+                                    let u4 = 3 * u_r0[o] as u16 + u_r1[o] as u16;
+                                    let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
+                                    band.u4[cx] = u4;
+                                    band.v4[cx] = v4;
+                                    if 6 * v4 + u4 <= red_cut4 {
+                                        band.cand[cx] = 0;
+                                    } else {
+                                        let cb4 = u4 as i32 - 512;
+                                        let cr4 = v4 as i32 - 512;
+                                        if 2907 * cr4 + 4058 * cb4 <= -20_480
+                                            && 183 * cr4 + 542 * cb4 <= -4_096
+                                        {
+                                            let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
+                                            band.cand[cx] = y_clamp;
+                                        } else {
+                                            band.cand[cx] = 255;
+                                        }
+                                        row_has_cand = true;
+                                    }
+                                }
+                            }
+                        } else if ps == 2 {
                             for cx in c0..=c1 {
                                 let o = cx << 1;
                                 let u4 = 3 * u_r0[o] as u16 + u_r1[o] as u16;
                                 let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
                                 band.u4[cx] = u4;
                                 band.v4[cx] = v4;
-                                if 6 * v4 + u4 <= red_cut4 {
-                                    band.cand[cx] = 0;
-                                } else {
-                                    let cb4 = u4 as i32 - 512;
-                                    let cr4 = v4 as i32 - 512;
-                                    if 2907 * cr4 + 4058 * cb4 <= -20_480
-                                        && 183 * cr4 + 542 * cb4 <= -4_096
-                                    {
-                                        // Warm orange/wood/yellow convex half-space: response is
-                                        // mathematically 0 whenever B is unclamped (Y >= y_clamp).
-                                        let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
-                                        band.cand[cx] = y_clamp;
-                                    } else {
-                                        band.cand[cx] = 255;
-                                    }
-                                    row_has_cand = true;
-                                }
-                            }
-                        } else if ps == 1 {
-                            for cx in c0..=c1 {
-                                let u4 = 3 * u_r0[cx] as u16 + u_r1[cx] as u16;
-                                let v4 = 3 * v_r0[cx] as u16 + v_r1[cx] as u16;
-                                band.u4[cx] = u4;
-                                band.v4[cx] = v4;
-                                if 6 * v4 + u4 <= red_cut4 {
-                                    band.cand[cx] = 0;
-                                } else {
-                                    let cb4 = u4 as i32 - 512;
-                                    let cr4 = v4 as i32 - 512;
-                                    if 2907 * cr4 + 4058 * cb4 <= -20_480
-                                        && 183 * cr4 + 542 * cb4 <= -4_096
-                                    {
-                                        let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
-                                        band.cand[cx] = y_clamp;
-                                    } else {
-                                        band.cand[cx] = 255;
-                                    }
-                                    row_has_cand = true;
-                                }
+                                let ok = v4 < grn_v_cut4 || 2 * v4 + u4 < grn_s_cut4;
+                                band.cand[cx] = if ok { 255 } else { 0 };
+                                row_has_cand |= ok;
                             }
                         } else {
                             for cx in c0..=c1 {
@@ -603,173 +859,135 @@ impl LaserDetector {
                                 let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
                                 band.u4[cx] = u4;
                                 band.v4[cx] = v4;
-                                if 6 * v4 + u4 <= red_cut4 {
-                                    band.cand[cx] = 0;
-                                } else {
-                                    let cb4 = u4 as i32 - 512;
-                                    let cr4 = v4 as i32 - 512;
-                                    if 2907 * cr4 + 4058 * cb4 <= -20_480
-                                        && 183 * cr4 + 542 * cb4 <= -4_096
-                                    {
-                                        let y_clamp = (((-454 * cb4 + 1023) >> 10) + 2).clamp(1, 254) as u8;
-                                        band.cand[cx] = y_clamp;
-                                    } else {
-                                        band.cand[cx] = 255;
-                                    }
-                                    row_has_cand = true;
-                                }
+                                let ok = v4 < grn_v_cut4 || 2 * v4 + u4 < grn_s_cut4;
+                                band.cand[cx] = if ok { 255 } else { 0 };
+                                row_has_cand |= ok;
                             }
                         }
-                    } else if ps == 2 {
-                        for cx in c0..=c1 {
-                            let o = cx << 1;
-                            let u4 = 3 * u_r0[o] as u16 + u_r1[o] as u16;
-                            let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
-                            band.u4[cx] = u4;
-                            band.v4[cx] = v4;
-                            let ok = v4 < grn_v_cut4 || 2 * v4 + u4 < grn_s_cut4;
-                            band.cand[cx] = if ok { 255 } else { 0 };
-                            row_has_cand |= ok;
-                        }
-                    } else {
-                        for cx in c0..=c1 {
-                            let o = cx * ps;
-                            let u4 = 3 * u_r0[o] as u16 + u_r1[o] as u16;
-                            let v4 = 3 * v_r0[o] as u16 + v_r1[o] as u16;
-                            band.u4[cx] = u4;
-                            band.v4[cx] = v4;
-                            let ok = v4 < grn_v_cut4 || 2 * v4 + u4 < grn_s_cut4;
-                            band.cand[cx] = if ok { 255 } else { 0 };
-                            row_has_cand |= ok;
-                        }
-                    }
-                    if !row_has_cand {
-                        continue;
-                    }
-                    let y_row = &f.y[y * f.y_stride..y * f.y_stride + w];
-                    let (mut best, mut best_x) = (0u8, 0usize);
-                    let mut dirty_lo = w as u32;
-                    let mut dirty_hi = 0u32;
-                    let cx_start = (sx0 >> 1).min(cw - 1);
-                    let cx_end = ((sx1 - 1) >> 1).min(cw - 1);
-                    for cx in cx_start..=cx_end {
-                        let c_cur = band.cand[cx];
-                        let cx_l = cx.saturating_sub(1);
-                        let cx_r = (cx + 1).min(cw - 1);
-                        let c_l = band.cand[cx_l];
-                        let c_r = band.cand[cx_r];
-                        if (c_cur | c_l | c_r) == 0 {
+                        if !row_has_cand {
                             continue;
                         }
-                        let x0 = cx << 1;
-                        if x0 >= sx0 && x0 < sx1 && (c_cur | c_l) != 0 {
-                            let yv_u8 = y_row[x0];
-                            if c_cur > 0 && c_cur < 255 && c_l > 0 && c_l < 255 && yv_u8 >= c_cur.max(c_l) {
-                                // Both chroma neighbours lie in the warm-orange/wood convex
-                                // half-space and B is unclamped -> response is guaranteed 0.
-                            } else {
-                                let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_l] as i32;
-                                let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_l] as i32;
-                                let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                                let yv = yv_u8 as i32;
-                                let v = response(
-                                    (yv + ar).clamp(0, 255),
-                                    (yv + ag).clamp(0, 255),
-                                    (yv + ab).clamp(0, 255),
-                                    color,
-                                    min_sat,
-                                );
-                                if v != 0 {
-                                    row_out[x0] = v;
-                                    let xu = x0 as u32;
-                                    if xu < dirty_lo { dirty_lo = xu; }
-                                    if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                    band.hist[v as usize] += 1;
-                                    if v > best {
-                                        best = v;
-                                        best_x = x0;
-                                    }
-                                    if yu < band.col_y_lo[x0] { band.col_y_lo[x0] = yu; }
-                                    if yu + 1 > band.col_y_hi[x0] { band.col_y_hi[x0] = yu + 1; }
-                                    if v > band.col_val[x0] {
-                                        band.col_val[x0] = v;
-                                        band.col_row[x0] = yu;
-                                    }
-                                }
-                            }
-                        }
-                        let x1 = x0 + 1;
-                        if x1 >= sx0 && x1 < sx1 && (c_cur | c_r) != 0 {
-                            let yv_u8 = y_row[x1];
-                            if c_cur > 0 && c_cur < 255 && c_r > 0 && c_r < 255 && yv_u8 >= c_cur.max(c_r) {
-                                // Both chroma neighbours lie in the warm-orange/wood convex
-                                // half-space and B is unclamped -> response is guaranteed 0.
-                            } else {
-                                let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_r] as i32;
-                                let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_r] as i32;
-                                let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                                let yv = yv_u8 as i32;
-                                let v = response(
-                                    (yv + ar).clamp(0, 255),
-                                    (yv + ag).clamp(0, 255),
-                                    (yv + ab).clamp(0, 255),
-                                    color,
-                                    min_sat,
-                                );
-                                if v != 0 {
-                                    row_out[x1] = v;
-                                    let xu = x1 as u32;
-                                    if xu < dirty_lo { dirty_lo = xu; }
-                                    if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                    band.hist[v as usize] += 1;
-                                    if v > best {
-                                        best = v;
-                                        best_x = x1;
-                                    }
-                                    if yu < band.col_y_lo[x1] { band.col_y_lo[x1] = yu; }
-                                    if yu + 1 > band.col_y_hi[x1] { band.col_y_hi[x1] = yu + 1; }
-                                    if v > band.col_val[x1] {
-                                        band.col_val[x1] = v;
-                                        band.col_row[x1] = yu;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Handle any trailing odd-width pixel past 2*cw.
-                    if sx1 > (cw << 1) {
-                        let cx = cw - 1;
-                        for x in (cw << 1).max(sx0)..sx1 {
-                            let nx = if x & 1 == 0 { cx.saturating_sub(1) } else { cx };
-                            if (band.cand[cx] | band.cand[nx]) == 0 {
+                        let cx_start = (run_sx0 >> 1).min(cw - 1);
+                        let cx_end = ((run_sx1 - 1) >> 1).min(cw - 1);
+                        for cx in cx_start..=cx_end {
+                            let c_cur = band.cand[cx];
+                            let cx_l = cx.saturating_sub(1);
+                            let cx_r = (cx + 1).min(cw - 1);
+                            let c_l = band.cand[cx_l];
+                            let c_r = band.cand[cx_r];
+                            if (c_cur | c_l | c_r) == 0 {
                                 continue;
                             }
-                            let u16 = 3 * band.u4[cx] as i32 + band.u4[nx] as i32;
-                            let v16 = 3 * band.v4[cx] as i32 + band.v4[nx] as i32;
-                            let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                            let yv = y_row[x] as i32;
-                            let v = response(
-                                (yv + ar).clamp(0, 255),
-                                (yv + ag).clamp(0, 255),
-                                (yv + ab).clamp(0, 255),
-                                color,
-                                min_sat,
-                            );
-                            if v != 0 {
-                                row_out[x] = v;
-                                let xu = x as u32;
-                                if xu < dirty_lo { dirty_lo = xu; }
-                                if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                band.hist[v as usize] += 1;
-                                if v > best {
-                                    best = v;
-                                    best_x = x;
+                            let x0 = cx << 1;
+                            if x0 >= run_sx0 && x0 < run_sx1 && (c_cur | c_l) != 0 {
+                                let yv_u8 = y_row[x0];
+                                if c_cur > 0 && c_cur < 255 && c_l > 0 && c_l < 255 && yv_u8 >= c_cur.max(c_l) {
+                                    // Both chroma neighbours lie in the warm-orange/wood convex
+                                    // half-space and B is unclamped -> response is guaranteed 0.
+                                } else {
+                                    let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_l] as i32;
+                                    let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_l] as i32;
+                                    let (ar, ag, ab) = chroma_offsets_16(u16, v16);
+                                    let yv = yv_u8 as i32;
+                                    let v = response(
+                                        (yv + ar).clamp(0, 255),
+                                        (yv + ag).clamp(0, 255),
+                                        (yv + ab).clamp(0, 255),
+                                        color,
+                                        min_sat,
+                                    );
+                                    if v != 0 {
+                                        row_out[x0] = v;
+                                        let xu = x0 as u32;
+                                        if xu < dirty_lo { dirty_lo = xu; }
+                                        if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
+                                        band.hist[v as usize] += 1;
+                                        if v > best {
+                                            best = v;
+                                            best_x = x0;
+                                        }
+                                        if yu < band.col_y_lo[x0] { band.col_y_lo[x0] = yu; }
+                                        if yu + 1 > band.col_y_hi[x0] { band.col_y_hi[x0] = yu + 1; }
+                                        if v > band.col_val[x0] {
+                                            band.col_val[x0] = v;
+                                            band.col_row[x0] = yu;
+                                        }
+                                    }
                                 }
-                                if yu < band.col_y_lo[x] { band.col_y_lo[x] = yu; }
-                                if yu + 1 > band.col_y_hi[x] { band.col_y_hi[x] = yu + 1; }
-                                if v > band.col_val[x] {
-                                    band.col_val[x] = v;
-                                    band.col_row[x] = yu;
+                            }
+                            let x1 = x0 + 1;
+                            if x1 >= run_sx0 && x1 < run_sx1 && (c_cur | c_r) != 0 {
+                                let yv_u8 = y_row[x1];
+                                if c_cur > 0 && c_cur < 255 && c_r > 0 && c_r < 255 && yv_u8 >= c_cur.max(c_r) {
+                                    // Both chroma neighbours lie in the warm-orange/wood convex
+                                    // half-space and B is unclamped -> response is guaranteed 0.
+                                } else {
+                                    let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_r] as i32;
+                                    let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_r] as i32;
+                                    let (ar, ag, ab) = chroma_offsets_16(u16, v16);
+                                    let yv = yv_u8 as i32;
+                                    let v = response(
+                                        (yv + ar).clamp(0, 255),
+                                        (yv + ag).clamp(0, 255),
+                                        (yv + ab).clamp(0, 255),
+                                        color,
+                                        min_sat,
+                                    );
+                                    if v != 0 {
+                                        row_out[x1] = v;
+                                        let xu = x1 as u32;
+                                        if xu < dirty_lo { dirty_lo = xu; }
+                                        if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
+                                        band.hist[v as usize] += 1;
+                                        if v > best {
+                                            best = v;
+                                            best_x = x1;
+                                        }
+                                        if yu < band.col_y_lo[x1] { band.col_y_lo[x1] = yu; }
+                                        if yu + 1 > band.col_y_hi[x1] { band.col_y_hi[x1] = yu + 1; }
+                                        if v > band.col_val[x1] {
+                                            band.col_val[x1] = v;
+                                            band.col_row[x1] = yu;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Handle any trailing odd-width pixel past 2*cw.
+                        if run_sx1 > (cw << 1) {
+                            let cx = cw - 1;
+                            for x in (cw << 1).max(run_sx0)..run_sx1 {
+                                let nx = if x & 1 == 0 { cx.saturating_sub(1) } else { cx };
+                                if (band.cand[cx] | band.cand[nx]) == 0 {
+                                    continue;
+                                }
+                                let u16 = 3 * band.u4[cx] as i32 + band.u4[nx] as i32;
+                                let v16 = 3 * band.v4[cx] as i32 + band.v4[nx] as i32;
+                                let (ar, ag, ab) = chroma_offsets_16(u16, v16);
+                                let yv = y_row[x] as i32;
+                                let v = response(
+                                    (yv + ar).clamp(0, 255),
+                                    (yv + ag).clamp(0, 255),
+                                    (yv + ab).clamp(0, 255),
+                                    color,
+                                    min_sat,
+                                );
+                                if v != 0 {
+                                    row_out[x] = v;
+                                    let xu = x as u32;
+                                    if xu < dirty_lo { dirty_lo = xu; }
+                                    if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
+                                    band.hist[v as usize] += 1;
+                                    if v > best {
+                                        best = v;
+                                        best_x = x;
+                                    }
+                                    if yu < band.col_y_lo[x] { band.col_y_lo[x] = yu; }
+                                    if yu + 1 > band.col_y_hi[x] { band.col_y_hi[x] = yu + 1; }
+                                    if v > band.col_val[x] {
+                                        band.col_val[x] = v;
+                                        band.col_row[x] = yu;
+                                    }
                                 }
                             }
                         }
@@ -1398,8 +1616,8 @@ impl LaserDetector {
             out.push(*pt);
             self.out_fwhm.push(fw);
         }
-        let base_sigma = (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.0);
-        refine_steger_hessian_adaptive(&self.resp, w, h, out, &self.out_fwhm, base_sigma);
+        let base_sigma = (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.0 * hi_scale.sqrt());
+        refine_steger_hessian_adaptive(&self.resp, w, h, out, &self.out_fwhm, base_sigma, hi_scale);
         true
     }
 }
@@ -1408,23 +1626,23 @@ impl LaserDetector {
 struct StegerKernel {
     rad: usize,
     klen: usize,
-    g0: [f32; 17],
-    g1: [f32; 17],
-    g2: [f32; 17],
+    g0: [f32; 25],
+    g1: [f32; 25],
+    g2: [f32; 25],
 }
 
 impl StegerKernel {
     fn new(sigma: f32) -> Self {
-        let s = sigma.clamp(0.9, 3.2);
-        let rad = ((2.5 * s).ceil() as usize).clamp(2, 8);
+        let s = sigma.clamp(0.9, 4.6);
+        let rad = ((2.5 * s).ceil() as usize).clamp(2, 12);
         let klen = 2 * rad + 1;
         let inv2s2 = 1.0f32 / (2.0 * s * s);
         let inv_s2 = 1.0f32 / (s * s);
         let inv_s4 = inv_s2 * inv_s2;
 
-        let mut g0 = [0.0f32; 17];
-        let mut g1 = [0.0f32; 17];
-        let mut g2 = [0.0f32; 17];
+        let mut g0 = [0.0f32; 25];
+        let mut g1 = [0.0f32; 25];
+        let mut g2 = [0.0f32; 25];
         let mut sum0 = 0.0f32;
         for i in 0..klen {
             let x = i as f32 - rad as f32;
@@ -1463,19 +1681,25 @@ fn refine_steger_hessian_adaptive(
     pts: &mut [[f32; 2]],
     fwhms: &[f32],
     base_sigma: f32,
+    hi_scale: f32,
 ) {
+    let sc = hi_scale.clamp(1.0, 2.2);
     let kernels = [
-        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 1.5)),
-        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 2.3)),
-        StegerKernel::new((base_sigma * 2.15).clamp(2.3, 3.2)),
+        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 1.5 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 2.3 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 2.15).clamp(2.3, (3.2 * sc.sqrt()).min(4.6))),
     ];
+    let fw_fine = 3.6 * sc;
+    let fw_mid = 5.8 * sc;
+    let fw_sat = 5.0 * sc;
+    let curv_scale = 1.0 / sc;
     let w_i = w as isize;
     let h_i = h as isize;
 
-    for (pt, &fw) in pts.iter_mut().zip(fwhms.iter()) {
-        let k = if fw <= 3.6 {
+    let refine_one = |(pt, &fw): (&mut [f32; 2], &f32)| {
+        let k = if fw <= fw_fine {
             &kernels[0]
-        } else if fw <= 5.8 {
+        } else if fw <= fw_mid {
             &kernels[1]
         } else {
             &kernels[2]
@@ -1484,16 +1708,16 @@ fn refine_steger_hessian_adaptive(
         let ix = pt[0].round() as isize;
         let iy = pt[1].round() as isize;
         if ix < rad_i || iy < rad_i || ix + rad_i >= w_i || iy + rad_i >= h_i {
-            continue;
+            return;
         }
         // Keep exact symmetric plateau-centered centroid on flat-top saturated white cores.
         let center_idx = iy as usize * w + ix as usize;
-        if fw >= 5.0
+        if fw >= fw_sat
             && resp[center_idx] >= 250
             && ((resp[center_idx - 1] >= 250 && resp[center_idx + 1] >= 250)
                 || (resp[center_idx - w] >= 250 && resp[center_idx + w] >= 250))
         {
-            continue;
+            return;
         }
         let mut rx = 0.0f32;
         let mut ry = 0.0f32;
@@ -1525,9 +1749,9 @@ fn refine_steger_hessian_adaptive(
         let lambda_min = 0.5 * (tr - disc);
         let lambda_max = 0.5 * (tr + disc);
         // Scale-normalized curvature floor so broader kernels (larger sigma) still refine wide stripes cleanly.
-        let curv_floor = if fw > 5.8 { -0.8 } else { -2.0 };
+        let curv_floor = (if fw > fw_mid { -0.8 } else { -2.0 }) * curv_scale;
         if lambda_min >= curv_floor || lambda_min.abs() <= 2.0 * lambda_max.abs() {
-            continue;
+            return;
         }
         let (vx, vy) = if diff >= 0.0 {
             (-rxy, 0.5 * (diff + disc))
@@ -1536,14 +1760,14 @@ fn refine_steger_hessian_adaptive(
         };
         let vlen = (vx * vx + vy * vy).sqrt();
         if vlen < 1e-6 {
-            continue;
+            return;
         }
         let nx = vx / vlen;
         let ny = vy / vlen;
         let num = rx * nx + ry * ny;
         let den = rxx * nx * nx + 2.0 * rxy * nx * ny + ryy * ny * ny;
         if den >= -1e-4 {
-            continue;
+            return;
         }
         let t = -num / den;
         let dx = t * nx;
@@ -1552,6 +1776,12 @@ fn refine_steger_hessian_adaptive(
             pt[0] = ix as f32 + dx;
             pt[1] = iy as f32 + dy;
         }
+    };
+
+    if pts.len() >= 512 {
+        pts.par_iter_mut().zip(fwhms.par_iter()).for_each(refine_one);
+    } else {
+        pts.iter_mut().zip(fwhms.iter()).for_each(refine_one);
     }
 }
 
@@ -2887,5 +3117,142 @@ mod tests {
         assert_eq!(ghosts, 0, "primary dropout must NOT lock onto ghost reflection (got {ghosts} ghost pts)");
         let primary = out_pts.iter().filter(|pt| (pt[0] - 180.0).abs() < 2.0).count();
         assert_eq!(primary, 276, "all 276 real primary points must be emitted without virtual dummies");
+    }
+
+    #[test]
+    fn detects_4080x3060_vertical_and_horizontal_stripes_with_4k_coarse_prefilter() {
+        // Synthesize realistic Fold5 4080x3060 NV21 YUV_420_888 frames (12.48 MP) to verify:
+        // 1. Coarse criss-cross chroma pre-filter + scaled halo_r / Steger kernels recover full
+        //    vertical (including saturated white-hot 14 px core + far red distractor) AND thin
+        //    horizontal stripes with sub-pixel accuracy (< 0.35 px RMS).
+        // 2. Measure real 4080x3060 frame detection latency.
+        let (w, h) = (4080usize, 3060usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut y_plane = vec![68u8; w * h];
+        // NV21 interleaved VU chroma (uv_pixel_stride = 2) with neutral gray (128, 128).
+        let mut uv_interleaved = vec![128u8; cw * ch * 2];
+
+        // Paint a tilted vertical red laser stripe across rows 120..2940 with a bright saturated
+        // white-hot core (~12 px wide) around x_true(y) = 1980.35 + 0.04 * (y - 1530).
+        // Use centered 2x2 chroma siting matching real Camera2 ISP YUV_420_888 output.
+        let x_true_fn = |y: f64| -> f64 { 1980.35 + 0.04 * (y - 1530.0) };
+        let stripe_rgb = |x: f64, y: f64| -> (f64, f64, f64) {
+            let xt = x_true_fn(y);
+            let d = (x - xt).abs();
+            let k = (-d * d / (2.0 * 5.2 * 5.2)).exp();
+            let r = (68.0 + 360.0 * k).clamp(0.0, 255.0);
+            let g = if d <= 5.0 { (68.0 + 185.0 * (1.0 - d / 5.5)).clamp(0.0, 255.0) } else { (68.0 * (1.0 - 0.7 * k)).clamp(0.0, 255.0) };
+            (r, g, g)
+        };
+        for y in 120..2940 {
+            let xt = x_true_fn(y as f64);
+            let x0 = (xt.floor() as isize - 24).max(0) as usize;
+            let x1 = (xt.ceil() as isize + 24).min((w - 1) as isize) as usize;
+            let row_off = y * w;
+            for x in x0..=x1 {
+                let (r, g, b) = stripe_rgb(x as f64, y as f64);
+                y_plane[row_off + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+                if (y & 1) == 0 && (x & 1) == 0 {
+                    let (rc, gc, bc) = stripe_rgb(x as f64 + 0.5, y as f64 + 0.5);
+                    let u = (128.0 - 0.168736 * rc - 0.331264 * gc + 0.5 * bc).round().clamp(0.0, 255.0) as u8;
+                    let v = (128.0 + 0.5 * rc - 0.418688 * gc - 0.081312 * bc).round().clamp(0.0, 255.0) as u8;
+                    let ci = (y / 2) * (cw * 2) + (x / 2) * 2;
+                    uv_interleaved[ci] = v;
+                    uv_interleaved[ci + 1] = u;
+                }
+            }
+        }
+        // Add a flat red distractor rectangle far away on the left edge (x=100..260, y=400..700).
+        for y in 400..700 {
+            for x in 100..260 {
+                y_plane[y * w + x] = 90;
+                if (y & 1) == 0 && (x & 1) == 0 {
+                    let ci = (y / 2) * (cw * 2) + (x / 2) * 2;
+                    uv_interleaved[ci] = 205;
+                    uv_interleaved[ci + 1] = 95;
+                }
+            }
+        }
+
+        let frame = YuvFrame {
+            width: w,
+            height: h,
+            y: &y_plane,
+            y_stride: w,
+            u: &uv_interleaved[1..],
+            v: &uv_interleaved[..],
+            uv_stride: cw * 2,
+            uv_pixel_stride: 2,
+        };
+        let roi = Roi::full(w, h);
+        let corridor_roi = Roi { y0: 0, spans: vec![(1600, 2360); h] };
+        let p = LaserParams { color: LaserColor::Red, thresh: 20, min_sat: 60, ..LaserParams::default() };
+        let mut det = LaserDetector::default();
+        let mut out = Vec::new();
+        // Warm up buffers once, then time steady-state 4080x3060 full-frame & tracked-corridor detection.
+        assert!(det.detect(&frame, &roi, &p, &mut out));
+        let t0 = std::time::Instant::now();
+        assert!(det.detect(&frame, &roi, &p, &mut out));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tc0 = std::time::Instant::now();
+        let mut out_cor = Vec::new();
+        assert!(det.detect(&frame, &corridor_roi, &p, &mut out_cor));
+        let cor_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+        assert!(out.len() >= 2700, "expected >= 2700 4K vertical stripe points, got {}", out.len());
+        let mut sq_err = 0.0f64;
+        for pt in &out {
+            let err = pt[0] as f64 - x_true_fn(pt[1] as f64);
+            sq_err += err * err;
+        }
+        let rms = (sq_err / out.len() as f64).sqrt();
+        println!(
+            "4080x3060 vertical laser detect: {} pts, rms={:.3} px, full={:.2} ms, corridor(760px)={:.2} ms",
+            out.len(), rms, elapsed_ms, cor_ms
+        );
+        assert!(rms < 0.25, "expected sub-pixel 4K vertical RMS < 0.25 px (0.08mm @ 25cm), got {rms:.3}");
+
+        // Now paint a thin horizontal red stripe at y=1503.4 (non-multiple of 8 to exercise
+        // the criss-cross horizontal probe!) across x=400..3600 on a clean 4080x3060 frame.
+        y_plane.fill(68);
+        uv_interleaved.fill(128);
+        let y_true = 1503.4f64;
+        let h_rgb = |y: f64| -> (f64, f64, f64) {
+            let d = (y - y_true).abs();
+            let k = (-d * d / (2.0 * 2.4 * 2.4)).exp();
+            let r = (68.0 + 180.0 * k).clamp(0.0, 255.0);
+            let g = (68.0 * (1.0 - 0.85 * k)).clamp(0.0, 255.0);
+            (r, g, g)
+        };
+        for x in 400..3600 {
+            for y in 1492..=1515 {
+                let (r, g, b) = h_rgb(y as f64);
+                y_plane[y * w + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+                if (y & 1) == 0 && (x & 1) == 0 {
+                    let (rc, gc, bc) = h_rgb(y as f64 + 0.5);
+                    let u = (128.0 - 0.168736 * rc - 0.331264 * gc + 0.5 * bc).round().clamp(0.0, 255.0) as u8;
+                    let v = (128.0 + 0.5 * rc - 0.418688 * gc - 0.081312 * bc).round().clamp(0.0, 255.0) as u8;
+                    let ci = (y / 2) * (cw * 2) + (x / 2) * 2;
+                    uv_interleaved[ci] = v;
+                    uv_interleaved[ci + 1] = u;
+                }
+            }
+        }
+        let h_frame = YuvFrame {
+            width: w,
+            height: h,
+            y: &y_plane,
+            y_stride: w,
+            u: &uv_interleaved[1..],
+            v: &uv_interleaved[..],
+            uv_stride: cw * 2,
+            uv_pixel_stride: 2,
+        };
+        let th0 = std::time::Instant::now();
+        assert!(det.detect(&h_frame, &roi, &p, &mut out));
+        let h_ms = th0.elapsed().as_secs_f64() * 1000.0;
+        assert!(out.len() >= 3000, "expected >= 3000 4K horizontal stripe points, got {}", out.len());
+        let h_rms = (out.iter().map(|pt| (pt[1] as f64 - y_true).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+        println!("4080x3060 horizontal laser detect: {} pts, rms={:.3} px, full={:.2} ms", out.len(), h_rms, h_ms);
+        assert!(h_rms < 0.20, "expected sub-pixel 4K horizontal RMS < 0.20 px, got {h_rms:.3}");
     }
 }

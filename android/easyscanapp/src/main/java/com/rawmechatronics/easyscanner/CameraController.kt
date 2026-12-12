@@ -75,7 +75,12 @@ data class CameraInfo(
      * to a 1440x1080 preview held 640x480 pixels of the preview), so a larger
      * preview would leave the analysis with a corner of the view.
      */
-    fun previewFor(analysis: Size): Size = if (analysis in textureSizes) analysis else previewSize
+    fun previewFor(analysis: Size): Size =
+        if (maxOf(analysis.width, analysis.height) <= 1920 && analysis in textureSizes) {
+            analysis
+        } else {
+            previewSize
+        }
 
     companion object {
         fun lensRoleLabel(focalMm: Float?, sensorWidthMm: Float?): String {
@@ -1404,9 +1409,15 @@ class CameraController(
         inf.previewFor(size).let { texture?.setDefaultBufferSize(it.width, it.height) }
 
         val targetFps = settings?.targetFps ?: 30
-        val tryingHighFps = targetFps > 30 && !highFpsRefused
-        val yuvMaxImages = if (rig != null || tryingHighFps) 8 else 3
-        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, yuvMaxImages)
+        val wideHighRes = size.width.toLong() * size.height.toLong() > 4_000_000L
+        val tryingHighFps = targetFps > 30 && !highFpsRefused && !wideHighRes
+        val wideYuvMaxImages = when {
+            wideHighRes -> 4 // 12 MP YUV (~18.7 MB each): 4 buffers = ~75 MB instead of 150 MB
+            rig != null || tryingHighFps -> 8
+            else -> 3
+        }
+        val uwYuvMaxImages = if (rig != null || targetFps > 30) 8 else 3
+        val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, wideYuvMaxImages)
         r.setOnImageAvailableListener(imageListener, wideDrainHandler)
         reader = r
 
@@ -1414,7 +1425,7 @@ class CameraController(
             uwReader
         } else if (rig != null && stereoUwYuvWanted && uwImageListener != null) {
             val usz = rig.uwAnalysisSize
-            ImageReader.newInstance(usz.width, usz.height, ImageFormat.YUV_420_888, yuvMaxImages).also {
+            ImageReader.newInstance(usz.width, usz.height, ImageFormat.YUV_420_888, uwYuvMaxImages).also {
                 it.setOnImageAvailableListener(uwImageListener, uwImageHandler)
             }
         } else null
@@ -1612,16 +1623,18 @@ class CameraController(
         val inf = info ?: return null
         val st = settings ?: return null
         val rig = activeStereoRig
+        val wideHighRes = (analysisSize?.let { it.width.toLong() * it.height.toLong() > 4_000_000L }) == true
+        val wantHighFps = st.targetFps > 30 && !highFpsRefused && !wideHighRes
         val useLogicalPhysical = rig != null && !concurrentStereoActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
         val needPhysicalKeys = useLogicalPhysical &&
-            ((st.targetFps > 30 && !highFpsRefused) || st.manualExposure || st.uwManualExposure ||
+            (wantHighFps || st.manualExposure || st.uwManualExposure ||
                 st.uwExposureComp != 0 || rig!!.uwInfo.manualFocus)
         val reqBuilder = if (needPhysicalKeys) {
             d.createCaptureRequest(template, setOf(rig!!.widePhysicalId, rig.uwPhysicalId))
         } else {
             d.createCaptureRequest(template)
         }
-        val effectiveFps = (if (st.targetFps > 30 && highFpsRefused) 30 else st.targetFps).coerceAtLeast(1)
+        val effectiveFps = (if (wideHighRes || (st.targetFps > 30 && highFpsRefused)) minOf(st.targetFps, 30) else st.targetFps).coerceAtLeast(1)
         return reqBuilder.also { b ->
             preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
@@ -1629,7 +1642,7 @@ class CameraController(
                 uwReader?.let { b.addTarget(it.surface) }
             }
             b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-            if (st.targetFps > 30 && !highFpsRefused) {
+            if (wantHighFps || wideHighRes) {
                 b.set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
@@ -1639,13 +1652,13 @@ class CameraController(
                 // Keep logical camera locked at 1.0x so the HAL does not digitally crop or switch sensors.
                 runCatching { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f) }
             }
-            val fpsRange = if (st.targetFps > 30 && !highFpsRefused) {
+            val fpsRange = if (wantHighFps) {
                 Range(st.targetFps, st.targetFps)
             } else {
                 pickFpsRange(inf.fpsRanges, effectiveFps)
             }
             fpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-            if (st.targetFps > 30 && !highFpsRefused) {
+            if (wantHighFps) {
                 SamsungCameraVendor.applyHighFps(b, st.targetFps)
                 if (useLogicalPhysical && rig != null && fpsRange != null) {
                     val wideDurNs = 1_000_000_000L / effectiveFps

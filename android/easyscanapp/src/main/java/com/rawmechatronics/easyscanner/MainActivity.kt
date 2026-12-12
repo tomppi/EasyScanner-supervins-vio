@@ -138,6 +138,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     /** The camera was (re)opened for the current resume; reset by onPause. */
     private var cameraStarted = false
+    /** Freezes Camera2/FrameProcessor during post-capture background export and resumes once done. */
+    private val viewfinderFreeze = ViewfinderFreezeGate()
     /** True only when CameraController actually opened dual Wide+UW still streams for this session. */
     private var stereoDualStillsActive = false
     /** Serializes high-res still writes on es-still against discardSplatScan directory deletion. */
@@ -540,6 +542,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     override fun onResume() {
         super.onResume()
+        viewfinderFreeze.onResume()
         if (!::processor.isInitialized) return
         settings = AppSettings.load(this)
         if (!focusCurveActive && !fullRigCalibActive) {
@@ -562,12 +565,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         vio?.applyZuptConfig(zuptCfg)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
-        } else {
+        } else if (viewfinderFreeze.canStartCamera()) {
             startCamera()
+        } else {
+            b.hud.text = VIEWFINDER_FROZEN_HUD
         }
     }
 
     override fun onPause() {
+        viewfinderFreeze.onPause()
         if (!::processor.isInitialized) {
             super.onPause()
             return
@@ -4165,9 +4171,34 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.handler.post { v.release() }
     }
 
+    /**
+     * Closes Camera2 and freezes the last frame on the TextureView while post-capture background
+     * export runs (freeing ISP, FrameProcessor CPU, and Gralloc YUV buffers for export/meshing).
+     */
+    private fun freezeViewfinderForBackgroundWork(dir: File) {
+        viewfinderFreeze.freezeFor(dir)
+        if (cameraStarted) {
+            camera.close()
+            cameraStarted = false
+            Log.i(TAG, "Viewfinder frozen during background processing (${dir.name})")
+        }
+        b.hud.text = VIEWFINDER_FROZEN_HUD
+        b.overlay.showLaserAfCrosshair = false
+        b.overlay.invalidate()
+    }
+
+    /** Resumes live camera preview once background processing for [dir] finishes (or on New Scan). */
+    private fun resumeViewfinderAfterBackgroundWork(dir: File? = null) {
+        if (!viewfinderFreeze.resumeAfter(dir)) return
+        if (isFinishing || isDestroyed) return
+        Log.i(TAG, "Resuming viewfinder after background processing (${dir?.name ?: "manual"})")
+        startCamera()
+        syncSplatCameraMode()
+    }
+
     /** (Re)read the settings and (re)open the camera with them. */
     private fun startCamera() {
-        if (cameraStarted || !b.texture.isAvailable || !hasCameraPermission()) return
+        if (cameraStarted || !viewfinderFreeze.canStartCamera() || !b.texture.isAvailable || !hasCameraPermission()) return
         cameraStarted = true
         val st = AppSettings.load(this)
         settings = st
@@ -4192,8 +4223,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.updateTargetFps(st.targetFps)
         val suppressLaser = shouldSuppressLaser()
         processor.laserSuppressed = suppressLaser
-        processor.liveLaserCnnEnabled = st.laserCnnLive
-        if (st.laserCnnLive) LaserCnnNpu.warmUpAsync(this)
+        processor.liveLaserCnnEnabled = false
         processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
         processor.stereoLaserEnabled = !suppressLaser && rig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = rig != null && st.stereoLaserDirect
@@ -4331,7 +4361,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * intrinsics calibration (saving ~35 ms/frame while NEVER suppressing laser during Plane calib).
      */
     private fun shouldSuppressLaser(): Boolean =
-        isSplatPhotoPass() || focusCurveActive || calibActive || fullRigCalibActive
+        isSplatPhotoPass() || focusCurveActive || calibActive || fullRigCalibActive || viewfinderFreeze.isFrozen
 
     /** Settings changed here (focus lock, board, laser): reload them and hand them on. */
     private fun applySettingsLive() {
@@ -4347,8 +4377,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioLoopClosureForTagMode(st = st)
         camera.forceAutofocus = shouldForceSplatAutofocus(isSplatPhotoPass())
         processor.laserSuppressed = suppressLaser
-        processor.liveLaserCnnEnabled = st.laserCnnLive
-        if (st.laserCnnLive) LaserCnnNpu.warmUpAsync(this)
+        processor.liveLaserCnnEnabled = false
         processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = stereoRig != null && st.stereoLaserDirect
         if (suppressLaser) processor.lastStereoLaser = null
@@ -4653,6 +4682,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     // ── HUD / buttons ────────────────────────────────────────────────────────
 
     private fun renderHud() {
+        if (viewfinderFreeze.isFrozen) {
+            b.hud.text = VIEWFINDER_FROZEN_HUD
+            return
+        }
         val r = processor.results.latest() ?: return
         fun f(slot: Int) = r[slot]
         fun has(slot: Int) = !f(slot).isNaN()
@@ -6287,6 +6320,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (wizard.step != prevStep) {
             planeRefitMarksRequested = false
+            if (wizard.step != Step.DONE) {
+                resumeViewfinderAfterBackgroundWork()
+            }
             if (shouldKeepVioStopped()) {
                 stopVioAfterFinishedScan()
             } else if (vio == null || vio?.released == true) {
@@ -6316,8 +6352,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             camera.applySettings(st)
         }
         processor.laserSuppressed = suppressLaser
-        processor.liveLaserCnnEnabled = st.laserCnnLive
-        if (st.laserCnnLive) LaserCnnNpu.warmUpAsync(this)
+        processor.liveLaserCnnEnabled = false
         processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
         if (suppressLaser) processor.lastStereoLaser = null
         syncRangeSettings()
@@ -6700,6 +6735,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 if (ap.totalPoints > 0) append(" · Inl %.0f%%".format(Locale.US, ap.inlierFrac * 100.0))
                                 append(" · Z $zStr")
                                 if (ap.activeBins > 0) append(" · ${ap.activeBins} bins")
+                                if (ap.azimuthSpanDeg.isFinite()) append(" · Az %.0f°".format(Locale.US, ap.azimuthSpanDeg))
+                                if (ap.deskMadMm.isFinite()) append(" · Desk ±%.2fmm".format(Locale.US, ap.deskMadMm))
                                 if (ap.maxBinBiasMm.isFinite()) append(" · Bias %.1fmm".format(Locale.US, ap.maxBinBiasMm))
                                 if (ap.estErr30cmMm.isFinite()) append(" · @30cm ±%.1fmm".format(Locale.US, ap.estErr30cmMm))
                                 if (ap.sigmaYawDeg.isFinite()) append(" · σYaw %.2f°".format(Locale.US, ap.sigmaYawDeg))
@@ -6725,21 +6762,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }
                         ap != null && (vioSurf.totalPoints > 0 || vioSurf.surfaceDetected) ->
-                            "◐ Stereo %.1f mm (Yaw %+.1f° · ±%.1f) · VIO-Surf %d/%d bins · %.0f/%.0f mm · %d/%d pts · %s".format(
+                            "◐ Stereo %.1f mm (Yaw %+.1f° · ±%.1f) · VIO-Surf %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s".format(
                                 Locale.US, ap.baselineMm, ap.yawDeg, ap.residualMadMm,
                                 vioSurf.activeBins, vioSurf.requiredBins, vioSurf.zSpanMm, vioSurf.requiredSpanMm,
-                                vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
+                                vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
                             )
                         ap != null ->
-                            "◐ Laser Plane [STEREO]: %.1f mm · Yaw %+.2f° · Roll %+.2f° (±%.1f mm) · %s — sweep flat desk/wall 15–45 cm".format(
+                            "◐ Laser Plane [STEREO]: %.1f mm · Yaw %+.2f° · Roll %+.2f° (±%.1f mm) · %s — sweep flat desk/wall 15–45 cm & rotate ≥75°".format(
                                 Locale.US, ap.baselineMm, ap.yawDeg, ap.rollDeg, ap.residualMadMm, vioCalibTag,
                             )
                         vioNow == null || !vioNow.initialized ->
-                            "○ VIO-Surface Plane: %s (move & tilt >10°, then sweep flat desk/wall 15–45 cm)".format(vioCalibTag)
+                            "○ VIO-Surface Plane: %s (move & tilt >10°, then sweep flat desk/wall 15–45 cm & rotate ≥75°)".format(vioCalibTag)
                         vioSurf.totalPoints > 0 || vioSurf.surfaceDetected ->
-                            "○ VIO-Surface Plane: %d/%d bins · %.0f/%.0f mm span · %d/%d pts · %s".format(
+                            "○ VIO-Surface Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s".format(
                                 Locale.US, vioSurf.activeBins, vioSurf.requiredBins, vioSurf.zSpanMm, vioSurf.requiredSpanMm,
-                                vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
+                                vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
                             )
                         else ->
                             "○ VIO-Surface Plane: aim at flat textured desk/wall · %s".format(vioCalibTag)
@@ -8212,9 +8249,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val savedFilesDir = filesDir
         val focusModelSnap = processor.focusIntrinsicsModel
         val stNow = settings ?: AppSettings.load(this)
-        val liveCnnHandled = (processor.isLiveLaserCnnActive || processor.lastLaserCnnActive) &&
-            !File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory
-        val useCnnPost = stNow.laserCnnPostProcess && !liveCnnHandled
+        val useCnnPost = stNow.laserCnnPostProcess
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
@@ -8237,77 +8272,90 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val recFlushed = endPhotos()
         processor.command(Cmd.PHOTOS_STOP) {
             Thread({
-                recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
-                if (hasSeedCloud) {
-                    runCatching { stereoDepth.exportSeedCloudPly(File(dir, "stereo_init.ply")) }
-                }
-                runCatching {
-                    val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
-                    if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
-                }
-                if (fs != null && fs.savedCount > 0) {
-                    val liveIntr = runCatching {
-                        val f = File(savedFilesDir, "live_intrinsics.json")
-                        if (f.isFile) f.readText() else null
-                    }.getOrNull()
-                    val camSpecs = buildSplatCameraSpecs(fs, liveIntr)
-                    runCatching {
-                        fs.writeManifest(
-                            camId,
-                            liveIntr,
-                            mode = "fused",
-                            markerSizeMm = activeMarkerMm,
-                            trackingMode = activeTrackMode,
-                            cameras = camSpecs,
-                            focusModel = focusModelSnap,
-                        )
+                try {
+                    recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
+                    if (hasSeedCloud) {
+                        runCatching { stereoDepth.exportSeedCloudPly(File(dir, "stereo_init.ply")) }
                     }
-                }
-                val globalBaRes = if (globalBaSnap != 0L) {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && exporting == dir) {
-                            copyNote = "Running RaCo-C 6-DoF Global BA across session…"
-                            renderWizard()
+                    runCatching {
+                        val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
+                        if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
+                    }
+                    if (fs != null && fs.savedCount > 0) {
+                        val liveIntr = runCatching {
+                            val f = File(savedFilesDir, "live_intrinsics.json")
+                            if (f.isFile) f.readText() else null
+                        }.getOrNull()
+                        val camSpecs = buildSplatCameraSpecs(fs, liveIntr)
+                        runCatching {
+                            fs.writeManifest(
+                                camId,
+                                liveIntr,
+                                mode = "fused",
+                                markerSizeMm = activeMarkerMm,
+                                trackingMode = activeTrackMode,
+                                cameras = camSpecs,
+                                focusModel = focusModelSnap,
+                            )
                         }
                     }
-                    VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
-                } else null
-                val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.polishSession(
-                            dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                            splatAlign16 = splatAlign16,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            splatFirstAlignTsSec = splatFirstAlignTs,
-                            packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                            globalBaSummary = globalBaRes?.summary,
-                            globalBaJson = globalBaRes?.jsonReport,
-                        )
-                    }.getOrNull()
-                } else null
-                val cnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
-                    runCatching {
-                        LaserCnnPostProcessor.refineSession(applicationContext, dir) { _, _, msg ->
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed && exporting == dir) {
-                                    copyNote = msg
-                                    renderWizard()
-                                }
+                    val globalBaRes = if (globalBaSnap != 0L) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && exporting == dir) {
+                                copyNote = "Running RaCo-C 6-DoF Global BA across session…"
+                                renderWizard()
                             }
                         }
-                    }.getOrNull()
-                } else null
-                val extraNote = buildString {
-                    if (vioPolish != null) append("\n").append(vioPolish.summary())
-                    if (cnnReport != null && cnnReport.processedFrames > 0) {
-                        append("\nLaser CNN (${cnnReport.backend}): kept ${cnnReport.keptPoints}/${cnnReport.inputPoints} pts")
+                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                    } else null
+                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                        runCatching {
+                            VioLoopTrajectoryPolisher.polishSession(
+                                dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
+                                splatAlign16 = splatAlign16,
+                                wideToVioTdShiftSec = wideToVioTdShiftSec,
+                                splatFirstAlignTsSec = splatFirstAlignTs,
+                                packedDeltas6DoF = globalBaRes?.deltas6DoF,
+                                globalBaSummary = globalBaRes?.summary,
+                                globalBaJson = globalBaRes?.jsonReport,
+                            )
+                        }.getOrNull()
+                    } else null
+                    val cnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
+                        runCatching {
+                            LaserCnnPostProcessor.refineSession(applicationContext, dir) { done, total, backend ->
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed && exporting == dir) {
+                                        copyNote = "Full-res CNN ($backend): $done / $total frames…"
+                                        renderWizard()
+                                    }
+                                }
+                            }
+                        }.getOrNull()
+                    } else null
+                    val extraNote = buildString {
+                        if (vioPolish != null) append("\n").append(vioPolish.summary())
+                        if (cnnReport != null && cnnReport.processedFrames > 0) {
+                            append("\nLaser CNN (${cnnReport.backend}): kept ${cnnReport.keptPoints}/${cnnReport.inputPoints} pts")
+                        }
+                    }
+                    runOnUiThread { exportSession(dir, extraNote) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "finishScan background failure", t)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && exporting == dir) {
+                            copyNote = getString(R.string.done_failed, t.message ?: t.javaClass.simpleName, dir.absolutePath)
+                            renderWizard()
+                        }
+                        resumeViewfinderAfterBackgroundWork(dir)
                     }
                 }
-                runOnUiThread { exportSession(dir, extraNote) }
             }, "es-fusion-finish").start()
         }
         copied = null
         exporting = dir
+        freezeViewfinderForBackgroundWork(dir)
+        syncSplatCameraMode()
         copyNote = if (allowVioLoopPolish && vioLoops > 0) {
             "Applying $vioLoops VIO LightGlue loop closure(s) & saving session…"
         } else {
@@ -8365,10 +8413,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val splatAlign16 = if (wasSplatLocked) vio?.getSplatLockAlignment16() else null
         val splatFirstAlignTs = if (splatAlign16 != null) (vio?.splatFirstAlignTsSec ?: Double.NaN) else Double.NaN
         val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
-        val liveCnnHandled = (processor.isLiveLaserCnnActive || processor.lastLaserCnnActive) &&
-            !File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory
-        val useCnnPost = stNow.laserCnnPostProcess && !liveCnnHandled
-        val liveCnnBackend = LaserCnnNpu.backend()
+        val wideLongSideAtExport = analysisSize?.let { maxOf(it.width, it.height) } ?: stNow.maxLongSide
+        val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
+        val useCnnPost = stNow.laserCnnPostProcess
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
@@ -8381,90 +8428,103 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val recFlushed = endPhotos()
         processor.command(Cmd.PHOTOS_STOP) {
             Thread({
-                recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
-                val globalBaRes = if (globalBaSnap != 0L) {
+                try {
+                    recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
+                    val globalBaRes = if (globalBaSnap != 0L) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && exporting == dir) {
+                                copyNote = "Running RaCo-C 6-DoF Global BA across laser scan…"
+                                renderWizard()
+                            }
+                        }
+                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                    } else null
+                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                        runCatching {
+                            VioLoopTrajectoryPolisher.polishSession(
+                                dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
+                                splatAlign16 = splatAlign16,
+                                wideToVioTdShiftSec = wideToVioTdShiftSec,
+                                splatFirstAlignTsSec = splatFirstAlignTs,
+                                packedDeltas6DoF = globalBaRes?.deltas6DoF,
+                                globalBaSummary = globalBaRes?.summary,
+                                globalBaJson = globalBaRes?.jsonReport,
+                            )
+                        }.getOrNull()
+                    } else null
+                    val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
+                    val noVisualClosure = !globalBaOk && (vioPolish?.loopCount ?: 0) == 0 && vioLoops == 0
+                    // Never stack blind 1D-stripe ICP on top of a visual 6-DoF Global BA or LighterGlue loop-closed trajectory.
+                    val runLaserIcpLoop = useLoopClosure && noVisualClosure
+                    // Guarded 3-DoF XYZ progressive fallback (0.00° gyro-locked) activates ONLY when
+                    // visual Global BA did not accept and online visual loops == 0.
+                    val runXyzLaserFallback = !wasSplatLocked && allowVioLoopPolish && noVisualClosure
+                    val res = runCatching {
+                        LaserOnlyExporter.export(
+                            dir,
+                            filesDir,
+                            preferredVoxelMm = targetStlVoxelMm,
+                            loopClosureEnabled = runLaserIcpLoop,
+                            context = applicationContext,
+                            cnnPostProcessEnabled = useCnnPost,
+                            usingBoardCalibratedPlane = usedBoardPlane,
+                            globalBaAccepted = globalBaOk,
+                            xyzDriftFallbackEnabled = runXyzLaserFallback,
+                            onStatus = { msg ->
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed && exporting == dir) {
+                                        copyNote = msg
+                                        renderWizard()
+                                    }
+                                }
+                            },
+                        )
+                    }
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == dir) {
-                            copyNote = "Running RaCo-C 6-DoF Global BA across laser scan…"
+                            res.onSuccess { out ->
+                                laserOnlyExportResult = out
+                                if (out.planeRefinedSummary != null) {
+                                    processor.loadSavedAutoLaserPlane()
+                                }
+                                val stlPart = if (out.triangles > 0) {
+                                    val cellFmt = if (out.voxelMm < 1.0f) "%.2f" else "%.1f"
+                                    "${out.triangles} tris (${String.format(Locale.US, cellFmt, out.voxelMm)} mm STL)"
+                                } else "point cloud only"
+                                val vioLoopNote = vioPolish?.let { "\n${it.summary()}" } ?: ""
+                                val cnnNote = out.cnnSummary?.let { "\n$it" } ?: ""
+                                val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
+                                val loopNote = when {
+                                    wasSplatLocked && splatLockPly != null ->
+                                        "\n2-World Locked to ${splatLockPly.name} (${splatLockSt?.lockCount ?: 0} locks · aligned to splat world)"
+                                    out.loopClosureSummary != null -> "\n${out.loopClosureSummary}"
+                                    else -> ""
+                                }
+                                copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart.$vioLoopNote$cnnNote$planeNote$loopNote"
+                                renderWizard()
+                            }.onFailure { err ->
+                                copyNote = "Laser-only export failed: ${err.message ?: err.javaClass.simpleName}"
+                                renderWizard()
+                            }
+                        }
+                        resumeViewfinderAfterBackgroundWork(dir)
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "finishLaserOnlyScan background failure", t)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && exporting == dir) {
+                            copyNote = "Laser-only export failed: ${t.message ?: t.javaClass.simpleName}"
                             renderWizard()
                         }
-                    }
-                    VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
-                } else null
-                val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.polishSession(
-                            dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                            splatAlign16 = splatAlign16,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            splatFirstAlignTsSec = splatFirstAlignTs,
-                            packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                            globalBaSummary = globalBaRes?.summary,
-                            globalBaJson = globalBaRes?.jsonReport,
-                        )
-                    }.getOrNull()
-                } else null
-                // Never stack blind 1D-stripe ICP on top of a visual 6-DoF Global BA or LighterGlue loop-closed trajectory.
-                val runLaserIcpLoop = useLoopClosure &&
-                    (globalBaRes?.accepted != true) &&
-                    (vioPolish?.usedGlobal6DoFBa != true) &&
-                    (vioPolish?.loopCount ?: 0) == 0 &&
-                    vioLoops == 0
-                val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
-                val res = runCatching {
-                    LaserOnlyExporter.export(
-                        dir,
-                        filesDir,
-                        preferredVoxelMm = 1.2f,
-                        loopClosureEnabled = runLaserIcpLoop,
-                        context = applicationContext,
-                        cnnPostProcessEnabled = useCnnPost,
-                        usingBoardCalibratedPlane = usedBoardPlane,
-                        globalBaAccepted = globalBaOk,
-                        onStatus = { msg ->
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed && exporting == dir) {
-                                    copyNote = msg
-                                    renderWizard()
-                                }
-                            }
-                        },
-                    )
-                }
-                runOnUiThread {
-                    if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
-                    res.onSuccess { out ->
-                        laserOnlyExportResult = out
-                        if (out.planeRefinedSummary != null) {
-                            processor.loadSavedAutoLaserPlane()
-                        }
-                        val stlPart = if (out.triangles > 0) {
-                            "${out.triangles} tris (${String.format(Locale.US, "%.1f", out.voxelMm)} mm STL)"
-                        } else "point cloud only"
-                        val vioLoopNote = vioPolish?.let { "\n${it.summary()}" } ?: ""
-                        val cnnNote = when {
-                            out.cnnSummary != null -> "\n${out.cnnSummary}"
-                            liveCnnHandled -> "\nLive NPU CNN ($liveCnnBackend) filtered during capture"
-                            else -> ""
-                        }
-                        val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
-                        val loopNote = when {
-                            wasSplatLocked && splatLockPly != null ->
-                                "\n2-World Locked to ${splatLockPly.name} (${splatLockSt?.lockCount ?: 0} locks · aligned to splat world)"
-                            out.loopClosureSummary != null -> "\n${out.loopClosureSummary}"
-                            else -> ""
-                        }
-                        copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart.$vioLoopNote$cnnNote$planeNote$loopNote"
-                        renderWizard()
-                    }.onFailure { err ->
-                        copyNote = "Laser-only export failed: ${err.message ?: err.javaClass.simpleName}"
-                        renderWizard()
+                        resumeViewfinderAfterBackgroundWork(dir)
                     }
                 }
             }, "es-laser-finish").start()
         }
         copied = null
         exporting = dir
+        freezeViewfinderForBackgroundWork(dir)
+        syncSplatCameraMode()
         copyNote = when {
             useCnnPost && useLoopClosure -> "Running NPU CNN stripe segmentation, loop closure & STL…"
             useCnnPost -> "Running NPU CNN stripe segmentation & building cloud…"
@@ -9016,6 +9076,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatFinishedDir = null
         splatFinishedCount = s.savedCount
         splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
+        freezeViewfinderForBackgroundWork(s.sessionDir)
         copyNote = if (allowVioLoopPolish && globalBaSnap != 0L) {
             "Running RaCo-C 6-DoF Global BA & saving Splat session…"
         } else if (allowVioLoopPolish && vioLoops > 0) {
@@ -9029,71 +9090,85 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Move heavy disk/PLY/manifest I/O and VIO loop-closure polishing off the Main UI thread (P1-03).
         Thread(
             {
-                val seedPts = if (hasSeedCloud) {
-                    runCatching { stereoDepth.exportSeedCloudPly(File(s.sessionDir, "stereo_init.ply")) }.getOrDefault(0)
-                } else 0
-                val liveIntr = runCatching {
-                    val f = File(savedFilesDir, "live_intrinsics.json")
-                    if (f.isFile) f.readText() else null
-                }.getOrNull()
-                runCatching {
-                    val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
-                    if (fcFile.isFile) fcFile.copyTo(File(s.sessionDir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
-                }
-                val camSpecs = buildSplatCameraSpecs(s, liveIntr)
-                runCatching {
-                    s.writeManifest(
-                        camId,
-                        liveIntr,
-                        markerSizeMm = activeMarkerMm,
-                        trackingMode = activeTrackMode,
-                        cameras = camSpecs,
-                        focusModel = focusModelSnap,
-                    )
-                }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
-
-                val globalBaRes = if (globalBaSnap != 0L) {
-                    VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
-                } else null
-                val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.polishSession(
-                            s.sessionDir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                            splatAlign16 = splatAlign16,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            splatFirstAlignTsSec = splatFirstAlignTs,
-                            packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                            globalBaSummary = globalBaRes?.summary,
-                            globalBaJson = globalBaRes?.jsonReport,
-                        )
+                try {
+                    val seedPts = if (hasSeedCloud) {
+                        runCatching { stereoDepth.exportSeedCloudPly(File(s.sessionDir, "stereo_init.ply")) }.getOrDefault(0)
+                    } else 0
+                    val liveIntr = runCatching {
+                        val f = File(savedFilesDir, "live_intrinsics.json")
+                        if (f.isFile) f.readText() else null
                     }.getOrNull()
-                } else null
-
-                val finalCount = s.savedCount
-                val finalResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
-                val stereoSummary = buildString {
-                    if (s.secondarySavedCount > 0 && rigBaselineMm != null) {
-                        append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
-                            Locale.US, rigBaselineMm,
-                        ))
+                    runCatching {
+                        val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
+                        if (fcFile.isFile) fcFile.copyTo(File(s.sessionDir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
                     }
-                    val domeCov = s.dome.coveredCount()
-                    if (domeCov > 0) append(" · Dome $domeCov/${SplatDomeTracker.TOTAL_CELLS}")
-                    if (s.rejectedBlurryCount > 0) append(" · ${s.rejectedBlurryCount} blurry skipped")
-                    if (s.stereoMaskCount > 0) append(" · ${s.stereoMaskCount} instant stereo masks")
-                    if (seedPts > 0) append(" · ${seedPts} metric seed pts")
-                    if (vioPolish != null) append("\n${vioPolish.summary()}")
-                }
-                val finalNote = "Saved $finalCount high-res photos ($finalResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
-                    "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
+                    val camSpecs = buildSplatCameraSpecs(s, liveIntr)
+                    runCatching {
+                        s.writeManifest(
+                            camId,
+                            liveIntr,
+                            markerSizeMm = activeMarkerMm,
+                            trackingMode = activeTrackMode,
+                            cameras = camSpecs,
+                            focusModel = focusModelSnap,
+                        )
+                    }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
 
-                runOnUiThread {
-                    if (isFinishing || isDestroyed || exporting != s.sessionDir) return@runOnUiThread
-                    splatFinishedDir = s.sessionDir
-                    splatFinishedCount = finalCount
-                    splatFinishedResolution = finalResolution
-                    copyNote = finalNote
-                    renderWizard()
+                    val globalBaRes = if (globalBaSnap != 0L) {
+                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                    } else null
+                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                        runCatching {
+                            VioLoopTrajectoryPolisher.polishSession(
+                                s.sessionDir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
+                                splatAlign16 = splatAlign16,
+                                wideToVioTdShiftSec = wideToVioTdShiftSec,
+                                splatFirstAlignTsSec = splatFirstAlignTs,
+                                packedDeltas6DoF = globalBaRes?.deltas6DoF,
+                                globalBaSummary = globalBaRes?.summary,
+                                globalBaJson = globalBaRes?.jsonReport,
+                            )
+                        }.getOrNull()
+                    } else null
+
+                    val finalCount = s.savedCount
+                    val finalResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
+                    val stereoSummary = buildString {
+                        if (s.secondarySavedCount > 0 && rigBaselineMm != null) {
+                            append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
+                                Locale.US, rigBaselineMm,
+                            ))
+                        }
+                        val domeCov = s.dome.coveredCount()
+                        if (domeCov > 0) append(" · Dome $domeCov/${SplatDomeTracker.TOTAL_CELLS}")
+                        if (s.rejectedBlurryCount > 0) append(" · ${s.rejectedBlurryCount} blurry skipped")
+                        if (s.stereoMaskCount > 0) append(" · ${s.stereoMaskCount} instant stereo masks")
+                        if (seedPts > 0) append(" · ${seedPts} metric seed pts")
+                        if (vioPolish != null) append("\n${vioPolish.summary()}")
+                    }
+                    val finalNote = "Saved $finalCount high-res photos ($finalResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
+                        "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
+
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
+                            splatFinishedDir = s.sessionDir
+                            splatFinishedCount = finalCount
+                            splatFinishedResolution = finalResolution
+                            copyNote = finalNote
+                            renderWizard()
+                        }
+                        resumeViewfinderAfterBackgroundWork(s.sessionDir)
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "finishSplatScan background failure", t)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
+                            splatFinishedDir = s.sessionDir
+                            copyNote = "Splat save failed: ${t.message ?: t.javaClass.simpleName}"
+                            renderWizard()
+                        }
+                        resumeViewfinderAfterBackgroundWork(s.sessionDir)
+                    }
                 }
             },
             "es-splat-finish",
@@ -9293,6 +9368,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         laserOnlyExportResult = null
         splatFinishedDir = null
         wizard.newScan(currentReadiness(), returnTo = lastCaptureKind)
+        resumeViewfinderAfterBackgroundWork()
         syncSplatCameraMode()
         renderWizard()
     }
@@ -9301,14 +9377,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val res = runCatching { SessionExport.copyToDownloads(this, dir) }
         runOnUiThread {
             // a later Finish owns the Saved step now
-            if (isFinishing || isDestroyed || exporting != dir) return@runOnUiThread
-            copied = res.getOrNull()
-            copyNote = res.fold(
-                { savedText(it) + extraNote },
-                // the core leaves no session behind when nothing was captured
-                { if (dir.exists()) getString(R.string.done_failed, it.message, dir.absolutePath) + extraNote else getString(R.string.done_empty) },
-            )
-            renderWizard()
+            if (!isFinishing && !isDestroyed && exporting == dir) {
+                copied = res.getOrNull()
+                copyNote = res.fold(
+                    { savedText(it) + extraNote },
+                    // the core leaves no session behind when nothing was captured
+                    { if (dir.exists()) getString(R.string.done_failed, it.message, dir.absolutePath) + extraNote else getString(R.string.done_empty) },
+                )
+                renderWizard()
+            }
+            resumeViewfinderAfterBackgroundWork(dir)
         }
     }.start()
 
@@ -9634,15 +9712,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val kind = metaKind ?: if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan"
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
-        val liveCnnRunning = processor.isLiveLaserCnnActive
         val metaObj = JSONObject()
             .put("kind", kind)
             .put("recorded_by", "easyscanner")
             .put("session", dir.name)
             .put("tracking_mode", activeTrackMode)
             .put("laser_color", stNow.laserColor)
-            .put("live_cnn", liveCnnRunning)
-        if (liveCnnRunning) metaObj.put("live_cnn_backend", LaserCnnNpu.backend())
+            .put("live_cnn", false)
+            .put("cnn_post_process", stNow.laserCnnPostProcess)
         if (activeMarkerMm > 0.0) metaObj.put("marker_size_mm", activeMarkerMm)
         if (processor.refFocusDiopters.isFinite() && processor.refFocusDiopters > 0.05f) {
             metaObj.put("ref_focus_d", processor.refFocusDiopters.toDouble())
@@ -9651,8 +9728,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             metaObj.put("focal_length_mm", processor.wideFocalLengthMm.toDouble())
         }
         val meta = metaObj.toString(2)
-        // Skip recording 384x288 laser JPEGs when live Hexagon HTP NPU CNN is already filtering every frame.
-        val laserImgEveryN = if (stNow.laserCnnPostProcess && !liveCnnRunning) 1 else 0
+        // Record full-resolution (up to 960x720) laser JPEGs whenever post-processing CNN is enabled.
+        val laserImgEveryN = if (stNow.laserCnnPostProcess) 1 else 0
         val rec = TrackerRecorder(
             this, meta, gateOnScan = false, recordFrames = true,
             imageEveryN = imageEveryN, targetDir = dir, laserImgEveryN = laserImgEveryN,
@@ -9846,6 +9923,46 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return done
     }
 
+    /**
+     * Coordinates freezing the live viewfinder during post-capture background export and resuming
+     * it once processing completes (or on New Scan), without opening the camera while paused.
+     */
+    internal class ViewfinderFreezeGate {
+        var activityResumed: Boolean = false
+            private set
+        var frozenForDir: File? = null
+            private set
+
+        val isFrozen: Boolean get() = frozenForDir != null
+
+        fun onResume(): Boolean {
+            activityResumed = true
+            return frozenForDir == null
+        }
+
+        fun onPause() {
+            activityResumed = false
+        }
+
+        fun freezeFor(dir: File) {
+            frozenForDir = dir
+        }
+
+        /**
+         * Releases the freeze for [dir] (or unconditionally when [dir] is null, e.g. New Scan).
+         * Returns true iff the viewfinder was frozen and the activity is resumed so the camera
+         * should reopen immediately.
+         */
+        fun resumeAfter(dir: File? = null): Boolean {
+            if (dir != null && frozenForDir != dir) return false
+            val wasFrozen = frozenForDir != null
+            frozenForDir = null
+            return wasFrozen && activityResumed
+        }
+
+        fun canStartCamera(): Boolean = activityResumed && frozenForDir == null
+    }
+
     /** Delivered frame rate from sensor timestamps (smoothed). */
     private class FpsMeter {
         @Volatile var fps = 0.0
@@ -9862,6 +9979,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private companion object {
+        const val VIEWFINDER_FROZEN_HUD = "Viewfinder paused — processing scan in background…"
         const val EXTRA_CALIB_CAPTURE = "calib_capture"
         const val EXTRA_VIO_TUNE = "vio_tune"
         const val EXTRA_ZUPT_CALIB = "zupt_calib"

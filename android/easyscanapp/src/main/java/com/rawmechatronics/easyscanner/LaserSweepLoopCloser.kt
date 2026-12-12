@@ -38,8 +38,17 @@ object LaserSweepLoopCloser {
         val maxPoseShiftDeg: Double,
         val localStripsAligned: Int = 0,
         val vioJumpsRepaired: Int = 0,
+        val translationOnly3DoF: Boolean = false,
     ) {
         fun summary(): String = when {
+            translationOnly3DoF ->
+                "3-DoF XYZ laser alignment: %d chunks · 0.00° gyro locked (%.1f→%.1f mm · max %.1f mm)".format(
+                    java.util.Locale.US,
+                    chunkCount,
+                    initialLoopErrorMm,
+                    finalLoopErrorMm,
+                    maxPoseShiftMm,
+                )
             loopEdgesAccepted > 0 && localStripsAligned > 0 ->
                 "Loop closure: %d seams closed + %d strips aligned (%.1f→%.1f mm across %d chunks)".format(
                     java.util.Locale.US,
@@ -871,6 +880,406 @@ object LaserSweepLoopCloser {
             maxPoseShiftDeg = maxShiftDeg,
             localStripsAligned = localRes?.alignedStrips ?: 0,
             vioJumpsRepaired = localRes?.jumpsRepaired ?: 0,
+        )
+    }
+
+    /**
+     * Guarded 3-DoF XYZ-only progressive laser-strip drift alignment fallback.
+     *
+     * Runs ONLY when visual 6-DoF Global BA did not accept and online visual loop count is zero
+     * (e.g. close-up symmetric / round objects like a paper roll or dark/featureless rooms where
+     * visual loop closure cannot close). Locks rotation 100% to the calibrated Fold5 MEMS gyro
+     * (`0.00°` twist, eliminating rotational sliding on cylinders or flat walls) and aligns
+     * contiguous time/travel chunks sequentially against the accumulated world surface using
+     * coarse-to-fine Huber-weighted 3-DoF `(dx, dy, dz)` ICP.
+     *
+     * Strictly fail-closed: returns `null` (leaving all poses untouched) unless cross-chunk
+     * overlap error drops by >= 15% and >= 0.45 mm within physical VIO translation drift bounds.
+     */
+    fun refineTranslationOnly3DoF(frames: List<InputFrame>): Result? {
+        val n = frames.size
+        if (n < 36) return null
+
+        // 1. Measure total camera path length and capture duration.
+        val cumPath = DoubleArray(n)
+        var haveTimestamps = true
+        for (i in 0 until n) {
+            if (!frames[i].timestampSec.isFinite()) haveTimestamps = false
+            if (i > 0) {
+                cumPath[i] = cumPath[i - 1] + LaserIcp.translationDeltaM(frames[i - 1].pose, frames[i].pose)
+            }
+        }
+        val totalPathM = cumPath[n - 1]
+        val durSec = if (haveTimestamps) max(0.0, frames[n - 1].timestampSec - frames[0].timestampSec) else 0.0
+        if (totalPathM < 0.40 || (totalPathM < 0.80 && durSec < 12.0)) return null
+
+        // 2. Partition into contiguous ~12.5 s (or ~0.65 m) chunks, bounded to 3..24 chunks.
+        val targetChunks = if (durSec >= 20.0) {
+            (durSec / 12.5).roundToInt().coerceIn(6, 24)
+        } else {
+            (totalPathM / 0.65).roundToInt().coerceIn(4, 20)
+        }
+        val chunkCount = min(targetChunks, n / 6)
+        if (chunkCount < 3) return null
+
+        val chunkStarts = IntArray(chunkCount)
+        val chunkEnds = IntArray(chunkCount)
+        val anchorIdx = IntArray(chunkCount)
+        val chunkPathM = DoubleArray(chunkCount)
+        val chunkWorldPts = Array(chunkCount) { FloatArray(0) }
+        val chunkWorldNrm = Array(chunkCount) { FloatArray(0) }
+
+        val sumX = HashMap<Long, Double>(1024)
+        val sumY = HashMap<Long, Double>(1024)
+        val sumZ = HashMap<Long, Double>(1024)
+        val sumCx = HashMap<Long, Double>(1024)
+        val sumCy = HashMap<Long, Double>(1024)
+        val sumCz = HashMap<Long, Double>(1024)
+        val cnts = HashMap<Long, Int>(1024)
+        val chunkVoxelM = 0.004
+        val maxPtsPerChunk = 550
+
+        for (c in 0 until chunkCount) {
+            val s = (c * n) / chunkCount
+            val e = ((c + 1) * n) / chunkCount - 1
+            chunkStarts[c] = s
+            chunkEnds[c] = e
+            anchorIdx[c] = (s + e) / 2
+            chunkPathM[c] = max(0.05, cumPath[e] - cumPath[s])
+
+            sumX.clear(); sumY.clear(); sumZ.clear()
+            sumCx.clear(); sumCy.clear(); sumCz.clear(); cnts.clear()
+            val frameCount = e - s + 1
+            val fStride = max(1, frameCount / 90)
+            var fi = s
+            while (fi <= e) {
+                val f = frames[fi]
+                val camW = f.pose.cameraCentre()
+                val cx = camW[0]; val cy = camW[1]; val cz = camW[2]
+                val pts = f.pointsCamM
+                var k = 0
+                while (k + 2 < pts.size) {
+                    val w = f.pose.cameraToWorld(pts[k].toDouble(), pts[k + 1].toDouble(), pts[k + 2].toDouble())
+                    val wx = w[0]; val wy = w[1]; val wz = w[2]
+                    if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+                        val key = packVoxel(wx, wy, wz, chunkVoxelM)
+                        sumX[key] = (sumX[key] ?: 0.0) + wx
+                        sumY[key] = (sumY[key] ?: 0.0) + wy
+                        sumZ[key] = (sumZ[key] ?: 0.0) + wz
+                        sumCx[key] = (sumCx[key] ?: 0.0) + cx
+                        sumCy[key] = (sumCy[key] ?: 0.0) + cy
+                        sumCz[key] = (sumCz[key] ?: 0.0) + cz
+                        cnts[key] = (cnts[key] ?: 0) + 1
+                    }
+                    k += 3
+                }
+                fi += fStride
+            }
+            if (cnts.size >= 25) {
+                val raw = FloatArray(cnts.size * 3)
+                val rawCams = FloatArray(cnts.size * 3)
+                var o = 0
+                for ((key, cnt) in cnts) {
+                    val inv = 1.0 / cnt
+                    raw[o] = ((sumX[key] ?: 0.0) * inv).toFloat()
+                    raw[o + 1] = ((sumY[key] ?: 0.0) * inv).toFloat()
+                    raw[o + 2] = ((sumZ[key] ?: 0.0) * inv).toFloat()
+                    rawCams[o] = ((sumCx[key] ?: 0.0) * inv).toFloat()
+                    rawCams[o + 1] = ((sumCy[key] ?: 0.0) * inv).toFloat()
+                    rawCams[o + 2] = ((sumCz[key] ?: 0.0) * inv).toFloat()
+                    o += 3
+                }
+                // Compute oriented normals on full voxel grid, then stride-cap if > maxPtsPerChunk.
+                val rawNrm = estimateCameraOrientedNormals(raw, radiusM = 0.025, camCentres = rawCams)
+                val mRaw = raw.size / 3
+                if (mRaw <= maxPtsPerChunk) {
+                    chunkWorldPts[c] = raw
+                    chunkWorldNrm[c] = rawNrm
+                } else {
+                    val step = mRaw.toDouble() / maxPtsPerChunk.toDouble()
+                    val cappedPts = FloatArray(maxPtsPerChunk * 3)
+                    val cappedNrm = FloatArray(maxPtsPerChunk * 3)
+                    for (k in 0 until maxPtsPerChunk) {
+                        val srcO = min(mRaw - 1, (k * step).toInt()) * 3
+                        val dstO = k * 3
+                        cappedPts[dstO] = raw[srcO]; cappedPts[dstO + 1] = raw[srcO + 1]; cappedPts[dstO + 2] = raw[srcO + 2]
+                        cappedNrm[dstO] = rawNrm[srcO]; cappedNrm[dstO + 1] = rawNrm[srcO + 1]; cappedNrm[dstO + 2] = rawNrm[srcO + 2]
+                    }
+                    chunkWorldPts[c] = cappedPts
+                    chunkWorldNrm[c] = cappedNrm
+                }
+            }
+        }
+        if (chunkWorldPts[0].size < 25 * 3) return null
+
+        // 3. Progressive coarse-to-fine 3-DoF point-to-plane XYZ-only alignment against accumulated map.
+        //    Point-to-plane zeroes tangent boundary pull along newly swept cylinder/wall edges while
+        //    locking rotation 100% to the calibrated MEMS gyro (0.00 deg twist).
+        val shifts = Array(chunkCount) { DoubleArray(3) }
+        val accSurface = LaserIcp.SpatialSurface(cellSizeM = 0.022)
+        val rawSurface = LaserIcp.SpatialSurface(cellSizeM = 0.022)
+
+        fun addShiftedToSurface(surf: LaserIcp.SpatialSurface, pts: FloatArray, nrm: FloatArray, sh: DoubleArray) {
+            val m = pts.size / 3
+            if (m <= 0) return
+            if (sh[0] == 0.0 && sh[1] == 0.0 && sh[2] == 0.0) {
+                surf.addPoints(pts, normals = nrm, stride = 1)
+                return
+            }
+            val out = FloatArray(m * 3)
+            for (i in 0 until m) {
+                val p = i * 3
+                out[p] = (pts[p] + sh[0]).toFloat()
+                out[p + 1] = (pts[p + 1] + sh[1]).toFloat()
+                out[p + 2] = (pts[p + 2] + sh[2]).toFloat()
+            }
+            surf.addPoints(out, normals = nrm, stride = 1)
+        }
+
+        fun solveSym3x3(
+            h00: Double, h01: Double, h02: Double,
+            h11: Double, h12: Double, h22: Double,
+            g0: Double, g1: Double, g2: Double,
+        ): DoubleArray? {
+            val l00 = sqrt(h00)
+            if (!l00.isFinite() || l00 < 1e-9) return null
+            val l10 = h01 / l00
+            val l20 = h02 / l00
+            val d11 = h11 - l10 * l10
+            if (d11 <= 1e-12 || !d11.isFinite()) return null
+            val l11 = sqrt(d11)
+            val l21 = (h12 - l20 * l10) / l11
+            val d22 = h22 - l20 * l20 - l21 * l21
+            if (d22 <= 1e-12 || !d22.isFinite()) return null
+            val l22 = sqrt(d22)
+            val y0 = g0 / l00
+            val y1 = (g1 - l10 * y0) / l11
+            val y2 = (g2 - l20 * y0 - l21 * y1) / l22
+            val x2 = y2 / l22
+            val x1 = (y1 - l21 * x2) / l11
+            val x0 = (y0 - l10 * x1 - l20 * x2) / l00
+            if (!x0.isFinite() || !x1.isFinite() || !x2.isFinite()) return null
+            return doubleArrayOf(x0, x1, x2)
+        }
+
+        fun medianSurfaceErrMm(
+            surf: LaserIcp.SpatialSurface,
+            pts: FloatArray,
+            nrm: FloatArray,
+            sh: DoubleArray,
+            radiusM: Double,
+        ): Double {
+            val m = pts.size / 3
+            val dists = ArrayList<Double>(m)
+            for (i in 0 until m) {
+                val p = i * 3
+                val qx = pts[p].toDouble() + sh[0]
+                val qy = pts[p + 1].toDouble() + sh[1]
+                val qz = pts[p + 2].toDouble() + sh[2]
+                val snx = nrm[p].toDouble(); val sny = nrm[p + 1].toDouble(); val snz = nrm[p + 2].toDouble()
+                val hasSrcN = snx * snx + sny * sny + snz * snz > 0.5
+                val tid = surf.findNearestCompatible(qx, qy, qz, snx, sny, snz, hasSrcN, radiusM, minNormalDot = 0.35)
+                if (tid < 0) continue
+                val ex = qx - surf.pointX(tid)
+                val ey = qy - surf.pointY(tid)
+                val ez = qz - surf.pointZ(tid)
+                val err = if (surf.hasNormal(tid)) {
+                    abs(surf.normalX(tid) * ex + surf.normalY(tid) * ey + surf.normalZ(tid) * ez)
+                } else {
+                    sqrt(ex * ex + ey * ey + ez * ez)
+                }
+                dists.add(err * 1000.0)
+            }
+            if (dists.size < 30) return Double.NaN
+            dists.sort()
+            return dists[((dists.size - 1) * 0.5).roundToInt()]
+        }
+
+        val zeroShift = doubleArrayOf(0.0, 0.0, 0.0)
+        addShiftedToSurface(accSurface, chunkWorldPts[0], chunkWorldNrm[0], zeroShift)
+        addShiftedToSurface(rawSurface, chunkWorldPts[0], chunkWorldNrm[0], zeroShift)
+
+        val radii = doubleArrayOf(0.032, 0.022, 0.015, 0.010)
+        val huberDeltaM = 0.0025
+        val p2pAlpha = 0.012
+        val priorW = 2.0
+        val evalRadiusM = 0.080
+        val beforeErrsMm = ArrayList<Double>(chunkCount)
+        val afterErrsMm = ArrayList<Double>(chunkCount)
+        var alignedChunks = 0
+
+        for (c in 1 until chunkCount) {
+            val pts = chunkWorldPts[c]
+            val nrm = chunkWorldNrm[c]
+            val prevShift = shifts[c - 1]
+            val m = pts.size / 3
+            if (m < 25) {
+                shifts[c] = prevShift.copyOf()
+                continue
+            }
+
+            val rawMedMm = medianSurfaceErrMm(rawSurface, pts, nrm, zeroShift, evalRadiusM)
+
+            var sx = prevShift[0]; var sy = prevShift[1]; var sz = prevShift[2]
+            val maxStepM = max(0.015, min(0.038, 0.06 * chunkPathM[c]))
+            val minMatch = max(35, (m * 0.15).roundToInt())
+            var finalMatched = 0
+
+            for (rIdx in radii.indices) {
+                val maxD = radii[rIdx]
+                repeat(3) {
+                    var h00 = priorW; var h01 = 0.0; var h02 = 0.0
+                    var h11 = priorW; var h12 = 0.0; var h22 = priorW
+                    var g0 = priorW * (prevShift[0] - sx)
+                    var g1 = priorW * (prevShift[1] - sy)
+                    var g2 = priorW * (prevShift[2] - sz)
+                    var matched = 0
+                    for (i in 0 until m) {
+                        val p = i * 3
+                        val qx = pts[p].toDouble() + sx
+                        val qy = pts[p + 1].toDouble() + sy
+                        val qz = pts[p + 2].toDouble() + sz
+                        val snx = nrm[p].toDouble(); val sny = nrm[p + 1].toDouble(); val snz = nrm[p + 2].toDouble()
+                        val hasSrcN = snx * snx + sny * sny + snz * snz > 0.5
+                        val tid = accSurface.findNearestCompatible(
+                            qx, qy, qz, snx, sny, snz, hasSrcN, maxD, minNormalDot = 0.35,
+                        )
+                        if (tid < 0) continue
+                        val ex = accSurface.pointX(tid) - qx
+                        val ey = accSurface.pointY(tid) - qy
+                        val ez = accSurface.pointZ(tid) - qz
+                        if (accSurface.hasNormal(tid)) {
+                            val tnx = accSurface.normalX(tid)
+                            val tny = accSurface.normalY(tid)
+                            val tnz = accSurface.normalZ(tid)
+                            val rPlane = tnx * ex + tny * ey + tnz * ez
+                            val absR = abs(rPlane)
+                            val w = if (absR <= huberDeltaM) 1.0 else huberDeltaM / absR
+                            h00 += w * (tnx * tnx + p2pAlpha)
+                            h01 += w * (tnx * tny)
+                            h02 += w * (tnx * tnz)
+                            h11 += w * (tny * tny + p2pAlpha)
+                            h12 += w * (tny * tnz)
+                            h22 += w * (tnz * tnz + p2pAlpha)
+                            g0 += w * (rPlane * tnx + p2pAlpha * ex)
+                            g1 += w * (rPlane * tny + p2pAlpha * ey)
+                            g2 += w * (rPlane * tnz + p2pAlpha * ez)
+                        } else {
+                            val d = sqrt(ex * ex + ey * ey + ez * ez)
+                            val w = 0.15 * (if (d <= huberDeltaM) 1.0 else huberDeltaM / d)
+                            h00 += w; h11 += w; h22 += w
+                            g0 += w * ex; g1 += w * ey; g2 += w * ez
+                        }
+                        matched++
+                    }
+                    finalMatched = matched
+                    if (matched < minMatch) return@repeat
+                    val ds = solveSym3x3(h00, h01, h02, h11, h12, h22, g0, g1, g2) ?: return@repeat
+                    var nx = sx + ds[0]
+                    var ny = sy + ds[1]
+                    var nz = sz + ds[2]
+                    val stepDx = nx - prevShift[0]
+                    val stepDy = ny - prevShift[1]
+                    val stepDz = nz - prevShift[2]
+                    val stepNorm = sqrt(stepDx * stepDx + stepDy * stepDy + stepDz * stepDz)
+                    if (stepNorm > maxStepM) {
+                        val sc = maxStepM / stepNorm
+                        nx = prevShift[0] + stepDx * sc
+                        ny = prevShift[1] + stepDy * sc
+                        nz = prevShift[2] + stepDz * sc
+                    }
+                    sx = nx; sy = ny; sz = nz
+                }
+            }
+
+            if (finalMatched >= minMatch && sx.isFinite() && sy.isFinite() && sz.isFinite()) {
+                shifts[c] = doubleArrayOf(sx, sy, sz)
+                val alnMedMm = medianSurfaceErrMm(accSurface, pts, nrm, shifts[c], evalRadiusM)
+                if (rawMedMm.isFinite() && alnMedMm.isFinite()) {
+                    beforeErrsMm.add(rawMedMm)
+                    afterErrsMm.add(alnMedMm)
+                    alignedChunks++
+                }
+            } else {
+                shifts[c] = prevShift.copyOf()
+            }
+
+            addShiftedToSurface(accSurface, pts, nrm, shifts[c])
+            addShiftedToSurface(rawSurface, pts, nrm, zeroShift)
+        }
+
+        // 4. Strict fail-closed acceptance gate: require genuine cross-chunk improvement within
+        //    physically plausible VIO translation drift bounds.
+        if (alignedChunks < max(2, chunkCount / 3)) return null
+        beforeErrsMm.sort()
+        afterErrsMm.sort()
+        val beforeMedMm = beforeErrsMm[((beforeErrsMm.size - 1) * 0.5).roundToInt()]
+        val afterMedMm = afterErrsMm[((afterErrsMm.size - 1) * 0.5).roundToInt()]
+        if (!beforeMedMm.isFinite() || !afterMedMm.isFinite()) return null
+        if (afterMedMm > 6.5) return null
+        if (afterMedMm > beforeMedMm * 0.85 || (beforeMedMm - afterMedMm) < 0.45) return null
+
+        var maxShiftMm = 0.0
+        for (c in 0 until chunkCount) {
+            val sh = shifts[c]
+            val mm = sqrt(sh[0] * sh[0] + sh[1] * sh[1] + sh[2] * sh[2]) * 1000.0
+            if (!mm.isFinite()) return null
+            if (mm > maxShiftMm) maxShiftMm = mm
+        }
+        val maxAllowedDriftMm = max(25.0, min(95.0, totalPathM * 1000.0 * 0.025))
+        if (maxShiftMm < 1.5 || maxShiftMm > maxAllowedDriftMm) return null
+
+        // 5. Smoothly interpolate pure 3-DoF world translation shifts onto every sweep frame
+        //    (exact 0.00 deg rotation change — preserves calibrated MEMS gyro heading 100%).
+        val refined = ArrayList<InputFrame>(n)
+        var seg = 0
+        for (fi in 0 until n) {
+            while (seg + 1 < chunkCount - 1 && fi > anchorIdx[seg + 1]) {
+                seg++
+            }
+            val sx: Double
+            val sy: Double
+            val sz: Double
+            when {
+                fi <= anchorIdx[0] -> {
+                    sx = shifts[0][0]; sy = shifts[0][1]; sz = shifts[0][2]
+                }
+                fi >= anchorIdx[chunkCount - 1] -> {
+                    val last = shifts[chunkCount - 1]
+                    sx = last[0]; sy = last[1]; sz = last[2]
+                }
+                else -> {
+                    val a0 = anchorIdx[seg]
+                    val a1 = anchorIdx[seg + 1]
+                    val alpha = if (a1 > a0) ((fi - a0).toDouble() / (a1 - a0).toDouble()).coerceIn(0.0, 1.0) else 0.0
+                    val s0 = shifts[seg]
+                    val s1 = shifts[seg + 1]
+                    sx = s0[0] + (s1[0] - s0[0]) * alpha
+                    sy = s0[1] + (s1[1] - s0[1]) * alpha
+                    sz = s0[2] + (s1[2] - s0[2]) * alpha
+                }
+            }
+            val p = frames[fi].pose
+            val r = p.r
+            val tNew = doubleArrayOf(
+                p.t[0] - (r[0] * sx + r[1] * sy + r[2] * sz),
+                p.t[1] - (r[3] * sx + r[4] * sy + r[5] * sz),
+                p.t[2] - (r[6] * sx + r[7] * sy + r[8] * sz),
+            )
+            refined.add(InputFrame(RigidPose(r.copyOf(), tNew), frames[fi].pointsCamM, frames[fi].timestampSec))
+        }
+
+        return Result(
+            refinedFrames = refined,
+            chunkCount = chunkCount,
+            loopEdgesAccepted = 0,
+            initialLoopErrorMm = beforeMedMm,
+            finalLoopErrorMm = afterMedMm,
+            maxPoseShiftMm = maxShiftMm,
+            maxPoseShiftDeg = 0.0,
+            localStripsAligned = alignedChunks,
+            vioJumpsRepaired = 0,
+            translationOnly3DoF = true,
         )
     }
 

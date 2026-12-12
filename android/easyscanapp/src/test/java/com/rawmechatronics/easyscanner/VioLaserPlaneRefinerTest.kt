@@ -444,4 +444,245 @@ class VioLaserPlaneRefinerTest {
         val nd = FrameProcessor.autoLaserPlaneToCamPlaneND(wideRes.refinedPlane)
         assertEquals(-wideRes.refinedPlane.dMm, nd[3], 1e-9)
     }
+
+    /**
+     * Generates a realistic Z-up 360° orbit around a small 20×20×20 mm cube sitting on a wide
+     * flat tabletop (z = 0, ±120 mm) — matching real scan 20261212-112059 where >85% of points
+     * belong to the tabletop and the cube is smaller than the old 26 mm voxel grid.
+     */
+    private fun makeSmallCubeOnLargeTableOrbit(
+        trueYawDeg: Double, trueRollDeg: Double, trueBaselineMm: Double,
+        recYawDeg: Double, recRollDeg: Double, recBaselineMm: Double,
+        nFrames: Int = 96,
+    ): List<VioLaserPlaneRefiner.InputFrame> {
+        fun planeN(yawDeg: Double, rollDeg: Double): DoubleArray {
+            val yr = Math.toRadians(yawDeg); val rr = Math.toRadians(rollDeg)
+            return doubleArrayOf(cos(yr) * cos(rr), sin(rr), sin(yr) * cos(rr))
+        }
+        val tN = planeN(trueYawDeg, trueRollDeg); val tDM = -trueBaselineMm * 0.001
+        val rN = planeN(recYawDeg, recRollDeg); val rDM = -recBaselineMm * 0.001
+
+        // 20×20×20 mm cube centered at (0, 0, 0..0.020) on flat tabletop z = 0 in [-0.11, +0.11]
+        val hCube = 0.010
+        val topZ = 0.020
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        for (fi in 0 until nFrames) {
+            val frac = fi.toDouble() / (nFrames - 1)
+            val az = Math.toRadians(frac * 360.0)
+            // Vary camera distance 175..245 mm (matching real 112059 scan!)
+            val dist = 0.210 + 0.035 * cos(az * 2.0)
+            val camZ = 0.145 + 0.020 * sin(az * 3.0)
+            val cx = dist * cos(az)
+            val cy = dist * sin(az)
+            var zx = -cx; var zy = -cy; var zz = 0.010 - camZ
+            val zl = sqrt(zx * zx + zy * zy + zz * zz)
+            zx /= zl; zy /= zl; zz /= zl
+            var xx = zy; var xy = -zx; var xz = 0.0
+            val xl = sqrt(xx * xx + xy * xy + xz * xz)
+            xx /= xl; xy /= xl; xz /= xl
+            val yx = zy * xz - zz * xy
+            val yy = zz * xx - zx * xz
+            val yz = zx * xy - zy * xx
+            val r = doubleArrayOf(xx, xy, xz, yx, yy, yz, zx, zy, zz)
+            // Aim camera so the tilted true laser plane sweeps squarely across the 20 mm cube!
+            val zOrigin = sqrt(cx * cx + cy * cy + (camZ - 0.010) * (camZ - 0.010))
+            val xAim = (-tDM - tN[2] * zOrigin) / tN[0]
+            val sweepOff = -xAim + 0.008 * sin(fi * 0.7)
+            val eyeX = cx + sweepOff * xx
+            val eyeY = cy + sweepOff * xy
+            val eyeZ = camZ
+            val t = doubleArrayOf(
+                -(r[0] * eyeX + r[1] * eyeY + r[2] * eyeZ),
+                -(r[3] * eyeX + r[4] * eyeY + r[5] * eyeZ),
+                -(r[6] * eyeX + r[7] * eyeY + r[8] * eyeZ),
+            )
+            val pose = RigidPose(r, t)
+
+            // Collect world intersections of true laser plane with tabletop + 4 cube walls + cube top.
+            // Store (ry_cam, true_z, x_rec, y_rec, z_rec), keeping the closest surface per image
+            // row (Z-buffer occlusion) just like a real single-stripe laser camera!
+            val stripeByRow = HashMap<Int, FloatArray>()
+            fun emitWorldPoint(wx: Double, wy: Double, wz: Double) {
+                val c = pose.worldToCamera(wx, wy, wz)
+                if (c[2] < 0.08 || c[2] > 0.75) return
+                val rx = c[0] / c[2]; val ry = c[1] / c[2]
+                val den = rN[0] * rx + rN[1] * ry + rN[2]
+                if (den <= 0.05) return
+                val zr = (-rDM) / den
+                if (zr < 0.07 || zr > 0.85) return
+                val rowBin = kotlin.math.round(ry * 400.0).toInt()
+                val prev = stripeByRow[rowBin]
+                if (prev == null || c[2].toFloat() < prev[1]) {
+                    stripeByRow[rowBin] = floatArrayOf(ry.toFloat(), c[2].toFloat(), (rx * zr).toFloat(), (ry * zr).toFloat(), zr.toFloat())
+                }
+            }
+            fun intersectSegment(p0: DoubleArray, p1: DoubleArray) {
+                val c0 = pose.worldToCamera(p0[0], p0[1], p0[2])
+                val c1 = pose.worldToCamera(p1[0], p1[1], p1[2])
+                val f0 = tN[0] * c0[0] + tN[1] * c0[1] + tN[2] * c0[2] + tDM
+                val f1 = tN[0] * c1[0] + tN[1] * c1[1] + tN[2] * c1[2] + tDM
+                if (f0 * f1 > 0.0 || f0 == f1) return
+                val u = f0 / (f0 - f1)
+                emitWorldPoint(p0[0] + u * (p1[0] - p0[0]), p0[1] + u * (p1[1] - p0[1]), p0[2] + u * (p1[2] - p0[2]))
+            }
+            // 4 vertical cube walls (sampled every 1.2 mm in Z -> continuous vertical stripe!)
+            val visibleX = if (eyeX > 0) hCube else -hCube
+            val visibleY = if (eyeY > 0) hCube else -hCube
+            for (kz in 1..16) {
+                val wz = kz * (topZ / 17.0)
+                intersectSegment(doubleArrayOf(visibleX, -hCube, wz), doubleArrayOf(visibleX, hCube, wz))
+                intersectSegment(doubleArrayOf(-hCube, visibleY, wz), doubleArrayOf(hCube, visibleY, wz))
+            }
+            // Cube top face
+            for (ky in -6..6) {
+                val wy = ky * (hCube / 6.0)
+                intersectSegment(doubleArrayOf(-hCube, wy, topZ), doubleArrayOf(hCube, wy, topZ))
+            }
+            // Wide flat tabletop (z = 0, outside cube footprint) — exact line of intersection
+            // between true laser plane and z = 0 so stripe density is uniform at all 360° azimuths.
+            val nwx = r[0] * tN[0] + r[3] * tN[1] + r[6] * tN[2]
+            val nwy = r[1] * tN[0] + r[4] * tN[1] + r[7] * tN[2]
+            val dw = tDM + tN[0] * t[0] + tN[1] * t[1] + tN[2] * t[2]
+            val n2 = nwx * nwx + nwy * nwy
+            if (n2 > 1e-6) {
+                val p0x = -dw * nwx / n2
+                val p0y = -dw * nwy / n2
+                val invN = 1.0 / sqrt(n2)
+                val dxLine = -nwy * invN
+                val dyLine = nwx * invN
+                for (k in -32..32) {
+                    val s = k * 0.0035
+                    val wx = p0x + s * dxLine
+                    val wy = p0y + s * dyLine
+                    if (kotlin.math.abs(wx) <= 0.11 && kotlin.math.abs(wy) <= 0.11 &&
+                        (kotlin.math.abs(wx) > hCube + 0.004 || kotlin.math.abs(wy) > hCube + 0.004)
+                    ) {
+                        emitWorldPoint(wx, wy, 0.0)
+                    }
+                }
+            }
+            val stripe = stripeByRow.values.sortedBy { it[0] }
+            if (stripe.size >= 24) {
+                val pts = FloatArray(stripe.size * 3)
+                for (i in stripe.indices) {
+                    pts[i * 3] = stripe[i][2]
+                    pts[i * 3 + 1] = stripe[i][3]
+                    pts[i * 3 + 2] = stripe[i][4]
+                }
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts))
+            }
+        }
+        return frames
+    }
+
+    @Test
+    fun refinePostGlobalBaRecoversTruePlaneOn20mmCubeSittingOnLargeTable() {
+        // Replicate 20261212-112059: 20×20×20 mm cube on large flat table, starting with -6 mm
+        // baseline bias (62.8 mm vs true 69.0 mm) and -1.5° yaw bias.
+        val frames = makeSmallCubeOnLargeTableOrbit(
+            trueYawDeg = 18.5, trueRollDeg = -2.3, trueBaselineMm = 69.0,
+            recYawDeg = 17.0, recRollDeg = -2.3, recBaselineMm = 62.8,
+        )
+        assertTrue("Expected >= 60 cube+table frames, got ${frames.size}", frames.size >= 60)
+
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        assertNotNull("Expected continuous cross-view NN refinePostGlobalBa to recover 20mm cube plane", res)
+        res!!
+        assertEquals("Recovered baseline must match 69.0 mm true plane", 69.0, res.refinedPlane.baselineMm, 1.5)
+        assertEquals("Recovered yaw must match 18.5 deg true plane", 18.5, res.refinedPlane.yawDeg, 0.9)
+        assertTrue(
+            "Expected sharp cross-view NN drop (${res.initialErrorMm} -> ${res.refinedErrorMm} mm)",
+            res.refinedErrorMm < 1.2 && res.refinedErrorMm < res.initialErrorMm * 0.40,
+        )
+    }
+
+    @Test
+    fun refinePostGlobalBaLeavesAccurate20mmCubeUntouched() {
+        val frames = makeSmallCubeOnLargeTableOrbit(
+            trueYawDeg = 18.5, trueRollDeg = -2.3, trueBaselineMm = 69.0,
+            recYawDeg = 18.5, recRollDeg = -2.3, recBaselineMm = 69.0,
+        )
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        assertNull("Already-accurate plane on 20mm cube must not be perturbed", res)
+    }
+
+    @Test
+    fun refinePostGlobalBaRejectsFlatTabletopWithoutVerticalWalls() {
+        val trueNz = 0.309; val trueNy = -0.040
+        val trueNx = sqrt(1.0 - trueNy * trueNy - trueNz * trueNz)
+        // Pure flat horizontal tabletop with zero vertical walls + roll bias:
+        // refinePostGlobalBa MUST return null (never optimize 3-DoF baseline/yaw on a flat plane!).
+        val recNy = -0.070
+        val recNx = sqrt(1.0 - recNy * recNy - trueNz * trueNz)
+        val frames = makeTabletopRollOrbit(
+            trueNx, trueNy, trueNz, -68.8,
+            recNx, recNy, trueNz,
+            yawSpanDeg = 270.0, nFrames = 90,
+        )
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        assertNull("Flat tabletop without vertical walls must never run 3-DoF baseline/yaw refinement", res)
+    }
+
+    @Test
+    fun refinePostGlobalBaDoesNotPoisonRealCubeScan112059WhenPresent() {
+        val dir = java.io.File("/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/scratch/scan_112059")
+        org.junit.Assume.assumeTrue(dir.isDirectory && java.io.File(dir, "frames.csv").isFile && java.io.File(dir, "laser").isDirectory)
+        val laserDir = java.io.File(dir, "laser")
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        java.io.File(dir, "frames.csv").bufferedReader().use { br ->
+            val hdr = br.readLine()!!.split(',')
+            val iFrame = hdr.indexOf("frame")
+            val iVio = hdr.indexOf("vio_pose16")
+            while (true) {
+                val line = br.readLine() ?: break
+                val cols = line.split(',')
+                val idx = cols.getOrNull(iFrame)?.trim()?.toIntOrNull() ?: continue
+                val f32 = java.io.File(laserDir, "f%05d.f32".format(idx))
+                if (!f32.isFile || f32.length() < 12L) continue
+                val vp = cols.getOrNull(iVio)?.trim()?.split(Regex("\\s+")) ?: continue
+                if (vp.size < 16) continue
+                val d = DoubleArray(16) { k -> vp[k].toDouble() }
+                val pose = RigidPose.fromRowMajor16(d, 1.0) ?: continue
+                val raw = f32.readBytes()
+                val n = raw.size / 12
+                val bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                val pts = FloatArray(n * 3) { bb.getFloat() * 0.001f }
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts))
+            }
+        }
+        // Case A: real capture-time plane (~68.8 mm) must stay near ~68-70 mm (NEVER drop to 62.8 mm!).
+        val t0 = System.nanoTime()
+        val resCap = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        val msCap = (System.nanoTime() - t0) / 1e6
+        println("Real 112059 (capture 68.8mm) refinePostGlobalBa in %.1f ms: %s".format(msCap, resCap))
+        if (resCap != null) {
+            assertTrue(
+                "Must NEVER drag 68.8 mm baseline down to 62.8 mm! Got ${resCap.refinedPlane.baselineMm}",
+                resCap.refinedPlane.baselineMm in 66.5..71.5,
+            )
+        }
+
+        // Case B: poisoned 62.8 mm plane must self-heal back toward ~68-71 mm!
+        val poisonedPlane = AutoLaserPlane.PlaneModel(
+            nx = 0.9502, ny = -0.0407, nz = 0.3091, dMm = -62.8,
+            residualMadMm = 1.0, inlierCount = 1000, zSpanMm = 200.0, source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+        )
+        val poisonedFrames = frames.map { f ->
+            VioLaserPlaneRefiner.InputFrame(f.pose, VioLaserPlaneRefiner.reprojectFramePointsMeters(f.pointsCamM, poisonedPlane))
+        }
+        val t1 = System.nanoTime()
+        val resHeal = VioLaserPlaneRefiner.refinePostGlobalBa(poisonedFrames)
+        val msHeal = (System.nanoTime() - t1) / 1e6
+        println("Real 112059 (poisoned 62.8mm) refinePostGlobalBa in %.1f ms: %s".format(msHeal, resHeal))
+        assertNotNull("Expected poisoned 62.8 mm plane on real 112059 cube to self-heal", resHeal)
+        resHeal!!
+        assertTrue(
+            "Expected self-healed baseline near 68-71 mm, got ${resHeal.refinedPlane.baselineMm}",
+            resHeal.refinedPlane.baselineMm in 66.5..72.0,
+        )
+        assertTrue(
+            "Expected clear error reduction (${resHeal.initialErrorMm} -> ${resHeal.refinedErrorMm} mm)",
+            resHeal.refinedErrorMm < resHeal.initialErrorMm * 0.85,
+        )
+    }
 }

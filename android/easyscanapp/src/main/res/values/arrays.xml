@@ -145,4 +145,19 @@
         <item>4.0</item>
         <item>5.0</item>
     </string-array>
+
+    <string-array name="laser_stl_voxel_labels">
+        <item>Auto (0.4 mm @ 4K · 0.5 mm @ 1920 · 0.8 mm @ 960)</item>
+        <item>0.3 mm (Ultra-fine · depth 10)</item>
+        <item>0.5 mm (Fine · depth 10)</item>
+        <item>0.8 mm (Balanced · depth 9)</item>
+        <item>1.2 mm (Fast · depth 9)</item>
+    </string-array>
+    <string-array name="laser_stl_voxel_values">
+        <item>auto</item>
+        <item>0.3</item>
+        <item>0.5</item>
+        <item>0.8</item>
+        <item>1.2</item>
+    </string-array>
 </resources>

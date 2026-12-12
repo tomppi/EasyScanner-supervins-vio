@@ -616,13 +616,16 @@ impl Engine {
                     }
                 }
             } else if use_freehand_corridor {
-                let try_tracked = self.tracked_roi_valid && self.tracked_roi_age < 12;
+                let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
+                let max_tracked_age = if f.width * f.height > 4_000_000 { 24 } else { 12 };
+                let min_tracked_pts = (40.0 * hi_scale).round() as usize;
+                let try_tracked = self.tracked_roi_valid && self.tracked_roi_age < max_tracked_age;
                 if try_tracked {
                     roi_frac = self.tracked_roi.area() as f64 / (f.width * f.height) as f64;
                     found = self.laser.detect(f, &self.tracked_roi, &params, &mut self.laser_px);
                     self.tracked_roi_age += 1;
-                    // Check if stripe missed, dropped short, or approached within 50 px of a clipped edge.
-                    let edge_pad = 50.0f32;
+                    // Check if stripe missed, dropped short, or approached within scaled pad of a clipped edge.
+                    let edge_pad = 50.0f32 * hi_scale;
                     let (b_lo, b_hi) = self.tracked_roi_bounds;
                     let max_dim = if self.tracked_roi_vertical { f.width as u32 } else { f.height as u32 };
                     let near_edge = found && self.laser_px.iter().any(|p| {
@@ -630,7 +633,7 @@ impl Engine {
                         (b_lo > 0 && c < b_lo as f32 + edge_pad)
                             || (b_hi < max_dim && c > b_hi as f32 - edge_pad)
                     });
-                    if !found || self.laser_px.len() < 40 || near_edge {
+                    if !found || self.laser_px.len() < min_tracked_pts || near_edge {
                         roi_frac = 1.0;
                         found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
                         self.tracked_roi_age = 0;
@@ -641,7 +644,7 @@ impl Engine {
                     self.tracked_roi_age = 0;
                 }
                 // Update tracked corridor from current frame's detected stripe.
-                if found && self.laser_px.len() >= 40 {
+                if found && self.laser_px.len() >= min_tracked_pts {
                     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
                     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
                     for p in &self.laser_px {

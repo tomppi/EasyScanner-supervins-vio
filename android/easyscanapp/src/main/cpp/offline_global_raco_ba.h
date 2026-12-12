@@ -116,14 +116,30 @@ public:
     int min_loop_inliers = 16;
     double min_tri_angle_deg = 1.2;
     double grav_sigma_rad = 0.012;     // ~0.69 deg IMU gravity prior
-    double odom_rot_base_rad = 0.008;  // ~0.46 deg relative rotation floor
-    double odom_rot_rel = 0.04;
+    double odom_rot_base_rad = 0.003;  // ~0.17 deg Fold5 MEMS gyro relative rotation floor
+    double odom_rot_rel = 0.015;
     double odom_pos_base_m = 0.0025;   // 2.5 mm relative step floor
     double odom_pos_rel = 0.030;       // 3.0% of step length
     double max_accept_rms_px = 2.2;
     double min_scale_ratio = 0.92;
     double max_scale_ratio = 1.08;
     double max_grav_delta_deg = 2.5;
+    // Physical & coverage safety gates (reject sparse starved captures and false symmetry twists):
+    double max_kf_gap_s = 20.0;        // Max unkeyframed gap with significant camera motion (>12 cm or >20 deg)
+    double max_kf_gap_abs_s = 35.0;    // Absolute unkeyframed gap cap regardless of endpoint proximity
+    double pair_yaw_base_deg = 1.8;    // Pre-BA per-loop-pair gyro yaw-drift consistency floor
+    double pair_yaw_deg_per_s = 0.045;
+    double pair_yaw_deg_per_m = 0.35;
+    double pair_yaw_min_deg = 2.5;
+    double pair_yaw_max_deg = 6.0;
+    double odom_twist_floor_deg = 2.0; // Post-BA single-step consecutive-KF odometry twist ceiling
+    double odom_twist_base_deg = 1.5;
+    double odom_twist_deg_per_s = 0.15;
+    double odom_twist_deg_per_m = 2.0;
+    double total_rot_base_deg = 1.5;   // Post-BA total gyro rotation correction ceiling
+    double total_rot_deg_per_s = 0.03;
+    double total_rot_min_deg = 2.5;
+    double total_rot_max_deg = 6.0;
     bool use_aniso_cov = true;
   };
 
@@ -136,6 +152,7 @@ public:
     int pairs_tried = 0;
     int seq_pairs_verified = 0;
     int loop_pairs_verified = 0;
+    int loop_pairs_rej_yaw = 0;
     int tracks_built = 0;
     int points_final = 0;
     double init_rms_px = 0.0;
@@ -144,6 +161,8 @@ public:
     double max_shift_mm = 0.0;
     double max_rot_deg = 0.0;
     double max_grav_delta_deg = 0.0;
+    double max_kf_gap_s = 0.0;
+    double max_step_twist_deg = 0.0;
     double match_ms = 0.0;
     double ba_ms = 0.0;
     double total_ms = 0.0;
@@ -317,21 +336,23 @@ public:
     auto finalizeReport = [&]() {
       res.total_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_start).count();
-      char jbuf[768];
+      char jbuf[1024];
       std::snprintf(
           jbuf, sizeof(jbuf),
           "{\"accepted\":%s,\"reason\":\"%s\",\"kfs_total\":%d,\"kfs_used\":%d,"
           "\"fixed_anchors\":%d,\"pairs_tried\":%d,\"seq_pairs\":%d,\"loop_pairs\":%d,"
-          "\"tracks\":%d,\"points\":%d,\"init_rms_px\":%.3f,\"final_rms_px\":%.3f,"
+          "\"loop_pairs_rej_yaw\":%d,\"tracks\":%d,\"points\":%d,\"init_rms_px\":%.3f,\"final_rms_px\":%.3f,"
           "\"scale_ratio\":%.4f,\"max_shift_mm\":%.2f,\"max_rot_deg\":%.3f,"
-          "\"max_grav_delta_deg\":%.3f,\"match_ms\":%.1f,\"ba_ms\":%.1f,\"total_ms\":%.1f}",
+          "\"max_grav_delta_deg\":%.3f,\"max_kf_gap_s\":%.2f,\"max_step_twist_deg\":%.3f,"
+          "\"match_ms\":%.1f,\"ba_ms\":%.1f,\"total_ms\":%.1f}",
           res.accepted ? "true" : "false",
           res.reject_reason.c_str(),
           res.kfs_total, res.kfs_used, res.fixed_anchors,
           res.pairs_tried, res.seq_pairs_verified, res.loop_pairs_verified,
-          res.tracks_built, res.points_final,
+          res.loop_pairs_rej_yaw, res.tracks_built, res.points_final,
           res.init_rms_px, res.final_rms_px,
           res.scale_ratio, res.max_shift_mm, res.max_rot_deg, res.max_grav_delta_deg,
+          res.max_kf_gap_s, res.max_step_twist_deg,
           res.match_ms, res.ba_ms, res.total_ms);
       res.json_report = jbuf;
       if (res.accepted) {
@@ -369,6 +390,32 @@ public:
       if (kfs[i]->is_fixed_anchor) ++fixed_cnt;
     }
     res.fixed_anchors = fixed_cnt;
+
+    // 1b. Coverage safety gate: never interpolate a 6-DoF BA warp across massive unkeyframed blind gaps
+    // (e.g. a stalled keyframer or >20 s dropout while orbiting) and precompute cumulative VIO path length.
+    std::vector<double> cum_vio_dist((size_t)M, 0.0);
+    double max_kf_gap_s = 0.0;
+    bool sparse_gap_bad = false;
+    for (int i = 1; i < M; ++i) {
+      const double ds = (kfs[i]->p_CinW_vio - kfs[i - 1]->p_CinW_vio).norm();
+      cum_vio_dist[i] = cum_vio_dist[i - 1] + (std::isfinite(ds) ? ds : 0.0);
+      const double dt = kfs[i]->ts - kfs[i - 1]->ts;
+      if (std::isfinite(dt) && dt > max_kf_gap_s) max_kf_gap_s = dt;
+      if (std::isfinite(dt) && dt > opt.max_kf_gap_s) {
+        const double drot_deg = logSO3(kfs[i]->R_WC_vio * kfs[i - 1]->R_WC_vio.transpose()).norm() * (180.0 / M_PI);
+        if (dt > opt.max_kf_gap_abs_s || ds > 0.12 || drot_deg > 20.0) {
+          sparse_gap_bad = true;
+        }
+      }
+    }
+    res.max_kf_gap_s = max_kf_gap_s;
+    if (sparse_gap_bad) {
+      res.reject_reason = "sparse_kf_gap";
+      finalizeReport();
+      GBALOGW("rejected (sparse_kf_gap): max_kf_gap=%.1fs (limit=%.1fs/%.1fs) kfs=%d/%d",
+              res.max_kf_gap_s, opt.max_kf_gap_s, opt.max_kf_gap_abs_s, res.kfs_used, res.kfs_total);
+      return res;
+    }
 
     // 2. Discover sequential + covisible loop candidate pairs.
     const std::vector<CandPair> cand_pairs = discoverPairs(kfs, opt.max_pairs);
@@ -419,14 +466,29 @@ public:
         continue;
       }
 
-      // Gravity consistency gate on non-sequential loop pairs: IMU gravity in A & B must agree
-      // under the recovered relative rotation R_ba_est (rejects repetitive-texture false loops!).
-      if (cp.is_loop) {
+      // Gravity & gyro yaw-drift consistency gates on ALL verified pairs (both sequential & loop):
+      // 1. IMU gravity in A & B must agree under R_ba_est (<= 4.5 deg).
+      // 2. Recovered world-Z yaw vs integrated MEMS gyro must stay within physical yaw-drift
+      //    bounds (rejects round/repetitive-texture symmetry matches & small-baseline 5-pt flips
+      //    before tracks are built).
+      {
         const Eigen::Vector3d g_a = A.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
         const Eigen::Vector3d g_b = B.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
         const double g_cos = std::clamp((R_ba_est * g_a).dot(g_b), -1.0, 1.0);
         const double g_err_deg = std::acos(g_cos) * (180.0 / M_PI);
         if (!std::isfinite(g_err_deg) || g_err_deg > 4.5) {
+          continue;
+        }
+        const Eigen::Matrix3d R_err_W = A.R_WC_vio * R_ba_est.transpose() * B.R_WC_vio.transpose();
+        const double yaw_err_deg = std::fabs(std::atan2(R_err_W(1, 0), R_err_W(0, 0))) * (180.0 / M_PI);
+        const double pair_dt = std::max(0.0, std::fabs(B.ts - A.ts));
+        const double pair_path_m = std::max(0.0, cum_vio_dist[cp.b] - cum_vio_dist[cp.a]);
+        const double allow_yaw_deg = std::clamp(
+            std::max(opt.pair_yaw_base_deg + opt.pair_yaw_deg_per_s * pair_dt,
+                     opt.pair_yaw_base_deg + opt.pair_yaw_deg_per_m * pair_path_m),
+            opt.pair_yaw_min_deg, opt.pair_yaw_max_deg);
+        if (!std::isfinite(yaw_err_deg) || yaw_err_deg > allow_yaw_deg) {
+          if (cp.is_loop) res.loop_pairs_rej_yaw++;
           continue;
         }
       }
@@ -549,6 +611,51 @@ public:
     res.max_shift_mm = max_shift_m * 1000.0;
     res.max_rot_deg = max_rot_deg;
 
+    // Single-step odometry twist gate & total gyro rotation ceiling:
+    // Rejects any BA solution that introduces physically impossible single-edge gyro twist
+    // (e.g. 4.2 deg in 0.6 s) or bends total heading past Fold5 MEMS gyro drift limits.
+    bool odom_twist_bad = false;
+    double max_step_twist_deg = 0.0;
+    if (all_finite) {
+      for (int i = 0; i + 1 < M; ++i) {
+        const Eigen::Matrix3d R_rel_vio = R_cw_vio[i + 1] * R_cw_vio[i].transpose();
+        const Eigen::Matrix3d R_rel_opt = R_cw[i + 1] * R_cw[i].transpose();
+        const double twist_deg = logSO3(R_rel_opt * R_rel_vio.transpose()).norm() * (180.0 / M_PI);
+        if (std::isfinite(twist_deg) && twist_deg > max_step_twist_deg) {
+          max_step_twist_deg = twist_deg;
+        }
+        const double dt = std::max(0.0, kfs[i + 1]->ts - kfs[i]->ts);
+        const double ds = (kfs[i + 1]->p_CinW_vio - kfs[i]->p_CinW_vio).norm();
+        const double allow_step = std::max(
+            opt.odom_twist_floor_deg,
+            opt.odom_twist_base_deg + opt.odom_twist_deg_per_s * dt + opt.odom_twist_deg_per_m * ds);
+        if (!std::isfinite(twist_deg) || twist_deg > allow_step) {
+          odom_twist_bad = true;
+        }
+      }
+    }
+    res.max_step_twist_deg = max_step_twist_deg;
+
+    const double scan_dur_s = (M >= 2 && kfs.back()->ts > kfs.front()->ts)
+        ? (kfs.back()->ts - kfs.front()->ts) : 0.0;
+    const double max_allowed_rot_deg = std::clamp(
+        opt.total_rot_base_deg + opt.total_rot_deg_per_s * scan_dur_s,
+        opt.total_rot_min_deg, opt.total_rot_max_deg);
+    double max_vio_rot_deg = 0.0;
+    if (all_finite) {
+      int gauge_idx = 0;
+      for (int i = 0; i < M; ++i) {
+        if (is_fixed[i]) { gauge_idx = i; break; }
+      }
+      const Eigen::Matrix3d R_gauge_vio = res.opt_R_WC[gauge_idx] * kfs[gauge_idx]->R_WC_vio.transpose();
+      for (int i = 0; i < M; ++i) {
+        const Eigen::Matrix3d R_rel =
+            R_gauge_vio.transpose() * (res.opt_R_WC[i] * kfs[i]->R_WC_vio.transpose());
+        const double r_deg = logSO3(R_rel).norm() * (180.0 / M_PI);
+        if (std::isfinite(r_deg) && r_deg > max_vio_rot_deg) max_vio_rot_deg = r_deg;
+      }
+    }
+
     if (!all_finite) {
       res.reject_reason = "non_finite_pose";
     } else if (valid_final < 40) {
@@ -561,6 +668,10 @@ public:
       res.reject_reason = "scale_ratio_out_of_bounds";
     } else if (max_grav_deg > opt.max_grav_delta_deg) {
       res.reject_reason = "gravity_tilt_exceeded";
+    } else if (odom_twist_bad) {
+      res.reject_reason = "odom_twist_exceeded";
+    } else if (max_rot_deg > max_allowed_rot_deg || max_vio_rot_deg > max_allowed_rot_deg) {
+      res.reject_reason = "total_rot_exceeded";
     } else {
       res.accepted = true;
       res.reject_reason = "ok";
@@ -588,11 +699,12 @@ public:
     }
 
     finalizeReport();
-    GBALOG("accepted=%d (%s) kfs=%d/%d pairs=%d(seq=%d,loop=%d) pts=%d rms=%.2f->%.2fpx scale=%.4f grav=%.2fdeg shift=%.1fmm/%.2fdeg t=%.0fms(m=%.0f,ba=%.0f)",
+    GBALOG("accepted=%d (%s) kfs=%d/%d gap=%.1fs pairs=%d(seq=%d,loop=%d,rejYaw=%d) pts=%d rms=%.2f->%.2fpx scale=%.4f grav=%.2fdeg twist=%.2fdeg shift=%.1fmm/%.2fdeg t=%.0fms(m=%.0f,ba=%.0f)",
            res.accepted ? 1 : 0, res.reject_reason.c_str(),
-           res.kfs_used, res.kfs_total, res.pairs_tried, res.seq_pairs_verified, res.loop_pairs_verified,
+           res.kfs_used, res.kfs_total, res.max_kf_gap_s, res.pairs_tried,
+           res.seq_pairs_verified, res.loop_pairs_verified, res.loop_pairs_rej_yaw,
            res.points_final, res.init_rms_px, res.final_rms_px, res.scale_ratio,
-           res.max_grav_delta_deg, res.max_shift_mm, res.max_rot_deg,
+           res.max_grav_delta_deg, res.max_step_twist_deg, res.max_shift_mm, res.max_rot_deg,
            res.total_ms, res.match_ms, res.ba_ms);
     return res;
   }
@@ -1224,15 +1336,17 @@ private:
       const double sig_t = std::clamp(opt.odom_pos_base_m + opt.odom_pos_rel * step_m,
                                       opt.odom_pos_base_m, 0.025);
       const double sig_r = std::clamp(opt.odom_rot_base_rad + opt.odom_rot_rel * rot_rad,
-                                      opt.odom_rot_base_rad, 0.040);
+                                      opt.odom_rot_base_rad, 0.015);
       odom_edges.push_back({i, i + 1, R_ji, t_ji, 1.0 / sig_r, 1.0 / sig_t});
     }
 
     // Precompute IMU gravity vectors in each camera frame.
+    // Continuous 400 Hz MEMS gyro rotation & gravity priors use exact quadratic L2 (never Huber)
+    // so outlier visual matches cannot break a single odometry seam open past a Huber knee.
     std::vector<Eigen::Vector3d> grav_meas((size_t)M);
     for (int i = 0; i < M; ++i) grav_meas[i] = R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
     const double inv_sig_g = (opt.grav_sigma_rad > 1e-6) ? (1.0 / opt.grav_sigma_rad) : 0.0;
-    constexpr double kPriorHuber = 2.5;
+    constexpr double kPriorTransHuber = 4.0;
 
     std::vector<Eigen::Vector3d> cur_X((size_t)NP);
     for (int lp = 0; lp < NP; ++lp) cur_X[lp] = points[pt_map[lp]].X;
@@ -1260,14 +1374,14 @@ private:
         const Eigen::Vector3d t_ji = tv[oe.j] - R_ji * tv[oe.i];
         const Eigen::Vector3d er = logSO3(R_ji * oe.R_ji_meas.transpose()) * oe.inv_sig_r;
         const Eigen::Vector3d et = (t_ji - oe.t_ji_meas) * oe.inv_sig_t;
-        cost += huberCost(er.norm(), kPriorHuber);
-        cost += huberCost(et.norm(), kPriorHuber);
+        cost += 0.5 * er.squaredNorm();
+        cost += huberCost(et.norm(), kPriorTransHuber);
       }
       if (inv_sig_g > 0.0) {
         for (int i = 0; i < M; ++i) {
           if (pose_slot[i] < 0) continue;
           const Eigen::Vector3d eg = (Rv[i] * Eigen::Vector3d(0.0, 0.0, 1.0) - grav_meas[i]) * inv_sig_g;
-          cost += huberCost(eg.norm(), kPriorHuber);
+          cost += 0.5 * eg.squaredNorm();
         }
       }
       return cost;
@@ -1348,8 +1462,8 @@ private:
         const Eigen::Vector3d t_ji = cur_t[oe.j] - R_ji * cur_t[oe.i];
         const Eigen::Vector3d er = logSO3(R_ji * oe.R_ji_meas.transpose()) * oe.inv_sig_r;
         const Eigen::Vector3d et = (t_ji - oe.t_ji_meas) * oe.inv_sig_t;
-        const double wr = huberWeight(er.norm(), kPriorHuber);
-        const double wt = huberWeight(et.norm(), kPriorHuber);
+        const double wr = 1.0;
+        const double wt = huberWeight(et.norm(), kPriorTransHuber);
 
         const int si = pose_slot[oe.i];
         const int sj = pose_slot[oe.j];
@@ -1408,7 +1522,7 @@ private:
           if (si < 0) continue;
           const Eigen::Vector3d g_cur = cur_R[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
           const Eigen::Vector3d eg = (g_cur - grav_meas[i]) * inv_sig_g;
-          const double wg = huberWeight(eg.norm(), kPriorHuber);
+          const double wg = 1.0;
           const Eigen::Matrix3d Jg = -inv_sig_g * skew(g_cur);
           const int ci = 6 * si;
           Hcc.block<3, 3>(ci, ci).noalias() += wg * (Jg.transpose() * Jg);

@@ -68,9 +68,31 @@ class AutoLaserPlaneDiagnosticsTest {
             sigmaYawDeg = 0.11,
             sigmaRollDeg = 0.19,
             estErr30cmMm = 1.45,
+            azimuthSpanDeg = 145.0,
+            deskMadMm = 0.55,
         )
         assertEquals(AutoLaserPlane.QualityGrade.GOOD, good.qualityGrade())
         assertTrue(good.weakReasons().isEmpty())
+
+        // Single-direction sweep (< 75 deg azimuth) must be FAIR with "rotate" guidance, never GOOD.
+        val narrowAz = good.copy(azimuthSpanDeg = 22.0)
+        assertEquals(AutoLaserPlane.QualityGrade.FAIR, narrowAz.qualityGrade())
+        assertTrue(narrowAz.weakReasons().any { it.contains("rotate") })
+
+        // Real 640x480 120° UW Fold5 metrics (surfaceMad=4.6mm, deskMad=1.85mm ≈ 3.2× mad,
+        // est30cm=2.4mm at B=71mm, az=97°) must reach GOOD, while genuinely poor desk/30cm metrics
+        // remain BAD.
+        val fold5UwGood = good.copy(
+            residualMadMm = 0.58,
+            surfaceMadMm = 4.6,
+            deskMadMm = 1.85,
+            estErr30cmMm = 2.4,
+            azimuthSpanDeg = 97.0,
+        )
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, fold5UwGood.qualityGrade())
+        assertTrue(fold5UwGood.weakReasons().isEmpty())
+        assertEquals(AutoLaserPlane.QualityGrade.BAD, fold5UwGood.copy(deskMadMm = 5.2).qualityGrade())
+        assertEquals(AutoLaserPlane.QualityGrade.BAD, fold5UwGood.copy(estErr30cmMm = 5.4).qualityGrade())
 
         val tmp = File.createTempFile("auto_plane_diag_", ".json")
         try {
@@ -91,6 +113,8 @@ class AutoLaserPlaneDiagnosticsTest {
             assertEquals(0.11, loaded.sigmaYawDeg, 0.02)
             assertEquals(0.19, loaded.sigmaRollDeg, 0.02)
             assertEquals(1.45, loaded.estErr30cmMm, 0.05)
+            assertEquals(145.0, loaded.azimuthSpanDeg, 0.5)
+            assertEquals(0.55, loaded.deskMadMm, 0.02)
         } finally {
             tmp.delete()
         }
@@ -193,12 +217,12 @@ class AutoLaserPlaneDiagnosticsTest {
             landmarks[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 0.0016).toFloat() // ±0.8 mm flat table
         }
 
-        // Sweep smoothly from Z=150 mm out to Z=470 mm across 36 frames
+        // Sweep smoothly from Z=150 mm out to Z=470 mm while rotating 180 deg across 36 frames
         var locked: AutoLaserPlane.PlaneModel? = null
         for (fi in 0 until 36) {
             val zCam = 0.15 + 0.32 * (fi / 35.0)
             val tilt = 0.12 + 0.06 * sin(fi * 0.3)
-            val yaw = 0.25 * cos(fi * 0.2)
+            val yaw = Math.toRadians(180.0 * (fi / 35.0))
             val zc = doubleArrayOf(sin(tilt) * cos(yaw), sin(tilt) * sin(yaw), -cos(tilt))
             val up = doubleArrayOf(-sin(yaw), cos(yaw), 0.0)
             val rx0 = up[1] * zc[2] - up[2] * zc[1]
@@ -249,6 +273,8 @@ class AutoLaserPlaneDiagnosticsTest {
         assertEquals(2.2, locked.rollDeg, 0.35)
         assertTrue("Expected zSpan >= 200 mm, got ${locked.zSpanMm}", locked.zSpanMm >= 200.0)
         assertTrue("Expected ySpan >= 100 mm, got ${locked.ySpanMm}", locked.ySpanMm >= 100.0)
+        assertTrue("Expected azimuthSpan >= 120 deg, got ${locked.azimuthSpanDeg}", locked.azimuthSpanDeg >= 120.0)
+        assertTrue("Expected deskMad <= 0.8 mm, got ${locked.deskMadMm}", locked.deskMadMm <= 0.8)
         assertTrue("Expected estErr30cm <= 2.0 mm, got ${locked.estErr30cmMm}", locked.estErr30cmMm <= 2.0)
         assertTrue("Expected activeBins >= 10, got ${locked.activeBins}", locked.activeBins >= 10)
         assertTrue("Expected populated binFill array", cal.lastStatus.binFill.count { it > 0f } >= 10)
@@ -307,7 +333,10 @@ class AutoLaserPlaneDiagnosticsTest {
         assertTrue("Expected baseline in 71..76.5 mm, got ${res.refinedPlane.baselineMm}", res.refinedPlane.baselineMm in 71.0..76.5)
         assertTrue("Expected yaw in 1.4..2.5 deg, got ${res.refinedPlane.yawDeg}", res.refinedPlane.yawDeg in 1.4..2.5)
         assertTrue("Expected roll in 1.6..3.2 deg, got ${res.refinedPlane.rollDeg}", res.refinedPlane.rollDeg in 1.6..3.2)
-        assertTrue("Expected strong thinning: ${res.initialErrorMm} -> ${res.refinedErrorMm}", res.refinedErrorMm < 1.55)
+        assertTrue(
+            "Expected strong cross-view error reduction: ${res.initialErrorMm} -> ${res.refinedErrorMm}",
+            res.refinedErrorMm < 2.35 && res.refinedErrorMm < res.initialErrorMm * 0.70,
+        )
 
         // Verify idempotence: re-running on already-reprojected frames must return null (never drift)!
         val reprojected = frames.map { f ->
@@ -363,5 +392,170 @@ class AutoLaserPlaneDiagnosticsTest {
         }
         val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
         assertNull("Zero-bias calibrated scan must never be modified", res)
+    }
+
+    @Test
+    fun laserOnlyExporterNeverOverwritesSavedAutoLaserPlane() {
+        val scratch = File("/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/scratch/scan_112059")
+        val tmpRoot = File.createTempFile("exporter_purity_", "").apply { delete(); mkdirs() }
+        try {
+            val sessionDir = File(tmpRoot, "session").apply { mkdirs() }
+            val filesDir = File(tmpRoot, "files").apply { mkdirs() }
+            val laserDir = File(sessionDir, "laser").apply { mkdirs() }
+
+            // Seed a saved auto_laser_plane.json that export MUST NEVER overwrite.
+            val savedPlaneFile = File(filesDir, "auto_laser_plane.json")
+            val sentinelPlane = AutoLaserPlane.PlaneModel(
+                nx = 0.948, ny = -0.044, nz = 0.315, dMm = -68.8,
+                residualMadMm = 0.45, inlierCount = 500, zSpanMm = 260.0,
+                source = AutoLaserPlane.SOURCE_VIO_SURFACE,
+                azimuthSpanDeg = 160.0, deskMadMm = 0.42,
+            )
+            assertTrue(AutoLaserPlane().apply { seedPlane(sentinelPlane) }.saveToFile(savedPlaneFile))
+            val savedBytesBefore = savedPlaneFile.readText()
+
+            // Build a 32-frame VIO laser session (with synthetic biased points that would trigger
+            // refinement if enabled).
+            val csvSb = StringBuilder(
+                "frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance,reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg\n",
+            )
+            for (fi in 0 until 32) {
+                val az = Math.toRadians(fi * 360.0 / 32.0)
+                val cx = 0.22 * cos(az); val cy = 0.22 * sin(az); val cz = 0.14
+                var zx = -cx; var zy = -cy; var zz = -cz
+                val zl = sqrt(zx * zx + zy * zy + zz * zz); zx /= zl; zy /= zl; zz /= zl
+                var xx = zy; var xy = -zx; val xl = sqrt(xx * xx + xy * xy); xx /= xl; xy /= xl
+                val yx = -zz * xy; val yy = zz * xx; val yz = zx * xy - zy * xx
+                val tx = -(xx * cx + xy * cy); val ty = -(yx * cx + yy * cy + yz * cz); val tz = -(zx * cx + zy * cy + zz * cz)
+                val poseStr = "$xx $xy 0.0 $tx $yx $yy $yz $ty $zx $zy $zz $tz 0 0 0 1"
+                csvSb.append("$fi,${fi * 33_000_000L},1,0,0,0,0,0,0,0,0,220,0,700,700,320,240,2,20,4.0,20,,$poseStr,\n")
+                val bb = ByteBuffer.allocate(20 * 3 * 4).order(ByteOrder.LITTLE_ENDIAN)
+                for (k in 0 until 20) {
+                    val y = -40f + 4f * k
+                    val z = 220f + 2f * (k % 5)
+                    val x = (68.8f - 0.315f * z + 0.044f * y) / 0.948f
+                    bb.putFloat(x); bb.putFloat(y); bb.putFloat(z)
+                }
+                File(laserDir, "f%05d.f32".format(fi)).writeBytes(bb.array())
+            }
+            File(sessionDir, "frames.csv").writeText(csvSb.toString())
+
+            // Default export (planeRefinementEnabled = false) even with globalBaAccepted = true
+            // must skip all post-scan plane refinement and keep auto_laser_plane.json untouched.
+            val resDefault = LaserOnlyExporter.export(
+                sessionDir = sessionDir,
+                filesDir = filesDir,
+                globalBaAccepted = true,
+            )
+            assertNull("Default export must not run post-scan plane refiner", resDefault.planeRefinedSummary)
+            assertEquals("Saved auto_laser_plane.json must remain byte-for-byte untouched", savedBytesBefore, savedPlaneFile.readText())
+
+            // Even explicit opt-in planeRefinementEnabled = true must stay strictly session-only.
+            val resOptIn = LaserOnlyExporter.export(
+                sessionDir = sessionDir,
+                filesDir = filesDir,
+                planeRefinementEnabled = true,
+                globalBaAccepted = true,
+            )
+            assertEquals("Opt-in refinement must never overwrite auto_laser_plane.json", savedBytesBefore, savedPlaneFile.readText())
+            val optInSummary = resOptIn.planeRefinedSummary
+            if (optInSummary != null) {
+                assertTrue(optInSummary.contains("session-only"))
+            }
+            // Keep unused local clean.
+            assertTrue(scratch.name.isNotEmpty())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun highResWideStlVoxelScalingAndFrameResultCapacity() {
+        // Default Auto STL voxel detail scales cleanly with Wide capture resolution so 1920/4K scans
+        // preserve fine geometry while explicit user overrides are respected verbatim.
+        val dummyBoard = AppSettings.Board(8, 8, 45.0, 33.3, 5)
+        val dummyDraw = AppSettings.Draw(true, true, true, true, true)
+        val dummyPhotos = AppSettings.Photos("both", 5.0, 50.0, 10.0, 40.0, 8.0, true)
+        val base = AppSettings(
+            targetFps = 60, autoResolution = false, maxLongSide = 0, cameraId = "0",
+            manualFocus = false, focusDiopters = 3f, manualExposure = false, exposureUs = 8000,
+            iso = 400, exposureComp = 0, board = dummyBoard, laserEnabled = true, laserColor = "red",
+            laserThresh = 20, laserMinSat = 60, laserWithoutBoard = true, volumeHeightMm = 0.0,
+            volumeMarginMm = 20.0, calibViews = 64, planeViews = 10, aruco3 = false,
+            roiTracking = true, draw = dummyDraw, photos = dummyPhotos, expertMode = false,
+            trackerDebug = false, boardConfirmed = null,
+            captureRangeEnabled = true, captureToleranceCm = 12,
+            laserStlVoxelMm = AppSettings.DEFAULT_LASER_STL_VOXEL_MM,
+        )
+        assertEquals(0.4f, base.resolvedLaserStlVoxelMm(4080), 1e-4f)
+        assertEquals(0.4f, base.resolvedLaserStlVoxelMm(4000), 1e-4f)
+        assertEquals(0.5f, base.resolvedLaserStlVoxelMm(1920), 1e-4f)
+        assertEquals(0.8f, base.resolvedLaserStlVoxelMm(960), 1e-4f)
+        assertEquals(0.3f, base.copy(laserStlVoxelMm = 0.3f).resolvedLaserStlVoxelMm(4080), 1e-4f)
+        assertEquals(1.2f, base.copy(laserStlVoxelMm = 1.2f).resolvedLaserStlVoxelMm(4080), 1e-4f)
+
+        // FrameResult default capacity must hold a full 3060-pt 4080x3060 stripe without frame-1 drop.
+        assertTrue(FrameResult().data.size >= 48 * 1024)
+
+        // Streaming zero-copy SplatExporter.writeHeightColoredSplatMm must produce valid 32-byte records.
+        val tmpSplat = File.createTempFile("streaming_splat_", ".splat")
+        try {
+            val pts = floatArrayOf(
+                0.01f, 0.02f, 0.00f,
+                0.03f, 0.02f, 0.01f,
+                0.01f, 0.04f, 0.02f,
+                0.03f, 0.04f, 0.03f,
+            )
+            val written = SplatExporter.writeHeightColoredSplatMm(tmpSplat, pts, 4, 0.0f, 0.03f)
+            assertEquals(4, written)
+            assertEquals(4L * 32L, tmpSplat.length())
+        } finally {
+            tmpSplat.delete()
+        }
+    }
+
+    @Test
+    fun viewfinderFreezeGateLifecycle() {
+        val gate = MainActivity.ViewfinderFreezeGate()
+        val scanA = File("/tmp/scan_a")
+        val scanB = File("/tmp/scan_b")
+
+        // Before resume, camera cannot open; once resumed, it can.
+        assertFalse(gate.canStartCamera())
+        assertTrue(gate.onResume())
+        assertTrue(gate.canStartCamera())
+
+        // Freezing on capture finish blocks camera start until that scan's processing finishes.
+        gate.freezeFor(scanA)
+        assertTrue(gate.isFrozen)
+        assertFalse(gate.canStartCamera())
+        assertFalse(gate.resumeAfter(scanB)) // wrong scan token ignored
+        assertTrue(gate.isFrozen)
+        assertTrue(gate.resumeAfter(scanA))  // resumes immediately when still foregrounded
+        assertFalse(gate.isFrozen)
+        assertTrue(gate.canStartCamera())
+
+        // Backgrounding + foregrounding mid-export keeps camera frozen until processing ends.
+        gate.freezeFor(scanA)
+        gate.onPause()
+        assertFalse(gate.onResume())
+        assertFalse(gate.canStartCamera())
+        assertTrue(gate.resumeAfter(scanA))
+        assertTrue(gate.canStartCamera())
+
+        // Export finishing while paused must NOT open camera in background, but next onResume must.
+        gate.freezeFor(scanB)
+        gate.onPause()
+        assertFalse(gate.resumeAfter(scanB))
+        assertFalse(gate.isFrozen)
+        assertFalse(gate.canStartCamera())
+        assertTrue(gate.onResume())
+        assertTrue(gate.canStartCamera())
+
+        // Manual New Scan unfreezes immediately and stale completion is ignored.
+        gate.freezeFor(scanA)
+        assertTrue(gate.resumeAfter(null))
+        assertTrue(gate.canStartCamera())
+        assertFalse(gate.resumeAfter(scanA))
     }
 }

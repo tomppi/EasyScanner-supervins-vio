@@ -653,13 +653,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             )
             ov.surfaceDetected -> String.format(
                 loc,
-                "Flat ±%.1fmm · %d/%d bins · %s (%.0f/%.0fmm)",
+                "Flat ±%.1fmm · %d/%d bins · %s · Az %.0f°",
                 ov.surfaceMadMm,
                 ov.activeBins,
                 ov.requiredBins,
                 zRangeStr,
-                ov.zSpanMm,
-                ov.requiredSpanMm,
+                ov.azimuthSpanDeg,
             )
             else -> {
                 val why = when (ov.rejectReason) {
@@ -671,27 +670,27 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     "grazing_view" -> " (face surface more squarely)"
                     else -> ""
                 }
-                "Aim at flat textured desk/wall · sweep 15–45 cm$why"
+                "Aim at flat textured desk/wall · sweep 15–45 cm & rotate ≥75°$why"
             }
         }
         val line2 = if (lp != null) {
-            val biasPart = if (lp.maxBinBiasMm.isFinite()) String.format(loc, " · Bias %.1fmm", lp.maxBinBiasMm) else ""
+            val azPart = if (lp.azimuthSpanDeg.isFinite()) String.format(loc, " · Az %.0f°", lp.azimuthSpanDeg) else ""
+            val deskPart = if (lp.deskMadMm.isFinite()) String.format(loc, " · Desk ±%.2fmm", lp.deskMadMm) else ""
             val errPart = if (lp.estErr30cmMm.isFinite()) String.format(loc, " · @30cm ±%.1fmm", lp.estErr30cmMm) else ""
             String.format(
                 loc,
-                "MAD %.2fmm · Inl %.0f%% · %s (%db/%df)%s%s",
+                "MAD %.2fmm · %s (%db)%s%s%s",
                 lp.residualMadMm,
-                lp.inlierFrac * 100.0,
                 zRangeStr,
                 lp.activeBins,
-                lp.framesAccepted,
-                biasPart,
+                azPart,
+                deskPart,
                 errPart,
             )
         } else {
             String.format(
                 loc,
-                "Pts %d/%d · Frames %d · Target ≥200mm span & ≥9 bins",
+                "Pts %d/%d · Frames %d · Target ≥200mm span, ≥9 bins & ≥75° rotate",
                 ov.totalPoints,
                 ov.requiredPoints,
                 ov.framesAccepted,
@@ -702,8 +701,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             if (grade == AutoLaserPlane.QualityGrade.GOOD) {
                 val sYaw = if (lp.sigmaYawDeg.isFinite()) String.format(loc, "σYaw %.2f°", lp.sigmaYawDeg) else ""
                 val sRoll = if (lp.sigmaRollDeg.isFinite()) String.format(loc, " · σRoll %.2f°", lp.sigmaRollDeg) else ""
-                val ySp = if (lp.ySpanMm.isFinite()) String.format(loc, " · Y %.0fmm", lp.ySpanMm) else ""
-                "Ready to scan ($sYaw$sRoll$ySp)"
+                val biasStr = if (lp.maxBinBiasMm.isFinite()) String.format(loc, " · Bias %.1fmm", lp.maxBinBiasMm) else ""
+                "Ready to scan ($sYaw$sRoll$biasStr)"
             } else if (weak.isNotEmpty()) {
                 "Keep sweeping: " + weak.take(3).joinToString(" · ")
             } else null

@@ -20,8 +20,8 @@
 
 namespace {
 
-constexpr int CNN_W = 384;
-constexpr int CNN_H = 288;
+constexpr int CNN_W = 960;
+constexpr int CNN_H = 720;
 constexpr int CNN_N = CNN_W * CNN_H;
 
 struct LaserCnnEngine {
@@ -34,6 +34,8 @@ struct LaserCnnEngine {
 
   bool ready = false;
   bool usingQnn = false;
+  bool usingHtp = false;
+  bool gpuFallbackTried = false;
   bool nanFallbackDone = false;
   std::string backendName = "OFF";
   std::string savedLibDir;
@@ -66,6 +68,7 @@ void destroyInterpreter(LaserCnnEngine* e) {
   e->inTensor = nullptr;
   e->outTensor = nullptr;
   e->usingQnn = false;
+  e->usingHtp = false;
   e->ready = false;
 }
 
@@ -117,6 +120,53 @@ bool initCpuFallback(LaserCnnEngine* e) {
   return true;
 }
 
+bool initGpuFp16Fallback(LaserCnnEngine* e) {
+  if (!e || e->savedLibDir.empty()) return false;
+  destroyInterpreter(e);
+  auto t0 = std::chrono::steady_clock::now();
+  std::string modelStr = e->savedModelPath;
+  auto slash = modelStr.find_last_of('/');
+  std::string cacheDir = (slash != std::string::npos ? modelStr.substr(0, slash) : ".") + "/qnn-cache";
+  mkdir(cacheDir.c_str(), 0755);
+  std::string gpuCache = cacheDir + "/gpu_fp16";
+  mkdir(gpuCache.c_str(), 0755);
+  std::string backend = e->savedLibDir + "/libQnnGpu.so";
+
+  auto qopt = TfLiteQnnDelegateOptionsDefault();
+  qopt.backend_type = kGpuBackend;
+  qopt.library_path = backend.c_str();
+  qopt.gpu_options.precision = kGpuFp16;
+  qopt.gpu_options.performance_mode = kGpuHigh;
+  qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
+  qopt.log_level = kLogLevelWarn;
+
+  TfLiteDelegate* del = TfLiteQnnDelegateCreate(&qopt);
+  if (!del) return false;
+  auto* opts = TfLiteInterpreterOptionsCreate();
+  TfLiteInterpreterOptionsSetNumThreads(opts, 4);
+  TfLiteInterpreterOptionsAddDelegate(opts, del);
+  TfLiteInterpreter* interp = TfLiteInterpreterCreate(e->model, opts);
+  TfLiteInterpreterOptionsDelete(opts);
+  if (interp && TfLiteInterpreterAllocateTensors(interp) == kTfLiteOk) {
+    e->qnn = del;
+    e->interp = interp;
+    if (bindTensors(e)) {
+      e->usingQnn = true;
+      e->usingHtp = false;
+      e->backendName = "QNN-GPU-FP16";
+      e->ready = true;
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      LCLOG("LaserCNN runtime fallback to QNN-GPU-FP16 ready in %.0f ms", ms);
+      return true;
+    }
+    e->qnn = nullptr;
+    e->interp = nullptr;
+  }
+  if (interp) TfLiteInterpreterDelete(interp);
+  TfLiteQnnDelegateDelete(del);
+  return false;
+}
+
 bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath,
                     const std::string& tokenBase, std::chrono::steady_clock::time_point t0) {
   std::string skelDir(libDir ? libDir : "");
@@ -125,7 +175,7 @@ bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath
   std::string cacheDir = (slash != std::string::npos ? modelStr.substr(0, slash) : ".") + "/qnn-cache";
   mkdir(cacheDir.c_str(), 0755);
 
-  auto tryDelegate = [&](const char* label, TfLiteQnnDelegateOptions& qopt) -> bool {
+  auto tryDelegate = [&](const char* label, bool isHtp, TfLiteQnnDelegateOptions& qopt) -> bool {
     TfLiteDelegate* del = TfLiteQnnDelegateCreate(&qopt);
     if (!del) return false;
     auto* opts = TfLiteInterpreterOptionsCreate();
@@ -138,10 +188,11 @@ bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath
       e->interp = interp;
       if (bindTensors(e)) {
         e->usingQnn = true;
+        e->usingHtp = isHtp;
         e->backendName = label;
         e->ready = true;
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        LCLOG("LaserCNN %s delegate ready in %.0f ms (HMX parallel MAC array)", label, ms);
+        LCLOG("LaserCNN %s delegate ready in %.0f ms (%dx%d)", label, ms, CNN_W, CNN_H);
         return true;
       }
       e->qnn = nullptr;
@@ -152,39 +203,8 @@ bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath
     return false;
   };
 
-  // Tier 1: Qualcomm Adreno GPU FP16 delegate — keeps LaserCNN completely off the Hexagon HTP
-  // NPU so SuperVINS XFeat + LighterGlue have 100% exclusive NPU bandwidth at 60 FPS with zero
-  // HTP queue contention or thermal starvation.
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kGpuBackend;
-    std::string backend = skelDir + "/libQnnGpu.so";
-    std::string gpuCache = cacheDir + "/gpu_fp16";
-    mkdir(gpuCache.c_str(), 0755);
-    qopt.library_path = backend.c_str();
-    qopt.gpu_options.precision = kGpuFp16;
-    qopt.gpu_options.performance_mode = kGpuHigh;
-    qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-GPU-FP16", qopt)) return true;
-  }
-
-  // Tier 2: Qualcomm Adreno GPU FP32 delegate fallback.
-  {
-    auto qopt = TfLiteQnnDelegateOptionsDefault();
-    qopt.backend_type = kGpuBackend;
-    std::string backend = skelDir + "/libQnnGpu.so";
-    std::string gpuCache = cacheDir + "/gpu_fp32";
-    mkdir(gpuCache.c_str(), 0755);
-    qopt.library_path = backend.c_str();
-    qopt.gpu_options.precision = kGpuFp32;
-    qopt.gpu_options.performance_mode = kGpuHigh;
-    qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
-    qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-GPU", qopt)) return true;
-  }
-
-  // Tier 3: Qualcomm Hexagon HTP FP16 NPU (Unsigned PD fallback if GPU delegate is unavailable).
+  // Tier 1: Qualcomm Hexagon HTP FP16 NPU (Unsigned PD) — post-processing runs after VIO stops,
+  // so Hexagon HTP HMX has 100% exclusive bandwidth for full-resolution 960x720 inference.
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
@@ -201,10 +221,10 @@ bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath
     qopt.htp_options.useConvHmx = true;
     qopt.htp_options.useFoldRelu = true;
     qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP", qopt)) return true;
+    if (tryDelegate("QNN-HTP", true, qopt)) return true;
   }
 
-  // Tier 4: Qualcomm Hexagon HTP FP16 NPU (Signed PD fallback).
+  // Tier 2: Qualcomm Hexagon HTP FP16 NPU (Signed PD fallback).
   {
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kHtpBackend;
@@ -221,7 +241,37 @@ bool initQnnCascade(LaserCnnEngine* e, const char* libDir, const char* modelPath
     qopt.htp_options.useConvHmx = true;
     qopt.htp_options.useFoldRelu = true;
     qopt.log_level = kLogLevelWarn;
-    if (tryDelegate("QNN-HTP-Signed", qopt)) return true;
+    if (tryDelegate("QNN-HTP-Signed", true, qopt)) return true;
+  }
+
+  // Tier 3: Qualcomm Adreno GPU FP16 delegate fallback.
+  {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kGpuBackend;
+    std::string backend = skelDir + "/libQnnGpu.so";
+    std::string gpuCache = cacheDir + "/gpu_fp16";
+    mkdir(gpuCache.c_str(), 0755);
+    qopt.library_path = backend.c_str();
+    qopt.gpu_options.precision = kGpuFp16;
+    qopt.gpu_options.performance_mode = kGpuHigh;
+    qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
+    qopt.log_level = kLogLevelWarn;
+    if (tryDelegate("QNN-GPU-FP16", false, qopt)) return true;
+  }
+
+  // Tier 4: Qualcomm Adreno GPU FP32 delegate fallback.
+  {
+    auto qopt = TfLiteQnnDelegateOptionsDefault();
+    qopt.backend_type = kGpuBackend;
+    std::string backend = skelDir + "/libQnnGpu.so";
+    std::string gpuCache = cacheDir + "/gpu_fp32";
+    mkdir(gpuCache.c_str(), 0755);
+    qopt.library_path = backend.c_str();
+    qopt.gpu_options.precision = kGpuFp32;
+    qopt.gpu_options.performance_mode = kGpuHigh;
+    qopt.gpu_options.kernel_repo_dir = gpuCache.c_str();
+    qopt.log_level = kLogLevelWarn;
+    if (tryDelegate("QNN-GPU", false, qopt)) return true;
   }
 
   return false;
@@ -463,43 +513,47 @@ void fillPhysicsInputFromYuv(
 }
 
 int invokeLoadedInput(LaserCnnEngine* e) {
-  if (TfLiteTensorCopyFromBuffer(e->inTensor, e->inBuf.data(),
-                                 e->inBuf.size() * sizeof(float)) != kTfLiteOk) {
-    return -6;
-  }
-  if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) {
-    LCLOGW("Invoke failed on %s; falling back to CPU-4T", e->backendName.c_str());
-    if (e->usingQnn && initCpuFallback(e)) {
-      TfLiteTensorCopyFromBuffer(e->inTensor, e->inBuf.data(), e->inBuf.size() * sizeof(float));
-      if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return -7;
-    } else {
+  auto runOnce = [&]() -> int {
+    if (TfLiteTensorCopyFromBuffer(e->inTensor, e->inBuf.data(),
+                                   e->inBuf.size() * sizeof(float)) != kTfLiteOk) {
+      return -6;
+    }
+    if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) {
       return -7;
     }
-  }
-  if (TfLiteTensorCopyToBuffer(e->outTensor, e->outBuf.data(),
-                               e->outBuf.size() * sizeof(float)) != kTfLiteOk) {
-    return -8;
-  }
-  if (!outputIsFiniteAndValid(e->outBuf)) {
-    if (e->usingQnn && !e->nanFallbackDone) {
-      e->nanFallbackDone = true;
-      LCLOGW("Non-finite output on %s; switching to CPU-4T", e->backendName.c_str());
-      if (!initCpuFallback(e)) return -9;
-      if (TfLiteTensorCopyFromBuffer(e->inTensor, e->inBuf.data(),
-                                     e->inBuf.size() * sizeof(float)) != kTfLiteOk) {
-        return -9;
-      }
-      if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return -9;
-      if (TfLiteTensorCopyToBuffer(e->outTensor, e->outBuf.data(),
-                                   e->outBuf.size() * sizeof(float)) != kTfLiteOk) {
-        return -9;
-      }
-      if (!outputIsFiniteAndValid(e->outBuf)) return -9;
-    } else {
+    if (TfLiteTensorCopyToBuffer(e->outTensor, e->outBuf.data(),
+                                 e->outBuf.size() * sizeof(float)) != kTfLiteOk) {
+      return -8;
+    }
+    if (!outputIsFiniteAndValid(e->outBuf)) {
       return -9;
     }
+    return 0;
+  };
+
+  int rc = runOnce();
+  if (rc == 0) return 0;
+
+  // If HTP fails invoke or emits non-finite values at full resolution, drop down to QNN-GPU-FP16 first.
+  if (e->usingHtp && !e->gpuFallbackTried) {
+    e->gpuFallbackTried = true;
+    LCLOGW("Invoke/output issue (rc=%d) on %s; switching to QNN-GPU-FP16", rc, e->backendName.c_str());
+    if (initGpuFp16Fallback(e)) {
+      rc = runOnce();
+      if (rc == 0) return 0;
+    }
   }
-  return 0;
+
+  // Final safety fallback to CPU-4T if any QNN backend fails at runtime.
+  if (e->usingQnn && !e->nanFallbackDone) {
+    e->nanFallbackDone = true;
+    LCLOGW("Invoke/output issue (rc=%d) on %s; switching to CPU-4T", rc, e->backendName.c_str());
+    if (initCpuFallback(e)) {
+      rc = runOnce();
+      if (rc == 0) return 0;
+    }
+  }
+  return rc;
 }
 
 }  // namespace
@@ -748,30 +802,46 @@ Java_com_rawmechatronics_easyscanner_LaserCnnNpu_nativeDownsampleYuvToNv21(
   if (!dstSigned) return JNI_FALSE;
   auto* dst = reinterpret_cast<uint8_t*>(dstSigned);
 
-  // Luma Y plane: full-coverage area box average
-  for (int dy = 0; dy < dstH; ++dy) {
-    const int sy0 = (dy * srcH) / dstH;
-    const int sy1 = std::min(srcH, std::max(sy0 + 1, ((dy + 1) * srcH) / dstH));
-    uint8_t* dstRow = dst + (size_t)dy * dstW;
-    for (int dx = 0; dx < dstW; ++dx) {
-      const int sx0 = (dx * srcW) / dstW;
-      const int sx1 = std::min(srcW, std::max(sx0 + 1, ((dx + 1) * srcW) / dstW));
-      uint32_t sum = 0;
-      uint32_t cnt = 0;
-      for (int sy = sy0; sy < sy1; ++sy) {
-        const jlong rowOff = (jlong)sy * yRowStride;
-        if (rowOff + sx1 > yCap) continue;
-        const uint8_t* row = ySrc + rowOff;
-        for (int sx = sx0; sx < sx1; ++sx) {
-          sum += row[sx];
-          cnt++;
+  // Luma Y plane: fast 1:1 row copy when native resolution matches (960x720 -> 960x720), else area-box average
+  if (srcW == dstW && srcH == dstH) {
+    if (yRowStride == dstW && (jlong)dstYSize <= yCap) {
+      std::memcpy(dst, ySrc, static_cast<size_t>(dstYSize));
+    } else {
+      for (int dy = 0; dy < dstH; ++dy) {
+        const jlong rowOff = (jlong)dy * yRowStride;
+        uint8_t* dstRow = dst + (size_t)dy * dstW;
+        if (rowOff + dstW <= yCap) {
+          std::memcpy(dstRow, ySrc + rowOff, static_cast<size_t>(dstW));
+        } else {
+          std::memset(dstRow, 0, static_cast<size_t>(dstW));
         }
       }
-      dstRow[dx] = cnt > 0 ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 0;
+    }
+  } else {
+    for (int dy = 0; dy < dstH; ++dy) {
+      const int sy0 = (dy * srcH) / dstH;
+      const int sy1 = std::min(srcH, std::max(sy0 + 1, ((dy + 1) * srcH) / dstH));
+      uint8_t* dstRow = dst + (size_t)dy * dstW;
+      for (int dx = 0; dx < dstW; ++dx) {
+        const int sx0 = (dx * srcW) / dstW;
+        const int sx1 = std::min(srcW, std::max(sx0 + 1, ((dx + 1) * srcW) / dstW));
+        uint32_t sum = 0;
+        uint32_t cnt = 0;
+        for (int sy = sy0; sy < sy1; ++sy) {
+          const jlong rowOff = (jlong)sy * yRowStride;
+          if (rowOff + sx1 > yCap) continue;
+          const uint8_t* row = ySrc + rowOff;
+          for (int sx = sx0; sx < sx1; ++sx) {
+            sum += row[sx];
+            cnt++;
+          }
+        }
+        dstRow[dx] = cnt > 0 ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 0;
+      }
     }
   }
 
-  // Interleaved VU chroma plane (NV21): full-coverage area box average
+  // Interleaved VU chroma plane (NV21): fast 1:1 copy when native resolution matches, else area-box average
   const int srcCw = srcW / 2;
   const int srcCh = srcH / 2;
   const int dstCw = dstW / 2;
@@ -779,30 +849,54 @@ Java_com_rawmechatronics_easyscanner_LaserCnnNpu_nativeDownsampleYuvToNv21(
   uint8_t* dstVu = dst + dstYSize;
   const jlong uvMinCap = std::min(uCap, vCap);
 
-  for (int dy = 0; dy < dstCh; ++dy) {
-    const int sy0 = (dy * srcCh) / dstCh;
-    const int sy1 = std::min(srcCh, std::max(sy0 + 1, ((dy + 1) * srcCh) / dstCh));
-    uint8_t* vuRow = dstVu + (size_t)dy * dstW;
-    for (int dx = 0; dx < dstCw; ++dx) {
-      const int sx0 = (dx * srcCw) / dstCw;
-      const int sx1 = std::min(srcCw, std::max(sx0 + 1, ((dx + 1) * srcCw) / dstCw));
-      uint32_t sumU = 0, sumV = 0, cnt = 0;
-      for (int sy = sy0; sy < sy1; ++sy) {
-        const jlong rowOff = (jlong)sy * uvRowStride;
-        for (int sx = sx0; sx < sx1; ++sx) {
-          const jlong idx = rowOff + (jlong)sx * uvPixStride;
-          if (idx >= uvMinCap) continue;
-          sumU += uSrc[idx];
-          sumV += vSrc[idx];
-          cnt++;
+  if (srcCw == dstCw && srcCh == dstCh) {
+    const bool alreadyNv21 = (uvPixStride == 2 && (vSrc + 1 == uSrc));
+    const jlong maxColOff = (jlong)(dstCw - 1) * uvPixStride;
+    for (int dy = 0; dy < dstCh; ++dy) {
+      const jlong rowOff = (jlong)dy * uvRowStride;
+      uint8_t* vuRow = dstVu + (size_t)dy * dstW;
+      if (rowOff + maxColOff >= uvMinCap) {
+        std::memset(vuRow, 128, static_cast<size_t>(dstW));
+        continue;
+      }
+      if (alreadyNv21 && rowOff + dstW <= vCap) {
+        std::memcpy(vuRow, vSrc + rowOff, static_cast<size_t>(dstW));
+      } else {
+        const uint8_t* vRow = vSrc + rowOff;
+        const uint8_t* uRow = uSrc + rowOff;
+        for (int dx = 0; dx < dstCw; ++dx) {
+          const jlong off = (jlong)dx * uvPixStride;
+          vuRow[dx * 2] = vRow[off];
+          vuRow[dx * 2 + 1] = uRow[off];
         }
       }
-      if (cnt > 0) {
-        vuRow[dx * 2] = static_cast<uint8_t>((sumV + (cnt >> 1)) / cnt);
-        vuRow[dx * 2 + 1] = static_cast<uint8_t>((sumU + (cnt >> 1)) / cnt);
-      } else {
-        vuRow[dx * 2] = 128;
-        vuRow[dx * 2 + 1] = 128;
+    }
+  } else {
+    for (int dy = 0; dy < dstCh; ++dy) {
+      const int sy0 = (dy * srcCh) / dstCh;
+      const int sy1 = std::min(srcCh, std::max(sy0 + 1, ((dy + 1) * srcCh) / dstCh));
+      uint8_t* vuRow = dstVu + (size_t)dy * dstW;
+      for (int dx = 0; dx < dstCw; ++dx) {
+        const int sx0 = (dx * srcCw) / dstCw;
+        const int sx1 = std::min(srcCw, std::max(sx0 + 1, ((dx + 1) * srcCw) / dstCw));
+        uint32_t sumU = 0, sumV = 0, cnt = 0;
+        for (int sy = sy0; sy < sy1; ++sy) {
+          const jlong rowOff = (jlong)sy * uvRowStride;
+          for (int sx = sx0; sx < sx1; ++sx) {
+            const jlong idx = rowOff + (jlong)sx * uvPixStride;
+            if (idx >= uvMinCap) continue;
+            sumU += uSrc[idx];
+            sumV += vSrc[idx];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          vuRow[dx * 2] = static_cast<uint8_t>((sumV + (cnt >> 1)) / cnt);
+          vuRow[dx * 2 + 1] = static_cast<uint8_t>((sumU + (cnt >> 1)) / cnt);
+        } else {
+          vuRow[dx * 2] = 128;
+          vuRow[dx * 2 + 1] = 128;
+        }
       }
     }
   }

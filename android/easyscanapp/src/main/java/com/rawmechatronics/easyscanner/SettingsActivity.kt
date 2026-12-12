@@ -127,7 +127,7 @@ class SettingsActivity : AppCompatActivity() {
                 true
             }
             findPreference<androidx.preference.Preference>("laser_cnn_selftest")?.setOnPreferenceClickListener { pref ->
-                pref.summary = "Running Hexagon HTP NPU benchmark…"
+                pref.summary = "Running 960×720 QNN CNN benchmark…"
                 val appCtx = requireContext().applicationContext
                 Thread {
                     val res = runCatching { LaserCnnNpu.runSelfTest(appCtx) }

@@ -43,9 +43,9 @@ class TrackerRecorder(
     /** When set, record into this existing session directory instead of a new tracker-debug one. */
     private val targetDir: File? = null,
     /**
-     * Write a compact 384x288 laser JPEG into `laser_img/fNNNNN.jpg` every Nth active laser frame
-     * for offline Hexagon HTP NPU CNN stripe segmentation (0 = disabled). Never modifies `frames.csv`'s
-     * `jpeg` column so clean Pass-1 photogrammetry keyframes are unaffected.
+     * Write a full-resolution (up to 960x720) laser JPEG into `laser_img/fNNNNN.jpg` every Nth
+     * active laser frame for offline QNN CNN stripe segmentation (0 = disabled). Never modifies
+     * `frames.csv`'s `jpeg` column so clean Pass-1 photogrammetry keyframes are unaffected.
      */
     private val laserImgEveryN: Int = 0,
 ) {
@@ -61,7 +61,7 @@ class TrackerRecorder(
 
     private val lock = Any()
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "es-tracker-rec") }
-    private val queue = ArrayBlockingQueue<Frame>(if (imageEveryN == 0) 64 else 12)
+    private val queue = ArrayBlockingQueue<Frame>(if (imageEveryN == 0) 32 else 12)
     private var framesWriter: BufferedWriter? = null
     private var imuWriter: BufferedWriter? = null
     private var cornersWriter: BufferedWriter? = null
@@ -176,33 +176,42 @@ class TrackerRecorder(
         val wantLaserImg = laserImgEveryN > 0 && laserActive &&
             (laserImgEveryN == 1 || captureCount % laserImgEveryN == 0L)
         captureCount++
+        val lw = minOf(w, LaserCnnNpu.CNN_W) and 1.inv()
+        val lh = minOf(h, LaserCnnNpu.CNN_H) and 1.inv()
         val nv21: ByteArray
         if (wantImage) {
-            nv21 = ByteArray(w * h + w * h / 2)
-            val planes = img.planes
-            val y = planes[0]; val u = planes[1]; val v = planes[2]
-            val yBuf = y.buffer.duplicate()
-            val uBuf = u.buffer.duplicate()
-            val vBuf = v.buffer.duplicate()
-            for (row in 0 until h) {
-                yBuf.position(row * y.rowStride)
-                yBuf.get(nv21, row * w, w)
-            }
-            var p = w * h
-            for (row in 0 until h / 2) {
-                val uRow = row * u.rowStride
-                val vRow = row * v.rowStride
-                for (col in 0 until w / 2) {
-                    nv21[p++] = vBuf.get(vRow + col * v.pixelStride)
-                    nv21[p++] = uBuf.get(uRow + col * u.pixelStride)
+            nv21 = runCatching { LaserCnnNpu.downsampleImageToNv21(img, w, h) }.getOrElse {
+                val fallback = ByteArray(w * h + w * h / 2)
+                val planes = img.planes
+                val y = planes[0]; val u = planes[1]; val v = planes[2]
+                val yBuf = y.buffer.duplicate()
+                val uBuf = u.buffer.duplicate()
+                val vBuf = v.buffer.duplicate()
+                for (row in 0 until h) {
+                    yBuf.position(row * y.rowStride)
+                    yBuf.get(fallback, row * w, w)
                 }
+                var p = w * h
+                for (row in 0 until h / 2) {
+                    val uRow = row * u.rowStride
+                    val vRow = row * v.rowStride
+                    for (col in 0 until w / 2) {
+                        fallback[p++] = vBuf.get(vRow + col * v.pixelStride)
+                        fallback[p++] = uBuf.get(uRow + col * u.pixelStride)
+                    }
+                }
+                fallback
             }
         } else {
             nv21 = ByteArray(0)
         }
-        val laserNv21 = if (wantLaserImg) {
-            runCatching { LaserCnnNpu.downsampleImageToNv21(img, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H) }
-                .getOrDefault(ByteArray(0))
+        val laserNv21 = if (wantLaserImg && lw > 0 && lh > 0) {
+            if (wantImage && lw == w && lh == h && nv21.isNotEmpty()) {
+                nv21
+            } else {
+                runCatching { LaserCnnNpu.downsampleImageToNv21(img, lw, lh) }
+                    .getOrDefault(ByteArray(0))
+            }
         } else ByteArray(0)
         val ox = if (omegaCam != null && omegaCam.size >= 3) omegaCam[0] else Float.NaN
         val oy = if (omegaCam != null && omegaCam.size >= 3) omegaCam[1] else Float.NaN
@@ -213,8 +222,8 @@ class TrackerRecorder(
         val frame = Frame(
             nv21, w, h, r.data.copyOf(r.length), r.timestampNs, procMs, vioPose?.copyOf(), focusD,
             laserNv21 = laserNv21,
-            laserW = if (laserNv21.isNotEmpty()) LaserCnnNpu.CNN_W else 0,
-            laserH = if (laserNv21.isNotEmpty()) LaserCnnNpu.CNN_H else 0,
+            laserW = if (laserNv21.isNotEmpty()) lw else 0,
+            laserH = if (laserNv21.isNotEmpty()) lh else 0,
             omegaX = ox,
             omegaY = oy,
             omegaZ = oz,
@@ -247,11 +256,14 @@ class TrackerRecorder(
         val dir = sessionDir ?: return
         val idx = savedFrames
         try {
+            var mainJpegBytes: ByteArray? = null
             val name = if (f.nv21.isNotEmpty()) {
                 val bos = ByteArrayOutputStream(256 * 1024)
                 YuvImage(f.nv21, ImageFormat.NV21, f.w, f.h, null).compressToJpeg(Rect(0, 0, f.w, f.h), 88, bos)
+                val bytes = bos.toByteArray()
+                mainJpegBytes = bytes
                 val n = "f%05d.jpg".format(Locale.US, idx)
-                File(dir, n).writeBytes(bos.toByteArray())
+                File(dir, n).writeBytes(bytes)
                 n
             } else ""
             if (f.laserNv21.isNotEmpty() && f.laserW > 0 && f.laserH > 0) {
@@ -264,11 +276,16 @@ class TrackerRecorder(
                         )
                     }
                 }
-                val bos = ByteArrayOutputStream(32 * 1024)
-                YuvImage(f.laserNv21, ImageFormat.NV21, f.laserW, f.laserH, null)
-                    .compressToJpeg(Rect(0, 0, f.laserW, f.laserH), 88, bos)
+                val laserBytes = if (mainJpegBytes != null && f.laserNv21 === f.nv21 && f.laserW == f.w && f.laserH == f.h) {
+                    mainJpegBytes
+                } else {
+                    val bos = ByteArrayOutputStream(128 * 1024)
+                    YuvImage(f.laserNv21, ImageFormat.NV21, f.laserW, f.laserH, null)
+                        .compressToJpeg(Rect(0, 0, f.laserW, f.laserH), 85, bos)
+                    bos.toByteArray()
+                }
                 runCatching {
-                    File(laserImgDir, "f%05d.jpg".format(Locale.US, idx)).writeBytes(bos.toByteArray())
+                    File(laserImgDir, "f%05d.jpg".format(Locale.US, idx)).writeBytes(laserBytes)
                     laserImgsWritten++
                 }.onFailure { e ->
                     Log.w(TAG, "laser_img write failed idx=$idx", e)

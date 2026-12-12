@@ -595,15 +595,18 @@ object VioLaserPlaneRefiner {
     }
 
     /**
-     * Post-Global-BA 3-DoF rigid laser-plane self-calibration via orientation-balanced multi-view
-     * voxel planarity.
+     * Post-6-DoF-Global-BA continuous cross-viewpoint 3-DoF `(baseline, yaw, roll)` laser plane
+     * refiner.
      *
-     * After 6-DoF Global RaCo-C BA removes trajectory/tilt drift across a 360° orbit, any residual
-     * `AutoLaserPlane` yaw/roll/baseline error manifests as multi-view surface thickening on floors
-     * and walls (and inflates/shrinks enclosed objects). Minimizing local plane-fit thickness
-     * (`sqrt(lambda_min)` in 26 mm voxels visited from multiple azimuth sectors, balanced across
-     * horizontal surfaces, near vertical surfaces, and far vertical surfaces) decouples baseline
-     * `d` from toe-in `yaw` with zero contraction bias and zero scene-specific assumptions.
+     * Classifies laser rays into **vertical walls** (`|dz|/||dp|| >= 0.45` along each sweep) and
+     * **horizontal surfaces** (`|dz|/||dp|| <= 0.18`), then scores candidate planes using exact
+     * continuous floating-point cross-viewpoint nearest-neighbor distances (zero voxel-bucket
+     * quantization, so small objects like a 20 mm cube cannot fall inside a coarse voxel or be
+     * drowned out by a large flat tabletop).
+     *
+     * Strictly requires multi-view vertical walls (`>= 120` vertical rays spanning `>= 3` azimuth
+     * sectors and `>= 60°`) and requires vertical walls to improve without degrading horizontal
+     * surfaces — never optimizes 3-DoF `(baseline, yaw)` on a flat tabletop alone.
      */
     fun refinePostGlobalBa(frames: List<InputFrame>): RefinementResult? {
         if (frames.size < 24) return null
@@ -613,22 +616,54 @@ object VioLaserPlaneRefiner {
         val maxZFilterM = max(0.90, initial.baselineMm * 0.008).coerceAtMost(1.25)
         val maxZProjM = max(1.05, maxZFilterM + 0.15)
 
-        // Subsample up to ~280 frames x ~60 rays (<= 16,800 rays) tagged by 30° azimuth sector.
-        val fStep = max(1, frames.size / 280)
+        // Subsample up to ~480 frames evenly across the whole scan and balance both vertical and
+        // horizontal rays across all 12 azimuth sectors so early sectors can never starve later
+        // sectors of a 360° orbit.
+        val fStep = max(1, (frames.size + 479) / 480)
         val maxFrames = (frames.size + fStep - 1) / fStep + 1
-        val maxPerFrame = 60
         val fR = DoubleArray(maxFrames * 9)
         val fT = DoubleArray(maxFrames * 3)
-        val fSec = IntArray(maxFrames)
         var nF = 0
-        var sectorMaskAll = 0
 
-        val maxRays = maxFrames * maxPerFrame
-        val rayRx = FloatArray(maxRays)
-        val rayRy = FloatArray(maxRays)
-        val rayFrame = IntArray(maxRays)
-        var nRays = 0
+        val maxRaysPerSector = 240
+        val maxVertRays = maxRaysPerSector * 12
+        val maxHorizRays = maxRaysPerSector * 12
+        val vRx = FloatArray(maxVertRays)
+        val vRy = FloatArray(maxVertRays)
+        // Adjacent stripe rays for exact per-candidate vertical stripe tangent t1.
+        val vRxA = FloatArray(maxVertRays)
+        val vRyA = FloatArray(maxVertRays)
+        val vRxB = FloatArray(maxVertRays)
+        val vRyB = FloatArray(maxVertRays)
+        val vFrame = IntArray(maxVertRays)
+        val vSec = IntArray(maxVertRays)
+        val vSecCount = IntArray(12)
+        var nVert = 0
+        var vertSecMask = 0
 
+        val hRx = FloatArray(maxHorizRays)
+        val hRy = FloatArray(maxHorizRays)
+        val hFrame = IntArray(maxHorizRays)
+        val hSec = IntArray(maxHorizRays)
+        val hSecCount = IntArray(12)
+        var nHoriz = 0
+        var horizSecMask = 0
+
+        // Temporary per-frame buffers for sorting points along image row (ry = camY / camZ).
+        var sortIdx = IntArray(512)
+        var camX = FloatArray(512)
+        var camY = FloatArray(512)
+        var camZ = FloatArray(512)
+        var wX = DoubleArray(512)
+        var wY = DoubleArray(512)
+        var wZ = DoubleArray(512)
+        val vertIdxTmp = IntArray(512)
+        val vertSortedPosTmp = IntArray(512)
+        val horizIdxTmp = IntArray(512)
+
+        val expectedPerSec = max(1, maxFrames / 10)
+        val maxVertPerFrame = 24
+        val maxHorizPerFrame = (maxRaysPerSector / expectedPerSec).coerceIn(6, 22)
         var fi = 0
         while (fi < frames.size && nF < maxFrames) {
             val f = frames[fi]
@@ -640,46 +675,148 @@ object VioLaserPlaneRefiner {
             val t = f.pose.t
             val az = kotlin.math.atan2(r[7], r[6])
             val sec = (((az + kotlin.math.PI) / (2.0 * kotlin.math.PI / 12.0)).toInt()).coerceIn(0, 11)
-            val pStep = max(1, (pc + maxPerFrame - 1) / maxPerFrame)
-            val startR = nRays
-            val frameRayCap = min(maxRays, startR + maxPerFrame)
+
+            // Collect valid points for this frame (capped at 512 evenly spaced points).
+            val pStride = max(1, (pc + 511) / 512)
+            var m = 0
             var pi = 0
-            while (pi < pc && nRays < frameRayCap) {
+            while (pi < pc && m < 512) {
                 val x = pts[pi * 3]
                 val y = pts[pi * 3 + 1]
                 val z = pts[pi * 3 + 2]
-                pi += pStep
+                pi += pStride
                 if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z < 0.08f || z > maxZFilterM.toFloat()) continue
-                rayRx[nRays] = x / z
-                rayRy[nRays] = y / z
-                rayFrame[nRays] = nF
-                nRays++
+                camX[m] = x; camY[m] = y; camZ[m] = z
+                sortIdx[m] = m
+                m++
             }
-            if (nRays - startR >= 6) {
+            if (m < 8) continue
+
+            // Insertion sort indices by image row (ry = camY / camZ), NOT metric camY, because a
+            // foreground object and background tabletop at different depths share the same camY!
+            for (i in 1 until m) {
+                val key = sortIdx[i]
+                val kry = camY[key] / camZ[key]
+                var j = i - 1
+                while (j >= 0) {
+                    val sj = sortIdx[j]
+                    if (camY[sj] / camZ[sj] <= kry) break
+                    sortIdx[j + 1] = sj
+                    j--
+                }
+                sortIdx[j + 1] = key
+            }
+
+            // Transform sorted stripe points into world space (metres) under the initial plane.
+            for (i in 0 until m) {
+                val k = sortIdx[i]
+                val dx = camX[k].toDouble() - t[0]
+                val dy = camY[k].toDouble() - t[1]
+                val dz = camZ[k].toDouble() - t[2]
+                wX[i] = r[0] * dx + r[3] * dy + r[6] * dz
+                wY[i] = r[1] * dx + r[4] * dy + r[7] * dz
+                wZ[i] = r[2] * dx + r[5] * dy + r[8] * dz
+            }
+
+            var vCnt = 0
+            var hCnt = 0
+            for (i in 2 until m - 2) {
+                var off = 2
+                var ddx = wX[i + 2] - wX[i - 2]
+                var ddy = wY[i + 2] - wY[i - 2]
+                var ddz = wZ[i + 2] - wZ[i - 2]
+                var dist = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+                if (dist > 0.024) {
+                    // Sparse / coarse stripe: fall back to immediate neighbor (i-1..i+1).
+                    off = 1
+                    ddx = wX[i + 1] - wX[i - 1]
+                    ddy = wY[i + 1] - wY[i - 1]
+                    ddz = wZ[i + 1] - wZ[i - 1]
+                    dist = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+                }
+                if (dist < 0.002 || dist > 0.036) continue
+                val slopeZ = abs(ddz) / dist
+                val orig = sortIdx[i]
+                if (slopeZ >= 0.45) {
+                    // Encode (i << 2) | off so tangent endpoints match the chosen stencil.
+                    vertSortedPosTmp[vCnt] = (i shl 2) or off
+                    vertIdxTmp[vCnt++] = orig
+                } else if (slopeZ <= 0.18) {
+                    horizIdxTmp[hCnt++] = orig
+                }
+            }
+            if (vCnt == 0 && hCnt == 0) continue
+
+            var addedAny = false
+            val vRoom = min(maxVertPerFrame, min(maxRaysPerSector - vSecCount[sec], maxVertRays - nVert))
+            if (vCnt > 0 && vRoom > 0) {
+                val keepV = min(vCnt, vRoom)
+                for (q in 0 until keepV) {
+                    val idxInTmp = (q * vCnt) / keepV
+                    val orig = vertIdxTmp[idxInTmp]
+                    val enc = vertSortedPosTmp[idxInTmp]
+                    val sPos = enc ushr 2
+                    val off = enc and 3
+                    val origA = sortIdx[sPos - off]
+                    val origB = sortIdx[sPos + off]
+                    val z = camZ[orig]
+                    val zA = camZ[origA]
+                    val zB = camZ[origB]
+                    vRx[nVert] = camX[orig] / z
+                    vRy[nVert] = camY[orig] / z
+                    vRxA[nVert] = camX[origA] / zA
+                    vRyA[nVert] = camY[origA] / zA
+                    vRxB[nVert] = camX[origB] / zB
+                    vRyB[nVert] = camY[origB] / zB
+                    vFrame[nVert] = nF
+                    vSec[nVert] = sec
+                    nVert++
+                }
+                vSecCount[sec] += keepV
+                vertSecMask = vertSecMask or (1 shl sec)
+                addedAny = true
+            }
+            val hRoom = min(maxHorizPerFrame, min(maxRaysPerSector - hSecCount[sec], maxHorizRays - nHoriz))
+            if (hCnt > 0 && hRoom > 0) {
+                val keepH = min(hCnt, hRoom)
+                for (q in 0 until keepH) {
+                    val orig = horizIdxTmp[(q * hCnt) / keepH]
+                    val z = camZ[orig]
+                    hRx[nHoriz] = camX[orig] / z
+                    hRy[nHoriz] = camY[orig] / z
+                    hFrame[nHoriz] = nF
+                    hSec[nHoriz] = sec
+                    nHoriz++
+                }
+                hSecCount[sec] += keepH
+                horizSecMask = horizSecMask or (1 shl sec)
+                addedAny = true
+            }
+            if (addedAny) {
                 System.arraycopy(r, 0, fR, nF * 9, 9)
                 System.arraycopy(t, 0, fT, nF * 3, 3)
-                fSec[nF] = sec
-                sectorMaskAll = sectorMaskAll or (1 shl sec)
                 nF++
-            } else {
-                nRays = startR
             }
         }
-        val numSectors = Integer.bitCount(sectorMaskAll)
-        if (nF < 16 || nRays < 500 || numSectors < 4) return null
 
-        // Check actual azimuth span across populated sectors (require >= 75°).
-        var maxSecSep = 0
+        // Require genuine multi-view vertical walls spanning >= 3 azimuth sectors and >= 60°!
+        // Never allow 3-DoF (baseline, yaw, roll) refinement on a flat horizontal tabletop alone.
+        val vertSectors = Integer.bitCount(vertSecMask)
+        if (nF < 16 || nVert < 120 || vertSectors < 3) return null
+
+        var maxVertSpan = 0
         for (a in 0 until 12) {
-            if ((sectorMaskAll and (1 shl a)) == 0) continue
+            if ((vertSecMask and (1 shl a)) == 0) continue
             for (b in a + 1 until 12) {
-                if ((sectorMaskAll and (1 shl b)) == 0) continue
+                if ((vertSecMask and (1 shl b)) == 0) continue
                 val diff = min(b - a, 12 - (b - a))
-                if (diff > maxSecSep) maxSecSep = diff
+                if (diff > maxVertSpan) maxVertSpan = diff
             }
         }
-        val spanDeg = maxSecSep * 30.0
-        if (spanDeg < 75.0) return null
+        val spanDeg = maxVertSpan * 30.0
+        if (spanDeg < 60.0) return null
+
+        val hasHorizConstraint = nHoriz >= 120 && Integer.bitCount(horizSecMask) >= 3
 
         // Orthonormal tangent basis (u = yaw/toe-in toward +Z, v = roll) around n0.
         val n0x = initial.nx; val n0y = initial.ny; val n0z = initial.nz
@@ -709,302 +846,464 @@ object VioLaserPlaneRefiner {
             tmpN[2] = nz / len
         }
 
-        // Reusable primitive open-addressed voxel hash table (zero per-eval object boxing).
-        val cap = 4096
-        val capMask = cap - 1
-        val hStamp = IntArray(cap)
-        val hKey = LongArray(cap)
-        val hCnt = IntArray(cap)
-        val hSec = IntArray(cap)
-        val hSx = DoubleArray(cap); val hSy = DoubleArray(cap); val hSz = DoubleArray(cap)
-        val hSxx = DoubleArray(cap); val hSxy = DoubleArray(cap); val hSxz = DoubleArray(cap)
-        val hSyy = DoubleArray(cap); val hSyz = DoubleArray(cap); val hSzz = DoubleArray(cap)
-        val hZCam = DoubleArray(cap)
-        val usedSlots = IntArray(cap)
-        var evalEpoch = 0
+        // Reusable zero-allocation exact spatial hash buffers (acceleration structure only —
+        // all distances are exact continuous floating-point Euclidean / Z differences in mm!).
+        val hashCap = 4096
+        val hashMask = hashCap - 1
+        val hEpoch = IntArray(hashCap)
+        val hHead = IntArray(hashCap)
+        val nextIdx = IntArray(max(maxVertRays, maxHorizRays))
+        var gridEpoch = 0
 
-        val horizBuf = DoubleArray(cap)
-        val vertThBuf = DoubleArray(cap)
-        val vertZBuf = DoubleArray(cap)
-        val vertZSort = DoubleArray(cap)
-        val vertNearBuf = DoubleArray(cap)
-        val vertMidBuf = DoubleArray(cap)
-        val vertFarBuf = DoubleArray(cap)
-        val eigOut = DoubleArray(4) // [l0, l1, l2, |vnz|]
+        val vwX = DoubleArray(maxVertRays)
+        val vwY = DoubleArray(maxVertRays)
+        val vwZ = DoubleArray(maxVertRays)
+        val vwSec = IntArray(maxVertRays)
+        val vwSrc = IntArray(maxVertRays)
 
-        val invVoxelMm = 1000.0 / 26.0 // 26 mm voxels (evaluated on dual half-shifted grids to kill boundary aliasing)
+        val hwX = DoubleArray(maxHorizRays)
+        val hwY = DoubleArray(maxHorizRays)
+        val hwZ = DoubleArray(maxHorizRays)
+        val hwSec = IntArray(maxHorizRays)
+        val hwSrc = IntArray(maxHorizRays)
 
-        fun trimmedMean80(buf: DoubleArray, count: Int): Double {
-            if (count < 5) return Double.POSITIVE_INFINITY
-            buf.sort(0, count)
-            val keep = max(3, (count * 80) / 100)
-            var sum = 0.0
-            for (i in 0 until keep) sum += buf[i]
-            return sum / keep
-        }
+        val distScratch = DoubleArray(640)
+        val scoreOut = DoubleArray(3) // [totalScore, vScore, hScore]
 
-        val rayWx = DoubleArray(nRays)
-        val rayWy = DoubleArray(nRays)
-        val rayWz = DoubleArray(nRays)
-        val rayZ = DoubleArray(nRays)
-        val rayValidSec = IntArray(nRays)
-
-        fun scorePhase(nValid: Int, phaseShift: Double): Double {
-            evalEpoch++
-            var nUsed = 0
-            for (i in 0 until nValid) {
-                val wx = rayWx[i]
-                val wy = rayWy[i]
-                val wz = rayWz[i]
-                val ix = kotlin.math.floor(wx * invVoxelMm + phaseShift).toLong() + 100000L
-                val iy = kotlin.math.floor(wy * invVoxelMm + phaseShift).toLong() + 100000L
-                val iz = kotlin.math.floor(wz * invVoxelMm + phaseShift).toLong() + 100000L
-                val key = (ix shl 40) or ((iy and 0xFFFFFL) shl 20) or (iz and 0xFFFFFL)
-                var slot = (((ix * 73856093L) xor (iy * 19349663L) xor (iz * 83492791L)).toInt()) and capMask
-                var probes = 0
-                while (hStamp[slot] == evalEpoch && hKey[slot] != key && probes < 64) {
-                    slot = (slot + 1) and capMask
-                    probes++
-                }
-                if (probes >= 64) continue
-                if (hStamp[slot] != evalEpoch) {
-                    if (nUsed >= cap - 16) continue
-                    hStamp[slot] = evalEpoch
-                    hKey[slot] = key
-                    hCnt[slot] = 0
-                    hSec[slot] = 0
-                    hSx[slot] = 0.0; hSy[slot] = 0.0; hSz[slot] = 0.0
-                    hSxx[slot] = 0.0; hSxy[slot] = 0.0; hSxz[slot] = 0.0
-                    hSyy[slot] = 0.0; hSyz[slot] = 0.0; hSzz[slot] = 0.0
-                    hZCam[slot] = 0.0
-                    usedSlots[nUsed++] = slot
-                }
-                hSec[slot] = hSec[slot] or (1 shl rayValidSec[i])
-                hCnt[slot]++
-                val mx = wx * 1000.0; val my = wy * 1000.0; val mz = wz * 1000.0
-                hSx[slot] += mx; hSy[slot] += my; hSz[slot] += mz
-                hSxx[slot] += mx * mx; hSxy[slot] += mx * my; hSxz[slot] += mx * mz
-                hSyy[slot] += my * my; hSyz[slot] += my * mz; hSzz[slot] += mz * mz
-                hZCam[slot] += rayZ[i]
-            }
-
-            var nH = 0
-            var nV = 0
-            for (u in 0 until nUsed) {
-                val slot = usedSlots[u]
-                val cnt = hCnt[slot]
-                if (cnt < 10) continue
-                val secMask = hSec[slot]
-                val pop = Integer.bitCount(secMask)
-                if (pop < 2) continue
-                val invN = 1.0 / cnt
-                val mx = hSx[slot] * invN
-                val my = hSy[slot] * invN
-                val mz = hSz[slot] * invN
-                sym3SmallestEigAndAbsNz(
-                    hSxx[slot] * invN - mx * mx,
-                    hSxy[slot] * invN - mx * my,
-                    hSxz[slot] * invN - mx * mz,
-                    hSyy[slot] * invN - my * my,
-                    hSyz[slot] * invN - my * mz,
-                    hSzz[slot] * invN - mz * mz,
-                    eigOut,
-                )
-                val l0 = eigOut[0]
-                val l1 = eigOut[1]
-                val absVnz = eigOut[3]
-                if (l1 < 12.0) continue
-                val th = sqrt(l0)
-                if (absVnz >= 0.65) {
-                    // Horizontal surface (floor/table): require >= 3 sectors or >= 60° separation.
-                    val wide = if (pop >= 3) true else {
-                        val b0 = Integer.numberOfTrailingZeros(secMask)
-                        val b1 = 31 - Integer.numberOfLeadingZeros(secMask)
-                        min(b1 - b0, 12 - (b1 - b0)) >= 2
-                    }
-                    if (wide) horizBuf[nH++] = th
-                } else {
-                    vertThBuf[nV] = th
-                    vertZBuf[nV] = hZCam[slot] * invN
-                    nV++
-                }
-            }
-            if (nH + nV < 18) return Double.POSITIVE_INFINITY
-
-            val hScore = trimmedMean80(horizBuf, nH)
-            val vScore = if (nV >= 15) {
-                System.arraycopy(vertZBuf, 0, vertZSort, 0, nV)
-                vertZSort.sort(0, nV)
-                val zSpanV = vertZSort[(nV * 9) / 10] - vertZSort[nV / 10]
-                if (zSpanV >= 0.08) {
-                    // Split vertical surfaces into 3 equal-count depth tertiles (near / mid / far)
-                    // so near object faces, mid-range walls, and far backdrops all constrain (d, yaw).
-                    val z33 = vertZSort[nV / 3]
-                    val z66 = vertZSort[(nV * 2) / 3]
-                    var nn = 0; var nm = 0; var nf = 0
-                    for (k in 0 until nV) {
-                        val zv = vertZBuf[k]
-                        when {
-                            zv <= z33 -> vertNearBuf[nn++] = vertThBuf[k]
-                            zv >= z66 -> vertFarBuf[nf++] = vertThBuf[k]
-                            else -> vertMidBuf[nm++] = vertThBuf[k]
-                        }
-                    }
-                    var sumV = 0.0; var cntV = 0
-                    val sn = trimmedMean80(vertNearBuf, nn); if (sn.isFinite()) { sumV += sn; cntV++ }
-                    val sm = trimmedMean80(vertMidBuf, nm); if (sm.isFinite()) { sumV += sm; cntV++ }
-                    val sf = trimmedMean80(vertFarBuf, nf); if (sf.isFinite()) { sumV += sf; cntV++ }
-                    if (cntV > 0) sumV / cntV else trimmedMean80(vertThBuf, nV)
-                } else {
-                    trimmedMean80(vertThBuf, nV)
-                }
-            } else {
-                trimmedMean80(vertThBuf, nV)
-            }
-            return when {
-                hScore.isFinite() && vScore.isFinite() -> 0.40 * hScore + 0.60 * vScore
-                vScore.isFinite() -> vScore
-                else -> hScore
-            }
-        }
-
-        fun evalVoxelPlanarity(alphaDeg: Double, betaDeg: Double, baselineMm: Double): Double {
-            if (baselineMm < MIN_BASELINE_MM || baselineMm > MAX_BASELINE_MM) return Double.POSITIVE_INFINITY
-            planeNormal(alphaDeg, betaDeg)
-            val nx = tmpN[0]; val ny = tmpN[1]; val nz = tmpN[2]
-            val dM = baselineMm * 0.001
-
-            var validRays = 0
-            for (i in 0 until nRays) {
-                val rx = rayRx[i].toDouble()
-                val ry = rayRy[i].toDouble()
+        fun projectSubset(
+            rxArr: FloatArray, ryArr: FloatArray, frameArr: IntArray, secArr: IntArray, count: Int,
+            nx: Double, ny: Double, nz: Double, dM: Double,
+            outX: DoubleArray, outY: DoubleArray, outZ: DoubleArray, outSec: IntArray, outSrc: IntArray,
+        ): Int {
+            var outN = 0
+            for (i in 0 until count) {
+                val rx = rxArr[i].toDouble()
+                val ry = ryArr[i].toDouble()
                 val den = nx * rx + ny * ry + nz
                 if (den <= 0.03) continue
                 val z = dM / den
                 if (!z.isFinite() || z < 0.07 || z > maxZProjM) continue
-                val f = rayFrame[i]
+                val f = frameArr[i]
                 val ro = f * 9
                 val to = f * 3
                 val xc = rx * z - fT[to]
                 val yc = ry * z - fT[to + 1]
                 val dz = z - fT[to + 2]
-                rayWx[validRays] = fR[ro] * xc + fR[ro + 3] * yc + fR[ro + 6] * dz
-                rayWy[validRays] = fR[ro + 1] * xc + fR[ro + 4] * yc + fR[ro + 7] * dz
-                rayWz[validRays] = fR[ro + 2] * xc + fR[ro + 5] * yc + fR[ro + 8] * dz
-                rayZ[validRays] = z
-                rayValidSec[validRays] = fSec[f]
-                validRays++
+                outX[outN] = (fR[ro] * xc + fR[ro + 3] * yc + fR[ro + 6] * dz) * 1000.0
+                outY[outN] = (fR[ro + 1] * xc + fR[ro + 4] * yc + fR[ro + 7] * dz) * 1000.0
+                outZ[outN] = (fR[ro + 2] * xc + fR[ro + 5] * yc + fR[ro + 8] * dz) * 1000.0
+                outSec[outN] = secArr[i]
+                outSrc[outN] = i
+                outN++
             }
-            if (validRays < (nRays * 75) / 100) return Double.POSITIVE_INFINITY
+            return outN
+        }
 
-            val s0 = scorePhase(validRays, 0.0)
-            val s1 = scorePhase(validRays, 0.5)
-            return when {
-                s0.isFinite() && s1.isFinite() -> 0.5 * (s0 + s1)
-                s0.isFinite() -> s0
-                else -> s1
+        fun evalContinuousCrossView(alphaDeg: Double, betaDeg: Double, baselineMm: Double): Double {
+            scoreOut[0] = Double.POSITIVE_INFINITY
+            scoreOut[1] = Double.POSITIVE_INFINITY
+            scoreOut[2] = Double.POSITIVE_INFINITY
+            if (baselineMm < MIN_BASELINE_MM || baselineMm > MAX_BASELINE_MM) return Double.POSITIVE_INFINITY
+            planeNormal(alphaDeg, betaDeg)
+            val nx = tmpN[0]; val ny = tmpN[1]; val nz = tmpN[2]
+            val dM = baselineMm * 0.001
+
+            // 1. Project vertical walls & compute exact continuous cross-sector tangent-disk
+            //    point-to-plane distance (30°..90° sep). Projecting onto the local wall normal
+            //    n_wall = normalize(t1 x t2) removes tangential stripe-spacing floor and eliminates
+            //    contraction bias toward over-large baselines!
+            val nv = projectSubset(vRx, vRy, vFrame, vSec, nVert, nx, ny, nz, dM, vwX, vwY, vwZ, vwSec, vwSrc)
+            if (nv < max(100, (nVert * 70) / 100)) return Double.POSITIVE_INFINITY
+
+            // Exact 3D spatial hash with 30 mm cells: 3x3x3 neighborhood guarantees finding the exact
+            // global nearest neighbor for every point within 30.0 mm (zero boundary quantization!).
+            val invCellV = 1.0 / 30.0
+            gridEpoch++
+            for (i in 0 until nv) {
+                val ix = kotlin.math.floor(vwX[i] * invCellV).toInt()
+                val iy = kotlin.math.floor(vwY[i] * invCellV).toInt()
+                val iz = kotlin.math.floor(vwZ[i] * invCellV).toInt()
+                val slot = ((ix * 73856093) xor (iy * 19349663) xor (iz * 83492791)) and hashMask
+                nextIdx[i] = if (hEpoch[slot] == gridEpoch) hHead[slot] else -1
+                hEpoch[slot] = gridEpoch
+                hHead[slot] = i
             }
+
+            val qCountV = min(600, nv)
+            val maxD2V = 30.0 * 30.0
+            val diskRadiusMm = 6.0
+            var matchedNormV = 0
+            var matchedAllV = 0
+            for (q in 0 until qCountV) {
+                val qi = (q * nv) / qCountV
+                val qx = vwX[qi]; val qy = vwY[qi]; val qz = vwZ[qi]; val qs = vwSec[qi]
+                val src = vwSrc[qi]
+                val qFrame = vFrame[src]
+
+                // Exact within-stripe tangent t1 under candidate plane.
+                var hasT1 = false
+                var t1x = 0.0; var t1y = 0.0; var t1z = 0.0
+                val rxA = vRxA[src].toDouble(); val ryA = vRyA[src].toDouble()
+                val rxB = vRxB[src].toDouble(); val ryB = vRyB[src].toDouble()
+                val denA = nx * rxA + ny * ryA + nz
+                val denB = nx * rxB + ny * ryB + nz
+                if (denA > 0.03 && denB > 0.03) {
+                    val zA = dM / denA; val zB = dM / denB
+                    if (zA in 0.07..maxZProjM && zB in 0.07..maxZProjM) {
+                        val ro = qFrame * 9
+                        val dcx = rxB * zB - rxA * zA
+                        val dcy = ryB * zB - ryA * zA
+                        val dcz = zB - zA
+                        t1x = fR[ro] * dcx + fR[ro + 3] * dcy + fR[ro + 6] * dcz
+                        t1y = fR[ro + 1] * dcx + fR[ro + 4] * dcy + fR[ro + 7] * dcz
+                        t1z = fR[ro + 2] * dcx + fR[ro + 5] * dcy + fR[ro + 8] * dcz
+                        val t1l = sqrt(t1x * t1x + t1y * t1y + t1z * t1z)
+                        if (t1l > 1e-4) {
+                            t1x /= t1l; t1y /= t1l; t1z /= t1l
+                            hasT1 = true
+                        }
+                    }
+                }
+
+                val ix0 = kotlin.math.floor(qx * invCellV).toInt()
+                val iy0 = kotlin.math.floor(qy * invCellV).toInt()
+                val iz0 = kotlin.math.floor(qz * invCellV).toInt()
+                var bestD2 = maxD2V
+                var bestCrossJ = -1
+                var bestSameD2 = 14.0 * 14.0
+                var hasNormal = false
+                var nwx = 0.0; var nwy = 0.0; var nwz = 0.0
+                for (dz in -1..1) {
+                    val hz = (iz0 + dz) * 83492791
+                    for (dy in -1..1) {
+                        val hyz = ((iy0 + dy) * 19349663) xor hz
+                        for (dx in -1..1) {
+                            val slot = (((ix0 + dx) * 73856093) xor hyz) and hashMask
+                            if (hEpoch[slot] != gridEpoch) continue
+                            var j = hHead[slot]
+                            while (j >= 0) {
+                                val diff = abs(qs - vwSec[j])
+                                val sep = min(diff, 12 - diff)
+                                if (sep in 1..3) {
+                                    val ex = vwX[j] - qx
+                                    val ey = vwY[j] - qy
+                                    val ez = vwZ[j] - qz
+                                    val d2 = ex * ex + ey * ey + ez * ez
+                                    if (d2 < bestD2) {
+                                        bestD2 = d2
+                                        bestCrossJ = j
+                                    }
+                                } else if (sep == 0 && hasT1 && vFrame[vwSrc[j]] != qFrame) {
+                                    val ex = vwX[j] - qx
+                                    val ey = vwY[j] - qy
+                                    val ez = vwZ[j] - qz
+                                    val d2 = ex * ex + ey * ey + ez * ez
+                                    if (d2 > 2.2 * 2.2 && d2 < bestSameD2) {
+                                        val cx = t1y * ez - t1z * ey
+                                        val cy = t1z * ex - t1x * ez
+                                        val cz = t1x * ey - t1y * ex
+                                        val c2 = cx * cx + cy * cy + cz * cz
+                                        // sin(angle(t1, t2)) >= 0.45 => c2 >= 0.2025 * d2
+                                        if (c2 >= 0.2025 * d2) {
+                                            val cl = sqrt(c2)
+                                            nwx = cx / cl; nwy = cy / cl; nwz = cz / cl
+                                            bestSameD2 = d2
+                                            hasNormal = true
+                                        }
+                                    }
+                                }
+                                j = nextIdx[j]
+                            }
+                        }
+                    }
+                }
+                if (bestCrossJ >= 0) {
+                    if (hasNormal) {
+                        val ex = vwX[bestCrossJ] - qx
+                        val ey = vwY[bestCrossJ] - qy
+                        val ez = vwZ[bestCrossJ] - qz
+                        val dNorm = abs(ex * nwx + ey * nwy + ez * nwz)
+                        val dTang = sqrt(max(0.0, bestD2 - dNorm * dNorm))
+                        val dExcess = max(0.0, dTang - diskRadiusMm)
+                        distScratch[matchedNormV++] = hypot(dNorm, dExcess)
+                    }
+                    matchedAllV++
+                }
+            }
+            if (matchedNormV < 60 || matchedAllV < 80) return Double.POSITIVE_INFINITY
+            distScratch.sort(0, matchedNormV)
+            val keepV = max(40, (matchedNormV * 70) / 100)
+            var sumV = 0.0
+            for (i in 0 until keepV) sumV += distScratch[i]
+            val vScore = sumV / keepV
+
+            // 2. Project horizontal surfaces & compute exact continuous cross-sector Z agreement
+            //    (>= 60° separation within 12 mm XY).
+            var hScore = Double.NaN
+            if (hasHorizConstraint) {
+                val nh = projectSubset(hRx, hRy, hFrame, hSec, nHoriz, nx, ny, nz, dM, hwX, hwY, hwZ, hwSec, hwSrc)
+                if (nh < max(80, (nHoriz * 70) / 100)) return Double.POSITIVE_INFINITY
+                val invCellH = 1.0 / 14.0
+                gridEpoch++
+                for (i in 0 until nh) {
+                    val ix = kotlin.math.floor(hwX[i] * invCellH).toInt()
+                    val iy = kotlin.math.floor(hwY[i] * invCellH).toInt()
+                    val slot = ((ix * 73856093) xor (iy * 19349663)) and hashMask
+                    nextIdx[i] = if (hEpoch[slot] == gridEpoch) hHead[slot] else -1
+                    hEpoch[slot] = gridEpoch
+                    hHead[slot] = i
+                }
+                val qCountH = min(600, nh)
+                val maxXy2 = 12.0 * 12.0
+                var matchedH = 0
+                for (q in 0 until qCountH) {
+                    val qi = (q * nh) / qCountH
+                    val qx = hwX[qi]; val qy = hwY[qi]; val qz = hwZ[qi]; val qs = hwSec[qi]
+                    val ix0 = kotlin.math.floor(qx * invCellH).toInt()
+                    val iy0 = kotlin.math.floor(qy * invCellH).toInt()
+                    var bestXy2 = maxXy2
+                    var bestDz = Double.NaN
+                    for (dy in -1..1) {
+                        val hy = (iy0 + dy) * 19349663
+                        for (dx in -1..1) {
+                            val slot = (((ix0 + dx) * 73856093) xor hy) and hashMask
+                            if (hEpoch[slot] != gridEpoch) continue
+                            var j = hHead[slot]
+                            while (j >= 0) {
+                                val diff = abs(qs - hwSec[j])
+                                val sep = min(diff, 12 - diff)
+                                if (sep >= 2) {
+                                    val adz = abs(qz - hwZ[j])
+                                    if (adz < 25.0) {
+                                        val ex = qx - hwX[j]
+                                        val ey = qy - hwY[j]
+                                        val xy2 = ex * ex + ey * ey
+                                        if (xy2 < bestXy2) {
+                                            bestXy2 = xy2
+                                            bestDz = adz
+                                        }
+                                    }
+                                }
+                                j = nextIdx[j]
+                            }
+                        }
+                    }
+                    if (bestDz.isFinite()) {
+                        distScratch[matchedH++] = bestDz
+                    }
+                }
+                if (matchedH < 80) return Double.POSITIVE_INFINITY
+                distScratch.sort(0, matchedH)
+                val keepH = max(40, (matchedH * 75) / 100)
+                var sumH = 0.0
+                for (i in 0 until keepH) sumH += distScratch[i]
+                hScore = sumH / keepH
+            }
+
+            val total = if (hScore.isFinite()) (0.65 * vScore + 0.35 * hScore) else vScore
+            scoreOut[0] = total
+            scoreOut[1] = vScore
+            scoreOut[2] = hScore
+            return total
         }
 
         val d0 = initial.baselineMm
-        val initScore = evalVoxelPlanarity(0.0, 0.0, d0)
+        val initScore = evalContinuousCrossView(0.0, 0.0, d0)
+        val initV = scoreOut[1]
+        val initH = scoreOut[2]
         if (!initScore.isFinite() || initScore < 0.45) return null
 
-        // Stage 1: Coarse roll sweep around initial plane.
-        var bestBeta = 0.0
-        var bestBetaScore = initScore
-        for (bi in -6..6) {
-            val b = bi * 0.7
-            val sc = evalVoxelPlanarity(0.0, b, d0)
-            if (sc < bestBetaScore) {
-                bestBetaScore = sc
-                bestBeta = b
-            }
+        // Mean vertical-wall camera ray for canyon-aligned (yaw, baseline) parameterization:
+        // keeping depth invariant at the mean ray follows d(alpha) = d_ref * (n(alpha)·r / n_ref·r),
+        // eliminating staircasing along the narrow diagonal (baseline <-> yaw) valley!
+        var meanRx = 0.0
+        var meanRy = 0.0
+        for (i in 0 until nVert) {
+            meanRx += vRx[i].toDouble()
+            meanRy += vRy[i].toDouble()
+        }
+        meanRx /= nVert
+        meanRy /= nVert
+        fun canyonScale(alphaDeg: Double, betaDeg: Double, refAlpha: Double, refBeta: Double): Double {
+            planeNormal(refAlpha, refBeta)
+            val denRef = tmpN[0] * meanRx + tmpN[1] * meanRy + tmpN[2]
+            planeNormal(alphaDeg, betaDeg)
+            val denNew = tmpN[0] * meanRx + tmpN[1] * meanRy + tmpN[2]
+            return if (denRef > 0.05 && denNew > 0.05) denNew / denRef else 1.0
         }
 
-        // Stage 2: Coarse 2D grid over yaw alpha (-3.6..+3.6 deg) & baseline d (0.82..1.18 x d0).
-        val dLo = max(MIN_BASELINE_MM, d0 * 0.82)
-        val dHi = min(MAX_BASELINE_MM, d0 * 1.18)
-        val dSteps = 10
-        var bestScore = bestBetaScore
+        val dMinBound = max(MIN_BASELINE_MM, d0 * 0.78)
+        val dMaxBound = min(MAX_BASELINE_MM, d0 * 1.24)
+        val dLo = max(MIN_BASELINE_MM, d0 * 0.80)
+        val dHi = min(MAX_BASELINE_MM, d0 * 1.22)
+
+        // Stage 1: Canyon-aligned 2D (yaw, baseline) scan at beta = 0 FIRST so roll cannot
+        // overfit a baseline/yaw bias into a wrong-roll local minimum.
+        var bestScore = initScore
         var bestAlpha = 0.0
+        var bestBeta = 0.0
         var bestD = d0
         var secScore = Double.POSITIVE_INFINITY
         var secAlpha = 0.0
+        var secBeta = 0.0
         var secD = d0
 
-        for (ai in -6..6) {
-            val alpha = ai * 0.6
-            for (di in 0..dSteps) {
-                val d = dLo + (dHi - dLo) * (di.toDouble() / dSteps)
-                val sc = evalVoxelPlanarity(alpha, bestBeta, d)
-                if (sc < bestScore) {
-                    if (abs(alpha - bestAlpha) >= 1.2 || abs(d - bestD) >= 3.5) {
-                        secScore = bestScore; secAlpha = bestAlpha; secD = bestD
+        val perpOffsetsFrac = doubleArrayOf(-0.15, -0.09, -0.05, -0.02, 0.0, 0.02, 0.05, 0.09, 0.15)
+        fun scanYawBaselineAtBeta(betaFixed: Double) {
+            for (ai in -6..6) {
+                val alpha = ai * 0.6
+                val dValley = d0 * canyonScale(alpha, betaFixed, 0.0, 0.0)
+                for (fOff in perpOffsetsFrac) {
+                    val d = dValley + fOff * d0
+                    if (d < dLo || d > dHi) continue
+                    val sc = evalContinuousCrossView(alpha, betaFixed, d)
+                    if (sc < bestScore) {
+                        if (abs(alpha - bestAlpha) >= 1.2 || abs(d - bestD) >= 3.5 || abs(betaFixed - bestBeta) >= 1.4) {
+                            secScore = bestScore; secAlpha = bestAlpha; secBeta = bestBeta; secD = bestD
+                        }
+                        bestScore = sc; bestAlpha = alpha; bestBeta = betaFixed; bestD = d
+                    } else if (sc < secScore && (abs(alpha - bestAlpha) >= 1.2 || abs(d - bestD) >= 3.5 || abs(betaFixed - bestBeta) >= 1.4)) {
+                        secScore = sc; secAlpha = alpha; secBeta = betaFixed; secD = d
                     }
-                    bestScore = sc; bestAlpha = alpha; bestD = d
-                } else if (sc < secScore && (abs(alpha - bestAlpha) >= 1.2 || abs(d - bestD) >= 3.5)) {
-                    secScore = sc; secAlpha = alpha; secD = d
                 }
             }
         }
+        scanYawBaselineAtBeta(0.0)
+        val zeroRollAlpha = bestAlpha
+        val zeroRollD = bestD
 
-        // Stage 3: Joint 3-DoF fine polish (medium + micro).
-        val dMinBound = max(MIN_BASELINE_MM, d0 * 0.80)
-        val dMaxBound = min(MAX_BASELINE_MM, d0 * 1.22)
+        // Stage 2: Coarse roll sweep at (bestAlpha, bestD), plus check pure-roll around (0, d0)
+        // in case a large initial roll bias was the dominant error.
+        var rollBestB = bestBeta
+        var rollBestSc = bestScore
+        for (bi in -6..6) {
+            val b = bi * 0.7
+            val sc = evalContinuousCrossView(bestAlpha, b, bestD)
+            if (sc < rollBestSc) {
+                rollBestSc = sc
+                rollBestB = b
+            }
+        }
+        bestBeta = rollBestB
+        bestScore = rollBestSc
+
+        var roll0BestB = 0.0
+        var roll0BestSc = initScore
+        for (bi in -6..6) {
+            val b = bi * 0.7
+            val sc = evalContinuousCrossView(0.0, b, d0)
+            if (sc < roll0BestSc) {
+                roll0BestSc = sc
+                roll0BestB = b
+            }
+        }
+        if (abs(roll0BestB) >= 1.4 && roll0BestSc < initScore * 0.90 && abs(roll0BestB - bestBeta) >= 1.0) {
+            scanYawBaselineAtBeta(roll0BestB)
+        }
+
+        // Stage 3: True 3D canyon-aligned Nelder-Mead simplex polish in (alpha, beta, dPerp).
+        // Moves simultaneously along coupled (yaw, roll, baseline) valleys with zero coordinate-
+        // descent staircasing and ~2x fewer evaluations than nested 3D grids.
         fun polish3Dof(startA: Double, startB: Double, startD: Double): DoubleArray {
-            var ca = startA; var cb = startB; var cd = startD
-            var cSc = evalVoxelPlanarity(ca, cb, cd)
-            // Medium yaw x d
-            val a0 = ca; val d0p = cd
-            for (da in -4..4) {
-                val a = (a0 + da * 0.2).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG)
-                for (dd in -3..3) {
-                    val d = (d0p + dd * 1.0).coerceIn(dMinBound, dMaxBound)
-                    val sc = evalVoxelPlanarity(a, cb, d)
-                    if (sc < cSc) { cSc = sc; ca = a; cd = d }
+            fun evalParam(a: Double, b: Double, dp: Double): Double {
+                if (abs(a) > POSTBA_MAX_YAW_DEG || abs(b) > POSTBA_MAX_ROLL_DEG) return Double.POSITIVE_INFINITY
+                val d = startD * canyonScale(a, b, startA, startB) + dp
+                if (d < dMinBound || d > dMaxBound) return Double.POSITIVE_INFINITY
+                return evalContinuousCrossView(a, b, d)
+            }
+            val v = arrayOf(
+                doubleArrayOf(startA, startB, 0.0),
+                doubleArrayOf((startA + 0.55).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG), startB, 0.0),
+                doubleArrayOf(startA, (startB + 0.65).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG), 0.0),
+                doubleArrayOf(startA, startB, 1.4),
+            )
+            val f = DoubleArray(4) { i -> evalParam(v[i][0], v[i][1], v[i][2]) }
+            val c = DoubleArray(3)
+            val xr = DoubleArray(3)
+            val xe = DoubleArray(3)
+            val xc = DoubleArray(3)
+            for (iter in 0 until 60) {
+                // Sort 4 vertices ascending by score.
+                for (i in 0 until 3) {
+                    for (j in i + 1 until 4) {
+                        if (f[j] < f[i]) {
+                            val tf = f[i]; f[i] = f[j]; f[j] = tf
+                            val tv = v[i]; v[i] = v[j]; v[j] = tv
+                        }
+                    }
+                }
+                val spreadA = max(max(abs(v[1][0] - v[0][0]), abs(v[2][0] - v[0][0])), abs(v[3][0] - v[0][0]))
+                val spreadB = max(max(abs(v[1][1] - v[0][1]), abs(v[2][1] - v[0][1])), abs(v[3][1] - v[0][1]))
+                val spreadD = max(max(abs(v[1][2] - v[0][2]), abs(v[2][2] - v[0][2])), abs(v[3][2] - v[0][2]))
+                if (spreadA < 0.025 && spreadB < 0.03 && spreadD < 0.06) break
+
+                for (k in 0 until 3) c[k] = (v[0][k] + v[1][k] + v[2][k]) / 3.0
+                for (k in 0 until 3) xr[k] = c[k] + (c[k] - v[3][k])
+                val fr = evalParam(xr[0], xr[1], xr[2])
+                if (fr < f[0]) {
+                    for (k in 0 until 3) xe[k] = c[k] + 2.0 * (xr[k] - c[k])
+                    val fe = evalParam(xe[0], xe[1], xe[2])
+                    if (fe < fr) {
+                        System.arraycopy(xe, 0, v[3], 0, 3); f[3] = fe
+                    } else {
+                        System.arraycopy(xr, 0, v[3], 0, 3); f[3] = fr
+                    }
+                } else if (fr < f[2]) {
+                    System.arraycopy(xr, 0, v[3], 0, 3); f[3] = fr
+                } else {
+                    val useReflected = fr < f[3]
+                    for (k in 0 until 3) {
+                        xc[k] = if (useReflected) c[k] + 0.5 * (xr[k] - c[k]) else c[k] + 0.5 * (v[3][k] - c[k])
+                    }
+                    val fc = evalParam(xc[0], xc[1], xc[2])
+                    if (fc < min(fr, f[3])) {
+                        System.arraycopy(xc, 0, v[3], 0, 3); f[3] = fc
+                    } else {
+                        for (i in 1 until 4) {
+                            for (k in 0 until 3) v[i][k] = v[0][k] + 0.5 * (v[i][k] - v[0][k])
+                            f[i] = evalParam(v[i][0], v[i][1], v[i][2])
+                        }
+                    }
                 }
             }
-            // Fine roll
-            val b0 = cb
-            for (db in -4..4) {
-                val b = (b0 + db * 0.35).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG)
-                val sc = evalVoxelPlanarity(ca, b, cd)
-                if (sc < cSc) { cSc = sc; cb = b }
-            }
-            // Micro yaw x d + roll
-            val a1 = ca; val d1 = cd; val b1 = cb
-            for (da in -3..3) {
-                val a = (a1 + da * 0.1).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG)
-                for (dd in -2..2) {
-                    val d = (d1 + dd * 0.5).coerceIn(dMinBound, dMaxBound)
-                    val sc = evalVoxelPlanarity(a, b1, d)
-                    if (sc < cSc) { cSc = sc; ca = a; cd = d }
-                }
-            }
-            for (db in -2..2) {
-                val b = (b1 + db * 0.15).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG)
-                val sc = evalVoxelPlanarity(ca, b, cd)
-                if (sc < cSc) { cSc = sc; cb = b }
-            }
-            return doubleArrayOf(cSc, ca, cb, cd)
+            var bestI = 0
+            for (i in 1 until 4) if (f[i] < f[bestI]) bestI = i
+            val ca = v[bestI][0]; val cb = v[bestI][1]
+            val cd = (startD * canyonScale(ca, cb, startA, startB) + v[bestI][2]).coerceIn(dMinBound, dMaxBound)
+            return doubleArrayOf(f[bestI], ca, cb, cd)
         }
 
-        var polished = polish3Dof(bestAlpha, bestBeta, bestD)
+        var polished = polish3Dof(zeroRollAlpha, 0.0, zeroRollD)
+        if (abs(bestBeta) > 0.25 || abs(bestAlpha - zeroRollAlpha) > 0.3 || abs(bestD - zeroRollD) > 1.5) {
+            val altB = polish3Dof(bestAlpha, bestBeta, bestD)
+            if (altB[0] < polished[0]) polished = altB
+        }
         if (secScore.isFinite() && secScore < initScore) {
-            val alt = polish3Dof(secAlpha, bestBeta, secD)
+            val alt = polish3Dof(secAlpha, secBeta, secD)
             if (alt[0] < polished[0]) polished = alt
         }
 
-        val finalScore = polished[0]
         val finalAlpha = polished[1]
         val finalBeta = polished[2]
         val finalD = polished[3]
-        if (!finalScore.isFinite() ||
+        val finalScore = evalContinuousCrossView(finalAlpha, finalBeta, finalD)
+        val finalV = scoreOut[1]
+        val finalH = scoreOut[2]
+
+        // Dual-surface acceptance gate:
+        // - Vertical walls MUST genuinely improve (cannot blow up cube walls to flatter a tabletop!).
+        // - Horizontal surfaces (when present) MUST NOT regress.
+        // - Overall combined error must improve by >= 0.25 mm and >= 15%.
+        if (!finalScore.isFinite() || !finalV.isFinite() ||
             finalScore > POSTBA_MAX_FINAL_THICK_MM ||
+            finalV > POSTBA_MAX_FINAL_VERT_MM ||
+            finalV > initV * 0.92 ||
             (initScore - finalScore) < POSTBA_MIN_IMPROVEMENT_MM ||
             finalScore > initScore * (1.0 - POSTBA_MIN_IMPROVEMENT_FRAC)
         ) {
+            return null
+        }
+        if (hasHorizConstraint && (!finalH.isFinite() || finalH > POSTBA_MAX_FINAL_HORIZ_MM || finalH > initH * 1.10 + 0.15)) {
             return null
         }
 
@@ -1015,7 +1314,7 @@ object VioLaserPlaneRefiner {
             nz = tmpN[2],
             dMm = -finalD,
             residualMadMm = finalScore,
-            inlierCount = nRays,
+            inlierCount = nVert + nHoriz,
             zSpanMm = initial.zSpanMm,
             source = AutoLaserPlane.SOURCE_VIO_ORBIT,
         )
@@ -1025,75 +1324,8 @@ object VioLaserPlaneRefiner {
             initialErrorMm = initScore,
             refinedErrorMm = finalScore,
             viewAngleSpanDeg = spanDeg,
-            clusterCount = numSectors,
+            clusterCount = vertSectors,
         )
-    }
-
-    /** 3×3 symmetric Jacobi eigendecomposition returning `[l0, l1, l2, |v_min.z|]` into [out]. */
-    private fun sym3SmallestEigAndAbsNz(
-        a00: Double, a01: Double, a02: Double,
-        a11: Double, a12: Double, a22: Double,
-        out: DoubleArray,
-    ) {
-        var m00 = a00; var m01 = a01; var m02 = a02
-        var m11 = a11; var m12 = a12; var m22 = a22
-        var v00 = 1.0; var v01 = 0.0; var v02 = 0.0
-        var v10 = 0.0; var v11 = 1.0; var v12 = 0.0
-        var v20 = 0.0; var v21 = 0.0; var v22 = 1.0
-        for (it in 0 until 16) {
-            val ab01 = abs(m01); val ab02 = abs(m02); val ab12 = abs(m12)
-            val maxOff = max(ab01, max(ab02, ab12))
-            if (maxOff < 1e-10) break
-            when {
-                ab01 >= ab02 && ab01 >= ab12 -> {
-                    val tau = (m11 - m00) / (2.0 * m01)
-                    val t = (if (tau >= 0.0) 1.0 else -1.0) / (abs(tau) + hypot(1.0, tau))
-                    val c = 1.0 / hypot(1.0, t); val s = t * c
-                    val n00 = m00 - t * m01; val n11 = m11 + t * m01
-                    val n02 = c * m02 - s * m12; val n12 = s * m02 + c * m12
-                    m00 = n00; m11 = n11; m01 = 0.0; m02 = n02; m12 = n12
-                    val tv0 = c * v00 - s * v01; v01 = s * v00 + c * v01; v00 = tv0
-                    val tv1 = c * v10 - s * v11; v11 = s * v10 + c * v11; v10 = tv1
-                    val tv2 = c * v20 - s * v21; v21 = s * v20 + c * v21; v20 = tv2
-                }
-                ab02 >= ab12 -> {
-                    val tau = (m22 - m00) / (2.0 * m02)
-                    val t = (if (tau >= 0.0) 1.0 else -1.0) / (abs(tau) + hypot(1.0, tau))
-                    val c = 1.0 / hypot(1.0, t); val s = t * c
-                    val n00 = m00 - t * m02; val n22 = m22 + t * m02
-                    val n01 = c * m01 - s * m12; val n12 = s * m01 + c * m12
-                    m00 = n00; m22 = n22; m02 = 0.0; m01 = n01; m12 = n12
-                    val tv0 = c * v00 - s * v02; v02 = s * v00 + c * v02; v00 = tv0
-                    val tv1 = c * v10 - s * v12; v12 = s * v10 + c * v12; v10 = tv1
-                    val tv2 = c * v20 - s * v22; v22 = s * v20 + c * v22; v20 = tv2
-                }
-                else -> {
-                    val tau = (m22 - m11) / (2.0 * m12)
-                    val t = (if (tau >= 0.0) 1.0 else -1.0) / (abs(tau) + hypot(1.0, tau))
-                    val c = 1.0 / hypot(1.0, t); val s = t * c
-                    val n11 = m11 - t * m12; val n22 = m22 + t * m12
-                    val n01 = c * m01 - s * m02; val n02 = s * m01 + c * m02
-                    m11 = n11; m22 = n22; m12 = 0.0; m01 = n01; m02 = n02
-                    val tv0 = c * v01 - s * v02; v02 = s * v01 + c * v02; v01 = tv0
-                    val tv1 = c * v11 - s * v12; v12 = s * v11 + c * v12; v11 = tv1
-                    val tv2 = c * v21 - s * v22; v22 = s * v21 + c * v22; v21 = tv2
-                }
-            }
-        }
-        val d0 = m00.coerceAtLeast(0.0)
-        val d1 = m11.coerceAtLeast(0.0)
-        val d2 = m22.coerceAtLeast(0.0)
-        when {
-            d0 <= d1 && d0 <= d2 -> {
-                out[0] = d0; out[1] = min(d1, d2); out[2] = max(d1, d2); out[3] = abs(v20)
-            }
-            d1 <= d0 && d1 <= d2 -> {
-                out[0] = d1; out[1] = min(d0, d2); out[2] = max(d0, d2); out[3] = abs(v21)
-            }
-            else -> {
-                out[0] = d2; out[1] = min(d0, d1); out[2] = max(d0, d1); out[3] = abs(v22)
-            }
-        }
     }
 
     /**
@@ -1315,7 +1547,9 @@ object VioLaserPlaneRefiner {
     private const val ROLL_MAX_DELTA_MINOR = 0.085
     private const val POSTBA_MAX_YAW_DEG = 4.5
     private const val POSTBA_MAX_ROLL_DEG = 5.0
-    private const val POSTBA_MAX_FINAL_THICK_MM = 2.0
-    private const val POSTBA_MIN_IMPROVEMENT_MM = 0.35
-    private const val POSTBA_MIN_IMPROVEMENT_FRAC = 0.20
+    private const val POSTBA_MAX_FINAL_THICK_MM = 2.4
+    private const val POSTBA_MAX_FINAL_VERT_MM = 2.8
+    private const val POSTBA_MAX_FINAL_HORIZ_MM = 2.5
+    private const val POSTBA_MIN_IMPROVEMENT_MM = 0.18
+    private const val POSTBA_MIN_IMPROVEMENT_FRAC = 0.16
 }

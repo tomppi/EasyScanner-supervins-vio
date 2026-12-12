@@ -12,9 +12,9 @@ import kotlin.math.roundToInt
 
 class LiveLaserCnnFilterTest {
 
-    private val cnnW = LaserCnnNpu.CNN_W
-    private val cnnH = LaserCnnNpu.CNN_H
-    private val cnnN = LaserCnnNpu.CNN_PIXELS
+    private val cnnW = 384
+    private val cnnH = 288
+    private val cnnN = cnnW * cnnH
 
     private fun rgbToYuvPlanes(w: Int, h: Int, rgbAt: (x: Int, y: Int) -> IntArray): LaserStripeFilter.YuvPlanes {
         val yArr = ByteArray(w * h)
@@ -191,7 +191,7 @@ class LiveLaserCnnFilterTest {
         }
         val fr = buildFrameResult(w, h, raw.toFloatArray(), cam.toFloatArray())
 
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue(verdict.accepted)
         assertEquals(180, verdict.keptPoints)
         assertEquals(60, verdict.droppedPoints)
@@ -247,7 +247,7 @@ class LiveLaserCnnFilterTest {
         }
         val fr = buildFrameResult(w, h, raw)
 
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue("Live CNN filter should rescue dim dark-matte stripe", verdict.accepted)
         assertEquals(60, verdict.keptPoints)
         assertEquals(0, verdict.droppedPoints)
@@ -285,7 +285,7 @@ class LiveLaserCnnFilterTest {
 
         // FrameResult starts with NO LASER_RAW layer and LASER_STATE = 1 (none found).
         val fr = buildFrameResult(w, h, FloatArray(0))
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
 
         assertTrue("Should recover missed dark matte stripe", verdict.accepted)
         assertEquals(0, verdict.keptPoints)
@@ -334,7 +334,7 @@ class LiveLaserCnnFilterTest {
         }
 
         val fr = buildFrameResult(w, h, FloatArray(0))
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertFalse("Flat printed red ink on blue plastic must be rejected", verdict.accepted)
         assertEquals(0, verdict.keptPoints)
         assertEquals(0, verdict.recoveredPoints)
@@ -369,7 +369,7 @@ class LiveLaserCnnFilterTest {
         }
 
         val fr = buildFrameResult(w, h, FloatArray(0))
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertFalse("Printed red band on white surface must be rejected", verdict.accepted)
         assertEquals(0, verdict.keptPoints)
         assertEquals(0, verdict.recoveredPoints)
@@ -414,7 +414,7 @@ class LiveLaserCnnFilterTest {
         val origCount = raw.size / 2
         val fr = buildFrameResult(w, h, raw.toFloatArray())
 
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue(verdict.accepted)
         assertEquals(origCount, verdict.keptPoints)
         assertTrue("Should recover >= 45 points across the dark matte gap, got ${verdict.recoveredPoints}", verdict.recoveredPoints >= 45)
@@ -516,7 +516,7 @@ class LiveLaserCnnFilterTest {
         fr.data[pos++] = 10f; fr.data[pos++] = 20f; fr.data[pos++] = 30f; fr.data[pos++] = 40f
         fr.length = pos
 
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue(verdict.accepted)
         assertEquals(180, verdict.keptPoints)
         assertEquals(60, verdict.droppedPoints)
@@ -583,7 +583,7 @@ class LiveLaserCnnFilterTest {
         }
         fr.length = pos
 
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue(verdict.accepted)
         assertTrue(verdict.recoveredPoints >= 100)
         assertEquals("Unfiltered bounce in LASER_IN must be stripped", 0, extractLayer(fr, FrameResult.Layer.LASER_IN).size)
@@ -638,7 +638,7 @@ class LiveLaserCnnFilterTest {
         }
 
         val fr = buildFrameResult(w, h, FloatArray(0))
-        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch)
+        val verdict = LiveLaserCnnFilter.applyInPlace(fr, planes, "red", gateProb, excess, recoverScratch, cnnW = cnnW, cnnH = cnnH)
         assertTrue("Should recover saturated white-hot laser stripe", verdict.accepted)
         assertTrue("Expected >= 90 recovered points, got ${verdict.recoveredPoints}", verdict.recoveredPoints >= 90)
         val outRaw = extractLayer(fr, FrameResult.Layer.LASER_RAW)
@@ -700,6 +700,8 @@ class LiveLaserCnnFilterTest {
             gateProb = makeDualProb(),
             excessMap = excess,
             recoverProbScratch = FloatArray(cnnN),
+            cnnW = cnnW,
+            cnnH = cnnH,
         )
         val keptNoPrior = extractLayer(frNoPrior, FrameResult.Layer.LASER_RAW)
         var objNoPrior = 0
@@ -721,6 +723,8 @@ class LiveLaserCnnFilterTest {
             gateProb = makeDualProb(),
             excessMap = excess,
             recoverProbScratch = FloatArray(cnnN),
+            cnnW = cnnW,
+            cnnH = cnnH,
             roughSlicePx = sliceNearObj,
             roughSliceCount = 16,
         )
@@ -756,6 +760,8 @@ class LiveLaserCnnFilterTest {
             gateProb = singleProb,
             excessMap = excess,
             recoverProbScratch = FloatArray(cnnN),
+            cnnW = cnnW,
+            cnnH = cnnH,
             roughSlicePx = staleSlice,
             roughSliceCount = 12,
         )
@@ -823,6 +829,8 @@ class LiveLaserCnnFilterTest {
             gateProb = gateProb,
             excessMap = excess,
             recoverProbScratch = FloatArray(cnnN),
+            cnnW = cnnW,
+            cnnH = cnnH,
             dist = dist,
         )
         assertTrue(verdict.accepted)

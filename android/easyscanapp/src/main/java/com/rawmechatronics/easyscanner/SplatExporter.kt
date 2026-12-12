@@ -143,35 +143,41 @@ object SplatExporter {
         }
         val cx = (minx + maxx) / 2f; val cy = (miny + maxy) / 2f; val cz = (minz + maxz) / 2f
 
-        val seen = if (voxelMm > 0f) HashSet<Long>() else null
-        val sel = ArrayList<Int>(Math.min(validCount, 80000))
-        for (i in 0 until validCount) {
-            if (seen == null) {
-                sel.add(i)
-                continue
+        val selIdx: IntArray?
+        val selCount: Int
+        if (voxelMm <= 0f) {
+            selIdx = null
+            selCount = validCount
+        } else {
+            val seen = HashSet<Long>()
+            val tmp = IntArray(validCount)
+            var outN = 0
+            for (i in 0 until validCount) {
+                // Mask each axis to 21 signed-safe bits in a 64-bit key so negative coordinates never
+                // clobber adjacent fields and large clouds (>3 m) never collide across 10-bit wraparound.
+                val kx = floor((xs[i] / voxelMm).toDouble()).toInt()
+                val ky = floor((ys[i] / voxelMm).toDouble()).toInt()
+                val kz = floor((zs[i] / voxelMm).toDouble()).toInt()
+                val key = ((kx.toLong() and 0x1FFFFFL) shl 42) or
+                    ((ky.toLong() and 0x1FFFFFL) shl 21) or
+                    (kz.toLong() and 0x1FFFFFL)
+                if (seen.add(key)) tmp[outN++] = i
             }
-            // Mask each axis to 21 signed-safe bits in a 64-bit key so negative coordinates never
-            // clobber adjacent fields and large clouds (>3 m) never collide across 10-bit wraparound.
-            val kx = floor((xs[i] / voxelMm).toDouble()).toInt()
-            val ky = floor((ys[i] / voxelMm).toDouble()).toInt()
-            val kz = floor((zs[i] / voxelMm).toDouble()).toInt()
-            val key = ((kx.toLong() and 0x1FFFFFL) shl 42) or
-                ((ky.toLong() and 0x1FFFFFL) shl 21) or
-                (kz.toLong() and 0x1FFFFFL)
-            if (seen.add(key)) sel.add(i)
+            selIdx = tmp
+            selCount = outN
         }
-        if (sel.isEmpty()) return 0
+        if (selCount == 0) return 0
 
         // Estimate crisp isotropic Gaussian radius from 5th-95th percentile object span and point
         // density (immune to stray outliers and unit-agnostic across mm/m clouds). Aholo renders
         // Gaussians out to ~3 sigma, so ~0.28 * spacing gives razor-sharp points instead of blobs.
-        val sampleStep = (sel.size / 20_000).coerceAtLeast(1)
-        val sampleCap = (sel.size + sampleStep - 1) / sampleStep
+        val sampleStep = (selCount / 20_000).coerceAtLeast(1)
+        val sampleCap = (selCount + sampleStep - 1) / sampleStep
         val sx = FloatArray(sampleCap); val sy = FloatArray(sampleCap); val sz = FloatArray(sampleCap)
         var sn = 0
         var siSample = 0
-        while (siSample < sel.size && sn < sampleCap) {
-            val idx = sel[siSample]
+        while (siSample < selCount && sn < sampleCap) {
+            val idx = selIdx?.get(siSample) ?: siSample
             sx[sn] = xs[idx]; sy[sn] = ys[idx]; sz[sn] = zs[idx]
             sn++
             siSample += sampleStep
@@ -184,15 +190,15 @@ object SplatExporter {
         val p95Span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo])
             .takeIf { it > 1e-4f }
             ?: maxOf(maxx - minx, maxy - miny, maxz - minz).coerceAtLeast(1e-3f)
-        val densityScale = (p95Span / kotlin.math.sqrt(sel.size.toFloat()).coerceAtLeast(25f) * 0.28f)
+        val densityScale = (p95Span / kotlin.math.sqrt(selCount.toFloat()).coerceAtLeast(25f) * 0.28f)
             .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
         val scaleOut = if (voxelMm > 0f) minOf(voxelMm * 0.35f, densityScale).coerceAtLeast(p95Span * 0.00035f) else densityScale
 
         val rec = ByteArray(32)
         val recBuf = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN)
         BufferedOutputStream(FileOutputStream(out), 64 * 1024).use { bos ->
-            for (si in 0 until sel.size) {
-                val i = sel[si]
+            for (si in 0 until selCount) {
+                val i = selIdx?.get(si) ?: si
                 recBuf.clear()
                 // Right-handed (det = +1) Z-up -> Aholo COLMAP Y-down (camera.up = (0, -1, 0)):
                 // (x, y, z) -> (x - cx, -(z - cz), +(y - cy)).
@@ -206,7 +212,80 @@ object SplatExporter {
                 bos.write(rec, 0, 32)
             }
         }
-        return sel.size
+        return selCount
+    }
+
+    /**
+     * Zero-copy streaming `.splat` writer directly from packed metre coordinates `[x0,y0,z0,...]`:
+     * writes the exact same millimetre right-handed COLMAP Y-down Gaussians and height color ramp
+     * as `LaserOnlyExporter` + [convert] without reading the `.ply` back into RAM or boxing floats.
+     */
+    fun writeHeightColoredSplatMm(
+        out: File,
+        xyzM: FloatArray,
+        count: Int,
+        minZM: Float,
+        maxZM: Float,
+    ): Int {
+        if (count <= 0 || count * 3 > xyzM.size) return 0
+        var minx = Float.MAX_VALUE; var miny = Float.MAX_VALUE; var minz = Float.MAX_VALUE
+        var maxx = -Float.MAX_VALUE; var maxy = -Float.MAX_VALUE; var maxz = -Float.MAX_VALUE
+        for (i in 0 until count) {
+            val o = i * 3
+            val x = xyzM[o] * 1000f; val y = xyzM[o + 1] * 1000f; val z = xyzM[o + 2] * 1000f
+            if (x < minx) minx = x; if (x > maxx) maxx = x
+            if (y < miny) miny = y; if (y > maxy) maxy = y
+            if (z < minz) minz = z; if (z > maxz) maxz = z
+        }
+        val cx = (minx + maxx) * 0.5f; val cy = (miny + maxy) * 0.5f; val cz = (minz + maxz) * 0.5f
+
+        val sampleStep = (count / 20_000).coerceAtLeast(1)
+        val sampleCap = (count + sampleStep - 1) / sampleStep
+        val sx = FloatArray(sampleCap); val sy = FloatArray(sampleCap); val sz = FloatArray(sampleCap)
+        var sn = 0
+        var siSample = 0
+        while (siSample < count && sn < sampleCap) {
+            val o = siSample * 3
+            sx[sn] = xyzM[o] * 1000f; sy[sn] = xyzM[o + 1] * 1000f; sz[sn] = xyzM[o + 2] * 1000f
+            sn++
+            siSample += sampleStep
+        }
+        java.util.Arrays.sort(sx, 0, sn)
+        java.util.Arrays.sort(sy, 0, sn)
+        java.util.Arrays.sort(sz, 0, sn)
+        val lo = (sn * 0.05).toInt().coerceIn(0, sn - 1)
+        val hi = (sn * 0.95).toInt().coerceIn(lo, sn - 1)
+        val p95Span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo])
+            .takeIf { it > 1e-4f }
+            ?: maxOf(maxx - minx, maxy - miny, maxz - minz).coerceAtLeast(1e-3f)
+        val scaleOut = (p95Span / kotlin.math.sqrt(count.toFloat()).coerceAtLeast(25f) * 0.28f)
+            .coerceIn(p95Span * 0.00035f, p95Span * 0.005f)
+
+        val zSpanM = (maxZM - minZM).coerceAtLeast(1e-4f)
+        val rec = ByteArray(32)
+        val recBuf = ByteBuffer.wrap(rec).order(ByteOrder.LITTLE_ENDIAN)
+        BufferedOutputStream(FileOutputStream(out), 64 * 1024).use { bos ->
+            for (i in 0 until count) {
+                val o = i * 3
+                val xMm = xyzM[o] * 1000f
+                val yMm = xyzM[o + 1] * 1000f
+                val zM = xyzM[o + 2]
+                val zMm = zM * 1000f
+                val t = ((zM - minZM) / zSpanM).coerceIn(0f, 1f)
+                val r = (36 + 215 * t).toInt().coerceIn(0, 255).toByte()
+                val g = (190 + 50 * (1f - kotlin.math.abs(2f * t - 1f))).toInt().coerceIn(0, 255).toByte()
+                val b = (240 * (1f - t) + 30).toInt().coerceIn(0, 255).toByte()
+                recBuf.clear()
+                recBuf.putFloat(xMm - cx)
+                recBuf.putFloat(-(zMm - cz))
+                recBuf.putFloat(yMm - cy)
+                recBuf.putFloat(scaleOut); recBuf.putFloat(scaleOut); recBuf.putFloat(scaleOut)
+                recBuf.put(r); recBuf.put(g); recBuf.put(b); recBuf.put(0xff.toByte())
+                recBuf.put(0xff.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte()); recBuf.put(128.toByte())
+                bos.write(rec, 0, 32)
+            }
+        }
+        return count
     }
 
     private fun readCoordFloat(bb: ByteBuffer, data: ByteArray, base: Int, p: PlyProp): Float = when (p.type) {

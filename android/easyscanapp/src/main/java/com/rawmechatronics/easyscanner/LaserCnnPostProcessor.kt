@@ -49,7 +49,10 @@ object LaserCnnPostProcessor {
     const val RECOVER_MIN_RUN_LEN = 5
     const val ROUGH_SLICE_PRIOR_TOL_PX = 45f
     const val ROUGH_SLICE_PRIOR_BONUS = 2.2
-    private const val REPORT_VERSION = 3
+    private const val REPORT_VERSION = 4
+
+    /** Spatial resolution scale relative to the legacy 384x288 grid (1.0 at 384x288, 2.5 at 960x720). */
+    private fun resScale(cnnW: Int): Float = max(1f, cnnW.toFloat() / 384f)
 
     data class IntrinsicsModel(
         val fx: Double,
@@ -180,7 +183,7 @@ object LaserCnnPostProcessor {
             processedFrames++
             totalInferMs += inferMs
             if (processedFrames == 1 || processedFrames % 15 == 0 || processedFrames == totalWithImg) {
-                onProgress?.invoke(processedFrames, max(1, totalWithImg), backend)
+                onProgress?.invoke(processedFrames, max(1, totalWithImg), LaserCnnNpu.backend())
             }
 
             val intr = buildIntrinsics(row, infoSrcW, infoSrcH, distCoeffs)
@@ -271,9 +274,10 @@ object LaserCnnPostProcessor {
         }
 
         val wallMs = (System.nanoTime() - tWall0) * 1e-6
+        val finalBackend = LaserCnnNpu.backend().takeIf { it != "OFF" } ?: backend
         val result = SessionResult(
             outputDir = outDir,
-            backend = backend,
+            backend = finalBackend,
             processedFrames = processedFrames,
             totalFrames = rows.size,
             inputPoints = totalInputPts,
@@ -364,7 +368,7 @@ object LaserCnnPostProcessor {
         cnnW: Int,
         cnnH: Int,
         minRidgeContrast: Float = MIN_EXCESS_RIDGE_CONTRAST,
-        flankRadiusPx: Int = 6,
+        flankRadiusPx: Int = -1,
         roiMinX: Int = 0,
         roiMinY: Int = 0,
         roiMaxX: Int = cnnW - 1,
@@ -372,35 +376,35 @@ object LaserCnnPostProcessor {
     ) {
         val n = cnnW * cnnH
         if (probMap.size < n || excessMap.size < n || cnnW < 4 || cnnH < 4) return
-        val r = flankRadiusPx.coerceIn(3, 12)
+        val r = (if (flankRadiusPx > 0) flankRadiusPx else kotlin.math.round(6f * resScale(cnnW)).toInt()).coerceIn(3, 24)
+        val peakRad = if (cnnW >= 720) 2 else 1
         val yLo = roiMinY.coerceIn(0, cnnH - 1)
         val yHi = roiMaxY.coerceIn(yLo, cnnH - 1)
         val xLo = roiMinX.coerceIn(0, cnnW - 1)
         val xHi = roiMaxX.coerceIn(xLo, cnnW - 1)
         for (y in yLo..yHi) {
             val ro = y * cnnW
-            val ym = max(0, y - 1)
-            val yp = min(cnnH - 1, y + 1)
+            val py0 = max(0, y - peakRad)
+            val py1 = min(cnnH - 1, y + peakRad)
             val yFlankLo = max(0, y - r) * cnnW
             val yFlankHi = min(cnnH - 1, y + r) * cnnW
             for (x in xLo..xHi) {
                 val idx = ro + x
                 if (probMap[idx] < 0.05f) continue
-                val xm = max(0, x - 1)
-                val xp = min(cnnW - 1, x + 1)
-                var max3 = excessMap[ym * cnnW + xm]
-                val v01 = excessMap[ym * cnnW + x]; if (v01 > max3) max3 = v01
-                val v02 = excessMap[ym * cnnW + xp]; if (v02 > max3) max3 = v02
-                val v10 = excessMap[ro + xm]; if (v10 > max3) max3 = v10
-                val v11 = excessMap[idx]; if (v11 > max3) max3 = v11
-                val v12 = excessMap[ro + xp]; if (v12 > max3) max3 = v12
-                val v20 = excessMap[yp * cnnW + xm]; if (v20 > max3) max3 = v20
-                val v21 = excessMap[yp * cnnW + x]; if (v21 > max3) max3 = v21
-                val v22 = excessMap[yp * cnnW + xp]; if (v22 > max3) max3 = v22
+                val px0 = max(0, x - peakRad)
+                val px1 = min(cnnW - 1, x + peakRad)
+                var maxLocal = 0f
+                for (py in py0..py1) {
+                    val pro = py * cnnW
+                    for (px in px0..px1) {
+                        val v = excessMap[pro + px]
+                        if (v > maxLocal) maxLocal = v
+                    }
+                }
 
                 val bgH = max(excessMap[ro + max(0, x - r)], excessMap[ro + min(cnnW - 1, x + r)])
                 val bgV = max(excessMap[yFlankLo + x], excessMap[yFlankHi + x])
-                val ridge = max(max3 - bgH, max3 - bgV)
+                val ridge = max(maxLocal - bgH, maxLocal - bgV)
                 if (ridge < minRidgeContrast) {
                     probMap[idx] = 0f
                 }
@@ -456,7 +460,9 @@ object LaserCnnPostProcessor {
                 }
             }
         }
-        if (active < 10 || pMaxX < pMinX) return
+        val scale = resScale(cnnW)
+        val minActive = kotlin.math.round(10f * scale).toInt()
+        if (active < minActive || pMaxX < pMinX) return
 
         val vertical = (maxY - minY) >= (maxX - minX)
         val axisLen = if (vertical) cnnH else cnnW
@@ -472,7 +478,11 @@ object LaserCnnPostProcessor {
         val peakCnt = IntArray(axisLen)
         val used = BooleanArray(crossLen)
         var anyOverlap = false
-        val minSep = 5
+        val minSep = kotlin.math.round(5f * scale).toInt()
+        val maxChainCrossDist = kotlin.math.round(6f * scale).toInt()
+        val maxChainGapS = kotlin.math.round(4f * scale).toInt()
+        val loseHalf = kotlin.math.round(4f * scale).toInt()
+        val winProtect = kotlin.math.round(3f * scale).toInt()
 
         for (s in sMin..sMax) {
             var k = 0
@@ -557,11 +567,11 @@ object LaserCnnPostProcessor {
                 val p = peakVal[s * maxPeaks + pi]
                 val nearSlice = if (hasRoughSlice) isNearRoughSlice(s, c) else false
                 var bestCid = -1
-                var bestDist = 6 // max cross jump <= 5 px
+                var bestDist = maxChainCrossDist
                 for (cid in chainLastS.indices) {
                     if (cid in claimedChain) continue
                     val ds = s - chainLastS[cid]
-                    if (ds !in 1..4) continue
+                    if (ds !in 1..maxChainGapS) continue
                     val dc = abs(c - chainLastC[cid])
                     if (dc < bestDist) {
                         bestDist = dc
@@ -636,10 +646,10 @@ object LaserCnnPostProcessor {
             for (pi in 0 until k) {
                 if (pi == winPi) continue
                 val loseC = peakPos[s * maxPeaks + pi]
-                val lo = max(0, loseC - 4)
-                val hi = min(crossLen - 1, loseC + 4)
+                val lo = max(0, loseC - loseHalf)
+                val hi = min(crossLen - 1, loseC + loseHalf)
                 for (c in lo..hi) {
-                    if (abs(c - winC) <= 3) continue
+                    if (abs(c - winC) <= winProtect) continue
                     if (vertical) probMap[s * cnnW + c] = 0f else probMap[c * cnnW + s] = 0f
                 }
             }
@@ -665,7 +675,7 @@ object LaserCnnPostProcessor {
         cnnW: Int,
         cnnH: Int,
         keepThresh: Float = KEEP_PROB_THRESH,
-        radiusPx: Int = GATE_RADIUS_PX,
+        radiusPx: Int = -1,
     ): GatedResult {
         val coveredCols = BooleanArray(cnnW)
         val coveredRows = BooleanArray(cnnH)
@@ -673,6 +683,7 @@ object LaserCnnPostProcessor {
         if (n <= 0 || intr == null || probMap.size < cnnW * cnnH) {
             return GatedResult(pointsMm, coveredCols, coveredRows)
         }
+        val effRadius = if (radiusPx >= 0) radiusPx else kotlin.math.round(1.6f * resScale(cnnW)).toInt().coerceIn(GATE_RADIUS_PX, 5)
 
         val sx = cnnW.toDouble() / intr.srcW.toDouble()
         val sy = cnnH.toDouble() / intr.srcH.toDouble()
@@ -693,13 +704,13 @@ object LaserCnnPostProcessor {
             val vy = (uv[1] + 0.5) * sy - 0.5
             val ix = kotlin.math.round(ux).toInt()
             val iy = kotlin.math.round(vy).toInt()
-            if (ix < -radiusPx || ix >= cnnW + radiusPx || iy < -radiusPx || iy >= cnnH + radiusPx) continue
+            if (ix < -effRadius || ix >= cnnW + effRadius || iy < -effRadius || iy >= cnnH + effRadius) continue
 
             var pMax = 0f
-            val y0 = max(0, iy - radiusPx)
-            val y1 = min(cnnH - 1, iy + radiusPx)
-            val x0 = max(0, ix - radiusPx)
-            val x1 = min(cnnW - 1, ix + radiusPx)
+            val y0 = max(0, iy - effRadius)
+            val y1 = min(cnnH - 1, iy + effRadius)
+            val x0 = max(0, ix - effRadius)
+            val x1 = min(cnnW - 1, ix + effRadius)
             for (py in y0..y1) {
                 val ro = py * cnnW
                 for (px in x0..x1) {
@@ -741,10 +752,21 @@ object LaserCnnPostProcessor {
         neighborThresh: Float = RECOVER_NEIGHBOR_THRESH,
         verifiedCenterX: Float = -1f,
         verifiedCenterY: Float = -1f,
-        corridorHalfPx: Float = RECOVER_CORRIDOR_HALF_PX,
-        minRunLen: Int = RECOVER_MIN_RUN_LEN,
+        corridorHalfPx: Float = -1f,
+        minRunLen: Int = -1,
     ): FloatArray {
         if (probMap.size < cnnW * cnnH) return FloatArray(0)
+        val scale = resScale(cnnW)
+        val effCorridor = if (corridorHalfPx > 0f) corridorHalfPx else RECOVER_CORRIDOR_HALF_PX * scale
+        val effMinRunLen = if (minRunLen > 0) minRunLen else kotlin.math.round(RECOVER_MIN_RUN_LEN * scale).toInt()
+        val minActive = kotlin.math.round(8f * scale).toInt()
+        val neighborRad = kotlin.math.round(3f * scale).toInt()
+        val centroidRad = kotlin.math.round(3f * scale).toInt()
+        val flankR = kotlin.math.round(6f * scale).toInt().coerceIn(4, 15)
+        val peakWin = if (cnnW >= 720) 4 else 2
+        val hasExcess = excessMap.size >= cnnW * cnnH
+        val runMaxGapS = kotlin.math.round(3f * scale).toInt()
+        val runMaxJumpC = 6f * scale
 
         var minX = cnnW
         var maxX = -1
@@ -763,15 +785,15 @@ object LaserCnnPostProcessor {
                 }
             }
         }
-        if (activeCount < 8) return FloatArray(0)
+        if (activeCount < minActive) return FloatArray(0)
 
         val verticalStripe = (maxY - minY) >= (maxX - minX)
         val rawS = ArrayList<Int>(256)
         val rawCross = ArrayList<Float>(256)
 
         if (verticalStripe) {
-            val xLo = if (verifiedCenterX >= 0f) max(0, (verifiedCenterX - corridorHalfPx).toInt()) else 0
-            val xHi = if (verifiedCenterX >= 0f) min(cnnW - 1, (verifiedCenterX + corridorHalfPx).toInt()) else cnnW - 1
+            val xLo = if (verifiedCenterX >= 0f) max(0, (verifiedCenterX - effCorridor).toInt()) else 0
+            val xHi = if (verifiedCenterX >= 0f) min(cnnW - 1, (verifiedCenterX + effCorridor).toInt()) else cnnW - 1
             for (y in max(1, minY)..min(cnnH - 2, maxY)) {
                 if (coveredRows[y]) continue
                 val ro = y * cnnW
@@ -787,8 +809,8 @@ object LaserCnnPostProcessor {
                 if (bestX < 0) continue
 
                 var hasNeighbor = false
-                val nx0 = max(0, bestX - 3)
-                val nx1 = min(cnnW - 1, bestX + 3)
+                val nx0 = max(0, bestX - neighborRad)
+                val nx1 = min(cnnW - 1, bestX + neighborRad)
                 for (nx in nx0..nx1) {
                     if (probMap[(y - 1) * cnnW + nx] >= neighborThresh ||
                         probMap[(y + 1) * cnnW + nx] >= neighborThresh
@@ -801,15 +823,50 @@ object LaserCnnPostProcessor {
 
                 var wSum = 0.0
                 var xSum = 0.0
-                val cx0 = max(0, bestX - 3)
-                val cx1 = min(cnnW - 1, bestX + 3)
-                for (cx in cx0..cx1) {
-                    val p = probMap[ro + cx]
-                    if (p < 0.20f) continue
-                    val ex = if (excessMap.size >= cnnW * cnnH) excessMap[ro + cx] else 0f
-                    val w = (p * p).toDouble() * (0.35 + ex.toDouble())
-                    wSum += w
-                    xSum += w * cx.toDouble()
+                val cx0 = max(0, bestX - centroidRad)
+                val cx1 = min(cnnW - 1, bestX + centroidRad)
+                // Prefer pedestal-subtracted full-res excess peak around the CNN hit so recovered
+                // points snap to the sharp optical laser centerline rather than a wider CNN blob.
+                if (hasExcess) {
+                    var peakX = bestX
+                    var peakEx = -1f
+                    for (cx in cx0..cx1) {
+                        if (probMap[ro + cx] < 0.20f) continue
+                        val ex = excessMap[ro + cx]
+                        if (ex > peakEx) {
+                            peakEx = ex
+                            peakX = cx
+                        }
+                    }
+                    val bgEx = max(
+                        excessMap[ro + max(0, peakX - flankR)],
+                        excessMap[ro + min(cnnW - 1, peakX + flankR)],
+                    )
+                    if (peakEx - bgEx >= 0.025f) {
+                        val px0 = max(0, peakX - peakWin)
+                        val px1 = min(cnnW - 1, peakX + peakWin)
+                        for (cx in px0..px1) {
+                            val p = probMap[ro + cx]
+                            if (p < 0.12f) continue
+                            val above = excessMap[ro + cx] - bgEx
+                            if (above <= 0f) continue
+                            val w = (above * above).toDouble() * max(0.15f, p).toDouble()
+                            wSum += w
+                            xSum += w * cx.toDouble()
+                        }
+                    }
+                }
+                if (wSum <= 1e-6) {
+                    wSum = 0.0
+                    xSum = 0.0
+                    for (cx in cx0..cx1) {
+                        val p = probMap[ro + cx]
+                        if (p < 0.20f) continue
+                        val ex = if (hasExcess) excessMap[ro + cx] else 0f
+                        val w = (p * p).toDouble() * (0.35 + ex.toDouble())
+                        wSum += w
+                        xSum += w * cx.toDouble()
+                    }
                 }
                 if (wSum > 1e-6) {
                     rawS.add(y)
@@ -817,8 +874,8 @@ object LaserCnnPostProcessor {
                 }
             }
         } else {
-            val yLo = if (verifiedCenterY >= 0f) max(0, (verifiedCenterY - corridorHalfPx).toInt()) else 0
-            val yHi = if (verifiedCenterY >= 0f) min(cnnH - 1, (verifiedCenterY + corridorHalfPx).toInt()) else cnnH - 1
+            val yLo = if (verifiedCenterY >= 0f) max(0, (verifiedCenterY - effCorridor).toInt()) else 0
+            val yHi = if (verifiedCenterY >= 0f) min(cnnH - 1, (verifiedCenterY + effCorridor).toInt()) else cnnH - 1
             for (x in max(1, minX)..min(cnnW - 2, maxX)) {
                 if (coveredCols[x]) continue
                 var bestY = -1
@@ -833,8 +890,8 @@ object LaserCnnPostProcessor {
                 if (bestY < 0) continue
 
                 var hasNeighbor = false
-                val ny0 = max(0, bestY - 3)
-                val ny1 = min(cnnH - 1, bestY + 3)
+                val ny0 = max(0, bestY - neighborRad)
+                val ny1 = min(cnnH - 1, bestY + neighborRad)
                 for (ny in ny0..ny1) {
                     if (probMap[ny * cnnW + (x - 1)] >= neighborThresh ||
                         probMap[ny * cnnW + (x + 1)] >= neighborThresh
@@ -847,16 +904,51 @@ object LaserCnnPostProcessor {
 
                 var wSum = 0.0
                 var ySum = 0.0
-                val cy0 = max(0, bestY - 3)
-                val cy1 = min(cnnH - 1, bestY + 3)
-                for (cy in cy0..cy1) {
-                    val idx = cy * cnnW + x
-                    val p = probMap[idx]
-                    if (p < 0.20f) continue
-                    val ex = if (excessMap.size >= cnnW * cnnH) excessMap[idx] else 0f
-                    val w = (p * p).toDouble() * (0.35 + ex.toDouble())
-                    wSum += w
-                    ySum += w * cy.toDouble()
+                val cy0 = max(0, bestY - centroidRad)
+                val cy1 = min(cnnH - 1, bestY + centroidRad)
+                if (hasExcess) {
+                    var peakY = bestY
+                    var peakEx = -1f
+                    for (cy in cy0..cy1) {
+                        val idx = cy * cnnW + x
+                        if (probMap[idx] < 0.20f) continue
+                        val ex = excessMap[idx]
+                        if (ex > peakEx) {
+                            peakEx = ex
+                            peakY = cy
+                        }
+                    }
+                    val bgEx = max(
+                        excessMap[max(0, peakY - flankR) * cnnW + x],
+                        excessMap[min(cnnH - 1, peakY + flankR) * cnnW + x],
+                    )
+                    if (peakEx - bgEx >= 0.025f) {
+                        val py0 = max(0, peakY - peakWin)
+                        val py1 = min(cnnH - 1, peakY + peakWin)
+                        for (cy in py0..py1) {
+                            val idx = cy * cnnW + x
+                            val p = probMap[idx]
+                            if (p < 0.12f) continue
+                            val above = excessMap[idx] - bgEx
+                            if (above <= 0f) continue
+                            val w = (above * above).toDouble() * max(0.15f, p).toDouble()
+                            wSum += w
+                            ySum += w * cy.toDouble()
+                        }
+                    }
+                }
+                if (wSum <= 1e-6) {
+                    wSum = 0.0
+                    ySum = 0.0
+                    for (cy in cy0..cy1) {
+                        val idx = cy * cnnW + x
+                        val p = probMap[idx]
+                        if (p < 0.20f) continue
+                        val ex = if (hasExcess) excessMap[idx] else 0f
+                        val w = (p * p).toDouble() * (0.35 + ex.toDouble())
+                        wSum += w
+                        ySum += w * cy.toDouble()
+                    }
                 }
                 if (wSum > 1e-6) {
                     rawS.add(x)
@@ -865,7 +957,7 @@ object LaserCnnPostProcessor {
             }
         }
 
-        // Keep only spatially continuous recovery runs (>= minRunLen) so isolated noise specks
+        // Keep only spatially continuous recovery runs (>= effMinRunLen) so isolated noise specks
         // never spawn stray triangulated points.
         val out = ArrayList<Float>(rawS.size * 2)
         val total = rawS.size
@@ -873,12 +965,12 @@ object LaserCnnPostProcessor {
         while (start < total) {
             var end = start + 1
             while (end < total &&
-                (rawS[end] - rawS[end - 1]) <= 3 &&
-                abs(rawCross[end] - rawCross[end - 1]) <= 6f
+                (rawS[end] - rawS[end - 1]) <= runMaxGapS &&
+                abs(rawCross[end] - rawCross[end - 1]) <= runMaxJumpC
             ) {
                 end++
             }
-            if (end - start >= minRunLen) {
+            if (end - start >= effMinRunLen) {
                 for (k in start until end) {
                     if (verticalStripe) {
                         out.add(rawCross[k])

@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * a fixed header of numbers, then layers `[kind, stride, count, data…]` in
  * analysis-frame pixel coordinates.
  */
-class FrameResult(capacity: Int = 32 * 1024) {
+class FrameResult(capacity: Int = 48 * 1024) {
     var data = FloatArray(capacity)
     var length = 0
 

@@ -24,6 +24,7 @@ internal object NativeLib {
 
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
+    @JvmStatic external fun nativePinCurrentThreadToBig(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double): Boolean
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
@@ -133,6 +134,10 @@ internal object NativeLib {
     ): Boolean
     @JvmStatic external fun nativeDownsampleGray(
         src: ByteArray, srcStride: Int, srcW: Int, srcH: Int,
+        dst: ByteArray, dstW: Int, dstH: Int,
+    ): Boolean
+    @JvmStatic external fun nativeDownsampleGrayBuffer(
+        src: ByteBuffer, srcStride: Int, srcW: Int, srcH: Int,
         dst: ByteArray, dstW: Int, dstH: Int,
     ): Boolean
     @JvmStatic external fun nativeVioSetLaserBand(handle: Long, cx: Double, cy: Double, nx: Double, ny: Double, hw: Double, on: Boolean)

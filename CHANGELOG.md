@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.5.9] - 2026-12-12
+
+### Added
+- **High-Resolution Wide Laser Capture (`1920×1440` & `4080×3060`) & Coarse-to-Fine Detector (`laser.rs`, `engine.rs`, `CameraController`, `FrameProcessor`, `FrameResult`, `VioRunner`, `vio_jni.cpp`, `AppSettings`)**:
+  - Added zero-copy native direct-`ByteBuffer` Wide Y downsampling (`nativeDownsampleGrayBuffer`) with zero-copy `960×720` pass-through for VIO, cutting per-frame JVM heap copy traffic `18×` at 4K (`0.2–0.4 ms` at `1920×1440`).
+  - Added a lossless 64-bucket `u64` criss-cross coarse chroma pre-filter with exact warm-wood/orange half-space rejection (`laser.rs`), resolution-scaled `halo_r` and Rayon-parallel multi-scale Steger Hessian refinement (`rad <= 12`), and resolution-scaled `tracked_roi` corridor tracking (`engine.rs`).
+  - Capped viewfinder preview `<= 1920`, sized 12 MP Wide YUV Gralloc buffers (`wideYuvMaxImages = 4`) with clean 30 fps low-latency controls (`MFNR`/`MCTF`/`AutoHDR`/`VSR`/`NR`/`Edge` off), bumped default `FrameResult` capacity to `48K` floats, and added the **Laser STL Mesh Detail** setting (`laser_stl_voxel_mm`: `Auto` scales `0.4 mm @ 4K` / `0.5 mm @ 1920` / `0.8 mm @ 960`, plus `0.3–1.2 mm` presets).
+- **Post-Capture Viewfinder Freeze & Auto-Resume (`MainActivity`)**:
+  - Added `ViewfinderFreezeGate` to close Camera2 streams and freeze the last frame on the `TextureView` while post-capture background export runs (`finishLaserOnlyScan`, `finishScan`, `finishSplatScan`), freeing ISP/FrameProcessor CPU and Gralloc YUV buffers for Global BA and Screened Poisson meshing, then automatically reopening the live viewfinder once background processing completes (or on `New scan`).
+- **Board-Free Multi-Angle `AutoLaserPlane` Calibration & Global BA Refinements (`VioSurfaceLaserCalibrator`, `VioLaserPlaneRefiner`, `AutoLaserPlane`, `offline_global_raco_ba.h`, `LaserSweepLoopCloser`)**:
+  - Upgraded board-free `VioSurfaceLaserCalibrator` to fuse accumulated VIO landmarks into one full-desk world plane, stratify raw rays across 2D `(depth × 90° azimuth)` cells with multi-angle completion gating and loop-settle filtering (`LOOP_SETTLE_FRAMES = 8`), and polish `(n, d)` with analytical 3-DoF Huber Gauss-Newton.
+  - Added guarded 3-DoF gyro-locked XYZ fallback alignment in `LaserSweepLoopCloser`, improved multi-view `VioLaserPlaneRefiner`, added host C++ Global BA regression tests (`offline_global_raco_ba_test.cpp`), and moved optional laser CNN refinement strictly to post-processing (live CNN disabled).
+
+### Fixed
+- **Heterogeneous 8-Core CPU Pinning (`vio_jni.cpp`, `VioRunner`, `FrameProcessor`, `NativeLib`, `laser.rs`)**:
+  - Dedicated the `PRIME` core (`cpu7`) exclusively to `vio-vis` (`nice -8`) and moved `es-proc` (plus its 3 Rayon laser workers, named `es-laser-0..2`) and `vio-stereo` onto the 4-core `BIG` cluster (`cpu3..6`), eliminating 4-on-1 `PRIME` Rayon self-thrashing while keeping `vio-backend` (1-thread Fast Schur-LM), `vio-loop`, `vio-imu`, and camera drains on `LITTLE` (`cpu0..2`).
+- **512 MB ART Heap OOM on Large High-Res Laser Exports (`LaserOnlyExporter`, `SplatExporter`)**:
+  - Replaced boxed `ArrayList<Float>` / `ArrayList<Int>` and per-point `DoubleArray(3)` allocations with exact-size primitive `FloatArray` / `IntArray` buffers and zero-copy streaming `.splat` export (`SplatExporter.writeHeightColoredSplatMm`), cutting 2M-point export heap from `> 512 MB` down to `~52 MB` (verified on 2,089-frame / 1.80M-point `1920×1440` Fold5 scans).
+
 ## [1.5.0] - 2026-12-11
 
 ### Added
