@@ -60,6 +60,29 @@ bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vec
     last_average_parallax = 0;
     new_feature_num = 0;
     long_track_num = 0;
+    // O(N) two-pointer merge over sorted `image` map (bit-exact equivalent of list::find_if, zero O(N^2) pointer chasing).
+    id_lookup_scratch_.clear();
+    if (id_lookup_scratch_.capacity() < feature.size())
+    {
+        id_lookup_scratch_.reserve(feature.size() + 64);
+    }
+    bool lookup_sorted = true;
+    int prev_fid = 0;
+    for (auto it = feature.begin(); it != feature.end(); ++it)
+    {
+        if (!id_lookup_scratch_.empty() && it->feature_id < prev_fid)
+            lookup_sorted = false;
+        prev_fid = it->feature_id;
+        id_lookup_scratch_.emplace_back(it->feature_id, it);
+    }
+    if (!lookup_sorted)
+    {
+        std::stable_sort(id_lookup_scratch_.begin(), id_lookup_scratch_.end(),
+                         [](const auto &a, const auto &b) { return a.first < b.first; });
+    }
+    size_t lookup_idx = 0;
+    const size_t lookup_n = id_lookup_scratch_.size();
+
     for (auto &id_pts : image)//遍历左目相机每个特征
     {
         FeaturePerFrame f_per_fra(id_pts.second[0].second, td, cam0_readout_sec);//构建左目观测，即每帧的特征
@@ -71,21 +94,22 @@ bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vec
         }
 
         //在所有历史feature中找对应feature_id的特征
-        int feature_id = id_pts.first;
-        auto it = find_if(feature.begin(), feature.end(), [feature_id](const FeaturePerId &it)
-                          {
-            return it.feature_id == feature_id;
-                          });
+        const int feature_id = id_pts.first;
+        while (lookup_idx < lookup_n && id_lookup_scratch_[lookup_idx].first < feature_id)
+        {
+            ++lookup_idx;
+        }
         //要是没找到，就创建一个新的特征
-        if (it == feature.end())
+        if (lookup_idx >= lookup_n || id_lookup_scratch_[lookup_idx].first != feature_id)
         {
             feature.push_back(FeaturePerId(feature_id, frame_count));
             feature.back().feature_per_frame.push_back(f_per_fra);
             new_feature_num++;//新特征数目加1
         }
         //要是找到了，就插入一个featureperframe，也即feature_id对应的特征点有了新的观测
-        else if (it->feature_id == feature_id)
+        else
         {
+            auto it = id_lookup_scratch_[lookup_idx].second;
             it->feature_per_frame.push_back(f_per_fra);
             last_track_num++;//历史特征追踪数目加1
             if( it-> feature_per_frame.size() >= 4)//如果该特征点超过4次被观测到，长期追踪数目就加1
@@ -346,7 +370,27 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
 
 void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vector3d tic[], Matrix3d ric[], double td)
 {
-    (void)frameCnt;
+    constexpr int kMaxWin = WINDOW_SIZE + 1;
+    const int n_win = std::max(1, std::min(frameCnt + 1, kMaxWin));
+    Eigen::Matrix3d R_wc0[kMaxWin], R_cw0[kMaxWin];
+    Eigen::Vector3d t_wc0[kMaxWin], t_cw0[kMaxWin];
+    Eigen::Matrix3d R_wc1[kMaxWin], R_cw1[kMaxWin];
+    Eigen::Vector3d t_wc1[kMaxWin], t_cw1[kMaxWin];
+    for (int k = 0; k < n_win; ++k)
+    {
+        R_wc0[k] = Rs[k] * ric[0];
+        t_wc0[k] = Ps[k] + Rs[k] * tic[0];
+        R_cw0[k] = R_wc0[k].transpose();
+        t_cw0[k] = -R_cw0[k] * t_wc0[k];
+        if (STEREO)
+        {
+            R_wc1[k] = Rs[k] * ric[1];
+            t_wc1[k] = Ps[k] + Rs[k] * tic[1];
+            R_cw1[k] = R_wc1[k].transpose();
+            t_cw1[k] = -R_cw1[k] * t_wc1[k];
+        }
+    }
+
     for (auto &it_per_id : feature)
     {
         if (it_per_id.estimated_depth > 0)
@@ -363,35 +407,32 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                     break;
                 }
             }
-            int imu_s = it_per_id.start_frame + stereo_obs_idx;
-            Eigen::Matrix<double, 3, 4> leftPose;
-            Eigen::Vector3d t0 = Ps[imu_s] + Rs[imu_s] * tic[0];
-            Eigen::Matrix3d R0 = Rs[imu_s] * ric[0];
-            leftPose.leftCols<3>() = R0.transpose();
-            leftPose.rightCols<1>() = -R0.transpose() * t0;
-
-            Eigen::Matrix<double, 3, 4> rightPose;
-            Eigen::Vector3d t1 = Ps[imu_s] + Rs[imu_s] * tic[1];
-            Eigen::Matrix3d R1 = Rs[imu_s] * ric[1];
-            rightPose.leftCols<3>() = R1.transpose();
-            rightPose.rightCols<1>() = -R1.transpose() * t1;
-
-            Eigen::Vector2d point0 = it_per_id.feature_per_frame[stereo_obs_idx].point.head(2);
-            Eigen::Vector2d point1 = it_per_id.feature_per_frame[stereo_obs_idx].pointRight.head(2);
-            Eigen::Vector3d point3d;
-            triangulatePoint(leftPose, rightPose, point0, point1, point3d);
-
-            // Transform triangulated 3D world point back into start_frame's cam0 so estimated_depth
-            // is always parameterized in the host frame (start_frame).
-            int imu_host = it_per_id.start_frame;
-            Eigen::Vector3d t_host = Ps[imu_host] + Rs[imu_host] * tic[0];
-            Eigen::Matrix3d R_host = Rs[imu_host] * ric[0];
-            Eigen::Vector3d hostPoint = R_host.transpose() * (point3d - t_host);
-            double depth = hostPoint.z();
-            if (std::isfinite(depth) && depth > 0.08 && depth < 20.0)
+            const int imu_s = it_per_id.start_frame + stereo_obs_idx;
+            const int imu_host = it_per_id.start_frame;
+            if (imu_s >= 0 && imu_s < n_win && imu_host >= 0 && imu_host < n_win)
             {
-                it_per_id.estimated_depth = depth;
-                continue;
+                Eigen::Matrix<double, 3, 4> leftPose;
+                leftPose.leftCols<3>() = R_cw0[imu_s];
+                leftPose.rightCols<1>() = t_cw0[imu_s];
+
+                Eigen::Matrix<double, 3, 4> rightPose;
+                rightPose.leftCols<3>() = R_cw1[imu_s];
+                rightPose.rightCols<1>() = t_cw1[imu_s];
+
+                Eigen::Vector2d point0 = it_per_id.feature_per_frame[stereo_obs_idx].point.head(2);
+                Eigen::Vector2d point1 = it_per_id.feature_per_frame[stereo_obs_idx].pointRight.head(2);
+                Eigen::Vector3d point3d;
+                triangulatePoint(leftPose, rightPose, point0, point1, point3d);
+
+                // Transform triangulated 3D world point back into start_frame's cam0 so estimated_depth
+                // is always parameterized in the host frame (start_frame).
+                Eigen::Vector3d hostPoint = R_cw0[imu_host] * (point3d - t_wc0[imu_host]);
+                double depth = hostPoint.z();
+                if (std::isfinite(depth) && depth > 0.08 && depth < 20.0)
+                {
+                    it_per_id.estimated_depth = depth;
+                    continue;
+                }
             }
             // Leave estimated_depth = -1.0 on failed stereo so later stereo obs or mono SVD can retry
             // instead of poisoning initFramePoseByPnP / stereo init guard with INIT_DEPTH (5.0 m).
@@ -402,30 +443,35 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         if (it_per_id.used_num < 4)
             continue;
 
-        int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
+        const int imu_i = it_per_id.start_frame;
+        if (imu_i < 0 || imu_i + it_per_id.used_num > n_win)
+            continue;
 
-        Eigen::MatrixXd svd_A(2 * it_per_id.feature_per_frame.size(), 4);
-        int svd_idx = 0;
-
-        Eigen::Matrix<double, 3, 4> P0;
-        Eigen::Vector3d t0 = Ps[imu_i] + Rs[imu_i] * tic[0];
-        Eigen::Matrix3d R0 = Rs[imu_i] * ric[0];
-        P0.leftCols<3>() = Eigen::Matrix3d::Identity();
-        P0.rightCols<1>() = Eigen::Vector3d::Zero();
+        const Eigen::Vector3d &t0 = t_wc0[imu_i];
+        const Eigen::Matrix3d &R0_T = R_cw0[imu_i];
+        // Pre-check 3 mm baseline BEFORE building svd_A / running SVD (||R0^T(t1-t0)|| == ||t1-t0||).
         double max_baseline_sq = 0.0;
+        for (int k = 1; k < it_per_id.used_num; ++k)
+        {
+            const double d2 = (t_wc0[imu_i + k] - t0).squaredNorm();
+            if (d2 > max_baseline_sq) max_baseline_sq = d2;
+        }
+        if (max_baseline_sq < (0.003 * 0.003))
+            continue;
 
+        // Stack-allocated fixed-max-row matrix (zero heap malloc) + exact JacobiSVD (un-squared conditioning).
+        using SvdMat = Eigen::Matrix<double, Eigen::Dynamic, 4, Eigen::ColMajor, 2 * kMaxWin, 4>;
+        SvdMat svd_A(2 * it_per_id.used_num, 4);
+        int svd_idx = 0;
+        int imu_j = imu_i - 1;
         for (auto &it_per_frame : it_per_id.feature_per_frame)
         {
             imu_j++;
-
-            Eigen::Vector3d t1 = Ps[imu_j] + Rs[imu_j] * tic[0];
-            Eigen::Matrix3d R1 = Rs[imu_j] * ric[0];
-            Eigen::Vector3d t = R0.transpose() * (t1 - t0);
-            max_baseline_sq = std::max(max_baseline_sq, t.squaredNorm());
-            Eigen::Matrix3d R = R0.transpose() * R1;
+            const Eigen::Vector3d t = R0_T * (t_wc0[imu_j] - t0);
+            const Eigen::Matrix3d R_T = R_cw0[imu_j] * R_wc0[imu_i];
             Eigen::Matrix<double, 3, 4> P;
-            P.leftCols<3>() = R.transpose();
-            P.rightCols<1>() = -R.transpose() * t;
+            P.leftCols<3>() = R_T;
+            P.rightCols<1>() = -R_T * t;
             // Apply rolling-shutter center-row warp matching Ceres projection factors.
             Eigen::Vector3d pt_rs = it_per_frame.point;
             if (ROLLING_SHUTTER && std::isfinite(td) && std::isfinite(it_per_frame.cur_td))
@@ -437,15 +483,12 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
             Eigen::Vector3d f = pt_rs.normalized();
             svd_A.row(svd_idx++) = f[0] * P.row(2) - f[2] * P.row(0);
             svd_A.row(svd_idx++) = f[1] * P.row(2) - f[2] * P.row(1);
-
-            if (imu_i == imu_j)
-                continue;
         }
         ROS_ASSERT(svd_idx == svd_A.rows());
-        Eigen::Vector4d svd_V = Eigen::JacobiSVD<Eigen::MatrixXd>(svd_A, Eigen::ComputeThinV).matrixV().rightCols<1>();
+        Eigen::Vector4d svd_V = Eigen::JacobiSVD<SvdMat>(svd_A, Eigen::ComputeFullV).matrixV().rightCols<1>();
         double svd_method = (std::fabs(svd_V[3]) > 1e-9) ? (svd_V[2] / svd_V[3]) : -1.0;
 
-        if (max_baseline_sq >= (0.003 * 0.003) && std::isfinite(svd_method) && svd_method > 0.1 && svd_method < 50.0)
+        if (std::isfinite(svd_method) && svd_method > 0.1 && svd_method < 50.0)
         {
             it_per_id.estimated_depth = svd_method;
         }

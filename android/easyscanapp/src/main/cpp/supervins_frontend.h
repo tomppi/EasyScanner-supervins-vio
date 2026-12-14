@@ -29,6 +29,16 @@ struct CameraModel {
   int width = 640;
   int height = 480;
 
+  /// Returns a copy compensated for per-frame autofocus breathing & VCM principal-point shift.
+  CameraModel withFocusCorrection(double fx_sc, double fy_sc, double dcx, double dcy) const {
+    CameraModel c = *this;
+    if (std::isfinite(fx_sc) && fx_sc >= 0.90 && fx_sc <= 1.10) c.fx *= fx_sc;
+    if (std::isfinite(fy_sc) && fy_sc >= 0.90 && fy_sc <= 1.10) c.fy *= fy_sc;
+    if (std::isfinite(dcx) && std::fabs(dcx) <= 20.0) c.cx += dcx;
+    if (std::isfinite(dcy) && std::fabs(dcy) <= 20.0) c.cy += dcy;
+    return c;
+  }
+
   /// Iterative Brown-Conrady undistortion: distorted pixel (u, v) -> normalized plane (x, y).
   Eigen::Vector2d undistort(double u, double v) const {
     const double x0 = (u - cx) / fx;
@@ -88,6 +98,13 @@ class SuperVinsFrontend {
 public:
   void reset(const CameraModel &cam);
 
+  /// Apply per-frame focus-breathing + VCM principal-point shift to cam0 (no-op when identity).
+  void setFrameCameraCorrection(double fx_sc, double fy_sc, double dcx, double dcy) {
+    cam_ = base_cam_.withFocusCorrection(fx_sc, fy_sc, dcx, dcy);
+  }
+  const CameraModel &baseCamera() const { return base_cam_; }
+  const CameraModel &activeCamera() const { return cam_; }
+
   /// Process one camera frame and emit SuperVINS feature observations with normalized velocities
   /// and optional 2x2 spatial covariances [sxx, sxy, syy] in canonical 640x480 px^2.
   /// `gray` may be 960x720 (native high-res PyrLK refinement) or 640x480; keypoints are mapped
@@ -107,6 +124,8 @@ public:
 
   int lastTrackedCount() const { return last_tracked_; }
   int lastTotalCount() const { return last_total_; }
+  int lastObjCount() const { return last_obj_count_; }
+  int lastDemoted3DCount() const { return last_demoted_3d_; }
   const std::vector<int> &prevIds() const { return prev_ids_; }
   const std::vector<int> &prevAge() const { return prev_age_; }
   const std::vector<cv::Point2f> &prevKp() const { return prev_kp_; }
@@ -121,10 +140,12 @@ private:
     return sum / static_cast<float>(inlier_rate_hist_.size());
   }
 
+  CameraModel base_cam_;
   CameraModel cam_;
   cv::Size prev_size_{0, 0};
   std::vector<cv::Mat> prev_pyr_;
   int prev_pyr_max_level_ = 0;
+  int prev_pyr_win_ = 0;
   double prev_ts_ = -1.0;
   int next_id_ = 1;
   std::deque<float> inlier_rate_hist_;
@@ -132,6 +153,8 @@ private:
   int log_counter_ = 0;
   int last_tracked_ = 0;
   int last_total_ = 0;
+  int last_obj_count_ = 0;
+  int last_demoted_3d_ = 0;
 
   std::vector<cv::Point2f> prev_kp_;
   std::vector<Eigen::Vector2d> prev_un_;

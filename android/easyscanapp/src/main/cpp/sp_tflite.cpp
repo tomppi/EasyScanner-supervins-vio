@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "raco_object_roi.h"
+
 #include <atomic>
 #include <mutex>
 #include <random>
@@ -29,7 +31,8 @@ constexpr int DH = 60;
 constexpr int DESC_DIM = 64;
 constexpr int DESC_SIZE = DH * DW * DESC_DIM;
 constexpr int HM_SIZE = DH * DW;
-static std::atomic<int> g_feat_cap{300};
+static std::atomic<int> g_feat_cap{400};
+static supervins::ObjectRoiSeqlock g_sp_user_roi;
 constexpr float THRESH_PRIMARY = 0.05f;
 constexpr float THRESH_LOW_TEX = 0.005f;
 constexpr int NMS = 2;       // XFeat official kernel_size=5 (radius 2)
@@ -61,9 +64,6 @@ struct Engine {
   std::vector<float> sc_buf;
   std::vector<float> hm_buf;
   std::vector<float> de_buf;
-  // Separate descriptor grid buffer for sp_extract_desc_gray640 (2-World SplatLock) so it never
-  // overwrites live hybrid RaCo's cached e->de_buf between detectCandidates and sampleDescriptorsAt.
-  std::vector<float> ext_de_buf;
   // Cached previous frame keypoints + 64-D descriptors for SpTflite_run() self-test
   bool have_prev = false;
   double fx = 600, fy = 600, cx = 320, cy = 240;
@@ -315,13 +315,57 @@ bool runXFeat(Engine* e, int cap, std::vector<Kp>& kpsOut, std::vector<float>& d
     return out;
   };
 
+  const supervins::ObjectRoi2D roi = g_sp_user_roi.read();
+  const float roiQuota = std::clamp(roi.quota, 0.10f, 0.95f);
+  const bool roiValid = roi.validForQuota((float)W, (float)H);
+
   kpsOut = detectAtThresh(THRESH_PRIMARY);
   if (kpsOut.size() < 40) {
     // Low-texture surface fallback so VIO never starves on smooth objects.
     kpsOut = detectAtThresh(THRESH_LOW_TEX);
+  } else if (roiValid) {
+    const int objNeed = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
+    int inCnt = 0;
+    for (const auto& k : kpsOut) {
+      if (roi.contains(k.x, k.y)) ++inCnt;
+    }
+    if (inCnt < objNeed) {
+      kpsOut = detectAtThresh(THRESH_LOW_TEX);
+    }
   }
   std::sort(kpsOut.begin(), kpsOut.end(), [](const Kp& a, const Kp& b) { return a.s > b.s; });
-  if ((int)kpsOut.size() > cap) kpsOut.resize(cap);
+  if (roiValid && ((roi.is3DBox || roi.userExplicit) || (int)kpsOut.size() > cap)) {
+    const int objQuota = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
+    std::vector<Kp> selected;
+    selected.reserve((size_t)cap);
+    std::vector<uint8_t> picked(kpsOut.size(), 0);
+    int objPicked = 0;
+    for (size_t i = 0; i < kpsOut.size() && objPicked < objQuota; ++i) {
+      const auto& k = kpsOut[i];
+      if (roi.contains(k.x, k.y)) {
+        selected.push_back(k);
+        picked[i] = 1;
+        ++objPicked;
+      }
+    }
+    int maxOut = std::max(0, cap - objPicked);
+    if ((roi.is3DBox || roi.userExplicit) && objPicked >= 20) {
+      const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
+      const int floorOut = std::max(0, 100 - objPicked);
+      maxOut = std::min(maxOut, std::max(byRatio, floorOut));
+    }
+    int outAdded = 0;
+    for (size_t i = 0; i < kpsOut.size() && outAdded < maxOut; ++i) {
+      if (!picked[i] && !roi.contains(kpsOut[i].x, kpsOut[i].y)) {
+        selected.push_back(kpsOut[i]);
+        ++outAdded;
+      }
+    }
+    std::sort(selected.begin(), selected.end(), [](const Kp& a, const Kp& b) { return a.s > b.s; });
+    kpsOut = std::move(selected);
+  } else if ((int)kpsOut.size() > cap) {
+    kpsOut.resize(cap);
+  }
 
   descOut.resize(kpsOut.size() * DESC_DIM);
   for (size_t i = 0; i < kpsOut.size(); i++) {
@@ -505,7 +549,6 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
   e->sc_buf.assign(WH, 0.f);
   e->hm_buf.assign(HM_SIZE, 0.f);
   e->de_buf.assign(DESC_SIZE, 0.f);
-  e->ext_de_buf.assign(DESC_SIZE, 0.f);
 
   e->model = TfLiteModelCreateFromFile(modelPath);
   if (!e->model) {
@@ -826,6 +869,64 @@ Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong han
   if (!arr) return nullptr;
   env->SetFloatArrayRegion(arr, 0, (jsize)out.size(), out.data());
   return arr;
+}
+
+extern "C" void sp_set_user_track_roi(
+    float x0, float y0, float x1, float y1, float quotaFrac, int active) {
+  supervins::ObjectRoi2D r{};
+  if (active && std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1) &&
+      x1 - x0 >= 12.0f && y1 - y0 >= 12.0f) {
+    r.x0 = x0;
+    r.y0 = y0;
+    r.x1 = x1;
+    r.y1 = y1;
+    r.polyN = 0;
+    r.polyArea = (x1 - x0) * (y1 - y0);
+    r.quota = std::isfinite(quotaFrac) ? std::clamp(quotaFrac, 0.10f, 0.95f) : 0.70f;
+    r.userExplicit = true;
+    r.active = true;
+  }
+  g_sp_user_roi.write(r);
+}
+
+extern "C" void sp_set_user_track_roi_poly(
+    const float* polyX, const float* polyY, int polyN, float quotaFrac, int active) {
+  supervins::ObjectRoi2D r{};
+  if (active && polyX && polyY && polyN >= 3) {
+    const int n = std::min(polyN, supervins::ObjectRoi2D::kMaxPolyVerts);
+    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+    double area2 = 0.0;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+      if (!std::isfinite(polyX[i]) || !std::isfinite(polyY[i])) { ok = false; break; }
+      r.polyX[i] = polyX[i];
+      r.polyY[i] = polyY[i];
+      minX = std::min(minX, polyX[i]);
+      minY = std::min(minY, polyY[i]);
+      maxX = std::max(maxX, polyX[i]);
+      maxY = std::max(maxY, polyY[i]);
+      const int j = (i + 1 < n) ? (i + 1) : 0;
+      area2 += (double)polyX[i] * (double)polyY[j] - (double)polyX[j] * (double)polyY[i];
+    }
+    if (ok && area2 < 0.0) {
+      std::reverse(r.polyX, r.polyX + n);
+      std::reverse(r.polyY, r.polyY + n);
+      area2 = -area2;
+    }
+    if (ok && maxX - minX >= 12.0f && maxY - minY >= 12.0f && area2 >= 200.0) {
+      r.x0 = minX;
+      r.y0 = minY;
+      r.x1 = maxX;
+      r.y1 = maxY;
+      r.polyN = n;
+      r.polyArea = (float)(0.5 * area2);
+      r.quota = std::isfinite(quotaFrac) ? std::clamp(quotaFrac, 0.10f, 0.95f) : 0.70f;
+      r.userExplicit = true;
+      r.is3DBox = true;
+      r.active = true;
+    }
+  }
+  g_sp_user_roi.write(r);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1184,56 +1285,4 @@ Java_com_rawmechatronics_easyscanner_SpTflite_close(JNIEnv*, jclass, jlong handl
     e->interp = nullptr;
   }
   delete e;
-}
-
-// Direct thread-safe C entrypoint for extracting 64D XFeat descriptors from a 640x480 grayscale buffer.
-extern "C" int sp_extract_desc_gray640(
-    int64_t handle, const uint8_t* gray640x480, const float* kpsXY, int nKp, float* outDesc64) {
-  if (handle >= -4 && handle <= 0) return 0;
-  auto* e = reinterpret_cast<Engine*>(static_cast<intptr_t>(handle));
-  if (!e || !gray640x480 || !kpsXY || !outDesc64 || nKp <= 0) return 0;
-  std::lock_guard<std::mutex> lock(e->mtx);
-  if (!e->interp) return 0;
-
-  float fMean = 0.0f, invStd = 1.0f;
-  computeGrayNormParams(gray640x480, fMean, invStd);
-  constexpr float kScale = 1.0f / 255.0f;
-
-  if (e->desc_interp && e->desc_in_img && e->desc_out) {
-    if (e->desc_in_is_int16) {
-      auto* dst16 = static_cast<int16_t*>(TfLiteTensorData(e->desc_in_img));
-      if (!dst16) return 0;
-      int16_t lut[256];
-      const float invScale = 1.0f / e->desc_in_scale;
-      for (int v = 0; v < 256; ++v) {
-        const float norm = (v * kScale - fMean) * invStd;
-        const int q = (int)std::lrintf(norm * invScale) + e->desc_in_zp;
-        lut[v] = (int16_t)(q < -32768 ? -32768 : (q > 32767 ? 32767 : q));
-      }
-      for (int i = 0; i < WH; ++i) dst16[i] = lut[gray640x480[i]];
-    } else {
-      float lut[256];
-      for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
-      for (int i = 0; i < WH; ++i) e->img_buf[i] = lut[gray640x480[i]];
-      if (TfLiteTensorCopyFromBuffer(e->desc_in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return 0;
-    }
-    if (TfLiteInterpreterInvoke(e->desc_interp) != kTfLiteOk) return 0;
-    const auto* rawOut = static_cast<const float*>(TfLiteTensorData(e->desc_out));
-    if (!rawOut) return 0;
-    if (e->ext_de_buf.size() != (size_t)DESC_SIZE) e->ext_de_buf.resize(DESC_SIZE);
-    l2NormalizeDescGrid(e->ext_de_buf.data(), rawOut);
-  } else {
-    float lut[256];
-    for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
-    for (int i = 0; i < WH; ++i) e->img_buf[i] = lut[gray640x480[i]];
-    if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return 0;
-    if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return 0;
-    if (e->ext_de_buf.size() != (size_t)DESC_SIZE) e->ext_de_buf.resize(DESC_SIZE);
-    if (TfLiteTensorCopyToBuffer(e->out_desc, e->ext_de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return 0;
-  }
-
-  for (int i = 0; i < nKp; ++i) {
-    sampleDescriptorBicubic(e->ext_de_buf.data(), kpsXY[2 * i], kpsXY[2 * i + 1], outDesc64 + (size_t)i * DESC_DIM);
-  }
-  return nKp;
 }

@@ -173,17 +173,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var syncingCalibControls = false
     private var cachedBoardPlaneMtime = -1L
     private var cachedBoardPlaneSummary: Pair<Double, Double>? = null
-    /** Active 2-World Gaussian Splat `.ply` locked to SuperVINS VIO (null = off). */
-    @Volatile private var activeSplatLockFile: File? = null
-    /** 0 = Ghost (48% splat blend), 1 = AR Diff (laser magenta + holes cyan + gaps amber), 2 = Off. */
-    private var splatLockOverlayMode = 0
-    private val splatLockPreviewRgba = ByteArray(SplatWorldLock.PREVIEW_W * SplatWorldLock.PREVIEW_H * 4)
-    private var splatLockPreviewBmp: Bitmap? = null
-    private var splatLockRotatedBmp: Bitmap? = null
-    private var splatLockLastCount = -1
-    private var splatRefineQueue: SplatLiveRefineQueue? = null
-    @Volatile private var lastSplatRefineSnap = SplatLiveRefineQueue.QueueSnapshot()
-    private var splatLockFinishWhenIdle = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -206,6 +195,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
         settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
         // Recover Kalibr live_intrinsics.json if a previous multi-focus calibration was interrupted.
         runCatching {
             val bak = File(filesDir, FOCUS_CURVE_KALIBR_BAK)
@@ -232,6 +222,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         processor = FrameProcessor(filesDir.absolutePath, this)
+        syncTrackRoiQuotaToPipeline()
         if (kFocusDiopters.isFinite() && kFocusDiopters > 0.01) {
             processor.refFocusDiopters = kFocusDiopters.toFloat()
         }
@@ -255,14 +246,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Stereo rig discovery + wideFactoryGuess + VIO startup run once in startCamera() on resume.
         b.overlay.source = processor.results
         b.overlay.targetTracker = processor.targetTracker
+        b.overlay.liveBoxPoseProvider = { k4, d5, wh2 ->
+            processor.queryLiveWidePoseForBox(k4, d5, wh2, b.texture.surfaceTexture?.timestamp ?: 0L)
+        }
         b.overlay.vioSurfaceCalibrator = processor.vioSurfaceCalibrator
+        b.overlay.vioMemoryOverlay = processor.vioMemoryOverlay
         b.overlay.laserAfTracker = processor.laserAfTracker
         b.overlay.onPreviewTap = { u, v ->
-            // When the 3D Scan Box is locked, ignore preview taps completely so the box stays frozen
-            // and never interferes with live Laser AF.
-            if (!scanBoxLocked) {
+            // Ignore preview taps when tap-to-place 3D Scan Box is OFF or the box is locked.
+            if (!scanBoxLocked && (settings?.tapToPlaceBox == true)) {
                 processor.pendingTargetTap = u to v
             }
+        }
+        b.overlay.onAutoBoxMaskTap = { nu, nv ->
+            onAutoBoxViewfinderTap(nu, nv)
         }
         b.overlay.onPreviewDoubleTap = {
             if (!scanBoxLocked) {
@@ -286,16 +283,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         setupScanBoxFloatingBar()
+        AutoBoxMasker.registerOwner()
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
-                    if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = false, notifyUser = false)
-                    synchronized(roughMeshStreamLock) { roughMeshViews.clear() }
-                    roughMeshStreamCoverageDeg = 0
+                    cancelPendingAutoBox(updateUi = false)
                     status(msg)
                     syncSplatCameraMode()
                     updateScanBoxBar()
                     renderWizard()
+                }
+            }
+        }
+        processor.vioRebootListener = { _ ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed &&
+                    (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)
+                ) {
+                    cancelPendingAutoBox(updateUi = true)
+                    notifyAutoBox("3D box capture cancelled (VIO reboot) — start again")
                 }
             }
         }
@@ -383,17 +389,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             true
         }
         syncZuptToggleUi()
-        b.splatLockButton.setOnClickListener { showSplatLockPickerDialog() }
-        b.splatLockGhostBtn.setOnClickListener { toggleSplatLockGhost() }
-        b.splatLockFinishBtn.setOnClickListener { onSplatLockFinishClick() }
-        b.splatLockCloseBtn.setOnClickListener { onSplatLockCloseClick() }
-        b.splatLockSnapBtn.setOnClickListener { onSplatRefineSnapClick() }
-        b.splatLockSnapBtn.setOnLongClickListener {
-            onSplatRefineSnapLongClick()
-            true
-        }
-        b.splatLockAutoBtn.setOnClickListener { onSplatRefineAutoToggle() }
-        updateSplatLockUi()
+        initTrackRoiUi()
         b.rangeCard.setOnClickListener { showRangeDialog() }
         b.modes.check(R.id.modeView)
         b.modes.addOnButtonCheckedListener { _, id, checked ->
@@ -415,6 +411,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             AppSettings.saveCalibWorkflow(this, wf)
             settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
             if (wf == AppSettings.CalibWorkflow.BOARD_FREE) {
                 if (calibActive) processor.command(Cmd.CALIB_STOP)
                 if (planeActive) processor.command(Cmd.PLANE_STOP)
@@ -459,14 +456,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) = startCamera()
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                // Re-project the world-locked 3D Scan Box (or View 2/2 preview box) in the exact
+                // same VSYNC pass as every 60 Hz camera preview frame using `st.timestamp`.
+                if (::processor.isInitialized &&
+                    (processor.targetTracker.anchor != null || b.overlay.autoBoxMaskOverlay != null)
+                ) {
+                    b.overlay.invalidate()
+                }
+            }
         }
         applyInterface()
         setMode(Mode.VIEW)
         b.stepTitle.setOnLongClickListener { toggleVioPoints(); true }
         handleCalibCaptureIntent(intent)
         handleSplatBenchIntent(intent)
-        handleSplatLockIntent(intent)
         handleFocusCurveCalibIntent(intent)
         handleFullRigCalibIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_VIO_TUNE, false) == true) {
@@ -545,6 +549,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         viewfinderFreeze.onResume()
         if (!::processor.isInitialized) return
         settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
         if (!focusCurveActive && !fullRigCalibActive) {
             runCatching {
                 val f = File(filesDir, "live_intrinsics.json")
@@ -560,6 +565,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.liveMeshView.onResume()
         b.fusionPreviewView.onResume()
+        usbLaserSwitch?.refreshDevices(autoPromptPermission = false)
         val zuptCfg = ZuptCalibration.load(filesDir)
         syncZuptToggleUi(zuptCfg)
         vio?.applyZuptConfig(zuptCfg)
@@ -589,7 +595,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // settings change the board or the camera); its cloud goes to disk now,
         // in case the process does not come back
         if (photoDir != null) processor.command(Cmd.CHECKPOINT)
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         if (captureActive) cancelCapture()
         warmupActive = false
         warmupTicker?.let { main.removeCallbacks(it) }
@@ -611,14 +617,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         clearActiveSplatCapturePipeline()
         b.liveMeshView.onPause()
         b.fusionPreviewView.onPause()
+        usbLaserSwitch?.ensureOff()
         stopVio()
         pendingScanStart = false
         super.onPause()
     }
 
     override fun onDestroy() {
-        splatRefineQueue?.shutdown()
-        splatRefineQueue = null
         vioTuneTicker?.let { main.removeCallbacks(it) }
         vioTuneTicker = null
         runCatching { vioTuneDialog?.dismiss() }
@@ -633,6 +638,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         zuptCalibDialog = null
         runCatching { imuTrustCalibDialog?.dismiss() }
         imuTrustCalibDialog = null
+        usbLaserSwitch?.release()
+        usbLaserSwitch = null
         main.removeCallbacksAndMessages(null)
         if (focusCurveActive) {
             restoreFocusCurveBackupIfNeeded()
@@ -645,9 +652,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             super.onDestroy()
             return
         }
-        roughMeshStreaming = false
-        processor.roughMeshStreamTrigger = null
-        processor.roughMeshStreamListener = null
+        cancelPendingAutoBox(updateUi = false)
         processor.rigCalibFrameHook = null
         b.overlay.domeGuide = null
         b.overlay.splatDomeGuide = null
@@ -659,27 +664,40 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         splatLuckyBurst.cancel()
         splatLuckyExecutor.shutdownNow()
         processor.tagTracker = null
-        splatRefineQueue?.shutdown()
         processor.stereoDepthEngine = null
         b.overlay.tagTracker = null
         b.overlay.targetTracker = null
         b.overlay.vioSurfaceCalibrator = null
         b.overlay.showPlaneRefitMarks = false
+        b.overlay.vioMemoryOverlay = null
+        b.overlay.showVioMemoryPoints = false
+        processor.showVioMemoryPoints = false
+        processor.preScanVioActive = false
+        preScanVioActive = false
         b.overlay.laserAfTracker = null
         b.overlay.showLaserAfCrosshair = false
         b.overlay.onPreviewTap = null
+        b.overlay.onAutoBoxMaskTap = null
+        b.overlay.autoBoxMaskOverlay = null
+        b.overlay.autoBoxTapModeActive = false
+        b.overlay.autoBoxPromptText = null
         b.overlay.onPreviewDoubleTap = null
         b.overlay.onPreviewPinchScale = null
         b.overlay.onGizmoAxisDrag = null
         b.overlay.onGizmoAxisResize = null
+        b.overlay.onTrackRoiLiveChanged = null
+        b.overlay.onTrackRoiCommit = null
+        VioRunner.clearNativeUserTrackRoi()
         processor.targetUpdateListener = null
         processor.targetLockListener = null
+        processor.vioRebootListener = null
         processor.liveLaserAfListener = null
         processor.boxAfListener = null
         processor.focusSweepListener = null
         processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
         autoBoxExecutor.shutdownNow()
+        AutoBoxMasker.unregisterOwnerAsync()
         stereoDepth.release()
         liveMesh.release()
         tagTracker.release()
@@ -692,19 +710,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     /**
      * Keeps VIO LightGlue Virtual-Anchor Loop Closure disabled whenever 12 mm TagTracker is
-     * active (`VIO_PLUS_TAGS` or `TAGS_ONLY`) or when 2-World is active with `splatLockVioLoopClosure`
-     * turned off, and syncs 2-World periodic SfM/LightGlue re-locking live.
+     * active (`VIO_PLUS_TAGS` or `TAGS_ONLY`).
      */
     private fun syncVioLoopClosureForTagMode(
         v: VioRunner? = vio,
         st: AppSettings = settings ?: AppSettings.load(this),
     ) {
-        val splatActive = activeSplatLockFile != null
         val wantLoop = st.vioLoopClosure &&
-            (!splatActive || st.splatLockVioLoopClosure) &&
             (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF)
         v?.setLoopClosureEnabled(wantLoop)
-        v?.setSplatLockPeriodicRelockEnabled(st.splatLockPeriodicRelock)
         v?.applyImuAndLaserTrust(st)
     }
 
@@ -766,7 +780,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             try {
                 val v = VioRunner(this, stereoVioCamera = wantUwCam, stereoSuperVinsRig = wantStereoVio)
-                v.start(processor.handler)
+                // Temporarily unpin es-proc from BIG_LASER {cpu3,4} during VIO startup so TFLite/QNN/
+                // XNNPACK worker pools spawned during model init do not inherit the laser core mask.
+                if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("es-proc-vio-init") }
+                try {
+                    v.start(processor.handler)
+                } finally {
+                    if (NativeLib.hasSuperVins) runCatching { NativeLib.nativePinCurrentThreadToBig("es-proc") }
+                }
                 // Re-check generation after blocking native startup so an interleaved stopVio()/onPause()
                 // or newer ensureVio() never leaves an orphaned VioRunner published or leaking sensors.
                 if (gen != vioStartGen || isFinishing || isDestroyed) {
@@ -778,10 +799,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 vio = v
                 processor.vio = v
                 b.overlay.vio = v
-                activeSplatLockFile?.takeIf { it.isFile }?.let { plyFile ->
-                    v.tracking = true
-                    v.loadSplatLock(plyFile)
-                }
+                v.setUserTrackRoiWideNorm(0f, 0f, 0f, 0f, null, active = false)
+                v.setObjectScanBox(
+                    processor.targetTracker.anchor,
+                    quotaFrac = currentTrackRoiQuotaFrac(),
+                    gateEnabled = trackRoiEnabled,
+                )
                 Log.i(
                     TAG,
                     "VIO ready (camera=${if (wantUwCam != null) "Ultrawide 120deg" else "Wide"}, " +
@@ -789,7 +812,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 main.post {
                     if (gen == vioStartGen) vioStarting = false
-                    if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
+                    if (!isFinishing && !isDestroyed) {
+                        VioRunner.clearNativeUserTrackRoi()
+                        syncTrackRoiUi()
+                        if (stepViews.isNotEmpty() && settings != null) renderWizard()
+                    }
                     onReady?.invoke()
                 }
             } catch (e: Throwable) {
@@ -986,502 +1013,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         main.postDelayed({ runCatching { startActivity(launch) } }, 400L)
     }
 
-    private fun handleSplatLockIntent(intent: android.content.Intent?) {
-        val path = intent?.getStringExtra(SplatWorldLock.EXTRA_SPLAT_LOCK_PLY)?.takeIf { it.isNotBlank() } ?: return
-        intent.removeExtra(SplatWorldLock.EXTRA_SPLAT_LOCK_PLY)
-        val f = File(path)
-        if (!f.isFile) {
-            Toast.makeText(this, "Splat file not found: ${f.name}", Toast.LENGTH_LONG).show()
-            return
-        }
-        main.postDelayed({ activateSplatLock(f) }, 250L)
-    }
-
-    private fun showSplatLockPickerDialog() {
-        val splats = SplatWorldLock.listGaussianSplats(this)
-        if (splats.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("2-World Splat Lock")
-                .setMessage("No Gaussian Splat (.ply) files found yet.\n\nCapture a Splat/Fusion scan and run ReSplat first, then select it here (or tap Lock VIO in Library) to run drift-free VIO & laser scanning locked to the splat.")
-                .setPositiveButton("Open Library") { _, _ -> b.libraryButton.performClick() }
-                .setNegativeButton("Close", null)
-                .show()
-            return
-        }
-        val activePath = activeSplatLockFile?.absolutePath
-        val items = ArrayList<String>(splats.size + 2)
-        val actions = ArrayList<() -> Unit>(splats.size + 2)
-        if (activePath != null) {
-            items += "✓  Finish & Open Splat in 3D Viewer"
-            actions += { onSplatLockFinishClick() }
-            items += "✕  Disable 2-World Splat Lock (normal VIO)"
-            actions += { onSplatLockCloseClick() }
-        }
-        for (opt in splats) {
-            val mark = if (opt.file.absolutePath == activePath) "● " else ""
-            val kfTag = if (opt.hasKeyframes) "KFs" else "auto-ring"
-            val liveTag = if (SplatWorldLock.findStateFile(this, opt.file) != null) " · Live✓" else ""
-            items += String.format(Locale.US, "%s%s (%.1f MB · %s%s)", mark, opt.displayName, opt.sizeMb, kfTag, liveTag)
-            actions += { activateSplatLock(opt.file) }
-        }
-        AlertDialog.Builder(this)
-            .setTitle("2-World Splat Lock (Re-Run VIO on Splat)")
-            .setItems(items.toTypedArray()) { _, which -> actions[which].invoke() }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun ensureSplatRefineQueue(): SplatLiveRefineQueue {
-        return splatRefineQueue ?: SplatLiveRefineQueue(
-            context = applicationContext,
-            onPatchCommitted = { plyFile, newRawC2ws16, newRawKnorms4, newCount, outcome ->
-                // Hot-swap the updated PLY + new keyframes directly into SplatLockEngine WITHOUT dropping VIO lock!
-                vio?.hotSwapSplatLock(plyFile, newRawC2ws16, newRawKnorms4, newCount)
-                splatLockLastCount = -1
-                main.post {
-                    updateSplatLockUi()
-                    Toast.makeText(
-                        this,
-                        "Live Refined: ${outcome.message}",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-            },
-            onStateChanged = { snap ->
-                lastSplatRefineSnap = snap
-                main.post {
-                    if (splatLockFinishWhenIdle && activeSplatLockFile != null &&
-                        !snap.isProcessing && snap.pendingJobs == 0 && snap.stagedCount == 0
-                    ) {
-                        finishSplatLockAndOpenViewer()
-                    } else {
-                        updateSplatLockUi()
-                    }
-                }
-            },
-        ).also { splatRefineQueue = it }
-    }
-
-    private fun onSplatRefineSnapClick() {
-        if (splatLockFinishWhenIdle) {
-            Toast.makeText(this, "Finishing queued refinement… tap Finishing… to stop early", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val snap = splatRefineQueue?.snapshot() ?: lastSplatRefineSnap
-        if (!snap.modelsAvailable) {
-            Toast.makeText(this, "ReSplat models not staged on device", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (!snap.stateAvailable) {
-            Toast.makeText(
-                this,
-                "Rebuild this splat once with ReSplat (v1.4.3+) to save .resplat.state for live refinement",
-                Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
-        if (vio?.splatLockStatus?.isLocked != true) {
-            Toast.makeText(this, "Wait for 2W: LOCKED before snapping refinement photos", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (snap.pendingJobs >= SplatLiveRefineQueue.MAX_PENDING_JOBS) {
-            Toast.makeText(this, "Refinement queue full (${snap.pendingJobs} batches waiting)", Toast.LENGTH_SHORT).show()
-            return
-        }
-        processor.splatRefineManualSnap = true
-    }
-
-    private fun onSplatRefineSnapLongClick() {
-        val q = splatRefineQueue ?: return
-        val snap = q.snapshot()
-        if (snap.stagedCount > 0) {
-            if (q.flushStagedNow()) {
-                Toast.makeText(
-                    this,
-                    "Queued ${snap.stagedCount} photo(s) for live FixAB refinement",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        } else {
-            Toast.makeText(this, "Tap +Snap to queue photos (4 per batch, or hold to flush early)", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun onSplatRefineAutoToggle() {
-        if (splatLockFinishWhenIdle) {
-            Toast.makeText(this, "Finishing queued refinement… tap Finishing… to stop early", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val q = splatRefineQueue ?: return
-        val snap = q.snapshot()
-        if (!snap.modelsAvailable || !snap.stateAvailable) {
-            Toast.makeText(
-                this,
-                if (!snap.modelsAvailable) "ReSplat models missing"
-                else "Rebuild this splat once with ReSplat (v1.4.3+) to enable Auto-Queue",
-                Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
-        val next = q.toggleAuto()
-        Toast.makeText(
-            this,
-            if (next.autoEnabled) "Auto-Queue ON: walk over Cyan holes or Amber gaps to queue live patches"
-            else "Auto-Queue OFF (queued jobs continue draining)",
-            Toast.LENGTH_SHORT,
-        ).show()
-    }
-
-    private fun onSplatLockFinishClick() {
-        val ply = activeSplatLockFile ?: return
-        val q = splatRefineQueue
-        val snap = q?.snapshot() ?: lastSplatRefineSnap
-        val hasPending = snap.isProcessing || snap.pendingJobs > 0 || snap.stagedCount > 0
-
-        if (splatLockFinishWhenIdle) {
-            if (!hasPending) {
-                finishSplatLockAndOpenViewer()
-                return
-            }
-            AlertDialog.Builder(this)
-                .setTitle("Finishing 2-World Splat…")
-                .setMessage(
-                    "Final FixAB refinement is still running (${snap.compactHudText()}).\n\n" +
-                        "Completed batches are already saved to ${ply.name}.",
-                )
-                .setPositiveButton("Keep Waiting", null)
-                .setNegativeButton("Stop Now & Open Saved") { _, _ ->
-                    finishSplatLockAndOpenViewer()
-                }
-                .show()
-            return
-        }
-
-        if (!hasPending) {
-            finishSplatLockAndOpenViewer()
-            return
-        }
-
-        val pendingParts = ArrayList<String>(3)
-        if (snap.isProcessing) pendingParts += "1 active FixAB batch"
-        if (snap.pendingJobs > 0) pendingParts += "${snap.pendingJobs} queued batch(es)"
-        if (snap.stagedCount > 0) pendingParts += "${snap.stagedCount} staged photo(s)"
-        val savedLine = if (snap.completedPatches > 0) {
-            "${snap.completedPatches} live refinement batch(es) are already saved to ${ply.name}."
-        } else {
-            "${ply.name} is saved on disk."
-        }
-        val flushLabel = if (snap.stagedCount > 0) "Flush & Open When Ready" else "Wait & Open When Ready"
-
-        AlertDialog.Builder(this)
-            .setTitle("Finish 2-World Splat")
-            .setMessage(
-                "$savedLine\n\nStill pending: ${pendingParts.joinToString(", ")}.\n\n" +
-                    "Auto-Queue will pause while the remaining batch finishes, then open the 3D Splat Viewer automatically.",
-            )
-            .setPositiveButton(flushLabel) { _, _ ->
-                if (q != null) {
-                    q.setAutoEnabled(false)
-                    if (q.snapshot().stagedCount > 0) {
-                        q.flushStagedNow()
-                    }
-                    val afterSnap = q.snapshot()
-                    if (!afterSnap.isProcessing && afterSnap.pendingJobs == 0 && afterSnap.stagedCount == 0) {
-                        finishSplatLockAndOpenViewer()
-                        return@setPositiveButton
-                    }
-                }
-                splatLockFinishWhenIdle = true
-                updateSplatLockUi()
-                Toast.makeText(
-                    this,
-                    "Draining final FixAB batch — will open viewer automatically when done",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-            .setNeutralButton("Stop Queue & Open Saved") { _, _ ->
-                finishSplatLockAndOpenViewer()
-            }
-            .setNegativeButton("Keep Refining", null)
-            .show()
-    }
-
-    private fun onSplatLockCloseClick() {
-        val ply = activeSplatLockFile ?: return
-        val snap = splatRefineQueue?.snapshot() ?: lastSplatRefineSnap
-        val hasPending = snap.isProcessing || snap.pendingJobs > 0 || snap.stagedCount > 0
-        if (!hasPending) {
-            deactivateSplatLock()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Exit 2-World Splat Lock")
-            .setMessage(
-                "Refinement work is still queued or running. Completed batches are already saved to ${ply.name}, " +
-                    "but uncompleted queued photos will be cancelled if you exit now.",
-            )
-            .setPositiveButton("Finish & Open Viewer") { _, _ -> onSplatLockFinishClick() }
-            .setNeutralButton("Exit Now (Keep Saved)") { _, _ -> deactivateSplatLock() }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun finishSplatLockAndOpenViewer() {
-        val ply = activeSplatLockFile ?: return
-        val patches = (splatRefineQueue?.snapshot() ?: lastSplatRefineSnap).completedPatches
-        deactivateSplatLock()
-        val msg = if (patches > 0) {
-            "Saved $patches refinement batch(es) — opening ${ply.name}"
-        } else {
-            "Opening ${ply.name}"
-        }
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        openSplatInViewer(ply)
-    }
-
-    private fun openSplatInViewer(plyFile: File) {
-        val intent = Intent().setClassName(
-            packageName,
-            "com.rawmechatronics.easyscanner.splat.SplatViewerActivity",
-        )
-            .putExtra("splat_path", plyFile.absolutePath)
-            .putExtra("splat_title", plyFile.name.removeSuffix(".ply"))
-        runCatching { startActivity(intent) }.onFailure {
-            val lib = Intent().setClassName(
-                packageName,
-                "com.rawmechatronics.easyscanner.splat.SplatLibraryActivity",
-            )
-            runCatching { startActivity(lib) }.onFailure {
-                Toast.makeText(this, "Saved to ${plyFile.name}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun activateSplatLock(plyFile: File) {
-        if (!SplatWorldLock.isGaussianSplatPly(plyFile)) {
-            Toast.makeText(this, "${plyFile.name} is not a 3D Gaussian Splat PLY", Toast.LENGTH_LONG).show()
-            return
-        }
-        activeSplatLockFile = plyFile
-        splatLockFinishWhenIdle = false
-        splatLockLastCount = -1
-        splatLockOverlayMode = 0
-        syncVioLoopClosureForTagMode()
-        val q = ensureSplatRefineQueue()
-        processor.splatRefineQueue = q
-        processor.splatRefineManualSnap = false
-        lastSplatRefineSnap = q.attach(plyFile)
-        ensureVio {
-            val v = vio ?: return@ensureVio
-            v.tracking = true
-            v.loadSplatLock(plyFile)
-            main.post {
-                updateSplatLockUi()
-                Toast.makeText(
-                    this,
-                    "2-World Splat Lock active: ${plyFile.name}. Move phone slightly to init VIO, then aim at the scene.",
-                    Toast.LENGTH_LONG,
-                ).show()
-            }
-        }
-        updateSplatLockUi()
-        updateScanBoxBar()
-    }
-
-    private fun deactivateSplatLock() {
-        activeSplatLockFile = null
-        splatLockFinishWhenIdle = false
-        splatLockLastCount = -1
-        processor.splatRefineQueue = null
-        processor.splatRefineManualSnap = false
-        splatRefineQueue?.detach()
-        vio?.clearSplatLock()
-        syncVioLoopClosureForTagMode()
-        b.splatLockGhostView.visibility = View.GONE
-        b.splatLockGhostView.setImageBitmap(null)
-        updateSplatLockUi()
-        updateScanBoxBar()
-    }
-
-    private fun toggleSplatLockGhost() {
-        splatLockOverlayMode = (splatLockOverlayMode + 1) % 3
-        splatLockLastCount = -1
-        if (splatLockOverlayMode == 2) {
-            b.splatLockGhostView.visibility = View.GONE
-        }
-        updateSplatLockUi()
-    }
-
-    private fun updateSplatLockUi() {
-        val ply = activeSplatLockFile
-        if (ply == null) {
-            b.splatLockBar.visibility = View.GONE
-            b.splatLockGhostView.visibility = View.GONE
-            b.splatLockButton.text = "2W: OFF"
-            b.splatLockButton.setBackgroundColor(0xCC1E293B.toInt())
-            b.splatLockButton.setTextColor(0xFFCBD5E1.toInt())
-            return
-        }
-        val v = vio
-        val st = v?.refreshSplatLockStatus() ?: v?.splatLockStatus
-        b.splatLockBar.visibility = View.VISIBLE
-        val shortName = ply.name.removeSuffix(".ply").take(22)
-        val baseLabel = st?.badgeText(shortName) ?: "2W: Starting VIO ($shortName)…"
-        val laserDelta = v?.splatLaserDeltaMm ?: -1f
-        val label = if (st?.isLocked == true && laserDelta >= 0f) {
-            String.format(Locale.US, "%s · ΔL %.1fmm", baseLabel, laserDelta)
-        } else {
-            baseLabel
-        }
-        b.splatLockStatusText.text = label
-        when (st?.state) {
-            SplatWorldLock.STATE_LOCKED -> {
-                b.splatLockStatusText.setTextColor(0xFF86EFAC.toInt())
-                b.splatLockButton.text = "2W: LOCK"
-                b.splatLockButton.setBackgroundColor(0xCC14532D.toInt())
-                b.splatLockButton.setTextColor(0xFFD1FAE5.toInt())
-            }
-            SplatWorldLock.STATE_LOADING -> {
-                b.splatLockStatusText.setTextColor(0xFF93C5FD.toInt())
-                b.splatLockButton.text = "2W: LOAD"
-                b.splatLockButton.setBackgroundColor(0xCC1E3A5F.toInt())
-                b.splatLockButton.setTextColor(0xFFDBEAFE.toInt())
-            }
-            SplatWorldLock.STATE_ERROR -> {
-                b.splatLockStatusText.setTextColor(0xFFFCA5A5.toInt())
-                b.splatLockButton.text = "2W: ERR"
-                b.splatLockButton.setBackgroundColor(0xCC7F1D1D.toInt())
-                b.splatLockButton.setTextColor(0xFFFECACA.toInt())
-            }
-            else -> {
-                b.splatLockStatusText.setTextColor(0xFFFDE68A.toInt())
-                b.splatLockButton.text = "2W: FIND"
-                b.splatLockButton.setBackgroundColor(0xCC78350F.toInt())
-                b.splatLockButton.setTextColor(0xFFFEF3C7.toInt())
-            }
-        }
-        when (splatLockOverlayMode) {
-            0 -> {
-                b.splatLockGhostBtn.setBackgroundColor(0xFF166534.toInt())
-                b.splatLockGhostBtn.setTextColor(0xFFDCFCE7.toInt())
-                b.splatLockGhostBtn.text = "Ghost"
-                b.splatLockGhostView.alpha = 0.48f
-            }
-            1 -> {
-                b.splatLockGhostBtn.setBackgroundColor(0xFF86198F.toInt())
-                b.splatLockGhostBtn.setTextColor(0xFFFAE8FF.toInt())
-                b.splatLockGhostBtn.text = "AR Diff"
-                b.splatLockGhostView.alpha = 0.92f
-            }
-            else -> {
-                b.splatLockGhostBtn.setBackgroundColor(0xFF1E293B.toInt())
-                b.splatLockGhostBtn.setTextColor(0xFF94A3B8.toInt())
-                b.splatLockGhostBtn.text = "Off"
-            }
-        }
-
-        // Update Finish button state
-        if (splatLockFinishWhenIdle) {
-            b.splatLockFinishBtn.text = "Finishing…"
-            b.splatLockFinishBtn.setBackgroundColor(0xFF92400E.toInt())
-            b.splatLockFinishBtn.setTextColor(0xFFFEF3C7.toInt())
-        } else {
-            b.splatLockFinishBtn.text = "Finish"
-            b.splatLockFinishBtn.setBackgroundColor(0xFF0F766E.toInt())
-            b.splatLockFinishBtn.setTextColor(0xFFCCFBF1.toInt())
-        }
-
-        // Update Row 2: Live Delayed ReSplat FIFO Photo Queue HUD
-        val qSnap = splatRefineQueue?.snapshot() ?: lastSplatRefineSnap
-        val canLive = qSnap.stateAvailable && qSnap.modelsAvailable
-        b.splatLockRefineRow.visibility = View.VISIBLE
-        b.splatLockSnapBtn.text = when {
-            !canLive -> "+Snap N/A"
-            qSnap.pendingJobs > 0 -> "+Snap ${qSnap.stagedCount}/${SplatLiveRefineQueue.BATCH_SIZE} (Q:${qSnap.pendingJobs})"
-            else -> "+Snap ${qSnap.stagedCount}/${SplatLiveRefineQueue.BATCH_SIZE}"
-        }
-        if (!canLive) {
-            b.splatLockSnapBtn.setBackgroundColor(0xFF1E293B.toInt())
-            b.splatLockSnapBtn.setTextColor(0xFF64748B.toInt())
-        } else if (qSnap.isProcessing) {
-            b.splatLockSnapBtn.setBackgroundColor(0xFF78350F.toInt())
-            b.splatLockSnapBtn.setTextColor(0xFFFEF3C7.toInt())
-        } else if (qSnap.stagedCount > 0 || qSnap.pendingJobs > 0) {
-            b.splatLockSnapBtn.setBackgroundColor(0xFF0E7490.toInt())
-            b.splatLockSnapBtn.setTextColor(0xFFCFFAFE.toInt())
-        } else {
-            b.splatLockSnapBtn.setBackgroundColor(0xFF0F3D5E.toInt())
-            b.splatLockSnapBtn.setTextColor(0xFFE0F2FE.toInt())
-        }
-        if (qSnap.autoEnabled) {
-            b.splatLockAutoBtn.text = "Auto: ON"
-            b.splatLockAutoBtn.setBackgroundColor(0xFF14532D.toInt())
-            b.splatLockAutoBtn.setTextColor(0xFFDCFCE7.toInt())
-        } else {
-            b.splatLockAutoBtn.text = "Auto: OFF"
-            b.splatLockAutoBtn.setBackgroundColor(0xFF1E293B.toInt())
-            b.splatLockAutoBtn.setTextColor(if (canLive) 0xFFCBD5E1.toInt() else 0xFF64748B.toInt())
-        }
-        val holeInfo = if (st?.isLocked == true && (st.arHolePct >= 1.0f || st.arAmberPct >= 3.0f)) {
-            String.format(Locale.US, " [H:%.0f%%]", st.arHolePct)
-        } else ""
-        b.splatLockRefineStatusText.text = qSnap.compactHudText() + holeInfo
-        b.splatLockRefineStatusText.setTextColor(
-            when {
-                qSnap.isProcessing -> 0xFFFDE68A.toInt()
-                qSnap.completedPatches > 0 && canLive -> 0xFF86EFAC.toInt()
-                canLive -> 0xFFCBD5E1.toInt()
-                else -> 0xFF64748B.toInt()
-            },
-        )
-
-        if (splatLockOverlayMode != 2 && v != null && st != null && st.hasPreview && st.isLocked) {
-            if (st.lockCount != splatLockLastCount && v.copySplatLockPreviewRgba(splatLockPreviewRgba, splatLockOverlayMode)) {
-                splatLockLastCount = st.lockCount
-                val rawBmp = splatLockPreviewBmp ?: Bitmap.createBitmap(
-                    SplatWorldLock.PREVIEW_W, SplatWorldLock.PREVIEW_H, Bitmap.Config.ARGB_8888,
-                ).also { splatLockPreviewBmp = it }
-                rawBmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(splatLockPreviewRgba))
-                val rotDeg = ((info?.sensorOrientation ?: 90) % 360 + 360) % 360
-                val displayBmp = if (rotDeg != 0) {
-                    val rotW = if (rotDeg == 90 || rotDeg == 270) rawBmp.height else rawBmp.width
-                    val rotH = if (rotDeg == 90 || rotDeg == 270) rawBmp.width else rawBmp.height
-                    val dst = splatLockRotatedBmp?.takeIf { !it.isRecycled && it.width == rotW && it.height == rotH }
-                        ?: Bitmap.createBitmap(rotW, rotH, Bitmap.Config.ARGB_8888).also {
-                            splatLockRotatedBmp?.recycle()
-                            splatLockRotatedBmp = it
-                        }
-                    val m = android.graphics.Matrix().apply {
-                        postRotate(rotDeg.toFloat())
-                        when (rotDeg) {
-                            90 -> postTranslate(rawBmp.height.toFloat(), 0f)
-                            180 -> postTranslate(rawBmp.width.toFloat(), rawBmp.height.toFloat())
-                            270 -> postTranslate(0f, rawBmp.width.toFloat())
-                        }
-                    }
-                    val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
-                        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
-                    }
-                    android.graphics.Canvas(dst).drawBitmap(rawBmp, m, paint)
-                    dst
-                } else {
-                    rawBmp
-                }
-                b.splatLockGhostView.setImageBitmap(displayBmp)
-                b.splatLockGhostView.invalidate()
-                b.splatLockGhostView.visibility = View.VISIBLE
-            }
-        } else if (splatLockOverlayMode == 2 || st?.isLocked != true) {
-            b.splatLockGhostView.visibility = View.GONE
-        }
-    }
-
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleCalibCaptureIntent(intent)
         handleSplatBenchIntent(intent)
-        handleSplatLockIntent(intent)
         handleFocusCurveCalibIntent(intent)
         handleFullRigCalibIntent(intent)
         if (intent.getBooleanExtra(EXTRA_VIO_TUNE, false)) {
@@ -1658,6 +1194,581 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var imuTrustCalibTicker: Runnable? = null
     @Volatile private var zuptGtSampleHook: ((FrameResult) -> Unit)? = null
     private var cachedZuptEnabled: Boolean = true
+    @Volatile private var trackRoiEnabled: Boolean = true
+    private var trackRoiCx: Float = 0.5f
+    private var trackRoiCy: Float = 0.5f
+    private var trackRoiSizeFrac: Float = 0.55f
+    @Volatile private var lastTrackRoiWideNorm: FloatArray? = null
+    @Volatile private var vioPointsOverlayEnabled: Boolean = false
+    @Volatile private var preScanVioActive: Boolean = false
+    @Volatile private var preScanBaLocking: Boolean = false
+    @Volatile private var preScanBaLockAttemptedForPass: Boolean = false
+    private var lastVioPtsUiEnabled: Boolean? = null
+    private var lastPreScanUiStyleKey: String = ""
+
+    private fun trackRoiPrefs() = getSharedPreferences("easyscanner_track_roi", MODE_PRIVATE)
+
+    private fun currentTrackRoiRefDepthM(): Double {
+        val liveD = runCatching { camera.focusDiopters?.toDouble() }.getOrNull()
+        if (liveD != null && liveD.isFinite() && liveD > 0.5) {
+            return (1.0 / liveD).coerceIn(0.12, 1.5)
+        }
+        val st = settings
+        if (st != null && st.manualFocus && st.focusDiopters > 0.5f) {
+            return (1.0 / st.focusDiopters.toDouble()).coerceIn(0.12, 1.5)
+        }
+        return 0.35
+    }
+
+    private fun initTrackRoiUi() {
+        val p = trackRoiPrefs()
+        val savedMode = p.getString("mode", null)
+        trackRoiEnabled = when (savedMode) {
+            "OFF" -> false
+            "3D", "BOX", "AUTO" -> true
+            else -> p.getBoolean("enabled", true)
+        }
+        trackRoiCx = p.getFloat("cx", 0.5f).coerceIn(0.05f, 0.95f)
+        trackRoiCy = p.getFloat("cy", 0.5f).coerceIn(0.05f, 0.95f)
+        trackRoiSizeFrac = p.getFloat("size", 0.55f).coerceIn(0.18f, 0.92f)
+        vioPointsOverlayEnabled = p.getBoolean("vio_points_overlay", false)
+        b.overlay.onTrackRoiLiveChanged = null
+        b.overlay.onTrackRoiCommit = null
+        b.trackRoiButton.setOnClickListener { toggleTrackRoiEnabled() }
+        b.trackRoiButton.setOnLongClickListener {
+            showTrackRoiQuotaDialog()
+            true
+        }
+        b.vioPointsButton.setOnClickListener { toggleVioPointsOverlay() }
+        b.vioPointsButton.setOnLongClickListener {
+            clearVioMemoryForPreScan()
+            true
+        }
+        b.preScanVioButton.setOnClickListener { onPreScanVioButtonClick() }
+        b.preScanVioButton.setOnLongClickListener {
+            showPreScanVioDialog()
+            true
+        }
+        initUsbLaserSwitchUi()
+        syncTrackRoiUi()
+        syncVioPointsAndPreScanUi()
+    }
+
+    private var usbLaserSwitch: UsbLaserSwitch? = null
+
+    private fun initUsbLaserSwitchUi() {
+        b.usbLaserButton.setOnClickListener {
+            usbLaserSwitch?.toggle()
+        }
+        val sw = UsbLaserSwitch(applicationContext) { st, detail ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && ::b.isInitialized) {
+                    updateUsbLaserButton(st, detail)
+                }
+            }
+        }
+        usbLaserSwitch = sw
+        updateUsbLaserButton(sw.currentState, "")
+        sw.register()
+    }
+
+    private fun updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
+        val btn = b.usbLaserButton
+        if (st == UsbLaserSwitch.State.DISCONNECTED) {
+            btn.visibility = View.GONE
+            return
+        }
+        btn.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        val bg = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            when (st) {
+                UsbLaserSwitch.State.ON -> {
+                    setColor(0xCC7F1D1D.toInt())
+                    setStroke((1.5f * dp).toInt().coerceAtLeast(1), 0xFFFF5252.toInt())
+                }
+                UsbLaserSwitch.State.OFF -> {
+                    setColor(0xCC1E293B.toInt())
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+                }
+                UsbLaserSwitch.State.CONNECTING -> {
+                    setColor(0xCC0E4F5C.toInt())
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF38BDF8.toInt())
+                }
+                UsbLaserSwitch.State.NEEDS_PERMISSION -> {
+                    setColor(0xCC78350F.toInt())
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFFFACC15.toInt())
+                }
+                UsbLaserSwitch.State.DISCONNECTED -> Unit
+            }
+        }
+        btn.background = bg
+        btn.text = when (st) {
+            UsbLaserSwitch.State.ON -> "LASER: ON"
+            UsbLaserSwitch.State.OFF -> "LASER: OFF"
+            UsbLaserSwitch.State.CONNECTING -> "LASER: …"
+            UsbLaserSwitch.State.NEEDS_PERMISSION -> "LASER: USB"
+            UsbLaserSwitch.State.DISCONNECTED -> "LASER: OFF"
+        }
+        btn.setTextColor(
+            when (st) {
+                UsbLaserSwitch.State.ON -> 0xFFFEE2E2.toInt()
+                UsbLaserSwitch.State.OFF -> 0xFFCBD5E1.toInt()
+                UsbLaserSwitch.State.CONNECTING -> 0xFFE0F2FE.toInt()
+                UsbLaserSwitch.State.NEEDS_PERMISSION -> 0xFFFEF08A.toInt()
+                UsbLaserSwitch.State.DISCONNECTED -> 0xFFCBD5E1.toInt()
+            },
+        )
+        if (detail.isNotEmpty() && st == UsbLaserSwitch.State.NEEDS_PERMISSION && detail.contains("denied", ignoreCase = true)) {
+            showToast(detail, Toast.LENGTH_SHORT)
+        }
+    }
+
+    private fun currentTrackRoiQuotaPct(): Int =
+        (settings?.trackRoiQuotaPct ?: AppSettings.DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95)
+
+    private fun currentTrackRoiQuotaFrac(): Float = currentTrackRoiQuotaPct() / 100f
+
+    private fun syncTrackRoiQuotaToPipeline() {
+        val pct = currentTrackRoiQuotaPct()
+        val qFrac = pct / 100f
+        val procReady = ::processor.isInitialized
+        if (procReady) {
+            processor.object3DGateEnabled = trackRoiEnabled
+            processor.object3DGateQuotaFrac = qFrac
+        }
+        if (::b.isInitialized) {
+            b.overlay.trackRoiQuotaPct = pct
+            b.overlay.postInvalidateOnAnimation()
+        }
+        if (procReady) {
+            vio?.setObjectScanBox(
+                processor.targetTracker.anchor,
+                quotaFrac = qFrac,
+                gateEnabled = trackRoiEnabled,
+            )
+        }
+        updateScanBoxBar()
+    }
+
+    private fun applyTrackRoiQuotaPct(pct: Int, notify: Boolean = true) {
+        val clamped = pct.coerceIn(30, 95)
+        AppSettings.saveTrackRoiQuotaPct(this, clamped)
+        settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
+        if (notify) {
+            notifyAutoBox("3D Scan Box point share: $clamped% (long-press for slider)")
+        }
+    }
+
+    private fun cycleTrackRoiQuotaPct() {
+        val cur = currentTrackRoiQuotaPct()
+        val presets = intArrayOf(50, 60, 70, 80, 90, 95)
+        val next = presets.firstOrNull { it > cur } ?: presets[0]
+        applyTrackRoiQuotaPct(next, notify = true)
+    }
+
+    private fun showTrackRoiQuotaDialog() {
+        val d = resources.displayMetrics.density
+        var chosen = currentTrackRoiQuotaPct()
+        val root = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), (14 * d).toInt(), (20 * d).toInt(), (8 * d).toInt())
+        }
+        val titleTxt = TextView(this).apply {
+            text = "Reserve $chosen% of VIO points inside 3D Scan Box"
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, (10 * d).toInt())
+        }
+        val seek = android.widget.SeekBar(this).apply {
+            max = 13 // 30%..95% in 5% steps
+            progress = ((chosen - 30) / 5).coerceIn(0, 13)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    chosen = (30 + p * 5).coerceIn(30, 95)
+                    titleTxt.text = "Reserve $chosen% of VIO points inside 3D Scan Box"
+                    if (fromUser) applyTrackRoiQuotaPct(chosen, notify = false)
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+            })
+        }
+        val row = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setPadding(0, (10 * d).toInt(), 0, 0)
+        }
+        for (p in intArrayOf(50, 70, 80, 90, 95)) {
+            val btn = android.widget.Button(this).apply {
+                text = "$p%"
+                textSize = 12f
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                )
+                setOnClickListener {
+                    chosen = p
+                    seek.progress = ((p - 30) / 5).coerceIn(0, 13)
+                    applyTrackRoiQuotaPct(p, notify = false)
+                }
+            }
+            row.addView(btn)
+        }
+        root.addView(titleTxt)
+        root.addView(seek)
+        root.addView(row)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("3D Scan Box Point Share")
+            .setView(root)
+            .setPositiveButton("Done") { _, _ -> applyTrackRoiQuotaPct(chosen, notify = true) }
+            .show()
+    }
+
+    private fun updateTrackRoiButtonStyle() {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        val on = trackRoiEnabled
+        val hasBox = ::processor.isInitialized && processor.targetTracker.isLocked
+        val activeNow = on && hasBox
+        val bg = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            when {
+                activeNow -> {
+                    setColor(0xCC064E3B.toInt())
+                    setStroke((1.3f * dp).toInt().coerceAtLeast(1), 0xFF34D399.toInt())
+                }
+                on -> {
+                    setColor(0xCC0C4A6E.toInt())
+                    setStroke((1.1f * dp).toInt().coerceAtLeast(1), 0xFF38BDF8.toInt())
+                }
+                else -> {
+                    setColor(0xCC1E293B.toInt())
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+                }
+            }
+        }
+        b.trackRoiButton.background = bg
+        b.trackRoiButton.text = when {
+            activeNow -> "3D GATE"
+            on -> "3D GATE…"
+            else -> "GATE: OFF"
+        }
+        b.trackRoiButton.setTextColor(
+            when {
+                activeNow -> 0xFFD1FAE5.toInt()
+                on -> 0xFFE0F2FE.toInt()
+                else -> 0xFFCBD5E1.toInt()
+            },
+        )
+    }
+
+    private fun syncTrackRoiUi() {
+        val qPct = currentTrackRoiQuotaPct()
+        val qFrac = qPct / 100f
+        val procReady = ::processor.isInitialized
+        if (procReady) {
+            processor.object3DGateEnabled = trackRoiEnabled
+            processor.object3DGateQuotaFrac = qFrac
+        }
+        updateTrackRoiButtonStyle()
+        if (::b.isInitialized) {
+            b.overlay.trackRoiQuotaPct = qPct
+            // Always suppress the legacy 2D viewfinder square; the 3D Scan Box is the point gate.
+            b.overlay.setTrackRoiConfig(
+                enabled = false,
+                cx = trackRoiCx,
+                cy = trackRoiCy,
+                sizeFrac = trackRoiSizeFrac,
+            )
+        }
+        vio?.setUserTrackRoiWideNorm(0f, 0f, 0f, 0f, null, active = false)
+        VioRunner.clearNativeUserTrackRoi()
+        if (procReady) {
+            vio?.setObjectScanBox(
+                processor.targetTracker.anchor,
+                quotaFrac = qFrac,
+                gateEnabled = trackRoiEnabled,
+            )
+        }
+        updateScanBoxBar()
+    }
+
+    private fun toggleTrackRoiEnabled() {
+        trackRoiEnabled = !trackRoiEnabled
+        trackRoiPrefs().edit()
+            .putString("mode", if (trackRoiEnabled) "3D" else "OFF")
+            .putBoolean("enabled", trackRoiEnabled)
+            .apply()
+        syncTrackRoiUi()
+        val qPct = currentTrackRoiQuotaPct()
+        val hasBox = ::processor.isInitialized && processor.targetTracker.isLocked
+        val msg = when {
+            trackRoiEnabled && hasBox ->
+                "3D Box Point Gate ON — ≥$qPct% VIO points gated in 3D (long-press to adjust share)"
+            trackRoiEnabled ->
+                "3D Box Point Gate armed (≥$qPct%) — place a 3D Scan Box to activate"
+            else ->
+                "3D Box Point Gate OFF — full-frame VIO tracking"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun syncVioPointsAndPreScanUi() {
+        val recNow = processor.recordingActive
+        val preScanEffective = preScanVioActive && !recNow && photoDir == null && splatSession == null
+        processor.showVioMemoryPoints = vioPointsOverlayEnabled
+        b.overlay.showVioMemoryPoints = vioPointsOverlayEnabled
+        processor.preScanVioActive = preScanEffective
+
+        val dp = resources.displayMetrics.density
+        if (lastVioPtsUiEnabled != vioPointsOverlayEnabled) {
+            lastVioPtsUiEnabled = vioPointsOverlayEnabled
+            val ptsBg = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 6f * dp
+                if (vioPointsOverlayEnabled) {
+                    setColor(0xCC0E4F5C.toInt())
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF00E5FF.toInt())
+                } else {
+                    setColor(0xCC1E293B.toInt())
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+                }
+            }
+            b.vioPointsButton.background = ptsBg
+            b.vioPointsButton.text = if (vioPointsOverlayEnabled) "PTS: ON" else "PTS: OFF"
+            b.vioPointsButton.setTextColor(if (vioPointsOverlayEnabled) 0xFFE0F7FA.toInt() else 0xFFCBD5E1.toInt())
+        }
+
+        val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
+        val canPreScan = !expert &&
+            photoDir == null &&
+            splatSession == null &&
+            !liveMeshOn &&
+            !fullRigCalibActive &&
+            !focusCurveActive &&
+            !readiness.isCalibStep(wizard.step) &&
+            wizard.step != Step.DONE &&
+            tagTracker.mode != TagTracker.Mode.TAGS_ONLY
+        b.preScanVioButton.visibility = if (canPreScan) View.VISIBLE else View.GONE
+        if (!canPreScan) return
+
+        val v = vio
+        val (styleKey, label, fillCol, strokeCol, txtCol) = when {
+            preScanBaLocking -> Quintuple("balock_busy", "LOCKING…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+            vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+            v != null && !v.released && v.tracking && !v.initialized ->
+                Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+            v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
+                Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
+            v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
+                Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+            v != null && !v.released && v.tracking && v.initialized ->
+                Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+            else ->
+                Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
+        }
+        if (lastPreScanUiStyleKey != styleKey) {
+            lastPreScanUiStyleKey = styleKey
+            b.preScanVioButton.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 6f * dp
+                setColor(fillCol)
+                setStroke((1.2f * dp).toInt().coerceAtLeast(1), strokeCol)
+            }
+            b.preScanVioButton.setTextColor(txtCol)
+        }
+        b.preScanVioButton.setIfChanged(label)
+    }
+
+    private data class Quintuple<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+
+    private fun toggleVioPointsOverlay() {
+        vioPointsOverlayEnabled = !vioPointsOverlayEnabled
+        trackRoiPrefs().edit().putBoolean("vio_points_overlay", vioPointsOverlayEnabled).apply()
+        syncVioPointsAndPreScanUi()
+        val msg = if (vioPointsOverlayEnabled) {
+            "3D VIO points ON — green=live, cyan=memory, gold=re-lock (long-press to clear memory)"
+        } else {
+            "3D VIO points OFF"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun clearVioMemoryForPreScan() {
+        preScanBaLockAttemptedForPass = false
+        vio?.resetLoopMap()
+        processor.vioMemoryOverlay.clear()
+        syncVioPointsAndPreScanUi()
+        Toast.makeText(this, "VIO point memory cleared — ready for fresh pre-scan pass", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * Runs LighterGlue + 6-DoF Global RaCo-C Bundle Adjustment on the pre-scan keyframes off the UI
+     * thread (~0.4-0.9 s) and installs the globally consistent 3D object landmarks & fixed pre-scan
+     * anchors straight into live VIO before laser scanning starts.
+     */
+    private fun runPreScanBaLockAsync(onDone: ((VioRunner.PreScanBaLockResult?) -> Unit)? = null) {
+        val v = vio
+        if (preScanBaLocking || v == null || v.released || !v.tracking || !v.initialized) {
+            onDone?.invoke(null)
+            return
+        }
+        preScanBaLocking = true
+        preScanBaLockAttemptedForPass = true
+        banner("LOCKING 3D OBJECT MAP\nRunning LighterGlue + 6-DoF Global BA…")
+        status("Locking pre-scan 3D map with LighterGlue + Global BA…")
+        syncVioPointsAndPreScanUi()
+        Thread({
+            val res = runCatching { v.lockPreScanMapWithGlobalBa() }.getOrNull()
+            runOnUiThread {
+                preScanBaLocking = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                banner(null)
+                if (res != null && res.accepted) {
+                    val msg = "3D map BA-locked (${res.installedPoints} zero-drift object pts)"
+                    Log.i(TAG, "$msg :: ${res.summary ?: res.jsonReport ?: ""}")
+                    status(msg)
+                    if (onDone == null) {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    // Strict no-fallback policy: if Pre-Scan Global BA fails or is rejected,
+                    // do nothing (never silently proceed on an un-locked / degraded map).
+                    preScanBaLockAttemptedForPass = false
+                    val detail = res?.summary?.takeIf { it.isNotBlank() }
+                        ?: res?.jsonReport?.let { Regex("\"reason\"\\s*:\\s*\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1) }
+                        ?: "insufficient multi-view overlap"
+                    Log.w(TAG, "Pre-scan Global BA FAILED ($detail) :: ${res?.jsonReport ?: "null"} — no lock applied")
+                    status("Pre-Scan BA Lock failed ($detail) — orbit more angles and retry LOCK")
+                    Toast.makeText(
+                        this,
+                        "Pre-Scan BA Lock failed ($detail) — no lock applied. Orbit more angles and retry LOCK.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                syncVioPointsAndPreScanUi()
+                renderWizard()
+                onDone?.invoke(res)
+            }
+        }, "prescan-ba-lock").start()
+    }
+
+    private fun onPreScanVioButtonClick() {
+        if (vioStarting || preScanBaLocking) return
+        val cur = vio
+        if (cur != null && !cur.released && cur.tracking) {
+            // 1-tap immediate Global BA Lock whenever the button displays amber "LOCK <pts>".
+            // Long-press the button (or tap LOCKED / ORBIT) anytime for Clear memory / Stop VIO.
+            if (cur.initialized && !cur.localMapBaLocked && cur.loopAnchorCount >= 6) {
+                preScanVioActive = true
+                if (!vioPointsOverlayEnabled) {
+                    vioPointsOverlayEnabled = true
+                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+                }
+                runPreScanBaLockAsync(onDone = null)
+                return
+            }
+            showPreScanVioDialog()
+            return
+        }
+        preScanVioActive = true
+        preScanBaLockAttemptedForPass = false
+        pendingScanStart = false
+        if (!vioPointsOverlayEnabled) {
+            vioPointsOverlayEnabled = true
+            trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+        }
+        if (wizard.step == Step.LASER_ONLY) {
+            ensureLaserOn()
+        }
+        syncVioPointsAndPreScanUi()
+        if (cur == null || cur.released) {
+            banner("PRE-SCAN VIO\nLoading SuperVINS neural tracker…")
+            status("Starting Pre-scan VIO…")
+            ensureVio {
+                if (isFinishing || isDestroyed) return@ensureVio
+                val v = vio
+                if (v == null || v.released) {
+                    preScanVioActive = false
+                    processor.preScanVioActive = false
+                    banner(null)
+                    Toast.makeText(this, "SuperVINS VIO failed to start — check logs", Toast.LENGTH_LONG).show()
+                    syncVioPointsAndPreScanUi()
+                    renderWizard()
+                    return@ensureVio
+                }
+                pendingScanStart = false
+                if (!v.tracking) {
+                    v.startTrackingSilent()
+                    startWarmup()
+                }
+                syncVioPointsAndPreScanUi()
+                renderWizard()
+            }
+        } else if (!cur.tracking) {
+            cur.startTrackingSilent()
+            startWarmup()
+            syncVioPointsAndPreScanUi()
+            renderWizard()
+        }
+        Toast.makeText(
+            this,
+            "Pre-scan VIO started — orbit object to capture 3D points, then tap LOCK or Start laser",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun showPreScanVioDialog() {
+        if (vioStarting || preScanBaLocking) return
+        val cur = vio ?: return
+        if (cur.released || !cur.tracking) return
+        val total = cur.localMapLandmarks
+        val frozen = cur.localMapFrozen
+        val kfs = cur.loopAnchorCount
+        val loops = cur.loopClosureCount
+        val baState = if (cur.localMapBaLocked) "✓ Globally BA-locked (zero-drift 3D jig)\n" else ""
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (cur.localMapBaLocked) "Pre-scan 3D map BA-locked" else "Pre-scan VIO active")
+            .setMessage(
+                "${baState}3D map: $total pts ($frozen memorized · $kfs KFs · $loops loops).\n\n" +
+                    "Laser assists tracking & AF; 0 scan points are recorded until you tap Start scan."
+            )
+        if (!cur.localMapBaLocked && cur.initialized && kfs >= 6) {
+            dlg.setPositiveButton("Lock 3D map (BA)") { _, _ ->
+                preScanVioActive = true
+                if (!vioPointsOverlayEnabled) {
+                    vioPointsOverlayEnabled = true
+                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+                }
+                runPreScanBaLockAsync(onDone = null)
+            }
+        } else {
+            dlg.setPositiveButton("Keep") { _, _ ->
+                preScanVioActive = true
+                if (!vioPointsOverlayEnabled) {
+                    vioPointsOverlayEnabled = true
+                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+                }
+                syncVioPointsAndPreScanUi()
+                renderWizard()
+            }
+        }
+        dlg.setNeutralButton(if (cur.localMapBaLocked) "Unlock & clear" else "Clear memory") { _, _ ->
+            preScanVioActive = true
+            clearVioMemoryForPreScan()
+            renderWizard()
+        }
+        dlg.setNegativeButton("Stop VIO") { _, _ ->
+            preScanVioActive = false
+            preScanBaLockAttemptedForPass = false
+            processor.preScanVioActive = false
+            if (vio?.tracking == true) toggleVioTracking()
+            syncVioPointsAndPreScanUi()
+            renderWizard()
+        }
+        dlg.show()
+    }
 
     private fun syncZuptToggleUi(cfg: ZuptCalibration.Config = ZuptCalibration.load(filesDir)) {
         cachedZuptEnabled = cfg.enabled
@@ -3695,6 +3806,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         v.tracking = !v.tracking
         if (!v.tracking) {
             v.spOverlay = false
+            preScanVioActive = false
+            processor.preScanVioActive = false
+            processor.vioMemoryOverlay.clear()
             warmupActive = false
             warmupTicker?.let { main.removeCallbacks(it) }
             registerStillSensor(false)
@@ -3704,6 +3818,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             startWarmup()
             status("VIO tracking started")
         }
+        syncVioPointsAndPreScanUi()
         renderWizard()
     }
 
@@ -3797,6 +3912,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         banner("VIO READY\nStarting capture…")
                         Log.i(TAG, "startWarmup: settled — launching pending $pendingCaptureStep")
                         launchPendingCaptureStep()
+                    } else if (preScanVioActive) {
+                        banner("PRE-SCAN VIO READY\nOrbit object to build 3D point memory, then tap Start scan")
+                        syncVioPointsAndPreScanUi()
                     } else {
                         banner("VIO TRACKING\nminimap movement is the tracking indicator")
                     }
@@ -3960,6 +4078,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun startLiveMesh() {
+        cancelPendingAutoBox(updateUi = false)
         setFusionPreviewVisible(false)
         if ((livePoseMode == LiveMeshController.PoseMode.VIO || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) &&
             vio?.initialized != true
@@ -4154,16 +4273,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun stopVioAfterFinishedScan() {
         warmupActive = false
         pendingScanStart = false
+        preScanVioActive = false
+        processor.preScanVioActive = false
+        processor.vioMemoryOverlay.clear()
         warmupTicker?.let { main.removeCallbacks(it) }
         warmupTicker = null
         registerStillSensor(false)
         banner(null)
         stopVio()
+        syncVioPointsAndPreScanUi()
     }
 
     private fun stopVio() {
         vioStartGen++
         vioStarting = false
+        preScanVioActive = false
+        preScanBaLocking = false
+        preScanBaLockAttemptedForPass = false
+        processor.preScanVioActive = false
+        processor.vioMemoryOverlay.clear()
         val v = vio ?: return
         vio = null
         processor.vio = null
@@ -4734,6 +4862,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (rig != null) {
             val vioSrc = if (vio?.stereoVioCamera != null) "UW-120°" else "Wide"
             sb.append("\nstereo: %.1fmm  UW=%d  VIO=%s  ZUPT=%s".format(Locale.US, rig.baselineMm, processor.uwDeliveredFrames, vioSrc, zuptTag))
+            vio?.let { v ->
+                if (v.localMapLandmarks > 0) {
+                    if (v.localMapActiveInliers > 0) {
+                        sb.append("  mem=%d(↻%d)".format(Locale.US, v.localMapLandmarks, v.localMapActiveInliers))
+                    } else {
+                        sb.append("  mem=%d".format(Locale.US, v.localMapLandmarks))
+                    }
+                }
+            }
             processor.lastStereoLaser?.let { sl ->
                 sb.append("  slaser=%d/%d (%.1fms)".format(Locale.US, sl.pointCount, sl.attemptedCount, sl.syncGapMs))
                 if (sl.planeDeltaMedianMm.isFinite()) {
@@ -4742,6 +4879,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         } else {
             sb.append("  ZUPT=%s".format(Locale.US, zuptTag))
+            vio?.let { v ->
+                if (v.localMapLandmarks > 0) {
+                    if (v.localMapActiveInliers > 0) {
+                        sb.append("  mem=%d(↻%d)".format(Locale.US, v.localMapLandmarks, v.localMapActiveInliers))
+                    } else {
+                        sb.append("  mem=%d".format(Locale.US, v.localMapLandmarks))
+                    }
+                }
+            }
         }
         val photoState = f(H.PHOTO_STATE).toInt()
         if (photoState != Photo.OFF) {
@@ -4761,7 +4907,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.hud.text = sb
         updateRangeHud(r)
-        if (activeSplatLockFile != null) updateSplatLockUi()
 
         // every read of r is above: what follows can render, which takes a newer frame
         val newCalib = r.flag(H.CALIB_ACTIVE)
@@ -5290,14 +5435,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         dlg.show()
     }
 
+    private enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
+
     private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    private val roughMeshViews = ArrayList<RoughMeshBuilder.CapturedView>(RoughMeshBuilder.STREAM_MAX_VIEWS)
-    private val roughMeshStreamLock = Any()
-    private val roughMeshStreamInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    @Volatile private var roughMeshStreaming: Boolean = false
-    @Volatile private var roughMeshStreamCoverageDeg: Int = 0
-    @Volatile private var roughMeshStreamLastTriggerMs: Long = 0L
-    private var autoBoxBusy: Boolean = false
+    @Volatile private var autoBoxStage: AutoBoxStage = AutoBoxStage.IDLE
+    @Volatile private var autoBoxFastSamWarming: Boolean = false
+    @Volatile private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
+    @Volatile private var autoBoxPendingView1: AutoBoxMasker.Output? = null
+    @Volatile private var autoBoxDidResetLoopForSession: Boolean = false
+    @Volatile private var autoBoxBusy: Boolean = false
+    private val autoBoxOverlaySeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var autoBoxCaptureGen: Int = 0
     /** When true, the 3D Scan Box is frozen (XYZ dots hidden; taps cannot move the box). */
     private var scanBoxLocked: Boolean = false
     /** When true, displays VIO 3D landmarks & LighterGlue saved marks on preview while refitting the laser plane. */
@@ -5311,12 +5459,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var scanBoxNearBtn: TextView? = null
     private var scanBoxFarBtn: TextView? = null
     private var scanBoxLockBtn: TextView? = null
+    private var scanBoxTapBtn: TextView? = null
+    private var scanBoxQuotaBtn: TextView? = null
     private var scanBoxAfBtn: TextView? = null
     private var scanBoxTagsBtn: TextView? = null
     private var scanBoxSweepBtn: TextView? = null
     private var scanBoxClearBtn: TextView? = null
 
     private fun toggleQuickBoxTags() {
+        if (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy) {
+            cancelPendingAutoBox(updateUi = false)
+        }
         val next = if (tagTracker.enabled) TagTracker.Mode.OFF else TagTracker.Mode.VIO_PLUS_TAGS
         tagTracker.mode = next
         processor.preferTagPose = false
@@ -5475,7 +5628,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 isFocusable = true
                 setOnClickListener { onClick() }
             }
-        val autoBtn = pillBtn("Rough Mesh 1/${RoughMeshBuilder.TARGET_VIEWS}", android.graphics.Color.rgb(125, 211, 252)) {
+        val autoBtn = pillBtn("Box 1/2: Long", android.graphics.Color.rgb(167, 243, 208)) {
             onAutoBoxPressed()
         }
         val minusBtn = pillBtn("−") {
@@ -5502,6 +5655,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val lockBtn = pillBtn("Lock", android.graphics.Color.rgb(253, 224, 71)) {
             toggleScanBoxLock()
         }
+        val tapBoxBtn = pillBtn("Tap Box: OFF", android.graphics.Color.rgb(148, 163, 184)) {
+            toggleTapToPlaceBox()
+        }
+        val quotaBtn = pillBtn("Mask 70%", android.graphics.Color.rgb(56, 189, 248)) {
+            cycleTrackRoiQuotaPct()
+        }.apply {
+            setOnLongClickListener {
+                showTrackRoiQuotaDialog()
+                true
+            }
+        }
         val afBtn = pillBtn("AF: Laser", android.graphics.Color.rgb(148, 163, 184)) {
             setBoxAutofocusEnabled(!processor.boxAutofocusEnabled)
         }
@@ -5522,7 +5686,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         val clearBtn = pillBtn("×", android.graphics.Color.rgb(252, 165, 165)) {
-            clearTrackedTarget()
+            if (autoBoxStage != AutoBoxStage.IDLE) {
+                cancelPendingAutoBox(updateUi = true)
+                notifyAutoBox("3D Box capture cancelled")
+            } else {
+                clearTrackedTarget()
+            }
         }
         bar.addView(autoBtn)
         bar.addView(minusBtn)
@@ -5531,6 +5700,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         bar.addView(nearBtn)
         bar.addView(farBtn)
         bar.addView(lockBtn)
+        bar.addView(quotaBtn)
+        bar.addView(tapBoxBtn)
         bar.addView(afBtn)
         bar.addView(tagsBtn)
         bar.addView(sweepBtn)
@@ -5554,32 +5725,36 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxNearBtn = nearBtn
         scanBoxFarBtn = farBtn
         scanBoxLockBtn = lockBtn
+        scanBoxQuotaBtn = quotaBtn
+        scanBoxTapBtn = tapBoxBtn
         scanBoxAfBtn = afBtn
         scanBoxTagsBtn = tagsBtn
         scanBoxSweepBtn = sweepBtn
         scanBoxClearBtn = clearBtn
         updateScanBoxBar()
+        syncVioPointsAndPreScanUi()
+    }
+
+    private fun toggleTapToPlaceBox() {
+        val next = !(settings?.tapToPlaceBox ?: false)
+        AppSettings.saveTapToPlaceBox(this, next)
+        settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
+        updateScanBoxBar()
+        notifyAutoBox(
+            if (next) "Tap-to-place 3D Box ON"
+            else "Tap-to-place 3D Box OFF — viewfinder taps won't place a 3D box",
+        )
     }
 
     private fun toggleScanBoxLock() {
-        if (roughMeshStreaming) {
-            stopRoughMeshStream(lockIfReady = true, notifyUser = true)
-            return
-        }
         if (!processor.targetTracker.isLocked) return
         scanBoxLocked = !scanBoxLocked
         updateScanBoxBar()
         renderWizard()
-        val hasMesh = processor.targetTracker.roughMesh != null
-        val afMode = if (processor.boxAutofocusEnabled) {
-            if (hasMesh) "Mesh×Laser AF active" else "Box AF active"
-        } else {
-            "Live Laser AF active"
-        }
-        val label = if (hasMesh) "Rough Mesh" else "3D Box"
         notifyAutoBox(
-            if (scanBoxLocked) "$label locked ($afMode)"
-            else "$label unlocked — drag X/Y/Z dots or pinch to adjust",
+            if (scanBoxLocked) "3D Box locked — 3D point gate active"
+            else "3D Box unlocked — drag X/Y/Z dots or pinch to adjust",
         )
     }
 
@@ -5587,25 +5762,35 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val bar = scanBoxBar ?: return
         val inScanStep = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
         val recordingOpen = photoDir != null || splatSession != null
-        val splatLockActive = activeSplatLockFile != null
-        if (roughMeshStreaming && (!inScanStep || recordingOpen || splatLockActive)) {
-            stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
+        if ((autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy) &&
+            (!inScanStep || recordingOpen || liveMeshActive)
+        ) {
+            cancelPendingAutoBox(updateUi = false)
         }
         val locked = processor.targetTracker.isLocked
         if (!locked) scanBoxLocked = false
-        val nViews = synchronized(roughMeshStreamLock) { roughMeshViews.size }
-        val targetViews = RoughMeshBuilder.STREAM_MAX_VIEWS
-        val streaming = roughMeshStreaming
-        val covDeg = roughMeshStreamCoverageDeg
-        val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
+        updateTrackRoiButtonStyle()
+        val stage = autoBoxStage
+        val inMaskFlow = stage != AutoBoxStage.IDLE
+        val hasView1 = autoBoxView1 != null || stage == AutoBoxStage.PICK_WIDE
         b.overlay.scanBoxLocked = scanBoxLocked && locked
-        b.overlay.gizmoEditable = !recordingOpen && !liveMeshActive && !splatLockActive && !scanBoxLocked && !streaming
-        b.overlay.aimStreaming = streaming
-        b.overlay.aimViewCount = nViews
-        b.overlay.aimViewTarget = targetViews
-        b.overlay.aimCoverageDeg = covDeg
-        b.overlay.showAimCrosshair = !liveMeshActive && !splatLockActive && inScanStep && !recordingOpen && (!scanBoxLocked || streaming)
-        val show = !liveMeshActive && !splatLockActive && inScanStep && !recordingOpen
+        b.overlay.gizmoEditable = !recordingOpen && !liveMeshActive && !scanBoxLocked && !autoBoxBusy && !inMaskFlow
+        b.overlay.aimBoxBusy = autoBoxBusy
+        b.overlay.aimViewCount = if (hasView1) 1 else 0
+        b.overlay.showAimCrosshair = false
+        b.overlay.autoBoxTapModeActive = !liveMeshActive && inScanStep && !recordingOpen && inMaskFlow
+        b.overlay.autoBoxPromptText = if (!b.overlay.autoBoxTapModeActive) {
+            null
+        } else when {
+            autoBoxBusy -> if (hasView1) "FastSAM masking 2/2 Wide…" else "FastSAM masking 1/2 Long…"
+            autoBoxFastSamWarming -> "Warming FastSAM NPU… (tap object)"
+            stage == AutoBoxStage.PICK_LONG -> "1/2 LONG · Tap the object to mask"
+            stage == AutoBoxStage.PREVIEW_LONG -> "1/2 LONG masked · Tap ✓ Next or tap object to re-pick"
+            stage == AutoBoxStage.PICK_WIDE -> "2/2 WIDE · Turn ~90° & tap the object"
+            else -> null
+        }
+        val show = !liveMeshActive && inScanStep && !recordingOpen
         bar.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
 
@@ -5613,13 +5798,32 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val bg = scanBoxBarBg
         val swState = processor.focusSweep.latest
         val showSweepToggle = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION
-        val hasRoughMesh = processor.targetTracker.roughMesh != null
         fun syncAfPill(visible: Boolean) {
+            scanBoxQuotaBtn?.apply {
+                val quotaVisible = visible && trackRoiEnabled && !autoBoxBusy
+                visibility = if (quotaVisible) View.VISIBLE else View.GONE
+                val qPct = currentTrackRoiQuotaPct()
+                text = "Box $qPct%"
+                setTextColor(
+                    if (qPct >= 85) android.graphics.Color.rgb(52, 211, 153)
+                    else android.graphics.Color.rgb(56, 189, 248),
+                )
+            }
+            scanBoxTapBtn?.apply {
+                val tapVisible = visible && !autoBoxBusy && !(locked && scanBoxLocked)
+                visibility = if (tapVisible) View.VISIBLE else View.GONE
+                val on = settings?.tapToPlaceBox == true
+                text = if (on) "Tap Box: ON" else "Tap Box: OFF"
+                setTextColor(
+                    if (on) android.graphics.Color.rgb(52, 211, 153)
+                    else android.graphics.Color.rgb(148, 163, 184),
+                )
+            }
             scanBoxAfBtn?.apply {
                 visibility = if (visible) View.VISIBLE else View.GONE
                 when (settings?.focusMode) {
                     AppSettings.FocusMode.BOX_AF -> {
-                        text = if (hasRoughMesh) "AF: Mesh" else "AF: Box"
+                        text = "AF: Box"
                         setTextColor(android.graphics.Color.rgb(52, 211, 153))
                     }
                     AppSettings.FocusMode.LOCKED -> {
@@ -5677,41 +5881,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         when {
-            streaming -> {
-                val dims = processor.targetTracker.anchor?.dimsLabelCm()
-                scanBoxAutoBtn?.apply {
-                    visibility = View.VISIBLE
-                    text = when {
-                        nViews >= 2 && covDeg > 0 -> "Stop · ${nViews}v · ${covDeg}°"
-                        nViews > 0 -> "Stop · ${nViews}v"
-                        else -> "Streaming…"
-                    }
-                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
-                    isEnabled = true
-                }
-                scanBoxMinusBtn?.visibility = View.GONE
-                scanBoxSizeLabel?.apply {
-                    visibility = if (dims != null) View.VISIBLE else View.GONE
-                    if (dims != null) text = dims
-                }
-                scanBoxPlusBtn?.visibility = View.GONE
-                scanBoxNearBtn?.visibility = View.GONE
-                scanBoxFarBtn?.visibility = View.GONE
-                scanBoxLockBtn?.apply {
-                    visibility = if (locked) View.VISIBLE else View.GONE
-                    text = "Done"
-                    setTextColor(android.graphics.Color.rgb(52, 211, 153))
-                }
-                syncAfPill(locked)
-                syncTagsPill(true)
-                syncSweepPill(false)
-                scanBoxClearBtn?.visibility = View.VISIBLE
-                bg?.setStroke((1.8f * d).toInt(), android.graphics.Color.argb(230, 52, 211, 153))
-            }
             autoBoxBusy -> {
                 scanBoxAutoBtn?.apply {
                     visibility = View.VISIBLE
-                    text = "Mesh · NPU…"
+                    text = if (hasView1) "Mask 2/2…" else "Mask 1/2…"
                     setTextColor(android.graphics.Color.rgb(253, 224, 71))
                     isEnabled = false
                 }
@@ -5724,23 +5897,88 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 syncAfPill(false)
                 syncTagsPill(false)
                 syncSweepPill(false)
-                scanBoxClearBtn?.visibility = View.GONE
+                scanBoxClearBtn?.visibility = View.VISIBLE
                 bg?.setStroke((1.5f * d).toInt(), android.graphics.Color.argb(210, 250, 204, 21))
+            }
+            stage == AutoBoxStage.PICK_LONG -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = if (autoBoxFastSamWarming) "Loading FastSAM…" else "Tap object (1/2)"
+                    setTextColor(android.graphics.Color.rgb(167, 243, 208))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.apply {
+                    visibility = View.VISIBLE
+                    text = "Long side"
+                }
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(false)
+                syncTagsPill(true)
+                syncSweepPill(false)
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.8f * d).toInt(), android.graphics.Color.argb(230, 34, 229, 139))
+            }
+            stage == AutoBoxStage.PREVIEW_LONG -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "✓ Next: 2/2 Wide"
+                    setTextColor(android.graphics.Color.rgb(52, 211, 153))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.apply {
+                    visibility = View.VISIBLE
+                    text = "Tap object to redo"
+                }
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(false)
+                syncTagsPill(false)
+                syncSweepPill(false)
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.8f * d).toInt(), android.graphics.Color.argb(235, 34, 229, 139))
+            }
+            stage == AutoBoxStage.PICK_WIDE -> {
+                scanBoxAutoBtn?.apply {
+                    visibility = View.VISIBLE
+                    text = "↺ Redo 1/2"
+                    setTextColor(android.graphics.Color.rgb(253, 224, 71))
+                    isEnabled = true
+                }
+                scanBoxMinusBtn?.visibility = View.GONE
+                scanBoxSizeLabel?.apply {
+                    visibility = View.VISIBLE
+                    text = "Long ✓ · turn ~90° & tap object"
+                }
+                scanBoxPlusBtn?.visibility = View.GONE
+                scanBoxNearBtn?.visibility = View.GONE
+                scanBoxFarBtn?.visibility = View.GONE
+                scanBoxLockBtn?.visibility = View.GONE
+                syncAfPill(false)
+                syncTagsPill(true)
+                syncSweepPill(false)
+                scanBoxClearBtn?.visibility = View.VISIBLE
+                bg?.setStroke((1.8f * d).toInt(), android.graphics.Color.argb(230, 56, 189, 248))
             }
             locked && scanBoxLocked -> {
                 val dims = processor.targetTracker.anchor?.dimsLabelCm()
                     ?: "${(processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()}cm"
-                val rm = processor.targetTracker.roughMesh
                 scanBoxAutoBtn?.apply {
                     visibility = View.VISIBLE
-                    text = "Stream New"
+                    text = "New Box"
                     setTextColor(android.graphics.Color.rgb(125, 211, 252))
                     isEnabled = true
                 }
                 scanBoxMinusBtn?.visibility = View.GONE
                 scanBoxSizeLabel?.apply {
                     visibility = View.VISIBLE
-                    text = if (rm != null) "🔒 Mesh ${rm.viewCount}v · $dims" else "🔒 $dims"
+                    text = "🔒 $dims"
                 }
                 scanBoxPlusBtn?.visibility = View.GONE
                 scanBoxNearBtn?.visibility = View.GONE
@@ -5761,7 +5999,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     ?: "${(processor.targetTracker.preferredBoxSizeM * 100.0).roundToInt()}cm"
                 scanBoxAutoBtn?.apply {
                     visibility = View.VISIBLE
-                    text = "Stream New"
+                    text = "New Box"
                     setTextColor(android.graphics.Color.rgb(125, 211, 252))
                     isEnabled = true
                 }
@@ -5787,7 +6025,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             else -> {
                 scanBoxAutoBtn?.apply {
                     visibility = View.VISIBLE
-                    text = "Stream Mesh"
+                    text = "Box 1/2: Long"
                     setTextColor(android.graphics.Color.rgb(167, 243, 208))
                     isEnabled = true
                 }
@@ -5820,198 +6058,365 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         showToast(msg, Toast.LENGTH_SHORT)
     }
 
-    private fun onAutoBoxPressed() {
-        if (roughMeshStreaming) {
-            stopRoughMeshStream(lockIfReady = true, notifyUser = true)
-            return
+    private fun cancelPendingAutoBox(updateUi: Boolean = true) {
+        autoBoxCaptureGen++
+        autoBoxStage = AutoBoxStage.IDLE
+        autoBoxFastSamWarming = false
+        autoBoxView1 = null
+        autoBoxPendingView1 = null
+        autoBoxDidResetLoopForSession = false
+        autoBoxBusy = false
+        if (::b.isInitialized) {
+            b.overlay.autoBoxMaskOverlay = null
+            b.overlay.autoBoxTapModeActive = false
+            b.overlay.autoBoxPromptText = null
+            b.overlay.postInvalidateOnAnimation()
         }
+        if (::processor.isInitialized) {
+            processor.pendingAutoBoxCapture = null
+            processor.pendingAutoBoxResetLoopMap = false
+        }
+        if (updateUi) {
+            updateScanBoxBar()
+            renderWizard()
+        }
+    }
+
+    /**
+     * 2-Angle FastSAM-S Tap-to-Mask 3D Box capture:
+     * - Press `Box 1/2: Long` (or `New Box`) to arm tap-to-mask mode and pre-warm FastSAM-S W8A16.
+     * - Tap directly on the object on screen for Angle 1/2 (Long) → shows exact FastSAM mask silhouette
+     *   (re-tap object anytime to adjust, or press `✓ Next: 2/2 Wide`).
+     * - Move ~90° to the widest side and tap directly on the object for Angle 2/2 (Wide) → immediately
+     *   places & locks the 3D Box while briefly flashing the View 2 FastSAM mask (auto-clears after
+     *   700 ms or the instant the camera moves).
+     */
+    private fun onAutoBoxPressed() {
+        if (autoBoxBusy) return
+        processor.pendingTargetTap = null
+        when (autoBoxStage) {
+            AutoBoxStage.PREVIEW_LONG -> {
+                val pending = autoBoxPendingView1
+                if (pending == null) {
+                    autoBoxCaptureGen++
+                    autoBoxStage = AutoBoxStage.PICK_LONG
+                    updateScanBoxBar()
+                    renderWizard()
+                    return
+                }
+                autoBoxCaptureGen++
+                autoBoxView1 = pending.viewMask
+                autoBoxPendingView1 = null
+                autoBoxStage = AutoBoxStage.PICK_WIDE
+                b.overlay.autoBoxMaskOverlay = null
+                b.overlay.postInvalidateOnAnimation()
+                updateScanBoxBar()
+                renderWizard()
+                notifyAutoBox("Long side saved — move ~90° to widest side & tap the object (2/2 Wide)")
+                return
+            }
+            AutoBoxStage.PICK_WIDE -> {
+                // "↺ Redo 1/2" button: restart from Angle 1/2 cleanly.
+                autoBoxCaptureGen++
+                autoBoxView1 = null
+                autoBoxPendingView1 = null
+                autoBoxDidResetLoopForSession = false
+                autoBoxStage = AutoBoxStage.PICK_LONG
+                b.overlay.autoBoxMaskOverlay = null
+                b.overlay.postInvalidateOnAnimation()
+                updateScanBoxBar()
+                renderWizard()
+                notifyAutoBox("Redo 1/2 — tap directly on the object (Long side)")
+                return
+            }
+            AutoBoxStage.PICK_LONG -> {
+                notifyAutoBox("Tap directly on the object you want masked on screen (1/2 Long)")
+                return
+            }
+            AutoBoxStage.IDLE -> {
+                // Fall through to validate VIO/Tags and enter PICK_LONG mode.
+            }
+        }
+
         val vr = vio
         val tagsOnlyMode = tagTracker.mode == TagTracker.Mode.TAGS_ONLY
         if (tagsOnlyMode) {
             if (tagTracker.latest?.poseValid != true) {
-                notifyAutoBox("Aim at ≥1 12 mm marker first so Tags pose locks, then tap Stream Mesh")
+                notifyAutoBox("Aim at ≥1 12 mm marker first so Tags pose locks, then tap Box 1/2: Long")
                 updateScanBoxBar()
                 return
             }
         } else if (vr == null || !vr.tracking) {
             if (vr != null) toggleVioTracking() else ensureVio()
-            notifyAutoBox("Starting VIO — move phone slightly, aim crosshair & tap Stream Mesh")
+            notifyAutoBox("Starting VIO — move phone gently to initialize, then tap Box 1/2: Long")
             updateScanBoxBar()
             return
         }
 
-        // Start a fresh streaming session around the object.
-        synchronized(roughMeshStreamLock) { roughMeshViews.clear() }
-        roughMeshStreamCoverageDeg = 0
-        roughMeshStreamLastTriggerMs = 0L
-        roughMeshStreamInFlight.set(false)
-        autoBoxBusy = false
-        scanBoxLocked = false
-        processor.targetTracker.clear()
-        processor.resetBoxFocusSmoothing()
-        camera.clearTrackingFocus()
-        val hasMappedTags = tagTracker.enabled && (tagTracker.latest?.totalMappedTags ?: 0) > 0
-        if (!processor.recordingActive && !hasMappedTags && vr != null) {
-            // Anchor VioLoopCloser's origin right where streaming starts so stale pre-setup
-            // keyframes from walking up never shift the rough mesh during orbits — unless
-            // 12 mm tags are already locking the world constellation.
-            vr.resetLoopMap()
+        // Clear any existing 3D box & stale pre-scan state when starting a fresh 2-angle capture.
+        if (processor.targetTracker.isLocked) {
+            scanBoxLocked = false
+            processor.targetTracker.clear()
+            processor.resetBoxFocusSmoothing()
+            camera.clearTrackingFocus()
         }
+        preScanVioActive = false
+        processor.preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
+        AutoBoxMasker.resetInitCooldown()
 
-        roughMeshStreaming = true
-        processor.roughMeshStreamTrigger = { pose, speedMps, omegaRadps ->
-            if (!roughMeshStreaming || roughMeshStreamInFlight.get()) {
-                0
-            } else {
-                val nowMs = System.currentTimeMillis()
-                if (nowMs - roughMeshStreamLastTriggerMs < 220L) {
-                    0
-                } else {
-                    val viewsSnap = synchronized(roughMeshStreamLock) { ArrayList(roughMeshViews) }
-                    val anchor = processor.targetTracker.anchor
-                    val estCenter = anchor?.let { doubleArrayOf(it.wx, it.wy, it.wz) }
-                    if (!RoughMeshBuilder.shouldAcceptStreamPose(pose, viewsSnap, estCenter, speedMps, omegaRadps)) {
-                        0
-                    } else if (roughMeshStreamInFlight.compareAndSet(false, true)) {
-                        roughMeshStreamLastTriggerMs = nowMs
-                        // Run CREStereo depth on every 2nd streamed view (0, 2, 4, ...) for fast
-                        // ~160 ms avg cadence + dense 360° metric carving & surface fusion.
-                        if (viewsSnap.size % 2 == 0) 2 else 1
-                    } else {
-                        0
-                    }
+        autoBoxCaptureGen++
+        autoBoxView1 = null
+        autoBoxPendingView1 = null
+        autoBoxDidResetLoopForSession = false
+        autoBoxStage = AutoBoxStage.PICK_LONG
+        b.overlay.autoBoxMaskOverlay = null
+
+        // Pre-warm Qualcomm AI Hub FastSAM-S W8A16 on Hexagon HTP while the user aims and reaches to tap.
+        if (!AutoBoxMasker.isFastSamReady()) {
+            autoBoxFastSamWarming = true
+            autoBoxExecutor.execute {
+                AutoBoxMasker.ensureFastSamReady(applicationContext)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    autoBoxFastSamWarming = false
+                    updateScanBoxBar()
+                    b.overlay.postInvalidateOnAnimation()
                 }
             }
+        } else {
+            autoBoxFastSamWarming = false
         }
-        processor.roughMeshStreamListener = { snap, includeStereo ->
+
+        updateScanBoxBar()
+        renderWizard()
+        notifyAutoBox("Tap directly on the object you want masked (1/2 Long)")
+    }
+
+    /** Handles direct viewfinder tap `(tapNormU, tapNormV)` in Wide sensor coords while creating a 2-angle 3D box. */
+    private fun onAutoBoxViewfinderTap(tapNormU: Float, tapNormV: Float) {
+        if (autoBoxBusy) return
+        val stage = autoBoxStage
+        if (stage == AutoBoxStage.IDLE) return
+        val isSecondView = stage == AutoBoxStage.PICK_WIDE
+        val capturedView1 = autoBoxView1
+        if (isSecondView && capturedView1 == null) {
+            autoBoxStage = AutoBoxStage.PICK_LONG
+            updateScanBoxBar()
+            return
+        }
+
+        val vr = vio
+        // On first Angle 1/2 (Long) capture of this session, anchor VioLoopCloser's immovable root
+        // keyframe (kf=0) at the object BEFORE reading View 1's pose so View 1 and View 2 share
+        // the exact same post-reset frame.
+        val hasMappedTags = tagTracker.enabled && (tagTracker.latest?.totalMappedTags ?: 0) > 0
+        processor.pendingAutoBoxResetLoopMap = !isSecondView && !autoBoxDidResetLoopForSession &&
+            !processor.recordingActive && !preScanVioActive && !hasMappedTags && vr != null && vr.initialized
+
+        val gen = ++autoBoxCaptureGen
+        autoBoxBusy = true
+        updateScanBoxBar()
+        renderWizard()
+
+        main.postDelayed({
+            if (!isFinishing && !isDestroyed && autoBoxBusy && autoBoxCaptureGen == gen &&
+                processor.pendingAutoBoxCapture != null
+            ) {
+                autoBoxCaptureGen++
+                processor.pendingAutoBoxCapture = null
+                processor.pendingAutoBoxResetLoopMap = false
+                autoBoxBusy = false
+                updateScanBoxBar()
+                renderWizard()
+                notifyAutoBox("No camera frame arrived — tap the object again")
+            }
+        }, 2500L)
+
+        processor.pendingAutoBoxCapture = { snap ->
             autoBoxExecutor.execute {
                 try {
-                    if (!roughMeshStreaming || isFinishing || isDestroyed) return@execute
-                    val out = AutoBoxMasker.segmentSnapshot(applicationContext, snap, includeStereo = includeStereo)
+                    if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@execute
+                    if (snap.pose == null) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                            autoBoxBusy = false
+                            updateScanBoxBar()
+                            renderWizard()
+                            notifyAutoBox("VIO still warming up — move phone gently & tap the object again")
+                        }
+                        return@execute
+                    }
+                    val out = AutoBoxMasker.segmentSnapshot(
+                        context = applicationContext,
+                        snap = snap,
+                        includeStereo = false,
+                        tapNormU = tapNormU,
+                        tapNormV = tapNormV,
+                        strictTapOnly = true,
+                    )
+                    if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@execute
                     if (out == null) {
                         runOnUiThread {
-                            if (!isFinishing && !isDestroyed && roughMeshStreaming) {
-                                status("Keep center crosshair dot on object while orbiting…")
-                            }
+                            if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                            autoBoxBusy = false
+                            updateScanBoxBar()
+                            renderWizard()
+                            notifyAutoBox("No object found at tap — tap directly on the object")
                         }
                         return@execute
                     }
-                    if (!roughMeshStreaming || isFinishing || isDestroyed) return@execute
 
-                    val captured = RoughMeshBuilder.CapturedView(
-                        viewMask = out.viewMask,
-                        stereoDepthM = out.stereoDepthM,
-                        stereoRectInfo = out.stereoRectInfo,
-                    )
-                    val viewsCopy = synchronized(roughMeshStreamLock) {
-                        if (!roughMeshStreaming || roughMeshViews.size >= RoughMeshBuilder.STREAM_MAX_VIEWS) {
-                            return@execute
-                        }
-                        roughMeshViews.add(captured)
-                        ArrayList(roughMeshViews)
-                    }
-                    val count = viewsCopy.size
-                    if (count < RoughMeshBuilder.MIN_VIEWS_TO_SOLVE) {
+                    val areaPct = String.format(Locale.US, "%.1f%%", out.stats.areaFrac * 100.0)
+                    if (!isSecondView) {
                         runOnUiThread {
-                            if (!isFinishing && !isDestroyed && roughMeshStreaming) {
-                                updateScanBoxBar()
-                                renderWizard()
-                                status("Rough Mesh streaming (1v · ${out.source} ${out.elapsedMs}ms) — smoothly orbit around object")
-                            }
+                            if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                            autoBoxDidResetLoopForSession = true
+                            autoBoxPendingView1 = out
+                            autoBoxBusy = false
+                            autoBoxStage = AutoBoxStage.PREVIEW_LONG
+                            b.overlay.autoBoxMaskOverlay = OverlayView.AutoBoxMaskOverlay(
+                                seq = autoBoxOverlaySeq.incrementAndGet(),
+                                viewMask = out.viewMask,
+                                stats = out.stats,
+                                tapNormU = out.tapNormU,
+                                tapNormV = out.tapNormV,
+                                label = "LONG 1/2 · $areaPct · ${out.elapsedMs}ms (${out.source})",
+                                isSecondView = false,
+                                previewAnchor = null,
+                                expiresAtUptimeMs = 0L,
+                            )
+                            b.overlay.postInvalidateOnAnimation()
+                            updateScanBoxBar()
+                            renderWizard()
+                            notifyAutoBox("Long 1/2 masked ($areaPct · ${out.elapsedMs}ms) — tap ✓ Next: 2/2 Wide or re-tap object")
                         }
-                        return@execute
-                    }
-
-                    val existingCenter = processor.targetTracker.anchor?.let { doubleArrayOf(it.wx, it.wy, it.wz) }
-                    when (val solved = RoughMeshBuilder.solve(viewsCopy, expectedCenterWorld = existingCenter)) {
-                        is RoughMeshBuilder.SolveResult.Success -> {
-                            if (!roughMeshStreaming) return@execute
-                            processor.targetTracker.setRoughMesh(solved.mesh)
-                            roughMeshStreamCoverageDeg = solved.orbitCoverageDeg
-                            val autoFinish = count >= RoughMeshBuilder.STREAM_MAX_VIEWS ||
-                                (count >= RoughMeshBuilder.STREAM_AUTO_LOCK_MIN_VIEWS &&
-                                    solved.orbitCoverageDeg >= RoughMeshBuilder.STREAM_AUTO_LOCK_COVERAGE_DEG)
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                if (!processor.boxAutofocusEnabled) {
-                                    applyFocusMode(AppSettings.FocusMode.BOX_AF, notify = false)
-                                }
-                                if (autoFinish) {
-                                    stopRoughMeshStream(lockIfReady = true, notifyUser = true)
-                                } else {
+                    } else {
+                        when (val solved = TwoViewAutoBox.solve(capturedView1!!, out.viewMask, TwoViewAutoBox.DEFAULT_MARGIN_M)) {
+                            is TwoViewAutoBox.Result.Success -> {
+                                runOnUiThread {
+                                    if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                                    // Immediately place & lock the solved 3D Scan Box on View 2/2 success,
+                                    // and flash the blue FastSAM silhouette briefly (auto-clears after 700 ms
+                                    // OR immediately once the camera moves > 3° / 1.5 cm) so the 2D mask
+                                    // never stays stuck on screen over the placed 3D box.
+                                    autoBoxCaptureGen++
+                                    processor.targetTracker.setScanBox(solved.anchor, clearMesh = true)
+                                    autoBoxBusy = false
+                                    autoBoxStage = AutoBoxStage.IDLE
+                                    autoBoxView1 = null
+                                    autoBoxPendingView1 = null
+                                    autoBoxDidResetLoopForSession = false
+                                    val flashSeq = autoBoxOverlaySeq.incrementAndGet()
+                                    b.overlay.autoBoxTapModeActive = false
+                                    b.overlay.autoBoxPromptText = null
+                                    b.overlay.autoBoxMaskOverlay = OverlayView.AutoBoxMaskOverlay(
+                                        seq = flashSeq,
+                                        viewMask = out.viewMask,
+                                        stats = out.stats,
+                                        tapNormU = out.tapNormU,
+                                        tapNormV = out.tapNormV,
+                                        label = "WIDE 2/2 · ${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}° · ${out.elapsedMs}ms",
+                                        isSecondView = true,
+                                        previewAnchor = null,
+                                        expiresAtUptimeMs = android.os.SystemClock.uptimeMillis() + 700L,
+                                        clearOnMove = true,
+                                    )
+                                    b.overlay.postInvalidateOnAnimation()
+                                    main.postDelayed({
+                                        if (!isFinishing && !isDestroyed && ::b.isInitialized &&
+                                            b.overlay.autoBoxMaskOverlay?.seq == flashSeq
+                                        ) {
+                                            b.overlay.autoBoxMaskOverlay = null
+                                            b.overlay.postInvalidateOnAnimation()
+                                        }
+                                    }, 750L)
+                                    scanBoxLocked = true
+                                    if (!processor.recordingActive && tagTracker.mode != TagTracker.Mode.TAGS_ONLY) {
+                                        preScanVioActive = true
+                                        preScanBaLockAttemptedForPass = false
+                                    }
+                                    syncTrackRoiQuotaToPipeline()
+                                    syncVioPointsAndPreScanUi()
                                     updateScanBoxBar()
                                     renderWizard()
-                                    val stNote = if (solved.mesh.stereoViewCount > 0) " · ${solved.mesh.stereoViewCount} stereo" else ""
-                                    status(
-                                        "Streaming ${count}v · ${solved.orbitCoverageDeg}° (${solved.mesh.anchor.dimsLabelCm()} · ${solved.mesh.pointCount} pts$stNote) — keep orbiting or tap Done",
+                                    val gateNote = if (trackRoiEnabled) " · 3D Gate ${currentTrackRoiQuotaPct()}%" else ""
+                                    notifyAutoBox(
+                                        if (tagTracker.mode == TagTracker.Mode.TAGS_ONLY) {
+                                            "3D Box locked (${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}°$gateNote) — ready to Start laser"
+                                        } else {
+                                            "3D Box locked (${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}°$gateNote) — orbit to map points, then tap LOCK or Start laser"
+                                        },
                                     )
                                 }
                             }
-                        }
-                        is RoughMeshBuilder.SolveResult.Failure -> {
-                            // Drop only the latest view if it didn't intersect cleanly so streaming
-                            // continues smoothly without interrupting the user's orbit.
-                            synchronized(roughMeshStreamLock) {
-                                if (solved.keepExistingViews && roughMeshViews.size > 1) {
-                                    roughMeshViews.removeAt(roughMeshViews.lastIndex)
+                            is TwoViewAutoBox.Result.Failure -> {
+                                runOnUiThread {
+                                    if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                                    if (!solved.keepFirstView) {
+                                        autoBoxView1 = null
+                                        autoBoxDidResetLoopForSession = false
+                                    }
+                                    autoBoxBusy = false
+                                    autoBoxStage = if (solved.keepFirstView) AutoBoxStage.PICK_WIDE else AutoBoxStage.PICK_LONG
+                                    // Briefly show what FastSAM masked so the user sees why the view failed.
+                                    val failSeq = autoBoxOverlaySeq.incrementAndGet()
+                                    b.overlay.autoBoxMaskOverlay = OverlayView.AutoBoxMaskOverlay(
+                                        seq = failSeq,
+                                        viewMask = out.viewMask,
+                                        stats = out.stats,
+                                        tapNormU = out.tapNormU,
+                                        tapNormV = out.tapNormV,
+                                        label = "2/2 · $areaPct · ${out.elapsedMs}ms",
+                                        isSecondView = true,
+                                        previewAnchor = null,
+                                        expiresAtUptimeMs = android.os.SystemClock.uptimeMillis() + 1800L,
+                                        clearOnMove = true,
+                                    )
+                                    b.overlay.postInvalidateOnAnimation()
+                                    main.postDelayed({
+                                        if (!isFinishing && !isDestroyed && ::b.isInitialized &&
+                                            b.overlay.autoBoxMaskOverlay?.seq == failSeq
+                                        ) {
+                                            b.overlay.autoBoxMaskOverlay = null
+                                            b.overlay.postInvalidateOnAnimation()
+                                        }
+                                    }, 1850L)
+                                    updateScanBoxBar()
+                                    renderWizard()
+                                    notifyAutoBox(solved.reason)
                                 }
                             }
                         }
                     }
-                } finally {
-                    roughMeshStreamInFlight.set(false)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "2-angle FastSAM AutoBox capture failed", t)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                        autoBoxBusy = false
+                        updateScanBoxBar()
+                        renderWizard()
+                        notifyAutoBox("Mask capture failed — tap the object again")
+                    }
                 }
-            }
-        }
-        updateScanBoxBar()
-        renderWizard()
-        notifyAutoBox("Streaming Rough Mesh — aim crosshair & orbit smoothly around object (tap Done anytime)")
-    }
-
-    private fun stopRoughMeshStream(lockIfReady: Boolean, notifyUser: Boolean) {
-        val wasStreaming = roughMeshStreaming
-        roughMeshStreaming = false
-        processor.roughMeshStreamTrigger = null
-        processor.roughMeshStreamListener = null
-        processor.pendingAutoBoxCapture = null
-        val rm = processor.targetTracker.roughMesh
-        if (lockIfReady && rm != null && processor.targetTracker.isLocked) {
-            scanBoxLocked = true
-            if (!processor.boxAutofocusEnabled) {
-                applyFocusMode(AppSettings.FocusMode.BOX_AF, notify = false)
-            }
-        }
-        updateScanBoxBar()
-        renderWizard()
-        if (notifyUser && wasStreaming) {
-            if (rm != null) {
-                val cov = roughMeshStreamCoverageDeg
-                val stNote = if (rm.stereoViewCount > 0) " · ${rm.stereoViewCount} stereo" else ""
-                val covNote = if (cov > 0) " · ${cov}°" else ""
-                notifyAutoBox("Rough Mesh locked (${rm.viewCount}v$covNote · ${rm.anchor.dimsLabelCm()} · ${rm.pointCount} pts$stNote · Mesh AF ON)")
-            } else {
-                notifyAutoBox("Rough Mesh streaming stopped (move around object for ≥2 views to build mesh)")
             }
         }
     }
 
     private fun clearTrackedTarget() {
-        roughMeshStreaming = false
-        processor.roughMeshStreamTrigger = null
-        processor.roughMeshStreamListener = null
-        synchronized(roughMeshStreamLock) { roughMeshViews.clear() }
-        roughMeshStreamCoverageDeg = 0
-        roughMeshStreamInFlight.set(false)
-        autoBoxBusy = false
+        cancelPendingAutoBox(updateUi = false)
         scanBoxLocked = false
-        processor.pendingAutoBoxCapture = null
+        preScanVioActive = false
+        processor.preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
         processor.pendingTargetTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
         processor.resetBoxFocusSmoothing()
         camera.clearTrackingFocus()
-        updateScanBoxBar()
-        status("Rough Mesh / 3D Box cleared")
+        syncTrackRoiQuotaToPipeline()
+        syncVioPointsAndPreScanUi()
+        status("3D Box cleared")
         renderWizard()
     }
 
@@ -6136,6 +6541,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val keys = if (mode == Mode.SCAN) listOf(key, "photos") else listOf(key)
         val msg = keys.map { messages.optString(it, "") }.filter { it.isNotEmpty() }.joinToString("\n")
         status(if (msg.isEmpty()) getString(hint) else "$msg\n\n${getString(hint)}")
+        syncVioPointsAndPreScanUi()
     }
 
     // ---- guided capture / warm-up feedback ----
@@ -6363,7 +6769,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val inCalib = !expert && readiness.isCalibStep(wizard.step)
         val inBoardGuided = inCalib && st.calibWorkflow == AppSettings.CalibWorkflow.BOARD_GUIDED
         val inBoardFree = inCalib && st.calibWorkflow == AppSettings.CalibWorkflow.BOARD_FREE
+        val wasPlaneCalibrating = processor.stereoPlaneCalibrating
         processor.stereoPlaneCalibrating = inBoardFree && stereoRig != null && st.stereoLaserEnabled
+        if (wasPlaneCalibrating && !processor.stereoPlaneCalibrating &&
+            photoDir == null && splatSession == null && !processor.targetTracker.isLocked
+        ) {
+            // Leaving board-free laser calibration -> clear calibration-desk KFs & point memory
+            // so desk keyframes never bleed into the next object Pre-Scan BA Lock or Global BA.
+            preScanVioActive = false
+            preScanBaLockAttemptedForPass = false
+            processor.preScanVioActive = false
+            vio?.resetLoopMap()
+            processor.vioMemoryOverlay.clear()
+            syncVioPointsAndPreScanUi()
+            Log.i(TAG, "Cleared VIO calibration-desk loop & point memory on leaving board-free calibration")
+        }
         if (!inBoardFree) planeRefitMarksRequested = false
         val apNow = processor.autoLaserPlane.lockedPlane
         val showRefitMarks = inBoardFree && stereoRig != null && st.stereoLaserEnabled &&
@@ -6903,12 +7323,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     open && !isLaserOnly ->
                         "Pass 2/2 paused · $recFrames frames · $hdCount/$hdMax HD ($hdSize)"
                     open -> "Paused · $recFrames frames recorded"
-                    roughMeshStreaming -> {
-                        val nv = synchronized(roughMeshStreamLock) { roughMeshViews.size }
-                        val cov = roughMeshStreamCoverageDeg
-                        if (nv >= 2) "Streaming Rough Mesh (${nv}v · ${cov}°) — orbit smoothly around object, tap Done anytime"
-                        else "Streaming Rough Mesh (${nv}v) — aim crosshair at object & orbit smoothly"
+                    autoBoxStage == AutoBoxStage.PICK_LONG ->
+                        "3D Box 1/2 (Long) — tap directly on the object in the viewfinder to mask it with FastSAM-S"
+                    autoBoxStage == AutoBoxStage.PREVIEW_LONG ->
+                        "3D Box 1/2 (Long) masked — verify the green silhouette, then tap ✓ Next: 2/2 Wide (or tap the object to re-pick)"
+                    autoBoxStage == AutoBoxStage.PICK_WIDE || autoBoxView1 != null ->
+                        "3D Box 2/2 (Wide) — turn ~90° to the widest side and tap directly on the object to mask & lock the 3D box"
+                    preScanVioActive && vio?.initialized == true -> {
+                        val v = vio!!
+                        val startLbl = if (isLaserOnly) "Start laser scan" else "Start Fusion scan"
+                        "Pre-scan VIO active · ${v.localMapLandmarks} pts (${v.localMapFrozen} mem · ${v.loopAnchorCount} KFs) — laser assists tracking, 0 scan pts saved. Tap $startLbl when ready."
                     }
+                    preScanVioActive ->
+                        "Pre-scan VIO warming up — move gently around object to initialize tracking (0 scan pts saved)"
                     isLaserOnly -> getString(R.string.body_laser_only)
                     else -> "Two-pass Fusion: Pass 1 captures clean laser-free $hdSize Splat photos · Pass 2 sweeps gaps at 60 Hz with capped laser AF."
                 }
@@ -7099,6 +7526,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val line1 = when {
                     running -> "Capturing $modeTag · $pairStr ($targetSize)$domeNote$blurNote"
                     open -> "Paused · $pairStr ($targetSize)$domeNote"
+                    preScanVioActive && vio?.initialized == true -> {
+                        val v = vio!!
+                        "Pre-scan VIO active · ${v.localMapLandmarks} pts (${v.localMapFrozen} mem · ${v.loopAnchorCount} KFs) — orbit object, then tap Start Splat"
+                    }
+                    preScanVioActive -> "Pre-scan VIO warming up — move gently around object to build 3D memory"
                     else -> getString(R.string.body_splat)
                 }
                 val photoNote = when {
@@ -7189,6 +7621,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             btn.isEnabled = a?.enabled == true
         }
         updateScanBoxBar()
+        syncVioPointsAndPreScanUi()
     }
 
     private fun TextView.setIfChanged(s: String) {
@@ -7210,6 +7643,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val st = settings ?: return
         prefs().edit().putString("board_confirmed", st.board.key).apply()
         settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
         wizard.completed(currentReadiness())
     }
 
@@ -7988,8 +8422,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 "rangePaused=$rangePausedByApp tagMode=${tagTracker.mode} " +
                 "vioInit=${curVioDbg?.initialized} vioWarm=${curVioDbg?.warmupDone} warmupAct=$warmupActive",
         )
-        if (scanOpening) {
-            Log.i(TAG, "toggleScan: ignored while session open is in flight")
+        if (scanOpening || preScanBaLocking) {
+            Log.i(TAG, "toggleScan: ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
             return
         }
         if (photoDir != null && !userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive)) {
@@ -8057,7 +8491,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     /** Seamlessly switches an active Fusion session between Pass 1 (clean Splat photos) and Pass 2 (60 Hz laser fill) with zero VIO/Tag reset. */
     private fun switchFusionPass(next: FusionPass) {
         if (photoDir == null || fusionPass == next) return
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
         fusionPass = next
         userPausedScan = false
@@ -8102,8 +8536,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun performScanStart(laserOnly: Boolean = false) {
-        if (scanOpening) {
-            Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening")
+        if (scanOpening || preScanBaLocking) {
+            Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
             return
         }
         Log.i(TAG, "performScanStart(laserOnly=$laserOnly): photoDir=${photoDir?.name} infoReady=${info != null} stereoRig=${stereoRig != null}")
@@ -8122,7 +8556,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         lastCaptureKind = if (laserOnly) Step.LASER_ONLY else Step.FUSION
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         val inf = info ?: run {
             Log.w(TAG, "performScanStart: camera info is null, aborting")
             return
@@ -8167,12 +8601,48 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             return
         }
         val metaKind = if (laserOnly) "laser_only_scan" else "fusion_hd_scan"
-        // Reset the virtual-anchor map once at the start of a new scan session — EXCEPT when a
-        // Rough Mesh / 3D Scan Box is already locked, so every LighterGlue Virtual Anchor memorized
-        // during Stream Mesh stays alive to pin the box & scan frame immediately from Frame 1!
-        if (!processor.targetTracker.isLocked) {
-            vio?.resetLoopMap()
+        // Reset the virtual-anchor & persistent point map on cold starts — EXCEPT when a
+        // Rough Mesh / 3D Scan Box is locked OR the user ran a Pre-Scan VIO pass so every
+        // memorized 3D landmark & keyframe carries seamlessly into the laser scan from Frame 1!
+        val keepPreScan = VioRunner.shouldPreservePreScanMemory(
+            targetBoxLocked = processor.targetTracker.isLocked,
+            localMapLandmarks = vio?.localMapLandmarks ?: 0,
+            localMapFrozen = vio?.localMapFrozen ?: 0,
+            vioPointsOverlayOn = vioPointsOverlayEnabled,
+            trackRoiOn = trackRoiEnabled,
+            preScanVioActive = preScanVioActive,
+        )
+        val vNow = vio
+        if (keepPreScan &&
+            vNow != null && !vNow.released && vNow.tracking && vNow.initialized &&
+            !vNow.localMapBaLocked && !preScanBaLockAttemptedForPass && vNow.loopAnchorCount >= 6
+        ) {
+            runPreScanBaLockAsync { res ->
+                if (res != null && res.accepted && !isFinishing && !isDestroyed && photoDir == null) {
+                    performScanStart(laserOnly = laserOnly)
+                }
+            }
+            return
         }
+        if (!keepPreScan) {
+            vio?.resetLoopMap()
+        } else {
+            val v = vio
+            Log.i(
+                TAG,
+                "Preserving pre-scan VIO memory on $metaKind start: " +
+                    "boxLocked=${processor.targetTracker.isLocked} " +
+                    "baLocked=${v?.localMapBaLocked == true} " +
+                    "mem=${v?.localMapLandmarks ?: 0}(f=${v?.localMapFrozen ?: 0}) " +
+                    "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
+            )
+            val baTag = if (v?.localMapBaLocked == true) "BA-locked " else ""
+            status("Using ${baTag}pre-scan VIO map (${v?.localMapLandmarks ?: 0} pts · ${v?.loopAnchorCount ?: 0} KFs)")
+        }
+        preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
+        processor.preScanVioActive = false
+        syncVioPointsAndPreScanUi()
         startPhotos(photos = false, fresh = true, imageEveryN = 0, metaKind = metaKind) {
             processor.resetRangeGate()
             userPausedScan = false
@@ -8253,16 +8723,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
-            stNow.vioLoopClosure &&
-            (activeSplatLockFile == null || stNow.splatLockVioLoopClosure)
-        val splatAlign16 = if (activeSplatLockFile != null && (vio?.splatLockStatus?.lockCount ?: 0) > 0) {
-            vio?.getSplatLockAlignment16()
-        } else null
-        val splatFirstAlignTs = if (splatAlign16 != null) (vio?.splatFirstAlignTsSec ?: Double.NaN) else Double.NaN
+            stNow.vioLoopClosure
         val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
+        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -8306,18 +8772,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 renderWizard()
                             }
                         }
-                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                        VioRunner.solveGlobalVisualBaSnapshot(
+                            globalBaSnap,
+                            outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
+                        )
                     } else null
-                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                    val vioPolish = if (allowVioLoopPolish) {
                         runCatching {
                             VioLoopTrajectoryPolisher.polishSession(
                                 dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                                splatAlign16 = splatAlign16,
                                 wideToVioTdShiftSec = wideToVioTdShiftSec,
-                                splatFirstAlignTsSec = splatFirstAlignTs,
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
+                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -8385,33 +8853,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.recordingActive = false
         val stNow = settings ?: AppSettings.load(this)
         val usedBoardPlane = processor.usingCalibratedPlane
-        val splatLockPly = activeSplatLockFile
-        val splatLockSt = vio?.splatLockStatus
-        val wasSplatLocked = splatLockPly != null && (splatLockSt?.lockCount ?: 0) > 0
-        if (wasSplatLocked && splatLockPly != null && splatLockSt != null) {
-            runCatching {
-                File(dir, "splat_lock.json").writeText(
-                    org.json.JSONObject()
-                        .put("ply", splatLockPly.absolutePath)
-                        .put("name", splatLockPly.name)
-                        .put("locks", splatLockSt.lockCount)
-                        .put("inliers", splatLockSt.inliers)
-                        .put("delta_mm", splatLockSt.deltaMm.toDouble())
-                        .put("laser_delta_mm", (vio?.splatLaserDeltaMm ?: -1f).toDouble())
-                        .toString(2),
-                )
-            }
-        }
-        // Anchor-aware VIO loop closure stays active in 2-World mode: splat-locked keyframes are pinned
-        // at delta=0 in PoseGraph4DoF, so polishing fixes only unlocked pre-lock or backside dropout
-        // segments (conjugated cleanly into W_splat via splatAlign16) without shifting splat-locked frames.
-        // Blind 1D-stripe ICP stays off when 2-World locked so it never drifts off the splat.
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
-            stNow.vioLoopClosure &&
-            (splatLockPly == null || stNow.splatLockVioLoopClosure)
-        val useLoopClosure = !wasSplatLocked && stNow.laserLoopClosure && allowVioLoopPolish
-        val splatAlign16 = if (wasSplatLocked) vio?.getSplatLockAlignment16() else null
-        val splatFirstAlignTs = if (splatAlign16 != null) (vio?.splatFirstAlignTsSec ?: Double.NaN) else Double.NaN
+            stNow.vioLoopClosure
+        val useLoopClosure = stNow.laserLoopClosure && allowVioLoopPolish
         val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
         val wideLongSideAtExport = analysisSize?.let { maxOf(it.width, it.height) } ?: stNow.maxLongSide
         val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
@@ -8419,6 +8863,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
+        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -8437,18 +8882,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 renderWizard()
                             }
                         }
-                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                        VioRunner.solveGlobalVisualBaSnapshot(
+                            globalBaSnap,
+                            outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
+                        )
                     } else null
-                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                    val vioPolish = if (allowVioLoopPolish) {
                         runCatching {
                             VioLoopTrajectoryPolisher.polishSession(
                                 dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                                splatAlign16 = splatAlign16,
                                 wideToVioTdShiftSec = wideToVioTdShiftSec,
-                                splatFirstAlignTsSec = splatFirstAlignTs,
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
+                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -8492,12 +8939,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 val vioLoopNote = vioPolish?.let { "\n${it.summary()}" } ?: ""
                                 val cnnNote = out.cnnSummary?.let { "\n$it" } ?: ""
                                 val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
-                                val loopNote = when {
-                                    wasSplatLocked && splatLockPly != null ->
-                                        "\n2-World Locked to ${splatLockPly.name} (${splatLockSt?.lockCount ?: 0} locks · aligned to splat world)"
-                                    out.loopClosureSummary != null -> "\n${out.loopClosureSummary}"
-                                    else -> ""
-                                }
+                                val loopNote = out.loopClosureSummary?.let { "\n$it" } ?: ""
                                 copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart.$vioLoopNote$cnnNote$planeNote$loopNote"
                                 renderWizard()
                             }.onFailure { err ->
@@ -8535,7 +8977,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     // ── High-resolution Splat-Only capture ───────────────────────────────────
 
     private fun toggleSplatCapture() {
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        if (preScanBaLocking) {
+            Log.i(TAG, "toggleSplatCapture: ignored while preScanBaLocking")
+            return
+        }
+        cancelPendingAutoBox(updateUi = false)
         val cur = splatSession
         if (cur != null) {
             cur.paused = !cur.paused
@@ -8691,7 +9137,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun showSplatCaptureSetupDialog() {
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
         val dp = resources.displayMetrics.density
         val pad = (16 * dp).roundToInt()
@@ -8811,13 +9257,40 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun startSplatCapture() {
+        if (preScanBaLocking) {
+            Log.i(TAG, "startSplatCapture: ignored while preScanBaLocking")
+            return
+        }
         if (liveMesh.active) stopLiveMesh()
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
         val lucky = useLuckyFrameForSplat(inf)
         val stillSizes = if (lucky) emptyList() else selectedSplatStillSizes(inf)
         if (!lucky && stillSizes.isEmpty()) {
             Toast.makeText(this, getString(R.string.photos_unavailable), Toast.LENGTH_LONG).show()
+            return
+        }
+        // Preserve memorized VIO landmarks & loop keyframes if a Rough Mesh / 3D Scan Box is locked
+        // OR the user performed a Pre-Scan VIO pass before tapping Start Splat.
+        // Run Pre-Scan BA Lock BEFORE creating the session directory so no empty dir is left behind.
+        val keepPreScan = VioRunner.shouldPreservePreScanMemory(
+            targetBoxLocked = processor.targetTracker.isLocked,
+            localMapLandmarks = vio?.localMapLandmarks ?: 0,
+            localMapFrozen = vio?.localMapFrozen ?: 0,
+            vioPointsOverlayOn = vioPointsOverlayEnabled,
+            trackRoiOn = trackRoiEnabled,
+            preScanVioActive = preScanVioActive,
+        )
+        val vSplat = vio
+        if (keepPreScan &&
+            vSplat != null && !vSplat.released && vSplat.tracking && vSplat.initialized &&
+            !vSplat.localMapBaLocked && !preScanBaLockAttemptedForPass && vSplat.loopAnchorCount >= 6
+        ) {
+            runPreScanBaLockAsync { res ->
+                if (res != null && res.accepted && !isFinishing && !isDestroyed && splatSession == null) {
+                    startSplatCapture()
+                }
+            }
             return
         }
         val id = "splat-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
@@ -8829,10 +9302,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val session = SplatCaptureSession(dir, maxPhotos = splatMaxPhotosPref())
         processor.targetTracker.anchor?.let { a -> session.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
         splatSession = session
-        // Preserve memorized LighterGlue Virtual Anchors if a Rough Mesh / 3D Scan Box is locked.
-        if (!processor.targetTracker.isLocked) {
+        if (!keepPreScan) {
             vio?.resetLoopMap()
+        } else {
+            val v = vio
+            Log.i(
+                TAG,
+                "Preserving pre-scan VIO memory on Splat start: " +
+                    "boxLocked=${processor.targetTracker.isLocked} " +
+                    "baLocked=${v?.localMapBaLocked == true} " +
+                    "mem=${v?.localMapLandmarks ?: 0}(f=${v?.localMapFrozen ?: 0}) " +
+                    "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
+            )
         }
+        preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
+        processor.preScanVioActive = false
+        syncVioPointsAndPreScanUi()
         lastCaptureKind = Step.SPLAT
         splatFinishedDir = null
         if (stereoRig != null && stereoDepth.enabled) {
@@ -9047,16 +9533,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
-            stNow.vioLoopClosure &&
-            (activeSplatLockFile == null || stNow.splatLockVioLoopClosure)
-        val splatAlign16 = if (activeSplatLockFile != null && (vio?.splatLockStatus?.lockCount ?: 0) > 0) {
-            vio?.getSplatLockAlignment16()
-        } else null
-        val splatFirstAlignTs = if (splatAlign16 != null) (vio?.splatFirstAlignTsSec ?: Double.NaN) else Double.NaN
+            stNow.vioLoopClosure
         val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
+        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -9113,18 +9595,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
 
                     val globalBaRes = if (globalBaSnap != 0L) {
-                        VioRunner.solveGlobalVisualBaSnapshot(globalBaSnap)
+                        VioRunner.solveGlobalVisualBaSnapshot(
+                            globalBaSnap,
+                            outBaPointsPlyPath = File(s.sessionDir, "ba_object_points.ply").absolutePath,
+                        )
                     } else null
-                    val vioPolish = if (allowVioLoopPolish || (splatAlign16 != null && splatFirstAlignTs.isFinite())) {
+                    val vioPolish = if (allowVioLoopPolish) {
                         runCatching {
                             VioLoopTrajectoryPolisher.polishSession(
                                 s.sessionDir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                                splatAlign16 = splatAlign16,
                                 wideToVioTdShiftSec = wideToVioTdShiftSec,
-                                splatFirstAlignTsSec = splatFirstAlignTs,
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
+                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -9342,6 +9826,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 // cleared first, so closing the session writes no cloud just to delete it
                 processor.command(Cmd.CLOUD_CLEAR)
                 val recFlushed = endPhotos()
+                if (!processor.targetTracker.isLocked) {
+                    // Discarding a scan clears its keyframes & stale BA-lock state so a fresh
+                    // pre-scan orbit starts clean on the object and runs Pre-Scan BA Lock fresh.
+                    preScanVioActive = false
+                    preScanBaLockAttemptedForPass = false
+                    processor.preScanVioActive = false
+                    vio?.resetLoopMap()
+                    processor.vioMemoryOverlay.clear()
+                    syncVioPointsAndPreScanUi()
+                    Log.i(TAG, "discardScan: cleared VIO loop & point memory for fresh pre-scan")
+                }
                 processor.command(Cmd.PHOTOS_STOP) {
                     dir?.let {
                         Thread({
@@ -9524,6 +10019,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val loopClosureOn = settings?.laserLoopClosure ?: AppSettings.load(this).laserLoopClosure
         val actions = ArrayList<Pair<String, () -> Unit>>()
         actions += ((if (cur == TagTracker.Mode.OFF) "✓ " else "") + "SuperVINS VIO (marker-free)") to {
+            if (cur != TagTracker.Mode.OFF && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+                cancelPendingAutoBox(updateUi = false)
+            }
             tagTracker.mode = TagTracker.Mode.OFF
             processor.preferTagPose = false
             AppSettings.saveTagMode(this, TagTracker.Mode.OFF)
@@ -9533,10 +10031,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 liveMesh.setPoseMode(livePoseMode)
                 updateLiveMeshButtons()
             }
+            updateScanBoxBar()
             renderWizard()
             status("Pose source: SuperVINS VIO")
         }
         actions += ((if (cur == TagTracker.Mode.VIO_PLUS_TAGS) "✓ " else "") + "VIO + $sizeStr mm Tags (Handheld — VIO + stickers)") to {
+            if (cur != TagTracker.Mode.VIO_PLUS_TAGS && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+                cancelPendingAutoBox(updateUi = false)
+            }
             tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
             processor.preferTagPose = false
             AppSettings.saveTagMode(this, TagTracker.Mode.VIO_PLUS_TAGS)
@@ -9545,10 +10047,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             liveMesh.setPoseMode(livePoseMode)
             updateLiveMeshButtons()
             if (vio?.tracking != true) toggleVioTracking()
+            updateScanBoxBar()
             renderWizard()
             status("Pose source: Handheld VIO + $sizeStr mm Tags")
         }
         actions += ((if (cur == TagTracker.Mode.TAGS_ONLY) "✓ " else "") + "$sizeStr mm Tags Only (Turntable / no IMU)") to {
+            if (cur != TagTracker.Mode.TAGS_ONLY && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+                cancelPendingAutoBox(updateUi = false)
+            }
+            preScanVioActive = false
+            processor.preScanVioActive = false
             tagTracker.mode = TagTracker.Mode.TAGS_ONLY
             processor.preferTagPose = true
             AppSettings.saveTagMode(this, TagTracker.Mode.TAGS_ONLY)
@@ -9556,6 +10064,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             livePoseMode = LiveMeshController.PoseMode.TAGS
             liveMesh.setPoseMode(livePoseMode)
             updateLiveMeshButtons()
+            syncVioPointsAndPreScanUi()
+            updateScanBoxBar()
             renderWizard()
             status("Pose source: $sizeStr mm Tags Only (Turntable)")
         }
@@ -9563,6 +10073,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val next = !loopClosureOn
             AppSettings.saveLaserLoopClosure(this, next)
             settings = AppSettings.load(this)
+        syncTrackRoiQuotaToPipeline()
             status("Offline laser-strip ICP: ${if (next) "ON" else "OFF"}")
         }
         actions += ("Print $sizeStr mm Tag Sheet (A4 PDF · 120 stickers)") to {
@@ -9636,7 +10147,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         metaKind: String? = null,
         onOpen: () -> Unit = {},
     ) {
-        if (roughMeshStreaming) stopRoughMeshStream(lockIfReady = true, notifyUser = false)
+        cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
         if (photos && inf.stillSizes.isEmpty()) {
             onError(getString(R.string.photos_unavailable))

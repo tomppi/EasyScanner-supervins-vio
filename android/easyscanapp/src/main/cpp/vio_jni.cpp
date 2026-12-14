@@ -23,6 +23,7 @@
 #include <opencv2/video/tracking.hpp>
 
 #include "cpu_topology.h"
+#include "parallel_pyrlk.h"
 #include "supervins/estimator/estimator.h"
 #include "supervins/estimator/parameters.h"
 #include "supervins/utility/landmark_quality.h"
@@ -31,8 +32,8 @@
 #include "supervins_config.h"
 #include "supervins_frontend.h"
 #include "raco_object_roi.h"
+#include "persistent_vio_map.h"
 #include "vio_loop_closure.h"
-#include "splat_lock_engine.h"
 
 #define VTAG "SuperVinsJni"
 
@@ -45,6 +46,10 @@ extern "C" int sp_lightglue_try_match_scored(const float *kp0, const float *desc
                                              const float *kp1, const float *desc1, int n1,
                                              float scoreThresh, int *pairs, float *outScores,
                                              int maxPairs);
+extern "C" int sp_lightglue_wait_match_scored(const float *kp0, const float *desc0, int n0,
+                                              const float *kp1, const float *desc1, int n1,
+                                              float scoreThresh, int *pairs, float *outScores,
+                                              int maxPairs);
 extern "C" int sp_loop_lightglue_init(const char *libDir, const char *modelPath);
 extern "C" int sp_loop_lightglue_ready();
 extern "C" int sp_loop_lightglue_match(const float *kp0, const float *desc0, int n0,
@@ -52,6 +57,11 @@ extern "C" int sp_loop_lightglue_match(const float *kp0, const float *desc0, int
                                        int *pairs, int maxPairs);
 extern "C" void sp_lightglue_set_vio_threshold(float v);
 extern "C" void sp_lightglue_set_loop_threshold(float v);
+extern "C" void sp_npu_vio_vis_set_busy(int busy);
+extern "C" void sp_set_user_track_roi(
+    float x0, float y0, float x1, float y1, float quotaFrac, int active);
+extern "C" void sp_set_user_track_roi_poly(
+    const float *polyX, const float *polyY, int polyN, float quotaFrac, int active);
 
 namespace {
 
@@ -61,6 +71,42 @@ constexpr int PYR_W = 960;
 constexpr int PYR_H = 720;
 constexpr double PYR_SCALE = 1.5;  // PYR_W / CAM_W == PYR_H / CAM_H
 constexpr int DESC_DIM = 64;
+
+/// Fast bilinear-centered 15x15 grayscale patch extraction around a 640x480 keypoint mapped
+/// onto `gray` (960x720 -> scale = 1.5, or 640x480 -> scale = 1.0). All 225 samples share one
+/// fractional offset (fx, fy), so only 4 bilinear weights are computed per keypoint (< 0.2 ms/KF).
+static bool extractPatch15x15(
+    const cv::Mat &gray, float u640, float v640, float scale, uint8_t *out225) {
+  constexpr int kR = supervins::OfflineGlobalRacoBa::kPatchRadius;
+  constexpr int kS = supervins::OfflineGlobalRacoBa::kPatchSize;
+  if (!out225 || gray.empty() || gray.type() != CV_8UC1 ||
+      !std::isfinite(u640) || !std::isfinite(v640) || !std::isfinite(scale) || scale <= 0.1f) {
+    return false;
+  }
+  const float u_hi = (u640 + 0.5f) * scale - 0.5f;
+  const float v_hi = (v640 + 0.5f) * scale - 0.5f;
+  const int ix = static_cast<int>(std::floor(u_hi));
+  const int iy = static_cast<int>(std::floor(v_hi));
+  if (ix < kR || ix > gray.cols - kR - 2 || iy < kR || iy > gray.rows - kR - 2) {
+    return false;
+  }
+  const float fx = u_hi - static_cast<float>(ix);
+  const float fy = v_hi - static_cast<float>(iy);
+  const float w00 = (1.0f - fx) * (1.0f - fy);
+  const float w10 = fx * (1.0f - fy);
+  const float w01 = (1.0f - fx) * fy;
+  const float w11 = fx * fy;
+  uint8_t *dst = out225;
+  for (int dy = -kR; dy <= kR; ++dy) {
+    const uint8_t *r0 = gray.ptr<uint8_t>(iy + dy) + (ix - kR);
+    const uint8_t *r1 = gray.ptr<uint8_t>(iy + dy + 1) + (ix - kR);
+    for (int k = 0; k < kS; ++k) {
+      const float val = w00 * r0[k] + w10 * r0[k + 1] + w01 * r1[k] + w11 * r1[k + 1];
+      *dst++ = static_cast<uint8_t>(std::clamp(static_cast<int>(val + 0.5f), 0, 255));
+    }
+  }
+  return true;
+}
 
 struct ImuSample {
   double ts = 0.0;
@@ -84,6 +130,10 @@ struct BackendJob {
   double st_cam1_fx_sc = 1.0;
   double st_cam1_dcx = 0.0;
   double st_cam1_dcy = 0.0;
+  double cam0_fx_sc = 1.0;
+  double cam0_fy_sc = 1.0;
+  double cam0_dcx = 0.0;
+  double cam0_dcy = 0.0;
   bool st_omega_skip = false;
   int tracked_cnt = 0;
   int total_cnt = 0;
@@ -97,7 +147,7 @@ struct BackendJob {
   std::vector<float> raw_desc;
   std::vector<float> raw_cov;
   int raw_n = 0;
-  cv::Mat raw_gray;
+  cv::Mat gray0_hi;  // Zero-copy ref to immutable 960x720 cam0 gray for BA keyframe patches
   uint32_t vio_epoch = 0;
 };
 
@@ -247,16 +297,22 @@ struct VioState {
   std::condition_variable backend_space_cv;
   std::deque<BackendJob> backend_queue;
 
-  // User-placed 3D Scan Box in displayed VIO world space (projected into cam0 every backend tick
-  // so RaCo-C & SuperVinsFrontend reserve up to 35% of features directly on the scanned object).
+  // User-placed 3D Scan Box in displayed VIO world space (projected as a tight 2D convex hull
+  // for RaCo/XFeat detection AND evaluated directly in 3D for Stereo, Frontend tracks,
+  // PersistentVioMap, and OBJ-RaCo loop closure).
   struct ObjectScanBox3D {
     double wx = 0.0, wy = 0.0, wz = 0.0;
     double hx = 0.0, hy = 0.0, hz = 0.0;
     double yaw = 0.0;
+    float quota = 0.70f;
+    bool gate_enabled = true;
     bool active = false;
   };
   std::mutex obj_box_mtx;
   ObjectScanBox3D obj_box;
+  std::atomic<int> last_obj_track_count{0};
+  std::atomic<int> last_total_track_count{0};
+  std::atomic<int> last_demoted_3d_count{0};
 
   // Smoothed per-stage timing telemetry (backend thread only).
   double avg_track_ms = 0.0;
@@ -280,11 +336,189 @@ struct VioState {
   // Universal LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph).
   std::unique_ptr<supervins::VioLoopCloser> loop_closer;
 
-  // 2-World Gaussian Splat <-> Live VIO SE(3) Synchronization Engine.
-  std::unique_ptr<splatlock::SplatLockEngine> splat_lock;
+  // Persistent full-scan live VIO landmark map (remembers up to 12,000 multi-view 3D anchors
+  // across the entire scan so FastSchurLM re-locks live onto revisited object points).
+  std::unique_ptr<supervins::PersistentVioMap> persistent_map;
+  std::atomic<bool> pending_persistent_map_reset{false};
+  std::atomic<int> local_map_size{0};
+  std::atomic<int> local_map_frozen{0};
+  std::atomic<int> local_map_hits{0};
+  std::atomic<int> local_map_active_inliers{0};
+  std::atomic<bool> local_map_ba_locked{false};
 
   std::atomic<bool> shutting_down{false};
 };
+
+inline supervins::CameraModel makeCam0Model(
+    const supervins::SuperVinsConfig &cfg,
+    double fx_sc = 1.0, double fy_sc = 1.0, double dcx = 0.0, double dcy = 0.0) {
+  supervins::CameraModel cam;
+  cam.fx = cfg.fx;
+  cam.fy = cfg.fy;
+  cam.cx = cfg.cx;
+  cam.cy = cfg.cy;
+  cam.k1 = cfg.k1;
+  cam.k2 = cfg.k2;
+  cam.p1 = cfg.p1;
+  cam.p2 = cfg.p2;
+  cam.width = cfg.width > 0 ? cfg.width : CAM_W;
+  cam.height = cfg.height > 0 ? cfg.height : CAM_H;
+  return cam.withFocusCorrection(fx_sc, fy_sc, dcx, dcy);
+}
+
+inline bool computeDisplayAlign(
+    const VioState *st, Eigen::Matrix3d &R_align, Eigen::Vector3d &t_align) {
+  R_align = Eigen::Matrix3d::Identity();
+  t_align = Eigen::Vector3d::Zero();
+  if (!st) return false;
+  if (st->loop_closer && st->loop_closer->isEnabled()) {
+    const supervins::Drift4DoF drift = st->loop_closer->peekSmoothDrift();
+    if (drift.yaw != 0.0 || drift.t.squaredNorm() > 0.0) {
+      R_align = drift.R();
+      t_align = drift.t;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline supervins::ObjectBox3D toObjectBox3D(const VioState::ObjectScanBox3D &b) {
+  supervins::ObjectBox3D out{};
+  if (b.active && b.gate_enabled &&
+      b.hx > 1e-4 && b.hy > 1e-4 && b.hz > 1e-4 &&
+      std::isfinite(b.wx) && std::isfinite(b.wy) && std::isfinite(b.wz) &&
+      std::isfinite(b.yaw)) {
+    out.wx = b.wx; out.wy = b.wy; out.wz = b.wz;
+    out.hx = b.hx; out.hy = b.hy; out.hz = b.hz;
+    out.yaw = b.yaw;
+    out.cosYaw = std::cos(b.yaw);
+    out.sinYaw = std::sin(b.yaw);
+    out.active = true;
+  }
+  return out;
+}
+
+/// Projects the 3D oriented Scan Box into canonical 640x480 cam0 pixels as an exact
+/// near-plane-clipped, border-clipped 2D CCW convex hull polygon (much tighter than an AABB).
+inline void projectObjectScanBoxToRoi640(
+    const supervins::ObjectBox3D &box,
+    const Eigen::Matrix3d &R_WC_disp,
+    const Eigen::Vector3d &p_CinW_disp,
+    const supervins::CameraModel &cam,
+    float quotaFrac) {
+  if (!box.active || !R_WC_disp.allFinite() || !p_CinW_disp.allFinite()) {
+    supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+    sp_set_user_track_roi_poly(nullptr, nullptr, 0, quotaFrac, 0);
+    return;
+  }
+  // If camera lens is physically inside the 3D box, disable the 2D silhouette gate cleanly.
+  if (box.containsWorld3D(p_CinW_disp.x(), p_CinW_disp.y(), p_CinW_disp.z(), 0.01)) {
+    supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+    sp_set_user_track_roi_poly(nullptr, nullptr, 0, quotaFrac, 0);
+    return;
+  }
+
+  const Eigen::Matrix3d R_CW_disp = R_WC_disp.transpose();
+  Eigen::Vector3d pc[8];
+  int ci = 0;
+  for (int sz = -1; sz <= 1; sz += 2) {
+    for (int syi = -1; syi <= 1; syi += 2) {
+      for (int sx = -1; sx <= 1; sx += 2) {
+        const double lx = sx * box.hx;
+        const double ly = syi * box.hy;
+        const double lz = sz * box.hz;
+        const Eigen::Vector3d pw(
+            box.wx + box.cosYaw * lx - box.sinYaw * ly,
+            box.wy + box.sinYaw * lx + box.cosYaw * ly,
+            box.wz + lz);
+        pc[ci++] = R_CW_disp * (pw - p_CinW_disp);
+      }
+    }
+  }
+
+  // 12 edges of the 8-corner cube (bit 0 = X, bit 1 = Y, bit 2 = Z).
+  static constexpr int kEdges[12][2] = {
+      {0, 1}, {2, 3}, {4, 5}, {6, 7},
+      {0, 2}, {1, 3}, {4, 6}, {5, 7},
+      {0, 4}, {1, 5}, {2, 6}, {3, 7},
+  };
+  constexpr double kNearZ = 0.06;
+  float projX[64];
+  float projY[64];
+  int projN = 0;
+  const float maxCoordX = 4.0f * (float)cam.width;
+  const float maxCoordY = 4.0f * (float)cam.height;
+
+  auto emitCamPt = [&](const Eigen::Vector3d &p) {
+    if (projN >= 64 || !p.allFinite() || p.z() < kNearZ * 0.99) return;
+    cv::Point2f uv;
+    if (!cam.project(p, uv)) {
+      // Close-range wide-angle front corner or near-plane intercept (r^2 > 4.0): clamp normalized
+      // ray radius to Brown-Conrady's monotonic domain (r = 1.95) preserving exact radial direction
+      // so Sutherland-Hodgman clips the true front silhouette instead of dropping it to the back face.
+      const double nx = p.x() / p.z();
+      const double ny = p.y() / p.z();
+      const double r = std::hypot(nx, ny);
+      if (!std::isfinite(r) || r <= 1e-6) return;
+      const double sc = 1.95 / r;
+      if (!cam.project(Eigen::Vector3d(nx * sc, ny * sc, 1.0), uv)) return;
+    }
+    if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return;
+    if (std::fabs(uv.x) > maxCoordX || std::fabs(uv.y) > maxCoordY) return;
+    projX[projN] = uv.x;
+    projY[projN] = uv.y;
+    ++projN;
+  };
+
+  for (int i = 0; i < 8; ++i) {
+    if (pc[i].z() >= kNearZ) emitCamPt(pc[i]);
+  }
+  for (int e = 0; e < 12; ++e) {
+    const Eigen::Vector3d &a = pc[kEdges[e][0]];
+    const Eigen::Vector3d &b = pc[kEdges[e][1]];
+    const bool aIn = (a.z() >= kNearZ);
+    const bool bIn = (b.z() >= kNearZ);
+    if (!aIn && !bIn) continue;
+    Eigen::Vector3d p0 = a;
+    Eigen::Vector3d p1 = b;
+    bool clipped = false;
+    if (aIn != bIn) {
+      const double denom = b.z() - a.z();
+      if (std::fabs(denom) <= 1e-9) continue;
+      const double t = std::clamp((kNearZ - a.z()) / denom, 0.0, 1.0);
+      const Eigen::Vector3d inter = a + t * (b - a);
+      emitCamPt(inter);
+      if (!aIn) p0 = inter;
+      else p1 = inter;
+      clipped = true;
+    }
+    // Sample edge midpoints so barrel-distorted bowed edges & wide-angle near-clipped edges
+    // retain their full silhouette when Sutherland-Hodgman clips to [0, 639] x [0, 479].
+    const double r0sq = (p0.x() * p0.x() + p0.y() * p0.y()) / (p0.z() * p0.z());
+    const double r1sq = (p1.x() * p1.x() + p1.y() * p1.y()) / (p1.z() * p1.z());
+    if (clipped || r0sq > 1.5 || r1sq > 1.5) {
+      emitCamPt(p0 + 0.25 * (p1 - p0));
+      emitCamPt(p0 + 0.50 * (p1 - p0));
+      emitCamPt(p0 + 0.75 * (p1 - p0));
+    } else {
+      emitCamPt(p0 + 0.50 * (p1 - p0));
+    }
+  }
+
+  float hullX[supervins::ObjectRoi2D::kMaxPolyVerts];
+  float hullY[supervins::ObjectRoi2D::kMaxPolyVerts];
+  constexpr float kTightPadPx = 4.0f;
+  const int hullN = supervins::buildConvexHullCCW(
+      projX, projY, projN, kTightPadPx, (float)cam.width, (float)cam.height, hullX, hullY);
+  if (hullN >= 3) {
+    const float q = std::isfinite(quotaFrac) ? std::clamp(quotaFrac, 0.30f, 0.95f) : 0.70f;
+    supervins::setObjectRoiPoly640(hullX, hullY, hullN, q, /*userExplicit=*/true, /*is3DBox=*/true, true);
+    sp_set_user_track_roi_poly(hullX, hullY, hullN, q, 1);
+  } else {
+    supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+    sp_set_user_track_roi_poly(nullptr, nullptr, 0, quotaFrac, 0);
+  }
+}
 
 inline Eigen::Matrix3d expSO3(const Eigen::Vector3d &w) {
   const double theta = w.norm();
@@ -349,7 +583,7 @@ constexpr int STEREO_LK_DEFAULT_LEVELS = 2;  // default maxLevel=2 (3 pyramid le
 void stereoWorkerLoop(VioState *st) {
   // Runs on BIG cluster (cpu3..6 on Fold5) during RaCo-C's HTP wait: 3-4x faster than LITTLE
   // cores while keeping vio-vis completely isolated on dedicated PRIME cpu7.
-  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG, "vio-stereo", -4);
+  supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_VIO, "vio-stereo", -4);
   for (;;) {
     cv::Mat g0, g1;
     {
@@ -475,12 +709,12 @@ void stereoWorkerLoop(VioState *st) {
 }
 
 void backendWorkerLoop(VioState *st) {
-  // Run single-threaded FastSchurLmSolver + FastMarginalizer on LITTLE efficiency cores
-  // (e.g. cpu0..2 Cortex-A510 on Fold5) at elevated nice -4 so ALL BIG_POOL cores stay
-  // completely free for vio-stereo, 2-World splat-lock, and loop matching.
-  const int little_cores = supervins::pinCurrentThreadToCluster(
-      supervins::CpuCluster::LITTLE, "vio-backend", -4);
-  (void)little_cores;
+  // Run single-threaded FastSchurLmSolver + FastMarginalizer + PersistentVioMap on the
+  // dedicated BIG_VIO cluster (e.g. Fold5 cpu5..6) completely isolated from es-proc/es-laser
+  // on BIG_LASER (cpu3..4), keeping PRIME cpu7 for vio-vis and LITTLE cpu0..2 for IMU/drains/loop.
+  const int big_cores = supervins::pinCurrentThreadToCluster(
+      supervins::CpuCluster::BIG_VIO, "vio-backend", -4);
+  (void)big_cores;
   if (st->est) {
     st->est->setCeresNumThreads(1);
   }
@@ -515,6 +749,15 @@ void backendWorkerLoop(VioState *st) {
       if (rc_before != last_reset_count) {
         last_reset_count = rc_before;
       }
+      if (st->pending_persistent_map_reset.exchange(false, std::memory_order_acq_rel)) {
+        if (st->persistent_map) st->persistent_map->reset();
+        st->est->clearLocalMapObservations();
+        st->local_map_size.store(0, std::memory_order_relaxed);
+        st->local_map_frozen.store(0, std::memory_order_relaxed);
+        st->local_map_hits.store(0, std::memory_order_relaxed);
+        st->local_map_active_inliers.store(0, std::memory_order_relaxed);
+        st->local_map_ba_locked.store(false, std::memory_order_relaxed);
+      }
 
       // Ensure 480 Hz IMU covers job.ts + current est->td (td may drift +1..2 ms between frames).
       const double need_imu_ts = job.ts + st->est->td;
@@ -534,6 +777,72 @@ void backendWorkerLoop(VioState *st) {
           st->tune_frames.push_back(VioState::RecordedFeatureFrame{job.ts, job.packet, job.cam0_readout_sec});
         }
       }
+
+      // Per-frame focus-compensated cam0 intrinsics (identity when cam0 is fixed-focus UW).
+      const supervins::CameraModel cam0_frame =
+          makeCam0Model(st->cfg, job.cam0_fx_sc, job.cam0_fy_sc, job.cam0_dcx, job.cam0_dcy);
+
+      // Persistent full-scan live landmark re-observation: match remembered W_vio 3D anchors
+      // that slid out of the 10-KF window earlier in the scan BEFORE solving this frame so
+      // FastSchurLM pulls the live window directly onto original zero-drift object landmarks.
+      int lm_active_inl = 0;
+      std::vector<std::pair<int, Eigen::Vector3d>> lm_inlier_raw_pw;
+      if (st->persistent_map &&
+          st->est->solver_flag.load(std::memory_order_relaxed) == Estimator::NON_LINEAR &&
+          job.raw_n >= supervins::PersistentVioMap::kMinInliersRoi &&
+          job.raw_kp.size() >= static_cast<size_t>(job.raw_n) * 2 &&
+          job.raw_desc.size() >= static_cast<size_t>(job.raw_n) * DESC_DIM) {
+        const int pidx = std::max(0, std::min(WINDOW_SIZE, st->est->frame_count));
+        Eigen::Matrix3d R_WI_pred = st->est->Rs[pidx];
+        Eigen::Vector3d p_IinW_pred = st->est->Ps[pidx];
+        {
+          std::lock_guard<std::mutex> plk(st->est->mPropagate);
+          if (std::isfinite(st->est->latest_time) &&
+              std::fabs(st->est->latest_time - (job.ts + st->est->td)) < 0.12 &&
+              st->est->latest_P.allFinite() && st->est->latest_Q.coeffs().allFinite()) {
+            R_WI_pred = st->est->latest_Q.toRotationMatrix();
+            p_IinW_pred = st->est->latest_P;
+          }
+        }
+        const Eigen::Matrix3d R_IC_pred = st->est->ric[0];
+        const Eigen::Vector3d t_IC_pred = st->est->tic[0];
+        if (R_WI_pred.allFinite() && p_IinW_pred.allFinite() &&
+            R_IC_pred.allFinite() && t_IC_pred.allFinite()) {
+          const Eigen::Matrix3d R_WC_pred = R_WI_pred * R_IC_pred;
+          const Eigen::Vector3d p_CinW_pred = p_IinW_pred + R_WI_pred * t_IC_pred;
+
+          std::unordered_set<int> active_fids_pre;
+          active_fids_pre.reserve(st->est->f_manager.feature.size() + 16);
+          for (const auto &f : st->est->f_manager.feature) {
+            active_fids_pre.insert(f.feature_id);
+          }
+
+          SplatObsFrame lm_obs;
+          const float *raw_cov_ptr = (job.raw_cov.size() == static_cast<size_t>(job.raw_n) * 3)
+                                         ? job.raw_cov.data()
+                                         : nullptr;
+          // Non-blocking QNN-HTP LighterGlue only (~6.7 ms): NEVER fall back to 460 ms CPU
+          // LoopMatcher on vio-opt. Returns -1 when HTP is briefly busy so PersistentVioMap retries next frame.
+          supervins::PersistentVioMap::LgMatchFn lg_fallback = nullptr;
+          if (sp_lightglue_ready()) {
+            lg_fallback = [](const float *kp0, const float *desc0, int n0,
+                             const float *kp1, const float *desc1, int n1,
+                             int *out_pairs, int max_pairs) -> int {
+              return sp_lightglue_try_match_scored(
+                  kp0, desc0, n0, kp1, desc1, n1, 0.12f, out_pairs, nullptr, max_pairs);
+            };
+          }
+          const auto mst = st->persistent_map->matchFrame(
+              job.ts, R_WC_pred, p_CinW_pred, cam0_frame, active_fids_pre,
+              job.raw_kp.data(), job.raw_desc.data(), raw_cov_ptr, job.raw_n, lm_obs,
+              &lm_inlier_raw_pw, lg_fallback);
+          if (mst.accepted) {
+            st->est->inputLocalMapObservations(std::move(lm_obs));
+            lm_active_inl = mst.pnp_inliers;
+          }
+        }
+      }
+      st->local_map_active_inliers.store(lm_active_inl, std::memory_order_relaxed);
 
       const auto t_opt0 = std::chrono::steady_clock::now();
       const double prev_before = st->est->prevTime;
@@ -615,104 +924,31 @@ void backendWorkerLoop(VioState *st) {
       // multi-frame reprojection outliers so VioSurfaceLaserCalibrator fits an unbiased surface.
       std::vector<float> landmarks_world_tmp;
       const double cam0_focal_px =
-          (st->cfg.fx > 50.0 && st->cfg.fy > 50.0) ? 0.5 * (st->cfg.fx + st->cfg.fy) : 450.0;
+          (cam0_frame.fx > 50.0 && cam0_frame.fy > 50.0) ? 0.5 * (cam0_frame.fx + cam0_frame.fy) : 450.0;
       std::vector<Eigen::Vector3d> obs_rays_scratch;
       obs_rays_scratch.reserve(WINDOW_SIZE + 1);
       if (is_init && R_WI_cur.allFinite() && p_IinW_cur.allFinite() &&
           R_IC_cur.allFinite() && t_IC_cur.allFinite()) {
         Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
         Eigen::Vector3d t_align = Eigen::Vector3d::Zero();
-        bool has_drift = false;
-        const splatlock::SplatLockEngine::AlignmentState splat_lm =
-            st->splat_lock ? st->splat_lock->getAlignmentState()
-                           : splatlock::SplatLockEngine::AlignmentState{};
-        if (splat_lm.is_locked) {
-          R_align = splat_lm.R_sv_active;
-          t_align = splat_lm.t_sv_active;
-          has_drift = true;
-        } else if (splat_lm.has_alignment) {
-          if (st->loop_closer && st->loop_closer->isEnabled()) {
-            const supervins::Drift4DoF drift = st->loop_closer->peekSmoothDrift();
-            if (drift.yaw != 0.0 || drift.t.squaredNorm() > 0.0) {
-              R_align = drift.R();
-              t_align = drift.t;
-            }
-            R_align = splat_lm.R_sv_base * R_align;
-            t_align = splat_lm.R_sv_base * t_align + splat_lm.t_sv_base;
-          } else {
-            R_align = splat_lm.R_sv_active;
-            t_align = splat_lm.t_sv_active;
-          }
-          has_drift = true;
-        } else if (st->loop_closer && st->loop_closer->isEnabled()) {
-          const supervins::Drift4DoF drift = st->loop_closer->peekSmoothDrift();
-          if (drift.yaw != 0.0 || drift.t.squaredNorm() > 0.0) {
-            R_align = drift.R();
-            t_align = drift.t;
-            has_drift = true;
-          }
-        }
+        const bool has_drift = computeDisplayAlign(st, R_align, t_align);
 
-        // Project 3D Scan Box into canonical 640x480 cam0 frame for RaCo-C object feature quota.
+        // Keep the oriented 3D Scan Box snapshot ready for true 3D landmark gating & PersistentVioMap
+        // classification. (The 2D silhouette ROI for RaCo/XFeat is updated on vio-vis at the exact
+        // current frame timestamp via nativeVioUpdateScanBoxRoiAt, so vio-backend must not overwrite
+        // it with frame N-1's stale pose.)
+        supervins::ObjectBox3D box3d{};
         {
           VioState::ObjectScanBox3D box;
           {
             std::lock_guard<std::mutex> blk(st->obj_box_mtx);
             box = st->obj_box;
           }
-          if (!box.active || box.hx <= 1e-4 || box.hy <= 1e-4 || box.hz <= 1e-4) {
-            supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
-          } else {
-            supervins::CameraModel cam;
-            cam.fx = st->cfg.fx; cam.fy = st->cfg.fy; cam.cx = st->cfg.cx; cam.cy = st->cfg.cy;
-            cam.k1 = st->cfg.k1; cam.k2 = st->cfg.k2; cam.p1 = st->cfg.p1; cam.p2 = st->cfg.p2;
-            cam.width = st->cfg.width > 0 ? st->cfg.width : 640;
-            cam.height = st->cfg.height > 0 ? st->cfg.height : 480;
-            const Eigen::Matrix3d R_WC_disp = R_align * (R_WI_cur * R_IC_cur);
-            const Eigen::Vector3d p_CinW_disp = R_align * (p_IinW_cur + R_WI_cur * t_IC_cur) + t_align;
-            const double cy = std::cos(box.yaw), sy = std::sin(box.yaw);
-            const Eigen::Vector3d center(box.wx, box.wy, box.wz);
-            float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
-            int visPts = 0;
-            auto projLocal = [&](double lx, double ly, double lz) {
-              const Eigen::Vector3d pw(
-                  center.x() + cy * lx - sy * ly,
-                  center.y() + sy * lx + cy * ly,
-                  center.z() + lz);
-              const Eigen::Vector3d pc = R_WC_disp.transpose() * (pw - p_CinW_disp);
-              if (pc.z() <= 0.06) return;
-              cv::Point2f uv;
-              if (!cam.project(pc, uv)) return;
-              if (uv.x < -64.0f || uv.x > float(cam.width + 64) ||
-                  uv.y < -64.0f || uv.y > float(cam.height + 64)) return;
-              minX = std::min(minX, uv.x);
-              minY = std::min(minY, uv.y);
-              maxX = std::max(maxX, uv.x);
-              maxY = std::max(maxY, uv.y);
-              ++visPts;
-            };
-            for (int sx = -1; sx <= 1; sx += 2) {
-              for (int syi = -1; syi <= 1; syi += 2) {
-                for (int sz = -1; sz <= 1; sz += 2) {
-                  projLocal(sx * box.hx, syi * box.hy, sz * box.hz);
-                }
-              }
-            }
-            projLocal(0.0, 0.0, 0.0);
-            projLocal(box.hx, 0.0, 0.0); projLocal(-box.hx, 0.0, 0.0);
-            projLocal(0.0, box.hy, 0.0); projLocal(0.0, -box.hy, 0.0);
-            projLocal(0.0, 0.0, box.hz); projLocal(0.0, 0.0, -box.hz);
-            if (visPts >= 2) {
-              constexpr float kPadPx = 14.0f;
-              const float x0 = std::clamp(minX - kPadPx, 0.0f, float(cam.width - 1));
-              const float y0 = std::clamp(minY - kPadPx, 0.0f, float(cam.height - 1));
-              const float x1 = std::clamp(maxX + kPadPx, 0.0f, float(cam.width - 1));
-              const float y1 = std::clamp(maxY + kPadPx, 0.0f, float(cam.height - 1));
-              supervins::setObjectRoi640(x0, y0, x1, y1, (x1 - x0 >= 12.0f && y1 - y0 >= 12.0f));
-            } else {
-              supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
-            }
-          }
+          box3d = toObjectBox3D(box);
+        }
+        std::vector<std::pair<int, int8_t>> backend_gate_entries;
+        if (box3d.active) {
+          backend_gate_entries.reserve(st->est->f_manager.feature.size());
         }
         supervins::LandmarkQualityConfig lm_cfg;
         lm_cfg.min_obs = 4;
@@ -729,7 +965,29 @@ void backendWorkerLoop(VioState *st) {
         };
         std::vector<ScoredLandmark> scored;
         scored.reserve(st->est->f_manager.feature.size());
+
+        // Also ingest every converged multi-view landmark into PersistentVioMap (in raw W_vio)
+        // in the exact same pass so zero extra evaluateMultiViewLandmark work is performed.
+        std::unordered_set<int> active_fids_post;
+        std::vector<supervins::PersistentVioMap::IngestCandidate> ingest_cands;
+        std::unordered_map<int, size_t> fid_to_track_idx;
+        const Eigen::Vector3d p_CinW_cur_raw = p_IinW_cur + R_WI_cur * t_IC_cur;
+        const supervins::CameraModel &cam_ingest = cam0_frame;
+        const auto roi_ingest = supervins::getObjectRoi640();
+        if (st->persistent_map) {
+          active_fids_post.reserve(st->est->f_manager.feature.size() + 16);
+          ingest_cands.reserve(st->est->f_manager.feature.size());
+          const size_t nt_ing = std::min({job.t_ids.size(), job.t_kp.size(), job.t_desc.size()});
+          fid_to_track_idx.reserve(nt_ing + 16);
+          for (size_t ti = 0; ti < nt_ing; ++ti) {
+            if (job.t_desc[ti].size() == static_cast<size_t>(DESC_DIM)) {
+              fid_to_track_idx[job.t_ids[ti]] = ti;
+            }
+          }
+        }
+
         for (const auto &f : st->est->f_manager.feature) {
+          if (st->persistent_map) active_fids_post.insert(f.feature_id);
           if (f.solve_flag != 1) continue;
           if (static_cast<int>(f.feature_per_frame.size()) < lm_cfg.min_obs_high_parallax) continue;
           obs_rays_scratch.clear();
@@ -740,12 +998,80 @@ void backendWorkerLoop(VioState *st) {
               f.start_frame, idx, f.estimated_depth, obs_rays_scratch,
               st->est->Rs, st->est->Ps, R_IC_cur, t_IC_cur, lm_cfg);
           if (!q.ok) continue;
-          Eigen::Vector3d p_w = q.p_w;
+          Eigen::Vector3d p_w_disp = q.p_w;
           if (has_drift) {
-            p_w = R_align * p_w + t_align;
+            p_w_disp = R_align * p_w_disp + t_align;
           }
-          if (!p_w.allFinite()) continue;
-          scored.push_back(ScoredLandmark{q.quality_score, p_w.cast<float>()});
+          const bool in_box_3d = box3d.active && p_w_disp.allFinite() &&
+              box3d.containsWorld3D(p_w_disp.x(), p_w_disp.y(), p_w_disp.z(), 0.015);
+          if (box3d.active && p_w_disp.allFinite()) {
+            backend_gate_entries.emplace_back(f.feature_id, in_box_3d ? int8_t(1) : int8_t(-1));
+          }
+          if (st->persistent_map && q.p_w.allFinite()) {
+            auto it_ti = fid_to_track_idx.find(f.feature_id);
+            if (it_ti != fid_to_track_idx.end()) {
+              const size_t ti = it_ti->second;
+              const Eigen::Vector3d p_cam_now =
+                  R_IC_cur.transpose() * (R_WI_cur.transpose() * (q.p_w - p_IinW_cur) - t_IC_cur);
+              cv::Point2f uv_chk;
+              if (p_cam_now.allFinite() &&
+                  p_cam_now.z() >= supervins::PersistentVioMap::kMinDepthM &&
+                  p_cam_now.z() <= supervins::PersistentVioMap::kMaxDepthM &&
+                  cam_ingest.project(p_cam_now, uv_chk)) {
+                const float du = uv_chk.x - job.t_kp[ti].x;
+                const float dv = uv_chk.y - job.t_kp[ti].y;
+                if (du * du + dv * dv <= 12.25f) { // <= 3.5 px
+                  supervins::PersistentVioMap::IngestCandidate ic;
+                  ic.fid = f.feature_id;
+                  ic.p_w = q.p_w;
+                  ic.view_dir = q.p_w - p_CinW_cur_raw;
+                  ic.desc = job.t_desc[ti].data();
+                  if (ti < job.t_cov.size()) {
+                    ic.cov_xx = job.t_cov[ti].x();
+                    ic.cov_xy = job.t_cov[ti].y();
+                    ic.cov_yy = job.t_cov[ti].z();
+                  }
+                  ic.quality_score = q.quality_score;
+                  ic.in_roi = box3d.active
+                      ? in_box_3d
+                      : (roi_ingest.active && roi_ingest.contains(job.t_kp[ti].x, job.t_kp[ti].y));
+                  ingest_cands.push_back(ic);
+                }
+              }
+            }
+          }
+          if (!p_w_disp.allFinite()) continue;
+          scored.push_back(ScoredLandmark{q.quality_score, p_w_disp.cast<float>()});
+        }
+        supervins::updateBackendTrack3DGate(std::move(backend_gate_entries), box3d.active);
+        if (st->persistent_map) {
+          st->persistent_map->ingestFromWindow(job.ts, active_fids_post, ingest_cands);
+          const auto mt = st->persistent_map->telemetry();
+          st->local_map_size.store(mt.total_landmarks, std::memory_order_relaxed);
+          st->local_map_frozen.store(mt.frozen_landmarks, std::memory_order_relaxed);
+          st->local_map_hits.store(mt.total_hits, std::memory_order_relaxed);
+          // Supplement sliding-window landmarks with converged PersistentVioMap frustum landmarks
+          // (in the same drift-aligned W_loop/W_splat frame) so slow desk sweeps never drop to lm=0!
+          if (scored.size() < 128 && mt.total_landmarks > 0) {
+            std::vector<Eigen::Vector3d> map_pw;
+            const Eigen::Matrix3d R_WC_cur_raw = R_WI_cur * R_IC_cur;
+            const int n_sup = st->persistent_map->copyFrustumLandmarks(
+                R_WC_cur_raw, p_CinW_cur_raw, 0.10, 0.72, 160, map_pw);
+            const size_t base_scored = scored.size();
+            for (int mi = 0; mi < n_sup; ++mi) {
+              Eigen::Vector3d pw = map_pw[static_cast<size_t>(mi)];
+              if (has_drift) pw = R_align * pw + t_align;
+              if (!pw.allFinite()) continue;
+              const Eigen::Vector3f pf = pw.cast<float>();
+              bool dup = false;
+              for (size_t si = 0; si < base_scored; ++si) {
+                if ((scored[si].p_w - pf).squaredNorm() < 1.0e-4f) { dup = true; break; }
+              }
+              if (!dup) {
+                scored.push_back(ScoredLandmark{0.5, pf});
+              }
+            }
+          }
         }
         constexpr size_t MAX_LANDMARKS = 256;
         if (scored.size() > MAX_LANDMARKS) {
@@ -840,49 +1166,30 @@ void backendWorkerLoop(VioState *st) {
           st->backend_queue.clear();
         }
         st->backend_space_cv.notify_all();
-        if (st->splat_lock) {
-          st->splat_lock->onVioReboot(new_epoch);
+        if (st->persistent_map) {
+          st->persistent_map->reset();
+          st->local_map_size.store(0, std::memory_order_relaxed);
+          st->local_map_frozen.store(0, std::memory_order_relaxed);
+          st->local_map_hits.store(0, std::memory_order_relaxed);
+          st->local_map_active_inliers.store(0, std::memory_order_relaxed);
+          st->local_map_ba_locked.store(false, std::memory_order_relaxed);
         }
+        st->est->clearLocalMapObservations();
         if (st->loop_closer) {
           __android_log_print(ANDROID_LOG_WARN, VTAG,
-                              "SuperVINS reboot/reset detected (epoch=%u, est_reset=%d); resetting VioLoopCloser & SplatLock",
+                              "SuperVINS reboot/reset detected (epoch=%u, est_reset=%d); resetting VioLoopCloser & PersistentMap",
                               new_epoch, est_reset ? 1 : 0);
           st->loop_closer->reset();
         }
         continue;
       }
 
-      // 2-World Gaussian Splat Lock: feed latest live RACO-C frame + raw VIO pose (non-blocking)
-      const bool splat_lock_active = (st->splat_lock && st->splat_lock->isActive());
-      if (is_init && splat_lock_active && R_WI_cur.allFinite() && p_IinW_cur.allFinite() && job.raw_n >= 20) {
-        const Eigen::Vector3d p_CinW_cur = p_IinW_cur + R_WI_cur * t_IC_cur;
-        if (R_WC_cur.allFinite() && p_CinW_cur.allFinite()) {
-          const uint32_t cur_ep = st->reboot_epoch_.load(std::memory_order_acquire);
-          const uint8_t *gray_ptr =
-              (!job.raw_gray.empty() && job.raw_gray.isContinuous() &&
-               job.raw_gray.rows == splatlock::SplatLockEngine::kH &&
-               job.raw_gray.cols == splatlock::SplatLockEngine::kW)
-                  ? job.raw_gray.data
-                  : nullptr;
-          st->splat_lock->submitLiveFrame(
-              job.ts, cur_ep, R_WC_cur, p_CinW_cur,
-              job.raw_kp.data(), job.raw_desc.data(),
-              (job.raw_cov.size() == (size_t)job.raw_n * 3) ? job.raw_cov.data() : nullptr,
-              job.raw_n, gray_ptr);
-        }
-      }
-
-      // Universal Virtual-Anchor Loop Closure: ALWAYS active (including in 2-World mode!).
-      // Keyframes captured while 2-World is actively locked in Ceres are tagged `is_fixed_anchor = true`
-      // so PoseGraph4DoF pins them at zero drift and unlocked pre-lock / backside dropout segments
-      // close cleanly onto them without ever competing with active SplatLandmarkReprojFactors.
+      // Universal Virtual-Anchor Loop Closure: saves 5 cm RaCo-C + XFeat keyframes for
+      // live 4-DoF loop closure, Pre-Scan 6-DoF BA Lock, and post-scan Global BA.
       if (is_init && st->loop_closer && R_WI_cur.allFinite() && p_IinW_cur.allFinite()) {
         const Eigen::Vector3d p_CinW_cur = p_IinW_cur + R_WI_cur * t_IC_cur;
         if (st->loop_closer->shouldSnapshot(p_CinW_cur, R_WC_cur, job.ts)) {
-          supervins::CameraModel cam;
-          cam.fx = st->cfg.fx; cam.fy = st->cfg.fy; cam.cx = st->cfg.cx; cam.cy = st->cfg.cy;
-          cam.k1 = st->cfg.k1; cam.k2 = st->cfg.k2; cam.p1 = st->cfg.p1; cam.p2 = st->cfg.p2;
-          cam.width = st->cfg.width; cam.height = st->cfg.height;
+          const supervins::CameraModel &cam = cam0_frame;
 
           // Two-tier 3D anchor quality inside VioLoopCloser keyframes:
           //  - quality = 1: standard SuperVINS solved depth (`size >= 3 || hasStereoObservation()`)
@@ -932,6 +1239,55 @@ void backendWorkerLoop(VioState *st) {
             fid_to_p3d[f.feature_id] = LoopAnchor3d{p_cam_cur.cast<float>(), qtier};
           }
 
+          // Enrich freshly born stereo features (e.g., on kf 0..2 before 3-frame parallax)
+          // using closed-form cam0-cam1 triangulation (quality = 1; multi-view calibration
+          // export still strictly requires quality == 2).
+          if (st->stereo_active && job.stereo_obs > 0) {
+            const Eigen::Matrix3d R_IC1_cur = st->est->ric[1];
+            const Eigen::Vector3d t_IC1_cur = st->est->tic[1];
+            if (R_IC1_cur.allFinite() && t_IC1_cur.allFinite()) {
+              const Eigen::Matrix3d R_c1_c0 = R_IC1_cur.transpose() * R_IC_cur;
+              const Eigen::Vector3d t_c1_c0 = R_IC1_cur.transpose() * (t_IC_cur - t_IC1_cur);
+              if (t_c1_c0.norm() > 0.004) {
+                for (const auto &pkv : job.packet) {
+                  if (pkv.second.size() < 2) continue;
+                  if (fid_to_p3d.find(pkv.first) != fid_to_p3d.end()) continue;
+                  const Eigen::Matrix<double, 10, 1> *o0 = nullptr;
+                  const Eigen::Matrix<double, 10, 1> *o1 = nullptr;
+                  for (const auto &co : pkv.second) {
+                    if (co.first == 0) o0 = &co.second;
+                    else if (co.first == 1) o1 = &co.second;
+                  }
+                  if (!o0 || !o1) continue;
+                  const Eigen::Vector3d r0((*o0)(0), (*o0)(1), 1.0);
+                  const Eigen::Vector3d r1((*o1)(0), (*o1)(1), 1.0);
+                  const Eigen::Vector3d a = R_c1_c0 * r0;
+                  const Eigen::Vector3d u = a.cross(r1);
+                  const double uu = u.squaredNorm();
+                  if (uu < 1e-10) continue;
+                  const double z0 = -u.dot(t_c1_c0.cross(r1)) / uu;
+                  if (!std::isfinite(z0) || z0 < 0.10 || z0 > 0.85) continue;
+                  const Eigen::Vector3d p_c1 = z0 * a + t_c1_c0;
+                  if (!p_c1.allFinite() || p_c1.z() <= 0.08) continue;
+                  const double e1_px = std::hypot(p_c1.x() / p_c1.z() - r1.x(),
+                                                  p_c1.y() / p_c1.z() - r1.y()) * cam0_focal_px;
+                  if (std::isfinite(e1_px) && e1_px <= 1.8) {
+                    fid_to_p3d[pkv.first] = LoopAnchor3d{(z0 * r0).cast<float>(), 1};
+                  }
+                }
+              }
+            }
+          }
+
+          const auto roi_kf = supervins::getObjectRoi640();
+          const supervins::ObjectBox3D box3d_kf = supervins::getGlobalObjectBox3D();
+          Eigen::Matrix3d R_align_kf = Eigen::Matrix3d::Identity();
+          Eigen::Vector3d t_align_kf = Eigen::Vector3d::Zero();
+          if (box3d_kf.active) {
+            computeDisplayAlign(st, R_align_kf, t_align_kf);
+          }
+          const Eigen::Matrix3d R_WC_disp_kf = R_align_kf * R_WC_cur;
+          const Eigen::Vector3d p_CinW_disp_kf = R_align_kf * p_CinW_cur + t_align_kf;
           supervins::VirtualAnchorKeyframe kf;
           kf.ts = job.ts;
           kf.p_IinW_vio = p_IinW_cur;
@@ -940,19 +1296,13 @@ void backendWorkerLoop(VioState *st) {
           kf.R_WC_vio = R_WC_cur;
           kf.R_IC = R_IC_cur;
           kf.t_IC = t_IC_cur;
-          const splatlock::SplatLockEngine::AlignmentState kf_splat =
-              (splat_lock_active && st->splat_lock)
-                  ? st->splat_lock->getAlignmentState()
-                  : splatlock::SplatLockEngine::AlignmentState{};
-          kf.is_fixed_anchor = (splat_lock_active && kf_splat.is_locked);
-          if (kf.is_fixed_anchor) {
-            kf.anchor_drift.yaw = kf_splat.cw_yaw;
-            kf.anchor_drift.t = kf_splat.cw_t;
-          }
+          kf.roi_active = box3d_kf.active || roi_kf.active;
+          kf.is_fixed_anchor = false;
           kf.kp.reserve((size_t)supervins::LOOP_MAX_KF_KP * 2);
           kf.un.reserve((size_t)supervins::LOOP_MAX_KF_KP * 2);
           kf.cov.reserve((size_t)supervins::LOOP_MAX_KF_KP * 3);
           kf.desc.reserve((size_t)supervins::LOOP_MAX_KF_KP * supervins::LOOP_DESC_DIM);
+          kf.in_roi.reserve((size_t)supervins::LOOP_MAX_KF_KP);
           kf.has_3d.reserve((size_t)supervins::LOOP_MAX_KF_KP);
           kf.p3d_cam.reserve((size_t)supervins::LOOP_MAX_KF_KP);
 
@@ -980,18 +1330,53 @@ void backendWorkerLoop(VioState *st) {
               kf.cov.push_back(0.0f); kf.cov.push_back(0.0f); kf.cov.push_back(0.0f);
             }
             kf.desc.insert(kf.desc.end(), job.t_desc[i].begin(), job.t_desc[i].end());
+            uint8_t in_r_flag = 0u;
+            if (box3d_kf.active) {
+              const Eigen::Vector3d pw_d = R_WC_disp_kf * it3->second.p_cam.cast<double>() + p_CinW_disp_kf;
+              in_r_flag = (pw_d.allFinite() && box3d_kf.containsWorld3D(pw_d.x(), pw_d.y(), pw_d.z(), 0.015)) ? 1u : 0u;
+            } else if (roi_kf.active && roi_kf.contains(job.t_kp[i].x, job.t_kp[i].y)) {
+              in_r_flag = 1u;
+            }
+            kf.in_roi.push_back(in_r_flag);
             kf.has_3d.push_back(it3->second.quality);
             kf.p3d_cam.push_back(it3->second.p_cam);
             kf.n_kp++;
             kf.n_3d++;
           }
 
+          // Map PoseLib-verified PersistentVioMap inliers by raw detection index so revisited
+          // on-object RaCo-C keypoints inherit converged 3D depth in VirtualAnchorKeyframe.
+          std::unordered_map<int, Eigen::Vector3d> raw_idx_to_pw;
+          if (!lm_inlier_raw_pw.empty()) {
+            raw_idx_to_pw.reserve(lm_inlier_raw_pw.size() * 2);
+            for (const auto &pr : lm_inlier_raw_pw) {
+              raw_idx_to_pw[pr.first] = pr.second;
+            }
+          }
+
+          // Prioritize in-ROI raw keypoints first (keeping RaCo-C score order within each group)
+          // so LOOP_MAX_KF_KP=280 never drops object features in favor of background clutter.
+          std::vector<int> raw_order;
+          raw_order.reserve(static_cast<size_t>(std::max(0, job.raw_n)));
+          if (roi_kf.active && job.raw_n > 0) {
+            for (int i = 0; i < job.raw_n; ++i) {
+              if (roi_kf.contains(job.raw_kp[i * 2], job.raw_kp[i * 2 + 1])) raw_order.push_back(i);
+            }
+            for (int i = 0; i < job.raw_n; ++i) {
+              if (!roi_kf.contains(job.raw_kp[i * 2], job.raw_kp[i * 2 + 1])) raw_order.push_back(i);
+            }
+          } else {
+            for (int i = 0; i < job.raw_n; ++i) raw_order.push_back(i);
+          }
+
+          const int n_tracked_kp = kf.n_kp;
           const bool have_raw_cov = (job.raw_cov.size() == (size_t)job.raw_n * 3);
-          for (int i = 0; i < job.raw_n && kf.n_kp < supervins::LOOP_MAX_KF_KP; ++i) {
+          for (int i : raw_order) {
+            if (kf.n_kp >= supervins::LOOP_MAX_KF_KP) break;
             const float ux = job.raw_kp[i * 2];
             const float uy = job.raw_kp[i * 2 + 1];
             bool dup = false;
-            for (int k = 0; k < kf.n_3d; ++k) {
+            for (int k = 0; k < n_tracked_kp; ++k) {
               const float dx = ux - kf.kp[k * 2];
               const float dy = uy - kf.kp[k * 2 + 1];
               if (dx * dx + dy * dy < 36.0f) { dup = true; break; }
@@ -1011,9 +1396,80 @@ void backendWorkerLoop(VioState *st) {
             }
             const float *dptr = job.raw_desc.data() + (size_t)i * DESC_DIM;
             kf.desc.insert(kf.desc.end(), dptr, dptr + DESC_DIM);
-            kf.has_3d.push_back(0);
-            kf.p3d_cam.emplace_back(0.0f, 0.0f, 0.0f);
+
+            uint8_t raw_h3d = 0;
+            Eigen::Vector3f raw_p3(0.0f, 0.0f, 0.0f);
+            bool raw_have_3d_world = false;
+            Eigen::Vector3d raw_pw_disp = Eigen::Vector3d::Zero();
+            auto it_lm = raw_idx_to_pw.find(i);
+            if (it_lm != raw_idx_to_pw.end() && it_lm->second.allFinite()) {
+              const Eigen::Vector3d p_cam_lm = R_WC_cur.transpose() * (it_lm->second - p_CinW_cur);
+              cv::Point2f lm_proj;
+              if (p_cam_lm.allFinite() && p_cam_lm.z() >= 0.08 && p_cam_lm.z() <= 1.80 &&
+                  cam.project(p_cam_lm, lm_proj)) {
+                const float dux = lm_proj.x - ux;
+                const float duy = lm_proj.y - uy;
+                if (dux * dux + duy * duy <= 6.25f) {  // <= 2.5 px
+                  raw_h3d = 1;
+                  raw_p3 = p_cam_lm.cast<float>();
+                  raw_pw_disp = R_align_kf * it_lm->second + t_align_kf;
+                  raw_have_3d_world = raw_pw_disp.allFinite();
+                  kf.n_3d++;
+                }
+              }
+            }
+            uint8_t raw_in_r = 0u;
+            if (box3d_kf.active && raw_have_3d_world) {
+              raw_in_r = box3d_kf.containsWorld3D(raw_pw_disp.x(), raw_pw_disp.y(), raw_pw_disp.z(), 0.015) ? 1u : 0u;
+            } else if (roi_kf.active && roi_kf.contains(ux, uy)) {
+              raw_in_r = 1u;
+            }
+            kf.in_roi.push_back(raw_in_r);
+            kf.has_3d.push_back(raw_h3d);
+            kf.p3d_cam.push_back(raw_p3);
             kf.n_kp++;
+          }
+
+          // Extract compact 15x15 bilinear-centered 960x720 grayscale patches around every
+          // keypoint (< 0.2 ms, runs only on 5 cm / 10 deg keyframes) so 6-DoF Global BA can
+          // overcome RaCo-C 384x288 quantization via multi-view photometric alignment.
+          if (kf.n_kp > 0 && !job.gray0_hi.empty() && job.gray0_hi.type() == CV_8UC1 &&
+              st->cfg.width > 0 && st->cfg.height > 0 &&
+              job.gray0_hi.cols * st->cfg.height == job.gray0_hi.rows * st->cfg.width) {
+            const float pscale =
+                static_cast<float>(job.gray0_hi.cols) / static_cast<float>(st->cfg.width);
+            if (pscale >= 0.5f && std::isfinite(pscale)) {
+              constexpr size_t kPA = static_cast<size_t>(supervins::OfflineGlobalRacoBa::kPatchArea);
+              kf.patch_scale = pscale;
+              kf.patches.assign(static_cast<size_t>(kf.n_kp) * kPA, 0u);
+              kf.patch_valid.assign(static_cast<size_t>(kf.n_kp), 0u);
+              for (int k = 0; k < kf.n_kp; ++k) {
+                uint8_t *dst = kf.patches.data() + static_cast<size_t>(k) * kPA;
+                if (extractPatch15x15(job.gray0_hi,
+                                      kf.kp[static_cast<size_t>(k) * 2],
+                                      kf.kp[static_cast<size_t>(k) * 2 + 1],
+                                      pscale, dst)) {
+                  kf.patch_valid[static_cast<size_t>(k)] = 1u;
+                }
+              }
+            }
+          }
+
+          // Couple calibrated millimeter laser depths onto every keyframe 3D point (< 0.05 ms via
+          // Estimator's sorted LaserScanFrame index) so Global BA pins metric scale to the laser!
+          if (kf.n_kp > 0 && st->est) {
+            std::vector<Eigen::Vector3d> kf_pts_w(
+                static_cast<size_t>(kf.n_kp),
+                Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0));
+            for (int k = 0; k < kf.n_kp; ++k) {
+              if (k < static_cast<int>(kf.has_3d.size()) && kf.has_3d[k] != 0 &&
+                  k < static_cast<int>(kf.p3d_cam.size()) && kf.p3d_cam[k].allFinite() &&
+                  kf.p3d_cam[k].z() >= 0.06f && kf.p3d_cam[k].z() <= 2.50f) {
+                kf_pts_w[static_cast<size_t>(k)] =
+                    R_WC_cur * kf.p3d_cam[k].cast<double>() + p_CinW_cur;
+              }
+            }
+            st->est->queryWindowLaserDepthsForWorldPts(R_WC_cur, p_CinW_cur, kf_pts_w, kf.laser_z_m);
           }
 
           st->loop_closer->submitKeyframe(std::move(kf));
@@ -1021,34 +1477,57 @@ void backendWorkerLoop(VioState *st) {
       }
 
       if (st->processed_frames % 60 == 0) {
-        char st_detail[192];
+        char st_detail[240];
+        const bool log_c0_corr = (std::fabs(job.cam0_fx_sc - 1.0) > 1e-4 ||
+                                  std::fabs(job.cam0_dcx) > 0.05 || std::fabs(job.cam0_dcy) > 0.05);
         if (job.st_omega_skip) {
           std::snprintf(st_detail, sizeof(st_detail), "(omegaSkip)");
         } else if (st->stereo_active) {
           if (job.st_has_epi_med) {
             std::snprintf(st_detail, sizeof(st_detail),
-                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d epiMed=%+.1fpx fx=%.3f dc=%+.1f,%+.1f)",
+                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d epiMed=%+.1fpx fx=%.3f dc=%+.1f,%+.1f%s)",
                           job.st_fov, job.st_vel, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
-                          job.st_epi_med, job.st_cam1_fx_sc, job.st_cam1_dcx, job.st_cam1_dcy);
+                          job.st_epi_med,
+                          log_c0_corr ? job.cam0_fx_sc : job.st_cam1_fx_sc,
+                          log_c0_corr ? job.cam0_dcx : job.st_cam1_dcx,
+                          log_c0_corr ? job.cam0_dcy : job.st_cam1_dcy,
+                          log_c0_corr ? " c0K(D)" : "");
           } else {
             std::snprintf(st_detail, sizeof(st_detail),
-                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d fx=%.3f dc=%+.1f,%+.1f)",
+                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d fx=%.3f dc=%+.1f,%+.1f%s)",
                           job.st_fov, job.st_vel, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
-                          job.st_cam1_fx_sc, job.st_cam1_dcx, job.st_cam1_dcy);
+                          log_c0_corr ? job.cam0_fx_sc : job.st_cam1_fx_sc,
+                          log_c0_corr ? job.cam0_dcx : job.st_cam1_dcx,
+                          log_c0_corr ? job.cam0_dcy : job.st_cam1_dcy,
+                          log_c0_corr ? " c0K(D)" : "");
           }
+        } else if (log_c0_corr) {
+          std::snprintf(st_detail, sizeof(st_detail), "(c0K(D) fx=%.3f dc=%+.1f,%+.1f)",
+                        job.cam0_fx_sc, job.cam0_dcx, job.cam0_dcy);
         } else {
           st_detail[0] = '\0';
         }
+        const auto lm_tel = st->persistent_map ? st->persistent_map->telemetry()
+                                               : supervins::PersistentVioMap::Telemetry{};
         __android_log_print(
             ANDROID_LOG_INFO, VTAG,
-            "SuperVINS frame=%u init=%d fc=%d tracks=%d/%d stereoObs=%d%s laserF=%d splatF=%d(%df) zupt=%d "
+            "SuperVINS frame=%u init=%d fc=%d tracks=%d/%d stereoObs=%d%s laserF=%d "
+            "locMap=%d(f%d ba=%d hits=%d lg=%d/%d inl=%d fac=%d/%df %.2fms) zupt=%d "
             "track=%.1fms st=%.1fms opt=%.1fms(ceres=%.1f+marg=%.1f) td=%.4fs p=(%.3f,%.3f,%.3f) |v|=%.3f",
             st->processed_frames, is_init ? 1 : 0, st->est->frame_count,
             job.tracked_cnt, job.total_cnt,
             job.stereo_obs, st_detail,
             st->est->last_laser_factors_,
-            st->est->last_splat_factors_,
-            st->est->last_splat_frames_,
+            lm_tel.total_landmarks,
+            lm_tel.frozen_landmarks,
+            lm_tel.ba_locked ? lm_tel.ba_landmarks : 0,
+            lm_tel.total_hits,
+            lm_tel.lg_fallback_hits,
+            lm_tel.lg_fallback_calls,
+            st->local_map_active_inliers.load(std::memory_order_relaxed),
+            st->est->last_local_map_factors_,
+            st->est->last_local_map_frames_,
+            lm_tel.avg_match_ms,
             st->est->last_zupt_count_,
             st->avg_track_ms, st->avg_stereo_ms, st->avg_opt_ms,
             st->avg_ceres_ms, st->avg_marg_ms,
@@ -1163,9 +1642,10 @@ bool loadImuBiasPrior(
 }
 
 bool buildSystem(VioState *st, const std::string &config_dir) {
-  // vio-stereo runs on BIG_POOL (3 cores on Fold5) rather than a single PRIME core, so allow 2
-  // OpenCV worker threads when >= 2 BIG cores exist to halve 960x720 remap/pyramid latency.
-  const int cv_target_threads = (supervins::cachedCpuTopology().big.size() >= 2) ? 2 : 1;
+  // Keep OpenCV's internal thread pool single-threaded so it never spawns unpinned nice-0 worker
+  // threads on slow LITTLE cores; ParallelPyrLkPool drives 3 dedicated BIG-core workers at nice -6
+  // alongside PRIME vio-vis for bit-exact, straggler-free mono & stereo PyrLK.
+  const int cv_target_threads = 1;
   const int prev_cv_threads = cv::getNumThreads();
   if (prev_cv_threads != cv_target_threads) {
     cv::setNumThreads(cv_target_threads);
@@ -1215,69 +1695,11 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
   st->frontend.reset(cam);
   st->loop_closer = std::make_unique<supervins::VioLoopCloser>(
       sp_loop_lightglue_match, sp_loop_lightglue_ready, cfg.fx);
-  {
-    splatlock::CameraModel640 sl_cam;
-    sl_cam.fx = cfg.fx; sl_cam.fy = cfg.fy;
-    sl_cam.cx = cfg.cx; sl_cam.cy = cfg.cy;
-    sl_cam.k1 = cfg.k1; sl_cam.k2 = cfg.k2;
-    sl_cam.p1 = cfg.p1; sl_cam.p2 = cfg.p2;
-    st->splat_lock = std::make_unique<splatlock::SplatLockEngine>(sl_cam);
-  }
+  st->persistent_map = std::make_unique<supervins::PersistentVioMap>();
   supervins::setTrackCaps(cfg.max_cnt, (float)cfg.min_dist);
   supervins::setRansacThresholdPx((float)cfg.ransac_reproj_px);
   sp_lightglue_set_vio_threshold(cfg.matcher_threshold);
   st->est = std::move(est);
-  if (st->splat_lock && st->est) {
-    st->splat_lock->setTightCouplingCallbacks(
-        [st](splatlock::SplatLockEngine::TightObsBatch &&batch) {
-          if (st->shutting_down.load(std::memory_order_acquire) || !st->est) return;
-          SplatObsFrame sf;
-          sf.ts = batch.ts;
-          sf.anchor_epoch = batch.anchor_epoch;
-          sf.is_klt = batch.is_klt;
-          sf.source_kind = batch.source_kind;
-          sf.reproj_px = batch.reproj_px;
-          sf.obs.reserve(batch.obs.size());
-          for (const auto &o : batch.obs) {
-            sf.obs.push_back(SplatLandmarkObs{
-                o.p_w_vio, o.uv_norm, double(o.cov_xx), double(o.cov_xy), double(o.cov_yy)});
-          }
-          st->est->inputSplatObservations(std::move(sf));
-        },
-        [st]() {
-          if (st->shutting_down.load(std::memory_order_acquire) || !st->est) return;
-          st->est->clearSplatObservations();
-        });
-    st->splat_lock->setCrossWorldLoopCallback(
-        [st](const splatlock::SplatLockEngine::CrossWorldLoopEvent &ev) {
-          if (st->shutting_down.load(std::memory_order_acquire) || !st->loop_closer) return;
-          Eigen::Matrix3d R_IC_snap;
-          Eigen::Vector3d t_IC_snap;
-          double commit_ts = ev.ts;
-          {
-            std::lock_guard<std::mutex> slk(st->state_mtx);
-            R_IC_snap = st->R_IC;
-            t_IC_snap = st->t_IC;
-            if (st->pose_cam_ts > commit_ts) commit_ts = st->pose_cam_ts;
-          }
-          const Eigen::Matrix3d R_WI_raw = ev.R_WC_raw * R_IC_snap.transpose();
-          const Eigen::Vector3d p_IinW_raw = ev.p_CinW_raw - R_WI_raw * t_IC_snap;
-          supervins::Drift4DoF cw_drift;
-          cw_drift.yaw = ev.cw_yaw;
-          cw_drift.t = ev.cw_t;
-          const char *src_tag = (ev.source_kind == 2) ? "SFM" : ((ev.source_kind == 1) ? "KLT640" : "LG");
-          st->loop_closer->applyCrossWorldLoopClosure(
-              ev.ts, p_IinW_raw, R_WI_raw, R_IC_snap, t_IC_snap, cw_drift,
-              ev.inliers, double(ev.reproj_px), ev.grav_err_deg, ev.shift_mm, ev.yaw_deg,
-              src_tag, commit_ts);
-        });
-    st->splat_lock->setBaseReanchorCallback([st]() {
-      if (st->shutting_down.load(std::memory_order_acquire) || !st->loop_closer) return;
-      __android_log_print(ANDROID_LOG_WARN, VTAG,
-                          "SplatLock 6-DoF T_sv_base re-anchor; resetting VioLoopCloser map");
-      st->loop_closer->reset();
-    });
-  }
   st->current_td = cfg.td;
   st->R_IC = cfg.R_IC;
   st->t_IC = cfg.t_IC;
@@ -1379,6 +1801,12 @@ bool buildSystem(VioState *st, const std::string &config_dir) {
 
 }  // namespace
 
+static bool computePoseAndTwistAtFrame(
+    VioState *st, double ts,
+    Eigen::Vector3d &p_cam, Eigen::Vector4d &q_cam,
+    Eigen::Vector3d *omega_cam_out, Eigen::Vector3d *vel_cam_out,
+    bool read_only = false);
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioCreate(JNIEnv *env, jclass, jstring configDirJ) {
   const char *dir = env->GetStringUTFChars(configDirJ, nullptr);
@@ -1403,7 +1831,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioDestroy(JNIEnv *, jclass
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st) return;
   st->shutting_down.store(true);
+  supervins::setGlobalObjectBox3D(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+  supervins::clearTrack3DGate();
   supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+  sp_set_user_track_roi_poly(nullptr, nullptr, 0, 0.70f, 0);
   st->stereo_cancel.store(true, std::memory_order_release);
   st->imu_ready.notify_all();
   st->stereo_cv.notify_all();
@@ -1415,9 +1846,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioDestroy(JNIEnv *, jclass
   if (st->backend_thread.joinable()) {
     st->backend_thread.join();
   }
-  if (st->splat_lock) {
-    st->splat_lock->clear();
-  }
   if (st->loop_closer) {
     st->loop_closer->shutdown();
   }
@@ -1427,7 +1855,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioDestroy(JNIEnv *, jclass
     std::lock_guard<std::mutex> ilk(st->imu_mtx);
     std::lock_guard<std::mutex> slk(st->state_mtx);
     st->backend_queue.clear();
-    st->splat_lock.reset();
     st->loop_closer.reset();
     st->est.reset();
     st->initialized = false;
@@ -1471,6 +1898,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedImu(
 static jboolean feedFrameInternal(
     JNIEnv *env, jlong h, jbyteArray gray0J, jbyteArray gray1J,
     jdouble ts, jdouble cam1DtSec,
+    jdouble cam0FxScale, jdouble cam0FyScale, jdouble cam0DCxPx, jdouble cam0DCyPx,
     jdouble cam1FxScale, jdouble cam1FyScale, jdouble cam1DCxPx, jdouble cam1DCyPx,
     jdouble cam0ReadoutSec, jdouble cam1ReadoutSec,
     jfloatArray kpJ, jfloatArray descJ, jfloatArray covJ) {
@@ -1755,6 +2183,15 @@ static jboolean feedFrameInternal(
       have_vel_cam0 = vel_cam0.allFinite();
     }
 
+    const double stCam0FxSc = (std::isfinite(cam0FxScale) && cam0FxScale >= 0.90 && cam0FxScale <= 1.10) ? cam0FxScale : 1.0;
+    const double stCam0FySc = (std::isfinite(cam0FyScale) && cam0FyScale >= 0.90 && cam0FyScale <= 1.10) ? cam0FyScale : 1.0;
+    const double stCam0Dcx = (std::isfinite(cam0DCxPx) && std::fabs(cam0DCxPx) <= 20.0) ? cam0DCxPx : 0.0;
+    const double stCam0Dcy = (std::isfinite(cam0DCyPx) && std::fabs(cam0DCyPx) <= 20.0) ? cam0DCyPx : 0.0;
+    const bool has_cam0_focus_corr =
+        (std::fabs(stCam0FxSc - 1.0) > 1e-5 || std::fabs(stCam0FySc - 1.0) > 1e-5 ||
+         std::fabs(stCam0Dcx) > 1e-3 || std::fabs(stCam0Dcy) > 1e-3);
+    st->frontend.setFrameCameraCorrection(stCam0FxSc, stCam0FySc, stCam0Dcx, stCam0Dcy);
+
     const auto t_track0 = std::chrono::steady_clock::now();
     // Track RaCo-C / XFeat features on cam0 with LightGlue + 960x720 seeded PyrLK + PoseLib + 2x2 covs.
     auto packet = st->frontend.trackFrame(
@@ -1828,14 +2265,26 @@ static jboolean feedFrameInternal(
 
         std::vector<int> cand_ids;
         std::vector<double> cand_dt_row0;
+        std::vector<double> cand_x0_r_true;
+        std::vector<double> cand_y0_r_true;
+        std::vector<double> cand_u0_true;
+        std::vector<double> cand_v0_true;
         std::vector<cv::Point2f> pts_r0;
         std::vector<cv::Point2f> pts_r1;
         std::vector<cv::Point2f> pts_r1_seed;
         cand_ids.reserve(packet.size());
         cand_dt_row0.reserve(packet.size());
+        cand_x0_r_true.reserve(packet.size());
+        cand_y0_r_true.reserve(packet.size());
+        cand_u0_true.reserve(packet.size());
+        cand_v0_true.reserve(packet.size());
         pts_r0.reserve(packet.size());
         pts_r1.reserve(packet.size());
         pts_r1_seed.reserve(packet.size());
+
+        // Static cam0 calibration matching precomputed `rect_map0_xy` so PyrLK samples the exact
+        // corner pixel inside static-remapped `pyr0` while disparity/epipolar uses the true K0(D) ray.
+        const supervins::CameraModel cam0_static = makeCam0Model(st->cfg);
 
         // Compute median rectified scene depth from active Ceres landmarks.
         double med_rect_depth_m = med_depth_m;
@@ -1866,10 +2315,21 @@ static jboolean feedFrameInternal(
           const double inv_zr0 = 1.0 / p_r0.z();
           const double xr0 = p_r0.x() * inv_zr0;
           const double yr0 = p_r0.y() * inv_zr0;
-          const double u0 = st->rect_fx * xr0 + st->rect_cx;
-          const double v0 = st->rect_fy * yr0 + st->rect_cy;
-          if (!std::isfinite(u0) || !std::isfinite(v0) ||
-              u0 < 12.0 || u0 > PYR_W - 13.0 || v0 < 12.0 || v0 > PYR_H - 13.0) {
+          const double u0_true = st->rect_fx * xr0 + st->rect_cx;
+          const double v0_true = st->rect_fy * yr0 + st->rect_cy;
+
+          double u0_img = u0_true;
+          double v0_img = v0_true;
+          if (has_cam0_focus_corr) {
+            const Eigen::Vector2d un0_s = cam0_static.undistort(obs0[3], obs0[4]);
+            const Eigen::Vector3d p_r0_s = st->R_r0_c0 * Eigen::Vector3d(un0_s.x(), un0_s.y(), 1.0);
+            if (!p_r0_s.allFinite() || p_r0_s.z() <= 0.1) continue;
+            u0_img = st->rect_fx * (p_r0_s.x() / p_r0_s.z()) + st->rect_cx;
+            v0_img = st->rect_fy * (p_r0_s.y() / p_r0_s.z()) + st->rect_cy;
+          }
+          if (!std::isfinite(u0_img) || !std::isfinite(v0_img) ||
+              !std::isfinite(u0_true) || !std::isfinite(v0_true) ||
+              u0_img < 12.0 || u0_img > PYR_W - 13.0 || v0_img < 12.0 || v0_img > PYR_H - 13.0) {
             continue;
           }
 
@@ -1901,7 +2361,7 @@ static jboolean feedFrameInternal(
           dt10_seed = std::clamp(dt10_seed, -0.06, 0.06);
           const Eigen::Vector3d dp_r1_seed = v_r1_local * dt10_seed;
           if (have_vel_c1 && phys_B > 1e-4 && dp_r1_seed.norm() > 0.28 * phys_B) {
-            if (!have_mask || st->rect_overlap_mask.at<uchar>((int)v0, (int)u0)) {
+            if (!have_mask || st->rect_overlap_mask.at<uchar>((int)v0_img, (int)u0_img)) {
               stFov++;
               stVel++;
             }
@@ -1909,7 +2369,7 @@ static jboolean feedFrameInternal(
           }
           const Eigen::Vector3d p_r1_sync = p_r1_rough - dp_r1_seed;
           const Eigen::Vector3d p_guess = expSO3(-omega_r1 * dt10_seed) * p_r1_sync;
-          double ug = u0, vg = v0;
+          double ug = u0_true, vg = v0_true;
           if (p_guess.allFinite() && p_guess.z() > 0.08) {
             const double tu = st->rect_fx * (p_guess.x() / p_guess.z()) + st->rect_cx;
             const double tv = st->rect_fy * (p_guess.y() / p_guess.z()) + st->rect_cy;
@@ -1925,7 +2385,11 @@ static jboolean feedFrameInternal(
           stFov++;
           cand_ids.push_back(kv.first);
           cand_dt_row0.push_back(dt_row0);
-          pts_r0.emplace_back((float)u0, (float)v0);
+          cand_x0_r_true.push_back(xr0);
+          cand_y0_r_true.push_back(yr0);
+          cand_u0_true.push_back(u0_true);
+          cand_v0_true.push_back(v0_true);
+          pts_r0.emplace_back((float)u0_img, (float)v0_img);
           pts_r1.emplace_back((float)ug, (float)vg);
           pts_r1_seed.emplace_back((float)ug, (float)vg);
         }
@@ -1936,23 +2400,16 @@ static jboolean feedFrameInternal(
           std::vector<uchar> st_fwd, st_bwd;
           std::vector<float> err_fwd, err_bwd;
           const auto term = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
-          cv::calcOpticalFlowPyrLK(pyr0, pyr1, pts_r0, pts_r1, st_fwd, err_fwd,
-                                   cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), lk_lvl, term,
-                                   cv::OPTFLOW_USE_INITIAL_FLOW);
-          // Seed backward stereo PyrLK by subtracting ONLY the predicted disparity shift (not
-          // snapping to pts_r0), so large close-range disparities (>35 px at 960x720) pass FB
-          // check while bogus forward jumps still start far from pts_r0 and fail FB verification.
-          std::vector<cv::Point2f> pts_r0_back(pts_r0.size());
-          for (size_t k = 0; k < pts_r0.size(); ++k) {
-            pts_r0_back[k] = pts_r1[k] - (pts_r1_seed[k] - pts_r0[k]);
-          }
-          cv::calcOpticalFlowPyrLK(pyr1, pyr0, pts_r1, pts_r0_back, st_bwd, err_bwd,
-                                   cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), lk_lvl, term,
-                                   cv::OPTFLOW_USE_INITIAL_FLOW);
+          supervins::parallelCalcOpticalFlowPyrLK(
+              pyr0, pyr1, pts_r0, pts_r1, st_fwd, err_fwd,
+              cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), lk_lvl, term,
+              cv::OPTFLOW_USE_INITIAL_FLOW);
 
           const double dt_frame = (st->prev_cam1_ts > 0.0) ? (ts - st->prev_cam1_ts) : 0.0;
           const bool valid_dt = (dt_frame > 1e-4 && dt_frame < 0.5);
           const double p1_t = st->rect_horizontal ? st->rect_p1_tx : st->rect_p1_ty;
+          const double Tx = st->rect_p1_tx / st->rect_fx;
+          const double Ty = st->rect_p1_ty / st->rect_fy;
 
           // Exact per-frame focus-breathing + VCM principal-point correction for autofocus cam1 (Wide):
           // transforms rays unrectified under static K1_ref to exact current-focus K1(D) with zero map rebuild.
@@ -1968,14 +2425,31 @@ static jboolean feedFrameInternal(
           const double inv_fy_sc = 1.0 / fy_sc;
           const double dcx_norm = has_cam1_focus_corr ? (dcx / st->cam1_fx0) : 0.0;
           const double dcy_norm = has_cam1_focus_corr ? (dcy / st->cam1_fy0) : 0.0;
-          std::vector<double> epi_signed_vals;
-          epi_signed_vals.reserve(cand_ids.size());
+
+          // Bit-exact forward geometric pre-filter BEFORE backward Stereo PyrLK:
+          // All checks below depend strictly on forward `pts_r1[k]` (not backward `pts_r0_back`),
+          // so rejecting forward-failed / out-of-bounds / bad-depth / off-epipolar points before
+          // backward PyrLK skips ~55-65% of backward LK work while keeping the accepted stereo
+          // set and every single coordinate 100% bit-for-bit identical!
+          struct StereoFwdSurvivor {
+            size_t k;
+            double depth_m;
+            double epi_signed;
+            double u1_sync;
+            double v1_sync;
+            double xn1;
+            double yn1;
+          };
+          std::vector<StereoFwdSurvivor> fwd_pass;
+          std::vector<cv::Point2f> bwd_pts_r1;
+          std::vector<cv::Point2f> bwd_pts_r0_back;
+          fwd_pass.reserve(cand_ids.size());
+          bwd_pts_r1.reserve(cand_ids.size());
+          bwd_pts_r0_back.reserve(cand_ids.size());
 
           for (size_t k = 0; k < cand_ids.size(); ++k) {
-            if (!st_fwd[k] || !st_bwd[k]) { stFb++; continue; }
-            const cv::Point2f &p0 = pts_r0[k];
+            if (!st_fwd[k]) { stFb++; continue; }
             const cv::Point2f &p1 = pts_r1[k];
-            const cv::Point2f &pb = pts_r0_back[k];
             if (!std::isfinite(p1.x) || !std::isfinite(p1.y) ||
                 p1.x < 6.0f || p1.x > PYR_W - 7.0f || p1.y < 6.0f || p1.y > PYR_H - 7.0f) {
               stFb++;
@@ -1985,10 +2459,6 @@ static jboolean feedFrameInternal(
               stFb++;
               continue;
             }
-            const float fbx = pb.x - p0.x;
-            const float fby = pb.y - p0.y;
-            // 0.85 px in 960x720 == 0.57 px in 640x480 (sharper than legacy 0.75 px @ 640x480).
-            if (fbx * fbx + fby * fby > 0.85f * 0.85f) { stFb++; continue; }
 
             Eigen::Vector3d ray_r1(
                 ((double)p1.x - st->rect_cx) / st->rect_fx,
@@ -2021,16 +2491,16 @@ static jboolean feedFrameInternal(
             }
             const Eigen::Vector3d ray_r1_sync = expSO3(omega_r1 * dt10) * ray_r1;
             if (!ray_r1_sync.allFinite() || ray_r1_sync.z() <= 0.1) { stDep++; continue; }
-            const double x0_r = ((double)p0.x - st->rect_cx) / st->rect_fx;
-            const double y0_r = ((double)p0.y - st->rect_cy) / st->rect_fy;
+            const double x0_r = cand_x0_r_true[k];
+            const double y0_r = cand_y0_r_true[k];
+            const double u0_t = cand_u0_true[k];
+            const double v0_t = cand_v0_true[k];
             const double x1_obs = ray_r1_sync.x() / ray_r1_sync.z();
             const double y1_obs = ray_r1_sync.y() / ray_r1_sync.z();
 
             // Exact asynchronous + per-row rolling-shutter stereo depth & synthetic t_obs0 ray:
             //   x1_obs = (X + Tx - dp_r1.x) / (Z - dp_r1.z)
             //   => Z = ((Tx - dp_r1.x) + x1_obs * dp_r1.z) / (x1_obs - x0_r)
-            const double Tx = st->rect_p1_tx / st->rect_fx;
-            const double Ty = st->rect_p1_ty / st->rect_fy;
             double depth_m = -1.0;
             if (st->rect_horizontal) {
               const double dx_obs = x1_obs - x0_r;
@@ -2056,12 +2526,11 @@ static jboolean feedFrameInternal(
             const double u1_sync = st->rect_fx * ray_r1_sim.x() + st->rect_cx;
             const double v1_sync = st->rect_fy * ray_r1_sim.y() + st->rect_cy;
 
-            const double epi_signed = st->rect_horizontal ? (v1_sync - (double)p0.y)
-                                                          : (u1_sync - (double)p0.x);
-            epi_signed_vals.push_back(epi_signed);
+            const double epi_signed = st->rect_horizontal ? (v1_sync - v0_t)
+                                                          : (u1_sync - u0_t);
             if (std::fabs(epi_signed) > max_epi_px) { stEpi++; continue; }
-            const double disp = st->rect_horizontal ? (u1_sync - (double)p0.x)
-                                                    : (v1_sync - (double)p0.y);
+            const double disp = st->rect_horizontal ? (u1_sync - u0_t)
+                                                    : (v1_sync - v0_t);
             if (disp * p1_t <= 0.0 || std::fabs(disp) < 3.0) { stDep++; continue; }
 
             const Eigen::Vector3d p_c1 = R_c1_r1 * ray_r1_sim;
@@ -2072,68 +2541,136 @@ static jboolean feedFrameInternal(
               continue;
             }
 
-            const int fid = cand_ids[k];
-            double vx1 = 0.0, vy1 = 0.0;
-            bool got_vel1 = false;
-            if (valid_dt) {
-              auto pit = st->prev_cam1_un.find(fid);
-              if (pit != st->prev_cam1_un.end()) {
-                vx1 = std::clamp((xn1 - pit->second.x()) / dt_frame, -5.0, 5.0);
-                vy1 = std::clamp((yn1 - pit->second.y()) / dt_frame, -5.0, 5.0);
-                got_vel1 = true;
-              }
-            }
-            if (!got_vel1 && have_gyr && omega_cam1.allFinite()) {
-              const double wx = omega_cam1.x(), wy = omega_cam1.y(), wz = omega_cam1.z();
-              double vx = xn1 * yn1 * wx - (1.0 + xn1 * xn1) * wy + yn1 * wz;
-              double vy = (1.0 + yn1 * yn1) * wx - xn1 * yn1 * wy - xn1 * wz;
-              if (have_vel_c1) {
-                const double invZ = 1.0 / depth_m;
-                vx += (-v_c1_local.x() + xn1 * v_c1_local.z()) * invZ;
-                vy += (-v_c1_local.y() + yn1 * v_c1_local.z()) * invZ;
-              }
-              if (std::isfinite(vx) && std::isfinite(vy)) {
-                vx1 = std::clamp(vx, -5.0, 5.0);
-                vy1 = std::clamp(vy, -5.0, 5.0);
-              }
-            }
-            // For newly born stereo features (age == 1), synchronize obs0 velocity using the exact
-            // stereo depth instead of scene-median depth so obs0/obs1 rolling-shutter velocities match.
-            if (new_born_ids.count(fid) > 0 && have_gyr && omega_cam0.allFinite()) {
-              auto pit0 = packet.find(fid);
-              if (pit0 != packet.end() && !pit0->second.empty() && pit0->second[0].first == 0) {
-                auto &obs0 = pit0->second[0].second;
-                const double xn0 = obs0(0), yn0 = obs0(1);
-                const Eigen::Vector3d p_c0_est = st->R_r0_c0.transpose() * Eigen::Vector3d(x0_r * depth_m, y0_r * depth_m, depth_m);
-                const double z0_m = (p_c0_est.allFinite() && p_c0_est.z() >= 0.08 && p_c0_est.z() <= 4.0) ? p_c0_est.z() : depth_m;
-                const double wx0 = omega_cam0.x(), wy0 = omega_cam0.y(), wz0 = omega_cam0.z();
-                double vx0 = xn0 * yn0 * wx0 - (1.0 + xn0 * xn0) * wy0 + yn0 * wz0;
-                double vy0 = (1.0 + yn0 * yn0) * wx0 - xn0 * yn0 * wy0 - xn0 * wz0;
-                if (have_vel_cam0) {
-                  const double invZ0 = 1.0 / z0_m;
-                  vx0 += (-vel_cam0.x() + xn0 * vel_cam0.z()) * invZ0;
-                  vy0 += (-vel_cam0.y() + yn0 * vel_cam0.z()) * invZ0;
-                }
-                if (std::isfinite(vx0) && std::isfinite(vy0)) {
-                  obs0(5) = std::clamp(vx0, -5.0, 5.0);
-                  obs0(6) = std::clamp(vy0, -5.0, 5.0);
-                }
-              }
-            }
-            next_cam1_un[fid] = Eigen::Vector2d(xn1, yn1);
+            fwd_pass.push_back(StereoFwdSurvivor{k, depth_m, epi_signed, u1_sync, v1_sync, xn1, yn1});
+            bwd_pts_r1.push_back(p1);
+            // Seed backward stereo PyrLK by subtracting ONLY the predicted disparity shift (not
+            // snapping to pts_r0), so large close-range disparities (>35 px at 960x720) pass FB
+            // check while bogus forward jumps still start far from pts_r0 and fail FB verification.
+            bwd_pts_r0_back.push_back(p1 - (pts_r1_seed[k] - pts_r0[k]));
+          }
 
-            const double u1_canon = (u1_sync + 0.5) / PYR_SCALE - 0.5;
-            const double v1_canon = (v1_sync + 0.5) / PYR_SCALE - 0.5;
-            Eigen::Matrix<double, 10, 1> obs1;
-            obs1 << xn1, yn1, 1.0, u1_canon, v1_canon, vx1, vy1, 0.0, 0.0, 0.0;
-            packet[fid].emplace_back(1, obs1);
-            stereoObs++;
+          std::vector<double> epi_signed_vals;
+          epi_signed_vals.reserve(fwd_pass.size());
+          const supervins::ObjectBox3D box3d_st = supervins::getGlobalObjectBox3D();
+          bool have_pose_st = false;
+          Eigen::Matrix3d R_WC_disp_st = Eigen::Matrix3d::Identity();
+          Eigen::Vector3d p_CinW_disp_st = Eigen::Vector3d::Zero();
+          std::vector<std::pair<int, int8_t>> stereo_gate_entries;
+          if (box3d_st.active) {
+            Eigen::Vector3d p_st;
+            Eigen::Vector4d q_st;
+            if (computePoseAndTwistAtFrame(st, ts, p_st, q_st, nullptr, nullptr, /*read_only=*/true)) {
+              R_WC_disp_st = Eigen::Quaterniond(q_st(0), q_st(1), q_st(2), q_st(3)).toRotationMatrix();
+              p_CinW_disp_st = p_st;
+              have_pose_st = R_WC_disp_st.allFinite() && p_CinW_disp_st.allFinite();
+              if (have_pose_st) stereo_gate_entries.reserve(fwd_pass.size());
+            }
+          }
+          if (!bwd_pts_r1.empty()) {
+            supervins::parallelCalcOpticalFlowPyrLK(
+                pyr1, pyr0, bwd_pts_r1, bwd_pts_r0_back, st_bwd, err_bwd,
+                cv::Size(STEREO_LK_WIN, STEREO_LK_WIN), lk_lvl, term,
+                cv::OPTFLOW_USE_INITIAL_FLOW);
+
+            for (size_t j = 0; j < fwd_pass.size(); ++j) {
+              const auto &fp = fwd_pass[j];
+              const size_t k = fp.k;
+              if (!st_bwd[j]) { stFb++; continue; }
+              const cv::Point2f &p0 = pts_r0[k];
+              const cv::Point2f &pb = bwd_pts_r0_back[j];
+              const float fbx = pb.x - p0.x;
+              const float fby = pb.y - p0.y;
+              // 0.85 px in 960x720 == 0.57 px in 640x480 (sharper than legacy 0.75 px @ 640x480).
+              if (fbx * fbx + fby * fby > 0.85f * 0.85f) { stFb++; continue; }
+
+              epi_signed_vals.push_back(fp.epi_signed);
+              const double depth_m = fp.depth_m;
+              const double xn1 = fp.xn1;
+              const double yn1 = fp.yn1;
+              const double x0_r = cand_x0_r_true[k];
+              const double y0_r = cand_y0_r_true[k];
+
+              const int fid = cand_ids[k];
+              if (have_pose_st) {
+                const Eigen::Vector3d p_c0_st =
+                    st->R_r0_c0.transpose() * Eigen::Vector3d(x0_r * depth_m, y0_r * depth_m, depth_m);
+                if (p_c0_st.allFinite() && p_c0_st.z() >= 0.08 && p_c0_st.z() <= 3.5) {
+                  const Eigen::Vector3d p_w_st = R_WC_disp_st * p_c0_st + p_CinW_disp_st;
+                  if (p_w_st.allFinite()) {
+                    // Immediate frame-1 stereo 3D box classification (3 cm tolerance for 1-frame
+                    // disparity noise; multi-view Ceres overrides with 1.5 cm once converged).
+                    const bool in3d = box3d_st.containsWorld3D(p_w_st.x(), p_w_st.y(), p_w_st.z(), 0.030);
+                    stereo_gate_entries.emplace_back(fid, in3d ? int8_t(1) : int8_t(-1));
+                  }
+                }
+              }
+              double vx1 = 0.0, vy1 = 0.0;
+              bool got_vel1 = false;
+              if (valid_dt) {
+                auto pit = st->prev_cam1_un.find(fid);
+                if (pit != st->prev_cam1_un.end()) {
+                  vx1 = std::clamp((xn1 - pit->second.x()) / dt_frame, -5.0, 5.0);
+                  vy1 = std::clamp((yn1 - pit->second.y()) / dt_frame, -5.0, 5.0);
+                  got_vel1 = true;
+                }
+              }
+              if (!got_vel1 && have_gyr && omega_cam1.allFinite()) {
+                const double wx = omega_cam1.x(), wy = omega_cam1.y(), wz = omega_cam1.z();
+                double vx = xn1 * yn1 * wx - (1.0 + xn1 * xn1) * wy + yn1 * wz;
+                double vy = (1.0 + yn1 * yn1) * wx - xn1 * yn1 * wy - xn1 * wz;
+                if (have_vel_c1) {
+                  const double invZ = 1.0 / depth_m;
+                  vx += (-v_c1_local.x() + xn1 * v_c1_local.z()) * invZ;
+                  vy += (-v_c1_local.y() + yn1 * v_c1_local.z()) * invZ;
+                }
+                if (std::isfinite(vx) && std::isfinite(vy)) {
+                  vx1 = std::clamp(vx, -5.0, 5.0);
+                  vy1 = std::clamp(vy, -5.0, 5.0);
+                }
+              }
+              // For newly born stereo features (age == 1), synchronize obs0 velocity using the exact
+              // stereo depth instead of scene-median depth so obs0/obs1 rolling-shutter velocities match.
+              if (new_born_ids.count(fid) > 0 && have_gyr && omega_cam0.allFinite()) {
+                auto pit0 = packet.find(fid);
+                if (pit0 != packet.end() && !pit0->second.empty() && pit0->second[0].first == 0) {
+                  auto &obs0 = pit0->second[0].second;
+                  const double xn0 = obs0(0), yn0 = obs0(1);
+                  const Eigen::Vector3d p_c0_est = st->R_r0_c0.transpose() * Eigen::Vector3d(x0_r * depth_m, y0_r * depth_m, depth_m);
+                  const double z0_m = (p_c0_est.allFinite() && p_c0_est.z() >= 0.08 && p_c0_est.z() <= 4.0) ? p_c0_est.z() : depth_m;
+                  const double wx0 = omega_cam0.x(), wy0 = omega_cam0.y(), wz0 = omega_cam0.z();
+                  double vx0 = xn0 * yn0 * wx0 - (1.0 + xn0 * xn0) * wy0 + yn0 * wz0;
+                  double vy0 = (1.0 + yn0 * yn0) * wx0 - xn0 * yn0 * wy0 - xn0 * wz0;
+                  if (have_vel_cam0) {
+                    const double invZ0 = 1.0 / z0_m;
+                    vx0 += (-vel_cam0.x() + xn0 * vel_cam0.z()) * invZ0;
+                    vy0 += (-vel_cam0.y() + yn0 * vel_cam0.z()) * invZ0;
+                  }
+                  if (std::isfinite(vx0) && std::isfinite(vy0)) {
+                    obs0(5) = std::clamp(vx0, -5.0, 5.0);
+                    obs0(6) = std::clamp(vy0, -5.0, 5.0);
+                  }
+                }
+              }
+              next_cam1_un[fid] = Eigen::Vector2d(xn1, yn1);
+
+              const double u1_canon = (fp.u1_sync + 0.5) / PYR_SCALE - 0.5;
+              const double v1_canon = (fp.v1_sync + 0.5) / PYR_SCALE - 0.5;
+              Eigen::Matrix<double, 10, 1> obs1;
+              obs1 << xn1, yn1, 1.0, u1_canon, v1_canon, vx1, vy1, 0.0, 0.0, 0.0;
+              packet[fid].emplace_back(1, obs1);
+              stereoObs++;
+            }
           }
           if (!epi_signed_vals.empty()) {
             const size_t mid = epi_signed_vals.size() / 2;
             std::nth_element(epi_signed_vals.begin(), epi_signed_vals.begin() + mid, epi_signed_vals.end());
             stEpiMed = epi_signed_vals[mid];
             stHasEpiMed = true;
+          }
+          if (have_pose_st) {
+            supervins::updateStereoTrack3DGate(std::move(stereo_gate_entries), true);
+          } else if (!box3d_st.active) {
+            supervins::updateStereoTrack3DGate({}, false);
           }
         }
       }
@@ -2170,31 +2707,33 @@ static jboolean feedFrameInternal(
     job.st_cam1_fx_sc = stCam1FxSc;
     job.st_cam1_dcx = stCam1Dcx;
     job.st_cam1_dcy = stCam1Dcy;
+    job.cam0_fx_sc = stCam0FxSc;
+    job.cam0_fy_sc = stCam0FySc;
+    job.cam0_dcx = stCam0Dcx;
+    job.cam0_dcy = stCam0Dcy;
     job.st_omega_skip = stOmegaSkip;
     job.tracked_cnt = st->frontend.lastTrackedCount();
     job.total_cnt = st->frontend.lastTotalCount();
+    st->last_obj_track_count.store(st->frontend.lastObjCount(), std::memory_order_relaxed);
+    st->last_total_track_count.store(st->frontend.lastTotalCount(), std::memory_order_relaxed);
+    st->last_demoted_3d_count.store(st->frontend.lastDemoted3DCount(), std::memory_order_relaxed);
     job.track_ms = track_ms;
     job.stereo_ms = stereo_ms;
     job.vio_epoch = frame_epoch;
-    if (is_init_now && st->loop_closer && st->loop_closer->isEnabled()) {
+    if (is_init_now && (st->persistent_map || (st->loop_closer && st->loop_closer->isEnabled()))) {
       job.t_ids = st->frontend.prevIds();
       job.t_kp = st->frontend.prevKp();
       job.t_desc = st->frontend.prevDesc();
       job.t_cov = st->frontend.prevCov();
     }
+    if (is_init_now && st->loop_closer && st->loop_closer->isEnabled()) {
+      // Zero-copy shallow cv::Mat ref (~5 ns): gray0 is freshly allocated & never mutated after fill.
+      job.gray0_hi = gray0;
+    }
     job.raw_kp = std::move(kp);
     job.raw_desc = std::move(desc);
     job.raw_cov = std::move(cov);
     job.raw_n = n;
-    if (st->splat_lock && st->splat_lock->isActive() && !gray0.empty()) {
-      if (gray0.rows == splatlock::SplatLockEngine::kH && gray0.cols == splatlock::SplatLockEngine::kW) {
-        job.raw_gray = gray0.clone();
-      } else {
-        cv::resize(gray0, job.raw_gray,
-                   cv::Size(splatlock::SplatLockEngine::kW, splatlock::SplatLockEngine::kH),
-                   0.0, 0.0, cv::INTER_LINEAR);
-      }
-    }
 
     {
       std::unique_lock<std::mutex> blk(st->backend_mtx);
@@ -2215,8 +2754,11 @@ static jboolean feedFrameInternal(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedFrame(
     JNIEnv *env, jclass, jlong h, jbyteArray grayJ, jdouble ts,
+    jdouble cam0FxScale, jdouble cam0FyScale, jdouble cam0DCxPx, jdouble cam0DCyPx,
     jdouble cam0ReadoutSec, jfloatArray kpJ, jfloatArray descJ, jfloatArray covJ) {
-  return feedFrameInternal(env, h, grayJ, nullptr, ts, 0.0, 1.0, 1.0, 0.0, 0.0,
+  return feedFrameInternal(env, h, grayJ, nullptr, ts, 0.0,
+                           cam0FxScale, cam0FyScale, cam0DCxPx, cam0DCyPx,
+                           1.0, 1.0, 0.0, 0.0,
                            cam0ReadoutSec, 0.0, kpJ, descJ, covJ);
 }
 
@@ -2224,11 +2766,13 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioFeedStereoFrame(
     JNIEnv *env, jclass, jlong h, jbyteArray gray0J, jbyteArray gray1J,
     jdouble ts, jdouble cam1DtSec,
+    jdouble cam0FxScale, jdouble cam0FyScale, jdouble cam0DCxPx, jdouble cam0DCyPx,
     jdouble cam1FxScale, jdouble cam1FyScale, jdouble cam1DCxPx, jdouble cam1DCyPx,
     jdouble cam0ReadoutSec, jdouble cam1ReadoutSec,
     jfloatArray kpJ, jfloatArray descJ, jfloatArray covJ) {
   return feedFrameInternal(
       env, h, gray0J, gray1J, ts, cam1DtSec,
+      cam0FxScale, cam0FyScale, cam0DCxPx, cam0DCyPx,
       cam1FxScale, cam1FyScale, cam1DCxPx, cam1DCyPx,
       cam0ReadoutSec, cam1ReadoutSec, kpJ, descJ, covJ);
 }
@@ -2252,16 +2796,22 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSetObjectScanBox(
     JNIEnv *, jclass, jlong h,
     jdouble wx, jdouble wy, jdouble wz,
     jdouble hx, jdouble hy, jdouble hz,
-    jdouble yawRad, jboolean active) {
+    jdouble yawRad, jfloat quotaFrac, jboolean gateEnabled, jboolean active) {
   auto *st = reinterpret_cast<VioState *>(h);
+  const float q = std::isfinite(quotaFrac) ? std::clamp(quotaFrac, 0.30f, 0.95f) : 0.70f;
+  const bool gateOn = (gateEnabled == JNI_TRUE);
   if (!st || st->shutting_down.load(std::memory_order_relaxed)) {
+    supervins::setGlobalObjectBox3D(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+    supervins::clearTrack3DGate();
     supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+    sp_set_user_track_roi_poly(nullptr, nullptr, 0, q, 0);
     return;
   }
-  const bool valid = active &&
+  const bool valid = (active == JNI_TRUE) &&
       std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz) &&
       std::isfinite(hx) && std::isfinite(hy) && std::isfinite(hz) &&
       std::isfinite(yawRad) && hx > 1e-4 && hy > 1e-4 && hz > 1e-4;
+  VioState::ObjectScanBox3D snap;
   {
     std::lock_guard<std::mutex> blk(st->obj_box_mtx);
     st->obj_box.wx = wx;
@@ -2271,10 +2821,90 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSetObjectScanBox(
     st->obj_box.hy = hy;
     st->obj_box.hz = hz;
     st->obj_box.yaw = yawRad;
+    st->obj_box.quota = q;
+    st->obj_box.gate_enabled = gateOn;
     st->obj_box.active = valid;
+    snap = st->obj_box;
   }
-  if (!valid) {
+  const supervins::ObjectBox3D box3d = toObjectBox3D(snap);
+  supervins::setGlobalObjectBox3D(
+      box3d.wx, box3d.wy, box3d.wz,
+      box3d.hx, box3d.hy, box3d.hz,
+      box3d.yaw, box3d.active);
+  if (!box3d.active) {
+    supervins::clearTrack3DGate();
     supervins::setObjectRoi640(0.0f, 0.0f, 0.0f, 0.0f, false);
+    sp_set_user_track_roi_poly(nullptr, nullptr, 0, q, 0);
+  } else {
+    // Immediately project at the latest IMU-propagated pose so the very next RaCo frame uses it.
+    double latest_ts = 0.0;
+    {
+      std::lock_guard<std::mutex> slk(st->state_mtx);
+      latest_ts = st->pose_cam_ts;
+    }
+    if (latest_ts > 0.0) {
+      Eigen::Vector3d p_cam;
+      Eigen::Vector4d q_cam;
+      if (computePoseAndTwistAtFrame(st, latest_ts, p_cam, q_cam, nullptr, nullptr, /*read_only=*/true)) {
+        const Eigen::Matrix3d R_WC = Eigen::Quaterniond(q_cam(0), q_cam(1), q_cam(2), q_cam(3)).toRotationMatrix();
+        projectObjectScanBoxToRoi640(box3d, R_WC, p_cam, makeCam0Model(st->cfg), q);
+      }
+    }
+  }
+  if (st->persistent_map) {
+    Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_align = Eigen::Vector3d::Zero();
+    computeDisplayAlign(st, R_align, t_align);
+    st->persistent_map->reclassifyWith3DBox(box3d, R_align, t_align, 0.015);
+    const auto mt = st->persistent_map->telemetry();
+    st->local_map_size.store(mt.total_landmarks, std::memory_order_relaxed);
+    st->local_map_frozen.store(mt.frozen_landmarks, std::memory_order_relaxed);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioUpdateScanBoxRoiAt(
+    JNIEnv *, jclass, jlong h, jdouble tsSec) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !std::isfinite(tsSec)) return;
+  VioState::ObjectScanBox3D snap;
+  {
+    std::lock_guard<std::mutex> blk(st->obj_box_mtx);
+    snap = st->obj_box;
+  }
+  const supervins::ObjectBox3D box3d = toObjectBox3D(snap);
+  if (!box3d.active) return;
+  Eigen::Vector3d p_cam;
+  Eigen::Vector4d q_cam;
+  if (computePoseAndTwistAtFrame(st, tsSec, p_cam, q_cam, nullptr, nullptr, /*read_only=*/true)) {
+    const Eigen::Matrix3d R_WC = Eigen::Quaterniond(q_cam(0), q_cam(1), q_cam(2), q_cam(3)).toRotationMatrix();
+    projectObjectScanBoxToRoi640(box3d, R_WC, p_cam, makeCam0Model(st->cfg), snap.quota);
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetObjectGateStats(
+    JNIEnv *env, jclass, jlong h, jintArray out4J) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !out4J || env->GetArrayLength(out4J) < 4) return JNI_FALSE;
+  jint out[4];
+  out[0] = st->last_obj_track_count.load(std::memory_order_relaxed);
+  out[1] = st->last_total_track_count.load(std::memory_order_relaxed);
+  out[2] = st->last_demoted_3d_count.load(std::memory_order_relaxed);
+  out[3] = supervins::isGlobalObjectBox3DActive() ? 1 : 0;
+  env->SetIntArrayRegion(out4J, 0, 4, out);
+  return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSetUserTrackRoi(
+    JNIEnv *, jclass,
+    jfloat x0, jfloat y0, jfloat x1, jfloat y1,
+    jfloat quotaFrac, jboolean active) {
+  const bool on = (active == JNI_TRUE);
+  supervins::setUserTrackRoi640(x0, y0, x1, y1, quotaFrac, on);
+  if (!supervins::isGlobalObjectBox3DActive()) {
+    sp_set_user_track_roi(x0, y0, x1, y1, quotaFrac, on ? 1 : 0);
   }
 }
 
@@ -2341,7 +2971,7 @@ static bool computePoseAndTwistAtFrame(
     VioState *st, double ts,
     Eigen::Vector3d &p_cam, Eigen::Vector4d &q_cam,
     Eigen::Vector3d *omega_cam_out, Eigen::Vector3d *vel_cam_out,
-    bool read_only = false) {
+    bool read_only) {
   if (!st || !std::isfinite(ts)) return false;
 
   bool is_init = false;
@@ -2531,45 +3161,8 @@ static bool computePoseAndTwistAtFrame(
     R_WI = q.toRotationMatrix();
   }
 
-  // Apply world alignment atomically in the frozen T_sv_base frame:
-  //  - Actively 2-World locked in Ceres: keep live loop drift synced to exact 4-DoF cross-world
-  //    drift `cw_drift` (Identity before any CW closure, D_cw after) and apply T_sv_active = T_sv_base * D_cw.
-  //  - 2-World dropout/relocalizing with prior T_sv_base held: apply anchor-pinned 4-DoF loop drift
-  //    in W_vio FIRST (starting seamlessly from D_cw), then T_sv_base (zero double-application!).
-  //  - Pre-lock or standard VIO: apply 4-DoF loop drift directly.
-  const splatlock::SplatLockEngine::AlignmentState splat_st =
-      st->splat_lock ? st->splat_lock->getAlignmentState()
-                     : splatlock::SplatLockEngine::AlignmentState{};
-  if (splat_st.is_locked) {
-    if (!read_only && st->loop_closer && st->loop_closer->isEnabled()) {
-      supervins::Drift4DoF cw_d;
-      cw_d.yaw = splat_st.cw_yaw;
-      cw_d.t = splat_st.cw_t;
-      st->loop_closer->recordLockedLiveDrift(ts, cw_d);
-    }
-    R_WI = splat_st.R_sv_active * R_WI;
-    p_IinW = splat_st.R_sv_active * p_IinW + splat_st.t_sv_active;
-    v_IinW = splat_st.R_sv_active * v_IinW;
-  } else if (splat_st.has_alignment) {
-    if (st->loop_closer && st->loop_closer->isEnabled()) {
-      const supervins::Drift4DoF d = read_only
-          ? st->loop_closer->peekSmoothDrift()
-          : st->loop_closer->currentSmoothDrift(ts);
-      if (d.yaw != 0.0 || d.t.squaredNorm() > 0.0) {
-        const Eigen::Matrix3d Rz = d.R();
-        R_WI = Rz * R_WI;
-        p_IinW = Rz * p_IinW + d.t;
-        v_IinW = Rz * v_IinW;
-      }
-      R_WI = splat_st.R_sv_base * R_WI;
-      p_IinW = splat_st.R_sv_base * p_IinW + splat_st.t_sv_base;
-      v_IinW = splat_st.R_sv_base * v_IinW;
-    } else {
-      R_WI = splat_st.R_sv_active * R_WI;
-      p_IinW = splat_st.R_sv_active * p_IinW + splat_st.t_sv_active;
-      v_IinW = splat_st.R_sv_active * v_IinW;
-    }
-  } else if (st->loop_closer && st->loop_closer->isEnabled()) {
+  // Apply live 4-DoF loop-closure / Pre-Scan BA drift alignment when enabled.
+  if (st->loop_closer && st->loop_closer->isEnabled()) {
     const supervins::Drift4DoF d = read_only
         ? st->loop_closer->peekSmoothDrift()
         : st->loop_closer->currentSmoothDrift(ts);
@@ -2685,22 +3278,42 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLoopAnchorPointsWorld
   std::vector<float> pts = st->loop_closer->exportAnchorPointsWorld(cap);
   const jsize nPts = static_cast<jsize>(std::min<size_t>(static_cast<size_t>(cap), pts.size() / 3));
   if (nPts > 0) {
-    // Keep world frame consistent with nativeVioGetLandmarksWorld (W_splat when 2-World aligned).
-    const splatlock::SplatLockEngine::AlignmentState splat_st =
-        st->splat_lock ? st->splat_lock->getAlignmentState()
-                       : splatlock::SplatLockEngine::AlignmentState{};
-    if (splat_st.has_alignment) {
-      for (jsize i = 0; i < nPts; ++i) {
-        const Eigen::Vector3d p_vio(pts[i * 3 + 0], pts[i * 3 + 1], pts[i * 3 + 2]);
-        const Eigen::Vector3d p_sp = splat_st.R_sv_base * p_vio + splat_st.t_sv_base;
-        pts[i * 3 + 0] = static_cast<float>(p_sp.x());
-        pts[i * 3 + 1] = static_cast<float>(p_sp.y());
-        pts[i * 3 + 2] = static_cast<float>(p_sp.z());
-      }
-    }
     env->SetFloatArrayRegion(outXyzJ, 0, nPts * 3, pts.data());
   }
   return nPts;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPersistentMapPoints(
+    JNIEnv *env, jclass, jlong h, jfloatArray outXyzFlags4J, jint maxPts) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !st->persistent_map || !outXyzFlags4J || maxPts <= 0) return 0;
+  const jsize arrLen = env->GetArrayLength(outXyzFlags4J);
+  const int cap = std::min<int>(static_cast<int>(maxPts), static_cast<int>(arrLen / 4));
+  if (cap <= 0) return 0;
+  {
+    std::lock_guard<std::mutex> slk(st->state_mtx);
+    if (!st->initialized) return 0;
+  }
+  std::vector<float> pts;
+  const int nPts = st->persistent_map->copyRenderSnapshot(pts, cap);
+  if (nPts <= 0) return 0;
+
+  // Transform raw W_vio landmarks into the exact displayed world frame (matching live poses).
+  Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_align = Eigen::Vector3d::Zero();
+  const bool has_align = computeDisplayAlign(st, R_align, t_align);
+  if (has_align) {
+    for (int i = 0; i < nPts; ++i) {
+      const Eigen::Vector3d p_vio(pts[(size_t)i * 4 + 0], pts[(size_t)i * 4 + 1], pts[(size_t)i * 4 + 2]);
+      const Eigen::Vector3d p_disp = R_align * p_vio + t_align;
+      pts[(size_t)i * 4 + 0] = static_cast<float>(p_disp.x());
+      pts[(size_t)i * 4 + 1] = static_cast<float>(p_disp.y());
+      pts[(size_t)i * 4 + 2] = static_cast<float>(p_disp.z());
+    }
+  }
+  env->SetFloatArrayRegion(outXyzFlags4J, 0, static_cast<jsize>(nPts) * 4, pts.data());
+  return static_cast<jint>(nPts);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -2931,8 +3544,42 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSetStereoEpiPx(
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioResetLoopMap(JNIEnv *, jclass, jlong h) {
   auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->loop_closer) return;
-  st->loop_closer->reset();
+  if (!st) return;
+  st->pending_persistent_map_reset.store(true, std::memory_order_release);
+  if (st->est) st->est->clearLocalMapObservations();
+  st->local_map_size.store(0, std::memory_order_relaxed);
+  st->local_map_frozen.store(0, std::memory_order_relaxed);
+  st->local_map_hits.store(0, std::memory_order_relaxed);
+  st->local_map_active_inliers.store(0, std::memory_order_relaxed);
+  st->local_map_ba_locked.store(false, std::memory_order_relaxed);
+  if (st->loop_closer) st->loop_closer->reset();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLocalMapStats(
+    JNIEnv *env, jclass, jlong h, jintArray outJ) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !outJ) return JNI_FALSE;
+  const jsize len = env->GetArrayLength(outJ);
+  if (len < 4) return JNI_FALSE;
+  jint out5[5] = {
+      st->local_map_size.load(std::memory_order_relaxed),
+      st->local_map_frozen.load(std::memory_order_relaxed),
+      st->local_map_hits.load(std::memory_order_relaxed),
+      st->local_map_active_inliers.load(std::memory_order_relaxed),
+      st->local_map_ba_locked.load(std::memory_order_relaxed) ? 1 : 0,
+  };
+  env->SetIntArrayRegion(outJ, 0, len >= 5 ? 5 : 4, out5);
+  return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLocalMapReportJson(
+    JNIEnv *env, jclass, jlong h) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !st->persistent_map) return nullptr;
+  const std::string json = st->persistent_map->exportReportJson();
+  return env->NewStringUTF(json.c_str());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -2962,7 +3609,8 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSnapshotGlobalBa(JNIEnv 
   auto *st = reinterpret_cast<VioState *>(h);
   if (!st || !st->loop_closer) return 0;
   auto snap = st->loop_closer->exportGlobalBaSnapshot(
-      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height);
+      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height,
+      st->cfg.k1, st->cfg.k2, st->cfg.p1, st->cfg.p2);
   if (!snap) return 0;
   return reinterpret_cast<jlong>(snap.release());
 }
@@ -2973,31 +3621,306 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaFree(JNIEnv *, jcla
   delete snap;
 }
 
-extern "C" JNIEXPORT jdoubleArray JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFree(
-    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J) {
+namespace {
+
+static supervins::OfflineGlobalRacoBa::MatchFn makeGlobalBaMatcher() {
+  if (!sp_lightglue_ready()) return nullptr;
+  return [](const float *kp0, const float *desc0, int n0,
+            const float *kp1, const float *desc1, int n1,
+            int *out_pairs, int max_pairs) -> int {
+    // Single shared QNN-HTP LighterGlue (~6.7 ms/pair on Hexagon NPU).
+    const int nm = sp_lightglue_wait_match_scored(
+        kp0, desc0, n0, kp1, desc1, n1, 0.14f, out_pairs, nullptr, max_pairs);
+    if (nm >= 0) return nm;
+    return supervins::OfflineGlobalRacoBa::matchMnn64(desc0, n0, desc1, n1, out_pairs, max_pairs);
+  };
+}
+
+static bool writeBaPointsPly(
+    const char *path,
+    const std::vector<supervins::OfflineGlobalRacoBa::OptPoint> &pts) {
+  if (!path || path[0] == '\0' || pts.empty()) return false;
+  size_t hq_count = 0;
+  for (const auto &p : pts) {
+    if (supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(p)) ++hq_count;
+  }
+  const bool filter_hq = (hq_count > 0);
+  const size_t n_write = filter_hq ? hq_count : pts.size();
+  FILE *fp = std::fopen(path, "w");
+  if (!fp) return false;
+  std::fprintf(
+      fp,
+      "ply\nformat ascii 1.0\n"
+      "comment EasyScanner Global RaCo-C 6-DoF BA 3D landmarks (gold=laser-pinned, cyan=in-ROI, blue=context; obs>=3,>=6deg,<=1.8px)\n"
+      "element vertex %zu\n"
+      "property float x\nproperty float y\nproperty float z\n"
+      "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+      "end_header\n",
+      n_write);
+  for (const auto &p : pts) {
+    if (filter_hq && !supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(p)) continue;
+    int r = 110, g = 168, b = 254;
+    if (p.has_laser_depth) {
+      r = 255; g = 215; b = 0;      // Gold: laser-depth-coupled BA landmark
+    } else if (p.in_roi) {
+      r = 0; g = 230; b = 255;      // Cyan: on-object ROI BA landmark
+    }
+    std::fprintf(fp, "%.6f %.6f %.6f %d %d %d\n",
+                 p.p_w.x(), p.p_w.y(), p.p_w.z(), r, g, b);
+  }
+  std::fclose(fp);
+  return true;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioLockPreScanBa(
+    JNIEnv *env, jclass, jlong h, jobjectArray outMeta2J) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) ||
+      !st->loop_closer || !st->persistent_map) {
+    return 0;
+  }
+  const uint32_t epoch_before = st->reboot_epoch_.load(std::memory_order_acquire);
+  const uint64_t loop_gen_before = st->loop_closer->resetGen();
+  auto snap = st->loop_closer->exportGlobalBaSnapshot(
+      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height,
+      st->cfg.k1, st->cfg.k2, st->cfg.p1, st->cfg.p2);
+  if (!snap || snap->kfs.size() < 6) return 0;
+
+  // Run LighterGlue + 6-DoF Global RaCo-C BA completely lock-free on this background thread
+  // so 60 Hz camera preview & live VIO never stall!
+  supervins::OfflineGlobalRacoBa::Options bopt;
+  bopt.max_kfs = 50;      // fast ~0.4-0.9 s solve for pre-scan pass
+  bopt.max_pairs = 260;
+  bopt.pass1_iters = 10;
+  bopt.pass2_iters = 10;
+  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, makeGlobalBaMatcher(), bopt);
+
+  if (outMeta2J) {
+    const jsize len = env->GetArrayLength(outMeta2J);
+    if (len >= 1) {
+      jstring jJson = env->NewStringUTF(res.json_report.c_str());
+      if (jJson) { env->SetObjectArrayElement(outMeta2J, 0, jJson); env->DeleteLocalRef(jJson); }
+    }
+    if (len >= 2) {
+      jstring jSum = env->NewStringUTF(res.summary.c_str());
+      if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
+    }
+  }
+
+  if (!res.accepted || res.opt_points.size() < 20 || st->shutting_down.load(std::memory_order_relaxed)) {
+    return 0;
+  }
+  if (st->reboot_epoch_.load(std::memory_order_acquire) != epoch_before ||
+      st->loop_closer->resetGen() != loop_gen_before) {
+    __android_log_print(
+        ANDROID_LOG_WARN, VTAG,
+        "Pre-Scan Global BA discarded: VIO rebooted or loop map reset during solve");
+    return 0;
+  }
+
+  // Verify enough high-accuracy multi-view BA landmarks (obs>=3, parallax>=6deg, rms<=1.8px)
+  // survive BEFORE modifying loop_closer or persistent_map, so weak 2-view depth-tail points
+  // are never locked and an incomplete orbit never clobbers the live pre-scan map.
+  const supervins::ObjectBox3D box3d = supervins::getGlobalObjectBox3D();
+  int total_hq_cnt = 0;
+  int in_box_raw_cnt = 0;
+  int in_box_hq_cnt = 0;
+  for (const auto &op : res.opt_points) {
+    if (!op.p_w.allFinite()) continue;
+    const bool hq = supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(op);
+    if (hq) ++total_hq_cnt;
+    if (box3d.active && box3d.containsWorld3D(op.p_w.x(), op.p_w.y(), op.p_w.z(), 0.015)) {
+      ++in_box_raw_cnt;
+      if (hq) ++in_box_hq_cnt;
+    }
+  }
+  const int required_cnt = box3d.active ? in_box_hq_cnt : total_hq_cnt;
+  const int raw_pool_cnt = box3d.active ? in_box_raw_cnt : static_cast<int>(res.opt_points.size());
+  if (required_cnt < 20) {
+    __android_log_print(
+        ANDROID_LOG_INFO, VTAG,
+        "Pre-Scan Global BA failed: only %d/%d verified BA pts (obs>=%d, >=%.0fdeg, <=%.1fpx)%s (need >= 20) — no lock applied",
+        required_cnt, raw_pool_cnt,
+        supervins::OfflineGlobalRacoBa::kLockMinObs,
+        supervins::OfflineGlobalRacoBa::kLockMinParallaxDeg,
+        supervins::OfflineGlobalRacoBa::kLockMaxRmsReprojPx,
+        box3d.active ? " inside 3D box" : "");
+    if (outMeta2J) {
+      const jsize len = env->GetArrayLength(outMeta2J);
+      char sbuf[192];
+      std::snprintf(sbuf, sizeof(sbuf),
+                    "only %d/%d verified BA pts (obs>=%d, >=%.0fdeg)%s (need >= 20)",
+                    required_cnt, raw_pool_cnt,
+                    supervins::OfflineGlobalRacoBa::kLockMinObs,
+                    supervins::OfflineGlobalRacoBa::kLockMinParallaxDeg,
+                    box3d.active ? " inside 3D box" : "");
+      if (len >= 1) {
+        char jbuf[256];
+        std::snprintf(jbuf, sizeof(jbuf),
+                      "{\"accepted\":false,\"reason\":\"%s\",\"verified\":%d,\"raw_pool\":%d,\"total\":%zu}",
+                      box3d.active ? "too_few_verified_in_box_points" : "too_few_verified_points",
+                      required_cnt, raw_pool_cnt, res.opt_points.size());
+        jstring jJson = env->NewStringUTF(jbuf);
+        if (jJson) { env->SetObjectArrayElement(outMeta2J, 0, jJson); env->DeleteLocalRef(jJson); }
+      }
+      if (len >= 2) {
+        jstring jSum = env->NewStringUTF(sbuf);
+        if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
+      }
+    }
+    return 0;
+  }
+
+  // Apply BA-locked pre-scan keyframes & update live W_vio -> W_disp drift FIRST (abort if reset raced).
+  const int locked_kfs = st->loop_closer->applyPreScanBaLock(
+      res.selected_indices, res.opt_R_WC, res.opt_p_CinW, res.opt_points, loop_gen_before);
+  if (locked_kfs <= 0) {
+    __android_log_print(
+        ANDROID_LOG_WARN, VTAG,
+        "Pre-Scan Global BA aborted: loop map reset raced with anchor lock");
+    return 0;
+  }
+
+  Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d t_align = Eigen::Vector3d::Zero();
+  computeDisplayAlign(st, R_align, t_align);
+  const Eigen::Matrix3d R_align_inv = R_align.transpose();
+
+  // Compute exact 6-DoF rigid SE(3) alignment W_ba -> W_vio anchored on the last <= 3 selected
+  // pre-scan keyframes. This preserves 100% of internal BA rigidity (sub-pixel multi-view geometry)
+  // while eliminating global roll/pitch gravity tilt mismatch vs live VIO's IMU frame!
+  Eigen::Matrix3d R_vio_from_ba = R_align_inv;
+  Eigen::Vector3d t_vio_from_ba = -R_align_inv * t_align;
+  {
+    const size_t n_sel = std::min({res.selected_indices.size(), res.opt_R_WC.size(), res.opt_p_CinW.size()});
+    const size_t start_s = (n_sel > 3) ? (n_sel - 3) : 0;
+    Eigen::Matrix3d R_sum = Eigen::Matrix3d::Zero();
+    int cnt_r = 0;
+    for (size_t s = start_s; s < n_sel; ++s) {
+      const int orig = res.selected_indices[s];
+      if (orig < 0 || static_cast<size_t>(orig) >= snap->kfs.size()) continue;
+      const auto &kf = snap->kfs[static_cast<size_t>(orig)];
+      if (!kf.R_WC_vio.allFinite() || !res.opt_R_WC[s].allFinite()) continue;
+      R_sum += kf.R_WC_vio * res.opt_R_WC[s].transpose();
+      ++cnt_r;
+    }
+    if (cnt_r > 0 && R_sum.allFinite()) {
+      Eigen::JacobiSVD<Eigen::Matrix3d> svd(R_sum, Eigen::ComputeFullU | Eigen::ComputeFullV);
+      Eigen::Matrix3d R_cand = svd.matrixU() * svd.matrixV().transpose();
+      if (R_cand.determinant() < 0.0) {
+        Eigen::Matrix3d U = svd.matrixU();
+        U.col(2) *= -1.0;
+        R_cand = U * svd.matrixV().transpose();
+      }
+      if (R_cand.allFinite()) {
+        Eigen::Vector3d t_sum = Eigen::Vector3d::Zero();
+        int cnt_t = 0;
+        for (size_t s = start_s; s < n_sel; ++s) {
+          const int orig = res.selected_indices[s];
+          if (orig < 0 || static_cast<size_t>(orig) >= snap->kfs.size()) continue;
+          const auto &kf = snap->kfs[static_cast<size_t>(orig)];
+          if (!kf.p_CinW_vio.allFinite() || !res.opt_p_CinW[s].allFinite()) continue;
+          t_sum += (kf.p_CinW_vio - R_cand * res.opt_p_CinW[s]);
+          ++cnt_t;
+        }
+        if (cnt_t > 0 && t_sum.allFinite()) {
+          R_vio_from_ba = R_cand;
+          t_vio_from_ba = t_sum / static_cast<double>(cnt_t);
+        }
+      }
+    }
+  }
+
+  // Convert verified high-accuracy BA 3D points (obs>=3, parallax>=6deg, rms<=1.8px) into
+  // PersistentVioMap landmarks (raw W_vio) with exact 3D Scan Box classification in W_disp.
+  std::vector<supervins::PersistentVioMap::BundledLandmark> bundled;
+  bundled.reserve(static_cast<size_t>(required_cnt));
+  std::vector<float> lock_parallaxes;
+  std::vector<float> lock_reprojs;
+  lock_parallaxes.reserve(static_cast<size_t>(required_cnt));
+  lock_reprojs.reserve(static_cast<size_t>(required_cnt));
+  for (const auto &op : res.opt_points) {
+    if (!supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(op)) continue;
+    const bool in_box_3d = box3d.active
+        ? box3d.containsWorld3D(op.p_w.x(), op.p_w.y(), op.p_w.z(), 0.015)
+        : op.in_roi;
+    if (box3d.active && !in_box_3d) continue;
+    supervins::PersistentVioMap::BundledLandmark bl;
+    bl.p_w = R_vio_from_ba * op.p_w + t_vio_from_ba;
+    if (!bl.p_w.allFinite()) continue;
+    bl.num_views = op.num_views;
+    for (uint8_t vi = 0; vi < std::min<uint8_t>(op.num_views, 4); ++vi) {
+      Eigen::Vector3f vd = (R_vio_from_ba.cast<float>() * op.view_dirs[vi]);
+      const float vn = vd.norm();
+      bl.view_dirs[vi] = (vn > 1e-6f) ? (vd / vn) : op.view_dirs[vi];
+    }
+    std::memcpy(bl.desc, op.desc, sizeof(bl.desc));
+    bl.cov_xx = op.cov_xx;
+    bl.cov_xy = op.cov_xy;
+    bl.cov_yy = op.cov_yy;
+    bl.obs_count = op.obs_count;
+    bl.max_parallax_deg = op.max_parallax_deg;
+    bl.rms_reproj_px = op.rms_reproj_px;
+    bl.in_roi = in_box_3d;
+    bl.spans_loop = op.spans_loop;
+    bl.has_laser_depth = op.has_laser_depth;
+    bundled.push_back(bl);
+    lock_parallaxes.push_back(op.max_parallax_deg);
+    lock_reprojs.push_back(op.rms_reproj_px);
+  }
+  float med_para_deg = 0.0f;
+  float med_reproj_px = 0.0f;
+  if (!lock_parallaxes.empty()) {
+    const size_t mid = lock_parallaxes.size() / 2;
+    std::nth_element(lock_parallaxes.begin(), lock_parallaxes.begin() + mid, lock_parallaxes.end());
+    med_para_deg = lock_parallaxes[mid];
+    std::nth_element(lock_reprojs.begin(), lock_reprojs.begin() + mid, lock_reprojs.end());
+    med_reproj_px = lock_reprojs[mid];
+  }
+
+  const double lock_ts = snap->kfs.back().ts;
+  int installed = 0;
+  {
+    std::lock_guard<std::mutex> ebk(st->est_backend_mtx);
+    if (st->shutting_down.load(std::memory_order_acquire) ||
+        st->reboot_epoch_.load(std::memory_order_acquire) != epoch_before ||
+        st->loop_closer->resetGen() != loop_gen_before) {
+      __android_log_print(
+          ANDROID_LOG_WARN, VTAG,
+          "Pre-Scan Global BA commit aborted: VIO rebooted or reset before map install");
+      return 0;
+    }
+    // Consume any stale pre-lock pending_persistent_map_reset so vio-backend cannot wipe the
+    // freshly installed BA map on the next frame.
+    st->pending_persistent_map_reset.store(false, std::memory_order_release);
+    installed = st->persistent_map->installBundledMap(lock_ts, bundled);
+    if (installed > 0) {
+      if (st->est) st->est->clearLocalMapObservations();
+      const auto mt = st->persistent_map->telemetry();
+      st->local_map_size.store(mt.total_landmarks, std::memory_order_relaxed);
+      st->local_map_frozen.store(mt.frozen_landmarks, std::memory_order_relaxed);
+      st->local_map_ba_locked.store(true, std::memory_order_relaxed);
+      __android_log_print(
+          ANDROID_LOG_INFO, VTAG,
+          "Pre-Scan Global BA LOCKED: %d KFs anchored, %d/%d verified 3D pts installed (medPara=%.1fdeg, medReproj=%.2fpx, patch=%d/%d@%.0fms, laserTerms=%d, rms=%.2f->%.2fpx, %.0fms)",
+          locked_kfs, installed, raw_pool_cnt, med_para_deg, med_reproj_px,
+          res.patch_tracks_refined, res.patch_obs_refined, res.patch_ms,
+          res.laser_depth_terms, res.init_rms_px, res.final_rms_px, res.total_ms);
+    }
+  }
+  return installed;
+}
+
+static jdoubleArray solveGlobalBaAndFreeImpl(
+    JNIEnv *env, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ) {
   std::unique_ptr<supervins::OfflineGlobalRacoBa::Snapshot> snap(
       reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
   if (!snap) return nullptr;
 
-  // Prefer warm QNN-HTP LighterGlue (~3.5-8 ms/pair, zero contention since VIO is already stopped),
-  // falling back seamlessly to LoopMatcher GPU/CPU or pure-C++ 64-D MNN if unavailable.
-  supervins::OfflineGlobalRacoBa::MatchFn matcher = nullptr;
-  if (sp_lightglue_ready() || sp_loop_lightglue_ready()) {
-    matcher = [](const float *kp0, const float *desc0, int n0,
-                 const float *kp1, const float *desc1, int n1,
-                 int *out_pairs, int max_pairs) -> int {
-      const int nm = sp_lightglue_try_match_scored(
-          kp0, desc0, n0, kp1, desc1, n1, 0.14f, out_pairs, nullptr, max_pairs);
-      if (nm >= 0) return nm;
-      if (sp_loop_lightglue_ready()) {
-        return sp_loop_lightglue_match(kp0, desc0, n0, kp1, desc1, n1, out_pairs, max_pairs);
-      }
-      return supervins::OfflineGlobalRacoBa::matchMnn64(desc0, n0, desc1, n1, out_pairs, max_pairs);
-    };
-  }
-
-  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, matcher);
+  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, makeGlobalBaMatcher());
   if (outMeta2J) {
     const jsize len = env->GetArrayLength(outMeta2J);
     if (len >= 1) {
@@ -3016,10 +3939,29 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFree(
     }
   }
   if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (outPlyPathJ && !res.opt_points.empty()) {
+    const char *cpath = env->GetStringUTFChars(outPlyPathJ, nullptr);
+    if (cpath) {
+      writeBaPointsPly(cpath, res.opt_points);
+      env->ReleaseStringUTFChars(outPlyPathJ, cpath);
+    }
+  }
   jdoubleArray arr = env->NewDoubleArray((jsize)res.deltas_6dof.size());
   if (!arr) return nullptr;
   env->SetDoubleArrayRegion(arr, 0, (jsize)res.deltas_6dof.size(), res.deltas_6dof.data());
   return arr;
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFree(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, nullptr);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFreeWithPly(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, outPlyPathJ);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -3327,8 +4269,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioZuptTuneRun(
   struct SolveGuard {
     VioState *s;
     ~SolveGuard() {
-      uint32_t new_ep = 0;
-      bool did_reset = false;
       if (!s->shutting_down.load(std::memory_order_relaxed)) {
         // Reset live Estimator, frontend tracks, loop map, and queued jobs on a clean slate
         // with the calibrated disk bias prior (not drifted live ba) and re-seeded recent IMU.
@@ -3364,6 +4304,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioZuptTuneRun(
         if (s->loop_closer) {
           s->loop_closer->reset();
         }
+        s->pending_persistent_map_reset.store(true, std::memory_order_release);
+        s->local_map_size.store(0, std::memory_order_relaxed);
+        s->local_map_frozen.store(0, std::memory_order_relaxed);
+        s->local_map_hits.store(0, std::memory_order_relaxed);
+        s->local_map_active_inliers.store(0, std::memory_order_relaxed);
+        s->local_map_ba_locked.store(false, std::memory_order_relaxed);
         s->initialized = false;
         s->init_ready_to_move = false;
         s->zupt_active = false;
@@ -3371,14 +4317,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioZuptTuneRun(
         s->state_history.clear();
         s->predicted_pts_snapshot.clear();
         s->landmarks_world_xyz.clear();
-        new_ep = s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        did_reset = true;
+        s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel);
         s->tune_solving.store(false, std::memory_order_release);
       } else {
         s->tune_solving.store(false, std::memory_order_release);
-      }
-      if (did_reset && s->splat_lock) {
-        s->splat_lock->onVioReboot(new_ep);
       }
       s->backend_space_cv.notify_all();
       s->backend_cv.notify_all();
@@ -3667,8 +4609,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioImuTrustTuneRun(
   struct ImuSolveGuard {
     VioState *s;
     ~ImuSolveGuard() {
-      uint32_t new_ep = 0;
-      bool did_reset = false;
       if (!s->shutting_down.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> flk(s->frame_mtx);
         std::lock_guard<std::mutex> blk(s->backend_mtx);
@@ -3698,6 +4638,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioImuTrustTuneRun(
           }
         }
         if (s->loop_closer) s->loop_closer->reset();
+        s->pending_persistent_map_reset.store(true, std::memory_order_release);
+        s->local_map_size.store(0, std::memory_order_relaxed);
+        s->local_map_frozen.store(0, std::memory_order_relaxed);
+        s->local_map_hits.store(0, std::memory_order_relaxed);
+        s->local_map_active_inliers.store(0, std::memory_order_relaxed);
+        s->local_map_ba_locked.store(false, std::memory_order_relaxed);
         s->initialized = false;
         s->init_ready_to_move = false;
         s->zupt_active = false;
@@ -3705,14 +4651,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioImuTrustTuneRun(
         s->state_history.clear();
         s->predicted_pts_snapshot.clear();
         s->landmarks_world_xyz.clear();
-        new_ep = s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        did_reset = true;
+        s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel);
         s->tune_solving.store(false, std::memory_order_release);
       } else {
         s->tune_solving.store(false, std::memory_order_release);
-      }
-      if (did_reset && s->splat_lock) {
-        s->splat_lock->onVioReboot(new_ep);
       }
       s->backend_space_cv.notify_all();
       s->backend_cv.notify_all();
@@ -3997,8 +4939,15 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToBig(
   const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
   const std::string tag = raw ? raw : "big";
   if (raw) env->ReleaseStringUTFChars(tagJ, raw);
-  // Keep caller's existing Android HandlerThread priority (nice_val = 0 leaves priority unchanged).
-  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG, tag.c_str(), 0);
+  // Route es-proc (and its 2-thread Rayon laser pool) onto dedicated BIG_LASER cores (cpu3..4)
+  // so full-res laser extraction never contends with VIO on BIG_VIO (cpu5..6).
+  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_LASER, tag.c_str(), 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeSetVioVisNpuBusy(
+    JNIEnv *, jclass, jboolean busy) {
+  sp_npu_vio_vis_set_busy(busy ? 1 : 0);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -4008,6 +4957,15 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToLittle(
   const std::string tag = raw ? raw : "little";
   if (raw) env->ReleaseStringUTFChars(tagJ, raw);
   return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::LITTLE, tag.c_str(), (int)niceVal);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeUnpinCurrentThread(
+    JNIEnv *env, jclass, jstring tagJ) {
+  const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
+  const std::string tag = raw ? raw : "all";
+  if (raw) env->ReleaseStringUTFChars(tagJ, raw);
+  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::ALL_CORES, tag.c_str(), 0);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -4076,273 +5034,4 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioPrecomputeStereo(
   slk.unlock();
   st->stereo_cv.notify_one();
   return JNI_TRUE;
-}
-
-// ---------------- 2-World Gaussian Splat <-> Live VIO Lock JNI ----------------
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockLoad(
-    JNIEnv *env, jclass, jlong h, jlong spHandle, jstring plyPathJ, jstring sfmMapPathJ,
-    jfloatArray kfC2ws16J, jfloatArray kfKnorms4J, jint numKf) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !plyPathJ) return JNI_FALSE;
-  const char *raw = env->GetStringUTFChars(plyPathJ, nullptr);
-  const std::string ply_path = raw ? raw : "";
-  if (raw) env->ReleaseStringUTFChars(plyPathJ, raw);
-  if (ply_path.empty()) return JNI_FALSE;
-
-  std::string sfm_map_path;
-  if (sfmMapPathJ) {
-    const char *sraw = env->GetStringUTFChars(sfmMapPathJ, nullptr);
-    if (sraw) {
-      sfm_map_path = sraw;
-      env->ReleaseStringUTFChars(sfmMapPathJ, sraw);
-    }
-  }
-
-  std::vector<splatlock::KeyframePose> kfs;
-  const int n = std::max(0, std::min(16, (int)numKf));
-  if (n > 0 && kfC2ws16J && env->GetArrayLength(kfC2ws16J) >= n * 16) {
-    std::vector<float> c2ws((size_t)n * 16);
-    env->GetFloatArrayRegion(kfC2ws16J, 0, n * 16, c2ws.data());
-    std::vector<float> ks((size_t)n * 4, 0.0f);
-    if (kfKnorms4J && env->GetArrayLength(kfKnorms4J) >= n * 4) {
-      env->GetFloatArrayRegion(kfKnorms4J, 0, n * 4, ks.data());
-    }
-    kfs.resize(n);
-    for (int i = 0; i < n; ++i) {
-      std::memcpy(kfs[i].c2w, c2ws.data() + (size_t)i * 16, 16 * sizeof(float));
-      std::memcpy(kfs[i].k_norm, ks.data() + (size_t)i * 4, 4 * sizeof(float));
-    }
-  }
-  return st->splat_lock->loadAsync((int64_t)spHandle, ply_path, kfs, sfm_map_path) ? JNI_TRUE : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockClear(
-    JNIEnv *, jclass, jlong h) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (st && st->splat_lock) {
-    st->splat_lock->clear();
-  }
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockSetPeriodicRelock(
-    JNIEnv *, jclass, jlong h, jboolean enabled) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (st && st->splat_lock) {
-    const bool en = (enabled == JNI_TRUE);
-    st->splat_lock->setPeriodicRelockEnabled(en);
-    __android_log_print(ANDROID_LOG_INFO, "SplatLock",
-                        "2-World periodic SfM/LightGlue snaps: %s", en ? "ON" : "OFF");
-  }
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockHotSwap(
-    JNIEnv *env, jclass, jlong h, jstring plyPathJ,
-    jfloatArray newKfC2ws16J, jfloatArray newKfKnorms4J, jint numNewKf) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !plyPathJ) return JNI_FALSE;
-  const char *raw = env->GetStringUTFChars(plyPathJ, nullptr);
-  const std::string ply_path = raw ? raw : "";
-  if (raw) env->ReleaseStringUTFChars(plyPathJ, raw);
-
-  std::vector<splatlock::KeyframePose> kfs;
-  if (numNewKf > 0 && newKfC2ws16J && env->GetArrayLength(newKfC2ws16J) >= numNewKf * 16) {
-    std::vector<float> c2ws((size_t)numNewKf * 16);
-    env->GetFloatArrayRegion(newKfC2ws16J, 0, numNewKf * 16, c2ws.data());
-    std::vector<float> ks((size_t)numNewKf * 4, 0.0f);
-    if (newKfKnorms4J && env->GetArrayLength(newKfKnorms4J) >= numNewKf * 4) {
-      env->GetFloatArrayRegion(newKfKnorms4J, 0, numNewKf * 4, ks.data());
-    }
-    kfs.resize((size_t)numNewKf);
-    for (int i = 0; i < numNewKf; ++i) {
-      std::memcpy(kfs[i].c2w, c2ws.data() + (size_t)i * 16, 16 * sizeof(float));
-      std::memcpy(kfs[i].k_norm, ks.data() + (size_t)i * 4, 4 * sizeof(float));
-    }
-  }
-  return st->splat_lock->hotSwapPlyAsync(ply_path, kfs) ? JNI_TRUE : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockGetStatus(
-    JNIEnv *env, jclass, jlong h, jfloatArray out12J) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !out12J || env->GetArrayLength(out12J) < 12) return JNI_FALSE;
-  const splatlock::LockStatus s = st->splat_lock->getStatus();
-  const jsize len = env->GetArrayLength(out12J);
-  jfloat out[16] = {
-      (jfloat)s.state,
-      (jfloat)s.gaussians,
-      (jfloat)s.keyframes,
-      (jfloat)s.inliers,
-      s.reproj_px,
-      s.delta_mm,
-      s.delta_deg,
-      s.render_ms,
-      s.match_ms,
-      (jfloat)s.lock_count,
-      (jfloat)s.using_vulkan,
-      (jfloat)s.has_preview,
-      s.ar_hole_pct,
-      s.ar_amber_pct,
-      s.lock_hz,
-      (jfloat)s.klt_mode,
-  };
-  const jsize write_n = (len >= 16) ? 16 : ((len >= 14) ? 14 : 12);
-  env->SetFloatArrayRegion(out12J, 0, write_n, out);
-  return JNI_TRUE;
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockGetAlignment(
-    JNIEnv *env, jclass, jlong h, jdoubleArray out16J) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !out16J || env->GetArrayLength(out16J) < 16) return JNI_FALSE;
-  Eigen::Matrix3d R_sv;
-  Eigen::Vector3d t_sv;
-  // Always export the frozen base alignment T_sv_base so VioLoopTrajectoryPolisher conjugates
-  // all per-knot 4-DoF cross-world & visual loop deltas in one consistent world frame across
-  // the entire scan (zero seam across 1 or multiple large-drift cross-world loop closures).
-  if (!st->splat_lock->getBaseAlignmentTransform(R_sv, t_sv)) return JNI_FALSE;
-  jdouble m[16] = {
-      R_sv(0, 0), R_sv(0, 1), R_sv(0, 2), t_sv.x(),
-      R_sv(1, 0), R_sv(1, 1), R_sv(1, 2), t_sv.y(),
-      R_sv(2, 0), R_sv(2, 1), R_sv(2, 2), t_sv.z(),
-      0.0, 0.0, 0.0, 1.0,
-  };
-  env->SetDoubleArrayRegion(out16J, 0, 16, m);
-  return JNI_TRUE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockSetLaserMask(
-    JNIEnv *env, jclass, jlong h,
-    jfloatArray pts640J, jint nPts,
-    jdouble cx, jdouble cy, jdouble nx, jdouble ny, jdouble hw, jboolean bandOn) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !st->splat_lock->isActive()) return;
-  std::vector<float> pts;
-  const int n = std::max(0, (int)nPts);
-  if (n > 0 && pts640J && env->GetArrayLength(pts640J) >= n * 2) {
-    pts.resize((size_t)n * 2);
-    env->GetFloatArrayRegion(pts640J, 0, n * 2, pts.data());
-  }
-  st->splat_lock->setLaserMask(
-      pts.empty() ? nullptr : pts.data(),
-      static_cast<int>(pts.size() / 2),
-      (float)cx, (float)cy, (float)nx, (float)ny, (float)hw,
-      bandOn == JNI_TRUE);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockGetPreview(
-    JNIEnv *env, jclass, jlong h, jbyteArray outRgbaJ, jint w, jint hPx, jint mode) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !outRgbaJ) return JNI_FALSE;
-  const jsize need = w * hPx * 4;
-  if (need <= 0 || env->GetArrayLength(outRgbaJ) < need) return JNI_FALSE;
-  std::vector<uint8_t> tmp((size_t)need);
-  if (!st->splat_lock->copyPreviewRgba(tmp.data(), (int)w, (int)hPx, (int)mode)) return JNI_FALSE;
-  env->SetByteArrayRegion(outRgbaJ, 0, need, reinterpret_cast<const jbyte *>(tmp.data()));
-  return JNI_TRUE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockSubmitYuv(
-    JNIEnv *env, jclass, jlong h,
-    jbyteArray yJ, jbyteArray uJ, jbyteArray vJ,
-    jint yStride, jint uvStride, jint uvPixStride, jint srcW, jint srcH) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !st->splat_lock->isActive() || !yJ || srcW <= 0 || srcH <= 0) return;
-  const jsize yLen = env->GetArrayLength(yJ);
-  const jsize uLen = uJ ? env->GetArrayLength(uJ) : 0;
-  const jsize vLen = vJ ? env->GetArrayLength(vJ) : 0;
-  auto *yPtr = static_cast<jbyte *>(env->GetPrimitiveArrayCritical(yJ, nullptr));
-  auto *uPtr = (yPtr && uJ) ? static_cast<jbyte *>(env->GetPrimitiveArrayCritical(uJ, nullptr)) : nullptr;
-  auto *vPtr = (yPtr && vJ) ? static_cast<jbyte *>(env->GetPrimitiveArrayCritical(vJ, nullptr)) : nullptr;
-  if (!yPtr) return;
-
-  constexpr int DW = splatlock::SplatLockEngine::kLiveRgbW;
-  constexpr int DH = splatlock::SplatLockEngine::kLiveRgbH;
-  uint8_t rgb[DW * DH * 3];
-  const auto *yU = reinterpret_cast<const uint8_t *>(yPtr);
-  const auto *uU = reinterpret_cast<const uint8_t *>(uPtr);
-  const auto *vU = reinterpret_cast<const uint8_t *>(vPtr);
-  const bool haveUv = (uU != nullptr && vU != nullptr && uvStride > 0 && uvPixStride > 0);
-  const float sxF = float(srcW) / float(DW);
-  const float syF = float(srcH) / float(DH);
-  auto clamp255 = [](int x) -> uint8_t { return static_cast<uint8_t>(x < 0 ? 0 : (x > 255 ? 255 : x)); };
-
-  for (int dy = 0; dy < DH; ++dy) {
-    const int sy = std::min(srcH - 1, int((dy + 0.5f) * syF));
-    const int yRow = sy * yStride;
-    const int uvRow = (sy >> 1) * uvStride;
-    uint8_t *dstRow = rgb + size_t(dy) * DW * 3;
-    for (int dx = 0; dx < DW; ++dx) {
-      const int sx = std::min(srcW - 1, int((dx + 0.5f) * sxF));
-      const int yi = yRow + sx;
-      const int Y = (yi >= 0 && yi < yLen) ? int(yU[yi]) : 0;
-      if (haveUv) {
-        const int uvi = uvRow + (sx >> 1) * uvPixStride;
-        const int U = (uvi >= 0 && uvi < uLen) ? (int(uU[uvi]) - 128) : 0;
-        const int V = (uvi >= 0 && uvi < vLen) ? (int(vU[uvi]) - 128) : 0;
-        dstRow[dx * 3 + 0] = clamp255(Y + ((359 * V + 128) >> 8));
-        dstRow[dx * 3 + 1] = clamp255(Y - ((88 * U + 183 * V + 128) >> 8));
-        dstRow[dx * 3 + 2] = clamp255(Y + ((454 * U + 128) >> 8));
-      } else {
-        dstRow[dx * 3 + 0] = dstRow[dx * 3 + 1] = dstRow[dx * 3 + 2] = static_cast<uint8_t>(Y);
-      }
-    }
-  }
-
-  if (vPtr) env->ReleasePrimitiveArrayCritical(vJ, vPtr, JNI_ABORT);
-  if (uPtr) env->ReleasePrimitiveArrayCritical(uJ, uPtr, JNI_ABORT);
-  env->ReleasePrimitiveArrayCritical(yJ, yPtr, JNI_ABORT);
-
-  st->splat_lock->submitLiveRgb320(rgb);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockFilterLaserPoints(
-    JNIEnv *env, jclass, jlong h,
-    jdoubleArray c2wLive16J, jfloatArray ptsCamMmJ, jint count,
-    jfloat maxDepthErrMm, jbyteArray outKeepMaskJ, jfloatArray outStats4J) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !c2wLive16J || !ptsCamMmJ || !outKeepMaskJ || count <= 0) return JNI_FALSE;
-  if (env->GetArrayLength(c2wLive16J) < 16 || env->GetArrayLength(ptsCamMmJ) < count * 3 ||
-      env->GetArrayLength(outKeepMaskJ) < count) {
-    return JNI_FALSE;
-  }
-  double c2w[16];
-  env->GetDoubleArrayRegion(c2wLive16J, 0, 16, c2w);
-  std::vector<float> pts((size_t)count * 3);
-  env->GetFloatArrayRegion(ptsCamMmJ, 0, count * 3, pts.data());
-  std::vector<uint8_t> keep((size_t)count, 1);
-  float stats4[4] = {float(count), 0.0f, 0.0f, -1.0f};
-  if (!st->splat_lock->filterLaserPoints(c2w, pts.data(), (int)count, maxDepthErrMm, keep.data(), stats4)) {
-    return JNI_FALSE;
-  }
-  env->SetByteArrayRegion(outKeepMaskJ, 0, count, reinterpret_cast<const jbyte *>(keep.data()));
-  if (outStats4J && env->GetArrayLength(outStats4J) >= 4) {
-    env->SetFloatArrayRegion(outStats4J, 0, 4, stats4);
-  }
-  return JNI_TRUE;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSplatLockGetPoints(
-    JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jint maxPts) {
-  auto *st = reinterpret_cast<VioState *>(h);
-  if (!st || !st->splat_lock || !outXyzJ || maxPts <= 0) return 0;
-  const int cap = std::min((int)maxPts, (int)(env->GetArrayLength(outXyzJ) / 3));
-  if (cap <= 0) return 0;
-  std::vector<float> tmp((size_t)cap * 3);
-  const int cnt = st->splat_lock->copySplatPoints(tmp.data(), cap);
-  if (cnt > 0) {
-    env->SetFloatArrayRegion(outXyzJ, 0, cnt * 3, tmp.data());
-  }
-  return (jint)cnt;
 }

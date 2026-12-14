@@ -279,13 +279,16 @@ void get_inliers(const CameraPose &pose, const std::vector<Line2D> &lines2D, con
 int get_inliers(const CameraPose &pose, const std::vector<Point2D> &x1, const std::vector<Point2D> &x2,
                 double sq_threshold, std::vector<char> *inliers) {
     inliers->resize(x1.size());
-    Eigen::Matrix3d E;
-    essential_from_motion(pose, &E);
-    const double E0_0 = E(0, 0), E0_1 = E(0, 1), E0_2 = E(0, 2);
-    const double E1_0 = E(1, 0), E1_1 = E(1, 1), E1_2 = E(1, 2);
-    const double E2_0 = E(2, 0), E2_1 = E(2, 1), E2_2 = E(2, 2);
+    const Eigen::Matrix3d R = pose.R();
+    const double R00 = R(0, 0), R01 = R(0, 1), R02 = R(0, 2);
+    const double R10 = R(1, 0), R11 = R(1, 1), R12 = R(1, 2);
+    const double R20 = R(2, 0), R21 = R(2, 1), R22 = R(2, 2);
+    const double tx = pose.t(0), ty = pose.t(1), tz = pose.t(2);
+    const double E0_0 = -tz * R10 + ty * R20, E0_1 = -tz * R11 + ty * R21, E0_2 = -tz * R12 + ty * R22;
+    const double E1_0 =  tz * R00 - tx * R20, E1_1 =  tz * R01 - tx * R21, E1_2 =  tz * R02 - tx * R22;
+    const double E2_0 = -ty * R00 + tx * R10, E2_1 = -ty * R01 + tx * R11, E2_2 = -ty * R02 + tx * R12;
 
-    size_t inlier_count = 0.0;
+    size_t inlier_count = 0;
     for (size_t k = 0; k < x1.size(); ++k) {
         const double x1_0 = x1[k](0), x1_1 = x1[k](1);
         const double x2_0 = x2[k](0), x2_1 = x2[k](1);
@@ -296,20 +299,26 @@ int get_inliers(const CameraPose &pose, const std::vector<Point2D> &x1, const st
 
         const double Ex2_0 = E0_0 * x2_0 + E1_0 * x2_1 + E2_0;
         const double Ex2_1 = E0_1 * x2_0 + E1_1 * x2_1 + E2_1;
-        // const double Ex2_2 = E0_2 * x2_0 + E1_2 * x2_1 + E2_2;
 
         const double C = x2_0 * Ex1_0 + x2_1 * Ex1_1 + Ex1_2;
-
-        const double Cx = Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1;
-        const double Cy = Ex2_0 * Ex2_0 + Ex2_1 * Ex2_1;
-
-        const double r2 = C * C / (Cx + Cy);
+        const double r2 = (C * C) / (Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1 + Ex2_0 * Ex2_0 + Ex2_1 * Ex2_1);
 
         bool inlier = (r2 < sq_threshold);
         if (inlier) {
-            bool cheirality =
-                check_cheirality(pose, x1[k].homogeneous().normalized(), x2[k].homogeneous().normalized(), 0.01);
-            if (cheirality) {
+            const double inv1 = 1.0 / std::sqrt(x1_0 * x1_0 + x1_1 * x1_1 + 1.0);
+            const double inv2 = 1.0 / std::sqrt(x2_0 * x2_0 + x2_1 * x2_1 + 1.0);
+            const double p1x = x1_0 * inv1, p1y = x1_1 * inv1, p1z = inv1;
+            const double p2x = x2_0 * inv2, p2y = x2_1 * inv2, p2z = inv2;
+            const double rx = R00 * p1x + R01 * p1y + R02 * p1z;
+            const double ry = R10 * p1x + R11 * p1y + R12 * p1z;
+            const double rz = R20 * p1x + R21 * p1y + R22 * p1z;
+            const double a = -(rx * p2x + ry * p2y + rz * p2z);
+            const double b1 = -(rx * tx + ry * ty + rz * tz);
+            const double b2 = p2x * tx + p2y * ty + p2z * tz;
+            const double lambda1 = b1 - a * b2;
+            const double lambda2 = -a * b1 + b2;
+            const double min_d = 0.01 * (1.0 - a * a);
+            if (lambda1 > min_d && lambda2 > min_d) {
                 inlier_count++;
             } else {
                 inlier = false;

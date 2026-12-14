@@ -36,8 +36,8 @@ namespace poselib {
 void HomographyEstimator::generate_models(std::vector<Eigen::Matrix3d> *models) {
     sampler.generate_sample(&sample);
     for (size_t k = 0; k < sample_sz; ++k) {
-        x1s[k] = x1[sample[k]].homogeneous().normalized();
-        x2s[k] = x2[sample[k]].homogeneous().normalized();
+        x1s[k] = u1[sample[k]];
+        x2s[k] = u2[sample[k]];
     }
     Eigen::Matrix3d H;
     int sols = homography_4pt(x1s, x2s, &H, true);
@@ -48,6 +48,38 @@ void HomographyEstimator::generate_models(std::vector<Eigen::Matrix3d> *models) 
 
 double HomographyEstimator::score_model(const Eigen::Matrix3d &H, size_t *inlier_count) const {
     return compute_homography_msac_score(H, x1, x2, opt.max_reproj_error * opt.max_reproj_error, inlier_count);
+}
+
+double HomographyEstimator::score_model_bounded(const Eigen::Matrix3d &H, size_t *inlier_count,
+                                                double best_score, size_t best_inliers) const {
+    const double sq_threshold = opt.max_reproj_error * opt.max_reproj_error;
+    const double H0_0 = H(0, 0), H0_1 = H(0, 1), H0_2 = H(0, 2);
+    const double H1_0 = H(1, 0), H1_1 = H(1, 1), H1_2 = H(1, 2);
+    const double H2_0 = H(2, 0), H2_1 = H(2, 1), H2_2 = H(2, 2);
+
+    const size_t n = x1.size();
+    size_t inl = 0;
+    double score = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+        const double x1_0 = x1[k](0), x1_1 = x1[k](1);
+        const double x2_0 = x2[k](0), x2_1 = x2[k](1);
+        const double inv_Hx1_2 = 1.0 / (H2_0 * x1_0 + H2_1 * x1_1 + H2_2);
+        const double r0 = (H0_0 * x1_0 + H0_1 * x1_1 + H0_2) * inv_Hx1_2 - x2_0;
+        const double r1 = (H1_0 * x1_0 + H1_1 * x1_1 + H1_2) * inv_Hx1_2 - x2_1;
+        const double r2 = r0 * r0 + r1 * r1;
+        if (r2 < sq_threshold) {
+            ++inl;
+            score += r2;
+        } else {
+            score += sq_threshold;
+        }
+        if (score >= best_score && inl + (n - 1 - k) <= best_inliers) {
+            *inlier_count = 0;
+            return best_score;
+        }
+    }
+    *inlier_count = inl;
+    return score;
 }
 
 void HomographyEstimator::refine_model(Eigen::Matrix3d *H) const {

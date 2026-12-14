@@ -613,4 +613,137 @@ class VioSurfaceLaserCalibratorTest {
             AppSettings.DEFAULT_LASER_LOOP_CLOSURE,
         )
     }
+
+    @Test
+    fun shouldFeedLaserDepthToVioBlocksCalibrationAndBadOrStereoPlanes() {
+        val goodPlane = AutoLaserPlane.PlaneModel(
+            nx = 0.985, ny = -0.045, nz = 0.165, dMm = -73.0,
+            residualMadMm = 0.6, inlierCount = 400, zSpanMm = 260.0,
+            source = AutoLaserPlane.SOURCE_VIO_SURFACE, totalPoints = 420,
+            activeBins = 12, framesAccepted = 40, ySpanMm = 160.0,
+            surfaceMadMm = 2.0, maxBinBiasMm = 0.4, estErr30cmMm = 1.8,
+            azimuthSpanDeg = 120.0, deskMadMm = 1.6,
+        )
+        val badPlane = goodPlane.copy(residualMadMm = 1.9, maxBinBiasMm = 2.3, estErr30cmMm = 9.5, deskMadMm = 5.2)
+        val stereoPlane = goodPlane.copy(source = AutoLaserPlane.SOURCE_STEREO)
+
+        // Never feed laser depth back into VIO while calibrating/refitting!
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, false, goodPlane))
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, true, goodPlane))
+        // Never feed stereo-only or BAD/null planes
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, null))
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, stereoPlane))
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, badPlane))
+        // Allow board-calibrated plane or FAIR/GOOD VIO-surface plane when not refitting
+        assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, true, null))
+        assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, goodPlane))
+    }
+
+    @Test
+    fun acceptsStrongFlatDeskAmidHeavyBackgroundClutterAndPrunesPoisonedEarlyFrames() {
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1325.0, fy = 1325.0, cx = 960.0, cy = 720.0,
+            dist = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+        val nLen = sqrt(0.985 * 0.985 + (-0.045) * (-0.045) + 0.165 * 0.165)
+        val lx = 0.985 / nLen; val ly = -0.045 / nLen; val lz = 0.165 / nLen
+        val ld = -73.0
+
+        val rng = Random(4242)
+        // Build 75 flat desk landmarks (Z_w = 0) + 125 background clutter points (37.5% desk fraction!)
+        // Previously rejected 100% by MIN_SURFACE_INLIER_FRAC = 0.42 even with 75 coplanar desk points.
+        val deskAndClutter = FloatArray((75 + 125) * 3)
+        for (i in 0 until 75) {
+            val ix = i % 15; val iy = i / 15
+            deskAndClutter[i * 3] = (-0.28 + ix * 0.04).toFloat()
+            deskAndClutter[i * 3 + 1] = (-0.16 + iy * 0.08).toFloat()
+            deskAndClutter[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 0.004).toFloat()
+        }
+        for (i in 0 until 125) {
+            val idx = 75 + i
+            deskAndClutter[idx * 3] = ((rng.nextDouble() - 0.5) * 0.55).toFloat()
+            deskAndClutter[idx * 3 + 1] = ((rng.nextDouble() - 0.5) * 0.55).toFloat()
+            deskAndClutter[idx * 3 + 2] = (0.04 + rng.nextDouble() * 0.18).toFloat()
+        }
+
+        val cal = VioSurfaceLaserCalibrator()
+        // Phase 1 (epoch 0): inject 4 poisoned early frames with a 15 mm Z bias (simulating early VIO drift)
+        for (k in 0 until 4) {
+            val zM = 0.18 + k * 0.05
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, zM), yawRad = 0.0, tiltFromDownRad = 0.15)
+            // Synthesize laser pixels from a shifted bogus plane (-88 mm instead of -73 mm!)
+            val pxBad = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ld - 15.0, pxNoise = 0.25, rng = rng)
+            cal.feed(deskAndClutter, pose, pxBad, 0, pxBad.size / 2, cam, loopClosureEpoch = 0)
+        }
+        // Phase 2 (epoch 1 after loop closure): sweep cleanly across 16–44 cm and 0°..180° azimuth
+        // using the exact true plane (-73 mm) — pruning must evict the 4 poisoned epoch-0 frames!
+        var latest: AutoLaserPlane.PlaneModel? = null
+        val yaws = doubleArrayOf(0.0, 0.55, 1.15, 1.75, 2.35, 3.05)
+        val depths = doubleArrayOf(0.17, 0.21, 0.25, 0.30, 0.35, 0.40, 0.44)
+        // First pass through LOOP_SETTLE_FRAMES settle frames
+        for (s in 0 until 10) {
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.24), yawRad = 0.2, tiltFromDownRad = 0.16)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ld, pxNoise = 0.25, rng = rng)
+            latest = cal.feed(deskAndClutter, pose, px, 0, px.size / 2, cam, loopClosureEpoch = 1)
+        }
+        for (y in yaws) {
+            for (zM in depths) {
+                val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, zM), yawRad = y, tiltFromDownRad = 0.16)
+                val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ld, pxNoise = 0.25, rng = rng)
+                latest = cal.feed(deskAndClutter, pose, px, 0, px.size / 2, cam, loopClosureEpoch = 1)
+            }
+        }
+        assertNotNull("Must lock desk plane despite 37.5% desk fraction amid clutter", latest)
+        val locked = latest!!
+        assertEquals(
+            "Pruning poisoned epoch-0 frames must recover GOOD grade (weak=${locked.weakReasons()}, B=${locked.baselineMm}, mad=${locked.residualMadMm}, desk=${locked.deskMadMm}, bias=${locked.maxBinBiasMm}, e30=${locked.estErr30cmMm})",
+            AutoLaserPlane.QualityGrade.GOOD,
+            locked.qualityGrade(),
+        )
+        assertTrue("Expected baseline within 1.5 mm of 73 mm, got ${locked.baselineMm}", abs(locked.baselineMm - 73.0) < 1.5)
+    }
+
+    @Test
+    fun locksFlatSurfaceWhenInFrustumInlierFractionIs28PercentAfterSvd() {
+        // Reproduces exact Fold5 120° UW room clutter (`front=237, inl=66..74 (28%..31%)`) where
+        // RANSAC accepted strongFlatDesk but post-SVD previously killed 100% of frames with
+        // `post_svd_inliers` because it forgot `&& !strongFlatDeskPost`.
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rawN = doubleArrayOf(0.9929, -0.040, 0.112)
+        val nLen = sqrt(rawN[0] * rawN[0] + rawN[1] * rawN[1] + rawN[2] * rawN[2])
+        val lx = rawN[0] / nLen; val ly = rawN[1] / nLen; val lz = rawN[2] / nLen
+        val ld = -71.0
+        val rng = Random(4242)
+
+        // 65 flat desk points + 165 in-frustum 3D clutter points = 230 points (28.3% desk fraction!)
+        val cloud = FloatArray((65 + 165) * 3)
+        for (i in 0 until 65) {
+            val ix = i % 13; val iy = i / 13
+            cloud[i * 3] = (-0.18 + ix * 0.03).toFloat()
+            cloud[i * 3 + 1] = (-0.10 + iy * 0.05).toFloat()
+            cloud[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 0.004).toFloat()
+        }
+        for (i in 0 until 165) {
+            val idx = 65 + i
+            cloud[idx * 3] = ((rng.nextDouble() - 0.5) * 0.34).toFloat()
+            cloud[idx * 3 + 1] = ((rng.nextDouble() - 0.5) * 0.28).toFloat()
+            cloud[idx * 3 + 2] = (0.03 + rng.nextDouble() * 0.18).toFloat()
+        }
+
+        val cal = VioSurfaceLaserCalibrator()
+        var latest: AutoLaserPlane.PlaneModel? = null
+        val yaws = doubleArrayOf(0.0, 0.7, 1.5, 2.3)
+        val depths = doubleArrayOf(0.24, 0.28, 0.32, 0.36, 0.40, 0.44)
+        for (y in yaws) {
+            for (zM in depths) {
+                val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, zM), yawRad = y, tiltFromDownRad = 0.12)
+                val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ld, pxNoise = 0.25, rng = rng)
+                latest = cal.feed(cloud, pose, px, 0, px.size / 2, cam)
+            }
+        }
+        assertTrue("Flat surface at ~28% inlier fraction must be detected (reason=${cal.lastDiag.rejectReason})", cal.lastStatus.surfaceDetected)
+        assertNotNull("Must lock laser plane at ~28% in-frustum flat-desk ratio", latest)
+        assertEquals(71.0, latest!!.baselineMm, 1.5)
+    }
 }

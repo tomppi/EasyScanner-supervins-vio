@@ -296,4 +296,57 @@ class TwoViewAutoBoxTest {
         assertEquals(a.wz, resized.wz, 1e-6)
         assertEquals(yaw, resized.yawRad, 1e-6)
     }
+
+    @Test
+    fun live60HzReprojectionMatchesUpdateAndClipsCloseUp3DEdges() {
+        val tracker = TargetTracker3D()
+        val anchor = TargetTracker3D.Anchor(
+            wx = 0.05, wy = -0.02, wz = 0.10,
+            halfX = 0.11, halfY = 0.06, halfZ = 0.08,
+            isLaserTarget = true, yawRad = Math.toRadians(22.0),
+        )
+        tracker.setScanBox(anchor, clearMesh = true)
+        val dist = doubleArrayOf(-0.08, 0.04, 0.001, -0.001, 0.0)
+        val corners = FloatArray(16)
+        val clipped = FloatArray(48)
+        val isTop = BooleanArray(12)
+        val gizmo = FloatArray(12)
+        val lens = FloatArray(3)
+
+        // 1. Normal viewing distance: all 8 corners in front, bit-exact match with TargetTracker3D.update().
+        val poseFar = lookAt(doubleArrayOf(0.05, -0.45, 0.22), doubleArrayOf(anchor.wx, anchor.wy, anchor.wz))
+        val upd = tracker.update(640, 480, 520.0, 520.0, 320.0, 240.0, poseFar, null, 0, dist = dist)!!
+        val flagsFar = TargetTracker3D.projectAnchorLive60Hz(
+            anchor, poseFar, 520.0, 520.0, 320.0, 240.0, dist,
+            corners, clipped, isTop, gizmo, lens,
+        )
+        assertTrue("Expected all 8 corners valid at 45 cm", (flagsFar and 1) != 0)
+        assertTrue("Expected gizmo handles valid at 45 cm", (flagsFar and 2) != 0)
+        val refCorners = upd.cornersPx!!
+        for (i in 0 until 16) {
+            assertEquals("Corner[$i] mismatch", refCorners[i], corners[i], 1e-3f)
+        }
+
+        // 2. Close-up: camera sits right inside the near face so near corners go behind z=0.05 m while
+        //    far corners stay in front -> emits exact near-plane-clipped 3D edges instead of 2D collapse!
+        val poseClose = lookAt(doubleArrayOf(0.05, -0.06, 0.10), doubleArrayOf(anchor.wx, anchor.wy + 0.20, anchor.wz))
+        val flagsClose = TargetTracker3D.projectAnchorLive60Hz(
+            anchor, poseClose, 520.0, 520.0, 320.0, 240.0, dist,
+            corners, clipped, isTop, gizmo, lens,
+        )
+        assertEquals("Not all 8 corners should be in front when close-up", 0, flagsClose and 1)
+        val edgeCount = (flagsClose ushr 8) and 0xFF
+        assertTrue("Close-up should still emit clipped 3D wireframe edges, got $edgeCount", edgeCount in 4..12)
+        for (i in 0 until edgeCount * 4) {
+            assertTrue("Clipped edge coord[$i] must be finite", clipped[i].isFinite())
+        }
+
+        // 3. Camera turned 180 deg away: box completely behind camera -> flags == 0 (no stale 2D draw).
+        val poseBehind = lookAt(doubleArrayOf(0.05, -0.45, 0.10), doubleArrayOf(0.05, -1.0, 0.10))
+        val flagsBehind = TargetTracker3D.projectAnchorLive60Hz(
+            anchor, poseBehind, 520.0, 520.0, 320.0, 240.0, dist,
+            corners, clipped, isTop, gizmo, lens,
+        )
+        assertEquals("Box behind camera must return flags=0", 0, flagsBehind)
+    }
 }

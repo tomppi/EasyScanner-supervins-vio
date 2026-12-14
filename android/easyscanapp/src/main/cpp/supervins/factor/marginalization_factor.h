@@ -73,43 +73,48 @@ class MarginalizationInfo
     inline void factorPrior(const Eigen::MatrixXd &A_sym, const Eigen::VectorXd &b)
     {
         const int n_dim = static_cast<int>(A_sym.rows());
-        cached_A = A_sym;
-        cached_b = b;
-        has_cached_ab = true;
-
         if (n_dim <= 0)
         {
             linearized_jacobians.resize(0, 0);
             linearized_residuals.resize(0);
+            cached_A.resize(0, 0);
+            cached_b.resize(0);
+            has_cached_ab = true;
             return;
         }
 
-        double max_diag = 0.0;
+        // Track each coordinate's original diagonal so huge gyro-bias information (~1e11) never
+        // sets a global cutoff that zeroes valid low-curvature pose pivots (diag ~ 0.01..100),
+        // while still rejecting floating-point Schur cancellation noise on individual coordinates.
         std::vector<int> perm(n_dim);
         std::vector<double> diag(n_dim);
+        std::vector<double> diag0(n_dim);
         for (int i = 0; i < n_dim; ++i)
         {
             perm[i] = i;
-            diag[i] = A_sym(i, i);
-            if (diag[i] > max_diag) max_diag = diag[i];
+            const double d0 = A_sym(i, i);
+            diag[i] = d0;
+            diag0[i] = (std::isfinite(d0) && d0 > 0.0) ? d0 : 0.0;
         }
-        const double tol = std::max(eps, max_diag * 1e-13);
 
         Eigen::MatrixXd L = Eigen::MatrixXd::Zero(n_dim, n_dim);
         int rank = 0;
         for (int k = 0; k < n_dim; ++k)
         {
-            int piv = k;
-            double best = diag[k];
-            for (int i = k + 1; i < n_dim; ++i)
+            int piv = -1;
+            double best = 0.0;
+            for (int i = k; i < n_dim; ++i)
             {
-                if (diag[i] > best)
+                const double di = diag[i];
+                if (!std::isfinite(di)) continue;
+                const double coord_tol = std::max(eps, diag0[perm[i]] * 1e-12);
+                if (di > coord_tol && di > best)
                 {
-                    best = diag[i];
+                    best = di;
                     piv = i;
                 }
             }
-            if (best <= tol || !std::isfinite(best))
+            if (piv < 0)
             {
                 break;
             }
@@ -165,6 +170,19 @@ class MarginalizationInfo
         {
             linearized_jacobians = std::move(J_cand);
             linearized_residuals = std::move(r_cand);
+            // Keep cached_A / cached_b strictly consistent with the exact PSD projection (J, r).
+            if (rank > 0)
+            {
+                const auto J_top = linearized_jacobians.topRows(rank);
+                cached_A.noalias() = J_top.transpose() * J_top;
+                cached_b.noalias() = J_top.transpose() * linearized_residuals.head(rank);
+            }
+            else
+            {
+                cached_A = Eigen::MatrixXd::Zero(n_dim, n_dim);
+                cached_b = Eigen::VectorXd::Zero(n_dim);
+            }
+            has_cached_ab = true;
             return;
         }
 
@@ -173,6 +191,9 @@ class MarginalizationInfo
         Eigen::VectorXd S_inv = Eigen::VectorXd((saes2.eigenvalues().array() > eps).select(saes2.eigenvalues().array().inverse(), 0.0));
         linearized_jacobians = S.cwiseSqrt().asDiagonal() * saes2.eigenvectors().transpose();
         linearized_residuals = S_inv.cwiseSqrt().asDiagonal() * saes2.eigenvectors().transpose() * b;
+        cached_A.noalias() = linearized_jacobians.transpose() * linearized_jacobians;
+        cached_b.noalias() = linearized_jacobians.transpose() * linearized_residuals;
+        has_cached_ab = true;
     }
 
     std::vector<ResidualBlockInfo *> factors;

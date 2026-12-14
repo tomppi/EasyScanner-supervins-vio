@@ -45,10 +45,18 @@ class RelativePoseEstimator {
         x1s.resize(sample_sz);
         x2s.resize(sample_sz);
         sample.resize(sample_sz);
+        u1.resize(num_data);
+        u2.resize(num_data);
+        for (size_t k = 0; k < num_data; ++k) {
+            u1[k] = x1[k].homogeneous().normalized();
+            u2[k] = x2[k].homogeneous().normalized();
+        }
     }
 
     void generate_models(std::vector<CameraPose> *models);
     double score_model(const CameraPose &pose, size_t *inlier_count) const;
+    double score_model_bounded(const CameraPose &pose, size_t *inlier_count,
+                               double best_score, size_t best_inliers) const;
     void refine_model(CameraPose *pose) const;
 
     const size_t sample_sz = 5;
@@ -58,11 +66,13 @@ class RelativePoseEstimator {
     const RansacOptions &opt;
     const std::vector<Point2D> &x1;
     const std::vector<Point2D> &x2;
+    std::vector<Eigen::Vector3d> u1, u2;
 
     RandomSampler sampler;
     // pre-allocated vectors for sampling
     std::vector<Eigen::Vector3d> x1s, x2s;
     std::vector<size_t> sample;
+    mutable std::vector<Eigen::Vector2d> x1_inlier_buf, x2_inlier_buf;
 };
 
 class SharedFocalRelativePoseEstimator {

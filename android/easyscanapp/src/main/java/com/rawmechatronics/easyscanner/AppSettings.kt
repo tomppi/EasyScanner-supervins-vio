@@ -88,11 +88,7 @@ data class AppSettings(
     val laserCnnPostProcess: Boolean = true,
     /** Universal VIO LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph across all modes). */
     val vioLoopClosure: Boolean = true,
-    /** Keep Universal VIO Virtual-Anchor Loop Closure & export pose-graph polishing active while 2-World is active. */
-    val splatLockVioLoopClosure: Boolean = true,
-    /** Run periodic Real-Photo SfM (1.5 s) and KLT-miss LightGlue re-locking while 2-World is locked. */
-    val splatLockPeriodicRelock: Boolean = true,
-    /** Multiplier on calibrated SuperVINS ACC_N (higher = softer accel trust so stereo/laser/2W dominate). */
+    /** Multiplier on calibrated SuperVINS ACC_N (higher = softer accel trust so stereo/laser dominate). */
     val vioAccNoiseScale: Float = DEFAULT_VIO_ACC_NOISE_SCALE,
     /** Multiplier on calibrated SuperVINS GYR_N (higher = softer gyro trust; 1.0 keeps calibrated MEMS gyro tight). */
     val vioGyrNoiseScale: Float = DEFAULT_VIO_GYR_NOISE_SCALE,
@@ -106,6 +102,10 @@ data class AppSettings(
     val vioStereoEpiPx: Float = DEFAULT_VIO_STEREO_EPI_PX,
     /** Target Screened Poisson STL voxel size in mm (`0f` = Auto scaled to Wide resolution). */
     val laserStlVoxelMm: Float = DEFAULT_LASER_STL_VOXEL_MM,
+    /** Allow single-tapping the camera preview to place or move the 3D Scan Box (off by default). */
+    val tapToPlaceBox: Boolean = false,
+    /** Percentage (30..95) of VIO keypoints reserved inside the adjustable tracking box. */
+    val trackRoiQuotaPct: Int = DEFAULT_TRACK_ROI_QUOTA_PCT,
 ) {
     /** Resolves target STL mesh cell size (mm) for the active Wide capture resolution. */
     fun resolvedLaserStlVoxelMm(wideLongSidePx: Int): Float {
@@ -397,8 +397,6 @@ data class AppSettings(
                 laserCnnLive = false,
                 laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
                 vioLoopClosure = p.getBoolean("vio_loop_closure", true),
-                splatLockVioLoopClosure = p.getBoolean("splat_lock_vio_loop_closure", true),
-                splatLockPeriodicRelock = p.getBoolean("splat_lock_periodic_relock", true),
                 vioAccNoiseScale = run {
                     val raw = p.getString("vio_acc_noise_scale", null)
                     val parsed = if (raw == ImuTrustCalibration.PREF_CALIBRATED_VALUE) {
@@ -425,10 +423,13 @@ data class AppSettings(
                         (raw.toFloatOrNull() ?: DEFAULT_LASER_STL_VOXEL_MM).coerceIn(0.25f, 4.0f)
                     }
                 },
+                tapToPlaceBox = p.getBoolean("tap_to_place_box", false),
+                trackRoiQuotaPct = p.getInt("track_roi_quota_pct", DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95),
             )
         }
 
         const val DEFAULT_LASER_STL_VOXEL_MM = 0f
+        const val DEFAULT_TRACK_ROI_QUOTA_PCT = 70
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
@@ -530,6 +531,18 @@ data class AppSettings(
         fun savePauseWideVioInBox(ctx: Context, enabled: Boolean) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putBoolean("pause_wide_vio_in_box", enabled)
+                .apply()
+        }
+
+        fun saveTapToPlaceBox(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("tap_to_place_box", enabled)
+                .apply()
+        }
+
+        fun saveTrackRoiQuotaPct(ctx: Context, pct: Int) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putInt("track_roi_quota_pct", pct.coerceIn(30, 95))
                 .apply()
         }
 

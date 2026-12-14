@@ -45,12 +45,19 @@ class AbsolutePoseEstimator {
         xs.resize(sample_sz);
         Xs.resize(sample_sz);
         sample.resize(sample_sz);
+        u.resize(num_data);
+        for (size_t k = 0; k < num_data; ++k) {
+            u[k] = x[k].homogeneous().normalized();
+        }
     }
 
     void generate_models(std::vector<CameraPose> *models);
     double score_model(const CameraPose &pose, size_t *inlier_count) const;
+    double score_model_bounded(const CameraPose &pose, size_t *inlier_count,
+                               double best_score, size_t best_inliers) const;
     void refine_model(CameraPose *pose) const;
 
+    static constexpr bool kIdempotentRefine = true;
     const size_t sample_sz = 3;
     const size_t num_data;
 
@@ -58,6 +65,7 @@ class AbsolutePoseEstimator {
     const RansacOptions &opt;
     const std::vector<Point2D> &x;
     const std::vector<Point3D> &X;
+    std::vector<Point3D> u;
 
     RandomSampler sampler;
     // pre-allocated vectors for sampling
@@ -93,6 +101,7 @@ class GeneralizedAbsolutePoseEstimator {
     double score_model(const CameraPose &pose, size_t *inlier_count) const;
     void refine_model(CameraPose *pose) const;
 
+    static constexpr bool kIdempotentRefine = true;
     const size_t sample_sz = 3;
     size_t num_data;
     const size_t num_cams;
@@ -130,6 +139,7 @@ class AbsolutePosePointLineEstimator {
     double score_model(const CameraPose &pose, size_t *inlier_count) const;
     void refine_model(CameraPose *pose) const;
 
+    static constexpr bool kIdempotentRefine = true;
     const size_t sample_sz = 3;
     const size_t num_data;
 

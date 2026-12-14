@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.5.46] - 2026-12-14
+
+### Added
+- **In-App USB-OTG Arduino Nano Laser Switch (`UsbLaserSwitch.kt`, `MainActivity`, `activity_main.xml`, `hardware/usb_laser_switch/`)**:
+  - Added a zero-dependency native Android `UsbManager` serial controller supporting **CH340/CH341 (`1a86:7523`)**, **FTDI**, **CP210x**, and **CDC-ACM** Arduino Nanos at `9600 8N1` (`'1'` = ON, `'0'` = OFF, `'?'` = query).
+  - Automatically displays a **`LASER: OFF` / `LASER: ON`** HUD pill whenever a supported Arduino Nano is attached over USB-C OTG (`< 5 ms` switch latency with persistent open handle) and automatically commands the laser **OFF** on app pause, lock, or exit.
+  - Added DIY hardware guide, tested Arduino Nano sketch (`hardware/usb_laser_switch/laser_switch/laser_switch.ino`), and breadboard wiring diagram (`hardware/usb_laser_switch/nano_laser_breadboard_guide.png`).
+- **Multi-View `960×720` Photometric Patch Alignment in 6-DoF Global BA (`offline_global_raco_ba.h`, `vio_loop_closure.h`, `vio_jni.cpp`)**:
+  - Captures compact `15×15` bilinear-centered `960×720` grayscale patches around keypoints exclusively on `5 cm / 10°` keyframes (zero live NPU/VIO FPS impact, bounded `<= 36 MB` RAM cap via uniform non-anchor thinning past 400 KFs).
+  - Runs inverse-compositional ZNCC Gauss-Newton alignment on a rotationally-invariant 37-px circular template between Pass 1 and Pass 2 using exact Pass-1 local `2×2` fronto-parallel affine warps + Brown–Conrady distortion Jacobians, strict 2D cornerness gating, and monotonic ZNCC acceptance checks — overcoming RaCo-C `384×288` detector quantization (`7.7×` lower reprojection RMS and `2.1×` tighter 3D surface depth error in host orbital BA benchmarks).
+- **Strict Multi-View Pre-Scan 6-DoF BA Lock & Dynamic Spatial Bucketing (`offline_global_raco_ba.h`, `vio_jni.cpp`, `vio_loop_closure.h`, `persistent_vio_map.h`)**:
+  - Added exact per-landmark triangulation parallax (`max_parallax_deg`) and reprojection RMS (`rms_reproj_px`) filtering (`obs >= 3`, `parallax >= 6.0°`, `rms <= 1.8 px`, strict no-fallback lock gate requiring `>= 20` verified anchors) so noisy 2-view / narrow-angle depth-tail points are excluded from the frozen 6-DoF Pre-Scan lock constellation.
+  - Added dynamic spatial bucket sizing in `PersistentVioMap` for 3D-Scan-Box captures and parallax/reprojection-weighted landmark selection.
+- **2-Angle FastSAM-S W8A16 Tap-to-Mask 3D Scan Box & 3D-Box Laser ROI (`fastsam_tflite.cpp`, `fastsam_selector.h`, `AutoBoxMasker`, `TwoViewAutoBox`, `FrameProcessor`, `MainActivity`, `OverlayView`)**:
+  - Integrated Qualcomm AI Hub **FastSAM-S W8A16** on Hexagon HTP for direct tap-on-object 2-angle (Long 1/2 + Wide 2/2) 3D Scan Box creation with immediate View-2 placement/lock and a brief camera-move-dismissed silhouette confirmation flash (`700 ms` / `> 3°` or `> 1.5 cm`).
+  - Wired the locked 3D Scan Box to both the RaCo-C tracking point gate (`Box XX%`, adjustable up to 95%) and the Wide laser ROI crop (cutting live laser processing from `~50–70 ms` to `~5–10 ms` while keeping 60 Hz tracking cool).
+- **W8A16 LighterGlue HTP, Parallel PyrLK & PoseLib Optimizations (`lg_tflite.cpp`, `parallel_pyrlk.h`, `thirdparty/poselib`)**:
+  - Switched LighterGlue to quantized W8A16 (`400` keypoints) on Hexagon HTP and optimized PyrLK optical flow and PoseLib robust estimators without accuracy loss.
+
+### Removed
+- Removed the experimental **2-World Splat World Lock** subsystem (`SplatWorldLock`, `SplatLockEngine`, `SplatLockVulkan`, `SfmAnchorMap`, `SplatLiveRefineQueue`, `ResplatLiveRefiner`, and Vulkan lock shaders) in favor of the unified Pre-Scan 6-DoF Global BA + Persistent VIO Map workflow.
+
+### Fixed
+- Resolved 32 audited bugs across SuperVINS VIO, marginalization, loop closure, FastSAM tap masking, laser ROI intrinsics lookup (`arK`), and `OverlayView` SAM mask preview lifecycle (ensuring masks never linger after 3D box placement).
+
 ## [1.5.10] - 2026-12-12
 
 ### Fixed

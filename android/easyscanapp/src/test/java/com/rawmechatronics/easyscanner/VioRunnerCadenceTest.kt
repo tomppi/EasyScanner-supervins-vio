@@ -135,4 +135,44 @@ class VioRunnerCadenceTest {
         assertEquals(60, dispatched)
         assertTrue("Expected near-miss rescues to trigger", rescued >= 15)
     }
+
+    @Test
+    fun cam0FocusBreathingCompensatesWideAndIgnoresFixedUw() {
+        val model = FocusIntrinsicsModel(
+            refDiopters = 3.5,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(3.5, 1325.0, 1325.0, 480.0, 360.0, 960.0, 720.0, 0.25, "test"),
+                FocusIntrinsicsModel.Anchor(5.0, 1352.0, 1352.0, 481.8, 358.8, 960.0, 720.0, 0.25, "test"),
+            ),
+        )
+        // VIO=Wide (cam0IsAutofocusWide=true) at 5.0 D receives non-identity breathing + VCM shift.
+        val wideCorr = VioRunner.resolveCam0FocusCorrection(
+            cam0IsAutofocusWide = true,
+            cam0FocusDiopters = 5.0f,
+            model = model,
+        )
+        assertTrue("Expected fxScale > 1.01, got ${wideCorr.fxScale}", wideCorr.fxScale > 1.01)
+        assertTrue("Expected |dCxPx| > 0.5, got ${wideCorr.dCxPx}", kotlin.math.abs(wideCorr.dCxPx) > 0.5)
+
+        // VIO=UW (cam0IsAutofocusWide=false) stays exact IDENTITY even if diopters are finite.
+        val uwCorr = VioRunner.resolveCam0FocusCorrection(
+            cam0IsAutofocusWide = false,
+            cam0FocusDiopters = 5.0f,
+            model = model,
+        )
+        assertEquals(1.0, uwCorr.fxScale, 1e-12)
+        assertEquals(1.0, uwCorr.fyScale, 1e-12)
+        assertEquals(0.0, uwCorr.dCxPx, 1e-12)
+        assertEquals(0.0, uwCorr.dCyPx, 1e-12)
+
+        // Non-finite focus diopters return exact IDENTITY.
+        val nanCorr = VioRunner.resolveCam0FocusCorrection(
+            cam0IsAutofocusWide = true,
+            cam0FocusDiopters = Float.NaN,
+            model = model,
+        )
+        assertEquals(1.0, nanCorr.fxScale, 1e-12)
+        assertEquals(0.0, nanCorr.dCxPx, 1e-12)
+    }
 }

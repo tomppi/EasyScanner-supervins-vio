@@ -26,6 +26,8 @@ internal object NativeLib {
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToBig(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
+    @JvmStatic external fun nativeUnpinCurrentThread(tag: String): Int
+    @JvmStatic external fun nativeSetVioVisNpuBusy(busy: Boolean)
     @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double): Boolean
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
     @JvmStatic external fun nativeVioLightGlueInit(libDir: String, modelPath: String): Int
@@ -82,9 +84,17 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioSetStereoEpiPx(handle: Long, maxEpiPx: Float)
     @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
     @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
+    @JvmStatic external fun nativeVioGetLocalMapStats(handle: Long, out5: IntArray): Boolean
+    @JvmStatic external fun nativeVioGetLocalMapReportJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
     @JvmStatic external fun nativeVioSnapshotGlobalBa(handle: Long): Long
+    @JvmStatic external fun nativeVioLockPreScanBa(handle: Long, outMeta2: Array<String?>?): Int
     @JvmStatic external fun nativeGlobalBaSolveAndFree(snapHandle: Long, outMeta2: Array<String?>?): DoubleArray?
+    @JvmStatic external fun nativeGlobalBaSolveAndFreeWithPly(
+        snapHandle: Long,
+        outMeta2: Array<String?>?,
+        outPlyPath: String?,
+    ): DoubleArray?
     @JvmStatic external fun nativeGlobalBaFree(snapHandle: Long)
     @JvmStatic external fun nativeVioGetLoopEventsJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetLoopDiagJson(handle: Long): String?
@@ -146,14 +156,36 @@ internal object NativeLib {
         wx: Double, wy: Double, wz: Double,
         hx: Double, hy: Double, hz: Double,
         yawRad: Double,
+        quotaFrac: Float,
+        gateEnabled: Boolean,
         active: Boolean,
     )
+    @JvmStatic external fun nativeVioUpdateScanBoxRoiAt(handle: Long, timestampSec: Double)
+    @JvmStatic external fun nativeVioGetObjectGateStats(handle: Long, out4: IntArray): Boolean
+    @JvmStatic external fun nativeVioSetUserTrackRoi(
+        x0: Float, y0: Float, x1: Float, y1: Float,
+        quotaFrac: Float, active: Boolean,
+    )
+    // One-shot Qualcomm AI Hub FastSAM-S W8A16 tap-to-mask for 2-Angle 3D Scan Box (in libsupervins_jni.so).
+    @JvmStatic external fun nativeFastSamInit(libDir: String, modelPath: String): Int
+    @JvmStatic external fun nativeFastSamReady(): Boolean
+    @JvmStatic external fun nativeFastSamBackend(): String
+    @JvmStatic external fun nativeFastSamClose()
+    @JvmStatic external fun nativeFastSamSegmentTapYuv(
+        y: ByteArray, u: ByteArray?, v: ByteArray?,
+        yStride: Int, uvStride: Int, uvPixStride: Int, srcW: Int, srcH: Int,
+        tapU: Float, tapV: Float,
+        strictTapOnly: Boolean,
+        outMask160x120: ByteArray,
+    ): FloatArray?
     @JvmStatic external fun nativeVioFeedLaserPoints(handle: Long, timestampSec: Double, xyzMm: FloatArray, count: Int)
     @JvmStatic external fun nativeVioCreate(configDir: String): Long
     @JvmStatic external fun nativeVioDestroy(handle: Long)
     @JvmStatic external fun nativeVioFeedImu(handle: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float, timestampSec: Double)
     @JvmStatic external fun nativeVioFeedFrame(
-        handle: Long, gray: ByteArray, timestampSec: Double, cam0ReadoutSec: Double,
+        handle: Long, gray: ByteArray, timestampSec: Double,
+        cam0FxScale: Double, cam0FyScale: Double, cam0DCxPx: Double, cam0DCyPx: Double,
+        cam0ReadoutSec: Double,
         kp: FloatArray, desc: FloatArray, cov: FloatArray?,
     ): Boolean
     @JvmStatic external fun nativeVioInitialized(handle: Long): Boolean
@@ -172,54 +204,7 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
     @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
-    @JvmStatic external fun nativeVioSplatLockLoad(
-        handle: Long,
-        spHandle: Long,
-        plyPath: String,
-        sfmMapPath: String?,
-        kfC2ws16: FloatArray?,
-        kfKnorms4: FloatArray?,
-        numKf: Int,
-    ): Boolean
-    @JvmStatic external fun nativeVioSplatLockClear(handle: Long)
-    @JvmStatic external fun nativeVioSplatLockSetPeriodicRelock(handle: Long, enabled: Boolean)
-    @JvmStatic external fun nativeVioSplatLockHotSwap(
-        handle: Long,
-        plyPath: String,
-        newKfC2ws16: FloatArray?,
-        newKfKnorms4: FloatArray?,
-        numNewKf: Int,
-    ): Boolean
-    @JvmStatic external fun nativeVioSplatLockGetStatus(handle: Long, out12: FloatArray): Boolean
-    @JvmStatic external fun nativeVioSplatLockGetAlignment(handle: Long, out16: DoubleArray): Boolean
-    @JvmStatic external fun nativeVioSplatLockSetLaserMask(
-        handle: Long,
-        pts640: FloatArray?,
-        nPts: Int,
-        cx: Double,
-        cy: Double,
-        nx: Double,
-        ny: Double,
-        hw: Double,
-        bandOn: Boolean,
-    )
-    @JvmStatic external fun nativeVioSplatLockGetPreview(handle: Long, outRgba: ByteArray, w: Int, h: Int, mode: Int): Boolean
-    @JvmStatic external fun nativeVioSplatLockSubmitYuv(
-        handle: Long,
-        y: ByteArray, u: ByteArray?, v: ByteArray?,
-        yStride: Int, uvStride: Int, uvPixStride: Int,
-        srcW: Int, srcH: Int,
-    )
-    @JvmStatic external fun nativeVioSplatLockFilterLaserPoints(
-        handle: Long,
-        c2wLive16: DoubleArray,
-        ptsCamMm: FloatArray,
-        count: Int,
-        maxDepthErrMm: Float,
-        outKeepMask: ByteArray,
-        outStats4: FloatArray,
-    ): Boolean
-    @JvmStatic external fun nativeVioSplatLockGetPoints(handle: Long, outXyz: FloatArray, maxPts: Int): Int
+    @JvmStatic external fun nativeVioGetPersistentMapPoints(handle: Long, outXyzFlags4: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
     @JvmStatic external fun nativeVioFeedStereoFrame(
         handle: Long,
@@ -227,6 +212,10 @@ internal object NativeLib {
         gray1: ByteArray,
         tsSec: Double,
         cam1DtSec: Double,
+        cam0FxScale: Double,
+        cam0FyScale: Double,
+        cam0DCxPx: Double,
+        cam0DCyPx: Double,
         cam1FxScale: Double,
         cam1FyScale: Double,
         cam1DCxPx: Double,

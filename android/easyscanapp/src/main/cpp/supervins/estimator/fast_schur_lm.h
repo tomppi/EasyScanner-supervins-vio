@@ -39,8 +39,8 @@ class FastSchurLmSolver {
     static constexpr int kMaxFDim = kMaxFrames * (6 + 9) + kMaxCams * 6 + 1;  // 178
 
     struct Options {
-        int max_iterations = 7;
-        double max_time_sec = 0.028;
+        int max_iterations = 10;
+        double max_time_sec = 0.045;
         double initial_lambda = 1e-6;
         double min_lambda = 1e-12;
         double max_lambda = 1e10;
@@ -90,19 +90,19 @@ class FastSchurLmSolver {
     };
 
     FastSchurLmSolver() {
-        features_.reserve(600);
-        mono_obs_.reserve(2048);
-        st2_obs_.reserve(1536);
-        st1_obs_.reserve(512);
-        laser_host_.reserve(72);
-        laser_cross_.reserve(72);
-        splat_obs_.reserve(256);
+        features_.reserve(1536);
+        mono_obs_.reserve(8192);
+        st2_obs_.reserve(6144);
+        st1_obs_.reserve(2048);
+        laser_host_.reserve(192);
+        laser_cross_.reserve(192);
+        splat_obs_.reserve(384);
         imu_factors_.reserve(kMaxFrames);
         bias_cont_factors_.reserve(kMaxFrames);
         zupt_pose_factors_.reserve(kMaxFrames);
         zupt_vel_factors_.reserve(kMaxFrames);
-        schur_buf_.reserve(600);
-        inv_d_buf_.reserve(600);
+        schur_buf_.reserve(1536);
+        inv_d_buf_.reserve(1536);
     }
 
     void reset(int n_frames, int n_cams, bool use_imu, bool est_ex, bool est_td) {

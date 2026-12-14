@@ -27,10 +27,13 @@ namespace supervins {
 enum class CpuCluster {
   LITTLE,        // Efficiency cores (e.g. cpu0..2 Cortex-A510 on Snapdragon 8 Gen 2)
   BIG,           // All performance cores (e.g. cpu3..6 Cortex-A715/A710 on Snapdragon 8 Gen 2)
-  BIG_DEDICATED, // Single dedicated high-IPC BIG core (e.g. cpu3 Cortex-A715) for vio-vis
-  BIG_POOL,      // Remaining BIG cores (e.g. cpu4..6) for 3-thread Ceres BA
+  BIG_LASER,     // Lower half of BIG cluster (e.g. cpu3..4) dedicated 1:1 to es-proc + Rayon laser
+  BIG_VIO,       // Upper half of BIG cluster (e.g. cpu5..6) dedicated to vio-backend/stereo/lk
+  BIG_DEDICATED, // Single dedicated high-IPC BIG core (e.g. cpu6) for vio-vis
+  BIG_POOL,      // Remaining BIG cores (e.g. cpu3..5) for splat-lock / 3-thread work
   PRIME,         // Highest-clock single/prime cluster (e.g. cpu7 Cortex-X3 on Snapdragon 8 Gen 2)
-  FAST_ALL       // All non-LITTLE cores (BIG + PRIME)
+  FAST_ALL,      // All non-LITTLE cores (BIG + PRIME)
+  ALL_CORES      // Unpinned: restore full OS CPU mask (0..total_cpus-1) for neutral init/pools
 };
 
 struct CpuTopology {
@@ -146,6 +149,36 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
       target = (topo.big.size() >= 4) ? topo.big : topo.fast_all;
       cname = (topo.big.size() >= 4) ? "BIG" : "BIG+PRIME";
       break;
+    case CpuCluster::BIG_LASER:
+      // Lower half of BIG cluster (e.g. Fold5 cpu3..4) strictly isolated for es-proc + 2-thread
+      // Rayon laser extraction so laser spikes never preempt VIO backend/stereo/PyrLK.
+      if (topo.big.size() >= 4) {
+        const size_t split = topo.big.size() / 2;
+        target.assign(topo.big.begin(), topo.big.begin() + static_cast<ptrdiff_t>(split));
+        cname = "BIG_LASER";
+      } else if (topo.big.size() == 3) {
+        target = {topo.big[0]};
+        cname = "BIG_LASER";
+      } else {
+        target = !topo.big.empty() ? topo.big : topo.fast_all;
+        cname = "BIG_LASER->BIG";
+      }
+      break;
+    case CpuCluster::BIG_VIO:
+      // Upper half of BIG cluster (e.g. Fold5 cpu5..6) strictly isolated for vio-backend (Ceres +
+      // PersistentVioMap), vio-stereo, and 2-worker vio-lk so VIO never fights laser threads.
+      if (topo.big.size() >= 4) {
+        const size_t split = topo.big.size() / 2;
+        target.assign(topo.big.begin() + static_cast<ptrdiff_t>(split), topo.big.end());
+        cname = "BIG_VIO";
+      } else if (topo.big.size() == 3) {
+        target.assign(topo.big.begin() + 1, topo.big.end());
+        cname = "BIG_VIO";
+      } else {
+        target = !topo.big.empty() ? topo.big : topo.fast_all;
+        cname = "BIG_VIO->BIG";
+      }
+      break;
     case CpuCluster::BIG_DEDICATED:
       // Single isolated fastest BIG core (topo.big.back() picks highest-scored BIG tier on 4-tier
       // SoCs, and same BIG tier on 3-tier SoCs like Snapdragon 8 Gen 2) for zero-preemption vio-vis.
@@ -175,6 +208,11 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
     case CpuCluster::FAST_ALL:
       target = topo.fast_all;
       cname = "BIG+PRIME";
+      break;
+    case CpuCluster::ALL_CORES:
+      target.reserve((size_t)topo.total_cpus);
+      for (int c = 0; c < topo.total_cpus; ++c) target.push_back(c);
+      cname = "ALL";
       break;
   }
   if (target.empty()) return 0;
@@ -206,6 +244,7 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
   // On Android/Samsung, thermal or foreground cpuset changes can temporarily gate PRIME cpu7
   // (returning EINVAL). Fall back to BIG+PRIME so latency-sensitive VIO threads stay off LITTLE.
   if ((cluster == CpuCluster::PRIME || cluster == CpuCluster::BIG ||
+       cluster == CpuCluster::BIG_LASER || cluster == CpuCluster::BIG_VIO ||
        cluster == CpuCluster::BIG_DEDICATED || cluster == CpuCluster::BIG_POOL) &&
       !topo.fast_all.empty() && topo.fast_all != target) {
     const char *fb_label = (cluster == CpuCluster::PRIME) ? "PRIME->BIG+PRIME" : "BIG->BIG+PRIME";

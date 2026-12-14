@@ -74,24 +74,24 @@ class SettingsActivity : AppCompatActivity() {
             fun writeFlood() {
                 runCatching {
                     flood.writeText(
-                        "max_features=" + (floodValues["max_features"] ?: "300") + "\n" +
+                        "max_features=" + (floodValues["max_features"] ?: "400") + "\n" +
                             "min_dist=" + (floodValues["min_dist"] ?: "5") + "\n" +
-                            "max_tracks=" + (floodValues["max_tracks"] ?: "300") + "\n" +
+                            "max_tracks=" + (floodValues["max_tracks"] ?: "400") + "\n" +
                             "reacq=" + (floodValues["reacq"] ?: "0") + "\n" +
                             "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.08") + "\n",
                     )
                 }
             }
             val floodDefaults = mapOf(
-                "max_features" to "300",
+                "max_features" to "400",
                 "min_dist" to "5",
-                "max_tracks" to "300",
+                "max_tracks" to "400",
                 "lg_threshold" to "0.08",
             )
             val specs = listOf(
-                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 300)?.toString() }),
+                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 400)?.toString() }),
                 Triple("vio_min_dist", "min_dist", { v: String -> v.toFloatOrNull()?.coerceIn(2f, 60f)?.toString() }),
-                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 300)?.toString() }),
+                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 400)?.toString() }),
                 Triple("vio_lg_threshold", "lg_threshold", { v: String -> v.toFloatOrNull()?.coerceIn(0.01f, 0.9f)?.toString() }),
             )
             for ((key, fileKey, normalize) in specs) {

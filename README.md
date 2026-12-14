@@ -2,9 +2,10 @@
 
 An all-in-one, **100% on-device Android 3D scanner** combining **board-free handheld laser-line
 scanning**, **SuperVINS Stereo-VIO** (RaCo-C NPU frontend + Fast Schur-LM backend + 6-DoF Global
-RaCo-C Bundle Adjustment), **2-World Splat World Lock**, multi-view photogrammetry (**Parallax SfM
-+ PoseLib + DiffMVS + ReSplat**), **Cross3DGS Vulkan 3D Gaussian Splatting**, native **PocketSplat
-Vulkan** viewing, and direct **Screened Poisson binary STL / PLY export**.
+RaCo-C Bundle Adjustment with `960×720` multi-view photometric patch refinement), **Pre-Scan 6-DoF
+BA Anchor Lock**, **2-Angle FastSAM-S 3D Scan Box**, multi-view photogrammetry (**Parallax SfM
++ PoseLib + DiffMVS**), **Cross3DGS Vulkan 3D Gaussian Splatting**, native **PocketSplat
+Vulkan** viewing, **USB-OTG Arduino Nano laser switching**, and direct **Screened Poisson binary STL / PLY export**.
 
 Forked from [RawMechatronicsOrg/EasyScanner](https://github.com/RawMechatronicsOrg/EasyScanner)
 (`v0.3.1`) and expanded with the full standalone scanning, NPU depth, and Gaussian Splatting stack
@@ -40,10 +41,16 @@ cleanup:
 - **Fusion Scan (Laser + Dense MVS / Splat)** — Two-pass capture combining laser-free HD photos and
   60 Hz laser sweeps, then running RaCo-C + PoseLib **Parallax SfM/BA**, optional U2Net NPU masking,
   laser-plane metric scale locking, and **Screened Poisson** meshing into a metric `.stl`.
-- **High-Res 3D Gaussian Splatting & 2-World Splat Lock** — Dome-guided lucky-frame orbital capture
-  assisted by **SuperVINS VIO**, **Cross3DGS** Vulkan splat training, **ReSplat** live Vulkan
-  refinement, **DiffMVS** dense stereo, and **2-World Splat World Lock** (zero-stall 64-D XFeat
-  anchor snapping + cross-world loop closure).
+- **High-Res 3D Gaussian Splatting** — Dome-guided lucky-frame orbital capture assisted by
+  **SuperVINS VIO**, **Cross3DGS** Vulkan splat training, and **DiffMVS** dense stereo.
+- **2-Angle FastSAM-S 3D Scan Box & Pre-Scan 6-DoF BA Lock** — Tap the target object from two
+  angles using Hexagon HTP **FastSAM-S W8A16** to lock a world-fixed 3D Scan Box, gate VIO &
+  laser processing onto the object, and freeze a strict multi-view `960×720`-refined 6-DoF BA
+  anchor constellation before sweeping.
+- **USB-OTG Software Laser Switch** — Plug a flashed Arduino Nano (`CH340`/`FTDI`/`CP210x`/`CDC`)
+  into the phone's USB-C port to toggle your 5 V line laser from the HUD (`LASER: ON/OFF`) with
+  automatic shut-off on app pause/exit; full DIY sketch and breadboard diagram in
+  [`hardware/usb_laser_switch/`](hardware/usb_laser_switch/README.md).
 - **Board-Free Live Mesh** — SuperVINS visual-inertial odometry fused with **Depth Anything 3 (DA3)**
   NPU depth into a live TSDF mesh — no printed ChArUco board required.
 - **Scans & Splats Library + Native Vulkan 3D Viewers** — Browse all trained splats, laser clouds,
@@ -84,7 +91,9 @@ Android 10+ (API 29+) device.
 
 For laser-line and Fusion scanning:
 - An Android 10+ (API 29+) `arm64-v8a` phone.
-- A Ø12 mm line laser module (red or green, rod or Powell lens).
+- A Ø12 mm line laser module (red or green, rod or Powell lens) — optionally switched & powered from
+  the phone's USB-C port via the DIY Arduino Nano switch in
+  [`hardware/usb_laser_switch/`](hardware/usb_laser_switch/README.md).
 - A 16 × 13 × 1.5 mm aluminium U profile (~120 mm) and an M5 × 25 SHCS + M5 tap.
 - The printed parts from [`cad/`](cad/README.md) (PLA is fine).
 - A flat printed ChArUco board from [`charuco/boards/`](charuco/boards).

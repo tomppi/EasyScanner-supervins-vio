@@ -552,9 +552,6 @@ class PipelineActivity : ComponentActivity() {
                             }
                             s.ply?.let { plyPath ->
                                 Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
-                                if (plyPath.endsWith(".ply", true)) {
-                                    Button(onClick = { openSplatLockVio(plyPath) }) { Text("Lock VIO") }
-                                }
                             }
                             if (s.ply == null) {
                                 Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Train Splat") }
@@ -575,9 +572,6 @@ class PipelineActivity : ComponentActivity() {
                             }
                             s.ply?.let { plyPath ->
                                 Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
-                                if (plyPath.endsWith(".ply", true)) {
-                                    Button(onClick = { openSplatLockVio(plyPath) }) { Text("Lock VIO") }
-                                }
                             }
                             s.fusedCloudSplat?.let { splatName ->
                                 Button(onClick = { openCloudView(splatName) }) { Text("View Cloud") }
@@ -1605,15 +1599,6 @@ class PipelineActivity : ComponentActivity() {
                     )
                 }
             }
-        }
-    }
-
-    private fun openSplatLockVio(plyPath: String) {
-        val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.MainActivity")
-            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(com.rawmechatronics.easyscanner.SplatWorldLock.EXTRA_SPLAT_LOCK_PLY, plyPath)
-        runCatching { startActivity(intent) }.onFailure {
-            Toast.makeText(this, "Could not open VIO Splat Lock: ${it.message}", Toast.LENGTH_SHORT).show()
         }
     }
 

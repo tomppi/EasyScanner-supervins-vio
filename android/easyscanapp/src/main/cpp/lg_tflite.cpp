@@ -7,10 +7,10 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sys/stat.h>
 
-#include "cpu_topology.h"
 #include "tensorflow/lite/core/c/c_api.h"
 #include "QnnTFLiteDelegate.h"
 
@@ -18,7 +18,8 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "LGTFLITE", __VA_ARGS__)
 
 namespace {
-constexpr int MAX_KP = 300;
+constexpr int DEFAULT_MAX_KP = 300;
+constexpr int HARD_MAX_KP = 1024;
 constexpr int DESC_DIM = 64;
 constexpr int POS_HALF = 48;
 constexpr float V4_MASK_NEG = -32.0f;
@@ -66,20 +67,25 @@ struct LGEngine {
   TfLiteTensor* mscores0 = nullptr;
   // Batched v4 HMX/W8A16 5-in / 1-out ABI (lighterglue_w8a16.tflite)
   bool isV4 = false;
-  TfLiteTensor* v4_desc = nullptr;   // [1, 2, MAX_KP, 64]
-  TfLiteTensor* v4_cos = nullptr;    // [1, 2, MAX_KP, 48]
-  TfLiteTensor* v4_sin = nullptr;    // [1, 2, MAX_KP, 48]
-  TfLiteTensor* v4_mask = nullptr;   // [1, 2, 1, MAX_KP]
-  TfLiteTensor* v4_valid = nullptr;  // [1, 2, MAX_KP, 1]
-  const TfLiteTensor* v4_scores = nullptr;  // [1, MAX_KP, MAX_KP]
+  int maxKp = DEFAULT_MAX_KP;
+  TfLiteTensor* v4_desc = nullptr;   // [1, 2, maxKp, 64]
+  TfLiteTensor* v4_cos = nullptr;    // [1, 2, maxKp, 48]
+  TfLiteTensor* v4_sin = nullptr;    // [1, 2, maxKp, 48]
+  TfLiteTensor* v4_mask = nullptr;   // [1, 2, 1, maxKp]
+  TfLiteTensor* v4_valid = nullptr;  // [1, 2, maxKp, 1]
+  const TfLiteTensor* v4_scores = nullptr;  // [1, maxKp, maxKp]
   // Pre-allocated heap staging buffers (MUST NOT live on Android's 1 MB HandlerThread stack).
-  std::vector<float> kp0buf = std::vector<float>(MAX_KP * 2, 0.f);
-  std::vector<float> kp1buf = std::vector<float>(MAX_KP * 2, 0.f);
-  std::vector<float> d0buf = std::vector<float>(MAX_KP * DESC_DIM, 0.f);
-  std::vector<float> d1buf = std::vector<float>(MAX_KP * DESC_DIM, 0.f);
-  std::vector<int32_t> m0 = std::vector<int32_t>(MAX_KP, -1);
-  std::vector<float> ms0 = std::vector<float>(MAX_KP, 0.f);
+  std::vector<float> kp0buf = std::vector<float>(DEFAULT_MAX_KP * 2, 0.f);
+  std::vector<float> kp1buf = std::vector<float>(DEFAULT_MAX_KP * 2, 0.f);
+  std::vector<float> d0buf = std::vector<float>(DEFAULT_MAX_KP * DESC_DIM, 0.f);
+  std::vector<float> d1buf = std::vector<float>(DEFAULT_MAX_KP * DESC_DIM, 0.f);
+  std::vector<int32_t> m0 = std::vector<int32_t>(DEFAULT_MAX_KP, -1);
+  std::vector<float> ms0 = std::vector<float>(DEFAULT_MAX_KP, 0.f);
   std::vector<float> v4_scores_buf;
+  std::vector<int> rowBestJ = std::vector<int>(DEFAULT_MAX_KP, -1);
+  std::vector<float> rowBestV = std::vector<float>(DEFAULT_MAX_KP, -1.f);
+  std::vector<int> colBestI = std::vector<int>(DEFAULT_MAX_KP, -1);
+  std::vector<float> colBestV = std::vector<float>(DEFAULT_MAX_KP, -1.f);
   bool ready = false;
   bool usingQnn = false;
   std::string backendName = "CPU";
@@ -88,6 +94,7 @@ struct LGEngine {
 std::mutex g_lg_mtx;
 std::atomic<bool> g_lg_ready{false};
 std::atomic<bool> g_lg_qnn_ready{false};
+std::atomic<int> g_lg_max_kp{DEFAULT_MAX_KP};
 LGEngine* g_lg = nullptr;
 
 std::string nameOf(const TfLiteTensor* t) {
@@ -95,8 +102,24 @@ std::string nameOf(const TfLiteTensor* t) {
   return n ? std::string(n) : std::string();
 }
 
+void resizeStagingBuffers(LGEngine* e) {
+  const size_t K = (size_t)std::max(16, std::min(HARD_MAX_KP, e->maxKp));
+  e->kp0buf.assign(K * 2, 0.f);
+  e->kp1buf.assign(K * 2, 0.f);
+  e->d0buf.assign(K * DESC_DIM, 0.f);
+  e->d1buf.assign(K * DESC_DIM, 0.f);
+  e->m0.assign(K, -1);
+  e->ms0.assign(K, 0.f);
+  e->rowBestJ.assign(K, -1);
+  e->rowBestV.assign(K, -1.f);
+  e->colBestI.assign(K, -1);
+  e->colBestV.assign(K, -1.f);
+  e->v4_scores_buf.clear();
+}
+
 void mapIO(LGEngine* e) {
   e->isV4 = false;
+  e->maxKp = DEFAULT_MAX_KP;
   e->kp0 = e->d0 = e->n0 = e->kp1 = e->d1 = e->n1 = e->matches0 = e->mscores0 = nullptr;
   e->v4_desc = e->v4_cos = e->v4_sin = e->v4_mask = e->v4_valid = nullptr;
   e->v4_scores = nullptr;
@@ -115,6 +138,14 @@ void mapIO(LGEngine* e) {
       else if (n.find("valid") != std::string::npos) e->v4_valid = t;
     }
     e->v4_scores = TfLiteInterpreterGetOutputTensor(e->interp, 0);
+    if (e->v4_scores && TfLiteTensorNumDims(e->v4_scores) >= 2) {
+      const int k = TfLiteTensorDim(e->v4_scores, 1);
+      if (k >= 16 && k <= HARD_MAX_KP) e->maxKp = k;
+    } else if (e->v4_desc && TfLiteTensorNumDims(e->v4_desc) >= 3) {
+      const int k = TfLiteTensorDim(e->v4_desc, 2);
+      if (k >= 16 && k <= HARD_MAX_KP) e->maxKp = k;
+    }
+    resizeStagingBuffers(e);
     return;
   }
 
@@ -128,6 +159,10 @@ void mapIO(LGEngine* e) {
     else if (n.find("descriptors0") != std::string::npos) e->d0 = t;
     else if (n.find("descriptors1") != std::string::npos) e->d1 = t;
   }
+  if (e->kp0 && TfLiteTensorNumDims(e->kp0) >= 2) {
+    const int k = TfLiteTensorDim(e->kp0, 1);
+    if (k >= 16 && k <= HARD_MAX_KP) e->maxKp = k;
+  }
   for (int i = 0; i < no; i++) {
     auto* t = const_cast<TfLiteTensor*>(TfLiteInterpreterGetOutputTensor(e->interp, i));
     std::string n = nameOf(t);
@@ -138,33 +173,36 @@ void mapIO(LGEngine* e) {
     auto* t = const_cast<TfLiteTensor*>(TfLiteInterpreterGetOutputTensor(e->interp, i));
     if (!t) continue;
     TfLiteType ty = TfLiteTensorType(t);
-    if (!e->matches0 && ty == kTfLiteInt32 && TfLiteTensorByteSize(t) == MAX_KP * sizeof(int32_t)) {
+    if (!e->matches0 && ty == kTfLiteInt32 && TfLiteTensorByteSize(t) == (size_t)e->maxKp * sizeof(int32_t)) {
       e->matches0 = t;
-    } else if (!e->mscores0 && ty == kTfLiteFloat32 && TfLiteTensorByteSize(t) == MAX_KP * sizeof(float)) {
+    } else if (!e->mscores0 && ty == kTfLiteFloat32 && TfLiteTensorByteSize(t) == (size_t)e->maxKp * sizeof(float)) {
       e->mscores0 = t;
     }
   }
+  resizeStagingBuffers(e);
 }
 
 bool verifySizes(const LGEngine* e) {
+  if (!e || e->maxKp < 16 || e->maxKp > HARD_MAX_KP) return false;
+  const size_t K = (size_t)e->maxKp;
   if (e->isV4) {
     return e->v4_desc && e->v4_cos && e->v4_sin && e->v4_mask && e->v4_valid && e->v4_scores &&
-           TfLiteTensorByteSize(e->v4_desc) == (size_t)2 * MAX_KP * DESC_DIM * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_cos) == (size_t)2 * MAX_KP * POS_HALF * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_sin) == (size_t)2 * MAX_KP * POS_HALF * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_mask) == (size_t)2 * MAX_KP * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_valid) == (size_t)2 * MAX_KP * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_scores) == (size_t)MAX_KP * MAX_KP * sizeof(float);
+           TfLiteTensorByteSize(e->v4_desc) == (size_t)2 * K * DESC_DIM * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_cos) == (size_t)2 * K * POS_HALF * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_sin) == (size_t)2 * K * POS_HALF * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_mask) == (size_t)2 * K * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_valid) == (size_t)2 * K * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_scores) == K * K * sizeof(float);
   }
   return e->kp0 && e->d0 && e->n0 && e->kp1 && e->d1 && e->n1 && e->matches0 && e->mscores0 &&
-         TfLiteTensorByteSize(e->kp0) == MAX_KP * 2 * sizeof(float) &&
-         TfLiteTensorByteSize(e->kp1) == MAX_KP * 2 * sizeof(float) &&
-         TfLiteTensorByteSize(e->d0) == MAX_KP * DESC_DIM * sizeof(float) &&
-         TfLiteTensorByteSize(e->d1) == MAX_KP * DESC_DIM * sizeof(float) &&
+         TfLiteTensorByteSize(e->kp0) == K * 2 * sizeof(float) &&
+         TfLiteTensorByteSize(e->kp1) == K * 2 * sizeof(float) &&
+         TfLiteTensorByteSize(e->d0) == K * DESC_DIM * sizeof(float) &&
+         TfLiteTensorByteSize(e->d1) == K * DESC_DIM * sizeof(float) &&
          TfLiteTensorByteSize(e->n0) == sizeof(int32_t) &&
          TfLiteTensorByteSize(e->n1) == sizeof(int32_t) &&
-         TfLiteTensorByteSize(e->matches0) == MAX_KP * sizeof(int32_t) &&
-         TfLiteTensorByteSize(e->mscores0) == MAX_KP * sizeof(float);
+         TfLiteTensorByteSize(e->matches0) == K * sizeof(int32_t) &&
+         TfLiteTensorByteSize(e->mscores0) == K * sizeof(float);
 }
 
 // Fill v4 batched tensors directly into TfLite tensor memory (zero-copy) + compute O(K) RoPE cos/sin.
@@ -176,17 +214,18 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
   auto* mPtr = static_cast<float*>(TfLiteTensorData(e->v4_mask));
   auto* vPtr = static_cast<float*>(TfLiteTensorData(e->v4_valid));
   if (!dPtr || !cPtr || !sPtr || !mPtr || !vPtr) return false;
+  const int K = e->maxKp;
 
   auto fillOne = [&](int slot, const float* kp, const float* desc, int n) {
-    float* dOut = dPtr + (size_t)slot * MAX_KP * DESC_DIM;
-    float* cOut = cPtr + (size_t)slot * MAX_KP * POS_HALF;
-    float* sOut = sPtr + (size_t)slot * MAX_KP * POS_HALF;
-    float* mOut = mPtr + (size_t)slot * MAX_KP;
-    float* vOut = vPtr + (size_t)slot * MAX_KP;
+    float* dOut = dPtr + (size_t)slot * K * DESC_DIM;
+    float* cOut = cPtr + (size_t)slot * K * POS_HALF;
+    float* sOut = sPtr + (size_t)slot * K * POS_HALF;
+    float* mOut = mPtr + (size_t)slot * K;
+    float* vOut = vPtr + (size_t)slot * K;
 
     std::memcpy(dOut, desc, (size_t)n * DESC_DIM * sizeof(float));
-    if (n < MAX_KP) {
-      std::memset(dOut + (size_t)n * DESC_DIM, 0, (size_t)(MAX_KP - n) * DESC_DIM * sizeof(float));
+    if (n < K) {
+      std::memset(dOut + (size_t)n * DESC_DIM, 0, (size_t)(K - n) * DESC_DIM * sizeof(float));
     }
 
     for (int i = 0; i < n; ++i) {
@@ -201,8 +240,8 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
       mOut[i] = 0.0f;
       vOut[i] = 1.0f;
     }
-    if (n < MAX_KP) {
-      const int rem = MAX_KP - n;
+    if (n < K) {
+      const int rem = K - n;
       float* cPad = cOut + (size_t)n * POS_HALF;
       float* sPad = sOut + (size_t)n * POS_HALF;
       const int remPos = rem * POS_HALF;
@@ -210,7 +249,7 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
         cPad[k] = 1.0f;
         sPad[k] = 0.0f;
       }
-      for (int i = n; i < MAX_KP; ++i) {
+      for (int i = n; i < K; ++i) {
         mOut[i] = V4_MASK_NEG;
         vOut[i] = 0.0f;
       }
@@ -250,12 +289,19 @@ bool sanityCheckV4(LGEngine* e) {
   }
   if (!fillV4Inputs(e, kp0, d0, N, kp1, d1, N)) return false;
   if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return false;
+  const int K = e->maxKp;
   const auto* scores = static_cast<const float*>(TfLiteTensorData(e->v4_scores));
-  if (!scores) return false;
+  if (!scores) {
+    if (e->v4_scores_buf.size() != (size_t)K * K) e->v4_scores_buf.resize((size_t)K * K);
+    if (TfLiteTensorCopyToBuffer(e->v4_scores, e->v4_scores_buf.data(), e->v4_scores_buf.size() * sizeof(float)) != kTfLiteOk) {
+      return false;
+    }
+    scores = e->v4_scores_buf.data();
+  }
   int diagHits = 0;
   float maxS = 0.0f;
   for (int i = 0; i < N; ++i) {
-    const float* row = scores + (size_t)i * MAX_KP;
+    const float* row = scores + (size_t)i * K;
     int bestJ = -1;
     float bestV = -1.0f;
     for (int j = 0; j < N; ++j) {
@@ -266,8 +312,8 @@ bool sanityCheckV4(LGEngine* e) {
     if (bestV > maxS) maxS = bestV;
     if (bestJ == i && bestV > 0.10f) diagHits++;
   }
-  LOG("LighterGlue v4 sanity check [%s]: diagHits=%d/%d maxScore=%.3f",
-      e->backendName.c_str(), diagHits, N, maxS);
+  LOG("LighterGlue v4 sanity check [%s, maxKp=%d]: diagHits=%d/%d maxScore=%.3f",
+      e->backendName.c_str(), K, diagHits, N, maxS);
   return diagHits >= 8 && maxS > 0.15f;
 }
 bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
@@ -296,7 +342,7 @@ bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
       mapIO(e);
       if (verifySizes(e) && (!e->isV4 || sanityCheckV4(e))) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        LOG("LighterGlue %s delegate ready in %.0f ms (v4=%d)", label, ms, e->isV4 ? 1 : 0);
+        LOG("LighterGlue %s delegate ready in %.0f ms (v4=%d, maxKp=%d)", label, ms, e->isV4 ? 1 : 0, e->maxKp);
         return true;
       }
       LOGW("LighterGlue %s failed contract/sanity check; trying next tier", label);
@@ -447,9 +493,10 @@ extern "C" int sp_lightglue_init(const char* libDir, const char* modelPath) {
 
   e->ready = true;
   g_lg = e;
+  g_lg_max_kp.store(e->maxKp, std::memory_order_release);
   g_lg_ready.store(true, std::memory_order_release);
   g_lg_qnn_ready.store(e->usingQnn, std::memory_order_release);
-  LOG("LighterGlue ready (backend=%s, v4=%d)", e->backendName.c_str(), e->isV4 ? 1 : 0);
+  LOG("LighterGlue ready (backend=%s, v4=%d, maxKp=%d)", e->backendName.c_str(), e->isV4 ? 1 : 0, e->maxKp);
   return 0;
 }
 
@@ -457,6 +504,10 @@ extern "C" int sp_lightglue_ready() {
   // Lock-free atomic check covering both QNN and CPU fallback (sp_lightglue_try_match_scored still
   // checks g_lg_qnn_ready so 2-World only borrows HTP and never stalls live VIO on CPU).
   return g_lg_ready.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+extern "C" int sp_lightglue_max_kp() {
+  return g_lg_max_kp.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -467,8 +518,9 @@ int matchPrimaryLocked(LGEngine* e,
                        int maxPairs, bool updateVioStats) {
   if (!e || !e->ready || !kp0 || !desc0 || !kp1 || !desc1 || !pairs || maxPairs <= 0) return 0;
   if (n0 <= 0 || n1 <= 0) return 0;
-  if (n0 > MAX_KP) n0 = MAX_KP;
-  if (n1 > MAX_KP) n1 = MAX_KP;
+  const int K = e->maxKp;
+  if (n0 > K) n0 = K;
+  if (n1 > K) n1 = K;
 
   if (e->isV4) {
     auto tPrep0 = std::chrono::steady_clock::now();
@@ -484,8 +536,8 @@ int matchPrimaryLocked(LGEngine* e,
     auto t1 = std::chrono::steady_clock::now();
     const auto* scores = static_cast<const float*>(TfLiteTensorData(e->v4_scores));
     if (!scores) {
-      if (e->v4_scores_buf.size() != (size_t)MAX_KP * MAX_KP) {
-        e->v4_scores_buf.resize((size_t)MAX_KP * MAX_KP);
+      if (e->v4_scores_buf.size() != (size_t)K * K) {
+        e->v4_scores_buf.resize((size_t)K * K);
       }
       if (TfLiteTensorCopyToBuffer(e->v4_scores, e->v4_scores_buf.data(), e->v4_scores_buf.size() * sizeof(float)) != kTfLiteOk) {
         return 0;
@@ -493,17 +545,17 @@ int matchPrimaryLocked(LGEngine* e,
       scores = e->v4_scores_buf.data();
     }
 
-    // Single-pass row & column argmax over active [n0 x n1] submatrix (~0.04 ms on Cortex-X3).
-    int rowBestJ[MAX_KP];
-    float rowBestV[MAX_KP];
-    int colBestI[MAX_KP];
-    float colBestV[MAX_KP];
+    // Single-pass row & column argmax over active [n0 x n1] submatrix using pre-allocated heap buffers.
+    int* rowBestJ = e->rowBestJ.data();
+    float* rowBestV = e->rowBestV.data();
+    int* colBestI = e->colBestI.data();
+    float* colBestV = e->colBestV.data();
     for (int j = 0; j < n1; ++j) {
       colBestI[j] = -1;
       colBestV[j] = -1.0f;
     }
     for (int i = 0; i < n0; ++i) {
-      const float* row = scores + (size_t)i * MAX_KP;
+      const float* row = scores + (size_t)i * K;
       int bj = -1;
       float bv = -1.0f;
       for (int j = 0; j < n1; ++j) {
@@ -540,8 +592,8 @@ int matchPrimaryLocked(LGEngine* e,
       g_last_vio_avg_score.store(avg_s, std::memory_order_relaxed);
       static int lg_v4_stat_cnt = 0;
       if (++lg_v4_stat_cnt % 30 == 1) {
-        LOG("LighterGlue [%s] prep=%.2fms infer=%.2fms post=%.2fms n0=%d n1=%d raw=%d kept=%d thresh=%.2f avg=%.2f max=%.2f",
-            e->backendName.c_str(),
+        LOG("LighterGlue [%s K=%d] prep=%.2fms infer=%.2fms post=%.2fms n0=%d n1=%d raw=%d kept=%d thresh=%.2f avg=%.2f max=%.2f",
+            e->backendName.c_str(), K,
             std::chrono::duration<double, std::milli>(t0 - tPrep0).count(),
             std::chrono::duration<double, std::milli>(t1 - t0).count(),
             std::chrono::duration<double, std::milli>(t2 - t1).count(),
@@ -624,14 +676,35 @@ extern "C" int sp_lightglue_match(const float* kp0, const float* desc0, int n0,
 // Non-blocking borrow of the already-loaded QNN-HTP-W8A16 v4 LighterGlue (~7-11 ms) for 2-World
 // SplatLock SfM / Render-and-Match. Returns >= 0 match count, -1 if HTP is currently busy with
 // live VIO (caller skips without stalling), or -2 if QNN HTP is not initialized/active.
+extern "C" int sp_npu_vio_vis_is_busy();
+
 extern "C" int sp_lightglue_try_match_scored(const float* kp0, const float* desc0, int n0,
                                              const float* kp1, const float* desc1, int n1,
                                              float scoreThresh, int* pairs, float* outScores,
                                              int maxPairs) {
   if (!g_lg_qnn_ready.load(std::memory_order_acquire)) return -2;
+  if (sp_npu_vio_vis_is_busy() != 0) return -1;
   std::unique_lock<std::mutex> lck(g_lg_mtx, std::try_to_lock);
   if (!lck.owns_lock()) return -1;
   if (!g_lg || !g_lg->ready || !g_lg->usingQnn) return -2;
+  return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
+                            scoreThresh, pairs, outScores, maxPairs,
+                            /*updateVioStats=*/false);
+}
+
+// Blocking single-instance LighterGlue call (QNN-HTP W8A16 ~6.7 ms/pair on Fold5):
+// yields briefly while live `vio-vis` is running RaCo -> XFeatDesc -> LighterGlue on HTP so
+// background callers (PersistentVioMap relock, SplatLock, Global BA) never cause HTP queue spikes.
+extern "C" int sp_lightglue_wait_match_scored(const float* kp0, const float* desc0, int n0,
+                                              const float* kp1, const float* desc1, int n1,
+                                              float scoreThresh, int* pairs, float* outScores,
+                                              int maxPairs) {
+  if (!g_lg_ready.load(std::memory_order_acquire)) return -2;
+  for (int w = 0; w < 20 && sp_npu_vio_vis_is_busy() != 0; ++w) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::lock_guard<std::mutex> lck(g_lg_mtx);
+  if (!g_lg || !g_lg->ready) return -2;
   return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
                             scoreThresh, pairs, outScores, maxPairs,
                             /*updateVioStats=*/false);
@@ -653,6 +726,7 @@ extern "C" void sp_lightglue_close() {
   std::lock_guard<std::mutex> lck(g_lg_mtx);
   g_lg_ready.store(false, std::memory_order_release);
   g_lg_qnn_ready.store(false, std::memory_order_release);
+  g_lg_max_kp.store(DEFAULT_MAX_KP, std::memory_order_release);
   if (!g_lg) return;
   auto* e = g_lg; g_lg = nullptr;
   if (e->interp) TfLiteInterpreterDelete(e->interp);
@@ -662,122 +736,61 @@ extern "C" void sp_lightglue_close() {
 }
 
 // ---------------------------------------------------------------------------
-// Independent Adreno GPU FP16 -> CPU LightGlue instance for loop closure &
-// live-mesh patch matching.
+// Unified single-instance LighterGlue API for loop closure, Global BA,
+// PatchMap, and 2-World SplatLock: all callers share the ONE primary Hexagon
+// QNN-HTP W8A16 `g_lg` interpreter. No second CPU interpreter is ever allocated.
 //
-// Live VIO owns the Hexagon HTP NPU exclusively. Loop / patch verification
-// must never contend for HTP or block the camera path, so this separate
-// interpreter runs on QNN Adreno GPU FP16 with XNNPACK CPU fallback only.
+// Atomic priority hint (`g_vio_vis_npu_busy`): set by live `vio-vis` around its
+// RaCo -> XFeatDesc pair so background `vio-loop` yields briefly instead of
+// jumping onto Hexagon HTP during the 0.2 ms gap between RaCo and XFeatDesc
+// (which previously caused 25-75 ms XFeatDesc HTP queue spikes).
 // ---------------------------------------------------------------------------
 namespace {
-std::mutex g_loop_mtx;
-std::atomic<bool> g_loop_ready{false};
-LGEngine* g_loop = nullptr;
+std::atomic<int> g_vio_vis_npu_busy{0};
+}  // namespace
 
-int loopInit(const char* libDir, const char* modelPath) {
-  std::lock_guard<std::mutex> lck(g_loop_mtx);
-  if (g_loop && g_loop->ready) {
-    g_loop_ready.store(true, std::memory_order_release);
-    return 0;
-  }
-  if (!libDir || !modelPath) return -1;
-  auto t0 = std::chrono::steady_clock::now();
-  auto* e = new LGEngine();
-  e->model = TfLiteModelCreateFromFile(modelPath);
-  if (!e->model) { LOGW("loop model create failed: %s", modelPath); delete e; return -1; }
-
-  if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_loop_", t0, /*allowHtp=*/false)) {
-    LOGW("loop QNN GPU unavailable, retrying LighterGlue on CPU");
-    // Pin BEFORE TfLiteInterpreterCreate so XNNPACK's worker thread pool uses BIG_POOL at nice +4
-    // (avoids 10+ sec priority-inversion stalls on nice +10 LITTLE cores when invoked from BIG/PRIME).
-    const int big_cores = supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_POOL, "loop-lg-init", 4);
-    const int loop_threads = (big_cores > 0) ? std::max(1, std::min(3, big_cores)) : 2;
-    auto* opts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(opts, loop_threads);
-    e->interp = TfLiteInterpreterCreate(e->model, opts);
-    TfLiteInterpreterOptionsDelete(opts);
-    if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-      LOGW("loop CPU interpreter create/allocate failed");
-      if (e->interp) TfLiteInterpreterDelete(e->interp);
-      TfLiteModelDelete(e->model); delete e;
-      return -3;
-    }
-    e->backendName = "CPU-BIG";
-  }
-  mapIO(e);
-  if (!e->kp0 || !e->d0 || !e->n0 || !e->kp1 || !e->d1 || !e->n1 || !e->matches0 || !e->mscores0 || !verifySizes(e)) {
-    LOGW("loop tensor contract mismatch");
-    if (e->interp) TfLiteInterpreterDelete(e->interp);
-    if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
-    TfLiteModelDelete(e->model); delete e; return -4;
-  }
-  e->ready = true;
-  g_loop = e;
-  g_loop_ready.store(true, std::memory_order_release);
-  LOG("LoopMatcher ready (backend=%s)", e->backendName.c_str());
-  return 0;
+extern "C" void sp_npu_vio_vis_set_busy(int busy) {
+  g_vio_vis_npu_busy.store(busy ? 1 : 0, std::memory_order_release);
 }
 
-int matchLoopLocked(const float* kp0, const float* desc0, int n0,
-                    const float* kp1, const float* desc1, int n1,
-                    float scoreThresh, int* pairs, float* outScores,
-                    int maxPairs) {
-  if (!g_loop || !g_loop->ready || !kp0 || !desc0 || !kp1 || !desc1 || !pairs || maxPairs <= 0) return 0;
-  if (n0 <= 0 || n1 <= 0) return 0;
-  auto* e = g_loop;
-  if (n0 > MAX_KP) n0 = MAX_KP;
-  if (n1 > MAX_KP) n1 = MAX_KP;
-  std::fill(e->kp0buf.begin(), e->kp0buf.end(), 0.f);
-  std::fill(e->kp1buf.begin(), e->kp1buf.end(), 0.f);
-  std::fill(e->d0buf.begin(), e->d0buf.end(), 0.f);
-  std::fill(e->d1buf.begin(), e->d1buf.end(), 0.f);
-  std::memcpy(e->kp0buf.data(), kp0, (size_t)n0 * 2 * sizeof(float));
-  std::memcpy(e->kp1buf.data(), kp1, (size_t)n1 * 2 * sizeof(float));
-  std::memcpy(e->d0buf.data(), desc0, (size_t)n0 * DESC_DIM * sizeof(float));
-  std::memcpy(e->d1buf.data(), desc1, (size_t)n1 * DESC_DIM * sizeof(float));
-  int32_t c0 = n0, c1 = n1;
-  if (TfLiteTensorCopyFromBuffer(e->kp0, e->kp0buf.data(), e->kp0buf.size() * sizeof(float)) != kTfLiteOk ||
-      TfLiteTensorCopyFromBuffer(e->d0, e->d0buf.data(), e->d0buf.size() * sizeof(float)) != kTfLiteOk ||
-      TfLiteTensorCopyFromBuffer(e->n0, &c0, sizeof(c0)) != kTfLiteOk ||
-      TfLiteTensorCopyFromBuffer(e->kp1, e->kp1buf.data(), e->kp1buf.size() * sizeof(float)) != kTfLiteOk ||
-      TfLiteTensorCopyFromBuffer(e->d1, e->d1buf.data(), e->d1buf.size() * sizeof(float)) != kTfLiteOk ||
-      TfLiteTensorCopyFromBuffer(e->n1, &c1, sizeof(c1)) != kTfLiteOk) return 0;
-  if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return 0;
-  if (TfLiteTensorCopyToBuffer(e->matches0, e->m0.data(), e->m0.size() * sizeof(int32_t)) != kTfLiteOk ||
-      TfLiteTensorCopyToBuffer(e->mscores0, e->ms0.data(), e->ms0.size() * sizeof(float)) != kTfLiteOk) return 0;
-  int count = 0;
-  for (int i = 0; i < n0 && count < maxPairs; i++) {
-    int32_t j = e->m0[i];
-    if (j >= 0 && j < n1 && e->ms0[i] >= scoreThresh) {
-      pairs[count * 2] = i;
-      pairs[count * 2 + 1] = (int)j;
-      if (outScores) outScores[count] = e->ms0[i];
-      count++;
+extern "C" int sp_npu_vio_vis_is_busy() {
+  return g_vio_vis_npu_busy.load(std::memory_order_acquire);
+}
+
+extern "C" int sp_loop_lightglue_init(const char* libDir, const char* modelPath) {
+  if (g_lg_ready.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lck(g_lg_mtx);
+    if (g_lg && g_lg->ready) {
+      LOG("LoopMatcher sharing primary LighterGlue (%s, single instance)", g_lg->backendName.c_str());
+      return 0;
     }
   }
-  return count;
+  return sp_lightglue_init(libDir, modelPath);
 }
-} // namespace
 
-extern "C" int sp_loop_lightglue_init(const char* libDir, const char* modelPath) { return loopInit(libDir, modelPath); }
 extern "C" int sp_loop_lightglue_ready() {
-  // Lock-free atomic check so 20 Hz SplatLock never blocks on VioLoopClosure's g_loop_mtx!
-  return g_loop_ready.load(std::memory_order_acquire) ? 1 : 0;
+  return sp_lightglue_ready();
 }
+
 extern "C" int sp_loop_lightglue_match_scored(const float* kp0, const float* desc0, int n0,
                                               const float* kp1, const float* desc1, int n1,
                                               float scoreThresh, int* pairs, float* outScores,
                                               int maxPairs) {
-  std::lock_guard<std::mutex> lck(g_loop_mtx);
-  return matchLoopLocked(kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs);
+  // Bounded 40 ms lock-free yield while live `vio-vis` is running RaCo -> XFeatDesc on HTP.
+  for (int w = 0; w < 20 && g_vio_vis_npu_busy.load(std::memory_order_acquire) != 0; ++w) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  const int r = sp_lightglue_wait_match_scored(
+      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs);
+  return (r < 0) ? 0 : r;
 }
+
 extern "C" int sp_loop_lightglue_try_match_scored(const float* kp0, const float* desc0, int n0,
                                                   const float* kp1, const float* desc1, int n1,
                                                   float scoreThresh, int* pairs, float* outScores,
                                                   int maxPairs) {
-  std::unique_lock<std::mutex> lck(g_loop_mtx, std::try_to_lock);
-  if (!lck.owns_lock()) return -1;
-  return matchLoopLocked(kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs);
+  return sp_lightglue_try_match_scored(
+      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs);
 }
 
 extern "C" int sp_loop_lightglue_match(const float* kp0, const float* desc0, int n0,
@@ -788,14 +801,8 @@ extern "C" int sp_loop_lightglue_match(const float* kp0, const float* desc0, int
       g_loop_score_thresh.load(std::memory_order_relaxed),
       pairs, nullptr, maxPairs);
 }
+
 extern "C" void sp_loop_lightglue_close() {
-  std::lock_guard<std::mutex> lck(g_loop_mtx);
-  g_loop_ready.store(false, std::memory_order_release);
-  if (!g_loop) return;
-  auto* e = g_loop; g_loop = nullptr;
-  if (e->interp) TfLiteInterpreterDelete(e->interp);
-  if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
-  if (e->model) TfLiteModelDelete(e->model);
-  delete e;
+  // Primary `g_lg` singleton is owned by sp_lightglue_close(); there is no second interpreter.
 }
 

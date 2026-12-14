@@ -2,7 +2,6 @@ package com.tomppi.splatproto
 
 import android.content.Context
 import android.util.Log
-import com.rawmechatronics.easyscanner.SfmAnchorMap
 import org.json.JSONArray
 import org.json.JSONObject
 import org.opencv.android.OpenCVLoader
@@ -300,13 +299,8 @@ object ResplatRunner {
                 File(outputDir, outPly.nameWithoutExtension + ".keyframes.json"),
                 scan.name, nG, selected, kfRawC2w, kfRawK,
             )
-            val sfmOut = File(outputDir, outPly.nameWithoutExtension + SfmAnchorMap.EXTENSION)
-            val sfmKfs = runCatching {
-                SfmAnchorMap.buildFromSparse(context, sparseDir, scan.imagesDir, sfmOut)
-            }.getOrDefault(0)
-            val sfmNote = if (sfmKfs > 0) ", ${sfmKfs} SfM anchors" else ""
-            String.format(Locale.US, "ReSplat %dK splats in %.1fs (HTP %d/%d, %d MB%s)",
-                nG / 1000, totalMs / 1000.0, htpM, htpM + cpuM, rssMb, sfmNote)
+            String.format(Locale.US, "ReSplat %dK splats in %.1fs (HTP %d/%d, %d MB)",
+                nG / 1000, totalMs / 1000.0, htpM, htpM + cpuM, rssMb)
         } else {
             js.optString("error", "ReSplat inference failed")
         }

@@ -558,4 +558,75 @@ class AutoLaserPlaneDiagnosticsTest {
         assertTrue(gate.canStartCamera())
         assertFalse(gate.resumeAfter(scanA))
     }
+
+    @Test
+    fun mapWideNormRectToVio640MonoAndStereoWideToUltrawide() {
+        // 1. Mono-Wide VIO: exact 1:1 scaling into 640x480
+        val mono = VioRunner.mapWideNormRectToVio640(
+            nx0 = 0.25f, ny0 = 0.20f, nx1 = 0.75f, ny1 = 0.80f,
+            wideGuess = null,
+            stereoVioCamera = null,
+        )
+        assertEquals(160f, mono[0], 0.01f)
+        assertEquals(96f, mono[1], 0.01f)
+        assertEquals(480f, mono[2], 0.01f)
+        assertEquals(384f, mono[3], 0.01f)
+
+        // 2. Stereo Wide -> 120° Ultrawide VIO: Wide center square projects to a tighter centered UW rect
+        // shifted cleanly by the 16 mm baseline at 35 cm working distance.
+        val wideG = IntrinsicsGuess(
+            fx = 1400.0, fy = 1400.0, cx = 960.0, cy = 720.0,
+            dist = DoubleArray(5), width = 1920.0, height = 1440.0,
+        )
+        val uwG = IntrinsicsGuess(
+            fx = 750.0, fy = 750.0, cx = 960.0, cy = 720.0,
+            dist = DoubleArray(5), width = 1920.0, height = 1440.0,
+        )
+        // tUwFromWide: pure translation tx = +0.016 m (16 mm baseline along +X)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.016,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val tWideFromUw = doubleArrayOf(
+            1.0, 0.0, 0.0, -0.016,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val stereoCam = StereoVioCamera(
+            uwIntrinsics = uwG,
+            tUwFromWide = tUwFromWide,
+            tWideFromUw = tWideFromUw,
+        )
+        val uwRect = VioRunner.mapWideNormRectToVio640(
+            nx0 = 0.25f, ny0 = 0.25f, nx1 = 0.75f, ny1 = 0.75f,
+            wideGuess = wideG,
+            stereoVioCamera = stereoCam,
+            refDepthM = 0.35,
+        )
+        val wUw = uwRect[2] - uwRect[0]
+        val hUw = uwRect[3] - uwRect[1]
+        // Expected width: 0.5 * 1920 / 1400 * (750 * 640 / 1920) = 0.6857 * 250 = 171.4 px
+        assertEquals(171.4f, wUw, 2.0f)
+        // Expected height: 0.5 * 1440 / 1400 * (750 * 480 / 1440) = 0.5143 * 250 = 128.6 px
+        assertEquals(128.6f, hUw, 2.0f)
+        // Center X shifted by fx_uw640 * (0.016 / 0.35) = 250 * 0.0457 = +11.4 px right of 320
+        val cxUw = 0.5f * (uwRect[0] + uwRect[2])
+        assertEquals(331.4f, cxUw, 2.0f)
+        assertTrue("Projected UW rect must stay inside 640x480", uwRect[0] >= 0f && uwRect[2] <= 640f && uwRect[1] >= 0f && uwRect[3] <= 480f)
+
+        // 3. Fallback when wideGuess is null in stereo UW mode uses centered uwFallbackCrop (0.66)
+        val fb = VioRunner.mapWideNormRectToVio640(
+            nx0 = 0.0f, ny0 = 0.0f, nx1 = 1.0f, ny1 = 1.0f,
+            wideGuess = null,
+            stereoVioCamera = stereoCam,
+            uwFallbackCrop = 0.66f,
+        )
+        assertEquals(640f * 0.17f, fb[0], 0.5f)
+        assertEquals(480f * 0.17f, fb[1], 0.5f)
+        assertEquals(640f * 0.83f, fb[2], 0.5f)
+        assertEquals(480f * 0.83f, fb[3], 0.5f)
+    }
 }

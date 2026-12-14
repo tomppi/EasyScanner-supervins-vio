@@ -139,13 +139,12 @@ void Estimator::clearState()
         laser_scans_.clear();
     }
     {
-        std::lock_guard<std::mutex> slk(mSplatBuf);
-        splat_obs_frames_.clear();
+        std::lock_guard<std::mutex> mlk(mLocalMapBuf);
+        local_map_obs_frames_.clear();
     }
     last_laser_factors_ = 0;
-    last_splat_factors_ = 0;
-    last_splat_frames_ = 0;
-    last_opt_used_splat_ = false;
+    last_local_map_factors_ = 0;
+    last_local_map_frames_ = 0;
     last_zupt_count_ = 0;
     last_zupt_newest_ = false;
     last_zupt_weight_ = 0.0;
@@ -175,28 +174,32 @@ void Estimator::clearState()
 void Estimator::inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m)
 {
     if (!std::isfinite(t) || ray_depth_m.empty()) return;
+    {
+        std::lock_guard<std::mutex> llk(mLaserBuf);
+        // Retain up to 60 Hz camera laser scans (<= 8 ms from any keyframe) for 6 seconds (360 frames)
+        // so 5 mm tight laser depth factors pair cleanly with window keyframes without 25 ms motion lag.
+        if (!laser_scans_.empty() && t - laser_scans_.back()->ts < 0.014) return;
+    }
+    // Pre-sort along the primary stripe axis & compute AABB outside the lock so optimization()
+    // grabs immutable shared_ptr handles in O(1) and queries them in O(log N) with zero copies.
+    auto f = std::make_shared<LaserScanFrame>(LaserScanFrame::build(t, ray_depth_m));
     std::lock_guard<std::mutex> llk(mLaserBuf);
-    // Retain up to 60 Hz camera laser scans (<= 8 ms from any keyframe) for 6 seconds (360 frames)
-    // so 5 mm tight laser depth factors pair cleanly with window keyframes without 25 ms motion lag.
-    if (!laser_scans_.empty() && t - laser_scans_.back().ts < 0.014) return;
-    LaserScanFrame f;
-    f.ts = t;
-    f.ray_depth = ray_depth_m;
+    if (!laser_scans_.empty() && t - laser_scans_.back()->ts < 0.014) return;
     laser_scans_.push_back(std::move(f));
     while (laser_scans_.size() > 360)
         laser_scans_.pop_front();
 }
 
-void Estimator::inputSplatObservations(SplatObsFrame &&frame)
+void Estimator::inputLocalMapObservations(SplatObsFrame &&frame)
 {
     if (!std::isfinite(frame.ts) || frame.obs.size() < 6) return;
-    std::lock_guard<std::mutex> slk(mSplatBuf);
-    if (frame.anchor_epoch != active_splat_anchor_epoch_)
+    std::lock_guard<std::mutex> mlk(mLocalMapBuf);
+    if (frame.anchor_epoch != active_local_map_epoch_)
     {
-        splat_obs_frames_.clear();
-        active_splat_anchor_epoch_ = frame.anchor_epoch;
+        local_map_obs_frames_.clear();
+        active_local_map_epoch_ = frame.anchor_epoch;
     }
-    for (auto &existing : splat_obs_frames_)
+    for (auto &existing : local_map_obs_frames_)
     {
         if (std::abs(existing.ts - frame.ts) < 0.002)
         {
@@ -204,16 +207,16 @@ void Estimator::inputSplatObservations(SplatObsFrame &&frame)
             return;
         }
     }
-    splat_obs_frames_.push_back(std::move(frame));
-    while (splat_obs_frames_.size() > 64)
-        splat_obs_frames_.pop_front();
+    local_map_obs_frames_.push_back(std::move(frame));
+    while (local_map_obs_frames_.size() > 48)
+        local_map_obs_frames_.pop_front();
 }
 
-void Estimator::clearSplatObservations()
+void Estimator::clearLocalMapObservations()
 {
-    std::lock_guard<std::mutex> slk(mSplatBuf);
-    splat_obs_frames_.clear();
-    ++active_splat_anchor_epoch_;
+    std::lock_guard<std::mutex> mlk(mLocalMapBuf);
+    local_map_obs_frames_.clear();
+    ++active_local_map_epoch_;
 }
 
 void Estimator::setInitialBiasPrior(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg)
@@ -1341,11 +1344,13 @@ void Estimator::double2vector()
 
     if (USE_IMU)
     {
-        bool splat_gauge_safe = false;
-        if (last_opt_used_splat_ && !had_failure)
+        bool global_gauge_safe = false;
+        const bool has_global_gauge = (last_local_map_factors_ >= 6);
+        if (has_global_gauge && !had_failure)
         {
-            // Evaluate the 2-World gauge jump at the newest active pose (where live splat factors
-            // directly observe the camera) rather than oldest slot 0 (which amplifies window lever arm).
+            // Evaluate the global gauge jump (PersistentVioMap / Pre-Scan BA landmark anchors)
+            // at the newest active pose (where live factors directly observe the camera) rather than
+            // oldest slot 0 (which amplifies window lever arm).
             const int nw = std::max(0, std::min(WINDOW_SIZE, frame_count));
             const Eigen::Vector3d pn_new(para_Pose[nw][0], para_Pose[nw][1], para_Pose[nw][2]);
             const Eigen::Quaterniond qn_new(para_Pose[nw][6], para_Pose[nw][3], para_Pose[nw][4], para_Pose[nw][5]);
@@ -1354,14 +1359,14 @@ void Estimator::double2vector()
                 const Eigen::Matrix3d Rn_new = qn_new.normalized().toRotationMatrix();
                 const double dpn = (pn_new - Ps[nw]).norm();
                 const double dthetan = Eigen::AngleAxisd(Rs[nw].transpose() * Rn_new).angle();
-                splat_gauge_safe = (dpn < 0.08 && dthetan < (6.5 * M_PI / 180.0));
+                global_gauge_safe = (dpn < 0.08 && dthetan < (6.5 * M_PI / 180.0));
             }
         }
 
-        if (splat_gauge_safe)
+        if (global_gauge_safe)
         {
-            // Global (X, Y, Z, yaw) gauge is directly observed by tightly-coupled 2-World
-            // SplatLandmarkReprojFactors; keep Ceres's solved world-frame poses & velocities intact!
+            // Global (X, Y, Z, yaw) gauge is directly observed by tightly-coupled PersistentVioMap
+            // and Pre-Scan BA landmark anchors; keep Ceres's solved world-frame poses & velocities intact!
             for (int i = 0; i <= WINDOW_SIZE; i++)
             {
                 Rs[i] = Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
@@ -2148,7 +2153,7 @@ void Estimator::optimization()
     // without touching marginalization or corrupting object silhouettes.
     int laser_factor_cnt = 0;
     {
-        std::vector<std::vector<Eigen::Vector3d>> window_laser(frame_count + 1);
+        std::vector<std::shared_ptr<const LaserScanFrame>> window_laser(frame_count + 1);
         bool any_laser = false;
         {
             std::lock_guard<std::mutex> llk(mLaserBuf);
@@ -2158,19 +2163,19 @@ void Estimator::optimization()
                 {
                     const double hw = Headers[w];
                     double best_dt = 0.012;
-                    const LaserScanFrame *best_scan = nullptr;
+                    std::shared_ptr<const LaserScanFrame> best_scan;
                     for (const auto &sc : laser_scans_)
                     {
-                        const double dt = std::abs(sc.ts - hw);
+                        const double dt = std::abs(sc->ts - hw);
                         if (dt < best_dt)
                         {
                             best_dt = dt;
-                            best_scan = &sc;
+                            best_scan = sc;
                         }
                     }
                     if (best_scan && best_scan->ray_depth.size() >= 3)
                     {
-                        window_laser[w] = best_scan->ray_depth;
+                        window_laser[w] = std::move(best_scan);
                         any_laser = true;
                     }
                 }
@@ -2185,31 +2190,16 @@ void Estimator::optimization()
             const double ratio_min = (laser_sig_min <= 0.008) ? 0.72 : 0.68;
             const double ratio_max = (laser_sig_min <= 0.008) ? 1.38 : 1.48;
 
-            auto matchLaserDepth = [](const std::vector<Eigen::Vector3d> &scan, const Eigen::Vector3d &ray,
-                                      double radius_rad, double max_spread_m, double &z_out) -> bool {
-                const double r2 = radius_rad * radius_rad;
-                std::vector<double> zs;
-                zs.reserve(16);
-                for (const auto &lp : scan)
-                {
-                    const double dx = lp.x() - ray.x();
-                    const double dy = lp.y() - ray.y();
-                    if (dx * dx + dy * dy <= r2)
-                        zs.push_back(lp.z());
-                }
-                if (zs.size() < 3) return false;
-                std::sort(zs.begin(), zs.end());
-                if (zs.back() - zs.front() > max_spread_m) return false;
-                z_out = zs[zs.size() / 2];
-                return std::isfinite(z_out) && z_out >= 0.06 && z_out <= 2.5;
-            };
+            // Single reusable scratch buffer across all feature x window checks (zero per-call allocs).
+            std::vector<double> zs_scratch;
+            zs_scratch.reserve(64);
 
             // Dedicated Cauchy loss (lazily allocated so Ceres frees it iff used) and cross-window
             // 3D landmark projection onto laser scans: because XFeat features within 14-22 px of
             // the live laser stripe are masked out on frame w, matching landmarks observed on OTHER
             // window frames into window_laser[w] locks metric scale with zero laser-pixel tracking!
             ceres::LossFunction *laser_loss = nullptr;
-            constexpr int kMaxLaserFactors = 72;
+            constexpr int kMaxLaserFactors = 192;
             int f_idx = -1;
             for (auto &it_per_id : f_manager.feature)
             {
@@ -2231,10 +2221,10 @@ void Estimator::optimization()
                 const Vector3d pts_w = Rs[imu_i] * (ric[0] * (pts_i * z_est) + tic[0]) + Ps[imu_i];
 
                 // 1) Host-frame laser depth constraint (calibrated inverse-depth prior).
-                if (!window_laser[imu_i].empty())
+                if (window_laser[imu_i])
                 {
                     double z_l = 0.0;
-                    if (matchLaserDepth(window_laser[imu_i], pts_i, 0.020, 0.014, z_l))
+                    if (window_laser[imu_i]->matchDepth(pts_i, 0.020, 0.014, zs_scratch, z_l))
                     {
                         const double ratio = z_est / z_l;
                         if (ratio >= ratio_min && ratio <= ratio_max)
@@ -2262,14 +2252,14 @@ void Estimator::optimization()
                 bool added_cross = false;
                 for (int imu_j = 0; imu_j <= frame_count && !added_cross && laser_factor_cnt < kMaxLaserFactors; ++imu_j)
                 {
-                    if (imu_j == imu_i || window_laser[imu_j].empty())
+                    if (imu_j == imu_i || !window_laser[imu_j])
                         continue;
                     const Vector3d pts_cj = ric[0].transpose() * (Rs[imu_j].transpose() * (pts_w - Ps[imu_j]) - tic[0]);
                     if (!pts_cj.allFinite() || pts_cj.z() <= 0.06 || pts_cj.z() > 2.5)
                         continue;
                     const Vector3d ray_j(pts_cj.x() / pts_cj.z(), pts_cj.y() / pts_cj.z(), 1.0);
                     double z_lj = 0.0;
-                    if (!matchLaserDepth(window_laser[imu_j], ray_j, 0.020, 0.014, z_lj))
+                    if (!window_laser[imu_j]->matchDepth(ray_j, 0.020, 0.014, zs_scratch, z_lj))
                         continue;
                     const double ratio = pts_cj.z() / z_lj;
                     if (ratio < ratio_min || ratio > ratio_max)
@@ -2293,96 +2283,90 @@ void Estimator::optimization()
     }
     last_laser_factors_ = laser_factor_cnt;
 
-    // Tightly-coupled 2-World Gaussian Splat Virtual-Eye KLT 2D-3D reprojection factors.
-    // Anchors global (X, Y, Z, yaw) + metric scale directly inside the Ceres sliding window
-    // alongside IMUFactor and real stereo tracks, without touching MarginalizationInfo so the
-    // relative prior stays clean and toggling 2W / relocalizing leaves zero stale bias.
-    int splat_factor_cnt = 0;
-    int splat_frame_cnt = 0;
-    last_opt_used_splat_ = false;
+    // Persistent full-scan local-map & Pre-Scan BA 2D-3D landmark re-observations (zero Schur
+    // dimension, non-marginalized, anchors global X/Y/Z/yaw directly inside the sliding window).
+    int local_map_factor_cnt = 0;
+    int local_map_frame_cnt = 0;
     if (solver_flag == NON_LINEAR && USE_IMU && frame_count >= 1)
     {
-        std::vector<SplatObsFrame> window_splat(frame_count + 1);
-        bool any_splat = false;
+        std::vector<SplatObsFrame> window_lm(frame_count + 1);
+        bool any_lm = false;
         {
-            std::lock_guard<std::mutex> slk(mSplatBuf);
-            if (!splat_obs_frames_.empty())
+            std::lock_guard<std::mutex> mlk(mLocalMapBuf);
+            if (!local_map_obs_frames_.empty())
             {
-                const uint32_t cur_epoch = active_splat_anchor_epoch_;
+                const uint32_t cur_epoch = active_local_map_epoch_;
                 for (int w = 0; w <= frame_count; ++w)
                 {
                     const double hw = Headers[w];
                     double best_dt = 0.004;
                     const SplatObsFrame *best = nullptr;
-                    for (const auto &sf : splat_obs_frames_)
+                    for (const auto &lf : local_map_obs_frames_)
                     {
-                        if (sf.anchor_epoch != cur_epoch) continue;
-                        const double dt = std::abs(sf.ts - hw);
+                        if (lf.anchor_epoch != cur_epoch) continue;
+                        const double dt = std::abs(lf.ts - hw);
                         if (dt < best_dt)
                         {
                             best_dt = dt;
-                            best = &sf;
+                            best = &lf;
                         }
                     }
                     if (best && best->obs.size() >= 6)
                     {
-                        window_splat[w] = *best;
-                        any_splat = true;
+                        window_lm[w] = *best;
+                        any_lm = true;
                     }
                 }
-                // Retain only entries matching active window keyframes or freshly arrived (< 0.25 s old)
-                // so stationary keyframes survive multi-minute holds while slid-out frames are reclaimed.
                 const double newest_ts = Headers[frame_count];
                 std::deque<SplatObsFrame> kept;
-                for (auto &sf : splat_obs_frames_)
+                for (auto &lf : local_map_obs_frames_)
                 {
-                    if (sf.anchor_epoch != cur_epoch) continue;
-                    bool keep = (sf.ts > newest_ts - 0.25);
+                    if (lf.anchor_epoch != cur_epoch) continue;
+                    bool keep = (lf.ts > newest_ts - 0.25);
                     if (!keep)
                     {
                         for (int w = 0; w <= frame_count; ++w)
                         {
-                            if (std::abs(sf.ts - Headers[w]) < 0.004)
+                            if (std::abs(lf.ts - Headers[w]) < 0.004)
                             {
                                 keep = true;
                                 break;
                             }
                         }
                     }
-                    if (keep) kept.push_back(std::move(sf));
+                    if (keep) kept.push_back(std::move(lf));
                 }
-                splat_obs_frames_.swap(kept);
+                local_map_obs_frames_.swap(kept);
             }
         }
 
-        if (any_splat)
+        if (any_lm)
         {
-            ceres::LossFunction *splat_loss = nullptr;
-            constexpr int kMaxSplatPerFrame = 24;
-            constexpr int kMaxSplatTotal = 220;
+            ceres::LossFunction *lm_loss = nullptr;
+            constexpr int kMaxLocalPerFrame = 32;
+            constexpr int kMaxLocalTotal = 260;
             std::vector<size_t> valid_idx;
             std::vector<double> valid_errs;
-            valid_idx.reserve(32);
-            valid_errs.reserve(32);
+            valid_idx.reserve(24);
+            valid_errs.reserve(24);
 
-            // Walk newest -> oldest so recent frames always get priority under the total cap.
-            for (int w = frame_count; w >= 0 && splat_factor_cnt < kMaxSplatTotal; --w)
+            for (int w = frame_count; w >= 0 && local_map_factor_cnt < kMaxLocalTotal; --w)
             {
-                const auto &sf = window_splat[w];
-                if (sf.obs.size() < 6) continue;
+                const auto &lf = window_lm[w];
+                if (lf.obs.size() < 6) continue;
                 if (!Rs[w].allFinite() || !Ps[w].allFinite() ||
                     !ric[0].allFinite() || !tic[0].allFinite())
                     continue;
 
                 valid_idx.clear();
                 valid_errs.clear();
-                for (size_t i = 0; i < sf.obs.size(); ++i)
+                for (size_t i = 0; i < lf.obs.size(); ++i)
                 {
-                    const auto &o = sf.obs[i];
+                    const auto &o = lf.obs[i];
                     if (!o.p_w_vio.allFinite() || !o.uv_norm.allFinite()) continue;
                     const Eigen::Vector3d pts_imu = Rs[w].transpose() * (o.p_w_vio - Ps[w]);
                     const Eigen::Vector3d pts_cam = ric[0].transpose() * (pts_imu - tic[0]);
-                    if (!pts_cam.allFinite() || pts_cam.z() <= 0.05 || pts_cam.z() > 15.0) continue;
+                    if (!pts_cam.allFinite() || pts_cam.z() <= 0.05 || pts_cam.z() > 10.0) continue;
                     const Eigen::Vector2d pred_uv(pts_cam.x() / pts_cam.z(), pts_cam.y() / pts_cam.z());
                     const double err_px = (pred_uv - o.uv_norm).norm() * FOCAL_LENGTH;
                     if (!std::isfinite(err_px) || err_px > 65.0) continue;
@@ -2394,21 +2378,19 @@ void Estimator::optimization()
                 const size_t mid = valid_errs.size() / 2;
                 std::nth_element(valid_errs.begin(), valid_errs.begin() + mid, valid_errs.end());
                 const double med_err_px = valid_errs[mid];
-                if (med_err_px > 50.0) continue;
+                if (med_err_px > 45.0) continue;
 
-                if (!use_fast_lm && !splat_loss) splat_loss = new ceres::HuberLoss(1.5);
-                const double floor_px = (sf.source_kind == 2)
-                    ? 0.85   // Real-photo Sparse-SfM 3D anchors (sub-mm bundle-adjusted!)
-                    : (sf.source_kind == 1 || sf.is_klt)
-                        ? 1.25   // Full 640x480 median-depth laser-masked Virtual-Eye KLT
-                        : 1.90;  // Splat LightGlue fallback
+                if (!use_fast_lm && !lm_loss) lm_loss = new ceres::HuberLoss(1.5);
+                // Pre-Scan Global BA locked points (source_kind == 4) are multi-view bundle-adjusted
+                // across the whole object -> tighter sub-pixel floor (1.15 px vs 1.65 px raw).
+                const double kLocalFloorPx = (lf.source_kind == 4) ? 1.15 : 1.65;
                 int added_frame = 0;
                 for (size_t idx_o : valid_idx)
                 {
-                    if (added_frame >= kMaxSplatPerFrame || splat_factor_cnt >= kMaxSplatTotal) break;
-                    const auto &o = sf.obs[idx_o];
+                    if (added_frame >= kMaxLocalPerFrame || local_map_factor_cnt >= kMaxLocalTotal) break;
+                    const auto &o = lf.obs[idx_o];
                     const Eigen::Matrix2d W = SplatLandmarkReprojFactor::computeAnisotropicSqrtInfo(
-                        o.cov_xx, o.cov_xy, o.cov_yy, floor_px, FOCAL_LENGTH);
+                        o.cov_xx, o.cov_xy, o.cov_yy, kLocalFloorPx, FOCAL_LENGTH);
                     if (use_fast_lm)
                     {
                         fast_lm_solver_.addSplatFactor(w, o.p_w_vio, o.uv_norm, W, 1.5);
@@ -2416,21 +2398,20 @@ void Estimator::optimization()
                     else
                     {
                         auto *fac = new SplatLandmarkReprojFactor(o.p_w_vio, o.uv_norm, W);
-                        ceres_problem->AddResidualBlock(fac, splat_loss, para_Pose[w], para_Ex_Pose[0]);
+                        ceres_problem->AddResidualBlock(fac, lm_loss, para_Pose[w], para_Ex_Pose[0]);
                     }
                     ++added_frame;
-                    ++splat_factor_cnt;
+                    ++local_map_factor_cnt;
                 }
-                if (added_frame > 0) ++splat_frame_cnt;
+                if (added_frame > 0) ++local_map_frame_cnt;
             }
         }
     }
-    last_splat_factors_ = splat_factor_cnt;
-    last_splat_frames_ = splat_frame_cnt;
-    last_opt_used_splat_ = (splat_factor_cnt >= 6);
+    last_local_map_factors_ = local_map_factor_cnt;
+    last_local_map_frames_ = local_map_frame_cnt;
 
-    ROS_DEBUG("visual measurement count: %d laser depth factors: %d splat factors: %d (%d frames)",
-              f_m_cnt, laser_factor_cnt, splat_factor_cnt, splat_frame_cnt);
+    ROS_DEBUG("visual measurement count: %d laser depth factors: %d local_map factors: %d (%d frames)",
+              f_m_cnt, laser_factor_cnt, local_map_factor_cnt, local_map_frame_cnt);
     // printf("prepare for ceres: %f \n", t_prepare.toc());
 
     const double base_solver_time = (solver_time_override_sec_ > 0.0) ? solver_time_override_sec_ : SOLVER_TIME;

@@ -89,6 +89,7 @@ add_library(poselib_vio STATIC
 set_target_properties(poselib_vio PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(poselib_vio PUBLIC "${POSELIB_DIR}" "${THIRDPARTY}")
 target_compile_definitions(poselib_vio PUBLIC MAX_STURM_RECURSION_DEPTH_LIMIT=300 COLMAP_SRC_UTIL_ALIGNMENT_H_)
+target_compile_definitions(poselib_vio PRIVATE NDEBUG)
 target_compile_options(poselib_vio PRIVATE -O3 -fvisibility=hidden -Wno-sign-compare -Wno-unused-parameter -Wno-unused-variable)
 
 add_library(supervins_core STATIC ${SUPERVINS_SRC})
@@ -115,27 +116,6 @@ file(GLOB DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/*.cpp)
 list(APPEND DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c PROPERTIES LANGUAGE C)
 
-# ---------------- Vulkan Compute 3DGS Full GPU Pipeline (Project+Prefix+Bin+TileSort+Raster) for 20 Hz 2-World Splat Lock ----------------
-set(SL_GLSLC "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64/glslc")
-set(SL_EMBED_PY "${CMAKE_CURRENT_SOURCE_DIR}/../../../../splatproto/src/main/cpp/embed_spirv.py")
-set(SL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-file(MAKE_DIRECTORY "${SL_GEN_DIR}")
-set(SL_SHADER_HDRS "")
-foreach(SL_SH IN ITEMS splat_lock_raster splat_lock_project splat_lock_prefix splat_lock_bin splat_lock_tilesort)
-  set(SL_SPV "${SL_GEN_DIR}/${SL_SH}.spv")
-  set(SL_HDR "${SL_GEN_DIR}/${SL_SH}_spv.h")
-  add_custom_command(
-    OUTPUT "${SL_HDR}"
-    COMMAND "${SL_GLSLC}" --target-env=vulkan1.1 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SL_SH}.comp" -o "${SL_SPV}"
-    COMMAND python3 "${SL_EMBED_PY}" "${SL_SPV}" "${SL_HDR}" "${SL_SH}_spv"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SL_SH}.comp" "${SL_EMBED_PY}"
-    COMMENT "Embedding shader ${SL_SH}"
-    VERBATIM
-  )
-  list(APPEND SL_SHADER_HDRS "${SL_HDR}")
-endforeach()
-add_custom_target(splat_lock_shaders DEPENDS ${SL_SHADER_HDRS})
-
 add_library(supervins_jni SHARED
   ${DBOW3_SRC}
   ${CMAKE_CURRENT_SOURCE_DIR}/supervins_frontend.cpp
@@ -145,10 +125,8 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/rig_calib_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/raco_tflite.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/splat_lock_vulkan.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/splat_lock_engine.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/fastsam_tflite.cpp
 )
-add_dependencies(supervins_jni splat_lock_shaders)
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(supervins_jni PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_jni PRIVATE
@@ -160,7 +138,6 @@ target_compile_options(supervins_jni PRIVATE
 )
 target_include_directories(supervins_jni PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
-  ${SL_GEN_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
   ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
   ${CMAKE_CURRENT_SOURCE_DIR}/dbow3
@@ -190,7 +167,6 @@ target_link_libraries(supervins_jni
   lgtflite
   ${TFLITE_LIB}
   ${QNN_DELEGATE_LIB}
-  vulkan
   log
   android
   dl

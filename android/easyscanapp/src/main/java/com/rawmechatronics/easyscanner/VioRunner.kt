@@ -133,230 +133,18 @@ class VioRunner(
     @Volatile var loopDriftYawDeg = 0f
         private set
     private val loopStatusBuf = FloatArray(6)
-
-    // 2-World Gaussian Splat <-> Live VIO SE(3) Synchronization state
-    @Volatile var splatLockPlyPath: String? = null
+    @Volatile var localMapLandmarks = 0
         private set
-    @Volatile var splatLockPlyName: String = ""
+    @Volatile var localMapFrozen = 0
         private set
-    @Volatile var splatLockStatus: SplatWorldLock.Status? = null
+    @Volatile var localMapHits = 0
         private set
-    /** First VIO visual timestamp (sec) at which SplatLock had acquired alignment (NaN before lock). */
-    @Volatile var splatFirstAlignTsSec: Double = Double.NaN
+    @Volatile var localMapActiveInliers = 0
         private set
-    @Volatile var splatLaserDeltaMm: Float = -1f
+    @Volatile var localMapBaLocked = false
         private set
-    @Volatile var splatLaserRejected: Int = 0
-        private set
-    @Volatile var splatLaserHolePts: Int = 0
-        private set
-    private val splatLockStatusBuf = FloatArray(16)
+    private val localMapStatsBuf = IntArray(5)
 
-    /**
-     * Loads a saved metric 3DGS `.ply` into the native 2-World Splat Lock engine (non-blocking).
-     * Ensures RACO-C (`raco.tflite`) and the independent LoopMatcher (`lighterglue.tflite`) are
-     * initialized so Render-and-Match lock works even if loop closure was off.
-     */
-    fun loadSplatLock(plyFile: File): Boolean {
-        if (!NativeLib.hasSuperVins || !plyFile.isFile) return false
-        splatLockPlyPath = plyFile.absolutePath
-        splatLockPlyName = plyFile.name
-        splatFirstAlignTsSec = Double.NaN
-        splatLockStatus = SplatWorldLock.Status(
-            state = SplatWorldLock.STATE_LOADING,
-            gaussians = 0, keyframes = 0, inliers = 0,
-            reprojPx = 0f, deltaMm = 0f, deltaDeg = 0f,
-            renderMs = 0f, matchMs = 0f, lockCount = 0,
-            usingVulkan = false, hasPreview = false,
-        )
-        val appCtx = ctx.applicationContext ?: ctx
-        Thread({
-            try {
-                // Ensure RaCo-C (Option C) is ready for rendered splat feature detection
-                val racoMode = VioDetectorMode.RACO_COV
-                if (!NativeLib.nativeRaCoVariantReady(racoMode.racoVariant)) {
-                    val racoAsset = racoMode.assetName ?: "raco.tflite"
-                    val modelFile = AssetCopy.ensure(appCtx, racoAsset, File(appCtx.filesDir, "$RACO_DISK_PREFIX$racoAsset"))
-                    NativeLib.nativeRaCoInitVariant(
-                        racoMode.racoVariant,
-                        appCtx.applicationInfo.nativeLibraryDir,
-                        modelFile.absolutePath,
-                    )
-                }
-                // Ensure independent LoopMatcher LighterGlue is ready (never contends with VIO HTP)
-                if (!LoopMatcher.isReady()) {
-                    runCatching { LoopMatcher.init(appCtx) }
-                }
-                val kfs = SplatWorldLock.resolveKeyframes(appCtx, plyFile, 16)
-                val spForSfm = run {
-                    val rl0 = handleLock.readLock()
-                    rl0.lock()
-                    try { sp } finally { rl0.unlock() }
-                }
-                val sfmMapFile = runCatching {
-                    SplatWorldLock.resolveOrBuildSfmAnchorMap(appCtx, plyFile, spForSfm)
-                }.getOrNull()
-                val rl = handleLock.readLock()
-                rl.lock()
-                val ok = try {
-                    val h = vio
-                    val s = sp
-                    if (h != 0L && s != 0L && !released && splatLockPlyPath == plyFile.absolutePath) {
-                        val relockOn = runCatching { AppSettings.load(appCtx).splatLockPeriodicRelock }.getOrDefault(true)
-                        NativeLib.nativeVioSplatLockSetPeriodicRelock(h, relockOn)
-                        NativeLib.nativeVioSplatLockLoad(
-                            h, s, plyFile.absolutePath, sfmMapFile?.absolutePath,
-                            if (kfs.count > 0) kfs.c2ws16 else null,
-                            if (kfs.count > 0) kfs.knorms4 else null,
-                            kfs.count,
-                        )
-                    } else false
-                } finally {
-                    rl.unlock()
-                }
-                Log.i(
-                    TAG,
-                    "SplatLock load ${plyFile.name} (kfs=${kfs.count} src=${kfs.source} sfm=${sfmMapFile?.name ?: "none"}) ok=$ok",
-                )
-                if (!ok && splatLockPlyPath == plyFile.absolutePath) {
-                    splatLockStatus = SplatWorldLock.Status(
-                        SplatWorldLock.STATE_ERROR, 0, 0, 0, 0f, 0f, 0f, 0f, 0f, 0, false, false,
-                    )
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "SplatLock async load failed", t)
-                if (splatLockPlyPath == plyFile.absolutePath) {
-                    splatLockStatus = SplatWorldLock.Status(
-                        SplatWorldLock.STATE_ERROR, 0, 0, 0, 0f, 0f, 0f, 0f, 0f, 0, false, false,
-                    )
-                }
-            }
-        }, "vio-splat-lock-load").start()
-        return true
-    }
-
-    fun clearSplatLock() {
-        splatLockPlyPath = null
-        splatLockPlyName = ""
-        splatLockStatus = null
-        splatFirstAlignTsSec = Double.NaN
-        val rl = handleLock.readLock()
-        rl.lock()
-        try {
-            val h = vio
-            if (h != 0L) NativeLib.nativeVioSplatLockClear(h)
-        } finally {
-            rl.unlock()
-        }
-    }
-
-    /** Hot-swaps an updated metric PLY + newly added keyframes into the live lock engine WITHOUT dropping lock. */
-    fun hotSwapSplatLock(
-        plyFile: File,
-        newKfC2ws16: FloatArray?,
-        newKfKnorms4: FloatArray?,
-        numNewKf: Int,
-    ): Boolean {
-        if (splatLockPlyPath == null || !plyFile.isFile) return false
-        val rl = handleLock.readLock()
-        rl.lock()
-        return try {
-            val h = vio
-            h != 0L && NativeLib.nativeVioSplatLockHotSwap(
-                h, plyFile.absolutePath, newKfC2ws16, newKfKnorms4, numNewKf,
-            )
-        } finally {
-            rl.unlock()
-        }
-    }
-
-    fun refreshSplatLockStatus(): SplatWorldLock.Status? {
-        if (splatLockPlyPath == null) return null
-        val rl = handleLock.readLock()
-        rl.lock()
-        val ok = try {
-            val h = vio
-            h != 0L && NativeLib.nativeVioSplatLockGetStatus(h, splatLockStatusBuf)
-        } finally {
-            rl.unlock()
-        }
-        if (ok) {
-            splatLockStatus = SplatWorldLock.Status.fromNative(splatLockStatusBuf)
-        }
-        return splatLockStatus
-    }
-
-    /** Returns row-major 4x4 `T_splat_from_vio` when 2-World Splat Lock has an active alignment, else null. */
-    fun getSplatLockAlignment16(): DoubleArray? {
-        if (splatLockPlyPath == null) return null
-        val out = DoubleArray(16)
-        val rl = handleLock.readLock()
-        rl.lock()
-        val ok = try {
-            val h = vio
-            h != 0L && NativeLib.nativeVioSplatLockGetAlignment(h, out)
-        } finally {
-            rl.unlock()
-        }
-        return if (ok) out else null
-    }
-
-    fun copySplatLockPreviewRgba(outRgba: ByteArray, mode: Int = 0): Boolean {
-        if (splatLockPlyPath == null) return false
-        val rl = handleLock.readLock()
-        rl.lock()
-        return try {
-            val h = vio
-            h != 0L && NativeLib.nativeVioSplatLockGetPreview(
-                h, outRgba, SplatWorldLock.PREVIEW_W, SplatWorldLock.PREVIEW_H, mode,
-            )
-        } finally {
-            rl.unlock()
-        }
-    }
-
-    /**
-     * Filters live triangulated `LASER_CAM` points (mm) against the locked splat's metric depth & alpha buffers.
-     * Takes a row-major world-to-camera pose (`w2cPose16`), converts it to camera-to-world (`c2w`), and
-     * writes a keep mask (`1=keep, 0=reject`) + compacts nothing itself (caller compacts in place).
-     */
-    fun filterLaserPointsWithSplat(
-        w2cPose16: DoubleArray,
-        ptsCamMm: FloatArray,
-        count: Int,
-        outKeepMask: ByteArray,
-        maxDepthErrMm: Float = 65.0f,
-    ): Int {
-        if (splatLockPlyPath == null || splatLockStatus?.isLocked != true || count <= 0 || w2cPose16.size < 16) {
-            return -1
-        }
-        // Invert rigid row-major w2c -> c2w = [R^T, -R^T * t]
-        val r00 = w2cPose16[0]; val r01 = w2cPose16[1]; val r02 = w2cPose16[2]; val tx = w2cPose16[3]
-        val r10 = w2cPose16[4]; val r11 = w2cPose16[5]; val r12 = w2cPose16[6]; val ty = w2cPose16[7]
-        val r20 = w2cPose16[8]; val r21 = w2cPose16[9]; val r22 = w2cPose16[10]; val tz = w2cPose16[11]
-        val c2w = doubleArrayOf(
-            r00, r10, r20, -(r00 * tx + r10 * ty + r20 * tz),
-            r01, r11, r21, -(r01 * tx + r11 * ty + r21 * tz),
-            r02, r12, r22, -(r02 * tx + r12 * ty + r22 * tz),
-            0.0, 0.0, 0.0, 1.0,
-        )
-        val stats4 = FloatArray(4)
-        val rl = handleLock.readLock()
-        rl.lock()
-        val ok = try {
-            val h = vio
-            h != 0L && NativeLib.nativeVioSplatLockFilterLaserPoints(
-                h, c2w, ptsCamMm, count, maxDepthErrMm, outKeepMask, stats4,
-            )
-        } finally {
-            rl.unlock()
-        }
-        if (!ok) return -1
-        splatLaserRejected = stats4[1].toInt()
-        splatLaserHolePts = stats4[2].toInt()
-        if (stats4[3] >= 0f) splatLaserDeltaMm = stats4[3]
-        return stats4[0].toInt()
-    }
     /** Calibrated Kalibr shutter-midpoint offset `td_UW - td_Wide` (seconds) for stereo laser sync. */
     @Volatile var stereoUwMinusWideTdSec: Double = 0.0
         private set
@@ -393,8 +181,7 @@ class VioRunner(
                 rebootEpochCached = newEpoch
                 if (newEpoch > prevEpoch) {
                     resetOdometer()
-                    splatFirstAlignTsSec = Double.NaN
-                    Log.w(TAG, "VIO reboot epoch $prevEpoch -> $newEpoch; odometer & splat align timestamp reset")
+                    Log.w(TAG, "VIO reboot epoch $prevEpoch -> $newEpoch; odometer reset")
                 }
             }
             if (buf[3].isFinite() && buf[4].isFinite() && buf[5].isFinite()) {
@@ -472,6 +259,26 @@ class VioRunner(
         return if (floats == tmp.size) tmp else tmp.copyOf(floats)
     }
 
+    /**
+     * Zero-allocation snapshot of ALL active & memorized 3D landmarks from `PersistentVioMap`
+     * packed as `[wx, wy, wz, flags]` (metres in displayed world frame; `flags` bitmask:
+     * `1=frozen/in-memory`, `2=in-ROI/on-object`, `4=actively re-locked`). Returns point count.
+     */
+    fun getPersistentMapPointsWorld(outBuf: FloatArray, maxPts: Int = 6000): Int {
+        val cap = maxPts.coerceIn(0, outBuf.size / 4)
+        if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return 0
+        val rl = handleLock.readLock()
+        rl.lock()
+        return try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioGetPersistentMapPoints(h, outBuf, cap) else 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            rl.unlock()
+        }
+    }
+
     /** Optional CREStereo foreground keep-mask for Markerless Turntable background suppression. */
     fun setForegroundKeepMask(mask: BooleanArray?, w: Int, h: Int) {
         fgKeepMask = mask
@@ -517,18 +324,6 @@ class VioRunner(
         }
     }
 
-    /** Toggle 2-World periodic Real-Photo SfM (1.5 s) and KLT-miss LightGlue re-locking at runtime. */
-    fun setSplatLockPeriodicRelockEnabled(enabled: Boolean) {
-        val rl = handleLock.readLock()
-        rl.lock()
-        try {
-            val h = vio
-            if (h != 0L) NativeLib.nativeVioSplatLockSetPeriodicRelock(h, enabled)
-        } finally {
-            rl.unlock()
-        }
-    }
-
     /** Enable or disable Universal Virtual-Anchor Loop Closure at runtime. */
     fun setLoopClosureEnabled(enabled: Boolean) {
         loopClosureEnabled = enabled
@@ -553,6 +348,11 @@ class VioRunner(
         loopLastInliers = 0
         loopDriftMm = 0f
         loopDriftYawDeg = 0f
+        localMapLandmarks = 0
+        localMapFrozen = 0
+        localMapHits = 0
+        localMapActiveInliers = 0
+        localMapBaLocked = false
         val rl = handleLock.readLock()
         rl.lock()
         try {
@@ -613,6 +413,19 @@ class VioRunner(
         }
     }
 
+    /** Export JSON object of PersistentVioMap (`locMap`) landmark & per-gate rejection stats. */
+    fun exportLocalMapReportJson(): String? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            return runCatching { NativeLib.nativeVioGetLocalMapReportJson(h) }.getOrNull()
+        } finally {
+            rl.unlock()
+        }
+    }
+
     /** Export compact binary trace (`vio_loop_trace.bin`, ~500 KB) of keyframes + LightGlue pairs for offline replay. */
     fun exportLoopTraceBytes(): ByteArray? {
         val rl = handleLock.readLock()
@@ -633,6 +446,46 @@ class VioRunner(
      * Caller MUST pass the returned non-zero handle to [solveGlobalVisualBaSnapshot] (or
      * [freeGlobalVisualBaSnapshot]) to avoid leaking native memory.
      */
+    data class PreScanBaLockResult(
+        val accepted: Boolean,
+        val installedPoints: Int,
+        val summary: String?,
+        val jsonReport: String?,
+    )
+
+    /**
+     * Runs LighterGlue + 6-DoF Global RaCo-C Bundle Adjustment on the pre-scan keyframes on the
+     * calling background thread (never blocking 60 Hz preview) and installs the globally consistent
+     * 3D object landmarks & fixed pre-scan anchors straight into live `PersistentVioMap` + `VioLoopCloser`.
+     */
+    fun lockPreScanMapWithGlobalBa(): PreScanBaLockResult {
+        val meta = arrayOfNulls<String>(2)
+        val installed = runCatching {
+            val rl = handleLock.readLock()
+            rl.lock()
+            try {
+                val h = vio
+                if (h == 0L || released) 0
+                else NativeLib.nativeVioLockPreScanBa(h, meta)
+            } finally {
+                rl.unlock()
+            }
+        }.onFailure {
+            Log.w(TAG, "Pre-Scan Global BA lock failed", it)
+        }.getOrDefault(0)
+        if (installed > 0) {
+            localMapBaLocked = true
+            localMapLandmarks = installed
+            localMapFrozen = installed
+        }
+        return PreScanBaLockResult(
+            accepted = installed > 0,
+            installedPoints = installed,
+            summary = meta[1]?.takeIf { it.isNotBlank() },
+            jsonReport = meta[0]?.takeIf { it.isNotBlank() },
+        )
+    }
+
     fun snapshotGlobalVisualBa(): Long {
         val rl = handleLock.readLock()
         rl.lock()
@@ -856,6 +709,72 @@ class VioRunner(
     @Volatile var lastKp: FloatArray? = null
     /** SuperPoint features submitted this frame (always updated, overlay or not). */
     @Volatile var lastFeatureCount = 0
+    /** Active user adjustable viewfinder ROI in canonical 640x480 VIO cam0 pixels `[x0, y0, x1, y1]`, or null when off. */
+    @Volatile var activeUserTrackRoi640: FloatArray? = null
+        private set
+    /** Submitted/tracked keypoints inside the active 3D Scan Box gate (or legacy ROI) on the latest VIO frame. */
+    @Volatile var userTrackRoiInCount = 0
+        private set
+    /** Total submitted/tracked keypoints on the latest VIO frame (paired with [userTrackRoiInCount]). */
+    @Volatile var userTrackRoiTotalCount = 0
+        private set
+    /** Tracks demoted from on-object status because their true 3D depth sits outside the 3D Scan Box. */
+    @Volatile var object3DGateDemoted = 0
+        private set
+    /** True while the 3D Scan Box point gate is actively filtering VIO features in 3D. */
+    @Volatile var object3DGateActive = false
+        private set
+    private val objGateStatsBuf = IntArray(4)
+    private var cachedUwIntrinsicsForRoi: IntrinsicsGuess? = null
+    private var cachedUwIntrinsicsLoaded = false
+
+    /**
+     * Maps the user's adjustable viewfinder square from normalized Wide sensor coordinates
+     * `[nx0..nx1, ny0..ny1]` into canonical 640x480 VIO cam0 coordinates and publishes the
+     * tracking quota to both RaCo/SuperVINS and XFeat native layers.
+     */
+    fun setUserTrackRoiWideNorm(
+        nx0: Float,
+        ny0: Float,
+        nx1: Float,
+        ny1: Float,
+        wideGuess: IntrinsicsGuess?,
+        quotaFrac: Float = DEFAULT_USER_TRACK_ROI_QUOTA,
+        active: Boolean = true,
+        refDepthM: Double = 0.35,
+    ) {
+        if (!active) {
+            activeUserTrackRoi640 = null
+            userTrackRoiInCount = 0
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeVioSetUserTrackRoi(0f, 0f, 0f, 0f, quotaFrac, false)
+            }
+            return
+        }
+        val ov = stereoVioCamera
+        val uwCal = if (ov != null) {
+            if (!cachedUwIntrinsicsLoaded) {
+                cachedUwIntrinsicsLoaded = true
+                cachedUwIntrinsicsForRoi = loadCalibratedUwIntrinsics(ctx.filesDir, ov.uwCameraId)
+            }
+            cachedUwIntrinsicsForRoi
+        } else null
+        val rect = mapWideNormRectToVio640(
+            nx0 = nx0,
+            ny0 = ny0,
+            nx1 = nx1,
+            ny1 = ny1,
+            wideGuess = wideGuess,
+            stereoVioCamera = ov,
+            calibratedUwIntrinsics = uwCal,
+            refDepthM = refDepthM,
+            uwFallbackCrop = uwFovCrop,
+        )
+        activeUserTrackRoi640 = rect
+        if (NativeLib.hasSuperVins) {
+            NativeLib.nativeVioSetUserTrackRoi(rect[0], rect[1], rect[2], rect[3], quotaFrac, true)
+        }
+    }
     /** Packed [count, kp.xy..., desc...] for the last SuperPoint/RaCo frame. */
     @Volatile var lastFeaturePacked: FloatArray? = null
     /** Optional packed [sxx, sxy, syy, ...] 2x2 covariances (640x480 px^2) when RaCo produced [lastFeaturePacked]. */
@@ -985,8 +904,8 @@ class VioRunner(
             Log.w(TAG, "XFeat model copy/init failed", e)
         }
         sp = spHandle
-        // Extract top 300 XFeat/RaCo keypoints to feed 300-kp LighterGlue (decoupled from sticky top-200 Ceres BA).
-        SpTflite.setFeatureCap(300)
+        // Extract top 400 XFeat/RaCo keypoints to feed 400-kp LighterGlue (matches CERES_MAX_FEATURES=400).
+        SpTflite.setFeatureCap(400)
         // Handles are native pointers (Android tags the top byte, so they can look negative);
         // only 0 and the create error codes -1..-4 mean failure.
         if (sp == 0L || (sp >= -4L && sp <= -1L)) {
@@ -1036,36 +955,21 @@ class VioRunner(
             } else if (hasWarmCache) {
                 initRaCoCov.run()
             } else {
-                Thread(initRaCoCov, "vio-raco-init").start()
+                Thread({
+                    if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-raco-init") }
+                    initRaCoCov.run()
+                }, "vio-raco-init").start()
             }
         }
-        // XFeat LighterGlue NPU matcher: enabled by default unless explicitly disabled ("0") in Settings.
+        // Single shared XFeat LighterGlue NPU matcher (W8A16 HTP ~6.7 ms/pair, shared by VIO,
+        // loop closure, Pre-Scan/Global BA, PersistentVioMap relock, and 2-World SplatLock).
         try {
             val flag = File(ctx.filesDir, "lightglue.txt")
             val on = !flag.exists() || flag.readText().trim() != "0"
             if (on) {
-                // Prefer batched W8A16 HMX LighterGlue (~1.45 MB, 3.2x smaller, 1x1 Conv2D) on HTP;
-                // automatically falls back to FP32 K=300 lighterglue.tflite on non-HTP devices.
-                var rc = -1
-                var qnn = false
-                try {
-                    val lgQ = AssetCopy.ensure(
-                        ctx,
-                        "lighterglue_w8a16.tflite",
-                        File(ctx.filesDir, "v4_w8a16_300_lighterglue.tflite"),
-                    )
-                    rc = NativeLib.nativeVioLightGlueInit(ctx.applicationInfo.nativeLibraryDir, lgQ.absolutePath)
-                    qnn = rc == 0 && NativeLib.nativeVioLightGlueReady()
-                } catch (e: Exception) {
-                    Log.w(TAG, "LighterGlue W8A16 init failed; falling back to FP32", e)
-                }
-                if (!qnn) {
-                    val lg = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_300_lighterglue.tflite"))
-                    rc = NativeLib.nativeVioLightGlueInit(ctx.applicationInfo.nativeLibraryDir, lg.absolutePath)
-                    qnn = rc == 0 && NativeLib.nativeVioLightGlueReady()
-                }
+                val qnn = LoopMatcher.init(ctx)
                 NativeLib.nativeVioSetLightGlue(if (qnn) 1 else 0)
-                Log.i(TAG, "LighterGlue init=" + rc + " enabled=" + qnn)
+                Log.i(TAG, "LighterGlue (single NPU instance) enabled=$qnn")
             } else {
                 NativeLib.nativeVioSetLightGlue(0)
                 Log.i(TAG, "LighterGlue disabled by settings")
@@ -1074,22 +978,21 @@ class VioRunner(
             NativeLib.nativeVioSetLightGlue(0)
             Log.w(TAG, "LighterGlue init failed", e)
         }
-        // Universal VIO Virtual-Anchor Loop Closure: enable 5 cm keyframe map + init separate
-        // LighterGlue loop matcher asynchronously so VIO startup never blocks.
+        // Universal VIO Virtual-Anchor Loop Closure: shares the single NPU LighterGlue above
+        // (only initializes it asynchronously if VIO LighterGlue was explicitly disabled).
         val stInit = runCatching { AppSettings.load(ctx) }.getOrNull()
         val loopOn = stInit?.vioLoopClosure ?: true
-        val splatRelockOn = stInit?.splatLockPeriodicRelock ?: true
         loopClosureEnabled = loopOn
         val vHandleInit = vio
         if (vHandleInit != 0L) {
             runCatching { NativeLib.nativeVioSetLoopClosure(vHandleInit, loopOn) }
-            runCatching { NativeLib.nativeVioSplatLockSetPeriodicRelock(vHandleInit, splatRelockOn) }
         }
         if (loopOn && !LoopMatcher.isReady()) {
             val appCtx = ctx.applicationContext ?: ctx
             Thread({
+                if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-loop-lg-init") }
                 val ok = runCatching { LoopMatcher.init(appCtx) }.getOrDefault(false)
-                Log.i(TAG, "Universal VIO LoopMatcher async init ready=$ok")
+                Log.i(TAG, "Universal VIO LighterGlue async init ready=$ok")
             }, "vio-loop-lg-init").start()
         }
         // Optional track-continuity PyrLK bridge for LighterGlue (OFF by default to match upstream
@@ -1106,9 +1009,9 @@ class VioRunner(
         try {
             val f = java.io.File(ctx.filesDir, "flood.txt")
             if (f.exists()) {
-                var mt = 300
+                var mt = 400
                 var md = 5.0f
-                var mf = 300
+                var mf = 400
                 var rq = 0
                 var lt = 0.08f
                 for (line in f.readLines()) {
@@ -1141,7 +1044,14 @@ class VioRunner(
             visHandler.post { runCatching { NativeLib.nativePinCurrentThreadToPrime("vio-vis") } }
         }
         val cam1Exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-            Thread(r, "vio-cam1-ds").apply { isDaemon = true }
+            Thread({
+                // Explicitly pin vio-cam1-ds onto cool LITTLE cores so lazy creation from PRIME vio-vis
+                // never leaves cam1 downsampling inheriting PRIME {cpu7}.
+                if (NativeLib.hasSuperVins) {
+                    runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-cam1-ds", 0) }
+                }
+                r.run()
+            }, "vio-cam1-ds").apply { isDaemon = true }
         }
         cam1DownsampleExec = cam1Exec
         visualBusy.set(false)
@@ -1417,7 +1327,7 @@ class VioRunner(
         val y0Bytes: ByteArray, val y0Stride: Int, val w0: Int, val h0: Int,
         val y1Bytes: ByteArray?, val y1Stride: Int, val w1: Int, val h1: Int,
         val timestampNs: Long, val timestampSec: Double,
-        val cam1DtSec: Double, val cam1FocusDiopters: Float,
+        val cam1DtSec: Double, val cam0FocusDiopters: Float, val cam1FocusDiopters: Float,
         val cam0ReadoutSec: Double, val cam1ReadoutSec: Double,
         val u0Bytes: ByteArray?, val v0Bytes: ByteArray?,
         val uv0Stride: Int, val uv0PixStride: Int,
@@ -1458,6 +1368,7 @@ class VioRunner(
         uBuf: ByteBuffer? = null, vBuf: ByteBuffer? = null,
         uvStride: Int = 0, uvPixStride: Int = 0,
         cam0ReadoutSec: Double = 0.0,
+        cam0FocusDiopters: Float = Float.NaN,
     ) {
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
@@ -1474,7 +1385,7 @@ class VioRunner(
             }
         }
         if (acquired) {
-            val needUv = (detectorMode != VioDetectorMode.XFEAT || splatLockPlyPath != null) &&
+            val needUv = detectorMode != VioDetectorMode.XFEAT &&
                 uBuf != null && vBuf != null && uvStride > 0 && uvPixStride > 0
             val downsampledY = !needUv && (width > PYR_W || height > PYR_H) && yBuf.isDirect && NativeLib.hasSuperVins && run {
                 val needBytes = PYR_W * PYR_H
@@ -1519,6 +1430,7 @@ class VioRunner(
                 try {
                     runVisualFrame(
                         yBytes, dispatchStride, dispatchW, dispatchH, null, 0, 0, 0, timestampNs, timestampSec,
+                        cam0FocusDiopters = cam0FocusDiopters,
                         cam0ReadoutSec = cam0ReadoutSec,
                         u0 = copyU, v0 = copyV, uv0Stride = uvStride, uv0PixStride = uvPixStride,
                     )
@@ -1539,6 +1451,7 @@ class VioRunner(
         uBytes: ByteArray? = null, vBytes: ByteArray? = null,
         uvStride: Int = 0, uvPixStride: Int = 0,
         cam0ReadoutSec: Double = 0.0,
+        cam0FocusDiopters: Float = Float.NaN,
     ) {
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
@@ -1560,7 +1473,7 @@ class VioRunner(
             val copy = vioY0Pool
             val copyU: ByteArray?
             val copyV: ByteArray?
-            if ((detectorMode != VioDetectorMode.XFEAT || splatLockPlyPath != null) &&
+            if (detectorMode != VioDetectorMode.XFEAT &&
                 uBytes != null && vBytes != null && uvStride > 0 && uvPixStride > 0
             ) {
                 if (vioU0Pool.size != uBytes.size) vioU0Pool = ByteArray(uBytes.size)
@@ -1577,6 +1490,7 @@ class VioRunner(
                 try {
                     runVisualFrame(
                         copy, yStride, width, height, null, 0, 0, 0, timestampNs, timestampSec,
+                        cam0FocusDiopters = cam0FocusDiopters,
                         cam0ReadoutSec = cam0ReadoutSec,
                         u0 = copyU, v0 = copyV, uv0Stride = uvStride, uv0PixStride = uvPixStride,
                     )
@@ -1607,12 +1521,13 @@ class VioRunner(
         uv0Stride: Int = 0, uv0PixStride: Int = 0,
         cam0ReadoutSec: Double = 0.0,
         cam1ReadoutSec: Double = 0.0,
+        cam0FocusDiopters: Float = Float.NaN,
     ) {
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
         val cam1DtSec = ((cam1TimestampNs - timestampNs) * 1e-9).coerceIn(-0.05, 0.05)
         val vh = visualHandler ?: return
-        val needUv = (detectorMode != VioDetectorMode.XFEAT || splatLockPlyPath != null) &&
+        val needUv = detectorMode != VioDetectorMode.XFEAT &&
             u0Bytes != null && v0Bytes != null && uv0Stride > 0 && uv0PixStride > 0
 
         fun copyIntoSlot(slot: PairPlaneSlot): PendingStereoFrame {
@@ -1638,7 +1553,7 @@ class VioRunner(
             }
             return PendingStereoFrame(
                 slot.y0, y0Stride, w0, h0, y1Copy, y1Stride, w1, h1,
-                timestampNs, timestampSec, cam1DtSec, cam1FocusDiopters,
+                timestampNs, timestampSec, cam1DtSec, cam0FocusDiopters, cam1FocusDiopters,
                 cam0ReadoutSec, cam1ReadoutSec,
                 u0Copy, v0Copy, uv0Stride, uv0PixStride,
                 enqueuedNano = System.nanoTime(),
@@ -1683,6 +1598,7 @@ class VioRunner(
                 runVisualFrame(
                     f.y0Bytes, f.y0Stride, f.w0, f.h0, f.y1Bytes, f.y1Stride, f.w1, f.h1,
                     f.timestampNs, f.timestampSec, f.cam1DtSec, f.cam1FocusDiopters,
+                    cam0FocusDiopters = f.cam0FocusDiopters,
                     cam0ReadoutSec = f.cam0ReadoutSec, cam1ReadoutSec = f.cam1ReadoutSec,
                     u0 = f.u0Bytes, v0 = f.v0Bytes, uv0Stride = f.uv0Stride, uv0PixStride = f.uv0PixStride,
                 )
@@ -1730,6 +1646,7 @@ class VioRunner(
         timestampNs: Long, timestampSec: Double,
         cam1DtSec: Double = 0.0,
         cam1FocusDiopters: Float = Float.NaN,
+        cam0FocusDiopters: Float = Float.NaN,
         cam0ReadoutSec: Double = 0.0,
         cam1ReadoutSec: Double = 0.0,
         u0: ByteArray? = null,
@@ -1785,6 +1702,9 @@ class VioRunner(
             gray0HiRef.set(g0Hi)
             g0Hi
         } finally {
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeSetVioVisNpuBusy(false)
+            }
             gray0Latch.countDown()
         }
         val gray = if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(gray0Hi, PYR_W, PYR_W, PYR_H, vioGray0Pool, GW, GH)) {
@@ -1803,11 +1723,23 @@ class VioRunner(
         } else null
         tYConvMs = (System.nanoTime() - tStage0) / 1e6
         val tFeat0 = System.nanoTime()
+        // Zero-lag 3D Scan Box projection: update tight 2D convex hull polygon at THIS frame's
+        // exact IMU-propagated camera pose right before RaCo/XFeat detects keypoints (~2 us).
+        if (NativeLib.hasSuperVins && lastObjectScanBox != null && lastObjectScanBoxGateEnabled) {
+            NativeLib.nativeVioUpdateScanBoxRoiAt(vHandle, timestampSec)
+        }
         var feat: FloatArray? = null
         var covs: FloatArray? = null
         var directKp: FloatArray? = null
         var directDesc: FloatArray? = null
         val mode = detectorMode
+        // Guard the entire vio-vis HTP chain (RaCo/XFeat -> XFeatDesc -> LighterGlue) so background
+        // vio-loop / PersistentVioMap / SplatLock never jump onto Hexagon HTP in the microsecond gaps
+        // between stages. Cleared in supervins_frontend.cpp right after LighterGlue returns (and in
+        // finally below on any early return / KLT path).
+        if (NativeLib.hasSuperVins) {
+            NativeLib.nativeSetVioVisNpuBusy(true)
+        }
         if (mode != VioDetectorMode.XFEAT &&
             NativeLib.hasSuperVins &&
             NativeLib.nativeRaCoVariantReady(mode.racoVariant)
@@ -1819,7 +1751,7 @@ class VioRunner(
             var tXfeatCandMs = 0.0
             if (mode.needsXFeatCandidates) {
                 val tCand0 = System.nanoTime()
-                val candRaw = SpTflite.detectCandidates(sHandle, gray, 1000)
+                val candRaw = SpTflite.detectCandidates(sHandle, gray, 1600)
                 tXfeatCandMs = (System.nanoTime() - tCand0) / 1e6
                 if (candRaw != null && candRaw.isNotEmpty()) {
                     val cn = candRaw[0].toInt().coerceAtLeast(0)
@@ -1834,7 +1766,7 @@ class VioRunner(
             val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
             val racoRaw = NativeLib.nativeRaCoDetectVariantYuvCrop(
                 mode.racoVariant,
-                y, u0, v0, yStride, uv0Stride, uv0PixStride, width, height, 300,
+                y, u0, v0, yStride, uv0Stride, uv0PixStride, width, height, 400,
                 extraKps, extraCount, mode.mergeMode,
                 activeCrop,
             )
@@ -1879,13 +1811,6 @@ class VioRunner(
             feat = SpTflite.features(sHandle, gray)
             covs = null
             lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
-        }
-        // Submit live 320x240 RGB to SplatLock in ALL detector modes (RaCo and XFeat) so AR Diff
-        // and Layer-B red-laser subtraction work identically when XFeat is selected.
-        if (splatLockPlyPath != null && (frameCount and 1) == 0 && vHandle != 0L) {
-            NativeLib.nativeVioSplatLockSubmitYuv(
-                vHandle, y, u0, v0, yStride, uv0Stride, uv0PixStride, width, height,
-            )
         }
         tFeatMs = (System.nanoTime() - tFeat0) / 1e6
         if (feat == null) {
@@ -1982,6 +1907,22 @@ class VioRunner(
         }
         tMaskMs = (System.nanoTime() - tMask0) / 1e6
         lastFeatureCount = nKeep
+        val uRoi = activeUserTrackRoi640
+        if (uRoi != null && !object3DGateActive) {
+            val rx0 = uRoi[0]; val ry0 = uRoi[1]; val rx1 = uRoi[2]; val ry1 = uRoi[3]
+            var inCnt = 0
+            var ki = 0
+            while (ki + 1 < kp.size) {
+                val kx = kp[ki]; val ky = kp[ki + 1]
+                if (kx >= rx0 && kx <= rx1 && ky >= ry0 && ky <= ry1) inCnt++
+                ki += 2
+            }
+            userTrackRoiInCount = inCnt
+            userTrackRoiTotalCount = nKeep
+        } else if (!object3DGateActive) {
+            userTrackRoiInCount = 0
+            userTrackRoiTotalCount = nKeep
+        }
         lastKp = if (spOverlay) kp else null
         val curImuTs = lastImuTs
         if (curImuTs > 0.0) {
@@ -1992,6 +1933,15 @@ class VioRunner(
         }
         val gray1Hi = if (cam1Future != null) runCatching { cam1Future.get() }.getOrNull() else gray1HiSync
         val tFeed0 = System.nanoTime()
+        // When cam0 is VCM autofocus Wide (`stereoVioCamera == null`), pass exact per-frame K0(D)
+        // focus-breathing + VCM principal-point shift into C++ frontend/Estimator/PersistentMap/LoopCloser.
+        val cam0Corr = resolveCam0FocusCorrection(
+            cam0IsAutofocusWide = (stereoVioCamera == null),
+            cam0FocusDiopters = cam0FocusDiopters,
+            model = focusIntrinsicsModel,
+            w = GW,
+            h = GH,
+        )
         val fed = if (gray1Hi != null) {
             // When cam0 is fixed-focus UW and cam1 is VCM autofocus Wide, pass exact per-frame K1(D)
             // focus breathing + VCM principal-point shift into C++ stereo epipolar/Ceres normalization.
@@ -2003,12 +1953,20 @@ class VioRunner(
             }
             NativeLib.nativeVioFeedStereoFrame(
                 vHandle, gray0Hi, gray1Hi, timestampSec, cam1DtSec,
+                cam0Corr.fxScale, cam0Corr.fyScale, cam0Corr.dCxPx, cam0Corr.dCyPx,
                 cam1Corr.fxScale, cam1Corr.fyScale, cam1Corr.dCxPx, cam1Corr.dCyPx,
                 cam0ReadoutSec, cam1ReadoutSec,
                 kp, desc, covOut,
             )
         } else {
-            NativeLib.nativeVioFeedFrame(vHandle, gray0Hi, timestampSec, cam0ReadoutSec, kp, desc, covOut)
+            NativeLib.nativeVioFeedFrame(
+                vHandle, gray0Hi, timestampSec,
+                cam0Corr.fxScale, cam0Corr.fyScale, cam0Corr.dCxPx, cam0Corr.dCyPx,
+                cam0ReadoutSec, kp, desc, covOut,
+            )
+        }
+        if (NativeLib.hasSuperVins) {
+            NativeLib.nativeSetVioVisNpuBusy(false)
         }
         if (!fed) {
             tFeedMs = (System.nanoTime() - tFeed0) / 1e6
@@ -2025,6 +1983,15 @@ class VioRunner(
         if (now && NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)) {
             lastSpeedMps = Math.sqrt(stVel[0] * stVel[0] + stVel[1] * stVel[1] + stVel[2] * stVel[2])
         }
+        if (NativeLib.hasSuperVins && NativeLib.nativeVioGetObjectGateStats(vHandle, objGateStatsBuf)) {
+            val active3d = objGateStatsBuf[3] != 0
+            object3DGateActive = active3d
+            object3DGateDemoted = objGateStatsBuf[2]
+            if (active3d) {
+                userTrackRoiInCount = objGateStatsBuf[0]
+                userTrackRoiTotalCount = objGateStatsBuf[1]
+            }
+        }
         refreshDiagnostics()
         if (now && frameCount % 10 == 0 && NativeLib.nativeVioGetLoopStatus(vHandle, loopStatusBuf)) {
             loopClosureEnabled = loopStatusBuf[0] > 0.5f
@@ -2034,14 +2001,18 @@ class VioRunner(
             loopDriftMm = loopStatusBuf[4]
             loopDriftYawDeg = loopStatusBuf[5]
         }
-        if (splatLockPlyPath != null && (!splatFirstAlignTsSec.isFinite() || (frameCount and 1) == 0) &&
-            NativeLib.nativeVioSplatLockGetStatus(vHandle, splatLockStatusBuf)
-        ) {
-            val stNow = SplatWorldLock.Status.fromNative(splatLockStatusBuf)
-            splatLockStatus = stNow
-            if (!splatFirstAlignTsSec.isFinite() && stNow.lockCount > 0) {
-                splatFirstAlignTsSec = timestampSec
-            }
+        if (now && (frameCount and 3) == 0 && NativeLib.nativeVioGetLocalMapStats(vHandle, localMapStatsBuf)) {
+            localMapLandmarks = localMapStatsBuf[0]
+            localMapFrozen = localMapStatsBuf[1]
+            localMapHits = localMapStatsBuf[2]
+            localMapActiveInliers = localMapStatsBuf[3]
+            localMapBaLocked = localMapStatsBuf[4] != 0
+        } else if (!now) {
+            localMapLandmarks = 0
+            localMapFrozen = 0
+            localMapHits = 0
+            localMapActiveInliers = 0
+            localMapBaLocked = false
         }
         tFeedMs = (System.nanoTime() - tFeed0) / 1e6
         frameCount++
@@ -2059,6 +2030,7 @@ class VioRunner(
                     Math.toDegrees(gyroSum / ns), Math.toDegrees(gyroMax),
                     if (camOffN > 0) camOffSum / camOffN * 1000.0 else 0.0,
                     (if (camOffN > 0) camOffMin * 1000.0 else 0.0)) +
+                (if (cam0FocusDiopters.isFinite()) " af0D=%.2f".format(java.util.Locale.US, cam0FocusDiopters) else "") +
                 if (cam1FocusDiopters.isFinite()) " afD=%.2f".format(java.util.Locale.US, cam1FocusDiopters) else "")
             accelStaleSum = 0.0; gyroStaleSum = 0.0; staleMax = 0.0
             feedDtSum = 0.0; lastFedTs = 0.0; statSamples = 0; imuRejected = 0
@@ -2069,6 +2041,9 @@ class VioRunner(
                 " imu: accelEv=" + imuAccelEvents + " gyroEv=" + imuGyroEvents + " fed=" + imuFed +
                 " reversed=" + imuRejected + " |a|=" + String.format(java.util.Locale.US, "%.2f", lastAccelNorm))
         } finally {
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeSetVioVisNpuBusy(false)
+            }
             gray0Latch.countDown()
             if (cam1Future != null && !cam1Future.isDone) {
                 runCatching { cam1Future.get() }
@@ -2513,9 +2488,6 @@ class VioRunner(
                 val vh = vio
                 if (vh != 0L) {
                     NativeLib.nativeVioSetLaserBand(vh, 0.0, 0.0, 0.0, 1.0, 0.0, false)
-                    if (splatLockPlyPath != null) {
-                        NativeLib.nativeVioSplatLockSetLaserMask(vh, null, 0, 0.0, 0.0, 0.0, 1.0, 0.0, false)
-                    }
                 }
             } finally {
                 rl.unlock()
@@ -2531,32 +2503,8 @@ class VioRunner(
         bandNy = Math.cos(a).toFloat()
         bandHw = 22f
         bandOn = true
-        var scaledPts: FloatArray? = null
-        var scaledN = 0
         val lSnap = laserMaskSnap
         val hasExactPerPixelMask = lSnap.px.size >= 4 && lSnap.w > 0 && lSnap.h > 0
-        if (splatLockPlyPath != null && hasExactPerPixelMask) {
-            val rawPx = lSnap.px
-            val lw = lSnap.w
-            val lh = lSnap.h
-            val totalN = rawPx.size / 2
-            val maxSend = 128
-            val step = ((totalN + maxSend - 1) / maxSend).coerceAtLeast(1)
-            val outCnt = (totalN + step - 1) / step
-            val buf = FloatArray(outCnt * 2)
-            val psx = GW.toFloat() / lw
-            val psy = GH.toFloat() / lh
-            var o = 0
-            var i = 0
-            while (i < totalN && o < outCnt) {
-                buf[o * 2 + 0] = rawPx[i * 2 + 0] * psx
-                buf[o * 2 + 1] = rawPx[i * 2 + 1] * psy
-                o++
-                i += step
-            }
-            scaledPts = buf
-            scaledN = o
-        }
         val rl = handleLock.readLock()
         rl.lock()
         try {
@@ -2573,13 +2521,6 @@ class VioRunner(
                     if (hasExactPerPixelMask) 0.0 else bandHw.toDouble(),
                     !hasExactPerPixelMask,
                 )
-                if (splatLockPlyPath != null) {
-                    NativeLib.nativeVioSplatLockSetLaserMask(
-                        vh, scaledPts, scaledN,
-                        bandCx.toDouble(), bandCy.toDouble(),
-                        bandNx.toDouble(), bandNy.toDouble(), bandHw.toDouble(), true,
-                    )
-                }
             }
         } finally {
             rl.unlock()
@@ -2587,15 +2528,27 @@ class VioRunner(
     }
 
     @Volatile private var lastObjectScanBox: TargetTracker3D.Anchor? = null
+    @Volatile private var lastObjectScanBoxQuotaFrac: Float = 0.70f
+    @Volatile private var lastObjectScanBoxGateEnabled: Boolean = true
     @Volatile private var lastObjectScanBoxSet = false
 
     /**
-     * Pushes the user's 3D Scan Box (in displayed VIO world coordinates) to native VIO so
-     * RaCo-C & SuperVinsFrontend reserve up to 35% of features directly on the scanned object
-     * without starving wide-FOV background stability. Deduplicated to avoid per-frame JNI churn.
+     * Pushes the user's 3D Scan Box (in displayed VIO world coordinates) + adjustable point share
+     * (`0.30..0.95`) to native VIO so RaCo/XFeat use its exact projected 2D convex hull polygon
+     * and Stereo / Frontend / PersistentVioMap / OBJ-RaCo gate points strictly in 3D volume.
+     * Deduplicated to avoid per-frame JNI churn.
      */
-    fun setObjectScanBox(anchor: TargetTracker3D.Anchor?) {
-        if (lastObjectScanBoxSet && anchor == lastObjectScanBox) return
+    fun setObjectScanBox(
+        anchor: TargetTracker3D.Anchor?,
+        quotaFrac: Float = 0.70f,
+        gateEnabled: Boolean = true,
+    ) {
+        val qClamped = if (quotaFrac.isFinite()) quotaFrac.coerceIn(0.30f, 0.95f) else 0.70f
+        if (lastObjectScanBoxSet &&
+            anchor == lastObjectScanBox &&
+            kotlin.math.abs(qClamped - lastObjectScanBoxQuotaFrac) < 1e-3f &&
+            gateEnabled == lastObjectScanBoxGateEnabled
+        ) return
         val rl = handleLock.readLock()
         rl.lock()
         try {
@@ -2607,13 +2560,29 @@ class VioRunner(
                         anchor.wx, anchor.wy, anchor.wz,
                         anchor.halfX, anchor.halfY, anchor.halfZ,
                         anchor.yawRad,
+                        qClamped,
+                        gateEnabled,
                         true,
                     )
                 } else {
-                    NativeLib.nativeVioSetObjectScanBox(vh, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false)
+                    NativeLib.nativeVioSetObjectScanBox(
+                        vh, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, qClamped, gateEnabled, false,
+                    )
                 }
                 lastObjectScanBox = anchor
+                lastObjectScanBoxQuotaFrac = qClamped
+                lastObjectScanBoxGateEnabled = gateEnabled
                 lastObjectScanBoxSet = true
+                if (anchor == null || !gateEnabled) {
+                    object3DGateActive = false
+                    object3DGateDemoted = 0
+                } else {
+                    if (!object3DGateActive) {
+                        userTrackRoiInCount = 0
+                        userTrackRoiTotalCount = 0
+                    }
+                    object3DGateActive = true
+                }
             }
         } finally {
             rl.unlock()
@@ -2754,6 +2723,15 @@ class VioRunner(
         landmarkCountCached = 0
         visualBusy.set(false)
         lastKp = null
+        userTrackRoiInCount = 0
+        userTrackRoiTotalCount = 0
+        object3DGateDemoted = 0
+        object3DGateActive = false
+        lastObjectScanBoxSet = false
+        localMapLandmarks = 0
+        localMapFrozen = 0
+        localMapHits = 0
+        localMapActiveInliers = 0
         lastSpeedMps = 0.0
         frameCount = 0
         poseLogCount = 0
@@ -2800,11 +2778,18 @@ class VioRunner(
          * Solves & frees a standalone native snapshot produced by [snapshotGlobalVisualBa].
          * Safe to invoke on any background thread even after [VioRunner.release] has completed.
          */
-        fun solveGlobalVisualBaSnapshot(snapHandle: Long): GlobalVisualBaResult? {
+        fun solveGlobalVisualBaSnapshot(
+            snapHandle: Long,
+            outBaPointsPlyPath: String? = null,
+        ): GlobalVisualBaResult? {
             if (snapHandle == 0L) return null
             val meta = arrayOfNulls<String>(2)
             val deltas = runCatching {
-                NativeLib.nativeGlobalBaSolveAndFree(snapHandle, meta)
+                if (outBaPointsPlyPath != null) {
+                    NativeLib.nativeGlobalBaSolveAndFreeWithPly(snapHandle, meta, outBaPointsPlyPath)
+                } else {
+                    NativeLib.nativeGlobalBaSolveAndFree(snapHandle, meta)
+                }
             }.onFailure {
                 Log.w(TAG, "Offline 6-DoF Global RaCo BA failed", it)
             }.getOrNull()
@@ -2828,6 +2813,44 @@ class VioRunner(
          * that arrived while `vio-vis` was finishing its previous frame, while rejecting stale or
          * sub-cadence pairs so latency never accumulates.
          */
+        /**
+         * Resolves per-frame `cam0` focus-breathing + VCM principal-point correction when Wide is
+         * the primary VIO camera (`stereoVioCamera == null`). Fixed-focus UW returns IDENTITY.
+         */
+        /**
+         * Pure rule deciding whether to preserve memorized `PersistentVioMap` + `VioLoopCloser`
+         * keyframes when starting a scan session (enabling pre-scan VIO passes around the object
+         * before tapping Start scan to capture laser points).
+         */
+        internal fun shouldPreservePreScanMemory(
+            targetBoxLocked: Boolean,
+            localMapLandmarks: Int,
+            localMapFrozen: Int,
+            vioPointsOverlayOn: Boolean,
+            trackRoiOn: Boolean,
+            preScanVioActive: Boolean = false,
+        ): Boolean {
+            if (targetBoxLocked) return true
+            if (preScanVioActive && localMapLandmarks >= 10) return true
+            if (localMapFrozen >= 15) return true
+            if ((vioPointsOverlayOn || trackRoiOn) && localMapLandmarks >= 25) return true
+            return false
+        }
+
+        internal fun resolveCam0FocusCorrection(
+            cam0IsAutofocusWide: Boolean,
+            cam0FocusDiopters: Float,
+            model: FocusIntrinsicsModel?,
+            w: Int = GW,
+            h: Int = GH,
+        ): FocusIntrinsicsModel.FrameCorrection {
+            if (!cam0IsAutofocusWide || !cam0FocusDiopters.isFinite()) {
+                return FocusIntrinsicsModel.FrameCorrection.IDENTITY
+            }
+            return model?.correctionAt(cam0FocusDiopters.toDouble(), w, h)
+                ?: FocusIntrinsicsModel.FrameCorrection.IDENTITY
+        }
+
         internal fun shouldRescuePendingPair(
             lastDispatchSec: Double,
             pendingTsSec: Double,
@@ -2995,6 +3018,119 @@ class VioRunner(
             } else {
                 out[0] = aCur[0]; out[1] = aCur[1]; out[2] = aCur[2]
             }
+        }
+
+        const val DEFAULT_USER_TRACK_ROI_QUOTA = 0.70f
+
+        fun clearNativeUserTrackRoi() {
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeVioSetUserTrackRoi(0f, 0f, 0f, 0f, DEFAULT_USER_TRACK_ROI_QUOTA, false)
+            }
+        }
+
+        /**
+         * Maps a Wide-viewfinder rectangle in normalized Wide sensor coordinates `[nx0..nx1, ny0..ny1]`
+         * into canonical `640x480` VIO cam0 coordinates `[x0, y0, x1, y1]`.
+         *
+         * In Mono-Wide VIO mode (`stereoVioCamera == null`), maps 1:1 onto `[0..640, 0..480]`.
+         * In Ultrawide VIO mode (`stereoVioCamera != null`), projects 8 perimeter samples at working
+         * distance [refDepthM] through Wide intrinsics -> `tUwFromWide` -> distorted UW `640x480`
+         * intrinsics so the native 70%+ quota aligns accurately with the physical object inside the
+         * Wide viewfinder square.
+         */
+        internal fun mapWideNormRectToVio640(
+            nx0: Float,
+            ny0: Float,
+            nx1: Float,
+            ny1: Float,
+            wideGuess: IntrinsicsGuess?,
+            stereoVioCamera: StereoVioCamera?,
+            calibratedUwIntrinsics: IntrinsicsGuess? = null,
+            refDepthM: Double = 0.35,
+            uwFallbackCrop: Float = 0.66f,
+        ): FloatArray {
+            val a0 = minOf(nx0, nx1).coerceIn(0f, 1f)
+            val a1 = maxOf(nx0, nx1).coerceIn(0f, 1f)
+            val b0 = minOf(ny0, ny1).coerceIn(0f, 1f)
+            val b1 = maxOf(ny0, ny1).coerceIn(0f, 1f)
+            if (stereoVioCamera == null) {
+                return floatArrayOf(a0 * GW, b0 * GH, a1 * GW, b1 * GH)
+            }
+            val uwG = calibratedUwIntrinsics ?: stereoVioCamera.uwIntrinsics
+            if (wideGuess != null &&
+                wideGuess.fx > 10.0 && wideGuess.fy > 10.0 &&
+                wideGuess.width > 100.0 && wideGuess.height > 100.0 &&
+                uwG.fx > 10.0 && uwG.fy > 10.0 &&
+                uwG.width > 100.0 && uwG.height > 100.0 &&
+                stereoVioCamera.tUwFromWide.size >= 16
+            ) {
+                val wideCam = StereoLaserTriangulator.CameraModel(
+                    width = wideGuess.width.toInt(),
+                    height = wideGuess.height.toInt(),
+                    fx = wideGuess.fx,
+                    fy = wideGuess.fy,
+                    cx = wideGuess.cx,
+                    cy = wideGuess.cy,
+                    dist = wideGuess.dist,
+                )
+                val uwScaled = scaleIntrinsicsForVio(
+                    uwG.fx, uwG.fy, uwG.cx, uwG.cy, uwG.width, uwG.height, GW.toDouble(), GH.toDouble(),
+                )
+                val uwCam640 = StereoLaserTriangulator.CameraModel(
+                    width = GW,
+                    height = GH,
+                    fx = uwScaled[0],
+                    fy = uwScaled[1],
+                    cx = uwScaled[2],
+                    cy = uwScaled[3],
+                    dist = uwG.dist,
+                )
+                val zM = if (refDepthM.isFinite()) refDepthM.coerceIn(0.12, 2.0) else 0.35
+                val am = 0.5f * (a0 + a1)
+                val bm = 0.5f * (b0 + b1)
+                val sNx = floatArrayOf(a0, am, a1, a1, a1, am, a0, a0)
+                val sNy = floatArrayOf(b0, b0, b0, bm, b1, b1, b1, bm)
+                val ray = DoubleArray(2)
+                val uv = DoubleArray(2)
+                var minU = Double.POSITIVE_INFINITY
+                var minV = Double.POSITIVE_INFINITY
+                var maxU = Double.NEGATIVE_INFINITY
+                var maxV = Double.NEGATIVE_INFINITY
+                var valid = 0
+                for (i in sNx.indices) {
+                    val uW = sNx[i].toDouble() * wideGuess.width
+                    val vW = sNy[i].toDouble() * wideGuess.height
+                    StereoLaserTriangulator.undistortPixel(uW, vW, wideCam, ray)
+                    if (StereoLaserTriangulator.projectWideRayPointToUw(
+                            ray[0], ray[1], zM, stereoVioCamera.tUwFromWide, uwCam640, uv,
+                        )
+                    ) {
+                        if (uv[0] < minU) minU = uv[0]
+                        if (uv[0] > maxU) maxU = uv[0]
+                        if (uv[1] < minV) minV = uv[1]
+                        if (uv[1] > maxV) maxV = uv[1]
+                        valid++
+                    }
+                }
+                if (valid >= 4) {
+                    val x0 = minU.coerceIn(0.0, GW.toDouble()).toFloat()
+                    val y0 = minV.coerceIn(0.0, GH.toDouble()).toFloat()
+                    val x1 = maxU.coerceIn(0.0, GW.toDouble()).toFloat()
+                    val y1 = maxV.coerceIn(0.0, GH.toDouble()).toFloat()
+                    if (x1 - x0 >= 12f && y1 - y0 >= 12f) {
+                        return floatArrayOf(x0, y0, x1, y1)
+                    }
+                }
+            }
+            val c = uwFallbackCrop.coerceIn(0.45f, 1.0f)
+            val offX = 0.5f * (1f - c) * GW
+            val offY = 0.5f * (1f - c) * GH
+            return floatArrayOf(
+                (offX + a0 * c * GW).coerceIn(0f, GW.toFloat()),
+                (offY + b0 * c * GH).coerceIn(0f, GH.toFloat()),
+                (offX + a1 * c * GW).coerceIn(0f, GW.toFloat()),
+                (offY + b1 * c * GH).coerceIn(0f, GH.toFloat()),
+            )
         }
     }
 }

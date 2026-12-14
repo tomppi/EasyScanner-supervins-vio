@@ -212,14 +212,14 @@ class LaserAfSpotTracker(
     }
 
     companion object {
-        /** Diopter drop threshold for a large far jump (e.g. 25 cm / 4.0 D -> 31+ cm / <= 3.25 D). */
-        const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.75
+        /** Diopter drop threshold for a distant jump (e.g. 25 cm / 4.0 D -> 28.5+ cm / <= 3.55 D). */
+        const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.45
         /** Diopter rise threshold for a large near jump (e.g. 50 cm / 2.0 D -> 34 cm / 2.9 D). */
         const val DEFAULT_NEAR_JUMP_DIOPTER_THRESH = 0.90
         /** Hold duration when slipping off an object onto a clean flat background line (wall/desk). */
-        const val DEFAULT_FLAT_FAR_JUMP_DELAY_MS = 550L
+        const val DEFAULT_FLAT_FAR_JUMP_DELAY_MS = 2000L
         /** Hold duration when jumping farther onto another detected object break. */
-        const val DEFAULT_OBJECT_FAR_JUMP_DELAY_MS = 320L
+        const val DEFAULT_OBJECT_FAR_JUMP_DELAY_MS = 2000L
         /** Brief glitch-filter hold before allowing a sudden jump much closer. */
         const val DEFAULT_NEAR_JUMP_DELAY_MS = 120L
         private const val JUMP_CONSISTENCY_D = 0.70

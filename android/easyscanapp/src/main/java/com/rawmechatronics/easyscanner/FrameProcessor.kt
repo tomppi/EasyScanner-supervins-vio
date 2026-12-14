@@ -129,6 +129,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** `[minU, minV, maxU, maxV, maxProbX10000]` written by GPU CNN before `cnnFuture.get()` returns. */
     private val liveCnnRoi5 = IntArray(5)
     private val curCnnRect = IntArray(4)
+    private val boxLaserRect = IntArray(4)
+    private var lastPreScanLaserNs = 0L
     private var prevCnnHadLaser = false
     private var prevCnnRoiX0 = 0
     private var prevCnnRoiY0 = 0
@@ -178,10 +180,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     }
     /** Optional per-frame hook invoked on the processing thread for motion-triggered Splat stills. */
     @Volatile var splatAutoCaptureHook: ((RigidPose?) -> Unit)? = null
-    /** Non-blocking FIFO live ReSplat refinement queue (null when 2-World Lock is inactive). */
-    @Volatile var splatRefineQueue: SplatLiveRefineQueue? = null
-    /** One-shot flag set from UI `+Snap` tap to enqueue the next locked Wide frame into [splatRefineQueue]. */
-    @Volatile var splatRefineManualSnap: Boolean = false
     /** Optional per-frame hook invoked on the processing thread with the live Wide YUV Image for 60 Hz Lucky-Frame Splat capture. */
     @Volatile var splatLiveImageHook: ((
         img: android.media.Image,
@@ -223,6 +221,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     val vioSurfaceCalibrator = VioSurfaceLaserCalibrator()
     /** When true (refitting/upgrading the laser plane), project VIO + LighterGlue 3D marks for OverlayView. */
     @Volatile var showPlaneRefitMarks: Boolean = false
+    /** Live 60 Hz 3D-to-2D overlay of all active & memorized `PersistentVioMap` points on the model. */
+    val vioMemoryOverlay = VioMemoryOverlay()
+    @Volatile var showVioMemoryPoints: Boolean = false
+    /** True while performing a pre-scan VIO pass around the object before starting laser capture. */
+    @Volatile var preScanVioActive: Boolean = false
     private var vioSurfaceFeedCounter = 0
     private var lastVioSurfaceDiagLogNs = 0L
     private var lastVioSurfacePlaneRef: AutoLaserPlane.PlaneModel? = null
@@ -335,12 +338,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var pendingTargetTap: Pair<Float, Float>? = null
     @Volatile var pendingBoxDepthNudgeM: Double = 0.0
     @Volatile var pendingAutoBoxCapture: ((AutoBoxFrameSnapshot) -> Unit)? = null
-    /**
-     * Optional streaming Rough-Mesh pose gate (zero overhead when null).
-     * Returns `0` to skip, `1` for mask-only capture, or `2` for mask + paired UW stereo capture.
-     */
-    @Volatile var roughMeshStreamTrigger: ((pose: RigidPose, speedMps: Double, omegaRadps: Double) -> Int)? = null
-    @Volatile var roughMeshStreamListener: ((AutoBoxFrameSnapshot, Boolean) -> Unit)? = null
+    @Volatile var pendingAutoBoxResetLoopMap: Boolean = false
     /** Exclusive frame hook for on-phone Full Rig Calibration (skips heavy Rust/laser/CNN work while active). */
     @Volatile var rigCalibFrameHook: ((
         wideTsNs: Long,
@@ -353,6 +351,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var sensorOrientation: Int = 90
     @Volatile var targetUpdateListener: ((TargetTracker3D.FrameUpdate?) -> Unit)? = null
     @Volatile var targetLockListener: ((TargetTracker3D.Anchor?, String) -> Unit)? = null
+    @Volatile var vioRebootListener: ((Int) -> Unit)? = null
     private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
     private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
@@ -384,6 +383,66 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** True while a 3D Scan Box is active and the laser is hitting inside it (Wide VIO paused -> Mono UW VIO). */
     @Volatile var wideVioPausedByBoxLaser: Boolean = false
         private set
+    /** When true, the placed 3D Scan Box acts as the authoritative 3D VIO point gate. */
+    @Volatile var object3DGateEnabled: Boolean = true
+    /** Reserved share (0.30..0.95) of VIO keypoints inside the 3D Scan Box. */
+    @Volatile var object3DGateQuotaFrac: Float = AppSettings.DEFAULT_TRACK_ROI_QUOTA_PCT / 100f
+    /** Latest 60 Hz Wide camera capture timestamp (ns) updated directly on `es-wide-drain` (0 ms laser lag). */
+    @Volatile var latestWideDeliveredTsNs: Long = 0L
+        private set
+    private val liveBoxKLock = Any()
+    private val liveBoxK4 = DoubleArray(4)
+    private val liveBoxDist5 = DoubleArray(5)
+    private var liveBoxW: Int = 0
+    private var liveBoxH: Int = 0
+    @Volatile private var liveBoxHasTagPose: Boolean = false
+
+    /**
+     * Thread-safe, ~10 us read-only 60 Hz Wide camera pose query for zero-lag 3D Scan Box
+     * reprojection right inside [OverlayView.onDraw]. Uses the latest 60 Hz delivered Wide frame
+     * timestamp + 480 Hz IMU propagation so the wireframe stays bolted to the live preview without
+     * 50 ms laser-pipeline lag. Returns null when TagTracker owns the pose or VIO isn't ready.
+     */
+    fun queryLiveWidePoseForBox(
+        outK4: DoubleArray,
+        outDist5: DoubleArray,
+        outWH2: IntArray,
+        preferredWideTsNs: Long = 0L,
+    ): RigidPose? {
+        if (liveBoxHasTagPose) return null
+        val vr = vio ?: return null
+        if (!vr.tracking || !vr.initialized) return null
+        val deliveredTs = latestWideDeliveredTsNs
+        val tsNs = if (preferredWideTsNs > 0L && deliveredTs > 0L &&
+            kotlin.math.abs(preferredWideTsNs - deliveredTs) <= 250_000_000L
+        ) {
+            preferredWideTsNs
+        } else {
+            deliveredTs
+        }
+        if (tsNs <= 0L) return null
+        synchronized(liveBoxKLock) {
+            if (liveBoxW <= 0 || liveBoxH <= 0 || liveBoxK4[0] <= 10.0) return null
+            System.arraycopy(liveBoxK4, 0, outK4, 0, 4)
+            System.arraycopy(liveBoxDist5, 0, outDist5, 0, 5)
+            outWH2[0] = liveBoxW
+            outWH2[1] = liveBoxH
+        }
+        val rig = stereoRig
+        val vioIsUw = vr.stereoVioCamera != null && rig != null
+        val qTsNs = if (vioIsUw) {
+            tsNs - (vr.stereoUwMinusWideTdSec * 1e9).toLong()
+        } else {
+            tsNs
+        }
+        val p0 = vr.queryPoseAtTimestampReadOnly(qTsNs) ?: return null
+        val pWide = if (vioIsUw && rig != null) {
+            StereoCameraRig.transformPoseUwToWide(p0, rig.tWideFromUw)
+        } else {
+            p0
+        }
+        return RigidPose.fromRowMajor16(pWide, 1.0)
+    }
     @Volatile var uwDeliveredFrames: Long = 0L
     @Volatile private var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
     private val frameOmegaCam = DoubleArray(3)
@@ -658,6 +717,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                                     uv0Stride = wf.uvStride, uv0PixStride = wf.uvPixelStride,
                                     cam0ReadoutSec = activeWideSkewSec(),
                                     cam1ReadoutSec = activeUwSkewSec(),
+                                    cam0FocusDiopters = wf.focusDiopters,
                                 )
                             }
                         }
@@ -814,6 +874,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         } catch (e: IllegalStateException) {
             null // reader closed by a resolution switch
         } ?: return
+        latestWideDeliveredTsNs = img.timestamp
         deliveredFrames.incrementAndGet()
         if (Looper.myLooper() != thread.looper) {
             // Fast non-blocking 1-slot latest-frame handoff on wideDrainHandler:
@@ -1003,6 +1064,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         wideVioPausedByBoxLaser = false
                         targetLockListener?.invoke(null, "3D box cleared (VIO reboot)")
                     }
+                    vioRebootListener?.invoke(curRebootEpoch)
                     if (arLane) {
                         arLane = false
                         arLaneReady = false
@@ -1241,11 +1303,15 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 return if (arPose != null) {
                     System.arraycopy(arK, 0, frameArK, 0, arK.size)
                     if (frameArK[0] > 0.0 && frameArK[4] > 1.0 && frameArK[5] > 1.0) {
-                        val arFc = focusIntrinsicsModel.correctionAt(frameFocusD, frameArK[4].toInt(), frameArK[5].toInt())
-                        frameArK[0] = arK[0] * arFc.fxScale
-                        frameArK[1] = arK[1] * arFc.fyScale
-                        frameArK[2] = arK[2] + arFc.dCxPx
-                        frameArK[3] = arK[3] + arFc.dCyPx
+                        val sxAr = img.width.toDouble() / frameArK[4]
+                        val syAr = img.height.toDouble() / frameArK[5]
+                        val arFc = focusIntrinsicsModel.correctionAt(frameFocusD, img.width, img.height)
+                        frameArK[0] = arK[0] * sxAr * arFc.fxScale
+                        frameArK[1] = arK[1] * syAr * arFc.fyScale
+                        frameArK[2] = arK[2] * sxAr + arFc.dCxPx
+                        frameArK[3] = arK[3] * syAr + arFc.dCyPx
+                        frameArK[4] = img.width.toDouble()
+                        frameArK[5] = img.height.toDouble()
                     }
                     NativeLib.nativeProcessAr(
                         handle,
@@ -1284,6 +1350,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             // mode doesn't spend 20-26 ms scanning full 1920x1440 CPU pixels for the stripe.
             val useCnnGuidedRoi = !laserSuppressed && cnnFuture != null
             var engTotalNs = 0L
+            var boxRoiCode = -1
+            var skipForPreScanHeat = false
             var n = if (useCnnGuidedRoi && !prevCnnHadLaser) {
                 // Laser was absent on the previous frame: let Adreno GPU finish the 384x288 CNN first
                 // (~8-10 ms) so idle/laser-off frames skip full-frame 1920x1440 CPU laser.rs completely
@@ -1348,8 +1416,69 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 res
             } else {
                 prevCnnHadLaser = false
+                // Compute a zero-loss 3D Scan Box laser ROI (+15 mm 3D / +48 px 2D margin on top of
+                // the already-padded 3D Scan Box), which engine.rs intersects with the live tracked
+                // laser-stripe corridor to scan only ~8-15% of pixels at full 1920x1440 resolution.
+                val planeReady = wantCalibPlane || injectedAutoPlane != null
+                val hasPendingTap = pendingTargetTap != null
+                if (!laserSuppressed && desiredSkipBoard && !showPlaneRefitMarks && planeReady && !hasPendingTap) {
+                    val anc = targetTracker.anchor
+                    val poseNow = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
+                    if (anc != null && poseNow != null) {
+                        val useArK = arPose != null && arK[0] > 10.0 && arK[1] > 10.0 && arK[4] > 1.0 && arK[5] > 1.0
+                        val hasEngK = lastEngineK[0] > 10.0 && lastEngineK[1] > 10.0 && lastEngineKW > 0 && lastEngineKH > 0
+                        if (useArK || hasEngK) {
+                            val kFx = if (useArK) arK[0] else lastEngineK[0]
+                            val kFy = if (useArK) arK[1] else lastEngineK[1]
+                            val kCx = if (useArK) arK[2] else lastEngineK[2]
+                            val kCy = if (useArK) arK[3] else lastEngineK[3]
+                            val kRefW = if (useArK) arK[4] else lastEngineKW.toDouble()
+                            val kRefH = if (useArK) arK[5] else lastEngineKH.toDouble()
+                            val sx = img.width.toDouble() / kRefW
+                            val sy = img.height.toDouble() / kRefH
+                            val fxBox = kFx * sx * frameFc.fxScale
+                            val fyBox = kFy * sy * frameFc.fyScale
+                            val cxBox = kCx * sx + frameFc.dCxPx
+                            val cyBox = kCy * sy + frameFc.dCyPx
+                            refreshArDist()
+                            boxRoiCode = TargetTracker3D.projectPaddedBoxBounds(
+                                a = anc,
+                                pose = poseNow,
+                                fx = fxBox,
+                                fy = fyBox,
+                                cx = cxBox,
+                                cy = cyBox,
+                                dist = arDist,
+                                w = img.width,
+                                h = img.height,
+                                pad3dM = 0.015,
+                                padPx = (48 * img.width / 1920).coerceAtLeast(48),
+                                outRect4 = boxLaserRect,
+                            )
+                        }
+                    }
+                }
+                // During Pre-Scan VIO Orbit (0 laser points saved), pace laser detection (~20 Hz inside
+                // 3D Box ROI or ~10 Hz boxless) so BIG_LASER stays cool (<40 C) entering BA Lock & scan.
+                // Full 60 Hz runs unconditionally as soon as Start laser (`recordingActive == true`) is tapped!
+                skipForPreScanHeat = !laserSuppressed && !hasPendingTap && preScanVioActive && !recordingActive &&
+                    desiredSkipBoard && !showPlaneRefitMarks && planeReady && run {
+                        val minPeriodNs = if (boxRoiCode == 1) 50_000_000L else 100_000_000L
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastPreScanLaserNs >= minPeriodNs) {
+                            lastPreScanLaserNs = nowNs
+                            false
+                        } else {
+                            true
+                        }
+                    }
                 val tEng0 = System.nanoTime()
-                val res = runNativeEngine(-1, 0, 0, 0)
+                val res = when {
+                    skipForPreScanHeat -> runNativeEngine(-2, 0, 0, 0)
+                    boxRoiCode == 0 -> runNativeEngine(0, 0, 0, 0)
+                    boxRoiCode == 1 -> runNativeEngine(boxLaserRect[0], boxLaserRect[1], boxLaserRect[2], boxLaserRect[3])
+                    else -> runNativeEngine(-1, 0, 0, 0)
+                }
                 engTotalNs = System.nanoTime() - tEng0
                 res
             }
@@ -1537,7 +1666,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
                 // Capture pre-RS LASER_CAM snapshot BEFORE LaserRollingShutter rotates points off
                 // the rigid laser plane so online VioLaserPlaneRefiner sees exact pre-RS rays.
-                val preRsAutoPlane = if (!recordingActive && !usingCalibratedPlane && !stereoLaserDirect) {
+                // Frozen during pre-scan VIO passes so orbiting a 3D object never alters a locked plane.
+                val preRsAutoPlane = if (!recordingActive && !preScanVioActive && !usingCalibratedPlane && !stereoLaserDirect) {
                     autoLaserPlane.lockedPlane?.takeIf { it.source != AutoLaserPlane.SOURCE_VIO_SURFACE }
                 } else null
                 if (preRsAutoPlane != null && vioRigidForStereo != null && tt?.mode != TagTracker.Mode.TAGS_ONLY) {
@@ -1550,6 +1680,25 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         out, wideSkewSec, frameOmegaCam, frameVelCam, img.height, arDist,
                     )
                 }
+            }
+            // Project ALL active & memorized PersistentVioMap 3D landmarks onto the live preview
+            // at 60 Hz (works both during pre-scan VIO passes and while actively scanning!).
+            if (showVioMemoryPoints && !showPlaneRefitMarks &&
+                liveFx.isFinite() && liveFx > 10.0 && liveFy.isFinite() && liveFy > 10.0
+            ) {
+                refreshArDist()
+                val wideCamMem = StereoLaserTriangulator.CameraModel(
+                    img.width, img.height, liveFx, liveFy, liveCx, liveCy, arDist,
+                )
+                vioMemoryOverlay.updateFromVio(
+                    vio = vr,
+                    poseWorldToCam = vioOnlyRigidForStereo,
+                    wideCam = wideCamMem,
+                    roiActive = (vr?.object3DGateActive == true) || (vr?.activeUserTrackRoi640 != null),
+                    preScanActive = preScanVioActive && !recordingActive,
+                )
+            } else if (vioMemoryOverlay.latest != null) {
+                vioMemoryOverlay.clear()
             }
             val sde = stereoDepthEngine
             // Non-blocking half-res (160x120) CREStereo dispatch: reuse 2-slot YUV pool (zero 4.1 MB GC
@@ -1660,27 +1809,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                             lastStereoMaskStats = StereoDepthEngine.FilterStats(curCount, curCount, 0, 0)
                         }
                     }
-                    // Point 2/3: When 2-World Splat Lock is active & locked, gate stray laser reflections
-                    // against the splat's rendered metric depth while keeping 100% of surface + hole points.
-                    // Always use frameVioPose (W_splat), never activePose16 (which may be in Tag world).
-                    if (curCount > 0 && vr != null && vr.splatLockStatus?.isLocked == true && frameVioPose != null) {
-                        val keepMask = ByteArray(curCount)
-                        val kept = vr.filterLaserPointsWithSplat(frameVioPose, pts, curCount, keepMask, 65.0f)
-                        if (kept in 0 until curCount) {
-                            var wIdx = 0
-                            for (i in 0 until curCount) {
-                                if (keepMask[i].toInt() != 0) {
-                                    if (wIdx != i) {
-                                        pts[wIdx * 3 + 0] = pts[i * 3 + 0]
-                                        pts[wIdx * 3 + 1] = pts[i * 3 + 1]
-                                        pts[wIdx * 3 + 2] = pts[i * 3 + 2]
-                                    }
-                                    wIdx++
-                                }
-                            }
-                            StereoLaserTriangulator.replaceLaserCamInResult(out, pts, wIdx)
-                        }
-                    }
                 } else {
                     lastStereoMaskStats = StereoDepthEngine.FilterStats(0, 0, 0, 0)
                 }
@@ -1715,12 +1843,66 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         camCount = count
                     }
                 }
+                // When 3D-Box laser ROI cropped or skipped laser.rs while the physical diode is ON,
+                // synthesize ~24 calibrated laser-plane mask points across the full FOV so background
+                // desk/wall laser stripes stay masked out of VIO RaCo keypoints (~0.01 ms).
+                val synthPlaneCamPts: FloatArray? = if (!skipForPreScanHeat && !laserSuppressed &&
+                    (boxRoiCode == 0 || boxRoiCode == 1)
+                ) {
+                    val plNx: Double; val plNy: Double; val plNz: Double; val plDPos: Double
+                    val hasPl = if (wantCalibPlane && calibPlane != null) {
+                        plNx = calibPlane[0]; plNy = calibPlane[1]; plNz = calibPlane[2]; plDPos = calibPlane[3]
+                        true
+                    } else if (injectedAutoPlane != null) {
+                        plNx = injectedAutoPlane.nx; plNy = injectedAutoPlane.ny; plNz = injectedAutoPlane.nz
+                        plDPos = -injectedAutoPlane.dMm
+                        true
+                    } else {
+                        plNx = 0.0; plNy = 0.0; plNz = 0.0; plDPos = 0.0
+                        false
+                    }
+                    if (hasPl) {
+                        var zRef = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 140.0..1100.0 } ?: 380.0
+                        val lcNow = camPts
+                        if (lcNow != null && camCount >= 3) {
+                            var zSum = 0.0
+                            var zN = 0
+                            for (i in 0 until camCount) {
+                                val zv = lcNow[i * 3 + 2].toDouble()
+                                if (zv.isFinite() && zv in 100.0..1200.0) { zSum += zv; zN++ }
+                            }
+                            if (zN > 0) zRef = (zSum / zN).coerceIn(140.0, 1100.0)
+                        }
+                        synthesizeLaserPlaneCamPoints(plNx, plNy, plNz, plDPos, zRef)
+                    } else null
+                } else null
+
                 if (vioIsUw && rig != null) {
-                    val lc = camPts
-                    val uwMaskPx = if (lc != null && camCount >= 3 && uwSnap != null) {
-                        projectLaserCamToUwPixels(lc, camCount, rig, uwSnap.width, uwSnap.height)
-                    } else FloatArray(0)
-                    v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
+                    if (!skipForPreScanHeat) {
+                        val lc = camPts
+                        val mergedCam: FloatArray?
+                        val mergedCnt: Int
+                        if (lc != null && camCount >= 3 && synthPlaneCamPts != null) {
+                            val sCnt = synthPlaneCamPts.size / 3
+                            mergedCnt = camCount + sCnt
+                            mergedCam = FloatArray(mergedCnt * 3)
+                            System.arraycopy(lc, 0, mergedCam, 0, camCount * 3)
+                            System.arraycopy(synthPlaneCamPts, 0, mergedCam, camCount * 3, sCnt * 3)
+                        } else if (lc != null && camCount >= 3) {
+                            mergedCam = lc
+                            mergedCnt = camCount
+                        } else if (synthPlaneCamPts != null) {
+                            mergedCam = synthPlaneCamPts
+                            mergedCnt = synthPlaneCamPts.size / 3
+                        } else {
+                            mergedCam = null
+                            mergedCnt = 0
+                        }
+                        val uwMaskPx = if (mergedCam != null && mergedCnt >= 3 && uwSnap != null) {
+                            projectLaserCamToUwPixels(mergedCam, mergedCnt, rig, uwSnap.width, uwSnap.height)
+                        } else FloatArray(0)
+                        v.setLaserPixels(uwMaskPx, uwSnap?.width ?: 640, uwSnap?.height ?: 480)
+                    }
                     if (v.stereoSuperVinsRig != null && v.tracking) {
                         if (wideVioPausedByBoxLaser) {
                             // Laser inside 3D box: UW-only VIO dispatched on arrival (or here if pending),
@@ -1783,7 +1965,33 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 } else {
                     // Update exact current-frame pixel laser mask (both Kotlin per-pixel and C++ pixel PCA band)
                     // BEFORE dispatching the async visual VIO frame so zero 1-frame mask lag remains.
-                    v.setLaserPixels(px ?: FloatArray(0), img.width, img.height)
+                    // On paced pre-scan skip frames, hold the last valid laser mask instead of wiping it.
+                    if (!skipForPreScanHeat) {
+                        val wideMaskPx = if (synthPlaneCamPts != null && liveFx > 10.0 && liveFy > 10.0) {
+                            val sCnt = synthPlaneCamPts.size / 3
+                            val basePx = px ?: FloatArray(0)
+                            val outMask = FloatArray(basePx.size + sCnt * 2)
+                            System.arraycopy(basePx, 0, outMask, 0, basePx.size)
+                            var wi = basePx.size
+                            for (si in 0 until sCnt) {
+                                val sxMm = synthPlaneCamPts[si * 3].toDouble()
+                                val syMm = synthPlaneCamPts[si * 3 + 1].toDouble()
+                                val szMm = synthPlaneCamPts[si * 3 + 2].toDouble()
+                                if (szMm > 20.0) {
+                                    val pu = (liveFx * (sxMm / szMm) + liveCx).toFloat()
+                                    val pv = (liveFy * (syMm / szMm) + liveCy).toFloat()
+                                    if (pu in 0f..img.width.toFloat() && pv in 0f..img.height.toFloat()) {
+                                        outMask[wi++] = pu
+                                        outMask[wi++] = pv
+                                    }
+                                }
+                            }
+                            if (wi == outMask.size) outMask else outMask.copyOf(wi)
+                        } else {
+                            px ?: FloatArray(0)
+                        }
+                        v.setLaserPixels(wideMaskPx, img.width, img.height)
+                    }
                     if (v.tracking) {
                         if (v.stereoSuperVinsRig != null) {
                             if (v.isWithinVisualCadence(img.timestamp)) {
@@ -1797,11 +2005,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                                     }
                                 } else false
                                 if (claimed && pairedUw != null) {
-                                    val needWideUv = (v.detectorMode != VioDetectorMode.XFEAT || v.splatLockPlyPath != null) && p.size >= 3
+                                    val needWideUv = v.detectorMode != VioDetectorMode.XFEAT && p.size >= 3
                                     val wideY = prepareWideYForVio(p[0].buffer, p[0].rowStride, img.width, img.height, allowDownsample = !needWideUv)
                                     val wideUv = if (needWideUv) copyWideUVIntoPool(p[1].buffer, p[2].buffer) else null
                                     val wideUvStride = if (wideUv != null) p[1].rowStride else 0
                                     val wideUvPixStride = if (wideUv != null) p[1].pixelStride else 0
+                                    val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
                                     v.dispatchVisualFramePair(
                                         wideY.bytes, wideY.rowStride, wideY.width, wideY.height,
                                         pairedUw.y, pairedUw.yStride, pairedUw.width, pairedUw.height,
@@ -1810,9 +2019,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                                         uv0Stride = wideUvStride, uv0PixStride = wideUvPixStride,
                                         cam0ReadoutSec = wideSkewSec,
                                         cam1ReadoutSec = uwSkewSec,
+                                        cam0FocusDiopters = wideFocusD,
                                     )
                                 } else if (pairedUw == null) {
-                                    val needWideUv = (v.detectorMode != VioDetectorMode.XFEAT || v.splatLockPlyPath != null) && p.size >= 3
+                                    val needWideUv = v.detectorMode != VioDetectorMode.XFEAT && p.size >= 3
                                     val wideY = prepareWideYForVio(p[0].buffer, p[0].rowStride, img.width, img.height, allowDownsample = !needWideUv)
                                     val wideUv = if (needWideUv) copyWideUVIntoPool(p[1].buffer, p[2].buffer) else null
                                     val wideUvStride = if (wideUv != null) p[1].rowStride else 0
@@ -1829,18 +2039,29 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                             val vBuf = if (p.size >= 3) p[2].buffer else null
                             val uvStr = if (p.size >= 3) p[1].rowStride else 0
                             val uvPix = if (p.size >= 3) p[1].pixelStride else 0
+                            val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
                             v.dispatchVisualFrame(
                                 p[0].buffer, p[0].rowStride, img.width, img.height, img.timestamp,
                                 uBuf, vBuf, uvStr, uvPix,
                                 cam0ReadoutSec = wideSkewSec,
+                                cam0FocusDiopters = wideFocusD,
                             )
                         }
                         visualDispatched = true
                     }
                 }
                 val lc = camPts
-                // Feed laser depth in VIO's exact timestamp domain (wideVioQueryTsNs shifts Wide -> UW when vioIsUw).
-                if (lc != null && camCount >= 3) v.feedLaserPointsCamMm(wideVioQueryTsNs, lc, camCount)
+                // Feed laser depth in VIO's exact timestamp domain ONLY when the active laser plane
+                // is calibrated/trusted and NOT being refitted (prevents circular Laser->VIO td/drift poisoning).
+                if (lc != null && camCount >= 3 &&
+                    VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
+                        showPlaneRefitMarks = showPlaneRefitMarks,
+                        usingCalibratedPlane = usingCalibratedPlane,
+                        lockedPlane = autoLaserPlane.lockedPlane,
+                    )
+                ) {
+                    v.feedLaserPointsCamMm(wideVioQueryTsNs, lc, camCount)
+                }
             }
             lastBoardMs = out[FrameResult.H.T_BOARD_MS].toDouble()
             lastLaserMs = out[FrameResult.H.T_LASER_MS].toDouble()
@@ -1855,197 +2076,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 }
             }
             val vioRigid = activePose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-            // One-shot OR live pose-gated streaming Wide (+ optional paired UW) snapshot for Hybrid Rough Mesh.
-            // Zero allocations when neither pendingAutoBoxCapture nor roughMeshStreamTrigger is armed.
-            val autoBoxCb = pendingAutoBoxCapture
-            val streamTrig = roughMeshStreamTrigger
-            val streamCb = roughMeshStreamListener
-            var streamMode = 0
-            if (autoBoxCb == null && streamTrig != null && streamCb != null && vioRigid != null) {
-                val spd = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
-                    kotlin.math.sqrt(
-                        frameVelCam[0] * frameVelCam[0] +
-                            frameVelCam[1] * frameVelCam[1] +
-                            frameVelCam[2] * frameVelCam[2],
-                    )
-                } else 0.0
-                val omg = if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
-                    kotlin.math.sqrt(
-                        frameOmegaCam[0] * frameOmegaCam[0] +
-                            frameOmegaCam[1] * frameOmegaCam[1] +
-                            frameOmegaCam[2] * frameOmegaCam[2],
-                    )
-                } else 0.0
-                streamMode = try {
-                    streamTrig(vioRigid, spd, omg)
-                } catch (_: Throwable) {
-                    0
-                }
-            }
-            if (autoBoxCb != null || streamMode > 0) {
-                if (autoBoxCb != null) pendingAutoBoxCapture = null
-                val wantStereo = autoBoxCb != null || streamMode >= 2
-                refreshArDist()
-                val yDup = p[0].buffer.duplicate().also { it.rewind() }
-                val uDup = p[1].buffer.duplicate().also { it.rewind() }
-                val vDup = p[2].buffer.duplicate().also { it.rewind() }
-                val uwCopy = if (wantStereo) {
-                    uwSnap?.let { uw ->
-                        StereoLaserTriangulator.UwYuvFrame(
-                            width = uw.width,
-                            height = uw.height,
-                            timestampNs = uw.timestampNs,
-                            y = uw.y.copyOf(),
-                            yStride = uw.yStride,
-                            u = uw.u.copyOf(),
-                            v = uw.v.copyOf(),
-                            uvStride = uw.uvStride,
-                            uvPixelStride = uw.uvPixelStride,
-                        )
-                    }
-                } else null
-                val snap = AutoBoxFrameSnapshot(
-                    width = img.width,
-                    height = img.height,
-                    y = ByteArray(yDup.remaining()).also { yDup.get(it) },
-                    yStride = p[0].rowStride,
-                    u = ByteArray(uDup.remaining()).also { uDup.get(it) },
-                    v = ByteArray(vDup.remaining()).also { vDup.get(it) },
-                    uvStride = p[1].rowStride,
-                    uvPixelStride = p[1].pixelStride,
-                    fx = out[FrameResult.H.FX].toDouble(),
-                    fy = out[FrameResult.H.FY].toDouble(),
-                    cx = out[FrameResult.H.CX].toDouble(),
-                    cy = out[FrameResult.H.CY].toDouble(),
-                    pose = vioRigid,
-                    sensorOrientation = sensorOrientation,
-                    uw = uwCopy,
-                    stereoRig = if (wantStereo) rig else null,
-                    wideDist = arDist.copyOf(),
-                )
-                try {
-                    if (autoBoxCb != null) {
-                        autoBoxCb(snap)
-                    } else {
-                        streamCb?.invoke(snap, wantStereo)
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "AutoBox snapshot callback failed", t)
-                }
-            }
+            // One-shot Wide snapshot for 2-Angle (Long + Wide) 3D Scan Box capture (zero overhead when idle).
+            maybeEmitAutoBoxSnapshot(img, p, out, vioRigid, vr, rig, vioIsUw, wideVioQueryTsNs, tagPoseWide16)
             // Process any tap-to-lock target and update live tracking (works immediately even pre-VIO!).
-            val targetUpdate: TargetTracker3D.FrameUpdate? = run {
-                val tap = pendingTargetTap
-                val fx = out[FrameResult.H.FX].toDouble()
-                val fy = out[FrameResult.H.FY].toDouble()
-                val cx = out[FrameResult.H.CX].toDouble()
-                val cy = out[FrameResult.H.CY].toDouble()
-                var camOff = -1
-                var camCnt = 0
-                var rawOff = -1
-                var rawCnt = 0
-                if (tap != null || targetTracker.isLocked) {
-                    refreshArDist()
-                    out.forEachLayer { kind, stride, count, offset ->
-                        if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
-                            camOff = offset
-                            camCnt = count
-                        } else if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
-                            stride == 2 && count > 0 && rawOff < 0
-                        ) {
-                            rawOff = offset
-                            rawCnt = count
-                        }
-                    }
-                }
-                val camSlice = if (camOff >= 0 && camCnt > 0) {
-                    FloatArray(camCnt * 3).also { System.arraycopy(out.data, camOff, it, 0, camCnt * 3) }
-                } else null
-                val rawSlice = if (rawOff >= 0 && rawCnt > 0) {
-                    FloatArray(rawCnt * 2).also { System.arraycopy(out.data, rawOff, it, 0, rawCnt * 2) }
-                } else null
-                var boxPose = vioRigid
-                val nudge = pendingBoxDepthNudgeM
-                if (nudge != 0.0) {
-                    pendingBoxDepthNudgeM = 0.0
-                    targetTracker.nudgeDepthAlongView(nudge, boxPose)
-                }
-                if (tap != null) {
-                    pendingTargetTap = null
-                    // Anchor VioLoopCloser's origin at the box-placement view (when not mid-scan) so
-                    // stale pre-box keyframes from walking up to the object never pull the box away —
-                    // unless 12 mm tags already anchor the world constellation.
-                    val hasMappedTags = tt != null && tt.enabled && (tt.latest?.totalMappedTags ?: 0) > 0
-                    if (!recordingActive && !targetTracker.isLocked && !hasMappedTags && vr != null && vr.tracking && vr.initialized) {
-                        vr.resetLoopMap()
-                        val fresh16 = vr.queryPoseAtTimestampReadOnly(wideVioQueryTsNs)?.let { p0 ->
-                            if (vioIsUw && rig != null) StereoCameraRig.transformPoseUwToWide(p0, rig.tWideFromUw) else p0
-                        }
-                        if (fresh16 != null && tagPoseWide16 == null) {
-                            boxPose = RigidPose.fromRowMajor16(fresh16, 1.0)
-                        }
-                    }
-                    val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..1500.0 }
-                        ?.let { it * 0.001 } ?: 0.30
-                    val vioLandmarks = if (vr != null && vr.tracking && vr.initialized && tt?.mode != TagTracker.Mode.TAGS_ONLY) {
-                        runCatching { vr.getWorldLandmarks() }.getOrNull()
-                    } else null
-                    val lockedUpd = targetTracker.lockFromTap(
-                        tapU = tap.first,
-                        tapV = tap.second,
-                        frameW = img.width,
-                        frameH = img.height,
-                        fx = fx, fy = fy, cx = cx, cy = cy,
-                        pose = boxPose,
-                        laserCamMm = camSlice,
-                        laserCount = camCnt,
-                        laserRawPx = rawSlice,
-                        laserRawCount = rawCnt,
-                        fallbackDepthM = fallbackM,
-                        dist = arDist,
-                        vioLandmarksWorldM = vioLandmarks,
-                    )
-                    val msg = if (lockedUpd != null) {
-                        val sizeCm = (lockedUpd.boxSizeM * 100.0).toInt()
-                        val cmStr = if (lockedUpd.distanceM.isFinite()) " at ${(lockedUpd.distanceM * 100.0).toInt()} cm" else ""
-                        "3D Scan Box (${sizeCm} cm) placed$cmStr — pinch or use Near/Far to fit"
-                    } else {
-                        "Could not place 3D Scan Box"
-                    }
-                    targetLockListener?.invoke(targetTracker.anchor, msg)
-                }
-                val upd = if (targetTracker.isLocked) {
-                    targetTracker.update(
-                        img.width, img.height, fx, fy, cx, cy, boxPose,
-                        camSlice, camCnt, rawSlice, rawCnt,
-                        dist = arDist,
-                    )
-                } else null
-                // Live 60 Hz laser-plane x rough-mesh intersection for proactive front-surface AF (< 0.08 ms).
-                val rm = targetTracker.roughMesh
-                if (rm != null && boxPose != null) {
-                    val activePlaneND = autoLaserPlane.lockedPlane?.let { pl ->
-                        autoLaserPlaneToCamPlaneND(pl)
-                    } ?: loadCalibPlaneCached()
-                    targetTracker.latestMeshSlice = rm.evaluateLaserPlaneFocus(
-                        pose = boxPose,
-                        fx = fx, fy = fy, cx = cx, cy = cy,
-                        frameW = img.width, frameH = img.height,
-                        dist = arDist,
-                        laserPlaneCamMm = activePlaneND,
-                        liveLaserCamMm = camSlice,
-                        liveLaserCount = camCnt,
-                    )
-                } else {
-                    targetTracker.latestMeshSlice = null
-                }
-                // Optionally pause Wide stereo VIO while laser is inside the 3D Scan Box; resume stereo outside!
-                wideVioPausedByBoxLaser = pauseWideVioInBoxEnabled && targetTracker.anchor != null && upd?.laserInTarget == true
-                // Keep native RaCo-C object feature quota synced with the 3D Scan Box (deduplicated).
-                vio?.setObjectScanBox(targetTracker.anchor)
-                targetUpdateListener?.invoke(upd)
-                upd
-            }
+            val targetUpdate = updateTargetTrackerForFrame(
+                img, out, vioRigid, vr, tt, rig, vioIsUw, wideVioQueryTsNs, tagPoseWide16,
+            )
             val meshSlice = targetTracker.latestMeshSlice
             val stereoFallbackMm = stereoDepthEngine?.freshSnapshot(maxAgeMs = 700L)
                 ?.foreground?.zMeanM?.let { it * 1000.0 } ?: Double.NaN
@@ -2085,7 +2121,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             } else if (!suppressLaser) {
                 if (focusSweep.enabled) {
                     runFocusSweepPass(out, img.timestamp, haveVioTwist)
-                } else {
+                } else if (!skipForPreScanHeat) {
                     updateLiveLaserAf(frameSpotLaserReading)
                 }
             }
@@ -2119,67 +2155,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }
             if (activePose16 != null) {
                 lastVioPose16 = activePose16.copyOf()
-            }
-            // Non-blocking FIFO Live ReSplat photo capture (manual +Snap OR Auto-Queue over Cyan holes/Amber gaps).
-            // Zero allocations on normal 60 Hz frames until a snap actually triggers.
-            val refQ = splatRefineQueue
-            val slSt = vr?.splatLockStatus
-            // Always use frameVioPose (W_splat), never activePose16 (which can switch to Tag world).
-            if (refQ != null && frameVioPose != null && slSt?.isLocked == true && refQ.canAcceptPhotos()) {
-                val r00 = frameVioPose[0]; val r01 = frameVioPose[1]; val r02 = frameVioPose[2]; val tx = frameVioPose[3]
-                val r10 = frameVioPose[4]; val r11 = frameVioPose[5]; val r12 = frameVioPose[6]; val ty = frameVioPose[7]
-                val r20 = frameVioPose[8]; val r21 = frameVioPose[9]; val r22 = frameVioPose[10]; val tz = frameVioPose[11]
-                val c2wMetric = floatArrayOf(
-                    r00.toFloat(), r10.toFloat(), r20.toFloat(), (-(r00 * tx + r10 * ty + r20 * tz)).toFloat(),
-                    r01.toFloat(), r11.toFloat(), r21.toFloat(), (-(r01 * tx + r11 * ty + r21 * tz)).toFloat(),
-                    r02.toFloat(), r12.toFloat(), r22.toFloat(), (-(r02 * tx + r12 * ty + r22 * tz)).toFloat(),
-                    0f, 0f, 0f, 1f,
-                )
-                val nowMs = System.currentTimeMillis()
-                val wantManual = splatRefineManualSnap
-                // Gate Auto-Queue on clean lock residual (<8 mm / <1.0 deg) and low motion blur so
-                // misaligned or smeared frames can never corrupt ReSplat FixAB geometry!
-                val poseStable = slSt.deltaMm < 8.0f && slSt.deltaDeg < 1.0f &&
-                    (!lastVioSpeedMS.isFinite() || lastVioSpeedMS <= 0.35) &&
-                    (!lastVioOmegaDegS.isFinite() || lastVioOmegaDegS <= 28.0)
-                val wantAuto = !wantManual && poseStable &&
-                    refQ.shouldAutoCapture(c2wMetric, slSt.arHolePct, slSt.arAmberPct, nowMs)
-                if (wantManual || wantAuto) {
-                    splatRefineManualSnap = false
-                    val yBuf = p[0].buffer.duplicate().also { it.rewind() }
-                    val uBuf = p[1].buffer.duplicate().also { it.rewind() }
-                    val vBuf = p[2].buffer.duplicate().also { it.rewind() }
-                    val yArr = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
-                    val uArr = ByteArray(uBuf.remaining()).also { uBuf.get(it) }
-                    val vArr = ByteArray(vBuf.remaining()).also { vBuf.get(it) }
-                    val qFx = out[FrameResult.H.FX].toDouble().takeIf { it.isFinite() && it > 10.0 } ?: baseFx
-                    val qFy = out[FrameResult.H.FY].toDouble().takeIf { it.isFinite() && it > 10.0 } ?: baseFy
-                    val qCx = out[FrameResult.H.CX].toDouble().takeIf { it.isFinite() && it > 1.0 } ?: baseCx
-                    val qCy = out[FrameResult.H.CY].toDouble().takeIf { it.isFinite() && it > 1.0 } ?: baseCy
-                    refQ.enqueuePhoto(
-                        SplatLiveRefinerBridge.QueuedPhoto(
-                            yBytes = yArr,
-                            uBytes = uArr,
-                            vBytes = vArr,
-                            width = img.width,
-                            height = img.height,
-                            yStride = p[0].rowStride,
-                            uvStride = p[1].rowStride,
-                            uvPixStride = p[1].pixelStride,
-                            fx = qFx,
-                            fy = qFy,
-                            cx = qCx,
-                            cy = qCy,
-                            dist = arDist.copyOf(),
-                            c2wMetric16 = c2wMetric,
-                            arHolePct = slSt.arHolePct,
-                            arAmberPct = slSt.arAmberPct,
-                            captureTsMs = nowMs,
-                        ),
-                    )
-                }
-            } else if (splatRefineManualSnap) {
-                splatRefineManualSnap = false
             }
             val splatImgHook = splatLiveImageHook
             if (splatImgHook != null) {
@@ -2239,8 +2214,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         lastLaserCnnDropped, lastLaserCnnRecovered,
                     )
                 } else ""
-                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f stLaser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d skipB=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s%s".format(
-                    out.procMs, lastEngMs, lastBoardMs, lastLaserMs, lastStLaserMs, lastVioMs,
+                val roiPct = out[FrameResult.H.LASER_ROI_FRAC].let { if (it.isFinite()) (it * 100f).toInt() else -1 }
+                Log.i(TAG, "stage total=%.1f eng=%.1f board=%.1f laser=%.1f roi=%d%% stLaser=%.1f vio=%.1f yconv=%.1f feat=%.1f mask=%.1f feed=%.1f snap=%.1f rest=%.1f ar=%d skipB=%d det=%d res=%dx%d delivered=%.1f processed=%.1f%s%s".format(
+                    out.procMs, lastEngMs, lastBoardMs, lastLaserMs, roiPct, lastStLaserMs, lastVioMs,
                     v?.tYConvMs ?: 0.0, v?.tFeatMs ?: 0.0, v?.tMaskMs ?: 0.0, v?.tFeedMs ?: 0.0,
                     lastSnapMs, lastRestMs, lastArLane, if (desiredSkipBoard) 1 else 0, v?.lastDetN ?: 0,
                     img.width, img.height, dRate, pRate, uwPart, cnnPart))
@@ -2260,99 +2236,282 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             // If we exited early (e.g. buffer resize or AR skip), still keep async VIO fed so init never stalls.
             val vrFin = vio
             if (!visualDispatched && vrFin != null && vrFin.tracking) {
-                runCatching {
-                    val planesFin = img.planes
-                    val p0 = planesFin[0]
-                    val uwFin = latestUwFrame?.takeIf { trueStereoExposureGapNs(it.timestampNs, img.timestamp, vrFin) <= stereoPairMaxGapNs }
-                    if (vrFin.stereoSuperVinsRig != null) {
-                        if (vrFin.stereoVioCamera != null && wideVioPausedByBoxLaser) {
-                            val claimed = if (uwFin != null && vrFin.canDispatchVisualFrame(uwFin.timestampNs)) {
-                                synchronized(stereoPairLock) {
-                                    if (uwFin.timestampNs != lastStereoPairTsNs) {
-                                        lastStereoPairTsNs = uwFin.timestampNs
-                                        true
-                                    } else false
-                                }
-                            } else false
-                            if (claimed && uwFin != null) {
-                                vrFin.dispatchVisualFrameBytes(
-                                    uwFin.y, uwFin.yStride, uwFin.width, uwFin.height, uwFin.timestampNs,
-                                    uwFin.u, uwFin.v, uwFin.uvStride, uwFin.uvPixelStride,
-                                    cam0ReadoutSec = activeUwSkewSec(),
-                                )
-                            }
-                        } else {
-                            val pairTsFin = if (vrFin.stereoVioCamera != null) (uwFin?.timestampNs ?: img.timestamp) else img.timestamp
-                            if (vrFin.isWithinVisualCadence(pairTsFin)) {
-                                val claimed = if (uwFin != null) {
-                                    synchronized(stereoPairLock) {
-                                        if (uwFin.timestampNs != lastStereoPairTsNs) {
-                                            lastStereoPairTsNs = uwFin.timestampNs
-                                            true
-                                        } else false
-                                    }
-                                } else false
-                                if (claimed && uwFin != null) {
-                                    val needWideUvFin = vrFin.stereoVioCamera == null &&
-                                        (vrFin.detectorMode != VioDetectorMode.XFEAT || vrFin.splatLockPlyPath != null) &&
-                                        planesFin.size >= 3
-                                    val wideY = prepareWideYForVio(p0.buffer, p0.rowStride, img.width, img.height, allowDownsample = !needWideUvFin)
-                                    val wideUv = if (needWideUvFin) copyWideUVIntoPool(planesFin[1].buffer, planesFin[2].buffer) else null
-                                    val wideUvStride = if (wideUv != null) planesFin[1].rowStride else 0
-                                    val wideUvPixStride = if (wideUv != null) planesFin[1].pixelStride else 0
-                                    val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
-                                    if (vrFin.stereoVioCamera != null) {
-                                        vrFin.dispatchVisualFramePair(
-                                            uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
-                                            wideY.bytes, wideY.rowStride, wideY.width, wideY.height,
-                                            uwFin.timestampNs, img.timestamp,
-                                            cam1FocusDiopters = wideFocusD,
-                                            u0Bytes = uwFin.u, v0Bytes = uwFin.v,
-                                            uv0Stride = uwFin.uvStride, uv0PixStride = uwFin.uvPixelStride,
-                                            cam0ReadoutSec = activeUwSkewSec(),
-                                            cam1ReadoutSec = activeWideSkewSec(),
-                                        )
-                                    } else {
-                                        vrFin.dispatchVisualFramePair(
-                                            wideY.bytes, wideY.rowStride, wideY.width, wideY.height,
-                                            uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
-                                            img.timestamp, uwFin.timestampNs,
-                                            u0Bytes = wideUv?.first, v0Bytes = wideUv?.second,
-                                            uv0Stride = wideUvStride, uv0PixStride = wideUvPixStride,
-                                            cam0ReadoutSec = activeWideSkewSec(),
-                                            cam1ReadoutSec = activeUwSkewSec(),
-                                        )
-                                    }
-                                } else if (uwFin == null) {
-                                    val needWideUvFin = vrFin.stereoVioCamera == null &&
-                                        (vrFin.detectorMode != VioDetectorMode.XFEAT || vrFin.splatLockPlyPath != null) &&
-                                        planesFin.size >= 3
-                                    val wideY = prepareWideYForVio(p0.buffer, p0.rowStride, img.width, img.height, allowDownsample = !needWideUvFin)
-                                    val wideUv = if (needWideUvFin) copyWideUVIntoPool(planesFin[1].buffer, planesFin[2].buffer) else null
-                                    val wideUvStride = if (wideUv != null) planesFin[1].rowStride else 0
-                                    val wideUvPixStride = if (wideUv != null) planesFin[1].pixelStride else 0
-                                    val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
-                                    latestWideForStereo = WideYFrame(
-                                        wideY.bytes, wideY.rowStride, wideY.width, wideY.height, img.timestamp, wideFocusD,
-                                        wideUv?.first, wideUv?.second, wideUvStride, wideUvPixStride,
-                                    )
-                                }
-                            }
-                        }
-                    } else if (vrFin.stereoVioCamera == null) {
-                        val uBuf = if (planesFin.size >= 3) planesFin[1].buffer else null
-                        val vBuf = if (planesFin.size >= 3) planesFin[2].buffer else null
-                        val uvStr = if (planesFin.size >= 3) planesFin[1].rowStride else 0
-                        val uvPix = if (planesFin.size >= 3) planesFin[1].pixelStride else 0
-                        vrFin.dispatchVisualFrame(
-                            p0.buffer, p0.rowStride, img.width, img.height, img.timestamp,
-                            uBuf, vBuf, uvStr, uvPix,
-                            cam0ReadoutSec = activeWideSkewSec(),
-                        )
-                    }
-                }
+                dispatchFallbackVioVisualFrame(img, vrFin)
             }
             img.close()
+        }
+    }
+
+    private fun maybeEmitAutoBoxSnapshot(
+        img: android.media.Image,
+        p: Array<android.media.Image.Plane>,
+        out: FrameResult,
+        vioRigid: RigidPose?,
+        vr: VioRunner?,
+        rig: StereoCameraRig?,
+        vioIsUw: Boolean,
+        wideVioQueryTsNs: Long,
+        tagPoseWide16: DoubleArray?,
+    ) {
+        val autoBoxCb = pendingAutoBoxCapture ?: return
+        pendingAutoBoxCapture = null
+        val wantResetLoop = pendingAutoBoxResetLoopMap
+        pendingAutoBoxResetLoopMap = false
+        var snapPose = vioRigid
+        if (wantResetLoop && tagPoseWide16 == null && vr != null && vr.tracking && vr.initialized) {
+            // Reset VioLoopCloser + PersistentMap right on es-proc BEFORE querying the View 1 pose
+            // so View 1 and View 2 are guaranteed 100% in the identical post-reset kf=0 frame.
+            vr.resetLoopMap()
+            val fresh16 = vr.queryPoseAtTimestampReadOnly(wideVioQueryTsNs)?.let { p0 ->
+                if (vioIsUw && rig != null) StereoCameraRig.transformPoseUwToWide(p0, rig.tWideFromUw) else p0
+            }
+            if (fresh16 != null) {
+                snapPose = RigidPose.fromRowMajor16(fresh16, 1.0)
+            }
+        }
+        refreshArDist()
+        val yDup = p[0].buffer.duplicate().also { it.rewind() }
+        val uDup = p[1].buffer.duplicate().also { it.rewind() }
+        val vDup = p[2].buffer.duplicate().also { it.rewind() }
+        val snap = AutoBoxFrameSnapshot(
+            width = img.width,
+            height = img.height,
+            y = ByteArray(yDup.remaining()).also { yDup.get(it) },
+            yStride = p[0].rowStride,
+            u = ByteArray(uDup.remaining()).also { uDup.get(it) },
+            v = ByteArray(vDup.remaining()).also { vDup.get(it) },
+            uvStride = p[1].rowStride,
+            uvPixelStride = p[1].pixelStride,
+            fx = out[FrameResult.H.FX].toDouble(),
+            fy = out[FrameResult.H.FY].toDouble(),
+            cx = out[FrameResult.H.CX].toDouble(),
+            cy = out[FrameResult.H.CY].toDouble(),
+            pose = snapPose,
+            sensorOrientation = sensorOrientation,
+            uw = null,
+            stereoRig = null,
+            wideDist = arDist.copyOf(),
+        )
+        try {
+            autoBoxCb(snap)
+        } catch (t: Throwable) {
+            Log.w(TAG, "AutoBox snapshot callback failed", t)
+        }
+    }
+
+    private fun updateTargetTrackerForFrame(
+        img: android.media.Image,
+        out: FrameResult,
+        vioRigid: RigidPose?,
+        vr: VioRunner?,
+        tt: TagTracker?,
+        rig: StereoCameraRig?,
+        vioIsUw: Boolean,
+        wideVioQueryTsNs: Long,
+        tagPoseWide16: DoubleArray?,
+    ): TargetTracker3D.FrameUpdate? {
+        val tap = pendingTargetTap
+        val fx = out[FrameResult.H.FX].toDouble()
+        val fy = out[FrameResult.H.FY].toDouble()
+        val cx = out[FrameResult.H.CX].toDouble()
+        val cy = out[FrameResult.H.CY].toDouble()
+        liveBoxHasTagPose = (tagPoseWide16 != null)
+        if (fx.isFinite() && fx > 10.0 && fy.isFinite() && fy > 10.0) {
+            refreshArDist()
+            synchronized(liveBoxKLock) {
+                liveBoxK4[0] = fx
+                liveBoxK4[1] = fy
+                liveBoxK4[2] = cx
+                liveBoxK4[3] = cy
+                System.arraycopy(arDist, 0, liveBoxDist5, 0, 5)
+                liveBoxW = img.width
+                liveBoxH = img.height
+            }
+        }
+        var camOff = -1
+        var camCnt = 0
+        var rawOff = -1
+        var rawCnt = 0
+        if (tap != null || targetTracker.isLocked) {
+            refreshArDist()
+            out.forEachLayer { kind, stride, count, offset ->
+                if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                    camOff = offset
+                    camCnt = count
+                } else if ((kind == FrameResult.Layer.LASER_RAW || kind == FrameResult.Layer.LASER_IN) &&
+                    stride == 2 && count > 0 && rawOff < 0
+                ) {
+                    rawOff = offset
+                    rawCnt = count
+                }
+            }
+        }
+        val camSlice = if (camOff >= 0 && camCnt > 0) {
+            FloatArray(camCnt * 3).also { System.arraycopy(out.data, camOff, it, 0, camCnt * 3) }
+        } else null
+        val rawSlice = if (rawOff >= 0 && rawCnt > 0) {
+            FloatArray(rawCnt * 2).also { System.arraycopy(out.data, rawOff, it, 0, rawCnt * 2) }
+        } else null
+        var boxPose = vioRigid
+        val nudge = pendingBoxDepthNudgeM
+        if (nudge != 0.0) {
+            pendingBoxDepthNudgeM = 0.0
+            targetTracker.nudgeDepthAlongView(nudge, boxPose)
+        }
+        if (tap != null) {
+            pendingTargetTap = null
+            // Anchor VioLoopCloser's origin at the box-placement view (when not mid-scan) so
+            // stale pre-box keyframes from walking up to the object never pull the box away —
+            // unless 12 mm tags already anchor the world constellation.
+            val hasMappedTags = tt != null && tt.enabled && (tt.latest?.totalMappedTags ?: 0) > 0
+            if (!recordingActive && !preScanVioActive && !targetTracker.isLocked && !hasMappedTags && vr != null && vr.tracking && vr.initialized) {
+                vr.resetLoopMap()
+                val fresh16 = vr.queryPoseAtTimestampReadOnly(wideVioQueryTsNs)?.let { p0 ->
+                    if (vioIsUw && rig != null) StereoCameraRig.transformPoseUwToWide(p0, rig.tWideFromUw) else p0
+                }
+                if (fresh16 != null && tagPoseWide16 == null) {
+                    boxPose = RigidPose.fromRowMajor16(fresh16, 1.0)
+                }
+            }
+            val fallbackM = lastRangeEval.distanceMm.takeIf { it.isFinite() && it in 80.0..1500.0 }
+                ?.let { it * 0.001 } ?: 0.30
+            val vioLandmarks = if (vr != null && vr.tracking && vr.initialized && tt?.mode != TagTracker.Mode.TAGS_ONLY) {
+                runCatching { vr.getWorldLandmarks() }.getOrNull()
+            } else null
+            val lockedUpd = targetTracker.lockFromTap(
+                tapU = tap.first,
+                tapV = tap.second,
+                frameW = img.width,
+                frameH = img.height,
+                fx = fx, fy = fy, cx = cx, cy = cy,
+                pose = boxPose,
+                laserCamMm = camSlice,
+                laserCount = camCnt,
+                laserRawPx = rawSlice,
+                laserRawCount = rawCnt,
+                fallbackDepthM = fallbackM,
+                dist = arDist,
+                vioLandmarksWorldM = vioLandmarks,
+            )
+            val msg = if (lockedUpd != null) {
+                val sizeCm = (lockedUpd.boxSizeM * 100.0).toInt()
+                val cmStr = if (lockedUpd.distanceM.isFinite()) " at ${(lockedUpd.distanceM * 100.0).toInt()} cm" else ""
+                "3D Scan Box (${sizeCm} cm) placed$cmStr — pinch or use Near/Far to fit"
+            } else {
+                "Could not place 3D Scan Box"
+            }
+            targetLockListener?.invoke(targetTracker.anchor, msg)
+        }
+        val upd = if (targetTracker.isLocked) {
+            targetTracker.update(
+                img.width, img.height, fx, fy, cx, cy, boxPose,
+                camSlice, camCnt, rawSlice, rawCnt,
+                dist = arDist,
+            )
+        } else null
+        targetTracker.latestMeshSlice = null
+        // Optionally pause Wide stereo VIO while laser is inside the 3D Scan Box; resume stereo outside!
+        wideVioPausedByBoxLaser = pauseWideVioInBoxEnabled && targetTracker.anchor != null && upd?.laserInTarget == true
+        // Keep native 3D Scan Box point gate (tight convex hull + 3D volume depth filter) synced (deduplicated).
+        vio?.setObjectScanBox(targetTracker.anchor, object3DGateQuotaFrac, object3DGateEnabled)
+        targetUpdateListener?.invoke(upd)
+        return upd
+    }
+
+    private fun dispatchFallbackVioVisualFrame(img: android.media.Image, vrFin: VioRunner) {
+        runCatching {
+            val planesFin = img.planes
+            val p0 = planesFin[0]
+            val uwFin = latestUwFrame?.takeIf { trueStereoExposureGapNs(it.timestampNs, img.timestamp, vrFin) <= stereoPairMaxGapNs }
+            if (vrFin.stereoSuperVinsRig != null) {
+                if (vrFin.stereoVioCamera != null && wideVioPausedByBoxLaser) {
+                    val claimed = if (uwFin != null && vrFin.canDispatchVisualFrame(uwFin.timestampNs)) {
+                        synchronized(stereoPairLock) {
+                            if (uwFin.timestampNs != lastStereoPairTsNs) {
+                                lastStereoPairTsNs = uwFin.timestampNs
+                                true
+                            } else false
+                        }
+                    } else false
+                    if (claimed && uwFin != null) {
+                        vrFin.dispatchVisualFrameBytes(
+                            uwFin.y, uwFin.yStride, uwFin.width, uwFin.height, uwFin.timestampNs,
+                            uwFin.u, uwFin.v, uwFin.uvStride, uwFin.uvPixelStride,
+                            cam0ReadoutSec = activeUwSkewSec(),
+                        )
+                    }
+                } else {
+                    val pairTsFin = if (vrFin.stereoVioCamera != null) (uwFin?.timestampNs ?: img.timestamp) else img.timestamp
+                    if (vrFin.isWithinVisualCadence(pairTsFin)) {
+                        val claimed = if (uwFin != null) {
+                            synchronized(stereoPairLock) {
+                                if (uwFin.timestampNs != lastStereoPairTsNs) {
+                                    lastStereoPairTsNs = uwFin.timestampNs
+                                    true
+                                } else false
+                            }
+                        } else false
+                        if (claimed && uwFin != null) {
+                            val needWideUvFin = vrFin.stereoVioCamera == null &&
+                                vrFin.detectorMode != VioDetectorMode.XFEAT &&
+                                planesFin.size >= 3
+                            val wideY = prepareWideYForVio(p0.buffer, p0.rowStride, img.width, img.height, allowDownsample = !needWideUvFin)
+                            val wideUv = if (needWideUvFin) copyWideUVIntoPool(planesFin[1].buffer, planesFin[2].buffer) else null
+                            val wideUvStride = if (wideUv != null) planesFin[1].rowStride else 0
+                            val wideUvPixStride = if (wideUv != null) planesFin[1].pixelStride else 0
+                            val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
+                            if (vrFin.stereoVioCamera != null) {
+                                vrFin.dispatchVisualFramePair(
+                                    uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
+                                    wideY.bytes, wideY.rowStride, wideY.width, wideY.height,
+                                    uwFin.timestampNs, img.timestamp,
+                                    cam1FocusDiopters = wideFocusD,
+                                    u0Bytes = uwFin.u, v0Bytes = uwFin.v,
+                                    uv0Stride = uwFin.uvStride, uv0PixStride = uwFin.uvPixelStride,
+                                    cam0ReadoutSec = activeUwSkewSec(),
+                                    cam1ReadoutSec = activeWideSkewSec(),
+                                )
+                            } else {
+                                vrFin.dispatchVisualFramePair(
+                                    wideY.bytes, wideY.rowStride, wideY.width, wideY.height,
+                                    uwFin.y, uwFin.yStride, uwFin.width, uwFin.height,
+                                    img.timestamp, uwFin.timestampNs,
+                                    u0Bytes = wideUv?.first, v0Bytes = wideUv?.second,
+                                    uv0Stride = wideUvStride, uv0PixStride = wideUvPixStride,
+                                    cam0ReadoutSec = activeWideSkewSec(),
+                                    cam1ReadoutSec = activeUwSkewSec(),
+                                    cam0FocusDiopters = wideFocusD,
+                                )
+                            }
+                        } else if (uwFin == null) {
+                            val needWideUvFin = vrFin.stereoVioCamera == null &&
+                                vrFin.detectorMode != VioDetectorMode.XFEAT &&
+                                planesFin.size >= 3
+                            val wideY = prepareWideYForVio(p0.buffer, p0.rowStride, img.width, img.height, allowDownsample = !needWideUvFin)
+                            val wideUv = if (needWideUvFin) copyWideUVIntoPool(planesFin[1].buffer, planesFin[2].buffer) else null
+                            val wideUvStride = if (wideUv != null) planesFin[1].rowStride else 0
+                            val wideUvPixStride = if (wideUv != null) planesFin[1].pixelStride else 0
+                            val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
+                            latestWideForStereo = WideYFrame(
+                                wideY.bytes, wideY.rowStride, wideY.width, wideY.height, img.timestamp, wideFocusD,
+                                wideUv?.first, wideUv?.second, wideUvStride, wideUvPixStride,
+                            )
+                        }
+                    }
+                }
+            } else if (vrFin.stereoVioCamera == null) {
+                val uBuf = if (planesFin.size >= 3) planesFin[1].buffer else null
+                val vBuf = if (planesFin.size >= 3) planesFin[2].buffer else null
+                val uvStr = if (planesFin.size >= 3) planesFin[1].rowStride else 0
+                val uvPix = if (planesFin.size >= 3) planesFin[1].pixelStride else 0
+                val wideFocusD = actualFocusDioptersProvider?.invoke(img.timestamp) ?: Float.NaN
+                vrFin.dispatchVisualFrame(
+                    p0.buffer, p0.rowStride, img.width, img.height, img.timestamp,
+                    uBuf, vBuf, uvStr, uvPix,
+                    cam0ReadoutSec = activeWideSkewSec(),
+                    cam0FocusDiopters = wideFocusD,
+                )
+            }
         }
     }
 
@@ -2494,9 +2653,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             return
         }
 
-        // Freeze the rigid laser plane while actively recording so sweeping onto far walls or
-        // reflections can NEVER unlock or refit the plane mid-scan.
-        val allowRefit = !recordingActive
+        // Freeze the rigid laser plane while actively recording OR during a pre-scan VIO pass
+        // (once a plane is already locked) so orbiting a 3D object never unlocks or refits it.
+        val allowRefit = !recordingActive && !(preScanVioActive && prevPlane != null)
         val speed = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
             kotlin.math.sqrt(
                 frameVelCam[0] * frameVelCam[0] +
@@ -3142,6 +3301,47 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     private fun activeUwFocalScale(): Double = 1.0
 
     /** Projects Wide camera-frame 3D laser points (mm) into Ultrawide pixel coordinates to mask UW VIO features. */
+    /**
+     * Synthesize 24 camera-frame 3D points (mm) along the active laser plane `nx*x + ny*y + nz*z = dPos`
+     * at the scene's working depth `zRefMm` (and `zRefMm + 110 mm` background desk depth) so VIO keeps
+     * background desk/wall laser stripes masked even when 3D-Box ROI skips pixels outside the box.
+     */
+    private fun synthesizeLaserPlaneCamPoints(
+        nx: Double,
+        ny: Double,
+        nz: Double,
+        dPos: Double,
+        zRefMm: Double,
+    ): FloatArray? {
+        val vertical = kotlin.math.abs(nx) >= kotlin.math.abs(ny)
+        val denomAxis = if (vertical) nx else ny
+        if (!denomAxis.isFinite() || kotlin.math.abs(denomAxis) < 0.15) return null
+        val depths = doubleArrayOf(zRefMm, (zRefMm + 110.0).coerceAtMost(1200.0))
+        val steps = 12
+        val out = FloatArray(depths.size * steps * 3)
+        var w = 0
+        for (z in depths) {
+            for (i in 0 until steps) {
+                val frac = -0.75 + 1.50 * (i.toDouble() / (steps - 1))
+                val xn: Double
+                val yn: Double
+                if (vertical) {
+                    yn = frac * 0.85
+                    xn = (dPos / z - nz - ny * yn) / nx
+                } else {
+                    xn = frac
+                    yn = (dPos / z - nz - nx * xn) / ny
+                }
+                if (xn.isFinite() && yn.isFinite() && kotlin.math.abs(xn) < 1.6 && kotlin.math.abs(yn) < 1.4) {
+                    out[w++] = (xn * z).toFloat()
+                    out[w++] = (yn * z).toFloat()
+                    out[w++] = z.toFloat()
+                }
+            }
+        }
+        return if (w >= 9) (if (w == out.size) out else out.copyOf(w)) else null
+    }
+
     private fun projectLaserCamToUwPixels(
         camMm: FloatArray,
         count: Int,
@@ -3258,7 +3458,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     private fun refreshArDist() {
         val f = java.io.File(filesDir, "live_intrinsics.json")
-        if (!f.isFile) return
+        if (!f.isFile) {
+            if (arDistMtime != -1L) {
+                arDist.fill(0.0)
+                calBaseK.fill(0.0)
+                arDistMtime = -1L
+            }
+            return
+        }
         val mt = f.lastModified()
         if (mt == arDistMtime) return
         arDistMtime = mt

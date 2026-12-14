@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -544,7 +545,14 @@ void populateAuxForKeypoint(const RaCoEngine* e, RaCoKeypoint& kp) {
   }
 }
 
-void extractRaCoKeypoints(const RaCoEngine* e, std::vector<RaCoKeypoint>& outKps) {
+void extractRaCoKeypoints(
+    const RaCoEngine* e,
+    std::vector<RaCoKeypoint>& outKps,
+    const supervins::ObjectRoi2D& objRoi = supervins::ObjectRoi2D{},
+    bool isCropped = false,
+    float offX640 = 0.0f,
+    float offY640 = 0.0f,
+    float cf = 1.0f) {
   outKps.clear();
   if (!e->out_score) return;
   const float* sc = e->score_ptr ? e->score_ptr : e->score_buf.data();
@@ -573,10 +581,46 @@ void extractRaCoKeypoints(const RaCoEngine* e, std::vector<RaCoKeypoint>& outKps
     }
   }
   if ((int)cands.size() > RACO_CANDIDATE_CAP) {
-    std::nth_element(
-        cands.begin(), cands.begin() + RACO_CANDIDATE_CAP, cands.end(),
-        [](const RaCoCand& a, const RaCoCand& b) { return a.rawScore > b.rawScore; });
-    cands.resize(RACO_CANDIDATE_CAP);
+    if (objRoi.validForQuota()) {
+      // Reserve candidate headroom inside the active tracking ROI BEFORE truncation so strong
+      // background room clutter can never push target-region peaks out of the 2048 candidate pool.
+      auto inRoi = [&](const RaCoCand& c) -> bool {
+        float x640 = ((float)c.x + 0.5f) * SCALE_X - 0.5f;
+        float y640 = ((float)c.y + 0.5f) * SCALE_Y - 0.5f;
+        if (isCropped) {
+          x640 = offX640 + cf * (x640 + 0.5f) - 0.5f;
+          y640 = offY640 + cf * (y640 + 0.5f) - 0.5f;
+        }
+        return objRoi.contains(x640, y640);
+      };
+      std::vector<RaCoCand> inside;
+      std::vector<RaCoCand> outside;
+      inside.reserve(cands.size() / 2);
+      outside.reserve(cands.size());
+      for (const auto& c : cands) {
+        if (inRoi(c)) inside.push_back(c); else outside.push_back(c);
+      }
+      const int wantIn = std::min((int)inside.size(),
+          std::max(1, (int)std::ceil(RACO_CANDIDATE_CAP * std::clamp(objRoi.quota, 0.35f, 0.95f))));
+      if ((int)inside.size() > wantIn) {
+        std::nth_element(inside.begin(), inside.begin() + wantIn, inside.end(),
+                         [](const RaCoCand& a, const RaCoCand& b) { return a.rawScore > b.rawScore; });
+        inside.resize((size_t)wantIn);
+      }
+      const int wantOut = std::min((int)outside.size(), std::max(0, RACO_CANDIDATE_CAP - (int)inside.size()));
+      if ((int)outside.size() > wantOut) {
+        std::nth_element(outside.begin(), outside.begin() + wantOut, outside.end(),
+                         [](const RaCoCand& a, const RaCoCand& b) { return a.rawScore > b.rawScore; });
+        outside.resize((size_t)wantOut);
+      }
+      cands = std::move(inside);
+      cands.insert(cands.end(), outside.begin(), outside.end());
+    } else {
+      std::nth_element(
+          cands.begin(), cands.begin() + RACO_CANDIDATE_CAP, cands.end(),
+          [](const RaCoCand& a, const RaCoCand& b) { return a.rawScore > b.rawScore; });
+      cands.resize(RACO_CANDIDATE_CAP);
+    }
   }
 
   constexpr float kInvTemp = 1.0f / RACO_SUBPIX_TEMP;
@@ -868,8 +912,9 @@ static jfloatArray detectVariantYuvImpl(
                 [](const RaCoKeypoint& a, const RaCoKeypoint& b) { return a.rank > b.rank; });
     }
   } else {
+    const auto objRoi = supervins::getObjectRoi640();
     std::vector<RaCoKeypoint> racoKps;
-    extractRaCoKeypoints(e, racoKps);
+    extractRaCoKeypoints(e, racoKps, objRoi, isCropped, offX640, offY640, cf);
     if (isCropped) {
       // Exact pixel-center mapping from cropped 640x480 back into full-frame 640x480 coordinates,
       // and variance scaling by cropFrac^2 so anisotropic RaCo covariance matches full-frame pixels.
@@ -909,10 +954,9 @@ static jfloatArray detectVariantYuvImpl(
       finalKps.reserve(cap);
       dedupAppend(finalKps, extraKps, cap, 4.0f);
     } else {
-      // Pure RaCo (Opt A or Opt C) with optional 3D-Scan-Box object quota (up to 35% inside box)
-      const auto objRoi = supervins::getObjectRoi640();
+      // Pure RaCo (Opt A or Opt C) with adjustable viewfinder ROI (70%+) or 3D-Scan-Box (35%) quota
       int objPicked = 0;
-      supervins::selectTopKWithObjectRoi(racoKps, cap, objRoi, e->auxCh >= 4, 0.35f, &objPicked);
+      supervins::selectTopKWithObjectRoi(racoKps, cap, objRoi, e->auxCh >= 4, objRoi.quota, &objPicked);
       finalKps = std::move(racoKps);
       (void)objPicked;
     }
@@ -1148,7 +1192,7 @@ int racoDetectRgb640Impl(
       : ((g_engines[VARIANT_FAST] && g_engines[VARIANT_FAST]->ready) ? g_engines[VARIANT_FAST] : nullptr);
   if (!e || !e->in_img || !e->out_score || !e->out_aux) return 0;
 
-  const int cap = std::max(16, std::min(512, maxKp));
+  const int cap = std::max(16, std::min(1024, maxKp));
   const int dstW = e->inW;
   const int dstH = e->inH;
   const float fxScale = (float)OUT_W / (float)dstW;
@@ -1244,12 +1288,6 @@ int racoDetectRgb640Impl(
 }
 }  // namespace
 
-// Direct native RGB 640x480 RACO-C detection for 2-World Gaussian Splat lock (reuses warm HTP engine).
-extern "C" int raco_detect_rgb640(
-    const uint8_t* rgb640x480, int maxKp, float* outKpsXY, float* outCovs3) {
-  return racoDetectRgb640Impl(rgb640x480, maxKp, outKpsXY, outCovs3, nullptr);
-}
-
 // JNI wrapper for offline Parallax SfM: RGB 640x480 -> [N, hasCov(0|1), x0, y0, sxx0, sxy0, syy0, ...]
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeRaCoDetectRgb640(
@@ -1257,7 +1295,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRaCoDetectRgb640(
   if (!rgb640J || maxKp <= 0) return nullptr;
   constexpr jsize kExpected = 640 * 480 * 3;
   if (env->GetArrayLength(rgb640J) < kExpected) return nullptr;
-  const int cap = std::max(16, std::min(512, (int)maxKp));
+  const int cap = std::max(16, std::min(1024, (int)maxKp));
   std::vector<uint8_t> rgb((size_t)kExpected);
   env->GetByteArrayRegion(rgb640J, 0, kExpected, reinterpret_cast<jbyte*>(rgb.data()));
   std::vector<float> kps((size_t)cap * 2);

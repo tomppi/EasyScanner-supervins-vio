@@ -29,6 +29,3 @@
     void onProgress(int, int, float, double);
     void onFinished(int, java.lang.String, java.lang.String);
 }
--keep class com.tomppi.splatproto.ResplatLiveRefiner {
-    *;
-}

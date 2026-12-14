@@ -63,10 +63,72 @@ class Estimator
                       double cam0_readout_sec = 0.0);
     /** Stores calibrated camera-frame laser points (x/z, y/z, z_m) for tight metric depth coupling in Ceres. */
     void inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &ray_depth_m);
-    /** Stores PoseLib-verified Virtual-Eye 2D-3D splat observations (mapped into W_vio) for tight Ceres coupling. */
-    void inputSplatObservations(SplatObsFrame &&frame);
-    /** Flushes buffered 2-World splat observations (called on relocalization, reboot, or 2W disable). */
-    void clearSplatObservations();
+    /// Queries active window laser scans (on vio-opt thread) to assign calibrated camera-frame
+    /// laser depth (meters; 0.0f if unavailable) to each converged 3D world point in `pts_w`.
+    void queryWindowLaserDepthsForWorldPts(
+        const Eigen::Matrix3d &target_R_WC,
+        const Eigen::Vector3d &target_p_CinW,
+        const std::vector<Eigen::Vector3d> &pts_w,
+        std::vector<float> &out_z_cam_m) {
+        out_z_cam_m.assign(pts_w.size(), 0.0f);
+        if (pts_w.empty() || !laser_depth_enabled_.load(std::memory_order_acquire)) return;
+        const int fc = std::max(0, std::min(WINDOW_SIZE, frame_count));
+        std::vector<std::shared_ptr<const LaserScanFrame>> w_scans(fc + 1);
+        bool any = false;
+        {
+            std::lock_guard<std::mutex> llk(mLaserBuf);
+            if (!laser_scans_.empty()) {
+                for (int w = 0; w <= fc; ++w) {
+                    const double hw = Headers[w];
+                    double best_dt = 0.012;
+                    std::shared_ptr<const LaserScanFrame> best;
+                    for (const auto &sc : laser_scans_) {
+                        const double dt = std::abs(sc->ts - hw);
+                        if (dt < best_dt) { best_dt = dt; best = sc; }
+                    }
+                    if (best && best->ray_depth.size() >= 3) {
+                        w_scans[w] = std::move(best);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (!any) return;
+        const Eigen::Matrix3d R_CW_tgt = target_R_WC.transpose();
+        std::vector<double> zs_scratch;
+        zs_scratch.reserve(64);
+        std::vector<double> z_hits;
+        z_hits.reserve(fc + 1);
+        for (size_t i = 0; i < pts_w.size(); ++i) {
+            const Eigen::Vector3d &pw = pts_w[i];
+            if (!pw.allFinite()) continue;
+            z_hits.clear();
+            for (int w = 0; w <= fc; ++w) {
+                if (!w_scans[w] || !Rs[w].allFinite() || !Ps[w].allFinite()) continue;
+                const Eigen::Vector3d R_ic_p = ric[0].transpose() * (Rs[w].transpose() * (pw - Ps[w]) - tic[0]);
+                if (!R_ic_p.allFinite() || R_ic_p.z() < 0.06 || R_ic_p.z() > 2.5) continue;
+                const Eigen::Vector3d ray(R_ic_p.x() / R_ic_p.z(), R_ic_p.y() / R_ic_p.z(), 1.0);
+                double z_lw = 0.0;
+                if (!w_scans[w]->matchDepth(ray, 0.020, 0.014, zs_scratch, z_lw)) continue;
+                const double ratio = R_ic_p.z() / z_lw;
+                if (ratio < 0.78 || ratio > 1.28) continue;
+                const Eigen::Vector3d p_laser_w =
+                    Rs[w] * (ric[0] * (ray * z_lw) + tic[0]) + Ps[w];
+                const Eigen::Vector3d p_tgt = R_CW_tgt * (p_laser_w - target_p_CinW);
+                if (p_tgt.allFinite() && p_tgt.z() >= 0.06 && p_tgt.z() <= 2.5) {
+                    z_hits.push_back(p_tgt.z());
+                }
+            }
+            if (!z_hits.empty()) {
+                std::sort(z_hits.begin(), z_hits.end());
+                out_z_cam_m[i] = static_cast<float>(z_hits[z_hits.size() / 2]);
+            }
+        }
+    }
+    /** Stores PoseLib-verified persistent full-scan local-map 2D-3D re-observations for live VIO drift lock. */
+    void inputLocalMapObservations(SplatObsFrame &&frame);
+    /** Flushes buffered persistent local-map observations (called on VIO reboot/reset). */
+    void clearLocalMapObservations();
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
     void processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
     void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &image, const double header,
@@ -222,7 +284,98 @@ class Estimator
 
     struct LaserScanFrame {
         double ts = 0.0;
-        std::vector<Eigen::Vector3d> ray_depth; // (x_c/z_c, y_c/z_c, z_m)
+        std::vector<Eigen::Vector3d> ray_depth; // (x_c/z_c, y_c/z_c, z_m), sorted by primary axis
+        double min_x = 0.0;
+        double max_x = 0.0;
+        double min_y = 0.0;
+        double max_y = 0.0;
+        bool sort_by_y = false;
+
+        /**
+         * Builds an AABB + primary-axis-sorted laser scan so radial queries return bit-for-bit
+         * identical medians to a full linear scan in O(log N + K) time with zero allocations.
+         */
+        static LaserScanFrame build(double t, const std::vector<Eigen::Vector3d> &pts) {
+            LaserScanFrame f;
+            f.ts = t;
+            f.ray_depth = pts;
+            if (f.ray_depth.empty()) return f;
+            double lo_x = f.ray_depth[0].x(), hi_x = lo_x;
+            double lo_y = f.ray_depth[0].y(), hi_y = lo_y;
+            for (const auto &p : f.ray_depth) {
+                if (p.x() < lo_x) lo_x = p.x();
+                if (p.x() > hi_x) hi_x = p.x();
+                if (p.y() < lo_y) lo_y = p.y();
+                if (p.y() > hi_y) hi_y = p.y();
+            }
+            f.min_x = lo_x;
+            f.max_x = hi_x;
+            f.min_y = lo_y;
+            f.max_y = hi_y;
+            f.sort_by_y = (hi_y - lo_y) > (hi_x - lo_x);
+            if (f.sort_by_y) {
+                std::sort(f.ray_depth.begin(), f.ray_depth.end(),
+                          [](const Eigen::Vector3d &a, const Eigen::Vector3d &b) {
+                              return a.y() < b.y();
+                          });
+            } else {
+                std::sort(f.ray_depth.begin(), f.ray_depth.end(),
+                          [](const Eigen::Vector3d &a, const Eigen::Vector3d &b) {
+                              return a.x() < b.x();
+                          });
+            }
+            return f;
+        }
+
+        /**
+         * Exact radial depth lookup (`dx^2 + dy^2 <= radius_rad^2`). Uses the precomputed AABB
+         * early-out and `std::lower_bound` along the primary stripe axis while reusing `zs`.
+         * Guaranteed bit-for-bit identical output to a brute-force scan over `ray_depth`.
+         */
+        bool matchDepth(const Eigen::Vector3d &ray, double radius_rad, double max_spread_m,
+                        std::vector<double> &zs, double &z_out) const {
+            if (ray_depth.size() < 3) return false;
+            const double rx = ray.x();
+            const double ry = ray.y();
+            if (rx < min_x - radius_rad || rx > max_x + radius_rad ||
+                ry < min_y - radius_rad || ry > max_y + radius_rad) {
+                return false;
+            }
+            const double r2 = radius_rad * radius_rad;
+            zs.clear();
+            if (sort_by_y) {
+                const double lo = ry - radius_rad;
+                const double hi = ry + radius_rad;
+                auto it = std::lower_bound(
+                    ray_depth.begin(), ray_depth.end(), lo,
+                    [](const Eigen::Vector3d &p, double v) { return p.y() < v; });
+                for (; it != ray_depth.end() && it->y() <= hi; ++it) {
+                    const double dx = it->x() - rx;
+                    const double dy = it->y() - ry;
+                    if (dx * dx + dy * dy <= r2) {
+                        zs.push_back(it->z());
+                    }
+                }
+            } else {
+                const double lo = rx - radius_rad;
+                const double hi = rx + radius_rad;
+                auto it = std::lower_bound(
+                    ray_depth.begin(), ray_depth.end(), lo,
+                    [](const Eigen::Vector3d &p, double v) { return p.x() < v; });
+                for (; it != ray_depth.end() && it->x() <= hi; ++it) {
+                    const double dx = it->x() - rx;
+                    const double dy = it->y() - ry;
+                    if (dx * dx + dy * dy <= r2) {
+                        zs.push_back(it->z());
+                    }
+                }
+            }
+            if (zs.size() < 3) return false;
+            std::sort(zs.begin(), zs.end());
+            if (zs.back() - zs.front() > max_spread_m) return false;
+            z_out = zs[zs.size() / 2];
+            return std::isfinite(z_out) && z_out >= 0.06 && z_out <= 2.5;
+        }
     };
     struct VisualFeat {
         int id = 0;
@@ -241,10 +394,10 @@ class Estimator
     };
     void recordRecentVisualFrame();
     std::mutex mLaserBuf;
-    std::deque<LaserScanFrame> laser_scans_;
-    std::mutex mSplatBuf;
-    std::deque<SplatObsFrame> splat_obs_frames_;
-    uint32_t active_splat_anchor_epoch_ = 0;
+    std::deque<std::shared_ptr<const LaserScanFrame>> laser_scans_;
+    std::mutex mLocalMapBuf;
+    std::deque<SplatObsFrame> local_map_obs_frames_;
+    uint32_t active_local_map_epoch_ = 0;
     std::deque<RecentVisualFrame> recent_vis_frames_;
     ZuptLockAnchor zupt_lock_anchor_;
     ZuptAutoAdapter zupt_auto_adapter_;
@@ -255,9 +408,8 @@ class Estimator
     std::atomic<double> laser_sigma_rel_{0.018};
     std::atomic<double> laser_host_rel_{0.022};
     std::atomic<double> laser_cauchy_delta_{1.25};
-    int last_splat_factors_ = 0;
-    int last_splat_frames_ = 0;
-    bool last_opt_used_splat_ = false;
+    int last_local_map_factors_ = 0;
+    int last_local_map_frames_ = 0;
     int last_zupt_count_ = 0;
     bool last_zupt_newest_ = false;
     double last_zupt_weight_ = 0.0;

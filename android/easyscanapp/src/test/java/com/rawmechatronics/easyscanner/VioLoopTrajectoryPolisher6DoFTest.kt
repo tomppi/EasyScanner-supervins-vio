@@ -54,24 +54,10 @@ class VioLoopTrajectoryPolisher6DoFTest {
             0.0, 0.0, 0.0, 1.0,
         )
 
-        // 1. Standard VIO (splatAlign16 = null)
-        val out4 = VioLoopTrajectoryPolisher.applyDeltaToWorldToCamera16(m, d4, null)
-        val out6 = VioLoopTrajectoryPolisher.applyDelta6DoFToWorldToCamera16(m, d6, null)
+        val out4 = VioLoopTrajectoryPolisher.applyDeltaToWorldToCamera16(m, d4)
+        val out6 = VioLoopTrajectoryPolisher.applyDelta6DoFToWorldToCamera16(m, d6)
         for (i in 0 until 16) {
             assertEquals("Standard mismatch at [$i]", out4[i], out6[i], 1e-13)
-        }
-
-        // 2. 2-World Splat-Locked (splatAlign16 != null, general 3D rotation + translation)
-        val sp = doubleArrayOf(
-            r[0], r[3], r[6], 0.41,
-            r[1], r[4], r[7], -0.19,
-            r[2], r[5], r[8], 0.27,
-            0.0, 0.0, 0.0, 1.0,
-        )
-        val out4s = VioLoopTrajectoryPolisher.applyDeltaToWorldToCamera16(m, d4, sp)
-        val out6s = VioLoopTrajectoryPolisher.applyDelta6DoFToWorldToCamera16(m, d6, sp)
-        for (i in 0 until 16) {
-            assertEquals("2-World mismatch at [$i]", out4s[i], out6s[i], 1e-13)
         }
     }
 
@@ -122,6 +108,7 @@ class VioLoopTrajectoryPolisher6DoFTest {
                 packedDeltas6DoF = packed6,
                 globalBaSummary = "RaCo 6-DoF Global BA: 24 KFs · 8 loops · 420 pts (2.10→0.42 px · max 15.0 mm / 10.00°)",
                 globalBaJson = """{"accepted":true,"kfs_used":24,"loop_pairs":8}""",
+                localMapJson = """{"total_landmarks":612,"frozen_landmarks":540,"roi_landmarks":428,"total_hits":19,"avg_match_ms":0.82}""",
             )
             assertNotNull(res)
             assertTrue(res!!.usedGlobal6DoFBa)
@@ -137,10 +124,12 @@ class VioLoopTrajectoryPolisher6DoFTest {
             assertEquals(sin(roll), row1Pose[6], 1e-9)
             assertEquals(-0.015, row1Pose[3], 1e-9)
 
-            // Verify vio_loop_report.json persisted global_raco_ba metadata
+            // Verify vio_loop_report.json persisted global_raco_ba & local_map metadata
             val rep = JSONObject(File(dir, VioLoopTrajectoryPolisher.REPORT_FILE).readText())
             assertTrue(rep.getBoolean("used_global_6dof_ba"))
             assertEquals(24, rep.getJSONObject("global_raco_ba").getInt("kfs_used"))
+            assertEquals(612, rep.getJSONObject("local_map").getInt("total_landmarks"))
+            assertEquals(19, rep.getJSONObject("local_map").getInt("total_hits"))
         } finally {
             dir.deleteRecursively()
         }

@@ -123,6 +123,7 @@ class NeuralFeatureBridge private constructor(
             // Restore SuperVINS real-time 60 Hz tracking thresholds.
             LoopMatcher.restoreVioThreshold()
         }
+        runCatching { SpTflite.setFeatureCap(400) }
         // Keep the global RaCo-C HTP singleton warm across activities (shared with VIO & 2-World).
     }
 

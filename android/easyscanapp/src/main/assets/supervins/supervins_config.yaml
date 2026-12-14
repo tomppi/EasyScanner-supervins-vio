@@ -4,14 +4,14 @@
 # time offset (timeshift_cam_imu), and IMU noise are loaded from the calibrated
 # kalibr_imucam_chain.yaml and kalibr_imu_chain.yaml in files/openvins-config/.
 
-max_cnt: 300
+max_cnt: 400
 min_dist: 5
 F_threshold: 1.0
 ransacReprojThreshold: 6.0
 matche_score_threshold: 0.08
 
-max_solver_time: 0.028
-max_num_iterations: 7
+max_solver_time: 0.045
+max_num_iterations: 10
 keyframe_parallax: 7.5
 
 estimate_td: 1

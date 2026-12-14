@@ -5,24 +5,48 @@ import android.util.Log
 import java.io.File
 
 /**
- * Loop-closure matcher: the same 100-keypoint LightGlue model the VIO tracker
- * uses, exposed for keyframe-to-keyframe loop verification. Runs on the phone's
- * CPU-only, separate from the VIO NPU engine so patch matching never blocks
- * or reinitialises VIO's matcher.
+ * Single shared LighterGlue matcher backed by the ONE primary Hexagon QNN-HTP W8A16 interpreter
+ * (~6.7 ms/pair on Snapdragon HTP, automatic FP32 fallback on non-HTP devices).
+ * Shared cleanly across live VIO, loop closure, Pre-Scan/Global BA, PatchMap, 2-World SplatLock,
+ * and offline Parallax SfM — never allocates a second CPU interpreter.
  */
 object LoopMatcher {
     private const val TAG = "LoopMatcher"
 
     @Volatile private var ready = false
 
+    /**
+     * Ensures the single primary LighterGlue NPU interpreter is initialized (W8A16 HTP preferred,
+     * FP32 fallback on non-HTP devices). Returns immediately if VIO already initialized it.
+     */
     fun init(ctx: Context): Boolean {
-        if (ready) return true
+        if (NativeLib.hasSuperVins && NativeLib.nativeVioLightGlueReady()) {
+            ready = true
+            return true
+        }
         return try {
-            val model = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_300_lighterglue-loop.tflite"))
-            val rc = NativeLib.nativeLoopLightGlueInit(ctx.applicationInfo.nativeLibraryDir, model.absolutePath)
-            ready = rc == 0 && NativeLib.nativeLoopLightGlueReady()
-            Log.i(TAG, "init rc=" + rc + " ready=" + ready)
-            ready
+            val libDir = ctx.applicationInfo.nativeLibraryDir ?: return false
+            var ok = false
+            var rc = -1
+            try {
+                val lgQ = AssetCopy.ensure(
+                    ctx,
+                    "lighterglue_w8a16.tflite",
+                    File(ctx.filesDir, "v4_w8a16_400_lighterglue.tflite"),
+                )
+                rc = NativeLib.nativeVioLightGlueInit(libDir, lgQ.absolutePath)
+                ok = rc == 0 && NativeLib.nativeVioLightGlueReady()
+            } catch (e: Exception) {
+                Log.w(TAG, "LighterGlue W8A16 init failed; falling back to FP32", e)
+            }
+            if (!ok) {
+                val model = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_300_lighterglue.tflite"))
+                rc = NativeLib.nativeVioLightGlueInit(libDir, model.absolutePath)
+                ok = rc == 0 && NativeLib.nativeVioLightGlueReady()
+            }
+            ready = ok
+            Log.i(TAG, "init (single NPU LighterGlue) rc=$rc ready=$ok")
+            ok
         } catch (t: Throwable) {
             Log.e(TAG, "init failed", t)
             ready = false
@@ -30,11 +54,11 @@ object LoopMatcher {
         }
     }
 
-    fun isReady(): Boolean = ready
+    fun isReady(): Boolean = ready || (NativeLib.hasSuperVins && NativeLib.nativeVioLightGlueReady())
 
-    /** Returns [np, a0,b0,a1,b1,...] pairs into the two keypoint arrays, or null. */
+    /** Matches on the single primary LighterGlue using the loop score threshold (does not alter VIO stats). */
     fun match(kp0: FloatArray, desc0: FloatArray, kp1: FloatArray, desc1: FloatArray): IntArray? {
-        if (!ready) return null
+        if (!isReady()) return null
         return try {
             NativeLib.nativeLoopLightGlueMatch(kp0, desc0, kp1, desc1)
         } catch (t: Throwable) {
@@ -44,25 +68,16 @@ object LoopMatcher {
     }
 
     /**
-     * Initializes the primary Hexagon HTP NPU LighterGlue interpreter for offline SfM matching
-     * (used when live VIO is stopped during Parallax reconstruction). Returns true only when
-     * QNN HTP/GPU acceleration is active; callers can fall back to [init] / [match].
+     * Ensures the single primary Hexagon HTP W8A16 LighterGlue interpreter is ready for offline
+     * SfM matching (Parallax reconstruction) and sets the matching score threshold.
      */
     fun initHtp(ctx: Context, scoreThreshold: Float = 0.16f): Boolean {
-        return try {
-            val libDir = ctx.applicationInfo.nativeLibraryDir ?: return false
-            val model = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_300_lighterglue.tflite"))
-            val rc = NativeLib.nativeVioLightGlueInit(libDir, model.absolutePath)
-            val ok = rc == 0 && NativeLib.nativeVioLightGlueReady()
-            if (ok) {
-                NativeLib.nativeVioSetLightGlueThreshold(scoreThreshold, 0.20f)
-            }
-            Log.i(TAG, "initHtp rc=$rc qnnReady=$ok")
-            ok
-        } catch (t: Throwable) {
-            Log.e(TAG, "initHtp failed", t)
-            false
+        val ok = init(ctx)
+        if (ok) {
+            NativeLib.nativeVioSetLightGlueThreshold(scoreThreshold, 0.20f)
         }
+        Log.i(TAG, "initHtp ready=$ok")
+        return ok
     }
 
     /** Matches two XFeat feature sets on the primary QNN HTP LighterGlue interpreter. */

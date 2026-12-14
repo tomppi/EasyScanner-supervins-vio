@@ -321,4 +321,42 @@ class LaserAfSpotTrackerTest {
         assertEquals(0.200f, reading.distanceM, 0.015f)
         assertEquals(360f, reading.readV, 60f)
     }
+
+    @Test
+    fun defaultFarJumpHoldsForTwoFullSecondsForBothFlatAndObjectTargets() {
+        val tracker = LaserAfSpotTracker()
+        val nearObj = LaserAfSpotTracker.SpotReading(
+            diopters = 4.0f, distanceM = 0.25f, pointCount = 16,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.OBJECT_BREAK,
+        )
+        val farFlat = LaserAfSpotTracker.SpotReading(
+            diopters = 3.33f, distanceM = 0.30f, pointCount = 80,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.FLAT_LINE,
+        )
+        val farObj = LaserAfSpotTracker.SpotReading(
+            diopters = 2.5f, distanceM = 0.40f, pointCount = 14,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.OBJECT_BREAK,
+        )
+
+        // Lock onto 25 cm object.
+        assertEquals(4.0f, tracker.update(nearObj, nowMs = 1000L), 0.01f)
+
+        // Slip off onto 30 cm desk (-0.67 D): must stay locked at 25 cm for the full 2000 ms!
+        assertEquals(4.0f, tracker.update(farFlat, nowMs = 1050L), 0.01f)
+        assertTrue(tracker.hudState.holdingJump)
+        assertEquals(4.0f, tracker.update(farFlat, nowMs = 2950L), 0.01f) // +1900 ms < 2000 ms
+        assertTrue(tracker.hudState.holdingJump)
+
+        // Return to 25 cm object at +1950 ms -> cancels cleanly, focus never moved!
+        assertEquals(4.0f, tracker.update(nearObj, nowMs = 3000L), 0.01f)
+        assertFalse(tracker.hudState.holdingJump)
+
+        // Jump farther onto a 40 cm background object: also holds full 2000 ms, then glides after 2000 ms.
+        assertEquals(4.0f, tracker.update(farObj, nowMs = 4000L), 0.01f)
+        assertEquals(4.0f, tracker.update(farObj, nowMs = 5950L), 0.01f) // +1950 ms < 2000 ms
+        assertTrue(tracker.hudState.holdingJump)
+        val moved = tracker.update(farObj, nowMs = 6050L) // +2050 ms >= 2000 ms
+        assertFalse(tracker.hudState.holdingJump)
+        assertTrue("Expected smooth glide farther after 2.0 s hold, got $moved", moved in 3.2f..3.9f)
+    }
 }

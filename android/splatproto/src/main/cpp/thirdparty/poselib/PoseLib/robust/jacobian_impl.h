@@ -428,14 +428,22 @@ class RelativePoseJacobianAccumulator {
     double residual(const CameraPose &pose) const {
         Eigen::Matrix3d E;
         essential_from_motion(pose, &E);
+        const double E0_0 = E(0, 0), E0_1 = E(0, 1), E0_2 = E(0, 2);
+        const double E1_0 = E(1, 0), E1_1 = E(1, 1), E1_2 = E(1, 2);
+        const double E2_0 = E(2, 0), E2_1 = E(2, 1), E2_2 = E(2, 2);
 
         double cost = 0.0;
         for (size_t k = 0; k < x1.size(); ++k) {
-            double C = x2[k].homogeneous().dot(E * x1[k].homogeneous());
-            double nJc_sq = (E.block<2, 3>(0, 0) * x1[k].homogeneous()).squaredNorm() +
-                            (E.block<3, 2>(0, 0).transpose() * x2[k].homogeneous()).squaredNorm();
-
-            double r2 = (C * C) / nJc_sq;
+            const double x1_0 = x1[k](0), x1_1 = x1[k](1);
+            const double x2_0 = x2[k](0), x2_1 = x2[k](1);
+            const double Ex1_0 = E0_0 * x1_0 + E0_1 * x1_1 + E0_2;
+            const double Ex1_1 = E1_0 * x1_0 + E1_1 * x1_1 + E1_2;
+            const double Ex1_2 = E2_0 * x1_0 + E2_1 * x1_1 + E2_2;
+            const double Etx2_0 = E0_0 * x2_0 + E1_0 * x2_1 + E2_0;
+            const double Etx2_1 = E0_1 * x2_0 + E1_1 * x2_1 + E2_1;
+            const double C = x2_0 * Ex1_0 + x2_1 * Ex1_1 + Ex1_2;
+            const double nJc_sq = Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1 + Etx2_0 * Etx2_0 + Etx2_1 * Etx2_1;
+            const double r2 = (C * C) / nJc_sq;
             cost += weights[k] * loss_fn.loss(r2);
         }
 
@@ -463,26 +471,15 @@ class RelativePoseJacobianAccumulator {
         }
         tangent_basis.col(1) = tangent_basis.col(0).cross(pose.t).normalized();
 
-        Eigen::Matrix3d E, R;
-        R = pose.R();
-        essential_from_motion(pose, &E);
-
-        // Matrices contain the jacobians of E w.r.t. the rotation and translation parameters
-        Eigen::Matrix<double, 9, 3> dR;
-        Eigen::Matrix<double, 9, 2> dt;
-
-        // Each column is vec(E*skew(e_k)) where e_k is k:th basis vector
-        dR.block<3, 1>(0, 0).setZero();
-        dR.block<3, 1>(0, 1) = -E.col(2);
-        dR.block<3, 1>(0, 2) = E.col(1);
-        dR.block<3, 1>(3, 0) = E.col(2);
-        dR.block<3, 1>(3, 1).setZero();
-        dR.block<3, 1>(3, 2) = -E.col(0);
-        dR.block<3, 1>(6, 0) = -E.col(1);
-        dR.block<3, 1>(6, 1) = E.col(0);
-        dR.block<3, 1>(6, 2).setZero();
+        const Eigen::Matrix3d R = pose.R();
+        Eigen::Matrix3d tx_skew;
+        tx_skew << 0.0, -pose.t(2), pose.t(1),
+                   pose.t(2), 0.0, -pose.t(0),
+                  -pose.t(1), pose.t(0), 0.0;
+        const Eigen::Matrix3d E = tx_skew * R;
 
         // Each column is vec(skew(tangent_basis[k])*R)
+        Eigen::Matrix<double, 9, 2> dt;
         dt.block<3, 1>(0, 0) = tangent_basis.col(0).cross(R.col(0));
         dt.block<3, 1>(0, 1) = tangent_basis.col(1).cross(R.col(0));
         dt.block<3, 1>(3, 0) = tangent_basis.col(0).cross(R.col(1));
@@ -490,61 +487,77 @@ class RelativePoseJacobianAccumulator {
         dt.block<3, 1>(6, 0) = tangent_basis.col(0).cross(R.col(2));
         dt.block<3, 1>(6, 1) = tangent_basis.col(1).cross(R.col(2));
 
+        const double E0_0 = E(0, 0), E0_1 = E(0, 1), E0_2 = E(0, 2);
+        const double E1_0 = E(1, 0), E1_1 = E(1, 1), E1_2 = E(1, 2);
+        const double E2_0 = E(2, 0), E2_1 = E(2, 1), E2_2 = E(2, 2);
+
         size_t num_residuals = 0;
         for (size_t k = 0; k < x1.size(); ++k) {
-            double C = x2[k].homogeneous().dot(E * x1[k].homogeneous());
+            const double x1_0 = x1[k](0), x1_1 = x1[k](1);
+            const double x2_0 = x2[k](0), x2_1 = x2[k](1);
+            const double Ex1_0 = E0_0 * x1_0 + E0_1 * x1_1 + E0_2;
+            const double Ex1_1 = E1_0 * x1_0 + E1_1 * x1_1 + E1_2;
+            const double Ex1_2 = E2_0 * x1_0 + E2_1 * x1_1 + E2_2;
+            const double Etx2_0 = E0_0 * x2_0 + E1_0 * x2_1 + E2_0;
+            const double Etx2_1 = E0_1 * x2_0 + E1_1 * x2_1 + E2_1;
+            const double C = x2_0 * Ex1_0 + x2_1 * Ex1_1 + Ex1_2;
 
-            // J_C is the Jacobian of the epipolar constraint w.r.t. the image points
-            Eigen::Vector4d J_C;
-            J_C << E.block<3, 2>(0, 0).transpose() * x2[k].homogeneous(), E.block<2, 3>(0, 0) * x1[k].homogeneous();
-            const double nJ_C = J_C.norm();
-            const double inv_nJ_C = 1.0 / nJ_C;
-            const double r = C * inv_nJ_C;
+            const double nJ_C_sq = Etx2_0 * Etx2_0 + Etx2_1 * Etx2_1 + Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1;
+            const double inv_nJ_C_sq = 1.0 / nJ_C_sq;
+            const double r2 = (C * C) * inv_nJ_C_sq;
 
             // Compute weight from robust loss function (used in the IRLS)
-            const double weight = weights[k] * loss_fn.weight(r * r);
+            const double weight = weights[k] * loss_fn.weight(r2);
             if (weight == 0.0) {
                 continue;
             }
             num_residuals++;
 
-            // Compute Jacobian of Sampson error w.r.t the fundamental/essential matrix (3x3)
-            Eigen::Matrix<double, 1, 9> dF;
-            dF << x1[k](0) * x2[k](0), x1[k](0) * x2[k](1), x1[k](0), x1[k](1) * x2[k](0), x1[k](1) * x2[k](1),
-                x1[k](1), x2[k](0), x2[k](1), 1.0;
-            const double s = C * inv_nJ_C * inv_nJ_C;
-            dF(0) -= s * (J_C(2) * x1[k](0) + J_C(0) * x2[k](0));
-            dF(1) -= s * (J_C(3) * x1[k](0) + J_C(0) * x2[k](1));
-            dF(2) -= s * (J_C(0));
-            dF(3) -= s * (J_C(2) * x1[k](1) + J_C(1) * x2[k](0));
-            dF(4) -= s * (J_C(3) * x1[k](1) + J_C(1) * x2[k](1));
-            dF(5) -= s * (J_C(1));
-            dF(6) -= s * (J_C(2));
-            dF(7) -= s * (J_C(3));
-            dF *= inv_nJ_C;
+            // Compute Jacobian of Sampson error w.r.t the essential matrix (scaled by 1/nJ_C deferred into w_scaled).
+            const double s = C * inv_nJ_C_sq;
+            const double dF0 = x1_0 * x2_0 - s * (Ex1_0 * x1_0 + Etx2_0 * x2_0);
+            const double dF1 = x1_0 * x2_1 - s * (Ex1_1 * x1_0 + Etx2_0 * x2_1);
+            const double dF2 = x1_0 - s * Etx2_0;
+            const double dF3 = x1_1 * x2_0 - s * (Ex1_0 * x1_1 + Etx2_1 * x2_0);
+            const double dF4 = x1_1 * x2_1 - s * (Ex1_1 * x1_1 + Etx2_1 * x2_1);
+            const double dF5 = x1_1 - s * Etx2_1;
+            const double dF6 = x2_0 - s * Ex1_0;
+            const double dF7 = x2_1 - s * Ex1_1;
+            constexpr double dF8 = 1.0;
 
-            // and then w.r.t. the pose parameters (rotation + tangent basis for translation)
-            Eigen::Matrix<double, 1, 5> J;
-            J.block<1, 3>(0, 0) = dF * dR;
-            J.block<1, 2>(0, 3) = dF * dt;
+            // Project onto 5-DoF pose tangent (exploiting the 3 structural zeros in dR).
+            const double j0 = dF3 * E0_2 + dF4 * E1_2 + dF5 * E2_2 - (dF6 * E0_1 + dF7 * E1_1 + dF8 * E2_1);
+            const double j1 = -(dF0 * E0_2 + dF1 * E1_2 + dF2 * E2_2) + (dF6 * E0_0 + dF7 * E1_0 + dF8 * E2_0);
+            const double j2 = (dF0 * E0_1 + dF1 * E1_1 + dF2 * E2_1) - (dF3 * E0_0 + dF4 * E1_0 + dF5 * E2_0);
+            const double j3 = dF0 * dt(0, 0) + dF1 * dt(1, 0) + dF2 * dt(2, 0) +
+                              dF3 * dt(3, 0) + dF4 * dt(4, 0) + dF5 * dt(5, 0) +
+                              dF6 * dt(6, 0) + dF7 * dt(7, 0) + dF8 * dt(8, 0);
+            const double j4 = dF0 * dt(0, 1) + dF1 * dt(1, 1) + dF2 * dt(2, 1) +
+                              dF3 * dt(3, 1) + dF4 * dt(4, 1) + dF5 * dt(5, 1) +
+                              dF6 * dt(6, 1) + dF7 * dt(7, 1) + dF8 * dt(8, 1);
 
-            // Accumulate into JtJ and Jtr
-            Jtr += weight * C * inv_nJ_C * J.transpose();
-            JtJ(0, 0) += weight * (J(0) * J(0));
-            JtJ(1, 0) += weight * (J(1) * J(0));
-            JtJ(1, 1) += weight * (J(1) * J(1));
-            JtJ(2, 0) += weight * (J(2) * J(0));
-            JtJ(2, 1) += weight * (J(2) * J(1));
-            JtJ(2, 2) += weight * (J(2) * J(2));
-            JtJ(3, 0) += weight * (J(3) * J(0));
-            JtJ(3, 1) += weight * (J(3) * J(1));
-            JtJ(3, 2) += weight * (J(3) * J(2));
-            JtJ(3, 3) += weight * (J(3) * J(3));
-            JtJ(4, 0) += weight * (J(4) * J(0));
-            JtJ(4, 1) += weight * (J(4) * J(1));
-            JtJ(4, 2) += weight * (J(4) * J(2));
-            JtJ(4, 3) += weight * (J(4) * J(3));
-            JtJ(4, 4) += weight * (J(4) * J(4));
+            const double w_inv = weight * inv_nJ_C_sq;
+            const double w_c = w_inv * C;
+            Jtr(0) += w_c * j0;
+            Jtr(1) += w_c * j1;
+            Jtr(2) += w_c * j2;
+            Jtr(3) += w_c * j3;
+            Jtr(4) += w_c * j4;
+            JtJ(0, 0) += w_inv * (j0 * j0);
+            JtJ(1, 0) += w_inv * (j1 * j0);
+            JtJ(1, 1) += w_inv * (j1 * j1);
+            JtJ(2, 0) += w_inv * (j2 * j0);
+            JtJ(2, 1) += w_inv * (j2 * j1);
+            JtJ(2, 2) += w_inv * (j2 * j2);
+            JtJ(3, 0) += w_inv * (j3 * j0);
+            JtJ(3, 1) += w_inv * (j3 * j1);
+            JtJ(3, 2) += w_inv * (j3 * j2);
+            JtJ(3, 3) += w_inv * (j3 * j3);
+            JtJ(4, 0) += w_inv * (j4 * j0);
+            JtJ(4, 1) += w_inv * (j4 * j1);
+            JtJ(4, 2) += w_inv * (j4 * j2);
+            JtJ(4, 3) += w_inv * (j4 * j3);
+            JtJ(4, 4) += w_inv * (j4 * j4);
         }
         return num_residuals;
     }
@@ -1256,8 +1269,6 @@ class HomographyJacobianAccumulator {
     }
 
     size_t accumulate(const Eigen::Matrix3d &H, Eigen::Matrix<double, 8, 8> &JtJ, Eigen::Matrix<double, 8, 1> &Jtr) {
-        Eigen::Matrix<double, 2, 8> dH;
-
         const double H0_0 = H(0, 0), H0_1 = H(0, 1), H0_2 = H(0, 2);
         const double H1_0 = H(1, 0), H1_1 = H(1, 1), H1_2 = H(1, 2);
         const double H2_0 = H(2, 0), H2_1 = H(2, 1), H2_2 = H(2, 2);
@@ -1288,17 +1299,54 @@ class HomographyJacobianAccumulator {
             // Compute weight from robust loss function (used in the IRLS)
             const double weight = weights[k] * loss_fn.weight(r2);
             if (weight != 0.0) {
-                dH << x1_0, 0.0, -x1_0 * z0, x1_1, 0.0, -x1_1 * z0, 1.0, 0.0, // -z0,
-                    0.0, x1_0, -x1_0 * z1, 0.0, x1_1, -x1_1 * z1, 0.0, 1.0;   // -z1,
-                dH = dH * inv_Hx1_2;
+                // Exploit structural zeros in forward 2x8 Jacobian:
+                // row 0: [x1_0, 0, -x1_0*z0, x1_1, 0, -x1_1*z0, 1, 0] * inv_Hx1_2
+                // row 1: [0, x1_0, -x1_0*z1, 0, x1_1, -x1_1*z1, 0, 1] * inv_Hx1_2
+                const double w1 = weight * inv_Hx1_2;
+                const double w2 = w1 * inv_Hx1_2;
+                const double wr0 = w1 * r0;
+                const double wr1 = w1 * r1;
+                const double x00 = x1_0 * x1_0;
+                const double x01 = x1_0 * x1_1;
+                const double x11 = x1_1 * x1_1;
+                const double z00 = z0 * z0 + z1 * z1;
 
-                // accumulate into JtJ and Jtr
-                Jtr += dH.transpose() * (weight * Eigen::Vector2d(r0, r1));
-                for (size_t i = 0; i < 8; ++i) {
-                    for (size_t j = 0; j <= i; ++j) {
-                        JtJ(i, j) += weight * dH.col(i).dot(dH.col(j));
-                    }
-                }
+                Jtr(0) += wr0 * x1_0;
+                Jtr(1) += wr1 * x1_0;
+                Jtr(2) -= x1_0 * (wr0 * z0 + wr1 * z1);
+                Jtr(3) += wr0 * x1_1;
+                Jtr(4) += wr1 * x1_1;
+                Jtr(5) -= x1_1 * (wr0 * z0 + wr1 * z1);
+                Jtr(6) += wr0;
+                Jtr(7) += wr1;
+
+                JtJ(0, 0) += w2 * x00;
+                JtJ(1, 1) += w2 * x00;
+                JtJ(2, 0) -= w2 * x00 * z0;
+                JtJ(2, 1) -= w2 * x00 * z1;
+                JtJ(2, 2) += w2 * x00 * z00;
+                JtJ(3, 0) += w2 * x01;
+                JtJ(3, 2) -= w2 * x01 * z0;
+                JtJ(3, 3) += w2 * x11;
+                JtJ(4, 1) += w2 * x01;
+                JtJ(4, 2) -= w2 * x01 * z1;
+                JtJ(4, 4) += w2 * x11;
+                JtJ(5, 0) -= w2 * x01 * z0;
+                JtJ(5, 1) -= w2 * x01 * z1;
+                JtJ(5, 2) += w2 * x01 * z00;
+                JtJ(5, 3) -= w2 * x11 * z0;
+                JtJ(5, 4) -= w2 * x11 * z1;
+                JtJ(5, 5) += w2 * x11 * z00;
+                JtJ(6, 0) += w2 * x1_0;
+                JtJ(6, 2) -= w2 * x1_0 * z0;
+                JtJ(6, 3) += w2 * x1_1;
+                JtJ(6, 5) -= w2 * x1_1 * z0;
+                JtJ(6, 6) += w2;
+                JtJ(7, 1) += w2 * x1_0;
+                JtJ(7, 2) -= w2 * x1_0 * z1;
+                JtJ(7, 4) += w2 * x1_1;
+                JtJ(7, 5) -= w2 * x1_1 * z1;
+                JtJ(7, 7) += w2;
 
                 num_residuals++;
             }
@@ -1314,30 +1362,45 @@ class HomographyJacobianAccumulator {
             const double s1 = y1 - x1_1;
             const double s2 = s0 * s0 + s1 * s1;
 
-            const double y0x2_1 = y0 * x2_1;
-            const double y0x2_0 = y0 * x2_0;
-            const double y1x2_1 = y1 * x2_1;
-            const double y1x2_0 = y1 * x2_0;
-
             // Compute weight from robust loss function (used in the IRLS)
             const double weightg = weights[k] * loss_fn.weight(s2);
             if (weightg != 0.0) {
+                const double y0x2_1 = y0 * x2_1;
+                const double y0x2_0 = y0 * x2_0;
+                const double y1x2_1 = y1 * x2_1;
+                const double y1x2_0 = y1 * x2_0;
 
-                Eigen::Matrix<double, 2, 8> dH_backward;
+                const double a[8] = {
+                    H2_1 * y0x2_1 - H1_1 * y0,
+                    H0_1 * y0 - H2_1 * y0x2_0,
+                    H1_1 * y0x2_0 - H0_1 * y0x2_1,
+                    H1_2 - H2_2 * x2_1 + H1_0 * y0 - H2_0 * y0x2_1,
+                    H2_2 * x2_0 - H0_2 - H0_0 * y0 + H2_0 * y0x2_0,
+                    H0_2 * x2_1 - H1_2 * x2_0 + H0_0 * y0x2_1 - H1_0 * y0x2_0,
+                    H2_1 * x2_1 - H1_1,
+                    H0_1 - H2_1 * x2_0
+                };
+                const double b[8] = {
+                    H2_2 * x2_1 - H1_2 - H1_1 * y1 + H2_1 * y1x2_1,
+                    H0_2 - H2_2 * x2_0 + H0_1 * y1 - H2_1 * y1x2_0,
+                    H1_2 * x2_0 - H0_2 * x2_1 - H0_1 * y1x2_1 + H1_1 * y1x2_0,
+                    H1_0 * y1 - H2_0 * y1x2_1,
+                    H2_0 * y1x2_0 - H0_0 * y1,
+                    H0_0 * y1x2_1 - H1_0 * y1x2_0,
+                    H1_0 - H2_0 * x2_1,
+                    H2_0 * x2_0 - H0_0
+                };
 
-                dH_backward << H2_1 * y0x2_1 - H1_1 * y0, H0_1 * y0 - H2_1 * y0x2_0, H1_1 * y0x2_0 - H0_1 * y0x2_1,
-                    H1_2 - H2_2 * x2_1 + H1_0 * y0 - H2_0 * y0x2_1, H2_2 * x2_0 - H0_2 - H0_0 * y0 + H2_0 * y0x2_0,
-                    H0_2 * x2_1 - H1_2 * x2_0 + H0_0 * y0x2_1 - H1_0 * y0x2_0, H2_1 * x2_1 - H1_1, H0_1 - H2_1 * x2_0,
-                    H2_2 * x2_1 - H1_2 - H1_1 * y1 + H2_1 * y1x2_1, H0_2 - H2_2 * x2_0 + H0_1 * y1 - H2_1 * y1x2_0,
-                    H1_2 * x2_0 - H0_2 * x2_1 - H0_1 * y1x2_1 + H1_1 * y1x2_0, H1_0 * y1 - H2_0 * y1x2_1,
-                    H2_0 * y1x2_0 - H0_0 * y1, H0_0 * y1x2_1 - H1_0 * y1x2_0, H1_0 - H2_0 * x2_1, H2_0 * x2_0 - H0_0;
-
-                dH_backward = dH_backward * inv_Gx2_2;
-                // Accumulate backward error
-                Jtr += dH_backward.transpose() * (weightg * Eigen::Vector2d(s0, s1));
-                for (size_t i = 0; i < 8; ++i) {
-                    for (size_t j = 0; j <= i; ++j) {
-                        JtJ(i, j) += weightg * dH_backward.col(i).dot(dH_backward.col(j));
+                const double wg1 = weightg * inv_Gx2_2;
+                const double wg2 = wg1 * inv_Gx2_2;
+                const double ws0 = wg1 * s0;
+                const double ws1 = wg1 * s1;
+                for (int i = 0; i < 8; ++i) {
+                    Jtr(i) += ws0 * a[i] + ws1 * b[i];
+                    const double wa = wg2 * a[i];
+                    const double wb = wg2 * b[i];
+                    for (int j = 0; j <= i; ++j) {
+                        JtJ(i, j) += wa * a[j] + wb * b[j];
                     }
                 }
 

@@ -1257,5 +1257,278 @@ class TargetTracker3D {
             }
             return x to y
         }
+
+        private val BOX_CORNER_SX = doubleArrayOf(-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0)
+        private val BOX_CORNER_SY = doubleArrayOf(-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0)
+        private val BOX_CORNER_SZ = doubleArrayOf(-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)
+        // 12 edges: 0..3 bottom ring, 4..7 vertical pillars, 8..11 top ring.
+        internal val BOX_EDGE_A = intArrayOf(0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7)
+        internal val BOX_EDGE_B = intArrayOf(1, 2, 3, 0, 4, 5, 6, 7, 5, 6, 7, 4)
+
+        /**
+         * Zero-GC 60 Hz reprojection of a world-locked [Anchor] at a live IMU-propagated Wide
+         * camera [pose].
+         *
+         * Writes:
+         * - [outCorners16]: all 8 projected corners when every corner is in front of the near plane.
+         * - [outClippedEdges48]: up to 12 near-plane-clipped 3D edges (`[x0,y0,x1,y1]` per edge,
+         *   top-ring flag bit in [outEdgeTopMask]) when 1..7 corners are behind `z = 0.05 m`, so
+         *   leaning close to the object NEVER snaps the 3D cube back to a jumpy 2D box.
+         * - [outGizmo12] / [outGizmoLens3]: external +X/+Y/+Z face handle dots.
+         *
+         * Returns a bitmask:
+         * - bit 0 (`1`): all 8 corners valid in [outCorners16]
+         * - bit 1 (`2`): gizmo handles valid in [outGizmo12]
+         * - bits 8..15: number of valid clipped 3D edges written to [outClippedEdges48] (`0..12`).
+         */
+        internal fun projectAnchorLive60Hz(
+            a: Anchor,
+            pose: RigidPose,
+            fx: Double,
+            fy: Double,
+            cx: Double,
+            cy: Double,
+            dist: DoubleArray?,
+            outCorners16: FloatArray,
+            outClippedEdges48: FloatArray,
+            outEdgeIsTop12: BooleanArray,
+            outGizmo12: FloatArray,
+            outGizmoLens3: FloatArray,
+        ): Int {
+            if (fx <= 10.0 || fy <= 10.0) return 0
+            val cosY = cos(a.yawRad)
+            val sinY = sin(a.yawRad)
+            val camX = DoubleArray(8)
+            val camY = DoubleArray(8)
+            val camZ = DoubleArray(8)
+            val uv = DoubleArray(2)
+            var allInFront = true
+            val nearZ = 0.05
+            for (k in 0 until 8) {
+                val lx = BOX_CORNER_SX[k] * a.halfX
+                val ly = BOX_CORNER_SY[k] * a.halfY
+                val lz = BOX_CORNER_SZ[k] * a.halfZ
+                val cc = pose.worldToCamera(
+                    a.wx + cosY * lx - sinY * ly,
+                    a.wy + sinY * lx + cosY * ly,
+                    a.wz + lz,
+                )
+                camX[k] = cc[0]
+                camY[k] = cc[1]
+                camZ[k] = cc[2]
+                if (!cc[2].isFinite() || cc[2] <= nearZ) {
+                    allInFront = false
+                } else {
+                    projectCamPointInto(cc[0], cc[1], cc[2], fx, fy, cx, cy, dist, uv)
+                    outCorners16[k * 2] = uv[0].toFloat()
+                    outCorners16[k * 2 + 1] = uv[1].toFloat()
+                }
+            }
+
+            var flags = 0
+            if (allInFront) {
+                flags = flags or 1
+            } else {
+                var edgeCnt = 0
+                for (e in 0 until 12) {
+                    val ia = BOX_EDGE_A[e]
+                    val ib = BOX_EDGE_B[e]
+                    val za = camZ[ia]
+                    val zb = camZ[ib]
+                    if (!za.isFinite() || !zb.isFinite()) continue
+                    val aIn = za > nearZ
+                    val bIn = zb > nearZ
+                    if (!aIn && !bIn) continue
+                    val x0: Double; val y0: Double; val z0: Double
+                    val x1: Double; val y1: Double; val z1: Double
+                    if (aIn && bIn) {
+                        x0 = camX[ia]; y0 = camY[ia]; z0 = za
+                        x1 = camX[ib]; y1 = camY[ib]; z1 = zb
+                    } else if (aIn) {
+                        val t = ((nearZ - za) / (zb - za)).coerceIn(0.0, 1.0)
+                        x0 = camX[ia]; y0 = camY[ia]; z0 = za
+                        x1 = camX[ia] + t * (camX[ib] - camX[ia])
+                        y1 = camY[ia] + t * (camY[ib] - camY[ia])
+                        z1 = nearZ
+                    } else {
+                        val t = ((nearZ - zb) / (za - zb)).coerceIn(0.0, 1.0)
+                        x0 = camX[ib] + t * (camX[ia] - camX[ib])
+                        y0 = camY[ib] + t * (camY[ia] - camY[ib])
+                        z0 = nearZ
+                        x1 = camX[ib]; y1 = camY[ib]; z1 = zb
+                    }
+                    projectCamPointInto(x0, y0, z0, fx, fy, cx, cy, dist, uv)
+                    val u0 = uv[0].toFloat(); val v0 = uv[1].toFloat()
+                    projectCamPointInto(x1, y1, z1, fx, fy, cx, cy, dist, uv)
+                    val u1 = uv[0].toFloat(); val v1 = uv[1].toFloat()
+                    if (u0.isFinite() && v0.isFinite() && u1.isFinite() && v1.isFinite()) {
+                        val off = edgeCnt * 4
+                        outClippedEdges48[off] = u0
+                        outClippedEdges48[off + 1] = v0
+                        outClippedEdges48[off + 2] = u1
+                        outClippedEdges48[off + 3] = v1
+                        outEdgeIsTop12[edgeCnt] = e >= 8
+                        edgeCnt++
+                    }
+                }
+                flags = flags or (edgeCnt shl 8)
+            }
+
+            // External +X, +Y, +Z gizmo handles
+            val stemM = (a.sizeM * 0.28).coerceIn(0.045, 0.11)
+            outGizmoLens3[0] = stemM.toFloat()
+            outGizmoLens3[1] = stemM.toFloat()
+            outGizmoLens3[2] = stemM.toFloat()
+            var gizmoOk = true
+            for (ax in 0 until 3) {
+                val rwx = when (ax) { 0 -> a.wx + cosY * a.halfX; 1 -> a.wx - sinY * a.halfY; else -> a.wx }
+                val rwy = when (ax) { 0 -> a.wy + sinY * a.halfX; 1 -> a.wy + cosY * a.halfY; else -> a.wy }
+                val rwz = when (ax) { 2 -> a.wz + a.halfZ; else -> a.wz }
+                val twx = when (ax) { 0 -> a.wx + cosY * (a.halfX + stemM); 1 -> a.wx - sinY * (a.halfY + stemM); else -> a.wx }
+                val twy = when (ax) { 0 -> a.wy + sinY * (a.halfX + stemM); 1 -> a.wy + cosY * (a.halfY + stemM); else -> a.wy }
+                val twz = when (ax) { 2 -> a.wz + a.halfZ + stemM; else -> a.wz }
+                val cr = pose.worldToCamera(rwx, rwy, rwz)
+                val ct = pose.worldToCamera(twx, twy, twz)
+                if (!cr[2].isFinite() || cr[2] <= nearZ || !ct[2].isFinite() || ct[2] <= nearZ) {
+                    gizmoOk = false
+                    break
+                }
+                projectCamPointInto(cr[0], cr[1], cr[2], fx, fy, cx, cy, dist, uv)
+                outGizmo12[ax * 4] = uv[0].toFloat()
+                outGizmo12[ax * 4 + 1] = uv[1].toFloat()
+                projectCamPointInto(ct[0], ct[1], ct[2], fx, fy, cx, cy, dist, uv)
+                outGizmo12[ax * 4 + 2] = uv[0].toFloat()
+                outGizmo12[ax * 4 + 3] = uv[1].toFloat()
+            }
+            if (gizmoOk) flags = flags or 2
+            return flags
+        }
+
+        /**
+         * Projects the locked 3D Scan Box expanded by [pad3dM] on every face into Wide `[w x h]`
+         * pixel bounds (+ [padPx] 2D motion margin) for zero-loss laser ROI cropping.
+         *
+         * Returns:
+         * - `1`: valid tight ROI written to [outRect4] (`[x0, y0, x1, y1]`, `< 85%` of frame area)
+         * - `0`: box is completely behind the camera or outside the frame (skip laser scan)
+         * - `-1`: box fills `>= 85%` of frame or camera is inside expanded box (use full-frame scan)
+         */
+        internal fun projectPaddedBoxBounds(
+            a: Anchor,
+            pose: RigidPose,
+            fx: Double,
+            fy: Double,
+            cx: Double,
+            cy: Double,
+            dist: DoubleArray?,
+            w: Int,
+            h: Int,
+            pad3dM: Double,
+            padPx: Int,
+            outRect4: IntArray,
+        ): Int {
+            if (fx <= 10.0 || fy <= 10.0 || w <= 0 || h <= 0 || outRect4.size < 4) return -1
+            val cosY = cos(a.yawRad)
+            val sinY = sin(a.yawRad)
+            val hx = a.halfX + pad3dM
+            val hy = a.halfY + pad3dM
+            val hz = a.halfZ + pad3dM
+
+            // If the camera optical center is inside the expanded 3D box, fall back to full frame.
+            val camPos = pose.cameraCentre()
+            val dcx = camPos[0] - a.wx
+            val dcy = camPos[1] - a.wy
+            val dcz = camPos[2] - a.wz
+            val clx = cosY * dcx + sinY * dcy
+            val cly = -sinY * dcx + cosY * dcy
+            if (kotlin.math.abs(clx) <= hx && kotlin.math.abs(cly) <= hy && kotlin.math.abs(dcz) <= hz) {
+                return -1
+            }
+
+            val camX = DoubleArray(8)
+            val camY = DoubleArray(8)
+            val camZ = DoubleArray(8)
+            for (k in 0 until 8) {
+                val lx = BOX_CORNER_SX[k] * hx
+                val ly = BOX_CORNER_SY[k] * hy
+                val lz = BOX_CORNER_SZ[k] * hz
+                val cc = pose.worldToCamera(
+                    a.wx + cosY * lx - sinY * ly,
+                    a.wy + sinY * lx + cosY * ly,
+                    a.wz + lz,
+                )
+                camX[k] = cc[0]
+                camY[k] = cc[1]
+                camZ[k] = cc[2]
+            }
+
+            val nearZ = 0.05
+            var minU = Double.POSITIVE_INFINITY
+            var minV = Double.POSITIVE_INFINITY
+            var maxU = Double.NEGATIVE_INFINITY
+            var maxV = Double.NEGATIVE_INFINITY
+            var any = false
+            val uv = DoubleArray(2)
+            for (e in 0 until 12) {
+                val ia = BOX_EDGE_A[e]
+                val ib = BOX_EDGE_B[e]
+                val za = camZ[ia]
+                val zb = camZ[ib]
+                if (!za.isFinite() || !zb.isFinite()) continue
+                val aIn = za > nearZ
+                val bIn = zb > nearZ
+                if (!aIn && !bIn) continue
+                val x0: Double; val y0: Double; val z0: Double
+                val x1: Double; val y1: Double; val z1: Double
+                if (aIn && bIn) {
+                    x0 = camX[ia]; y0 = camY[ia]; z0 = za
+                    x1 = camX[ib]; y1 = camY[ib]; z1 = zb
+                } else if (aIn) {
+                    val t = ((nearZ - za) / (zb - za)).coerceIn(0.0, 1.0)
+                    x0 = camX[ia]; y0 = camY[ia]; z0 = za
+                    x1 = camX[ia] + t * (camX[ib] - camX[ia])
+                    y1 = camY[ia] + t * (camY[ib] - camY[ia])
+                    z1 = nearZ
+                } else {
+                    val t = ((nearZ - zb) / (za - zb)).coerceIn(0.0, 1.0)
+                    x0 = camX[ib] + t * (camX[ia] - camX[ib])
+                    y0 = camY[ib] + t * (camY[ia] - camY[ib])
+                    z0 = nearZ
+                    x1 = camX[ib]; y1 = camY[ib]; z1 = zb
+                }
+                // Sample endpoints plus 3 interior points (t = 0.25, 0.5, 0.75) so radial barrel
+                // distortion bowing along long close-range 3D edges never gets clipped out of the ROI.
+                for (stepIdx in 0..4) {
+                    val t = stepIdx * 0.25
+                    val px = x0 + t * (x1 - x0)
+                    val py = y0 + t * (y1 - y0)
+                    val pz = z0 + t * (z1 - z0)
+                    projectCamPointInto(px, py, pz, fx, fy, cx, cy, dist, uv)
+                    if (uv[0].isFinite() && uv[1].isFinite()) {
+                        if (uv[0] < minU) minU = uv[0]
+                        if (uv[0] > maxU) maxU = uv[0]
+                        if (uv[1] < minV) minV = uv[1]
+                        if (uv[1] > maxV) maxV = uv[1]
+                        any = true
+                    }
+                }
+            }
+            if (!any) return 0
+            val x0 = (kotlin.math.floor(minU).toInt() - padPx).coerceIn(0, w)
+            val y0 = (kotlin.math.floor(minV).toInt() - padPx).coerceIn(0, h)
+            val x1 = (kotlin.math.ceil(maxU).toInt() + padPx).coerceIn(x0, w)
+            val y1 = (kotlin.math.ceil(maxV).toInt() + padPx).coerceIn(y0, h)
+            val rw = x1 - x0
+            val rh = y1 - y0
+            if (rw <= 8 || rh <= 8) return 0
+            val roiArea = rw.toLong() * rh.toLong()
+            val fullArea = w.toLong() * h.toLong()
+            if (roiArea * 100L >= fullArea * 85L) return -1
+            outRect4[0] = x0
+            outRect4[1] = y0
+            outRect4[2] = x1
+            outRect4[3] = y1
+            return 1
+        }
     }
 }

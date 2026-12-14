@@ -457,11 +457,10 @@ impl LaserDetector {
         self.row_peaks.resize(h, LinePeaks::default());
         self.col_peaks.resize(w, LinePeaks::default());
         INIT_LASER_RAYON.call_once(|| {
-            // Cap Rayon workers to 3 cores on the BIG cluster (inheriting es-proc's BIG affinity)
-            // so 60 Hz laser extraction runs in true 3-way parallel with 1 BIG core free for
-            // es-proc wakeup / vio-stereo and never touches vio-vis (PRIME) or Ceres (LITTLE).
+            // Match the 2 dedicated BIG_LASER cores (cpu3..4 on Fold5) 1:1 with es-proc + 1 Rayon
+            // worker so 60 Hz laser extraction runs without Rayon barrier stalls or VIO contention.
             let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(3)
+                .num_threads(2)
                 .thread_name(|i| format!("es-laser-{i}"))
                 .build_global();
         });
@@ -507,7 +506,7 @@ impl LaserDetector {
         // (catches any 1-px vertical/diagonal stripe >= 8 px tall) and every 4th chroma column
         // across all rows (catches any 1-px horizontal/diagonal stripe >= 8 px wide) using the
         // exact convex chroma inequality, producing a 64-bucket bitmask per 16-row strip (1.5 KB).
-        let use_coarse = roi.area() >= 600_000 && w >= 1920;
+        let use_coarse = roi.area() >= 150_000 && w >= 1920;
         let bucket_w = w.div_ceil(64).max(1);
         let n_strips = h.div_ceil(16);
         let mut coarse_any = true;

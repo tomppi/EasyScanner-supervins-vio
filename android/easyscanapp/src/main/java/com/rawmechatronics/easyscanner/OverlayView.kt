@@ -35,6 +35,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var targetTracker: TargetTracker3D? = null
     @Volatile var vioSurfaceCalibrator: VioSurfaceLaserCalibrator? = null
     @Volatile var showPlaneRefitMarks: Boolean = false
+    @Volatile var vioMemoryOverlay: VioMemoryOverlay? = null
+    @Volatile var showVioMemoryPoints: Boolean = false
     @Volatile var laserAfTracker: LaserAfSpotTracker? = null
     /** When true (and [showAimCrosshair] is false), draws the center "Position laser here" AF crosshair. */
     @Volatile var showLaserAfCrosshair: Boolean = false
@@ -54,21 +56,203 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var gizmoEditable: Boolean = true
     /** When true, the 3D Scan Box is locked (pure registration volume; taps cannot move it). */
     @Volatile var scanBoxLocked: Boolean = false
-    /** When true, draws a center aiming crosshair for capturing multi-view Rough Mesh points. */
+    /** When true, shows the adjustable viewfinder tracking square reserving the configured share of VIO points inside. */
+    @Volatile var trackRoiEnabled: Boolean = false
+    /** Target percentage (30..95) of VIO tracking points reserved inside the adjustable tracking box. */
+    @Volatile var trackRoiQuotaPct: Int = 70
+    /** Square center X in preview-rect normalized coordinates (`0..1`). */
+    @Volatile var trackRoiCenterX: Float = 0.5f
+    /** Square center Y in preview-rect normalized coordinates (`0..1`). */
+    @Volatile var trackRoiCenterY: Float = 0.5f
+    /** Square side length as a fraction of `min(previewW, previewH)` (`0.18..0.92`). */
+    @Volatile var trackRoiSizeFrac: Float = 0.55f
+    /** Called continuously while moving/resizing (and on first frame) with normalized Wide sensor coords `(nx0, ny0, nx1, ny1)`. */
+    var onTrackRoiLiveChanged: ((Float, Float, Float, Float) -> Unit)? = null
+    /** Called on drag release to persist `(cx, cy, sizeFrac)` plus mapped Wide sensor coords `(nx0, ny0, nx1, ny1)`. */
+    var onTrackRoiCommit: ((Float, Float, Float, Float, Float, Float, Float) -> Unit)? = null
+
+    fun setTrackRoiConfig(
+        enabled: Boolean,
+        cx: Float,
+        cy: Float,
+        sizeFrac: Float,
+    ) {
+        trackRoiEnabled = enabled
+        trackRoiCenterX = cx.coerceIn(0.05f, 0.95f)
+        trackRoiCyClamp(cy)
+        trackRoiSizeFrac = sizeFrac.coerceIn(TRACK_ROI_MIN_SIZE_FRAC, TRACK_ROI_MAX_SIZE_FRAC)
+        roiNeedSyncPush = enabled
+        if (!enabled) {
+            roiDragMode = ROI_DRAG_NONE
+            trackRoiScreenRect.setEmpty()
+            trackRoiPillRect.setEmpty()
+        }
+        postInvalidateOnAnimation()
+    }
+
+    private fun trackRoiCyClamp(cy: Float) {
+        trackRoiCenterY = cy.coerceIn(0.05f, 0.95f)
+    }
+
+    /** Forces the next frame (or immediate call if frame bounds are known) to re-push Wide norm ROI to VIO. */
+    fun requestTrackRoiSync() {
+        roiNeedSyncPush = trackRoiEnabled
+        if (trackRoiEnabled && !previewScreenRect.isEmpty && lastFrameW > 0f && lastFrameH > 0f) {
+            updateTrackRoiScreenRect()
+            if (computeTrackRoiWideNorm(roiWideNormBuf)) {
+                pushTrackRoiWideNormIfNeeded(force = true)
+            }
+        }
+        postInvalidateOnAnimation()
+    }
+    /** When true, draws a center aiming crosshair for legacy center-crop 3D Scan Box capture. */
     @Volatile var showAimCrosshair: Boolean = false
-    /** True while Rough Mesh is actively auto-streaming views as the user orbits. */
-    @Volatile var aimStreaming: Boolean = false
-    /** Number of Rough Mesh views captured so far (`0..aimViewTarget`). */
+    /** True while foreground masking is running for a 2-Angle 3D Box capture. */
+    @Volatile var aimBoxBusy: Boolean = false
+    /** Number of 2-Angle 3D Box views captured so far (`0` = aim Long 1/2, `1` = aim Wide 2/2). */
     @Volatile var aimViewCount: Int = 0
-    /** Target number of views for Rough Mesh capture. */
-    @Volatile var aimViewTarget: Int = RoughMeshBuilder.STREAM_MAX_VIEWS
-    /** Horizontal orbit coverage in degrees (`0..360`). */
-    @Volatile var aimCoverageDeg: Int = 0
+    /** Active FastSAM-S tap-mask preview drawn over the viewfinder while creating a 2-angle 3D Box. */
+    data class AutoBoxMaskOverlay(
+        val seq: Long,
+        val viewMask: TwoViewAutoBox.ViewMask,
+        val stats: TwoViewAutoBox.MaskStats,
+        val tapNormU: Float,
+        val tapNormV: Float,
+        val label: String,
+        val isSecondView: Boolean,
+        val previewAnchor: TargetTracker3D.Anchor? = null,
+        val expiresAtUptimeMs: Long = 0L,
+        val clearOnMove: Boolean = false,
+    )
+    /** When true, viewfinder taps directly mask the tapped object for 2-Angle 3D Scan Box creation. */
+    @Volatile var autoBoxTapModeActive: Boolean = false
+    /** Optional top-center viewfinder prompt shown during tap-to-mask 2-Angle 3D Box creation. */
+    @Volatile var autoBoxPromptText: String? = null
+    /** Active FastSAM-S mask silhouette (and optional 3D box preview on view 2/2) shown while masking. */
+    @Volatile var autoBoxMaskOverlay: AutoBoxMaskOverlay? = null
+    /** Tap callback while [autoBoxTapModeActive] is true: normalized Wide sensor `(nu, nv)` in `[0..1]`. */
+    var onAutoBoxMaskTap: ((Float, Float) -> Unit)? = null
+    private var autoBoxMaskBmp: Bitmap? = null
+    private var autoBoxMaskPixels = IntArray(0)
+    private var autoBoxMaskLastSeq = -1L
+    private val autoBoxMaskDstRect = RectF()
+    private val autoBoxBadgePts = FloatArray(8)
+    private val autoBoxTapPtBuf = FloatArray(2)
+    private val autoBoxMaskBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    private val autoBoxPromptRect = RectF()
+    private var autoBoxTapScreenX = -1f
+    private var autoBoxTapScreenY = -1f
+    private var autoBoxTapAtMs = 0L
+    /** Live 60 Hz IMU-propagated Wide pose provider for zero-lag 3D Scan Box reprojection. */
+    @Volatile var liveBoxPoseProvider: ((DoubleArray, DoubleArray, IntArray) -> RigidPose?)? = null
+    private val liveBoxK4 = DoubleArray(4)
+    private val liveBoxDist5 = DoubleArray(5)
+    private val liveBoxWH2 = IntArray(2)
+    private val liveBoxCorners16 = FloatArray(16)
+    private val liveBoxEdges48 = FloatArray(48)
+    private val liveBoxEdgeIsTop12 = BooleanArray(12)
+    private val liveBoxGizmo12 = FloatArray(12)
+    private val liveBoxGizmoLens3 = FloatArray(3)
 
     private val m = Matrix()
     private val invM = Matrix()
     private val tapBuf = FloatArray(2)
+    private val previewScreenRect = RectF()
+    private var lastFrameW = 0f
+    private var lastFrameH = 0f
+    private val trackRoiScreenRect = RectF()
+    private val trackRoiPillRect = RectF()
+    private val roiCornerPtsBuf = FloatArray(4)
+    private val roiWideNormBuf = FloatArray(4)
+    private val lastPushedRoiWideNorm = FloatArray(4) { Float.NaN }
+    private var roiNeedSyncPush = false
+    private var roiDragMode = ROI_DRAG_NONE
+    private var roiAnchorX = 0f
+    private var roiAnchorY = 0f
+    private var roiMoveStartLeft = 0f
+    private var roiMoveStartTop = 0f
+    private var roiMoveSide = 0f
     private val dp = resources.displayMetrics.density
+
+    private val autoBoxTapRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * dp
+    }
+    private val autoBoxTapDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val autoBoxPromptBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(218, 8, 13, 24)
+        style = Paint.Style.FILL
+    }
+    private val autoBoxPromptBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * dp
+    }
+    private val autoBoxPromptTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(241, 245, 249)
+        textSize = 12f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+
+    // Hoisted adjustable 70%+ Tracking ROI square paints (zero per-frame allocs).
+    private val roiFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(18, 56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    private val roiDashHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(165, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.4f * dp
+    }
+    private val roiDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.7f * dp
+        pathEffect = DashPathEffect(floatArrayOf(8f * dp, 5f * dp), 0f)
+    }
+    private val roiBracketHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeWidth = 5.2f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val roiBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.0f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val roiHandleHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 6, 10, 18)
+        style = Paint.Style.FILL
+    }
+    private val roiHandleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    private val roiHandleRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
+    }
+    private val roiPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 8, 12, 22)
+        style = Paint.Style.FILL
+    }
+    private val roiPillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * dp
+    }
+    private val roiPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(241, 245, 249)
+        textSize = 9.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
 
     private fun stroke(color: Int, widthDp: Float, round: Boolean = false) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color
@@ -131,22 +315,42 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private val uwPipClipPath = Path()
     private var uwPipExpanded = false
     private val rotTmp = FloatArray(2)
-    private val spDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(0, 255, 190)
-        style = Paint.Style.FILL
+    // Hoisted single-batch GPU point draw for live RaCo/LightGlue keypoints (up to 800 pts, 1 drawPoints call, 0 GC).
+    private var spPtsBuf = FloatArray(1600)
+    private val spDotPaint = Paint().apply {
+        color = Color.argb(235, 0, 255, 190)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
     }
     private val refitHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(185, 6, 10, 18)
         style = Paint.Style.FILL
     }
+    private val refitHaloPtPaint = Paint().apply {
+        color = Color.argb(185, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
     private val refitSurfacePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(34, 229, 139)
         style = Paint.Style.FILL
+    }
+    private val refitSurfacePtPaint = Paint().apply {
+        color = Color.rgb(34, 229, 139)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
     }
     private val refitOffPlanePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(190, 245, 158, 11)
         style = Paint.Style.FILL
     }
+    private val refitOffPlanePtPaint = Paint().apply {
+        color = Color.argb(190, 245, 158, 11)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private var refitOffBuf = FloatArray(512)
+    private var refitInBuf = FloatArray(512)
     private val refitAnchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(56, 189, 248)
         style = Paint.Style.STROKE
@@ -194,6 +398,37 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     private val refitBinRect = RectF()
     private val refitPtBuf = FloatArray(2)
     private val refitDiamondPath = Path()
+
+    // Hoisted 60 Hz 3D VIO memory-point paints (single batch Canvas.drawPoints per tier, zero GC).
+    private val memBgPaint = Paint().apply {
+        color = Color.argb(115, 96, 165, 250) // subtle translucent blue: memorized background/desk (fast point sprites)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.SQUARE
+    }
+    private val memHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(185, 6, 10, 18)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val memObjPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 0, 229, 255) // electric cyan: memorized 3D points on model
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val memActivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(245, 34, 229, 139) // emerald green: active-window 3D points
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val memRelockPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(250, 204, 21) // vivid gold: memorized points actively re-locking (↻)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val memLegendDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val memLegendRect = RectF()
 
     // Hoisted Live Laser AF center-spot crosshair paints & scratch buffers (zero per-frame allocs).
     private val laserAfPtBuf = FloatArray(2)
@@ -463,7 +698,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     270 -> m.postTranslate(0f, fw)
                 }
                 m.postScale(s, s)
-                m.postTranslate((width - rw * s) / 2f, (height - rh * s) / 2f)
+                val ox = (width - rw * s) / 2f
+                val oy = (height - rh * s) / 2f
+                m.postTranslate(ox, oy)
+                previewScreenRect.set(ox, oy, ox + rw * s, oy + rh * s)
+                lastFrameW = fw
+                lastFrameH = fh
 
                 canvas.save()
                 canvas.concat(m)
@@ -484,18 +724,34 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
                 val tt = targetTracker
                 val tu = tt?.latest
-                if (tt != null && tu != null && tu.locked && tu.visible) {
+                if (tt != null && tu != null && tu.locked && (tu.visible || (tu.anchored3D && tt.anchor != null))) {
                     drawTrackedTarget(canvas, tu, tt.followFocusEnabled)
                 } else {
                     gizmoScreenValid = false
                     activeGizmoAxis = -1
                 }
 
+                val maskOv = autoBoxMaskOverlay
+                if (maskOv != null) {
+                    val expired = maskOv.expiresAtUptimeMs > 0L && SystemClock.uptimeMillis() > maskOv.expiresAtUptimeMs
+                    val staleOutsideTapMode = maskOv.expiresAtUptimeMs == 0L && (!autoBoxTapModeActive || tt?.isLocked == true)
+                    val movedAway = if (!expired && !staleOutsideTapMode && maskOv.clearOnMove) {
+                        hasCameraMovedPastMask(maskOv.viewMask.pose)
+                    } else false
+                    if (expired || staleOutsideTapMode || movedAway) {
+                        autoBoxMaskOverlay = null
+                    } else {
+                        drawAutoBoxMaskPreview(canvas, fw, fh, maskOv)
+                    }
+                }
+
                 if (showAimCrosshair) {
                     drawAimCrosshair(canvas, fw, fh)
-                } else if (showLaserAfCrosshair) {
+                } else if (showLaserAfCrosshair && !autoBoxTapModeActive) {
                     drawLaserAfTarget(canvas)
                 }
+                drawAutoBoxTapRipple(canvas)
+                drawAutoBoxPromptBanner(canvas)
 
                 if (showPlaneRefitMarks) {
                     val ov = vioSurfaceCalibrator?.lastOverlay
@@ -504,26 +760,54 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     } else {
                         drawPlaneRefitWaitingPill(canvas)
                     }
+                } else if (showVioMemoryPoints) {
+                    val mov = vioMemoryOverlay?.latest
+                    if (mov != null) {
+                        drawVioMemoryPoints(canvas, mov, s)
+                    }
                 }
 
                 val vs = vio
                 if (vs != null) {
                     val kp = vs.lastKp
                     if (vs.spOverlay && kp != null) {
-                        canvas.save()
-                        canvas.concat(m)
-                        val sx = fw / 640f
-                        val sy = fh / 480f
-                        val dotRadius = 2.5f * dp / s
-                        var i = 0
-                        while (i + 1 < kp.size) {
-                            canvas.drawCircle(kp[i] * sx, kp[i + 1] * sy, dotRadius, spDotPaint)
-                            i += 2
+                        val nPts = kp.size / 2
+                        if (nPts > 0) {
+                            val n2 = nPts * 2
+                            if (spPtsBuf.size < n2) spPtsBuf = FloatArray(n2)
+                            val sx = fw / 640f
+                            val sy = fh / 480f
+                            val buf = spPtsBuf
+                            var i = 0
+                            while (i < n2) {
+                                buf[i] = kp[i] * sx
+                                buf[i + 1] = kp[i + 1] * sy
+                                i += 2
+                            }
+                            val invS = if (s > 1e-4f) 1f / s else 1f
+                            val dense = nPts > 350
+                            spDotPaint.isAntiAlias = !dense
+                            spDotPaint.alpha = if (dense) 205 else 240
+                            spDotPaint.strokeWidth = (if (dense) 3.4f else 4.8f) * dp * invS
+                            canvas.save()
+                            canvas.concat(m)
+                            canvas.drawPoints(buf, 0, n2, spDotPaint)
+                            canvas.restore()
                         }
-                        canvas.restore()
                     }
                 }
+
+                // Legacy 2D square is suppressed whenever the 3D Scan Box or 2-angle tap-masking is active.
+                if (trackRoiEnabled && rigDualPreview == null && targetTracker?.isLocked != true && !autoBoxTapModeActive) {
+                    drawTrackRoiSquare(canvas, labelPrefix = "TRACK ${trackRoiQuotaPct.coerceIn(30, 95)}%+")
+                } else {
+                    trackRoiScreenRect.setEmpty()
+                    trackRoiPillRect.setEmpty()
+                }
             }
+        } else if (trackRoiEnabled && rigDualPreview == null && width > 0 && height > 0) {
+            previewScreenRect.set(0f, 0f, width.toFloat(), height.toFloat())
+            drawTrackRoiSquare(canvas, labelPrefix = "TRACK ${trackRoiQuotaPct.coerceIn(30, 95)}%+")
         }
 
         val dual = rigDualPreview
@@ -588,38 +872,30 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             i++
         }
 
-        // 2. Off-plane VIO 3D landmarks (dim amber dots).
+        // 2. Off-plane VIO 3D landmarks (dim amber dots, single batched drawPoints).
         val offPx = ov.offPlanePx
-        val offN = ov.offPlaneCount
-        val offHaloR = 3.2f * dp
-        val offR = 2.1f * dp
-        i = 0
-        while (i < offN && i * 2 + 1 < offPx.size) {
-            refitPtBuf[0] = offPx[i * 2]
-            refitPtBuf[1] = offPx[i * 2 + 1]
-            m.mapPoints(refitPtBuf)
-            val sx = refitPtBuf[0]
-            val sy = refitPtBuf[1]
-            canvas.drawCircle(sx, sy, offHaloR, refitHaloPaint)
-            canvas.drawCircle(sx, sy, offR, refitOffPlanePaint)
-            i++
+        val offN = min(ov.offPlaneCount, offPx.size / 2)
+        if (offN > 0) {
+            val n2 = offN * 2
+            if (refitOffBuf.size < n2) refitOffBuf = FloatArray(n2)
+            m.mapPoints(refitOffBuf, 0, offPx, 0, offN)
+            refitHaloPtPaint.strokeWidth = 6.4f * dp
+            canvas.drawPoints(refitOffBuf, 0, n2, refitHaloPtPaint)
+            refitOffPlanePtPaint.strokeWidth = 4.2f * dp
+            canvas.drawPoints(refitOffBuf, 0, n2, refitOffPlanePtPaint)
         }
 
-        // 3. Flat-surface VIO 3D inlier landmarks (bright emerald circles on top).
+        // 3. Flat-surface VIO 3D inlier landmarks (bright emerald dots on top, single batched drawPoints).
         val inPx = ov.surfaceInlierPx
-        val inN = ov.surfaceInlierCount
-        val inHaloR = 5.0f * dp
-        val inR = 3.5f * dp
-        i = 0
-        while (i < inN && i * 2 + 1 < inPx.size) {
-            refitPtBuf[0] = inPx[i * 2]
-            refitPtBuf[1] = inPx[i * 2 + 1]
-            m.mapPoints(refitPtBuf)
-            val sx = refitPtBuf[0]
-            val sy = refitPtBuf[1]
-            canvas.drawCircle(sx, sy, inHaloR, refitHaloPaint)
-            canvas.drawCircle(sx, sy, inR, refitSurfacePaint)
-            i++
+        val inN = min(ov.surfaceInlierCount, inPx.size / 2)
+        if (inN > 0) {
+            val n2 = inN * 2
+            if (refitInBuf.size < n2) refitInBuf = FloatArray(n2)
+            m.mapPoints(refitInBuf, 0, inPx, 0, inN)
+            refitHaloPtPaint.strokeWidth = 10.0f * dp
+            canvas.drawPoints(refitInBuf, 0, n2, refitHaloPtPaint)
+            refitSurfacePtPaint.strokeWidth = 7.0f * dp
+            canvas.drawPoints(refitInBuf, 0, n2, refitSurfacePtPaint)
         }
 
         // 4. Compact diagnostic & depth-bin coverage HUD card near bottom-left of preview.
@@ -814,6 +1090,152 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         canvas.drawCircle(cx + 3f * dp, cy, 2.3f * dp, refitOffPlanePaint)
         cx += 8f * dp
         canvas.drawText("off ${ov.offPlaneCount}", cx, textY2, refitLegendSubPaint)
+    }
+
+    /**
+     * Draws ALL active & memorized `PersistentVioMap` 3D points projected at 60 Hz onto the live
+     * model preview (single native Skia `drawPoints` batch per tier, zero per-frame allocations)
+     * plus a compact bottom-left memory & pre-scan status card.
+     */
+    private fun drawVioMemoryPoints(canvas: Canvas, mov: VioMemoryOverlay.FrameSnapshot, scale: Float) {
+        val invS = if (scale > 1e-4f) 1f / scale else 1f
+        val bgN = mov.memBgCount
+        val objN = mov.memObjCount
+        val actN = mov.activeCount
+        val relN = mov.relockCount
+
+        if (bgN > 0 || objN > 0 || actN > 0 || relN > 0) {
+            val denseObj = objN > 500
+            canvas.save()
+            canvas.concat(m)
+            if (bgN > 0) {
+                memBgPaint.strokeWidth = (if (bgN > 600) 2.6f else 3.2f) * dp * invS
+                canvas.drawPoints(mov.memBgPx, 0, bgN * 2, memBgPaint)
+            }
+            if (objN > 0) {
+                if (!denseObj) {
+                    memHaloPaint.strokeWidth = 6.0f * dp * invS
+                    canvas.drawPoints(mov.memObjPx, 0, objN * 2, memHaloPaint)
+                }
+                memObjPaint.isAntiAlias = !denseObj
+                memObjPaint.strokeWidth = (if (denseObj) 3.4f else 4.0f) * dp * invS
+                canvas.drawPoints(mov.memObjPx, 0, objN * 2, memObjPaint)
+            }
+            if (actN > 0) {
+                val denseAct = actN > 450
+                if (!denseAct) {
+                    memHaloPaint.strokeWidth = 6.6f * dp * invS
+                    canvas.drawPoints(mov.activePx, 0, actN * 2, memHaloPaint)
+                }
+                memActivePaint.isAntiAlias = !denseAct
+                memActivePaint.strokeWidth = (if (denseAct) 3.8f else 4.6f) * dp * invS
+                canvas.drawPoints(mov.activePx, 0, actN * 2, memActivePaint)
+            }
+            if (relN > 0) {
+                memHaloPaint.strokeWidth = 8.4f * dp * invS
+                canvas.drawPoints(mov.relockPx, 0, relN * 2, memHaloPaint)
+                memRelockPaint.strokeWidth = 6.0f * dp * invS
+                canvas.drawPoints(mov.relockPx, 0, relN * 2, memRelockPaint)
+            }
+            canvas.restore()
+        }
+
+        // Skip bottom-left legend pill when calibration/splat dome guides own that corner.
+        if (domeGuide != null || splatDomeGuide != null) return
+
+        val padH = 10f * dp
+        val padV = 7f * dp
+        val rowGap = 13.5f * dp
+        val v = vio
+        val line1: String
+        val line2Hint: String?
+        val accentColor: Int
+        if (!mov.vioInitialized) {
+            line1 = when {
+                v == null || !v.tracking -> "VIO Points ON · Tap PRE-VIO to map model"
+                else -> "Pre-scan VIO warming up — hold still, then move gently"
+            }
+            line2Hint = "Laser stays live for focus/scale · 0 scan pts saved until Start"
+            accentColor = Color.rgb(251, 191, 36)
+        } else {
+            val prefix = when {
+                mov.baLocked -> "BA-LOCK MAP"
+                mov.preScanActive -> "PRE-SCAN VIO"
+                else -> "VIO MAP"
+            }
+            val loopPart = if (mov.loopClosures > 0) " · ${mov.loopClosures} loops" else ""
+            line1 = "$prefix · ${mov.totalMapPts} pts (${mov.frozenMapPts} mem · ${mov.loopAnchors} KFs$loopPart)"
+            line2Hint = when {
+                mov.baLocked && mov.preScanActive ->
+                    "Zero-drift 3D jig locked — tap Start laser scan"
+                mov.preScanActive && mov.loopAnchors >= 6 ->
+                    "Ready: tap LOCK to freeze 3D points (or Start laser to auto-lock)"
+                mov.preScanActive ->
+                    "Orbit 360° to capture points on all sides → tap LOCK"
+                else -> null
+            }
+            accentColor = when {
+                mov.baLocked -> Color.rgb(34, 229, 139)
+                mov.preScanActive -> Color.rgb(0, 229, 255)
+                else -> Color.rgb(56, 189, 248)
+            }
+        }
+
+        val visMem = objN + bgN
+        val sLive = "live $actN"
+        val sMem = "mem $visMem"
+        val sRel = "re-lock $relN"
+        val legendRowW = if (mov.vioInitialized) {
+            3f * (9.5f * dp) + 2f * (10f * dp) +
+                refitLegendSubPaint.measureText(sLive) +
+                refitLegendSubPaint.measureText(sMem) +
+                refitLegendSubPaint.measureText(sRel)
+        } else 0f
+        val w1 = refitLegendTitlePaint.measureText(line1)
+        val wHint = if (line2Hint != null) refitLegendHintPaint.measureText(line2Hint) else 0f
+        val boxW = (maxOf(w1, legendRowW, wHint) + padH * 2f).coerceAtMost(width - 24f * dp)
+        val rows = 1 + (if (mov.vioInitialized) 1 else 0) + (if (line2Hint != null) 1 else 0)
+        val boxH = padV * 2f + 11f * dp + (rows - 1) * rowGap + 2f * dp
+        val left = 12f * dp
+        val bottom = height - 12f * dp
+        memLegendRect.set(left, bottom - boxH, left + boxW, bottom)
+        refitLegendBorderPaint.color = accentColor
+        canvas.drawRoundRect(memLegendRect, 8f * dp, 8f * dp, refitLegendBgPaint)
+        canvas.drawRoundRect(memLegendRect, 8f * dp, 8f * dp, refitLegendBorderPaint)
+
+        var yCursor = memLegendRect.top + padV + 9.5f * dp
+        canvas.drawText(line1, memLegendRect.left + padH, yCursor, refitLegendTitlePaint)
+
+        if (mov.vioInitialized) {
+            yCursor += rowGap
+            val cy = yCursor - 3.2f * dp
+            var cx = memLegendRect.left + padH
+            memLegendDotPaint.color = Color.rgb(34, 229, 139)
+            canvas.drawCircle(cx + 3.2f * dp, cy, 3.0f * dp, memLegendDotPaint)
+            cx += 9.5f * dp
+            canvas.drawText(sLive, cx, yCursor, refitLegendSubPaint)
+            cx += refitLegendSubPaint.measureText(sLive) + 10f * dp
+
+            memLegendDotPaint.color = Color.rgb(0, 229, 255)
+            canvas.drawCircle(cx + 3.2f * dp, cy, 3.0f * dp, memLegendDotPaint)
+            cx += 9.5f * dp
+            canvas.drawText(sMem, cx, yCursor, refitLegendSubPaint)
+            cx += refitLegendSubPaint.measureText(sMem) + 10f * dp
+
+            memLegendDotPaint.color = Color.rgb(250, 204, 21)
+            canvas.drawCircle(cx + 3.2f * dp, cy, 3.4f * dp, memLegendDotPaint)
+            cx += 9.5f * dp
+            canvas.drawText(sRel, cx, yCursor, refitLegendSubPaint)
+        }
+        if (line2Hint != null) {
+            yCursor += rowGap
+            refitLegendHintPaint.color = if (mov.preScanActive && mov.vioInitialized) {
+                Color.rgb(34, 229, 139)
+            } else {
+                Color.rgb(251, 191, 36)
+            }
+            canvas.drawText(line2Hint, memLegendRect.left + padH, yCursor, refitLegendHintPaint)
+        }
     }
 
     /** Shown on the preview while SuperVINS VIO is starting/initializing for plane refitting. */
@@ -1371,6 +1793,27 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 postInvalidateOnAnimation()
                 return true
             }
+            // While 2-Angle tap-to-mask mode is armed, tapping directly on the object in the viewfinder
+            // immediately masks that object with FastSAM-S (takes priority over box gizmos / ROI / minimap).
+            // Consume ALL touches in tap-to-mask mode so letterbox border taps or busy taps never fall
+            // through to tap-to-place or gizmo drags.
+            if (autoBoxTapModeActive && onAutoBoxMaskTap != null) {
+                if (!aimBoxBusy && (previewScreenRect.isEmpty || previewScreenRect.contains(e.x, e.y))) {
+                    previewTapPending = true
+                    previewPinchActive = false
+                    activePointerId = e.getPointerId(0)
+                    dragging = false
+                    pinch = false
+                    downX = e.x
+                    downY = e.y
+                    downTime = e.eventTime
+                } else {
+                    previewTapPending = false
+                    previewPinchActive = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                }
+                return true
+            }
             // Offer touch to the 3D XYZ handle dots FIRST so dragging an axis dot never gets
             // stolen by tap-to-place or pinch!
             val hitAxis = hitGizmoAxis(e.x, e.y)
@@ -1407,6 +1850,35 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 if (gizmoHoldStill) {
                     postDelayed(gizmoHoldRunnable, GIZMO_RESIZE_HOLD_MS)
                 }
+                postInvalidateOnAnimation()
+                return true
+            }
+            // Offer touch to the adjustable 70%+ Tracking ROI square (4 corner resize handles, top pill, or border move)
+            // before minimap or tap-to-place so resizing/moving the square is effortless while center taps still pass through.
+            val roiHit = hitTrackRoi(e.x, e.y)
+            if (roiHit != ROI_DRAG_NONE) {
+                roiDragMode = roiHit
+                activePointerId = e.getPointerId(0)
+                downX = e.x
+                downY = e.y
+                lastX = e.x
+                lastY = e.y
+                when (roiHit) {
+                    ROI_DRAG_TL -> { roiAnchorX = trackRoiScreenRect.right; roiAnchorY = trackRoiScreenRect.bottom }
+                    ROI_DRAG_TR -> { roiAnchorX = trackRoiScreenRect.left; roiAnchorY = trackRoiScreenRect.bottom }
+                    ROI_DRAG_BR -> { roiAnchorX = trackRoiScreenRect.left; roiAnchorY = trackRoiScreenRect.top }
+                    ROI_DRAG_BL -> { roiAnchorX = trackRoiScreenRect.right; roiAnchorY = trackRoiScreenRect.top }
+                    ROI_DRAG_MOVE -> {
+                        roiMoveStartLeft = trackRoiScreenRect.left
+                        roiMoveStartTop = trackRoiScreenRect.top
+                        roiMoveSide = trackRoiScreenRect.width()
+                    }
+                }
+                previewTapPending = false
+                previewPinchActive = false
+                dragging = false
+                pinch = false
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 postInvalidateOnAnimation()
                 return true
             }
@@ -1496,6 +1968,74 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
             return true
         }
+        if (roiDragMode != ROI_DRAG_NONE) {
+            val pr = if (!previewScreenRect.isEmpty) previewScreenRect else RectF(0f, 0f, width.toFloat(), height.toFloat())
+            val pw = pr.width().coerceAtLeast(1f)
+            val ph = pr.height().coerceAtLeast(1f)
+            val minDim = min(pw, ph)
+            val minSide = minDim * TRACK_ROI_MIN_SIZE_FRAC
+            val maxSide = minDim * TRACK_ROI_MAX_SIZE_FRAC
+            when (e.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val idx = e.findPointerIndex(activePointerId)
+                    if (idx < 0) return true
+                    val px = e.getX(idx)
+                    val py = e.getY(idx)
+                    if (roiDragMode == ROI_DRAG_MOVE) {
+                        val side = roiMoveSide.coerceIn(minSide, maxSide)
+                        val nl = (roiMoveStartLeft + (px - downX)).coerceIn(pr.left, (pr.right - side).coerceAtLeast(pr.left))
+                        val nt = (roiMoveStartTop + (py - downY)).coerceIn(pr.top, (pr.bottom - side).coerceAtLeast(pr.top))
+                        trackRoiScreenRect.set(nl, nt, nl + side, nt + side)
+                        trackRoiCenterX = ((nl + side * 0.5f - pr.left) / pw).coerceIn(0f, 1f)
+                        trackRoiCenterY = ((nt + side * 0.5f - pr.top) / ph).coerceIn(0f, 1f)
+                    } else {
+                        val rawSide = when (roiDragMode) {
+                            ROI_DRAG_TL -> maxOf(roiAnchorX - px, roiAnchorY - py)
+                            ROI_DRAG_TR -> maxOf(px - roiAnchorX, roiAnchorY - py)
+                            ROI_DRAG_BR -> maxOf(px - roiAnchorX, py - roiAnchorY)
+                            else -> maxOf(roiAnchorX - px, py - roiAnchorY) // ROI_DRAG_BL
+                        }
+                        val side = rawSide.coerceIn(minSide, maxSide)
+                        var nl = when (roiDragMode) {
+                            ROI_DRAG_TL, ROI_DRAG_BL -> roiAnchorX - side
+                            else -> roiAnchorX
+                        }
+                        var nt = when (roiDragMode) {
+                            ROI_DRAG_TL, ROI_DRAG_TR -> roiAnchorY - side
+                            else -> roiAnchorY
+                        }
+                        nl = nl.coerceIn(pr.left, (pr.right - side).coerceAtLeast(pr.left))
+                        nt = nt.coerceIn(pr.top, (pr.bottom - side).coerceAtLeast(pr.top))
+                        trackRoiScreenRect.set(nl, nt, nl + side, nt + side)
+                        trackRoiCenterX = ((nl + side * 0.5f - pr.left) / pw).coerceIn(0f, 1f)
+                        trackRoiCenterY = ((nt + side * 0.5f - pr.top) / ph).coerceIn(0f, 1f)
+                        trackRoiSizeFrac = (side / minDim).coerceIn(TRACK_ROI_MIN_SIZE_FRAC, TRACK_ROI_MAX_SIZE_FRAC)
+                    }
+                    if (computeTrackRoiWideNorm(roiWideNormBuf)) {
+                        pushTrackRoiWideNormIfNeeded(force = false)
+                    }
+                    postInvalidateOnAnimation()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    roiDragMode = ROI_DRAG_NONE
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    if (computeTrackRoiWideNorm(roiWideNormBuf)) {
+                        pushTrackRoiWideNormIfNeeded(force = true)
+                        onTrackRoiCommit?.invoke(
+                            trackRoiCenterX,
+                            trackRoiCenterY,
+                            trackRoiSizeFrac,
+                            roiWideNormBuf[0],
+                            roiWideNormBuf[1],
+                            roiWideNormBuf[2],
+                            roiWideNormBuf[3],
+                        )
+                    }
+                    postInvalidateOnAnimation()
+                }
+            }
+            return true
+        }
         if (previewTapPending || previewPinchActive) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1538,25 +2078,42 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     previewTapPending = false
                     previewPinchActive = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
-                    if (wasTap && dt < 320 && moved < 18f * dp) {
-                        val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
-                            hypot(upX - lastPreviewTapX, upY - lastPreviewTapY) < 48f * dp
-                        if (isDouble && targetTracker?.isLocked == true && onPreviewDoubleTap != null) {
-                            lastPreviewTapTime = 0L
-                            onPreviewDoubleTap?.invoke()
-                        } else {
-                            lastPreviewTapTime = e.eventTime
-                            lastPreviewTapX = upX
-                            lastPreviewTapY = upY
-                            if (onPreviewTap != null && m.invert(invM)) {
+                    if (wasTap && dt < 360 && moved < 22f * dp) {
+                        if (autoBoxTapModeActive && onAutoBoxMaskTap != null) {
+                            if (!aimBoxBusy && lastFrameW > 0f && lastFrameH > 0f && m.invert(invM)) {
                                 tapBuf[0] = upX
                                 tapBuf[1] = upY
                                 invM.mapPoints(tapBuf)
-                                onPreviewTap?.invoke(tapBuf[0], tapBuf[1])
+                                val nu = (tapBuf[0] / lastFrameW).coerceIn(0.01f, 0.99f)
+                                val nv = (tapBuf[1] / lastFrameH).coerceIn(0.01f, 0.99f)
+                                autoBoxTapScreenX = upX
+                                autoBoxTapScreenY = upY
+                                autoBoxTapAtMs = SystemClock.uptimeMillis()
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                onAutoBoxMaskTap?.invoke(nu, nv)
                             }
+                            performClick()
+                            postInvalidateOnAnimation()
+                        } else if (dt < 320 && moved < 18f * dp) {
+                            val isDouble = e.eventTime - lastPreviewTapTime < 340 &&
+                                hypot(upX - lastPreviewTapX, upY - lastPreviewTapY) < 48f * dp
+                            if (isDouble && targetTracker?.isLocked == true && onPreviewDoubleTap != null) {
+                                lastPreviewTapTime = 0L
+                                onPreviewDoubleTap?.invoke()
+                            } else {
+                                lastPreviewTapTime = e.eventTime
+                                lastPreviewTapX = upX
+                                lastPreviewTapY = upY
+                                if (onPreviewTap != null && m.invert(invM)) {
+                                    tapBuf[0] = upX
+                                    tapBuf[1] = upY
+                                    invM.mapPoints(tapBuf)
+                                    onPreviewTap?.invoke(tapBuf[0], tapBuf[1])
+                                }
+                            }
+                            performClick()
+                            postInvalidateOnAnimation()
                         }
-                        performClick()
-                        postInvalidateOnAnimation()
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -1774,6 +2331,236 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         textAlign = Paint.Align.CENTER
     }
 
+    /** Returns true if the live camera pose has rotated > 3.0° or translated > 1.5 cm from [capPose]. */
+    private fun hasCameraMovedPastMask(capPose: RigidPose): Boolean {
+        val livePose = liveBoxPoseProvider?.invoke(liveBoxK4, liveBoxDist5, liveBoxWH2) ?: return false
+        val r0 = capPose.r
+        val r1 = livePose.r
+        val t0 = capPose.t
+        val t1 = livePose.t
+        var trace = 0.0
+        for (i in 0 until 9) trace += r0[i] * r1[i]
+        if (trace < 2.99726) return true  // > 3.0 deg rotation (1 + 2*cos(3°))
+        val c0x = -(r0[0] * t0[0] + r0[3] * t0[1] + r0[6] * t0[2])
+        val c0y = -(r0[1] * t0[0] + r0[4] * t0[1] + r0[7] * t0[2])
+        val c0z = -(r0[2] * t0[0] + r0[5] * t0[1] + r0[8] * t0[2])
+        val c1x = -(r1[0] * t1[0] + r1[3] * t1[1] + r1[6] * t1[2])
+        val c1y = -(r1[1] * t1[0] + r1[4] * t1[1] + r1[7] * t1[2])
+        val c1z = -(r1[2] * t1[0] + r1[5] * t1[1] + r1[8] * t1[2])
+        val dx = c1x - c0x
+        val dy = c1y - c0y
+        val dz = c1z - c0z
+        return (dx * dx + dy * dy + dz * dz) > (0.015 * 0.015)  // > 1.5 cm translation
+    }
+
+    private fun drawAutoBoxMaskPreview(
+        canvas: Canvas,
+        fw: Float,
+        fh: Float,
+        ov: AutoBoxMaskOverlay,
+    ) {
+        val vm = ov.viewMask
+        val mw = vm.maskW
+        val mh = vm.maskH
+        val mask = vm.mask
+        if (mw <= 0 || mh <= 0 || mask.size < mw * mh) return
+
+        // Rebuild the crisp ARGB silhouette bitmap ONLY when a new FastSAM mask arrives (0 per-frame allocs).
+        if (ov.seq != autoBoxMaskLastSeq || autoBoxMaskBmp == null ||
+            autoBoxMaskBmp?.width != mw || autoBoxMaskBmp?.height != mh
+        ) {
+            autoBoxMaskLastSeq = ov.seq
+            val nPx = mw * mh
+            if (autoBoxMaskPixels.size != nPx) autoBoxMaskPixels = IntArray(nPx)
+            val fillCol = if (ov.isSecondView) Color.argb(96, 56, 189, 248) else Color.argb(96, 34, 229, 139)
+            val edgeCol = if (ov.isSecondView) Color.argb(248, 186, 230, 253) else Color.argb(248, 167, 243, 208)
+            val px = autoBoxMaskPixels
+            var idx = 0
+            for (y in 0 until mh) {
+                val upOff = (y - 1) * mw
+                val dnOff = (y + 1) * mw
+                for (x in 0 until mw) {
+                    if ((mask[idx].toInt() and 0xFF) < 128) {
+                        px[idx] = 0
+                    } else {
+                        val isEdge = x <= 1 || x >= mw - 2 || y <= 1 || y >= mh - 2 ||
+                            (mask[idx - 1].toInt() and 0xFF) < 128 ||
+                            (mask[idx + 1].toInt() and 0xFF) < 128 ||
+                            (mask[upOff + x].toInt() and 0xFF) < 128 ||
+                            (mask[dnOff + x].toInt() and 0xFF) < 128 ||
+                            (mask[idx - 2].toInt() and 0xFF) < 128 ||
+                            (mask[idx + 2].toInt() and 0xFF) < 128 ||
+                            (mask[(y - 2) * mw + x].toInt() and 0xFF) < 128 ||
+                            (mask[(y + 2) * mw + x].toInt() and 0xFF) < 128
+                        px[idx] = if (isEdge) edgeCol else fillCol
+                    }
+                    idx++
+                }
+            }
+            val bmp = autoBoxMaskBmp?.takeIf { it.width == mw && it.height == mh }
+                ?: Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).also { autoBoxMaskBmp = it }
+            bmp.setPixels(px, 0, mw, 0, 0, mw, mh)
+        }
+        val bmp = autoBoxMaskBmp ?: return
+
+        // Single exact GPU quad draw inside sensor-to-screen transform `m` (zero perspective warp,
+        // zero GC at 60 Hz, pixel-identical alignment to the Wide camera preview).
+        autoBoxMaskDstRect.set(0f, 0f, fw, fh)
+        canvas.save()
+        canvas.concat(m)
+        canvas.drawBitmap(bmp, null, autoBoxMaskDstRect, autoBoxMaskBmpPaint)
+        canvas.restore()
+
+        // Draw crisp tap marker dot at the exact Wide pixel the user tapped.
+        autoBoxTapPtBuf[0] = ov.tapNormU * fw
+        autoBoxTapPtBuf[1] = ov.tapNormV * fh
+        m.mapPoints(autoBoxTapPtBuf)
+        val tx = autoBoxTapPtBuf[0]
+        val ty = autoBoxTapPtBuf[1]
+        if (tx.isFinite() && ty.isFinite()) {
+            autoBoxTapRingPaint.color = Color.argb(235, 255, 255, 255)
+            autoBoxTapDotPaint.color = if (ov.isSecondView) Color.rgb(56, 189, 248) else Color.rgb(34, 229, 139)
+            canvas.drawCircle(tx, ty, 7.5f * dp, aimHaloPaint)
+            canvas.drawCircle(tx, ty, 7.5f * dp, autoBoxTapRingPaint)
+            canvas.drawCircle(tx, ty, 3.2f * dp, autoBoxTapDotPaint)
+        }
+
+        // On View 2/2, also render the live 60 Hz solved 3D wireframe box preview directly on top!
+        // Falls back to View 2's captured pose (e.g. TAGS_ONLY when VIO is off) and handles near-plane-clipped edges.
+        val previewAnchor = ov.previewAnchor
+        if (previewAnchor != null) {
+            val livePose = liveBoxPoseProvider?.invoke(liveBoxK4, liveBoxDist5, liveBoxWH2)
+            val usePose: RigidPose
+            val pFx: Double; val pFy: Double; val pCx: Double; val pCy: Double; val pDist: DoubleArray
+            if (livePose != null) {
+                usePose = livePose
+                pFx = liveBoxK4[0]; pFy = liveBoxK4[1]; pCx = liveBoxK4[2]; pCy = liveBoxK4[3]
+                pDist = liveBoxDist5
+            } else {
+                usePose = vm.pose
+                val sxVm = fw.toDouble() / vm.frameW.toDouble().coerceAtLeast(1.0)
+                val syVm = fh.toDouble() / vm.frameH.toDouble().coerceAtLeast(1.0)
+                pFx = vm.fx * sxVm; pFy = vm.fy * syVm; pCx = vm.cx * sxVm; pCy = vm.cy * syVm
+                pDist = vm.dist
+            }
+            val flags = TargetTracker3D.projectAnchorLive60Hz(
+                a = previewAnchor,
+                pose = usePose,
+                fx = pFx, fy = pFy,
+                cx = pCx, cy = pCy,
+                dist = pDist,
+                outCorners16 = liveBoxCorners16,
+                outClippedEdges48 = liveBoxEdges48,
+                outEdgeIsTop12 = liveBoxEdgeIsTop12,
+                outGizmo12 = liveBoxGizmo12,
+                outGizmoLens3 = liveBoxGizmoLens3,
+            )
+            if ((flags and 1) != 0) {
+                System.arraycopy(liveBoxCorners16, 0, cubeScreenPts, 0, 16)
+                m.mapPoints(cubeScreenPts)
+                fun edge(a: Int, b: Int, p: Paint) {
+                    canvas.drawLine(
+                        cubeScreenPts[a * 2], cubeScreenPts[a * 2 + 1],
+                        cubeScreenPts[b * 2], cubeScreenPts[b * 2 + 1],
+                        p,
+                    )
+                }
+                for (i in 0 until 4) {
+                    val j = (i + 1) and 3
+                    edge(i, j, targetCubeDimLaser)
+                    edge(i, i + 4, targetCubeDimLaser)
+                    edge(i + 4, j + 4, targetCornerLaser)
+                }
+            } else {
+                val clippedCnt = (flags ushr 8) and 0xFF
+                if (clippedCnt > 0) {
+                    m.mapPoints(liveBoxEdges48, 0, liveBoxEdges48, 0, clippedCnt * 2)
+                    for (e in 0 until clippedCnt) {
+                        val off = e * 4
+                        canvas.drawLine(
+                            liveBoxEdges48[off], liveBoxEdges48[off + 1],
+                            liveBoxEdges48[off + 2], liveBoxEdges48[off + 3],
+                            if (liveBoxEdgeIsTop12[e]) targetCornerLaser else targetCubeDimLaser,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact mask badge anchored cleanly above the silhouette bbox in screen space.
+        val s = ov.stats
+        val sxToView = fw / vm.frameW.toFloat()
+        val syToView = fh / vm.frameH.toFloat()
+        val u0 = (s.minU * sxToView).toFloat()
+        val v0 = (s.minV * syToView).toFloat()
+        val u1 = (s.maxU * sxToView).toFloat()
+        val v1 = (s.maxV * syToView).toFloat()
+        autoBoxBadgePts[0] = u0; autoBoxBadgePts[1] = v0
+        autoBoxBadgePts[2] = u1; autoBoxBadgePts[3] = v0
+        autoBoxBadgePts[4] = u1; autoBoxBadgePts[5] = v1
+        autoBoxBadgePts[6] = u0; autoBoxBadgePts[7] = v1
+        m.mapPoints(autoBoxBadgePts)
+        var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        for (i in 0 until 4) {
+            if (autoBoxBadgePts[i * 2] < minX) minX = autoBoxBadgePts[i * 2]
+            if (autoBoxBadgePts[i * 2] > maxX) maxX = autoBoxBadgePts[i * 2]
+            if (autoBoxBadgePts[i * 2 + 1] < minY) minY = autoBoxBadgePts[i * 2 + 1]
+        }
+        val tw = tagLabelPaint.measureText(ov.label)
+        val padH = 7f * dp
+        val bh = 18f * dp
+        val cx = if (minX.isFinite() && maxX.isFinite()) (minX + maxX) * 0.5f else width * 0.5f
+        val topAnchor = if (minY.isFinite()) minY else height * 0.25f
+        val bx = (cx - tw * 0.5f - padH).coerceIn(8f * dp, (width - tw - padH * 2f - 8f * dp).coerceAtLeast(8f * dp))
+        val by = (topAnchor - bh - 6f * dp).coerceIn(54f * dp, (height - bh - 72f * dp).coerceAtLeast(54f * dp))
+        canvas.drawRoundRect(bx, by, bx + tw + padH * 2f, by + bh, 5f * dp, 5f * dp, targetBadgeBg)
+        canvas.drawText(ov.label, bx + padH, by + bh - 4.8f * dp, tagLabelPaint)
+        if (ov.expiresAtUptimeMs > 0L) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun drawAutoBoxTapRipple(canvas: Canvas) {
+        val t0 = autoBoxTapAtMs
+        if (t0 <= 0L || autoBoxTapScreenX < 0f || autoBoxTapScreenY < 0f) return
+        val elapsed = SystemClock.uptimeMillis() - t0
+        if (!aimBoxBusy && (elapsed < 0L || elapsed > 650L)) {
+            autoBoxTapAtMs = 0L
+            return
+        }
+        val frac = if (aimBoxBusy) ((elapsed % 700L) / 700f) else (elapsed / 650f).coerceIn(0f, 1f)
+        val alpha = ((1f - frac) * 235f).toInt().coerceIn(40, 235)
+        val r = (10f + 28f * frac) * dp
+        autoBoxTapRingPaint.color = if (aimBoxBusy) Color.argb(alpha, 250, 204, 21) else Color.argb(alpha, 34, 229, 139)
+        autoBoxTapDotPaint.color = if (aimBoxBusy) Color.argb(235, 250, 204, 21) else Color.argb(alpha, 167, 243, 208)
+        canvas.drawCircle(autoBoxTapScreenX, autoBoxTapScreenY, r, autoBoxTapRingPaint)
+        canvas.drawCircle(autoBoxTapScreenX, autoBoxTapScreenY, 4.2f * dp, autoBoxTapDotPaint)
+        postInvalidateOnAnimation()
+    }
+
+    private fun drawAutoBoxPromptBanner(canvas: Canvas) {
+        val text = autoBoxPromptText ?: return
+        if (text.isEmpty() || width <= 0 || height <= 0) return
+        val tw = autoBoxPromptTextPaint.measureText(text)
+        val padH = 14f * dp
+        val bh = 28f * dp
+        val bw = (tw + padH * 2f).coerceAtMost(width - 24f * dp)
+        val cx = width * 0.5f
+        val top = 66f * dp
+        autoBoxPromptRect.set(cx - bw * 0.5f, top, cx + bw * 0.5f, top + bh)
+        autoBoxPromptBorderPaint.color = when {
+            aimBoxBusy -> Color.rgb(250, 204, 21)
+            aimViewCount > 0 -> Color.rgb(56, 189, 248)
+            else -> Color.rgb(34, 229, 139)
+        }
+        canvas.drawRoundRect(autoBoxPromptRect, 14f * dp, 14f * dp, autoBoxPromptBgPaint)
+        canvas.drawRoundRect(autoBoxPromptRect, 14f * dp, 14f * dp, autoBoxPromptBorderPaint)
+        val fm = autoBoxPromptTextPaint.fontMetrics
+        val baseline = autoBoxPromptRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(text, cx, baseline, autoBoxPromptTextPaint)
+    }
+
     private fun drawAimCrosshair(canvas: Canvas, fw: Float, fh: Float) {
         aimCenterPt[0] = fw * 0.5f
         aimCenterPt[1] = fh * 0.5f
@@ -1783,7 +2570,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val rInner = 8f * dp
         val rOuter = 22f * dp
         val ringR = 16f * dp
-        val strokeP = if (aimStreaming || aimViewCount > 0) aimActiveStrokePaint else aimStrokePaint
+        val strokeP = if (aimBoxBusy || aimViewCount > 0) aimActiveStrokePaint else aimStrokePaint
 
         // Subtle dark halo + crisp open-center reticle ticks
         canvas.drawCircle(cx, cy, ringR, aimHaloPaint)
@@ -1799,18 +2586,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         canvas.drawLine(cx, cy + rInner, cx, cy + rOuter, strokeP)
         canvas.drawCircle(cx, cy, 2.2f * dp, aimDotPaint)
 
-        // Compact aim / stream progress badge directly beneath the reticle
+        // Compact 2-angle capture badge directly beneath the reticle
         val tag = when {
-            aimStreaming && aimViewCount >= 2 && aimCoverageDeg > 0 ->
-                "STREAM ${aimViewCount}v · ${aimCoverageDeg}°"
-            aimStreaming && aimViewCount > 0 ->
-                "STREAM ${aimViewCount}v · ORBIT"
-            aimStreaming ->
-                "STREAM · AIM OBJECT"
-            aimViewCount > 0 ->
-                "MESH ${aimViewCount}/${aimViewTarget.coerceAtLeast(2)}"
-            else ->
-                "AIM CENTER"
+            aimBoxBusy -> "MASKING…"
+            aimViewCount == 1 -> "LONG ✓ · AIM WIDE 2/2"
+            else -> "AIM LONG 1/2"
         }
         val tw = tagLabelPaint.measureText(tag)
         val padH = 5f * dp
@@ -1925,7 +2705,6 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     }
 
     private fun drawTrackedTarget(canvas: Canvas, u: TargetTracker3D.FrameUpdate, followAf: Boolean) {
-        val rm = targetTracker?.roughMesh
         val slice = targetTracker?.latestMeshSlice
         if (slice != null && slice.meshPreviewCount > 0) {
             val need = slice.meshPreviewCount * 2
@@ -1957,7 +2736,57 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
 
         val badgeAnchorCx: Float
         val badgeAnchorTop: Float
-        val c3d = u.cornersPx
+        // Zero-lag 60 Hz reprojection: re-project the immovable world-space 3D Scan Box right at
+        // draw time using the latest 60 Hz Wide timestamp + 480 Hz IMU propagation so moving the
+        // phone never lags or swims 50 ms behind the live video frame!
+        var activeCorners: FloatArray? = u.cornersPx
+        var activeGizmoPx: FloatArray? = u.gizmoAxesPx
+        var activeGizmoLen: FloatArray? = u.gizmoStemLenM
+        var clippedEdgeCount = 0
+        var usedLivePose = false
+        val anchorNow = targetTracker?.anchor
+        if (u.anchored3D && anchorNow != null) {
+            val livePose = liveBoxPoseProvider?.invoke(liveBoxK4, liveBoxDist5, liveBoxWH2)
+            if (livePose != null) {
+                usedLivePose = true
+                val flags = TargetTracker3D.projectAnchorLive60Hz(
+                    a = anchorNow,
+                    pose = livePose,
+                    fx = liveBoxK4[0], fy = liveBoxK4[1],
+                    cx = liveBoxK4[2], cy = liveBoxK4[3],
+                    dist = liveBoxDist5,
+                    outCorners16 = liveBoxCorners16,
+                    outClippedEdges48 = liveBoxEdges48,
+                    outEdgeIsTop12 = liveBoxEdgeIsTop12,
+                    outGizmo12 = liveBoxGizmo12,
+                    outGizmoLens3 = liveBoxGizmoLens3,
+                )
+                if ((flags and 1) != 0) {
+                    activeCorners = liveBoxCorners16
+                } else {
+                    activeCorners = null
+                    clippedEdgeCount = (flags ushr 8) and 0xFF
+                }
+                if ((flags and 2) != 0) {
+                    activeGizmoPx = liveBoxGizmo12
+                    activeGizmoLen = liveBoxGizmoLens3
+                } else {
+                    activeGizmoPx = null
+                    activeGizmoLen = null
+                }
+                // If all 8 corners are genuinely behind the camera at the live pose, hide cleanly
+                // without falling back to a stale 2D bracket (onSurfaceTextureUpdated drives 60 Hz redraws).
+                if (activeCorners == null && clippedEdgeCount == 0) {
+                    gizmoScreenValid = false
+                    return
+                }
+            }
+        }
+        if (usedLivePose && activeCorners == null && clippedEdgeCount == 0) {
+            gizmoScreenValid = false
+            return
+        }
+        val c3d = activeCorners
         if (c3d != null && c3d.size == 16) {
             // Draw the true 3D AR perspective wireframe Scan Box around the object!
             System.arraycopy(c3d, 0, cubeScreenPts, 0, 16)
@@ -1988,8 +2817,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
 
             // Draw draggable external X / Y / Z handle dots outside the +X, +Y, +Z faces.
-            val gPx = u.gizmoAxesPx
-            val gLen = u.gizmoStemLenM
+            val gPx = activeGizmoPx
+            val gLen = activeGizmoLen
             if (gizmoEditable && gPx != null && gPx.size == 12 && gLen != null && gLen.size == 3) {
                 System.arraycopy(gPx, 0, gizmoScreenPts, 0, 12)
                 m.mapPoints(gizmoScreenPts)
@@ -2053,6 +2882,25 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
             badgeAnchorCx = (minX + maxX) * 0.5f
             badgeAnchorTop = minY
+        } else if (clippedEdgeCount > 0) {
+            // Close-up 3D near-plane-clipped wireframe (keeps edges rock-solid in 3D when 1+ corners go behind lens).
+            gizmoScreenValid = false
+            m.mapPoints(liveBoxEdges48, 0, liveBoxEdges48, 0, clippedEdgeCount * 2)
+            var minX = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            for (e in 0 until clippedEdgeCount) {
+                val off = e * 4
+                val x0 = liveBoxEdges48[off]; val y0 = liveBoxEdges48[off + 1]
+                val x1 = liveBoxEdges48[off + 2]; val y1 = liveBoxEdges48[off + 3]
+                canvas.drawLine(x0, y0, x1, y1, if (liveBoxEdgeIsTop12[e]) activePaint else dimPaint)
+                val cx0 = x0.coerceIn(0f, width.toFloat()); val cx1 = x1.coerceIn(0f, width.toFloat())
+                val cy0 = y0.coerceIn(0f, height.toFloat()); val cy1 = y1.coerceIn(0f, height.toFloat())
+                if (cx0 < minX) minX = cx0; if (cx0 > maxX) maxX = cx0
+                if (cx1 < minX) minX = cx1; if (cx1 > maxX) maxX = cx1
+                if (cy0 < minY) minY = cy0; if (cy1 < minY) minY = cy1
+            }
+            badgeAnchorCx = if (minX.isFinite() && maxX.isFinite()) (minX + maxX) * 0.5f else width * 0.5f
+            badgeAnchorTop = if (minY.isFinite()) minY else 24f * dp
         } else {
             gizmoScreenValid = false
             // Pre-VIO fallback: crisp 2D corner brackets until VIO promotes it to 3D wireframe
@@ -2092,15 +2940,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         }
         val distStr = if (activeDistM.isFinite()) String.format(java.util.Locale.US, "%.0f cm", activeDistM * 100.0) else "—"
         val sliceTag = when {
-            slice != null && slice.liveLaserTrimmed -> " · Mesh+Laser"
-            slice != null && slice.onLaserPlane -> " · Laser Slice"
-            rm != null -> " · Front"
             u.laserInTargetCount > 0 -> " · ${u.laserInTargetCount} pts"
             else -> ""
         }
         val kind = when {
-            rm != null && scanBoxLocked -> "MESH ${rm.viewCount}v ${u.boxDimsLabel}"
-            rm != null -> "MESH ${rm.viewCount}/${aimViewTarget} ${u.boxDimsLabel}"
             u.anchored3D && scanBoxLocked -> "LOCKED BOX ${u.boxDimsLabel}"
             u.anchored3D -> "3D BOX ${u.boxDimsLabel}"
             else -> "LOCK (move to anchor 3D)"
@@ -2119,7 +2962,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 else -> " · 0T"
             }
         } ?: ""
-        val label = "$kind · $distStr$sliceTag$tagBadge"
+        val gateBadge = vio?.takeIf { it.object3DGateActive && it.userTrackRoiTotalCount > 0 }?.let { vs ->
+            val inCnt = vs.userTrackRoiInCount
+            val totCnt = vs.userTrackRoiTotalCount
+            val pct = ((inCnt * 100f) / totCnt).toInt().coerceIn(0, 100)
+            " · Gate $pct% ($inCnt/$totCnt)"
+        } ?: ""
+        val label = "$kind · $distStr$sliceTag$gateBadge$tagBadge"
         val tw = tagLabelPaint.measureText(label)
         val padH = 6f * dp
         val padV = 3f * dp
@@ -2146,7 +2995,185 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         return hypot(e.getX(i0) - e.getX(i1), e.getY(i0) - e.getY(i1))
     }
 
+    private fun updateTrackRoiScreenRect() {
+        val pr = previewScreenRect
+        if (pr.isEmpty || pr.width() < 2f || pr.height() < 2f) {
+            trackRoiScreenRect.setEmpty()
+            return
+        }
+        val pw = pr.width()
+        val ph = pr.height()
+        val minDim = min(pw, ph)
+        val side = (trackRoiSizeFrac.coerceIn(TRACK_ROI_MIN_SIZE_FRAC, TRACK_ROI_MAX_SIZE_FRAC) * minDim)
+            .coerceIn(32f * dp, minDim)
+        val half = side * 0.5f
+        val cx = (pr.left + trackRoiCenterX.coerceIn(0f, 1f) * pw)
+            .coerceIn(pr.left + half, (pr.right - half).coerceAtLeast(pr.left + half))
+        val cy = (pr.top + trackRoiCenterY.coerceIn(0f, 1f) * ph)
+            .coerceIn(pr.top + half, (pr.bottom - half).coerceAtLeast(pr.top + half))
+        trackRoiScreenRect.set(cx - half, cy - half, cx + half, cy + half)
+    }
+
+    private fun computeTrackRoiWideNorm(out4: FloatArray): Boolean {
+        if (trackRoiScreenRect.isEmpty || lastFrameW <= 0f || lastFrameH <= 0f) return false
+        if (!m.invert(invM)) return false
+        roiCornerPtsBuf[0] = trackRoiScreenRect.left
+        roiCornerPtsBuf[1] = trackRoiScreenRect.top
+        roiCornerPtsBuf[2] = trackRoiScreenRect.right
+        roiCornerPtsBuf[3] = trackRoiScreenRect.bottom
+        invM.mapPoints(roiCornerPtsBuf)
+        val u0 = minOf(roiCornerPtsBuf[0], roiCornerPtsBuf[2]) / lastFrameW
+        val u1 = maxOf(roiCornerPtsBuf[0], roiCornerPtsBuf[2]) / lastFrameW
+        val v0 = minOf(roiCornerPtsBuf[1], roiCornerPtsBuf[3]) / lastFrameH
+        val v1 = maxOf(roiCornerPtsBuf[1], roiCornerPtsBuf[3]) / lastFrameH
+        out4[0] = u0.coerceIn(0f, 1f)
+        out4[1] = v0.coerceIn(0f, 1f)
+        out4[2] = u1.coerceIn(0f, 1f)
+        out4[3] = v1.coerceIn(0f, 1f)
+        return (out4[2] - out4[0]) > 0.02f && (out4[3] - out4[1]) > 0.02f
+    }
+
+    private fun pushTrackRoiWideNormIfNeeded(force: Boolean) {
+        val cb = onTrackRoiLiveChanged ?: return
+        val changed = force || roiNeedSyncPush ||
+            !lastPushedRoiWideNorm[0].isFinite() ||
+            kotlin.math.abs(roiWideNormBuf[0] - lastPushedRoiWideNorm[0]) > 0.002f ||
+            kotlin.math.abs(roiWideNormBuf[1] - lastPushedRoiWideNorm[1]) > 0.002f ||
+            kotlin.math.abs(roiWideNormBuf[2] - lastPushedRoiWideNorm[2]) > 0.002f ||
+            kotlin.math.abs(roiWideNormBuf[3] - lastPushedRoiWideNorm[3]) > 0.002f
+        if (!changed) return
+        lastPushedRoiWideNorm[0] = roiWideNormBuf[0]
+        lastPushedRoiWideNorm[1] = roiWideNormBuf[1]
+        lastPushedRoiWideNorm[2] = roiWideNormBuf[2]
+        lastPushedRoiWideNorm[3] = roiWideNormBuf[3]
+        roiNeedSyncPush = false
+        cb.invoke(roiWideNormBuf[0], roiWideNormBuf[1], roiWideNormBuf[2], roiWideNormBuf[3])
+    }
+
+    private fun hitTrackRoi(x: Float, y: Float): Int {
+        if (!trackRoiEnabled || rigDualPreview != null || trackRoiScreenRect.isEmpty) return ROI_DRAG_NONE
+        val r = trackRoiScreenRect
+        val cornerHitR = 28f * dp
+        val cx = floatArrayOf(r.left, r.right, r.right, r.left)
+        val cy = floatArrayOf(r.top, r.top, r.bottom, r.bottom)
+        val modes = intArrayOf(ROI_DRAG_TL, ROI_DRAG_TR, ROI_DRAG_BR, ROI_DRAG_BL)
+        var bestMode = ROI_DRAG_NONE
+        var bestDist = cornerHitR
+        for (i in 0 until 4) {
+            val d = hypot(x - cx[i], y - cy[i])
+            if (d <= bestDist) {
+                bestDist = d
+                bestMode = modes[i]
+            }
+        }
+        if (bestMode != ROI_DRAG_NONE) return bestMode
+
+        val pillPad = 10f * dp
+        if (!trackRoiPillRect.isEmpty &&
+            x >= trackRoiPillRect.left - pillPad && x <= trackRoiPillRect.right + pillPad &&
+            y >= trackRoiPillRect.top - pillPad && y <= trackRoiPillRect.bottom + pillPad
+        ) {
+            return ROI_DRAG_MOVE
+        }
+
+        val edgeHit = 20f * dp
+        val nearHoriz = x >= r.left - edgeHit && x <= r.right + edgeHit &&
+            (kotlin.math.abs(y - r.top) <= edgeHit || kotlin.math.abs(y - r.bottom) <= edgeHit)
+        val nearVert = y >= r.top - edgeHit && y <= r.bottom + edgeHit &&
+            (kotlin.math.abs(x - r.left) <= edgeHit || kotlin.math.abs(x - r.right) <= edgeHit)
+        return if (nearHoriz || nearVert) ROI_DRAG_MOVE else ROI_DRAG_NONE
+    }
+
+    private fun drawTrackRoiSquare(canvas: Canvas, labelPrefix: String = "TRACK 70%+") {
+        updateTrackRoiScreenRect()
+        val r = trackRoiScreenRect
+        if (r.isEmpty) return
+        if (computeTrackRoiWideNorm(roiWideNormBuf)) {
+            pushTrackRoiWideNormIfNeeded(force = false)
+        }
+
+        val vs = vio
+        val inCnt = vs?.userTrackRoiInCount ?: 0
+        val totCnt = vs?.userTrackRoiTotalCount ?: 0
+        val pct = if (totCnt > 0) ((inCnt * 100f) / totCnt).toInt().coerceIn(0, 100) else -1
+        val targetPct = trackRoiQuotaPct.coerceIn(30, 95)
+        val accent = when {
+            roiDragMode != ROI_DRAG_NONE -> Color.rgb(250, 204, 21) // bright amber while actively dragging
+            pct >= targetPct -> Color.rgb(34, 229, 139) // emerald when target quota is met
+            pct in 0 until targetPct -> Color.rgb(245, 158, 11) // amber when surface inside square is sparse
+            else -> Color.rgb(56, 189, 248) // cyan idle / pre-VIO
+        }
+        roiFillPaint.color = Color.argb(16, Color.red(accent), Color.green(accent), Color.blue(accent))
+        roiDashPaint.color = accent
+        roiBracketPaint.color = accent
+        roiHandleFillPaint.color = accent
+        roiPillBorderPaint.color = accent
+
+        // Subtle fill + high-contrast dashed perimeter
+        canvas.drawRect(r, roiFillPaint)
+        canvas.drawRect(r, roiDashHaloPaint)
+        canvas.drawRect(r, roiDashPaint)
+
+        // Bold L-shaped corner brackets
+        val arm = min(r.width() * 0.22f, 20f * dp)
+        fun drawBracket(x0: Float, y0: Float, dx: Float, dy: Float, p: Paint) {
+            canvas.drawLine(x0, y0, x0 + dx, y0, p)
+            canvas.drawLine(x0, y0, x0, y0 + dy, p)
+        }
+        drawBracket(r.left, r.top, arm, arm, roiBracketHaloPaint)
+        drawBracket(r.right, r.top, -arm, arm, roiBracketHaloPaint)
+        drawBracket(r.right, r.bottom, -arm, -arm, roiBracketHaloPaint)
+        drawBracket(r.left, r.bottom, arm, -arm, roiBracketHaloPaint)
+
+        drawBracket(r.left, r.top, arm, arm, roiBracketPaint)
+        drawBracket(r.right, r.top, -arm, arm, roiBracketPaint)
+        drawBracket(r.right, r.bottom, -arm, -arm, roiBracketPaint)
+        drawBracket(r.left, r.bottom, arm, -arm, roiBracketPaint)
+
+        // 4 circular corner resize handles (zero per-frame allocations)
+        fun drawHandle(hx: Float, hy: Float, mode: Int) {
+            val active = roiDragMode == mode
+            val hr = (if (active) 8.5f else 6.5f) * dp
+            canvas.drawCircle(hx, hy, hr + 2.0f * dp, roiHandleHaloPaint)
+            canvas.drawCircle(hx, hy, hr, roiHandleFillPaint)
+            canvas.drawCircle(hx, hy, hr, roiHandleRingPaint)
+        }
+        drawHandle(r.left, r.top, ROI_DRAG_TL)
+        drawHandle(r.right, r.top, ROI_DRAG_TR)
+        drawHandle(r.right, r.bottom, ROI_DRAG_BR)
+        drawHandle(r.left, r.bottom, ROI_DRAG_BL)
+
+        // Top move/status pill
+        val label = if (totCnt > 0) {
+            "$labelPrefix · $inCnt/$totCnt ($pct%)"
+        } else {
+            "$labelPrefix · DRAG CORNERS"
+        }
+        val tw = roiPillTextPaint.measureText(label)
+        val padH = 8f * dp
+        val bh = 19f * dp
+        val bw = tw + padH * 2f
+        val pr = previewScreenRect
+        val minBx = (if (!pr.isEmpty) pr.left else 0f) + 6f * dp
+        val maxBx = ((if (!pr.isEmpty) pr.right else width.toFloat()) - bw - 6f * dp).coerceAtLeast(minBx)
+        val bx = (r.centerX() - bw * 0.5f).coerceIn(minBx, maxBx)
+        val minBy = (if (!pr.isEmpty) pr.top else 0f) + 6f * dp
+        val by = (r.top - bh - 6f * dp).coerceAtLeast(minBy)
+        trackRoiPillRect.set(bx, by, bx + bw, by + bh)
+        canvas.drawRoundRect(trackRoiPillRect, 9.5f * dp, 9.5f * dp, roiPillBgPaint)
+        canvas.drawRoundRect(trackRoiPillRect, 9.5f * dp, 9.5f * dp, roiPillBorderPaint)
+        canvas.drawText(label, bx + bw * 0.5f, by + bh - 5.5f * dp, roiPillTextPaint)
+    }
+
     companion object {
         private const val GIZMO_RESIZE_HOLD_MS = 3000L
+        private const val TRACK_ROI_MIN_SIZE_FRAC = 0.18f
+        private const val TRACK_ROI_MAX_SIZE_FRAC = 0.92f
+        private const val ROI_DRAG_NONE = 0
+        private const val ROI_DRAG_MOVE = 1
+        private const val ROI_DRAG_TL = 2
+        private const val ROI_DRAG_TR = 3
+        private const val ROI_DRAG_BR = 4
+        private const val ROI_DRAG_BL = 5
     }
 }

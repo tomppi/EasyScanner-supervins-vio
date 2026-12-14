@@ -41,7 +41,7 @@ namespace poselib {
 void AbsolutePoseEstimator::generate_models(std::vector<CameraPose> *models) {
     sampler.generate_sample(&sample);
     for (size_t k = 0; k < sample_sz; ++k) {
-        xs[k] = x[sample[k]].homogeneous().normalized();
+        xs[k] = u[sample[k]];
         Xs[k] = X[sample[k]];
     }
     p3p(xs, Xs, models);
@@ -49,6 +49,44 @@ void AbsolutePoseEstimator::generate_models(std::vector<CameraPose> *models) {
 
 double AbsolutePoseEstimator::score_model(const CameraPose &pose, size_t *inlier_count) const {
     return compute_msac_score(pose, x, X, opt.max_reproj_error * opt.max_reproj_error, inlier_count);
+}
+
+double AbsolutePoseEstimator::score_model_bounded(const CameraPose &pose, size_t *inlier_count,
+                                                  double best_score, size_t best_inliers) const {
+    const double sq_threshold = opt.max_reproj_error * opt.max_reproj_error;
+    const Eigen::Matrix3d R = pose.R();
+    const double P0_0 = R(0, 0), P0_1 = R(0, 1), P0_2 = R(0, 2), P0_3 = pose.t(0);
+    const double P1_0 = R(1, 0), P1_1 = R(1, 1), P1_2 = R(1, 2), P1_3 = pose.t(1);
+    const double P2_0 = R(2, 0), P2_1 = R(2, 1), P2_2 = R(2, 2), P2_3 = pose.t(2);
+
+    const size_t n = x.size();
+    size_t inl = 0;
+    double score = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+        const double X0 = X[k](0), X1 = X[k](1), X2 = X[k](2);
+        const double x0 = x[k](0), x1 = x[k](1);
+        const double z2 = P2_0 * X0 + P2_1 * X1 + P2_2 * X2 + P2_3;
+        if (z2 > 0.0) {
+            const double inv_z2 = 1.0 / z2;
+            const double r_0 = (P0_0 * X0 + P0_1 * X1 + P0_2 * X2 + P0_3) * inv_z2 - x0;
+            const double r_1 = (P1_0 * X0 + P1_1 * X1 + P1_2 * X2 + P1_3) * inv_z2 - x1;
+            const double r_sq = r_0 * r_0 + r_1 * r_1;
+            if (r_sq < sq_threshold) {
+                ++inl;
+                score += r_sq;
+            } else {
+                score += sq_threshold;
+            }
+        } else {
+            score += sq_threshold;
+        }
+        if (score >= best_score && inl + (n - 1 - k) <= best_inliers) {
+            *inlier_count = 0;
+            return best_score;
+        }
+    }
+    *inlier_count = inl;
+    return score;
 }
 
 void AbsolutePoseEstimator::refine_model(CameraPose *pose) const {

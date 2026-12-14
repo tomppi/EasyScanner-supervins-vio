@@ -181,9 +181,10 @@ pub struct Engine {
     tracked_roi_vertical: bool,
     tracked_roi_bounds: (u32, u32),
     tracked_roi_age: u32,
-    /// Optional one-shot external ROI supplied by the GPU LaserStripeUNet CNN for the next frame.
+    /// Optional one-shot external ROI supplied by the GPU LaserStripeUNet CNN or 3D Scan Box.
     ext_roi_active: bool,
     ext_roi_empty: bool,
+    ext_roi_paced_skip: bool,
     ext_roi: Roi,
     last_wh: (u32, u32),
     focus_max: f64,
@@ -245,6 +246,7 @@ impl Engine {
             tracked_roi_age: 0,
             ext_roi_active: false,
             ext_roi_empty: false,
+            ext_roi_paced_skip: false,
             ext_roi: Roi::default(),
             last_wh: (0, 0),
             focus_max: 1e-6,
@@ -373,6 +375,15 @@ impl Engine {
     /// - `x1 <= x0 || y1 <= y0`: empty ROI (skip `laser.detect` on the next freehand frame).
     /// - Otherwise: restrict `laser.detect` to `[x0..x1, y0..y1]` on the next freehand frame.
     pub fn set_next_laser_roi(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if x0 == -2 {
+            // Pre-scan heat pacing skip: skip laser detection on this frame WITHOUT clearing
+            // `tracked_roi_valid`, so the next active frame stays locked onto the tracked corridor.
+            self.ext_roi_active = true;
+            self.ext_roi_empty = true;
+            self.ext_roi_paced_skip = true;
+            return;
+        }
+        self.ext_roi_paced_skip = false;
         if x0 < 0 {
             self.ext_roi_active = false;
             self.ext_roi_empty = false;
@@ -573,8 +584,10 @@ impl Engine {
         let mut board_stripe: Option<BoardStripe> = None;
         let use_ext_roi = self.ext_roi_active;
         let ext_roi_empty = self.ext_roi_empty;
+        let ext_roi_paced_skip = self.ext_roi_paced_skip;
         self.ext_roi_active = false;
         self.ext_roi_empty = false;
+        self.ext_roi_paced_skip = false;
         if self.cfg.laser.enabled {
             if self.full_roi.spans.len() != f.height || self.full_roi.spans.first().map(|s| s.1) != Some(w) {
                 self.full_roi = Roi::full(f.width, f.height);
@@ -582,35 +595,128 @@ impl Engine {
             }
             let volume_roi;
             // Use the fast tracked stripe corridor in freehand/VIO modes (without_board) too,
-            // and honor GPU-CNN external laser ROI in BOTH freehand and board laser-plane modes
+            // and honor GPU-CNN / 3D-Box external laser ROI in BOTH freehand and board laser-plane modes
             // (avoiding 20-26 ms full 1920x1440 CPU laser scans while keeping full-res laser.rs subpixel centroids).
             let use_freehand_corridor =
                 (pose.is_none() || (ar.is_some() && !ar_plane_cal)) && self.cfg.laser.without_board;
             if use_ext_roi && !self.calib_active && (pose.is_some() || self.cfg.laser.without_board) {
-                self.tracked_roi_valid = false;
                 if ext_roi_empty {
+                    if !ext_roi_paced_skip {
+                        self.tracked_roi_valid = false;
+                    }
                     roi_frac = 0.0;
                     found = false;
                 } else {
                     let cy0 = self.ext_roi.y0.min(f.height);
                     let cy1 = self.ext_roi.y1().min(f.height);
-                    if cy1 > cy0 {
-                        let (sx0, sx1) = self.ext_roi.spans[0];
-                        let cx0 = sx0.min(w);
-                        let cx1 = sx1.min(w);
-                        if cx1 > cx0 {
-                            self.ext_roi.y0 = cy0;
-                            self.ext_roi.spans.truncate(cy1 - cy0);
-                            if cx0 != sx0 || cx1 != sx1 {
-                                self.ext_roi.spans.fill((cx0, cx1));
+                    let (sx0, sx1) = self.ext_roi.spans.first().copied().unwrap_or((0, 0));
+                    let cx0 = sx0.min(w);
+                    let cx1 = sx1.min(w);
+                    if cy1 > cy0 && cx1 > cx0 {
+                        self.ext_roi.y0 = cy0;
+                        self.ext_roi.spans.truncate(cy1 - cy0);
+                        if cx0 != sx0 || cx1 != sx1 {
+                            self.ext_roi.spans.fill((cx0, cx1));
+                        }
+                        let full_area = (f.width * f.height).max(1);
+                        let ext_area = ((cx1 - cx0) as usize) * (cy1 - cy0);
+                        let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
+                        let max_tracked_age = if f.width * f.height > 4_000_000 { 24 } else { 12 };
+                        let min_tracked_pts = (40.0 * hi_scale).round() as usize;
+                        // Intersect the 3D-Box external ROI with the narrow tracked laser-stripe
+                        // corridor so a close-range 3D box never disables stripe tracking!
+                        let mut tried_corridor = false;
+                        let mut expand_next_frame = false;
+                        if use_freehand_corridor
+                            && self.tracked_roi_valid
+                            && self.tracked_roi_age < max_tracked_age
+                        {
+                            let (b_lo, b_hi) = self.tracked_roi_bounds;
+                            let (ix0, iy0, ix1, iy1) = if self.tracked_roi_vertical {
+                                (cx0.max(b_lo), cy0, cx1.min(b_hi), cy1)
+                            } else {
+                                (cx0, cy0.max(b_lo as usize), cx1, cy1.min(b_hi as usize))
+                            };
+                            if ix1 > ix0 && iy1 > iy0 {
+                                let inter_area = ((ix1 - ix0) as usize) * (iy1 - iy0);
+                                if inter_area * 100 < ext_area * 75 {
+                                    tried_corridor = true;
+                                    self.tracked_roi.y0 = iy0;
+                                    self.tracked_roi.spans.clear();
+                                    self.tracked_roi.spans.resize(iy1 - iy0, (ix0, ix1));
+                                    roi_frac = inter_area as f64 / full_area as f64;
+                                    found = self.laser.detect(f, &self.tracked_roi, &params, &mut self.laser_px);
+                                    self.tracked_roi_age += 1;
+                                    let edge_pad = 45.0f32 * hi_scale;
+                                    let (o_lo, o_hi) = if self.tracked_roi_vertical {
+                                        (cx0, cx1)
+                                    } else {
+                                        (cy0 as u32, cy1 as u32)
+                                    };
+                                    let near_edge = found && self.laser_px.iter().any(|p| {
+                                        let c = if self.tracked_roi_vertical { p[0] } else { p[1] };
+                                        (b_lo > o_lo && c < b_lo as f32 + edge_pad)
+                                            || (b_hi < o_hi && c > b_hi as f32 - edge_pad)
+                                    });
+                                    if !found || self.laser_px.len() < (min_tracked_pts / 2).max(16) {
+                                        roi_frac = ext_area as f64 / full_area as f64;
+                                        found = self.laser.detect(f, &self.ext_roi, &params, &mut self.laser_px);
+                                        self.tracked_roi_age = 0;
+                                    } else if near_edge {
+                                        expand_next_frame = true;
+                                        self.tracked_roi_valid = false;
+                                        self.tracked_roi_age = 0;
+                                    }
+                                }
                             }
-                            roi_frac = self.ext_roi.area() as f64 / (f.width * f.height) as f64;
+                        }
+                        if !tried_corridor {
+                            roi_frac = ext_area as f64 / full_area as f64;
                             found = self.laser.detect(f, &self.ext_roi, &params, &mut self.laser_px);
-                        } else {
-                            roi_frac = 0.0;
-                            found = false;
+                            self.tracked_roi_age = 0;
+                        }
+                        // Refresh tracked stripe corridor from the detected stripe inside ext_roi
+                        // unless near_edge requested an expanded full-ext_roi pass on the next frame.
+                        if expand_next_frame {
+                            self.tracked_roi_valid = false;
+                        } else if use_freehand_corridor && found && self.laser_px.len() >= min_tracked_pts {
+                            let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for p in &self.laser_px {
+                                if p[0] < min_x { min_x = p[0]; }
+                                if p[0] > max_x { max_x = p[0]; }
+                                if p[1] < min_y { min_y = p[1]; }
+                                if p[1] > max_y { max_y = p[1]; }
+                            }
+                            let vertical = (max_y - min_y) >= (max_x - min_x);
+                            if vertical {
+                                let pad = (f.width / 12).max(120);
+                                let x0 = (min_x.floor() as isize - pad as isize).clamp(0, f.width as isize) as u32;
+                                let x1 = (max_x.ceil() as isize + pad as isize).clamp(0, f.width as isize) as u32;
+                                if x1 > x0 && ((x1 - x0) as usize) * 4 < f.width * 3 {
+                                    self.tracked_roi_vertical = true;
+                                    self.tracked_roi_bounds = (x0, x1);
+                                    self.tracked_roi_valid = true;
+                                } else {
+                                    self.tracked_roi_valid = false;
+                                }
+                            } else {
+                                let pad = (f.height / 12).max(100);
+                                let y0 = (min_y.floor() as isize - pad as isize).clamp(0, f.height as isize) as u32;
+                                let y1 = (max_y.ceil() as isize + pad as isize).clamp(0, f.height as isize) as u32;
+                                if y1 > y0 && ((y1 - y0) as usize) * 4 < f.height * 3 {
+                                    self.tracked_roi_vertical = false;
+                                    self.tracked_roi_bounds = (y0, y1);
+                                    self.tracked_roi_valid = true;
+                                } else {
+                                    self.tracked_roi_valid = false;
+                                }
+                            }
+                        } else if !found {
+                            self.tracked_roi_valid = false;
                         }
                     } else {
+                        self.tracked_roi_valid = false;
                         roi_frac = 0.0;
                         found = false;
                     }
@@ -619,9 +725,39 @@ impl Engine {
                 let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
                 let max_tracked_age = if f.width * f.height > 4_000_000 { 24 } else { 12 };
                 let min_tracked_pts = (40.0 * hi_scale).round() as usize;
-                let try_tracked = self.tracked_roi_valid && self.tracked_roi_age < max_tracked_age;
+                let full_area = (f.width * f.height).max(1);
+                // Reconstruct full-span tracked_roi from tracked_roi_bounds so transitioning from
+                // a Y-cropped 3D-Box ext_roi back into boxless freehand mode never scans a stale crop.
+                if self.tracked_roi_valid {
+                    let (b_lo, b_hi) = self.tracked_roi_bounds;
+                    if self.tracked_roi_vertical {
+                        let x0 = b_lo.min(w);
+                        let x1 = b_hi.min(w);
+                        if x1 > x0 {
+                            self.tracked_roi.y0 = 0;
+                            self.tracked_roi.spans.clear();
+                            self.tracked_roi.spans.resize(f.height, (x0, x1));
+                        } else {
+                            self.tracked_roi_valid = false;
+                        }
+                    } else {
+                        let y0 = (b_lo as usize).min(f.height);
+                        let y1 = (b_hi as usize).min(f.height);
+                        if y1 > y0 {
+                            self.tracked_roi.y0 = y0;
+                            self.tracked_roi.spans.clear();
+                            self.tracked_roi.spans.resize(y1 - y0, (0, w));
+                        } else {
+                            self.tracked_roi_valid = false;
+                        }
+                    }
+                }
+                let try_tracked = self.tracked_roi_valid
+                    && self.tracked_roi_age < max_tracked_age
+                    && self.tracked_roi.area() * 100 < full_area * 60;
+                let mut expand_next_frame = false;
                 if try_tracked {
-                    roi_frac = self.tracked_roi.area() as f64 / (f.width * f.height) as f64;
+                    roi_frac = self.tracked_roi.area() as f64 / full_area as f64;
                     found = self.laser.detect(f, &self.tracked_roi, &params, &mut self.laser_px);
                     self.tracked_roi_age += 1;
                     // Check if stripe missed, dropped short, or approached within scaled pad of a clipped edge.
@@ -633,9 +769,15 @@ impl Engine {
                         (b_lo > 0 && c < b_lo as f32 + edge_pad)
                             || (b_hi < max_dim && c > b_hi as f32 - edge_pad)
                     });
-                    if !found || self.laser_px.len() < min_tracked_pts || near_edge {
+                    if !found || self.laser_px.len() < (min_tracked_pts / 2).max(16) {
                         roi_frac = 1.0;
                         found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
+                        self.tracked_roi_age = 0;
+                    } else if near_edge {
+                        // Avoid scanning twice on the same frame (which spikes latency 2x):
+                        // keep this frame's valid stripe and expand to full ROI on the next frame.
+                        expand_next_frame = true;
+                        self.tracked_roi_valid = false;
                         self.tracked_roi_age = 0;
                     }
                 } else {
@@ -643,8 +785,11 @@ impl Engine {
                     found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
                     self.tracked_roi_age = 0;
                 }
-                // Update tracked corridor from current frame's detected stripe.
-                if found && self.laser_px.len() >= min_tracked_pts {
+                // Update tracked corridor from current frame's detected stripe unless near_edge
+                // explicitly requested a full-frame expansion pass on the next frame.
+                if expand_next_frame {
+                    self.tracked_roi_valid = false;
+                } else if found && self.laser_px.len() >= min_tracked_pts {
                     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
                     let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
                     for p in &self.laser_px {

@@ -12,12 +12,11 @@ import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.exp
-import kotlin.math.pow
 
 /**
  * Snapshot of one Wide camera frame + its synchronized VIO pose and intrinsics, captured on
- * demand ONLY when the user taps `Auto Box` (zero per-frame overhead during 30 FPS scanning).
+ * demand ONLY when the user taps an object during 2-Angle 3D Scan Box capture (zero per-frame
+ * overhead during 60 FPS scanning).
  */
 data class AutoBoxFrameSnapshot(
     val width: Int,
@@ -40,79 +39,190 @@ data class AutoBoxFrameSnapshot(
 )
 
 /**
- * One-shot on-device foreground masker for 2-Angle Auto Box.
+ * One-shot on-device foreground masker for 2-Angle 3D Scan Box creation.
  *
- * Uses the Qualcomm Hexagon HTP U2-Net context binary (`assets/masker/models/u2net.bin`,
- * 320x320 uint8 RGB in -> 320x320 uint8 alpha out) staged alongside `splatproto`'s NpuMasker.
- * Runs a single fast pass (~150–300 ms) ONLY on the two user taps (Long side + Wide side) and
- * stays 100% idle during scanning. Falls back automatically to OpenCV GrabCut if QNN HTP is
- * unavailable on an unrooted/non-Qualcomm device.
+ * Uses the Qualcomm AI Hub quantized **FastSAM-S W8A16** model (`assets/fastsam_s_w8a16.tflite`)
+ * on Hexagon HTP NPU (`QNN-HTP-W8A16`, ~7–9 ms inference) with strict tap-point instance selection
+ * and cast-shadow fringe trimming, returning a crisp `160×120` sensor-oriented binary mask.
+ * Runs ONLY on-demand when the user taps an object during box creation — 100% idle during VIO
+ * tracking and laser scanning. Falls back to OpenCV GrabCut only if native FastSAM is unavailable.
  */
 object AutoBoxMasker {
     private const val TAG = "AutoBoxMasker"
-    private const val MASK_SIZE = 320
-    private const val PKG_VERSION = "splatproto-masker-v3"
-    private const val ASSET_ROOT = "masker"
-    private const val DEVICE_PKG = "/data/local/tmp/splatproto-masker"
+    const val FASTSAM_MASK_W = 160
+    const val FASTSAM_MASK_H = 120
+    const val FASTSAM_MASK_BYTES = FASTSAM_MASK_W * FASTSAM_MASK_H
+    private const val FASTSAM_ASSET = "fastsam_s_w8a16.tflite"
+    // Reuses the exact disk filename & QNN cache token from v1.5.28–29 so Fold5 loads the
+    // pre-compiled QNN-HTP-W8A16 context binary immediately without a cold compile.
+    private const val FASTSAM_DISK_NAME = "v3_w8a16_i32_fastsam_s.tflite"
 
     data class Output(
         val viewMask: TwoViewAutoBox.ViewMask,
         val stats: TwoViewAutoBox.MaskStats,
         val source: String,
         val elapsedMs: Long,
+        val tapNormU: Float = 0.5f,
+        val tapNormV: Float = 0.5f,
         val stereoDepthM: FloatArray? = null,
         val stereoRectInfo: CreStereoRunner.RectifyInfo? = null,
     )
 
+    private val fastSamInitLock = Any()
+    private val fastSamActiveOwners = java.util.concurrent.atomic.AtomicInteger(0)
+    private const val FASTSAM_INIT_RETRY_COOLDOWN_MS = 10_000L
+    @Volatile private var fastSamInitFailedAtMs = 0L
+
     private val stereoInitLock = Any()
     @Volatile private var oneShotStereoReady = false
     @Volatile private var oneShotStereoAttempted = false
-    @Volatile private var devicePkgReady = false
     private var oneShotRectKey: String = ""
     private var oneShotRectInfo: CreStereoRunner.RectifyInfo? = null
+
+    fun isFastSamReady(): Boolean = NativeLib.hasSuperVins && NativeLib.nativeFastSamReady()
+
+    fun fastSamBackend(): String =
+        if (NativeLib.hasSuperVins) NativeLib.nativeFastSamBackend() else "OFF"
+
+    fun registerOwner() {
+        fastSamActiveOwners.incrementAndGet()
+    }
+
+    fun resetInitCooldown() {
+        fastSamInitFailedAtMs = 0L
+    }
+
+    /**
+     * Ensures the Qualcomm AI Hub FastSAM-S W8A16 engine is initialized on Hexagon HTP NPU.
+     * Safe to call from `autoBoxExecutor` to pre-warm as soon as the user enters box masking mode.
+     */
+    fun ensureFastSamReady(context: Context): Boolean {
+        if (!NativeLib.hasSuperVins) return false
+        if (NativeLib.nativeFastSamReady()) return true
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val prevFail = fastSamInitFailedAtMs
+        if (prevFail > 0L && nowMs - prevFail < FASTSAM_INIT_RETRY_COOLDOWN_MS) return false
+        return synchronized(fastSamInitLock) {
+            if (NativeLib.nativeFastSamReady()) return@synchronized true
+            val prevFailLocked = fastSamInitFailedAtMs
+            if (prevFailLocked > 0L && android.os.SystemClock.elapsedRealtime() - prevFailLocked < FASTSAM_INIT_RETRY_COOLDOWN_MS) {
+                return@synchronized false
+            }
+            val ok = runCatching {
+                val appCtx = context.applicationContext
+                val dst = File(appCtx.filesDir, FASTSAM_DISK_NAME)
+                val sizeMarker = File(appCtx.filesDir, "$FASTSAM_DISK_NAME.size")
+                val expectedAssetLen = runCatching { appCtx.assets.openFd(FASTSAM_ASSET).use { it.length } }.getOrDefault(-1L)
+                val recordedSize = runCatching { if (sizeMarker.isFile) sizeMarker.readText().trim().toLong() else -1L }.getOrDefault(-1L)
+                val needCopy = !dst.isFile ||
+                    dst.length() < 1_000_000L ||
+                    (expectedAssetLen > 0L && dst.length() != expectedAssetLen) ||
+                    (expectedAssetLen <= 0L && recordedSize != dst.length())
+                if (needCopy) {
+                    val tmp = File(appCtx.filesDir, "$FASTSAM_DISK_NAME.tmp")
+                    appCtx.assets.open(FASTSAM_ASSET).use { input ->
+                        FileOutputStream(tmp).use { output -> input.copyTo(output, 1 shl 16) }
+                    }
+                    if (!tmp.renameTo(dst)) {
+                        tmp.copyTo(dst, overwrite = true)
+                        tmp.delete()
+                    }
+                    runCatching { sizeMarker.writeText(dst.length().toString()) }
+                }
+                val libDir = appCtx.applicationInfo.nativeLibraryDir
+                val t0 = System.currentTimeMillis()
+                val rc = NativeLib.nativeFastSamInit(libDir, dst.absolutePath)
+                val dt = System.currentTimeMillis() - t0
+                if (rc == 0 && NativeLib.nativeFastSamReady()) {
+                    Log.i(TAG, "FastSAM-S ready (${NativeLib.nativeFastSamBackend()}) in $dt ms")
+                    true
+                } else {
+                    Log.w(TAG, "FastSAM-S init failed rc=$rc in $dt ms")
+                    false
+                }
+            }.onFailure {
+                Log.w(TAG, "FastSAM-S init threw: ${it.message}")
+            }.getOrDefault(false)
+            fastSamInitFailedAtMs = if (ok) 0L else android.os.SystemClock.elapsedRealtime()
+            ok
+        }
+    }
+
+    /**
+     * Decrements the active activity owner count and tears down native FastSAM off the UI thread
+     * only when no live activity remains (prevents Fold5 fold/unfold recreate clobber & onDestroy ANR).
+     */
+    fun unregisterOwnerAsync() {
+        val rem = fastSamActiveOwners.decrementAndGet().coerceAtLeast(0)
+        if (rem > 0) return
+        Thread({
+            synchronized(fastSamInitLock) {
+                if (fastSamActiveOwners.get() > 0) return@synchronized
+                if (NativeLib.hasSuperVins && NativeLib.nativeFastSamReady()) {
+                    NativeLib.nativeFastSamClose()
+                }
+                fastSamInitFailedAtMs = 0L
+            }
+        }, "fastsam-release").apply { isDaemon = true }.start()
+    }
+
+    fun releaseFastSam() {
+        synchronized(fastSamInitLock) {
+            if (NativeLib.hasSuperVins && NativeLib.nativeFastSamReady()) {
+                NativeLib.nativeFastSamClose()
+            }
+            fastSamInitFailedAtMs = 0L
+        }
+    }
 
     fun segmentSnapshot(
         context: Context,
         snap: AutoBoxFrameSnapshot,
         includeStereo: Boolean = true,
+        tapNormU: Float = 0.5f,
+        tapNormV: Float = 0.5f,
+        strictTapOnly: Boolean = true,
     ): Output? {
         val pose = snap.pose ?: return null
         val t0 = System.currentTimeMillis()
-        if (!OpenCVLoader.initLocal()) {
-            Log.w(TAG, "OpenCV failed to initialize")
-            return null
-        }
+        val uClamped = tapNormU.coerceIn(0.01f, 0.99f)
+        val vClamped = tapNormV.coerceIn(0.01f, 0.99f)
 
-        // Pass 1: Full-frame 320x320 U2-Net with STRICT crosshair lock (never falls back to an
-        // unrelated off-center background blob like nearby furniture).
-        var source = "NPU U2-Net"
-        var maskSensor: Mat? = runSingleMaskPass(context, snap, cropFrac = 1.0) { s -> source = s }
+        val maskBytes: ByteArray
+        val maskW: Int
+        val maskH: Int
+        val source: String
 
-        // Pass 2 (small-object / furniture-leakage rescue): if full-frame U2-Net missed the small
-        // object under the crosshair (or leaked into a >35% furniture blob), automatically retry on
-        // a 2x center crop (50%x50% around crosshair -> 4x object pixel area, cropping out clutter)
-        // and place the exact mask back into the center [80..240, 80..240] of the 320x320 sensor mask.
-        val needZoomRetry = if (maskSensor == null) {
-            true
-        } else {
-            val fullFrac = Core.countNonZero(maskSensor).toDouble() / (MASK_SIZE * MASK_SIZE).toDouble()
-            fullFrac > 0.35
-        }
-        if (needZoomRetry) {
-            var zoomSrc = source
-            val zoomedSensor = runSingleMaskPass(context, snap, cropFrac = 0.5) { s -> zoomSrc = "$s 2×" }
-            if (zoomedSensor != null) {
-                maskSensor?.release()
-                maskSensor = embedCenterCropMask(zoomedSensor, cropFrac = 0.5)
-                zoomedSensor.release()
-                source = zoomSrc
+        if (ensureFastSamReady(context)) {
+            val outMask = ByteArray(FASTSAM_MASK_BYTES)
+            val res = NativeLib.nativeFastSamSegmentTapYuv(
+                snap.y, snap.u, snap.v,
+                snap.yStride, snap.uvStride, snap.uvPixelStride,
+                snap.width, snap.height,
+                uClamped, vClamped,
+                strictTapOnly,
+                outMask,
+            ) ?: return null
+            if (res.size < 12 || res[0] < 0.5f) {
+                Log.i(
+                    TAG,
+                    "FastSAM-S found no valid object at tap=(%.3f,%.3f) (infer=%.1fms post=%.1fms)".format(
+                        java.util.Locale.US, uClamped, vClamped, res.getOrElse(9) { 0f }, res.getOrElse(10) { 0f },
+                    ),
+                )
+                return null
             }
+            maskBytes = outMask
+            maskW = FASTSAM_MASK_W
+            maskH = FASTSAM_MASK_H
+            source = "FastSAM ${NativeLib.nativeFastSamBackend()}"
+        } else {
+            val fb = runGrabCutFallbackAtTap(snap, uClamped, vClamped) ?: return null
+            maskBytes = fb
+            maskW = FASTSAM_MASK_W
+            maskH = FASTSAM_MASK_H
+            source = "GrabCut"
         }
-        val finalMaskSensor = maskSensor ?: return null
-
-        val bytes = ByteArray(MASK_SIZE * MASK_SIZE)
-        finalMaskSensor.get(0, 0, bytes)
-        finalMaskSensor.release()
 
         val fx = if (snap.fx.isFinite() && snap.fx > 10.0) snap.fx else snap.width * 0.72
         val fy = if (snap.fy.isFinite() && snap.fy > 10.0) snap.fy else fx
@@ -127,19 +237,34 @@ object AutoBoxMasker {
             fy = fy,
             cx = cx,
             cy = cy,
-            maskW = MASK_SIZE,
-            maskH = MASK_SIZE,
-            mask = bytes,
+            maskW = maskW,
+            maskH = maskH,
+            mask = maskBytes,
             dist = snap.wideDist.copyOf(),
         )
         val stats = TwoViewAutoBox.extractMaskStats(viewMask) ?: return null
+        if (stats.areaFrac < TwoViewAutoBox.MIN_MASK_AREA_FRAC ||
+            stats.areaFrac > TwoViewAutoBox.MAX_MASK_AREA_FRAC
+        ) {
+            Log.i(
+                TAG,
+                "AutoBox mask rejected by area bounds (%.1f%% outside %.1f%%..%.0f%%)".format(
+                    java.util.Locale.US,
+                    stats.areaFrac * 100.0,
+                    TwoViewAutoBox.MIN_MASK_AREA_FRAC * 100.0,
+                    TwoViewAutoBox.MAX_MASK_AREA_FRAC * 100.0,
+                ),
+            )
+            return null
+        }
         val stereoPair = if (includeStereo) runOneShotStereoDepth(context, snap, fx, fy, cx, cy) else null
         val elapsed = System.currentTimeMillis() - t0
         val finalSource = if (stereoPair != null) "$source + Stereo" else source
         Log.i(
             TAG,
-            "AutoBox mask ($finalSource): area=%.1f%% bbox=[%.0f..%.0f, %.0f..%.0f] in %d ms".format(
+            "AutoBox mask ($finalSource) tap=(%.2f,%.2f): area=%.1f%% bbox=[%.0f..%.0f, %.0f..%.0f] in %d ms".format(
                 java.util.Locale.US,
+                uClamped, vClamped,
                 stats.areaFrac * 100.0, stats.minU, stats.maxU, stats.minV, stats.maxV, elapsed,
             ),
         )
@@ -148,6 +273,8 @@ object AutoBoxMasker {
             stats = stats,
             source = finalSource,
             elapsedMs = elapsed,
+            tapNormU = uClamped,
+            tapNormV = vClamped,
             stereoDepthM = stereoPair?.first,
             stereoRectInfo = stereoPair?.second,
         )
@@ -178,7 +305,6 @@ object AutoBoxMasker {
                     val nativeAlive = backend != "OFF" && backend != "NO_NATIVE" && backend != "FAILED"
                     if (!nativeAlive) {
                         if (oneShotStereoReady) {
-                            // Process-global g_cre was released externally (e.g. Activity destroy); allow re-init.
                             oneShotStereoReady = false
                             oneShotStereoAttempted = false
                             oneShotRectKey = ""
@@ -246,7 +372,6 @@ object AutoBoxMasker {
                     )
                 } else null
 
-                // If native g_cre was destroyed or clobbered concurrently, reset and retry init once.
                 if (out == null) {
                     oneShotStereoReady = false
                     oneShotStereoAttempted = false
@@ -276,212 +401,46 @@ object AutoBoxMasker {
         }
     }
 
-    private fun runU2NetOnce(context: Context, bgrUpright: Mat): Mat? = runCatching {
-        val pkg = stageAssetsIfPresent(context) ?: return null
-        if (!ensureDevicePkg(pkg)) return null
-
-        val small = if (bgrUpright.cols() == MASK_SIZE && bgrUpright.rows() == MASK_SIZE) {
-            bgrUpright
-        } else {
-            Mat().also {
-                Imgproc.resize(bgrUpright, it, Size(MASK_SIZE.toDouble(), MASK_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            }
-        }
-        val rgb = Mat()
-        Imgproc.cvtColor(small, rgb, Imgproc.COLOR_BGR2RGB)
-        if (small !== bgrUpright) small.release()
-        val rgbBytes = ByteArray(MASK_SIZE * MASK_SIZE * 3)
-        rgb.get(0, 0, rgbBytes)
-        rgb.release()
-
-        val work = File(context.filesDir, "masker/autobox")
-        work.mkdirs()
-        val inputFile = File(work, "in.raw")
-        inputFile.writeBytes(rgbBytes)
-        val listFile = File(work, "list.txt")
-        if (!listFile.isFile) listFile.writeText(inputFile.absolutePath + "\n")
-        val outDir = File(work, "out")
-
-        // Single shell invocation: clear previous output + run QNN HTP U2-Net context binary.
-        val cmd = "rm -rf '${outDir.absolutePath}' && mkdir -p '${outDir.absolutePath}' && " +
-            "cd '$DEVICE_PKG' && " +
-            "LD_LIBRARY_PATH='$DEVICE_PKG' ADSP_LIBRARY_PATH='$DEVICE_PKG/skel' " +
-            "./bin/qnn-net-run --backend libQnnHtp.so --retrieve_context models/u2net.bin " +
-            "--input_list '${listFile.absolutePath}' --output_dir '${outDir.absolutePath}' " +
-            "--config_file models/htp_ext.json --log_level error " +
-            "--use_native_input_files --use_native_output_files"
-        val res = runShell(cmd)
-        if (res.code != 0) {
-            devicePkgReady = false
-            Log.w(TAG, "qnn-net-run failed (${res.code}): ${res.out.takeLast(240)}")
-            return null
-        }
-        val maskFile = File(outDir, "Result_0/mask_native.raw")
-        if (!maskFile.isFile) return null
-        val raw = maskFile.readBytes()
-        if (raw.size < MASK_SIZE * MASK_SIZE) return null
-        val alpha = Mat(MASK_SIZE, MASK_SIZE, CvType.CV_8UC1)
-        alpha.put(0, 0, raw.copyOfRange(0, MASK_SIZE * MASK_SIZE))
-        alpha
-    }.onFailure {
-        Log.w(TAG, "U2-Net NPU pass unavailable, falling back to GrabCut: ${it.message}")
-    }.getOrNull()
-
-    private fun runGrabCutFallback(bgrUpright: Mat): Mat? = runCatching {
-        val w = 160
-        val h = 160
-        val small = Mat()
-        Imgproc.resize(bgrUpright, small, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-        val mask = Mat(h, w, CvType.CV_8UC1, Scalar(Imgproc.GC_BGD.toDouble()))
+    /** Emergency GrabCut fallback only if native FastSAM-S is unavailable on a non-Qualcomm device. */
+    private fun runGrabCutFallbackAtTap(
+        snap: AutoBoxFrameSnapshot,
+        tapNormU: Float,
+        tapNormV: Float,
+    ): ByteArray? = runCatching {
+        if (!OpenCVLoader.initLocal()) return null
+        val outW = FASTSAM_MASK_W
+        val outH = FASTSAM_MASK_H
+        val bgr = yuvToBgrMat(snap, outW, outH)
+        val mask = Mat(outH, outW, CvType.CV_8UC1, Scalar(Imgproc.GC_BGD.toDouble()))
         val bgdModel = Mat()
         val fgdModel = Mat()
-        val rect = Rect((w * 0.16).toInt(), (h * 0.14).toInt(), (w * 0.68).toInt(), (h * 0.72).toInt())
-        Imgproc.grabCut(small, mask, rect, bgdModel, fgdModel, 3, Imgproc.GC_INIT_WITH_RECT)
-        val raw = ByteArray(w * h)
+        val cx = (tapNormU * outW).toInt().coerceIn(8, outW - 9)
+        val cy = (tapNormV * outH).toInt().coerceIn(8, outH - 9)
+        val rx = (outW * 0.28).toInt()
+        val ry = (outH * 0.28).toInt()
+        val x0 = (cx - rx).coerceIn(1, outW - 12)
+        val y0 = (cy - ry).coerceIn(1, outH - 12)
+        val x1 = (cx + rx).coerceIn(x0 + 10, outW - 1)
+        val y1 = (cy + ry).coerceIn(y0 + 10, outH - 1)
+        val rect = Rect(x0, y0, x1 - x0, y1 - y0)
+        Imgproc.grabCut(bgr, mask, rect, bgdModel, fgdModel, 3, Imgproc.GC_INIT_WITH_RECT)
+        val raw = ByteArray(outW * outH)
         mask.get(0, 0, raw)
+        bgr.release(); mask.release(); bgdModel.release(); fgdModel.release()
+        var cnt = 0
         for (i in raw.indices) {
             val v = raw[i].toInt() and 0xFF
-            raw[i] = if (v == Imgproc.GC_FGD || v == Imgproc.GC_PR_FGD) 255.toByte() else 0
+            if (v == Imgproc.GC_FGD || v == Imgproc.GC_PR_FGD) {
+                raw[i] = 255.toByte()
+                cnt++
+            } else {
+                raw[i] = 0
+            }
         }
-        val bin = Mat(h, w, CvType.CV_8UC1)
-        bin.put(0, 0, raw)
-        val out = Mat()
-        Imgproc.resize(bin, out, Size(MASK_SIZE.toDouble(), MASK_SIZE.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
-        small.release(); mask.release(); bgdModel.release(); fgdModel.release(); bin.release()
-        out
+        if (cnt < 32) null else raw
     }.getOrNull()
 
-    /**
-     * Runs one U2-Net (or GrabCut fallback) pass over a centered [cropFrac] fraction (`1.0` full
-     * frame, `0.5` 2× zoom crop) of [snap] and returns a 320×320 binary mask in sensor orientation
-     * strictly covering the center crosshair, or null if the crosshair missed the object.
-     */
-    private fun runSingleMaskPass(
-        context: Context,
-        snap: AutoBoxFrameSnapshot,
-        cropFrac: Double,
-        onSource: (String) -> Unit,
-    ): Mat? {
-        val bgrSensor = yuvToBgr320Mat(snap, cropFrac)
-        val upright = rotateForDisplay(bgrSensor, snap.sensorOrientation)
-        if (upright !== bgrSensor) bgrSensor.release()
-
-        val boosted = boostIfDark(upright)
-        if (boosted !== upright) upright.release()
-
-        var srcLabel = "NPU U2-Net"
-        var alphaUpright: Mat? = runU2NetOnce(context, boosted)
-        if (alphaUpright == null) {
-            srcLabel = "GrabCut"
-            alphaUpright = runGrabCutFallback(boosted)
-        }
-        boosted.release()
-        val alphaRaw = alphaUpright ?: return null
-        onSource(srcLabel)
-
-        val cleanedUpright = cleanCenteredForegroundMask(alphaRaw)
-        alphaRaw.release()
-        if (cleanedUpright == null) return null
-
-        val maskSensor = unrotateFromDisplay(cleanedUpright, snap.sensorOrientation)
-        if (maskSensor !== cleanedUpright) cleanedUpright.release()
-        return maskSensor
-    }
-
-    /** Places a 320×320 center-crop mask back into exact full-frame 320×320 sensor coordinates. */
-    private fun embedCenterCropMask(cropMaskSensor: Mat, cropFrac: Double): Mat {
-        val subSize = (MASK_SIZE * cropFrac).toInt().coerceIn(32, MASK_SIZE)
-        val off = (MASK_SIZE - subSize) / 2
-        val resized = Mat()
-        Imgproc.resize(cropMaskSensor, resized, Size(subSize.toDouble(), subSize.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
-        val full = Mat.zeros(MASK_SIZE, MASK_SIZE, CvType.CV_8UC1)
-        val roi = full.submat(off, off + subSize, off, off + subSize)
-        resized.copyTo(roi)
-        roi.release()
-        resized.release()
-        return full
-    }
-
-    /**
-     * Thresholds, morphologically cleans, and STRICTLY selects the foreground component covering
-     * the center aiming crosshair (`±14 px` on 320×320). Never falls back to an unrelated giant
-     * background object elsewhere in the frame.
-     */
-    private fun cleanCenteredForegroundMask(alpha: Mat): Mat? {
-        val bin = Mat()
-        Imgproc.threshold(alpha, bin, 128.0, 255.0, Imgproc.THRESH_BINARY)
-        val totalPx = alpha.rows() * alpha.cols()
-        if (Core.countNonZero(bin) < totalPx * 0.003) {
-            // Retry with slightly softer threshold for low-contrast / dark objects.
-            Imgproc.threshold(alpha, bin, 85.0, 255.0, Imgproc.THRESH_BINARY)
-        }
-        val kOpen = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
-        val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
-        Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_OPEN, kOpen)
-        Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_CLOSE, kClose)
-        kOpen.release(); kClose.release()
-
-        val labels = Mat()
-        val stats = Mat()
-        val centroids = Mat()
-        val numLabels = Imgproc.connectedComponentsWithStats(bin, labels, stats, centroids)
-        bin.release()
-        if (numLabels <= 1) {
-            labels.release(); stats.release(); centroids.release()
-            return null
-        }
-
-        val lblData = IntArray(totalPx)
-        labels.get(0, 0, lblData)
-        labels.release()
-
-        // STRICT crosshair selection: only accept a foreground component that actually touches
-        // the center aiming reticle (±14 px on 320x320). Never grab unrelated off-center clutter.
-        val rows = alpha.rows()
-        val cols = alpha.cols()
-        val cxInt = cols / 2
-        val cyInt = rows / 2
-        val aimVotes = IntArray(numLabels)
-        val radius = 14
-        val r2 = radius * radius
-        for (dy in -radius..radius) {
-            val yy = (cyInt + dy).coerceIn(0, rows - 1)
-            val rowOff = yy * cols
-            for (dx in -radius..radius) {
-                if (dx * dx + dy * dy > r2) continue
-                val lbl = lblData[rowOff + (cxInt + dx).coerceIn(0, cols - 1)]
-                if (lbl in 1 until numLabels) aimVotes[lbl]++
-            }
-        }
-        var bestId = -1
-        var bestVotes = 0
-        for (id in 1 until numLabels) {
-            val area = stats.get(id, Imgproc.CC_STAT_AREA)[0]
-            val areaFrac = area / totalPx.toDouble()
-            if (aimVotes[id] > bestVotes && areaFrac in 0.002..0.72) {
-                bestVotes = aimVotes[id]
-                bestId = id
-            }
-        }
-        stats.release(); centroids.release()
-        if (bestId < 0 || bestVotes < 6) {
-            return null
-        }
-
-        val outBytes = ByteArray(totalPx)
-        for (i in 0 until totalPx) {
-            if (lblData[i] == bestId) outBytes[i] = 255.toByte()
-        }
-        val out = Mat(rows, cols, CvType.CV_8UC1)
-        out.put(0, 0, outBytes)
-        return out
-    }
-
-    /**
-     * Direct pixel-centered 320x320 YUV420 -> BGR conversion over a centered [cropFrac] window
-     * (`1.0` = full sensor frame, `0.5` = 2× zoom crop around the center crosshair).
-     */
-    private fun yuvToBgr320Mat(snap: AutoBoxFrameSnapshot, cropFrac: Double = 1.0): Mat {
+    private fun yuvToBgrMat(snap: AutoBoxFrameSnapshot, outW: Int, outH: Int): Mat {
         val w = snap.width
         val h = snap.height
         val y = snap.y
@@ -490,19 +449,12 @@ object AutoBoxMasker {
         val yStride = snap.yStride
         val uvStride = snap.uvStride
         val uvPix = snap.uvPixelStride
-        val outW = MASK_SIZE
-        val outH = MASK_SIZE
-        val f = cropFrac.coerceIn(0.25, 1.0)
-        val x0 = (1.0 - f) * 0.5 * w
-        val y0 = (1.0 - f) * 0.5 * h
-        val spanW = f * w
-        val spanH = f * h
         val bgr = ByteArray(outW * outH * 3)
-        val colLut = IntArray(outW) { x -> (x0 + (x + 0.5) * spanW / outW).toInt().coerceIn(0, w - 1) }
+        val colLut = IntArray(outW) { x -> ((x + 0.5) * w / outW).toInt().coerceIn(0, w - 1) }
         val uvColLut = IntArray(outW) { x -> (colLut[x] ushr 1) * uvPix }
         var dst = 0
         for (dy in 0 until outH) {
-            val row = (y0 + (dy + 0.5) * spanH / outH).toInt().coerceIn(0, h - 1)
+            val row = ((dy + 0.5) * h / outH).toInt().coerceIn(0, h - 1)
             val yRow = row * yStride
             val uvRow = (row ushr 1) * uvStride
             for (dx in 0 until outW) {
@@ -523,105 +475,4 @@ object AutoBoxMasker {
         mat.put(0, 0, bgr)
         return mat
     }
-
-    private fun boostIfDark(bgr: Mat): Mat {
-        val meanScalar = Core.mean(bgr)
-        val meanLuma = 0.114 * meanScalar.`val`[0] + 0.587 * meanScalar.`val`[1] + 0.299 * meanScalar.`val`[2]
-        if (meanLuma >= 72.0) return bgr
-        val gain = (110.0 / meanLuma.coerceAtLeast(10.0)).coerceIn(1.2, 4.5)
-        val lut = Mat(1, 256, CvType.CV_8UC1)
-        val table = ByteArray(256)
-        for (i in 0 until 256) {
-            val v = ((i * gain) / 255.0).coerceIn(0.0, 1.0).pow(0.68) * 255.0
-            table[i] = v.toInt().coerceIn(0, 255).toByte()
-        }
-        lut.put(0, 0, table)
-        val out = Mat()
-        Core.LUT(bgr, lut, out)
-        lut.release()
-        return out
-    }
-
-    private fun rotateForDisplay(src: Mat, sensorOrientation: Int): Mat {
-        val code = when (((sensorOrientation % 360) + 360) % 360) {
-            90 -> Core.ROTATE_90_CLOCKWISE
-            180 -> Core.ROTATE_180
-            270 -> Core.ROTATE_90_COUNTERCLOCKWISE
-            else -> return src
-        }
-        val dst = Mat()
-        Core.rotate(src, dst, code)
-        return dst
-    }
-
-    private fun unrotateFromDisplay(src: Mat, sensorOrientation: Int): Mat {
-        val code = when (((sensorOrientation % 360) + 360) % 360) {
-            90 -> Core.ROTATE_90_COUNTERCLOCKWISE
-            180 -> Core.ROTATE_180
-            270 -> Core.ROTATE_90_CLOCKWISE
-            else -> return src
-        }
-        val dst = Mat()
-        Core.rotate(src, dst, code)
-        return dst
-    }
-
-    private fun stageAssetsIfPresent(context: Context): File? {
-        val root = File(context.filesDir, "masker")
-        val pkg = File(root, "pkg")
-        val marker = File(root, "staged")
-        if (marker.isFile && marker.readText() == PKG_VERSION && File(pkg, "models/u2net.bin").isFile) {
-            return pkg
-        }
-        val listed = runCatching { context.assets.list(ASSET_ROOT) }.getOrNull()
-        if (listed.isNullOrEmpty()) return null
-        pkg.deleteRecursively()
-        pkg.mkdirs()
-        copyAsset(context, ASSET_ROOT, pkg)
-        marker.writeText(PKG_VERSION)
-        return if (File(pkg, "models/u2net.bin").isFile) pkg else null
-    }
-
-    private fun copyAsset(context: Context, path: String, target: File) {
-        val children = context.assets.list(path).orEmpty()
-        if (children.isEmpty()) {
-            target.parentFile?.mkdirs()
-            context.assets.open(path).use { input ->
-                FileOutputStream(target).use { output -> input.copyTo(output, 1 shl 16) }
-            }
-            target.setExecutable(true, false)
-        } else {
-            target.mkdirs()
-            for (child in children) {
-                if (child == "LICENSES" || child == "SOURCE.md" || child == "SHA256SUMS") continue
-                copyAsset(context, "$path/$child", File(target, child))
-            }
-        }
-    }
-
-    private fun ensureDevicePkg(pkg: File): Boolean {
-        if (devicePkgReady) return true
-        val marker = "$DEVICE_PKG/.version"
-        val current = runShell("cat '$marker' 2>/dev/null").out.trim()
-        if (current == PKG_VERSION) {
-            devicePkgReady = true
-            return true
-        }
-        val staged = runShell(
-            "rm -rf '$DEVICE_PKG' && mkdir -p /data/local/tmp && " +
-                "cp -r '${pkg.absolutePath}' '$DEVICE_PKG' && " +
-                "chmod -R 755 '$DEVICE_PKG' && " +
-                "echo -n '$PKG_VERSION' > '$DEVICE_PKG/.version'",
-        )
-        if (staged.code == 0) devicePkgReady = true
-        return staged.code == 0
-    }
-
-    private data class ShellResult(val code: Int, val out: String)
-
-    private fun runShell(command: String): ShellResult = runCatching {
-        val process = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-        val out = process.inputStream.bufferedReader().readText()
-        ShellResult(process.waitFor(), out)
-    }.getOrElse { ShellResult(-1, "shell failed: ${it.message}") }
 }

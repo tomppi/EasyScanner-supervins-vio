@@ -27,8 +27,8 @@ object TwoViewAutoBox {
 
     const val MIN_SEPARATION_DEG = 18.0
     const val DEFAULT_MARGIN_M = 0.015
-    private const val MIN_MASK_AREA_FRAC = 0.005
-    private const val MAX_MASK_AREA_FRAC = 0.90
+    const val MIN_MASK_AREA_FRAC = 0.005
+    const val MAX_MASK_AREA_FRAC = 0.90
     private const val MIN_DEPTH_M = 0.08
     private const val MAX_DEPTH_M = 2.50
     private const val COARSE_N = 25

@@ -1,4 +1,5 @@
 #include "supervins_frontend.h"
+#include "parallel_pyrlk.h"
 #include "raco_object_roi.h"
 
 #include <algorithm>
@@ -15,20 +16,22 @@
 #define FTAG "SuperVinsTrack"
 
 extern "C" int sp_lightglue_ready();
+extern "C" int sp_lightglue_max_kp();
 extern "C" int sp_lightglue_match(const float *kp0, const float *desc0, int n0,
                                   const float *kp1, const float *desc1, int n1,
                                   int *pairs, int maxPairs);
 extern "C" float sp_lightglue_last_avg_score();
+extern "C" void sp_npu_vio_vis_set_busy(int busy);
 
 namespace supervins {
 
 namespace {
 
-constexpr int LG_MAX_KP = 300;
-constexpr int CERES_MAX_FEATURES = 200;
+constexpr int LG_MAX_KP = 400;
+constexpr int CERES_MAX_FEATURES = 400;
 constexpr int DESC_DIM = 64;
 
-std::atomic<int> g_max_tracks{300};
+std::atomic<int> g_max_tracks{400};
 std::atomic<float> g_min_dist{5.0f};
 std::atomic<int> g_lightglue_on{1};
 std::atomic<int> g_klt_fallback_on{0};
@@ -133,10 +136,12 @@ bool wantsCam0SeedPyr() {
 }
 
 void SuperVinsFrontend::reset(const CameraModel &cam) {
+  base_cam_ = cam;
   cam_ = cam;
   prev_size_ = cv::Size(0, 0);
   prev_pyr_.clear();
   prev_pyr_max_level_ = 0;
+  prev_pyr_win_ = 0;
   prev_ts_ = -1.0;
   next_id_ = 1;
   inlier_rate_hist_.clear();
@@ -186,7 +191,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   const float min_dist2 = min_dist * min_dist;
   const int cfg_max_tracks = g_max_tracks.load(std::memory_order_relaxed);
   const bool use_lg = g_lightglue_on.load(std::memory_order_relaxed) != 0 && sp_lightglue_ready() != 0;
-  const int max_tracks = use_lg ? std::min(cfg_max_tracks, LG_MAX_KP) : cfg_max_tracks;
+  const int lg_cap = use_lg ? std::max(16, std::min(LG_MAX_KP, sp_lightglue_max_kp())) : LG_MAX_KP;
+  const int max_tracks = use_lg ? std::min(cfg_max_tracks, lg_cap) : cfg_max_tracks;
 
   // Step 1: Collect top score-ranked RaCo-C / XFeat detections after bounds & laser-band mask.
   // Do NOT apply greedy large-radius suppression before LightGlue: swapping score order between nearby
@@ -195,7 +201,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   std::vector<cv::Point2f> det_kp;
   std::vector<std::vector<float>> det_desc;
   std::vector<Eigen::Vector3f> det_cov;
-  const int det_cap = use_lg ? LG_MAX_KP : std::max(cfg_max_tracks, 150);
+  const int det_cap = use_lg ? lg_cap : std::max(cfg_max_tracks, 150);
   det_kp.reserve(std::min(std::max(n_det, 0), det_cap));
   det_desc.reserve(std::min(std::max(n_det, 0), det_cap));
   det_cov.reserve(std::min(std::max(n_det, 0), det_cap));
@@ -252,6 +258,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(cur_pyr_win, cur_pyr_win), cur_pyr_max_level, true);
   };
   const int shared_pyr_level = std::min(prev_pyr_max_level_, cur_pyr_max_level);
+  const int shared_pyr_win = (prev_pyr_win_ > 0) ? std::min(prev_pyr_win_, cur_pyr_win) : cur_pyr_win;
   double lg_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
 
   // Step 2: Frame-to-frame matching against previous frame.
@@ -260,8 +267,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     std::vector<char> prev_gated(prev_kp_.size(), 0);
 
     if (use_lg && det_kp.size() >= 2 && prev_desc_.size() == prev_kp_.size()) {
-      const int n_prev = std::min((int)prev_kp_.size(), LG_MAX_KP);
-      const int n_cur = std::min((int)det_kp.size(), LG_MAX_KP);
+      const int n_prev = std::min((int)prev_kp_.size(), lg_cap);
+      const int n_cur = std::min((int)det_kp.size(), lg_cap);
 
       std::vector<float> pk((size_t)n_prev * 2);
       std::vector<float> pd((size_t)n_prev * DESC_DIM);
@@ -281,6 +288,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       std::vector<int> pairs((size_t)n_prev * 2, -1);
       const auto t_lg0 = std::chrono::steady_clock::now();
       const int np = sp_lightglue_match(pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur, pairs.data(), n_prev);
+      // Release the vio-vis HTP priority hint immediately after LighterGlue finishes so background
+      // vio-loop / SplatLock can use Hexagon HTP during PyrLK + PoseLib without waiting for feed return.
+      sp_npu_vio_vis_set_busy(0);
       lg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lg0).count();
       lg_matches = np;
       lg_avg_conf = sp_lightglue_last_avg_score();
@@ -327,37 +337,58 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         const auto t_lk0 = std::chrono::steady_clock::now();
         ensureCurPyr();
         const int ref_level = std::min(0, shared_pyr_level);
-        const int ref_win = seed_only_pyr ? kSeedLkWin : kLkWin;
+        const int ref_win = std::min(seed_only_pyr ? kSeedLkWin : kLkWin, shared_pyr_win);
         const float maxFbCanonPx = hiResPyr ? 0.35f : 0.40f;
         auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
         std::vector<uchar> st1, st2;
         std::vector<float> err;
-        cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
-        std::vector<cv::Point2f> lk_bwd = lk_prev;
-        cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, lk_fwd, lk_bwd, st2, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
-        // Evaluate PyrLK acceptance against the original LightGlue seed BEFORE cornerSubPix
-        // mutates lk_seed[k], so rejected PyrLK matches are never re-accepted after fallback refinement.
-        std::vector<char> lk_accepted(cand_a.size(), 0);
-        std::vector<cv::Point2f> fallback_seeds;
-        std::vector<size_t> fallback_k;
+        // Bit-exact forward pre-filter BEFORE backward PyrLK: skip backward LK for any point
+        // already rejected by forward status, bounds, laser band, or >2.0 px seed deviation.
+        std::vector<size_t> bwd_idx;
+        std::vector<cv::Point2f> bwd_fwd;
+        std::vector<cv::Point2f> bwd_prev;
+        bwd_idx.reserve(cand_a.size());
+        bwd_fwd.reserve(cand_a.size());
+        bwd_prev.reserve(cand_a.size());
         for (size_t k = 0; k < cand_a.size(); ++k) {
+          if (!st1[k]) continue;
           const cv::Point2f fwdCanon = fromPyr(lk_fwd[k]);
-          const cv::Point2f bwdCanon = fromPyr(lk_bwd[k]);
-          const bool lkOk = st1[k] && st2[k] && inBounds(fwdCanon, W, H) && !laserBandHit(fwdCanon.x, fwdCanon.y) &&
-                            cv::norm(fwdCanon - lk_seed[k]) <= 2.0f && cv::norm(bwdCanon - prev_kp_[cand_a[k]]) <= maxFbCanonPx;
-          if (lkOk) {
-            lk_accepted[k] = 1;
-          } else if (kp_cov == nullptr) {
-            // Sub-pixel refine integer-grid XFeat fallback seeds only (RaCo-C kp_cov!=nullptr already
-            // emits continuous 3x3 softmax sub-pixel peaks aligned with its 2x2 covariance ellipse).
-            fallback_seeds.push_back(lk_seed[k]);
-            fallback_k.push_back(k);
+          if (inBounds(fwdCanon, W, H) && !laserBandHit(fwdCanon.x, fwdCanon.y) &&
+              cv::norm(fwdCanon - lk_seed[k]) <= 2.0f) {
+            bwd_idx.push_back(k);
+            bwd_fwd.push_back(lk_fwd[k]);
+            bwd_prev.push_back(lk_prev[k]);
           }
         }
-        if (kp_cov == nullptr && !fallback_seeds.empty()) {
-          refineCornerSubPixSafe(gray, fallback_seeds, W, H, 1.0f);
-          for (size_t j = 0; j < fallback_k.size(); ++j) lk_seed[fallback_k[j]] = fallback_seeds[j];
+        std::vector<char> lk_accepted(cand_a.size(), 0);
+        if (!bwd_fwd.empty()) {
+          parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, bwd_fwd, bwd_prev, st2, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+          for (size_t j = 0; j < bwd_idx.size(); ++j) {
+            const size_t k = bwd_idx[j];
+            if (st2[j] && cv::norm(fromPyr(bwd_prev[j]) - prev_kp_[cand_a[k]]) <= maxFbCanonPx) {
+              lk_accepted[k] = 1;
+            }
+          }
+        }
+
+        // Evaluate fallback cornerSubPix ONLY for rejected points (identical to original).
+        std::vector<cv::Point2f> fallback_seeds;
+        std::vector<size_t> fallback_k;
+        if (kp_cov == nullptr) {
+          for (size_t k = 0; k < cand_a.size(); ++k) {
+            if (!lk_accepted[k]) {
+              // Sub-pixel refine integer-grid XFeat fallback seeds only (RaCo-C kp_cov!=nullptr already
+              // emits continuous 3x3 softmax sub-pixel peaks aligned with its 2x2 covariance ellipse).
+              fallback_seeds.push_back(lk_seed[k]);
+              fallback_k.push_back(k);
+            }
+          }
+          if (!fallback_seeds.empty()) {
+            refineCornerSubPixSafe(gray, fallback_seeds, W, H, 1.0f);
+            for (size_t j = 0; j < fallback_k.size(); ++j) lk_seed[fallback_k[j]] = fallback_seeds[j];
+          }
         }
         lk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lk0).count();
 
@@ -403,8 +434,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
           std::vector<float> err;
-          cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(kLkWin, kLkWin), shared_pyr_level, crit);
-          cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(kLkWin, kLkWin), shared_pyr_level, crit);
+          const int bridge_win = std::min(kLkWin, shared_pyr_win);
+          parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(bridge_win, bridge_win), shared_pyr_level, crit);
+          parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(bridge_win, bridge_win), shared_pyr_level, crit);
           for (size_t k = 0; k < um_idx.size() && klt_carried < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
             const cv::Point2f fwdCanon = fromPyr(um_fwd[k]);
@@ -452,8 +484,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       std::vector<cv::Point2f> fwd, bwd;
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      cv::calcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
-      cv::calcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(kLkWin, kLkWin), fb_level, crit);
+      const int fb_win = std::min(kLkWin, shared_pyr_win);
+      parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err, cv::Size(fb_win, fb_win), fb_level, crit);
+      parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(fb_win, fb_win), fb_level, crit);
       for (size_t i = 0; i < prev_kp_.size(); ++i) {
         if (!st1[i] || !st2[i]) continue;
         const cv::Point2f fwdCanon = fromPyr(fwd[i]);
@@ -642,9 +675,58 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   }
 
   // Step 4: Enforce min_dist spacing among tracked points (prefer longer tracks) + replenish with new SuperPoint detections.
+  const ObjectRoi2D obj_roi = getObjectRoi640();
+  Track3DGateSnapshot gate3d;
+  if (obj_roi.active && obj_roi.is3DBox) {
+    snapshotTrack3DGate(gate3d);
+  }
+  int demoted_3d_cnt = 0;
+  auto trackInObj = [&](int fid, const cv::Point2f &pt) -> bool {
+    if (!obj_roi.active) return false;
+    if (gate3d.active) {
+      const int8_t cls = gate3d.classify(fid);
+      if (cls > 0) return true;
+      if (cls < 0) return false;  // Confirmed outside 3D Scan Box (wall/table behind or clutter in front)
+    }
+    return obj_roi.contains(pt.x, pt.y);
+  };
+  const bool obj_roi_quota_on = obj_roi.validForQuota((float)W, (float)H);
+  const bool obj_roi_strict = obj_roi.userExplicit || obj_roi.is3DBox;
+  const int obj_track_quota = obj_roi_quota_on
+      ? std::max(1, std::min(max_tracks, (int)std::ceil(max_tracks * obj_roi.quota)))
+      : 0;
+  auto computeMaxOutside = [](int inCount, int capTotal, float q) -> int {
+    if (inCount < 20) return capTotal;  // Box off-screen/empty: keep full wide-FOV VIO alive
+    const float qc = std::clamp(q, 0.10f, 0.95f);
+    constexpr int kMinTotalVio = 100;
+    const int byRatio = (int)std::ceil((double)inCount * (1.0 - (double)qc) / (double)qc);
+    const int floorOut = std::max(0, kMinTotalVio - inCount);
+    return std::min(std::max(0, capTotal - inCount), std::max(byRatio, floorOut));
+  };
+  int max_outside_tracked = max_tracks;
+  if (obj_roi_quota_on && obj_roi_strict) {
+    int avail_in = 0;
+    for (size_t i = 0; i < tracked_kp.size(); ++i) {
+      const bool in2d = obj_roi.contains(tracked_kp[i].x, tracked_kp[i].y);
+      const bool in3d = trackInObj(tracked_ids[i], tracked_kp[i]);
+      if (in2d && !in3d) ++demoted_3d_cnt;
+      if (in3d) ++avail_in;
+    }
+    for (size_t b = 0; b < det_kp.size(); ++b) {
+      if (!det_used[b] && obj_roi.contains(det_kp[b].x, det_kp[b].y)) ++avail_in;
+    }
+    const int capped_in = std::min(obj_track_quota, avail_in);
+    max_outside_tracked = computeMaxOutside(capped_in, max_tracks, obj_roi.quota);
+  }
+
   std::vector<size_t> order(tracked_kp.size());
   for (size_t i = 0; i < order.size(); ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (obj_roi_quota_on && obj_roi_strict) {
+      const bool in_a = trackInObj(tracked_ids[a], tracked_kp[a]);
+      const bool in_b = trackInObj(tracked_ids[b], tracked_kp[b]);
+      if (in_a != in_b) return in_a;
+    }
     return tracked_age[a] > tracked_age[b];
   });
 
@@ -665,10 +747,15 @@ FeaturePacket SuperVinsFrontend::trackFrame(
 
   const double dt = (prev_ts_ > 0.0) ? (timestamp - prev_ts_) : 0.0;
   const bool valid_dt = (dt > 1e-4 && dt < 1.0);
+  int kept_outside_tracked = 0;
 
   for (size_t idx : order) {
     if ((int)all_kp.size() >= max_tracks) break;
     const cv::Point2f &pt = tracked_kp[idx];
+    const bool pt_in_roi = obj_roi_quota_on && trackInObj(tracked_ids[idx], pt);
+    if (obj_roi_quota_on && obj_roi_strict && !pt_in_roi && kept_outside_tracked >= max_outside_tracked) {
+      continue;
+    }
     bool crowded = false;
     // Only collapse true sub-NMS duplicates (4 px); never discard distinct matched LightGlue tracks.
     for (const auto &q : all_kp) {
@@ -692,48 +779,60 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     all_age.push_back(tracked_age[idx]);
     all_desc.push_back(std::move(tracked_desc[idx]));
     all_cov.push_back(tracked_cov[idx]);
+    if (!pt_in_roi) ++kept_outside_tracked;
   }
   const int kept_tracked = (int)all_kp.size();
 
   // Refine newly born keypoints to sub-pixel corners BEFORE they enter Ceres/PyrLK.
-  const ObjectRoi2D obj_roi = getObjectRoi640();
-  const bool obj_roi_quota_on = obj_roi.validForQuota((float)W, (float)H);
   std::vector<cv::Point2f> new_pts;
   std::vector<size_t> new_det_idx;
   new_pts.reserve(std::max(0, max_tracks - (int)all_kp.size()));
   new_det_idx.reserve(std::max(0, max_tracks - (int)all_kp.size()));
-  auto tryAddNewDet = [&](size_t b) -> bool {
+  // Allow 4 px spacing inside the 3D Scan Box (matching tracked dedup) instead of 7 px so small
+  // scanned objects pack dense crisp tracks instead of starving down to ~110 features.
+  const float min_dist2_in = (obj_roi_quota_on && obj_roi_strict) ? std::min(min_dist2, 16.0f) : min_dist2;
+  auto tryAddNewDet = [&](size_t b, float d2_lim) -> bool {
     if (det_used[b]) return false;
     const cv::Point2f &pt = det_kp[b];
     for (const auto &q : all_kp) {
       const float dx = pt.x - q.x;
       const float dy = pt.y - q.y;
-      if (dx * dx + dy * dy < min_dist2) return false;
+      if (dx * dx + dy * dy < d2_lim) return false;
     }
     for (const auto &q : new_pts) {
       const float dx = pt.x - q.x;
       const float dy = pt.y - q.y;
-      if (dx * dx + dy * dy < min_dist2) return false;
+      if (dx * dx + dy * dy < d2_lim) return false;
     }
     det_used[b] = 1;
     new_pts.push_back(pt);
     new_det_idx.push_back(b);
     return true;
   };
+  int cur_obj_tracks = 0;
   if (obj_roi_quota_on) {
-    int cur_obj_tracks = 0;
-    for (const auto &q : all_kp) if (obj_roi.contains(q.x, q.y)) ++cur_obj_tracks;
-    const int obj_track_quota = std::max(1, (max_tracks * 35) / 100);
+    for (size_t i = 0; i < all_kp.size(); ++i) if (trackInObj(all_ids[i], all_kp[i])) ++cur_obj_tracks;
     for (size_t b = 0; b < det_kp.size() &&
          (int)(all_kp.size() + new_pts.size()) < max_tracks &&
          cur_obj_tracks < obj_track_quota; ++b) {
       if (det_used[b]) continue;
       if (!obj_roi.contains(det_kp[b].x, det_kp[b].y)) continue;
-      if (tryAddNewDet(b)) ++cur_obj_tracks;
+      if (tryAddNewDet(b, min_dist2_in)) ++cur_obj_tracks;
     }
   }
+  const int max_outside_final = (obj_roi_quota_on && obj_roi_strict)
+      ? computeMaxOutside(cur_obj_tracks, max_tracks, obj_roi.quota)
+      : max_tracks;
+  int cur_outside_tracks = kept_outside_tracked;
   for (size_t b = 0; b < det_kp.size() && (int)(all_kp.size() + new_pts.size()) < max_tracks; ++b) {
-    tryAddNewDet(b);
+    const bool in_box = obj_roi_quota_on && obj_roi.contains(det_kp[b].x, det_kp[b].y);
+    if (obj_roi_quota_on && obj_roi_strict && !in_box && cur_outside_tracks >= max_outside_final) {
+      continue;
+    }
+    const float d2 = (obj_roi_strict && in_box) ? min_dist2_in : min_dist2;
+    if (tryAddNewDet(b, d2) && !in_box) {
+      ++cur_outside_tracks;
+    }
   }
   if (kp_cov == nullptr) {
     refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f);
@@ -799,36 +898,133 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         candidates.push_back(i);
       }
     }
-    if ((int)continuing.size() > ceres_cap) {
-      std::stable_sort(continuing.begin(), continuing.end(), [&](size_t a, size_t b) {
+    if (obj_roi_quota_on && obj_roi_strict) {
+      // Active 3D Scan Box gate (or explicit user ROI): guarantee at least obj_roi.quota (e.g. 70-95%)
+      // of Ceres slots to points inside the 3D box (continuing inside first, then inside
+      // candidates, then continuing outside, then remaining outside/inside candidates).
+      const int obj_ceres_quota = std::max(1, std::min(ceres_cap, (int)std::ceil(ceres_cap * obj_roi.quota)));
+      auto rankCmp = [&](size_t a, size_t b) {
         if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
         return covTrace(a) < covTrace(b);
-      });
-      continuing.resize(ceres_cap);
-    }
-    emit_idx = std::move(continuing);
+      };
+      std::vector<size_t> cont_in, cont_out, cand_in, cand_out;
+      for (size_t idx : continuing) {
+        if (trackInObj(all_ids[idx], all_kp[idx])) cont_in.push_back(idx);
+        else cont_out.push_back(idx);
+      }
+      for (size_t idx : candidates) {
+        if (trackInObj(all_ids[idx], all_kp[idx])) cand_in.push_back(idx);
+        else cand_out.push_back(idx);
+      }
+      std::stable_sort(cont_in.begin(), cont_in.end(), rankCmp);
+      std::stable_sort(cont_out.begin(), cont_out.end(), rankCmp);
+      std::stable_sort(cand_in.begin(), cand_in.end(), rankCmp);
+      std::stable_sort(cand_out.begin(), cand_out.end(), rankCmp);
 
-    if ((int)emit_idx.size() < ceres_cap && !candidates.empty()) {
-      std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
-        if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
-        return covTrace(a) < covTrace(b);
-      });
+      for (size_t idx : cont_in) {
+        if ((int)emit_idx.size() >= ceres_cap) break;
+        emit_idx.push_back(idx);
+      }
+      int obj_emitted = (int)emit_idx.size();
+      std::vector<char> cand_in_used(cand_in.size(), 0);
+      constexpr float kObjSpreadDist2 = 8.0f * 8.0f;
+      for (size_t ci = 0; ci < cand_in.size() && (int)emit_idx.size() < ceres_cap && obj_emitted < obj_ceres_quota; ++ci) {
+        const cv::Point2f &pt = all_kp[cand_in[ci]];
+        bool near = false;
+        for (size_t ei : emit_idx) {
+          const float dx = pt.x - all_kp[ei].x;
+          const float dy = pt.y - all_kp[ei].y;
+          if (dx * dx + dy * dy < kObjSpreadDist2) { near = true; break; }
+        }
+        if (!near) {
+          emit_idx.push_back(cand_in[ci]);
+          cand_in_used[ci] = 1;
+          ++obj_emitted;
+        }
+      }
+      for (size_t ci = 0; ci < cand_in.size() && (int)emit_idx.size() < ceres_cap && obj_emitted < obj_ceres_quota; ++ci) {
+        if (!cand_in_used[ci]) {
+          emit_idx.push_back(cand_in[ci]);
+          cand_in_used[ci] = 1;
+          ++obj_emitted;
+        }
+      }
+      for (size_t idx : cont_out) {
+        if ((int)emit_idx.size() >= ceres_cap) break;
+        emit_idx.push_back(idx);
+      }
       constexpr float kSpreadDist2 = 14.0f * 14.0f;
-      constexpr float kObjSpreadDist2 = 10.0f * 10.0f;
-      std::vector<char> cand_picked(candidates.size(), 0);
-      // Pass 0 (when 3D Scan Box active): ensure up to 35% of Ceres tracks sit on the scanned object.
-      if (obj_roi_quota_on) {
-        int obj_emitted = 0;
-        for (size_t ei : emit_idx) if (obj_roi.contains(all_kp[ei].x, all_kp[ei].y)) ++obj_emitted;
-        const int obj_ceres_quota = std::max(1, (ceres_cap * 35) / 100);
-        for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap && obj_emitted < obj_ceres_quota; ++ci) {
+      std::vector<char> cand_out_used(cand_out.size(), 0);
+      for (size_t ci = 0; ci < cand_out.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+        const cv::Point2f &pt = all_kp[cand_out[ci]];
+        bool near = false;
+        for (size_t ei : emit_idx) {
+          const float dx = pt.x - all_kp[ei].x;
+          const float dy = pt.y - all_kp[ei].y;
+          if (dx * dx + dy * dy < kSpreadDist2) { near = true; break; }
+        }
+        if (!near) {
+          emit_idx.push_back(cand_out[ci]);
+          cand_out_used[ci] = 1;
+        }
+      }
+      for (size_t ci = 0; ci < cand_in.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+        if (!cand_in_used[ci]) emit_idx.push_back(cand_in[ci]);
+      }
+      for (size_t ci = 0; ci < cand_out.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+        if (!cand_out_used[ci]) emit_idx.push_back(cand_out[ci]);
+      }
+    } else {
+      if ((int)continuing.size() > ceres_cap) {
+        std::stable_sort(continuing.begin(), continuing.end(), [&](size_t a, size_t b) {
+          if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
+          return covTrace(a) < covTrace(b);
+        });
+        continuing.resize(ceres_cap);
+      }
+      emit_idx = std::move(continuing);
+
+      if ((int)emit_idx.size() < ceres_cap && !candidates.empty()) {
+        std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+          if (all_age[a] != all_age[b]) return all_age[a] > all_age[b];
+          return covTrace(a) < covTrace(b);
+        });
+        constexpr float kSpreadDist2 = 14.0f * 14.0f;
+        constexpr float kObjSpreadDist2 = 10.0f * 10.0f;
+        std::vector<char> cand_picked(candidates.size(), 0);
+        // Pass 0 (when 3D Scan Box active): ensure up to quota of Ceres tracks sit inside the 3D box.
+        if (obj_roi_quota_on) {
+          int obj_emitted = 0;
+          for (size_t ei : emit_idx) if (trackInObj(all_ids[ei], all_kp[ei])) ++obj_emitted;
+          const int obj_ceres_quota = std::max(1, (int)std::ceil(ceres_cap * obj_roi.quota));
+          for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap && obj_emitted < obj_ceres_quota; ++ci) {
+            const cv::Point2f &pt = all_kp[candidates[ci]];
+            if (!trackInObj(all_ids[candidates[ci]], pt)) continue;
+            bool near = false;
+            for (size_t ei : emit_idx) {
+              const float dx = pt.x - all_kp[ei].x;
+              const float dy = pt.y - all_kp[ei].y;
+              if (dx * dx + dy * dy < kObjSpreadDist2) {
+                near = true;
+                break;
+              }
+            }
+            if (!near) {
+              emit_idx.push_back(candidates[ci]);
+              cand_picked[ci] = 1;
+              ++obj_emitted;
+            }
+          }
+        }
+        // Pass 1: spatially spread promotions across the 640x480 image.
+        for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+          if (cand_picked[ci]) continue;
           const cv::Point2f &pt = all_kp[candidates[ci]];
-          if (!obj_roi.contains(pt.x, pt.y)) continue;
           bool near = false;
           for (size_t ei : emit_idx) {
             const float dx = pt.x - all_kp[ei].x;
             const float dy = pt.y - all_kp[ei].y;
-            if (dx * dx + dy * dy < kObjSpreadDist2) {
+            if (dx * dx + dy * dy < kSpreadDist2) {
               near = true;
               break;
             }
@@ -836,31 +1032,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           if (!near) {
             emit_idx.push_back(candidates[ci]);
             cand_picked[ci] = 1;
-            ++obj_emitted;
           }
         }
-      }
-      // Pass 1: spatially spread promotions across the 640x480 image.
-      for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
-        if (cand_picked[ci]) continue;
-        const cv::Point2f &pt = all_kp[candidates[ci]];
-        bool near = false;
-        for (size_t ei : emit_idx) {
-          const float dx = pt.x - all_kp[ei].x;
-          const float dy = pt.y - all_kp[ei].y;
-          if (dx * dx + dy * dy < kSpreadDist2) {
-            near = true;
-            break;
-          }
+        // Pass 2: fill any remaining slots by (age desc, lowest covariance trace).
+        for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
+          if (!cand_picked[ci]) emit_idx.push_back(candidates[ci]);
         }
-        if (!near) {
-          emit_idx.push_back(candidates[ci]);
-          cand_picked[ci] = 1;
-        }
-      }
-      // Pass 2: fill any remaining slots by (age desc, lowest covariance trace).
-      for (size_t ci = 0; ci < candidates.size() && (int)emit_idx.size() < ceres_cap; ++ci) {
-        if (!cand_picked[ci]) emit_idx.push_back(candidates[ci]);
       }
     }
   }
@@ -876,7 +1053,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
             all_vel[i].x(), all_vel[i].y(),
             (double)all_cov[i].x(), (double)all_cov[i].y(), (double)all_cov[i].z();
     if (all_cov[i].x() > 0.0f && all_cov[i].z() > 0.0f) cov_cnt++;
-    if (obj_roi.active && obj_roi.contains(all_kp[i].x, all_kp[i].y)) obj_emit_cnt++;
+    if (obj_roi.active && trackInObj(all_ids[i], all_kp[i])) obj_emit_cnt++;
     packet[all_ids[i]].emplace_back(0, feat);
     next_emitted.insert(all_ids[i]);
   }
@@ -884,12 +1061,14 @@ FeaturePacket SuperVinsFrontend::trackFrame(
 
   last_tracked_ = kept_tracked;
   last_total_ = (int)all_kp.size();
+  last_obj_count_ = obj_emit_cnt;
+  last_demoted_3d_ = demoted_3d_cnt;
   if (++log_counter_ % 30 == 0) {
     int age4 = 0;
     for (int a : all_age) if (a >= 4) age4++;
     __android_log_print(ANDROID_LOG_INFO, FTAG,
-                        "mode=%s pl=%s cov=%d/%zu obj=%d det=%d/%d lg=%d(%.1fms) lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
-                        use_lg ? "LightGlue" : "KLT", pl_mode, cov_cnt, emit_idx.size(), obj_emit_cnt,
+                        "mode=%s pl=%s cov=%d/%zu obj=%d(3dOut=%d) det=%d/%d lg=%d(%.1fms) lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
+                        use_lg ? "LightGlue" : "KLT", pl_mode, cov_cnt, emit_idx.size(), obj_emit_cnt, demoted_3d_cnt,
                         (int)det_kp.size(), n_det,
                         lg_matches, lg_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_refined, klt_carried,
                         f_degenerate ? 1 : 0,
@@ -900,6 +1079,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   prev_size_ = gray.size();
   prev_pyr_ = std::move(cur_pyr);
   prev_pyr_max_level_ = cur_pyr_max_level;
+  prev_pyr_win_ = cur_pyr_win;
   prev_ts_ = timestamp;
   prev_kp_ = std::move(all_kp);
   prev_un_ = std::move(all_un);

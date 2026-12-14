@@ -42,14 +42,79 @@ namespace poselib {
 void RelativePoseEstimator::generate_models(std::vector<CameraPose> *models) {
     sampler.generate_sample(&sample);
     for (size_t k = 0; k < sample_sz; ++k) {
-        x1s[k] = x1[sample[k]].homogeneous().normalized();
-        x2s[k] = x2[sample[k]].homogeneous().normalized();
+        x1s[k] = u1[sample[k]];
+        x2s[k] = u2[sample[k]];
     }
     relpose_5pt(x1s, x2s, models);
 }
 
 double RelativePoseEstimator::score_model(const CameraPose &pose, size_t *inlier_count) const {
-    return compute_sampson_msac_score(pose, x1, x2, opt.max_epipolar_error * opt.max_epipolar_error, inlier_count);
+    return score_model_bounded(pose, inlier_count, std::numeric_limits<double>::max(), num_data);
+}
+
+double RelativePoseEstimator::score_model_bounded(const CameraPose &pose, size_t *inlier_count,
+                                                  double best_score, size_t best_inliers) const {
+    const double sq_threshold = opt.max_epipolar_error * opt.max_epipolar_error;
+    const Eigen::Matrix3d R = pose.R();
+    const double R00 = R(0, 0), R01 = R(0, 1), R02 = R(0, 2);
+    const double R10 = R(1, 0), R11 = R(1, 1), R12 = R(1, 2);
+    const double R20 = R(2, 0), R21 = R(2, 1), R22 = R(2, 2);
+    const double tx = pose.t(0), ty = pose.t(1), tz = pose.t(2);
+
+    // E = [t]_x * R
+    const double E0_0 = -tz * R10 + ty * R20, E0_1 = -tz * R11 + ty * R21, E0_2 = -tz * R12 + ty * R22;
+    const double E1_0 =  tz * R00 - tx * R20, E1_1 =  tz * R01 - tx * R21, E1_2 =  tz * R02 - tx * R22;
+    const double E2_0 = -ty * R00 + tx * R10, E2_1 = -ty * R01 + tx * R11, E2_2 = -ty * R02 + tx * R12;
+
+    const size_t n = x1.size();
+    size_t inl = 0;
+    double score = 0.0;
+    for (size_t k = 0; k < n; ++k) {
+        const double x1_0 = x1[k](0), x1_1 = x1[k](1);
+        const double x2_0 = x2[k](0), x2_1 = x2[k](1);
+
+        const double Ex1_0 = E0_0 * x1_0 + E0_1 * x1_1 + E0_2;
+        const double Ex1_1 = E1_0 * x1_0 + E1_1 * x1_1 + E1_2;
+        const double Ex1_2 = E2_0 * x1_0 + E2_1 * x1_1 + E2_2;
+
+        const double Ex2_0 = E0_0 * x2_0 + E1_0 * x2_1 + E2_0;
+        const double Ex2_1 = E0_1 * x2_0 + E1_1 * x2_1 + E2_1;
+
+        const double C = x2_0 * Ex1_0 + x2_1 * Ex1_1 + Ex1_2;
+        const double Cx = Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1;
+        const double Cy = Ex2_0 * Ex2_0 + Ex2_1 * Ex2_1;
+        const double r2 = (C * C) / (Cx + Cy);
+
+        if (r2 < sq_threshold) {
+            // Exact inlined check_cheirality using precomputed unit rays u1[k], u2[k] and hoisted R.
+            const Eigen::Vector3d &p1 = u1[k];
+            const Eigen::Vector3d &p2 = u2[k];
+            const double rx = R00 * p1(0) + R01 * p1(1) + R02 * p1(2);
+            const double ry = R10 * p1(0) + R11 * p1(1) + R12 * p1(2);
+            const double rz = R20 * p1(0) + R21 * p1(1) + R22 * p1(2);
+            const double a = -(rx * p2(0) + ry * p2(1) + rz * p2(2));
+            const double b1 = -(rx * tx + ry * ty + rz * tz);
+            const double b2 = p2(0) * tx + p2(1) * ty + p2(2) * tz;
+            const double lambda1 = b1 - a * b2;
+            const double lambda2 = -a * b1 + b2;
+            const double min_d = 0.01 * (1.0 - a * a);
+            if (lambda1 > min_d && lambda2 > min_d) {
+                ++inl;
+                score += r2;
+            } else {
+                score += sq_threshold;
+            }
+        } else {
+            score += sq_threshold;
+        }
+        // Exact MSAC branch-and-bound abort: if neither score nor max possible inliers can beat current best.
+        if (score >= best_score && inl + (n - 1 - k) <= best_inliers) {
+            *inlier_count = 0;
+            return best_score;
+        }
+    }
+    *inlier_count = inl;
+    return score;
 }
 
 void RelativePoseEstimator::refine_model(CameraPose *pose) const {
@@ -58,24 +123,55 @@ void RelativePoseEstimator::refine_model(CameraPose *pose) const {
     bundle_opt.loss_scale = opt.max_epipolar_error;
     bundle_opt.max_iterations = 25;
 
-    // Find approximate inliers and bundle over these with a truncated loss
-    std::vector<char> inliers;
-    int num_inl = get_inliers(*pose, x1, x2, 5 * (opt.max_epipolar_error * opt.max_epipolar_error), &inliers);
-    std::vector<Eigen::Vector2d> x1_inlier, x2_inlier;
-    x1_inlier.reserve(num_inl);
-    x2_inlier.reserve(num_inl);
+    // Find approximate inliers (5x sq_thresh) using hoisted R + precomputed unit rays (zero sqrt/allocs).
+    const double sq_threshold = 5.0 * (opt.max_epipolar_error * opt.max_epipolar_error);
+    const Eigen::Matrix3d R = pose->R();
+    const double R00 = R(0, 0), R01 = R(0, 1), R02 = R(0, 2);
+    const double R10 = R(1, 0), R11 = R(1, 1), R12 = R(1, 2);
+    const double R20 = R(2, 0), R21 = R(2, 1), R22 = R(2, 2);
+    const double tx = pose->t(0), ty = pose->t(1), tz = pose->t(2);
+    const double E0_0 = -tz * R10 + ty * R20, E0_1 = -tz * R11 + ty * R21, E0_2 = -tz * R12 + ty * R22;
+    const double E1_0 =  tz * R00 - tx * R20, E1_1 =  tz * R01 - tx * R21, E1_2 =  tz * R02 - tx * R22;
+    const double E2_0 = -ty * R00 + tx * R10, E2_1 = -ty * R01 + tx * R11, E2_2 = -ty * R02 + tx * R12;
 
-    if (num_inl <= 5) {
-        return;
+    x1_inlier_buf.clear();
+    x2_inlier_buf.clear();
+    if (x1_inlier_buf.capacity() < num_data) {
+        x1_inlier_buf.reserve(num_data);
+        x2_inlier_buf.reserve(num_data);
     }
-
-    for (size_t pt_k = 0; pt_k < x1.size(); ++pt_k) {
-        if (inliers[pt_k]) {
-            x1_inlier.push_back(x1[pt_k]);
-            x2_inlier.push_back(x2[pt_k]);
+    for (size_t k = 0; k < num_data; ++k) {
+        const double x1_0 = x1[k](0), x1_1 = x1[k](1);
+        const double x2_0 = x2[k](0), x2_1 = x2[k](1);
+        const double Ex1_0 = E0_0 * x1_0 + E0_1 * x1_1 + E0_2;
+        const double Ex1_1 = E1_0 * x1_0 + E1_1 * x1_1 + E1_2;
+        const double Ex1_2 = E2_0 * x1_0 + E2_1 * x1_1 + E2_2;
+        const double Ex2_0 = E0_0 * x2_0 + E1_0 * x2_1 + E2_0;
+        const double Ex2_1 = E0_1 * x2_0 + E1_1 * x2_1 + E2_1;
+        const double C = x2_0 * Ex1_0 + x2_1 * Ex1_1 + Ex1_2;
+        const double r2 = (C * C) / (Ex1_0 * Ex1_0 + Ex1_1 * Ex1_1 + Ex2_0 * Ex2_0 + Ex2_1 * Ex2_1);
+        if (r2 < sq_threshold) {
+            const Eigen::Vector3d &p1 = u1[k];
+            const Eigen::Vector3d &p2 = u2[k];
+            const double rx = R00 * p1(0) + R01 * p1(1) + R02 * p1(2);
+            const double ry = R10 * p1(0) + R11 * p1(1) + R12 * p1(2);
+            const double rz = R20 * p1(0) + R21 * p1(1) + R22 * p1(2);
+            const double a = -(rx * p2(0) + ry * p2(1) + rz * p2(2));
+            const double b1 = -(rx * tx + ry * ty + rz * tz);
+            const double b2 = p2(0) * tx + p2(1) * ty + p2(2) * tz;
+            const double lambda1 = b1 - a * b2;
+            const double lambda2 = -a * b1 + b2;
+            const double min_d = 0.01 * (1.0 - a * a);
+            if (lambda1 > min_d && lambda2 > min_d) {
+                x1_inlier_buf.push_back(x1[k]);
+                x2_inlier_buf.push_back(x2[k]);
+            }
         }
     }
-    refine_relpose(x1_inlier, x2_inlier, pose, bundle_opt);
+    if (x1_inlier_buf.size() <= 5) {
+        return;
+    }
+    refine_relpose(x1_inlier_buf, x2_inlier_buf, pose, bundle_opt);
 }
 
 void SharedFocalRelativePoseEstimator::generate_models(ImagePairVector *models) {
