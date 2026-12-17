@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.5.97] - 2026-12-17
+
+### Added
+- **Offline FP16 6-DoF Global BA Stack (`offline_raco_aliked_lg.cpp/.h`, `offline_global_raco_ba.h`, `raco_offline_fp16.tflite`, `aliked_desc_fp16.tflite`, `lightglue_plus_fp16.tflite`)**:
+  - Upgraded post-capture Global 6-DoF Bundle Adjustment to full-precision **FP16 Hexagon HTP** models (`RaCo-FP16` + `ALIKED-FP16` + `LightGlue+-FP16`, `~1,536 kp/kf`) combined with `960×720` GPU ZNCC photometric patch refinement, Wide-camera observations, and `12k+` laser-depth metric factors — while keeping live VIO and Pre-Scan Lock fast on lightweight W8A16 models.
+- **2-Stage Cross-Sweep Laser Point-to-Plane Trajectory Refiner (`laser_post_ba_refiner.h`, `VioLoopTrajectoryPolisher.kt`, `vio_jni.cpp`)**:
+  - Runs post-BA spline-knot point-to-plane alignment directly across overlapping laser sweeps (`0.94 → 0.14 mm` median residual in `8.3 s` on `1.60M` pts), cutting measured box-wall MAD in half (`0.59–0.78 mm` → **`0.31–0.46 mm`**).
+- **Vulkan GPU Compute Hub & GPU Laser Stripe Detector (`vk_compute_hub.cpp/.h`, `shaders/*.comp`, `gpu_laser.rs`, `laser_pass1.comp`, `laser_row_peaks.comp`, `laser_col_peaks.comp`, `laser_col_reduce.comp`, `RootGpuClockLocker.kt`)**:
+  - Offloaded `1920×1440` laser stripe extraction, stereo rectification pyramids (`stereo_rect_pyr.comp`), image downsampling (`pyr_down.comp`), batch ZNCC (`zncc_batch.comp`), and `mnn64`/`mnn128` descriptor matching to Vulkan compute shaders on Adreno GPU, plus an optional rooted GPU clock-lock pill (`GPU: 730M`) in the HUD.
+- **Live Reflection Suppression & Optional On-Demand Post-BA Reflection Cleaner (`laser.rs`, `StereoLaserTriangulator.kt`, `LaserStripeFilter.kt`, `LaserReflectionCleaner.kt`, `LaserOnlyExporter.kt`, `SplatLibraryActivity.kt`, `SplatLibrary.kt`)**:
+  - Added a **ray-extrapolated 2D `+`/`T`-cross glare guard** in `laser.rs` that strips vertical specular spikes above glossy surfaces while preserving genuine L/Z ledges.
+  - Added a **live zero-copy Ultrawide stereo laser-plane epipolar gate** (`0.3–1.1 ms/frame`, locked `30.0 fps`) with pure-chroma shoulder contrast, edge-pinned peak rejection, and occlusion-notch bridging.
+  - Added an **optional on-demand `Clean Reflections` button** in **Scans & Splats** (Files & Sessions tabs) running the post-BA multi-view dual-ray (`Camera + Laser Emitter`) visibility cleaner into a **non-destructive separate copy** (`laser-cleaned.ply` + `laser-cleaned-<session>.splat`), leaving default raw exports 100% untouched.
+- **Unified All-in-One Fusion Mode & Laser-Preserving Color/MVS Pipeline (`MainActivity.kt`, `LaserMvsFusion.kt`, `PipelineActivity.kt`, `PipelineSettings.kt`)**:
+  - Merged `Laser Only` and `Fusion` into a single **Fusion** workflow: orbit during Pre-Scan (`PRE-VIO` / `3D Box`) to lock BA anchors and automatically capture clean laser-OFF `1920×1440` Lucky-Frame HD photos (with a live `· Np` count badge and `350 ms` laser-OFF settle guard), then sweep with the laser.
+  - Added **Laser-Paint** (photo-colors laser points without dropping a single laser point) and **Full Laser + MVS Gap-Fill** modes in `LaserMvsFusion.kt`, removed automatic U2Net masking from Fusion, and made STL meshing strictly on-demand (`Make STL`).
+- **Dark-Room Torch Control, Diagnostics & Fold5 15 mm Mount (`MainActivity.kt`, `CameraController.kt`, `UwLivePreviewRenderer.kt`, `LiveLaserDriftMonitor.kt`, `LaserLineStraightnessAnalyzer.kt`, `hardware/fold5_laser_mount/`)**:
+  - Added a live **`TORCH: ON/OFF`** HUD toggle for dark-room VIO/photo scanning, live Ultrawide preview (`UwLivePreviewRenderer`), live laser straightness & drift diagnostics, and CAD/STL files for the updated Fold5 15 mm breadboard laser mount.
+
+### Fixed
+- **3D-Box Pre-Scan HD Photo Capture (`MainActivity.kt`)**: Locking `3D Box` (`Box 2/2`) or tapping `PRE-VIO` / `Keep` when VIO is already tracking now reliably turns the USB laser OFF, starts `1920×1440` Lucky-Frame photo capture centered on the locked 3D box, and shows the live saved photo count on the top pill.
+- **Dark-Surface & Steep-Wall Green Laser Detection (`laser.rs`, `laser_pass1.comp`, `laser_row_peaks.comp`, `laser_col_peaks.comp`)**: Fixed threshold/ridge dropouts on dim matte boxes and fixed a GPU pass scheduling slowdown without reducing search accuracy.
+- **Pre-Scan Lock VIO Stability (`MainActivity.kt`, `VioRunner.kt`, `vio_jni.cpp`)**: Prevented FastSAM/offline heavy models from starving live VIO during locking by keeping live lock on lightweight models and reserving full FP16 models for post-capture BA.
+
 ## [1.5.46] - 2026-12-14
 
 ### Added

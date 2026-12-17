@@ -114,6 +114,7 @@ class FullRigCalibController(
     @Volatile private var wideCameraId: String? = null
     @Volatile private var uwCameraId: String? = null
     @Volatile private var rigPairKey: String? = null
+    @Volatile private var fixedBaselineMeters: Double = 0.0
 
     // IMU sensor collection on a dedicated high-priority thread.
     private var imuThread: HandlerThread? = null
@@ -280,6 +281,7 @@ class FullRigCalibController(
         wideCameraId: String? = null,
         uwCameraId: String? = null,
         pairKey: String? = null,
+        fixedBaselineMeters: Double = 0.0,
     ) {
         cancel(silent = true)
         stereoExpected = hasStereo
@@ -290,7 +292,8 @@ class FullRigCalibController(
         var resolvedWideId = wideCameraId?.takeIf { it.isNotBlank() }
         var resolvedUwId = uwCameraId?.takeIf { it.isNotBlank() }
         var resolvedPairKey = pairKey?.takeIf { it.isNotBlank() }
-        if (resolvedWideId == null || (hasStereo && (resolvedUwId == null || resolvedPairKey == null))) {
+        var resolvedFixedBaselineM = if (fixedBaselineMeters.isFinite() && fixedBaselineMeters >= 0.003) fixedBaselineMeters else 0.0
+        if (resolvedWideId == null || (hasStereo && (resolvedUwId == null || resolvedPairKey == null || resolvedFixedBaselineM <= 0.0))) {
             runCatching {
                 val st = AppSettings.load(context)
                 val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
@@ -305,6 +308,9 @@ class FullRigCalibController(
                         if (resolvedWideId == null) resolvedWideId = rig.logicalCameraId
                         if (resolvedUwId == null) resolvedUwId = rig.uwPhysicalId
                         if (resolvedPairKey == null) resolvedPairKey = rig.pairKey
+                        if (resolvedFixedBaselineM <= 0.0 && rig.hasFactoryBaseline) {
+                            resolvedFixedBaselineM = rig.factoryBaselineMeters
+                        }
                     }
                 }
                 if (resolvedWideId == null) {
@@ -317,6 +323,7 @@ class FullRigCalibController(
         this.wideCameraId = resolvedWideId
         this.uwCameraId = if (hasStereo) resolvedUwId else null
         this.rigPairKey = if (hasStereo) resolvedPairKey else null
+        this.fixedBaselineMeters = if (hasStereo) resolvedFixedBaselineM else 0.0
         uwMeanLuma = -1
         imuNoise = null
         solvedWide = null
@@ -468,12 +475,13 @@ class FullRigCalibController(
         val wH = lastWideH
         val uW = lastUwW
         val uH = lastUwH
+        val fixedB = fixedBaselineMeters
         solverExec.execute {
             val wg = fillGuessAt(wGuess, wW, wH, DoubleArray(4))
             val ug = fillGuessAt(uGuess, uW, uH, DoubleArray(4))
             val jsonStr = withNativeHandleRead("{\"ok\":false,\"error\":\"Calibration cancelled\"}") { h ->
                 try {
-                    NativeLib.nativeRigCalibSolveStereo(h, wg, ug)
+                    NativeLib.nativeRigCalibSolveStereo(h, wg, ug, fixedB)
                 } catch (t: Throwable) {
                     "{\"ok\":false,\"error\":\"${t.message}\"}"
                 }

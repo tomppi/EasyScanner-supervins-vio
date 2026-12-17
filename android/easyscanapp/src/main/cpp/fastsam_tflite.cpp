@@ -28,7 +28,7 @@ constexpr int FS_PROTO_W = 160;
 constexpr int FS_PROTO_C = 32;
 constexpr float FS_CONF_THRESH = 0.25f;
 constexpr float FS_NMS_IOU = 0.70f;
-constexpr int FS_MAX_CANDS = 32;
+constexpr int FS_MAX_CANDS = 48;
 
 struct FastSamEngine {
   TfLiteModel* model = nullptr;
@@ -882,19 +882,57 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeFastSamSegmentTapYuv(
   std::memset(e->hires_mask, 0, fastsam::kHiResMaskBytes);
 
   if (sel.best_idx >= 0 && sel.best_idx < (int)cands.size()) {
-    auto& win = cands[sel.best_idx];
+    fastsam::CandidateInstance win = cands[sel.best_idx];
+    // Combine any flush adjacent co-object parts (e.g. lit + shaded + top faces of a box) on 80x60
+    // before shadow-fringe check so shadow stats reflect the complete object.
+    if (sel.merged_indices.size() > 1) {
+      int mergedCnt = 0;
+      float sumX80 = 0.f, sumY80 = 0.f;
+      int minGx = fastsam::kMaskW, maxGx = -1, minGy = fastsam::kMaskH, maxGy = -1;
+      for (int mi : sel.merged_indices) {
+        if (mi < 0 || mi >= (int)cands.size() || mi == sel.best_idx) continue;
+        const auto& part = cands[mi];
+        for (int k = 0; k < fastsam::kMaskBytes; ++k) {
+          if (part.mask[k] != 0u) win.mask[k] = 255u;
+        }
+      }
+      for (int y = 0; y < fastsam::kMaskH; ++y) {
+        for (int x = 0; x < fastsam::kMaskW; ++x) {
+          if (win.mask[y * fastsam::kMaskW + x] != 0u) {
+            ++mergedCnt;
+            sumX80 += ((float)x + 0.5f) / (float)fastsam::kMaskW;
+            sumY80 += ((float)y + 0.5f) / (float)fastsam::kMaskH;
+            if (x < minGx) minGx = x;
+            if (x > maxGx) maxGx = x;
+            if (y < minGy) minGy = y;
+            if (y > maxGy) maxGy = y;
+          }
+        }
+      }
+      if (mergedCnt > 0) {
+        win.pixel_count = mergedCnt;
+        win.area_frac = (float)mergedCnt / (float)fastsam::kMaskBytes;
+        win.cx = sumX80 / (float)mergedCnt;
+        win.cy = sumY80 / (float)mergedCnt;
+        win.x0 = (float)minGx / (float)fastsam::kMaskW;
+        win.y0 = (float)minGy / (float)fastsam::kMaskH;
+        win.x1 = (float)(maxGx + 1) / (float)fastsam::kMaskW;
+        win.y1 = (float)(maxGy + 1) / (float)fastsam::kMaskH;
+      }
+    }
+
     uint8_t trimmed80x60[fastsam::kMaskBytes] = {};
     trimCnt = fastsam::trimCastShadowFringe(win, yuvGrid, trimmed80x60);
 
-    // Decode winning instance at crisp native 160x120 prototype resolution, excluding ONLY cells
-    // actively shaved by `trimCastShadowFringe` so cast-shadow lobes stay removed while un-trimmed
-    // object edges retain full 160x120 fidelity with zero 80x60 right/bottom quantization clipping.
-    const int kWin = win.det_index;
-    const int idxWin = (kWin >= 0 && kWin < (int)kept.size()) ? kept[kWin] : -1;
-    int hiCnt = 0;
-    float sumX = 0.f, sumY = 0.f;
-    int minHx = fastsam::kHiResMaskW, maxHx = -1, minHy = fastsam::kHiResMaskH, maxHy = -1;
-    if (idxWin >= 0) {
+    // Decode winning instance (+ any merged co-object parts) at crisp native 160x120 prototype
+    // resolution, excluding ONLY cells actively shaved by `trimCastShadowFringe`.
+    std::vector<int> decodeIds = sel.merged_indices;
+    if (decodeIds.empty()) decodeIds.push_back(sel.best_idx);
+    for (int ciIdx : decodeIds) {
+      if (ciIdx < 0 || ciIdx >= (int)cands.size()) continue;
+      const int kWin = cands[ciIdx].det_index;
+      const int idxWin = (kWin >= 0 && kWin < (int)kept.size()) ? kept[kWin] : -1;
+      if (idxWin < 0) continue;
       const float* b = keptBoxes.data() + (size_t)kWin * 4;
       const float nx0 = std::clamp((b[0] - (float)padX) * invNewW, 0.f, 1.f);
       const float ny0 = std::clamp((b[1] - (float)padY) * invNewH, 0.f, 1.f);
@@ -911,6 +949,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeFastSamSegmentTapYuv(
         const int py = std::clamp((int)(inY * protoPerInY), 0, FS_PROTO_H - 1);
         uint8_t* dstRow = e->hires_mask + hy * fastsam::kHiResMaskW;
         for (int hx = hx0; hx <= hx1; ++hx) {
+          if (dstRow[hx] != 0u) continue;
           const int cx80 = hx >> 1;
           if (trimmed80x60[cy80 * fastsam::kMaskW + cx80] != 0u) continue;
           const float inX = (float)padX + ((float)hx + 0.5f) * ((float)newW / (float)fastsam::kHiResMaskW);
@@ -920,16 +959,41 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeFastSamSegmentTapYuv(
                            protosI16 + ((size_t)py * FS_PROTO_W + (size_t)px) * FS_PROTO_C) > 0)
               : (dot32_f32(coeffsF32 + (size_t)idxWin * FS_PROTO_C,
                            protosF32 + ((size_t)py * FS_PROTO_W + (size_t)px) * FS_PROTO_C) > 0.0f);
-          if (fg) {
-            dstRow[hx] = 255u;
-            ++hiCnt;
-            sumX += ((float)hx + 0.5f) / (float)fastsam::kHiResMaskW;
-            sumY += ((float)hy + 0.5f) / (float)fastsam::kHiResMaskH;
-            if (hx < minHx) minHx = hx;
-            if (hx > maxHx) maxHx = hx;
-            if (hy < minHy) minHy = hy;
-            if (hy > maxHy) maxHy = hy;
-          }
+          if (fg) dstRow[hx] = 255u;
+        }
+      }
+    }
+    // Seal any 1-px cracks along shared corner seams when multiple faces were merged.
+    if (decodeIds.size() > 1) {
+      uint8_t sealed[fastsam::kHiResMaskBytes];
+      std::memcpy(sealed, e->hires_mask, fastsam::kHiResMaskBytes);
+      for (int hy = 1; hy < fastsam::kHiResMaskH - 1; ++hy) {
+        const int row = hy * fastsam::kHiResMaskW;
+        for (int hx = 1; hx < fastsam::kHiResMaskW - 1; ++hx) {
+          if (e->hires_mask[row + hx] != 0u) continue;
+          const bool hBridge = e->hires_mask[row + hx - 1] != 0u && e->hires_mask[row + hx + 1] != 0u;
+          const bool vBridge = e->hires_mask[row - fastsam::kHiResMaskW + hx] != 0u &&
+                               e->hires_mask[row + fastsam::kHiResMaskW + hx] != 0u;
+          if (hBridge || vBridge) sealed[row + hx] = 255u;
+        }
+      }
+      std::memcpy(e->hires_mask, sealed, fastsam::kHiResMaskBytes);
+    }
+
+    int hiCnt = 0;
+    float sumX = 0.f, sumY = 0.f;
+    int minHx = fastsam::kHiResMaskW, maxHx = -1, minHy = fastsam::kHiResMaskH, maxHy = -1;
+    for (int hy = 0; hy < fastsam::kHiResMaskH; ++hy) {
+      const uint8_t* row = e->hires_mask + hy * fastsam::kHiResMaskW;
+      for (int hx = 0; hx < fastsam::kHiResMaskW; ++hx) {
+        if (row[hx] != 0u) {
+          ++hiCnt;
+          sumX += ((float)hx + 0.5f) / (float)fastsam::kHiResMaskW;
+          sumY += ((float)hy + 0.5f) / (float)fastsam::kHiResMaskH;
+          if (hx < minHx) minHx = hx;
+          if (hx > maxHx) maxHx = hx;
+          if (hy < minHy) minHy = hy;
+          if (hy > maxHy) maxHy = hy;
         }
       }
     }
@@ -982,9 +1046,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeFastSamSegmentTapYuv(
     std::snprintf(buf, sizeof(buf), "%s%.1f%%@%.2f", i ? "," : "", ci.area_frac * 100.f, ci.score);
     topSummary += buf;
   }
-  FSLOG("FastSAM-Tap [%s] tap=(%.3f,%.3f) prep=%.1fms infer=%.1fms post=%.1fms cands=%zu[%s] found=%d src=%d area=%.1f%% trim=%d sc=%.2f",
+  FSLOG("FastSAM-Tap [%s] tap=(%.3f,%.3f) prep=%.1fms infer=%.1fms post=%.1fms cands=%zu[%s] found=%d src=%d prom=%d merged=%zu area=%.1f%% trim=%d sc=%.2f",
         e->backend.c_str(), tapU, tapV, prepMs, inferMs, postMs, cands.size(), topSummary.c_str(),
-        (int)res[0], sel.lock_source, res[7] * 100.f, trimCnt, res[8]);
+        (int)res[0], sel.lock_source, sel.promoted_superset ? 1 : 0, sel.merged_indices.size(),
+        res[7] * 100.f, trimCnt, res[8]);
 
   jfloatArray out = env->NewFloatArray(12);
   if (!out) return nullptr;

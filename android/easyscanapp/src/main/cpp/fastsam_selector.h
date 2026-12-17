@@ -61,7 +61,206 @@ struct SelectionParams {
 struct SelectionResult {
   int best_idx = -1;
   int lock_source = LOCK_NONE;
+  bool promoted_superset = false;
+  std::vector<int> merged_indices;  // includes best_idx plus any flush adjacent co-object parts
 };
+
+namespace detail {
+
+inline int countTouchedBorders(const CandidateInstance& c) {
+  int b = 0;
+  if (c.x0 <= 0.025f) ++b;
+  if (c.x1 >= 0.975f) ++b;
+  if (c.y0 <= 0.025f) ++b;
+  if (c.y1 >= 0.975f) ++b;
+  return b;
+}
+
+inline int maskIntersectionCount(const uint8_t* a, const uint8_t* b) {
+  int inter = 0;
+  for (int i = 0; i < kMaskBytes; ++i) {
+    if (a[i] != 0u && b[i] != 0u) ++inter;
+  }
+  return inter;
+}
+
+/// Promotes a tapped sub-part (e.g. printed sticker, lid, or one face of a box) to an enclosing
+/// whole-object candidate when one exists, while rejecting giant desk/wall background slabs.
+inline int promoteTapToWholeObject(
+    const std::vector<CandidateInstance>& cands,
+    int seedIdx,
+    float maxWholeArea = 0.42f) {
+  if (seedIdx < 0 || seedIdx >= (int)cands.size()) return seedIdx;
+  int cur = seedIdx;
+  for (int pass = 0; pass < 2; ++pass) {
+    const auto& base = cands[cur];
+    if (base.pixel_count <= 0) break;
+    int bestSup = -1;
+    float bestSupScore = -1.f;
+    for (int i = 0; i < (int)cands.size(); ++i) {
+      if (i == cur) continue;
+      const auto& sup = cands[i];
+      if (sup.pixel_count <= base.pixel_count) continue;
+      if (sup.area_frac > maxWholeArea) continue;
+      if (sup.area_frac < base.area_frac * 1.15f) continue;
+      if (sup.area_frac > base.area_frac * 12.0f) continue;
+      if (sup.shadow_penalty < 0.5f) continue;
+      if (sup.score < 0.28f || sup.score < base.score * 0.50f) continue;
+      // Reject tabletops / walls that hug 3+ edges of the camera frame.
+      const int supBorders = countTouchedBorders(sup);
+      if (supBorders >= 3) continue;
+      if (supBorders >= 2 && sup.area_frac > 0.28f) continue;
+
+      const int inter = maskIntersectionCount(base.mask, sup.mask);
+      const float containFrac = (float)inter / (float)base.pixel_count;
+      if (containFrac < 0.78f) continue;
+
+      // Prefer crisp high-confidence whole-object supersets without letting giant slabs win.
+      const float areaFit = (sup.area_frac <= 0.28f) ? 1.0f : (1.0f - (sup.area_frac - 0.28f) * 2.2f);
+      const float sc = (0.35f + 0.65f * sup.score) * containFrac * std::max(0.25f, areaFit);
+      if (sc > bestSupScore) {
+        bestSupScore = sc;
+        bestSup = i;
+      }
+    }
+    if (bestSup < 0) break;
+    cur = bestSup;
+  }
+  return cur;
+}
+
+/// When FastSAM splits a single 3D box/object into adjacent faces (e.g. lit front face + shaded
+/// side face + top face) with no enclosing superset, collects flush touching co-object parts
+/// sharing a substantial seam while rejecting desks/backgrounds and detached clutter.
+inline std::vector<int> collectAdjacentObjectParts(
+    const std::vector<CandidateInstance>& cands,
+    int seedIdx,
+    float maxMergedArea = 0.38f) {
+  std::vector<int> group;
+  if (seedIdx < 0 || seedIdx >= (int)cands.size()) return group;
+  group.push_back(seedIdx);
+
+  uint8_t curMask[kMaskBytes];
+  std::memcpy(curMask, cands[seedIdx].mask, kMaskBytes);
+  int curPixels = cands[seedIdx].pixel_count;
+  const int seedPixels = curPixels;
+  if (curPixels <= 0) return group;
+
+  auto borderCount = [](const uint8_t* m) -> int {
+    int cnt = 0;
+    for (int y = 0; y < kMaskH; ++y) {
+      for (int x = 0; x < kMaskW; ++x) {
+        const int idx = y * kMaskW + x;
+        if (m[idx] == 0u) continue;
+        if (x == 0 || x == kMaskW - 1 || y == 0 || y == kMaskH - 1 ||
+            m[idx - 1] == 0u || m[idx + 1] == 0u || m[idx - kMaskW] == 0u || m[idx + kMaskW] == 0u) {
+          ++cnt;
+        }
+      }
+    }
+    return cnt;
+  };
+
+  std::vector<uint8_t> used(cands.size(), 0u);
+  used[seedIdx] = 1u;
+
+  // Up to 3 merge rounds (e.g. front face -> +side face -> +top face).
+  for (int round = 0; round < 3 && group.size() < 4; ++round) {
+    const int curPerim = std::max(1, borderCount(curMask));
+    int bestCand = -1;
+    float bestScore = -1.f;
+    for (int i = 0; i < (int)cands.size(); ++i) {
+      if (used[i]) continue;
+      const auto& nb = cands[i];
+      if (nb.pixel_count < 14) continue;
+      if (nb.shadow_penalty < 0.5f) continue;
+      if (nb.score < 0.28f) continue;
+      if (nb.area_frac > 0.26f) continue;
+      if (nb.pixel_count > seedPixels * 3.5f) continue;
+      if (countTouchedBorders(nb) >= 2) continue;
+
+      // Measure overlap & flush shared seam (1-cell 8-neighborhood contact).
+      int inter = 0;
+      int nbPerim = 0;
+      int sharedEdge = 0;
+      for (int y = 0; y < kMaskH; ++y) {
+        for (int x = 0; x < kMaskW; ++x) {
+          const int idx = y * kMaskW + x;
+          if (nb.mask[idx] == 0u) continue;
+          if (curMask[idx] != 0u) {
+            ++inter;
+            continue;
+          }
+          const bool nbOnBorder = (x == 0 || x == kMaskW - 1 || y == 0 || y == kMaskH - 1 ||
+                                   nb.mask[idx - 1] == 0u || nb.mask[idx + 1] == 0u ||
+                                   nb.mask[idx - kMaskW] == 0u || nb.mask[idx + kMaskW] == 0u);
+          if (!nbOnBorder) continue;
+          ++nbPerim;
+          bool touchesCur = false;
+          for (int dy = -1; dy <= 1 && !touchesCur; ++dy) {
+            const int yy = y + dy;
+            if (yy < 0 || yy >= kMaskH) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+              const int xx = x + dx;
+              if (xx < 0 || xx >= kMaskW) continue;
+              if (curMask[yy * kMaskW + xx] != 0u) {
+                touchesCur = true;
+                break;
+              }
+            }
+          }
+          if (touchesCur) ++sharedEdge;
+        }
+      }
+      // Skip parts already mostly inside curMask or with no flush seam.
+      const int addedPixels = nb.pixel_count - inter;
+      if (addedPixels < 12) continue;
+      if ((float)inter / (float)nb.pixel_count > 0.70f) continue;
+      const int minPerim = std::max(1, std::min(curPerim, nbPerim));
+      const float seamFrac = (float)sharedEdge / (float)minPerim;
+      if (sharedEdge < 4 || seamFrac < 0.14f) continue;
+
+      const int mergedPix = curPixels + addedPixels;
+      const float mergedArea = (float)mergedPix / (float)kMaskBytes;
+      if (mergedArea > maxMergedArea) continue;
+
+      // Require compact merged silhouette (two faces of a 3D box fill >= 42% of their union bbox).
+      int minX = kMaskW, maxX = -1, minY = kMaskH, maxY = -1;
+      for (int y = 0; y < kMaskH; ++y) {
+        for (int x = 0; x < kMaskW; ++x) {
+          const int idx = y * kMaskW + x;
+          if (curMask[idx] != 0u || nb.mask[idx] != 0u) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      const int bboxArea = std::max(1, (maxX - minX + 1) * (maxY - minY + 1));
+      const float solidity = (float)mergedPix / (float)bboxArea;
+      if (solidity < 0.42f) continue;
+
+      const float sc = seamFrac * (0.4f + 0.6f * nb.score) * solidity;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestCand = i;
+      }
+    }
+    if (bestCand < 0) break;
+    used[bestCand] = 1u;
+    group.push_back(bestCand);
+    const auto& add = cands[bestCand];
+    curPixels = 0;
+    for (int k = 0; k < kMaskBytes; ++k) {
+      if (add.mask[k] != 0u) curMask[k] = 255u;
+      if (curMask[k] != 0u) ++curPixels;
+    }
+  }
+  return group;
+}
+
+}  // namespace detail
 
 /// Selects the target object instance from FastSAM-S candidate masks:
 ///   1. Explicit user tap (if tap_u/tap_v >= 0): picks tightest valid mask covering the tap.
@@ -101,6 +300,10 @@ inline SelectionResult selectTargetInstance(
 
   // 1. Explicit user tap: match candidates containing the EXACT tapped cell first; only fall back
   //    to a small 2-cell (~2.5%) halo if zero valid masks cover the exact pixel.
+  //    Prefer whole-object masks (2–32% area) over tiny sub-parts (printed logos / single panels)
+  //    while rejecting giant border-hugging tabletop/wall slabs, then promote nested sub-parts to
+  //    their enclosing whole object and merge flush adjacent co-object faces (e.g. lit + shaded
+  //    sides of a box).
   if (p.tap_u >= 0.f && p.tap_u <= 1.f && p.tap_v >= 0.f && p.tap_v <= 1.f) {
     auto pickAtRadius = [&](int radiusCells) -> int {
       int best = -1;
@@ -109,12 +312,17 @@ inline SelectionResult selectTargetInstance(
         const auto& c = cands[i];
         if (!isValid(c, p.max_area_frac)) continue;
         if (!maskHits(c, p.tap_u, p.tap_v, radiusCells)) continue;
-        // Balance detection confidence with compactness so a high-confidence whole object (e.g.
-        // 3–12%, sc=0.80) beats both tiny low-conf sub-labels (0.7%, sc=0.26) and oversized
-        // enclosing shadow/table supersets (20–60%).
-        const float tapShadowScale = (c.shadow_penalty < 0.5f) ? 0.65f : 1.0f;
-        const float s = (0.30f + 0.70f * c.score) * tapShadowScale /
-                        std::pow(c.area_frac + 0.03f, 0.55f);
+        const float tapShadowScale = (c.shadow_penalty < 0.5f) ? 0.45f : 1.0f;
+        const int borders = detail::countTouchedBorders(c);
+        const float bgPen = (borders >= 3 && c.area_frac > 0.22f) ? 0.18f
+                            : (borders >= 2 && c.area_frac > 0.32f) ? 0.35f
+                            : (c.area_frac > 0.42f) ? 0.30f
+                            : 1.0f;
+        // Gentle area curve: never let a 1.5% sub-label beat an 8% whole box, while still
+        // preferring tighter objects over 40–70% background slabs.
+        const float subPartPen = (c.area_frac < 0.020f) ? (0.60f + 20.f * c.area_frac) : 1.0f;
+        const float s = (0.30f + 0.70f * c.score) * tapShadowScale * bgPen * subPartPen /
+                        std::pow(c.area_frac + 0.10f, 0.22f);
         if (s > bestScore) {
           bestScore = s;
           best = i;
@@ -125,8 +333,11 @@ inline SelectionResult selectTargetInstance(
     int best = pickAtRadius(0);
     if (best < 0) best = pickAtRadius(2);
     if (best >= 0) {
-      res.best_idx = best;
+      const int promoted = detail::promoteTapToWholeObject(cands, best);
+      res.promoted_superset = (promoted != best);
+      res.best_idx = promoted;
       res.lock_source = LOCK_TAP;
+      res.merged_indices = detail::collectAdjacentObjectParts(cands, promoted);
       return res;
     }
     if (p.strict_tap_only) {
@@ -473,14 +684,14 @@ inline int trimCastShadowFringe(
   const float objY75 = (float)objY[p75];
   if (objY75 < 60.f) return 0;
 
-  const float maxShadowY = std::min(objY75 * 0.68f, bgY75 * 0.78f);
+  const float maxShadowY = std::min(objY75 * 0.55f, bgY75 * 0.68f);
   auto isShadowCell = [&](int idx) -> bool {
     const float yv = (float)yuv.y[idx];
-    if (yv >= maxShadowY || (bgY75 - yv) < 18.f) return false;
-    if ((float)yuv.grad[idx] > 18.f) return false;
+    if (yv >= maxShadowY || (bgY75 - yv) < 24.f) return false;
+    if ((float)yuv.grad[idx] > 12.f) return false;
     if (hasUv) {
       const float uvDiff = std::fabs((float)yuv.u[idx] - bgU) + std::fabs((float)yuv.v[idx] - bgV);
-      if (uvDiff > 18.f) return false;
+      if (uvDiff > 12.f) return false;
     }
     return true;
   };
@@ -524,7 +735,8 @@ inline int trimCastShadowFringe(
 
   const int trimCnt = (int)q.size();
   const int remain = win.pixel_count - trimCnt;
-  if (remain < std::max(16, (win.pixel_count * 35) / 100)) {
+  // Never chew off more than 28% of the object mask (protects shaded side faces of boxes).
+  if (remain < std::max(16, (win.pixel_count * 72) / 100)) {
     return 0;
   }
 

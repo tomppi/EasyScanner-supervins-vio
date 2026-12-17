@@ -343,12 +343,32 @@ class CalibrationActivity : android.app.Activity() {
         fullYaml: String,
         p: VioCalibrationProfile.StereoKalibrProfile,
     ): String {
-        val resolved = VioCalibrationProfile.resolveWideAndUw(p)
+        val rawResolved = VioCalibrationProfile.resolveWideAndUw(p)
+        val factoryBaselineM = runCatching {
+            val st = AppSettings.load(this)
+            val mgr = getSystemService(CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+            if (mgr != null) {
+                StereoCameraRig.discover(
+                    mgr, st.targetFps, st.maxLongSide,
+                    preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
+                    preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
+                    filesDir = filesDir,
+                )?.takeIf { it.hasFactoryBaseline }?.factoryBaselineMeters ?: 0.0
+            } else 0.0
+        }.getOrDefault(0.0)
+        val baselinePinned = factoryBaselineM >= 0.003
+        val resolved = if (baselinePinned) {
+            VioCalibrationProfile.pinBaseline(rawResolved, factoryBaselineM)
+        } else {
+            rawResolved
+        }
+        val effectiveBaselineM = if (baselinePinned) factoryBaselineM else p.baselineMeters
         val wideCam = resolved.wide
         val uwCam = resolved.uw
         // VioRunner.syncStereoSuperVinsConfig assumes cam0=Wide, cam1=UW in kalibr_imucam_chain_stereo.yaml;
-        // rewrite into canonical cam0=Wide / cam1=UW order and normalize all saved files to 960x720.
-        val rawCanonicalStereoYaml = if (resolved.cam0WasWide) {
+        // rewrite into canonical cam0=Wide / cam1=UW order (or whenever pinned to fixed hardware gap)
+        // and normalize all saved files to 960x720.
+        val rawCanonicalStereoYaml = if (resolved.cam0WasWide && !baselinePinned) {
             fullYaml
         } else {
             VioCalibrationProfile.formatCanonicalStereoYaml(resolved)
@@ -392,25 +412,28 @@ class CalibrationActivity : android.app.Activity() {
             backupAndWrite(File(filesDir, "live_intrinsics_uw.json"), camJson(uwCam, "ultrawide").toString(2))
             val extJson = JSONObject().apply {
                 put("source", "kalibr_stereo")
-                put("baseline_meters", p.baselineMeters)
+                put("baseline_meters", effectiveBaselineM)
                 put("relative_angle_deg", p.relativeAngleDeg)
                 put("t_wide_from_uw", org.json.JSONArray(resolved.tWideFromUw.toList()))
                 put("t_uw_from_wide", org.json.JSONArray(resolved.tUwFromWide.toList()))
             }
             backupAndWrite(File(filesDir, "stereo_extrinsics.json"), extJson.toString(2))
             val swapNote = if (resolved.cam0WasWide) "" else " (auto-mapped cam1->Wide, cam0->UW by fx/width)"
+            val pinNote = if (baselinePinned) {
+                String.format(Locale.US, " (fixed hardware gap; file had %.2f mm)", p.baselineMeters * 1000.0)
+            } else ""
             String.format(
                 Locale.US,
                 "Loaded STEREO Kalibr camera-IMU calibration (Wide + Ultrawide)%s!\n" +
                     "  Wide (%s): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
                     "  UW   (%s): %dx%d fx=%.1f fy=%.1f td=%.2f ms\n" +
-                    "  baseline: %.2f mm · angle: %.2f°\n" +
+                    "  baseline: %.2f mm%s · angle: %.2f°\n" +
                     "  saved kalibr_imucam_chain_stereo.yaml, live_intrinsics[_uw].json, stereo_extrinsics.json\n" +
                     "  Restart EasyScanner to apply across CREStereo, Stereo Laser, and Stereo SuperVINS.",
                 swapNote,
                 wideCam.key, wideCam.width, wideCam.height, wideCam.fx, wideCam.fy, wideCam.timeshiftS * 1000.0,
                 uwCam.key, uwCam.width, uwCam.height, uwCam.fx, uwCam.fy, uwCam.timeshiftS * 1000.0,
-                p.baselineMeters * 1000.0, p.relativeAngleDeg,
+                effectiveBaselineM * 1000.0, pinNote, p.relativeAngleDeg,
             )
         } catch (e: Exception) {
             "Load failed while writing stereo Kalibr profile: " + (e.message ?: e.javaClass.simpleName)

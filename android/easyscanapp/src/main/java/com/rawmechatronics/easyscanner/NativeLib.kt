@@ -28,6 +28,7 @@ internal object NativeLib {
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativeUnpinCurrentThread(tag: String): Int
     @JvmStatic external fun nativeSetVioVisNpuBusy(busy: Boolean)
+    @JvmStatic external fun nativeSetGpuLaserOffload(enabled: Boolean)
     @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double): Boolean
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
     @JvmStatic external fun nativeVioLightGlueInit(libDir: String, modelPath: String): Int
@@ -82,11 +83,21 @@ internal object NativeLib {
     )
     @JvmStatic external fun nativeVioSetStereoLkLevels(handle: Long, maxLevel: Int)
     @JvmStatic external fun nativeVioSetStereoEpiPx(handle: Long, maxEpiPx: Float)
+    @JvmStatic external fun nativeVioSetCameraIso(handle: Long, cam0Iso: Int, cam1Iso: Int)
     @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
     @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
+    @JvmStatic external fun nativeVioIsNearLoopSnapshot(handle: Long): Boolean
     @JvmStatic external fun nativeVioGetLocalMapStats(handle: Long, out5: IntArray): Boolean
     @JvmStatic external fun nativeVioGetLocalMapReportJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
+    @JvmStatic external fun nativeConfigureOfflineFp16Models(
+        libDir: String,
+        racoModelPath: String,
+        alikedModelPath: String,
+        lgModelPath: String,
+        xfeatDescModelPath: String,
+    )
+    @JvmStatic external fun nativeOfflineFp16Benchmark(): String
     @JvmStatic external fun nativeVioSnapshotGlobalBa(handle: Long): Long
     @JvmStatic external fun nativeVioLockPreScanBa(handle: Long, outMeta2: Array<String?>?): Int
     @JvmStatic external fun nativeGlobalBaSolveAndFree(snapHandle: Long, outMeta2: Array<String?>?): DoubleArray?
@@ -94,6 +105,19 @@ internal object NativeLib {
         snapHandle: Long,
         outMeta2: Array<String?>?,
         outPlyPath: String?,
+    ): DoubleArray?
+    @JvmStatic external fun nativeGlobalBaSolveAndFreeWithLaser(
+        snapHandle: Long,
+        outMeta2: Array<String?>?,
+        outPlyPath: String?,
+        sessionDirPath: String?,
+        wideToVioTdShiftSec: Double,
+    ): DoubleArray?
+    @JvmStatic external fun nativeRefineLaserCrossSweepP2Pl(
+        sessionDirPath: String,
+        preferCnnLaser: Boolean,
+        wideToVioTdShiftSec: Double,
+        outMeta2: Array<String?>?,
     ): DoubleArray?
     @JvmStatic external fun nativeGlobalBaFree(snapHandle: Long)
     @JvmStatic external fun nativeVioGetLoopEventsJson(handle: Long): String?
@@ -225,6 +249,10 @@ internal object NativeLib {
         kp: FloatArray,
         desc: FloatArray,
         cov: FloatArray?,
+        gray1Full: ByteArray?,
+        g1FullStride: Int,
+        g1FullW: Int,
+        g1FullH: Int,
     ): Boolean
 
     // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).
@@ -270,6 +298,7 @@ internal object NativeLib {
         handle: Long,
         wideGuess4: DoubleArray?,
         uwGuess4: DoubleArray?,
+        fixedBaselineMeters: Double = 0.0,
     ): String
     @JvmStatic external fun nativeRigCalibFeedMotionFrame(
         handle: Long,
@@ -305,6 +334,16 @@ internal object NativeLib {
         outPtsMm: FloatArray,
         outWideIdx: IntArray?,
     ): Int
+
+    // Native C++ direct-buffer per-pixel LaserStripeFilter ridge classifier (in libsupervins_jni.so).
+    @JvmStatic external fun nativeClassifyLaserRidgePoints(
+        yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
+        yLimit: Int, uvLimit: Int,
+        width: Int, height: Int, yStride: Int, uvStride: Int, uvPixelStride: Int,
+        coords: FloatArray, offset: Int, count: Int,
+        mode: Int,
+        outCodes: ByteArray,
+    ): Boolean
 
     @JvmStatic external fun nativeCreate(filesDir: String): Long
     @JvmStatic external fun nativeDestroy(handle: Long)

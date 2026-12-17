@@ -87,6 +87,34 @@ object SamsungCameraVendor {
         safeSet(builder, sensitivity, iso, sensitivityUnsupported) { sensitivityUnsupported = true }
     }
 
+    /**
+     * Apply the vendor manual exposure specifically to [physicalCameraId] inside a Logical
+     * Multi-Camera request so Wide's dark laser exposure does not clobber UW's independent
+     * exposure. Returns true if at least one vendor key was accepted by the HAL.
+     */
+    fun applyExposurePhysical(
+        builder: CaptureRequest.Builder,
+        exposureNs: Long,
+        iso: Int,
+        physicalCameraId: String,
+    ): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.P) return false
+        var anyAccepted = false
+        fun <T> setPhys(key: CaptureRequest.Key<T>?, value: T, unsupported: Boolean) {
+            if (key == null || unsupported) return
+            try {
+                builder.setPhysicalCameraKey(key, value, physicalCameraId)
+                anyAccepted = true
+            } catch (_: Throwable) {
+                // Physical sub-camera doesn't advertise this vendor key; caller falls back cleanly.
+            }
+        }
+        setPhys(exposureTime, exposureNs, exposureTimeUnsupported)
+        setPhys(gain, iso, gainUnsupported)
+        setPhys(sensitivity, iso, sensitivityUnsupported)
+        return anyAccepted
+    }
+
     /** Tell the HAL the exact JPEG size for a still request. */
     fun applyTargetSize(builder: CaptureRequest.Builder, size: Size?) {
         if (size != null) {

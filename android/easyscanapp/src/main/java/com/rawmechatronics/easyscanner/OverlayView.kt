@@ -16,6 +16,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import com.rawmechatronics.easyscanner.FrameResult.Layer
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
@@ -38,8 +39,14 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var vioMemoryOverlay: VioMemoryOverlay? = null
     @Volatile var showVioMemoryPoints: Boolean = false
     @Volatile var laserAfTracker: LaserAfSpotTracker? = null
+    /** Read-only live laser-plane drift monitor; renders a compact warning pill ONLY while WARN during recording. */
+    @Volatile var liveLaserDriftMonitor: LiveLaserDriftMonitor? = null
     /** When true (and [showAimCrosshair] is false), draws the center "Position laser here" AF crosshair. */
     @Volatile var showLaserAfCrosshair: Boolean = false
+    /** When true (during laser alignment/calibration), draws live laser-line straightness guide + angle pill. */
+    @Volatile var showLaserStraightness: Boolean = false
+    /** True when the active device uses a Wide+Ultrawide stereo rig (flags parallel stereo-axis stripes). */
+    @Volatile var hasStereoRigForStraightness: Boolean = false
     @Volatile var hideMinimap: Boolean = true
     var sensorOrientation = 90
     /** Single tap on the open camera preview: analysis-frame `(u, v)` pixel coordinates. */
@@ -196,6 +203,25 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
+    // Hoisted live laser-drift warning pill paints & cached label (zero per-frame allocations).
+    private val driftWarnRect = RectF()
+    private val driftWarnBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(226, 26, 15, 7)
+        style = Paint.Style.FILL
+    }
+    private val driftWarnBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(245, 158, 11)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * dp
+    }
+    private val driftWarnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(254, 243, 199)
+        textSize = 11.5f * dp
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+    private var lastDriftWarnTenths = -1
+    private var lastDriftWarnLabel = ""
 
     // Hoisted adjustable 70%+ Tracking ROI square paints (zero per-frame allocs).
     private val roiFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -309,6 +335,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var splatDomeGuide: SplatDomeTracker.Snapshot? = null
     /** Optional live Ultrawide PiP + dual ChArUco corner overlay shown during Full Rig Calibration. */
     @Volatile var rigDualPreview: RigDualPreviewSnapshot? = null
+    /** Bottom-right inset (px) reserved for a floating card (e.g., compact 3D minimap) so bottom-left legends never collide with it. */
+    @Volatile var avoidBottomRightPx: Int = 0
 
     private val uwPipRect = RectF()
     private val uwImgRect = RectF()
@@ -552,6 +580,53 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         textAlign = Paint.Align.CENTER
     }
 
+    // Hoisted Laser Straightness & Alignment HUD paints/state (zero per-frame allocations at 60 fps).
+    private val laserStraightTracker = LaserLineStraightnessTracker()
+    private val laserStraightPillRect = RectF()
+    private val laserStraightBadgeRect = RectF()
+    private var laserStraightGuideOn = true
+    private val laserStraightCenterDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(120, 226, 232, 240)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * dp
+        pathEffect = DashPathEffect(floatArrayOf(6f * dp, 5f * dp), 0f)
+    }
+    private val laserStraightLocalDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
+        pathEffect = DashPathEffect(floatArrayOf(8f * dp, 5f * dp), 0f)
+    }
+    private val laserStraightTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f * dp
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val laserStraightBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 8, 12, 20)
+        style = Paint.Style.FILL
+    }
+    private val laserStraightBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.3f * dp
+    }
+    private val laserStraightBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val laserStraightBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(8, 12, 20)
+        textSize = 8.4f * dp
+        isFakeBoldText = true
+    }
+    private val laserStraightTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(241, 245, 249)
+        textSize = 10.2f * dp
+        isFakeBoldText = true
+    }
+    private val laserStraightSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(203, 213, 225)
+        textSize = 8.5f * dp
+    }
+
     // Hoisted Half-Ball Dome HUD paints & scratch rects (zero per-frame allocations at 60 fps).
     private val domeCardRect = RectF()
     private val domeOvalOuter = RectF()
@@ -750,8 +825,15 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 } else if (showLaserAfCrosshair && !autoBoxTapModeActive) {
                     drawLaserAfTarget(canvas)
                 }
+                if (showLaserStraightness && !autoBoxTapModeActive && rigDualPreview == null) {
+                    drawLaserStraightnessIndicator(canvas, r, fw, fh, rot, rw, rh, s, ox, oy)
+                } else {
+                    laserStraightPillRect.setEmpty()
+                    laserStraightTracker.reset()
+                }
                 drawAutoBoxTapRipple(canvas)
                 drawAutoBoxPromptBanner(canvas)
+                drawLiveLaserDriftWarning(canvas)
 
                 if (showPlaneRefitMarks) {
                     val ov = vioSurfaceCalibrator?.lastOverlay
@@ -806,8 +888,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 }
             }
         } else if (trackRoiEnabled && rigDualPreview == null && width > 0 && height > 0) {
+            laserStraightPillRect.setEmpty()
             previewScreenRect.set(0f, 0f, width.toFloat(), height.toFloat())
             drawTrackRoiSquare(canvas, labelPrefix = "TRACK ${trackRoiQuotaPct.coerceIn(30, 95)}%+")
+        } else {
+            laserStraightPillRect.setEmpty()
         }
 
         val dual = rigDualPreview
@@ -906,13 +991,21 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             AutoLaserPlane.QualityGrade.GOOD -> "GOOD"
             AutoLaserPlane.QualityGrade.FAIR -> "FAIR"
             AutoLaserPlane.QualityGrade.BAD -> "BAD"
-            null -> if (ov.surfaceDetected) "SWEEP" else null
+            null -> when {
+                ov.laserPaused -> "LASER OFF"
+                ov.surfaceDetected -> "SWEEP"
+                else -> null
+            }
         }
         val accentColor = when (grade) {
             AutoLaserPlane.QualityGrade.GOOD -> Color.rgb(34, 229, 139)
             AutoLaserPlane.QualityGrade.FAIR -> Color.rgb(245, 158, 11)
             AutoLaserPlane.QualityGrade.BAD -> Color.rgb(239, 68, 68)
-            null -> if (ov.surfaceDetected) Color.rgb(56, 189, 248) else Color.argb(190, 56, 189, 248)
+            null -> when {
+                ov.laserPaused -> Color.rgb(148, 163, 184)
+                ov.surfaceDetected -> Color.rgb(56, 189, 248)
+                else -> Color.argb(190, 56, 189, 248)
+            }
         }
         val zRangeStr = if (ov.zMinMm.isFinite() && ov.zMaxMm.isFinite() && ov.zMaxMm > ov.zMinMm) {
             String.format(loc, "%.0f–%.0fcm", ov.zMinMm / 10.0, ov.zMaxMm / 10.0)
@@ -940,7 +1033,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 val why = when (ov.rejectReason) {
                     "motion_fast" -> " (move slower)"
                     "mad_high" -> " (surface not flat)"
-                    "few_laser_px" -> " (laser not visible)"
+                    "few_laser_px" -> if (ov.laserPaused) " (laser OFF)" else " (laser not visible)"
                     "few_landmarks", "too_few_front" -> " (need textured surface)"
                     "not_2d_spread" -> " (need wider flat area)"
                     "grazing_view" -> " (face surface more squarely)"
@@ -964,13 +1057,23 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 errPart,
             )
         } else {
-            String.format(
-                loc,
-                "Pts %d/%d · Frames %d · Target ≥200mm span, ≥9 bins & ≥75° rotate",
-                ov.totalPoints,
-                ov.requiredPoints,
-                ov.framesAccepted,
-            )
+            if (ov.laserPaused) {
+                String.format(
+                    loc,
+                    "Pts %d/%d · Frames %d · VIO active — turn laser ON to sweep plane",
+                    ov.totalPoints,
+                    ov.requiredPoints,
+                    ov.framesAccepted,
+                )
+            } else {
+                String.format(
+                    loc,
+                    "Pts %d/%d · Frames %d · Target ≥200mm span, ≥9 bins & ≥75° rotate",
+                    ov.totalPoints,
+                    ov.requiredPoints,
+                    ov.framesAccepted,
+                )
+            }
         }
         val line3: String? = if (lp != null) {
             val weak = lp.weakReasons()
@@ -979,6 +1082,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 val sRoll = if (lp.sigmaRollDeg.isFinite()) String.format(loc, " · σRoll %.2f°", lp.sigmaRollDeg) else ""
                 val biasStr = if (lp.maxBinBiasMm.isFinite()) String.format(loc, " · Bias %.1fmm", lp.maxBinBiasMm) else ""
                 "Ready to scan ($sYaw$sRoll$biasStr)"
+            } else if (ov.laserPaused) {
+                val need = if (weak.isNotEmpty()) " (" + weak.take(2).joinToString(" · ") + ")" else ""
+                "Laser OFF — turn ON to continue sweeping$need"
             } else if (weak.isNotEmpty()) {
                 "Keep sweeping: " + weak.take(3).joinToString(" · ")
             } else null
@@ -1164,7 +1270,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 else -> "VIO MAP"
             }
             val loopPart = if (mov.loopClosures > 0) " · ${mov.loopClosures} loops" else ""
-            line1 = "$prefix · ${mov.totalMapPts} pts (${mov.frozenMapPts} mem · ${mov.loopAnchors} KFs$loopPart)"
+            val detailPart = if (mov.baLocked && mov.roiMapPts > 0 && mov.roiMapPts < mov.totalMapPts) {
+                "${mov.roiMapPts} obj + ${mov.totalMapPts - mov.roiMapPts} ctx"
+            } else {
+                "${mov.frozenMapPts} mem"
+            }
+            line1 = "$prefix · ${mov.totalMapPts} pts ($detailPart · ${mov.loopAnchors} KFs$loopPart)"
             line2Hint = when {
                 mov.baLocked && mov.preScanActive ->
                     "Zero-drift 3D jig locked — tap Start laser scan"
@@ -1197,7 +1308,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val rows = 1 + (if (mov.vioInitialized) 1 else 0) + (if (line2Hint != null) 1 else 0)
         val boxH = padV * 2f + 11f * dp + (rows - 1) * rowGap + 2f * dp
         val left = 12f * dp
-        val bottom = height - 12f * dp
+        val avoidBr = avoidBottomRightPx.toFloat()
+        val collidesBottomRight = avoidBr > 0f && (left + boxW > width - avoidBr)
+        val bottom = if (collidesBottomRight) {
+            (height - avoidBr - 6f * dp).coerceAtLeast(boxH + 8f * dp)
+        } else {
+            height - 12f * dp
+        }
         memLegendRect.set(left, bottom - boxH, left + boxW, bottom)
         refitLegendBorderPaint.color = accentColor
         canvas.drawRoundRect(memLegendRect, 8f * dp, 8f * dp, refitLegendBgPaint)
@@ -1789,6 +1906,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             // Tap the live Ultrawide PiP during Full Rig Calibration to toggle compact / enlarged size.
             if (rigDualPreview != null && !uwPipRect.isEmpty && uwPipRect.contains(e.x, e.y)) {
                 uwPipExpanded = !uwPipExpanded
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                postInvalidateOnAnimation()
+                return true
+            }
+            // Tap the top-center Laser Straightness pill to toggle the full-screen dashed reference lines.
+            if (showLaserStraightness && !laserStraightPillRect.isEmpty && laserStraightPillRect.contains(e.x, e.y)) {
+                laserStraightGuideOn = !laserStraightGuideOn
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 postInvalidateOnAnimation()
                 return true
@@ -2559,6 +2683,205 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val fm = autoBoxPromptTextPaint.fontMetrics
         val baseline = autoBoxPromptRect.centerY() - (fm.ascent + fm.descent) * 0.5f
         canvas.drawText(text, cx, baseline, autoBoxPromptTextPaint)
+    }
+
+    /**
+     * Compact non-intrusive HUD warning pill rendered ONLY during active recording when
+     * [liveLaserDriftMonitor] reports sustained [LiveLaserDriftMonitor.Status.WARN]. Invisible when
+     * healthy (`OK`) so zero HUD clutter.
+     */
+    private fun drawLiveLaserDriftWarning(canvas: Canvas) {
+        if (rigDualPreview != null || width <= 0 || height <= 0) return
+        val snap = liveLaserDriftMonitor?.latest ?: return
+        if (snap.status != LiveLaserDriftMonitor.Status.WARN) return
+        val driftMm = if (snap.driftMm.isFinite() && snap.driftMm > 0.0) snap.driftMm else return
+        val tenths = kotlin.math.round(driftMm * 10.0).toInt().coerceAtLeast(1)
+        if (tenths != lastDriftWarnTenths) {
+            lastDriftWarnTenths = tenths
+            lastDriftWarnLabel = String.format(java.util.Locale.US, "⚠ LASER DRIFT %.1f mm", tenths * 0.1)
+        }
+        val text = lastDriftWarnLabel
+        val severe = tenths >= 45 // >= 4.5 mm -> red, 2.0..4.4 mm -> amber
+        driftWarnBgPaint.color = if (severe) Color.argb(232, 38, 10, 10) else Color.argb(226, 26, 15, 7)
+        driftWarnBorderPaint.color = if (severe) Color.rgb(239, 68, 68) else Color.rgb(245, 158, 11)
+        driftWarnTextPaint.color = if (severe) Color.rgb(254, 226, 226) else Color.rgb(254, 243, 199)
+
+        val tw = driftWarnTextPaint.measureText(text)
+        val padH = 12f * dp
+        val bh = 26f * dp
+        val bw = (tw + padH * 2f).coerceAtMost(width - 24f * dp)
+        val cx = width * 0.5f
+        val top = (previewScreenRect.top + 10f * dp).coerceAtLeast(10f * dp)
+        driftWarnRect.set(cx - bw * 0.5f, top, cx + bw * 0.5f, top + bh)
+        val radius = bh * 0.5f
+        canvas.drawRoundRect(driftWarnRect, radius, radius, driftWarnBgPaint)
+        canvas.drawRoundRect(driftWarnRect, radius, radius, driftWarnBorderPaint)
+        val fm = driftWarnTextPaint.fontMetrics
+        val baseline = driftWarnRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(text, cx, baseline, driftWarnTextPaint)
+    }
+
+    /**
+     * Draws a live laser-line straightness & mount-alignment indicator: subtle dashed level guide
+     * hairlines on the camera frame plus a compact top-center pill reporting tilt angle, twist
+     * direction, centering offset, and optical bow (px). Tap the pill to toggle the guide lines.
+     */
+    private fun drawLaserStraightnessIndicator(
+        canvas: Canvas,
+        r: FrameResult,
+        fw: Float,
+        fh: Float,
+        rot: Int,
+        rw: Float,
+        rh: Float,
+        s: Float,
+        ox: Float,
+        oy: Float,
+    ) {
+        var rawOffset = -1
+        var rawCount = 0
+        r.forEachLayer { kind, stride, count, offset ->
+            if (kind == Layer.LASER_RAW && stride == 2 && count > rawCount) {
+                rawOffset = offset
+                rawCount = count
+            }
+        }
+        val reading = laserStraightTracker.update(
+            coords = if (rawOffset >= 0) r.data else null,
+            offset = rawOffset,
+            count = rawCount,
+            frameW = fw,
+            frameH = fh,
+            sensorOrientationDeg = rot,
+            nowMs = SystemClock.uptimeMillis(),
+        )
+        if (reading == null) {
+            laserStraightPillRect.setEmpty()
+            return
+        }
+
+        val accentColor = when (reading.grade) {
+            LaserLineStraightnessAnalyzer.Grade.STRAIGHT -> Color.rgb(34, 229, 139)
+            LaserLineStraightnessAnalyzer.Grade.GOOD -> Color.rgb(56, 189, 248)
+            LaserLineStraightnessAnalyzer.Grade.TILTED -> Color.rgb(245, 158, 11)
+            LaserLineStraightnessAnalyzer.Grade.CROOKED -> Color.rgb(239, 68, 68)
+        }
+
+        // 1. Optional dashed level reference lines across the preview.
+        if (laserStraightGuideOn) {
+            val left = previewScreenRect.left
+            val right = previewScreenRect.right
+            val top = previewScreenRect.top
+            val bottom = previewScreenRect.bottom
+            val centerX = ox + rw * 0.5f * s
+            val centerY = oy + rh * 0.5f * s
+            val midX = ox + reading.midX * s
+            val midY = oy + reading.midY * s
+            val tick = 7f * dp
+
+            val nearCenter = abs(reading.centerOffsetPct) <= 3.5
+            laserStraightCenterDashPaint.color = if (nearCenter) {
+                Color.argb(155, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            } else {
+                Color.argb(95, 226, 232, 240)
+            }
+            laserStraightLocalDashPaint.color = Color.argb(
+                if (reading.grade == LaserLineStraightnessAnalyzer.Grade.STRAIGHT) 145 else 195,
+                Color.red(accentColor),
+                Color.green(accentColor),
+                Color.blue(accentColor),
+            )
+            laserStraightTickPaint.color = accentColor
+
+            if (reading.isScreenHorizontal) {
+                canvas.drawLine(left, centerY, right, centerY, laserStraightCenterDashPaint)
+                canvas.drawLine(centerX, centerY - tick, centerX, centerY + tick, laserStraightCenterDashPaint)
+                if (!nearCenter) {
+                    canvas.drawLine(left, midY, right, midY, laserStraightLocalDashPaint)
+                }
+            } else {
+                canvas.drawLine(centerX, top, centerX, bottom, laserStraightCenterDashPaint)
+                canvas.drawLine(centerX - tick, centerY, centerX + tick, centerY, laserStraightCenterDashPaint)
+                if (!nearCenter) {
+                    canvas.drawLine(midX, top, midX, bottom, laserStraightLocalDashPaint)
+                }
+            }
+
+            // Crisp end-markers at the measured stripe extents so tilt vs the dashed guide stands out.
+            val ex0 = ox + reading.x0 * s
+            val ey0 = oy + reading.y0 * s
+            val ex1 = ox + reading.x1 * s
+            val ey1 = oy + reading.y1 * s
+            val endR = 5.5f * dp
+            if (reading.isScreenHorizontal) {
+                canvas.drawLine(ex0, ey0 - endR, ex0, ey0 + endR, laserStraightTickPaint)
+                canvas.drawLine(ex1, ey1 - endR, ex1, ey1 + endR, laserStraightTickPaint)
+            } else {
+                canvas.drawLine(ex0 - endR, ey0, ex0 + endR, ey0, laserStraightTickPaint)
+                canvas.drawLine(ex1 - endR, ey1, ex1 + endR, ey1, laserStraightTickPaint)
+            }
+        }
+
+        // 2. Compact top-center alignment pill (tappable to toggle dashed guides).
+        val loc = java.util.Locale.US
+        val badgeText = reading.grade.label
+        val tiltStr = when {
+            abs(reading.tiltDeg) < 0.35 -> "0.0° ✓"
+            reading.tiltDeg > 0.0 -> String.format(loc, "+%.1f° ↺", reading.tiltDeg)
+            else -> String.format(loc, "%.1f° ↻", reading.tiltDeg)
+        }
+        val posStr = if (abs(reading.centerOffsetPct) <= 3.5) {
+            "Center"
+        } else if (reading.isScreenHorizontal) {
+            val arrow = if (reading.centerOffsetPct < 0.0) "↑" else "↓"
+            String.format(loc, "%.0f%% %s", abs(reading.centerOffsetPct), arrow)
+        } else {
+            val arrow = if (reading.centerOffsetPct < 0.0) "←" else "→"
+            String.format(loc, "%.0f%% %s", abs(reading.centerOffsetPct), arrow)
+        }
+        val line1 = "$tiltStr · $posStr"
+        val axisTag = if (reading.isScreenHorizontal) "H" else "V"
+        val stereoWarn = if (hasStereoRigForStraightness && !reading.isSensorShortAxis) " · Stereo ∥" else ""
+        val guideTag = if (!laserStraightGuideOn) " · Guide OFF" else ""
+        val line2 = String.format(
+            loc,
+            "Flat ±%.1fpx · Bow %.1fpx · %s · %.0f%%%s%s",
+            reading.rmsPx,
+            reading.bowPx,
+            axisTag,
+            reading.spanFrac * 100.0,
+            stereoWarn,
+            guideTag,
+        )
+
+        val padH = 9f * dp
+        val padV = 6f * dp
+        val badgePadX = 5f * dp
+        val badgeW = laserStraightBadgeTextPaint.measureText(badgeText) + badgePadX * 2f
+        val row1W = badgeW + 6f * dp + laserStraightTitlePaint.measureText(line1)
+        val row2W = laserStraightSubPaint.measureText(line2)
+        val maxW = (width - 122f * dp).coerceAtLeast(160f * dp)
+        val boxW = (maxOf(row1W, row2W) + padH * 2f).coerceAtMost(maxW)
+        val boxH = padV * 2f + 24.5f * dp
+        val idealLeft = (width - boxW) * 0.5f
+        val left = idealLeft.coerceIn(10f * dp, (width - 110f * dp - boxW).coerceAtLeast(10f * dp))
+        val top = (previewScreenRect.top + 10f * dp).coerceAtLeast(10f * dp)
+
+        laserStraightPillRect.set(left, top, left + boxW, top + boxH)
+        laserStraightBorderPaint.color = accentColor
+        canvas.drawRoundRect(laserStraightPillRect, 8f * dp, 8f * dp, laserStraightBgPaint)
+        canvas.drawRoundRect(laserStraightPillRect, 8f * dp, 8f * dp, laserStraightBorderPaint)
+
+        val y1 = laserStraightPillRect.top + padV + 9.5f * dp
+        val bx = laserStraightPillRect.left + padH
+        laserStraightBadgeRect.set(bx, y1 - 9.2f * dp, bx + badgeW, y1 + 2.0f * dp)
+        laserStraightBadgeBgPaint.color = accentColor
+        canvas.drawRoundRect(laserStraightBadgeRect, 3.5f * dp, 3.5f * dp, laserStraightBadgeBgPaint)
+        canvas.drawText(badgeText, bx + badgePadX, y1 - 0.8f * dp, laserStraightBadgeTextPaint)
+        canvas.drawText(line1, bx + badgeW + 6f * dp, y1, laserStraightTitlePaint)
+
+        val y2 = laserStraightPillRect.bottom - padV
+        canvas.drawText(line2, laserStraightPillRect.left + padH, y2, laserStraightSubPaint)
     }
 
     private fun drawAimCrosshair(canvas: Canvas, fw: Float, fh: Float) {

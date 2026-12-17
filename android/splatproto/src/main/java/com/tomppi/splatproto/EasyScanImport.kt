@@ -541,9 +541,9 @@ object EasyScanImport {
             val dstBox = File(scan.dir, "scan_box.json")
             if (!dstBox.exists()) linkOrCopy(srcBox, dstBox)
         }
-        // Copy VIO loop-closure diagnostics, focus-breathing curve, and LaserCNN report so
-        // PcDatasetExporter and downstream tools see full capture provenance.
-        for (extra in listOf("vio_loop_report.json", "vio_loop_trace.bin", "wide_focus_curve.json")) {
+        // Copy VIO loop-closure diagnostics, BA 3D landmarks, focus-breathing curve, and LaserCNN report so
+        // ReconstructionService, LaserMvsFusion, and PcDatasetExporter see full capture provenance.
+        for (extra in listOf("vio_loop_report.json", "vio_loop_trace.bin", "wide_focus_curve.json", "ba_object_points.ply")) {
             val src = File(sessionDir, extra)
             if (src.isFile && src.length() > 0L) {
                 val dst = File(scan.dir, extra)

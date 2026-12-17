@@ -51,6 +51,9 @@ struct SuperVinsConfig {
   bool has_cam1_intrinsics = false;
   // Calibrated exposure-midpoint offset (td_cam1 - td_cam0) in seconds for synchronized stereo pairs.
   double inter_cam_dt_sec = 0.0;
+  // Target stereo rectification & optical-flow pyramid resolution (clamped to [640..1920] x [480..1440]).
+  int stereo_pyr_width = 960;
+  int stereo_pyr_height = 720;
 
   // Time offset: t_imu = t_cam + td (same sign as Kalibr timeshift_cam_imu)
   double td = 0.014;
@@ -295,6 +298,18 @@ inline bool parseSuperVinsStereoYaml(const std::string &text, SuperVinsConfig &c
     }
     if (detail::parseScalarAfterColon(clean, "inter_cam_dt_sec", v)) {
       if (std::fabs(v) <= 0.05) cfg.inter_cam_dt_sec = v;
+      continue;
+    }
+    if (detail::parseScalarAfterColon(clean, "stereo_pyr_width", v)) {
+      if (std::isfinite(v) && v >= 1.0) {
+        cfg.stereo_pyr_width = std::clamp(static_cast<int>(std::lround(v)), 640, 1920);
+      }
+      continue;
+    }
+    if (detail::parseScalarAfterColon(clean, "stereo_pyr_height", v)) {
+      if (std::isfinite(v) && v >= 1.0) {
+        cfg.stereo_pyr_height = std::clamp(static_cast<int>(std::lround(v)), 480, 1440);
+      }
       continue;
     }
     if (clean.rfind("cam1_intrinsics:", 0) == 0) {

@@ -29,14 +29,41 @@ object LaserOnlyExporter {
         val voxelMm: Float,
         val poseSource: String,
         val planeRefinedSummary: String? = null,
+        val planeBaselineDeltaMm: Double = 0.0,
         val loopClosureSummary: String? = null,
         val cnnSummary: String? = null,
+        val reflectionCleanSummary: String? = null,
     )
 
     private data class PosedLaserFrame(
         val pose: RigidPose,
         val pointsCamM: FloatArray,
         val timestampSec: Double = Double.NaN,
+    )
+
+    /**
+     * Optional on-demand reflection cleanup run by the user afterwards from Scans & Splats.
+     * Reads the already-refined `frames.csv` + `laser/` sweeps and writes non-destructive separate
+     * outputs (`laser-cleaned.ply` + `filesDir/splats/laser-cleaned-<session>.splat`) without
+     * modifying the raw `laser-only.ply` / `laser-only-<session>.splat`.
+     */
+    fun exportCleanedReflections(
+        sessionDir: File,
+        filesDir: File,
+        onStatus: ((String) -> Unit)? = null,
+    ): Result = export(
+        sessionDir = sessionDir,
+        filesDir = filesDir,
+        loopClosureEnabled = false,
+        context = null,
+        cnnPostProcessEnabled = false,
+        planeRefinementEnabled = false,
+        globalBaAccepted = true,
+        generateStl = false,
+        cleanReflections = true,
+        plyFileName = "laser-cleaned.ply",
+        splatPrefix = "laser-cleaned",
+        onStatus = onStatus,
     )
 
     fun export(
@@ -49,6 +76,10 @@ object LaserOnlyExporter {
         planeRefinementEnabled: Boolean = false,
         usingBoardCalibratedPlane: Boolean? = null,
         globalBaAccepted: Boolean = false,
+        generateStl: Boolean = true,
+        cleanReflections: Boolean = false,
+        plyFileName: String = "laser-only.ply",
+        splatPrefix: String = "laser-only",
         onStatus: ((String) -> Unit)? = null,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
@@ -70,6 +101,13 @@ object LaserOnlyExporter {
             if (cnnRes != null && cnnRes.outputDir.isDirectory) {
                 cnnLaserDir = cnnRes.outputDir
                 cnnSummary = cnnRes.summary()
+            }
+        }
+        // Reuse pre-computed laser_cnn/ output when MainActivity ran CNN prior to Global BA + P2Pl.
+        if (cnnLaserDir == null) {
+            val existingCnn = File(sessionDir, LaserCnnPostProcessor.OUTPUT_DIR_NAME)
+            if (existingCnn.isDirectory && (existingCnn.list()?.isNotEmpty() == true)) {
+                cnnLaserDir = existingCnn
             }
         }
 
@@ -124,45 +162,68 @@ object LaserOnlyExporter {
         }
         require(frames.isNotEmpty()) { "No posed laser frames to export" }
 
-        // By default (`planeRefinementEnabled == false`), export strictly preserves the calibrated
-        // laser plane recorded at capture time (either ChArUco `laser_plane.json` or board-free
-        // multi-angle `VioSurfaceLaserCalibrator` `auto_laser_plane.json`) and NEVER mutates or
-        // overwrites `auto_laser_plane.json`. Explicit opt-in `planeRefinementEnabled = true`
-        // applies session-only refinement for this export without modifying saved calibration.
+        // Post-Global-BA 3-DoF plane refinement (when `planeRefinementEnabled && globalBaAccepted`)
+        // works on BOTH Board-calibrated (`laser_plane.json`) and VIO-surface (`auto_laser_plane.json`)
+        // planes under strict physical-delta & residual-improvement safety rails, strictly session-only:
+        // NEVER overwrites `laser_plane.json` or `auto_laser_plane.json` on disk.
         var planeRefinedSummary: String? = null
+        var planeBaselineDeltaMm = 0.0
         val vioInputsForPlane = if (planeRefinementEnabled && vioFrames > 0 && boardFrames == 0) {
             frames.map { VioLaserPlaneRefiner.InputFrame(it.pose, it.pointsCamM) }
         } else null
         val isBoardCalibrated = usingBoardCalibratedPlane ?: (
             vioInputsForPlane != null && matchesBoardLaserPlaneFile(File(filesDir, "laser_plane.json"), vioInputsForPlane)
         )
-        val planeRefinedFrames: List<PosedLaserFrame> = if (vioInputsForPlane != null && !isBoardCalibrated) {
+        val planeRefinedFrames: List<PosedLaserFrame> = if (vioInputsForPlane != null) {
             var usedPostBa3Dof = false
+            val planeOriginTag = if (isBoardCalibrated) "board" else "auto"
             val ref = runCatching {
                 if (globalBaAccepted) {
+                    // Never fall back to loose legacy refine() if strict refinePostGlobalBa declines.
                     onStatus?.invoke("Refining 3-DoF laser plane (session-only)…")
                     val r3 = VioLaserPlaneRefiner.refinePostGlobalBa(vioInputsForPlane)
                     if (r3 != null) {
                         usedPostBa3Dof = true
-                        r3
                     } else {
-                        VioLaserPlaneRefiner.refine(vioInputsForPlane)
+                        runCatching {
+                            Log.i(
+                                TAG,
+                                "Post-BA 3-DoF plane refinement skipped/rolled back; keeping original $planeOriginTag plane",
+                            )
+                        }
                     }
-                } else {
+                    r3
+                } else if (!isBoardCalibrated) {
                     VioLaserPlaneRefiner.refine(vioInputsForPlane)
+                } else {
+                    null
                 }
             }.getOrNull()
             if (ref != null) {
+                val origTotalPts = frames.sumOf { it.pointsCamM.size / 3 }
+                var reprojTotalPts = 0
                 val reprojected = frames.mapNotNull { f ->
-                    val np = VioLaserPlaneRefiner.reprojectFramePointsMeters(f.pointsCamM, ref.refinedPlane)
-                    if (np.size >= 3) PosedLaserFrame(f.pose, np, f.timestampSec) else null
+                    val np = VioLaserPlaneRefiner.reprojectFramePointsMeters(
+                        f.pointsCamM,
+                        ref.refinedPlane,
+                        zMinM = 0.04f,
+                        zMaxM = 2.00f,
+                    )
+                    if (np.size >= 3) {
+                        reprojTotalPts += np.size / 3
+                        PosedLaserFrame(f.pose, np, f.timestampSec)
+                    } else null
                 }
-                if (reprojected.size >= frames.size / 2) {
+                val framesKeptOk = reprojected.size >= (frames.size * 4) / 5
+                val ptsKeptOk = origTotalPts <= 0 || reprojTotalPts >= (origTotalPts * 3) / 4
+                if (framesKeptOk && ptsKeptOk) {
+                    planeBaselineDeltaMm = ref.refinedPlane.baselineMm - ref.initialPlane.baselineMm
                     planeRefinedSummary = if (usedPostBa3Dof) {
-                        "Plane 3-DoF refined %.1f→%.1f mm · yaw %+.2f→%+.2f° · roll %+.2f→%+.2f° (err %.2f→%.2f mm, session-only)".format(
+                        "Plane 3-DoF refined %.1f→%.1f mm (%+.1f mm) · yaw %+.2f→%+.2f° · roll %+.2f→%+.2f° (err %.2f→%.2f mm, session-only)".format(
                             java.util.Locale.US,
                             ref.initialPlane.baselineMm,
                             ref.refinedPlane.baselineMm,
+                            planeBaselineDeltaMm,
                             ref.initialPlane.yawDeg,
                             ref.refinedPlane.yawDeg,
                             ref.initialPlane.rollDeg,
@@ -182,13 +243,25 @@ object LaserOnlyExporter {
                     runCatching {
                         Log.i(
                             TAG,
-                            "$planeRefinedSummary (span=%.0f deg, samples=%d)".format(
-                                java.util.Locale.US, ref.viewAngleSpanDeg, ref.clusterCount,
+                            "$planeRefinedSummary (origin=$planeOriginTag, span=%.0f deg, sectors=%d, pts=%d/%d)".format(
+                                java.util.Locale.US,
+                                ref.viewAngleSpanDeg,
+                                ref.clusterCount,
+                                reprojTotalPts,
+                                origTotalPts,
                             ),
                         )
                     }
                     reprojected
-                } else frames
+                } else {
+                    runCatching {
+                        Log.w(
+                            TAG,
+                            "Plane reprojection dropped too much geometry (frames=${reprojected.size}/${frames.size}, pts=$reprojTotalPts/$origTotalPts); rolling back to original $planeOriginTag plane",
+                        )
+                    }
+                    frames
+                }
             } else frames
         } else frames
 
@@ -220,12 +293,18 @@ object LaserOnlyExporter {
 
         val maxPts = activeFrames.sumOf { it.pointsCamM.size / 3 }
         require(maxPts > 0) { "Laser frames contained no valid 3D points" }
+        val emitterCamM = LaserReflectionCleaner.inferLaserEmitterCamMeters(activeFrames.map { it.pointsCamM })
         var worldXyzM = FloatArray(maxPts * 3)
         var worldCamM = FloatArray(maxPts * 3)
+        var worldEmitterM: FloatArray? = if (emitterCamM != null) FloatArray(maxPts * 3) else null
+        var frameIds: IntArray? = IntArray(maxPts)
         var ptCount = 0
         var minZ = Float.POSITIVE_INFINITY
         var maxZ = Float.NEGATIVE_INFINITY
-        for (f in activeFrames) {
+        val lcx = emitterCamM?.get(0)?.toDouble() ?: 0.0
+        val lcy = emitterCamM?.get(1)?.toDouble() ?: 0.0
+        val lcz = emitterCamM?.get(2)?.toDouble() ?: 0.0
+        for ((frameOrd, f) in activeFrames.withIndex()) {
             val pts = f.pointsCamM
             val r = f.pose.r
             val t = f.pose.t
@@ -234,6 +313,11 @@ object LaserOnlyExporter {
             val cx = (-(r[0] * tx + r[3] * ty + r[6] * tz)).toFloat()
             val cy = (-(r[1] * tx + r[4] * ty + r[7] * tz)).toFloat()
             val cz = (-(r[2] * tx + r[5] * ty + r[8] * tz)).toFloat()
+            // Laser emitter origin in world frame: L_w = R^T * (L_cam - t).
+            val ldx = lcx - tx; val ldy = lcy - ty; val ldz = lcz - tz
+            val lx = (r[0] * ldx + r[3] * ldy + r[6] * ldz).toFloat()
+            val ly = (r[1] * ldx + r[4] * ldy + r[7] * ldz).toFloat()
+            val lz = (r[2] * ldx + r[5] * ldy + r[8] * ldz).toFloat()
             var i = 0
             while (i + 2 < pts.size) {
                 val dx = pts[i].toDouble() - tx
@@ -246,6 +330,10 @@ object LaserOnlyExporter {
                     val o = ptCount * 3
                     worldXyzM[o] = wx; worldXyzM[o + 1] = wy; worldXyzM[o + 2] = wz
                     worldCamM[o] = cx; worldCamM[o + 1] = cy; worldCamM[o + 2] = cz
+                    worldEmitterM?.let { em ->
+                        em[o] = lx; em[o + 1] = ly; em[o + 2] = lz
+                    }
+                    frameIds!![ptCount] = frameOrd
                     if (wz < minZ) minZ = wz
                     if (wz > maxZ) maxZ = wz
                     ptCount++
@@ -254,40 +342,68 @@ object LaserOnlyExporter {
             }
         }
         val activeFrameCount = activeFrames.size
-        // Free per-frame camera-space arrays before writing PLY/splat and running Screened Poisson.
+        // Free per-frame camera-space arrays before reflection cleaning & PLY/splat export.
         boardStream.clear()
         vioStream.clear()
         require(ptCount > 0) { "Laser frames contained no valid 3D points" }
+
+        // Optional post-BA multi-view dual-ray reflection cleaner — disabled by default so automatic
+        // exports never discard sparse real surfaces; invoked explicitly via exportCleanedReflections().
+        var reflectionCleanSummary: String? = null
+        val fIds = frameIds
+        if (cleanReflections && fIds != null && ptCount >= 200) {
+            onStatus?.invoke("Cleaning multi-view reflections ($ptCount pts)…")
+            val cleanRes = runCatching {
+                LaserReflectionCleaner.cleanInPlace(
+                    worldXyzM = worldXyzM,
+                    worldCamM = worldCamM,
+                    frameIds = fIds,
+                    count = ptCount,
+                    worldEmitterM = worldEmitterM,
+                )
+            }.onFailure { e ->
+                runCatching { Log.w(TAG, "LaserReflectionCleaner failed; keeping raw cloud", e) }
+            }.getOrNull()
+            if (cleanRes != null && cleanRes.applied) {
+                ptCount = cleanRes.keptCount
+                reflectionCleanSummary = cleanRes.summary()
+                runCatching { Log.i(TAG, "${sessionDir.name}: $reflectionCleanSummary") }
+                // Recompute tight minZ/maxZ after dropping below-table mirror reflections.
+                minZ = Float.POSITIVE_INFINITY
+                maxZ = Float.NEGATIVE_INFINITY
+                for (k in 0 until ptCount) {
+                    val wz = worldXyzM[k * 3 + 2]
+                    if (wz < minZ) minZ = wz
+                    if (wz > maxZ) maxZ = wz
+                }
+            }
+        }
+        worldEmitterM = null
+        frameIds = null
+
         if (ptCount < maxPts) {
             worldXyzM = worldXyzM.copyOf(ptCount * 3)
             worldCamM = worldCamM.copyOf(ptCount * 3)
         }
 
-        val plyFile = File(sessionDir, "laser-only.ply")
+        val plyFile = File(sessionDir, plyFileName)
         writeHeightColoredPlyMm(plyFile, worldXyzM, ptCount, minZ, maxZ)
 
         val splatsDir = File(filesDir, "splats").apply { mkdirs() }
-        val splatFile = File(splatsDir, "laser-only-${sessionDir.name}.splat")
+        val splatFile = File(splatsDir, "$splatPrefix-${sessionDir.name}.splat")
         val splatOk = runCatching {
             SplatExporter.writeHeightColoredSplatMm(splatFile, worldXyzM, ptCount, minZ, maxZ) > 0
         }.getOrDefault(false)
 
         val spanM = robustSpanMetres(worldXyzM, ptCount).toFloat()
-        val spanDivisor = if (preferredVoxelMm <= 0.6f) 512.0 else 320.0
-        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / spanDivisor).toFloat()).coerceIn(0.25f, 4.0f)
-        val maxDepth = if (preferredVoxelMm <= 0.6f) 10 else 9
-        val depth = NativePoissonMesher.depthForVoxel(
-            spanM = spanM,
-            targetVoxelM = targetVoxelMm * 0.001f,
-            minDepth = 7,
-            maxDepth = maxDepth,
-        )
-        val voxelMm = NativePoissonMesher.effectiveCellMm(spanM, depth)
+        val poissonCfg = resolvePoissonConfig(spanM, preferredVoxelMm)
+        val depth = poissonCfg.depth
+        val voxelMm = poissonCfg.voxelMm
         val scansDir = File(filesDir, "scans").apply { mkdirs() }
         val stlOut = File(scansDir, "laser-only-${sessionDir.name}.stl")
         var triangles = 0
-        if (NativePoissonMesher.available && ptCount >= 12) {
-            onStatus?.invoke("Screened Poisson meshing (depth $depth, $ptCount pts)…")
+        if (generateStl && NativePoissonMesher.available && ptCount >= 12) {
+            onStatus?.invoke("Screened Poisson meshing (depth $depth, d${poissonCfg.degree}, $ptCount pts)…")
             val stats = FloatArray(5)
             val tris = NativePoissonMesher.nativeReconstructFromCameraPoints(
                 worldXyz = worldXyzM,
@@ -296,14 +412,14 @@ object LaserOnlyExporter {
                 weights = null,
                 count = ptCount,
                 depth = depth,
-                samplesPerNode = 2.0f,
-                pointWeight = 4.0f,
-                trimLevel = 0.65f,
-                islandAreaRatio = 0.005f,
+                samplesPerNode = poissonCfg.samplesPerNode,
+                pointWeight = poissonCfg.pointWeight,
+                trimLevel = poissonCfg.trimLevel,
+                islandAreaRatio = poissonCfg.islandAreaRatio,
                 outStlPath = stlOut.absolutePath,
                 outPlyPath = null,
                 toMillimetres = true,
-                extraParams = null,
+                extraParams = poissonCfg.extraParams,
                 outStats5 = stats,
             )
             triangles = max(0, tris)
@@ -319,7 +435,7 @@ object LaserOnlyExporter {
         }
         return Result(
             plyFile = plyFile,
-            stlFile = stlOut.takeIf { it.isFile && it.length() > 84L && triangles > 0 },
+            stlFile = if (generateStl) stlOut.takeIf { it.isFile && it.length() > 84L && triangles > 0 } else null,
             splatName = if (splatOk && splatFile.isFile) splatFile.name else null,
             points = ptCount,
             frames = activeFrameCount,
@@ -327,8 +443,10 @@ object LaserOnlyExporter {
             voxelMm = voxelMm,
             poseSource = poseSource,
             planeRefinedSummary = planeRefinedSummary,
+            planeBaselineDeltaMm = planeBaselineDeltaMm,
             loopClosureSummary = loopClosureSummary,
             cnnSummary = cnnSummary,
+            reflectionCleanSummary = reflectionCleanSummary,
         )
     }
 
@@ -344,7 +462,50 @@ object LaserOnlyExporter {
         return RigidPose.fromRowMajor16(d, translationScale)
     }
 
-    private fun readLaserPointsMeters(file: File): FloatArray {
+    internal data class PoissonExportConfig(
+        val spanDivisor: Double,
+        val targetVoxelMm: Float,
+        val maxDepth: Int,
+        val depth: Int,
+        val voxelMm: Float,
+        val samplesPerNode: Float,
+        val pointWeight: Float,
+        val trimLevel: Float,
+        val islandAreaRatio: Float,
+        val degree: Int,
+        val extraParams: FloatArray,
+    )
+
+    internal fun resolvePoissonConfig(spanM: Float, preferredVoxelMm: Float): PoissonExportConfig {
+        val spanMm = spanM * 1000f
+        val spanDivisor = if (preferredVoxelMm <= 0.6f) 1536.0 else 1024.0
+        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / spanDivisor).toFloat()).coerceIn(0.15f, 4.0f)
+        val maxDepth = if (preferredVoxelMm <= 0.35f || (spanMm > 150f && preferredVoxelMm <= 0.5f)) 12 else 11
+        val depth = NativePoissonMesher.depthForVoxel(
+            spanM = spanM,
+            targetVoxelM = targetVoxelMm * 0.001f,
+            minDepth = 7,
+            maxDepth = maxDepth,
+        )
+        val voxelMm = NativePoissonMesher.effectiveCellMm(spanM, depth)
+        val degree = 2
+        val extraParams = NativePoissonMesher.packExtraParams(degree = degree)
+        return PoissonExportConfig(
+            spanDivisor = spanDivisor,
+            targetVoxelMm = targetVoxelMm,
+            maxDepth = maxDepth,
+            depth = depth,
+            voxelMm = voxelMm,
+            samplesPerNode = 1.35f,
+            pointWeight = 4.0f,
+            trimLevel = 0.45f,
+            islandAreaRatio = 0.005f,
+            degree = degree,
+            extraParams = extraParams,
+        )
+    }
+
+    internal fun readLaserPointsMeters(file: File): FloatArray {
         val raw = file.readBytes()
         val n = raw.size / 12
         if (n <= 0) return FloatArray(0)
@@ -355,7 +516,7 @@ object LaserOnlyExporter {
             val x = bb.getFloat() * 0.001f
             val y = bb.getFloat() * 0.001f
             val z = bb.getFloat() * 0.001f
-            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 0.08f || z > 1.10f) continue
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 0.04f || z > 2.00f) continue
             out[kept * 3] = x
             out[kept * 3 + 1] = y
             out[kept * 3 + 2] = z

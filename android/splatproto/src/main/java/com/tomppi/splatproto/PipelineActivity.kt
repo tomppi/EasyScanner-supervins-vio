@@ -112,6 +112,7 @@ class PipelineActivity : ComponentActivity() {
     private var lastScan: Scan? = null
     private var scanDir: File? = null
     @Volatile private var autoRunResplatAfterRecon = false
+    @Volatile private var autoFuseCloudAfterRecon = false
 
     private fun scanHasMasks(dir: File?): Boolean =
         dir != null && File(dir, "masks").listFiles { f -> f.isFile && f.name.endsWith(".png", true) }?.isNotEmpty() == true
@@ -353,13 +354,17 @@ class PipelineActivity : ComponentActivity() {
                         hasMasks = scanHasMasks(job.scan.dir),
                     )
                     ReconstructionService.acknowledge()
-                    if (autoRunResplatAfterRecon) {
+                    if (autoFuseCloudAfterRecon) {
+                        autoFuseCloudAfterRecon = false
+                        fuseCloudOnly(job.scan)
+                    } else if (autoRunResplatAfterRecon) {
                         autoRunResplatAfterRecon = false
                         train(useMasksOverride = false)
                     }
                 }
                 is com.tomppi.splatproto.Job.Failed -> {
                     autoRunResplatAfterRecon = false
+                    autoFuseCloudAfterRecon = false
                     Log.e("Pipeline", "reconstruction failed: ${job.message}")
                     state.value = state.value.copy(
                         phase = "error",
@@ -374,6 +379,7 @@ class PipelineActivity : ComponentActivity() {
                         progress = job.fraction,
                         status = when {
                             job.cancelling -> "Cancelling…"
+                            autoFuseCloudAfterRecon -> "Full Fusion (1/2): BA + Dense MVS"
                             autoRunResplatAfterRecon -> "ReSplat (1/2): Sparse SfM"
                             else -> "Reconstructing"
                         },
@@ -507,8 +513,12 @@ class PipelineActivity : ComponentActivity() {
                                 }
                             }
                             ScanKind.FUSED -> {
-                                Button(onClick = { lastScan?.let { fuseCloudOnly(it) } }) { Text("Fuse Cloud (.ply)") }
-                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Fuse & Train Splat") }
+                                Button(onClick = { lastScan?.let { paintLaserCloudOnly(it) } }) {
+                                    Text("Painted Laser (no MVS)")
+                                }
+                                Button(onClick = { lastScan?.let { startFullFusionNoMasks(it) } }) {
+                                    Text("Full Fusion (Laser + MVS)")
+                                }
                                 s.fusedCloudPly?.let { cloudPlyPath ->
                                     Button(onClick = { openSplat3DView(File(cloudPlyPath), startCrop = true) }) { Text("Edit / Crop Cloud") }
                                     Button(onClick = { lastScan?.let { buildStlFromCloud(it) } }) {
@@ -517,6 +527,14 @@ class PipelineActivity : ComponentActivity() {
                                 }
                                 s.fusedStl?.let { stlPath ->
                                     Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
+                                }
+                                val hasRecon = lastScan?.let {
+                                    File(it.dir, "sparse/0/images.txt").isFile && (it.dense.isFile || it.sparse.isFile)
+                                } == true
+                                if (hasRecon) {
+                                    Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false) } }) {
+                                        Text("Fuse & Train Splat")
+                                    }
                                 }
                                 s.ply?.let { plyPath ->
                                     Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("View Splat") }
@@ -550,20 +568,25 @@ class PipelineActivity : ComponentActivity() {
                             s.fusedStl?.let { stlPath ->
                                 Button(onClick = { sendOrShareStl(stlPath) }) { Text(stlActionLabel) }
                             }
+                            Button(onClick = { lastScan?.let { paintLaserCloudOnly(it) } }) {
+                                Text("Painted Laser (no MVS)")
+                            }
+                            Button(onClick = { lastScan?.let { startFullFusionNoMasks(it) } }) {
+                                Text("Full Fusion (Laser + MVS)")
+                            }
                             s.ply?.let { plyPath ->
                                 Button(onClick = { openSplat3DView(File(plyPath)) }) { Text("Open 3D Splat") }
                             }
-                            if (s.ply == null) {
-                                Button(onClick = { lastScan?.let { runUnifiedFusion(it) } }) { Text("Train Splat") }
-                            } else {
-                                Button(onClick = { lastScan?.let { runUnifiedFusion(it, warmStart = true) } }) { Text("Refine & Re-fuse") }
-                            }
-                            if (s.fusedCloudPly == null) {
-                                Button(onClick = { lastScan?.let { fuseCloudOnly(it) } }) { Text("Fuse Cloud (.ply)") }
-                            }
-                            if (s.hasMasks) {
-                                Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false) } }) {
-                                    Text("Retrain unmasked")
+                            val hasRecon = lastScan?.let {
+                                File(it.dir, "sparse/0/images.txt").isFile && (it.dense.isFile || it.sparse.isFile)
+                            } == true
+                            if (hasRecon) {
+                                if (s.ply == null) {
+                                    Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false) } }) { Text("Train Splat") }
+                                } else {
+                                    Button(onClick = { lastScan?.let { runUnifiedFusion(it, useMasksOverride = false, warmStart = true) } }) {
+                                        Text("Refine & Re-fuse")
+                                    }
                                 }
                             }
                         } else {
@@ -825,13 +848,14 @@ class PipelineActivity : ComponentActivity() {
     private fun resumeScan(scan: Scan) {
         syncScanMarkerSize(scan)
         val kind = scan.kind()
-        if (kind == ScanKind.LASER_ONLY) {
+        if (kind == ScanKind.LASER_ONLY || kind == ScanKind.FUSED) {
             openScanReady(scan)
             return
         }
         lastScan = scan
         scanDir = scan.dir
         autoRunResplatAfterRecon = false
+        autoFuseCloudAfterRecon = false
         maskFirstFrame = null
         maskPoints.value = emptyList()
         maskNegatives.value = emptyList()
@@ -884,11 +908,12 @@ class PipelineActivity : ComponentActivity() {
         } else null
         val readyStatus = when (kind) {
             ScanKind.LASER_ONLY -> "Laser-only scan"
+            ScanKind.FUSED -> if (pose != null) "Fusion ready · pose $pose" else "Fusion ready"
             else -> if (pose != null) "Reconstructed · pose $pose" else "Reconstructed"
         }
         val readyDetail = when (kind) {
             ScanKind.SPLAT_ONLY -> "Ready to train Cross3DGS on ${scan.name}"
-            ScanKind.FUSED -> "Fuse editable cloud (.ply) first, crop in 3D, then build STL for ${scan.name}"
+            ScanKind.FUSED -> "Choose Painted Laser (100% laser + HD RGB, skips MVS) or Full Fusion (Laser + Gap-Fill MVS)"
             ScanKind.LASER_ONLY -> "Laser cloud / STL exports for ${scan.name}"
         }
         state.value = state.value.copy(
@@ -940,13 +965,13 @@ class PipelineActivity : ComponentActivity() {
                             )
                         }
                         ScanKind.FUSED -> {
-                            resumeScan(it.scan)
+                            openScanReady(it.scan)
                             val resTag = if (it.imageWidth > 0 && it.imageHeight > 0) " · ${it.imageWidth}×${it.imageHeight}" else ""
                             val cnnNote = it.cnnSummary?.let { s -> "$s · " } ?: ""
                             state.value = state.value.copy(
                                 scanKind = ScanKind.FUSED,
-                                status = "HD Fusion ready (${it.images} photos$resTag, ${it.laserFrames} laser)",
-                                detail = "${cnnNote}Auto mask object or press Skip masks to run BA + Dense MVS + Laser Fusion",
+                                status = "Fusion ready (${it.images} photos$resTag, ${it.laserFrames} laser)",
+                                detail = "${cnnNote}Choose Painted Laser (no MVS) or Full Fusion (Laser + Gap-Fill MVS)",
                             )
                         }
                         ScanKind.LASER_ONLY -> {
@@ -971,7 +996,7 @@ class PipelineActivity : ComponentActivity() {
     private fun train(useMasksOverride: Boolean? = null, warmStart: Boolean = false) {
         val dir = scanDir ?: return
         val exports = File(dir, "exports").apply { mkdirs() }
-        val useMasks = useMasksOverride ?: settings.useMasks
+        val useMasks = useMasksOverride ?: false
         if (ResplatRunner.isAvailable(this)) {
             state.value = state.value.copy(
                 phase = "training",
@@ -1138,7 +1163,7 @@ class PipelineActivity : ComponentActivity() {
         val dir = scan.dir
         val exports = File(dir, "exports").apply { mkdirs() }
         val splatsDir = File(filesDir, "splats").apply { mkdirs() }
-        val useMasks = useMasksOverride ?: settings.useMasks
+        val useMasks = useMasksOverride ?: false
         val steps = settings.trainSteps
 
         state.value = state.value.copy(
@@ -1286,6 +1311,7 @@ class PipelineActivity : ComponentActivity() {
                     preferredVoxelMm = settings.fusionVoxelMm,
                     splatPly = trainedPly,
                     generateStl = false,
+                    useMasks = false,
                 ) { fraction, msg ->
                     state.value = state.value.copy(
                         progress = 0.72f + fraction * 0.28f,
@@ -1355,9 +1381,105 @@ class PipelineActivity : ComponentActivity() {
     }
 
     /**
-     * Fast Cloud-First fusion (~5-10 s): aligns Pass-2 laser sweeps (with ray-plane self-cal +
-     * gap preservation + glare-free Pass-1 HD RGB) onto the Pass-1 BA shell and exports an editable
-     * Z-up oriented binary `.ply` BEFORE meshing to `.stl`.
+     * Mode 1 — Painted Laser (Skip MVS): keeps 100% of calibrated BA+P2Pl laser points and paints
+     * every point with glare-free HD RGB from Pre-Scan photos (~3–6 s, zero U2Net / SfM / MVS).
+     */
+    private fun paintLaserCloudOnly(scan: Scan) {
+        if (scan.kind() != ScanKind.FUSED) {
+            state.value = state.value.copy(
+                phase = "ready",
+                scanKind = scan.kind(),
+                status = "Painted Laser unavailable for ${scan.kind().badge} scan",
+                detail = "No laser sweep data was captured in ${scan.name}",
+            )
+            return
+        }
+        lastScan = scan
+        scanDir = scan.dir
+        autoRunResplatAfterRecon = false
+        autoFuseCloudAfterRecon = false
+        state.value = state.value.copy(
+            phase = "training",
+            scanKind = ScanKind.FUSED,
+            progress = 0f,
+            status = "Painted Laser (no MVS)…",
+            detail = "Painting 100% of calibrated laser points from Pre-Scan HD photos for ${scan.name}",
+        )
+        scope.launch(Dispatchers.Default) {
+            val res = runCatching {
+                LaserMvsFusion.paintLaserOnly(
+                    scan = scan,
+                    splatsDir = File(filesDir, "splats"),
+                    preferredVoxelMm = settings.fusionVoxelMm,
+                    generateStl = false,
+                ) { fraction, msg ->
+                    state.value = state.value.copy(progress = fraction, detail = msg)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                res.onSuccess { out ->
+                    val cloudPath = out.editableCloudPlyFile?.absolutePath ?: out.cloudPlyFile.absolutePath
+                    val splatName = out.previewSplatFile?.takeIf { it.isFile }?.name
+                    val laserPlyPath = out.laserRefinedPlyFile?.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+                    state.value = state.value.copy(
+                        phase = "done",
+                        progress = 1f,
+                        status = "Painted Laser cloud ready (100% laser, no MVS) — Edit / Crop, then Build STL",
+                        detail = formatFusionSummary(out),
+                        fusedCloudPly = cloudPath,
+                        fusedCloudSplat = splatName,
+                        laserOnlyPly = laserPlyPath,
+                        hasMasks = false,
+                    )
+                }.onFailure { err ->
+                    Log.e("Pipeline", "Painted laser cloud failed", err)
+                    state.value = state.value.copy(
+                        phase = "ready",
+                        progress = 0f,
+                        status = "Painted Laser failed",
+                        detail = err.message ?: err.javaClass.simpleName,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Mode 2 — Full Fusion (Laser + Gap-Fill MVS, zero U2Net masks): runs BA + CasDiffMVS when
+     * `dense.ply` has not been built yet, then fuses 100% of laser points + C1-anchored gap-fill MVS.
+     */
+    private fun startFullFusionNoMasks(scan: Scan) {
+        if (scan.kind() != ScanKind.FUSED) {
+            fuseCloudOnly(scan)
+            return
+        }
+        val hasRecon = File(scan.dir, "sparse/0/images.txt").isFile &&
+            (scan.dense.isFile || scan.sparse.isFile)
+        if (hasRecon) {
+            fuseCloudOnly(scan)
+            return
+        }
+        lastScan = scan
+        scanDir = scan.dir
+        autoRunResplatAfterRecon = false
+        autoFuseCloudAfterRecon = true
+        // Remove any leftover mask PNGs so Full Fusion runs completely unmasked.
+        File(scan.dir, "masks").takeIf { it.isDirectory }?.deleteRecursively()
+        ReconstructionService.start(this, scan)
+        state.value = state.value.copy(
+            phase = "reconstructing",
+            scanKind = ScanKind.FUSED,
+            progress = 0f,
+            status = "Full Fusion (1/2): BA + Dense MVS",
+            detail = "Running unmasked CasDiffMVS on Pre-Scan photos for ${scan.name}",
+            hasMasks = false,
+        )
+    }
+
+    /**
+     * Fast Cloud-First fusion (~5-10 s): aligns Pass-2 laser sweeps (preserving 100% of calibrated
+     * laser points + glare-free Pre-Scan HD RGB) with gap-fill-only C1-anchored MVS and exports an
+     * editable Z-up oriented binary `.ply` BEFORE meshing to `.stl`.
      */
     private fun fuseCloudOnly(scan: Scan) {
         if (scan.kind() != ScanKind.FUSED) {
@@ -1372,12 +1494,13 @@ class PipelineActivity : ComponentActivity() {
         lastScan = scan
         scanDir = scan.dir
         autoRunResplatAfterRecon = false
+        autoFuseCloudAfterRecon = false
         state.value = state.value.copy(
             phase = "training",
             scanKind = ScanKind.FUSED,
             progress = 0f,
-            status = "Fusing editable cloud (.ply)…",
-            detail = "Aligning laser gap-fill sweeps onto Pass-1 BA shell for ${scan.name}",
+            status = "Full Fusion (2/2): Fusing 100% laser + gap-fill MVS…",
+            detail = "Preserving all laser sweeps + C1-anchored gap-fill MVS for ${scan.name}",
         )
         scope.launch(Dispatchers.Default) {
             val res = runCatching {
@@ -1388,6 +1511,7 @@ class PipelineActivity : ComponentActivity() {
                     splatPly = null,
                     allowExistingSplatFallback = false,
                     generateStl = false,
+                    useMasks = false,
                 ) { fraction, msg ->
                     state.value = state.value.copy(progress = fraction, detail = msg)
                 }

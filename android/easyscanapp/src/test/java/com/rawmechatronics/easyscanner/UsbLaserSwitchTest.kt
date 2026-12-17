@@ -1,7 +1,9 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsbLaserSwitchTest {
@@ -31,5 +33,22 @@ class UsbLaserSwitchTest {
         assertNull(UsbLaserSwitch.parseReplyByte(byteArrayOf('1'.code.toByte(), 0x60), 2, isFtdi = true))
         assertEquals('1', UsbLaserSwitch.parseReplyByte(byteArrayOf(0x01, 0x60, '1'.code.toByte()), 3, isFtdi = true))
         assertNull(UsbLaserSwitch.parseReplyByte(byteArrayOf(0x00, 0x00), 2, isFtdi = false))
+    }
+
+    @Test
+    fun autoPauseLaserSearchOnlyWhenToggleOnAndAttachedSwitchNotOn() {
+        // Toggle OFF never pauses laser search regardless of switch state.
+        for (st in listOf(null) + UsbLaserSwitch.State.values().toList()) {
+            assertFalse(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = false, state = st))
+        }
+        // Toggle ON: unplugged (null / DISCONNECTED) preserves normal laser detection.
+        assertFalse(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = null))
+        assertFalse(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.DISCONNECTED))
+        // Toggle ON: attached and ON resumes laser search.
+        assertFalse(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.ON))
+        // Toggle ON: attached and OFF / CONNECTING / NEEDS_PERMISSION pauses laser search.
+        assertTrue(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.OFF))
+        assertTrue(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.CONNECTING))
+        assertTrue(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.NEEDS_PERMISSION))
     }
 }

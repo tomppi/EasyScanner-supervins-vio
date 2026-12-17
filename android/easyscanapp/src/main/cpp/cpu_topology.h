@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <fstream>
@@ -124,6 +125,27 @@ inline CpuTopology detectCpuTopology() {
 inline const CpuTopology &cachedCpuTopology() {
   static const CpuTopology kTopo = detectCpuTopology();
   return kTopo;
+}
+
+inline std::atomic<bool>& gpuLaserOffloadFlag() {
+  static std::atomic<bool> flag{true};
+  return flag;
+}
+inline bool isGpuLaserOffloadActive() {
+  return gpuLaserOffloadFlag().load(std::memory_order_acquire);
+}
+inline void setGpuLaserOffloadActive(bool active) {
+  gpuLaserOffloadFlag().store(active, std::memory_order_release);
+}
+
+// Effective BIG-cluster target for VIO worker threads (vio-backend, vio-stereo, vio-lk):
+// On 4+ BIG-core SoCs (e.g. Fold5 cpu3..6), when Vulkan GPU laser offload is active, grant VIO
+// the full BIG cluster while es-proc retains BIG_LASER at higher priority (nice -8) for brief
+// small-ROI CPU fallbacks. When CPU laser mode is active (or on <4 BIG-core SoCs), keep strict
+// BIG_VIO isolation so VIO never fights CPU Rayon laser threads or spills onto PRIME.
+inline CpuCluster vioBigCluster(bool gpu_laser_offload = isGpuLaserOffloadActive()) {
+  const CpuTopology &topo = cachedCpuTopology();
+  return (gpu_laser_offload && topo.big.size() >= 4) ? CpuCluster::BIG : CpuCluster::BIG_VIO;
 }
 
 // Pin calling thread (and any child threads it later spawns) to the requested CPU cluster and set

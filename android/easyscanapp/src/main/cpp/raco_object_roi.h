@@ -545,6 +545,11 @@ inline void snapshotTrack3DGate(Track3DGateSnapshot& out) {
   }
 }
 
+/// Minimum total VIO feature safety floor when an explicit 3D Scan Box / ROI gate is active
+/// so zooming close onto a small 36 mm object never leaves 250+ feature slots empty and
+/// destabilizes rotation.
+inline constexpr int kMinTotalVioFeatures = 240;
+
 /// Selects up to `cap` RaCo keypoints while reserving at least `quotaFrac` (e.g. 70%–95% for the
 /// 3D Scan Box point gate) for crisp keypoints inside `roi` so high-contrast floors/walls cannot
 /// starve the target region. Any unused quota returns cleanly to the global top-K pool so VIO
@@ -630,14 +635,15 @@ inline void selectTopKWithObjectRoi(
     ++objPicked;
   }
 
-  // Pass 2: fill outside slots respecting the user's actual Box % ratio!
-  // Previously this dumped all leftover (cap - objPicked) slots onto the background room, turning
-  // "Box 90%" into 20% box / 80% bedsheet whenever a small object couldn't hold 540 peaks.
-  // Now, whenever the box is genuinely in view (objPicked >= 20), outside points are strictly
-  // capped to ceil(objPicked * (1 - q) / q) (with a 100-pt safety floor for tiny/distant objects,
-  // and full wide-FOV fallback only if the user pans completely away from the box so VIO never drops).
+  // Pass 2: fill outside slots respecting the user's actual Box % ratio while keeping a
+  // balanced 240-pt wide-FOV safety floor!
+  // Previously a 100-pt floor left 250+ feature slots empty when zooming close onto a small
+  // 36 mm object, destabilizing rotation. Now, whenever the box is genuinely in view
+  // (objPicked >= 20), ALL objPicked box peaks stay prioritized first, outside points honor
+  // ceil(objPicked * (1 - q) / q) with a 240-pt total safety floor distributed evenly across
+  // the 4x3 grid outside the box, and full wide-FOV fallback runs if the user pans away.
   if (explicitGate && objPicked >= 20) {
-    constexpr int kMinTotalVio = 100;
+    constexpr int kMinTotalVio = kMinTotalVioFeatures;
     const int maxOutByRatio = (int)std::ceil((double)objPicked * (1.0 - (double)qClamped) / (double)qClamped);
     const int floorOut = std::max(0, kMinTotalVio - objPicked);
     const int wantOutside = std::min(std::max(0, cap - objPicked), std::max(maxOutByRatio, floorOut));
@@ -678,8 +684,18 @@ inline void selectTopKWithObjectRoi(
     }
   }
 
-  std::sort(selected.begin(), selected.end(),
-            [](const KpT& a, const KpT& b) { return a.rank > b.rank; });
+  if (explicitGate && objPicked > 0) {
+    // Keep ALL objPicked box peaks prioritized first (sorted descending by rank), followed by
+    // the balanced outside anchors (sorted descending by rank) so downstream caps never drop
+    // lower-contrast box features in favor of high-contrast background clutter.
+    std::sort(selected.begin(), selected.begin() + objPicked,
+              [](const KpT& a, const KpT& b) { return a.rank > b.rank; });
+    std::sort(selected.begin() + objPicked, selected.end(),
+              [](const KpT& a, const KpT& b) { return a.rank > b.rank; });
+  } else {
+    std::sort(selected.begin(), selected.end(),
+              [](const KpT& a, const KpT& b) { return a.rank > b.rank; });
+  }
   kps.swap(selected);
   if (outObjPicked) *outObjPicked = objPicked;
 }

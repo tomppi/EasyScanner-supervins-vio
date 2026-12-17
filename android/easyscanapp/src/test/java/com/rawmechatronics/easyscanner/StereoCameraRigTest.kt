@@ -232,4 +232,156 @@ class StereoCameraRigTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun resolveCalibratedExtrinsicsPinsFactoryGapWhilePreservingRotationAndEpipolarDirection() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("stereo-pin-gap-test-").toFile()
+        try {
+            // Exact drifted Fold5 onphone_rig_calib stereo_extrinsics.json (B = 16.262 mm, angle = 0.4135 deg)
+            val rawTwu = doubleArrayOf(
+                0.999974914659, 0.002587030763, 0.006593733749, -0.016008872843,
+                -0.002596161021, 0.999995682583, 0.001376504040, 0.000844797424,
+                -0.006590144223, -0.001393587904, 0.999977313699, -0.002730438440,
+                0.0, 0.0, 0.0, 1.0,
+            )
+            File(tmpDir, "stereo_extrinsics.json").writeText(
+                """{"source":"onphone_rig_calib","pair_key":"0:56:2","t_wide_from_uw":[${rawTwu.joinToString(",")}]}""",
+            )
+
+            // 1. With known factory hardware gap (14.92089 mm), baseline is fixed to 14.92089 mm
+            //    while calibrated rotation R and unit epipolar direction t/||t|| stay exact.
+            val factoryB = 0.01492089
+            val resolved = StereoCameraRig.resolveCalibratedExtrinsics(tmpDir, "0:56:2", factoryB)
+            assertNotNull(resolved)
+            val (pinned, rawB) = resolved!!
+            assertEquals(0.01626201, rawB, 1e-6)
+            assertEquals(factoryB, pinned.baselineMeters, 1e-12)
+            assertEquals(0.41352, pinned.relativeAngleDeg, 1e-4)
+
+            // Rotation block R_wide_uw must be preserved bit-for-bit.
+            for (r in 0..2) for (c in 0..2) {
+                assertEquals("R[$r,$c]", rawTwu[r * 4 + c], pinned.tWideFromUw[r * 4 + c], 1e-12)
+            }
+            // Unit direction t / ||t|| must be preserved so Essential matrix E = [t]_x R is invariant.
+            val expectedScale = factoryB / rawB
+            assertEquals(rawTwu[3] * expectedScale, pinned.tWideFromUw[3], 1e-12)
+            assertEquals(rawTwu[7] * expectedScale, pinned.tWideFromUw[7], 1e-12)
+            assertEquals(rawTwu[11] * expectedScale, pinned.tWideFromUw[11], 1e-12)
+
+            // Exact rigid SE(3) inverse T_wide_uw * T_uw_wide == I.
+            val prod = StereoCameraRig.mul4x4(pinned.tWideFromUw, pinned.tUwFromWide)
+            for (r in 0..3) for (c in 0..3) {
+                assertEquals("I[$r,$c]", if (r == c) 1.0 else 0.0, prod[r * 4 + c], 1e-12)
+            }
+
+            // 2. On devices without factory HAL baseline (0.0), calibrated file baseline is preserved.
+            val unpinned = StereoCameraRig.resolveCalibratedExtrinsics(tmpDir, "0:56:2", 0.0)!!
+            assertEquals(0.01626201, unpinned.first.baselineMeters, 1e-6)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vioRunnerAndKalibrProfilePinStereoCam1ToFixedHardwareGap() {
+        val factoryB = 0.01492089
+        // Exact Fold5 kalibr_imucam_chain_stereo.yaml matrices (cam0=Wide, cam1=UW, drifted B = 16.262 mm)
+        val tWideImu = doubleArrayOf(
+            0.008209524754, -0.999941688751, -0.007015896367, -0.003254820205,
+            -0.999942462228, -0.008257573442, 0.006847241382, 0.008002293338,
+            -0.006904776391, 0.006959280091, -0.999951945087, -0.002461832002,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val tUwImu = doubleArrayOf(
+            0.010850833931, -0.999941029541, -0.000443669378, 0.012733380531,
+            -0.999907284353, -0.010854116069, 0.008222582416, 0.007190085812,
+            -0.008226913165, 0.000354406367, -0.999966095573, 0.000362549493,
+            0.0, 0.0, 0.0, 1.0,
+        )
+
+        // SuperVINS runs cam0 = UW, cam1 = Wide: resolveStereoCam1FromImu must pin ||t_c1_c0|| == 14.92089 mm
+        // while keeping R_wide_imu untouched and epipolar direction invariant.
+        val tWidePinned = VioRunner.resolveStereoCam1FromImu(tUwImu, tWideImu, factoryB)
+        for (r in 0..2) for (c in 0..2) {
+            assertEquals("R_wide_imu[$r,$c]", tWideImu[r * 4 + c], tWidePinned[r * 4 + c], 1e-11)
+        }
+        val tRawRel = StereoCameraRig.mul4x4(tWideImu, StereoCameraRig.invertSe3(tUwImu))
+        val tPinRel = StereoCameraRig.mul4x4(tWidePinned, StereoCameraRig.invertSe3(tUwImu))
+        val rawNorm = kotlin.math.sqrt(tRawRel[3] * tRawRel[3] + tRawRel[7] * tRawRel[7] + tRawRel[11] * tRawRel[11])
+        val pinNorm = kotlin.math.sqrt(tPinRel[3] * tPinRel[3] + tPinRel[7] * tPinRel[7] + tPinRel[11] * tPinRel[11])
+        assertEquals(0.01626201, rawNorm, 1e-5)
+        assertEquals(factoryB, pinNorm, 1e-11)
+        // Unit epipolar direction preserved
+        assertEquals(tRawRel[3] / rawNorm, tPinRel[3] / pinNorm, 1e-11)
+        assertEquals(tRawRel[7] / rawNorm, tPinRel[7] / pinNorm, 1e-11)
+        assertEquals(tRawRel[11] / rawNorm, tPinRel[11] / pinNorm, 1e-11)
+
+        // Stereo Kalibr YAML import pinning round-trip via VioCalibrationProfile.pinBaseline
+        val yaml = """
+            %YAML:1.0
+
+            cam0:
+              T_cam_imu:
+                - [0.008209524754, -0.999941688751, -0.007015896367, -0.003254820205]
+                - [-0.999942462228, -0.008257573442, 0.006847241382, 0.008002293338]
+                - [-0.006904776391, 0.006959280091, -0.999951945087, -0.002461832002]
+                - [0.0, 0.0, 0.0, 1.0]
+              cam_overlaps: [1]
+              camera_model: pinhole
+              distortion_coeffs: [0.0117, 0.0, 0.0, 0.0]
+              distortion_model: radtan
+              intrinsics: [656.97, 657.98, 478.24, 362.31]
+              resolution: [960, 720]
+              rostopic: /cam0/image_raw
+              timeshift_cam_imu: 0.01265
+            cam1:
+              T_cam_imu:
+                - [0.010850833931, -0.999941029541, -0.000443669378, 0.012733380531]
+                - [-0.999907284353, -0.010854116069, 0.008222582416, 0.007190085812]
+                - [-0.008226913165, 0.000354406367, -0.999966095573, 0.000362549493]
+                - [0.0, 0.0, 0.0, 1.0]
+              T_cn_cnm1:
+                - [0.999974914659, -0.002596161021, -0.006590144223, 0.015992670502]
+                - [0.002587030763, 0.999995682583, -0.001393587904, -0.000807183436]
+                - [0.006593733749, 0.001376504040, 0.999977313699, 0.002834771874]
+                - [0.0, 0.0, 0.0, 1.0]
+              cam_overlaps: [0]
+              camera_model: pinhole
+              distortion_coeffs: [-0.0121, 0.0, 0.0, 0.0]
+              distortion_model: radtan
+              intrinsics: [379.60, 380.54, 467.09, 355.08]
+              resolution: [960, 720]
+              rostopic: /cam1/image_raw
+              timeshift_cam_imu: 0.00686
+        """.trimIndent()
+        val parsed = VioCalibrationProfile.parseStereoKalibrYaml(yaml)!!
+        val pinnedRoles = VioCalibrationProfile.pinBaseline(VioCalibrationProfile.resolveWideAndUw(parsed), factoryB)
+        val formatted = VioCalibrationProfile.formatCanonicalStereoYaml(pinnedRoles)
+        val reparsed = VioCalibrationProfile.parseStereoKalibrYaml(formatted)!!
+        assertEquals(factoryB, reparsed.baselineMeters, 1e-9)
+        assertEquals(parsed.relativeAngleDeg, reparsed.relativeAngleDeg, 1e-4)
+        // T_cam1_imu * inv(T_cam0_imu) in the reparsed YAML must also equal factoryB
+        val relCheck = StereoCameraRig.mul4x4(reparsed.cam1.tCamImu16, StereoCameraRig.invertSe3(reparsed.cam0.tCamImu16))
+        val relCheckNorm = kotlin.math.sqrt(relCheck[3] * relCheck[3] + relCheck[7] * relCheck[7] + relCheck[11] * relCheck[11])
+        assertEquals(factoryB, relCheckNorm, 1e-9)
+    }
+
+    @Test
+    fun uwAnalysisResolutionPrefers1920With1440And960Fallbacks() {
+        // Wide maxLongSide=0 ("Max / 12 MP") must resolve UW cap to 1920 (never 640).
+        assertEquals(1920, StereoCameraRig.resolveUwMaxLongSide(0))
+        assertEquals(1920, StereoCameraRig.resolveUwMaxLongSide(4080))
+        assertEquals(1920, StereoCameraRig.resolveUwMaxLongSide(1920))
+        assertEquals(960, StereoCameraRig.resolveUwMaxLongSide(960))
+        assertEquals(640, StereoCameraRig.resolveUwMaxLongSide(480))
+
+        // Prefer 1920x1440 -> 1440x1080 -> 960x720 under cap=1920.
+        val fold5Sizes = listOf(4000 to 3000, 3264 to 2448, 1920 to 1440, 1440 to 1080, 1280 to 960, 960 to 720, 640 to 480)
+        assertEquals(1920 to 1440, StereoCameraRig.pickUwAnalysisDim(fold5Sizes, 1920))
+        assertEquals(1440 to 1080, StereoCameraRig.pickUwAnalysisDim(fold5Sizes.filterNot { it.first == 1920 }, 1920))
+        assertEquals(960 to 720, StereoCameraRig.pickUwAnalysisDim(listOf(1280 to 960, 960 to 720, 640 to 480), 1920))
+
+        // Graceful fallback cap (960) picks 960x720 when 1920x1440 is refused by HAL.
+        assertEquals(960 to 720, StereoCameraRig.pickUwAnalysisDim(fold5Sizes, StereoCameraRig.UW_FALLBACK_LONG_SIDE))
+    }
 }

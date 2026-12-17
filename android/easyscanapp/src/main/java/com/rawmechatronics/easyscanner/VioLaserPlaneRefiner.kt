@@ -615,6 +615,7 @@ object VioLaserPlaneRefiner {
 
         val maxZFilterM = max(0.90, initial.baselineMm * 0.008).coerceAtMost(1.25)
         val maxZProjM = max(1.05, maxZFilterM + 0.15)
+        val sortVertical = abs(initial.nx) >= abs(initial.ny)
 
         // Subsample up to ~480 frames evenly across the whole scan and balance both vertical and
         // horizontal rays across all 12 azimuth sectors so early sectors can never starve later
@@ -623,6 +624,9 @@ object VioLaserPlaneRefiner {
         val maxFrames = (frames.size + fStep - 1) / fStep + 1
         val fR = DoubleArray(maxFrames * 9)
         val fT = DoubleArray(maxFrames * 3)
+        val fAzDeg = DoubleArray(maxFrames)
+        val fHasVert = BooleanArray(maxFrames)
+        val fVertSec = IntArray(maxFrames)
         var nF = 0
 
         val maxRaysPerSector = 240
@@ -639,7 +643,6 @@ object VioLaserPlaneRefiner {
         val vSec = IntArray(maxVertRays)
         val vSecCount = IntArray(12)
         var nVert = 0
-        var vertSecMask = 0
 
         val hRx = FloatArray(maxHorizRays)
         val hRy = FloatArray(maxHorizRays)
@@ -673,6 +676,9 @@ object VioLaserPlaneRefiner {
             if (pc < MIN_POINTS_PER_FRAME) continue
             val r = f.pose.r
             val t = f.pose.t
+            // Require a well-defined horizontal viewing azimuth (not pointing straight vertically).
+            val azHorizNorm = hypot(r[6], r[7])
+            if (azHorizNorm < 0.15) continue
             val az = kotlin.math.atan2(r[7], r[6])
             val sec = (((az + kotlin.math.PI) / (2.0 * kotlin.math.PI / 12.0)).toInt()).coerceIn(0, 11)
 
@@ -692,15 +698,17 @@ object VioLaserPlaneRefiner {
             }
             if (m < 8) continue
 
-            // Insertion sort indices by image row (ry = camY / camZ), NOT metric camY, because a
-            // foreground object and background tabletop at different depths share the same camY!
+            // Insertion sort indices along the stripe's normalized image coordinate (`ry` for
+            // vertical stripes, `rx` for horizontal stripes), NOT metric camY/camX, because a
+            // foreground object and background tabletop at different depths share metric coords.
             for (i in 1 until m) {
                 val key = sortIdx[i]
-                val kry = camY[key] / camZ[key]
+                val kCoord = if (sortVertical) camY[key] / camZ[key] else camX[key] / camZ[key]
                 var j = i - 1
                 while (j >= 0) {
                     val sj = sortIdx[j]
-                    if (camY[sj] / camZ[sj] <= kry) break
+                    val sCoord = if (sortVertical) camY[sj] / camZ[sj] else camX[sj] / camZ[sj]
+                    if (sCoord <= kCoord) break
                     sortIdx[j + 1] = sj
                     j--
                 }
@@ -748,6 +756,7 @@ object VioLaserPlaneRefiner {
             if (vCnt == 0 && hCnt == 0) continue
 
             var addedAny = false
+            var addedVert = false
             val vRoom = min(maxVertPerFrame, min(maxRaysPerSector - vSecCount[sec], maxVertRays - nVert))
             if (vCnt > 0 && vRoom > 0) {
                 val keepV = min(vCnt, vRoom)
@@ -773,7 +782,7 @@ object VioLaserPlaneRefiner {
                     nVert++
                 }
                 vSecCount[sec] += keepV
-                vertSecMask = vertSecMask or (1 shl sec)
+                addedVert = true
                 addedAny = true
             }
             val hRoom = min(maxHorizPerFrame, min(maxRaysPerSector - hSecCount[sec], maxHorizRays - nHoriz))
@@ -795,26 +804,38 @@ object VioLaserPlaneRefiner {
             if (addedAny) {
                 System.arraycopy(r, 0, fR, nF * 9, 9)
                 System.arraycopy(t, 0, fT, nF * 3, 3)
+                fAzDeg[nF] = Math.toDegrees(az)
+                fHasVert[nF] = addedVert
+                fVertSec[nF] = sec
                 nF++
             }
         }
 
-        // Require genuine multi-view vertical walls spanning >= 3 azimuth sectors and >= 60°!
-        // Never allow 3-DoF (baseline, yaw, roll) refinement on a flat horizontal tabletop alone.
-        val vertSectors = Integer.bitCount(vertSecMask)
-        if (nF < 16 || nVert < 120 || vertSectors < 3) return null
-
-        var maxVertSpan = 0
-        for (a in 0 until 12) {
-            if ((vertSecMask and (1 shl a)) == 0) continue
-            for (b in a + 1 until 12) {
-                if ((vertSecMask and (1 shl b)) == 0) continue
-                val diff = min(b - a, 12 - (b - a))
-                if (diff > maxVertSpan) maxVertSpan = diff
+        // Require genuine multi-view vertical walls: >= 3 substantial azimuth sectors (>= 12 rays
+        // each so a single stray ray cannot spoof sector diversity) AND exact circular viewing
+        // azimuth span >= 60° (prevents a 31° narrow sweep straddling 3 bins from passing).
+        var validVertSecMask = 0
+        for (s in 0 until 12) {
+            if (vSecCount[s] >= POSTBA_MIN_VERT_RAYS_PER_SECTOR) {
+                validVertSecMask = validVertSecMask or (1 shl s)
             }
         }
-        val spanDeg = maxVertSpan * 30.0
-        if (spanDeg < 60.0) return null
+        val vertSectors = Integer.bitCount(validVertSecMask)
+        if (nF < 16 || nVert < 120 || vertSectors < 3) return null
+
+        var exactSpanDeg = 0.0
+        for (i in 0 until nF) {
+            if (!fHasVert[i] || (validVertSecMask and (1 shl fVertSec[i])) == 0) continue
+            val ai = fAzDeg[i]
+            for (j in i + 1 until nF) {
+                if (!fHasVert[j] || (validVertSecMask and (1 shl fVertSec[j])) == 0) continue
+                var diff = abs(ai - fAzDeg[j])
+                if (diff > 180.0) diff = 360.0 - diff
+                if (diff > exactSpanDeg) exactSpanDeg = diff
+            }
+        }
+        val spanDeg = exactSpanDeg
+        if (spanDeg < POSTBA_MIN_AZIMUTH_SPAN_DEG) return null
 
         val hasHorizConstraint = nHoriz >= 120 && Integer.bitCount(horizSecMask) >= 3
 
@@ -845,6 +866,10 @@ object VioLaserPlaneRefiner {
             tmpN[1] = ny / len
             tmpN[2] = nz / len
         }
+        fun normalAngleFromInitialDeg(nx: Double, ny: Double, nz: Double): Double {
+            val dot = (n0x * nx + n0y * ny + n0z * nz).coerceIn(-1.0, 1.0)
+            return Math.toDegrees(acos(dot))
+        }
 
         // Reusable zero-allocation exact spatial hash buffers (acceleration structure only —
         // all distances are exact continuous floating-point Euclidean / Z differences in mm!).
@@ -868,7 +893,10 @@ object VioLaserPlaneRefiner {
         val hwSrc = IntArray(maxHorizRays)
 
         val distScratch = DoubleArray(640)
-        val scoreOut = DoubleArray(3) // [totalScore, vScore, hScore]
+        // [totalScore, vScore, hScore, matchedNormV, matchedH, wallNormalMinorEig]
+        val scoreOut = DoubleArray(6)
+        var lastNv = 0
+        val d0 = initial.baselineMm
 
         fun projectSubset(
             rxArr: FloatArray, ryArr: FloatArray, frameArr: IntArray, secArr: IntArray, count: Int,
@@ -903,9 +931,16 @@ object VioLaserPlaneRefiner {
             scoreOut[0] = Double.POSITIVE_INFINITY
             scoreOut[1] = Double.POSITIVE_INFINITY
             scoreOut[2] = Double.POSITIVE_INFINITY
+            scoreOut[3] = 0.0
+            scoreOut[4] = 0.0
+            scoreOut[5] = 0.0
             if (baselineMm < MIN_BASELINE_MM || baselineMm > MAX_BASELINE_MM) return Double.POSITIVE_INFINITY
+            if (abs(baselineMm - d0) > POSTBA_MAX_BASELINE_DELTA_MM + 1e-6) return Double.POSITIVE_INFINITY
             planeNormal(alphaDeg, betaDeg)
             val nx = tmpN[0]; val ny = tmpN[1]; val nz = tmpN[2]
+            if (normalAngleFromInitialDeg(nx, ny, nz) > POSTBA_MAX_NORMAL_ANGLE_DEG + 1e-6) {
+                return Double.POSITIVE_INFINITY
+            }
             val dM = baselineMm * 0.001
 
             // 1. Project vertical walls & compute exact continuous cross-sector tangent-disk
@@ -913,6 +948,7 @@ object VioLaserPlaneRefiner {
             //    n_wall = normalize(t1 x t2) removes tangential stripe-spacing floor and eliminates
             //    contraction bias toward over-large baselines!
             val nv = projectSubset(vRx, vRy, vFrame, vSec, nVert, nx, ny, nz, dM, vwX, vwY, vwZ, vwSec, vwSrc)
+            lastNv = nv
             if (nv < max(100, (nVert * 70) / 100)) return Double.POSITIVE_INFINITY
 
             // Exact 3D spatial hash with 30 mm cells: 3x3x3 neighborhood guarantees finding the exact
@@ -934,6 +970,7 @@ object VioLaserPlaneRefiner {
             val diskRadiusMm = 6.0
             var matchedNormV = 0
             var matchedAllV = 0
+            var sxx = 0.0; var sxy = 0.0; var syy = 0.0; var normOrientN = 0
             for (q in 0 until qCountV) {
                 val qi = (q * nv) / qCountV
                 val qx = vwX[qi]; val qy = vwY[qi]; val qz = vwZ[qi]; val qs = vwSec[qi]
@@ -1026,11 +1063,27 @@ object VioLaserPlaneRefiner {
                         val dTang = sqrt(max(0.0, bestD2 - dNorm * dNorm))
                         val dExcess = max(0.0, dTang - diskRadiusMm)
                         distScratch[matchedNormV++] = hypot(dNorm, dExcess)
+                        val hLen = hypot(nwx, nwy)
+                        if (hLen > 0.35) {
+                            val uxn = nwx / hLen
+                            val uyn = nwy / hLen
+                            sxx += uxn * uxn
+                            sxy += uxn * uyn
+                            syy += uyn * uyn
+                            normOrientN++
+                        }
                     }
                     matchedAllV++
                 }
             }
             if (matchedNormV < 60 || matchedAllV < 80) return Double.POSITIVE_INFINITY
+            val wallMinorEig = if (normOrientN >= 40) {
+                val mxx = sxx / normOrientN
+                val mxy = sxy / normOrientN
+                val myy = syy / normOrientN
+                val disc = sqrt((mxx - myy) * (mxx - myy) + 4.0 * mxy * mxy)
+                (0.5 * (1.0 - disc)).coerceAtLeast(0.0)
+            } else 0.0
             distScratch.sort(0, matchedNormV)
             val keepV = max(40, (matchedNormV * 70) / 100)
             var sumV = 0.0
@@ -1040,6 +1093,7 @@ object VioLaserPlaneRefiner {
             // 2. Project horizontal surfaces & compute exact continuous cross-sector Z agreement
             //    (>= 60° separation within 12 mm XY).
             var hScore = Double.NaN
+            var matchedHCount = 0
             if (hasHorizConstraint) {
                 val nh = projectSubset(hRx, hRy, hFrame, hSec, nHoriz, nx, ny, nz, dM, hwX, hwY, hwZ, hwSec, hwSrc)
                 if (nh < max(80, (nHoriz * 70) / 100)) return Double.POSITIVE_INFINITY
@@ -1093,6 +1147,7 @@ object VioLaserPlaneRefiner {
                     }
                 }
                 if (matchedH < 80) return Double.POSITIVE_INFINITY
+                matchedHCount = matchedH
                 distScratch.sort(0, matchedH)
                 val keepH = max(40, (matchedH * 75) / 100)
                 var sumH = 0.0
@@ -1104,14 +1159,22 @@ object VioLaserPlaneRefiner {
             scoreOut[0] = total
             scoreOut[1] = vScore
             scoreOut[2] = hScore
+            scoreOut[3] = matchedNormV.toDouble()
+            scoreOut[4] = matchedHCount.toDouble()
+            scoreOut[5] = wallMinorEig
             return total
         }
 
-        val d0 = initial.baselineMm
         val initScore = evalContinuousCrossView(0.0, 0.0, d0)
         val initV = scoreOut[1]
         val initH = scoreOut[2]
+        val initMatchedNormV = scoreOut[3].toInt()
+        val initMatchedH = scoreOut[4].toInt()
+        val initWallMinorEig = scoreOut[5]
         if (!initScore.isFinite() || initScore < 0.45) return null
+        // Reject a single flat vertical wall (all vertical surface normals nearly parallel):
+        // baseline d and yaw are degenerate on a single plane even under wide camera sweeps.
+        if (initWallMinorEig < POSTBA_MIN_WALL_NORMAL_EIG) return null
 
         // Mean vertical-wall camera ray for canyon-aligned (yaw, baseline) parameterization:
         // keeping depth invariant at the mean ray follows d(alpha) = d_ref * (n(alpha)·r / n_ref·r),
@@ -1132,10 +1195,10 @@ object VioLaserPlaneRefiner {
             return if (denRef > 0.05 && denNew > 0.05) denNew / denRef else 1.0
         }
 
-        val dMinBound = max(MIN_BASELINE_MM, d0 * 0.78)
-        val dMaxBound = min(MAX_BASELINE_MM, d0 * 1.24)
-        val dLo = max(MIN_BASELINE_MM, d0 * 0.80)
-        val dHi = min(MAX_BASELINE_MM, d0 * 1.22)
+        val dMinBound = max(MIN_BASELINE_MM, max(d0 * 0.78, d0 - POSTBA_MAX_BASELINE_DELTA_MM))
+        val dMaxBound = min(MAX_BASELINE_MM, min(d0 * 1.24, d0 + POSTBA_MAX_BASELINE_DELTA_MM))
+        val dLo = max(dMinBound, d0 * 0.80)
+        val dHi = min(dMaxBound, d0 * 1.22)
 
         // Stage 1: Canyon-aligned 2D (yaw, baseline) scan at beta = 0 FIRST so roll cannot
         // overfit a baseline/yaw bias into a wrong-roll local minimum.
@@ -1177,7 +1240,7 @@ object VioLaserPlaneRefiner {
         var rollBestB = bestBeta
         var rollBestSc = bestScore
         for (bi in -6..6) {
-            val b = bi * 0.7
+            val b = bi * 0.6
             val sc = evalContinuousCrossView(bestAlpha, b, bestD)
             if (sc < rollBestSc) {
                 rollBestSc = sc
@@ -1190,14 +1253,14 @@ object VioLaserPlaneRefiner {
         var roll0BestB = 0.0
         var roll0BestSc = initScore
         for (bi in -6..6) {
-            val b = bi * 0.7
+            val b = bi * 0.6
             val sc = evalContinuousCrossView(0.0, b, d0)
             if (sc < roll0BestSc) {
                 roll0BestSc = sc
                 roll0BestB = b
             }
         }
-        if (abs(roll0BestB) >= 1.4 && roll0BestSc < initScore * 0.90 && abs(roll0BestB - bestBeta) >= 1.0) {
+        if (abs(roll0BestB) >= 1.2 && roll0BestSc < initScore * 0.90 && abs(roll0BestB - bestBeta) >= 1.0) {
             scanYawBaselineAtBeta(roll0BestB)
         }
 
@@ -1211,11 +1274,14 @@ object VioLaserPlaneRefiner {
                 if (d < dMinBound || d > dMaxBound) return Double.POSITIVE_INFINITY
                 return evalContinuousCrossView(a, b, d)
             }
+            val stepA = if (startA > 2.5) -0.55 else 0.55
+            val stepB = if (startB > 2.5) -0.60 else 0.60
+            val stepD = if (startD > dMaxBound - 2.0) -1.4 else 1.4
             val v = arrayOf(
                 doubleArrayOf(startA, startB, 0.0),
-                doubleArrayOf((startA + 0.55).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG), startB, 0.0),
-                doubleArrayOf(startA, (startB + 0.65).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG), 0.0),
-                doubleArrayOf(startA, startB, 1.4),
+                doubleArrayOf((startA + stepA).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG), startB, 0.0),
+                doubleArrayOf(startA, (startB + stepB).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG), 0.0),
+                doubleArrayOf(startA, startB, stepD),
             )
             val f = DoubleArray(4) { i -> evalParam(v[i][0], v[i][1], v[i][2]) }
             val c = DoubleArray(3)
@@ -1289,25 +1355,64 @@ object VioLaserPlaneRefiner {
         val finalScore = evalContinuousCrossView(finalAlpha, finalBeta, finalD)
         val finalV = scoreOut[1]
         val finalH = scoreOut[2]
+        val finalMatchedNormV = scoreOut[3].toInt()
+        val finalMatchedH = scoreOut[4].toInt()
+        val finalWallMinorEig = scoreOut[5]
+        // Global 2D XY planarity check on the converged vertical walls: a single flat vertical
+        // wall collapses onto a 2D line (minor std ~0-1.5 mm) even if initial baseline bias warped
+        // local finite-difference normals within a sector.
+        val finalWallXyMinorStdMm = if (finalScore.isFinite() && lastNv >= 40) {
+            var meanWx = 0.0; var meanWy = 0.0
+            for (i in 0 until lastNv) { meanWx += vwX[i]; meanWy += vwY[i] }
+            meanWx /= lastNv; meanWy /= lastNv
+            var cxx = 0.0; var cxy = 0.0; var cyy = 0.0
+            for (i in 0 until lastNv) {
+                val dxw = vwX[i] - meanWx
+                val dyw = vwY[i] - meanWy
+                cxx += dxw * dxw
+                cxy += dxw * dyw
+                cyy += dyw * dyw
+            }
+            cxx /= lastNv; cxy /= lastNv; cyy /= lastNv
+            val discXy = sqrt((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy)
+            sqrt((0.5 * (cxx + cyy - discXy)).coerceAtLeast(0.0))
+        } else 0.0
+        planeNormal(finalAlpha, finalBeta)
+        val normalDeltaDeg = normalAngleFromInitialDeg(tmpN[0], tmpN[1], tmpN[2])
+        val baselineDeltaMm = abs(finalD - d0)
 
-        // Dual-surface acceptance gate:
-        // - Vertical walls MUST genuinely improve (cannot blow up cube walls to flatter a tabletop!).
-        // - Horizontal surfaces (when present) MUST NOT regress.
-        // - Overall combined error must improve by >= 0.25 mm and >= 15%.
+        // Strict dual-surface & physical-delta acceptance gate (rolls back cleanly to original
+        // plane by returning null if any safety rail fails):
+        // - Baseline delta <= 12 mm and total 3D normal rotation <= 4.0°.
+        // - Converged vertical walls must remain genuinely 3D (not a single flat vertical wall).
+        // - Vertical walls MUST strictly improve (>= 8%) without correspondence collapse (>= 65%).
+        // - Horizontal surfaces (when present) MUST NOT regress or lose correspondences.
+        // - Overall combined residual must strictly improve by >= 0.18 mm and >= 16%.
         if (!finalScore.isFinite() || !finalV.isFinite() ||
+            baselineDeltaMm > POSTBA_MAX_BASELINE_DELTA_MM + 1e-6 ||
+            normalDeltaDeg > POSTBA_MAX_NORMAL_ANGLE_DEG + 1e-6 ||
+            finalWallMinorEig < POSTBA_MIN_WALL_NORMAL_EIG ||
+            finalWallXyMinorStdMm < POSTBA_MIN_WALL_XY_MINOR_STD_MM ||
+            finalScore >= initScore ||
             finalScore > POSTBA_MAX_FINAL_THICK_MM ||
             finalV > POSTBA_MAX_FINAL_VERT_MM ||
             finalV > initV * 0.92 ||
+            finalMatchedNormV < max(60, (initMatchedNormV * 65) / 100) ||
             (initScore - finalScore) < POSTBA_MIN_IMPROVEMENT_MM ||
             finalScore > initScore * (1.0 - POSTBA_MIN_IMPROVEMENT_FRAC)
         ) {
             return null
         }
-        if (hasHorizConstraint && (!finalH.isFinite() || finalH > POSTBA_MAX_FINAL_HORIZ_MM || finalH > initH * 1.10 + 0.15)) {
+        if (hasHorizConstraint && (
+                !finalH.isFinite() ||
+                    finalH > POSTBA_MAX_FINAL_HORIZ_MM ||
+                    finalH > initH * 1.10 + 0.15 ||
+                    finalMatchedH < max(80, (initMatchedH * 65) / 100)
+                )
+        ) {
             return null
         }
 
-        planeNormal(finalAlpha, finalBeta)
         val refined = AutoLaserPlane.PlaneModel(
             nx = tmpN[0],
             ny = tmpN[1],
@@ -1545,8 +1650,14 @@ object VioLaserPlaneRefiner {
     private const val ROLL_MAX_FINAL_MAD_MM = 1.2
     private const val ROLL_MIN_DELTA_MINOR = 0.006
     private const val ROLL_MAX_DELTA_MINOR = 0.085
-    private const val POSTBA_MAX_YAW_DEG = 4.5
-    private const val POSTBA_MAX_ROLL_DEG = 5.0
+    private const val POSTBA_MAX_BASELINE_DELTA_MM = 12.0
+    private const val POSTBA_MAX_NORMAL_ANGLE_DEG = 4.0
+    private const val POSTBA_MAX_YAW_DEG = 4.0
+    private const val POSTBA_MAX_ROLL_DEG = 4.0
+    private const val POSTBA_MIN_VERT_RAYS_PER_SECTOR = 12
+    private const val POSTBA_MIN_AZIMUTH_SPAN_DEG = 60.0
+    private const val POSTBA_MIN_WALL_NORMAL_EIG = 0.04
+    private const val POSTBA_MIN_WALL_XY_MINOR_STD_MM = 3.5
     private const val POSTBA_MAX_FINAL_THICK_MM = 2.4
     private const val POSTBA_MAX_FINAL_VERT_MM = 2.8
     private const val POSTBA_MAX_FINAL_HORIZ_MM = 2.5

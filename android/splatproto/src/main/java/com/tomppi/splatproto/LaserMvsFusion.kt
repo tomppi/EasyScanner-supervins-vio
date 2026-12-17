@@ -16,6 +16,7 @@ import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
@@ -229,7 +230,8 @@ object LaserMvsFusion {
         val count: Int,
         private val cellM: Double = 0.006,
     ) {
-        private val invCell = 1.0 / cellM.coerceAtLeast(0.002)
+        private val effCellM = cellM.coerceAtLeast(0.002)
+        private val invCell = 1.0 / effCellM
         private val buckets = HashMap<Long, IntArray>(min(count, 200_000))
 
         init {
@@ -253,17 +255,23 @@ object LaserMvsFusion {
                 counts[k] = (counts[k] ?: 0) + 1
             }
             val cursors = HashMap<Long, Int>(counts.size * 2)
+            val seenCounts = HashMap<Long, Int>(counts.size * 2)
             for ((k, c) in counts) {
-                // Cap per-cell samples at 12 so ultra-dense regions never slow down lookup.
-                buckets[k] = IntArray(min(c, 12))
+                // Cap per-cell samples at 64 with uniform reservoir sampling so dense buckets
+                // never silently discard appended splatSurfels.
+                buckets[k] = IntArray(min(c, 64))
                 cursors[k] = 0
+                seenCounts[k] = 0
             }
             for (i in 0 until count) {
                 if (!valid[i]) continue
                 val k = keys[i]
                 val arr = buckets[k] ?: continue
+                val totalInCell = counts[k] ?: continue
+                val seen = seenCounts[k] ?: 0
+                seenCounts[k] = seen + 1
                 val cur = cursors[k] ?: 0
-                if (cur < arr.size) {
+                if (cur < arr.size && (totalInCell <= arr.size || (seen.toLong() * arr.size) / totalInCell >= cur)) {
                     arr[cur] = i
                     cursors[k] = cur + 1
                 }
@@ -292,13 +300,13 @@ object LaserMvsFusion {
             return SurfaceIndex(buf, out, newCellM)
         }
 
-        /** Finds the exact nearest oriented surface point within [maxDistM] (up to 2-cell radius). */
+        /** Finds the exact nearest oriented surface point within [maxDistM] (up to 6-cell radius). */
         fun findNearest(wx: Double, wy: Double, wz: Double, maxDistM: Double): SurfaceHit? {
-            if (buckets.isEmpty()) return null
+            if (buckets.isEmpty() || !maxDistM.isFinite() || maxDistM <= 0.0) return null
             val gx = floor(wx * invCell).toInt()
             val gy = floor(wy * invCell).toInt()
             val gz = floor(wz * invCell).toInt()
-            val rCells = min(2, max(1, (maxDistM * invCell).toInt() + 1))
+            val rCells = ceil(maxDistM / effCellM).toInt().coerceIn(1, 6)
             var bestD2 = maxDistM * maxDistM
             var bestIdx = -1
             for (oz in -rCells..rCells) {
@@ -338,7 +346,7 @@ object LaserMvsFusion {
                 dense: DenseCloud,
                 splatSurfels: DenseCloud? = null,
                 cellM: Double = 0.006,
-                maxPoints: Int = 250_000,
+                maxPoints: Int = 1_500_000,
             ): SurfaceIndex {
                 val nDense = if (dense.hasNormals) dense.count else 0
                 val nSplat = if (splatSurfels != null && splatSurfels.hasNormals) splatSurfels.count else 0
@@ -1583,22 +1591,27 @@ object LaserMvsFusion {
     }
 
     /**
-     * Estimates smooth, camera-oriented unit surface normals `(nx, ny, nz)` for every world-space
-     * laser point via local 10 mm spatial-hash PCA, oriented toward the capturing camera centre.
-     * Falls back to [fallbackNormals] (surface hit normal) or view direction on sparse edges.
+     * Estimates sharp, unbiased, camera-oriented unit surface normals `(nx, ny, nz)` for every
+     * world-space laser point via local spatial-hash k-NN PCA (`cellM = 3 mm`, `radiusM = 5 mm`,
+     * falling back to `10 mm` only when `< 6` neighbors are found).
+     *
+     * Scans all 27 neighboring cells without exiting early and retains the true closest `k = 32`
+     * neighbors by squared distance so box corners and ribs stay razor-sharp. Falls back to
+     * [fallbackNormals] (surface hit normal) or view direction on sparse edges.
      */
     internal fun estimateOrientedLaserNormals(
         xyz: List<Float>,
         camCentres: List<Float>,
         fallbackNormals: List<Float>? = null,
-        cellM: Double = 0.006,
-        radiusM: Double = 0.010,
+        cellM: Double = 0.002,
+        radiusM: Double = 0.0035,
     ): FloatArray {
         val count = xyz.size / 3
         val out = FloatArray(count * 3)
         if (count <= 0) return out
 
-        val invCell = 1.0 / cellM.coerceAtLeast(0.002)
+        val effCellM = cellM.coerceAtLeast(0.001)
+        val invCell = 1.0 / effCellM
         fun pack(gx: Int, gy: Int, gz: Int): Long =
             ((gx.toLong() + 500_000L) shl 40) or ((gy.toLong() + 500_000L) shl 20) or (gz.toLong() + 500_000L)
 
@@ -1615,22 +1628,83 @@ object LaserMvsFusion {
         }
         val buckets = HashMap<Long, IntArray>(counts.size * 2)
         val cursors = HashMap<Long, Int>(counts.size * 2)
+        val seenCounts = HashMap<Long, Int>(counts.size * 2)
         for ((k, c) in counts) {
-            buckets[k] = IntArray(min(c, 20))
+            buckets[k] = IntArray(min(c, 64))
             cursors[k] = 0
+            seenCounts[k] = 0
         }
         for (i in 0 until count) {
             val k = keys[i]
             val arr = buckets[k] ?: continue
+            val totalInCell = counts[k] ?: continue
+            val seen = seenCounts[k] ?: 0
+            seenCounts[k] = seen + 1
             val cur = cursors[k] ?: 0
-            if (cur < arr.size) {
+            if (cur < arr.size && (totalInCell <= arr.size || (seen.toLong() * arr.size) / totalInCell >= cur)) {
                 arr[cur] = i
                 cursors[k] = cur + 1
             }
         }
 
-        val r2Max = radiusM * radiusM
-        val nbIdx = IntArray(36)
+        val maxK = 32
+        val nbIdx = IntArray(maxK)
+        val nbD2 = DoubleArray(maxK)
+        val r2Primary = radiusM * radiusM
+        val fallbackRadiusM = max(radiusM * 2.0, 0.010)
+        val r2Fallback = fallbackRadiusM * fallbackRadiusM
+        val rCellsFallback = ceil(fallbackRadiusM * invCell).toInt().coerceIn(2, 4)
+
+        var nbCount = 0
+        fun pushNeighbor(j: Int, d2: Double) {
+            if (nbCount < maxK) {
+                var pos = nbCount++
+                nbIdx[pos] = j
+                nbD2[pos] = d2
+                while (pos > 0) {
+                    val parent = (pos - 1) ushr 1
+                    if (nbD2[parent] >= nbD2[pos]) break
+                    val ti = nbIdx[parent]; nbIdx[parent] = nbIdx[pos]; nbIdx[pos] = ti
+                    val td = nbD2[parent]; nbD2[parent] = nbD2[pos]; nbD2[pos] = td
+                    pos = parent
+                }
+            } else if (d2 < nbD2[0]) {
+                nbIdx[0] = j
+                nbD2[0] = d2
+                var pos = 0
+                while (true) {
+                    val left = (pos shl 1) + 1
+                    if (left >= maxK) break
+                    val right = left + 1
+                    val largest = if (right < maxK && nbD2[right] > nbD2[left]) right else left
+                    if (nbD2[pos] >= nbD2[largest]) break
+                    val ti = nbIdx[pos]; nbIdx[pos] = nbIdx[largest]; nbIdx[largest] = ti
+                    val td = nbD2[pos]; nbD2[pos] = nbD2[largest]; nbD2[largest] = td
+                    pos = largest
+                }
+            }
+        }
+
+        fun collectClosest(gx: Int, gy: Int, gz: Int, px: Double, py: Double, pz: Double, rCells: Int, r2Limit: Double) {
+            nbCount = 0
+            for (oz in -rCells..rCells) {
+                for (oy in -rCells..rCells) {
+                    for (ox in -rCells..rCells) {
+                        val arr = buckets[pack(gx + ox, gy + oy, gz + oz)] ?: continue
+                        for (j in arr) {
+                            val dx = xyz[j * 3].toDouble() - px
+                            val dy = xyz[j * 3 + 1].toDouble() - py
+                            val dz = xyz[j * 3 + 2].toDouble() - pz
+                            val d2 = dx * dx + dy * dy + dz * dz
+                            if (d2 <= r2Limit) {
+                                pushNeighbor(j, d2)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for (i in 0 until count) {
             val px = xyz[i * 3].toDouble()
             val py = xyz[i * 3 + 1].toDouble()
@@ -1642,22 +1716,10 @@ object LaserMvsFusion {
             val gx = floor(px * invCell).toInt()
             val gy = floor(py * invCell).toInt()
             val gz = floor(pz * invCell).toInt()
-            var nbCount = 0
-            outer@ for (oz in -1..1) {
-                for (oy in -1..1) {
-                    for (ox in -1..1) {
-                        val arr = buckets[pack(gx + ox, gy + oy, gz + oz)] ?: continue
-                        for (j in arr) {
-                            val dx = xyz[j * 3].toDouble() - px
-                            val dy = xyz[j * 3 + 1].toDouble() - py
-                            val dz = xyz[j * 3 + 2].toDouble() - pz
-                            if (dx * dx + dy * dy + dz * dz <= r2Max) {
-                                nbIdx[nbCount++] = j
-                                if (nbCount >= nbIdx.size) break@outer
-                            }
-                        }
-                    }
-                }
+            // Scan all 27 neighboring cells (-1..1) without early exit, keeping the true closest k=32.
+            collectClosest(gx, gy, gz, px, py, pz, rCells = 1, r2Limit = r2Primary)
+            if (nbCount < 6 && fallbackRadiusM > radiusM) {
+                collectClosest(gx, gy, gz, px, py, pz, rCells = rCellsFallback, r2Limit = r2Fallback)
             }
 
             var nx = 0.0; var ny = 0.0; var nz = 0.0
@@ -1702,7 +1764,359 @@ object LaserMvsFusion {
             }
             out[i * 3] = nx.toFloat(); out[i * 3 + 1] = ny.toFloat(); out[i * 3 + 2] = nz.toFloat()
         }
-        return out
+
+        // Edge-preserving bilateral normal smoothing (1 pass): tight spatial radius (<= 1.8 mm)
+        // and crisp co-planar angular gate (dot > 0.96, < 16 deg) smooths laser stripe jitter on
+        // flat/curved walls without ever rounding sharp 90-degree corners.
+        val rSmooth = min(effCellM, 0.0018)
+        val r2Smooth = rSmooth * rSmooth
+        val smoothed = FloatArray(count * 3)
+        for (i in 0 until count) {
+            val px = xyz[i * 3].toDouble()
+            val py = xyz[i * 3 + 1].toDouble()
+            val pz = xyz[i * 3 + 2].toDouble()
+            val n0x = out[i * 3].toDouble()
+            val n0y = out[i * 3 + 1].toDouble()
+            val n0z = out[i * 3 + 2].toDouble()
+            val gx = floor(px * invCell).toInt()
+            val gy = floor(py * invCell).toInt()
+            val gz = floor(pz * invCell).toInt()
+            var ax = n0x
+            var ay = n0y
+            var az = n0z
+            for (oz in -1..1) {
+                for (oy in -1..1) {
+                    for (ox in -1..1) {
+                        val arr = buckets[pack(gx + ox, gy + oy, gz + oz)] ?: continue
+                        for (j in arr) {
+                            if (j == i) continue
+                            val dx = xyz[j * 3].toDouble() - px
+                            val dy = xyz[j * 3 + 1].toDouble() - py
+                            val dz = xyz[j * 3 + 2].toDouble() - pz
+                            val d2 = dx * dx + dy * dy + dz * dz
+                            if (d2 > r2Smooth) continue
+                            val njx = out[j * 3].toDouble()
+                            val njy = out[j * 3 + 1].toDouble()
+                            val njz = out[j * 3 + 2].toDouble()
+                            val dot = n0x * njx + n0y * njy + n0z * njz
+                            if (dot > 0.96) {
+                                val w = exp(-(1.0 - dot) / 0.015) * exp(-d2 / (2.0 * r2Smooth))
+                                ax += w * njx; ay += w * njy; az += w * njz
+                            }
+                        }
+                    }
+                }
+            }
+            val al = sqrt(ax * ax + ay * ay + az * az)
+            if (al > 1e-6) {
+                smoothed[i * 3] = (ax / al).toFloat()
+                smoothed[i * 3 + 1] = (ay / al).toFloat()
+                smoothed[i * 3 + 2] = (az / al).toFloat()
+            } else {
+                smoothed[i * 3] = out[i * 3]
+                smoothed[i * 3 + 1] = out[i * 3 + 1]
+                smoothed[i * 3 + 2] = out[i * 3 + 2]
+            }
+        }
+        return smoothed
+    }
+
+    internal data class GapFillFilterResult(
+        val cloud: DenseCloud,
+        val inputCount: Int,
+        val droppedOverlap: Int,
+        val boundaryAnchored: Int,
+        val meanSnapMm: Double,
+    )
+
+    internal class LaserRefGrid(
+        val xyzNxyz: FloatArray,
+        val count: Int,
+        val cellM: Double,
+        val buckets: HashMap<Long, IntArray>,
+    ) {
+        val invCell: Double = 1.0 / cellM
+
+        fun pack(gx: Int, gy: Int, gz: Int): Long =
+            ((gx.toLong() + 500_000L) shl 40) or ((gy.toLong() + 500_000L) shl 20) or (gz.toLong() + 500_000L)
+    }
+
+    /**
+     * Voxelizes the oriented laser cloud into compact `1.5 mm` surfels indexed in an `8.5 mm`
+     * spatial hash so MVS/splat gap-fill filtering & laser-boundary anchoring run in O(N).
+     */
+    internal fun buildLaserRefGrid(
+        laserXyz: List<Float>,
+        laserNxyz: FloatArray,
+        refVoxelM: Double = 0.0015,
+        cellM: Double = 0.0085,
+    ): LaserRefGrid {
+        val rawN = min(laserXyz.size / 3, laserNxyz.size / 3)
+        val effCellM = cellM.coerceAtLeast(0.004)
+        if (rawN <= 0) return LaserRefGrid(FloatArray(0), 0, effCellM, HashMap())
+
+        val effRefV = refVoxelM.coerceAtLeast(0.0008)
+        val invRefV = 1.0 / effRefV
+        fun packKey(gx: Int, gy: Int, gz: Int): Long =
+            ((gx.toLong() + 500_000L) shl 40) or ((gy.toLong() + 500_000L) shl 20) or (gz.toLong() + 500_000L)
+
+        // Downsample laser points into averaged oriented surfels.
+        val vMap = HashMap<Long, Int>(min(rawN, 262_144))
+        var cap = min(rawN, 65_536).coerceAtLeast(256)
+        var sX = DoubleArray(cap); var sY = DoubleArray(cap); var sZ = DoubleArray(cap)
+        var sNx = DoubleArray(cap); var sNy = DoubleArray(cap); var sNz = DoubleArray(cap)
+        var sCnt = IntArray(cap)
+        var sCount = 0
+
+        for (i in 0 until rawN) {
+            val i3 = i * 3
+            val px = laserXyz[i3].toDouble()
+            val py = laserXyz[i3 + 1].toDouble()
+            val pz = laserXyz[i3 + 2].toDouble()
+            val nx = laserNxyz[i3].toDouble()
+            val ny = laserNxyz[i3 + 1].toDouble()
+            val nz = laserNxyz[i3 + 2].toDouble()
+            if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) continue
+            val nl = sqrt(nx * nx + ny * ny + nz * nz)
+            if (!nl.isFinite() || nl < 0.25) continue
+            val unx = nx / nl; val uny = ny / nl; val unz = nz / nl
+            val key = packKey(floor(px * invRefV).toInt(), floor(py * invRefV).toInt(), floor(pz * invRefV).toInt())
+            val idx = vMap[key]
+            if (idx == null) {
+                if (sCount == cap) {
+                    val newCap = cap * 2
+                    sX = sX.copyOf(newCap); sY = sY.copyOf(newCap); sZ = sZ.copyOf(newCap)
+                    sNx = sNx.copyOf(newCap); sNy = sNy.copyOf(newCap); sNz = sNz.copyOf(newCap)
+                    sCnt = sCnt.copyOf(newCap)
+                    cap = newCap
+                }
+                vMap[key] = sCount
+                sX[sCount] = px; sY[sCount] = py; sZ[sCount] = pz
+                sNx[sCount] = unx; sNy[sCount] = uny; sNz[sCount] = unz
+                sCnt[sCount] = 1
+                sCount++
+            } else {
+                // Keep coherent orientation if a sharp edge cell has slightly varied normals.
+                val sign = if (sNx[idx] * unx + sNy[idx] * uny + sNz[idx] * unz < 0.0) -1.0 else 1.0
+                sX[idx] += px; sY[idx] += py; sZ[idx] += pz
+                sNx[idx] += sign * unx; sNy[idx] += sign * uny; sNz[idx] += sign * unz
+                sCnt[idx]++
+            }
+        }
+
+        val xyzNxyz = FloatArray(sCount * 6)
+        val keys = LongArray(sCount)
+        val counts = HashMap<Long, Int>(min(sCount, 131_072))
+        val invCell = 1.0 / effCellM
+        var validCount = 0
+        for (i in 0 until sCount) {
+            val inv = 1.0 / sCnt[i]
+            val px = sX[i] * inv; val py = sY[i] * inv; val pz = sZ[i] * inv
+            val nl = sqrt(sNx[i] * sNx[i] + sNy[i] * sNy[i] + sNz[i] * sNz[i])
+            if (nl < 1e-4) continue
+            val fo = validCount * 6
+            xyzNxyz[fo] = px.toFloat(); xyzNxyz[fo + 1] = py.toFloat(); xyzNxyz[fo + 2] = pz.toFloat()
+            xyzNxyz[fo + 3] = (sNx[i] / nl).toFloat()
+            xyzNxyz[fo + 4] = (sNy[i] / nl).toFloat()
+            xyzNxyz[fo + 5] = (sNz[i] / nl).toFloat()
+            val ck = packKey(floor(px * invCell).toInt(), floor(py * invCell).toInt(), floor(pz * invCell).toInt())
+            keys[validCount] = ck
+            counts[ck] = (counts[ck] ?: 0) + 1
+            validCount++
+        }
+        val buckets = HashMap<Long, IntArray>(counts.size * 2)
+        val cursors = HashMap<Long, Int>(counts.size * 2)
+        for ((k, c) in counts) buckets[k] = IntArray(c)
+        for (i in 0 until validCount) {
+            val k = keys[i]
+            val cur = cursors[k] ?: 0
+            buckets[k]!![cur] = i
+            cursors[k] = cur + 1
+        }
+        return LaserRefGrid(
+            xyzNxyz = if (validCount == sCount) xyzNxyz else xyzNxyz.copyOf(validCount * 6),
+            count = validCount,
+            cellM = effCellM,
+            buckets = buckets,
+        )
+    }
+
+    /**
+     * Laser-authority gap-fill filter + seamless laser-boundary anchoring for Dense MVS / Cross3DGS:
+     * 1. **Anisotropic exclusion**: drops any MVS/splat point whose same-side surface (`dot > 0.25`)
+     *    already has laser coverage within `laserTangentRadiusM` laterally and `laserDepthBandM`
+     *    along the laser normal, preventing noisy 1–3 mm MVS depth from polluting 0.2 mm laser walls
+     *    while keeping opposite thin-wall faces, perpendicular 90-deg corners, and genuine laser gaps.
+     * 2. **C1 laser-boundary anchoring**: for surviving gap-fill points within `borderRadiusM` of
+     *    co-planar laser surfels (`dot >= 0.75`, `|p2p| <= laserDepthBandM`), measures the local
+     *    Gaussian-weighted laser point-to-plane offset (clamped to `±maxSnapM`) and smoothly shifts
+     *    the gap patch flush onto the bordering laser surface with a C1 Hermite fade to zero inside
+     *    wider gaps, eliminating any step/lip at the laser-to-MVS seam.
+     */
+    internal fun filterAndAnchorGapFillCloud(
+        cloud: DenseCloud,
+        laserGrid: LaserRefGrid,
+        voxelM: Double = 0.0005,
+        laserTangentRadiusM: Double = max(voxelM * 2.5, 0.0022).coerceAtMost(0.0045),
+        laserDepthBandM: Double = 0.008,
+        borderRadiusM: Double = 0.015,
+        maxSnapM: Double = 0.006,
+    ): GapFillFilterResult {
+        val n = cloud.count
+        if (n <= 0 || laserGrid.count < 32) {
+            return GapFillFilterResult(cloud, n, 0, 0, 0.0)
+        }
+        val tanR2 = laserTangentRadiusM * laserTangentRadiusM
+        val exclMaxD2 = tanR2 + laserDepthBandM * laserDepthBandM
+        val borderR2 = borderRadiusM * borderRadiusM
+        val exclCellRad = ceil(sqrt(exclMaxD2) * laserGrid.invCell).toInt().coerceAtLeast(1)
+        val anchorCellRad = ceil(borderRadiusM * laserGrid.invCell).toInt().coerceAtLeast(exclCellRad)
+        val invTwoSigma2 = 1.0 / (2.0 * 0.006 * 0.006)
+        val fadeSpan = (borderRadiusM - laserTangentRadiusM).coerceAtLeast(1e-4)
+
+        val outXyz = FloatArray(n * 6)
+        val outRgb = ByteArray(n * 3)
+        val lArr = laserGrid.xyzNxyz
+        var kept = 0
+        var dropped = 0
+        var anchored = 0
+        var snapSumMm = 0.0
+
+        for (i in 0 until n) {
+            val fo = i * 6
+            var px = cloud.xyzNxyz[fo].toDouble()
+            var py = cloud.xyzNxyz[fo + 1].toDouble()
+            var pz = cloud.xyzNxyz[fo + 2].toDouble()
+            if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) {
+                dropped++
+                continue
+            }
+            val nx = cloud.xyzNxyz[fo + 3].toDouble()
+            val ny = cloud.xyzNxyz[fo + 4].toDouble()
+            val nz = cloud.xyzNxyz[fo + 5].toDouble()
+            val nl = if (cloud.hasNormals) sqrt(nx * nx + ny * ny + nz * nz) else 0.0
+            val hasN = nl.isFinite() && nl > 0.25
+            val unx = if (hasN) nx / nl else 0.0
+            val uny = if (hasN) ny / nl else 0.0
+            val unz = if (hasN) nz / nl else 0.0
+
+            val gx = floor(px * laserGrid.invCell).toInt()
+            val gy = floor(py * laserGrid.invCell).toInt()
+            val gz = floor(pz * laserGrid.invCell).toInt()
+
+            // Pass 1: Fast anisotropic laser-coverage exclusion in inner cells.
+            var overlapped = false
+            excl@ for (oz in -exclCellRad..exclCellRad) {
+                for (oy in -exclCellRad..exclCellRad) {
+                    for (ox in -exclCellRad..exclCellRad) {
+                        val bucket = laserGrid.buckets[laserGrid.pack(gx + ox, gy + oy, gz + oz)] ?: continue
+                        for (j in bucket) {
+                            val lo = j * 6
+                            val dx = px - lArr[lo].toDouble()
+                            val dy = py - lArr[lo + 1].toDouble()
+                            val dz = pz - lArr[lo + 2].toDouble()
+                            val d2 = dx * dx + dy * dy + dz * dz
+                            if (d2 > exclMaxD2) continue
+                            val lnx = lArr[lo + 3].toDouble()
+                            val lny = lArr[lo + 4].toDouble()
+                            val lnz = lArr[lo + 5].toDouble()
+                            if (hasN) {
+                                val ndot = unx * lnx + uny * lny + unz * lnz
+                                if (ndot < 0.25) continue
+                            }
+                            val dNorm = abs(dx * lnx + dy * lny + dz * lnz)
+                            if (dNorm > laserDepthBandM) continue
+                            val dTan2 = max(0.0, d2 - dNorm * dNorm)
+                            if (dTan2 <= tanR2) {
+                                overlapped = true
+                                break@excl
+                            }
+                        }
+                    }
+                }
+            }
+            if (overlapped) {
+                dropped++
+                continue
+            }
+
+            // Pass 2: Seamless C1 laser-boundary anchoring for surviving gap-fill points.
+            if (hasN) {
+                var wSum = 0.0
+                var deltaSum = 0.0
+                var nBarX = 0.0; var nBarY = 0.0; var nBarZ = 0.0
+                var minTanD = borderRadiusM + 1.0
+                for (oz in -anchorCellRad..anchorCellRad) {
+                    for (oy in -anchorCellRad..anchorCellRad) {
+                        for (ox in -anchorCellRad..anchorCellRad) {
+                            val bucket = laserGrid.buckets[laserGrid.pack(gx + ox, gy + oy, gz + oz)] ?: continue
+                            for (j in bucket) {
+                                val lo = j * 6
+                                val lx = lArr[lo].toDouble(); val ly = lArr[lo + 1].toDouble(); val lz = lArr[lo + 2].toDouble()
+                                val dx = lx - px; val dy = ly - py; val dz = lz - pz
+                                val d2 = dx * dx + dy * dy + dz * dz
+                                if (d2 > borderR2) continue
+                                val lnx = lArr[lo + 3].toDouble()
+                                val lny = lArr[lo + 4].toDouble()
+                                val lnz = lArr[lo + 5].toDouble()
+                                val ndot = unx * lnx + uny * lny + unz * lnz
+                                if (ndot < 0.75) continue
+                                // Signed point-to-plane offset from MVS point onto local laser surface.
+                                val signedP2p = dx * lnx + dy * lny + dz * lnz
+                                if (abs(signedP2p) > laserDepthBandM) continue
+                                val tanD = sqrt(max(0.0, d2 - signedP2p * signedP2p))
+                                if (tanD < minTanD) minTanD = tanD
+                                val w = exp(-d2 * invTwoSigma2) * ndot
+                                wSum += w
+                                deltaSum += w * signedP2p
+                                nBarX += w * lnx; nBarY += w * lny; nBarZ += w * lnz
+                            }
+                        }
+                    }
+                }
+                if (wSum > 1e-6 && minTanD < borderRadiusM) {
+                    val nLen = sqrt(nBarX * nBarX + nBarY * nBarY + nBarZ * nBarZ)
+                    if (nLen > 1e-6) {
+                        val delta = (deltaSum / wSum).coerceIn(-maxSnapM, maxSnapM)
+                        val u = ((minTanD - laserTangentRadiusM) / fadeSpan).coerceIn(0.0, 1.0)
+                        val fade = (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u)
+                        val shift = fade * delta
+                        if (abs(shift) > 1e-6) {
+                            px += shift * (nBarX / nLen)
+                            py += shift * (nBarY / nLen)
+                            pz += shift * (nBarZ / nLen)
+                            anchored++
+                            snapSumMm += abs(shift) * 1000.0
+                        }
+                    }
+                }
+            }
+
+            val do6 = kept * 6
+            val do3 = kept * 3
+            val co = i * 3
+            outXyz[do6] = px.toFloat(); outXyz[do6 + 1] = py.toFloat(); outXyz[do6 + 2] = pz.toFloat()
+            outXyz[do6 + 3] = cloud.xyzNxyz[fo + 3]
+            outXyz[do6 + 4] = cloud.xyzNxyz[fo + 4]
+            outXyz[do6 + 5] = cloud.xyzNxyz[fo + 5]
+            outRgb[do3] = cloud.rgb[co]; outRgb[do3 + 1] = cloud.rgb[co + 1]; outRgb[do3 + 2] = cloud.rgb[co + 2]
+            kept++
+        }
+
+        val outCloud = DenseCloud(
+            xyzNxyz = if (kept == n) outXyz else outXyz.copyOf(kept * 6),
+            rgb = if (kept == n) outRgb else outRgb.copyOf(kept * 3),
+            count = kept,
+            hasNormals = cloud.hasNormals,
+            units = cloud.units,
+        )
+        return GapFillFilterResult(
+            cloud = outCloud,
+            inputCount = n,
+            droppedOverlap = dropped,
+            boundaryAnchored = anchored,
+            meanSnapMm = if (anchored > 0) snapSumMm / anchored else 0.0,
+        )
     }
 
     /**
@@ -2053,6 +2467,8 @@ object LaserMvsFusion {
             var bestR = curR.copyOf()
             var bestT = curT.copyOf()
             var bestEval = initEval
+            var hitTrustLimit = false
+            var lastStepTransM = 0.0
 
             for (iter in 0 until maxIter) {
                 aMat.fill(0.0); bVec.fill(0.0)
@@ -2087,6 +2503,9 @@ object LaserMvsFusion {
                 }
                 if (used < 12) break
                 val step6 = solve6x6(aMat, bVec) ?: break
+                val stepRotRad = sqrt(step6[0] * step6[0] + step6[1] * step6[1] + step6[2] * step6[2])
+                val stepTransM = sqrt(step6[3] * step6[3] + step6[4] * step6[4] + step6[5] * step6[5])
+                lastStepTransM = stepTransM
                 val dR = rodrigues(step6[0], step6[1], step6[2])
                 val candR = matMul3(dR, curR)
                 val candT = doubleArrayOf(
@@ -2096,7 +2515,10 @@ object LaserMvsFusion {
                 )
                 val rotDeg = rotationAngleDeg(candR, doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
                 val transM = sqrt(candT[0] * candT[0] + candT[1] * candT[1] + candT[2] * candT[2])
-                if (rotDeg > maxRotDeg || transM > maxTransM) break
+                if (rotDeg > maxRotDeg || transM > maxTransM) {
+                    hitTrustLimit = true
+                    break
+                }
 
                 val candEval = evaluate(candR, candT)
                 if (candEval.avgCost < bestEval.avgCost) {
@@ -2106,12 +2528,13 @@ object LaserMvsFusion {
                 } else {
                     break
                 }
-                if (sqrt(step6[0] * step6[0] + step6[1] * step6[1] + step6[2] * step6[2]) < 1e-4 &&
-                    sqrt(step6[3] * step6[3] + step6[4] * step6[4] + step6[5] * step6[5]) < 5e-5
-                ) break
+                if (stepRotRad < 1e-4 && stepTransM < 5e-5) break
             }
 
-            val anchorOk = bestEval.medMm.isFinite() && bestEval.medMm <= maxPostMedianMm &&
+            // Reject sweeps whose ICP solver slammed into the trust-region limit or terminated
+            // while still sliding >2 mm/iter (e.g. a corrupted jump hooking a plane edge).
+            val converged = !hitTrustLimit && lastStepTransM <= 0.002
+            val anchorOk = converged && bestEval.medMm.isFinite() && bestEval.medMm <= maxPostMedianMm &&
                 (bestEval.inlierFrac >= minInlierFrac || (minAnchorPoints > 0 && bestEval.tightCount >= minAnchorPoints))
 
             if (anchorOk) {
@@ -2181,7 +2604,7 @@ object LaserMvsFusion {
      * Reads a binary little-endian Parallax PLY (`dense.ply` or `sparse.ply`).
      * Supports float x/y/z, optional float nx/ny/nz, and optional uchar red/green/blue.
      */
-    fun readParallaxPly(file: File, maxPoints: Int = 500_000): DenseCloud? {
+    fun readParallaxPly(file: File, maxPoints: Int = 3_000_000): DenseCloud? {
         if (!file.isFile || file.length() < 32L) return null
         val raw = BufferedInputStream(FileInputStream(file)).use { it.readBytes() }
         val marker = "end_header\n".toByteArray(Charsets.US_ASCII)
@@ -2624,7 +3047,7 @@ object LaserMvsFusion {
         laserScale: Double,
         maskViews: List<MaskView>,
         voxelM: Float,
-        maxSurfels: Int = 600_000,
+        maxSurfels: Int = 1_500_000,
     ): DenseCloud? {
         if (!splatPly.isFile || splatPly.length() < 64L) return null
         val shC0 = 0.28209479f
@@ -2699,6 +3122,7 @@ object LaserMvsFusion {
         val sxList = ArrayList<Float>(4096)
         val syList = ArrayList<Float>(4096)
         val szList = ArrayList<Float>(4096)
+        var sampledTotal = 0
         val rowBytes = ByteArray(stride)
         val rowBb = ByteBuffer.wrap(rowBytes).order(ByteOrder.LITTLE_ENDIAN)
         RandomAccessFile(splatPly, "r").use { raf ->
@@ -2706,6 +3130,7 @@ object LaserMvsFusion {
             while (idx < vertexCount) {
                 raf.seek(payloadStart + idx.toLong() * stride.toLong())
                 if (raf.read(rowBytes) != stride) break
+                sampledTotal++
                 val op = sigmoid(rowBb.getFloat(oOpac))
                 if (op > 0.05f) {
                     val x = (rowBb.getFloat(ox).toDouble() * laserScale).toFloat()
@@ -2726,6 +3151,9 @@ object LaserMvsFusion {
         // Stricter opacity floor (0.45..0.78) so semi-transparent wispy floaters stay out of the mesh.
         val minOpacity = sampleOps[(sampleOps.size * 0.40).toInt().coerceIn(0, sampleOps.lastIndex)]
             .coerceIn(0.45f, 0.78f)
+        val opaqueSampled = sampleOps.count { it >= minOpacity }
+        val estOpaqueCount = ((opaqueSampled.toDouble() / max(1, sampledTotal)) * vertexCount)
+            .toLong().coerceAtLeast(1L)
 
         sxList.sort(); syList.sort(); szList.sort()
         val lo = (sxList.size * 0.02).toInt()
@@ -2749,12 +3177,14 @@ object LaserMvsFusion {
             ci += camStep
         }
 
+        // Filter opacity BEFORE capping maxBase so transparent floaters never consume stride budget.
         val maxBase = max(1, maxSurfels / 3)
-        val baseStep = max(1, (vertexCount + maxBase - 1) / maxBase)
+        val baseStep = max(1, ((estOpaqueCount + maxBase - 1L) / maxBase).toInt())
         val cap = maxSurfels.coerceAtLeast(1024)
         val xyzNxyz = FloatArray(cap * 6)
         val rgb = ByteArray(cap * 3)
         var kept = 0
+        var opaqueSeen = 0
         var unmaskedEligible = 0
 
         fun emit(px: Float, py: Float, pz: Float, nx: Float, ny: Float, nz: Float, r: Byte, g: Byte, b: Byte) {
@@ -2792,7 +3222,6 @@ object LaserMvsFusion {
 
                 val maskUv = DoubleArray(2)
                 for (rIdx in 0 until rowsRead) {
-                    if ((idx + rIdx) % baseStep != 0) continue
                     if (kept >= cap) break
                     val base = rIdx * stride
                     val op = sigmoid(chunkBb.getFloat(base + oOpac))
@@ -2809,6 +3238,9 @@ object LaserMvsFusion {
                     val s2m = safeExp(chunkBb.getFloat(base + os2)).toDouble() * laserScale
                     val maxSM = max(s0m, max(s1m, s2m))
                     if (!maxSM.isFinite() || maxSM < 1e-5 || maxSM > maxAllowedScaleM) continue
+
+                    val opaqueIdx = opaqueSeen++
+                    if (opaqueIdx % baseStep != 0) continue
 
                     unmaskedEligible++
                     if (maskViews.isNotEmpty() &&
@@ -3039,12 +3471,13 @@ object LaserMvsFusion {
             val row = images.optJSONObject(k) ?: continue
             val name = row.optString("file", "")
             val pose = colmapPoses[name] ?: continue
-            val frame = row.optInt("frame", -1)
+            val rawFrame = row.optInt("frame", -1)
+            // Unified Pre-Scan photos captured before frames.csv starts carry frame=-1; assign a
+            // distinct negative index so they still anchor globalAlign and provide HD RGB color!
+            val frame = if (rawFrame >= 0) rawFrame else (k - images.length())
             val ts = row.optLong("sensor_timestamp_ns", 0L)
-            if (frame >= 0) {
-                val scaled = pose.scaled(scale)
-                keyPoses += KeyPose(frame, ts, File(scan.imagesDir, name), scaled, parseKfLocal(row), scaled.centre())
-            }
+            val scaled = pose.scaled(scale)
+            keyPoses += KeyPose(frame, ts, File(scan.imagesDir, name), scaled, parseKfLocal(row), scaled.centre())
         }
         if (keyPoses.isEmpty()) return emptyList()
         keyPoses.sortBy { it.frame }
@@ -3057,7 +3490,30 @@ object LaserMvsFusion {
             pairedBa.add(kp.pose); pairedVio.add(vp)
         }
         val fixedScaleOverride = if (abs(vioToPoseScale - 1.0) > 1e-6) vioToPoseScale else null
-        val globalAlign = fitGlobalBaFromVio(pairedBa, pairedVio, fixedScaleOverride)
+        var globalAlign = fitGlobalBaFromVio(pairedBa, pairedVio, fixedScaleOverride)
+        // When poses come directly from our metric BA/VIO hybrid manifest (pairedBa == pairedVio),
+        // fall back to exact identity Sim(3) even if fewer than 3 photos were captured.
+        if (globalAlign == null && pairedBa.isNotEmpty() && pairedBa.size == pairedVio.size) {
+            var identical = true
+            for (i in pairedBa.indices) {
+                if (dist3(pairedBa[i].centre(), pairedVio[i].centre()) > 1e-4 ||
+                    rotationAngleDeg(pairedBa[i].r, pairedVio[i].r) > 0.05
+                ) {
+                    identical = false; break
+                }
+            }
+            if (identical) {
+                globalAlign = BaFromVioAlignment(
+                    scale = 1.0,
+                    rAlign = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+                    tAlign = doubleArrayOf(0.0, 0.0, 0.0),
+                    medianPosErrM = 0.0,
+                    medianRotErrDeg = 0.0,
+                    pairCount = pairedBa.size,
+                    scaleRelIqr = 0.0,
+                )
+            }
+        }
 
         var p1Cx = 0.0; var p1Cy = 0.0; var p1Cz = 0.0
         for (kp in keyPoses) {
@@ -3112,8 +3568,9 @@ object LaserMvsFusion {
         fun pickSpatialColorSources(pose: CameraPose): List<ColorSource> {
             val c = pose.centre()
             val vx = pose.r[6]; val vy = pose.r[7]; val vz = pose.r[8]
-            val bestIdx = IntArray(3) { -1 }
-            val bestScore = DoubleArray(3) { Double.POSITIVE_INFINITY }
+            val kColor = 5
+            val bestIdx = IntArray(kColor) { -1 }
+            val bestScore = DoubleArray(kColor) { Double.POSITIVE_INFINITY }
             for (idx in primaryColorKps.indices) {
                 val kp = primaryColorKps[idx]
                 val dot = vx * kp.pose.r[6] + vy * kp.pose.r[7] + vz * kp.pose.r[8]
@@ -3123,9 +3580,9 @@ object LaserMvsFusion {
                 } else {
                     1e6 + dist - dot
                 }
-                for (slot in 0 until 3) {
+                for (slot in 0 until kColor) {
                     if (score < bestScore[slot]) {
-                        for (shift in 2 downTo slot + 1) {
+                        for (shift in (kColor - 1) downTo slot + 1) {
                             bestScore[shift] = bestScore[shift - 1]
                             bestIdx[shift] = bestIdx[shift - 1]
                         }
@@ -3135,8 +3592,8 @@ object LaserMvsFusion {
                     }
                 }
             }
-            val out = ArrayList<ColorSource>(3)
-            for (slot in 0 until 3) {
+            val out = ArrayList<ColorSource>(kColor)
+            for (slot in 0 until kColor) {
                 val idx = bestIdx[slot]
                 if (idx >= 0) {
                     val kp = primaryColorKps[idx]
@@ -3292,11 +3749,12 @@ object LaserMvsFusion {
         splatPly: File? = null,
         generateStl: Boolean = true,
         allowExistingSplatFallback: Boolean = true,
-        poissonMaxDepth: Int = 9,
-        poissonTrimLevel: Float = 0.50f,
-        poissonSamplesPerNode: Float = 1.5f,
-        poissonPointWeight: Float = 4.0f,
-        poissonDegree: Int = 1,
+        useMasks: Boolean = false,
+        poissonMaxDepth: Int = 11,
+        poissonTrimLevel: Float = 0.55f,
+        poissonSamplesPerNode: Float = 1.35f,
+        poissonPointWeight: Float = 5.0f,
+        poissonDegree: Int = 2,
         poissonBoundary: Int = NativePoissonMesher.BOUNDARY_NEUMANN,
         poissonScale: Float = 1.15f,
         poissonHoleFillRatio: Float = 0.001f,
@@ -3310,8 +3768,8 @@ object LaserMvsFusion {
             ?: error("Missing camera intrinsics for scan")
 
         onProgress(0.10f, "Reading dense MVS point cloud…")
-        val rawDense = readParallaxPly(scan.dense, maxPoints = 1_200_000)
-            ?: readParallaxPly(scan.sparse, maxPoints = 1_200_000)
+        val rawDense = readParallaxPly(scan.dense, maxPoints = 3_000_000)
+            ?: readParallaxPly(scan.sparse, maxPoints = 3_000_000)
             ?: error("Missing dense.ply and sparse.ply")
 
         onProgress(0.16f, "Resolving metric BA scale & Pass-2 alignment…")
@@ -3328,21 +3786,39 @@ object LaserMvsFusion {
             rawDense.copy(xyzNxyz = arr)
         } else rawDense
 
-        onProgress(0.24f, "Applying U2Net masks to MVS & laser…")
-        val maskViews = loadMaskViews(scan, poses, laserScale, maxViews = 16)
-        val (filteredDenseRaw, denseMasked) = filterByMasks(scan, scaledDense, poses, intr, laserScale, maskViews)
+        val maskViews = if (useMasks) {
+            onProgress(0.24f, "Applying foreground masks to MVS…")
+            loadMaskViews(scan, poses, laserScale, maxViews = 16)
+        } else {
+            onProgress(0.24f, "Orienting MVS cloud & preserving 100% laser sweeps…")
+            emptyList()
+        }
+        val (filteredDenseRaw, denseMasked) = if (maskViews.isNotEmpty()) {
+            filterByMasks(scan, scaledDense, poses, intr, laserScale, maskViews)
+        } else scaledDense to false
         val filteredDense = ensureOrientedNormals(filteredDenseRaw, poses, laserScale)
         val scaledLaser = if (unscaledLaser.isNotEmpty()) {
             if (abs(laserScale - 1.0) > 1e-4) loadBaLaserFramesTyped(scan, poses, laserScale) else unscaledLaser
         } else emptyList()
-        val (maskedLaser, laserMasked) = filterLaserFramesByMasks(scaledLaser, maskViews, intr)
-        val maskFiltered = denseMasked || laserMasked
+        // Never discard calibrated laser points with 2D U2Net masks: laser is our metric authority.
+        val maskedLaser = scaledLaser
+        val maskFiltered = denseMasked
 
         val exports = File(scan.dir, "exports").apply { mkdirs() }
         val spanM = robustSpanMetres(filteredDense, emptyList())
-        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
+        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 1536.0).toFloat()).coerceIn(0.15f, 6.0f)
         val voxelM = voxelMm * 0.001f
         val maxDepthM = max(4.0, spanM * 3.0)
+
+        // Check whether EasyScanner's offline HTP FP16 Global BA + 2-Stage Cross-Sweep Laser P2Pl
+        // already globally locked the Pass-2 laser trajectory to sub-millimetre self-consistency.
+        val (hasGlobalBa, hasLaserP2Pl) = runCatching {
+            val repFile = File(scan.dir, "vio_loop_report.json")
+            if (repFile.isFile) {
+                val obj = JSONObject(repFile.readText())
+                obj.optBoolean("used_global_6dof_ba", false) to obj.optBoolean("used_laser_p2pl", false)
+            } else false to false
+        }.getOrDefault(false to false)
 
         val resolvedSplat = splatPly?.takeIf { it.isFile && it.length() > 0L }
             ?: if (allowExistingSplatFallback) {
@@ -3353,19 +3829,27 @@ object LaserMvsFusion {
             readCross3dgsSurfels(resolvedSplat, poses, intr, laserScale, maskViews, voxelM)
         } else null
 
-        onProgress(0.40f, "Self-calibrating laser plane against BA shell…")
-        val surface = SurfaceIndex.fromClouds(filteredDense, splatSurfels, cellM = 0.006, maxPoints = 250_000)
-        val objectBounds = computePaddedObjectBounds(filteredDense, splatSurfels, padM = 0.045)
+        onProgress(0.40f, if (hasLaserP2Pl) "Aligning P2Pl-locked laser sweeps with BA shell…" else "Self-calibrating laser plane against BA shell…")
+        val surface = SurfaceIndex.fromClouds(filteredDense, splatSurfels, cellM = 0.006, maxPoints = 1_500_000)
+        val objectBounds = computePaddedObjectBounds(filteredDense, splatSurfels, padM = 0.060)
 
-        val planeCal = if (maskedLaser.isNotEmpty() && !surface.isEmpty()) {
+        // Never warp a calibrated P2Pl-locked laser plane onto noisy MVS dense.ply!
+        val planeCal = if (!hasLaserP2Pl && maskedLaser.isNotEmpty() && !surface.isEmpty()) {
             calibrateLaserPlaneAgainstSurface(maskedLaser, surface)
         } else {
             LaserPlaneCalibration(doubleArrayOf(1.0, 0.0, 0.0), 0.0, 0.0, Double.NaN, false, 0.0, 1.0, 0.0, 0.0, 0)
         }
         val planeCalFrames = applyLaserPlaneCalibration(maskedLaser, planeCal)
 
+        // Allow only a gentle rigid Pass-1<->Pass-2 alignment check when P2Pl already locked Pass-2 sweeps.
         val extCal = if (planeCalFrames.isNotEmpty() && !surface.isEmpty()) {
-            refineLaserExtrinsics(planeCalFrames, surface)
+            val rawExt = refineLaserExtrinsics(planeCalFrames, surface)
+            if (hasLaserP2Pl && (rawExt.rotDeg > 1.2 || rawExt.transMm > 5.0)) {
+                ExtrinsicCorrection(
+                    doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+                    doubleArrayOf(0.0, 0.0, 0.0), false, 0.0, 0.0, rawExt.beforeMedianMm, rawExt.beforeMedianMm,
+                )
+            } else rawExt
         } else {
             ExtrinsicCorrection(
                 doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
@@ -3374,8 +3858,10 @@ object LaserMvsFusion {
         }
         val calibratedLaser = applyExtrinsicToFrames(planeCalFrames, extCal)
 
-        onProgress(0.50f, "Snapping laser sweeps & gap windows onto BA shell…")
-        val icpSummary = if (calibratedLaser.isNotEmpty() && !surface.isEmpty()) {
+        // When 2-Stage Cross-Sweep Laser P2Pl already aligned every sweep continuously to ~0.2 mm,
+        // NEVER break trajectory continuity with disconnected 15-frame ICP windows against noisy dense.ply!
+        onProgress(0.50f, if (hasLaserP2Pl) "Preserving continuous P2Pl laser trajectory…" else "Snapping laser sweeps & gap windows onto BA shell…")
+        val icpSummary = if (!hasLaserP2Pl && calibratedLaser.isNotEmpty() && !surface.isEmpty()) {
             refineLaserSweepsIcp(
                 frames = calibratedLaser,
                 surface = surface,
@@ -3459,26 +3945,20 @@ object LaserMvsFusion {
                     var incidenceWeight = 1.0f
                     var fbNx = 0f; var fbNy = 0f; var fbNz = 0f
                     if (useSurfaceGate) {
+                        // Laser is ground-truth metric authority: NEVER let noisy MVS distance,
+                        // grazing MVS normals, or MVS bounding-box limits veto a calibrated laser
+                        // point. Query MVS strictly read-only for an optional fallback normal hint
+                        // and to count laser points that fill MVS holes.
                         val hit = surface.findNearest(wx, wy, wz, 0.012)
                         if (hit != null) {
-                            if (abs(hit.signedP2p) > 0.006) continue
-                            val vx = camC[0] - wx; val vy = camC[1] - wy; val vz = camC[2] - wz
-                            val vl = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
-                            val cosInc = abs((vx * hit.nx + vy * hit.ny + vz * hit.nz) / vl)
-                            if (cosInc < 0.18) continue
-                            val prox = (1.0 - abs(hit.signedP2p) / 0.006).coerceIn(0.30, 1.0)
-                            incidenceWeight = (cosInc * prox).toFloat().coerceIn(0.25f, 1.0f)
-                            fbNx = hit.nx.toFloat(); fbNy = hit.ny.toFloat(); fbNz = hit.nz.toFloat()
+                            if (abs(hit.signedP2p) <= 0.015) {
+                                val vx = camC[0] - wx; val vy = camC[1] - wy; val vz = camC[2] - wz
+                                val vl = sqrt(vx * vx + vy * vy + vz * vz).coerceAtLeast(1e-6)
+                                val cosInc = abs((vx * hit.nx + vy * hit.ny + vz * hit.nz) / vl)
+                                incidenceWeight = cosInc.toFloat().coerceIn(0.55f, 1.0f)
+                                fbNx = hit.nx.toFloat(); fbNy = hit.ny.toFloat(); fbNz = hit.nz.toFloat()
+                            }
                         } else {
-                            // True MVS/Splat gap: KEEP when inside valid laser depth, padded object AABB, and masks!
-                            if (pz !in 0.08..1.25) continue
-                            if (objectBounds != null &&
-                                (wx !in objectBounds[0]..objectBounds[1] ||
-                                    wy !in objectBounds[2]..objectBounds[3] ||
-                                    wz !in objectBounds[4]..objectBounds[5])
-                            ) continue
-                            if (maskViews.isNotEmpty() && !isPointInMaskForeground(wx, wy, wz, maskViews, intr, uvScratch)) continue
-                            incidenceWeight = 0.85f
                             gapFillPoints++
                         }
                     }
@@ -3516,7 +3996,8 @@ object LaserMvsFusion {
                     worldLaserCamC.add(camC[0].toFloat()); worldLaserCamC.add(camC[1].toFloat()); worldLaserCamC.add(camC[2].toFloat())
                     worldLaserFallbackN.add(fbNx); worldLaserFallbackN.add(fbNy); worldLaserFallbackN.add(fbNz)
                     worldLaserRgb.add(rb); worldLaserRgb.add(gb); worldLaserRgb.add(bb)
-                    worldLaserW.add(incidenceWeight * 4.5f)
+                    // Keep laser authority strictly above Dense MVS (2.5f) while preserving continuous incidence weight.
+                    worldLaserW.add((3.0f + incidenceWeight * 2.5f).coerceIn(3.0f, 5.5f))
                 }
                 if (kept > 0) {
                     cleanFrames.add(lf.copy(pointsCamM = if (kept == n) keptCam else keptCam.copyOf(kept * 3)))
@@ -3544,9 +4025,33 @@ object LaserMvsFusion {
             if (runCatching { SplatExporter.convert(ply, dst, voxelMm = 0f) > 0 }.getOrDefault(false)) dst else null
         }
 
+        val laserPtCount = worldLaserXyz.size / 3
+        val useLaserPrimaryGapFill = laserPtCount >= 64
+        val mvsStatsOut: GapFillFilterResult
+        val mvsCloudOut: DenseCloud
+        val splatCloudOut: DenseCloud?
+        if (useLaserPrimaryGapFill) {
+            onProgress(0.67f, "Filtering & anchoring MVS/splat to laser gaps…")
+            val laserGrid = buildLaserRefGrid(worldLaserXyz, worldLaserNxyz)
+            mvsStatsOut = filterAndAnchorGapFillCloud(filteredDense, laserGrid, voxelM = voxelM.toDouble())
+            mvsCloudOut = mvsStatsOut.cloud
+            splatCloudOut = splatSurfels?.let { filterAndAnchorGapFillCloud(it, laserGrid, voxelM = voxelM.toDouble()).cloud }
+        } else {
+            mvsStatsOut = GapFillFilterResult(filteredDense, filteredDense.count, 0, 0, 0.0)
+            mvsCloudOut = filteredDense
+            splatCloudOut = splatSurfels
+        }
+        val mvsAuthorityWeight = if (useLaserPrimaryGapFill) 1.0f else 2.5f
+        val splatAuthorityWeight = if (useLaserPrimaryGapFill) 0.55f else 1.0f
+
         onProgress(0.70f, "Writing editable oriented fused cloud (.ply)…")
         val cloudPly = File(exports, "fused-cloud.ply")
-        writeFusedOrientedCloudPly(cloudPly, worldLaserXyz, worldLaserNxyz, worldLaserRgb, filteredDense, splatSurfels, toMm = true)
+        writeFusedOrientedCloudPly(
+            cloudPly, worldLaserXyz, worldLaserNxyz, worldLaserRgb, worldLaserW,
+            mvsCloudOut, splatCloudOut, toMm = true,
+            mvsWeight = mvsAuthorityWeight,
+            splatWeight = splatAuthorityWeight,
+        )
         val editableCloudPly = File(splatsDir.apply { mkdirs() }, "fused-${scan.name}.ply")
         runCatching { cloudPly.copyTo(editableCloudPly, overwrite = true) }
         val previewSplat = File(splatsDir, "fused-${scan.name}.splat")
@@ -3557,12 +4062,12 @@ object LaserMvsFusion {
         var triangles = 0
         var finalCellMm = voxelMm
         if (generateStl && NativePoissonMesher.available) {
-            val laserN = worldLaserXyz.size / 3
-            val mvsN = if (filteredDense.count > 0 && filteredDense.hasNormals) filteredDense.count else 0
-            val splatN = splatSurfels?.count ?: 0
+            val laserN = laserPtCount
+            val mvsN = if (mvsCloudOut.count > 0 && mvsCloudOut.hasNormals) mvsCloudOut.count else 0
+            val splatN = splatCloudOut?.count ?: 0
             val totalN = laserN + mvsN + splatN
             if (totalN >= 12) {
-                val maxDepth = poissonMaxDepth.coerceIn(5, 12).let { if (totalN > 900_000) min(it, 10) else it }
+                val maxDepth = poissonMaxDepth.coerceIn(5, 12)
                 val depth = NativePoissonMesher.depthForVoxel(
                     spanM = spanM.toFloat(),
                     targetVoxelM = voxelM,
@@ -3571,12 +4076,17 @@ object LaserMvsFusion {
                     scale = poissonScale,
                 )
                 finalCellMm = NativePoissonMesher.effectiveCellMm(spanM.toFloat(), depth, poissonScale)
-                onProgress(0.76f, "Packing $totalN weighted points (Laser 4.5 / MVS 2.5 / Splat 1.0)…")
+                onProgress(
+                    0.76f,
+                    "Packing $totalN weighted points (Laser 4.5 / MVS-gap %.1f / Splat %.2f)…".format(
+                        Locale.US, mvsAuthorityWeight, splatAuthorityWeight,
+                    ),
+                )
                 val packed = FloatArray(totalN * 6)
                 val rgb = ByteArray(totalN * 3)
                 val weights = FloatArray(totalN)
                 var dst = 0
-                // Pass 1: ICP-snapped, incidence-weighted, HD-colored laser sweeps (base weight = 4.5).
+                // Pass 1: P2Pl-locked, incidence-weighted, HD-colored laser sweeps (base weight = 3.0..5.5).
                 for (i in 0 until laserN) {
                     val i3 = i * 3; val d6 = dst * 6; val d3 = dst * 3
                     packed[d6] = worldLaserXyz[i3]; packed[d6 + 1] = worldLaserXyz[i3 + 1]; packed[d6 + 2] = worldLaserXyz[i3 + 2]
@@ -3585,18 +4095,18 @@ object LaserMvsFusion {
                     weights[dst] = if (i < worldLaserW.size) worldLaserW[i] else 4.5f
                     dst++
                 }
-                // Pass 2: Dense MVS oriented point cloud (metric multi-view surface, weight = 2.5).
+                // Pass 2: Gap-fill-only, boundary-anchored Dense MVS (never overwrites laser surfaces).
                 if (mvsN > 0) {
-                    System.arraycopy(filteredDense.xyzNxyz, 0, packed, dst * 6, mvsN * 6)
-                    System.arraycopy(filteredDense.rgb, 0, rgb, dst * 3, mvsN * 3)
-                    java.util.Arrays.fill(weights, dst, dst + mvsN, 2.5f)
+                    System.arraycopy(mvsCloudOut.xyzNxyz, 0, packed, dst * 6, mvsN * 6)
+                    System.arraycopy(mvsCloudOut.rgb, 0, rgb, dst * 3, mvsN * 3)
+                    java.util.Arrays.fill(weights, dst, dst + mvsN, mvsAuthorityWeight)
                     dst += mvsN
                 }
-                // Pass 3: Trained Cross3DGS opaque surfels (macro gap fill, weight = 1.0).
-                if (splatN > 0 && splatSurfels != null) {
-                    System.arraycopy(splatSurfels.xyzNxyz, 0, packed, dst * 6, splatN * 6)
-                    System.arraycopy(splatSurfels.rgb, 0, rgb, dst * 3, splatN * 3)
-                    java.util.Arrays.fill(weights, dst, dst + splatN, 1.0f)
+                // Pass 3: Gap-fill-only Cross3DGS opaque surfels.
+                if (splatN > 0 && splatCloudOut != null) {
+                    System.arraycopy(splatCloudOut.xyzNxyz, 0, packed, dst * 6, splatN * 6)
+                    System.arraycopy(splatCloudOut.rgb, 0, rgb, dst * 3, splatN * 3)
+                    java.util.Arrays.fill(weights, dst, dst + splatN, splatAuthorityWeight)
                     dst += splatN
                 }
                 onProgress(0.84f, "Screened Poisson reconstruction + density trimming (depth $depth)…")
@@ -3628,17 +4138,22 @@ object LaserMvsFusion {
         }
 
         onProgress(1.0f, if (generateStl) "Fusion complete" else "Editable fused cloud ready")
-        val laserPtCount = worldLaserXyz.size / 3
-        val splatPtCount = splatSurfels?.count ?: 0
+        val splatPtCount = splatCloudOut?.count ?: 0
         val vioAnchoredCount = cleanFrames.count { it.vioAnchored }
         runCatching {
             Log.i(
                 TAG,
-                "fused scan=${scan.name} laserPts=$laserPtCount (gapFill=$gapFillPoints) mvsPts=${filteredDense.count} " +
+                "fused scan=${scan.name} laserPts=$laserPtCount (gapFill=$gapFillPoints) " +
+                    "mvsGapPts=${mvsCloudOut.count}/${filteredDense.count}(drop=${mvsStatsOut.droppedOverlap},anchor=${mvsStatsOut.boundaryAnchored},snap=%.2fmm) " +
                     "splatPts=$splatPtCount planeCal=${planeCal.applied}(%.2f->%.2fmm) " +
                     "icp=${icpSummary.acceptedFrames}/${icpSummary.acceptedFrames + icpSummary.rejectedFrames} " +
                     "p2p=%.2f->%.2fmm scale=%.4f(${scaleRes.source}) voxel=%.2fmm tris=$triangles masked=$maskFiltered"
-                        .format(planeCal.beforeMedianMm, planeCal.afterMedianMm, icpSummary.preMedianMm, icpSummary.postMedianMm, laserScale, voxelMm),
+                        .format(
+                            mvsStatsOut.meanSnapMm,
+                            planeCal.beforeMedianMm, planeCal.afterMedianMm,
+                            icpSummary.preMedianMm, icpSummary.postMedianMm,
+                            laserScale, voxelMm,
+                        ),
             )
         }
         return Result(
@@ -3650,7 +4165,7 @@ object LaserMvsFusion {
             laserSplatFile = laserSplat,
             triangles = triangles,
             laserPoints = laserPtCount,
-            mvsPoints = filteredDense.count,
+            mvsPoints = mvsCloudOut.count,
             laserScale = laserScale,
             voxelMm = finalCellMm,
             maskFiltered = maskFiltered,
@@ -3670,6 +4185,281 @@ object LaserMvsFusion {
     }
 
     /**
+     * Reads metric camera poses directly from `hybrid/hybrid.json -> images[]` (written from the
+     * Post-Scan HTP FP16 Global BA + Laser P2Pl session) so [paintLaserOnly] can paint 100% of
+     * calibrated laser points from the Pre-Scan HD RGB photos without running SfM or CasDiffMVS.
+     */
+    fun readHybridDirectPoses(scan: Scan): Map<String, CameraPose> {
+        val hybrid = File(scan.dir, "hybrid/hybrid.json")
+        if (!hybrid.isFile) return emptyMap()
+        val doc = runCatching { JSONObject(hybrid.readText()) }.getOrNull() ?: return emptyMap()
+        val images = doc.optJSONArray("images") ?: return emptyMap()
+        val out = LinkedHashMap<String, CameraPose>(images.length())
+        for (k in 0 until images.length()) {
+            val row = images.optJSONObject(k) ?: continue
+            val name = row.optString("file", "")
+            if (name.isEmpty()) continue
+            val pose = parsePose16String(row.optString("vio_pose16", ""), 1.0)
+                ?: parseMetricBoardPose(row)
+                ?: parsePose16String(row.optString("board_pose16", ""), 0.001)
+                ?: continue
+            out[name] = pose
+        }
+        return out
+    }
+
+    /**
+     * Mode 1 — **Painted Laser (Skip MVS)**:
+     * Skips U2Net masking, SfM, and CasDiffMVS completely; preserves 100% of calibrated BA+P2Pl
+     * laser points, paints every point with glare-free HD RGB from the nearest facing Pre-Scan
+     * photos ([pickCleanestRgb]), orients laser normals, and exports an editable `.ply` + `.splat`
+     * preview (ready for Edit / Crop and optional Build STL).
+     */
+    fun paintLaserOnly(
+        scan: Scan,
+        splatsDir: File,
+        preferredVoxelMm: Float = 0.5f,
+        generateStl: Boolean = false,
+        poissonMaxDepth: Int = 11,
+        poissonTrimLevel: Float = 0.55f,
+        poissonSamplesPerNode: Float = 1.35f,
+        poissonPointWeight: Float = 5.0f,
+        poissonDegree: Int = 2,
+        poissonBoundary: Int = NativePoissonMesher.BOUNDARY_NEUMANN,
+        poissonScale: Float = 1.15f,
+        poissonHoleFillRatio: Float = 0.001f,
+        poissonIslandRatio: Float = 0.005f,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Result {
+        onProgress(0.06f, "Loading BA-locked poses & Pre-Scan photos (skipping MVS)…")
+        val intr = readPrimaryIntrinsics(scan)
+            ?: error("Missing camera intrinsics for scan")
+
+        val (hasGlobalBa, hasLaserP2Pl) = runCatching {
+            val repFile = File(scan.dir, "vio_loop_report.json")
+            if (repFile.isFile) {
+                val obj = JSONObject(repFile.readText())
+                obj.optBoolean("used_global_6dof_ba", false) to obj.optBoolean("used_laser_p2pl", false)
+            } else false to false
+        }.getOrDefault(false to false)
+
+        val directPoses = readHybridDirectPoses(scan)
+        val colmapPoses = readColmapPoses(File(scan.dir, "sparse/0/images.txt"), onlyCameraId = 1)
+        val useDirectPoses = directPoses.isNotEmpty() && (hasGlobalBa || hasLaserP2Pl || colmapPoses.isNullOrEmpty())
+        val poses = when {
+            useDirectPoses -> directPoses
+            !colmapPoses.isNullOrEmpty() -> colmapPoses
+            directPoses.isNotEmpty() -> directPoses
+            else -> error("No camera poses available (missing hybrid.json poses and sparse/0/images.txt)")
+        }
+        val scaleSource = if (useDirectPoses) {
+            if (hasLaserP2Pl) "vio-ba-p2pl" else "vio-ba-direct"
+        } else {
+            "colmap-ba"
+        }
+
+        onProgress(0.18f, "Loading 100% of calibrated laser sweeps…")
+        val laserFrames = loadBaLaserFramesTyped(scan, poses, scale = 1.0)
+        if (laserFrames.isEmpty()) {
+            error("No laser sweep frames found in ${scan.name}")
+        }
+
+        val worldLaserXyz = ArrayList<Float>()
+        val worldLaserCamC = ArrayList<Float>()
+        val worldLaserRgb = ArrayList<Byte>()
+        val worldLaserW = ArrayList<Float>()
+
+        onProgress(0.28f, "Painting ${laserFrames.size} laser sweeps from Pre-Scan HD photos…")
+        val maxCachedBitmaps = 6
+        val bitmaps = object : LinkedHashMap<String, Bitmap?>(maxCachedBitmaps + 2, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap?>?): Boolean {
+                if (size > maxCachedBitmaps) {
+                    eldest?.value?.recycle()
+                    return true
+                }
+                return false
+            }
+        }
+        fun loadRgb565(file: File): Bitmap? {
+            val path = file.path
+            if (bitmaps.containsKey(path)) return bitmaps[path]
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+            val decoded = runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull()
+            bitmaps[path] = decoded
+            return decoded
+        }
+
+        val rgbScratch = IntArray(3)
+        val uvScratch = DoubleArray(2)
+        val totalFrames = laserFrames.size
+        for (fIdx in laserFrames.indices) {
+            if (fIdx % 30 == 0) {
+                onProgress(0.28f + 0.34f * (fIdx.toFloat() / max(1, totalFrames)), "Painting sweep ${fIdx + 1}/$totalFrames…")
+            }
+            val lf = laserFrames[fIdx]
+            val r = lf.pose.r; val t = lf.pose.t
+            val camC = lf.pose.centre()
+            val sources = lf.colorSources.ifEmpty {
+                val f = lf.keyframeFile; val p = lf.keyframePose
+                if (f != null && p != null) listOf(ColorSource(f, p)) else emptyList()
+            }
+            val loadedSources = sources.mapNotNull { src ->
+                val b = if (src.file.isFile) loadRgb565(src.file) else null
+                if (b != null) src.pose to b else null
+            }
+            val pts = lf.pointsCamM
+            val n = pts.size / 3
+            for (i in 0 until n) {
+                val px = pts[i * 3].toDouble(); val py = pts[i * 3 + 1].toDouble(); val pz = pts[i * 3 + 2].toDouble()
+                val dx = px - t[0]; val dy = py - t[1]; val dz = pz - t[2]
+                val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
+
+                var sampledCount = 0
+                for ((kp, bmp) in loadedSources) {
+                    val kr = kp.r; val kt = kp.t
+                    val cz = kr[6] * wx + kr[7] * wy + kr[8] * wz + kt[2]
+                    if (cz <= 0.02) continue
+                    val cx = kr[0] * wx + kr[1] * wy + kr[2] * wz + kt[0]
+                    val cy = kr[3] * wx + kr[4] * wy + kr[5] * wz + kt[1]
+                    if (!projectDistorted(cx, cy, cz, intr, uvScratch, minZ = 0.02)) continue
+                    val u = (uvScratch[0] * bmp.width / max(1, intr.width)).roundToInt()
+                    val v = (uvScratch[1] * bmp.height / max(1, intr.height)).roundToInt()
+                    if (u in 0 until bmp.width && v in 0 until bmp.height) {
+                        rgbScratch[sampledCount++] = bmp.getPixel(u, v)
+                        if (sampledCount == rgbScratch.size) break
+                    }
+                }
+                val rgbInt = if (sampledCount > 0) {
+                    pickCleanestRgb(if (sampledCount == rgbScratch.size) rgbScratch else rgbScratch.copyOf(sampledCount))
+                } else 0xB8B8B8
+                val rb = ((rgbInt shr 16) and 0xFF).toByte()
+                val gb = ((rgbInt shr 8) and 0xFF).toByte()
+                val bb = (rgbInt and 0xFF).toByte()
+
+                worldLaserXyz.add(wx.toFloat()); worldLaserXyz.add(wy.toFloat()); worldLaserXyz.add(wz.toFloat())
+                worldLaserCamC.add(camC[0].toFloat()); worldLaserCamC.add(camC[1].toFloat()); worldLaserCamC.add(camC[2].toFloat())
+                worldLaserRgb.add(rb); worldLaserRgb.add(gb); worldLaserRgb.add(bb)
+                worldLaserW.add(5.0f)
+            }
+        }
+        for (b in bitmaps.values) b?.recycle()
+        bitmaps.clear()
+
+        val laserPtCount = worldLaserXyz.size / 3
+        if (laserPtCount <= 0) error("No valid laser points found in ${scan.name}")
+
+        onProgress(0.66f, "Orienting $laserPtCount painted laser normals…")
+        val worldLaserNxyz = estimateOrientedLaserNormals(worldLaserXyz, worldLaserCamC, null)
+
+        val exports = File(scan.dir, "exports").apply { mkdirs() }
+        val emptyDense = DenseCloud(FloatArray(0), ByteArray(0), 0, true)
+        val spanM = robustSpanMetres(emptyDense, worldLaserXyz)
+        val voxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 1536.0).toFloat()).coerceIn(0.15f, 6.0f)
+        val voxelM = voxelMm * 0.001f
+
+        val outLaser = File(exports, "laser-ba-refined.ply")
+        writeOrientedCloudPly(outLaser, worldLaserXyz, worldLaserNxyz, worldLaserRgb, toMm = true)
+        val laserSplat = File(splatsDir.apply { mkdirs() }, "laser-ba-${scan.name}.splat").let { dst ->
+            if (runCatching { SplatExporter.convert(outLaser, dst, voxelMm = 0f) > 0 }.getOrDefault(false)) dst else null
+        }
+
+        onProgress(0.76f, "Writing editable painted laser cloud (.ply)…")
+        val cloudPly = File(exports, "fused-cloud.ply")
+        writeFusedOrientedCloudPly(
+            cloudPly, worldLaserXyz, worldLaserNxyz, worldLaserRgb, worldLaserW,
+            emptyDense, null, toMm = true,
+        )
+        val editableCloudPly = File(splatsDir, "fused-${scan.name}.ply")
+        runCatching { cloudPly.copyTo(editableCloudPly, overwrite = true) }
+        val previewSplat = File(splatsDir, "fused-${scan.name}.splat")
+        val splatOk = runCatching { SplatExporter.convert(cloudPly, previewSplat, voxelMm = 0f) > 0 }.getOrDefault(false)
+
+        val stlFile = File(exports, "fused-mesh.stl")
+        val meshPlyFile = File(exports, "fused-mesh.ply")
+        var triangles = 0
+        var finalCellMm = voxelMm
+        if (generateStl && NativePoissonMesher.available && laserPtCount >= 12) {
+            val maxDepth = poissonMaxDepth.coerceIn(5, 12)
+            val depth = NativePoissonMesher.depthForVoxel(
+                spanM = spanM.toFloat(),
+                targetVoxelM = voxelM,
+                minDepth = min(6, maxDepth),
+                maxDepth = maxDepth,
+                scale = poissonScale,
+            )
+            finalCellMm = NativePoissonMesher.effectiveCellMm(spanM.toFloat(), depth, poissonScale)
+            onProgress(0.84f, "Screened Poisson meshing $laserPtCount painted laser points (depth $depth)…")
+            val packed = FloatArray(laserPtCount * 6)
+            val rgb = ByteArray(laserPtCount * 3)
+            val weights = FloatArray(laserPtCount) { 5.0f }
+            for (i in 0 until laserPtCount) {
+                val i3 = i * 3; val d6 = i * 6
+                packed[d6] = worldLaserXyz[i3]; packed[d6 + 1] = worldLaserXyz[i3 + 1]; packed[d6 + 2] = worldLaserXyz[i3 + 2]
+                packed[d6 + 3] = worldLaserNxyz[i3]; packed[d6 + 4] = worldLaserNxyz[i3 + 1]; packed[d6 + 5] = worldLaserNxyz[i3 + 2]
+                rgb[i3] = worldLaserRgb[i3]; rgb[i3 + 1] = worldLaserRgb[i3 + 1]; rgb[i3 + 2] = worldLaserRgb[i3 + 2]
+            }
+            val stats = FloatArray(5)
+            val extraParams = NativePoissonMesher.packExtraParams(
+                scale = poissonScale,
+                holeFillRatio = poissonHoleFillRatio,
+                degree = poissonDegree,
+                boundaryType = poissonBoundary,
+            )
+            triangles = max(
+                0,
+                NativePoissonMesher.nativeReconstructOriented(
+                    xyzNxyz = packed,
+                    rgb = rgb,
+                    weights = weights,
+                    count = laserPtCount,
+                    depth = depth,
+                    samplesPerNode = poissonSamplesPerNode.coerceIn(1f, 40f),
+                    pointWeight = poissonPointWeight.coerceIn(0f, 16f),
+                    trimLevel = poissonTrimLevel.coerceIn(0f, 1f),
+                    islandAreaRatio = poissonIslandRatio.coerceIn(0f, 0.15f),
+                    outStlPath = stlFile.absolutePath,
+                    outPlyPath = meshPlyFile.absolutePath,
+                    toMillimetres = true,
+                    extraParams = extraParams,
+                    outStats5 = stats,
+                ),
+            )
+        }
+
+        onProgress(1.0f, "Painted laser cloud ready ($laserPtCount pts)")
+        val vioAnchoredCount = laserFrames.count { it.vioAnchored }
+        runCatching {
+            Log.i(
+                TAG,
+                "painted-laser scan=${scan.name} laserPts=$laserPtCount frames=${laserFrames.size} " +
+                    "mvsPts=0 scale=1.0000($scaleSource) voxel=%.2fmm tris=$triangles".format(voxelMm),
+            )
+        }
+        return Result(
+            stlFile = stlFile,
+            meshPlyFile = meshPlyFile.takeIf { it.isFile && it.length() > 0L },
+            cloudPlyFile = cloudPly,
+            laserRefinedPlyFile = outLaser,
+            previewSplatFile = previewSplat.takeIf { splatOk && it.isFile },
+            laserSplatFile = laserSplat,
+            triangles = triangles,
+            laserPoints = laserPtCount,
+            mvsPoints = 0,
+            laserScale = 1.0,
+            voxelMm = finalCellMm,
+            maskFiltered = false,
+            vioAnchoredFrames = vioAnchoredCount,
+            splatPoints = 0,
+            gapFillPoints = 0,
+            editableCloudPlyFile = editableCloudPly.takeIf { it.isFile && it.length() > 0L },
+            scaleSource = scaleSource,
+        )
+    }
+
+    /**
      * Meshes an editable Z-up binary `.ply` cloud (such as `fused-<scan>.ply` or a user-cropped
      * `fused-<scan>-cropped.ply` saved by SplatViewerActivity) directly into an exact-mm upright
      * binary `.stl` (and optional colored `.ply` mesh) using [NativePoissonMesher] (Screened
@@ -3679,12 +4469,12 @@ object LaserMvsFusion {
         cloudPly: File,
         stlOut: File,
         meshPlyOut: File? = null,
-        preferredVoxelMm: Float = 0.6f,
-        poissonMaxDepth: Int = 9,
-        poissonTrimLevel: Float = 0.50f,
-        poissonSamplesPerNode: Float = 1.5f,
-        poissonPointWeight: Float = 4.0f,
-        poissonDegree: Int = 1,
+        preferredVoxelMm: Float = 0.5f,
+        poissonMaxDepth: Int = 11,
+        poissonTrimLevel: Float = 0.55f,
+        poissonSamplesPerNode: Float = 1.35f,
+        poissonPointWeight: Float = 5.0f,
+        poissonDegree: Int = 2,
         poissonBoundary: Int = NativePoissonMesher.BOUNDARY_NEUMANN,
         poissonScale: Float = 1.15f,
         poissonHoleFillRatio: Float = 0.001f,
@@ -3695,7 +4485,7 @@ object LaserMvsFusion {
         require(NativePoissonMesher.available) { "Native Poisson mesher is unavailable" }
 
         onProgress(0.08f, "Reading ${cloudPly.name}…")
-        val raw = readParallaxPly(cloudPly, maxPoints = 1_500_000)
+        val raw = readParallaxPly(cloudPly, maxPoints = 3_000_000)
             ?: error("Could not read binary PLY ${cloudPly.name}")
         require(raw.count >= 20) { "Cloud has too few points (${raw.count})" }
 
@@ -3748,8 +4538,8 @@ object LaserMvsFusion {
             }
         }
 
-        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 600.0).toFloat()).coerceIn(0.4f, 6.0f)
-        val maxDepth = poissonMaxDepth.coerceIn(5, 12).let { if (raw.count > 900_000) min(it, 10) else it }
+        val targetVoxelMm = max(preferredVoxelMm, (spanM * 1000.0 / 1536.0).toFloat()).coerceIn(0.15f, 6.0f)
+        val maxDepth = poissonMaxDepth.coerceIn(5, 12)
         val depth = NativePoissonMesher.depthForVoxel(
             spanM = spanM.toFloat(),
             targetVoxelM = targetVoxelMm * 0.001f,
@@ -3766,14 +4556,14 @@ object LaserMvsFusion {
         var splatCount = 0
         val wArr = raw.weights
         val useAuthorityWeights = wArr != null && wArr.size == raw.count && wArr.any { it > 0f }
-        // Triple-Authority weighted Screened Poisson (Laser 4.5f > Dense MVS 2.5f > Cross3DGS 1.0f).
+        // Preserve continuous per-point incidence/authority weights (Laser >= 2.8f > MVS gap-fill 1.0f / 2.5f > Cross3DGS 0.55f).
         val poissonWeights: FloatArray? = if (useAuthorityWeights) {
             FloatArray(raw.count) { i ->
                 val w = wArr[i]
                 when {
-                    w >= 3.5f -> { laserCount++; 4.5f }
-                    w >= 1.8f -> { mvsCount++; 2.5f }
-                    else -> { splatCount++; 1.0f }
+                    w >= 2.8f -> { laserCount++; w.coerceIn(2.8f, 6.0f) }
+                    w >= 0.8f -> { mvsCount++; w.coerceIn(0.8f, 2.75f) }
+                    else -> { splatCount++; w.coerceIn(0.25f, 0.79f) }
                 }
             }
         } else null
@@ -4032,17 +4822,20 @@ object LaserMvsFusion {
 
     /**
      * Writes the master editable fused cloud PLY with unit outward normals and per-vertex Triple-Authority
-     * `property float weight` (`4.5f` laser, `2.5f` MVS, `1.0f` splat) for lossless crop & STL meshing.
-     * Compatible with dynamic PLY parsers (`SplatExporter`, `SplatPlyCropper`, `readParallaxPly`).
+     * `property float weight` (`3.0–5.5f` laser, `1.0f` MVS gap-fill, `0.55f` splat gap-fill) for
+     * lossless crop & STL meshing. Compatible with dynamic PLY parsers (`SplatExporter`, `SplatPlyCropper`, `readParallaxPly`).
      */
     private fun writeFusedOrientedCloudPly(
         out: File,
         laserXyz: List<Float>,
         laserNxyz: FloatArray,
         laserRgb: List<Byte>,
+        laserWeights: List<Float>,
         dense: DenseCloud,
         splatSurfels: DenseCloud? = null,
         toMm: Boolean,
+        mvsWeight: Float = 1.0f,
+        splatWeight: Float = 0.55f,
     ) {
         val nLaser = laserXyz.size / 3
         val nSplat = splatSurfels?.count ?: 0
@@ -4075,7 +4868,7 @@ object LaserMvsFusion {
                 val nz = if (b + 2 < laserNxyz.size) laserNxyz[b + 2] else 1f
                 chunk.putFloat(nx); chunk.putFloat(ny); chunk.putFloat(nz)
                 chunk.put(laserRgb[b]); chunk.put(laserRgb[b + 1]); chunk.put(laserRgb[b + 2])
-                chunk.putFloat(4.5f)
+                chunk.putFloat(if (i < laserWeights.size) laserWeights[i] else 4.5f)
             }
             for (i in 0 until dense.count) {
                 flushIfNeeded()
@@ -4083,7 +4876,7 @@ object LaserMvsFusion {
                 chunk.putFloat(dense.xyzNxyz[fo] * s); chunk.putFloat(dense.xyzNxyz[fo + 1] * s); chunk.putFloat(dense.xyzNxyz[fo + 2] * s)
                 chunk.putFloat(dense.xyzNxyz[fo + 3]); chunk.putFloat(dense.xyzNxyz[fo + 4]); chunk.putFloat(dense.xyzNxyz[fo + 5])
                 chunk.put(dense.rgb[co]); chunk.put(dense.rgb[co + 1]); chunk.put(dense.rgb[co + 2])
-                chunk.putFloat(2.5f)
+                chunk.putFloat(mvsWeight)
             }
             if (splatSurfels != null) {
                 for (i in 0 until nSplat) {
@@ -4092,7 +4885,7 @@ object LaserMvsFusion {
                     chunk.putFloat(splatSurfels.xyzNxyz[fo] * s); chunk.putFloat(splatSurfels.xyzNxyz[fo + 1] * s); chunk.putFloat(splatSurfels.xyzNxyz[fo + 2] * s)
                     chunk.putFloat(splatSurfels.xyzNxyz[fo + 3]); chunk.putFloat(splatSurfels.xyzNxyz[fo + 4]); chunk.putFloat(splatSurfels.xyzNxyz[fo + 5])
                     chunk.put(splatSurfels.rgb[co]); chunk.put(splatSurfels.rgb[co + 1]); chunk.put(splatSurfels.rgb[co + 2])
-                    chunk.putFloat(1.0f)
+                    chunk.putFloat(splatWeight)
                 }
             }
             if (chunk.position() > 0) os.write(chunk.array(), 0, chunk.position())

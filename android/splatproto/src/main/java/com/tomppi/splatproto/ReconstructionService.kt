@@ -92,13 +92,21 @@ class ReconstructionService : Service() {
                     sharpVal, smearVal,
                 ).copyInto(motion, k * 12)
             }
+            val vioGlobalBaVerified = runCatching {
+                val repFile = File(scan.dir, "vio_loop_report.json")
+                if (repFile.isFile) {
+                    val obj = org.json.JSONObject(repFile.readText())
+                    obj.optBoolean("used_global_6dof_ba", false) || obj.optBoolean("used_laser_p2pl", false)
+                } else false
+            }.getOrDefault(false)
             val imageVio = DoubleArray(imgs.size * 16)
             val imageVioFlags = IntArray(imgs.size)
             imgs.forEachIndexed { k, im ->
                 val vp = im.vioPose
                 if (vp != null && vp.size == 16 && vp.all { it.isFinite() }) {
                     vp.copyInto(imageVio, k * 16)
-                    imageVioFlags[k] = 1
+                    // Bit 0 = hasVio, Bit 1 = poses already globally bundle-adjusted (HTP FP16 BA / Laser P2Pl)
+                    imageVioFlags[k] = if (vioGlobalBaVerified) 3 else 1
                 }
             }
             val wantNeural = nativeOptions.size <= PipelineSettings.OPT_FEATURE_MODE ||

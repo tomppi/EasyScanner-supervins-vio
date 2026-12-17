@@ -112,6 +112,40 @@ target_include_directories(supervins_core PRIVATE
 )
 target_link_libraries(supervins_core PUBLIC poselib_vio)
 
+# ---------------- Vulkan 1.1 Compute Shaders (VkComputeHub: MNN64 + ZNCC) ----------------
+set(VK_GLSLC "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64/glslc")
+set(VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+set(VK_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${VK_GENERATED_DIR}")
+set(VK_EMBED_PY "${CMAKE_CURRENT_SOURCE_DIR}/../../../../splatproto/src/main/cpp/embed_spirv.py")
+
+function(embed_vk_compute_shader name out_var)
+  set(spv "${VK_GENERATED_DIR}/${name}.spv")
+  set(hdr "${VK_GENERATED_DIR}/${name}_spv.h")
+  add_custom_command(
+    OUTPUT "${hdr}"
+    COMMAND "${VK_GLSLC}" -O --target-env=vulkan1.1 "${VK_SHADER_DIR}/${name}.comp" -o "${spv}"
+    COMMAND python3 "${VK_EMBED_PY}" "${spv}" "${hdr}" "${name}_spv"
+    DEPENDS "${VK_SHADER_DIR}/${name}.comp" "${VK_EMBED_PY}"
+    COMMENT "Compiling and embedding Vulkan 1.1 compute shader ${name}"
+    VERBATIM
+  )
+  set(${out_var} "${hdr}" PARENT_SCOPE)
+endfunction()
+
+embed_vk_compute_shader(mnn64_batch MNN64_BATCH_SPV_HDR)
+embed_vk_compute_shader(mnn128_batch MNN128_BATCH_SPV_HDR)
+embed_vk_compute_shader(zncc_batch ZNCC_BATCH_SPV_HDR)
+embed_vk_compute_shader(stereo_rect_pyr STEREO_RECT_PYR_SPV_HDR)
+embed_vk_compute_shader(pyr_down PYR_DOWN_SPV_HDR)
+add_custom_target(vk_compute_shaders DEPENDS
+  "${MNN64_BATCH_SPV_HDR}"
+  "${MNN128_BATCH_SPV_HDR}"
+  "${ZNCC_BATCH_SPV_HDR}"
+  "${STEREO_RECT_PYR_SPV_HDR}"
+  "${PYR_DOWN_SPV_HDR}"
+)
+
 file(GLOB DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/*.cpp)
 list(APPEND DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/dbow3/quicklz.c PROPERTIES LANGUAGE C)
@@ -125,8 +159,11 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/rig_calib_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/raco_tflite.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/offline_raco_aliked_lg.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fastsam_tflite.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vk_compute_hub.cpp
 )
+add_dependencies(supervins_jni vk_compute_shaders)
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(supervins_jni PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(supervins_jni PRIVATE
@@ -138,6 +175,7 @@ target_compile_options(supervins_jni PRIVATE
 )
 target_include_directories(supervins_jni PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${VK_GENERATED_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/tflite_headers
   ${CMAKE_CURRENT_SOURCE_DIR}/qnn_tflite
   ${CMAKE_CURRENT_SOURCE_DIR}/dbow3
@@ -167,6 +205,7 @@ target_link_libraries(supervins_jni
   lgtflite
   ${TFLITE_LIB}
   ${QNN_DELEGATE_LIB}
+  vulkan
   log
   android
   dl

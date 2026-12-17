@@ -647,7 +647,30 @@ public:
     }
 
     bool reconstruct() {
-        // Always try loop-closed incremental visual SfM first so multi-pass orbits snap together
+        // When poses were already globally bundle-adjusted by EasyScanner's offline HTP FP16
+        // RaCo + ALIKED + LightGlue+ + Full-Scan Laser Depth (+ Cross-Sweep Laser P2Pl) solver,
+        // seed directly from those metric 6-DoF poses with tight 8 mm priors so Pass-1 photos
+        // and Pass-2 laser sweeps remain locked in one unified sub-millimetre metric frame!
+        if (vioGlobalBaReady()) {
+            if (reconstructFromVio(/*priorSigmaM=*/0.008)) {
+                usedVio_ = true;
+                return true;
+            }
+            // Reset cleanly before falling back to from-scratch incremental SfM.
+            for (auto& im : s_.images) {
+                im.registered = false;
+                im.rs = false;
+                im.omega = {0, 0, 0};
+                im.velocity = {0, 0, 0};
+            }
+            s_.points.clear();
+            for (auto& tr : s_.tracks) tr.point = -1;
+            s_.cameras = s_.priors;
+            for (auto& im : s_.images) {
+                undistortKeypoints(imageCamera(s_, im), im.pixels, im.normalized);
+            }
+        }
+        // Otherwise try loop-closed incremental visual SfM first so multi-pass orbits snap together
         // via PnP + global BA instead of baking raw VIO drift into double surfaces.
         const bool imageOk = reconstructImageSfm();
         const int vioCount = [&]() {
@@ -826,10 +849,17 @@ public:
         return withPose * 5 >= int(s_.images.size()) * 4;
     }
 
+    bool vioGlobalBaReady() const {
+        if (s_.images.size() < 3) return false;
+        int withVerified = 0;
+        for (const auto& im : s_.images) if (im.input.hasVio && im.input.vioGlobalBaVerified) ++withVerified;
+        return withVerified * 5 >= int(s_.images.size()) * 4;
+    }
+
     /// VIO poses are already in one metric world frame, so no incremental bootstrap is needed:
     /// seed every camera with its SuperVINS pose, triangulate the matched tracks, and run
     /// metric-scale-preserving bundle adjustment to reach sub-pixel accuracy for 3DGS.
-    bool reconstructFromVio() {
+    bool reconstructFromVio(double priorSigmaM = 0.03) {
         order_.clear();
         for (size_t i = 0; i < s_.images.size(); ++i) {
             Image& im = s_.images[i];
@@ -880,11 +910,11 @@ public:
         int activeVioPriors = 0;
         const auto directVioPriors = vioHasSpatialMotion(s_) ? buildDirectMetricVioPriors() : std::vector<VioPosePrior>{};
         const auto* vpPtr = directVioPriors.empty() ? nullptr : &directVioPriors;
-        globalBA(false, 12, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, 0.03, &activeVioPriors);
+        globalBA(false, 12, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, priorSigmaM, &activeVioPriors);
         filterPoints(true);
         for (size_t k = 0; k < s_.tracks.size(); ++k) triangulateTrack(s_, int(k));
         estimateMotion();
-        const double baRms = globalBA(registered() >= 8, 15, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, 0.03, &activeVioPriors);
+        const double baRms = globalBA(registered() >= 8, 15, /*rigidMarkers=*/true, &rigidMarkers, vpPtr, priorSigmaM, &activeVioPriors);
         filterPoints(true);
         int validAfter = 0;
         for (const auto& p : s_.points) validAfter += p.valid;

@@ -387,32 +387,24 @@ class FocusIntrinsicsModel(
             val fx = (c.fxAtMean + slopeFx * ddMean).coerceAtLeast(100.0)
             val fy = (c.fyAtMean + slopeFy * ddMean).coerceAtLeast(100.0)
             if (knots.size < 2) {
+                val ddCenter = d.coerceIn(c.dMin, c.dMax) - c.dMean
                 return doubleArrayOf(
                     fx,
                     fy,
-                    c.cxAtMean + c.cxPx960PerD * ddMean,
-                    c.cyAtMean + c.cyPx720PerD * ddMean,
+                    c.cxAtMean + c.cxPx960PerD * ddCenter,
+                    c.cyAtMean + c.cyPx720PerD * ddCenter,
                 )
             }
             val first = knots.first()
             if (d <= first.focusDiopters) {
-                val dd = d - first.focusDiopters
-                return doubleArrayOf(
-                    fx,
-                    fy,
-                    first.cx + c.cxPx960PerD * dd,
-                    first.cy + c.cyPx720PerD * dd,
-                )
+                // Clamp VCM principal-point shift at calibrated [dMin, dMax] stops: physical VCM
+                // lens rails bend non-monotonically and hit mechanical stops outside the calibrated
+                // range, whereas focal breathing (fx, fy) remains linear in diopters.
+                return doubleArrayOf(fx, fy, first.cx, first.cy)
             }
             val last = knots.last()
             if (d >= last.focusDiopters) {
-                val dd = d - last.focusDiopters
-                return doubleArrayOf(
-                    fx,
-                    fy,
-                    last.cx + c.cxPx960PerD * dd,
-                    last.cy + c.cyPx720PerD * dd,
-                )
+                return doubleArrayOf(fx, fy, last.cx, last.cy)
             }
             for (i in 0 until knots.size - 1) {
                 val a = knots[i]

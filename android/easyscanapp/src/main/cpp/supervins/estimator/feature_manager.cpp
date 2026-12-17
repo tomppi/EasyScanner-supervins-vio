@@ -396,41 +396,182 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
         if (it_per_id.estimated_depth > 0)
             continue;
 
-        if(STEREO && it_per_id.hasStereoObservation())
+        if (STEREO && it_per_id.hasStereoObservation())
         {
-            int stereo_obs_idx = -1;
-            for (int k = 0; k < (int)it_per_id.feature_per_frame.size(); ++k)
-            {
-                if (it_per_id.feature_per_frame[k].is_stereo)
-                {
-                    stereo_obs_idx = k;
-                    break;
-                }
-            }
-            const int imu_s = it_per_id.start_frame + stereo_obs_idx;
             const int imu_host = it_per_id.start_frame;
-            if (imu_s >= 0 && imu_s < n_win && imu_host >= 0 && imu_host < n_win)
+            const int n_obs = static_cast<int>(it_per_id.feature_per_frame.size());
+            if (imu_host >= 0 && imu_host < n_win && n_obs >= 1)
             {
-                Eigen::Matrix<double, 3, 4> leftPose;
-                leftPose.leftCols<3>() = R_cw0[imu_s];
-                leftPose.rightCols<1>() = t_cw0[imu_s];
+                constexpr int kMaxViews = 2 * kMaxWin;
+                using MultiSvdMat = Eigen::Matrix<double, Eigen::Dynamic, 4, Eigen::ColMajor, 2 * kMaxViews, 4>;
 
-                Eigen::Matrix<double, 3, 4> rightPose;
-                rightPose.leftCols<3>() = R_cw1[imu_s];
-                rightPose.rightCols<1>() = t_cw1[imu_s];
+                Eigen::Matrix<double, 3, 4> view_P[kMaxViews];
+                Eigen::Vector2d view_xy[kMaxViews];
+                int stereo_ks[kMaxWin];
+                int n_views = 0;
+                int n_stereo = 0;
+                const bool apply_rs = (n_obs > 1 && ROLLING_SHUTTER && std::isfinite(td));
 
-                Eigen::Vector2d point0 = it_per_id.feature_per_frame[stereo_obs_idx].point.head(2);
-                Eigen::Vector2d point1 = it_per_id.feature_per_frame[stereo_obs_idx].pointRight.head(2);
-                Eigen::Vector3d point3d;
-                triangulatePoint(leftPose, rightPose, point0, point1, point3d);
-
-                // Transform triangulated 3D world point back into start_frame's cam0 so estimated_depth
-                // is always parameterized in the host frame (start_frame).
-                Eigen::Vector3d hostPoint = R_cw0[imu_host] * (point3d - t_wc0[imu_host]);
-                double depth = hostPoint.z();
-                if (std::isfinite(depth) && depth > 0.08 && depth < 20.0)
+                // Collect ALL valid left (cam0) and right (cam1) observations across the window
+                // expressed in the host cam0 coordinate frame for well-conditioned multi-view DLT/SVD.
+                for (int k = 0; k < n_obs; ++k)
                 {
-                    it_per_id.estimated_depth = depth;
+                    const int imu_j = imu_host + k;
+                    if (imu_j < 0 || imu_j >= n_win)
+                        break;
+                    const FeaturePerFrame &fk = it_per_id.feature_per_frame[k];
+                    const double dt_rs = (apply_rs && std::isfinite(fk.cur_td)) ? (td - fk.cur_td) : 0.0;
+
+                    // Left camera observation (cam0 at imu_j)
+                    Eigen::Vector3d pt_l = fk.point;
+                    if (dt_rs != 0.0 && fk.velocity.allFinite())
+                    {
+                        pt_l.x() -= dt_rs * fk.velocity.x();
+                        pt_l.y() -= dt_rs * fk.velocity.y();
+                    }
+                    if (pt_l.allFinite() && std::fabs(pt_l.z()) > 1e-6 && n_views < kMaxViews)
+                    {
+                        Eigen::Matrix<double, 3, 4> P0;
+                        if (imu_j == imu_host)
+                        {
+                            P0.leftCols<3>().setIdentity();
+                            P0.rightCols<1>().setZero();
+                        }
+                        else
+                        {
+                            P0.leftCols<3>() = R_cw0[imu_j] * R_wc0[imu_host];
+                            P0.rightCols<1>() = R_cw0[imu_j] * (t_wc0[imu_host] - t_wc0[imu_j]);
+                        }
+                        view_P[n_views] = P0;
+                        view_xy[n_views] = Eigen::Vector2d(pt_l.x() / pt_l.z(), pt_l.y() / pt_l.z());
+                        ++n_views;
+                    }
+
+                    // Right camera observation (cam1 at imu_j, when stereo-matched)
+                    if (fk.is_stereo)
+                    {
+                        if (n_stereo < kMaxWin)
+                            stereo_ks[n_stereo++] = k;
+                        Eigen::Vector3d pt_r = fk.pointRight;
+                        if (dt_rs != 0.0 && fk.velocityRight.allFinite())
+                        {
+                            pt_r.x() -= dt_rs * fk.velocityRight.x();
+                            pt_r.y() -= dt_rs * fk.velocityRight.y();
+                        }
+                        if (pt_r.allFinite() && std::fabs(pt_r.z()) > 1e-6 && n_views < kMaxViews)
+                        {
+                            Eigen::Matrix<double, 3, 4> P1;
+                            P1.leftCols<3>() = R_cw1[imu_j] * R_wc0[imu_host];
+                            P1.rightCols<1>() = R_cw1[imu_j] * (t_wc0[imu_host] - t_wc1[imu_j]);
+                            view_P[n_views] = P1;
+                            view_xy[n_views] = Eigen::Vector2d(pt_r.x() / pt_r.z(), pt_r.y() / pt_r.z());
+                            ++n_views;
+                        }
+                    }
+                }
+
+                const double focal_px = std::max(150.0, FOCAL_LENGTH);
+                constexpr double kMaxTriangReprojPx = 12.0;
+
+                // 1) Multi-view stereo+mono DLT/SVD triangulation across all window cameras.
+                if (n_views >= 2)
+                {
+                    MultiSvdMat svd_A(2 * n_views, 4);
+                    for (int vi = 0; vi < n_views; ++vi)
+                    {
+                        const Eigen::Vector3d f = Eigen::Vector3d(view_xy[vi].x(), view_xy[vi].y(), 1.0).normalized();
+                        svd_A.row(2 * vi + 0) = f[0] * view_P[vi].row(2) - f[2] * view_P[vi].row(0);
+                        svd_A.row(2 * vi + 1) = f[1] * view_P[vi].row(2) - f[2] * view_P[vi].row(1);
+                    }
+                    const Eigen::Vector4d svd_v =
+                        Eigen::JacobiSVD<MultiSvdMat>(svd_A, Eigen::ComputeFullV).matrixV().rightCols<1>();
+                    if (std::fabs(svd_v[3]) > 1e-9)
+                    {
+                        const Eigen::Vector3d p_host = svd_v.head<3>() / svd_v[3];
+                        const double depth = p_host.z();
+                        if (p_host.allFinite() && depth > 0.08 && depth < 20.0)
+                        {
+                            bool views_ok = true;
+                            double err_sq_sum = 0.0;
+                            for (int vi = 0; vi < n_views; ++vi)
+                            {
+                                const Eigen::Vector3d pc = view_P[vi].leftCols<3>() * p_host + view_P[vi].rightCols<1>();
+                                if (!pc.allFinite() || pc.z() <= 0.02)
+                                {
+                                    views_ok = false;
+                                    break;
+                                }
+                                const double e_px = std::hypot(
+                                    pc.x() / pc.z() - view_xy[vi].x(),
+                                    pc.y() / pc.z() - view_xy[vi].y()) * focal_px;
+                                if (!std::isfinite(e_px))
+                                {
+                                    views_ok = false;
+                                    break;
+                                }
+                                err_sq_sum += e_px * e_px;
+                            }
+                            if (views_ok)
+                            {
+                                const double rms_px = std::sqrt(err_sq_sum / static_cast<double>(n_views));
+                                if (std::isfinite(rms_px) && rms_px < kMaxTriangReprojPx)
+                                {
+                                    it_per_id.estimated_depth = depth;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2) Fallback: best single-stereo pair across the window (guards against an
+                //    unrefined intermediate pose or single outlier view during initialization).
+                double best_depth = -1.0;
+                double best_pair_rms = 1e9;
+                for (int si = 0; si < n_stereo; ++si)
+                {
+                    const int k = stereo_ks[si];
+                    const int imu_s = imu_host + k;
+                    if (imu_s < 0 || imu_s >= n_win)
+                        continue;
+
+                    Eigen::Matrix<double, 3, 4> leftPose;
+                    leftPose.leftCols<3>() = R_cw0[imu_s];
+                    leftPose.rightCols<1>() = t_cw0[imu_s];
+
+                    Eigen::Matrix<double, 3, 4> rightPose;
+                    rightPose.leftCols<3>() = R_cw1[imu_s];
+                    rightPose.rightCols<1>() = t_cw1[imu_s];
+
+                    Eigen::Vector2d point0 = it_per_id.feature_per_frame[k].point.head(2);
+                    Eigen::Vector2d point1 = it_per_id.feature_per_frame[k].pointRight.head(2);
+                    Eigen::Vector3d point3d;
+                    triangulatePoint(leftPose, rightPose, point0, point1, point3d);
+                    if (!point3d.allFinite())
+                        continue;
+
+                    const Eigen::Vector3d p_l = R_cw0[imu_s] * point3d + t_cw0[imu_s];
+                    const Eigen::Vector3d p_r = R_cw1[imu_s] * point3d + t_cw1[imu_s];
+                    if (!p_l.allFinite() || !p_r.allFinite() || p_l.z() <= 0.02 || p_r.z() <= 0.02)
+                        continue;
+
+                    const Eigen::Vector3d hostPoint = R_cw0[imu_host] * (point3d - t_wc0[imu_host]);
+                    const double depth = hostPoint.z();
+                    if (!std::isfinite(depth) || depth <= 0.08 || depth >= 20.0)
+                        continue;
+
+                    const double e_l = std::hypot(p_l.x() / p_l.z() - point0.x(), p_l.y() / p_l.z() - point0.y()) * focal_px;
+                    const double e_r = std::hypot(p_r.x() / p_r.z() - point1.x(), p_r.y() / p_r.z() - point1.y()) * focal_px;
+                    const double pair_rms = std::sqrt(0.5 * (e_l * e_l + e_r * e_r));
+                    if (std::isfinite(pair_rms) && pair_rms < kMaxTriangReprojPx && pair_rms < best_pair_rms)
+                    {
+                        best_pair_rms = pair_rms;
+                        best_depth = depth;
+                    }
+                }
+                if (best_depth > 0.0)
+                {
+                    it_per_id.estimated_depth = best_depth;
                     continue;
                 }
             }

@@ -22,8 +22,8 @@
 using namespace std;
 
 extern double FOCAL_LENGTH;
-const int WINDOW_SIZE = 10;
-const int NUM_OF_F = 4500;
+const int WINDOW_SIZE = 15;
+const int NUM_OF_F = 6000;
 //#define UNIT_SPHERE_ERROR
 
 extern double INIT_DEPTH;

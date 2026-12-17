@@ -1,0 +1,395 @@
+#version 450
+
+// Bit-exact Vulkan Compute Pass 1a for EasyScanner `laser.rs`:
+//   - Tiled shared-memory chroma pre-pass (512 px / 256 chroma cols per tile):
+//     1x global UV load & 1x candidate classification per chroma sample (4x less work).
+//   - Deferred Y luma load: skipped completely when chroma fast-rejects all 4 pixels.
+//   - Exact 16-bit Q8.8 fixed-point JFIF YUV->RGB + OpenCV HSV-equivalent laser response
+//     (packed 2x u16 per u32, 0..65280 -> 256x finer sub-pixel precision than u8).
+//   - Per-row dirty span [dirty_lo, dirty_hi) + leftmost max (best_v_q8, best_x).
+//   - 256-bin shared-memory histogram indexed by (resp_q8 >> 8), merged only for non-zero bins.
+//   - ZERO global column atomics: column stats are reduced cleanly by `laser_col_reduce.comp`.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // 0 = (U, V) byte order (NV12 / packed), 1 = (V, U) byte order (NV21)
+    uint is_red;        // 1 = Red / Auto, 0 = Green
+    uint min_sat;
+    uint red_cut4;      // 902*4 or 896*4
+    uint grn_v_cut4;    // 126*4 or 128*4
+    uint grn_s_cut4;    // 380*4 or 384*4
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
+
+// Tile chroma cache: 256 chroma columns + 1 left halo + 1 right halo = 258 entries.
+// Packed per chroma sample: bits [0..10] = u4 (0..1020), [11..21] = v4 (0..1020), [24..31] = cand (0..255).
+shared uint s_chroma[258];
+shared uint s_dirty_lo[128];
+shared uint s_dirty_hi[128];
+shared uint s_best_packed[128];
+shared uint s_hist[256];
+
+uint pack_chroma_sample(uint u0, uint v0, uint u1, uint v1) {
+    uint u4 = 3u * u0 + u1;
+    uint v4 = 3u * v0 + v1;
+
+    uint cand;
+    if (pc.is_red != 0u) {
+        if (6u * v4 + u4 <= pc.red_cut4) {
+            cand = 0u;
+        } else {
+            int cb4 = int(u4) - 512;
+            int cr4 = int(v4) - 512;
+            if (2907 * cr4 + 4058 * cb4 <= -20480 && 183 * cr4 + 542 * cb4 <= -4096) {
+                int yc = (((-454 * cb4 + 1023) >> 10) + 2);
+                cand = uint(clamp(yc, 1, 254));
+            } else {
+                cand = 255u;
+            }
+        }
+    } else {
+        cand = (v4 < pc.grn_v_cut4 || 2u * v4 + u4 < pc.grn_s_cut4) ? 255u : 0u;
+    }
+    return u4 | (v4 << 11) | (cand << 24);
+}
+
+uint load_packed_chroma(uint rcy0, uint rcy1, uint cx) {
+    uint widx = cx >> 1;
+    uint shift = (cx & 1u) << 4;
+    uint p0 = (uv_u32[rcy0 * pc.uv_stride_u32 + widx] >> shift) & 0xFFFFu;
+    uint p1 = (uv_u32[rcy1 * pc.uv_stride_u32 + widx] >> shift) & 0xFFFFu;
+    uint b00 = p0 & 0xFFu;
+    uint b01 = (p0 >> 8) & 0xFFu;
+    uint b10 = p1 & 0xFFu;
+    uint b11 = (p1 >> 8) & 0xFFu;
+    bool swap_uv = (pc.uv_swap & 1u) != 0u;
+    uint u0 = swap_uv ? b01 : b00;
+    uint v0 = swap_uv ? b00 : b01;
+    uint u1 = swap_uv ? b11 : b10;
+    uint v1 = swap_uv ? b10 : b11;
+    return pack_chroma_sample(u0, v0, u1, v1);
+}
+
+uint eval_pixel(uint yv_u8, uint u16_u, uint v16_u) {
+    int cb = int(u16_u) - 2048;
+    int cr = int(v16_u) - 2048;
+    int ar = (359 * cr + 8) >> 4;
+    int ag = -((88 * cb + 183 * cr + 8) >> 4);
+    int ab = (454 * cb + 8) >> 4;
+
+    int yv = int(yv_u8) << 8;
+    int r = clamp(yv + ar, 0, 65280);
+    int g = clamp(yv + ag, 0, 65280);
+    int b = clamp(yv + ab, 0, 65280);
+
+    int mx = max(r, max(g, b));
+    int mn = min(r, min(g, b));
+    int c = mx - mn;
+    int ms = int(pc.min_sat);
+    int eff_sat;
+    if (ms <= 22 || mx <= 42240) {
+        eff_sat = ms;
+    } else if (mx >= 61440) {
+        eff_sat = 22;
+    } else {
+        eff_sat = ms - ((ms - 22) * ((mx - 42240) >> 8)) / 75;
+    }
+    if (c == 0 || (eff_sat > 0 && 510 * c < (2 * eff_sat - 1) * mx)) {
+        return 0u;
+    }
+    bool ok;
+    if (pc.is_red != 0u) {
+        if (r == mx) {
+            if (g >= b) {
+                ok = (60 * (g - b) < 18 * c);
+            } else {
+                ok = (r >= 42240) || (10 * (r - b) >= 3 * c);
+            }
+        } else {
+            ok = false;
+        }
+    } else {
+        if (r == mx) {
+            ok = false;
+        } else if (g == mx) {
+            ok = (60 * (b - r) >= -41 * c);
+        } else if (g >= 51200 && b >= 58880 && g > r + 10240) {
+            ok = (60 * (r - g) < -42 * c);
+        } else {
+            ok = (60 * (r - g) < -48 * c);
+        }
+    }
+    return ok ? uint(c) : 0u;
+}
+
+uint compute_one_pixel(uint yv_u8, uint pk_cur, uint pk_nbr, bool check_warm) {
+    uint c_cur = pk_cur >> 24;
+    uint c_nbr = pk_nbr >> 24;
+    if ((c_cur | c_nbr) == 0u) {
+        return 0u;
+    }
+    if (check_warm && c_cur > 0u && c_cur < 255u && c_nbr > 0u && c_nbr < 255u && yv_u8 >= max(c_cur, c_nbr)) {
+        return 0u;
+    }
+    uint u16 = 3u * (pk_cur & 0x7FFu) + (pk_nbr & 0x7FFu);
+    uint v16 = 3u * ((pk_cur >> 11) & 0x7FFu) + ((pk_nbr >> 11) & 0x7FFu);
+    return eval_pixel(yv_u8, u16, v16);
+}
+
+void main() {
+    uint ry = gl_WorkGroupID.y;
+    if (ry >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint y = pc.y0 + ry;
+
+    uvec2 span = roi_spans[ry];
+    uint sx0 = min(span.x, pc.w);
+    uint sx1 = min(span.y, pc.w);
+    if (sx1 <= sx0) {
+        if (tid == 0u) {
+            row_meta[ry] = uvec4(pc.w, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    s_hist[tid] = 0u;
+    s_hist[tid + 128u] = 0u;
+
+    uint cy = min(y >> 1, pc.ch - 1u);
+    uint cyn = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : min(cy + 1u, pc.ch - 1u);
+    uint rcy0 = cy - pc.cy_lo;
+    uint rcy1 = cyn - pc.cy_lo;
+
+    uint y_row_base = ry * pc.y_stride_u32;
+    uint resp_row_base = ry * pc.resp_stride_u32;
+
+    uint t_dirty_lo = pc.w;
+    uint t_dirty_hi = 0u;
+    uint t_best_packed = 0u;
+
+    uint word_lo = sx0 >> 2;
+    uint word_hi = (sx1 + 3u) >> 2;
+    uint two_cw = pc.cw << 1;
+
+    // Process 128 words = 512 pixels = 256 chroma columns per tile using shared chroma cache.
+    uint uv_row0 = rcy0 * pc.uv_stride_u32;
+    uint uv_row1 = rcy1 * pc.uv_stride_u32;
+    for (uint tile_w0 = word_lo; tile_w0 < word_hi; tile_w0 += 128u) {
+        // Tile covers chroma columns [base_cx .. base_cx + 255] plus 1 left & 1 right halo.
+        // Each thread reads ONE coalesced uint per chroma row = 2 adjacent chroma samples!
+        uint base_cx = tile_w0 << 1;
+        uint cx_pair = base_cx + (tid << 1);
+        if (cx_pair + 1u < pc.cw) {
+            uint widx = cx_pair >> 1;
+            uint w0 = uv_u32[uv_row0 + widx];
+            uint w1 = uv_u32[uv_row1 + widx];
+            uint a00 = w0 & 0xFFu;
+            uint a01 = (w0 >> 8) & 0xFFu;
+            uint a10 = w1 & 0xFFu;
+            uint a11 = (w1 >> 8) & 0xFFu;
+            bool swap_uv = (pc.uv_swap & 1u) != 0u;
+            uint u0a = swap_uv ? a01 : a00;
+            uint v0a = swap_uv ? a00 : a01;
+            uint u1a = swap_uv ? a11 : a10;
+            uint v1a = swap_uv ? a10 : a11;
+            s_chroma[(tid << 1) + 1u] = pack_chroma_sample(u0a, v0a, u1a, v1a);
+
+            uint b00 = (w0 >> 16) & 0xFFu;
+            uint b01 = (w0 >> 24) & 0xFFu;
+            uint b10 = (w1 >> 16) & 0xFFu;
+            uint b11 = (w1 >> 24) & 0xFFu;
+            uint u0b = swap_uv ? b01 : b00;
+            uint v0b = swap_uv ? b00 : b01;
+            uint u1b = swap_uv ? b11 : b10;
+            uint v1b = swap_uv ? b10 : b11;
+            s_chroma[(tid << 1) + 2u] = pack_chroma_sample(u0b, v0b, u1b, v1b);
+        } else {
+            uint pk_last = load_packed_chroma(rcy0, rcy1, pc.cw - 1u);
+            s_chroma[(tid << 1) + 1u] = pk_last;
+            s_chroma[(tid << 1) + 2u] = pk_last;
+        }
+        if (tid == 0u) {
+            uint cx_left = (base_cx > 0u) ? min(base_cx - 1u, pc.cw - 1u) : 0u;
+            s_chroma[0u] = load_packed_chroma(rcy0, rcy1, cx_left);
+        } else if (tid == 1u) {
+            uint cx_right = min(base_cx + 256u, pc.cw - 1u);
+            s_chroma[257u] = load_packed_chroma(rcy0, rcy1, cx_right);
+        }
+        barrier();
+
+        uint wi = tile_w0 + tid;
+        if (wi < word_hi) {
+            // In s_chroma: index (2*tid + 1) corresponds to chroma col (base_cx + 2*tid) clamped to cw-1.
+            uint s_idx = (tid << 1) + 1u;
+            uint pk_l = s_chroma[s_idx - 1u];
+            uint pk_0 = s_chroma[s_idx];
+            uint pk_1 = s_chroma[s_idx + 1u];
+            uint pk_r = s_chroma[s_idx + 2u];
+
+            uint packed0 = 0u;
+            uint packed1 = 0u;
+            uint xbase = wi << 2;
+            if ((((pk_0 | pk_1 | pk_l | pk_r) >> 24) != 0u) || (xbase + 3u >= two_cw)) {
+                uint yword = y_u32[y_row_base + wi];
+
+                // Pixel 0 (even)
+                uint x0 = xbase;
+                if (x0 >= sx0 && x0 < sx1) {
+                    uint yv = yword & 0xFFu;
+                    uint v;
+                    if (x0 < two_cw) {
+                        v = compute_one_pixel(yv, pk_0, pk_l, true);
+                    } else {
+                        uint cx_last = pc.cw - 1u;
+                        uint pk_last = load_packed_chroma(rcy0, rcy1, cx_last);
+                        uint pk_nx = (cx_last > 0u) ? load_packed_chroma(rcy0, rcy1, cx_last - 1u) : pk_last;
+                        v = compute_one_pixel(yv, pk_last, pk_nx, false);
+                    }
+                    if (v != 0u) {
+                        packed0 |= v;
+                        t_dirty_lo = min(t_dirty_lo, x0);
+                        t_dirty_hi = max(t_dirty_hi, x0 + 1u);
+                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x0));
+                        atomicAdd(s_hist[v >> 8], 1u);
+                    }
+                }
+
+                // Pixel 1 (odd)
+                uint x1 = xbase + 1u;
+                if (x1 >= sx0 && x1 < sx1) {
+                    uint yv = (yword >> 8) & 0xFFu;
+                    uint v;
+                    if (x1 < two_cw) {
+                        v = compute_one_pixel(yv, pk_0, pk_1, true);
+                    } else {
+                        uint pk_last = load_packed_chroma(rcy0, rcy1, pc.cw - 1u);
+                        v = compute_one_pixel(yv, pk_last, pk_last, false);
+                    }
+                    if (v != 0u) {
+                        packed0 |= (v << 16);
+                        t_dirty_lo = min(t_dirty_lo, x1);
+                        t_dirty_hi = max(t_dirty_hi, x1 + 1u);
+                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x1));
+                        atomicAdd(s_hist[v >> 8], 1u);
+                    }
+                }
+
+                // Pixel 2 (even)
+                uint x2 = xbase + 2u;
+                if (x2 >= sx0 && x2 < sx1) {
+                    uint yv = (yword >> 16) & 0xFFu;
+                    uint v;
+                    if (x2 < two_cw) {
+                        v = compute_one_pixel(yv, pk_1, pk_0, true);
+                    } else {
+                        uint cx_last = pc.cw - 1u;
+                        uint pk_last = load_packed_chroma(rcy0, rcy1, cx_last);
+                        uint pk_nx = (cx_last > 0u) ? load_packed_chroma(rcy0, rcy1, cx_last - 1u) : pk_last;
+                        v = compute_one_pixel(yv, pk_last, pk_nx, false);
+                    }
+                    if (v != 0u) {
+                        packed1 |= v;
+                        t_dirty_lo = min(t_dirty_lo, x2);
+                        t_dirty_hi = max(t_dirty_hi, x2 + 1u);
+                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x2));
+                        atomicAdd(s_hist[v >> 8], 1u);
+                    }
+                }
+
+                // Pixel 3 (odd)
+                uint x3 = xbase + 3u;
+                if (x3 >= sx0 && x3 < sx1) {
+                    uint yv = (yword >> 24) & 0xFFu;
+                    uint v;
+                    if (x3 < two_cw) {
+                        v = compute_one_pixel(yv, pk_1, pk_r, true);
+                    } else {
+                        uint pk_last = load_packed_chroma(rcy0, rcy1, pc.cw - 1u);
+                        v = compute_one_pixel(yv, pk_last, pk_last, false);
+                    }
+                    if (v != 0u) {
+                        packed1 |= (v << 16);
+                        t_dirty_lo = min(t_dirty_lo, x3);
+                        t_dirty_hi = max(t_dirty_hi, x3 + 1u);
+                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x3));
+                        atomicAdd(s_hist[v >> 8], 1u);
+                    }
+                }
+            }
+
+            uint rwi = wi << 1;
+            resp_u32[resp_row_base + rwi] = packed0;
+            if (rwi + 1u < pc.resp_stride_u32) {
+                resp_u32[resp_row_base + rwi + 1u] = packed1;
+            }
+        }
+        barrier();
+    }
+
+    s_dirty_lo[tid] = t_dirty_lo;
+    s_dirty_hi[tid] = t_dirty_hi;
+    s_best_packed[tid] = t_best_packed;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            s_dirty_lo[tid] = min(s_dirty_lo[tid], s_dirty_lo[tid + stride]);
+            s_dirty_hi[tid] = max(s_dirty_hi[tid], s_dirty_hi[tid + stride]);
+            s_best_packed[tid] = max(s_best_packed[tid], s_best_packed[tid + stride]);
+        }
+        barrier();
+    }
+
+    uint row_best = s_best_packed[0];
+    if (tid == 0u) {
+        uint bv = row_best >> 16;
+        uint bx = (bv > 0u) ? (0xFFFFu - (row_best & 0xFFFFu)) : 0u;
+        row_meta[ry] = uvec4(s_dirty_lo[0], s_dirty_hi[0], bv, bx);
+    }
+
+    if (row_best != 0u) {
+        uint h0 = s_hist[tid];
+        if (h0 != 0u) {
+            atomicAdd(g_hist[tid], h0);
+        }
+        uint h1 = s_hist[tid + 128u];
+        if (h1 != 0u) {
+            atomicAdd(g_hist[tid + 128u], h1);
+        }
+    }
+}

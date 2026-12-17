@@ -322,4 +322,191 @@ class SplatCaptureV2Test {
         assertTrue(img0.getBoolean("ae_locked"))
         assertEquals("lucky_yuv", img0.getString("capture_source"))
     }
+
+    @Test
+    fun onePixelLaplacianDetectsFine2PxTextureAndSubtleBlurWithoutAliasing() {
+        val w = 160
+        val h = 120
+        val stride = w + 32 // padded rowStride to test non-tight Y planes
+        val sharpPadded = ByteArray(h * stride)
+        val sharpTight = ByteArray(w * h)
+        // 2-px checkerboard: the old aliased +-4 px stencil scored 0.0 on this pattern!
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = if (((x / 2) + (y / 2)) % 2 == 0) 220.toByte() else 30.toByte()
+                sharpTight[y * w + x] = v
+                sharpPadded[y * stride + x] = v
+            }
+        }
+        // Subtle 1-px radius (3x3 box) blur
+        val blurPadded = ByteArray(h * stride)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var acc = 0
+                var cnt = 0
+                for (dy in -1..1) {
+                    val yy = (y + dy).coerceIn(0, h - 1)
+                    for (dx in -1..1) {
+                        val xx = (x + dx).coerceIn(0, w - 1)
+                        acc += sharpTight[yy * w + xx].toInt() and 0xFF
+                        cnt++
+                    }
+                }
+                blurPadded[y * stride + x] = (acc / cnt).toByte()
+            }
+        }
+
+        val sharpBuf = java.nio.ByteBuffer.wrap(sharpPadded).apply { position(17) }
+        val blurBuf = java.nio.ByteBuffer.wrap(blurPadded)
+
+        val sBufSharp = SplatLuckyFrameSelector.computeYBufferSharpness(sharpBuf, w, h, stride)
+        val sPlaneSharp = SplatLuckyFrameSelector.computeYPlaneSharpness(sharpPadded, w, h, stride)
+        val sBufBlur = SplatLuckyFrameSelector.computeYBufferSharpness(blurBuf, w, h, stride)
+
+        assertEquals("computeYBufferSharpness must not mutate caller ByteBuffer position", 17, sharpBuf.position())
+        assertEquals("YBuffer and YPlane 1-px Laplacians must match bit-for-bit", sPlaneSharp, sBufSharp, 1e-4f)
+        assertTrue("2-px checkerboard must NOT alias to 0 (got $sBufSharp)", sBufSharp > 5000f)
+        assertTrue(
+            "1-px Laplacian must strongly separate crisp ($sBufSharp) from 1-px blurred ($sBufBlur)",
+            sBufSharp > sBufBlur * 4.0f,
+        )
+    }
+
+    @Test
+    fun bulkCopyYuvPlanesToNv21ProducesExactLayoutForSemiPlanarNv21Nv12AndPlanarI420() {
+        val w = 16
+        val h = 12
+        val uvW = w / 2
+        val uvH = h / 2
+
+        fun expectedY(x: Int, y: Int): Byte = ((y * 17 + x * 3) and 0xFF).toByte()
+        fun expectedU(cx: Int, cy: Int): Byte = ((10 + cy * 13 + cx * 5) and 0xFF).toByte()
+        fun expectedV(cx: Int, cy: Int): Byte = ((140 + cy * 11 + cx * 7) and 0xFF).toByte()
+
+        val expectedNv21 = ByteArray(w * h + w * h / 2)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                expectedNv21[y * w + x] = expectedY(x, y)
+            }
+        }
+        var p = w * h
+        for (cy in 0 until uvH) {
+            for (cx in 0 until uvW) {
+                expectedNv21[p++] = expectedV(cx, cy)
+                expectedNv21[p++] = expectedU(cx, cy)
+            }
+        }
+
+        // Padded Y buffer (rowStride = w + 8)
+        val yStride = w + 8
+        val yArr = ByteArray(h * yStride)
+        for (y in 0 until h) {
+            for (x in 0 until w) yArr[y * yStride + x] = expectedY(x, y)
+        }
+        val yBuf = java.nio.ByteBuffer.wrap(yArr)
+
+        // 1) Semi-planar NV12 shared UV backing buffer with padded rowStride and exact minimal limit
+        //    (verifies no U/V swap and no BufferUnderflowException on the final row!).
+        val uvStrideSemi = w + 6
+        val nv12Raw = ByteArray(uvH * uvStrideSemi)
+        for (cy in 0 until uvH) {
+            for (cx in 0 until uvW) {
+                nv12Raw[cy * uvStrideSemi + cx * 2] = expectedU(cx, cy)
+                nv12Raw[cy * uvStrideSemi + cx * 2 + 1] = expectedV(cx, cy)
+            }
+        }
+        val uSemiLen = (uvH - 1) * uvStrideSemi + (uvW - 1) * 2 + 1
+        val vSemiStart = 1
+        val vSemiLen = (uvH - 1) * uvStrideSemi + (uvW - 1) * 2 + 1
+        val uNv12Buf = java.nio.ByteBuffer.wrap(nv12Raw, 0, uSemiLen).slice()
+        val vNv12Buf = java.nio.ByteBuffer.wrap(nv12Raw, vSemiStart, vSemiLen).slice()
+        val scratch = ByteArray(expectedNv21.size)
+        val outNv12 = SplatLuckyFrameSelector.copyYuvPlanesToNv21(
+            w, h, yBuf, yStride, 1,
+            uNv12Buf, uvStrideSemi, 2,
+            vNv12Buf, uvStrideSemi, 2,
+            scratch,
+        )
+        assertTrue("Scratch buffer of exact size must be reused", outNv12 === scratch)
+        org.junit.Assert.assertArrayEquals("Semi-planar NV12 -> NV21 mismatch", expectedNv21, outNv12)
+
+        // 2) Semi-planar NV21 shared UV backing buffer (V at offset 0, U at offset 1)
+        val nv21Raw = ByteArray(uvH * uvStrideSemi)
+        for (cy in 0 until uvH) {
+            for (cx in 0 until uvW) {
+                nv21Raw[cy * uvStrideSemi + cx * 2] = expectedV(cx, cy)
+                nv21Raw[cy * uvStrideSemi + cx * 2 + 1] = expectedU(cx, cy)
+            }
+        }
+        val vNv21Buf = java.nio.ByteBuffer.wrap(nv21Raw, 0, vSemiLen).slice()
+        val uNv21Buf = java.nio.ByteBuffer.wrap(nv21Raw, 1, uSemiLen).slice()
+        val outNv21 = SplatLuckyFrameSelector.copyYuvPlanesToNv21(
+            w, h, yBuf, yStride, 1,
+            uNv21Buf, uvStrideSemi, 2,
+            vNv21Buf, uvStrideSemi, 2,
+            null,
+        )
+        org.junit.Assert.assertArrayEquals("Semi-planar NV21 -> NV21 mismatch", expectedNv21, outNv21)
+
+        // 3) Planar I420 (pixelStride = 1, padded rowStride = uvW + 4)
+        val uvStridePlanar = uvW + 4
+        val uPlanar = ByteArray(uvH * uvStridePlanar)
+        val vPlanar = ByteArray(uvH * uvStridePlanar)
+        for (cy in 0 until uvH) {
+            for (cx in 0 until uvW) {
+                uPlanar[cy * uvStridePlanar + cx] = expectedU(cx, cy)
+                vPlanar[cy * uvStridePlanar + cx] = expectedV(cx, cy)
+            }
+        }
+        val outPlanar = SplatLuckyFrameSelector.copyYuvPlanesToNv21(
+            w, h, yBuf, yStride, 1,
+            java.nio.ByteBuffer.wrap(uPlanar), uvStridePlanar, 1,
+            java.nio.ByteBuffer.wrap(vPlanar), uvStridePlanar, 1,
+            null,
+        )
+        org.junit.Assert.assertArrayEquals("Planar I420 -> NV21 mismatch", expectedNv21, outPlanar)
+    }
+
+    @Test
+    fun migratePhotosAndWriteManifestMovesStagedPreScanPhotosToTargetSession() {
+        val stageDir = kotlin.io.path.createTempDirectory("prescan-stage-test").toFile()
+        val targetDir = kotlin.io.path.createTempDirectory("20261217-143000").toFile()
+        try {
+            val session = SplatCaptureSession(stageDir, maxPhotos = 20)
+            val idPose = doubleArrayOf(
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.35,
+                0.0, 0.0, 0.0, 1.0,
+            )
+            for (k in 0 until 3) {
+                val still = Still(
+                    jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), k.toByte(), 0xFF.toByte(), 0xD9.toByte()),
+                    timestampNs = 1_000_000_000L + k * 500_000_000L,
+                    width = 1920,
+                    height = 1440,
+                    captureSource = "lucky_yuv",
+                )
+                assertNotNull(session.recordStill(still, idPose, floatArrayOf(0f, 0f, 0f)))
+            }
+            assertEquals(3, session.savedCount)
+
+            val manifest = session.migratePhotosAndWriteManifest(
+                targetDir = targetDir,
+                cameraId = "0",
+                mode = "fused",
+            )
+            assertTrue("Manifest must be written inside targetDir", manifest.isFile && manifest.parentFile == targetDir)
+            assertFalse("Temporary staging dir must be cleaned up after migration", stageDir.exists())
+            val movedPhotos = java.io.File(targetDir, "splat_photos").listFiles() ?: emptyArray()
+            assertEquals("All 3 staged Pre-Scan photos must migrate cleanly", 3, movedPhotos.size)
+            val json = manifest.readText()
+            assertTrue("Manifest must stamp targetDir name as session_id", json.contains("\"session_id\": \"${targetDir.name}\""))
+            assertTrue("Manifest must set mode=fused", json.contains("\"mode\": \"fused\""))
+            assertTrue("Manifest must record photo_count=3", json.contains("\"photo_count\": 3"))
+        } finally {
+            stageDir.deleteRecursively()
+            targetDir.deleteRecursively()
+        }
+    }
 }

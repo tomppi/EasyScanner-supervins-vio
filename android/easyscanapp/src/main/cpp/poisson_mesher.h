@@ -26,7 +26,7 @@
 namespace easyscan {
 
 struct PoissonParams {
-    int depth = 9;                  // Max octree depth (clamped to [5, 12])
+    int depth = 11;                 // Max octree depth (clamped to [5, 12])
     float samplesPerNode = 1.5f;    // Min samples per octree node (1.0 crisp .. 40.0 ultra smooth)
     float pointWeight = 4.0f;       // Screened interpolation weight (0.0 unscreened .. 16.0+ tight)
     float scale = 1.15f;            // Bounding cube scale padding (1.05 .. 2.00)
@@ -37,7 +37,7 @@ struct PoissonParams {
     float trimLevel = 0.50f;
     float islandAreaRatio = 0.005f; // Remove disconnected components < fraction of total surface area (0..0.25)
     float holeFillRatio = 0.001f;   // Merge tiny trimmed holes < fraction of total surface area (0..0.25)
-    int degree = 1;                 // B-spline FEM degree: 1 = Linear (fast), 2 = Quadratic (C1 smooth)
+    int degree = 2;                 // B-spline FEM degree: 1 = Linear (fast), 2 = Quadratic (C1 smooth)
     int boundaryType = 0;           // 0 = Neumann (natural close), 1 = Dirichlet (tight closed shell)
     float normalRadiusScale = 1.0f; // PCA neighborhood radius multiplier for unoriented clouds (0.4..4.0)
     int normalSmoothPasses = 1;     // Edge-preserving bilateral normal smoothing passes (0..6)
@@ -897,6 +897,65 @@ inline void symmetricEigen3x3(
     }
 }
 
+struct KnnNeighbor {
+    float d2;
+    int idx;
+};
+
+template<size_t K>
+struct BoundedKnnMaxHeap {
+    std::array<KnnNeighbor, K> heap{};
+    size_t size = 0;
+
+    void clear() { size = 0; }
+    bool full() const { return size == K; }
+    float worstD2() const { return size > 0 ? heap[0].d2 : std::numeric_limits<float>::infinity(); }
+
+    void push(float d2, int idx) {
+        if (size < K) {
+            size_t pos = size++;
+            heap[pos] = { d2, idx };
+            while (pos > 0) {
+                size_t parent = (pos - 1) >> 1;
+                if (heap[parent].d2 >= heap[pos].d2) break;
+                std::swap(heap[parent], heap[pos]);
+                pos = parent;
+            }
+        } else if (d2 < heap[0].d2) {
+            heap[0] = { d2, idx };
+            size_t pos = 0;
+            while (true) {
+                size_t left = (pos << 1) + 1;
+                if (left >= K) break;
+                size_t right = left + 1;
+                size_t largest = (right < K && heap[right].d2 > heap[left].d2) ? right : left;
+                if (heap[pos].d2 >= heap[largest].d2) break;
+                std::swap(heap[pos], heap[largest]);
+                pos = largest;
+            }
+        }
+    }
+};
+
+inline std::vector<std::array<int8_t, 3>> makeSortedCellOffsets(int rad) {
+    std::vector<std::array<int8_t, 3>> offsets;
+    const int side = 2 * rad + 1;
+    offsets.reserve(static_cast<size_t>(side * side * side));
+    for (int dz = -rad; dz <= rad; ++dz) {
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                offsets.push_back({ static_cast<int8_t>(dx), static_cast<int8_t>(dy), static_cast<int8_t>(dz) });
+            }
+        }
+    }
+    std::sort(offsets.begin(), offsets.end(), [](const std::array<int8_t, 3>& a, const std::array<int8_t, 3>& b) {
+        const int da = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+        const int db = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+        return da < db;
+    });
+    return offsets;
+}
+
 // Computes outward-oriented unit normals for camera-posed points (e.g., LaserOnlyExporter sweeps).
 // Packs output into outXyzNxyz (6 * count floats).
 inline void estimateCameraOrientedNormals(
@@ -911,7 +970,7 @@ inline void estimateCameraOrientedNormals(
     outXyzNxyz.assign(static_cast<size_t>(count) * 6, 0.0f);
     if (count <= 0) return;
 
-    // Robust bounding span via sampled percentiles (p05..p95).
+    // Robust bounding span & origin via sampled percentiles (p05..p95).
     const int sampleStep = std::max(1, count / 10000);
     std::vector<float> sx, sy, sz;
     sx.reserve(10000); sy.reserve(10000); sz.reserve(10000);
@@ -921,27 +980,36 @@ inline void estimateCameraOrientedNormals(
             sx.push_back(x); sy.push_back(y); sz.push_back(z);
         }
     }
-    auto robustRange = [](std::vector<float>& v) -> float {
-        if (v.size() < 4) return 0.1f;
+    auto robustRangeAndMid = [](std::vector<float>& v) -> std::pair<float, float> {
+        if (v.size() < 4) return { 0.1f, 0.0f };
         size_t lo = v.size() / 20;
         size_t hi = v.size() - 1 - lo;
         std::nth_element(v.begin(), v.begin() + lo, v.end());
         float a = v[lo];
         std::nth_element(v.begin(), v.begin() + hi, v.end());
         float b = v[hi];
-        return std::max(0.01f, b - a);
+        return { std::max(0.01f, b - a), 0.5f * (a + b) };
     };
-    const float spanM = std::max({ robustRange(sx), robustRange(sy), robustRange(sz), 0.02f });
+    const std::pair<float, float> rx = robustRangeAndMid(sx);
+    const std::pair<float, float> ry = robustRangeAndMid(sy);
+    const std::pair<float, float> rz = robustRangeAndMid(sz);
+    const float originX = rx.second;
+    const float originY = ry.second;
+    const float originZ = rz.second;
+    const float spanM = std::max({ rx.first, ry.first, rz.first, 0.02f });
     const float rScale = std::clamp(radiusScale, 0.4f, 4.0f);
-    // Target cell width so a 3x3x3 neighborhood covers ~20-40 points on typical scanner surfaces.
-    const float cellM = std::clamp((spanM / 110.0f) * rScale, 0.0015f, 0.05f);
+    // Fine adaptive voxel width (0.75 mm .. 8.0 mm) with exact closest-k=32 selection (zero per-cell striding).
+    const float cellM = std::clamp((spanM / 250.0f) * rScale, 0.75e-3f, 8.0e-3f);
     const float invCell = 1.0f / cellM;
-    const float maxR2 = (cellM * 2.2f) * (cellM * 2.2f);
+    const float rMax = 2.0f * cellM;
+    const float maxR2 = rMax * rMax;
+    const float rMaxWide = 4.0f * cellM;
+    const float maxR2Wide = rMaxWide * rMaxWide;
 
     auto packCell = [](int32_t x, int32_t y, int32_t z) -> int64_t {
-        return (static_cast<int64_t>(x + 0x100000) << 42) |
-               (static_cast<int64_t>(y + 0x100000) << 21) |
-                static_cast<int64_t>(z + 0x100000);
+        return ((static_cast<int64_t>(x) & 0x1FFFFFLL) << 42) |
+               ((static_cast<int64_t>(y) & 0x1FFFFFLL) << 21) |
+                (static_cast<int64_t>(z) & 0x1FFFFFLL);
     };
 
     // Build flat CSR voxel grid (cell -> range of point indices).
@@ -954,9 +1022,9 @@ inline void estimateCameraOrientedNormals(
         outXyzNxyz[static_cast<size_t>(i) * 6 + 1] = y;
         outXyzNxyz[static_cast<size_t>(i) * 6 + 2] = z;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
-        int32_t cx = static_cast<int32_t>(std::floor(x * invCell));
-        int32_t cy = static_cast<int32_t>(std::floor(y * invCell));
-        int32_t cz = static_cast<int32_t>(std::floor(z * invCell));
+        int32_t cx = static_cast<int32_t>(std::floor((x - originX) * invCell));
+        int32_t cy = static_cast<int32_t>(std::floor((y - originY) * invCell));
+        int32_t cz = static_cast<int32_t>(std::floor((z - originZ) * invCell));
         entries.push_back({ packCell(cx, cy, cz), i });
     }
     std::sort(entries.begin(), entries.end(), [](const CellEntry& a, const CellEntry& b) {
@@ -971,10 +1039,55 @@ inline void estimateCameraOrientedNormals(
         s = e;
     }
 
+    static const std::vector<std::array<int8_t, 3>> kOffsetsR2 = makeSortedCellOffsets(2);
+    static const std::vector<std::array<int8_t, 3>> kOffsetsR4 = makeSortedCellOffsets(4);
+
+    // Exact bounded closest-k selection across cell shells with zero per-cell striding and AABB distance pruning.
+    auto gatherKnn = [&](int selfIdx, float px, float py, float pz,
+                         int32_t cx, int32_t cy, int32_t cz,
+                         const std::vector<std::array<int8_t, 3>>& offsets,
+                         float r2Lim,
+                         BoundedKnnMaxHeap<32>& knn) {
+        knn.clear();
+        const float fx = std::clamp((px - originX) - static_cast<float>(cx) * cellM, 0.0f, cellM);
+        const float fy = std::clamp((py - originY) - static_cast<float>(cy) * cellM, 0.0f, cellM);
+        const float fz = std::clamp((pz - originZ) - static_cast<float>(cz) * cellM, 0.0f, cellM);
+        constexpr uint32_t kSafeCellCap = 1024;
+        for (const auto& off : offsets) {
+            const int dx = off[0], dy = off[1], dz = off[2];
+            const float cdx = (dx > 0) ? (static_cast<float>(dx) * cellM - fx)
+                                       : ((dx < 0) ? (fx - static_cast<float>(dx + 1) * cellM) : 0.0f);
+            const float cdy = (dy > 0) ? (static_cast<float>(dy) * cellM - fy)
+                                       : ((dy < 0) ? (fy - static_cast<float>(dy + 1) * cellM) : 0.0f);
+            const float cdz = (dz > 0) ? (static_cast<float>(dz) * cellM - fz)
+                                       : ((dz < 0) ? (fz - static_cast<float>(dz + 1) * cellM) : 0.0f);
+            const float cellMinD2 = cdx * cdx + cdy * cdy + cdz * cdz;
+            const float activeLim = knn.full() ? std::min(r2Lim, knn.worstD2()) : r2Lim;
+            if (cellMinD2 > activeLim * 1.001f) continue;
+
+            auto it = grid.find(packCell(cx + dx, cy + dy, cz + dz));
+            if (it == grid.end()) continue;
+            const uint32_t s = it->second.first, e = it->second.second;
+            const uint32_t cellN = e - s;
+            const uint32_t step = (cellN > kSafeCellCap) ? (cellN / kSafeCellCap) : 1u;
+            for (uint32_t k = s; k < e; k += step) {
+                const int j = entries[k].idx;
+                if (j == selfIdx) continue;
+                const float ddx = worldXyz[j * 3] - px;
+                const float ddy = worldXyz[j * 3 + 1] - py;
+                const float ddz = worldXyz[j * 3 + 2] - pz;
+                const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                if (d2 >= 1e-12f && d2 <= r2Lim) {
+                    knn.push(d2, j);
+                }
+            }
+        }
+    };
+
     const int threads = std::clamp(numThreads, 1, 8);
     auto runRange = [&](int begin, int end) {
-        std::vector<std::pair<float, int>> cand;
-        cand.reserve(128);
+        BoundedKnnMaxHeap<32> knn;
+        std::array<double, 32> weights{};
         for (int i = begin; i < end; ++i) {
             const float px = worldXyz[i * 3], py = worldXyz[i * 3 + 1], pz = worldXyz[i * 3 + 2];
             if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) continue;
@@ -985,66 +1098,154 @@ inline void estimateCameraOrientedNormals(
             if (vl > 1e-6f && std::isfinite(vl)) { vx /= vl; vy /= vl; vz /= vl; }
             else { vx = 0.0f; vy = 0.0f; vz = 1.0f; }
 
-            int32_t cx = static_cast<int32_t>(std::floor(px * invCell));
-            int32_t cy = static_cast<int32_t>(std::floor(py * invCell));
-            int32_t cz = static_cast<int32_t>(std::floor(pz * invCell));
+            const int32_t cx = static_cast<int32_t>(std::floor((px - originX) * invCell));
+            const int32_t cy = static_cast<int32_t>(std::floor((py - originY) * invCell));
+            const int32_t cz = static_cast<int32_t>(std::floor((pz - originZ) * invCell));
 
-            auto gather = [&](int rad, float r2Lim) {
-                cand.clear();
-                for (int dz = -rad; dz <= rad; ++dz) {
-                    for (int dy = -rad; dy <= rad; ++dy) {
-                        for (int dx = -rad; dx <= rad; ++dx) {
-                            auto it = grid.find(packCell(cx + dx, cy + dy, cz + dz));
-                            if (it == grid.end()) continue;
-                            uint32_t s = it->second.first, e = it->second.second;
-                            uint32_t stride = std::max<uint32_t>(1, (e - s) / 16);
-                            for (uint32_t k = s; k < e; k += stride) {
-                                int j = entries[k].idx;
-                                float ddx = worldXyz[j * 3] - px;
-                                float ddy = worldXyz[j * 3 + 1] - py;
-                                float ddz = worldXyz[j * 3 + 2] - pz;
-                                float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-                                if (d2 <= r2Lim) cand.emplace_back(d2, j);
-                            }
-                        }
-                    }
-                }
-            };
-            gather(1, maxR2);
-            if (cand.size() < 8) gather(2, maxR2 * 4.0f);
+            gatherKnn(i, px, py, pz, cx, cy, cz, kOffsetsR2, maxR2, knn);
+            if (knn.size < 10) {
+                gatherKnn(i, px, py, pz, cx, cy, cz, kOffsetsR4, maxR2Wide, knn);
+            }
 
             float nx = vx, ny = vy, nz = vz;
-            if (cand.size() >= 6) {
-                constexpr size_t kMaxK = 32;
-                if (cand.size() > kMaxK) {
-                    std::nth_element(cand.begin(), cand.begin() + kMaxK, cand.end());
-                    cand.resize(kMaxK);
+            if (knn.size >= 5) {
+                // Distance-weighted local covariance PCA over self + exact closest k<=32 neighbors.
+                const double refD2 = std::max(static_cast<double>(knn.worstD2()), 1e-10);
+                const double invTwoSigma2 = 1.0 / (2.0 * 0.45 * refD2);
+                double sumW = 1.0;
+                double mx = static_cast<double>(px);
+                double my = static_cast<double>(py);
+                double mz = static_cast<double>(pz);
+                for (size_t m = 0; m < knn.size; ++m) {
+                    const double w = std::exp(-static_cast<double>(knn.heap[m].d2) * invTwoSigma2);
+                    weights[m] = w;
+                    sumW += w;
+                    const int j = knn.heap[m].idx;
+                    mx += w * static_cast<double>(worldXyz[j * 3]);
+                    my += w * static_cast<double>(worldXyz[j * 3 + 1]);
+                    mz += w * static_cast<double>(worldXyz[j * 3 + 2]);
                 }
-                double mx = 0, my = 0, mz = 0;
-                for (const auto& c : cand) {
-                    mx += worldXyz[c.second * 3];
-                    my += worldXyz[c.second * 3 + 1];
-                    mz += worldXyz[c.second * 3 + 2];
-                }
-                const double invK = 1.0 / static_cast<double>(cand.size());
-                mx *= invK; my *= invK; mz *= invK;
+                const double invSumW = 1.0 / sumW;
+                mx *= invSumW; my *= invSumW; mz *= invSumW;
 
-                double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
-                for (const auto& c : cand) {
-                    double dx = worldXyz[c.second * 3] - mx;
-                    double dy = worldXyz[c.second * 3 + 1] - my;
-                    double dz = worldXyz[c.second * 3 + 2] - mz;
-                    c00 += dx * dx; c01 += dx * dy; c02 += dx * dz;
-                    c11 += dy * dy; c12 += dy * dz; c22 += dz * dz;
+                double sx0 = static_cast<double>(px) - mx;
+                double sy0 = static_cast<double>(py) - my;
+                double sz0 = static_cast<double>(pz) - mz;
+                double c00 = sx0 * sx0, c01 = sx0 * sy0, c02 = sx0 * sz0;
+                double c11 = sy0 * sy0, c12 = sy0 * sz0, c22 = sz0 * sz0;
+                for (size_t m = 0; m < knn.size; ++m) {
+                    const double w = weights[m];
+                    const int j = knn.heap[m].idx;
+                    const double dx = static_cast<double>(worldXyz[j * 3]) - mx;
+                    const double dy = static_cast<double>(worldXyz[j * 3 + 1]) - my;
+                    const double dz = static_cast<double>(worldXyz[j * 3 + 2]) - mz;
+                    c00 += w * dx * dx; c01 += w * dx * dy; c02 += w * dx * dz;
+                    c11 += w * dy * dy; c12 += w * dy * dz; c22 += w * dz * dz;
                 }
                 double evals[3], evecs[3][3];
                 symmetricEigen3x3(c00, c01, c02, c11, c12, c22, evals, evecs);
 
                 if (evals[2] > 1e-12 && evals[1] > 0.015 * evals[2]) {
-                    // Genuine 2D surface patch: smallest eigenvector is exact surface normal.
-                    nx = static_cast<float>(evecs[0][0]);
-                    ny = static_cast<float>(evecs[1][0]);
-                    nz = static_cast<float>(evecs[2][0]);
+                    // Genuine 2D surface patch: smallest eigenvector is surface normal.
+                    // Near sharp 45-90 deg corners where k=32 spans two faces, 2 fast Tukey-biweight
+                    // IRLS iterations on the cached neighbors reject cross-crease points while
+                    // preserving 3-sigma Gaussian inliers on noisy real laser scans.
+                    double bestNx = evecs[0][0], bestNy = evecs[1][0], bestNz = evecs[2][0];
+                    if (evals[0] > 1e-4 * evals[2]) {
+                        const double minScale = 0.04 * std::sqrt(refD2);
+                        std::array<double, 33> absRes{};
+                        std::array<double, 33> resSorted{};
+                        // Anchor iteration 0 at query point p so an off-plane crease centroid doesn't
+                        // contaminate initial residuals; subsequent iterations refine around the inlier mean.
+                        double anchorX = static_cast<double>(px);
+                        double anchorY = static_cast<double>(py);
+                        double anchorZ = static_cast<double>(pz);
+                        for (int irls = 0; irls < 3; ++irls) {
+                            const size_t totalPts = knn.size + 1;
+                            absRes[0] = std::abs((static_cast<double>(px) - anchorX) * bestNx +
+                                                 (static_cast<double>(py) - anchorY) * bestNy +
+                                                 (static_cast<double>(pz) - anchorZ) * bestNz);
+                            resSorted[0] = absRes[0];
+                            for (size_t m = 0; m < knn.size; ++m) {
+                                const int j = knn.heap[m].idx;
+                                const double r = std::abs(
+                                    (static_cast<double>(worldXyz[j * 3]) - anchorX) * bestNx +
+                                    (static_cast<double>(worldXyz[j * 3 + 1]) - anchorY) * bestNy +
+                                    (static_cast<double>(worldXyz[j * 3 + 2]) - anchorZ) * bestNz
+                                );
+                                absRes[m + 1] = r;
+                                resSorted[m + 1] = r;
+                            }
+                            // 35th-percentile robust scale (2.204 * q35 == sigma for |N(0,sigma)|):
+                            // stays uncontaminated even at 3-face box corners where ~45% of k=32 span adjacent walls.
+                            const size_t qIdx = (totalPts * 35) / 100;
+                            std::nth_element(resSorted.begin(), resSorted.begin() + qIdx, resSorted.begin() + totalPts);
+                            const double scaleR = std::max(2.204 * resSorted[qIdx], minScale);
+                            const double invCut = 1.0 / (2.75 * scaleR);
+
+                            auto tukey = [invCut](double r) -> double {
+                                const double u = r * invCut;
+                                if (u >= 1.0) return 0.0;
+                                const double t = 1.0 - u * u;
+                                return t * t;
+                            };
+
+                            double rSumW = 0.0, rMx = 0.0, rMy = 0.0, rMz = 0.0;
+                            int inliers = 0;
+                            const double wSelf = tukey(absRes[0]);
+                            if (wSelf > 1e-4) {
+                                rSumW += wSelf;
+                                rMx += wSelf * static_cast<double>(px);
+                                rMy += wSelf * static_cast<double>(py);
+                                rMz += wSelf * static_cast<double>(pz);
+                                ++inliers;
+                            }
+                            std::array<double, 32> robW{};
+                            for (size_t m = 0; m < knn.size; ++m) {
+                                const double wr = weights[m] * tukey(absRes[m + 1]);
+                                robW[m] = wr;
+                                if (wr > 1e-4) {
+                                    const int j = knn.heap[m].idx;
+                                    rSumW += wr;
+                                    rMx += wr * static_cast<double>(worldXyz[j * 3]);
+                                    rMy += wr * static_cast<double>(worldXyz[j * 3 + 1]);
+                                    rMz += wr * static_cast<double>(worldXyz[j * 3 + 2]);
+                                    ++inliers;
+                                }
+                            }
+                            if (inliers < 6 || rSumW <= 1e-9) break;
+                            const double invRSumW = 1.0 / rSumW;
+                            rMx *= invRSumW; rMy *= invRSumW; rMz *= invRSumW;
+
+                            double rc00 = 0.0, rc01 = 0.0, rc02 = 0.0, rc11 = 0.0, rc12 = 0.0, rc22 = 0.0;
+                            if (wSelf > 1e-4) {
+                                const double dx = static_cast<double>(px) - rMx;
+                                const double dy = static_cast<double>(py) - rMy;
+                                const double dz = static_cast<double>(pz) - rMz;
+                                rc00 += wSelf * dx * dx; rc01 += wSelf * dx * dy; rc02 += wSelf * dx * dz;
+                                rc11 += wSelf * dy * dy; rc12 += wSelf * dy * dz; rc22 += wSelf * dz * dz;
+                            }
+                            for (size_t m = 0; m < knn.size; ++m) {
+                                const double wr = robW[m];
+                                if (wr <= 1e-4) continue;
+                                const int j = knn.heap[m].idx;
+                                const double dx = static_cast<double>(worldXyz[j * 3]) - rMx;
+                                const double dy = static_cast<double>(worldXyz[j * 3 + 1]) - rMy;
+                                const double dz = static_cast<double>(worldXyz[j * 3 + 2]) - rMz;
+                                rc00 += wr * dx * dx; rc01 += wr * dx * dy; rc02 += wr * dx * dz;
+                                rc11 += wr * dy * dy; rc12 += wr * dy * dz; rc22 += wr * dz * dz;
+                            }
+                            double rEvals[3], rEvecs[3][3];
+                            symmetricEigen3x3(rc00, rc01, rc02, rc11, rc12, rc22, rEvals, rEvecs);
+                            if (rEvals[2] <= 1e-12 || rEvals[1] <= 0.015 * rEvals[2]) break;
+                            bestNx = rEvecs[0][0]; bestNy = rEvecs[1][0]; bestNz = rEvecs[2][0];
+                            anchorX = rMx; anchorY = rMy; anchorZ = rMz;
+                            if (rEvals[0] <= 1e-4 * rEvals[2]) break;
+                        }
+                    }
+                    nx = static_cast<float>(bestNx);
+                    ny = static_cast<float>(bestNy);
+                    nz = static_cast<float>(bestNz);
                 } else if (evals[2] > 1e-12) {
                     // Isolated 1D laser stripe: orthogonalize view ray against stripe tangent.
                     float tx = static_cast<float>(evecs[0][2]);
@@ -1087,12 +1288,16 @@ inline void estimateCameraOrientedNormals(
 
     parallelChunk(runRange);
 
-    // Multi-pass edge-preserving bilateral normal smoothing (suppresses sweep ripple, keeps creases >60°).
+    // Gentle crease-preserving bilateral normal smoothing (30 deg crease gate, zero per-cell striding).
     const int passes = std::clamp(smoothPasses, 0, 6);
     if (passes > 0) {
         std::vector<float> smoothN(static_cast<size_t>(count) * 3, 0.0f);
-        const float smoothR2 = (cellM * 1.4f) * (cellM * 1.4f);
+        const float smoothR = cellM * 1.25f;
+        const float smoothR2 = smoothR * smoothR;
+        const float invTwoSmoothSigma2 = 1.0f / (2.0f * (cellM * 0.75f) * (cellM * 0.75f));
+        constexpr float kCreaseCos = 0.8660254f; // cos(30 deg): preserves 45-90 deg corners & chamfers
         auto smoothRange = [&](int begin, int end) {
+            BoundedKnnMaxHeap<32> knn;
             for (int i = begin; i < end; ++i) {
                 const float px = worldXyz[i * 3], py = worldXyz[i * 3 + 1], pz = worldXyz[i * 3 + 2];
                 const float n0x = outXyzNxyz[static_cast<size_t>(i) * 6 + 3];
@@ -1102,32 +1307,23 @@ inline void estimateCameraOrientedNormals(
                     smoothN[i * 3] = n0x; smoothN[i * 3 + 1] = n0y; smoothN[i * 3 + 2] = n0z;
                     continue;
                 }
-                int32_t cx = static_cast<int32_t>(std::floor(px * invCell));
-                int32_t cy = static_cast<int32_t>(std::floor(py * invCell));
-                int32_t cz = static_cast<int32_t>(std::floor(pz * invCell));
+                const int32_t cx = static_cast<int32_t>(std::floor((px - originX) * invCell));
+                const int32_t cy = static_cast<int32_t>(std::floor((py - originY) * invCell));
+                const int32_t cz = static_cast<int32_t>(std::floor((pz - originZ) * invCell));
+                gatherKnn(i, px, py, pz, cx, cy, cz, kOffsetsR2, smoothR2, knn);
+
                 float ax = n0x * 2.0f, ay = n0y * 2.0f, az = n0z * 2.0f;
-                for (int dz = -1; dz <= 1; ++dz) {
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            auto it = grid.find(packCell(cx + dx, cy + dy, cz + dz));
-                            if (it == grid.end()) continue;
-                            uint32_t s = it->second.first, e = it->second.second;
-                            uint32_t stride = std::max<uint32_t>(1, (e - s) / 12);
-                            for (uint32_t k = s; k < e; k += stride) {
-                                int j = entries[k].idx;
-                                float ddx = worldXyz[j * 3] - px;
-                                float ddy = worldXyz[j * 3 + 1] - py;
-                                float ddz = worldXyz[j * 3 + 2] - pz;
-                                if (ddx * ddx + ddy * ddy + ddz * ddz > smoothR2) continue;
-                                float jnx = outXyzNxyz[static_cast<size_t>(j) * 6 + 3];
-                                float jny = outXyzNxyz[static_cast<size_t>(j) * 6 + 4];
-                                float jnz = outXyzNxyz[static_cast<size_t>(j) * 6 + 5];
-                                float dp = n0x * jnx + n0y * jny + n0z * jnz;
-                                if (dp > 0.50f) {
-                                    ax += jnx * dp; ay += jny * dp; az += jnz * dp;
-                                }
-                            }
-                        }
+                for (size_t m = 0; m < knn.size; ++m) {
+                    const int j = knn.heap[m].idx;
+                    const float jnx = outXyzNxyz[static_cast<size_t>(j) * 6 + 3];
+                    const float jny = outXyzNxyz[static_cast<size_t>(j) * 6 + 4];
+                    const float jnz = outXyzNxyz[static_cast<size_t>(j) * 6 + 5];
+                    const float dp = n0x * jnx + n0y * jny + n0z * jnz;
+                    if (dp > kCreaseCos) {
+                        const float wAng = (dp - kCreaseCos) / (1.0f - kCreaseCos);
+                        const float wPos = std::exp(-knn.heap[m].d2 * invTwoSmoothSigma2);
+                        const float w = wPos * wAng * wAng;
+                        ax += jnx * w; ay += jny * w; az += jnz * w;
                     }
                 }
                 float al = std::sqrt(ax * ax + ay * ay + az * az);

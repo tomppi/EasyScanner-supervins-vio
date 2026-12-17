@@ -47,8 +47,8 @@ android {
         applicationId = "com.rawmechatronics.easyscanner"
         minSdk = rustApi
         targetSdk = 36
-        versionCode = 104
-        versionName = "1.5.46"
+        versionCode = 155
+        versionName = "1.5.97"
         ndk { abiFilters += rustAbis }
     }
 

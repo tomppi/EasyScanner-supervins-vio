@@ -46,7 +46,7 @@
     <string name="step_camera">Camera</string>
     <string name="step_laser">Laser</string>
     <string name="step_fusion">Fusion</string>
-    <string name="step_laser_only">Laser Only</string>
+    <string name="step_laser_only">Fusion</string>
     <string name="step_splat">Splat</string>
     <string name="step_scan">Fusion</string>
     <string name="step_locked">Finish %1$s first</string>
@@ -88,10 +88,10 @@
 
     <string name="title_scan">Fusion Capture</string>
     <string name="title_fusion">Fusion Capture</string>
-    <string name="title_laser_only">Laser-Only Capture</string>
+    <string name="title_laser_only">Fusion Capture</string>
     <string name="title_splat">Splat Capture</string>
-    <string name="body_scan">Laser + keyframes + VIO. Sweep smoothly within the green focus band.</string>
-    <string name="body_laser_only">Fast pure-laser scan (no photos). Sweep within the green focus band for direct PLY + STL.</string>
+    <string name="body_scan">Tap PRE-VIO to map 3D points &amp; capture clean photos (laser OFF), then Start Fusion to sweep with the laser — or Start Fusion directly for laser-only.</string>
+    <string name="body_laser_only">Tap PRE-VIO to map 3D points &amp; capture clean photos (laser OFF), then Start Fusion to sweep with the laser — or Start Fusion directly for laser-only.</string>
     <string name="body_splat">High-res Gaussian Splat capture (laser off, no range limit). Orbit smoothly at any distance.</string>
     <string name="body_scan_photos">Photos are taken on the way: hold still for a moment now and then.</string>
     <string name="scan_live">%1$s points · %2$s</string>

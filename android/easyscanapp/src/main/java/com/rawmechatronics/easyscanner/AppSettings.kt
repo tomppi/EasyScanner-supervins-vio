@@ -24,6 +24,10 @@ data class AppSettings(
     val uwExposureComp: Int = 0,
     val board: Board,
     val laserEnabled: Boolean,
+    /** Automatically pause laser stripe searching while the USB laser switch is connected and OFF. */
+    val usbLaserAutoPauseSearch: Boolean = true,
+    /** Offload laser Pass 1 colour/response search to Vulkan compute GPU when available. */
+    val laserGpuAccel: Boolean = true,
     val laserColor: String,
     val laserThresh: Int,
     val laserMinSat: Int,
@@ -79,7 +83,7 @@ data class AppSettings(
     /** When true, autofocus targets the 3D Scan Box itself instead of the live laser line. */
     val boxAutofocusEnabled: Boolean = false,
     /** When true, pauses Wide cam1 in Stereo SuperVINS while laser hits inside the 3D Scan Box (false = keep Stereo VIO ON). */
-    val pauseWideVioInBox: Boolean = true,
+    val pauseWideVioInBox: Boolean = DEFAULT_PAUSE_WIDE_VIO_IN_BOX,
     /** Optional offline 6-DoF ICP laser loop closer (off by default — SuperVINS + LighterGlue already close loops without sliding planar walls). */
     val laserLoopClosure: Boolean = DEFAULT_LASER_LOOP_CLOSURE,
     /** Deprecated: live 60 Hz CNN is disabled; QNN Laser CNN runs only as full-res 960x720 post-processing (Off or Post). */
@@ -106,11 +110,13 @@ data class AppSettings(
     val tapToPlaceBox: Boolean = false,
     /** Percentage (30..95) of VIO keypoints reserved inside the adjustable tracking box. */
     val trackRoiQuotaPct: Int = DEFAULT_TRACK_ROI_QUOTA_PCT,
+    /** Session-only 3-DoF laser plane refinement after 6-DoF Global BA converges cleanly (never modifies saved calibration). */
+    val postBaPlaneRefine: Boolean = DEFAULT_POST_BA_PLANE_REFINE,
 ) {
     /** Resolves target STL mesh cell size (mm) for the active Wide capture resolution. */
     fun resolvedLaserStlVoxelMm(wideLongSidePx: Int): Float {
         if (laserStlVoxelMm > 0f && laserStlVoxelMm.isFinite()) {
-            return laserStlVoxelMm.coerceIn(0.25f, 4.0f)
+            return laserStlVoxelMm.coerceIn(0.15f, 4.0f)
         }
         return when {
             wideLongSidePx >= 3000 -> 0.4f
@@ -220,6 +226,7 @@ data class AppSettings(
             put("thresh", laserThresh)
             put("min_sat", laserMinSat)
             put("without_board", laserWithoutBoard)
+            put("gpu", laserGpuAccel)
         })
         put("volume", JSONObject().apply {
             put("height_mm", volumeHeightMm)
@@ -294,6 +301,14 @@ data class AppSettings(
                     .putBoolean("laser_loop_closure", false)
                     .apply()
             }
+            // Keep full Wide + Ultrawide Stereo VIO active inside the 3D Scan Box by default so
+            // stereo triangulation is never dropped mid-scan (user can still re-enable in Settings).
+            if (!p.getBoolean("keep_stereo_vio_in_box_v1_migrated", false)) {
+                p.edit()
+                    .putBoolean("keep_stereo_vio_in_box_v1_migrated", true)
+                    .putBoolean("pause_wide_vio_in_box", DEFAULT_PAUSE_WIDE_VIO_IN_BOX)
+                    .apply()
+            }
             fun str(k: String, d: String) = p.getString(k, d) ?: d
             fun int(k: String, d: Int) = str(k, d.toString()).trim().toIntOrNull() ?: d
             fun dbl(k: String, d: Double) = str(k, d.toString()).trim().replace(',', '.').toDoubleOrNull() ?: d
@@ -334,6 +349,8 @@ data class AppSettings(
                     dict = int("board_dict", 5),
                 ),
                 laserEnabled = p.getBoolean("laser_enabled", true),
+                usbLaserAutoPauseSearch = p.getBoolean("usb_laser_auto_pause_search", true),
+                laserGpuAccel = p.getBoolean("laser_gpu_accel", true),
                 laserColor = str("laser_color", "red"),
                 laserThresh = p.getInt("laser_thresh", DEFAULT_LASER_THRESH),
                 laserMinSat = p.getInt("laser_min_sat", DEFAULT_LASER_MIN_SAT),
@@ -392,7 +409,7 @@ data class AppSettings(
                 focusSweepSpeedDps = (p.getInt("focus_sweep_speed_tenths", (DEFAULT_SWEEP_SPEED_DPS * 10).toInt()) / 10f)
                     .coerceIn(0.5f, 12.0f),
                 boxAutofocusEnabled = resolvedFocusMode == FocusMode.BOX_AF,
-                pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", true),
+                pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", DEFAULT_PAUSE_WIDE_VIO_IN_BOX),
                 laserLoopClosure = p.getBoolean("laser_loop_closure", false),
                 laserCnnLive = false,
                 laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
@@ -420,21 +437,24 @@ data class AppSettings(
                     if (raw.equals("auto", ignoreCase = true)) {
                         DEFAULT_LASER_STL_VOXEL_MM
                     } else {
-                        (raw.toFloatOrNull() ?: DEFAULT_LASER_STL_VOXEL_MM).coerceIn(0.25f, 4.0f)
+                        (raw.toFloatOrNull() ?: DEFAULT_LASER_STL_VOXEL_MM).coerceIn(0.15f, 4.0f)
                     }
                 },
                 tapToPlaceBox = p.getBoolean("tap_to_place_box", false),
                 trackRoiQuotaPct = p.getInt("track_roi_quota_pct", DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95),
+                postBaPlaneRefine = p.getBoolean("post_ba_plane_refine", DEFAULT_POST_BA_PLANE_REFINE),
             )
         }
 
         const val DEFAULT_LASER_STL_VOXEL_MM = 0f
         const val DEFAULT_TRACK_ROI_QUOTA_PCT = 70
+        const val DEFAULT_POST_BA_PLANE_REFINE = true
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
         const val DEFAULT_LASER_MAX_DEPTH_CM = 55
         const val DEFAULT_LASER_LOOP_CLOSURE = false
+        const val DEFAULT_PAUSE_WIDE_VIO_IN_BOX = false
         const val DEFAULT_SWEEP_NEAR_CM = 12
         const val DEFAULT_SWEEP_FAR_CM = 60
         const val DEFAULT_SWEEP_SPEED_DPS = 3.0f

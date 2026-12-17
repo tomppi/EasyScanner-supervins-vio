@@ -1,0 +1,466 @@
+#version 450
+
+// Bit-exact Vulkan Compute Pass 1b (Row-Axis Peak Extraction) for EasyScanner `laser.rs`.
+// 1 thread per row (`local_size_x = 64`):
+//   - 16-bit Q8.8 fixed-point response (`resp_u32` packed 2x u16 per u32)
+//   - Saturated white-hot core restoration using a 256-bit register bitmask (`fm[8]`)
+//   - Plateau expansion + bidirectional bRCE ridge prominence check
+//   - Exact 64-bit integer `(w_mom_lo, w_mom_hi)` / `w_mass` centroid, FWHM, raw_mass
+//   - 4:2:0 chroma-blend seam rejection
+//   - Up to 6 peaks / 8 scan attempts per row (`32` u32s/row stride in `peaks_u32`)
+//
+// Dispatch: (ceil(rows / 64), 1, 1). Each thread owns row `ry` exclusively (zero word races on
+// `resp_u32` or `row_meta`).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // bit 0 = NV21 swap, bit 1 = full_width_roi
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
+layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
+
+uint load_y(uint ry, uint x) {
+    uint word = y_u32[ry * pc.y_stride_u32 + (x >> 2)];
+    return (word >> ((x & 3u) << 3)) & 0xFFu;
+}
+
+uint load_resp(uint ry, uint x) {
+    uint word = resp_u32[ry * pc.resp_stride_u32 + (x >> 1)];
+    return (word >> ((x & 1u) << 4)) & 0xFFFFu;
+}
+
+void store_resp(uint ry, uint x, uint val_q8) {
+    uint idx = ry * pc.resp_stride_u32 + (x >> 1);
+    uint shift = (x & 1u) << 4;
+    uint word = resp_u32[idx];
+    word = (word & ~(0xFFFFu << shift)) | ((val_q8 & 0xFFFFu) << shift);
+    resp_u32[idx] = word;
+}
+
+uvec2 load_uv(uint rcy, uint cx) {
+    uint widx = cx >> 1;
+    uint shift = (cx & 1u) << 4;
+    uint p = (uv_u32[rcy * pc.uv_stride_u32 + widx] >> shift) & 0xFFFFu;
+    uint b0 = p & 0xFFu;
+    uint b1 = (p >> 8) & 0xFFu;
+    return ((pc.uv_swap & 1u) == 0u) ? uvec2(b0, b1) : uvec2(b1, b0);
+}
+
+ivec3 chroma_offsets_16(int u16, int v16) {
+    int cb = u16 - 2048;
+    int cr = v16 - 2048;
+    int ar = (359 * cr + 2048) >> 12;
+    int ag = -((88 * cb + 183 * cr + 2048) >> 12);
+    int ab = (454 * cb + 2048) >> 12;
+    return ivec3(ar, ag, ab);
+}
+
+ivec3 rgb_at(uint y, uint x, uint yv_u8) {
+    uint cx = min(x >> 1, pc.cw - 1u);
+    uint cy = min(y >> 1, pc.ch - 1u);
+    uvec2 uv = load_uv(cy - pc.cy_lo, cx);
+    ivec3 off = chroma_offsets_16(int(uv.x) * 16, int(uv.y) * 16);
+    int yv = int(yv_u8);
+    return clamp(ivec3(yv) + off, ivec3(0), ivec3(255));
+}
+
+int fancy_dom_at(uint x, uint yv_u8, uint rcy0, uint rcy1) {
+    uint cx = min(x >> 1, pc.cw - 1u);
+    uint nx = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : min(cx + 1u, pc.cw - 1u);
+    uvec2 uv0c = load_uv(rcy0, cx);
+    uvec2 uv1c = load_uv(rcy1, cx);
+    uvec2 uv0n = load_uv(rcy0, nx);
+    uvec2 uv1n = load_uv(rcy1, nx);
+    int u4_c = int(3u * uv0c.x + uv1c.x);
+    int u4_n = int(3u * uv0n.x + uv1n.x);
+    int v4_c = int(3u * uv0c.y + uv1c.y);
+    int v4_n = int(3u * uv0n.y + uv1n.y);
+    ivec3 off = chroma_offsets_16(3 * u4_c + u4_n, 3 * v4_c + v4_n);
+    int yv = int(yv_u8);
+    return (pc.is_red == 0u) ? clamp(yv + off.g, 0, 255) : clamp(yv + off.r, 0, 255);
+}
+
+bool is_chroma_blend_seam(ivec3 c, int cy, ivec3 l, int ly, ivec3 r, int ry_val) {
+    if (cy > max(ly, ry_val) + 8) {
+        return false;
+    }
+    int dc, dl, dr, ec, el, er;
+    if (pc.is_red == 0u) {
+        dc = c.g; dl = l.g; dr = r.g;
+        ec = c.g - c.r; el = l.g - l.r; er = r.g - r.r;
+    } else {
+        dc = c.r; dl = l.r; dr = r.r;
+        ec = c.r - c.g; el = l.r - l.g; er = r.r - r.g;
+    }
+    return dc <= max(dl, dr) + 4 && ec <= max(el, er) + 4;
+}
+
+bool bidirectional_ridge_check(
+    uint cand_v,
+    ivec3 c_rgb, int c_y,
+    ivec3 l1_rgb, ivec3 l2_rgb, ivec3 r1_rgb, ivec3 r2_rgb,
+    int l1_y, int l2_y, int r1_y, int r2_y,
+    uint l1_r, uint l2_r, uint r1_r, uint r2_r,
+    out uint sh_resp
+) {
+    sh_resp = max(min(l1_r, l2_r), min(r1_r, r2_r));
+    uint brce_resp = (cand_v > sh_resp) ? (cand_v - sh_resp) : 0u;
+    int dom_c  = (pc.is_red == 0u) ? c_rgb.g  : c_rgb.r;
+    int dom_l1 = (pc.is_red == 0u) ? l1_rgb.g : l1_rgb.r;
+    int dom_l2 = (pc.is_red == 0u) ? l2_rgb.g : l2_rgb.r;
+    int dom_r1 = (pc.is_red == 0u) ? r1_rgb.g : r1_rgb.r;
+    int dom_r2 = (pc.is_red == 0u) ? r2_rgb.g : r2_rgb.r;
+    int sh_dom = max(min(dom_l1, dom_l2), min(dom_r1, dom_r2));
+    int brce_dom = dom_c - sh_dom;
+    int sh_y = max(min(l1_y, l2_y), min(r1_y, r2_y));
+    int brce_y = c_y - sh_y;
+    return (brce_resp >= max(cand_v >> 2, 1536u) && (brce_dom >= 8 || dom_c >= 245))
+        || (brce_dom >= 28 && brce_resp >= 2048u)
+        || (c_y >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
+}
+
+void apply_sat_mask_word(
+    uint ry,
+    uint mask,
+    uint base_x,
+    inout uint dirty_lo,
+    inout uint dirty_hi,
+    inout uint cand_v,
+    inout uint cand_x,
+    inout uint best
+) {
+    while (mask != 0u) {
+        uint b = uint(findLSB(mask));
+        mask &= mask - 1u;
+        uint x = base_x + b;
+        uint yv = load_y(ry, x);
+        uint yv_q8 = yv << 8;
+        uint prev = load_resp(ry, x);
+        if (prev > 0u) {
+            atomicAdd(g_hist[prev >> 8], 0xFFFFFFFFu);
+        }
+        atomicAdd(g_hist[yv], 1u);
+        store_resp(ry, x, yv_q8);
+        dirty_lo = min(dirty_lo, x);
+        dirty_hi = max(dirty_hi, x + 1u);
+        if (yv_q8 > cand_v) {
+            cand_v = yv_q8;
+            cand_x = x;
+        }
+        if (yv_q8 > best) {
+            best = yv_q8;
+        }
+    }
+}
+
+void main() {
+    uint ry = gl_GlobalInvocationID.x;
+    if (ry >= pc.rows) {
+        return;
+    }
+    uint out_base = ry * 32u;
+
+    uvec4 meta = row_meta[ry];
+    uvec2 span = roi_spans[ry];
+    uint sx0 = min(span.x, pc.w);
+    uint sx1 = min(span.y, pc.w);
+
+    if (meta.z == 0u || meta.x >= meta.y || sx1 <= sx0) {
+        peaks_u32[out_base] = 0u;
+        return;
+    }
+
+    uint y = pc.y0 + ry;
+    uint cy = min(y >> 1, pc.ch - 1u);
+    uint cyn = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : min(cy + 1u, pc.ch - 1u);
+    uint rcy0 = cy - pc.cy_lo;
+    uint rcy1 = cyn - pc.cy_lo;
+
+    uint dirty_lo = meta.x;
+    uint dirty_hi = meta.y;
+    uint best = meta.z;
+    uint cand_v = meta.z;
+    uint cand_x = meta.w;
+    bool meta_changed = false;
+
+    uint peak_count = 0u;
+    uint n_excl = 0u;
+    uint excl_lo[8];
+    uint excl_hi[8];
+    uint brce_d1 = max(pc.win >> 1, 3u);
+    uint brce_d2 = max(pc.win * 2u, 8u);
+    uint row_off = ry * pc.resp_stride_u32;
+
+    for (uint attempt = 0u; attempt < 8u; ++attempt) {
+        if (cand_v < pc.low_peak_val) {
+            break;
+        }
+
+        // 1. O(N) single-pass saturated white-hot core restoration within laser-hue halo (256-bit mask).
+        if (cand_v >= pc.halo_min) {
+            uint max_core = pc.halo_r * 2u;
+            uint rad = max_core + pc.win;
+            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, sx0);
+            uint scan_b = min(cand_x + rad + 1u, sx1);
+            uint fm[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            bool has_halo = false;
+            uint last_halo = 0u;
+            for (uint x = scan_a; x < scan_b; ++x) {
+                uint rv = load_resp(ry, x);
+                uint xy = load_y(ry, x);
+                if (rv >= pc.halo_min && !(xy >= 245u && rv < 17920u)) {
+                    if (has_halo && x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
+                        for (uint fx = last_halo + 1u; fx < x; ++fx) {
+                            uint yv = load_y(ry, fx);
+                            if (yv < 215u || load_resp(ry, fx) >= (yv << 8)) {
+                                continue;
+                            }
+                            int dom = fancy_dom_at(fx, yv, rcy0, rcy1);
+                            if (dom >= 240) {
+                                uint k = fx - scan_a;
+                                if (k < 256u) {
+                                    fm[k >> 5] |= (1u << (k & 31u));
+                                }
+                            }
+                        }
+                    }
+                    has_halo = true;
+                    last_halo = x;
+                } else if (rv < pc.low_peak_val && xy < 165u) {
+                    has_halo = false;
+                }
+            }
+            if ((fm[0] | fm[1] | fm[2] | fm[3] | fm[4] | fm[5] | fm[6] | fm[7]) != 0u) {
+                meta_changed = true;
+                for (uint mi = 0u; mi < 8u; ++mi) {
+                    if (fm[mi] != 0u) {
+                        apply_sat_mask_word(ry, fm[mi], scan_a + (mi << 5), dirty_lo, dirty_hi, cand_v, cand_x, best);
+                    }
+                }
+            }
+        }
+
+        // 2. Plateau expansion + adaptive window.
+        uint plat_min = (cand_v > 512u) ? (cand_v - 512u) : 0u;
+        uint lim_lo = max((cand_x > pc.max_plat_r) ? (cand_x - pc.max_plat_r) : 0u, sx0);
+        uint lim_hi = min(cand_x + pc.max_plat_r, sx1 - 1u);
+        uint p_lo = cand_x;
+        while (p_lo > lim_lo && load_resp(ry, p_lo - 1u) >= plat_min) {
+            p_lo--;
+        }
+        uint p_hi = cand_x;
+        while (p_hi < lim_hi && load_resp(ry, p_hi + 1u) >= plat_min) {
+            p_hi++;
+        }
+        uint half_plat = (p_hi - p_lo) >> 1;
+        uint win_eff = (p_hi > p_lo) ? max(pc.win, half_plat + 3u) : pc.win;
+        uint margin = (win_eff > half_plat) ? (win_eff - half_plat) : 0u;
+        uint a = max((p_lo > margin) ? (p_lo - margin) : 0u, sx0);
+        uint b = min(p_hi + 1u + margin, sx1);
+
+        // 3. Bidirectional ridge prominence check (bRCE).
+        uint cy_u8 = load_y(ry, cand_x);
+        ivec3 c_rgb = rgb_at(y, cand_x, cy_u8);
+        int dom_c = (pc.is_red == 0u) ? c_rgb.g : c_rgb.r;
+        bool wide_clipped = (p_hi >= p_lo + 4u) && (cand_v >= 55040u || cy_u8 >= 215u || dom_c >= 245);
+        uint brce_d2_eff = wide_clipped
+            ? max(brce_d2, (p_hi - p_lo) + pc.win * 2u)
+            : brce_d2;
+        bool has_both_shoulders = (p_lo >= sx0 + brce_d1) && (p_hi + brce_d1 < sx1);
+        bool ridge_ok = true;
+        uint sh_resp = 0u;
+        if (has_both_shoulders) {
+            uint lx1 = p_lo - brce_d1;
+            uint lx2 = max((p_lo > brce_d2_eff) ? (p_lo - brce_d2_eff) : 0u, sx0);
+            uint rx1 = p_hi + brce_d1;
+            uint rx2 = min(p_hi + brce_d2_eff, sx1 - 1u);
+            uint l1y_u8 = load_y(ry, lx1);
+            uint l2y_u8 = load_y(ry, lx2);
+            uint r1y_u8 = load_y(ry, rx1);
+            uint r2y_u8 = load_y(ry, rx2);
+            ridge_ok = bidirectional_ridge_check(
+                cand_v,
+                c_rgb, int(cy_u8),
+                rgb_at(y, lx1, l1y_u8),
+                rgb_at(y, lx2, l2y_u8),
+                rgb_at(y, rx1, r1y_u8),
+                rgb_at(y, rx2, r2y_u8),
+                int(l1y_u8), int(l2y_u8), int(r1y_u8), int(r2y_u8),
+                load_resp(ry, lx1), load_resp(ry, lx2),
+                load_resp(ry, rx1), load_resp(ry, rx2),
+                sh_resp
+            );
+        }
+
+        uint flat_lo = p_lo;
+        uint flat_hi = p_hi;
+        if (ridge_ok) {
+            uint ped_cap = (cand_v > 2048u) ? (cand_v - 2048u) : 0u;
+            uint ped_base = (cand_v >= 62720u && p_hi >= p_lo + 4u) ? (cand_v >> 1) : (cand_v >> 2);
+            uint ped = min(max(ped_base, sh_resp), ped_cap);
+            uint half_v = max((cand_v + sh_resp) >> 1, 1u);
+            uint f_lo = p_lo;
+            while (f_lo > a && load_resp(ry, f_lo - 1u) >= half_v) {
+                f_lo--;
+            }
+            uint f_hi = p_hi;
+            while (f_hi + 1u < b && load_resp(ry, f_hi + 1u) >= half_v) {
+                f_hi++;
+            }
+            uint fwhm_u = f_hi - f_lo + 1u;
+            uint raw_mass = 0u;
+            uint w_mass = 0u;
+            uint w_mom_lo = 0u;
+            uint w_mom_hi = 0u;
+            for (uint x = a; x < b; ++x) {
+                uint rv = load_resp(ry, x);
+                raw_mass += rv;
+                uint wv = (rv > ped) ? (rv - ped) : 0u;
+                if (wv > 0u) {
+                    w_mass += wv;
+                    uint prod = wv * x;
+                    uint next_lo = w_mom_lo + prod;
+                    if (next_lo < w_mom_lo) {
+                        w_mom_hi += 1u;
+                    }
+                    w_mom_lo = next_lo;
+                }
+            }
+            if (float(raw_mass) >= pc.low_min_mass && w_mass > 0u) {
+                uint seam_pad = wide_clipped
+                    ? max(half_plat + 3u, brce_d2_eff)
+                    : max(half_plat + 3u, 4u);
+                uint lx = max((p_lo > seam_pad) ? (p_lo - seam_pad) : 0u, sx0);
+                uint rx = min(p_hi + seam_pad, sx1 - 1u);
+                uint ly_u8 = load_y(ry, lx);
+                uint ry_u8 = load_y(ry, rx);
+                bool seam = is_chroma_blend_seam(
+                    c_rgb, int(cy_u8),
+                    rgb_at(y, lx, ly_u8), int(ly_u8),
+                    rgb_at(y, rx, ry_u8), int(ry_u8)
+                );
+                if (!seam && peak_count < 6u) {
+                    uint p_off = out_base + 1u + peak_count * 5u;
+                    peaks_u32[p_off + 0u] = w_mom_lo;
+                    peaks_u32[p_off + 1u] = w_mom_hi;
+                    peaks_u32[p_off + 2u] = w_mass;
+                    peaks_u32[p_off + 3u] = (cand_v << 16) | (fwhm_u & 0xFFFFu);
+                    peaks_u32[p_off + 4u] = raw_mass;
+                    peak_count++;
+                }
+            }
+        } else {
+            uint flat_floor = max((cand_v > 3584u) ? (cand_v - 3584u) : 0u, pc.low_peak_val);
+            while (flat_lo > sx0 && load_resp(ry, flat_lo - 1u) >= flat_floor) {
+                flat_lo--;
+            }
+            while (flat_hi + 1u < sx1 && load_resp(ry, flat_hi + 1u) >= flat_floor) {
+                flat_hi++;
+            }
+        }
+
+        uint elo = (flat_lo > pc.min_sep) ? (flat_lo - pc.min_sep) : 0u;
+        uint ehi = min(flat_hi + pc.min_sep, pc.w);
+        excl_lo[n_excl] = elo;
+        excl_hi[n_excl] = ehi;
+        n_excl++;
+
+        uint dspan = (dirty_hi > dirty_lo) ? (dirty_hi - dirty_lo) : 0u;
+        if (attempt == 7u || best < pc.strong_thresh || peak_count >= 6u || n_excl >= 8u || dspan <= pc.min_sep * 2u) {
+            break;
+        }
+
+        // 4. Fast 2-pixel packed `u32` (Q8.8) secondary peak scan across [dirty_lo..dirty_hi).
+        uint best_pk = 0u;
+        uint w_lo = dirty_lo >> 1;
+        uint w_hi = (dirty_hi + 1u) >> 1;
+        for (uint wi = w_lo; wi < w_hi; ++wi) {
+            uint xb = wi << 1;
+            bool word_blocked = false;
+            for (uint ei = 0u; ei < n_excl; ++ei) {
+                if (xb >= excl_lo[ei] && xb + 1u <= excl_hi[ei]) {
+                    word_blocked = true;
+                    break;
+                }
+            }
+            if (word_blocked) {
+                continue;
+            }
+            uint word = resp_u32[row_off + wi];
+            if (word == 0u) {
+                continue;
+            }
+            for (uint lane = 0u; lane < 2u; ++lane) {
+                uint x = xb + lane;
+                if (x < dirty_lo || x >= dirty_hi) {
+                    continue;
+                }
+                uint v = (word >> (lane << 4)) & 0xFFFFu;
+                if (v < pc.low_peak_val) {
+                    continue;
+                }
+                bool blocked = false;
+                for (uint ei = 0u; ei < n_excl; ++ei) {
+                    if (x >= excl_lo[ei] && x <= excl_hi[ei]) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) {
+                    continue;
+                }
+                best_pk = max(best_pk, (v << 16) | (0xFFFFu - x));
+            }
+        }
+
+        uint nv = best_pk >> 16;
+        if (nv < pc.low_peak_val) {
+            break;
+        }
+        cand_v = nv;
+        cand_x = 0xFFFFu - (best_pk & 0xFFFFu);
+    }
+
+    peaks_u32[out_base] = peak_count;
+    if (meta_changed) {
+        row_meta[ry] = uvec4(dirty_lo, dirty_hi, best, meta.w);
+    }
+}

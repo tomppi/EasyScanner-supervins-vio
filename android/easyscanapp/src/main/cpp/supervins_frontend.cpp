@@ -52,20 +52,22 @@ inline bool inBounds(const cv::Point2f &p, int w, int h) {
   return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 2.0f && p.y >= 2.0f && p.x <= w - 3.0f && p.y <= h - 3.0f;
 }
 
-// Refine integer-grid XFeat detections to true sub-pixel corners in `gray`'s native resolution
-// (960x720 or 640x480) via exact pixel-centered scaling and local gradient-orthogonality
-// cornerSubPix, clamped tightly in canonical 640x480 px.
+// Refine keypoints to true sub-pixel corners in `gray`'s native resolution (1920x1440, 960x720,
+// or 640x480) via exact pixel-centered scaling and local gradient-orthogonality cornerSubPix,
+// skipping features < 8 px from the border and clamping shifts tightly in canonical 640x480 px.
 void refineCornerSubPixSafe(
     const cv::Mat &gray, std::vector<cv::Point2f> &pts,
-    int canonW, int canonH, float maxShiftPx = 1.25f) {
+    int canonW, int canonH, float maxShiftPx = 1.25f,
+    int maxIter = 15, double eps = 0.01) {
   if (pts.empty() || gray.empty() || gray.type() != CV_8UC1 || canonW <= 0 || canonH <= 0) return;
   const int pyrW = gray.cols, pyrH = gray.rows;
   const float sx = (float)pyrW / (float)canonW;
   const float sy = (float)pyrH / (float)canonH;
   const float invSx = 1.0f / sx;
   const float invSy = 1.0f / sy;
-  const int winHalf = (sx > 1.25f) ? 5 : 4;
-  const float margin = (float)(winHalf + 1);
+  const int winHalf = (sx > 2.25f) ? 7 : ((sx > 1.25f) ? 5 : 4);
+  constexpr float kMinBorderPx = 8.0f;
+  const float pyrMargin = std::max(kMinBorderPx, (float)(winHalf + 1));
   std::vector<cv::Point2f> work;
   std::vector<size_t> mapIdx;
   work.reserve(pts.size());
@@ -73,15 +75,20 @@ void refineCornerSubPixSafe(
   for (size_t i = 0; i < pts.size(); ++i) {
     const cv::Point2f &p = pts[i];
     if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+    if (p.x < kMinBorderPx || p.y < kMinBorderPx ||
+        p.x > (float)canonW - kMinBorderPx - 1.0f || p.y > (float)canonH - kMinBorderPx - 1.0f) {
+      continue;
+    }
     const float px = (p.x + 0.5f) * sx - 0.5f;
     const float py = (p.y + 0.5f) * sy - 0.5f;
-    if (px >= margin && py >= margin && px <= pyrW - margin - 1.0f && py <= pyrH - margin - 1.0f) {
+    if (px >= pyrMargin && py >= pyrMargin &&
+        px <= (float)pyrW - pyrMargin - 1.0f && py <= (float)pyrH - pyrMargin - 1.0f) {
       work.emplace_back(px, py);
       mapIdx.push_back(i);
     }
   }
   if (work.empty()) return;
-  auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 15, 0.01);
+  auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, maxIter, eps);
   cv::cornerSubPix(gray, work, cv::Size(winHalf, winHalf), cv::Size(-1, -1), crit);
   const float maxShift2 = maxShiftPx * maxShiftPx;
   for (size_t k = 0; k < work.size(); ++k) {
@@ -130,9 +137,10 @@ void setReacqEnabled(int enabled) {
 }
 
 bool wantsCam0SeedPyr() {
+  // Overlap full multi-level (maxLevel = 3) cam0 pyramid construction on vio-stereo with
+  // LighterGlue HTP inference whenever LighterGlue is active (ensureCurPyr validates depth >= 3).
   return g_lightglue_on.load(std::memory_order_relaxed) != 0 &&
-         sp_lightglue_ready() != 0 &&
-         g_klt_fallback_on.load(std::memory_order_relaxed) == 0;
+         sp_lightglue_ready() != 0;
 }
 
 void SuperVinsFrontend::reset(const CameraModel &cam) {
@@ -238,26 +246,34 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   bool f_degenerate = false;
   const char *pl_mode = "none";
 
-  // Defer optical-flow pyramid acquisition until AFTER LighterGlue HTP inference completes:
-  // when pure LighterGlue + seeded sub-pixel refinement runs, shifts > 2 px are rejected so a
-  // level-0 pyramid suffices (15x15 at 960x720 or 11x11 at 640x480, built on stereo_thread during HTP wait).
+  // Always maintain a multi-level (maxLevel = 3) cam0 optical-flow pyramid so fast motion tracks
+  // cleanly across 1920x1440 / 960x720 / 640x480 whenever KLT runs or seeded PyrLK refines matches.
   const int kLkWin = hiResPyr ? 21 : 15;
-  const int kSeedLkWin = hiResPyr ? 15 : 11;
   const bool klt_bridge_on = (g_klt_fallback_on.load(std::memory_order_relaxed) != 0);
-  const bool seed_only_pyr = (use_lg && !klt_bridge_on);
-  const int cur_pyr_max_level = seed_only_pyr ? 0 : 3;
-  const int cur_pyr_win = seed_only_pyr ? kSeedLkWin : kLkWin;
+  const int cur_pyr_max_level = 3;
+  const int cur_pyr_win = kLkWin;
+  int built_pyr_level = cur_pyr_max_level;
   std::vector<cv::Mat> cur_pyr;
   auto ensureCurPyr = [&]() {
     if (!cur_pyr.empty()) return;
-    if (seed_only_pyr && await_cam0_pyr && await_cam0_pyr(cur_pyr) && !cur_pyr.empty() &&
+    if (await_cam0_pyr && await_cam0_pyr(cur_pyr) && !cur_pyr.empty() &&
         cur_pyr[0].cols == pyrW && cur_pyr[0].rows == pyrH) {
-      return;
+      const bool has_deriv = (cur_pyr.size() >= 2 && cur_pyr[1].type() == CV_16SC2);
+      const int avail_levels = has_deriv
+          ? (static_cast<int>(cur_pyr.size()) / 2 - 1)
+          : (static_cast<int>(cur_pyr.size()) - 1);
+      if (avail_levels >= cur_pyr_max_level) {
+        built_pyr_level = std::min(avail_levels, cur_pyr_max_level);
+        return;
+      }
     }
     cur_pyr.clear();
-    cv::buildOpticalFlowPyramid(gray, cur_pyr, cv::Size(cur_pyr_win, cur_pyr_win), cur_pyr_max_level, true);
+    built_pyr_level = cv::buildOpticalFlowPyramid(
+        gray, cur_pyr, cv::Size(cur_pyr_win, cur_pyr_win), cur_pyr_max_level, true);
   };
-  const int shared_pyr_level = std::min(prev_pyr_max_level_, cur_pyr_max_level);
+  auto sharedPyrLevel = [&]() -> int {
+    return std::max(0, std::min(prev_pyr_max_level_, built_pyr_level));
+  };
   const int shared_pyr_win = (prev_pyr_win_ > 0) ? std::min(prev_pyr_win_, cur_pyr_win) : cur_pyr_win;
   double lg_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
 
@@ -331,13 +347,13 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         lk_fwd.push_back(toPyr(det_kp[b]));
       }
 
-      // Refine LightGlue matches to sub-pixel accuracy with seeded PyrLK at full `gray` resolution
-      // (960x720 -> 1.5x sharper sub-pixel corner lock than 640x480), reusing prebuilt pyramids.
+      // Refine LightGlue matches to sub-pixel accuracy with multi-level seeded PyrLK at full `gray`
+      // resolution (1920x1440 / 960x720 / 640x480), reusing prebuilt 4-level pyramids.
       if (!cand_a.empty()) {
         const auto t_lk0 = std::chrono::steady_clock::now();
         ensureCurPyr();
-        const int ref_level = std::min(0, shared_pyr_level);
-        const int ref_win = std::min(seed_only_pyr ? kSeedLkWin : kLkWin, shared_pyr_win);
+        const int ref_level = std::min(hiResPyr ? 2 : 1, sharedPyrLevel());
+        const int ref_win = std::min(kLkWin, shared_pyr_win);
         const float maxFbCanonPx = hiResPyr ? 0.35f : 0.40f;
         auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
         std::vector<uchar> st1, st2;
@@ -373,22 +389,23 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           }
         }
 
-        // Evaluate fallback cornerSubPix ONLY for rejected points (identical to original).
+        // Evaluate cornerSubPix fallback for rejected PyrLK matches (full 1.0 px clamp for integer
+        // XFeat detections; lightweight tightly-clamped 0.65 px polish for RaCo-C, skipping < 8 px border).
         std::vector<cv::Point2f> fallback_seeds;
         std::vector<size_t> fallback_k;
-        if (kp_cov == nullptr) {
-          for (size_t k = 0; k < cand_a.size(); ++k) {
-            if (!lk_accepted[k]) {
-              // Sub-pixel refine integer-grid XFeat fallback seeds only (RaCo-C kp_cov!=nullptr already
-              // emits continuous 3x3 softmax sub-pixel peaks aligned with its 2x2 covariance ellipse).
-              fallback_seeds.push_back(lk_seed[k]);
-              fallback_k.push_back(k);
-            }
+        for (size_t k = 0; k < cand_a.size(); ++k) {
+          if (!lk_accepted[k]) {
+            fallback_seeds.push_back(lk_seed[k]);
+            fallback_k.push_back(k);
           }
-          if (!fallback_seeds.empty()) {
-            refineCornerSubPixSafe(gray, fallback_seeds, W, H, 1.0f);
-            for (size_t j = 0; j < fallback_k.size(); ++j) lk_seed[fallback_k[j]] = fallback_seeds[j];
+        }
+        if (!fallback_seeds.empty()) {
+          if (kp_cov == nullptr) {
+            refineCornerSubPixSafe(gray, fallback_seeds, W, H, 1.0f, 15, 0.01);
+          } else {
+            refineCornerSubPixSafe(gray, fallback_seeds, W, H, 0.65f, 8, 0.02);
           }
+          for (size_t j = 0; j < fallback_k.size(); ++j) lk_seed[fallback_k[j]] = fallback_seeds[j];
         }
         lk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lk0).count();
 
@@ -434,16 +451,30 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
           std::vector<float> err;
+          const int bridge_level = std::min(3, sharedPyrLevel());
           const int bridge_win = std::min(kLkWin, shared_pyr_win);
-          parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(bridge_win, bridge_win), shared_pyr_level, crit);
-          parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(bridge_win, bridge_win), shared_pyr_level, crit);
-          for (size_t k = 0; k < um_idx.size() && klt_carried < bridge_cap; ++k) {
+          parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, um_prev, um_fwd, st1, err, cv::Size(bridge_win, bridge_win), bridge_level, crit);
+          parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(bridge_win, bridge_win), bridge_level, crit);
+          std::vector<int> bridge_a;
+          std::vector<cv::Point2f> bridge_pts;
+          bridge_a.reserve(std::min<size_t>(um_idx.size(), static_cast<size_t>(bridge_cap)));
+          bridge_pts.reserve(std::min<size_t>(um_idx.size(), static_cast<size_t>(bridge_cap)));
+          for (size_t k = 0; k < um_idx.size() && (int)bridge_pts.size() < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
             const cv::Point2f fwdCanon = fromPyr(um_fwd[k]);
             const cv::Point2f bwdCanon = fromPyr(um_bwd[k]);
             if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
             const int a = um_idx[k];
             if (cv::norm(bwdCanon - prev_kp_[a]) > 0.5f) continue;
+            bridge_a.push_back(a);
+            bridge_pts.push_back(fwdCanon);
+          }
+          if (!bridge_pts.empty()) {
+            refineCornerSubPixSafe(gray, bridge_pts, W, H, (kp_cov != nullptr) ? 0.50f : 0.75f, 8, 0.02);
+          }
+          for (size_t j = 0; j < bridge_pts.size(); ++j) {
+            const int a = bridge_a[j];
+            const cv::Point2f &fwdCanon = bridge_pts[j];
             // Refresh descriptor from an unused nearby SuperPoint detection if within 4 px.
             int near_det = -1;
             float best_d2 = 16.0f;
@@ -474,9 +505,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         }
       }
     } else if (!use_lg) {
-      // KLT fallback when LightGlue NPU is unavailable or explicitly disabled in settings.
+      // Multi-level KLT fallback (maxLevel = 3) when LightGlue NPU is unavailable or disabled.
       ensureCurPyr();
-      const int fb_level = std::min(2, shared_pyr_level);
+      const int fb_level = std::min(3, sharedPyrLevel());
       auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
       std::vector<cv::Point2f> prev_pyr_pts;
       prev_pyr_pts.reserve(prev_kp_.size());
@@ -487,12 +518,26 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       const int fb_win = std::min(kLkWin, shared_pyr_win);
       parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err, cv::Size(fb_win, fb_win), fb_level, crit);
       parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(fb_win, fb_win), fb_level, crit);
+      std::vector<size_t> klt_idx;
+      std::vector<cv::Point2f> klt_pts;
+      klt_idx.reserve(prev_kp_.size());
+      klt_pts.reserve(prev_kp_.size());
       for (size_t i = 0; i < prev_kp_.size(); ++i) {
         if (!st1[i] || !st2[i]) continue;
         const cv::Point2f fwdCanon = fromPyr(fwd[i]);
         const cv::Point2f bwdCanon = fromPyr(bwd[i]);
         if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
         if (cv::norm(bwdCanon - prev_kp_[i]) > 0.5f) continue;
+        klt_idx.push_back(i);
+        klt_pts.push_back(fwdCanon);
+      }
+      // Lightweight cornerSubPix polish when KLT tracks RaCo-C / XFeat features (skips < 8 px border).
+      if (!klt_pts.empty()) {
+        refineCornerSubPixSafe(gray, klt_pts, W, H, (kp_cov != nullptr) ? 0.50f : 0.75f, 8, 0.02);
+      }
+      for (size_t j = 0; j < klt_pts.size(); ++j) {
+        const size_t i = klt_idx[j];
+        const cv::Point2f &fwdCanon = klt_pts[j];
         tracked_kp.push_back(fwdCanon);
         tracked_un.push_back(cam_.undistort(fwdCanon.x, fwdCanon.y));
         tracked_prev_kp.push_back(prev_kp_[i]);
@@ -698,7 +743,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   auto computeMaxOutside = [](int inCount, int capTotal, float q) -> int {
     if (inCount < 20) return capTotal;  // Box off-screen/empty: keep full wide-FOV VIO alive
     const float qc = std::clamp(q, 0.10f, 0.95f);
-    constexpr int kMinTotalVio = 100;
+    constexpr int kMinTotalVio = kMinTotalVioFeatures;
     const int byRatio = (int)std::ceil((double)inCount * (1.0 - (double)qc) / (double)qc);
     const int floorOut = std::max(0, kMinTotalVio - inCount);
     return std::min(std::max(0, capTotal - inCount), std::max(byRatio, floorOut));
@@ -835,7 +880,9 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     }
   }
   if (kp_cov == nullptr) {
-    refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f);
+    refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f, 15, 0.01);
+  } else if (!use_lg || klt_bridge_on) {
+    refineCornerSubPixSafe(gray, new_pts, W, H, 0.65f, 8, 0.02);
   }
   const bool haveInitOmega = (omega_cam0 != nullptr && omega_cam0->allFinite());
   const bool haveInitVel = (vel_cam0 != nullptr && vel_cam0->allFinite() &&
@@ -1078,7 +1125,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   ensureCurPyr();
   prev_size_ = gray.size();
   prev_pyr_ = std::move(cur_pyr);
-  prev_pyr_max_level_ = cur_pyr_max_level;
+  prev_pyr_max_level_ = built_pyr_level;
   prev_pyr_win_ = cur_pyr_win;
   prev_ts_ = timestamp;
   prev_kp_ = std::move(all_kp);

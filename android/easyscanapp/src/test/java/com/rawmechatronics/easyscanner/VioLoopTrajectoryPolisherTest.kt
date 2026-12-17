@@ -162,4 +162,86 @@ class VioLoopTrajectoryPolisherTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun splatManifestCameraKeySkipsWideTdShiftForUwWhileApplyingToWideAndLegacyCameraIndex() {
+        val basePose = worldToCamFromCamCenter(0.0, 0.0, 0.0, 0.0).joinToString(" ")
+        val tsNs = 102_000_000_000L // 102.0 s
+        val tdShiftSec = 1.0        // Wide -> 103.0 s (dtz = 0.03 m); UW -> 102.0 s (dtz = 0.02 m)
+
+        fun buildManifest(dir: File): File {
+            val manifest = File(dir, "splat_session.json")
+            manifest.writeText(
+                JSONObject().put(
+                    "images",
+                    JSONArray()
+                        .put(JSONObject().put("file", "p0_wide.jpg").put("camera", 0).put("sensor_timestamp_ns", tsNs).put("vio_pose16", basePose))
+                        .put(JSONObject().put("file", "p1_uw.jpg").put("camera", 1).put("sensor_timestamp_ns", tsNs).put("vio_pose16", basePose))
+                        .put(JSONObject().put("file", "p2_legacy_wide.jpg").put("camera_index", 0).put("sensor_timestamp_ns", tsNs).put("vio_pose16", basePose))
+                        .put(JSONObject().put("file", "p3_legacy_uw.jpg").put("camera_index", 1).put("sensor_timestamp_ns", tsNs).put("vio_pose16", basePose))
+                        .put(JSONObject().put("file", "p4_default_wide.jpg").put("sensor_timestamp_ns", tsNs).put("vio_pose16", basePose)),
+                ).toString(2),
+            )
+            return manifest
+        }
+
+        fun assertCameraShifts(manifest: File) {
+            val imgs = JSONObject(manifest.readText()).getJSONArray("images")
+            fun zOf(idx: Int): Double {
+                val pose = imgs.getJSONObject(idx).getString("vio_pose16")
+                    .trim().split(Regex("\\s+")).map { it.toDouble() }.toDoubleArray()
+                return camCenterFromWorldToCam(pose)[2]
+            }
+            assertEquals("Wide (camera=0) must receive wideToVioTdShiftSec", 0.03, zOf(0), 1e-6)
+            assertEquals("UW (camera=1) must NOT receive wideToVioTdShiftSec", 0.02, zOf(1), 1e-6)
+            assertEquals("Legacy Wide (camera_index=0) must receive wideToVioTdShiftSec", 0.03, zOf(2), 1e-6)
+            assertEquals("Legacy UW (camera_index=1) must NOT receive wideToVioTdShiftSec", 0.02, zOf(3), 1e-6)
+            assertEquals("Missing camera key defaults to Wide (0)", 0.03, zOf(4), 1e-6)
+        }
+
+        // 4-DoF pose-graph polish
+        val dir4 = Files.createTempDirectory("vio-loop-camkey-4dof").toFile()
+        try {
+            val manifest = buildManifest(dir4)
+            val packed4 = doubleArrayOf(
+                100.0, 0.0, 0.0, 0.0, 0.0,
+                104.0, 0.0, 0.0, 0.0, 0.04,
+            )
+            val res = VioLoopTrajectoryPolisher.polishSession(
+                sessionDir = dir4,
+                packedDeltas = packed4,
+                loopCount = 1,
+                anchorCount = 10,
+                wideToVioTdShiftSec = tdShiftSec,
+            )
+            assertNotNull(res)
+            assertEquals(5, res!!.splatRowsUpdated)
+            assertCameraShifts(manifest)
+        } finally {
+            dir4.deleteRecursively()
+        }
+
+        // 6-DoF Global RaCo BA polish
+        val dir6 = Files.createTempDirectory("vio-loop-camkey-6dof").toFile()
+        try {
+            val manifest = buildManifest(dir6)
+            val packed6 = doubleArrayOf(
+                100.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                104.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.04,
+            )
+            val res = VioLoopTrajectoryPolisher.polishSession(
+                sessionDir = dir6,
+                packedDeltas = null,
+                loopCount = 0,
+                anchorCount = 10,
+                wideToVioTdShiftSec = tdShiftSec,
+                packedDeltas6DoF = packed6,
+            )
+            assertNotNull(res)
+            assertEquals(5, res!!.splatRowsUpdated)
+            assertCameraShifts(manifest)
+        } finally {
+            dir6.deleteRecursively()
+        }
+    }
 }

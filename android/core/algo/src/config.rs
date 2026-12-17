@@ -49,11 +49,13 @@ pub struct LaserCfg {
     /// Search the whole frame for the stripe when no board pose is available
     /// (the working volume can't be placed). Shown, never triangulated.
     pub without_board: bool,
+    /// Offload Pass 1 per-pixel response/peak scan to Vulkan compute GPU when available.
+    pub gpu: bool,
 }
 
 impl Default for LaserCfg {
     fn default() -> Self {
-        LaserCfg { enabled: true, color: "red".into(), thresh: 12, min_sat: 40, without_board: true }
+        LaserCfg { enabled: true, color: "red".into(), thresh: 12, min_sat: 40, without_board: true, gpu: true }
     }
 }
 

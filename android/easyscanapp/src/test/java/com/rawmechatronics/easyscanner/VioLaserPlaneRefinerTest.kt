@@ -685,4 +685,304 @@ class VioLaserPlaneRefinerTest {
             resHeal.refinedErrorMm < resHeal.initialErrorMm * 0.85,
         )
     }
+
+    /**
+     * Generates a synthetic Z-up orbit around a 36×36×79 mm upright box sitting on a tabletop
+     * (matching the real Fold5 calibration box scan), parameterized by azimuth range `[azStartDeg, azEndDeg]`.
+     */
+    private fun make36x36x79BoxOrbit(
+        trueYawDeg: Double, trueRollDeg: Double, trueBaselineMm: Double,
+        recYawDeg: Double, recRollDeg: Double, recBaselineMm: Double,
+        azStartDeg: Double = 0.0,
+        azEndDeg: Double = 360.0,
+        nFrames: Int = 96,
+    ): List<VioLaserPlaneRefiner.InputFrame> {
+        fun planeN(yawDeg: Double, rollDeg: Double): DoubleArray {
+            val yr = Math.toRadians(yawDeg); val rr = Math.toRadians(rollDeg)
+            return doubleArrayOf(cos(yr) * cos(rr), sin(rr), sin(yr) * cos(rr))
+        }
+        val tN = planeN(trueYawDeg, trueRollDeg); val tDM = -trueBaselineMm * 0.001
+        val rN = planeN(recYawDeg, recRollDeg); val rDM = -recBaselineMm * 0.001
+        val hBox = 0.018
+        val topZ = 0.079
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        for (fi in 0 until nFrames) {
+            val frac = fi.toDouble() / (nFrames - 1).coerceAtLeast(1)
+            val az = Math.toRadians(azStartDeg + frac * (azEndDeg - azStartDeg))
+            val dist = 0.240 + 0.030 * cos(az * 2.0)
+            val camZ = 0.145 + 0.020 * sin(az * 3.0)
+            val cx = dist * cos(az)
+            val cy = dist * sin(az)
+            var zx = -cx; var zy = -cy; var zz = 0.039 - camZ
+            val zl = sqrt(zx * zx + zy * zy + zz * zz)
+            zx /= zl; zy /= zl; zz /= zl
+            var xx = zy; var xy = -zx; val xz = 0.0
+            val xl = sqrt(xx * xx + xy * xy)
+            xx /= xl; xy /= xl
+            val yx = zy * xz - zz * xy
+            val yy = zz * xx - zx * xz
+            val yz = zx * xy - zy * xx
+            val r = doubleArrayOf(xx, xy, xz, yx, yy, yz, zx, zy, zz)
+            val zOrigin = sqrt(cx * cx + cy * cy + (camZ - 0.039) * (camZ - 0.039))
+            val xAim = (-tDM - tN[2] * zOrigin) / tN[0]
+            val sweepOff = -xAim + 0.012 * sin(fi * 0.7)
+            val eyeX = cx + sweepOff * xx
+            val eyeY = cy + sweepOff * xy
+            val eyeZ = camZ
+            val t = doubleArrayOf(
+                -(r[0] * eyeX + r[1] * eyeY + r[2] * eyeZ),
+                -(r[3] * eyeX + r[4] * eyeY + r[5] * eyeZ),
+                -(r[6] * eyeX + r[7] * eyeY + r[8] * eyeZ),
+            )
+            val pose = RigidPose(r, t)
+            val stripeByRow = HashMap<Int, FloatArray>()
+            fun emitWorldPoint(wx: Double, wy: Double, wz: Double) {
+                val c = pose.worldToCamera(wx, wy, wz)
+                if (c[2] < 0.08 || c[2] > 0.85) return
+                val rx = c[0] / c[2]; val ry = c[1] / c[2]
+                val den = rN[0] * rx + rN[1] * ry + rN[2]
+                if (den <= 0.05) return
+                val zr = (-rDM) / den
+                if (zr < 0.07 || zr > 0.95) return
+                val rowBin = kotlin.math.round(ry * 400.0).toInt()
+                val prev = stripeByRow[rowBin]
+                if (prev == null || c[2].toFloat() < prev[1]) {
+                    stripeByRow[rowBin] = floatArrayOf(ry.toFloat(), c[2].toFloat(), (rx * zr).toFloat(), (ry * zr).toFloat(), zr.toFloat())
+                }
+            }
+            fun intersectSegment(p0: DoubleArray, p1: DoubleArray) {
+                val c0 = pose.worldToCamera(p0[0], p0[1], p0[2])
+                val c1 = pose.worldToCamera(p1[0], p1[1], p1[2])
+                val f0 = tN[0] * c0[0] + tN[1] * c0[1] + tN[2] * c0[2] + tDM
+                val f1 = tN[0] * c1[0] + tN[1] * c1[1] + tN[2] * c1[2] + tDM
+                if (f0 * f1 > 0.0 || f0 == f1) return
+                val u = f0 / (f0 - f1)
+                emitWorldPoint(p0[0] + u * (p1[0] - p0[0]), p0[1] + u * (p1[1] - p0[1]), p0[2] + u * (p1[2] - p0[2]))
+            }
+            val visibleX = if (eyeX > 0) hBox else -hBox
+            val visibleY = if (eyeY > 0) hBox else -hBox
+            for (kz in 1..24) {
+                val wz = kz * (topZ / 25.0)
+                intersectSegment(doubleArrayOf(visibleX, -hBox, wz), doubleArrayOf(visibleX, hBox, wz))
+                intersectSegment(doubleArrayOf(-hBox, visibleY, wz), doubleArrayOf(hBox, visibleY, wz))
+            }
+            for (ky in -6..6) {
+                val wy = ky * (hBox / 6.0)
+                intersectSegment(doubleArrayOf(-hBox, wy, topZ), doubleArrayOf(hBox, wy, topZ))
+            }
+            // Tabletop z = 0 outside box footprint.
+            val nwx = r[0] * tN[0] + r[3] * tN[1] + r[6] * tN[2]
+            val nwy = r[1] * tN[0] + r[4] * tN[1] + r[7] * tN[2]
+            val dw = tDM + tN[0] * t[0] + tN[1] * t[1] + tN[2] * t[2]
+            val n2 = nwx * nwx + nwy * nwy
+            if (n2 > 1e-6) {
+                val p0x = -dw * nwx / n2
+                val p0y = -dw * nwy / n2
+                val invN = 1.0 / sqrt(n2)
+                val dxLine = -nwy * invN
+                val dyLine = nwx * invN
+                for (k in -28..28) {
+                    val s = k * 0.004
+                    val wx = p0x + s * dxLine
+                    val wy = p0y + s * dyLine
+                    if (kotlin.math.abs(wx) <= 0.12 && kotlin.math.abs(wy) <= 0.12 &&
+                        (kotlin.math.abs(wx) > hBox + 0.004 || kotlin.math.abs(wy) > hBox + 0.004)
+                    ) {
+                        emitWorldPoint(wx, wy, 0.0)
+                    }
+                }
+            }
+            val stripe = stripeByRow.values.sortedBy { it[0] }
+            if (stripe.size >= 24) {
+                val pts = FloatArray(stripe.size * 3)
+                for (i in stripe.indices) {
+                    pts[i * 3] = stripe[i][2]
+                    pts[i * 3 + 1] = stripe[i][3]
+                    pts[i * 3 + 2] = stripe[i][4]
+                }
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts))
+            }
+        }
+        return frames
+    }
+
+    @Test
+    fun refinePostGlobalBaRecoversFold5BoxBaselineShiftAndRespectsCaps() {
+        // Replicate the real Fold5 36×36×79 mm box scan: [FAIR] 54.2 mm baseline vs true 50.5 mm.
+        val frames = make36x36x79BoxOrbit(
+            trueYawDeg = 14.0, trueRollDeg = -1.5, trueBaselineMm = 50.5,
+            recYawDeg = 14.0, recRollDeg = -1.5, recBaselineMm = 54.2,
+        )
+        assertTrue("Expected >= 60 box orbit frames, got ${frames.size}", frames.size >= 60)
+
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        assertNotNull("Expected refinePostGlobalBa to recover 54.2 -> 50.5 mm baseline shift", res)
+        res!!
+        assertEquals("Recovered baseline must snap back to 50.5 mm", 50.5, res.refinedPlane.baselineMm, 1.5)
+        assertTrue(
+            "Baseline delta must stay within <= 12 mm cap",
+            kotlin.math.abs(res.refinedPlane.baselineMm - res.initialPlane.baselineMm) <= 12.0,
+        )
+        val dotN = (res.initialPlane.nx * res.refinedPlane.nx +
+            res.initialPlane.ny * res.refinedPlane.ny +
+            res.initialPlane.nz * res.refinedPlane.nz).coerceIn(-1.0, 1.0)
+        val normalDeltaDeg = Math.toDegrees(kotlin.math.acos(dotN))
+        assertTrue("Normal rotation must stay within <= 4.0 deg cap, got $normalDeltaDeg", normalDeltaDeg <= 4.0)
+        assertTrue(
+            "Cross-view residual must drop strictly (${res.initialErrorMm} -> ${res.refinedErrorMm} mm)",
+            res.refinedErrorMm < 1.2 && res.refinedErrorMm < res.initialErrorMm * 0.45,
+        )
+
+        // Idempotence: a second pass on reprojected frames must return null.
+        val reprojected = frames.map { f ->
+            VioLaserPlaneRefiner.InputFrame(f.pose, VioLaserPlaneRefiner.reprojectFramePointsMeters(f.pointsCamM, res.refinedPlane))
+        }
+        assertNull("Already-refined box scan must not be re-perturbed", VioLaserPlaneRefiner.refinePostGlobalBa(reprojected))
+    }
+
+    @Test
+    fun refinePostGlobalBaRejectsSingleFlatVerticalWallEvenAcrossWideSweep() {
+        // Single flat vertical wall at x = 0 viewed across a wide 90° camera sweep (-45°..+45°):
+        // all vertical surface normals are parallel, so baseline & yaw are degenerate -> must refuse!
+        val tYaw = Math.toRadians(12.0); val tRoll = Math.toRadians(-1.0)
+        val tNx = cos(tYaw) * cos(tRoll); val tNy = sin(tRoll); val tNz = sin(tYaw) * cos(tRoll)
+        val tDM = -0.0505
+        val rDM = -0.0542
+
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        for (fi in 0 until 72) {
+            val frac = fi.toDouble() / 71.0
+            val az = Math.toRadians(-45.0 + frac * 90.0)
+            val dist = 0.26 + 0.02 * sin(fi * 0.3)
+            val cx = dist * cos(az)
+            val cy = dist * sin(az)
+            val cz = 0.07
+            var zx = -cx; var zy = -cy; val zz = 0.0
+            val zl = sqrt(zx * zx + zy * zy)
+            zx /= zl; zy /= zl
+            val xx = zy; val xy = -zx; val xz = 0.0
+            val yx = 0.0; val yy = 0.0; val yz = -1.0
+            val r = doubleArrayOf(xx, xy, xz, yx, yy, yz, zx, zy, zz)
+            val eyeY = cy + 0.04 * sin(fi * 0.5)
+            val t = doubleArrayOf(
+                -(r[0] * cx + r[1] * eyeY + r[2] * cz),
+                -(r[3] * cx + r[4] * eyeY + r[5] * cz),
+                -(r[6] * cx + r[7] * eyeY + r[8] * cz),
+            )
+            val pose = RigidPose(r, t)
+            val pts = ArrayList<Float>()
+            for (kz in 0..28) {
+                val wz = 0.005 + kz * 0.0045
+                val c0 = pose.worldToCamera(0.0, -0.18, wz)
+                val c1 = pose.worldToCamera(0.0, 0.18, wz)
+                val f0 = tNx * c0[0] + tNy * c0[1] + tNz * c0[2] + tDM
+                val f1 = tNx * c1[0] + tNy * c1[1] + tNz * c1[2] + tDM
+                if (f0 * f1 > 0.0 || f0 == f1) continue
+                val u = f0 / (f0 - f1)
+                val xc = c0[0] + u * (c1[0] - c0[0])
+                val yc = c0[1] + u * (c1[1] - c0[1])
+                val zc = c0[2] + u * (c1[2] - c0[2])
+                if (zc < 0.08 || zc > 0.80) continue
+                val rx = xc / zc; val ry = yc / zc
+                val den = tNx * rx + tNy * ry + tNz
+                if (den <= 0.05) continue
+                val zr = (-rDM) / den
+                pts.add((rx * zr).toFloat()); pts.add((ry * zr).toFloat()); pts.add(zr.toFloat())
+            }
+            if (pts.size >= 60) {
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts.toFloatArray()))
+            }
+        }
+        assertTrue("Expected >= 40 flat-wall frames, got ${frames.size}", frames.size >= 40)
+        assertNull(
+            "Single flat vertical wall must be rejected even across a 90° camera sweep",
+            VioLaserPlaneRefiner.refinePostGlobalBa(frames),
+        )
+    }
+
+    @Test
+    fun refinePostGlobalBaRejectsNarrowAzimuthSweepStraddlingSectorBins() {
+        // 35° sweep (-32°..+3°) crosses 3 quantized 30° sector bins, but true azimuth span is < 60°!
+        val frames = make36x36x79BoxOrbit(
+            trueYawDeg = 14.0, trueRollDeg = -1.5, trueBaselineMm = 50.5,
+            recYawDeg = 14.0, recRollDeg = -1.5, recBaselineMm = 54.2,
+            azStartDeg = -32.0, azEndDeg = 3.0, nFrames = 48,
+        )
+        assertTrue("Expected >= 30 narrow-span frames, got ${frames.size}", frames.size >= 30)
+        assertNull(
+            "Narrow 35° sweep straddling 3 sector edges must be rejected by exact azimuth span gate",
+            VioLaserPlaneRefiner.refinePostGlobalBa(frames),
+        )
+    }
+
+    @Test
+    fun refinePostGlobalBaRollsBackOrCapsExtremeUnphysicalBaselineBias() {
+        // Extreme 28 mm baseline error (> 12 mm physical cap): must never emit a >12 mm jump
+        // or a degraded residual — rolls back cleanly or stays strictly within physical caps.
+        val frames = make36x36x79BoxOrbit(
+            trueYawDeg = 14.0, trueRollDeg = -1.5, trueBaselineMm = 50.5,
+            recYawDeg = 14.0, recRollDeg = -1.5, recBaselineMm = 78.5,
+        )
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames)
+        if (res != null) {
+            val dDelta = kotlin.math.abs(res.refinedPlane.baselineMm - res.initialPlane.baselineMm)
+            assertTrue("Baseline delta must never exceed 12 mm cap, got $dDelta", dDelta <= 12.0 + 1e-4)
+            assertTrue(
+                "Any accepted refinement must strictly improve cross-view residual",
+                res.refinedErrorMm < res.initialErrorMm * 0.84,
+            )
+        }
+    }
+
+    @Test
+    fun laserOnlyExporterPostBaRefinesBoardPlaneSessionOnlyWithoutTouchingDiskFile() {
+        val frames = make36x36x79BoxOrbit(
+            trueYawDeg = 14.0, trueRollDeg = -1.5, trueBaselineMm = 50.5,
+            recYawDeg = 14.0, recRollDeg = -1.5, recBaselineMm = 54.2,
+            nFrames = 84,
+        )
+        val tmpRoot = java.io.File.createTempFile("postba_board_purity_", "").apply { delete(); mkdirs() }
+        try {
+            val sessionDir = java.io.File(tmpRoot, "session").apply { mkdirs() }
+            val filesDir = java.io.File(tmpRoot, "files").apply { mkdirs() }
+            val laserDir = java.io.File(sessionDir, "laser").apply { mkdirs() }
+
+            // Seed a Board-calibrated laser_plane.json matching the biased 54.2 mm capture plane.
+            val yr = Math.toRadians(14.0); val rr = Math.toRadians(-1.5)
+            val rNx = cos(yr) * cos(rr); val rNy = sin(rr); val rNz = sin(yr) * cos(rr)
+            val boardFile = java.io.File(filesDir, "laser_plane.json")
+            val boardJson = """{"normal": [$rNx, $rNy, $rNz], "d": -54.2, "rms": 0.45}"""
+            boardFile.writeText(boardJson)
+
+            val csvSb = StringBuilder(
+                "frame,ts_ns,scan_on,detected,corners,cam_x,cam_y,cam_z,roll,pitch,yaw,distance,reproj_rms,fx,fy,cx,cy,laser_state,laser_points,proc_ms,laser_cam_count,pose16,vio_pose16,jpeg\n",
+            )
+            for (fi in frames.indices) {
+                val f = frames[fi]
+                val r = f.pose.r; val t = f.pose.t
+                val poseStr = "${r[0]} ${r[1]} ${r[2]} ${t[0]} ${r[3]} ${r[4]} ${r[5]} ${t[1]} ${r[6]} ${r[7]} ${r[8]} ${t[2]} 0 0 0 1"
+                val nPts = f.pointsCamM.size / 3
+                csvSb.append("$fi,${fi * 33_000_000L},1,0,0,0,0,0,0,0,0,240,0,700,700,320,240,2,$nPts,4.0,$nPts,,$poseStr,\n")
+                val bb = java.nio.ByteBuffer.allocate(f.pointsCamM.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                for (v in f.pointsCamM) bb.putFloat(v * 1000f)
+                java.io.File(laserDir, "f%05d.f32".format(fi)).writeBytes(bb.array())
+            }
+            java.io.File(sessionDir, "frames.csv").writeText(csvSb.toString())
+
+            val res = LaserOnlyExporter.export(
+                sessionDir = sessionDir,
+                filesDir = filesDir,
+                cnnPostProcessEnabled = false,
+                planeRefinementEnabled = true,
+                usingBoardCalibratedPlane = true,
+                globalBaAccepted = true,
+            )
+            assertNotNull("Post-BA export should refine biased Board plane session-only", res.planeRefinedSummary)
+            assertTrue("Summary must declare session-only", res.planeRefinedSummary!!.contains("session-only"))
+            assertEquals("Expected ~-3.7 mm baseline correction", -3.7, res.planeBaselineDeltaMm, 1.5)
+            assertEquals("Board laser_plane.json on disk MUST remain byte-for-byte untouched", boardJson, boardFile.readText())
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
 }

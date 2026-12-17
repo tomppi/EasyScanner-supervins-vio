@@ -979,7 +979,7 @@ object LiveLaserCnnFilter {
         val ok = when {
             r == mx -> false
             g == mx -> 60 * (b - r) >= -41 * c
-            else -> 60 * (r - g) < -59 * c
+            else -> 60 * (r - g) < -48 * c
         }
         return if (ok) c else 0
     }

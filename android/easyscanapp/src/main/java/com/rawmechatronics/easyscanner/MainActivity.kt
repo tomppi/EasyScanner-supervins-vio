@@ -69,6 +69,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile private var stereoRig: StereoCameraRig? = null
     private val stereoDepth = StereoDepthEngine()
     private var stereoStatusText: String = ""
+    /** Lightweight live color UW preview renderer (active only when Dual Cam toggle is ON). */
+    private val uwPreviewRenderer = UwLivePreviewRenderer()
+    private var dualCamEnabled = false
+    private var torchEnabled = false
+    private var stereoUwYuvActive = false
+    private var hudCompact = false
+    private var autoCompactedHudForDual = false
+    private var lastUwPreviewStats: UwLivePreviewRenderer.FrameStats? = null
+    private var lastUwBorderColor = 0
+    /** Best-effort root KGSL GPU max-MHz clock locker (auto-acquired on resume, restored on pause/destroy). */
+    private val gpuClockLocker = RootGpuClockLocker { snap ->
+        main.post {
+            if (!isFinishing && !isDestroyed && ::b.isInitialized) {
+                syncGpuClockButtonUi(snap)
+            }
+        }
+    }
+    private var gpuMaxLockEnabled = true
     /** Analysis stream size chosen for this camera session (manifest metadata). */
     private var analysisSize: android.util.Size? = null
     @Volatile private var governor: ResolutionGovernor? = null
@@ -118,11 +136,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     @Volatile private var fusionStillSession: SplatCaptureSession? = null
     @Volatile private var fusionPass: FusionPass = FusionPass.PHOTOS
+    /** Clean 1920x1440 Lucky-Frame photos captured automatically during Pre-Scan VIO (laser OFF). */
+    @Volatile private var preScanPhotoSession: SplatCaptureSession? = null
+    /** Elapsed-realtime timestamp when Pre-Scan photo capture started (350 ms settle for USB laser OFF). */
+    @Volatile private var preScanPhotoStartMs: Long = 0L
+    /** Staged Pre-Scan photos carried into the active Fusion laser sweep until finish/discard. */
+    @Volatile private var activeFusionPhotos: SplatCaptureSession? = null
     private var splatFinishedDir: File? = null
     private var splatFinishedCount = 0
     private var splatFinishedResolution = ""
     /** Result of direct Laser-Only PLY + STL export for Step.DONE actions. */
     private var laserOnlyExportResult: LaserOnlyExporter.Result? = null
+    /** Set once Fusion Post-Scan BA + Laser P2Pl + CNN finish so Step.DONE never races ahead. */
+    private var fusionReadyDir: File? = null
     private var pendingCaptureStep: Step = Step.FUSION
     private var splatLaserSuppressed = false
     private var engineSkipBoard: Boolean? = null
@@ -160,6 +186,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile private var vio: VioRunner? = null
     /** True while [ensureVio] is asynchronously creating/loading SuperVINS on `es-proc`. */
     @Volatile private var vioStarting = false
+    @Volatile private var vioStartingPyrW = 0
+    @Volatile private var vioStartingWideCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile private var vioStartingUwCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile private var vioStartingLogicalSync = false
     @Volatile private var vioStartGen = 0
     /** Live DA3/MVS coarse mesh + real-time metric laser detail refinement. */
     private lateinit var liveMesh: LiveMeshController
@@ -228,6 +258,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         processor.reloadFocusIntrinsicsModel()
         syncRangeSettings()
+        // Clean up any abandoned Pre-Scan photo staging directories left in cacheDir from a prior kill.
+        Thread({
+            runCatching {
+                cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("prescan-photos-") }
+                    ?.forEach { it.deleteRecursively() }
+            }
+        }, "es-prescan-cleanup").start()
         camera = CameraController(
             mgr, processor.handler, processor,
             onError = { msg -> main.post { onError(msg) } },
@@ -239,10 +276,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             uwImageHandler = processor.uwDrainHandler,
             onStereoStatus = { active, detail -> main.post { onStereoRigStatus(active, detail) } },
             onStreamCropsChanged = { wc, uc -> reconfigureStereoDepthCrops(wc, uc) },
+            onUwAnalysisSizeFallback = { newSz -> main.post { onUwAnalysisSizeFallback(newSz) } },
         )
         processor.stereoDepthEngine = stereoDepth
         processor.rollingShutterSkewNsProvider = { camera.rollingShutterSkewNs }
         processor.uwRollingShutterSkewNsProvider = { camera.uwRollingShutterSkewNs }
+        processor.wideIsoProvider = { camera.wideIso }
+        processor.uwIsoProvider = { camera.uwIso }
         // Stereo rig discovery + wideFactoryGuess + VIO startup run once in startCamera() on resume.
         b.overlay.source = processor.results
         b.overlay.targetTracker = processor.targetTracker
@@ -252,6 +292,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.vioSurfaceCalibrator = processor.vioSurfaceCalibrator
         b.overlay.vioMemoryOverlay = processor.vioMemoryOverlay
         b.overlay.laserAfTracker = processor.laserAfTracker
+        b.overlay.liveLaserDriftMonitor = processor.liveLaserDriftMonitor
         b.overlay.onPreviewTap = { u, v ->
             // Ignore preview taps when tap-to-place 3D Scan Box is OFF or the box is locked.
             if (!scanBoxLocked && (settings?.tapToPlaceBox == true)) {
@@ -390,6 +431,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         syncZuptToggleUi()
         initTrackRoiUi()
+        initDualCamAndHudUi()
         b.rangeCard.setOnClickListener { showRangeDialog() }
         b.modes.check(R.id.modeView)
         b.modes.addOnButtonCheckedListener { _, id, checked ->
@@ -485,29 +527,31 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             intent.removeExtra(EXTRA_IMU_TRUST_CALIB)
             main.postDelayed({ showImuTrustCalibDialog() }, 600L)
         }
-        val rootForFit = findViewById<android.view.View>(R.id.root)
-        rootForFit.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        b.previewStage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             // Defer layout-param updates out of onLayout to prevent recursive layout passes and
             // button jumping when status text wraps by one line during calibration.
-            rootForFit.post { fitPreviewToScreen() }
+            b.previewStage.post { fitPreviewToScreen() }
         }
-        rootForFit.post { fitPreviewToScreen() }
+        b.previewStage.post { fitPreviewToScreen(force = true) }
     }
 
-    private var lastFitRootW = 0
-    private var lastFitRootH = 0
+    private var lastFitStageW = 0
+    private var lastFitStageH = 0
     private var lastFitRatioW = 0f
     private var lastFitRatioH = 0f
+    private var lastFitDual = false
+    private var lastFitHoriz = true
 
-    /** Size the preview to the room left above the panel using the active sensor's aspect ratio. */
-    private fun fitPreviewToScreen() {
-        val root = findViewById<android.view.View>(R.id.root) ?: return
-        val frame = findViewById<android.view.View>(R.id.previewFrame) ?: return
-        val panel = findViewById<android.view.View>(R.id.panel) ?: return
-        val wAvail = root.width - root.paddingLeft - root.paddingRight
-        var panelH = panel.height
-        if (panelH <= 0) panelH = (root.height * 0.45f).toInt()   // first pass: panel not measured yet
-        val hAvail = root.height - root.paddingTop - root.paddingBottom - panelH
+    /**
+     * Size the Wide (and optional Ultrawide) camera viewports inside [b.previewStage] using the
+     * active sensor's aspect ratio. Automatically picks side-by-side on wide/unfolded screens and
+     * top-bottom stacked on tall/folded screens whenever Dual Cam is ON.
+     */
+    private fun fitPreviewToScreen(force: Boolean = false) {
+        if (!::b.isInitialized) return
+        val stage = b.previewStage
+        val wAvail = stage.width - stage.paddingLeft - stage.paddingRight
+        val hAvail = stage.height - stage.paddingTop - stage.paddingBottom
         if (wAvail <= 0 || hAvail <= 0) return
         val inf = info
         val pv = inf?.previewSize
@@ -521,27 +565,325 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             ratioW = 3f
             ratioH = 4f
         }
-        val s = minOf(wAvail / ratioW, hAvail / ratioH)
-        val w = (ratioW * s).toInt().coerceAtLeast(1)
-        val h = (ratioH * s).toInt().coerceAtLeast(1)
-        val lp = frame.layoutParams
-        val rootChanged = root.width != lastFitRootW || root.height != lastFitRootH
+        val dp = resources.displayMetrics.density
+        val gapPx = if (dualCamEnabled) (4f * dp).roundToInt().coerceAtLeast(2) else 0
+        val fit = DualPreviewLayout.compute(
+            availW = wAvail,
+            availH = hAvail,
+            ratioW = ratioW,
+            ratioH = ratioH,
+            dualEnabled = dualCamEnabled,
+            gapPx = gapPx,
+        )
+        val w = fit.streamWidth
+        val h = fit.streamHeight
+        val wideLp = b.previewFrame.layoutParams as LinearLayout.LayoutParams
+        val uwLp = b.uwPreviewFrame.layoutParams as LinearLayout.LayoutParams
+        val stageWChanged = wAvail != lastFitStageW
         val ratioChanged = ratioW != lastFitRatioW || ratioH != lastFitRatioH
-        // Ignore small 1-line panel text wraps (< 56 px) so preview & calibration buttons never jump.
-        val significantChange = rootChanged || ratioChanged || lp.width <= 1 || lp.height <= 1 ||
-            kotlin.math.abs(lp.height - h) >= 56
-        if (significantChange && (lp.width != w || lp.height != h)) {
-            lastFitRootW = root.width
-            lastFitRootH = root.height
+        val dualChanged = dualCamEnabled != lastFitDual || fit.horizontal != lastFitHoriz
+        // Ignore tiny 1-line text wraps (< 40 px) so preview & calibration buttons never jump.
+        val significantChange = force || stageWChanged || ratioChanged || dualChanged ||
+            wideLp.width <= 1 || wideLp.height <= 1 ||
+            kotlin.math.abs(wideLp.height - h) >= 40 ||
+            kotlin.math.abs(wAvail - lastFitStageW) >= 40 ||
+            kotlin.math.abs(hAvail - lastFitStageH) >= 40
+        if (significantChange && (
+                wideLp.width != w || wideLp.height != h ||
+                    dualChanged ||
+                    (dualCamEnabled && (uwLp.width != w || uwLp.height != h))
+                )
+        ) {
+            lastFitStageW = wAvail
+            lastFitStageH = hAvail
             lastFitRatioW = ratioW
             lastFitRatioH = ratioH
-            lp.width = w
-            lp.height = h
-            frame.layoutParams = lp
-            android.util.Log.i("EasyScanner", "fitPreview sizes root=" + root.width + "x" + root.height +
-                    " panelH=" + panel.height + " availH=" + hAvail + " preview=" + w + "x" + h +
-                    " ratio=" + ratioW.toInt() + ":" + ratioH.toInt())
+            lastFitDual = dualCamEnabled
+            lastFitHoriz = fit.horizontal
+
+            b.cameraSplitContainer.orientation =
+                if (fit.horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            wideLp.width = w
+            wideLp.height = h
+            wideLp.marginEnd = if (dualCamEnabled && fit.horizontal) gapPx else 0
+            wideLp.bottomMargin = if (dualCamEnabled && !fit.horizontal) gapPx else 0
+            b.previewFrame.layoutParams = wideLp
+
+            uwLp.width = w
+            uwLp.height = h
+            uwLp.marginEnd = 0
+            uwLp.bottomMargin = 0
+            b.uwPreviewFrame.layoutParams = uwLp
+
+            if (b.fusionPreviewCard.visibility == View.VISIBLE) {
+                applyFusionPreviewLayout()
+            }
+            android.util.Log.i(
+                "EasyScanner",
+                "fitPreview sizes stage=${wAvail}x${hAvail} preview=${w}x${h} dual=$dualCamEnabled " +
+                    "layout=${if (fit.horizontal) "H" else "V"} ratio=${ratioW.toInt()}:${ratioH.toInt()}",
+            )
         }
+    }
+
+    private fun initDualCamAndHudUi() {
+        dualCamEnabled = prefs().getBoolean(PREF_DUAL_CAM_PREVIEW, false)
+        hudCompact = prefs().getBoolean(PREF_HUD_COMPACT, false)
+        uwPreviewRenderer.onFrameRendered = { bmp, stats ->
+            onUwPreviewFrame(bmp, stats)
+        }
+        b.dualCamButton.setOnClickListener { toggleDualCamPreview() }
+        b.torchButton.setOnClickListener { toggleTorch() }
+        syncTorchUi()
+        b.uwPreviewFrame.setOnClickListener {
+            val st = lastUwPreviewStats
+            val expMs = camera.uwExposureNs / 1e6
+            val iso = camera.uwIso
+            val expPart = buildString {
+                if (expMs > 0.01) append("%.1fms ".format(Locale.US, expMs))
+                if (iso > 0) append("ISO $iso")
+            }.trim()
+            val msg = if (st != null) {
+                val grade = when {
+                    st.isDark -> "DARK"
+                    st.isDim -> "DIM"
+                    st.isOverexposed -> "BRIGHT"
+                    else -> "OK"
+                }
+                "UW $grade · mean Y=${st.meanLuma}/255 · ${st.darkPct}% dark" +
+                    if (expPart.isNotEmpty()) " · $expPart" else ""
+            } else {
+                "Waiting for Ultrawide camera frames…"
+            }
+            showToast(msg, Toast.LENGTH_SHORT)
+        }
+        b.hudToggleButton.setOnClickListener { toggleHudCompact(userInitiated = true) }
+        b.hud.setOnClickListener { toggleHudCompact(userInitiated = true) }
+        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, true)
+        b.gpuClockButton.setOnClickListener { toggleGpuClockLock() }
+        syncGpuClockButtonUi(gpuClockLocker.snapshot)
+        syncHudCompactUi()
+        syncDualCamUi(forceRefit = false)
+    }
+
+    private data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
+
+    private fun toggleGpuClockLock() {
+        val next = !gpuMaxLockEnabled
+        gpuMaxLockEnabled = next
+        prefs().edit().putBoolean(PREF_GPU_MAX_LOCK, next).apply()
+        if (next) {
+            gpuClockLocker.acquire()
+            showToast("GPU max-MHz lock ON (locking via root…)", Toast.LENGTH_SHORT)
+        } else {
+            gpuClockLocker.release(shutdown = false)
+            showToast("GPU max-MHz lock OFF (restored stock governor)", Toast.LENGTH_SHORT)
+        }
+        syncGpuClockButtonUi(gpuClockLocker.snapshot)
+    }
+
+    private fun syncGpuClockButtonUi(snap: RootGpuClockLocker.Snapshot = gpuClockLocker.snapshot) {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        val style = when {
+            !gpuMaxLockEnabled || snap.status == RootGpuClockLocker.Status.OFF ->
+                GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
+            snap.status == RootGpuClockLocker.Status.LOCKED ->
+                GpuPillStyle("GPU: ${snap.lockedMhz}M", 0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt())
+            snap.status == RootGpuClockLocker.Status.LOCKING ->
+                GpuPillStyle("GPU: …", 0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+            snap.status == RootGpuClockLocker.Status.DENIED ->
+                GpuPillStyle("GPU: NO-SU", 0xCC451A1A.toInt(), 0xFFF87171.toInt(), 0xFFFECACA.toInt())
+            else ->
+                GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF475569.toInt(), 0xFF94A3B8.toInt())
+        }
+        b.gpuClockButton.text = style.label
+        b.gpuClockButton.setTextColor(style.text)
+        b.gpuClockButton.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            setColor(style.fill)
+            setStroke((1.2f * dp).toInt().coerceAtLeast(1), style.stroke)
+        }
+    }
+
+    private fun toggleTorch() {
+        val next = !torchEnabled
+        if (next && cameraStarted && !camera.activeDeviceHasFlash && info?.hasFlash == false) {
+            showToast("No rear flash available on this camera", Toast.LENGTH_SHORT)
+            return
+        }
+        torchEnabled = next
+        camera.setTorchEnabled(next)
+        syncTorchUi()
+    }
+
+    private fun syncTorchUi() {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        val on = torchEnabled
+        b.torchButton.text = if (on) "TORCH: ON" else "TORCH: OFF"
+        b.torchButton.setTextColor(if (on) 0xFFFEF3C7.toInt() else 0xFFCBD5E1.toInt())
+        b.torchButton.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            if (on) {
+                setColor(0xCC78350F.toInt())
+                setStroke((1.3f * dp).toInt().coerceAtLeast(1), 0xFFFBBF24.toInt())
+            } else {
+                setColor(0xCC1E293B.toInt())
+                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+            }
+        }
+    }
+
+    private fun toggleDualCamPreview() {
+        if (!dualCamEnabled && cameraStarted && stereoRig == null) {
+            showToast("Dual camera view requires a Wide + Ultrawide stereo rig", Toast.LENGTH_SHORT)
+            return
+        }
+        val next = !dualCamEnabled
+        dualCamEnabled = next
+        prefs().edit().putBoolean(PREF_DUAL_CAM_PREVIEW, next).apply()
+        if (next) {
+            // On narrow tall screens (e.g. Fold5 cover screen), compact the HUD bar automatically
+            // so stacked Wide + UW streams get maximum height; user can expand HUD anytime.
+            val stageW = b.previewStage.width
+            val stageH = b.previewStage.height
+            if (stageW > 0 && stageH > stageW * 1.15f && !hudCompact) {
+                autoCompactedHudForDual = true
+                hudCompact = true
+                syncHudCompactUi()
+            }
+        } else if (autoCompactedHudForDual) {
+            autoCompactedHudForDual = false
+            hudCompact = false
+            syncHudCompactUi()
+        }
+        syncDualCamUi(forceRefit = true)
+        if (next && cameraStarted && stereoRig != null && !stereoUwYuvActive) {
+            camera.close()
+            cameraStarted = false
+            startCamera()
+        }
+    }
+
+    private fun toggleHudCompact(userInitiated: Boolean) {
+        if (userInitiated) autoCompactedHudForDual = false
+        hudCompact = !hudCompact
+        prefs().edit().putBoolean(PREF_HUD_COMPACT, hudCompact).apply()
+        syncHudCompactUi()
+        renderHud()
+        b.previewStage.post { fitPreviewToScreen(force = true) }
+    }
+
+    private fun syncHudCompactUi() {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        b.hud.maxLines = if (hudCompact) 1 else 10
+        b.hudToggleButton.text = if (hudCompact) "HUD+" else "HUD−"
+        b.hudToggleButton.setTextColor(if (hudCompact) 0xFF94A3B8.toInt() else 0xFFE0F2FE.toInt())
+        b.hudToggleButton.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            if (hudCompact) {
+                setColor(0xCC1E293B.toInt())
+                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF475569.toInt())
+            } else {
+                setColor(0xCC0C4A6E.toInt())
+                setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF38BDF8.toInt())
+            }
+        }
+    }
+
+    private fun syncDualCamUi(forceRefit: Boolean = false) {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        val on = dualCamEnabled
+        b.dualCamButton.text = if (on) "DUAL: ON" else "DUAL: OFF"
+        b.dualCamButton.setTextColor(if (on) 0xFFE0F7FA.toInt() else 0xFFCBD5E1.toInt())
+        b.dualCamButton.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 6f * dp
+            if (on) {
+                setColor(0xCC0E4F5C.toInt())
+                setStroke((1.3f * dp).toInt().coerceAtLeast(1), 0xFF22D3EE.toInt())
+            } else {
+                setColor(0xCC1E293B.toInt())
+                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+            }
+        }
+        b.uwPreviewFrame.visibility = if (on) View.VISIBLE else View.GONE
+        b.wideStreamBadge.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) {
+            val uwRot = stereoRig?.uwInfo?.sensorOrientation ?: info?.sensorOrientation ?: 90
+            uwPreviewRenderer.sensorOrientationDeg = uwRot
+            uwPreviewRenderer.enabled = true
+            if (::processor.isInitialized) {
+                processor.uwPreviewHook = { uw -> uwPreviewRenderer.submitFrame(uw) }
+                processor.latestUwFrame?.let { uwPreviewRenderer.submitFrame(it) }
+            }
+            if (lastUwPreviewStats == null) {
+                b.uwPreviewWaitText.visibility = View.VISIBLE
+                b.uwPreviewWaitText.text = if (cameraStarted && stereoRig == null) {
+                    "No Ultrawide stereo rig"
+                } else {
+                    "Waiting for UW stream…"
+                }
+                applyUwFrameBorder(0xFF38BDF8.toInt())
+            }
+        } else {
+            uwPreviewRenderer.enabled = false
+            if (::processor.isInitialized) processor.uwPreviewHook = null
+            lastUwPreviewStats = null
+            b.uwPreviewImage.setImageDrawable(null)
+            b.uwPreviewWaitText.visibility = View.VISIBLE
+            b.uwPreviewWaitText.text = "Waiting for UW stream…"
+        }
+        if (forceRefit) {
+            b.previewStage.post { fitPreviewToScreen(force = true) }
+        }
+    }
+
+    private fun applyUwFrameBorder(strokeColor: Int) {
+        if (lastUwBorderColor == strokeColor) return
+        lastUwBorderColor = strokeColor
+        val dp = resources.displayMetrics.density
+        b.uwPreviewFrame.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            setColor(0xFF05070B.toInt())
+            setStroke((1.5f * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private fun formatExposureIso(expNs: Long, iso: Int): String {
+        val parts = ArrayList<String>(2)
+        if (expNs > 0L) parts.add("%.1fms".format(Locale.US, expNs / 1e6))
+        if (iso > 0) parts.add("ISO$iso")
+        return parts.joinToString(" ")
+    }
+
+    private fun onUwPreviewFrame(bmp: Bitmap, stats: UwLivePreviewRenderer.FrameStats) {
+        if (!dualCamEnabled || isFinishing || isDestroyed || !::b.isInitialized) return
+        lastUwPreviewStats = stats
+        b.uwPreviewImage.setImageBitmap(bmp)
+        if (b.uwPreviewWaitText.visibility != View.GONE) {
+            b.uwPreviewWaitText.visibility = View.GONE
+        }
+        val uwExp = formatExposureIso(camera.uwExposureNs, camera.uwIso)
+        val wideExp = formatExposureIso(camera.wideExposureNs, camera.wideIso)
+        b.wideStreamBadge.setIfChanged(if (wideExp.isNotEmpty()) "WIDE · $wideExp" else "WIDE")
+
+        val (prefix, textColor, borderColor) = when {
+            stats.isDark -> Triple("UW DARK · Y=${stats.meanLuma} (${stats.darkPct}%)", 0xFFFCA5A5.toInt(), 0xFFEF4444.toInt())
+            stats.isDim -> Triple("UW DIM · Y=${stats.meanLuma}", 0xFFFDE68A.toInt(), 0xFFF59E0B.toInt())
+            stats.isOverexposed -> Triple("UW BRIGHT · Y=${stats.meanLuma}", 0xFFFEF08A.toInt(), 0xFFFACC15.toInt())
+            else -> Triple("UW · Y=${stats.meanLuma}", 0xFFA7F3D0.toInt(), 0xFF38BDF8.toInt())
+        }
+        val uwLabel = if (uwExp.isNotEmpty()) "$prefix · $uwExp" else prefix
+        b.uwStreamBadge.setIfChanged(uwLabel)
+        b.uwStreamBadge.setTextColor(textColor)
+        applyUwFrameBorder(borderColor)
     }
 
     override fun onResume() {
@@ -569,6 +911,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val zuptCfg = ZuptCalibration.load(filesDir)
         syncZuptToggleUi(zuptCfg)
         vio?.applyZuptConfig(zuptCfg)
+        syncHudCompactUi()
+        syncDualCamUi(forceRefit = false)
+        if (gpuMaxLockEnabled) {
+            gpuClockLocker.acquire()
+        } else {
+            syncGpuClockButtonUi()
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
         } else if (viewfinderFreeze.canStartCamera()) {
@@ -601,8 +950,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         warmupTicker?.let { main.removeCallbacks(it) }
         registerStillSensor(false)
         stopTrackerRecorder()
+        uwPreviewRenderer.enabled = false
+        processor.uwPreviewHook = null
         camera.close()
         cameraStarted = false
+        stereoUwYuvActive = false
         // Do not carry a stale VIO across a pause: the IMU would integrate the whole background gap
         // into the next frame. Tear it down; onResume creates a fresh one.
         if (liveMesh.active) stopLiveMesh()
@@ -614,10 +966,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             it.paused = true
             it.onStillFailed()
         }
+        preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
+        processor.preScanVioActive = false
+        clearPreScanPhotos(deleteFiles = true)
         clearActiveSplatCapturePipeline()
         b.liveMeshView.onPause()
         b.fusionPreviewView.onPause()
         usbLaserSwitch?.ensureOff()
+        gpuClockLocker.release(shutdown = false)
         stopVio()
         pendingScanStart = false
         super.onPause()
@@ -640,6 +997,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         imuTrustCalibDialog = null
         usbLaserSwitch?.release()
         usbLaserSwitch = null
+        gpuClockLocker.releaseBlocking()
         main.removeCallbacksAndMessages(null)
         if (focusCurveActive) {
             restoreFocusCurveBackupIfNeeded()
@@ -659,6 +1017,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.rigDualPreview = null
         processor.liveMeshListener = null
         processor.fusionPreviewListener = null
+        processor.uwPreviewHook = null
+        uwPreviewRenderer.release()
         processor.splatAutoCaptureHook = null
         processor.splatLiveImageHook = null
         splatLuckyBurst.cancel()
@@ -674,8 +1034,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.showVioMemoryPoints = false
         processor.preScanVioActive = false
         preScanVioActive = false
+        clearPreScanPhotos(deleteFiles = true)
+        activeFusionPhotos?.let { af ->
+            discardedSessionDirs.add(af.sessionDir.absolutePath)
+            runCatching { af.sessionDir.deleteRecursively() }
+            activeFusionPhotos = null
+        }
         b.overlay.laserAfTracker = null
+        b.overlay.liveLaserDriftMonitor = null
+        processor.liveLaserDriftMonitor.reset()
         b.overlay.showLaserAfCrosshair = false
+        b.overlay.showLaserStraightness = false
         b.overlay.onPreviewTap = null
         b.overlay.onAutoBoxMaskTap = null
         b.overlay.autoBoxMaskOverlay = null
@@ -720,6 +1089,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF)
         v?.setLoopClosureEnabled(wantLoop)
         v?.applyImuAndLaserTrust(st)
+        v?.setGpuLaserOffload(st.laserGpuAccel)
     }
 
     /** Start the marker-free pose source on the processing thread (also registers IMU there). */
@@ -734,16 +1104,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     rig.tWideFromUw,
                     uwCameraId = rig.uwPhysicalId,
                     pairKey = rig.pairKey,
+                    factoryBaselineMeters = rig.factoryBaselineMeters,
                 )
             }
         } else null
         val wantStereoVio = if (rig != null && st.stereoSuperVins) rig else null
+        val wantPyrW = VioRunner.resolveStereoPyrDims(wantStereoVio?.uwAnalysisSize?.width ?: 0).first
+        val wantWideCrop = camera.wideStreamCrop
+        val wantUwCrop = camera.uwStreamCrop
+        val wantLogicalSync = camera.logicalHardwareSyncActive
         val existing = vio
         if (existing != null && !existing.released &&
             ((existing.stereoVioCamera != null) == (wantUwCam != null)) &&
             (existing.stereoVioCamera?.uwCameraId == wantUwCam?.uwCameraId) &&
             (existing.stereoVioCamera?.pairKey == wantUwCam?.pairKey) &&
-            (existing.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey)
+            (existing.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey) &&
+            (existing.stereoPyrW == wantPyrW) &&
+            VioRunner.cropsEquivalent(existing.wideStreamCrop, wantWideCrop) &&
+            VioRunner.cropsEquivalent(existing.uwStreamCrop, wantUwCrop) &&
+            (existing.logicalHardwareSync == wantLogicalSync)
         ) {
             syncVioLoopClosureForTagMode(existing, st)
             onReady?.invoke()
@@ -754,6 +1133,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val gen = ++vioStartGen
         vioStarting = true
+        vioStartingPyrW = wantPyrW
+        vioStartingWideCrop = wantWideCrop
+        vioStartingUwCrop = wantUwCrop
+        vioStartingLogicalSync = wantLogicalSync
         if (stepViews.isNotEmpty() && settings != null) {
             main.post {
                 if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
@@ -768,18 +1151,33 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 ((cur.stereoVioCamera != null) == (wantUwCam != null)) &&
                 (cur.stereoVioCamera?.uwCameraId == wantUwCam?.uwCameraId) &&
                 (cur.stereoVioCamera?.pairKey == wantUwCam?.pairKey) &&
-                (cur.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey)
+                (cur.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey) &&
+                (cur.stereoPyrW == wantPyrW) &&
+                VioRunner.cropsEquivalent(cur.wideStreamCrop, wantWideCrop) &&
+                VioRunner.cropsEquivalent(cur.uwStreamCrop, wantUwCrop) &&
+                (cur.logicalHardwareSync == wantLogicalSync)
             ) {
                 syncVioLoopClosureForTagMode(cur, st)
                 main.post {
-                    if (gen == vioStartGen) vioStarting = false
+                    if (gen == vioStartGen) {
+                        vioStarting = false
+                        vioStartingPyrW = 0
+                    }
                     if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
                     onReady?.invoke()
                 }
                 return@post
             }
             try {
-                val v = VioRunner(this, stereoVioCamera = wantUwCam, stereoSuperVinsRig = wantStereoVio)
+                val v = VioRunner(
+                    this,
+                    stereoVioCamera = wantUwCam,
+                    stereoSuperVinsRig = wantStereoVio,
+                    wideStreamCrop = wantWideCrop,
+                    uwStreamCrop = wantUwCrop,
+                    logicalHardwareSync = wantLogicalSync,
+                )
+                v.setGpuLaserOffload(st.laserGpuAccel)
                 // Temporarily unpin es-proc from BIG_LASER {cpu3,4} during VIO startup so TFLite/QNN/
                 // XNNPACK worker pools spawned during model init do not inherit the laser core mask.
                 if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("es-proc-vio-init") }
@@ -811,7 +1209,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         "stereoSuperVins=${wantStereoVio != null})",
                 )
                 main.post {
-                    if (gen == vioStartGen) vioStarting = false
+                    if (gen == vioStartGen) {
+                        vioStarting = false
+                        vioStartingPyrW = 0
+                    }
                     if (!isFinishing && !isDestroyed) {
                         VioRunner.clearNativeUserTrackRoi()
                         syncTrackRoiUi()
@@ -822,9 +1223,37 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             } catch (e: Throwable) {
                 Log.e(TAG, "VIO start failed", e)
                 main.post {
-                    if (gen == vioStartGen) vioStarting = false
+                    if (gen == vioStartGen) {
+                        vioStarting = false
+                        vioStartingPyrW = 0
+                    }
                     if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
                     onReady?.invoke()
+                }
+            }
+        }
+    }
+
+    private fun onUwAnalysisSizeFallback(newSz: android.util.Size) {
+        val curRig = stereoRig ?: return
+        if (curRig.uwAnalysisSize.width == newSz.width && curRig.uwAnalysisSize.height == newSz.height) return
+        val updated = curRig.copy(uwAnalysisSize = newSz)
+        stereoRig = updated
+        processor.stereoRig = updated
+        val st = settings ?: AppSettings.load(this)
+        val needPyrW = VioRunner.resolveStereoPyrDims(newSz.width).first
+        val runningMismatch = vio?.stereoSuperVinsRig != null && vio?.stereoPyrW != needPyrW
+        val startingMismatch = vioStarting && st.stereoSuperVins && vioStartingPyrW != needPyrW
+        if (runningMismatch || startingMismatch) {
+            val wasTracking = vio?.tracking == true
+            val resumePendingScan = pendingScanStart
+            stopVio()
+            ensureVio {
+                if (isFinishing || isDestroyed) return@ensureVio
+                if (resumePendingScan && pendingScanStart) {
+                    if (vio?.tracking != true) toggleVioTracking() else startWarmup()
+                } else if (wasTracking) {
+                    vio?.tracking = true
                 }
             }
         }
@@ -897,19 +1326,61 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         wideCrop: CreStereoRunner.StreamCrop?,
         uwCrop: CreStereoRunner.StreamCrop?,
     ) {
-        val rig = stereoRig ?: return
-        val wideSz = analysisSize ?: return
-        if (!stereoDepth.ready) return
-        stereoDepth.reconfigureRectify(
-            rig = rig,
-            wideW = wideSz.width,
-            wideH = wideSz.height,
-            uwW = rig.uwAnalysisSize.width,
-            uwH = rig.uwAnalysisSize.height,
-            calibratedWide = loadCalibratedWideGuess(),
-            wideCrop = wideCrop,
-            uwCrop = uwCrop,
-        )
+        processor.wideStreamCrop = wideCrop
+        processor.uwStreamCrop = uwCrop
+        val rig = stereoRig
+        val wideSz = analysisSize
+        if (rig != null && wideSz != null && stereoDepth.ready) {
+            stereoDepth.reconfigureRectify(
+                rig = rig,
+                wideW = wideSz.width,
+                wideH = wideSz.height,
+                uwW = rig.uwAnalysisSize.width,
+                uwH = rig.uwAnalysisSize.height,
+                calibratedWide = loadCalibratedWideGuess(),
+                wideCrop = wideCrop,
+                uwCrop = uwCrop,
+            )
+        }
+        // When Camera2 Logical Multi-Camera reports a hardware UW/Wide crop (e.g. Fold5 Logical 0
+        // 2732x2052 UW crop) after frame 1 arrives, re-initialize VioRunner once with exact cropped
+        // intrinsics and hardware-synced interCamDt=0 so stereo rectification matches pixel-for-pixel.
+        val wantSync = camera.logicalHardwareSyncActive
+        main.post {
+            if (isFinishing || isDestroyed) return@post
+            val curVio = vio
+            val runningMismatch = curVio != null && !curVio.released &&
+                (!VioRunner.cropsEquivalent(curVio.wideStreamCrop, wideCrop) ||
+                    !VioRunner.cropsEquivalent(curVio.uwStreamCrop, uwCrop) ||
+                    curVio.logicalHardwareSync != wantSync)
+            val startingMismatch = vioStarting &&
+                (!VioRunner.cropsEquivalent(vioStartingWideCrop, wideCrop) ||
+                    !VioRunner.cropsEquivalent(vioStartingUwCrop, uwCrop) ||
+                    vioStartingLogicalSync != wantSync)
+            if (runningMismatch || startingMismatch) {
+                Log.i(
+                    TAG,
+                    "Reconfiguring VIO for HAL stream crops (wide=%.3f uw=%.3f sync=%b)"
+                        .format(
+                            java.util.Locale.US,
+                            VioRunner.effectiveCropFractionW(wideCrop),
+                            VioRunner.effectiveCropFractionW(uwCrop),
+                            wantSync,
+                        ),
+                )
+                val wasTracking = curVio?.tracking == true
+                val resumePendingScan = pendingScanStart
+                stopVio()
+                ensureVio {
+                    if (isFinishing || isDestroyed) return@ensureVio
+                    if (resumePendingScan && pendingScanStart) {
+                        if (vio?.tracking != true) toggleVioTracking() else startWarmup()
+                    } else if (wasTracking) {
+                        vio?.tracking = true
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1260,10 +1731,28 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.usbLaserButton.setOnClickListener {
             usbLaserSwitch?.toggle()
         }
+        b.usbLaserButton.setOnLongClickListener {
+            val cur = settings?.usbLaserAutoPauseSearch
+                ?: prefs().getBoolean("usb_laser_auto_pause_search", true)
+            val next = !cur
+            prefs().edit().putBoolean("usb_laser_auto_pause_search", next).apply()
+            applySettingsLive()
+            showToast(
+                if (next) "Auto-stop laser search when USB switch OFF: ON"
+                else "Auto-stop laser search when USB switch OFF: OFF",
+                Toast.LENGTH_SHORT,
+            )
+            true
+        }
         val sw = UsbLaserSwitch(applicationContext) { st, detail ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && ::b.isInitialized) {
                     updateUsbLaserButton(st, detail)
+                    if (::processor.isInitialized && ::camera.isInitialized && settings != null && cameraStarted) {
+                        syncSplatCameraMode()
+                    } else if (::processor.isInitialized) {
+                        processor.laserSuppressed = shouldSuppressLaser()
+                    }
                 }
             }
         }
@@ -1554,17 +2043,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (!canPreScan) return
 
         val v = vio
+        val prePhotos = preScanPhotoSession?.savedCount ?: 0
+        val photoBadge = if (prePhotos > 0) " · ${prePhotos}p" else ""
         val (styleKey, label, fillCol, strokeCol, txtCol) = when {
             preScanBaLocking -> Quintuple("balock_busy", "LOCKING…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
             vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
             v != null && !v.released && v.tracking && !v.initialized ->
                 Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
             v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
-                Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
+                Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}$photoBadge", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
             v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
-                Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+                Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}$photoBadge", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
             v != null && !v.released && v.tracking && v.initialized ->
-                Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+                Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
             else ->
                 Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
         }
@@ -1595,12 +2086,158 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
+    private fun clearPreScanPhotos(deleteFiles: Boolean) {
+        val old = preScanPhotoSession
+        preScanPhotoSession = null
+        if (old != null) {
+            old.paused = true
+            old.onStillFailed()
+            if (deleteFiles) {
+                discardedSessionDirs.add(old.sessionDir.absolutePath)
+                Thread({
+                    synchronized(stillWriteLock) {
+                        runCatching { old.sessionDir.deleteRecursively() }
+                    }
+                    discardedSessionDirs.remove(old.sessionDir.absolutePath)
+                }, "es-prescan-del").start()
+            }
+        }
+        if (splatSession == null && fusionStillSession == null) {
+            clearActiveSplatCapturePipeline()
+            if (::b.isInitialized) b.overlay.splatDomeGuide = null
+        }
+    }
+
+    /**
+     * Ensures clean `1920x1440` Lucky-Frame RGB photo capture is running during Pre-Scan VIO
+     * (whether entered via the `PRE-VIO` button, locking the 3D Scan Box, or resuming via dialog).
+     * Turns the USB laser OFF automatically so every pre-scan photo is glare-free.
+     */
+    private fun ensurePreScanPhotoCaptureActive(resetDomeToAnchor: Boolean = false) {
+        if (expert || photoDir != null || splatSession != null) return
+        if (wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY) return
+        if (::tagTracker.isInitialized && tagTracker.mode == TagTracker.Mode.TAGS_ONLY) return
+        usbLaserSwitch?.ensureOff()
+        val existing = preScanPhotoSession
+        if (existing == null) {
+            startPreScanPhotoCapture()
+        } else {
+            if (resetDomeToAnchor) {
+                processor.targetTracker.anchor?.let { a -> existing.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
+            }
+            if (existing.paused && vio?.localMapBaLocked != true) {
+                existing.paused = false
+                preScanPhotoStartMs = android.os.SystemClock.elapsedRealtime()
+            }
+            if (processor.splatLiveImageHook == null) {
+                attachPreScanPhotoHook(existing)
+            }
+        }
+    }
+
+    /**
+     * Starts zero-lag `1920x1440` Lucky-Frame RGB photo capture directly off the live Wide stream
+     * during Pre-Scan VIO (laser OFF, zero Camera2 session reopen, zero VIO interruption).
+     */
+    private fun startPreScanPhotoCapture() {
+        clearPreScanPhotos(deleteFiles = true)
+        if (photoDir != null || splatSession != null) return
+        val stageDir = File(cacheDir, "prescan-photos-${System.currentTimeMillis()}").apply { mkdirs() }
+        val ps = SplatCaptureSession(stageDir, maxPhotos = splatMaxPhotosPref())
+        processor.targetTracker.anchor?.let { a -> ps.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
+        preScanPhotoStartMs = android.os.SystemClock.elapsedRealtime()
+        preScanPhotoSession = ps
+        attachPreScanPhotoHook(ps)
+    }
+
+    private fun attachPreScanPhotoHook(session: SplatCaptureSession) {
+        splatLuckyBurst.cancel()
+        processor.splatAutoCaptureHook = null
+        val spacingDeg = splatSpacingDegPref()
+        processor.splatLiveImageHook = { img, pose, pose16, omegaCam, skewNs, focusD ->
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            val laserOffReady = (nowMs - preScanPhotoStartMs) >= 350L &&
+                usbLaserSwitch?.currentState != UsbLaserSwitch.State.ON
+            val active = if (preScanPhotoSession === session &&
+                preScanVioActive &&
+                !session.paused &&
+                laserOffReady &&
+                photoDir == null &&
+                vio?.initialized == true &&
+                pose != null
+            ) session else null
+            if (active != null) {
+                val expNs = camera.wideExposureNs
+                val isoNow = camera.wideIso
+                val targetDistM = estimateSplatTargetDepthM(active, pose, focusD)
+                val smearPx = SplatLuckyFrameSelector.computePixelSmearPx(
+                    speedMS = processor.lastVioSpeedMS,
+                    omegaDegS = processor.lastVioOmegaDegS,
+                    exposureNs = expNs,
+                    focalPx = wideFocalPxForWidth(img.width),
+                    sceneDepthM = targetDistM,
+                )
+                val settled = camera.focusSettled
+                active.dome.updateFromPose(pose, recordShot = false, focusDiopters = focusD)
+                val telem = buildString {
+                    append("${active.savedCount} HD")
+                    if (smearPx.isFinite()) append(String.format(Locale.US, " · %.1fpx", smearPx))
+                    if (active.rejectedBlurryCount > 0) append(" · -${active.rejectedBlurryCount}blur")
+                }
+                active.dome.setTelemetry(telem)
+                b.overlay.splatDomeGuide = active.dome.snapshot()
+
+                if (!splatLuckyBurst.armed) {
+                    val shouldFire = active.shouldAutoCapture(
+                        nowMs = nowMs,
+                        pose = pose,
+                        minRotDeg = spacingDeg,
+                        speedMS = processor.lastVioSpeedMS,
+                        omegaDegS = processor.lastVioOmegaDegS,
+                        focusSettled = settled,
+                        pixelSmearPx = smearPx,
+                        targetDistM = targetDistM,
+                        dedupAllPoses = true,
+                    )
+                    if (shouldFire) {
+                        splatLuckyBurst.arm(nowMs, manual = false)
+                    }
+                }
+                if (splatLuckyBurst.armed) {
+                    val wasArmed = true
+                    val winner = splatLuckyBurst.offerImage(
+                        nowMs = nowMs,
+                        img = img,
+                        pose16 = pose16,
+                        omegaCam = omegaCam,
+                        focusDiopters = focusD,
+                        exposureNs = expNs,
+                        iso = isoNow,
+                        rollingShutterSkewNs = skewNs,
+                        aeLocked = false,
+                        pixelSmearPx = smearPx,
+                        focusSettled = settled,
+                    )
+                    if (winner != null) {
+                        encodeAndRecordLuckyFrame(active, winner)
+                    } else if (wasArmed && !splatLuckyBurst.armed) {
+                        active.onStillFailed()
+                    }
+                }
+            }
+        }
+    }
+
     private fun clearVioMemoryForPreScan() {
         preScanBaLockAttemptedForPass = false
         vio?.resetLoopMap()
         processor.vioMemoryOverlay.clear()
+        clearPreScanPhotos(deleteFiles = true)
+        if (preScanVioActive && (wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY)) {
+            startPreScanPhotoCapture()
+        }
         syncVioPointsAndPreScanUi()
-        Toast.makeText(this, "VIO point memory cleared — ready for fresh pre-scan pass", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "VIO point memory & pre-scan photos cleared — ready for fresh orbit", Toast.LENGTH_SHORT).show()
     }
 
     /**
@@ -1626,7 +2263,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 banner(null)
                 if (res != null && res.accepted) {
-                    val msg = "3D map BA-locked (${res.installedPoints} zero-drift object pts)"
+                    preScanPhotoSession?.paused = true
+                    if (splatSession == null) b.overlay.splatDomeGuide = null
+                    val photoCount = preScanPhotoSession?.savedCount ?: 0
+                    val photoTag = if (photoCount > 0) " · $photoCount HD photos" else ""
+                    val msg = "3D map BA-locked (${res.installedPoints} zero-drift pts$photoTag)"
                     Log.i(TAG, "$msg :: ${res.summary ?: res.jsonReport ?: ""}")
                     status(msg)
                     if (onDone == null) {
@@ -1658,6 +2299,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (vioStarting || preScanBaLocking) return
         val cur = vio
         if (cur != null && !cur.released && cur.tracking) {
+            // If VIO is already tracking (e.g. started by framing the 3D Scan Box) but Pre-Scan
+            // photo capture wasn't active yet, enter Pre-Scan mode first so clean HD photos capture!
+            if (!preScanVioActive && !cur.localMapBaLocked) {
+                preScanVioActive = true
+                if (!vioPointsOverlayEnabled) {
+                    vioPointsOverlayEnabled = true
+                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+                }
+                ensurePreScanPhotoCaptureActive(resetDomeToAnchor = true)
+                syncSplatCameraMode()
+                syncVioPointsAndPreScanUi()
+                renderWizard()
+                Toast.makeText(
+                    this,
+                    "Pre-Scan active — laser OFF, orbit for HD photos & VIO points, then tap LOCK",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return
+            }
             // 1-tap immediate Global BA Lock whenever the button displays amber "LOCK <pts>".
             // Long-press the button (or tap LOCKED / ORBIT) anytime for Clear memory / Stop VIO.
             if (cur.initialized && !cur.localMapBaLocked && cur.loopAnchorCount >= 6) {
@@ -1679,9 +2339,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             vioPointsOverlayEnabled = true
             trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
         }
-        if (wizard.step == Step.LASER_ONLY) {
-            ensureLaserOn()
-        }
+        ensurePreScanPhotoCaptureActive(resetDomeToAnchor = true)
+        syncSplatCameraMode()
         syncVioPointsAndPreScanUi()
         if (cur == null || cur.released) {
             banner("PRE-SCAN VIO\nLoading SuperVINS neural tracker…")
@@ -1714,7 +2373,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         Toast.makeText(
             this,
-            "Pre-scan VIO started — orbit object to capture 3D points, then tap LOCK or Start laser",
+            "Pre-scan started (laser OFF) — orbit object to map 3D points & capture clean photos, then tap LOCK or Start Fusion",
             Toast.LENGTH_SHORT,
         ).show()
     }
@@ -1727,12 +2386,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val frozen = cur.localMapFrozen
         val kfs = cur.loopAnchorCount
         val loops = cur.loopClosureCount
+        val prePhotos = preScanPhotoSession?.savedCount ?: 0
         val baState = if (cur.localMapBaLocked) "✓ Globally BA-locked (zero-drift 3D jig)\n" else ""
+        val photoLine = if (prePhotos > 0) "Clean Fusion photos captured: $prePhotos (1920×1440)\n\n" else "\n"
         val dlg = AlertDialog.Builder(this)
             .setTitle(if (cur.localMapBaLocked) "Pre-scan 3D map BA-locked" else "Pre-scan VIO active")
             .setMessage(
-                "${baState}3D map: $total pts ($frozen memorized · $kfs KFs · $loops loops).\n\n" +
-                    "Laser assists tracking & AF; 0 scan points are recorded until you tap Start scan."
+                "${baState}3D map: $total pts ($frozen memorized · $kfs KFs · $loops loops).\n" +
+                    "${photoLine}Laser stays OFF during Pre-Scan for clean photos & tracking; tap Start Fusion to turn laser ON and sweep."
             )
         if (!cur.localMapBaLocked && cur.initialized && kfs >= 6) {
             dlg.setPositiveButton("Lock 3D map (BA)") { _, _ ->
@@ -1750,6 +2411,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     vioPointsOverlayEnabled = true
                     trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
                 }
+                if (!cur.localMapBaLocked) {
+                    ensurePreScanPhotoCaptureActive()
+                }
+                syncSplatCameraMode()
                 syncVioPointsAndPreScanUi()
                 renderWizard()
             }
@@ -1763,7 +2428,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             preScanVioActive = false
             preScanBaLockAttemptedForPass = false
             processor.preScanVioActive = false
+            clearPreScanPhotos(deleteFiles = true)
             if (vio?.tracking == true) toggleVioTracking()
+            syncSplatCameraMode()
             syncVioPointsAndPreScanUi()
             renderWizard()
         }
@@ -3849,9 +4516,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     /** The warm-up IS the OpenVINS static initialisation: still -> move -> initialized = tracking. */
     private fun launchPendingCaptureStep() {
         when (pendingCaptureStep) {
-            Step.LASER_ONLY -> performScanStart(laserOnly = true)
             Step.SPLAT -> startSplatCapture()
-            else -> performScanStart(laserOnly = false)
+            else -> performScanStart(laserOnly = true)
         }
     }
 
@@ -3990,6 +4656,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             fusionPreviewExpanded = false
             b.fusionPreviewView.visibility = View.GONE
             b.fusionPreviewCard.visibility = View.GONE
+            b.overlay.avoidBottomRightPx = 0
             // Keep the legacy blue 2D Canvas minimap permanently hidden so it never flashes or pokes out.
             b.overlay.hideMinimap = true
         }
@@ -4025,14 +4692,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             lp.gravity = android.view.Gravity.FILL
             lp.setMargins(0, 0, 0, 0)
             b.fusionPreviewExpandBtn.text = "⤡"
+            b.overlay.avoidBottomRightPx = 0
         } else {
-            val sz = (172 * dp).roundToInt()
-            val m = (10 * dp).roundToInt()
+            val stageW = b.previewStage.width
+            val maxCard = (164 * dp).roundToInt()
+            val minCard = (116 * dp).roundToInt()
+            val sz = if (stageW > 0) {
+                minOf(maxCard, (stageW * 0.36f).roundToInt().coerceAtLeast(minCard))
+            } else {
+                (148 * dp).roundToInt()
+            }
+            val m = (8 * dp).roundToInt()
             lp.width = sz
             lp.height = sz
             lp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
             lp.setMargins(m, m, m, m)
             b.fusionPreviewExpandBtn.text = "⤢"
+            b.overlay.avoidBottomRightPx = if (b.fusionPreviewCard.visibility == View.VISIBLE) sz + m * 2 else 0
         }
         b.fusionPreviewCard.layoutParams = lp
         b.fusionPreviewView.setFullscreenPointScale(fusionPreviewExpanded)
@@ -4068,11 +4744,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val pts = b.fusionPreviewView.totalCapturedPoints
         val kfs = b.fusionPreviewView.totalKeyframes
         val ptsLabel = if (pts >= 1000) "%.1fk".format(Locale.US, pts / 1000f) else pts.toString()
-        val fs = fusionStillSession
+        val fs = activeFusionPhotos ?: fusionStillSession
         val text = when {
-            lastCaptureKind == Step.LASER_ONLY -> "$ptsLabel pts"
-            fs != null -> "$ptsLabel pts · ${fs.savedCount} HD"
-            else -> "$ptsLabel pts · $kfs kf"
+            fs != null && fs.savedCount > 0 -> "$ptsLabel pts · ${fs.savedCount} HD"
+            else -> "$ptsLabel pts"
         }
         b.fusionPreviewBadge.setIfChanged(text)
     }
@@ -4287,6 +4962,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun stopVio() {
         vioStartGen++
         vioStarting = false
+        vioStartingPyrW = 0
+        vioStartingWideCrop = null
+        vioStartingUwCrop = null
+        vioStartingLogicalSync = false
         preScanVioActive = false
         preScanBaLocking = false
         preScanBaLockAttemptedForPass = false
@@ -4351,6 +5030,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.updateTargetFps(st.targetFps)
         val suppressLaser = shouldSuppressLaser()
         processor.laserSuppressed = suppressLaser
+        processor.laserGpuAccel = st.laserGpuAccel
         processor.liveLaserCnnEnabled = false
         processor.stereoVioOnUltrawide = rig != null && st.stereoUwVio
         processor.stereoLaserEnabled = !suppressLaser && rig != null && st.stereoLaserEnabled
@@ -4384,12 +5064,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (!shouldKeepVioStopped()) ensureVio()
 
         analysisSize = inf.analysisSizes.firstOrNull()
-        val pv = inf.previewSize
-        val portrait = inf.sensorOrientation % 180 != 0
-        (b.previewFrame.layoutParams as ConstraintLayout.LayoutParams).dimensionRatio =
-            if (portrait) "${pv.height}:${pv.width}" else "${pv.width}:${pv.height}"
-        b.previewFrame.requestLayout()
-        b.root.post { fitPreviewToScreen() }
+        b.previewStage.post { fitPreviewToScreen(force = true) }
         b.overlay.sensorOrientation = inf.sensorOrientation
         liveMesh.sensorOrientation = inf.sensorOrientation
         processor.sensorOrientation = inf.sensorOrientation
@@ -4408,12 +5083,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Resolution is the user's choice: no automatic switching at all.
         governor = null
         stereoDualStillsActive = false
+        if (rig == null && dualCamEnabled) {
+            dualCamEnabled = false
+        }
+        val wantUwYuv = rig != null && (dualCamEnabled || st.stereoUwVio || st.stereoSuperVins || st.stereoLaserEnabled)
+        stereoUwYuvActive = wantUwYuv
         camera.open(
             inf, b.texture.surfaceTexture!!, sizes.first(), st,
             stereoRig = rig,
             stereoDualStills = stereoDualStillsActive,
-            stereoUwYuv = rig != null && (st.stereoUwVio || st.stereoSuperVins || st.stereoLaserEnabled),
+            stereoUwYuv = wantUwYuv,
         )
+        syncDualCamUi(forceRefit = true)
         startTrackerRecorder(st, inf, sizes.first())
         renderButtons()
         offerPending()
@@ -4480,16 +5161,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun hasCameraPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-    /** True during Splat-Only or Fusion Pass 1 (photo-only steps where autofocus may be forced). */
+    /** True during Splat-Only (photo-only step where autofocus may be forced). */
     private fun isSplatPhotoPass(): Boolean =
-        !expert && (wizard.step == Step.SPLAT || (wizard.step == Step.FUSION && fusionPass == FusionPass.PHOTOS))
+        !expert && wizard.step == Step.SPLAT
+
+    /** True when the USB Arduino laser switch is attached & OFF and auto-pause laser search is enabled. */
+    private fun isLaserAutoPausedByUsbSwitch(): Boolean {
+        val autoPause = settings?.usbLaserAutoPauseSearch
+            ?: prefs().getBoolean("usb_laser_auto_pause_search", true)
+        return UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPause, usbLaserSwitch?.currentState)
+    }
 
     /**
-     * Suppresses laser detection + QNN GPU CNN during photo-only steps AND during ChArUco camera
-     * intrinsics calibration (saving ~35 ms/frame while NEVER suppressing laser during Plane calib).
+     * Suppresses laser detection + QNN GPU CNN during Splat-Only, Pre-Scan photo/map orbit,
+     * ChArUco camera intrinsics calibration, frozen viewfinder, or while the connected USB laser
+     * switch is OFF with auto-pause enabled (saving ~30+ ms/frame without affecting Plane calib when ON).
      */
     private fun shouldSuppressLaser(): Boolean =
-        isSplatPhotoPass() || focusCurveActive || calibActive || fullRigCalibActive || viewfinderFreeze.isFrozen
+        isSplatPhotoPass() || preScanVioActive || focusCurveActive || calibActive || fullRigCalibActive ||
+            viewfinderFreeze.isFrozen || isLaserAutoPausedByUsbSwitch()
 
     /** Settings changed here (focus lock, board, laser): reload them and hand them on. */
     private fun applySettingsLive() {
@@ -4505,6 +5195,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioLoopClosureForTagMode(st = st)
         camera.forceAutofocus = shouldForceSplatAutofocus(isSplatPhotoPass())
         processor.laserSuppressed = suppressLaser
+        processor.laserGpuAccel = st.laserGpuAccel
         processor.liveLaserCnnEnabled = false
         processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
         processor.stereoLaserDirect = stereoRig != null && st.stereoLaserDirect
@@ -4516,6 +5207,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         camera.applySettings(st)
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
         splatLaserSuppressed = suppressLaser
+        syncLaserStraightnessOverlay()
     }
 
     private fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
@@ -4651,7 +5343,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         isManual: Boolean,
     ) {
         synchronized(stillWriteLock) {
-            if (activeStill !== splatSession && activeStill !== fusionStillSession) return
+            if (activeStill !== splatSession && activeStill !== fusionStillSession && activeStill !== preScanPhotoSession) return
             if (activeStill.sessionDir.absolutePath in discardedSessionDirs) return
             try {
                 val sharp = if (rawStill.cameraIndex == 0) {
@@ -4905,7 +5597,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 if (has(H.PLANE_RMS)) "%.2f mm".format(f(H.PLANE_RMS)) else "-"))
             else -> {}
         }
-        b.hud.text = sb
+        if (hudCompact) {
+            val laserCompact = when (f(H.LASER_STATE).toInt()) {
+                0 -> "laser off"
+                1 -> "laser none"
+                else -> "laser ${f(H.LASER_POINTS).toInt()}pts"
+            }
+            val stereoCompact = if (stereoRig != null) {
+                val uwY = lastUwPreviewStats?.let { " Y=${it.meanLuma}" } ?: ""
+                val vioSrc = if (vio?.stereoVioCamera != null) "UW" else "Wide"
+                "UW=${processor.uwDeliveredFrames}$uwY VIO=$vioSrc"
+            } else {
+                "mono"
+            }
+            val zuptCompact = if (cachedZuptEnabled) "ON" else "OFF"
+            b.hud.text = "%.0fx%.0f %.1ffps · %s · %s · ZUPT %s".format(
+                Locale.US, f(H.FRAME_W), f(H.FRAME_H), fps.fps, laserCompact, stereoCompact, zuptCompact,
+            )
+        } else {
+            b.hud.text = sb
+        }
         updateRangeHud(r)
 
         // every read of r is above: what follows can render, which takes a newer frame
@@ -5409,29 +6120,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             layout.addView(openCalibBtn)
         }
 
-        if (!expert && wizard.step == Step.FUSION && info?.stillSizes?.isNotEmpty() == true) {
-            val modeLabel = if (useLuckyFrameForSplat(info)) {
-                val sz = analysisSize ?: info?.analysisSizes?.firstOrNull()
-                if (sz != null) "Lucky 60Hz (${sz.width}×${sz.height})" else "Lucky 60Hz"
-            } else {
-                info?.let { selectedSplatStillSizes(it).firstOrNull() }
-                    ?.let { "${it.width}×${it.height}" } ?: "auto"
-            }
-            val resBtn = Button(this).apply {
-                text = "Photo capture setup: $modeLabel (change)"
-                setOnClickListener {
-                    AppSettings.saveCaptureRange(this@MainActivity, enabled, tolCm, maxDepthCm)
-                    applySettingsLive()
-                    dlg.dismiss()
-                    showSplatCaptureSetupDialog()
-                }
-            }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = pad / 2 }
-            layout.addView(resBtn, lp)
-        }
         dlg.show()
     }
 
@@ -5709,13 +6397,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val lp = android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-            android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL,
-        ).apply {
-            bottomMargin = (14 * d).toInt()
-            leftMargin = (8 * d).toInt()
-            rightMargin = (8 * d).toInt()
-        }
-        b.previewFrame.addView(scroll, lp)
+            android.view.Gravity.CENTER,
+        )
+        b.scanBoxSlot.addView(scroll, lp)
         scanBoxBar = scroll
         scanBoxBarBg = bg
         scanBoxAutoBtn = autoBtn
@@ -5792,6 +6476,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val show = !liveMeshActive && inScanStep && !recordingOpen
         bar.visibility = if (show) View.VISIBLE else View.GONE
+        b.scanBoxSlot.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
 
         val d = resources.displayMetrics.density
@@ -6163,6 +6848,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         preScanVioActive = false
         processor.preScanVioActive = false
         preScanBaLockAttemptedForPass = false
+        clearPreScanPhotos(deleteFiles = true)
+        syncSplatCameraMode()
         AutoBoxMasker.resetInitCooldown()
 
         autoBoxCaptureGen++
@@ -6271,25 +6958,39 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     if (!isSecondView) {
                         runOnUiThread {
                             if (isFinishing || isDestroyed || autoBoxCaptureGen != gen) return@runOnUiThread
+                            // Immediately accept Angle 1/2 (Long) and advance straight into PICK_WIDE so
+                            // the user's very next tap is Angle 2/2 (Wide) and builds the 3D Box directly
+                            // (zero extra "Next" button press; "↺ Redo 1/2" remains on the bar if needed).
                             autoBoxDidResetLoopForSession = true
-                            autoBoxPendingView1 = out
+                            autoBoxView1 = out.viewMask
+                            autoBoxPendingView1 = null
                             autoBoxBusy = false
-                            autoBoxStage = AutoBoxStage.PREVIEW_LONG
+                            autoBoxStage = AutoBoxStage.PICK_WIDE
+                            val flashSeq = autoBoxOverlaySeq.incrementAndGet()
                             b.overlay.autoBoxMaskOverlay = OverlayView.AutoBoxMaskOverlay(
-                                seq = autoBoxOverlaySeq.incrementAndGet(),
+                                seq = flashSeq,
                                 viewMask = out.viewMask,
                                 stats = out.stats,
                                 tapNormU = out.tapNormU,
                                 tapNormV = out.tapNormV,
-                                label = "LONG 1/2 · $areaPct · ${out.elapsedMs}ms (${out.source})",
+                                label = "LONG 1/2 ✓ · $areaPct · ${out.elapsedMs}ms",
                                 isSecondView = false,
                                 previewAnchor = null,
-                                expiresAtUptimeMs = 0L,
+                                expiresAtUptimeMs = android.os.SystemClock.uptimeMillis() + 900L,
+                                clearOnMove = true,
                             )
                             b.overlay.postInvalidateOnAnimation()
+                            main.postDelayed({
+                                if (!isFinishing && !isDestroyed && ::b.isInitialized &&
+                                    b.overlay.autoBoxMaskOverlay?.seq == flashSeq
+                                ) {
+                                    b.overlay.autoBoxMaskOverlay = null
+                                    b.overlay.postInvalidateOnAnimation()
+                                }
+                            }, 950L)
                             updateScanBoxBar()
                             renderWizard()
-                            notifyAutoBox("Long 1/2 masked ($areaPct · ${out.elapsedMs}ms) — tap ✓ Next: 2/2 Wide or re-tap object")
+                            notifyAutoBox("Long 1/2 ✓ ($areaPct) — turn ~90° & tap object for Wide 2/2")
                         }
                     } else {
                         when (val solved = TwoViewAutoBox.solve(capturedView1!!, out.viewMask, TwoViewAutoBox.DEFAULT_MARGIN_M)) {
@@ -6335,6 +7036,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                     if (!processor.recordingActive && tagTracker.mode != TagTracker.Mode.TAGS_ONLY) {
                                         preScanVioActive = true
                                         preScanBaLockAttemptedForPass = false
+                                        ensurePreScanPhotoCaptureActive(resetDomeToAnchor = true)
+                                        syncSplatCameraMode()
                                     }
                                     syncTrackRoiQuotaToPipeline()
                                     syncVioPointsAndPreScanUi()
@@ -6345,7 +7048,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                         if (tagTracker.mode == TagTracker.Mode.TAGS_ONLY) {
                                             "3D Box locked (${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}°$gateNote) — ready to Start laser"
                                         } else {
-                                            "3D Box locked (${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}°$gateNote) — orbit to map points, then tap LOCK or Start laser"
+                                            "3D Box locked (${solved.anchor.dimsLabelCm()} · ${solved.separationDeg.toInt()}°$gateNote) — laser OFF, orbit for HD photos & VIO points, then tap LOCK or Start fusion"
                                         },
                                     )
                                 }
@@ -6409,11 +7112,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         preScanVioActive = false
         processor.preScanVioActive = false
         preScanBaLockAttemptedForPass = false
+        clearPreScanPhotos(deleteFiles = true)
         processor.pendingTargetTap = null
         processor.pendingBoxDepthNudgeM = 0.0
         processor.targetTracker.clear()
         processor.resetBoxFocusSmoothing()
         camera.clearTrackingFocus()
+        syncSplatCameraMode()
         syncTrackRoiQuotaToPipeline()
         syncVioPointsAndPreScanUi()
         status("3D Box cleared")
@@ -6542,6 +7247,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val msg = keys.map { messages.optString(it, "") }.filter { it.isNotEmpty() }.joinToString("\n")
         status(if (msg.isEmpty()) getString(hint) else "$msg\n\n${getString(hint)}")
         syncVioPointsAndPreScanUi()
+        if (::b.isInitialized && settings != null) {
+            syncLaserStraightnessOverlay()
+        }
+    }
+
+    private fun syncLaserStraightnessOverlay() {
+        val st = settings ?: return
+        if (!::b.isInitialized) return
+        val suppressLaser = shouldSuppressLaser()
+        val inCalib = !expert && readiness.isCalibStep(wizard.step)
+        val liveMeshActive = ::liveMesh.isInitialized && liveMesh.active
+        b.overlay.showLaserStraightness = !suppressLaser &&
+            !fullRigCalibActive &&
+            !focusCurveActive &&
+            !calibActive &&
+            !liveMeshActive &&
+            (inCalib || (expert && mode == Mode.LASER))
+        b.overlay.hasStereoRigForStraightness = stereoRig != null && st.stereoLaserEnabled
     }
 
     // ---- guided capture / warm-up feedback ----
@@ -6726,6 +7449,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (wizard.step != prevStep) {
             planeRefitMarksRequested = false
+            if (wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY && preScanVioActive) {
+                preScanVioActive = false
+                preScanBaLockAttemptedForPass = false
+                processor.preScanVioActive = false
+                clearPreScanPhotos(deleteFiles = true)
+            }
             if (wizard.step != Step.DONE) {
                 resumeViewfinderAfterBackgroundWork()
             }
@@ -6761,6 +7490,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.liveLaserCnnEnabled = false
         processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
         if (suppressLaser) processor.lastStereoLaser = null
+        if (::b.isInitialized) {
+            b.overlay.showLaserAfCrosshair = !suppressLaser &&
+                !(::liveMesh.isInitialized && liveMesh.active) &&
+                st.focusMode == AppSettings.FocusMode.LIVE_LASER_AF
+        }
         syncRangeSettings()
         if (suppressLaser != splatLaserSuppressed) {
             splatLaserSuppressed = suppressLaser
@@ -6794,6 +7528,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.showLaserAfCrosshair = !suppressLaser &&
             !(::liveMesh.isInitialized && liveMesh.active) &&
             st.focusMode == AppSettings.FocusMode.LIVE_LASER_AF
+        syncLaserStraightnessOverlay()
         if (planeRefitMarksRequested && showRefitMarks && !fullRigCalibActive && !focusCurveActive && !vioStarting && vio?.tracking != true && !warmupActive) {
             ensureVioTrackingForPlaneRefit()
         }
@@ -7129,6 +7864,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val ap = processor.autoLaserPlane.lockedPlane
                     val prog = processor.autoLaserPlane.lastProgress
                     val vioSurf = processor.vioSurfaceCalibrator.lastStatus
+                    val vioOv = processor.vioSurfaceCalibrator.lastOverlay
+                    val laserPausedNow = processor.laserSuppressed
                     val vioNow = vio
                     val vioCalibTag = when {
                         vioNow == null || !vioNow.tracking -> "VIO starting…"
@@ -7194,12 +7931,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         vioNow == null || !vioNow.initialized ->
                             "○ VIO-Surface Plane: %s (move & tilt >10°, then sweep flat desk/wall 15–45 cm & rotate ≥75°)".format(vioCalibTag)
                         vioSurf.totalPoints > 0 || vioSurf.surfaceDetected ->
-                            "○ VIO-Surface Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s".format(
+                            "○ VIO-Surface Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s%s".format(
                                 Locale.US, vioSurf.activeBins, vioSurf.requiredBins, vioSurf.zSpanMm, vioSurf.requiredSpanMm,
                                 vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
+                                if (laserPausedNow) " · Laser OFF" else "",
                             )
+                        vioOv?.surfaceDetected == true && laserPausedNow ->
+                            "○ VIO-Surface Plane: flat surface ready (turn laser ON to sweep) · %s".format(vioCalibTag)
                         else ->
-                            "○ VIO-Surface Plane: aim at flat textured desk/wall · %s".format(vioCalibTag)
+                            "○ VIO-Surface Plane: aim at flat textured desk/wall%s · %s".format(
+                                if (laserPausedNow) " (laser OFF)" else "",
+                                vioCalibTag,
+                            )
                     }
                     val boardStale = r?.flag(H.PLANE_STALE) == true || (boardPlane != null && r != null && !r.flag(H.PLANE_OK))
                     val activePlaneLine = when {
@@ -7281,8 +8024,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 acts = listOf(null, null, null, null)
             }
             Step.FUSION, Step.LASER_ONLY -> {
-                val isLaserOnly = step == Step.LASER_ONLY
-                title = if (isLaserOnly) R.string.title_laser_only else R.string.title_fusion
+                title = R.string.title_fusion
                 val open = photoDir != null
                 val recFrames = hybridRecorder?.savedFrames ?: 0
                 val skipped = processor.rangeSkippedFrames
@@ -7301,28 +8043,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val hiCm = targetCm + tolCm
                 val rangeLabel = if (st.captureRangeEnabled && st.focusMode == AppSettings.FocusMode.LOCKED && st.manualFocus) "±$tolCm cm" else "Off"
                 val capturingNow = scanOpening || scanOn || (processor.recordingActive && !rangePausedByApp)
-                val fs = fusionStillSession
-                val hdCount = fs?.savedCount ?: 0
-                val hdMax = fs?.maxPhotos ?: SplatCaptureSession.DEFAULT_MAX_PHOTOS
-                val hdSize = fs?.takeIf { it.lastWidth > 0 }?.let { "${it.lastWidth}×${it.lastHeight}" }
-                    ?: info?.let { selectedSplatStillSizes(it).firstOrNull() }?.let { "${it.width}×${it.height}" }
-                    ?: "HD"
+                val photoSession = if (open) activeFusionPhotos else preScanPhotoSession
+                val hdCount = photoSession?.savedCount ?: 0
+                val hdTag = if (hdCount > 0) " · $hdCount HD photos" else ""
                 val line1 = when {
-                    open && scanOpening -> if (isLaserOnly) "Starting laser scan…" else "Starting Fusion scan…"
-                    open && rangePausedByApp && !isLaserOnly && fusionPass == FusionPass.LASER_FILL ->
-                        "Pass 2/2 paused (out of range · move to $loCm–$hiCm cm) · $recFrames frames · $hdCount/$hdMax HD ($skipped skipped)"
-                    open && rangePausedByApp && isLaserOnly ->
-                        "Paused (out of range · move to $loCm–$hiCm cm to resume) · $recFrames frames ($skipped skipped)"
-                    open && capturingNow && isLaserOnly -> "Laser capturing · $recFrames sweeps · $laserPts pts/frame"
-                    open && capturingNow && fusionPass == FusionPass.PHOTOS ->
-                        "Pass 1/2 · Splat Photos (laser OFF) · $hdCount/$hdMax HD ($hdSize)"
+                    open && scanOpening -> "Starting Fusion scan…"
+                    open && rangePausedByApp ->
+                        "Paused (out of range · move to $loCm–$hiCm cm to resume) · $recFrames sweeps$hdTag ($skipped skipped)"
                     open && capturingNow ->
-                        "Pass 2/2 · Laser Fill (laser ON) · $recFrames frames · $hdCount HD · $laserPts pts/frame"
-                    open && !isLaserOnly && fusionPass == FusionPass.PHOTOS ->
-                        "Pass 1/2 paused · $hdCount/$hdMax HD ($hdSize) — tap Pass 2: Laser when done with photos"
-                    open && !isLaserOnly ->
-                        "Pass 2/2 paused · $recFrames frames · $hdCount/$hdMax HD ($hdSize)"
-                    open -> "Paused · $recFrames frames recorded"
+                        "Fusion capturing · $recFrames sweeps$hdTag · $laserPts pts/frame"
+                    open -> "Paused · $recFrames sweeps$hdTag recorded"
                     autoBoxStage == AutoBoxStage.PICK_LONG ->
                         "3D Box 1/2 (Long) — tap directly on the object in the viewfinder to mask it with FastSAM-S"
                     autoBoxStage == AutoBoxStage.PREVIEW_LONG ->
@@ -7331,19 +8061,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         "3D Box 2/2 (Wide) — turn ~90° to the widest side and tap directly on the object to mask & lock the 3D box"
                     preScanVioActive && vio?.initialized == true -> {
                         val v = vio!!
-                        val startLbl = if (isLaserOnly) "Start laser scan" else "Start Fusion scan"
-                        "Pre-scan VIO active · ${v.localMapLandmarks} pts (${v.localMapFrozen} mem · ${v.loopAnchorCount} KFs) — laser assists tracking, 0 scan pts saved. Tap $startLbl when ready."
+                        if (v.localMapBaLocked) {
+                            "3D map BA-locked (${v.localMapLandmarks} pts$hdTag) — tap Start Fusion to turn laser ON and sweep."
+                        } else {
+                            "Pre-scan (laser OFF) · $hdCount HD photos · ${v.localMapLandmarks} pts (${v.loopAnchorCount} KFs) — orbit object, then tap LOCK or Start Fusion."
+                        }
                     }
                     preScanVioActive ->
-                        "Pre-scan VIO warming up — move gently around object to initialize tracking (0 scan pts saved)"
-                    isLaserOnly -> getString(R.string.body_laser_only)
-                    else -> "Two-pass Fusion: Pass 1 captures clean laser-free $hdSize Splat photos · Pass 2 sweeps gaps at 60 Hz with capped laser AF."
+                        "Pre-scan VIO warming up (laser OFF) — move gently around object to start mapping & photo capture"
+                    else -> getString(R.string.body_laser_only)
                 }
                 val stereoSuffix = stereoRig?.let { rig ->
                     val sl = processor.lastStereoLaser
                     val ap = processor.autoLaserPlane.lockedPlane
                     val slStr = when {
-                        !isLaserOnly && fusionPass == FusionPass.PHOTOS -> ""
+                        preScanVioActive -> ""
                         processor.usingCalibratedPlane -> {
                             val bp = readBoardPlaneSummaryCached()
                             if (bp != null) " · Plane: Board %.0fmm".format(Locale.US, bp.first) else " · Plane: Board Calib"
@@ -7392,12 +8124,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val meshSlice = processor.targetTracker.latestMeshSlice
                 val hasRoughMesh = processor.targetTracker.roughMesh != null
                 val focusNote = when {
-                    !isLaserOnly && fusionPass == FusionPass.PHOTOS && processor.boxAutofocusEnabled && processor.targetTracker.isLocked && boxFocusD.isFinite() && boxFocusD > 0.2f ->
-                        "${if (hasRoughMesh) "Mesh" else "Box"} AF ${(100f / boxFocusD).roundToInt()} cm$kdLiveTag"
-                    !isLaserOnly && fusionPass == FusionPass.PHOTOS && camera.forceAutofocus ->
-                        "Autofocus (Pass 1)"
-                    !isLaserOnly && fusionPass == FusionPass.PHOTOS ->
-                        "Locked focus $targetCm cm"
                     processor.boxAutofocusEnabled && hasRoughMesh && meshSlice != null && meshSlice.valid && boxFocusD.isFinite() && boxFocusD > 0.2f -> {
                         val tag = when {
                             meshSlice.liveLaserTrimmed -> "Mesh×Laser AF"
@@ -7421,27 +8147,22 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     st.manualFocus -> "Focus $targetCm cm ($loCm–$hiCm cm)"
                     else -> "Autofocus"
                 }
-                val npuBadge = if ((isLaserOnly || fusionPass != FusionPass.PHOTOS) && processor.lastLaserCnnActive) {
+                val npuBadge = if (!preScanVioActive && processor.lastLaserCnnActive) {
                     " · NPU %.1fms".format(Locale.US, processor.lastLaserCnnMs)
                 } else ""
-                val line2 = if (isLaserOnly) {
-                    "$vioText · $focusNote$stereoSuffix$npuBadge"
-                } else {
-                    "$vioText · HD $hdSize · $focusNote$stereoSuffix$npuBadge"
-                }
+                val line2 = "$vioText · $focusNote$stereoSuffix$npuBadge"
                 body = "$line1\n$line2"
                 val poseBtnLabel = "Pose: " + tagTracker.mode.label
-                val startRes = if (isLaserOnly) R.string.act_start_laser_only else R.string.act_start_fusion
                 acts = if (!open) {
                     listOf(
-                        Act(getString(startRes)) { toggleScan(laserOnly = isLaserOnly) },
+                        Act(getString(R.string.act_start_fusion)) { toggleScan(laserOnly = true) },
                         Act("Band $rangeLabel") { showRangeDialog() },
                         Act(if (liveMesh.active) "Close Mesh" else "Live Mesh") {
                             if (liveMesh.active) stopLiveMesh() else startLiveMesh()
                         },
                         Act(poseBtnLabel) { showTagModeDialog() },
                     )
-                } else if (isLaserOnly) {
+                } else {
                     listOf(
                         Act(
                             getString(if (scanOpening || (!userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive))) R.string.act_pause else R.string.act_resume),
@@ -7452,29 +8173,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         Act(getString(R.string.act_finish), enabled = open) { finishLaserOnlyScan() },
                         Act(if (fusionPreviewExpanded) "Camera" else "3D Preview") { toggleFusionPreviewExpanded() },
                         Act(getString(R.string.act_discard), enabled = open) { discardScan() },
-                    )
-                } else if (fusionPass == FusionPass.PHOTOS) {
-                    val isLive = !userPausedScan && (scanOn || processor.recordingActive)
-                    listOf(
-                        Act(getString(if (isLive) R.string.act_pause else R.string.act_resume)) {
-                            toggleScan(laserOnly = false)
-                        },
-                        Act("Pass 2: Laser", enabled = hdCount >= 3) { switchFusionPass(FusionPass.LASER_FILL) },
-                        if (isLive) Act("Snap HD") {
-                            fusionStillSession?.let { triggerManualSplatSnap(it) }
-                        } else Act(getString(R.string.act_discard)) { discardScan() },
-                        Act(getString(R.string.act_finish), enabled = hdCount >= 3) { finishScan() },
-                    )
-                } else {
-                    val isLive = !userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive)
-                    listOf(
-                        Act(getString(if (isLive) R.string.act_pause else R.string.act_resume)) {
-                            toggleScan(laserOnly = false)
-                        },
-                        Act(getString(R.string.act_finish), enabled = open) { finishScan() },
-                        Act("Pass 1: Photos") { switchFusionPass(FusionPass.PHOTOS) },
-                        if (isLive) Act(if (fusionPreviewExpanded) "Camera" else "3D Preview") { toggleFusionPreviewExpanded() }
-                        else Act(getString(R.string.act_discard)) { discardScan() },
                     )
                 }
             }
@@ -7587,19 +8285,31 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             null,
                         )
                     }
-                    Step.LASER_ONLY -> {
+                    Step.FUSION, Step.LASER_ONLY -> {
                         val res = laserOnlyExportResult
-                        acts = listOf(
-                            res?.stlFile?.let { stl -> Act("Save & Share STL") { saveAndShareStl(stl.absolutePath) } },
-                            res?.splatName?.let { name -> Act("View Cloud") { openCloudView(name) } },
-                            Act(getString(R.string.act_new_scan)) { newScan() },
-                            res?.plyFile?.let { ply -> Act(getString(R.string.act_share_ply)) { shareScan(ply) } },
-                        )
+                        val fusionDir = fusionReadyDir?.takeIf {
+                            it == exporting && File(it, SplatCaptureSession.MANIFEST_NAME).isFile
+                        }
+                        acts = if (fusionDir != null) {
+                            listOf(
+                                Act("Fuse & Mesh") { postProcessSession(fusionDir, splatOnly = false) },
+                                res?.splatName?.let { name -> Act("View Cloud") { openCloudView(name) } },
+                                res?.plyFile?.let { ply -> Act(getString(R.string.act_share_ply)) { shareScan(ply) } },
+                                Act(getString(R.string.act_new_scan)) { newScan() },
+                            )
+                        } else {
+                            listOf(
+                                res?.splatName?.let { name -> Act("View Cloud") { openCloudView(name) } },
+                                res?.plyFile?.let { ply -> Act(getString(R.string.act_share_ply)) { shareScan(ply) } },
+                                Act(getString(R.string.act_new_scan)) { newScan() },
+                                res?.stlFile?.let { stl -> Act("Save & Share STL") { saveAndShareStl(stl.absolutePath) } },
+                            )
+                        }
                     }
                     else -> {
                         val uri = copied?.scanUri
-                        val sessionDir = exporting?.takeIf {
-                            File(it, "frames.csv").isFile || File(it, "session.json").isFile
+                        val sessionDir = fusionReadyDir?.takeIf {
+                            it == exporting && (File(it, "frames.csv").isFile || File(it, "session.json").isFile)
                         }
                         acts = listOf(
                             sessionDir?.let { Act("Fuse & Mesh") { postProcessSession(it, splatOnly = false) } },
@@ -8196,6 +8906,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             wideGuess = info?.guess ?: rig?.wideInfo?.guess,
             uwGuess = rig?.uwInfo?.guess,
             sensorOrientation = processor.sensorOrientation,
+            wideCameraId = rig?.logicalCameraId,
+            uwCameraId = rig?.uwPhysicalId,
+            pairKey = rig?.pairKey,
+            fixedBaselineMeters = rig?.factoryBaselineMeters ?: 0.0,
         )
         processor.rigCalibFrameHook = { tsNs, yBuf, yStride, w, h, uw ->
             ctrl.onStereoFrame(tsNs, yBuf, yStride, w, h, uw)
@@ -8505,6 +9219,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             camera.clearLiveLaserFocus()
             camera.setStills(emptyList())
             processor.resetRangeGate()
+            processor.liveLaserDriftMonitor.reset()
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
             ensureLaserOn()
             syncSplatCameraMode()
@@ -8513,6 +9228,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             status("Pass 2/2: Turn laser ON and sweep gaps & edges (60 Hz capped AF)")
         } else {
             if (scanOn) processor.command(Cmd.SCAN_STOP)
+            usbLaserSwitch?.ensureOff()
             syncSplatCameraMode()
             val lucky = useLuckyFrameForSplat(inf)
             if (!lucky) {
@@ -8541,12 +9257,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             return
         }
         Log.i(TAG, "performScanStart(laserOnly=$laserOnly): photoDir=${photoDir?.name} infoReady=${info != null} stereoRig=${stereoRig != null}")
+        if (gpuMaxLockEnabled) gpuClockLocker.reassertIfNeeded()
         if (liveMesh.active) stopLiveMesh()
         if (laserOnly) {
             ensureLaserOn()
         } else if (photoDir == null) {
             // Fresh Fusion session always starts in Pass 1 (clean laser-free Splat photos).
             fusionPass = FusionPass.PHOTOS
+            usbLaserSwitch?.ensureOff()
         } else if (fusionPass == FusionPass.LASER_FILL) {
             ensureLaserOn()
         }
@@ -8600,7 +9318,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             return
         }
-        val metaKind = if (laserOnly) "laser_only_scan" else "fusion_hd_scan"
+        val carriedPhotos = preScanPhotoSession?.takeIf { it.savedCount > 0 }
+        val metaKind = if (carriedPhotos != null || !laserOnly) "fusion_hd_scan" else "laser_only_scan"
         // Reset the virtual-anchor & persistent point map on cold starts — EXCEPT when a
         // Rough Mesh / 3D Scan Box is locked OR the user ran a Pre-Scan VIO pass so every
         // memorized 3D landmark & keyframe carries seamlessly into the laser scan from Frame 1!
@@ -8626,6 +9345,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (!keepPreScan) {
             vio?.resetLoopMap()
+            clearPreScanPhotos(deleteFiles = true)
+            activeFusionPhotos = null
         } else {
             val v = vio
             Log.i(
@@ -8634,17 +9355,29 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     "boxLocked=${processor.targetTracker.isLocked} " +
                     "baLocked=${v?.localMapBaLocked == true} " +
                     "mem=${v?.localMapLandmarks ?: 0}(f=${v?.localMapFrozen ?: 0}) " +
-                    "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
+                    "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0} " +
+                    "preScanPhotos=${carriedPhotos?.savedCount ?: 0}",
             )
+            // Keep staged Pre-Scan JPEGs intact on disk and detach the photo-capture hook before laser starts.
+            if (carriedPhotos != null) {
+                clearPreScanPhotos(deleteFiles = false)
+                activeFusionPhotos = carriedPhotos
+            } else {
+                clearPreScanPhotos(deleteFiles = true)
+                activeFusionPhotos = null
+            }
             val baTag = if (v?.localMapBaLocked == true) "BA-locked " else ""
-            status("Using ${baTag}pre-scan VIO map (${v?.localMapLandmarks ?: 0} pts · ${v?.loopAnchorCount ?: 0} KFs)")
+            val phTag = if (carriedPhotos != null) " · ${carriedPhotos.savedCount} HD photos" else ""
+            status("Using ${baTag}pre-scan VIO map (${v?.localMapLandmarks ?: 0} pts · ${v?.loopAnchorCount ?: 0} KFs$phTag)")
         }
         preScanVioActive = false
         preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
+        syncSplatCameraMode()
         syncVioPointsAndPreScanUi()
         startPhotos(photos = false, fresh = true, imageEveryN = 0, metaKind = metaKind) {
             processor.resetRangeGate()
+            processor.liveLaserDriftMonitor.reset()
             userPausedScan = false
             rangePausedByApp = false
             processor.recordingActive = true
@@ -8709,6 +9442,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val dir = photoDir ?: return
         lastCaptureKind = Step.FUSION
         laserOnlyExportResult = null
+        fusionReadyDir = null
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = false
@@ -8765,16 +9499,33 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }
                     }
+                    // 1. Run full-res HTP NPU Laser CNN FIRST when enabled so both Upgrade #1 (Full-Scan
+                    //    Laser Depth BA) and Upgrade #2 (Cross-Sweep Laser P2Pl) use specular-free stripes.
+                    val cnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
+                        runCatching {
+                            LaserCnnPostProcessor.refineSession(applicationContext, dir) { done, total, backend ->
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed && exporting == dir) {
+                                        copyNote = "Full-res CNN ($backend): $done / $total frames…"
+                                        renderWizard()
+                                    }
+                                }
+                            }
+                        }.getOrNull()
+                    } else null
+                    // 2. Post-Scan HTP FP16 Global BA + Upgrade #1 (Full-Scan 640x480 Laser Depth Coupling).
                     val globalBaRes = if (globalBaSnap != 0L) {
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed && exporting == dir) {
-                                copyNote = "Running RaCo-C 6-DoF Global BA across session…"
+                                copyNote = "Running HTP FP16 6-DoF Global BA + Full-Scan Laser Depth…"
                                 renderWizard()
                             }
                         }
                         VioRunner.solveGlobalVisualBaSnapshot(
                             globalBaSnap,
                             outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
+                            sessionDirPath = dir.absolutePath,
+                            wideToVioTdShiftSec = wideToVioTdShiftSec,
                         )
                     } else null
                     val vioPolish = if (allowVioLoopPolish) {
@@ -8789,25 +9540,47 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }.getOrNull()
                     } else null
-                    val cnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
-                        runCatching {
-                            LaserCnnPostProcessor.refineSession(applicationContext, dir) { done, total, backend ->
-                                runOnUiThread {
-                                    if (!isFinishing && !isDestroyed && exporting == dir) {
-                                        copyNote = "Full-res CNN ($backend): $done / $total frames…"
-                                        renderWizard()
-                                    }
-                                }
+                    // 3. Upgrade #2: 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF Polish.
+                    val p2plRes = if (allowVioLoopPolish && File(dir, "laser").isDirectory) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && exporting == dir) {
+                                copyNote = "Running 2-stage cross-sweep laser P2Pl alignment…"
+                                renderWizard()
                             }
-                        }.getOrNull()
+                        }
+                        VioRunner.refineLaserCrossSweepP2Pl(
+                            sessionDirPath = dir.absolutePath,
+                            preferCnnLaser = useCnnPost,
+                            wideToVioTdShiftSec = wideToVioTdShiftSec,
+                        )
                     } else null
+                    val p2plApplied = if (p2plRes != null) {
+                        runCatching {
+                            VioLoopTrajectoryPolisher.applyLaserP2PlDeltas(
+                                dir,
+                                packedDeltas6DoF = p2plRes.deltas6DoF,
+                                wideToVioTdShiftSec = wideToVioTdShiftSec,
+                                laserP2PlJson = p2plRes.jsonReport,
+                                laserP2PlSummary = p2plRes.summary,
+                            )
+                        }.getOrDefault(false)
+                    } else false
                     val extraNote = buildString {
                         if (vioPolish != null) append("\n").append(vioPolish.summary())
+                        if (p2plApplied && !p2plRes?.summary.isNullOrBlank()) {
+                            append("\n").append(p2plRes.summary)
+                        }
                         if (cnnReport != null && cnnReport.processedFrames > 0) {
                             append("\nLaser CNN (${cnnReport.backend}): kept ${cnnReport.keptPoints}/${cnnReport.inputPoints} pts")
                         }
                     }
-                    runOnUiThread { exportSession(dir, extraNote) }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && exporting == dir) {
+                            fusionReadyDir = dir
+                            renderWizard()
+                        }
+                        exportSession(dir, extraNote)
+                    }
                 } catch (t: Throwable) {
                     Log.e(TAG, "finishScan background failure", t)
                     runOnUiThread {
@@ -8843,14 +9616,27 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    /** Close a Laser-Only session and export direct metric PLY + CloudView + 0.5 mm STL immediately. */
+    /**
+     * Close the unified Fusion session: migrates any clean 1920x1440 Pre-Scan photos into the
+     * session directory, runs HTP NPU CNN + FP16 Global BA + Laser Depth + 2-Stage Cross-Sweep
+     * Laser P2Pl across BOTH photos and laser sweeps, exports instant metric PLY + CloudView +
+     * 0.5 mm STL, and enables 1-tap `Fuse & Mesh` when >= 3 Pre-Scan photos were captured.
+     */
     private fun finishLaserOnlyScan() {
         val dir = photoDir ?: return
-        lastCaptureKind = Step.LASER_ONLY
+        lastCaptureKind = Step.FUSION
         laserOnlyExportResult = null
+        fusionReadyDir = null
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = false
+        val carriedPhotos = activeFusionPhotos
+        activeFusionPhotos = null
+        val camId = info?.id ?: "0"
+        val savedFilesDir = filesDir
+        val focusModelSnap = processor.focusIntrinsicsModel
+        val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
+        val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val stNow = settings ?: AppSettings.load(this)
         val usedBoardPlane = processor.usingCalibratedPlane
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
@@ -8860,6 +9646,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val wideLongSideAtExport = analysisSize?.let { maxOf(it.width, it.height) } ?: stNow.maxLongSide
         val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
         val useCnnPost = stNow.laserCnnPostProcess
+        val usePostBaPlaneRefine = stNow.postBaPlaneRefine
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
@@ -8868,23 +9655,74 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
         val globalBaSnap = if (allowVioLoopPolish) (vio?.snapshotGlobalVisualBa() ?: 0L) else 0L
-        // Standalone Laser-Only scan is finished — tear down VIO immediately to free NPU/CPU/IMU resources.
+        // Scan is finished — tear down VIO immediately to free NPU/CPU/IMU resources.
         stopVioAfterFinishedScan()
         val recFlushed = endPhotos()
         processor.command(Cmd.PHOTOS_STOP) {
             Thread({
                 try {
                     recFlushed?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
+                    // Flush any last queued Pre-Scan Lucky-Frame JPEG encode before migrating files.
+                    if (carriedPhotos != null) {
+                        val luckyLatch = java.util.concurrent.CountDownLatch(1)
+                        runCatching { splatLuckyExecutor.execute { luckyLatch.countDown() } }
+                            .onFailure { luckyLatch.countDown() }
+                        runCatching { luckyLatch.await(4, java.util.concurrent.TimeUnit.SECONDS) }
+                    }
+                    runCatching {
+                        val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
+                        if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
+                    }
+                    val migratedPhotoCount = if (carriedPhotos != null && carriedPhotos.savedCount > 0) {
+                        val liveIntr = runCatching {
+                            val f = File(savedFilesDir, "live_intrinsics.json")
+                            if (f.isFile) f.readText() else null
+                        }.getOrNull()
+                        val camSpecs = buildSplatCameraSpecs(carriedPhotos, liveIntr)
+                        runCatching {
+                            carriedPhotos.migratePhotosAndWriteManifest(
+                                targetDir = dir,
+                                cameraId = camId,
+                                calibratedIntrinsicsJson = liveIntr,
+                                mode = "fused",
+                                markerSizeMm = activeMarkerMm,
+                                trackingMode = activeTrackMode,
+                                cameras = camSpecs,
+                                focusModel = focusModelSnap,
+                            )
+                            carriedPhotos.savedCount
+                        }.getOrDefault(0)
+                    } else {
+                        carriedPhotos?.let { runCatching { it.sessionDir.deleteRecursively() } }
+                        0
+                    }
+                    // 1. Run full-res HTP NPU Laser CNN FIRST when enabled so both Upgrade #1 (Full-Scan
+                    //    Laser Depth BA) and Upgrade #2 (Cross-Sweep Laser P2Pl) use specular-free stripes.
+                    val preCnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
+                        runCatching {
+                            LaserCnnPostProcessor.refineSession(applicationContext, dir) { done, total, backend ->
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed && exporting == dir) {
+                                        copyNote = "Full-res CNN ($backend): $done / $total frames…"
+                                        renderWizard()
+                                    }
+                                }
+                            }
+                        }.getOrNull()
+                    } else null
+                    // 2. Post-Scan HTP FP16 Global BA + Upgrade #1 (Full-Scan 640x480 Laser Depth Coupling).
                     val globalBaRes = if (globalBaSnap != 0L) {
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed && exporting == dir) {
-                                copyNote = "Running RaCo-C 6-DoF Global BA across laser scan…"
+                                copyNote = "Running HTP FP16 6-DoF Global BA + Full-Scan Laser Depth…"
                                 renderWizard()
                             }
                         }
                         VioRunner.solveGlobalVisualBaSnapshot(
                             globalBaSnap,
                             outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
+                            sessionDirPath = dir.absolutePath,
+                            wideToVioTdShiftSec = wideToVioTdShiftSec,
                         )
                     } else null
                     val vioPolish = if (allowVioLoopPolish) {
@@ -8899,10 +9737,36 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }.getOrNull()
                     } else null
+                    // 3. Upgrade #2: 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF Polish.
+                    val p2plRes = if (allowVioLoopPolish && File(dir, "laser").isDirectory) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && exporting == dir) {
+                                copyNote = "Running 2-stage cross-sweep laser P2Pl alignment…"
+                                renderWizard()
+                            }
+                        }
+                        VioRunner.refineLaserCrossSweepP2Pl(
+                            sessionDirPath = dir.absolutePath,
+                            preferCnnLaser = useCnnPost,
+                            wideToVioTdShiftSec = wideToVioTdShiftSec,
+                        )
+                    } else null
+                    val p2plApplied = if (p2plRes != null) {
+                        runCatching {
+                            VioLoopTrajectoryPolisher.applyLaserP2PlDeltas(
+                                dir,
+                                packedDeltas6DoF = p2plRes.deltas6DoF,
+                                wideToVioTdShiftSec = wideToVioTdShiftSec,
+                                laserP2PlJson = p2plRes.jsonReport,
+                                laserP2PlSummary = p2plRes.summary,
+                            )
+                        }.getOrDefault(false)
+                    } else false
                     val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
-                    // Never stack blind 1D-stripe ICP on top of a visual 6-DoF Global BA or LighterGlue loop-closed trajectory.
+                    // Never stack legacy 1D-stripe Kotlin ICP on top of 6-DoF Global BA or 2-Stage Cross-Sweep P2Pl.
                     val runLaserIcpLoop = useLoopClosure &&
                         !globalBaOk &&
+                        !p2plApplied &&
                         (vioPolish?.loopCount ?: 0) == 0 &&
                         vioLoops == 0
                     val res = runCatching {
@@ -8912,9 +9776,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             preferredVoxelMm = targetStlVoxelMm,
                             loopClosureEnabled = runLaserIcpLoop,
                             context = applicationContext,
-                            cnnPostProcessEnabled = useCnnPost,
+                            cnnPostProcessEnabled = useCnnPost && preCnnReport == null,
+                            planeRefinementEnabled = usePostBaPlaneRefine && globalBaOk && !p2plApplied,
                             usingBoardCalibratedPlane = usedBoardPlane,
                             globalBaAccepted = globalBaOk,
+                            generateStl = false,
                             onStatus = { msg ->
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed && exporting == dir) {
@@ -8929,21 +9795,33 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         if (!isFinishing && !isDestroyed && exporting == dir) {
                             res.onSuccess { out ->
                                 laserOnlyExportResult = out
-                                if (out.planeRefinedSummary != null) {
-                                    processor.loadSavedAutoLaserPlane()
+                                if (migratedPhotoCount >= 3) {
+                                    fusionReadyDir = dir
                                 }
-                                val stlPart = if (out.triangles > 0) {
-                                    val cellFmt = if (out.voxelMm < 1.0f) "%.2f" else "%.1f"
-                                    "${out.triangles} tris (${String.format(Locale.US, cellFmt, out.voxelMm)} mm STL)"
-                                } else "point cloud only"
+                                if (kotlin.math.abs(out.planeBaselineDeltaMm) > 1.5) {
+                                    Toast.makeText(
+                                        this,
+                                        "Laser plane adjusted %+.1f mm for export (saved calibration unchanged)".format(
+                                            Locale.US,
+                                            out.planeBaselineDeltaMm,
+                                        ),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                                val photoPart = if (migratedPhotoCount > 0) " + $migratedPhotoCount HD photos" else ""
                                 val vioLoopNote = vioPolish?.let { "\n${it.summary()}" } ?: ""
-                                val cnnNote = out.cnnSummary?.let { "\n$it" } ?: ""
+                                val p2plNote = if (p2plApplied && !p2plRes?.summary.isNullOrBlank()) "\n${p2plRes.summary}" else ""
+                                val cnnNote = (preCnnReport?.summary() ?: out.cnnSummary)?.let { "\n$it" } ?: ""
                                 val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
                                 val loopNote = out.loopClosureSummary?.let { "\n$it" } ?: ""
-                                copyNote = "Laser-only scan ready: ${out.points} pts from ${out.frames} sweeps (${out.poseSource}) · $stlPart.$vioLoopNote$cnnNote$planeNote$loopNote"
+                                val cleanNote = out.reflectionCleanSummary?.let { "\n$it" } ?: ""
+                                copyNote = "Fusion scan ready: ${out.points} pts from ${out.frames} sweeps$photoPart (${out.poseSource}).$vioLoopNote$p2plNote$cnnNote$planeNote$loopNote$cleanNote"
                                 renderWizard()
                             }.onFailure { err ->
-                                copyNote = "Laser-only export failed: ${err.message ?: err.javaClass.simpleName}"
+                                if (migratedPhotoCount >= 3) {
+                                    fusionReadyDir = dir
+                                }
+                                copyNote = "Fusion export failed: ${err.message ?: err.javaClass.simpleName}"
                                 renderWizard()
                             }
                         }
@@ -8966,10 +9844,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         freezeViewfinderForBackgroundWork(dir)
         syncSplatCameraMode()
         copyNote = when {
-            useCnnPost && useLoopClosure -> "Running NPU CNN stripe segmentation, loop closure & STL…"
+            useCnnPost && useLoopClosure -> "Running NPU CNN stripe segmentation, loop closure & building cloud…"
             useCnnPost -> "Running NPU CNN stripe segmentation & building cloud…"
-            useLoopClosure -> "Closing laser loops and building metric cloud & STL…"
-            else -> "Building metric laser cloud and STL…"
+            useLoopClosure -> "Closing laser loops and building metric cloud…"
+            else -> "Building metric point cloud…"
         }
         wizard.finished()
     }
@@ -9462,7 +10340,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun encodeAndRecordLuckyFrame(session: SplatCaptureSession, frame: SplatLuckyBurst.SelectedFrame) {
         runCatching {
             splatLuckyExecutor.execute {
-                if (session !== splatSession && session !== fusionStillSession) return@execute
+                if (session !== splatSession && session !== fusionStillSession && session !== preScanPhotoSession) return@execute
                 if (session.sessionDir.absolutePath in discardedSessionDirs) return@execute
                 try {
                     val jpeg = SplatLuckyFrameSelector.encodeNv21ToJpeg(frame.nv21, frame.width, frame.height, quality = 95)
@@ -9662,8 +10540,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         session: SplatCaptureSession,
         liveIntrJson: String?,
     ): List<SplatCaptureSession.CameraSpec> {
-        val rig = stereoRig ?: return emptyList()
-        if (session.secondarySavedCount <= 0) return emptyList()
+        val rig = stereoRig
         val wideSpec = run {
             val liveObj = liveIntrJson?.let { runCatching { JSONObject(it) }.getOrNull() }
             val lw = liveObj?.optInt("width", 0) ?: 0
@@ -9675,19 +10552,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
                 SplatCaptureSession.CameraSpec(
                     index = 0,
-                    label = "Wide (${rig.widePhysicalId})",
-                    cameraId = rig.logicalCameraId,
-                    physicalId = rig.widePhysicalId,
+                    label = rig?.let { "Wide (${it.widePhysicalId})" } ?: "Wide",
+                    cameraId = rig?.logicalCameraId ?: (info?.id ?: "0"),
+                    physicalId = rig?.widePhysicalId,
                     width = lw, height = lh,
                     fx = lfx, fy = lfy,
                     cx = liveObj!!.optDouble("cx", lw * 0.5),
                     cy = liveObj.optDouble("cy", lh * 0.5),
                     dist = dist,
                     calibrated = liveObj.optBoolean("calibrated", true),
-                    lensPosition = rig.wideLensPosRef,
+                    lensPosition = rig?.wideLensPosRef,
                 )
             } else {
-                val g = rig.wideInfo.guess ?: return emptyList()
+                val g = rig?.wideInfo?.guess ?: return emptyList()
                 SplatCaptureSession.CameraSpec(
                     index = 0,
                     label = "Wide (${rig.widePhysicalId})",
@@ -9701,7 +10578,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
             }
         }
-        val uwG = rig.uwInfo.guess ?: return emptyList()
+        // Always include cam0 even in single-camera / Lucky 60 Hz mode so per-image focus-breathing
+        // fx/fy/cx/cy from wide_focus_curve.json are written into splat_session.json.
+        if (rig == null || session.secondarySavedCount <= 0) return listOf(wideSpec)
+        val uwG = rig.uwInfo.guess ?: return listOf(wideSpec)
         val uwSpec = SplatCaptureSession.CameraSpec(
             index = 1,
             label = "Ultrawide (${rig.uwPhysicalId})",
@@ -9823,6 +10703,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     fs.paused = true
                     fs.onStillFailed()
                 }
+                val af = activeFusionPhotos
+                activeFusionPhotos = null
+                if (af != null) {
+                    discardedSessionDirs.add(af.sessionDir.absolutePath)
+                    af.paused = true
+                    af.onStillFailed()
+                }
+                clearPreScanPhotos(deleteFiles = true)
                 // cleared first, so closing the session writes no cloud just to delete it
                 processor.command(Cmd.CLOUD_CLEAR)
                 val recFlushed = endPhotos()
@@ -9843,8 +10731,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             recFlushed?.let { l -> runCatching { l.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
                             synchronized(stillWriteLock) {
                                 it.deleteRecursively()
+                                af?.sessionDir?.deleteRecursively()
                             }
                             if (fs != null) discardedSessionDirs.remove(fs.sessionDir.absolutePath)
+                            if (af != null) discardedSessionDirs.remove(af.sessionDir.absolutePath)
                         }, "es-scan-discard").start()
                     }
                 }
@@ -9859,6 +10749,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         copied = null
         exporting = null
         laserOnlyExportResult = null
+        fusionReadyDir = null
         splatFinishedDir = null
         wizard.newScan(currentReadiness(), returnTo = lastCaptureKind)
         resumeViewfinderAfterBackgroundWork()
@@ -10497,6 +11388,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val EXTRA_FOCUS_CURVE_CALIB = "focus_curve_calib"
         const val EXTRA_FULL_RIG_CALIB = "full_rig_calib"
         const val FOCUS_CURVE_KALIBR_BAK = "live_intrinsics.kalibr_bak"
+        const val PREF_DUAL_CAM_PREVIEW = "dual_cam_preview"
+        const val PREF_HUD_COMPACT = "hud_compact"
+        const val PREF_GPU_MAX_LOCK = "gpu_max_clock_lock"
 
         const val TAG = "EasyScanner"
         const val HUD_PERIOD_MS = 100L
@@ -10506,7 +11400,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val FAR_RATIO = 1.28
         /** No registered PLY type; a generic one keeps MediaStore from renaming the file. */
         const val PLY_MIME = "application/octet-stream"
-        val STEPS = listOf(Step.CALIBRATE, Step.FUSION, Step.LASER_ONLY, Step.SPLAT)
+        val STEPS = listOf(Step.CALIBRATE, Step.FUSION, Step.SPLAT)
         val DONE_COLOR = Color.rgb(120, 200, 140)
         val TODO_COLOR = Color.rgb(140, 140, 150)
     }

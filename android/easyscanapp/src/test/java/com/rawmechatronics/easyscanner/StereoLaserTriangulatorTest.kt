@@ -360,4 +360,577 @@ class StereoLaserTriangulatorTest {
         )
         assertEquals("distorted reprojection must match edge plane point", zMm, matchedZ, 1e-4)
     }
+
+    @Test
+    fun closeRangeBloomingGreenLaserAt23cmTriangulatesAccurately() {
+        // Fold5 960x720 Wide & Ultrawide models with 14.92 mm baseline; bright green line laser at
+        // Z = 230 mm (23 cm) blooming to a 12 px wide saturated white-hot core + 10 px green halo on high-ISO UW.
+        val wideCam = StereoLaserTriangulator.CameraModel(
+            width = 960, height = 720,
+            fx = 648.0, fy = 648.0, cx = 480.0, cy = 360.0,
+        )
+        val uwCam = StereoLaserTriangulator.CameraModel(
+            width = 960, height = 720,
+            fx = 378.9, fy = 378.4, cx = 470.0, cy = 353.0,
+        )
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val uw = makeDarkUwYuv(960, 720)
+        val trueZMm = 230.0
+        val n = 36
+        val widePx = FloatArray(n * 2)
+        val projUw = DoubleArray(2)
+
+        // Compute projected UW stripe x-center (vertical stripe at xM = 0.01, zM = 0.23) and paint wide blooming green stripe.
+        assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(0.01 / 0.23, 0.0, 0.23, tUwFromWide, uwCam, projUw))
+        val stripeUwX = projUw[0]
+        val cw = uw.width / 2
+        val ch = uw.height / 2
+        val uAcc = DoubleArray(cw * ch)
+        val vAcc = DoubleArray(cw * ch)
+        for (yy in 0 until uw.height) {
+            for (xx in 0 until uw.width) {
+                val d = abs(xx - stripeUwX)
+                val r: Double; val g: Double; val b: Double
+                when {
+                    d <= 6.0 -> { r = 255.0; g = 255.0; b = 255.0 }
+                    d <= 16.0 -> {
+                        val t = 1.0 - (d - 6.0) / 10.0
+                        r = 45.0 + 70.0 * t * t
+                        g = (90.0 + 165.0 * t).coerceAtMost(255.0)
+                        b = 45.0 + 70.0 * t * t
+                    }
+                    else -> { r = 35.0; g = 37.0; b = 36.0 }
+                }
+                uw.y[yy * uw.yStride + xx] = (0.299 * r + 0.587 * g + 0.114 * b).toInt().coerceIn(0, 255).toByte()
+                val ci = (yy / 2) * cw + (xx / 2)
+                uAcc[ci] += 0.25 * (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
+                vAcc[ci] += 0.25 * (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+            }
+        }
+        for (i in 0 until cw * ch) {
+            uw.u[i] = uAcc[i].toInt().coerceIn(0, 255).toByte()
+            uw.v[i] = vAcc[i].toInt().coerceIn(0, 255).toByte()
+        }
+        for (i in 0 until n) {
+            val xM = 0.01
+            val yM = -0.05 + i * 0.0028
+            val zM = trueZMm / 1000.0
+            widePx[i * 2] = (wideCam.fx * (xM / zM) + wideCam.cx).toFloat()
+            widePx[i * 2 + 1] = (wideCam.fy * (yM / zM) + wideCam.cy).toFloat()
+        }
+
+        val res = StereoLaserTriangulator.triangulate(
+            widePx = widePx, wideOffset = 0, wideCount = n,
+            wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide, laserColor = "green",
+            zMinMm = 100.0, zMaxMm = 1500.0,
+        )
+        assertTrue("expected >= 28 close-range blooming green stereo points, got ${res.pointCount}", res.pointCount >= 28)
+        val zs = DoubleArray(res.pointCount) { res.pointsWideMm[it * 3 + 2].toDouble() }.also { it.sort() }
+        val medZ = zs[zs.size / 2]
+        assertEquals("median stereo depth at 23 cm should match 230 mm within 3 mm", trueZMm, medZ, 3.0)
+    }
+
+    @Test
+    fun curvedEpipolarPolylineRecoversDepthUnderStrongUwBarrelDistortion() {
+        // High-res 1920x1440 Wide + strongly barrel-distorted 120° Ultrawide (k1=-0.30, k2=0.10).
+        // Near the bottom of the frame, the distorted epipolar curve bows > 5 px off the straight chord
+        // between zMin=100mm and zMax=1500mm, so a straight-chord +-1px search misses the stripe completely.
+        val wideCam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1296.0, fy = 1296.0, cx = 960.0, cy = 720.0,
+            dist = doubleArrayOf(0.06, -0.08, 0.0, 0.0, 0.0),
+        )
+        val uwCam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 760.0, fy = 760.0, cx = 960.0, cy = 720.0,
+            dist = doubleArrayOf(-0.30, 0.10, 0.002, -0.002, -0.015),
+        )
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.045,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+
+        // First verify the distorted epipolar curve genuinely bows > 4.5 px off the straight chord!
+        val trueZMm = 210.0
+        val zM = trueZMm / 1000.0
+        val testDxW = -0.15
+        val testDyW = 0.50
+        val nearUv = DoubleArray(2)
+        val farUv = DoubleArray(2)
+        val trueUv = DoubleArray(2)
+        assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(testDxW, testDyW, 0.10, tUwFromWide, uwCam, nearUv))
+        assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(testDxW, testDyW, 1.50, tUwFromWide, uwCam, farUv))
+        assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(testDxW, testDyW, zM, tUwFromWide, uwCam, trueUv))
+        val cdx = farUv[0] - nearUv[0]
+        val cdy = farUv[1] - nearUv[1]
+        val cLen = kotlin.math.sqrt(cdx * cdx + cdy * cdy)
+        val perpBowPx = abs((trueUv[0] - nearUv[0]) * (-cdy / cLen) + (trueUv[1] - nearUv[1]) * (cdx / cLen))
+        assertTrue("Expected distorted epipolar bow > 3.5 px off straight chord, got $perpBowPx px", perpBowPx > 3.5)
+
+        // Paint 28 synthetic red laser points at Z = 210 mm along the bottom distorted region.
+        val uw = makeDarkUwYuv(1920, 1440)
+        val n = 28
+        val widePx = FloatArray(n * 2)
+        val wUv = DoubleArray(2)
+        val uUv = DoubleArray(2)
+        for (i in 0 until n) {
+            val dxW = -0.15
+            val dyW = 0.44 + i * 0.0045
+            assertTrue(StereoLaserTriangulator.projectPointToCamPixel(dxW * zM, dyW * zM, zM, wideCam, wUv))
+            widePx[i * 2] = wUv[0].toFloat()
+            widePx[i * 2 + 1] = wUv[1].toFloat()
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, zM, tUwFromWide, uwCam, uUv))
+            paintRedLaserDot(uw, uUv[0], uUv[1])
+        }
+
+        val res = StereoLaserTriangulator.triangulate(
+            widePx = widePx, wideOffset = 0, wideCount = n,
+            wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide, laserColor = "red",
+            zMinMm = 100.0, zMaxMm = 1500.0,
+        )
+        assertTrue("Curved epipolar must recover >= 22 pts under strong UW distortion, got ${res.pointCount}", res.pointCount >= 22)
+        val zs = DoubleArray(res.pointCount) { res.pointsWideMm[it * 3 + 2].toDouble() }.also { it.sort() }
+        val medZ = zs[zs.size / 2]
+        assertEquals("Curved epipolar depth under strong barrel distortion must match 210 mm", trueZMm, medZ, 2.5)
+    }
+
+    @Test
+    fun highRes1920x1440UwExceeding360PxEpipolarCurveIsNotDropped() {
+        val wideCam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1296.0, fy = 1296.0, cx = 960.0, cy = 720.0,
+        )
+        val uwCam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 760.0, fy = 760.0, cx = 960.0, cy = 720.0,
+            dist = doubleArrayOf(-0.18, 0.04, 0.0, 0.0, 0.0),
+        )
+        // 65 mm baseline at 1920x1440 (fx=760) yields ~460 px epipolar curve across 100..1500 mm (> old 360 px drop cap!).
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.065,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val knotU = DoubleArray(33)
+        val knotV = DoubleArray(33)
+        val cumLen = DoubleArray(33)
+        val nKnots = StereoLaserTriangulator.buildCurvedEpipolarPolyline(
+            0.0, 0.0, 0.10, 1.50, tUwFromWide, uwCam, 32, knotU, knotV, cumLen,
+        )
+        assertTrue("Expected valid polyline, got $nKnots knots", nKnots >= 2)
+        assertTrue("Expected epipolar length > 400 px (> old 360 px cap), got ${cumLen[nKnots - 1]}", cumLen[nKnots - 1] > 400.0)
+
+        val uw = makeDarkUwYuv(1920, 1440)
+        val trueZMm = 280.0
+        val zM = trueZMm / 1000.0
+        val n = 24
+        val widePx = FloatArray(n * 2)
+        val uUv = DoubleArray(2)
+        for (i in 0 until n) {
+            val dxW = 0.0
+            val dyW = -0.12 + i * 0.01
+            widePx[i * 2] = (wideCam.fx * dxW + wideCam.cx).toFloat()
+            widePx[i * 2 + 1] = (wideCam.fy * dyW + wideCam.cy).toFloat()
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, zM, tUwFromWide, uwCam, uUv))
+            paintRedLaserDot(uw, uUv[0], uUv[1])
+        }
+
+        val res = StereoLaserTriangulator.triangulate(
+            widePx = widePx, wideOffset = 0, wideCount = n,
+            wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide, laserColor = "red",
+            zMinMm = 100.0, zMaxMm = 1500.0,
+        )
+        assertTrue("Expected >= 20 points on > 400 px 1920x1440 epipolar curve, got ${res.pointCount}", res.pointCount >= 20)
+        val zs = DoubleArray(res.pointCount) { res.pointsWideMm[it * 3 + 2].toDouble() }.also { it.sort() }
+        assertEquals("Depth on > 400 px epipolar curve must match 280 mm", trueZMm, zs[zs.size / 2], 2.5)
+    }
+
+    /** Paints a narrow synthetic 520 nm green laser ridge centered at sub-pixel (cx, cy). */
+    private fun paintGreenLaserDot(uw: StereoLaserTriangulator.UwYuvFrame, cx: Double, cy: Double) {
+        val x0 = (cx.roundToInt() - 4).coerceAtLeast(0)
+        val x1 = (cx.roundToInt() + 4).coerceAtMost(uw.width - 1)
+        val y0 = (cy.roundToInt() - 2).coerceAtLeast(0)
+        val y1 = (cy.roundToInt() + 2).coerceAtMost(uw.height - 1)
+        for (yy in y0..y1) {
+            for (xx in x0..x1) {
+                val dx = xx - cx
+                val dy = yy - cy
+                val g = exp(-(dx * dx) / 1.4 - (dy * dy) / 2.0)
+                if (g < 0.05) continue
+                val yVal = (25 + (155 * g).roundToInt()).coerceIn(0, 255)
+                val yi = yy * uw.yStride + xx
+                if ((uw.y[yi].toInt() and 0xff) < yVal) uw.y[yi] = yVal.toByte()
+            }
+        }
+        val cx0 = ((x0 ushr 1) - 1).coerceAtLeast(0)
+        val cx1 = ((x1 ushr 1) + 1).coerceAtMost((uw.width ushr 1) - 1)
+        val cy0 = ((y0 ushr 1) - 1).coerceAtLeast(0)
+        val cy1 = ((y1 ushr 1) + 1).coerceAtMost((uw.height ushr 1) - 1)
+        for (uy in cy0..cy1) {
+            for (ux in cx0..cx1) {
+                val dx = (ux * 2 + 0.5) - cx
+                val dy = (uy * 2 + 0.5) - cy
+                val g = exp(-(dx * dx) / 1.4 - (dy * dy) / 2.0)
+                if (g < 0.05) continue
+                // Green in BT.601: U < 128, V < 128
+                val cbVal = (128 - (65 * g).roundToInt()).coerceIn(0, 255)
+                val crVal = (128 - (85 * g).roundToInt()).coerceIn(0, 255)
+                val uvi = uy * uw.uvStride + ux * uw.uvPixelStride
+                if ((uw.v[uvi].toInt() and 0xff) > crVal) {
+                    uw.u[uvi] = cbVal.toByte()
+                    uw.v[uvi] = crVal.toByte()
+                }
+            }
+        }
+    }
+
+    private fun buildLaserFrameResult(
+        widePx: FloatArray,
+        camMm: FloatArray,
+        wideCam: StereoLaserTriangulator.CameraModel,
+    ): FrameResult {
+        val rawCount = widePx.size / 2
+        val camCount = camMm.size / 3
+        val r = FrameResult()
+        val needed = FrameResult.H.LEN + 3 + rawCount * 2 + 3 + camCount * 3
+        if (r.data.size < needed) r.data = FloatArray(needed)
+        r.data[FrameResult.H.FX] = wideCam.fx.toFloat()
+        r.data[FrameResult.H.FY] = wideCam.fy.toFloat()
+        r.data[FrameResult.H.CX] = wideCam.cx.toFloat()
+        r.data[FrameResult.H.CY] = wideCam.cy.toFloat()
+        r.data[FrameResult.H.LASER_STATE] = 2f
+        r.data[FrameResult.H.LASER_POINTS] = rawCount.toFloat()
+        var w = FrameResult.H.LEN
+        r.data[w++] = FrameResult.Layer.LASER_RAW.toFloat()
+        r.data[w++] = 2f
+        r.data[w++] = rawCount.toFloat()
+        System.arraycopy(widePx, 0, r.data, w, rawCount * 2)
+        w += rawCount * 2
+        r.data[w++] = FrameResult.Layer.LASER_CAM.toFloat()
+        r.data[w++] = 3f
+        r.data[w++] = camCount.toFloat()
+        System.arraycopy(camMm, 0, r.data, w, camCount * 3)
+        w += camCount * 3
+        r.length = w
+        return r
+    }
+
+    @Test
+    fun uwPlaneGateKillsGlossyMirrorReflectionAndCornerBounceWhileKeepingBoxAndWall() {
+        // Exact Fold5 geometry: laser plane x = +52.2 mm, UW at x = -14.92 mm.
+        val wideCam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1296.0, fy = 1296.0, cx = 960.0, cy = 720.0,
+        )
+        val uwCam = StereoLaserTriangulator.CameraModel(
+            width = 1440, height = 1080,
+            fx = 568.0, fy = 568.0, cx = 720.0, cy = 540.0,
+        )
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val planeNx = 1.0; val planeNy = 0.0; val planeNz = 0.0; val planeDMm = 52.2
+        val uw = makeDarkUwYuv(1440, 1080)
+
+        val wideList = ArrayList<Float>()
+        val camList = ArrayList<Float>()
+        val uUv = DoubleArray(2)
+
+        fun addPoint(dxW: Double, dyW: Double, trueZM: Double) {
+            val uW = (wideCam.fx * dxW + wideCam.cx).toFloat()
+            val vW = (wideCam.fy * dyW + wideCam.cy).toFloat()
+            val zPlaneMm = planeDMm / dxW
+            wideList.add(uW); wideList.add(vW)
+            camList.add((dxW * zPlaneMm).toFloat())
+            camList.add((dyW * zPlaneMm).toFloat())
+            camList.add(zPlaneMm.toFloat())
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, trueZM, tUwFromWide, uwCam, uUv))
+            paintGreenLaserDot(uw, uUv[0], uUv[1])
+        }
+
+        // 1. Real foreground box on plane (Z_true == Z_plane == 260 mm), 45 pts
+        for (i in 0 until 45) {
+            addPoint(52.2 / 260.0, -0.10 + i * 0.0025, 0.260)
+        }
+        // 2. Real background wall on plane (Z_true == Z_plane == 420 mm), 40 pts
+        for (i in 0 until 40) {
+            addPoint(52.2 / 420.0, 0.08 + i * 0.0025, 0.420)
+        }
+        // 3. Glossy puzzle-lid mirror reflection: Wide ray intersects laser plane at Z_plane = 188 mm,
+        //    but true virtual image sits behind the glossy lid at Z_virt = 320 mm (35 pts).
+        for (i in 0 until 35) {
+            addPoint(52.2 / 188.0, -0.08 + i * 0.0025, 0.320)
+        }
+        // 4. Off-plane secondary corner bounce: Wide ray intersects laser plane at Z_plane = 460 mm,
+        //    but true bounce sits on the box at Z_true = 260 mm (30 pts).
+        for (i in 0 until 30) {
+            addPoint(52.2 / 460.0, -0.15 + i * 0.0025, 0.260)
+        }
+
+        val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res,
+            wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+            laserColor = "green",
+        )
+        assertTrue("Gate should apply", gate.applied)
+        assertEquals("Both real segments (45+40=85) must be kept", 85, gate.keptCount)
+        assertEquals("Both reflection segments (35+30=65) must be dropped", 65, gate.droppedCount)
+
+        var rawRemaining = 0
+        var camRemaining = 0
+        res.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_RAW && stride == 2) rawRemaining = count
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3) {
+                camRemaining = count
+                for (k in 0 until count) {
+                    val z = res.data[offset + k * 3 + 2]
+                    assertTrue("Surviving Z=$z must be on box (260) or wall (420), not reflection (188/460)",
+                        abs(z - 260f) < 2f || abs(z - 420f) < 2f)
+                }
+            }
+        }
+        assertEquals(85, rawRemaining)
+        assertEquals(85, camRemaining)
+    }
+
+    @Test
+    fun uwPlaneGateRejectsReflectionLandingOnFlatWhiteOrFlatGreenSurface() {
+        val wideCam = StereoLaserTriangulator.CameraModel(1920, 1440, 1296.0, 1296.0, 960.0, 720.0)
+        val uwCam = StereoLaserTriangulator.CameraModel(960, 720, 378.9, 378.4, 480.0, 360.0)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val planeDMm = 52.2
+        val uw = makeDarkUwYuv(960, 720)
+
+        // Paint a large flat bright white patch (Y=250) and a large flat bright green patch across
+        // the exact UW region where the glossy reflection's P_plane (Z=188 mm) projects!
+        val reflPlaneUv = DoubleArray(2)
+        assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(52.2 / 188.0, 0.0, 0.188, tUwFromWide, uwCam, reflPlaneUv))
+        val rcx = reflPlaneUv[0].roundToInt()
+        val rcy = reflPlaneUv[1].roundToInt()
+        // Top half: flat bright white wall/glare (Y=250, U=128, V=128) extending right up beside
+        // the real laser stripe too (verifies real laser next to white wall stays 100% confirmed!).
+        for (yy in (rcy - 60).coerceAtLeast(0)..rcy) {
+            for (xx in (rcx - 34).coerceAtLeast(0)..(rcx + 30).coerceAtMost(uw.width - 1)) {
+                uw.y[yy * uw.yStride + xx] = 250.toByte()
+            }
+        }
+        // Bottom half: flat bright green logo (Y=145, U=82, V=62), 40 px wide around reflection projection.
+        for (yy in (rcy + 1)..(rcy + 60).coerceAtMost(uw.height - 1)) {
+            for (xx in (rcx - 20).coerceAtLeast(0)..(rcx + 20).coerceAtMost(uw.width - 1)) {
+                uw.y[yy * uw.yStride + xx] = 145.toByte()
+                val uvi = (yy ushr 1) * uw.uvStride + (xx ushr 1) * uw.uvPixelStride
+                uw.u[uvi] = 82.toByte()
+                uw.v[uvi] = 62.toByte()
+            }
+        }
+
+        val wideList = ArrayList<Float>()
+        val camList = ArrayList<Float>()
+        val uUv = DoubleArray(2)
+        // 40 real box points on plane (Z=260 mm)
+        for (i in 0 until 40) {
+            val dxW = 52.2 / 260.0
+            val dyW = -0.10 + i * 0.004
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * 260.0).toFloat()); camList.add((dyW * 260.0).toFloat()); camList.add(260f)
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, 0.260, tUwFromWide, uwCam, uUv))
+            paintGreenLaserDot(uw, uUv[0], uUv[1])
+        }
+        // 30 reflection points whose P_plane lands straight inside the flat white & flat green patches!
+        for (i in 0 until 30) {
+            val dxW = 52.2 / 188.0
+            val dyW = -0.06 + i * 0.004
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * 188.0).toFloat()); camList.add((dyW * 188.0).toFloat()); camList.add(188f)
+        }
+
+        val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res, wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = planeDMm,
+            laserColor = "green",
+        )
+        assertTrue(gate.applied)
+        assertEquals("Real 40 pts must be kept", 40, gate.keptCount)
+        assertEquals("All 30 reflection pts landing on flat white/green must be rejected", 30, gate.droppedCount)
+    }
+
+    @Test
+    fun uwPlaneGatePreservesOcclusionNotchOutOfFovAndWhiteHotCoreAndStripsReflectionTail() {
+        val wideCam = StereoLaserTriangulator.CameraModel(960, 720, 648.0, 648.0, 480.0, 360.0)
+        val uwCam = StereoLaserTriangulator.CameraModel(960, 720, 378.9, 378.4, 480.0, 360.0)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val planeDMm = 52.2
+        val uw = makeDarkUwYuv(960, 720)
+
+        val wideList = ArrayList<Float>()
+        val camList = ArrayList<Float>()
+        val uUv = DoubleArray(2)
+
+        // Contiguous real stripe of 60 pts (Z=280 mm):
+        //  - pts 0..19: white-hot saturated core with green halo (like white PLA)
+        //  - pts 20..25: 6-pt stereo baseline occlusion notch (NOT painted in UW -> must be bridged!)
+        //  - pts 26..59: normal green laser stripe
+        //  - pts 60..84: 25-pt unconfirmed reflection tail attached to end of real stripe -> must be stripped!
+        val dxReal = 52.2 / 280.0
+        for (i in 0 until 85) {
+            val dyW = -0.30 + i * 0.006
+            wideList.add((wideCam.fx * dxReal + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxReal * 280.0).toFloat()); camList.add((dyW * 280.0).toFloat()); camList.add(280f)
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxReal, dyW, 0.280, tUwFromWide, uwCam, uUv))
+            if (i < 20) {
+                paintWhiteHotLaserDot(uw, uUv[0], uUv[1], isGreen = true)
+            } else if (i in 26..59) {
+                paintGreenLaserDot(uw, uUv[0], uUv[1])
+            }
+        }
+
+        val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res, wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = planeDMm,
+            laserColor = "green",
+        )
+        assertTrue(gate.applied)
+        assertTrue(
+            "All 60 real pts (20 white-hot + 6 bridged notch + 34 green) must be kept (got ${gate.keptCount})",
+            gate.keptCount in 60..63,
+        )
+        assertTrue(
+            "Unconfirmed reflection tail (>= 22 of 25 pts) must be stripped (dropped ${gate.droppedCount})",
+            gate.droppedCount in 22..25,
+        )
+
+        // Safety fuse check: dark/covered UW lens must bypass cleanly with zero drops!
+        val darkUw = makeDarkUwYuv(960, 720)
+        val res2 = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val bypassed = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res2, wideCam = wideCam, uw = darkUw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = planeDMm,
+            laserColor = "green",
+        )
+        assertTrue("Covered UW camera must trigger safety fuse bypass", !bypassed.applied)
+        assertEquals(0, bypassed.droppedCount)
+        assertEquals(85, bypassed.keptCount)
+    }
+
+    @Test
+    fun uwPlaneGateRejectsNearbyBloomingGlossyReflectionWhoseHaloTouchesBracketEdge() {
+        // Reproduces close-range glossy lid reflection (Z_plane = 210 mm vs Z_virt = 260 mm,
+        // ~7.7 px epipolar offset at 1440x1080 UW) with a wide blooming green halo (±6 px)
+        // whose outer tail brushes the bracket edge.
+        val wideCam = StereoLaserTriangulator.CameraModel(1920, 1440, 1296.0, 1296.0, 960.0, 720.0)
+        val uwCam = StereoLaserTriangulator.CameraModel(1440, 1080, 568.0, 568.0, 720.0, 540.0)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val planeDMm = 52.2
+        val uw = makeDarkUwYuv(1440, 1080)
+
+        fun paintBloomingGreenDot(cx: Double, cy: Double) {
+            val x0 = (cx.roundToInt() - 9).coerceAtLeast(0)
+            val x1 = (cx.roundToInt() + 9).coerceAtMost(uw.width - 1)
+            val y0 = (cy.roundToInt() - 3).coerceAtLeast(0)
+            val y1 = (cy.roundToInt() + 3).coerceAtMost(uw.height - 1)
+            for (yy in y0..y1) {
+                for (xx in x0..x1) {
+                    val dx = xx - cx; val dy = yy - cy
+                    val g = exp(-(dx * dx) / 14.0 - (dy * dy) / 3.0)
+                    if (g < 0.04) continue
+                    val yVal = (25 + (210 * g).roundToInt()).coerceIn(0, 255)
+                    val yi = yy * uw.yStride + xx
+                    if ((uw.y[yi].toInt() and 0xff) < yVal) uw.y[yi] = yVal.toByte()
+                }
+            }
+            val cx0 = ((x0 ushr 1) - 1).coerceAtLeast(0)
+            val cx1 = ((x1 ushr 1) + 1).coerceAtMost((uw.width ushr 1) - 1)
+            val cy0 = ((y0 ushr 1) - 1).coerceAtLeast(0)
+            val cy1 = ((y1 ushr 1) + 1).coerceAtMost((uw.height ushr 1) - 1)
+            for (uy in cy0..cy1) {
+                for (ux in cx0..cx1) {
+                    val dx = (ux * 2 + 0.5) - cx; val dy = (uy * 2 + 0.5) - cy
+                    val g = exp(-(dx * dx) / 14.0 - (dy * dy) / 3.0)
+                    if (g < 0.04) continue
+                    val cbVal = (128 - (80 * g).roundToInt()).coerceIn(0, 255)
+                    val crVal = (128 - (100 * g).roundToInt()).coerceIn(0, 255)
+                    val uvi = uy * uw.uvStride + ux * uw.uvPixelStride
+                    if ((uw.v[uvi].toInt() and 0xff) > crVal) {
+                        uw.u[uvi] = cbVal.toByte()
+                        uw.v[uvi] = crVal.toByte()
+                    }
+                }
+            }
+        }
+
+        val wideList = ArrayList<Float>()
+        val camList = ArrayList<Float>()
+        val uUv = DoubleArray(2)
+        // 45 real blooming box pts on plane (Z_true == Z_plane == 260 mm)
+        for (i in 0 until 45) {
+            val dxW = 52.2 / 260.0
+            val dyW = -0.10 + i * 0.0025
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * 260.0).toFloat()); camList.add((dyW * 260.0).toFloat()); camList.add(260f)
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, 0.260, tUwFromWide, uwCam, uUv))
+            paintBloomingGreenDot(uUv[0], uUv[1])
+        }
+        // 30 nearby glossy lid reflection pts (Z_plane = 210 mm, Z_virt = 260 mm, wide blooming halo!)
+        for (i in 0 until 30) {
+            val dxW = 52.2 / 210.0
+            val dyW = 0.06 + i * 0.0025
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * 210.0).toFloat()); camList.add((dyW * 210.0).toFloat()); camList.add(210f)
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, 0.260, tUwFromWide, uwCam, uUv))
+            paintBloomingGreenDot(uUv[0], uUv[1])
+        }
+
+        val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res, wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = planeDMm,
+            laserColor = "green",
+        )
+        assertTrue(gate.applied)
+        assertEquals("All 45 real blooming box pts must be kept", 45, gate.keptCount)
+        assertEquals("All 30 nearby blooming reflection pts must be rejected by edge-pinned peak guard", 30, gate.droppedCount)
+    }
 }

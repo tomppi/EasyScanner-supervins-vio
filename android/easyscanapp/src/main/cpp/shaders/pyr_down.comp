@@ -1,0 +1,96 @@
+#version 450
+
+// Separable 5x5 Gaussian Pyramid Downsampler ([1, 4, 6, 4, 1] / 16) matching OpenCV pyrDown
+// with BORDER_REFLECT_101 edge reflection (strict Vulkan 1.1 core, zero extensions).
+//
+// Operates on packed 4-byte-per-uint32 grayscale buffers so all pyramid levels 0..4 live in
+// one contiguous SSBO with disjoint [src_offset_u32, dst_offset_u32] ranges separated by a
+// compute pipeline barrier between dispatches.
+//
+// Workgroup: 8x8 (64 threads = 1 Wave64 on Adreno 740), producing a 32x8 destination tile
+// (4 horizontal pixels packed into 1 coalesced uint32 write per thread).
+// Shared memory: 20*68*4 + 20*32*4 = 8,000 bytes; 100% uniform control flow across barriers.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer PyrBuf {
+    uint words[];
+};
+
+layout(push_constant) uniform Params {
+    uint src_w;
+    uint src_h;
+    uint src_stride_u32;
+    uint src_offset_u32;
+    uint dst_w;
+    uint dst_h;
+    uint dst_stride_u32;
+    uint dst_offset_u32;
+} pc;
+
+shared uint s_pix[20][68];
+shared uint s_h[20][32];
+
+int reflect101(int i, int n) {
+    if (n <= 1) return 0;
+    if (i < 0) i = -i;
+    if (i >= n) i = 2 * n - 2 - i;
+    return clamp(i, 0, n - 1);
+}
+
+void main() {
+    int bx = int(gl_WorkGroupID.x * 32u);
+    int by = int(gl_WorkGroupID.y * 8u);
+    uint lx4 = gl_LocalInvocationID.x;  // 0..7 (each lane writes 4 dst pixels = 1 uint32)
+    uint ly  = gl_LocalInvocationID.y;  // 0..7 (dst row offset)
+    uint tid = ly * 8u + lx4;           // 0..63
+
+    int sw = int(pc.src_w);
+    int sh = int(pc.src_h);
+
+    // Stage 1: Load 20x68 source halo tile with exact BORDER_REFLECT_101 clamping.
+    for (uint idx = tid; idx < 20u * 68u; idx += 64u) {
+        uint ry = idx / 68u;
+        uint rx = idx - ry * 68u;
+        int sy = reflect101(2 * by - 2 + int(ry), sh);
+        int sx = reflect101(2 * bx - 2 + int(rx), sw);
+        uint w = words[pc.src_offset_u32 + uint(sy) * pc.src_stride_u32 + (uint(sx) >> 2u)];
+        s_pix[ry][rx] = (w >> ((uint(sx) & 3u) << 3u)) & 0xFFu;
+    }
+    barrier();
+
+    // Stage 2: Horizontal 5-tap Gaussian [1, 4, 6, 4, 1] at even source columns 2*(bx + tx).
+    for (uint idx = tid; idx < 20u * 32u; idx += 64u) {
+        uint ry = idx >> 5u;
+        uint tx = idx & 31u;
+        uint cx = (tx << 1u) + 2u;
+        s_h[ry][tx] = s_pix[ry][cx - 2u]
+                    + 4u * s_pix[ry][cx - 1u]
+                    + 6u * s_pix[ry][cx]
+                    + 4u * s_pix[ry][cx + 1u]
+                    + s_pix[ry][cx + 2u];
+    }
+    barrier();
+
+    // Stage 3: Vertical 5-tap Gaussian [1, 4, 6, 4, 1], round (/256), and pack 4 dst bytes.
+    int dy = by + int(ly);
+    uint dst_word_x = (uint(bx) >> 2u) + lx4;
+    if (dy < int(pc.dst_h) && dst_word_x < pc.dst_stride_u32) {
+        uint cy = (ly << 1u) + 2u;
+        uint packed = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint tx = (lx4 << 2u) + k;
+            uint dx = uint(bx) + tx;
+            if (dx < pc.dst_w) {
+                uint sum = s_h[cy - 2u][tx]
+                         + 4u * s_h[cy - 1u][tx]
+                         + 6u * s_h[cy][tx]
+                         + 4u * s_h[cy + 1u][tx]
+                         + s_h[cy + 2u][tx];
+                uint val = (sum + 128u) >> 8u;
+                packed |= (min(val, 255u) << (k << 3u));
+            }
+        }
+        words[pc.dst_offset_u32 + uint(dy) * pc.dst_stride_u32 + dst_word_x] = packed;
+    }
+}

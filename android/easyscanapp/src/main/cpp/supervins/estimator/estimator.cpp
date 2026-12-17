@@ -8,6 +8,7 @@
  *******************************************************/
 
 #include "estimator.h"
+#include "../../raco_object_roi.h"
 
 namespace {
 inline const Eigen::Matrix2d &anisotropicSqrtInfoForPair(
@@ -208,7 +209,7 @@ void Estimator::inputLocalMapObservations(SplatObsFrame &&frame)
         }
     }
     local_map_obs_frames_.push_back(std::move(frame));
-    while (local_map_obs_frames_.size() > 48)
+    while (local_map_obs_frames_.size() > 64)
         local_map_obs_frames_.pop_front();
 }
 
@@ -2199,16 +2200,65 @@ void Estimator::optimization()
             // the live laser stripe are masked out on frame w, matching landmarks observed on OTHER
             // window frames into window_laser[w] locks metric scale with zero laser-pixel tracking!
             ceres::LossFunction *laser_loss = nullptr;
-            constexpr int kMaxLaserFactors = 192;
-            int f_idx = -1;
-            for (auto &it_per_id : f_manager.feature)
+            constexpr int kMaxLaserFactors = 1024;
+
+            // Prioritize features inside the active scan box ROI and observed in the newest window
+            // frames first so object-surface scale anchors are never starved by older background tracks.
+            const supervins::ObjectRoi2D roi_2d = supervins::getObjectRoi640();
+            const float sx640 = (COL > 0) ? (640.0f / static_cast<float>(COL)) : 1.0f;
+            const float sy480 = (ROW > 0) ? (480.0f / static_cast<float>(ROW)) : 1.0f;
+            struct LaserFeatureCand {
+                int f_idx;
+                FeaturePerId *feat;
+                int end_frame;
+                int start_frame;
+                bool in_roi_recent;
+                bool in_roi_any;
+            };
+            std::vector<LaserFeatureCand> laser_cands;
+            laser_cands.reserve(f_manager.feature.size());
             {
-                it_per_id.used_num = it_per_id.feature_per_frame.size();
-                if (!it_per_id.isUsableForOpt())
-                    continue;
-                ++f_idx;
-                if (f_idx >= NUM_OF_F || laser_factor_cnt >= kMaxLaserFactors)
+                int f_idx = -1;
+                for (auto &it_per_id : f_manager.feature)
+                {
+                    it_per_id.used_num = it_per_id.feature_per_frame.size();
+                    if (!it_per_id.isUsableForOpt())
+                        continue;
+                    ++f_idx;
+                    if (f_idx >= NUM_OF_F)
+                        break;
+                    const int end_f = it_per_id.start_frame + static_cast<int>(it_per_id.feature_per_frame.size()) - 1;
+                    bool in_roi = false;
+                    if (roi_2d.active && !it_per_id.feature_per_frame.empty())
+                    {
+                        const Eigen::Vector2d &uv_last = it_per_id.feature_per_frame.back().uv;
+                        if (uv_last.allFinite())
+                        {
+                            in_roi = roi_2d.contains(
+                                static_cast<float>(uv_last.x()) * sx640,
+                                static_cast<float>(uv_last.y()) * sy480);
+                        }
+                    }
+                    const bool in_roi_recent = in_roi && (end_f >= frame_count - 2);
+                    laser_cands.push_back(LaserFeatureCand{
+                        f_idx, &it_per_id, end_f, it_per_id.start_frame, in_roi_recent, in_roi});
+                }
+            }
+            std::sort(laser_cands.begin(), laser_cands.end(),
+                      [](const LaserFeatureCand &a, const LaserFeatureCand &b) {
+                          if (a.in_roi_recent != b.in_roi_recent) return a.in_roi_recent > b.in_roi_recent;
+                          if (a.end_frame != b.end_frame) return a.end_frame > b.end_frame;
+                          if (a.in_roi_any != b.in_roi_any) return a.in_roi_any > b.in_roi_any;
+                          if (a.start_frame != b.start_frame) return a.start_frame > b.start_frame;
+                          return a.f_idx < b.f_idx;
+                      });
+
+            for (const auto &cand : laser_cands)
+            {
+                if (laser_factor_cnt >= kMaxLaserFactors)
                     break;
+                const int f_idx = cand.f_idx;
+                const FeaturePerId &it_per_id = *cand.feat;
 
                 const double inv_dep = para_Feature[f_idx][0];
                 if (!std::isfinite(inv_dep) || inv_dep <= 0.15 || inv_dep >= 25.0)
@@ -2246,11 +2296,11 @@ void Estimator::optimization()
                     }
                 }
 
-                // 2) Cross-window laser depth constraint: project converged 3D landmark into ALL
-                //    other window frames w (including frames where the laser swept directly across
-                //    this landmark and masked its 2D XFeat observation).
+                // 2) Cross-window laser depth constraint (newest frame first): project converged 3D
+                //    landmark into ALL other window frames w (including frames where the laser swept
+                //    directly across this landmark and masked its 2D XFeat observation).
                 bool added_cross = false;
-                for (int imu_j = 0; imu_j <= frame_count && !added_cross && laser_factor_cnt < kMaxLaserFactors; ++imu_j)
+                for (int imu_j = frame_count; imu_j >= 0 && !added_cross && laser_factor_cnt < kMaxLaserFactors; --imu_j)
                 {
                     if (imu_j == imu_i || !window_laser[imu_j])
                         continue;
@@ -2343,12 +2393,12 @@ void Estimator::optimization()
         if (any_lm)
         {
             ceres::LossFunction *lm_loss = nullptr;
-            constexpr int kMaxLocalPerFrame = 32;
-            constexpr int kMaxLocalTotal = 260;
+            constexpr int kMaxLocalPerFrame = 96;
+            constexpr int kMaxLocalTotal = 960;
             std::vector<size_t> valid_idx;
             std::vector<double> valid_errs;
-            valid_idx.reserve(24);
-            valid_errs.reserve(24);
+            valid_idx.reserve(96);
+            valid_errs.reserve(96);
 
             for (int w = frame_count; w >= 0 && local_map_factor_cnt < kMaxLocalTotal; --w)
             {
@@ -2422,10 +2472,6 @@ void Estimator::optimization()
         max_iters = std::max(NUM_ITERATIONS, 15);
         max_time_sec = std::max(base_solver_time, 0.08);
     }
-    else if (marginalization_flag == MARGIN_OLD)
-    {
-        max_time_sec = base_solver_time * 4.0 / 5.0;
-    }
 
     last_ceres_diag_.build_ms = t_prepare.toc();
     if (use_fast_lm)
@@ -2433,6 +2479,7 @@ void Estimator::optimization()
         FastSchurLmSolver::Options lm_opt;
         lm_opt.max_iterations = max_iters;
         lm_opt.max_time_sec = max_time_sec;
+        lm_opt.num_threads = ceres_num_threads_;
         TicToc t_solver;
         const FastSchurLmSolver::Summary sum = fast_lm_solver_.solve(lm_opt);
         fast_lm_solver_.writeBackState(para_Pose, para_SpeedBias, para_Ex_Pose, para_Td[0][0], para_Feature);
@@ -2455,7 +2502,7 @@ void Estimator::optimization()
         d.e_blk = sum.e_blocks;
         d.f_blk = sum.f_blocks;
         d.marg_n = (last_marginalization_info && last_marginalization_info->valid) ? last_marginalization_info->n : 0;
-        d.threads_used = 1;
+        d.threads_used = sum.threads_used;
         d.ok_steps = sum.ok_steps;
         d.fail_steps = sum.fail_steps;
         d.lin_solves = sum.lin_solves;

@@ -47,7 +47,7 @@ class Estimator
     Estimator();
     ~Estimator();
     void setParameter(bool init_static_factors = true);
-    /** Configure internal Ceres / marginalization thread count (1 for parallel replay workers, 2 for live). */
+    /** Configure internal solver / marginalization thread count (1 for parallel replay workers, up to 4 for live). */
     void setCeresNumThreads(int n) { ceres_num_threads_ = (n < 1) ? 1 : n; }
     /** Optional per-instance Ceres max_solver_time override (sec; <= 0 uses global SOLVER_TIME). */
     void setSolverTimeOverride(double sec) { solver_time_override_sec_ = sec; }

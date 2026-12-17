@@ -26,6 +26,8 @@ data class StereoVioCamera(
     val uwCameraId: String = "",
     /** Logical stereo pair key (e.g. "0:2") for detecting pair switches even when stereoSuperVins is off. */
     val pairKey: String = "",
+    /** Fixed hardware lens gap from Camera2 `LENS_POSE_TRANSLATION` (metres), or `0.0` if unavailable. */
+    val factoryBaselineMeters: Double = 0.0,
 )
 
 /**
@@ -40,7 +42,24 @@ class VioRunner(
     val stereoVioCamera: StereoVioCamera? = null,
     /** Non-null when Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`) is enabled with a Wide+UW rig. */
     val stereoSuperVinsRig: StereoCameraRig? = null,
+    /** Optional Camera2 HAL physical crop/zoom active on Wide (e.g. Logical 0). */
+    val wideStreamCrop: CreStereoRunner.StreamCrop? = null,
+    /** Optional Camera2 HAL physical crop/zoom active on Ultrawide (e.g. Fold5 Logical 0 2732x2052 crop). */
+    val uwStreamCrop: CreStereoRunner.StreamCrop? = null,
+    /** True when Wide + UW run in one hardware-synced Logical Multi-Camera session (`dt(uw-w) == 0`). */
+    val logicalHardwareSync: Boolean = false,
 ) : SensorEventListener {
+    /** Active stereo rectification & PyrLK pyramid width (`1920` when UW >= 1440w, else `960`). */
+    val stereoPyrW: Int
+    /** Active stereo rectification & PyrLK pyramid height (`1440` when UW >= 1440w, else `720`). */
+    val stereoPyrH: Int
+
+    init {
+        val (pw, ph) = resolveStereoPyrDims(stereoSuperVinsRig?.uwAnalysisSize?.width ?: 0)
+        stereoPyrW = pw
+        stereoPyrH = ph
+    }
+
     @Volatile private var vio = 0L
     @Volatile private var sp = 0L
     private var sensors: SensorManager? = null
@@ -290,14 +309,54 @@ class VioRunner(
 
     /** Center crop fraction (0.50..1.0) applied to Ultrawide before RaCo detection (1.0 = full UW FOV). */
     @Volatile private var uwFovCrop: Float = AppSettings.DEFAULT_VIO_UW_FOV_CROP
+    @Volatile private var gpuLaserOffloadEnabled: Boolean = true
+    @Volatile private var gpuLaserOffloadExplicit: Boolean = false
+    /** Live Camera2 SENSOR_SENSITIVITY (ISO) providers for cam0 (primary VIO) and cam1 (stereo partner). */
+    @Volatile var cam0IsoProvider: (() -> Int)? = null
+    @Volatile var cam1IsoProvider: (() -> Int)? = null
+    @Volatile private var lastSentCam0Iso: Int = -1
+    @Volatile private var lastSentCam1Iso: Int = -1
+
+    private fun syncLiveCameraIso(vHandle: Long) {
+        if (!NativeLib.hasSuperVins || vHandle == 0L) return
+        val c0 = (cam0IsoProvider?.invoke() ?: 0).coerceAtLeast(0)
+        val c1 = (cam1IsoProvider?.invoke() ?: 0).coerceAtLeast(0)
+        if (c0 != lastSentCam0Iso || c1 != lastSentCam1Iso) {
+            lastSentCam0Iso = c0
+            lastSentCam1Iso = c1
+            runCatching { NativeLib.nativeVioSetCameraIso(vHandle, c0, c1) }
+        }
+    }
+
+    /**
+     * Inform native VIO CPU-cluster pinning whether Vulkan GPU laser offload is active.
+     * On 4+ BIG-core SoCs (e.g. Fold5 cpu3..6), GPU offload lets VIO workers use the full BIG
+     * cluster (`vio-backend`, `vio-stereo`, 3-worker `vio-lk`); in CPU laser mode VIO stays
+     * isolated on `BIG_VIO` with at most 2 PyrLK workers.
+     */
+    fun setGpuLaserOffload(enabled: Boolean) {
+        gpuLaserOffloadEnabled = enabled
+        gpuLaserOffloadExplicit = true
+        if (NativeLib.hasSuperVins) {
+            runCatching { NativeLib.nativeSetGpuLaserOffload(enabled) }
+        }
+    }
 
     /** Apply SuperVINS IMU noise multipliers (ACC_N / GYR_N) and triangulated laser depth trust live. */
     fun applyImuAndLaserTrust(st: AppSettings) {
-        val nextCrop = st.vioUwFovCrop.coerceIn(0.50f, 1.0f)
+        // Compensate RaCo's UW FOV crop when Camera2 Logical Multi-Camera already hardware-crops
+        // the UW sensor (e.g. Fold5 Logical 0 0.683x -> 0.58 / 0.683 = 0.85x) so we preserve the
+        // intended physical FOV without double-cropping.
+        val uwCropFracW = effectiveCropFractionW(uwStreamCrop).toFloat().coerceIn(0.25f, 1.0f)
+        val nextCrop = (st.vioUwFovCrop / uwCropFracW).coerceIn(0.50f, 1.0f)
         if (kotlin.math.abs(uwFovCrop - nextCrop) > 1e-4f) {
             uwFovCrop = nextCrop
             if (stereoVioCamera != null) {
-                Log.i(TAG, "Ultrawide VIO RaCo crop updated: %.2f (%.0f%% width)".format(java.util.Locale.US, nextCrop, nextCrop * 100f))
+                Log.i(
+                    TAG,
+                    "Ultrawide VIO RaCo crop updated: %.2f (%.0f%% width; base=%.2f, halUwCrop=%.3f)"
+                        .format(java.util.Locale.US, nextCrop, nextCrop * 100f, st.vioUwFovCrop, uwCropFracW),
+                )
             }
         }
         val rl = handleLock.readLock()
@@ -459,6 +518,7 @@ class VioRunner(
      * 3D object landmarks & fixed pre-scan anchors straight into live `PersistentVioMap` + `VioLoopCloser`.
      */
     fun lockPreScanMapWithGlobalBa(): PreScanBaLockResult {
+        ensureOfflineFp16ModelsConfigured(appCtxRef)
         val meta = arrayOfNulls<String>(2)
         val installed = runCatching {
             val rl = handleLock.readLock()
@@ -864,6 +924,15 @@ class VioRunner(
         }
         syncVioIntrinsics(dir)
         syncStereoSuperVinsConfig(dir)
+        if (!gpuLaserOffloadExplicit) {
+            val stPre = runCatching { AppSettings.load(ctx) }.getOrNull()
+            if (stPre != null) {
+                gpuLaserOffloadEnabled = stPre.laserGpuAccel
+            }
+        }
+        if (NativeLib.hasSuperVins) {
+            runCatching { NativeLib.nativeSetGpuLaserOffload(gpuLaserOffloadEnabled) }
+        }
         vio = NativeLib.nativeVioCreate(dir.absolutePath)
         if (vio == 0L) {
             Log.e(TAG, "SuperVINS create failed (config/parse error) - marker-free pose disabled")
@@ -874,6 +943,23 @@ class VioRunner(
         Log.i(TAG, "ZUPT loaded: ${zuptCfg.summary()}")
         runCatching { applyImuAndLaserTrust(AppSettings.load(ctx)) }
         configureOdometerNoiseFloor(dir)
+        val appCtxOffline = ctx.applicationContext ?: ctx
+        appCtxRef = appCtxOffline
+        // Stage offline unquantized FP16 RaCo + ALIKED + LightGlue+ model files lazily on a
+        // low-priority background thread (zero live 30 Hz VIO startup or NPU impact!).
+        Thread({
+            if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-offline-fp16-stage") }
+            ensureOfflineFp16ModelsConfigured(appCtxOffline)
+            val flagFile = File(appCtxOffline.getExternalFilesDir(null), "bench_offline_fp16.flag")
+            if (flagFile.exists()) {
+                runCatching {
+                    val rep = NativeLib.nativeOfflineFp16Benchmark()
+                    Log.i(TAG, "OfflineFP16 self-test: $rep")
+                }.onFailure {
+                    Log.w(TAG, "OfflineFP16 self-test failed", it)
+                }
+            }
+        }, "vio-offline-fp16-stage").start()
         // Load XFeat (64-D descriptors, 640x480 grayscale) on QNN HTP NPU.
         var spHandle = 0L
         try {
@@ -1058,6 +1144,8 @@ class VioRunner(
         synchronized(visualDispatchLock) { pendingStereoPair = null }
         pendingRescueCount = 0
         lastVisualDispatchTs = -1.0
+        lastSentCam0Iso = -1
+        lastSentCam1Iso = -1
         // Dedicated high-priority IMU thread on cool LITTLE cores (~20 us/event @ 480 Hz).
         val tImu = android.os.HandlerThread("vio-imu", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
         imuThread = tImu
@@ -1343,6 +1431,7 @@ class VioRunner(
     private class PairPlaneSlot {
         var y0 = ByteArray(0)
         var y1 = ByteArray(0)
+        var y1Full = ByteArray(0)
         var u0 = ByteArray(0)
         var v0 = ByteArray(0)
     }
@@ -1354,8 +1443,8 @@ class VioRunner(
     private var vioU0Pool = ByteArray(0)
     private var vioV0Pool = ByteArray(0)
     private val vioGray0Pool = ByteArray(GW * GH)
-    private val vioGray0HiPool = ByteArray(PYR_W * PYR_H)
-    private val vioGray1HiPool = ByteArray(PYR_W * PYR_H)
+    private val vioGray0HiPool = ByteArray(stereoPyrW * stereoPyrH)
+    private val vioGray1HiPool = ByteArray(stereoPyrW * stereoPyrH)
 
     /**
      * Dispatches the current Camera2 Y-plane onto `vio-vis` (~12–26 Hz) AFTER laser detection
@@ -1387,18 +1476,18 @@ class VioRunner(
         if (acquired) {
             val needUv = detectorMode != VioDetectorMode.XFEAT &&
                 uBuf != null && vBuf != null && uvStride > 0 && uvPixStride > 0
-            val downsampledY = !needUv && (width > PYR_W || height > PYR_H) && yBuf.isDirect && NativeLib.hasSuperVins && run {
-                val needBytes = PYR_W * PYR_H
+            val downsampledY = !needUv && (width > stereoPyrW || height > stereoPyrH) && yBuf.isDirect && NativeLib.hasSuperVins && run {
+                val needBytes = stereoPyrW * stereoPyrH
                 if (vioY0Pool.size != needBytes) vioY0Pool = ByteArray(needBytes)
-                NativeLib.nativeDownsampleGrayBuffer(yBuf, yStride, width, height, vioY0Pool, PYR_W, PYR_H)
+                NativeLib.nativeDownsampleGrayBuffer(yBuf, yStride, width, height, vioY0Pool, stereoPyrW, stereoPyrH)
             }
             val dispatchW: Int
             val dispatchH: Int
             val dispatchStride: Int
             if (downsampledY) {
-                dispatchW = PYR_W
-                dispatchH = PYR_H
-                dispatchStride = PYR_W
+                dispatchW = stereoPyrW
+                dispatchH = stereoPyrH
+                dispatchStride = stereoPyrW
             } else {
                 val yDup = yBuf.duplicate().also { it.rewind() }
                 val n = yDup.remaining()
@@ -1507,6 +1596,12 @@ class VioRunner(
     /** Multi-focus Wide intrinsics curve `K(D)` for per-frame cam1 focus-breathing & VCM center compensation. */
     @Volatile var focusIntrinsicsModel: FocusIntrinsicsModel? = null
 
+    /** Fast lock-free (~5 ns) hint whether VIO is approaching a 5 cm / 10 deg keyframe snapshot. */
+    fun isNearLoopSnapshot(): Boolean {
+        val h = vio
+        return tracking && h != 0L && NativeLib.hasSuperVins && NativeLib.nativeVioIsNearLoopSnapshot(h)
+    }
+
     /**
      * Dispatches a synchronized stereo `(cam0, cam1)` grayscale pair onto `vio-vis` (~12–26 Hz)
      * for true paired-image 960x720 Stereo + IMU SuperVINS (`STEREO=1, NUM_OF_CAM=2`).
@@ -1534,9 +1629,15 @@ class VioRunner(
             if (slot.y0.size != y0Bytes.size) slot.y0 = ByteArray(y0Bytes.size)
             System.arraycopy(y0Bytes, 0, slot.y0, 0, y0Bytes.size)
             val y1Copy = if (y1Bytes != null) {
-                if (slot.y1.size != y1Bytes.size) slot.y1 = ByteArray(y1Bytes.size)
-                System.arraycopy(y1Bytes, 0, slot.y1, 0, y1Bytes.size)
-                slot.y1
+                if (y1Bytes.size > stereoPyrW * stereoPyrH) {
+                    if (slot.y1Full.size != y1Bytes.size) slot.y1Full = ByteArray(y1Bytes.size)
+                    System.arraycopy(y1Bytes, 0, slot.y1Full, 0, y1Bytes.size)
+                    slot.y1Full
+                } else {
+                    if (slot.y1.size != y1Bytes.size) slot.y1 = ByteArray(y1Bytes.size)
+                    System.arraycopy(y1Bytes, 0, slot.y1, 0, y1Bytes.size)
+                    slot.y1
+                }
             } else null
             val u0Copy: ByteArray?
             val v0Copy: ByteArray?
@@ -1658,6 +1759,7 @@ class VioRunner(
         val vHandle = vio
         val sHandle = sp
         if (vHandle == 0L || sHandle == 0L) return@synchronized
+        syncLiveCameraIso(vHandle)
         val tStage0 = System.nanoTime()
         // Overlap cam1 960x720 downsampling AND stereo_thread (960x720 cam0_pyr + stereo remap +
         // gain LUT + level-3 pyramids) on cool LITTLE cores during RaCo-C's ~18 ms HTP wait so all
@@ -1671,13 +1773,10 @@ class VioRunner(
                 runCatching {
                     cam1Exec.submit<ByteArray?> {
                         val g1Hi: ByteArray? = if (haveCam1 && y1 != null) {
-                            if (w1 == PYR_W && h1 == PYR_H && y1Stride == PYR_W && y1.size == PYR_W * PYR_H) {
-                                y1
-                            } else if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
-                                vioGray1HiPool
-                            } else {
-                                bilinearDownsampleY(y1, y1Stride, w1, h1, PYR_W, PYR_H)
-                            }
+                            stripOrResizeToStereoPyr(
+                                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
+                                useNative = NativeLib.hasSuperVins,
+                            )
                         } else null
                         runCatching { gray0Latch.await() }
                         val g0Hi = gray0HiRef.get()
@@ -1691,14 +1790,10 @@ class VioRunner(
 
         try {
         val gray0Hi = try {
-            val g0Hi = if (width == PYR_W && height == PYR_H && yStride == PYR_W && y.size == PYR_W * PYR_H) {
-                // Zero-copy pass-through for native 960x720 UW (already exclusively owned by activePairSlot).
-                y
-            } else if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y, yStride, width, height, vioGray0HiPool, PYR_W, PYR_H)) {
-                vioGray0HiPool
-            } else {
-                bilinearDownsampleY(y, yStride, width, height, PYR_W, PYR_H)
-            }
+            val g0Hi = stripOrResizeToStereoPyr(
+                y, yStride, width, height, vioGray0HiPool, stereoPyrW, stereoPyrH,
+                useNative = NativeLib.hasSuperVins,
+            )
             gray0HiRef.set(g0Hi)
             g0Hi
         } finally {
@@ -1707,19 +1802,16 @@ class VioRunner(
             }
             gray0Latch.countDown()
         }
-        val gray = if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(gray0Hi, PYR_W, PYR_W, PYR_H, vioGray0Pool, GW, GH)) {
+        val gray = if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, vioGray0Pool, GW, GH)) {
             vioGray0Pool
         } else {
-            bilinearDownsampleY(gray0Hi, PYR_W, PYR_W, PYR_H, GW, GH)
+            bilinearDownsampleY(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, GW, GH)
         }
         val gray1HiSync = if (cam1Future == null && haveCam1 && y1 != null) {
-            if (w1 == PYR_W && h1 == PYR_H && y1Stride == PYR_W && y1.size == PYR_W * PYR_H) {
-                y1
-            } else if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(y1, y1Stride, w1, h1, vioGray1HiPool, PYR_W, PYR_H)) {
-                vioGray1HiPool
-            } else {
-                bilinearDownsampleY(y1, y1Stride, w1, h1, PYR_W, PYR_H)
-            }
+            stripOrResizeToStereoPyr(
+                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
+                useNative = NativeLib.hasSuperVins,
+            )
         } else null
         tYConvMs = (System.nanoTime() - tStage0) / 1e6
         val tFeat0 = System.nanoTime()
@@ -1957,6 +2049,8 @@ class VioRunner(
                 cam1Corr.fxScale, cam1Corr.fyScale, cam1Corr.dCxPx, cam1Corr.dCyPx,
                 cam0ReadoutSec, cam1ReadoutSec,
                 kp, desc, covOut,
+                if (haveCam1) y1 else null, if (haveCam1) y1Stride else 0,
+                if (haveCam1) w1 else 0, if (haveCam1) h1 else 0,
             )
         } else {
             NativeLib.nativeVioFeedFrame(
@@ -2073,7 +2167,11 @@ class VioRunner(
         }.getOrNull()
         // Kalibr convention: t_imu = t_cam + td, with cam0=Wide and cam1=UW in stereo YAML.
         // True elapsed time t_uw_true - t_wide_true = (ts_uw - ts_wide) + (td_UW - td_Wide).
-        stereoUwMinusWideTdSec = if (stereoKalibr != null) {
+        // When Logical Multi-Camera drives both physical sensors on the same hardware clock
+        // (dt(uw-w) == 0.000 ms), zero out async Concurrent timeshift offset.
+        stereoUwMinusWideTdSec = if (logicalHardwareSync) {
+            0.0
+        } else if (stereoKalibr != null) {
             (stereoKalibr.cam1.timeshiftS - stereoKalibr.cam0.timeshiftS).coerceIn(-0.05, 0.05)
         } else {
             0.0
@@ -2089,9 +2187,12 @@ class VioRunner(
             sbMono.append("%YAML:1.0\n")
             sbMono.append("stereo_enabled: 0\n")
             sbMono.append("cam0_is_uw: ").append(if (cam0IsUw) 1 else 0).append('\n')
+            sbMono.append(formatStereoPyrYamlLines(stereoPyrW, stereoPyrH))
             val ov = stereoVioCamera
             if (cam0IsUw && ov != null && tCam0Imu != null) {
-                val tWideImu = stereoKalibr?.cam0?.tCamImu16 ?: multiply4x4(ov.tWideFromUw, tCam0Imu)
+                val tWideImu = stereoKalibr?.cam0?.tCamImu16?.let {
+                    resolveStereoCam1FromImu(tCam0Imu, it, ov.factoryBaselineMeters)
+                } ?: multiply4x4(ov.tWideFromUw, tCam0Imu)
                 sbMono.append("T_cam1_imu:\n")
                 for (r in 0 until 4) {
                     sbMono.append(String.format(
@@ -2109,6 +2210,7 @@ class VioRunner(
             return
         }
 
+        val cam1Crop = if (cam0IsUw) wideStreamCrop else uwStreamCrop
         val tCam1Imu: DoubleArray
         val cam1Scaled: DoubleArray
         val cam1W: Int
@@ -2118,16 +2220,21 @@ class VioRunner(
         if (stereoKalibr != null) {
             val c0Sec = if (cam0IsUw) stereoKalibr.cam1 else stereoKalibr.cam0
             val c1Sec = if (cam0IsUw) stereoKalibr.cam0 else stereoKalibr.cam1
-            tCam1Imu = c1Sec.tCamImu16
+            tCam1Imu = resolveStereoCam1FromImu(tCam0Imu, c1Sec.tCamImu16, rig.factoryBaselineMeters)
             val (cw, ch) = RigCalibrationWriter.canonicalResolution(c1Sec.width, c1Sec.height)
             cam1W = cw; cam1H = ch
-            cam1Scaled = scaleIntrinsicsForVio(
+            cam1Scaled = scaleIntrinsicsWithCrop(
                 c1Sec.fx, c1Sec.fy, c1Sec.cx, c1Sec.cy,
                 c1Sec.width.toDouble(), c1Sec.height.toDouble(),
                 cw.toDouble(), ch.toDouble(),
+                crop = cam1Crop,
             )
             cam1Dist = DoubleArray(4) { i -> c1Sec.dist.getOrElse(i) { 0.0 } }
-            interCamDtSec = (c1Sec.timeshiftS - c0Sec.timeshiftS).coerceIn(-0.05, 0.05)
+            interCamDtSec = if (logicalHardwareSync) {
+                0.0
+            } else {
+                (c1Sec.timeshiftS - c0Sec.timeshiftS).coerceIn(-0.05, 0.05)
+            }
         } else {
             val tCam1FromCam0 = if (cam0IsUw) rig.tWideFromUw else rig.tUwFromWide
             tCam1Imu = multiply4x4(tCam1FromCam0, tCam0Imu)
@@ -2142,10 +2249,11 @@ class VioRunner(
             }
             val (cw, ch) = RigCalibrationWriter.canonicalResolution(fallbackIntr.width.toInt(), fallbackIntr.height.toInt())
             cam1W = cw; cam1H = ch
-            cam1Scaled = scaleIntrinsicsForVio(
+            cam1Scaled = scaleIntrinsicsWithCrop(
                 fallbackIntr.fx, fallbackIntr.fy, fallbackIntr.cx, fallbackIntr.cy,
                 fallbackIntr.width, fallbackIntr.height,
                 cw.toDouble(), ch.toDouble(),
+                crop = cam1Crop,
             )
             cam1Dist = DoubleArray(4) { i -> fallbackIntr.dist.getOrElse(i) { 0.0 } }
             interCamDtSec = 0.0
@@ -2155,6 +2263,7 @@ class VioRunner(
         sb.append("%YAML:1.0\n")
         sb.append("stereo_enabled: 1\n")
         sb.append("cam0_is_uw: ").append(if (cam0IsUw) 1 else 0).append('\n')
+        sb.append(formatStereoPyrYamlLines(stereoPyrW, stereoPyrH))
         sb.append(String.format(
             java.util.Locale.US,
             "cam1_intrinsics: [%.9f, %.9f, %.9f, %.9f]\n",
@@ -2179,8 +2288,9 @@ class VioRunner(
         Log.i(
             TAG,
             "Stereo SuperVINS config ready (cam0=${if (cam0IsUw) "UW" else "Wide"}, " +
-                "source=${if (stereoKalibr != null) "kalibr_stereo" else "rig_extrinsic"}, " +
-                "B=%.2fmm, cam1_fx=%.1f(%dx%d), interCamDt=%.2fms)".format(
+                "source=${if (stereoKalibr != null) "kalibr_stereo" else "rig_extrinsic"}" +
+                "${if (rig.hasFactoryBaseline) "+fixedGap" else ""}, " +
+                "pyr=${stereoPyrW}x${stereoPyrH}, B=%.2fmm, cam1_fx=%.1f(%dx%d), interCamDt=%.2fms)".format(
                     java.util.Locale.US, rig.baselineMm, cam1Scaled[0], cam1W, cam1H, interCamDtSec * 1000.0,
                 ),
         )
@@ -2247,10 +2357,12 @@ class VioRunner(
                     else -> curText
                 }
                 // Prefer calibrated live_intrinsics_uw.json (validated for camera_id & calibrated), else factory guess.
+                // Compose any active Camera2 HAL physical crop (e.g. Fold5 Logical 0 2732x2052 = 0.683x).
                 val g = loadCalibratedUwIntrinsics(ctx.filesDir, ov.uwCameraId) ?: ov.uwIntrinsics
                 val (uwW, uwH) = RigCalibrationWriter.canonicalResolution(g.width.toInt(), g.height.toInt())
-                val scaled = scaleIntrinsicsForVio(
+                val scaled = scaleIntrinsicsWithCrop(
                     g.fx, g.fy, g.cx, g.cy, g.width, g.height, uwW.toDouble(), uwH.toDouble(),
+                    crop = uwStreamCrop,
                 )
                 val fx = scaled[0]; val fy = scaled[1]; val cx = scaled[2]; val cy = scaled[3]
                 if (!fx.isFinite() || !fy.isFinite() || fx <= 0.0 || fy <= 0.0) return
@@ -2280,8 +2392,11 @@ class VioRunner(
                 if (kf.exists()) kf.delete()
                 f.writeText(text)
                 Log.i(TAG, String.format(java.util.Locale.US,
-                    "VIO ULTRA-WIDE camera model (%dx%d): fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.4f,%.4f,%.4f,%.4f] source=%s",
-                    uwW, uwH, fx, fy, cx, cy, d0, d1, d2, d3, if (hasDedicatedUwKalibr) "kalibr_uw_yaml" else "composed_from_wide"))
+                    "VIO ULTRA-WIDE camera model (%dx%d): fx=%.2f fy=%.2f cx=%.2f cy=%.2f dist=[%.4f,%.4f,%.4f,%.4f] source=%s uwCrop=%.3f sync=%s",
+                    uwW, uwH, fx, fy, cx, cy, d0, d1, d2, d3,
+                    if (hasDedicatedUwKalibr) "kalibr_uw_yaml" else "composed_from_wide",
+                    effectiveCropFractionW(uwStreamCrop),
+                    if (logicalHardwareSync) "logical0" else "async"))
                 return
             }
 
@@ -2313,10 +2428,11 @@ class VioRunner(
             val h = o.optDouble("height", 0.0)
             if (w <= 1.0 || h <= 1.0) return
             val (cw, ch) = RigCalibrationWriter.canonicalResolution(w.toInt(), h.toInt())
-            val scaled = scaleIntrinsicsForVio(
+            val scaled = scaleIntrinsicsWithCrop(
                 o.optDouble("fx", 0.0), o.optDouble("fy", 0.0),
                 o.optDouble("cx", 0.0), o.optDouble("cy", 0.0),
                 w, h, cw.toDouble(), ch.toDouble(),
+                crop = wideStreamCrop,
             )
             val fx = scaled[0]; val fy = scaled[1]; val cx = scaled[2]; val cy = scaled[3]
             val aspectDiff = abs((w / h) - (cw.toDouble() / ch.toDouble())) / (cw.toDouble() / ch.toDouble())
@@ -2763,16 +2879,108 @@ class VioRunner(
     companion object {
         private val PROCESS_LOCK = Any()
         @Volatile private var ACTIVE: VioRunner? = null
+        @Volatile private var appCtxRef: Context? = null
+        @Volatile private var offlineFp16Configured = false
+        private val OFFLINE_FP16_LOCK = Any()
         private const val TAG = "VioRunner"
+
+        /**
+         * Ensures the unquantized FP16 offline BA models (`raco_offline_fp16.tflite`,
+         * `aliked_desc_fp16.tflite`, `lightglue_plus_fp16.tflite`) and `xfeat_desc.tflite`
+         * are unpacked on disk and registered with native `OfflineRacoAlikedLg` (lazy-loaded
+         * only when Pre-Scan BA Lock or Post-Scan Global BA actually runs).
+         */
+        fun ensureOfflineFp16ModelsConfigured(ctx: Context?): Boolean {
+            if (offlineFp16Configured) return true
+            val c = ctx?.applicationContext ?: appCtxRef ?: return false
+            if (!NativeLib.hasSuperVins) return false
+            synchronized(OFFLINE_FP16_LOCK) {
+                if (offlineFp16Configured) return true
+                return runCatching {
+                    val raco = AssetCopy.ensure(c, "raco_offline_fp16.tflite", File(c.filesDir, "v1_fp16_raco_offline.tflite"))
+                    val aliked = AssetCopy.ensure(c, "aliked_desc_fp16.tflite", File(c.filesDir, "v1_fp16_aliked_desc.tflite"))
+                    val lg = AssetCopy.ensure(c, "lightglue_plus_fp16.tflite", File(c.filesDir, "v1_fp16_lightglue_plus.tflite"))
+                    val xfeat = AssetCopy.ensure(c, "xfeat_desc.tflite", File(c.filesDir, "v1_w8a16_xfeat_desc.tflite"))
+                    NativeLib.nativeConfigureOfflineFp16Models(
+                        c.applicationInfo.nativeLibraryDir,
+                        raco.absolutePath,
+                        aliked.absolutePath,
+                        lg.absolutePath,
+                        xfeat.absolutePath,
+                    )
+                    offlineFp16Configured = true
+                    Log.i(
+                        TAG,
+                        "Offline FP16 BA models staged: raco=${raco.length() / 1024}KB aliked=${aliked.length() / 1024}KB lg+=${lg.length() / 1024}KB",
+                    )
+                    true
+                }.onFailure {
+                    Log.w(TAG, "Offline FP16 BA model staging failed (falling back to 64-D BA)", it)
+                }.getOrDefault(false)
+            }
+        }
         const val GW = 640
         const val GH = 480
         const val PYR_W = 960
         const val PYR_H = 720
+        const val HI_PYR_W = 1920
+        const val HI_PYR_H = 1440
         internal val DEFAULT_DETECTOR_MODE: VioDetectorMode = VioDetectorMode.RACO_COV
         internal const val RACO_DISK_PREFIX = "v8_w8a16_"
         private const val RACO_COV_CACHE_TOKEN = "raco_cov_v8_w8a16_i16"
-        private const val VISUAL_FRAME_MIN_DT_SEC = 0.038
+        internal const val VISUAL_FRAME_MIN_DT_SEC = 0.030
         internal const val MAX_PENDING_PAIR_AGE_MS = 30.0
+
+        /** Resolves dynamic stereo pyramid `(width, height)` (`1920x1440` when UW width >= 1440, else `960x720`). */
+        internal fun resolveStereoPyrDims(uwWidth: Int): Pair<Int, Int> =
+            if (uwWidth >= 1440) HI_PYR_W to HI_PYR_H else PYR_W to PYR_H
+
+        /** Exact `supervins_stereo.yaml` keys parsed by `supervins_config.h`. */
+        internal fun formatStereoPyrYamlLines(pyrW: Int, pyrH: Int): String =
+            "stereo_pyr_width: $pyrW\nstereo_pyr_height: $pyrH\n"
+
+        /**
+         * Prepares an incoming grayscale plane (`srcW x srcH` with [srcStride]) at target stereo pyramid
+         * resolution `[dstW x dstH]`:
+         * - Zero-copy pass-through when exact `dstW x dstH` with packed stride (`srcStride == dstW`).
+         * - Row-by-row stride strip (zero resampling loss!) when `srcW == dstW && srcH == dstH` with padded stride.
+         * - Native NEON / pixel-centred bilinear resize otherwise.
+         */
+        internal fun stripOrResizeToStereoPyr(
+            src: ByteArray,
+            srcStride: Int,
+            srcW: Int,
+            srcH: Int,
+            dstPool: ByteArray,
+            dstW: Int,
+            dstH: Int,
+            useNative: Boolean = false,
+        ): ByteArray {
+            val needBytes = dstW * dstH
+            if (srcW == dstW && srcH == dstH) {
+                if (srcStride == dstW && src.size == needBytes) {
+                    return src
+                }
+                if (srcStride >= dstW && dstPool.size >= needBytes &&
+                    src.size >= (srcH - 1) * srcStride + srcW
+                ) {
+                    if (srcStride == dstW) {
+                        System.arraycopy(src, 0, dstPool, 0, needBytes)
+                    } else {
+                        for (row in 0 until dstH) {
+                            System.arraycopy(src, row * srcStride, dstPool, row * dstW, dstW)
+                        }
+                    }
+                    return dstPool
+                }
+            }
+            if (useNative && dstPool.size == needBytes &&
+                NativeLib.nativeDownsampleGray(src, srcStride, srcW, srcH, dstPool, dstW, dstH)
+            ) {
+                return dstPool
+            }
+            return bilinearDownsampleY(src, srcStride, srcW, srcH, dstW, dstH)
+        }
 
         /**
          * Solves & frees a standalone native snapshot produced by [snapshotGlobalVisualBa].
@@ -2781,14 +2989,21 @@ class VioRunner(
         fun solveGlobalVisualBaSnapshot(
             snapHandle: Long,
             outBaPointsPlyPath: String? = null,
+            sessionDirPath: String? = null,
+            wideToVioTdShiftSec: Double = 0.0,
         ): GlobalVisualBaResult? {
             if (snapHandle == 0L) return null
+            ensureOfflineFp16ModelsConfigured(appCtxRef)
             val meta = arrayOfNulls<String>(2)
             val deltas = runCatching {
-                if (outBaPointsPlyPath != null) {
-                    NativeLib.nativeGlobalBaSolveAndFreeWithPly(snapHandle, meta, outBaPointsPlyPath)
-                } else {
-                    NativeLib.nativeGlobalBaSolveAndFree(snapHandle, meta)
+                when {
+                    sessionDirPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithLaser(
+                        snapHandle, meta, outBaPointsPlyPath, sessionDirPath, wideToVioTdShiftSec,
+                    )
+                    outBaPointsPlyPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithPly(
+                        snapHandle, meta, outBaPointsPlyPath,
+                    )
+                    else -> NativeLib.nativeGlobalBaSolveAndFree(snapHandle, meta)
                 }
             }.onFailure {
                 Log.w(TAG, "Offline 6-DoF Global RaCo BA failed", it)
@@ -2801,6 +3016,35 @@ class VioRunner(
                 deltas6DoF = if (ok) deltas else null,
                 jsonReport = json,
                 summary = if (ok) summary else null,
+            )
+        }
+
+        /**
+         * Runs full-accuracy 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF
+         * trajectory refinement on a BA-polished session, returning packed 6-DoF SE(3) knots
+         * directly consumable by [VioLoopTrajectoryPolisher.applyAdditional6DoFDeltas].
+         */
+        fun refineLaserCrossSweepP2Pl(
+            sessionDirPath: String,
+            preferCnnLaser: Boolean = true,
+            wideToVioTdShiftSec: Double = 0.0,
+        ): GlobalVisualBaResult? {
+            val meta = arrayOfNulls<String>(2)
+            val deltas = runCatching {
+                NativeLib.nativeRefineLaserCrossSweepP2Pl(
+                    sessionDirPath, preferCnnLaser, wideToVioTdShiftSec, meta,
+                )
+            }.onFailure {
+                Log.w(TAG, "Cross-sweep laser P2Pl refinement failed", it)
+            }.getOrNull()
+            val json = meta[0]?.takeIf { it.isNotBlank() }
+            val summary = meta[1]?.takeIf { it.isNotBlank() }
+            val ok = deltas != null && deltas.size >= 16
+            return GlobalVisualBaResult(
+                accepted = ok,
+                deltas6DoF = if (ok) deltas else null,
+                jsonReport = json,
+                summary = summary,
             )
         }
 
@@ -2892,6 +3136,23 @@ class VioRunner(
             }.getOrNull()
         }
 
+        /**
+         * Resolves `T_cam1_imu` so the inter-camera stereo baseline `||t_c1_c0||` between `cam0`
+         * and `cam1` matches the fixed hardware lens gap [fixedBaselineMeters] (when valid >= 3 mm),
+         * while preserving `R_cam1_imu`, `T_cam0_imu`, and the calibrated epipolar direction.
+         */
+        internal fun resolveStereoCam1FromImu(
+            tCam0Imu: DoubleArray,
+            tCam1ImuRaw: DoubleArray,
+            fixedBaselineMeters: Double,
+        ): DoubleArray {
+            if (tCam0Imu.size < 16 || tCam1ImuRaw.size < 16) return tCam1ImuRaw
+            if (!fixedBaselineMeters.isFinite() || fixedBaselineMeters < 0.003) return tCam1ImuRaw
+            val tC1FromC0 = StereoCameraRig.mul4x4(tCam1ImuRaw, StereoCameraRig.invertSe3(tCam0Imu))
+            val tC1FromC0Pinned = StereoCameraRig.pinTransformBaseline(tC1FromC0, fixedBaselineMeters)
+            return StereoCameraRig.mul4x4(tC1FromC0Pinned, tCam0Imu)
+        }
+
         /** Parses the 4x4 row-major `T_cam_imu` block from `kalibr_imucam_chain.yaml`. */
         internal fun parseKalibrTcamImu(yaml: String): DoubleArray? {
             val lines = yaml.lines()
@@ -2933,6 +3194,95 @@ class VioRunner(
             val sx = dstW / srcW
             val sy = dstH / srcH
             return doubleArrayOf(fx * sx, fy * sy, (cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5)
+        }
+
+        /** Normalized `[u0, v0, fracW, fracH]` effective active-array crop rectangle for a Camera2 [crop]. */
+        internal fun normalizedCropRect(
+            crop: CreStereoRunner.StreamCrop?,
+            fallbackW: Double = 1.0,
+            fallbackH: Double = 1.0,
+        ): DoubleArray {
+            var u0 = 0.0
+            var v0 = 0.0
+            var fracW = 1.0
+            var fracH = 1.0
+            if (crop != null) {
+                if (crop.cropWidth > 0 && crop.cropHeight > 0) {
+                    val aw = fallbackW.coerceAtLeast(1.0)
+                    val ah = fallbackH.coerceAtLeast(1.0)
+                    val aaW = when {
+                        crop.activeWidth > 0 -> crop.activeWidth.toDouble()
+                        crop.cropLeft + crop.cropWidth > aw * 1.01 -> (crop.cropLeft * 2 + crop.cropWidth).toDouble()
+                        else -> aw
+                    }.coerceAtLeast(1.0)
+                    val aaH = when {
+                        crop.activeHeight > 0 -> crop.activeHeight.toDouble()
+                        crop.cropTop + crop.cropHeight > ah * 1.01 -> (crop.cropTop * 2 + crop.cropHeight).toDouble()
+                        else -> ah
+                    }.coerceAtLeast(1.0)
+                    val cu0 = (crop.cropLeft.toDouble() / aaW).coerceIn(0.0, 1.0)
+                    val cv0 = (crop.cropTop.toDouble() / aaH).coerceIn(0.0, 1.0)
+                    val cw = (crop.cropWidth.toDouble() / aaW).coerceIn(1e-4, (1.0 - cu0).coerceAtLeast(1e-4))
+                    val ch = (crop.cropHeight.toDouble() / aaH).coerceIn(1e-4, (1.0 - cv0).coerceAtLeast(1e-4))
+                    if (cw < 0.99 || ch < 0.99 || cu0 > 0.005 || cv0 > 0.005) {
+                        u0 = cu0
+                        v0 = cv0
+                        fracW = cw
+                        fracH = ch
+                    }
+                }
+                if (crop.zoomRatio.isFinite() && crop.zoomRatio > 1.005f) {
+                    val z = crop.zoomRatio.toDouble()
+                    val newW = fracW / z
+                    val newH = fracH / z
+                    u0 += (fracW - newW) * 0.5
+                    v0 += (fracH - newH) * 0.5
+                    fracW = newW
+                    fracH = newH
+                }
+            }
+            return doubleArrayOf(u0, v0, fracW, fracH)
+        }
+
+        /** Effective active-array width fraction (`1.0` when uncropped, e.g. `0.683` for Fold5 Logical 0 UW). */
+        internal fun effectiveCropFractionW(crop: CreStereoRunner.StreamCrop?): Double =
+            normalizedCropRect(crop)[2]
+
+        /** True when [a] and [b] represent the same effective active-array crop within `0.1%` (so null == full uncropped). */
+        internal fun cropsEquivalent(
+            a: CreStereoRunner.StreamCrop?,
+            b: CreStereoRunner.StreamCrop?,
+        ): Boolean {
+            val ra = normalizedCropRect(a)
+            val rb = normalizedCropRect(b)
+            for (i in 0 until 4) {
+                if (kotlin.math.abs(ra[i] - rb[i]) > 1e-3) return false
+            }
+            return true
+        }
+
+        /**
+         * Exact pixel-centre intrinsics scaling composing an optional Camera2 HAL [crop]
+         * (`SCALER_CROP_REGION` + `CONTROL_ZOOM_RATIO`) before mapping to `[dstW, dstH]`.
+         */
+        internal fun scaleIntrinsicsWithCrop(
+            fx: Double, fy: Double, cx: Double, cy: Double,
+            srcW: Double, srcH: Double, dstW: Double = 640.0, dstH: Double = 480.0,
+            crop: CreStereoRunner.StreamCrop? = null,
+        ): DoubleArray {
+            val r = normalizedCropRect(crop, srcW, srcH)
+            val cropL = r[0] * srcW
+            val cropT = r[1] * srcH
+            val cropW = (r[2] * srcW).coerceAtLeast(1.0)
+            val cropH = (r[3] * srcH).coerceAtLeast(1.0)
+            val sx = dstW / cropW
+            val sy = dstH / cropH
+            return doubleArrayOf(
+                fx * sx,
+                fy * sy,
+                (cx - cropL + 0.5) * sx - 0.5,
+                (cy - cropT + 0.5) * sy - 0.5,
+            )
         }
 
         /** Pixel-centred bilinear Y downsample avoiding the asymmetric -0.5 px odd-row shift on 960x720 -> 640x480. */

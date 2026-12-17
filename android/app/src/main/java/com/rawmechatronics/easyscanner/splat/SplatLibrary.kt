@@ -100,6 +100,7 @@ object SplatLibrary {
                 val sid = sessionDir.name
                 for ((fname, tag) in listOf(
                     "laser-only.ply" to "Laser PLY",
+                    "laser-cleaned.ply" to "Cleaned PLY",
                     "laser.ply" to "Laser PLY",
                     "scan.ply" to "EasyScan PLY",
                 )) {
@@ -182,6 +183,7 @@ object SplatLibrary {
         return when {
             gaussian -> "Splat"
             lower.startsWith("fused-") -> "Fusion Cloud"
+            lower.startsWith("laser-cleaned-") -> "Cleaned Cloud"
             lower.startsWith("laser-") -> "Laser Cloud"
             lower.startsWith("live-mesh-") -> "Live Mesh"
             lower.startsWith("da3-") -> "Depth Cloud"

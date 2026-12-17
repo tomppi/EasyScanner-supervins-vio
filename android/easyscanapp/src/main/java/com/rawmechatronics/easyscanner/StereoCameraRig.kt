@@ -29,7 +29,7 @@ data class StereoCameraRig(
     val uwPhysicalId: String,
     val wideInfo: CameraInfo,
     val uwInfo: CameraInfo,
-    /** Largest UW analysis size matching UW's aspect ratio (<= 960 long side to stay fast). */
+    /** Largest UW analysis size matching UW's aspect ratio (<= 1920 long side, preferring 1920x1440 -> 1440x1080 -> 960x720). */
     val uwAnalysisSize: Size,
     /** Largest UW still sizes matching UW's aspect ratio (for dual HD Parallax stills). */
     val uwStillSizes: List<Size>,
@@ -47,8 +47,16 @@ data class StereoCameraRig(
     val uwLensPosRef: FloatArray,
     /** Hardware logical multi-camera sync type (0 = APPROXIMATE, 1 = CALIBRATED). */
     val sensorSyncType: Int,
+    /**
+     * Rigid physical lens-to-lens gap reported by Android Camera2 `LENS_POSE_TRANSLATION` (metres),
+     * or `0.0` if the HAL does not report a valid factory stereo baseline. When valid (>= 3 mm),
+     * this hardware distance is fixed and never overwritten by calibrated stereo extrinsics.
+     */
+    val factoryBaselineMeters: Double = 0.0,
 ) {
     val baselineMm: Double get() = baselineMeters * 1000.0
+    val hasFactoryBaseline: Boolean
+        get() = factoryBaselineMeters.isFinite() && factoryBaselineMeters >= MIN_BASELINE_M
 
     /** Stable preference key identifying this logical + physical stereo camera pair. */
     val pairKey: String get() = "$logicalCameraId:$widePhysicalId:$uwPhysicalId"
@@ -82,17 +90,32 @@ data class StereoCameraRig(
         } else {
             logW("Ignoring live_intrinsics_uw.json: stored camera_id does not match UW '$uwPhysicalId'")
         }
-        loadCalibratedStereoExtrinsics(filesDir, expectedPairKey = pairKey)?.let { ext ->
-            logI(
-                "Loaded calibrated stereo rig extrinsics: B=%.2f mm, angle=%.2f° (replacing factory %.2f mm)".format(
-                    java.util.Locale.US, ext.baselineMeters * 1000.0, ext.relativeAngleDeg, cur.baselineMm,
-                ),
-            )
+        resolveCalibratedExtrinsics(filesDir, pairKey, cur.factoryBaselineMeters)?.let { (applied, rawBaselineM) ->
+            if (cur.hasFactoryBaseline) {
+                val rawMm = rawBaselineM * 1000.0
+                val fixedMm = applied.baselineMeters * 1000.0
+                val detail = if (abs(rawMm - fixedMm) >= 0.01) {
+                    "fixed factory; calibrated file had %.2f mm".format(java.util.Locale.US, rawMm)
+                } else {
+                    "fixed factory"
+                }
+                logI(
+                    "Loaded calibrated stereo rig extrinsics: B=%.2f mm (%s), angle=%.2f°".format(
+                        java.util.Locale.US, fixedMm, detail, applied.relativeAngleDeg,
+                    ),
+                )
+            } else {
+                logI(
+                    "Loaded calibrated stereo rig extrinsics: B=%.2f mm, angle=%.2f° (replacing factory %.2f mm)".format(
+                        java.util.Locale.US, applied.baselineMeters * 1000.0, applied.relativeAngleDeg, cur.baselineMm,
+                    ),
+                )
+            }
             cur = cur.copy(
-                tWideFromUw = ext.tWideFromUw,
-                tUwFromWide = ext.tUwFromWide,
-                baselineMeters = ext.baselineMeters,
-                relativeAngleDeg = ext.relativeAngleDeg,
+                tWideFromUw = applied.tWideFromUw,
+                tUwFromWide = applied.tUwFromWide,
+                baselineMeters = applied.baselineMeters,
+                relativeAngleDeg = applied.relativeAngleDeg,
             )
         }
         return cur
@@ -101,9 +124,41 @@ data class StereoCameraRig(
     companion object {
         private const val TAG = "EasyScanner"
         private const val MIN_BASELINE_M = 0.003 // 3 mm minimum physical separation
+        internal const val UW_MAX_LONG_SIDE = 1920
+        internal const val UW_FALLBACK_LONG_SIDE = 960
         const val POSE_REF_PRIMARY_CAMERA = 0 // CameraMetadata.LENS_POSE_REFERENCE_PRIMARY_CAMERA
         const val POSE_REF_GYROSCOPE = 1      // CameraMetadata.LENS_POSE_REFERENCE_GYROSCOPE
         const val POSE_REF_UNDEFINED = 2      // CameraMetadata.LENS_POSE_REFERENCE_UNDEFINED (API 30+)
+
+        /** Resolves the UW analysis long-side cap from the user's Wide [wideMaxLongSide] (`0` = max -> 1920). */
+        internal fun resolveUwMaxLongSide(wideMaxLongSide: Int): Int =
+            if (wideMaxLongSide <= 0) UW_MAX_LONG_SIDE else wideMaxLongSide.coerceIn(640, UW_MAX_LONG_SIDE)
+
+        /**
+         * Selects the preferred UW analysis `(width, height)` within [maxLongSide] (up to 1920),
+         * prioritizing `1920x1440` -> `1440x1080` -> `960x720`, then the largest candidate `<= maxLongSide`,
+         * or the smallest candidate if none fit under [maxLongSide].
+         */
+        internal fun pickUwAnalysisDim(
+            candidates: List<Pair<Int, Int>>,
+            maxLongSide: Int = UW_MAX_LONG_SIDE,
+        ): Pair<Int, Int>? {
+            if (candidates.isEmpty()) return null
+            val cap = maxLongSide.coerceAtLeast(640)
+            val within = candidates.filter { maxOf(it.first, it.second) <= cap }
+            if (within.isEmpty()) {
+                return candidates.minByOrNull { it.first.toLong() * it.second.toLong() }
+            }
+            val preferred = arrayOf(1920 to 1440, 1440 to 1080, 960 to 720)
+            for ((pw, ph) in preferred) {
+                if (pw <= cap) {
+                    within.firstOrNull { (w, h) ->
+                        (w == pw && h == ph) || (w == ph && h == pw)
+                    }?.let { return it }
+                }
+            }
+            return within.maxByOrNull { it.first.toLong() * it.second.toLong() }
+        }
 
         private fun logI(msg: String) { runCatching { Log.i(TAG, msg) } }
         private fun logW(msg: String) { runCatching { Log.w(TAG, msg) } }
@@ -219,17 +274,22 @@ data class StereoCameraRig(
                                 null
                             }
                         } ?: continue
+                        val uwMaxLongSide = resolveUwMaxLongSide(maxLongSide)
+                        val uwQueryFps = minOf(targetFps, 30)
                         val uwInfo = uwInfoCache.getOrPut(uwId) {
                             try {
-                                CameraInfo.query(mgr, uwId, targetFps, maxLongSide.coerceIn(640, 960))
+                                CameraInfo.query(mgr, uwId, uwQueryFps, uwMaxLongSide)
                             } catch (e: Throwable) {
                                 Log.w(TAG, "StereoCameraRig: query secondary $uwId failed", e)
                                 null
                             }
                         } ?: continue
-                        val uwAnalysis = uwInfo.analysisSizes.firstOrNull { maxOf(it.width, it.height) <= 960 }
-                            ?: uwInfo.analysisSizes.lastOrNull()
-                            ?: continue
+                        val uwAnalysis = pickUwAnalysisDim(
+                            uwInfo.analysisSizes.map { it.width to it.height },
+                            uwMaxLongSide,
+                        )?.let { (w, h) ->
+                            uwInfo.analysisSizes.firstOrNull { it.width == w && it.height == h } ?: Size(w, h)
+                        } ?: uwInfo.analysisSizes.lastOrNull() ?: continue
                         val uwStills = CameraController.pickSplatStillSizes(uwInfo, maxLongSide = 2048)
 
                         var score = 0
@@ -261,6 +321,7 @@ data class StereoCameraRig(
                             wideLensPosRef = widePos.copyOf(3),
                             uwLensPosRef = (uwPos ?: floatArrayOf(0f, 0f, 0f)).copyOf(3),
                             sensorSyncType = syncType,
+                            factoryBaselineMeters = factoryExt?.baselineMeters ?: 0.0,
                         )
                         candidates += score to rig
                     }
@@ -335,6 +396,67 @@ data class StereoCameraRig(
                 val angle = Math.toDegrees(acos(((trace - 1.0) * 0.5).coerceIn(-1.0, 1.0)))
                 ExtrinsicResult(tWu, tUw, b, angle, pairKey = storedPairKey)
             }.getOrNull()
+        }
+
+        /**
+         * Rescales the translation of a 4x4 row-major SE(3) inter-camera transform to exact Euclidean
+         * length [fixedBaselineMeters] while preserving the rotation `R` and translation direction
+         * `t / ||t||` (leaving the epipolar Essential matrix `E = [t]_x R` invariant).
+         */
+        fun pinTransformBaseline(t16: DoubleArray, fixedBaselineMeters: Double): DoubleArray {
+            val out = t16.copyOf()
+            if (out.size < 16 || !fixedBaselineMeters.isFinite() || fixedBaselineMeters < MIN_BASELINE_M) {
+                return out
+            }
+            val tx = out[3]
+            val ty = out[7]
+            val tz = out[11]
+            val norm = sqrt(tx * tx + ty * ty + tz * tz)
+            if (!norm.isFinite() || norm < 1e-6) return out
+            val s = fixedBaselineMeters / norm
+            out[3] = tx * s
+            out[7] = ty * s
+            out[11] = tz * s
+            return out
+        }
+
+        /**
+         * Pins [ext]'s stereo baseline magnitude to the fixed hardware distance [fixedBaselineMeters]
+         * while preserving calibrated relative rotation `R` and unit baseline direction, and recomputing
+         * the exact rigid inverse `T_uw_from_wide = inv(T_wide_from_uw)`.
+         */
+        fun pinExtrinsicBaseline(ext: ExtrinsicResult, fixedBaselineMeters: Double): ExtrinsicResult {
+            if (!fixedBaselineMeters.isFinite() || fixedBaselineMeters < MIN_BASELINE_M) return ext
+            val tWuPinned = pinTransformBaseline(ext.tWideFromUw, fixedBaselineMeters)
+            val tUwPinned = invertSe3(tWuPinned)
+            val b = sqrt(
+                tWuPinned[3] * tWuPinned[3] +
+                    tWuPinned[7] * tWuPinned[7] +
+                    tWuPinned[11] * tWuPinned[11],
+            )
+            return ext.copy(
+                tWideFromUw = tWuPinned,
+                tUwFromWide = tUwPinned,
+                baselineMeters = b,
+            )
+        }
+
+        /**
+         * Loads `stereo_extrinsics.json` and pins its baseline to [factoryBaselineMeters] whenever
+         * a valid hardware lens gap (>= 3 mm) is known. Returns `(applied, rawFileBaselineMeters)`.
+         */
+        internal fun resolveCalibratedExtrinsics(
+            filesDir: java.io.File,
+            expectedPairKey: String?,
+            factoryBaselineMeters: Double,
+        ): Pair<ExtrinsicResult, Double>? {
+            val ext = loadCalibratedStereoExtrinsics(filesDir, expectedPairKey = expectedPairKey) ?: return null
+            val applied = if (factoryBaselineMeters.isFinite() && factoryBaselineMeters >= MIN_BASELINE_M) {
+                pinExtrinsicBaseline(ext, factoryBaselineMeters)
+            } else {
+                ext
+            }
+            return applied to ext.baselineMeters
         }
 
         /**

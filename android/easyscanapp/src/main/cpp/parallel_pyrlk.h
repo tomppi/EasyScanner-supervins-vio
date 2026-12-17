@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -20,7 +21,8 @@ namespace supervins {
 /// OpenCV's default pthread pool spawns unpinned nice-0 worker threads that can be scheduled onto
 /// slow LITTLE efficiency cores, causing the PRIME `vio-vis` thread to stall on stragglers.
 /// Instead, we set `cv::setNumThreads(1)` and steal disjoint 16-point slices across the calling
-/// thread (PRIME cpu7) plus up to 3 dedicated BIG-core workers (leaving 1 BIG core free for Ceres).
+/// thread (PRIME cpu7) plus up to 3 BIG-core workers when Vulkan GPU laser offload is active
+/// (dynamically capped to 2 active workers on BIG_VIO in CPU laser mode).
 /// Because every point in `calcOpticalFlowPyrLK` is independent and `pyr0`/`pyr1` are read-only
 /// prebuilt pyramids, outputs are 100% bit-for-bit identical to single-threaded OpenCV PyrLK.
 class ParallelPyrLkPool {
@@ -61,6 +63,10 @@ public:
     }
 
     std::lock_guard<std::mutex> call_lk(call_mtx_);
+    const bool gpuLaser = isGpuLaserOffloadActive();
+    const int totalWorkers = (int)workers_.size();
+    const int activeWorkers = gpuLaser ? totalWorkers : std::min(totalWorkers, 2);
+
     job_.pyr0 = &pyr0;
     job_.pyr1 = &pyr1;
     job_.prevPts = &prevPts;
@@ -74,7 +80,7 @@ public:
     job_.n = n;
     job_.useInitFlow = useInitFlow;
     job_.nextIdx.store(0, std::memory_order_relaxed);
-    job_.remainingWorkers.store((int)workers_.size(), std::memory_order_release);
+    job_.remainingWorkers.store(activeWorkers, std::memory_order_release);
     {
       std::lock_guard<std::mutex> elk(job_.errMtx);
       job_.firstExc = nullptr;
@@ -82,9 +88,14 @@ public:
 
     {
       std::lock_guard<std::mutex> lk(mtx_);
+      active_workers_ = activeWorkers;
+      batch_gpu_laser_ = gpuLaser;
       ++epoch_;
     }
     cv_.notify_all();
+    if (activeWorkers > 2) {
+      cv_extra_.notify_all();
+    }
 
     // Calling thread (PRIME cpu7) participates in work stealing alongside BIG workers.
     try {
@@ -137,11 +148,12 @@ private:
 
   ParallelPyrLkPool() {
     const auto &topo = cachedCpuTopology();
-    // On Fold5 (2 dedicated BIG_VIO cores cpu5..6 + 1 PRIME): spawn 2 BIG_VIO workers (+ calling
-    // PRIME thread = 3 fast threads), matching BIG_VIO 1:1 with zero contention against BIG_LASER.
-    const int nWorkers = (topo.big.size() >= 2)
-        ? std::min(2, std::max(1, (int)(topo.big.size() / 2)))
-        : 0;
+    // On 4+ BIG-core SoCs (e.g. Fold5 cpu3..6 + PRIME cpu7): allow up to 3 pool workers (+ calling
+    // PRIME thread = 4 fast threads) when GPU laser offload is active; in CPU laser mode dispatch
+    // is dynamically capped to min(workers, 2) on BIG_VIO so BIG_LASER keeps exact isolation.
+    const int nWorkers = (topo.big.size() >= 4)
+        ? 3
+        : ((topo.big.size() >= 2) ? std::min(2, std::max(1, (int)(topo.big.size() / 2))) : 0);
     workers_.reserve((size_t)nWorkers);
     for (int i = 0; i < nWorkers; ++i) {
       workers_.emplace_back([this, i] { workerLoop(i); });
@@ -155,6 +167,7 @@ private:
       ++epoch_;
     }
     cv_.notify_all();
+    cv_extra_.notify_all();
     for (auto &t : workers_) {
       if (t.joinable()) t.join();
     }
@@ -201,14 +214,24 @@ private:
   void workerLoop(int idx) {
     char tag[24];
     snprintf(tag, sizeof(tag), "vio-lk-%d", idx);
-    pinCurrentThreadToCluster(CpuCluster::BIG_VIO, tag, -6);
+    bool pinnedGpuLaser = isGpuLaserOffloadActive();
+    pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, -6);
+    std::condition_variable &myCv = (idx < 2) ? cv_ : cv_extra_;
     uint64_t seenEpoch = 0;
     for (;;) {
+      bool curGpuLaser = pinnedGpuLaser;
       {
         std::unique_lock<std::mutex> lk(mtx_);
-        cv_.wait(lk, [&] { return epoch_ != seenEpoch || stop_; });
+        myCv.wait(lk, [&] {
+          return stop_ || (epoch_ != seenEpoch && idx < active_workers_);
+        });
         if (stop_) break;
         seenEpoch = epoch_;
+        curGpuLaser = batch_gpu_laser_;
+      }
+      if (curGpuLaser != pinnedGpuLaser) {
+        pinnedGpuLaser = curGpuLaser;
+        pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, -6);
       }
       try {
         runSlices();
@@ -226,9 +249,12 @@ private:
   std::mutex call_mtx_;
   std::mutex mtx_;
   std::condition_variable cv_;
+  std::condition_variable cv_extra_;
   std::mutex done_mtx_;
   std::condition_variable done_cv_;
   uint64_t epoch_ = 0;
+  int active_workers_ = 0;
+  bool batch_gpu_laser_ = true;
   bool stop_ = false;
   Job job_;
   std::vector<std::thread> workers_;

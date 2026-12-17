@@ -1,0 +1,304 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Batched 64-D L2-normalized Mutual Nearest Neighbor (MNN64) matcher with symmetric
+// cosine-distance Lowe ratio filtering for Adreno 740 (Vulkan 1.1 + KHR FP16).
+//
+// Exact semantics matching OfflineGlobalRacoBa::matchMnn64 / VioLoopCloser::matchMnn64Fast:
+//   - For each i in [0, cntA): find best dot d1 (argmax b1) and second-best d2 over B.
+//     Accept forward match iff d1 >= min_dot && max(0, 1 - d1) <= ratio2 * max(1e-6, 1 - d2).
+//   - Only for distinct j in [0, cntB) selected by at least one forward match (sparse bitmask):
+//     find best dot rd1 (argmax rb1) and second-best rd2 over ALL i in [0, cntA).
+//     Accept mutual match (rb1, j) iff s_bestAB[rb1] == j && rd1 >= min_dot &&
+//     max(0, 1 - rd1) <= ratio2 * max(1e-6, 1 - rd2).
+//
+// 1 workgroup (Wave64 = 64 threads) per pair.
+// Shared memory: 4096 (sTile) + 8192 (s_bestAB) + 768 (bitmask/batch/emit) + 16 = 13,072 B (< 16 KB).
+// Supports up to 2048 keypoints per keyframe with zero scratch spilling and uniform broadcast LM reads.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DescBuf {
+    f16vec4 all_descs[];  // 16 x f16vec4 (64 FP16 values) per descriptor
+};
+
+layout(std430, binding = 1) readonly buffer PairBuf {
+    uvec4 pair_infos[];   // (offA, cntA, offB, cntB) in descriptor units
+};
+
+layout(std430, binding = 2) writeonly buffer MatchOutBuf {
+    int out_matches[];    // pair_idx * max_matches_per_pair * 2 + m * 2 + {0:i, 1:j}
+};
+
+layout(std430, binding = 3) writeonly buffer CountOutBuf {
+    uint out_counts[];    // number of emitted matches per pair (<= max_matches_per_pair)
+};
+
+layout(push_constant) uniform Params {
+    uint  num_pairs;
+    uint  max_matches_per_pair;
+    float min_dot;
+    float ratio2;         // max_ratio * max_ratio
+} pc;
+
+const uint MAX_KP = 2048u;
+const uint TILE_N = 32u;
+
+shared f16vec4 sTile[TILE_N][16];
+shared int     s_bestAB[MAX_KP];
+shared uint    s_j_mask[64];
+shared uint    s_batch_j[64];
+shared int     s_emit_i[64];
+shared uint    s_batch_cnt;
+shared uint    s_match_count;
+shared uint    s_scan_word;
+shared uint    s_scan_rem_mask;
+
+void updateTop2(float dot_v, int idx, inout float d1, inout float d2, inout int b1) {
+    if (dot_v > d1) {
+        d2 = d1;
+        d1 = dot_v;
+        b1 = idx;
+    } else if (dot_v > d2) {
+        d2 = dot_v;
+    }
+}
+
+void main() {
+    uint pair_idx = gl_WorkGroupID.x;
+    if (pair_idx >= pc.num_pairs) return;
+
+    uint tid = gl_LocalInvocationID.x;  // 0..63
+    uvec4 info = pair_infos[pair_idx];
+    uint offA = info.x;
+    uint cntA = min(info.y, MAX_KP);
+    uint offB = info.z;
+    uint cntB = min(info.w, MAX_KP);
+
+    if (cntA == 0u || cntB == 0u || pc.max_matches_per_pair == 0u) {
+        if (tid == 0u) out_counts[pair_idx] = 0u;
+        return;
+    }
+
+    s_j_mask[tid] = 0u;
+    if (tid == 0u) {
+        s_match_count = 0u;
+        s_scan_word = 0u;
+        s_scan_rem_mask = 0u;
+    }
+    barrier();
+
+    // ---------------- Phase 1: Forward A -> B ----------------
+    for (uint i_base = 0u; i_base < cntA; i_base += 64u) {
+        uint i = i_base + tid;
+        bool i_valid = (i < cntA);
+
+        f16vec4 q_desc[16];
+        if (i_valid) {
+            uint a_base = (offA + i) << 4u;
+            for (uint k = 0u; k < 16u; ++k) {
+                q_desc[k] = all_descs[a_base + k];
+            }
+        }
+
+        float d1 = -2.0;
+        float d2 = -2.0;
+        int b1 = -1;
+
+        for (uint j_base = 0u; j_base < cntB; j_base += TILE_N) {
+            uint tb = min(TILE_N, cntB - j_base);
+            uint total_vecs = tb << 4u;
+            for (uint idx = tid; idx < total_vecs; idx += 64u) {
+                uint row = idx >> 4u;
+                uint col = idx & 15u;
+                sTile[row][col] = all_descs[((offB + j_base + row) << 4u) | col];
+            }
+            barrier();
+
+            if (i_valid) {
+                uint j = 0u;
+                for (; j + 3u < tb; j += 4u) {
+                    f16vec4 acc0 = f16vec4(0.0hf);
+                    f16vec4 acc1 = f16vec4(0.0hf);
+                    f16vec4 acc2 = f16vec4(0.0hf);
+                    f16vec4 acc3 = f16vec4(0.0hf);
+                    for (uint k = 0u; k < 16u; ++k) {
+                        f16vec4 ak = q_desc[k];
+                        acc0 = fma(ak, sTile[j + 0u][k], acc0);
+                        acc1 = fma(ak, sTile[j + 1u][k], acc1);
+                        acc2 = fma(ak, sTile[j + 2u][k], acc2);
+                        acc3 = fma(ak, sTile[j + 3u][k], acc3);
+                    }
+                    float v0 = (float(acc0.x) + float(acc0.y)) + (float(acc0.z) + float(acc0.w));
+                    float v1 = (float(acc1.x) + float(acc1.y)) + (float(acc1.z) + float(acc1.w));
+                    float v2 = (float(acc2.x) + float(acc2.y)) + (float(acc2.z) + float(acc2.w));
+                    float v3 = (float(acc3.x) + float(acc3.y)) + (float(acc3.z) + float(acc3.w));
+                    int jb = int(j_base + j);
+                    updateTop2(v0, jb + 0, d1, d2, b1);
+                    updateTop2(v1, jb + 1, d1, d2, b1);
+                    updateTop2(v2, jb + 2, d1, d2, b1);
+                    updateTop2(v3, jb + 3, d1, d2, b1);
+                }
+                for (; j < tb; ++j) {
+                    f16vec4 acc = f16vec4(0.0hf);
+                    for (uint k = 0u; k < 16u; ++k) {
+                        acc = fma(q_desc[k], sTile[j][k], acc);
+                    }
+                    float v = (float(acc.x) + float(acc.y)) + (float(acc.z) + float(acc.w));
+                    updateTop2(v, int(j_base + j), d1, d2, b1);
+                }
+            }
+            barrier();
+        }
+
+        if (i_valid) {
+            int chosen = -1;
+            if (b1 >= 0 && d1 >= pc.min_dot) {
+                float dist1 = max(0.0, 1.0 - d1);
+                float dist2 = max(1e-6, 1.0 - d2);
+                if (dist1 <= pc.ratio2 * dist2) {
+                    chosen = b1;
+                    uint bj = uint(b1);
+                    atomicOr(s_j_mask[bj >> 5u], 1u << (bj & 31u));
+                }
+            }
+            s_bestAB[i] = chosen;
+        }
+    }
+
+    barrier();
+
+    // ---------------- Phase 2: Reverse B -> A on active candidate j's ----------------
+    if (tid == 0u) {
+        s_scan_word = 0u;
+        s_scan_rem_mask = s_j_mask[0];
+    }
+    barrier();
+
+    uint out_base = pair_idx * pc.max_matches_per_pair * 2u;
+
+    for (;;) {
+        if (tid == 0u) {
+            uint cnt = 0u;
+            uint w = s_scan_word;
+            uint m = s_scan_rem_mask;
+            while (cnt < 64u && w < 64u) {
+                if (m == 0u) {
+                    ++w;
+                    if (w < 64u) m = s_j_mask[w];
+                    continue;
+                }
+                int bit = findLSB(m);
+                m &= (m - 1u);
+                uint j_idx = (w << 5u) | uint(bit);
+                if (j_idx < cntB) {
+                    s_batch_j[cnt] = j_idx;
+                    ++cnt;
+                }
+            }
+            s_scan_word = w;
+            s_scan_rem_mask = m;
+            s_batch_cnt = cnt;
+        }
+        barrier();
+
+        uint batch_cnt = s_batch_cnt;
+        if (batch_cnt == 0u) break;
+
+        bool j_valid = (tid < batch_cnt);
+        uint j_idx = j_valid ? s_batch_j[tid] : 0u;
+
+        f16vec4 b_desc[16];
+        if (j_valid) {
+            uint b_base = (offB + j_idx) << 4u;
+            for (uint k = 0u; k < 16u; ++k) {
+                b_desc[k] = all_descs[b_base + k];
+            }
+        }
+
+        float rd1 = -2.0;
+        float rd2 = -2.0;
+        int rb1 = -1;
+
+        for (uint i_base = 0u; i_base < cntA; i_base += TILE_N) {
+            uint ta = min(TILE_N, cntA - i_base);
+            uint total_vecs = ta << 4u;
+            for (uint idx = tid; idx < total_vecs; idx += 64u) {
+                uint row = idx >> 4u;
+                uint col = idx & 15u;
+                sTile[row][col] = all_descs[((offA + i_base + row) << 4u) | col];
+            }
+            barrier();
+
+            if (j_valid) {
+                uint ii = 0u;
+                for (; ii + 3u < ta; ii += 4u) {
+                    f16vec4 acc0 = f16vec4(0.0hf);
+                    f16vec4 acc1 = f16vec4(0.0hf);
+                    f16vec4 acc2 = f16vec4(0.0hf);
+                    f16vec4 acc3 = f16vec4(0.0hf);
+                    for (uint k = 0u; k < 16u; ++k) {
+                        f16vec4 bk = b_desc[k];
+                        acc0 = fma(bk, sTile[ii + 0u][k], acc0);
+                        acc1 = fma(bk, sTile[ii + 1u][k], acc1);
+                        acc2 = fma(bk, sTile[ii + 2u][k], acc2);
+                        acc3 = fma(bk, sTile[ii + 3u][k], acc3);
+                    }
+                    float v0 = (float(acc0.x) + float(acc0.y)) + (float(acc0.z) + float(acc0.w));
+                    float v1 = (float(acc1.x) + float(acc1.y)) + (float(acc1.z) + float(acc1.w));
+                    float v2 = (float(acc2.x) + float(acc2.y)) + (float(acc2.z) + float(acc2.w));
+                    float v3 = (float(acc3.x) + float(acc3.y)) + (float(acc3.z) + float(acc3.w));
+                    int ib = int(i_base + ii);
+                    updateTop2(v0, ib + 0, rd1, rd2, rb1);
+                    updateTop2(v1, ib + 1, rd1, rd2, rb1);
+                    updateTop2(v2, ib + 2, rd1, rd2, rb1);
+                    updateTop2(v3, ib + 3, rd1, rd2, rb1);
+                }
+                for (; ii < ta; ++ii) {
+                    f16vec4 acc = f16vec4(0.0hf);
+                    for (uint k = 0u; k < 16u; ++k) {
+                        acc = fma(b_desc[k], sTile[ii][k], acc);
+                    }
+                    float v = (float(acc.x) + float(acc.y)) + (float(acc.z) + float(acc.w));
+                    updateTop2(v, int(i_base + ii), rd1, rd2, rb1);
+                }
+            }
+            barrier();
+        }
+
+        int matched_i = -1;
+        if (j_valid && rb1 >= 0 && rd1 >= pc.min_dot) {
+            if (s_bestAB[uint(rb1)] == int(j_idx)) {
+                float rdist1 = max(0.0, 1.0 - rd1);
+                float rdist2 = max(1e-6, 1.0 - rd2);
+                if (rdist1 <= pc.ratio2 * rdist2) {
+                    matched_i = rb1;
+                }
+            }
+        }
+        s_emit_i[tid] = matched_i;
+        barrier();
+
+        if (tid == 0u) {
+            uint mc = s_match_count;
+            for (uint t = 0u; t < batch_cnt; ++t) {
+                int mi = s_emit_i[t];
+                if (mi >= 0 && mc < pc.max_matches_per_pair) {
+                    uint dst = out_base + mc * 2u;
+                    out_matches[dst + 0u] = mi;
+                    out_matches[dst + 1u] = int(s_batch_j[t]);
+                    ++mc;
+                }
+            }
+            s_match_count = mc;
+        }
+        barrier();
+
+        if (s_match_count >= pc.max_matches_per_pair) break;
+    }
+
+    if (tid == 0u) {
+        out_counts[pair_idx] = s_match_count;
+    }
+}

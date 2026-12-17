@@ -217,11 +217,12 @@ class LiveLaserCnnFilterTest {
         val h = 576
         val stripeX = 380.4f
 
-        // Matte-black surface (bg=14) with dim red laser peak R=88 (< LaserStripeFilter MIN_DOM_CHANNEL=125).
+        // Dim dark-charcoal surface (bg=48, above standalone dark-black shoulder cap 42) with dim
+        // red laser peak R=88 (< standalone MIN_DOM_CHANNEL=95, >= CNN rescue floor 65).
         val rgbAt = { x: Int, _: Int ->
             val d = (x - stripeX) / 1.4
-            val addR = 74.0 * exp(-0.5 * d * d)
-            intArrayOf((14.0 + addR).roundToInt(), 14, 14)
+            val addR = 40.0 * exp(-0.5 * d * d)
+            intArrayOf((48.0 + addR).roundToInt(), 48, 48)
         }
         val planes = rgbToYuvPlanes(w, h, rgbAt)
         val excess = computeExcessMap(w, h, false, rgbAt)
@@ -232,9 +233,9 @@ class LiveLaserCnnFilterTest {
             raw[i * 2 + 1] = 100f + i * 6f
         }
 
-        // Confirm standalone LaserStripeFilter rejects this dim R=88 stripe.
+        // Confirm standalone LaserStripeFilter rejects this dim R=88 charcoal stripe.
         val standalone = LaserStripeFilter.verifyRawPoints(raw, 0, 60, planes, "red")
-        assertFalse("Standalone filter should reject dim R=88 stripe", standalone.accepted)
+        assertFalse("Standalone filter should reject dim R=88 charcoal stripe", standalone.accepted)
 
         // CNN confidently segments the dark matte stripe at xCnn = 190.
         val gateProb = FloatArray(cnnN)

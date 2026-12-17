@@ -1,0 +1,163 @@
+#version 450
+
+// Fused Analytical Stereo Undistort + Rectify Compute Shader (Vulkan 1.1 core).
+//
+// Reads a raw uint8 grayscale camera image via hardware bilinear VK_FORMAT_R8_UNORM
+// sampler2D, evaluates exact Brown-Conrady analytical undistort+rectify from push
+// constants (zero remap texture upload), optionally applies linear photometric
+// gain+offset matching for cam1, and packs 4 horizontal uint8 output pixels into
+// one coalesced uint32 store in the level-0 pyramid SSBO.
+//
+// Zero extensions required (pure Vulkan 1.1 core); 128-byte push constants.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) writeonly buffer OutBuf {
+    uint dst_words[];
+};
+
+layout(binding = 1) uniform sampler2D uSrcTex;
+
+layout(push_constant) uniform Params {
+    uint  dst_w;
+    uint  dst_h;
+    uint  dst_stride_u32;
+    uint  dst_offset_u32;
+    float inv_src_w;
+    float inv_src_h;
+    float src_max_x;
+    float src_max_y;
+    float inv_rect_fx;
+    float inv_rect_fy;
+    float rect_cx;
+    float rect_cy;
+    float fx_src;
+    float fy_src;
+    float cx_src;
+    float cy_src;
+    float k1;
+    float k2;
+    float p1;
+    float p2;
+    float r00;
+    float r01;
+    float r02;
+    float r10;
+    float r11;
+    float r12;
+    float r20;
+    float r21;
+    float r22;
+    float photo_gain;
+    float photo_offset;
+    // Bit 0: apply_photo, Bit 1: identity_pass (skip undistort/rectify), Bits 8..23: bilat sigma_r (Q8).
+    uint  flags_bilat;
+} pc;
+
+float sampleBilateral3x3(vec2 uv, float inv_2sig2) {
+    float c = textureLod(uSrcTex, uv, 0.0).r * 255.0;
+    if (inv_2sig2 <= 0.0) return c;
+
+    float dx = pc.inv_src_w;
+    float dy = pc.inv_src_h;
+    float sum = c;
+    float wsum = 1.0;
+
+    // 4 axial neighbors (spatial weight exp(-0.5) = 0.60653066)
+    float s;
+    float d;
+    float w;
+
+    s = textureLod(uSrcTex, uv + vec2(-dx, 0.0), 0.0).r * 255.0;
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2( dx, 0.0), 0.0).r * 255.0;
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2(0.0, -dy), 0.0).r * 255.0;
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2(0.0,  dy), 0.0).r * 255.0;
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    // 4 diagonal neighbors (spatial weight exp(-1.0) = 0.36787944)
+    s = textureLod(uSrcTex, uv + vec2(-dx, -dy), 0.0).r * 255.0;
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2( dx, -dy), 0.0).r * 255.0;
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2(-dx,  dy), 0.0).r * 255.0;
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = textureLod(uSrcTex, uv + vec2( dx,  dy), 0.0).r * 255.0;
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    return sum / wsum;
+}
+
+uint sampleRectPixel(uint x, uint y, float inv_2sig2, bool apply_photo, bool identity_pass) {
+    if (x >= pc.dst_w) return 0u;
+    float u_src;
+    float v_src;
+    if (identity_pass) {
+        u_src = float(x);
+        v_src = float(y);
+    } else {
+        float xr = (float(x) - pc.rect_cx) * pc.inv_rect_fx;
+        float yr = (float(y) - pc.rect_cy) * pc.inv_rect_fy;
+
+        // Transform rectified ray back to unrectified camera frame: R_c_from_r = R_rect^T.
+        float X = pc.r00 * xr + pc.r01 * yr + pc.r02;
+        float Y = pc.r10 * xr + pc.r11 * yr + pc.r12;
+        float W = pc.r20 * xr + pc.r21 * yr + pc.r22;
+        if (W <= 1e-4) return 0u;
+
+        float invW = 1.0 / W;
+        float xn = X * invW;
+        float yn = Y * invW;
+        float r2 = xn * xn + yn * yn;
+        if (r2 > 9.0) return 0u;
+
+        float radial = 1.0 + r2 * (pc.k1 + r2 * pc.k2);
+        if (radial <= 0.1) return 0u;
+
+        float two_xy = 2.0 * xn * yn;
+        float xd = xn * radial + pc.p1 * two_xy + pc.p2 * (r2 + 2.0 * xn * xn);
+        float yd = yn * radial + pc.p1 * (r2 + 2.0 * yn * yn) + pc.p2 * two_xy;
+
+        u_src = pc.fx_src * xd + pc.cx_src;
+        v_src = pc.fy_src * yd + pc.cy_src;
+        if (u_src < 0.0 || u_src > pc.src_max_x || v_src < 0.0 || v_src > pc.src_max_y) {
+            return 0u;
+        }
+    }
+
+    vec2 uv = vec2((u_src + 0.5) * pc.inv_src_w, (v_src + 0.5) * pc.inv_src_h);
+    float luma = sampleBilateral3x3(uv, inv_2sig2);
+    if (apply_photo) {
+        float mapped = luma * pc.photo_gain + pc.photo_offset;
+        return uint(clamp(floor(mapped + 0.5), 1.0, 255.0));
+    }
+    return uint(clamp(floor(luma + 0.5), 0.0, 255.0));
+}
+
+void main() {
+    uint word_x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (word_x >= pc.dst_stride_u32 || y >= pc.dst_h) return;
+
+    bool apply_photo = (pc.flags_bilat & 1u) != 0u;
+    bool identity_pass = (pc.flags_bilat & 2u) != 0u;
+    float sigma_r = float((pc.flags_bilat >> 8u) & 0xFFFFu) * (1.0 / 256.0);
+    float inv_2sig2 = (sigma_r >= 0.5) ? (0.5 / (sigma_r * sigma_r)) : 0.0;
+
+    uint x0 = word_x << 2u;
+    uint p0 = sampleRectPixel(x0 + 0u, y, inv_2sig2, apply_photo, identity_pass);
+    uint p1 = sampleRectPixel(x0 + 1u, y, inv_2sig2, apply_photo, identity_pass);
+    uint p2 = sampleRectPixel(x0 + 2u, y, inv_2sig2, apply_photo, identity_pass);
+    uint p3 = sampleRectPixel(x0 + 3u, y, inv_2sig2, apply_photo, identity_pass);
+
+    uint packed = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+    dst_words[pc.dst_offset_u32 + y * pc.dst_stride_u32 + word_x] = packed;
+}

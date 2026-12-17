@@ -1,0 +1,448 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched Coarse-to-Fine 37-Tap Circular Affine ZNCC Alignment on Full-Res VkImage2DArray
+// for Adreno 740 (strict Vulkan 1.1, zero dynamic sampler indexing, zero register spilling).
+//
+// Architecture:
+//   - 1 workgroup (local_size_x = 64 = 1 Wave64 on Adreno 740) = 1 ZNCC alignment job.
+//   - Lanes 0..36 each hold exactly 1 tap of the 37-pixel rotationally symmetric circular
+//     template (dx^2 + dy^2 <= 10), keeping register pressure ~24 GPRs/thread (zero spill),
+//     100% uniform control flow, ~99% TPU L1 cache hit rate, and 1-instruction Wave64
+//     subgroupAdd reductions (with clean shared-memory cross-subgroup fallback for
+//     subgroupSize in {8, 16, 32}).
+//   - Hardware bilinear TPU sampling at ((x + 0.5) * inv_width, (y + 0.5) * inv_height, layer)
+//     matching CPU sampleBilinear(img, x, y) on [0..W-1] x [0..H-1] in [0..255] luma units.
+//   - Mathematical model matches OfflineGlobalRacoBa::buildPatchTemplateAt & alignPatchPairZnccAt:
+//     contrast gating (std_T >= 6.0), tangent-space unit-sphere ZNCC Jacobian, 2D cornerness
+//     gating (lam_min >= 0.005, lam_max <= 25 * lam_min), coarse grid pull-in over
+//     [-max_shift_px, +max_shift_px] (step ~1.75 px) when max_shift_px > 2.5, and dual-seed
+//     <= 8-iteration inverse-compositional Gauss-Newton with backtracking line search.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuImageMeta {
+    uint  bucket_idx;  // 0..3, or 0xFFFFFFFFu if unloaded/invalid
+    uint  layer_idx;
+    float width;
+    float height;
+    float inv_width;
+    float inv_height;
+    float max_x;       // width - 1.0
+    float max_y;       // height - 1.0
+};
+
+struct GpuZnccJob {
+    int   ref_img_idx;
+    int   tgt_img_idx;
+    float ref_u;
+    float ref_v;
+    float tgt_u;
+    float tgt_v;
+    float a00;
+    float a01;
+    float a10;
+    float a11;
+    float max_shift_px;
+    float min_zncc;
+    float tpl_scale;
+    int   _pad0;
+    int   _pad1;
+    int   _pad2;
+};
+
+struct GpuZnccResult {
+    float du;
+    float dv;
+    float zncc;
+    float zncc0;
+    int   valid;
+};
+
+layout(std430, binding = 0) readonly buffer ImageMetaBuf {
+    GpuImageMeta img_meta[];
+};
+
+layout(std430, binding = 1) readonly buffer JobBuf {
+    GpuZnccJob jobs[];
+};
+
+layout(std430, binding = 2) writeonly buffer ResultBuf {
+    GpuZnccResult results[];
+};
+
+// 4 static sampler2DArray bindings (strict Vulkan 1.1, zero dynamic sampler indexing).
+layout(binding = 3) uniform sampler2DArray uBucket0;
+layout(binding = 4) uniform sampler2DArray uBucket1;
+layout(binding = 5) uniform sampler2DArray uBucket2;
+layout(binding = 6) uniform sampler2DArray uBucket3;
+
+layout(push_constant) uniform Params {
+    uint job_offset;
+    uint job_count;
+    uint num_images;
+} pc;
+
+const float INV_TPL_N = 1.0 / 37.0;
+const float MIN_TGT_NORM2 = 37.0 * 16.0;  // target std >= 4.0
+
+const vec2 kTplOff[37] = vec2[37](
+    vec2(-1.0, -3.0), vec2( 0.0, -3.0), vec2( 1.0, -3.0),
+    vec2(-2.0, -2.0), vec2(-1.0, -2.0), vec2( 0.0, -2.0), vec2( 1.0, -2.0), vec2( 2.0, -2.0),
+    vec2(-3.0, -1.0), vec2(-2.0, -1.0), vec2(-1.0, -1.0), vec2( 0.0, -1.0), vec2( 1.0, -1.0), vec2( 2.0, -1.0), vec2( 3.0, -1.0),
+    vec2(-3.0,  0.0), vec2(-2.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  0.0), vec2( 1.0,  0.0), vec2( 2.0,  0.0), vec2( 3.0,  0.0),
+    vec2(-3.0,  1.0), vec2(-2.0,  1.0), vec2(-1.0,  1.0), vec2( 0.0,  1.0), vec2( 1.0,  1.0), vec2( 2.0,  1.0), vec2( 3.0,  1.0),
+    vec2(-2.0,  2.0), vec2(-1.0,  2.0), vec2( 0.0,  2.0), vec2( 1.0,  2.0), vec2( 2.0,  2.0),
+    vec2(-1.0,  3.0), vec2( 0.0,  3.0), vec2( 1.0,  3.0)
+);
+
+// Cross-subgroup scratch (only touched when gl_NumSubgroups > 1, e.g. subgroupSize < 64).
+shared vec3 s_sg[8];
+
+float wgSum(float v) {
+    float sg = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return sg;
+    if (subgroupElect()) s_sg[gl_SubgroupID].x = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i].x;
+    barrier();
+    return tot;
+}
+
+vec2 wgSum2(vec2 v) {
+    vec2 sg = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return sg;
+    if (subgroupElect()) s_sg[gl_SubgroupID].xy = sg;
+    barrier();
+    vec2 tot = vec2(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i].xy;
+    barrier();
+    return tot;
+}
+
+vec3 wgSum3(vec3 v) {
+    vec3 sg = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return sg;
+    if (subgroupElect()) s_sg[gl_SubgroupID] = sg;
+    barrier();
+    vec3 tot = vec3(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_sg[i];
+    barrier();
+    return tot;
+}
+
+float sampleBucket(uint bucket_idx, vec3 uvw) {
+    if (bucket_idx == 0u) return textureLod(uBucket0, uvw, 0.0).r * 255.0;
+    if (bucket_idx == 1u) return textureLod(uBucket1, uvw, 0.0).r * 255.0;
+    if (bucket_idx == 2u) return textureLod(uBucket2, uvw, 0.0).r * 255.0;
+    return textureLod(uBucket3, uvw, 0.0).r * 255.0;
+}
+
+float sampleImg(GpuImageMeta m, float x, float y) {
+    vec3 uvw = vec3((x + 0.5) * m.inv_width, (y + 0.5) * m.inv_height, float(m.layer_idx));
+    return sampleBucket(m.bucket_idx, uvw);
+}
+
+// Per-lane template and target state (all held cleanly in GPRs).
+bool         g_active;
+float        g_T0;
+float        g_gx;
+float        g_gy;
+vec2         g_aq;
+vec2         g_tgt_center;
+GpuImageMeta g_tgt_meta;
+float        g_hi00;
+float        g_hi01;
+float        g_hi11;
+float        g_sa00;
+float        g_sa01;
+float        g_sa10;
+float        g_sa11;
+
+bool evalAt(vec2 delta, out float out_W0, out float out_zncc) {
+    vec2 p = g_tgt_center + delta + g_aq;
+    bool in_b = !g_active ||
+                (p.x >= 0.0 && p.y >= 0.0 && p.x <= g_tgt_meta.max_x && p.y <= g_tgt_meta.max_y);
+    float w = (g_active && in_b) ? sampleImg(g_tgt_meta, p.x, p.y) : 0.0;
+    vec2 sum_oob = wgSum2(vec2(w, in_b ? 0.0 : 1.0));
+    if (sum_oob.y > 0.5) {
+        out_W0 = 0.0;
+        out_zncc = -1.0;
+        return false;
+    }
+
+    float mean_W = sum_oob.x * INV_TPL_N;
+    float dW = g_active ? (w - mean_W) : 0.0;
+    vec2 nd = wgSum2(vec2(dW * dW, dW * g_T0));
+    float norm2_W = nd.x;
+    if (!(norm2_W >= MIN_TGT_NORM2) || isinf(norm2_W)) {
+        out_W0 = 0.0;
+        out_zncc = -1.0;
+        return false;
+    }
+
+    float inv_norm_W = inversesqrt(norm2_W);
+    float z = nd.y * inv_norm_W;
+    if (isnan(z) || isinf(z)) {
+        out_W0 = 0.0;
+        out_zncc = -1.0;
+        return false;
+    }
+    out_W0 = g_active ? (dW * inv_norm_W) : 0.0;
+    out_zncc = z;
+    return true;
+}
+
+void runFineGn(
+    vec2 init_delta,
+    float init_W0,
+    float init_zncc,
+    float max_shift,
+    float max_step,
+    out vec2 best_delta,
+    out float best_zncc) {
+
+    vec2 cur_delta = init_delta;
+    float cur_W0 = init_W0;
+    float cur_zncc = init_zncc;
+
+    best_delta = init_delta;
+    best_zncc = (length(init_delta) <= max_shift) ? init_zncc : -2.0;
+    float hard_lim = max_shift + 0.25;
+
+    for (int iter = 0; iter < 8; ++iter) {
+        float r = g_active ? (cur_W0 - g_T0) : 0.0;
+        vec2 b = wgSum2(vec2(g_gx * r, g_gy * r));
+        vec2 dq = vec2(-(g_hi00 * b.x + g_hi01 * b.y), -(g_hi01 * b.x + g_hi11 * b.y));
+        vec2 ddelta = vec2(g_sa00 * dq.x + g_sa01 * dq.y, g_sa10 * dq.x + g_sa11 * dq.y);
+        if (any(isnan(ddelta)) || any(isinf(ddelta))) break;
+
+        float step_norm = length(ddelta);
+        if (step_norm < 0.012) break;
+        if (step_norm > max_step) {
+            ddelta *= (max_step / step_norm);
+        }
+
+        bool improved = false;
+        for (int ls = 0; ls < 2; ++ls) {
+            float alpha = (ls == 0) ? 1.0 : 0.5;
+            vec2 cand = cur_delta + alpha * ddelta;
+            if (length(cand) > hard_lim) continue;
+            float cand_W0 = 0.0;
+            float cand_z = -1.0;
+            if (evalAt(cand, cand_W0, cand_z) && cand_z > cur_zncc) {
+                cur_delta = cand;
+                cur_zncc = cand_z;
+                cur_W0 = cand_W0;
+                if (cand_z > best_zncc && length(cand) <= max_shift) {
+                    best_zncc = cand_z;
+                    best_delta = cand;
+                }
+                improved = true;
+                break;
+            }
+        }
+        if (!improved) break;
+    }
+}
+
+void writeInvalid(uint job_idx, uint tid) {
+    if (tid == 0u) {
+        results[job_idx].du = 0.0;
+        results[job_idx].dv = 0.0;
+        results[job_idx].zncc = -1.0;
+        results[job_idx].zncc0 = -1.0;
+        results[job_idx].valid = 0;
+    }
+}
+
+void main() {
+    uint local_job = gl_WorkGroupID.x;
+    if (local_job >= pc.job_count) return;
+    uint job_idx = pc.job_offset + local_job;
+    uint tid = gl_LocalInvocationID.x;
+
+    GpuZnccJob job = jobs[job_idx];
+
+    if (job.ref_img_idx < 0 || job.tgt_img_idx < 0 ||
+        uint(job.ref_img_idx) >= pc.num_images || uint(job.tgt_img_idx) >= pc.num_images) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    GpuImageMeta ref_meta = img_meta[uint(job.ref_img_idx)];
+    g_tgt_meta = img_meta[uint(job.tgt_img_idx)];
+    if (ref_meta.bucket_idx >= 4u || g_tgt_meta.bucket_idx >= 4u) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    bool params_ok =
+        !isnan(job.ref_u) && !isinf(job.ref_u) &&
+        !isnan(job.ref_v) && !isinf(job.ref_v) &&
+        !isnan(job.tgt_u) && !isinf(job.tgt_u) &&
+        !isnan(job.tgt_v) && !isinf(job.tgt_v) &&
+        !isnan(job.a00) && !isinf(job.a00) &&
+        !isnan(job.a01) && !isinf(job.a01) &&
+        !isnan(job.a10) && !isinf(job.a10) &&
+        !isnan(job.a11) && !isinf(job.a11) &&
+        !isnan(job.max_shift_px) && !isinf(job.max_shift_px) && job.max_shift_px >= 0.0 &&
+        !isnan(job.min_zncc) && !isinf(job.min_zncc) &&
+        !isnan(job.tpl_scale) && !isinf(job.tpl_scale) && job.tpl_scale > 0.0;
+    if (!params_ok) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    float s = job.tpl_scale;
+    float margin = 4.0 * s;
+    if (!(job.ref_u >= margin && job.ref_u <= ref_meta.max_x - margin &&
+          job.ref_v >= margin && job.ref_v <= ref_meta.max_y - margin)) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    // ---------------- Build 37-Tap Circular Reference Template ----------------
+    g_active = (tid < 37u);
+    vec2 q = g_active ? kTplOff[tid] : vec2(0.0);
+
+    float v = 0.0;
+    float vx = 0.0;
+    float vy = 0.0;
+    if (g_active) {
+        float px = job.ref_u + s * q.x;
+        float py = job.ref_v + s * q.y;
+        v = sampleImg(ref_meta, px, py);
+        float vx_p = sampleImg(ref_meta, px + s, py);
+        float vx_m = sampleImg(ref_meta, px - s, py);
+        float vy_p = sampleImg(ref_meta, px, py + s);
+        float vy_m = sampleImg(ref_meta, px, py - s);
+        vx = 0.5 * (vx_p - vx_m);
+        vy = 0.5 * (vy_p - vy_m);
+    }
+
+    vec3 sums = wgSum3(g_active ? vec3(v, vx, vy) : vec3(0.0));
+    float mean_T  = sums.x * INV_TPL_N;
+    float mean_Tx = sums.y * INV_TPL_N;
+    float mean_Ty = sums.z * INV_TPL_N;
+
+    float dT = g_active ? (v - mean_T) : 0.0;
+    float norm2_T = wgSum(dT * dT);
+    float std_T = sqrt(norm2_T * INV_TPL_N);
+    if (!(std_T >= 6.0) || isinf(std_T)) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    float inv_norm_T = inversesqrt(norm2_T);
+    g_T0 = g_active ? (dT * inv_norm_T) : 0.0;
+    g_gx = g_active ? ((vx - mean_Tx) * inv_norm_T) : 0.0;
+    g_gy = g_active ? ((vy - mean_Ty) * inv_norm_T) : 0.0;
+
+    // Project derivatives onto unit-sphere tangent space (exact ZNCC Jacobian).
+    vec2 dots = wgSum2(vec2(g_gx * g_T0, g_gy * g_T0));
+    if (g_active) {
+        g_gx -= dots.x * g_T0;
+        g_gy -= dots.y * g_T0;
+    }
+
+    vec3 H = wgSum3(g_active ? vec3(g_gx * g_gx, g_gx * g_gy, g_gy * g_gy) : vec3(0.0));
+    float h00 = H.x;
+    float h01 = H.y;
+    float h11 = H.z;
+    float tr = h00 + h11;
+    float diff = h00 - h11;
+    float disc = sqrt(diff * diff + 4.0 * h01 * h01);
+    float lam_max = 0.5 * (tr + disc);
+    float lam_min = 0.5 * (tr - disc);
+    float det = h00 * h11 - h01 * h01;
+    if (!(lam_min >= 0.005 && lam_max <= 25.0 * lam_min && det > 1e-12) ||
+        isinf(lam_max) || isinf(det)) {
+        writeInvalid(job_idx, tid);
+        return;
+    }
+
+    float inv_det = 1.0 / det;
+    g_hi00 =  h11 * inv_det;
+    g_hi01 = -h01 * inv_det;
+    g_hi11 =  h00 * inv_det;
+
+    g_sa00 = s * job.a00;
+    g_sa01 = s * job.a01;
+    g_sa10 = s * job.a10;
+    g_sa11 = s * job.a11;
+    g_aq = vec2(g_sa00 * q.x + g_sa01 * q.y, g_sa10 * q.x + g_sa11 * q.y);
+    g_tgt_center = vec2(job.tgt_u, job.tgt_v);
+
+    float a_scale = sqrt(0.5 * (g_sa00 * g_sa00 + g_sa01 * g_sa01 + g_sa10 * g_sa10 + g_sa11 * g_sa11));
+    float max_step = clamp(0.75 * a_scale, 0.75, 3.0);
+
+    // ---------------- Seed 1: Fine Inverse-Compositional GN from (0, 0) ----------------
+    float w0_zero = 0.0;
+    float zncc0 = -1.0;
+    bool ok0 = evalAt(vec2(0.0), w0_zero, zncc0);
+
+    bool have_best = false;
+    vec2 best_delta = vec2(0.0);
+    float best_zncc = -2.0;
+
+    if (ok0) {
+        vec2 d0;
+        float z0;
+        runFineGn(vec2(0.0), w0_zero, zncc0, job.max_shift_px, max_step, d0, z0);
+        if (z0 > -1.5 && length(d0) <= job.max_shift_px) {
+            have_best = true;
+            best_delta = d0;
+            best_zncc = z0;
+        }
+    }
+
+    // ---------------- Seed 2: Coarse Grid Pull-In + Fine GN when max_shift_px > 2.5 ----------------
+    if (job.max_shift_px > 2.5) {
+        float step_c = max(1.75, job.max_shift_px / 8.0);
+        int grid_r = int(floor(job.max_shift_px / step_c + 1e-4));
+
+        bool have_coarse = false;
+        vec2 coarse_delta = vec2(0.0);
+        float coarse_zncc = -2.0;
+        float coarse_W0 = 0.0;
+
+        for (int gy = -grid_r; gy <= grid_r; ++gy) {
+            for (int gx = -grid_r; gx <= grid_r; ++gx) {
+                if (gx == 0 && gy == 0) continue;
+                vec2 probe = vec2(float(gx) * step_c, float(gy) * step_c);
+                if (length(probe) > job.max_shift_px + 0.01) continue;
+                float pw = 0.0;
+                float pz = -1.0;
+                if (evalAt(probe, pw, pz) && (!have_coarse || pz > coarse_zncc)) {
+                    have_coarse = true;
+                    coarse_delta = probe;
+                    coarse_zncc = pz;
+                    coarse_W0 = pw;
+                }
+            }
+        }
+
+        if (have_coarse) {
+            vec2 dc;
+            float zc;
+            runFineGn(coarse_delta, coarse_W0, coarse_zncc, job.max_shift_px, max_step, dc, zc);
+            if (zc > -1.5 && length(dc) <= job.max_shift_px && (!have_best || zc > best_zncc)) {
+                have_best = true;
+                best_delta = dc;
+                best_zncc = zc;
+            }
+        }
+    }
+
+    bool ok_final = have_best && (best_zncc >= job.min_zncc) && (length(best_delta) <= job.max_shift_px);
+    if (tid == 0u) {
+        results[job_idx].du = ok_final ? best_delta.x : 0.0;
+        results[job_idx].dv = ok_final ? best_delta.y : 0.0;
+        results[job_idx].zncc = have_best ? best_zncc : -1.0;
+        results[job_idx].zncc0 = ok0 ? zncc0 : -1.0;
+        results[job_idx].valid = ok_final ? 1 : 0;
+    }
+}

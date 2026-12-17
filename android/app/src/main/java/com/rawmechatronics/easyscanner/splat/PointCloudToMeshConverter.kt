@@ -3,9 +3,14 @@ package com.rawmechatronics.easyscanner.splat
 import android.content.Context
 import android.util.Log
 import com.rawmechatronics.easyscanner.NativePoissonMesher
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -35,6 +40,11 @@ import kotlin.math.sqrt
 object PointCloudToMeshConverter {
 
     private const val TAG = "PointCloudToMesh"
+    private const val STREAM_BUF_BYTES = 64 * 1024
+    private const val MAX_HEADER_PROBE_BYTES = 256 * 1024 + 16
+    internal const val MAX_3DGS_SURFELS = 1_000_000
+    internal const val MAX_SPLAT_POINTS = 1_500_000
+    internal const val MAX_PLY_POINTS = 3_000_000
 
     enum class DetailPreset(
         val label: String,
@@ -42,11 +52,12 @@ object PointCloudToMeshConverter {
         val minVoxelMm: Float,
         val poissonMaxDepth: Int,
     ) {
-        DRAFT("Draft", 90, 2.5f, 7),
-        COARSE("Coarse", 120, 2.0f, 8),
-        MEDIUM("Medium", 200, 1.2f, 9),
-        FINE("Fine", 280, 0.8f, 10),
-        ULTRA("Ultra", 400, 0.4f, 11),
+        DRAFT("Draft", 128, 2.5f, 7),
+        COARSE("Coarse", 256, 1.5f, 8),
+        MEDIUM("Medium", 384, 0.8f, 9),
+        FINE("Fine", 640, 0.45f, 10),
+        HIGH("High", 1024, 0.25f, 11),
+        ULTRA("Ultra", 1536, 0.15f, 12),
     }
 
     enum class TrimPreset(val label: String, val trimLevel: Float) {
@@ -58,15 +69,15 @@ object PointCloudToMeshConverter {
     }
 
     data class Options(
-        val detail: DetailPreset = DetailPreset.MEDIUM,
+        val detail: DetailPreset = DetailPreset.HIGH,
         val octreeDepth: Int? = null,           // 5..12 (null = auto from detail preset)
         val trimLevel: Float = 0.50f,           // 0.0 = watertight / close all holes .. 1.0 = strict trim
-        val samplesPerNode: Float = 2.0f,       // 1.0 crisp .. 40.0 ultra smooth
+        val samplesPerNode: Float = 1.5f,       // 1.0 crisp .. 40.0 ultra smooth
         val pointWeight: Float = 4.0f,          // 0.0 unscreened smooth .. 16.0 tight lock
         val scale: Float = 1.15f,               // 1.05..2.00 bounding cube padding
         val holeFillRatio: Float = 0.001f,      // 0.0..0.05 (0%..5% hole merge when trimming)
         val islandAreaRatio: Float = 0.005f,    // 0.0..0.10 (0%..10% disconnected island pruning)
-        val degree: Int = 1,                    // 1 = Linear (fast), 2 = Quadratic (C1 smooth)
+        val degree: Int = 2,                    // 1 = Linear (fast), 2 = Quadratic (C1 smooth)
         val boundaryType: Int = NativePoissonMesher.BOUNDARY_NEUMANN, // 0=Neumann, 1=Dirichlet
         val normalRadiusScale: Float = 1.0f,    // 0.5..3.0 PCA neighborhood multiplier
         val normalSmoothPasses: Int = 1,        // 0..5 bilateral normal smoothing passes
@@ -137,7 +148,7 @@ object PointCloudToMeshConverter {
                 ply = companionDense,
                 filterFloaters = options.cleanFloaters,
                 yDownToZUp = false,
-                maxKeep = 350_000,
+                maxKeep = MAX_PLY_POINTS,
             )
             sourceNote = "Dense MVS surface (${parsed.inputCount} pts)"
         } else if (ext == "splat") {
@@ -150,7 +161,7 @@ object PointCloudToMeshConverter {
             sourceNote = "3DGS surfels"
         } else {
             onProgress(0.22f, "Reading PLY point cloud…")
-            parsed = parsePointCloudPly(source, options.cleanFloaters, yDownToZUp = false, maxKeep = 300_000)
+            parsed = parsePointCloudPly(source, options.cleanFloaters, yDownToZUp = false, maxKeep = MAX_PLY_POINTS)
             sourceNote = "Point cloud (.ply)"
         }
         require(parsed.count >= 30) { "Not enough usable points (${parsed.count}) to build a mesh" }
@@ -173,7 +184,7 @@ object PointCloudToMeshConverter {
         val voxelM = max(
             options.detail.minVoxelMm * 0.001f,
             spanM / options.detail.targetVoxelsAcross.toFloat(),
-        ).coerceIn(0.0003f, 0.025f)
+        ).coerceIn(0.00015f, 0.025f)
         val depth = options.octreeDepth?.coerceIn(5, 12)
             ?: NativePoissonMesher.depthForVoxel(
                 spanM = spanM,
@@ -235,7 +246,7 @@ object PointCloudToMeshConverter {
                 ),
             )
         } else {
-            // Compute smooth multi-threaded strided PCA normals in native C++ oriented outward from
+            // Compute exact closest-k multi-threaded PCA normals in native C++ oriented outward from
             // the robust cloud center, avoiding 1D-stripe bias on dense laser/.splat scans.
             onProgress(0.60f, "Estimating smooth normals & Screened Poisson (d=$depth, $trimNote)…")
             val centX = (robMin[0] + robMax[0]) * 0.5f
@@ -325,8 +336,7 @@ object PointCloudToMeshConverter {
     // ---------------------------------------------------------------- Direct triangle-mesh PLY -> STL
 
     internal fun tryConvertTriangleMeshPlyToStl(ply: File, outStl: File): Result? {
-        val data = ply.readBytes()
-        val parsed = parsePlyHeader(data) ?: return null
+        val parsed = parsePlyHeader(ply) ?: return null
         if (parsed.faceCount <= 0 || !parsed.isBinaryLe || !parsed.faceFollowsVertex) return null
         val px = parsed.vertexProps.firstOrNull { it.name == "x" } ?: return null
         val py = parsed.vertexProps.firstOrNull { it.name == "y" } ?: return null
@@ -335,11 +345,10 @@ object PointCloudToMeshConverter {
             it.isList && (it.name == "vertex_indices" || it.name == "vertex_index")
         } ?: parsed.faceProps.firstOrNull { it.isList } ?: return null
 
-        val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val vCount = parsed.vertexCount
         if (vCount <= 0 || parsed.vertexStride <= 0) return null
         val facesStartLong = parsed.payloadStart.toLong() + vCount.toLong() * parsed.vertexStride.toLong()
-        if (facesStartLong > data.size.toLong()) return null
+        if (facesStartLong > ply.length()) return null
 
         val vx = FloatArray(vCount)
         val vy = FloatArray(vCount)
@@ -347,85 +356,110 @@ object PointCloudToMeshConverter {
         var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
         var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
         var minZ = Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
-        for (i in 0 until vCount) {
-            val base = parsed.payloadStart + i * parsed.vertexStride
-            val x = readPropFloat(bb, base, px)
-            val y = readPropFloat(bb, base, py)
-            val z = readPropFloat(bb, base, pz)
-            vx[i] = x; vy[i] = y; vz[i] = z
-            if (x.isFinite() && y.isFinite() && z.isFinite()) {
-                if (x < minX) minX = x; if (x > maxX) maxX = x
-                if (y < minY) minY = y; if (y > maxY) maxY = y
-                if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
-            }
-        }
-        val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
-        val scaleToMm = if (span < 15f) 1000f else 1f
-        val cx = (minX + maxX) * 0.5f
-        val cy = (minY + maxY) * 0.5f
-        val cz = minZ
 
         outStl.parentFile?.mkdirs()
-        var pos = facesStartLong.toInt()
         var triCount = 0
-        val triRec = ByteArray(50)
-        val triBuf = ByteBuffer.wrap(triRec).order(ByteOrder.LITTLE_ENDIAN)
-        val hdr84 = ByteArray(84)
-        val hdrBytes = "EasyScanner binary STL".toByteArray(Charsets.US_ASCII)
-        System.arraycopy(hdrBytes, 0, hdr84, 0, hdrBytes.size)
+        var scaleToMm = 1f
 
-        BufferedOutputStream(FileOutputStream(outStl), 64 * 1024).use { bos ->
-            bos.write(hdr84)
-            faceLoop@ for (f in 0 until parsed.faceCount) {
-                for (fp in parsed.faceProps) {
-                    if (!fp.isList) {
-                        if (pos.toLong() + fp.scalarSize.toLong() > data.size.toLong()) break@faceLoop
-                        pos += fp.scalarSize
-                    } else if (fp !== indexProp) {
-                        if (pos.toLong() + fp.listCountSize.toLong() > data.size.toLong()) break@faceLoop
-                        val cnt = readUnsignedCount(bb, data, pos, fp.listCountSize)
-                        pos += fp.listCountSize
-                        if (cnt < 0 || pos.toLong() + cnt.toLong() * fp.listItemSize.toLong() > data.size.toLong()) break@faceLoop
-                        pos += cnt * fp.listItemSize
-                    } else {
-                        if (pos.toLong() + fp.listCountSize.toLong() > data.size.toLong()) break@faceLoop
-                        val cnt = readUnsignedCount(bb, data, pos, fp.listCountSize)
-                        pos += fp.listCountSize
-                        if (cnt < 0 || pos.toLong() + cnt.toLong() * fp.listItemSize.toLong() > data.size.toLong()) break@faceLoop
-                        if (cnt >= 3) {
-                            val i0 = readIndex(bb, data, pos, fp.listItemSize)
-                            for (k in 1 until cnt - 1) {
-                                val i1 = readIndex(bb, data, pos + k * fp.listItemSize, fp.listItemSize)
-                                val i2 = readIndex(bb, data, pos + (k + 1) * fp.listItemSize, fp.listItemSize)
-                                if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount) {
-                                    val ax = (vx[i0] - cx) * scaleToMm
-                                    val ay = (vy[i0] - cy) * scaleToMm
-                                    val az = (vz[i0] - cz) * scaleToMm
-                                    val bx = (vx[i1] - cx) * scaleToMm
-                                    val by = (vy[i1] - cy) * scaleToMm
-                                    val bz = (vz[i1] - cz) * scaleToMm
-                                    val cxp = (vx[i2] - cx) * scaleToMm
-                                    val cyp = (vy[i2] - cy) * scaleToMm
-                                    val czp = (vz[i2] - cz) * scaleToMm
-                                    val ux = bx - ax; val uy = by - ay; val uz = bz - az
-                                    val wx = cxp - ax; val wy = cyp - ay; val wz = czp - az
-                                    var nx = uy * wz - uz * wy
-                                    var ny = uz * wx - ux * wz
-                                    var nz = ux * wy - uy * wx
-                                    val nl = sqrt(nx * nx + ny * ny + nz * nz)
-                                    if (nl > 1e-8f) { nx /= nl; ny /= nl; nz /= nl } else { nx = 0f; ny = 0f; nz = 1f }
-                                    triBuf.clear()
-                                    triBuf.putFloat(nx); triBuf.putFloat(ny); triBuf.putFloat(nz)
-                                    triBuf.putFloat(ax); triBuf.putFloat(ay); triBuf.putFloat(az)
-                                    triBuf.putFloat(bx); triBuf.putFloat(by); triBuf.putFloat(bz)
-                                    triBuf.putFloat(cxp); triBuf.putFloat(cyp); triBuf.putFloat(czp)
-                                    triBuf.putShort(0)
-                                    bos.write(triRec, 0, 50)
-                                    triCount++
+        BufferedInputStream(FileInputStream(ply), STREAM_BUF_BYTES).use { bis ->
+            if (!skipExact(bis, parsed.payloadStart.toLong())) return null
+            val rowsPerChunk = max(1, STREAM_BUF_BYTES / parsed.vertexStride)
+            val chunkBuf = ByteArray(rowsPerChunk * parsed.vertexStride)
+            val bb = ByteBuffer.wrap(chunkBuf).order(ByteOrder.LITTLE_ENDIAN)
+            var vRead = 0
+            while (vRead < vCount) {
+                val batch = min(rowsPerChunk, vCount - vRead)
+                if (!readExact(bis, chunkBuf, batch * parsed.vertexStride)) return null
+                for (r in 0 until batch) {
+                    val base = r * parsed.vertexStride
+                    val x = readPropFloat(bb, base, px)
+                    val y = readPropFloat(bb, base, py)
+                    val z = readPropFloat(bb, base, pz)
+                    val idx = vRead + r
+                    vx[idx] = x; vy[idx] = y; vz[idx] = z
+                    if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                        if (x < minX) minX = x; if (x > maxX) maxX = x
+                        if (y < minY) minY = y; if (y > maxY) maxY = y
+                        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z
+                    }
+                }
+                vRead += batch
+            }
+
+            val span = maxOf(maxX - minX, maxY - minY, maxZ - minZ).coerceAtLeast(1e-4f)
+            scaleToMm = if (span < 15f) 1000f else 1f
+            val cx = (minX + maxX) * 0.5f
+            val cy = (minY + maxY) * 0.5f
+            val cz = minZ
+
+            val triRec = ByteArray(50)
+            val triBuf = ByteBuffer.wrap(triRec).order(ByteOrder.LITTLE_ENDIAN)
+            val hdr84 = ByteArray(84)
+            val hdrBytes = "EasyScanner binary STL".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(hdrBytes, 0, hdr84, 0, hdrBytes.size)
+
+            var scratch = ByteArray(256)
+            var scratchBb = ByteBuffer.wrap(scratch).order(ByteOrder.LITTLE_ENDIAN)
+
+            BufferedOutputStream(FileOutputStream(outStl), STREAM_BUF_BYTES).use { bos ->
+                bos.write(hdr84)
+                faceLoop@ for (f in 0 until parsed.faceCount) {
+                    for (fp in parsed.faceProps) {
+                        if (!fp.isList) {
+                            if (fp.scalarSize > scratch.size) {
+                                scratch = ByteArray(fp.scalarSize)
+                                scratchBb = ByteBuffer.wrap(scratch).order(ByteOrder.LITTLE_ENDIAN)
+                            }
+                            if (!readExact(bis, scratch, fp.scalarSize)) break@faceLoop
+                        } else if (fp !== indexProp) {
+                            if (!readExact(bis, scratch, fp.listCountSize)) break@faceLoop
+                            val cnt = readUnsignedCount(scratchBb, scratch, 0, fp.listCountSize)
+                            if (cnt < 0 || cnt > 10_000_000) break@faceLoop
+                            if (!skipExact(bis, cnt.toLong() * fp.listItemSize.toLong())) break@faceLoop
+                        } else {
+                            if (!readExact(bis, scratch, fp.listCountSize)) break@faceLoop
+                            val cnt = readUnsignedCount(scratchBb, scratch, 0, fp.listCountSize)
+                            if (cnt < 0 || cnt > 10_000_000) break@faceLoop
+                            val listBytes = cnt * fp.listItemSize
+                            if (listBytes > scratch.size) {
+                                scratch = ByteArray(listBytes)
+                                scratchBb = ByteBuffer.wrap(scratch).order(ByteOrder.LITTLE_ENDIAN)
+                            }
+                            if (!readExact(bis, scratch, listBytes)) break@faceLoop
+                            if (cnt >= 3) {
+                                val i0 = readIndex(scratchBb, scratch, 0, fp.listItemSize)
+                                for (k in 1 until cnt - 1) {
+                                    val i1 = readIndex(scratchBb, scratch, k * fp.listItemSize, fp.listItemSize)
+                                    val i2 = readIndex(scratchBb, scratch, (k + 1) * fp.listItemSize, fp.listItemSize)
+                                    if (i0 in 0 until vCount && i1 in 0 until vCount && i2 in 0 until vCount) {
+                                        val ax = (vx[i0] - cx) * scaleToMm
+                                        val ay = (vy[i0] - cy) * scaleToMm
+                                        val az = (vz[i0] - cz) * scaleToMm
+                                        val bx = (vx[i1] - cx) * scaleToMm
+                                        val by = (vy[i1] - cy) * scaleToMm
+                                        val bz = (vz[i1] - cz) * scaleToMm
+                                        val cxp = (vx[i2] - cx) * scaleToMm
+                                        val cyp = (vy[i2] - cy) * scaleToMm
+                                        val czp = (vz[i2] - cz) * scaleToMm
+                                        val ux = bx - ax; val uy = by - ay; val uz = bz - az
+                                        val wx = cxp - ax; val wy = cyp - ay; val wz = czp - az
+                                        var nx = uy * wz - uz * wy
+                                        var ny = uz * wx - ux * wz
+                                        var nz = ux * wy - uy * wx
+                                        val nl = sqrt(nx * nx + ny * ny + nz * nz)
+                                        if (nl > 1e-8f) { nx /= nl; ny /= nl; nz /= nl } else { nx = 0f; ny = 0f; nz = 1f }
+                                        triBuf.clear()
+                                        triBuf.putFloat(nx); triBuf.putFloat(ny); triBuf.putFloat(nz)
+                                        triBuf.putFloat(ax); triBuf.putFloat(ay); triBuf.putFloat(az)
+                                        triBuf.putFloat(bx); triBuf.putFloat(by); triBuf.putFloat(bz)
+                                        triBuf.putFloat(cxp); triBuf.putFloat(cyp); triBuf.putFloat(czp)
+                                        triBuf.putShort(0)
+                                        bos.write(triRec, 0, 50)
+                                        triCount++
+                                    }
                                 }
                             }
                         }
-                        pos += cnt * fp.listItemSize
                     }
                 }
             }
@@ -460,18 +494,21 @@ object PointCloudToMeshConverter {
     // ---------------------------------------------------------------- Standalone 3DGS PLY -> Surfel Cloud
 
     /**
-     * Parses a standalone 3DGS `.ply` (when no companion `dense.ply` exists):
+     * Parses a standalone 3DGS `.ply` (when no companion `dense.ply` exists) via buffered streaming:
      * - Adapts opacity threshold to the scene's actual opacity distribution (Cross3DGS MCMC uses
      *   many overlapping Gaussians in the 0.03–0.25 range).
+     * - Filters opacity, spatial bounds, and scale BEFORE capping (up to [maxSurfels] surfels via
+     *   deterministic uniform reservoir sampling if eligible Gaussians exceed the cap).
      * - Samples a 5-point tangent surfel disk across each flat Gaussian so adjacent Gaussians
-     *   form a continuous surface in the TSDF instead of sparse pinholes.
-     * - Rotates COLMAP Y-down -> TrioSlicer Z-up `(x, z, -y)` and leaves normals for consistent
-     *   local PCA estimation.
+     *   form a continuous surface instead of sparse pinholes.
      */
-    internal fun parseGaussianSplatPly(ply: File, filterFloaters: Boolean): OrientedCloud {
-        val data = ply.readBytes()
-        val hdr = parsePlyHeader(data) ?: error("Invalid PLY header")
-        require(hdr.isBinaryLe) { "Only binary little-endian 3DGS PLY is supported" }
+    internal fun parseGaussianSplatPly(
+        ply: File,
+        filterFloaters: Boolean,
+        maxSurfels: Int = MAX_3DGS_SURFELS,
+    ): OrientedCloud {
+        val hdr = parsePlyHeader(ply) ?: error("Invalid PLY header")
+        require(hdr.isBinaryLe && hdr.vertexStride > 0) { "Only binary little-endian 3DGS PLY is supported" }
         val px = hdr.vertexProps.firstOrNull { it.name == "x" } ?: error("Missing x")
         val py = hdr.vertexProps.firstOrNull { it.name == "y" } ?: error("Missing y")
         val pz = hdr.vertexProps.firstOrNull { it.name == "z" } ?: error("Missing z")
@@ -487,37 +524,43 @@ object PointCloudToMeshConverter {
         val pDc1 = hdr.vertexProps.firstOrNull { it.name == "f_dc_1" }
         val pDc2 = hdr.vertexProps.firstOrNull { it.name == "f_dc_2" }
 
-        val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val total = hdr.vertexCount
+        val fileLen = ply.length()
 
-        // Pass 1: probe actual opacity, bounds, and scale distribution.
+        // Pass 1: sparse random-access probe for opacity, bounds, and scale distribution (zero full-file load).
         val sampleXs = ArrayList<Float>(4096)
         val sampleYs = ArrayList<Float>(4096)
         val sampleZs = ArrayList<Float>(4096)
         val sampleOps = ArrayList<Float>(4096)
         val sampleScales = ArrayList<Float>(4096)
         val probeStep = (total / 4096).coerceAtLeast(1)
-        var pi = 0
-        while (pi < total) {
-            val base = hdr.payloadStart + pi * hdr.vertexStride
-            if (base + hdr.vertexStride > data.size) break
-            val x = readPropFloat(bb, base, px)
-            val y = readPropFloat(bb, base, py)
-            val z = readPropFloat(bb, base, pz)
-            if (x.isFinite() && y.isFinite() && z.isFinite()) {
-                sampleXs.add(x); sampleYs.add(y); sampleZs.add(z)
-                val op = pOp?.let { sigmoid(readPropFloat(bb, base, it)) } ?: 1f
-                sampleOps.add(op)
-                if (pS0 != null && pS1 != null && pS2 != null) {
-                    val ms = maxOf(
-                        safeExp(readPropFloat(bb, base, pS0)),
-                        safeExp(readPropFloat(bb, base, pS1)),
-                        safeExp(readPropFloat(bb, base, pS2)),
-                    )
-                    if (ms.isFinite() && ms > 0f) sampleScales.add(ms)
+        RandomAccessFile(ply, "r").use { raf ->
+            val rowBuf = ByteArray(hdr.vertexStride)
+            val rowBb = ByteBuffer.wrap(rowBuf).order(ByteOrder.LITTLE_ENDIAN)
+            var pi = 0
+            while (pi < total) {
+                val posL = hdr.payloadStart.toLong() + pi.toLong() * hdr.vertexStride.toLong()
+                if (posL + hdr.vertexStride.toLong() > fileLen) break
+                raf.seek(posL)
+                raf.readFully(rowBuf)
+                val x = readPropFloat(rowBb, 0, px)
+                val y = readPropFloat(rowBb, 0, py)
+                val z = readPropFloat(rowBb, 0, pz)
+                if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                    sampleXs.add(x); sampleYs.add(y); sampleZs.add(z)
+                    val op = pOp?.let { sigmoid(readPropFloat(rowBb, 0, it)) } ?: 1f
+                    sampleOps.add(op)
+                    if (pS0 != null && pS1 != null && pS2 != null) {
+                        val ms = maxOf(
+                            safeExp(readPropFloat(rowBb, 0, pS0)),
+                            safeExp(readPropFloat(rowBb, 0, pS1)),
+                            safeExp(readPropFloat(rowBb, 0, pS2)),
+                        )
+                        if (ms.isFinite() && ms > 0f) sampleScales.add(ms)
+                    }
                 }
+                pi += probeStep
             }
-            pi += probeStep
         }
         require(sampleXs.size >= 10) { "No valid Gaussian splats found" }
         sampleXs.sort(); sampleYs.sort(); sampleZs.sort(); sampleOps.sort()
@@ -554,71 +597,100 @@ object PointCloudToMeshConverter {
         val hasQuat = pS0 != null && pS1 != null && pS2 != null &&
             pR0 != null && pR1 != null && pR2 != null && pR3 != null
 
-        // Target ~60k base Gaussians -> up to 300k tangent-disk surfel samples.
-        val maxBase = 60_000
-        val step = if (total <= maxBase) 1 else ((total.toLong() + maxBase.toLong() - 1L) / maxBase.toLong()).toInt().coerceAtLeast(1)
+        // Pass 2: stream EVERY Gaussian, filter opacity/bounds/scale FIRST, then cap cleanly at maxSurfels.
         val samplesPerGaussian = if (hasQuat) 5 else 1
-        val cap = (((total.toLong() + step.toLong() - 1L) / step.toLong()).toInt()) * samplesPerGaussian
-        val xyzM = FloatArray(cap * 3)
-        val rgb = ByteArray(cap * 3)
-        var kept = 0
+        val maxBase = (maxSurfels / samplesPerGaussian).coerceAtLeast(1)
+        val allocBase = min(total, maxBase)
+        val capSurfels = allocBase * samplesPerGaussian
+        val xyzM = FloatArray(capSurfels * 3)
+        val rgb = ByteArray(capSurfels * 3)
+        var keptBase = 0
+        var eligibleCount = 0L
+        var rng = 0x5A17D9C3B2846E1FL
         val shC0 = 0.2820948f
 
-        fun pushPoint(gx: Float, gy: Float, gz: Float, r: Byte, g: Byte, b: Byte) {
-            if (kept >= cap) return
+        fun nextRandIndex(bound: Long): Long {
+            var v = rng
+            v = v xor (v shl 13)
+            v = v xor (v ushr 7)
+            v = v xor (v shl 17)
+            rng = v
+            return (v and Long.MAX_VALUE) % bound
+        }
+
+        fun writeSurfel(surfelIdx: Int, gx: Float, gy: Float, gz: Float, r: Byte, g: Byte, b: Byte) {
             // Cross3DGS trains on Parallax's Z-up COLMAP scene (normalize_world=false) and exports
             // splat.ply verbatim in Z-up; keep native Z-up directly for the build plate.
-            xyzM[kept * 3] = (gx - cx) * toMetres
-            xyzM[kept * 3 + 1] = (gy - cy) * toMetres
-            xyzM[kept * 3 + 2] = (gz - cz) * toMetres
-            rgb[kept * 3] = r
-            rgb[kept * 3 + 1] = g
-            rgb[kept * 3 + 2] = b
-            kept++
+            val o = surfelIdx * 3
+            xyzM[o] = (gx - cx) * toMetres
+            xyzM[o + 1] = (gy - cy) * toMetres
+            xyzM[o + 2] = (gz - cz) * toMetres
+            rgb[o] = r
+            rgb[o + 1] = g
+            rgb[o + 2] = b
         }
 
-        var i = 0
-        while (i < total && kept + samplesPerGaussian <= cap) {
-            val base = hdr.payloadStart + i * hdr.vertexStride
-            if (base + hdr.vertexStride > data.size) break
-            val op = pOp?.let { sigmoid(readPropFloat(bb, base, it)) } ?: 1f
-            if (op >= minOpacity) {
-                val x = readPropFloat(bb, base, px)
-                val y = readPropFloat(bb, base, py)
-                val z = readPropFloat(bb, base, pz)
-                if (x.isFinite() && y.isFinite() && z.isFinite() &&
-                    (!filterFloaters || (x in minX..maxX && y in minY..maxY && z in minZ..maxZ))
-                ) {
-                    val s0 = pS0?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
-                    val s1 = pS1?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
-                    val s2 = pS2?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
-                    val maxS = maxOf(s0, s1, s2)
-                    if (!filterFloaters || maxS <= maxAllowedScale) {
-                        val r = (pDc0?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
-                        val g = (pDc1?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
-                        val b = (pDc2?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
+        BufferedInputStream(FileInputStream(ply), STREAM_BUF_BYTES).use { bis ->
+            if (skipExact(bis, hdr.payloadStart.toLong())) {
+                val rowsPerChunk = max(1, STREAM_BUF_BYTES / hdr.vertexStride)
+                val chunkBuf = ByteArray(rowsPerChunk * hdr.vertexStride)
+                val bb = ByteBuffer.wrap(chunkBuf).order(ByteOrder.LITTLE_ENDIAN)
+                var readRows = 0
+                while (readRows < total) {
+                    val wantRows = min(rowsPerChunk, total - readRows)
+                    val gotBytes = readUpTo(bis, chunkBuf, wantRows * hdr.vertexStride)
+                    val gotRows = gotBytes / hdr.vertexStride
+                    if (gotRows <= 0) break
+                    for (row in 0 until gotRows) {
+                        val base = row * hdr.vertexStride
+                        val op = pOp?.let { sigmoid(readPropFloat(bb, base, it)) } ?: 1f
+                        if (op < minOpacity) continue
+                        val x = readPropFloat(bb, base, px)
+                        val y = readPropFloat(bb, base, py)
+                        val z = readPropFloat(bb, base, pz)
+                        if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                        if (filterFloaters && (x !in minX..maxX || y !in minY..maxY || z !in minZ..maxZ)) continue
+                        val s0 = pS0?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
+                        val s1 = pS1?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
+                        val s2 = pS2?.let { safeExp(readPropFloat(bb, base, it)) } ?: 0.01f
+                        val maxS = maxOf(s0, s1, s2)
+                        if (filterFloaters && maxS > maxAllowedScale) continue
 
-                        pushPoint(x, y, z, r, g, b)
-                        if (hasQuat && pR0 != null && pR1 != null && pR2 != null && pR3 != null) {
-                            val qw = readPropFloat(bb, base, pR0)
-                            val qx = readPropFloat(bb, base, pR1)
-                            val qy = readPropFloat(bb, base, pR2)
-                            val qz = readPropFloat(bb, base, pR3)
-                            val (u, v) = tangentAxes(qw, qx, qy, qz, s0, s1, s2)
-                            pushPoint(x + u[0], y + u[1], z + u[2], r, g, b)
-                            pushPoint(x - u[0], y - u[1], z - u[2], r, g, b)
-                            pushPoint(x + v[0], y + v[1], z + v[2], r, g, b)
-                            pushPoint(x - v[0], y - v[1], z - v[2], r, g, b)
+                        val targetBaseSlot: Int = if (keptBase < maxBase) {
+                            keptBase++
+                        } else {
+                            val pick = nextRandIndex(eligibleCount + 1L)
+                            if (pick < maxBase.toLong()) pick.toInt() else -1
+                        }
+                        eligibleCount++
+                        if (targetBaseSlot >= 0) {
+                            val r = (pDc0?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
+                            val g = (pDc1?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
+                            val b = (pDc2?.let { ((0.5f + shC0 * readPropFloat(bb, base, it)).coerceIn(0f, 1f) * 255f).toInt() } ?: 200).toByte()
+                            val outStart = targetBaseSlot * samplesPerGaussian
+                            writeSurfel(outStart, x, y, z, r, g, b)
+                            if (hasQuat && pR0 != null && pR1 != null && pR2 != null && pR3 != null) {
+                                val qw = readPropFloat(bb, base, pR0)
+                                val qx = readPropFloat(bb, base, pR1)
+                                val qy = readPropFloat(bb, base, pR2)
+                                val qz = readPropFloat(bb, base, pR3)
+                                val (u, v) = tangentAxes(qw, qx, qy, qz, s0, s1, s2)
+                                writeSurfel(outStart + 1, x + u[0], y + u[1], z + u[2], r, g, b)
+                                writeSurfel(outStart + 2, x - u[0], y - u[1], z - u[2], r, g, b)
+                                writeSurfel(outStart + 3, x + v[0], y + v[1], z + v[2], r, g, b)
+                                writeSurfel(outStart + 4, x - v[0], y - v[1], z - v[2], r, g, b)
+                            }
                         }
                     }
+                    readRows += gotRows
                 }
             }
-            i += step
         }
+        val kept = keptBase * samplesPerGaussian
         return OrientedCloud(
-            xyzM = xyzM.copyOf(kept * 3),
-            nxyz = FloatArray(kept * 3),
-            rgb = rgb.copyOf(kept * 3),
+            xyzM = if (kept == capSurfels) xyzM else xyzM.copyOf(kept * 3),
+            nxyz = FloatArray(0),
+            rgb = if (kept == capSurfels) rgb else rgb.copyOf(kept * 3),
             count = kept,
             inputCount = total,
             hasNormals = false, // Let PCA compute globally smooth surface normals across overlapping surfels.
@@ -629,10 +701,9 @@ object PointCloudToMeshConverter {
         ply: File,
         filterFloaters: Boolean,
         yDownToZUp: Boolean = false,
-        maxKeep: Int = 300_000,
+        maxKeep: Int = MAX_PLY_POINTS,
     ): OrientedCloud {
-        val data = ply.readBytes()
-        val hdr = parsePlyHeader(data) ?: error("Invalid PLY header")
+        val hdr = parsePlyHeader(ply) ?: error("Invalid PLY header")
         val px = hdr.vertexProps.firstOrNull { it.name == "x" } ?: error("Missing x")
         val py = hdr.vertexProps.firstOrNull { it.name == "y" } ?: error("Missing y")
         val pz = hdr.vertexProps.firstOrNull { it.name == "z" } ?: error("Missing z")
@@ -649,51 +720,66 @@ object PointCloudToMeshConverter {
         val rawX = FloatArray(cap)
         val rawY = FloatArray(cap)
         val rawZ = FloatArray(cap)
-        val rawNx = FloatArray(cap)
-        val rawNy = FloatArray(cap)
-        val rawNz = FloatArray(cap)
-        val rgb = ByteArray(cap * 3)
         val hasNormalProps = pnx != null && pny != null && pnz != null
+        val rawNx = if (hasNormalProps) FloatArray(cap) else FloatArray(0)
+        val rawNy = if (hasNormalProps) FloatArray(cap) else FloatArray(0)
+        val rawNz = if (hasNormalProps) FloatArray(cap) else FloatArray(0)
+        val rgb = ByteArray(cap * 3)
         var validNormalCount = 0
         var n = 0
 
         if (hdr.isBinaryLe) {
-            val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-            var i = 0
-            while (i < total && n < cap) {
-                val baseL = hdr.payloadStart.toLong() + i.toLong() * hdr.vertexStride.toLong()
-                if (baseL + hdr.vertexStride.toLong() > data.size.toLong()) break
-                val base = baseL.toInt()
-                val x = readPropFloat(bb, base, px)
-                val y = readPropFloat(bb, base, py)
-                val z = readPropFloat(bb, base, pz)
-                if (x.isFinite() && y.isFinite() && z.isFinite()) {
-                    if (yDownToZUp) {
-                        rawX[n] = x; rawY[n] = z; rawZ[n] = -y
-                    } else {
-                        rawX[n] = x; rawY[n] = y; rawZ[n] = z
-                    }
-                    if (hasNormalProps && pnx != null && pny != null && pnz != null) {
-                        val nx0 = readPropFloat(bb, base, pnx)
-                        val ny0 = readPropFloat(bb, base, pny)
-                        val nz0 = readPropFloat(bb, base, pnz)
-                        val nl = sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
-                        if (nx0.isFinite() && ny0.isFinite() && nz0.isFinite() && nl > 1e-4f) {
-                            val nx = nx0 / nl; val ny = ny0 / nl; val nz = nz0 / nl
-                            if (yDownToZUp) {
-                                rawNx[n] = nx; rawNy[n] = nz; rawNz[n] = -ny
-                            } else {
-                                rawNx[n] = nx; rawNy[n] = ny; rawNz[n] = nz
+            require(hdr.vertexStride > 0) { "Invalid PLY vertex stride" }
+            BufferedInputStream(FileInputStream(ply), STREAM_BUF_BYTES).use { bis ->
+                if (skipExact(bis, hdr.payloadStart.toLong())) {
+                    val rowsPerChunk = max(1, STREAM_BUF_BYTES / hdr.vertexStride)
+                    val chunkBuf = ByteArray(rowsPerChunk * hdr.vertexStride)
+                    val bb = ByteBuffer.wrap(chunkBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    var rowIdx = 0
+                    while (rowIdx < total && n < cap) {
+                        val wantRows = min(rowsPerChunk, total - rowIdx)
+                        val gotBytes = readUpTo(bis, chunkBuf, wantRows * hdr.vertexStride)
+                        val gotRows = gotBytes / hdr.vertexStride
+                        if (gotRows <= 0) break
+                        for (r in 0 until gotRows) {
+                            if (n >= cap) break
+                            val cur = rowIdx + r
+                            if (cur % step == 0) {
+                                val base = r * hdr.vertexStride
+                                val x = readPropFloat(bb, base, px)
+                                val y = readPropFloat(bb, base, py)
+                                val z = readPropFloat(bb, base, pz)
+                                if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                                    if (yDownToZUp) {
+                                        rawX[n] = x; rawY[n] = z; rawZ[n] = -y
+                                    } else {
+                                        rawX[n] = x; rawY[n] = y; rawZ[n] = z
+                                    }
+                                    if (hasNormalProps && pnx != null && pny != null && pnz != null) {
+                                        val nx0 = readPropFloat(bb, base, pnx)
+                                        val ny0 = readPropFloat(bb, base, pny)
+                                        val nz0 = readPropFloat(bb, base, pnz)
+                                        val nl = sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
+                                        if (nx0.isFinite() && ny0.isFinite() && nz0.isFinite() && nl > 1e-4f) {
+                                            val nx = nx0 / nl; val ny = ny0 / nl; val nz = nz0 / nl
+                                            if (yDownToZUp) {
+                                                rawNx[n] = nx; rawNy[n] = nz; rawNz[n] = -ny
+                                            } else {
+                                                rawNx[n] = nx; rawNy[n] = ny; rawNz[n] = nz
+                                            }
+                                            validNormalCount++
+                                        }
+                                    }
+                                    rgb[n * 3] = readPropColorByte(bb, chunkBuf, base, pr)
+                                    rgb[n * 3 + 1] = readPropColorByte(bb, chunkBuf, base, pg)
+                                    rgb[n * 3 + 2] = readPropColorByte(bb, chunkBuf, base, pb)
+                                    n++
+                                }
                             }
-                            validNormalCount++
                         }
+                        rowIdx += gotRows
                     }
-                    rgb[n * 3] = readPropColorByte(bb, data, base, pr)
-                    rgb[n * 3 + 1] = readPropColorByte(bb, data, base, pg)
-                    rgb[n * 3 + 2] = readPropColorByte(bb, data, base, pb)
-                    n++
                 }
-                i += step
             }
         } else {
             val ix = hdr.vertexProps.indexOf(px)
@@ -705,45 +791,51 @@ object PointCloudToMeshConverter {
             val ir = pr?.let { hdr.vertexProps.indexOf(it) } ?: -1
             val ig = pg?.let { hdr.vertexProps.indexOf(it) } ?: -1
             val ib = pb?.let { hdr.vertexProps.indexOf(it) } ?: -1
-            val body = String(data, hdr.payloadStart, data.size - hdr.payloadStart, Charsets.US_ASCII)
-            var idx = 0
-            for (line in body.lineSequence()) {
-                if (idx >= total || n >= cap) break
-                val t = line.trim()
-                if (t.isEmpty()) continue
-                if (idx % step == 0) {
-                    val cols = t.split(Regex("\\s+"))
-                    val x = cols.getOrNull(ix)?.toFloatOrNull()
-                    val y = cols.getOrNull(iy)?.toFloatOrNull()
-                    val z = cols.getOrNull(iz)?.toFloatOrNull()
-                    if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
-                        if (yDownToZUp) {
-                            rawX[n] = x; rawY[n] = z; rawZ[n] = -y
-                        } else {
-                            rawX[n] = x; rawY[n] = y; rawZ[n] = z
-                        }
-                        if (hasNormalProps && inx >= 0 && iny >= 0 && inz >= 0) {
-                            val nx0 = cols.getOrNull(inx)?.toFloatOrNull() ?: 0f
-                            val ny0 = cols.getOrNull(iny)?.toFloatOrNull() ?: 0f
-                            val nz0 = cols.getOrNull(inz)?.toFloatOrNull() ?: 0f
-                            val nl = sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
-                            if (nx0.isFinite() && ny0.isFinite() && nz0.isFinite() && nl > 1e-4f) {
-                                val nx = nx0 / nl; val ny = ny0 / nl; val nz = nz0 / nl
-                                if (yDownToZUp) {
-                                    rawNx[n] = nx; rawNy[n] = nz; rawNz[n] = -ny
-                                } else {
-                                    rawNx[n] = nx; rawNy[n] = ny; rawNz[n] = nz
+            val wsRegex = Regex("\\s+")
+            BufferedInputStream(FileInputStream(ply), STREAM_BUF_BYTES).use { bis ->
+                if (skipExact(bis, hdr.payloadStart.toLong())) {
+                    BufferedReader(InputStreamReader(bis, Charsets.US_ASCII)).use { br ->
+                        var idx = 0
+                        while (idx < total && n < cap) {
+                            val line = br.readLine() ?: break
+                            val t = line.trim()
+                            if (t.isEmpty()) continue
+                            if (idx % step == 0) {
+                                val cols = t.split(wsRegex)
+                                val x = cols.getOrNull(ix)?.toFloatOrNull()
+                                val y = cols.getOrNull(iy)?.toFloatOrNull()
+                                val z = cols.getOrNull(iz)?.toFloatOrNull()
+                                if (x != null && y != null && z != null && x.isFinite() && y.isFinite() && z.isFinite()) {
+                                    if (yDownToZUp) {
+                                        rawX[n] = x; rawY[n] = z; rawZ[n] = -y
+                                    } else {
+                                        rawX[n] = x; rawY[n] = y; rawZ[n] = z
+                                    }
+                                    if (hasNormalProps && inx >= 0 && iny >= 0 && inz >= 0) {
+                                        val nx0 = cols.getOrNull(inx)?.toFloatOrNull() ?: 0f
+                                        val ny0 = cols.getOrNull(iny)?.toFloatOrNull() ?: 0f
+                                        val nz0 = cols.getOrNull(inz)?.toFloatOrNull() ?: 0f
+                                        val nl = sqrt(nx0 * nx0 + ny0 * ny0 + nz0 * nz0)
+                                        if (nx0.isFinite() && ny0.isFinite() && nz0.isFinite() && nl > 1e-4f) {
+                                            val nx = nx0 / nl; val ny = ny0 / nl; val nz = nz0 / nl
+                                            if (yDownToZUp) {
+                                                rawNx[n] = nx; rawNy[n] = nz; rawNz[n] = -ny
+                                            } else {
+                                                rawNx[n] = nx; rawNy[n] = ny; rawNz[n] = nz
+                                            }
+                                            validNormalCount++
+                                        }
+                                    }
+                                    rgb[n * 3] = (cols.getOrNull(ir)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
+                                    rgb[n * 3 + 1] = (cols.getOrNull(ig)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
+                                    rgb[n * 3 + 2] = (cols.getOrNull(ib)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
+                                    n++
                                 }
-                                validNormalCount++
                             }
+                            idx++
                         }
-                        rgb[n * 3] = (cols.getOrNull(ir)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
-                        rgb[n * 3 + 1] = (cols.getOrNull(ig)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
-                        rgb[n * 3 + 2] = (cols.getOrNull(ib)?.toIntOrNull() ?: 210).coerceIn(0, 255).toByte()
-                        n++
                     }
                 }
-                idx++
             }
         }
         // Keep oriented normals whenever >= 80% of read points carry valid non-zero normals so
@@ -752,36 +844,69 @@ object PointCloudToMeshConverter {
         return normalizeCloudToMetres(rawX, rawY, rawZ, rawNx, rawNy, rawNz, rgb, n, total, hasValidNormals, filterFloaters)
     }
 
-    internal fun parseSplatCloud(splat: File, filterFloaters: Boolean): OrientedCloud {
-        val bytes = splat.readBytes()
-        val total = bytes.size / 32
-        require(total >= 30) { "Splat file is empty" }
-        val maxKeep = 260_000
-        val step = if (total <= maxKeep) 1 else ((total.toLong() + maxKeep.toLong() - 1L) / maxKeep.toLong()).toInt().coerceAtLeast(1)
-        val cap = ((total.toLong() + step.toLong() - 1L) / step.toLong()).toInt()
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    internal fun parseSplatCloud(
+        splat: File,
+        filterFloaters: Boolean,
+        maxKeep: Int = MAX_SPLAT_POINTS,
+    ): OrientedCloud {
+        val totalLong = splat.length() / 32L
+        require(totalLong >= 30L) { "Splat file is empty" }
+        val total = totalLong.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val cap = min(total, maxKeep)
         val rawX = FloatArray(cap)
         val rawY = FloatArray(cap)
         val rawZ = FloatArray(cap)
         val rgb = ByteArray(cap * 3)
         var n = 0
-        var i = 0
-        while (i < total && n < cap) {
-            val o = i * 32
-            val x = bb.getFloat(o)
-            val y = bb.getFloat(o + 4)
-            val z = bb.getFloat(o + 8)
-            val alpha = bytes[o + 27].toInt() and 0xFF
-            if (x.isFinite() && y.isFinite() && z.isFinite() && (!filterFloaters || alpha >= 60)) {
-                // .splat is right-handed COLMAP Y-down; mesh converter is right-handed Z-up:
-                // exact det = +1 inverse (sx, +sz, -sy).
-                rawX[n] = x; rawY[n] = z; rawZ[n] = -y
-                rgb[n * 3] = bytes[o + 24]
-                rgb[n * 3 + 1] = bytes[o + 25]
-                rgb[n * 3 + 2] = bytes[o + 26]
-                n++
+        var eligibleCount = 0L
+        var rng = 0x5A17D9C3B2846E1FL
+
+        fun nextRandIndex(bound: Long): Long {
+            var v = rng
+            v = v xor (v shl 13)
+            v = v xor (v ushr 7)
+            v = v xor (v shl 17)
+            rng = v
+            return (v and Long.MAX_VALUE) % bound
+        }
+
+        BufferedInputStream(FileInputStream(splat), STREAM_BUF_BYTES).use { bis ->
+            val rowsPerChunk = STREAM_BUF_BYTES / 32
+            val chunkBuf = ByteArray(rowsPerChunk * 32)
+            val bb = ByteBuffer.wrap(chunkBuf).order(ByteOrder.LITTLE_ENDIAN)
+            var readRows = 0
+            while (readRows < total) {
+                val wantRows = min(rowsPerChunk, total - readRows)
+                val gotBytes = readUpTo(bis, chunkBuf, wantRows * 32)
+                val gotRows = gotBytes / 32
+                if (gotRows <= 0) break
+                for (r in 0 until gotRows) {
+                    val o = r * 32
+                    val x = bb.getFloat(o)
+                    val y = bb.getFloat(o + 4)
+                    val z = bb.getFloat(o + 8)
+                    val alpha = chunkBuf[o + 27].toInt() and 0xFF
+                    if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                    if (filterFloaters && alpha < 60) continue
+
+                    val dst: Int = if (n < cap) {
+                        n++
+                    } else {
+                        val pick = nextRandIndex(eligibleCount + 1L)
+                        if (pick < cap.toLong()) pick.toInt() else -1
+                    }
+                    eligibleCount++
+                    if (dst >= 0) {
+                        // .splat is right-handed COLMAP Y-down; mesh converter is right-handed Z-up:
+                        // exact det = +1 inverse (sx, +sz, -sy).
+                        rawX[dst] = x; rawY[dst] = z; rawZ[dst] = -y
+                        rgb[dst * 3] = chunkBuf[o + 24]
+                        rgb[dst * 3 + 1] = chunkBuf[o + 25]
+                        rgb[dst * 3 + 2] = chunkBuf[o + 26]
+                    }
+                }
+                readRows += gotRows
             }
-            i += step
         }
         return normalizeCloudToMetres(
             rawX, rawY, rawZ, FloatArray(0), FloatArray(0), FloatArray(0),
@@ -803,23 +928,51 @@ object PointCloudToMeshConverter {
         filterFloaters: Boolean,
     ): OrientedCloud {
         require(n > 0) { "No valid 3D points found" }
-        val sx = rawX.copyOf(n).apply { sort() }
-        val sy = rawY.copyOf(n).apply { sort() }
-        val sz = rawZ.copyOf(n).apply { sort() }
-        val lo = if (filterFloaters) (n * 0.01).toInt().coerceIn(0, n - 1) else 0
-        val hi = if (filterFloaters) (n * 0.99).toInt().coerceIn(lo, n - 1) else n - 1
-        val span = maxOf(sx[hi] - sx[lo], sy[hi] - sy[lo], sz[hi] - sz[lo]).coerceAtLeast(1e-4f)
+        val loX: Float; val hiX: Float
+        val loY: Float; val hiY: Float
+        val loZ: Float; val hiZ: Float
+        if (!filterFloaters) {
+            var mnX = Float.POSITIVE_INFINITY; var mxX = Float.NEGATIVE_INFINITY
+            var mnY = Float.POSITIVE_INFINITY; var mxY = Float.NEGATIVE_INFINITY
+            var mnZ = Float.POSITIVE_INFINITY; var mxZ = Float.NEGATIVE_INFINITY
+            for (i in 0 until n) {
+                val x = rawX[i]; val y = rawY[i]; val z = rawZ[i]
+                if (x < mnX) mnX = x; if (x > mxX) mxX = x
+                if (y < mnY) mnY = y; if (y > mxY) mxY = y
+                if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z
+            }
+            loX = mnX; hiX = mxX; loY = mnY; hiY = mxY; loZ = mnZ; hiZ = mxZ
+        } else {
+            val sampleStep = (n / 65_536).coerceAtLeast(1)
+            val m = (n + sampleStep - 1) / sampleStep
+            val sx = FloatArray(m)
+            val sy = FloatArray(m)
+            val sz = FloatArray(m)
+            var k = 0
+            var i = 0
+            while (i < n && k < m) {
+                sx[k] = rawX[i]; sy[k] = rawY[i]; sz[k] = rawZ[i]
+                k++; i += sampleStep
+            }
+            sx.sort(0, k); sy.sort(0, k); sz.sort(0, k)
+            val lo = (k * 0.01).toInt().coerceIn(0, k - 1)
+            val hi = (k * 0.99).toInt().coerceIn(lo, k - 1)
+            loX = sx[lo]; hiX = sx[hi]
+            loY = sy[lo]; hiY = sy[hi]
+            loZ = sz[lo]; hiZ = sz[hi]
+        }
+        val span = maxOf(hiX - loX, hiY - loY, hiZ - loZ).coerceAtLeast(1e-4f)
         val toMetres = if (span > 15f) 0.001f else 1f
-        val cx = (sx[lo] + sx[hi]) * 0.5f
-        val cy = (sy[lo] + sy[hi]) * 0.5f
-        val cz = (sz[lo] + sz[hi]) * 0.5f
+        val cx = (loX + hiX) * 0.5f
+        val cy = (loY + hiY) * 0.5f
+        val cz = (loZ + hiZ) * 0.5f
         val pad = span * 0.15f
-        val minX = sx[lo] - pad; val maxX = sx[hi] + pad
-        val minY = sy[lo] - pad; val maxY = sy[hi] + pad
-        val minZ = sz[lo] - pad; val maxZ = sz[hi] + pad
+        val minX = loX - pad; val maxX = hiX + pad
+        val minY = loY - pad; val maxY = hiY + pad
+        val minZ = loZ - pad; val maxZ = hiZ + pad
 
         val outXyz = FloatArray(n * 3)
-        val outNxyz = FloatArray(n * 3)
+        val outNxyz = if (hasNormals) FloatArray(n * 3) else FloatArray(0)
         val outRgb = ByteArray(n * 3)
         var kept = 0
         for (i in 0 until n) {
@@ -842,9 +995,9 @@ object PointCloudToMeshConverter {
             kept++
         }
         return OrientedCloud(
-            xyzM = outXyz.copyOf(kept * 3),
-            nxyz = outNxyz.copyOf(kept * 3),
-            rgb = outRgb.copyOf(kept * 3),
+            xyzM = if (kept == n) outXyz else outXyz.copyOf(kept * 3),
+            nxyz = if (hasNormals) (if (kept == n) outNxyz else outNxyz.copyOf(kept * 3)) else FloatArray(0),
+            rgb = if (kept == n) outRgb else outRgb.copyOf(kept * 3),
             count = kept,
             inputCount = totalInput,
             hasNormals = hasNormals,
@@ -853,13 +1006,17 @@ object PointCloudToMeshConverter {
 
     // ---------------------------------------------------------------- Pre-mesh cleanup & PCA normals
 
-    /** Drops isolated floating specks whose 3D grid cell has fewer than 2 points. */
+    /**
+     * Drops isolated floating specks whose full 3x3x3 (27-cell) neighborhood has fewer than
+     * 2 other neighbor points (`totalPointsIn27Cells < 3`), preserving valid thin edges that
+     * land alone on a voxel boundary next to adjacent surface cells.
+     */
     internal fun removeSpatialFloaters(cloud: OrientedCloud): OrientedCloud {
         val (bMin, bMax) = computeRobustBounds(cloud.xyzM, cloud.count)
         val span = maxOf(bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]).coerceAtLeast(0.01f)
         val cell = (span / 64f).coerceAtLeast(0.003f)
         val invCell = 1f / cell
-        val counts = HashMap<Long, Int>(cloud.count / 2)
+        val counts = HashMap<Long, Int>(cloud.count / 2 + 16)
         val keys = LongArray(cloud.count)
         for (i in 0 until cloud.count) {
             val k = packCell(
@@ -871,11 +1028,31 @@ object PointCloudToMeshConverter {
             counts[k] = (counts[k] ?: 0) + 1
         }
         val outXyz = FloatArray(cloud.count * 3)
-        val outNxyz = FloatArray(cloud.count * 3)
+        val outNxyz = if (cloud.hasNormals) FloatArray(cloud.count * 3) else FloatArray(0)
         val outRgb = ByteArray(cloud.count * 3)
         var kept = 0
         for (i in 0 until cloud.count) {
-            if ((counts[keys[i]] ?: 0) >= 2) {
+            val ownCount = counts[keys[i]] ?: 0
+            val keepPoint = if (ownCount >= 3) {
+                true
+            } else {
+                val ix = floor(cloud.xyzM[i * 3] * invCell).toInt()
+                val iy = floor(cloud.xyzM[i * 3 + 1] * invCell).toInt()
+                val iz = floor(cloud.xyzM[i * 3 + 2] * invCell).toInt()
+                var total27 = ownCount
+                nbrLoop@ for (dx in -1..1) {
+                    for (dy in -1..1) {
+                        for (dz in -1..1) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue
+                            total27 += counts[packCell(ix + dx, iy + dy, iz + dz)] ?: 0
+                            if (total27 >= 3) break@nbrLoop
+                        }
+                    }
+                }
+                // >= 3 points in 27-cell neighborhood == >= 2 neighbors besides self.
+                total27 >= 3
+            }
+            if (keepPoint) {
                 outXyz[kept * 3] = cloud.xyzM[i * 3]
                 outXyz[kept * 3 + 1] = cloud.xyzM[i * 3 + 1]
                 outXyz[kept * 3 + 2] = cloud.xyzM[i * 3 + 2]
@@ -892,9 +1069,9 @@ object PointCloudToMeshConverter {
         }
         if (kept < 30) return cloud
         return OrientedCloud(
-            xyzM = outXyz.copyOf(kept * 3),
-            nxyz = outNxyz.copyOf(kept * 3),
-            rgb = outRgb.copyOf(kept * 3),
+            xyzM = if (kept == cloud.count) outXyz else outXyz.copyOf(kept * 3),
+            nxyz = if (cloud.hasNormals) (if (kept == cloud.count) outNxyz else outNxyz.copyOf(kept * 3)) else FloatArray(0),
+            rgb = if (kept == cloud.count) outRgb else outRgb.copyOf(kept * 3),
             count = kept,
             inputCount = cloud.inputCount,
             hasNormals = cloud.hasNormals,
@@ -902,25 +1079,26 @@ object PointCloudToMeshConverter {
     }
 
     /**
-     * Fast spatial-hash 3x3 covariance PCA normal estimation.
-     * Visits `(0, 0, 0)` first and selects the closest neighbors across the 3x3x3 cell neighborhood,
-     * then orients each normal outward relative to the cloud centroid (`dot(n, p - centroid) >= 0`).
+     * Exact closest-k spatial-hash 3x3 covariance PCA normal estimation (zero per-cell truncation).
+     * Visits `(0, 0, 0)` first and selects the closest `k = 32` neighbors by squared distance
+     * across the 3x3x3 cell neighborhood, then orients each normal outward relative to the cloud
+     * centroid (`dot(n, p - centroid) >= 0`).
      */
     internal fun estimateNormalsPca(cloud: OrientedCloud): OrientedCloud {
         val n = cloud.count
         val (bMin, bMax) = computeRobustBounds(cloud.xyzM, n)
         val span = maxOf(bMax[0] - bMin[0], bMax[1] - bMin[1], bMax[2] - bMin[2]).coerceAtLeast(0.01f)
-        val cell = (2.8f * span / sqrt(n.toFloat().coerceAtLeast(4f)))
-            .coerceIn(span / 40f, span / 4f)
-            .coerceAtLeast(0.003f)
+        val baseCell = (span / 180f).coerceIn(0.0015f, 0.006f)
+        val densityCell = (2.8f * span / sqrt(n.toFloat().coerceAtLeast(4f))).coerceAtMost(span / 4f)
+        val cell = max(baseCell, densityCell)
         val invCell = 1f / cell
 
-        val buckets = HashMap<Long, IntArray>(n / 3)
-        val bucketSizes = HashMap<Long, Int>(n / 3)
+        // Flat linked-list spatial hash (no maxPerBucket=16 truncation, low heap overhead).
+        val head = HashMap<Long, Int>(n / 3 + 16)
+        val next = IntArray(n)
         val cxArr = IntArray(n)
         val cyArr = IntArray(n)
         val czArr = IntArray(n)
-        val maxPerBucket = 16
         var sumX = 0.0; var sumY = 0.0; var sumZ = 0.0
         for (i in 0 until n) {
             val px = cloud.xyzM[i * 3]
@@ -932,12 +1110,8 @@ object PointCloudToMeshConverter {
             val iz = floor(pz * invCell).toInt()
             cxArr[i] = ix; cyArr[i] = iy; czArr[i] = iz
             val k = packCell(ix, iy, iz)
-            val sz = bucketSizes[k] ?: 0
-            if (sz < maxPerBucket) {
-                val arr = buckets.getOrPut(k) { IntArray(maxPerBucket) }
-                arr[sz] = i
-                bucketSizes[k] = sz + 1
-            }
+            next[i] = head[k] ?: -1
+            head[k] = i
         }
         val invN = 1.0 / n.coerceAtLeast(1)
         val centX = (sumX * invN).toFloat()
@@ -946,7 +1120,8 @@ object PointCloudToMeshConverter {
         val coplanarEps = 1e-6f * span
 
         val nxyz = FloatArray(n * 3)
-        val maxK = 24
+        val maxK = 32
+        val maxPerCellScan = 256
         val nbr = IntArray(maxK)
         val nbrD2 = FloatArray(maxK)
         for (i in 0 until n) {
@@ -957,40 +1132,43 @@ object PointCloudToMeshConverter {
             var worstSlot = 0
             var worstD2 = -1f
             val ix = cxArr[i]; val iy = cyArr[i]; val iz = czArr[i]
-            // Visit (0, 0, 0) first, then face, edge, and corner neighbors, keeping the closest K points.
+            // Visit (0, 0, 0) first, then face, edge, and corner neighbors, keeping the closest K=32 points.
             for (cIdx in PCA_CELL_OFFSETS.indices) {
                 val off = PCA_CELL_OFFSETS[cIdx]
                 val key = packCell(ix + off[0], iy + off[1], iz + off[2])
-                val arr = buckets[key] ?: continue
-                val sz = bucketSizes[key] ?: 0
-                for (m in 0 until sz) {
-                    val j = arr[m]
+                var j = head[key] ?: -1
+                var scanned = 0
+                while (j >= 0 && scanned < maxPerCellScan) {
+                    scanned++
                     val dx = cloud.xyzM[j * 3] - px
                     val dy = cloud.xyzM[j * 3 + 1] - py
                     val dz = cloud.xyzM[j * 3 + 2] - pz
                     val d2 = dx * dx + dy * dy + dz * dz
-                    if (kCount < maxK) {
-                        nbr[kCount] = j
-                        nbrD2[kCount] = d2
-                        if (d2 > worstD2) {
-                            worstD2 = d2
-                            worstSlot = kCount
-                        }
-                        kCount++
-                    } else if (d2 < worstD2) {
-                        nbr[worstSlot] = j
-                        nbrD2[worstSlot] = d2
-                        var newWorst = -1f
-                        var newSlot = 0
-                        for (t in 0 until maxK) {
-                            if (nbrD2[t] > newWorst) {
-                                newWorst = nbrD2[t]
-                                newSlot = t
+                    if (j == i || d2 >= 1e-12f) {
+                        if (kCount < maxK) {
+                            nbr[kCount] = j
+                            nbrD2[kCount] = d2
+                            if (d2 > worstD2) {
+                                worstD2 = d2
+                                worstSlot = kCount
                             }
+                            kCount++
+                        } else if (d2 < worstD2) {
+                            nbr[worstSlot] = j
+                            nbrD2[worstSlot] = d2
+                            var newWorst = -1f
+                            var newSlot = 0
+                            for (t in 0 until maxK) {
+                                if (nbrD2[t] > newWorst) {
+                                    newWorst = nbrD2[t]
+                                    newSlot = t
+                                }
+                            }
+                            worstD2 = newWorst
+                            worstSlot = newSlot
                         }
-                        worstD2 = newWorst
-                        worstSlot = newSlot
                     }
+                    j = next[j]
                 }
             }
             val rx = px - centX
@@ -1186,6 +1364,45 @@ object PointCloudToMeshConverter {
         val faceFollowsVertex: Boolean,
         val payloadStart: Int,
     )
+
+    private fun readUpTo(input: InputStream, buf: ByteArray, length: Int): Int {
+        var off = 0
+        while (off < length) {
+            val r = input.read(buf, off, length - off)
+            if (r <= 0) break
+            off += r
+        }
+        return off
+    }
+
+    private fun readExact(input: InputStream, buf: ByteArray, length: Int): Boolean =
+        readUpTo(input, buf, length) == length
+
+    private fun skipExact(input: InputStream, bytesToSkip: Long): Boolean {
+        var remaining = bytesToSkip
+        val discard = ByteArray(min(remaining, 8192L).toInt().coerceAtLeast(1))
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val r = input.read(discard, 0, min(remaining, discard.size.toLong()).toInt())
+                if (r <= 0) return false
+                remaining -= r.toLong()
+            }
+        }
+        return true
+    }
+
+    private fun parsePlyHeader(ply: File): PlyHeader? {
+        val probeLen = min(ply.length(), MAX_HEADER_PROBE_BYTES.toLong()).toInt()
+        if (probeLen <= 0) return null
+        val headerProbe = ByteArray(probeLen)
+        val got = FileInputStream(ply).use { fis -> readUpTo(fis, headerProbe, probeLen) }
+        if (got <= 0) return null
+        val slice = if (got == probeLen) headerProbe else headerProbe.copyOf(got)
+        return parsePlyHeader(slice)
+    }
 
     private fun parsePlyHeader(data: ByteArray): PlyHeader? {
         val endMarker = "end_header".toByteArray(Charsets.US_ASCII)

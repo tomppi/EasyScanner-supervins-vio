@@ -45,6 +45,7 @@ class VioSurfaceLaserCalibrator {
         val binFill: FloatArray = FloatArray(0),
         val azimuthSpanDeg: Double = 0.0,
         val deskMadMm: Double = Double.NaN,
+        val laserPaused: Boolean = false,
     )
 
     /** Lightweight per-frame diagnostic snapshot logged at 1 Hz during board-free plane refit. */
@@ -90,6 +91,7 @@ class VioSurfaceLaserCalibrator {
         val rejectReason: String = "idle",
         val azimuthSpanDeg: Double = 0.0,
         val deskMadMm: Double = Double.NaN,
+        val laserPaused: Boolean = false,
     )
 
     private data class WorldPlane(
@@ -177,6 +179,7 @@ class VioSurfaceLaserCalibrator {
 
     // Persistent fused full-desk world surface plane & support landmarks across the entire sweep.
     private var cachedSurface: WorldPlane? = null
+    private var refitOverlayFrameCounter = 0
     private val cachedSupportX = DoubleArray(MAX_SUPPORT_CACHE)
     private val cachedSupportY = DoubleArray(MAX_SUPPORT_CACHE)
     private val cachedSupportZ = DoubleArray(MAX_SUPPORT_CACHE)
@@ -197,6 +200,7 @@ class VioSurfaceLaserCalibrator {
         lastSolveReason = "idle"
         surfMadCount = 0
         surfMadCursor = 0
+        refitOverlayFrameCounter = 0
         clearSurfaceCache()
         lastStatus = Status(
             surfaceDetected = false,
@@ -231,6 +235,7 @@ class VioSurfaceLaserCalibrator {
         poseWorldToCam: RigidPose,
         wideCam: StereoLaserTriangulator.CameraModel,
         vioRebootEpoch: Int = 0,
+        laserPaused: Boolean = false,
     ): RefitOverlay {
         if (lastRebootEpoch >= 0 && vioRebootEpoch != lastRebootEpoch) {
             clearSurfaceCache()
@@ -249,18 +254,23 @@ class VioSurfaceLaserCalibrator {
         val nAnc = loopAnchorPointsM.size / 3
         // Evaluate flat surface read-only (never wiping cachedSurface from the 30 Hz overlay path)
         // using BOTH live SuperVINS landmarks and saved LighterGlue virtual-anchor 3D marks.
+        // Once cachedSurface exists, refresh the read-only 280-iter RANSAC every 3rd frame (10 Hz)
+        // instead of re-solving at 30 Hz on top of `feed()`.
         var activeSurf = cachedSurface
         if (nLm + nAnc >= MIN_CACHE_VERIFY_LANDMARKS && txMm.isFinite() && tyMm.isFinite() && tzMm.isFinite()) {
-            val cap = min(MAX_FRONT_POINTS, nLm + nAnc)
-            val fxW = DoubleArray(cap)
-            val fyW = DoubleArray(cap)
-            val fzW = DoubleArray(cap)
-            val nFront = collectFrontPoints(
-                worldLandmarksM, loopAnchorPointsM, r, txMm, tyMm, tzMm, fxW, fyW, fzW,
-            )
-            activeSurf = resolveSurfacePlane(
-                fxW, fyW, fzW, nFront, camWx, camWy, camWz, mutateCache = false,
-            )
+            val shouldResolve = (activeSurf == null) || ((refitOverlayFrameCounter++ % 3) == 0)
+            if (shouldResolve) {
+                val cap = min(MAX_FRONT_POINTS, nLm + nAnc)
+                val fxW = DoubleArray(cap)
+                val fyW = DoubleArray(cap)
+                val fzW = DoubleArray(cap)
+                val nFront = collectFrontPoints(
+                    worldLandmarksM, loopAnchorPointsM, r, txMm, tyMm, tzMm, fxW, fyW, fzW,
+                )
+                activeSurf = resolveSurfacePlane(
+                    fxW, fyW, fzW, nFront, camWx, camWy, camWz, mutateCache = false,
+                )
+            }
         } else if (nLm + nAnc < MIN_CACHE_VERIFY_LANDMARKS) {
             activeSurf = null
         }
@@ -325,6 +335,7 @@ class VioSurfaceLaserCalibrator {
             rejectReason = lastDiag.rejectReason,
             azimuthSpanDeg = st.azimuthSpanDeg,
             deskMadMm = st.deskMadMm,
+            laserPaused = laserPaused,
         )
         lastOverlay = ov
         return ov
@@ -571,17 +582,21 @@ class VioSurfaceLaserCalibrator {
 
         // Intersect undistorted Wide laser rays with Π_c, retaining only points supported by nearby
         // VIO inlier landmarks / LighterGlue anchors on that surface so edge spillovers never pollute.
-        val step = max(1, wideCount / MAX_RAYS_PER_FRAME)
+        val maxFrameRays = MAX_RAYS_PER_FRAME
+        val sampleCount = min(wideCount, maxFrameRays)
         val norm = DoubleArray(2)
         val supportR2 = SUPPORT_RADIUS_MM * SUPPORT_RADIUS_MM
-        val maxFrameRays = MAX_RAYS_PER_FRAME
-        val fRx = FloatArray(maxFrameRays)
-        val fRy = FloatArray(maxFrameRays)
-        val fPts = FloatArray(maxFrameRays * 3)
-        val fZs = DoubleArray(maxFrameRays)
+        val fRx = FloatArray(sampleCount)
+        val fRy = FloatArray(sampleCount)
+        val fPts = FloatArray(sampleCount * 3)
+        val fZs = DoubleArray(sampleCount)
         var added = 0
-        var i = 0
-        while (i < wideCount && added < maxFrameRays) {
+        for (s in 0 until sampleCount) {
+            val i = if (wideCount <= maxFrameRays || sampleCount <= 1) {
+                s
+            } else {
+                ((s.toLong() * (wideCount - 1)) / (sampleCount - 1)).toInt()
+            }
             val u = widePx[wideOffset + i * 2].toDouble()
             val v = widePx[wideOffset + i * 2 + 1].toDouble()
             if (u.isFinite() && v.isFinite()) {
@@ -614,7 +629,6 @@ class VioSurfaceLaserCalibrator {
                     }
                 }
             }
-            i += step
         }
 
         if (loopSettleCountdown > 0) {
@@ -1140,10 +1154,18 @@ class VioSurfaceLaserCalibrator {
         }
 
         val fusedSurf = cachedSurface
-        val xs = DoubleArray(maxRays)
-        val ys = DoubleArray(maxRays)
-        val zs = DoubleArray(maxRays)
-        val rayCell = IntArray(maxRays)
+        // Bound total solved rays to MAX_TOTAL_POINTS by evenly striding per frame only when a
+        // full multi-azimuth sweep exceeds MAX_TOTAL_POINTS, keeping every solve within ~2-5 ms.
+        val perFrameRayCap = if (maxRays > MAX_TOTAL_POINTS) {
+            max(8, MAX_TOTAL_POINTS / max(1, nStoredFrames))
+        } else {
+            MAX_RAYS_PER_FRAME
+        }
+        val allocCap = min(maxRays, nStoredFrames * perFrameRayCap)
+        val xs = DoubleArray(allocCap)
+        val ys = DoubleArray(allocCap)
+        val zs = DoubleArray(allocCap)
+        val rayCell = IntArray(allocCap)
         val rayBinCount = IntArray(numBins)
         val cellRayCount = IntArray(numBins * AZ_QUADRANTS)
         val azList = DoubleArray(nStoredFrames)
@@ -1151,11 +1173,11 @@ class VioSurfaceLaserCalibrator {
 
         // Camera-frame desk ray buffers for direct 3-DoF world-desk MLE polish & verification.
         // Every frame (active or pre-loop-shift) contributes in drift-invariant camera coordinates!
-        val deskRx = DoubleArray(maxRays)
-        val deskRy = DoubleArray(maxRays)
-        val deskA = DoubleArray(maxRays)
-        val deskDc = DoubleArray(maxRays)
-        val deskCell = IntArray(maxRays)
+        val deskRx = DoubleArray(allocCap)
+        val deskRy = DoubleArray(allocCap)
+        val deskA = DoubleArray(allocCap)
+        val deskDc = DoubleArray(allocCap)
+        val deskCell = IntArray(allocCap)
         var nDeskRays = 0
         var nDeskFrames = 0
 
@@ -1183,7 +1205,14 @@ class VioSurfaceLaserCalibrator {
                 }
                 if (ncz.isFinite() && dcMm.isFinite() && abs(ncz) >= MIN_SURFACE_VIEW_COS) {
                     var frameDeskAdded = 0
-                    for (k in f.rx.indices) {
+                    val fRays = f.rx.size
+                    val useRays = min(fRays, perFrameRayCap)
+                    for (s in 0 until useRays) {
+                        val k = if (fRays <= perFrameRayCap || useRays <= 1) {
+                            s
+                        } else {
+                            ((s.toLong() * (fRays - 1)) / (useRays - 1)).toInt()
+                        }
                         val rx = f.rx[k].toDouble()
                         val ry = f.ry[k].toDouble()
                         val denom = ncx * rx + ncy * ry + ncz
@@ -1242,7 +1271,8 @@ class VioSurfaceLaserCalibrator {
             cellBalanceW[k] = 1.0 / cnt.toDouble()
         }
 
-        var bestInliers = 0
+        val ransacStep = max(1, total / RANSAC_EVAL_CAP)
+        var bestRansacScore = 0
         var bestNx = 0.0; var bestNy = 0.0; var bestNz = 0.0; var bestD = 0.0
         var rng = 0x5DEECE66DL xor total.toLong()
         fun nextInt(bound: Int): Int {
@@ -1267,12 +1297,21 @@ class VioSurfaceLaserCalibrator {
             }
             if (!isPhysicallyPlausible(nx, ny, d)) continue
             var cnt = 0
-            for (k in 0 until total) {
+            var k = 0
+            while (k < total) {
                 if (abs(nx * xs[k] + ny * ys[k] + nz * zs[k] + d) <= LASER_INLIER_MM) cnt++
+                k += ransacStep
             }
-            if (cnt > bestInliers) {
-                bestInliers = cnt
+            if (cnt > bestRansacScore) {
+                bestRansacScore = cnt
                 bestNx = nx; bestNy = ny; bestNz = nz; bestD = d
+            }
+        }
+
+        var bestInliers = 0
+        if (bestRansacScore > 0) {
+            for (k in 0 until total) {
+                if (abs(bestNx * xs[k] + bestNy * ys[k] + bestNz * zs[k] + bestD) <= LASER_INLIER_MM) bestInliers++
             }
         }
 
@@ -1972,7 +2011,9 @@ class VioSurfaceLaserCalibrator {
 
         // Ray-surface intersection & 2D (depth-bin x azimuth-quadrant) laser plane solver gates
         private const val MIN_LASER_PX = 10
-        private const val MAX_RAYS_PER_FRAME = 24
+        internal const val MAX_RAYS_PER_FRAME = 64
+        internal const val MAX_TOTAL_POINTS = 3072
+        private const val RANSAC_EVAL_CAP = 1280
         private const val MIN_ADDED_PER_FRAME = 5
         private const val MIN_SURFACE_VIEW_COS = 0.35 // <= ~69 deg from surface normal
         private const val MIN_RAY_SURFACE_COS = 0.30
@@ -1981,7 +2022,7 @@ class VioSurfaceLaserCalibrator {
         internal const val BIN_WIDTH_MM = 20.0
         private const val AZ_QUADRANTS = 4
         private const val MAX_FRAMES_PER_CELL = 2
-        private const val BIN_FILL_TARGET_PTS = 36
+        private const val BIN_FILL_TARGET_PTS = 96
         private const val LOOP_SETTLE_FRAMES = 8
         private const val MIN_FRAMES_TO_LOCK = 6
         private const val MIN_POINTS_TO_LOCK = 120
@@ -1993,7 +2034,7 @@ class VioSurfaceLaserCalibrator {
         private const val MIN_LASER_INLIERS = 75
         private const val MIN_LASER_INLIER_FRAC = 0.55
         private const val MAX_LOCK_MAD_MM = 3.5
-        private const val REFINE_EVERY_FRAMES = 3
+        private const val REFINE_EVERY_FRAMES = 6
         private const val MIN_BASELINE_MM = 38.0
         private const val MAX_BASELINE_MM = 450.0
         private const val MIN_MAJOR_AXIS_NORMAL = 0.85

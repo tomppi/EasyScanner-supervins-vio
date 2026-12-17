@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <atomic>
 #include <mutex>
@@ -96,6 +97,28 @@ std::atomic<bool> g_lg_ready{false};
 std::atomic<bool> g_lg_qnn_ready{false};
 std::atomic<int> g_lg_max_kp{DEFAULT_MAX_KP};
 LGEngine* g_lg = nullptr;
+
+// Atomic priority hint (`g_vio_vis_npu_busy`): set by live `vio-vis` around its
+// RaCo -> XFeatDesc -> LighterGlue chain so background callers (`vio-loop`, Global BA,
+// PatchMap) yield cleanly instead of jumping onto Hexagon HTP during microsecond gaps
+// between stages. A condvar wakes waiting callers immediately when `vio-vis` clears the
+// busy flag, capped at a single bounded 35 ms budget (no duplicate spin-sleeps).
+constexpr int kMaxNpuBusyWaitMs = 35;
+std::atomic<int> g_vio_vis_npu_busy{0};
+std::mutex g_npu_busy_mtx;
+std::condition_variable g_npu_busy_cv;
+
+void waitForVioVisNpuIdle(int maxWaitMs) {
+  if (maxWaitMs <= 0 || g_vio_vis_npu_busy.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+  std::unique_lock<std::mutex> blk(g_npu_busy_mtx);
+  g_npu_busy_cv.wait_until(blk, deadline, [] {
+    return g_vio_vis_npu_busy.load(std::memory_order_acquire) == 0 ||
+           !g_lg_ready.load(std::memory_order_acquire);
+  });
+}
 
 std::string nameOf(const TfLiteTensor* t) {
   const char* n = TfLiteTensorName(t);
@@ -662,6 +685,19 @@ int matchPrimaryLocked(LGEngine* e,
   }
   return count;
 }
+
+int waitMatchScoredInternal(const float* kp0, const float* desc0, int n0,
+                            const float* kp1, const float* desc1, int n1,
+                            float scoreThresh, int* pairs, float* outScores,
+                            int maxPairs, int maxWaitMs) {
+  if (!g_lg_ready.load(std::memory_order_acquire)) return -2;
+  waitForVioVisNpuIdle(maxWaitMs);
+  std::lock_guard<std::mutex> lck(g_lg_mtx);
+  if (!g_lg || !g_lg->ready) return -2;
+  return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
+                            scoreThresh, pairs, outScores, maxPairs,
+                            /*updateVioStats=*/false);
+}
 }  // namespace
 
 extern "C" int sp_lightglue_match(const float* kp0, const float* desc0, int n0,
@@ -693,21 +729,16 @@ extern "C" int sp_lightglue_try_match_scored(const float* kp0, const float* desc
 }
 
 // Blocking single-instance LighterGlue call (QNN-HTP W8A16 ~6.7 ms/pair on Fold5):
-// yields briefly while live `vio-vis` is running RaCo -> XFeatDesc -> LighterGlue on HTP so
-// background callers (PersistentVioMap relock, SplatLock, Global BA) never cause HTP queue spikes.
+// yields with a single bounded wait (<= 35 ms, waking immediately on condvar) while live
+// `vio-vis` is running RaCo -> XFeatDesc -> LighterGlue on HTP so background callers
+// (PersistentVioMap relock, SplatLock, Global BA, vio-loop) never cause HTP queue spikes.
 extern "C" int sp_lightglue_wait_match_scored(const float* kp0, const float* desc0, int n0,
                                               const float* kp1, const float* desc1, int n1,
                                               float scoreThresh, int* pairs, float* outScores,
                                               int maxPairs) {
-  if (!g_lg_ready.load(std::memory_order_acquire)) return -2;
-  for (int w = 0; w < 20 && sp_npu_vio_vis_is_busy() != 0; ++w) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  std::lock_guard<std::mutex> lck(g_lg_mtx);
-  if (!g_lg || !g_lg->ready) return -2;
-  return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
-                            scoreThresh, pairs, outScores, maxPairs,
-                            /*updateVioStats=*/false);
+  return waitMatchScoredInternal(
+      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs,
+      kMaxNpuBusyWaitMs);
 }
 
 extern "C" float sp_lightglue_last_avg_score() {
@@ -723,34 +754,41 @@ extern "C" void sp_lightglue_set_loop_threshold(float v) {
 }
 
 extern "C" void sp_lightglue_close() {
-  std::lock_guard<std::mutex> lck(g_lg_mtx);
-  g_lg_ready.store(false, std::memory_order_release);
-  g_lg_qnn_ready.store(false, std::memory_order_release);
-  g_lg_max_kp.store(DEFAULT_MAX_KP, std::memory_order_release);
-  if (!g_lg) return;
-  auto* e = g_lg; g_lg = nullptr;
-  if (e->interp) TfLiteInterpreterDelete(e->interp);
-  if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
-  if (e->model) TfLiteModelDelete(e->model);
-  delete e;
+  {
+    std::lock_guard<std::mutex> lck(g_lg_mtx);
+    g_lg_ready.store(false, std::memory_order_release);
+    g_lg_qnn_ready.store(false, std::memory_order_release);
+    g_lg_max_kp.store(DEFAULT_MAX_KP, std::memory_order_release);
+    if (g_lg) {
+      auto* e = g_lg; g_lg = nullptr;
+      if (e->interp) TfLiteInterpreterDelete(e->interp);
+      if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
+      if (e->model) TfLiteModelDelete(e->model);
+      delete e;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> blk(g_npu_busy_mtx);
+  }
+  g_npu_busy_cv.notify_all();
 }
 
 // ---------------------------------------------------------------------------
 // Unified single-instance LighterGlue API for loop closure, Global BA,
 // PatchMap, and 2-World SplatLock: all callers share the ONE primary Hexagon
 // QNN-HTP W8A16 `g_lg` interpreter. No second CPU interpreter is ever allocated.
-//
-// Atomic priority hint (`g_vio_vis_npu_busy`): set by live `vio-vis` around its
-// RaCo -> XFeatDesc pair so background `vio-loop` yields briefly instead of
-// jumping onto Hexagon HTP during the 0.2 ms gap between RaCo and XFeatDesc
-// (which previously caused 25-75 ms XFeatDesc HTP queue spikes).
 // ---------------------------------------------------------------------------
-namespace {
-std::atomic<int> g_vio_vis_npu_busy{0};
-}  // namespace
-
 extern "C" void sp_npu_vio_vis_set_busy(int busy) {
-  g_vio_vis_npu_busy.store(busy ? 1 : 0, std::memory_order_release);
+  if (busy) {
+    g_vio_vis_npu_busy.store(1, std::memory_order_release);
+    return;
+  }
+  if (g_vio_vis_npu_busy.load(std::memory_order_acquire) == 0) return;
+  {
+    std::lock_guard<std::mutex> blk(g_npu_busy_mtx);
+    g_vio_vis_npu_busy.store(0, std::memory_order_release);
+  }
+  g_npu_busy_cv.notify_all();
 }
 
 extern "C" int sp_npu_vio_vis_is_busy() {
@@ -776,12 +814,10 @@ extern "C" int sp_loop_lightglue_match_scored(const float* kp0, const float* des
                                               const float* kp1, const float* desc1, int n1,
                                               float scoreThresh, int* pairs, float* outScores,
                                               int maxPairs) {
-  // Bounded 40 ms lock-free yield while live `vio-vis` is running RaCo -> XFeatDesc on HTP.
-  for (int w = 0; w < 20 && g_vio_vis_npu_busy.load(std::memory_order_acquire) != 0; ++w) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  const int r = sp_lightglue_wait_match_scored(
-      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs);
+  // Single bounded wait (<= kMaxNpuBusyWaitMs) via waitMatchScoredInternal; never double-waits.
+  const int r = waitMatchScoredInternal(
+      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs,
+      kMaxNpuBusyWaitMs);
   return (r < 0) ? 0 : r;
 }
 

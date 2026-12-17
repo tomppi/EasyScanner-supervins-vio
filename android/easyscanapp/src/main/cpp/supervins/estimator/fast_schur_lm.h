@@ -3,12 +3,18 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "parameters.h"
+#include "../../cpu_topology.h"
 #include "../utility/tic_toc.h"
 #include "../utility/utility.h"
 #include "../factor/imu_factor.h"
@@ -20,7 +26,7 @@
 #endif
 
 /**
- * Dedicated zero-allocation, single-threaded Eigen Levenberg-Marquardt + exact 1x1 scalar Schur
+ * Dedicated zero-allocation, parallel Eigen Levenberg-Marquardt + exact 1x1 scalar Schur
  * complement solver for SuperVINS's sliding-window optimization.
  *
  * Solves the EXACT same nonlinear least-squares objective, robust Huber/Cauchy IRLS weighting
@@ -29,18 +35,25 @@
  *  - Ceres Problem heap build / preprocess / teardown overhead (~8.4 ms/frame)
  *  - Ceres SchurEliminator<-1,-1,-1> dynamic malloc+LLT per 1x1 feature, scalar Naive loops,
  *    and per-cell mutex locks (~9.5 ms/frame)
- *  - Redundant per-factor quaternion->matrix conversions across 11 shared window poses
+ *  - Redundant per-factor quaternion->matrix conversions across shared window poses
  *  - Per-call 15x15 LLT/inverse recomputation in IMUFactor and heap allocs in MarginalizationFactor
  */
 class FastSchurLmSolver {
   public:
-    static constexpr int kMaxFrames = WINDOW_SIZE + 1;   // 11
+    static constexpr int kMaxFrames = WINDOW_SIZE + 1;   // 16
     static constexpr int kMaxCams = 2;
-    static constexpr int kMaxFDim = kMaxFrames * (6 + 9) + kMaxCams * 6 + 1;  // 178
+    static constexpr int kMaxFDim = kMaxFrames * (6 + 9) + kMaxCams * 6 + 1;  // 253
+    static constexpr int kMaxFeatureBlocks = kMaxFrames + kMaxCams + 1;       // 19
+    static constexpr int kMaxFeatureVals = kMaxFrames * 6 + kMaxCams * 6 + 1; // 109
+    static constexpr int kMaxThreads = 4;                // calling thread + 3 persistent BIG workers
+    static constexpr int kMaxWorkers = kMaxThreads - 1;  // 3
+    static constexpr int kParallelFeatThreshold = 48;
+    static constexpr int kParallelSplatThreshold = 64;
 
     struct Options {
         int max_iterations = 10;
         double max_time_sec = 0.045;
+        int num_threads = kMaxThreads;
         double initial_lambda = 1e-6;
         double min_lambda = 1e-12;
         double max_lambda = 1e10;
@@ -86,24 +99,36 @@ class FastSchurLmSolver {
         int num_eff_params = 0;
         int e_blocks = 0;
         int f_blocks = 0;
+        int threads_used = 1;
         TermType term = TERM_NO_CONVERGENCE;
     };
 
     FastSchurLmSolver() {
-        features_.reserve(1536);
-        mono_obs_.reserve(8192);
-        st2_obs_.reserve(6144);
-        st1_obs_.reserve(2048);
-        laser_host_.reserve(192);
-        laser_cross_.reserve(192);
-        splat_obs_.reserve(384);
+        features_.reserve(2048);
+        mono_obs_.reserve(16384);
+        st2_obs_.reserve(12288);
+        st1_obs_.reserve(3072);
+        laser_host_.reserve(1024);
+        laser_cross_.reserve(1024);
+        splat_obs_.reserve(1024);
         imu_factors_.reserve(kMaxFrames);
         bias_cont_factors_.reserve(kMaxFrames);
         zupt_pose_factors_.reserve(kMaxFrames);
         zupt_vel_factors_.reserve(kMaxFrames);
-        schur_buf_.reserve(1536);
-        inv_d_buf_.reserve(1536);
+        schur_buf_.reserve(2048);
+        inv_d_buf_.reserve(2048);
+        const unsigned hw = std::thread::hardware_concurrency();
+        pool_spin_enabled_ = (hw >= static_cast<unsigned>(kMaxThreads));
     }
+
+    ~FastSchurLmSolver() {
+        shutdownWorkers();
+    }
+
+    FastSchurLmSolver(const FastSchurLmSolver &) = delete;
+    FastSchurLmSolver &operator=(const FastSchurLmSolver &) = delete;
+    FastSchurLmSolver(FastSchurLmSolver &&) = delete;
+    FastSchurLmSolver &operator=(FastSchurLmSolver &&) = delete;
 
     void reset(int n_frames, int n_cams, bool use_imu, bool est_ex, bool est_td) {
         n_frames_ = std::max(1, std::min(kMaxFrames, n_frames));
@@ -145,6 +170,7 @@ class FastSchurLmSolver {
             off += 6;
             ++f_blocks_;
         }
+        pose_end_ = off;
         if (use_imu_) {
             for (int i = 0; i < n_frames_; ++i) {
                 off_sb_[i] = off;
@@ -152,6 +178,7 @@ class FastSchurLmSolver {
                 ++f_blocks_;
             }
         }
+        tail_start_ = off;
         if (est_ex_) {
             for (int c = 0; c < n_cams_; ++c) {
                 off_ex_[c] = off;
@@ -454,7 +481,8 @@ class FastSchurLmSolver {
         bool triggs_tripped = false;
         use_triggs_loss_ = triggs_enabled && (opt.triggs_start_iter <= 0);
 
-        // 1) Precompute constant marginalization prior Hessian H_marg_act = J_act^T J_act ONCE.
+        // 1) Precompute constant marginalization prior Hessian H_marg_act = J_act^T J_act ONCE,
+        //    size solver scratch buffers, and configure the persistent parallel worker pool.
         TicToc t_pre;
         prepareMarginalization();
         H_ff_.resize(nf_, nf_);
@@ -467,6 +495,34 @@ class FastSchurLmSolver {
         schur_buf_.resize(ne);
         inv_d_buf_.resize(ne);
         trial_state_.inv_dep.resize(ne);
+
+        const int req_threads = std::clamp(opt.num_threads, 1, kMaxThreads);
+        const bool want_parallel = (req_threads > 1) &&
+            (ne >= kParallelFeatThreshold || static_cast<int>(splat_obs_.size()) >= kParallelSplatThreshold);
+        active_threads_ = want_parallel ? req_threads : 1;
+        sum.threads_used = active_threads_;
+        if (active_threads_ > 1) {
+            ensureWorkers(active_threads_ - 1);
+            prepareParallelPlan(active_threads_);
+            for (int w = 0; w < active_threads_ - 1; ++w) {
+                if (worker_scratch_[w].H_ff.rows() != nf_ || worker_scratch_[w].H_ff.cols() != nf_) {
+                    worker_scratch_[w].H_ff.resize(nf_, nf_);
+                }
+                if (worker_scratch_[w].b_f.size() != nf_) {
+                    worker_scratch_[w].b_f.resize(nf_);
+                }
+            }
+        }
+        struct BatchSpinGuard {
+            std::atomic<bool> &flag;
+            bool active;
+            BatchSpinGuard(std::atomic<bool> &f, bool a) : flag(f), active(a) {
+                if (active) flag.store(true, std::memory_order_release);
+            }
+            ~BatchSpinGuard() {
+                if (active) flag.store(false, std::memory_order_release);
+            }
+        } batch_guard(pool_in_batch_, active_threads_ > 1);
         sum.pre_ms = t_pre.toc();
 
         // 2) Initial cost + normal equations at state_.
@@ -664,7 +720,7 @@ class FastSchurLmSolver {
      * equivalent to Estimator::optimization()'s MarginalizationInfo path, while eliminating:
      *  - ~400 heap factor / ResidualBlockInfo / MatrixXd / unordered_map allocations per keyframe
      *  - The O((m_f + m_p + n)^2) dense matrix A (eliminating each dropped feature on the fly via 1x1 Schur)
-     *  - Redundant 11-pose kinematics & 15x15 IMU LLT/inv recomputation
+     *  - Redundant window-pose kinematics & 15x15 IMU LLT/inv recomputation
      *  - 76x76 SelfAdjointEigenSolver (replaced by ~8x faster pivoted LDLT with exact fallback)
      *
      * Must be called right after vector2double() on the same frame that was just populated into
@@ -1246,9 +1302,9 @@ class FastSchurLmSolver {
             const double be_inv = b_e * inv_d;
 
             // Gather touched blocks in strictly ascending offset order: Pose[0..W], Ex[0], Ex[1], Td.
-            int blk_off[14];
-            int blk_sz[14];
-            double vals[80];
+            int blk_off[kMaxFeatureBlocks];
+            int blk_sz[kMaxFeatureBlocks];
+            double vals[kMaxFeatureVals];
             int nb = 0, vpos = 0;
             for (int p = 0; p < n_frames_; ++p) {
                 if (pose_mask & (1u << p)) {
@@ -1656,9 +1712,24 @@ class FastSchurLmSolver {
         double h_ee = 0.0;
         double b_e = 0.0;
         uint8_t n_blocks = 0;
-        int16_t blk_off[14];
-        uint8_t blk_sz[14];
-        double h_ef_vals[80];
+        int16_t blk_off[kMaxFeatureBlocks];
+        uint8_t blk_sz[kMaxFeatureBlocks];
+        double h_ef_vals[kMaxFeatureVals];
+    };
+
+    struct alignas(64) WorkerScratch {
+        Eigen::MatrixXd H_ff;
+        Eigen::VectorXd b_f;
+        double cost2 = 0.0;
+        bool ok = true;
+    };
+
+    enum class TaskKind : int {
+        NONE = 0,
+        EVAL_COST,
+        EVAL_FULL,
+        SCHUR_ELIM,
+        BACK_SUB
     };
 
     // Exact HuberLoss(delta) rho_0 and IRLS weight w = rho_1 (cost-only path).
@@ -1777,32 +1848,344 @@ class FastSchurLmSolver {
             m(0) * p.y() - m(1) * p.x());
     }
 
-    // Accumulate w * (Ja^T * Jb) into the upper triangle of H_ff_.
-    inline void addUpper6x6Self(int off, const Eigen::Matrix<double, 2, 6> &J, double w) {
+    // Accumulate w * (Ja^T * Jb) into the upper triangle of target H matrix.
+    static inline void addUpper6x6Self(Eigen::MatrixXd &H_dst, int off,
+                                       const Eigen::Matrix<double, 2, 6> &J, double w) {
         const Eigen::Matrix<double, 2, 6> wJ = w * J;
         for (int c = 0; c < 6; ++c) {
             for (int r = 0; r <= c; ++r) {
-                H_ff_(off + r, off + c) += J(0, r) * wJ(0, c) + J(1, r) * wJ(1, c);
+                H_dst(off + r, off + c) += J(0, r) * wJ(0, c) + J(1, r) * wJ(1, c);
             }
         }
     }
 
-    inline void addUpper6x6Cross(int off_a, const Eigen::Matrix<double, 2, 6> &Ja,
-                                 int off_b, const Eigen::Matrix<double, 2, 6> &Jb, double w) {
+    static inline void addUpper6x6Cross(Eigen::MatrixXd &H_dst, int off_a,
+                                        const Eigen::Matrix<double, 2, 6> &Ja,
+                                        int off_b, const Eigen::Matrix<double, 2, 6> &Jb, double w) {
         if (off_a < off_b) {
-            H_ff_.block<6, 6>(off_a, off_b).noalias() += (w * Ja.transpose()) * Jb;
+            H_dst.block<6, 6>(off_a, off_b).noalias() += (w * Ja.transpose()) * Jb;
         } else {
-            H_ff_.block<6, 6>(off_b, off_a).noalias() += (w * Jb.transpose()) * Ja;
+            H_dst.block<6, 6>(off_b, off_a).noalias() += (w * Jb.transpose()) * Ja;
         }
     }
 
-    inline void addUpper6x1Cross(int off_a, const Eigen::Matrix<double, 2, 6> &Ja,
-                                 int off_b, const Eigen::Vector2d &jb, double w) {
+    static inline void addUpper6x1Cross(Eigen::MatrixXd &H_dst, int off_a,
+                                        const Eigen::Matrix<double, 2, 6> &Ja,
+                                        int off_b, const Eigen::Vector2d &jb, double w) {
         // off_td_ is always > off_pose_ / off_ex_, but keep branch-safe anyway.
         if (off_a < off_b) {
-            H_ff_.block<6, 1>(off_a, off_b).noalias() += Ja.transpose() * (w * jb);
+            H_dst.block<6, 1>(off_a, off_b).noalias() += Ja.transpose() * (w * jb);
         } else {
-            H_ff_.block<1, 6>(off_b, off_a).noalias() += (w * jb.transpose()) * Ja;
+            H_dst.block<1, 6>(off_b, off_a).noalias() += (w * jb.transpose()) * Ja;
+        }
+    }
+
+    static inline void cpuRelax() {
+#if defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        asm volatile("pause" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void ensureWorkers(int needed_workers) {
+        const int target = std::clamp(needed_workers, 0, kMaxWorkers);
+        const uint64_t init_ep = pool_epoch_;
+        while (static_cast<int>(pool_workers_.size()) < target) {
+            const int w_idx = static_cast<int>(pool_workers_.size());
+            pool_workers_.emplace_back([this, w_idx, init_ep]() { workerLoop(w_idx, init_ep); });
+        }
+    }
+
+    void shutdownWorkers() {
+        if (pool_workers_.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            pool_stop_ = true;
+            pool_stop_atomic_.store(true, std::memory_order_release);
+            pool_in_batch_.store(false, std::memory_order_release);
+        }
+        pool_cv_.notify_all();
+        for (auto &t : pool_workers_) {
+            if (t.joinable()) t.join();
+        }
+        pool_workers_.clear();
+    }
+
+    void prepareParallelPlan(int n_threads) {
+        const int ne = static_cast<int>(features_.size());
+        f_slice_[0] = 0;
+        if (ne == 0 || n_threads <= 1) {
+            for (int t = 1; t <= n_threads; ++t) f_slice_[t] = ne;
+        } else {
+            uint64_t total_w = 0;
+            for (int f = 0; f < ne; ++f) {
+                const auto &fb = features_[f];
+                total_w += 1u + (fb.mono_end - fb.mono_begin) + (fb.st2_end - fb.st2_begin)
+                         + (fb.st1_idx >= 0 ? 1u : 0u)
+                         + (fb.laser_host_idx >= 0 ? 1u : 0u)
+                         + (fb.laser_cross_idx >= 0 ? 1u : 0u);
+            }
+            uint64_t cum = 0;
+            int f_cur = 0;
+            for (int t = 1; t < n_threads; ++t) {
+                const uint64_t target = (total_w * static_cast<uint64_t>(t)) / static_cast<uint64_t>(n_threads);
+                while (f_cur < ne && cum < target) {
+                    const auto &fb = features_[f_cur];
+                    cum += 1u + (fb.mono_end - fb.mono_begin) + (fb.st2_end - fb.st2_begin)
+                         + (fb.st1_idx >= 0 ? 1u : 0u)
+                         + (fb.laser_host_idx >= 0 ? 1u : 0u)
+                         + (fb.laser_cross_idx >= 0 ? 1u : 0u);
+                    ++f_cur;
+                }
+                f_slice_[t] = f_cur;
+            }
+            f_slice_[n_threads] = ne;
+        }
+        for (int t = 0; t <= n_threads; ++t) schur_slice_[t] = f_slice_[t];
+
+        const int ns = static_cast<int>(splat_obs_.size());
+        for (int t = 0; t <= n_threads; ++t) {
+            s_slice_[t] = (ns * t) / n_threads;
+        }
+    }
+
+    void updateSchurPlan(int n_threads) {
+        const int ne = static_cast<int>(features_.size());
+        schur_slice_[0] = 0;
+        if (ne == 0 || n_threads <= 1) {
+            for (int t = 1; t <= n_threads; ++t) schur_slice_[t] = ne;
+            return;
+        }
+        uint64_t total_w = 0;
+        for (int f = 0; f < ne; ++f) {
+            const uint64_t nb = schur_buf_[f].n_blocks;
+            total_w += 1u + (nb * (nb + 1u)) / 2u;
+        }
+        uint64_t cum = 0;
+        int f_cur = 0;
+        for (int t = 1; t < n_threads; ++t) {
+            const uint64_t target = (total_w * static_cast<uint64_t>(t)) / static_cast<uint64_t>(n_threads);
+            while (f_cur < ne && cum < target) {
+                const uint64_t nb = schur_buf_[f_cur].n_blocks;
+                cum += 1u + (nb * (nb + 1u)) / 2u;
+                ++f_cur;
+            }
+            schur_slice_[t] = f_cur;
+        }
+        schur_slice_[n_threads] = ne;
+    }
+
+    void zeroVisHessian(Eigen::MatrixXd &H, Eigen::VectorXd &b) const {
+        if (pose_end_ > 0) {
+            b.head(pose_end_).setZero();
+            for (int c = 0; c < pose_end_; ++c) {
+                std::memset(&H(0, c), 0, static_cast<size_t>(c + 1) * sizeof(double));
+            }
+        }
+        const int tail_len = nf_ - tail_start_;
+        if (tail_len > 0) {
+            b.segment(tail_start_, tail_len).setZero();
+            for (int c = tail_start_; c < nf_; ++c) {
+                if (pose_end_ > 0) {
+                    std::memset(&H(0, c), 0, static_cast<size_t>(pose_end_) * sizeof(double));
+                }
+                const int diag_rows = c - tail_start_ + 1;
+                std::memset(&H(tail_start_, c), 0, static_cast<size_t>(diag_rows) * sizeof(double));
+            }
+        }
+    }
+
+    template <bool SubH>
+    void reduceVisHessian(Eigen::MatrixXd &dstH, Eigen::VectorXd &dstB,
+                          const Eigen::MatrixXd &srcH, const Eigen::VectorXd &srcB) const {
+        if (pose_end_ > 0) {
+            dstB.head(pose_end_) += srcB.head(pose_end_);
+            for (int c = 0; c < pose_end_; ++c) {
+                double *d = &dstH(0, c);
+                const double *s = &srcH(0, c);
+                if constexpr (SubH) {
+                    for (int r = 0; r <= c; ++r) d[r] -= s[r];
+                } else {
+                    for (int r = 0; r <= c; ++r) d[r] += s[r];
+                }
+            }
+        }
+        const int tail_len = nf_ - tail_start_;
+        if (tail_len > 0) {
+            dstB.segment(tail_start_, tail_len) += srcB.segment(tail_start_, tail_len);
+            for (int c = tail_start_; c < nf_; ++c) {
+                if (pose_end_ > 0) {
+                    double *d = &dstH(0, c);
+                    const double *s = &srcH(0, c);
+                    if constexpr (SubH) {
+                        for (int r = 0; r < pose_end_; ++r) d[r] -= s[r];
+                    } else {
+                        for (int r = 0; r < pose_end_; ++r) d[r] += s[r];
+                    }
+                }
+                double *d2 = &dstH(tail_start_, c);
+                const double *s2 = &srcH(tail_start_, c);
+                const int diag_rows = c - tail_start_ + 1;
+                if constexpr (SubH) {
+                    for (int r = 0; r < diag_rows; ++r) d2[r] -= s2[r];
+                } else {
+                    for (int r = 0; r < diag_rows; ++r) d2[r] += s2[r];
+                }
+            }
+        }
+    }
+
+    void workerLoop(int w_idx, uint64_t init_epoch) {
+#if defined(__linux__)
+        char tag[24];
+        std::snprintf(tag, sizeof(tag), "vio-schur-%d", w_idx);
+        bool pinned_gpu_laser = supervins::isGpuLaserOffloadActive();
+        supervins::pinCurrentThreadToCluster(supervins::vioBigCluster(pinned_gpu_laser), tag, -4);
+#endif
+        const int tid = w_idx + 1;
+        uint64_t seen_epoch = init_epoch;
+        for (;;) {
+            if (pool_stop_atomic_.load(std::memory_order_acquire)) break;
+
+            uint64_t word = 0;
+            bool got_work = false;
+            if (pool_spin_enabled_ && pool_in_batch_.load(std::memory_order_acquire)) {
+                for (int spin = 0; spin < 1024; ++spin) {
+                    if (pool_stop_atomic_.load(std::memory_order_acquire)) return;
+                    word = pool_dispatch_word_.load(std::memory_order_acquire);
+                    const uint64_t ep = word >> 4;
+                    if (ep != seen_epoch) {
+                        seen_epoch = ep;
+                        const int act = static_cast<int>(word & 0xFu);
+                        if (w_idx < act) {
+                            got_work = true;
+                            break;
+                        }
+                    }
+                    if (!pool_in_batch_.load(std::memory_order_relaxed)) break;
+                    cpuRelax();
+                }
+            }
+            if (!got_work) {
+                std::unique_lock<std::mutex> lk(pool_mtx_);
+                pool_cv_.wait(lk, [&]() {
+                    if (pool_stop_) return true;
+                    const uint64_t w = pool_dispatch_word_.load(std::memory_order_acquire);
+                    return (w >> 4) != seen_epoch;
+                });
+                if (pool_stop_) break;
+                word = pool_dispatch_word_.load(std::memory_order_acquire);
+                seen_epoch = word >> 4;
+                const int act = static_cast<int>(word & 0xFu);
+                if (w_idx >= act) continue;
+            }
+#if defined(__linux__)
+            const bool cur_gpu_laser = pool_gpu_laser_;
+            if (cur_gpu_laser != pinned_gpu_laser) {
+                pinned_gpu_laser = cur_gpu_laser;
+                supervins::pinCurrentThreadToCluster(supervins::vioBigCluster(pinned_gpu_laser), tag, -4);
+            }
+#endif
+            executeWorkerTask(pool_task_, tid);
+
+            if (pool_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dlk(pool_done_mtx_);
+                pool_done_cv_.notify_one();
+            }
+        }
+    }
+
+    void runParallelTask(TaskKind kind, int n_threads) {
+        const int n_workers = n_threads - 1;
+        pool_task_ = kind;
+        pool_gpu_laser_ = supervins::isGpuLaserOffloadActive();
+        pool_remaining_.store(n_workers, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            ++pool_epoch_;
+            const uint64_t word = (pool_epoch_ << 4) | static_cast<uint64_t>(n_workers & 0xF);
+            pool_dispatch_word_.store(word, std::memory_order_release);
+        }
+        pool_cv_.notify_all();
+
+        // Main thread executes slice 0 concurrently with workers 1..n_workers.
+        executeMainTask(kind);
+
+        if (pool_spin_enabled_) {
+            for (int spin = 0; spin < 512; ++spin) {
+                if (pool_remaining_.load(std::memory_order_acquire) == 0) return;
+                cpuRelax();
+            }
+        }
+        if (pool_remaining_.load(std::memory_order_acquire) > 0) {
+            std::unique_lock<std::mutex> dlk(pool_done_mtx_);
+            pool_done_cv_.wait(dlk, [&]() {
+                return pool_remaining_.load(std::memory_order_acquire) == 0;
+            });
+        }
+    }
+
+    void executeMainTask(TaskKind kind) {
+        switch (kind) {
+            case TaskKind::EVAL_COST: {
+                double c = 0.0;
+                bool ok = evalCostFeatureRange(*pool_state_, f_slice_[0], f_slice_[1], c);
+                if (ok) ok = evalCostSplatRange(*pool_state_, s_slice_[0], s_slice_[1], c);
+                main_task_cost2_ = c;
+                main_task_ok_ = ok;
+                break;
+            }
+            case TaskKind::EVAL_FULL: {
+                double c = 0.0;
+                bool ok = evalFullFeatureRange(*pool_state_, f_slice_[0], f_slice_[1], H_ff_, b_f_, c);
+                if (ok) ok = evalFullSplatRange(*pool_state_, s_slice_[0], s_slice_[1], H_ff_, b_f_, c);
+                main_task_cost2_ = c;
+                main_task_ok_ = ok;
+                break;
+            }
+            case TaskKind::SCHUR_ELIM:
+                schurElimRange(schur_slice_[0], schur_slice_[1], pool_mu_, S_, rhs_);
+                break;
+            case TaskKind::BACK_SUB:
+                backSubRange(f_slice_[0], f_slice_[1]);
+                break;
+            case TaskKind::NONE:
+                break;
+        }
+    }
+
+    void executeWorkerTask(TaskKind kind, int tid) {
+        WorkerScratch &ws = worker_scratch_[tid - 1];
+        switch (kind) {
+            case TaskKind::EVAL_COST: {
+                double c = 0.0;
+                bool ok = evalCostFeatureRange(*pool_state_, f_slice_[tid], f_slice_[tid + 1], c);
+                if (ok) ok = evalCostSplatRange(*pool_state_, s_slice_[tid], s_slice_[tid + 1], c);
+                ws.cost2 = c;
+                ws.ok = ok;
+                break;
+            }
+            case TaskKind::EVAL_FULL: {
+                zeroVisHessian(ws.H_ff, ws.b_f);
+                double c = 0.0;
+                bool ok = evalFullFeatureRange(*pool_state_, f_slice_[tid], f_slice_[tid + 1], ws.H_ff, ws.b_f, c);
+                if (ok) ok = evalFullSplatRange(*pool_state_, s_slice_[tid], s_slice_[tid + 1], ws.H_ff, ws.b_f, c);
+                ws.cost2 = c;
+                ws.ok = ok;
+                break;
+            }
+            case TaskKind::SCHUR_ELIM:
+                zeroVisHessian(ws.H_ff, ws.b_f);
+                schurElimRange(schur_slice_[tid], schur_slice_[tid + 1], pool_mu_, ws.H_ff, ws.b_f);
+                break;
+            case TaskKind::BACK_SUB:
+                backSubRange(f_slice_[tid], f_slice_[tid + 1]);
+                break;
+            case TaskKind::NONE:
+                break;
         }
     }
 
@@ -1921,66 +2304,9 @@ class FastSchurLmSolver {
         (void)n;
     }
 
-    bool evaluateCostOnly(const State &st, double &cost_out) {
-        buildKinematics(st, false);
-        double cost2 = 0.0;  // 2 * cost
-
-        // 1) Marginalization prior
-        if (marg_info_ && !marg_blocks_.empty()) {
-            computeMargDxAndResidual(st);
-            const double s = marg_r_.squaredNorm();
-            if (!std::isfinite(s)) return false;
-            cost2 += s;
-        }
-
-        // 2) Accel bias prior on SB[0].ba
-        if (has_accel_prior_ && use_imu_) {
-            const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
-            cost2 += r.squaredNorm();
-        }
-
-        // 3) IMU factors
-        for (const auto &im : imu_factors_) {
-            const Eigen::Vector3d Vi = st.SB[im.i].segment<3>(0);
-            const Eigen::Vector3d Bai = st.SB[im.i].segment<3>(3);
-            const Eigen::Vector3d Bgi = st.SB[im.i].segment<3>(6);
-            const Eigen::Vector3d Vj = st.SB[im.j].segment<3>(0);
-            const Eigen::Vector3d Baj = st.SB[im.j].segment<3>(3);
-            const Eigen::Vector3d Bgj = st.SB[im.j].segment<3>(6);
-            const Eigen::Matrix<double, 15, 1> raw = im.pi->evaluate(
-                st.P[im.i], st.Q[im.i], Vi, Bai, Bgi,
-                st.P[im.j], st.Q[im.j], Vj, Baj, Bgj);
-            const Eigen::Matrix<double, 15, 1> r = im.sqrt_info * raw;
-            const double s = r.squaredNorm();
-            if (!std::isfinite(s)) return false;
-            cost2 += s;
-        }
-
-        // 4) Bias continuity factors
-        for (const auto &bc : bias_cont_factors_) {
-            const Eigen::Vector3d r_ba = (st.SB[bc.j].segment<3>(3) - st.SB[bc.i].segment<3>(3)) * bc.inv_sig_ba;
-            const Eigen::Vector3d r_bg = (st.SB[bc.j].segment<3>(6) - st.SB[bc.i].segment<3>(6)) * bc.inv_sig_bg;
-            cost2 += r_ba.squaredNorm() + r_bg.squaredNorm();
-        }
-
-        // 5) ZUPT factors
-        for (const auto &zp : zupt_pose_factors_) {
-            const Eigen::Vector3d r = (st.P[zp.j] - st.P[zp.i]) * zp.inv_sig;
-            double rho0, w;
-            evalHuber(r.squaredNorm(), zp.huber_delta, rho0, w);
-            cost2 += rho0;
-        }
-        for (const auto &zv : zupt_vel_factors_) {
-            const Eigen::Vector3d r = st.SB[zv.k].segment<3>(0) * zv.inv_sig;
-            double rho0, w;
-            evalHuber(r.squaredNorm(), zv.huber_delta, rho0, w);
-            cost2 += rho0;
-        }
-
-        // 6) Visual + Laser factors (per feature)
-        const int ne = static_cast<int>(features_.size());
+    bool evalCostFeatureRange(const State &st, int f_beg, int f_end, double &cost2) const {
         const double td = st.td;
-        for (int f = 0; f < ne; ++f) {
+        for (int f = f_beg; f < f_end; ++f) {
             const auto &fb = features_[f];
             const double inv_dep = st.inv_dep[f];
             if (!std::isfinite(inv_dep) || std::fabs(inv_dep) < 1e-12) return false;
@@ -2064,9 +2390,12 @@ class FastSchurLmSolver {
                 cost2 += rho0;
             }
         }
+        return true;
+    }
 
-        // 7) 2-World Splat landmark reprojection factors
-        for (const auto &sp : splat_obs_) {
+    bool evalCostSplatRange(const State &st, int s_beg, int s_end, double &cost2) const {
+        for (int idx = s_beg; idx < s_end; ++idx) {
+            const auto &sp = splat_obs_[idx];
             const Eigen::Vector3d pts_imu = kin_.Rt[sp.w] * (sp.p_w - st.P[sp.w]);
             const Eigen::Vector3d pts_cam = kin_.rict[0] * (pts_imu - st.tic[0]);
             if (!pts_cam.allFinite() || pts_cam.z() <= 0.04) return false;
@@ -2078,17 +2407,673 @@ class FastSchurLmSolver {
             evalHuber(s, sp.huber_delta, rho0, w);
             cost2 += rho0;
         }
+        return true;
+    }
+
+    bool evaluateCostOnly(const State &st, double &cost_out) {
+        buildKinematics(st, false);
+
+        // 6 & 7) Visual + Laser + Splat factors accumulated first from 0.0 to avoid
+        //        floating-point swamping against large stiff IMU/prior cost terms.
+        double vis_cost2 = 0.0;
+        const int ne = static_cast<int>(features_.size());
+        const int ns = static_cast<int>(splat_obs_.size());
+        if (active_threads_ > 1) {
+            pool_state_ = &st;
+            runParallelTask(TaskKind::EVAL_COST, active_threads_);
+            if (!main_task_ok_) return false;
+            vis_cost2 = main_task_cost2_;
+            for (int w = 0; w < active_threads_ - 1; ++w) {
+                if (!worker_scratch_[w].ok) return false;
+                vis_cost2 += worker_scratch_[w].cost2;
+            }
+        } else {
+            if (!evalCostFeatureRange(st, 0, ne, vis_cost2)) return false;
+            if (!evalCostSplatRange(st, 0, ns, vis_cost2)) return false;
+        }
+
+        double cost2 = vis_cost2;  // 2 * cost
+
+        // 1) Marginalization prior
+        if (marg_info_ && !marg_blocks_.empty()) {
+            computeMargDxAndResidual(st);
+            const double s = marg_r_.squaredNorm();
+            if (!std::isfinite(s)) return false;
+            cost2 += s;
+        }
+
+        // 2) Accel bias prior on SB[0].ba
+        if (has_accel_prior_ && use_imu_) {
+            const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
+            cost2 += r.squaredNorm();
+        }
+
+        // 3) IMU factors
+        for (const auto &im : imu_factors_) {
+            const Eigen::Vector3d Vi = st.SB[im.i].segment<3>(0);
+            const Eigen::Vector3d Bai = st.SB[im.i].segment<3>(3);
+            const Eigen::Vector3d Bgi = st.SB[im.i].segment<3>(6);
+            const Eigen::Vector3d Vj = st.SB[im.j].segment<3>(0);
+            const Eigen::Vector3d Baj = st.SB[im.j].segment<3>(3);
+            const Eigen::Vector3d Bgj = st.SB[im.j].segment<3>(6);
+            const Eigen::Matrix<double, 15, 1> raw = im.pi->evaluate(
+                st.P[im.i], st.Q[im.i], Vi, Bai, Bgi,
+                st.P[im.j], st.Q[im.j], Vj, Baj, Bgj);
+            const Eigen::Matrix<double, 15, 1> r = im.sqrt_info * raw;
+            const double s = r.squaredNorm();
+            if (!std::isfinite(s)) return false;
+            cost2 += s;
+        }
+
+        // 4) Bias continuity factors
+        for (const auto &bc : bias_cont_factors_) {
+            const Eigen::Vector3d r_ba = (st.SB[bc.j].segment<3>(3) - st.SB[bc.i].segment<3>(3)) * bc.inv_sig_ba;
+            const Eigen::Vector3d r_bg = (st.SB[bc.j].segment<3>(6) - st.SB[bc.i].segment<3>(6)) * bc.inv_sig_bg;
+            cost2 += r_ba.squaredNorm() + r_bg.squaredNorm();
+        }
+
+        // 5) ZUPT factors
+        for (const auto &zp : zupt_pose_factors_) {
+            const Eigen::Vector3d r = (st.P[zp.j] - st.P[zp.i]) * zp.inv_sig;
+            double rho0, w;
+            evalHuber(r.squaredNorm(), zp.huber_delta, rho0, w);
+            cost2 += rho0;
+        }
+        for (const auto &zv : zupt_vel_factors_) {
+            const Eigen::Vector3d r = st.SB[zv.k].segment<3>(0) * zv.inv_sig;
+            double rho0, w;
+            evalHuber(r.squaredNorm(), zv.huber_delta, rho0, w);
+            cost2 += rho0;
+        }
 
         if (!std::isfinite(cost2)) return false;
         cost_out = 0.5 * cost2;
         return true;
     }
 
+    bool evalFullFeatureRange(const State &st, int f_beg, int f_end,
+                              Eigen::MatrixXd &H_dst, Eigen::VectorXd &b_dst, double &cost2) {
+        const double td = st.td;
+        const int o_ex0 = off_ex_[0];
+        const int o_ex1 = (n_cams_ >= 2) ? off_ex_[1] : -1;
+        const int o_td = off_td_;
+        const bool any_ex = (o_ex0 >= 0 || o_ex1 >= 0);
+
+        Eigen::Matrix<double, 6, 1> h_ep[kMaxFrames];
+        Eigen::Matrix<double, 6, 1> h_e_ex0, h_e_ex1;
+
+        for (int f = f_beg; f < f_end; ++f) {
+            const auto &fb = features_[f];
+            const double inv_dep = st.inv_dep[f];
+            if (!std::isfinite(inv_dep) || std::fabs(inv_dep) < 1e-12) return false;
+            const double dep = 1.0 / inv_dep;
+            const double neg_dep2 = -(dep * dep);
+            const int i = fb.host_frame;
+            const int o_pi = off_pose_[i];
+            const double dt_i = td - fb.td_i;
+            const Eigen::Vector3d pts_i_td(
+                fb.pts_i.x() - dt_i * fb.vel_i.x(),
+                fb.pts_i.y() - dt_i * fb.vel_i.y(),
+                fb.pts_i.z());
+            const Eigen::Vector3d pts_cam_i = pts_i_td * dep;
+            const Eigen::Vector3d pts_imu_i = kin_.ric[0] * pts_cam_i + st.tic[0];
+            const Eigen::Vector3d vel_i_3d(fb.vel_i.x(), fb.vel_i.y(), 0.0);
+
+            double h_ee = 0.0;
+            double b_e = 0.0;
+            uint32_t pose_mask = 0;
+            bool touched_ex0 = false, touched_ex1 = false, touched_td = false;
+            double h_e_td = 0.0;
+
+            auto touchPose = [&](int frame_idx) -> Eigen::Matrix<double, 6, 1> & {
+                const uint32_t bit = 1u << frame_idx;
+                if (!(pose_mask & bit)) {
+                    pose_mask |= bit;
+                    h_ep[frame_idx].setZero();
+                }
+                return h_ep[frame_idx];
+            };
+
+            // 6a) Mono observations (ProjectionTwoFrameOneCamFactor)
+            for (uint32_t k = fb.mono_begin; k < fb.mono_end; ++k) {
+                const auto &o = mono_obs_[k];
+                const int j = o.j;
+                const int o_pj = off_pose_[j];
+                const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][j] * pts_cam_i + kin_.t_cj_ci_00[i][j];
+                const double dep_j = pcj.z();
+                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
+                const double inv_dep_j = 1.0 / dep_j;
+                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
+                const double dt_j = td - o.td_j;
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
+                    pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
+                    pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
+                const double sq = res.squaredNorm();
+                if (!std::isfinite(sq)) return false;
+                double rho0, w;
+                bool use_proj;
+                Eigen::Matrix2d P_triggs;
+                Eigen::Vector2d w_res_grad;
+                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
+                                  rho0, w, use_proj, P_triggs, w_res_grad);
+                cost2 += rho0;
+
+                Eigen::Matrix<double, 2, 3> reduce;
+                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
+                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
+                reduce = o.W * reduce;
+                if (use_proj) reduce = P_triggs * reduce;
+
+                const Eigen::Matrix<double, 2, 3> red_R00 = reduce * kin_.R_cj_ci_00[i][j];
+                const Eigen::Vector2d j_inv = red_R00 * (pts_i_td * neg_dep2);
+                const Eigen::Vector2d w_j_inv = w * j_inv;
+                h_ee += j_inv.dot(w_j_inv);
+                b_e += j_inv.dot(w_res_grad);
+
+                Eigen::Matrix<double, 2, 6> J_i, J_j;
+                const Eigen::Matrix<double, 2, 3> J_pi = reduce * kin_.M0_Rj[j];
+                if (o_pi >= 0) {
+                    J_i.leftCols<3>() = J_pi;
+                    J_i.rightCols<3>() = -mul2x3Skew(reduce * kin_.M0_RjRi[i][j], pts_imu_i);
+                    addUpper6x6Self(H_dst, o_pi, J_i, w);
+                    b_dst.segment<6>(o_pi).noalias() += J_i.transpose() * w_res_grad;
+                    touchPose(i).noalias() += J_i.transpose() * w_j_inv;
+                }
+                if (o_pj >= 0) {
+                    const Eigen::Vector3d pts_imu_j = kin_.ric[0] * pcj + st.tic[0];
+                    J_j.leftCols<3>() = -J_pi;
+                    J_j.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[0], pts_imu_j);
+                    addUpper6x6Self(H_dst, o_pj, J_j, w);
+                    b_dst.segment<6>(o_pj).noalias() += J_j.transpose() * w_res_grad;
+                    touchPose(j).noalias() += J_j.transpose() * w_j_inv;
+                }
+                if (o_pi >= 0 && o_pj >= 0) {
+                    addUpper6x6Cross(H_dst, o_pi, J_i, o_pj, J_j, w);
+                }
+
+                Eigen::Vector2d j_td;
+                if (o_td >= 0) {
+                    Eigen::Vector2d w_vel_j = o.W * o.vel_j;
+                    if (use_proj) w_vel_j = P_triggs * w_vel_j;
+                    j_td = red_R00 * (vel_i_3d * (-dep)) + w_vel_j;
+                    H_dst(o_td, o_td) += w * j_td.squaredNorm();
+                    b_dst(o_td) += j_td.dot(w_res_grad);
+                    if (!touched_td) { touched_td = true; h_e_td = 0.0; }
+                    h_e_td += j_td.dot(w_j_inv);
+                    if (o_pi >= 0) addUpper6x1Cross(H_dst, o_pi, J_i, o_td, j_td, w);
+                    if (o_pj >= 0) addUpper6x1Cross(H_dst, o_pj, J_j, o_td, j_td, w);
+                }
+
+                if (o_ex0 >= 0) {
+                    Eigen::Matrix<double, 3, 6> jaco_ex;
+                    jaco_ex.leftCols<3>() = kin_.M0_RjRi[i][j] - kin_.rict[0];
+                    const Eigen::Matrix3d &tmp_r = kin_.R_cj_ci_00[i][j];
+                    jaco_ex.rightCols<3>() = -tmp_r * Utility::skewSymmetric(pts_cam_i)
+                        + Utility::skewSymmetric(tmp_r * pts_cam_i)
+                        + Utility::skewSymmetric(kin_.t_cj_ci_00[i][j]);
+                    const Eigen::Matrix<double, 2, 6> J_ex0 = reduce * jaco_ex;
+                    addUpper6x6Self(H_dst, o_ex0, J_ex0, w);
+                    b_dst.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
+                    if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
+                    h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
+                    if (o_pi >= 0) addUpper6x6Cross(H_dst, o_pi, J_i, o_ex0, J_ex0, w);
+                    if (o_pj >= 0) addUpper6x6Cross(H_dst, o_pj, J_j, o_ex0, J_ex0, w);
+                    if (o_td >= 0) addUpper6x1Cross(H_dst, o_ex0, J_ex0, o_td, j_td, w);
+                }
+            }
+
+            // 6b) Stereo 2-frame observations (ProjectionTwoFrameTwoCamFactor)
+            for (uint32_t k = fb.st2_begin; k < fb.st2_end; ++k) {
+                const auto &o = st2_obs_[k];
+                const int j = o.j;
+                const int o_pj = off_pose_[j];
+                const Eigen::Vector3d pcj = kin_.R_cj_ci_10[i][j] * pts_cam_i + kin_.t_cj_ci_10[i][j];
+                const double dep_j = pcj.z();
+                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
+                const double inv_dep_j = 1.0 / dep_j;
+                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
+                const double dt_j = td - o.td_j;
+                const Eigen::Vector2d res = st2_W_ * Eigen::Vector2d(
+                    pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
+                    pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
+                const double sq = res.squaredNorm();
+                if (!std::isfinite(sq)) return false;
+                double rho0, w;
+                bool use_proj;
+                Eigen::Matrix2d P_triggs;
+                Eigen::Vector2d w_res_grad;
+                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
+                                  rho0, w, use_proj, P_triggs, w_res_grad);
+                cost2 += rho0;
+
+                Eigen::Matrix<double, 2, 3> reduce;
+                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
+                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
+                reduce = st2_W_ * reduce;
+                if (use_proj) reduce = P_triggs * reduce;
+
+                const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_cj_ci_10[i][j];
+                const Eigen::Vector2d j_inv = red_R10 * (pts_i_td * neg_dep2);
+                const Eigen::Vector2d w_j_inv = w * j_inv;
+                h_ee += j_inv.dot(w_j_inv);
+                b_e += j_inv.dot(w_res_grad);
+
+                Eigen::Matrix<double, 2, 6> J_i, J_j;
+                const Eigen::Matrix<double, 2, 3> J_pi = reduce * kin_.M1_Rj[j];
+                if (o_pi >= 0) {
+                    J_i.leftCols<3>() = J_pi;
+                    J_i.rightCols<3>() = -mul2x3Skew(reduce * kin_.M1_RjRi[i][j], pts_imu_i);
+                    addUpper6x6Self(H_dst, o_pi, J_i, w);
+                    b_dst.segment<6>(o_pi).noalias() += J_i.transpose() * w_res_grad;
+                    touchPose(i).noalias() += J_i.transpose() * w_j_inv;
+                }
+                if (o_pj >= 0) {
+                    const Eigen::Vector3d pts_imu_j = kin_.ric[1] * pcj + st.tic[1];
+                    J_j.leftCols<3>() = -J_pi;
+                    J_j.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[1], pts_imu_j);
+                    addUpper6x6Self(H_dst, o_pj, J_j, w);
+                    b_dst.segment<6>(o_pj).noalias() += J_j.transpose() * w_res_grad;
+                    touchPose(j).noalias() += J_j.transpose() * w_j_inv;
+                }
+                if (o_pi >= 0 && o_pj >= 0) {
+                    addUpper6x6Cross(H_dst, o_pi, J_i, o_pj, J_j, w);
+                }
+
+                Eigen::Vector2d j_td;
+                if (o_td >= 0) {
+                    Eigen::Vector2d w_vel_j = st2_W_ * o.vel_j;
+                    if (use_proj) w_vel_j = P_triggs * w_vel_j;
+                    j_td = red_R10 * (vel_i_3d * (-dep)) + w_vel_j;
+                    H_dst(o_td, o_td) += w * j_td.squaredNorm();
+                    b_dst(o_td) += j_td.dot(w_res_grad);
+                    if (!touched_td) { touched_td = true; h_e_td = 0.0; }
+                    h_e_td += j_td.dot(w_j_inv);
+                    if (o_pi >= 0) addUpper6x1Cross(H_dst, o_pi, J_i, o_td, j_td, w);
+                    if (o_pj >= 0) addUpper6x1Cross(H_dst, o_pj, J_j, o_td, j_td, w);
+                }
+
+                if (any_ex) {
+                    Eigen::Matrix<double, 2, 6> J_ex0, J_ex1;
+                    if (o_ex0 >= 0) {
+                        J_ex0.leftCols<3>() = reduce * kin_.M1_RjRi[i][j];
+                        J_ex0.rightCols<3>() = -mul2x3Skew(red_R10, pts_cam_i);
+                        addUpper6x6Self(H_dst, o_ex0, J_ex0, w);
+                        b_dst.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
+                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
+                        h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
+                        if (o_pi >= 0) addUpper6x6Cross(H_dst, o_pi, J_i, o_ex0, J_ex0, w);
+                        if (o_pj >= 0) addUpper6x6Cross(H_dst, o_pj, J_j, o_ex0, J_ex0, w);
+                        if (o_td >= 0) addUpper6x1Cross(H_dst, o_ex0, J_ex0, o_td, j_td, w);
+                    }
+                    if (o_ex1 >= 0) {
+                        J_ex1.leftCols<3>() = -reduce * kin_.rict[1];
+                        J_ex1.rightCols<3>() = mul2x3Skew(reduce, pcj);
+                        addUpper6x6Self(H_dst, o_ex1, J_ex1, w);
+                        b_dst.segment<6>(o_ex1).noalias() += J_ex1.transpose() * w_res_grad;
+                        if (!touched_ex1) { touched_ex1 = true; h_e_ex1.setZero(); }
+                        h_e_ex1.noalias() += J_ex1.transpose() * w_j_inv;
+                        if (o_pi >= 0) addUpper6x6Cross(H_dst, o_pi, J_i, o_ex1, J_ex1, w);
+                        if (o_pj >= 0) addUpper6x6Cross(H_dst, o_pj, J_j, o_ex1, J_ex1, w);
+                        if (o_ex0 >= 0) addUpper6x6Cross(H_dst, o_ex0, J_ex0, o_ex1, J_ex1, w);
+                        if (o_td >= 0) addUpper6x1Cross(H_dst, o_ex1, J_ex1, o_td, j_td, w);
+                    }
+                }
+            }
+
+            // 6c) Same-frame stereo observation (ProjectionOneFrameTwoCamFactor, raw pts_i without td warp)
+            if (fb.st1_idx >= 0) {
+                const auto &o = st1_obs_[fb.st1_idx];
+                const Eigen::Vector3d pts_cam_i_raw = fb.pts_i * dep;
+                const Eigen::Vector3d pcj = kin_.R_c1_c0 * pts_cam_i_raw + kin_.t_c1_c0;
+                const double dep_j = pcj.z();
+                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
+                const double inv_dep_j = 1.0 / dep_j;
+                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
+                const Eigen::Vector2d res = st1_W_ * Eigen::Vector2d(
+                    pcj.x() * inv_dep_j - o.pts_j.x(),
+                    pcj.y() * inv_dep_j - o.pts_j.y());
+                const double sq = res.squaredNorm();
+                if (!std::isfinite(sq)) return false;
+                double rho0, w;
+                bool use_proj;
+                Eigen::Matrix2d P_triggs;
+                Eigen::Vector2d w_res_grad;
+                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
+                                  rho0, w, use_proj, P_triggs, w_res_grad);
+                cost2 += rho0;
+
+                Eigen::Matrix<double, 2, 3> reduce;
+                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
+                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
+                reduce = st1_W_ * reduce;
+                if (use_proj) reduce = P_triggs * reduce;
+
+                const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_c1_c0;
+                const Eigen::Vector2d j_inv = red_R10 * (fb.pts_i * neg_dep2);
+                const Eigen::Vector2d w_j_inv = w * j_inv;
+                h_ee += j_inv.dot(w_j_inv);
+                b_e += j_inv.dot(w_res_grad);
+
+                if (any_ex) {
+                    Eigen::Matrix<double, 2, 6> J_ex0, J_ex1;
+                    if (o_ex0 >= 0) {
+                        J_ex0.leftCols<3>() = reduce * kin_.rict[1];
+                        J_ex0.rightCols<3>() = -mul2x3Skew(red_R10, pts_cam_i_raw);
+                        addUpper6x6Self(H_dst, o_ex0, J_ex0, w);
+                        b_dst.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
+                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
+                        h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
+                    }
+                    if (o_ex1 >= 0) {
+                        J_ex1.leftCols<3>() = -reduce * kin_.rict[1];
+                        J_ex1.rightCols<3>() = mul2x3Skew(reduce, pcj);
+                        addUpper6x6Self(H_dst, o_ex1, J_ex1, w);
+                        b_dst.segment<6>(o_ex1).noalias() += J_ex1.transpose() * w_res_grad;
+                        if (!touched_ex1) { touched_ex1 = true; h_e_ex1.setZero(); }
+                        h_e_ex1.noalias() += J_ex1.transpose() * w_j_inv;
+                        if (o_ex0 >= 0) addUpper6x6Cross(H_dst, o_ex0, J_ex0, o_ex1, J_ex1, w);
+                    }
+                }
+            }
+
+            // 6d) Laser host inverse-depth factor
+            if (fb.laser_host_idx >= 0) {
+                const auto &lh = laser_host_[fb.laser_host_idx];
+                const double r = (inv_dep - lh.inv_dep_meas) * lh.inv_sig;
+                double rho0, w_grad, w_hess;
+                evalCauchy1DTriggs(r * r, lh.cauchy_sq, use_triggs_loss_, triggs_gamma_, rho0, w_grad, w_hess);
+                cost2 += rho0;
+                h_ee += w_hess * lh.inv_sig * lh.inv_sig;
+                b_e += w_grad * lh.inv_sig * r;
+            }
+
+            // 6e) Laser cross-frame depth factor
+            if (fb.laser_cross_idx >= 0) {
+                const auto &lc = laser_cross_[fb.laser_cross_idx];
+                const int j = lc.j;
+                const int o_pj = off_pose_[j];
+                const double inv_clamped = std::max(1e-4, inv_dep);
+                const double dep_c = 1.0 / inv_clamped;
+                const Eigen::Vector3d pc_i_raw = fb.pts_i * dep_c;
+                const Eigen::Vector3d p_imu_i_raw = kin_.ric[0] * pc_i_raw + st.tic[0];
+                const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][j] * pc_i_raw + kin_.t_cj_ci_00[i][j];
+                const double r = (pcj.z() - lc.z_meas) * lc.inv_sig;
+                if (!std::isfinite(r)) return false;
+                double rho0, w_grad, w_hess;
+                evalCauchy1DTriggs(r * r, lc.cauchy_sq, use_triggs_loss_, triggs_gamma_, rho0, w_grad, w_hess);
+                cost2 += rho0;
+
+                const Eigen::RowVector3d red(0.0, 0.0, lc.inv_sig);
+                const double j_inv = (inv_dep <= 1e-4)
+                    ? 0.0
+                    : (red * (kin_.R_cj_ci_00[i][j] * (fb.pts_i * (-(dep_c * dep_c)))))(0);
+                const double wh_j_inv = w_hess * j_inv;
+                h_ee += j_inv * wh_j_inv;
+                b_e += (w_grad * j_inv) * r;
+
+                Eigen::Matrix<double, 1, 6> J_i, J_j;
+                const Eigen::RowVector3d j_pi = red * kin_.M0_Rj[j];
+                if (o_pi >= 0) {
+                    J_i.leftCols<3>() = j_pi;
+                    J_i.rightCols<3>() = -mul1x3Skew(red * kin_.M0_RjRi[i][j], p_imu_i_raw);
+                    for (int c = 0; c < 6; ++c) {
+                        const double wjc = w_hess * J_i(c);
+                        for (int rr = 0; rr <= c; ++rr) H_dst(o_pi + rr, o_pi + c) += J_i(rr) * wjc;
+                    }
+                    b_dst.segment<6>(o_pi) += (w_grad * r) * J_i.transpose();
+                    if (j_inv != 0.0) touchPose(i) += wh_j_inv * J_i.transpose();
+                }
+                if (o_pj >= 0) {
+                    const Eigen::Vector3d p_imu_j = kin_.ric[0] * pcj + st.tic[0];
+                    J_j.leftCols<3>() = -j_pi;
+                    J_j.rightCols<3>() = mul1x3Skew(red * kin_.rict[0], p_imu_j);
+                    for (int c = 0; c < 6; ++c) {
+                        const double wjc = w_hess * J_j(c);
+                        for (int rr = 0; rr <= c; ++rr) H_dst(o_pj + rr, o_pj + c) += J_j(rr) * wjc;
+                    }
+                    b_dst.segment<6>(o_pj) += (w_grad * r) * J_j.transpose();
+                    if (j_inv != 0.0) touchPose(j) += wh_j_inv * J_j.transpose();
+                }
+                if (o_pi >= 0 && o_pj >= 0) {
+                    if (o_pi < o_pj) {
+                        H_dst.block<6, 6>(o_pi, o_pj).noalias() += (w_hess * J_i.transpose()) * J_j;
+                    } else {
+                        H_dst.block<6, 6>(o_pj, o_pi).noalias() += (w_hess * J_j.transpose()) * J_i;
+                    }
+                }
+                if (o_ex0 >= 0) {
+                    Eigen::Matrix<double, 3, 6> jaco_ex;
+                    jaco_ex.leftCols<3>() = kin_.M0_RjRi[i][j] - kin_.rict[0];
+                    const Eigen::Matrix3d &tmp_r = kin_.R_cj_ci_00[i][j];
+                    jaco_ex.rightCols<3>() = -tmp_r * Utility::skewSymmetric(pc_i_raw)
+                        + Utility::skewSymmetric(tmp_r * pc_i_raw)
+                        + Utility::skewSymmetric(kin_.t_cj_ci_00[i][j]);
+                    const Eigen::Matrix<double, 1, 6> J_ex0 = red * jaco_ex;
+                    for (int c = 0; c < 6; ++c) {
+                        const double wjc = w_hess * J_ex0(c);
+                        for (int rr = 0; rr <= c; ++rr) H_dst(o_ex0 + rr, o_ex0 + c) += J_ex0(rr) * wjc;
+                    }
+                    b_dst.segment<6>(o_ex0) += (w_grad * r) * J_ex0.transpose();
+                    if (j_inv != 0.0) {
+                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
+                        h_e_ex0 += wh_j_inv * J_ex0.transpose();
+                    }
+                    if (o_pi >= 0) H_dst.block<6, 6>(o_pi, o_ex0).noalias() += (w_hess * J_i.transpose()) * J_ex0;
+                    if (o_pj >= 0) H_dst.block<6, 6>(o_pj, o_ex0).noalias() += (w_hess * J_j.transpose()) * J_ex0;
+                }
+            }
+
+            // Pack compact sorted FeatureSchur slot for feature f.
+            FeatureSchur &fs = schur_buf_[f];
+            fs.h_ee = h_ee;
+            fs.b_e = b_e;
+            uint8_t nb = 0;
+            int vpos = 0;
+            for (int p = 0; p < n_frames_; ++p) {
+                if (pose_mask & (1u << p)) {
+                    fs.blk_off[nb] = static_cast<int16_t>(off_pose_[p]);
+                    fs.blk_sz[nb] = 6;
+                    std::memcpy(fs.h_ef_vals + vpos, h_ep[p].data(), 6 * sizeof(double));
+                    vpos += 6;
+                    ++nb;
+                }
+            }
+            if (touched_ex0) {
+                fs.blk_off[nb] = static_cast<int16_t>(o_ex0);
+                fs.blk_sz[nb] = 6;
+                std::memcpy(fs.h_ef_vals + vpos, h_e_ex0.data(), 6 * sizeof(double));
+                vpos += 6;
+                ++nb;
+            }
+            if (touched_ex1) {
+                fs.blk_off[nb] = static_cast<int16_t>(o_ex1);
+                fs.blk_sz[nb] = 6;
+                std::memcpy(fs.h_ef_vals + vpos, h_e_ex1.data(), 6 * sizeof(double));
+                vpos += 6;
+                ++nb;
+            }
+            if (touched_td) {
+                fs.blk_off[nb] = static_cast<int16_t>(o_td);
+                fs.blk_sz[nb] = 1;
+                fs.h_ef_vals[vpos] = h_e_td;
+                vpos += 1;
+                ++nb;
+            }
+            fs.n_blocks = nb;
+        }
+        return true;
+    }
+
+    bool evalFullSplatRange(const State &st, int s_beg, int s_end,
+                            Eigen::MatrixXd &H_dst, Eigen::VectorXd &b_dst, double &cost2) const {
+        const int o_ex0 = off_ex_[0];
+        for (int idx = s_beg; idx < s_end; ++idx) {
+            const auto &sp = splat_obs_[idx];
+            const Eigen::Vector3d pts_imu = kin_.Rt[sp.w] * (sp.p_w - st.P[sp.w]);
+            const Eigen::Vector3d pts_cam = kin_.rict[0] * (pts_imu - st.tic[0]);
+            if (!pts_cam.allFinite() || pts_cam.z() <= 0.04) return false;
+            const double inv_z = 1.0 / pts_cam.z();
+            const double inv_z2 = inv_z * inv_z;
+            const Eigen::Vector2d res = sp.W * (Eigen::Vector2d(pts_cam.x() * inv_z, pts_cam.y() * inv_z) - sp.uv_norm);
+            const double sq = res.squaredNorm();
+            if (!std::isfinite(sq)) return false;
+            double rho0, w;
+            bool use_proj;
+            Eigen::Matrix2d P_triggs;
+            Eigen::Vector2d w_res_grad;
+            evalHuber2DTriggs(res, sq, sp.huber_delta, use_triggs_loss_, triggs_sqrt_gamma_,
+                              rho0, w, use_proj, P_triggs, w_res_grad);
+            cost2 += rho0;
+
+            Eigen::Matrix<double, 2, 3> reduce;
+            reduce(0, 0) = inv_z; reduce(0, 1) = 0.0;   reduce(0, 2) = -pts_cam.x() * inv_z2;
+            reduce(1, 0) = 0.0;   reduce(1, 1) = inv_z; reduce(1, 2) = -pts_cam.y() * inv_z2;
+            reduce = sp.W * reduce;
+            if (use_proj) reduce = P_triggs * reduce;
+
+            const int o_pw = off_pose_[sp.w];
+            Eigen::Matrix<double, 2, 6> J_pose;
+            if (o_pw >= 0) {
+                J_pose.leftCols<3>() = -reduce * kin_.M0_Rj[sp.w];
+                J_pose.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[0], pts_imu);
+                addUpper6x6Self(H_dst, o_pw, J_pose, w);
+                b_dst.segment<6>(o_pw).noalias() += J_pose.transpose() * w_res_grad;
+            }
+            if (o_ex0 >= 0) {
+                Eigen::Matrix<double, 2, 6> J_ex;
+                J_ex.leftCols<3>() = -reduce * kin_.rict[0];
+                J_ex.rightCols<3>() = mul2x3Skew(reduce, pts_cam);
+                addUpper6x6Self(H_dst, o_ex0, J_ex, w);
+                b_dst.segment<6>(o_ex0).noalias() += J_ex.transpose() * w_res_grad;
+                if (o_pw >= 0) addUpper6x6Cross(H_dst, o_pw, J_pose, o_ex0, J_ex, w);
+            }
+        }
+        return true;
+    }
+
+    void schurElimRange(int f_beg, int f_end, double mu,
+                        Eigen::MatrixXd &S_dst, Eigen::VectorXd &rhs_dst) {
+        for (int f = f_beg; f < f_end; ++f) {
+            const FeatureSchur &fs = schur_buf_[f];
+            const double d_e = std::clamp(fs.h_ee, 1e-6, 1e16);
+            const double denom = fs.h_ee + mu * d_e;
+            if (denom <= 1e-18 || !std::isfinite(denom)) {
+                inv_d_buf_[f] = 0.0;
+                continue;
+            }
+            const double inv_d = 1.0 / denom;
+            inv_d_buf_[f] = inv_d;
+            const double be_inv = fs.b_e * inv_d;
+
+            int pos_a = 0;
+            for (int a = 0; a < fs.n_blocks; ++a) {
+                const int off_a = fs.blk_off[a];
+                const int sz_a = fs.blk_sz[a];
+                const double *va = fs.h_ef_vals + pos_a;
+                if (sz_a == 6) {
+                    const Eigen::Matrix<double, 6, 1> va6 = Eigen::Map<const Eigen::Matrix<double, 6, 1>>(va);
+                    const Eigen::Matrix<double, 6, 1> va6_inv = va6 * inv_d;
+                    rhs_dst.segment<6>(off_a).noalias() += va6 * be_inv;
+                    for (int c = 0; c < 6; ++c) {
+                        const double vc = va6_inv(c);
+                        double *col_ptr = &S_dst(off_a, off_a + c);
+                        for (int r = 0; r <= c; ++r) col_ptr[r] += va6(r) * vc;
+                    }
+                    int pos_b = pos_a + 6;
+                    for (int b = a + 1; b < fs.n_blocks; ++b) {
+                        const int off_b = fs.blk_off[b];
+                        const int sz_b = fs.blk_sz[b];
+                        const double *vb = fs.h_ef_vals + pos_b;
+                        if (sz_b == 6) {
+                            const Eigen::Matrix<double, 6, 1> vb6 = Eigen::Map<const Eigen::Matrix<double, 6, 1>>(vb);
+                            S_dst.block<6, 6>(off_a, off_b).noalias() += va6_inv * vb6.transpose();
+                        } else {
+                            for (int c = 0; c < sz_b; ++c) {
+                                S_dst.block<6, 1>(off_a, off_b + c).noalias() += va6_inv * vb[c];
+                            }
+                        }
+                        pos_b += sz_b;
+                    }
+                } else {
+                    for (int r = 0; r < sz_a; ++r) {
+                        rhs_dst(off_a + r) += va[r] * be_inv;
+                    }
+                    for (int c = 0; c < sz_a; ++c) {
+                        const double vac_inv = va[c] * inv_d;
+                        double *col_ptr = &S_dst(off_a, off_a + c);
+                        for (int r = 0; r <= c; ++r) col_ptr[r] += va[r] * vac_inv;
+                    }
+                    int pos_b = pos_a + sz_a;
+                    for (int b = a + 1; b < fs.n_blocks; ++b) {
+                        const int off_b = fs.blk_off[b];
+                        const int sz_b = fs.blk_sz[b];
+                        const double *vb = fs.h_ef_vals + pos_b;
+                        for (int c = 0; c < sz_b; ++c) {
+                            const double vbc_inv = vb[c] * inv_d;
+                            double *col_ptr = &S_dst(off_a, off_b + c);
+                            for (int r = 0; r < sz_a; ++r) col_ptr[r] += va[r] * vbc_inv;
+                        }
+                        pos_b += sz_b;
+                    }
+                }
+                pos_a += sz_a;
+            }
+        }
+    }
+
+    void backSubRange(int f_beg, int f_end) {
+        for (int f = f_beg; f < f_end; ++f) {
+            const double inv_d = inv_d_buf_[f];
+            if (inv_d == 0.0) {
+                dx_e_(f) = 0.0;
+                continue;
+            }
+            const FeatureSchur &fs = schur_buf_[f];
+            double dot = 0.0;
+            int pos = 0;
+            for (int a = 0; a < fs.n_blocks; ++a) {
+                const int off_a = fs.blk_off[a];
+                const int sz_a = fs.blk_sz[a];
+                const double *va = fs.h_ef_vals + pos;
+                const double *xf = dx_f_.data() + off_a;
+                for (int r = 0; r < sz_a; ++r) {
+                    dot += va[r] * xf[r];
+                }
+                pos += sz_a;
+            }
+            dx_e_(f) = -(fs.b_e + dot) * inv_d;
+        }
+    }
+
     bool evaluateFull(const State &st, double &cost_out) {
         buildKinematics(st, true);
         H_ff_.setZero();
         b_f_.setZero();
-        double cost2 = 0.0;
+
+        // 6 & 7) Visual + Laser + Splat factors accumulated FIRST from 0.0 (before stiff
+        //        IMU/prior terms) so visual sums keep full 53-bit precision with zero swamping!
+        double vis_cost2 = 0.0;
+        const int ne = static_cast<int>(features_.size());
+        const int ns = static_cast<int>(splat_obs_.size());
+        if (active_threads_ > 1) {
+            pool_state_ = &st;
+            runParallelTask(TaskKind::EVAL_FULL, active_threads_);
+            if (!main_task_ok_) return false;
+            vis_cost2 = main_task_cost2_;
+            for (int w = 0; w < active_threads_ - 1; ++w) {
+                if (!worker_scratch_[w].ok) return false;
+                vis_cost2 += worker_scratch_[w].cost2;
+                reduceVisHessian<false>(H_ff_, b_f_, worker_scratch_[w].H_ff, worker_scratch_[w].b_f);
+            }
+            if (ne >= kParallelFeatThreshold) {
+                updateSchurPlan(active_threads_);
+            }
+        } else {
+            if (!evalFullFeatureRange(st, 0, ne, H_ff_, b_f_, vis_cost2)) return false;
+            if (!evalFullSplatRange(st, 0, ns, H_ff_, b_f_, vis_cost2)) return false;
+        }
+
+        double cost2 = vis_cost2;
 
         // 1) Marginalization prior (precomputed H_marg_act_!)
         if (marg_info_ && !marg_blocks_.empty()) {
@@ -2273,459 +3258,6 @@ class FastSchurLmSolver {
             }
         }
 
-        // 6) Visual + Laser factors (per feature, building compact FeatureSchur directly!)
-        const int ne = static_cast<int>(features_.size());
-        const double td = st.td;
-        const int o_ex0 = off_ex_[0];
-        const int o_ex1 = (n_cams_ >= 2) ? off_ex_[1] : -1;
-        const int o_td = off_td_;
-        const bool any_ex = (o_ex0 >= 0 || o_ex1 >= 0);
-
-        Eigen::Matrix<double, 6, 1> h_ep[kMaxFrames];
-        Eigen::Matrix<double, 6, 1> h_e_ex0, h_e_ex1;
-
-        for (int f = 0; f < ne; ++f) {
-            const auto &fb = features_[f];
-            const double inv_dep = st.inv_dep[f];
-            if (!std::isfinite(inv_dep) || std::fabs(inv_dep) < 1e-12) return false;
-            const double dep = 1.0 / inv_dep;
-            const double neg_dep2 = -(dep * dep);
-            const int i = fb.host_frame;
-            const int o_pi = off_pose_[i];
-            const double dt_i = td - fb.td_i;
-            const Eigen::Vector3d pts_i_td(
-                fb.pts_i.x() - dt_i * fb.vel_i.x(),
-                fb.pts_i.y() - dt_i * fb.vel_i.y(),
-                fb.pts_i.z());
-            const Eigen::Vector3d pts_cam_i = pts_i_td * dep;
-            const Eigen::Vector3d pts_imu_i = kin_.ric[0] * pts_cam_i + st.tic[0];
-            const Eigen::Vector3d vel_i_3d(fb.vel_i.x(), fb.vel_i.y(), 0.0);
-
-            double h_ee = 0.0;
-            double b_e = 0.0;
-            uint16_t pose_mask = 0;
-            bool touched_ex0 = false, touched_ex1 = false, touched_td = false;
-            double h_e_td = 0.0;
-
-            auto touchPose = [&](int frame_idx) -> Eigen::Matrix<double, 6, 1> & {
-                const uint16_t bit = static_cast<uint16_t>(1u << frame_idx);
-                if (!(pose_mask & bit)) {
-                    pose_mask |= bit;
-                    h_ep[frame_idx].setZero();
-                }
-                return h_ep[frame_idx];
-            };
-
-            // 6a) Mono observations (ProjectionTwoFrameOneCamFactor)
-            for (uint32_t k = fb.mono_begin; k < fb.mono_end; ++k) {
-                const auto &o = mono_obs_[k];
-                const int j = o.j;
-                const int o_pj = off_pose_[j];
-                const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][j] * pts_cam_i + kin_.t_cj_ci_00[i][j];
-                const double dep_j = pcj.z();
-                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
-                const double inv_dep_j = 1.0 / dep_j;
-                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
-                const double dt_j = td - o.td_j;
-                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
-                    pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
-                    pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
-                const double sq = res.squaredNorm();
-                if (!std::isfinite(sq)) return false;
-                double rho0, w;
-                bool use_proj;
-                Eigen::Matrix2d P_triggs;
-                Eigen::Vector2d w_res_grad;
-                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
-                                  rho0, w, use_proj, P_triggs, w_res_grad);
-                cost2 += rho0;
-
-                Eigen::Matrix<double, 2, 3> reduce;
-                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
-                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = o.W * reduce;
-                if (use_proj) reduce = P_triggs * reduce;
-
-                const Eigen::Matrix<double, 2, 3> red_R00 = reduce * kin_.R_cj_ci_00[i][j];
-                const Eigen::Vector2d j_inv = red_R00 * (pts_i_td * neg_dep2);
-                const Eigen::Vector2d w_j_inv = w * j_inv;
-                h_ee += j_inv.dot(w_j_inv);
-                b_e += j_inv.dot(w_res_grad);
-
-                Eigen::Matrix<double, 2, 6> J_i, J_j;
-                const Eigen::Matrix<double, 2, 3> J_pi = reduce * kin_.M0_Rj[j];
-                if (o_pi >= 0) {
-                    J_i.leftCols<3>() = J_pi;
-                    J_i.rightCols<3>() = -mul2x3Skew(reduce * kin_.M0_RjRi[i][j], pts_imu_i);
-                    addUpper6x6Self(o_pi, J_i, w);
-                    b_f_.segment<6>(o_pi).noalias() += J_i.transpose() * w_res_grad;
-                    touchPose(i).noalias() += J_i.transpose() * w_j_inv;
-                }
-                if (o_pj >= 0) {
-                    const Eigen::Vector3d pts_imu_j = kin_.ric[0] * pcj + st.tic[0];
-                    J_j.leftCols<3>() = -J_pi;
-                    J_j.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[0], pts_imu_j);
-                    addUpper6x6Self(o_pj, J_j, w);
-                    b_f_.segment<6>(o_pj).noalias() += J_j.transpose() * w_res_grad;
-                    touchPose(j).noalias() += J_j.transpose() * w_j_inv;
-                }
-                if (o_pi >= 0 && o_pj >= 0) {
-                    addUpper6x6Cross(o_pi, J_i, o_pj, J_j, w);
-                }
-
-                Eigen::Vector2d j_td;
-                if (o_td >= 0) {
-                    Eigen::Vector2d w_vel_j = o.W * o.vel_j;
-                    if (use_proj) w_vel_j = P_triggs * w_vel_j;
-                    j_td = red_R00 * (vel_i_3d * (-dep)) + w_vel_j;
-                    H_ff_(o_td, o_td) += w * j_td.squaredNorm();
-                    b_f_(o_td) += j_td.dot(w_res_grad);
-                    if (!touched_td) { touched_td = true; h_e_td = 0.0; }
-                    h_e_td += j_td.dot(w_j_inv);
-                    if (o_pi >= 0) addUpper6x1Cross(o_pi, J_i, o_td, j_td, w);
-                    if (o_pj >= 0) addUpper6x1Cross(o_pj, J_j, o_td, j_td, w);
-                }
-
-                if (o_ex0 >= 0) {
-                    Eigen::Matrix<double, 3, 6> jaco_ex;
-                    jaco_ex.leftCols<3>() = kin_.M0_RjRi[i][j] - kin_.rict[0];
-                    const Eigen::Matrix3d &tmp_r = kin_.R_cj_ci_00[i][j];
-                    jaco_ex.rightCols<3>() = -tmp_r * Utility::skewSymmetric(pts_cam_i)
-                        + Utility::skewSymmetric(tmp_r * pts_cam_i)
-                        + Utility::skewSymmetric(kin_.t_cj_ci_00[i][j]);
-                    const Eigen::Matrix<double, 2, 6> J_ex0 = reduce * jaco_ex;
-                    addUpper6x6Self(o_ex0, J_ex0, w);
-                    b_f_.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
-                    if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
-                    h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
-                    if (o_pi >= 0) addUpper6x6Cross(o_pi, J_i, o_ex0, J_ex0, w);
-                    if (o_pj >= 0) addUpper6x6Cross(o_pj, J_j, o_ex0, J_ex0, w);
-                    if (o_td >= 0) addUpper6x1Cross(o_ex0, J_ex0, o_td, j_td, w);
-                }
-            }
-
-            // 6b) Stereo 2-frame observations (ProjectionTwoFrameTwoCamFactor)
-            for (uint32_t k = fb.st2_begin; k < fb.st2_end; ++k) {
-                const auto &o = st2_obs_[k];
-                const int j = o.j;
-                const int o_pj = off_pose_[j];
-                const Eigen::Vector3d pcj = kin_.R_cj_ci_10[i][j] * pts_cam_i + kin_.t_cj_ci_10[i][j];
-                const double dep_j = pcj.z();
-                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
-                const double inv_dep_j = 1.0 / dep_j;
-                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
-                const double dt_j = td - o.td_j;
-                const Eigen::Vector2d res = st2_W_ * Eigen::Vector2d(
-                    pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
-                    pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
-                const double sq = res.squaredNorm();
-                if (!std::isfinite(sq)) return false;
-                double rho0, w;
-                bool use_proj;
-                Eigen::Matrix2d P_triggs;
-                Eigen::Vector2d w_res_grad;
-                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
-                                  rho0, w, use_proj, P_triggs, w_res_grad);
-                cost2 += rho0;
-
-                Eigen::Matrix<double, 2, 3> reduce;
-                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
-                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = st2_W_ * reduce;
-                if (use_proj) reduce = P_triggs * reduce;
-
-                const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_cj_ci_10[i][j];
-                const Eigen::Vector2d j_inv = red_R10 * (pts_i_td * neg_dep2);
-                const Eigen::Vector2d w_j_inv = w * j_inv;
-                h_ee += j_inv.dot(w_j_inv);
-                b_e += j_inv.dot(w_res_grad);
-
-                Eigen::Matrix<double, 2, 6> J_i, J_j;
-                const Eigen::Matrix<double, 2, 3> J_pi = reduce * kin_.M1_Rj[j];
-                if (o_pi >= 0) {
-                    J_i.leftCols<3>() = J_pi;
-                    J_i.rightCols<3>() = -mul2x3Skew(reduce * kin_.M1_RjRi[i][j], pts_imu_i);
-                    addUpper6x6Self(o_pi, J_i, w);
-                    b_f_.segment<6>(o_pi).noalias() += J_i.transpose() * w_res_grad;
-                    touchPose(i).noalias() += J_i.transpose() * w_j_inv;
-                }
-                if (o_pj >= 0) {
-                    const Eigen::Vector3d pts_imu_j = kin_.ric[1] * pcj + st.tic[1];
-                    J_j.leftCols<3>() = -J_pi;
-                    J_j.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[1], pts_imu_j);
-                    addUpper6x6Self(o_pj, J_j, w);
-                    b_f_.segment<6>(o_pj).noalias() += J_j.transpose() * w_res_grad;
-                    touchPose(j).noalias() += J_j.transpose() * w_j_inv;
-                }
-                if (o_pi >= 0 && o_pj >= 0) {
-                    addUpper6x6Cross(o_pi, J_i, o_pj, J_j, w);
-                }
-
-                Eigen::Vector2d j_td;
-                if (o_td >= 0) {
-                    Eigen::Vector2d w_vel_j = st2_W_ * o.vel_j;
-                    if (use_proj) w_vel_j = P_triggs * w_vel_j;
-                    j_td = red_R10 * (vel_i_3d * (-dep)) + w_vel_j;
-                    H_ff_(o_td, o_td) += w * j_td.squaredNorm();
-                    b_f_(o_td) += j_td.dot(w_res_grad);
-                    if (!touched_td) { touched_td = true; h_e_td = 0.0; }
-                    h_e_td += j_td.dot(w_j_inv);
-                    if (o_pi >= 0) addUpper6x1Cross(o_pi, J_i, o_td, j_td, w);
-                    if (o_pj >= 0) addUpper6x1Cross(o_pj, J_j, o_td, j_td, w);
-                }
-
-                if (any_ex) {
-                    Eigen::Matrix<double, 2, 6> J_ex0, J_ex1;
-                    if (o_ex0 >= 0) {
-                        J_ex0.leftCols<3>() = reduce * kin_.M1_RjRi[i][j];
-                        J_ex0.rightCols<3>() = -mul2x3Skew(red_R10, pts_cam_i);
-                        addUpper6x6Self(o_ex0, J_ex0, w);
-                        b_f_.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
-                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
-                        h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
-                        if (o_pi >= 0) addUpper6x6Cross(o_pi, J_i, o_ex0, J_ex0, w);
-                        if (o_pj >= 0) addUpper6x6Cross(o_pj, J_j, o_ex0, J_ex0, w);
-                        if (o_td >= 0) addUpper6x1Cross(o_ex0, J_ex0, o_td, j_td, w);
-                    }
-                    if (o_ex1 >= 0) {
-                        J_ex1.leftCols<3>() = -reduce * kin_.rict[1];
-                        J_ex1.rightCols<3>() = mul2x3Skew(reduce, pcj);
-                        addUpper6x6Self(o_ex1, J_ex1, w);
-                        b_f_.segment<6>(o_ex1).noalias() += J_ex1.transpose() * w_res_grad;
-                        if (!touched_ex1) { touched_ex1 = true; h_e_ex1.setZero(); }
-                        h_e_ex1.noalias() += J_ex1.transpose() * w_j_inv;
-                        if (o_pi >= 0) addUpper6x6Cross(o_pi, J_i, o_ex1, J_ex1, w);
-                        if (o_pj >= 0) addUpper6x6Cross(o_pj, J_j, o_ex1, J_ex1, w);
-                        if (o_ex0 >= 0) addUpper6x6Cross(o_ex0, J_ex0, o_ex1, J_ex1, w);
-                        if (o_td >= 0) addUpper6x1Cross(o_ex1, J_ex1, o_td, j_td, w);
-                    }
-                }
-            }
-
-            // 6c) Same-frame stereo observation (ProjectionOneFrameTwoCamFactor, raw pts_i without td warp)
-            if (fb.st1_idx >= 0) {
-                const auto &o = st1_obs_[fb.st1_idx];
-                const Eigen::Vector3d pts_cam_i_raw = fb.pts_i * dep;
-                const Eigen::Vector3d pcj = kin_.R_c1_c0 * pts_cam_i_raw + kin_.t_c1_c0;
-                const double dep_j = pcj.z();
-                if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
-                const double inv_dep_j = 1.0 / dep_j;
-                const double inv_dep_j2 = inv_dep_j * inv_dep_j;
-                const Eigen::Vector2d res = st1_W_ * Eigen::Vector2d(
-                    pcj.x() * inv_dep_j - o.pts_j.x(),
-                    pcj.y() * inv_dep_j - o.pts_j.y());
-                const double sq = res.squaredNorm();
-                if (!std::isfinite(sq)) return false;
-                double rho0, w;
-                bool use_proj;
-                Eigen::Matrix2d P_triggs;
-                Eigen::Vector2d w_res_grad;
-                evalHuber2DTriggs(res, sq, vis_huber_, use_triggs_loss_, triggs_sqrt_gamma_,
-                                  rho0, w, use_proj, P_triggs, w_res_grad);
-                cost2 += rho0;
-
-                Eigen::Matrix<double, 2, 3> reduce;
-                reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
-                reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = st1_W_ * reduce;
-                if (use_proj) reduce = P_triggs * reduce;
-
-                const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_c1_c0;
-                const Eigen::Vector2d j_inv = red_R10 * (fb.pts_i * neg_dep2);
-                const Eigen::Vector2d w_j_inv = w * j_inv;
-                h_ee += j_inv.dot(w_j_inv);
-                b_e += j_inv.dot(w_res_grad);
-
-                if (any_ex) {
-                    Eigen::Matrix<double, 2, 6> J_ex0, J_ex1;
-                    if (o_ex0 >= 0) {
-                        J_ex0.leftCols<3>() = reduce * kin_.rict[1];
-                        J_ex0.rightCols<3>() = -mul2x3Skew(red_R10, pts_cam_i_raw);
-                        addUpper6x6Self(o_ex0, J_ex0, w);
-                        b_f_.segment<6>(o_ex0).noalias() += J_ex0.transpose() * w_res_grad;
-                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
-                        h_e_ex0.noalias() += J_ex0.transpose() * w_j_inv;
-                    }
-                    if (o_ex1 >= 0) {
-                        J_ex1.leftCols<3>() = -reduce * kin_.rict[1];
-                        J_ex1.rightCols<3>() = mul2x3Skew(reduce, pcj);
-                        addUpper6x6Self(o_ex1, J_ex1, w);
-                        b_f_.segment<6>(o_ex1).noalias() += J_ex1.transpose() * w_res_grad;
-                        if (!touched_ex1) { touched_ex1 = true; h_e_ex1.setZero(); }
-                        h_e_ex1.noalias() += J_ex1.transpose() * w_j_inv;
-                        if (o_ex0 >= 0) addUpper6x6Cross(o_ex0, J_ex0, o_ex1, J_ex1, w);
-                    }
-                }
-            }
-
-            // 6d) Laser host inverse-depth factor
-            if (fb.laser_host_idx >= 0) {
-                const auto &lh = laser_host_[fb.laser_host_idx];
-                const double r = (inv_dep - lh.inv_dep_meas) * lh.inv_sig;
-                double rho0, w_grad, w_hess;
-                evalCauchy1DTriggs(r * r, lh.cauchy_sq, use_triggs_loss_, triggs_gamma_, rho0, w_grad, w_hess);
-                cost2 += rho0;
-                h_ee += w_hess * lh.inv_sig * lh.inv_sig;
-                b_e += w_grad * lh.inv_sig * r;
-            }
-
-            // 6e) Laser cross-frame depth factor
-            if (fb.laser_cross_idx >= 0) {
-                const auto &lc = laser_cross_[fb.laser_cross_idx];
-                const int j = lc.j;
-                const int o_pj = off_pose_[j];
-                const double inv_clamped = std::max(1e-4, inv_dep);
-                const double dep_c = 1.0 / inv_clamped;
-                const Eigen::Vector3d pc_i_raw = fb.pts_i * dep_c;
-                const Eigen::Vector3d p_imu_i_raw = kin_.ric[0] * pc_i_raw + st.tic[0];
-                const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][j] * pc_i_raw + kin_.t_cj_ci_00[i][j];
-                const double r = (pcj.z() - lc.z_meas) * lc.inv_sig;
-                if (!std::isfinite(r)) return false;
-                double rho0, w_grad, w_hess;
-                evalCauchy1DTriggs(r * r, lc.cauchy_sq, use_triggs_loss_, triggs_gamma_, rho0, w_grad, w_hess);
-                cost2 += rho0;
-
-                const Eigen::RowVector3d red(0.0, 0.0, lc.inv_sig);
-                const double j_inv = (inv_dep <= 1e-4)
-                    ? 0.0
-                    : (red * (kin_.R_cj_ci_00[i][j] * (fb.pts_i * (-(dep_c * dep_c)))))(0);
-                const double wh_j_inv = w_hess * j_inv;
-                h_ee += j_inv * wh_j_inv;
-                b_e += (w_grad * j_inv) * r;
-
-                Eigen::Matrix<double, 1, 6> J_i, J_j;
-                const Eigen::RowVector3d j_pi = red * kin_.M0_Rj[j];
-                if (o_pi >= 0) {
-                    J_i.leftCols<3>() = j_pi;
-                    J_i.rightCols<3>() = -mul1x3Skew(red * kin_.M0_RjRi[i][j], p_imu_i_raw);
-                    for (int c = 0; c < 6; ++c) {
-                        const double wjc = w_hess * J_i(c);
-                        for (int rr = 0; rr <= c; ++rr) H_ff_(o_pi + rr, o_pi + c) += J_i(rr) * wjc;
-                    }
-                    b_f_.segment<6>(o_pi) += (w_grad * r) * J_i.transpose();
-                    if (j_inv != 0.0) touchPose(i) += wh_j_inv * J_i.transpose();
-                }
-                if (o_pj >= 0) {
-                    const Eigen::Vector3d p_imu_j = kin_.ric[0] * pcj + st.tic[0];
-                    J_j.leftCols<3>() = -j_pi;
-                    J_j.rightCols<3>() = mul1x3Skew(red * kin_.rict[0], p_imu_j);
-                    for (int c = 0; c < 6; ++c) {
-                        const double wjc = w_hess * J_j(c);
-                        for (int rr = 0; rr <= c; ++rr) H_ff_(o_pj + rr, o_pj + c) += J_j(rr) * wjc;
-                    }
-                    b_f_.segment<6>(o_pj) += (w_grad * r) * J_j.transpose();
-                    if (j_inv != 0.0) touchPose(j) += wh_j_inv * J_j.transpose();
-                }
-                if (o_pi >= 0 && o_pj >= 0) {
-                    if (o_pi < o_pj) {
-                        H_ff_.block<6, 6>(o_pi, o_pj).noalias() += (w_hess * J_i.transpose()) * J_j;
-                    } else {
-                        H_ff_.block<6, 6>(o_pj, o_pi).noalias() += (w_hess * J_j.transpose()) * J_i;
-                    }
-                }
-                if (o_ex0 >= 0) {
-                    Eigen::Matrix<double, 3, 6> jaco_ex;
-                    jaco_ex.leftCols<3>() = kin_.M0_RjRi[i][j] - kin_.rict[0];
-                    const Eigen::Matrix3d &tmp_r = kin_.R_cj_ci_00[i][j];
-                    jaco_ex.rightCols<3>() = -tmp_r * Utility::skewSymmetric(pc_i_raw)
-                        + Utility::skewSymmetric(tmp_r * pc_i_raw)
-                        + Utility::skewSymmetric(kin_.t_cj_ci_00[i][j]);
-                    const Eigen::Matrix<double, 1, 6> J_ex0 = red * jaco_ex;
-                    for (int c = 0; c < 6; ++c) {
-                        const double wjc = w_hess * J_ex0(c);
-                        for (int rr = 0; rr <= c; ++rr) H_ff_(o_ex0 + rr, o_ex0 + c) += J_ex0(rr) * wjc;
-                    }
-                    b_f_.segment<6>(o_ex0) += (w_grad * r) * J_ex0.transpose();
-                    if (j_inv != 0.0) {
-                        if (!touched_ex0) { touched_ex0 = true; h_e_ex0.setZero(); }
-                        h_e_ex0 += wh_j_inv * J_ex0.transpose();
-                    }
-                    if (o_pi >= 0) H_ff_.block<6, 6>(o_pi, o_ex0).noalias() += (w_hess * J_i.transpose()) * J_ex0;
-                    if (o_pj >= 0) H_ff_.block<6, 6>(o_pj, o_ex0).noalias() += (w_hess * J_j.transpose()) * J_ex0;
-                }
-            }
-
-            // Pack compact sorted FeatureSchur slot for feature f.
-            FeatureSchur &fs = schur_buf_[f];
-            fs.h_ee = h_ee;
-            fs.b_e = b_e;
-            uint8_t nb = 0;
-            int vpos = 0;
-            for (int p = 0; p < n_frames_; ++p) {
-                if (pose_mask & (1u << p)) {
-                    fs.blk_off[nb] = static_cast<int16_t>(off_pose_[p]);
-                    fs.blk_sz[nb] = 6;
-                    std::memcpy(fs.h_ef_vals + vpos, h_ep[p].data(), 6 * sizeof(double));
-                    vpos += 6;
-                    ++nb;
-                }
-            }
-            if (touched_ex0) {
-                fs.blk_off[nb] = static_cast<int16_t>(o_ex0);
-                fs.blk_sz[nb] = 6;
-                std::memcpy(fs.h_ef_vals + vpos, h_e_ex0.data(), 6 * sizeof(double));
-                vpos += 6;
-                ++nb;
-            }
-            if (touched_ex1) {
-                fs.blk_off[nb] = static_cast<int16_t>(o_ex1);
-                fs.blk_sz[nb] = 6;
-                std::memcpy(fs.h_ef_vals + vpos, h_e_ex1.data(), 6 * sizeof(double));
-                vpos += 6;
-                ++nb;
-            }
-            if (touched_td) {
-                fs.blk_off[nb] = static_cast<int16_t>(o_td);
-                fs.blk_sz[nb] = 1;
-                fs.h_ef_vals[vpos] = h_e_td;
-                vpos += 1;
-                ++nb;
-            }
-            fs.n_blocks = nb;
-        }
-
-        // 7) 2-World Splat landmark reprojection factors (F-only, zero Schur dimension)
-        for (const auto &sp : splat_obs_) {
-            const Eigen::Vector3d pts_imu = kin_.Rt[sp.w] * (sp.p_w - st.P[sp.w]);
-            const Eigen::Vector3d pts_cam = kin_.rict[0] * (pts_imu - st.tic[0]);
-            if (!pts_cam.allFinite() || pts_cam.z() <= 0.04) return false;
-            const double inv_z = 1.0 / pts_cam.z();
-            const double inv_z2 = inv_z * inv_z;
-            const Eigen::Vector2d res = sp.W * (Eigen::Vector2d(pts_cam.x() * inv_z, pts_cam.y() * inv_z) - sp.uv_norm);
-            const double sq = res.squaredNorm();
-            if (!std::isfinite(sq)) return false;
-            double rho0, w;
-            bool use_proj;
-            Eigen::Matrix2d P_triggs;
-            Eigen::Vector2d w_res_grad;
-            evalHuber2DTriggs(res, sq, sp.huber_delta, use_triggs_loss_, triggs_sqrt_gamma_,
-                              rho0, w, use_proj, P_triggs, w_res_grad);
-            cost2 += rho0;
-
-            Eigen::Matrix<double, 2, 3> reduce;
-            reduce(0, 0) = inv_z; reduce(0, 1) = 0.0;   reduce(0, 2) = -pts_cam.x() * inv_z2;
-            reduce(1, 0) = 0.0;   reduce(1, 1) = inv_z; reduce(1, 2) = -pts_cam.y() * inv_z2;
-            reduce = sp.W * reduce;
-            if (use_proj) reduce = P_triggs * reduce;
-
-            const int o_pw = off_pose_[sp.w];
-            Eigen::Matrix<double, 2, 6> J_pose;
-            if (o_pw >= 0) {
-                J_pose.leftCols<3>() = -reduce * kin_.M0_Rj[sp.w];
-                J_pose.rightCols<3>() = mul2x3Skew(reduce * kin_.rict[0], pts_imu);
-                addUpper6x6Self(o_pw, J_pose, w);
-                b_f_.segment<6>(o_pw).noalias() += J_pose.transpose() * w_res_grad;
-            }
-            if (o_ex0 >= 0) {
-                Eigen::Matrix<double, 2, 6> J_ex;
-                J_ex.leftCols<3>() = -reduce * kin_.rict[0];
-                J_ex.rightCols<3>() = mul2x3Skew(reduce, pts_cam);
-                addUpper6x6Self(o_ex0, J_ex, w);
-                b_f_.segment<6>(o_ex0).noalias() += J_ex.transpose() * w_res_grad;
-                if (o_pw >= 0) addUpper6x6Cross(o_pw, J_pose, o_ex0, J_ex, w);
-            }
-        }
-
         if (!std::isfinite(cost2)) return false;
         // Cache Jacobi diagonal scaling vector for F-block.
         for (int k = 0; k < nf_; ++k) {
@@ -2736,94 +3268,53 @@ class FastSchurLmSolver {
     }
 
     bool solveSchurSystem(double mu) {
-        // Copy upper triangle of H_ff_ into S_ and add mu * d_f_ to diagonal.
+        // Exact 1x1 scalar Schur elimination accumulated from 0.0 on visual/ex/td blocks first
+        // (avoiding floating-point swamping against stiff IMU diagonal terms):
+        //   S_schur   = sum_f H_fe * (H_ee + mu * D_e)^{-1} * H_ef
+        //   rhs_schur = sum_f H_fe * (H_ee + mu * D_e)^{-1} * b_e
         if (nf_ > 0) {
-            S_.triangularView<Eigen::Upper>() = H_ff_.triangularView<Eigen::Upper>();
+            zeroVisHessian(S_, rhs_);
+        }
+        const int ne = static_cast<int>(features_.size());
+        const bool par_feat = (active_threads_ > 1 && ne >= kParallelFeatThreshold);
+        if (par_feat) {
+            pool_mu_ = mu;
+            runParallelTask(TaskKind::SCHUR_ELIM, active_threads_);
+            for (int w = 0; w < active_threads_ - 1; ++w) {
+                reduceVisHessian<false>(S_, rhs_, worker_scratch_[w].H_ff, worker_scratch_[w].b_f);
+            }
+        } else {
+            schurElimRange(0, ne, mu, S_, rhs_);
+        }
+
+        // Form S_ = (H_ff_ + mu * D_f) - S_schur and rhs_ = rhs_schur - b_f_ in upper triangle.
+        if (nf_ > 0) {
+            for (int c = 0; c < pose_end_; ++c) {
+                const double *h = &H_ff_(0, c);
+                double *s = &S_(0, c);
+                for (int r = 0; r <= c; ++r) s[r] = h[r] - s[r];
+            }
+            for (int c = pose_end_; c < tail_start_; ++c) {
+                std::memcpy(&S_(0, c), &H_ff_(0, c), static_cast<size_t>(c + 1) * sizeof(double));
+            }
+            const int sb_len = tail_start_ - pose_end_;
+            for (int c = tail_start_; c < nf_; ++c) {
+                const double *h = &H_ff_(0, c);
+                double *s = &S_(0, c);
+                for (int r = 0; r < pose_end_; ++r) s[r] = h[r] - s[r];
+                if (sb_len > 0) {
+                    std::memcpy(s + pose_end_, h + pose_end_, static_cast<size_t>(sb_len) * sizeof(double));
+                }
+                for (int r = tail_start_; r <= c; ++r) s[r] = h[r] - s[r];
+            }
             for (int k = 0; k < nf_; ++k) {
                 S_(k, k) += mu * d_f_(k);
             }
-            rhs_.noalias() = -b_f_;
-        }
+            if (pose_end_ > 0) rhs_.head(pose_end_) -= b_f_.head(pose_end_);
+            if (sb_len > 0) rhs_.segment(pose_end_, sb_len).noalias() = -b_f_.segment(pose_end_, sb_len);
+            if (nf_ > tail_start_) rhs_.tail(nf_ - tail_start_) -= b_f_.tail(nf_ - tail_start_);
 
-        // Exact 1x1 scalar Schur elimination:
-        //   S   -= H_fe * (H_ee + mu * D_e)^{-1} * H_ef
-        //   rhs += H_fe * (H_ee + mu * D_e)^{-1} * b_e
-        const int ne = static_cast<int>(features_.size());
-        for (int f = 0; f < ne; ++f) {
-            const FeatureSchur &fs = schur_buf_[f];
-            const double d_e = std::clamp(fs.h_ee, 1e-6, 1e16);
-            const double denom = fs.h_ee + mu * d_e;
-            if (denom <= 1e-18 || !std::isfinite(denom)) {
-                inv_d_buf_[f] = 0.0;
-                continue;
-            }
-            const double inv_d = 1.0 / denom;
-            inv_d_buf_[f] = inv_d;
-            const double be_inv = fs.b_e * inv_d;
-
-            int pos_a = 0;
-            for (int a = 0; a < fs.n_blocks; ++a) {
-                const int off_a = fs.blk_off[a];
-                const int sz_a = fs.blk_sz[a];
-                const double *va = fs.h_ef_vals + pos_a;
-                if (sz_a == 6) {
-                    const Eigen::Matrix<double, 6, 1> va6 = Eigen::Map<const Eigen::Matrix<double, 6, 1>>(va);
-                    const Eigen::Matrix<double, 6, 1> va6_inv = va6 * inv_d;
-                    rhs_.segment<6>(off_a).noalias() += va6 * be_inv;
-                    for (int c = 0; c < 6; ++c) {
-                        const double vc = va6_inv(c);
-                        double *col_ptr = &S_(off_a, off_a + c);
-                        for (int r = 0; r <= c; ++r) {
-                            col_ptr[r] -= va6(r) * vc;
-                        }
-                    }
-                    int pos_b = pos_a + 6;
-                    for (int b = a + 1; b < fs.n_blocks; ++b) {
-                        const int off_b = fs.blk_off[b];
-                        const int sz_b = fs.blk_sz[b];
-                        const double *vb = fs.h_ef_vals + pos_b;
-                        if (sz_b == 6) {
-                            const Eigen::Matrix<double, 6, 1> vb6 = Eigen::Map<const Eigen::Matrix<double, 6, 1>>(vb);
-                            S_.block<6, 6>(off_a, off_b).noalias() -= va6_inv * vb6.transpose();
-                        } else {
-                            for (int c = 0; c < sz_b; ++c) {
-                                S_.block<6, 1>(off_a, off_b + c).noalias() -= va6_inv * vb[c];
-                            }
-                        }
-                        pos_b += sz_b;
-                    }
-                } else {
-                    for (int r = 0; r < sz_a; ++r) {
-                        rhs_(off_a + r) += va[r] * be_inv;
-                    }
-                    for (int c = 0; c < sz_a; ++c) {
-                        const double vac_inv = va[c] * inv_d;
-                        double *col_ptr = &S_(off_a, off_a + c);
-                        for (int r = 0; r <= c; ++r) {
-                            col_ptr[r] -= va[r] * vac_inv;
-                        }
-                    }
-                    int pos_b = pos_a + sz_a;
-                    for (int b = a + 1; b < fs.n_blocks; ++b) {
-                        const int off_b = fs.blk_off[b];
-                        const int sz_b = fs.blk_sz[b];
-                        const double *vb = fs.h_ef_vals + pos_b;
-                        for (int c = 0; c < sz_b; ++c) {
-                            const double vbc_inv = vb[c] * inv_d;
-                            double *col_ptr = &S_(off_a, off_b + c);
-                            for (int r = 0; r < sz_a; ++r) {
-                                col_ptr[r] -= va[r] * vbc_inv;
-                            }
-                        }
-                        pos_b += sz_b;
-                    }
-                }
-                pos_a += sz_a;
-            }
-        }
-
-        // Dense Cholesky on upper triangle of S_ (nf <= 178).
-        if (nf_ > 0) {
+            // Dense Cholesky on upper triangle of S_ (nf <= kMaxFDim).
             Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>, Eigen::Upper> llt(S_);
             if (llt.info() != Eigen::Success) {
                 return false;
@@ -2836,26 +3327,10 @@ class FastSchurLmSolver {
         }
 
         // Exact back-substitution for all ne scalar inverse depths.
-        for (int f = 0; f < ne; ++f) {
-            const double inv_d = inv_d_buf_[f];
-            if (inv_d == 0.0) {
-                dx_e_(f) = 0.0;
-                continue;
-            }
-            const FeatureSchur &fs = schur_buf_[f];
-            double dot = 0.0;
-            int pos = 0;
-            for (int a = 0; a < fs.n_blocks; ++a) {
-                const int off_a = fs.blk_off[a];
-                const int sz_a = fs.blk_sz[a];
-                const double *va = fs.h_ef_vals + pos;
-                const double *xf = dx_f_.data() + off_a;
-                for (int r = 0; r < sz_a; ++r) {
-                    dot += va[r] * xf[r];
-                }
-                pos += sz_a;
-            }
-            dx_e_(f) = -(fs.b_e + dot) * inv_d;
+        if (par_feat) {
+            runParallelTask(TaskKind::BACK_SUB, active_threads_);
+        } else {
+            backSubRange(0, ne);
         }
         return dx_e_.allFinite();
     }
@@ -2924,6 +3399,8 @@ class FastSchurLmSolver {
     bool est_ex_ = false;
     bool est_td_ = false;
     int nf_ = 0;
+    int pose_end_ = 0;
+    int tail_start_ = 0;
     int f_blocks_ = 0;
     int off_pose_[kMaxFrames] = {};
     int off_sb_[kMaxFrames] = {};
@@ -2979,4 +3456,29 @@ class FastSchurLmSolver {
     Eigen::VectorXd dx_e_;
     std::vector<FeatureSchur> schur_buf_;
     std::vector<double> inv_d_buf_;
+
+    // Persistent lightweight 3-worker BIG-core pool (calling thread + 3 workers = 4 threads).
+    int active_threads_ = 1;
+    bool pool_spin_enabled_ = false;
+    std::mutex pool_mtx_;
+    std::condition_variable pool_cv_;
+    std::mutex pool_done_mtx_;
+    std::condition_variable pool_done_cv_;
+    uint64_t pool_epoch_ = 0;
+    std::atomic<uint64_t> pool_dispatch_word_{0};
+    std::atomic<bool> pool_in_batch_{false};
+    std::atomic<bool> pool_stop_atomic_{false};
+    std::atomic<int> pool_remaining_{0};
+    bool pool_stop_ = false;
+    bool pool_gpu_laser_ = true;
+    TaskKind pool_task_ = TaskKind::NONE;
+    const State *pool_state_ = nullptr;
+    double pool_mu_ = 0.0;
+    double main_task_cost2_ = 0.0;
+    bool main_task_ok_ = true;
+    int f_slice_[kMaxThreads + 1] = {};
+    int schur_slice_[kMaxThreads + 1] = {};
+    int s_slice_[kMaxThreads + 1] = {};
+    WorkerScratch worker_scratch_[kMaxWorkers];
+    std::vector<std::thread> pool_workers_;
 };

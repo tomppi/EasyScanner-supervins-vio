@@ -612,4 +612,343 @@ class LaserStripeFilterTest {
         }
         assertEquals("Distorted edge LASER_CAM points must survive compaction", 25, keptCam)
     }
+
+    @Test
+    fun acceptsCloseRangeBloomingGreenLaser1920x1440AndRejectsWhiteLamp() {
+        val w = 1920
+        val h = 1440
+        val cx = 960
+        // Bright 520 nm green line laser at ~20-23 cm: 28 px wide white-hot saturated core
+        // flanked by 18 px green blooming halos on both sides.
+        val planes = makeYuv(w, h) { x, _ ->
+            val d = abs(x - cx).toDouble()
+            when {
+                d <= 14.0 -> intArrayOf(255, 255, 255)
+                d <= 32.0 -> {
+                    val t = 1.0 - (d - 14.0) / 18.0
+                    intArrayOf(
+                        (55.0 + 95.0 * t * t).toInt(),
+                        (110.0 + 145.0 * t).toInt().coerceAtMost(255),
+                        (55.0 + 95.0 * t * t).toInt(),
+                    )
+                }
+                else -> intArrayOf(75, 78, 76)
+            }
+        }
+        val pts = (200 until 1240 step 8).map { cx.toFloat() to it.toFloat() }
+        val res = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "green")
+        assertTrue("close-range blooming green laser must pass LaserStripeFilter: $verdict", verdict.accepted)
+        assertTrue("expected >= 100 kept points, got ${verdict.passedPoints}", verdict.passedPoints >= 100)
+
+        // Control: identical 28 px white light strip with NO flanking green halos must be rejected!
+        val lampPlanes = makeYuv(w, h) { x, _ ->
+            if (abs(x - cx) <= 14) intArrayOf(255, 255, 255) else intArrayOf(75, 78, 76)
+        }
+        val lampRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val lampVerdict = LaserStripeFilter.filterInPlace(lampRes, lampPlanes, "green")
+        assertFalse("pure white lamp with no green halo must be rejected: $lampVerdict", lampVerdict.accepted)
+    }
+
+    @Test
+    fun acceptsClippedGreenBloomAndAsymmetricWarmFlankWhileRejectingFlatGreenSurface() {
+        val w = 1920
+        val h = 1440
+        val cx = 960
+        // 1. Clipped pure-green close-range bloom (G=255, Y≈183 < 215) 20 px wide + 18 px green halo
+        //    with slightly warm desk R-bleed on the right flank (hue ~75°). Must pass cleanly!
+        val clippedGreenPlanes = makeYuv(w, h) { x, _ ->
+            val dx = x - cx
+            val d = abs(dx).toDouble()
+            when {
+                d <= 10.0 -> intArrayOf(85, 255, 85)
+                d <= 28.0 -> {
+                    val t = 1.0 - (d - 10.0) / 18.0
+                    val rVal = if (dx > 0) (90.0 + 125.0 * t).toInt() else (60.0 + 40.0 * t).toInt()
+                    val gVal = (90.0 + 165.0 * t).toInt().coerceAtMost(255)
+                    val bVal = (60.0 + 55.0 * t).toInt()
+                    intArrayOf(rVal, gVal, bVal)
+                }
+                else -> intArrayOf(75, 78, 72)
+            }
+        }
+        val pts = (200 until 1240 step 8).map { cx.toFloat() to it.toFloat() }
+        val res = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val verdict = LaserStripeFilter.filterInPlace(res, clippedGreenPlanes, "green")
+        assertTrue("clipped-green 23cm blooming laser must pass: $verdict diag=${LaserStripeFilter.lastDiag.compact()}", verdict.accepted)
+        assertTrue("expected >= 100 kept points, got ${verdict.passedPoints}", verdict.passedPoints >= 100)
+
+        // 2. Bright green stripe on a bright light-gray object where halo saturation is ~55 (44..71)
+        //    on a 16 px white-hot core. Must pass via greenHaloResponse!
+        val lightSurfacePlanes = makeYuv(w, h) { x, _ ->
+            val d = abs(x - cx).toDouble()
+            when {
+                d <= 8.0 -> intArrayOf(252, 255, 250)
+                d <= 20.0 -> intArrayOf(192, 255, 192) // c=63, S=63 (< 72 MIN_CORE_SAT, >= 44 MIN_HALO_SAT)
+                else -> intArrayOf(145, 148, 145)
+            }
+        }
+        val lightRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val lightVerdict = LaserStripeFilter.filterInPlace(lightRes, lightSurfacePlanes, "green")
+        assertTrue("white-hot green laser on bright surface (S~63 halo) must pass: $lightVerdict diag=${LaserStripeFilter.lastDiag.compact()}", lightVerdict.accepted)
+
+        // 3. Control: flat bright-green wall/poster (G=250 everywhere) must STILL be rejected!
+        val flatGreenWall = makeYuv(w, h) { _, _ -> intArrayOf(85, 250, 85) }
+        val wallRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val wallVerdict = LaserStripeFilter.filterInPlace(wallRes, flatGreenWall, "green")
+        assertFalse("flat bright green wall must be rejected: $wallVerdict", wallVerdict.accepted)
+
+        // 4. Control: sharp bright-green step edge (G=250 on right, neutral on left) must be rejected!
+        val greenStepEdge = makeYuv(w, h) { x, _ ->
+            if (x >= cx - 5) intArrayOf(85, 250, 85) else intArrayOf(150, 150, 150)
+        }
+        val edgeRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val edgeVerdict = LaserStripeFilter.filterInPlace(edgeRes, greenStepEdge, "green")
+        assertFalse("bright green step edge must be rejected: $edgeVerdict", edgeVerdict.accepted)
+    }
+
+    @Test
+    fun acceptsFold5CyanGreen520nmStripeWithBExceedingGAndRejectsSkyBlue() {
+        val w = 640
+        val h = 480
+        val cx = 320
+        // Real Fold5 520 nm green laser pixels where Bayer blue slightly exceeds green (hue ~182°..185°).
+        val cyanGreenPlanes = makeYuv(w, h) { x, _ ->
+            val d = abs(x - cx)
+            when {
+                d <= 2 -> intArrayOf(62, 248, 255)   // hue ≈ 182.2° (B > G!)
+                d <= 4 -> intArrayOf(58, 236, 247)   // hue ≈ 183.5° (B > G!)
+                else -> intArrayOf(70, 72, 68)
+            }
+        }
+        val pts = (60 until 420 step 4).map { cx.toFloat() to it.toFloat() }
+        val res = makeResult(pts, includePoseAndCam = false)
+        val verdict = LaserStripeFilter.filterInPlace(res, cyanGreenPlanes, "green")
+        assertTrue("520 nm cyan-green stripe with B slightly > G must pass: $verdict diag=${LaserStripeFilter.lastDiag.compact()}", verdict.accepted)
+
+        // Control: sky-blue / royal-blue stripe (hue ~205° >= 192°) must stay rejected!
+        val skyBluePlanes = makeYuv(w, h) { x, _ ->
+            val d = abs(x - cx)
+            when {
+                d <= 2 -> intArrayOf(75, 180, 255)   // hue = 205°
+                d <= 4 -> intArrayOf(72, 130, 190)   // hue = 210°
+                else -> intArrayOf(70, 72, 68)
+            }
+        }
+        val blueRes = makeResult(pts, includePoseAndCam = false)
+        val blueVerdict = LaserStripeFilter.filterInPlace(blueRes, skyBluePlanes, "green")
+        assertFalse("sky-blue stripe (>= 192°) must be rejected: $blueVerdict", blueVerdict.accepted)
+    }
+
+    @Test
+    fun acceptsDimMatteBlackLaserRecoveredByHysteresisWhileRejectingDarkFlatRed() {
+        // Dim matte-black surface (28, 30, 28) with a faint red laser peak (104, 52, 54):
+        // dom=104 (< old 125, >= 95), resp=52 (c=52, S=127 >= 52), dDom=76 >= 22, dChroma=52 >= 24.
+        // Also test an even fainter dark-gray laser (102, 62, 64 -> c=40 < old 48, >= 32, S=100 >= 52).
+        val matteBlackPlanes = makeYuv(640, 480) { _, y ->
+            val d = abs(y - 240).toDouble()
+            val k = exp(-d * d / 3.5)
+            val bg = intArrayOf(60, 62, 60)
+            val laser = intArrayOf(104, 62, 64)
+            IntArray(3) { (bg[it] * (1.0 - k) + laser[it] * k).toInt() }
+        }
+        val pts = (80 until 560 step 4).map { it.toFloat() to 240f }
+        val res = makeResult(pts, includePoseAndCam = false)
+        val verdict = LaserStripeFilter.filterInPlace(res, matteBlackPlanes, "red")
+        assertTrue("dim laser on matte dark surface must pass relaxed cutoffs: $verdict diag=${LaserStripeFilter.lastDiag.compact()}", verdict.accepted)
+
+        // Control: uniform dark red surface (104, 62, 64 everywhere, no ridge) must stay rejected!
+        val flatDarkRed = makeYuv(640, 480) { _, _ -> intArrayOf(104, 62, 64) }
+        val flatRes = makeResult(pts, includePoseAndCam = false)
+        val flatVerdict = LaserStripeFilter.filterInPlace(flatRes, flatDarkRed, "red")
+        assertFalse("flat dark red surface without ridge must stay rejected: $flatVerdict", flatVerdict.accepted)
+    }
+
+    @Test
+    fun preservesSmall60pxMechanicalTabOn12MpFrame() {
+        // 4080x3060 (12 MP, scale=4.25): previously minSegPts=60 and minSegSpan=127.5 px erased
+        // genuine 60 px mechanical tabs/fins. With minSegPts<=24 and minSegSpan<=48 px, a clean
+        // 60 px tab (30 points spaced every 2 px) must be preserved.
+        val w = 4080
+        val h = 3060
+        val cx = 2040
+        val y0 = 1500
+        val y1 = 1560 // 60 px tall mechanical tab (< old 127.5 px span floor!)
+        val yPlane = ByteArray(w * h) { 55 }
+        val cw = w / 2
+        val ch = h / 2
+        val uPlane = ByteArray(cw * ch) { 128.toByte() }
+        val vPlane = ByteArray(cw * ch) { 128.toByte() }
+        for (py in (y0 - 4)..(y1 + 4)) {
+            for (px in (cx - 16)..(cx + 16)) {
+                val d = abs(px - cx).toDouble()
+                val k = exp(-d * d / (2.0 * 3.0 * 3.0))
+                val r = (55.0 + 200.0 * k).toInt().coerceIn(0, 255)
+                val g = (55.0 * (1.0 - 0.7 * k)).toInt().coerceIn(0, 255)
+                val b = (55.0 * (1.0 - 0.6 * k)).toInt().coerceIn(0, 255)
+                yPlane[py * w + px] = (0.299 * r + 0.587 * g + 0.114 * b).toInt().coerceIn(0, 255).toByte()
+                if ((py and 1) == 0 && (px and 1) == 0) {
+                    val ci = (py / 2) * cw + (px / 2)
+                    uPlane[ci] = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b).toInt().coerceIn(0, 255).toByte()
+                    vPlane[ci] = (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b).toInt().coerceIn(0, 255).toByte()
+                }
+            }
+        }
+        val planes = LaserStripeFilter.YuvPlanes(
+            width = w, height = h,
+            y = ByteBuffer.wrap(yPlane), yStride = w,
+            u = ByteBuffer.wrap(uPlane), v = ByteBuffer.wrap(vPlane),
+            uvStride = cw, uvPixelStride = 1,
+        )
+        val pts = (y0..y1 step 2).map { cx.toFloat() to it.toFloat() } // 31 pts, 60 px span
+        val res = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val verdict = LaserStripeFilter.filterInPlace(res, planes, "red")
+        assertTrue(
+            "60 px mechanical tab on 12 MP frame must survive minSegPts<=24 / minSegSpan<=48: $verdict diag=${LaserStripeFilter.lastDiag.compact()}",
+            verdict.accepted && verdict.passedPoints >= 24,
+        )
+    }
+
+    @Test
+    fun bilinearChromaInterpolationSmoothsAcross2x2ChromaBoundary() {
+        // Uniform luma Y=128 everywhere, sharp chroma step at chroma col cx=10 (luma x=20):
+        // cx < 10 has neutral V=128, cx >= 10 has red V=220.
+        // With 9/3/3/1 bilinear chroma interpolation, x=20 (even, blends 1/4 from cx=9) must have
+        // strictly lower R than x=21 (odd, blends 1/4 from cx=11), whereas nearest-neighbor gave identical R.
+        val w = 64
+        val h = 32
+        val cw = w / 2
+        val ch = h / 2
+        val y = ByteArray(w * h) { 128.toByte() }
+        val u = ByteArray(cw * ch) { 128.toByte() }
+        val v = ByteArray(cw * ch)
+        for (cy in 0 until ch) {
+            for (cx in 0 until cw) {
+                v[cy * cw + cx] = if (cx >= 10) 220.toByte() else 128.toByte()
+            }
+        }
+        val planes = LaserStripeFilter.YuvPlanes(
+            width = w, height = h,
+            y = ByteBuffer.wrap(y), yStride = w,
+            u = ByteBuffer.wrap(u), v = ByteBuffer.wrap(v),
+            uvStride = cw, uvPixelStride = 1,
+        )
+        fun centerR(x: Int): Int {
+            val cs = LaserStripeFilter.sampleCrossSection(planes, x.toFloat(), 16f, 1f, 0f)
+            val token = cs.split(' ').first { it.startsWith("0:") }
+            return token.substringAfter("0:").substringBefore(',').toInt()
+        }
+        val r19 = centerR(19)
+        val r20 = centerR(20)
+        val r21 = centerR(21)
+        assertTrue("bilinear chroma must increase smoothly across boundary: r19=$r19 r20=$r20 r21=$r21", r19 < r20 && r20 < r21)
+    }
+
+    @Test
+    fun multiChainJumpGuardPreservesOverlappingForegroundBoxEndpoints() {
+        // Two overlapping green vertical stripes on the same rows (background wall at x=160,
+        // rows 40..200; foreground box at x=80, rows 80..150), emitted sequentially as two chains.
+        // Without the tangent jump guard, endpoints around the wall->box boundary compute a bogus
+        // diagonal normal pointing across the jump instead of perpendicular to each stripe.
+        val w = 320
+        val h = 240
+        val img = makeYuv(w, h) { x, y ->
+            val dWall = if (y in 34..206) abs(x - 160.0) else 999.0
+            val dBox = if (y in 74..156) abs(x - 80.0) else 999.0
+            val d = minOf(dWall, dBox)
+            if (d <= 2.5) {
+                val k = exp(-(d * d) / (2.0 * 1.2 * 1.2))
+                intArrayOf(
+                    (40.0 * (1.0 - k) + 60.0 * k).toInt(),
+                    (42.0 * (1.0 - k) + 245.0 * k).toInt(),
+                    (36.0 * (1.0 - k) + 195.0 * k).toInt(),
+                )
+            } else {
+                intArrayOf(40, 42, 36)
+            }
+        }
+        val pts = buildList {
+            for (y in 40..200) add(160f to y.toFloat())
+            for (y in 80..150) add(80f to y.toFloat())
+        }
+        val res = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat()
+            data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val verdict = LaserStripeFilter.filterInPlace(res, img, "green")
+        assertTrue(
+            "Both background wall and foreground box chains must pass 100% across jump boundary: $verdict diag=${LaserStripeFilter.lastDiag.compact()}",
+            verdict.accepted && verdict.passedPoints == pts.size,
+        )
+    }
+
+    @Test
+    fun v1593RecoversCyanShiftMatteBlackSameColorAndRejectsRedMarkerOnBeige() {
+        val w = 320
+        val h = 240
+        val pts = (40..200).map { 160f to it.toFloat() }
+
+        // 1. Tungsten cyan-shifted 520 nm core (H=193 deg, peak ~159,233,254 on dark cardboard)
+        val cyanImg = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            val k = exp(-(d * d) / (2.0 * 1.8 * 1.8))
+            intArrayOf(
+                (14.0 + 145.0 * k).toInt().coerceIn(0, 255),
+                (15.0 + 218.0 * k).toInt().coerceIn(0, 255),
+                (9.0 + 245.0 * k).toInt().coerceIn(0, 255),
+            )
+        }
+        val cyanRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat(); data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val cyanV = LaserStripeFilter.filterInPlace(cyanRes, cyanImg, "green")
+        assertTrue("Tungsten cyan-shifted 520 nm core (H=193 deg) must pass: $cyanV diag=${LaserStripeFilter.lastDiag.compact()}", cyanV.accepted && cyanV.passedPoints >= 150)
+
+        // 2. Matte black PLA (dark bg=16, green laser peak G=78 < 95)
+        val blackImg = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            val k = exp(-(d * d) / (2.0 * 1.5 * 1.5))
+            intArrayOf(
+                (16.0 + 5.0 * k).toInt(),
+                (16.0 + 62.0 * k).toInt(),
+                (17.0 + 52.0 * k).toInt(),
+            )
+        }
+        val blackRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat(); data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val blackV = LaserStripeFilter.filterInPlace(blackRes, blackImg, "green")
+        assertTrue("Matte black PLA green stripe (G=78) must pass: $blackV diag=${LaserStripeFilter.lastDiag.compact()}", blackV.accepted && blackV.passedPoints >= 150)
+
+        // 3. Subtractive red marker stroke (185,42,35) on beige cardboard (150,120,90) must be REJECTED
+        val markerImg = makeYuv(w, h) { x, _ ->
+            if (abs(x - 160) <= 1) intArrayOf(185, 42, 35) else intArrayOf(150, 120, 90)
+        }
+        val markerRes = makeResult(pts, includePoseAndCam = false).apply {
+            data[FrameResult.H.FRAME_W] = w.toFloat(); data[FrameResult.H.FRAME_H] = h.toFloat()
+        }
+        val markerV = LaserStripeFilter.filterInPlace(markerRes, markerImg, "red")
+        assertFalse("Subtractive red marker on beige cardboard must be rejected: $markerV", markerV.accepted)
+    }
 }

@@ -19,7 +19,7 @@ use scan_algo::config::{self, Config, IntrinsicsFile, SavedPlane};
 use scan_algo::focus::laplacian_variance;
 use scan_algo::geom::{FaceOutFrame, Intrinsics, Pose, V3, euler_xyz_deg};
 use scan_algo::keyframe::{Due, Hold, Miss, PoseTrack, TrackedPose, Trigger};
-use scan_algo::laser::{LaserDetector, LaserParams, Roi, YuvFrame};
+use scan_algo::laser::{CorridorPolicy, GpuLaserMode, LaserDetector, LaserParams, Roi, YuvFrame};
 use scan_algo::photo_session::{Cylinder, PhotoSession, SessionInfo};
 use scan_algo::plane::{PlaneCalibrator, PlaneFit};
 use scan_algo::stripe::{self, BoardStripe};
@@ -235,7 +235,11 @@ impl Engine {
             cloud_unsaved: false,
             preview: Vec::new(),
             frame_no: 0,
-            laser: LaserDetector::default(),
+            laser: {
+                let mut d = LaserDetector::default();
+                d.set_gpu_mode(if cfg.laser.gpu { GpuLaserMode::Auto } else { GpuLaserMode::ForceCpu });
+                d
+            },
             laser_px: Vec::new(),
             laser_cam: Vec::new(),
             full_roi: Roi::default(),
@@ -304,6 +308,7 @@ impl Engine {
         self.calib.target = cfg.calib_views.max(4);
         self.plane_cal.min_lines = cfg.plane_views.max(3);
         self.cloud.max_points = cfg.max_cloud_points;
+        self.laser.set_gpu_mode(if cfg.laser.gpu { GpuLaserMode::Auto } else { GpuLaserMode::ForceCpu });
         self.cfg = cfg;
         let k_before = self.k_base;
         self.reload_calibrations();
@@ -599,6 +604,8 @@ impl Engine {
             // (avoiding 20-26 ms full 1920x1440 CPU laser scans while keeping full-res laser.rs subpixel centroids).
             let use_freehand_corridor =
                 (pose.is_none() || (ar.is_some() && !ar_plane_cal)) && self.cfg.laser.without_board;
+            let gpu_laser_active = self.cfg.laser.gpu && self.laser.ensure_gpu_ready();
+            let corridor_policy = CorridorPolicy::for_frame(f.width, f.height, gpu_laser_active);
             if use_ext_roi && !self.calib_active && (pose.is_some() || self.cfg.laser.without_board) {
                 if ext_roi_empty {
                     if !ext_roi_paced_skip {
@@ -621,13 +628,16 @@ impl Engine {
                         let full_area = (f.width * f.height).max(1);
                         let ext_area = ((cx1 - cx0) as usize) * (cy1 - cy0);
                         let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
-                        let max_tracked_age = if f.width * f.height > 4_000_000 { 24 } else { 12 };
+                        let max_tracked_age = corridor_policy.max_tracked_age;
                         let min_tracked_pts = (40.0 * hi_scale).round() as usize;
-                        // Intersect the 3D-Box external ROI with the narrow tracked laser-stripe
-                        // corridor so a close-range 3D box never disables stripe tracking!
+                        // When GPU laser is active, scan the ENTIRE external 3D Scan Box ROI
+                        // (`clip_ext_roi_to_corridor == false`) so adjacent stepped box faces are
+                        // never blinded by a narrow previous-frame stripe corridor. Only intersect
+                        // down to the tracked corridor in pure CPU laser mode.
                         let mut tried_corridor = false;
                         let mut expand_next_frame = false;
-                        if use_freehand_corridor
+                        if corridor_policy.clip_ext_roi_to_corridor
+                            && use_freehand_corridor
                             && self.tracked_roi_valid
                             && self.tracked_roi_age < max_tracked_age
                         {
@@ -658,7 +668,10 @@ impl Engine {
                                         (b_lo > o_lo && c < b_lo as f32 + edge_pad)
                                             || (b_hi < o_hi && c > b_hi as f32 - edge_pad)
                                     });
-                                    if !found || self.laser_px.len() < (min_tracked_pts / 2).max(16) {
+                                    if !found
+                                        || self.laser_px.len() < (min_tracked_pts / 2).max(16)
+                                        || (near_edge && corridor_policy.immediate_rescan_on_near_edge)
+                                    {
                                         roi_frac = ext_area as f64 / full_area as f64;
                                         found = self.laser.detect(f, &self.ext_roi, &params, &mut self.laser_px);
                                         self.tracked_roi_age = 0;
@@ -676,8 +689,8 @@ impl Engine {
                             self.tracked_roi_age = 0;
                         }
                         // Refresh tracked stripe corridor from the detected stripe inside ext_roi
-                        // unless near_edge requested an expanded full-ext_roi pass on the next frame.
-                        if expand_next_frame {
+                        // only in CPU corridor mode (GPU always scans full ext_roi).
+                        if expand_next_frame || !corridor_policy.clip_ext_roi_to_corridor {
                             self.tracked_roi_valid = false;
                         } else if use_freehand_corridor && found && self.laser_px.len() >= min_tracked_pts {
                             let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -723,7 +736,7 @@ impl Engine {
                 }
             } else if use_freehand_corridor {
                 let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
-                let max_tracked_age = if f.width * f.height > 4_000_000 { 24 } else { 12 };
+                let max_tracked_age = corridor_policy.max_tracked_age;
                 let min_tracked_pts = (40.0 * hi_scale).round() as usize;
                 let full_area = (f.width * f.height).max(1);
                 // Reconstruct full-span tracked_roi from tracked_roi_bounds so transitioning from
@@ -769,12 +782,15 @@ impl Engine {
                         (b_lo > 0 && c < b_lo as f32 + edge_pad)
                             || (b_hi < max_dim && c > b_hi as f32 - edge_pad)
                     });
-                    if !found || self.laser_px.len() < (min_tracked_pts / 2).max(16) {
+                    if !found
+                        || self.laser_px.len() < (min_tracked_pts / 2).max(16)
+                        || (near_edge && corridor_policy.immediate_rescan_on_near_edge)
+                    {
                         roi_frac = 1.0;
                         found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
                         self.tracked_roi_age = 0;
                     } else if near_edge {
-                        // Avoid scanning twice on the same frame (which spikes latency 2x):
+                        // Pure CPU mode: avoid scanning twice on the same frame (which spikes latency 2x):
                         // keep this frame's valid stripe and expand to full ROI on the next frame.
                         expand_next_frame = true;
                         self.tracked_roi_valid = false;
@@ -786,8 +802,8 @@ impl Engine {
                     self.tracked_roi_age = 0;
                 }
                 // Update tracked corridor from current frame's detected stripe unless near_edge
-                // explicitly requested a full-frame expansion pass on the next frame.
-                if expand_next_frame {
+                // requested a next-frame full-frame expansion or GPU scans full-frame every frame.
+                if expand_next_frame || max_tracked_age == 0 {
                     self.tracked_roi_valid = false;
                 } else if found && self.laser_px.len() >= min_tracked_pts {
                     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);

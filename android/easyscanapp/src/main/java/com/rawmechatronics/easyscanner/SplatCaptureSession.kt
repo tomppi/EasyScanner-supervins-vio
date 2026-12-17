@@ -299,6 +299,7 @@ class SplatCaptureSession(
         trackingMode: String = "off",
         cameras: List<CameraSpec> = emptyList(),
         focusModel: FocusIntrinsicsModel? = null,
+        targetDir: File = sessionDir,
     ): File {
         val snap = snapshotEntries()
         val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -323,7 +324,7 @@ class SplatCaptureSession(
         sb.append("{\n")
         sb.append("  \"schema\": \"easyscanner.splat_session.v1\",\n")
         sb.append("  \"mode\": ").append(esc(mode)).append(",\n")
-        sb.append("  \"session_id\": ").append(esc(sessionDir.name)).append(",\n")
+        sb.append("  \"session_id\": ").append(esc(targetDir.name)).append(",\n")
         sb.append("  \"created_utc\": ").append(esc(utc)).append(",\n")
         sb.append("  \"camera_id\": ").append(esc(cameraId)).append(",\n")
         sb.append("  \"width\": ").append(lastWidth).append(",\n")
@@ -344,7 +345,32 @@ class SplatCaptureSession(
         if (focusModel != null && focusModel.refDiopters.isFinite() && focusModel.refDiopters >= 0.0) {
             sb.append("  \"focus_ref_d\": ").append(String.format(Locale.US, "%.4f", focusModel.refDiopters)).append(",\n")
         }
-        val cam0Ref = cameras.firstOrNull { it.index == 0 }
+        val cam0Ref = cameras.firstOrNull { it.index == 0 } ?: calibratedIntrinsicsJson?.let { raw ->
+            runCatching {
+                val obj = org.json.JSONObject(raw)
+                val w = obj.optInt("width", 0)
+                val h = obj.optInt("height", 0)
+                val fx = obj.optDouble("fx", 0.0)
+                val fy = obj.optDouble("fy", 0.0)
+                if (w > 0 && h > 0 && fx > 0.0 && fy > 0.0) {
+                    val da = obj.optJSONArray("dist")
+                    CameraSpec(
+                        index = 0,
+                        label = obj.optString("lens_role", "wide"),
+                        cameraId = cameraId,
+                        physicalId = null,
+                        width = w,
+                        height = h,
+                        fx = fx,
+                        fy = fy,
+                        cx = obj.optDouble("cx", w * 0.5),
+                        cy = obj.optDouble("cy", h * 0.5),
+                        dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 },
+                        calibrated = obj.optBoolean("calibrated", true),
+                    )
+                } else null
+            }.getOrNull()
+        }
         if (markerSizeMm.isFinite() && markerSizeMm > 0.0) {
             sb.append("  \"marker_size_mm\": ").append(String.format(Locale.US, "%.2f", markerSizeMm)).append(",\n")
         }
@@ -454,9 +480,58 @@ class SplatCaptureSession(
             sb.append(if (idx + 1 < snap.size) "},\n" else "}\n")
         }
         sb.append("  ]\n}\n")
-        val out = File(sessionDir, MANIFEST_NAME)
+        val out = File(targetDir, MANIFEST_NAME)
         out.writeText(sb.toString())
         return out
+    }
+
+    /**
+     * Migrates staged Pre-Scan photos (and optional masks) into [targetDir], writes `splat_session.json`
+     * stamped with `targetDir.name`, and deletes the temporary staging directory when distinct.
+     */
+    fun migratePhotosAndWriteManifest(
+        targetDir: File,
+        cameraId: String,
+        calibratedIntrinsicsJson: String? = null,
+        mode: String = "fused",
+        markerSizeMm: Double = 0.0,
+        trackingMode: String = "off",
+        cameras: List<CameraSpec> = emptyList(),
+        focusModel: FocusIntrinsicsModel? = null,
+    ): File {
+        val sameDir = runCatching { targetDir.canonicalFile == sessionDir.canonicalFile }.getOrDefault(false)
+        if (!sameDir) {
+            fun moveDirContents(srcDir: File, dstDir: File) {
+                if (!srcDir.isDirectory) return
+                val children = srcDir.listFiles() ?: return
+                if (children.isEmpty()) return
+                dstDir.mkdirs()
+                for (f in children) {
+                    if (!f.isFile) continue
+                    val dst = File(dstDir, f.name)
+                    if (!f.renameTo(dst)) {
+                        f.copyTo(dst, overwrite = true)
+                        f.delete()
+                    }
+                }
+            }
+            moveDirContents(photosDir, File(targetDir, "splat_photos"))
+            moveDirContents(masksDir, File(targetDir, "masks"))
+        }
+        val manifest = writeManifest(
+            cameraId = cameraId,
+            calibratedIntrinsicsJson = calibratedIntrinsicsJson,
+            mode = mode,
+            markerSizeMm = markerSizeMm,
+            trackingMode = trackingMode,
+            cameras = cameras,
+            focusModel = focusModel,
+            targetDir = targetDir,
+        )
+        if (!sameDir) {
+            runCatching { sessionDir.deleteRecursively() }
+        }
+        return manifest
     }
 
     private fun poseSeparated(a: RigidPose, b: RigidPose, minDistM: Double, minRotDeg: Double): Boolean {

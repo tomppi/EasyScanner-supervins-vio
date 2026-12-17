@@ -61,6 +61,7 @@ struct ImageInput {
     // Visual-inertial odometry camera pose at capture, world -> camera (row-major R then t).
     // When present the SfM can use it as the pose source instead of bootstrapping from images.
     bool hasVio = false;
+    bool vioGlobalBaVerified = false;
     double vioR[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double vioT[3] = {0, 0, 0};
     // Optional per-frame FocusIntrinsicsModel K(D) correction relative to the lens anchor K_ref:

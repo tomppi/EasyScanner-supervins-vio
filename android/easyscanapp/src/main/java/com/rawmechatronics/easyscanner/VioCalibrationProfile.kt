@@ -87,6 +87,28 @@ object VioCalibrationProfile {
     }
 
     /**
+     * Pins [r]'s inter-camera stereo baseline magnitude `||t||` to [fixedBaselineMeters] (when valid >= 3 mm)
+     * while preserving calibrated relative rotation `R`, unit epipolar direction `t / ||t||`, and Wide's
+     * camera-IMU transform, updating `tWideFromUw`, `tUwFromWide`, and `uw.tCamImu16` consistently.
+     */
+    fun pinBaseline(r: ResolvedStereoRoles, fixedBaselineMeters: Double): ResolvedStereoRoles {
+        if (!fixedBaselineMeters.isFinite() || fixedBaselineMeters < 0.003) return r
+        val tUwFromWidePinned = StereoCameraRig.pinTransformBaseline(r.tUwFromWide, fixedBaselineMeters)
+        val tWideFromUwPinned = StereoCameraRig.invertSe3(tUwFromWidePinned)
+        val uwTImuPinned = StereoCameraRig.mul4x4(tUwFromWidePinned, r.wide.tCamImu16)
+        val uwYamlPinned = VioRunner.replaceKalibrTcamImu(r.uw.rawSectionYaml, uwTImuPinned)
+        return r.copy(
+            uw = r.uw.copy(
+                tCamImu16 = uwTImuPinned,
+                tCnCnm1_16 = tUwFromWidePinned,
+                rawSectionYaml = uwYamlPinned,
+            ),
+            tWideFromUw = tWideFromUwPinned,
+            tUwFromWide = tUwFromWidePinned,
+        )
+    }
+
+    /**
      * Formats a canonical stereo Kalibr YAML with `cam0 = Wide`, `cam1 = Ultrawide`, and
      * `T_cn_cnm1 = T_uw_from_wide` (the convention expected by `VioRunner.syncStereoSuperVinsConfig`).
      */

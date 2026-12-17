@@ -746,4 +746,112 @@ class VioSurfaceLaserCalibratorTest {
         assertNotNull("Must lock laser plane at ~28% in-frustum flat-desk ratio", latest)
         assertEquals(71.0, latest!!.baselineMm, 1.5)
     }
+
+    @Test
+    fun refitOverlayProjectsVioSurfacePointsAndAnchorsWhileLaserPaused() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.34), yawRad = 0.0, tiltFromDownRad = 0.12)
+        val rng = Random(9911)
+        // 48 flat desk VIO landmarks + 12 off-plane landmarks + 10 LighterGlue anchors; zero feed() calls (laser OFF).
+        val lm = FloatArray((48 + 12) * 3)
+        for (i in 0 until 48) {
+            val ix = i % 8; val iy = i / 8
+            lm[i * 3] = (-0.14 + ix * 0.04).toFloat()
+            lm[i * 3 + 1] = (-0.10 + iy * 0.04).toFloat()
+            lm[i * 3 + 2] = ((rng.nextDouble() - 0.5) * 0.002).toFloat()
+        }
+        for (i in 0 until 12) {
+            val idx = 48 + i
+            lm[idx * 3] = (-0.10 + (i % 4) * 0.06).toFloat()
+            lm[idx * 3 + 1] = (-0.06 + (i / 4) * 0.06).toFloat()
+            lm[idx * 3 + 2] = 0.09f
+        }
+        val anchors = FloatArray(10 * 3)
+        for (i in 0 until 10) {
+            anchors[i * 3] = (-0.09 + i * 0.02).toFloat()
+            anchors[i * 3 + 1] = 0.01f
+            anchors[i * 3 + 2] = 0.0f
+        }
+
+        val cal = VioSurfaceLaserCalibrator()
+        val ov = cal.updateRefitOverlay(
+            worldLandmarksM = lm,
+            loopAnchorPointsM = anchors,
+            poseWorldToCam = pose,
+            wideCam = cam,
+            vioRebootEpoch = 1,
+            laserPaused = true,
+        )
+        assertTrue("Overlay must detect flat VIO desk even while laser is OFF", ov.surfaceDetected)
+        assertTrue("Overlay must flag laserPaused=true when laser search is suppressed", ov.laserPaused)
+        assertTrue("Expected >= 40 flat-surface VIO dots, got ${ov.surfaceInlierCount}", ov.surfaceInlierCount >= 40)
+        assertTrue("Expected off-plane VIO dots, got ${ov.offPlaneCount}", ov.offPlaneCount >= 8)
+        assertTrue("Expected LighterGlue anchor marks, got ${ov.anchorMarkCount}", ov.anchorMarkCount >= 8)
+        assertEquals(0, ov.totalPoints)
+        assertEquals(ov, cal.lastOverlay)
+    }
+
+    @Test
+    fun dense64RaysPerFrameIngestsDenseStripeGeometryAndSolvesFast() {
+        assertEquals(64, VioSurfaceLaserCalibrator.MAX_RAYS_PER_FRAME)
+        val yr = Math.toRadians(16.5); val rr = Math.toRadians(-1.8)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -66.5
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1320.0, fy = 1320.0, cx = 960.0, cy = 720.0,
+            dist = doubleArrayOf(0.075, -0.10, 0.0, 0.0, 0.04),
+        )
+        val rng = Random(2027)
+        val landmarks = synthFlatTableLandmarksM(count = 240, halfExtentM = 0.34, noiseM = 0.001, outlierCount = 10, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+
+        // Generate dense 240-pixel laser stripes (simulating full 1920x1440 stripe) across 32 frames.
+        fun synthDenseStripe(pose: RigidPose): FloatArray {
+            val r = pose.r
+            val tx = pose.t[0] * 1000.0; val ty = pose.t[1] * 1000.0; val tz = pose.t[2] * 1000.0
+            val ncx = r[2]; val ncy = r[5]; val ncz = r[8]
+            val dc = -(ncx * tx + ncy * ty + ncz * tz)
+            val det = lx * ncz - lz * ncx
+            if (abs(det) < 1e-6) return FloatArray(0)
+            val out = ArrayList<Float>(520)
+            for (i in 0 until 240) {
+                val yc = -130.0 + 260.0 * (i / 239.0)
+                val rhs1 = -(ly * yc + ldMm)
+                val rhs2 = -(ncy * yc + dc)
+                val xc = (rhs1 * ncz - lz * rhs2) / det
+                val zc = (lx * rhs2 - ncx * rhs1) / det
+                if (zc < 125.0 || zc > 550.0) continue
+                val (u, v) = projectDistorted(xc / zc, yc / zc, cam)
+                if (u in 15f..(cam.width - 15f) && v in 15f..(cam.height - 15f)) {
+                    out.add((u + (rng.nextDouble() - 0.5) * 0.6).toFloat())
+                    out.add((v + (rng.nextDouble() - 0.5) * 0.6).toFloat())
+                }
+            }
+            return out.toFloatArray()
+        }
+
+        var maxFrameAdded = 0
+        val t0 = System.nanoTime()
+        for (step in 0 until 32) {
+            val hM = 0.16 + 0.28 * (step / 31.0)
+            val yaw = Math.toRadians(210.0 * (step / 31.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.13)
+            val px = synthDenseStripe(pose)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam)
+            if (cal.lastDiag.addedPoints > maxFrameAdded) maxFrameAdded = cal.lastDiag.addedPoints
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1e6
+
+        val plane = cal.lockedPlane
+        assertNotNull("Expected dense 64-ray calibration to lock", plane)
+        plane!!
+        assertTrue("Expected >= 48 rays/frame ingested (raised from 24 to 64), got $maxFrameAdded", maxFrameAdded >= 48)
+        assertTrue("Expected dense totalPoints >= 900, got ${plane.totalPoints}", plane.totalPoints >= 900)
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, plane.qualityGrade())
+        assertEquals(66.5, plane.baselineMm, 0.6)
+        assertEquals(16.5, plane.yawDeg, 0.20)
+        assertEquals(-1.8, plane.rollDeg, 0.20)
+        assertTrue("32 dense feeds + solves should finish fast (< 1000 ms on JVM), took $elapsedMs ms", elapsedMs < 1000.0)
+    }
 }

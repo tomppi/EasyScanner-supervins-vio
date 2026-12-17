@@ -69,10 +69,40 @@ class FocusIntrinsicsModelTest {
         assertEquals((-1.5 * (-2.0)) * 2.0, c1920.dCxPx, 0.1) // +6.0 px @ 1920w
         assertEquals((0.9 * (-2.0)) * 2.0, c1920.dCyPx, 0.1)  // -3.6 px @ 1440h
 
+        // Above dMax (4.5 D): focal breathing still extrapolates linearly to 4.8 D, while VCM
+        // principal-point shift clamps at the calibrated 4.5 D stop (+0.7 D from 3.8 D ref).
         val c640 = model.correctionAt(4.8, 640, 480)
         assertEquals(1.0 + 0.0065 * 1.0, c640.fxScale, 5e-4)
-        assertEquals((-1.5 * 1.0) * (640.0 / 960.0), c640.dCxPx, 0.05) // -1.0 px @ 640w
-        assertEquals((0.9 * 1.0) * (480.0 / 720.0), c640.dCyPx, 0.05)  // +0.6 px @ 480h
+        assertEquals((-1.5 * 0.7) * (640.0 / 960.0), c640.dCxPx, 0.05) // -0.70 px @ 640w (clamped at 4.5 D)
+        assertEquals((0.9 * 0.7) * (480.0 / 720.0), c640.dCyPx, 0.05)  // +0.42 px @ 480h (clamped at 4.5 D)
+    }
+
+    @Test
+    fun clampsPrincipalPointShiftOutsideCalibratedStopsWhileKeepingFocalBreathing() {
+        val model = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 1305.25, 1302.43, 970.92, 718.99, 1920.0, 1440.0, 0.35, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 1325.53, 1323.35, 976.09, 721.49, 1920.0, 1440.0, 0.56, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 1351.52, 1347.56, 985.04, 717.89, 1920.0, 1440.0, 0.58, "focus_curve"),
+            ),
+        )
+        assertTrue(model.hasEmpiricalCurve)
+        val atMin = model.correctionAt(1.8, 640, 480)
+        val atFar = model.correctionAt(0.5, 640, 480)
+        assertEquals("cx shift below dMin must clamp to first knot", atMin.dCxPx, atFar.dCxPx, 1e-9)
+        assertEquals("cy shift below dMin must clamp to first knot", atMin.dCyPx, atFar.dCyPx, 1e-9)
+        assertTrue("fx breathing must still decrease toward infinity", atFar.fxScale < atMin.fxScale)
+        assertTrue("fy breathing must still decrease toward infinity", atFar.fyScale < atMin.fyScale)
+
+        val atMax = model.correctionAt(4.5, 640, 480)
+        val atMacro = model.correctionAt(7.2, 640, 480)
+        assertEquals("cx shift above dMax must clamp to last knot", atMax.dCxPx, atMacro.dCxPx, 1e-9)
+        assertEquals("cy shift above dMax must clamp to last knot", atMax.dCyPx, atMacro.dCyPx, 1e-9)
+        assertTrue("fx breathing must still increase into macro", atMacro.fxScale > atMax.fxScale)
+        assertTrue("fy breathing must still increase into macro", atMacro.fyScale > atMax.fyScale)
+        assertTrue("Identity at refDiopters must remain exact", model.correctionAt(3.8, 640, 480).isIdentity)
     }
 
     @Test

@@ -33,9 +33,10 @@ namespace supervins {
 ///
 /// SuperVINS's sliding window (`WINDOW_SIZE = 10`) marginalizes and forgets feature tracks
 /// a few seconds after they leave the camera's field of view. `PersistentVioMap` remembers
-/// up to `kMaxLandmarks` (12,000) multi-view-verified 3D landmarks in `W_vio` for the entire
-/// scan (never evicted mid-scan; cleared only on VIO reboot/reset), freezing each landmark's
-/// original `W_vio` 3D anchor once it leaves the active window so drift never contaminates it.
+/// up to `kMaxLandmarks` (100,000) multi-view-verified 3D landmarks in `W_vio` for the entire
+/// scan (never evicted mid-scan; cleared only on VIO reboot/reset), allowing up to 3 running-average
+/// multi-view position refinements before freezing each landmark's original `W_vio` 3D anchor so
+/// drift never contaminates it (BA-locked landmarks remain permanently frozen).
 ///
 /// Whenever the camera pans back over a previously scanned region (2 seconds or 5 minutes
 /// later, including completing a 360° orbit), `matchFrame()` performs fast frustum culling,
@@ -45,11 +46,18 @@ namespace supervins {
 class PersistentVioMap {
 public:
   static constexpr int kDescDim = 64;
-  static constexpr size_t kMaxLandmarks = 20000;
-  static constexpr double kDedupCellM = 0.006;         // 6 mm spatial dedup cell
-  static constexpr double kDedupDist2M = 0.006 * 0.006;
+  static constexpr int kPatchRadius = 7;
+  static constexpr int kPatchSize = 15;
+  static constexpr float kMinPatchStd = 4.0f;
+  static constexpr double kZnccMinScore = 0.72;
+  static constexpr double kZnccMaxShiftCanonPx = 2.5;
+  static constexpr double kZnccAcceptReprojPx = 1.2;
+  static constexpr size_t kMaxLandmarks = 100000;
+  static constexpr double kDedupCellM = 0.0025;        // 2.5 mm spatial dedup cell
+  static constexpr double kDedupDist2M = 0.0025 * 0.0025;
   static constexpr float kDedupDescCos = 0.76f;
-  static constexpr double kFreezeGapSec = 0.45;        // freeze p_w once track leaves window
+  static constexpr double kFreezeGapSec = 1.2;         // freeze p_w once track leaves window
+  static constexpr uint8_t kMaxPosRefinements = 3;     // running-average refinements before freezing
   static constexpr double kMinRevisitAgeSec = 0.45;    // ignore landmarks still in current pass
   static constexpr double kMinMapWarmupSec = 0.80;
   static constexpr double kMinDepthM = 0.08;
@@ -72,9 +80,9 @@ public:
   static constexpr int kMinInliersRoi = 8;
   static constexpr double kMinSpanMajorPx = 45.0;
   static constexpr double kMinSpanMinorPx = 25.0;
-  static constexpr int kMaxObsPerFrame = 32;
+  static constexpr int kMaxObsPerFrame = 96;
   static constexpr double kRelockHighlightSec = 1.5; // Highlight re-observed memory points for 1.5 s
-  static constexpr int kMaxRenderPoints = 6000;
+  static constexpr int kMaxRenderPoints = 20000;
   static constexpr uint8_t kRenderFlagFrozen = 1u;
   static constexpr uint8_t kRenderFlagInRoi = 2u;
   static constexpr uint8_t kRenderFlagRelocked = 4u;
@@ -106,6 +114,8 @@ public:
     bool in_roi = false;
     bool spans_loop = false;
     bool has_laser_depth = false;
+    bool has_patch = false;
+    uint8_t patch15[15 * 15] = {};
   };
 
   struct IngestCandidate {
@@ -118,7 +128,61 @@ public:
     float cov_yy = 1.0f;
     double quality_score = 0.0;
     bool in_roi = false;
+    bool has_patch = false;
+    uint8_t patch15[15 * 15] = {};
   };
+
+  /// Extracts a bilinear-sampled 15x15 uint8 grayscale patch centered at `(u_px, v_px)` in
+  /// full-resolution `luma` (`w x h`, row stride `stride`). Rejects out-of-bounds centers or
+  /// low-contrast flat patches (population std < 4.0).
+  static bool extractPatch15(
+      const uint8_t *luma, int w, int h, int stride,
+      float u_px, float v_px, uint8_t out_patch[15 * 15]) {
+    if (!luma || !out_patch || w < 16 || h < 16 || stride < w ||
+        !std::isfinite(u_px) || !std::isfinite(v_px)) {
+      return false;
+    }
+    const int ix = static_cast<int>(std::floor(u_px));
+    const int iy = static_cast<int>(std::floor(v_px));
+    if (ix < kPatchRadius || ix > w - kPatchRadius - 2 ||
+        iy < kPatchRadius || iy > h - kPatchRadius - 2) {
+      return false;
+    }
+    const float fx = u_px - static_cast<float>(ix);
+    const float fy = v_px - static_cast<float>(iy);
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w10 = fx * (1.0f - fy);
+    const float w01 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+
+    uint8_t tmp[kPatchSize * kPatchSize];
+    int64_t sum = 0;
+    int64_t sum2 = 0;
+    uint8_t *dst = tmp;
+    for (int dy = -kPatchRadius; dy <= kPatchRadius; ++dy) {
+      const uint8_t *r0 =
+          luma + static_cast<size_t>(iy + dy) * static_cast<size_t>(stride) + (ix - kPatchRadius);
+      const uint8_t *r1 = r0 + stride;
+      for (int k = 0; k < kPatchSize; ++k) {
+        const float val = w00 * static_cast<float>(r0[k]) +
+                          w10 * static_cast<float>(r0[k + 1]) +
+                          w01 * static_cast<float>(r1[k]) +
+                          w11 * static_cast<float>(r1[k + 1]);
+        const int iv = std::clamp(static_cast<int>(val + 0.5f), 0, 255);
+        *dst++ = static_cast<uint8_t>(iv);
+        sum += iv;
+        sum2 += static_cast<int64_t>(iv) * iv;
+      }
+    }
+    constexpr double kInvN = 1.0 / static_cast<double>(kPatchSize * kPatchSize);
+    const double mean = static_cast<double>(sum) * kInvN;
+    const double var = static_cast<double>(sum2) * kInvN - mean * mean;
+    if (!std::isfinite(var) || var < static_cast<double>(kMinPatchStd * kMinPatchStd)) {
+      return false;
+    }
+    std::memcpy(out_patch, tmp, sizeof(tmp));
+    return true;
+  }
 
   struct MatchStats {
     bool accepted = false;
@@ -127,6 +191,7 @@ public:
     int mnn_pairs = 0;
     int pnp_inliers = 0;
     int emitted = 0;
+    int zncc_refined = 0;
     double med_reproj_px = 0.0;
     double grav_err_deg = 0.0;
     double shift_mm = 0.0;
@@ -268,6 +333,11 @@ public:
       lm.frozen = true;
       lm.from_ba = true;
       lm.in_roi = b.in_roi;
+      lm.pos_refine_count = kMaxPosRefinements;
+      lm.has_patch = b.has_patch;
+      if (b.has_patch) {
+        std::memcpy(lm.patch15, b.patch15, sizeof(lm.patch15));
+      }
       lm.revisit_hits = 0;
 
       const uint32_t idx = static_cast<uint32_t>(landmarks_.size());
@@ -445,31 +515,24 @@ public:
         } else if (c.in_roi) {
           lm.in_roi = true;
         }
-        if (!lm.frozen && c.quality_score > lm.quality_score) {
-          const int64_t old_key = cellKey(lm.p_w);
-          const int64_t new_key = cellKey(c.p_w);
-          lm.p_w = c.p_w;
-          pos_f_[idx] = c.p_w.cast<float>();
-          lm.quality_score = c.quality_score;
-          std::memcpy(lm.desc, norm_desc, sizeof(norm_desc));
-          lm.cov_xx = sanitizeCovDiag(c.cov_xx);
-          lm.cov_xy = sanitizeCovOff(c.cov_xy);
-          lm.cov_yy = sanitizeCovDiag(c.cov_yy);
-          addViewDir(lm, vd);
-          if (old_key != new_key) {
-            moveDedupCell(idx, old_key, new_key);
-          }
+        if (!lm.from_ba && !lm.frozen && c.quality_score > lm.quality_score) {
+          applyRunningAvgRefinement(lm, idx, c, norm_desc, vd);
         } else {
           addViewDir(lm, vd);
+          if (!lm.from_ba && !lm.has_patch && c.has_patch) {
+            std::memcpy(lm.patch15, c.patch15, sizeof(lm.patch15));
+            lm.has_patch = true;
+          }
         }
         continue;
       }
 
-      // Case B: spatial + descriptor dedup against existing remembered landmarks (6 mm neighborhood).
+      // Case B: spatial + descriptor dedup against existing remembered landmarks (2.5 mm neighborhood).
       const int64_t key = cellKey(c.p_w);
       int dup_idx = findDuplicate(c.p_w, norm_desc);
       if (dup_idx >= 0) {
-        auto &lm = landmarks_[static_cast<size_t>(dup_idx)];
+        const uint32_t uidx = static_cast<uint32_t>(dup_idx);
+        auto &lm = landmarks_[uidx];
         // Once a landmark has been out of view for >= kFreezeGapSec, permanently lock its original
         // W_vio anchor position before refreshing last_tracked_ts so revisits never drift the map!
         if (!lm.frozen && (ts - lm.last_tracked_ts) >= kFreezeGapSec) {
@@ -481,20 +544,20 @@ public:
         } else if (c.in_roi) {
           lm.in_roi = true;
         }
-        addViewDir(lm, vd);
-        if (!lm.frozen && c.quality_score > lm.quality_score) {
-          const int64_t old_key = cellKey(lm.p_w);
-          const int64_t new_key = cellKey(c.p_w);
-          lm.p_w = c.p_w;
-          pos_f_[static_cast<size_t>(dup_idx)] = c.p_w.cast<float>();
-          lm.quality_score = c.quality_score;
-          if (old_key != new_key) {
-            moveDedupCell(static_cast<uint32_t>(dup_idx), old_key, new_key);
+        // Allow up to kMaxPosRefinements (3) running-average multi-view position refinements on
+        // non-BA-locked landmarks before freezing (BA-locked landmarks remain permanently frozen).
+        if (!lm.from_ba && !lm.frozen && lm.pos_refine_count < kMaxPosRefinements) {
+          applyRunningAvgRefinement(lm, uidx, c, norm_desc, vd);
+        } else {
+          addViewDir(lm, vd);
+          if (!lm.from_ba && !lm.has_patch && c.has_patch) {
+            std::memcpy(lm.patch15, c.patch15, sizeof(lm.patch15));
+            lm.has_patch = true;
           }
         }
         if (!lm.from_ba && c.fid >= 0) {
           lm.orig_fid = c.fid;
-          fid_to_idx_[c.fid] = static_cast<uint32_t>(dup_idx);
+          fid_to_idx_[c.fid] = uidx;
         }
         continue;
       }
@@ -521,6 +584,11 @@ public:
       lm.orig_fid = c.fid;
       lm.frozen = false;
       lm.in_roi = c.in_roi;
+      lm.pos_refine_count = 0;
+      lm.has_patch = c.has_patch;
+      if (c.has_patch) {
+        std::memcpy(lm.patch15, c.patch15, sizeof(lm.patch15));
+      }
       lm.revisit_hits = 0;
 
       const uint32_t new_idx = static_cast<uint32_t>(landmarks_.size());
@@ -553,7 +621,11 @@ public:
       int n_det,
       SplatObsFrame &out_frame,
       std::vector<std::pair<int, Eigen::Vector3d>> *out_inlier_raw_pw = nullptr,
-      const LgMatchFn &lg_fallback = nullptr) {
+      const LgMatchFn &lg_fallback = nullptr,
+      const uint8_t *live_luma = nullptr,
+      int live_w = 0,
+      int live_h = 0,
+      int live_stride = 0) {
     MatchStats st;
     out_frame = SplatObsFrame{};
     if (out_inlier_raw_pw) out_inlier_raw_pw->clear();
@@ -562,6 +634,9 @@ public:
       st.reject_reason = "input";
       return st;
     }
+    const int eff_live_stride = (live_stride > 0) ? live_stride : live_w;
+    const bool have_live_luma =
+        (live_luma != nullptr && live_w >= 64 && live_h >= 64 && eff_live_stride >= live_w);
     std::lock_guard<std::mutex> mlk(map_mtx_);
     if (landmarks_.size() < static_cast<size_t>(kMinInliersRoi) ||
         first_ingest_ts_ < 0.0 || (ts - first_ingest_ts_) < kMinMapWarmupSec) {
@@ -593,7 +668,7 @@ public:
     };
     constexpr int kCellCols = 8;
     constexpr int kCellRows = 6;
-    constexpr int kMaxPerCell = 8;
+    constexpr int kMaxPerCell = 10;
     std::array<std::vector<ProjLm>, kCellCols * kCellRows> cells;
     for (auto &c : cells) c.reserve(12);
     const bool allow_lg = static_cast<bool>(lg_fallback) &&
@@ -609,9 +684,12 @@ public:
     const size_t n_lm = pos_f_.size();
     float lm_min_u = w_f, lm_max_u = 0.0f, lm_min_v = h_f, lm_max_v = 0.0f;
     float wide_min_u = w_f, wide_max_u = 0.0f, wide_min_v = h_f, wide_max_v = 0.0f;
+    bool has_context_std = false;
     for (size_t i = 0; i < n_lm; ++i) {
       auto &lm = landmarks_[i];
-      if (strict_box_3d && !lm.in_roi) continue;
+      // Keep verified multi-view BA desk/context anchors (`lm.from_ba`) even when 3D Box gate
+      // is active so compact objects preserve wide-FoV rotation lock alongside dense object anchors.
+      if (strict_box_3d && !lm.in_roi && !lm.from_ba) continue;
       const Eigen::Vector3f d = pos_f_[i] - p_cam_f;
       const float z = r2.dot(d);
       if (z < min_z_f || z > max_z_f) continue;
@@ -622,7 +700,7 @@ public:
 
       if (!lm.frozen) {
         if ((ts - lm.last_tracked_ts) < kMinRevisitAgeSec) continue;
-        lm.frozen = true;
+        if ((ts - lm.last_tracked_ts) >= kFreezeGapSec) lm.frozen = true;
       }
       if (!lm.from_ba && lm.orig_fid >= 0 && active_fids.count(lm.orig_fid) != 0) continue;
 
@@ -652,6 +730,7 @@ public:
       const ProjLm plm{static_cast<uint32_t>(i), uv.x, uv.y, pri};
       if (in_std_cone) {
         std_pool.push_back(plm);
+        if (!lm.in_roi) has_context_std = true;
         lm_min_u = std::min(lm_min_u, uv.x);
         lm_max_u = std::max(lm_max_u, uv.x);
         lm_min_v = std::min(lm_min_v, uv.y);
@@ -666,10 +745,12 @@ public:
       }
     }
 
-    // Dynamically size the 8x6 spatial bucket grid to the live 2D projection of the 3D Scan Box
-    // whenever the 3D box is active, so compact objects tile all 48 buckets instead of only 1-2!
+    // Dynamically size the 8x6 spatial bucket grid:
+    // - Pure in-box pool: tight around the 3D Scan Box so compact objects tile all 48 cells.
+    // - Mixed in-box + BA context pool: keep ALL high-priority in-box landmarks in their own
+    //   box-tight cells AND tile verified BA desk/context landmarks across the full 640x480 frame!
     float grid_x0 = 0.0f, grid_y0 = 0.0f, grid_w = w_f, grid_h = h_f;
-    if (strict_box_3d) {
+    if (strict_box_3d && !has_context_std) {
       if (roi_box.active && (roi_box.x1 - roi_box.x0) >= 12.0f && (roi_box.y1 - roi_box.y0) >= 12.0f) {
         constexpr float kGridPadPx = 6.0f;
         grid_x0 = std::max(0.0f, roi_box.x0 - kGridPadPx);
@@ -701,20 +782,38 @@ public:
     const float inv_grid_w = 1.0f / grid_w;
     const float inv_grid_h = 1.0f / grid_h;
 
+    std::vector<ProjLm> roi_reserved;
+    if (strict_box_3d && has_context_std) {
+      roi_reserved.reserve(128);
+    }
     for (const auto &plm : std_pool) {
+      if (strict_box_3d && has_context_std && landmarks_[plm.lm_idx].in_roi) {
+        roi_reserved.push_back(plm);
+        continue;
+      }
       const int cx = std::clamp(static_cast<int>((plm.u - grid_x0) * kCellCols * inv_grid_w), 0, kCellCols - 1);
       const int cy = std::clamp(static_cast<int>((plm.v - grid_y0) * kCellRows * inv_grid_h), 0, kCellRows - 1);
       cells[static_cast<size_t>(cy * kCellCols + cx)].push_back(plm);
     }
 
     std::vector<ProjLm> proj;
-    proj.reserve(kCellCols * kCellRows * kMaxPerCell);
+    proj.reserve(kCellCols * kCellRows * kMaxPerCell + roi_reserved.size());
+    if (!roi_reserved.empty()) {
+      constexpr size_t kMaxRoiProj = 160;
+      if (roi_reserved.size() > kMaxRoiProj) {
+        std::partial_sort(roi_reserved.begin(), roi_reserved.begin() + kMaxRoiProj, roi_reserved.end(),
+                          [](const ProjLm &a, const ProjLm &b) { return a.score > b.score; });
+        roi_reserved.resize(kMaxRoiProj);
+      }
+      proj.insert(proj.end(), roi_reserved.begin(), roi_reserved.end());
+    }
+    const int per_cell_cap = (strict_box_3d && has_context_std) ? 6 : kMaxPerCell;
     for (auto &cell : cells) {
       if (cell.empty()) continue;
-      if (static_cast<int>(cell.size()) > kMaxPerCell) {
-        std::partial_sort(cell.begin(), cell.begin() + kMaxPerCell, cell.end(),
+      if (static_cast<int>(cell.size()) > per_cell_cap) {
+        std::partial_sort(cell.begin(), cell.begin() + per_cell_cap, cell.end(),
                           [](const ProjLm &a, const ProjLm &b) { return a.score > b.score; });
-        cell.resize(kMaxPerCell);
+        cell.resize(static_cast<size_t>(per_cell_cap));
       }
       proj.insert(proj.end(), cell.begin(), cell.end());
     }
@@ -925,28 +1024,86 @@ public:
       out_frame.obs.reserve(kMaxObsPerFrame);
 
       int ba_emitted = 0;
-      for (int round = 0; round < 6 && static_cast<int>(out_frame.obs.size()) < kMaxObsPerFrame; ++round) {
+      out_st.zncc_refined = 0;
+      auto emitOne = [&](const VerifiedInlier &vi) {
+        const auto &c = corrs_in[vi.corr_idx];
+        auto &lm = landmarks_[c.lm_idx];
+        lm.last_matched_ts = ts;
+        lm.revisit_hits++;
+        if (lm.from_ba) ++ba_emitted;
+
+        Eigen::Vector2d emit_uv = c.uv_norm;
+        if (have_live_luma && lm.has_patch) {
+          const Eigen::Vector3d pc = R_CW_pnp * lm.p_w + t_CW_pnp;
+          cv::Point2f uv_proj(c.kp_x, c.kp_y);
+          const bool has_proj = pc.allFinite() && pc.z() > kMinDepthM && cam.project(pc, uv_proj);
+          double ref_u = static_cast<double>(c.kp_x);
+          double ref_v = static_cast<double>(c.kp_y);
+          double ref_zncc = -1.0;
+          if (refineObsWithZncc(
+                  lm.patch15, live_luma, live_w, live_h, eff_live_stride,
+                  c.kp_x, c.kp_y, w_f, h_f,
+                  has_proj ? uv_proj.x : c.kp_x, has_proj ? uv_proj.y : c.kp_y, has_proj,
+                  ref_u, ref_v, ref_zncc)) {
+            const Eigen::Vector2d ref_un = cam.undistort(ref_u, ref_v);
+            if (ref_un.allFinite() && pc.allFinite() && pc.z() > kMinDepthM) {
+              const double ref_err_px =
+                  std::hypot(pc.x() / pc.z() - ref_un.x(), pc.y() / pc.z() - ref_un.y()) * focal_px;
+              if (std::isfinite(ref_err_px) &&
+                  (ref_err_px < vi.err_px || ref_err_px <= kZnccAcceptReprojPx)) {
+                emit_uv = ref_un;
+                ++out_st.zncc_refined;
+              }
+            }
+          }
+        }
+
+        double cxx = lm.cov_xx;
+        double cxy = lm.cov_xy;
+        double cyy = lm.cov_yy;
+        if (cov3) {
+          const double dxx = sanitizeCovDiag(cov3[c.det_idx * 3 + 0]);
+          const double dxy = sanitizeCovOff(cov3[c.det_idx * 3 + 1]);
+          const double dyy = sanitizeCovDiag(cov3[c.det_idx * 3 + 2]);
+          cxx = 0.5 * (cxx + dxx);
+          cxy = 0.5 * (cxy + dxy);
+          cyy = 0.5 * (cyy + dyy);
+        }
+        out_frame.obs.push_back(SplatLandmarkObs{lm.p_w, emit_uv, cxx, cxy, cyy});
+      };
+
+      // When mixing on-object (`in_roi`) and wide-FoV BA desk/context inliers, guarantee up to
+      // half of `kMaxObsPerFrame` (48) go directly to on-object inliers even on a small 36 mm
+      // model occupying only 1–2 full-frame buckets, then fill the rest round-robin across the
+      // full-frame 8x6 buckets for wide-angle rotation stability.
+      std::vector<uint8_t> emitted_corr(corrs_in.size(), 0);
+      if (box3d_on && roi_inl_cnt > 0 && roi_inl_cnt < static_cast<int>(vinl.size())) {
+        std::vector<VerifiedInlier> roi_list;
+        roi_list.reserve(static_cast<size_t>(roi_inl_cnt));
+        for (const auto &vi : vinl) {
+          if (vi.in_roi) roi_list.push_back(vi);
+        }
+        std::sort(roi_list.begin(), roi_list.end(), [](const VerifiedInlier &a, const VerifiedInlier &c2) {
+          if (a.from_ba != c2.from_ba) return a.from_ba > c2.from_ba;
+          return a.err_px < c2.err_px;
+        });
+        const int roi_reserve_cap = kMaxObsPerFrame / 2;
+        for (const auto &vi : roi_list) {
+          if (static_cast<int>(out_frame.obs.size()) >= roi_reserve_cap) break;
+          emitted_corr[vi.corr_idx] = 1;
+          emitOne(vi);
+        }
+      }
+      bool progressed = true;
+      for (int round = 0; progressed && static_cast<int>(out_frame.obs.size()) < kMaxObsPerFrame; ++round) {
+        progressed = false;
         for (int bi = 0; bi < kOutBuckets && static_cast<int>(out_frame.obs.size()) < kMaxObsPerFrame; ++bi) {
           if (round >= static_cast<int>(bkts[static_cast<size_t>(bi)].size())) continue;
+          progressed = true;
           const auto &vi = bkts[static_cast<size_t>(bi)][static_cast<size_t>(round)];
-          const auto &c = corrs_in[vi.corr_idx];
-          auto &lm = landmarks_[c.lm_idx];
-          lm.last_matched_ts = ts;
-          lm.revisit_hits++;
-          if (lm.from_ba) ++ba_emitted;
-
-          double cxx = lm.cov_xx;
-          double cxy = lm.cov_xy;
-          double cyy = lm.cov_yy;
-          if (cov3) {
-            const double dxx = sanitizeCovDiag(cov3[c.det_idx * 3 + 0]);
-            const double dxy = sanitizeCovOff(cov3[c.det_idx * 3 + 1]);
-            const double dyy = sanitizeCovDiag(cov3[c.det_idx * 3 + 2]);
-            cxx = 0.5 * (cxx + dxx);
-            cxy = 0.5 * (cxy + dxy);
-            cyy = 0.5 * (cyy + dyy);
-          }
-          out_frame.obs.push_back(SplatLandmarkObs{lm.p_w, c.uv_norm, cxx, cxy, cyy});
+          if (emitted_corr[vi.corr_idx]) continue;
+          emitted_corr[vi.corr_idx] = 1;
+          emitOne(vi);
         }
       }
       out_st.emitted = static_cast<int>(out_frame.obs.size());
@@ -1138,8 +1295,374 @@ private:
     bool frozen = false;
     bool from_ba = false;
     bool in_roi = false;
+    uint8_t pos_refine_count = 0;
+    bool has_patch = false;
+    uint8_t patch15[15 * 15] = {};
     uint32_t revisit_hits = 0;
   };
+
+  static constexpr int kZnccTplN = 37;
+
+  static const int8_t *znccDx() {
+    static constexpr int8_t kDx[kZnccTplN] = {
+        -1,  0,  1,
+        -2, -1,  0,  1,  2,
+        -3, -2, -1,  0,  1,  2,  3,
+        -3, -2, -1,  0,  1,  2,  3,
+        -3, -2, -1,  0,  1,  2,  3,
+        -2, -1,  0,  1,  2,
+        -1,  0,  1
+    };
+    return kDx;
+  }
+
+  static const int8_t *znccDy() {
+    static constexpr int8_t kDy[kZnccTplN] = {
+        -3, -3, -3,
+        -2, -2, -2, -2, -2,
+        -1, -1, -1, -1, -1, -1, -1,
+         0,  0,  0,  0,  0,  0,  0,
+         1,  1,  1,  1,  1,  1,  1,
+         2,  2,  2,  2,  2,
+         3,  3,  3
+    };
+    return kDy;
+  }
+
+  /// Fast guarded 37-tap circular ZNCC sub-pixel refinement (coarse integer ±2 px search +
+  /// 5-iter inverse-compositional Gauss-Newton polish on `live_luma` with exact pixel-centered
+  /// canonical-to-live scaling).
+  static bool refineObsWithZncc(
+      const uint8_t patch15[15 * 15],
+      const uint8_t *live_luma,
+      int live_w,
+      int live_h,
+      int live_stride,
+      float u_canon,
+      float v_canon,
+      float canon_w,
+      float canon_h,
+      float u_proj_canon,
+      float v_proj_canon,
+      bool has_proj_hint,
+      double &out_u_canon,
+      double &out_v_canon,
+      double &out_zncc) {
+    if (!patch15 || !live_luma || live_w < 64 || live_h < 64 || live_stride < live_w ||
+        canon_w <= 0.0f || canon_h <= 0.0f) {
+      return false;
+    }
+
+    const int8_t *kDx = znccDx();
+    const int8_t *kDy = znccDy();
+    constexpr double kInvN = 1.0 / static_cast<double>(kZnccTplN);
+    constexpr double kMinNorm2 = static_cast<double>(kZnccTplN) *
+                                 static_cast<double>(kMinPatchStd * kMinPatchStd);
+
+    // 1. Build unit-sphere 37-tap circular ZNCC template + exact tangent-space Jacobian.
+    double T[kZnccTplN], Tx[kZnccTplN], Ty[kZnccTplN];
+    double sum_T = 0.0, sum_Tx = 0.0, sum_Ty = 0.0;
+    for (int k = 0; k < kZnccTplN; ++k) {
+      const int idx = (kPatchRadius + int(kDy[k])) * kPatchSize + (kPatchRadius + int(kDx[k]));
+      const double v = static_cast<double>(patch15[idx]);
+      const double vx = 0.5 * (static_cast<double>(patch15[idx + 1]) -
+                               static_cast<double>(patch15[idx - 1]));
+      const double vy = 0.5 * (static_cast<double>(patch15[idx + kPatchSize]) -
+                               static_cast<double>(patch15[idx - kPatchSize]));
+      T[k] = v;
+      Tx[k] = vx;
+      Ty[k] = vy;
+      sum_T += v;
+      sum_Tx += vx;
+      sum_Ty += vy;
+    }
+    const double mean_T = sum_T * kInvN;
+    double norm2_T = 0.0;
+    for (int k = 0; k < kZnccTplN; ++k) {
+      const double d = T[k] - mean_T;
+      norm2_T += d * d;
+    }
+    if (!std::isfinite(norm2_T) || norm2_T < kMinNorm2) return false;
+    const double inv_norm_T = 1.0 / std::sqrt(norm2_T);
+
+    const double mean_Tx = sum_Tx * kInvN;
+    const double mean_Ty = sum_Ty * kInvN;
+    double T0[kZnccTplN], gx[kZnccTplN], gy[kZnccTplN];
+    double dot_x = 0.0, dot_y = 0.0;
+    for (int k = 0; k < kZnccTplN; ++k) {
+      T0[k] = (T[k] - mean_T) * inv_norm_T;
+      gx[k] = (Tx[k] - mean_Tx) * inv_norm_T;
+      gy[k] = (Ty[k] - mean_Ty) * inv_norm_T;
+      dot_x += gx[k] * T0[k];
+      dot_y += gy[k] * T0[k];
+    }
+    double h00 = 0.0, h01 = 0.0, h11 = 0.0;
+    for (int k = 0; k < kZnccTplN; ++k) {
+      gx[k] -= dot_x * T0[k];
+      gy[k] -= dot_y * T0[k];
+      h00 += gx[k] * gx[k];
+      h01 += gx[k] * gy[k];
+      h11 += gy[k] * gy[k];
+    }
+    const double tr = h00 + h11;
+    const double disc = std::hypot(h00 - h11, 2.0 * h01);
+    const double lam_max = 0.5 * (tr + disc);
+    const double lam_min = 0.5 * (tr - disc);
+    if (!std::isfinite(lam_min) || !std::isfinite(lam_max) ||
+        lam_min < 0.01 || lam_max > 36.0 * lam_min) {
+      return false;
+    }
+    const double det = h00 * h11 - h01 * h01;
+    if (!std::isfinite(det) || det <= 1e-12) return false;
+    const double inv_det = 1.0 / det;
+    const double h00_inv = h11 * inv_det;
+    const double h01_inv = -h01 * inv_det;
+    const double h11_inv = h00 * inv_det;
+
+    // 2. Exact pixel-centered scaling from canonical 640x480 -> live_w x live_h.
+    const double sx = static_cast<double>(live_w) / static_cast<double>(canon_w);
+    const double sy = static_cast<double>(live_h) / static_cast<double>(canon_h);
+    const double inv_sx = 1.0 / sx;
+    const double inv_sy = 1.0 / sy;
+    const double u_live0 = (static_cast<double>(u_canon) + 0.5) * sx - 0.5;
+    const double v_live0 = (static_cast<double>(v_canon) + 0.5) * sy - 0.5;
+
+    auto withinCanonShift = [&](double ul, double vl, double max_shift) -> bool {
+      const double du_c = (ul - u_live0) * inv_sx;
+      const double dv_c = (vl - v_live0) * inv_sy;
+      return (du_c * du_c + dv_c * dv_c) <= (max_shift * max_shift);
+    };
+
+    // Fast 37-tap bilinear evaluator on live_luma (shared fractional weights across all 37 taps).
+    auto evalLive = [&](double cx, double cy, double W0_out[kZnccTplN], double &zncc_out) -> bool {
+      if (!std::isfinite(cx) || !std::isfinite(cy)) return false;
+      const int ix = static_cast<int>(std::floor(cx));
+      const int iy = static_cast<int>(std::floor(cy));
+      if (ix < 3 || ix > live_w - 5 || iy < 3 || iy > live_h - 5) return false;
+      const double fx = cx - static_cast<double>(ix);
+      const double fy = cy - static_cast<double>(iy);
+      const double w00 = (1.0 - fx) * (1.0 - fy);
+      const double w10 = fx * (1.0 - fy);
+      const double w01 = (1.0 - fx) * fy;
+      const double w11 = fx * fy;
+
+      double W[kZnccTplN];
+      double sum_W = 0.0;
+      const uint8_t *base = live_luma + static_cast<size_t>(iy) * static_cast<size_t>(live_stride) + ix;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const uint8_t *p = base + static_cast<ptrdiff_t>(kDy[k]) * live_stride + kDx[k];
+        const double val = w00 * static_cast<double>(p[0]) +
+                           w10 * static_cast<double>(p[1]) +
+                           w01 * static_cast<double>(p[live_stride]) +
+                           w11 * static_cast<double>(p[live_stride + 1]);
+        W[k] = val;
+        sum_W += val;
+      }
+      const double mean_W = sum_W * kInvN;
+      double norm2_W = 0.0;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const double d = W[k] - mean_W;
+        norm2_W += d * d;
+      }
+      if (!std::isfinite(norm2_W) || norm2_W < kMinNorm2) return false;
+      const double inv_norm_W = 1.0 / std::sqrt(norm2_W);
+      double dot = 0.0;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const double wn = (W[k] - mean_W) * inv_norm_W;
+        W0_out[k] = wn;
+        dot += wn * T0[k];
+      }
+      if (!std::isfinite(dot)) return false;
+      zncc_out = dot;
+      return true;
+    };
+
+    // Integer-only 37-tap evaluator for coarse search (zero bilinear overhead).
+    auto evalLiveInt = [&](int ix, int iy, double &zncc_out) -> bool {
+      if (ix < 3 || ix > live_w - 4 || iy < 3 || iy > live_h - 4) return false;
+      double W[kZnccTplN];
+      int sum_W = 0;
+      const uint8_t *base = live_luma + static_cast<size_t>(iy) * static_cast<size_t>(live_stride) + ix;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const int v = static_cast<int>(base[static_cast<ptrdiff_t>(kDy[k]) * live_stride + kDx[k]]);
+        W[k] = static_cast<double>(v);
+        sum_W += v;
+      }
+      const double mean_W = static_cast<double>(sum_W) * kInvN;
+      double norm2_W = 0.0;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const double d = W[k] - mean_W;
+        norm2_W += d * d;
+      }
+      if (!std::isfinite(norm2_W) || norm2_W < kMinNorm2) return false;
+      const double inv_norm_W = 1.0 / std::sqrt(norm2_W);
+      double dot = 0.0;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        dot += ((W[k] - mean_W) * inv_norm_W) * T0[k];
+      }
+      if (!std::isfinite(dot)) return false;
+      zncc_out = dot;
+      return true;
+    };
+
+    // 3. Coarse integer search (±2 px, scaled if live_luma is hi-res).
+    double cur_W0[kZnccTplN];
+    double cur_u = u_live0;
+    double cur_v = v_live0;
+    double cur_z = -2.0;
+    bool have_cur = evalLive(u_live0, v_live0, cur_W0, cur_z);
+
+    const int iu0 = static_cast<int>(std::lround(u_live0));
+    const int iv0 = static_cast<int>(std::lround(v_live0));
+    int best_iu = iu0;
+    int best_iv = iv0;
+    double best_int_z = have_cur ? cur_z : -2.0;
+    bool found_better_int = false;
+
+    auto probeInt = [&](int tx, int ty) {
+      if (!withinCanonShift(static_cast<double>(tx), static_cast<double>(ty),
+                            kZnccMaxShiftCanonPx + 0.5)) {
+        return;
+      }
+      double zc = -2.0;
+      if (evalLiveInt(tx, ty, zc) && zc > best_int_z) {
+        best_int_z = zc;
+        best_iu = tx;
+        best_iv = ty;
+        found_better_int = true;
+      }
+    };
+
+    // Exact ±2 px coarse integer search around raw RaCo coordinate.
+    for (int dy = -2; dy <= 2; ++dy) {
+      for (int dx = -2; dx <= 2; ++dx) {
+        probeInt(iu0 + dx, iv0 + dy);
+      }
+    }
+    // Also probe exact ±2 px around PoseLib-projected landmark center (crucial at 1920x1440 where
+    // 1.5 canonical px raw RaCo error is 4.5 live px while PoseLib projection is within ~0.5 live px).
+    if (has_proj_hint && std::isfinite(u_proj_canon) && std::isfinite(v_proj_canon)) {
+      const double u_proj_live = (static_cast<double>(u_proj_canon) + 0.5) * sx - 0.5;
+      const double v_proj_live = (static_cast<double>(v_proj_canon) + 0.5) * sy - 0.5;
+      const int iup = static_cast<int>(std::lround(u_proj_live));
+      const int ivp = static_cast<int>(std::lround(v_proj_live));
+      if (std::abs(iup - iu0) > 0 || std::abs(ivp - iv0) > 0) {
+        for (int dy = -2; dy <= 2; ++dy) {
+          for (int dx = -2; dx <= 2; ++dx) {
+            probeInt(iup + dx, ivp + dy);
+          }
+        }
+      }
+    }
+
+    if (found_better_int) {
+      double int_W0[kZnccTplN];
+      double int_z = -2.0;
+      if (evalLive(static_cast<double>(best_iu), static_cast<double>(best_iv), int_W0, int_z) &&
+          (!have_cur || int_z > cur_z)) {
+        cur_u = static_cast<double>(best_iu);
+        cur_v = static_cast<double>(best_iv);
+        cur_z = int_z;
+        std::memcpy(cur_W0, int_W0, sizeof(cur_W0));
+        have_cur = true;
+      }
+    }
+    if (!have_cur) return false;
+
+    // 4. 5-iteration inverse-compositional Gauss-Newton sub-pixel polish.
+    double cand_W0[kZnccTplN];
+    for (int iter = 0; iter < 5; ++iter) {
+      double b0 = 0.0, b1 = 0.0;
+      for (int k = 0; k < kZnccTplN; ++k) {
+        const double r = cur_W0[k] - T0[k];
+        b0 += gx[k] * r;
+        b1 += gy[k] * r;
+      }
+      double du = -(h00_inv * b0 + h01_inv * b1);
+      double dv = -(h01_inv * b0 + h11_inv * b1);
+      if (!std::isfinite(du) || !std::isfinite(dv)) break;
+      const double step = std::hypot(du, dv);
+      if (step < 0.005) break;
+      if (step > 0.75) {
+        const double s = 0.75 / step;
+        du *= s;
+        dv *= s;
+      }
+
+      bool improved = false;
+      for (int ls = 0; ls < 2; ++ls) {
+        const double alpha = (ls == 0) ? 1.0 : 0.5;
+        const double cu = cur_u + alpha * du;
+        const double cv = cur_v + alpha * dv;
+        if (!withinCanonShift(cu, cv, kZnccMaxShiftCanonPx + 0.25)) continue;
+        double cz = -2.0;
+        if (evalLive(cu, cv, cand_W0, cz) && cz > cur_z) {
+          cur_u = cu;
+          cur_v = cv;
+          cur_z = cz;
+          std::memcpy(cur_W0, cand_W0, sizeof(cur_W0));
+          improved = true;
+          break;
+        }
+      }
+      if (!improved) break;
+    }
+
+    const double ref_u = (cur_u + 0.5) * inv_sx - 0.5;
+    const double ref_v = (cur_v + 0.5) * inv_sy - 0.5;
+    if (!std::isfinite(ref_u) || !std::isfinite(ref_v) ||
+        ref_u < 0.0 || ref_u >= static_cast<double>(canon_w) ||
+        ref_v < 0.0 || ref_v >= static_cast<double>(canon_h)) {
+      return false;
+    }
+    const double shift_canon = std::hypot(ref_u - static_cast<double>(u_canon),
+                                          ref_v - static_cast<double>(v_canon));
+    if (cur_z < kZnccMinScore || shift_canon > kZnccMaxShiftCanonPx) {
+      return false;
+    }
+    out_u_canon = ref_u;
+    out_v_canon = ref_v;
+    out_zncc = cur_z;
+    return true;
+  }
+
+  void applyRunningAvgRefinement(
+      Landmark &lm,
+      uint32_t idx,
+      const IngestCandidate &c,
+      const float *norm_desc,
+      const Eigen::Vector3f &vd) {
+    if (lm.from_ba || lm.frozen || lm.pos_refine_count >= kMaxPosRefinements) return;
+    const double n_prev = static_cast<double>(1u + lm.pos_refine_count);
+    const Eigen::Vector3d p_avg = (lm.p_w * n_prev + c.p_w) / (n_prev + 1.0);
+    if (!p_avg.allFinite()) return;
+    const int64_t old_key = cellKey(lm.p_w);
+    const int64_t new_key = cellKey(p_avg);
+    lm.p_w = p_avg;
+    pos_f_[idx] = p_avg.cast<float>();
+    lm.pos_refine_count = static_cast<uint8_t>(lm.pos_refine_count + 1u);
+    if (c.quality_score > lm.quality_score) {
+      lm.quality_score = c.quality_score;
+      std::memcpy(lm.desc, norm_desc, sizeof(lm.desc));
+      lm.cov_xx = sanitizeCovDiag(c.cov_xx);
+      lm.cov_xy = sanitizeCovOff(c.cov_xy);
+      lm.cov_yy = sanitizeCovDiag(c.cov_yy);
+      if (c.has_patch) {
+        std::memcpy(lm.patch15, c.patch15, sizeof(lm.patch15));
+        lm.has_patch = true;
+      }
+    } else if (!lm.has_patch && c.has_patch) {
+      std::memcpy(lm.patch15, c.patch15, sizeof(lm.patch15));
+      lm.has_patch = true;
+    }
+    addViewDir(lm, vd);
+    if (old_key != new_key) {
+      moveDedupCell(idx, old_key, new_key);
+    }
+    if (lm.pos_refine_count >= kMaxPosRefinements) {
+      lm.frozen = true;
+    }
+  }
 
   static float sanitizeCovDiag(float v) {
     return (std::isfinite(v) && v > 0.05f && v < 100.0f) ? v : 1.0f;
@@ -1213,6 +1736,7 @@ private:
     const int iz0 = static_cast<int>(std::floor(p_w.z() / kDedupCellM));
     int best_idx = -1;
     float best_sim = kDedupDescCos;
+    double best_d2 = kDedupDist2M + 1.0;
     for (int dx = -1; dx <= 1; ++dx) {
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dz = -1; dz <= 1; ++dz) {
@@ -1220,10 +1744,14 @@ private:
           if (it == dedup_grid_.end()) continue;
           for (uint32_t idx : it->second) {
             const auto &lm = landmarks_[idx];
-            if ((lm.p_w - p_w).squaredNorm() > kDedupDist2M) continue;
+            const double d2 = (lm.p_w - p_w).squaredNorm();
+            if (d2 > kDedupDist2M) continue;
             const float sim = dot64(norm_desc, lm.desc);
-            if (sim >= best_sim) {
+            if (sim < kDedupDescCos) continue;
+            if (best_idx < 0 || sim > best_sim + 1e-4f ||
+                (std::fabs(sim - best_sim) <= 1e-4f && d2 < best_d2)) {
               best_sim = sim;
+              best_d2 = d2;
               best_idx = static_cast<int>(idx);
             }
           }
@@ -1252,7 +1780,7 @@ private:
     const size_t n_lm = landmarks_.size();
     int total_vis = 0, frozen = 0, in_r = 0, from_ba = 0;
     for (const auto &lm : landmarks_) {
-      if (strict_box_3d && !lm.in_roi) continue;
+      if (strict_box_3d && !lm.in_roi && !lm.from_ba) continue;
       ++total_vis;
       if (lm.frozen) ++frozen;
       if (lm.in_roi) ++in_r;
@@ -1288,14 +1816,14 @@ private:
     auto appendBucket = [&](int want_tier) {
       for (size_t i = 0; i < n_lm && snap.size() < cap * 4; ++i) {
         const auto &lm = landmarks_[i];
-        if (strict_box_3d && !lm.in_roi) continue;
+        if (strict_box_3d && !lm.in_roi && !lm.from_ba) continue;
         const bool relocked = (lm.last_matched_ts > 0.0 && last_ts_ > 0.0 &&
                                (last_ts_ - lm.last_matched_ts) <= kRelockHighlightSec);
         const int tier = relocked ? 0
                          : (lm.from_ba && lm.in_roi) ? 1
                          : (lm.in_roi && lm.frozen) ? 2
-                         : (lm.in_roi) ? 3
-                         : (lm.frozen) ? 4
+                         : (lm.from_ba) ? 3
+                         : (lm.in_roi) ? 4
                          : 5;
         if (tier != want_tier) continue;
         const uint8_t flags = static_cast<uint8_t>(
@@ -1313,7 +1841,7 @@ private:
     if (static_cast<size_t>(total_vis) <= cap) {
       for (size_t i = 0; i < n_lm; ++i) {
         const auto &lm = landmarks_[i];
-        if (strict_box_3d && !lm.in_roi) continue;
+        if (strict_box_3d && !lm.in_roi && !lm.from_ba) continue;
         const bool relocked = (lm.last_matched_ts > 0.0 && last_ts_ > 0.0 &&
                                (last_ts_ - lm.last_matched_ts) <= kRelockHighlightSec);
         const uint8_t flags = static_cast<uint8_t>(

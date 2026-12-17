@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rawmechatronics.easyscanner.LaserOnlyExporter
 import com.rawmechatronics.easyscanner.MainActivity
 import com.rawmechatronics.easyscanner.ScanLibrary
 import com.rawmechatronics.easyscanner.ScanViewActivity
@@ -90,6 +91,7 @@ class SplatLibraryActivity : ComponentActivity() {
         val id: String,
         val dir: File,
         val isRawCapture: Boolean,
+        val hasLaserSweeps: Boolean,
         val badge: String,
         val kind: ScanKind?,
         val frames: Int,
@@ -112,19 +114,20 @@ class SplatLibraryActivity : ComponentActivity() {
     private var showPipelineSettings by mutableStateOf(false)
     private var pipelineSettings by mutableStateOf(PipelineSettings())
     private var meshTarget by mutableStateOf<SplatLibrary.Entry?>(null)
-    private var meshDetail by mutableStateOf(PointCloudToMeshConverter.DetailPreset.MEDIUM)
-    private var meshOctreeDepth by mutableIntStateOf(PointCloudToMeshConverter.DetailPreset.MEDIUM.poissonMaxDepth)
+    private var meshDetail by mutableStateOf(PointCloudToMeshConverter.DetailPreset.HIGH)
+    private var meshOctreeDepth by mutableIntStateOf(PointCloudToMeshConverter.DetailPreset.HIGH.poissonMaxDepth)
     private var meshTrimLevel by mutableFloatStateOf(0.50f)
-    private var meshSamplesPerNode by mutableFloatStateOf(2.0f)
+    private var meshSamplesPerNode by mutableFloatStateOf(1.5f)
     private var meshPointWeight by mutableFloatStateOf(4.0f)
     private var meshScale by mutableFloatStateOf(1.15f)
     private var meshHoleFillRatio by mutableFloatStateOf(0.001f)
     private var meshIslandAreaRatio by mutableFloatStateOf(0.005f)
-    private var meshDegree by mutableIntStateOf(1)
+    private var meshDegree by mutableIntStateOf(2)
     private var meshBoundaryType by mutableIntStateOf(0) // 0=Neumann, 1=Dirichlet
     private var meshNormalRadiusScale by mutableFloatStateOf(1.0f)
     private var meshNormalSmoothPasses by mutableIntStateOf(1)
     private var meshCleanFloaters by mutableStateOf(true)
+    private var cleaningSessionId by mutableStateOf<String?>(null)
     private var meshing by mutableStateOf(false)
     private var meshProgress by mutableFloatStateOf(0f)
     private var meshStep by mutableStateOf("")
@@ -205,6 +208,7 @@ class SplatLibraryActivity : ComponentActivity() {
                     id = d.name,
                     dir = d,
                     isRawCapture = false,
+                    hasLaserSweeps = false,
                     badge = kind.badge,
                     kind = kind,
                     frames = frames,
@@ -236,10 +240,12 @@ class SplatLibraryActivity : ComponentActivity() {
                     hasLaser -> "Raw Laser/Fusion"
                     else -> "Raw Capture"
                 }
+                val hasLaserSweeps = hasLaser && File(d, "laser").let { it.isDirectory && (it.list()?.isNotEmpty() == true) }
                 out += SessionCardItem(
                     id = d.name,
                     dir = d,
                     isRawCapture = true,
+                    hasLaserSweeps = hasLaserSweeps,
                     badge = badge,
                     kind = null,
                     frames = photos.size,
@@ -299,6 +305,67 @@ class SplatLibraryActivity : ComponentActivity() {
                 session.cloudFile?.let { putExtra(ScanViewActivity.EXTRA_CLOUD, it.absolutePath) }
             },
         )
+    }
+
+    /** Resolves the raw session directory containing `frames.csv` + `laser/` for a laser cloud entry. */
+    private fun backingLaserSessionFor(entry: SplatLibrary.Entry): File? {
+        val f = entry.file
+        // Direct session PLY: .../sessions/<id>/laser-only.ply
+        val parent = f.parentFile
+        if (parent != null && f.name.equals("laser-only.ply", ignoreCase = true) &&
+            File(parent, "frames.csv").isFile &&
+            File(parent, "laser").isDirectory
+        ) {
+            return parent
+        }
+        // CloudView splat in files/splats/laser-only-<id>.splat
+        val name = f.name
+        if (name.startsWith("laser-only-") && name.endsWith(".splat", ignoreCase = true)) {
+            val sid = name.removePrefix("laser-only-").removeSuffix(".splat")
+            val sessionsRoot = getExternalFilesDir(null)?.let { File(it, "sessions") } ?: return null
+            val candidate = File(sessionsRoot, sid)
+            if (File(candidate, "frames.csv").isFile && File(candidate, "laser").isDirectory) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    private fun runReflectionClean(sessionDir: File) {
+        if (cleaningSessionId != null) return
+        val sid = sessionDir.name
+        cleaningSessionId = sid
+        statusBanner = "Cleaning reflections for $sid…"
+        scope.launch {
+            val res = withContext(Dispatchers.Default) {
+                runCatching {
+                    LaserOnlyExporter.exportCleanedReflections(
+                        sessionDir = sessionDir,
+                        filesDir = filesDir,
+                        onStatus = { msg ->
+                            runOnUiThread {
+                                if (cleaningSessionId == sid) statusBanner = "$sid: $msg"
+                            }
+                        },
+                    )
+                }
+            }
+            cleaningSessionId = null
+            res.onSuccess { out ->
+                val summary = out.reflectionCleanSummary ?: "Saved ${out.plyFile.name} (${out.points} pts)"
+                statusBanner = "$sid → ${out.plyFile.name}: $summary"
+                Toast.makeText(
+                    this@SplatLibraryActivity,
+                    "Saved cleaned copy: ${out.plyFile.name} (${out.points} pts)",
+                    Toast.LENGTH_LONG,
+                ).show()
+                reload()
+            }.onFailure { err ->
+                val msg = "Reflection clean failed: ${err.message ?: err.javaClass.simpleName}"
+                statusBanner = msg
+                Toast.makeText(this@SplatLibraryActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun saveAndShareFile(file: File, mimeType: String, chooserTitle: String) {
@@ -611,6 +678,16 @@ class SplatLibraryActivity : ComponentActivity() {
                             Text("CloudView")
                         }
                     }
+                    val backingSession = remember(entry.file.absolutePath) { backingLaserSessionFor(entry) }
+                    if (backingSession != null) {
+                        val busy = cleaningSessionId != null
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = { runReflectionClean(backingSession) },
+                        ) {
+                            Text(if (cleaningSessionId == backingSession.name) "Cleaning…" else "Clean Reflections")
+                        }
+                    }
                     if (PointCloudToMeshConverter.canConvert(entry.file)) {
                         OutlinedButton(onClick = {
                             meshTarget = entry
@@ -699,6 +776,15 @@ class SplatLibraryActivity : ComponentActivity() {
                         if (session.cloudFile != null || session.frames > 0) {
                             OutlinedButton(onClick = { openRawSessionViewer(session) }) {
                                 Text("View Raw")
+                            }
+                        }
+                        if (session.hasLaserSweeps) {
+                            val busy = cleaningSessionId != null
+                            OutlinedButton(
+                                enabled = !busy,
+                                onClick = { runReflectionClean(session.dir) },
+                            ) {
+                                Text(if (cleaningSessionId == session.id) "Cleaning…" else "Clean Reflections")
                             }
                         }
                     } else {
@@ -1236,15 +1322,15 @@ class SplatLibraryActivity : ComponentActivity() {
                         TextButton(
                             enabled = !meshing,
                             onClick = {
-                                meshDetail = PointCloudToMeshConverter.DetailPreset.MEDIUM
-                                meshOctreeDepth = 9
+                                meshDetail = PointCloudToMeshConverter.DetailPreset.HIGH
+                                meshOctreeDepth = PointCloudToMeshConverter.DetailPreset.HIGH.poissonMaxDepth
                                 meshTrimLevel = 0.50f
-                                meshSamplesPerNode = 2.0f
+                                meshSamplesPerNode = 1.5f
                                 meshPointWeight = 4.0f
                                 meshScale = 1.15f
                                 meshHoleFillRatio = 0.001f
                                 meshIslandAreaRatio = 0.005f
-                                meshDegree = 1
+                                meshDegree = 2
                                 meshBoundaryType = 0
                                 meshNormalRadiusScale = 1.0f
                                 meshNormalSmoothPasses = 1

@@ -31,7 +31,7 @@ object NativePoissonMesher {
      * @param rgb optional packed unsigned RGB bytes (3 * [count] bytes) for colored `.ply` output
      * @param weights optional per-point confidence weights ([count] floats, e.g. Laser=4.5 / MVS=2.5 / Splat=1.0)
      * @param count number of input points
-     * @param depth max octree depth (typically 8=Coarse, 9=Medium, 10=Fine; clamped 5..11)
+     * @param depth max octree depth (typically 8=Coarse, 9=Medium, 10=Fine, 11=High, 12=Ultra; clamped 5..12)
      * @param samplesPerNode Kazhdan `--samplesPerNode` (1.5f clean, 2.0f–3.0f noisier clouds)
      * @param pointWeight Kazhdan `--pointWeight` screening interpolation strength (default 4.0f)
      * @param trimLevel `<= 0f` disables trimming (watertight); `(0, 1]` adaptive relative-depth
@@ -53,7 +53,7 @@ object NativePoissonMesher {
     fun packExtraParams(
         scale: Float = 1.15f,
         holeFillRatio: Float = 0.001f,
-        degree: Int = 1,
+        degree: Int = 2,
         boundaryType: Int = BOUNDARY_NEUMANN,
         normalRadiusScale: Float = 1.0f,
         normalSmoothPasses: Int = 1,
@@ -114,11 +114,11 @@ object NativePoissonMesher {
         spanM: Float,
         targetVoxelM: Float,
         minDepth: Int = 7,
-        maxDepth: Int = 10,
+        maxDepth: Int = 11,
         scale: Float = 1.15f,
     ): Int {
         val paddedSpan = spanM.coerceAtLeast(0.01f) * scale.coerceIn(1.05f, 2.5f)
-        val cell = targetVoxelM.coerceAtLeast(0.00025f)
+        val cell = targetVoxelM.coerceAtLeast(0.0001f)
         val raw = ceil(ln((paddedSpan / cell).toDouble()) / ln(2.0)).toInt()
         return raw.coerceIn(minDepth, maxDepth)
     }

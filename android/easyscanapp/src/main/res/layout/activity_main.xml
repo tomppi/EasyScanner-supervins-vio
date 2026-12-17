@@ -7,30 +7,342 @@
     android:background="#08080A"
     android:fitsSystemWindows="true">
 
-    <FrameLayout
-        android:id="@+id/previewFrame"
+    <!-- Top chrome bar: scrollable quick-toggle pills on the left, HUD / Gallery / Settings pinned on the right -->
+    <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="0dp"
-        android:layout_height="0dp"
+        android:layout_height="wrap_content"
+        android:background="#101319"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingTop="5dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="5dp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
-        <TextureView
-            android:id="@+id/texture"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
+        <HorizontalScrollView
+            android:id="@+id/quickToggleScroll"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:overScrollMode="never"
+            android:scrollbars="none">
 
-        <com.rawmechatronics.easyscanner.OverlayView
-            android:id="@+id/overlay"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent" />
+            <LinearLayout
+                android:id="@+id/quickToggleRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dualCamButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle dual Wide and Ultrawide live camera streams"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="DUAL: OFF"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/torchButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle rear LED torch light on or off"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="TORCH: OFF"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/gpuClockButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle root GPU max-MHz clock lock"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="GPU: MAX"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/zuptToggleButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC14532D"
+                    android:clickable="true"
+                    android:contentDescription="Toggle ZUPT on or off"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="ZUPT: ON"
+                    android:textColor="#D1FAE5"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/trackRoiButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle 3D Scan Box point gate"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="GATE: OFF"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/vioPointsButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle 3D VIO point memory overlay on model"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="PTS: OFF"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/preScanVioButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Start or manage pre-scan VIO point mapping pass"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="PRE-VIO"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/usbLaserButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="#CC1E293B"
+                    android:clickable="true"
+                    android:contentDescription="Toggle USB Arduino laser power on or off"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingStart="9dp"
+                    android:paddingEnd="9dp"
+                    android:text="LASER: OFF"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </HorizontalScrollView>
+
+        <TextView
+            android:id="@+id/hudToggleButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:background="#CC1E293B"
+            android:clickable="true"
+            android:contentDescription="Expand or compact HUD telemetry bar"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="7dp"
+            android:paddingEnd="7dp"
+            android:text="HUD"
+            android:textColor="#94A3B8"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/libraryButton"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="4dp"
+            android:background="#1E2430"
+            android:contentDescription="@string/library"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            android:src="@android:drawable/ic_menu_gallery" />
+
+        <ImageButton
+            android:id="@+id/settingsButton"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:background="#1E2430"
+            android:contentDescription="@string/settings"
+            android:padding="5dp"
+            android:scaleType="fitCenter"
+            android:src="@android:drawable/ic_menu_preferences" />
+    </LinearLayout>
+
+    <!-- Camera viewport stage: owns all room between topBar and hudDock; auto-switches Single vs Dual (Side-by-Side / Stacked) -->
+    <FrameLayout
+        android:id="@+id/previewStage"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#08080A"
+        app:layout_constraintBottom_toTopOf="@id/hudDock"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topBar">
+
+        <LinearLayout
+            android:id="@+id/cameraSplitContainer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <FrameLayout
+                android:id="@+id/previewFrame"
+                android:layout_width="200dp"
+                android:layout_height="266dp"
+                android:background="#000000">
+
+                <TextureView
+                    android:id="@+id/texture"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <com.rawmechatronics.easyscanner.OverlayView
+                    android:id="@+id/overlay"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <TextView
+                    android:id="@+id/wideStreamBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|start"
+                    android:layout_margin="5dp"
+                    android:background="#C8080B12"
+                    android:fontFamily="monospace"
+                    android:paddingStart="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="2dp"
+                    android:text="WIDE"
+                    android:textColor="#BAE6FD"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <FrameLayout
+                android:id="@+id/uwPreviewFrame"
+                android:layout_width="200dp"
+                android:layout_height="266dp"
+                android:background="#05070B"
+                android:padding="1.5dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/uwPreviewImage"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:contentDescription="Live Ultrawide camera preview"
+                    android:scaleType="fitXY" />
+
+                <TextView
+                    android:id="@+id/uwStreamBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|start"
+                    android:layout_margin="5dp"
+                    android:background="#D4080B12"
+                    android:fontFamily="monospace"
+                    android:paddingStart="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="2dp"
+                    android:text="UW"
+                    android:textColor="#A7F3D0"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/uwPreviewWaitText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:background="#AA080B12"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:padding="8dp"
+                    android:text="Waiting for UW stream…"
+                    android:textColor="#CBD5E1"
+                    android:textSize="11sp" />
+            </FrameLayout>
+        </LinearLayout>
 
         <FrameLayout
             android:id="@+id/fusionPreviewCard"
-            android:layout_width="172dp"
-            android:layout_height="172dp"
+            android:layout_width="160dp"
+            android:layout_height="160dp"
             android:layout_gravity="bottom|end"
-            android:layout_margin="10dp"
+            android:layout_margin="8dp"
             android:background="@drawable/bg_fusion_preview_card"
             android:padding="1.5dp"
             android:visibility="gone">
@@ -82,7 +394,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="top|center_horizontal"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/bg_range_banner"
             android:clickable="true"
             android:focusable="true"
@@ -273,23 +585,12 @@
             </HorizontalScrollView>
         </LinearLayout>
 
-        <TextView
-            android:id="@+id/hud"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_margin="6dp"
-            android:background="#B308080A"
-            android:fontFamily="monospace"
-            android:padding="6dp"
-            android:textColor="#FAFAFA"
-            android:textSize="10sp" />
-
         <LinearLayout
             android:id="@+id/rangeCard"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="top|center_horizontal"
-            android:layout_marginTop="56dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/bg_range_banner"
             android:clickable="true"
             android:focusable="true"
@@ -343,120 +644,49 @@
             android:textColor="#FFFFFF"
             android:textSize="18sp"
             android:visibility="gone" />
-
-        <ImageButton
-            android:id="@+id/settingsButton"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_gravity="top|end"
-            android:layout_margin="6dp"
-            android:background="#B308080A"
-            android:contentDescription="@string/settings"
-            android:src="@android:drawable/ic_menu_preferences" />
-
-        <ImageButton
-            android:id="@+id/libraryButton"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="6dp"
-            android:layout_marginEnd="56dp"
-            android:background="#B308080A"
-            android:contentDescription="@string/library"
-            android:src="@android:drawable/ic_menu_gallery" />
-
-        <TextView
-            android:id="@+id/zuptToggleButton"
-            android:layout_width="94dp"
-            android:layout_height="34dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="56dp"
-            android:layout_marginEnd="6dp"
-            android:background="#CC14532D"
-            android:clickable="true"
-            android:contentDescription="Toggle ZUPT on or off"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="ZUPT: ON"
-            android:textColor="#D1FAE5"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/trackRoiButton"
-            android:layout_width="94dp"
-            android:layout_height="34dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="96dp"
-            android:layout_marginEnd="6dp"
-            android:background="#CC1E293B"
-            android:clickable="true"
-            android:contentDescription="Toggle 70%+ tracking ROI square"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="ROI: OFF"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/vioPointsButton"
-            android:layout_width="94dp"
-            android:layout_height="34dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="136dp"
-            android:layout_marginEnd="6dp"
-            android:background="#CC1E293B"
-            android:clickable="true"
-            android:contentDescription="Toggle 3D VIO point memory overlay on model"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="PTS: OFF"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/preScanVioButton"
-            android:layout_width="94dp"
-            android:layout_height="34dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="176dp"
-            android:layout_marginEnd="6dp"
-            android:background="#CC1E293B"
-            android:clickable="true"
-            android:contentDescription="Start or manage pre-scan VIO point mapping pass"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="PRE-VIO"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
-
-        <TextView
-            android:id="@+id/usbLaserButton"
-            android:layout_width="94dp"
-            android:layout_height="34dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="216dp"
-            android:layout_marginEnd="6dp"
-            android:background="#CC1E293B"
-            android:clickable="true"
-            android:contentDescription="Toggle USB Arduino laser power on or off"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:gravity="center"
-            android:text="LASER: OFF"
-            android:textColor="#CBD5E1"
-            android:textSize="11sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
     </FrameLayout>
+
+    <!-- Dedicated telemetry dock below the camera viewport: uses previously wasted black space with zero overlap -->
+    <LinearLayout
+        android:id="@+id/hudDock"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="#0B0D12"
+        android:orientation="vertical"
+        android:paddingStart="8dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="4dp"
+        app:layout_constraintBottom_toTopOf="@id/scanBoxSlot"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <TextView
+            android:id="@+id/hud"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:ellipsize="end"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:textColor="#E2E8F0"
+            android:textSize="9.5sp" />
+    </LinearLayout>
+
+    <!-- Dedicated docked strip for the 3D Scan Box / AF / Tags pill bar (never overlaps camera or VIO Points banner) -->
+    <FrameLayout
+        android:id="@+id/scanBoxSlot"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="#0F1218"
+        android:paddingStart="6dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@id/panel"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent" />
 
     <LinearLayout
         android:id="@+id/panel"
@@ -470,8 +700,7 @@
         android:paddingBottom="10dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/previewFrame">
+        app:layout_constraintStart_toStartOf="parent">
 
         <!-- the guided steps (Focus, Laser, Scan); the mode toggle replaces them in expert mode -->
         <LinearLayout

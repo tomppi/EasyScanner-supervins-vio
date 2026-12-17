@@ -107,17 +107,37 @@ fn chroma_offsets_16(u16: i32, v16: i32) -> (i32, i32, i32) {
     ((359 * cr + 2048) >> 12, -((88 * cb + 183 * cr + 2048) >> 12), (454 * cb + 2048) >> 12)
 }
 
-/// Laser response of one RGB pixel: the HSV chroma `max − min` when the pixel
-/// has the laser hue and enough saturation, else 0. Hue/saturation bounds are
-/// OpenCV's 8-bit HSV ones the desktop prototype used (red H ≤ 14 or ≥ 150, green
-/// 40..=90, S ≥ `min_sat`), rewritten as divisions-free comparisons.
+/// 16-bit Q8.8 fixed-point `(R-Y, G-Y, B-Y)` from chroma in 1/16 units (1.0 RGB level = 256).
+/// Matches `laser_pass1.comp::eval_pixel` bit-for-bit with 256x finer precision than integer RGB.
 #[inline(always)]
-fn response(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u8 {
+fn chroma_offsets_16_q8(u16: i32, v16: i32) -> (i32, i32, i32) {
+    let cb = u16 - 128 * 16;
+    let cr = v16 - 128 * 16;
+    ((359 * cr + 8) >> 4, -((88 * cb + 183 * cr + 8) >> 4), (454 * cb + 8) >> 4)
+}
+
+/// 16-bit Q8.8 laser response of one RGB pixel (`r, g, b` in `0..=65280`, where `255.0 * 256 = 65280`):
+/// returns Q8.8 HSV chroma `max - min` (`0..=65280`) when the pixel has the laser hue and enough
+/// saturation, else 0. Matches `laser_pass1.comp::eval_pixel` bit-for-bit.
+///
+/// Saturation gate is luma-adaptive: dark pixels (`mx <= 165*256`) keep full `min_sat` so dark-room
+/// high-ISO noise stays cleanly rejected, while bright surfaces (`mx = 165*256..240*256`, e.g. white
+/// PLA / AESUB spray / beige ceramic / sunlit paper) taper smoothly down to `min(min_sat, 22)` so
+/// real additive laser stripes on bright surfaces are never mathematically blocked by HSV wash-out.
+#[inline(always)]
+fn response_q8(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u16 {
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
     let c = mx - mn;
-    // round(255·c/mx) < min_sat  ⇔  510·c < (2·min_sat − 1)·mx
-    if c == 0 || (min_sat > 0 && 510 * c < (2 * min_sat - 1) * mx) {
+    let eff_sat = if min_sat <= 22 || mx <= 42240 {
+        min_sat
+    } else if mx >= 61440 {
+        22
+    } else {
+        min_sat - ((min_sat - 22) * ((mx - 42240) >> 8)) / 75
+    };
+    // round(255·c/mx) < eff_sat  ⇔  510·c < (2·eff_sat − 1)·mx
+    if c == 0 || (eff_sat > 0 && 510 * c < (2 * eff_sat - 1) * mx) {
         return 0;
     }
     // OpenCV's sector order: R wins ties, then G, then B.
@@ -127,13 +147,13 @@ fn response(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u8 {
                 // Physical 650 nm red laser hue gate:
                 // - Warm side: hue < +18° (60·(g−b) < 18·c) rejects orange stickers, yellow plastic,
                 //   and warm wood grain (which cluster at +20°..+35°).
-                // - Cool (magenta) side: bright oversaturated laser cores (r >= 165) bloom pink down
-                //   to -60°; dimmer pixels (r < 165) must stay genuinely red-dominant (hue >= -42°,
+                // - Cool (magenta) side: bright oversaturated laser cores (r >= 165*256) bloom pink down
+                //   to -60°; dimmer pixels (r < 165*256) must stay genuinely red-dominant (hue >= -42°,
                 //   10·(r−b) >= 3·c) so warm-lit dark blue/purple plastic (R ≈ B > G) is rejected.
                 if g >= b {
                     60 * (g - b) < 18 * c
                 } else {
-                    r >= 165 || 10 * (r - b) >= 3 * c
+                    r >= 42240 || 10 * (r - b) >= 3 * c
                 }
             } else {
                 // Never accept B > R (dark blue/purple plastic under warm indoor lighting).
@@ -146,13 +166,25 @@ fn response(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u8 {
             } else if g == mx {
                 // hue = 120 + 60·(b−r)/c ≥ 79°
                 60 * (b - r) >= -41 * c
+            } else if g >= 51200 && b >= 58880 && g > r + 10240 {
+                // Bright tungsten AWB cyan-shifted 520 nm core (G>=200, B>=230): allow hue < 198°
+                // while keeping sky-blue monitors (201°+) and blue plastic strictly rejected.
+                60 * (r - g) < -42 * c
             } else {
-                // hue = 240 + 60·(r−g)/c < 181°
-                60 * (r - g) < -59 * c
+                // hue = 240 + 60·(r−g)/c < 192° (520 nm green leaks into Bayer B near pure cyan 180°,
+                // so allow cyan-green where G >= R + 0.80*(B - R) while rejecting blue >= 192°).
+                60 * (r - g) < -48 * c
             }
         }
     };
-    if ok { c as u8 } else { 0 }
+    if ok { c as u16 } else { 0 }
+}
+
+/// Integer 8-bit laser response wrapper for exact integer RGB unit tests.
+#[cfg(test)]
+#[inline(always)]
+fn response(r: i32, g: i32, b: i32, color: LaserColor, min_sat: i32) -> u8 {
+    (response_q8(r << 8, g << 8, b << 8, color, min_sat) >> 8) as u8
 }
 
 /// Rejects 4:2:0 chroma-subsampling / anti-aliasing seams between two non-laser colors
@@ -209,7 +241,7 @@ fn is_chroma_blend_seam(
 /// underlying colored-object baseline from the centroid pedestal.
 #[inline(always)]
 fn bidirectional_ridge_check(
-    cand_v: u8,
+    cand_v: u16,
     center_rgb: [u8; 3],
     center_y: u8,
     l1_rgb: [u8; 3],
@@ -220,12 +252,12 @@ fn bidirectional_ridge_check(
     l2_y: u8,
     r1_y: u8,
     r2_y: u8,
-    l1_resp: u8,
-    l2_resp: u8,
-    r1_resp: u8,
-    r2_resp: u8,
+    l1_resp: u16,
+    l2_resp: u16,
+    r1_resp: u16,
+    r2_resp: u16,
     color: LaserColor,
-) -> (bool, u8) {
+) -> (bool, u16) {
     let sh_resp = l1_resp.min(l2_resp).max(r1_resp.min(r2_resp));
     let brce_resp = cand_v.saturating_sub(sh_resp);
 
@@ -242,10 +274,302 @@ fn bidirectional_ridge_check(
     let sh_y = l1_y.min(l2_y).max(r1_y.min(r2_y));
     let brce_y = center_y as i32 - sh_y as i32;
 
-    let ridge_ok = (brce_resp >= (cand_v >> 2).max(6) && (brce_dom >= 8 || dom_c >= 245))
-        || (brce_dom >= 28 && brce_resp >= 8)
-        || (center_y >= 215 && brce_y >= 40 && brce_dom >= 12);
+    let ridge_ok = (brce_resp >= (cand_v >> 2).max(6 << 8) && (brce_dom >= 8 || dom_c >= 245))
+        || (brce_dom >= 28 && brce_resp >= (8 << 8))
+        || (center_y >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
     (ridge_ok, sh_resp)
+}
+
+/// Shared row-axis ridge peak extractor (Pass 1b) used identically by both CPU Pass 1 and
+/// Vulkan GPU Pass 1 so saturated white-core restoration, plateau expansion, bRCE ridge checks,
+/// FWHM/centroiding, chroma-blend seam rejection, and secondary peak selection are bit-exact.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn extract_row_peaks_from_resp(
+    f: &YuvFrame,
+    y: usize,
+    w: usize,
+    cw: usize,
+    ch: usize,
+    sx0: usize,
+    sx1: usize,
+    y_row: &[u8],
+    row_out: &mut [u16],
+    band: &mut Band,
+    line_peaks: &mut LinePeaks,
+    best: u16,
+    best_x: usize,
+    dirty_lo: &mut u32,
+    dirty_hi: &mut u32,
+    color: LaserColor,
+    win: usize,
+    halo_r: usize,
+    halo_min: u16,
+    max_plat_r: usize,
+    low_peak_val: u16,
+    low_min_mass: f32,
+    min_sep: usize,
+    strong_thresh: u16,
+    use_band_uv: bool,
+) {
+    let yu = y as u32;
+    let mut excl_spans = [(0usize, 0usize); MAX_SCAN_ATTEMPTS];
+    let mut n_excl = 0usize;
+    let mut cand_x = best_x;
+    let mut cand_v = best;
+    let mut best_v = best;
+    let brce_d1 = (win / 2).max(3);
+    let brce_d2 = (win * 2).max(8);
+    let cy = (y >> 1).min(ch - 1);
+    let cyn = if y & 1 == 0 { cy.saturating_sub(1) } else { (cy + 1).min(ch - 1) };
+    let (r0, r1) = (cy * f.uv_stride, cyn * f.uv_stride);
+    let ps = f.uv_pixel_stride;
+    let low_min_mass_q8 = low_min_mass * 256.0;
+
+    loop {
+        if cand_v < low_peak_val {
+            break;
+        }
+        if cand_v >= halo_min {
+            band.sat_fill.clear();
+            let max_core = halo_r * 2;
+            let rad = max_core + win;
+            let scan_a = cand_x.saturating_sub(rad).max(sx0);
+            let scan_b = (cand_x + rad + 1).min(sx1);
+            let mut last_halo: Option<usize> = None;
+            for x in scan_a..scan_b {
+                let rv = row_out[x];
+                let xy = y_row[x];
+                if rv >= halo_min && !(xy >= 245 && rv < (70 << 8)) {
+                    if let Some(lh) = last_halo {
+                        if x > lh + 1 && x - lh <= max_core + 1 {
+                            for fx in (lh + 1)..x {
+                                let yv = y_row[fx];
+                                let yv_q8 = (yv as u16) << 8;
+                                if yv < 215 || row_out[fx] >= yv_q8 {
+                                    continue;
+                                }
+                                let cx = (fx >> 1).min(cw - 1);
+                                let nx = if fx & 1 == 0 { cx.saturating_sub(1) } else { (cx + 1).min(cw - 1) };
+                                let (u16, v16) = if use_band_uv {
+                                    (
+                                        3 * band.u4[cx] as i32 + band.u4[nx] as i32,
+                                        3 * band.v4[cx] as i32 + band.v4[nx] as i32,
+                                    )
+                                } else {
+                                    let u4_c = 3 * f.u[r0 + cx * ps] as i32 + f.u[r1 + cx * ps] as i32;
+                                    let u4_n = 3 * f.u[r0 + nx * ps] as i32 + f.u[r1 + nx * ps] as i32;
+                                    let v4_c = 3 * f.v[r0 + cx * ps] as i32 + f.v[r1 + cx * ps] as i32;
+                                    let v4_n = 3 * f.v[r0 + nx * ps] as i32 + f.v[r1 + nx * ps] as i32;
+                                    (3 * u4_c + u4_n, 3 * v4_c + v4_n)
+                                };
+                                let (ar, ag, _ab) = chroma_offsets_16(u16, v16);
+                                let dom = match color {
+                                    LaserColor::Green => (yv as i32 + ag).clamp(0, 255),
+                                    _ => (yv as i32 + ar).clamp(0, 255),
+                                };
+                                if dom >= 240 {
+                                    band.sat_fill.push((fx, yv));
+                                }
+                            }
+                        }
+                    }
+                    last_halo = Some(x);
+                } else if xy < 165 && rv < low_peak_val {
+                    last_halo = None;
+                }
+            }
+            for &(x, yv) in &band.sat_fill {
+                let yv_q8 = (yv as u16) << 8;
+                let prev = row_out[x];
+                if use_band_uv {
+                    if prev > 0 {
+                        let pb = (prev >> 8) as usize;
+                        band.hist[pb] = band.hist[pb].saturating_sub(1);
+                    }
+                    band.hist[yv as usize] += 1;
+                } else {
+                    if prev > 0 {
+                        band.hist_delta[(prev >> 8) as usize] -= 1;
+                    }
+                    band.hist_delta[yv as usize] += 1;
+                }
+                row_out[x] = yv_q8;
+                let xu = x as u32;
+                if xu < *dirty_lo { *dirty_lo = xu; }
+                if xu + 1 > *dirty_hi { *dirty_hi = xu + 1; }
+                if yv_q8 > cand_v {
+                    cand_v = yv_q8;
+                    cand_x = x;
+                }
+                if yv_q8 > best_v {
+                    best_v = yv_q8;
+                }
+                if yu < band.col_y_lo[x] { band.col_y_lo[x] = yu; }
+                if yu + 1 > band.col_y_hi[x] { band.col_y_hi[x] = yu + 1; }
+                if yv_q8 > band.col_val[x] || (yv_q8 == band.col_val[x] && yu < band.col_row[x]) {
+                    band.col_val[x] = yv_q8;
+                    band.col_row[x] = yu;
+                }
+            }
+        }
+
+        let plat_min = cand_v.saturating_sub(2 << 8);
+        let lim_lo = cand_x.saturating_sub(max_plat_r).max(sx0);
+        let lim_hi = (cand_x + max_plat_r).min(sx1 - 1);
+        let mut p_lo = cand_x;
+        while p_lo > lim_lo && row_out[p_lo - 1] >= plat_min {
+            p_lo -= 1;
+        }
+        let mut p_hi = cand_x;
+        while p_hi < lim_hi && row_out[p_hi + 1] >= plat_min {
+            p_hi += 1;
+        }
+        let half_plat = (p_hi - p_lo) >> 1;
+        let win_eff = if p_hi > p_lo { win.max(half_plat + 3) } else { win };
+        let margin = win_eff.saturating_sub(half_plat);
+        let a = p_lo.saturating_sub(margin).max(sx0);
+        let b = (p_hi + 1 + margin).min(sx1);
+
+        let center_y = y_row[cand_x];
+        let center_rgb = f.rgb_at(cand_x, y);
+        let dom_c = match color {
+            LaserColor::Green => center_rgb[1],
+            _ => center_rgb[0],
+        };
+        let wide_clipped = p_hi >= p_lo + 4 && (cand_v >= (215 << 8) || center_y >= 215 || dom_c >= 245);
+        let brce_d2_eff = if wide_clipped {
+            brce_d2.max((p_hi - p_lo) + win * 2)
+        } else {
+            brce_d2
+        };
+        let has_both_shoulders = p_lo >= sx0 + brce_d1 && p_hi + brce_d1 < sx1;
+        let (ridge_ok, sh_resp) = if has_both_shoulders {
+            let lx1 = p_lo - brce_d1;
+            let lx2 = p_lo.saturating_sub(brce_d2_eff).max(sx0);
+            let rx1 = p_hi + brce_d1;
+            let rx2 = (p_hi + brce_d2_eff).min(sx1 - 1);
+            bidirectional_ridge_check(
+                cand_v,
+                center_rgb,
+                center_y,
+                f.rgb_at(lx1, y),
+                f.rgb_at(lx2, y),
+                f.rgb_at(rx1, y),
+                f.rgb_at(rx2, y),
+                y_row[lx1],
+                y_row[lx2],
+                y_row[rx1],
+                y_row[rx2],
+                row_out[lx1],
+                row_out[lx2],
+                row_out[rx1],
+                row_out[rx2],
+                color,
+            )
+        } else {
+            (true, 0)
+        };
+
+        let mut flat_lo = p_lo;
+        let mut flat_hi = p_hi;
+        if ridge_ok {
+            let ped_base = if cand_v >= (245 << 8) && p_hi >= p_lo + 4 {
+                cand_v >> 1
+            } else {
+                cand_v >> 2
+            };
+            let ped = ped_base.max(sh_resp).min(cand_v.saturating_sub(8 << 8));
+            let half_v = (((cand_v as u32 + sh_resp as u32) >> 1).max(1)) as u16;
+            let mut f_lo = p_lo;
+            while f_lo > a && row_out[f_lo - 1] >= half_v {
+                f_lo -= 1;
+            }
+            let mut f_hi = p_hi;
+            while f_hi + 1 < b && row_out[f_hi + 1] >= half_v {
+                f_hi += 1;
+            }
+            let fwhm = (f_hi - f_lo + 1) as f32;
+            let (mut raw_mass, mut w_mass, mut w_moment) = (0u32, 0u32, 0u64);
+            for (xi, &rv) in row_out[a..b].iter().enumerate() {
+                raw_mass += rv as u32;
+                let wv = rv.saturating_sub(ped) as u32;
+                if wv > 0 {
+                    w_mass += wv;
+                    w_moment += wv as u64 * (a + xi) as u64;
+                }
+            }
+            if raw_mass as f32 >= low_min_mass_q8 && w_mass > 0 {
+                let seam_pad = if wide_clipped {
+                    (half_plat + 3).max(brce_d2_eff)
+                } else {
+                    (half_plat + 3).max(4)
+                };
+                let lx = p_lo.saturating_sub(seam_pad).max(sx0);
+                let rx = (p_hi + seam_pad).min(sx1 - 1);
+                let seam = is_chroma_blend_seam(
+                    center_rgb,
+                    center_y,
+                    f.rgb_at(lx, y),
+                    y_row[lx],
+                    f.rgb_at(rx, y),
+                    y_row[rx],
+                    color,
+                );
+                if !seam {
+                    line_peaks.push(ScanPeak {
+                        pos: (w_moment as f64 / w_mass as f64) as f32,
+                        val: cand_v,
+                        fwhm,
+                        mass: raw_mass as f32 * (1.0 / 256.0),
+                    });
+                }
+            }
+        } else {
+            let flat_floor = cand_v.saturating_sub(14 << 8).max(low_peak_val);
+            while flat_lo > sx0 && row_out[flat_lo - 1] >= flat_floor {
+                flat_lo -= 1;
+            }
+            while flat_hi + 1 < sx1 && row_out[flat_hi + 1] >= flat_floor {
+                flat_hi += 1;
+            }
+        }
+
+        excl_spans[n_excl] = (flat_lo.saturating_sub(min_sep), (flat_hi + min_sep).min(w));
+        n_excl += 1;
+        if best_v < strong_thresh
+            || line_peaks.count as usize >= MAX_PEAKS_PER_LINE
+            || n_excl >= MAX_SCAN_ATTEMPTS
+            || (*dirty_hi).saturating_sub(*dirty_lo) <= (min_sep * 2) as u32
+        {
+            break;
+        }
+        let dlo = *dirty_lo as usize;
+        let dhi = *dirty_hi as usize;
+        let (mut next_v, mut next_x) = (0u16, 0usize);
+        for x in dlo..dhi {
+            let v = row_out[x];
+            if v <= next_v || v < low_peak_val {
+                continue;
+            }
+            let mut blocked = false;
+            for &(elo, ehi) in &excl_spans[..n_excl] {
+                if x >= elo && x <= ehi {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                next_v = v;
+                next_x = x;
+            }
+        }
+        if next_v < low_peak_val {
+            break;
+        }
+        cand_x = next_x;
+        cand_v = next_v;
+    }
 }
 
 /// The image region to search: one `[x0, x1)` span per row from `y0`.
@@ -304,21 +628,72 @@ pub struct LaserStats {
     pub above_level: u32,
     /// Pixels scored.
     pub area: u32,
+    /// True when Vulkan GPU Pass 1 ran for this frame.
+    pub gpu_used: bool,
 }
 
-const MAX_PEAKS_PER_LINE: usize = 3;
-const MAX_SCAN_ATTEMPTS: usize = 3;
+/// Execution policy for Vulkan GPU Pass 1 acceleration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GpuLaserMode {
+    /// Use Vulkan GPU Pass 1 automatically when available and `roi.area() >= GPU_MIN_ROI_AREA`.
+    #[default]
+    Auto,
+    /// Always use Vulkan GPU Pass 1 when available (even for tiny ROIs; used in parity tests).
+    ForceGpu,
+    /// Always run Pass 1 on CPU.
+    ForceCpu,
+}
+
+/// Tracked-corridor ROI policy for freehand / 3D-Scan-Box laser detection.
+///
+/// When Vulkan GPU laser is active, 3D Scan Box `ext_roi` is always scanned in full (never clipped
+/// down to a narrow previous-frame corridor that blinds stepped box faces), freehand <= 4 MP uses
+/// the tracked stripe corridor with a full-frame refresh every 6 frames (`max_tracked_age = 6`,
+/// 2x fresher than CPU's 12), > 4 MP refreshes every 10 frames (`max_tracked_age = 10` vs CPU's 24),
+/// and `near_edge` triggers an immediate same-frame full-frame rescan so fast sweeps never clip.
+/// Conservative 12/24-frame corridor tracking without same-frame rescan is used for CPU laser mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CorridorPolicy {
+    pub clip_ext_roi_to_corridor: bool,
+    pub max_tracked_age: u32,
+    pub immediate_rescan_on_near_edge: bool,
+}
+
+impl CorridorPolicy {
+    pub fn for_frame(width: usize, height: usize, gpu_active: bool) -> Self {
+        let high_res = width.saturating_mul(height) > 4_000_000;
+        if gpu_active {
+            Self {
+                clip_ext_roi_to_corridor: false,
+                max_tracked_age: if high_res { 10 } else { 6 },
+                immediate_rescan_on_near_edge: true,
+            }
+        } else {
+            Self {
+                clip_ext_roi_to_corridor: true,
+                max_tracked_age: if high_res { 24 } else { 12 },
+                immediate_rescan_on_near_edge: false,
+            }
+        }
+    }
+}
+
+/// Minimum ROI pixel area for automatic GPU dispatch (~1.1% of 1920x1440; small 3D Scan Boxes stay on GPU).
+const GPU_MIN_ROI_AREA: usize = 30_000;
+
+const MAX_PEAKS_PER_LINE: usize = 6;
+const MAX_SCAN_ATTEMPTS: usize = 8;
 static INIT_LASER_RAYON: std::sync::Once = std::sync::Once::new();
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ScanPeak {
     /// Sub-pixel centroid position along the cross-axis (`x` on rows, `y` on columns).
     pos: f32,
-    /// Peak response intensity (`0..255`).
-    val: u8,
+    /// Peak response intensity in 16-bit Q8.8 fixed-point (`0..=65280`; divide by `256.0` for `0..=255.0`).
+    val: u16,
     /// Measured full-width at half-maximum (`>= 1.0 px`) for multi-scale Steger & glare scoring.
     fwhm: f32,
-    /// Summed response mass inside the peak window (drives high-seed vs hysteresis continuation).
+    /// Summed response mass inside the peak window in `0..255`-per-pixel units.
     mass: f32,
 }
 
@@ -351,11 +726,13 @@ impl LinePeaks {
 
 #[derive(Default)]
 struct Band {
-    col_val: Vec<u8>,
+    col_val: Vec<u16>,
     col_row: Vec<u32>,
     col_y_lo: Vec<u32>,
     col_y_hi: Vec<u32>,
     hist: Vec<u32>,
+    /// Signed histogram adjustments made by saturated white-core fill during GPU Pass 1.
+    hist_delta: Vec<i32>,
     /// One luma row's vertically interpolated chroma, ×4.
     u4: Vec<u16>,
     v4: Vec<u16>,
@@ -369,7 +746,7 @@ struct Band {
 /// allocates nothing once warmed up.
 #[derive(Default)]
 pub struct LaserDetector {
-    resp: Vec<u8>,
+    resp: Vec<u16>,
     resp_w: usize,
     resp_h: usize,
     /// Per-row dirty `[lo, hi)` column span in `resp` from the previous frame,
@@ -382,7 +759,7 @@ pub struct LaserDetector {
     row_peaks: Vec<LinePeaks>,
     col_peaks: Vec<LinePeaks>,
     bands: Vec<Band>,
-    col_val: Vec<u8>,
+    col_val: Vec<u16>,
     col_row: Vec<u32>,
     col_y_lo: Vec<u32>,
     col_y_hi: Vec<u32>,
@@ -390,11 +767,48 @@ pub struct LaserDetector {
     col_fwhm: Vec<f32>,
     row_pts: Vec<[f32; 2]>,
     row_fwhm: Vec<f32>,
+    merged_pts: Vec<[f32; 2]>,
+    merged_fwhm: Vec<f32>,
+    merge_grid: Vec<(u32, u32)>,
     out_fwhm: Vec<f32>,
+    /// Sorted `((y << 16) | x, yv_q8)` column saturated-core overrides from GPU Pass 2b for Steger.
+    col_sat_sorted: Vec<(u32, u16)>,
+    gpu: Option<crate::gpu_laser::GpuLaserPass1>,
+    gpu_init_attempted: bool,
+    gpu_mode: GpuLaserMode,
+    gpu_frames: u64,
+    gpu_up_sum_ms: f64,
+    gpu_disp_sum_ms: f64,
     pub stats: LaserStats,
 }
 
 impl LaserDetector {
+    /// Controls Vulkan GPU Pass 1 dispatch policy (defaults to `GpuLaserMode::Auto`).
+    pub fn set_gpu_mode(&mut self, mode: GpuLaserMode) {
+        self.gpu_mode = mode;
+    }
+
+    /// Returns true when GPU laser mode is enabled (not `ForceCpu`) and a Vulkan GPU context is initialized.
+    pub fn is_gpu_active(&self) -> bool {
+        self.gpu_mode != GpuLaserMode::ForceCpu && self.gpu.is_some()
+    }
+
+    /// Lazily initializes the Vulkan GPU context if GPU mode is enabled, returning true when GPU is ready.
+    pub fn ensure_gpu_ready(&mut self) -> bool {
+        if self.gpu_mode == GpuLaserMode::ForceCpu {
+            return false;
+        }
+        if !self.gpu_init_attempted {
+            self.gpu_init_attempted = true;
+            self.gpu = crate::gpu_laser::GpuLaserPass1::try_new();
+        }
+        self.gpu.is_some()
+    }
+
+    /// Name of the active Vulkan GPU device once initialized, if any.
+    pub fn gpu_device_name(&self) -> Option<&str> {
+        self.gpu.as_ref().map(|g| g.device_name.as_str())
+    }
     /// Find the stripe centre-line. Fills `out` with sub-pixel points ordered
     /// along the stripe and returns true, or clears it and returns false when
     /// no stripe is present.
@@ -437,23 +851,6 @@ impl LaserDetector {
             return false;
         }
 
-        if self.resp_w != w || self.resp_h != h {
-            self.resp.clear();
-            self.resp.resize(w * h, 0);
-            self.row_dirty.clear();
-            self.row_dirty.resize(h, (0, 0));
-            self.resp_w = w;
-            self.resp_h = h;
-        } else {
-            // Clear any dirty spans left outside the current ROI from a previous frame.
-            for y in (0..y0).chain(y1..h) {
-                let (lo, hi) = self.row_dirty[y];
-                if lo < hi {
-                    self.resp[y * w + lo as usize..y * w + hi as usize].fill(0);
-                    self.row_dirty[y] = (0, 0);
-                }
-            }
-        }
         self.row_peaks.resize(h, LinePeaks::default());
         self.col_peaks.resize(w, LinePeaks::default());
         INIT_LASER_RAYON.call_once(|| {
@@ -467,17 +864,17 @@ impl LaserDetector {
         let rows = y1 - y0;
         let n_bands = rayon::current_num_threads().min(rows.div_ceil(32)).max(1);
         let band_rows = rows.div_ceil(n_bands);
-        if self.bands.len() < n_bands {
-            self.bands.resize_with(n_bands, Band::default);
-        }
         let min_sat = p.min_sat as i32;
         let win = tol.peak_win;
         let min_mass = tol.min_mass;
         // Hysteresis continuation floors: allow a strong-seeded contour to continue smoothly
         // across dim black/matte patches without ever letting isolated noise start a chain.
         let low_min_mass = (min_mass * 0.30).max(8.0);
-        let low_peak_val = ((p.thresh as u32 * 55) / 100).max(6).min(255) as u8;
+        let low_peak_val_u8 = ((p.thresh as u32 * 55) / 100).max(6).min(255) as u8;
+        let low_peak_val: u16 = (low_peak_val_u8 as u16) << 8;
         let min_sep = (win * 2).max(8);
+        let min_col_v_without_halo: u16 =
+            ((low_min_mass * 256.0) / (2 * win + 1) as f32).floor().clamp(0.0, 65535.0) as u16;
         let cw = (w / 2).max(1);
         let ch = (h / 2).max(1);
         let is_red = color != LaserColor::Green;
@@ -497,10 +894,283 @@ impl LaserDetector {
             (128 * 4, 384 * 4)
         };
         let hi_scale = (w.max(h) as f32 / 1920.0).max(1.0);
-        let halo_r = (win * 2).clamp(5, (10.0 * hi_scale).round() as usize);
-        let halo_min = p.thresh.max(70);
-        let max_plat_r = (win * 2).max(12);
+        // Half-width budget for O(N) continuous saturated white-hot laser core restoration
+        // (up to 2*halo_r = 88 px wide at 12 MP, capped so 2*(2*halo_r + win) + 1 <= 256 for fm[8]).
+        let halo_r = (win * 2 + 2)
+            .clamp(8, (22.0 * hi_scale).round() as usize)
+            .min(126usize.saturating_sub(win) / 2);
+        let halo_min_u8 = p.thresh.max(24);
+        let halo_min: u16 = (halo_min_u8 as u16) << 8;
+        let strong_thresh_q8: u16 = (p.thresh as u16) << 8;
+        let max_plat_r = (halo_r * 2 + 4).max(20);
 
+        // ── Optional 4-stage Vulkan GPU pipeline (Pass 1a + Pass 1b RowPeaks + ColReduce + Pass 2b/2c ColPeaks) ──
+        // Zero CPU `resp` copy or clearing: CPU reads only `hist` + `row_peaks` + `col_peaks`,
+        // runs Viterbi contour linking on BOTH axes, merges non-duplicate perpendicular segments,
+        // and reads `gpu_resp` Q8.8 directly only around final stripe points for Steger refinement.
+        let try_gpu = match self.gpu_mode {
+            GpuLaserMode::ForceCpu => false,
+            GpuLaserMode::ForceGpu => true,
+            GpuLaserMode::Auto => roi.area() >= GPU_MIN_ROI_AREA,
+        };
+        if try_gpu && !self.gpu_init_attempted {
+            self.gpu_init_attempted = true;
+            self.gpu = crate::gpu_laser::GpuLaserPass1::try_new();
+        }
+        if try_gpu {
+            if let Some(gpu) = self.gpu.as_mut() {
+                if let Some(gpu_out) = gpu.run_pass1(
+                    f,
+                    roi,
+                    y0,
+                    y1,
+                    is_red,
+                    min_sat,
+                    red_cut4,
+                    grn_v_cut4,
+                    grn_s_cut4,
+                    n_bands,
+                    band_rows,
+                    win,
+                    halo_r,
+                    halo_min,
+                    max_plat_r,
+                    low_peak_val,
+                    low_min_mass,
+                    min_sep,
+                    strong_thresh_q8,
+                    min_col_v_without_halo,
+                ) {
+                    if !gpu_out.col_sat_overflow {
+                        self.stats.gpu_used = true;
+                        let up_ms = gpu_out.upload_ms;
+                        let disp_ms = gpu_out.dispatch_ms;
+                        self.gpu_frames += 1;
+                        self.gpu_up_sum_ms += up_ms as f64;
+                        self.gpu_disp_sum_ms += disp_ms as f64;
+                        if self.gpu_frames == 1 || self.gpu_frames % 60 == 0 {
+                            let denom = if self.gpu_frames == 1 { 1.0 } else { 60.0 };
+                            log::info!(
+                                "GpuLaser4Stage frames={} dev='{}' {}x{} roi={}px upload={:.2}ms dispatch={:.2}ms (cached={}, coherent={})",
+                                self.gpu_frames,
+                                gpu_out.device_name,
+                                w,
+                                h,
+                                roi.area(),
+                                self.gpu_up_sum_ms / denom,
+                                self.gpu_disp_sum_ms / denom,
+                                gpu_out.readback_cached,
+                                gpu_out.readback_coherent,
+                            );
+                            self.gpu_up_sum_ms = 0.0;
+                            self.gpu_disp_sum_ms = 0.0;
+                        }
+
+                        let hist = *gpu_out.hist;
+                        let peak = (1..256).rev().find(|&i| hist[i] > 0).unwrap_or(0);
+                        self.stats.peak = peak as u8;
+                        if (peak as f32) < (p.thresh as f32).max(1.0) {
+                            return false;
+                        }
+                        let level = (p.thresh as f32).max(p.frac * peak as f32);
+                        let above: u32 = hist[(level.floor() as usize + 1).min(256)..].iter().sum();
+                        self.stats.above_level = above;
+                        if (above as usize) < p.min_points {
+                            return false;
+                        }
+
+                        unpack_gpu_line_peaks(gpu_out.row_peaks_u32, &mut self.row_peaks[y0..y1]);
+                        let strong_val_floor = (((level.ceil() as u8).max(p.thresh).max(1)) as u16) << 8;
+                        let row_bounds = AxisBounds {
+                            lo: 0,
+                            hi: y1 - y0,
+                            lo_cropped: y0 >= 16,
+                            hi_cropped: y1 + 16 <= h,
+                        };
+                        let row_score = extract_adaptive_contour(
+                            &self.row_peaks[y0..y1],
+                            y0,
+                            true,
+                            row_bounds,
+                            &tol,
+                            p,
+                            strong_val_floor,
+                            &mut self.row_pts,
+                            &mut self.row_fwhm,
+                        );
+                        let b = row_score > 0.0;
+
+                        // On GPU, column peaks are already computed in Pass 4: never skip the column
+                        // pass via `should_skip_col_pass` so 90-degree perpendicular ledges are always
+                        // extracted and merged cleanly without double-counting.
+                        self.col_val.clear();
+                        self.col_val.resize(w, 0);
+                        let mut active_col_count = 0usize;
+                        for x in 0..w {
+                            let v0 = ((gpu_out.col_peaks_u32[x * crate::gpu_laser::PEAKS_STRIDE_U32] >> 8) & 0xFFFF) as u16;
+                            self.col_val[x] = v0;
+                            if v0 >= low_peak_val && (v0 >= halo_min || v0 > min_col_v_without_halo) {
+                                active_col_count += 1;
+                            }
+                        }
+                        let run_col_pass = active_col_count >= tol.min_chain;
+                        let col_score = if !run_col_pass {
+                            self.col_pts.clear();
+                            self.col_fwhm.clear();
+                            0.0
+                        } else {
+                            let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
+                            unpack_gpu_line_peaks(gpu_out.col_peaks_u32, &mut self.col_peaks[0..w]);
+                            extract_adaptive_contour(
+                                &self.col_peaks[0..w],
+                                0,
+                                false,
+                                col_bounds,
+                                &tol,
+                                p,
+                                strong_val_floor,
+                                &mut self.col_pts,
+                                &mut self.col_fwhm,
+                            )
+                        };
+
+                        let merge_scale = (w.max(h) as f32 / 960.0).max(0.6);
+                        let min_merge_run = (tol.min_chain / 2).max(6);
+                        let a = col_score > 0.0;
+                        match (a, b) {
+                            (false, false) => return false,
+                            (true, false) => {
+                                merge_dual_axis_contours(
+                                    &self.col_pts,
+                                    &self.col_fwhm,
+                                    &[],
+                                    &[],
+                                    false,
+                                    min_merge_run,
+                                    tol.max_gap,
+                                    merge_scale,
+                                    &mut self.merge_grid,
+                                    &mut self.merged_pts,
+                                    &mut self.merged_fwhm,
+                                );
+                            }
+                            (false, true) => {
+                                merge_dual_axis_contours(
+                                    &self.row_pts,
+                                    &self.row_fwhm,
+                                    &[],
+                                    &[],
+                                    true,
+                                    min_merge_run,
+                                    tol.max_gap,
+                                    merge_scale,
+                                    &mut self.merge_grid,
+                                    &mut self.merged_pts,
+                                    &mut self.merged_fwhm,
+                                );
+                            }
+                            (true, true) if col_score >= row_score => {
+                                merge_dual_axis_contours(
+                                    &self.col_pts,
+                                    &self.col_fwhm,
+                                    &self.row_pts,
+                                    &self.row_fwhm,
+                                    false,
+                                    min_merge_run,
+                                    tol.max_gap,
+                                    merge_scale,
+                                    &mut self.merge_grid,
+                                    &mut self.merged_pts,
+                                    &mut self.merged_fwhm,
+                                );
+                            }
+                            (true, true) => {
+                                merge_dual_axis_contours(
+                                    &self.row_pts,
+                                    &self.row_fwhm,
+                                    &self.col_pts,
+                                    &self.col_fwhm,
+                                    true,
+                                    min_merge_run,
+                                    tol.max_gap,
+                                    merge_scale,
+                                    &mut self.merge_grid,
+                                    &mut self.merged_pts,
+                                    &mut self.merged_fwhm,
+                                );
+                            }
+                        }
+                        if self.merged_pts.len() < p.min_points {
+                            return false;
+                        }
+                        let step = if p.max_points > 0 && self.merged_pts.len() > p.max_points {
+                            self.merged_pts.len() / p.max_points + 1
+                        } else {
+                            1
+                        };
+                        self.out_fwhm.clear();
+                        for (pt, &fw) in self.merged_pts.iter().zip(self.merged_fwhm.iter()).step_by(step) {
+                            out.push(*pt);
+                            self.out_fwhm.push(fw);
+                        }
+
+                        self.col_sat_sorted.clear();
+                        if run_col_pass && !gpu_out.col_sat_pairs.is_empty() {
+                            let pairs = gpu_out.col_sat_pairs;
+                            self.col_sat_sorted.reserve(pairs.len() / 2);
+                            for chunk in pairs.chunks_exact(2) {
+                                self.col_sat_sorted.push((chunk[0], chunk[1] as u16));
+                            }
+                            self.col_sat_sorted.sort_unstable_by_key(|&(k, _)| k);
+                        }
+                        let base_sigma =
+                            (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.6 * hi_scale.sqrt());
+                        let view = RespView::Gpu {
+                            data: gpu_out.resp_q8,
+                            stride_u16: gpu_out.resp_stride_u16,
+                            y0,
+                            y1,
+                            row_meta: gpu_out.row_meta,
+                            col_sat: &self.col_sat_sorted,
+                        };
+                        refine_steger_hessian_adaptive(
+                            &view,
+                            w,
+                            h,
+                            out,
+                            &self.out_fwhm,
+                            base_sigma,
+                            hi_scale,
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // ── CPU fallback path ──
+        if self.resp_w != w || self.resp_h != h {
+            self.resp.clear();
+            self.resp.resize(w * h, 0);
+            self.row_dirty.clear();
+            self.row_dirty.resize(h, (0, 0));
+            self.resp_w = w;
+            self.resp_h = h;
+        } else {
+            // Clear any dirty spans left outside the current ROI from a previous frame.
+            for y in (0..y0).chain(y1..h) {
+                let (lo, hi) = self.row_dirty[y];
+                if lo < hi {
+                    self.resp[y * w + lo as usize..y * w + hi as usize].fill(0);
+                    self.row_dirty[y] = (0, 0);
+                }
+            }
+        }
+        if self.bands.len() < n_bands {
+            self.bands.resize_with(n_bands, Band::default);
+        }
+        let mut hist = [0u32; 256];
+        {
         // ── coarse-to-fine 4K chroma pre-filter (>3.5 MP): lossless criss-cross chroma probe ──
         // On 4000x3000 / 4080x3060 frames, probes every 4th chroma row across all columns
         // (catches any 1-px vertical/diagonal stripe >= 8 px tall) and every 4th chroma column
@@ -641,8 +1311,8 @@ impl LaserDetector {
                         *out_m = m;
                     }
                 });
-            let pad_b = ((halo_r + win + 4).div_ceil(bucket_w)).clamp(1, 4);
-            let pad_s = (halo_r + 8).div_ceil(16).clamp(1, 3);
+            let pad_b = ((halo_r * 2 + win + 4).div_ceil(bucket_w)).clamp(1, 5);
+            let pad_s = (halo_r * 2 + 8).div_ceil(16).clamp(1, 8);
             let mut any_bits = 0u64;
             for s in s0..=s1 {
                 let raw = self.coarse_raw[s];
@@ -733,7 +1403,7 @@ impl LaserDetector {
                     let cyn = if y & 1 == 0 { cy.saturating_sub(1) } else { (cy + 1).min(ch - 1) };
                     let (r0, r1) = (cy * f.uv_stride, cyn * f.uv_stride);
                     let y_row = &f.y[y * f.y_stride..y * f.y_stride + w];
-                    let (mut best, mut best_x) = (0u8, 0usize);
+                    let (mut best, mut best_x) = (0u16, 0usize);
                     let mut dirty_lo = w as u32;
                     let mut dirty_hi = 0u32;
 
@@ -886,12 +1556,12 @@ impl LaserDetector {
                                 } else {
                                     let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_l] as i32;
                                     let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_l] as i32;
-                                    let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                                    let yv = yv_u8 as i32;
-                                    let v = response(
-                                        (yv + ar).clamp(0, 255),
-                                        (yv + ag).clamp(0, 255),
-                                        (yv + ab).clamp(0, 255),
+                                    let (ar, ag, ab) = chroma_offsets_16_q8(u16, v16);
+                                    let yv = (yv_u8 as i32) << 8;
+                                    let v = response_q8(
+                                        (yv + ar).clamp(0, 65280),
+                                        (yv + ag).clamp(0, 65280),
+                                        (yv + ab).clamp(0, 65280),
                                         color,
                                         min_sat,
                                     );
@@ -900,7 +1570,7 @@ impl LaserDetector {
                                         let xu = x0 as u32;
                                         if xu < dirty_lo { dirty_lo = xu; }
                                         if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                        band.hist[v as usize] += 1;
+                                        band.hist[(v >> 8) as usize] += 1;
                                         if v > best {
                                             best = v;
                                             best_x = x0;
@@ -923,12 +1593,12 @@ impl LaserDetector {
                                 } else {
                                     let u16 = 3 * band.u4[cx] as i32 + band.u4[cx_r] as i32;
                                     let v16 = 3 * band.v4[cx] as i32 + band.v4[cx_r] as i32;
-                                    let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                                    let yv = yv_u8 as i32;
-                                    let v = response(
-                                        (yv + ar).clamp(0, 255),
-                                        (yv + ag).clamp(0, 255),
-                                        (yv + ab).clamp(0, 255),
+                                    let (ar, ag, ab) = chroma_offsets_16_q8(u16, v16);
+                                    let yv = (yv_u8 as i32) << 8;
+                                    let v = response_q8(
+                                        (yv + ar).clamp(0, 65280),
+                                        (yv + ag).clamp(0, 65280),
+                                        (yv + ab).clamp(0, 65280),
                                         color,
                                         min_sat,
                                     );
@@ -937,7 +1607,7 @@ impl LaserDetector {
                                         let xu = x1 as u32;
                                         if xu < dirty_lo { dirty_lo = xu; }
                                         if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                        band.hist[v as usize] += 1;
+                                        band.hist[(v >> 8) as usize] += 1;
                                         if v > best {
                                             best = v;
                                             best_x = x1;
@@ -962,12 +1632,12 @@ impl LaserDetector {
                                 }
                                 let u16 = 3 * band.u4[cx] as i32 + band.u4[nx] as i32;
                                 let v16 = 3 * band.v4[cx] as i32 + band.v4[nx] as i32;
-                                let (ar, ag, ab) = chroma_offsets_16(u16, v16);
-                                let yv = y_row[x] as i32;
-                                let v = response(
-                                    (yv + ar).clamp(0, 255),
-                                    (yv + ag).clamp(0, 255),
-                                    (yv + ab).clamp(0, 255),
+                                let (ar, ag, ab) = chroma_offsets_16_q8(u16, v16);
+                                let yv = (y_row[x] as i32) << 8;
+                                let v = response_q8(
+                                    (yv + ar).clamp(0, 65280),
+                                    (yv + ag).clamp(0, 65280),
+                                    (yv + ab).clamp(0, 65280),
                                     color,
                                     min_sat,
                                 );
@@ -976,7 +1646,7 @@ impl LaserDetector {
                                     let xu = x as u32;
                                     if xu < dirty_lo { dirty_lo = xu; }
                                     if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                    band.hist[v as usize] += 1;
+                                    band.hist[(v >> 8) as usize] += 1;
                                     if v > best {
                                         best = v;
                                         best_x = x;
@@ -995,224 +1665,47 @@ impl LaserDetector {
                         continue;
                     }
 
-                    // Extract up to MAX_PEAKS_PER_LINE truly distinct ridge peaks on this row.
-                    // For each peak: restore any saturated white-hot core FIRST, expand its
-                    // plateau [p_lo..=p_hi], verify bidirectional ridge prominence (bRCE-fused),
-                    // and skip entire flat colored regions without wasting peak slots.
-                    let mut excl_spans = [(0usize, 0usize); MAX_SCAN_ATTEMPTS];
-                    let mut n_excl = 0usize;
-                    let mut cand_x = best_x;
-                    let mut cand_v = best;
-                    let brce_d1 = (win / 2).max(3);
-                    let brce_d2 = (win * 2).max(8);
-                    loop {
-                        if cand_v < low_peak_val {
-                            break;
-                        }
-                        if cand_v >= halo_min {
-                            band.sat_fill.clear();
-                            let scan_a = cand_x.saturating_sub(halo_r + win).max(sx0);
-                            let scan_b = (cand_x + halo_r + win + 1).min(sx1);
-                            for x in scan_a..scan_b {
-                                let yv = y_row[x];
-                                if yv < 215 || row_out[x] >= yv {
-                                    continue;
-                                }
-                                let la = x.saturating_sub(halo_r).max(sx0);
-                                let rb = (x + 1 + halo_r).min(sx1);
-                                let left_ok = row_out[la..x].iter().any(|&v| v >= halo_min);
-                                if !left_ok {
-                                    continue;
-                                }
-                                let right_ok = row_out[(x + 1)..rb].iter().any(|&v| v >= halo_min);
-                                if !right_ok {
-                                    continue;
-                                }
-                                let cx = (x >> 1).min(cw - 1);
-                                let nx = if x & 1 == 0 { cx.saturating_sub(1) } else { (cx + 1).min(cw - 1) };
-                                let u16 = 3 * band.u4[cx] as i32 + band.u4[nx] as i32;
-                                let v16 = 3 * band.v4[cx] as i32 + band.v4[nx] as i32;
-                                let (ar, ag, _ab) = chroma_offsets_16(u16, v16);
-                                let dom = match color {
-                                    LaserColor::Green => (yv as i32 + ag).clamp(0, 255),
-                                    _ => (yv as i32 + ar).clamp(0, 255),
-                                };
-                                if dom >= 240 {
-                                    band.sat_fill.push((x, yv));
-                                }
-                            }
-                            for &(x, yv) in &band.sat_fill {
-                                let prev = row_out[x];
-                                if prev > 0 {
-                                    band.hist[prev as usize] = band.hist[prev as usize].saturating_sub(1);
-                                }
-                                row_out[x] = yv;
-                                let xu = x as u32;
-                                if xu < dirty_lo { dirty_lo = xu; }
-                                if xu + 1 > dirty_hi { dirty_hi = xu + 1; }
-                                band.hist[yv as usize] += 1;
-                                if yv > cand_v {
-                                    cand_v = yv;
-                                    cand_x = x;
-                                }
-                                if yu < band.col_y_lo[x] { band.col_y_lo[x] = yu; }
-                                if yu + 1 > band.col_y_hi[x] { band.col_y_hi[x] = yu + 1; }
-                                if yv > band.col_val[x] {
-                                    band.col_val[x] = yv;
-                                    band.col_row[x] = yu;
-                                }
-                            }
-                        }
-
-                        let plat_min = cand_v.saturating_sub(2);
-                        let lim_lo = cand_x.saturating_sub(max_plat_r).max(sx0);
-                        let lim_hi = (cand_x + max_plat_r).min(sx1 - 1);
-                        let mut p_lo = cand_x;
-                        while p_lo > lim_lo && row_out[p_lo - 1] >= plat_min {
-                            p_lo -= 1;
-                        }
-                        let mut p_hi = cand_x;
-                        while p_hi < lim_hi && row_out[p_hi + 1] >= plat_min {
-                            p_hi += 1;
-                        }
-                        let half_plat = (p_hi - p_lo) >> 1;
-                        let win_eff = if p_hi > p_lo { win.max(half_plat + 3) } else { win };
-                        let margin = win_eff.saturating_sub(half_plat);
-                        let a = p_lo.saturating_sub(margin).max(sx0);
-                        let b = (p_hi + 1 + margin).min(sx1);
-
-                        // Pass-1 bidirectional ridge check (bRCE-fused): rejects flat colored
-                        // objects & 1-sided step edges before centroid / contour extraction.
-                        let has_both_shoulders = p_lo >= sx0 + brce_d1 && p_hi + brce_d1 < sx1;
-                        let (ridge_ok, sh_resp) = if has_both_shoulders {
-                            let lx1 = p_lo - brce_d1;
-                            let lx2 = p_lo.saturating_sub(brce_d2).max(sx0);
-                            let rx1 = p_hi + brce_d1;
-                            let rx2 = (p_hi + brce_d2).min(sx1 - 1);
-                            bidirectional_ridge_check(
-                                cand_v,
-                                f.rgb_at(cand_x, y),
-                                y_row[cand_x],
-                                f.rgb_at(lx1, y),
-                                f.rgb_at(lx2, y),
-                                f.rgb_at(rx1, y),
-                                f.rgb_at(rx2, y),
-                                y_row[lx1],
-                                y_row[lx2],
-                                y_row[rx1],
-                                y_row[rx2],
-                                row_out[lx1],
-                                row_out[lx2],
-                                row_out[rx1],
-                                row_out[rx2],
-                                color,
-                            )
-                        } else {
-                            (true, 0)
-                        };
-
-                        let mut flat_lo = p_lo;
-                        let mut flat_hi = p_hi;
-                        if ridge_ok {
-                            let ped = (cand_v >> 2).max(sh_resp).min(cand_v.saturating_sub(8));
-                            let half_v = ((cand_v as u16 + sh_resp as u16) >> 1).max(1) as u8;
-                            let mut f_lo = p_lo;
-                            while f_lo > a && row_out[f_lo - 1] >= half_v {
-                                f_lo -= 1;
-                            }
-                            let mut f_hi = p_hi;
-                            while f_hi + 1 < b && row_out[f_hi + 1] >= half_v {
-                                f_hi += 1;
-                            }
-                            let fwhm = (f_hi - f_lo + 1) as f32;
-                            let (mut raw_mass, mut w_mass, mut w_moment) = (0u32, 0u32, 0u64);
-                            for (xi, &rv) in row_out[a..b].iter().enumerate() {
-                                raw_mass += rv as u32;
-                                let wv = rv.saturating_sub(ped) as u32;
-                                if wv > 0 {
-                                    w_mass += wv;
-                                    w_moment += wv as u64 * (a + xi) as u64;
-                                }
-                            }
-                            if raw_mass as f32 >= low_min_mass && w_mass > 0 {
-                                let seam_pad = (half_plat + 3).max(4);
-                                let lx = p_lo.saturating_sub(seam_pad).max(sx0);
-                                let rx = (p_hi + seam_pad).min(sx1 - 1);
-                                let seam = is_chroma_blend_seam(
-                                    f.rgb_at(cand_x, y),
-                                    y_row[cand_x],
-                                    f.rgb_at(lx, y),
-                                    y_row[lx],
-                                    f.rgb_at(rx, y),
-                                    y_row[rx],
-                                    color,
-                                );
-                                if !seam {
-                                    line_peaks.push(ScanPeak {
-                                        pos: (w_moment as f64 / w_mass as f64) as f32,
-                                        val: cand_v,
-                                        fwhm,
-                                        mass: raw_mass as f32,
-                                    });
-                                }
-                            }
-                        } else {
-                            // Expand across the entire flat colored surface so it does not consume
-                            // secondary peak slots and hide a real laser elsewhere on this row.
-                            let flat_floor = cand_v.saturating_sub(14).max(low_peak_val);
-                            while flat_lo > sx0 && row_out[flat_lo - 1] >= flat_floor {
-                                flat_lo -= 1;
-                            }
-                            while flat_hi + 1 < sx1 && row_out[flat_hi + 1] >= flat_floor {
-                                flat_hi += 1;
-                            }
-                        }
-
-                        excl_spans[n_excl] = (flat_lo.saturating_sub(min_sep), (flat_hi + min_sep).min(w));
-                        n_excl += 1;
-                        // Only search for secondary peaks on rows that actually hold a laser-strength
-                        // response (>= p.thresh); stop once MAX_PEAKS_PER_LINE real ridges are found.
-                        if best < p.thresh
-                            || line_peaks.count as usize >= MAX_PEAKS_PER_LINE
-                            || n_excl >= MAX_SCAN_ATTEMPTS
-                            || dirty_hi.saturating_sub(dirty_lo) <= (min_sep * 2) as u32
-                        {
-                            break;
-                        }
-                        let dlo = dirty_lo as usize;
-                        let dhi = dirty_hi as usize;
-                        let (mut next_v, mut next_x) = (0u8, 0usize);
-                        for x in dlo..dhi {
-                            let v = row_out[x];
-                            if v <= next_v || v < low_peak_val {
-                                continue;
-                            }
-                            let mut blocked = false;
-                            for &(elo, ehi) in &excl_spans[..n_excl] {
-                                if x >= elo && x <= ehi {
-                                    blocked = true;
-                                    break;
-                                }
-                            }
-                            if !blocked {
-                                next_v = v;
-                                next_x = x;
-                            }
-                        }
-                        if next_v < low_peak_val {
-                            break;
-                        }
-                        cand_x = next_x;
-                        cand_v = next_v;
-                    }
+                    extract_row_peaks_from_resp(
+                        f,
+                        y,
+                        w,
+                        cw,
+                        ch,
+                        sx0,
+                        sx1,
+                        y_row,
+                        row_out,
+                        band,
+                        line_peaks,
+                        best,
+                        best_x,
+                        &mut dirty_lo,
+                        &mut dirty_hi,
+                        color,
+                        win,
+                        halo_r,
+                        halo_min,
+                        max_plat_r,
+                        low_peak_val,
+                        low_min_mass,
+                        min_sep,
+                        strong_thresh_q8,
+                        true,
+                    );
                     if dirty_lo < dirty_hi {
                         *dirty = (dirty_lo, dirty_hi);
                     }
                 }
             });
 
-        // ── merge bands: histogram + column peaks + vertical spans ──
-        let mut hist = [0u32; 256];
+        for band in &self.bands[..n_bands] {
+            for (hv, bv) in hist.iter_mut().zip(&band.hist) {
+                *hv += *bv;
+            }
+        }
+        } // end if !gpu_done
+
+        // ── merge bands: column peaks + vertical spans ──
         self.col_val.clear();
         self.col_val.resize(w, 0);
         self.col_row.clear();
@@ -1222,9 +1715,6 @@ impl LaserDetector {
         self.col_y_hi.clear();
         self.col_y_hi.resize(w, 0);
         for band in &self.bands[..n_bands] {
-            for (hv, bv) in hist.iter_mut().zip(&band.hist) {
-                *hv += *bv;
-            }
             for x in 0..w {
                 if band.col_val[x] > self.col_val[x] {
                     self.col_val[x] = band.col_val[x];
@@ -1251,11 +1741,18 @@ impl LaserDetector {
         }
 
         // ── pass 2a: Run vertical (row-axis) adaptive contour FIRST ──
-        let strong_val_floor = (level.ceil() as u8).max(p.thresh).max(1);
+        let strong_val_floor = (((level.ceil() as u8).max(p.thresh).max(1)) as u16) << 8;
+        let row_bounds = AxisBounds {
+            lo: 0,
+            hi: y1 - y0,
+            lo_cropped: y0 >= 16,
+            hi_cropped: y1 + 16 <= h,
+        };
         let row_score = extract_adaptive_contour(
             &self.row_peaks[y0..y1],
             y0,
             true,
+            row_bounds,
             &tol,
             p,
             strong_val_floor,
@@ -1264,42 +1761,18 @@ impl LaserDetector {
         );
         let b = row_score > 0.0;
 
-        let min_col_v_without_halo = (low_min_mass / (2 * win + 1) as f32).floor() as u8;
-
-        // Lossless orientation skip: if Pass 2a already extracted a clean vertical stripe
-        // (y-span clearly taller than x-span) AND fewer than `tol.min_chain` active columns
-        // exist outside its horizontal footprint `[x0 - pad, x1 + pad]`, skip Pass 2b/2c's
-        // strided 2.76 MB column scan.
-        let skip_col_pass = if b && self.row_pts.len() >= p.min_points.max(40) {
-            let (mut x0, mut x1, mut y0p, mut y1p) =
-                (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-            for pt in &self.row_pts {
-                if pt[0] < x0 { x0 = pt[0]; }
-                if pt[0] > x1 { x1 = pt[0]; }
-                if pt[1] < y0p { y0p = pt[1]; }
-                if pt[1] > y1p { y1p = pt[1]; }
-            }
-            if (y1p - y0p) >= (x1 - x0) * 1.35 && (y1p - y0p) >= 80.0 {
-                let pad = max_plat_r as f32;
-                let excl_x0 = ((x0 - pad).floor().max(0.0) as usize).min(w);
-                let excl_x1 = ((x1 + pad).ceil().max(0.0) as usize).min(w);
-                let mut outside_active = 0usize;
-                for x in (0..excl_x0).chain(excl_x1..w) {
-                    let v0 = self.col_val[x];
-                    if v0 >= low_peak_val && (v0 >= halo_min || v0 > min_col_v_without_halo) {
-                        outside_active += 1;
-                        if outside_active >= tol.min_chain {
-                            break;
-                        }
-                    }
-                }
-                outside_active < tol.min_chain
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let skip_col_pass = should_skip_col_pass(
+            b,
+            &self.row_pts,
+            &self.col_val,
+            w,
+            p.min_points,
+            max_plat_r,
+            low_peak_val,
+            halo_min,
+            min_col_v_without_halo,
+            tol.min_chain,
+        );
 
         // Lossless early skip: if fewer active columns exist than the minimum chain length,
         // no column-axis contour can ever form.
@@ -1330,34 +1803,42 @@ impl LaserDetector {
                     }
                     let r = self.bands[bi].col_row[x] as usize;
                     col_sat_fill.clear();
-                    let scan_a = r.saturating_sub(halo_r + win).max(y0);
-                    let scan_b = (r + halo_r + win + 1).min(y1);
+                    let max_core = halo_r * 2;
+                    let rad = max_core + win;
+                    let scan_a = r.saturating_sub(rad).max(y0);
+                    let scan_b = (r + rad + 1).min(y1);
+                    let mut last_halo: Option<usize> = None;
                     for yy in scan_a..scan_b {
-                        let yv = f.y[yy * f.y_stride + x];
-                        if yv < 215 || self.resp[yy * w + x] >= yv {
-                            continue;
-                        }
-                        let ua = yy.saturating_sub(halo_r).max(y0);
-                        let db = (yy + 1 + halo_r).min(y1);
-                        let up_ok = (ua..yy).any(|ry| self.resp[ry * w + x] >= halo_min);
-                        if !up_ok {
-                            continue;
-                        }
-                        let down_ok = ((yy + 1)..db).any(|ry| self.resp[ry * w + x] >= halo_min);
-                        if !down_ok {
-                            continue;
-                        }
-                        let rgb = f.rgb_at(x, yy);
-                        let dom = match color {
-                            LaserColor::Green => rgb[1],
-                            _ => rgb[0],
-                        };
-                        if dom >= 240 {
-                            col_sat_fill.push((yy, yv));
+                        let rv = self.resp[yy * w + x];
+                        let xy = f.y[yy * f.y_stride + x];
+                        if rv >= halo_min && !(xy >= 245 && rv < (70 << 8)) {
+                            if let Some(lh) = last_halo {
+                                if yy > lh + 1 && yy - lh <= max_core + 1 {
+                                    for fy in (lh + 1)..yy {
+                                        let yv = f.y[fy * f.y_stride + x];
+                                        let yv_q8 = (yv as u16) << 8;
+                                        if yv < 215 || self.resp[fy * w + x] >= yv_q8 {
+                                            continue;
+                                        }
+                                        let rgb = f.rgb_at(x, fy);
+                                        let dom = match color {
+                                            LaserColor::Green => rgb[1],
+                                            _ => rgb[0],
+                                        };
+                                        if dom >= 240 {
+                                            col_sat_fill.push((fy, yv));
+                                        }
+                                    }
+                                }
+                            }
+                            last_halo = Some(yy);
+                        } else if xy < 165 && rv < low_peak_val {
+                            last_halo = None;
                         }
                     }
                     for &(yy, yv) in &col_sat_fill {
-                        self.resp[yy * w + x] = yv;
+                        let yv_q8 = (yv as u16) << 8;
+                        self.resp[yy * w + x] = yv_q8;
                         let (lo, hi) = &mut self.row_dirty[yy];
                         let xu = x as u32;
                         if *lo >= *hi {
@@ -1372,28 +1853,29 @@ impl LaserDetector {
                         let ob = &mut self.bands[obi];
                         if yyu < ob.col_y_lo[x] { ob.col_y_lo[x] = yyu; }
                         if yyu + 1 > ob.col_y_hi[x] { ob.col_y_hi[x] = yyu + 1; }
-                        if yv > ob.col_val[x] {
-                            ob.col_val[x] = yv;
+                        if yv_q8 > ob.col_val[x] {
+                            ob.col_val[x] = yv_q8;
                             ob.col_row[x] = yyu;
                         }
                         if yyu < self.col_y_lo[x] { self.col_y_lo[x] = yyu; }
                         if yyu + 1 > self.col_y_hi[x] { self.col_y_hi[x] = yyu + 1; }
-                        if yv > self.col_val[x] {
-                            self.col_val[x] = yv;
+                        if yv_q8 > self.col_val[x] {
+                            self.col_val[x] = yv_q8;
                             self.col_row[x] = yyu;
                         }
                     }
                 }
             }
 
-            // ── pass 2c (parallel): column-axis Top-3 peaks + FWHM using O(1) band-peak lookup ──
-            let resp_ref: &[u8] = &self.resp;
+            // ── pass 2c (parallel): column-axis Top-6 peaks + FWHM using O(1) band-peak lookup ──
+            let resp_ref: &[u16] = &self.resp;
             let bands_ref: &[Band] = &self.bands[..n_bands];
-            let col_val_ref: &[u8] = &self.col_val;
+            let col_val_ref: &[u16] = &self.col_val;
             let col_row_ref: &[u32] = &self.col_row;
             let col_ylo_ref: &[u32] = &self.col_y_lo;
             let col_yhi_ref: &[u32] = &self.col_y_hi;
-            let strong_thresh = p.thresh;
+            let strong_thresh = strong_thresh_q8;
+            let low_min_mass_q8 = low_min_mass * 256.0;
 
             self.col_peaks[0..w]
                 .par_iter_mut()
@@ -1419,7 +1901,7 @@ impl LaserDetector {
                         if best_v < low_peak_val {
                             break;
                         }
-                        let plat_min = best_v.saturating_sub(2);
+                        let plat_min = best_v.saturating_sub(2 << 8);
                         let lim_lo = r.saturating_sub(max_plat_r).max(y0);
                         let lim_hi = (r + max_plat_r).min(y1 - 1);
                         let mut p_lo = r;
@@ -1436,16 +1918,28 @@ impl LaserDetector {
                         let a_row = p_lo.saturating_sub(margin).max(y0);
                         let b_row = (p_hi + 1 + margin).min(y1);
 
+                        let center_y = f.y[r * f.y_stride + x];
+                        let center_rgb = f.rgb_at(x, r);
+                        let dom_c = match color {
+                            LaserColor::Green => center_rgb[1],
+                            _ => center_rgb[0],
+                        };
+                        let wide_clipped = p_hi >= p_lo + 4 && (best_v >= (215 << 8) || center_y >= 215 || dom_c >= 245);
+                        let brce_d2_eff = if wide_clipped {
+                            brce_d2.max((p_hi - p_lo) + win * 2)
+                        } else {
+                            brce_d2
+                        };
                         let has_both_shoulders = p_lo >= y0 + brce_d1 && p_hi + brce_d1 < y1;
                         let (ridge_ok, sh_resp) = if has_both_shoulders {
                             let ly1 = p_lo - brce_d1;
-                            let ly2 = p_lo.saturating_sub(brce_d2).max(y0);
+                            let ly2 = p_lo.saturating_sub(brce_d2_eff).max(y0);
                             let ry1 = p_hi + brce_d1;
-                            let ry2 = (p_hi + brce_d2).min(y1 - 1);
+                            let ry2 = (p_hi + brce_d2_eff).min(y1 - 1);
                             bidirectional_ridge_check(
                                 best_v,
-                                f.rgb_at(x, r),
-                                f.y[r * f.y_stride + x],
+                                center_rgb,
+                                center_y,
                                 f.rgb_at(x, ly1),
                                 f.rgb_at(x, ly2),
                                 f.rgb_at(x, ry1),
@@ -1467,8 +1961,13 @@ impl LaserDetector {
                         let mut flat_lo = p_lo;
                         let mut flat_hi = p_hi;
                         if ridge_ok {
-                            let ped = (best_v >> 2).max(sh_resp).min(best_v.saturating_sub(8));
-                            let half_v = ((best_v as u16 + sh_resp as u16) >> 1).max(1) as u8;
+                            let ped_base = if best_v >= (245 << 8) && p_hi >= p_lo + 4 {
+                                best_v >> 1
+                            } else {
+                                best_v >> 2
+                            };
+                            let ped = ped_base.max(sh_resp).min(best_v.saturating_sub(8 << 8));
+                            let half_v = (((best_v as u32 + sh_resp as u32) >> 1).max(1)) as u16;
                             let mut f_lo = p_lo;
                             while f_lo > a_row && resp_ref[(f_lo - 1) * w + x] >= half_v {
                                 f_lo -= 1;
@@ -1488,13 +1987,17 @@ impl LaserDetector {
                                     w_moment += wv as u64 * yy as u64;
                                 }
                             }
-                            if raw_mass as f32 >= low_min_mass && w_mass > 0 {
-                                let seam_pad = (half_plat + 3).max(4);
+                            if raw_mass as f32 >= low_min_mass_q8 && w_mass > 0 {
+                                let seam_pad = if wide_clipped {
+                                    (half_plat + 3).max(brce_d2_eff)
+                                } else {
+                                    (half_plat + 3).max(4)
+                                };
                                 let ly = p_lo.saturating_sub(seam_pad).max(y0);
                                 let ry = (p_hi + seam_pad).min(y1 - 1);
                                 let seam = is_chroma_blend_seam(
-                                    f.rgb_at(x, r),
-                                    f.y[r * f.y_stride + x],
+                                    center_rgb,
+                                    center_y,
                                     f.rgb_at(x, ly),
                                     f.y[ly * f.y_stride + x],
                                     f.rgb_at(x, ry),
@@ -1506,12 +2009,12 @@ impl LaserDetector {
                                         pos: (w_moment as f64 / w_mass as f64) as f32,
                                         val: best_v,
                                         fwhm,
-                                        mass: raw_mass as f32,
+                                        mass: raw_mass as f32 * (1.0 / 256.0),
                                     });
                                 }
                             }
                         } else {
-                            let flat_floor = best_v.saturating_sub(14).max(low_peak_val);
+                            let flat_floor = best_v.saturating_sub(14 << 8).max(low_peak_val);
                             while flat_lo > y0 && resp_ref[(flat_lo - 1) * w + x] >= flat_floor {
                                 flat_lo -= 1;
                             }
@@ -1529,7 +2032,7 @@ impl LaserDetector {
                         {
                             break;
                         }
-                        let (mut next_v, mut next_y) = (0u8, 0usize);
+                        let (mut next_v, mut next_y) = (0u16, 0usize);
                         for band in bands_ref.iter() {
                             let bv = band.col_val[x];
                             if bv <= next_v || bv < low_peak_val {
@@ -1583,10 +2086,12 @@ impl LaserDetector {
                     }
                 });
 
+            let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
             extract_adaptive_contour(
                 &self.col_peaks[0..w],
                 0,
                 false,
+                col_bounds,
                 &tol,
                 p,
                 strong_val_floor,
@@ -1594,54 +2099,451 @@ impl LaserDetector {
                 &mut self.col_fwhm,
             )
         };
+        let merge_scale = (w.max(h) as f32 / 960.0).max(0.6);
+        let min_merge_run = (tol.min_chain / 2).max(6);
         let a = col_score > 0.0;
-        let (pts, fwhms) = match (a, b) {
+        match (a, b) {
             (false, false) => return false,
-            (true, false) => (&self.col_pts, &self.col_fwhm),
-            (false, true) => (&self.row_pts, &self.row_fwhm),
-            (true, true) if col_score >= row_score => (&self.col_pts, &self.col_fwhm),
-            _ => (&self.row_pts, &self.row_fwhm),
-        };
-        if pts.len() < p.min_points {
+            (true, false) => {
+                merge_dual_axis_contours(
+                    &self.col_pts,
+                    &self.col_fwhm,
+                    &[],
+                    &[],
+                    false,
+                    min_merge_run,
+                    tol.max_gap,
+                    merge_scale,
+                    &mut self.merge_grid,
+                    &mut self.merged_pts,
+                    &mut self.merged_fwhm,
+                );
+            }
+            (false, true) => {
+                merge_dual_axis_contours(
+                    &self.row_pts,
+                    &self.row_fwhm,
+                    &[],
+                    &[],
+                    true,
+                    min_merge_run,
+                    tol.max_gap,
+                    merge_scale,
+                    &mut self.merge_grid,
+                    &mut self.merged_pts,
+                    &mut self.merged_fwhm,
+                );
+            }
+            (true, true) if col_score >= row_score => {
+                merge_dual_axis_contours(
+                    &self.col_pts,
+                    &self.col_fwhm,
+                    &self.row_pts,
+                    &self.row_fwhm,
+                    false,
+                    min_merge_run,
+                    tol.max_gap,
+                    merge_scale,
+                    &mut self.merge_grid,
+                    &mut self.merged_pts,
+                    &mut self.merged_fwhm,
+                );
+            }
+            (true, true) => {
+                merge_dual_axis_contours(
+                    &self.row_pts,
+                    &self.row_fwhm,
+                    &self.col_pts,
+                    &self.col_fwhm,
+                    true,
+                    min_merge_run,
+                    tol.max_gap,
+                    merge_scale,
+                    &mut self.merge_grid,
+                    &mut self.merged_pts,
+                    &mut self.merged_fwhm,
+                );
+            }
+        }
+        if self.merged_pts.len() < p.min_points {
             return false;
         }
-        let step = if p.max_points > 0 && pts.len() > p.max_points {
-            pts.len() / p.max_points + 1
+        let step = if p.max_points > 0 && self.merged_pts.len() > p.max_points {
+            self.merged_pts.len() / p.max_points + 1
         } else {
             1
         };
         self.out_fwhm.clear();
-        for (pt, &fw) in pts.iter().zip(fwhms.iter()).step_by(step) {
+        for (pt, &fw) in self.merged_pts.iter().zip(self.merged_fwhm.iter()).step_by(step) {
             out.push(*pt);
             self.out_fwhm.push(fw);
         }
-        let base_sigma = (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.0 * hi_scale.sqrt());
-        refine_steger_hessian_adaptive(&self.resp, w, h, out, &self.out_fwhm, base_sigma, hi_scale);
+        let base_sigma = (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.6 * hi_scale.sqrt());
+        let view = RespView::Cpu { data: &self.resp, w };
+        refine_steger_hessian_adaptive(&view, w, h, out, &self.out_fwhm, base_sigma, hi_scale);
         true
     }
 }
 
+/// Merges the primary-axis contour with any contiguous non-duplicate perpendicular secondary-axis
+/// segments (points `>= 2.0 px` Euclidean distance from all primary points, verified via an exact
+/// 2x2 px spatial hash grid, requiring at least `min_run` contiguous non-duplicate points so
+/// 1-2 px tangent-wing stubs at curved turnarounds are never added while real 90-degree ledges are).
+///
+/// Also enforces a monocular 2D `+` / `T`-cross reflection guard: a real single-plane laser stripe
+/// on opaque 3D geometry can meet a perpendicular ledge at a corner (where the primary branch
+/// terminates on at least one side, as in L- and Z-shaped ledges), but can never form a T- or
+/// +-junction piercing the unbroken interior of a continuous primary branch. Secondary runs that
+/// T-intersect an unbroken interior of `primary_pts` (e.g. vertical corner bounces or specular
+/// flare spikes crossing a horizontal laser line) are therefore discarded.
+#[allow(clippy::too_many_arguments)]
+fn merge_dual_axis_contours(
+    primary_pts: &[[f32; 2]],
+    primary_fwhm: &[f32],
+    secondary_pts: &[[f32; 2]],
+    secondary_fwhm: &[f32],
+    primary_is_rows: bool,
+    min_run: usize,
+    max_gap: f32,
+    scale: f32,
+    grid: &mut Vec<(u32, u32)>,
+    out_pts: &mut Vec<[f32; 2]>,
+    out_fwhm: &mut Vec<f32>,
+) {
+    out_pts.clear();
+    out_fwhm.clear();
+    out_pts.extend_from_slice(primary_pts);
+    out_fwhm.extend_from_slice(primary_fwhm);
+    if secondary_pts.len() < min_run {
+        return;
+    }
+    const EMPTY: u32 = u32::MAX;
+    let cap = (primary_pts.len() * 4).next_power_of_two().max(64);
+    let mask = cap - 1;
+    grid.clear();
+    grid.resize(cap, (EMPTY, 0));
+    for (idx, p) in primary_pts.iter().enumerate() {
+        let cx = (p[0] * 0.5).floor().max(0.0) as u32;
+        let cy = (p[1] * 0.5).floor().max(0.0) as u32;
+        let key = (cy << 16) | (cx & 0xFFFF);
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        while grid[slot].0 != EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        grid[slot] = (key, idx as u32);
+    }
+
+    let ax = if primary_is_rows { 1usize } else { 0usize };
+    let co = 1usize - ax;
+    let junc_r = (12.0 * scale).clamp(8.0, 32.0);
+    let junc_r2 = junc_r * junc_r;
+    let ray_hit_r = (5.0 * scale).clamp(3.5, 14.0);
+    let ray_hit_r2 = ray_hit_r * ray_hit_r;
+    let extrap_max = (36.0 * scale).clamp(24.0, 96.0);
+    let extrap_step = (2.0 * scale).clamp(1.5, 5.0);
+    let t_near = (8.0 * scale).clamp(6.0, 20.0);
+    let t_far = (36.0 * scale).clamp(24.0, 96.0);
+    let co_band = (22.0 * scale).clamp(14.0, 56.0);
+    let min_side_pts = (5.0 * scale).round().clamp(4.0, 14.0) as usize;
+    let mid_probe_stride = ((junc_r * 0.5).round() as usize).max(2);
+
+    // Returns true iff primary point `origin` sits inside the unbroken interior of a primary
+    // branch (with >= `min_side_pts` primary points on BOTH `-ax` and `+ax` sides within
+    // `[t_near, t_far]` and orthogonal band `co_band`). Robust to small reflection-induced gaps
+    // right at the crossing while returning false for L/Z/U corners (0 points on the ended side).
+    let is_primary_interior_pt = |origin: [f32; 2]| -> bool {
+        let mut neg_cnt = 0usize;
+        let mut pos_cnt = 0usize;
+        for q in primary_pts {
+            if (q[co] - origin[co]).abs() > co_band {
+                continue;
+            }
+            let d_ax = q[ax] - origin[ax];
+            if d_ax <= -t_near && d_ax >= -t_far {
+                neg_cnt += 1;
+            } else if d_ax >= t_near && d_ax <= t_far {
+                pos_cnt += 1;
+            }
+            if neg_cnt >= min_side_pts && pos_cnt >= min_side_pts {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Returns Some(q) for the nearest primary point within `max_r2`, else None.
+    let nearest_primary = |pt: [f32; 2], max_r2: f32| -> Option<[f32; 2]> {
+        let mut best_d2 = max_r2;
+        let mut best_q: Option<[f32; 2]> = None;
+        for &q in primary_pts {
+            let dx = pt[0] - q[0];
+            let dy = pt[1] - q[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_q = Some(q);
+            }
+        }
+        best_q
+    };
+
+    let hits_primary_interior = |pt: [f32; 2]| -> bool {
+        nearest_primary(pt, junc_r2).is_some_and(is_primary_interior_pt)
+    };
+
+    // Marches a straight tangent ray from a secondary run endpoint across blooming-band gaps
+    // (where a bright 20-35 px horizontal stripe suppresses column peaks around the intersection)
+    // and tests whether the FIRST primary hit along that ray is an unbroken primary interior.
+    // On real L/Z/U ledges, the first primary hit is a corner endpoint (returns false).
+    let ray_hits_primary_interior = |origin: [f32; 2], dir_x: f32, dir_y: f32| -> bool {
+        let len = (dir_x * dir_x + dir_y * dir_y).sqrt();
+        if !len.is_finite() || len < 1.0 {
+            return false;
+        }
+        let ux = dir_x / len;
+        let uy = dir_y / len;
+        let mut dist = extrap_step;
+        while dist <= extrap_max {
+            let probe = [origin[0] + ux * dist, origin[1] + uy * dist];
+            if let Some(hit_q) = nearest_primary(probe, ray_hit_r2) {
+                return is_primary_interior_pt(hit_q);
+            }
+            dist += extrap_step;
+        }
+        false
+    };
+
+    const MIN_DIST2: f32 = 4.0; // 2.0 px * 2.0 px
+    let max_gap2 = max_gap * max_gap;
+    let mut run_start = out_pts.len();
+    let mut prev_pt: Option<[f32; 2]> = None;
+
+    let flush_run = |run_start: &mut usize, prev_pt: &mut Option<[f32; 2]>, pts: &mut Vec<[f32; 2]>, fwhms: &mut Vec<f32>| {
+        let run_len = pts.len() - *run_start;
+        if run_len < min_run {
+            pts.truncate(*run_start);
+            fwhms.truncate(*run_start);
+        } else {
+            let run = &pts[*run_start..];
+            let mut is_t_reflection =
+                hits_primary_interior(run[0]) || hits_primary_interior(run[run_len - 1]);
+            if !is_t_reflection {
+                // Check ray-extrapolated T-intersection from both ends of the secondary run
+                // across blooming stripe gaps (up to `extrap_max` px).
+                let span = (run_len - 1).min(16).max(1);
+                let p0 = run[0];
+                let p0_in = run[span];
+                let p1 = run[run_len - 1];
+                let p1_in = run[run_len - 1 - span];
+                is_t_reflection =
+                    ray_hits_primary_interior(p0, p0[0] - p0_in[0], p0[1] - p0_in[1]) ||
+                    ray_hits_primary_interior(p1, p1[0] - p1_in[0], p1[1] - p1_in[1]);
+            }
+            if !is_t_reflection && run_len > mid_probe_stride {
+                let mut idx = mid_probe_stride;
+                while idx + 1 < run_len {
+                    if hits_primary_interior(run[idx]) {
+                        is_t_reflection = true;
+                        break;
+                    }
+                    idx += mid_probe_stride;
+                }
+            }
+            if is_t_reflection {
+                pts.truncate(*run_start);
+                fwhms.truncate(*run_start);
+            } else {
+                *run_start = pts.len();
+            }
+        }
+        *prev_pt = None;
+    };
+
+    for (sp, &sfw) in secondary_pts.iter().zip(secondary_fwhm.iter()) {
+        let cx = (sp[0] * 0.5).floor() as i32;
+        let cy = (sp[1] * 0.5).floor() as i32;
+        let mut duplicate = false;
+        'cells: for dy in -1..=1 {
+            let ny = cy + dy;
+            if ny < 0 {
+                continue;
+            }
+            for dx in -1..=1 {
+                let nx = cx + dx;
+                if nx < 0 {
+                    continue;
+                }
+                let key = ((ny as u32) << 16) | ((nx as u32) & 0xFFFF);
+                let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+                while grid[slot].0 != EMPTY {
+                    if grid[slot].0 == key {
+                        let q = primary_pts[grid[slot].1 as usize];
+                        let ddx = sp[0] - q[0];
+                        let ddy = sp[1] - q[1];
+                        if ddx * ddx + ddy * ddy < MIN_DIST2 {
+                            duplicate = true;
+                            break 'cells;
+                        }
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        if duplicate {
+            flush_run(&mut run_start, &mut prev_pt, out_pts, out_fwhm);
+            continue;
+        }
+        if let Some(prev) = prev_pt {
+            let gdx = sp[0] - prev[0];
+            let gdy = sp[1] - prev[1];
+            if gdx * gdx + gdy * gdy > max_gap2 {
+                flush_run(&mut run_start, &mut prev_pt, out_pts, out_fwhm);
+            }
+        }
+        out_pts.push(*sp);
+        out_fwhm.push(sfw);
+        prev_pt = Some(*sp);
+    }
+    flush_run(&mut run_start, &mut prev_pt, out_pts, out_fwhm);
+}
+
+#[inline(always)]
+fn unpack_gpu_line_peaks(src: &[u32], dst: &mut [LinePeaks]) {
+    let stride = crate::gpu_laser::PEAKS_STRIDE_U32;
+    for (i, lp) in dst.iter_mut().enumerate() {
+        let base = i * stride;
+        let cnt = ((src[base] & 0xFF) as usize).min(MAX_PEAKS_PER_LINE);
+        lp.count = cnt as u8;
+        for k in 0..cnt {
+            let o = base + 1 + k * 5;
+            let w_moment = (src[o] as u64) | ((src[o + 1] as u64) << 32);
+            let w_mass = src[o + 2];
+            let vf = src[o + 3];
+            let raw_mass = src[o + 4];
+            lp.peaks[k] = ScanPeak {
+                pos: (w_moment as f64 / w_mass as f64) as f32,
+                val: (vf >> 16) as u16,
+                fwhm: (vf & 0xFFFF) as f32,
+                mass: raw_mass as f32 * (1.0 / 256.0),
+            };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_skip_col_pass(
+    has_row_stripe: bool,
+    row_pts: &[[f32; 2]],
+    col_val: &[u16],
+    w: usize,
+    min_points: usize,
+    max_plat_r: usize,
+    low_peak_val: u16,
+    halo_min: u16,
+    min_col_v_without_halo: u16,
+    min_chain: usize,
+) -> bool {
+    if !has_row_stripe || row_pts.len() < min_points.max(40) {
+        return false;
+    }
+    let (mut x0, mut x1, mut y0p, mut y1p) =
+        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for pt in row_pts {
+        if pt[0] < x0 { x0 = pt[0]; }
+        if pt[0] > x1 { x1 = pt[0]; }
+        if pt[1] < y0p { y0p = pt[1]; }
+        if pt[1] > y1p { y1p = pt[1]; }
+    }
+    if (y1p - y0p) < (x1 - x0) * 1.35 || (y1p - y0p) < 80.0 {
+        return false;
+    }
+    let pad = max_plat_r as f32;
+    let excl_x0 = ((x0 - pad).floor().max(0.0) as usize).min(w);
+    let excl_x1 = ((x1 + pad).ceil().max(0.0) as usize).min(w);
+    let mut outside_active = 0usize;
+    for x in (0..excl_x0).chain(excl_x1..w) {
+        let v0 = col_val[x];
+        if v0 >= low_peak_val && (v0 >= halo_min || v0 > min_col_v_without_halo) {
+            outside_active += 1;
+            if outside_active >= min_chain {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Unified zero-copy read view into either CPU `self.resp` or persistently mapped GPU `resp_buf`
+/// (16-bit Q8.8 fixed-point response values `0..=65280`).
+/// Masks out any coordinates outside the active ROI/dirty spans so stale samples from prior frames
+/// are strictly zero without zeroing or copying megabytes of DRAM.
+enum RespView<'a> {
+    Cpu {
+        data: &'a [u16],
+        w: usize,
+    },
+    Gpu {
+        data: &'a [u16],
+        stride_u16: usize,
+        y0: usize,
+        y1: usize,
+        row_meta: &'a [[u32; 4]],
+        col_sat: &'a [(u32, u16)],
+    },
+}
+
+impl RespView<'_> {
+    #[inline(always)]
+    fn get(&self, x: usize, y: usize) -> u16 {
+        match *self {
+            RespView::Cpu { data, w } => data[y * w + x],
+            RespView::Gpu { data, stride_u16, y0, y1, row_meta, col_sat } => {
+                if y < y0 || y >= y1 {
+                    return 0;
+                }
+                if !col_sat.is_empty() {
+                    let key = ((y as u32) << 16) | (x as u32);
+                    if let Ok(idx) = col_sat.binary_search_by_key(&key, |&(k, _)| k) {
+                        return col_sat[idx].1;
+                    }
+                }
+                let ry = y - y0;
+                let m = row_meta[ry];
+                let xu = x as u32;
+                if m[2] == 0 || xu < m[0] || xu >= m[1] {
+                    0
+                } else {
+                    data[ry * stride_u16 + x]
+                }
+            }
+        }
+    }
+}
+
 /// Precomputed 1-D separable Gaussian + 1st/2nd derivative kernels for Steger ridge refinement.
+/// Supports broad 12 MP defocused stripes (`sigma` up to `6.0`, `rad` up to `16`, `klen <= 33`).
+const MAX_STEGER_KLEN: usize = 33;
+
 struct StegerKernel {
     rad: usize,
     klen: usize,
-    g0: [f32; 25],
-    g1: [f32; 25],
-    g2: [f32; 25],
+    g0: [f32; MAX_STEGER_KLEN],
+    g1: [f32; MAX_STEGER_KLEN],
+    g2: [f32; MAX_STEGER_KLEN],
 }
 
 impl StegerKernel {
     fn new(sigma: f32) -> Self {
-        let s = sigma.clamp(0.9, 4.6);
-        let rad = ((2.5 * s).ceil() as usize).clamp(2, 12);
+        let s = sigma.clamp(0.9, 6.0);
+        let rad = ((2.5 * s).ceil() as usize).clamp(2, 16);
         let klen = 2 * rad + 1;
         let inv2s2 = 1.0f32 / (2.0 * s * s);
         let inv_s2 = 1.0f32 / (s * s);
         let inv_s4 = inv_s2 * inv_s2;
 
-        let mut g0 = [0.0f32; 25];
-        let mut g1 = [0.0f32; 25];
-        let mut g2 = [0.0f32; 25];
+        let mut g0 = [0.0f32; MAX_STEGER_KLEN];
+        let mut g1 = [0.0f32; MAX_STEGER_KLEN];
+        let mut g2 = [0.0f32; MAX_STEGER_KLEN];
         let mut sum0 = 0.0f32;
         for i in 0..klen {
             let x = i as f32 - rad as f32;
@@ -1667,14 +2569,15 @@ impl StegerKernel {
     }
 }
 
-/// FWHM-adaptive multi-scale Steger 2-D Hessian ridge sub-pixel refinement.
+/// FWHM-adaptive multi-scale Steger 2-D Hessian ridge sub-pixel refinement over Q8.8 response.
 ///
-/// Chooses among three precomputed Gaussian-derivative scales (fine/medium/broad) per point from
-/// the measured stripe FWHM so sharp in-focus lines stay razor-tight while wider defocused or
-/// translucent-plastic stripes bridge speckle cleanly without double-ridging. Preserves exact
-/// symmetric plateau-centered centroids on flat-top saturated cores.
+/// Chooses among three precomputed Gaussian-derivative scales (fine/medium/broad, up to `sigma = 6.0`,
+/// `rad = 16` for 12 MP frames) per point from the measured stripe FWHM. Preserves exact symmetric
+/// plateau-centered centroids on flat-top saturated white cores and clean fallback at sharp 90°
+/// laser elbows, while measuring the `<= 0.65 px` displacement gate relative to the sub-pixel input
+/// `(x, y)` (never falsely rejecting small shifts near `.5` pixel boundaries).
 fn refine_steger_hessian_adaptive(
-    resp: &[u8],
+    resp: &RespView<'_>,
     w: usize,
     h: usize,
     pts: &mut [[f32; 2]],
@@ -1682,11 +2585,11 @@ fn refine_steger_hessian_adaptive(
     base_sigma: f32,
     hi_scale: f32,
 ) {
-    let sc = hi_scale.clamp(1.0, 2.2);
+    let sc = hi_scale.clamp(1.0, 2.5);
     let kernels = [
-        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 1.5 * sc.sqrt())),
-        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 2.3 * sc.sqrt())),
-        StegerKernel::new((base_sigma * 2.15).clamp(2.3, (3.2 * sc.sqrt()).min(4.6))),
+        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 2.2 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 3.2 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 2.15).clamp(2.3, (4.2 * sc.sqrt()).min(6.0))),
     ];
     let fw_fine = 3.6 * sc;
     let fw_mid = 5.8 * sc;
@@ -1704,76 +2607,106 @@ fn refine_steger_hessian_adaptive(
             &kernels[2]
         };
         let rad_i = k.rad as isize;
-        let ix = pt[0].round() as isize;
-        let iy = pt[1].round() as isize;
-        if ix < rad_i || iy < rad_i || ix + rad_i >= w_i || iy + rad_i >= h_i {
-            return;
-        }
-        // Keep exact symmetric plateau-centered centroid on flat-top saturated white cores.
-        let center_idx = iy as usize * w + ix as usize;
-        if fw >= fw_sat
-            && resp[center_idx] >= 250
-            && ((resp[center_idx - 1] >= 250 && resp[center_idx + 1] >= 250)
-                || (resp[center_idx - w] >= 250 && resp[center_idx + w] >= 250))
-        {
-            return;
-        }
-        let mut rx = 0.0f32;
-        let mut ry = 0.0f32;
-        let mut rxx = 0.0f32;
-        let mut rxy = 0.0f32;
-        let mut ryy = 0.0f32;
-        for dy in 0..k.klen {
-            let row = (iy + dy as isize - rad_i) as usize * w;
-            let x0 = (ix - rad_i) as usize;
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            for dx in 0..k.klen {
-                let v = resp[row + x0 + dx] as f32;
-                s0 += v * k.g0[dx];
-                s1 += v * k.g1[dx];
-                s2 += v * k.g2[dx];
-            }
-            rx += s1 * k.g0[dy];
-            ry += s0 * k.g1[dy];
-            rxx += s2 * k.g0[dy];
-            rxy += s1 * k.g1[dy];
-            ryy += s0 * k.g2[dy];
-        }
-        // Most negative eigenvalue of [[rxx, rxy], [rxy, ryy]] = curvature across the stripe.
-        let tr = rxx + ryy;
-        let diff = rxx - ryy;
-        let disc = (diff * diff + 4.0 * rxy * rxy).sqrt();
-        let lambda_min = 0.5 * (tr - disc);
-        let lambda_max = 0.5 * (tr + disc);
-        // Scale-normalized curvature floor so broader kernels (larger sigma) still refine wide stripes cleanly.
+        let orig_x = pt[0];
+        let orig_y = pt[1];
+        let ix = orig_x.round() as isize;
+        let iy = orig_y.round() as isize;
         let curv_floor = (if fw > fw_mid { -0.8 } else { -2.0 }) * curv_scale;
-        if lambda_min >= curv_floor || lambda_min.abs() <= 2.0 * lambda_max.abs() {
-            return;
-        }
-        let (vx, vy) = if diff >= 0.0 {
-            (-rxy, 0.5 * (diff + disc))
-        } else {
-            (0.5 * (-diff + disc), -rxy)
+
+        let is_sat_plateau = |cx: usize, cy: usize| -> bool {
+            const SAT_Q8: u16 = 250 << 8;
+            fw >= fw_sat
+                && resp.get(cx, cy) >= SAT_Q8
+                && ((resp.get(cx - 1, cy) >= SAT_Q8 && resp.get(cx + 1, cy) >= SAT_Q8)
+                    || (resp.get(cx, cy - 1) >= SAT_Q8 && resp.get(cx, cy + 1) >= SAT_Q8))
         };
-        let vlen = (vx * vx + vy * vy).sqrt();
-        if vlen < 1e-6 {
+
+        let eval_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
+            if cx < rad_i || cy < rad_i || cx + rad_i >= w_i || cy + rad_i >= h_i {
+                return None;
+            }
+            if is_sat_plateau(cx as usize, cy as usize) {
+                return None;
+            }
+            let mut rx = 0.0f32;
+            let mut ry = 0.0f32;
+            let mut rxx = 0.0f32;
+            let mut rxy = 0.0f32;
+            let mut ryy = 0.0f32;
+            let x0 = (cx - rad_i) as usize;
+            for dy in 0..k.klen {
+                let yy = (cy + dy as isize - rad_i) as usize;
+                let mut s0 = 0.0f32;
+                let mut s1 = 0.0f32;
+                let mut s2 = 0.0f32;
+                for dx in 0..k.klen {
+                    let v = resp.get(x0 + dx, yy) as f32 * (1.0 / 256.0);
+                    s0 += v * k.g0[dx];
+                    s1 += v * k.g1[dx];
+                    s2 += v * k.g2[dx];
+                }
+                rx += s1 * k.g0[dy];
+                ry += s0 * k.g1[dy];
+                rxx += s2 * k.g0[dy];
+                rxy += s1 * k.g1[dy];
+                ryy += s0 * k.g2[dy];
+            }
+            // Most negative eigenvalue of [[rxx, rxy], [rxy, ryy]] = curvature across the stripe.
+            let tr = rxx + ryy;
+            let diff = rxx - ryy;
+            let disc = (diff * diff + 4.0 * rxy * rxy).sqrt();
+            let lambda_min = 0.5 * (tr - disc);
+            let lambda_max = 0.5 * (tr + disc);
+            // Reject flat patches and isotropic 90-degree elbows where both eigenvalues are comparable.
+            if lambda_min >= curv_floor || lambda_min.abs() <= 2.0 * lambda_max.abs() {
+                return None;
+            }
+            let (vx, vy) = if diff >= 0.0 {
+                (-rxy, 0.5 * (diff + disc))
+            } else {
+                (0.5 * (-diff + disc), -rxy)
+            };
+            let vlen = (vx * vx + vy * vy).sqrt();
+            if vlen < 1e-6 {
+                return None;
+            }
+            let nx = vx / vlen;
+            let ny = vy / vlen;
+            let num = rx * nx + ry * ny;
+            let den = rxx * nx * nx + 2.0 * rxy * nx * ny + ryy * ny * ny;
+            if den >= -1e-4 {
+                return None;
+            }
+            let t = -num / den;
+            Some((t * nx, t * ny))
+        };
+
+        let Some((dx, dy)) = eval_at(ix, iy) else {
             return;
+        };
+        let mut cand_x = ix as f32 + dx;
+        let mut cand_y = iy as f32 + dy;
+        // Re-center once when the ridge peak crosses a half-pixel boundary from (ix, iy)
+        // so the 2nd-order Taylor step is centered on the closer integer pixel near `.5`.
+        if dx.abs() > 0.55 || dy.abs() > 0.55 {
+            let ix2 = cand_x.round() as isize;
+            let iy2 = cand_y.round() as isize;
+            if (ix2 != ix || iy2 != iy)
+                && (ix2 - ix).abs() <= 1
+                && (iy2 - iy).abs() <= 1
+            {
+                let Some((dx2, dy2)) = eval_at(ix2, iy2) else {
+                    return;
+                };
+                cand_x = ix2 as f32 + dx2;
+                cand_y = iy2 as f32 + dy2;
+            }
         }
-        let nx = vx / vlen;
-        let ny = vy / vlen;
-        let num = rx * nx + ry * ny;
-        let den = rxx * nx * nx + 2.0 * rxy * nx * ny + ryy * ny * ny;
-        if den >= -1e-4 {
-            return;
-        }
-        let t = -num / den;
-        let dx = t * nx;
-        let dy = t * ny;
-        if dx.abs() <= 0.65 && dy.abs() <= 0.65 {
-            pt[0] = ix as f32 + dx;
-            pt[1] = iy as f32 + dy;
+        // Measure displacement relative to the sub-pixel input `(orig_x, orig_y)` (not integer `ix, iy`)
+        // so genuine 0.15-0.65 px refinements near `.5` pixel boundaries are never falsely dropped.
+        if (cand_x - orig_x).abs() <= 0.65 && (cand_y - orig_y).abs() <= 0.65 {
+            pt[0] = cand_x;
+            pt[1] = cand_y;
         }
     };
 
@@ -1793,22 +2726,68 @@ struct CandidateChain {
     last_pos: f32,
 }
 
-/// Adaptive Contour Extraction over Top-3 multi-peak scanlines:
+#[derive(Clone, Copy)]
+struct AxisBounds {
+    lo: usize,
+    hi: usize,
+    lo_cropped: bool,
+    hi_cropped: bool,
+}
+
+impl AxisBounds {
+    #[cfg(test)]
+    fn full(len: usize) -> Self {
+        Self { lo: 0, hi: len, lo_cropped: false, hi_cropped: false }
+    }
+
+    fn from_roi_cols(roi: &Roi, n_rows: usize, w: usize) -> Self {
+        let (mut x0, mut x1) = (w, 0usize);
+        for &(a, b) in &roi.spans[..n_rows.min(roi.spans.len())] {
+            let a = (a as usize).min(w);
+            let b = (b as usize).min(w);
+            if b > a {
+                x0 = x0.min(a);
+                x1 = x1.max(b);
+            }
+        }
+        if x0 >= x1 {
+            x0 = 0;
+            x1 = w;
+        }
+        Self {
+            lo: x0,
+            hi: x1,
+            lo_cropped: x0 >= 16,
+            hi_cropped: x1 + 16 <= w,
+        }
+    }
+}
+
+/// Adaptive Contour Extraction over Top-6 multi-peak scanlines:
 ///
-/// 1. **Multi-peak chain linking with hysteresis**: links up to 3 candidate peaks per scanline
+/// 1. **Multi-peak chain linking with hysteresis**: links up to 6 candidate peaks per scanline
 ///    into continuous spatial chains; low-SNR dark-surface continuations attach cleanly to a
 ///    strong-seeded chain while unseeded dim noise is pruned completely.
 /// 2. **1-D Viterbi DP overlap resolution**: whenever a specular bounce or concave double
 ///    reflection overlaps the primary laser stripe on the same scanlines, global DP chooses the
 ///    longest, sharpest continuous contour—rejecting brighter ghost reflections while switching
 ///    cleanly across genuine depth step discontinuities.
+/// 3. **Oblique-baseline multi-surface overlap recovery**: when a phone-mounted laser emitter is
+///    laterally offset along the stripe axis (`Y_L != 0`), a foreground object casts its shadow
+///    shifted diagonally along the background wall so BOTH the foreground surface and the wall
+///    directly behind it illuminate the exact same camera scanlines. Recovering chains backed by
+///    a partial Viterbi win, a ray-conservation shadow gap on the overlapping background chain,
+///    or a cropped 3D Scan Box ROI preserves foreground objects while continuing to reject
+///    unshadowed specular bounces.
+#[allow(clippy::too_many_arguments)]
 fn extract_adaptive_contour(
     lines: &[LinePeaks],
     line_offset: usize,
     rows: bool,
+    axis_bounds: AxisBounds,
     tol: &Tolerances,
     p: &LaserParams,
-    strong_val_floor: u8,
+    strong_val_floor: u16,
     out_pts: &mut Vec<[f32; 2]>,
     out_fwhm: &mut Vec<f32>,
 ) -> f32 {
@@ -1873,7 +2852,7 @@ fn extract_adaptive_contour(
             if is_strong {
                 ch.strong_count += 1;
             }
-            ch.sum_val += pk.val as f32;
+            ch.sum_val += pk.val as f32 * (1.0 / 256.0);
             ch.sum_fwhm += pk.fwhm;
             ch.last_line = local_s;
             ch.last_pos = pk.pos;
@@ -1889,7 +2868,7 @@ fn extract_adaptive_contour(
             chains.push(CandidateChain {
                 points: vec![(local_s, pk)],
                 strong_count: usize::from(is_strong),
-                sum_val: pk.val as f32,
+                sum_val: pk.val as f32 * (1.0 / 256.0),
                 sum_fwhm: pk.fwhm,
                 last_line: local_s,
                 last_pos: pk.pos,
@@ -1931,7 +2910,7 @@ fn extract_adaptive_contour(
     // Stage C: Place surviving chain points into per-scanline slots and detect overlap.
     // Virtual carry-forward gap states let an active chain bridge short internal dropouts
     // (<= max_gap_u) during overlap without paying a forced switch onto a ghost reflection.
-    const MAX_VITERBI_STATES: usize = 8;
+    const MAX_VITERBI_STATES: usize = 12;
     #[derive(Clone, Copy, Default)]
     struct LineSlot {
         count: u8,
@@ -2002,7 +2981,7 @@ fn extract_adaptive_contour(
         let mut sum_val = 0.0f32;
         for (local_s, sl) in slots.iter().enumerate() {
             if sl.count > 0 && !sl.is_virtual[0] {
-                sum_val += sl.peaks[0].val as f32;
+                sum_val += sl.peaks[0].val as f32 * (1.0 / 256.0);
                 push_point(local_s, sl.peaks[0], out_pts, out_fwhm);
             }
         }
@@ -2041,7 +3020,7 @@ fn extract_adaptive_contour(
                     let pk = sl.peaks[j];
                     prev_dp[j] = 1.0
                         + 0.65 * (chain_scores[cid] / max_score)
-                        + 0.15 * (pk.val as f32 / 255.0)
+                        + 0.15 * (pk.val as f32 / (255.0 * 256.0))
                         - 0.08 * (pk.fwhm / 6.0).min(1.0);
                 }
             }
@@ -2056,7 +3035,7 @@ fn extract_adaptive_contour(
                 let cid = sl.cids[j] as usize;
                 let pk = sl.peaks[j];
                 1.0 + 0.65 * (chain_scores[cid] / max_score)
-                    + 0.15 * (pk.val as f32 / 255.0)
+                    + 0.15 * (pk.val as f32 / (255.0 * 256.0))
                     - 0.08 * (pk.fwhm / 6.0).min(1.0)
             };
             let mut best_val = f32::NEG_INFINITY;
@@ -2099,69 +3078,367 @@ fn extract_adaptive_contour(
         chosen[t - 1] = backptr[t][chosen[t] as usize];
     }
 
-    // Emit winning real points (skipping virtual carry-forward gap states) and prune any tiny
-    // clipped orphan segment at an overlap edge.
-    let mut sum_val = 0.0f32;
-    let mut emitted_raw = 0usize;
+    // Collect winning real Viterbi points (skipping virtual carry-forward gap states) with their
+    // chain IDs so we can prune tiny clipped orphan segments and recover genuine oblique-parallax
+    // foreground chains that overlap a background surface on the same scanlines.
+    let mut prim_lines: Vec<(usize, u16, ScanPeak)> = Vec::with_capacity(m);
     for t in 0..m {
         let local_s = occ_lines[t];
         let st = chosen[t] as usize;
         if slots[local_s].is_virtual[st] {
             continue;
         }
-        let pk = slots[local_s].peaks[st];
-        sum_val += pk.val as f32;
-        emitted_raw += 1;
+        prim_lines.push((local_s, slots[local_s].cids[st], slots[local_s].peaks[st]));
+    }
+    if prim_lines.len() < p.min_points {
+        return 0.0;
+    }
+
+    // Prune tiny orphan segments (< tol.min_chain) from the primary Viterbi contour.
+    let pn = prim_lines.len();
+    let mut prim_keep = vec![false; pn];
+    let mut seg_start = 0usize;
+    for i in 1..=pn {
+        let split = i == pn || {
+            let gap = (prim_lines[i].0 - prim_lines[i - 1].0) as f32;
+            let dy = (prim_lines[i].2.pos - prim_lines[i - 1].2.pos).abs();
+            gap > tol.max_gap || dy > tol.dy_step + 0.6 * gap
+        };
+        if split {
+            if i - seg_start >= tol.min_chain {
+                prim_keep[seg_start..i].fill(true);
+            }
+            seg_start = i;
+        }
+    }
+    let mut write = 0usize;
+    for i in 0..pn {
+        if prim_keep[i] {
+            prim_lines[write] = prim_lines[i];
+            write += 1;
+        }
+    }
+    prim_lines.truncate(write);
+    if prim_lines.len() < p.min_points {
+        return 0.0;
+    }
+
+    // Stage D: Oblique-baseline multi-surface overlap recovery.
+    // On phone rigs where the laser emitter sits laterally offset along the stripe axis, a
+    // foreground object casts its shadow shifted along the background surface so both the
+    // foreground object and the background wall behind it appear on the exact same scanlines.
+    let n_valid = valid_ids.len();
+    let mut kept_win_count = vec![0usize; n_valid];
+    let mut win_first_s = vec![usize::MAX; n_valid];
+    let mut win_last_s = vec![0usize; n_valid];
+    let mut win_first_pos = vec![0.0f32; n_valid];
+    let mut win_last_pos = vec![0.0f32; n_valid];
+    let mut primary_vid = vec![u16::MAX; n_lines];
+    let mut primary_pos = vec![f32::NAN; n_lines];
+    let mut primary_fwhm = vec![0.0f32; n_lines];
+    let mut primary_val = vec![0.0f32; n_lines];
+
+    for &(local_s, vid, pk) in &prim_lines {
+        let vi = vid as usize;
+        kept_win_count[vi] += 1;
+        if local_s < win_first_s[vi] {
+            win_first_s[vi] = local_s;
+            win_first_pos[vi] = pk.pos;
+        }
+        if local_s >= win_last_s[vi] {
+            win_last_s[vi] = local_s;
+            win_last_pos[vi] = pk.pos;
+        }
+        primary_vid[local_s] = vid;
+        primary_pos[local_s] = pk.pos;
+        primary_fwhm[local_s] = pk.fwhm;
+        primary_val[local_s] = pk.val as f32 * (1.0 / 256.0);
+    }
+    let first_prim_s = prim_lines.first().unwrap().0;
+    let last_prim_s = prim_lines.last().unwrap().0;
+
+    let mut cand_order: Vec<usize> = (0..n_valid).collect();
+    cand_order.sort_by(|&a, &b| chain_scores[b].total_cmp(&chain_scores[a]));
+    let s_scale = (tol.dy_step / 10.0).max(0.25);
+    let min_sep_dp = tol.dy_step.max(6.0 * s_scale);
+    let min_partial_win = (tol.min_chain / 2).max(8);
+    let axis_lo = axis_bounds.lo.min(n_lines);
+    let axis_hi = axis_bounds.hi.min(n_lines);
+
+    let mut recover_whole = vec![false; n_valid];
+    let mut claimed_gaps: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let gap_blocked_by_claim = |g0: usize, g1: usize, sf: usize, sl: usize, claims: &[(usize, usize, usize, usize)]| -> bool {
+        let flen = sl.saturating_sub(sf) + 1;
+        for &(cg0, cg1, csf, csl) in claims {
+            if g0 < cg1 && cg0 < g1 {
+                let ov_lo = sf.max(csf);
+                let ov_hi = sl.min(csl);
+                if ov_hi >= ov_lo && (ov_hi - ov_lo + 1) * 2 > flen {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    for vid_idx in cand_order {
+        let ch = &chains[valid_ids[vid_idx]];
+        let chain_len = ch.points.len();
+        let won = kept_win_count[vid_idx];
+        if won >= chain_len {
+            continue;
+        }
+        let s_first = ch.points.first().unwrap().0;
+        let s_last = ch.points.last().unwrap().0;
+        let mean_fwhm = (ch.sum_fwhm / chain_len as f32).max(1.0);
+        let mean_val = ch.sum_val / chain_len as f32;
+
+        let mut ov_cnt = 0usize;
+        let mut sum_dp = 0.0f32;
+        let mut sum_pfwhm = 0.0f32;
+        let mut sum_pval = 0.0f32;
+        let mut ov_bids: Vec<(u16, usize)> = Vec::new();
+        for &(local_s, pk) in &ch.points {
+            let pv = primary_vid[local_s];
+            if pv != u16::MAX && pv as usize != vid_idx {
+                ov_cnt += 1;
+                sum_dp += (pk.pos - primary_pos[local_s]).abs();
+                sum_pfwhm += primary_fwhm[local_s];
+                sum_pval += primary_val[local_s];
+                if let Some(entry) = ov_bids.iter_mut().find(|e| e.0 == pv) {
+                    entry.1 += 1;
+                } else {
+                    ov_bids.push((pv, 1));
+                }
+            }
+        }
+        if ov_cnt == 0 {
+            recover_whole[vid_idx] = true;
+            continue;
+        }
+        let mean_dp = sum_dp / ov_cnt as f32;
+        if mean_dp < min_sep_dp {
+            continue;
+        }
+        let mean_pfwhm = (sum_pfwhm / ov_cnt as f32).max(1.0);
+        let mean_pval = (sum_pval / ov_cnt as f32).max(1.0);
+
+        // Criterion A: Chain already won Viterbi on a substantial unoverlapped portion (e.g. a
+        // wide foreground object partially overlapped by the background wall on one side).
+        if won >= min_partial_win {
+            recover_whole[vid_idx] = true;
+            continue;
+        }
+
+        // Criteria B / C / D: Fully overlapped foreground object verified by a companion shadow
+        // gap on an overlapping background chain (projective ray conservation) or cropped 3D Box.
+        let max_shift = (4.0 * mean_dp + 24.0 * s_scale).ceil() as usize;
+        let min_internal_gap = ((0.40 * chain_len as f32)
+            .max(tol.max_gap + 1.0)
+            .max(tol.min_chain as f32))
+            .ceil() as usize;
+        let min_short_internal_gap = ((0.40 * chain_len as f32).max(10.0)).ceil() as usize;
+        let min_edge_gap = ((0.45 * chain_len as f32)
+            .max(tol.max_gap + 1.0)
+            .max(tol.min_chain as f32))
+            .ceil() as usize;
+        let min_bloom_edge_gap = ((0.85 * chain_len as f32)
+            .max(tol.max_gap + 1.0)
+            .max(tol.min_chain as f32))
+            .ceil() as usize;
+        let sharp_ok = mean_fwhm <= 1.35 * mean_pfwhm;
+        let not_haze = mean_fwhm <= 2.2 * mean_pfwhm || mean_val >= 0.45 * mean_pval;
+        let bg_pos_tol = 2.5 * tol.dy_step;
+
+        ov_bids.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut matched_gap: Option<(usize, usize)> = None;
+
+        'search_bg: for &(bid, b_ov) in &ov_bids {
+            if b_ov < 4 && ov_bids.len() > 1 {
+                continue;
+            }
+            let bi = bid as usize;
+            let b_first = win_first_s[bi];
+            let b_last = win_last_s[bi];
+            let pos_b_start = win_first_pos[bi];
+            let pos_b_end = win_last_pos[bi];
+
+            // 1. Right-cast shadow at termination of background chain `bi` (`g0 = b_last + 1`).
+            let g0 = b_last + 1;
+            if g0 >= s_first && g0 - s_first <= max_shift {
+                let mut g1_empty = g0;
+                while g1_empty < axis_hi && primary_vid[g1_empty] == u16::MAX {
+                    g1_empty += 1;
+                }
+                let empty_internal = g1_empty <= last_prim_s && g1_empty < axis_hi;
+                if empty_internal
+                    && (g1_empty - g0) >= min_internal_gap
+                    && g1_empty >= s_last
+                    && not_haze
+                    && !gap_blocked_by_claim(g0, g1_empty, s_first, s_last, &claimed_gaps)
+                {
+                    matched_gap = Some((g0, g1_empty));
+                    break 'search_bg;
+                }
+                // Secondary check: another foreground object sits inside `bi`'s shadow, so `bi`'s
+                // background depth disappears until resuming at `g1_bg`.
+                let mut g1_bg = g0;
+                while g1_bg < axis_hi {
+                    if primary_vid[g1_bg] != u16::MAX {
+                        let slope_tol = bg_pos_tol + 0.35 * (g1_bg - g0) as f32;
+                        if (primary_pos[g1_bg] - pos_b_end).abs() <= slope_tol {
+                            break;
+                        }
+                    }
+                    g1_bg += 1;
+                }
+                let bg_internal = g1_bg <= last_prim_s && g1_bg < axis_hi;
+                if bg_internal {
+                    if (g1_bg - g0) >= min_internal_gap
+                        && g1_bg >= s_last
+                        && not_haze
+                        && !gap_blocked_by_claim(g0, g1_bg, s_first, s_last, &claimed_gaps)
+                    {
+                        matched_gap = Some((g0, g1_bg));
+                        break 'search_bg;
+                    }
+                } else {
+                    let edge_len = axis_hi.saturating_sub(g0);
+                    let edge_ok = (edge_len >= min_edge_gap && sharp_ok)
+                        || (edge_len >= min_bloom_edge_gap
+                            && mean_val >= 180.0
+                            && mean_fwhm <= 2.2 * mean_pfwhm);
+                    let crop_ok = axis_bounds.hi_cropped
+                        && b_last + max_gap_u + 1 >= axis_hi
+                        && axis_hi.saturating_sub(s_first) <= max_shift
+                        && (sharp_ok || (mean_val >= 200.0 && mean_fwhm <= 2.2 * mean_pfwhm));
+                    if (edge_ok || crop_ok)
+                        && !gap_blocked_by_claim(g0, axis_hi, s_first, s_last, &claimed_gaps)
+                    {
+                        matched_gap = Some((g0, axis_hi));
+                        break 'search_bg;
+                    }
+                }
+            }
+
+            // 2. Left-cast shadow at start of background chain `bi` (`g1 = b_first`).
+            let g1 = b_first;
+            if g1 <= s_last + 1 && (s_last + 1) - g1 <= max_shift {
+                let mut g0_empty = g1;
+                while g0_empty > axis_lo && primary_vid[g0_empty - 1] == u16::MAX {
+                    g0_empty -= 1;
+                }
+                let empty_internal = g0_empty > first_prim_s && g0_empty > axis_lo;
+                if empty_internal
+                    && (g1 - g0_empty) >= min_internal_gap
+                    && g0_empty <= s_first
+                    && not_haze
+                    && !gap_blocked_by_claim(g0_empty, g1, s_first, s_last, &claimed_gaps)
+                {
+                    matched_gap = Some((g0_empty, g1));
+                    break 'search_bg;
+                }
+                let mut g0_bg = g1;
+                while g0_bg > axis_lo {
+                    let prev = g0_bg - 1;
+                    if primary_vid[prev] != u16::MAX {
+                        let slope_tol = bg_pos_tol + 0.35 * (g1 - prev) as f32;
+                        if (primary_pos[prev] - pos_b_start).abs() <= slope_tol {
+                            break;
+                        }
+                    }
+                    g0_bg = prev;
+                }
+                let bg_internal = g0_bg > first_prim_s && g0_bg > axis_lo;
+                if bg_internal {
+                    if (g1 - g0_bg) >= min_internal_gap
+                        && g0_bg <= s_first
+                        && not_haze
+                        && !gap_blocked_by_claim(g0_bg, g1, s_first, s_last, &claimed_gaps)
+                    {
+                        matched_gap = Some((g0_bg, g1));
+                        break 'search_bg;
+                    }
+                } else {
+                    let edge_len = g1.saturating_sub(axis_lo);
+                    let edge_ok = (edge_len >= min_edge_gap && sharp_ok)
+                        || (edge_len >= min_bloom_edge_gap
+                            && mean_val >= 180.0
+                            && mean_fwhm <= 2.2 * mean_pfwhm);
+                    let crop_ok = axis_bounds.lo_cropped
+                        && b_first <= axis_lo + max_gap_u
+                        && s_last.saturating_sub(axis_lo) <= max_shift
+                        && (sharp_ok || (mean_val >= 200.0 && mean_fwhm <= 2.2 * mean_pfwhm));
+                    if (edge_ok || crop_ok)
+                        && !gap_blocked_by_claim(axis_lo, g1, s_first, s_last, &claimed_gaps)
+                    {
+                        matched_gap = Some((axis_lo, g1));
+                        break 'search_bg;
+                    }
+                }
+            }
+
+            // 3. Narrow foreground object whose short shadow gap (10..=max_gap_u) was bridged
+            // internally inside `bi` by Stage A.
+            if chain_len <= max_gap_u * 2 {
+                let scan_lo = b_first.max(s_first.saturating_sub(max_shift));
+                let scan_hi = b_last.min(s_last + max_shift);
+                let mut s = scan_lo;
+                while s <= scan_hi {
+                    if primary_vid[s] == u16::MAX {
+                        let ig0 = s;
+                        while s <= scan_hi && primary_vid[s] == u16::MAX {
+                            s += 1;
+                        }
+                        let ig1 = s;
+                        if (ig1 - ig0) >= min_short_internal_gap && ig0 > b_first && ig1 <= b_last {
+                            let right_match = ig0 >= s_first && ig0 - s_first <= max_shift && ig1 >= s_last;
+                            let left_match = ig1 <= s_last + 1 && (s_last + 1) - ig1 <= max_shift && ig0 <= s_first;
+                            if (right_match || left_match)
+                                && not_haze
+                                && !gap_blocked_by_claim(ig0, ig1, s_first, s_last, &claimed_gaps)
+                            {
+                                matched_gap = Some((ig0, ig1));
+                                break 'search_bg;
+                            }
+                        }
+                    } else {
+                        s += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some((cg0, cg1)) = matched_gap {
+            recover_whole[vid_idx] = true;
+            claimed_gaps.push((cg0, cg1, s_first, s_last));
+        }
+    }
+
+    // Emit all non-recovered primary points first, then each recovered overlapping chain as a
+    // single unbroken contiguous run (sorted by starting scanline for deterministic ordering).
+    let mut sum_val = 0.0f32;
+    for &(local_s, vid, pk) in &prim_lines {
+        if recover_whole[vid as usize] {
+            continue;
+        }
+        sum_val += pk.val as f32 * (1.0 / 256.0);
         push_point(local_s, pk, out_pts, out_fwhm);
     }
-    if emitted_raw >= p.min_points && prune_short_segments(out_pts, out_fwhm, rows, tol, p.min_points) {
-        let mean_v = (sum_val / emitted_raw as f32).max(1.0);
+    let mut recovered_vids: Vec<usize> = (0..n_valid).filter(|&v| recover_whole[v]).collect();
+    recovered_vids.sort_by_key(|&v| chains[valid_ids[v]].points.first().map_or(usize::MAX, |pt| pt.0));
+    for vid_idx in recovered_vids {
+        for &(local_s, pk) in &chains[valid_ids[vid_idx]].points {
+            sum_val += pk.val as f32 * (1.0 / 256.0);
+            push_point(local_s, pk, out_pts, out_fwhm);
+        }
+    }
+    if out_pts.len() >= p.min_points {
+        let mean_v = (sum_val / out_pts.len() as f32).max(1.0);
         (out_pts.len() as f32) * mean_v.powf(0.85)
     } else {
         0.0
     }
-}
-
-fn prune_short_segments(
-    pts: &mut Vec<[f32; 2]>,
-    fwhms: &mut Vec<f32>,
-    rows: bool,
-    tol: &Tolerances,
-    min_points: usize,
-) -> bool {
-    let n = pts.len();
-    if n < min_points {
-        pts.clear();
-        fwhms.clear();
-        return false;
-    }
-    let (ax, co) = if rows { (1, 0) } else { (0, 1) };
-    let mut keep = vec![false; n];
-    let mut start = 0;
-    for i in 1..=n {
-        let split = i == n || {
-            let gap = pts[i][ax] - pts[i - 1][ax];
-            let dy = (pts[i][co] - pts[i - 1][co]).abs();
-            gap > tol.max_gap || dy > tol.dy_step + 0.6 * gap
-        };
-        if split {
-            if i - start >= tol.min_chain {
-                keep[start..i].fill(true);
-            }
-            start = i;
-        }
-    }
-    let mut write = 0;
-    for i in 0..n {
-        if keep[i] {
-            pts[write] = pts[i];
-            fwhms[write] = fwhms[i];
-            write += 1;
-        }
-    }
-    pts.truncate(write);
-    fwhms.truncate(write);
-    pts.len() >= min_points
 }
 
 #[cfg(test)]
@@ -2232,6 +3509,12 @@ mod tests {
         // green object is not red, but is green
         assert_eq!(response(30, 200, 40, LaserColor::Red, 40), 0);
         assert!(response(30, 200, 40, LaserColor::Green, 40) > 0);
+        // 520 nm cyan-green laser on Fold5 (B slightly > G, hue ~181°..191°) passes,
+        // while sky-blue / blue plastic (hue >= 192°) stays rejected.
+        assert_eq!(response(168, 253, 255, LaserColor::Green, 40), 87);
+        assert_eq!(response(62, 248, 255, LaserColor::Green, 40), 193);
+        assert_eq!(response(100, 200, 255, LaserColor::Green, 40), 0);
+        assert_eq!(response(15, 45, 115, LaserColor::Green, 40), 0);
         // yellow (hue 60°) is outside the red band
         assert_eq!(response(220, 220, 20, LaserColor::Red, 40), 0);
     }
@@ -2833,7 +4116,7 @@ mod tests {
                 let d = (x as f64 - 350.3).abs();
                 if d < 5.0 {
                     let k = (-d * d / (2.0 * 1.3 * 1.3)).exp();
-                    let bg = [55.0, 58.0, 56.0];
+                    let bg: [f64; 3] = [55.0, 58.0, 56.0];
                     let laser = [175.0, 35.0, 50.0];
                     return [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8);
                 }
@@ -2930,15 +4213,25 @@ mod tests {
         for r in 0..14 {
             for k in 0..3 {
                 let pos = (r * 3 + k) as f32 * 40.0 + 20.0;
-                lines[r].push(ScanPeak { pos, val: 90, fwhm: 2.0, mass: 120.0 });
+                lines[r].push(ScanPeak { pos, val: 90 << 8, fwhm: 2.0, mass: 120.0 });
             }
         }
         // Start the real laser chain on row 15..115 while all 42 noise chains are still within max_gap_u (28).
         for r in 15..115 {
-            lines[r].push(ScanPeak { pos: 1850.0, val: 220, fwhm: 2.2, mass: 400.0 });
+            lines[r].push(ScanPeak { pos: 1850.0, val: 220 << 8, fwhm: 2.2, mass: 400.0 });
         }
         let (mut out_pts, mut out_fwhm) = (Vec::new(), Vec::new());
-        let score = extract_adaptive_contour(&lines, 0, true, &tol, &p, 40, &mut out_pts, &mut out_fwhm);
+        let score = extract_adaptive_contour(
+            &lines,
+            0,
+            true,
+            AxisBounds::full(lines.len()),
+            &tol,
+            &p,
+            40 << 8,
+            &mut out_pts,
+            &mut out_fwhm,
+        );
         assert!(score > 0.0, "real laser chain beyond 32 open noise chains must still be linked");
         assert!(out_pts.len() >= 95, "expected >= 95 linked laser points, got {}", out_pts.len());
     }
@@ -2999,8 +4292,9 @@ mod tests {
 
     #[test]
     fn steger_g2_kernel_is_zero_mean() {
-        for &sigma in &[0.9f32, 1.0, 1.38, 2.14, 3.2] {
+        for &sigma in &[0.9f32, 1.0, 1.38, 2.14, 3.2, 4.8, 6.0] {
             let k = StegerKernel::new(sigma);
+            assert!(k.rad <= 16 && k.klen <= MAX_STEGER_KLEN);
             let sum2: f32 = k.g2[..k.klen].iter().sum();
             assert!(sum2.abs() < 1e-6, "Steger g2 kernel for sigma={sigma} has non-zero DC mean sum={sum2}");
         }
@@ -3050,7 +4344,7 @@ mod tests {
                 let d1 = (y as f64 - 125.4).abs();
                 if d1 < 5.0 {
                     let k = (-d1 * d1 / (2.0 * 1.3 * 1.3)).exp();
-                    let bg = [55.0, 58.0, 56.0];
+                    let bg: [f64; 3] = [55.0, 58.0, 56.0];
                     let laser = [180.0, 35.0, 50.0];
                     return [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8);
                 }
@@ -3103,14 +4397,24 @@ mod tests {
         for r in 10..290 {
             let primary_dropped = r == 120 || (160..=162).contains(&r);
             if !primary_dropped {
-                lines[r].push(ScanPeak { pos: 180.0, val: 120, fwhm: 2.2, mass: 260.0 });
+                lines[r].push(ScanPeak { pos: 180.0, val: 120 << 8, fwhm: 2.2, mass: 260.0 });
             }
             if (90..=230).contains(&r) {
-                lines[r].push(ScanPeak { pos: 300.0, val: 240, fwhm: 3.5, mass: 520.0 });
+                lines[r].push(ScanPeak { pos: 300.0, val: 240 << 8, fwhm: 3.5, mass: 520.0 });
             }
         }
         let (mut out_pts, mut out_fwhm) = (Vec::new(), Vec::new());
-        let score = extract_adaptive_contour(&lines, 0, true, &tol, &p, 40, &mut out_pts, &mut out_fwhm);
+        let score = extract_adaptive_contour(
+            &lines,
+            0,
+            true,
+            AxisBounds::full(lines.len()),
+            &tol,
+            &p,
+            40 << 8,
+            &mut out_pts,
+            &mut out_fwhm,
+        );
         assert!(score > 0.0, "expected valid contour");
         let ghosts = out_pts.iter().filter(|pt| (pt[0] - 300.0).abs() < 20.0).count();
         assert_eq!(ghosts, 0, "primary dropout must NOT lock onto ghost reflection (got {ghosts} ghost pts)");
@@ -3253,5 +4557,1063 @@ mod tests {
         let h_rms = (out.iter().map(|pt| (pt[1] as f64 - y_true).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
         println!("4080x3060 horizontal laser detect: {} pts, rms={:.3} px, full={:.2} ms", out.len(), h_rms, h_ms);
         assert!(h_rms < 0.20, "expected sub-pixel 4K horizontal RMS < 0.20 px, got {h_rms:.3}");
+    }
+
+    #[test]
+    fn gpu_pass1_is_bit_exact_with_cpu_across_all_scenarios() {
+        let mut probe = LaserDetector::default();
+        probe.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let probe_img = stripe_image(64, 64, |x| 32.0 + 0.0 * x);
+        let mut tmp = Vec::new();
+        let _ = probe.detect(&probe_img.frame(), &Roi::full(64, 64), &LaserParams::default(), &mut tmp);
+        if !probe.stats.gpu_used {
+            eprintln!("Skipping GPU parity test: no Vulkan compute device available");
+            return;
+        }
+        eprintln!("Testing bit-exact GPU vs CPU parity on Vulkan device: {:?}", probe.gpu_device_name());
+
+        let assert_exact = |name: &str, f: &YuvFrame, roi: &Roi, p: &LaserParams| {
+            let mut cpu = LaserDetector::default();
+            cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+            let mut gpu = LaserDetector::default();
+            gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+            let mut out_c = Vec::new();
+            let mut out_g = Vec::new();
+            let ok_c = cpu.detect(f, roi, p, &mut out_c);
+            let ok_g = gpu.detect(f, roi, p, &mut out_g);
+            assert!(gpu.stats.gpu_used, "{name}: GPU pipeline did not run");
+            assert!(gpu.resp.is_empty(), "{name}: GPU path must NOT allocate/copy CPU resp!");
+            assert_eq!(cpu.stats.peak, gpu.stats.peak, "{name}: peak mismatch");
+            assert_eq!(cpu.stats.above_level, gpu.stats.above_level, "{name}: above_level mismatch");
+            if (cpu.stats.peak as f32) >= (p.thresh as f32).max(1.0)
+                && (cpu.stats.above_level as usize) >= p.min_points
+            {
+                let y0 = roi.y0.min(f.height);
+                let y1 = roi.y1().min(f.height);
+                for y in y0..y1 {
+                    let rc = cpu.row_peaks[y];
+                    let rg = gpu.row_peaks[y];
+                    assert_eq!(rc.count, rg.count, "{name}: row_peaks[{y}].count mismatch ({rc:?} vs {rg:?})");
+                    for k in 0..rc.count as usize {
+                        assert_eq!(rc.peaks[k].pos.to_bits(), rg.peaks[k].pos.to_bits(), "{name}: row[{y}][{k}].pos mismatch");
+                        assert_eq!(rc.peaks[k].val, rg.peaks[k].val, "{name}: row[{y}][{k}].val mismatch");
+                        assert_eq!(rc.peaks[k].fwhm.to_bits(), rg.peaks[k].fwhm.to_bits(), "{name}: row[{y}][{k}].fwhm mismatch");
+                        assert_eq!(rc.peaks[k].mass.to_bits(), rg.peaks[k].mass.to_bits(), "{name}: row[{y}][{k}].mass mismatch");
+                    }
+                }
+                if !cpu.col_pts.is_empty() && !gpu.col_pts.is_empty() {
+                    for x in 0..f.width {
+                        let cc = cpu.col_peaks[x];
+                        let cg = gpu.col_peaks[x];
+                        assert_eq!(cc.count, cg.count, "{name}: col_peaks[{x}].count mismatch ({cc:?} vs {cg:?})");
+                        for k in 0..cc.count as usize {
+                            assert_eq!(cc.peaks[k].pos.to_bits(), cg.peaks[k].pos.to_bits(), "{name}: col[{x}][{k}].pos mismatch");
+                            assert_eq!(cc.peaks[k].val, cg.peaks[k].val, "{name}: col[{x}][{k}].val mismatch");
+                            assert_eq!(cc.peaks[k].fwhm.to_bits(), cg.peaks[k].fwhm.to_bits(), "{name}: col[{x}][{k}].fwhm mismatch");
+                            assert_eq!(cc.peaks[k].mass.to_bits(), cg.peaks[k].mass.to_bits(), "{name}: col[{x}][{k}].mass mismatch");
+                        }
+                    }
+                }
+            }
+            assert_eq!(ok_c, ok_g, "{name}: found mismatch");
+            assert_eq!(out_c.len(), out_g.len(), "{name}: point count mismatch");
+            let mut max_diff = 0.0f32;
+            for (pc, pg) in out_c.iter().zip(out_g.iter()) {
+                max_diff = max_diff.max((pc[0] - pg[0]).abs()).max((pc[1] - pg[1]).abs());
+            }
+            assert_eq!(max_diff, 0.0, "{name}: point coords differed by {max_diff} px");
+        };
+
+        // 1. Horizontal saturated plateau with asymmetric clutter
+        let true_y = 160.35f64;
+        let horiz_sat = TestImage::new(480, 320, |_x, y| {
+            let dy = y as f64 - true_y;
+            let d = dy.abs();
+            if d <= 3.5 {
+                [255, 255, 255]
+            } else if d <= 6.0 {
+                let t = 1.0 - (d - 3.5) / 2.5;
+                [255, (50.0 + 50.0 * (1.0 - t)) as u8, (55.0 + 45.0 * (1.0 - t)) as u8]
+            } else if dy > 6.0 && dy <= 16.0 {
+                [140, 100, 102]
+            } else {
+                [120, 122, 120]
+            }
+        });
+        assert_exact("horiz_sat_480x320", &horiz_sat.frame(), &Roi::full(480, 320), &LaserParams::default());
+
+        // 2. Vertical saturated plateau with asymmetric clutter
+        let true_x = 240.35f64;
+        let vert_sat = TestImage::new(480, 320, |x, _y| {
+            let dx = x as f64 - true_x;
+            let d = dx.abs();
+            if d <= 3.5 {
+                [255, 255, 255]
+            } else if d <= 6.0 {
+                let t = 1.0 - (d - 3.5) / 2.5;
+                [255, (50.0 + 50.0 * (1.0 - t)) as u8, (55.0 + 45.0 * (1.0 - t)) as u8]
+            } else if dx > 6.0 && dx <= 16.0 {
+                [140, 100, 102]
+            } else {
+                [120, 122, 120]
+            }
+        });
+        assert_exact("vert_sat_480x320", &vert_sat.frame(), &Roi::full(480, 320), &LaserParams::default());
+
+        // 3. Odd dimensions + cropped non-zero ROI (raw YuvFrame, matching odd_dimensions test)
+        let (ow, oh) = (199usize, 151usize);
+        let (ocw, och) = (ow / 2, oh / 2);
+        let mut oy = vec![110u8; ow * oh];
+        let mut ou = vec![128u8; ocw * och];
+        let mut ov = vec![128u8; ocw * och];
+        for yy in 0..oh {
+            for xx in 0..ow {
+                let d = (yy as f64 - (70.3 + 0.12 * xx as f64)).abs();
+                if d <= 2.5 {
+                    oy[yy * ow + xx] = 160;
+                    let cx = (xx / 2).min(ocw - 1);
+                    let cy = (yy / 2).min(och - 1);
+                    ou[cy * ocw + cx] = 84;
+                    ov[cy * ocw + cx] = 240;
+                }
+            }
+        }
+        let odd_frame = YuvFrame {
+            width: ow, height: oh, y: &oy, y_stride: ow,
+            u: &ou, v: &ov, uv_stride: ocw, uv_pixel_stride: 1,
+        };
+        let mut odd_roi = Roi { y0: 25, spans: vec![(17, 183); 105] };
+        odd_roi.spans[10] = (40, 40);
+        assert_exact("odd_cropped_199x151", &odd_frame, &odd_roi, &LaserParams::default());
+
+        // 4. Green stripe
+        let green_img = TestImage::new(320, 240, |x, y| {
+            let d = (y as f64 - (110.25 + 0.08 * x as f64)).abs();
+            let k = (-d * d / 2.0).exp();
+            let bg = [85.0, 88.0, 86.0];
+            let laser = [20.0, 255.0, 35.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let p_green = LaserParams { color: LaserColor::Green, ..LaserParams::default() };
+        assert_exact("green_320x240", &green_img.frame(), &Roi::full(320, 240), &p_green);
+
+        // 5. NV12 and NV21 semi-planar 1920x1440 warm wood (real Fold5 format)
+        let (w, h) = (1920usize, 1440usize);
+        let warm = TestImage::new(w, h, |x, y| {
+            let cx = 960.35 + 120.0 * (y as f64 / 300.0).sin();
+            let dx = (x as f64 - cx).abs();
+            if dx <= 6.0 && y >= 120 && y < 1320 {
+                let k = (-dx * dx / 2.2).exp();
+                let bg = [180.0, 130.0, 95.0];
+                let ls = [255.0, 20.0, 25.0];
+                [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + ls[i] * k).round() as u8)
+            } else {
+                [175, 126, 92]
+            }
+        });
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut nv12 = vec![0u8; cw * ch * 2];
+        let mut nv21 = vec![0u8; cw * ch * 2];
+        for i in 0..(cw * ch) {
+            nv12[i * 2] = warm.u[i];
+            nv12[i * 2 + 1] = warm.v[i];
+            nv21[i * 2] = warm.v[i];
+            nv21[i * 2 + 1] = warm.u[i];
+        }
+        let f_nv12 = YuvFrame {
+            width: w, height: h, y: &warm.y, y_stride: w,
+            u: &nv12[0..nv12.len() - 1], v: &nv12[1..], uv_stride: w, uv_pixel_stride: 2,
+        };
+        let f_nv21 = YuvFrame {
+            width: w, height: h, y: &warm.y, y_stride: w,
+            u: &nv21[1..], v: &nv21[0..nv21.len() - 1], uv_stride: w, uv_pixel_stride: 2,
+        };
+        assert_exact("nv12_warm_1920x1440", &f_nv12, &Roi::full(w, h), &LaserParams::default());
+        assert_exact("nv21_warm_1920x1440", &f_nv21, &Roi::full(w, h), &LaserParams::default());
+
+        // 6. Reused detector across ROI shrink/grow/empty/color-switch (multi-frame parity)
+        let mut cpu_r = LaserDetector::default();
+        cpu_r.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut gpu_r = LaserDetector::default();
+        gpu_r.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let empty = TestImage::new(320, 240, |_, _| [100, 105, 100]);
+        let img4 = stripe_image(320, 240, |x| 95.4 - 0.07 * x);
+        let seq: Vec<(&str, YuvFrame<'_>, Roi, LaserParams)> = vec![
+            ("seq1_full", green_img.frame(), Roi::full(320, 240), p_green),
+            ("seq2_empty", empty.frame(), Roi::full(320, 240), LaserParams::default()),
+            ("seq3_crop", green_img.frame(), Roi { y0: 40, spans: vec![(30, 280); 160] }, p_green),
+            ("seq4_red", img4.frame(), Roi::full(320, 240), LaserParams::default()),
+            ("seq5_vert_sat", vert_sat.frame(), Roi::full(480, 320), LaserParams::default()),
+            ("seq6_horiz_sat", horiz_sat.frame(), Roi::full(480, 320), LaserParams::default()),
+        ];
+        for (name, fr, roi, p) in seq {
+            let mut oc = Vec::new();
+            let mut og = Vec::new();
+            let kc = cpu_r.detect(&fr, &roi, &p, &mut oc);
+            let kg = gpu_r.detect(&fr, &roi, &p, &mut og);
+            assert_eq!(kc, kg, "{name}: reused found mismatch");
+            assert_eq!(oc, og, "{name}: reused points mismatch");
+            if name == "seq6_horiz_sat" {
+                let h_bias_c: f64 = oc.iter().map(|pt| pt[1] as f64 - true_y).sum::<f64>() / oc.len() as f64;
+                let h_bias_g: f64 = og.iter().map(|pt| pt[1] as f64 - true_y).sum::<f64>() / og.len() as f64;
+                eprintln!("seq6_horiz_sat: cpu bias={h_bias_c:+.4} px (n={}), gpu bias={h_bias_g:+.4} px (n={})", oc.len(), og.len());
+            }
+        }
+
+        // 7. Steady-state 1920x1440 NV21 warm-wood benchmark (CPU vs Vulkan GPU)
+        let mut bench_cpu = LaserDetector::default();
+        bench_cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut bench_gpu = LaserDetector::default();
+        bench_gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut ob = Vec::new();
+        let full_roi = Roi::full(w, h);
+        let lp = LaserParams::default();
+        for _ in 0..3 {
+            let _ = bench_cpu.detect(&f_nv21, &full_roi, &lp, &mut ob);
+            let _ = bench_gpu.detect(&f_nv21, &full_roi, &lp, &mut ob);
+        }
+        let t_c0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = bench_cpu.detect(&f_nv21, &full_roi, &lp, &mut ob);
+        }
+        let cpu_ms = t_c0.elapsed().as_secs_f64() * 100.0;
+        let t_g0 = std::time::Instant::now();
+        let (mut up_sum, mut disp_sum) = (0.0f64, 0.0f64);
+        for _ in 0..10 {
+            let _ = bench_gpu.detect(&f_nv21, &full_roi, &lp, &mut ob);
+            if let Some(g) = bench_gpu.gpu.as_ref() {
+                up_sum += g.last_upload_ms as f64;
+                disp_sum += g.last_dispatch_ms as f64;
+            }
+        }
+        let gpu_ms = t_g0.elapsed().as_secs_f64() * 100.0;
+        let (up_ms, disp_ms) = (up_sum / 10.0, disp_sum / 10.0);
+        let post_ms = (gpu_ms - up_ms - disp_ms).max(0.0);
+        eprintln!(
+            "1920x1440 NV21 warm-wood (10-frame avg): CPU={cpu_ms:.2} ms vs GPU={gpu_ms:.2} ms (upload={up_ms:.2}ms, dispatch={disp_ms:.2}ms, cpu_post={post_ms:.2}ms)"
+        );
+
+        // Also benchmark a cluttered reddish room (forces CPU full-frame Pass 1 across 100% of frame)
+        let clutter = TestImage::new(w, h, |x, y| {
+            let cx = 960.35 + 120.0 * (y as f64 / 300.0).sin();
+            let dx = (x as f64 - cx).abs();
+            if dx <= 5.0 && y >= 120 && y < 1320 {
+                let k = (-dx * dx / 2.0).exp();
+                let bg = [180.0, 95.0, 90.0];
+                let ls = [255.0, 15.0, 20.0];
+                [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + ls[i] * k).round() as u8)
+            } else {
+                // Reddish-pink textured room clutter that defeats coarse chroma skip
+                let n = ((x * 37 + y * 17) & 15) as u8;
+                [165 + n, 115, 120]
+            }
+        });
+        let mut nv21_c = vec![0u8; cw * ch * 2];
+        for i in 0..(cw * ch) {
+            nv21_c[i * 2] = clutter.v[i];
+            nv21_c[i * 2 + 1] = clutter.u[i];
+        }
+        let f_clutter = YuvFrame {
+            width: w, height: h, y: &clutter.y, y_stride: w,
+            u: &nv21_c[1..], v: &nv21_c[0..nv21_c.len() - 1], uv_stride: w, uv_pixel_stride: 2,
+        };
+        assert_exact("nv21_clutter_1920x1440", &f_clutter, &full_roi, &lp);
+        for _ in 0..2 {
+            let _ = bench_cpu.detect(&f_clutter, &full_roi, &lp, &mut ob);
+            let _ = bench_gpu.detect(&f_clutter, &full_roi, &lp, &mut ob);
+        }
+        let tc1 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = bench_cpu.detect(&f_clutter, &full_roi, &lp, &mut ob);
+        }
+        let cpu_c_ms = tc1.elapsed().as_secs_f64() * 100.0;
+        let tg1 = std::time::Instant::now();
+        let (mut up_c_sum, mut disp_c_sum) = (0.0f64, 0.0f64);
+        for _ in 0..10 {
+            let _ = bench_gpu.detect(&f_clutter, &full_roi, &lp, &mut ob);
+            if let Some(g) = bench_gpu.gpu.as_ref() {
+                up_c_sum += g.last_upload_ms as f64;
+                disp_c_sum += g.last_dispatch_ms as f64;
+            }
+        }
+        let gpu_c_ms = tg1.elapsed().as_secs_f64() * 100.0;
+        let (up_c, disp_c) = (up_c_sum / 10.0, disp_c_sum / 10.0);
+        let post_c = (gpu_c_ms - up_c - disp_c).max(0.0);
+        eprintln!(
+            "1920x1440 NV21 cluttered-room (10-frame avg): CPU={cpu_c_ms:.2} ms vs GPU={gpu_c_ms:.2} ms (upload={up_c:.2}ms, dispatch={disp_c:.2}ms, cpu_post={post_c:.2}ms)"
+        );
+
+        // 8. Worst-case Fold5 scenario: cluttered reddish room with NO laser at roi=100%
+        // (forces BOTH row peak search AND full-frame column peak search across all 1920 cols!).
+        let clutter_nolaser = TestImage::new(w, h, |x, y| {
+            let n = ((x * 37 + y * 17) & 31) as u8;
+            let stripe_ish = if ((x / 40 + y / 40) & 1) == 0 { 25 } else { 0 };
+            [180u8.saturating_add(n).saturating_add(stripe_ish), 95, 100]
+        });
+        let mut nv21_nl = vec![0u8; cw * ch * 2];
+        for i in 0..(cw * ch) {
+            nv21_nl[i * 2] = clutter_nolaser.v[i];
+            nv21_nl[i * 2 + 1] = clutter_nolaser.u[i];
+        }
+        let f_nolaser = YuvFrame {
+            width: w, height: h, y: &clutter_nolaser.y, y_stride: w,
+            u: &nv21_nl[1..], v: &nv21_nl[0..nv21_nl.len() - 1], uv_stride: w, uv_pixel_stride: 2,
+        };
+        assert_exact("nv21_clutter_nolaser_1920x1440", &f_nolaser, &full_roi, &lp);
+        for _ in 0..2 {
+            let _ = bench_cpu.detect(&f_nolaser, &full_roi, &lp, &mut ob);
+            let _ = bench_gpu.detect(&f_nolaser, &full_roi, &lp, &mut ob);
+        }
+        let tc2 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = bench_cpu.detect(&f_nolaser, &full_roi, &lp, &mut ob);
+        }
+        let cpu_nl_ms = tc2.elapsed().as_secs_f64() * 100.0;
+        let tg2 = std::time::Instant::now();
+        let (mut up_nl_sum, mut disp_nl_sum) = (0.0f64, 0.0f64);
+        for _ in 0..10 {
+            let _ = bench_gpu.detect(&f_nolaser, &full_roi, &lp, &mut ob);
+            if let Some(g) = bench_gpu.gpu.as_ref() {
+                up_nl_sum += g.last_upload_ms as f64;
+                disp_nl_sum += g.last_dispatch_ms as f64;
+            }
+        }
+        let gpu_nl_ms = tg2.elapsed().as_secs_f64() * 100.0;
+        let (up_nl, disp_nl) = (up_nl_sum / 10.0, disp_nl_sum / 10.0);
+        let post_nl = (gpu_nl_ms - up_nl - disp_nl).max(0.0);
+        eprintln!(
+            "1920x1440 NV21 cluttered-NO-laser roi=100% (10-frame avg): CPU={cpu_nl_ms:.2} ms vs GPU={gpu_nl_ms:.2} ms (upload={up_nl:.2}ms, dispatch={disp_nl:.2}ms, cpu_post={post_nl:.2}ms)"
+        );
+
+        // 9. Stale-buffer guard: full-frame red clutter followed immediately by narrow tilted ROI
+        // whose stripe sits right next to the ROI border (must NEVER read stale prior-frame bytes).
+        let tilted_spans: Vec<(u32, u32)> = (100..1300)
+            .map(|y| {
+                let cx = 960.35 + 120.0 * (y as f64 / 300.0).sin();
+                let a = (cx - 18.0).max(0.0) as u32;
+                let b = (cx + 18.0).min(w as f64) as u32;
+                (a, b)
+            })
+            .collect();
+        let tilted_roi = Roi { y0: 100, spans: tilted_spans };
+        let mut oc_s = Vec::new();
+        let mut og_s = Vec::new();
+        let _ = bench_cpu.detect(&f_nolaser, &full_roi, &lp, &mut oc_s);
+        let _ = bench_gpu.detect(&f_nolaser, &full_roi, &lp, &mut og_s);
+        let kc_s = bench_cpu.detect(&f_nv21, &tilted_roi, &lp, &mut oc_s);
+        let kg_s = bench_gpu.detect(&f_nv21, &tilted_roi, &lp, &mut og_s);
+        assert_eq!(kc_s, kg_s, "stale_roi: found mismatch");
+        assert_eq!(oc_s, og_s, "stale_roi: points differed after full->narrow tilted ROI switch!");
+    }
+
+    #[test]
+    fn close_range_blooming_green_laser_1920x1440_tracks_accurately_on_cpu_and_gpu() {
+        // Simulates a bright 520 nm green line laser at ~20-23 cm on a 1920x1440 Fold5 frame:
+        // 28 px wide saturated white-hot core (R=G=B=255) flanked by 18 px bright green bloom halos
+        // on both sides (total stripe+bloom ~64 px wide). Must track the exact center on BOTH CPU
+        // and Vulkan GPU with bit-exact parity, while a pure white ceiling light without green halos
+        // is completely rejected.
+        let (w, h) = (1920usize, 1440usize);
+        let true_x = 960.25f64;
+        let img = TestImage::new(w, h, |x, _y| {
+            let d = (x as f64 - true_x).abs();
+            if d <= 14.0 {
+                [255, 255, 255]
+            } else if d <= 32.0 {
+                let t = 1.0 - (d - 14.0) / 18.0;
+                [
+                    (55.0 + 95.0 * t * t).round() as u8,
+                    (110.0 + 145.0 * t).round().min(255.0) as u8,
+                    (55.0 + 95.0 * t * t).round() as u8,
+                ]
+            } else {
+                [75, 78, 76]
+            }
+        });
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut nv21 = vec![0u8; cw * ch * 2];
+        for i in 0..(cw * ch) {
+            nv21[i * 2] = img.v[i];
+            nv21[i * 2 + 1] = img.u[i];
+        }
+        let frame = YuvFrame {
+            width: w,
+            height: h,
+            y: &img.y,
+            y_stride: w,
+            u: &nv21[1..],
+            v: &nv21[0..nv21.len() - 1],
+            uv_stride: w,
+            uv_pixel_stride: 2,
+        };
+        let gp = LaserParams { color: LaserColor::Green, ..LaserParams::default() };
+        let full_roi = Roi::full(w, h);
+
+        let mut det_cpu = LaserDetector::default();
+        det_cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_cpu = Vec::new();
+        assert!(
+            det_cpu.detect(&frame, &full_roi, &gp, &mut out_cpu),
+            "close-range 28px saturated blooming green laser must be detected on CPU!"
+        );
+        assert!(out_cpu.len() >= 1200, "expected >= 1200 stripe points, got {}", out_cpu.len());
+        let mean_err: f64 = out_cpu.iter().map(|p| (p[0] as f64 - true_x).abs()).sum::<f64>() / out_cpu.len() as f64;
+        assert!(mean_err < 0.35, "blooming green center drifted: mean_err={mean_err:.3} px");
+
+        let mut det_gpu = LaserDetector::default();
+        det_gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_gpu = Vec::new();
+        let found_gpu = det_gpu.detect(&frame, &full_roi, &gp, &mut out_gpu);
+        if det_gpu.stats.gpu_used {
+            assert!(found_gpu, "close-range blooming green laser must be detected on GPU!");
+            assert_eq!(out_cpu, out_gpu, "CPU vs GPU differed on close-range blooming green laser!");
+        }
+
+        // Control: identical 28 px wide white light strip with NO green halos must be rejected!
+        let lamp = TestImage::new(w, h, |x, _y| {
+            let d = (x as f64 - true_x).abs();
+            if d <= 14.0 { [255, 255, 255] } else { [75, 78, 76] }
+        });
+        let mut out_lamp = Vec::new();
+        assert!(
+            !det_cpu.detect(&lamp.frame(), &full_roi, &gp, &mut out_lamp),
+            "white ceiling lamp with no green halo must be rejected!"
+        );
+    }
+
+    #[test]
+    fn q8_fixed_point_preserves_sub_integer_precision_and_matches_gpu() {
+        // Verify Q8.8 chroma offsets produce genuine fractional (non-multiple-of-256) values
+        // across a smooth 1/16 chroma ramp on a dim matte-black surface, eliminating u8 quantization ripple.
+        let mut fractional_count = 0usize;
+        let mut prev = 0u16;
+        let mut monotonic_steps = 0usize;
+        for step in 0..16 {
+            let v16 = 136 * 16 + step; // fractional 1/16 chroma steps
+            let u16_val = 124 * 16;
+            let (ar, ag, ab) = chroma_offsets_16_q8(u16_val, v16);
+            let yv = 36 << 8;
+            let val = response_q8(
+                (yv + ar).clamp(0, 65280),
+                (yv + ag).clamp(0, 65280),
+                (yv + ab).clamp(0, 65280),
+                LaserColor::Red,
+                40,
+            );
+            if (val & 0xFF) != 0 {
+                fractional_count += 1;
+            }
+            if val > prev {
+                monotonic_steps += 1;
+            }
+            prev = val;
+        }
+        assert!(fractional_count >= 12, "expected fractional Q8.8 steps, got {fractional_count}/16");
+        assert!(monotonic_steps >= 14, "expected smooth monotonic Q8.8 ramp, got {monotonic_steps}/16");
+
+        // Dim matte-black slanted stripe: verify accurate sub-pixel extraction + bit-exact CPU/GPU parity.
+        let slope = 0.04;
+        let dim = TestImage::new(320, 240, |x, y| {
+            let cx = 160.35 + slope * (y as f64 - 120.0);
+            let d = (x as f64 - cx).abs();
+            let k = (-d * d / (2.0 * 1.4 * 1.4)).exp();
+            let bg = [24.0, 25.0, 24.0];
+            let laser = [78.0, 22.0, 24.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let roi = Roi::full(320, 240);
+        let p = LaserParams::default();
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_c = Vec::new();
+        assert!(cpu.detect(&dim.frame(), &roi, &p, &mut out_c));
+        assert!(out_c.len() >= 200, "only {} dim matte points", out_c.len());
+        let rms = (out_c
+            .iter()
+            .map(|pt| (pt[0] as f64 - (160.35 + slope * (pt[1] as f64 - 120.0))).powi(2))
+            .sum::<f64>()
+            / out_c.len() as f64)
+            .sqrt();
+        assert!(rms < 0.20, "dim matte Q8.8 RMS too high: {rms:.4} px");
+
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_g = Vec::new();
+        let ok_g = gpu.detect(&dim.frame(), &roi, &p, &mut out_g);
+        if gpu.stats.gpu_used {
+            assert!(ok_g);
+            assert_eq!(out_c, out_g, "dim matte Q8.8 CPU vs GPU differed");
+        }
+    }
+
+    #[test]
+    fn steger_half_pixel_gate_broad_12mp_kernel_and_elbow_white_core_fallbacks() {
+        // 1. Exact `.5` pixel center fix: ridge centered at 32.66, initial centroid at 32.49
+        //    (ix = round(32.49) = 32 -> dx from ix is +0.66 > 0.65, but shift from 32.49 is +0.17 <= 0.65).
+        let (w, h) = (96usize, 96usize);
+        let make_ridge = |true_x: f32, sigma: f32| -> Vec<u16> {
+            let mut buf = vec![0u16; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x as f32 - true_x;
+                    let v = 180.0 * (-dx * dx / (2.0 * sigma * sigma)).exp();
+                    buf[y * w + x] = (v * 256.0).round().clamp(0.0, 65280.0) as u16;
+                }
+            }
+            buf
+        };
+
+        let ridge_hi = make_ridge(32.66, 1.3);
+        let view_hi = RespView::Cpu { data: &ridge_hi, w };
+        let mut pts_hi = vec![[32.49f32, 48.0f32]];
+        let fwhm_hi = vec![3.1f32];
+        refine_steger_hessian_adaptive(&view_hi, w, h, &mut pts_hi, &fwhm_hi, 1.3, 1.0);
+        assert!(
+            (pts_hi[0][0] - 32.66).abs() < 0.03,
+            "Steger falsely rejected +0.17 px shift near .5 boundary: got {:.4} (expected ~32.66)",
+            pts_hi[0][0]
+        );
+
+        // Symmetric case: ridge at 32.35, initial centroid at 32.52 (ix = 33, shift -0.17).
+        let ridge_lo = make_ridge(32.35, 1.3);
+        let view_lo = RespView::Cpu { data: &ridge_lo, w };
+        let mut pts_lo = vec![[32.52f32, 48.0f32]];
+        refine_steger_hessian_adaptive(&view_lo, w, h, &mut pts_lo, &fwhm_hi, 1.3, 1.0);
+        assert!(
+            (pts_lo[0][0] - 32.35).abs() < 0.03,
+            "Steger falsely rejected -0.17 px shift near .5 boundary: got {:.4} (expected ~32.35)",
+            pts_lo[0][0]
+        );
+
+        // 2. Broad 12 MP kernel (sigma up to 6.0, rad up to 16) on a wide defocused stripe.
+        let k_broad = StegerKernel::new(6.0);
+        assert_eq!(k_broad.rad, 15);
+        assert!(k_broad.klen <= MAX_STEGER_KLEN);
+        let wide_ridge = make_ridge(48.35, 4.5);
+        let view_wide = RespView::Cpu { data: &wide_ridge, w };
+        let mut pts_wide = vec![[48.55f32, 48.0f32]];
+        let fwhm_wide = vec![14.0f32];
+        refine_steger_hessian_adaptive(&view_wide, w, h, &mut pts_wide, &fwhm_wide, 2.25, 2.125);
+        assert!(
+            (pts_wide[0][0] - 48.35).abs() < 0.05,
+            "12 MP broad Steger kernel failed to refine wide stripe: got {:.4}",
+            pts_wide[0][0]
+        );
+
+        // 3. Sharp 90-degree laser elbow: isotropic Hessian at corner must fall back cleanly.
+        let mut elbow = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let d_vert = if y <= 48 { (x as f32 - 48.0).abs() } else { (x as f32 - 48.0).hypot(y as f32 - 48.0) };
+                let d_horz = if x >= 48 { (y as f32 - 48.0).abs() } else { (x as f32 - 48.0).hypot(y as f32 - 48.0) };
+                let d = d_vert.min(d_horz);
+                let v = 200.0 * (-d * d / (2.0 * 1.4 * 1.4)).exp();
+                elbow[y * w + x] = (v * 256.0).round().clamp(0.0, 65280.0) as u16;
+            }
+        }
+        let view_elbow = RespView::Cpu { data: &elbow, w };
+        let mut pts_elbow = vec![[48.0f32, 48.0f32]];
+        let fwhm_elbow = vec![3.2f32];
+        refine_steger_hessian_adaptive(&view_elbow, w, h, &mut pts_elbow, &fwhm_elbow, 1.3, 1.0);
+        assert!(
+            (pts_elbow[0][0] - 48.0).abs() < 0.01 && (pts_elbow[0][1] - 48.0).abs() < 0.01,
+            "Steger degraded 90-deg elbow center: {:?}",
+            pts_elbow[0]
+        );
+
+        // 4. Saturated white-core plateau: must preserve exact plateau-centered centroid.
+        let mut sat = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32 - 48.35).abs();
+                let v = if dx <= 3.5 {
+                    255.0
+                } else {
+                    255.0 * (-(dx - 3.5).powi(2) / (2.0 * 1.5 * 1.5)).exp()
+                };
+                sat[y * w + x] = (v * 256.0).round().clamp(0.0, 65280.0) as u16;
+            }
+        }
+        let view_sat = RespView::Cpu { data: &sat, w };
+        let mut pts_sat = vec![[48.35f32, 48.0f32]];
+        let fwhm_sat = vec![8.0f32];
+        refine_steger_hessian_adaptive(&view_sat, w, h, &mut pts_sat, &fwhm_sat, 1.3, 1.0);
+        assert_eq!(pts_sat[0][0], 48.35, "Steger must not alter saturated white-core centroid");
+    }
+
+    #[test]
+    fn dual_axis_merge_recovers_l_shaped_and_z_stepped_horizontal_ledges_without_duplicates() {
+        // Z-shaped stepped box corner: vertical leg 1 at x=160 (y=40..180), 90-degree horizontal
+        // ledge at y=180 (x=160..320), vertical leg 2 at x=320 (y=180..360).
+        // Because the horizontal ledge lies strictly between x=160 and x=320, `should_skip_col_pass`
+        // previously skipped it! On GPU (never skips col pass), dual-axis merge keeps both vertical
+        // legs AND the horizontal ledge densely without double-counting (< 2.0 px duplicates).
+        let (w, h) = (480usize, 400usize);
+        let z_img = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (40..=180).contains(&y) {
+                let d = (x as f64 - 160.3).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (180..=360).contains(&y) {
+                let d = (x as f64 - 320.4).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (160..=320).contains(&x) {
+                let d = (y as f64 - 180.3).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [65.0, 68.0, 66.0];
+            let laser = [255.0, 20.0, 30.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let roi = Roi::full(w, h);
+        let p = LaserParams::default();
+
+        // Also test an L-shape (vertical leg x=120, y=40..320 + horizontal ledge y=320, x=120..300)
+        // which runs dual-axis merge on BOTH CPU and GPU!
+        let l_img = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (40..=320).contains(&y) {
+                let d = (x as f64 - 120.3).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (120..=300).contains(&x) {
+                let d = (y as f64 - 320.4).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [65.0, 68.0, 66.0];
+            let laser = [255.0, 20.0, 30.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_l_cpu = Vec::new();
+        assert!(cpu.detect(&l_img.frame(), &roi, &p, &mut out_l_cpu));
+        let l_vert = out_l_cpu.iter().filter(|pt| (pt[0] - 120.3).abs() < 1.5 && pt[1] < 316.0).count();
+        let l_horz = out_l_cpu.iter().filter(|pt| (pt[1] - 320.4).abs() < 1.5 && pt[0] > 124.0).count();
+        assert!(l_vert >= 240, "L-shape vertical leg missing on CPU (got {l_vert})");
+        assert!(l_horz >= 140, "L-shape horizontal ledge missing on CPU (got {l_horz})");
+
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_l_gpu = Vec::new();
+        let ok_l_gpu = gpu.detect(&l_img.frame(), &roi, &p, &mut out_l_gpu);
+        if gpu.stats.gpu_used {
+            assert!(ok_l_gpu);
+            assert_eq!(out_l_cpu, out_l_gpu, "L-shape CPU vs GPU merge differed");
+
+            // Now test Z-shape on GPU: horizontal ledge strictly inside [x0..x1] must be recovered!
+            let mut out_z_gpu = Vec::new();
+            assert!(gpu.detect(&z_img.frame(), &roi, &p, &mut out_z_gpu));
+            let z_vert1 = out_z_gpu.iter().filter(|pt| (pt[0] - 160.3).abs() < 1.5 && pt[1] < 176.0).count();
+            let z_vert2 = out_z_gpu.iter().filter(|pt| (pt[0] - 320.4).abs() < 1.5 && pt[1] > 184.0).count();
+            let z_ledge = out_z_gpu.iter().filter(|pt| (pt[1] - 180.3).abs() < 1.5 && pt[0] > 165.0 && pt[0] < 315.0).count();
+            assert!(z_vert1 >= 110, "Z-shape vert1 missing on GPU (got {z_vert1})");
+            assert!(z_vert2 >= 140, "Z-shape vert2 missing on GPU (got {z_vert2})");
+            assert!(z_ledge >= 120, "Z-shape internal horizontal ledge missing on GPU (got {z_ledge})");
+            // Ensure no primary-vs-secondary point duplication on the merged ledge (< 2 px).
+            let primary_n = gpu.row_pts.len();
+            for sp in &out_z_gpu[primary_n..] {
+                let min_d2 = out_z_gpu[..primary_n]
+                    .iter()
+                    .map(|q| (sp[0] - q[0]).powi(2) + (sp[1] - q[1]).powi(2))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(min_d2 >= 1.5 * 1.5, "merged secondary point too close to primary: d={:.2}", min_d2.sqrt());
+            }
+        }
+    }
+
+    #[test]
+    fn dual_axis_merge_rejects_cross_and_t_junction_reflections_while_keeping_primary() {
+        let (w, h) = (520usize, 400usize);
+        let roi = Roi::full(w, h);
+        let p = LaserParams {
+            color: LaserColor::Green,
+            ..LaserParams::default()
+        };
+
+        // 1. Plus-cross reflection (like a vertical corner bounce + glossy lid spike piercing
+        //    the middle of an unbroken primary laser stripe):
+        //    Primary: x = 260.3, y = 30..370
+        //    Reflection arms: y = 200.4, x = 150..360 (piercing primary on BOTH sides)
+        let cross_img = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (30..=370).contains(&y) {
+                let d = (x as f64 - 260.3).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (150..=360).contains(&x) {
+                let d = (y as f64 - 200.4).abs();
+                if d < 5.0 { k = k.max(0.9 * (-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [40.0, 42.0, 40.0];
+            let laser = [25.0, 255.0, 35.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+
+        // 2. One-sided T-bounce reflection shooting off the interior of a 15-degree sloped primary stripe:
+        let t_img = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (30..=370).contains(&y) {
+                let px = 220.0 + 0.25 * (y as f64 - 200.0);
+                let d = (x as f64 - px).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (220..=360).contains(&x) {
+                let d = (y as f64 - 200.4).abs();
+                if d < 5.0 { k = k.max(0.85 * (-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [40.0, 42.0, 40.0];
+            let laser = [25.0, 255.0, 35.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_cross_cpu = Vec::new();
+        assert!(cpu.detect(&cross_img.frame(), &roi, &p, &mut out_cross_cpu));
+        let cross_primary = out_cross_cpu.iter().filter(|pt| (pt[0] - 260.3).abs() < 2.5).count();
+        let cross_refl = out_cross_cpu.iter().filter(|pt| (pt[0] - 260.3).abs() > 6.0).count();
+        assert!(cross_primary >= 300, "primary stripe lost on +-cross (got {cross_primary})");
+        assert_eq!(cross_refl, 0, "+-cross reflection arms must be 100% rejected (got {cross_refl} pts)");
+
+        let mut out_t_cpu = Vec::new();
+        assert!(cpu.detect(&t_img.frame(), &roi, &p, &mut out_t_cpu));
+        let t_primary = out_t_cpu
+            .iter()
+            .filter(|pt| (pt[0] - (220.0 + 0.25 * (pt[1] - 200.0))).abs() < 3.0)
+            .count();
+        let t_refl = out_t_cpu
+            .iter()
+            .filter(|pt| (pt[0] - (220.0 + 0.25 * (pt[1] - 200.0))).abs() > 8.0)
+            .count();
+        assert!(t_primary >= 300, "sloped primary stripe lost on T-bounce (got {t_primary})");
+        assert_eq!(t_refl, 0, "T-bounce reflection arm must be 100% rejected (got {t_refl} pts)");
+
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_cross_gpu = Vec::new();
+        let ok_gpu = gpu.detect(&cross_img.frame(), &roi, &p, &mut out_cross_gpu);
+        if gpu.stats.gpu_used {
+            assert!(ok_gpu);
+            assert_eq!(out_cross_cpu, out_cross_gpu, "+-cross CPU vs GPU merge differed");
+            let mut out_t_gpu = Vec::new();
+            assert!(gpu.detect(&t_img.frame(), &roi, &p, &mut out_t_gpu));
+            assert_eq!(out_t_cpu, out_t_gpu, "T-bounce CPU vs GPU merge differed");
+        }
+
+        // 3. Blooming 1920x1440 green laser (24 px wide bright cyan-green bloom halo matching
+        //    real Fold5 capture): col_peaks stops ~20-35 px short of the blooming primary stripe,
+        //    requiring ray-extrapolated T-intersection to kill both vertical arms while still
+        //    preserving a real blooming 1920x1440 L-ledge!
+        let (bw, bh) = (1920usize, 1440usize);
+        let broi = Roi::full(bw, bh);
+        let bloom_cross = TestImage::new(bw, bh, |x, y| {
+            let mut k = 0.0f64;
+            if (300..=1350).contains(&y) {
+                let d = (x as f64 - 1180.0).abs();
+                if d < 20.0 { k = k.max((-d * d / (2.0 * 6.5 * 6.5)).exp()); }
+            }
+            if (960..=1320).contains(&x) {
+                let d = (y as f64 - 810.0).abs();
+                if d < 10.0 { k = k.max(0.95 * (-d * d / (2.0 * 2.4 * 2.4)).exp()); }
+            }
+            let bg = [25.0, 28.0, 24.0];
+            let laser = [20.0, 255.0, 245.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).clamp(0.0, 255.0).round() as u8)
+        });
+        let mut out_bloom_cross = Vec::new();
+        assert!(cpu.detect(&bloom_cross.frame(), &broi, &p, &mut out_bloom_cross));
+        let bc_primary = out_bloom_cross.iter().filter(|pt| (pt[0] - 1180.0).abs() < 12.0).count();
+        let bc_refl = out_bloom_cross.iter().filter(|pt| (pt[0] - 1180.0).abs() > 18.0).count();
+        assert!(bc_primary >= 800, "blooming 1920x1440 primary lost (got {bc_primary})");
+        assert_eq!(bc_refl, 0, "blooming 1920x1440 +-cross arms must be 100% rejected (got {bc_refl} pts)");
+
+        let bloom_l = TestImage::new(bw, bh, |x, y| {
+            let mut k = 0.0f64;
+            if (300..=900).contains(&y) {
+                let d = (x as f64 - 1180.0).abs();
+                if d < 20.0 { k = k.max((-d * d / (2.0 * 6.5 * 6.5)).exp()); }
+            }
+            if (960..=1180).contains(&x) {
+                let d = (y as f64 - 900.0).abs();
+                if d < 10.0 { k = k.max((-d * d / (2.0 * 2.4 * 2.4)).exp()); }
+            }
+            let bg = [25.0, 28.0, 24.0];
+            let laser = [20.0, 255.0, 245.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).clamp(0.0, 255.0).round() as u8)
+        });
+        let mut out_bloom_l = Vec::new();
+        assert!(cpu.detect(&bloom_l.frame(), &broi, &p, &mut out_bloom_l));
+        let bl_primary = out_bloom_l.iter().filter(|pt| (pt[0] - 1180.0).abs() < 12.0 && pt[1] < 890.0).count();
+        let bl_ledge = out_bloom_l.iter().filter(|pt| (pt[1] - 900.0).abs() < 8.0 && pt[0] < 1150.0).count();
+        assert!(bl_primary >= 500, "blooming L-shape primary lost (got {bl_primary})");
+        assert!(bl_ledge >= 140, "blooming L-shape perpendicular ledge must be preserved (got {bl_ledge})");
+    }
+
+    #[test]
+    fn lifted_caps_recover_laser_past_five_distractors_small_roi_on_gpu_and_wide_12mp_bloom() {
+        // 1. 5 brighter red clutter stripes + 1 dimmer real laser stripe on the same scanlines:
+        //    requires MAX_PEAKS_PER_LINE >= 6 & MAX_SCAN_ATTEMPTS >= 8!
+        let (w, h) = (640usize, 320usize);
+        let distractors = [60.0f64, 140.0, 220.0, 300.0, 380.0];
+        let real_x = 520.35f64;
+        let clutter_img = TestImage::new(w, h, |x, y| {
+            let bg: [f64; 3] = [55.0, 58.0, 56.0];
+            let mut r = bg[0];
+            let mut g = bg[1];
+            let mut b = bg[2];
+            // 5 short brighter specular-like vertical strips overlapping rows 90..170
+            if (90..=170).contains(&y) {
+                for &dx0 in &distractors {
+                    let d = (x as f64 - dx0).abs();
+                    if d < 6.0 {
+                        let k = (-d * d / (2.0 * 1.8 * 1.8)).exp();
+                        r = r.max(bg[0] + 195.0 * k);
+                        g = g.min(bg[1] * (1.0 - 0.85 * k));
+                        b = b.min(bg[2] * (1.0 - 0.85 * k));
+                    }
+                }
+            }
+            // Real continuous dimmer laser stripe across rows 20..300
+            if (20..=300).contains(&y) {
+                let d = (x as f64 - real_x).abs();
+                if d < 5.0 {
+                    let k = (-d * d / (2.0 * 1.2 * 1.2)).exp();
+                    r = r.max(bg[0] + 115.0 * k);
+                    g = g.min(bg[1] * (1.0 - 0.70 * k));
+                    b = b.min(bg[2] * (1.0 - 0.70 * k));
+                }
+            }
+            [r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8]
+        });
+        let roi = Roi::full(w, h);
+        let p = LaserParams::default();
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_c = Vec::new();
+        assert!(cpu.detect(&clutter_img.frame(), &roi, &p, &mut out_c));
+        let overlap_c = out_c.iter().filter(|pt| pt[1] >= 90.0 && pt[1] <= 170.0 && (pt[0] - real_x as f32).abs() < 1.5).count();
+        assert!(overlap_c >= 75, "CPU lost real laser behind 5 distractors (got {overlap_c}/81)");
+
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_g = Vec::new();
+        let ok_g = gpu.detect(&clutter_img.frame(), &roi, &p, &mut out_g);
+        if gpu.stats.gpu_used {
+            assert!(ok_g);
+            assert_eq!(out_c, out_g, "6-peak clutter CPU vs GPU mismatch");
+        }
+
+        // 2. Small 3D Scan Box ROI (200x200 = 40,000 px >= GPU_MIN_ROI_AREA=30,000 < old 120,000)
+        //    must stay on GPU in GpuLaserMode::Auto!
+        let small_roi = Roi { y0: 40, spans: vec![(420, 620); 200] };
+        assert_eq!(small_roi.area(), 40_000);
+        let mut auto_det = LaserDetector::default();
+        auto_det.set_gpu_mode(GpuLaserMode::Auto);
+        let mut out_small = Vec::new();
+        assert!(auto_det.detect(&clutter_img.frame(), &small_roi, &p, &mut out_small));
+        if gpu.stats.gpu_used {
+            assert!(auto_det.stats.gpu_used, "40,000 px 3D Scan Box ROI must stay on GPU in Auto mode!");
+        }
+
+        // 3. Widened halo_r (fm[8] = 256-px span): 60 px wide saturated white-hot core on 4080x3060
+        //    (previously clipped at max_core = 40 px by the 128-bit fm0..fm3 limit).
+        let (w4, h4) = (4080usize, 3060usize);
+        let (cw4, ch4) = (w4 / 2, h4 / 2);
+        let mut y4 = vec![70u8; w4 * h4];
+        let mut u4 = vec![128u8; cw4 * ch4];
+        let mut v4 = vec![128u8; cw4 * ch4];
+        let true_x4 = 2040.25f64;
+        for y in 1200..1500 {
+            let row_off = y * w4;
+            for x in 1980..=2100 {
+                let d = (x as f64 - true_x4).abs();
+                let (r, g, b) = if d <= 28.0 {
+                    (255.0, 255.0, 255.0) // 56 px wide white-hot saturated core (> old 40 px cap!)
+                } else if d <= 48.0 {
+                    let t = 1.0 - (d - 28.0) / 20.0;
+                    (255.0, 45.0 + 50.0 * (1.0 - t), 55.0 + 45.0 * (1.0 - t))
+                } else {
+                    (70.0, 72.0, 70.0)
+                };
+                y4[row_off + x] = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+                if (y & 1) == 0 && (x & 1) == 0 {
+                    let ci = (y / 2) * cw4 + (x / 2);
+                    u4[ci] = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b).round().clamp(0.0, 255.0) as u8;
+                    v4[ci] = (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let f4 = YuvFrame {
+            width: w4, height: h4, y: &y4, y_stride: w4,
+            u: &u4, v: &v4, uv_stride: cw4, uv_pixel_stride: 1,
+        };
+        let roi4 = Roi { y0: 1200, spans: vec![(1900, 2180); 300] };
+        let mut out4_c = Vec::new();
+        assert!(cpu.detect(&f4, &roi4, &p, &mut out4_c));
+        assert!(out4_c.len() >= 260, "56 px wide 12 MP blooming core missed (got {})", out4_c.len());
+        let err4: f64 = out4_c.iter().map(|pt| (pt[0] as f64 - true_x4).abs()).sum::<f64>() / out4_c.len() as f64;
+        assert!(err4 < 0.40, "56 px wide 12 MP blooming core drifted onto halo: err={err4:.3} px");
+        let mut out4_g = Vec::new();
+        let ok4_g = gpu.detect(&f4, &roi4, &p, &mut out4_g);
+        if gpu.stats.gpu_used {
+            assert!(ok4_g);
+            assert_eq!(out4_c, out4_g, "56 px wide 12 MP blooming core CPU vs GPU mismatch");
+        }
+    }
+
+    #[test]
+    fn corridor_policy_scans_full_ext_roi_on_gpu_and_preserves_cpu_fallback() {
+        // GPU active at <= 4 MP (1920x1440): never clip ext_roi, tracked corridor with 6-frame refresh + immediate near-edge rescan.
+        let gpu_2mp = CorridorPolicy::for_frame(1920, 1440, true);
+        assert!(!gpu_2mp.clip_ext_roi_to_corridor);
+        assert_eq!(gpu_2mp.max_tracked_age, 6);
+        assert!(gpu_2mp.immediate_rescan_on_near_edge);
+
+        // GPU active at > 4 MP (4080x3060): never clip ext_roi, tracked corridor with 10-frame refresh + immediate near-edge rescan.
+        let gpu_12mp = CorridorPolicy::for_frame(4080, 3060, true);
+        assert!(!gpu_12mp.clip_ext_roi_to_corridor);
+        assert_eq!(gpu_12mp.max_tracked_age, 10);
+        assert!(gpu_12mp.immediate_rescan_on_near_edge);
+
+        // Pure CPU mode: preserve conservative 12 / 24 frame corridor tracking.
+        let cpu_2mp = CorridorPolicy::for_frame(1920, 1440, false);
+        assert!(cpu_2mp.clip_ext_roi_to_corridor);
+        assert_eq!(cpu_2mp.max_tracked_age, 12);
+        assert!(!cpu_2mp.immediate_rescan_on_near_edge);
+
+        let cpu_12mp = CorridorPolicy::for_frame(4080, 3060, false);
+        assert!(cpu_12mp.clip_ext_roi_to_corridor);
+        assert_eq!(cpu_12mp.max_tracked_age, 24);
+        assert!(!cpu_12mp.immediate_rescan_on_near_edge);
+
+        // End-to-end 3D Scan Box non-clipping check: ext_roi spans [80..560]. Frame 1 has a stripe
+        // on the left face (x=140); frame 2 steps onto a protruding right face (x=460) outside any
+        // narrow left-face corridor. Under GPU policy (`!clip_ext_roi_to_corridor`), scanning the
+        // full `ext_roi` detects the stepped right face immediately with zero blind frames!
+        let (w, h) = (640usize, 480usize);
+        let ext_roi = Roi { y0: 40, spans: vec![(80, 560); 400] };
+        let frame2 = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (60..=220).contains(&y) {
+                let d = (x as f64 - 140.3).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (221..=420).contains(&y) {
+                let d = (x as f64 - 460.4).abs();
+                if d < 5.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [65.0, 68.0, 66.0];
+            let laser = [255.0, 20.0, 30.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let policy = CorridorPolicy::for_frame(w, h, true);
+        assert!(!policy.clip_ext_roi_to_corridor);
+        let mut det = LaserDetector::default();
+        let mut out = Vec::new();
+        assert!(det.detect(&frame2.frame(), &ext_roi, &LaserParams::default(), &mut out));
+        let left_face = out.iter().filter(|pt| (pt[0] - 140.3).abs() < 1.5).count();
+        let stepped_right_face = out.iter().filter(|pt| (pt[0] - 460.4).abs() < 1.5).count();
+        assert!(left_face >= 140, "left face missing (got {left_face})");
+        assert!(stepped_right_face >= 170, "stepped right face blinded inside ext_roi (got {stepped_right_face})");
+    }
+
+    #[test]
+    fn oblique_baseline_recovers_overlapped_foreground_box_with_shadow_and_in_3d_box_roi() {
+        // Reproduces exact Fold5 oblique-baseline geometry (lateral laser offset Y_L != 0):
+        //   - Background wall behind box: rows 455..=798 at x = 1100.3
+        //   - Foreground cardboard box:   rows 541..=733 at x = 952.4 (100% inside wall's rows!)
+        //   - Oblique shadow gap on wall: rows 799..=1075 (empty, shifted +258..342 px right)
+        //   - Right background wall:      rows 1076..=1224 at x = 1138.2
+        // Previously 1-D Viterbi picked only the longer background wall and deleted 100% of the box.
+        let (w, h) = (1920usize, 1440usize);
+        let img = TestImage::new(w, h, |x, y| {
+            let mut k = 0.0f64;
+            if (455..=798).contains(&y) {
+                let d = (x as f64 - 1100.3).abs();
+                if d < 10.0 {
+                    k = k.max((-d * d / (2.0 * 1.8 * 1.8)).exp() * 0.85);
+                }
+            }
+            if (541..=733).contains(&y) {
+                let d = (x as f64 - 952.4).abs();
+                if d < 10.0 {
+                    k = k.max((-d * d / (2.0 * 1.6 * 1.6)).exp());
+                }
+            }
+            if (1076..=1224).contains(&y) {
+                let d = (x as f64 - 1138.2).abs();
+                if d < 10.0 {
+                    k = k.max((-d * d / (2.0 * 1.8 * 1.8)).exp() * 0.80);
+                }
+            }
+            let bg = [42.0, 36.0, 24.0];
+            let laser = [85.0, 248.0, 220.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let p = LaserParams { color: LaserColor::Green, ..LaserParams::default() };
+        let full_roi = Roi::full(w, h);
+
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_cpu = Vec::new();
+        assert!(cpu.detect(&img.frame(), &full_roi, &p, &mut out_cpu));
+        let box_pts = out_cpu.iter().filter(|pt| pt[1] >= 541.0 && pt[1] <= 733.0 && (pt[0] - 952.4).abs() < 2.0).count();
+        let wall_l = out_cpu.iter().filter(|pt| pt[1] >= 455.0 && pt[1] <= 798.0 && (pt[0] - 1100.3).abs() < 2.0).count();
+        let wall_r = out_cpu.iter().filter(|pt| pt[1] >= 1076.0 && pt[1] <= 1224.0 && (pt[0] - 1138.2).abs() < 2.0).count();
+        assert!(box_pts >= 180, "overlapped foreground box must be recovered (got {box_pts}/193)");
+        assert!(wall_l >= 330, "background wall behind box must stay intact (got {wall_l}/344)");
+        assert!(wall_r >= 135, "right wall past shadow must stay intact (got {wall_r}/149)");
+
+        // GPU parity check on the exact same scene.
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_gpu = Vec::new();
+        let ok_gpu = gpu.detect(&img.frame(), &full_roi, &p, &mut out_gpu);
+        if gpu.stats.gpu_used {
+            assert!(ok_gpu);
+            assert_eq!(out_cpu.len(), out_gpu.len(), "CPU/GPU multi-surface point count must match");
+        }
+
+        // Tight cropped 3D Scan Box ROI around the foreground box (`y = 495..780`), which crops
+        // the shadow gap `[799..1075]` completely outside the ROI: Criterion D must still recover
+        // the crisp foreground box!
+        let box_roi = Roi { y0: 495, spans: vec![(800, 1250); 285] };
+        let mut out_crop = Vec::new();
+        assert!(cpu.detect(&img.frame(), &box_roi, &p, &mut out_crop));
+        let crop_box_pts = out_crop.iter().filter(|pt| pt[1] >= 541.0 && pt[1] <= 733.0 && (pt[0] - 952.4).abs() < 2.0).count();
+        assert!(crop_box_pts >= 180, "foreground box inside tight 3D Scan Box ROI must be recovered (got {crop_box_pts}/193)");
+
+        // Wide foreground box (Criterion A: partially overlapped on left rows 150..220, unoverlapped
+        // on right rows 221..310): must recover 100% of the box including its overlapped left half!
+        let wide_img = TestImage::new(640, 480, |x, y| {
+            let mut k = 0.0f64;
+            if (20..=220).contains(&y) {
+                let d = (x as f64 - 280.3).abs();
+                if d < 6.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (150..=310).contains(&y) {
+                let d = (x as f64 - 190.6).abs();
+                if d < 6.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            if (381..=460).contains(&y) {
+                let d = (x as f64 - 280.3).abs();
+                if d < 6.0 { k = k.max((-d * d / (2.0 * 1.3 * 1.3)).exp()); }
+            }
+            let bg = [55.0, 58.0, 56.0];
+            let laser = [255.0, 20.0, 30.0];
+            [0, 1, 2].map(|i| (bg[i] * (1.0 - k) + laser[i] * k).round() as u8)
+        });
+        let mut out_wide = Vec::new();
+        assert!(cpu.detect(&wide_img.frame(), &Roi::full(640, 480), &LaserParams::default(), &mut out_wide));
+        let wide_left_ov = out_wide.iter().filter(|pt| pt[1] >= 150.0 && pt[1] <= 220.0 && (pt[0] - 190.6).abs() < 1.5).count();
+        let wide_right = out_wide.iter().filter(|pt| pt[1] > 220.0 && pt[1] <= 310.0 && (pt[0] - 190.6).abs() < 1.5).count();
+        assert!(wide_left_ov >= 65, "wide box's overlapped left half must not be chopped (got {wide_left_ov}/71)");
+        assert!(wide_right >= 85, "wide box's unoverlapped right half missing (got {wide_right}/90)");
     }
 }

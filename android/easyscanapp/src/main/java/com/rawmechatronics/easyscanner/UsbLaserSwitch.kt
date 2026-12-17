@@ -50,7 +50,14 @@ class UsbLaserSwitch(
     private val usbManager: UsbManager? =
         context.getSystemService(Context.USB_SERVICE) as? UsbManager
     private val io = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "usb-laser-io").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("usb-laser-io", 0)
+                }
+            }
+            r.run()
+        }, "usb-laser-io").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
     private var receiverRegistered = false
@@ -597,5 +604,14 @@ class UsbLaserSwitch(
             }
             return null
         }
+
+        /**
+         * Returns `true` when laser stripe searching should be automatically paused because the
+         * USB laser switch is physically connected (`!= DISCONNECTED`) and currently not `ON`.
+         * When unplugged (`DISCONNECTED`), normal `laser_enabled` behaviour is preserved so the
+         * user is never trapped with laser search disabled behind a hidden USB switch button.
+         */
+        fun shouldAutoPauseLaserSearch(autoPauseEnabled: Boolean, state: State?): Boolean =
+            autoPauseEnabled && state != null && state != State.DISCONNECTED && state != State.ON
     }
 }

@@ -1694,7 +1694,8 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveStereo(
     JNIEnv* env, jclass,
     jlong handle,
     jdoubleArray wideGuess4Arr,
-    jdoubleArray uwGuess4Arr
+    jdoubleArray uwGuess4Arr,
+    jdouble fixedBaselineMeters
 ) {
     try {
         if (handle == 0) return env->NewStringUTF("{\"ok\":false,\"error\":\"null handle\"}");
@@ -1945,6 +1946,16 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveStereo(
                     << "{\"ok\":false,\"error\":\"Implausible stereo baseline (" << (baselineM * 1000.0)
                     << " mm, angle " << relAngleDeg << " deg)\"}";
                 return env->NewStringUTF(err.str().c_str());
+            }
+            // Pin Euclidean stereo gap to the fixed physical Camera2 hardware distance when provided,
+            // preserving calibrated relative rotation R and unit epipolar direction t / ||t||.
+            if (std::isfinite(fixedBaselineMeters) && fixedBaselineMeters >= 0.003 &&
+                fixedBaselineMeters <= 0.25 && baselineM > 1e-6) {
+                const double rawBaselineMm = baselineM * 1000.0;
+                t_uw_wide *= (fixedBaselineMeters / baselineM);
+                baselineM = t_uw_wide.norm();
+                LOGI("Stereo baseline pinned to fixed hardware gap: %.2f mm (raw ChArUco solve %.2f mm)",
+                     baselineM * 1000.0, rawBaselineMm);
             }
             stereoOk = true;
         }

@@ -1,25 +1,40 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <Eigen/Dense>
+#include <Eigen/Sparse>
+#include <Eigen/SparseCholesky>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifndef GLOBAL_RACO_BA_NO_POSELIB
 #include <PoseLib/robust.h>
 #endif
 
-#if defined(__ANDROID__) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+#include "vk_compute_hub.h"
+#endif
+
+#if defined(__ANDROID__) && !defined(GLOBAL_RACO_BA_HOST_TEST) && !defined(VIO_LOOP_HOST_TEST)
 #include <android/log.h>
 #define GBALOG(...) __android_log_print(ANDROID_LOG_INFO, "GlobalRacoBa", __VA_ARGS__)
 #define GBALOGW(...) __android_log_print(ANDROID_LOG_WARN, "GlobalRacoBa", __VA_ARGS__)
@@ -50,9 +65,9 @@ namespace supervins {
 class OfflineGlobalRacoBa {
 public:
   static constexpr int kDescDim = 64;
-  static constexpr int kMaxBaKfs = 120;
-  static constexpr int kMaxPairs = 750;
-  static constexpr int kMaxBaPoints = 8000;
+  static constexpr int kMaxBaKfs = 400;
+  static constexpr int kMaxPairs = 2500;
+  static constexpr int kMaxBaPoints = 20000;
   // Minimum multi-view geometric quality required before locking a BA landmark as a fixed 3D
   // anchor in PersistentVioMap / VioLoopCloser (prunes noisy 2-view / low-parallax depth tails).
   static constexpr int kLockMinObs = 3;
@@ -62,6 +77,11 @@ public:
   static constexpr int kPatchRadius = 7;
   static constexpr int kPatchSize = 2 * kPatchRadius + 1;      // 15
   static constexpr int kPatchArea = kPatchSize * kPatchSize;   // 225
+  // Sparse 21x21 bilinear-centered Wide (1920x1440, 3x scale) patches for sub-pixel Wide BA factors.
+  static constexpr int kWidePatchRadius = 10;
+  static constexpr int kWidePatchSize = 2 * kWidePatchRadius + 1;        // 21
+  static constexpr int kWidePatchArea = kWidePatchSize * kWidePatchSize; // 441
+  static constexpr int kMaxWideBaPoints = 16000;
 
   struct Camera {
     double fx = 432.0;
@@ -74,6 +94,16 @@ public:
     double k2 = 0.0;
     double p1 = 0.0;
     double p2 = 0.0;
+
+    /// Returns per-frame focus-breathing / VCM principal-point corrected intrinsics.
+    Camera withFocusCorrection(double fx_sc, double fy_sc, double dcx, double dcy) const {
+      Camera c = *this;
+      if (std::isfinite(fx_sc) && fx_sc >= 0.90 && fx_sc <= 1.10) c.fx *= fx_sc;
+      if (std::isfinite(fy_sc) && fy_sc >= 0.90 && fy_sc <= 1.10) c.fy *= fy_sc;
+      if (std::isfinite(dcx) && std::fabs(dcx) <= 20.0) c.cx += dcx;
+      if (std::isfinite(dcy) && std::fabs(dcy) <= 20.0) c.cy += dcy;
+      return c;
+    }
 
     /// Exact iterative Brown-Conrady undistortion (matches supervins::CameraModel::undistort).
     Eigen::Vector2d undistort(double u, double v) const {
@@ -153,10 +183,11 @@ public:
     bool roi_active = false;
 
     int n_kp = 0;
+    int desc_dim = kDescDim;      // 64 for live XFeat; 128 for offline FP16 ALIKED
     std::vector<float> kp;        // 2 * n_kp (640x480 px)
     std::vector<float> un;        // 2 * n_kp (undistorted normalized ray x/z, y/z)
     std::vector<float> cov;       // 3 * n_kp (RaCo sxx, sxy, syy in 640x480 px^2; optional)
-    std::vector<float> desc;      // 64 * n_kp (L2-normalized 64-D XFeat)
+    std::vector<float> desc;      // desc_dim * n_kp (L2-normalized 64-D XFeat or 128-D ALIKED)
     std::vector<uint8_t> in_roi;
     std::vector<uint8_t> has_3d;
     std::vector<Eigen::Vector3f> p3d_cam;
@@ -164,12 +195,38 @@ public:
     float patch_scale = 0.0f;     // patch_px / cam_px (e.g. 1.5 for 960x720 patches vs 640x480 cam)
     std::vector<uint8_t> patches; // kPatchArea * n_kp bilinear-centered grayscale patches (optional)
     std::vector<uint8_t> patch_valid; // n_kp flags (1 if full 15x15 patch was strictly inside frame)
+    // Optional sparse 21x21 Wide (cam1, e.g. 1920x1440) patches + exact per-KF async cam0->cam1 rig.
+    bool has_wide = false;
+    Eigen::Matrix3d wide_R_10 = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d wide_t_10 = Eigen::Vector3d::Zero();
+    float wide_fx_sc = 1.0f;
+    float wide_fy_sc = 1.0f;
+    float wide_dcx = 0.0f;
+    float wide_dcy = 0.0f;
+    float wide_patch_scale = 0.0f;       // e.g. 3.0 for 1920x1440 vs 640x480 canonical cam1
+    std::vector<int16_t> wide_patch_idx; // n_kp (-1 if absent, else 0..N_wp-1 into packed wide arrays)
+    std::vector<float> wide_seed_uv;     // 2 * N_wp canonical 640x480 (u1, v1) patch centers
+    std::vector<uint8_t> wide_patches;   // kWidePatchArea * N_wp bilinear-centered grayscale patches
     float global_desc[kDescDim] = {};
+    std::vector<float> global_desc_vec; // optional arbitrary-dim (e.g. 128-D ALIKED) global descriptor
+
+    // Full-resolution grayscale Y8 luma images (zero-copy shared_ptr; optional fallback to 15x15/21x21 patches)
+    std::shared_ptr<const std::vector<uint8_t>> uw_luma;
+    int uw_luma_w = 0;
+    int uw_luma_h = 0;
+    float uw_luma_scale = 0.0f;
+
+    std::shared_ptr<const std::vector<uint8_t>> wide_luma;
+    int wide_luma_w = 0;
+    int wide_luma_h = 0;
+    float wide_luma_scale = 0.0f;
   };
 
   struct OptPointObs {
     int kf_orig = -1; // index into Snapshot::kfs
-    int kp = -1;      // keypoint index inside that keyframe
+    int kp = -1;      // keypoint index inside working keyframe (-1 if projected from Wide)
+    float u = -1.0f;  // canonical 640x480 UW x coordinate (valid even after offline re-extraction)
+    float v = -1.0f;  // canonical 640x480 UW y coordinate
   };
 
   /// Multi-view bundle-adjusted 3D object landmark exported by `solve()`.
@@ -183,6 +240,7 @@ public:
     };
     uint8_t num_views = 0;
     float desc[kDescDim] = {};
+    bool has_xfeat_desc = true; // false in offline 128-D ALIKED mode until stamped with 64-D XFeat
     float cov_xx = 1.0f;
     float cov_xy = 0.0f;
     float cov_yy = 1.0f;
@@ -210,24 +268,41 @@ public:
   }
 
   struct Snapshot {
+    using Kf = Keyframe;
     Camera cam;
+    Camera cam1;
+    bool has_cam1 = false;
     std::vector<Keyframe> kfs;
     std::vector<LiveDriftKnot> live_drift_log;
   };
 
-  /// Match callback signature (matches `sp_loop_lightglue_match` / `sp_lightglue_match`).
+  /// Match callback signature (matches `sp_loop_lightglue_match` / offline FP16 `LightGlue+`).
   /// Returns number of matched pairs written to `out_pairs` as `[a0, b0, a1, b1, ...]`.
   using MatchFn = std::function<int(
       const float* kp0, const float* desc0, int n0,
       const float* kp1, const float* desc1, int n1,
       int* out_pairs, int max_pairs)>;
 
+  /// Optional offline per-keyframe re-extractor (e.g., high-res FP16 RaCo + 128-D ALIKED).
+  /// Populates a cloned working Keyframe `dst` from `src` (never mutating the input Snapshot).
+  using OfflineExtractFn = std::function<bool(const Keyframe& src, const Camera& cam, Keyframe& dst)>;
+
+  /// Optional full-scan laser depth tagger invoked immediately after Pass-1 visual BA completes,
+  /// populating `io_laser_z[kf][kp]` (camera-frame metres; 0 if unavailable) for ALL keypoints
+  /// using the drift-free Pass-1 6-DoF poses before Pass-2 Schur LM polish.
+  using PostPass1LaserDepthFn = std::function<void(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam,
+      const std::vector<Eigen::Matrix3d>& R_cw_p1,
+      const std::vector<Eigen::Vector3d>& t_cw_p1,
+      std::vector<std::vector<float>>& io_laser_z)>;
+
   struct Options {
     int max_kfs = kMaxBaKfs;
     int max_pairs = kMaxPairs;
     int max_points = kMaxBaPoints;
-    int pass1_iters = 12;
-    int pass2_iters = 12;
+    int pass1_iters = 16;
+    int pass2_iters = 20;
     double pass1_huber_px = 3.0;
     double pass2_huber_px = 1.2;
     double ransac_epi_px = 2.5;
@@ -246,13 +321,37 @@ public:
     bool use_aniso_cov = true;
     bool use_laser_depth = true;
     bool use_patch_refine = true;             // Multi-view 960x720 photometric patch alignment before Pass 2
-    double laser_depth_sigma_min_m = 0.005;  // 5 mm floor for calibrated laser metric depth
-    double laser_depth_sigma_rel = 0.015;    // 1.5% relative laser depth sigma
+    bool use_wide_patch_ba = true;            // Multi-view 1920x1440 Wide photometric factors in Pass 2
+    double wide_obs_weight = 1.50;            // Residual scale in canonical 640x480 cam1 px (~2x angular leverage vs UW 960x720)
+    double laser_depth_sigma_min_m = 0.005;   // 5 mm floor for calibrated laser metric depth
+    double laser_depth_sigma_rel = 0.015;     // 1.5% relative laser depth sigma
+    // Phase 1 desktop-grade full-frame parallel workstation BA options:
+    bool use_hybrid_cpu_gpu_matcher = true;
+    int max_lg_fallback_pairs = 240;
+    bool enable_full_img_zncc_completion = true;
+    bool include_wide_points_in_output = true;
+    int max_ba_points = kMaxBaPoints;
+    int max_wide_ba_points = kMaxWideBaPoints;
+    // Solver concurrency & sparse Schur threshold (0 = auto min(5, hw_threads), M > 64 -> SimplicialLDLT):
+    int ba_num_threads = 0;
+    int sparse_schur_min_kfs = 65;
+    // Offline FP16 RaCo (1024-2048 kp) + ALIKED (128-D) + LightGlue+ upgrade options:
+    OfflineExtractFn offline_extract_fn = nullptr;
+    PostPass1LaserDepthFn post_pass1_laser_depth_fn = nullptr;
+    int max_lg_upgrade_pairs = 0;          // When > 0, also upgrade weak/loop MNN pairs with LightGlue+
+    int lg_upgrade_inlier_thresh = 180;    // Upgrade verified pairs with fewer inliers than this
+    std::string offline_backend_label;
   };
 
   struct Result {
     bool accepted = false;
     std::string reject_reason;
+    bool used_offline_fp16 = false;
+    std::string offline_backend;
+    double reextract_ms = 0.0;
+    int offline_kfs_reextracted = 0;
+    int offline_avg_kp = 0;
+    int lg_upgraded_pairs = 0;
     int kfs_total = 0;
     int kfs_used = 0;
     int fixed_anchors = 0;
@@ -265,14 +364,25 @@ public:
     int laser_depth_terms = 0;
     int patch_tracks_refined = 0;
     int patch_obs_refined = 0;
+    int uw_obs_completed = 0;
+    int wide_tracks_added = 0;
+    int wide_obs_added = 0;
+    int wide_points_exported = 0;
+    bool used_gpu_mnn = false;
+    bool used_gpu_zncc = false;
+    int lg_fallback_calls = 0;
     double init_rms_px = 0.0;
     double final_rms_px = 0.0;
+    double wide_final_rms_px = 0.0;           // Final Wide reprojection RMS in native patch px (e.g. 1920x1440)
     double scale_ratio = 1.0;
     double max_shift_mm = 0.0;
     double max_rot_deg = 0.0;
     double max_grav_delta_deg = 0.0;
+    double mnn_ms = 0.0;
+    double lg_ms = 0.0;
     double match_ms = 0.0;
     double patch_ms = 0.0;
+    double wide_patch_ms = 0.0;
     double ba_ms = 0.0;
     double total_ms = 0.0;
     // Packed 8 doubles per knot: [ts, qw, qx, qy, qz, dtx, dty, dtz]
@@ -378,27 +488,60 @@ public:
     return std::isfinite(W00) && std::isfinite(W01) && std::isfinite(W11);
   }
 
-  /// Pure C++ 64-D L2-normalized Mutual Nearest Neighbor fallback matcher (used if HTP LighterGlue
-  /// is unavailable or in host unit tests without TFLite).
-  static int matchMnn64(
+  /// Fast D-dimensional L2-normalized dot product (ARM64 NEON FMA + scalar fallback).
+  template <int D>
+  static inline float dotDFast(const float* a, const float* b) {
+    static_assert((D % 8) == 0, "Descriptor dimension must be a multiple of 8");
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    for (int c = 0; c < D; c += 8) {
+      s0 = vfmaq_f32(s0, vld1q_f32(a + c), vld1q_f32(b + c));
+      s1 = vfmaq_f32(s1, vld1q_f32(a + c + 4), vld1q_f32(b + c + 4));
+    }
+    return vaddvq_f32(vaddq_f32(s0, s1));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int c = 0; c < D; c += 4) {
+      s0 += a[c + 0] * b[c + 0];
+      s1 += a[c + 1] * b[c + 1];
+      s2 += a[c + 2] * b[c + 2];
+      s3 += a[c + 3] * b[c + 3];
+    }
+    return (s0 + s1) + (s2 + s3);
+#endif
+  }
+
+  static inline float dot64Fast(const float* a, const float* b) {
+    return dotDFast<64>(a, b);
+  }
+
+  static inline float dot128Fast(const float* a, const float* b) {
+    return dotDFast<128>(a, b);
+  }
+
+  /// ARM64 NEON-accelerated D-dimensional L2-normalized Mutual Nearest Neighbor matcher with
+  /// symmetric cosine-distance Lowe ratio test + 4-way unrolled scalar fallback.
+  template <int D>
+  static int matchMnnD(
       const float* desc0, int n0,
       const float* desc1, int n1,
       int* out_pairs, int max_pairs,
       float min_dot = 0.78f, float max_ratio = 0.90f) {
     if (!desc0 || !desc1 || !out_pairs || n0 <= 0 || n1 <= 0 || max_pairs <= 0) return 0;
+    const float ratio2 = max_ratio * max_ratio;
     std::vector<int> best01((size_t)n0, -1);
-    std::vector<float> best01_d((size_t)n0, -1.0f);
+    std::vector<float> best01_d((size_t)n0, -2.0f);
     std::vector<int> best10((size_t)n1, -1);
-    std::vector<float> best10_d((size_t)n1, -1.0f);
+    std::vector<float> best10_d1((size_t)n1, -2.0f);
+    std::vector<float> best10_d2((size_t)n1, -2.0f);
 
     for (int i = 0; i < n0; ++i) {
-      const float* a = desc0 + (size_t)i * kDescDim;
+      const float* a = desc0 + (size_t)i * D;
       int b1 = -1;
       float d1 = -2.0f, d2 = -2.0f;
-      for (int j = 0; j < n1; ++j) {
-        const float* b = desc1 + (size_t)j * kDescDim;
-        float dot = 0.0f;
-        for (int c = 0; c < kDescDim; ++c) dot += a[c] * b[c];
+
+      auto updatePair = [&](int j, float dot) {
         if (dot > d1) {
           d2 = d1;
           d1 = dot;
@@ -406,16 +549,60 @@ public:
         } else if (dot > d2) {
           d2 = dot;
         }
-        if (dot > best10_d[j]) {
-          best10_d[j] = dot;
+        if (dot > best10_d1[j]) {
+          best10_d2[j] = best10_d1[j];
+          best10_d1[j] = dot;
           best10[j] = i;
+        } else if (dot > best10_d2[j]) {
+          best10_d2[j] = dot;
         }
+      };
+
+      int j = 0;
+      for (; j + 3 < n1; j += 4) {
+        const float* b0_p = desc1 + (size_t)(j + 0) * D;
+        const float* b1_p = desc1 + (size_t)(j + 1) * D;
+        const float* b2_p = desc1 + (size_t)(j + 2) * D;
+        const float* b3_p = desc1 + (size_t)(j + 3) * D;
+#if defined(__aarch64__)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        float32x4_t acc2 = vdupq_n_f32(0.0f);
+        float32x4_t acc3 = vdupq_n_f32(0.0f);
+        for (int c = 0; c < D; c += 4) {
+          const float32x4_t va = vld1q_f32(a + c);
+          acc0 = vfmaq_f32(acc0, va, vld1q_f32(b0_p + c));
+          acc1 = vfmaq_f32(acc1, va, vld1q_f32(b1_p + c));
+          acc2 = vfmaq_f32(acc2, va, vld1q_f32(b2_p + c));
+          acc3 = vfmaq_f32(acc3, va, vld1q_f32(b3_p + c));
+        }
+        const float dots[4] = {
+            vaddvq_f32(acc0), vaddvq_f32(acc1), vaddvq_f32(acc2), vaddvq_f32(acc3)};
+#else
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int c = 0; c < D; ++c) {
+          const float va = a[c];
+          acc0 += va * b0_p[c];
+          acc1 += va * b1_p[c];
+          acc2 += va * b2_p[c];
+          acc3 += va * b3_p[c];
+        }
+        const float dots[4] = {acc0, acc1, acc2, acc3};
+#endif
+        updatePair(j + 0, dots[0]);
+        updatePair(j + 1, dots[1]);
+        updatePair(j + 2, dots[2]);
+        updatePair(j + 3, dots[3]);
       }
-      if (b1 >= 0 && d1 >= min_dot) {
-        // Cosine distance ratio test: (1 - d1) <= ratio^2 * (1 - d2)
+      for (; j < n1; ++j) {
+        const float* bp = desc1 + (size_t)j * D;
+        updatePair(j, dotDFast<D>(a, bp));
+      }
+
+      if (b1 >= 0 && std::isfinite(d1) && d1 >= min_dot) {
         const float dist1 = std::max(0.0f, 1.0f - d1);
         const float dist2 = std::max(1e-6f, 1.0f - d2);
-        if (dist1 <= max_ratio * max_ratio * dist2) {
+        if (dist1 <= ratio2 * dist2) {
           best01[i] = b1;
           best01_d[i] = d1;
         }
@@ -425,13 +612,35 @@ public:
     int cnt = 0;
     for (int i = 0; i < n0 && cnt < max_pairs; ++i) {
       const int j = best01[i];
-      if (j >= 0 && best10[j] == i) {
-        out_pairs[cnt * 2 + 0] = i;
-        out_pairs[cnt * 2 + 1] = j;
-        ++cnt;
-      }
+      if (j < 0 || best10[j] != i) continue;
+      // Symmetric reverse cosine-distance Lowe ratio test rejects repetitive features.
+      const float rd1 = best10_d1[j];
+      const float rd2 = best10_d2[j];
+      if (!std::isfinite(rd1) || rd1 < min_dot) continue;
+      const float rdist1 = std::max(0.0f, 1.0f - rd1);
+      const float rdist2 = std::max(1e-6f, 1.0f - rd2);
+      if (rdist1 > ratio2 * rdist2) continue;
+      out_pairs[cnt * 2 + 0] = i;
+      out_pairs[cnt * 2 + 1] = j;
+      ++cnt;
     }
     return cnt;
+  }
+
+  static int matchMnn64(
+      const float* desc0, int n0,
+      const float* desc1, int n1,
+      int* out_pairs, int max_pairs,
+      float min_dot = 0.78f, float max_ratio = 0.90f) {
+    return matchMnnD<64>(desc0, n0, desc1, n1, out_pairs, max_pairs, min_dot, max_ratio);
+  }
+
+  static int matchMnn128(
+      const float* desc0, int n0,
+      const float* desc1, int n1,
+      int* out_pairs, int max_pairs,
+      float min_dot = 0.72f, float max_ratio = 0.90f) {
+    return matchMnnD<128>(desc0, n0, desc1, n1, out_pairs, max_pairs, min_dot, max_ratio);
   }
 
   /// Precomputed 37-pixel rotationally symmetric circular ZNCC template (dx^2 + dy^2 <= 10)
@@ -695,6 +904,655 @@ public:
     return best_zncc >= 0.82 && best_delta.norm() <= 2.0;
   }
 
+  /// Bilinear sample on a general P x P patch (valid domain [0, P-1] x [0, P-1]).
+  static bool samplePatchBilinearN(const uint8_t* patch, int P, double x, double y, double& out) {
+    if (!patch || P < 9 || !std::isfinite(x) || !std::isfinite(y) ||
+        x < 0.0 || y < 0.0 || x > double(P - 1) || y > double(P - 1)) {
+      return false;
+    }
+    const int ix = std::min(static_cast<int>(std::floor(x)), P - 2);
+    const int iy = std::min(static_cast<int>(std::floor(y)), P - 2);
+    const double fx = x - double(ix);
+    const double fy = y - double(iy);
+    const uint8_t* r0 = patch + iy * P + ix;
+    const uint8_t* r1 = r0 + P;
+    const double v0 = (1.0 - fx) * double(r0[0]) + fx * double(r0[1]);
+    const double v1 = (1.0 - fx) * double(r1[0]) + fx * double(r1[1]);
+    out = (1.0 - fy) * v0 + fy * v1;
+    return true;
+  }
+
+  /// Builds a contrast- and 2D-cornerness-gated circular ZNCC template centered at arbitrary
+  /// sub-pixel `(cx, cy)` inside a P x P grayscale patch.
+  static bool buildPatchTemplateAt(const uint8_t* patch, int P, double cx, double cy, PatchTemplate& out) {
+    if (!patch || P < 11 || !std::isfinite(cx) || !std::isfinite(cy) ||
+        cx < 4.0 || cx > double(P - 5) || cy < 4.0 || cy > double(P - 5)) {
+      return false;
+    }
+    const int8_t* kDx = patchTplDx();
+    const int8_t* kDy = patchTplDy();
+    double T[kPatchTplN];
+    double Tx[kPatchTplN];
+    double Ty[kPatchTplN];
+    double sum_T = 0.0;
+    double sum_Tx = 0.0;
+    double sum_Ty = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      const double px = cx + double(kDx[k]);
+      const double py = cy + double(kDy[k]);
+      double v = 0.0, vx_p = 0.0, vx_m = 0.0, vy_p = 0.0, vy_m = 0.0;
+      if (!samplePatchBilinearN(patch, P, px, py, v) ||
+          !samplePatchBilinearN(patch, P, px + 1.0, py, vx_p) ||
+          !samplePatchBilinearN(patch, P, px - 1.0, py, vx_m) ||
+          !samplePatchBilinearN(patch, P, px, py + 1.0, vy_p) ||
+          !samplePatchBilinearN(patch, P, px, py - 1.0, vy_m)) {
+        return false;
+      }
+      const double vx = 0.5 * (vx_p - vx_m);
+      const double vy = 0.5 * (vy_p - vy_m);
+      T[k] = v;
+      Tx[k] = vx;
+      Ty[k] = vy;
+      sum_T += v;
+      sum_Tx += vx;
+      sum_Ty += vy;
+    }
+    const double inv_n = 1.0 / double(kPatchTplN);
+    const double mean_T = sum_T * inv_n;
+    double norm2_T = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      const double d = T[k] - mean_T;
+      norm2_T += d * d;
+    }
+    const double std_T = std::sqrt(norm2_T * inv_n);
+    if (!std::isfinite(std_T) || std_T < 6.0) return false;
+    const double inv_norm_T = 1.0 / std::sqrt(norm2_T);
+
+    const double mean_Tx = sum_Tx * inv_n;
+    const double mean_Ty = sum_Ty * inv_n;
+    double dot_x = 0.0;
+    double dot_y = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      out.T0[k] = (T[k] - mean_T) * inv_norm_T;
+      out.gx[k] = (Tx[k] - mean_Tx) * inv_norm_T;
+      out.gy[k] = (Ty[k] - mean_Ty) * inv_norm_T;
+      dot_x += out.gx[k] * out.T0[k];
+      dot_y += out.gy[k] * out.T0[k];
+    }
+    double h00 = 0.0, h01 = 0.0, h11 = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      out.gx[k] -= dot_x * out.T0[k];
+      out.gy[k] -= dot_y * out.T0[k];
+      h00 += out.gx[k] * out.gx[k];
+      h01 += out.gx[k] * out.gy[k];
+      h11 += out.gy[k] * out.gy[k];
+    }
+    const double tr = h00 + h11;
+    const double diff = h00 - h11;
+    const double disc = std::hypot(diff, 2.0 * h01);
+    const double lam_max = 0.5 * (tr + disc);
+    const double lam_min = 0.5 * (tr - disc);
+    if (!std::isfinite(lam_min) || !std::isfinite(lam_max) ||
+        lam_min < 0.005 || lam_max > 25.0 * lam_min) {
+      return false;
+    }
+    const double det = h00 * h11 - h01 * h01;
+    if (!std::isfinite(det) || det <= 1e-12) return false;
+    out.H_inv(0, 0) = h11 / det;
+    out.H_inv(0, 1) = -h01 / det;
+    out.H_inv(1, 0) = -h01 / det;
+    out.H_inv(1, 1) = h00 / det;
+    out.lam_min = lam_min;
+    out.lam_max = lam_max;
+    out.std_dev = std_T;
+    return out.H_inv.allFinite();
+  }
+
+  /// Inverse-compositional ZNCC Gauss-Newton alignment on a general P x P patch starting at
+  /// `init_center` under local 2x2 affine warp `A` (`q_ref -> p_tgt = center + A * q_ref`).
+  static bool alignPatchPairZnccAt(
+      const PatchTemplate& tpl,
+      const uint8_t* tgt_patch,
+      int P,
+      const Eigen::Matrix2d& A,
+      const Eigen::Vector2d& init_center,
+      double max_shift_px,
+      double min_zncc,
+      Eigen::Vector2d& out_center,
+      double& out_zncc,
+      double& out_zncc0) {
+    out_center = init_center;
+    out_zncc = -1.0;
+    out_zncc0 = -1.0;
+    if (!tgt_patch || P < 11 || !A.allFinite() || !init_center.allFinite()) return false;
+
+    const int8_t* kDx = patchTplDx();
+    const int8_t* kDy = patchTplDy();
+    const double a00 = A(0, 0), a01 = A(0, 1);
+    const double a10 = A(1, 0), a11 = A(1, 1);
+
+    auto evalAt = [&](const Eigen::Vector2d& delta, double W0[kPatchTplN], double& zncc_out) -> bool {
+      double W[kPatchTplN];
+      double sum_W = 0.0;
+      const double cx0 = init_center.x() + delta.x();
+      const double cy0 = init_center.y() + delta.y();
+      for (int k = 0; k < kPatchTplN; ++k) {
+        const double qx = double(kDx[k]);
+        const double qy = double(kDy[k]);
+        double val = 0.0;
+        if (!samplePatchBilinearN(tgt_patch, P, cx0 + a00 * qx + a01 * qy, cy0 + a10 * qx + a11 * qy, val)) {
+          return false;
+        }
+        W[k] = val;
+        sum_W += val;
+      }
+      const double inv_n = 1.0 / double(kPatchTplN);
+      const double mean_W = sum_W * inv_n;
+      double norm2_W = 0.0;
+      for (int k = 0; k < kPatchTplN; ++k) {
+        const double d = W[k] - mean_W;
+        norm2_W += d * d;
+      }
+      if (!std::isfinite(norm2_W) || norm2_W < double(kPatchTplN) * 16.0) return false;
+      const double inv_norm_W = 1.0 / std::sqrt(norm2_W);
+      double dot = 0.0;
+      for (int k = 0; k < kPatchTplN; ++k) {
+        W0[k] = (W[k] - mean_W) * inv_norm_W;
+        dot += W0[k] * tpl.T0[k];
+      }
+      if (!std::isfinite(dot)) return false;
+      zncc_out = dot;
+      return true;
+    };
+
+    double cur_W0[kPatchTplN];
+    double zncc0 = -1.0;
+    bool have_cur = evalAt(Eigen::Vector2d::Zero(), cur_W0, zncc0);
+    if (!have_cur && max_shift_px < 2.5) return false;
+
+    Eigen::Vector2d cur_delta = Eigen::Vector2d::Zero();
+    double cur_zncc = have_cur ? zncc0 : -2.0;
+    Eigen::Vector2d best_delta = Eigen::Vector2d::Zero();
+    double best_zncc = have_cur ? zncc0 : -2.0;
+    const double hard_lim = max_shift_px + 0.25;
+
+    // Coarse +-2 / +-3 / +-4 px seed when initial alignment is off-center or clips the patch edge
+    // (e.g. 1920x1440 Wide patches where a 1.5-2.0 mm depth residual shifts 3-5.5 hi-res pixels).
+    double cand_W0[kPatchTplN];
+    if ((!have_cur || zncc0 < 0.88) && max_shift_px >= 2.5) {
+      static constexpr double kCoarseOff[20][2] = {
+          {-2.0, 0.0}, {2.0, 0.0}, {0.0, -2.0}, {0.0, 2.0},
+          {-2.0, -2.0}, {2.0, -2.0}, {-2.0, 2.0}, {2.0, 2.0},
+          {-3.0, 0.0}, {3.0, 0.0}, {0.0, -3.0}, {0.0, 3.0},
+          {-3.0, -3.0}, {3.0, -3.0}, {-3.0, 3.0}, {3.0, 3.0},
+          {-4.0, 0.0}, {4.0, 0.0}, {0.0, -4.0}, {0.0, 4.0}
+      };
+      const int n_probes = (max_shift_px >= 4.5) ? 20 : ((max_shift_px >= 4.0) ? 12 : 8);
+      for (int c = 0; c < n_probes; ++c) {
+        const Eigen::Vector2d probe(kCoarseOff[c][0], kCoarseOff[c][1]);
+        if (probe.norm() > max_shift_px) continue;
+        double pz = -1.0;
+        if (evalAt(probe, cand_W0, pz) && (!have_cur || pz > cur_zncc)) {
+          have_cur = true;
+          cur_delta = probe;
+          cur_zncc = pz;
+          std::memcpy(cur_W0, cand_W0, sizeof(cur_W0));
+          if (pz > best_zncc) {
+            best_zncc = pz;
+            best_delta = probe;
+          }
+        }
+      }
+    }
+    if (!have_cur) return false;
+
+    for (int iter = 0; iter < 8; ++iter) {
+      double b0 = 0.0, b1 = 0.0;
+      for (int k = 0; k < kPatchTplN; ++k) {
+        const double r = cur_W0[k] - tpl.T0[k];
+        b0 += tpl.gx[k] * r;
+        b1 += tpl.gy[k] * r;
+      }
+      const Eigen::Vector2d dq = -tpl.H_inv * Eigen::Vector2d(b0, b1);
+      Eigen::Vector2d ddelta = A * dq;
+      if (!ddelta.allFinite()) break;
+      const double step_norm = ddelta.norm();
+      if (step_norm < 0.012) break;
+      if (step_norm > 0.75) ddelta *= (0.75 / step_norm);
+
+      bool improved = false;
+      for (int ls = 0; ls < 2; ++ls) {
+        const double alpha = (ls == 0) ? 1.0 : 0.5;
+        const Eigen::Vector2d cand = cur_delta + alpha * ddelta;
+        if (cand.norm() > hard_lim) continue;
+        double cand_z = -1.0;
+        if (evalAt(cand, cand_W0, cand_z) && cand_z > cur_zncc) {
+          cur_delta = cand;
+          cur_zncc = cand_z;
+          std::memcpy(cur_W0, cand_W0, sizeof(cur_W0));
+          if (cand_z > best_zncc && cand.norm() <= max_shift_px) {
+            best_zncc = cand_z;
+            best_delta = cand;
+          }
+          improved = true;
+          break;
+        }
+      }
+      if (!improved) break;
+    }
+
+    out_center = init_center + best_delta;
+    out_zncc = best_zncc;
+    out_zncc0 = zncc0;
+    return best_zncc >= min_zncc && best_delta.norm() <= max_shift_px;
+  }
+
+  /// Bilinear sample on a full-resolution grayscale Y8 luma image (`w x h`, row-major).
+  static inline bool sampleImageBilinear(
+      const uint8_t* luma, int w, int h, double x, double y, double& out) {
+    if (!luma || w < 2 || h < 2 || !std::isfinite(x) || !std::isfinite(y) ||
+        x < 0.0 || y < 0.0 || x > double(w - 1) || y > double(h - 1)) {
+      return false;
+    }
+    const int ix = std::min(static_cast<int>(std::floor(x)), w - 2);
+    const int iy = std::min(static_cast<int>(std::floor(y)), h - 2);
+    const double fx = x - double(ix);
+    const double fy = y - double(iy);
+    const uint8_t* r0 = luma + static_cast<size_t>(iy) * static_cast<size_t>(w) + ix;
+    const uint8_t* r1 = r0 + w;
+    const double v0 = (1.0 - fx) * double(r0[0]) + fx * double(r0[1]);
+    const double v1 = (1.0 - fx) * double(r1[0]) + fx * double(r1[1]);
+    out = (1.0 - fy) * v0 + fy * v1;
+    return true;
+  }
+
+  /// Builds a contrast- and 2D-cornerness-gated 37-tap circular ZNCC template directly on a
+  /// full-resolution grayscale image at sub-pixel `(u, v)` with template tap spacing `tpl_scale`.
+  /// Gradients `gx, gy` are expressed per template-tap unit so cornerness gates are scale-invariant
+  /// and Gauss-Newton steps map via `ddelta = (tpl_scale * A) * dq`.
+  static bool buildPatchTemplateFromImage(
+      const uint8_t* luma, int w, int h,
+      float u, float v, float tpl_scale,
+      PatchTemplate& out) {
+    if (!luma || w < 16 || h < 16 ||
+        !std::isfinite(u) || !std::isfinite(v) ||
+        !std::isfinite(tpl_scale) || tpl_scale < 0.5f || tpl_scale > 4.0f) {
+      return false;
+    }
+    const double s = double(tpl_scale);
+    const double cx = double(u);
+    const double cy = double(v);
+    const double margin = 4.0 * s;
+    if (cx < margin || cx > double(w - 1) - margin ||
+        cy < margin || cy > double(h - 1) - margin) {
+      return false;
+    }
+
+    const int8_t* kDx = patchTplDx();
+    const int8_t* kDy = patchTplDy();
+    double T[kPatchTplN];
+    double Tx[kPatchTplN];
+    double Ty[kPatchTplN];
+    double sum_T = 0.0;
+    double sum_Tx = 0.0;
+    double sum_Ty = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      const double px = cx + s * double(kDx[k]);
+      const double py = cy + s * double(kDy[k]);
+      double val = 0.0, vx_p = 0.0, vx_m = 0.0, vy_p = 0.0, vy_m = 0.0;
+      if (!sampleImageBilinear(luma, w, h, px, py, val) ||
+          !sampleImageBilinear(luma, w, h, px + s, py, vx_p) ||
+          !sampleImageBilinear(luma, w, h, px - s, py, vx_m) ||
+          !sampleImageBilinear(luma, w, h, px, py + s, vy_p) ||
+          !sampleImageBilinear(luma, w, h, px, py - s, vy_m)) {
+        return false;
+      }
+      const double vx = 0.5 * (vx_p - vx_m);
+      const double vy = 0.5 * (vy_p - vy_m);
+      T[k] = val;
+      Tx[k] = vx;
+      Ty[k] = vy;
+      sum_T += val;
+      sum_Tx += vx;
+      sum_Ty += vy;
+    }
+    const double inv_n = 1.0 / double(kPatchTplN);
+    const double mean_T = sum_T * inv_n;
+    double norm2_T = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      const double d = T[k] - mean_T;
+      norm2_T += d * d;
+    }
+    const double std_T = std::sqrt(norm2_T * inv_n);
+    if (!std::isfinite(std_T) || std_T < 6.0) return false;
+    const double inv_norm_T = 1.0 / std::sqrt(norm2_T);
+
+    const double mean_Tx = sum_Tx * inv_n;
+    const double mean_Ty = sum_Ty * inv_n;
+    double dot_x = 0.0;
+    double dot_y = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      out.T0[k] = (T[k] - mean_T) * inv_norm_T;
+      out.gx[k] = (Tx[k] - mean_Tx) * inv_norm_T;
+      out.gy[k] = (Ty[k] - mean_Ty) * inv_norm_T;
+      dot_x += out.gx[k] * out.T0[k];
+      dot_y += out.gy[k] * out.T0[k];
+    }
+    double h00 = 0.0, h01 = 0.0, h11 = 0.0;
+    for (int k = 0; k < kPatchTplN; ++k) {
+      out.gx[k] -= dot_x * out.T0[k];
+      out.gy[k] -= dot_y * out.T0[k];
+      h00 += out.gx[k] * out.gx[k];
+      h01 += out.gx[k] * out.gy[k];
+      h11 += out.gy[k] * out.gy[k];
+    }
+    const double tr = h00 + h11;
+    const double diff = h00 - h11;
+    const double disc = std::hypot(diff, 2.0 * h01);
+    const double lam_max = 0.5 * (tr + disc);
+    const double lam_min = 0.5 * (tr - disc);
+    if (!std::isfinite(lam_min) || !std::isfinite(lam_max) ||
+        lam_min < 0.005 || lam_max > 25.0 * lam_min) {
+      return false;
+    }
+    const double det = h00 * h11 - h01 * h01;
+    if (!std::isfinite(det) || det <= 1e-12) return false;
+    out.H_inv(0, 0) = h11 / det;
+    out.H_inv(0, 1) = -h01 / det;
+    out.H_inv(1, 0) = -h01 / det;
+    out.H_inv(1, 1) = h00 / det;
+    out.lam_min = lam_min;
+    out.lam_max = lam_max;
+    out.std_dev = std_T;
+    return out.H_inv.allFinite();
+  }
+
+  /// Coarse-to-fine 37-tap circular affine ZNCC alignment directly on a full-resolution grayscale
+  /// target image `(tgt_luma, w, h)` around initial `(tgt_u, tgt_v)` under exact local 2x2
+  /// homography `A` (`q_ref_px -> p_tgt_px = tgt + delta + A * q_ref_px`).
+  /// When `max_shift_px > 2.5f`, runs a 2D coarse grid search over `[-max_shift_px, +max_shift_px]`
+  /// followed by 8-iter inverse-compositional Gauss-Newton from `(0, 0)` and top coarse seeds.
+  static bool alignPatchPairZnccCoarseToFineOnImage(
+      const PatchTemplate& tpl,
+      const uint8_t* tgt_luma,
+      int w,
+      int h,
+      float tgt_u,
+      float tgt_v,
+      const Eigen::Matrix2d& A,
+      float max_shift_px,
+      float min_zncc,
+      float tpl_scale,
+      Eigen::Vector2d& out_delta,
+      double& out_zncc,
+      double& out_zncc0) {
+    out_delta.setZero();
+    out_zncc = -1.0;
+    out_zncc0 = -1.0;
+    if (!tgt_luma || w < 16 || h < 16 || !A.allFinite() ||
+        !std::isfinite(tgt_u) || !std::isfinite(tgt_v) ||
+        !std::isfinite(max_shift_px) || max_shift_px <= 0.0f ||
+        !std::isfinite(tpl_scale) || tpl_scale < 0.5f || tpl_scale > 4.0f) {
+      return false;
+    }
+
+    const int8_t* kDx = patchTplDx();
+    const int8_t* kDy = patchTplDy();
+    const double s = double(tpl_scale);
+    const double a00 = A(0, 0) * s, a01 = A(0, 1) * s;
+    const double a10 = A(1, 0) * s, a11 = A(1, 1) * s;
+    const double u0 = double(tgt_u);
+    const double v0 = double(tgt_v);
+    const double max_sh = double(max_shift_px);
+    const double hard_lim = max_sh + 0.35;
+    const double max_step = std::max(0.75, 0.75 * s);
+
+    auto evalAt = [&](const Eigen::Vector2d& delta, double W0[kPatchTplN], double& zncc_out) -> bool {
+      double W[kPatchTplN];
+      double sum_W = 0.0;
+      const double cx0 = u0 + delta.x();
+      const double cy0 = v0 + delta.y();
+      for (int k = 0; k < kPatchTplN; ++k) {
+        const double qx = double(kDx[k]);
+        const double qy = double(kDy[k]);
+        double val = 0.0;
+        if (!sampleImageBilinear(tgt_luma, w, h,
+                                 cx0 + a00 * qx + a01 * qy,
+                                 cy0 + a10 * qx + a11 * qy, val)) {
+          return false;
+        }
+        W[k] = val;
+        sum_W += val;
+      }
+      const double inv_n = 1.0 / double(kPatchTplN);
+      const double mean_W = sum_W * inv_n;
+      double norm2_W = 0.0;
+      for (int k = 0; k < kPatchTplN; ++k) {
+        const double d = W[k] - mean_W;
+        norm2_W += d * d;
+      }
+      if (!std::isfinite(norm2_W) || norm2_W < double(kPatchTplN) * 16.0) {
+        return false;  // flat or saturated target region (std < 4.0)
+      }
+      const double inv_norm_W = 1.0 / std::sqrt(norm2_W);
+      double dot = 0.0;
+      for (int k = 0; k < kPatchTplN; ++k) {
+        W0[k] = (W[k] - mean_W) * inv_norm_W;
+        dot += W0[k] * tpl.T0[k];
+      }
+      if (!std::isfinite(dot)) return false;
+      zncc_out = dot;
+      return true;
+    };
+
+    double zero_W0[kPatchTplN];
+    double zncc0 = -1.0;
+    const bool have_zero = evalAt(Eigen::Vector2d::Zero(), zero_W0, zncc0);
+
+    bool have_best = false;
+    Eigen::Vector2d best_delta = Eigen::Vector2d::Zero();
+    double best_zncc = -2.0;
+
+    auto runGnFrom = [&](const Eigen::Vector2d& init_d, const double init_W0[kPatchTplN], double init_z) {
+      Eigen::Vector2d cur_d = init_d;
+      double cur_z = init_z;
+      double cur_W0[kPatchTplN];
+      std::memcpy(cur_W0, init_W0, sizeof(cur_W0));
+      if (cur_d.norm() <= max_sh && (!have_best || cur_z > best_zncc)) {
+        have_best = true;
+        best_delta = cur_d;
+        best_zncc = cur_z;
+      }
+      double cand_W0[kPatchTplN];
+      for (int iter = 0; iter < 8; ++iter) {
+        double b0 = 0.0, b1 = 0.0;
+        for (int k = 0; k < kPatchTplN; ++k) {
+          const double r = cur_W0[k] - tpl.T0[k];
+          b0 += tpl.gx[k] * r;
+          b1 += tpl.gy[k] * r;
+        }
+        const Eigen::Vector2d dq = -tpl.H_inv * Eigen::Vector2d(b0, b1);
+        Eigen::Vector2d ddelta(a00 * dq.x() + a01 * dq.y(),
+                               a10 * dq.x() + a11 * dq.y());
+        if (!ddelta.allFinite()) break;
+        const double step_norm = ddelta.norm();
+        if (step_norm < 0.012) break;
+        if (step_norm > max_step) {
+          ddelta *= (max_step / step_norm);
+        }
+        bool improved = false;
+        for (int ls = 0; ls < 2; ++ls) {
+          const double alpha = (ls == 0) ? 1.0 : 0.5;
+          const Eigen::Vector2d cand = cur_d + alpha * ddelta;
+          if (cand.norm() > hard_lim) continue;
+          double cand_z = -1.0;
+          if (evalAt(cand, cand_W0, cand_z) && cand_z > cur_z) {
+            cur_d = cand;
+            cur_z = cand_z;
+            std::memcpy(cur_W0, cand_W0, sizeof(cur_W0));
+            if (cand.norm() <= max_sh && (!have_best || cand_z > best_zncc)) {
+              have_best = true;
+              best_delta = cand;
+              best_zncc = cand_z;
+            }
+            improved = true;
+            break;
+          }
+        }
+        if (!improved) break;
+      }
+    };
+
+    if (have_zero) {
+      runGnFrom(Eigen::Vector2d::Zero(), zero_W0, zncc0);
+    }
+
+    // Coarse 2D grid search over [-max_shift_px, +max_shift_px] when large drift pull-in is requested
+    // and (0, 0) did not already converge cleanly to a sharp global peak.
+    if (max_sh > 2.5 && (!have_best || best_zncc < 0.94)) {
+      const double coarse_step = std::clamp(1.25 * s, 1.25, 2.0);
+      const int ng = std::max(1, static_cast<int>(std::ceil(max_sh / coarse_step)));
+      const double probe_lim = max_sh + 0.5 * coarse_step;
+      const double sep_min = 1.5 * coarse_step;
+
+      struct CoarseSeed {
+        Eigen::Vector2d d = Eigen::Vector2d::Zero();
+        double z = -2.0;
+        double W0[kPatchTplN] = {};
+        bool valid = false;
+      };
+      CoarseSeed top[3];
+      double probe_W0[kPatchTplN];
+      for (int gy = -ng; gy <= ng; ++gy) {
+        for (int gx = -ng; gx <= ng; ++gx) {
+          if (gx == 0 && gy == 0) continue;
+          const Eigen::Vector2d probe(double(gx) * coarse_step, double(gy) * coarse_step);
+          if (probe.norm() > probe_lim) continue;
+          double pz = -1.0;
+          if (!evalAt(probe, probe_W0, pz)) continue;
+          int near_slot = -1;
+          for (int si = 0; si < 3; ++si) {
+            if (top[si].valid && (top[si].d - probe).norm() < sep_min) {
+              near_slot = si;
+              break;
+            }
+          }
+          if (near_slot >= 0) {
+            if (pz > top[near_slot].z) {
+              top[near_slot].d = probe;
+              top[near_slot].z = pz;
+              std::memcpy(top[near_slot].W0, probe_W0, sizeof(probe_W0));
+              for (int k = near_slot; k > 0 && (!top[k - 1].valid || top[k].z > top[k - 1].z); --k) {
+                std::swap(top[k], top[k - 1]);
+              }
+            }
+          } else {
+            for (int si = 0; si < 3; ++si) {
+              if (!top[si].valid || pz > top[si].z) {
+                for (int k = 2; k > si; --k) top[k] = top[k - 1];
+                top[si].valid = true;
+                top[si].d = probe;
+                top[si].z = pz;
+                std::memcpy(top[si].W0, probe_W0, sizeof(probe_W0));
+                break;
+              }
+            }
+          }
+        }
+      }
+      for (int si = 0; si < 3; ++si) {
+        if (!top[si].valid) continue;
+        if (si > 0 && top[si].z < top[0].z - 0.25) continue;
+        runGnFrom(top[si].d, top[si].W0, top[si].z);
+      }
+    }
+
+    if (!have_best) return false;
+    out_delta = best_delta;
+    out_zncc = best_zncc;
+    out_zncc0 = zncc0;
+    return best_zncc >= double(min_zncc) && best_delta.norm() <= max_sh;
+  }
+
+  /// Exact analytical residual & Jacobians of a Wide (cam1) reprojection observation coupled to
+  /// cam0's left-perturbed pose `(R_cw0, t_cw0)` via per-KF async rig transform `(R_10, t_10)`:
+  ///   x_c0 = R_cw0 * X + t_cw0,  x_c1 = R_10 * x_c0 + t_10.
+  /// Exposed publicly so host unit tests can finite-difference verify the exact BA Jacobian path.
+  static bool evalWideResidualAndJacobian(
+      const Eigen::Matrix3d& R_cw0,
+      const Eigen::Vector3d& t_cw0,
+      const Eigen::Matrix3d& R_10,
+      const Eigen::Vector3d& t_10,
+      const Eigen::Vector3d& X_w,
+      double fx1, double fy1,
+      double un1_x, double un1_y,
+      double weight,
+      Eigen::Vector2d& out_r,
+      Eigen::Matrix<double, 2, 6>& out_Jc,
+      Eigen::Matrix<double, 2, 3>& out_Jp) {
+    const Eigen::Vector3d xc0 = R_cw0 * X_w + t_cw0;
+    const Eigen::Vector3d xc1 = R_10 * xc0 + t_10;
+    if (!xc1.allFinite() || xc1.z() <= 1e-3) return false;
+    const double iz = 1.0 / xc1.z();
+    const double xn = xc1.x() * iz;
+    const double yn = xc1.y() * iz;
+    out_r(0) = weight * fx1 * (xn - un1_x);
+    out_r(1) = weight * fy1 * (yn - un1_y);
+
+    Eigen::Matrix<double, 2, 3> J_xc1;
+    J_xc1(0, 0) = weight * fx1 * iz;
+    J_xc1(0, 1) = 0.0;
+    J_xc1(0, 2) = -weight * fx1 * xn * iz;
+    J_xc1(1, 0) = 0.0;
+    J_xc1(1, 1) = weight * fy1 * iz;
+    J_xc1(1, 2) = -weight * fy1 * yn * iz;
+
+    const Eigen::Matrix<double, 2, 3> J_xc0 = J_xc1 * R_10;
+    out_Jp = J_xc0 * R_cw0;
+    out_Jc.leftCols<3>() = -J_xc0 * skew(xc0);
+    out_Jc.rightCols<3>() = J_xc0;
+    return true;
+  }
+
+  /// Exact analytical residual & 2x6 left-perturbed SE(3) Jacobian for the reverse Wide (cam1)
+  /// relative-pose loop factor: transforms `p3_cur` (in cur cam0) via inverse `(R_co, t_co)` into
+  /// old cam0 (`p0 = R_co^T * (p3_cur - t_co)`) and then via old's async rig `(R_10_old, t_10_old)`
+  /// into old cam1 (`p1 = R_10_old * p0 + t_10_old`).
+  static bool evalWideRelPoseRev(
+      const Eigen::Matrix3d& R_co,
+      const Eigen::Vector3d& t_co,
+      const Eigen::Matrix3d& R_10_old,
+      const Eigen::Vector3d& t_10_old,
+      const Eigen::Vector3d& p3_cur,
+      double fx1, double fy1,
+      double un1_old_x, double un1_old_y,
+      double weight,
+      Eigen::Vector2d& out_r,
+      Eigen::Matrix<double, 2, 6>& out_Jc) {
+    const Eigen::Matrix3d R_oc = R_co.transpose();
+    const Eigen::Vector3d p0 = R_oc * (p3_cur - t_co);
+    const Eigen::Vector3d p1 = R_10_old * p0 + t_10_old;
+    if (!p1.allFinite() || p1.z() <= 1e-3) return false;
+    const double iz = 1.0 / p1.z();
+    const double xn = p1.x() * iz;
+    const double yn = p1.y() * iz;
+    out_r(0) = weight * fx1 * (xn - un1_old_x);
+    out_r(1) = weight * fy1 * (yn - un1_old_y);
+
+    Eigen::Matrix<double, 2, 3> J_p1;
+    J_p1(0, 0) = weight * fx1 * iz;
+    J_p1(0, 1) = 0.0;
+    J_p1(0, 2) = -weight * fx1 * xn * iz;
+    J_p1(1, 0) = 0.0;
+    J_p1(1, 1) = weight * fy1 * iz;
+    J_p1(1, 2) = -weight * fy1 * yn * iz;
+
+    const Eigen::Matrix<double, 2, 3> J_p0R = J_p1 * R_10_old * R_oc;
+    out_Jc.leftCols<3>() = J_p0R * skew(p3_cur);
+    out_Jc.rightCols<3>() = -J_p0R;
+    return true;
+  }
+
   /// Main entry point: runs full offline Global RaCo-C + LighterGlue 6-DoF BA on `snap`.
   static Result solve(const Snapshot& snap, const MatchFn& match_fn) {
     return solve(snap, match_fn, Options{});
@@ -708,39 +1566,58 @@ public:
     auto finalizeReport = [&]() {
       res.total_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_start).count();
-      char jbuf[1024];
+      const char* match_backend = res.used_offline_fp16
+          ? (res.used_gpu_mnn ? "fp16AlikedGpuMnn+lg+" : "fp16AlikedCpuMnn+lg+")
+          : (opt.use_hybrid_cpu_gpu_matcher
+                 ? (res.used_gpu_mnn ? "gpuMnn" : "cpuMnn")
+                 : (match_fn ? "lg" : "cpuMnn"));
+      char jbuf[2560];
       std::snprintf(
           jbuf, sizeof(jbuf),
-          "{\"accepted\":%s,\"reason\":\"%s\",\"kfs_total\":%d,\"kfs_used\":%d,"
+          "{\"accepted\":%s,\"reason\":\"%s\",\"offline_fp16\":%s,\"offline_backend\":\"%s\","
+          "\"reextract_ms\":%.1f,\"offline_kfs\":%d,\"offline_avg_kp\":%d,\"lg_upgraded\":%d,"
+          "\"kfs_total\":%d,\"kfs_used\":%d,"
           "\"fixed_anchors\":%d,\"prescan_anchors\":%d,\"pairs_tried\":%d,\"seq_pairs\":%d,\"loop_pairs\":%d,"
+          "\"match_backend\":\"%s\",\"mnn_ms\":%.1f,\"lg_calls\":%d,\"lg_ms\":%.1f,"
           "\"tracks\":%d,\"points\":%d,\"laser_terms\":%d,"
-          "\"patch_tracks\":%d,\"patch_obs\":%d,\"patch_ms\":%.1f,"
+          "\"patch_tracks\":%d,\"patch_obs\":%d,\"uw_obs_completed\":%d,\"patch_ms\":%.1f,"
+          "\"wide_tracks\":%d,\"wide_obs\":%d,\"wide_points_exported\":%d,\"wide_ms\":%.1f,\"wide_rms_hi_px\":%.3f,"
+          "\"used_gpu_zncc\":%s,"
           "\"init_rms_px\":%.3f,\"final_rms_px\":%.3f,"
           "\"scale_ratio\":%.4f,\"max_shift_mm\":%.2f,\"max_rot_deg\":%.3f,"
           "\"max_grav_delta_deg\":%.3f,\"match_ms\":%.1f,\"ba_ms\":%.1f,\"total_ms\":%.1f}",
           res.accepted ? "true" : "false",
           res.reject_reason.c_str(),
+          res.used_offline_fp16 ? "true" : "false",
+          res.offline_backend.c_str(),
+          res.reextract_ms, res.offline_kfs_reextracted, res.offline_avg_kp, res.lg_upgraded_pairs,
           res.kfs_total, res.kfs_used, res.fixed_anchors, res.prescan_anchors,
           res.pairs_tried, res.seq_pairs_verified, res.loop_pairs_verified,
+          match_backend, res.mnn_ms, res.lg_fallback_calls, res.lg_ms,
           res.tracks_built, res.points_final, res.laser_depth_terms,
-          res.patch_tracks_refined, res.patch_obs_refined, res.patch_ms,
+          res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, res.patch_ms,
+          res.wide_tracks_added, res.wide_obs_added, res.wide_points_exported, res.wide_patch_ms, res.wide_final_rms_px,
+          res.used_gpu_zncc ? "true" : "false",
           res.init_rms_px, res.final_rms_px,
           res.scale_ratio, res.max_shift_mm, res.max_rot_deg, res.max_grav_delta_deg,
           res.match_ms, res.ba_ms, res.total_ms);
       res.json_report = jbuf;
       if (res.accepted) {
+        const char* title = res.used_offline_fp16
+            ? "FP16 RaCo+ALIKED+LG+ 6-DoF BA"
+            : "RaCo 6-DoF Global BA";
         char sbuf[256];
         if (res.laser_depth_terms > 0) {
           std::snprintf(
               sbuf, sizeof(sbuf),
-              "RaCo 6-DoF Global BA: %d KFs · %d loops · %d pts (%d laser) (%.2f→%.2f px · max %.1f mm / %.2f°)",
-              res.kfs_used, res.loop_pairs_verified, res.points_final, res.laser_depth_terms,
+              "%s: %d KFs · %d loops · %d pts (%d laser) (%.2f→%.2f px · max %.1f mm / %.2f°)",
+              title, res.kfs_used, res.loop_pairs_verified, res.points_final, res.laser_depth_terms,
               res.init_rms_px, res.final_rms_px, res.max_shift_mm, res.max_rot_deg);
         } else {
           std::snprintf(
               sbuf, sizeof(sbuf),
-              "RaCo 6-DoF Global BA: %d KFs · %d loops · %d pts (%.2f→%.2f px · max %.1f mm / %.2f°)",
-              res.kfs_used, res.loop_pairs_verified, res.points_final,
+              "%s: %d KFs · %d loops · %d pts (%.2f→%.2f px · max %.1f mm / %.2f°)",
+              title, res.kfs_used, res.loop_pairs_verified, res.points_final,
               res.init_rms_px, res.final_rms_px, res.max_shift_mm, res.max_rot_deg);
         }
         res.summary = sbuf;
@@ -752,6 +1629,8 @@ public:
       finalizeReport();
       return res;
     }
+
+    const int num_threads = resolveNumThreads(opt);
 
     // 1. Select well-spaced keyframes covering the full capture (up to opt.max_kfs).
     const std::vector<int> sel = selectKeyframes(snap.kfs, opt.max_kfs);
@@ -775,6 +1654,65 @@ public:
     res.fixed_anchors = fixed_cnt;
     res.prescan_anchors = prescan_cnt;
 
+    // 1b. Optional Offline Unquantized FP16 Re-Extraction (high-res RaCo 1024-2048 kp + 128-D ALIKED).
+    // Runs on cloned working copies so the input Snapshot & live VIO loop map are NEVER mutated.
+    std::vector<Keyframe> offline_work_kfs;
+    int active_desc_dim = kDescDim;
+    if (opt.offline_extract_fn) {
+      const auto t_re0 = std::chrono::steady_clock::now();
+      offline_work_kfs.resize((size_t)M);
+      int ok_cnt = 0;
+      int kp_sum = 0;
+      int detected_dim = 0;
+      for (int i = 0; i < M; ++i) {
+        if (opt.offline_extract_fn(*kfs[i], snap.cam, offline_work_kfs[i]) &&
+            offline_work_kfs[i].n_kp >= 14 &&
+            (offline_work_kfs[i].desc_dim == 64 || offline_work_kfs[i].desc_dim == 128) &&
+            (int)offline_work_kfs[i].desc.size() >= offline_work_kfs[i].n_kp * offline_work_kfs[i].desc_dim) {
+          if (detected_dim == 0) detected_dim = offline_work_kfs[i].desc_dim;
+          if (offline_work_kfs[i].desc_dim == detected_dim) {
+            ++ok_cnt;
+            kp_sum += offline_work_kfs[i].n_kp;
+          } else {
+            offline_work_kfs[i].n_kp = 0;
+            offline_work_kfs[i].desc.clear();
+          }
+        } else {
+          // Keep metadata/poses/luma, mark 0 kp so descriptor dimensions stay 100% consistent.
+          offline_work_kfs[i] = *kfs[i];
+          offline_work_kfs[i].n_kp = 0;
+          offline_work_kfs[i].kp.clear();
+          offline_work_kfs[i].un.clear();
+          offline_work_kfs[i].cov.clear();
+          offline_work_kfs[i].desc.clear();
+          offline_work_kfs[i].in_roi.clear();
+          offline_work_kfs[i].has_3d.clear();
+          offline_work_kfs[i].p3d_cam.clear();
+          offline_work_kfs[i].laser_z_m.clear();
+          offline_work_kfs[i].patches.clear();
+          offline_work_kfs[i].patch_valid.clear();
+          offline_work_kfs[i].wide_patch_idx.clear();
+        }
+      }
+      res.reextract_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_re0).count();
+      if (ok_cnt >= std::max(6, (M * 4) / 5) && (detected_dim == 64 || detected_dim == 128)) {
+        active_desc_dim = detected_dim;
+        for (int i = 0; i < M; ++i) {
+          offline_work_kfs[i].desc_dim = active_desc_dim;
+          kfs[i] = &offline_work_kfs[i];
+        }
+        res.used_offline_fp16 = true;
+        res.offline_kfs_reextracted = ok_cnt;
+        res.offline_avg_kp = (ok_cnt > 0) ? (kp_sum / ok_cnt) : 0;
+        res.offline_backend = opt.offline_backend_label;
+      } else {
+        offline_work_kfs.clear();
+      }
+    } else if (M > 0 && kfs[0]->desc_dim == 128) {
+      active_desc_dim = 128;
+    }
+
     // 2. Discover sequential + covisible loop candidate pairs.
     const std::vector<CandPair> cand_pairs = discoverPairs(kfs, opt.max_pairs);
     res.pairs_tried = (int)cand_pairs.size();
@@ -784,46 +1722,24 @@ public:
       return res;
     }
 
-    // 3. Match pairs via HTP LighterGlue (or MNN fallback) + geometric 5-pt LO-RANSAC verification.
+    // 3. Hybrid GPU FP16 / Parallel CPU NEON MNN64 + Parallel PoseLib 5-pt LO-RANSAC +
+    //    Selective HTP LighterGlue Fallback (or legacy match_fn path when hybrid disabled).
     const auto t_m0 = std::chrono::steady_clock::now();
     std::vector<VerifiedPair> verified;
     verified.reserve(cand_pairs.size());
-    std::vector<int> pair_buf(1600);
 
-    for (const auto& cp : cand_pairs) {
+    auto verifyOnePair = [&](const CandPair& cp,
+                             const std::vector<std::pair<int, int>>& raw_m,
+                             std::vector<std::pair<int, int>>& out_inl) -> bool {
       const Keyframe& A = *kfs[cp.a];
       const Keyframe& B = *kfs[cp.b];
-      if (A.n_kp < 14 || B.n_kp < 14) continue;
-      if ((int)A.desc.size() < A.n_kp * kDescDim || (int)B.desc.size() < B.n_kp * kDescDim) continue;
-
-      int nm = 0;
-      if (match_fn) {
-        nm = match_fn(A.kp.data(), A.desc.data(), A.n_kp,
-                      B.kp.data(), B.desc.data(), B.n_kp,
-                      pair_buf.data(), 800);
-      } else {
-        nm = matchMnn64(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp, pair_buf.data(), 800);
-      }
       const int min_req = cp.is_loop ? opt.min_loop_inliers : opt.min_seq_inliers;
-      if (nm < min_req) continue;
+      if ((int)raw_m.size() < min_req) return false;
 
-      std::vector<std::pair<int, int>> raw_m;
-      raw_m.reserve((size_t)nm);
-      for (int k = 0; k < nm; ++k) {
-        const int ia = pair_buf[k * 2 + 0];
-        const int ib = pair_buf[k * 2 + 1];
-        if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp) {
-          raw_m.emplace_back(ia, ib);
-        }
-      }
-      if ((int)raw_m.size() < min_req) continue;
-
-      std::vector<std::pair<int, int>> inl;
       Eigen::Matrix3d R_ba_est = Eigen::Matrix3d::Identity();
-      if (!verifyPairGeometry(A, B, snap.cam, raw_m, opt.ransac_epi_px, min_req, inl, R_ba_est)) {
-        continue;
+      if (!verifyPairGeometry(A, B, snap.cam, raw_m, opt.ransac_epi_px, min_req, out_inl, R_ba_est)) {
+        return false;
       }
-
       // Gravity consistency gate on non-sequential loop pairs: IMU gravity in A & B must agree
       // under the recovered relative rotation R_ba_est (rejects repetitive-texture false loops!).
       if (cp.is_loop) {
@@ -832,13 +1748,314 @@ public:
         const double g_cos = std::clamp((R_ba_est * g_a).dot(g_b), -1.0, 1.0);
         const double g_err_deg = std::acos(g_cos) * (180.0 / M_PI);
         if (!std::isfinite(g_err_deg) || g_err_deg > 4.5) {
-          continue;
+          out_inl.clear();
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const int n_cand = (int)cand_pairs.size();
+    std::vector<int> valid_cand_idx;
+    valid_cand_idx.reserve((size_t)n_cand);
+    for (int p = 0; p < n_cand; ++p) {
+      const Keyframe& A = *kfs[cand_pairs[p].a];
+      const Keyframe& B = *kfs[cand_pairs[p].b];
+      if (A.n_kp < 14 || B.n_kp < 14) continue;
+      if ((int)A.desc.size() < A.n_kp * active_desc_dim ||
+          (int)B.desc.size() < B.n_kp * active_desc_dim) continue;
+      valid_cand_idx.push_back(p);
+    }
+
+    const int max_pair_matches = (active_desc_dim == 128) ? 1200 : 800;
+    const float mnn_min_dot = (active_desc_dim == 128) ? 0.72f : 0.78f;
+
+    if (opt.use_hybrid_cpu_gpu_matcher) {
+      std::vector<std::vector<std::pair<int, int>>> raw_mnn((size_t)n_cand);
+      const auto t_mnn0 = std::chrono::steady_clock::now();
+
+      // Stage A: Batched GPU Vulkan MNN64/MNN128 (Android) or Parallel CPU NEON MNN across all pairs.
+      bool gpu_mnn_ok = false;
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+      if (!valid_cand_idx.empty() && VkComputeHub::instance().isAvailable()) {
+        std::vector<int> kf_desc_offsets((size_t)M, 0);
+        std::vector<int> kf_desc_counts((size_t)M, 0);
+        int total_descs = 0;
+        for (int i = 0; i < M; ++i) {
+          kf_desc_offsets[i] = total_descs;
+          const int cnt = ((int)kfs[i]->desc.size() >= kfs[i]->n_kp * active_desc_dim) ? kfs[i]->n_kp : 0;
+          kf_desc_counts[i] = cnt;
+          total_descs += cnt;
+        }
+        std::vector<float> all_descs((size_t)total_descs * (size_t)active_desc_dim);
+        for (int i = 0; i < M; ++i) {
+          if (kf_desc_counts[i] > 0) {
+            std::memcpy(all_descs.data() + (size_t)kf_desc_offsets[i] * (size_t)active_desc_dim,
+                        kfs[i]->desc.data(),
+                        (size_t)kf_desc_counts[i] * (size_t)active_desc_dim * sizeof(float));
+          }
+        }
+        std::vector<std::pair<int, int>> pair_ids;
+        pair_ids.reserve(valid_cand_idx.size());
+        for (int p : valid_cand_idx) {
+          pair_ids.emplace_back(cand_pairs[p].a, cand_pairs[p].b);
+        }
+        std::vector<std::vector<int>> gpu_matches;
+        const bool gpu_call_ok = (active_desc_dim == 128)
+            ? VkComputeHub::instance().matchMnn128Batch(
+                  all_descs.data(), total_descs,
+                  kf_desc_offsets.data(), kf_desc_counts.data(),
+                  pair_ids, mnn_min_dot, 0.90f, max_pair_matches, gpu_matches)
+            : VkComputeHub::instance().matchMnn64Batch(
+                  all_descs.data(), total_descs,
+                  kf_desc_offsets.data(), kf_desc_counts.data(),
+                  pair_ids, mnn_min_dot, 0.90f, max_pair_matches, gpu_matches);
+        if (gpu_call_ok && gpu_matches.size() == valid_cand_idx.size()) {
+          for (size_t vi = 0; vi < valid_cand_idx.size(); ++vi) {
+            const int p = valid_cand_idx[vi];
+            const Keyframe& A = *kfs[cand_pairs[p].a];
+            const Keyframe& B = *kfs[cand_pairs[p].b];
+            const auto& gm = gpu_matches[vi];
+            const size_t nm = gm.size() / 2;
+            auto& dst = raw_mnn[p];
+            dst.reserve(nm);
+            for (size_t k = 0; k < nm; ++k) {
+              const int ia = gm[k * 2 + 0];
+              const int ib = gm[k * 2 + 1];
+              if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp) {
+                dst.emplace_back(ia, ib);
+              }
+            }
+          }
+          gpu_mnn_ok = true;
+          res.used_gpu_mnn = true;
+        }
+      }
+#endif
+      if (!gpu_mnn_ok && !valid_cand_idx.empty()) {
+        const int n_valid = (int)valid_cand_idx.size();
+        const int n_w = (num_threads > 1 && n_valid >= 4) ? std::min(num_threads, n_valid) : 1;
+        std::atomic<int> next_vi{0};
+        auto worker = [&]() {
+          std::vector<int> local_buf((size_t)max_pair_matches * 2);
+          while (true) {
+            const int vi = next_vi.fetch_add(1, std::memory_order_relaxed);
+            if (vi >= n_valid) break;
+            const int p = valid_cand_idx[(size_t)vi];
+            const Keyframe& A = *kfs[cand_pairs[p].a];
+            const Keyframe& B = *kfs[cand_pairs[p].b];
+            const int nm = (active_desc_dim == 128)
+                ? matchMnn128(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp,
+                              local_buf.data(), max_pair_matches, mnn_min_dot, 0.90f)
+                : matchMnn64(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp,
+                             local_buf.data(), max_pair_matches, mnn_min_dot, 0.90f);
+            auto& dst = raw_mnn[p];
+            dst.reserve((size_t)std::max(0, nm));
+            for (int k = 0; k < nm; ++k) {
+              const int ia = local_buf[k * 2 + 0];
+              const int ib = local_buf[k * 2 + 1];
+              if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp) {
+                dst.emplace_back(ia, ib);
+              }
+            }
+          }
+        };
+        if (n_w == 1) {
+          worker();
+        } else {
+          std::vector<std::thread> threads;
+          threads.reserve((size_t)(n_w - 1));
+          for (int t = 1; t < n_w; ++t) threads.emplace_back(worker);
+          worker();
+          for (auto& th : threads) th.join();
+        }
+      }
+      res.mnn_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_mnn0).count();
+
+      // Stage B: Parallel multi-threaded PoseLib 5-pt LO-RANSAC across all pairs with >= min_req MNN matches.
+      std::vector<uint8_t> stage_verified((size_t)n_cand, 0u);
+      std::vector<std::vector<std::pair<int, int>>> stage_inliers((size_t)n_cand);
+      {
+        std::vector<int> ransac_idx;
+        ransac_idx.reserve(valid_cand_idx.size());
+        for (int p : valid_cand_idx) {
+          const int min_raw = cand_pairs[p].is_loop ? std::max(16, opt.min_loop_inliers) : opt.min_seq_inliers;
+          if ((int)raw_mnn[p].size() >= min_raw) {
+            ransac_idx.push_back(p);
+          }
+        }
+        const int n_r = (int)ransac_idx.size();
+        const int n_w = (num_threads > 1 && n_r >= 4) ? std::min(num_threads, n_r) : 1;
+        std::atomic<int> next_ri{0};
+        auto worker = [&]() {
+          while (true) {
+            const int ri = next_ri.fetch_add(1, std::memory_order_relaxed);
+            if (ri >= n_r) break;
+            const int p = ransac_idx[(size_t)ri];
+            std::vector<std::pair<int, int>> inl;
+            if (verifyOnePair(cand_pairs[p], raw_mnn[p], inl)) {
+              stage_verified[p] = 1u;
+              stage_inliers[p] = std::move(inl);
+            }
+          }
+        };
+        if (n_w == 1) {
+          worker();
+        } else {
+          std::vector<std::thread> threads;
+          threads.reserve((size_t)(n_w - 1));
+          for (int t = 1; t < n_w; ++t) threads.emplace_back(worker);
+          worker();
+          for (auto& th : threads) th.join();
         }
       }
 
-      if (cp.is_loop) res.loop_pairs_verified++;
-      else res.seq_pairs_verified++;
-      verified.push_back({cp.a, cp.b, cp.is_loop, std::move(inl)});
+      // Stage C: LightGlue+ / LighterGlue matching for failed pairs AND (when max_lg_upgrade_pairs > 0)
+      // upgrading loop & sparse sequential pairs by merging LightGlue+ cross-attention matches with
+      // non-conflicting high-index MNN128 matches and taking the richer PoseLib-verified inlier set.
+      const int lg_total_budget = std::max(opt.max_lg_fallback_pairs, opt.max_lg_upgrade_pairs);
+      if (match_fn && lg_total_budget > 0) {
+        const auto t_lg0 = std::chrono::steady_clock::now();
+        std::vector<int> fallback_idx;
+        std::vector<int> upgrade_idx;
+        fallback_idx.reserve(valid_cand_idx.size());
+        upgrade_idx.reserve(valid_cand_idx.size());
+        for (int p : valid_cand_idx) {
+          if (!stage_verified[p]) {
+            fallback_idx.push_back(p);
+          } else if (opt.max_lg_upgrade_pairs > 0 &&
+                     (int)stage_inliers[p].size() < opt.lg_upgrade_inlier_thresh) {
+            upgrade_idx.push_back(p);
+          }
+        }
+        std::sort(fallback_idx.begin(), fallback_idx.end(),
+                  [&](int lhs, int rhs) {
+                    const auto& a = cand_pairs[lhs];
+                    const auto& b = cand_pairs[rhs];
+                    if (a.is_loop != b.is_loop) return !a.is_loop;  // sequential links first
+                    if (a.score != b.score) return a.score > b.score;
+                    if (a.a != b.a) return a.a < b.a;
+                    return a.b < b.b;
+                  });
+        if (!upgrade_idx.empty()) {
+          std::sort(upgrade_idx.begin(), upgrade_idx.end(),
+                    [&](int lhs, int rhs) {
+                      const auto& a = cand_pairs[lhs];
+                      const auto& b = cand_pairs[rhs];
+                      // Prioritize loop closures & sparser pairs for LightGlue+ cross-attention lift!
+                      if (a.is_loop != b.is_loop) return a.is_loop;
+                      if (stage_inliers[lhs].size() != stage_inliers[rhs].size()) {
+                        return stage_inliers[lhs].size() < stage_inliers[rhs].size();
+                      }
+                      if (a.score != b.score) return a.score > b.score;
+                      return a.a < b.a;
+                    });
+          if ((int)upgrade_idx.size() > opt.max_lg_upgrade_pairs) {
+            upgrade_idx.resize((size_t)opt.max_lg_upgrade_pairs);
+          }
+        }
+        std::vector<int> lg_queue;
+        lg_queue.reserve(fallback_idx.size() + upgrade_idx.size());
+        for (int p : fallback_idx) lg_queue.push_back(p);
+        for (int p : upgrade_idx) lg_queue.push_back(p);
+        if ((int)lg_queue.size() > lg_total_budget) {
+          lg_queue.resize((size_t)lg_total_budget);
+        }
+
+        std::vector<int> pair_buf((size_t)max_pair_matches * 2);
+        std::vector<uint8_t> used_a, used_b;
+        for (int p : lg_queue) {
+          const auto& cp = cand_pairs[p];
+          const Keyframe& A = *kfs[cp.a];
+          const Keyframe& B = *kfs[cp.b];
+          const int nm = match_fn(A.kp.data(), A.desc.data(), A.n_kp,
+                                  B.kp.data(), B.desc.data(), B.n_kp,
+                                  pair_buf.data(), max_pair_matches);
+          ++res.lg_fallback_calls;
+          const int min_req = cp.is_loop ? opt.min_loop_inliers : opt.min_seq_inliers;
+          if (nm <= 0) continue;
+
+          std::vector<std::pair<int, int>> raw_lg;
+          raw_lg.reserve((size_t)nm + raw_mnn[p].size());
+          used_a.assign((size_t)A.n_kp, 0u);
+          used_b.assign((size_t)B.n_kp, 0u);
+          for (int k = 0; k < nm; ++k) {
+            const int ia = pair_buf[k * 2 + 0];
+            const int ib = pair_buf[k * 2 + 1];
+            if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp && !used_a[ia] && !used_b[ib]) {
+              used_a[ia] = 1u;
+              used_b[ib] = 1u;
+              raw_lg.emplace_back(ia, ib);
+            }
+          }
+          // Augment with non-conflicting MNN matches (e.g. high-index RaCo+ALIKED kp 1024..1535)
+          if (res.used_offline_fp16 && !raw_mnn[p].empty()) {
+            for (const auto& mp : raw_mnn[p]) {
+              if (mp.first >= 0 && mp.first < A.n_kp && mp.second >= 0 && mp.second < B.n_kp &&
+                  !used_a[mp.first] && !used_b[mp.second]) {
+                used_a[mp.first] = 1u;
+                used_b[mp.second] = 1u;
+                raw_lg.emplace_back(mp.first, mp.second);
+              }
+            }
+          }
+          if ((int)raw_lg.size() < min_req) continue;
+          std::vector<std::pair<int, int>> inl;
+          if (verifyOnePair(cp, raw_lg, inl)) {
+            if (!stage_verified[p] || inl.size() > stage_inliers[p].size()) {
+              if (stage_verified[p]) ++res.lg_upgraded_pairs;
+              stage_verified[p] = 1u;
+              stage_inliers[p] = std::move(inl);
+            }
+          }
+        }
+        res.lg_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_lg0).count();
+      }
+
+      for (int p = 0; p < n_cand; ++p) {
+        if (!stage_verified[p]) continue;
+        const auto& cp = cand_pairs[p];
+        if (cp.is_loop) res.loop_pairs_verified++;
+        else res.seq_pairs_verified++;
+        verified.push_back({cp.a, cp.b, cp.is_loop, std::move(stage_inliers[p])});
+      }
+    } else {
+      // Legacy sequential matcher path when hybrid matcher is explicitly disabled.
+      std::vector<int> pair_buf((size_t)max_pair_matches * 2);
+      for (int p : valid_cand_idx) {
+        const auto& cp = cand_pairs[p];
+        const Keyframe& A = *kfs[cp.a];
+        const Keyframe& B = *kfs[cp.b];
+        int nm = 0;
+        if (match_fn) {
+          nm = match_fn(A.kp.data(), A.desc.data(), A.n_kp,
+                        B.kp.data(), B.desc.data(), B.n_kp,
+                        pair_buf.data(), max_pair_matches);
+          ++res.lg_fallback_calls;
+        } else if (active_desc_dim == 128) {
+          nm = matchMnn128(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp, pair_buf.data(), max_pair_matches);
+        } else {
+          nm = matchMnn64(A.desc.data(), A.n_kp, B.desc.data(), B.n_kp, pair_buf.data(), max_pair_matches);
+        }
+        const int min_req = cp.is_loop ? opt.min_loop_inliers : opt.min_seq_inliers;
+        if (nm < min_req) continue;
+        std::vector<std::pair<int, int>> raw_m;
+        raw_m.reserve((size_t)nm);
+        for (int k = 0; k < nm; ++k) {
+          const int ia = pair_buf[k * 2 + 0];
+          const int ib = pair_buf[k * 2 + 1];
+          if (ia >= 0 && ia < A.n_kp && ib >= 0 && ib < B.n_kp) {
+            raw_m.emplace_back(ia, ib);
+          }
+        }
+        std::vector<std::pair<int, int>> inl;
+        if (!verifyOnePair(cp, raw_m, inl)) continue;
+        if (cp.is_loop) res.loop_pairs_verified++;
+        else res.seq_pairs_verified++;
+        verified.push_back({cp.a, cp.b, cp.is_loop, std::move(inl)});
+      }
     }
     res.match_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_m0).count();
@@ -863,7 +2080,7 @@ public:
       return res;
     }
 
-    // 5. Run 2-pass 6-DoF Sparse Schur-Complement LM Bundle Adjustment.
+    // 5. Run 2-pass 6-DoF Parallel Sparse Schur-Complement LM Bundle Adjustment.
     // Parameterization: world-to-camera (R_cw, t_cw) so X_c = R_cw * X_w + t_cw.
     std::vector<Eigen::Matrix3d> R_cw((size_t)M), R_cw_vio((size_t)M);
     std::vector<Eigen::Vector3d> t_cw((size_t)M), t_cw_vio((size_t)M);
@@ -888,7 +2105,7 @@ public:
       return res;
     }
 
-    // Lightweight mutable working rays so photometric refinement never mutates `snap`.
+    // Lightweight mutable working rays so photometric refinement & track completion never mutate `snap`.
     std::vector<std::vector<float>> work_un((size_t)M);
     std::vector<std::vector<uint8_t>> work_refined((size_t)M);
     for (int i = 0; i < M; ++i) {
@@ -906,27 +2123,225 @@ public:
     // Re-triangulate & prune bad observations / behind-camera points.
     retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.8, opt.min_tri_angle_deg);
 
-    // Multi-view 960x720 photometric patch alignment: overcomes RaCo-C 384x288 quantization
-    // using the Pass-1 3D geometry to predict exact local 2x2 affine warps before Pass 2.
+    // Snapshot Pass-1 state for strict Pass-2 rollback guard.
+    const std::vector<Eigen::Matrix3d> R_cw_p1 = R_cw;
+    const std::vector<Eigen::Vector3d> t_cw_p1 = t_cw;
+    const std::vector<BaPoint> points_p1 = points;
+    const std::vector<std::vector<float>> work_un_p1 = work_un;
+    const std::vector<std::vector<uint8_t>> work_refined_p1 = work_refined;
+    const double rms_p1 = computeRawRmsPx(work_un_p1, snap.cam, R_cw_p1, t_cw_p1, points_p1);
+    int valid_p1 = 0;
+    for (const auto& p : points_p1) if (p.valid) ++valid_p1;
+
+    // Optional full-scan laser depth tagging onto ALL keypoints (including freshly extracted 1536
+    // offline FP16 keypoints) using Pass-1's globally consistent 6-DoF camera trajectory.
+    std::vector<std::vector<float>> work_laser_z;
+    if (opt.use_laser_depth && opt.post_pass1_laser_depth_fn) {
+      work_laser_z.resize((size_t)M);
+      for (int i = 0; i < M; ++i) work_laser_z[i] = kfs[i]->laser_z_m;
+      opt.post_pass1_laser_depth_fn(kfs, snap.cam, R_cw_p1, t_cw_p1, work_laser_z);
+    }
+    Options opt_p2 = opt;
+    const std::vector<std::vector<float>>* laser_z_ptr =
+        work_laser_z.empty() ? nullptr : &work_laser_z;
+
+    // Self-consistency pre-gate: before injecting tight laser depth priors into Pass-2 BA, verify
+    // that the laser plane agrees with Pass-1's visual triangulation (catches bumped/uncalibrated
+    // laser planes before biased laser terms can overpower IMU gravity or visual scale).
+    if (opt_p2.use_laser_depth) {
+      std::vector<double> z_ratios;
+      z_ratios.reserve(points_p1.size() * 2);
+      for (const auto& pt : points_p1) {
+        if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
+        for (const auto& ob : pt.obs) {
+          if (ob.kf < 0 || ob.kf >= M || ob.kp < 0) continue;
+          const std::vector<float>& lz_vec =
+              (laser_z_ptr && ob.kf < (int)laser_z_ptr->size() && !(*laser_z_ptr)[ob.kf].empty())
+                  ? (*laser_z_ptr)[ob.kf]
+                  : kfs[ob.kf]->laser_z_m;
+          if (ob.kp >= (int)lz_vec.size()) continue;
+          const float raw_z = lz_vec[ob.kp];
+          if (!std::isfinite(raw_z) || raw_z < 0.06f || raw_z > 2.50f) continue;
+          const Eigen::Vector3d xc = R_cw_p1[ob.kf] * pt.X + t_cw_p1[ob.kf];
+          if (!xc.allFinite() || xc.z() <= 0.05) continue;
+          const double r = xc.z() / double(raw_z);
+          if (r >= 0.50 && r <= 2.00) z_ratios.push_back(r);
+        }
+      }
+      if (z_ratios.size() >= 12) {
+        std::sort(z_ratios.begin(), z_ratios.end());
+        const size_t n = z_ratios.size();
+        const double med = z_ratios[n / 2];
+        const double p25 = z_ratios[n / 4];
+        const double p75 = z_ratios[(3 * n) / 4];
+        const double iqr = p75 - p25;
+        if (std::fabs(med - 1.0) > 0.055 || iqr > 0.12) {
+          GBALOGW("Pass-2 laser depth skipped: plane-vs-visual mismatch (n=%zu med=%.4f iqr=%.4f)",
+                  n, med, iqr);
+          opt_p2.use_laser_depth = false;
+          laser_z_ptr = nullptr;
+        } else {
+          GBALOG("Pass-2 laser depth consistency OK (n=%zu med=%.4f iqr=%.4f)", n, med, iqr);
+        }
+      }
+    }
+
+    int full_uw_kfs = 0;
+    int full_wide_kfs = 0;
+    for (int i = 0; i < M; ++i) {
+      if (hasFullUwLuma(*kfs[i])) ++full_uw_kfs;
+      if (hasFullWideLuma(*kfs[i])) ++full_wide_kfs;
+    }
+
+    // Multi-view UW photometric refinement + full-image coarse-to-fine ZNCC track completion
+    // (or legacy 15x15 patch fallback when full-resolution uw_luma is absent).
+    bool used_full_or_wide = false;
     if (opt.use_patch_refine) {
       const auto t_p0 = std::chrono::steady_clock::now();
-      refineTracksPhotometric(kfs, snap.cam, R_cw, t_cw, points,
-                              work_un, work_refined,
-                              res.patch_tracks_refined, res.patch_obs_refined);
+      if (opt.enable_full_img_zncc_completion && full_uw_kfs >= 2) {
+        bool uw_gpu = false;
+        refineAndCompleteUwTracksFullImage(
+            kfs, snap.cam, R_cw, t_cw, points,
+            work_un, work_refined, num_threads,
+            res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, uw_gpu);
+        if (uw_gpu) res.used_gpu_zncc = true;
+        if (res.patch_obs_refined > 0 || res.uw_obs_completed > 0) used_full_or_wide = true;
+      } else {
+        refineTracksPhotometric(kfs, snap.cam, R_cw, t_cw, points,
+                                work_un, work_refined,
+                                res.patch_tracks_refined, res.patch_obs_refined);
+        if (res.patch_obs_refined > 0) used_full_or_wide = true;
+      }
       res.patch_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_p0).count();
     }
 
-    // Pass 2: tight sub-pixel 6-DoF polish (also reports active calibrated laser depth terms).
-    res.laser_depth_terms = runSchurLmPass(kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
-                                           R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt);
+    // Multi-view 1920x1440 Wide (cam1) dense full-image ZNCC track building (or legacy 21x21 fallback):
+    // independent high-resolution 3D points coupled onto the exact same 6-DoF camera trajectory.
+    std::vector<WideBaPoint> wide_points;
+    const int max_wide_pts = effectiveMaxWideBaPoints(opt);
+    if (opt.use_wide_patch_ba && max_wide_pts > 0 &&
+        snap.has_cam1 && snap.cam1.fx > 10.0 && snap.cam1.fy > 10.0) {
+      const auto t_w0 = std::chrono::steady_clock::now();
+      if (opt.enable_full_img_zncc_completion && full_wide_kfs >= 2) {
+        bool wide_gpu = false;
+        buildWidePhotometricTracksFullImage(
+            kfs, snap.cam, snap.cam1, R_cw, t_cw, points, max_wide_pts, num_threads,
+            wide_points, wide_gpu);
+        if (wide_gpu) res.used_gpu_zncc = true;
+      } else {
+        buildWidePhotometricTracks(kfs, snap.cam, snap.cam1, R_cw, t_cw, points, max_wide_pts, wide_points);
+      }
+      res.wide_patch_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_w0).count();
+      res.wide_tracks_added = (int)wide_points.size();
+      int wobs = 0;
+      for (const auto& wp : wide_points) wobs += (int)wp.obs.size();
+      res.wide_obs_added = wobs;
+      if (!wide_points.empty()) used_full_or_wide = true;
+    }
 
+    // Pass 2: tight sub-pixel 6-DoF polish (joint cam0 + Wide 1920x1440 + calibrated laser depth).
+    res.laser_depth_terms = runSchurLmPass(
+        kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
+        R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt_p2,
+        wide_points.empty() ? nullptr : &wide_points,
+        snap.has_cam1 ? &snap.cam1 : nullptr,
+        laser_z_ptr);
+
+    // Re-triangulate surviving UW & Wide tracks before final metrics & export.
     retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg);
+    if (!wide_points.empty() && snap.has_cam1) {
+      retriangulateAndPruneWide(kfs, snap.cam1, R_cw, t_cw, wide_points, 2.0, opt.min_tri_angle_deg);
+    }
+
+    // Strict Pass-2 rollback guard: if Pass-2 degraded RMS vs Pass-1, broke pose finiteness,
+    // or pushed scale/gravity outside acceptance bounds that Pass-1 satisfied, cleanly roll back
+    // ZNCC/Wide/Laser terms to the verified Pass-1 state and polish cleanly.
+    auto posesFinite = [](const std::vector<Eigen::Matrix3d>& Rv,
+                          const std::vector<Eigen::Vector3d>& tv) -> bool {
+      for (size_t i = 0; i < Rv.size(); ++i) {
+        if (!Rv[i].allFinite() || !tv[i].allFinite()) return false;
+      }
+      return true;
+    };
+    auto maxGravDelta = [&](const std::vector<Eigen::Matrix3d>& Rv) -> double {
+      double mg = 0.0;
+      for (int i = 0; i < M; ++i) {
+        const Eigen::Vector3d gm = R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
+        const Eigen::Vector3d go = Rv[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
+        const double gd = std::acos(std::clamp(gm.dot(go), -1.0, 1.0)) * (180.0 / M_PI);
+        if (gd > mg) mg = gd;
+      }
+      return mg;
+    };
+    const double scale_p1 = (init_path_len > 0.05) ? (computePathLength(R_cw_p1, t_cw_p1) / init_path_len) : 1.0;
+    const double grav_p1 = maxGravDelta(R_cw_p1);
+    const double scale_p2 = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
+    const double grav_p2 = maxGravDelta(R_cw);
+    const bool p1_scale_ok = (scale_p1 >= opt.min_scale_ratio && scale_p1 <= opt.max_scale_ratio);
+    const bool p2_scale_broke = p1_scale_ok && (scale_p2 < opt.min_scale_ratio || scale_p2 > opt.max_scale_ratio);
+    const bool p2_grav_broke = (grav_p1 <= opt.max_grav_delta_deg) && (grav_p2 > opt.max_grav_delta_deg);
+    const bool used_pass2_laser = (res.laser_depth_terms > 0);
+    const bool used_pass2_extras = used_full_or_wide || used_pass2_laser;
 
     int valid_final = 0;
     for (const auto& p : points) if (p.valid) ++valid_final;
+    double rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+    const bool p2_bad =
+        !posesFinite(R_cw, t_cw) ||
+        valid_final < std::min(40, valid_p1) ||
+        !std::isfinite(rms_p2) || rms_p2 <= 0.0 ||
+        (used_pass2_extras && (p2_scale_broke || p2_grav_broke ||
+         (std::isfinite(rms_p1) && rms_p1 > 0.0 &&
+          rms_p2 > std::max(rms_p1 * 1.15, rms_p1 + 0.25) && rms_p2 > 0.40)));
+    if (p2_bad && used_pass2_extras) {
+      GBALOGW("Pass-2 ZNCC/Wide/Laser rollback triggered (rms %.3f->%.3f px, scale %.4f->%.4f, grav %.2f->%.2f deg, pts %d->%d, laser=%d); retrying clean Pass-2",
+              rms_p1, rms_p2, scale_p1, scale_p2, grav_p1, grav_p2, valid_p1, valid_final, res.laser_depth_terms);
+      R_cw = R_cw_p1;
+      t_cw = t_cw_p1;
+      points = points_p1;
+      work_un = work_un_p1;
+      work_refined = work_refined_p1;
+      wide_points.clear();
+      res.patch_tracks_refined = 0;
+      res.patch_obs_refined = 0;
+      res.uw_obs_completed = 0;
+      res.wide_tracks_added = 0;
+      res.wide_obs_added = 0;
+      laser_z_ptr = nullptr;
+      Options opt_rollback = opt;
+      opt_rollback.use_laser_depth = false;
+      res.laser_depth_terms = runSchurLmPass(
+          kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
+          R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt_rollback,
+          nullptr, nullptr, nullptr);
+      retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg);
+      valid_final = 0;
+      for (const auto& p : points) if (p.valid) ++valid_final;
+      rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+      const double scale_rb = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
+      const double grav_rb = maxGravDelta(R_cw);
+      const bool rb_scale_broke = p1_scale_ok && (scale_rb < opt.min_scale_ratio || scale_rb > opt.max_scale_ratio);
+      const bool rb_grav_broke = (grav_p1 <= opt.max_grav_delta_deg) && (grav_rb > opt.max_grav_delta_deg);
+      if (!posesFinite(R_cw, t_cw) || !std::isfinite(rms_p2) ||
+          rb_scale_broke || rb_grav_broke ||
+          (std::isfinite(rms_p1) && rms_p1 > 0.0 && rms_p2 > rms_p1 * 1.15 && rms_p2 > 0.40)) {
+        R_cw = R_cw_p1;
+        t_cw = t_cw_p1;
+        points = points_p1;
+        work_un = work_un_p1;
+        work_refined = work_refined_p1;
+        valid_final = valid_p1;
+        rms_p2 = rms_p1;
+      }
+    }
+
     res.points_final = valid_final;
-    res.final_rms_px = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+    res.final_rms_px = rms_p2;
+    if (!wide_points.empty() && snap.has_cam1) {
+      res.wide_final_rms_px = computeWideRawRmsHiPx(kfs, snap.cam1, R_cw, t_cw, wide_points);
+    }
     res.ba_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_ba0).count();
 
@@ -991,10 +2406,16 @@ public:
     }
 
     // 7. Export exact per-knot 6-DoF residual transforms mapping recorded poses -> BA poses,
-    //    plus all globally bundle-adjusted 3D object landmarks for Pre-Scan BA Lock & PLY export.
+    //    plus all globally bundle-adjusted 3D object landmarks (UW + optional converged Wide)
+    //    for Pre-Scan BA Lock & PLY export.
     if (res.accepted) {
       res.deltas_6dof = buildResidualDeltas6DoF(kfs, res.opt_R_WC, res.opt_p_CinW, snap.live_drift_log);
-      res.opt_points = exportOptimizedPoints(kfs, work_un, snap.cam, sel, R_cw, t_cw, res.opt_p_CinW, points);
+      res.opt_points = exportOptimizedPoints(
+          kfs, work_un, snap.cam, sel, R_cw, t_cw, res.opt_p_CinW, points,
+          (opt.include_wide_points_in_output && snap.has_cam1 && !wide_points.empty()) ? &wide_points : nullptr,
+          snap.has_cam1 ? &snap.cam1 : nullptr,
+          &res.wide_points_exported,
+          laser_z_ptr);
       // Recompute max_shift_mm / max_rot_deg of the exported residual deltas for accurate UI summary.
       double exp_max_mm = 0.0;
       double exp_max_deg = 0.0;
@@ -1014,19 +2435,57 @@ public:
     }
 
     finalizeReport();
-    GBALOG("accepted=%d (%s) kfs=%d/%d(anc=%d,pre=%d) pairs=%d(seq=%d,loop=%d) pts=%d(laser=%d) patch=%d/%d(%.0fms) rms=%.2f->%.2fpx scale=%.4f grav=%.2fdeg shift=%.1fmm/%.2fdeg t=%.0fms(m=%.0f,ba=%.0f)",
+    const char* match_tag = res.used_offline_fp16
+        ? (res.used_gpu_mnn ? "gpuMnn128+lg+" : "cpuMnn128+lg+")
+        : (opt.use_hybrid_cpu_gpu_matcher
+               ? (res.used_gpu_mnn ? "gpuMnn" : "cpuMnn")
+               : (match_fn ? "lg" : "cpuMnn"));
+    GBALOG("accepted=%d (%s) fp16=%d(%s,reext=%.0fms,avgKp=%d) kfs=%d/%d(anc=%d,pre=%d) pairs=%d(seq=%d,loop=%d) pts=%d(laser=%d) patch=%d/%d(+%dcomp,%.0fms) wide=%d/%d(exp=%d,%.2fhiPx,%.0fms) gpuZncc=%d rms=%.2f->%.2fpx scale=%.4f grav=%.2fdeg shift=%.1fmm/%.2fdeg t=%.0fms(m=%.0fms(%s=%.0f + lg=%d(+%dupg):%.0f),ba=%.0fms)",
            res.accepted ? 1 : 0, res.reject_reason.c_str(),
+           res.used_offline_fp16 ? 1 : 0, res.offline_backend.c_str(), res.reextract_ms, res.offline_avg_kp,
            res.kfs_used, res.kfs_total, res.fixed_anchors, res.prescan_anchors,
            res.pairs_tried, res.seq_pairs_verified, res.loop_pairs_verified,
            res.points_final, res.laser_depth_terms,
-           res.patch_tracks_refined, res.patch_obs_refined, res.patch_ms,
+           res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, res.patch_ms,
+           res.wide_tracks_added, res.wide_obs_added, res.wide_points_exported, res.wide_final_rms_px, res.wide_patch_ms,
+           res.used_gpu_zncc ? 1 : 0,
            res.init_rms_px, res.final_rms_px, res.scale_ratio,
            res.max_grav_delta_deg, res.max_shift_mm, res.max_rot_deg,
-           res.total_ms, res.match_ms, res.ba_ms);
+           res.total_ms, res.match_ms, match_tag, res.mnn_ms, res.lg_fallback_calls, res.lg_upgraded_pairs, res.lg_ms, res.ba_ms);
     return res;
   }
 
 private:
+  static int resolveNumThreads(const Options& opt) {
+    if (opt.ba_num_threads > 0) return std::clamp(opt.ba_num_threads, 1, 16);
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const int n = hw > 0 ? static_cast<int>(hw) : 4;
+    return std::clamp(n, 1, 5);
+  }
+
+  static int effectiveMaxBaPoints(const Options& opt) {
+    if (opt.max_ba_points != kMaxBaPoints) return std::max(1, opt.max_ba_points);
+    if (opt.max_points != kMaxBaPoints) return std::max(1, opt.max_points);
+    return kMaxBaPoints;
+  }
+
+  static int effectiveMaxWideBaPoints(const Options& opt) {
+    return std::max(0, opt.max_wide_ba_points);
+  }
+
+  static bool hasFullUwLuma(const Keyframe& kf) {
+    return kf.uw_luma && kf.uw_luma_w >= 32 && kf.uw_luma_h >= 32 &&
+           std::isfinite(kf.uw_luma_scale) && kf.uw_luma_scale >= 0.5f &&
+           kf.uw_luma->size() >= static_cast<size_t>(kf.uw_luma_w) * static_cast<size_t>(kf.uw_luma_h);
+  }
+
+  static bool hasFullWideLuma(const Keyframe& kf) {
+    return kf.has_wide && kf.wide_luma && kf.wide_luma_w >= 32 && kf.wide_luma_h >= 32 &&
+           std::isfinite(kf.wide_luma_scale) && kf.wide_luma_scale >= 1.0f &&
+           kf.wide_luma->size() >= static_cast<size_t>(kf.wide_luma_w) * static_cast<size_t>(kf.wide_luma_h) &&
+           kf.wide_R_10.allFinite() && kf.wide_t_10.allFinite();
+  }
+
   struct CandPair {
     int a, b;
     bool is_loop;
@@ -1049,12 +2508,172 @@ private:
     std::vector<TrackObs> obs;
     bool valid = false;
     bool spans_loop = false;
+    bool in_roi = false;
+    bool has_laser_depth = false;
   };
+
+  struct WideObs {
+    int kf = -1;
+    double un_x = 0.0;
+    double un_y = 0.0;
+    bool in_roi = false;
+  };
+
+  struct WideBaPoint {
+    Eigen::Vector3d X = Eigen::Vector3d::Zero();
+    std::vector<WideObs> obs;
+    bool valid = false;
+    int parent_pt_idx = -1;
+    bool in_roi = false;
+    bool spans_loop = false;
+    bool has_laser_depth = false;
+  };
+
+  struct ZnccImageView {
+    const uint8_t* luma = nullptr;
+    int width = 0;
+    int height = 0;
+  };
+
+  struct ZnccBatchJob {
+    int ref_img_idx = -1;
+    int tgt_img_idx = -1;
+    float ref_u = 0.0f;
+    float ref_v = 0.0f;
+    float tgt_u = 0.0f;
+    float tgt_v = 0.0f;
+    float a00 = 1.0f, a01 = 0.0f, a10 = 0.0f, a11 = 1.0f;
+    float max_shift_px = 6.0f;
+    float min_zncc = 0.82f;
+    float tpl_scale = 1.0f;
+    int tpl_id = -1;  // optional index into prebuilt CPU PatchTemplate array
+  };
+
+  struct ZnccBatchResult {
+    float du = 0.0f;
+    float dv = 0.0f;
+    float zncc = -1.0f;
+    float zncc0 = -1.0f;
+    int32_t valid = 0;
+  };
+
+  /// Dispatches a full-image coarse-to-fine ZNCC batch to Android Vulkan `VkComputeHub` when
+  /// available, falling back seamlessly to parallel multi-threaded CPU evaluation.
+  static void runZnccBatch(
+      const std::vector<ZnccImageView>& images,
+      const std::vector<ZnccBatchJob>& jobs,
+      const std::vector<PatchTemplate>* prebuilt_tpls,
+      int num_threads,
+      std::vector<ZnccBatchResult>& out_results,
+      bool& out_used_gpu) {
+    out_used_gpu = false;
+    out_results.assign(jobs.size(), ZnccBatchResult{});
+    if (jobs.empty() || images.empty()) return;
+
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+    if (VkComputeHub::instance().isAvailable()) {
+      std::vector<VkComputeHub::FullImageView> vk_imgs;
+      vk_imgs.reserve(images.size());
+      for (const auto& iv : images) {
+        vk_imgs.push_back(VkComputeHub::FullImageView{iv.luma, iv.width, iv.height});
+      }
+      std::vector<VkComputeHub::ZnccJob> vk_jobs;
+      vk_jobs.reserve(jobs.size());
+      for (const auto& jb : jobs) {
+        VkComputeHub::ZnccJob vj;
+        vj.ref_img_idx = jb.ref_img_idx;
+        vj.tgt_img_idx = jb.tgt_img_idx;
+        vj.ref_u = jb.ref_u;
+        vj.ref_v = jb.ref_v;
+        vj.tgt_u = jb.tgt_u;
+        vj.tgt_v = jb.tgt_v;
+        vj.a00 = jb.a00;
+        vj.a01 = jb.a01;
+        vj.a10 = jb.a10;
+        vj.a11 = jb.a11;
+        vj.max_shift_px = jb.max_shift_px;
+        vj.min_zncc = jb.min_zncc;
+        vj.tpl_scale = jb.tpl_scale;
+        vk_jobs.push_back(vj);
+      }
+      std::vector<VkComputeHub::ZnccResult> vk_res;
+      if (VkComputeHub::instance().alignZnccBatch(vk_imgs, vk_jobs, vk_res) &&
+          vk_res.size() == jobs.size()) {
+        for (size_t i = 0; i < jobs.size(); ++i) {
+          out_results[i].du = vk_res[i].du;
+          out_results[i].dv = vk_res[i].dv;
+          out_results[i].zncc = vk_res[i].zncc;
+          out_results[i].zncc0 = vk_res[i].zncc0;
+          out_results[i].valid = vk_res[i].valid;
+        }
+        out_used_gpu = true;
+        return;
+      }
+    }
+#endif
+
+    // Parallel CPU coarse-to-fine ZNCC fallback (deterministic per-job output slot).
+    const int n_jobs = (int)jobs.size();
+    const int n_w = (num_threads > 1 && n_jobs >= 32) ? std::min(num_threads, n_jobs) : 1;
+    auto runRange = [&](int j0, int j1) {
+      PatchTemplate local_tpl;
+      for (int ji = j0; ji < j1; ++ji) {
+        const auto& jb = jobs[(size_t)ji];
+        if (jb.ref_img_idx < 0 || jb.ref_img_idx >= (int)images.size() ||
+            jb.tgt_img_idx < 0 || jb.tgt_img_idx >= (int)images.size()) {
+          continue;
+        }
+        const PatchTemplate* tpl_ptr = nullptr;
+        if (prebuilt_tpls && jb.tpl_id >= 0 && jb.tpl_id < (int)prebuilt_tpls->size()) {
+          tpl_ptr = &(*prebuilt_tpls)[(size_t)jb.tpl_id];
+        } else {
+          const auto& rimg = images[(size_t)jb.ref_img_idx];
+          if (!buildPatchTemplateFromImage(
+                  rimg.luma, rimg.width, rimg.height,
+                  jb.ref_u, jb.ref_v, jb.tpl_scale, local_tpl)) {
+            continue;
+          }
+          tpl_ptr = &local_tpl;
+        }
+        const auto& timg = images[(size_t)jb.tgt_img_idx];
+        Eigen::Matrix2d A;
+        A << double(jb.a00), double(jb.a01),
+             double(jb.a10), double(jb.a11);
+        Eigen::Vector2d delta;
+        double zncc = -1.0, zncc0 = -1.0;
+        if (alignPatchPairZnccCoarseToFineOnImage(
+                *tpl_ptr, timg.luma, timg.width, timg.height,
+                jb.tgt_u, jb.tgt_v, A, jb.max_shift_px, jb.min_zncc, jb.tpl_scale,
+                delta, zncc, zncc0)) {
+          auto& r = out_results[(size_t)ji];
+          r.du = static_cast<float>(delta.x());
+          r.dv = static_cast<float>(delta.y());
+          r.zncc = static_cast<float>(zncc);
+          r.zncc0 = static_cast<float>(zncc0);
+          r.valid = 1;
+        }
+      }
+    };
+    if (n_w == 1) {
+      runRange(0, n_jobs);
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve((size_t)(n_w - 1));
+      for (int t = 1; t < n_w; ++t) {
+        const int a = (int)(((int64_t)t * (int64_t)n_jobs) / (int64_t)n_w);
+        const int b = (int)(((int64_t)(t + 1) * (int64_t)n_jobs) / (int64_t)n_w);
+        if (a < b) threads.emplace_back(runRange, a, b);
+      }
+      runRange(0, (int)((int64_t)n_jobs / (int64_t)n_w));
+      for (auto& th : threads) th.join();
+    }
+  }
 
   static std::vector<int> selectKeyframes(const std::vector<Keyframe>& kfs, int max_kfs) {
     const int N = (int)kfs.size();
     const int cap = std::max(6, max_kfs);
     if (N <= cap) {
+      // Keep ALL keyframes when total KFs <= opt.max_kfs (never drop fixed/prescan anchors!).
       std::vector<int> all((size_t)N);
       std::iota(all.begin(), all.end(), 0);
       return all;
@@ -1064,15 +2683,17 @@ private:
     keep[N - 1] = 1;
     int kept = 2;
 
-    // Preserve fixed 2-World / Pre-Scan BA anchors (thinned uniformly if > cap / 3) so
-    // non-fixed laser-capture keyframes ALWAYS keep >= 2/3 of the BA budget.
+    // Preserve fixed 2-World / Pre-Scan BA anchors without harshly truncating them when scan_idx
+    // doesn't need 2/3 of the budget, while ensuring non-fixed scan KFs keep up to 2/3 when huge.
     std::vector<int> fixed_idx;
     std::vector<int> scan_idx;
     for (int i = 1; i < N - 1; ++i) {
       if (kfs[i].is_fixed_anchor || kfs[i].is_prescan_anchor) fixed_idx.push_back(i);
       else scan_idx.push_back(i);
     }
-    const int fixed_budget = std::min((int)fixed_idx.size(), cap / 3);
+    const int avail = std::max(0, cap - kept);
+    const int scan_reserved = std::min((int)scan_idx.size(), (avail * 2) / 3);
+    const int fixed_budget = std::min((int)fixed_idx.size(), std::max(avail / 3, avail - scan_reserved));
     if (fixed_budget > 0) {
       for (int k = 0; k < fixed_budget; ++k) {
         const int idx = fixed_idx[(size_t)((k * (int)fixed_idx.size()) / fixed_budget)];
@@ -1184,7 +2805,17 @@ private:
         const double dist = (kfs[j]->p_CinW_init - kfs[i]->p_CinW_init).norm();
         const double dot = look[i].dot(look[j]);
         double gsim = 0.0;
-        for (int c = 0; c < kDescDim; ++c) gsim += double(kfs[i]->global_desc[c]) * double(kfs[j]->global_desc[c]);
+        if (!kfs[i]->global_desc_vec.empty() &&
+            kfs[i]->global_desc_vec.size() == kfs[j]->global_desc_vec.size()) {
+          const size_t gd = kfs[i]->global_desc_vec.size();
+          for (size_t c = 0; c < gd; ++c) {
+            gsim += double(kfs[i]->global_desc_vec[c]) * double(kfs[j]->global_desc_vec[c]);
+          }
+        } else {
+          for (int c = 0; c < kDescDim; ++c) {
+            gsim += double(kfs[i]->global_desc[c]) * double(kfs[j]->global_desc[c]);
+          }
+        }
         const bool spatial_hit = (dist <= 0.70 && dot >= 0.45 && gsim >= 0.48);
         const bool visual_hit = (gsim >= 0.70 && dot >= 0.25);
         if (spatial_hit || visual_hit) {
@@ -1506,8 +3137,9 @@ private:
       t_cw[i] = -R_cw[i] * kfs[i]->p_CinW_init;
     }
 
+    const int max_pts = effectiveMaxBaPoints(opt);
     std::vector<BaPoint> out;
-    out.reserve(std::min<size_t>(clusters.size(), (size_t)opt.max_points * 2));
+    out.reserve(std::min<size_t>(clusters.size(), (size_t)max_pts * 2));
     for (auto& kv : clusters) {
       auto& obs = kv.second.obs;
       if (obs.size() < 2) continue;
@@ -1534,19 +3166,36 @@ private:
       bp.obs = std::move(clean);
       bp.valid = true;
       bp.spans_loop = kv.second.spans_loop;
+      for (const auto& ob : bp.obs) {
+        const Keyframe& kf = *kfs[ob.kf];
+        if (kf.roi_active && ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) {
+          bp.in_roi = true;
+        }
+        if (ob.kp < (int)kf.laser_z_m.size() &&
+            std::isfinite(kf.laser_z_m[ob.kp]) &&
+            kf.laser_z_m[ob.kp] >= 0.06f && kf.laser_z_m[ob.kp] <= 2.50f) {
+          bp.has_laser_depth = true;
+        }
+      }
       out.push_back(std::move(bp));
     }
 
-    // Keep up to opt.max_points ranked by (spans_loop, observation count desc).
-    if ((int)out.size() > opt.max_points) {
+    // Keep up to max_pts, prioritizing in_roi (3D Scan Box) and has_laser_depth tracks over
+    // background clutter so object/laser landmarks are never evicted!
+    if ((int)out.size() > max_pts) {
+      auto rankScore = [](const BaPoint& p) -> int {
+        int sc = (int)p.obs.size() * 10;
+        if (p.in_roi) sc += 10000;
+        if (p.has_laser_depth) sc += 8000;
+        if (p.spans_loop) sc += 4000;
+        return sc;
+      };
       std::nth_element(
-          out.begin(), out.begin() + opt.max_points, out.end(),
-          [](const BaPoint& a, const BaPoint& b) {
-            const int sa = (a.spans_loop ? 1000 : 0) + (int)a.obs.size();
-            const int sb = (b.spans_loop ? 1000 : 0) + (int)b.obs.size();
-            return sa > sb;
+          out.begin(), out.begin() + max_pts, out.end(),
+          [&](const BaPoint& a, const BaPoint& b) {
+            return rankScore(a) > rankScore(b);
           });
-      out.resize((size_t)opt.max_points);
+      out.resize((size_t)max_pts);
     }
     return out;
   }
@@ -1765,6 +3414,1405 @@ private:
     }
   }
 
+  /// Full-resolution UW (e.g. 960x720) multi-view photometric refinement & track completion:
+  ///   1. Refines existing UW observations directly on full `uw_luma` (coarse-to-fine pull-in
+  ///      up to ~5+ canonical px, zero 15x15 patch-edge clipping!).
+  ///   2. Projects every converged Pass-1 3D point (prioritizing 2-view, ROI & laser tracks) into
+  ///      ALL covisible selected KFs carrying `uw_luma` (<= 45 deg viewing angle, depth 0.08..2.5 m,
+  ///      >= 12 px margin, not already in `pt.obs`), dispatches ONE batched GPU Vulkan / parallel
+  ///      CPU ZNCC pass, re-triangulates `pt.X`, and appends verified (`zncc >= 0.82`, post-align
+  ///      reprojection `< 2.5 px`) observations to `pt.obs`!
+  static void refineAndCompleteUwTracksFullImage(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      std::vector<BaPoint>& points,
+      std::vector<std::vector<float>>& work_un,
+      std::vector<std::vector<uint8_t>>& work_refined,
+      int num_threads,
+      int& out_tracks_refined,
+      int& out_obs_refined,
+      int& out_obs_completed,
+      bool& out_used_gpu) {
+    out_tracks_refined = 0;
+    out_obs_refined = 0;
+    out_obs_completed = 0;
+    out_used_gpu = false;
+
+    const int M = (int)kfs.size();
+    std::vector<ZnccImageView> images;
+    std::vector<int> kf_to_img((size_t)M, -1);
+    std::vector<Eigen::Vector3d> C_w((size_t)M, Eigen::Vector3d::Zero());
+    images.reserve((size_t)M);
+    for (int i = 0; i < M; ++i) {
+      C_w[i] = -R_cw[i].transpose() * t_cw[i];
+      if (hasFullUwLuma(*kfs[i])) {
+        kf_to_img[i] = (int)images.size();
+        images.push_back(ZnccImageView{kfs[i]->uw_luma->data(), kfs[i]->uw_luma_w, kfs[i]->uw_luma_h});
+      }
+    }
+    if (images.size() < 2) return;
+
+    // Prioritize in_roi, laser-depth, 2-view, and loop-spanning tracks first.
+    std::vector<int> pt_order;
+    pt_order.reserve(points.size());
+    for (int pi = 0; pi < (int)points.size(); ++pi) {
+      if (points[pi].valid && points[pi].X.allFinite() && points[pi].obs.size() >= 2) {
+        pt_order.push_back(pi);
+      }
+    }
+    auto trackPrio = [&](int pi) -> int {
+      const auto& p = points[pi];
+      int sc = std::min(100, (int)p.obs.size());
+      if (p.in_roi) sc += 10000;
+      if (p.has_laser_depth) sc += 8000;
+      if (p.obs.size() <= 3) sc += 5000;
+      if (p.spans_loop) sc += 3000;
+      return sc;
+    };
+    std::stable_sort(pt_order.begin(), pt_order.end(),
+                     [&](int a, int b) { return trackPrio(a) > trackPrio(b); });
+
+    struct TrackPlan {
+      int pt_idx = -1;
+      int ref_kf = -1;
+      int ref_kp = -1;
+      Eigen::Vector2d ref_un = Eigen::Vector2d::Zero();
+      int job_begin = 0;
+      int job_end = 0;
+    };
+    struct JobMeta {
+      int track_slot = -1;
+      int kf = -1;
+      int kp = -1;            // existing kp index, or -1 for track completion
+      bool is_completion = false;
+      double orig_rerr = 0.0;
+      double sc_j = 1.0;
+    };
+
+    // Generous job budget (larger when GPU Vulkan is available on Android).
+    bool gpu_hint = false;
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+    gpu_hint = VkComputeHub::instance().isAvailable();
+#endif
+    const int kMaxTotalJobs = gpu_hint ? 160000 : 80000;
+    const int kMaxCompPerTrack = 16;
+
+    std::vector<PatchTemplate> prebuilt_tpls;
+    std::vector<ZnccBatchJob> jobs;
+    std::vector<JobMeta> metas;
+    std::vector<TrackPlan> plans;
+    prebuilt_tpls.reserve(pt_order.size());
+    jobs.reserve(std::min<size_t>(pt_order.size() * 8, (size_t)kMaxTotalJobs));
+    metas.reserve(jobs.capacity());
+    plans.reserve(pt_order.size());
+
+    struct ExistCand {
+      int kf;
+      int kp;
+      Eigen::Vector3d X_c;
+      Eigen::Vector3d vw;
+      double rerr;
+      double ref_u;
+      double ref_v;
+      double ref_score;
+    };
+    std::vector<ExistCand> cands;
+    cands.reserve(32);
+    std::vector<uint8_t> kf_in_track((size_t)M, 0u);
+    std::vector<int> comp_kfs;
+    comp_kfs.reserve((size_t)M);
+
+    for (int pi : pt_order) {
+      if ((int)jobs.size() >= kMaxTotalJobs) break;
+      const BaPoint& pt = points[pi];
+      cands.clear();
+      Eigen::Vector3d v_sum = Eigen::Vector3d::Zero();
+
+      for (const auto& ob : pt.obs) {
+        if (ob.kf < 0 || ob.kf >= M || kf_to_img[ob.kf] < 0) continue;
+        if (ob.kp < 0 || ob.kp * 2 + 1 >= (int)work_un[ob.kf].size()) continue;
+        const Keyframe& kf = *kfs[ob.kf];
+        const Eigen::Vector3d X_c = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
+        if (!X_c.allFinite() || X_c.z() < 0.06 || X_c.z() > 8.0) continue;
+        const Eigen::Vector3d dv = C_w[ob.kf] - pt.X;
+        const double dnorm = dv.norm();
+        if (!std::isfinite(dnorm) || dnorm < 0.05) continue;
+        const Eigen::Vector3d vw = dv / dnorm;
+        const double x_n = X_c.x() / X_c.z();
+        const double y_n = X_c.y() / X_c.z();
+        const double un_x = double(work_un[ob.kf][ob.kp * 2]);
+        const double un_y = double(work_un[ob.kf][ob.kp * 2 + 1]);
+        const double rerr = std::hypot(cam.fx * (x_n - un_x), cam.fy * (y_n - un_y));
+        if (!std::isfinite(rerr) || rerr > 6.0) continue;
+
+        const Eigen::Vector2d uv_obs = cam.projectNormalized(un_x, un_y);
+        const double sc = double(kf.uw_luma_scale);
+        const double u_hi = (uv_obs.x() + 0.5) * sc - 0.5;
+        const double v_hi = (uv_obs.y() + 0.5) * sc - 0.5;
+        v_sum += vw;
+        cands.push_back({ob.kf, ob.kp, X_c, vw, rerr, u_hi, v_hi, 0.0});
+      }
+      if (cands.empty()) continue;
+      const double vs_norm = v_sum.norm();
+      if (!std::isfinite(vs_norm) || vs_norm < 1e-6) continue;
+      const Eigen::Vector3d n_w = v_sum / vs_norm;
+
+      for (auto& c : cands) {
+        c.ref_score = c.vw.dot(n_w) / (1.0 + 0.25 * c.rerr);
+      }
+      std::sort(cands.begin(), cands.end(),
+                [](const ExistCand& a, const ExistCand& b) { return a.ref_score > b.ref_score; });
+
+      int ref_slot = -1;
+      PatchTemplate tpl;
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if (cands[ci].vw.dot(n_w) < 0.5) continue;
+        const Keyframe& kf_r = *kfs[cands[ci].kf];
+        if (buildPatchTemplateFromImage(
+                kf_r.uw_luma->data(), kf_r.uw_luma_w, kf_r.uw_luma_h,
+                static_cast<float>(cands[ci].ref_u), static_cast<float>(cands[ci].ref_v),
+                1.0f, tpl)) {
+          ref_slot = (int)ci;
+          break;
+        }
+      }
+      if (ref_slot < 0) continue;
+
+      const ExistCand& ref = cands[(size_t)ref_slot];
+      const Keyframe& kf_ref = *kfs[ref.kf];
+      const double Z_ref = ref.X_c.z();
+      const double x_ref = ref.X_c.x() / Z_ref;
+      const double y_ref = ref.X_c.y() / Z_ref;
+      if (x_ref * x_ref + y_ref * y_ref > 4.0) continue;
+
+      const Eigen::Vector3d m_ref = -(R_cw[ref.kf] * n_w);
+      const double D_ref = m_ref.dot(ref.X_c);
+      if (!std::isfinite(D_ref) || D_ref <= 0.1 * ref.X_c.norm()) continue;
+      Eigen::Matrix<double, 3, 2> dP_ref;
+      dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c;
+      dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c;
+
+      const Eigen::Matrix2d Jd_ref = cam.distortJacobian(x_ref, y_ref);
+      Eigen::Matrix2d K_hi_ref;
+      K_hi_ref.row(0) = (cam.fx * double(kf_ref.uw_luma_scale)) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (cam.fy * double(kf_ref.uw_luma_scale)) * Jd_ref.row(1);
+      const double det_kref = K_hi_ref.determinant();
+      if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
+      const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
+
+      auto computeLocalWarp = [&](int tgt_kf, const Eigen::Vector3d& X_c_j, Eigen::Matrix2d& out_A) -> bool {
+        const double Z_j = X_c_j.z();
+        const double x_j = X_c_j.x() / Z_j;
+        const double y_j = X_c_j.y() / Z_j;
+        if (x_j * x_j + y_j * y_j > 4.0) return false;
+        const Keyframe& kf_j = *kfs[tgt_kf];
+        const Eigen::Matrix3d R_j_ref = R_cw[tgt_kf] * R_cw[ref.kf].transpose();
+        const Eigen::Matrix<double, 3, 2> dP_j = R_j_ref * dP_ref;
+        const double iz_j = 1.0 / Z_j;
+        Eigen::Matrix<double, 2, 3> J_proj_j;
+        J_proj_j << iz_j, 0.0, -x_j * iz_j,
+                    0.0, iz_j, -y_j * iz_j;
+        const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
+        const Eigen::Matrix2d Jd_j = cam.distortJacobian(x_j, y_j);
+        Eigen::Matrix2d K_hi_j;
+        K_hi_j.row(0) = (cam.fx * double(kf_j.uw_luma_scale)) * Jd_j.row(0);
+        K_hi_j.row(1) = (cam.fy * double(kf_j.uw_luma_scale)) * Jd_j.row(1);
+        out_A = K_hi_j * H_norm * K_hi_ref_inv;
+        const double detA = out_A(0, 0) * out_A(1, 1) - out_A(0, 1) * out_A(1, 0);
+        if (!std::isfinite(detA) || detA <= 0.0) return false;
+        const double s1 = out_A.squaredNorm();
+        const double discA = std::sqrt(std::max(0.0, s1 * s1 - 4.0 * detA * detA));
+        const double sv_max = std::sqrt(0.5 * (s1 + discA));
+        const double sv_min = std::sqrt(std::max(0.0, 0.5 * (s1 - discA)));
+        return std::isfinite(sv_max) && std::isfinite(sv_min) && sv_min >= 0.55 && sv_max <= 1.65;
+      };
+
+      const int tpl_id = (int)prebuilt_tpls.size();
+      const int track_slot = (int)plans.size();
+      const int j_begin = (int)jobs.size();
+
+      // Mark KFs already observing this track.
+      for (const auto& ob : pt.obs) {
+        if (ob.kf >= 0 && ob.kf < M) kf_in_track[ob.kf] = 1u;
+      }
+
+      // A1: Refine all existing observations on full `uw_luma` (coarse-to-fine, zero 15x15 edge clipping!).
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if ((int)ci == ref_slot) continue;
+        if ((int)jobs.size() >= kMaxTotalJobs) break;
+        const ExistCand& tgt = cands[ci];
+        if (tgt.vw.dot(n_w) < 0.5) continue;
+        if (ref.vw.dot(tgt.vw) < 0.707) continue;  // <= 45 deg
+        Eigen::Matrix2d A;
+        if (!computeLocalWarp(tgt.kf, tgt.X_c, A)) continue;
+
+        const Keyframe& kf_j = *kfs[tgt.kf];
+        const double sc_j = double(kf_j.uw_luma_scale);
+        const Eigen::Vector2d uv_proj = cam.projectNormalized(tgt.X_c.x() / tgt.X_c.z(),
+                                                              tgt.X_c.y() / tgt.X_c.z());
+        const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
+        const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
+        if (!std::isfinite(tgt_u) || !std::isfinite(tgt_v) ||
+            tgt_u < 6.0 || tgt_u > double(kf_j.uw_luma_w - 7) ||
+            tgt_v < 6.0 || tgt_v > double(kf_j.uw_luma_h - 7)) {
+          continue;
+        }
+        const float max_sh = std::clamp(5.5f * float(sc_j), 5.0f, 9.0f);
+        ZnccBatchJob jb;
+        jb.ref_img_idx = kf_to_img[ref.kf];
+        jb.tgt_img_idx = kf_to_img[tgt.kf];
+        jb.ref_u = static_cast<float>(ref.ref_u);
+        jb.ref_v = static_cast<float>(ref.ref_v);
+        jb.tgt_u = static_cast<float>(tgt_u);
+        jb.tgt_v = static_cast<float>(tgt_v);
+        jb.a00 = static_cast<float>(A(0, 0));
+        jb.a01 = static_cast<float>(A(0, 1));
+        jb.a10 = static_cast<float>(A(1, 0));
+        jb.a11 = static_cast<float>(A(1, 1));
+        jb.max_shift_px = max_sh;
+        jb.min_zncc = 0.82f;
+        jb.tpl_scale = 1.0f;
+        jb.tpl_id = tpl_id;
+        jobs.push_back(jb);
+        metas.push_back(JobMeta{track_slot, tgt.kf, tgt.kp, false, tgt.rerr, sc_j});
+      }
+
+      // A2: Track completion into ALL covisible selected KFs not already in `pt.obs`
+      // (viewing angle <= 45 deg of ref, depth 0.08..2.5 m, >= 12 px inside image).
+      comp_kfs.clear();
+      for (int k = 0; k < M; ++k) {
+        if (kf_in_track[k] || kf_to_img[k] < 0) continue;
+        const Eigen::Vector3d X_c = R_cw[k] * pt.X + t_cw[k];
+        if (!X_c.allFinite() || X_c.z() < 0.08 || X_c.z() > 2.5) continue;
+        const Eigen::Vector3d dv = C_w[k] - pt.X;
+        const double dnorm = dv.norm();
+        if (!std::isfinite(dnorm) || dnorm < 0.05) continue;
+        const Eigen::Vector3d vw = dv / dnorm;
+        if (vw.dot(n_w) < 0.5 || ref.vw.dot(vw) < 0.707) continue;  // <= 45 deg
+
+        const Keyframe& kf_j = *kfs[k];
+        const double x_j = X_c.x() / X_c.z();
+        const double y_j = X_c.y() / X_c.z();
+        if (x_j * x_j + y_j * y_j > 4.0) continue;
+        const Eigen::Vector2d uv_proj = cam.projectNormalized(x_j, y_j);
+        const double sc_j = double(kf_j.uw_luma_scale);
+        const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
+        const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
+        if (!std::isfinite(tgt_u) || !std::isfinite(tgt_v) ||
+            tgt_u < 12.0 || tgt_u > double(kf_j.uw_luma_w - 13) ||
+            tgt_v < 12.0 || tgt_v > double(kf_j.uw_luma_h - 13)) {
+          continue;
+        }
+        comp_kfs.push_back(k);
+      }
+
+      if ((int)comp_kfs.size() > kMaxCompPerTrack) {
+        // Uniformly subsample across KF indices to maximize multi-view parallax coverage.
+        std::vector<int> sub;
+        sub.reserve((size_t)kMaxCompPerTrack);
+        for (int s = 0; s < kMaxCompPerTrack; ++s) {
+          const size_t idx = (size_t)((s * (int)comp_kfs.size()) / kMaxCompPerTrack);
+          sub.push_back(comp_kfs[idx]);
+        }
+        comp_kfs.swap(sub);
+      }
+
+      for (int k : comp_kfs) {
+        if ((int)jobs.size() >= kMaxTotalJobs) break;
+        const Eigen::Vector3d X_c = R_cw[k] * pt.X + t_cw[k];
+        Eigen::Matrix2d A;
+        if (!computeLocalWarp(k, X_c, A)) continue;
+        const Keyframe& kf_j = *kfs[k];
+        const double sc_j = double(kf_j.uw_luma_scale);
+        const Eigen::Vector2d uv_proj = cam.projectNormalized(X_c.x() / X_c.z(), X_c.y() / X_c.z());
+        const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
+        const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
+        const float max_sh = std::clamp(5.5f * float(sc_j), 5.0f, 9.0f);
+        ZnccBatchJob jb;
+        jb.ref_img_idx = kf_to_img[ref.kf];
+        jb.tgt_img_idx = kf_to_img[k];
+        jb.ref_u = static_cast<float>(ref.ref_u);
+        jb.ref_v = static_cast<float>(ref.ref_v);
+        jb.tgt_u = static_cast<float>(tgt_u);
+        jb.tgt_v = static_cast<float>(tgt_v);
+        jb.a00 = static_cast<float>(A(0, 0));
+        jb.a01 = static_cast<float>(A(0, 1));
+        jb.a10 = static_cast<float>(A(1, 0));
+        jb.a11 = static_cast<float>(A(1, 1));
+        jb.max_shift_px = max_sh;
+        jb.min_zncc = 0.82f;
+        jb.tpl_scale = 1.0f;
+        jb.tpl_id = tpl_id;
+        jobs.push_back(jb);
+        metas.push_back(JobMeta{track_slot, k, -1, true, 0.0, sc_j});
+      }
+
+      for (const auto& ob : pt.obs) {
+        if (ob.kf >= 0 && ob.kf < M) kf_in_track[ob.kf] = 0u;
+      }
+
+      if ((int)jobs.size() > j_begin) {
+        prebuilt_tpls.push_back(tpl);
+        TrackPlan tp;
+        tp.pt_idx = pi;
+        tp.ref_kf = ref.kf;
+        tp.ref_kp = ref.kp;
+        tp.ref_un = Eigen::Vector2d(double(work_un[ref.kf][ref.kp * 2]),
+                                    double(work_un[ref.kf][ref.kp * 2 + 1]));
+        tp.job_begin = j_begin;
+        tp.job_end = (int)jobs.size();
+        plans.push_back(tp);
+      }
+    }
+
+    if (jobs.empty()) return;
+
+    std::vector<ZnccBatchResult> results;
+    runZnccBatch(images, jobs, &prebuilt_tpls, num_threads, results, out_used_gpu);
+
+    struct AlignedHit {
+      int job_idx;
+      Eigen::Vector2d un_meas;
+      double zncc;
+    };
+    std::vector<AlignedHit> hits;
+    hits.reserve(32);
+
+    for (const auto& tp : plans) {
+      BaPoint& pt = points[tp.pt_idx];
+      hits.clear();
+      bool has_completion_hit = false;
+      for (int ji = tp.job_begin; ji < tp.job_end; ++ji) {
+        const auto& r = results[(size_t)ji];
+        if (!r.valid || !std::isfinite(r.du) || !std::isfinite(r.dv) || r.zncc < 0.82f) continue;
+        const auto& jb = jobs[(size_t)ji];
+        const auto& jm = metas[(size_t)ji];
+        const double u_hi = double(jb.tgt_u) + double(r.du);
+        const double v_hi = double(jb.tgt_v) + double(r.dv);
+        const double u640 = (u_hi + 0.5) / jm.sc_j - 0.5;
+        const double v640 = (v_hi + 0.5) / jm.sc_j - 0.5;
+        const Eigen::Vector2d un_meas = cam.undistort(u640, v640);
+        if (!un_meas.allFinite()) continue;
+        hits.push_back({ji, un_meas, double(r.zncc)});
+        if (jm.is_completion) has_completion_hit = true;
+      }
+      if (hits.empty()) continue;
+
+      // Re-triangulate `X_check` across (ref + all high-ZNCC aligned hits) via widest-baseline
+      // two-view DLT initialization + 5-iter Huber 3x3 GN so 2-view depth-drifted points snap
+      // immediately to the true 3D surface before gating post-align reprojection < 2.5 px!
+      Eigen::Vector3d X_check = pt.X;
+      if (has_completion_hit || hits.size() >= 2) {
+        auto scoreCandX = [&](const Eigen::Vector3d& Xc) -> double {
+          double sc = 0.0;
+          auto addOne = [&](int kf_idx, const Eigen::Vector2d& un_obs) {
+            const Eigen::Vector3d xc = R_cw[kf_idx] * Xc + t_cw[kf_idx];
+            if (xc.z() <= 0.05) { sc += 50.0; return; }
+            const double e = std::hypot(cam.fx * (xc.x() / xc.z() - un_obs.x()),
+                                        cam.fy * (xc.y() / xc.z() - un_obs.y()));
+            sc += huberCost(e, 2.5);
+          };
+          addOne(tp.ref_kf, tp.ref_un);
+          for (const auto& h : hits) addOne(metas[(size_t)h.job_idx].kf, h.un_meas);
+          return sc;
+        };
+
+        Eigen::Vector3d X_gn = pt.X;
+        double best_sc = scoreCandX(X_gn);
+        int best_far = -1;
+        double best_base = 0.0;
+        for (size_t hi = 0; hi < hits.size(); ++hi) {
+          const double b = (C_w[metas[(size_t)hits[hi].job_idx].kf] - C_w[tp.ref_kf]).norm();
+          if (b > best_base) { best_base = b; best_far = (int)hi; }
+        }
+        if (best_far >= 0 && best_base > 1e-3) {
+          const int fkf = metas[(size_t)hits[(size_t)best_far].job_idx].kf;
+          Eigen::Vector3d X_dlt;
+          if (triangulateTwoView(R_cw[tp.ref_kf], t_cw[tp.ref_kf], tp.ref_un,
+                                 R_cw[fkf], t_cw[fkf], hits[(size_t)best_far].un_meas, X_dlt)) {
+            const double dlt_sc = scoreCandX(X_dlt);
+            if (std::isfinite(dlt_sc) && dlt_sc < best_sc) {
+              X_gn = X_dlt;
+              best_sc = dlt_sc;
+            }
+          }
+        }
+
+        bool gn_ok = true;
+        for (int gn = 0; gn < 5; ++gn) {
+          Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+          Eigen::Vector3d g = Eigen::Vector3d::Zero();
+          auto accumObs = [&](int kf_idx, const Eigen::Vector2d& un_obs) {
+            const Eigen::Vector3d xc = R_cw[kf_idx] * X_gn + t_cw[kf_idx];
+            if (xc.z() <= 0.05) return;
+            const double iz = 1.0 / xc.z();
+            const double xn = xc.x() * iz;
+            const double yn = xc.y() * iz;
+            const Eigen::Vector2d res2(cam.fx * (xn - un_obs.x()), cam.fy * (yn - un_obs.y()));
+            const double wh = huberWeight(res2.norm(), 2.5);
+            Eigen::Matrix<double, 2, 3> Jp;
+            Jp << cam.fx * iz, 0.0, -cam.fx * xn * iz,
+                  0.0, cam.fy * iz, -cam.fy * yn * iz;
+            const Eigen::Matrix<double, 2, 3> J = Jp * R_cw[kf_idx];
+            H.noalias() += wh * (J.transpose() * J);
+            g.noalias() += wh * (J.transpose() * res2);
+          };
+          accumObs(tp.ref_kf, tp.ref_un);
+          for (const auto& h : hits) {
+            accumObs(metas[(size_t)h.job_idx].kf, h.un_meas);
+          }
+          H.diagonal().array() += 1e-6;
+          const Eigen::Vector3d dX = H.ldlt().solve(-g);
+          if (!dX.allFinite() || dX.norm() > 0.25) {
+            gn_ok = false;
+            break;
+          }
+          X_gn += dX;
+          if (dX.norm() < 1e-6) break;
+        }
+        if (gn_ok && X_gn.allFinite()) {
+          const Eigen::Vector3d xc_ref = R_cw[tp.ref_kf] * X_gn + t_cw[tp.ref_kf];
+          if (xc_ref.z() >= 0.06 && xc_ref.z() <= 8.0) {
+            const double ref_err = std::hypot(
+                cam.fx * (xc_ref.x() / xc_ref.z() - tp.ref_un.x()),
+                cam.fy * (xc_ref.y() / xc_ref.z() - tp.ref_un.y()));
+            if (std::isfinite(ref_err) && ref_err <= 2.5) {
+              X_check = X_gn;
+            }
+          }
+        }
+      }
+
+      int track_hits = 0;
+      int track_comp = 0;
+      for (const auto& h : hits) {
+        const auto& jm = metas[(size_t)h.job_idx];
+        const Eigen::Vector3d xc = R_cw[jm.kf] * X_check + t_cw[jm.kf];
+        if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 8.0) continue;
+        const double err_new = std::hypot(
+            cam.fx * (xc.x() / xc.z() - h.un_meas.x()),
+            cam.fy * (xc.y() / xc.z() - h.un_meas.y()));
+        if (!std::isfinite(err_new)) continue;
+
+        if (jm.is_completion) {
+          if (xc.z() < 0.08 || xc.z() > 2.5 || err_new >= 2.5) continue;
+          const int new_kp = (int)(work_un[jm.kf].size() / 2);
+          work_un[jm.kf].push_back(static_cast<float>(h.un_meas.x()));
+          work_un[jm.kf].push_back(static_cast<float>(h.un_meas.y()));
+          work_refined[jm.kf].push_back(1u);
+          pt.obs.push_back(TrackObs{jm.kf, new_kp});
+          ++track_comp;
+          ++out_obs_completed;
+          ++track_hits;
+        } else {
+          if (err_new > std::max(3.5, jm.orig_rerr + 1.5)) continue;
+          work_un[jm.kf][jm.kp * 2] = static_cast<float>(h.un_meas.x());
+          work_un[jm.kf][jm.kp * 2 + 1] = static_cast<float>(h.un_meas.y());
+          work_refined[jm.kf][jm.kp] = 1u;
+          ++out_obs_refined;
+          ++track_hits;
+        }
+      }
+
+      if (track_hits > 0) {
+        work_refined[tp.ref_kf][tp.ref_kp] = 1u;
+        ++out_tracks_refined;
+        if (track_comp > 0) {
+          // Keep newly triangulated multi-view 3D position as Pass-2 starting point.
+          pt.X = X_check;
+        }
+      }
+    }
+  }
+
+  /// Builds independent multi-view high-resolution Wide (1920x1440, cam1) photometric 3D tracks
+  /// seeded from Pass-1 Ultrawide tracks. Uses exact per-KF async stereo extrinsics `(wide_R_10,
+  /// wide_t_10)` + per-frame focus-breathing intrinsics + 2x2 local homography affine ZNCC, then
+  /// triangulates each Wide track purely from its Wide rays and gates the batch against extrinsic
+  /// miscalibration before Pass 2 couples them onto the shared 6-DoF camera trajectory.
+  static void buildWidePhotometricTracks(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam0,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      const std::vector<BaPoint>& points,
+      int max_wide_pts,
+      std::vector<WideBaPoint>& out_wide_points) {
+    out_wide_points.clear();
+    if (kfs.size() < 2 || max_wide_pts <= 0 || cam1.fx <= 10.0 || cam1.fy <= 10.0) return;
+    const double focal_ratio = std::clamp(cam1.fx / std::max(100.0, cam0.fx), 1.0, 2.5);
+
+    const int M = (int)kfs.size();
+    std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> C1_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Camera> cam1_kf((size_t)M, cam1);
+    std::vector<uint8_t> kf_has_wide((size_t)M, 0);
+    int wide_kf_cnt = 0;
+    for (int i = 0; i < M; ++i) {
+      const Keyframe& kf = *kfs[i];
+      if (!kf.has_wide || !std::isfinite(kf.wide_patch_scale) || kf.wide_patch_scale < 1.5f) continue;
+      if (kf.wide_patches.empty() || kf.wide_seed_uv.empty() ||
+          (int)kf.wide_patch_idx.size() < kf.n_kp) continue;
+      if (!kf.wide_R_10.allFinite() || !kf.wide_t_10.allFinite()) continue;
+      const Eigen::Matrix3d r1w = kf.wide_R_10 * R_cw[i];
+      const Eigen::Vector3d t1w = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+      if (!r1w.allFinite() || !t1w.allFinite()) continue;
+      R_1w[i] = r1w;
+      t_1w[i] = t1w;
+      C1_w[i] = -r1w.transpose() * t1w;
+      cam1_kf[i] = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      kf_has_wide[i] = 1;
+      ++wide_kf_cnt;
+    }
+    if (wide_kf_cnt < 2) return;
+
+    struct WideCand {
+      int kf = -1;
+      int kp = -1;
+      int wi = -1;
+      bool in_roi = false;
+      Eigen::Vector3d X_c1 = Eigen::Vector3d::Zero();
+      Eigen::Vector3d view_w = Eigen::Vector3d::Zero();
+      Eigen::Vector2d uv1_proj = Eigen::Vector2d::Zero();
+      Eigen::Vector2d uv1_seed = Eigen::Vector2d::Zero();
+      Eigen::Vector2d center_hi = Eigen::Vector2d::Zero();
+      double ref_score = 0.0;
+    };
+
+    struct AlignedObs {
+      int kf = -1;
+      Eigen::Vector2d un1 = Eigen::Vector2d::Zero();
+      bool in_roi = false;
+      double zncc = 1.0;
+      double shift_640 = 0.0;
+      bool is_ref = false;
+    };
+
+    std::vector<WideBaPoint> cand_tracks;
+    cand_tracks.reserve(std::min((int)points.size(), max_wide_pts));
+    std::vector<double> tri_rms_list;
+    std::vector<double> cross_shift_list;
+    std::vector<double> dx_m_list;
+    tri_rms_list.reserve(1024);
+    cross_shift_list.reserve(2048);
+    dx_m_list.reserve(1024);
+
+    std::vector<WideCand> cands;
+    std::vector<AlignedObs> aligned;
+    cands.reserve(24);
+    aligned.reserve(24);
+
+    constexpr double kMaxWideShiftHiPx = 5.5; // ~1.83 canonical 640-scale px at 1920x1440 (3x)
+    constexpr double kMinWideZncc = 0.78;     // tolerates shallow-DOF f/1.8 focus spread at 13-25 cm
+
+    for (int pt_idx = 0; pt_idx < (int)points.size(); ++pt_idx) {
+      const auto& pt = points[pt_idx];
+      if ((int)cand_tracks.size() >= max_wide_pts) break;
+      if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
+
+      cands.clear();
+      Eigen::Vector3d n_sum = Eigen::Vector3d::Zero();
+      for (const auto& ob : pt.obs) {
+        if (ob.kf < 0 || ob.kf >= M || !kf_has_wide[ob.kf]) continue;
+        const Keyframe& kf = *kfs[ob.kf];
+        if (ob.kp < 0 || ob.kp >= (int)kf.wide_patch_idx.size()) continue;
+        const int wi = (int)kf.wide_patch_idx[ob.kp];
+        if (wi < 0) continue;
+        if ((size_t)(wi + 1) * kWidePatchArea > kf.wide_patches.size() ||
+            (size_t)(wi + 1) * 2 > kf.wide_seed_uv.size()) continue;
+
+        const Eigen::Vector3d X_c1 = R_1w[ob.kf] * pt.X + t_1w[ob.kf];
+        if (!X_c1.allFinite() || X_c1.z() < 0.08 || X_c1.z() > 3.5) continue;
+        const double x1 = X_c1.x() / X_c1.z();
+        const double y1 = X_c1.y() / X_c1.z();
+        if (x1 * x1 + y1 * y1 > 2.25) continue;
+
+        const Camera& c1 = cam1_kf[ob.kf];
+        const Eigen::Vector2d uv1_proj = c1.projectNormalized(x1, y1);
+        const Eigen::Vector2d uv1_seed(double(kf.wide_seed_uv[(size_t)wi * 2]),
+                                       double(kf.wide_seed_uv[(size_t)wi * 2 + 1]));
+        const double sc = double(kf.wide_patch_scale);
+        const Eigen::Vector2d center_hi(
+            double(kWidePatchRadius) + (uv1_proj.x() - uv1_seed.x()) * sc,
+            double(kWidePatchRadius) + (uv1_proj.y() - uv1_seed.y()) * sc);
+        // Allow up to +-8.5 hi-res px (~2.8 canonical Wide px at 3x) for target candidates so
+        // close-range Pass-1 residuals don't drop valid patches; ref selection still requires [4.05..15.95].
+        if (!center_hi.allFinite() ||
+            std::fabs(center_hi.x() - double(kWidePatchRadius)) > 8.5 ||
+            std::fabs(center_hi.y() - double(kWidePatchRadius)) > 8.5) {
+          continue;
+        }
+
+        const Eigen::Vector3d dv = C1_w[ob.kf] - pt.X;
+        const double dnorm = dv.norm();
+        if (!std::isfinite(dnorm) || dnorm < 0.05) continue;
+        const Eigen::Vector3d vw = dv / dnorm;
+        n_sum += vw;
+
+        const double seed_dist_hi = (center_hi - Eigen::Vector2d(kWidePatchRadius, kWidePatchRadius)).norm();
+        const bool in_roi = kf.roi_active && ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0;
+        WideCand wc;
+        wc.kf = ob.kf;
+        wc.kp = ob.kp;
+        wc.wi = wi;
+        wc.in_roi = in_roi;
+        wc.X_c1 = X_c1;
+        wc.view_w = vw;
+        wc.uv1_proj = uv1_proj;
+        wc.uv1_seed = uv1_seed;
+        wc.center_hi = center_hi;
+        wc.ref_score = 1.0 / (X_c1.z() * (1.0 + 0.12 * seed_dist_hi));
+        cands.push_back(wc);
+      }
+      if (cands.size() < 2) continue;
+
+      const double nlen = n_sum.norm();
+      if (!std::isfinite(nlen) || nlen < 1e-4) continue;
+      const Eigen::Vector3d n_w = n_sum / nlen;
+
+      for (auto& c : cands) {
+        c.ref_score *= std::max(0.1, c.view_w.dot(n_w));
+      }
+      std::sort(cands.begin(), cands.end(),
+                [](const WideCand& a, const WideCand& b) { return a.ref_score > b.ref_score; });
+
+      int ref_slot = -1;
+      PatchTemplate tpl;
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if (cands[ci].view_w.dot(n_w) < 0.5) continue;
+        if (cands[ci].center_hi.x() < 4.05 || cands[ci].center_hi.x() > double(kWidePatchSize) - 5.05 ||
+            cands[ci].center_hi.y() < 4.05 || cands[ci].center_hi.y() > double(kWidePatchSize) - 5.05) {
+          continue;
+        }
+        const Keyframe& kf_r = *kfs[cands[ci].kf];
+        const uint8_t* p_ref = kf_r.wide_patches.data() + (size_t)cands[ci].wi * kWidePatchArea;
+        if (buildPatchTemplateAt(p_ref, kWidePatchSize,
+                                 cands[ci].center_hi.x(), cands[ci].center_hi.y(), tpl)) {
+          ref_slot = (int)ci;
+          break;
+        }
+      }
+      if (ref_slot < 0) continue;
+
+      const WideCand& ref = cands[(size_t)ref_slot];
+      const Keyframe& kf_ref = *kfs[ref.kf];
+      const Camera& c1_ref = cam1_kf[ref.kf];
+      const double Z_ref = ref.X_c1.z();
+      const double x_ref = ref.X_c1.x() / Z_ref;
+      const double y_ref = ref.X_c1.y() / Z_ref;
+
+      const Eigen::Vector3d m_ref = -(R_1w[ref.kf] * n_w);
+      const double D_ref = m_ref.dot(ref.X_c1);
+      if (!std::isfinite(D_ref) || D_ref <= 0.1 * ref.X_c1.norm()) continue;
+      Eigen::Matrix<double, 3, 2> dP_ref;
+      dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c1;
+      dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c1;
+
+      const Eigen::Matrix2d Jd_ref = c1_ref.distortJacobian(x_ref, y_ref);
+      Eigen::Matrix2d K_hi_ref;
+      K_hi_ref.row(0) = (c1_ref.fx * double(kf_ref.wide_patch_scale)) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (c1_ref.fy * double(kf_ref.wide_patch_scale)) * Jd_ref.row(1);
+      const double det_kref = K_hi_ref.determinant();
+      if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
+      const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
+
+      aligned.clear();
+      aligned.push_back({ref.kf, Eigen::Vector2d(x_ref, y_ref), ref.in_roi, 1.0, 0.0, true});
+
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if ((int)ci == ref_slot) continue;
+        const WideCand& tgt = cands[ci];
+        if (tgt.view_w.dot(n_w) < 0.5) continue;
+        if (ref.view_w.dot(tgt.view_w) < 0.707) continue;  // <= 45 deg view angle
+
+        const Keyframe& kf_j = *kfs[tgt.kf];
+        const Camera& c1_j = cam1_kf[tgt.kf];
+        const double Z_j = tgt.X_c1.z();
+        const double x_j = tgt.X_c1.x() / Z_j;
+        const double y_j = tgt.X_c1.y() / Z_j;
+
+        const Eigen::Matrix3d R_j_ref = R_1w[tgt.kf] * R_1w[ref.kf].transpose();
+        const Eigen::Matrix<double, 3, 2> dP_j = R_j_ref * dP_ref;
+        const double iz_j = 1.0 / Z_j;
+        Eigen::Matrix<double, 2, 3> J_proj_j;
+        J_proj_j << iz_j, 0.0, -x_j * iz_j,
+                    0.0, iz_j, -y_j * iz_j;
+        const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
+        const Eigen::Matrix2d Jd_j = c1_j.distortJacobian(x_j, y_j);
+        Eigen::Matrix2d K_hi_j;
+        K_hi_j.row(0) = (c1_j.fx * double(kf_j.wide_patch_scale)) * Jd_j.row(0);
+        K_hi_j.row(1) = (c1_j.fy * double(kf_j.wide_patch_scale)) * Jd_j.row(1);
+        const Eigen::Matrix2d A = K_hi_j * H_norm * K_hi_ref_inv;
+
+        const double detA = A(0, 0) * A(1, 1) - A(0, 1) * A(1, 0);
+        if (!std::isfinite(detA) || detA <= 0.0) continue;
+        const double s1 = A.squaredNorm();
+        const double discA = std::sqrt(std::max(0.0, s1 * s1 - 4.0 * detA * detA));
+        const double sv_max = std::sqrt(0.5 * (s1 + discA));
+        const double sv_min = std::sqrt(std::max(0.0, 0.5 * (s1 - discA)));
+        if (!std::isfinite(sv_max) || !std::isfinite(sv_min) ||
+            sv_min < 0.55 || sv_max > 1.65) {
+          continue;
+        }
+
+        const uint8_t* p_tgt = kf_j.wide_patches.data() + (size_t)tgt.wi * kWidePatchArea;
+        const Eigen::Vector2d c_t_seed_raw =
+            Eigen::Vector2d(double(kWidePatchRadius), double(kWidePatchRadius)) +
+            A * (ref.center_hi - Eigen::Vector2d(double(kWidePatchRadius), double(kWidePatchRadius)));
+        const Eigen::Vector2d c_t_seed(
+            std::clamp(c_t_seed_raw.x(), 5.0, double(kWidePatchSize) - 6.0),
+            std::clamp(c_t_seed_raw.y(), 5.0, double(kWidePatchSize) - 6.0));
+        const bool proj_in_patch =
+            tgt.center_hi.x() >= 4.5 && tgt.center_hi.x() <= double(kWidePatchSize) - 5.5 &&
+            tgt.center_hi.y() >= 4.5 && tgt.center_hi.y() <= double(kWidePatchSize) - 5.5;
+        Eigen::Vector2d out_center;
+        double best_zncc = -1.0;
+        double zncc0 = -1.0;
+        bool aligned_ok = alignPatchPairZnccAt(
+            tpl, p_tgt, kWidePatchSize, A, proj_in_patch ? tgt.center_hi : c_t_seed,
+            kMaxWideShiftHiPx, kMinWideZncc, out_center, best_zncc, zncc0);
+        if (proj_in_patch && (!aligned_ok || best_zncc < 0.92) &&
+            (tgt.center_hi - c_t_seed).norm() > 1.5) {
+          Eigen::Vector2d out_c2;
+          double best_z2 = -1.0, z02 = -1.0;
+          if (alignPatchPairZnccAt(tpl, p_tgt, kWidePatchSize, A, c_t_seed,
+                                   kMaxWideShiftHiPx, kMinWideZncc, out_c2, best_z2, z02) &&
+              (!aligned_ok || best_z2 > best_zncc)) {
+            out_center = out_c2;
+            best_zncc = best_z2;
+            aligned_ok = true;
+          }
+        }
+        if (!aligned_ok) continue;
+
+        const double sc_j = double(kf_j.wide_patch_scale);
+        const Eigen::Vector2d uv1_meas(
+            tgt.uv1_seed.x() + (out_center.x() - double(kWidePatchRadius)) / sc_j,
+            tgt.uv1_seed.y() + (out_center.y() - double(kWidePatchRadius)) / sc_j);
+        const Eigen::Vector2d un1_meas = c1_j.undistort(uv1_meas.x(), uv1_meas.y());
+        if (!un1_meas.allFinite()) continue;
+
+        const double shift_640 = (out_center - tgt.center_hi).norm() / sc_j;
+        if (!std::isfinite(shift_640) || shift_640 > 2.6 * focal_ratio) continue;
+        aligned.push_back({tgt.kf, un1_meas, tgt.in_roi, best_zncc, shift_640, false});
+      }
+      if (aligned.size() < 2) continue;
+
+      // Triangulate an independent Wide 3D point purely from Wide rays using widest-baseline pair,
+      // then run 4 exact 3x3 Gauss-Newton steps across all aligned Wide observations.
+      int ba = -1, bb = -1;
+      double best_base = 0.0;
+      for (size_t i = 0; i < aligned.size(); ++i) {
+        for (size_t j = i + 1; j < aligned.size(); ++j) {
+          const double b = (C1_w[aligned[j].kf] - C1_w[aligned[i].kf]).norm();
+          if (b > best_base) {
+            best_base = b;
+            ba = (int)i;
+            bb = (int)j;
+          }
+        }
+      }
+      if (ba < 0 || bb < 0 || best_base < 1e-3) continue;
+
+      Eigen::Vector3d X_w;
+      if (!triangulateTwoView(R_1w[aligned[ba].kf], t_1w[aligned[ba].kf], aligned[ba].un1,
+                              R_1w[aligned[bb].kf], t_1w[aligned[bb].kf], aligned[bb].un1, X_w)) {
+        continue;
+      }
+
+      for (int gn = 0; gn < 4; ++gn) {
+        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+        for (const auto& ao : aligned) {
+          const Eigen::Vector3d xc = R_1w[ao.kf] * X_w + t_1w[ao.kf];
+          if (xc.z() <= 0.05) continue;
+          const Camera& ci = cam1_kf[ao.kf];
+          const double iz = 1.0 / xc.z();
+          const double xn = xc.x() * iz;
+          const double yn = xc.y() * iz;
+          const Eigen::Vector2d r(ci.fx * (xn - ao.un1.x()), ci.fy * (yn - ao.un1.y()));
+          Eigen::Matrix<double, 2, 3> Jp;
+          Jp << ci.fx * iz, 0.0, -ci.fx * xn * iz,
+                0.0, ci.fy * iz, -ci.fy * yn * iz;
+          const Eigen::Matrix<double, 2, 3> J = Jp * R_1w[ao.kf];
+          H.noalias() += J.transpose() * J;
+          g.noalias() += J.transpose() * r;
+        }
+        H.diagonal().array() += 1e-6;
+        const Eigen::Vector3d dX = H.ldlt().solve(-g);
+        if (!dX.allFinite() || dX.norm() > 0.15) break;
+        X_w += dX;
+        if (dX.norm() < 1e-6) break;
+      }
+      if (!X_w.allFinite()) continue;
+
+      // Prune inconsistent Wide observations & check strict 2-view vs 3+-view acceptance gates.
+      const double max_err_640 = (aligned.size() >= 3) ? 1.25 : 0.85;
+      std::vector<AlignedObs> kept;
+      kept.reserve(aligned.size());
+      double se = 0.0;
+      double min_tgt_zncc = 1.0;
+      for (const auto& ao : aligned) {
+        const Eigen::Vector3d xc = R_1w[ao.kf] * X_w + t_1w[ao.kf];
+        if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 4.0) continue;
+        const Camera& ci = cam1_kf[ao.kf];
+        const double du = ci.fx * (xc.x() / xc.z() - ao.un1.x());
+        const double dv = ci.fy * (xc.y() / xc.z() - ao.un1.y());
+        const double err = std::hypot(du, dv);
+        if (!std::isfinite(err) || err > max_err_640) continue;
+        se += du * du + dv * dv;
+        if (!ao.is_ref && ao.zncc < min_tgt_zncc) min_tgt_zncc = ao.zncc;
+        kept.push_back(ao);
+      }
+      if (kept.size() < 2) continue;
+
+      double max_para = 0.0;
+      for (size_t i = 0; i < kept.size(); ++i) {
+        for (size_t j = i + 1; j < kept.size(); ++j) {
+          const double a = parallaxDeg(X_w, C1_w[kept[i].kf], C1_w[kept[j].kf]);
+          if (a > max_para) max_para = a;
+        }
+      }
+      const double dx_m = (X_w - pt.X).norm();
+      if (kept.size() >= 3) {
+        if (max_para < 3.0 || dx_m > 0.035) continue;
+      } else {
+        if (max_para < 8.0 || min_tgt_zncc < 0.84 || dx_m > 0.025) continue;
+      }
+
+      const Eigen::Vector3d Xw_c1_ref = R_1w[ref.kf] * X_w + t_1w[ref.kf];
+      const double z_ratio = Xw_c1_ref.z() / Z_ref;
+      if (!std::isfinite(z_ratio) || z_ratio < 0.85 || z_ratio > 1.18) continue;
+
+      WideBaPoint wp;
+      wp.X = X_w;
+      wp.valid = true;
+      wp.parent_pt_idx = pt_idx;
+      wp.in_roi = pt.in_roi;
+      wp.spans_loop = pt.spans_loop;
+      wp.has_laser_depth = pt.has_laser_depth;
+      wp.obs.reserve(kept.size());
+      for (const auto& ao : kept) {
+        wp.obs.push_back({ao.kf, ao.un1.x(), ao.un1.y(), ao.in_roi});
+        if (ao.in_roi) wp.in_roi = true;
+        if (!ao.is_ref) cross_shift_list.push_back(ao.shift_640);
+      }
+      tri_rms_list.push_back(std::sqrt(se / double(kept.size())));
+      dx_m_list.push_back(dx_m);
+      cand_tracks.push_back(std::move(wp));
+    }
+
+    if (cand_tracks.size() < 12 || tri_rms_list.empty() || cross_shift_list.empty() || dx_m_list.empty()) {
+      return;
+    }
+
+    auto medianOf = [](std::vector<double>& v) -> double {
+      const size_t mid = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + mid, v.end());
+      return v[mid];
+    };
+    const double med_tri_rms = medianOf(tri_rms_list);
+    const double med_cross_shift = medianOf(cross_shift_list);
+    const double med_dx_m = medianOf(dx_m_list);
+    const double max_cross_shift = 1.6 * focal_ratio;  // ~3.07 canonical Wide px (~1.6 px UW equiv)
+    if (!std::isfinite(med_tri_rms) || !std::isfinite(med_cross_shift) || !std::isfinite(med_dx_m) ||
+        med_tri_rms > 1.0 * focal_ratio || med_cross_shift > max_cross_shift || med_dx_m > 0.012) {
+      GBALOGW("Wide 1920x1440 BA safety gate skipped %zu tracks (medTri=%.2fpx medShift=%.2fpx/%.2f medDx=%.1fmm)",
+              cand_tracks.size(), med_tri_rms, med_cross_shift, max_cross_shift, med_dx_m * 1000.0);
+      return;
+    }
+
+    out_wide_points = std::move(cand_tracks);
+  }
+
+  /// Full-resolution Wide (1920x1440, cam1) dense multi-view ZNCC track building:
+  /// Projects ALL converged Pass-1 3D points (not just keypoints that had live stereo depth at
+  /// capture!) into EVERY viewing Wide KF carrying `wide_luma` (<= 45 deg, depth 0.08..2.5 m),
+  /// batches all `ZnccJob`s through Vulkan `VkComputeHub::alignZnccBatch` (or parallel CPU
+  /// coarse-to-fine fallback with `max_shift_px = 9.0f` at 3x scale & `tpl_scale = clamp(scale/2, 1, 1.75)`),
+  /// triangulates dense high-precision Wide tracks up to `max_wide_pts`, and enforces the strict
+  /// batch extrinsic/median-shift safety gate.
+  static void buildWidePhotometricTracksFullImage(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam0,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      const std::vector<BaPoint>& points,
+      int max_wide_pts,
+      int num_threads,
+      std::vector<WideBaPoint>& out_wide_points,
+      bool& out_used_gpu) {
+    out_wide_points.clear();
+    out_used_gpu = false;
+    if (kfs.size() < 2 || max_wide_pts <= 0 || cam1.fx <= 10.0 || cam1.fy <= 10.0) return;
+    const double focal_ratio = std::clamp(cam1.fx / std::max(100.0, cam0.fx), 1.0, 2.5);
+
+    const int M = (int)kfs.size();
+    std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> C0_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> C1_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Camera> cam1_kf((size_t)M, cam1);
+    std::vector<int> kf_to_img((size_t)M, -1);
+    std::vector<ZnccImageView> images;
+    images.reserve((size_t)M);
+
+    for (int i = 0; i < M; ++i) {
+      C0_w[i] = -R_cw[i].transpose() * t_cw[i];
+      const Keyframe& kf = *kfs[i];
+      if (!hasFullWideLuma(kf)) continue;
+      const Eigen::Matrix3d r1w = kf.wide_R_10 * R_cw[i];
+      const Eigen::Vector3d t1w = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+      if (!r1w.allFinite() || !t1w.allFinite()) continue;
+      R_1w[i] = r1w;
+      t_1w[i] = t1w;
+      C1_w[i] = -r1w.transpose() * t1w;
+      cam1_kf[i] = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      kf_to_img[i] = (int)images.size();
+      images.push_back(ZnccImageView{kf.wide_luma->data(), kf.wide_luma_w, kf.wide_luma_h});
+    }
+    if (images.size() < 2) return;
+
+    // Prioritize in_roi, laser-depth, loop-spanning, and rich multi-view Pass-1 points.
+    std::vector<int> pt_order;
+    pt_order.reserve(points.size());
+    for (int pi = 0; pi < (int)points.size(); ++pi) {
+      if (points[pi].valid && points[pi].X.allFinite() && points[pi].obs.size() >= 2) {
+        pt_order.push_back(pi);
+      }
+    }
+    auto ptPrio = [&](int pi) -> int {
+      const auto& p = points[pi];
+      int sc = std::min(100, (int)p.obs.size()) * 10;
+      if (p.in_roi) sc += 10000;
+      if (p.has_laser_depth) sc += 8000;
+      if (p.spans_loop) sc += 4000;
+      return sc;
+    };
+    std::stable_sort(pt_order.begin(), pt_order.end(),
+                     [&](int a, int b) { return ptPrio(a) > ptPrio(b); });
+
+    bool gpu_hint = false;
+#if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
+    gpu_hint = VkComputeHub::instance().isAvailable();
+#endif
+    const int kMaxTotalJobs = gpu_hint ? 200000 : 90000;
+    const int kMaxTargetsPerTrack = 14;
+
+    struct WideViewCand {
+      int kf = -1;
+      Eigen::Vector3d X_c1 = Eigen::Vector3d::Zero();
+      Eigen::Vector3d vw = Eigen::Vector3d::Zero();
+      double x1 = 0.0, y1 = 0.0;
+      double u_hi = 0.0, v_hi = 0.0;
+      double sc = 3.0;
+      float tpl_scale = 1.5f;
+      double ref_score = 0.0;
+    };
+    struct WideTrackPlan {
+      int pt_idx = -1;
+      int ref_kf = -1;
+      double ref_x1 = 0.0, ref_y1 = 0.0;
+      double Z_ref = 0.0;
+      int job_begin = 0;
+      int job_end = 0;
+    };
+    struct WideJobMeta {
+      int kf = -1;
+      double sc = 3.0;
+    };
+
+    std::vector<PatchTemplate> prebuilt_tpls;
+    std::vector<ZnccBatchJob> jobs;
+    std::vector<WideJobMeta> metas;
+    std::vector<WideTrackPlan> plans;
+    prebuilt_tpls.reserve(std::min<size_t>(pt_order.size(), (size_t)max_wide_pts));
+    jobs.reserve(std::min<size_t>(pt_order.size() * 8, (size_t)kMaxTotalJobs));
+    metas.reserve(jobs.capacity());
+    plans.reserve(prebuilt_tpls.capacity());
+
+    std::vector<WideViewCand> cands;
+    std::vector<int> tgt_indices;
+    cands.reserve((size_t)M);
+    tgt_indices.reserve((size_t)M);
+
+    for (int pi : pt_order) {
+      if ((int)plans.size() >= max_wide_pts || (int)jobs.size() >= kMaxTotalJobs) break;
+      const BaPoint& pt = points[pi];
+
+      // Mean viewing direction from UW observations defines the local fronto-parallel plane.
+      Eigen::Vector3d n_sum = Eigen::Vector3d::Zero();
+      for (const auto& ob : pt.obs) {
+        if (ob.kf < 0 || ob.kf >= M) continue;
+        const Eigen::Vector3d dv = C0_w[ob.kf] - pt.X;
+        const double dn = dv.norm();
+        if (std::isfinite(dn) && dn >= 0.05) n_sum += dv / dn;
+      }
+      const double nlen = n_sum.norm();
+      if (!std::isfinite(nlen) || nlen < 1e-4) continue;
+      const Eigen::Vector3d n_w = n_sum / nlen;
+
+      cands.clear();
+      for (int k = 0; k < M; ++k) {
+        if (kf_to_img[k] < 0) continue;
+        const Keyframe& kf = *kfs[k];
+        const Eigen::Vector3d X_c1 = R_1w[k] * pt.X + t_1w[k];
+        if (!X_c1.allFinite() || X_c1.z() < 0.08 || X_c1.z() > 2.5) continue;
+        const double x1 = X_c1.x() / X_c1.z();
+        const double y1 = X_c1.y() / X_c1.z();
+        if (x1 * x1 + y1 * y1 > 2.25) continue;
+
+        const Eigen::Vector3d dv = C1_w[k] - pt.X;
+        const double dn = dv.norm();
+        if (!std::isfinite(dn) || dn < 0.05) continue;
+        const Eigen::Vector3d vw = dv / dn;
+        const double vdot = vw.dot(n_w);
+        if (vdot < 0.5) continue;
+
+        const Eigen::Vector2d uv1 = cam1_kf[k].projectNormalized(x1, y1);
+        const double sc = double(kf.wide_luma_scale);
+        const double u_hi = (uv1.x() + 0.5) * sc - 0.5;
+        const double v_hi = (uv1.y() + 0.5) * sc - 0.5;
+        const float t_sc = std::clamp(kf.wide_luma_scale / 2.0f, 1.0f, 1.75f);
+        const double margin = std::max(14.0, 4.0 * double(t_sc) + 2.0);
+        if (!std::isfinite(u_hi) || !std::isfinite(v_hi) ||
+            u_hi < margin || u_hi > double(kf.wide_luma_w - 1) - margin ||
+            v_hi < margin || v_hi > double(kf.wide_luma_h - 1) - margin) {
+          continue;
+        }
+        WideViewCand wc;
+        wc.kf = k;
+        wc.X_c1 = X_c1;
+        wc.vw = vw;
+        wc.x1 = x1;
+        wc.y1 = y1;
+        wc.u_hi = u_hi;
+        wc.v_hi = v_hi;
+        wc.sc = sc;
+        wc.tpl_scale = t_sc;
+        wc.ref_score = vdot / X_c1.z();
+        cands.push_back(wc);
+      }
+      if (cands.size() < 2) continue;
+
+      std::sort(cands.begin(), cands.end(),
+                [](const WideViewCand& a, const WideViewCand& b) { return a.ref_score > b.ref_score; });
+
+      int ref_slot = -1;
+      PatchTemplate tpl;
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        const Keyframe& kf_r = *kfs[cands[ci].kf];
+        if (buildPatchTemplateFromImage(
+                kf_r.wide_luma->data(), kf_r.wide_luma_w, kf_r.wide_luma_h,
+                static_cast<float>(cands[ci].u_hi), static_cast<float>(cands[ci].v_hi),
+                cands[ci].tpl_scale, tpl)) {
+          ref_slot = (int)ci;
+          break;
+        }
+      }
+      if (ref_slot < 0) continue;
+
+      const WideViewCand& ref = cands[(size_t)ref_slot];
+      const Camera& c1_ref = cam1_kf[ref.kf];
+      const double Z_ref = ref.X_c1.z();
+      const Eigen::Vector3d m_ref = -(R_1w[ref.kf] * n_w);
+      const double D_ref = m_ref.dot(ref.X_c1);
+      if (!std::isfinite(D_ref) || D_ref <= 0.1 * ref.X_c1.norm()) continue;
+      Eigen::Matrix<double, 3, 2> dP_ref;
+      dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c1;
+      dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c1;
+
+      const Eigen::Matrix2d Jd_ref = c1_ref.distortJacobian(ref.x1, ref.y1);
+      Eigen::Matrix2d K_hi_ref;
+      K_hi_ref.row(0) = (c1_ref.fx * ref.sc) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (c1_ref.fy * ref.sc) * Jd_ref.row(1);
+      const double det_kref = K_hi_ref.determinant();
+      if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
+      const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
+
+      tgt_indices.clear();
+      for (size_t ci = 0; ci < cands.size(); ++ci) {
+        if ((int)ci == ref_slot) continue;
+        if (ref.vw.dot(cands[ci].vw) < 0.707) continue;  // <= 45 deg
+        tgt_indices.push_back((int)ci);
+      }
+      if (tgt_indices.empty()) continue;
+
+      // Sort by KF index before uniform subsampling so target views span the widest baseline.
+      std::sort(tgt_indices.begin(), tgt_indices.end(),
+                [&](int a, int b) { return cands[(size_t)a].kf < cands[(size_t)b].kf; });
+      if ((int)tgt_indices.size() > kMaxTargetsPerTrack) {
+        std::vector<int> sub;
+        sub.reserve((size_t)kMaxTargetsPerTrack);
+        for (int s = 0; s < kMaxTargetsPerTrack; ++s) {
+          sub.push_back(tgt_indices[(size_t)((s * (int)tgt_indices.size()) / kMaxTargetsPerTrack)]);
+        }
+        tgt_indices.swap(sub);
+      }
+
+      const int tpl_id = (int)prebuilt_tpls.size();
+      const int j_begin = (int)jobs.size();
+      for (int ci : tgt_indices) {
+        if ((int)jobs.size() >= kMaxTotalJobs) break;
+        const WideViewCand& tgt = cands[(size_t)ci];
+        const Camera& c1_j = cam1_kf[tgt.kf];
+        const double Z_j = tgt.X_c1.z();
+        const Eigen::Matrix3d R_j_ref = R_1w[tgt.kf] * R_1w[ref.kf].transpose();
+        const Eigen::Matrix<double, 3, 2> dP_j = R_j_ref * dP_ref;
+        const double iz_j = 1.0 / Z_j;
+        Eigen::Matrix<double, 2, 3> J_proj_j;
+        J_proj_j << iz_j, 0.0, -tgt.x1 * iz_j,
+                    0.0, iz_j, -tgt.y1 * iz_j;
+        const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
+        const Eigen::Matrix2d Jd_j = c1_j.distortJacobian(tgt.x1, tgt.y1);
+        Eigen::Matrix2d K_hi_j;
+        K_hi_j.row(0) = (c1_j.fx * tgt.sc) * Jd_j.row(0);
+        K_hi_j.row(1) = (c1_j.fy * tgt.sc) * Jd_j.row(1);
+        const Eigen::Matrix2d A = K_hi_j * H_norm * K_hi_ref_inv;
+
+        const double detA = A(0, 0) * A(1, 1) - A(0, 1) * A(1, 0);
+        if (!std::isfinite(detA) || detA <= 0.0) continue;
+        const double s1 = A.squaredNorm();
+        const double discA = std::sqrt(std::max(0.0, s1 * s1 - 4.0 * detA * detA));
+        const double sv_max = std::sqrt(0.5 * (s1 + discA));
+        const double sv_min = std::sqrt(std::max(0.0, 0.5 * (s1 - discA)));
+        if (!std::isfinite(sv_max) || !std::isfinite(sv_min) ||
+            sv_min < 0.55 || sv_max > 1.65) {
+          continue;
+        }
+
+        const float max_sh = std::clamp(3.0f * float(tgt.sc), 5.0f, 9.0f);
+        ZnccBatchJob jb;
+        jb.ref_img_idx = kf_to_img[ref.kf];
+        jb.tgt_img_idx = kf_to_img[tgt.kf];
+        jb.ref_u = static_cast<float>(ref.u_hi);
+        jb.ref_v = static_cast<float>(ref.v_hi);
+        jb.tgt_u = static_cast<float>(tgt.u_hi);
+        jb.tgt_v = static_cast<float>(tgt.v_hi);
+        jb.a00 = static_cast<float>(A(0, 0));
+        jb.a01 = static_cast<float>(A(0, 1));
+        jb.a10 = static_cast<float>(A(1, 0));
+        jb.a11 = static_cast<float>(A(1, 1));
+        jb.max_shift_px = max_sh;
+        jb.min_zncc = 0.82f;
+        jb.tpl_scale = ref.tpl_scale;
+        jb.tpl_id = tpl_id;
+        jobs.push_back(jb);
+        metas.push_back(WideJobMeta{tgt.kf, tgt.sc});
+      }
+
+      if ((int)jobs.size() > j_begin) {
+        prebuilt_tpls.push_back(tpl);
+        plans.push_back(WideTrackPlan{pi, ref.kf, ref.x1, ref.y1, Z_ref, j_begin, (int)jobs.size()});
+      }
+    }
+
+    if (jobs.empty()) return;
+
+    std::vector<ZnccBatchResult> results;
+    runZnccBatch(images, jobs, &prebuilt_tpls, num_threads, results, out_used_gpu);
+
+    struct AlignedWide {
+      int kf = -1;
+      Eigen::Vector2d un1 = Eigen::Vector2d::Zero();
+      double zncc = 1.0;
+      double shift_640 = 0.0;
+      bool is_ref = false;
+    };
+
+    std::vector<WideBaPoint> cand_tracks;
+    cand_tracks.reserve(plans.size());
+    std::vector<double> tri_rms_list;
+    std::vector<double> cross_shift_list;
+    std::vector<double> dx_m_list;
+    tri_rms_list.reserve(plans.size());
+    cross_shift_list.reserve(plans.size() * 4);
+    dx_m_list.reserve(plans.size());
+
+    std::vector<AlignedWide> aligned;
+    std::vector<AlignedWide> kept;
+    aligned.reserve(24);
+    kept.reserve(24);
+
+    for (const auto& tp : plans) {
+      const BaPoint& pt = points[tp.pt_idx];
+      aligned.clear();
+      aligned.push_back(AlignedWide{tp.ref_kf, Eigen::Vector2d(tp.ref_x1, tp.ref_y1), 1.0, 0.0, true});
+
+      for (int ji = tp.job_begin; ji < tp.job_end; ++ji) {
+        const auto& r = results[(size_t)ji];
+        if (!r.valid || !std::isfinite(r.du) || !std::isfinite(r.dv) || r.zncc < 0.82f) continue;
+        const auto& jb = jobs[(size_t)ji];
+        const auto& jm = metas[(size_t)ji];
+        const double u_hi_meas = double(jb.tgt_u) + double(r.du);
+        const double v_hi_meas = double(jb.tgt_v) + double(r.dv);
+        const double u640_meas = (u_hi_meas + 0.5) / jm.sc - 0.5;
+        const double v640_meas = (v_hi_meas + 0.5) / jm.sc - 0.5;
+        const Eigen::Vector2d un1_meas = cam1_kf[jm.kf].undistort(u640_meas, v640_meas);
+        if (!un1_meas.allFinite()) continue;
+        const double shift_640 = std::hypot(double(r.du), double(r.dv)) / jm.sc;
+        if (!std::isfinite(shift_640) || shift_640 > 3.5 * focal_ratio) continue;
+        aligned.push_back(AlignedWide{jm.kf, un1_meas, double(r.zncc), shift_640, false});
+      }
+      if (aligned.size() < 2) continue;
+
+      // Triangulate independent Wide 3D point from widest-baseline aligned pair + 4-iter 3x3 GN.
+      int ba = -1, bb = -1;
+      double best_base = 0.0;
+      for (size_t i = 0; i < aligned.size(); ++i) {
+        for (size_t j = i + 1; j < aligned.size(); ++j) {
+          const double b = (C1_w[aligned[j].kf] - C1_w[aligned[i].kf]).norm();
+          if (b > best_base) {
+            best_base = b;
+            ba = (int)i;
+            bb = (int)j;
+          }
+        }
+      }
+      if (ba < 0 || bb < 0 || best_base < 1e-3) continue;
+
+      Eigen::Vector3d X_w;
+      if (!triangulateTwoView(R_1w[aligned[ba].kf], t_1w[aligned[ba].kf], aligned[ba].un1,
+                              R_1w[aligned[bb].kf], t_1w[aligned[bb].kf], aligned[bb].un1, X_w)) {
+        continue;
+      }
+
+      for (int gn = 0; gn < 4; ++gn) {
+        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+        for (const auto& ao : aligned) {
+          const Eigen::Vector3d xc = R_1w[ao.kf] * X_w + t_1w[ao.kf];
+          if (xc.z() <= 0.05) continue;
+          const Camera& ci = cam1_kf[ao.kf];
+          const double iz = 1.0 / xc.z();
+          const double xn = xc.x() * iz;
+          const double yn = xc.y() * iz;
+          const Eigen::Vector2d r2(ci.fx * (xn - ao.un1.x()), ci.fy * (yn - ao.un1.y()));
+          Eigen::Matrix<double, 2, 3> Jp;
+          Jp << ci.fx * iz, 0.0, -ci.fx * xn * iz,
+                0.0, ci.fy * iz, -ci.fy * yn * iz;
+          const Eigen::Matrix<double, 2, 3> J = Jp * R_1w[ao.kf];
+          H.noalias() += J.transpose() * J;
+          g.noalias() += J.transpose() * r2;
+        }
+        H.diagonal().array() += 1e-6;
+        const Eigen::Vector3d dX = H.ldlt().solve(-g);
+        if (!dX.allFinite() || dX.norm() > 0.15) break;
+        X_w += dX;
+        if (dX.norm() < 1e-6) break;
+      }
+      if (!X_w.allFinite()) continue;
+
+      const double max_err_640 = (aligned.size() >= 3) ? 1.25 : 0.85;
+      kept.clear();
+      double se = 0.0;
+      double min_tgt_zncc = 1.0;
+      for (const auto& ao : aligned) {
+        const Eigen::Vector3d xc = R_1w[ao.kf] * X_w + t_1w[ao.kf];
+        if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 4.0) continue;
+        const Camera& ci = cam1_kf[ao.kf];
+        const double du = ci.fx * (xc.x() / xc.z() - ao.un1.x());
+        const double dv = ci.fy * (xc.y() / xc.z() - ao.un1.y());
+        const double err = std::hypot(du, dv);
+        if (!std::isfinite(err) || err > max_err_640) continue;
+        se += du * du + dv * dv;
+        if (!ao.is_ref && ao.zncc < min_tgt_zncc) min_tgt_zncc = ao.zncc;
+        kept.push_back(ao);
+      }
+      if (kept.size() < 2) continue;
+
+      double max_para = 0.0;
+      for (size_t i = 0; i < kept.size(); ++i) {
+        for (size_t j = i + 1; j < kept.size(); ++j) {
+          const double a = parallaxDeg(X_w, C1_w[kept[i].kf], C1_w[kept[j].kf]);
+          if (a > max_para) max_para = a;
+        }
+      }
+      const double dx_m = (X_w - pt.X).norm();
+      if (kept.size() >= 3) {
+        if (max_para < 3.0 || dx_m > 0.035) continue;
+      } else {
+        if (max_para < 8.0 || min_tgt_zncc < 0.84 || dx_m > 0.025) continue;
+      }
+
+      const Eigen::Vector3d Xw_c1_ref = R_1w[tp.ref_kf] * X_w + t_1w[tp.ref_kf];
+      const double z_ratio = Xw_c1_ref.z() / tp.Z_ref;
+      if (!std::isfinite(z_ratio) || z_ratio < 0.85 || z_ratio > 1.18) continue;
+
+      WideBaPoint wp;
+      wp.X = X_w;
+      wp.valid = true;
+      wp.parent_pt_idx = tp.pt_idx;
+      wp.in_roi = pt.in_roi;
+      wp.spans_loop = pt.spans_loop;
+      wp.has_laser_depth = pt.has_laser_depth;
+      wp.obs.reserve(kept.size());
+      for (const auto& ao : kept) {
+        wp.obs.push_back({ao.kf, ao.un1.x(), ao.un1.y(), pt.in_roi});
+        if (!ao.is_ref) cross_shift_list.push_back(ao.shift_640);
+      }
+      tri_rms_list.push_back(std::sqrt(se / double(kept.size())));
+      dx_m_list.push_back(dx_m);
+      cand_tracks.push_back(std::move(wp));
+    }
+
+    if (cand_tracks.size() < 12 || tri_rms_list.empty() || cross_shift_list.empty() || dx_m_list.empty()) {
+      return;
+    }
+
+    auto medianOf = [](std::vector<double>& v) -> double {
+      const size_t mid = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + mid, v.end());
+      return v[mid];
+    };
+    const double med_tri_rms = medianOf(tri_rms_list);
+    const double med_cross_shift = medianOf(cross_shift_list);
+    const double med_dx_m = medianOf(dx_m_list);
+    const double max_cross_shift = 1.0 * focal_ratio;
+    const double max_tri_rms = 0.55 * focal_ratio;
+    if (!std::isfinite(med_tri_rms) || !std::isfinite(med_cross_shift) || !std::isfinite(med_dx_m) ||
+        med_tri_rms > max_tri_rms || med_cross_shift > max_cross_shift || med_dx_m > 0.006) {
+      GBALOGW("Wide 1920x1440 FullImg BA safety gate skipped %zu tracks (medTri=%.2fpx/%.2f medShift=%.2fpx/%.2f medDx=%.1fmm/6.0mm)",
+              cand_tracks.size(), med_tri_rms, max_tri_rms, med_cross_shift, max_cross_shift, med_dx_m * 1000.0);
+      return;
+    }
+
+    out_wide_points = std::move(cand_tracks);
+  }
+
+  /// Computes final raw Wide reprojection RMS in native Wide hi-res pixels (e.g. 1920x1440 px).
+  static double computeWideRawRmsHiPx(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      const std::vector<WideBaPoint>& wide_points) {
+    double se = 0.0;
+    int cnt = 0;
+    for (const auto& wp : wide_points) {
+      if (!wp.valid) continue;
+      for (const auto& ob : wp.obs) {
+        const Keyframe& kf = *kfs[ob.kf];
+        const Eigen::Vector3d xc0 = R_cw[ob.kf] * wp.X + t_cw[ob.kf];
+        const Eigen::Vector3d xc1 = kf.wide_R_10 * xc0 + kf.wide_t_10;
+        if (xc1.z() <= 1e-4) continue;
+        const Camera c1 = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+        const double sc = (kf.wide_luma_scale > 0.5f) ? double(kf.wide_luma_scale)
+                          : ((kf.wide_patch_scale > 0.5f) ? double(kf.wide_patch_scale) : 3.0);
+        const double du = c1.fx * sc * (xc1.x() / xc1.z() - ob.un_x);
+        const double dv = c1.fy * sc * (xc1.y() / xc1.z() - ob.un_y);
+        se += du * du + dv * dv;
+        ++cnt;
+      }
+    }
+    return cnt > 0 ? std::sqrt(se / double(cnt)) : 0.0;
+  }
+
   static void retriangulateAndPrune(
       const std::vector<std::vector<float>>& work_un,
       const Camera& cam,
@@ -1773,27 +4821,113 @@ private:
       std::vector<BaPoint>& points,
       double max_reproj_px,
       double min_angle_deg) {
+    const int M = (int)R_cw.size();
+    std::vector<Eigen::Vector3d> C_w((size_t)M);
+    for (int i = 0; i < M; ++i) C_w[i] = -R_cw[i].transpose() * t_cw[i];
+
     for (auto& pt : points) {
       if (!pt.valid) continue;
       std::vector<TrackObs> kept;
       kept.reserve(pt.obs.size());
+      double se_before = 0.0;
       for (const auto& ob : pt.obs) {
         const Eigen::Vector3d xc = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
         if (xc.z() < 0.05 || xc.z() > 12.0) continue;
         const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
         const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
-        if (std::hypot(du, dv) <= max_reproj_px) kept.push_back(ob);
+        const double err = std::hypot(du, dv);
+        if (std::isfinite(err) && err <= max_reproj_px) {
+          kept.push_back(ob);
+          se_before += du * du + dv * dv;
+        }
       }
       if (kept.size() < 2) {
         pt.valid = false;
         continue;
       }
+
+      const bool pruned = (kept.size() < pt.obs.size());
+      const double rms_before = std::sqrt(se_before / double(kept.size()));
+      // Actually re-triangulate surviving tracks whenever an outlier was pruned or RMS is loose.
+      if (pruned || rms_before > 0.8) {
+        Eigen::Vector3d X_cand = pt.X;
+        if (rms_before > 2.5) {
+          int ba = -1, bb = -1;
+          double best_b = 0.0;
+          for (size_t i = 0; i < kept.size(); ++i) {
+            for (size_t j = i + 1; j < kept.size(); ++j) {
+              const double b = (C_w[kept[j].kf] - C_w[kept[i].kf]).norm();
+              if (b > best_b) { best_b = b; ba = (int)i; bb = (int)j; }
+            }
+          }
+          if (ba >= 0 && bb >= 0) {
+            const Eigen::Vector2d ua(work_un[kept[ba].kf][kept[ba].kp * 2],
+                                     work_un[kept[ba].kf][kept[ba].kp * 2 + 1]);
+            const Eigen::Vector2d ub(work_un[kept[bb].kf][kept[bb].kp * 2],
+                                     work_un[kept[bb].kf][kept[bb].kp * 2 + 1]);
+            Eigen::Vector3d X_dlt;
+            if (triangulateTwoView(R_cw[kept[ba].kf], t_cw[kept[ba].kf], ua,
+                                   R_cw[kept[bb].kf], t_cw[kept[bb].kf], ub, X_dlt)) {
+              X_cand = X_dlt;
+            }
+          }
+        }
+        bool gn_ok = true;
+        for (int gn = 0; gn < 4; ++gn) {
+          Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+          Eigen::Vector3d g = Eigen::Vector3d::Zero();
+          for (const auto& ob : kept) {
+            const Eigen::Vector3d xc = R_cw[ob.kf] * X_cand + t_cw[ob.kf];
+            if (xc.z() <= 0.05) continue;
+            const double iz = 1.0 / xc.z();
+            const double xn = xc.x() * iz;
+            const double yn = xc.y() * iz;
+            const Eigen::Vector2d r2(
+                cam.fx * (xn - double(work_un[ob.kf][ob.kp * 2])),
+                cam.fy * (yn - double(work_un[ob.kf][ob.kp * 2 + 1])));
+            Eigen::Matrix<double, 2, 3> Jp;
+            Jp << cam.fx * iz, 0.0, -cam.fx * xn * iz,
+                  0.0, cam.fy * iz, -cam.fy * yn * iz;
+            const Eigen::Matrix<double, 2, 3> J = Jp * R_cw[ob.kf];
+            H.noalias() += J.transpose() * J;
+            g.noalias() += J.transpose() * r2;
+          }
+          H.diagonal().array() += 1e-6;
+          const Eigen::Vector3d dX = H.ldlt().solve(-g);
+          if (!dX.allFinite() || dX.norm() > 0.25) { gn_ok = false; break; }
+          X_cand += dX;
+          if (dX.norm() < 1e-6) break;
+        }
+        if (gn_ok && X_cand.allFinite()) {
+          std::vector<TrackObs> kept_new;
+          kept_new.reserve(kept.size());
+          double se_after = 0.0;
+          for (const auto& ob : kept) {
+            const Eigen::Vector3d xc = R_cw[ob.kf] * X_cand + t_cw[ob.kf];
+            if (xc.z() < 0.05 || xc.z() > 12.0) continue;
+            const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
+            const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
+            const double err = std::hypot(du, dv);
+            if (std::isfinite(err) && err <= max_reproj_px) {
+              kept_new.push_back(ob);
+              se_after += du * du + dv * dv;
+            }
+          }
+          if (kept_new.size() >= 2) {
+            const double rms_after = std::sqrt(se_after / double(kept_new.size()));
+            if (std::isfinite(rms_after) &&
+                (rms_after <= rms_before + 1e-6 || (pruned && rms_after <= max_reproj_px))) {
+              pt.X = X_cand;
+              kept = std::move(kept_new);
+            }
+          }
+        }
+      }
+
       double max_ang = 0.0;
       for (size_t i = 0; i < kept.size(); ++i) {
-        const Eigen::Vector3d Ci = -R_cw[kept[i].kf].transpose() * t_cw[kept[i].kf];
         for (size_t j = i + 1; j < kept.size(); ++j) {
-          const Eigen::Vector3d Cj = -R_cw[kept[j].kf].transpose() * t_cw[kept[j].kf];
-          const double a = parallaxDeg(pt.X, Ci, Cj);
+          const double a = parallaxDeg(pt.X, C_w[kept[i].kf], C_w[kept[j].kf]);
           if (a > max_ang) max_ang = a;
         }
       }
@@ -1802,6 +4936,120 @@ private:
         continue;
       }
       pt.obs = std::move(kept);
+    }
+  }
+
+  /// Re-triangulates and prunes Wide 1920x1440 tracks after Pass 2 before RMS evaluation & export.
+  static void retriangulateAndPruneWide(
+      const std::vector<const Keyframe*>& kfs,
+      const Camera& cam1,
+      const std::vector<Eigen::Matrix3d>& R_cw,
+      const std::vector<Eigen::Vector3d>& t_cw,
+      std::vector<WideBaPoint>& wide_points,
+      double max_reproj_640,
+      double min_angle_deg) {
+    const int M = (int)kfs.size();
+    std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> C1_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Camera> cam1_kf((size_t)M, cam1);
+    for (int i = 0; i < M; ++i) {
+      const Keyframe& kf = *kfs[i];
+      if (!kf.has_wide) continue;
+      R_1w[i] = kf.wide_R_10 * R_cw[i];
+      t_1w[i] = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+      C1_w[i] = -R_1w[i].transpose() * t_1w[i];
+      cam1_kf[i] = cam1.withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+    }
+
+    for (auto& wp : wide_points) {
+      if (!wp.valid) continue;
+      std::vector<WideObs> kept;
+      kept.reserve(wp.obs.size());
+      double se_before = 0.0;
+      for (const auto& ob : wp.obs) {
+        if (ob.kf < 0 || ob.kf >= M) continue;
+        const Eigen::Vector3d xc = R_1w[ob.kf] * wp.X + t_1w[ob.kf];
+        if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 4.0) continue;
+        const Camera& c1 = cam1_kf[ob.kf];
+        const double du = c1.fx * (xc.x() / xc.z() - ob.un_x);
+        const double dv = c1.fy * (xc.y() / xc.z() - ob.un_y);
+        const double err = std::hypot(du, dv);
+        if (std::isfinite(err) && err <= max_reproj_640) {
+          kept.push_back(ob);
+          se_before += du * du + dv * dv;
+        }
+      }
+      if (kept.size() < 2) {
+        wp.valid = false;
+        continue;
+      }
+      const bool pruned = (kept.size() < wp.obs.size());
+      const double rms_before = std::sqrt(se_before / double(kept.size()));
+      if (pruned || rms_before > 0.6) {
+        Eigen::Vector3d X_cand = wp.X;
+        bool gn_ok = true;
+        for (int gn = 0; gn < 4; ++gn) {
+          Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+          Eigen::Vector3d g = Eigen::Vector3d::Zero();
+          for (const auto& ob : kept) {
+            const Eigen::Vector3d xc = R_1w[ob.kf] * X_cand + t_1w[ob.kf];
+            if (xc.z() <= 0.05) continue;
+            const Camera& c1 = cam1_kf[ob.kf];
+            const double iz = 1.0 / xc.z();
+            const double xn = xc.x() * iz;
+            const double yn = xc.y() * iz;
+            const Eigen::Vector2d r2(c1.fx * (xn - ob.un_x), c1.fy * (yn - ob.un_y));
+            Eigen::Matrix<double, 2, 3> Jp;
+            Jp << c1.fx * iz, 0.0, -c1.fx * xn * iz,
+                  0.0, c1.fy * iz, -c1.fy * yn * iz;
+            const Eigen::Matrix<double, 2, 3> J = Jp * R_1w[ob.kf];
+            H.noalias() += J.transpose() * J;
+            g.noalias() += J.transpose() * r2;
+          }
+          H.diagonal().array() += 1e-6;
+          const Eigen::Vector3d dX = H.ldlt().solve(-g);
+          if (!dX.allFinite() || dX.norm() > 0.15) { gn_ok = false; break; }
+          X_cand += dX;
+          if (dX.norm() < 1e-6) break;
+        }
+        if (gn_ok && X_cand.allFinite()) {
+          std::vector<WideObs> kept_new;
+          kept_new.reserve(kept.size());
+          double se_after = 0.0;
+          for (const auto& ob : kept) {
+            const Eigen::Vector3d xc = R_1w[ob.kf] * X_cand + t_1w[ob.kf];
+            if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 4.0) continue;
+            const Camera& c1 = cam1_kf[ob.kf];
+            const double du = c1.fx * (xc.x() / xc.z() - ob.un_x);
+            const double dv = c1.fy * (xc.y() / xc.z() - ob.un_y);
+            const double err = std::hypot(du, dv);
+            if (std::isfinite(err) && err <= max_reproj_640) {
+              kept_new.push_back(ob);
+              se_after += du * du + dv * dv;
+            }
+          }
+          if (kept_new.size() >= 2) {
+            const double rms_after = std::sqrt(se_after / double(kept_new.size()));
+            if (std::isfinite(rms_after) && rms_after <= rms_before + 1e-6) {
+              wp.X = X_cand;
+              kept = std::move(kept_new);
+            }
+          }
+        }
+      }
+      double max_ang = 0.0;
+      for (size_t i = 0; i < kept.size(); ++i) {
+        for (size_t j = i + 1; j < kept.size(); ++j) {
+          const double a = parallaxDeg(wp.X, C1_w[kept[i].kf], C1_w[kept[j].kf]);
+          if (a > max_ang) max_ang = a;
+        }
+      }
+      if (max_ang < min_angle_deg) {
+        wp.valid = false;
+        continue;
+      }
+      wp.obs = std::move(kept);
     }
   }
 
@@ -1847,9 +5095,10 @@ private:
     return (e <= d) ? 1.0 : (d / std::max(e, 1e-12));
   }
 
-  /// Exports every valid globally bundle-adjusted 3D landmark with multi-view averaged XFeat
-  /// descriptors, diverse viewing-cone directions (up to 4), sharpest RaCo covariance, exact
-  /// max triangulation parallax & per-track RMS reprojection error, and source observation links.
+  /// Exports every valid globally bundle-adjusted 3D landmark (Ultrawide + optional converged
+  /// 1920x1440 Wide points) with multi-view averaged XFeat descriptors, diverse viewing-cone
+  /// directions (up to 4), sharpest covariance, exact max triangulation parallax & per-track RMS
+  /// reprojection error, and source observation links.
   static std::vector<OptPoint> exportOptimizedPoints(
       const std::vector<const Keyframe*>& kfs,
       const std::vector<std::vector<float>>& work_un,
@@ -1858,34 +5107,55 @@ private:
       const std::vector<Eigen::Matrix3d>& R_cw,
       const std::vector<Eigen::Vector3d>& t_cw,
       const std::vector<Eigen::Vector3d>& opt_p_CinW,
-      const std::vector<BaPoint>& points) {
+      const std::vector<BaPoint>& points,
+      const std::vector<WideBaPoint>* wide_points = nullptr,
+      const Camera* cam1 = nullptr,
+      int* out_wide_exported = nullptr,
+      const std::vector<std::vector<float>>* override_laser_z = nullptr) {
+    if (out_wide_exported) *out_wide_exported = 0;
     std::vector<OptPoint> out;
-    out.reserve(points.size());
+    out.reserve(points.size() + (wide_points ? wide_points->size() : 0));
     std::vector<int> valid_kfs;
     valid_kfs.reserve(32);
-    for (const auto& pt : points) {
+
+    // Cache averaged L2-normalized descriptors per UW BaPoint index so converged Wide points can
+    // inherit their parent UW track's exact XFeat descriptor even if parent was later modified.
+    std::vector<std::array<float, kDescDim>> parent_descs;
+    std::vector<uint8_t> parent_has_desc;
+    if (wide_points && !wide_points->empty()) {
+      parent_descs.resize(points.size());
+      parent_has_desc.assign(points.size(), 0u);
+    }
+
+    for (size_t pi = 0; pi < points.size(); ++pi) {
+      const auto& pt = points[pi];
       if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
       OptPoint op;
       op.p_w = pt.X;
-      op.obs_count = (int)pt.obs.size();
       op.spans_loop = pt.spans_loop;
+      op.in_roi = pt.in_roi;
+      op.has_laser_depth = pt.has_laser_depth;
       op.obs.reserve(pt.obs.size());
 
       float desc_sum[kDescDim] = {};
       int desc_cnt = 0;
+      int offline_desc_cnt = 0;
       float best_cov_tr = 1e9f;
       double reproj_se = 0.0;
       int reproj_cnt = 0;
       valid_kfs.clear();
 
       for (const auto& ob : pt.obs) {
-        if (ob.kf < 0 || ob.kf >= (int)kfs.size()) continue;
+        if (ob.kf < 0 || ob.kf >= (int)kfs.size() || ob.kp < 0) continue;
         const Keyframe& kf = *kfs[ob.kf];
-        if (ob.kp < 0 || ob.kp >= kf.n_kp) continue;
+        const bool is_detected_kp = (ob.kp < kf.n_kp);
 
-        if (ob.kf < (int)sel.size()) {
-          op.obs.push_back(OptPointObs{sel[ob.kf], ob.kp});
+        if (is_detected_kp && ob.kf < (int)sel.size()) {
+          const float ou = ((size_t)ob.kp * 2 + 1 < kf.kp.size()) ? kf.kp[(size_t)ob.kp * 2 + 0] : -1.0f;
+          const float ov = ((size_t)ob.kp * 2 + 1 < kf.kp.size()) ? kf.kp[(size_t)ob.kp * 2 + 1] : -1.0f;
+          op.obs.push_back(OptPointObs{sel[ob.kf], ob.kp, ou, ov});
         }
+        bool has_valid_reproj = false;
         if (ob.kf < (int)R_cw.size() && ob.kf < (int)t_cw.size() &&
             ob.kf < (int)work_un.size() && ob.kp * 2 + 1 < (int)work_un[ob.kf].size()) {
           const Eigen::Vector3d xc = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
@@ -1894,32 +5164,42 @@ private:
             const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
             reproj_se += du * du + dv * dv;
             ++reproj_cnt;
+            has_valid_reproj = true;
           }
         }
-        if (ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) op.in_roi = true;
-        if (ob.kp < (int)kf.laser_z_m.size() && kf.laser_z_m[ob.kp] >= 0.06f && kf.laser_z_m[ob.kp] <= 2.50f) {
-          op.has_laser_depth = true;
-        }
-        if ((ob.kp + 1) * kDescDim <= (int)kf.desc.size()) {
-          const float* d = kf.desc.data() + (size_t)ob.kp * kDescDim;
-          for (int c = 0; c < kDescDim; ++c) desc_sum[c] += d[c];
-          ++desc_cnt;
-        }
-        if (ob.kp * 3 + 2 < (int)kf.cov.size()) {
-          const float cxx = kf.cov[(size_t)ob.kp * 3 + 0];
-          const float cxy = kf.cov[(size_t)ob.kp * 3 + 1];
-          const float cyy = kf.cov[(size_t)ob.kp * 3 + 2];
-          if (std::isfinite(cxx) && std::isfinite(cxy) && std::isfinite(cyy) && cxx > 0.0f && cyy > 0.0f) {
-            const float tr = cxx + cyy;
-            if (tr < best_cov_tr) {
-              best_cov_tr = tr;
-              op.cov_xx = cxx;
-              op.cov_xy = cxy;
-              op.cov_yy = cyy;
+        if (is_detected_kp) {
+          if (ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) op.in_roi = true;
+          const std::vector<float>& lz_vec =
+              (override_laser_z && ob.kf < (int)override_laser_z->size() && !(*override_laser_z)[ob.kf].empty())
+                  ? (*override_laser_z)[ob.kf]
+                  : kf.laser_z_m;
+          if (ob.kp < (int)lz_vec.size() && lz_vec[ob.kp] >= 0.06f && lz_vec[ob.kp] <= 2.50f) {
+            op.has_laser_depth = true;
+          }
+          if (kf.desc_dim == kDescDim && (ob.kp + 1) * kDescDim <= (int)kf.desc.size()) {
+            const float* d = kf.desc.data() + (size_t)ob.kp * kDescDim;
+            for (int c = 0; c < kDescDim; ++c) desc_sum[c] += d[c];
+            ++desc_cnt;
+          } else if (kf.desc_dim > kDescDim && (ob.kp + 1) * kf.desc_dim <= (int)kf.desc.size()) {
+            ++offline_desc_cnt;
+          }
+          if (ob.kp * 3 + 2 < (int)kf.cov.size()) {
+            const float cxx = kf.cov[(size_t)ob.kp * 3 + 0];
+            const float cxy = kf.cov[(size_t)ob.kp * 3 + 1];
+            const float cyy = kf.cov[(size_t)ob.kp * 3 + 2];
+            if (std::isfinite(cxx) && std::isfinite(cxy) && std::isfinite(cyy) && cxx > 0.0f && cyy > 0.0f) {
+              const float tr = cxx + cyy;
+              if (tr < best_cov_tr) {
+                best_cov_tr = tr;
+                op.cov_xx = cxx;
+                op.cov_xy = cxy;
+                op.cov_yy = cyy;
+              }
             }
           }
         }
-        if (ob.kf < (int)opt_p_CinW.size() && opt_p_CinW[ob.kf].allFinite()) {
+        if ((is_detected_kp || has_valid_reproj) &&
+            ob.kf < (int)opt_p_CinW.size() && opt_p_CinW[ob.kf].allFinite()) {
           valid_kfs.push_back(ob.kf);
           const Eigen::Vector3d vd = pt.X - opt_p_CinW[ob.kf];
           const double nrm = vd.norm();
@@ -1938,7 +5218,8 @@ private:
           }
         }
       }
-      if (desc_cnt == 0 || op.num_views == 0 || reproj_cnt < 2) continue;
+      if ((desc_cnt == 0 && offline_desc_cnt == 0) || op.num_views == 0 || reproj_cnt < 2) continue;
+      op.obs_count = reproj_cnt;
       double max_para_deg = 0.0;
       for (size_t i = 0; i < valid_kfs.size(); ++i) {
         const Eigen::Vector3d& Ci = opt_p_CinW[valid_kfs[i]];
@@ -1949,17 +5230,161 @@ private:
       }
       op.max_parallax_deg = static_cast<float>(max_para_deg);
       op.rms_reproj_px = static_cast<float>(std::sqrt(reproj_se / double(reproj_cnt)));
-      double dn2 = 0.0;
-      for (int c = 0; c < kDescDim; ++c) dn2 += double(desc_sum[c]) * double(desc_sum[c]);
-      if (!std::isfinite(dn2) || dn2 < 1e-12) continue;
-      const float inv_dn = static_cast<float>(1.0 / std::sqrt(dn2));
-      for (int c = 0; c < kDescDim; ++c) op.desc[c] = desc_sum[c] * inv_dn;
+      if (desc_cnt > 0) {
+        double dn2 = 0.0;
+        for (int c = 0; c < kDescDim; ++c) dn2 += double(desc_sum[c]) * double(desc_sum[c]);
+        if (!std::isfinite(dn2) || dn2 < 1e-12) continue;
+        const float inv_dn = static_cast<float>(1.0 / std::sqrt(dn2));
+        for (int c = 0; c < kDescDim; ++c) op.desc[c] = desc_sum[c] * inv_dn;
+        op.has_xfeat_desc = true;
+        if (!parent_has_desc.empty()) {
+          for (int c = 0; c < kDescDim; ++c) parent_descs[pi][(size_t)c] = op.desc[c];
+          parent_has_desc[pi] = 1u;
+        }
+      } else {
+        op.has_xfeat_desc = false;
+      }
       out.push_back(std::move(op));
     }
+
+    // Export converged 1920x1440 Wide points into `res.opt_points` with valid obs_count,
+    // max_parallax_deg, rms_reproj_px, in_roi, view_dirs, and parent UW track descriptor
+    // (or projected UW obs coordinates for offline XFeat 64-D stamping during Pre-Scan BA Lock).
+    if (wide_points && !wide_points->empty() && cam1 && cam1->fx > 10.0 && cam1->fy > 10.0) {
+      const int M = (int)kfs.size();
+      const bool offline_128_mode = (M > 0 && kfs[0]->desc_dim > kDescDim);
+      std::vector<Eigen::Matrix3d> R_1w((size_t)M, Eigen::Matrix3d::Identity());
+      std::vector<Eigen::Vector3d> t_1w((size_t)M, Eigen::Vector3d::Zero());
+      std::vector<Eigen::Vector3d> C1_w((size_t)M, Eigen::Vector3d::Zero());
+      std::vector<Camera> cam1_kf((size_t)M, *cam1);
+      for (int i = 0; i < M; ++i) {
+        const Keyframe& kf = *kfs[i];
+        if (!kf.has_wide) continue;
+        R_1w[i] = kf.wide_R_10 * R_cw[i];
+        t_1w[i] = kf.wide_R_10 * t_cw[i] + kf.wide_t_10;
+        C1_w[i] = -R_1w[i].transpose() * t_1w[i];
+        cam1_kf[i] = cam1->withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      }
+
+      int w_exported = 0;
+      for (const auto& wp : *wide_points) {
+        if (!wp.valid || !wp.X.allFinite() || wp.obs.size() < 2) continue;
+
+        float desc_vec[kDescDim] = {};
+        bool have_desc = false;
+        if (!offline_128_mode && wp.parent_pt_idx >= 0 && wp.parent_pt_idx < (int)points.size()) {
+          if (parent_has_desc[(size_t)wp.parent_pt_idx]) {
+            for (int c = 0; c < kDescDim; ++c) desc_vec[c] = parent_descs[(size_t)wp.parent_pt_idx][(size_t)c];
+            have_desc = true;
+          } else {
+            // Compute descriptor directly from parent UW track's detected keypoints if parent was pruned.
+            float dsum[kDescDim] = {};
+            int dcnt = 0;
+            for (const auto& pob : points[(size_t)wp.parent_pt_idx].obs) {
+              if (pob.kf < 0 || pob.kf >= M || pob.kp < 0 || pob.kp >= kfs[pob.kf]->n_kp) continue;
+              const Keyframe& pkf = *kfs[pob.kf];
+              if (pkf.desc_dim == kDescDim && (pob.kp + 1) * kDescDim <= (int)pkf.desc.size()) {
+                const float* d = pkf.desc.data() + (size_t)pob.kp * kDescDim;
+                for (int c = 0; c < kDescDim; ++c) dsum[c] += d[c];
+                ++dcnt;
+              }
+            }
+            if (dcnt > 0) {
+              double dn2 = 0.0;
+              for (int c = 0; c < kDescDim; ++c) dn2 += double(dsum[c]) * double(dsum[c]);
+              if (std::isfinite(dn2) && dn2 >= 1e-12) {
+                const float inv_dn = static_cast<float>(1.0 / std::sqrt(dn2));
+                for (int c = 0; c < kDescDim; ++c) desc_vec[c] = dsum[c] * inv_dn;
+                have_desc = true;
+              }
+            }
+          }
+        }
+        if (!have_desc && !offline_128_mode) continue;
+
+        OptPoint op;
+        op.p_w = wp.X;
+        op.in_roi = wp.in_roi;
+        op.spans_loop = wp.spans_loop;
+        op.has_laser_depth = wp.has_laser_depth;
+        op.cov_xx = 0.25f;
+        op.cov_xy = 0.0f;
+        op.cov_yy = 0.25f;
+        op.has_xfeat_desc = have_desc;
+        if (have_desc) {
+          std::memcpy(op.desc, desc_vec, sizeof(op.desc));
+        }
+
+        double reproj_se = 0.0;
+        int reproj_cnt = 0;
+        valid_kfs.clear();
+        for (const auto& ob : wp.obs) {
+          if (ob.kf < 0 || ob.kf >= M || !kfs[ob.kf]->has_wide) continue;
+          const Eigen::Vector3d xc1 = R_1w[ob.kf] * wp.X + t_1w[ob.kf];
+          if (!xc1.allFinite() || xc1.z() <= 1e-4) continue;
+          const Camera& c1 = cam1_kf[ob.kf];
+          const double du = c1.fx * (xc1.x() / xc1.z() - ob.un_x);
+          const double dv = c1.fy * (xc1.y() / xc1.z() - ob.un_y);
+          reproj_se += du * du + dv * dv;
+          ++reproj_cnt;
+          if (ob.in_roi) op.in_roi = true;
+          // Project into observing UW keyframe so 15x15 ZNCC patches & 64-D XFeat descriptors can be sampled!
+          if (ob.kf < (int)sel.size()) {
+            const Eigen::Vector3d xc0 = R_cw[ob.kf] * wp.X + t_cw[ob.kf];
+            if (xc0.z() > 0.04) {
+              const Eigen::Vector2d uv0 = cam.projectNormalized(xc0.x() / xc0.z(), xc0.y() / xc0.z());
+              if (uv0.allFinite() &&
+                  uv0.x() >= 2.0 && uv0.x() <= double(cam.width - 3) &&
+                  uv0.y() >= 2.0 && uv0.y() <= double(cam.height - 3)) {
+                op.obs.push_back(OptPointObs{sel[ob.kf], -1, float(uv0.x()), float(uv0.y())});
+              }
+            }
+          }
+
+          if (C1_w[ob.kf].allFinite()) {
+            valid_kfs.push_back(ob.kf);
+            const Eigen::Vector3d vd = wp.X - C1_w[ob.kf];
+            const double nrm = vd.norm();
+            if (nrm > 1e-5) {
+              const Eigen::Vector3f u = (vd / nrm).cast<float>();
+              bool diverse = true;
+              for (uint8_t vi = 0; vi < op.num_views; ++vi) {
+                if (u.dot(op.view_dirs[vi]) > 0.966f) {
+                  diverse = false;
+                  break;
+                }
+              }
+              if (diverse && op.num_views < 4) {
+                op.view_dirs[op.num_views++] = u;
+              }
+            }
+          }
+        }
+        if (op.num_views == 0 || reproj_cnt < 2) continue;
+        double max_para_deg = 0.0;
+        for (size_t i = 0; i < valid_kfs.size(); ++i) {
+          const Eigen::Vector3d& Ci = C1_w[valid_kfs[i]];
+          for (size_t j = i + 1; j < valid_kfs.size(); ++j) {
+            const double a = parallaxDeg(wp.X, Ci, C1_w[valid_kfs[j]]);
+            if (a > max_para_deg) max_para_deg = a;
+          }
+        }
+        op.obs_count = reproj_cnt;
+        op.max_parallax_deg = static_cast<float>(max_para_deg);
+        op.rms_reproj_px = static_cast<float>(std::sqrt(reproj_se / double(reproj_cnt)));
+        out.push_back(std::move(op));
+        ++w_exported;
+      }
+      if (out_wide_exported) *out_wide_exported = w_exported;
+    }
+
     return out;
   }
 
-  /// Core 6-DoF Sparse Schur-Complement LM Bundle Adjustment pass.
+  /// Core 6-DoF Parallel Sparse Schur-Complement LM Bundle Adjustment pass.
+  /// Parallelizes Jacobian & Schur-complement assembly across `min(5, hw_threads)` threads with
+  /// deterministic thread-order merge, and solves the reduced camera system with sparse
+  /// `Eigen::SimplicialLDLT` whenever `M > 64` (dense `Eigen::LLT` for `M <= 64`).
   /// Returns the number of calibrated metric laser-depth residuals coupled into the solve.
   static int runSchurLmPass(
       const std::vector<const Keyframe*>& kfs,
@@ -1974,7 +5399,10 @@ private:
       std::vector<BaPoint>& points,
       int max_iters,
       double huber_px,
-      const Options& opt) {
+      const Options& opt,
+      std::vector<WideBaPoint>* wide_points = nullptr,
+      const Camera* cam1 = nullptr,
+      const std::vector<std::vector<float>>* override_laser_z = nullptr) {
     const int M = (int)kfs.size();
     std::vector<int> pose_slot((size_t)M, -1);
     int n_var = 0;
@@ -1990,21 +5418,36 @@ private:
     for (int j = 0; j < (int)points.size(); ++j) {
       if (points[j].valid && points[j].obs.size() >= 2) pt_map.push_back(j);
     }
-    const int NP = (int)pt_map.size();
+    const int NP_cam0 = (int)pt_map.size();
+
+    std::vector<int> wide_map;
+    if (wide_points && cam1 && cam1->fx > 10.0 && cam1->fy > 10.0) {
+      wide_map.reserve(wide_points->size());
+      for (int j = 0; j < (int)wide_points->size(); ++j) {
+        if ((*wide_points)[j].valid && (*wide_points)[j].obs.size() >= 2) wide_map.push_back(j);
+      }
+    }
+    const int NP_wide = (int)wide_map.size();
+    const int NP = NP_cam0 + NP_wide;
     if (NP == 0) return 0;
 
     struct Term {
       int pt_local;
       int kf;
+      bool is_wide;
       double un_x, un_y;
+      double fx1, fy1;
       double W00, W01, W11;
+      double huber_delta;
       double laser_z;
       double inv_sig_z;
     };
     std::vector<Term> terms;
     terms.reserve((size_t)NP * 4);
+    std::vector<int> pt_term_begin((size_t)NP + 1, 0);
     int laser_terms_cnt = 0;
-    for (int lp = 0; lp < NP; ++lp) {
+    for (int lp = 0; lp < NP_cam0; ++lp) {
+      pt_term_begin[(size_t)lp] = (int)terms.size();
       const auto& pt = points[pt_map[lp]];
       for (const auto& ob : pt.obs) {
         const Keyframe& kf = *kfs[ob.kf];
@@ -2013,24 +5456,29 @@ private:
           computeRacoWhitening(kf.cov[ob.kp * 3], kf.cov[ob.kp * 3 + 1], kf.cov[ob.kp * 3 + 2],
                                W00, W01, W11);
         }
-        if (kf.roi_active && ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) {
+        const bool is_roi_obs = kf.roi_active &&
+            ((ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) ||
+             (ob.kp >= kf.n_kp && pt.in_roi));
+        if (is_roi_obs) {
           W00 *= 1.20;
           W01 *= 1.20;
           W11 *= 1.20;
         }
         if (ob.kf < (int)work_refined.size() && ob.kp < (int)work_refined[ob.kf].size() &&
             work_refined[ob.kf][ob.kp] != 0) {
-          // Photometrically locked 960x720 2D corner: mild inverse-variance weight boost over raw 384x288 obs.
           W00 *= 1.20;
           W01 *= 1.20;
           W11 *= 1.20;
         }
         double lz = 0.0;
         double inv_sz = 0.0;
-        if (opt.use_laser_depth && ob.kp < (int)kf.laser_z_m.size()) {
-          const float raw_z = kf.laser_z_m[ob.kp];
+        const std::vector<float>& lz_vec =
+            (override_laser_z && ob.kf < (int)override_laser_z->size() && !(*override_laser_z)[ob.kf].empty())
+                ? (*override_laser_z)[ob.kf]
+                : kf.laser_z_m;
+        if (opt.use_laser_depth && ob.kp < (int)lz_vec.size()) {
+          const float raw_z = lz_vec[ob.kp];
           if (std::isfinite(raw_z) && raw_z >= 0.06f && raw_z <= 2.50f) {
-            // Only couple laser depth when consistent with initial triangulated depth (guards occlusion edges).
             const Eigen::Vector3d xc0 = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
             if (xc0.allFinite() && xc0.z() > 0.05) {
               const double ratio = xc0.z() / double(raw_z);
@@ -2043,10 +5491,32 @@ private:
             }
           }
         }
-        terms.push_back({lp, ob.kf, double(work_un[ob.kf][ob.kp * 2]), double(work_un[ob.kf][ob.kp * 2 + 1]),
-                         W00, W01, W11, lz, inv_sz});
+        terms.push_back({lp, ob.kf, false,
+                         double(work_un[ob.kf][ob.kp * 2]), double(work_un[ob.kf][ob.kp * 2 + 1]),
+                         cam.fx, cam.fy, W00, W01, W11, huber_px, lz, inv_sz});
       }
     }
+    if (NP_wide > 0 && wide_points && cam1) {
+      std::vector<Camera> cam1_kf((size_t)M, *cam1);
+      for (int i = 0; i < M; ++i) {
+        const Keyframe& kf = *kfs[i];
+        cam1_kf[i] = cam1->withFocusCorrection(kf.wide_fx_sc, kf.wide_fy_sc, kf.wide_dcx, kf.wide_dcy);
+      }
+      const double base_w = std::clamp(opt.wide_obs_weight, 0.25, 4.0);
+      for (int lw = 0; lw < NP_wide; ++lw) {
+        const int pt_local = NP_cam0 + lw;
+        pt_term_begin[(size_t)pt_local] = (int)terms.size();
+        const auto& wp = (*wide_points)[wide_map[lw]];
+        for (const auto& ob : wp.obs) {
+          const double w_eff = base_w * (ob.in_roi ? 1.20 : 1.0);
+          terms.push_back({pt_local, ob.kf, true,
+                           ob.un_x, ob.un_y,
+                           cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
+                           w_eff, 0.0, w_eff, 1.2 * w_eff, 0.0, 0.0});
+        }
+      }
+    }
+    pt_term_begin[(size_t)NP] = (int)terms.size();
 
     // Precompute consecutive relative SE(3) VIO odometry edges (i -> i+1).
     struct OdomEdge {
@@ -2079,30 +5549,73 @@ private:
     constexpr double kLaserHuber = 2.0;
 
     std::vector<Eigen::Vector3d> cur_X((size_t)NP);
-    for (int lp = 0; lp < NP; ++lp) cur_X[lp] = points[pt_map[lp]].X;
+    for (int lp = 0; lp < NP_cam0; ++lp) cur_X[lp] = points[pt_map[lp]].X;
+    for (int lw = 0; lw < NP_wide; ++lw) cur_X[NP_cam0 + lw] = (*wide_points)[wide_map[lw]].X;
     std::vector<Eigen::Matrix3d> cur_R = R_cw;
     std::vector<Eigen::Vector3d> cur_t = t_cw;
+
+    const int num_threads = resolveNumThreads(opt);
+    const int n_workers = (num_threads > 1 && NP >= 64) ? std::min(num_threads, NP) : 1;
+    const bool use_sparse = (M >= opt.sparse_schur_min_kfs) && (n_var > 2);
+
+    auto runWorkers = [&](int total_items, const std::function<void(int, int, int)>& fn) {
+      if (n_workers == 1 || total_items < n_workers * 8) {
+        fn(0, 0, total_items);
+        return;
+      }
+      std::vector<std::thread> threads;
+      threads.reserve((size_t)(n_workers - 1));
+      for (int w = 1; w < n_workers; ++w) {
+        const int a = (int)(((int64_t)w * (int64_t)total_items) / (int64_t)n_workers);
+        const int b = (int)(((int64_t)(w + 1) * (int64_t)total_items) / (int64_t)n_workers);
+        threads.emplace_back(fn, w, a, b);
+      }
+      fn(0, 0, (int)((int64_t)total_items / (int64_t)n_workers));
+      for (auto& th : threads) th.join();
+    };
 
     auto evalCostOnly = [&](const std::vector<Eigen::Matrix3d>& Rv,
                             const std::vector<Eigen::Vector3d>& tv,
                             const std::vector<Eigen::Vector3d>& Xv) -> double {
+      const int n_terms = (int)terms.size();
+      std::vector<double> partial_cost((size_t)n_workers, 0.0);
+      runWorkers(n_terms, [&](int w, int t0, int t1) {
+        double c = 0.0;
+        for (int ti = t0; ti < t1; ++ti) {
+          const auto& t = terms[(size_t)ti];
+          if (t.is_wide) {
+            const Keyframe& kf = *kfs[t.kf];
+            const Eigen::Vector3d xc0 = Rv[t.kf] * Xv[t.pt_local] + tv[t.kf];
+            const Eigen::Vector3d xc1 = kf.wide_R_10 * xc0 + kf.wide_t_10;
+            if (xc1.z() <= 1e-3) {
+              c += huberCost(50.0, t.huber_delta);
+              continue;
+            }
+            const double r0 = t.W00 * t.fx1 * (xc1.x() / xc1.z() - t.un_x);
+            const double r1 = t.W00 * t.fy1 * (xc1.y() / xc1.z() - t.un_y);
+            c += huberCost(std::hypot(r0, r1), t.huber_delta);
+            continue;
+          }
+          const Eigen::Vector3d xc = Rv[t.kf] * Xv[t.pt_local] + tv[t.kf];
+          if (xc.z() <= 1e-3) {
+            c += huberCost(50.0, t.huber_delta);
+            continue;
+          }
+          const double du = cam.fx * (xc.x() / xc.z() - t.un_x);
+          const double dv = cam.fy * (xc.y() / xc.z() - t.un_y);
+          const double r0 = t.W00 * du + t.W01 * dv;
+          const double r1 = t.W11 * dv;
+          c += huberCost(std::hypot(r0, r1), t.huber_delta);
+          if (t.inv_sig_z > 0.0) {
+            const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
+            c += huberCost(std::fabs(ez), kLaserHuber);
+          }
+        }
+        partial_cost[(size_t)w] = c;
+      });
       double cost = 0.0;
-      for (const auto& t : terms) {
-        const Eigen::Vector3d xc = Rv[t.kf] * Xv[t.pt_local] + tv[t.kf];
-        if (xc.z() <= 1e-3) {
-          cost += huberCost(50.0, huber_px);
-          continue;
-        }
-        const double du = cam.fx * (xc.x() / xc.z() - t.un_x);
-        const double dv = cam.fy * (xc.y() / xc.z() - t.un_y);
-        const double r0 = t.W00 * du + t.W01 * dv;
-        const double r1 = t.W11 * dv;
-        cost += huberCost(std::hypot(r0, r1), huber_px);
-        if (t.inv_sig_z > 0.0) {
-          const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
-          cost += huberCost(std::fabs(ez), kLaserHuber);
-        }
-      }
+      for (int w = 0; w < n_workers; ++w) cost += partial_cost[(size_t)w];
+
       for (const auto& oe : odom_edges) {
         const Eigen::Matrix3d R_ji = Rv[oe.j] * Rv[oe.i].transpose();
         const Eigen::Vector3d t_ji = tv[oe.j] - R_ji * tv[oe.i];
@@ -2121,13 +5634,160 @@ private:
       return cost;
     };
 
+    // Build fixed block-sparse Schur pattern & symbolic Cholesky factorization ONCE when M > 64.
+    using Mat6d = Eigen::Matrix<double, 6, 6>;
+    using Vec6d = Eigen::Matrix<double, 6, 1>;
+    int n_blocks = 0;
+    std::vector<int> blk_row_ptr;
+    std::vector<int> blk_col_ind;
+    std::vector<int> blk_sa;
+    std::vector<int> blk_sb;
+    std::vector<int> diag_block_id;
+    std::vector<int> blk_csc_col_start;
+    Eigen::SparseMatrix<double> S_sp;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> sparse_ldlt;
+
+    auto findBlockId = [&](int sa, int sb) -> int {
+      const int r0 = blk_row_ptr[(size_t)sa];
+      const int r1 = blk_row_ptr[(size_t)sa + 1];
+      auto it = std::lower_bound(blk_col_ind.begin() + r0, blk_col_ind.begin() + r1, sb);
+      if (it == blk_col_ind.begin() + r1 || *it != sb) return -1;
+      return (int)std::distance(blk_col_ind.begin(), it);
+    };
+
+    if (use_sparse) {
+      std::vector<uint64_t> block_keys;
+      block_keys.reserve((size_t)n_var * 24 + (size_t)odom_edges.size() * 2);
+      auto pushKey = [&](int sa, int sb) {
+        if (sa > sb) std::swap(sa, sb);
+        block_keys.push_back((uint64_t(uint32_t(sa)) << 32) | uint64_t(uint32_t(sb)));
+      };
+      for (int s = 0; s < n_var; ++s) pushKey(s, s);
+      for (const auto& oe : odom_edges) {
+        const int si = pose_slot[oe.i];
+        const int sj = pose_slot[oe.j];
+        if (si >= 0 && sj >= 0) pushKey(si, sj);
+      }
+      std::vector<int> pt_slots;
+      pt_slots.reserve(32);
+      for (int lp = 0; lp < NP; ++lp) {
+        pt_slots.clear();
+        for (int ti = pt_term_begin[(size_t)lp]; ti < pt_term_begin[(size_t)lp + 1]; ++ti) {
+          const int sl = pose_slot[terms[(size_t)ti].kf];
+          if (sl >= 0) pt_slots.push_back(sl);
+        }
+        if (pt_slots.size() < 2) continue;
+        std::sort(pt_slots.begin(), pt_slots.end());
+        pt_slots.erase(std::unique(pt_slots.begin(), pt_slots.end()), pt_slots.end());
+        for (size_t a = 0; a < pt_slots.size(); ++a) {
+          for (size_t b = a; b < pt_slots.size(); ++b) {
+            pushKey(pt_slots[a], pt_slots[b]);
+          }
+        }
+      }
+      std::sort(block_keys.begin(), block_keys.end());
+      block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+      n_blocks = (int)block_keys.size();
+
+      blk_row_ptr.assign((size_t)n_var + 1, 0);
+      blk_col_ind.resize((size_t)n_blocks);
+      blk_sa.resize((size_t)n_blocks);
+      blk_sb.resize((size_t)n_blocks);
+      for (int b = 0; b < n_blocks; ++b) {
+        const int sa = int(block_keys[(size_t)b] >> 32);
+        const int sb = int(block_keys[(size_t)b] & 0xffffffffu);
+        blk_sa[(size_t)b] = sa;
+        blk_sb[(size_t)b] = sb;
+        blk_col_ind[(size_t)b] = sb;
+        blk_row_ptr[(size_t)sa + 1]++;
+      }
+      for (int s = 0; s < n_var; ++s) {
+        blk_row_ptr[(size_t)s + 1] += blk_row_ptr[(size_t)s];
+      }
+      diag_block_id.resize((size_t)n_var, -1);
+      for (int s = 0; s < n_var; ++s) {
+        diag_block_id[(size_t)s] = findBlockId(s, s);
+      }
+
+      // Build lower-triangular CSC SparseMatrix pattern (`row >= col`) & analyze pattern ONCE.
+      std::vector<Eigen::Triplet<double>> triplets;
+      triplets.reserve((size_t)n_blocks * 36);
+      for (int b = 0; b < n_blocks; ++b) {
+        const int sa = blk_sa[(size_t)b];
+        const int sb = blk_sb[(size_t)b];
+        if (sa == sb) {
+          for (int c = 0; c < 6; ++c) {
+            for (int r = c; r < 6; ++r) {
+              triplets.emplace_back(6 * sa + r, 6 * sa + c, 1.0);
+            }
+          }
+        } else {
+          for (int c = 0; c < 6; ++c) {
+            for (int r = 0; r < 6; ++r) {
+              triplets.emplace_back(6 * sb + r, 6 * sa + c, 1.0);
+            }
+          }
+        }
+      }
+      S_sp.resize(N_cam, N_cam);
+      S_sp.setFromTriplets(triplets.begin(), triplets.end());
+      S_sp.makeCompressed();
+
+      // Precompute direct CSC value-array offsets for zero-allocation per-trial matrix fills.
+      blk_csc_col_start.assign((size_t)n_blocks * 6, -1);
+      const int* outer = S_sp.outerIndexPtr();
+      const int* inner = S_sp.innerIndexPtr();
+      for (int b = 0; b < n_blocks; ++b) {
+        const int sa = blk_sa[(size_t)b];
+        const int sb = blk_sb[(size_t)b];
+        for (int c = 0; c < 6; ++c) {
+          const int col = 6 * sa + c;
+          const int row0 = (sa == sb) ? (6 * sa + c) : (6 * sb);
+          const int* p0 = inner + outer[col];
+          const int* p1 = inner + outer[col + 1];
+          const int* it = std::lower_bound(p0, p1, row0);
+          blk_csc_col_start[(size_t)b * 6 + (size_t)c] = (int)(it - inner);
+        }
+      }
+      sparse_ldlt.analyzePattern(S_sp);
+    }
+
     double cur_cost = evalCostOnly(cur_R, cur_t, cur_X);
     double lambda = 1e-3;
 
-    Eigen::MatrixXd Hcc(N_cam, N_cam);
+    // Reusable per-iteration normal equation storage (dense only allocated when !use_sparse).
+    Eigen::MatrixXd Hcc_dense;
+    Eigen::MatrixXd S_dense;
+    std::vector<Eigen::MatrixXd> loc_S_dense;
+    std::vector<Mat6d> Hcc_blocks;
+    std::vector<Mat6d> S_blocks;
+    std::vector<std::vector<Mat6d>> loc_S_blocks;
+    if (use_sparse) {
+      Hcc_blocks.resize((size_t)n_blocks);
+      S_blocks.resize((size_t)n_blocks);
+      if (n_workers > 1) {
+        loc_S_blocks.resize((size_t)n_workers, std::vector<Mat6d>((size_t)n_blocks, Mat6d::Zero()));
+      }
+    } else {
+      Hcc_dense.resize(N_cam, N_cam);
+      S_dense.resize(N_cam, N_cam);
+      if (n_workers > 1) {
+        loc_S_dense.resize((size_t)n_workers, Eigen::MatrixXd::Zero(N_cam, N_cam));
+      }
+    }
+
     Eigen::VectorXd gc(N_cam);
+    Eigen::VectorXd rhs(N_cam);
+    std::vector<Eigen::VectorXd> loc_rhs;
+    if (n_workers > 1) {
+      loc_rhs.resize((size_t)n_workers, Eigen::VectorXd::Zero(N_cam));
+    }
+    std::vector<std::vector<Mat6d>> loc_Hcc_diag((size_t)n_workers, std::vector<Mat6d>((size_t)n_var, Mat6d::Zero()));
+    std::vector<std::vector<Vec6d>> loc_gc((size_t)n_workers, std::vector<Vec6d>((size_t)n_var, Vec6d::Zero()));
+
     std::vector<Eigen::Matrix3d> Hpp((size_t)NP);
     std::vector<Eigen::Vector3d> gp((size_t)NP);
+    std::vector<Eigen::Matrix3d> Pinv((size_t)NP);
     struct Coupling {
       int slot;
       Eigen::Matrix<double, 6, 3> Hcp;
@@ -2135,79 +5795,129 @@ private:
     std::vector<std::vector<Coupling>> Hcp_by_pt((size_t)NP);
 
     for (int iter = 0; iter < max_iters; ++iter) {
-      Hcc.setZero();
-      gc.setZero();
-      for (int lp = 0; lp < NP; ++lp) {
-        Hpp[lp].setZero();
-        gp[lp].setZero();
-        Hcp_by_pt[lp].clear();
+      if (use_sparse) {
+        for (int b = 0; b < n_blocks; ++b) Hcc_blocks[(size_t)b].setZero();
+      } else {
+        Hcc_dense.setZero();
       }
+      gc.setZero();
 
-      // 1. Visual reprojection terms (RaCo anisotropic covariance + Huber).
-      for (const auto& t : terms) {
-        const Eigen::Vector3d xc = cur_R[t.kf] * cur_X[t.pt_local] + cur_t[t.kf];
-        if (xc.z() <= 1e-3) continue;
-        const double iz = 1.0 / xc.z();
-        const double x_n = xc.x() * iz;
-        const double y_n = xc.y() * iz;
-        const double du = cam.fx * (x_n - t.un_x);
-        const double dv = cam.fy * (y_n - t.un_y);
-        const double r0 = t.W00 * du + t.W01 * dv;
-        const double r1 = t.W11 * dv;
-        const double en = std::hypot(r0, r1);
-        const double wh = huberWeight(en, huber_px);
-        const Eigen::Vector2d r_w(r0, r1);
+      // 1. Parallel visual reprojection Jacobian & normal-equation assembly (disjoint per point).
+      runWorkers(NP, [&](int w, int lp0, int lp1) {
+        auto& diag_w = loc_Hcc_diag[(size_t)w];
+        auto& gc_w = loc_gc[(size_t)w];
+        for (int s = 0; s < n_var; ++s) {
+          diag_w[(size_t)s].setZero();
+          gc_w[(size_t)s].setZero();
+        }
+        for (int lp = lp0; lp < lp1; ++lp) {
+          Eigen::Matrix3d hpp = Eigen::Matrix3d::Zero();
+          Eigen::Vector3d gpl = Eigen::Vector3d::Zero();
+          auto& cs = Hcp_by_pt[(size_t)lp];
+          cs.clear();
+          const int ti0 = pt_term_begin[(size_t)lp];
+          const int ti1 = pt_term_begin[(size_t)lp + 1];
+          for (int ti = ti0; ti < ti1; ++ti) {
+            const auto& t = terms[(size_t)ti];
+            if (t.is_wide) {
+              const Keyframe& kf = *kfs[t.kf];
+              Eigen::Vector2d r_w;
+              Eigen::Matrix<double, 2, 6> Jc;
+              Eigen::Matrix<double, 2, 3> Jp;
+              if (!evalWideResidualAndJacobian(
+                      cur_R[t.kf], cur_t[t.kf], kf.wide_R_10, kf.wide_t_10,
+                      cur_X[(size_t)lp], t.fx1, t.fy1, t.un_x, t.un_y, t.W00,
+                      r_w, Jc, Jp)) {
+                continue;
+              }
+              const double wh = huberWeight(r_w.norm(), t.huber_delta);
+              hpp.noalias() += wh * (Jp.transpose() * Jp);
+              gpl.noalias() += wh * (Jp.transpose() * r_w);
+              const int slot = pose_slot[t.kf];
+              if (slot >= 0) {
+                diag_w[(size_t)slot].noalias() += wh * (Jc.transpose() * Jc);
+                gc_w[(size_t)slot].noalias() += wh * (Jc.transpose() * r_w);
+                cs.push_back({slot, wh * (Jc.transpose() * Jp)});
+              }
+              continue;
+            }
+            const Eigen::Vector3d xc = cur_R[t.kf] * cur_X[(size_t)lp] + cur_t[t.kf];
+            if (xc.z() <= 1e-3) continue;
+            const double iz = 1.0 / xc.z();
+            const double x_n = xc.x() * iz;
+            const double y_n = xc.y() * iz;
+            const double du = cam.fx * (x_n - t.un_x);
+            const double dv = cam.fy * (y_n - t.un_y);
+            const double r0 = t.W00 * du + t.W01 * dv;
+            const double r1 = t.W11 * dv;
+            const double en = std::hypot(r0, r1);
+            const double wh = huberWeight(en, t.huber_delta);
+            const Eigen::Vector2d r_w(r0, r1);
 
-        // d(du, dv) / d(xc)
-        Eigen::Matrix<double, 2, 3> J_proj;
-        J_proj(0, 0) = cam.fx * iz;
-        J_proj(0, 1) = 0.0;
-        J_proj(0, 2) = -cam.fx * x_n * iz;
-        J_proj(1, 0) = 0.0;
-        J_proj(1, 1) = cam.fy * iz;
-        J_proj(1, 2) = -cam.fy * y_n * iz;
+            Eigen::Matrix<double, 2, 3> J_proj;
+            J_proj(0, 0) = cam.fx * iz;
+            J_proj(0, 1) = 0.0;
+            J_proj(0, 2) = -cam.fx * x_n * iz;
+            J_proj(1, 0) = 0.0;
+            J_proj(1, 1) = cam.fy * iz;
+            J_proj(1, 2) = -cam.fy * y_n * iz;
 
-        Eigen::Matrix2d W;
-        W << t.W00, t.W01,
-             0.0,   t.W11;
-        const Eigen::Matrix<double, 2, 3> J_xc = W * J_proj;
-        const Eigen::Matrix<double, 2, 3> Jp = J_xc * cur_R[t.kf];
+            Eigen::Matrix2d W;
+            W << t.W00, t.W01,
+                 0.0,   t.W11;
+            const Eigen::Matrix<double, 2, 3> J_xc = W * J_proj;
+            const Eigen::Matrix<double, 2, 3> Jp = J_xc * cur_R[t.kf];
 
-        Hpp[t.pt_local].noalias() += wh * (Jp.transpose() * Jp);
-        gp[t.pt_local].noalias() += wh * (Jp.transpose() * r_w);
+            hpp.noalias() += wh * (Jp.transpose() * Jp);
+            gpl.noalias() += wh * (Jp.transpose() * r_w);
 
-        const int slot = pose_slot[t.kf];
-        if (slot >= 0) {
-          // Left perturbation: d(xc) / d(omega, tau) = [ -[xc]_x, I_3 ]
-          Eigen::Matrix<double, 2, 6> Jc;
-          Jc.leftCols<3>() = -J_xc * skew(xc);
-          Jc.rightCols<3>() = J_xc;
+            const int slot = pose_slot[t.kf];
+            if (slot >= 0) {
+              Eigen::Matrix<double, 2, 6> Jc;
+              Jc.leftCols<3>() = -J_xc * skew(xc);
+              Jc.rightCols<3>() = J_xc;
 
-          const int c0 = 6 * slot;
-          Hcc.block<6, 6>(c0, c0).noalias() += wh * (Jc.transpose() * Jc);
-          gc.segment<6>(c0).noalias() += wh * (Jc.transpose() * r_w);
-          Eigen::Matrix<double, 6, 3> Hcp_tot = wh * (Jc.transpose() * Jp);
-          // Optional calibrated millimeter laser depth coupling: pins scale & object surface.
-          if (t.inv_sig_z > 0.0) {
-            const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
-            const double wz = huberWeight(std::fabs(ez), kLaserHuber);
-            const Eigen::RowVector3d Jp_z = t.inv_sig_z * cur_R[t.kf].row(2);
-            Hpp[t.pt_local].noalias() += wz * (Jp_z.transpose() * Jp_z);
-            gp[t.pt_local].noalias() += (wz * ez) * Jp_z.transpose();
-            // d(xc.z) / d(omega, tau) = [ +xc.y, -xc.x, 0, 0, 0, 1 ]
-            Eigen::Matrix<double, 1, 6> Jc_z;
-            Jc_z << t.inv_sig_z * xc.y(), -t.inv_sig_z * xc.x(), 0.0, 0.0, 0.0, t.inv_sig_z;
-            Hcc.block<6, 6>(c0, c0).noalias() += wz * (Jc_z.transpose() * Jc_z);
-            gc.segment<6>(c0).noalias() += (wz * ez) * Jc_z.transpose();
-            Hcp_tot.noalias() += wz * (Jc_z.transpose() * Jp_z);
+              diag_w[(size_t)slot].noalias() += wh * (Jc.transpose() * Jc);
+              gc_w[(size_t)slot].noalias() += wh * (Jc.transpose() * r_w);
+              Eigen::Matrix<double, 6, 3> Hcp_tot = wh * (Jc.transpose() * Jp);
+              if (t.inv_sig_z > 0.0) {
+                const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
+                const double wz = huberWeight(std::fabs(ez), kLaserHuber);
+                const Eigen::RowVector3d Jp_z = t.inv_sig_z * cur_R[t.kf].row(2);
+                hpp.noalias() += wz * (Jp_z.transpose() * Jp_z);
+                gpl.noalias() += (wz * ez) * Jp_z.transpose();
+                Eigen::Matrix<double, 1, 6> Jc_z;
+                Jc_z << t.inv_sig_z * xc.y(), -t.inv_sig_z * xc.x(), 0.0, 0.0, 0.0, t.inv_sig_z;
+                diag_w[(size_t)slot].noalias() += wz * (Jc_z.transpose() * Jc_z);
+                gc_w[(size_t)slot].noalias() += (wz * ez) * Jc_z.transpose();
+                Hcp_tot.noalias() += wz * (Jc_z.transpose() * Jp_z);
+              }
+              cs.push_back({slot, Hcp_tot});
+            } else if (t.inv_sig_z > 0.0) {
+              const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
+              const double wz = huberWeight(std::fabs(ez), kLaserHuber);
+              const Eigen::RowVector3d Jp_z = t.inv_sig_z * cur_R[t.kf].row(2);
+              hpp.noalias() += wz * (Jp_z.transpose() * Jp_z);
+              gpl.noalias() += (wz * ez) * Jp_z.transpose();
+            }
           }
-          Hcp_by_pt[t.pt_local].push_back({slot, Hcp_tot});
-        } else if (t.inv_sig_z > 0.0) {
-          const double ez = (xc.z() - t.laser_z) * t.inv_sig_z;
-          const double wz = huberWeight(std::fabs(ez), kLaserHuber);
-          const Eigen::RowVector3d Jp_z = t.inv_sig_z * cur_R[t.kf].row(2);
-          Hpp[t.pt_local].noalias() += wz * (Jp_z.transpose() * Jp_z);
-          gp[t.pt_local].noalias() += (wz * ez) * Jp_z.transpose();
+          Hpp[(size_t)lp] = hpp;
+          gp[(size_t)lp] = gpl;
+        }
+      });
+
+      // Deterministic main-thread merge of visual normal-equation camera diagonals & gradient.
+      const int active_w = (n_workers == 1 || NP < n_workers * 8) ? 1 : n_workers;
+      for (int w = 0; w < active_w; ++w) {
+        const auto& diag_w = loc_Hcc_diag[(size_t)w];
+        const auto& gc_w = loc_gc[(size_t)w];
+        for (int s = 0; s < n_var; ++s) {
+          gc.segment<6>(6 * s).noalias() += gc_w[(size_t)s];
+          if (use_sparse) {
+            Hcc_blocks[(size_t)diag_block_id[(size_t)s]].noalias() += diag_w[(size_t)s];
+          } else {
+            Hcc_dense.block<6, 6>(6 * s, 6 * s).noalias() += diag_w[(size_t)s];
+          }
         }
       }
 
@@ -2223,28 +5933,36 @@ private:
         const int si = pose_slot[oe.i];
         const int sj = pose_slot[oe.j];
 
-        // Rotation edge: d(er)/d(omega_j) = inv_sig_r * I, d(er)/d(omega_i) = -inv_sig_r * R_ji
         const Eigen::Matrix3d Jr_j = oe.inv_sig_r * Eigen::Matrix3d::Identity();
         const Eigen::Matrix3d Jr_i = -oe.inv_sig_r * R_ji;
         if (sj >= 0) {
-          const int cj = 6 * sj;
-          Hcc.block<3, 3>(cj, cj).noalias() += wr * (Jr_j.transpose() * Jr_j);
-          gc.segment<3>(cj).noalias() += wr * (Jr_j.transpose() * er);
+          const Eigen::Matrix3d Hjj = wr * (Jr_j.transpose() * Jr_j);
+          gc.segment<3>(6 * sj).noalias() += wr * (Jr_j.transpose() * er);
+          if (use_sparse) Hcc_blocks[(size_t)diag_block_id[(size_t)sj]].topLeftCorner<3, 3>().noalias() += Hjj;
+          else Hcc_dense.block<3, 3>(6 * sj, 6 * sj).noalias() += Hjj;
         }
         if (si >= 0) {
-          const int ci = 6 * si;
-          Hcc.block<3, 3>(ci, ci).noalias() += wr * (Jr_i.transpose() * Jr_i);
-          gc.segment<3>(ci).noalias() += wr * (Jr_i.transpose() * er);
+          const Eigen::Matrix3d Hii = wr * (Jr_i.transpose() * Jr_i);
+          gc.segment<3>(6 * si).noalias() += wr * (Jr_i.transpose() * er);
+          if (use_sparse) Hcc_blocks[(size_t)diag_block_id[(size_t)si]].topLeftCorner<3, 3>().noalias() += Hii;
+          else Hcc_dense.block<3, 3>(6 * si, 6 * si).noalias() += Hii;
         }
         if (si >= 0 && sj >= 0) {
-          const int ci = 6 * si, cj = 6 * sj;
           const Eigen::Matrix3d H_ij = wr * (Jr_i.transpose() * Jr_j);
-          Hcc.block<3, 3>(ci, cj).noalias() += H_ij;
-          Hcc.block<3, 3>(cj, ci).noalias() += H_ij.transpose();
+          if (use_sparse) {
+            if (si < sj) {
+              Hcc_blocks[(size_t)findBlockId(si, sj)].topLeftCorner<3, 3>().noalias() += H_ij;
+            } else if (sj < si) {
+              Hcc_blocks[(size_t)findBlockId(sj, si)].topLeftCorner<3, 3>().noalias() += H_ij.transpose();
+            } else {
+              Hcc_blocks[(size_t)diag_block_id[(size_t)si]].topLeftCorner<3, 3>().noalias() += (H_ij + H_ij.transpose());
+            }
+          } else {
+            Hcc_dense.block<3, 3>(6 * si, 6 * sj).noalias() += H_ij;
+            Hcc_dense.block<3, 3>(6 * sj, 6 * si).noalias() += H_ij.transpose();
+          }
         }
 
-        // Translation edge: d(et)/d(omega_j, tau_j) = inv_sig_t * [-[t_ji]_x, I],
-        //                   d(et)/d(omega_i, tau_i) = inv_sig_t * [0, -R_ji]
         Eigen::Matrix<double, 3, 6> Jt_j;
         Jt_j.leftCols<3>() = -oe.inv_sig_t * skew(t_ji);
         Jt_j.rightCols<3>() = oe.inv_sig_t * Eigen::Matrix3d::Identity();
@@ -2253,20 +5971,31 @@ private:
         Jt_i.rightCols<3>() = -oe.inv_sig_t * R_ji;
 
         if (sj >= 0) {
-          const int cj = 6 * sj;
-          Hcc.block<6, 6>(cj, cj).noalias() += wt * (Jt_j.transpose() * Jt_j);
-          gc.segment<6>(cj).noalias() += wt * (Jt_j.transpose() * et);
+          const Mat6d Hjj = wt * (Jt_j.transpose() * Jt_j);
+          gc.segment<6>(6 * sj).noalias() += wt * (Jt_j.transpose() * et);
+          if (use_sparse) Hcc_blocks[(size_t)diag_block_id[(size_t)sj]].noalias() += Hjj;
+          else Hcc_dense.block<6, 6>(6 * sj, 6 * sj).noalias() += Hjj;
         }
         if (si >= 0) {
-          const int ci = 6 * si;
-          Hcc.block<6, 6>(ci, ci).noalias() += wt * (Jt_i.transpose() * Jt_i);
-          gc.segment<6>(ci).noalias() += wt * (Jt_i.transpose() * et);
+          const Mat6d Hii = wt * (Jt_i.transpose() * Jt_i);
+          gc.segment<6>(6 * si).noalias() += wt * (Jt_i.transpose() * et);
+          if (use_sparse) Hcc_blocks[(size_t)diag_block_id[(size_t)si]].noalias() += Hii;
+          else Hcc_dense.block<6, 6>(6 * si, 6 * si).noalias() += Hii;
         }
         if (si >= 0 && sj >= 0) {
-          const int ci = 6 * si, cj = 6 * sj;
-          const Eigen::Matrix<double, 6, 6> H_ij = wt * (Jt_i.transpose() * Jt_j);
-          Hcc.block<6, 6>(ci, cj).noalias() += H_ij;
-          Hcc.block<6, 6>(cj, ci).noalias() += H_ij.transpose();
+          const Mat6d H_ij = wt * (Jt_i.transpose() * Jt_j);
+          if (use_sparse) {
+            if (si < sj) {
+              Hcc_blocks[(size_t)findBlockId(si, sj)].noalias() += H_ij;
+            } else if (sj < si) {
+              Hcc_blocks[(size_t)findBlockId(sj, si)].noalias() += H_ij.transpose();
+            } else {
+              Hcc_blocks[(size_t)diag_block_id[(size_t)si]].noalias() += (H_ij + H_ij.transpose());
+            }
+          } else {
+            Hcc_dense.block<6, 6>(6 * si, 6 * sj).noalias() += H_ij;
+            Hcc_dense.block<6, 6>(6 * sj, 6 * si).noalias() += H_ij.transpose();
+          }
         }
       }
 
@@ -2279,72 +6008,228 @@ private:
           const Eigen::Vector3d eg = (g_cur - grav_meas[i]) * inv_sig_g;
           const double wg = huberWeight(eg.norm(), kPriorHuber);
           const Eigen::Matrix3d Jg = -inv_sig_g * skew(g_cur);
-          const int ci = 6 * si;
-          Hcc.block<3, 3>(ci, ci).noalias() += wg * (Jg.transpose() * Jg);
-          gc.segment<3>(ci).noalias() += wg * (Jg.transpose() * eg);
+          const Eigen::Matrix3d Hgg = wg * (Jg.transpose() * Jg);
+          gc.segment<3>(6 * si).noalias() += wg * (Jg.transpose() * eg);
+          if (use_sparse) Hcc_blocks[(size_t)diag_block_id[(size_t)si]].topLeftCorner<3, 3>().noalias() += Hgg;
+          else Hcc_dense.block<3, 3>(6 * si, 6 * si).noalias() += Hgg;
         }
       }
 
-      // 4. LM damping trials with exact 3x3 point Schur complement.
+      // 4. LM damping trials with parallel exact 3x3 point Schur complement + sparse SimplicialLDLT (M > 64)
+      //    or dense LLT (M <= 64).
       bool accepted = false;
-      std::vector<Eigen::Matrix3d> Pinv((size_t)NP);
-      Eigen::MatrixXd S(N_cam, N_cam);
-      Eigen::VectorXd rhs(N_cam);
-
       for (int trial = 0; trial < 6 && !accepted; ++trial) {
-        S = Hcc;
-        rhs = -gc;
-        for (int k = 0; k < N_cam; ++k) {
-          S(k, k) += lambda * std::max(S(k, k), 1.0);
-        }
-
-        bool pt_ok = true;
-        for (int lp = 0; lp < NP; ++lp) {
-          Eigen::Matrix3d P = Hpp[lp];
-          for (int a = 0; a < 3; ++a) P(a, a) += lambda * std::max(P(a, a), 1.0);
-          const double det = P.determinant();
-          if (!std::isfinite(det) || std::fabs(det) < 1e-18) {
-            Pinv[lp].setZero();
-            continue;
-          }
-          Pinv[lp] = P.inverse();
-          const Eigen::Vector3d Pinv_gp = Pinv[lp] * gp[lp];
-          const auto& cs = Hcp_by_pt[lp];
-          for (size_t a = 0; a < cs.size(); ++a) {
-            const int ca = 6 * cs[a].slot;
-            const Eigen::Matrix<double, 6, 3> E_Pinv = cs[a].Hcp * Pinv[lp];
-            rhs.segment<6>(ca).noalias() += cs[a].Hcp * Pinv_gp;
-            for (size_t b = a; b < cs.size(); ++b) {
-              const int cb = 6 * cs[b].slot;
-              const Eigen::Matrix<double, 6, 6> blk = E_Pinv * cs[b].Hcp.transpose();
-              S.block<6, 6>(ca, cb).noalias() -= blk;
-              if (b != a) S.block<6, 6>(cb, ca).noalias() -= blk.transpose();
+        Eigen::VectorXd dc;
+        if (use_sparse) {
+          S_blocks = Hcc_blocks;
+          rhs = -gc;
+          for (int s = 0; s < n_var; ++s) {
+            Mat6d& D = S_blocks[(size_t)diag_block_id[(size_t)s]];
+            for (int k = 0; k < 6; ++k) {
+              D(k, k) += lambda * std::max(D(k, k), 1.0);
             }
           }
-        }
-        if (!pt_ok) {
-          lambda *= 5.0;
-          continue;
-        }
 
-        Eigen::LLT<Eigen::MatrixXd> llt(S);
-        Eigen::VectorXd dc;
-        if (llt.info() == Eigen::Success) {
-          dc = llt.solve(rhs);
-        } else {
-          Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
-          if (ldlt.info() != Eigen::Success) {
+          if (active_w == 1) {
+            for (int lp = 0; lp < NP; ++lp) {
+              Eigen::Matrix3d P = Hpp[(size_t)lp];
+              for (int a = 0; a < 3; ++a) P(a, a) += lambda * std::max(P(a, a), 1.0);
+              const double det = P.determinant();
+              if (!std::isfinite(det) || std::fabs(det) < 1e-18) {
+                Pinv[(size_t)lp].setZero();
+                continue;
+              }
+              Pinv[(size_t)lp] = P.inverse();
+              const Eigen::Vector3d Pinv_gp = Pinv[(size_t)lp] * gp[(size_t)lp];
+              const auto& cs = Hcp_by_pt[(size_t)lp];
+              for (size_t a = 0; a < cs.size(); ++a) {
+                const int sa = cs[a].slot;
+                const Eigen::Matrix<double, 6, 3> E_Pinv = cs[a].Hcp * Pinv[(size_t)lp];
+                rhs.segment<6>(6 * sa).noalias() += cs[a].Hcp * Pinv_gp;
+                for (size_t b = a; b < cs.size(); ++b) {
+                  const int sb = cs[b].slot;
+                  const Mat6d blk = E_Pinv * cs[b].Hcp.transpose();
+                  if (sa < sb) {
+                    const int bid = findBlockId(sa, sb);
+                    if (bid >= 0) S_blocks[(size_t)bid].noalias() -= blk;
+                  } else if (sa > sb) {
+                    const int bid = findBlockId(sb, sa);
+                    if (bid >= 0) S_blocks[(size_t)bid].noalias() -= blk.transpose();
+                  } else {
+                    const int bid = diag_block_id[(size_t)sa];
+                    if (b == a) S_blocks[(size_t)bid].noalias() -= blk;
+                    else S_blocks[(size_t)bid].noalias() -= (blk + blk.transpose());
+                  }
+                }
+              }
+            }
+          } else {
+            runWorkers(NP, [&](int w, int lp0, int lp1) {
+              auto& blks_w = loc_S_blocks[(size_t)w];
+              auto& rhs_w = loc_rhs[(size_t)w];
+              for (int b = 0; b < n_blocks; ++b) blks_w[(size_t)b].setZero();
+              rhs_w.setZero();
+              for (int lp = lp0; lp < lp1; ++lp) {
+                Eigen::Matrix3d P = Hpp[(size_t)lp];
+                for (int a = 0; a < 3; ++a) P(a, a) += lambda * std::max(P(a, a), 1.0);
+                const double det = P.determinant();
+                if (!std::isfinite(det) || std::fabs(det) < 1e-18) {
+                  Pinv[(size_t)lp].setZero();
+                  continue;
+                }
+                Pinv[(size_t)lp] = P.inverse();
+                const Eigen::Vector3d Pinv_gp = Pinv[(size_t)lp] * gp[(size_t)lp];
+                const auto& cs = Hcp_by_pt[(size_t)lp];
+                for (size_t a = 0; a < cs.size(); ++a) {
+                  const int sa = cs[a].slot;
+                  const Eigen::Matrix<double, 6, 3> E_Pinv = cs[a].Hcp * Pinv[(size_t)lp];
+                  rhs_w.segment<6>(6 * sa).noalias() += cs[a].Hcp * Pinv_gp;
+                  for (size_t b = a; b < cs.size(); ++b) {
+                    const int sb = cs[b].slot;
+                    const Mat6d blk = E_Pinv * cs[b].Hcp.transpose();
+                    if (sa < sb) {
+                      const int bid = findBlockId(sa, sb);
+                      if (bid >= 0) blks_w[(size_t)bid].noalias() -= blk;
+                    } else if (sa > sb) {
+                      const int bid = findBlockId(sb, sa);
+                      if (bid >= 0) blks_w[(size_t)bid].noalias() -= blk.transpose();
+                    } else {
+                      const int bid = diag_block_id[(size_t)sa];
+                      if (b == a) blks_w[(size_t)bid].noalias() -= blk;
+                      else blks_w[(size_t)bid].noalias() -= (blk + blk.transpose());
+                    }
+                  }
+                }
+              }
+            });
+            for (int w = 0; w < active_w; ++w) {
+              rhs.noalias() += loc_rhs[(size_t)w];
+              const auto& blks_w = loc_S_blocks[(size_t)w];
+              for (int b = 0; b < n_blocks; ++b) {
+                S_blocks[(size_t)b].noalias() += blks_w[(size_t)b];
+              }
+            }
+          }
+
+          // Scatter 6x6 blocks directly into compressed lower-triangular CSC value array.
+          double* sp_vals = S_sp.valuePtr();
+          for (int b = 0; b < n_blocks; ++b) {
+            const int sa = blk_sa[(size_t)b];
+            const int sb = blk_sb[(size_t)b];
+            const Mat6d& blk = S_blocks[(size_t)b];
+            if (sa == sb) {
+              for (int c = 0; c < 6; ++c) {
+                const int k0 = blk_csc_col_start[(size_t)b * 6 + (size_t)c];
+                for (int r = c; r < 6; ++r) {
+                  sp_vals[k0 + (r - c)] = blk(r, c);
+                }
+              }
+            } else {
+              for (int c = 0; c < 6; ++c) {
+                const int k0 = blk_csc_col_start[(size_t)b * 6 + (size_t)c];
+                for (int r = 0; r < 6; ++r) {
+                  sp_vals[k0 + r] = blk(c, r);
+                }
+              }
+            }
+          }
+
+          sparse_ldlt.factorize(S_sp);
+          if (sparse_ldlt.info() != Eigen::Success) {
             lambda *= 5.0;
             continue;
           }
-          dc = ldlt.solve(rhs);
-        }
-        if (!dc.allFinite()) {
-          lambda *= 5.0;
-          continue;
+          dc = sparse_ldlt.solve(rhs);
+          if (sparse_ldlt.info() != Eigen::Success || !dc.allFinite()) {
+            lambda *= 5.0;
+            continue;
+          }
+        } else {
+          // Dense Schur + LLT/LDLT fast path for small problems (M <= 64).
+          S_dense = Hcc_dense;
+          rhs = -gc;
+          for (int k = 0; k < N_cam; ++k) {
+            S_dense(k, k) += lambda * std::max(S_dense(k, k), 1.0);
+          }
+
+          if (active_w == 1) {
+            for (int lp = 0; lp < NP; ++lp) {
+              Eigen::Matrix3d P = Hpp[(size_t)lp];
+              for (int a = 0; a < 3; ++a) P(a, a) += lambda * std::max(P(a, a), 1.0);
+              const double det = P.determinant();
+              if (!std::isfinite(det) || std::fabs(det) < 1e-18) {
+                Pinv[(size_t)lp].setZero();
+                continue;
+              }
+              Pinv[(size_t)lp] = P.inverse();
+              const Eigen::Vector3d Pinv_gp = Pinv[(size_t)lp] * gp[(size_t)lp];
+              const auto& cs = Hcp_by_pt[(size_t)lp];
+              for (size_t a = 0; a < cs.size(); ++a) {
+                const int ca = 6 * cs[a].slot;
+                const Eigen::Matrix<double, 6, 3> E_Pinv = cs[a].Hcp * Pinv[(size_t)lp];
+                rhs.segment<6>(ca).noalias() += cs[a].Hcp * Pinv_gp;
+                for (size_t b = a; b < cs.size(); ++b) {
+                  const int cb = 6 * cs[b].slot;
+                  const Mat6d blk = E_Pinv * cs[b].Hcp.transpose();
+                  S_dense.block<6, 6>(ca, cb).noalias() -= blk;
+                  if (b != a) S_dense.block<6, 6>(cb, ca).noalias() -= blk.transpose();
+                }
+              }
+            }
+          } else {
+            runWorkers(NP, [&](int w, int lp0, int lp1) {
+              auto& Sw = loc_S_dense[(size_t)w];
+              auto& rhs_w = loc_rhs[(size_t)w];
+              Sw.setZero();
+              rhs_w.setZero();
+              for (int lp = lp0; lp < lp1; ++lp) {
+                Eigen::Matrix3d P = Hpp[(size_t)lp];
+                for (int a = 0; a < 3; ++a) P(a, a) += lambda * std::max(P(a, a), 1.0);
+                const double det = P.determinant();
+                if (!std::isfinite(det) || std::fabs(det) < 1e-18) {
+                  Pinv[(size_t)lp].setZero();
+                  continue;
+                }
+                Pinv[(size_t)lp] = P.inverse();
+                const Eigen::Vector3d Pinv_gp = Pinv[(size_t)lp] * gp[(size_t)lp];
+                const auto& cs = Hcp_by_pt[(size_t)lp];
+                for (size_t a = 0; a < cs.size(); ++a) {
+                  const int ca = 6 * cs[a].slot;
+                  const Eigen::Matrix<double, 6, 3> E_Pinv = cs[a].Hcp * Pinv[(size_t)lp];
+                  rhs_w.segment<6>(ca).noalias() += cs[a].Hcp * Pinv_gp;
+                  for (size_t b = a; b < cs.size(); ++b) {
+                    const int cb = 6 * cs[b].slot;
+                    const Mat6d blk = E_Pinv * cs[b].Hcp.transpose();
+                    Sw.block<6, 6>(ca, cb).noalias() -= blk;
+                    if (b != a) Sw.block<6, 6>(cb, ca).noalias() -= blk.transpose();
+                  }
+                }
+              }
+            });
+            for (int w = 0; w < active_w; ++w) {
+              S_dense.noalias() += loc_S_dense[(size_t)w];
+              rhs.noalias() += loc_rhs[(size_t)w];
+            }
+          }
+
+          Eigen::LLT<Eigen::MatrixXd> llt(S_dense);
+          if (llt.info() == Eigen::Success) {
+            dc = llt.solve(rhs);
+          } else {
+            Eigen::LDLT<Eigen::MatrixXd> ldlt(S_dense);
+            if (ldlt.info() != Eigen::Success) {
+              lambda *= 5.0;
+              continue;
+            }
+            dc = ldlt.solve(rhs);
+          }
+          if (!dc.allFinite()) {
+            lambda *= 5.0;
+            continue;
+          }
         }
 
-        // Back-substitute point updates & apply left SE(3) pose steps.
+        // Back-substitute point updates (parallel) & apply left SE(3) pose steps.
         std::vector<Eigen::Matrix3d> cand_R = cur_R;
         std::vector<Eigen::Vector3d> cand_t = cur_t;
         std::vector<Eigen::Vector3d> cand_X = cur_X;
@@ -2358,13 +6243,15 @@ private:
           cand_R[i] = dR * cur_R[i];
           cand_t[i] = dR * cur_t[i] + dt;
         }
-        for (int lp = 0; lp < NP; ++lp) {
-          Eigen::Vector3d b = -gp[lp];
-          for (const auto& c : Hcp_by_pt[lp]) {
-            b.noalias() -= c.Hcp.transpose() * dc.segment<6>(6 * c.slot);
+        runWorkers(NP, [&](int /*w*/, int lp0, int lp1) {
+          for (int lp = lp0; lp < lp1; ++lp) {
+            Eigen::Vector3d b = -gp[(size_t)lp];
+            for (const auto& c : Hcp_by_pt[(size_t)lp]) {
+              b.noalias() -= c.Hcp.transpose() * dc.segment<6>(6 * c.slot);
+            }
+            cand_X[(size_t)lp] += Pinv[(size_t)lp] * b;
           }
-          cand_X[lp] += Pinv[lp] * b;
-        }
+        });
 
         const double cand_cost = evalCostOnly(cand_R, cand_t, cand_X);
         if (std::isfinite(cand_cost) && cand_cost < cur_cost) {
@@ -2385,7 +6272,10 @@ private:
 
     R_cw = std::move(cur_R);
     t_cw = std::move(cur_t);
-    for (int lp = 0; lp < NP; ++lp) points[pt_map[lp]].X = cur_X[lp];
+    for (int lp = 0; lp < NP_cam0; ++lp) points[pt_map[lp]].X = cur_X[(size_t)lp];
+    if (wide_points) {
+      for (int lw = 0; lw < NP_wide; ++lw) (*wide_points)[wide_map[lw]].X = cur_X[(size_t)(NP_cam0 + lw)];
+    }
     return laser_terms_cnt;
   }
 

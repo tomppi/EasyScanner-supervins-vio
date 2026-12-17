@@ -394,6 +394,52 @@ object VioLoopTrajectoryPolisher {
         return result
     }
 
+    /**
+     * Applies additional 6-DoF SE(3) residual knots from 2-Stage Cross-Sweep Laser Point-to-Plane
+     * refinement on top of an already Global-BA-polished session, updating both `frames.csv` and
+     * `splat_session.json` in place and recording provenance in `vio_loop_report.json`.
+     */
+    fun applyLaserP2PlDeltas(
+        sessionDir: File,
+        packedDeltas6DoF: DoubleArray?,
+        wideToVioTdShiftSec: Double = 0.0,
+        laserP2PlJson: String? = null,
+        laserP2PlSummary: String? = null,
+    ): Boolean {
+        val deltas6 = parseDeltas6DoF(packedDeltas6DoF)
+        val applied = deltas6.size >= 2
+        val csvUpdated = if (applied) {
+            polishFramesCsv(File(sessionDir, "frames.csv"), deltas6, emptyList(), wideToVioTdShiftSec)
+        } else 0
+        val splatUpdated = if (applied) {
+            polishSplatManifest(File(sessionDir, "splat_session.json"), deltas6, emptyList(), wideToVioTdShiftSec)
+        } else 0
+
+        runCatching {
+            val reportFile = File(sessionDir, REPORT_FILE)
+            val report = if (reportFile.isFile) {
+                runCatching { JSONObject(reportFile.readText()) }.getOrNull() ?: JSONObject()
+            } else JSONObject()
+            report.put("used_laser_p2pl", applied && csvUpdated > 0)
+            report.put("laser_p2pl_knots", deltas6.size)
+            report.put("laser_p2pl_csv_rows_updated", csvUpdated)
+            report.put("laser_p2pl_splat_rows_updated", splatUpdated)
+            if (!laserP2PlSummary.isNullOrBlank()) {
+                report.put("laser_p2pl_summary", laserP2PlSummary)
+            }
+            if (!laserP2PlJson.isNullOrBlank()) {
+                runCatching { report.put("laser_p2pl", JSONObject(laserP2PlJson)) }
+            }
+            reportFile.writeText(report.toString(2))
+        }
+        if (applied) {
+            runCatching {
+                Log.i(TAG, "${sessionDir.name}: ${laserP2PlSummary ?: "Laser P2Pl applied"} (csv=$csvUpdated, splat=$splatUpdated)")
+            }
+        }
+        return applied && csvUpdated > 0
+    }
+
     private fun polishFramesCsv(
         csv: File,
         deltas6: List<KeyframeDelta6DoF>,
@@ -474,8 +520,8 @@ object VioLoopTrajectoryPolisher {
             val tsNs = row.optLong("sensor_timestamp_ns", 0L)
             if (tsNs <= 0L) continue
             val vioPose = parsePose16(row.optString("vio_pose16", "")) ?: continue
-            val camIdx = row.optInt("camera_index", 0)
-            // camera_index == 0 is Wide (shift by wideToVioTdShiftSec); camera_index == 1 is UW (already in VIO domain).
+            val camIdx = if (row.has("camera") && !row.isNull("camera")) row.optInt("camera", 0) else row.optInt("camera_index", 0)
+            // camera == 0 is Wide (shift by wideToVioTdShiftSec); camera == 1 is UW (already in VIO domain).
             val tsShift = if (camIdx == 0) wideToVioTdShiftSec else 0.0
             val vioTsSec = tsNs * 1e-9 + tsShift
             val corrected = when {

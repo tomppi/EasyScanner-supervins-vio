@@ -259,6 +259,7 @@ JNIEXPORT jstring JNICALL Java_com_tomppi_splatproto_NativeCore_reconstruct(
         }
         if (vioFlags[i] > 0) {
             in.hasVio = true;
+            in.vioGlobalBaVerified = ((vioFlags[i] & 2) != 0);
             const double* v = &vio[size_t(i) * 16];
             // row-major 4x4: rotation is the top-left 3x3, translation is column 3
             in.vioR[0] = v[0]; in.vioR[1] = v[1]; in.vioR[2] = v[2];
