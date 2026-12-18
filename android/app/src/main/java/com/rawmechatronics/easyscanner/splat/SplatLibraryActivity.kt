@@ -11,11 +11,17 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,7 +30,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -32,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -55,11 +64,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.rawmechatronics.easyscanner.LaserOnlyExporter
 import com.rawmechatronics.easyscanner.MainActivity
 import com.rawmechatronics.easyscanner.ScanLibrary
@@ -86,6 +98,8 @@ import java.util.Locale
 class SplatLibraryActivity : ComponentActivity() {
 
     private enum class Tab { FILES, SESSIONS }
+    private enum class FileFilter(val label: String) { ALL("All Scans"), LASER("Laser"), SPLATS("Splats") }
+    private var fileFilter by mutableStateOf(FileFilter.ALL)
 
     private data class SessionCardItem(
         val id: String,
@@ -157,8 +171,20 @@ class SplatLibraryActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
         pipelineSettings = PipelineSettings.load(this)
+        val obsidianScheme = darkColorScheme(
+            primary = ComposeColor(0xFF6366F1),
+            onPrimary = ComposeColor.White,
+            secondary = ComposeColor(0xFF38BDF8),
+            onSecondary = ComposeColor(0xFF0B0D12),
+            background = ComposeColor(0xFF0B0D12),
+            surface = ComposeColor(0xFF131722),
+            surfaceVariant = ComposeColor(0xFF1A2030),
+            onBackground = ComposeColor(0xFFF8FAFC),
+            onSurface = ComposeColor(0xFFF8FAFC),
+            outline = ComposeColor(0xFF283144),
+        )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = obsidianScheme) {
                 LibraryScreen()
             }
         }
@@ -443,77 +469,173 @@ class SplatLibraryActivity : ComponentActivity() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(ComposeColor(0xFF101318))
+                .background(ComposeColor(0xFF0B0D12))
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .navigationBarsPadding(),
         ) {
+            // Mockup Obsidian Header Bar: Scans · [+ Import] · [Pipeline] · [✕]
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "Scans & Splats",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = ComposeColor.White,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { showPipelineSettings = true }) { Text("Settings") }
-                TextButton(onClick = { finish() }) { Text("Close") }
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                    .background(ComposeColor(0xFF0E1119))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                if (activeTab == Tab.FILES) {
-                    Button(onClick = { activeTab = Tab.FILES }) { Text("Files (${entries.size})") }
-                    OutlinedButton(onClick = { activeTab = Tab.SESSIONS }) { Text("Sessions (${sessions.size})") }
-                } else {
-                    OutlinedButton(onClick = { activeTab = Tab.FILES }) { Text("Files (${entries.size})") }
-                    Button(onClick = { activeTab = Tab.SESSIONS }) { Text("Sessions (${sessions.size})") }
+                Text(
+                    text = "Scans",
+                    fontSize = 20.sp,
+                    color = ComposeColor.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    color = ComposeColor(0x18FFFFFF),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, ComposeColor(0x22FFFFFF)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { importLauncher.launch(arrayOf("*/*")) },
+                ) {
+                    Text(
+                        text = "+ Import",
+                        color = ComposeColor.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
                 }
-                OutlinedButton(onClick = { importLauncher.launch(arrayOf("*/*")) }) {
-                    Text("Import PLY/Splat")
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = ComposeColor(0x14FFFFFF),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, ComposeColor(0x22FFFFFF)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { showPipelineSettings = true },
+                ) {
+                    Text(
+                        text = "Pipeline",
+                        color = ComposeColor(0xFFCBD5E1),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = ComposeColor(0x14FFFFFF),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, ComposeColor(0x1FFFFFFF)),
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { finish() },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("✕", color = ComposeColor(0xFF94A3B8), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(ComposeColor(0x1AFFFFFF)),
+            )
+
+            // Clean Single-Row Filter Strip (All · Laser · Splats · Sessions)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                @Composable
+                fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
+                    Surface(
+                        color = if (selected) ComposeColor(0xFF6366F1) else ComposeColor(0xFF131722),
+                        shape = RoundedCornerShape(999.dp),
+                        border = if (selected) null else BorderStroke(1.dp, ComposeColor(0x1FFFFFFF)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onClick),
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) ComposeColor.White else ComposeColor(0xFF94A3B8),
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+                FilterPill("All (${entries.size})", activeTab == Tab.FILES && fileFilter == FileFilter.ALL) {
+                    activeTab = Tab.FILES
+                    fileFilter = FileFilter.ALL
+                }
+                FilterPill("Laser", activeTab == Tab.FILES && fileFilter == FileFilter.LASER) {
+                    activeTab = Tab.FILES
+                    fileFilter = FileFilter.LASER
+                }
+                FilterPill("Splats", activeTab == Tab.FILES && fileFilter == FileFilter.SPLATS) {
+                    activeTab = Tab.FILES
+                    fileFilter = FileFilter.SPLATS
+                }
+                FilterPill("Sessions (${sessions.size})", activeTab == Tab.SESSIONS) {
+                    activeTab = Tab.SESSIONS
                 }
             }
 
             statusBanner?.let { msg ->
                 Surface(
-                    color = ComposeColor(0xFF1C2836),
-                    shape = RoundedCornerShape(8.dp),
+                    color = ComposeColor(0xFF132234),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ComposeColor(0x4038BDF8)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp),
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
                 ) {
                     Text(
                         text = msg,
-                        color = ComposeColor(0xFFB8E1FF),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        color = ComposeColor(0xFFBAE6FD),
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
+                }
+            }
+
+            val filteredEntries = remember(entries, fileFilter) {
+                when (fileFilter) {
+                    FileFilter.ALL -> entries
+                    FileFilter.LASER -> entries.filter {
+                        it.badge.contains("Laser", ignoreCase = true) ||
+                            it.badge.contains("EasyScan", ignoreCase = true) ||
+                            it.file.name.contains("laser", ignoreCase = true)
+                    }
+                    FileFilter.SPLATS -> entries.filter {
+                        val e = it.file.extension.lowercase()
+                        e in setOf("splat", "spz", "pspk") || it.badge.contains("Splat", ignoreCase = true)
+                    }
                 }
             }
 
             when (activeTab) {
                 Tab.FILES -> {
-                    if (entries.isEmpty()) {
+                    if (filteredEntries.isEmpty()) {
                         EmptyState(
-                            title = "No splats or point clouds yet.",
-                            body = "Capture a Laser, Fusion, Live Mesh, or Splat scan, train/fuse from the Sessions tab, or import a .ply / .splat / .spz / .pspk file.",
+                            title = if (entries.isEmpty()) "No scans or splats yet." else "No matching files.",
+                            body = "Capture a Laser, Fusion, or Splat scan, or tap + Import to add a .ply / .splat file.",
                         )
                     } else {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f),
                         ) {
-                            items(entries, key = { it.file.absolutePath }) { entry ->
+                            items(filteredEntries, key = { it.file.absolutePath }) { entry ->
                                 EntryCard(entry)
                             }
                         }
@@ -523,11 +645,12 @@ class SplatLibraryActivity : ComponentActivity() {
                     if (sessions.isEmpty()) {
                         EmptyState(
                             title = "No captured sessions yet.",
-                            body = "Record a Fusion, Splat, or Laser scan in EasyScanner and it will appear here to mask, reconstruct, fuse, or retrain.",
+                            body = "Record a Fusion, Splat, or Laser scan in EasyScanner and it will appear here to fuse or retrain.",
                         )
                     } else {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f),
@@ -620,93 +743,283 @@ class SplatLibraryActivity : ComponentActivity() {
         ColumnScopeEmptyHelper(title, body, Modifier.fillMaxWidth().weight(1f))
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun CardThumbTile(tag: String, topColor: ComposeColor, borderColor: ComposeColor, accentColor: ComposeColor) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(topColor, ComposeColor(0xFF0B0D12)),
+                    ),
+                )
+                .border(1.dp, borderColor, RoundedCornerShape(12.dp)),
+        ) {
+            Text(
+                text = tag,
+                color = accentColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.5.sp,
+            )
+        }
+    }
+
+    @Composable
+    private fun InlineActionTile(
+        label: String,
+        modifier: Modifier = Modifier,
+        danger: Boolean = false,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        Surface(
+            color = if (danger) ComposeColor(0x26F43F5E) else ComposeColor(0x12FFFFFF),
+            shape = RoundedCornerShape(9.dp),
+            border = BorderStroke(1.dp, if (danger) ComposeColor(0x45F43F5E) else ComposeColor(0x14FFFFFF)),
+            modifier = modifier
+                .clip(RoundedCornerShape(9.dp))
+                .clickable(enabled = enabled, onClick = onClick),
+        ) {
+            Text(
+                text = label,
+                color = when {
+                    !enabled -> ComposeColor(0xFF64748B)
+                    danger -> ComposeColor(0xFFFDA4AF)
+                    else -> ComposeColor(0xFFE2E8F0)
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+        }
+    }
+
     @Composable
     private fun EntryCard(entry: SplatLibrary.Entry) {
         val ext = entry.file.extension.lowercase()
         val sizeMb = String.format(Locale.US, "%.1f MB", entry.file.length() / (1024.0 * 1024.0))
         val timeText = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(entry.modifiedMs))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = ComposeColor(0xFF1A1F28)),
-            shape = RoundedCornerShape(12.dp),
+        val backingSession = remember(entry.file.absolutePath) { backingLaserSessionFor(entry) }
+        val canMakeStl = remember(entry.file.absolutePath) { PointCloudToMeshConverter.canConvert(entry.file) }
+        val isCleaningThis = backingSession != null && cleaningSessionId == backingSession.name
+        var drawerOpen by remember(entry.file.absolutePath) { mutableStateOf(false) }
+
+        val isLaser = entry.badge.contains("Laser", ignoreCase = true) || entry.file.name.contains("laser", ignoreCase = true)
+        val isSplat = ext in setOf("splat", "spz", "pspk") || entry.badge.contains("Splat", ignoreCase = true)
+        val thumbTag: String
+        val thumbTop: ComposeColor
+        val thumbBorder: ComposeColor
+        val badgeBg: ComposeColor
+        val badgeFg: ComposeColor
+        when {
+            isLaser -> {
+                thumbTag = "LASER"; thumbTop = ComposeColor(0xFF064E3B); thumbBorder = ComposeColor(0x5534D399)
+                badgeBg = ComposeColor(0x2610B981); badgeFg = ComposeColor(0xFF6EE7B7)
+            }
+            isSplat -> {
+                thumbTag = "SPLAT"; thumbTop = ComposeColor(0xFF312E81); thumbBorder = ComposeColor(0x55818CF8)
+                badgeBg = ComposeColor(0x2E6366F1); badgeFg = ComposeColor(0xFFA5B4FC)
+            }
+            else -> {
+                thumbTag = "3D"; thumbTop = ComposeColor(0xFF0C4A6E); thumbBorder = ComposeColor(0x5538BDF8)
+                badgeBg = ComposeColor(0x2638BDF8); badgeFg = ComposeColor(0xFF7DD3FC)
+            }
+        }
+
+        Surface(
+            color = ComposeColor(0xFF131722),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, ComposeColor(0x1CFFFFFF)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = entry.displayName,
-                        color = ComposeColor.White,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                    CardThumbTile(
+                        tag = thumbTag,
+                        topColor = thumbTop,
+                        borderColor = thumbBorder,
+                        accentColor = badgeFg,
                     )
-                    Surface(
-                        color = ComposeColor(0xFF28384D),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.padding(start = 8.dp),
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = entry.displayName,
+                                color = ComposeColor.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                color = if (isCleaningThis) ComposeColor(0x33F59E0B) else badgeBg,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.padding(start = 8.dp),
+                            ) {
+                                Text(
+                                    text = if (isCleaningThis) "Cleaning…" else entry.badge,
+                                    color = if (isCleaningThis) ComposeColor(0xFFFDE68A) else badgeFg,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                         Text(
-                            text = entry.badge,
-                            color = ComposeColor(0xFF9ED0FF),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            text = "$sizeMb · ${ext.uppercase(Locale.US)}",
+                            color = ComposeColor(0xFFCBD5E1),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        Text(
+                            text = timeText,
+                            color = ComposeColor(0xFF64748B),
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 1.dp),
                         )
                     }
                 }
-                Text(
-                    text = "$timeText · $sizeMb · ${ext.uppercase(Locale.US)}",
-                    color = ComposeColor(0xFF9AA5B4),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
-                )
-                FlowRow(
+
+                Spacer(Modifier.height(10.dp))
+                Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Button(onClick = { openAholo(entry, startCrop = false) }) {
-                        Text("3D View")
+                    Button(
+                        onClick = { openAholo(entry, startCrop = false) },
+                        shape = RoundedCornerShape(11.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ComposeColor(0xFF6366F1),
+                            contentColor = ComposeColor.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp),
+                    ) {
+                        Text("View 3D", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
-                    if (ext in setOf("ply", "splat")) {
-                        OutlinedButton(onClick = { openAholo(entry, startCrop = true) }) {
-                            Text("Crop Box")
-                        }
-                        OutlinedButton(onClick = { openCloudView(entry) }) {
-                            Text("CloudView")
+                    Surface(
+                        color = ComposeColor(0x16FFFFFF),
+                        shape = RoundedCornerShape(11.dp),
+                        border = BorderStroke(1.dp, ComposeColor(0x1AFFFFFF)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable {
+                                if (canMakeStl) {
+                                    meshTarget = entry
+                                    meshResult = null
+                                    meshError = null
+                                    meshProgress = 0f
+                                    meshStep = ""
+                                } else {
+                                    saveAndShareFile(entry.file, StlExport.PLY_MIME, "Share ${entry.displayName}")
+                                }
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (canMakeStl) "Create STL" else "Share",
+                                color = ComposeColor.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
                         }
                     }
-                    val backingSession = remember(entry.file.absolutePath) { backingLaserSessionFor(entry) }
-                    if (backingSession != null) {
-                        val busy = cleaningSessionId != null
-                        OutlinedButton(
-                            enabled = !busy,
-                            onClick = { runReflectionClean(backingSession) },
+                    Surface(
+                        color = if (drawerOpen) ComposeColor(0x28FFFFFF) else ComposeColor(0x0EFFFFFF),
+                        shape = RoundedCornerShape(11.dp),
+                        border = BorderStroke(1.dp, ComposeColor(0x1FFFFFFF)),
+                        modifier = Modifier
+                            .width(42.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable { drawerOpen = !drawerOpen },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("⋯", color = ComposeColor(0xFFCBD5E1), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // Inline 2-column action drawer (matches mockup!)
+                if (drawerOpen) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        color = ComposeColor(0xB3080A10),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ComposeColor(0x18FFFFFF)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
+                        if (backingSession != null) {
+                            actions += Triple(
+                                if (isCleaningThis) "Cleaning…" else "✨ Clean Reflections",
+                                false,
+                            ) {
+                                drawerOpen = false
+                                if (cleaningSessionId == null) runReflectionClean(backingSession)
+                            }
+                        }
+                        if (ext in setOf("ply", "splat")) {
+                            actions += Triple("✂ Crop 3D Box", false) {
+                                drawerOpen = false
+                                openAholo(entry, startCrop = true)
+                            }
+                            actions += Triple("👁 CloudView", false) {
+                                drawerOpen = false
+                                openCloudView(entry)
+                            }
+                        }
+                        if (canMakeStl) {
+                            actions += Triple("↗ Share ${ext.uppercase(Locale.US)}", false) {
+                                drawerOpen = false
+                                saveAndShareFile(entry.file, StlExport.PLY_MIME, "Share ${entry.displayName}")
+                            }
+                        }
+                        if (entry.canDelete) {
+                            actions += Triple("✕ Delete", true) {
+                                drawerOpen = false
+                                deleteTarget = entry
+                            }
+                        }
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(8.dp),
                         ) {
-                            Text(if (cleaningSessionId == backingSession.name) "Cleaning…" else "Clean Reflections")
-                        }
-                    }
-                    if (PointCloudToMeshConverter.canConvert(entry.file)) {
-                        OutlinedButton(onClick = {
-                            meshTarget = entry
-                            meshResult = null
-                            meshError = null
-                            meshProgress = 0f
-                            meshStep = ""
-                        }) {
-                            Text("Make STL")
-                        }
-                    }
-                    TextButton(onClick = {
-                        saveAndShareFile(entry.file, StlExport.PLY_MIME, "Share ${entry.displayName}")
-                    }) {
-                        Text("Save & Share")
-                    }
-                    if (entry.canDelete) {
-                        TextButton(onClick = { deleteTarget = entry }) {
-                            Text("Delete", color = ComposeColor(0xFFFF8A80))
+                            actions.chunked(2).forEach { pair ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    pair.forEach { (lbl, isDanger, act) ->
+                                        InlineActionTile(
+                                            label = lbl,
+                                            danger = isDanger,
+                                            enabled = !(lbl == "Cleaning…" && cleaningSessionId != null),
+                                            onClick = act,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
@@ -714,13 +1027,11 @@ class SplatLibraryActivity : ComponentActivity() {
         }
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SessionCard(session: SessionCardItem) {
         val timeText = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(session.modifiedMs))
         val sizeMb = String.format(Locale.US, "%.0f MB", session.bytes / 1048576.0)
-        val summaryParts = ArrayList<String>(6).apply {
-            add(timeText)
+        val summaryParts = ArrayList<String>(5).apply {
             if (session.frames > 0) add("${session.frames} photos")
             if (session.masks > 0) add("${session.masks} masks")
             if (!session.isRawCapture && session.kind != ScanKind.LASER_ONLY) {
@@ -728,99 +1039,224 @@ class SplatLibraryActivity : ComponentActivity() {
             }
             add(sizeMb)
         }
-        Card(
-            colors = CardDefaults.cardColors(containerColor = ComposeColor(0xFF1A1F28)),
-            shape = RoundedCornerShape(12.dp),
+        val isCleaningThis = cleaningSessionId == session.id
+        var drawerOpen by remember(session.dir.absolutePath) { mutableStateOf(false) }
+
+        val thumbTag: String
+        val thumbTop: ComposeColor
+        val thumbBorder: ComposeColor
+        val badgeBg: ComposeColor
+        val badgeFg: ComposeColor
+        when {
+            session.isRawCapture -> {
+                thumbTag = "RAW"; thumbTop = ComposeColor(0xFF452A0A); thumbBorder = ComposeColor(0x55F59E0B)
+                badgeBg = ComposeColor(0x28F59E0B); badgeFg = ComposeColor(0xFFFCD34D)
+            }
+            session.kind == ScanKind.FUSED -> {
+                thumbTag = "FUSE"; thumbTop = ComposeColor(0xFF312E81); thumbBorder = ComposeColor(0x55818CF8)
+                badgeBg = ComposeColor(0x2E6366F1); badgeFg = ComposeColor(0xFFA5B4FC)
+            }
+            else -> {
+                thumbTag = "SPLAT"; thumbTop = ComposeColor(0xFF0C4A6E); thumbBorder = ComposeColor(0x5538BDF8)
+                badgeBg = ComposeColor(0x2638BDF8); badgeFg = ComposeColor(0xFF7DD3FC)
+            }
+        }
+
+        Surface(
+            color = ComposeColor(0xFF131722),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, ComposeColor(0x1CFFFFFF)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = session.id,
-                        color = ComposeColor.White,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                    CardThumbTile(
+                        tag = thumbTag,
+                        topColor = thumbTop,
+                        borderColor = thumbBorder,
+                        accentColor = badgeFg,
                     )
-                    Surface(
-                        color = if (session.isRawCapture) ComposeColor(0xFF332D22) else ComposeColor(0xFF28384D),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.padding(start = 8.dp),
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = session.id,
+                                color = ComposeColor.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                color = badgeBg,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.padding(start = 8.dp),
+                            ) {
+                                Text(
+                                    text = if (isCleaningThis) "Cleaning…" else session.badge,
+                                    color = badgeFg,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                         Text(
-                            text = session.badge,
-                            color = if (session.isRawCapture) ComposeColor(0xFFFFD580) else ComposeColor(0xFF9ED0FF),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            text = summaryParts.joinToString(" · "),
+                            color = ComposeColor(0xFFCBD5E1),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        Text(
+                            text = timeText,
+                            color = ComposeColor(0xFF64748B),
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 1.dp),
                         )
                     }
                 }
-                Text(
-                    text = summaryParts.joinToString(" · "),
-                    color = ComposeColor(0xFF9AA5B4),
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
-                )
-                FlowRow(
+
+                Spacer(Modifier.height(10.dp))
+                val stlUsedAsSecondary = !session.isRawCapture &&
+                    !(session.kind == ScanKind.FUSED && session.reconstructed) &&
+                    session.stlFile != null
+
+                Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (session.isRawCapture) {
-                        Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
-                            Text("Import & Process")
-                        }
-                        if (session.cloudFile != null || session.frames > 0) {
-                            OutlinedButton(onClick = { openRawSessionViewer(session) }) {
-                                Text("View Raw")
-                            }
-                        }
-                        if (session.hasLaserSweeps) {
-                            val busy = cleaningSessionId != null
-                            OutlinedButton(
-                                enabled = !busy,
-                                onClick = { runReflectionClean(session.dir) },
-                            ) {
-                                Text(if (cleaningSessionId == session.id) "Cleaning…" else "Clean Reflections")
-                            }
-                        }
-                    } else {
-                        if (session.kind == ScanKind.FUSED && session.reconstructed) {
-                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_FUSE_TRAIN) }) {
-                                Text("Fuse & Train")
-                            }
-                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
-                                Text("Redo / Mask")
-                            }
-                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_FUSE) }) {
-                                Text("Fuse Cloud (.ply)")
-                            }
-                        } else if (session.kind == ScanKind.SPLAT_ONLY && session.reconstructed) {
-                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_TRAIN) }) {
-                                Text("Train Splat")
-                            }
-                            OutlinedButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
-                                Text("Redo / Mask")
-                            }
-                        } else if (session.kind != ScanKind.LASER_ONLY) {
-                            Button(onClick = { launchSessionAction(session, PipelineActivity.ACTION_REDO) }) {
-                                Text("Redo / Mask")
-                            }
-                        }
-                        session.stlFile?.let { stl ->
-                            OutlinedButton(onClick = { saveAndShareFile(stl, StlExport.STL_MIME, "Share STL Mesh") }) {
-                                Text("Save & Share STL")
-                            }
-                        }
-                        TextButton(onClick = { launchSessionAction(session, PipelineActivity.ACTION_EXPORT_PC) }) {
-                            Text("Export PC")
+                    val primarySpec: Pair<String, () -> Unit>? = when {
+                        session.isRawCapture -> "Import & Process" to { launchSessionAction(session, PipelineActivity.ACTION_REDO) }
+                        session.kind == ScanKind.FUSED && session.reconstructed -> "Fuse & Train" to { launchSessionAction(session, PipelineActivity.ACTION_FUSE_TRAIN) }
+                        session.kind == ScanKind.SPLAT_ONLY && session.reconstructed -> "Train Splat" to { launchSessionAction(session, PipelineActivity.ACTION_TRAIN) }
+                        session.kind != ScanKind.LASER_ONLY -> "Redo / Mask" to { launchSessionAction(session, PipelineActivity.ACTION_REDO) }
+                        else -> null
+                    }
+                    val secondarySpec: Pair<String, () -> Unit>? = when {
+                        session.isRawCapture && (session.cloudFile != null || session.frames > 0) -> "View Raw" to { openRawSessionViewer(session) }
+                        !session.isRawCapture && session.kind == ScanKind.FUSED && session.reconstructed -> "Fuse Cloud" to { launchSessionAction(session, PipelineActivity.ACTION_FUSE) }
+                        stlUsedAsSecondary -> "Share STL" to { saveAndShareFile(session.stlFile!!, StlExport.STL_MIME, "Share STL Mesh") }
+                        else -> null
+                    }
+                    if (primarySpec != null) {
+                        Button(
+                            onClick = primarySpec.second,
+                            shape = RoundedCornerShape(11.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ComposeColor(0xFF6366F1),
+                                contentColor = ComposeColor.White,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp),
+                        ) {
+                            Text(primarySpec.first, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
-                    TextButton(onClick = { deleteSessionTarget = session }) {
-                        Text("Delete", color = ComposeColor(0xFFFF8A80))
+                    if (secondarySpec != null) {
+                        Surface(
+                            color = ComposeColor(0x16FFFFFF),
+                            shape = RoundedCornerShape(11.dp),
+                            border = BorderStroke(1.dp, ComposeColor(0x1AFFFFFF)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .clickable(onClick = secondarySpec.second),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(secondarySpec.first, color = ComposeColor.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
+                    }
+                    Surface(
+                        color = if (drawerOpen) ComposeColor(0x28FFFFFF) else ComposeColor(0x0EFFFFFF),
+                        shape = RoundedCornerShape(11.dp),
+                        border = BorderStroke(1.dp, ComposeColor(0x1FFFFFFF)),
+                        modifier = Modifier
+                            .width(42.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable { drawerOpen = !drawerOpen },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("⋯", color = ComposeColor(0xFFCBD5E1), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                if (drawerOpen) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        color = ComposeColor(0xB3080A10),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, ComposeColor(0x18FFFFFF)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
+                        if (session.isRawCapture && session.hasLaserSweeps) {
+                            actions += Triple(
+                                if (isCleaningThis) "Cleaning…" else "✨ Clean Reflections",
+                                false,
+                            ) {
+                                drawerOpen = false
+                                if (cleaningSessionId == null) runReflectionClean(session.dir)
+                            }
+                        }
+                        if (!session.isRawCapture) {
+                            if ((session.kind == ScanKind.FUSED || session.kind == ScanKind.SPLAT_ONLY) && session.reconstructed) {
+                                actions += Triple("↺ Redo / Mask", false) {
+                                    drawerOpen = false
+                                    launchSessionAction(session, PipelineActivity.ACTION_REDO)
+                                }
+                            }
+                            if (!stlUsedAsSecondary && session.stlFile != null) {
+                                val stl = session.stlFile
+                                actions += Triple("↗ Share STL", false) {
+                                    drawerOpen = false
+                                    saveAndShareFile(stl, StlExport.STL_MIME, "Share STL Mesh")
+                                }
+                            }
+                            actions += Triple("↗ Export PC Zip", false) {
+                                drawerOpen = false
+                                launchSessionAction(session, PipelineActivity.ACTION_EXPORT_PC)
+                            }
+                        }
+                        actions += Triple("✕ Delete", true) {
+                            drawerOpen = false
+                            deleteSessionTarget = session
+                        }
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(8.dp),
+                        ) {
+                            actions.chunked(2).forEach { pair ->
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    pair.forEach { (lbl, isDanger, act) ->
+                                        InlineActionTile(
+                                            label = lbl,
+                                            danger = isDanger,
+                                            enabled = !(lbl == "Cleaning…" && cleaningSessionId != null),
+                                            onClick = act,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -835,35 +1271,17 @@ class SplatLibraryActivity : ComponentActivity() {
     ) {
         var s by remember { mutableStateOf(current) }
         var voxelPresetRev by remember { mutableIntStateOf(0) }
+        var showAdvanced by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Pipeline settings") },
+            title = { Text("Pipeline Settings") },
             text = {
                 Column(
                     modifier = Modifier
                         .heightIn(max = 520.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    Text("Masking (U2Net NPU / GrabCut)", style = MaterialTheme.typography.titleSmall)
-                    SettingsToggleRow("Flip TTA", s.maskTta) { s = s.copy(maskTta = it) }
-                    SettingsToggleRow("Two-pass crop", s.maskTwoPass) { s = s.copy(maskTwoPass = it) }
-                    SettingsNumberField("Crop margin", s.maskCropMargin) { s = s.copy(maskCropMargin = it.coerceIn(1f, 3f)) }
-                    SettingsNumberField("Mask threshold", s.maskThreshold) { s = s.copy(maskThreshold = it.coerceIn(0.2f, 0.9f)) }
-                    SettingsNumberField("Guided radius", s.maskGuidedRadius.toFloat()) { s = s.copy(maskGuidedRadius = it.toInt().coerceIn(1, 20)) }
-                    SettingsNumberField("Close px", s.maskClosePx.toFloat()) { s = s.copy(maskClosePx = it.toInt().coerceIn(0, 9)) }
-                    Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
-                    SettingsNumberField("Feature side", s.sfmFeatureSide.toFloat()) { s = s.copy(sfmFeatureSide = it.toInt().coerceAtLeast(256)) }
-                    SettingsNumberField("Max features", s.sfmMaxFeatures.toFloat()) { s = s.copy(sfmMaxFeatures = it.toInt().coerceAtLeast(100)) }
-                    SettingsNumberField("Match window", s.sfmMatchWindow.toFloat()) { s = s.copy(sfmMatchWindow = it.toInt().coerceIn(1, 50)) }
-                    SettingsNumberField("Ratio test", s.sfmRatio) { s = s.copy(sfmRatio = it) }
-                    SettingsNumberField("Max reproj (px)", s.sfmMaxReproj) { s = s.copy(sfmMaxReproj = it) }
-                    SettingsNumberField("Min tri angle", s.sfmMinTriAngle) { s = s.copy(sfmMinTriAngle = it) }
-                    SettingsToggleRow("Dense stereo", s.sfmDense) { s = s.copy(sfmDense = it) }
-                    SettingsNumberField("Dense side", s.sfmDenseMaxSide.toFloat()) { s = s.copy(sfmDenseMaxSide = it.toInt().coerceAtLeast(256)) }
-                    SettingsNumberField("Dense images", s.sfmDenseMaxImages.toFloat()) { s = s.copy(sfmDenseMaxImages = it.toInt().coerceIn(1, 200)) }
-                    SettingsToggleRow("Rolling shutter", s.sfmRollingShutter) { s = s.copy(sfmRollingShutter = it) }
-                    SettingsNumberField("Marker (mm)", s.sfmMarkerMm) { s = s.copy(sfmMarkerMm = it) }
-                    Text("Laser + MVS Fusion (STL)", style = MaterialTheme.typography.titleSmall)
+                    Text("Mesh Resolution (STL)", style = MaterialTheme.typography.titleSmall)
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -877,9 +1295,7 @@ class SplatLibraryActivity : ComponentActivity() {
                                         voxelPresetRev++
                                     },
                                     modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("${preset}mm")
-                                }
+                                ) { Text("${preset}mm") }
                             } else {
                                 TextButton(
                                     onClick = {
@@ -887,16 +1303,12 @@ class SplatLibraryActivity : ComponentActivity() {
                                         voxelPresetRev++
                                     },
                                     modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("${preset}mm")
-                                }
+                                ) { Text("${preset}mm") }
                             }
                         }
                     }
-                    SettingsNumberField("Fusion voxel (mm)", s.fusionVoxelMm, resetKey = voxelPresetRev) {
-                        s = s.copy(fusionVoxelMm = it.coerceIn(0.4f, 6.0f))
-                    }
-                    Text("Poisson Surface & Trimming", style = MaterialTheme.typography.labelMedium)
+
+                    Text("Surface Closing & Trimming", style = MaterialTheme.typography.labelMedium)
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -922,48 +1334,142 @@ class SplatLibraryActivity : ComponentActivity() {
                             }
                         }
                     }
-                    SettingsNumberField("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat(), resetKey = voxelPresetRev) {
-                        s = s.copy(poissonMaxDepth = it.toInt().coerceIn(5, 12))
+
+                    Spacer(Modifier.height(6.dp))
+                    Text("Feature Matcher (SfM)", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val modes = listOf(
+                            PipelineSettings.FEATURE_MODE_HYBRID to "Hybrid NPU",
+                            PipelineSettings.FEATURE_MODE_NEURAL_ONLY to "XFeat Fast",
+                            PipelineSettings.FEATURE_MODE_SIFT_ONLY to "SIFT",
+                        )
+                        for ((modeVal, label) in modes) {
+                            if (s.sfmFeatureMode == modeVal) {
+                                Button(
+                                    onClick = { s = s.copy(sfmFeatureMode = modeVal) },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label, maxLines = 1) }
+                            } else {
+                                TextButton(
+                                    onClick = { s = s.copy(sfmFeatureMode = modeVal) },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label, maxLines = 1) }
+                            }
+                        }
                     }
-                    SettingsNumberField("Density trim (0=solid .. 1.0)", s.poissonTrimLevel, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonTrimLevel = it.coerceIn(0f, 1f))
+
+                    Spacer(Modifier.height(6.dp))
+                    Text("Splat Training Quality", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for ((label, steps) in listOf("3k Fast" to 3000, "7k Bal" to 7000, "15k HQ" to 15000)) {
+                            if (s.trainSteps == steps) {
+                                Button(
+                                    onClick = {
+                                        s = s.copy(trainSteps = steps)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label, maxLines = 1) }
+                            } else {
+                                TextButton(
+                                    onClick = {
+                                        s = s.copy(trainSteps = steps)
+                                        voxelPresetRev++
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(label, maxLines = 1) }
+                            }
+                        }
                     }
-                    SettingsNumberField("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonSamplesPerNode = it.coerceIn(1f, 40f))
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showAdvanced = !showAdvanced },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (showAdvanced) "▾ Hide Advanced Parameters" else "▸ Advanced Pipeline Parameters")
                     }
-                    SettingsNumberField("Point fidelity (weight 0-16)", s.poissonPointWeight, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonPointWeight = it.coerceIn(0f, 16f))
+
+                    if (showAdvanced) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Screened Poisson Solver", style = MaterialTheme.typography.titleSmall)
+                        SettingsNumberField("Fusion voxel (mm)", s.fusionVoxelMm, resetKey = voxelPresetRev) {
+                            s = s.copy(fusionVoxelMm = it.coerceIn(0.4f, 6.0f))
+                        }
+                        SettingsNumberField("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat(), resetKey = voxelPresetRev) {
+                            s = s.copy(poissonMaxDepth = it.toInt().coerceIn(5, 12))
+                        }
+                        SettingsNumberField("Density trim (0=solid .. 1.0)", s.poissonTrimLevel, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonTrimLevel = it.coerceIn(0f, 1f))
+                        }
+                        SettingsNumberField("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonSamplesPerNode = it.coerceIn(1f, 40f))
+                        }
+                        SettingsNumberField("Point fidelity (weight 0-16)", s.poissonPointWeight, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonPointWeight = it.coerceIn(0f, 16f))
+                        }
+                        SettingsToggleRow("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
+                            s = s.copy(poissonDegree = if (q) 2 else 1)
+                        }
+                        SettingsToggleRow("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
+                            s = s.copy(poissonBoundary = if (d) 1 else 0)
+                        }
+                        SettingsNumberField("Bounding padding scale (1.05-2.0)", s.poissonScale, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonScale = it.coerceIn(1.05f, 2.0f))
+                        }
+                        SettingsNumberField("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonHoleFillRatio = (it / 100f).coerceIn(0f, 0.05f))
+                        }
+                        SettingsNumberField("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f, resetKey = voxelPresetRev) {
+                            s = s.copy(poissonIslandRatio = (it / 100f).coerceIn(0f, 0.10f))
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+                        Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
+                        SettingsNumberField("Feature side", s.sfmFeatureSide.toFloat()) { s = s.copy(sfmFeatureSide = it.toInt().coerceAtLeast(256)) }
+                        SettingsNumberField("Max features", s.sfmMaxFeatures.toFloat()) { s = s.copy(sfmMaxFeatures = it.toInt().coerceAtLeast(100)) }
+                        SettingsNumberField("Match window", s.sfmMatchWindow.toFloat()) { s = s.copy(sfmMatchWindow = it.toInt().coerceIn(1, 50)) }
+                        SettingsNumberField("Ratio test", s.sfmRatio) { s = s.copy(sfmRatio = it) }
+                        SettingsNumberField("Max reproj (px)", s.sfmMaxReproj) { s = s.copy(sfmMaxReproj = it) }
+                        SettingsNumberField("Min tri angle", s.sfmMinTriAngle) { s = s.copy(sfmMinTriAngle = it) }
+                        SettingsToggleRow("Dense stereo", s.sfmDense) { s = s.copy(sfmDense = it) }
+                        SettingsNumberField("Dense side", s.sfmDenseMaxSide.toFloat()) { s = s.copy(sfmDenseMaxSide = it.toInt().coerceAtLeast(256)) }
+                        SettingsNumberField("Dense images", s.sfmDenseMaxImages.toFloat()) { s = s.copy(sfmDenseMaxImages = it.toInt().coerceIn(1, 200)) }
+                        SettingsToggleRow("Rolling shutter", s.sfmRollingShutter) { s = s.copy(sfmRollingShutter = it) }
+                        SettingsNumberField("Marker (mm)", s.sfmMarkerMm) { s = s.copy(sfmMarkerMm = it) }
+
+                        Spacer(Modifier.height(8.dp))
+                        Text("Cross3DGS Training (Vulkan)", style = MaterialTheme.typography.titleSmall)
+                        SettingsNumberField("Steps", s.trainSteps.toFloat(), resetKey = voxelPresetRev) { s = s.copy(trainSteps = it.toInt().coerceIn(100, 100000)) }
+                        SettingsNumberField("Max splats", s.maxSplats.toFloat()) { s = s.copy(maxSplats = it.toInt().coerceIn(1000, 2_000_000)) }
+                        SettingsNumberField("Max resolution", s.maxResolution.toFloat()) { s = s.copy(maxResolution = it.toInt().coerceIn(128, 2048)) }
+                        SettingsNumberField("SH degree (0-3)", s.shDegree.toFloat()) { s = s.copy(shDegree = it.toInt().coerceIn(0, 3)) }
+                        SettingsToggleRow("MCMC densification", s.densityStrategy != "fixed") {
+                            s = s.copy(densityStrategy = if (it) "mcmc" else "fixed")
+                        }
+                        SettingsToggleRow("In-loop GPU EG-Splat pruning", s.egsplatEvidenceGuided) {
+                            s = s.copy(egsplatEvidenceGuided = it)
+                        }
+                        SettingsNumberField("SSIM weight", s.ssimWeight) { s = s.copy(ssimWeight = it.coerceIn(0f, 1f)) }
+                        SettingsNumberField("MCMC clone offset", s.mcmcCloneOffset) { s = s.copy(mcmcCloneOffset = it.coerceIn(0.05f, 2f)) }
+                        SettingsNumberField("MCMC grad sampling", s.mcmcGradientSampling) { s = s.copy(mcmcGradientSampling = it.coerceIn(0.1f, 5f)) }
+
+                        Spacer(Modifier.height(8.dp))
+                        Text("Legacy Masking (U2Net NPU / GrabCut)", style = MaterialTheme.typography.titleSmall)
+                        SettingsToggleRow("Use U2Net masks (manual sessions)", s.useMasks) { s = s.copy(useMasks = it) }
+                        SettingsToggleRow("Flip TTA", s.maskTta) { s = s.copy(maskTta = it) }
+                        SettingsToggleRow("Two-pass crop", s.maskTwoPass) { s = s.copy(maskTwoPass = it) }
+                        SettingsNumberField("Crop margin", s.maskCropMargin) { s = s.copy(maskCropMargin = it.coerceIn(1f, 3f)) }
+                        SettingsNumberField("Mask threshold", s.maskThreshold) { s = s.copy(maskThreshold = it.coerceIn(0.2f, 0.9f)) }
+                        SettingsNumberField("Guided radius", s.maskGuidedRadius.toFloat()) { s = s.copy(maskGuidedRadius = it.toInt().coerceIn(1, 20)) }
+                        SettingsNumberField("Close px", s.maskClosePx.toFloat()) { s = s.copy(maskClosePx = it.toInt().coerceIn(0, 9)) }
                     }
-                    SettingsToggleRow("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
-                        s = s.copy(poissonDegree = if (q) 2 else 1)
-                    }
-                    SettingsToggleRow("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
-                        s = s.copy(poissonBoundary = if (d) 1 else 0)
-                    }
-                    SettingsNumberField("Bounding padding scale (1.05-2.0)", s.poissonScale, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonScale = it.coerceIn(1.05f, 2.0f))
-                    }
-                    SettingsNumberField("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonHoleFillRatio = (it / 100f).coerceIn(0f, 0.05f))
-                    }
-                    SettingsNumberField("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f, resetKey = voxelPresetRev) {
-                        s = s.copy(poissonIslandRatio = (it / 100f).coerceIn(0f, 0.10f))
-                    }
-                    Text("Cross3DGS training (Vulkan)", style = MaterialTheme.typography.titleSmall)
-                    SettingsNumberField("Steps", s.trainSteps.toFloat()) { s = s.copy(trainSteps = it.toInt().coerceIn(100, 100000)) }
-                    SettingsNumberField("Max splats", s.maxSplats.toFloat()) { s = s.copy(maxSplats = it.toInt().coerceIn(1000, 2_000_000)) }
-                    SettingsNumberField("Max resolution", s.maxResolution.toFloat()) { s = s.copy(maxResolution = it.toInt().coerceIn(128, 2048)) }
-                    SettingsNumberField("SH degree (0-3)", s.shDegree.toFloat()) { s = s.copy(shDegree = it.toInt().coerceIn(0, 3)) }
-                    SettingsToggleRow("Use U2Net masks (black bg)", s.useMasks) { s = s.copy(useMasks = it) }
-                    SettingsToggleRow("MCMC densification", s.densityStrategy != "fixed") {
-                        s = s.copy(densityStrategy = if (it) "mcmc" else "fixed")
-                    }
-                    SettingsToggleRow("In-loop GPU EG-Splat pruning", s.egsplatEvidenceGuided) {
-                        s = s.copy(egsplatEvidenceGuided = it)
-                    }
-                    SettingsNumberField("SSIM weight", s.ssimWeight) { s = s.copy(ssimWeight = it.coerceIn(0f, 1f)) }
-                    SettingsNumberField("MCMC clone offset", s.mcmcCloneOffset) { s = s.copy(mcmcCloneOffset = it.coerceIn(0.05f, 2f)) }
-                    SettingsNumberField("MCMC grad sampling", s.mcmcGradientSampling) { s = s.copy(mcmcGradientSampling = it.coerceIn(0.1f, 5f)) }
                 }
             },
             confirmButton = { TextButton(onClick = { onSave(s) }) { Text("Save") } },
@@ -1042,9 +1548,10 @@ class SplatLibraryActivity : ComponentActivity() {
             else -> "Ultra-tight lock"
         }
         val depthHint = if (meshOctreeDepth >= 11) " (high RAM / slower)" else ""
+        var showAdvancedPoisson by remember(entry.file.absolutePath) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { if (!meshing) meshTarget = null },
-            title = { Text("Convert to STL (Screened Poisson)") },
+            title = { Text("Create STL Mesh") },
             text = {
                 Column(
                     modifier = Modifier
@@ -1060,7 +1567,7 @@ class SplatLibraryActivity : ComponentActivity() {
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    Text("Detail / Octree Depth", style = MaterialTheme.typography.labelLarge)
+                    Text("Detail Preset", style = MaterialTheme.typography.labelLarge)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PointCloudToMeshConverter.DetailPreset.entries.forEach { preset ->
                             FilterChip(
@@ -1076,31 +1583,8 @@ class SplatLibraryActivity : ComponentActivity() {
                             )
                         }
                     }
-                    Text(
-                        text = "Octree depth: $meshOctreeDepth (${1 shl meshOctreeDepth}³ grid)$depthHint",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshOctreeDepth.toFloat(),
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val d = kotlin.math.round(v).toInt().coerceIn(5, 12)
-                                if (d != meshOctreeDepth) {
-                                    meshOctreeDepth = d
-                                    PointCloudToMeshConverter.DetailPreset.entries
-                                        .firstOrNull { it.poissonMaxDepth == d }
-                                        ?.let { meshDetail = it }
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 5f..12f,
-                        steps = 6,
-                        enabled = !meshing,
-                    )
 
-                    Text("Surface Closing & Density Trimming", style = MaterialTheme.typography.labelLarge)
+                    Text("Surface Closing & Trimming", style = MaterialTheme.typography.labelLarge)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PointCloudToMeshConverter.TrimPreset.entries.forEach { preset ->
                             FilterChip(
@@ -1116,190 +1600,9 @@ class SplatLibraryActivity : ComponentActivity() {
                         }
                     }
                     Text(
-                        text = "Density trim: ${if (meshTrimLevel <= 0.001f) "Off" else String.format(Locale.US, "%.2f", meshTrimLevel)} · $trimHint",
+                        text = trimHint,
                         style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshTrimLevel,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snapped = (kotlin.math.round(v * 50f) / 50f).coerceIn(0f, 1.0f)
-                                if (snapped != meshTrimLevel) {
-                                    meshTrimLevel = snapped
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0f..1.0f,
-                        enabled = !meshing,
-                    )
-
-                    Text(
-                        text = "Smoothness (samples/node): ${String.format(Locale.US, "%.1f", meshSamplesPerNode)} ($smoothHint)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshSamplesPerNode,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(1f, 40f)
-                                if (snapped != meshSamplesPerNode) {
-                                    meshSamplesPerNode = snapped
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 1f..40f,
-                        enabled = !meshing,
-                    )
-
-                    Text(
-                        text = "Surface Fidelity (point weight): ${String.format(Locale.US, "%.1f", meshPointWeight)} · $fidelityHint",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshPointWeight,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 16f)
-                                if (snapped != meshPointWeight) {
-                                    meshPointWeight = snapped
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0f..16f,
-                        enabled = !meshing,
-                    )
-
-                    Text("Solver & Boundary Mode", style = MaterialTheme.typography.labelLarge)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = meshBoundaryType == 0,
-                            onClick = { if (!meshing && meshBoundaryType != 0) { meshBoundaryType = 0; clearOutput() } },
-                            label = { Text("Neumann") },
-                        )
-                        FilterChip(
-                            selected = meshBoundaryType == 1,
-                            onClick = { if (!meshing && meshBoundaryType != 1) { meshBoundaryType = 1; clearOutput() } },
-                            label = { Text("Dirichlet (tight close)") },
-                        )
-                        FilterChip(
-                            selected = meshDegree == 1,
-                            onClick = { if (!meshing && meshDegree != 1) { meshDegree = 1; clearOutput() } },
-                            label = { Text("Linear (d1 fast)") },
-                        )
-                        FilterChip(
-                            selected = meshDegree == 2,
-                            onClick = { if (!meshing && meshDegree != 2) { meshDegree = 2; clearOutput() } },
-                            label = { Text("Quadratic (d2 smooth)") },
-                        )
-                    }
-
-                    Text(
-                        text = "Bounding Padding (scale): ${String.format(Locale.US, "%.2f", meshScale)}×",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshScale,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(1.05f, 2.0f)
-                                if (snapped != meshScale) {
-                                    meshScale = snapped
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 1.05f..2.0f,
-                        enabled = !meshing,
-                    )
-
-                    Text(
-                        text = "Hole Fill Ratio (trim merge): ${String.format(Locale.US, "%.1f", meshHoleFillRatio * 100f)}%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshHoleFillRatio * 100f,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snappedPct = (kotlin.math.round(v * 10f) / 10f).coerceIn(0f, 5.0f)
-                                val r = snappedPct / 100f
-                                if (kotlin.math.abs(r - meshHoleFillRatio) > 1e-5f) {
-                                    meshHoleFillRatio = r
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0f..5.0f,
-                        enabled = !meshing,
-                    )
-
-                    Text(
-                        text = "Island Pruning: ${if (meshIslandAreaRatio <= 0.0001f) "Off" else "${String.format(Locale.US, "%.1f", meshIslandAreaRatio * 100f)}% area"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshIslandAreaRatio * 100f,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snappedPct = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 10.0f)
-                                val r = snappedPct / 100f
-                                if (kotlin.math.abs(r - meshIslandAreaRatio) > 1e-5f) {
-                                    meshIslandAreaRatio = r
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0f..10.0f,
-                        enabled = !meshing,
-                    )
-
-                    Text("Normal Estimation (unoriented clouds)", style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        text = "PCA Neighborhood Radius: ${String.format(Locale.US, "%.2f", meshNormalRadiusScale)}×",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshNormalRadiusScale,
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val snapped = (kotlin.math.round(v * 4f) / 4f).coerceIn(0.5f, 3.0f)
-                                if (snapped != meshNormalRadiusScale) {
-                                    meshNormalRadiusScale = snapped
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0.5f..3.0f,
-                        enabled = !meshing,
-                    )
-                    Text(
-                        text = "Normal Smooth Passes: $meshNormalSmoothPasses",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ComposeColor(0xFFCFD8E3),
-                    )
-                    Slider(
-                        value = meshNormalSmoothPasses.toFloat(),
-                        onValueChange = { v ->
-                            if (!meshing) {
-                                val p = kotlin.math.round(v).toInt().coerceIn(0, 5)
-                                if (p != meshNormalSmoothPasses) {
-                                    meshNormalSmoothPasses = p
-                                    clearOutput()
-                                }
-                            }
-                        },
-                        valueRange = 0f..5f,
-                        steps = 4,
-                        enabled = !meshing,
+                        color = ComposeColor(0xFF9AA5B4),
                     )
 
                     Row(
@@ -1338,6 +1641,218 @@ class SplatLibraryActivity : ComponentActivity() {
                                 clearOutput()
                             },
                         ) { Text("Reset") }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showAdvancedPoisson = !showAdvancedPoisson },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (showAdvancedPoisson) "▾ Hide Advanced Poisson Settings" else "▸ Advanced Poisson Settings")
+                    }
+
+                    if (showAdvancedPoisson) {
+                        Text(
+                            text = "Octree depth: $meshOctreeDepth (${1 shl meshOctreeDepth}³ grid)$depthHint",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshOctreeDepth.toFloat(),
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val d = kotlin.math.round(v).toInt().coerceIn(5, 12)
+                                    if (d != meshOctreeDepth) {
+                                        meshOctreeDepth = d
+                                        PointCloudToMeshConverter.DetailPreset.entries
+                                            .firstOrNull { it.poissonMaxDepth == d }
+                                            ?.let { meshDetail = it }
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 5f..12f,
+                            steps = 6,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Density trim: ${if (meshTrimLevel <= 0.001f) "Off" else String.format(Locale.US, "%.2f", meshTrimLevel)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshTrimLevel,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snapped = (kotlin.math.round(v * 50f) / 50f).coerceIn(0f, 1.0f)
+                                    if (snapped != meshTrimLevel) {
+                                        meshTrimLevel = snapped
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0f..1.0f,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Smoothness (samples/node): ${String.format(Locale.US, "%.1f", meshSamplesPerNode)} ($smoothHint)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshSamplesPerNode,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(1f, 40f)
+                                    if (snapped != meshSamplesPerNode) {
+                                        meshSamplesPerNode = snapped
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 1f..40f,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Surface Fidelity (point weight): ${String.format(Locale.US, "%.1f", meshPointWeight)} · $fidelityHint",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshPointWeight,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snapped = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 16f)
+                                    if (snapped != meshPointWeight) {
+                                        meshPointWeight = snapped
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0f..16f,
+                            enabled = !meshing,
+                        )
+                        Text("Solver & Boundary Mode", style = MaterialTheme.typography.labelLarge)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = meshBoundaryType == 0,
+                                onClick = { if (!meshing && meshBoundaryType != 0) { meshBoundaryType = 0; clearOutput() } },
+                                label = { Text("Neumann") },
+                            )
+                            FilterChip(
+                                selected = meshBoundaryType == 1,
+                                onClick = { if (!meshing && meshBoundaryType != 1) { meshBoundaryType = 1; clearOutput() } },
+                                label = { Text("Dirichlet (tight close)") },
+                            )
+                            FilterChip(
+                                selected = meshDegree == 1,
+                                onClick = { if (!meshing && meshDegree != 1) { meshDegree = 1; clearOutput() } },
+                                label = { Text("Linear (d1 fast)") },
+                            )
+                            FilterChip(
+                                selected = meshDegree == 2,
+                                onClick = { if (!meshing && meshDegree != 2) { meshDegree = 2; clearOutput() } },
+                                label = { Text("Quadratic (d2 smooth)") },
+                            )
+                        }
+                        Text(
+                            text = "Bounding Padding (scale): ${String.format(Locale.US, "%.2f", meshScale)}×",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshScale,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snapped = (kotlin.math.round(v * 20f) / 20f).coerceIn(1.05f, 2.0f)
+                                    if (snapped != meshScale) {
+                                        meshScale = snapped
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 1.05f..2.0f,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Hole Fill Ratio (trim merge): ${String.format(Locale.US, "%.1f", meshHoleFillRatio * 100f)}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshHoleFillRatio * 100f,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snappedPct = (kotlin.math.round(v * 10f) / 10f).coerceIn(0f, 5.0f)
+                                    val r = snappedPct / 100f
+                                    if (kotlin.math.abs(r - meshHoleFillRatio) > 1e-5f) {
+                                        meshHoleFillRatio = r
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0f..5.0f,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Island Pruning: ${if (meshIslandAreaRatio <= 0.0001f) "Off" else "${String.format(Locale.US, "%.1f", meshIslandAreaRatio * 100f)}% area"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshIslandAreaRatio * 100f,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snappedPct = (kotlin.math.round(v * 2f) / 2f).coerceIn(0f, 10.0f)
+                                    val r = snappedPct / 100f
+                                    if (kotlin.math.abs(r - meshIslandAreaRatio) > 1e-5f) {
+                                        meshIslandAreaRatio = r
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0f..10.0f,
+                            enabled = !meshing,
+                        )
+                        Text("Normal Estimation (unoriented clouds)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "PCA Neighborhood Radius: ${String.format(Locale.US, "%.2f", meshNormalRadiusScale)}×",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshNormalRadiusScale,
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val snapped = (kotlin.math.round(v * 4f) / 4f).coerceIn(0.5f, 3.0f)
+                                    if (snapped != meshNormalRadiusScale) {
+                                        meshNormalRadiusScale = snapped
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0.5f..3.0f,
+                            enabled = !meshing,
+                        )
+                        Text(
+                            text = "Normal Smooth Passes: $meshNormalSmoothPasses",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ComposeColor(0xFFCFD8E3),
+                        )
+                        Slider(
+                            value = meshNormalSmoothPasses.toFloat(),
+                            onValueChange = { v ->
+                                if (!meshing) {
+                                    val p = kotlin.math.round(v).toInt().coerceIn(0, 5)
+                                    if (p != meshNormalSmoothPasses) {
+                                        meshNormalSmoothPasses = p
+                                        clearOutput()
+                                    }
+                                }
+                            },
+                            valueRange = 0f..5f,
+                            steps = 4,
+                            enabled = !meshing,
+                        )
                     }
 
                     if (meshing) {

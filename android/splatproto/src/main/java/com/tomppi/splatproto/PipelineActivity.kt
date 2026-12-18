@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -37,6 +39,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -1809,27 +1812,59 @@ class PipelineActivity : ComponentActivity() {
         onDismiss: () -> Unit,
     ) {
         var s by remember { mutableStateOf(current) }
+        var showAdvanced by remember { mutableStateOf(false) }
         val showFusion = activeKind == null || activeKind == ScanKind.FUSED
         val showSplat = activeKind == null || activeKind == ScanKind.SPLAT_ONLY || activeKind == ScanKind.FUSED
         AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Pipeline settings") },
+            title = { Text("Pipeline Settings") },
             text = {
                 Column(
                     modifier = Modifier
                         .heightIn(max = 520.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
+                    if (showFusion) {
+                        Text("Mesh Resolution (STL)", style = MaterialTheme.typography.titleSmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for (preset in listOf(0.5f, 1.0f, 1.5f)) {
+                                val selected = kotlin.math.abs(s.fusionVoxelMm - preset) < 0.05f
+                                if (selected) {
+                                    Button(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
+                                        Text("${preset}mm")
+                                    }
+                                } else {
+                                    TextButton(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
+                                        Text("${preset}mm")
+                                    }
+                                }
+                            }
+                        }
+                        Text("Surface Closing & Trimming", style = MaterialTheme.typography.labelMedium)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            for ((label, trimVal) in listOf("Solid" to 0.0f, "Gentle" to 0.25f, "Bal" to 0.50f, "Firm" to 0.65f)) {
+                                val selected = kotlin.math.abs(s.poissonTrimLevel - trimVal) < 0.04f
+                                if (selected) {
+                                    Button(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label)
+                                    }
+                                } else {
+                                    TextButton(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (activeKind != ScanKind.LASER_ONLY) {
-                        Text("Masking (U2Net NPU)", style = MaterialTheme.typography.titleSmall)
-                        SettingsToggle("Flip TTA", s.maskTta) { v -> s = s.copy(maskTta = v) }
-                        SettingsToggle("Two-pass crop", s.maskTwoPass) { v -> s = s.copy(maskTwoPass = v) }
-                        SettingsNumber("Crop margin", s.maskCropMargin) { v -> s = s.copy(maskCropMargin = v.coerceIn(1f, 3f)) }
-                        SettingsNumber("Mask threshold", s.maskThreshold) { v -> s = s.copy(maskThreshold = v.coerceIn(0.2f, 0.9f)) }
-                        SettingsNumber("Guided radius", s.maskGuidedRadius.toFloat()) { v -> s = s.copy(maskGuidedRadius = v.toInt().coerceIn(1, 20)) }
-                        SettingsNumber("Close px", s.maskClosePx.toFloat()) { v -> s = s.copy(maskClosePx = v.toInt().coerceIn(0, 9)) }
-                        Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
-                        Text("Feature Matcher", style = MaterialTheme.typography.labelMedium)
+                        Spacer(Modifier.height(6.dp))
+                        Text("Feature Matcher (SfM)", style = MaterialTheme.typography.labelMedium)
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1851,102 +1886,114 @@ class PipelineActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        SettingsNumber("Feature side", s.sfmFeatureSide.toFloat()) { v -> s = s.copy(sfmFeatureSide = v.toInt().coerceAtLeast(256)) }
-                        SettingsNumber("Max features", s.sfmMaxFeatures.toFloat()) { v -> s = s.copy(sfmMaxFeatures = v.toInt().coerceAtLeast(100)) }
-                        SettingsNumber("Match window", s.sfmMatchWindow.toFloat()) { v -> s = s.copy(sfmMatchWindow = v.toInt().coerceIn(1, 50)) }
-                        SettingsNumber("Ratio test", s.sfmRatio) { v -> s = s.copy(sfmRatio = v) }
-                        SettingsNumber("Max reproj (px)", s.sfmMaxReproj) { v -> s = s.copy(sfmMaxReproj = v) }
-                        SettingsNumber("Min tri angle", s.sfmMinTriAngle) { v -> s = s.copy(sfmMinTriAngle = v) }
-                        SettingsToggle("Dense stereo", s.sfmDense) { v -> s = s.copy(sfmDense = v) }
-                        SettingsNumber("Dense side", s.sfmDenseMaxSide.toFloat()) { v -> s = s.copy(sfmDenseMaxSide = v.toInt().coerceAtLeast(256)) }
-                        SettingsNumber("Dense images", s.sfmDenseMaxImages.toFloat()) { v -> s = s.copy(sfmDenseMaxImages = v.toInt().coerceIn(1, 200)) }
-                        SettingsToggle("Rolling shutter", s.sfmRollingShutter) { v -> s = s.copy(sfmRollingShutter = v) }
-                        SettingsNumber("Marker (mm)", s.sfmMarkerMm) { v -> s = s.copy(sfmMarkerMm = v) }
                     }
-                    if (showFusion) {
-                        Text("Laser + MVS Fusion (STL)", style = MaterialTheme.typography.titleSmall)
+                    if (showSplat) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("Splat Training Quality", style = MaterialTheme.typography.labelMedium)
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            for (preset in listOf(0.5f, 1.0f, 1.5f)) {
-                                val selected = kotlin.math.abs(s.fusionVoxelMm - preset) < 0.05f
-                                if (selected) {
-                                    Button(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
-                                        Text("${preset}mm")
+                            for ((label, steps) in listOf("3k Fast" to 3000, "7k Bal" to 7000, "15k HQ" to 15000)) {
+                                if (s.trainSteps == steps) {
+                                    Button(onClick = { s = s.copy(trainSteps = steps) }, modifier = Modifier.weight(1f)) {
+                                        Text(label, maxLines = 1)
                                     }
                                 } else {
-                                    TextButton(onClick = { s = s.copy(fusionVoxelMm = preset) }, modifier = Modifier.weight(1f)) {
-                                        Text("${preset}mm")
+                                    TextButton(onClick = { s = s.copy(trainSteps = steps) }, modifier = Modifier.weight(1f)) {
+                                        Text(label, maxLines = 1)
                                     }
                                 }
                             }
-                        }
-                        SettingsNumber("Fusion voxel (mm)", s.fusionVoxelMm) { v ->
-                            s = s.copy(fusionVoxelMm = v.coerceIn(0.4f, 6.0f))
-                        }
-                        Text("Poisson Surface & Trimming", style = MaterialTheme.typography.labelMedium)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            for ((label, trimVal) in listOf("Solid" to 0.0f, "Gentle" to 0.25f, "Bal" to 0.50f, "Firm" to 0.65f)) {
-                                val selected = kotlin.math.abs(s.poissonTrimLevel - trimVal) < 0.04f
-                                if (selected) {
-                                    Button(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
-                                        Text(label)
-                                    }
-                                } else {
-                                    TextButton(onClick = { s = s.copy(poissonTrimLevel = trimVal) }, modifier = Modifier.weight(1f)) {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        }
-                        SettingsNumber("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat()) { v ->
-                            s = s.copy(poissonMaxDepth = v.toInt().coerceIn(5, 12))
-                        }
-                        SettingsNumber("Density trim (0=solid .. 1.0)", s.poissonTrimLevel) { v ->
-                            s = s.copy(poissonTrimLevel = v.coerceIn(0f, 1f))
-                        }
-                        SettingsNumber("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode) { v ->
-                            s = s.copy(poissonSamplesPerNode = v.coerceIn(1f, 40f))
-                        }
-                        SettingsNumber("Point fidelity (weight 0-16)", s.poissonPointWeight) { v ->
-                            s = s.copy(poissonPointWeight = v.coerceIn(0f, 16f))
-                        }
-                        SettingsToggle("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
-                            s = s.copy(poissonDegree = if (q) 2 else 1)
-                        }
-                        SettingsToggle("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
-                            s = s.copy(poissonBoundary = if (d) 1 else 0)
-                        }
-                        SettingsNumber("Bounding padding scale (1.05-2.0)", s.poissonScale) { v ->
-                            s = s.copy(poissonScale = v.coerceIn(1.05f, 2.0f))
-                        }
-                        SettingsNumber("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f) { v ->
-                            s = s.copy(poissonHoleFillRatio = (v / 100f).coerceIn(0f, 0.05f))
-                        }
-                        SettingsNumber("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f) { v ->
-                            s = s.copy(poissonIslandRatio = (v / 100f).coerceIn(0f, 0.10f))
                         }
                     }
-                    if (showSplat) {
-                        Text("Cross3DGS training (Vulkan)", style = MaterialTheme.typography.titleSmall)
-                        SettingsNumber("Steps", s.trainSteps.toFloat()) { v -> s = s.copy(trainSteps = v.toInt().coerceIn(100, 100000)) }
-                        SettingsNumber("Max splats", s.maxSplats.toFloat()) { v -> s = s.copy(maxSplats = v.toInt().coerceIn(1000, 2_000_000)) }
-                        SettingsNumber("Max resolution", s.maxResolution.toFloat()) { v -> s = s.copy(maxResolution = v.toInt().coerceIn(128, 2048)) }
-                        SettingsNumber("SH degree (0-3)", s.shDegree.toFloat()) { v -> s = s.copy(shDegree = v.toInt().coerceIn(0, 3)) }
-                        SettingsToggle("Use U2Net masks (black bg)", s.useMasks) { v -> s = s.copy(useMasks = v) }
-                        SettingsToggle("MCMC densification", s.densityStrategy != "fixed") { v ->
-                            s = s.copy(densityStrategy = if (v) "mcmc" else "fixed")
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showAdvanced = !showAdvanced },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (showAdvanced) "▾ Hide Advanced Parameters" else "▸ Advanced Pipeline Parameters")
+                    }
+
+                    if (showAdvanced) {
+                        if (showFusion) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("Screened Poisson Solver", style = MaterialTheme.typography.titleSmall)
+                            SettingsNumber("Fusion voxel (mm)", s.fusionVoxelMm) { v ->
+                                s = s.copy(fusionVoxelMm = v.coerceIn(0.4f, 6.0f))
+                            }
+                            SettingsNumber("Poisson max depth (5-12)", s.poissonMaxDepth.toFloat()) { v ->
+                                s = s.copy(poissonMaxDepth = v.toInt().coerceIn(5, 12))
+                            }
+                            SettingsNumber("Density trim (0=solid .. 1.0)", s.poissonTrimLevel) { v ->
+                                s = s.copy(poissonTrimLevel = v.coerceIn(0f, 1f))
+                            }
+                            SettingsNumber("Smoothness (samples/node 1-40)", s.poissonSamplesPerNode) { v ->
+                                s = s.copy(poissonSamplesPerNode = v.coerceIn(1f, 40f))
+                            }
+                            SettingsNumber("Point fidelity (weight 0-16)", s.poissonPointWeight) { v ->
+                                s = s.copy(poissonPointWeight = v.coerceIn(0f, 16f))
+                            }
+                            SettingsToggle("Quadratic B-spline (smoother, slower)", s.poissonDegree >= 2) { q ->
+                                s = s.copy(poissonDegree = if (q) 2 else 1)
+                            }
+                            SettingsToggle("Dirichlet boundary (tight closed shell)", s.poissonBoundary == 1) { d ->
+                                s = s.copy(poissonBoundary = if (d) 1 else 0)
+                            }
+                            SettingsNumber("Bounding padding scale (1.05-2.0)", s.poissonScale) { v ->
+                                s = s.copy(poissonScale = v.coerceIn(1.05f, 2.0f))
+                            }
+                            SettingsNumber("Hole fill ratio % (0-5)", s.poissonHoleFillRatio * 100f) { v ->
+                                s = s.copy(poissonHoleFillRatio = (v / 100f).coerceIn(0f, 0.05f))
+                            }
+                            SettingsNumber("Island prune ratio % (0-10)", s.poissonIslandRatio * 100f) { v ->
+                                s = s.copy(poissonIslandRatio = (v / 100f).coerceIn(0f, 0.10f))
+                            }
                         }
-                        SettingsToggle("EGSplat evidence pruning + fixed polish", s.egsplatEvidenceGuided) { v ->
-                            s = s.copy(egsplatEvidenceGuided = v)
+                        if (activeKind != ScanKind.LASER_ONLY) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("SfM & Dense MVS (Parallax)", style = MaterialTheme.typography.titleSmall)
+                            SettingsNumber("Feature side", s.sfmFeatureSide.toFloat()) { v -> s = s.copy(sfmFeatureSide = v.toInt().coerceAtLeast(256)) }
+                            SettingsNumber("Max features", s.sfmMaxFeatures.toFloat()) { v -> s = s.copy(sfmMaxFeatures = v.toInt().coerceAtLeast(100)) }
+                            SettingsNumber("Match window", s.sfmMatchWindow.toFloat()) { v -> s = s.copy(sfmMatchWindow = v.toInt().coerceIn(1, 50)) }
+                            SettingsNumber("Ratio test", s.sfmRatio) { v -> s = s.copy(sfmRatio = v) }
+                            SettingsNumber("Max reproj (px)", s.sfmMaxReproj) { v -> s = s.copy(sfmMaxReproj = v) }
+                            SettingsNumber("Min tri angle", s.sfmMinTriAngle) { v -> s = s.copy(sfmMinTriAngle = v) }
+                            SettingsToggle("Dense stereo", s.sfmDense) { v -> s = s.copy(sfmDense = v) }
+                            SettingsNumber("Dense side", s.sfmDenseMaxSide.toFloat()) { v -> s = s.copy(sfmDenseMaxSide = v.toInt().coerceAtLeast(256)) }
+                            SettingsNumber("Dense images", s.sfmDenseMaxImages.toFloat()) { v -> s = s.copy(sfmDenseMaxImages = v.toInt().coerceIn(1, 200)) }
+                            SettingsToggle("Rolling shutter", s.sfmRollingShutter) { v -> s = s.copy(sfmRollingShutter = v) }
+                            SettingsNumber("Marker (mm)", s.sfmMarkerMm) { v -> s = s.copy(sfmMarkerMm = v) }
                         }
-                        SettingsNumber("SSIM weight", s.ssimWeight) { v -> s = s.copy(ssimWeight = v.coerceIn(0f, 1f)) }
-                        SettingsNumber("MCMC clone offset", s.mcmcCloneOffset) { v -> s = s.copy(mcmcCloneOffset = v.coerceIn(0.05f, 2f)) }
-                        SettingsNumber("MCMC grad sampling", s.mcmcGradientSampling) { v -> s = s.copy(mcmcGradientSampling = v.coerceIn(0.1f, 5f)) }
+                        if (showSplat) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("Cross3DGS Training (Vulkan)", style = MaterialTheme.typography.titleSmall)
+                            SettingsNumber("Steps", s.trainSteps.toFloat()) { v -> s = s.copy(trainSteps = v.toInt().coerceIn(100, 100000)) }
+                            SettingsNumber("Max splats", s.maxSplats.toFloat()) { v -> s = s.copy(maxSplats = v.toInt().coerceIn(1000, 2_000_000)) }
+                            SettingsNumber("Max resolution", s.maxResolution.toFloat()) { v -> s = s.copy(maxResolution = v.toInt().coerceIn(128, 2048)) }
+                            SettingsNumber("SH degree (0-3)", s.shDegree.toFloat()) { v -> s = s.copy(shDegree = v.toInt().coerceIn(0, 3)) }
+                            SettingsToggle("MCMC densification", s.densityStrategy != "fixed") { v ->
+                                s = s.copy(densityStrategy = if (v) "mcmc" else "fixed")
+                            }
+                            SettingsToggle("EGSplat evidence pruning + fixed polish", s.egsplatEvidenceGuided) { v ->
+                                s = s.copy(egsplatEvidenceGuided = v)
+                            }
+                            SettingsNumber("SSIM weight", s.ssimWeight) { v -> s = s.copy(ssimWeight = v.coerceIn(0f, 1f)) }
+                            SettingsNumber("MCMC clone offset", s.mcmcCloneOffset) { v -> s = s.copy(mcmcCloneOffset = v.coerceIn(0.05f, 2f)) }
+                            SettingsNumber("MCMC grad sampling", s.mcmcGradientSampling) { v -> s = s.copy(mcmcGradientSampling = v.coerceIn(0.1f, 5f)) }
+                        }
+                        if (activeKind != ScanKind.LASER_ONLY) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("Legacy Masking (U2Net NPU / GrabCut)", style = MaterialTheme.typography.titleSmall)
+                            SettingsToggle("Use U2Net masks (manual sessions)", s.useMasks) { v -> s = s.copy(useMasks = v) }
+                            SettingsToggle("Flip TTA", s.maskTta) { v -> s = s.copy(maskTta = v) }
+                            SettingsToggle("Two-pass crop", s.maskTwoPass) { v -> s = s.copy(maskTwoPass = v) }
+                            SettingsNumber("Crop margin", s.maskCropMargin) { v -> s = s.copy(maskCropMargin = v.coerceIn(1f, 3f)) }
+                            SettingsNumber("Mask threshold", s.maskThreshold) { v -> s = s.copy(maskThreshold = v.coerceIn(0.2f, 0.9f)) }
+                            SettingsNumber("Guided radius", s.maskGuidedRadius.toFloat()) { v -> s = s.copy(maskGuidedRadius = v.toInt().coerceIn(1, 20)) }
+                            SettingsNumber("Close px", s.maskClosePx.toFloat()) { v -> s = s.copy(maskClosePx = v.toInt().coerceIn(0, 9)) }
+                        }
                     }
                 }
             },

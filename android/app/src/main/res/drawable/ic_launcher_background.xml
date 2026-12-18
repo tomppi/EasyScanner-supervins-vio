@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep obsidian-indigo base gradient -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="96"
+                android:endY="104"
+                android:startX="12"
+                android:startY="4"
+                android:type="linear">
+                <item android:color="#19203A" android:offset="0.0" />
+                <item android:color="#0E1220" android:offset="0.52" />
+                <item android:color="#080A10" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft ambient indigo glow behind the 3D subject -->
+    <path android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="50"
+                android:gradientRadius="42"
+                android:type="radial">
+                <item android:color="#4D6366F1" android:offset="0.0" />
+                <item android:color="#1A38BDF8" android:offset="0.55" />
+                <item android:color="#000B0D12" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle emerald ambient glow along the laser horizon -->
+    <path android:pathData="M54,59m-36,0a36,16 0,1 1,72 0a36,16 0,1 1,-72 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="59"
+                android:gradientRadius="36"
+                android:type="radial">
+                <item android:color="#3010B981" android:offset="0.0" />
+                <item android:color="#0010B981" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

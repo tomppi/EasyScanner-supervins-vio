@@ -156,6 +156,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var pendingOffered = false
 
     private val expert get() = settings?.expertMode == true
+    private val proHud get() = settings?.proHudEnabled == true || expert
+    private lateinit var thermalMonitor: DeviceThermalMonitor
+    private var lastPreScanStripStyleKey: String? = null
+    private var lastTopDistStyleKey: String? = null
+    private var cachedDiodeMtime: Long = -1L
+    private var cachedDiodeMm: Double = Double.NaN
+    private var lastCalibWorkflowUiKey: String? = null
 
     // on a grant the activity resumes next, and onResume opens the camera
     private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -251,6 +258,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 Log.i(TAG, "Normalized calibration intrinsics to 960x720: $migrated")
             }
         }
+        thermalMonitor = DeviceThermalMonitor(applicationContext)
         processor = FrameProcessor(filesDir.absolutePath, this)
         syncTrackRoiQuotaToPipeline()
         if (kFocusDiopters.isFinite() && kFocusDiopters > 0.01) {
@@ -418,12 +426,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // VIO starts once in startCamera() after stereoRig & settings are finalized (avoids 3x cold-start churn).
 
         b.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        b.libraryButton.setOnClickListener {
-            val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.SplatLibraryActivity")
-            runCatching { startActivity(intent) }.onFailure {
-                startActivity(Intent(this, LibraryActivity::class.java))
-            }
-        }
+        b.libraryButton.setOnClickListener { openScansLibrary() }
         b.zuptToggleButton.setOnClickListener { toggleZuptEnabled() }
         b.zuptToggleButton.setOnLongClickListener {
             showZuptCalibrationDialog()
@@ -626,14 +629,530 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
+    private fun openScansLibrary() {
+        val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.SplatLibraryActivity")
+        runCatching { startActivity(intent) }.onFailure {
+            startActivity(Intent(this, LibraryActivity::class.java))
+        }
+    }
+
+    private fun activeCleanToolsCount(): Int {
+        var n = 0
+        if (::processor.isInitialized && (processor.targetTracker.isLocked || autoBoxStage != AutoBoxStage.IDLE)) n++
+        if (::tagTracker.isInitialized && tagTracker.enabled) n++
+        if (::liveMesh.isInitialized && liveMesh.active) n++
+        if (dualCamEnabled) n++
+        if (settings?.focusMode != AppSettings.FocusMode.LIVE_LASER_AF) n++
+        return n
+    }
+
+    private var cachedCalibGradesKey: Long = -1L
+    private var cachedWideAssess: CalibrationQuality.Assessment? = null
+    private var cachedStereoAssess: CalibrationQuality.Assessment? = null
+    private var cachedCurveAssess: CalibrationQuality.Assessment? = null
+
+    private fun readCalibGradesCached(): Triple<CalibrationQuality.Assessment?, CalibrationQuality.Assessment?, CalibrationQuality.Assessment?> {
+        val fWide = File(filesDir, "live_intrinsics.json")
+        val fUw = File(filesDir, "live_intrinsics_uw.json")
+        val fStereo = File(filesDir, "stereo_extrinsics.json")
+        val fCurve = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
+        val key = (fWide.lastModified() * 31L) xor (fUw.lastModified() * 17L) xor (fStereo.lastModified() * 13L) xor fCurve.lastModified()
+        if (key == cachedCalibGradesKey) {
+            return Triple(cachedWideAssess, cachedStereoAssess, cachedCurveAssess)
+        }
+        cachedCalibGradesKey = key
+        val wideJson = if (fWide.isFile) runCatching { JSONObject(fWide.readText()) }.getOrNull() else null
+        val uwJson = if (fUw.isFile) runCatching { JSONObject(fUw.readText()) }.getOrNull() else null
+        val stereoJson = if (fStereo.isFile) runCatching { JSONObject(fStereo.readText()) }.getOrNull() else null
+        val widePrior = info?.guess?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) }
+        val factoryB = stereoRig?.takeIf { it.hasFactoryBaseline }?.factoryBaselineMeters
+        cachedWideAssess = if (wideJson != null && wideJson.optBoolean("calibrated")) {
+            CalibrationQuality.assessIntrinsicsJson(wideJson, isUltrawide = false, priorFx960 = widePrior)
+        } else null
+        cachedStereoAssess = stereoJson?.let {
+            CalibrationQuality.assessStereoJson(it, factoryBaselineMeters = factoryB, uwJson = uwJson)
+        }
+        cachedCurveAssess = if (::processor.isInitialized) {
+            CalibrationQuality.assessFocusCurve(processor.focusIntrinsicsModel, baseWideAssessment = cachedWideAssess)
+        } else null
+        return Triple(cachedWideAssess, cachedStereoAssess, cachedCurveAssess)
+    }
+
+    private fun readDiodeOffsetCached(): Double {
+        val f = File(filesDir, "laser_diode_offset.json")
+        if (!f.isFile) {
+            cachedDiodeMtime = -1L
+            cachedDiodeMm = Double.NaN
+            return Double.NaN
+        }
+        val mt = f.lastModified()
+        if (mt == cachedDiodeMtime) return cachedDiodeMm
+        cachedDiodeMtime = mt
+        cachedDiodeMm = DiodeOffsetEstimator().loadFromFile(f)
+        return cachedDiodeMm
+    }
+
+    private fun useCleanCameraDock(): Boolean =
+        !proHud && !expert &&
+            (readiness.isCalibStep(wizard.step) || wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY || wizard.step == Step.SPLAT)
+
+    private fun applyCleanChromeVisibility() {
+        if (!::b.isInitialized) return
+        val pro = proHud
+        b.overlay.compactAfBadge = !pro
+        b.overlay.cleanHudMode = !pro
+        b.topBar.visibility = if (pro) View.VISIBLE else View.GONE
+        b.cleanTopBar.visibility = if (pro) View.GONE else View.VISIBLE
+        if (pro) {
+            val proVis = View.VISIBLE
+            b.dualCamButton.visibility = proVis
+            b.gpuClockButton.visibility = proVis
+            b.zuptToggleButton.visibility = proVis
+            b.trackRoiButton.visibility = proVis
+            b.vioPointsButton.visibility = proVis
+            b.hudToggleButton.visibility = proVis
+            b.libraryButton.visibility = View.VISIBLE
+            b.stepTitle.visibility = View.VISIBLE
+            b.cleanDock.visibility = View.GONE
+            b.panel.visibility = View.VISIBLE
+            b.cleanSmartCue.visibility = View.GONE
+            b.cleanCalibHealthCard.visibility = View.GONE
+            b.hud.gravity = Gravity.START
+        } else {
+            val useDock = useCleanCameraDock()
+            val isCalib = readiness.isCalibStep(wizard.step)
+            val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
+            val calibRunning = fullRigCalibActive || focusCurveActive || calibActive || planeActive
+            b.cleanDock.visibility = if (useDock) View.VISIBLE else View.GONE
+            b.panel.visibility = if (useDock) View.GONE else View.VISIBLE
+            b.cleanCalibHealthCard.visibility = if (useDock && isCalib && !calibRunning && !liveMeshOn) View.VISIBLE else View.GONE
+            b.cleanSmartCue.visibility = if (useDock && !liveMeshOn && (!isCalib || calibRunning)) View.VISIBLE else View.GONE
+            val onIdleScanOrSplat = useDock && !isCalib && photoDir == null && splatSession == null && !calibRunning
+            b.cleanLibraryBtn.visibility = if (onIdleScanOrSplat) View.GONE else View.VISIBLE
+            b.stepTitle.visibility = View.VISIBLE
+            b.hud.gravity = Gravity.CENTER_HORIZONTAL
+            syncCleanModeTabs()
+        }
+        syncTorchUi()
+    }
+
+    private fun syncCleanModeTabs() {
+        if (!::b.isInitialized) return
+        val dp = resources.displayMetrics.density
+        val rd = currentReadiness()
+        val isCalib = rd.isCalibStep(wizard.step)
+        val isScan = wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY
+        val isSplat = wizard.step == Step.SPLAT
+        val activeBg = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(0x22FFFFFF)
+        }
+        b.cleanModeCalib.setIfChanged(if (rd.done(Step.CALIBRATE)) "✓ Calibrate" else "Calibrate")
+        b.cleanModeCalib.setTextColor(
+            when {
+                isCalib -> Color.WHITE
+                rd.done(Step.CALIBRATE) -> 0xFF4ADE80.toInt()
+                else -> 0xFF94A3B8.toInt()
+            },
+        )
+        b.cleanModeCalib.setTypeface(null, if (isCalib) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        b.cleanModeCalib.background = if (isCalib) activeBg else null
+
+        b.cleanModeScan.setIfChanged("Scan")
+        b.cleanModeScan.setTextColor(if (isScan) Color.WHITE else 0xFF94A3B8.toInt())
+        b.cleanModeScan.setTypeface(null, if (isScan) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        b.cleanModeScan.background = if (isScan) activeBg else null
+
+        b.cleanModeSplat.setIfChanged("Splat")
+        b.cleanModeSplat.setTextColor(if (isSplat) Color.WHITE else 0xFF94A3B8.toInt())
+        b.cleanModeSplat.setTypeface(null, if (isSplat) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        b.cleanModeSplat.background = if (isSplat) activeBg else null
+    }
+
+    private fun showQuickToolsDialog() {
+        val dp = resources.displayMetrics.density
+        fun px(v: Float) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, r: Float = 14f, sw: Float = 1f) =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
+            }
+
+        val dialog = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF11151F.toInt())
+                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+            }
+            setPadding(px(16f), px(10f), px(16f), px(20f))
+        }
+
+        // Top drag handle pill
+        val handle = View(this).apply {
+            background = rounded(0x40FFFFFF, r = 99f)
+            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(12f)
+            }
+        }
+        root.addView(handle)
+
+        // Header: Quick Tools + Done pill
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = px(14f) }
+        }
+        val titleTv = TextView(this).apply {
+            text = "Quick Tools"
+            textSize = 16f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val doneBtn = TextView(this).apply {
+            text = "Done"
+            textSize = 12.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFFE2E8F0.toInt())
+            background = rounded(0x1EFFFFFF, r = 999f)
+            setPadding(px(14f), px(6f), px(14f), px(6f))
+            setOnClickListener { dialog.dismiss() }
+        }
+        header.addView(titleTv)
+        header.addView(doneBtn)
+        root.addView(header)
+
+        val gridContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(gridContainer)
+
+        val footerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(2f), px(12f), px(2f), px(2f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = px(10f) }
+        }
+        root.addView(footerContainer)
+
+        data class ToolTile(
+            val title: String,
+            val subtitle: String,
+            val badge: String,
+            val active: Boolean,
+            val accent: Int = 0xFF38BDF8.toInt(),
+            val dismissAfter: Boolean = false,
+            val onClick: () -> Unit,
+        )
+
+        lateinit var populate: () -> Unit
+        populate = {
+            gridContainer.removeAllViews()
+            footerContainer.removeAllViews()
+            val st = settings ?: AppSettings.load(this)
+            val boxActive = ::processor.isInitialized && (processor.targetTracker.isLocked || autoBoxStage != AutoBoxStage.IDLE)
+            val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
+            val tiles = ArrayList<ToolTile>()
+
+            tiles += ToolTile(
+                title = "3D Object Box",
+                subtitle = if (boxActive) "Tap to clear box" else "2-angle crop",
+                badge = if (boxActive) "ON" else "OFF",
+                active = boxActive,
+                accent = 0xFF34D399.toInt(),
+                dismissAfter = !boxActive,
+            ) {
+                if (boxActive) {
+                    if (autoBoxStage != AutoBoxStage.IDLE) cancelPendingAutoBox(updateUi = true)
+                    else clearTrackedTarget()
+                } else {
+                    onAutoBoxPressed()
+                }
+            }
+
+            tiles += ToolTile(
+                title = "12mm Tags",
+                subtitle = if (tagTracker.enabled) tagTracker.mode.label else "VIO + stickers",
+                badge = if (tagTracker.enabled) "ON" else "OFF",
+                active = tagTracker.enabled,
+                accent = 0xFF34D399.toInt(),
+                dismissAfter = true,
+            ) { showTagModeDialog() }
+
+            tiles += ToolTile(
+                title = "Focus & Range",
+                subtitle = st.focusMode.label,
+                badge = "Edit",
+                active = st.focusMode != AppSettings.FocusMode.LIVE_LASER_AF,
+                accent = 0xFF38BDF8.toInt(),
+                dismissAfter = true,
+            ) { showRangeDialog() }
+
+            tiles += ToolTile(
+                title = "Live Mesh",
+                subtitle = "Experimental",
+                badge = if (liveMeshOn) "ON" else "OFF",
+                active = liveMeshOn,
+                accent = 0xFF818CF8.toInt(),
+                dismissAfter = true,
+            ) {
+                if (liveMeshOn) stopLiveMesh() else startLiveMesh()
+            }
+
+            tiles += ToolTile(
+                title = "Dual Preview",
+                subtitle = "Wide + UW feed",
+                badge = if (dualCamEnabled) "ON" else "OFF",
+                active = dualCamEnabled,
+                accent = 0xFF38BDF8.toInt(),
+            ) { toggleDualCamPreview() }
+
+            tiles += ToolTile(
+                title = "Pro HUD",
+                subtitle = "Extra pills & logs",
+                badge = if (proHud) "ON" else "OFF",
+                active = proHud,
+                accent = 0xFFF59E0B.toInt(),
+                dismissAfter = true,
+            ) {
+                val next = !proHud
+                prefs().edit().putBoolean("pro_hud_enabled", next).apply()
+                applySettingsLive()
+                renderWizard()
+            }
+
+            tiles += ToolTile(
+                title = "VIO Points",
+                subtitle = "3D memory overlay",
+                badge = if (vioPointsOverlayEnabled) "ON" else "OFF",
+                active = vioPointsOverlayEnabled,
+                accent = 0xFF2DD4BF.toInt(),
+            ) { toggleVioPointsOverlay() }
+
+            tiles += ToolTile(
+                title = "ZUPT Drift",
+                subtitle = "Hold-still lock",
+                badge = if (cachedZuptEnabled) "ON" else "OFF",
+                active = cachedZuptEnabled,
+                accent = 0xFF34D399.toInt(),
+            ) { toggleZuptEnabled() }
+
+            if (photoDir != null) {
+                tiles += ToolTile(
+                    title = "3D Preview",
+                    subtitle = "Live coverage",
+                    badge = if (fusionPreviewExpanded) "FULL" else "PiP",
+                    active = fusionPreviewExpanded,
+                    accent = 0xFF38BDF8.toInt(),
+                    dismissAfter = true,
+                ) { toggleFusionPreviewExpanded() }
+            }
+            if (splatSession != null && splatSession?.paused == false && splatLockPhotometryPref()) {
+                tiles += ToolTile(
+                    title = "Re-meter AE",
+                    subtitle = "Lock exposure",
+                    badge = "Tap",
+                    active = false,
+                    accent = 0xFFF59E0B.toInt(),
+                    dismissAfter = true,
+                ) { remeterActiveSplatPhotometry() }
+            }
+
+            val gap = px(8f)
+            var idx = 0
+            while (idx < tiles.size) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { if (idx > 0) topMargin = gap }
+                }
+                for (colIdx in 0..1) {
+                    val t = tiles.getOrNull(idx + colIdx)
+                    if (t == null) {
+                        row.addView(View(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = gap / 2 }
+                        })
+                        continue
+                    }
+                    val fillCol = if (t.active) 0xFF172438.toInt() else 0xFF181D29.toInt()
+                    val strokeCol = if (t.active) t.accent else 0x1FFFFFFF
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = rounded(fillCol, strokeCol, r = 14f, sw = if (t.active) 1.3f else 1f)
+                        setPadding(px(12f), px(11f), px(11f), px(11f))
+                        isClickable = true
+                        isFocusable = true
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                            if (colIdx == 0) marginEnd = gap / 2 else marginStart = gap / 2
+                        }
+                        setOnClickListener {
+                            t.onClick()
+                            if (t.dismissAfter) {
+                                dialog.dismiss()
+                            } else {
+                                populate()
+                                renderWizard()
+                            }
+                        }
+                    }
+                    val textCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    textCol.addView(TextView(this).apply {
+                        text = t.title
+                        textSize = 13f
+                        setTypeface(null, android.graphics.Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        maxLines = 1
+                    })
+                    textCol.addView(TextView(this).apply {
+                        text = t.subtitle
+                        textSize = 11f
+                        setTextColor(0xFF94A3B8.toInt())
+                        maxLines = 1
+                    })
+                    val badgeTv = TextView(this).apply {
+                        text = t.badge
+                        textSize = 11f
+                        setTypeface(null, android.graphics.Typeface.BOLD)
+                        setTextColor(if (t.active) t.accent else 0xFF94A3B8.toInt())
+                        setPadding(px(6f), px(2f), 0, px(2f))
+                    }
+                    card.addView(textCol)
+                    card.addView(badgeTv)
+                    row.addView(card)
+                }
+                gridContainer.addView(row)
+                idx += 2
+            }
+
+            val clipTxt = if (st.laserMaxDepthCm < 110) "Wall Clip: ≤ ${st.laserMaxDepthCm} cm" else "Wall Clip: Full range"
+            footerContainer.addView(TextView(this).apply {
+                text = clipTxt
+                textSize = 12f
+                setTextColor(0xFF94A3B8.toInt())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    dialog.dismiss()
+                    showRangeDialog()
+                }
+            })
+            footerContainer.addView(TextView(this).apply {
+                text = "Calibration Hub ▸"
+                textSize = 12.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFF38BDF8.toInt())
+                setOnClickListener {
+                    dialog.dismiss()
+                    startActivity(Intent(this@MainActivity, CalibrationActivity::class.java))
+                }
+            })
+        }
+
+        populate()
+        dialog.setContentView(root)
+        dialog.show()
+        // Transparent outer bottom-sheet container so our 24dp top rounded corners render cleanly.
+        (root.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
+    }
+
     private fun initDualCamAndHudUi() {
         dualCamEnabled = prefs().getBoolean(PREF_DUAL_CAM_PREVIEW, false)
-        hudCompact = prefs().getBoolean(PREF_HUD_COMPACT, false)
+        hudCompact = prefs().getBoolean(PREF_HUD_COMPACT, true)
         uwPreviewRenderer.onFrameRendered = { bmp, stats ->
             onUwPreviewFrame(bmp, stats)
         }
         b.dualCamButton.setOnClickListener { toggleDualCamPreview() }
         b.torchButton.setOnClickListener { toggleTorch() }
+        b.cleanDistPill.setOnClickListener { showRangeDialog() }
+        b.cleanTorchBtn.setOnClickListener { toggleTorch() }
+        b.cleanLibraryBtn.setOnClickListener { openScansLibrary() }
+        b.cleanSettingsBtn.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        b.cleanUsbLaserPill.setOnClickListener { usbLaserSwitch?.toggle() }
+        b.cleanUsbLaserPill.setOnLongClickListener {
+            b.usbLaserButton.performLongClick()
+            true
+        }
+        b.cleanSubLaserOnly.setOnClickListener {
+            if (preScanVioActive || vio?.tracking == true) showPreScanVioDialog()
+        }
+        b.cleanSubMapPhotos.setOnClickListener { onPreScanVioButtonClick() }
+        b.cleanMappingStatusPill.setOnClickListener { onPreScanVioButtonClick() }
+        b.cleanMappingActionChip.setOnClickListener { onPreScanVioButtonClick() }
+        b.cleanMappingStatusPill.setOnLongClickListener { showPreScanVioDialog(); true }
+        b.cleanMappingActionChip.setOnLongClickListener { showPreScanVioDialog(); true }
+        b.cleanSplatInfoPill.setOnClickListener { showSplatCaptureSetupDialog() }
+        b.cleanScansBtn.setOnClickListener { openScansLibrary() }
+        b.cleanToolsBtn.setOnClickListener { showQuickToolsDialog() }
+        b.cleanShutterBtn.setOnClickListener {
+            if (wizard.step == Step.SPLAT) toggleSplatCapture() else toggleScan(laserOnly = true)
+        }
+        b.cleanDiscardBtn.setOnClickListener {
+            if (wizard.step == Step.SPLAT) discardSplatScan() else discardScan()
+        }
+        b.cleanFinishBtn.setOnClickListener {
+            if (wizard.step == Step.SPLAT) finishSplatScan() else finishLaserOnlyScan()
+        }
+        b.cleanSnapBtn.setOnClickListener { snapSplatPhoto() }
+        b.cleanPauseBtn.setOnClickListener {
+            if (wizard.step == Step.SPLAT) toggleSplatCapture() else toggleScan(laserOnly = true)
+        }
+        b.cleanModeCalib.setOnClickListener { openStep(Step.CALIBRATE) }
+        b.cleanModeScan.setOnClickListener { openStep(Step.FUSION) }
+        b.cleanModeSplat.setOnClickListener { openStep(Step.SPLAT) }
+        b.cleanCalibHubLink.setOnClickListener { startActivity(Intent(this, CalibrationActivity::class.java)) }
+        b.cleanCalibFocusRow.setOnClickListener { showRangeDialog() }
+        b.cleanCalibBoardFree.setOnClickListener {
+            if (!focusCurveActive && !fullRigCalibActive) {
+                AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_FREE)
+                settings = AppSettings.load(this)
+                syncTrackRoiQuotaToPipeline()
+                if (calibActive) processor.command(Cmd.CALIB_STOP)
+                if (planeActive) processor.command(Cmd.PLANE_STOP)
+                syncSplatCameraMode()
+                renderWizard()
+            }
+        }
+        b.cleanCalibBoardGuided.setOnClickListener {
+            if (!focusCurveActive && !fullRigCalibActive) {
+                AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
+                settings = AppSettings.load(this)
+                syncTrackRoiQuotaToPipeline()
+                syncSplatCameraMode()
+                renderWizard()
+            }
+        }
+        listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4).forEachIndexed { i, tv ->
+            tv.setOnClickListener { onAction(i) }
+        }
+        b.topDistPill.setOnClickListener { showRangeDialog() }
+        b.fusionPreScanStatusPill.setOnClickListener { onPreScanVioButtonClick() }
+        b.fusionPreScanActionPill.setOnClickListener { onPreScanVioButtonClick() }
+        b.fusionPreScanStatusPill.setOnLongClickListener {
+            showPreScanVioDialog()
+            true
+        }
+        b.fusionPreScanActionPill.setOnLongClickListener {
+            showPreScanVioDialog()
+            true
+        }
         syncTorchUi()
         b.uwPreviewFrame.setOnClickListener {
             val st = lastUwPreviewStats
@@ -659,11 +1178,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.hudToggleButton.setOnClickListener { toggleHudCompact(userInitiated = true) }
         b.hud.setOnClickListener { toggleHudCompact(userInitiated = true) }
-        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, true)
+        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
         b.gpuClockButton.setOnClickListener { toggleGpuClockLock() }
         syncGpuClockButtonUi(gpuClockLocker.snapshot)
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
+        applyCleanChromeVisibility()
     }
 
     private data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
@@ -732,9 +1252,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 setStroke((1.3f * dp).toInt().coerceAtLeast(1), 0xFFFBBF24.toInt())
             } else {
                 setColor(0xCC1E293B.toInt())
-                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF475569.toInt())
             }
         }
+        b.cleanTorchBtn.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            if (on) {
+                setColor(0xD978350F.toInt())
+                setStroke((1.5f * dp).toInt().coerceAtLeast(1), 0xFFFBBF24.toInt())
+            } else {
+                setColor(0xA6111622.toInt())
+                setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0x2EFFFFFF)
+            }
+        }
+        b.cleanTorchBtn.setColorFilter(if (on) 0xFFFEF3C7.toInt() else 0xFFE2E8F0.toInt())
     }
 
     private fun toggleDualCamPreview() {
@@ -913,11 +1444,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         vio?.applyZuptConfig(zuptCfg)
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
+        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
+        if (prefGpuLock != gpuMaxLockEnabled) {
+            gpuMaxLockEnabled = prefGpuLock
+            if (!gpuMaxLockEnabled) gpuClockLocker.release(shutdown = false)
+        }
         if (gpuMaxLockEnabled) {
             gpuClockLocker.acquire()
         } else {
             syncGpuClockButtonUi()
         }
+        applyCleanChromeVisibility()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
         } else if (viewfinderFreeze.canStartCamera()) {
@@ -1765,9 +2302,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val btn = b.usbLaserButton
         if (st == UsbLaserSwitch.State.DISCONNECTED) {
             btn.visibility = View.GONE
+            b.cleanUsbLaserPill.visibility = View.GONE
             return
         }
         btn.visibility = View.VISIBLE
+        b.cleanUsbLaserPill.visibility = View.VISIBLE
         val dp = resources.displayMetrics.density
         val bg = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
@@ -1800,6 +2339,45 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             UsbLaserSwitch.State.NEEDS_PERMISSION -> "LASER: USB"
             UsbLaserSwitch.State.DISCONNECTED -> "LASER: OFF"
         }
+        b.cleanUsbLaserPill.text = when (st) {
+            UsbLaserSwitch.State.ON -> "⚡ Laser ON"
+            UsbLaserSwitch.State.OFF -> "⚡ Laser OFF"
+            UsbLaserSwitch.State.CONNECTING -> "⚡ Laser…"
+            UsbLaserSwitch.State.NEEDS_PERMISSION -> "⚡ USB"
+            UsbLaserSwitch.State.DISCONNECTED -> ""
+        }
+        b.cleanUsbLaserPill.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            when (st) {
+                UsbLaserSwitch.State.ON -> {
+                    setColor(0xCC064E3B.toInt())
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF34D399.toInt())
+                }
+                UsbLaserSwitch.State.OFF -> {
+                    setColor(0xA6111622.toInt())
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0x2EFFFFFF)
+                }
+                UsbLaserSwitch.State.CONNECTING -> {
+                    setColor(0xCC0C4A6E.toInt())
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFF38BDF8.toInt())
+                }
+                UsbLaserSwitch.State.NEEDS_PERMISSION -> {
+                    setColor(0xCC78350F.toInt())
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFFFACC15.toInt())
+                }
+                UsbLaserSwitch.State.DISCONNECTED -> Unit
+            }
+        }
+        b.cleanUsbLaserPill.setTextColor(
+            when (st) {
+                UsbLaserSwitch.State.ON -> 0xFFA7F3D0.toInt()
+                UsbLaserSwitch.State.OFF -> 0xFF94A3B8.toInt()
+                UsbLaserSwitch.State.CONNECTING -> 0xFFE0F2FE.toInt()
+                UsbLaserSwitch.State.NEEDS_PERMISSION -> 0xFFFEF08A.toInt()
+                UsbLaserSwitch.State.DISCONNECTED -> 0xFF94A3B8.toInt()
+            },
+        )
         btn.setTextColor(
             when (st) {
                 UsbLaserSwitch.State.ON -> 0xFFFEE2E2.toInt()
@@ -2039,38 +2617,142 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             !readiness.isCalibStep(wizard.step) &&
             wizard.step != Step.DONE &&
             tagTracker.mode != TagTracker.Mode.TAGS_ONLY
-        b.preScanVioButton.visibility = if (canPreScan) View.VISIBLE else View.GONE
+        val pro = proHud
+        b.preScanVioButton.visibility = if (canPreScan && pro) View.VISIBLE else View.GONE
+        b.fusionPreScanStrip.visibility = View.GONE
+        val onCleanScanIdle = canPreScan && !pro &&
+            (wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY)
+        val onCleanSplatIdle = !pro && !expert && wizard.step == Step.SPLAT &&
+            splatSession == null && !liveMeshOn
+        val onCleanCalibIdle = !pro && !expert && readiness.isCalibStep(wizard.step) &&
+            !fullRigCalibActive && !focusCurveActive && !calibActive && !planeActive && !liveMeshOn
+        if (!pro) {
+            b.cleanContextRow.visibility = if (onCleanScanIdle || onCleanSplatIdle || onCleanCalibIdle) View.VISIBLE else View.GONE
+            b.cleanSplatInfoPill.visibility = if (onCleanSplatIdle) View.VISIBLE else View.GONE
+            b.cleanCalibWorkflowToggle.visibility = if (onCleanCalibIdle) View.VISIBLE else View.GONE
+            if (!onCleanScanIdle) {
+                b.cleanSubModeToggle.visibility = View.GONE
+                b.cleanMappingStatusPill.visibility = View.GONE
+            }
+        }
         if (!canPreScan) return
 
         val v = vio
         val prePhotos = preScanPhotoSession?.savedCount ?: 0
         val photoBadge = if (prePhotos > 0) " · ${prePhotos}p" else ""
-        val (styleKey, label, fillCol, strokeCol, txtCol) = when {
-            preScanBaLocking -> Quintuple("balock_busy", "LOCKING…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
-            vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
-            v != null && !v.released && v.tracking && !v.initialized ->
-                Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
-            v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
-                Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}$photoBadge", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
-            v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
-                Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}$photoBadge", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
-            v != null && !v.released && v.tracking && v.initialized ->
-                Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
-            else ->
-                Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
-        }
-        if (lastPreScanUiStyleKey != styleKey) {
-            lastPreScanUiStyleKey = styleKey
-            b.preScanVioButton.background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 6f * dp
-                setColor(fillCol)
-                setStroke((1.2f * dp).toInt().coerceAtLeast(1), strokeCol)
+        if (pro) {
+            val (styleKey, label, fillCol, strokeCol, txtCol) = when {
+                preScanBaLocking -> Quintuple("balock_busy", "LOCKING…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+                vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+                v != null && !v.released && v.tracking && !v.initialized ->
+                    Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+                v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
+                    Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}$photoBadge", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
+                v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
+                    Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}$photoBadge", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+                v != null && !v.released && v.tracking && v.initialized ->
+                    Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+                else ->
+                    Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
             }
-            b.preScanVioButton.setTextColor(txtCol)
+            if (lastPreScanUiStyleKey != styleKey) {
+                lastPreScanUiStyleKey = styleKey
+                b.preScanVioButton.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 6f * dp
+                    setColor(fillCol)
+                    setStroke((1.2f * dp).toInt().coerceAtLeast(1), strokeCol)
+                }
+                b.preScanVioButton.setTextColor(txtCol)
+            }
+            b.preScanVioButton.setIfChanged(label)
+        } else if (onCleanScanIdle) {
+            val mappingActive = preScanBaLocking || vioStarting ||
+                (v != null && !v.released && v.tracking)
+            if (!mappingActive) {
+                b.cleanSubModeToggle.visibility = View.VISIBLE
+                b.cleanMappingStatusPill.visibility = View.GONE
+                if (lastPreScanStripStyleKey != "seg_idle") {
+                    lastPreScanStripStyleKey = "seg_idle"
+                    b.cleanSubLaserOnly.background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 999f * dp
+                        setColor(0xFFF8FAFC.toInt())
+                    }
+                    b.cleanSubLaserOnly.setTextColor(0xFF0B0D12.toInt())
+                    b.cleanSubMapPhotos.background = null
+                    b.cleanSubMapPhotos.setTextColor(0xFF94A3B8.toInt())
+                }
+            } else {
+                b.cleanSubModeToggle.visibility = View.GONE
+                b.cleanMappingStatusPill.visibility = View.VISIBLE
+                val hdPart = if (prePhotos > 0) " · $prePhotos HD" else ""
+                val style = when {
+                    preScanBaLocking -> PreScanStripStyle(
+                        "balock_busy", "Locking 3D map (BA)…", "Wait…",
+                        0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
+                        0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
+                    )
+                    vioStarting -> PreScanStripStyle(
+                        "starting", "Starting VIO…", "Wait…",
+                        0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
+                        0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
+                    )
+                    v != null && !v.released && v.tracking && !v.initialized -> PreScanStripStyle(
+                        "init", "Mapping (laser OFF): move gently", "Manage",
+                        0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
+                        0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
+                    )
+                    v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked -> PreScanStripStyle(
+                        "ba_locked", "✓ 3D Map Locked · ${v.localMapLandmarks} pts$hdPart", "Manage",
+                        0xCC064E3B.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt(),
+                        0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt(),
+                    )
+                    v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 -> PreScanStripStyle(
+                        "ready_lock", "Mapping · ${v.loopAnchorCount} KFs$hdPart", "Lock Map",
+                        0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
+                        0xFFF59E0B.toInt(), 0xFFFDE68A.toInt(), 0xFF0B0D12.toInt(),
+                    )
+                    else -> PreScanStripStyle(
+                        "orbit", "Mapping · ${v?.loopAnchorCount ?: 0}/6 KFs$hdPart", "Manage",
+                        0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
+                        0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
+                    )
+                }
+                if (lastPreScanStripStyleKey != style.key) {
+                    lastPreScanStripStyleKey = style.key
+                    b.cleanMappingStatusPill.background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 999f * dp
+                        setColor(style.statusFill)
+                        setStroke((1.1f * dp).toInt().coerceAtLeast(1), style.statusStroke)
+                    }
+                    b.cleanMappingStatusText.setTextColor(style.statusTextCol)
+                    b.cleanMappingActionChip.background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 999f * dp
+                        setColor(style.actionFill)
+                        setStroke((1.0f * dp).toInt().coerceAtLeast(1), style.actionStroke)
+                    }
+                    b.cleanMappingActionChip.setTextColor(style.actionTextCol)
+                }
+                b.cleanMappingStatusText.setIfChanged(style.statusText)
+                b.cleanMappingActionChip.setIfChanged(style.actionText)
+            }
         }
-        b.preScanVioButton.setIfChanged(label)
     }
+
+    private data class PreScanStripStyle(
+        val key: String,
+        val statusText: String,
+        val actionText: String,
+        val statusFill: Int,
+        val statusStroke: Int,
+        val statusTextCol: Int,
+        val actionFill: Int,
+        val actionStroke: Int,
+        val actionTextCol: Int,
+    )
 
     private data class Quintuple<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
 
@@ -2387,44 +3069,141 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val kfs = cur.loopAnchorCount
         val loops = cur.loopClosureCount
         val prePhotos = preScanPhotoSession?.savedCount ?: 0
-        val baState = if (cur.localMapBaLocked) "✓ Globally BA-locked (zero-drift 3D jig)\n" else ""
-        val photoLine = if (prePhotos > 0) "Clean Fusion photos captured: $prePhotos (1920×1440)\n\n" else "\n"
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(if (cur.localMapBaLocked) "Pre-scan 3D map BA-locked" else "Pre-scan VIO active")
-            .setMessage(
-                "${baState}3D map: $total pts ($frozen memorized · $kfs KFs · $loops loops).\n" +
-                    "${photoLine}Laser stays OFF during Pre-Scan for clean photos & tracking; tap Start Fusion to turn laser ON and sweep."
-            )
+
+        val dp = resources.displayMetrics.density
+        fun px(v: Float) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, r: Float = 14f) =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke(px(1f).coerceAtLeast(1), stroke)
+            }
+
+        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF11151F.toInt())
+                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+            }
+            setPadding(px(18f), px(10f), px(18f), px(22f))
+        }
+        sheet.addView(View(this).apply {
+            background = rounded(0x40FFFFFF, r = 99f)
+            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(12f)
+            }
+        })
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(12f)
+            }
+        }
+        hdr.addView(TextView(this).apply {
+            text = if (cur.localMapBaLocked) "3D Map BA-Locked" else "Pre-Scan 3D Mapping"
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(TextView(this).apply {
+            text = "Close"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+            background = rounded(0x18FFFFFF, r = 999f)
+            setPadding(px(12f), px(5f), px(12f), px(5f))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(hdr)
+
+        // Stats card
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFF161B27.toInt(), if (cur.localMapBaLocked) 0x5534D399 else 0x1EFFFFFF, r = 14f)
+            setPadding(px(14f), px(12f), px(14f), px(12f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(14f)
+            }
+        }
+        val baTag = if (cur.localMapBaLocked) "✓ Globally BA-locked (zero-drift 3D jig)\n" else ""
+        val phTag = if (prePhotos > 0) " · $prePhotos HD photos" else ""
+        card.addView(TextView(this).apply {
+            text = "$baTag$total pts ($frozen mem · $kfs KFs · $loops loops$phTag)"
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(if (cur.localMapBaLocked) 0xFF6EE7B7.toInt() else Color.WHITE)
+        })
+        card.addView(TextView(this).apply {
+            text = "Laser stays OFF while mapping for clean photos & tracking. Tap Start Scan when ready to sweep."
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            setPadding(0, px(5f), 0, 0)
+        })
+        sheet.addView(card)
+
+        fun sheetBtn(label: String, fill: Int, stroke: Int, textCol: Int, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(textCol)
+            gravity = Gravity.CENTER
+            background = rounded(fill, stroke, r = 12f)
+            setPadding(px(14f), px(12f), px(14f), px(12f))
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(8f)
+            }
+            setOnClickListener {
+                dlg.dismiss()
+                onClick()
+            }
+        }
+
         if (!cur.localMapBaLocked && cur.initialized && kfs >= 6) {
-            dlg.setPositiveButton("Lock 3D map (BA)") { _, _ ->
+            sheet.addView(sheetBtn("Lock 3D Map (Global BA)", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
                 preScanVioActive = true
                 if (!vioPointsOverlayEnabled) {
                     vioPointsOverlayEnabled = true
                     trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
                 }
                 runPreScanBaLockAsync(onDone = null)
-            }
+            })
         } else {
-            dlg.setPositiveButton("Keep") { _, _ ->
+            sheet.addView(sheetBtn("Keep Mapping", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
                 preScanVioActive = true
                 if (!vioPointsOverlayEnabled) {
                     vioPointsOverlayEnabled = true
                     trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
                 }
-                if (!cur.localMapBaLocked) {
-                    ensurePreScanPhotoCaptureActive()
-                }
+                if (!cur.localMapBaLocked) ensurePreScanPhotoCaptureActive()
                 syncSplatCameraMode()
                 syncVioPointsAndPreScanUi()
                 renderWizard()
+            })
+        }
+
+        val secondaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(8f)
             }
         }
-        dlg.setNeutralButton(if (cur.localMapBaLocked) "Unlock & clear" else "Clear memory") { _, _ ->
+        val clearBtn = sheetBtn(if (cur.localMapBaLocked) "Unlock & Clear" else "Clear Memory", 0x16FFFFFF, 0x22FFFFFF, 0xFFE2E8F0.toInt()) {
             preScanVioActive = true
             clearVioMemoryForPreScan()
             renderWizard()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(6f) }
         }
-        dlg.setNegativeButton("Stop VIO") { _, _ ->
+        val stopBtn = sheetBtn("Stop VIO", 0x28F43F5E, 0x66F43F5E, 0xFFFDA4AF.toInt()) {
             preScanVioActive = false
             preScanBaLockAttemptedForPass = false
             processor.preScanVioActive = false
@@ -2433,8 +3212,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             syncSplatCameraMode()
             syncVioPointsAndPreScanUi()
             renderWizard()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(6f) }
         }
+        secondaryRow.addView(clearBtn)
+        secondaryRow.addView(stopBtn)
+        sheet.addView(secondaryRow)
+
+        dlg.setContentView(sheet)
         dlg.show()
+        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
     private fun syncZuptToggleUi(cfg: ZuptCalibration.Config = ZuptCalibration.load(filesDir)) {
@@ -5208,6 +5995,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
         splatLaserSuppressed = suppressLaser
         syncLaserStraightnessOverlay()
+        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
+        if (prefGpuLock != gpuMaxLockEnabled) {
+            gpuMaxLockEnabled = prefGpuLock
+            if (gpuMaxLockEnabled) gpuClockLocker.acquire() else gpuClockLocker.release(shutdown = false)
+            syncGpuClockButtonUi()
+        }
+        applyCleanChromeVisibility()
     }
 
     private fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
@@ -5597,26 +6391,70 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 if (has(H.PLANE_RMS)) "%.2f mm".format(f(H.PLANE_RMS)) else "-"))
             else -> {}
         }
+        val th = if (::thermalMonitor.isInitialized) thermalMonitor.sample() else null
+        val targetFpsNow = settings?.targetFps ?: 30
+        val thCompact = th?.compactTag(fps.fps, targetFpsNow).orEmpty()
+        val vNow = vio
+        val vioCompact = when {
+            ::tagTracker.isInitialized && tagTracker.enabled -> tagStatusSummary()
+            vioStarting -> "VIO…"
+            vNow == null || vNow.released -> "VIO off"
+            !vNow.tracking -> "VIO paused"
+            !vNow.initialized -> "VIO init"
+            else -> {
+                val anchors = vNow.loopAnchorCount
+                val loops = vNow.loopClosureCount
+                val lc = when {
+                    !vNow.loopClosureEnabled -> ""
+                    loops > 0 -> " LC:$loops(${anchors}VA)"
+                    anchors > 0 -> " LC:0(${anchors}VA)"
+                    else -> " LC:0"
+                }
+                val ba = if (vNow.localMapBaLocked) " BA✓" else ""
+                "VIO OK$lc$ba"
+            }
+        }
         if (hudCompact) {
             val laserCompact = when (f(H.LASER_STATE).toInt()) {
                 0 -> "laser off"
-                1 -> "laser none"
-                else -> "laser ${f(H.LASER_POINTS).toInt()}pts"
+                1 -> "laser 0"
+                else -> "${f(H.LASER_POINTS).toInt()}pts"
             }
-            val stereoCompact = if (stereoRig != null) {
-                val uwY = lastUwPreviewStats?.let { " Y=${it.meanLuma}" } ?: ""
-                val vioSrc = if (vio?.stereoVioCamera != null) "UW" else "Wide"
-                "UW=${processor.uwDeliveredFrames}$uwY VIO=$vioSrc"
+            val thSuffix = if (thCompact.isNotEmpty()) " · $thCompact" else ""
+            if (proHud) {
+                val stereoCompact = if (stereoRig != null) {
+                    val uwY = lastUwPreviewStats?.let { " Y=${it.meanLuma}" } ?: ""
+                    val vioSrc = if (vio?.stereoVioCamera != null) "UW" else "Wide"
+                    "UW=${processor.uwDeliveredFrames}$uwY VIO=$vioSrc"
+                } else {
+                    "mono"
+                }
+                b.hud.text = "%.0fx%.0f %.1ffps · %s · %s · %s%s".format(
+                    Locale.US, f(H.FRAME_W), f(H.FRAME_H), fps.fps, laserCompact, vioCompact, stereoCompact, thSuffix,
+                )
             } else {
-                "mono"
+                b.hud.text = "%.1ffps · %s · %s%s".format(
+                    Locale.US, fps.fps, laserCompact, vioCompact, thSuffix,
+                )
             }
-            val zuptCompact = if (cachedZuptEnabled) "ON" else "OFF"
-            b.hud.text = "%.0fx%.0f %.1ffps · %s · %s · ZUPT %s".format(
-                Locale.US, f(H.FRAME_W), f(H.FRAME_H), fps.fps, laserCompact, stereoCompact, zuptCompact,
-            )
         } else {
+            if (th != null && (th.tempC.isFinite() || th.thermalStatus > 0)) {
+                val thLbl = when (th.level) {
+                    DeviceThermalMonitor.Level.HOT -> "HOT (info only)"
+                    DeviceThermalMonitor.Level.WARM -> "Warm"
+                    DeviceThermalMonitor.Level.NORMAL -> "OK"
+                }
+                val tStr = if (th.tempC.isFinite()) "%.1f°C".format(Locale.US, th.tempC) else "-"
+                sb.append("\nthermal: %s (%s · st=%d) · %s".format(Locale.US, tStr, thLbl, th.thermalStatus, vioCompact))
+            }
             b.hud.text = sb
         }
+        val hudColor = when (th?.level) {
+            DeviceThermalMonitor.Level.HOT -> 0xFFF87171.toInt()
+            DeviceThermalMonitor.Level.WARM -> 0xFFFBBF24.toInt()
+            else -> 0xFFCBD5E1.toInt()
+        }
+        b.hud.setTextColor(hudColor)
         updateRangeHud(r)
 
         // every read of r is above: what follows can render, which takes a newer frame
@@ -5643,7 +6481,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val mt = File(filesDir, "live_intrinsics.json").lastModified()
                     if (mt > 0L && mt != lastIntrinsicsMtime) {
                         lastIntrinsicsMtime = mt
+                        cachedCalibGradesKey = -1L
                         processor.reloadFocusIntrinsicsModel()
+                        val wideAssess = runCatching {
+                            val j = JSONObject(File(filesDir, "live_intrinsics.json").readText())
+                            val prior = info?.guess?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) }
+                            if (j.optBoolean("calibrated")) CalibrationQuality.assessIntrinsicsJson(j, isUltrawide = false, priorFx960 = prior) else null
+                        }.getOrNull()
+                        if (wideAssess != null) {
+                            val reason = if (wideAssess.reasons.isNotEmpty()) " (${wideAssess.shortReason})" else ""
+                            val note = "Camera K [${wideAssess.grade.label}] · ${wideAssess.summary}$reason"
+                            status(note)
+                            showToast(note, Toast.LENGTH_LONG)
+                        }
                         val wasTracking = vio?.tracking == true
                         stopVio()
                         ensureVio {
@@ -5712,11 +6562,89 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Hide the Scan range card during calibration or Live Mesh; Live Mesh shows its compact red/green dot pill.
         if (liveMesh.active) {
             card.visibility = View.GONE
+            b.topDistPill.visibility = View.GONE
+            b.cleanDistPill.visibility = View.GONE
             updateLiveMeshDistanceDot(targetMm, tolCm, ev)
             return
         }
         b.liveMeshDistPill.visibility = View.GONE
         updateFusionPreviewBadge()
+        if (!proHud) {
+            // In Clean Mode, keep the top-left frosted status/distance pill ALWAYS visible on Scan/Splat/Calibrate
+            // so the floating top bar stays balanced (shows "Ready" / "Splat" when no laser distance yet).
+            val dp = resources.displayMetrics.density
+            val onSplat = wizard.step == Step.SPLAT
+            val (pillKey, pillText, dotCol, pillFill, pillStroke) = when {
+                onSplat -> Quintuple(
+                    if (splatSession != null && splatSession?.paused == false) "splat_rec" else "splat_idle",
+                    if (splatSession != null) "Splat · ${splatSession?.savedCount ?: 0}" else "Splat",
+                    if (splatSession != null && splatSession?.paused == false) 0xFFEF4444.toInt() else 0xFF38BDF8.toInt(),
+                    0xA6111622.toInt(),
+                    0x2EFFFFFF,
+                )
+                preScanVioActive -> Quintuple(
+                    "prescan",
+                    if (vio?.localMapBaLocked == true) "Map Locked" else "Mapping",
+                    if (vio?.localMapBaLocked == true) 0xFF34D399.toInt() else 0xFF38BDF8.toInt(),
+                    0xA6111622.toInt(),
+                    0x4438BDF8,
+                )
+                ev.status == CaptureRangeGate.Status.IN_RANGE && distCm > 0 -> Quintuple(
+                    if (activeCapture) "rec_ok" else "ok",
+                    if (activeCapture) "REC · $distCm cm" else "$distCm cm",
+                    if (activeCapture) 0xFFEF4444.toInt() else 0xFF34D399.toInt(),
+                    if (activeCapture) 0xCC064E3B.toInt() else 0xA6111622.toInt(),
+                    if (activeCapture) 0xFF34D399.toInt() else 0x2EFFFFFF,
+                )
+                ev.status == CaptureRangeGate.Status.TOO_CLOSE && distCm > 0 -> Quintuple(
+                    if (gateOn) "close_red" else "close_amb",
+                    "◀ $distCm cm",
+                    if (gateOn) 0xFFEF4444.toInt() else 0xFFF59E0B.toInt(),
+                    if (gateOn) 0xCC451A1A.toInt() else 0xA6111622.toInt(),
+                    if (gateOn) 0xFFEF4444.toInt() else 0x80F59E0B.toInt(),
+                )
+                ev.status == CaptureRangeGate.Status.TOO_FAR && distCm > 0 -> Quintuple(
+                    if (gateOn) "far_red" else "far_amb",
+                    "▶ $distCm cm",
+                    if (gateOn) 0xFFEF4444.toInt() else 0xFFF59E0B.toInt(),
+                    if (gateOn) 0xCC451A1A.toInt() else 0xA6111622.toInt(),
+                    if (gateOn) 0xFFEF4444.toInt() else 0x80F59E0B.toInt(),
+                )
+                else -> Quintuple(
+                    if (activeCapture) "rec_unk" else "ready",
+                    if (activeCapture) "REC · aiming" else "Ready",
+                    if (activeCapture) 0xFFEF4444.toInt() else 0xFF34D399.toInt(),
+                    0xA6111622.toInt(),
+                    0x2EFFFFFF,
+                )
+            }
+            if (lastTopDistStyleKey != pillKey) {
+                lastTopDistStyleKey = pillKey
+                b.cleanDistPill.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    setColor(pillFill)
+                    setStroke((1.0f * dp).toInt().coerceAtLeast(1), pillStroke)
+                }
+                b.cleanDistDot.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(dotCol)
+                }
+            }
+            b.cleanDistText.setIfChanged(pillText)
+            b.cleanDistPill.visibility = View.VISIBLE
+            b.topDistPill.visibility = View.GONE
+
+            val needPauseCard = !suppressLaser && gateOn && activeCapture && !ev.allowCapture
+            if (!needPauseCard) {
+                card.visibility = View.GONE
+                return
+            }
+        } else {
+            b.cleanDistPill.visibility = View.GONE
+            b.topDistPill.visibility = View.GONE
+        }
+
         if (suppressLaser || (!expert && wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY && !readiness.isCalibStep(wizard.step))) {
             card.visibility = View.GONE
             return
@@ -5848,92 +6776,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.liveMeshDistText.text = label
     }
 
-    /** Quick modal to adjust the ± tolerance around the calibrated focus distance. */
+    /** Sleek obsidian bottom sheet to configure Focus Mode, Background Wall Clip, Range Gate, and Focus Sweep. */
     private fun showRangeDialog() {
         val st = settings ?: return
         var enabled = st.captureRangeEnabled
         var tolCm = st.captureToleranceCm
         var maxDepthCm = st.laserMaxDepthCm
-        val targetMm = focusTargetMm() ?: 380.0
-        val targetCm = (targetMm / 10.0).roundToInt()
-        val targetDiopters = 1000.0 / targetMm
-
-        val pad = (18 * resources.displayMetrics.density).toInt()
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad / 2)
-        }
-        val focusHeader = TextView(this).apply {
-            text = "Calibrated focus: $targetCm cm (%.1f D)".format(targetDiopters)
-            textSize = 14f
-            setPadding(0, 0, 0, pad / 2)
-        }
-        val toggle = android.widget.Switch(this).apply {
-            text = "Pause capture outside focus band"
-            isChecked = enabled
-        }
-        val tolLabel = TextView(this).apply {
-            setPadding(0, pad / 2, 0, 4)
-        }
-        val tolSeek = android.widget.SeekBar(this).apply {
-            max = 36 // 4..40 cm
-            progress = (tolCm - 4).coerceIn(0, 36)
-        }
-        val clipLabel = TextView(this).apply {
-            setPadding(0, pad / 2, 0, 4)
-        }
-        val clipSeek = android.widget.SeekBar(this).apply {
-            max = 85 // 25..110 cm
-            progress = (maxDepthCm - 25).coerceIn(0, 85)
-        }
-        val note = TextView(this).apply {
-            textSize = 12f
-            setPadding(0, pad / 2, 0, 0)
-        }
-        fun syncLabels() {
-            val lo = (targetCm - tolCm).coerceAtLeast(8)
-            val hi = targetCm + tolCm
-            tolLabel.text = "Allowed tolerance: ±$tolCm cm  ($lo–$hi cm)"
-            clipLabel.text = if (maxDepthCm >= 110) {
-                "Background wall clip: Off (up to 110 cm)"
-            } else {
-                "Background wall clip: drop laser > $maxDepthCm cm"
-            }
-            note.text = if (enabled) {
-                "Captures when foreground cluster is within $lo–$hi cm; ignores walls beyond $maxDepthCm cm."
-            } else {
-                "Range pause disabled — laser points past $maxDepthCm cm are still clipped."
-            }
-        }
-        toggle.setOnCheckedChangeListener { _, checked ->
-            enabled = checked
-            syncLabels()
-        }
-        tolSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
-                tolCm = 4 + p
-                syncLabels()
-            }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
-        })
-        clipSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
-                maxDepthCm = 25 + p
-                syncLabels()
-            }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
-        })
-        syncLabels()
-        layout.addView(focusHeader)
-        layout.addView(toggle)
-        layout.addView(tolLabel)
-        layout.addView(tolSeek)
-        layout.addView(clipLabel)
-        layout.addView(clipSeek)
-        layout.addView(note)
-
         var selectedFocusMode = st.focusMode
         var sweepNearCm = processor.focusSweep.nearCm.coerceIn(10, 80)
         var sweepFarCm = processor.focusSweep.farCm.coerceIn(sweepNearCm + 4, 150)
@@ -5941,14 +6789,442 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         var pauseWideVio = processor.pauseWideVioInBoxEnabled
         var pauseWideVioChanged = false
 
-        val scroll = android.widget.ScrollView(this).apply { addView(layout) }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(if (!expert && wizard.step == Step.FUSION) "Fusion capture settings" else "Capture range & focus")
-            .setView(scroll)
-            .setPositiveButton("Apply") { _, _ ->
-                AppSettings.saveCaptureRange(this, enabled, tolCm, maxDepthCm)
+        val targetMm = focusTargetMm() ?: 380.0
+        val targetCm = (targetMm / 10.0).roundToInt()
+        val targetDiopters = 1000.0 / targetMm
+        val calRng = processor.focusIntrinsicsModel.calibratedRangeDiopters
+        val kdBadge = if (calRng != null) {
+            "K(D) %.0f–%.0f cm".format(Locale.US, 100.0 / calRng.second, 100.0 / calRng.first)
+        } else "±1.6 D safe cap"
+
+        val dp = resources.displayMetrics.density
+        fun px(v: Float) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, r: Float = 14f, sw: Float = 1f) =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
+            }
+        fun styleSeek(sb: android.widget.SeekBar) {
+            sb.progressTintList = android.content.res.ColorStateList.valueOf(0xFF6366F1.toInt())
+            sb.thumbTintList = android.content.res.ColorStateList.valueOf(0xFFA5B4FC.toInt())
+            sb.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0x33FFFFFF)
+        }
+        fun sectionLabel(text: String) = TextView(this).apply {
+            this.text = text.uppercase(Locale.US)
+            textSize = 10.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            letterSpacing = 0.08f
+            setTextColor(0xFF64748B.toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(12f)
+                bottomMargin = px(6f)
+                marginStart = px(2f)
+            }
+        }
+
+        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF11151F.toInt())
+                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+            }
+            setPadding(px(16f), px(10f), px(16f), px(18f))
+        }
+        sheet.addView(View(this).apply {
+            background = rounded(0x40FFFFFF, r = 99f)
+            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(10f)
+            }
+        })
+
+        // Header: Focus & Range + calibrated pill + Cancel
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(8f)
+            }
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "Focus & Depth Range"
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "Calibrated focus: $targetCm cm (%.1f D)".format(Locale.US, targetDiopters)
+            textSize = 11.5f
+            setTextColor(0xFF94A3B8.toInt())
+        })
+        hdr.addView(titleCol)
+        hdr.addView(TextView(this).apply {
+            text = "Cancel"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+            background = rounded(0x18FFFFFF, r = 999f)
+            setPadding(px(12f), px(5f), px(12f), px(5f))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(hdr)
+
+        val scroll = android.widget.ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(content)
+        sheet.addView(scroll)
+
+        // 1. Focus Mode selector cards
+        content.addView(sectionLabel("Focus Mode"))
+        val modeOptions = listOf(
+            Triple(AppSettings.FocusMode.LIVE_LASER_AF, "Live Laser AF", "Follows live laser line · $kdBadge"),
+            Triple(AppSettings.FocusMode.BOX_AF, "3D Scan Box AF", "Tracks locked 3D box · $kdBadge"),
+            Triple(AppSettings.FocusMode.LOCKED, "Locked Focus", "Fixed lens distance + range gate"),
+            Triple(AppSettings.FocusMode.FOCUS_SWEEP, "Focus Sweep", "Multi-depth sweep · $kdBadge"),
+        )
+        val modeCards = ArrayList<Triple<AppSettings.FocusMode, LinearLayout, TextView>>()
+        lateinit var syncVisibilityForMode: () -> Unit
+
+        modeOptions.forEachIndexed { i, (fm, label, sub) ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(13f), px(10f), px(13f), px(10f))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (i > 0) topMargin = px(6f)
+                }
+            }
+            val tCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            tCol.addView(TextView(this).apply {
+                text = label
+                textSize = 13.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            })
+            tCol.addView(TextView(this).apply {
+                text = sub
+                textSize = 11.5f
+                setTextColor(0xFF94A3B8.toInt())
+            })
+            val checkTv = TextView(this).apply {
+                text = "✓"
+                textSize = 15f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFF818CF8.toInt())
+            }
+            card.addView(tCol)
+            card.addView(checkTv)
+            card.setOnClickListener {
+                selectedFocusMode = fm
+                syncVisibilityForMode()
+            }
+            modeCards += Triple(fm, card, checkTv)
+            content.addView(card)
+        }
+
+        // 2. Background Wall Clip card (always visible)
+        content.addView(sectionLabel("Background Wall Clip"))
+        val clipCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
+            setPadding(px(14f), px(12f), px(14f), px(10f))
+        }
+        val clipHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val clipTitleTv = TextView(this).apply {
+            text = "Drop laser points farther than"
+            textSize = 13f
+            setTextColor(0xFFE2E8F0.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clipBadgeTv = TextView(this).apply {
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF93C5FD.toInt())
+            background = rounded(0x2238BDF8, r = 8f)
+            setPadding(px(9f), px(3f), px(9f), px(3f))
+        }
+        clipHdr.addView(clipTitleTv)
+        clipHdr.addView(clipBadgeTv)
+        val clipSeek = android.widget.SeekBar(this).apply {
+            max = 85 // 25..110 cm
+            progress = (maxDepthCm - 25).coerceIn(0, 85)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(6f)
+            }
+        }
+        styleSeek(clipSeek)
+        clipCard.addView(clipHdr)
+        clipCard.addView(clipSeek)
+        content.addView(clipCard)
+
+        // 3. Locked Focus Range Gate card (shown when Locked Focus selected)
+        val gateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
+            setPadding(px(14f), px(10f), px(14f), px(10f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(10f)
+            }
+        }
+        val gateRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        gateRow.addView(TextView(this).apply {
+            text = "Pause capture outside focus band"
+            textSize = 13f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val toggle = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+            isChecked = enabled
+        }
+        gateRow.addView(toggle)
+        val tolLabel = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            setPadding(0, px(6f), 0, px(2f))
+        }
+        val tolSeek = android.widget.SeekBar(this).apply {
+            max = 36 // 4..40 cm
+            progress = (tolCm - 4).coerceIn(0, 36)
+        }
+        styleSeek(tolSeek)
+        gateCard.addView(gateRow)
+        gateCard.addView(tolLabel)
+        gateCard.addView(tolSeek)
+        content.addView(gateCard)
+
+        // 4. Focus Sweep settings card (shown ONLY when Focus Sweep selected!)
+        val sweepCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
+            setPadding(px(14f), px(12f), px(14f), px(12f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(10f)
+            }
+        }
+        val sweepNearLabel = TextView(this).apply { textSize = 12.5f; setTextColor(0xFFE2E8F0.toInt()) }
+        val sweepNearSeek = android.widget.SeekBar(this).apply { max = 70; progress = (sweepNearCm - 10).coerceIn(0, 70) }
+        styleSeek(sweepNearSeek)
+        val sweepFarLabel = TextView(this).apply { textSize = 12.5f; setTextColor(0xFFE2E8F0.toInt()); setPadding(0, px(6f), 0, 0) }
+        val sweepFarSeek = android.widget.SeekBar(this).apply { max = 135; progress = (sweepFarCm - 15).coerceIn(0, 135) }
+        styleSeek(sweepFarSeek)
+        val sweepSpeedLabel = TextView(this).apply { textSize = 12.5f; setTextColor(0xFFE2E8F0.toInt()); setPadding(0, px(6f), 0, 0) }
+        val sweepSpeedSeek = android.widget.SeekBar(this).apply { max = 115; progress = (sweepSpeedTenths - 5).coerceIn(0, 115) }
+        styleSeek(sweepSpeedSeek)
+        sweepCard.addView(sweepNearLabel)
+        sweepCard.addView(sweepNearSeek)
+        sweepCard.addView(sweepFarLabel)
+        sweepCard.addView(sweepFarSeek)
+        sweepCard.addView(sweepSpeedLabel)
+        sweepCard.addView(sweepSpeedSeek)
+
+        fun syncLabels() {
+            val lo = (targetCm - tolCm).coerceAtLeast(8)
+            val hi = targetCm + tolCm
+            tolLabel.text = "Allowed tolerance: ±$tolCm cm  ($lo–$hi cm)"
+            clipBadgeTv.text = if (maxDepthCm >= 110) "Off" else "≤ $maxDepthCm cm"
+            sweepNearLabel.text = "Sweep near: $sweepNearCm cm"
+            sweepFarLabel.text = "Sweep far: $sweepFarCm cm"
+            sweepSpeedLabel.text = String.format(Locale.US, "Sweep speed: %.1f D/s", sweepSpeedTenths / 10f)
+        }
+        if (calRng != null) {
+            val calNearCm = (100.0 / calRng.second).roundToInt().coerceIn(10, 80)
+            val calFarCm = (100.0 / calRng.first).roundToInt().coerceIn(calNearCm + 4, 150)
+            sweepCard.addView(TextView(this).apply {
+                text = "Match K(D) Curve ($calNearCm–$calFarCm cm)"
+                textSize = 12.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFF93C5FD.toInt())
+                gravity = Gravity.CENTER
+                background = rounded(0x1E38BDF8, 0x4038BDF8, r = 10f)
+                setPadding(px(12f), px(9f), px(12f), px(9f))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(10f)
+                }
+                setOnClickListener {
+                    sweepNearCm = calNearCm
+                    sweepFarCm = calFarCm
+                    sweepNearSeek.progress = (sweepNearCm - 10).coerceIn(0, 70)
+                    sweepFarSeek.progress = (sweepFarCm - 15).coerceIn(0, 135)
+                    syncLabels()
+                }
+            })
+        }
+        content.addView(sweepCard)
+
+        // Optional Stereo VIO in-box toggle (only when Box AF or box locked)
+        var pauseWideCard: LinearLayout? = null
+        if (stereoRig != null && st.stereoSuperVins) {
+            val pCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
+                setPadding(px(14f), px(8f), px(14f), px(8f))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(10f)
+                }
+            }
+            pCard.addView(TextView(this).apply {
+                text = "Pause Wide stereo VIO inside 3D box"
+                textSize = 12.5f
+                setTextColor(0xFFCBD5E1.toInt())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val pSw = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+                isChecked = pauseWideVio
+                setOnCheckedChangeListener { _, checked ->
+                    pauseWideVio = checked
+                    pauseWideVioChanged = true
+                }
+            }
+            pCard.addView(pSw)
+            pauseWideCard = pCard
+            content.addView(pCard)
+        }
+
+        // Secondary links row
+        if (processor.targetTracker.isLocked || (!expert && !readiness.isCalibStep(wizard.step) && photoDir == null && splatSession == null)) {
+            val linkRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(10f)
+                }
+            }
+            if (processor.targetTracker.isLocked) {
+                linkRow.addView(TextView(this).apply {
+                    text = "Clear 3D Box"
+                    textSize = 12f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(0xFFFDA4AF.toInt())
+                    gravity = Gravity.CENTER
+                    background = rounded(0x22F43F5E, 0x45F43F5E, r = 10f)
+                    setPadding(px(10f), px(9f), px(10f), px(9f))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(6f) }
+                    setOnClickListener {
+                        dlg.dismiss()
+                        clearTrackedTarget()
+                    }
+                })
+            }
+            if (!expert && !readiness.isCalibStep(wizard.step) && photoDir == null && splatSession == null) {
+                linkRow.addView(TextView(this).apply {
+                    text = "Open Calibrate ▸"
+                    textSize = 12f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(0xFF93C5FD.toInt())
+                    gravity = Gravity.CENTER
+                    background = rounded(0x16FFFFFF, 0x22FFFFFF, r = 10f)
+                    setPadding(px(10f), px(9f), px(10f), px(9f))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        dlg.dismiss()
+                        openStep(Step.CALIBRATE)
+                    }
+                })
+            }
+            content.addView(linkRow)
+        }
+
+        syncVisibilityForMode = {
+            modeCards.forEach { (fm, card, checkTv) ->
+                val sel = fm == selectedFocusMode
+                card.background = rounded(
+                    if (sel) 0xFF1A2238.toInt() else 0xFF161B27.toInt(),
+                    if (sel) 0xFF6366F1.toInt() else 0x1AFFFFFF,
+                    r = 12f,
+                    sw = if (sel) 1.3f else 1f,
+                )
+                checkTv.visibility = if (sel) View.VISIBLE else View.INVISIBLE
+            }
+            gateCard.visibility = if (selectedFocusMode == AppSettings.FocusMode.LOCKED) View.VISIBLE else View.GONE
+            sweepCard.visibility = if (selectedFocusMode == AppSettings.FocusMode.FOCUS_SWEEP) View.VISIBLE else View.GONE
+            pauseWideCard?.visibility = if (selectedFocusMode == AppSettings.FocusMode.BOX_AF || processor.targetTracker.isLocked) View.VISIBLE else View.GONE
+        }
+
+        toggle.setOnCheckedChangeListener { _, checked ->
+            enabled = checked
+            syncLabels()
+        }
+        tolSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) { tolCm = 4 + p; syncLabels() }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        clipSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) { maxDepthCm = 25 + p; syncLabels() }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        sweepNearSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                sweepNearCm = (10 + progress).coerceIn(10, 80)
+                if (sweepFarCm < sweepNearCm + 4) {
+                    sweepFarCm = (sweepNearCm + 4).coerceAtMost(150)
+                    sweepFarSeek.progress = (sweepFarCm - 15).coerceIn(0, 135)
+                }
+                syncLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        sweepFarSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                sweepFarCm = (15 + progress).coerceIn(15, 150)
+                if (sweepNearCm > sweepFarCm - 4) {
+                    sweepNearCm = (sweepFarCm - 4).coerceAtLeast(10)
+                    sweepNearSeek.progress = (sweepNearCm - 10).coerceIn(0, 70)
+                }
+                syncLabels()
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        sweepSpeedSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) { sweepSpeedTenths = (5 + progress).coerceIn(5, 120); syncLabels() }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+        syncLabels()
+        syncVisibilityForMode()
+
+        // Vivid Indigo Apply CTA pinned cleanly at bottom
+        sheet.addView(TextView(this).apply {
+            text = "Apply"
+            textSize = 14.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(0xFF6366F1.toInt(), 0xFF818CF8.toInt(), r = 13f)
+            setPadding(px(16f), px(13f), px(16f), px(13f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(14f)
+            }
+            setOnClickListener {
+                AppSettings.saveCaptureRange(this@MainActivity, enabled, tolCm, maxDepthCm)
                 AppSettings.saveFocusSweep(
-                    this,
+                    this@MainActivity,
                     selectedFocusMode == AppSettings.FocusMode.FOCUS_SWEEP,
                     sweepNearCm,
                     sweepFarCm,
@@ -5958,7 +7234,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 processor.focusSweep.farCm = sweepFarCm
                 processor.focusSweep.sweepRateDps = sweepSpeedTenths / 10.0
                 if (pauseWideVioChanged) {
-                    AppSettings.savePauseWideVioInBox(this, pauseWideVio)
+                    AppSettings.savePauseWideVioInBox(this@MainActivity, pauseWideVio)
                     processor.pauseWideVioInBoxEnabled = pauseWideVio
                     notifyAutoBox(
                         if (pauseWideVio) "Stereo VIO: pauses Wide inside 3D box (mono UW + IMU)"
@@ -5972,155 +7248,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 applySettingsLive()
                 updateScanBoxBar()
                 renderWizard()
+                dlg.dismiss()
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .create()
-
-        val focusModeHeader = TextView(this).apply {
-            text = "Focus mode"
-            textSize = 14f
-            setPadding(0, pad / 2, 0, 4)
-        }
-        val focusRadioGroup = android.widget.RadioGroup(this).apply {
-            orientation = android.widget.RadioGroup.VERTICAL
-        }
-        val calRng = processor.focusIntrinsicsModel.calibratedRangeDiopters
-        val kdBadge = if (calRng != null) {
-            "K(D) live %.0f–%.0f cm".format(Locale.US, 100.0 / calRng.second, 100.0 / calRng.first)
-        } else "±1.6 D VIO-safe cap"
-        val modeOptions = listOf(
-            AppSettings.FocusMode.LOCKED to "Locked focus (fixed VCM distance)",
-            AppSettings.FocusMode.LIVE_LASER_AF to "Live Laser AF ($kdBadge)",
-            AppSettings.FocusMode.BOX_AF to "3D Scan Box AF (tracks box, ignores laser · $kdBadge)",
-            AppSettings.FocusMode.FOCUS_SWEEP to "Focus Sweep (multi-depth + DOF gate · $kdBadge)",
-        )
-        modeOptions.forEachIndexed { idx, (fm, label) ->
-            val rb = android.widget.RadioButton(this).apply {
-                id = View.generateViewId()
-                text = label
-                isChecked = selectedFocusMode == fm
-                setOnCheckedChangeListener { _, isChecked ->
-                    if (isChecked) selectedFocusMode = fm
-                }
-            }
-            focusRadioGroup.addView(rb)
-            if (selectedFocusMode == fm) focusRadioGroup.check(rb.id)
-        }
-        layout.addView(focusModeHeader)
-        layout.addView(focusRadioGroup)
-
-        val sweepNearLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
-        val sweepNearSeek = android.widget.SeekBar(this).apply {
-            max = 70 // 10..80 cm
-            progress = (sweepNearCm - 10).coerceIn(0, 70)
-        }
-        val sweepFarLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
-        val sweepFarSeek = android.widget.SeekBar(this).apply {
-            max = 135 // 15..150 cm
-            progress = (sweepFarCm - 15).coerceIn(0, 135)
-        }
-        val sweepSpeedLabel = TextView(this).apply { setPadding(0, pad / 3, 0, 0) }
-        val sweepSpeedSeek = android.widget.SeekBar(this).apply {
-            max = 115 // 0.5..12.0 D/s in 0.1 steps
-            progress = (sweepSpeedTenths - 5).coerceIn(0, 115)
-        }
-        fun syncSweepLabels() {
-            val speed = sweepSpeedTenths / 10f
-            sweepNearLabel.text = "Sweep near: $sweepNearCm cm"
-            sweepFarLabel.text = "Sweep far: $sweepFarCm cm"
-            sweepSpeedLabel.text = String.format(Locale.US, "Sweep speed: %.1f D/s", speed)
-        }
-        sweepNearSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
-                sweepNearCm = (10 + progress).coerceIn(10, 80)
-                if (sweepFarCm < sweepNearCm + 4) {
-                    sweepFarCm = (sweepNearCm + 4).coerceAtMost(150)
-                    sweepFarSeek.progress = (sweepFarCm - 15).coerceIn(0, 135)
-                }
-                syncSweepLabels()
-            }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
         })
-        sweepFarSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
-                sweepFarCm = (15 + progress).coerceIn(15, 150)
-                if (sweepNearCm > sweepFarCm - 4) {
-                    sweepNearCm = (sweepFarCm - 4).coerceAtLeast(10)
-                    sweepNearSeek.progress = (sweepNearCm - 10).coerceIn(0, 70)
-                }
-                syncSweepLabels()
-            }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
-        })
-        sweepSpeedSeek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
-                sweepSpeedTenths = (5 + progress).coerceIn(5, 120)
-                syncSweepLabels()
-            }
-            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
-            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
-        })
-        syncSweepLabels()
 
-        if (stereoRig != null && st.stereoSuperVins) {
-            val pauseWideVioSwitch = android.widget.Switch(this).apply {
-                text = "Pause Wide stereo VIO inside 3D box"
-                isChecked = pauseWideVio
-                setPadding(0, pad / 3, 0, 0)
-                setOnCheckedChangeListener { _, checked ->
-                    pauseWideVio = checked
-                    pauseWideVioChanged = true
-                }
-            }
-            layout.addView(pauseWideVioSwitch)
-        }
-        layout.addView(sweepNearLabel)
-        layout.addView(sweepNearSeek)
-        layout.addView(sweepFarLabel)
-        layout.addView(sweepFarSeek)
-        layout.addView(sweepSpeedLabel)
-        layout.addView(sweepSpeedSeek)
-        if (calRng != null) {
-            val calNearCm = (100.0 / calRng.second).roundToInt().coerceIn(10, 80)
-            val calFarCm = (100.0 / calRng.first).roundToInt().coerceIn(calNearCm + 4, 150)
-            val matchKdBtn = Button(this).apply {
-                text = "Match Sweep range to K(D) curve ($calNearCm–$calFarCm cm)"
-                setOnClickListener {
-                    sweepNearCm = calNearCm
-                    sweepFarCm = calFarCm
-                    sweepNearSeek.progress = (sweepNearCm - 10).coerceIn(0, 70)
-                    sweepFarSeek.progress = (sweepFarCm - 15).coerceIn(0, 135)
-                    syncSweepLabels()
-                }
-            }
-            layout.addView(matchKdBtn)
-        }
-
-        if (processor.targetTracker.isLocked) {
-            val clearTargetBtn = Button(this).apply {
-                text = "Clear 3D tracking target"
-                setOnClickListener {
-                    dlg.dismiss()
-                    clearTrackedTarget()
-                }
-            }
-            layout.addView(clearTargetBtn)
-        }
-
-        if (!expert && !readiness.isCalibStep(wizard.step) && photoDir == null && splatSession == null) {
-            val openCalibBtn = Button(this).apply {
-                text = "Open Calibrate (Focus & Laser Plane)…"
-                setOnClickListener {
-                    dlg.dismiss()
-                    openStep(Step.CALIBRATE)
-                }
-            }
-            layout.addView(openCalibBtn)
-        }
-
+        dlg.setContentView(sheet)
+        dlg.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
         dlg.show()
+        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
     private enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
@@ -6417,6 +7552,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxClearBtn = clearBtn
         updateScanBoxBar()
         syncVioPointsAndPreScanUi()
+        applyCleanChromeVisibility()
     }
 
     private fun toggleTapToPlaceBox() {
@@ -6474,7 +7610,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             stage == AutoBoxStage.PICK_WIDE -> "2/2 WIDE · Turn ~90° & tap the object"
             else -> null
         }
-        val show = !liveMeshActive && inScanStep && !recordingOpen
+        val show = !liveMeshActive && inScanStep && !recordingOpen && (proHud || inMaskFlow || locked)
         bar.visibility = if (show) View.VISIBLE else View.GONE
         b.scanBoxSlot.visibility = if (show) View.VISIBLE else View.GONE
         if (!show) return
@@ -6482,10 +7618,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val d = resources.displayMetrics.density
         val bg = scanBoxBarBg
         val swState = processor.focusSweep.latest
-        val showSweepToggle = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION
+        val showSweepToggle = proHud && (wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION)
         fun syncAfPill(visible: Boolean) {
+            val showPro = visible && proHud
             scanBoxQuotaBtn?.apply {
-                val quotaVisible = visible && trackRoiEnabled && !autoBoxBusy
+                val quotaVisible = showPro && trackRoiEnabled && !autoBoxBusy
                 visibility = if (quotaVisible) View.VISIBLE else View.GONE
                 val qPct = currentTrackRoiQuotaPct()
                 text = "Box $qPct%"
@@ -6495,7 +7632,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
             }
             scanBoxTapBtn?.apply {
-                val tapVisible = visible && !autoBoxBusy && !(locked && scanBoxLocked)
+                val tapVisible = showPro && !autoBoxBusy && !(locked && scanBoxLocked)
                 visibility = if (tapVisible) View.VISIBLE else View.GONE
                 val on = settings?.tapToPlaceBox == true
                 text = if (on) "Tap Box: ON" else "Tap Box: OFF"
@@ -6505,7 +7642,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
             }
             scanBoxAfBtn?.apply {
-                visibility = if (visible) View.VISIBLE else View.GONE
+                visibility = if (showPro) View.VISIBLE else View.GONE
                 when (settings?.focusMode) {
                     AppSettings.FocusMode.BOX_AF -> {
                         text = "AF: Box"
@@ -6524,7 +7661,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         fun syncTagsPill(visible: Boolean) {
             scanBoxTagsBtn?.apply {
-                visibility = if (visible) View.VISIBLE else View.GONE
+                visibility = if (visible && proHud) View.VISIBLE else View.GONE
                 if (!::tagTracker.isInitialized || !tagTracker.enabled) {
                     text = "12mm Tags"
                     setTextColor(android.graphics.Color.rgb(148, 163, 184))
@@ -7168,6 +8305,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         mode = m
         renderButtons()
         renderStatus()
+        applyCleanChromeVisibility()
     }
 
     private fun calibCollecting() = calibActive
@@ -7197,6 +8335,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         renderButtons()
         renderStatus()
+        applyCleanChromeVisibility()
     }
 
     private fun renderButtons() {
@@ -8098,13 +9237,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val depthStr = if (stereoDepth.enabled) {
                         val fg = stereoDepth.freshSnapshot(maxAgeMs = 1000L)?.foreground
                         val vol = stereoDepth.lockedVolume
-                        val ms = processor.lastStereoMaskStats
                         buildString {
                             if (fg != null) append(" · Obj %.0fcm".format(Locale.US, fg.zMeanM * 100f))
                             if (vol != null) append(" · Box ${vol.sizeSummary}")
-                            if (st.stereoLaserMask && (ms.rejectedMask > 0 || ms.rejectedGhost > 0)) {
-                                append(" · Mask -${ms.rejectedMask}bg/-${ms.rejectedGhost}gh")
-                            }
                         }
                     } else ""
                     val vioTag = when {
@@ -8151,29 +9286,70 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     " · NPU %.1fms".format(Locale.US, processor.lastLaserCnnMs)
                 } else ""
                 val line2 = "$vioText · $focusNote$stereoSuffix$npuBadge"
-                body = "$line1\n$line2"
-                val poseBtnLabel = "Pose: " + tagTracker.mode.label
-                acts = if (!open) {
-                    listOf(
-                        Act(getString(R.string.act_start_fusion)) { toggleScan(laserOnly = true) },
-                        Act("Band $rangeLabel") { showRangeDialog() },
-                        Act(if (liveMesh.active) "Close Mesh" else "Live Mesh") {
-                            if (liveMesh.active) stopLiveMesh() else startLiveMesh()
-                        },
-                        Act(poseBtnLabel) { showTagModeDialog() },
-                    )
+                if (proHud) {
+                    body = "$line1\n$line2"
+                    val poseBtnLabel = "Pose: " + tagTracker.mode.label
+                    acts = if (!open) {
+                        listOf(
+                            Act(getString(R.string.act_start_fusion)) { toggleScan(laserOnly = true) },
+                            Act("Band $rangeLabel") { showRangeDialog() },
+                            Act(if (liveMesh.active) "Close Mesh" else "Live Mesh") {
+                                if (liveMesh.active) stopLiveMesh() else startLiveMesh()
+                            },
+                            Act(poseBtnLabel) { showTagModeDialog() },
+                        )
+                    } else {
+                        listOf(
+                            Act(
+                                getString(if (scanOpening || (!userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive))) R.string.act_pause else R.string.act_resume),
+                                enabled = !scanOpening,
+                            ) {
+                                toggleScan(laserOnly = true)
+                            },
+                            Act(getString(R.string.act_finish), enabled = open) { finishLaserOnlyScan() },
+                            Act(if (fusionPreviewExpanded) "Camera" else "3D Preview") { toggleFusionPreviewExpanded() },
+                            Act(getString(R.string.act_discard), enabled = open) { discardScan() },
+                        )
+                    }
                 } else {
-                    listOf(
-                        Act(
-                            getString(if (scanOpening || (!userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive))) R.string.act_pause else R.string.act_resume),
-                            enabled = !scanOpening,
-                        ) {
-                            toggleScan(laserOnly = true)
-                        },
-                        Act(getString(R.string.act_finish), enabled = open) { finishLaserOnlyScan() },
-                        Act(if (fusionPreviewExpanded) "Camera" else "3D Preview") { toggleFusionPreviewExpanded() },
-                        Act(getString(R.string.act_discard), enabled = open) { discardScan() },
-                    )
+                    val cue = when {
+                        open && scanOpening -> "Starting scan…"
+                        open && rangePausedByApp -> "Out of range · move to $loCm–$hiCm cm"
+                        open && capturingNow -> "Capturing · $recFrames sweeps$hdTag · $laserPts pts"
+                        open -> "Paused · $recFrames sweeps$hdTag"
+                        autoBoxStage == AutoBoxStage.PICK_LONG -> "Box 1/2 · Tap object to mask"
+                        autoBoxStage == AutoBoxStage.PREVIEW_LONG -> "Box 1/2 masked · Tap ✓ Next"
+                        autoBoxStage == AutoBoxStage.PICK_WIDE || autoBoxView1 != null -> "Box 2/2 · Turn ~90° & tap object"
+                        preScanVioActive && vio?.initialized == true && vio?.localMapBaLocked == true ->
+                            "3D map locked$hdTag · Tap Start Scan"
+                        preScanVioActive ->
+                            "Orbit slowly (laser OFF), then tap Lock Map"
+                        else ->
+                            "Ready · Sweep slowly across object"
+                    }
+                    body = cue
+                    b.cleanSmartCue.setIfChanged(cue)
+                    val toolsCnt = activeCleanToolsCount()
+                    b.cleanToolsBadge.visibility = if (toolsCnt > 0) View.VISIBLE else View.GONE
+                    if (toolsCnt > 0) b.cleanToolsBadge.setIfChanged(toolsCnt.toString())
+                    b.cleanIdleActionRow.visibility = if (!open) View.VISIBLE else View.GONE
+                    b.cleanRecActionRow.visibility = if (open) View.VISIBLE else View.GONE
+                    b.cleanSnapBtn.visibility = View.GONE
+                    if (!open) {
+                        b.cleanShutterLabel.setIfChanged("Start Scan")
+                        b.cleanShutterBtn.isEnabled = true
+                        b.cleanShutterBtn.alpha = 1f
+                    } else {
+                        val isRunningNow = scanOpening || (!userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive))
+                        b.cleanPauseBtn.setIfChanged(if (isRunningNow) "⏸ Pause" else "▶ Resume")
+                        b.cleanPauseBtn.isEnabled = !scanOpening
+                        b.cleanPauseBtn.alpha = if (scanOpening) 0.5f else 1f
+                        b.cleanFinishBtn.setIfChanged("■ Finish Scan")
+                        b.cleanFinishBtn.isEnabled = true
+                        b.cleanFinishBtn.alpha = 1f
+                        b.cleanDiscardBtn.isEnabled = true
+                    }
+                    acts = emptyList()
                 }
             }
             Step.SPLAT -> {
@@ -8249,28 +9425,62 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     "Focus ${focusText(st.focusDiopters)}"
                 }
                 val line2 = "$vioText · $modeTag $targetSize · $photoNote · $splatFocusLabel$stereoSplatNote"
-                body = "$line1\n$line2"
-                val trackLabel = when {
-                    vioStarting -> "Starting VIO…"
-                    vio?.tracking == true -> "Stop VIO"
-                    else -> "Track VIO"
-                }
-                val poseBtnLabel = "Pose: " + tagTracker.mode.label
-                val setupBtnLabel = if (luckyMode) "Setup · 60Hz" else "Setup · $targetSize"
-                acts = listOf(
-                    Act(getString(if (running) R.string.act_pause else if (open) R.string.act_resume else R.string.act_start_splat)) {
-                        toggleSplatCapture()
-                    },
-                    if (!open) Act(setupBtnLabel, enabled = info != null) {
-                        showSplatCaptureSetupDialog()
+                if (proHud) {
+                    body = "$line1\n$line2"
+                    val trackLabel = when {
+                        vioStarting -> "Starting VIO…"
+                        vio?.tracking == true -> "Stop VIO"
+                        else -> "Track VIO"
                     }
-                    else Act(getString(R.string.act_finish), enabled = count >= 3) { finishSplatScan() },
-                    if (!open) Act(trackLabel, enabled = !vioStarting) { toggleVioTracking() }
-                    else Act("Snap", enabled = count < maxPhotos) { snapSplatPhoto() },
-                    if (!open) Act(poseBtnLabel) { showTagModeDialog() }
-                    else if (running && splatLockPhotometryPref()) Act("Re-meter") { remeterActiveSplatPhotometry() }
-                    else Act(getString(R.string.act_discard)) { discardSplatScan() },
-                )
+                    val poseBtnLabel = "Pose: " + tagTracker.mode.label
+                    val setupBtnLabel = if (luckyMode) "Setup · 60Hz" else "Setup · $targetSize"
+                    acts = listOf(
+                        Act(getString(if (running) R.string.act_pause else if (open) R.string.act_resume else R.string.act_start_splat)) {
+                            toggleSplatCapture()
+                        },
+                        if (!open) Act(setupBtnLabel, enabled = info != null) {
+                            showSplatCaptureSetupDialog()
+                        }
+                        else Act(getString(R.string.act_finish), enabled = count >= 3) { finishSplatScan() },
+                        if (!open) Act(trackLabel, enabled = !vioStarting) { toggleVioTracking() }
+                        else Act("Snap", enabled = count < maxPhotos) { snapSplatPhoto() },
+                        if (!open) Act(poseBtnLabel) { showTagModeDialog() }
+                        else if (running && splatLockPhotometryPref()) Act("Re-meter") { remeterActiveSplatPhotometry() }
+                        else Act(getString(R.string.act_discard)) { discardSplatScan() },
+                    )
+                } else {
+                    val cue = when {
+                        running -> "Capturing · $pairStr$domeNote"
+                        open -> "Paused · $pairStr$domeNote"
+                        preScanVioActive -> "Pre-scan VIO active · Orbit, then Start Splat"
+                        else -> "Orbit 360° around object ($targetSize)"
+                    }
+                    body = cue
+                    b.cleanSmartCue.setIfChanged(cue)
+                    b.cleanSplatInfoText.setIfChanged("$modeTag · $maxPhotos HD Photos")
+                    val toolsCnt = activeCleanToolsCount()
+                    b.cleanToolsBadge.visibility = if (toolsCnt > 0) View.VISIBLE else View.GONE
+                    if (toolsCnt > 0) b.cleanToolsBadge.setIfChanged(toolsCnt.toString())
+                    b.cleanIdleActionRow.visibility = if (!open) View.VISIBLE else View.GONE
+                    b.cleanRecActionRow.visibility = if (open) View.VISIBLE else View.GONE
+                    b.cleanSnapBtn.visibility = if (open) View.VISIBLE else View.GONE
+                    if (!open) {
+                        b.cleanShutterLabel.setIfChanged("Start Splat")
+                        b.cleanShutterBtn.isEnabled = true
+                        b.cleanShutterBtn.alpha = 1f
+                    } else {
+                        b.cleanPauseBtn.setIfChanged(if (running) "⏸ Pause" else "▶ Resume")
+                        b.cleanPauseBtn.isEnabled = true
+                        b.cleanPauseBtn.alpha = 1f
+                        b.cleanFinishBtn.setIfChanged("■ Finish ($count)")
+                        b.cleanFinishBtn.isEnabled = count >= 3
+                        b.cleanFinishBtn.alpha = if (count >= 3) 1f else 0.45f
+                        b.cleanSnapBtn.isEnabled = count < maxPhotos
+                        b.cleanSnapBtn.alpha = if (count < maxPhotos) 1f else 0.45f
+                        b.cleanDiscardBtn.isEnabled = true
+                    }
+                    acts = emptyList()
+                }
             }
             Step.DONE -> {
                 title = R.string.title_done
@@ -8330,8 +9540,159 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             btn.setIfChanged(a?.label ?: "")
             btn.isEnabled = a?.enabled == true
         }
+        if (!proHud && !expert) {
+            if (isCalibStep) {
+                b.cleanIdleActionRow.visibility = View.GONE
+                b.cleanRecActionRow.visibility = View.GONE
+                b.cleanCalibActionRow.visibility = View.VISIBLE
+                val dp = resources.displayMetrics.density
+                // Segmented Board-Free | Board-Guided pill styling
+                val isBoardFree = st.calibWorkflow != AppSettings.CalibWorkflow.BOARD_GUIDED
+                val wfKey = if (isBoardFree) "free" else "board"
+                if (lastCalibWorkflowUiKey != wfKey) {
+                    lastCalibWorkflowUiKey = wfKey
+                    val activePill = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                        cornerRadius = 999f * dp
+                        setColor(0xFFF8FAFC.toInt())
+                    }
+                    b.cleanCalibBoardFree.background = if (isBoardFree) activePill else null
+                    b.cleanCalibBoardFree.setTextColor(if (isBoardFree) 0xFF0B0D12.toInt() else 0xFF94A3B8.toInt())
+                    b.cleanCalibBoardFree.setTypeface(null, if (isBoardFree) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    b.cleanCalibBoardGuided.background = if (!isBoardFree) activePill else null
+                    b.cleanCalibBoardGuided.setTextColor(if (!isBoardFree) 0xFF0B0D12.toInt() else 0xFF94A3B8.toInt())
+                    b.cleanCalibBoardGuided.setTypeface(null, if (!isBoardFree) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                }
+                // Populate Rig Health floating card (with real GOOD / FAIR / POOR grades)
+                val boardPl = readBoardPlaneSummaryCached()
+                val autoPl = processor.autoLaserPlane.lockedPlane
+                val diodeMm = readDiodeOffsetCached()
+                val (wideGradeA, stereoGradeA, curveGradeA) = readCalibGradesCached()
+                val planeOk = autoPl != null || boardPl != null
+                val planePoor = autoPl?.qualityGrade()?.name == "BAD"
+                val anyPoor = planePoor ||
+                    stereoGradeA?.grade == CalibrationQuality.Grade.POOR ||
+                    wideGradeA?.grade == CalibrationQuality.Grade.POOR ||
+                    curveGradeA?.grade == CalibrationQuality.Grade.POOR
+                b.cleanCalibHealthBadge.setIfChanged(
+                    when {
+                        anyPoor -> "Check Calib"
+                        planeOk -> "Ready to Scan"
+                        else -> "Needs Plane"
+                    },
+                )
+                b.cleanCalibHealthBadge.setTextColor(
+                    when {
+                        anyPoor -> 0xFFFDA4AF.toInt()
+                        planeOk -> 0xFF6EE7B7.toInt()
+                        else -> 0xFFFDE68A.toInt()
+                    },
+                )
+                b.cleanCalibHealthBadge.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * dp
+                    setColor(
+                        when {
+                            anyPoor -> 0x33F43F5E
+                            planeOk -> 0x2610B981
+                            else -> 0x28F59E0B
+                        },
+                    )
+                }
+                val autoGrade = autoPl?.qualityGrade()
+                b.cleanCalibPlaneTitle.setIfChanged(
+                    when {
+                        autoGrade != null -> "${if (autoGrade.name == "GOOD") "✓" else if (autoGrade.name == "FAIR") "◐" else "⚠"} Plane · ${autoGrade.label}"
+                        boardPl != null -> "✓ Plane"
+                        else -> "○ Plane"
+                    },
+                )
+                b.cleanCalibPlaneTitle.setTextColor(
+                    when {
+                        autoGrade?.name == "BAD" -> 0xFFFB7185.toInt()
+                        autoGrade?.name == "FAIR" -> 0xFFFBBF24.toInt()
+                        planeOk -> 0xFF34D399.toInt()
+                        else -> 0xFFFBBF24.toInt()
+                    },
+                )
+                b.cleanCalibPlaneVal.setIfChanged(
+                    when {
+                        autoPl != null -> "%.1f mm".format(Locale.US, autoPl.baselineMm)
+                        boardPl != null -> "%.1f mm".format(Locale.US, boardPl.first)
+                        else -> "Sweep desk"
+                    },
+                )
+                val rigNow = stereoRig
+                b.cleanCalibStereoTitle.setIfChanged(
+                    when {
+                        stereoGradeA != null -> {
+                            val icon = when (stereoGradeA.grade) {
+                                CalibrationQuality.Grade.GOOD -> "✓"
+                                CalibrationQuality.Grade.FAIR -> "◐"
+                                CalibrationQuality.Grade.POOR -> "⚠"
+                            }
+                            "$icon Stereo · ${stereoGradeA.grade.label}"
+                        }
+                        rigNow != null -> "✓ Stereo"
+                        else -> "○ Stereo"
+                    },
+                )
+                b.cleanCalibStereoTitle.setTextColor(
+                    when {
+                        stereoGradeA?.grade == CalibrationQuality.Grade.POOR -> 0xFFFB7185.toInt()
+                        stereoGradeA?.grade == CalibrationQuality.Grade.FAIR -> 0xFFFBBF24.toInt()
+                        rigNow != null || stereoGradeA != null -> 0xFF34D399.toInt()
+                        else -> 0xFF94A3B8.toInt()
+                    },
+                )
+                b.cleanCalibStereoVal.setIfChanged(
+                    rigNow?.let { "%.1f mm".format(Locale.US, it.baselineMm) } ?: "Mono",
+                )
+                b.cleanCalibDiodeTitle.setIfChanged(if (diodeMm.isFinite()) "✓ Diode" else "◐ Diode")
+                b.cleanCalibDiodeTitle.setTextColor(if (diodeMm.isFinite()) 0xFF34D399.toInt() else 0xFFFBBF24.toInt())
+                b.cleanCalibDiodeVal.setIfChanged(
+                    if (diodeMm.isFinite()) "%+.0f mm".format(Locale.US, diodeMm) else "Learning",
+                )
+                val fmRng = processor.focusIntrinsicsModel.calibratedRangeDiopters
+                val kTag = when {
+                    curveGradeA != null -> "K(D) ${curveGradeA.grade.label}"
+                    wideGradeA != null -> "K ${wideGradeA.grade.label}"
+                    else -> null
+                }
+                val focusShort = when {
+                    fmRng != null && kTag != null ->
+                        "Focus: %s · %s (%.0f–%.0f cm)".format(Locale.US, st.focusMode.label, kTag, 100.0 / fmRng.second, 100.0 / fmRng.first)
+                    fmRng != null ->
+                        "Focus: %s · K(D) %.0f–%.0f cm".format(Locale.US, st.focusMode.label, 100.0 / fmRng.second, 100.0 / fmRng.first)
+                    kTag != null ->
+                        "Focus: %s · %s".format(Locale.US, st.focusMode.label, kTag)
+                    else ->
+                        "Focus: ${st.focusMode.label}"
+                }
+                b.cleanCalibFocusText.setIfChanged(focusShort)
+                // Active calibration 1-line progress cue
+                if (fullRigCalibActive || focusCurveActive || calibActive || planeActive) {
+                    val cueLine = body.lineSequence().firstOrNull { it.isNotBlank() } ?: "Calibrating…"
+                    b.cleanSmartCue.setIfChanged(cueLine)
+                }
+                // Bind Clean Calibrate action pills directly to `acts`
+                val calibBtns = listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4)
+                calibBtns.forEachIndexed { i, tv ->
+                    val a = acts.getOrNull(i)
+                    tv.visibility = if (a == null) View.GONE else View.VISIBLE
+                    if (a != null) {
+                        tv.setIfChanged(a.label)
+                        tv.isEnabled = a.enabled
+                        tv.alpha = if (a.enabled) 1f else 0.42f
+                    }
+                }
+            } else {
+                b.cleanCalibActionRow.visibility = View.GONE
+            }
+        }
         updateScanBoxBar()
         syncVioPointsAndPreScanUi()
+        applyCleanChromeVisibility()
     }
 
     private fun TextView.setIfChanged(s: String) {
@@ -8764,8 +10125,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applySettingsLive()
         renderWizard()
 
-        val title = if (saved) "20–60 cm Autofocus Curve Saved!" else if (completed) "Focus Curve Rejected" else "Focus Curve Cancelled"
+        cachedCalibGradesKey = -1L
+        val curveAssess = if (saved) CalibrationQuality.assessFocusCurve(activeModel) else null
+        val title = when {
+            saved && curveAssess != null -> "Focus Curve Saved · [${curveAssess.grade.label}]"
+            saved -> "20–60 cm Autofocus Curve Saved!"
+            completed -> "Focus Curve Rejected"
+            else -> "Focus Curve Cancelled"
+        }
         val bodyText = if (saved) {
+            val gradeHeader = curveAssess?.let { a ->
+                val why = if (a.reasons.isNotEmpty()) "\nNote: ${a.reasonsJoined}" else ""
+                "Quality: ${a.grade.label} (${a.summary})$why\n\n"
+            }.orEmpty()
             val modeMsg = when (nextMode) {
                 AppSettings.FocusMode.FOCUS_SWEEP ->
                     "Focus Sweep stays active with live K(D) across your calibrated range!"
@@ -8774,7 +10146,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 else ->
                     "Active in Live Laser AF, 3D Box AF, and Focus Sweep — ready to scan across 20–60 cm!"
             }
-            "Saved to wide_focus_curve.json and active across Laser, Focus Sweep, Stereo Plane, Stereo SuperVINS, & Recording:\n\n" +
+            gradeHeader +
+                "Saved to wide_focus_curve.json and active across Laser, Focus Sweep, Stereo Plane, Stereo SuperVINS, & Recording:\n\n" +
                 activeModel.summaryText() +
                 "\n\n$modeMsg"
         } else {
@@ -9022,8 +10395,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
         FullRigCalibController.Phase.MOTION_WAIT -> listOf(
             Act("Start 35s 6-DoF") { fullRigCalib.startMotionRecording() },
+            Act("Redo Step 2") { fullRigCalib.redoStereoStep() },
             Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null, null,
+            null,
         )
         FullRigCalibController.Phase.MOTION_RECORDING -> listOf(
             Act("Solve Now", enabled = fullRigCalib.canSolveMotionNow()) { fullRigCalib.triggerMotionSolve() },
@@ -9032,22 +10406,312 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
         FullRigCalibController.Phase.REVIEW -> listOf(
             Act("Review & Save") { ui.finalResult?.let { showFullRigReviewDialog(it) } },
+            Act("Redo Step 2") { fullRigCalib.redoStereoStep() },
             Act("Redo Step 3") { fullRigCalib.redoMotionStep() },
             Act("Discard") { finishFullRigCalibration(saved = false) },
-            null,
         )
         FullRigCalibController.Phase.IDLE -> listOf(null, null, null, null)
     }
 
     private fun showFullRigReviewDialog(result: RigCalibrationWriter.RigCalibResult) {
         if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
-            .setTitle("Full Rig Calibration Ready")
-            .setMessage(RigCalibrationWriter.formatReviewSummary(result))
-            .setPositiveButton("Save & Apply") { _, _ -> applyFullRigCalibration(result) }
-            .setNeutralButton("Redo Step 3") { _, _ -> fullRigCalib.redoMotionStep() }
-            .setNegativeButton("Discard") { _, _ -> finishFullRigCalibration(saved = false) }
-            .show()
+        val report = CalibrationQuality.assessFullRig(
+            result = result,
+            widePriorFx960 = result.widePriorFx960.takeIf { it.isFinite() && it > 50.0 },
+            uwPriorFx960 = result.uwPriorFx960.takeIf { it.isFinite() && it > 50.0 },
+            factoryBaselineMeters = result.factoryBaselineMeters.takeIf { it.isFinite() && it >= 0.003 },
+        )
+        val dp = resources.displayMetrics.density
+        fun d(v: Float) = (v * dp).toInt()
+        fun pillBg(fill: Int, stroke: Int, radiusDp: Float = 14f) = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * dp
+            setColor(fill)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), stroke)
+        }
+        fun gradeStyle(g: CalibrationQuality.Grade): Triple<Int, Int, Int> = when (g) {
+            CalibrationQuality.Grade.GOOD -> Triple(0xFF34D399.toInt(), 0x2610B981, 0x6634D399)
+            CalibrationQuality.Grade.FAIR -> Triple(0xFFFBBF24.toInt(), 0x28F59E0B, 0x66FBBF24)
+            CalibrationQuality.Grade.POOR -> Triple(0xFFFB7185.toInt(), 0x33F43F5E, 0x80FB7185.toInt())
+        }
+
+        val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val root = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF10131C.toInt())
+                setStroke((1f * dp).toInt().coerceAtLeast(1), 0x24FFFFFF)
+            }
+            setPadding(d(16f), d(10f), d(16f), d(24f))
+        }
+        root.addView(
+            android.view.View(this).apply {
+                background = pillBg(0x40FFFFFF, 0x00000000, 999f)
+                layoutParams = android.widget.LinearLayout.LayoutParams(d(40f), d(4f)).apply {
+                    gravity = android.view.Gravity.CENTER_HORIZONTAL
+                    bottomMargin = d(12f)
+                }
+            },
+        )
+        // Header with Overall Grade pill
+        val (ovFg, ovBg, ovStroke) = gradeStyle(report.overall)
+        val header = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = d(12f) }
+        }
+        val titleCol = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(
+            android.widget.TextView(this).apply {
+                text = "Rig Calibration Review"
+                textSize = 18f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFFF8FAFC.toInt())
+            },
+        )
+        titleCol.addView(
+            android.widget.TextView(this).apply {
+                text = "Previous files backed up automatically before save"
+                textSize = 11.5f
+                setTextColor(0xFF94A3B8.toInt())
+            },
+        )
+        header.addView(titleCol)
+        header.addView(
+            android.widget.TextView(this).apply {
+                text = "OVERALL ${report.overall.label}"
+                textSize = 11f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(ovFg)
+                background = pillBg(ovBg, ovStroke, 999f)
+                setPadding(d(12f), d(6f), d(12f), d(6f))
+            },
+        )
+        root.addView(header)
+
+        val scroll = android.widget.ScrollView(this).apply {
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            isVerticalScrollBarEnabled = false
+        }
+        val bodyCol = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+
+        fun addMetricCard(
+            title: String,
+            assess: CalibrationQuality.Assessment,
+            metricsLine: String,
+            extraLine: String? = null,
+        ) {
+            val (fg, bg, stroke) = gradeStyle(assess.grade)
+            val card = android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                background = pillBg(0xFF161B28.toInt(), if (assess.grade == CalibrationQuality.Grade.POOR) 0x66FB7185 else 0x1EFFFFFF, 14f)
+                setPadding(d(14f), d(11f), d(14f), d(11f))
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = d(8f) }
+            }
+            val top = android.widget.LinearLayout(this).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            top.addView(
+                android.widget.TextView(this).apply {
+                    text = title
+                    textSize = 14f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(0xFFF8FAFC.toInt())
+                    layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                },
+            )
+            top.addView(
+                android.widget.TextView(this).apply {
+                    text = assess.grade.label
+                    textSize = 10.5f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(fg)
+                    background = pillBg(bg, stroke, 999f)
+                    setPadding(d(9f), d(3f), d(9f), d(3f))
+                },
+            )
+            card.addView(top)
+            card.addView(
+                android.widget.TextView(this).apply {
+                    text = metricsLine
+                    textSize = 12f
+                    setTextColor(0xFFCBD5E1.toInt())
+                    setPadding(0, d(5f), 0, 0)
+                },
+            )
+            if (!extraLine.isNullOrBlank()) {
+                card.addView(
+                    android.widget.TextView(this).apply {
+                        text = extraLine
+                        textSize = 11f
+                        setTextColor(0xFF94A3B8.toInt())
+                        setPadding(0, d(2f), 0, 0)
+                    },
+                )
+            }
+            if (assess.reasons.isNotEmpty()) {
+                card.addView(
+                    android.widget.TextView(this).apply {
+                        text = "⚠ ${assess.reasonsJoined}"
+                        textSize = 11.5f
+                        setTextColor(fg)
+                        setPadding(0, d(5f), 0, 0)
+                    },
+                )
+            }
+            bodyCol.addView(card)
+        }
+
+        // Wide Camera K card
+        val w960 = result.wide.toCanonical960()
+        val wEdge = if (result.wide.edgeDistortPx960.isFinite()) result.wide.edgeDistortPx960 else RigCalibrationWriter.cornerDistortionPx960(w960)
+        val wCov = if (result.wide.coveragePct > 1.0) String.format(Locale.US, " · cov %.0f%%", result.wide.coveragePct) else ""
+        addMetricCard(
+            title = String.format(Locale.US, "Wide Camera K (%.1f D)", result.refFocusDiopters),
+            assess = report.wide,
+            metricsLine = String.format(Locale.US, "RMS %.2f px · fx %.1f · fy %.1f · corner %.1f px%s", result.wide.rmsPx, w960.fx, w960.fy, wEdge, wCov),
+            extraLine = String.format(Locale.US, "cx %.1f · cy %.1f · k1=%.3f k2=%.3f (%dx%d)", w960.cx, w960.cy, w960.dist.getOrElse(0) { 0.0 }, w960.dist.getOrElse(1) { 0.0 }, w960.width, w960.height),
+        )
+
+        // Ultrawide Camera K & Stereo Rig cards
+        if (result.uw != null && report.uw != null && result.stereo != null && report.stereo != null) {
+            val u960 = result.uw.toCanonical960()
+            val uEdge = if (result.uw.edgeDistortPx960.isFinite()) result.uw.edgeDistortPx960 else RigCalibrationWriter.cornerDistortionPx960(u960)
+            val uCov = if (result.uw.coveragePct > 1.0) String.format(Locale.US, " · cov %.0f%%", result.uw.coveragePct) else ""
+            addMetricCard(
+                title = "Ultrawide Camera K",
+                assess = report.uw,
+                metricsLine = String.format(Locale.US, "RMS %.2f px · fx %.1f · fy %.1f · corner %.1f px%s", result.uw.rmsPx, u960.fx, u960.fy, uEdge, uCov),
+                extraLine = String.format(Locale.US, "cx %.1f · cy %.1f · k1=%.3f k2=%.3f (%dx%d)", u960.cx, u960.cy, u960.dist.getOrElse(0) { 0.0 }, u960.dist.getOrElse(1) { 0.0 }, u960.width, u960.height),
+            )
+            val st = result.stereo
+            val crossStr = if (result.camImu.stereoRotCheckDeg > 0.001) {
+                String.format(Locale.US, " · stereo-IMU %.2f°", result.camImu.stereoRotCheckDeg)
+            } else ""
+            addMetricCard(
+                title = "Stereo Rig (Wide ↔ UW)",
+                assess = report.stereo,
+                metricsLine = String.format(Locale.US, "Baseline %.2f mm · tilt %.2f° · stereo RMS %.2f px%s", st.baselineMeters * 1000.0, st.relativeAngleDeg, st.rmsPx, crossStr),
+            )
+        }
+
+        // Camera ↔ IMU card
+        val ci = result.camImu
+        val primMat = if (ci.primaryCam == "uw") ci.tUwImu else ci.tWideImu
+        val primLever = ci.leverArmMm(primMat)
+        val tdStr = if (result.hasStereo) {
+            String.format(Locale.US, "Wide td %+.2f ms · UW td %+.2f ms", ci.tdWideSec * 1000.0, ci.tdUwSec * 1000.0)
+        } else {
+            String.format(Locale.US, "Wide td %+.2f ms", ci.tdWideSec * 1000.0)
+        }
+        addMetricCard(
+            title = "Camera ↔ IMU (${ci.primaryCam.uppercase(Locale.US)} anchor)",
+            assess = report.camImu,
+            metricsLine = String.format(Locale.US, "Rot RMS %.2f° (%d pairs) · Accel %.3f m/s (%d triples)", ci.rotRmsDeg, ci.rotPairs, ci.accelRmsMps, ci.accelTriples),
+            extraLine = String.format(Locale.US, "Lever arm %.1f mm · %s", primLever, tdStr),
+        )
+
+        if (report.overall == CalibrationQuality.Grade.POOR) {
+            bodyCol.addView(
+                android.widget.TextView(this).apply {
+                    text = "One or more sections scored POOR. Redoing Step 2 (half-ball + all 4 corners) or Step 3 (smooth 6-DoF motion) is recommended before saving."
+                    textSize = 11.5f
+                    setTextColor(0xFFFDA4AF.toInt())
+                    background = pillBg(0x28F43F5E, 0x66FB7185, 12f)
+                    setPadding(d(12f), d(10f), d(12f), d(10f))
+                    layoutParams = android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = d(8f) }
+                },
+            )
+        }
+
+        scroll.addView(bodyCol)
+        root.addView(scroll)
+
+        // Primary Save & Apply CTA
+        root.addView(
+            android.widget.TextView(this).apply {
+                text = if (report.overall == CalibrationQuality.Grade.POOR) "Save Anyway" else "Save & Apply Calibration"
+                textSize = 14.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(0xFFFFFFFF.toInt())
+                gravity = android.view.Gravity.CENTER
+                background = pillBg(
+                    if (report.overall == CalibrationQuality.Grade.POOR) 0xFF9F1239.toInt() else 0xFF6366F1.toInt(),
+                    if (report.overall == CalibrationQuality.Grade.POOR) 0x80FB7185.toInt() else 0x40FFFFFF,
+                    14f,
+                )
+                setPadding(d(16f), d(13f), d(16f), d(13f))
+                layoutParams = android.widget.LinearLayout.LayoutParams(
+                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = d(10f); bottomMargin = d(8f) }
+                setOnClickListener {
+                    sheet.dismiss()
+                    cachedCalibGradesKey = -1L
+                    applyFullRigCalibration(result)
+                }
+            },
+        )
+        // Secondary actions row: Redo Step 2 | Redo Step 3 | Discard
+        val btnRow = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        fun addSecBtn(label: String, textColor: Int, marginEndDp: Float, onClick: () -> Unit) {
+            btnRow.addView(
+                android.widget.TextView(this).apply {
+                    text = label
+                    textSize = 12.5f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(textColor)
+                    gravity = android.view.Gravity.CENTER
+                    background = pillBg(0xFF181D2B.toInt(), 0x24FFFFFF, 12f)
+                    setPadding(d(8f), d(10f), d(8f), d(10f))
+                    layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (marginEndDp > 0f) marginEnd = d(marginEndDp)
+                    }
+                    setOnClickListener {
+                        sheet.dismiss()
+                        onClick()
+                    }
+                },
+            )
+        }
+        addSecBtn("Redo Step 2", 0xFF93C5FD.toInt(), 6f) { fullRigCalib.redoStereoStep() }
+        addSecBtn("Redo Step 3", 0xFFE2E8F0.toInt(), 6f) { fullRigCalib.redoMotionStep() }
+        addSecBtn("Discard", 0xFFFDA4AF.toInt(), 0f) { finishFullRigCalibration(saved = false) }
+        root.addView(btnRow)
+
+        sheet.setContentView(root)
+        sheet.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        sheet.behavior.skipCollapsed = true
+        sheet.window?.findViewById<android.view.View>(com.google.android.material.R.id.design_bottom_sheet)
+            ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        sheet.show()
     }
 
     private fun applyFullRigCalibration(result: RigCalibrationWriter.RigCalibResult) {
@@ -9382,12 +11046,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             rangePausedByApp = false
             processor.recordingActive = true
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
-            val stNow = settings
             if (stereoRig != null && stereoDepth.enabled) {
-                if (stNow?.stereoLaserMask == true && stereoDepth.lockedVolume == null) {
-                    val poseNow = processor.lastVioPose16?.let { RigidPose.fromRowMajor16(it, 1.0) }
-                    stereoDepth.lockForegroundVolumeFromLatest(poseNow)
-                }
                 if (!laserOnly) {
                     stereoDepth.resetSeedCloud()
                     processor.stereoAccumulateSeedCloud = true
@@ -10014,124 +11673,241 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
+    /** Sleek obsidian bottom sheet for Splat Capture v2 Setup. */
     private fun showSplatCaptureSetupDialog() {
         cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
         val dp = resources.displayMetrics.density
-        val pad = (16 * dp).roundToInt()
+        fun px(v: Float) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, r: Float = 12f, sw: Float = 1f) =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
+            }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, (10 * dp).roundToInt(), pad, (8 * dp).roundToInt())
-        }
-
-        fun addSection(title: String) {
-            root.addView(
-                TextView(this).apply {
-                    text = title
-                    textSize = 13f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setPadding(0, (10 * dp).roundToInt(), 0, (4 * dp).roundToInt())
-                },
-            )
-        }
-
-        // 1. Capture Mode & Resolution
-        addSection("Capture Mode & Resolution")
         val yuvSz = analysisSize ?: inf.analysisSizes.firstOrNull()
-        val luckyLabel = if (yuvSz != null) {
-            "Lucky 60Hz (${yuvSz.width}×${yuvSz.height} · zero-lag sharp burst)"
-        } else {
-            "Lucky 60Hz (zero-lag sharp burst)"
-        }
+        val luckyLabel = if (yuvSz != null) "Lucky 60Hz (${yuvSz.width}×${yuvSz.height})" else "Lucky 60Hz (zero-lag)"
         val autoSize = CameraController.pickSplatStillSizes(inf, maxLongSide = 2048).firstOrNull()
-        val autoLabel = if (autoSize != null) "HD Still Auto (≤2048 px · ${autoSize.width}×${autoSize.height})" else "HD Still Auto (≤2048 px)"
+        val autoLabel = if (autoSize != null) "HD Still Auto (${autoSize.width}×${autoSize.height})" else "HD Still Auto (≤2048)"
         val sizes = inf.stillSizes.distinctBy { it.width to it.height }
         val resKeys = ArrayList<String>(sizes.size + 2).apply {
-            add("lucky")
-            add("auto")
-            sizes.forEach { add("${it.width}x${it.height}") }
+            add("lucky"); add("auto"); sizes.forEach { add("${it.width}x${it.height}") }
         }
         val resLabels = ArrayList<String>(sizes.size + 2).apply {
-            add(luckyLabel)
-            add(autoLabel)
-            sizes.forEach { sz ->
-                val mp = (sz.width.toDouble() * sz.height.toDouble()) / 1_000_000.0
-                add(String.format(Locale.US, "HD Still %d×%d (%.1f MP)", sz.width, sz.height, mp))
-            }
+            add(luckyLabel); add(autoLabel)
+            sizes.forEach { sz -> add(String.format(Locale.US, "HD %d×%d (%.1f MP)", sz.width, sz.height, sz.width * sz.height / 1e6)) }
         }
-        val resSpinner = android.widget.Spinner(this).apply {
-            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, resLabels)
-            val idx = resKeys.indexOf(splatStillResolutionPref()).takeIf { it >= 0 } ?: 0
-            setSelection(idx)
-        }
-        root.addView(resSpinner)
+        var selResIdx = resKeys.indexOf(splatStillResolutionPref()).takeIf { it >= 0 } ?: 0
 
-        // 2. Photo Budget
-        addSection("Photo Budget (All-Pose Deduplicated)")
         val budgetValues = listOf(80, 120, 160, 240)
-        val budgetLabels = listOf("80 photos (quick)", "120 photos (standard)", "160 photos (detailed)", "240 photos (full dome / PC)")
-        val budgetSpinner = android.widget.Spinner(this).apply {
-            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, budgetLabels)
-            val curB = splatMaxPhotosPref()
-            val idx = budgetValues.indexOfFirst { it == curB }.takeIf { it >= 0 } ?: 1
-            setSelection(idx)
-        }
-        root.addView(budgetSpinner)
+        var selBudgetIdx = budgetValues.indexOfFirst { it == splatMaxPhotosPref() }.takeIf { it >= 0 } ?: 1
 
-        // 3. Viewpoint Angular Spacing
-        addSection("Orbit Angular Spacing (Distance-Adaptive)")
         val spacingValues = listOf(8f, 10f, 14f)
-        val spacingLabels = listOf("Tight (8° · small/detailed parts)", "Standard (10° · balanced)", "Wide (14° · fast large scenes)")
-        val spacingSpinner = android.widget.Spinner(this).apply {
-            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, spacingLabels)
-            val curSp = splatSpacingDegPref().toFloat()
-            val idx = spacingValues.indices.minByOrNull { kotlin.math.abs(spacingValues[it] - curSp) } ?: 1
-            setSelection(idx)
-        }
-        root.addView(spacingSpinner)
-
-        // 4. Photometric Lock & Shutter Ceiling
-        addSection("Photometric Consistency (Anti-Floater)")
-        val lockPhotoSwitch = android.widget.CheckBox(this).apply {
-            text = "Lock AE + AWB on start (constant brightness & white balance)"
-            isChecked = splatLockPhotometryPref()
-        }
-        root.addView(lockPhotoSwitch)
+        val spacingLabels = listOf("8° Tight", "10° Bal", "14° Wide")
+        var selSpacingIdx = spacingValues.indices.minByOrNull { kotlin.math.abs(spacingValues[it] - splatSpacingDegPref().toFloat()) } ?: 1
 
         val shutterValuesUs = listOf(4_000L, 8_000L, 10_000L, 0L)
-        val shutterLabels = listOf("Shutter cap ≤ 1/250 s (crispest)", "Shutter cap ≤ 1/125 s (recommended)", "Shutter cap ≤ 1/100 s (dim indoor)", "Auto shutter (no cap)")
-        val shutterSpinner = android.widget.Spinner(this).apply {
-            adapter = android.widget.ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, shutterLabels)
-            val curSh = splatMaxShutterUsPref()
-            val idx = shutterValuesUs.indexOfFirst { it == curSh }.takeIf { it >= 0 } ?: 1
-            setSelection(idx)
-        }
-        root.addView(shutterSpinner)
+        val shutterLabels = listOf("1/250s", "1/125s", "1/100s", "Auto")
+        var selShutterIdx = shutterValuesUs.indexOfFirst { it == splatMaxShutterUsPref() }.takeIf { it >= 0 } ?: 1
 
-        val lockFocusSwitch = android.widget.CheckBox(this).apply {
-            text = "Lock focus distance on start (zero focus breathing; off = AF-settled)"
-            isChecked = splatLockFocusPref()
-        }
-        root.addView(lockFocusSwitch)
+        var lockPhoto = splatLockPhotometryPref()
+        var lockFocus = splatLockFocusPref()
 
-        val scroll = android.widget.ScrollView(this).apply { addView(root) }
-        AlertDialog.Builder(this)
-            .setTitle("Splat Capture v2 Setup")
-            .setView(scroll)
-            .setPositiveButton("Apply") { _, _ ->
+        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF11151F.toInt())
+                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+            }
+            setPadding(px(16f), px(10f), px(16f), px(18f))
+        }
+        sheet.addView(View(this).apply {
+            background = rounded(0x40FFFFFF, r = 99f)
+            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(10f)
+            }
+        })
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(10f)
+            }
+        }
+        hdr.addView(TextView(this).apply {
+            text = "Splat Capture Setup"
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(TextView(this).apply {
+            text = "Cancel"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+            background = rounded(0x18FFFFFF, r = 999f)
+            setPadding(px(12f), px(5f), px(12f), px(5f))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(hdr)
+
+        val scroll = android.widget.ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(content)
+        sheet.addView(scroll)
+
+        fun addHeading(t: String) {
+            content.addView(TextView(this).apply {
+                text = t.uppercase(Locale.US)
+                textSize = 10.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                letterSpacing = 0.08f
+                setTextColor(0xFF64748B.toInt())
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(12f)
+                    bottomMargin = px(6f)
+                }
+            })
+        }
+
+        fun addChipRow(labels: List<String>, getIdx: () -> Int, setIdx: (Int) -> Unit) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val views = ArrayList<TextView>()
+            fun paint() {
+                val cur = getIdx()
+                views.forEachIndexed { idx, tv ->
+                    val on = idx == cur
+                    tv.background = rounded(if (on) 0xFF6366F1.toInt() else 0xFF161B27.toInt(), if (on) 0xFF818CF8.toInt() else 0x1AFFFFFF, r = 10f)
+                    tv.setTextColor(if (on) Color.WHITE else 0xFF94A3B8.toInt())
+                    tv.setTypeface(null, if (on) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                }
+            }
+            labels.forEachIndexed { idx, lbl ->
+                val tv = TextView(this).apply {
+                    text = lbl
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setPadding(px(6f), px(10f), px(6f), px(10f))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = px(6f)
+                    }
+                    setOnClickListener { setIdx(idx); paint() }
+                }
+                views += tv
+                row.addView(tv)
+            }
+            paint()
+            content.addView(row)
+        }
+
+        // Capture Resolution row (cycles / opens crisp obsidian list)
+        addHeading("Capture Mode & Resolution")
+        val resValTv = TextView(this).apply {
+            text = resLabels[selResIdx]
+            textSize = 13.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val resCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(0xFF161B27.toInt(), 0x24FFFFFF, r = 12f)
+            setPadding(px(14f), px(12f), px(14f), px(12f))
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Capture Mode & Resolution")
+                    .setSingleChoiceItems(resLabels.toTypedArray(), selResIdx) { d, w ->
+                        selResIdx = w
+                        resValTv.text = resLabels[w]
+                        d.dismiss()
+                    }
+                    .show()
+            }
+        }
+        resCard.addView(resValTv)
+        resCard.addView(TextView(this).apply { text = "Change ▾"; textSize = 12f; setTypeface(null, android.graphics.Typeface.BOLD); setTextColor(0xFF93C5FD.toInt()) })
+        content.addView(resCard)
+
+        addHeading("Photo Budget")
+        addChipRow(budgetValues.map { "$it" }, { selBudgetIdx }, { selBudgetIdx = it })
+
+        addHeading("Orbit Angular Spacing")
+        addChipRow(spacingLabels, { selSpacingIdx }, { selSpacingIdx = it })
+
+        addHeading("Shutter Speed Cap")
+        addChipRow(shutterLabels, { selShutterIdx }, { selShutterIdx = it })
+
+        addHeading("Photometric & Focus Lock")
+        val swCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
+            setPadding(px(14f), px(6f), px(14f), px(6f))
+        }
+        fun addSw(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, px(6f), 0, px(6f))
+            }
+            r.addView(TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(0xFFE2E8F0.toInt())
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(8f) }
+            })
+            r.addView(com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+                isChecked = checked
+                setOnCheckedChangeListener { _, c -> onChange(c) }
+            })
+            swCard.addView(r)
+        }
+        addSw("Lock AE + AWB on start (constant brightness)", lockPhoto) { lockPhoto = it }
+        swCard.addView(View(this).apply {
+            setBackgroundColor(0x14FFFFFF)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1))
+        })
+        addSw("Lock focus distance on start (zero breathing)", lockFocus) { lockFocus = it }
+        content.addView(swCard)
+
+        sheet.addView(TextView(this).apply {
+            text = "Apply"
+            textSize = 14.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(0xFF6366F1.toInt(), 0xFF818CF8.toInt(), r = 13f)
+            setPadding(px(16f), px(13f), px(16f), px(13f))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(14f)
+            }
+            setOnClickListener {
                 prefs().edit()
-                    .putString("splat_still_resolution", resKeys[resSpinner.selectedItemPosition.coerceIn(0, resKeys.lastIndex)])
-                    .putInt("splat_max_photos", budgetValues[budgetSpinner.selectedItemPosition.coerceIn(0, budgetValues.lastIndex)])
-                    .putFloat("splat_spacing_deg", spacingValues[spacingSpinner.selectedItemPosition.coerceIn(0, spacingValues.lastIndex)])
-                    .putBoolean("splat_lock_photometry", lockPhotoSwitch.isChecked)
-                    .putLong("splat_max_shutter_us", shutterValuesUs[shutterSpinner.selectedItemPosition.coerceIn(0, shutterValuesUs.lastIndex)])
-                    .putBoolean("splat_lock_focus", lockFocusSwitch.isChecked)
+                    .putString("splat_still_resolution", resKeys[selResIdx.coerceIn(0, resKeys.lastIndex)])
+                    .putInt("splat_max_photos", budgetValues[selBudgetIdx.coerceIn(0, budgetValues.lastIndex)])
+                    .putFloat("splat_spacing_deg", spacingValues[selSpacingIdx.coerceIn(0, spacingValues.lastIndex)])
+                    .putBoolean("splat_lock_photometry", lockPhoto)
+                    .putLong("splat_max_shutter_us", shutterValuesUs[selShutterIdx.coerceIn(0, shutterValuesUs.lastIndex)])
+                    .putBoolean("splat_lock_focus", lockFocus)
                     .apply()
                 renderWizard()
+                dlg.dismiss()
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        })
+
+        dlg.setContentView(sheet)
+        dlg.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        dlg.show()
+        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
     private fun startSplatCapture() {
@@ -10903,13 +12679,112 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    /** Quick picker for SuperVINS VIO, Handheld VIO + 12 mm Tags, Turntable Tags Only, & A4 PDF printing. */
+    /** Sleek obsidian bottom sheet for SuperVINS VIO, Handheld VIO + 12 mm Tags, Turntable Tags Only, & A4 PDF printing. */
     private fun showTagModeDialog() {
         val sizeStr = String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)
         val cur = tagTracker.mode
         val loopClosureOn = settings?.laserLoopClosure ?: AppSettings.load(this).laserLoopClosure
-        val actions = ArrayList<Pair<String, () -> Unit>>()
-        actions += ((if (cur == TagTracker.Mode.OFF) "✓ " else "") + "SuperVINS VIO (marker-free)") to {
+
+        val dp = resources.displayMetrics.density
+        fun px(v: Float) = (v * dp).toInt()
+        fun rounded(fill: Int, stroke: Int = 0, r: Float = 13f, sw: Float = 1f) =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
+            }
+
+        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                setColor(0xFF11151F.toInt())
+                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+            }
+            setPadding(px(16f), px(10f), px(16f), px(20f))
+        }
+        sheet.addView(View(this).apply {
+            background = rounded(0x40FFFFFF, r = 99f)
+            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = px(10f)
+            }
+        })
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(12f)
+            }
+        }
+        hdr.addView(TextView(this).apply {
+            text = "Tracking & $sizeStr mm Tags"
+            textSize = 16.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(TextView(this).apply {
+            text = "Close"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+            background = rounded(0x18FFFFFF, r = 999f)
+            setPadding(px(12f), px(5f), px(12f), px(5f))
+            setOnClickListener { dlg.dismiss() }
+        })
+        sheet.addView(hdr)
+
+        fun addModeCard(title: String, sub: String, selected: Boolean, onClick: () -> Unit) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(
+                    if (selected) 0xFF1A2238.toInt() else 0xFF161B27.toInt(),
+                    if (selected) 0xFF6366F1.toInt() else 0x1AFFFFFF,
+                    r = 13f,
+                    sw = if (selected) 1.3f else 1f,
+                )
+                setPadding(px(14f), px(12f), px(14f), px(12f))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = px(8f)
+                }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onClick()
+                }
+            }
+            val tc = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            tc.addView(TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            })
+            tc.addView(TextView(this).apply {
+                text = sub
+                textSize = 11.5f
+                setTextColor(0xFF94A3B8.toInt())
+            })
+            card.addView(tc)
+            if (selected) {
+                card.addView(TextView(this).apply {
+                    text = "✓"
+                    textSize = 15f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(0xFF818CF8.toInt())
+                })
+            }
+            sheet.addView(card)
+        }
+
+        addModeCard("SuperVINS VIO", "Marker-free visual-inertial tracking (recommended)", cur == TagTracker.Mode.OFF) {
             if (cur != TagTracker.Mode.OFF && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
                 cancelPendingAutoBox(updateUi = false)
             }
@@ -10926,7 +12801,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             status("Pose source: SuperVINS VIO")
         }
-        actions += ((if (cur == TagTracker.Mode.VIO_PLUS_TAGS) "✓ " else "") + "VIO + $sizeStr mm Tags (Handheld — VIO + stickers)") to {
+
+        addModeCard("VIO + $sizeStr mm Tags", "Handheld — fuse printed stickers with VIO for shiny parts", cur == TagTracker.Mode.VIO_PLUS_TAGS) {
             if (cur != TagTracker.Mode.VIO_PLUS_TAGS && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
                 cancelPendingAutoBox(updateUi = false)
             }
@@ -10942,7 +12818,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             status("Pose source: Handheld VIO + $sizeStr mm Tags")
         }
-        actions += ((if (cur == TagTracker.Mode.TAGS_ONLY) "✓ " else "") + "$sizeStr mm Tags Only (Turntable / no IMU)") to {
+
+        addModeCard("$sizeStr mm Tags Only (Turntable)", "Disable IMU — track solely from 3D sticker constellation", cur == TagTracker.Mode.TAGS_ONLY) {
             if (cur != TagTracker.Mode.TAGS_ONLY && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
                 cancelPendingAutoBox(updateUi = false)
             }
@@ -10960,34 +12837,84 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             renderWizard()
             status("Pose source: $sizeStr mm Tags Only (Turntable)")
         }
-        actions += ("Offline laser-strip ICP (experimental): ${if (loopClosureOn) "ON" else "OFF"}") to {
-            val next = !loopClosureOn
-            AppSettings.saveLaserLoopClosure(this, next)
-            settings = AppSettings.load(this)
-        syncTrackRoiQuotaToPipeline()
-            status("Offline laser-strip ICP: ${if (next) "ON" else "OFF"}")
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(6f)
+            }
         }
-        actions += ("Print $sizeStr mm Tag Sheet (A4 PDF · 120 stickers)") to {
+        fun miniBtn(label: String, textCol: Int = 0xFF93C5FD.toInt(), onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(textCol)
+            gravity = Gravity.CENTER
+            background = rounded(0x16FFFFFF, 0x22FFFFFF, r = 10f)
+            setPadding(px(10f), px(10f), px(10f), px(10f))
+            setOnClickListener {
+                dlg.dismiss()
+                onClick()
+            }
+        }
+        actionRow.addView(miniBtn("Print $sizeStr mm PDF") {
             TagSheetExporter.saveAndShareA4Pdf(this, tagTracker.tagSizeMm)
-        }
-        if (cur != TagTracker.Mode.OFF) {
-            actions += ("Reset 3D tag constellation map") to {
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(6f) }
+        })
+        if (cur != TagTracker.Mode.TAGS_ONLY) {
+            actionRow.addView(miniBtn(if (vio?.tracking == true) "Stop VIO" else "Start VIO", 0xFFE2E8F0.toInt()) {
+                toggleVioTracking()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        } else {
+            actionRow.addView(miniBtn("Reset Tag Map", 0xFFFDA4AF.toInt()) {
                 tagTracker.reset()
                 status("3D tag constellation map reset")
-            }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
         }
-        if (cur != TagTracker.Mode.TAGS_ONLY) {
-            actions += (if (vio?.tracking == true) "Stop VIO tracking" else "Start VIO tracking now") to {
-                toggleVioTracking()
-            }
+        sheet.addView(actionRow)
+
+        if (cur != TagTracker.Mode.OFF && cur != TagTracker.Mode.TAGS_ONLY) {
+            sheet.addView(miniBtn("Reset 3D Tag Map", 0xFFFDA4AF.toInt()) {
+                tagTracker.reset()
+                status("3D tag constellation map reset")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = px(8f)
+                }
+            })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Tracking source")
-            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
-                actions.getOrNull(which)?.second?.invoke()
+
+        // Subtle footer toggle for experimental laser-strip ICP
+        val icpRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(4f), px(10f), px(2f), px(2f))
+        }
+        icpRow.addView(TextView(this).apply {
+            text = "Offline laser-strip ICP (experimental)"
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        icpRow.addView(com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+            isChecked = loopClosureOn
+            setOnCheckedChangeListener { _, next ->
+                AppSettings.saveLaserLoopClosure(this@MainActivity, next)
+                settings = AppSettings.load(this@MainActivity)
+                syncTrackRoiQuotaToPipeline()
+                status("Offline laser-strip ICP: ${if (next) "ON" else "OFF"}")
             }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        })
+        sheet.addView(icpRow)
+
+        dlg.setContentView(sheet)
+        dlg.show()
+        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
     // ── export and photo sessions ────────────────────────────────────────────

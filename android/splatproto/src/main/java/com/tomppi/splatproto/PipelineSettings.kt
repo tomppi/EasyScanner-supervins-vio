@@ -17,8 +17,6 @@ data class PipelineSettings(
     val sfmRollingShutter: Boolean = false,
     /** Feature frontend: 0 = Hybrid (SIFT + XFeat/LighterGlue NPU), 1 = XFeat+LighterGlue Fast (NPU), 2 = SIFT Classic. */
     val sfmFeatureMode: Int = FEATURE_MODE_HYBRID,
-    /** Experimental: enable optical image stabilisation while capturing. */
-    val ois: Boolean = false,
     val sfmMarkerMm: Float = 0f,
     // Cross3DGS Vulkan trainer parameters.
     val trainSteps: Int = 4_000,
@@ -160,7 +158,6 @@ data class PipelineSettings(
                 sfmDenseMaxImages = p.getInt("sfmDenseMaxImages", d.sfmDenseMaxImages),
                 sfmRollingShutter = p.getBoolean("sfmRollingShutter", d.sfmRollingShutter),
                 sfmFeatureMode = p.getInt("sfmFeatureMode", d.sfmFeatureMode).coerceIn(FEATURE_MODE_HYBRID, FEATURE_MODE_SIFT_ONLY),
-                ois = p.getBoolean("ois", d.ois),
                 sfmMarkerMm = p.getFloat("sfmMarkerMm", d.sfmMarkerMm),
                 trainSteps = p.getInt("trainSteps", d.trainSteps),
                 maxSplats = p.getInt("maxSplats", d.maxSplats),
@@ -224,7 +221,6 @@ data class PipelineSettings(
             .putInt("sfmDenseMaxImages", sfmDenseMaxImages)
             .putBoolean("sfmRollingShutter", sfmRollingShutter)
             .putInt("sfmFeatureMode", sfmFeatureMode.coerceIn(FEATURE_MODE_HYBRID, FEATURE_MODE_SIFT_ONLY))
-            .putBoolean("ois", ois)
             .putFloat("sfmMarkerMm", sfmMarkerMm)
             .putInt("trainSteps", trainSteps)
             .putInt("maxSplats", maxSplats)

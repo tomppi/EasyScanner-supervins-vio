@@ -112,6 +112,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         }
         postInvalidateOnAnimation()
     }
+    /** When true, hides the redundant floating `OBJ AF · X cm` text box below the reticle unless holding a jump. */
+    @Volatile var compactAfBadge: Boolean = false
+    /** Clean camera HUD mode: suppress idle yellow "VIO Points ON · Tap PRE-VIO" overlay banner until mapping or tracking starts. */
+    @Volatile var cleanHudMode: Boolean = true
     /** When true, draws a center aiming crosshair for legacy center-crop 3D Scan Box capture. */
     @Volatile var showAimCrosshair: Boolean = false
     /** True while foreground masking is running for a 2-Angle 3D Box capture. */
@@ -1246,8 +1250,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             canvas.restore()
         }
 
-        // Skip bottom-left legend pill when calibration/splat dome guides own that corner.
+        // Skip bottom-left legend pill when calibration/splat dome guides own that corner,
+        // or when idle in Clean Mode (so no stale yellow "Tap PRE-VIO" box clogs the viewfinder).
         if (domeGuide != null || splatDomeGuide != null) return
+        if (cleanHudMode && !mov.vioInitialized && !mov.preScanActive) return
 
         val padH = 10f * dp
         val padV = 7f * dp
@@ -1258,7 +1264,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val accentColor: Int
         if (!mov.vioInitialized) {
             line1 = when {
-                v == null || !v.tracking -> "VIO Points ON · Tap PRE-VIO to map model"
+                v == null || !v.tracking -> "VIO Points ON · Tap Map Photos + Laser"
                 else -> "Pre-scan VIO warming up — hold still, then move gently"
             }
             line2Hint = "Laser stays live for focus/scale · 0 scan pts saved until Start"
@@ -1278,11 +1284,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             line1 = "$prefix · ${mov.totalMapPts} pts ($detailPart · ${mov.loopAnchors} KFs$loopPart)"
             line2Hint = when {
                 mov.baLocked && mov.preScanActive ->
-                    "Zero-drift 3D jig locked — tap Start laser scan"
+                    "Zero-drift 3D jig locked — tap Start Scan"
                 mov.preScanActive && mov.loopAnchors >= 6 ->
-                    "Ready: tap LOCK to freeze 3D points (or Start laser to auto-lock)"
+                    "Ready: tap Lock Map to freeze 3D points (or Start Scan to auto-lock)"
                 mov.preScanActive ->
-                    "Orbit 360° to capture points on all sides → tap LOCK"
+                    "Orbit 360° to capture points on all sides → tap Lock Map"
                 else -> null
             }
             accentColor = when {
@@ -3003,7 +3009,8 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             canvas.drawArc(laserAfArcRect, -90f, 360f * hud.jumpProgress, false, laserAfJumpArcPaint)
         }
 
-        // Compact floating pill right beneath the reticle (clamped cleanly inside preview bounds).
+        // Compact floating pill right beneath the reticle (hidden in Clean Mode unless holding a depth jump).
+        if (compactAfBadge && !hud.holdingJump) return
         val label = when {
             hud.holdingJump && hud.focusCm > 0 && hud.pendingCm > 0 ->
                 if (isObject) "HOLD ${hud.focusCm}→${hud.pendingCm} cm"

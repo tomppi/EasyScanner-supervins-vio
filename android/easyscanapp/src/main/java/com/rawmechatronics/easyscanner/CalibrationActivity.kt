@@ -1,9 +1,16 @@
 package com.rawmechatronics.easyscanner
 
-import android.os.Bundle
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.widget.Button
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -15,162 +22,411 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Shows exactly what the camera model, laser plane and VIO are running with.
- * Read-only view of the files the engines load; plus a reset that makes the VIO
- * fall back to the calibrated defaults bundled in the APK.
+ * Calibration Hub: visual health summary cards (Laser Plane, Diode Auto-Ly, Stereo Rig,
+ * Focus Curve / Camera K), guided calibration actions, collapsible advanced/reset tools
+ * with confirmations, and a collapsible raw matrices/YAML diagnostics viewer.
  */
 class CalibrationActivity : android.app.Activity() {
 
     private lateinit var body: TextView
-    private lateinit var imuTrustBtn: Button
+    private lateinit var statusBanner: TextView
+    private lateinit var cardsContainer: LinearLayout
+    private lateinit var focusCurveBtn: TextView
+    private lateinit var zuptCalibBtn: TextView
+    private lateinit var imuTrustBtn: TextView
+    private lateinit var advBody: LinearLayout
+    private lateinit var advToggle: TextView
+    private lateinit var diagBody: LinearLayout
+    private lateinit var diagToggle: TextView
+    private var advExpanded = false
+    private var diagExpanded = false
 
     private val REQUEST_LOAD = 41
+
+    private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun roundedBg(fill: Int, stroke: Int = 0, radiusDp: Float = 12f, strokeDp: Float = 1f): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * resources.displayMetrics.density
+            setColor(fill)
+            if (stroke != 0) setStroke((strokeDp * resources.displayMetrics.density).toInt().coerceAtLeast(1), stroke)
+        }
+
+    private fun makeActionButton(
+        label: String,
+        fill: Int,
+        stroke: Int,
+        textColor: Int,
+        onClick: () -> Unit,
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 13.5f
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(textColor)
+        gravity = Gravity.CENTER
+        background = roundedBg(fill, stroke, radiusDp = 10f)
+        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+        isClickable = true
+        isFocusable = true
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8f) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeSectionHeader(label: String): TextView = TextView(this).apply {
+        text = label.uppercase(Locale.US)
+        textSize = 11f
+        setTypeface(null, Typeface.BOLD)
+        letterSpacing = 0.08f
+        setTextColor(0xFF94A3B8.toInt())
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(16f)
+            bottomMargin = dp(6f)
+        }
+    }
+
+    private fun confirmReset(title: String, message: String, onConfirm: () -> Unit) {
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("Reset") { _, _ -> onConfirm() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showBannerMessage(msg: String) {
+        statusBanner.text = msg
+        statusBanner.visibility = View.VISIBLE
+        render()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching { RigCalibrationWriter.canonicalizeExistingFiles(filesDir) }
-        val scroll = ScrollView(this)
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        col.setPadding(pad, pad, pad, pad)
+        window.statusBarColor = 0xFF0B0D12.toInt()
+        window.navigationBarColor = 0xFF0B0D12.toInt()
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(0xFF0B0D12.toInt())
+            fitsSystemWindows = true
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(16f)
+            setPadding(p, dp(14f), p, dp(28f))
+        }
         scroll.addView(col)
 
-        val title = TextView(this)
-        title.textSize = 18f
-        title.text = "Calibration"
-        col.addView(title)
-
-        val guide = TextView(this)
-        guide.textSize = 12f
-        guide.setPadding(0, pad, 0, pad)
-        guide.text = GUIDANCE
-        col.addView(guide)
-
-        body = TextView(this)
-        body.textSize = 12f
-        body.setPadding(0, pad, 0, pad)
-        col.addView(body)
-
-        val fullRigBtn = Button(this)
-        fullRigBtn.text = "Full On-Phone Calibration (Cameras + Stereo + IMU)"
-        fullRigBtn.setOnClickListener {
-            val i = Intent(this, MainActivity::class.java).apply {
-                putExtra("full_rig_calib", true)
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            startActivity(i)
+        // Header row: Back · Title · Refresh
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        col.addView(fullRigBtn)
-
-        val load = Button(this)
-        load.text = "Load calibrations… (YAML / JSON)"
-        load.setOnClickListener {
-            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-            }
-            try {
-                startActivityForResult(i, REQUEST_LOAD)
-            } catch (e: Exception) {
-                Toast.makeText(this, "No file picker: " + e.message, Toast.LENGTH_LONG).show()
+        val backBtn = TextView(this).apply {
+            text = "←"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFE2E8F0.toInt())
+            background = roundedBg(0xFF161B26.toInt(), 0xFF283244.toInt(), radiusDp = 8f)
+            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+            setOnClickListener { finish() }
+        }
+        val title = TextView(this).apply {
+            text = "Calibration Hub"
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFF8FAFC.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(12f)
             }
         }
-        col.addView(load)
-
-        val focusCurveBtn = Button(this)
-        val existingCurve = FocusIntrinsicsModel.load(filesDir)
-        val savedFocusStops = existingCurve.anchors.count { it.source == "focus_curve" }
-        focusCurveBtn.text = if (savedFocusStops >= 2 && existingCurve.hasEmpiricalCurve) {
-            "Fill / Calibrate 20–60 cm Focus Curve ($savedFocusStops stops saved)"
-        } else {
-            "Calibrate 20–60 cm Focus Curve (3 stops)"
+        val refreshBtn = TextView(this).apply {
+            text = "↻ Refresh"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFF93C5FD.toInt())
+            background = roundedBg(0xFF161B26.toInt(), 0xFF283244.toInt(), radiusDp = 8f)
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            setOnClickListener {
+                statusBanner.visibility = View.GONE
+                render()
+            }
         }
-        focusCurveBtn.setOnClickListener {
+        header.addView(backBtn)
+        header.addView(title)
+        header.addView(refreshBtn)
+        col.addView(header)
+
+        // Feedback banner (hidden until an import/reset occurs)
+        statusBanner = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(0xFFDCFCE7.toInt())
+            background = roundedBg(0xFF0F291E.toInt(), 0xFF22C55E.toInt(), radiusDp = 10f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12f) }
+        }
+        col.addView(statusBanner)
+
+        // 2x2 Visual Health Summary Cards
+        col.addView(makeSectionHeader("Calibration Health"))
+        cardsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        col.addView(cardsContainer)
+
+        // Guided Calibration Actions Card
+        col.addView(makeSectionHeader("Guided Calibration"))
+        val primaryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(0xFF131722.toInt(), 0xFF232B3D.toInt(), radiusDp = 14f)
+            setPadding(dp(14f), dp(10f), dp(14f), dp(14f))
+        }
+        val guideText = TextView(this).apply {
+            text = "Move in a half-ball dome over a flat ChArUco board (tilting 30°–45°) for full Wide + UW + Stereo + IMU calibration. Every save auto-backs up your prior calibration."
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            setLineSpacing(dp(2f).toFloat(), 1f)
+        }
+        primaryCard.addView(guideText)
+
+        primaryCard.addView(
+            makeActionButton(
+                "Full On-Phone Rig Calibration (Wide + UW + IMU)",
+                fill = 0xFF4F46E5.toInt(),
+                stroke = 0xFF818CF8.toInt(),
+                textColor = 0xFFFFFFFF.toInt(),
+            ) {
+                val i = Intent(this, MainActivity::class.java).apply {
+                    putExtra("full_rig_calib", true)
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            },
+        )
+
+        focusCurveBtn = makeActionButton(
+            "Calibrate 20–60 cm Focus Curve (3 stops)",
+            fill = 0xFF1B2234.toInt(),
+            stroke = 0xFF334155.toInt(),
+            textColor = 0xFFE2E8F0.toInt(),
+        ) {
             val i = Intent(this, MainActivity::class.java).apply {
                 putExtra("focus_curve_calib", true)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             startActivity(i)
         }
-        col.addView(focusCurveBtn)
+        primaryCard.addView(focusCurveBtn)
 
-        val zuptCalibBtn = Button(this)
-        val existingZupt = ZuptCalibration.load(filesDir)
-        zuptCalibBtn.text = if (existingZupt.calibrated) {
-            "Recalibrate ZUPT (Hold Still vs Very Slow Creep)"
-        } else {
-            "Calibrate ZUPT (Hold Still vs Very Slow Creep · 5 cycles)"
+        primaryCard.addView(
+            makeActionButton(
+                "Import Kalibr YAML / JSON…",
+                fill = 0xFF1B2234.toInt(),
+                stroke = 0xFF334155.toInt(),
+                textColor = 0xFFCBD5E1.toInt(),
+            ) {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                try {
+                    startActivityForResult(i, REQUEST_LOAD)
+                } catch (e: Exception) {
+                    Toast.makeText(this, "No file picker: " + e.message, Toast.LENGTH_LONG).show()
+                }
+            },
+        )
+        col.addView(primaryCard)
+
+        // Collapsible Advanced Calibration & Resets
+        advToggle = TextView(this).apply {
+            text = "▸  Advanced Calibration, Backups & Resets"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFCBD5E1.toInt())
+            background = roundedBg(0xFF131722.toInt(), 0xFF232B3D.toInt(), radiusDp = 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14f) }
+            setOnClickListener {
+                advExpanded = !advExpanded
+                advToggle.text = if (advExpanded) "▾  Advanced Calibration, Backups & Resets" else "▸  Advanced Calibration, Backups & Resets"
+                advBody.visibility = if (advExpanded) View.VISIBLE else View.GONE
+            }
         }
-        zuptCalibBtn.setOnClickListener {
+        col.addView(advToggle)
+
+        advBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(0xFF10141E.toInt(), 0xFF1E2636.toInt(), radiusDp = 12f)
+            setPadding(dp(12f), dp(6f), dp(12f), dp(12f))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6f) }
+        }
+
+        zuptCalibBtn = makeActionButton(
+            "Calibrate ZUPT (Hold Still vs Very Slow Creep)",
+            fill = 0xFF1B2234.toInt(),
+            stroke = 0xFF334155.toInt(),
+            textColor = 0xFFE2E8F0.toInt(),
+        ) {
             val i = Intent(this, MainActivity::class.java).apply {
                 putExtra("zupt_calib", true)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             startActivity(i)
         }
-        col.addView(zuptCalibBtn)
+        advBody.addView(zuptCalibBtn)
 
-        val clearZuptBtn = Button(this)
-        clearZuptBtn.text = "Reset ZUPT calibration to defaults"
-        clearZuptBtn.setOnClickListener {
-            val existed = ZuptCalibration.clear(filesDir)
-            zuptCalibBtn.text = "Calibrate ZUPT (Hold Still vs Very Slow Creep · 5 cycles)"
-            body.text = (if (existed) "Cleared zupt_calib.json (using tightened default ZUPT thresholds).\n\n"
-            else "No saved ZUPT calibration to clear.\n\n") + describe()
-        }
-        col.addView(clearZuptBtn)
-
-        imuTrustBtn = Button(this)
-        imuTrustBtn.setOnClickListener {
+        imuTrustBtn = makeActionButton(
+            "Calibrate Accelerometer Trust (ChArUco 30 cm Travel)",
+            fill = 0xFF1B2234.toInt(),
+            stroke = 0xFF334155.toInt(),
+            textColor = 0xFFE2E8F0.toInt(),
+        ) {
             val i = Intent(this, MainActivity::class.java).apply {
                 putExtra("imu_trust_calib", true)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
             startActivity(i)
         }
-        col.addView(imuTrustBtn)
+        advBody.addView(imuTrustBtn)
 
-        val clearImuTrustBtn = Button(this)
-        clearImuTrustBtn.text = "Reset Accelerometer Trust calibration to default (3.5×)"
-        clearImuTrustBtn.setOnClickListener {
-            val existed = ImuTrustCalibration.clear(this)
-            render()
-            body.text = (if (existed) "Cleared imu_trust_calib.json (reset accelerometer trust to 3.5× preset).\n\n"
-            else "No saved accelerometer trust calibration to clear.\n\n") + describe()
+        advBody.addView(
+            makeActionButton(
+                "Restore Previous Calibration Backup…",
+                fill = 0xFF17253B.toInt(),
+                stroke = 0xFF38BDF8.toInt(),
+                textColor = 0xFFBAE6FD.toInt(),
+            ) { showRestoreBackupDialog() },
+        )
+
+        advBody.addView(
+            makeActionButton(
+                "Reset ZUPT Calibration to Defaults",
+                fill = 0xFF22181C.toInt(),
+                stroke = 0xFF7F1D1D.toInt(),
+                textColor = 0xFFFCA5A5.toInt(),
+            ) {
+                confirmReset("Reset ZUPT Calibration?", "Clears zupt_calib.json and reverts to default ZUPT stationarity thresholds.") {
+                    val existed = ZuptCalibration.clear(filesDir)
+                    showBannerMessage(if (existed) "Cleared ZUPT calibration (using default thresholds)." else "No saved ZUPT calibration to clear.")
+                }
+            },
+        )
+
+        advBody.addView(
+            makeActionButton(
+                "Reset Accelerometer Trust to Default (3.5×)",
+                fill = 0xFF22181C.toInt(),
+                stroke = 0xFF7F1D1D.toInt(),
+                textColor = 0xFFFCA5A5.toInt(),
+            ) {
+                confirmReset("Reset Accelerometer Trust?", "Clears imu_trust_calib.json and resets accelerometer trust to the 3.5× preset.") {
+                    val existed = ImuTrustCalibration.clear(this)
+                    showBannerMessage(if (existed) "Cleared accelerometer trust calibration (reset to 3.5×)." else "No saved accelerometer trust calibration to clear.")
+                }
+            },
+        )
+
+        advBody.addView(
+            makeActionButton(
+                "Clear 20–60 cm Focus Curve",
+                fill = 0xFF22181C.toInt(),
+                stroke = 0xFF7F1D1D.toInt(),
+                textColor = 0xFFFCA5A5.toInt(),
+            ) {
+                confirmReset("Clear Focus Curve?", "Deletes wide_focus_curve.json and falls back to single-focus Kalibr + thin-lens approximation.") {
+                    val f = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
+                    val existed = f.exists() && f.delete()
+                    showBannerMessage(if (existed) "Cleared 20–60 cm focus curve." else "No saved focus curve to clear.")
+                }
+            },
+        )
+
+        advBody.addView(
+            makeActionButton(
+                "Reset VIO Calibration to Bundled Defaults",
+                fill = 0xFF2D1518.toInt(),
+                stroke = 0xFFEF4444.toInt(),
+                textColor = 0xFFFECACA.toInt(),
+            ) {
+                confirmReset("Reset VIO Calibration?", "Deletes all custom files in openvins-config and imu_bias_prior.json. Restart tracking to reload APK defaults.") {
+                    val dir = File(filesDir, "openvins-config")
+                    dir.listFiles()?.forEach { it.delete() }
+                    runCatching { File(filesDir, "imu_bias_prior.json").delete() }
+                    showBannerMessage("VIO calibration reset (including IMU bias prior). Return to camera to reload bundled defaults.")
+                }
+            },
+        )
+        col.addView(advBody)
+
+        // Collapsible Raw Diagnostics (Matrices & YAML)
+        diagToggle = TextView(this).apply {
+            text = "▸  Raw Diagnostics (Matrices & YAML)"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFCBD5E1.toInt())
+            background = roundedBg(0xFF131722.toInt(), 0xFF232B3D.toInt(), radiusDp = 12f)
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10f) }
+            setOnClickListener {
+                diagExpanded = !diagExpanded
+                diagToggle.text = if (diagExpanded) "▾  Raw Diagnostics (Matrices & YAML)" else "▸  Raw Diagnostics (Matrices & YAML)"
+                diagBody.visibility = if (diagExpanded) View.VISIBLE else View.GONE
+            }
         }
-        col.addView(clearImuTrustBtn)
+        col.addView(diagToggle)
 
-        val restoreBackupBtn = Button(this)
-        restoreBackupBtn.text = "Restore Previous Calibration Backup…"
-        restoreBackupBtn.setOnClickListener { showRestoreBackupDialog() }
-        col.addView(restoreBackupBtn)
-
-        val clearFocusCurveBtn = Button(this)
-        clearFocusCurveBtn.text = "Clear 20–60 cm Focus Curve"
-        clearFocusCurveBtn.setOnClickListener {
-            val f = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
-            val existed = f.exists() && f.delete()
-            focusCurveBtn.text = "Calibrate 20–60 cm Focus Curve (3 stops)"
-            body.text = (if (existed) "Cleared wide_focus_curve.json (using single-focus Kalibr + thin-lens fallback).\n\n"
-            else "No saved focus curve to clear.\n\n") + describe()
+        diagBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(0xFF0F131C.toInt(), 0xFF1E2636.toInt(), radiusDp = 12f)
+            setPadding(dp(12f), dp(8f), dp(12f), dp(12f))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6f) }
         }
-        col.addView(clearFocusCurveBtn)
-
-        val refresh = Button(this)
-        refresh.text = "Refresh"
-        refresh.setOnClickListener { render() }
-        col.addView(refresh)
-
-        val reset = Button(this)
-        reset.text = "Reset VIO calibration to defaults"
-        reset.setOnClickListener {
-            val dir = File(filesDir, "openvins-config")
-            dir.listFiles()?.forEach { it.delete() }
-            runCatching { File(filesDir, "imu_bias_prior.json").delete() }
-            body.text = "VIO calibration reset (including IMU bias prior). Restart tracking to reload the bundled defaults.\n\n" + describe()
+        diagBody.addView(
+            makeActionButton(
+                "Copy Full Diagnostics to Clipboard",
+                fill = 0xFF1B2234.toInt(),
+                stroke = 0xFF334155.toInt(),
+                textColor = 0xFF93C5FD.toInt(),
+            ) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("EasyScanner Calibration", body.text))
+                Toast.makeText(this, "Copied calibration diagnostics", Toast.LENGTH_SHORT).show()
+            },
+        )
+        body = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(0xFFCBD5E1.toInt())
+            setPadding(0, dp(10f), 0, 0)
+            setTextIsSelectable(true)
         }
-        col.addView(reset)
+        diagBody.addView(body)
+        col.addView(diagBody)
 
         setContentView(scroll)
         render()
@@ -187,7 +443,7 @@ class CalibrationActivity : android.app.Activity() {
             null
         }
         if (text == null) {
-            body.text = "Could not read the selected file.\n\n" + describe()
+            showBannerMessage("Could not read the selected file.")
             Toast.makeText(this, "Could not read the selected file", Toast.LENGTH_LONG).show()
             return
         }
@@ -198,7 +454,7 @@ class CalibrationActivity : android.app.Activity() {
             !trimmed.contains("T_cam_imu")
         if (isImuOnly) {
             val msg = applyLoadedImuNoiseYaml(trimmed)
-            body.text = msg + "\n\n" + describe()
+            showBannerMessage(msg)
             Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
             return
         }
@@ -208,7 +464,7 @@ class CalibrationActivity : android.app.Activity() {
             val stereoProfile = VioCalibrationProfile.parseStereoKalibrYaml(trimmed)
             if (stereoProfile != null) {
                 val msg = applyLoadedStereoKalibr(trimmed, stereoProfile)
-                body.text = msg + "\n\n" + describe()
+                showBannerMessage(msg)
                 Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
                 return
             }
@@ -220,7 +476,7 @@ class CalibrationActivity : android.app.Activity() {
                 else -> "invalid stereo intrinsics, baseline, or pinhole/radtan model"
             }
             val msg = "Load failed (stereo Kalibr YAML): $reason"
-            body.text = msg + "\n\n" + describe()
+            showBannerMessage(msg)
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             return
         }
@@ -229,12 +485,12 @@ class CalibrationActivity : android.app.Activity() {
             if (!looksUltrawide) "Wide lens (Primary — detected)" else "Wide lens (Primary)",
             if (looksUltrawide) "Ultrawide lens (Stereo Rig — detected)" else "Ultrawide lens (Stereo Rig)",
         )
-        android.app.AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Install calibration for which lens?")
             .setItems(choices) { _, which ->
                 val forUw = which == 1
                 val msg = applyLoadedCalibration(trimmed, forUltrawide = forUw)
-                body.text = msg + "\n\n" + describe()
+                showBannerMessage(msg)
                 Toast.makeText(this, msg.lineSequence().first(), Toast.LENGTH_LONG).show()
             }
             .setNegativeButton("Cancel", null)
@@ -582,7 +838,275 @@ class CalibrationActivity : android.app.Activity() {
         render()
     }
 
+    private data class HealthCardData(
+        val title: String,
+        val badge: String,
+        val value: String,
+        val detail: String,
+        val accent: Int,
+        val badgeBg: Int,
+    )
+
+    private fun buildHealthCard(data: HealthCardData): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = roundedBg(0xFF131722.toInt(), 0xFF232B3D.toInt(), radiusDp = 12f)
+        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+
+        val topRow = LinearLayout(this@CalibrationActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this@CalibrationActivity).apply {
+            text = data.title
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val badgeTv = TextView(this@CalibrationActivity).apply {
+            text = data.badge
+            textSize = 10f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(data.accent)
+            background = roundedBg(data.badgeBg, data.accent, radiusDp = 6f, strokeDp = 0.8f)
+            setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+        }
+        topRow.addView(titleTv)
+        topRow.addView(badgeTv)
+        addView(topRow)
+
+        val valueTv = TextView(this@CalibrationActivity).apply {
+            text = data.value
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(0xFFF8FAFC.toInt())
+            setPadding(0, dp(6f), 0, dp(2f))
+        }
+        addView(valueTv)
+
+        val detailTv = TextView(this@CalibrationActivity).apply {
+            text = data.detail
+            textSize = 11f
+            setTextColor(0xFF94A3B8.toInt())
+            maxLines = 2
+        }
+        addView(detailTv)
+    }
+
+    private fun renderHealthCards() {
+        cardsContainer.removeAllViews()
+        val green = 0xFF34D399.toInt()
+        val greenBg = 0xFF064E3B.toInt()
+        val amber = 0xFFFBBF24.toInt()
+        val amberBg = 0xFF452A0A.toInt()
+        val rose = 0xFFFB7185.toInt()
+        val roseBg = 0xFF4C0519.toInt()
+        val slate = 0xFF94A3B8.toInt()
+        val slateBg = 0xFF1E293B.toInt()
+
+        fun gradeStyle(grade: CalibrationQuality.Grade): Pair<Int, Int> = when (grade) {
+            CalibrationQuality.Grade.GOOD -> green to greenBg
+            CalibrationQuality.Grade.FAIR -> amber to amberBg
+            CalibrationQuality.Grade.POOR -> rose to roseBg
+        }
+
+        // 1. Laser Plane
+        val boardPlane = readJson(File(filesDir, "laser_plane.json"))
+        val autoPlane = AutoLaserPlane().loadFromFile(File(filesDir, "auto_laser_plane.json"))
+        val planeCard = when {
+            autoPlane != null -> {
+                val grade = autoPlane.qualityGrade()
+                val (acc, bg) = when (grade.name) {
+                    "GOOD" -> green to greenBg
+                    "FAIR" -> amber to amberBg
+                    else -> rose to roseBg
+                }
+                val weak = autoPlane.weakReasons().firstOrNull()
+                HealthCardData(
+                    title = "Laser Plane",
+                    badge = grade.label,
+                    value = "%.1f mm".format(Locale.US, autoPlane.baselineMm),
+                    detail = if (weak != null && grade.name != "GOOD") {
+                        "MAD %.2f mm · %s".format(Locale.US, autoPlane.residualMadMm, weak)
+                    } else {
+                        "%s · MAD %.2f mm".format(Locale.US, autoPlane.source, autoPlane.residualMadMm)
+                    },
+                    accent = acc,
+                    badgeBg = bg,
+                )
+            }
+            boardPlane != null -> {
+                val d = kotlin.math.abs(boardPlane.optDouble("d", Double.NaN))
+                val rms = boardPlane.optDouble("rms", boardPlane.optDouble("rms_mm", Double.NaN))
+                HealthCardData(
+                    title = "Laser Plane",
+                    badge = "BOARD",
+                    value = if (d.isFinite()) "%.1f mm".format(Locale.US, d) else "Calibrated",
+                    detail = if (rms.isFinite()) "Board fit · RMS %.2f mm".format(Locale.US, rms) else "Board calibrated",
+                    accent = green,
+                    badgeBg = greenBg,
+                )
+            }
+            else -> HealthCardData(
+                title = "Laser Plane",
+                badge = "AUTO",
+                value = "Not fitted",
+                detail = "Aim laser on object to auto-fit",
+                accent = amber,
+                badgeBg = amberBg,
+            )
+        }
+
+        // 2. Diode Offset (Auto-Ly)
+        val diodeOff = DiodeOffsetEstimator().loadFromFile(File(filesDir, "laser_diode_offset.json"))
+        val diodeCard = if (diodeOff.isFinite()) {
+            HealthCardData(
+                title = "Diode Offset",
+                badge = "LOCKED",
+                value = "%+.1f mm".format(Locale.US, diodeOff),
+                detail = "Auto-Ly reflection defense active",
+                accent = green,
+                badgeBg = greenBg,
+            )
+        } else {
+            HealthCardData(
+                title = "Diode Offset",
+                badge = "LEARNING",
+                value = "Pending",
+                detail = "Aim laser across a depth step",
+                accent = amber,
+                badgeBg = amberBg,
+            )
+        }
+
+        // 3. Stereo Rig (graded GOOD / FAIR / POOR from stereo_extrinsics.json + UW intrinsics)
+        val stereoExt = readJson(File(filesDir, "stereo_extrinsics.json"))
+        val uwCam = readJson(File(filesDir, "live_intrinsics_uw.json"))
+        val stereoCard = if (stereoExt != null) {
+            val baseMm = stereoExt.optDouble("baseline_meters") * 1000.0
+            val ang = stereoExt.optDouble("relative_angle_deg")
+            val assess = CalibrationQuality.assessStereoJson(stereoExt, uwJson = uwCam)
+            val (acc, bg) = assess?.let { gradeStyle(it.grade) } ?: (green to greenBg)
+            val detailText = when {
+                assess == null -> "Wide + UW · tilt %.1f°".format(Locale.US, ang)
+                assess.reasons.isNotEmpty() -> assess.shortReason
+                else -> assess.summary
+            }
+            HealthCardData(
+                title = "Stereo Rig",
+                badge = assess?.grade?.label ?: "READY",
+                value = "%.1f mm".format(Locale.US, baseMm),
+                detail = detailText,
+                accent = acc,
+                badgeBg = bg,
+            )
+        } else {
+            HealthCardData(
+                title = "Stereo Rig",
+                badge = "DEFAULT",
+                value = "Bundled",
+                detail = "Run Full Rig Calibration for exact T",
+                accent = slate,
+                badgeBg = slateBg,
+            )
+        }
+
+        // 4. Focus Curve / Camera K (graded GOOD / FAIR / POOR)
+        val focusModel = FocusIntrinsicsModel.load(filesDir)
+        val cam = readJson(File(filesDir, "live_intrinsics.json"))
+        val wideCalibrated = cam != null && cam.optBoolean("calibrated")
+        val wideAssess = if (wideCalibrated) CalibrationQuality.assessIntrinsicsJson(cam, isUltrawide = false) else null
+        val curveAssess = CalibrationQuality.assessFocusCurve(focusModel, baseWideAssessment = wideAssess)
+        val stops = focusModel.anchors.count { it.source == "focus_curve" }
+        val focusCard = when {
+            curveAssess != null -> {
+                val (acc, bg) = gradeStyle(curveAssess.grade)
+                HealthCardData(
+                    title = "Focus Curve K(D)",
+                    badge = curveAssess.grade.label,
+                    value = "$stops stops",
+                    detail = if (curveAssess.reasons.isNotEmpty()) curveAssess.shortReason else curveAssess.summary,
+                    accent = acc,
+                    badgeBg = bg,
+                )
+            }
+            cam != null && wideAssess != null -> {
+                val (acc, bg) = gradeStyle(wideAssess.grade)
+                val rms = cam.optDouble("rms_px", Double.NaN)
+                HealthCardData(
+                    title = "Camera K",
+                    badge = wideAssess.grade.label,
+                    value = if (rms.isFinite() && rms > 0.0) "%.2f px".format(Locale.US, rms) else "${cam.optInt("width")}×${cam.optInt("height")}",
+                    detail = if (wideAssess.reasons.isNotEmpty()) wideAssess.shortReason else "Single-focus · ${wideAssess.summary}",
+                    accent = acc,
+                    badgeBg = bg,
+                )
+            }
+            cam != null -> {
+                HealthCardData(
+                    title = "Camera K",
+                    badge = "VENDOR",
+                    value = "${cam.optInt("width")}×${cam.optInt("height")}",
+                    detail = "Vendor defaults · calibrate for metric K",
+                    accent = amber,
+                    badgeBg = amberBg,
+                )
+            }
+            else -> HealthCardData(
+                title = "Camera K",
+                badge = "DEFAULT",
+                value = "Vendor",
+                detail = "Calibrate for metric accuracy",
+                accent = amber,
+                badgeBg = amberBg,
+            )
+        }
+
+        val pairs = listOf(planeCard to diodeCard, stereoCard to focusCard)
+        val gap = dp(8f)
+        for ((rowIdx, pair) in pairs.withIndex()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { if (rowIdx > 0) topMargin = gap }
+            }
+            val c1 = buildHealthCard(pair.first).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginEnd = gap / 2
+                }
+            }
+            val c2 = buildHealthCard(pair.second).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    marginStart = gap / 2
+                }
+            }
+            row.addView(c1)
+            row.addView(c2)
+            cardsContainer.addView(row)
+        }
+    }
+
     private fun render() {
+        renderHealthCards()
+        val existingCurve = FocusIntrinsicsModel.load(filesDir)
+        val savedFocusStops = existingCurve.anchors.count { it.source == "focus_curve" }
+        if (::focusCurveBtn.isInitialized) {
+            focusCurveBtn.text = if (savedFocusStops >= 2 && existingCurve.hasEmpiricalCurve) {
+                "Fill / Calibrate 20–60 cm Focus Curve ($savedFocusStops stops saved)"
+            } else {
+                "Calibrate 20–60 cm Focus Curve (3 stops)"
+            }
+        }
+        val existingZupt = ZuptCalibration.load(filesDir)
+        if (::zuptCalibBtn.isInitialized) {
+            zuptCalibBtn.text = if (existingZupt.calibrated) {
+                "Recalibrate ZUPT (Hold Still vs Very Slow Creep)"
+            } else {
+                "Calibrate ZUPT (Hold Still vs Very Slow Creep · 5 cycles)"
+            }
+        }
         val savedImuTrust = ImuTrustCalibration.load(filesDir)
         if (::imuTrustBtn.isInitialized) {
             imuTrustBtn.text = if (savedImuTrust != null) {
@@ -601,6 +1125,13 @@ class CalibrationActivity : android.app.Activity() {
         if (cam == null) {
             sb.append("  not present (vendor defaults in use)\n")
         } else {
+            val wideAssess = if (cam.optBoolean("calibrated")) {
+                CalibrationQuality.assessIntrinsicsJson(cam, isUltrawide = false)
+            } else null
+            if (wideAssess != null) {
+                sb.append("  grade: ${wideAssess.grade.label} (${wideAssess.summary})\n")
+                if (wideAssess.reasons.isNotEmpty()) sb.append("  weak: ${wideAssess.reasonsJoined}\n")
+            }
             sb.append("  fx %.2f  fy %.2f  cx %.2f  cy %.2f\n".format(
                 cam.optDouble("fx"), cam.optDouble("fy"), cam.optDouble("cx"), cam.optDouble("cy")))
             sb.append("  dist %s  size %dx%d  rms %s\n".format(
@@ -613,6 +1144,11 @@ class CalibrationActivity : android.app.Activity() {
 
         val focusModel = FocusIntrinsicsModel.load(filesDir)
         sb.append("\nWide Autofocus Intrinsics Curve (wide_focus_curve.json)\n")
+        val curveAssess = CalibrationQuality.assessFocusCurve(focusModel)
+        if (curveAssess != null) {
+            sb.append("  grade: ${curveAssess.grade.label} (${curveAssess.summary})\n")
+            if (curveAssess.reasons.isNotEmpty()) sb.append("  weak: ${curveAssess.reasonsJoined}\n")
+        }
         sb.append("  ").append(focusModel.summaryText().replace("\n", "\n  ")).append('\n')
         for (a in focusModel.anchors) {
             val cm = if (a.focusDiopters > 0.05) 100.0 / a.focusDiopters else 0.0
@@ -626,19 +1162,30 @@ class CalibrationActivity : android.app.Activity() {
         val uwCam = readJson(File(filesDir, "live_intrinsics_uw.json"))
         if (uwCam != null) {
             sb.append("\nUltrawide Stereo Rig (live_intrinsics_uw.json)\n")
+            val uwAssess = CalibrationQuality.assessIntrinsicsJson(uwCam, isUltrawide = true)
+            if (uwAssess != null) {
+                sb.append("  grade: ${uwAssess.grade.label} (${uwAssess.summary})\n")
+                if (uwAssess.reasons.isNotEmpty()) sb.append("  weak: ${uwAssess.reasonsJoined}\n")
+            }
             sb.append("  fx %.2f  fy %.2f  cx %.2f  cy %.2f\n".format(
                 uwCam.optDouble("fx"), uwCam.optDouble("fy"), uwCam.optDouble("cx"), uwCam.optDouble("cy")))
-            sb.append("  dist %s  size %dx%d\n".format(
+            sb.append("  dist %s  size %dx%d  rms %s\n".format(
                 uwCam.optJSONArray("dist")?.toString() ?: "?",
-                uwCam.optInt("width"), uwCam.optInt("height")))
+                uwCam.optInt("width"), uwCam.optInt("height"), uwCam.opt("rms_px") ?: "-"))
         }
         val stereoExt = readJson(File(filesDir, "stereo_extrinsics.json"))
         if (stereoExt != null) {
             sb.append("\nCalibrated Stereo Rig Extrinsics (stereo_extrinsics.json)\n")
-            sb.append("  baseline %.2f mm  angle %.2f°  source %s\n".format(
+            val stAssess = CalibrationQuality.assessStereoJson(stereoExt, uwJson = uwCam)
+            if (stAssess != null) {
+                sb.append("  grade: ${stAssess.grade.label} (${stAssess.summary})\n")
+                if (stAssess.reasons.isNotEmpty()) sb.append("  weak: ${stAssess.reasonsJoined}\n")
+            }
+            sb.append("  baseline %.2f mm  angle %.2f°  rms %s  source %s\n".format(
                 Locale.US,
                 stereoExt.optDouble("baseline_meters") * 1000.0,
                 stereoExt.optDouble("relative_angle_deg"),
+                stereoExt.opt("rms_px") ?: "-",
                 stereoExt.optString("source", "kalibr_stereo"),
             ))
         }
@@ -707,6 +1254,14 @@ class CalibrationActivity : android.app.Activity() {
             val weak = autoPlane.weakReasons()
             if (weak.isNotEmpty()) sb.append("  weak: ").append(weak.joinToString(" · ")).append('\n')
         }
+        val diodeOff = DiodeOffsetEstimator().loadFromFile(File(filesDir, "laser_diode_offset.json"))
+        sb.append(
+            if (diodeOff.isFinite()) {
+                String.format(Locale.US, "  diode offset (Auto-Ly): %+.1f mm\n", diodeOff)
+            } else {
+                "  diode offset (Auto-Ly): learning (aim across a depth step)\n"
+            },
+        )
 
         sb.append("\nVIO camera-IMU (kalibr_imucam_chain.yaml)\n")
         for (line in yamlLines("kalibr_imucam_chain.yaml")) {
@@ -815,13 +1370,13 @@ class CalibrationActivity : android.app.Activity() {
             val stamp = dir.name.removePrefix(RigCalibrationWriter.BACKUP_PREFIX)
             "Backup $stamp"
         }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
+        androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Restore Calibration Backup")
             .setItems(labels) { _, which ->
                 val dir = backups[which]
                 val restored = RigCalibrationWriter.restoreBackup(filesDir, dir)
                 val msg = "Restored $restored files from ${dir.name}. Return to camera to reload VIO & intrinsics."
-                body.text = msg + "\n\n" + describe()
+                showBannerMessage(msg)
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
             }
             .setNegativeButton("Cancel", null)

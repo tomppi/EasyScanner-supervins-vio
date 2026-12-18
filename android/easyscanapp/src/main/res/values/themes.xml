@@ -1,14 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="ThemeOverlay.EasyScanner.ObsidianDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorPrimary">#6366F1</item>
+        <item name="colorSecondary">#38BDF8</item>
+        <item name="colorSurface">#131722</item>
+        <item name="colorSurfaceContainer">#131722</item>
+        <item name="colorSurfaceContainerHigh">#131722</item>
+        <item name="colorSurfaceContainerHighest">#181D2B</item>
+        <item name="colorOnSurface">#F8FAFC</item>
+        <item name="colorOnSurfaceVariant">#94A3B8</item>
+        <item name="android:colorBackgroundFloating">#131722</item>
+        <item name="android:windowBackground">@drawable/bg_obsidian_dialog</item>
+    </style>
+
     <style name="Theme.EasyScanner" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#818CF8</item>
-        <item name="colorOnPrimary">#08080A</item>
+        <item name="colorPrimary">#6366F1</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#38BDF8</item>
+        <item name="colorSurface">#131722</item>
+        <item name="colorSurfaceContainerHigh">#131722</item>
         <item name="android:windowBackground">#08080A</item>
         <item name="android:statusBarColor">#08080A</item>
         <item name="android:navigationBarColor">#08080A</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.EasyScanner.ObsidianDialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.EasyScanner.ObsidianDialog</item>
     </style>
 
-    <style name="Theme.EasyScanner.Settings" parent="Theme.Material3.Dark">
-        <item name="colorPrimary">#818CF8</item>
+    <style name="Theme.EasyScanner.Settings" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#6366F1</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#38BDF8</item>
+        <item name="colorSurface">#131722</item>
+        <item name="colorSurfaceContainerHigh">#131722</item>
+        <item name="android:windowBackground">#0B0D12</item>
+        <item name="android:statusBarColor">#0B0D12</item>
+        <item name="android:navigationBarColor">#0B0D12</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.EasyScanner.ObsidianDialog</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.EasyScanner.ObsidianDialog</item>
     </style>
 </resources>

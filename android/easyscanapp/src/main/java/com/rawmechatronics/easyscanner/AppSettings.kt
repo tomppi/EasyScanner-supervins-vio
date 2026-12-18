@@ -60,16 +60,9 @@ data class AppSettings(
     val stereoRigEnabled: Boolean = false,
     /** Selected stereo camera pair (`logicalId:primaryId:secondaryId`), or blank for Auto. */
     val stereoRigPair: String = "",
-    val stereoDualStills: Boolean = false,
     val stereoUwVio: Boolean = true,
     val stereoLaserEnabled: Boolean = true,
     val stereoLaserDirect: Boolean = false,
-    /** Half-res (160x120, ~77ms NPU) CREStereo depth suite: laser masking, metric AF, hybrid TSDF. */
-    val stereoDepthEnabled: Boolean = true,
-    val stereoLaserMask: Boolean = true,
-    val stereoAutofocus: Boolean = true,
-    val stereoHybridMesh: Boolean = true,
-    val stereoTurntableMask: Boolean = false,
     val stereoSuperVins: Boolean = true,
     /** Single authoritative laser focus mode (replaces conflicting in-memory Live Laser AF / Box AF / Sweep toggles). */
     val focusMode: FocusMode = FocusMode.LIVE_LASER_AF,
@@ -86,8 +79,6 @@ data class AppSettings(
     val pauseWideVioInBox: Boolean = DEFAULT_PAUSE_WIDE_VIO_IN_BOX,
     /** Optional offline 6-DoF ICP laser loop closer (off by default — SuperVINS + LighterGlue already close loops without sliding planar walls). */
     val laserLoopClosure: Boolean = DEFAULT_LASER_LOOP_CLOSURE,
-    /** Deprecated: live 60 Hz CNN is disabled; QNN Laser CNN runs only as full-res 960x720 post-processing (Off or Post). */
-    val laserCnnLive: Boolean = false,
     /** Full-resolution (960x720) QNN CNN laser stripe refiner run after capture stops (Off or Post-Processing only). */
     val laserCnnPostProcess: Boolean = true,
     /** Universal VIO LightGlue Virtual-Anchor Loop Closure (5 cm keyframes + 4-DoF pose graph across all modes). */
@@ -112,6 +103,8 @@ data class AppSettings(
     val trackRoiQuotaPct: Int = DEFAULT_TRACK_ROI_QUOTA_PCT,
     /** Session-only 3-DoF laser plane refinement after 6-DoF Global BA converges cleanly (never modifies saved calibration). */
     val postBaPlaneRefine: Boolean = DEFAULT_POST_BA_PLANE_REFINE,
+    /** When true, exposes extra top-bar pro pills & expanded multi-line HUD (compact FPS/LC/thermal bar always stays visible). */
+    val proHudEnabled: Boolean = false,
 ) {
     /** Resolves target STL mesh cell size (mm) for the active Wide capture resolution. */
     fun resolvedLaserStlVoxelMm(wideLongSidePx: Int): Float {
@@ -389,17 +382,9 @@ data class AppSettings(
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
                 stereoRigEnabled = p.getBoolean("stereo_rig_enabled", false),
                 stereoRigPair = str("stereo_rig_pair", ""),
-                // Ultrawide is strictly for Stereo VIO and epipolar stereo laser triangulation — never JPEG detail stills.
-                stereoDualStills = false,
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),
                 stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
                 stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
-                // CREStereo dense NPU stereo depth is disabled in favor of direct Wide+UW stereo laser triangulation.
-                stereoDepthEnabled = false,
-                stereoLaserMask = false,
-                stereoAutofocus = true,
-                stereoHybridMesh = false,
-                stereoTurntableMask = false,
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
                 focusMode = resolvedFocusMode,
                 calibWorkflow = resolvedCalibWorkflow,
@@ -411,7 +396,6 @@ data class AppSettings(
                 boxAutofocusEnabled = resolvedFocusMode == FocusMode.BOX_AF,
                 pauseWideVioInBox = p.getBoolean("pause_wide_vio_in_box", DEFAULT_PAUSE_WIDE_VIO_IN_BOX),
                 laserLoopClosure = p.getBoolean("laser_loop_closure", false),
-                laserCnnLive = false,
                 laserCnnPostProcess = p.getBoolean("laser_cnn_post_process", true),
                 vioLoopClosure = p.getBoolean("vio_loop_closure", true),
                 vioAccNoiseScale = run {
@@ -443,6 +427,7 @@ data class AppSettings(
                 tapToPlaceBox = p.getBoolean("tap_to_place_box", false),
                 trackRoiQuotaPct = p.getInt("track_roi_quota_pct", DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95),
                 postBaPlaneRefine = p.getBoolean("post_ba_plane_refine", DEFAULT_POST_BA_PLANE_REFINE),
+                proHudEnabled = p.getBoolean("pro_hud_enabled", false),
             )
         }
 

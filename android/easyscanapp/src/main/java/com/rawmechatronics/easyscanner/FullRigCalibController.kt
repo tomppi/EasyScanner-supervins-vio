@@ -512,16 +512,46 @@ class FullRigCalibController(
         solvedUw = uw
         solvedStereo = stereo
 
+        val widePrior = wideGuessBase?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) }
+        val uwPrior = uwGuessBase?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) }
+        val wideA = CalibrationQuality.assessIntrinsics(wide, isUltrawide = false, priorFx960 = widePrior)
+        val uwA = uw?.let { CalibrationQuality.assessIntrinsics(it, isUltrawide = true, priorFx960 = uwPrior) }
+        val stereoA = stereo?.let {
+            CalibrationQuality.assessStereo(
+                baselineMeters = it.baselineMeters,
+                relativeAngleDeg = it.relativeAngleDeg,
+                rmsPx = it.rmsPx,
+                factoryBaselineMeters = fixedBaselineMeters.takeIf { b -> b >= 0.003 },
+                uwAssessment = uwA,
+            )
+        }
+        val step2Worst = listOfNotNull(wideA.grade, uwA?.grade, stereoA?.grade)
+            .fold(CalibrationQuality.Grade.GOOD) { acc, g -> acc.worstWith(g) }
+        val step2Reasons = listOfNotNull(wideA.shortReason.takeIf { it.isNotEmpty() }, uwA?.shortReason?.takeIf { it.isNotEmpty() }, stereoA?.shortReason?.takeIf { it.isNotEmpty() }).distinct()
+        val prefix = when (step2Worst) {
+            CalibrationQuality.Grade.GOOD -> "✓ [GOOD]"
+            CalibrationQuality.Grade.FAIR -> "◐ [FAIR]"
+            CalibrationQuality.Grade.POOR -> "⚠ [POOR]"
+        }
+        val reasonTail = if (step2Reasons.isNotEmpty()) " · ${step2Reasons.first()}" else ""
         val summary = if (uw != null && stereo != null) {
             String.format(
                 Locale.US,
-                "✓ Wide RMS %.2fpx · UW RMS %.2fpx · B=%.2fmm (%.2f°)",
-                wide.rmsPx, uw.rmsPx, stereo.baselineMeters * 1000.0, stereo.relativeAngleDeg,
+                "$prefix Wide %s (%.2fpx) · UW %s (%.2fpx) · Stereo %s (%.2fpx, %.1fmm)$reasonTail",
+                wideA.grade.label, wide.rmsPx,
+                uwA?.grade?.label ?: "-", uw.rmsPx,
+                stereoA?.grade?.label ?: "-", stereo.rmsPx, stereo.baselineMeters * 1000.0,
             )
         } else {
-            String.format(Locale.US, "✓ Wide intrinsics RMS %.2f px", wide.rmsPx)
+            String.format(Locale.US, "$prefix Wide K %s · RMS %.2f px$reasonTail", wideA.grade.label, wide.rmsPx)
         }
         enterMotionWait(summary)
+    }
+
+    fun redoStereoStep() {
+        if (phase != Phase.MOTION_WAIT && phase != Phase.REVIEW) return
+        stopImuSensors()
+        enterStereoWait("Retrying Step 2 — move in a full half-ball and sweep board into all 4 corners.")
     }
 
     private fun enterMotionWait(note: String = "") {
@@ -624,6 +654,8 @@ class FullRigCalibController(
             enterMotionWait("⚠ Camera-IMU matrix parse error — retry Step 3.")
             return
         }
+        val widePrior = wideGuessBase?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) } ?: Double.NaN
+        val uwPrior = uwGuessBase?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) } ?: Double.NaN
         val result = RigCalibrationWriter.RigCalibResult(
             wide = wide,
             uw = solvedUw,
@@ -634,6 +666,9 @@ class FullRigCalibController(
             wideCameraId = wideCameraId,
             uwCameraId = if (solvedUw != null) uwCameraId else null,
             pairKey = if (solvedUw != null && solvedStereo != null) rigPairKey else null,
+            factoryBaselineMeters = fixedBaselineMeters,
+            widePriorFx960 = widePrior,
+            uwPriorFx960 = uwPrior,
         )
         finalResult = result
         phase = Phase.REVIEW

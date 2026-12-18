@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Crisp scanner viewfinder corner brackets (inside 66dp safe zone) -->
+    <path
+        android:pathData="M28,37 L28,28 L37,28"
+        android:strokeColor="#9993C5FD"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:pathData="M71,28 L80,28 L80,37"
+        android:strokeColor="#9993C5FD"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:pathData="M28,71 L28,80 L37,80"
+        android:strokeColor="#9993C5FD"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+    <path
+        android:pathData="M71,80 L80,80 L80,71"
+        android:strokeColor="#9993C5FD"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+
+    <!-- Isometric 3D Cube: Top face -->
+    <path android:pathData="M54,31 L73,42 L54,53 L35,42 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="72"
+                android:endY="52"
+                android:startX="36"
+                android:startY="32"
+                android:type="linear">
+                <item android:color="#F8FAFC" android:offset="0.0" />
+                <item android:color="#C7D2FE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Isometric 3D Cube: Left face -->
+    <path android:pathData="M35,42 L54,53 L54,75 L35,64 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54"
+                android:endY="75"
+                android:startX="35"
+                android:startY="42"
+                android:type="linear">
+                <item android:color="#6366F1" android:offset="0.0" />
+                <item android:color="#312E81" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Isometric 3D Cube: Right face -->
+    <path android:pathData="M73,42 L54,53 L54,75 L73,64 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="73"
+                android:endY="75"
+                android:startX="54"
+                android:startY="42"
+                android:type="linear">
+                <item android:color="#818CF8" android:offset="0.0" />
+                <item android:color="#4338CA" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner wireframe ridges for precision CAD feel -->
+    <path
+        android:pathData="M35,42 L54,53 L73,42 M54,53 L54,75"
+        android:strokeColor="#66FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.0" />
+
+    <!-- Laser sheet outer glow: flat beam outside cube + realistic 3D V-deflection across front faces -->
+    <path
+        android:pathData="M21,55 L35,55 L54,65 L73,55 L87,55"
+        android:strokeColor="#5510B981"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6.8" />
+
+    <!-- Laser sheet bright emerald core -->
+    <path
+        android:pathData="M21,55 L35,55 L54,65 L73,55 L87,55"
+        android:strokeColor="#34D399"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.0" />
+
+    <!-- Laser sheet white-hot center line -->
+    <path
+        android:pathData="M23,55 L35,55 L54,65 L73,55 L85,55"
+        android:strokeColor="#ECFDF5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.2" />
+
+    <!-- Crisp 3D point-cloud highlights sampled along the laser deflection -->
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M43,59.2m-1.5,0a1.5,1.5 0,1 1,3 0a1.5,1.5 0,1 1,-3 0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,65m-1.9,0a1.9,1.9 0,1 1,3.8 0a1.9,1.9 0,1 1,-3.8 0" />
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M65,59.2m-1.5,0a1.5,1.5 0,1 1,3 0a1.5,1.5 0,1 1,-3 0" />
+</vector>

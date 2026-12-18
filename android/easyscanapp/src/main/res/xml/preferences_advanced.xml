@@ -1,0 +1,297 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory android:title="Stereo Rig Sub-Controls">
+        <ListPreference
+            android:key="stereo_rig_pair"
+            android:title="Stereo camera pair"
+            app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_uw_vio"
+            android:title="120° Ultrawide VIO &amp; Tag tracking"
+            android:summary="Run SuperVINS VIO and 12 mm tag tracking on Ultrawide while Wide scans the laser stripe"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_laser_enabled"
+            android:title="Dual-camera stereo laser triangulation"
+            android:summary="Triangulate and gate the laser stripe across Wide + Ultrawide"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="stereo_supervins"
+            android:title="Stereo + IMU SuperVINS (instant metric VIO)"
+            android:summary="Match synchronized Wide + Ultrawide frames for fast metric scale lock and lower drift"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="pause_wide_vio_in_box"
+            android:title="Pause Wide stereo VIO inside 3D box"
+            android:summary="Drop to fixed-focus Ultrawide + IMU while the laser hits inside the 3D Scan Box"
+            android:dependency="stereo_supervins"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Camera &amp; Manual Exposure">
+        <ListPreference
+            android:key="camera_id"
+            android:title="Back camera"
+            app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat
+            android:key="manual_exposure"
+            android:title="Manual exposure (Primary / Wide)"
+            android:summary="Short shutter makes the laser stand out and holds target FPS"
+            android:defaultValue="false" />
+        <SeekBarPreference
+            android:key="exposure_us"
+            android:title="Primary / Wide shutter (µs)"
+            android:dependency="manual_exposure"
+            android:defaultValue="8000"
+            android:max="66000"
+            app:min="100"
+            app:seekBarIncrement="100"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="iso"
+            android:title="Primary / Wide ISO"
+            android:dependency="manual_exposure"
+            android:defaultValue="400"
+            android:max="3200"
+            app:min="50"
+            app:seekBarIncrement="50"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="exposure_comp"
+            android:title="Primary / Wide exposure compensation (auto, steps)"
+            android:defaultValue="0"
+            android:max="12"
+            app:min="-12"
+            app:showSeekBarValue="true" />
+        <SwitchPreferenceCompat
+            android:key="uw_manual_exposure"
+            android:title="Manual exposure (Ultrawide)"
+            android:summary="Independent shutter speed and ISO for the secondary stereo camera"
+            android:defaultValue="false" />
+        <SeekBarPreference
+            android:key="uw_exposure_us"
+            android:title="Ultrawide shutter (µs)"
+            android:dependency="uw_manual_exposure"
+            android:defaultValue="8000"
+            android:max="66000"
+            app:min="100"
+            app:seekBarIncrement="100"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="uw_iso"
+            android:title="Ultrawide ISO"
+            android:dependency="uw_manual_exposure"
+            android:defaultValue="800"
+            android:max="3200"
+            app:min="50"
+            app:seekBarIncrement="50"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="uw_exposure_comp"
+            android:title="Ultrawide exposure compensation (auto, steps)"
+            android:defaultValue="0"
+            android:max="12"
+            app:min="-12"
+            app:showSeekBarValue="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Laser Engine &amp; NPU">
+        <SwitchPreferenceCompat
+            android:key="usb_laser_auto_pause_search"
+            android:title="Auto-stop laser search when USB switch is off"
+            android:summary="Pause laser stripe detection while the USB laser switch is connected and OFF"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="laser_gpu_accel"
+            android:title="GPU laser acceleration (Vulkan)"
+            android:summary="Offload laser Pass 1 to Vulkan compute (auto-falls back to CPU if unsupported)"
+            android:defaultValue="true" />
+        <SeekBarPreference
+            android:key="laser_thresh"
+            android:title="Response floor (lower = more sensitive)"
+            android:defaultValue="20"
+            android:max="180"
+            app:min="1"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="laser_min_sat"
+            android:title="Minimum saturation"
+            android:defaultValue="60"
+            android:max="220"
+            app:min="0"
+            app:showSeekBarValue="true" />
+        <SwitchPreferenceCompat
+            android:key="post_ba_plane_refine"
+            android:title="Post-BA 3-DoF laser plane refinement"
+            android:summary="Refine laser baseline &amp; tilt for export only after Global BA converges cleanly"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="laser_cnn_post_process"
+            android:title="Full-res QNN CNN laser refiner (post-processing)"
+            android:summary="Run 960×720 QNN CNN laser refinement after capture stops (zero live overhead)"
+            android:defaultValue="true" />
+        <Preference
+            android:key="laser_cnn_selftest"
+            android:title="Test full-res QNN CNN laser model"
+            android:summary="Benchmark 960×720 LaserStripeUNet on QNN" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="VIO Tuning (SuperVINS)">
+        <SwitchPreferenceCompat
+            android:key="vio_zupt_enabled"
+            android:title="Zero-Velocity Update (ZUPT)"
+            android:summary="Pin VIO velocity and pose during stationary holds"
+            android:defaultValue="true" />
+        <Preference
+            android:key="vio_zupt_calibrate"
+            android:title="ZUPT calibration &amp; live tuning"
+            android:summary="Open live Auto-Adjust, Manual sliders &amp; 5-cycle Hold-Still calibration" />
+        <SeekBarPreference
+            android:key="track_roi_quota_pct"
+            android:title="3D Scan Box point share (%)"
+            android:summary="Percentage of VIO points gated inside a placed 3D Scan Box (30%–95%)"
+            android:defaultValue="70"
+            android:max="95"
+            app:min="30"
+            app:seekBarIncrement="5"
+            app:showSeekBarValue="true" />
+        <ListPreference
+            android:key="vio_acc_noise_scale"
+            android:title="Accelerometer trust (ACC_N scale)"
+            android:defaultValue="3.0"
+            android:entries="@array/vio_acc_noise_scale_labels"
+            android:entryValues="@array/vio_acc_noise_scale_values" />
+        <Preference
+            android:key="vio_acc_trust_calibrate"
+            android:title="Calibrate accelerometer trust (ChArUco 30 cm)"
+            android:summary="Slide 30 cm across the ChArUco board to calibrate ACC_N" />
+        <ListPreference
+            android:key="vio_gyr_noise_scale"
+            android:title="Gyroscope trust (GYR_N scale)"
+            android:defaultValue="1.0"
+            android:entries="@array/vio_gyr_noise_scale_labels"
+            android:entryValues="@array/vio_gyr_noise_scale_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_laser_depth_trust"
+            android:title="Laser depth trust in VIO"
+            android:defaultValue="tight"
+            android:entries="@array/vio_laser_depth_trust_labels"
+            android:entryValues="@array/vio_laser_depth_trust_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_stereo_lk_levels"
+            android:title="Stereo PyrLK pyramid levels"
+            android:defaultValue="2"
+            android:entries="@array/vio_stereo_lk_levels_labels"
+            android:entryValues="@array/vio_stereo_lk_levels_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_stereo_epi_px"
+            android:title="Stereo epipolar gate (960×720 px)"
+            android:defaultValue="3.0"
+            android:entries="@array/vio_stereo_epi_px_labels"
+            android:entryValues="@array/vio_stereo_epi_px_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_uw_fov_crop"
+            android:title="Ultrawide VIO FOV (RaCo crop)"
+            android:defaultValue="1.0"
+            android:entries="@array/vio_uw_fov_crop_labels"
+            android:entryValues="@array/vio_uw_fov_crop_values"
+            app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="vio_max_features" android:title="XFeat features" android:summary="Top XFeat keypoints fed into LighterGlue (default 400)" android:defaultValue="400" />
+        <EditTextPreference android:key="vio_min_dist" android:title="Feature spacing (px)" android:summary="Minimum distance when adding new tracked points (default 5)" android:defaultValue="5" />
+        <EditTextPreference android:key="vio_max_tracks" android:title="Maximum tracks" android:summary="Cap on tracked points carried between frames (default 400)" android:defaultValue="400" />
+        <EditTextPreference android:key="vio_lg_threshold" android:title="LighterGlue VIO threshold" android:summary="Lower accepts more matches (default 0.08; loop matcher stays 0.20)" android:defaultValue="0.08" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Tags &amp; Custom ChArUco Board">
+        <EditTextPreference
+            android:key="tag_size_mm"
+            android:title="Tag black-square size (mm)"
+            android:defaultValue="12.0"
+            app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat
+            android:key="tag_mask_laser"
+            android:title="Mask stickers from laser stripe"
+            android:summary="Ignore laser hits landing on detected tracking stickers"
+            android:defaultValue="true" />
+        <EditTextPreference android:key="board_squares_x" android:title="Board Squares X" android:defaultValue="8" app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="board_squares_y" android:title="Board Squares Y" android:defaultValue="8" app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="board_square_mm" android:title="Board Square (mm)" android:defaultValue="45.0" app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="board_marker_mm" android:title="Board Marker (mm)" android:defaultValue="33.3" app:useSimpleSummaryProvider="true" />
+        <EditTextPreference android:key="board_dict" android:title="ArUco dictionary id (5 = DICT_5X5_100)" android:defaultValue="5" app:useSimpleSummaryProvider="true" />
+        <SeekBarPreference
+            android:key="calib_views"
+            android:title="Camera calibration views"
+            android:defaultValue="64"
+            android:max="128"
+            app:min="8"
+            app:showSeekBarValue="true" />
+        <SeekBarPreference
+            android:key="plane_views"
+            android:title="Laser plane distinct lines"
+            android:defaultValue="10"
+            android:max="32"
+            app:min="3"
+            app:showSeekBarValue="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Board Detector &amp; Overlays">
+        <SwitchPreferenceCompat
+            android:key="aruco3"
+            android:title="ArUco3 fast detection"
+            android:summary="Faster on large ChArUco boards, but may miss small or distant boards"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="roi_tracking"
+            android:title="Track the board (search near its last position)"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat android:key="draw_grid" android:title="Draw the board grid" android:defaultValue="true" />
+        <SwitchPreferenceCompat android:key="draw_axes" android:title="Draw the axes" android:defaultValue="true" />
+        <SwitchPreferenceCompat android:key="draw_corners" android:title="Draw detected corners" android:defaultValue="true" />
+        <SwitchPreferenceCompat android:key="draw_volume" android:title="Draw the working volume" android:defaultValue="true" />
+        <SwitchPreferenceCompat android:key="draw_cloud" android:title="Draw the scan cloud" android:defaultValue="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="Developer &amp; Benchmarks">
+        <SwitchPreferenceCompat
+            android:key="expert_mode"
+            android:title="Expert mode"
+            android:summary="Show the four legacy tool modes (View, Camera, Laser, Scan) instead of guided tabs"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="gpu_max_clock_lock"
+            android:title="Root GPU max-MHz clock lock"
+            android:summary="Lock Snapdragon KGSL GPU to peak MHz via su (requires rooted device; increases heat)"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="tracker_debug"
+            android:title="Record tracker debug data"
+            android:summary="Write grayscale frames, IMU samples and poses to files/tracker-debug while scanning"
+            android:defaultValue="false" />
+        <SwitchPreferenceCompat
+            android:key="lightglue_tracker"
+            android:title="Use LightGlue tracker"
+            android:summary="XFeat + LighterGlue on the NPU (400 keypoints, 3D prediction gated + F-RANSAC). Restart scan after changing."
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="vio_loop_closure"
+            android:title="Universal VIO loop closure (LightGlue virtual anchors)"
+            android:summary="Save 3D virtual-anchor keyframes every 5 cm for sticker-free loop closure &amp; pose graph"
+            android:defaultValue="true" />
+        <SwitchPreferenceCompat
+            android:key="klt_fallback"
+            android:title="Keep KLT track bridge"
+            android:summary="Bridge unmatched tracks with 3-level pyramidal KLT alongside LighterGlue"
+            android:defaultValue="false" />
+        <Preference
+            android:key="tracking_selftest"
+            android:title="Tracking self-test"
+            android:summary="Run the neural front-end benchmark and record a calibrated session" />
+    </PreferenceCategory>
+
+</PreferenceScreen>

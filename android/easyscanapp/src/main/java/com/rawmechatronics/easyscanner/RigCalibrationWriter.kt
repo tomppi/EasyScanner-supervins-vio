@@ -157,6 +157,9 @@ object RigCalibrationWriter {
         val wideCameraId: String? = null,
         val uwCameraId: String? = null,
         val pairKey: String? = null,
+        val factoryBaselineMeters: Double = 0.0,
+        val widePriorFx960: Double = Double.NaN,
+        val uwPriorFx960: Double = Double.NaN,
     ) {
         val hasStereo: Boolean get() = uw != null && stereo != null
     }
@@ -543,6 +546,16 @@ object RigCalibrationWriter {
         sb.append("  \"calibrated\": true,\n")
         sb.append("  \"lens_role\": \"").append(escapeJson(lensRole)).append("\",\n")
         sb.append("  \"source\": \"").append(escapeJson(source)).append("\",\n")
+        if (c.distModel.isNotBlank()) {
+            sb.append("  \"dist_model\": \"").append(escapeJson(c.distModel)).append("\",\n")
+        }
+        if (c.coveragePct.isFinite() && c.coveragePct > 0.5) {
+            sb.append(us("  \"coverage_pct\": %.1f,\n", c.coveragePct))
+        }
+        val edgePx = if (c.edgeDistortPx960.isFinite()) c.edgeDistortPx960 else cornerDistortionPx960(c)
+        if (edgePx.isFinite()) {
+            sb.append(us("  \"edge_distort_px\": %.2f,\n", edgePx))
+        }
         sb.append(us("  \"rms_px\": %.3f\n", c.rmsPx))
         sb.append("}\n")
         return sb.toString()
@@ -552,6 +565,8 @@ object RigCalibrationWriter {
         stereo: StereoResult,
         source: String = SOURCE_TAG,
         pairKey: String? = null,
+        factoryBaselineMeters: Double? = null,
+        stereoRotCheckDeg: Double? = null,
     ): String {
         fun arr16(a: DoubleArray): String = a.joinToString(",\n    ") { us("%.12f", it) }
         return buildString(768) {
@@ -561,7 +576,13 @@ object RigCalibrationWriter {
                 append("  \"pair_key\": \"").append(escapeJson(pairKey.trim())).append("\",\n")
             }
             append(us("  \"baseline_meters\": %.12f,\n", stereo.baselineMeters))
+            if (factoryBaselineMeters != null && factoryBaselineMeters.isFinite() && factoryBaselineMeters >= 0.003) {
+                append(us("  \"factory_baseline_meters\": %.12f,\n", factoryBaselineMeters))
+            }
             append(us("  \"relative_angle_deg\": %.9f,\n", stereo.relativeAngleDeg))
+            if (stereoRotCheckDeg != null && stereoRotCheckDeg.isFinite() && stereoRotCheckDeg > 0.001) {
+                append(us("  \"stereo_rot_check_deg\": %.4f,\n", stereoRotCheckDeg))
+            }
             append(us("  \"rms_px\": %.4f,\n", stereo.rmsPx))
             append("  \"t_wide_from_uw\": [\n    ").append(arr16(stereo.tWideFromUw)).append("\n  ],\n")
             append("  \"t_uw_from_wide\": [\n    ").append(arr16(stereo.tUwFromWide)).append("\n  ]\n")
@@ -782,7 +803,12 @@ object RigCalibrationWriter {
             uwYaml = formatSingleKalibrYaml(uw, result.camImu.tUwImu, result.camImu.tdUwSec, "/cam0/image_raw")
             require(VioCalibrationProfile.validate(uwYaml).ok) { "Generated UW Kalibr YAML failed validation" }
             uwJson = formatIntrinsicsJson(uw, "ultrawide", focusDiopters = null, cameraId = result.uwCameraId)
-            stereoExtJson = formatStereoExtrinsicsJson(stereo, pairKey = result.pairKey)
+            stereoExtJson = formatStereoExtrinsicsJson(
+                stereo,
+                pairKey = result.pairKey,
+                factoryBaselineMeters = result.factoryBaselineMeters.takeIf { it.isFinite() && it >= 0.003 },
+                stereoRotCheckDeg = result.camImu.stereoRotCheckDeg.takeIf { it.isFinite() && it > 0.001 },
+            )
         }
 
         val wideJson = formatIntrinsicsJson(
@@ -837,18 +863,29 @@ object RigCalibrationWriter {
 
     /** Formats a clean human-readable review summary for the user before committing to disk. */
     fun formatReviewSummary(r: RigCalibResult): String = buildString {
+        val report = CalibrationQuality.assessFullRig(
+            result = r,
+            widePriorFx960 = r.widePriorFx960.takeIf { it.isFinite() && it > 50.0 },
+            uwPriorFx960 = r.uwPriorFx960.takeIf { it.isFinite() && it > 50.0 },
+            factoryBaselineMeters = r.factoryBaselineMeters.takeIf { it.isFinite() && it >= 0.003 },
+        )
+        append("Overall Quality: [${report.overall.label}]\n\n")
         val w960 = r.wide.toCanonical960()
         val wEdge = if (r.wide.edgeDistortPx960.isFinite()) r.wide.edgeDistortPx960 else cornerDistortionPx960(w960)
         val wModel = r.wide.distModel.ifEmpty { "radtan" }
         val wCov = if (r.wide.coveragePct > 1.0) us(" · cov %.0f%%", r.wide.coveragePct) else ""
         append(
             us(
-                "Wide lens (%.1f D · %dx%d):\n  fx=%.1f  fy=%.1f  cx=%.1f  cy=%.1f  (RMS %.2f px)\n" +
+                "Wide lens [%s] (%.1f D · %dx%d):\n  fx=%.1f  fy=%.1f  cx=%.1f  cy=%.1f  (RMS %.2f px)\n" +
                     "  dist(%s)=[%.3f, %.3f] · corner %.1f px%s\n",
+                report.wide.grade.label,
                 r.refFocusDiopters, w960.width, w960.height, w960.fx, w960.fy, w960.cx, w960.cy, r.wide.rmsPx,
                 wModel, w960.dist.getOrElse(0) { 0.0 }, w960.dist.getOrElse(1) { 0.0 }, wEdge, wCov,
             ),
         )
+        if (report.wide.reasons.isNotEmpty()) {
+            append("  note: ").append(report.wide.reasonsJoined).append('\n')
+        }
         if (r.uw != null && r.stereo != null) {
             val u960 = r.uw.toCanonical960()
             val uEdge = if (r.uw.edgeDistortPx960.isFinite()) r.uw.edgeDistortPx960 else cornerDistortionPx960(u960)
@@ -856,27 +893,36 @@ object RigCalibrationWriter {
             val uCov = if (r.uw.coveragePct > 1.0) us(" · cov %.0f%%", r.uw.coveragePct) else ""
             append(
                 us(
-                    "\nUltrawide lens (%dx%d):\n  fx=%.1f  fy=%.1f  cx=%.1f  cy=%.1f  (RMS %.2f px)\n" +
+                    "\nUltrawide lens [%s] (%dx%d):\n  fx=%.1f  fy=%.1f  cx=%.1f  cy=%.1f  (RMS %.2f px)\n" +
                         "  dist(%s)=[%.3f, %.3f] · corner %.1f px%s\n",
+                    report.uw?.grade?.label ?: "-",
                     u960.width, u960.height, u960.fx, u960.fy, u960.cx, u960.cy, r.uw.rmsPx,
                     uModel, u960.dist.getOrElse(0) { 0.0 }, u960.dist.getOrElse(1) { 0.0 }, uEdge, uCov,
                 ),
             )
+            if (report.uw != null && report.uw.reasons.isNotEmpty()) {
+                append("  note: ").append(report.uw.reasonsJoined).append('\n')
+            }
             append(
                 us(
-                    "\nStereo rig:\n  baseline %.2f mm · angle %.2f° · stereo RMS %.2f px\n",
+                    "\nStereo rig [%s]:\n  baseline %.2f mm · angle %.2f° · stereo RMS %.2f px\n",
+                    report.stereo?.grade?.label ?: "-",
                     r.stereo.baselineMeters * 1000.0, r.stereo.relativeAngleDeg, r.stereo.rmsPx,
                 ),
             )
+            if (report.stereo != null && report.stereo.reasons.isNotEmpty()) {
+                append("  note: ").append(report.stereo.reasonsJoined).append('\n')
+            }
         }
         val ci = r.camImu
         val primMat = if (ci.primaryCam == "uw") ci.tUwImu else ci.tWideImu
         val primLever = ci.leverArmMm(primMat)
         append(
             us(
-                "\nCamera ↔ IMU (%s anchor):\n  rot RMS %.2f° (%d pairs) · accel RMS %.3f m/s (%d triples)\n" +
+                "\nCamera ↔ IMU [%s] (%s anchor):\n  rot RMS %.2f° (%d pairs) · accel RMS %.3f m/s (%d triples)\n" +
                     "  lever arm %.1f mm (%.1f, %.1f, %.1f mm)\n" +
                     "  Wide td %+.2f ms",
+                report.camImu.grade.label,
                 ci.primaryCam.uppercase(Locale.US),
                 ci.rotRmsDeg, ci.rotPairs, ci.accelRmsMps, ci.accelTriples,
                 primLever, primMat[3] * 1000.0, primMat[7] * 1000.0, primMat[11] * 1000.0,
@@ -888,6 +934,9 @@ object RigCalibrationWriter {
             if (ci.stereoRotCheckDeg > 0.001) {
                 append(us("\n  stereo-IMU cross-check: %.2f°", ci.stereoRotCheckDeg))
             }
+        }
+        if (report.camImu.reasons.isNotEmpty()) {
+            append("\n  note: ").append(report.camImu.reasonsJoined)
         }
         append('\n')
         if (r.imuNoise != null) {

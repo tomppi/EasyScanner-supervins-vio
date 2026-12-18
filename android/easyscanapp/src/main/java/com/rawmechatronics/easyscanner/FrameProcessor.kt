@@ -271,6 +271,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     private var lastVioSurfaceDiagLogNs = 0L
     private var lastVioSurfacePlaneRef: AutoLaserPlane.PlaneModel? = null
     val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
+    val diodeOffsetFile: File = File(filesDir, "laser_diode_offset.json")
+    /** Passive online estimator for the physical laser diode longitudinal offset `L_long` (mm). */
+    val diodeOffsetEstimator = DiodeOffsetEstimator()
     /** True when the calibrated ChArUco `laser_plane.json` is actively supplying LASER_CAM. */
     @Volatile var usingCalibratedPlane: Boolean = false
     /** 3D VIO-anchored Scan Box & target tracker for Tracking AF & strict 3D wall crop. */
@@ -918,6 +921,10 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     /** Loads a previously stereo-locked rigid laser plane from disk if present. */
     fun loadSavedAutoLaserPlane(): AutoLaserPlane.PlaneModel? {
+        val loadedDiode = diodeOffsetEstimator.loadFromFile(diodeOffsetFile)
+        if (loadedDiode.isFinite()) {
+            Log.i(TAG, "Loaded saved DiodeOffset: L_long=%+.1fmm".format(java.util.Locale.US, loadedDiode))
+        }
         val loaded = autoLaserPlane.loadFromFile(autoLaserPlaneFile)
         if (loaded != null) {
             lastSavedAutoPlaneRef = loaded
@@ -936,6 +943,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Clears the locked rigid laser plane in memory and on disk so VIO-surface / stereo re-fits fresh. */
     fun clearAutoLaserPlane() {
         autoLaserPlane.reset()
+        diodeOffsetEstimator.reset()
         vioSurfaceCalibrator.reset()
         vioSurfaceFeedCounter = 0
         lastVioSurfacePlaneRef = null
@@ -944,6 +952,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         lastLoggedAutoPlaneBaselineMm = Double.NaN
         onlinePlaneResetSeq.incrementAndGet()
         runCatching { autoLaserPlaneFile.delete() }
+        runCatching { diodeOffsetFile.delete() }
     }
 
     fun resetRangeGate() {
@@ -1848,6 +1857,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         injectedAutoPlane = injectedAutoPlane,
                         cnnRecoveredCount = cnnRecoveredCount,
                         useBoardPlane = planeDecision.useBoardPlane,
+                        wideYuv = yuvPlanes,
                     )
                     lastStLaserMs = (System.nanoTime() - tSt0) / 1e6
                 } else {
@@ -1855,7 +1865,58 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                     lastStLaserMs = 0.0
                     lastUwGate = null
                     lastUwGateMs = 0.0
-                lastFilterMs = 0.0
+                    // Single-camera fallback: when UW stereo is disabled/unavailable but a rigid
+                    // laser plane is active, passively calibrate `Auto-Ly` and run `DiodeRayV3`!
+                    if (!planeCalActive) {
+                        val sp = if (planeDecision.useBoardPlane) {
+                            calibPlane
+                        } else {
+                            autoLaserPlane.lockedPlane?.let { doubleArrayOf(it.nx, it.ny, it.nz, -it.dMm) }
+                        }
+                        if (sp != null) {
+                            val wFx = out[FrameResult.H.FX].toDouble()
+                            val wFy = out[FrameResult.H.FY].toDouble()
+                            val wCx = out[FrameResult.H.CX].toDouble()
+                            val wCy = out[FrameResult.H.CY].toDouble()
+                            if (wFx.isFinite() && wFx > 10.0 && wFy.isFinite() && wFy > 10.0) {
+                                val wideCamSingle = StereoLaserTriangulator.CameraModel(
+                                    img.width, img.height, wFx, wFy, wCx, wCy, arDist,
+                                )
+                                var rOff = -1; var rCnt = 0
+                                out.forEachLayer { k, st, cnt, off ->
+                                    if (k == FrameResult.Layer.LASER_RAW && st == 2 && cnt > 0) {
+                                        rOff = off; rCnt = cnt
+                                    }
+                                }
+                                if (rOff >= 0 && rCnt >= 8) {
+                                    diodeOffsetEstimator.feedFrame(
+                                        out.data, rOff, rCnt, wideCamSingle, sp[0], sp[1], sp[2], sp[3],
+                                    )
+                                    persistDiodeOffsetIfDirty()
+                                    val lOff = diodeOffsetEstimator.lockedOffsetMm
+                                    if (lOff.isFinite()) {
+                                        val tDr0 = System.nanoTime()
+                                        val dr = DiodeRayReflectionFilter.filterInPlace(
+                                            result = out, wideCam = wideCamSingle,
+                                            planeNx = sp[0], planeNy = sp[1], planeNz = sp[2], planeDMm = sp[3],
+                                            diodeOffsetMm = lOff, laserColor = laserColor,
+                                            wideYuv = yuvPlanes, dist = arDist,
+                                        )
+                                        lastUwGateMs = (System.nanoTime() - tDr0) / 1e6
+                                        if (dr.applied) {
+                                            lastUwGate = StereoLaserTriangulator.UwPlaneGateResult(
+                                                applied = true, keptCount = dr.keptCount,
+                                                droppedCount = dr.droppedCount, totalCount = rCnt,
+                                                confirmedCount = 0, inFovCount = 0, outOfFovCount = rCnt,
+                                                diodeDroppedCount = dr.droppedCount,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lastFilterMs = 0.0
                 }
                 // Capture pre-RS LASER_CAM snapshot BEFORE LaserRollingShutter rotates points off
                 // the rigid laser plane so online VioLaserPlaneRefiner sees exact pre-RS rays.
@@ -2755,6 +2816,26 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
+    private fun persistDiodeOffsetIfDirty() {
+        if (!diodeOffsetEstimator.consumeDirty()) return
+        val off = diodeOffsetEstimator.lockedOffsetMm
+        if (!off.isFinite()) return
+        val colPct = if (diodeOffsetEstimator.bestCollisionRate.isFinite()) {
+            diodeOffsetEstimator.bestCollisionRate * 100.0
+        } else 0.0
+        Log.i(
+            TAG,
+            "DiodeOffsetEstimator locked: L_long=%+.1fmm (frames=%d, col=%.2f%%)".format(
+                java.util.Locale.US, off, diodeOffsetEstimator.framesObserved, colPct,
+            ),
+        )
+        runCatching {
+            autoPlaneSaveExecutor.execute {
+                diodeOffsetEstimator.saveToFile(diodeOffsetFile)
+            }
+        }
+    }
+
     /** Runs Exp 3 epipolar stereo laser triangulation and optionally injects LASER_CAM. */
     private fun runStereoLaserTriangulation(
         out: FrameResult,
@@ -2772,6 +2853,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         injectedAutoPlane: AutoLaserPlane.PlaneModel? = null,
         cnnRecoveredCount: Int = 0,
         useBoardPlane: Boolean = false,
+        wideYuv: LaserStripeFilter.YuvPlanes? = null,
     ) {
         var rawOffset = -1
         var rawCount = 0
@@ -2869,8 +2951,28 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
         fun applyUwPlaneReflectionGate(planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double) {
             if (uw == null || uwCam == null) {
-                lastUwGate = null
-                lastUwGateMs = 0.0
+                val lOff = diodeOffsetEstimator.lockedOffsetMm
+                if (lOff.isFinite()) {
+                    val tGate0 = System.nanoTime()
+                    val dr = DiodeRayReflectionFilter.filterInPlace(
+                        result = out, wideCam = wideCam,
+                        planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                        diodeOffsetMm = lOff, laserColor = laserColor,
+                        wideYuv = wideYuv, dist = arDist,
+                    )
+                    lastUwGateMs = (System.nanoTime() - tGate0) / 1e6
+                    lastUwGate = if (dr.applied) {
+                        StereoLaserTriangulator.UwPlaneGateResult(
+                            applied = true, keptCount = dr.keptCount,
+                            droppedCount = dr.droppedCount, totalCount = rawCount,
+                            confirmedCount = 0, inFovCount = 0, outOfFovCount = rawCount,
+                            diodeDroppedCount = dr.droppedCount,
+                        )
+                    } else null
+                } else {
+                    lastUwGate = null
+                    lastUwGateMs = 0.0
+                }
                 return
             }
             val tGate0 = System.nanoTime()
@@ -2891,8 +2993,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 wideSkewSec = wideSkewSec,
                 uwSkewSec = uwSkewSec,
                 dist = arDist,
+                wideYuv = wideYuv,
+                diodeEstimator = diodeOffsetEstimator,
             )
             lastUwGateMs = (System.nanoTime() - tGate0) / 1e6
+            persistDiodeOffsetIfDirty()
         }
 
         val res: StereoLaserTriangulator.Result? = if (runEpipolarStereo && uw != null && uwCam != null) {

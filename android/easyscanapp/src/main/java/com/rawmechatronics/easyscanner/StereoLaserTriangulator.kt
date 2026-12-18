@@ -81,7 +81,7 @@ object StereoLaserTriangulator {
         val applied: Boolean,
         /** Number of Wide points kept after gating. */
         val keptCount: Int,
-        /** Number of Wide points dropped as off-plane reflections. */
+        /** Number of Wide points dropped as off-plane reflections (UW + optional DiodeRay). */
         val droppedCount: Int,
         /** Total Wide input points evaluated. */
         val totalCount: Int,
@@ -93,28 +93,47 @@ object StereoLaserTriangulator {
         val outOfFovCount: Int,
         /** Non-empty diagnostic reason when bypassed. */
         val bypassReason: String = "",
+        /** Estimated per-frame UW epipolar bias `s_bias` (UW px, auto-zeroed before residual test). */
+        val sBiasPx: Double = 0.0,
+        /** Additional points dropped by fused `DiodeRayV3` single-diode occlusion (on top of UWv4). */
+        val diodeDroppedCount: Int = 0,
+        /** True if `DiodeRayV3` triggered its live UW consistency fuse (mount shifted -> re-lock Ly). */
+        val diodeMismatch: Boolean = false,
     ) {
         fun compact(ms: Double): String = if (applied) {
-            "uwGate=%d/%d(-%d,ok=%d/%d,%.2fms)".format(
-                java.util.Locale.US, keptCount, totalCount, droppedCount, confirmedCount, inFovCount, ms,
-            )
+            if (diodeDroppedCount > 0 || diodeMismatch) {
+                "uwGate=%d/%d(-%d,dr=-%d%s,b=%+.1f,ok=%d/%d,%.2fms)".format(
+                    java.util.Locale.US, keptCount, totalCount, droppedCount, diodeDroppedCount,
+                    if (diodeMismatch) "!" else "", sBiasPx, confirmedCount, inFovCount, ms,
+                )
+            } else {
+                "uwGate=%d/%d(-%d,b=%+.1f,ok=%d/%d,%.2fms)".format(
+                    java.util.Locale.US, keptCount, totalCount, droppedCount, sBiasPx, confirmedCount, inFovCount, ms,
+                )
+            }
         } else {
             "uwGate=bypass(%s)".format(java.util.Locale.US, bypassReason)
         }
     }
 
     /**
-     * Live `< 0.3 ms` Ultrawide laser-plane epipolar reflection gate.
+     * Live `< 0.8 ms` Ultrawide laser-plane epipolar reflection gate (`UWv4`) with optional fused
+     * single-diode optical-monotonicity occlusion (`DiodeRayV3`).
      *
-     * Given Wide laser detections (`LASER_RAW`) in [result] and a locked rigid laser plane
-     * `planeNx*X + planeNy*Y + planeNz*Z = planeDMm` (Wide camera frame, mm), intersects each
-     * Wide ray with the laser plane and projects a tight depth bracket `[Z_plane - dZ, Z_plane + dZ]`
-     * into the synced Ultrawide frame [uw]. Real surface points on the physical laser sheet project
-     * directly onto the Ultrawide laser stripe, while off-plane glossy mirror reflections and
-     * secondary corner bounces project 10–35 px away into background and are stripped in-place from
-     * `LASER_RAW`, `LASER_IN`, `LASER_OUT`, `LASER_FIT`, and `LASER_CAM`.
-     *
-     * Runs directly on JVM `uw.y/u/v` arrays with zero 4 MB JNI copies and zero per-point allocations.
+     * Pipeline:
+     * 1. Projects each Wide ray's laser-plane intersection `P_plane` into the synced Ultrawide
+     *    frame [uw] and searches `±18 * uwScale` px along its epipolar line using a **unimodal
+     *    chroma+luma energy profile** `E = score + 4 * max(0, Y - max(Y_shL, Y_shR))` (preventing
+     *    saturated-channel volcano craters on 1920×1440 UW frames).
+     * 2. Extracts up to 4 prominence-gated sub-pixel peaks per point, estimates the frame's robust
+     *    median epipolar bias `s_bias` (auto-zeroing `±1.5 px` sync/calib drift), and tests each
+     *    point's closest peak residual `|s - s_bias| <= ptTolPx` (`1.5 px` @ 960, `2.4 px` @ 1920).
+     * 3. Bridge-gates parallel-to-epipolar runs (keeps genuine 90° step walls anchored at both ends
+     *    while stripping dead-end 90° horizontal T/cross flares), enforces cross-segment-only 1-to-1
+     *    UW cell uniqueness, and applies hysteresis walk-back from strong rejected off-plane tails.
+     * 4. When [diodeOffsetMm] is locked, runs fused [DiodeRayReflectionFilter.computeKeepMask]
+     *    (catching degenerate `n_laser ⊥ n_table` perpendicular mirrors with zero UW disparity!)
+     *    before performing ONE single in-place compaction of `LASER_RAW/IN/OUT/FIT/CAM`.
      */
     fun gateReflectionsOnUwPlane(
         result: FrameResult,
@@ -133,6 +152,9 @@ object StereoLaserTriangulator {
         wideSkewSec: Double = 0.0,
         uwSkewSec: Double = 0.0,
         dist: DoubleArray? = wideCam.dist,
+        wideYuv: LaserStripeFilter.YuvPlanes? = null,
+        diodeOffsetMm: Double = Double.NaN,
+        diodeEstimator: DiodeOffsetEstimator? = null,
     ): UwPlaneGateResult {
         var rawOffset = -1
         var rawCount = 0
@@ -175,24 +197,48 @@ object StereoLaserTriangulator {
         }
 
         val uwScale = (uw.width / 960.0).coerceIn(1.0, 2.0)
+        val wideScale = (max(wideCam.width, wideCam.height) / 960.0).coerceIn(0.6, 2.5)
         val fovMargin = 4.0 * uwScale
-        val minHalfPx = 1.8 * uwScale
-        val maxHalfPx = 4.5 * uwScale
-        val edgeProbe1 = max(2.0, 2.0 * uwScale)
-        val edgeProbe2 = max(4.0, 4.0 * uwScale)
-        val perpRad = (2.0 * uwScale).roundToInt().coerceIn(2, 4)
-        val perpStep = if (perpRad >= 4) 2 else 1
-        val shOff1 = max(4, (5.5 * uwScale).roundToInt())
-        val shOff2 = max(8, (11.0 * uwScale).roundToInt())
-        val perpOrder = if (perpRad >= 4) {
-            intArrayOf(0, -perpStep, perpStep, -2 * perpStep, 2 * perpStep)
-        } else if (perpRad == 3) {
-            intArrayOf(0, -1, 1, -2, 2, -3, 3)
-        } else {
-            intArrayOf(0, -1, 1, -2, 2)
-        }
+        val searchHalf = (18.0 * uwScale).roundToInt().coerceIn(16, 40)
+        val profLen = 2 * searchHalf + 1
+        val sh1 = (6.0 * uwScale).roundToInt().coerceAtLeast(5)
+        val sh2 = (10.0 * uwScale).roundToInt().coerceAtLeast(8)
+        val sh1D = sh1.toDouble()
+        val sh2D = sh2.toDouble()
+        val smR = if (uwScale >= 1.5) 2 else 1
+        val mergeSep = 2.5 * uwScale
+        val earlyExitCap = 5.0 * uwScale
+        val stepChk = (2.0 * uwScale).roundToInt().coerceAtLeast(2)
+        val ptTolPx = 1.5 + 0.9 * (uwScale - 1.0) // 1.5 px @ 960, 1.95 px @ 1440, 2.4 px @ 1920
+        val perpOrder = if (uwScale >= 1.5) intArrayOf(0, -2, 2, -4, 4) else intArrayOf(0, -1, 1, -2, 2)
+        val tangentStep = (3.0 * wideScale).roundToInt().coerceIn(2, 6)
+        val minTanLen = 2.0 * wideScale
+        val maxTanLen = 40.0 * wideScale
 
-        val status = ByteArray(rawCount)
+        // Flat per-point peak table (max 4 peaks/pt, zero per-point object allocations)
+        val maxPeaks = 4
+        val pkCount = IntArray(rawCount)
+        val outOfFov = BooleanArray(rawCount)
+        val pkS = DoubleArray(rawCount * maxPeaks)
+        val pkU = DoubleArray(rawCount * maxPeaks)
+        val pkV = DoubleArray(rawCount * maxPeaks)
+        val pkSc = IntArray(rawCount * maxPeaks)
+        val pkPar = BooleanArray(rawCount * maxPeaks)
+
+        // Reusable 1D epipolar profile scratch buffers
+        val scs = IntArray(profLen)
+        val chs = IntArray(profLen)
+        val yvs = IntArray(profLen)
+        val en = DoubleArray(profLen)
+        val enSm = DoubleArray(profLen)
+        val bandPkK = IntArray(profLen)
+        val bandPkE = DoubleArray(profLen)
+        val candS = DoubleArray(8)
+        val candU = DoubleArray(8)
+        val candV = DoubleArray(8)
+        val candSc = IntArray(8)
+        val candPar = BooleanArray(8)
+
         val normW = DoubleArray(2)
         val pMid = DoubleArray(2)
         val pNear = DoubleArray(2)
@@ -201,115 +247,12 @@ object StereoLaserTriangulator {
         val data = result.data
 
         var inFovCount = 0
-        var confirmedCount = 0
         var outOfFovCount = 0
-
-        fun confirmAlongEpipolarAtPerp(
-            uMid: Double,
-            vMid: Double,
-            tx: Double,
-            ty: Double,
-            px: Double,
-            py: Double,
-            halfSteps: Int,
-            sStep: Double,
-            po: Int,
-        ): Boolean {
-            val baseU = uMid + px * po
-            val baseV = vMid + py * po
-            var bestScore = 0
-            var bestChroma = 0
-            var bestY = 0
-            var bestS = 0
-            var bestU = baseU
-            var bestV = baseV
-            for (s in -halfSteps..halfSteps) {
-                val off = s * sStep
-                val su = baseU + tx * off
-                val sv = baseV + ty * off
-                sampleUwPlaneLaser(uw, (su + 0.5).toInt(), (sv + 0.5).toInt(), mode, sample3)
-                val sc = sample3[0]
-                if (sc > bestScore || (sc == bestScore && sc > 0 && abs(s) < abs(bestS))) {
-                    bestScore = sc
-                    bestChroma = sample3[1]
-                    bestY = sample3[2]
-                    bestS = s
-                    bestU = su
-                    bestV = sv
-                }
-            }
-            if (bestScore < MIN_UW_GATE_SCORE) return false
-
-            // Edge-pinned peak guard: if the bracket's maximum sits right on the near/far edge
-            // (`±halfSteps`), verify the true UW ridge center is not actually outside the laser-plane
-            // depth bracket (prevents the bloom halo tail of an off-plane reflection 6–12 px away
-            // from brushing the bracket edge and falsely confirming).
-            if (bestS == -halfSteps || bestS == halfSteps) {
-                val dir = if (bestS > 0) 1.0 else -1.0
-                sampleUwPlaneLaser(uw, (bestU + dir * tx * edgeProbe1 + 0.5).toInt(), (bestV + dir * ty * edgeProbe1 + 0.5).toInt(), mode, sample3)
-                val out1Sc = sample3[0]; val out1Y = sample3[2]
-                sampleUwPlaneLaser(uw, (bestU + dir * tx * edgeProbe2 + 0.5).toInt(), (bestV + dir * ty * edgeProbe2 + 0.5).toInt(), mode, sample3)
-                val out2Sc = sample3[0]; val out2Y = sample3[2]
-                if (out1Sc > bestScore + 4 || out2Sc > bestScore + 4 ||
-                    (out1Sc >= bestScore - 2 && out1Y > bestY + 8) ||
-                    (out2Sc >= bestScore - 2 && out2Y > bestY + 8)
-                ) {
-                    return false
-                }
-                if (out1Sc >= bestScore - 4) {
-                    sampleUwPlaneLaser(uw, (bestU - dir * tx * edgeProbe1 + 0.5).toInt(), (bestV - dir * ty * edgeProbe1 + 0.5).toInt(), mode, sample3)
-                    if (sample3[0] < bestScore - 16) return false
-                }
-            }
-
-            sampleUwPlaneLaser(uw, (bestU - tx * shOff1 + 0.5).toInt(), (bestV - ty * shOff1 + 0.5).toInt(), mode, sample3)
-            val scL1 = sample3[0]; val chL1 = sample3[1]; val yL1 = sample3[2]
-            sampleUwPlaneLaser(uw, (bestU - tx * shOff2 + 0.5).toInt(), (bestV - ty * shOff2 + 0.5).toInt(), mode, sample3)
-            val scL2 = sample3[0]; val chL2 = sample3[1]; val yL2 = sample3[2]
-            sampleUwPlaneLaser(uw, (bestU + tx * shOff1 + 0.5).toInt(), (bestV + ty * shOff1 + 0.5).toInt(), mode, sample3)
-            val scR1 = sample3[0]; val chR1 = sample3[1]; val yR1 = sample3[2]
-            sampleUwPlaneLaser(uw, (bestU + tx * shOff2 + 0.5).toInt(), (bestV + ty * shOff2 + 0.5).toInt(), mode, sample3)
-            val scR2 = sample3[0]; val chR2 = sample3[1]; val yR2 = sample3[2]
-
-            val maxSh = max(min(scL1, scL2), min(scR1, scR2))
-            val maxShChroma = max(min(chL1, chL2), min(chR1, chR2))
-            val maxShY = max(min(yL1, yL2), min(yR1, yR2))
-
-            // Clipped white-core guard: if the peak pixel itself has low chroma (saturated white),
-            // require both a sharp luma spike AND a real laser-chroma halo within ±shOff1 so flat
-            // white walls / specular lamps can never confirm a reflection.
-            if (bestChroma < 18) {
-                if (bestY - maxShY < 28) return false
-                var hasHalo = false
-                for (d in 1..shOff1) {
-                    sampleUwPlaneLaser(uw, (bestU - tx * d + 0.5).toInt(), (bestV - ty * d + 0.5).toInt(), mode, sample3)
-                    if (sample3[1] >= 18) { hasHalo = true; break }
-                    sampleUwPlaneLaser(uw, (bestU + tx * d + 0.5).toInt(), (bestV + ty * d + 0.5).toInt(), mode, sample3)
-                    if (sample3[1] >= 18) { hasHalo = true; break }
-                }
-                if (!hasHalo) return false
-            }
-
-            // Pure chroma contrast: lets a real green/red laser stripe sitting immediately beside a
-            // bright white background (zero chroma, high Y) confirm cleanly while still rejecting
-            // flat same-color patches (where maxShChroma == bestChroma).
-            if (bestChroma >= MIN_UW_GATE_SCORE &&
-                bestChroma - maxShChroma >= MIN_UW_GATE_CONTRAST &&
-                maxShChroma <= (bestChroma * 0.80f).toInt()
-            ) {
-                return true
-            }
-            if (bestScore - maxSh >= MIN_UW_GATE_CONTRAST && maxSh <= (bestScore * 0.80f).toInt()) {
-                return true
-            }
-            return bestY >= 185 && (bestY - maxShY) >= 24
-        }
 
         for (i in 0 until rawCount) {
             val uW = data[rawOffset + i * 2].toDouble()
             val vW = data[rawOffset + i * 2 + 1].toDouble()
             if (!uW.isFinite() || !vW.isFinite()) {
-                status[i] = GATE_UNCONFIRMED
                 inFovCount++
                 continue
             }
@@ -318,13 +261,11 @@ object StereoLaserTriangulator {
             val dyW = normW[1]
             val denom = planeNx * dxW + planeNy * dyW + planeNz
             if (!denom.isFinite() || abs(denom) <= 0.025) {
-                status[i] = GATE_UNCONFIRMED
                 inFovCount++
                 continue
             }
             val zMm = planeDMm / denom
-            if (!zMm.isFinite() || zMm < 60.0 || zMm > 1600.0) {
-                status[i] = GATE_UNCONFIRMED
+            if (!zMm.isFinite() || zMm < 50.0 || zMm > 1600.0) {
                 inFovCount++
                 continue
             }
@@ -332,7 +273,7 @@ object StereoLaserTriangulator {
 
             var tUse = tUwFromWideEff
             if (!projectWideRayPointToUw(dxW, dyW, zM, tUse, uwCam, pMid)) {
-                status[i] = GATE_OUT_OF_FOV
+                outOfFov[i] = true
                 outOfFovCount++
                 continue
             }
@@ -343,7 +284,7 @@ object StereoLaserTriangulator {
                 if (abs(dtRow) > 1e-5) {
                     tUse = compensateSyncTransform(tUwFromWideEff, dtRow, omegaWide, velWide)
                     if (!projectWideRayPointToUw(dxW, dyW, zM, tUse, uwCam, pMid)) {
-                        status[i] = GATE_OUT_OF_FOV
+                        outOfFov[i] = true
                         outOfFovCount++
                         continue
                     }
@@ -355,18 +296,16 @@ object StereoLaserTriangulator {
             if (uMid < fovMargin || uMid >= uw.width - 1.0 - fovMargin ||
                 vMid < fovMargin || vMid >= uw.height - 1.0 - fovMargin
             ) {
-                status[i] = GATE_OUT_OF_FOV
+                outOfFov[i] = true
                 outOfFovCount++
                 continue
             }
             inFovCount++
 
-            val dzM = max(0.014, 0.045 * zM)
-            val zNear = max(0.05, zM - dzM)
-            val zFar = zM + dzM
+            val zNear = max(0.05, zM - 0.020)
+            val zFar = zM + 0.020
             val tx: Double
             val ty: Double
-            val halfLen: Double
             if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, uwCam, pNear) &&
                 projectWideRayPointToUw(dxW, dyW, zFar, tUse, uwCam, pFar)
             ) {
@@ -376,61 +315,460 @@ object StereoLaserTriangulator {
                 if (segLen.isFinite() && segLen > 1e-4) {
                     tx = du / segLen
                     ty = dv / segLen
-                    halfLen = (0.5 * segLen).coerceIn(minHalfPx, maxHalfPx)
                 } else {
-                    tx = 1.0; ty = 0.0; halfLen = minHalfPx
+                    tx = 1.0; ty = 0.0
                 }
             } else {
-                tx = 1.0; ty = 0.0; halfLen = minHalfPx
+                tx = 1.0; ty = 0.0
             }
             val px = -ty
             val py = tx
-            val halfSteps = ceil(halfLen).toInt().coerceIn(2, 12)
-            val sStep = halfLen / halfSteps.toDouble()
 
-            var ok = false
-            for (po in perpOrder) {
-                if (confirmAlongEpipolarAtPerp(uMid, vMid, tx, ty, px, py, halfSteps, sStep, po)) {
-                    ok = true
-                    break
+            // Check if local Wide stripe tangent runs nearly parallel to epipolar line (90° step wall candidate)
+            var wideParallelToEpi = false
+            val i0 = max(0, i - tangentStep)
+            val i1 = min(rawCount - 1, i + tangentStep)
+            if (i1 > i0) {
+                val wx = (data[rawOffset + i1 * 2] - data[rawOffset + i0 * 2]).toDouble()
+                val wy = (data[rawOffset + i1 * 2 + 1] - data[rawOffset + i0 * 2 + 1]).toDouble()
+                val wl = sqrt(wx * wx + wy * wy)
+                if (wl in minTanLen..maxTanLen && abs(wx * tx + wy * ty) >= 0.85 * wl) {
+                    wideParallelToEpi = true
                 }
             }
-            if (ok) {
+
+            var foundN = 0
+            for (po in perpOrder) {
+                val bu = uMid + px * po
+                val bv = vMid + py * po
+                for (k in 0 until profLen) {
+                    val s = k - searchHalf
+                    sampleUwPlaneLaser(uw, (bu + tx * s + 0.5).toInt(), (bv + ty * s + 0.5).toInt(), mode, sample3)
+                    scs[k] = sample3[0]
+                    chs[k] = sample3[1]
+                    yvs[k] = sample3[2]
+                }
+
+                // Unimodal laser ridge energy: adding 4x luma excess above MAX of left/right shoulders
+                // keeps channel-clipped laser cores strictly unimodal without pulling dim lasers toward
+                // adjacent bright white walls.
+                for (k in 0 until profLen) {
+                    if (scs[k] < MIN_UW_GATE_SCORE) {
+                        en[k] = 0.0
+                    } else {
+                        val yL = min(yvs[max(0, k - sh1)], yvs[max(0, k - sh2)])
+                        val yR = min(yvs[min(profLen - 1, k + sh1)], yvs[min(profLen - 1, k + sh2)])
+                        val yExc = max(0, yvs[k] - max(yL, yR))
+                        en[k] = scs[k].toDouble() + 4.0 * yExc.toDouble()
+                    }
+                }
+                for (k in 0 until profLen) {
+                    if (scs[k] < MIN_UW_GATE_SCORE) {
+                        enSm[k] = 0.0
+                        continue
+                    }
+                    var sum = 0.0
+                    var wsum = 0.0
+                    for (d in -smR..smR) {
+                        val j = (k + d).coerceIn(0, profLen - 1)
+                        val w = (smR + 1 - abs(d)).toDouble()
+                        sum += w * en[j]
+                        wsum += w
+                    }
+                    enSm[k] = sum / wsum
+                }
+
+                // Extract prominence-gated peaks from each contiguous laser-active band
+                var b0 = 0
+                while (b0 < profLen) {
+                    if (scs[b0] < MIN_UW_GATE_SCORE) { b0++; continue }
+                    var b1 = b0
+                    while (b1 + 1 < profLen && (scs[b1 + 1] >= MIN_UW_GATE_SCORE || (b1 + 2 < profLen && scs[b1 + 2] >= MIN_UW_GATE_SCORE))) {
+                        b1++
+                    }
+                    var bpN = 0
+                    for (k in b0..b1) {
+                        val ek = enSm[k]
+                        if (ek <= 0.0) continue
+                        val el = if (k > b0) enSm[k - 1] else 0.0
+                        val er = if (k < b1) enSm[k + 1] else 0.0
+                        if (ek >= el && ek >= er && (ek > el || ek > er || k == b0)) {
+                            if (bpN > 0) {
+                                val prevK = bandPkK[bpN - 1]
+                                val prevE = bandPkE[bpN - 1]
+                                var minVal = Double.POSITIVE_INFINITY
+                                for (j in prevK..k) if (enSm[j] < minVal) minVal = enSm[j]
+                                if (minVal > 0.65 * min(prevE, ek)) {
+                                    if (ek > prevE) {
+                                        bandPkK[bpN - 1] = k
+                                        bandPkE[bpN - 1] = ek
+                                    }
+                                    continue
+                                }
+                            }
+                            bandPkK[bpN] = k
+                            bandPkE[bpN] = ek
+                            bpN++
+                        }
+                    }
+                    if (bpN == 0) {
+                        var bestK = b0
+                        for (k in b0..b1) if (enSm[k] > enSm[bestK]) bestK = k
+                        bandPkK[0] = bestK
+                        bandPkE[0] = enSm[bestK]
+                        bpN = 1
+                    }
+
+                    for (pi in 0 until bpN) {
+                        val pkK = bandPkK[pi]
+                        val pkE = bandPkE[pi]
+                        val leftBound = if (pi > 0) {
+                            var vk = bandPkK[pi - 1]
+                            for (j in vk..pkK) if (enSm[j] < enSm[vk]) vk = j
+                            vk
+                        } else b0
+                        val rightBound = if (pi + 1 < bpN) {
+                            var vk = pkK
+                            for (j in pkK..bandPkK[pi + 1]) if (enSm[j] < enSm[vk]) vk = j
+                            vk
+                        } else b1
+
+                        // Measure contrast shoulders from peak center `pkK` (rejects wide flat green/white patches!)
+                        val shL = min(scs[max(0, pkK - sh1)], scs[max(0, pkK - sh2)])
+                        val shR = min(scs[min(profLen - 1, pkK + sh1)], scs[min(profLen - 1, pkK + sh2)])
+                        val shMax = max(shL, shR)
+                        val chL = min(chs[max(0, pkK - sh1)], chs[max(0, pkK - sh2)])
+                        val chR = min(chs[min(profLen - 1, pkK + sh1)], chs[min(profLen - 1, pkK + sh2)])
+                        val chMax = max(chL, chR)
+                        val yL = min(yvs[max(0, pkK - sh1)], yvs[max(0, pkK - sh2)])
+                        val yR = min(yvs[min(profLen - 1, pkK + sh1)], yvs[min(profLen - 1, pkK + sh2)])
+                        val ySh = max(yL, yR)
+
+                        var peakSc = 0
+                        var peakCh = 0
+                        var peakY = 0
+                        for (j in leftBound..rightBound) {
+                            if (scs[j] > peakSc) peakSc = scs[j]
+                            if (chs[j] > peakCh) peakCh = chs[j]
+                            if (yvs[j] > peakY) peakY = yvs[j]
+                        }
+
+                        var contrastOk = (peakCh >= MIN_UW_GATE_SCORE && peakCh - chMax >= MIN_UW_GATE_CONTRAST && chMax <= (peakCh * 0.80f).toInt()) ||
+                            (peakSc - shMax >= MIN_UW_GATE_CONTRAST && shMax <= (peakSc * 0.80f).toInt()) ||
+                            (peakY >= 185 && peakY - ySh >= 24)
+                        if (contrastOk && peakCh < 18) {
+                            if (peakY - ySh < 28) {
+                                contrastOk = false
+                            } else {
+                                var hasHalo = false
+                                val hLo = max(0, leftBound - sh1)
+                                val hHi = min(profLen - 1, rightBound + sh1)
+                                for (j in hLo..hHi) {
+                                    if (chs[j] >= 18) { hasHalo = true; break }
+                                }
+                                if (!hasHalo) contrastOk = false
+                            }
+                        }
+
+                        if (contrastOk) {
+                            val ped = 0.40 * pkE
+                            var wsum = 0.0
+                            var msum = 0.0
+                            for (j in leftBound..rightBound) {
+                                val wv = enSm[j] - ped
+                                if (wv > 0.0) {
+                                    wsum += wv
+                                    msum += wv * (j - searchHalf).toDouble()
+                                }
+                            }
+                            val sSub = if (wsum > 0.0) msum / wsum else (pkK - searchHalf).toDouble()
+                            val cSc = peakSc - abs(po) * 2
+                            var merged = false
+                            for (fi in 0 until foundN) {
+                                if (abs(candS[fi] - sSub) < mergeSep) {
+                                    if (cSc > candSc[fi]) {
+                                        candS[fi] = sSub; candSc[fi] = cSc
+                                        candU[fi] = bu + tx * sSub; candV[fi] = bv + ty * sSub
+                                        candPar[fi] = false
+                                    }
+                                    merged = true
+                                    break
+                                }
+                            }
+                            if (!merged && foundN < candS.size) {
+                                candS[foundN] = sSub; candSc[foundN] = cSc
+                                candU[foundN] = bu + tx * sSub; candV[foundN] = bv + ty * sSub
+                                candPar[foundN] = false
+                                foundN++
+                            }
+                        }
+                    }
+                    b0 = b1 + 1
+                }
+
+                // Parallel-to-epipolar 90° step wall candidate (bridge-gated after per-frame bias!)
+                var hasNearPeak = false
+                for (fi in 0 until foundN) {
+                    if (abs(candS[fi]) < 2.2 * uwScale) { hasNearPeak = true; break }
+                }
+                if (wideParallelToEpi && !hasNearPeak) {
+                    val k0 = searchHalf
+                    if (scs[k0] >= MIN_UW_GATE_SCORE && scs[k0 - stepChk] >= 12 && scs[k0 + stepChk] >= 12) {
+                        val v0 = scs[k0]
+                        val ch0 = chs[k0]
+                        sampleUwPlaneLaser(uw, (bu - px * sh1D + 0.5).toInt(), (bv - py * sh1D + 0.5).toInt(), mode, sample3)
+                        val pl1 = sample3[0]; val pcl1 = sample3[1]
+                        sampleUwPlaneLaser(uw, (bu - px * sh2D + 0.5).toInt(), (bv - py * sh2D + 0.5).toInt(), mode, sample3)
+                        val pl2 = sample3[0]; val pcl2 = sample3[1]
+                        sampleUwPlaneLaser(uw, (bu + px * sh1D + 0.5).toInt(), (bv + py * sh1D + 0.5).toInt(), mode, sample3)
+                        val pr1 = sample3[0]; val pcr1 = sample3[1]
+                        sampleUwPlaneLaser(uw, (bu + px * sh2D + 0.5).toInt(), (bv + py * sh2D + 0.5).toInt(), mode, sample3)
+                        val pr2 = sample3[0]; val pcr2 = sample3[1]
+                        val psh = max(min(pl1, pl2), min(pr1, pr2))
+                        val pch = max(min(pcl1, pcl2), min(pcr1, pcr2))
+                        if ((ch0 >= MIN_UW_GATE_SCORE && ch0 - pch >= MIN_UW_GATE_CONTRAST && pch <= (ch0 * 0.80f).toInt()) ||
+                            (v0 - psh >= MIN_UW_GATE_CONTRAST && psh <= (v0 * 0.80f).toInt())
+                        ) {
+                            if (foundN < candS.size) {
+                                candS[foundN] = 0.0; candSc[foundN] = v0 - abs(po) * 2
+                                candU[foundN] = bu; candV[foundN] = bv
+                                candPar[foundN] = true
+                                foundN++
+                            }
+                        }
+                    }
+                }
+
+                // Early-exit perp offset sweep once a valid peak sits within +-5*uwScale (4x faster!)
+                var hasClose = false
+                for (fi in 0 until foundN) {
+                    if (abs(candS[fi]) <= earlyExitCap) { hasClose = true; break }
+                }
+                if (hasClose) break
+            }
+
+            // Sort peaks by |s| ascending and store up to 4
+            for (a in 1 until foundN) {
+                val ts = candS[a]; val tu = candU[a]; val tv = candV[a]; val tsc = candSc[a]; val tp = candPar[a]
+                var b = a - 1
+                while (b >= 0 && abs(candS[b]) > abs(ts)) {
+                    candS[b + 1] = candS[b]; candU[b + 1] = candU[b]; candV[b + 1] = candV[b]
+                    candSc[b + 1] = candSc[b]; candPar[b + 1] = candPar[b]
+                    b--
+                }
+                candS[b + 1] = ts; candU[b + 1] = tu; candV[b + 1] = tv; candSc[b + 1] = tsc; candPar[b + 1] = tp
+            }
+            val storeN = min(foundN, maxPeaks)
+            pkCount[i] = storeN
+            val base = i * maxPeaks
+            for (k in 0 until storeN) {
+                pkS[base + k] = candS[k]
+                pkU[base + k] = candU[k]
+                pkV[base + k] = candV[k]
+                pkSc[base + k] = candSc[k]
+                pkPar[base + k] = candPar[k]
+            }
+        }
+
+        if (inFovCount < MIN_GATE_PASS_POINTS) {
+            return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "few_infov")
+        }
+
+        // Estimate robust per-frame UW epipolar bias `s_bias` (auto-zeroes +-1.5 px calib/sync drift!)
+        val biasCap = 4.5 * uwScale
+        val nearBuf = DoubleArray(rawCount)
+        var nearN = 0
+        for (i in 0 until rawCount) {
+            if (!outOfFov[i] && pkCount[i] > 0 && !pkPar[i * maxPeaks]) {
+                val s0 = pkS[i * maxPeaks]
+                if (abs(s0) <= biasCap) nearBuf[nearN++] = s0
+            }
+        }
+        if (nearN < 8) {
+            nearN = 0
+            for (i in 0 until rawCount) {
+                if (!outOfFov[i] && pkCount[i] > 0) {
+                    val s0 = pkS[i * maxPeaks]
+                    if (abs(s0) <= biasCap) nearBuf[nearN++] = s0
+                }
+            }
+        }
+        if (nearN < 8) {
+            return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "no_uw_bias")
+        }
+        nearBuf.sort(0, nearN)
+        val m0 = nearBuf[nearN / 2]
+        val tightCap = 1.8 * uwScale
+        var tightN = 0
+        for (k in 0 until nearN) {
+            if (abs(nearBuf[k] - m0) <= tightCap) nearBuf[tightN++] = nearBuf[k]
+        }
+        val sBias = if (tightN >= 6) nearBuf[tightN / 2] else m0
+
+        // Select closest peak to s_bias for every point
+        val status = ByteArray(rawCount)
+        val chosenS = DoubleArray(rawCount) { Double.NaN }
+        val chosenU = DoubleArray(rawCount)
+        val chosenV = DoubleArray(rawCount)
+        val chosenSc = IntArray(rawCount)
+        val isParLedge = BooleanArray(rawCount)
+        val uwErrNorm = DoubleArray(rawCount) { Double.NaN }
+        var confirmedCount = 0
+
+        for (i in 0 until rawCount) {
+            if (outOfFov[i]) {
+                status[i] = GATE_OUT_OF_FOV
+                continue
+            }
+            val cnt = pkCount[i]
+            if (cnt == 0) {
+                uwErrNorm[i] = 8.0
+                continue
+            }
+            val base = i * maxPeaks
+            var bestK = 0
+            var bestD = abs(pkS[base] - sBias)
+            for (k in 1 until cnt) {
+                val d = abs(pkS[base + k] - sBias)
+                if (d < bestD) { bestD = d; bestK = k }
+            }
+            val bIdx = base + bestK
+            chosenU[i] = pkU[bIdx]
+            chosenV[i] = pkV[bIdx]
+            chosenSc[i] = pkSc[bIdx]
+            if (pkPar[bIdx]) {
+                isParLedge[i] = true
+                chosenS[i] = 0.0
+                uwErrNorm[i] = 0.0
                 status[i] = GATE_CONFIRMED
                 confirmedCount++
             } else {
-                status[i] = GATE_UNCONFIRMED
+                val resid = pkS[bIdx] - sBias
+                chosenS[i] = resid
+                uwErrNorm[i] = abs(resid) / uwScale
+                if (abs(resid) <= ptTolPx) {
+                    status[i] = GATE_CONFIRMED
+                    confirmedCount++
+                }
             }
         }
 
-        // Frame-level safety fuse: if UW is occluded, stale, or stereo/plane calibration is off,
-        // confirmation plunges; bypass cleanly rather than wiping out a real scan.
-        if (inFovCount < MIN_GATE_PASS_POINTS) {
-            return UwPlaneGateResult(false, rawCount, 0, rawCount, confirmedCount, inFovCount, outOfFovCount, "few_infov")
-        }
+        // Frame-level safety fuse (covered UW, stale sync, gross plane error -> bypass cleanly!)
         if (confirmedCount < MIN_GATE_PASS_POINTS || (inFovCount >= 40 && confirmedCount * 10 < inFovCount)) {
             return UwPlaneGateResult(
                 false, rawCount, 0, rawCount, confirmedCount, inFovCount, outOfFovCount,
-                "low_ok_${confirmedCount}/${inFovCount}",
+                "low_ok_${confirmedCount}/${inFovCount}", sBiasPx = sBias,
             )
         }
 
-        // Segment-aware continuity & baseline-occlusion protection.
-        val wideScale = (max(wideCam.width, wideCam.height) / 960f).coerceAtLeast(0.6f)
-        val maxSegGap2 = (16f * wideScale) * (16f * wideScale)
-        val maxBridgePts = (10f * wideScale).roundToInt().coerceIn(6, 18)
-        val maxEndBlurPts = (4f * wideScale).roundToInt().coerceIn(3, 6)
-        val keep = BooleanArray(rawCount)
-
-        var rStart = 0
-        while (rStart < rawCount) {
-            var rEnd = rStart + 1
-            while (rEnd < rawCount) {
-                val dx = data[rawOffset + rEnd * 2] - data[rawOffset + (rEnd - 1) * 2]
-                val dy = data[rawOffset + rEnd * 2 + 1] - data[rawOffset + (rEnd - 1) * 2 + 1]
-                if (!dx.isFinite() || !dy.isFinite() || dx * dx + dy * dy > maxSegGap2) break
-                rEnd++
+        // Bridge-gate parallel-to-epipolar runs: keep genuine 90° step walls anchored at BOTH ends
+        // to confirmed non-parallel stripes; strip dead-end 90° horizontal cross/T-flares!
+        val parGap2 = (16.0 * wideScale) * (16.0 * wideScale)
+        val anchorR2 = (14.0 * wideScale) * (14.0 * wideScale)
+        var pi = 0
+        while (pi < rawCount) {
+            if (!isParLedge[pi]) { pi++; continue }
+            val r0 = pi
+            while (pi < rawCount && isParLedge[pi]) {
+                if (pi > r0) {
+                    val dx = (data[rawOffset + pi * 2] - data[rawOffset + (pi - 1) * 2]).toDouble()
+                    val dy = (data[rawOffset + pi * 2 + 1] - data[rawOffset + (pi - 1) * 2 + 1]).toDouble()
+                    if (dx * dx + dy * dy > parGap2) break
+                }
+                pi++
             }
+            val r1 = pi
+            if (r1 - r0 >= 4) {
+                val sx = data[rawOffset + r0 * 2].toDouble()
+                val sy = data[rawOffset + r0 * 2 + 1].toDouble()
+                val ex = data[rawOffset + (r1 - 1) * 2].toDouble()
+                val ey = data[rawOffset + (r1 - 1) * 2 + 1].toDouble()
+                var connStart = false
+                var connEnd = false
+                for (k in 0 until rawCount) {
+                    if (isParLedge[k] || status[k] != GATE_CONFIRMED) continue
+                    val kx = data[rawOffset + k * 2].toDouble()
+                    val ky = data[rawOffset + k * 2 + 1].toDouble()
+                    if (!connStart) {
+                        val d2 = (kx - sx) * (kx - sx) + (ky - sy) * (ky - sy)
+                        if (d2 <= anchorR2) connStart = true
+                    }
+                    if (!connEnd) {
+                        val d2 = (kx - ex) * (kx - ex) + (ky - ey) * (ky - ey)
+                        if (d2 <= anchorR2) connEnd = true
+                    }
+                    if (connStart && connEnd) break
+                }
+                if (!(connStart && connEnd)) {
+                    for (k in r0 until r1) {
+                        if (status[k] == GATE_CONFIRMED) confirmedCount--
+                        status[k] = GATE_UNCONFIRMED
+                        uwErrNorm[k] = 4.0
+                    }
+                }
+            }
+        }
+
+        // Split into contiguous Wide segments
+        val segs = DiodeRayReflectionFilter.splitSegments(data, rawOffset, rawCount, (16.0 * wideScale).toFloat())
+        val nSeg = segs.size / 2
+        val ptSeg = IntArray(rawCount)
+        for (si in 0 until nSeg) {
+            for (k in segs[si * 2] until segs[si * 2 + 1]) ptSeg[k] = si
+        }
+
+        // Cross-segment-only 1-to-1 UW cell uniqueness (zero self-stealing along the same stripe!)
+        if (nSeg > 1) {
+            val order = IntArray(rawCount)
+            var ordN = 0
+            for (i in 0 until rawCount) if (status[i] == GATE_CONFIRMED) order[ordN++] = i
+            // Sort confirmed indices by |chosenS| asc, then chosenSc desc (merge-sort / quick-sort via comparator array)
+            val ordList = Array(ordN) { order[it] }
+            ordList.sortWith { a, b ->
+                val c = abs(chosenS[a]).compareTo(abs(chosenS[b]))
+                if (c != 0) c else chosenSc[b].compareTo(chosenSc[a])
+            }
+            val cellOwner = HashMap<Long, Int>(ordN * 2)
+            val minWideSep2 = (8.0 * wideScale) * (8.0 * wideScale)
+            val stealMargin = 0.30 * uwScale
+            for (i in ordList) {
+                val cu = (chosenU[i] / uwScale).roundToInt()
+                val cv = (chosenV[i] / uwScale).roundToInt()
+                var stolen = false
+                outer@ for (dv in -1..1) {
+                    for (du in -1..1) {
+                        val key = ((cu + du).toLong() shl 32) or ((cv + dv).toLong() and 0xffffffffL)
+                        val owner = cellOwner[key] ?: continue
+                        if (ptSeg[i] != ptSeg[owner]) {
+                            val dx = (data[rawOffset + i * 2] - data[rawOffset + owner * 2]).toDouble()
+                            val dy = (data[rawOffset + i * 2 + 1] - data[rawOffset + owner * 2 + 1]).toDouble()
+                            if (dx * dx + dy * dy >= minWideSep2 &&
+                                abs(chosenS[i]) > abs(chosenS[owner]) + stealMargin
+                            ) {
+                                stolen = true
+                                break@outer
+                            }
+                        }
+                    }
+                }
+                if (stolen) {
+                    status[i] = GATE_UNCONFIRMED
+                    confirmedCount--
+                } else {
+                    val key = (cu.toLong() shl 32) or (cv.toLong() and 0xffffffffL)
+                    cellOwner[key] = i
+                }
+            }
+        }
+
+        // Segment-aware continuity & baseline-occlusion protection
+        val maxBridgePts = (12.0 * wideScale).roundToInt().coerceIn(8, 24)
+        val maxEndBlurPts = (4.0 * wideScale).roundToInt().coerceIn(3, 6)
+        val uwKeep = BooleanArray(rawCount)
+
+        for (si in 0 until nSeg) {
+            val rStart = segs[si * 2]
+            val rEnd = segs[si * 2 + 1]
             var runInFov = 0
             var runConf = 0
             for (k in rStart until rEnd) {
@@ -439,55 +777,173 @@ object StereoLaserTriangulator {
                     if (status[k] == GATE_CONFIRMED) runConf++
                 }
             }
-            // Detached off-plane reflection segment: < 25% confirmed -> drop whole segment.
             if (runInFov < 6 || runConf * 4 >= runInFov) {
                 for (k in rStart until rEnd) {
-                    if (status[k] != GATE_UNCONFIRMED) keep[k] = true
+                    if (status[k] != GATE_UNCONFIRMED) uwKeep[k] = true
                 }
                 var k = rStart
                 while (k < rEnd) {
-                    if (status[k] != GATE_UNCONFIRMED) {
-                        k++
-                        continue
-                    }
+                    if (status[k] != GATE_UNCONFIRMED) { k++; continue }
                     val gStart = k
                     while (k < rEnd && status[k] == GATE_UNCONFIRMED) k++
                     val gLen = k - gStart
                     val hasLeftOk = gStart > rStart
                     val hasRightOk = k < rEnd
                     if (hasLeftOk && hasRightOk) {
-                        if (gLen <= maxBridgePts) {
-                            for (j in gStart until k) keep[j] = true
-                        }
+                        if (gLen <= maxBridgePts) for (j in gStart until k) uwKeep[j] = true
                     } else if (hasLeftOk || hasRightOk) {
-                        if (gLen <= maxEndBlurPts) {
-                            for (j in gStart until k) keep[j] = true
+                        if (gLen <= maxEndBlurPts) for (j in gStart until k) uwKeep[j] = true
+                    }
+                }
+            }
+        }
+
+        // Hysteresis walk-back from strong UW-rejected off-plane tails (>= 10 contiguous rejected pts)
+        // + detached steep off-plane ramp drop (amputates crease-adjacent mirror/flare stumps!)
+        val rampBuf = DoubleArray(rawCount)
+        val rampAbs = DoubleArray(rawCount)
+        for (si in 0 until nSeg) {
+            val a = segs[si * 2]
+            val b = segs[si * 2 + 1]
+            var k = a
+            while (k < b) {
+                if (uwKeep[k]) { k++; continue }
+                val j0 = k
+                while (k < b && !uwKeep[k]) k++
+                val j1 = k
+                if (j1 - j0 >= 10) {
+                    var posC = 0
+                    var negC = 0
+                    for (j in j0 until j1) {
+                        val sv = chosenS[j]
+                        if (sv.isFinite()) {
+                            if (sv > 0.0) posC++ else if (sv < 0.0) negC++
+                        }
+                    }
+                    val sgn = when {
+                        posC * 3 >= (posC + negC) * 2 && posC >= 6 -> 1.0
+                        negC * 3 >= (posC + negC) * 2 && negC >= 6 -> -1.0
+                        else -> 0.0
+                    }
+                    if (sgn != 0.0) {
+                        val weakTol = ptTolPx * 0.35
+                        var p = j0
+                        while (p > a) {
+                            p--
+                            if (!uwKeep[p]) break
+                            val sv = chosenS[p]
+                            if (sv.isFinite() && sv * sgn >= weakTol) uwKeep[p] = false else break
+                        }
+                        var q = j1
+                        while (q < b) {
+                            if (!uwKeep[q]) break
+                            val sv = chosenS[q]
+                            if (sv.isFinite() && sv * sgn >= weakTol) { uwKeep[q] = false; q++ } else break
                         }
                     }
                 }
             }
-            rStart = rEnd
+
+            // Detached steep off-plane ramp check
+            val segLen = b - a
+            if (segLen >= 12) {
+                var unconfCnt = 0
+                for (j in a until b) if (status[j] == GATE_UNCONFIRMED) unconfCnt++
+                if (unconfCnt * 100 >= segLen * 38) {
+                    var vn = 0
+                    for (j in a until b) {
+                        val sv = chosenS[j]
+                        if (!outOfFov[j] && sv.isFinite()) {
+                            rampBuf[vn] = sv
+                            rampAbs[vn] = abs(sv)
+                            vn++
+                        }
+                    }
+                    if (vn >= 10) {
+                        rampBuf.sort(0, vn)
+                        val med = rampBuf[vn / 2]
+                        var sameSign = 0
+                        for (j in 0 until vn) if (rampBuf[j] * med > 0.0) sameSign++
+                        rampAbs.sort(0, vn)
+                        if (rampAbs[(vn * 4) / 5] >= ptTolPx * 1.4 && sameSign * 100 >= vn * 75) {
+                            for (j in a until b) uwKeep[j] = false
+                        }
+                    }
+                }
+            }
         }
 
-        var keptCount = 0
-        for (b in keep) if (b) keptCount++
-        if (keptCount < MIN_GATE_PASS_POINTS) {
+        var uwKeptCount = 0
+        for (b in uwKeep) if (b) uwKeptCount++
+        if (uwKeptCount < MIN_GATE_PASS_POINTS) {
             return UwPlaneGateResult(
-                false, rawCount, 0, rawCount, confirmedCount, inFovCount, outOfFovCount, "few_kept",
+                false, rawCount, 0, rawCount, confirmedCount, inFovCount, outOfFovCount,
+                "few_kept", sBiasPx = sBias,
             )
         }
-        val dropped = rawCount - keptCount
-        if (dropped > 0) {
-            LaserStripeFilter.compactLaserLayers(result, rawOffset, rawCount, keep, keptCount, dist)
+
+        // Feed passive Auto-Ly diode offset estimator using ONLY UW-confirmed points!
+        if (diodeEstimator != null) {
+            diodeEstimator.feedFrame(
+                data = data, rawOffset = rawOffset, rawCount = rawCount,
+                wideCam = wideCam,
+                planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                validMask = uwKeep,
+            )
+        }
+
+        // Optional fused DiodeRayV3 pass (catches degenerate perpendicular mirrors with Δs_uw = 0!)
+        val effDiodeOffset = if (diodeOffsetMm.isFinite()) diodeOffsetMm else (diodeEstimator?.lockedOffsetMm ?: Double.NaN)
+        var finalKeep = uwKeep
+        var finalKeptCount = uwKeptCount
+        var diodeDropped = 0
+        var diodeMismatch = false
+        if (effDiodeOffset.isFinite()) {
+            val dr = DiodeRayReflectionFilter.computeKeepMask(
+                data = data, rawOffset = rawOffset, rawCount = rawCount,
+                wideCam = wideCam,
+                planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                diodeOffsetMm = effDiodeOffset,
+                laserColor = laserColor,
+                wideYuv = wideYuv,
+                uwErrNorm = uwErrNorm,
+                uwKeep = uwKeep,
+            )
+            if (dr.uwMismatch) {
+                diodeMismatch = true
+                diodeEstimator?.reportUwMismatch()
+            } else if (dr.applied) {
+                diodeEstimator?.reportUwConsistent()
+                val merged = BooleanArray(rawCount)
+                var mergedKept = 0
+                for (i in 0 until rawCount) {
+                    val ok = uwKeep[i] && dr.keep[i]
+                    merged[i] = ok
+                    if (ok) mergedKept++
+                }
+                if (mergedKept >= MIN_GATE_PASS_POINTS) {
+                    diodeDropped = uwKeptCount - mergedKept
+                    finalKeep = merged
+                    finalKeptCount = mergedKept
+                }
+            }
+        }
+
+        val totalDropped = rawCount - finalKeptCount
+        if (totalDropped > 0) {
+            LaserStripeFilter.compactLaserLayers(result, rawOffset, rawCount, finalKeep, finalKeptCount, dist)
         }
         return UwPlaneGateResult(
             applied = true,
-            keptCount = keptCount,
-            droppedCount = dropped,
+            keptCount = finalKeptCount,
+            droppedCount = totalDropped,
             totalCount = rawCount,
             confirmedCount = confirmedCount,
             inFovCount = inFovCount,
             outOfFovCount = outOfFovCount,
+            sBiasPx = sBias,
+            diodeDroppedCount = diodeDropped,
+            diodeMismatch = diodeMismatch,
         )
     }
 
@@ -1692,21 +2148,24 @@ object StereoLaserTriangulator {
             when (mode) {
                 MODE_GREEN -> {
                     bias = (g - max(r, b)).coerceAtLeast(0)
-                    satCore = yv >= 242 && g >= 240 && g + 4 >= r && g + 4 >= b
+                    satCore = yv >= 236 && g >= 235 && g + 4 >= r && g + 4 >= b
                 }
                 MODE_AUTO -> {
                     bias = max(r - max(g, b), g - max(r, b)).coerceAtLeast(0)
-                    satCore = yv >= 242 && (
-                        (r >= 240 && r + 4 >= g && r + 4 >= b) ||
-                            (g >= 240 && g + 4 >= r && g + 4 >= b)
+                    satCore = yv >= 236 && (
+                        (r >= 235 && r + 4 >= g && r + 4 >= b) ||
+                            (g >= 235 && g + 4 >= r && g + 4 >= b)
                         )
                 }
                 else -> {
                     bias = (r - max(g, b)).coerceAtLeast(0)
-                    satCore = yv >= 242 && r >= 240 && r + 4 >= g && r + 4 >= b
+                    satCore = yv >= 236 && r >= 235 && r + 4 >= g && r + 4 >= b
                 }
             }
-            if (bias >= 8 || satCore) {
+            // Keep saturated white cores >= flank chroma (no volcano crater at s = 0 on 1920x1440!)
+            if (satCore) {
+                whiteCoreBoost = 215 + (yv - 215)
+            } else if (bias >= 8) {
                 whiteCoreBoost = (yv - 160).coerceAtLeast(0)
             }
         }
@@ -1723,9 +2182,9 @@ object StereoLaserTriangulator {
     private const val GATE_UNCONFIRMED: Byte = 0
     private const val GATE_CONFIRMED: Byte = 1
     private const val GATE_OUT_OF_FOV: Byte = 2
-    private const val MIN_GATE_PASS_POINTS = 10
-    private const val MIN_UW_GATE_SCORE = 18
-    private const val MIN_UW_GATE_CONTRAST = 10
+    private const val MIN_GATE_PASS_POINTS = 8
+    private const val MIN_UW_GATE_SCORE = 14
+    private const val MIN_UW_GATE_CONTRAST = 8
 
     private const val EPIPOLAR_POLYLINE_SEGS = 8
     private const val DEFAULT_Z_MIN_MM = 100.0
