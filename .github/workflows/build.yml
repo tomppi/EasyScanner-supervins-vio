@@ -106,14 +106,15 @@ jobs:
             "lib/arm64-v8a/liblivemesh_jni.so" \
             "lib/arm64-v8a/libparallaxcore.so" \
             "lib/arm64-v8a/libcross3dgs_android.so" \
+            "lib/arm64-v8a/libpocketsplat.so" \
+            "lib/arm64-v8a/libpoisson_jni.so" \
             "lib/arm64-v8a/libopencv_java4.so" \
             "lib/arm64-v8a/libopencv_vio4.so" \
             "lib/arm64-v8a/libQnnHtpV73Skel.so" \
             "assets/masker/models/u2net.bin" \
             "assets/masker/models/da3_depth_fp16.bin" \
             "assets/masker/bin/da3-worker" \
-            "assets/splatviewer/index.html" \
-            "assets/splatviewer/aholo/index.js"
+            "assets/supervins/supervins_config.yaml"
           do
             echo "$LIST" | grep -qxF "$required" || { echo "MISSING FROM APK: $required" >&2; exit 1; }
           done
