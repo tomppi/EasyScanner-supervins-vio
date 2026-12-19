@@ -186,17 +186,6 @@
     margin-top: 10px; font-size: 12px; color: #f87171; display: none;
   }
 
-  /* Drag-and-drop overlay */
-  #dropOverlay {
-    position: fixed; inset: 16px; z-index: 40;
-    border: 2px dashed var(--accent); border-radius: 20px;
-    background: rgba(11, 15, 25, 0.85);
-    display: none; align-items: center; justify-content: center;
-    font-size: 18px; font-weight: 700; color: var(--accent);
-    pointer-events: none;
-  }
-  #dropOverlay.show { display: flex; }
-
   /* Hidden UI state */
   body.ui-hidden .hud-top-left,
   body.ui-hidden .hud-bottom,
@@ -240,8 +229,6 @@
   <a class="btn hide-with-ui" href="https://github.com/tomppi/EasyScanner-supervins-vio" target="_blank" rel="noopener">GitHub Repo</a>
   <a class="btn hide-with-ui" href="https://github.com/tomppi/EasyScanner-supervins-vio/releases/tag/v1.6.11" target="_blank" rel="noopener">v1.6.11 APK</a>
   <button class="btn primary hide-with-ui" id="btnDownload" disabled>Download .ply</button>
-  <label class="btn hide-with-ui" for="fileInput" title="Open any local .ply or .ply.gz file">Open .ply</label>
-  <input id="fileInput" type="file" accept=".ply,.gz" style="display:none" />
   <button class="btn" id="btnToggleUi" title="Hide/Show HUD (H)">Hide UI</button>
 </div>
 
@@ -261,7 +248,7 @@
       <button class="pill" data-preset="side">Side (V–H)</button>
       <button class="pill" data-preset="scene">Full Scene</button>
     </div>
-    <div class="hint">Drag: Orbit · Right/Shift-Drag: Pan · Scroll/Pinch: Zoom · Drop any .ply</div>
+    <div class="hint">Drag: Orbit · Right/Shift-Drag: Pan · Scroll/Pinch: Zoom · Double-click: Reset</div>
   </div>
   <div class="dock-row">
     <div class="dock-group">
@@ -292,8 +279,6 @@
   </div>
 </div>
 
-<div id="dropOverlay">Drop .ply or .ply.gz point cloud to inspect</div>
-
 <script>
 (() => {
   "use strict";
@@ -319,8 +304,6 @@
   const loaderErr = document.getElementById("loaderErr");
   const progressFill = document.getElementById("progressFill");
   const btnDownload = document.getElementById("btnDownload");
-  const fileInput = document.getElementById("fileInput");
-  const dropOverlay = document.getElementById("dropOverlay");
 
   // WebGL initialization (prefer WebGL2, graceful fallback to WebGL1)
   const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" })
@@ -921,165 +904,58 @@
   }
 
   // =========================================================================
-  // General PLY parser (binary_little_endian + ascii)
+  // Built-in binary PLY parser (EasyScanner v1.6.11 showcase scan)
   // =========================================================================
-  const TYPE_SIZES = {
-    char: 1, int8: 1, uchar: 1, uint8: 1,
-    short: 2, int16: 2, ushort: 2, uint16: 2,
-    int: 4, int32: 4, uint: 4, uint32: 4, float: 4, float32: 4,
-    double: 8, float64: 8,
-  };
-
-  function parsePly(arrayBuffer, isBuiltin) {
+  function parseBuiltinPly(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
-    // Find "end_header\n" or "end_header\r\n"
-    let headerEnd = -1;
-    const scanMax = Math.min(bytes.length, 65536);
+    const scanMax = Math.min(bytes.length, 4096);
     const asciiHead = new TextDecoder("ascii").decode(bytes.subarray(0, scanMax));
     const idxLF = asciiHead.indexOf("end_header\n");
     const idxCRLF = asciiHead.indexOf("end_header\r\n");
-    if (idxCRLF >= 0 && (idxLF < 0 || idxCRLF < idxLF)) headerEnd = idxCRLF + 12;
-    else if (idxLF >= 0) headerEnd = idxLF + 11;
-    if (headerEnd < 0) throw new Error("Invalid PLY file: missing end_header");
+    const headerEnd = (idxCRLF >= 0 && (idxLF < 0 || idxCRLF < idxLF)) ? idxCRLF + 12 : (idxLF >= 0 ? idxLF + 11 : -1);
+    if (headerEnd < 0) throw new Error("Invalid PLY header.");
 
-    const lines = asciiHead.slice(0, headerEnd).split(/\r?\n/);
-    let format = "ascii";
     let vCount = 0;
-    let inVertex = false;
-    const props = [];
-    for (const raw of lines) {
+    for (const raw of asciiHead.slice(0, headerEnd).split(/\r?\n/)) {
       const parts = raw.trim().split(/\s+/);
-      if (parts[0] === "format") format = parts[1];
-      else if (parts[0] === "element") {
-        inVertex = (parts[1] === "vertex");
-        if (inVertex) vCount = parseInt(parts[2], 10);
-      } else if (parts[0] === "property" && inVertex) {
-        if (parts[1] === "list") continue;
-        props.push({ type: parts[1], name: parts[2], size: TYPE_SIZES[parts[1]] || 4 });
+      if (parts[0] === "element" && parts[1] === "vertex") {
+        vCount = parseInt(parts[2], 10);
+        break;
       }
     }
     if (vCount <= 0) throw new Error("PLY contains 0 vertices.");
 
     const positions = new Float32Array(vCount * 3);
     const colors = new Uint8Array(vCount * 3);
-    colors.fill(220);
+    const dv = new DataView(arrayBuffer, headerEnd);
+    const o0 = BUILTIN_SCAN.originMm[0], o1 = BUILTIN_SCAN.originMm[1], o2 = BUILTIN_SCAN.originMm[2];
+    const eu0 = BUILTIN_SCAN.eu[0], eu1 = BUILTIN_SCAN.eu[1], eu2 = BUILTIN_SCAN.eu[2];
+    const ev0 = BUILTIN_SCAN.ev[0], ev1 = BUILTIN_SCAN.ev[1], ev2 = BUILTIN_SCAN.ev[2];
+    const eh0 = BUILTIN_SCAN.eh[0], eh1 = BUILTIN_SCAN.eh[1], eh2 = BUILTIN_SCAN.eh[2];
 
-    let hasRgb = false;
-    if (format === "binary_little_endian") {
-      let stride = 0;
-      const offs = {};
-      for (const p of props) {
-        offs[p.name] = { off: stride, type: p.type };
-        stride += p.size;
-      }
-      const ox = offs.x, oy = offs.y, oz = offs.z;
-      if (!ox || !oy || !oz) throw new Error("PLY missing x/y/z vertex properties.");
-      const or = offs.red || offs.r, og = offs.green || offs.g, ob = offs.blue || offs.b;
-      hasRgb = Boolean(or && og && ob);
-      const dv = new DataView(arrayBuffer, headerEnd);
-
-      // Fast path for standard EasyScanner PLY: float x,y,z + uchar r,g,b (stride 15)
-      if (isBuiltin && stride === 15 && ox.off === 0 && oy.off === 4 && oz.off === 8 && or.off === 12) {
-        const o0 = BUILTIN_SCAN.originMm[0], o1 = BUILTIN_SCAN.originMm[1], o2 = BUILTIN_SCAN.originMm[2];
-        const eu0 = BUILTIN_SCAN.eu[0], eu1 = BUILTIN_SCAN.eu[1], eu2 = BUILTIN_SCAN.eu[2];
-        const ev0 = BUILTIN_SCAN.ev[0], ev1 = BUILTIN_SCAN.ev[1], ev2 = BUILTIN_SCAN.ev[2];
-        const eh0 = BUILTIN_SCAN.eh[0], eh1 = BUILTIN_SCAN.eh[1], eh2 = BUILTIN_SCAN.eh[2];
-        let pOff = 0;
-        for (let i = 0; i < vCount; i++) {
-          const rx = dv.getFloat32(pOff, true) * 1000.0 - o0;
-          const ry = dv.getFloat32(pOff + 4, true) * 1000.0 - o1;
-          const rz = dv.getFloat32(pOff + 8, true) * 1000.0 - o2;
-          const j = i * 3;
-          positions[j]     = rx * eu0 + ry * eu1 + rz * eu2;
-          positions[j + 1] = rx * ev0 + ry * ev1 + rz * ev2;
-          positions[j + 2] = rx * eh0 + ry * eh1 + rz * eh2;
-          colors[j]     = bytes[headerEnd + pOff + 12];
-          colors[j + 1] = bytes[headerEnd + pOff + 13];
-          colors[j + 2] = bytes[headerEnd + pOff + 14];
-          pOff += 15;
-        }
-      } else {
-        const readF = (base, info) => (info.type === "double" || info.type === "float64")
-          ? dv.getFloat64(base + info.off, true) : dv.getFloat32(base + info.off, true);
-        const readC = (base, info) => (info.type === "float" || info.type === "float32")
-          ? Math.max(0, Math.min(255, Math.round(dv.getFloat32(base + info.off, true) * 255)))
-          : dv.getUint8(base + info.off);
-        for (let i = 0; i < vCount; i++) {
-          const base = i * stride, j = i * 3;
-          positions[j]     = readF(base, ox);
-          positions[j + 1] = readF(base, oy);
-          positions[j + 2] = readF(base, oz);
-          if (hasRgb) {
-            colors[j]     = readC(base, or);
-            colors[j + 1] = readC(base, og);
-            colors[j + 2] = readC(base, ob);
-          }
-        }
-      }
-    } else if (format === "ascii") {
-      const ix = props.findIndex(p => p.name === "x");
-      const iy = props.findIndex(p => p.name === "y");
-      const iz = props.findIndex(p => p.name === "z");
-      const ir = props.findIndex(p => p.name === "red" || p.name === "r");
-      const ig = props.findIndex(p => p.name === "green" || p.name === "g");
-      const ib = props.findIndex(p => p.name === "blue" || p.name === "b");
-      hasRgb = (ir >= 0 && ig >= 0 && ib >= 0);
-      const bodyText = new TextDecoder("ascii").decode(bytes.subarray(headerEnd));
-      const bodyLines = bodyText.split(/\r?\n/);
-      let written = 0;
-      for (let i = 0; i < bodyLines.length && written < vCount; i++) {
-        const s = bodyLines[i].trim();
-        if (!s) continue;
-        const tok = s.split(/\s+/);
-        const j = written * 3;
-        positions[j]     = parseFloat(tok[ix]);
-        positions[j + 1] = parseFloat(tok[iy]);
-        positions[j + 2] = parseFloat(tok[iz]);
-        if (hasRgb) {
-          colors[j]     = parseInt(tok[ir], 10);
-          colors[j + 1] = parseInt(tok[ig], 10);
-          colors[j + 2] = parseInt(tok[ib], 10);
-        }
-        written++;
-      }
-      vCount = written;
-    } else {
-      throw new Error(`Unsupported PLY format: ${format}`);
+    let pOff = 0;
+    for (let i = 0; i < vCount; i++) {
+      const rx = dv.getFloat32(pOff, true) * 1000.0 - o0;
+      const ry = dv.getFloat32(pOff + 4, true) * 1000.0 - o1;
+      const rz = dv.getFloat32(pOff + 8, true) * 1000.0 - o2;
+      const j = i * 3;
+      positions[j]     = rx * eu0 + ry * eu1 + rz * eu2;
+      positions[j + 1] = rx * ev0 + ry * ev1 + rz * ev2;
+      positions[j + 2] = rx * eh0 + ry * eh1 + rz * eh2;
+      colors[j]     = bytes[headerEnd + pOff + 12];
+      colors[j + 1] = bytes[headerEnd + pOff + 13];
+      colors[j + 2] = bytes[headerEnd + pOff + 14];
+      pOff += 15;
     }
 
-    // Center & auto-scale arbitrary user-dropped PLY clouds
-    let hRange = [...BUILTIN_SCAN.hRange];
-    let sceneRadius = 90.0;
-    if (!isBuiltin) {
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      const step = Math.max(1, Math.floor(vCount / 20000));
-      for (let i = 0; i < vCount; i += step) {
-        const x = positions[i*3], y = positions[i*3+1], z = positions[i*3+2];
-        if (!Number.isFinite(x + y + z)) continue;
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (y < minY) minY = y; if (y > maxY) maxY = y;
-        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-      }
-      const cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY), cz = 0.5 * (minZ + maxZ);
-      const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-4);
-      const scale = span < 5.0 ? 1000.0 : 1.0; // convert meters -> mm if small
-      for (let i = 0; i < vCount; i++) {
-        positions[i*3]   = (positions[i*3]   - cx) * scale;
-        positions[i*3+1] = (positions[i*3+1] - cy) * scale;
-        positions[i*3+2] = (positions[i*3+2] - cz) * scale;
-      }
-      sceneRadius = Math.max(30.0, 0.5 * span * scale);
-      hRange = [(minZ - cz) * scale, (maxZ - cz) * scale];
-    }
-
-    return { positions, colors, count: vCount, hasRgb, hRange, sceneRadius };
+    return { positions, colors, count: vCount, hRange: [...BUILTIN_SCAN.hRange], sceneRadius: 90.0 };
   }
 
-  function uploadCloud(parsed, isBuiltin, label, rawBuf) {
+  function uploadCloud(parsed, rawBuf) {
     ptCount = parsed.count;
-    state.isBuiltin = isBuiltin;
+    state.isBuiltin = true;
     state.rawPlyBuffer = rawBuf;
-    state.downloadName = label;
+    state.downloadName = BUILTIN_SCAN.filename;
     state.hRange = parsed.hRange;
     state.sceneRadius = parsed.sceneRadius;
 
@@ -1089,21 +965,8 @@
     gl.bufferData(gl.ARRAY_BUFFER, parsed.colors, gl.STATIC_DRAW);
 
     document.getElementById("ptCountBadge").textContent = `${ptCount.toLocaleString()} pts`;
-    document.getElementById("cbLo").textContent = `${Math.round(state.hRange[0])} mm`;
-    document.getElementById("cbMid").textContent = `${Math.round(0.5 * (state.hRange[0] + state.hRange[1]))} mm`;
-    document.getElementById("cbHi").textContent = `${Math.round(state.hRange[1])} mm`;
     btnDownload.disabled = !rawBuf;
     btnDownload.textContent = rawBuf ? `Download .ply (${(rawBuf.byteLength / 1e6).toFixed(1)} MB)` : "Download .ply";
-
-    if (!isBuiltin) {
-      document.getElementById("scanTitle").textContent = label;
-      document.getElementById("scanSubtitle").textContent = "Local user point cloud loaded in-browser (100% client-side, never uploaded).";
-      document.getElementById("scanStats").innerHTML = `<span>Vertices <strong>${ptCount.toLocaleString()}</strong></span><span class="sky">Span <strong>${(state.sceneRadius * 2).toFixed(1)} mm</strong></span>`;
-      state.showRefBox = false;
-      state.showGrid = false;
-      state.cropBox = false;
-      state.sliceMode = 0;
-    }
 
     applyPreset("3d", true);
     loaderEl.classList.add("hidden");
@@ -1145,37 +1008,11 @@
       loaderStatus.textContent = "Uploading 1.20M vertices to WebGL GPU…";
       progressFill.style.width = "99%";
       await new Promise(r => setTimeout(r, 10));
-      const parsed = parsePly(rawPly, true);
+      const parsed = parseBuiltinPly(rawPly);
       progressFill.style.width = "100%";
-      uploadCloud(parsed, true, BUILTIN_SCAN.filename, rawPly);
+      uploadCloud(parsed, rawPly);
     } catch (err) {
       loaderTitle.textContent = "Could not load scan";
-      loaderErr.style.display = "block";
-      loaderErr.textContent = String(err.message || err);
-    }
-  }
-
-  async function loadLocalFile(file) {
-    loaderEl.classList.remove("hidden");
-    loaderErr.style.display = "none";
-    loaderTitle.textContent = `Opening ${file.name}…`;
-    loaderStatus.textContent = "Reading file…";
-    progressFill.style.width = "40%";
-    try {
-      let buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      if (file.name.endsWith(".gz") || (bytes[0] === 0x1f && bytes[1] === 0x8b)) {
-        loaderStatus.textContent = "Decompressing gzip…";
-        progressFill.style.width = "70%";
-        buf = await gunzipBuffer(buf);
-      }
-      loaderStatus.textContent = "Parsing PLY vertices…";
-      progressFill.style.width = "90%";
-      const parsed = parsePly(buf, false);
-      progressFill.style.width = "100%";
-      uploadCloud(parsed, false, file.name.replace(/\.gz$/i, ""), buf);
-    } catch (err) {
-      loaderTitle.textContent = "Failed to open PLY";
       loaderErr.style.display = "block";
       loaderErr.textContent = String(err.message || err);
     }
@@ -1249,22 +1086,6 @@
     a.href = url; a.download = state.downloadName;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-  });
-
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files && fileInput.files[0]) loadLocalFile(fileInput.files[0]);
-  });
-
-  // Drag-and-drop handlers
-  let dragDepth = 0;
-  window.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; dropOverlay.classList.add("show"); });
-  window.addEventListener("dragover", e => { e.preventDefault(); });
-  window.addEventListener("dragleave", e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dropOverlay.classList.remove("show"); });
-  window.addEventListener("drop", e => {
-    e.preventDefault(); dragDepth = 0; dropOverlay.classList.remove("show");
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-      loadLocalFile(e.dataTransfer.files[0]);
-    }
   });
 
   // Keyboard shortcuts
