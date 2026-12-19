@@ -352,30 +352,43 @@ object VioLoopTrajectoryPolisher {
 
         val activeDeltas6 = if (use6DoF) deltas6 else emptyList()
         val activeDeltas4 = if (!use6DoF && hasLoopDeltas) deltas4 else emptyList()
-        var maxShiftMm = 0.0
+        var maxKnotShiftMm = 0.0
         var maxRotDeg = 0.0
         if (use6DoF) {
             for (d in activeDeltas6) {
                 val shiftMm = sqrt(d.dtx * d.dtx + d.dty * d.dty + d.dtz * d.dtz) * 1000.0
                 val angDeg = 2.0 * acos(abs(d.qw).coerceIn(0.0, 1.0)) * (180.0 / PI)
-                if (shiftMm > maxShiftMm) maxShiftMm = shiftMm
+                if (shiftMm > maxKnotShiftMm) maxKnotShiftMm = shiftMm
                 if (angDeg > maxRotDeg) maxRotDeg = angDeg
             }
         } else {
             for (d in activeDeltas4) {
                 val shiftMm = sqrt(d.dtx * d.dtx + d.dty * d.dty + d.dtz * d.dtz) * 1000.0
                 val yawDeg = abs(d.dyawRad) * (180.0 / PI)
-                if (shiftMm > maxShiftMm) maxShiftMm = shiftMm
+                if (shiftMm > maxKnotShiftMm) maxKnotShiftMm = shiftMm
                 if (yawDeg > maxRotDeg) maxRotDeg = yawDeg
             }
         }
 
+        val trueShiftOut = DoubleArray(1)
         val csvUpdated = polishFramesCsv(
-            File(sessionDir, "frames.csv"), activeDeltas6, activeDeltas4, wideToVioTdShiftSec,
+            File(sessionDir, "frames.csv"), activeDeltas6, activeDeltas4, wideToVioTdShiftSec, trueShiftOut,
         )
         val splatUpdated = polishSplatManifest(
-            File(sessionDir, "splat_session.json"), activeDeltas6, activeDeltas4, wideToVioTdShiftSec,
+            File(sessionDir, "splat_session.json"), activeDeltas6, activeDeltas4, wideToVioTdShiftSec, trueShiftOut,
         )
+        // Prefer exact camera-center displacement |p_new - p_old| (or Global BA's reported max_shift_mm)
+        // over world-origin lever-arm |dt_res|, which inflates by |R_res - I| * |p_wc| far from origin.
+        val baReportedShiftMm = if (use6DoF && !globalBaJson.isNullOrBlank()) {
+            runCatching {
+                JSONObject(globalBaJson).optDouble("max_shift_mm", Double.NaN)
+            }.getOrDefault(Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
+        } else null
+        val maxShiftMm = when {
+            baReportedShiftMm != null -> baReportedShiftMm
+            csvUpdated > 0 || splatUpdated > 0 -> trueShiftOut[0]
+            else -> maxKnotShiftMm
+        }
 
         val result = Result(
             loopCount = loopCount,
@@ -440,11 +453,26 @@ object VioLoopTrajectoryPolisher {
         return applied && csvUpdated > 0
     }
 
+    private fun cameraShiftMm(oldCw16: DoubleArray, newCw16: DoubleArray): Double {
+        // Camera center in world frame: p_wc = -R_cw^T * t_cw
+        val ox = -(oldCw16[0] * oldCw16[3] + oldCw16[4] * oldCw16[7] + oldCw16[8] * oldCw16[11])
+        val oy = -(oldCw16[1] * oldCw16[3] + oldCw16[5] * oldCw16[7] + oldCw16[9] * oldCw16[11])
+        val oz = -(oldCw16[2] * oldCw16[3] + oldCw16[6] * oldCw16[7] + oldCw16[10] * oldCw16[11])
+        val nx = -(newCw16[0] * newCw16[3] + newCw16[4] * newCw16[7] + newCw16[8] * newCw16[11])
+        val ny = -(newCw16[1] * newCw16[3] + newCw16[5] * newCw16[7] + newCw16[9] * newCw16[11])
+        val nz = -(newCw16[2] * newCw16[3] + newCw16[6] * newCw16[7] + newCw16[10] * newCw16[11])
+        val dx = nx - ox
+        val dy = ny - oy
+        val dz = nz - oz
+        return sqrt(dx * dx + dy * dy + dz * dz) * 1000.0
+    }
+
     private fun polishFramesCsv(
         csv: File,
         deltas6: List<KeyframeDelta6DoF>,
         deltas4: List<KeyframeDelta>,
         wideToVioTdShiftSec: Double,
+        outMaxShiftMm: DoubleArray? = null,
     ): Int {
         if (!csv.isFile) return 0
         val lines = csv.readLines()
@@ -484,6 +512,10 @@ object VioLoopTrajectoryPolisher {
                     continue
                 }
             }
+            if (outMaxShiftMm != null && outMaxShiftMm.isNotEmpty()) {
+                val sh = cameraShiftMm(vioPose, corrected)
+                if (sh.isFinite() && sh > outMaxShiftMm[0]) outMaxShiftMm[0] = sh
+            }
             cols[iVio] = corrected.joinToString(" ")
             outLines.add(cols.joinToString(","))
             updated++
@@ -510,6 +542,7 @@ object VioLoopTrajectoryPolisher {
         deltas6: List<KeyframeDelta6DoF>,
         deltas4: List<KeyframeDelta>,
         wideToVioTdShiftSec: Double,
+        outMaxShiftMm: DoubleArray? = null,
     ): Int {
         if (!manifest.isFile) return 0
         val doc = runCatching { JSONObject(manifest.readText()) }.getOrNull() ?: return 0
@@ -528,6 +561,10 @@ object VioLoopTrajectoryPolisher {
                 deltas6.isNotEmpty() -> applyDelta6DoFToWorldToCamera16(vioPose, interpolateDelta6DoF(deltas6, vioTsSec))
                 deltas4.isNotEmpty() -> applyDeltaToWorldToCamera16(vioPose, interpolateDelta(deltas4, vioTsSec))
                 else -> continue
+            }
+            if (outMaxShiftMm != null && outMaxShiftMm.isNotEmpty()) {
+                val sh = cameraShiftMm(vioPose, corrected)
+                if (sh.isFinite() && sh > outMaxShiftMm[0]) outMaxShiftMm[0] = sh
             }
             row.put("vio_pose16", corrected.joinToString(" "))
             updated++

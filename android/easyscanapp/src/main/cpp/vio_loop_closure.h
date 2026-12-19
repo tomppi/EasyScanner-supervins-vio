@@ -1299,6 +1299,12 @@ struct VirtualAnchorKeyframe {
   float patch_scale = 0.0f;
   std::vector<uint8_t> patches;
   std::vector<uint8_t> patch_valid;
+  // Optional per-KF cam0 focus-breathing / VCM principal-point intrinsics correction
+  // (identity for fixed-focus UW stereo; active for monocular autofocus Wide VIO).
+  float cam0_fx_sc = 1.0f;
+  float cam0_fy_sc = 1.0f;
+  float cam0_dcx = 0.0f;
+  float cam0_dcy = 0.0f;
   // Optional sparse 21x21 Wide (1920x1440, cam1) patches + exact per-KF async cam0->cam1 rig.
   bool has_wide = false;
   Eigen::Matrix3d wide_R_10 = Eigen::Matrix3d::Identity();
@@ -2599,6 +2605,10 @@ public:
         dst.patch_scale = src.patch_scale;
         dst.patches = src.patches;
         dst.patch_valid = src.patch_valid;
+        dst.cam0_fx_sc = src.cam0_fx_sc;
+        dst.cam0_fy_sc = src.cam0_fy_sc;
+        dst.cam0_dcx = src.cam0_dcx;
+        dst.cam0_dcy = src.cam0_dcy;
         dst.has_wide = src.has_wide;
         dst.wide_R_10 = src.wide_R_10;
         dst.wide_t_10 = src.wide_t_10;
@@ -2623,21 +2633,23 @@ public:
       }
     }
     {
-      std::vector<std::pair<double, Eigen::Vector3d>> cam_pos_knots;
-      cam_pos_knots.reserve(snap->kfs.size());
-      for (const auto &k : snap->kfs) {
-        cam_pos_knots.emplace_back(k.ts, k.p_CinW_vio);
-      }
       std::lock_guard<std::mutex> dlk(drift_mtx_);
       snap->live_drift_log.reserve(live_drift_log_.size());
       for (const auto &s : live_drift_log_) {
-        // Pivot-compensate 6-DoF live drift at the camera position so OfflineGlobalRacoBa's
-        // 4-DoF LiveDriftKnot reproduces exact recorded camera positions with zero lever-arm bias.
+        // Export exact full 6-DoF live drift (roll/pitch/yaw + translation) so Post-Scan Global BA
+        // and Upgrade #1 laser depth tagging invert live 6-DoF loop/Pre-Scan corrections with zero
+        // roll/pitch double-application or lever-arm bias.
+        Eigen::Quaterniond q_l(s.drift6.R_corr);
+        q_l.normalize();
+        if (q_l.w() < 0.0) q_l.coeffs() = -q_l.coeffs();
         const double y_l = Drift6DoF::extractYawZ(s.drift6.R_corr);
-        const Eigen::Vector3d p_c = interpPosSamples(cam_pos_knots, s.ts);
-        const Eigen::Vector3d p_rec = s.drift6.R_corr * p_c + s.drift6.t;
-        const Eigen::Vector3d t_l = p_rec - Drift4DoF::rotZ(y_l) * p_c;
-        snap->live_drift_log.push_back({s.ts, y_l, t_l});
+        supervins::OfflineGlobalRacoBa::LiveDriftKnot lk;
+        lk.ts = s.ts;
+        lk.yaw = y_l;
+        lk.t = s.drift6.t;
+        lk.q = q_l;
+        lk.has_rot6 = true;
+        snap->live_drift_log.push_back(lk);
       }
     }
     return snap;

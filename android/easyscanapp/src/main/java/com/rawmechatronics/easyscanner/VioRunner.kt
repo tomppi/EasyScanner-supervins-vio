@@ -2897,10 +2897,13 @@ class VioRunner(
             synchronized(OFFLINE_FP16_LOCK) {
                 if (offlineFp16Configured) return true
                 return runCatching {
-                    val raco = AssetCopy.ensure(c, "raco_offline_fp16.tflite", File(c.filesDir, "v1_fp16_raco_offline.tflite"))
-                    val aliked = AssetCopy.ensure(c, "aliked_desc_fp16.tflite", File(c.filesDir, "v1_fp16_aliked_desc.tflite"))
+                    val raco = AssetCopy.ensure(c, "raco_offline_fp16.tflite", File(c.filesDir, "v2_896_fp16_raco_offline.tflite"))
+                    val aliked = AssetCopy.ensure(c, "aliked_desc_fp16.tflite", File(c.filesDir, "v3_896_fp32gpu_aliked_desc.tflite"))
                     val lg = AssetCopy.ensure(c, "lightglue_plus_fp16.tflite", File(c.filesDir, "v1_fp16_lightglue_plus.tflite"))
                     val xfeat = AssetCopy.ensure(c, "xfeat_desc.tflite", File(c.filesDir, "v1_w8a16_xfeat_desc.tflite"))
+                    runCatching { File(c.filesDir, "v1_fp16_raco_offline.tflite").delete() }
+                    runCatching { File(c.filesDir, "v1_fp16_aliked_desc.tflite").delete() }
+                    runCatching { File(c.filesDir, "v2_896_fp16_aliked_desc.tflite").delete() }
                     NativeLib.nativeConfigureOfflineFp16Models(
                         c.applicationInfo.nativeLibraryDir,
                         raco.absolutePath,
@@ -2991,6 +2994,7 @@ class VioRunner(
             outBaPointsPlyPath: String? = null,
             sessionDirPath: String? = null,
             wideToVioTdShiftSec: Double = 0.0,
+            preferCnnLaser: Boolean = true,
         ): GlobalVisualBaResult? {
             if (snapHandle == 0L) return null
             ensureOfflineFp16ModelsConfigured(appCtxRef)
@@ -2998,7 +3002,7 @@ class VioRunner(
             val deltas = runCatching {
                 when {
                     sessionDirPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithLaser(
-                        snapHandle, meta, outBaPointsPlyPath, sessionDirPath, wideToVioTdShiftSec,
+                        snapHandle, meta, outBaPointsPlyPath, sessionDirPath, wideToVioTdShiftSec, preferCnnLaser,
                     )
                     outBaPointsPlyPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithPly(
                         snapHandle, meta, outBaPointsPlyPath,
@@ -3022,17 +3026,18 @@ class VioRunner(
         /**
          * Runs full-accuracy 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF
          * trajectory refinement on a BA-polished session, returning packed 6-DoF SE(3) knots
-         * directly consumable by [VioLoopTrajectoryPolisher.applyAdditional6DoFDeltas].
+         * directly consumable by [VioLoopTrajectoryPolisher.applyLaserP2PlDeltas].
          */
         fun refineLaserCrossSweepP2Pl(
             sessionDirPath: String,
             preferCnnLaser: Boolean = true,
             wideToVioTdShiftSec: Double = 0.0,
+            overridePlane4: DoubleArray? = null,
         ): GlobalVisualBaResult? {
             val meta = arrayOfNulls<String>(2)
             val deltas = runCatching {
                 NativeLib.nativeRefineLaserCrossSweepP2Pl(
-                    sessionDirPath, preferCnnLaser, wideToVioTdShiftSec, meta,
+                    sessionDirPath, preferCnnLaser, wideToVioTdShiftSec, overridePlane4, meta,
                 )
             }.onFailure {
                 Log.w(TAG, "Cross-sweep laser P2Pl refinement failed", it)

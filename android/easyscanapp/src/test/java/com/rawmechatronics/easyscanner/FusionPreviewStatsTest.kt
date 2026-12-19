@@ -1,6 +1,8 @@
 package com.rawmechatronics.easyscanner
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -41,5 +43,88 @@ class FusionPreviewStatsTest {
         stats.reset()
         assertEquals(0, stats.totalLaserPoints)
         assertEquals(0, stats.keyframeCount)
+    }
+
+    @Test
+    fun arProjectionMatchesOverlayOrientationAndDistortion() {
+        val identity = RigidPose(
+            r = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            t = doubleArrayOf(0.0, 0.0, 0.0),
+        )
+        val fw = 1920
+        val fh = 1440
+        val k4 = doubleArrayOf(1320.0, 1320.0, 960.0, 720.0)
+        val zeroDist = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)
+
+        // Point directly on optical axis (0, 0, 0.30) must land at exact center (0, 0) in all orientations.
+        for (rot in intArrayOf(0, 90, 180, 270)) {
+            val vw = if (rot % 180 == 0) 1200 else 900
+            val vh = if (rot % 180 == 0) 900 else 1200
+            val ndc = FusionArProjection.projectWorldToNdc(
+                0.0, 0.0, 0.30, identity, k4, zeroDist, fw, fh, vw, vh, rot,
+            )
+            assertNotNull("center point must project for rot=$rot", ndc)
+            assertEquals("rot=$rot ndcX", 0.0, ndc!![0], 1e-6)
+            assertEquals("rot=$rot ndcY", 0.0, ndc[1], 1e-6)
+        }
+
+        // Sensor-right (+X) and sensor-down (+Y) off-axis point:
+        // Sensor pixel (u, v) = (960 + 1320*0.2, 720 + 1320*0.1) = (1224, 852) -> su = 0.6375, sv = 0.591667.
+        // For rot=90 (standard portrait Fold5 Wide): OverlayView maps (u,v) -> (fh - v, u),
+        // i.e., rx = 1 - sv = 0.408333 (left of center), ry = su = 0.6375 (below center -> negative ndcY).
+        val p90 = FusionArProjection.projectWorldToNdc(
+            0.06, 0.03, 0.30, identity, k4, zeroDist, fw, fh, 900, 1200, 90,
+        )!!
+        val expectedRx90 = 1.0 - (720.0 + 1320.0 * 0.1) / fh
+        val expectedRy90 = (960.0 + 1320.0 * 0.2) / fw
+        assertEquals(expectedRx90 * 2.0 - 1.0, p90[0], 1e-6)
+        assertEquals(1.0 - expectedRy90 * 2.0, p90[1], 1e-6)
+
+        // Rot=270 must be exact mirror opposite around center.
+        val p270 = FusionArProjection.projectWorldToNdc(
+            0.06, 0.03, 0.30, identity, k4, zeroDist, fw, fh, 900, 1200, 270,
+        )!!
+        assertEquals(-p90[0], p270[0], 1e-6)
+        assertEquals(-p90[1], p270[1], 1e-6)
+
+        // Brown-Conrady positive barrel distortion (k1 > 0) must push off-axis point radially outward.
+        val distPos = doubleArrayOf(0.18, -0.05, 0.0, 0.0, 0.0)
+        val pDist = FusionArProjection.projectWorldToNdc(
+            0.06, 0.03, 0.30, identity, k4, distPos, fw, fh, 900, 1200, 90,
+        )!!
+        val rZero = p90[0] * p90[0] + p90[1] * p90[1]
+        val rDist = pDist[0] * pDist[0] + pDist[1] * pDist[1]
+        assertTrue("positive k1 must expand projected radius", rDist > rZero)
+
+        // Non-matching letterbox aspect (wide 16:9 view holding 3:4 portrait feed) preserves exact scale.
+        val fit = FusionArProjection.computeScreenFit(1600, 900, fw, fh, 90)
+        // Portrait 3:4 scaled to height 900 -> rw*s = 675 -> scaleX = 675/1600 = 0.421875, scaleY = 1.0
+        assertEquals(675f / 1600f, fit[0], 1e-5f)
+        assertEquals(1.0f, fit[1], 1e-5f)
+        assertEquals((1600f - 675f) / 3200f, fit[2], 1e-5f)
+        assertEquals(0.0f, fit[3], 1e-5f)
+    }
+
+    @Test
+    fun arProjectionClipsBehindCameraExtremeRaysAndOrdersDepth() {
+        val identity = RigidPose(
+            r = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            t = doubleArrayOf(0.0, 0.0, 0.0),
+        )
+        val k4 = doubleArrayOf(1320.0, 1320.0, 960.0, 720.0)
+        val dist = doubleArrayOf(0.12, -0.45, 0.0, 0.0, 0.30)
+
+        // Behind camera or too close (< 5 cm) must clip.
+        assertNull(FusionArProjection.projectWorldToNdc(0.0, 0.0, -0.20, identity, k4, dist, 1920, 1440, 900, 1200, 90))
+        assertNull(FusionArProjection.projectWorldToNdc(0.0, 0.0, 0.02, identity, k4, dist, 1920, 1440, 900, 1200, 90))
+        // Extreme off-axis ray (r^2 > 4.0) must clip instead of folding back via high-order distortion.
+        assertNull(FusionArProjection.projectWorldToNdc(1.20, 0.0, 0.20, identity, k4, dist, 1920, 1440, 900, 1200, 90))
+
+        // Closer surface must have strictly smaller ndcZ so GL_LESS occludes back-side scan points.
+        val nearPt = FusionArProjection.projectWorldToNdc(0.0, 0.0, 0.22, identity, k4, dist, 1920, 1440, 900, 1200, 90)!!
+        val farPt = FusionArProjection.projectWorldToNdc(0.0, 0.0, 0.45, identity, k4, dist, 1920, 1440, 900, 1200, 90)!!
+        assertTrue("closer surface must win GL_LESS depth test", nearPt[2] < farPt[2])
+        assertTrue("near ndcZ inside [-1, 1]", nearPt[2] in -1.0..1.0)
+        assertTrue("far ndcZ inside [-1, 1]", farPt[2] in -1.0..1.0)
     }
 }

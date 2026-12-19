@@ -48,22 +48,23 @@ inline std::string parentDir(const std::string& p) {
   return (pos != std::string::npos) ? p.substr(0, pos) : std::string(".");
 }
 
-/// Crisp area-averaged (exact 3x3 box for 1920x1440 -> 640x480) or bilinear downsample
-/// to canonical 640x480 RGB-replicated float32 [0, 1] NHWC buffer AND optional uint8 640x480 gray.
-void downsampleLumaTo640x480(
+/// Crisp area-averaged (exact integer box, fractional INTER_AREA box for >1.5x downscale,
+/// or pixel-centered bilinear) resample to arbitrary `(dstW, dstH)` RGB-replicated float32 [0, 1]
+/// NHWC buffer AND/OR uint8 gray buffer.
+void resampleLuma(
     const uint8_t* src,
     int srcW,
     int srcH,
-    float* dstRgbF32,       // optional: 640*480*3 float32 in [0, 1]
-    uint8_t* dstGrayU8) {   // optional: 640*480 uint8
-  constexpr int kW = OfflineRacoAlikedLg::kImgW;
-  constexpr int kH = OfflineRacoAlikedLg::kImgH;
+    int dstW,
+    int dstH,
+    float* dstRgbF32,       // optional: dstW*dstH*3 float32 in [0, 1]
+    uint8_t* dstGrayU8) {   // optional: dstW*dstH uint8
   constexpr float kInv255 = 1.0f / 255.0f;
 
-  if (srcW == kW && srcH == kH) {
-    if (dstGrayU8) std::memcpy(dstGrayU8, src, (size_t)kW * kH);
+  if (srcW == dstW && srcH == dstH) {
+    if (dstGrayU8) std::memcpy(dstGrayU8, src, (size_t)dstW * dstH);
     if (dstRgbF32) {
-      for (int i = 0; i < kW * kH; ++i) {
+      for (int i = 0; i < dstW * dstH; ++i) {
         const float v = src[i] * kInv255;
         dstRgbF32[i * 3 + 0] = v;
         dstRgbF32[i * 3 + 1] = v;
@@ -74,20 +75,20 @@ void downsampleLumaTo640x480(
   }
 
   // Exact integer box filter fast path (e.g. 1920x1440 -> 640x480 is 3x3; 1280x960 -> 640x480 is 2x2).
-  if ((srcW % kW) == 0 && (srcH % kH) == 0 && (srcW / kW) == (srcH / kH)) {
-    const int f = srcW / kW;
+  if ((srcW % dstW) == 0 && (srcH % dstH) == 0 && (srcW / dstW) == (srcH / dstH)) {
+    const int f = srcW / dstW;
     const float invArea = 1.0f / float(f * f);
     const float invArea255 = invArea * kInv255;
-    for (int y = 0; y < kH; ++y) {
+    for (int y = 0; y < dstH; ++y) {
       const int sy0 = y * f;
-      for (int x = 0; x < kW; ++x) {
+      for (int x = 0; x < dstW; ++x) {
         const int sx0 = x * f;
         int sum = 0;
         for (int dy = 0; dy < f; ++dy) {
           const uint8_t* row = src + (size_t)(sy0 + dy) * srcW + sx0;
           for (int dx = 0; dx < f; ++dx) sum += row[dx];
         }
-        const int outIdx = y * kW + x;
+        const int outIdx = y * dstW + x;
         if (dstGrayU8) {
           int v = (int)std::lrintf(sum * invArea);
           dstGrayU8[outIdx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
@@ -103,17 +104,61 @@ void downsampleLumaTo640x480(
     return;
   }
 
-  // General area/bilinear resample (handles 960x720 -> 640x480 cleanly with exact pixel centers).
-  const float scaleX = float(srcW) / float(kW);
-  const float scaleY = float(srcH) / float(kH);
-  for (int y = 0; y < kH; ++y) {
+  // Exact fractional INTER_AREA box filter when downscaling by >= 1.5x (e.g. 1920x1440 -> 896x672)
+  // so high-frequency texture never aliases while preserving exact pixel-center alignment.
+  if (srcW * 2 >= dstW * 3 && srcH * 2 >= dstH * 3) {
+    const float scaleX = float(srcW) / float(dstW);
+    const float scaleY = float(srcH) / float(dstH);
+    const float invArea = 1.0f / (scaleX * scaleY);
+    for (int y = 0; y < dstH; ++y) {
+      const float yLo = float(y) * scaleY;
+      const float yHi = float(y + 1) * scaleY;
+      const int iy0 = std::max(0, (int)std::floor(yLo));
+      const int iy1 = std::min(srcH - 1, (int)std::ceil(yHi) - 1);
+      for (int x = 0; x < dstW; ++x) {
+        const float xLo = float(x) * scaleX;
+        const float xHi = float(x + 1) * scaleX;
+        const int ix0 = std::max(0, (int)std::floor(xLo));
+        const int ix1 = std::min(srcW - 1, (int)std::ceil(xHi) - 1);
+        float sum = 0.0f;
+        for (int sy = iy0; sy <= iy1; ++sy) {
+          const float wy = std::min(float(sy + 1), yHi) - std::max(float(sy), yLo);
+          const uint8_t* row = src + (size_t)sy * srcW;
+          float rowSum = 0.0f;
+          for (int sx = ix0; sx <= ix1; ++sx) {
+            const float wx = std::min(float(sx + 1), xHi) - std::max(float(sx), xLo);
+            rowSum += wx * float(row[sx]);
+          }
+          sum += wy * rowSum;
+        }
+        const float val = sum * invArea;
+        const int outIdx = y * dstW + x;
+        if (dstGrayU8) {
+          int v = (int)std::lrintf(val);
+          dstGrayU8[outIdx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+        if (dstRgbF32) {
+          const float vf = val * kInv255;
+          dstRgbF32[outIdx * 3 + 0] = vf;
+          dstRgbF32[outIdx * 3 + 1] = vf;
+          dstRgbF32[outIdx * 3 + 2] = vf;
+        }
+      }
+    }
+    return;
+  }
+
+  // Pixel-centered bilinear resample (handles 960x720 -> 896x672 and 960x720 -> 640x480 cleanly).
+  const float scaleX = float(srcW) / float(dstW);
+  const float scaleY = float(srcH) / float(dstH);
+  for (int y = 0; y < dstH; ++y) {
     const float sy = std::clamp((y + 0.5f) * scaleY - 0.5f, 0.0f, float(srcH - 1));
     const int y0 = (int)std::floor(sy);
     const int y1 = std::min(srcH - 1, y0 + 1);
     const float ty = sy - float(y0);
     const uint8_t* r0 = src + (size_t)y0 * srcW;
     const uint8_t* r1 = src + (size_t)y1 * srcW;
-    for (int x = 0; x < kW; ++x) {
+    for (int x = 0; x < dstW; ++x) {
       const float sx = std::clamp((x + 0.5f) * scaleX - 0.5f, 0.0f, float(srcW - 1));
       const int x0 = (int)std::floor(sx);
       const int x1 = std::min(srcW - 1, x0 + 1);
@@ -121,7 +166,7 @@ void downsampleLumaTo640x480(
       const float top = (1.0f - tx) * r0[x0] + tx * r0[x1];
       const float bot = (1.0f - tx) * r1[x0] + tx * r1[x1];
       const float val = (1.0f - ty) * top + ty * bot;
-      const int outIdx = y * kW + x;
+      const int outIdx = y * dstW + x;
       if (dstGrayU8) {
         int v = (int)std::lrintf(val);
         dstGrayU8[outIdx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
@@ -248,7 +293,11 @@ struct OfflineRacoAlikedLg::Impl {
   TflSlot lg;
   TflSlot xfeat;
   bool loadedModeKnown = false;
-  bool loadedPreferHtp = false;
+  bool loadedPreferGpuFp32 = true;
+
+  // Dynamic extraction resolution read from loaded RaCo/ALIKED model tensors (e.g. 896x672).
+  int ext_w = kImgW;
+  int ext_h = kImgH;
 
   // Bound tensor pointers
   TfLiteTensor* raco_in = nullptr;
@@ -293,8 +342,17 @@ struct OfflineRacoAlikedLg::Impl {
     const auto* outT = TfLiteInterpreterGetOutputTensor(itp, 0);
     if (!inT || !outT) return false;
     if (TfLiteTensorType(inT) != kTfLiteFloat32 || TfLiteTensorType(outT) != kTfLiteFloat32) return false;
-    if (TfLiteTensorByteSize(inT) != (size_t)kImgH * kImgW * 3 * sizeof(float)) return false;
-    if (TfLiteTensorByteSize(outT) != (size_t)kImgH * kImgW * 4 * sizeof(float)) return false;
+    if (TfLiteTensorNumDims(inT) != 4 || TfLiteTensorNumDims(outT) != 4) return false;
+    const int h = TfLiteTensorDim(inT, 1);
+    const int w = TfLiteTensorDim(inT, 2);
+    if (TfLiteTensorDim(inT, 0) != 1 || TfLiteTensorDim(inT, 3) != 3) return false;
+    if (w < 320 || w > 1920 || h < 240 || h > 1440 || (w % 32) != 0 || (h % 32) != 0) return false;
+    if (TfLiteTensorDim(outT, 0) != 1 || TfLiteTensorDim(outT, 1) != h ||
+        TfLiteTensorDim(outT, 2) != w || TfLiteTensorDim(outT, 3) != 4) return false;
+    if (TfLiteTensorByteSize(inT) != (size_t)h * w * 3 * sizeof(float)) return false;
+    if (TfLiteTensorByteSize(outT) != (size_t)h * w * 4 * sizeof(float)) return false;
+    ext_w = w;
+    ext_h = h;
     raco_in = inT;
     raco_out = outT;
     return true;
@@ -310,7 +368,7 @@ struct OfflineRacoAlikedLg::Impl {
       auto* t = TfLiteInterpreterGetInputTensor(itp, i);
       if (!t || TfLiteTensorType(t) != kTfLiteFloat32) continue;
       const int nd = TfLiteTensorNumDims(t);
-      if (nd == 4 && TfLiteTensorDim(t, 1) == kImgH && TfLiteTensorDim(t, 2) == kImgW && TfLiteTensorDim(t, 3) == 3) {
+      if (nd == 4 && TfLiteTensorDim(t, 1) == ext_h && TfLiteTensorDim(t, 2) == ext_w && TfLiteTensorDim(t, 3) == 3) {
         imgT = t;
       } else if (nd == 3 && TfLiteTensorDim(t, 2) == 2) {
         kpT = t;
@@ -367,16 +425,16 @@ struct OfflineRacoAlikedLg::Impl {
     return true;
   }
 
-  static void fillTestCheckerImage(std::vector<float>& buf) {
-    buf.resize((size_t)kImgH * kImgW * 3);
-    for (int y = 0; y < kImgH; ++y) {
-      for (int x = 0; x < kImgW; ++x) {
-        const float u = float(x) / float(kImgW - 1);
-        const float v = float(y) / float(kImgH - 1);
+  static void fillTestCheckerImage(std::vector<float>& buf, int w, int h) {
+    buf.resize((size_t)h * w * 3);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const float u = float(x) / float(w - 1);
+        const float v = float(y) / float(h - 1);
         const float c1 = (((x / 16) + (y / 16)) & 1) ? 0.85f : 0.15f;
         const float c2 = (((x / 7) ^ (y / 9)) & 1) ? 0.12f : -0.12f;
         const float g = std::clamp(0.55f * c1 + 0.30f * (0.5f * u + 0.5f * v) + c2, 0.0f, 1.0f);
-        const size_t idx = ((size_t)y * kImgW + x) * 3;
+        const size_t idx = ((size_t)y * w + x) * 3;
         buf[idx + 0] = g;
         buf[idx + 1] = g;
         buf[idx + 2] = g;
@@ -385,13 +443,13 @@ struct OfflineRacoAlikedLg::Impl {
   }
 
   bool sanityRaCo() {
-    fillTestCheckerImage(img_rgb_buf);
-    raco_out_buf.resize((size_t)kImgH * kImgW * 4);
+    fillTestCheckerImage(img_rgb_buf, ext_w, ext_h);
+    raco_out_buf.resize((size_t)ext_h * ext_w * 4);
     if (TfLiteTensorCopyFromBuffer(raco_in, img_rgb_buf.data(), img_rgb_buf.size() * sizeof(float)) != kTfLiteOk) return false;
     if (TfLiteInterpreterInvoke(raco.interp) != kTfLiteOk) return false;
     if (TfLiteTensorCopyToBuffer(raco_out, raco_out_buf.data(), raco_out_buf.size() * sizeof(float)) != kTfLiteOk) return false;
     double mn = 1e30, mx = -1e30;
-    for (size_t i = 0; i < (size_t)kImgH * kImgW; i += 19) {
+    for (size_t i = 0; i < (size_t)ext_h * ext_w; i += 19) {
       const float* p = raco_out_buf.data() + i * 4;
       for (int c = 0; c < 4; ++c) if (!std::isfinite(p[c])) return false;
       if (p[0] < mn) mn = p[0];
@@ -401,11 +459,11 @@ struct OfflineRacoAlikedLg::Impl {
   }
 
   bool sanityAliked() {
-    fillTestCheckerImage(img_rgb_buf);
+    fillTestCheckerImage(img_rgb_buf, ext_w, ext_h);
     ak_kp_pad_buf.assign((size_t)ak_max_kp * 2, 0.0f);
     for (int i = 0; i < ak_max_kp; ++i) {
-      ak_kp_pad_buf[i * 2 + 0] = 20.0f + float((i * 37) % (kImgW - 40));
-      ak_kp_pad_buf[i * 2 + 1] = 20.0f + float((i * 29) % (kImgH - 40));
+      ak_kp_pad_buf[i * 2 + 0] = 20.0f + float((i * 37) % (ext_w - 40));
+      ak_kp_pad_buf[i * 2 + 1] = 20.0f + float((i * 29) % (ext_h - 40));
     }
     ak_desc_buf.resize((size_t)ak_max_kp * kAlikedDescDim);
     if (TfLiteTensorCopyFromBuffer(ak_in_img, img_rgb_buf.data(), img_rgb_buf.size() * sizeof(float)) != kTfLiteOk) return false;
@@ -469,7 +527,7 @@ struct OfflineRacoAlikedLg::Impl {
       const std::string& modelPath,
       const char* tag,
       const char* cacheToken,
-      bool preferHtpFirst,
+      bool preferGpuFp32,
       BindFn&& bindFn,
       SanityFn&& sanityFn) {
     slot.destroyAll();
@@ -484,9 +542,11 @@ struct OfflineRacoAlikedLg::Impl {
     }
 
     const std::string baseDir = parentDir(modelPath);
-    const std::string gpuCacheDir = baseDir + "/qnn-gpu-cache";
+    const std::string gpuFp32CacheDir = baseDir + "/qnn-gpu-fp32-cache";
+    const std::string gpuFp16CacheDir = baseDir + "/qnn-gpu-cache";
     const std::string htpCacheDir = baseDir + "/qnn-cache";
-    mkdir(gpuCacheDir.c_str(), 0755);
+    mkdir(gpuFp32CacheDir.c_str(), 0755);
+    mkdir(gpuFp16CacheDir.c_str(), 0755);
     mkdir(htpCacheDir.c_str(), 0755);
 
     auto tryQnn = [&](const char* label, TfLiteQnnDelegateOptions& qopt) -> bool {
@@ -516,6 +576,19 @@ struct OfflineRacoAlikedLg::Impl {
       return false;
     };
 
+    auto tryGpuFp32 = [&]() -> bool {
+      if (libDir.empty()) return false;
+      const std::string gpuLib = libDir + "/libQnnGpu.so";
+      auto qopt = TfLiteQnnDelegateOptionsDefault();
+      qopt.backend_type = kGpuBackend;
+      qopt.library_path = gpuLib.c_str();
+      qopt.gpu_options.precision = kGpuFp32;
+      qopt.gpu_options.performance_mode = kGpuHigh;
+      qopt.gpu_options.kernel_repo_dir = gpuFp32CacheDir.c_str();
+      qopt.log_level = kLogLevelWarn;
+      return tryQnn("QNN-GPU-FP32", qopt);
+    };
+
     auto tryGpuFp16 = [&]() -> bool {
       if (libDir.empty()) return false;
       const std::string gpuLib = libDir + "/libQnnGpu.so";
@@ -524,7 +597,7 @@ struct OfflineRacoAlikedLg::Impl {
       qopt.library_path = gpuLib.c_str();
       qopt.gpu_options.precision = kGpuFp16;
       qopt.gpu_options.performance_mode = kGpuHigh;
-      qopt.gpu_options.kernel_repo_dir = gpuCacheDir.c_str();
+      qopt.gpu_options.kernel_repo_dir = gpuFp16CacheDir.c_str();
       qopt.log_level = kLogLevelWarn;
       return tryQnn("QNN-GPU-FP16", qopt);
     };
@@ -557,8 +630,10 @@ struct OfflineRacoAlikedLg::Impl {
     };
 
     bool ok = false;
-    if (preferHtpFirst) {
-      ok = tryHtpFp16();
+    if (preferGpuFp32) {
+      // Post-Scan Global BA: full FP32 compute on Adreno GPU first, with HTP/GPU-FP16/CPU fallbacks.
+      ok = tryGpuFp32();
+      if (!ok) ok = tryHtpFp16();
       if (!ok) ok = tryGpuFp16();
     } else {
       ok = tryGpuFp16();
@@ -573,10 +648,10 @@ struct OfflineRacoAlikedLg::Impl {
       TfLiteInterpreterOptionsDelete(opts);
       if (itp && TfLiteInterpreterAllocateTensors(itp) == kTfLiteOk) {
         slot.interp = itp;
-        slot.backend = "CPU-XNNPACK";
+        slot.backend = "CPU-XNNPACK-FP32";
         if (bindFn(itp) && sanityFn()) {
           slot.ready = true;
-          OFFLINE_LOG("%s ready on CPU-XNNPACK in %.0f ms", tag, msSince(t0));
+          OFFLINE_LOG("%s ready on CPU-XNNPACK-FP32 in %.0f ms", tag, msSince(t0));
           return true;
         }
         slot.destroyInterp();
@@ -648,17 +723,17 @@ struct OfflineRacoAlikedLg::Impl {
     return true;
   }
 
-  bool ensureLoadedLocked(bool preferHtpFirst) {
-    if (raco.ready && aliked.ready && lg.ready && loadedModeKnown && loadedPreferHtp == preferHtpFirst) {
+  bool ensureLoadedLocked(bool preferGpuFp32) {
+    if (raco.ready && aliked.ready && lg.ready && loadedModeKnown && loadedPreferGpuFp32 == preferGpuFp32) {
       return true;
     }
     if (!fileExists(racoPath) || !fileExists(alikedPath) || !fileExists(lgPath)) {
       return false;
     }
-    if (loadedModeKnown && loadedPreferHtp != preferHtpFirst) {
-      OFFLINE_LOG("Switching offline FP16 delegate preference: %s -> %s",
-                  loadedPreferHtp ? "QNN-HTP-FP16" : "QNN-GPU-FP16",
-                  preferHtpFirst ? "QNN-HTP-FP16" : "QNN-GPU-FP16");
+    if (loadedModeKnown && loadedPreferGpuFp32 != preferGpuFp32) {
+      OFFLINE_LOG("Switching offline BA delegate preference: %s -> %s",
+                  loadedPreferGpuFp32 ? "QNN-GPU-FP32" : "QNN-GPU-FP16",
+                  preferGpuFp32 ? "QNN-GPU-FP32" : "QNN-GPU-FP16");
       raco.destroyAll();
       aliked.destroyAll();
       lg.destroyAll();
@@ -668,27 +743,28 @@ struct OfflineRacoAlikedLg::Impl {
       lg_out_sim = nullptr; lg_out_z01 = nullptr;
       loadedModeKnown = false;
     }
-    // Pre-Scan BA (`preferHtpFirst=false`) prefers Adreno QNN-GPU-FP16 so live 30 Hz VIO owns HTP;
-    // Post-Scan Global BA (`preferHtpFirst=true`) runs on Hexagon HTP NPU FP16 first (with GPU/CPU fallback).
+    // Post-Scan Global BA (`preferGpuFp32=true`) runs ALL THREE models in full FP32 on Adreno GPU
+    // (`QNN-GPU-FP32`, 1 partition each; verified exact parity vs CPU FP32: RaCo score_mae=3.8e-6,
+    // ALIKED cos_min=1.000000, LightGlue+ sim_mae=6.4e-5) with HTP/GPU-FP16/CPU-FP32 fallbacks.
     const bool okR = raco.ready || initSlotCascade(
-        raco, racoPath, "RaCo-FP16", "offline_raco_fp16_v1", preferHtpFirst,
+        raco, racoPath, "RaCo-Offline", "offline_raco_896_fp16_v2", preferGpuFp32,
         [this](TfLiteInterpreter* itp) { return bindRaCo(itp); },
         [this]() { return sanityRaCo(); });
     if (!okR) return false;
 
     const bool okA = aliked.ready || initSlotCascade(
-        aliked, alikedPath, "ALIKED-FP16", "offline_aliked_fp16_v1", preferHtpFirst,
+        aliked, alikedPath, "ALIKED-Offline", "offline_aliked_896_fp16_v3", preferGpuFp32,
         [this](TfLiteInterpreter* itp) { return bindAliked(itp); },
         [this]() { return sanityAliked(); });
     if (!okA) return false;
 
     const bool okL = lg.ready || initSlotCascade(
-        lg, lgPath, "LightGlue+-FP16", "offline_lgplus_fp16_v1", preferHtpFirst,
+        lg, lgPath, "LightGlue+-Offline", "offline_lgplus_fp16_v1", preferGpuFp32,
         [this](TfLiteInterpreter* itp) { return bindLg(itp); },
         [this]() { return sanityLg(); });
     if (okR && okA && okL) {
       loadedModeKnown = true;
-      loadedPreferHtp = preferHtpFirst;
+      loadedPreferGpuFp32 = preferGpuFp32;
       return true;
     }
     return false;
@@ -733,9 +809,19 @@ bool OfflineRacoAlikedLg::isConfigured() const {
          fileExists(impl_->lgPath);
 }
 
-bool OfflineRacoAlikedLg::ensureLoaded(bool preferHtpFirst) {
+bool OfflineRacoAlikedLg::ensureLoaded(bool preferGpuFp32) {
   std::lock_guard<std::mutex> lk(impl_->mtx);
-  return impl_->ensureLoadedLocked(preferHtpFirst);
+  return impl_->ensureLoadedLocked(preferGpuFp32);
+}
+
+int OfflineRacoAlikedLg::extractWidth() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return impl_->ext_w;
+}
+
+int OfflineRacoAlikedLg::extractHeight() const {
+  std::lock_guard<std::mutex> lk(impl_->mtx);
+  return impl_->ext_h;
 }
 
 void OfflineRacoAlikedLg::release() {
@@ -745,7 +831,9 @@ void OfflineRacoAlikedLg::release() {
   impl_->lg.destroyAll();
   impl_->xfeat.destroyAll();
   impl_->loadedModeKnown = false;
-  impl_->loadedPreferHtp = false;
+  impl_->loadedPreferGpuFp32 = true;
+  impl_->ext_w = kImgW;
+  impl_->ext_h = kImgH;
   impl_->raco_in = nullptr; impl_->raco_out = nullptr;
   impl_->ak_in_img = nullptr; impl_->ak_in_kpts = nullptr; impl_->ak_out_desc = nullptr;
   impl_->lg_in_desc = nullptr; impl_->lg_in_rope = nullptr; impl_->lg_in_mask = nullptr;
@@ -769,14 +857,16 @@ bool OfflineRacoAlikedLg::extractKeyframe(
   if (!luma || srcW < 64 || srcH < 64 || maxKp <= 0) return false;
 
   std::lock_guard<std::mutex> lk(impl_->mtx);
-  if (!impl_->ensureLoadedLocked(impl_->loadedPreferHtp)) return false;
+  if (!impl_->ensureLoadedLocked(impl_->loadedPreferGpuFp32)) return false;
 
+  const int extW = impl_->ext_w;
+  const int extH = impl_->ext_h;
   const int cap = std::min(maxKp, impl_->ak_max_kp);
-  impl_->img_rgb_buf.resize((size_t)kImgH * kImgW * 3);
-  downsampleLumaTo640x480(luma, srcW, srcH, impl_->img_rgb_buf.data(), nullptr);
+  impl_->img_rgb_buf.resize((size_t)extH * extW * 3);
+  resampleLuma(luma, srcW, srcH, extW, extH, impl_->img_rgb_buf.data(), nullptr);
 
-  // 1. High-res 640x480 FP16 RaCo (score + full-res 2x2 Cholesky covariance)
-  impl_->raco_out_buf.resize((size_t)kImgH * kImgW * 4);
+  // 1. High-res (896x672 or 640x480) RaCo (score + full-res 2x2 Cholesky covariance)
+  impl_->raco_out_buf.resize((size_t)extH * extW * 4);
   if (TfLiteTensorCopyFromBuffer(
           impl_->raco_in, impl_->img_rgb_buf.data(),
           impl_->img_rgb_buf.size() * sizeof(float)) != kTfLiteOk) return false;
@@ -788,19 +878,19 @@ bool OfflineRacoAlikedLg::extractKeyframe(
   // 3x3 NMS peak detection matching cvg/RaCo exactly
   const float* out = impl_->raco_out_buf.data();
   std::vector<std::pair<float, int>> peaks;
-  peaks.reserve(8192);
+  peaks.reserve(12288);
   constexpr int kBorder = 4;
-  for (int y = kBorder; y < kImgH - kBorder; ++y) {
-    const float* rM = out + (size_t)(y - 1) * kImgW * 4;
-    const float* r0 = out + (size_t)y * kImgW * 4;
-    const float* rP = out + (size_t)(y + 1) * kImgW * 4;
-    for (int x = kBorder; x < kImgW - kBorder; ++x) {
+  for (int y = kBorder; y < extH - kBorder; ++y) {
+    const float* rM = out + (size_t)(y - 1) * extW * 4;
+    const float* r0 = out + (size_t)y * extW * 4;
+    const float* rP = out + (size_t)(y + 1) * extW * 4;
+    for (int x = kBorder; x < extW - kBorder; ++x) {
       const float s = r0[x * 4];
       if (!std::isfinite(s)) continue;
       if (s >= rM[(x - 1) * 4] && s >= rM[x * 4] && s >= rM[(x + 1) * 4] &&
           s >= r0[(x - 1) * 4] && s >= r0[(x + 1) * 4] &&
           s >= rP[(x - 1) * 4] && s >= rP[x * 4] && s >= rP[(x + 1) * 4]) {
-        peaks.emplace_back(s, y * kImgW + x);
+        peaks.emplace_back(s, y * extW + x);
       }
     }
   }
@@ -821,14 +911,17 @@ bool OfflineRacoAlikedLg::extractKeyframe(
   outCov3.resize((size_t)N * 3);
   impl_->ak_kp_pad_buf.assign((size_t)impl_->ak_max_kp * 2, 0.0f);
 
+  const float sx640 = float(kImgW) / float(extW);
+  const float sy640 = float(kImgH) / float(extH);
+
   for (int i = 0; i < N; ++i) {
-    const int y = peaks[i].second / kImgW;
-    const int x = peaks[i].second % kImgW;
+    const int y = peaks[i].second / extW;
+    const int x = peaks[i].second % extW;
     float p[9];
     float mx = -1e30f;
     for (int dy = -1; dy <= 1; ++dy) {
       for (int dx = -1; dx <= 1; ++dx) {
-        const float v = out[((size_t)(y + dy) * kImgW + (x + dx)) * 4];
+        const float v = out[((size_t)(y + dy) * extW + (x + dx)) * 4];
         p[(dy + 1) * 3 + (dx + 1)] = v;
         if (v > mx) mx = v;
       }
@@ -842,23 +935,25 @@ bool OfflineRacoAlikedLg::extractKeyframe(
         dys += w * dy;
       }
     }
-    const float fx = std::clamp(float(x) + float(dxs / std::max(wsum, 1e-12)), 1.0f, float(kImgW - 2));
-    const float fy = std::clamp(float(y) + float(dys / std::max(wsum, 1e-12)), 1.0f, float(kImgH - 2));
-    outKp640[i * 2 + 0] = fx;
-    outKp640[i * 2 + 1] = fy;
-    // Match cvg/RaCo -> ALIKED.describe exact +0.5 coordinate convention!
+    const float fx = std::clamp(float(x) + float(dxs / std::max(wsum, 1e-12)), 1.0f, float(extW - 2));
+    const float fy = std::clamp(float(y) + float(dys / std::max(wsum, 1e-12)), 1.0f, float(extH - 2));
+    // Match cvg/RaCo -> ALIKED.describe exact +0.5 coordinate convention in native extW x extH grid!
     impl_->ak_kp_pad_buf[i * 2 + 0] = fx + 0.5f;
     impl_->ak_kp_pad_buf[i * 2 + 1] = fy + 0.5f;
 
-    // Bilinear sample full-res Cholesky [L11, L21, L22] -> Sigma = L * L^T
-    const int x0 = std::max(0, std::min(kImgW - 2, (int)std::floor(fx)));
-    const int y0 = std::max(0, std::min(kImgH - 2, (int)std::floor(fy)));
+    // Map pixel-centered coordinates cleanly into canonical 640x480 space (exact RoPE & camera parity).
+    outKp640[i * 2 + 0] = (fx + 0.5f) * sx640 - 0.5f;
+    outKp640[i * 2 + 1] = (fy + 0.5f) * sy640 - 0.5f;
+
+    // Bilinear sample full-res Cholesky [L11, L21, L22] -> Sigma = L * L^T, scaled to 640x480 px^2.
+    const int x0 = std::max(0, std::min(extW - 2, (int)std::floor(fx)));
+    const int y0 = std::max(0, std::min(extH - 2, (int)std::floor(fy)));
     const float tx = std::clamp(fx - float(x0), 0.0f, 1.0f);
     const float ty = std::clamp(fy - float(y0), 0.0f, 1.0f);
-    const float* c00 = out + ((size_t)y0 * kImgW + x0) * 4 + 1;
-    const float* c01 = out + ((size_t)y0 * kImgW + x0 + 1) * 4 + 1;
-    const float* c10 = out + ((size_t)(y0 + 1) * kImgW + x0) * 4 + 1;
-    const float* c11 = out + ((size_t)(y0 + 1) * kImgW + x0 + 1) * 4 + 1;
+    const float* c00 = out + ((size_t)y0 * extW + x0) * 4 + 1;
+    const float* c01 = out + ((size_t)y0 * extW + x0 + 1) * 4 + 1;
+    const float* c10 = out + ((size_t)(y0 + 1) * extW + x0) * 4 + 1;
+    const float* c11 = out + ((size_t)(y0 + 1) * extW + x0 + 1) * 4 + 1;
     float l[3];
     for (int c = 0; c < 3; ++c) {
       l[c] = (1.0f - ty) * ((1.0f - tx) * c00[c] + tx * c01[c]) +
@@ -867,12 +962,12 @@ bool OfflineRacoAlikedLg::extractKeyframe(
     const float sxx = std::max(0.05f, l[0] * l[0]);
     const float sxy = l[0] * l[1];
     const float syy = std::max(0.05f, l[1] * l[1] + l[2] * l[2]);
-    outCov3[i * 3 + 0] = sxx;
-    outCov3[i * 3 + 1] = sxy;
-    outCov3[i * 3 + 2] = syy;
+    outCov3[i * 3 + 0] = std::max(0.025f, sxx * sx640 * sx640);
+    outCov3[i * 3 + 1] = sxy * sx640 * sy640;
+    outCov3[i * 3 + 2] = std::max(0.025f, syy * sy640 * sy640);
   }
 
-  // 2. Full FP16 ALIKED-n16 128-D descriptors at RaCo keypoints
+  // 2. Full ALIKED-n16 128-D descriptors at high-res RaCo keypoints
   impl_->ak_desc_buf.resize((size_t)impl_->ak_max_kp * kAlikedDescDim);
   if (TfLiteTensorCopyFromBuffer(
           impl_->ak_in_img, impl_->img_rgb_buf.data(),
@@ -907,7 +1002,7 @@ int OfflineRacoAlikedLg::matchLightGluePlus(
   }
 
   std::lock_guard<std::mutex> lk(impl_->mtx);
-  if (!impl_->ensureLoadedLocked(impl_->loadedPreferHtp)) return 0;
+  if (!impl_->ensureLoadedLocked(impl_->loadedPreferGpuFp32)) return 0;
 
   const int K = impl_->lg_max_kp;
   const int m0 = std::min(n0, K);
@@ -1073,7 +1168,7 @@ bool OfflineRacoAlikedLg::sampleXFeatDesc64(
   if (!impl_->ensureXFeatLoadedLocked()) return false;
 
   constexpr int kWh = kImgW * kImgH;
-  downsampleLumaTo640x480(luma, srcW, srcH, nullptr, impl_->xf_gray640_buf.data());
+  resampleLuma(luma, srcW, srcH, kImgW, kImgH, nullptr, impl_->xf_gray640_buf.data());
   const uint8_t* u = impl_->xf_gray640_buf.data();
 
   // Exact InstanceNorm2d matching sp_tflite.cpp
@@ -1127,37 +1222,40 @@ bool OfflineRacoAlikedLg::sampleXFeatDesc64(
 
 std::string OfflineRacoAlikedLg::backendSummary() const {
   std::lock_guard<std::mutex> lk(impl_->mtx);
-  return "RaCo:" + impl_->raco.backend +
+  return std::to_string(impl_->ext_w) + "x" + std::to_string(impl_->ext_h) +
+         "|RaCo:" + impl_->raco.backend +
          "|ALIKED:" + impl_->aliked.backend +
          "|LG+:" + impl_->lg.backend;
 }
 
 std::string OfflineRacoAlikedLg::runSelfTestBenchmark() {
-  std::vector<uint8_t> img0((size_t)kImgH * kImgW), img1((size_t)kImgH * kImgW);
-  for (int y = 0; y < kImgH; ++y) {
-    for (int x = 0; x < kImgW; ++x) {
+  constexpr int kBenchW = 960;
+  constexpr int kBenchH = 720;
+  std::vector<uint8_t> img0((size_t)kBenchH * kBenchW), img1((size_t)kBenchH * kBenchW);
+  for (int y = 0; y < kBenchH; ++y) {
+    for (int x = 0; x < kBenchW; ++x) {
       auto sampleTex = [](int px, int py) -> uint8_t {
-        const float a = (((px / 18) + (py / 18)) & 1) ? 210.0f : 45.0f;
-        const float b = (((px / 7) ^ (py / 11)) & 1) ? 35.0f : -35.0f;
-        const float c = 25.0f * std::sin(px * 0.17f) * std::cos(py * 0.13f);
+        const float a = (((px / 22) + (py / 22)) & 1) ? 210.0f : 45.0f;
+        const float b = (((px / 9) ^ (py / 13)) & 1) ? 35.0f : -35.0f;
+        const float c = 25.0f * std::sin(px * 0.14f) * std::cos(py * 0.11f);
         return (uint8_t)std::clamp(int(std::lrintf(a + b + c)), 0, 255);
       };
-      img0[(size_t)y * kImgW + x] = sampleTex(x, y);
-      // Shifted by (8, 5) px to simulate viewpoint overlap
-      img1[(size_t)y * kImgW + x] = sampleTex(x + 8, y + 5);
+      img0[(size_t)y * kBenchW + x] = sampleTex(x, y);
+      // Shifted by (12, 7) px at 960x720 to simulate realistic viewpoint overlap
+      img1[(size_t)y * kBenchW + x] = sampleTex(x + 12, y + 7);
     }
   }
   auto tLoad0 = Clock::now();
-  if (!ensureLoaded()) return "OFFLINE_FP16_LOAD_FAILED";
+  if (!ensureLoaded(/*preferGpuFp32=*/true)) return "OFFLINE_FP32_LOAD_FAILED";
   const double loadMs = msSince(tLoad0);
 
   std::vector<float> kp0, cov0, d0, kp1, cov1, d1;
   int n0 = 0, n1 = 0;
   // Warmup
-  extractKeyframe(img0.data(), kImgW, kImgH, 1536, kp0, cov0, d0, n0);
+  extractKeyframe(img0.data(), kBenchW, kBenchH, 1536, kp0, cov0, d0, n0);
   auto tExt0 = Clock::now();
-  extractKeyframe(img0.data(), kImgW, kImgH, 1536, kp0, cov0, d0, n0);
-  extractKeyframe(img1.data(), kImgW, kImgH, 1536, kp1, cov1, d1, n1);
+  extractKeyframe(img0.data(), kBenchW, kBenchH, 1536, kp0, cov0, d0, n0);
+  extractKeyframe(img1.data(), kBenchW, kBenchH, 1536, kp1, cov1, d1, n1);
   const double extPerKfMs = msSince(tExt0) * 0.5;
 
   std::vector<int> pairs(2048);
@@ -1167,11 +1265,14 @@ std::string OfflineRacoAlikedLg::runSelfTestBenchmark() {
   nm = matchLightGluePlus(kp0.data(), d0.data(), n0, kp1.data(), d1.data(), n1, pairs.data(), 1024);
   const double lgMs = msSince(tLg0);
 
+  const std::string summary = backendSummary();
+  release();
+
   char buf[512];
   std::snprintf(
       buf, sizeof(buf),
-      "OfflineFP16 BENCH [%s]: load=%.0fms extract(1536kp)=%.1fms/KF lg+(1024kp)=%.1fms/pair kps=(%d,%d) matches=%d",
-      backendSummary().c_str(), loadMs, extPerKfMs, lgMs, n0, n1, nm);
+      "OfflineBA BENCH [%s]: load=%.0fms extract(1536kp)=%.1fms/KF lg+(1024kp)=%.1fms/pair kps=(%d,%d) matches=%d",
+      summary.c_str(), loadMs, extPerKfMs, lgMs, n0, n1, nm);
   OFFLINE_LOG("%s", buf);
   return std::string(buf);
 }

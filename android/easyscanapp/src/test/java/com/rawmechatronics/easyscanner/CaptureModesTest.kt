@@ -196,9 +196,14 @@ class CaptureModesTest {
             AppSettings.FocusMode.FOCUS_SWEEP,
             AppSettings.FocusMode.fromPref(null, manualFocus = false, boxAf = false, focusSweep = true),
         )
+        // Without an explicit saved focus mode, legacy manualFocus does not force LOCKED — Live Laser AF is the default.
         assertEquals(
-            AppSettings.FocusMode.LOCKED,
+            AppSettings.FocusMode.LIVE_LASER_AF,
             AppSettings.FocusMode.fromPref(null, manualFocus = true, boxAf = false, focusSweep = false),
+        )
+        assertEquals(
+            AppSettings.FocusMode.LIVE_LASER_AF,
+            AppSettings.FocusMode.fromPref(null, manualFocus = false, boxAf = false, focusSweep = false),
         )
         assertEquals(
             AppSettings.CalibWorkflow.BOARD_FREE,

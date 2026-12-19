@@ -492,6 +492,10 @@ class CameraController(
     private var lastLaserAfPushMs: Long = 0L
     private var lastLaserAfPushedD: Float = Float.NaN
 
+    /** Currently commanded Live Laser AF diopter, or `NaN` when not actively driving the VCM. */
+    val liveLaserAfCommandedDiopters: Float
+        get() = if (liveLaserAfActive) liveLaserAfDiopters else Float.NaN
+
     /** Smoothly drives Wide VCM focus directly to the live laser's measured metric depth at full 30 Hz. */
     fun updateLiveLaserFocus(targetDiopters: Float) {
         if (!targetDiopters.isFinite() || targetDiopters <= 0.15f) return
@@ -1827,7 +1831,7 @@ class CameraController(
             } else if (!forceAutofocus && trackingAfActive && trackingFocusDiopters.isFinite() && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, trackingFocusDiopters.coerceIn(0f, inf.maxDiopters))
-            } else if (!forceAutofocus && st.manualFocus && inf.manualFocus) {
+            } else if (!forceAutofocus && st.focusMode == AppSettings.FocusMode.LOCKED && st.manualFocus && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, st.focusDiopters.coerceIn(0f, inf.maxDiopters))
             } else {

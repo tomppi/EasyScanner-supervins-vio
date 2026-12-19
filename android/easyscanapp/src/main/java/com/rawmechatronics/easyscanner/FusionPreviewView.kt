@@ -2,19 +2,26 @@ package com.rawmechatronics.easyscanner
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
 import android.opengl.GLES30
-import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.util.AttributeSet
+import android.util.Log
+import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.TextureView
+import android.view.View
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -124,18 +131,123 @@ internal class FusionPreviewStats {
 }
 
 /**
- * Lightweight OpenGL ES 3.0 live 3D coverage preview for Fusion Capture.
+ * Pure-Kotlin mirror of the AR Scan Overlay GPU vertex shader (`AR_CLOUD_VS`).
+ * Used for CPU uniform setup (`computeScreenFit`) and deterministic JVM unit tests verifying
+ * exact sub-pixel parity with `OverlayView` across all sensor orientations (0/90/180/270)
+ * and Brown-Conrady lens distortion.
+ */
+internal object FusionArProjection {
+    const val NEAR_Z_M = 0.05
+    const val FAR_Z_M = 4.0
+    const val MAX_RAY_R2 = 4.0
+
+    /**
+     * Computes `[scaleX, scaleY, offX, offY]` mapping normalized rotated sensor coords `[0..1]`
+     * into normalized view coords `[0..1]`, matching `OverlayView.onDraw`'s letterbox transform.
+     */
+    fun computeScreenFit(
+        viewW: Int,
+        viewH: Int,
+        frameW: Int,
+        frameH: Int,
+        sensorOrientationDeg: Int,
+        out4: FloatArray = FloatArray(4),
+    ): FloatArray {
+        val rot = ((sensorOrientationDeg % 360) + 360) % 360
+        val fw = max(1, frameW).toFloat()
+        val fh = max(1, frameH).toFloat()
+        val vw = max(1, viewW).toFloat()
+        val vh = max(1, viewH).toFloat()
+        val rw = if (rot % 180 == 0) fw else fh
+        val rh = if (rot % 180 == 0) fh else fw
+        val s = min(vw / rw, vh / rh)
+        val ox = (vw - rw * s) * 0.5f
+        val oy = (vh - rh * s) * 0.5f
+        out4[0] = (rw * s) / vw
+        out4[1] = (rh * s) / vh
+        out4[2] = ox / vw
+        out4[3] = oy / vh
+        return out4
+    }
+
+    /**
+     * Projects world point `(wx, wy, wz)` (metres) into OpenGL NDC `[ndcX, ndcY, ndcZ, camZ]`
+     * using exact Brown-Conrady `(k1, k2, p1, p2, k3)` distortion, live focus-corrected `K`,
+     * and `OverlayView`-identical sensor rotation & letterbox fit. Returns `null` if clipped.
+     */
+    fun projectWorldToNdc(
+        wx: Double,
+        wy: Double,
+        wz: Double,
+        pose: RigidPose,
+        k4: DoubleArray,
+        dist5: DoubleArray,
+        frameW: Int,
+        frameH: Int,
+        viewW: Int,
+        viewH: Int,
+        sensorOrientationDeg: Int,
+    ): DoubleArray? {
+        if (frameW <= 0 || frameH <= 0 || viewW <= 0 || viewH <= 0 || k4.size < 4 || dist5.size < 5) return null
+        val pc = pose.worldToCamera(wx, wy, wz)
+        val z = pc[2]
+        if (!z.isFinite() || z < NEAR_Z_M || z > FAR_Z_M) return null
+        val x = pc[0] / z
+        val y = pc[1] / z
+        val r2 = x * x + y * y
+        if (!r2.isFinite() || r2 > MAX_RAY_R2) return null
+        val k1 = dist5[0]; val k2 = dist5[1]; val p1 = dist5[2]; val p2 = dist5[3]; val k3 = dist5[4]
+        val rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        val xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        val yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        val su = (k4[0] * xd + k4[2]) / frameW.toDouble()
+        val sv = (k4[1] * yd + k4[3]) / frameH.toDouble()
+        if (su < -0.05 || su > 1.05 || sv < -0.05 || sv > 1.05) return null
+        val rot = ((sensorOrientationDeg % 360) + 360) % 360
+        val rx: Double
+        val ry: Double
+        when (rot) {
+            90 -> { rx = 1.0 - sv; ry = su }
+            180 -> { rx = 1.0 - su; ry = 1.0 - sv }
+            270 -> { rx = sv; ry = 1.0 - su }
+            else -> { rx = su; ry = sv }
+        }
+        val fit = computeScreenFit(viewW, viewH, frameW, frameH, rot)
+        val scrX = fit[2].toDouble() + rx * fit[0].toDouble()
+        val scrY = fit[3].toDouble() + ry * fit[1].toDouble()
+        val ndcX = scrX * 2.0 - 1.0
+        val ndcY = 1.0 - scrY * 2.0
+        val depth01 = ((FAR_Z_M / (FAR_Z_M - NEAR_Z_M)) * (1.0 - NEAR_Z_M / z)).coerceIn(0.0, 1.0)
+        val ndcZ = depth01 * 2.0 - 1.0
+        return doubleArrayOf(ndcX, ndcY, ndcZ, z)
+    }
+}
+
+/**
+ * Translucent OpenGL ES 3.0 live 3D & Full-Screen AR Scan Overlay view for Fusion Capture.
  *
- * Displays:
- * - Every captured metric laser point accumulated so far (height-colored cyan -> emerald -> gold)
- *   uploaded incrementally into a pre-allocated GPU VBO via tiny 16 KB staging chunks.
- * - Live active laser stripe in bright magenta on top.
- * - Recorded photo keyframe camera ring + cyan trajectory + live yellow camera frustum.
+ * Built on [TextureView] (`isOpaque = false`) with a dedicated `EGL14` GLES 3.0 render thread so:
+ * 1. Premultiplied RGBA8888 alpha composites cleanly over the live `TextureView` camera feed
+ *    (no `SurfaceView` black-hole punch-through, and stays strictly behind HUD pills & bottom dock).
+ * 2. Switching between [ViewMode.AR_OVERLAY], [ViewMode.MINI_ORBIT], and [ViewMode.FULL_ORBIT]
+ *    resizes the EGL window surface in place without losing the 524,288-point GPU VBO.
+ * 3. In [ViewMode.AR_OVERLAY], renders the accumulated metric laser point cloud locked 1:1 onto
+ *    the real-world object using 60 Hz IMU-propagated Wide camera poses + focus-corrected `K(D)`
+ *    + Brown-Conrady lens distortion, while passing touches straight through to the viewfinder.
  */
 class FusionPreviewView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
-) : GLSurfaceView(context, attrs) {
+) : TextureView(context, attrs), TextureView.SurfaceTextureListener {
+
+    enum class ViewMode {
+        /** Compact translucent top-right 3D orbit minimap. */
+        MINI_ORBIT,
+        /** Full-viewport interactive 3D orbit/pan/zoom point cloud viewer. */
+        FULL_ORBIT,
+        /** Full-screen 100% transparent camera-locked AR scan overlay directly over the live viewfinder. */
+        AR_OVERLAY,
+    }
 
     private class PendingBatch(
         val capturedLaser: FloatArray?, // non-null only for actually recorded frames
@@ -147,12 +259,57 @@ class FusionPreviewView @JvmOverloads constructor(
     private val queue = ConcurrentLinkedQueue<PendingBatch>()
     private val totalCapturedPointsAtomic = AtomicInteger(0)
     private val totalKeyframesAtomic = AtomicInteger(0)
+    private val displayDensity = resources.displayMetrics.density.coerceAtLeast(1f)
+
+    /** Thread-safe 60 Hz IMU-propagated Wide camera pose + K(D) + dist5 + WxH provider for AR Overlay. */
+    @Volatile var arPoseProvider: ((DoubleArray, DoubleArray, IntArray) -> RigidPose?)? = null
+
+    /** Thread-safe fallback calibration snapshot (used when TagTracker owns the pose). */
+    @Volatile var arCalibrationProvider: ((DoubleArray, DoubleArray, IntArray) -> Boolean)? = null
+
+    /** Sensor rotation in degrees CW (`0`, `90`, `180`, `270`), matching `OverlayView.sensorOrientation`. */
+    @Volatile var sensorOrientation: Int = 90
+        set(value) {
+            field = value
+            requestRender()
+        }
+
+    @Volatile var viewMode: ViewMode = ViewMode.MINI_ORBIT
+        private set
+
     private val renderer = PreviewRenderer(
         queue = queue,
+        displayDensity = displayDensity,
+        getViewMode = { viewMode },
+        getSensorOrientation = { sensorOrientation },
+        getArPose = { k4, d5, wh2 -> arPoseProvider?.invoke(k4, d5, wh2) },
+        getArCalibration = { k4, d5, wh2 -> arCalibrationProvider?.invoke(k4, d5, wh2) == true },
         onCloudLost = { lostPts ->
             totalCapturedPointsAtomic.updateAndGet { cur -> (cur - lostPts).coerceAtLeast(0) }
         },
     )
+
+    // --- Dedicated EGL14 render thread state ---
+    private val renderLock = Object()
+    private val eventQueue = ArrayDeque<Runnable>()
+    private var renderThread: RenderThread? = null
+    private var paused = false
+    private var surfaceAvailable = false
+    private var renderRequested = false
+    private var sizeChanged = false
+    private var surfaceW = 1
+    private var surfaceH = 1
+    private var arTickerPosted = false
+
+    private val arFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            arTickerPosted = false
+            if (shouldRunArTicker()) {
+                requestRender()
+                postArTicker()
+            }
+        }
+    }
 
     val totalCapturedPoints: Int
         get() = totalCapturedPointsAtomic.get()
@@ -160,15 +317,139 @@ class FusionPreviewView @JvmOverloads constructor(
         get() = totalKeyframesAtomic.get()
 
     init {
-        setEGLContextClientVersion(3)
-        // Opaque RGB888 surface avoids translucent SurfaceView alpha-bleed glitches over TextureView on OneUI,
-        // while setZOrderMediaOverlay(true) keeps the card's badge & expand button rendered cleanly on top.
-        setEGLConfigChooser(8, 8, 8, 0, 16, 0)
-        holder.setFormat(PixelFormat.OPAQUE)
-        setZOrderMediaOverlay(true)
-        preserveEGLContextOnPause = true
-        setRenderer(renderer)
-        renderMode = RENDERMODE_WHEN_DIRTY
+        isOpaque = false
+        surfaceTextureListener = this
+    }
+
+    private fun shouldRunArTicker(): Boolean =
+        viewMode == ViewMode.AR_OVERLAY && !paused && surfaceAvailable && isAttachedToWindow && visibility == View.VISIBLE
+
+    private fun postArTicker() {
+        if (arTickerPosted || !shouldRunArTicker()) return
+        arTickerPosted = true
+        Choreographer.getInstance().postFrameCallback(arFrameCallback)
+    }
+
+    private fun stopArTicker() {
+        if (!arTickerPosted) return
+        arTickerPosted = false
+        Choreographer.getInstance().removeFrameCallback(arFrameCallback)
+    }
+
+    private fun syncArTickerOnUi() {
+        post {
+            if (shouldRunArTicker()) postArTicker() else stopArTicker()
+        }
+    }
+
+    fun setViewMode(mode: ViewMode) {
+        if (viewMode == mode) return
+        viewMode = mode
+        queueEvent {
+            renderer.fullscreenMode = (mode == ViewMode.FULL_ORBIT)
+        }
+        requestRender()
+        syncArTickerOnUi()
+    }
+
+    fun setFullscreenPointScale(fullscreen: Boolean) {
+        queueEvent {
+            renderer.fullscreenMode = fullscreen
+        }
+        requestRender()
+    }
+
+    fun onResume() {
+        synchronized(renderLock) {
+            paused = false
+            renderRequested = true
+            renderLock.notifyAll()
+        }
+        syncArTickerOnUi()
+    }
+
+    fun onPause() {
+        stopArTicker()
+        synchronized(renderLock) {
+            paused = true
+            renderLock.notifyAll()
+        }
+    }
+
+    fun queueEvent(r: Runnable) {
+        synchronized(renderLock) {
+            eventQueue.addLast(r)
+            renderLock.notifyAll()
+        }
+    }
+
+    fun requestRender() {
+        synchronized(renderLock) {
+            renderRequested = true
+            renderLock.notifyAll()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == View.VISIBLE) {
+            requestRender()
+            syncArTickerOnUi()
+        } else {
+            stopArTicker()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        stopArTicker()
+        super.onDetachedFromWindow()
+    }
+
+    // --- TextureView.SurfaceTextureListener ---
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        val oldThread: RenderThread?
+        synchronized(renderLock) {
+            oldThread = renderThread
+            surfaceAvailable = true
+            surfaceW = max(1, width)
+            surfaceH = max(1, height)
+            sizeChanged = true
+            renderRequested = true
+        }
+        oldThread?.requestExitAndWait()
+        val t = RenderThread(surface)
+        synchronized(renderLock) {
+            renderThread = t
+        }
+        t.start()
+        syncArTickerOnUi()
+    }
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        synchronized(renderLock) {
+            surfaceW = max(1, width)
+            surfaceH = max(1, height)
+            sizeChanged = true
+            renderRequested = true
+            renderLock.notifyAll()
+        }
+    }
+
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        stopArTicker()
+        val t: RenderThread?
+        synchronized(renderLock) {
+            surfaceAvailable = false
+            t = renderThread
+            renderThread = null
+        }
+        t?.requestExitAndWait()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        // Rendered asynchronously by RenderThread.
     }
 
     /**
@@ -206,14 +487,7 @@ class FusionPreviewView @JvmOverloads constructor(
         }
     }
 
-    fun setFullscreenPointScale(fullscreen: Boolean) {
-        queueEvent {
-            renderer.fullscreenMode = fullscreen
-            requestRender()
-        }
-    }
-
-    // --- interactive orbit / pinch zoom / pan / double-tap reset ---
+    // --- interactive orbit / pinch zoom / pan / double-tap reset (disabled in AR_OVERLAY for touch pass-through) ---
     private val taps = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDoubleTap(e: MotionEvent): Boolean {
             queueEvent { renderer.resetCamera() }
@@ -238,6 +512,8 @@ class FusionPreviewView @JvmOverloads constructor(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        // In AR Scan Overlay mode, pass all taps/drags/pinches straight through to OverlayView (3D Scan Box, AF, etc.).
+        if (viewMode == ViewMode.AR_OVERLAY) return false
         parent?.requestDisallowInterceptTouchEvent(true)
         taps.onTouchEvent(e)
         when (e.actionMasked) {
@@ -317,11 +593,162 @@ class FusionPreviewView @JvmOverloads constructor(
         return true
     }
 
+    private inner class RenderThread(private val surfaceTexture: SurfaceTexture) : Thread("es-fusion-gl") {
+        @Volatile private var exiting = false
+        private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+        fun requestExitAndWait() {
+            synchronized(renderLock) {
+                exiting = true
+                renderLock.notifyAll()
+            }
+            try {
+                join(500)
+            } catch (_: InterruptedException) {
+                currentThread().interrupt()
+            }
+        }
+
+        override fun run() {
+            if (!initEgl()) {
+                Log.e(TAG, "EGL14 init failed for FusionPreviewView")
+                return
+            }
+            try {
+                renderer.onSurfaceCreated()
+                var curW = 1
+                var curH = 1
+                while (true) {
+                    var doDraw = false
+                    var doResize = false
+                    var event: Runnable? = null
+                    synchronized(renderLock) {
+                        while (!exiting) {
+                            if (eventQueue.isNotEmpty()) {
+                                event = eventQueue.removeFirst()
+                                break
+                            }
+                            if (!paused && (renderRequested || sizeChanged)) {
+                                if (sizeChanged) {
+                                    curW = surfaceW
+                                    curH = surfaceH
+                                    sizeChanged = false
+                                    doResize = true
+                                }
+                                renderRequested = false
+                                doDraw = true
+                                break
+                            }
+                            try {
+                                renderLock.wait()
+                            } catch (_: InterruptedException) {
+                                exiting = true
+                            }
+                        }
+                        if (exiting) break
+                    }
+
+                    if (event != null) {
+                        event!!.run()
+                        continue
+                    }
+
+                    if (doResize) {
+                        renderer.onSurfaceChanged(curW, curH)
+                    }
+                    if (doDraw) {
+                        renderer.onDrawFrame()
+                        if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                            val err = EGL14.eglGetError()
+                            if (err == EGL14.EGL_CONTEXT_LOST) {
+                                Log.w(TAG, "EGL context lost — reinitializing")
+                                releaseEgl()
+                                if (!initEgl()) break
+                                renderer.onSurfaceCreated()
+                                renderer.onSurfaceChanged(curW, curH)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "RenderThread crashed", t)
+            } finally {
+                runCatching { renderer.onSurfaceDestroyed() }
+                releaseEgl()
+            }
+        }
+
+        private fun initEgl(): Boolean {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+            val version = IntArray(2)
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+            val attribList = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 16,
+                EGL14.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfig = IntArray(1)
+            if (!EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfig, 0) ||
+                numConfig[0] <= 0 || configs[0] == null
+            ) {
+                // Fallback to ES2 renderable bit if ES3 bit isn't explicitly advertised.
+                attribList[11] = EGL14.EGL_OPENGL_ES2_BIT
+                if (!EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfig, 0) ||
+                    numConfig[0] <= 0 || configs[0] == null
+                ) {
+                    return false
+                }
+            }
+            val cfg = configs[0]!!
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+            eglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay, cfg, surfaceTexture, intArrayOf(EGL14.EGL_NONE), 0,
+            )
+            if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+            return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        }
+
+        private fun releaseEgl() {
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(
+                    eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
+                )
+                if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                    eglSurface = EGL14.EGL_NO_SURFACE
+                }
+                if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    eglContext = EGL14.EGL_NO_CONTEXT
+                }
+                EGL14.eglTerminate(eglDisplay)
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+            }
+        }
+    }
+
     private class PreviewRenderer(
         private val queue: ConcurrentLinkedQueue<PendingBatch>,
+        private val displayDensity: Float,
+        private val getViewMode: () -> ViewMode,
+        private val getSensorOrientation: () -> Int,
+        private val getArPose: (DoubleArray, DoubleArray, IntArray) -> RigidPose?,
+        private val getArCalibration: (DoubleArray, DoubleArray, IntArray) -> Boolean,
         private val onCloudLost: (Int) -> Unit,
-    ) : Renderer {
+    ) {
         private var cloudProg = 0
+        private var arCloudProg = 0
         private var solidProg = 0
         private var cloudVbo = 0
         private var liveVbo = 0
@@ -329,6 +756,25 @@ class FusionPreviewView @JvmOverloads constructor(
         private var frustumVbo = 0
         private var gridVbo = 0
         private var axesVbo = 0
+
+        // Cached uniform & attribute locations for zero-overhead 60 Hz AR draws.
+        private var arLocRcw = -1
+        private var arLocTcw = -1
+        private var arLocK = -1
+        private var arLocDist4 = -1
+        private var arLocK3 = -1
+        private var arLocFrameSize = -1
+        private var arLocRotMode = -1
+        private var arLocScreenScale = -1
+        private var arLocScreenOff = -1
+        private var arLocZMin = -1
+        private var arLocZSpan = -1
+        private var arLocPtScale = -1
+        private var arLocPtMin = -1
+        private var arLocPtMax = -1
+        private var arLocAlpha = -1
+        private var arLocTintMode = -1
+        private var arLocPos = -1
 
         private val stats = FusionPreviewStats()
         private var cloudCount = 0
@@ -369,17 +815,47 @@ class FusionPreviewView @JvmOverloads constructor(
         private val view = FloatArray(16)
         private val mvp = FloatArray(16)
 
+        // Reusable scratch buffers for 60 Hz AR pose query (zero GC allocations per frame).
+        private val arK4 = DoubleArray(4)
+        private val arDist5 = DoubleArray(5)
+        private val arWH2 = IntArray(2)
+        private val arScreenFit4 = FloatArray(4)
+        private val arRcwColMajor = FloatArray(9)
+
         // Small reusable 24 KB direct staging buffer (zero per-frame direct allocations).
         private val stageFloats = 6144
         private val stageBuf = ByteBuffer.allocateDirect(stageFloats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val frustumLines = FloatArray(18 * 3) // 8 pyramid edges + 1 forward aiming ray = 18 vertices
 
-        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        fun onSurfaceCreated() {
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+            GLES30.glDepthFunc(GLES30.GL_LESS)
             GLES30.glEnable(GLES30.GL_BLEND)
-            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-            cloudProg = link(CLOUD_VS, CLOUD_FS)
-            solidProg = link(SOLID_VS, SOLID_FS)
+            // Premultiplied alpha SRC_OVER matching Android TextureView's compositor.
+            GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+
+            cloudProg = link(CLOUD_VS, CLOUD_FS, "cloud")
+            arCloudProg = link(AR_CLOUD_VS, AR_CLOUD_FS, "arCloud")
+            solidProg = link(SOLID_VS, SOLID_FS, "solid")
+
+            arLocRcw = GLES30.glGetUniformLocation(arCloudProg, "uRcw")
+            arLocTcw = GLES30.glGetUniformLocation(arCloudProg, "uTcw")
+            arLocK = GLES30.glGetUniformLocation(arCloudProg, "uK")
+            arLocDist4 = GLES30.glGetUniformLocation(arCloudProg, "uDist4")
+            arLocK3 = GLES30.glGetUniformLocation(arCloudProg, "uK3")
+            arLocFrameSize = GLES30.glGetUniformLocation(arCloudProg, "uFrameSize")
+            arLocRotMode = GLES30.glGetUniformLocation(arCloudProg, "uRotMode")
+            arLocScreenScale = GLES30.glGetUniformLocation(arCloudProg, "uScreenScale")
+            arLocScreenOff = GLES30.glGetUniformLocation(arCloudProg, "uScreenOff")
+            arLocZMin = GLES30.glGetUniformLocation(arCloudProg, "uZMin")
+            arLocZSpan = GLES30.glGetUniformLocation(arCloudProg, "uZSpan")
+            arLocPtScale = GLES30.glGetUniformLocation(arCloudProg, "uPtScale")
+            arLocPtMin = GLES30.glGetUniformLocation(arCloudProg, "uPtMin")
+            arLocPtMax = GLES30.glGetUniformLocation(arCloudProg, "uPtMax")
+            arLocAlpha = GLES30.glGetUniformLocation(arCloudProg, "uAlpha")
+            arLocTintMode = GLES30.glGetUniformLocation(arCloudProg, "uTintMode")
+            arLocPos = GLES30.glGetAttribLocation(arCloudProg, "aPos")
+
             val ids = IntArray(6)
             GLES30.glGenBuffers(6, ids, 0)
             cloudVbo = ids[0]; liveVbo = ids[1]; kfVbo = ids[2]; frustumVbo = ids[3]
@@ -418,7 +894,17 @@ class FusionPreviewView @JvmOverloads constructor(
             lastLiveCpu?.let { uploadLiveLaser(it) }
         }
 
-        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        fun onSurfaceDestroyed() {
+            val vbos = intArrayOf(cloudVbo, liveVbo, kfVbo, frustumVbo, gridVbo, axesVbo)
+            GLES30.glDeleteBuffers(vbos.size, vbos, 0)
+            if (cloudProg != 0) GLES30.glDeleteProgram(cloudProg)
+            if (arCloudProg != 0) GLES30.glDeleteProgram(arCloudProg)
+            if (solidProg != 0) GLES30.glDeleteProgram(solidProg)
+            cloudVbo = 0; liveVbo = 0; kfVbo = 0; frustumVbo = 0; gridVbo = 0; axesVbo = 0
+            cloudProg = 0; arCloudProg = 0; solidProg = 0
+        }
+
+        fun onSurfaceChanged(width: Int, height: Int) {
             viewW = max(1, width); viewH = max(1, height)
             GLES30.glViewport(0, 0, viewW, viewH)
         }
@@ -538,13 +1024,10 @@ class FusionPreviewView @JvmOverloads constructor(
 
             val axisLen = step * 2.0f
             var ao = 0
-            // +X (red)
             axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
             axesLines[ao++] = cx0 + axisLen; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
-            // +Y (green)
             axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
             axesLines[ao++] = cx0; axesLines[ao++] = cy0 + axisLen; axesLines[ao++] = fz + 0.001f
-            // +Z (blue)
             axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f
             axesLines[ao++] = cx0; axesLines[ao++] = cy0; axesLines[ao++] = fz + 0.001f + axisLen
             stageBuf.clear()
@@ -596,7 +1079,6 @@ class FusionPreviewView @JvmOverloads constructor(
 
             if ((anyAdded || (latestPose != null && cloudCount == 0)) && !userMoved) {
                 val f = stats.computeFraming()
-                // Smoothly ease camera target/radius so auto-framing never jumps abruptly.
                 val alpha = if (cloudCount < 400) 0.35f else 0.12f
                 centreX += (f[0] - centreX) * alpha
                 centreY += (f[1] - centreY) * alpha
@@ -658,14 +1140,104 @@ class FusionPreviewView @JvmOverloads constructor(
             seg(cx, cy, cz, br[0], br[1], br[2])
             seg(cx, cy, cz, bl[0], bl[1], bl[2])
             segD(tl, tr); segD(tr, br); segD(br, bl); segD(bl, tl)
-            // Forward viewing direction ray so idle VIO minimap clearly shows where the camera points.
             val aim = pose.cameraToWorld(0.0, 0.0, (s * 4.2f).toDouble())
             seg(cx, cy, cz, aim[0], aim[1], aim[2])
         }
 
-        override fun onDrawFrame(gl: GL10?) {
+        fun onDrawFrame() {
             drainQueue()
-            GLES30.glClearColor(0.045f, 0.06f, 0.095f, 1.0f)
+            if (getViewMode() == ViewMode.AR_OVERLAY) {
+                drawArOverlayFrame()
+            } else {
+                drawOrbitFrame()
+            }
+        }
+
+        private fun drawArOverlayFrame() {
+            // 100% transparent clear so the real-world camera TextureView shines cleanly through.
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+            if (arCloudProg == 0 || arLocPos < 0) return
+            if (cloudCount <= 0 && liveCount <= 0) return
+
+            // Query 60 Hz IMU-propagated Wide pose matched to live TextureView timestamp;
+            // fall back cleanly to TagTracker/last pushFrame pose + latest K(D) snapshot.
+            val pose: RigidPose = getArPose(arK4, arDist5, arWH2) ?: run {
+                val p = lastPoseCpu ?: return
+                if (!getArCalibration(arK4, arDist5, arWH2)) return
+                p
+            }
+            val fw = arWH2[0]
+            val fh = arWH2[1]
+            if (fw <= 0 || fh <= 0 || arK4[0] <= 10.0) return
+
+            val rot = ((getSensorOrientation() % 360) + 360) % 360
+            val rotMode = when (rot) {
+                90 -> 1
+                180 -> 2
+                270 -> 3
+                else -> 0
+            }
+            FusionArProjection.computeScreenFit(viewW, viewH, fw, fh, rot, arScreenFit4)
+
+            // Pack row-major RigidPose.r into column-major GLSL mat3 (`uRcw * aPos`).
+            val r = pose.r
+            arRcwColMajor[0] = r[0].toFloat(); arRcwColMajor[1] = r[3].toFloat(); arRcwColMajor[2] = r[6].toFloat()
+            arRcwColMajor[3] = r[1].toFloat(); arRcwColMajor[4] = r[4].toFloat(); arRcwColMajor[5] = r[7].toFloat()
+            arRcwColMajor[6] = r[2].toFloat(); arRcwColMajor[7] = r[5].toFloat(); arRcwColMajor[8] = r[8].toFloat()
+
+            GLES30.glUseProgram(arCloudProg)
+            GLES30.glUniformMatrix3fv(arLocRcw, 1, false, arRcwColMajor, 0)
+            GLES30.glUniform3f(arLocTcw, pose.t[0].toFloat(), pose.t[1].toFloat(), pose.t[2].toFloat())
+            GLES30.glUniform4f(
+                arLocK,
+                arK4[0].toFloat(), arK4[1].toFloat(), arK4[2].toFloat(), arK4[3].toFloat(),
+            )
+            GLES30.glUniform4f(
+                arLocDist4,
+                arDist5[0].toFloat(), arDist5[1].toFloat(), arDist5[2].toFloat(), arDist5[3].toFloat(),
+            )
+            GLES30.glUniform1f(arLocK3, arDist5[4].toFloat())
+            GLES30.glUniform2f(arLocFrameSize, fw.toFloat(), fh.toFloat())
+            GLES30.glUniform1i(arLocRotMode, rotMode)
+            GLES30.glUniform2f(arLocScreenScale, arScreenFit4[0], arScreenFit4[1])
+            GLES30.glUniform2f(arLocScreenOff, arScreenFit4[2], arScreenFit4[3])
+
+            val zLo = if (stats.minZ.isFinite()) stats.minZ else -0.2f
+            val zHi = if (stats.maxZ.isFinite() && stats.maxZ > zLo + 0.01f) stats.maxZ else zLo + 0.2f
+            GLES30.glUniform1f(arLocZMin, zLo)
+            GLES30.glUniform1f(arLocZSpan, zHi - zLo)
+
+            GLES30.glEnableVertexAttribArray(arLocPos)
+            if (cloudCount > 0) {
+                // Accumulated metric laser scan painted translucently over the real object (~1.1-3.2 dp).
+                GLES30.glUniform1f(arLocPtScale, 0.58f * displayDensity)
+                GLES30.glUniform1f(arLocPtMin, max(2.2f, 0.95f * displayDensity))
+                GLES30.glUniform1f(arLocPtMax, 3.4f * displayDensity)
+                GLES30.glUniform1f(arLocAlpha, 0.64f)
+                GLES30.glUniform1i(arLocTintMode, 0)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
+                GLES30.glVertexAttribPointer(arLocPos, 3, GLES30.GL_FLOAT, false, 12, 0)
+                GLES30.glDrawArrays(GLES30.GL_POINTS, 0, cloudCount)
+            } else if (liveCount > 0) {
+                // Before recording starts, show the live 3D-triangulated beam softly locked in AR space.
+                GLES30.glUniform1f(arLocPtScale, 0.72f * displayDensity)
+                GLES30.glUniform1f(arLocPtMin, max(2.6f, 1.1f * displayDensity))
+                GLES30.glUniform1f(arLocPtMax, 3.8f * displayDensity)
+                GLES30.glUniform1f(arLocAlpha, 0.48f)
+                GLES30.glUniform1i(arLocTintMode, 1)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, liveVbo)
+                GLES30.glVertexAttribPointer(arLocPos, 3, GLES30.GL_FLOAT, false, 12, 0)
+                GLES30.glDrawArrays(GLES30.GL_POINTS, 0, liveCount)
+            }
+            GLES30.glDisableVertexAttribArray(arLocPos)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
+
+        private fun drawOrbitFrame() {
+            val isFull = fullscreenMode || getViewMode() == ViewMode.FULL_ORBIT
+            val bgAlpha = if (isFull) 0.90f else 0.44f
+            GLES30.glClearColor(0.045f * bgAlpha, 0.06f * bgAlpha, 0.095f * bgAlpha, bgAlpha)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
             val aspect = viewW.toFloat() / viewH.toFloat()
@@ -721,7 +1293,7 @@ class FusionPreviewView @JvmOverloads constructor(
                 val zHi = if (stats.maxZ.isFinite() && stats.maxZ > zLo + 0.01f) stats.maxZ else zLo + 0.2f
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uZMin"), zLo)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uZSpan"), zHi - zLo)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uPtSize"), if (fullscreenMode) 4.6f else 3.2f)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(cloudProg, "uPtSize"), if (isFull) 4.6f else 3.2f)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, cloudVbo)
                 val aPos = GLES30.glGetAttribLocation(cloudProg, "aPos")
                 GLES30.glEnableVertexAttribArray(aPos)
@@ -745,7 +1317,7 @@ class FusionPreviewView @JvmOverloads constructor(
                     GLES30.glDrawArrays(GLES30.GL_LINE_STRIP, 0, kfCount)
                 }
                 GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 0.35f, 0.85f, 1.0f, 0.95f)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uPtSize"), if (fullscreenMode) 7.5f else 5.5f)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uPtSize"), if (isFull) 7.5f else 5.5f)
                 GLES30.glDrawArrays(GLES30.GL_POINTS, 0, kfCount)
                 GLES30.glDisableVertexAttribArray(aPos)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
@@ -774,7 +1346,7 @@ class FusionPreviewView @JvmOverloads constructor(
                 GLES30.glUseProgram(solidProg)
                 GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(solidProg, "uMvp"), 1, false, mvp, 0)
                 GLES30.glUniform4f(GLES30.glGetUniformLocation(solidProg, "uColor"), 1.0f, 0.18f, 0.58f, 1.0f)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uPtSize"), if (fullscreenMode) 7.5f else 5.5f)
+                GLES30.glUniform1f(GLES30.glGetUniformLocation(solidProg, "uPtSize"), if (isFull) 7.5f else 5.5f)
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, liveVbo)
                 val aPos = GLES30.glGetAttribLocation(solidProg, "aPos")
                 GLES30.glEnableVertexAttribArray(aPos)
@@ -787,27 +1359,39 @@ class FusionPreviewView @JvmOverloads constructor(
             }
         }
 
-        private fun link(vs: String, fs: String): Int {
-            val v = compile(GLES30.GL_VERTEX_SHADER, vs)
-            val f = compile(GLES30.GL_FRAGMENT_SHADER, fs)
+        private fun link(vs: String, fs: String, name: String): Int {
+            val v = compile(GLES30.GL_VERTEX_SHADER, vs, "$name.vs")
+            val f = compile(GLES30.GL_FRAGMENT_SHADER, fs, "$name.fs")
             val p = GLES30.glCreateProgram()
             GLES30.glAttachShader(p, v)
             GLES30.glAttachShader(p, f)
             GLES30.glLinkProgram(p)
+            val status = IntArray(1)
+            GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e(TAG, "Shader link failed ($name): ${GLES30.glGetProgramInfoLog(p)}")
+            }
             GLES30.glDeleteShader(v)
             GLES30.glDeleteShader(f)
             return p
         }
 
-        private fun compile(type: Int, src: String): Int {
+        private fun compile(type: Int, src: String, name: String): Int {
             val s = GLES30.glCreateShader(type)
             GLES30.glShaderSource(s, src)
             GLES30.glCompileShader(s)
+            val status = IntArray(1)
+            GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e(TAG, "Shader compile failed ($name): ${GLES30.glGetShaderInfoLog(s)}")
+            }
             return s
         }
     }
 
     companion object {
+        private const val TAG = "FusionPreviewView"
+        private const val EGL_OPENGL_ES3_BIT = 0x0040
         private const val MAX_CLOUD_PTS = 524_288
         private const val MAX_KF_PTS = 8_192
 
@@ -836,7 +1420,100 @@ class FusionPreviewView @JvmOverloads constructor(
                 vec3 mid = vec3(0.18, 0.90, 0.58);
                 vec3 hi = vec3(0.98, 0.84, 0.28);
                 vec3 col = vHeight < 0.5 ? mix(lo, mid, vHeight * 2.0) : mix(mid, hi, (vHeight - 0.5) * 2.0);
-                fragColor = vec4(col, 0.95);
+                float a = 0.95;
+                fragColor = vec4(col * a, a);
+            }
+        """
+
+        private const val AR_CLOUD_VS = """#version 300 es
+            uniform mat3 uRcw;
+            uniform vec3 uTcw;
+            uniform vec4 uK;
+            uniform vec4 uDist4;
+            uniform float uK3;
+            uniform vec2 uFrameSize;
+            uniform int uRotMode;
+            uniform vec2 uScreenScale;
+            uniform vec2 uScreenOff;
+            uniform float uZMin;
+            uniform float uZSpan;
+            uniform float uPtScale;
+            uniform float uPtMin;
+            uniform float uPtMax;
+            in vec3 aPos;
+            out float vHeight;
+            void main() {
+                vec3 pc = uRcw * aPos + uTcw;
+                if (pc.z < 0.05 || pc.z > 4.0) {
+                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                    gl_PointSize = 0.0;
+                    vHeight = 0.0;
+                    return;
+                }
+                float x = pc.x / pc.z;
+                float y = pc.y / pc.z;
+                float r2 = x * x + y * y;
+                if (r2 > 4.0) {
+                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                    gl_PointSize = 0.0;
+                    vHeight = 0.0;
+                    return;
+                }
+                float rad = 1.0 + r2 * (uDist4.x + r2 * (uDist4.y + r2 * uK3));
+                float xd = x * rad + 2.0 * uDist4.z * x * y + uDist4.w * (r2 + 2.0 * x * x);
+                float yd = y * rad + uDist4.z * (r2 + 2.0 * y * y) + 2.0 * uDist4.w * x * y;
+                float su = (uK.x * xd + uK.z) / uFrameSize.x;
+                float sv = (uK.y * yd + uK.w) / uFrameSize.y;
+                if (su < -0.05 || su > 1.05 || sv < -0.05 || sv > 1.05) {
+                    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                    gl_PointSize = 0.0;
+                    vHeight = 0.0;
+                    return;
+                }
+                float rx = su;
+                float ry = sv;
+                if (uRotMode == 1) {
+                    rx = 1.0 - sv;
+                    ry = su;
+                } else if (uRotMode == 2) {
+                    rx = 1.0 - su;
+                    ry = 1.0 - sv;
+                } else if (uRotMode == 3) {
+                    rx = sv;
+                    ry = 1.0 - su;
+                }
+                vec2 scr = uScreenOff + vec2(rx, ry) * uScreenScale;
+                float ndcX = scr.x * 2.0 - 1.0;
+                float ndcY = 1.0 - scr.y * 2.0;
+                float depth01 = clamp((4.0 / 3.95) * (1.0 - 0.05 / pc.z), 0.0, 1.0);
+                gl_Position = vec4(ndcX, ndcY, depth01 * 2.0 - 1.0, 1.0);
+                gl_PointSize = clamp(uPtScale / max(pc.z, 0.12), uPtMin, uPtMax);
+                vHeight = clamp((aPos.z - uZMin) / max(uZSpan, 0.02), 0.0, 1.0);
+            }
+        """
+
+        private const val AR_CLOUD_FS = """#version 300 es
+            precision mediump float;
+            uniform float uAlpha;
+            uniform int uTintMode;
+            in float vHeight;
+            out vec4 fragColor;
+            void main() {
+                vec2 p = gl_PointCoord - vec2(0.5);
+                float r2 = dot(p, p);
+                if (r2 > 0.25) discard;
+                float edge = 1.0 - smoothstep(0.16, 0.25, r2);
+                vec3 col;
+                if (uTintMode == 1) {
+                    col = vec3(0.22, 0.95, 0.78);
+                } else {
+                    vec3 lo = vec3(0.10, 0.80, 0.98);
+                    vec3 mid = vec3(0.22, 0.96, 0.64);
+                    vec3 hi = vec3(1.00, 0.86, 0.30);
+                    col = vHeight < 0.5 ? mix(lo, mid, vHeight * 2.0) : mix(mid, hi, (vHeight - 0.5) * 2.0);
+                }
+                float a = uAlpha * edge;
+                fragColor = vec4(col * a, a);
             }
         """
 
@@ -855,7 +1532,7 @@ class FusionPreviewView @JvmOverloads constructor(
             uniform vec4 uColor;
             out vec4 fragColor;
             void main() {
-                fragColor = uColor;
+                fragColor = vec4(uColor.rgb * uColor.a, uColor.a);
             }
         """
     }

@@ -359,4 +359,31 @@ class LaserAfSpotTrackerTest {
         assertFalse(tracker.hudState.holdingJump)
         assertTrue("Expected smooth glide farther after 2.0 s hold, got $moved", moved in 3.2f..3.9f)
     }
+
+    @Test
+    fun reportsLaserLossDurationAndClampedRangeExplicitly() {
+        val tracker = LaserAfSpotTracker()
+        // Never seen laser yet -> laserLostMs is MAX_VALUE and hasFocus is false.
+        assertTrue(tracker.update(null, nowMs = 1000L).isNaN())
+        assertFalse(tracker.hudState.hasFocus)
+        assertFalse(tracker.hudState.hasLaser)
+        assertEquals(Long.MAX_VALUE, tracker.hudState.laserLostMs)
+
+        // Laser reading outside calibrated K(D) clamp -> flagged explicitly as clampedRange.
+        val tooClose = LaserAfSpotTracker.SpotReading(
+            diopters = 7.0f, distanceM = 0.143f, pointCount = 18,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.OBJECT_BREAK,
+        )
+        val clampedD = tracker.update(tooClose, nowMs = 2000L) { it.coerceIn(1.5, 5.5) }
+        assertEquals(5.5f, clampedD, 0.01f)
+        assertTrue(tracker.hudState.clampedRange)
+        assertEquals(14, tracker.hudState.rawCm)
+        assertEquals(18, tracker.hudState.focusCm)
+        assertEquals(0L, tracker.hudState.laserLostMs)
+
+        // Drop laser for 1600 ms -> laserLostMs crosses LASER_LOST_WARN_MS so UI alerts user.
+        tracker.update(null, nowMs = 3600L)
+        assertFalse(tracker.hudState.hasLaser)
+        assertTrue(tracker.hudState.laserLostMs >= LaserAfSpotTracker.LASER_LOST_WARN_MS)
+    }
 }

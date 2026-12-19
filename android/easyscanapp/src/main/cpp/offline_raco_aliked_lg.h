@@ -6,17 +6,19 @@
 
 namespace supervins {
 
-/// Dedicated offline unquantized FP16 feature extraction & matching engine for
-/// Pre-Scan BA Lock and Post-Scan Global BA:
-///   - High-res 640x480 FP16 RaCo (1024-2048 keypoints + full-res 2x2 Cholesky covariance)
-///   - Full FP16 ALIKED-n16 (128-D L2-normalized deformable descriptors)
-///   - Full 9-layer FP16 LightGlue+ (`raco_aliked_lightglue.pth`, K=1024)
+/// Dedicated offline high-resolution FP32/FP16 feature extraction & matching engine for
+/// Post-Scan Global 6-DoF BA:
+///   - High-res 896x672 (or 640x480) RaCo (1024-2048 keypoints + full-res 2x2 Cholesky covariance)
+///   - Full ALIKED-n16 (128-D L2-normalized deformable descriptors)
+///   - Full 9-layer LightGlue+ (`raco_aliked_lightglue.pth`, K=1024)
 ///   - Isolated private CPU `xfeat_desc` 64-D sampler for Pre-Scan BA anchor relocalization
 ///
-/// Completely decoupled from live 30 Hz VIO (`raco_tflite.cpp`, `sp_tflite.cpp`, `lg_tflite.cpp`):
+/// Completely decoupled from live 30 Hz VIO (`raco_tflite.cpp`, `sp_tflite.cpp`, `lg_tflite.cpp`)
+/// and Pre-Scan BA:
 /// - Zero shared mutexes, zero shared interpreters, zero live-VIO startup overhead.
-/// - Runs on Adreno 740 QNN GPU FP16 first (with QNN HTP FP16 -> CPU XNNPACK cascade) so
-///   live 30 Hz VIO's Hexagon HTP NPU stays 100% contention-free during Pre-Scan BA Lock.
+/// - Post-Scan Global BA runs at full FP32 compute on Adreno 740 (`QNN-GPU-FP32`, with
+///   `QNN-HTP-FP16 -> QNN-GPU-FP16 -> CPU-XNNPACK` fallback) and maps extracted keypoints &
+///   anisotropic covariances cleanly into canonical 640x480 coordinates.
 class OfflineRacoAlikedLg {
  public:
   static constexpr int kImgW = 640;
@@ -36,10 +38,14 @@ class OfflineRacoAlikedLg {
 
   bool isConfigured() const;
 
-  /// Lazy-load FP16 RaCo + ALIKED + LightGlue+ models (idempotent, thread-safe).
-  /// `preferHtpFirst=false` (Pre-Scan BA while live 30 Hz VIO owns HTP): QNN-GPU-FP16 -> QNN-HTP-FP16 -> CPU.
-  /// `preferHtpFirst=true`  (Post-Scan Global BA after VIO pauses):     QNN-HTP-FP16 -> QNN-GPU-FP16 -> CPU.
-  bool ensureLoaded(bool preferHtpFirst = false);
+  /// Lazy-load RaCo + ALIKED + LightGlue+ models (idempotent, thread-safe).
+  /// `preferGpuFp32=true`  (Post-Scan Global BA): QNN-GPU-FP32 -> QNN-HTP-FP16 -> QNN-GPU-FP16 -> CPU-XNNPACK.
+  /// `preferGpuFp32=false` (fast FP16 mode):      QNN-GPU-FP16 -> QNN-HTP-FP16 -> CPU-XNNPACK.
+  bool ensureLoaded(bool preferGpuFp32 = true);
+
+  /// Active model extraction resolution (e.g. 896x672), read dynamically from the loaded RaCo tensor.
+  int extractWidth() const;
+  int extractHeight() const;
 
   /// Release all offline TFLite interpreters and delegates to free RAM/VRAM.
   void release();
@@ -113,6 +119,8 @@ inline void OfflineRacoAlikedLg::configure(
     const std::string&, const std::string&, const std::string&, const std::string&, const std::string&) {}
 inline bool OfflineRacoAlikedLg::isConfigured() const { return false; }
 inline bool OfflineRacoAlikedLg::ensureLoaded(bool) { return false; }
+inline int OfflineRacoAlikedLg::extractWidth() const { return kImgW; }
+inline int OfflineRacoAlikedLg::extractHeight() const { return kImgH; }
 inline void OfflineRacoAlikedLg::release() {}
 inline bool OfflineRacoAlikedLg::extractKeyframe(
     const uint8_t*, int, int, int, std::vector<float>&, std::vector<float>&, std::vector<float>&, int&) {

@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.6.11] - 2026-12-19
+
+### Added
+- **GPU FP32 `896×672` Offline 6-DoF Global BA Stack (`offline_raco_aliked_lg.cpp/.h`, `raco_offline_fp16.tflite`, `aliked_desc_fp16.tflite`)**:
+  - Upgraded post-scan offline feature extraction to **FP32 `896×672` `RaCo` + `ALIKED`** on GPU (keeping `FP64` BA math and lightweight live/pre-scan VIO untouched) with `2,048` keypoints and expanded LightGlue+ pair coverage (`24` neighbors, `1,200` max pairs).
+- **Translucent Full-Screen AR Scan Overlay & Thumb-Reach Bottom Controls (`FusionPreviewView.kt`, `MainActivity.kt`, `activity_main.xml`, `bg_autobox_pill.xml`, `ic_3d_box_mask.xml`)**:
+  - Added a toggleable full-screen translucent **AR Scan Overlay** projecting scanned laser lines directly over the live camera viewfinder alongside the translucent top VIO minimap/telemetry pill, single-tap **3D Box** auto-mask pill, and bottom-anchored primary capture controls for 3D-printed jig ergonomics.
+- **Scan Finished Banner + One-Tap Open Cloud (`MainActivity.kt`, `activity_main.xml`, `bg_done_card.xml`, `strings.xml`)**:
+  - Shows a clear obsidian **"Scan finished processing"** card with an **Open Cloud** button (plus dismiss) as soon as post-scan BA/P2Pl export completes, opening the newly exported `.ply`/`.splat` directly in CloudView/PocketSplat.
+
+### Fixed
+- **Post-Scan Global BA & Cross-Sweep P2Pl Accuracy Fixes (`offline_global_raco_ba.h`, `laser_post_ba_refiner.h`, `vio_loop_closure.h`, `vio_jni.cpp`, `VioLoopTrajectoryPolisher.kt`, `VioRunner.kt`, `LaserOnlyExporter.kt`)**:
+  - Fixed OpenCV TFLite/QNN FP32 `896×672` GPU delegate fallback and exact keyframe coordinate scaling, plus unified Wide-to-UW laser depth matching.
+  - Wired **post-ZNCC full-scan laser depth re-matching** (`+45.7%` laser depth factors: `30,582 → 44,546` on session `20261211-211846`), exact **IRLS Huber `1/|r|`** weighting for laser-depth & 2D prior residuals, true **Levenberg-Marquardt damping** & `δ` step-acceptance in Cross-Sweep P2Pl, **honest neutral surfel gating** (preventing overfit residual collapse), **3-DoF rotation-only ZNCC/pre-BA interpolation** fixes, and consistent Wide intrinsics/timestamp coupling across BA and P2Pl.
+- **Live Laser Autofocus Default & Tab-Switch VIO Reset (`AppSettings.kt`, `CameraController.kt`, `LaserAfSpotTracker.kt`, `MainActivity.kt`)**:
+  - Restored **Live Laser Autofocus** as the default focus mode with explicit user-visible failure alerts (never silently falling back to locked focus), and cleanly stops VIO when switching between tabs so long-running drift never leaks into a new capture.
+
+## [1.6.5] - 2026-12-18
+
+### Added
+- **Obsidian UI Redesign, Launcher Icon & Calibration Quality Rating (`MainActivity.kt`, `SettingsActivity.kt`, `CalibrationActivity.kt`, `SplatLibraryActivity.kt`, `PipelineActivity.kt`, `themes.xml`)**:
+  - Redesigned live HUD, Settings, Calibration, and Library screens with cohesive obsidian styling, adaptive launcher icon, non-limiting thermal/FPS/loop-closure status telemetry, and quantitative intrinsics/stereo calibration quality ratings.
+
 ## [1.5.97] - 2026-12-17
 
 ### Added

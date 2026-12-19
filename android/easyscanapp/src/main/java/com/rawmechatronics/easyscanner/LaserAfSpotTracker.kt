@@ -63,6 +63,12 @@ class LaserAfSpotTracker(
         val spanU1: Float = Float.NaN,
         val spanV1: Float = Float.NaN,
         val objectPointCount: Int = 0,
+        /** Milliseconds elapsed since the last valid 3D laser reading (`0` while live, `Long.MAX_VALUE` if never seen). */
+        val laserLostMs: Long = Long.MAX_VALUE,
+        /** True when the raw laser diopter exceeded the calibrated K(D) or hardware focus range and was clamped. */
+        val clampedRange: Boolean = false,
+        /** Unclamped raw laser distance in cm (0 when unknown). */
+        val rawCm: Int = 0,
     )
 
     @Volatile
@@ -73,6 +79,7 @@ class LaserAfSpotTracker(
     private var smoothedD: Double = Double.NaN
     private var pendingJumpD: Double = Double.NaN
     private var pendingJumpStartMs: Long = 0L
+    private var lastLaserSeenMs: Long = 0L
 
     /** Latest tracked focus diopters (`Double.NaN` before initial lock), used for cluster continuity. */
     val currentDiopters: Double
@@ -82,6 +89,7 @@ class LaserAfSpotTracker(
         smoothedD = Double.NaN
         pendingJumpD = Double.NaN
         pendingJumpStartMs = 0L
+        lastLaserSeenMs = 0L
         hudState = HudState()
     }
 
@@ -101,6 +109,7 @@ class LaserAfSpotTracker(
             pendingJumpD = Double.NaN
             pendingJumpStartMs = 0L
             val hasCur = smoothedD.isFinite() && smoothedD > 0.15
+            val lostMs = if (lastLaserSeenMs > 0L) (nowMs - lastLaserSeenMs).coerceAtLeast(0L) else Long.MAX_VALUE
             hudState = HudState(
                 hasFocus = hasCur,
                 hasLaser = false,
@@ -109,14 +118,21 @@ class LaserAfSpotTracker(
                 jumpProgress = 0f,
                 focusCm = if (hasCur) (100.0 / smoothedD).roundToInt() else 0,
                 pendingCm = 0,
+                laserLostMs = lostMs,
+                clampedRange = false,
+                rawCm = 0,
             )
             return if (hasCur) smoothedD.toFloat() else Float.NaN
         }
 
-        val targetD = clampDiopters(reading.diopters.toDouble())
+        val rawD = reading.diopters.toDouble()
+        val targetD = clampDiopters(rawD)
         if (!targetD.isFinite() || targetD <= 0.15) {
             return if (smoothedD.isFinite()) smoothedD.toFloat() else Float.NaN
         }
+        lastLaserSeenMs = nowMs
+        val isClamped = abs(targetD - rawD) > 0.25
+        val rawCmVal = (100.0 / rawD).roundToInt()
 
         // First acquisition locks immediately so the lens is sharp right away.
         if (!smoothedD.isFinite()) {
@@ -138,6 +154,9 @@ class LaserAfSpotTracker(
                 spanU1 = reading.spanU1,
                 spanV1 = reading.spanV1,
                 objectPointCount = reading.pointCount,
+                laserLostMs = 0L,
+                clampedRange = isClamped,
+                rawCm = rawCmVal,
             )
             return smoothedD.toFloat()
         }
@@ -176,6 +195,9 @@ class LaserAfSpotTracker(
                     spanU1 = reading.spanU1,
                     spanV1 = reading.spanV1,
                     objectPointCount = reading.pointCount,
+                    laserLostMs = 0L,
+                    clampedRange = isClamped,
+                    rawCm = rawCmVal,
                 )
                 return smoothedD.toFloat()
             }
@@ -207,11 +229,16 @@ class LaserAfSpotTracker(
             spanU1 = reading.spanU1,
             spanV1 = reading.spanV1,
             objectPointCount = reading.pointCount,
+            laserLostMs = 0L,
+            clampedRange = isClamped,
+            rawCm = rawCmVal,
         )
         return smoothedD.toFloat()
     }
 
     companion object {
+        /** Elapsed time without a valid 3D laser reading before warning the user that Laser AF lost tracking. */
+        const val LASER_LOST_WARN_MS = 1500L
         /** Diopter drop threshold for a distant jump (e.g. 25 cm / 4.0 D -> 28.5+ cm / <= 3.55 D). */
         const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.45
         /** Diopter rise threshold for a large near jump (e.g. 50 cm / 2.0 D -> 34 cm / 2.9 D). */

@@ -2,72 +2,58 @@
 
 An all-in-one, **100% on-device Android 3D scanner** combining **board-free handheld laser-line
 scanning** (Vulkan GPU stripe extraction + live Ultrawide epipolar & 2D cross-glare rejection),
-**SuperVINS Stereo-VIO** (RaCo-C NPU frontend + Fast Schur-LM backend), offline **FP16 6-DoF
-Global Bundle Adjustment** (`RaCo-FP16 + ALIKED-FP16 + LightGlue+-FP16` on Hexagon HTP with
-`960×720` ZNCC photometric patch refinement & laser-depth factors) + **Cross-Sweep Laser
-Point-to-Plane alignment**, **Pre-Scan 6-DoF BA Anchor Lock**, **2-Angle FastSAM-S 3D Scan Box**,
-unified **Laser + HD Photo Fusion** (Parallax SfM + PoseLib + DiffMVS), **Cross3DGS Vulkan 3D
-Gaussian Splatting**, native **PocketSplat Vulkan** viewing, **USB-OTG Arduino Nano laser
-switching**, and direct **Screened Poisson binary STL / PLY export**.
+**SuperVINS Stereo-VIO** (RaCo-C NPU frontend + Fast Schur-LM backend), offline **FP32 `896×672`
+6-DoF Global Bundle Adjustment** (`RaCo-FP32 + ALIKED-FP32 + LightGlue+-FP16` with `960×720` GPU
+ZNCC photometric patch refinement & post-ZNCC full-scan laser-depth factors) + **Honest LM
+Cross-Sweep Laser Point-to-Plane alignment**, **Pre-Scan 6-DoF BA Anchor Lock**, **2-Angle
+FastSAM-S 3D Scan Box**, translucent **AR Scan Overlay**, **Live Laser Autofocus**, unified
+**Laser + HD Photo Fusion** (Parallax SfM + PoseLib + DiffMVS), **Cross3DGS Vulkan 3D Gaussian
+Splatting**, native **PocketSplat Vulkan** viewing, **USB-OTG Arduino Nano laser switching**, and
+direct **Screened Poisson binary STL / PLY export**.
 
 Forked from [RawMechatronicsOrg/EasyScanner](https://github.com/RawMechatronicsOrg/EasyScanner)
 (`v0.3.1`) and expanded with the full standalone scanning, NPU depth, and Gaussian Splatting stack
 originally developed alongside [TrioSlicer](https://github.com/tomppi/trioslicer).
 
-## Current Scan Quality (`v1.5.97` Showcase)
+## Current Scan Quality (`v1.6.11` Showcase)
 
-![EasyScanner v1.5.97 board-free handheld laser + FP16 Global BA & Cross-Sweep P2Pl scan](docs/images/scan_showcase_v1597.png)
+![EasyScanner v1.6.11 board-free handheld laser + FP32 896x672 Global BA and Honest LM P2Pl scan](docs/images/scan_showcase_v1611.png)
 
 **100% on-device, board-free handheld laser scan** captured on a Samsung Galaxy Z Fold5
-(session `20261217-230317`) on a challenging **glossy printed puzzle-box lid** with **no printed
-ChArUco board** — using board-free VIO-surface `AutoLaserPlane` calibration, 30 fps Vulkan GPU
-`1920×1440` laser extraction with live 2D cross-glare & Ultrawide stereo epipolar gating, Pre-Scan
-6-DoF BA Lock (`1,865` frozen landmarks), offline **FP16 `RaCo + ALIKED + LightGlue+` 6-DoF Global
-BA** (with `960×720` GPU ZNCC patches & laser-depth factors), and **2-Stage Cross-Sweep Laser
-Point-to-Plane** trajectory alignment:
+(session `20261211-211846`) with **no printed ChArUco board** — using board-free VIO-surface
+`AutoLaserPlane` calibration, 30 fps Vulkan GPU laser extraction, offline **GPU FP32 `896×672`
+`RaCo + ALIKED + LightGlue+` 6-DoF Global BA** (with `960×720` GPU ZNCC patches, post-ZNCC
+full-scan laser-depth coupling, and fixed Huber/damping math), and **2-Stage Cross-Sweep Laser
+Point-to-Plane** alignment with honest LM damping and neutral surfel gating.
 
-| Metric | Measured (`20261217-230317`) | Ground Truth / Notes |
+> **Target note**: The scanned object is a nominal **`36.0 × 36.0 × 79.0 mm`** thin open-top
+> cardboard box. Because the cardboard is thin and open at the top, its physical walls are not
+> perfectly straight or square (leaning `1.4°–4.6°` and slightly squeezed/bowed by `~2 mm`), which
+> is faithfully captured in the cross-sections above without artificial smoothing.
+
+| Metric | Measured (`20261211-211846`, `v1.6.11`) | Ground Truth / Notes |
 |---|---:|---|
-| **Target Object** | `34.5 × 36.4 mm` (base) / `33.7 × 35.4 mm` (full) | `36.0 × 36.0 × 79.0 mm` open-lid cardboard box |
-| **Box Height** | **`78.8 mm`** (`p95`) | `79.0 mm` rim (+ splayed open lid flaps cleanly resolved above) |
-| **Box Wall Crispness (MAD)** | **`0.31 mm`** base · **`0.31 mm`** mid · **`0.46 mm`** full | `0.16–0.43 mm` per wall — **2× crisper** than `v1.5.0`, zero loop seam |
-| **Glossy Tabletop MAD** | **`0.93 mm`** (`886,644` tabletop pts) | Single crisp plane on glossy lid + vertical lid walls intact |
-| **Point Cloud & Orbit** | **`1,602,401` raw points** (`3,242` sweeps, `108.9 s`, `3.29 m`) | `140` VIO loops, **`0` jumps `> 10 mm`** (`0.68 mm` median step) |
-| **FP16 6-DoF Global BA** | **`3.95 → 1.32 px`** RMS (`7,592` 3D tracks, `12,685` laser terms) | `191` KFs (`118` pre-scan anchors), **`1.0037`** scale ratio |
-| **Cross-Sweep Laser P2Pl** | **`0.94 → 0.14 mm`** median residual (`8.3 s`) | `24,744 / 13,462` surfel pairs across `313` spline knots |
-| **Board-Free `AutoLaserPlane`** | `B = 48.5 mm` · `Yaw = -0.77°` · `Roll = +0.31°` | Fold5 15 mm mount (`hardware/fold5_laser_mount/`), no board |
-
-### Glossy-Surface Reflections & Optional Cleanup
-
-![Default Raw Export vs Optional Clean Reflections comparison](docs/images/scan_reflection_clean_v1597.png)
-
-Scanning directly on a glossy surface or sharp cardboard corners naturally produces secondary laser
-reflections (corner glare streaks and virtual mirror ghosts beneath a shiny lid). Live **2D
-ray-extrapolated `+`/`T`-cross rejection** and **Ultrawide stereo laser-plane gating** suppress
-vertical glare spikes during capture, while **default exports intentionally keep 100% of raw laser
-points** so sparse or recessed faces are never thinned automatically.
-
-When a glossy scan needs cleanup afterwards, tap **Clean Reflections** on the scan or session in
-**Scans & Splats** to run the post-BA multi-view dual-ray (`Camera + Laser Emitter`) visibility
-filter and write a **non-destructive separate copy** (`laser-cleaned.ply` +
-`laser-cleaned-<session>.splat`):
-
-- On `20261217-230317`, optional cleanup keeps **`1,520,732 / 1,602,401` pts (`94.9%`)** in `3.4 s`,
-  stripping **`81,669`** reflection/whisker points (`−84.1%` under-lid mirror hits and corner
-  glare streaks) while keeping `97.9–98.9%` of well-observed walls intact.
-- Because ray-occlusion carving can thin sparsely observed interior or back-side faces (`79.4%` on
-  the least-visible side of the open-top box), the original raw `.ply` / `.splat` is always
-  preserved untouched so you can inspect both and pick whichever fits your mesh best.
+| **Target Cross-Section & Scale** | `38.1 × 34.2 mm` (base) · **`144.7 mm`** perimeter | `36.0 × 36.0 × 79.0 mm` nominal (`144.0 mm` perimeter, **`+0.5%`** scale; thin cardboard not perfectly straight) |
+| **Box Height** | **`78.3 mm`** (`p95`) · `80.6 mm` (`p98`) | `79.0 mm` rim (+ splayed open top flaps cleanly resolved up to `~84 mm`) |
+| **Box Wall Crispness (3D-Plane MAD)** | **`0.19 – 0.39 mm`** full height (`0.15–0.22 mm` flat walls) | Accounts for physical `1.4°–4.6°` cardboard wall lean — zero double walls or loop seams |
+| **Unseen Cross-Sweep Alignment** | **`0.128 mm`** box gap (`0.408 mm` thickness) | `0.160 mm` overall median gap · **`81.1%`** of surface points `< 0.8 mm` |
+| **Tabletop & Backdrop Wall MAD** | **`0.75 mm`** tabletop (`609,964` pts) · **`0.76 mm`** wall (`232,476` pts) | Single crisp plane across the full desk and vertical backdrop |
+| **Point Cloud & Orbit** | **`1,203,442` raw points** (`3,220` sweeps, `82.7 s`, `3.51 m`) | `3,248` VIO frames, **`0` jumps `> 10 mm`** (`0.85 mm` median step) |
+| **FP32 `896×672` 6-DoF Global BA** | **`6.20 → 1.09 px`** RMS (`6,940` 3D tracks, **`44,546`** laser terms) | `21,953` ZNCC UW refinements, **`0.9880`** scale ratio, `1.00°` max gravity delta |
+| **Honest LM Cross-Sweep P2Pl** | **`0.551 → 0.162 mm`** neutral surfel gap (`8.4 s`) | `55,674 / 27,912` surfel pairs across `238` spline knots (max `6.37 mm / 1.35°`) |
+| **Board-Free `AutoLaserPlane`** | `B = 75.7 mm` · `Yaw = +8.12°` · `Roll = -1.66°` | Fit MAD `0.016 mm` — 100% board-free VIO-surface calibration |
 
 ## Features
 
 - **Unified Board-Free & ChArUco Fusion / Laser Scan** — Single streamlined workflow: orbit during
   Pre-Scan (`PRE-VIO` / `3D Box`) to lock a 6-DoF BA anchor map and capture clean laser-OFF
   `1920×1440` HD photos, then sweep with the laser at 30 fps via **Vulkan GPU** stripe detection,
-  live **Ultrawide epipolar & 2D cross-glare rejection**, offline **FP16 `RaCo + ALIKED +
-  LightGlue+` 6-DoF Global BA**, and **Cross-Sweep Laser Point-to-Plane** alignment. Export raw
-  laser `.ply`/`.splat`, run **Laser-Paint** (photorealistic vertex colorization without dropping a
-  single laser point) or **Laser + Dense MVS Gap-Fill**, and convert to binary `.stl` on demand.
+  live **Ultrawide epipolar & 2D cross-glare rejection**, **Live Laser Autofocus**, translucent
+  **AR Scan Overlay**, offline **GPU FP32 `896×672` `RaCo + ALIKED + LightGlue+` 6-DoF Global BA**,
+  and **Honest LM Cross-Sweep Laser Point-to-Plane** alignment. Export raw laser `.ply`/`.splat`
+  with one-tap **Open Cloud** when finished, run **Laser-Paint** (photorealistic vertex
+  colorization without dropping a single laser point) or **Laser + Dense MVS Gap-Fill**, and
+  convert to binary `.stl` on demand.
 - **Optional Non-Destructive Reflection Cleanup** — Raw exports preserve 100% of captured laser
   points; tap **Clean Reflections** afterwards in **Scans & Splats** to run the post-BA dual-ray
   (`Camera + Laser Emitter`) visibility filter and write a separate `laser-cleaned.ply` / `.splat`

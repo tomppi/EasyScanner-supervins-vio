@@ -166,6 +166,12 @@ public:
     double ts = 0.0;
     double yaw = 0.0;
     Eigen::Vector3d t = Eigen::Vector3d::Zero();
+    Eigen::Quaterniond q = Eigen::Quaterniond::Identity();
+    bool has_rot6 = false;
+
+    Eigen::Matrix3d rotation() const {
+      return has_rot6 ? q.normalized().toRotationMatrix() : rotZ(yaw);
+    }
   };
 
   struct Keyframe {
@@ -195,6 +201,12 @@ public:
     float patch_scale = 0.0f;     // patch_px / cam_px (e.g. 1.5 for 960x720 patches vs 640x480 cam)
     std::vector<uint8_t> patches; // kPatchArea * n_kp bilinear-centered grayscale patches (optional)
     std::vector<uint8_t> patch_valid; // n_kp flags (1 if full 15x15 patch was strictly inside frame)
+    // Optional per-KF cam0 focus-breathing / VCM principal-point intrinsics correction
+    // (identity for fixed-focus UW stereo; active for monocular autofocus Wide VIO).
+    float cam0_fx_sc = 1.0f;
+    float cam0_fy_sc = 1.0f;
+    float cam0_dcx = 0.0f;
+    float cam0_dcy = 0.0f;
     // Optional sparse 21x21 Wide (cam1, e.g. 1920x1440) patches + exact per-KF async cam0->cam1 rig.
     bool has_wide = false;
     Eigen::Matrix3d wide_R_10 = Eigen::Matrix3d::Identity();
@@ -287,12 +299,13 @@ public:
   /// Populates a cloned working Keyframe `dst` from `src` (never mutating the input Snapshot).
   using OfflineExtractFn = std::function<bool(const Keyframe& src, const Camera& cam, Keyframe& dst)>;
 
-  /// Optional full-scan laser depth tagger invoked immediately after Pass-1 visual BA completes,
-  /// populating `io_laser_z[kf][kp]` (camera-frame metres; 0 if unavailable) for ALL keypoints
-  /// using the drift-free Pass-1 6-DoF poses before Pass-2 Schur LM polish.
+  /// Optional full-scan laser depth tagger invoked after Pass-1 visual BA + UW ZNCC track
+  /// refinement/completion, populating `io_laser_z[kf][obs]` (camera-frame metres; 0 if unavailable)
+  /// for ALL refined & completed observations in `work_un` using Pass-1's 6-DoF poses before Pass-2.
   using PostPass1LaserDepthFn = std::function<void(
       const std::vector<const Keyframe*>& kfs,
       const Camera& cam,
+      const std::vector<std::vector<float>>& work_un,
       const std::vector<Eigen::Matrix3d>& R_cw_p1,
       const std::vector<Eigen::Vector3d>& t_cw_p1,
       std::vector<std::vector<float>>& io_laser_z)>;
@@ -340,6 +353,7 @@ public:
     PostPass1LaserDepthFn post_pass1_laser_depth_fn = nullptr;
     int max_lg_upgrade_pairs = 0;          // When > 0, also upgrade weak/loop MNN pairs with LightGlue+
     int lg_upgrade_inlier_thresh = 180;    // Upgrade verified pairs with fewer inliers than this
+    bool unfreeze_prescan_anchors = false; // Post-Scan BA: use Pre-Scan BA poses as init guess, not frozen pins
     std::string offline_backend_label;
   };
 
@@ -1603,8 +1617,9 @@ public:
           res.match_ms, res.ba_ms, res.total_ms);
       res.json_report = jbuf;
       if (res.accepted) {
+        const bool is_fp32 = res.offline_backend.find("FP32") != std::string::npos;
         const char* title = res.used_offline_fp16
-            ? "FP16 RaCo+ALIKED+LG+ 6-DoF BA"
+            ? (is_fp32 ? "FP32 RaCo+ALIKED+LG+ 6-DoF BA" : "FP16 RaCo+ALIKED+LG+ 6-DoF BA")
             : "RaCo 6-DoF Global BA";
         char sbuf[256];
         if (res.laser_depth_terms > 0) {
@@ -2085,15 +2100,19 @@ public:
     std::vector<Eigen::Matrix3d> R_cw((size_t)M), R_cw_vio((size_t)M);
     std::vector<Eigen::Vector3d> t_cw((size_t)M), t_cw_vio((size_t)M);
     std::vector<uint8_t> is_fixed((size_t)M, 0);
+    int eff_fixed_cnt = 0;
     for (int i = 0; i < M; ++i) {
       R_cw[i] = kfs[i]->R_WC_init.transpose();
       t_cw[i] = -R_cw[i] * kfs[i]->p_CinW_init;
       R_cw_vio[i] = kfs[i]->R_WC_vio.transpose();
       t_cw_vio[i] = -R_cw_vio[i] * kfs[i]->p_CinW_vio;
-      is_fixed[i] = kfs[i]->is_fixed_anchor ? 1 : 0;
+      const bool keep_fixed = kfs[i]->is_fixed_anchor &&
+          !(opt.unfreeze_prescan_anchors && kfs[i]->is_prescan_anchor);
+      is_fixed[i] = keep_fixed ? 1 : 0;
+      if (keep_fixed) ++eff_fixed_cnt;
     }
-    if (fixed_cnt == 0) {
-      is_fixed[0] = 1;  // Fix gauge at first keyframe when no 2-World anchors exist
+    if (eff_fixed_cnt == 0) {
+      is_fixed[0] = 1;  // Fix gauge at first keyframe when no external board anchors exist
     }
     int n_var = 0;
     for (int i = 0; i < M; ++i) if (!is_fixed[i]) ++n_var;
@@ -2117,8 +2136,14 @@ public:
     res.init_rms_px = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
 
     // Pass 1: pull loop-drifted segments together with generous Huber knee.
+    // When full-scan laser depth tagging (`post_pass1_laser_depth_fn`) is active, run Pass 1
+    // purely visually so uncleaned 4.5-px live nearest-neighbor laser depths never corrupt Pass 1.
+    Options opt_p1 = opt;
+    if (opt.use_laser_depth && opt.post_pass1_laser_depth_fn) {
+      opt_p1.use_laser_depth = false;
+    }
     runSchurLmPass(kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
-                   R_cw, t_cw, points, opt.pass1_iters, opt.pass1_huber_px, opt);
+                   R_cw, t_cw, points, opt.pass1_iters, opt.pass1_huber_px, opt_p1);
 
     // Re-triangulate & prune bad observations / behind-camera points.
     retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.8, opt.min_tri_angle_deg);
@@ -2133,13 +2158,49 @@ public:
     int valid_p1 = 0;
     for (const auto& p : points_p1) if (p.valid) ++valid_p1;
 
-    // Optional full-scan laser depth tagging onto ALL keypoints (including freshly extracted 1536
-    // offline FP16 keypoints) using Pass-1's globally consistent 6-DoF camera trajectory.
+    int full_uw_kfs = 0;
+    int full_wide_kfs = 0;
+    for (int i = 0; i < M; ++i) {
+      if (hasFullUwLuma(*kfs[i])) ++full_uw_kfs;
+      if (hasFullWideLuma(*kfs[i])) ++full_wide_kfs;
+    }
+
+    // Multi-view UW photometric refinement + full-image coarse-to-fine ZNCC track completion
+    // (or legacy 15x15 patch fallback when full-resolution uw_luma is absent).
+    // Runs BEFORE full-scan laser depth tagging so ZNCC-refined sub-pixel rays AND newly
+    // completed UW observations both receive exact metric laser depths!
+    bool used_full_or_wide = false;
+    if (opt.use_patch_refine) {
+      const auto t_p0 = std::chrono::steady_clock::now();
+      if (opt.enable_full_img_zncc_completion && full_uw_kfs >= 2) {
+        bool uw_gpu = false;
+        refineAndCompleteUwTracksFullImage(
+            kfs, snap.cam, R_cw, t_cw, points,
+            work_un, work_refined, num_threads,
+            res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, uw_gpu);
+        if (uw_gpu) res.used_gpu_zncc = true;
+        if (res.patch_obs_refined > 0 || res.uw_obs_completed > 0) used_full_or_wide = true;
+      } else {
+        refineTracksPhotometric(kfs, snap.cam, R_cw, t_cw, points,
+                                work_un, work_refined,
+                                res.patch_tracks_refined, res.patch_obs_refined);
+        if (res.patch_obs_refined > 0) used_full_or_wide = true;
+      }
+      res.patch_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_p0).count();
+    }
+
+    // Optional full-scan laser depth tagging onto ALL observations in `work_un` (both original
+    // ZNCC-refined keypoints AND newly completed UW observations) using Pass-1's 6-DoF poses.
+    // Initialize to all zeros so stale live 4.5-px edge-jumped / reflection depths NEVER leak!
     std::vector<std::vector<float>> work_laser_z;
     if (opt.use_laser_depth && opt.post_pass1_laser_depth_fn) {
       work_laser_z.resize((size_t)M);
-      for (int i = 0; i < M; ++i) work_laser_z[i] = kfs[i]->laser_z_m;
-      opt.post_pass1_laser_depth_fn(kfs, snap.cam, R_cw_p1, t_cw_p1, work_laser_z);
+      for (int i = 0; i < M; ++i) {
+        const size_t n_obs_kf = std::max(work_un[i].size() / 2, static_cast<size_t>(std::max(0, kfs[i]->n_kp)));
+        work_laser_z[i].assign(n_obs_kf, 0.0f);
+      }
+      opt.post_pass1_laser_depth_fn(kfs, snap.cam, work_un, R_cw_p1, t_cw_p1, work_laser_z);
     }
     Options opt_p2 = opt;
     const std::vector<std::vector<float>>* laser_z_ptr =
@@ -2150,8 +2211,8 @@ public:
     // laser planes before biased laser terms can overpower IMU gravity or visual scale).
     if (opt_p2.use_laser_depth) {
       std::vector<double> z_ratios;
-      z_ratios.reserve(points_p1.size() * 2);
-      for (const auto& pt : points_p1) {
+      z_ratios.reserve(points.size() * 2);
+      for (const auto& pt : points) {
         if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
         for (const auto& ob : pt.obs) {
           if (ob.kf < 0 || ob.kf >= M || ob.kp < 0) continue;
@@ -2186,34 +2247,21 @@ public:
       }
     }
 
-    int full_uw_kfs = 0;
-    int full_wide_kfs = 0;
-    for (int i = 0; i < M; ++i) {
-      if (hasFullUwLuma(*kfs[i])) ++full_uw_kfs;
-      if (hasFullWideLuma(*kfs[i])) ++full_wide_kfs;
-    }
-
-    // Multi-view UW photometric refinement + full-image coarse-to-fine ZNCC track completion
-    // (or legacy 15x15 patch fallback when full-resolution uw_luma is absent).
-    bool used_full_or_wide = false;
-    if (opt.use_patch_refine) {
-      const auto t_p0 = std::chrono::steady_clock::now();
-      if (opt.enable_full_img_zncc_completion && full_uw_kfs >= 2) {
-        bool uw_gpu = false;
-        refineAndCompleteUwTracksFullImage(
-            kfs, snap.cam, R_cw, t_cw, points,
-            work_un, work_refined, num_threads,
-            res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, uw_gpu);
-        if (uw_gpu) res.used_gpu_zncc = true;
-        if (res.patch_obs_refined > 0 || res.uw_obs_completed > 0) used_full_or_wide = true;
-      } else {
-        refineTracksPhotometric(kfs, snap.cam, R_cw, t_cw, points,
-                                work_un, work_refined,
-                                res.patch_tracks_refined, res.patch_obs_refined);
-        if (res.patch_obs_refined > 0) used_full_or_wide = true;
+    if (opt_p2.use_laser_depth && laser_z_ptr) {
+      for (auto& pt : points) {
+        if (!pt.valid) continue;
+        pt.has_laser_depth = false;
+        for (const auto& ob : pt.obs) {
+          if (ob.kf >= 0 && ob.kf < M && ob.kp >= 0 &&
+              ob.kp < (int)(*laser_z_ptr)[ob.kf].size()) {
+            const float rz = (*laser_z_ptr)[ob.kf][ob.kp];
+            if (std::isfinite(rz) && rz >= 0.06f && rz <= 2.50f) {
+              pt.has_laser_depth = true;
+              break;
+            }
+          }
+        }
       }
-      res.patch_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t_p0).count();
     }
 
     // Multi-view 1920x1440 Wide (cam1) dense full-image ZNCC track building (or legacy 21x21 fallback):
@@ -3095,21 +3143,80 @@ private:
       return x;
     };
 
-    std::vector<uint8_t> node_touched((size_t)total_nodes, 0);
+    std::vector<int> active_id((size_t)total_nodes, -1);
     std::vector<uint8_t> node_in_loop((size_t)total_nodes, 0);
+    int num_active = 0;
     for (const auto& vp : verified) {
       for (const auto& m : vp.inliers) {
         const int u = offset[vp.a] + m.first;
         const int v = offset[vp.b] + m.second;
-        const int ru = findRoot(u), rv = findRoot(v);
-        if (ru != rv) parent[std::max(ru, rv)] = std::min(ru, rv);
-        node_touched[u] = 1;
-        node_touched[v] = 1;
+        if (active_id[u] < 0) active_id[u] = num_active++;
+        if (active_id[v] < 0) active_id[v] = num_active++;
+      }
+    }
+
+    // Conflict-guarded Union-Find: refuse any merge whose two tracks already share a keyframe.
+    // Without this guard, dense LightGlue+ loop matches snowball distinct tracks together via
+    // occasional transitive epipolar collisions, causing the 1-obs-per-KF check to wipe out
+    // 40%+ of all 3D landmarks and laser-depth factors.
+    const size_t n_words = (size_t)((M + 63) / 64);
+    std::vector<uint64_t> kf_bits((size_t)num_active * n_words, 0ULL);
+    std::vector<int> comp_size((size_t)total_nodes, 1);
+    for (int i = 0; i < M; ++i) {
+      const size_t wi = (size_t)(i >> 6);
+      const uint64_t bit = 1ULL << (i & 63);
+      for (int k = 0; k < kfs[i]->n_kp; ++k) {
+        const int aid = active_id[offset[i] + k];
+        if (aid >= 0) kf_bits[(size_t)aid * n_words + wi] = bit;
+      }
+    }
+
+    // Merge cleanest short-baseline sequential links first, then loop closures by descending
+    // PoseLib inlier count so strong geometric links win every tie deterministically.
+    std::vector<size_t> pair_order(verified.size());
+    std::iota(pair_order.begin(), pair_order.end(), 0);
+    std::stable_sort(pair_order.begin(), pair_order.end(), [&](size_t a, size_t b) {
+      if (verified[a].is_loop != verified[b].is_loop) return !verified[a].is_loop;
+      return verified[a].inliers.size() > verified[b].inliers.size();
+    });
+
+    int conflict_merges_skipped = 0;
+    for (size_t pi : pair_order) {
+      const auto& vp = verified[pi];
+      for (const auto& m : vp.inliers) {
+        const int u = offset[vp.a] + m.first;
+        const int v = offset[vp.b] + m.second;
+        int ru = findRoot(u), rv = findRoot(v);
+        if (ru != rv) {
+          const uint64_t* bu = kf_bits.data() + (size_t)active_id[ru] * n_words;
+          const uint64_t* bv = kf_bits.data() + (size_t)active_id[rv] * n_words;
+          bool conflict = false;
+          for (size_t w = 0; w < n_words; ++w) {
+            if ((bu[w] & bv[w]) != 0ULL) {
+              conflict = true;
+              break;
+            }
+          }
+          if (conflict) {
+            ++conflict_merges_skipped;
+            continue;
+          }
+          if (comp_size[ru] < comp_size[rv]) std::swap(ru, rv);
+          parent[rv] = ru;
+          comp_size[ru] += comp_size[rv];
+          uint64_t* dst_b = kf_bits.data() + (size_t)active_id[ru] * n_words;
+          const uint64_t* src_b = kf_bits.data() + (size_t)active_id[rv] * n_words;
+          for (size_t w = 0; w < n_words; ++w) dst_b[w] |= src_b[w];
+        }
         if (vp.is_loop) {
           node_in_loop[u] = 1;
           node_in_loop[v] = 1;
         }
       }
+    }
+    if (conflict_merges_skipped > 0) {
+      GBALOG("Track Union-Find: guarded %d conflicting keyframe merges across %zu verified pairs",
+             conflict_merges_skipped, verified.size());
     }
 
     struct RawCluster {
@@ -3117,11 +3224,11 @@ private:
       bool spans_loop = false;
     };
     std::unordered_map<int, RawCluster> clusters;
-    clusters.reserve((size_t)total_nodes / 4 + 64);
+    clusters.reserve((size_t)num_active / 3 + 64);
     for (int i = 0; i < M; ++i) {
       for (int k = 0; k < kfs[i]->n_kp; ++k) {
         const int node = offset[i] + k;
-        if (!node_touched[node]) continue;
+        if (active_id[node] < 0) continue;
         const int r = findRoot(node);
         auto& cl = clusters[r];
         cl.obs.push_back({i, k});
@@ -3315,10 +3422,11 @@ private:
       dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c;
       dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c;
 
-      const Eigen::Matrix2d Jd_ref = cam.distortJacobian(x_ref, y_ref);
+      const Camera c_ref = cam.withFocusCorrection(kf_ref.cam0_fx_sc, kf_ref.cam0_fy_sc, kf_ref.cam0_dcx, kf_ref.cam0_dcy);
+      const Eigen::Matrix2d Jd_ref = c_ref.distortJacobian(x_ref, y_ref);
       Eigen::Matrix2d K_hi_ref;
-      K_hi_ref.row(0) = (cam.fx * double(kf_ref.patch_scale)) * Jd_ref.row(0);
-      K_hi_ref.row(1) = (cam.fy * double(kf_ref.patch_scale)) * Jd_ref.row(1);
+      K_hi_ref.row(0) = (c_ref.fx * double(kf_ref.patch_scale)) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (c_ref.fy * double(kf_ref.patch_scale)) * Jd_ref.row(1);
       const double det_kref = K_hi_ref.determinant();
       if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
       const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
@@ -3344,10 +3452,11 @@ private:
         J_proj_j << iz_j, 0.0, -x_j * iz_j,
                     0.0, iz_j, -y_j * iz_j;
         const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
-        const Eigen::Matrix2d Jd_j = cam.distortJacobian(x_j, y_j);
+        const Camera c_j = cam.withFocusCorrection(kf_j.cam0_fx_sc, kf_j.cam0_fy_sc, kf_j.cam0_dcx, kf_j.cam0_dcy);
+        const Eigen::Matrix2d Jd_j = c_j.distortJacobian(x_j, y_j);
         Eigen::Matrix2d K_hi_j;
-        K_hi_j.row(0) = (cam.fx * double(kf_j.patch_scale)) * Jd_j.row(0);
-        K_hi_j.row(1) = (cam.fy * double(kf_j.patch_scale)) * Jd_j.row(1);
+        K_hi_j.row(0) = (c_j.fx * double(kf_j.patch_scale)) * Jd_j.row(0);
+        K_hi_j.row(1) = (c_j.fy * double(kf_j.patch_scale)) * Jd_j.row(1);
         const Eigen::Matrix2d A = K_hi_j * H_norm * K_hi_ref_inv;
 
         // Require orientation-preserving & well-conditioned local warp (0.55 <= sv <= 1.65).
@@ -3364,8 +3473,8 @@ private:
 
         const Eigen::Vector2d un_orig{static_cast<double>(work_un[tgt.kf][tgt.kp * 2]),
                                       static_cast<double>(work_un[tgt.kf][tgt.kp * 2 + 1])};
-        const Eigen::Vector2d uv_proj = cam.projectNormalized(x_j, y_j);
-        const Eigen::Vector2d uv_orig = cam.projectNormalized(un_orig.x(), un_orig.y());
+        const Eigen::Vector2d uv_proj = c_j.projectNormalized(x_j, y_j);
+        const Eigen::Vector2d uv_orig = c_j.projectNormalized(un_orig.x(), un_orig.y());
         const Eigen::Vector2d delta_reproj = (uv_proj - uv_orig) * double(kf_j.patch_scale);
 
         const uint8_t* p_tgt = kf_j.patches.data() + (size_t)tgt.kp * kPatchArea;
@@ -3391,11 +3500,11 @@ private:
         const double du640 = best_delta.x() / double(kf_j.patch_scale);
         const double dv640 = best_delta.y() / double(kf_j.patch_scale);
         const Eigen::Vector2d un_new =
-            un_orig + (cam.undistort(u0 + du640, v0 + dv640) - cam.undistort(u0, v0));
+            un_orig + (c_j.undistort(u0 + du640, v0 + dv640) - c_j.undistort(u0, v0));
         if (!un_new.allFinite()) continue;
 
-        const double err_new = std::hypot(cam.fx * (x_j - un_new.x()),
-                                          cam.fy * (y_j - un_new.y()));
+        const double err_new = std::hypot(c_j.fx * (x_j - un_new.x()),
+                                          c_j.fy * (y_j - un_new.y()));
         if (!std::isfinite(err_new) || err_new > std::max(3.5, tgt.reproj_err + 1.5)) continue;
 
         work_un[tgt.kf][tgt.kp * 2] = static_cast<float>(un_new.x());
@@ -3444,9 +3553,12 @@ private:
     std::vector<ZnccImageView> images;
     std::vector<int> kf_to_img((size_t)M, -1);
     std::vector<Eigen::Vector3d> C_w((size_t)M, Eigen::Vector3d::Zero());
+    std::vector<Camera> cam0_kf((size_t)M, cam);
     images.reserve((size_t)M);
     for (int i = 0; i < M; ++i) {
       C_w[i] = -R_cw[i].transpose() * t_cw[i];
+      cam0_kf[i] = cam.withFocusCorrection(
+          kfs[i]->cam0_fx_sc, kfs[i]->cam0_fy_sc, kfs[i]->cam0_dcx, kfs[i]->cam0_dcy);
       if (hasFullUwLuma(*kfs[i])) {
         kf_to_img[i] = (int)images.size();
         images.push_back(ZnccImageView{kfs[i]->uw_luma->data(), kfs[i]->uw_luma_w, kfs[i]->uw_luma_h});
@@ -3454,7 +3566,7 @@ private:
     }
     if (images.size() < 2) return;
 
-    // Prioritize in_roi, laser-depth, 2-view, and loop-spanning tracks first.
+    // Prioritize in_roi, laser-depth, foreground scan-range, 2-view, and loop-spanning tracks first.
     std::vector<int> pt_order;
     pt_order.reserve(points.size());
     for (int pi = 0; pi < (int)points.size(); ++pi) {
@@ -3467,6 +3579,9 @@ private:
       int sc = std::min(100, (int)p.obs.size());
       if (p.in_roi) sc += 10000;
       if (p.has_laser_depth) sc += 8000;
+      if (!p.obs.empty() && p.obs[0].kf >= 0 && p.obs[0].kf < M) {
+        if ((p.X - C_w[p.obs[0].kf]).squaredNorm() <= 1.44) sc += 4000;
+      }
       if (p.obs.size() <= 3) sc += 5000;
       if (p.spans_loop) sc += 3000;
       return sc;
@@ -3544,10 +3659,10 @@ private:
         const double y_n = X_c.y() / X_c.z();
         const double un_x = double(work_un[ob.kf][ob.kp * 2]);
         const double un_y = double(work_un[ob.kf][ob.kp * 2 + 1]);
-        const double rerr = std::hypot(cam.fx * (x_n - un_x), cam.fy * (y_n - un_y));
+        const double rerr = std::hypot(cam0_kf[ob.kf].fx * (x_n - un_x), cam0_kf[ob.kf].fy * (y_n - un_y));
         if (!std::isfinite(rerr) || rerr > 6.0) continue;
 
-        const Eigen::Vector2d uv_obs = cam.projectNormalized(un_x, un_y);
+        const Eigen::Vector2d uv_obs = cam0_kf[ob.kf].projectNormalized(un_x, un_y);
         const double sc = double(kf.uw_luma_scale);
         const double u_hi = (uv_obs.x() + 0.5) * sc - 0.5;
         const double v_hi = (uv_obs.y() + 0.5) * sc - 0.5;
@@ -3594,10 +3709,10 @@ private:
       dP_ref.col(0) = Eigen::Vector3d(Z_ref, 0.0, 0.0) - (Z_ref / D_ref) * m_ref.x() * ref.X_c;
       dP_ref.col(1) = Eigen::Vector3d(0.0, Z_ref, 0.0) - (Z_ref / D_ref) * m_ref.y() * ref.X_c;
 
-      const Eigen::Matrix2d Jd_ref = cam.distortJacobian(x_ref, y_ref);
+      const Eigen::Matrix2d Jd_ref = cam0_kf[ref.kf].distortJacobian(x_ref, y_ref);
       Eigen::Matrix2d K_hi_ref;
-      K_hi_ref.row(0) = (cam.fx * double(kf_ref.uw_luma_scale)) * Jd_ref.row(0);
-      K_hi_ref.row(1) = (cam.fy * double(kf_ref.uw_luma_scale)) * Jd_ref.row(1);
+      K_hi_ref.row(0) = (cam0_kf[ref.kf].fx * double(kf_ref.uw_luma_scale)) * Jd_ref.row(0);
+      K_hi_ref.row(1) = (cam0_kf[ref.kf].fy * double(kf_ref.uw_luma_scale)) * Jd_ref.row(1);
       const double det_kref = K_hi_ref.determinant();
       if (!std::isfinite(det_kref) || std::fabs(det_kref) < 1e-6) continue;
       const Eigen::Matrix2d K_hi_ref_inv = K_hi_ref.inverse();
@@ -3615,10 +3730,10 @@ private:
         J_proj_j << iz_j, 0.0, -x_j * iz_j,
                     0.0, iz_j, -y_j * iz_j;
         const Eigen::Matrix2d H_norm = J_proj_j * dP_j;
-        const Eigen::Matrix2d Jd_j = cam.distortJacobian(x_j, y_j);
+        const Eigen::Matrix2d Jd_j = cam0_kf[tgt_kf].distortJacobian(x_j, y_j);
         Eigen::Matrix2d K_hi_j;
-        K_hi_j.row(0) = (cam.fx * double(kf_j.uw_luma_scale)) * Jd_j.row(0);
-        K_hi_j.row(1) = (cam.fy * double(kf_j.uw_luma_scale)) * Jd_j.row(1);
+        K_hi_j.row(0) = (cam0_kf[tgt_kf].fx * double(kf_j.uw_luma_scale)) * Jd_j.row(0);
+        K_hi_j.row(1) = (cam0_kf[tgt_kf].fy * double(kf_j.uw_luma_scale)) * Jd_j.row(1);
         out_A = K_hi_j * H_norm * K_hi_ref_inv;
         const double detA = out_A(0, 0) * out_A(1, 1) - out_A(0, 1) * out_A(1, 0);
         if (!std::isfinite(detA) || detA <= 0.0) return false;
@@ -3650,7 +3765,7 @@ private:
 
         const Keyframe& kf_j = *kfs[tgt.kf];
         const double sc_j = double(kf_j.uw_luma_scale);
-        const Eigen::Vector2d uv_proj = cam.projectNormalized(tgt.X_c.x() / tgt.X_c.z(),
+        const Eigen::Vector2d uv_proj = cam0_kf[tgt.kf].projectNormalized(tgt.X_c.x() / tgt.X_c.z(),
                                                               tgt.X_c.y() / tgt.X_c.z());
         const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
         const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
@@ -3696,7 +3811,7 @@ private:
         const double x_j = X_c.x() / X_c.z();
         const double y_j = X_c.y() / X_c.z();
         if (x_j * x_j + y_j * y_j > 4.0) continue;
-        const Eigen::Vector2d uv_proj = cam.projectNormalized(x_j, y_j);
+        const Eigen::Vector2d uv_proj = cam0_kf[k].projectNormalized(x_j, y_j);
         const double sc_j = double(kf_j.uw_luma_scale);
         const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
         const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
@@ -3726,7 +3841,7 @@ private:
         if (!computeLocalWarp(k, X_c, A)) continue;
         const Keyframe& kf_j = *kfs[k];
         const double sc_j = double(kf_j.uw_luma_scale);
-        const Eigen::Vector2d uv_proj = cam.projectNormalized(X_c.x() / X_c.z(), X_c.y() / X_c.z());
+        const Eigen::Vector2d uv_proj = cam0_kf[k].projectNormalized(X_c.x() / X_c.z(), X_c.y() / X_c.z());
         const double tgt_u = (uv_proj.x() + 0.5) * sc_j - 0.5;
         const double tgt_v = (uv_proj.y() + 0.5) * sc_j - 0.5;
         const float max_sh = std::clamp(5.5f * float(sc_j), 5.0f, 9.0f);
@@ -3793,7 +3908,7 @@ private:
         const double v_hi = double(jb.tgt_v) + double(r.dv);
         const double u640 = (u_hi + 0.5) / jm.sc_j - 0.5;
         const double v640 = (v_hi + 0.5) / jm.sc_j - 0.5;
-        const Eigen::Vector2d un_meas = cam.undistort(u640, v640);
+        const Eigen::Vector2d un_meas = cam0_kf[jm.kf].undistort(u640, v640);
         if (!un_meas.allFinite()) continue;
         hits.push_back({ji, un_meas, double(r.zncc)});
         if (jm.is_completion) has_completion_hit = true;
@@ -3810,8 +3925,8 @@ private:
           auto addOne = [&](int kf_idx, const Eigen::Vector2d& un_obs) {
             const Eigen::Vector3d xc = R_cw[kf_idx] * Xc + t_cw[kf_idx];
             if (xc.z() <= 0.05) { sc += 50.0; return; }
-            const double e = std::hypot(cam.fx * (xc.x() / xc.z() - un_obs.x()),
-                                        cam.fy * (xc.y() / xc.z() - un_obs.y()));
+            const double e = std::hypot(cam0_kf[kf_idx].fx * (xc.x() / xc.z() - un_obs.x()),
+                                        cam0_kf[kf_idx].fy * (xc.y() / xc.z() - un_obs.y()));
             sc += huberCost(e, 2.5);
           };
           addOne(tp.ref_kf, tp.ref_un);
@@ -3850,11 +3965,11 @@ private:
             const double iz = 1.0 / xc.z();
             const double xn = xc.x() * iz;
             const double yn = xc.y() * iz;
-            const Eigen::Vector2d res2(cam.fx * (xn - un_obs.x()), cam.fy * (yn - un_obs.y()));
+            const Eigen::Vector2d res2(cam0_kf[kf_idx].fx * (xn - un_obs.x()), cam0_kf[kf_idx].fy * (yn - un_obs.y()));
             const double wh = huberWeight(res2.norm(), 2.5);
             Eigen::Matrix<double, 2, 3> Jp;
-            Jp << cam.fx * iz, 0.0, -cam.fx * xn * iz,
-                  0.0, cam.fy * iz, -cam.fy * yn * iz;
+            Jp << cam0_kf[kf_idx].fx * iz, 0.0, -cam0_kf[kf_idx].fx * xn * iz,
+                  0.0, cam0_kf[kf_idx].fy * iz, -cam0_kf[kf_idx].fy * yn * iz;
             const Eigen::Matrix<double, 2, 3> J = Jp * R_cw[kf_idx];
             H.noalias() += wh * (J.transpose() * J);
             g.noalias() += wh * (J.transpose() * res2);
@@ -3876,8 +3991,8 @@ private:
           const Eigen::Vector3d xc_ref = R_cw[tp.ref_kf] * X_gn + t_cw[tp.ref_kf];
           if (xc_ref.z() >= 0.06 && xc_ref.z() <= 8.0) {
             const double ref_err = std::hypot(
-                cam.fx * (xc_ref.x() / xc_ref.z() - tp.ref_un.x()),
-                cam.fy * (xc_ref.y() / xc_ref.z() - tp.ref_un.y()));
+                cam0_kf[tp.ref_kf].fx * (xc_ref.x() / xc_ref.z() - tp.ref_un.x()),
+                cam0_kf[tp.ref_kf].fy * (xc_ref.y() / xc_ref.z() - tp.ref_un.y()));
             if (std::isfinite(ref_err) && ref_err <= 2.5) {
               X_check = X_gn;
             }
@@ -3892,8 +4007,8 @@ private:
         const Eigen::Vector3d xc = R_cw[jm.kf] * X_check + t_cw[jm.kf];
         if (!xc.allFinite() || xc.z() < 0.06 || xc.z() > 8.0) continue;
         const double err_new = std::hypot(
-            cam.fx * (xc.x() / xc.z() - h.un_meas.x()),
-            cam.fy * (xc.y() / xc.z() - h.un_meas.y()));
+            cam0_kf[jm.kf].fx * (xc.x() / xc.z() - h.un_meas.x()),
+            cam0_kf[jm.kf].fy * (xc.y() / xc.z() - h.un_meas.y()));
         if (!std::isfinite(err_new)) continue;
 
         if (jm.is_completion) {
@@ -5167,8 +5282,7 @@ private:
             has_valid_reproj = true;
           }
         }
-        if (is_detected_kp) {
-          if (ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) op.in_roi = true;
+        {
           const std::vector<float>& lz_vec =
               (override_laser_z && ob.kf < (int)override_laser_z->size() && !(*override_laser_z)[ob.kf].empty())
                   ? (*override_laser_z)[ob.kf]
@@ -5176,6 +5290,9 @@ private:
           if (ob.kp < (int)lz_vec.size() && lz_vec[ob.kp] >= 0.06f && lz_vec[ob.kp] <= 2.50f) {
             op.has_laser_depth = true;
           }
+        }
+        if (is_detected_kp) {
+          if (ob.kp < (int)kf.in_roi.size() && kf.in_roi[ob.kp] != 0) op.in_roi = true;
           if (kf.desc_dim == kDescDim && (ob.kp + 1) * kDescDim <= (int)kf.desc.size()) {
             const float* d = kf.desc.data() + (size_t)ob.kp * kDescDim;
             for (int c = 0; c < kDescDim; ++c) desc_sum[c] += d[c];
@@ -5442,6 +5559,11 @@ private:
       double laser_z;
       double inv_sig_z;
     };
+    std::vector<Camera> cam0_kf((size_t)M, cam);
+    for (int i = 0; i < M; ++i) {
+      cam0_kf[i] = cam.withFocusCorrection(
+          kfs[i]->cam0_fx_sc, kfs[i]->cam0_fy_sc, kfs[i]->cam0_dcx, kfs[i]->cam0_dcy);
+    }
     std::vector<Term> terms;
     terms.reserve((size_t)NP * 4);
     std::vector<int> pt_term_begin((size_t)NP + 1, 0);
@@ -5493,7 +5615,7 @@ private:
         }
         terms.push_back({lp, ob.kf, false,
                          double(work_un[ob.kf][ob.kp * 2]), double(work_un[ob.kf][ob.kp * 2 + 1]),
-                         cam.fx, cam.fy, W00, W01, W11, huber_px, lz, inv_sz});
+                         cam0_kf[ob.kf].fx, cam0_kf[ob.kf].fy, W00, W01, W11, huber_px, lz, inv_sz});
       }
     }
     if (NP_wide > 0 && wide_points && cam1) {
@@ -5601,8 +5723,8 @@ private:
             c += huberCost(50.0, t.huber_delta);
             continue;
           }
-          const double du = cam.fx * (xc.x() / xc.z() - t.un_x);
-          const double dv = cam.fy * (xc.y() / xc.z() - t.un_y);
+          const double du = t.fx1 * (xc.x() / xc.z() - t.un_x);
+          const double dv = t.fy1 * (xc.y() / xc.z() - t.un_y);
           const double r0 = t.W00 * du + t.W01 * dv;
           const double r1 = t.W11 * dv;
           c += huberCost(std::hypot(r0, r1), t.huber_delta);
@@ -5846,8 +5968,8 @@ private:
             const double iz = 1.0 / xc.z();
             const double x_n = xc.x() * iz;
             const double y_n = xc.y() * iz;
-            const double du = cam.fx * (x_n - t.un_x);
-            const double dv = cam.fy * (y_n - t.un_y);
+            const double du = t.fx1 * (x_n - t.un_x);
+            const double dv = t.fy1 * (y_n - t.un_y);
             const double r0 = t.W00 * du + t.W01 * dv;
             const double r1 = t.W11 * dv;
             const double en = std::hypot(r0, r1);
@@ -5855,12 +5977,12 @@ private:
             const Eigen::Vector2d r_w(r0, r1);
 
             Eigen::Matrix<double, 2, 3> J_proj;
-            J_proj(0, 0) = cam.fx * iz;
+            J_proj(0, 0) = t.fx1 * iz;
             J_proj(0, 1) = 0.0;
-            J_proj(0, 2) = -cam.fx * x_n * iz;
+            J_proj(0, 2) = -t.fx1 * x_n * iz;
             J_proj(1, 0) = 0.0;
-            J_proj(1, 1) = cam.fy * iz;
-            J_proj(1, 2) = -cam.fy * y_n * iz;
+            J_proj(1, 1) = t.fy1 * iz;
+            J_proj(1, 2) = -t.fy1 * y_n * iz;
 
             Eigen::Matrix2d W;
             W << t.W00, t.W01,
@@ -6286,6 +6408,8 @@ private:
     if (ts >= log.back().ts) {
       out.yaw = log.back().yaw;
       out.t = log.back().t;
+      out.q = log.back().q;
+      out.has_rot6 = log.back().has_rot6;
       return out;
     }
     size_t lo = 0, hi = log.size() - 1;
@@ -6300,11 +6424,21 @@ private:
     if (span <= 1e-9) {
       out.yaw = a.yaw;
       out.t = a.t;
+      out.q = a.q;
+      out.has_rot6 = a.has_rot6;
       return out;
     }
     const double u = std::clamp((ts - a.ts) / span, 0.0, 1.0);
     out.yaw = wrapAngle(a.yaw + u * wrapAngle(b.yaw - a.yaw));
     out.t = a.t + u * (b.t - a.t);
+    if (a.has_rot6 || b.has_rot6) {
+      Eigen::Quaterniond qa = a.has_rot6 ? a.q.normalized() : Eigen::Quaterniond(rotZ(a.yaw));
+      Eigen::Quaterniond qb = b.has_rot6 ? b.q.normalized() : Eigen::Quaterniond(rotZ(b.yaw));
+      if (qa.dot(qb) < 0.0) qb.coeffs() = -qb.coeffs();
+      out.q = qa.slerp(u, qb).normalized();
+      if (out.q.w() < 0.0) out.q.coeffs() = -out.q.coeffs();
+      out.has_rot6 = true;
+    }
     return out;
   }
 
@@ -6378,7 +6512,7 @@ private:
     for (double ts : uniq_ts) {
       const auto [R_final, t_final] = interpFinal(ts);
       const LiveDriftKnot live = interpLiveDrift(live_log, ts);
-      const Eigen::Matrix3d R_live = rotZ(live.yaw);
+      const Eigen::Matrix3d R_live = live.rotation();
       // T_res = T_final * T_live^{-1} => R_res = R_final * R_live^T, t_res = t_final - R_res * t_live
       const Eigen::Matrix3d R_res = R_final * R_live.transpose();
       const Eigen::Vector3d t_res = t_final - R_res * live.t;

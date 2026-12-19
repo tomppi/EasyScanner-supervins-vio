@@ -149,6 +149,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var laserOnlyExportResult: LaserOnlyExporter.Result? = null
     /** Set once Fusion Post-Scan BA + Laser P2Pl + CNN finish so Step.DONE never races ahead. */
     private var fusionReadyDir: File? = null
+    private var doneProcessingActive: Boolean = false
+    private var doneProcessingFailed: Boolean = false
+    private var doneHapticFiredForDir: File? = null
+    private var donePrimaryAction: (() -> Unit)? = null
+    private val doneSecActions = arrayOfNulls<(() -> Unit)?>(3)
     private var pendingCaptureStep: Step = Step.FUSION
     private var splatLaserSuppressed = false
     private var engineSkipBoard: Boolean? = null
@@ -205,6 +210,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val liveMeshRangeGate = CaptureRangeGate()
     private var livePoseMode: LiveMeshController.PoseMode = LiveMeshController.PoseMode.VIO
     private var fusionPreviewExpanded = false
+    private var arScanOverlayEnabled = true
     @Volatile private var lastIdleTrailPos: DoubleArray? = null
     private var lastIntrinsicsMtime = 0L
     private var syncingCalibControls = false
@@ -296,6 +302,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.targetTracker = processor.targetTracker
         b.overlay.liveBoxPoseProvider = { k4, d5, wh2 ->
             processor.queryLiveWidePoseForBox(k4, d5, wh2, b.texture.surfaceTexture?.timestamp ?: 0L)
+        }
+        b.fusionPreviewView.arPoseProvider = { k4, d5, wh2 ->
+            processor.queryLiveWidePoseForBox(k4, d5, wh2, b.texture.surfaceTexture?.timestamp ?: 0L)
+        }
+        b.fusionPreviewView.arCalibrationProvider = { k4, d5, wh2 ->
+            processor.copyLiveWideCalibration(k4, d5, wh2)
         }
         b.overlay.vioSurfaceCalibrator = processor.vioSurfaceCalibrator
         b.overlay.vioMemoryOverlay = processor.vioMemoryOverlay
@@ -422,6 +434,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.liveMeshCloseBtn.setOnClickListener { stopLiveMesh() }
         b.liveMeshDistPill.setOnClickListener { showRangeDialog() }
         b.fusionPreviewExpandBtn.setOnClickListener { toggleFusionPreviewExpanded() }
+        b.fusionPreviewBadge.setOnClickListener {
+            if (!readiness.isCalibStep(wizard.step) && splatSession == null && wizard.step != Step.SPLAT) {
+                toggleArScanOverlay()
+            }
+        }
         lastIntrinsicsMtime = File(filesDir, "live_intrinsics.json").lastModified()
         // VIO starts once in startCamera() after stereoRig & settings are finalized (avoids 3x cold-start churn).
 
@@ -703,6 +720,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.cleanHudMode = !pro
         b.topBar.visibility = if (pro) View.VISIBLE else View.GONE
         b.cleanTopBar.visibility = if (pro) View.GONE else View.VISIBLE
+        val isDoneStep = wizard.step == Step.DONE
+        b.doneStatusCard.visibility = if (isDoneStep) View.VISIBLE else View.GONE
         if (pro) {
             val proVis = View.VISIBLE
             b.dualCamButton.visibility = proVis
@@ -714,8 +733,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             b.libraryButton.visibility = View.VISIBLE
             b.stepTitle.visibility = View.VISIBLE
             b.cleanDock.visibility = View.GONE
-            b.panel.visibility = View.VISIBLE
+            b.panel.visibility = if (isDoneStep) View.GONE else View.VISIBLE
+            b.cleanBottomOverlayStack.visibility = View.GONE
+            b.cleanViewfinderBottomRow.visibility = View.GONE
             b.cleanSmartCue.visibility = View.GONE
+            b.cleanAutoBoxPill.visibility = View.GONE
+            b.cleanArOverlayPill.visibility = View.GONE
             b.cleanCalibHealthCard.visibility = View.GONE
             b.hud.gravity = Gravity.START
         } else {
@@ -723,17 +746,170 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val isCalib = readiness.isCalibStep(wizard.step)
             val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
             val calibRunning = fullRigCalibActive || focusCurveActive || calibActive || planeActive
-            b.cleanDock.visibility = if (useDock) View.VISIBLE else View.GONE
-            b.panel.visibility = if (useDock) View.GONE else View.VISIBLE
-            b.cleanCalibHealthCard.visibility = if (useDock && isCalib && !calibRunning && !liveMeshOn) View.VISIBLE else View.GONE
-            b.cleanSmartCue.visibility = if (useDock && !liveMeshOn && (!isCalib || calibRunning)) View.VISIBLE else View.GONE
+            b.cleanDock.visibility = if (useDock && !isDoneStep) View.VISIBLE else View.GONE
+            b.panel.visibility = if (useDock || isDoneStep) View.GONE else View.VISIBLE
+            val showBottomStack = useDock && !liveMeshOn && !fusionPreviewExpanded
+            b.cleanBottomOverlayStack.visibility = if (showBottomStack) View.VISIBLE else View.GONE
+            b.cleanCalibHealthCard.visibility = if (showBottomStack && isCalib && !calibRunning) View.VISIBLE else View.GONE
+            b.cleanViewfinderBottomRow.visibility = if (showBottomStack) View.VISIBLE else View.GONE
+            val showCue = useDock && !liveMeshOn && !fusionPreviewExpanded && (!isCalib || calibRunning)
+            b.cleanSmartCue.visibility = if (showCue) View.VISIBLE else View.GONE
+            syncCleanAutoBoxButton()
             val onIdleScanOrSplat = useDock && !isCalib && photoDir == null && splatSession == null && !calibRunning
             b.cleanLibraryBtn.visibility = if (onIdleScanOrSplat) View.GONE else View.VISIBLE
             b.stepTitle.visibility = View.VISIBLE
             b.hud.gravity = Gravity.CENTER_HORIZONTAL
             syncCleanModeTabs()
         }
+        if (b.fusionPreviewCard.visibility == View.VISIBLE) {
+            applyFusionPreviewLayout()
+        }
         syncTorchUi()
+    }
+
+    private var liveLaserAfMismatchSinceMs: Long = 0L
+
+    private data class LaserAfHealth(
+        val pillLabel: String,
+        val cueText: String,
+        val color: Int,
+        val isError: Boolean,
+    )
+
+    /**
+     * Evaluates whether active Live Laser AF is failing or unable to drive focus, returning an
+     * explicit user-facing alert rather than silently falling back to a locked focus state.
+     * Returns `null` when Live Laser AF is healthy or when the laser is intentionally suppressed
+     * (Splat photo pass, Pre-Scan VIO, Live Mesh, or active rig/curve calibration).
+     */
+    private fun liveLaserAfHealth(st: AppSettings = settings ?: AppSettings.load(this)): LaserAfHealth? {
+        if (st.focusMode != AppSettings.FocusMode.LIVE_LASER_AF) {
+            liveLaserAfMismatchSinceMs = 0L
+            return null
+        }
+        if (fullRigCalibActive || focusCurveActive || calibActive) {
+            liveLaserAfMismatchSinceMs = 0L
+            return null
+        }
+        if (isSplatPhotoPass() || preScanVioActive || (::liveMesh.isInitialized && liveMesh.active)) {
+            liveLaserAfMismatchSinceMs = 0L
+            return null
+        }
+        val inf = info
+        if (inf != null && !inf.manualFocus) {
+            liveLaserAfMismatchSinceMs = 0L
+            return LaserAfHealth(
+                pillLabel = "AF: No VCM",
+                cueText = "Laser AF failed — camera lacks manual focus control",
+                color = 0xFFFDA4AF.toInt(),
+                isError = true,
+            )
+        }
+        if (!laserEnabled()) {
+            liveLaserAfMismatchSinceMs = 0L
+            return LaserAfHealth(
+                pillLabel = "AF: Laser Off",
+                cueText = "Laser AF inactive — turn Laser ON",
+                color = 0xFFFBBF24.toInt(),
+                isError = true,
+            )
+        }
+        val hasStereoDepth = stereoRig != null && st.stereoLaserEnabled
+        val hasBoardPlane = readBoardPlaneSummaryCached() != null
+        val hasAutoPlane = ::processor.isInitialized && processor.autoLaserPlane.lockedPlane != null
+        if (!hasStereoDepth && !hasBoardPlane && !hasAutoPlane) {
+            liveLaserAfMismatchSinceMs = 0L
+            return LaserAfHealth(
+                pillLabel = "AF: No Plane",
+                cueText = "Laser AF failed — calibrate laser plane or enable stereo",
+                color = 0xFFFDA4AF.toInt(),
+                isError = true,
+            )
+        }
+        val cmdD = camera.liveLaserAfCommandedDiopters
+        val actD = camera.focusDiopters
+        if (cmdD.isFinite() && actD != null && actD.isFinite() && kotlin.math.abs(actD - cmdD) > 0.65f) {
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (liveLaserAfMismatchSinceMs == 0L) liveLaserAfMismatchSinceMs = nowMs
+            if (nowMs - liveLaserAfMismatchSinceMs >= 1500L) {
+                return LaserAfHealth(
+                    pillLabel = "AF: Stuck",
+                    cueText = "Laser AF failed — lens stuck at %.1f D (target %.1f D)".format(Locale.US, actD, cmdD),
+                    color = 0xFFFDA4AF.toInt(),
+                    isError = true,
+                )
+            }
+        } else {
+            liveLaserAfMismatchSinceMs = 0L
+        }
+        val hud = if (::processor.isInitialized) processor.laserAfTracker.hudState else null
+        if (hud != null) {
+            if (!hud.hasLaser) {
+                if (!hud.hasFocus) {
+                    return LaserAfHealth(
+                        pillLabel = "AF: No Laser",
+                        cueText = "Laser AF waiting — no 3D laser line detected",
+                        color = 0xFFFBBF24.toInt(),
+                        isError = false,
+                    )
+                }
+                if (hud.laserLostMs >= LaserAfSpotTracker.LASER_LOST_WARN_MS) {
+                    return LaserAfHealth(
+                        pillLabel = "AF: Lost",
+                        cueText = "Laser AF lost laser (last ${hud.focusCm} cm) — aim laser at object",
+                        color = 0xFFFDA4AF.toInt(),
+                        isError = true,
+                    )
+                }
+            } else if (hud.clampedRange && hud.rawCm > 0 && hud.focusCm > 0) {
+                val hasCurve = processor.focusIntrinsicsModel.calibratedRangeDiopters != null
+                val hint = if (hasCurve) "outside K(D) range" else "calibrate AF Curve"
+                return LaserAfHealth(
+                    pillLabel = "AF ${hud.focusCm}cm!",
+                    cueText = "Laser AF clamped (${hud.rawCm}→${hud.focusCm} cm · $hint)",
+                    color = 0xFFFBBF24.toInt(),
+                    isError = false,
+                )
+            }
+        }
+        return null
+    }
+
+    /** Keeps the 1-tap bottom thumb-bar `3D Box` & `Focus` pills synced with active scan state. */
+    private fun syncCleanAutoBoxButton() {
+        if (!::b.isInitialized) return
+        val inScanOrSplat = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
+        val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
+        val recordingOpen = photoDir != null || splatSession != null
+        val inMaskFlow = autoBoxStage != AutoBoxStage.IDLE || autoBoxBusy
+        val boxLocked = ::processor.isInitialized && processor.targetTracker.isLocked
+        val showAutoBox = !proHud && useCleanCameraDock() && inScanOrSplat && !liveMeshOn &&
+            !recordingOpen && !inMaskFlow && !boxLocked && !fusionPreviewExpanded
+        b.cleanAutoBoxPill.visibility = if (showAutoBox) View.VISIBLE else View.GONE
+        val st = settings
+        val fm = st?.focusMode ?: AppSettings.FocusMode.LIVE_LASER_AF
+        val afIssue = st?.let { liveLaserAfHealth(it) }
+        val hud = if (::processor.isInitialized) processor.laserAfTracker.hudState else null
+        val (fLabel, fColor) = when {
+            fm == AppSettings.FocusMode.LIVE_LASER_AF && afIssue != null ->
+                afIssue.pillLabel to afIssue.color
+            fm == AppSettings.FocusMode.LIVE_LASER_AF && hud != null && hud.hasLaser && hud.focusCm > 0 ->
+                "AF ${hud.focusCm}cm" to 0xFF6EE7B7.toInt()
+            fm == AppSettings.FocusMode.LIVE_LASER_AF ->
+                "Laser AF" to 0xFF6EE7B7.toInt()
+            fm == AppSettings.FocusMode.BOX_AF -> "Box AF" to 0xFF34D399.toInt()
+            fm == AppSettings.FocusMode.FOCUS_SWEEP -> "Sweep" to 0xFF38BDF8.toInt()
+            else -> "Lock AF" to 0xFFFDE047.toInt()
+        }
+        b.cleanFocusPill.setIfChanged(fLabel)
+        b.cleanFocusPill.setTextColor(fColor)
+        val inScanStep = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION
+        val showArPill = !proHud && useCleanCameraDock() && inScanStep && !liveMeshOn && !fusionPreviewExpanded
+        b.cleanArOverlayPill.visibility = if (showArPill) View.VISIBLE else View.GONE
+        if (showArPill) {
+            b.cleanArOverlayPill.setIfChanged(if (arScanOverlayEnabled) "AR: ON" else "AR: OFF")
+            b.cleanArOverlayPill.setTextColor(if (arScanOverlayEnabled) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt())
+        }
     }
 
     private fun syncCleanModeTabs() {
@@ -950,11 +1126,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 accent = 0xFF34D399.toInt(),
             ) { toggleZuptEnabled() }
 
-            if (photoDir != null) {
+            if (!readiness.isCalibStep(wizard.step) && splatSession == null && wizard.step != Step.SPLAT) {
+                tiles += ToolTile(
+                    title = "AR Scan Overlay",
+                    subtitle = "Live scan on camera",
+                    badge = if (arScanOverlayEnabled) "ON" else "OFF",
+                    active = arScanOverlayEnabled,
+                    accent = 0xFF38BDF8.toInt(),
+                    dismissAfter = true,
+                ) { toggleArScanOverlay() }
+            }
+            if (photoDir != null || b.fusionPreviewCard.visibility == View.VISIBLE) {
                 tiles += ToolTile(
                     title = "3D Preview",
-                    subtitle = "Live coverage",
-                    badge = if (fusionPreviewExpanded) "FULL" else "PiP",
+                    subtitle = "Orbit point cloud",
+                    badge = if (fusionPreviewExpanded) "FULL" else "3D",
                     active = fusionPreviewExpanded,
                     accent = 0xFF38BDF8.toInt(),
                     dismissAfter = true,
@@ -1076,6 +1262,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun initDualCamAndHudUi() {
         dualCamEnabled = prefs().getBoolean(PREF_DUAL_CAM_PREVIEW, false)
         hudCompact = prefs().getBoolean(PREF_HUD_COMPACT, true)
+        arScanOverlayEnabled = prefs().getBoolean(PREF_AR_SCAN_OVERLAY, true)
         uwPreviewRenderer.onFrameRendered = { bmp, stats ->
             onUwPreviewFrame(bmp, stats)
         }
@@ -1101,6 +1288,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanSplatInfoPill.setOnClickListener { showSplatCaptureSetupDialog() }
         b.cleanScansBtn.setOnClickListener { openScansLibrary() }
         b.cleanToolsBtn.setOnClickListener { showQuickToolsDialog() }
+        b.cleanAutoBoxPill.setOnClickListener { onAutoBoxPressed() }
+        b.cleanFocusPill.setOnClickListener { showRangeDialog() }
+        b.cleanArOverlayPill.setOnClickListener { toggleArScanOverlay() }
+        b.topStatsAndStatusStack.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if ((bottom - top) != (oldBottom - oldTop) && b.fusionPreviewCard.visibility == View.VISIBLE) {
+                applyFusionPreviewLayout()
+            }
+        }
+        val syncArBoundsListener = View.OnLayoutChangeListener { _, l, t, r, bot, ol, ot, or_, ob ->
+            if ((l != ol || t != ot || r != or_ || bot != ob) &&
+                b.fusionPreviewCard.visibility == View.VISIBLE &&
+                resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY
+            ) {
+                applyFusionPreviewLayout()
+            }
+        }
+        b.previewFrame.addOnLayoutChangeListener(syncArBoundsListener)
+        b.cameraSplitContainer.addOnLayoutChangeListener(syncArBoundsListener)
         b.cleanShutterBtn.setOnClickListener {
             if (wizard.step == Step.SPLAT) toggleSplatCapture() else toggleScan(laserOnly = true)
         }
@@ -1132,6 +1337,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.cleanCalibBoardGuided.setOnClickListener {
             if (!focusCurveActive && !fullRigCalibActive) {
+                planeRefitMarksRequested = false
+                stopVioAfterFinishedScan()
                 AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
                 settings = AppSettings.load(this)
                 syncTrackRoiQuotaToPipeline()
@@ -1141,6 +1348,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4).forEachIndexed { i, tv ->
             tv.setOnClickListener { onAction(i) }
+        }
+        b.donePrimaryBtn.setOnClickListener { donePrimaryAction?.invoke() }
+        listOf(b.doneSecBtn1, b.doneSecBtn2, b.doneSecBtn3).forEachIndexed { i, tv ->
+            tv.setOnClickListener { doneSecActions[i]?.invoke() }
         }
         b.topDistPill.setOnClickListener { showRangeDialog() }
         b.fusionPreScanStatusPill.setOnClickListener { onPreScanVioButtonClick() }
@@ -2867,7 +3078,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     if (active.rejectedBlurryCount > 0) append(" · -${active.rejectedBlurryCount}blur")
                 }
                 active.dome.setTelemetry(telem)
-                b.overlay.splatDomeGuide = active.dome.snapshot()
+                // Splat orbit dome is only shown in Splat mode — keep Fusion Pre-Scan viewfinder clean.
+                if (splatSession == null && b.overlay.splatDomeGuide != null) {
+                    b.overlay.splatDomeGuide = null
+                }
 
                 if (!splatLuckyBurst.armed) {
                     val shouldFire = active.shouldAutoCapture(
@@ -5463,42 +5677,136 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
+    private fun resolvedFusionPreviewMode(): FusionPreviewView.ViewMode {
+        if (fusionPreviewExpanded) return FusionPreviewView.ViewMode.FULL_ORBIT
+        val onCalib = readiness.isCalibStep(wizard.step)
+        val onSplat = splatSession != null || wizard.step == Step.SPLAT
+        if (arScanOverlayEnabled && !onCalib && !onSplat) {
+            return FusionPreviewView.ViewMode.AR_OVERLAY
+        }
+        return FusionPreviewView.ViewMode.MINI_ORBIT
+    }
+
+    private fun toggleArScanOverlay() {
+        arScanOverlayEnabled = !arScanOverlayEnabled
+        prefs().edit().putBoolean(PREF_AR_SCAN_OVERLAY, arScanOverlayEnabled).apply()
+        if (arScanOverlayEnabled && fusionPreviewExpanded) {
+            fusionPreviewExpanded = false
+        }
+        applyCleanChromeVisibility()
+        if (b.fusionPreviewCard.visibility == View.VISIBLE) {
+            applyFusionPreviewLayout()
+            updateFusionPreviewBadge()
+        }
+        renderWizard()
+        status(if (arScanOverlayEnabled) "Full-screen AR scan overlay ON" else "AR scan overlay OFF (3D minimap)")
+    }
+
     private fun toggleFusionPreviewExpanded() {
         if (b.fusionPreviewCard.visibility != View.VISIBLE) return
         fusionPreviewExpanded = !fusionPreviewExpanded
+        applyCleanChromeVisibility()
         applyFusionPreviewLayout()
+        updateFusionPreviewBadge()
         renderWizard()
     }
 
     private fun applyFusionPreviewLayout() {
         val lp = b.fusionPreviewCard.layoutParams as android.widget.FrameLayout.LayoutParams
+        val badgeLp = b.fusionPreviewBadge.layoutParams as android.widget.FrameLayout.LayoutParams
+        val expandLp = b.fusionPreviewExpandBtn.layoutParams as android.widget.FrameLayout.LayoutParams
         val dp = resources.displayMetrics.density
-        if (fusionPreviewExpanded) {
-            lp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-            lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-            lp.gravity = android.view.Gravity.FILL
-            lp.setMargins(0, 0, 0, 0)
-            b.fusionPreviewExpandBtn.text = "⤡"
-            b.overlay.avoidBottomRightPx = 0
-        } else {
-            val stageW = b.previewStage.width
-            val maxCard = (164 * dp).roundToInt()
-            val minCard = (116 * dp).roundToInt()
-            val sz = if (stageW > 0) {
-                minOf(maxCard, (stageW * 0.36f).roundToInt().coerceAtLeast(minCard))
-            } else {
-                (148 * dp).roundToInt()
+        val topHeaderH = b.topStatsAndStatusStack.height.takeIf { it > 0 }
+            ?: if (!proHud) (70 * dp).roundToInt() else (28 * dp).roundToInt()
+        val mode = resolvedFusionPreviewMode()
+        when (mode) {
+            FusionPreviewView.ViewMode.AR_OVERLAY -> {
+                val pfW = b.previewFrame.width
+                val pfH = b.previewFrame.height
+                val pfLeft: Int
+                val pfTop: Int
+                if (pfW > 0 && pfH > 0) {
+                    pfLeft = b.cameraSplitContainer.left + b.previewFrame.left
+                    pfTop = b.cameraSplitContainer.top + b.previewFrame.top
+                    lp.width = pfW
+                    lp.height = pfH
+                    lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                    lp.setMargins(pfLeft, pfTop, 0, 0)
+                } else {
+                    pfLeft = 0
+                    pfTop = 0
+                    lp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                    lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                    lp.gravity = android.view.Gravity.FILL
+                    lp.setMargins(0, 0, 0, 0)
+                    b.previewFrame.post {
+                        if (b.fusionPreviewCard.visibility == View.VISIBLE &&
+                            resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY
+                        ) {
+                            applyFusionPreviewLayout()
+                        }
+                    }
+                }
+                b.fusionPreviewCard.background = null
+                b.fusionPreviewCard.setPadding(0, 0, 0, 0)
+                val safeTop = (topHeaderH - pfTop).coerceAtLeast(0) + (6 * dp).roundToInt()
+                val sidePad = (8 * dp).roundToInt()
+                badgeLp.setMargins(sidePad, safeTop, sidePad, sidePad)
+                expandLp.setMargins(sidePad, safeTop, sidePad, sidePad)
+                b.fusionPreviewBadge.layoutParams = badgeLp
+                b.fusionPreviewExpandBtn.layoutParams = expandLp
+                b.fusionPreviewBadge.visibility = if (photoDir != null) View.VISIBLE else View.GONE
+                b.fusionPreviewExpandBtn.text = "3D ⤢"
+                b.overlay.avoidBottomRightPx = 0
             }
-            val m = (8 * dp).roundToInt()
-            lp.width = sz
-            lp.height = sz
-            lp.gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-            lp.setMargins(m, m, m, m)
-            b.fusionPreviewExpandBtn.text = "⤢"
-            b.overlay.avoidBottomRightPx = if (b.fusionPreviewCard.visibility == View.VISIBLE) sz + m * 2 else 0
+            FusionPreviewView.ViewMode.FULL_ORBIT -> {
+                lp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = android.view.Gravity.FILL
+                lp.setMargins(0, topHeaderH, 0, 0)
+                b.fusionPreviewCard.setBackgroundResource(R.drawable.bg_fusion_preview_card)
+                val pad = (1 * dp).roundToInt().coerceAtLeast(1)
+                b.fusionPreviewCard.setPadding(pad, pad, pad, pad)
+                val bm = (5 * dp).roundToInt()
+                val em = (4 * dp).roundToInt()
+                badgeLp.setMargins(bm, bm, bm, bm)
+                expandLp.setMargins(em, em, em, em)
+                b.fusionPreviewBadge.layoutParams = badgeLp
+                b.fusionPreviewExpandBtn.layoutParams = expandLp
+                b.fusionPreviewBadge.visibility = View.VISIBLE
+                b.fusionPreviewExpandBtn.text = "⤡"
+                b.overlay.avoidBottomRightPx = 0
+            }
+            FusionPreviewView.ViewMode.MINI_ORBIT -> {
+                val stageW = b.previewStage.width
+                val maxCard = (156 * dp).roundToInt()
+                val minCard = (112 * dp).roundToInt()
+                val sz = if (stageW > 0) {
+                    minOf(maxCard, (stageW * 0.34f).roundToInt().coerceAtLeast(minCard))
+                } else {
+                    (142 * dp).roundToInt()
+                }
+                val m = (8 * dp).roundToInt()
+                lp.width = sz
+                lp.height = sz
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.END
+                lp.setMargins(m, topHeaderH + (6 * dp).roundToInt(), m, m)
+                b.fusionPreviewCard.setBackgroundResource(R.drawable.bg_fusion_preview_card)
+                val pad = (1 * dp).roundToInt().coerceAtLeast(1)
+                b.fusionPreviewCard.setPadding(pad, pad, pad, pad)
+                val bm = (5 * dp).roundToInt()
+                val em = (4 * dp).roundToInt()
+                badgeLp.setMargins(bm, bm, bm, bm)
+                expandLp.setMargins(em, em, em, em)
+                b.fusionPreviewBadge.layoutParams = badgeLp
+                b.fusionPreviewExpandBtn.layoutParams = expandLp
+                b.fusionPreviewBadge.visibility = View.VISIBLE
+                b.fusionPreviewExpandBtn.text = "⤢"
+                b.overlay.avoidBottomRightPx = 0
+            }
         }
         b.fusionPreviewCard.layoutParams = lp
-        b.fusionPreviewView.setFullscreenPointScale(fusionPreviewExpanded)
+        b.fusionPreviewView.setViewMode(mode)
     }
 
     private fun updateFusionPreviewBadge() {
@@ -5536,7 +5844,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             fs != null && fs.savedCount > 0 -> "$ptsLabel pts · ${fs.savedCount} HD"
             else -> "$ptsLabel pts"
         }
-        b.fusionPreviewBadge.setIfChanged(text)
+        val modeTag = if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) " · AR" else ""
+        if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) {
+            b.fusionPreviewBadge.visibility = View.VISIBLE
+        }
+        b.fusionPreviewBadge.setIfChanged("$text$modeTag")
     }
 
     private fun startLiveMesh() {
@@ -5853,6 +6165,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         analysisSize = inf.analysisSizes.firstOrNull()
         b.previewStage.post { fitPreviewToScreen(force = true) }
         b.overlay.sensorOrientation = inf.sensorOrientation
+        b.fusionPreviewView.sensorOrientation = inf.sensorOrientation
         liveMesh.sensorOrientation = inf.sensorOrientation
         processor.sensorOrientation = inf.sensorOrientation
         processor.maxFocusDiopters = inf.maxDiopters.takeIf { it > 1f } ?: 10f
@@ -6238,7 +6551,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     if (entry != null && pose != null) {
                         b.fusionPreviewView.pushFrame(null, null, pose, isKeyframe = true)
                     }
-                    b.overlay.splatDomeGuide = activeStill.dome.snapshot()
+                    if (activeStill === splatSession) {
+                        b.overlay.splatDomeGuide = activeStill.dome.snapshot()
+                    }
                 }
                 main.post {
                     if (!isFinishing && !isDestroyed) {
@@ -6866,6 +7181,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             textSize = 11.5f
             setTextColor(0xFF94A3B8.toInt())
         })
+        liveLaserAfHealth(st)?.let { afAlert ->
+            titleCol.addView(TextView(this).apply {
+                text = (if (afAlert.isError) "⚠ " else "") + afAlert.cueText
+                textSize = 11.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(afAlert.color)
+                setPadding(0, px(3f), 0, 0)
+            })
+        }
         hdr.addView(titleCol)
         hdr.addView(TextView(this).apply {
             text = "Cancel"
@@ -7613,6 +7937,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val show = !liveMeshActive && inScanStep && !recordingOpen && (proHud || inMaskFlow || locked)
         bar.visibility = if (show) View.VISIBLE else View.GONE
         b.scanBoxSlot.visibility = if (show) View.VISIBLE else View.GONE
+        syncCleanAutoBoxButton()
         if (!show) return
 
         val d = resources.displayMetrics.density
@@ -7969,8 +8294,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 return
             }
         } else if (vr == null || !vr.tracking) {
-            if (vr != null) toggleVioTracking() else ensureVio()
-            notifyAutoBox("Starting VIO — move phone gently to initialize, then tap Box 1/2: Long")
+            if (vr != null) {
+                toggleVioTracking()
+            } else {
+                ensureVio {
+                    if (!isFinishing && !isDestroyed && vio?.tracking != true) {
+                        toggleVioTracking()
+                    }
+                }
+            }
+            notifyAutoBox("Starting VIO — move phone gently to initialize, then tap 3D Box")
             updateScanBoxBar()
             return
         }
@@ -8552,7 +8885,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             // live_intrinsics.json + vendor intrinsics handle camera geometry automatically.
             // With stereo rig active, epipolar stereo laser removes focus-lock and laser-plane prerequisites.
             boardConfirmed = true,
-            focusLocked = stereoLaserReady || info?.manualFocus != true || st?.manualFocus == true,
+            focusLocked = stereoLaserReady || info?.manualFocus != true || st?.manualFocus == true ||
+                st?.focusMode != AppSettings.FocusMode.LOCKED,
             calibrated = true,
             planeReady = stereoLaserReady || r.flag(H.PLANE_OK),
         )
@@ -8588,7 +8922,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (wizard.step != prevStep) {
             planeRefitMarksRequested = false
-            if (wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY && preScanVioActive) {
+            // Always tear down VIO + any old-frame 3D box / pre-scan photos on every tab switch
+            // so accumulated drift from a previous tab can never corrupt the next capture.
+            cancelPendingAutoBox(updateUi = false)
+            if (::processor.isInitialized && processor.targetTracker.isLocked) {
+                clearTrackedTarget()
+            }
+            if (preScanVioActive || preScanPhotoSession != null) {
                 preScanVioActive = false
                 preScanBaLockAttemptedForPass = false
                 processor.preScanVioActive = false
@@ -8597,13 +8937,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             if (wizard.step != Step.DONE) {
                 resumeViewfinderAfterBackgroundWork()
             }
-            if (shouldKeepVioStopped()) {
-                stopVioAfterFinishedScan()
-            } else if (vio == null || vio?.released == true) {
-                ensureVio()
-            }
+            stopVioAfterFinishedScan()
             b.fusionPreviewView.clearPreview()
             syncMinimapPreview()
+            updateScanBoxBar()
         }
         syncSplatCameraMode()
         renderWizard()
@@ -8932,11 +9269,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             null,
                         )
                         else -> listOf(
-                            if (st.focusMode == AppSettings.FocusMode.LOCKED && st.manualFocus) {
-                                Act("Unlock AF") { unlockFocus() }
-                            } else {
-                                Act("Lock Focus", enabled = d != null) { d?.let { lockFocus(it) } }
-                            },
                             Act("Laser Plane") {
                                 ensureLaserOn()
                                 processor.command(Cmd.PLANE_START) { msg ->
@@ -8950,6 +9282,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 processor.command(Cmd.CALIB_START)
                             },
                             Act("Board / K") { chooseBoardOrImport(kFocus) },
+                            if (st.focusMode == AppSettings.FocusMode.LOCKED) {
+                                Act("Use Laser AF") { unlockFocus() }
+                            } else {
+                                Act("Lock Focus", enabled = d != null) { d?.let { lockFocus(it) } }
+                            },
                         )
                     }
                 } else {
@@ -9122,13 +9459,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                     body = "$focusLine\n$stereoLine\n$activePlaneLine"
                     acts = listOf(
-                        if (hasLaserD) {
-                            Act("Laser AF Lock") { applyStereoAutofocusAndLock() }
-                        } else if (d != null && (!st.manualFocus || st.focusMode != AppSettings.FocusMode.LOCKED)) {
-                            Act("Lock Focus") { lockFocus(d) }
-                        } else {
-                            Act("Laser AF Lock", enabled = false) {}
-                        },
                         Act("Refit Plane", enabled = stereoOn) {
                             planeRefitMarksRequested = true
                             processor.clearAutoLaserPlane()
@@ -9143,17 +9473,32 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             }
                             Toast.makeText(this, "Laser plane cleared — sweep flat textured desk/wall 16–45 cm (VIO-surface)", Toast.LENGTH_SHORT).show()
                         },
-                        if (st.focusMode != AppSettings.FocusMode.LOCKED) {
-                            Act("AF Curve") { promptStartFocusCurveCalibration() }
-                        } else if (stereoOn && boardPlane != null) {
-                            Act(if (st.stereoLaserDirect) "Use Board" else "Use Stereo") {
-                                AppSettings.saveStereoLaserDirect(this, forceAutoPlane = !st.stereoLaserDirect)
-                                applySettingsLive()
-                            }
+                        if (st.focusMode == AppSettings.FocusMode.LOCKED) {
+                            Act("Use Laser AF") { applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF) }
                         } else {
                             Act("AF Curve") { promptStartFocusCurveCalibration() }
                         },
-                        Act("Range / Sweep") { showRangeDialog() },
+                        when {
+                            st.focusMode == AppSettings.FocusMode.LOCKED ->
+                                Act("AF Curve") { promptStartFocusCurveCalibration() }
+                            stereoOn && boardPlane != null ->
+                                Act(if (st.stereoLaserDirect) "Use Board" else "Use Stereo") {
+                                    AppSettings.saveStereoLaserDirect(this, forceAutoPlane = !st.stereoLaserDirect)
+                                    applySettingsLive()
+                                }
+                            else ->
+                                Act("Range / Sweep") { showRangeDialog() }
+                        },
+                        when {
+                            st.focusMode == AppSettings.FocusMode.LOCKED || (stereoOn && boardPlane != null) ->
+                                Act("Range / Sweep") { showRangeDialog() }
+                            hasLaserD ->
+                                Act("Lock Focus") { applyStereoAutofocusAndLock() }
+                            d != null ->
+                                Act("Lock Focus") { lockFocus(d) }
+                            else ->
+                                Act("Lock Focus", enabled = false) {}
+                        },
                     )
                 }
             }
@@ -9258,6 +9603,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val kdLiveTag = if (processor.focusIntrinsicsModel.hasEmpiricalCurve) " · K(D)" else ""
                 val meshSlice = processor.targetTracker.latestMeshSlice
                 val hasRoughMesh = processor.targetTracker.roughMesh != null
+                val afHealth = liveLaserAfHealth(st)
                 val focusNote = when {
                     processor.boxAutofocusEnabled && hasRoughMesh && meshSlice != null && meshSlice.valid && boxFocusD.isFinite() && boxFocusD > 0.2f -> {
                         val tag = when {
@@ -9276,6 +9622,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     sw.enabled && sw.sweeping -> "Laser Sweep ${sw.nearCm}↔${sw.farCm} cm (@ ${sw.activeCm} cm · ±%.2fD · ${sw.detectedDepthBins} depths)".format(Locale.US, sw.activeDofHalfBandD)
                     sw.enabled && sw.detectedDepthBins > 0 -> "Laser AF ${sw.activeCm} cm (1 depth · no sweep)"
                     sw.enabled -> "Laser Sweep (waiting for laser)"
+                    processor.liveLaserAfEnabled && afHealth != null ->
+                        "⚠ ${afHealth.cueText}"
                     processor.liveLaserAfEnabled && liveLaserD.isFinite() && liveLaserD > 0.2f ->
                         "Live Laser AF ${(100f / liveLaserD).roundToInt()} cm"
                     processor.liveLaserAfEnabled -> "Live Laser AF (aim laser)"
@@ -9307,28 +9655,41 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 toggleScan(laserOnly = true)
                             },
                             Act(getString(R.string.act_finish), enabled = open) { finishLaserOnlyScan() },
-                            Act(if (fusionPreviewExpanded) "Camera" else "3D Preview") { toggleFusionPreviewExpanded() },
+                            Act(
+                                when {
+                                    fusionPreviewExpanded -> "Camera"
+                                    arScanOverlayEnabled -> "AR: ON"
+                                    else -> "AR: OFF"
+                                },
+                            ) {
+                                if (fusionPreviewExpanded) toggleFusionPreviewExpanded() else toggleArScanOverlay()
+                            },
                             Act(getString(R.string.act_discard), enabled = open) { discardScan() },
                         )
                     }
                 } else {
-                    val cue = when {
-                        open && scanOpening -> "Starting scan…"
-                        open && rangePausedByApp -> "Out of range · move to $loCm–$hiCm cm"
-                        open && capturingNow -> "Capturing · $recFrames sweeps$hdTag · $laserPts pts"
-                        open -> "Paused · $recFrames sweeps$hdTag"
-                        autoBoxStage == AutoBoxStage.PICK_LONG -> "Box 1/2 · Tap object to mask"
-                        autoBoxStage == AutoBoxStage.PREVIEW_LONG -> "Box 1/2 masked · Tap ✓ Next"
-                        autoBoxStage == AutoBoxStage.PICK_WIDE || autoBoxView1 != null -> "Box 2/2 · Turn ~90° & tap object"
+                    val (cue, cueColor) = when {
+                        open && scanOpening -> "Starting scan…" to 0xFFCBD5E1.toInt()
+                        open && rangePausedByApp -> "Out of range · move to $loCm–$hiCm cm" to 0xFFFDA4AF.toInt()
+                        open && capturingNow && afHealth != null && afHealth.isError ->
+                            "⚠ ${afHealth.cueText}" to afHealth.color
+                        open && capturingNow -> "Capturing · $recFrames sweeps$hdTag · $laserPts pts" to 0xFFCBD5E1.toInt()
+                        open -> "Paused · $recFrames sweeps$hdTag" to 0xFFCBD5E1.toInt()
+                        autoBoxStage == AutoBoxStage.PICK_LONG -> "Box 1/2 · Tap object to mask" to 0xFFCBD5E1.toInt()
+                        autoBoxStage == AutoBoxStage.PREVIEW_LONG -> "Box 1/2 masked · Tap ✓ Next" to 0xFFCBD5E1.toInt()
+                        autoBoxStage == AutoBoxStage.PICK_WIDE || autoBoxView1 != null -> "Box 2/2 · Turn ~90° & tap object" to 0xFFCBD5E1.toInt()
                         preScanVioActive && vio?.initialized == true && vio?.localMapBaLocked == true ->
-                            "3D map locked$hdTag · Tap Start Scan"
+                            "3D map locked$hdTag · Tap Start Scan" to 0xFFCBD5E1.toInt()
                         preScanVioActive ->
-                            "Orbit slowly (laser OFF), then tap Lock Map"
+                            "Orbit slowly (laser OFF), then tap Lock Map" to 0xFFCBD5E1.toInt()
+                        afHealth != null ->
+                            (if (afHealth.isError) "⚠ ${afHealth.cueText}" else afHealth.cueText) to afHealth.color
                         else ->
-                            "Ready · Sweep slowly across object"
+                            "Ready · Sweep slowly across object" to 0xFFCBD5E1.toInt()
                     }
                     body = cue
                     b.cleanSmartCue.setIfChanged(cue)
+                    b.cleanSmartCue.setTextColor(cueColor)
                     val toolsCnt = activeCleanToolsCount()
                     b.cleanToolsBadge.visibility = if (toolsCnt > 0) View.VISIBLE else View.GONE
                     if (toolsCnt > 0) b.cleanToolsBadge.setIfChanged(toolsCnt.toString())
@@ -9457,6 +9818,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                     body = cue
                     b.cleanSmartCue.setIfChanged(cue)
+                    b.cleanSmartCue.setTextColor(0xFFCBD5E1.toInt())
                     b.cleanSplatInfoText.setIfChanged("$modeTag · $maxPhotos HD Photos")
                     val toolsCnt = activeCleanToolsCount()
                     b.cleanToolsBadge.visibility = if (toolsCnt > 0) View.VISIBLE else View.GONE
@@ -9483,8 +9845,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
             Step.DONE -> {
-                title = R.string.title_done
+                title = when {
+                    doneProcessingActive -> R.string.title_done_processing
+                    doneProcessingFailed -> R.string.title_done_failed
+                    else -> R.string.title_done_finished
+                }
                 body = copyNote
+                val openCloudLabel = getString(R.string.act_open_cloud)
                 when (lastCaptureKind) {
                     Step.SPLAT -> {
                         val dir = splatFinishedDir
@@ -9502,14 +9869,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         }
                         acts = if (fusionDir != null) {
                             listOf(
+                                res?.splatName?.let { name -> Act(openCloudLabel) { openCloudView(name) } },
                                 Act("Fuse & Mesh") { postProcessSession(fusionDir, splatOnly = false) },
-                                res?.splatName?.let { name -> Act("View Cloud") { openCloudView(name) } },
                                 res?.plyFile?.let { ply -> Act(getString(R.string.act_share_ply)) { shareScan(ply) } },
                                 Act(getString(R.string.act_new_scan)) { newScan() },
                             )
                         } else {
                             listOf(
-                                res?.splatName?.let { name -> Act("View Cloud") { openCloudView(name) } },
+                                res?.splatName?.let { name -> Act(openCloudLabel) { openCloudView(name) } },
                                 res?.plyFile?.let { ply -> Act(getString(R.string.act_share_ply)) { shareScan(ply) } },
                                 Act(getString(R.string.act_new_scan)) { newScan() },
                                 res?.stlFile?.let { stl -> Act("Save & Share STL") { saveAndShareStl(stl.absolutePath) } },
@@ -9529,6 +9896,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         )
                     }
                 }
+                renderDoneStatusCard(title, body)
             }
         }
         b.stepTitle.setIfChanged(getString(title))
@@ -9659,7 +10027,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     wideGradeA != null -> "K ${wideGradeA.grade.label}"
                     else -> null
                 }
+                val calibAfHealth = liveLaserAfHealth(st)
                 val focusShort = when {
+                    calibAfHealth != null ->
+                        (if (calibAfHealth.isError) "⚠ " else "") + calibAfHealth.cueText
                     fmRng != null && kTag != null ->
                         "Focus: %s · %s (%.0f–%.0f cm)".format(Locale.US, st.focusMode.label, kTag, 100.0 / fmRng.second, 100.0 / fmRng.first)
                     fmRng != null ->
@@ -9670,10 +10041,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         "Focus: ${st.focusMode.label}"
                 }
                 b.cleanCalibFocusText.setIfChanged(focusShort)
+                b.cleanCalibFocusText.setTextColor(calibAfHealth?.color ?: 0xFF94A3B8.toInt())
                 // Active calibration 1-line progress cue
                 if (fullRigCalibActive || focusCurveActive || calibActive || planeActive) {
                     val cueLine = body.lineSequence().firstOrNull { it.isNotBlank() } ?: "Calibrating…"
                     b.cleanSmartCue.setIfChanged(cueLine)
+                    b.cleanSmartCue.setTextColor(0xFFCBD5E1.toInt())
                 }
                 // Bind Clean Calibrate action pills directly to `acts`
                 val calibBtns = listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4)
@@ -9693,6 +10066,133 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         updateScanBoxBar()
         syncVioPointsAndPreScanUi()
         applyCleanChromeVisibility()
+    }
+
+    private fun renderDoneStatusCard(titleResId: Int, body: String) {
+        if (!::b.isInitialized) return
+        b.doneStatusTitle.setIfChanged(getString(titleResId))
+        b.doneStatusSummary.setIfChanged(body)
+        if (doneProcessingActive) {
+            b.doneProgressSpinner.visibility = View.VISIBLE
+            b.doneStatusBadge.visibility = View.GONE
+            b.doneStatusTitle.setTextColor(0xFFF8FAFC.toInt())
+            b.donePrimaryBtn.visibility = View.GONE
+            b.doneSecondaryRow.visibility = View.GONE
+            donePrimaryAction = null
+            doneSecActions.fill(null)
+            return
+        }
+
+        b.doneProgressSpinner.visibility = View.GONE
+        b.doneStatusBadge.visibility = View.VISIBLE
+        if (doneProcessingFailed) {
+            b.doneStatusBadge.setIfChanged("!")
+            b.doneStatusBadge.setBackgroundResource(R.drawable.bg_shutter_discard)
+            b.doneStatusBadge.setTextColor(0xFFFDA4AF.toInt())
+            b.doneStatusTitle.setTextColor(0xFFFDA4AF.toInt())
+        } else {
+            b.doneStatusBadge.setIfChanged("✓")
+            b.doneStatusBadge.setBackgroundResource(R.drawable.bg_shutter_finish)
+            b.doneStatusBadge.setTextColor(0xFF052E16.toInt())
+            b.doneStatusTitle.setTextColor(0xFFF8FAFC.toInt())
+            val doneDir = exporting
+            if (doneDir != null && doneHapticFiredForDir != doneDir) {
+                doneHapticFiredForDir = doneDir
+                val hapticFlag = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    android.view.HapticFeedbackConstants.CONFIRM
+                } else {
+                    android.view.HapticFeedbackConstants.LONG_PRESS
+                }
+                b.doneStatusCard.performHapticFeedback(hapticFlag)
+            }
+        }
+
+        var primaryLabel: String? = null
+        var primaryIsCloud = true
+        var primaryAct: (() -> Unit)? = null
+        val secList = ArrayList<Pair<String, () -> Unit>>(3)
+
+        when (lastCaptureKind) {
+            Step.SPLAT -> {
+                val dir = splatFinishedDir
+                if (!doneProcessingFailed && dir != null) {
+                    primaryLabel = "Train Splat"
+                    primaryIsCloud = false
+                    primaryAct = { postProcessSession(dir, splatOnly = true) }
+                    secList += "Export to PC" to { exportSplatSessionToPc(dir) }
+                }
+                secList += getString(R.string.act_new_scan) to { newScan() }
+            }
+            Step.FUSION, Step.LASER_ONLY -> {
+                val res = laserOnlyExportResult
+                val fusionDir = fusionReadyDir?.takeIf {
+                    it == exporting && File(it, SplatCaptureSession.MANIFEST_NAME).isFile
+                }
+                val splatName = res?.splatName
+                if (splatName != null) {
+                    primaryLabel = getString(R.string.act_open_cloud)
+                    primaryIsCloud = true
+                    primaryAct = { openCloudView(splatName) }
+                }
+                if (fusionDir != null) {
+                    secList += "Fuse & Mesh" to { postProcessSession(fusionDir, splatOnly = false) }
+                }
+                res?.plyFile?.let { ply ->
+                    secList += getString(R.string.act_share_ply) to { shareScan(ply) }
+                }
+                if (fusionDir == null) {
+                    res?.stlFile?.let { stl ->
+                        secList += "Save STL" to { saveAndShareStl(stl.absolutePath) }
+                    }
+                }
+                secList += getString(R.string.act_new_scan) to { newScan() }
+            }
+            else -> {
+                val uri = copied?.scanUri
+                val sessionDir = fusionReadyDir?.takeIf {
+                    it == exporting && (File(it, "frames.csv").isFile || File(it, "session.json").isFile)
+                }
+                if (sessionDir != null) {
+                    secList += "Fuse & Mesh" to { postProcessSession(sessionDir, splatOnly = false) }
+                }
+                if (uri != null) {
+                    secList += getString(R.string.act_share_ply) to { sharePly(uri) }
+                }
+                secList += getString(R.string.act_new_scan) to { newScan() }
+            }
+        }
+
+        donePrimaryAction = primaryAct
+        if (primaryLabel != null && primaryAct != null) {
+            b.donePrimaryBtn.visibility = View.VISIBLE
+            b.donePrimaryBtn.setIfChanged(primaryLabel)
+            b.donePrimaryBtn.setBackgroundResource(
+                if (primaryIsCloud) R.drawable.bg_shutter_finish else R.drawable.bg_shutter_primary,
+            )
+            b.donePrimaryBtn.setTextColor(
+                if (primaryIsCloud) 0xFF052E16.toInt() else 0xFFFFFFFF.toInt(),
+            )
+        } else {
+            b.donePrimaryBtn.visibility = View.GONE
+        }
+
+        val secBtns = listOf(b.doneSecBtn1, b.doneSecBtn2, b.doneSecBtn3)
+        doneSecActions.fill(null)
+        if (secList.isEmpty()) {
+            b.doneSecondaryRow.visibility = View.GONE
+        } else {
+            b.doneSecondaryRow.visibility = View.VISIBLE
+            secBtns.forEachIndexed { idx, tv ->
+                val item = secList.getOrNull(idx)
+                if (item != null) {
+                    tv.visibility = View.VISIBLE
+                    tv.setIfChanged(item.first)
+                    doneSecActions[idx] = item.second
+                } else {
+                    tv.visibility = View.GONE
+                }
+            }
+        }
     }
 
     private fun TextView.setIfChanged(s: String) {
@@ -10779,9 +11279,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun unlockFocus() {
         prefs().edit().putBoolean("manual_focus", false).apply()
-        AppSettings.saveFocusMode(this, AppSettings.FocusMode.LOCKED)
-        applySettingsLive()
-        renderWizard()
+        applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF, notify = true)
     }
 
     private fun ensureLaserOn() {
@@ -11176,7 +11674,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val globalBaRes = if (globalBaSnap != 0L) {
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed && exporting == dir) {
-                                copyNote = "Running HTP FP16 6-DoF Global BA + Full-Scan Laser Depth…"
+                                copyNote = "Running GPU FP32 896×672 6-DoF Global BA + Full-Scan Laser Depth…"
                                 renderWizard()
                             }
                         }
@@ -11369,11 +11867,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             }
                         }.getOrNull()
                     } else null
-                    // 2. Post-Scan HTP FP16 Global BA + Upgrade #1 (Full-Scan 640x480 Laser Depth Coupling).
+                    // 2. Post-Scan GPU FP32 896x672 Global BA + Upgrade #1 (Full-Scan 640x480 Laser Depth Coupling).
                     val globalBaRes = if (globalBaSnap != 0L) {
                         runOnUiThread {
                             if (!isFinishing && !isDestroyed && exporting == dir) {
-                                copyNote = "Running HTP FP16 6-DoF Global BA + Full-Scan Laser Depth…"
+                                copyNote = "Running GPU FP32 896×672 6-DoF Global BA + Full-Scan Laser Depth…"
                                 renderWizard()
                             }
                         }
@@ -11382,6 +11880,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
                             sessionDirPath = dir.absolutePath,
                             wideToVioTdShiftSec = wideToVioTdShiftSec,
+                            preferCnnLaser = useCnnPost,
                         )
                     } else null
                     val vioPolish = if (allowVioLoopPolish) {
@@ -11396,6 +11895,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }.getOrNull()
                     } else null
+                    val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
+                    // 2b. Session-only Post-BA 3-DoF rigid laser plane refinement BEFORE Cross-Sweep P2Pl
+                    //     so any small rig/diode shift is removed cleanly before P2Pl optimizes camera poses!
+                    val postBaPlaneRef = if (usePostBaPlaneRefine && globalBaOk && File(dir, "laser").isDirectory) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && exporting == dir) {
+                                copyNote = "Refining 3-DoF laser plane (session-only)…"
+                                renderWizard()
+                            }
+                        }
+                        runCatching {
+                            LaserOnlyExporter.refineSessionLaserPlanePostBa(dir, preferCnnLaser = useCnnPost)
+                        }.getOrNull()
+                    } else null
+                    val overridePlane4 = postBaPlaneRef?.refinedPlane?.let {
+                        doubleArrayOf(it.nx, it.ny, it.nz, it.dMm)
+                    }
                     // 3. Upgrade #2: 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF Polish.
                     val p2plRes = if (allowVioLoopPolish && File(dir, "laser").isDirectory) {
                         runOnUiThread {
@@ -11408,6 +11924,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             sessionDirPath = dir.absolutePath,
                             preferCnnLaser = useCnnPost,
                             wideToVioTdShiftSec = wideToVioTdShiftSec,
+                            overridePlane4 = overridePlane4,
                         )
                     } else null
                     val p2plApplied = if (p2plRes != null) {
@@ -11421,7 +11938,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             )
                         }.getOrDefault(false)
                     } else false
-                    val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
                     // Never stack legacy 1D-stripe Kotlin ICP on top of 6-DoF Global BA or 2-Stage Cross-Sweep P2Pl.
                     val runLaserIcpLoop = useLoopClosure &&
                         !globalBaOk &&
@@ -11436,10 +11952,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             loopClosureEnabled = runLaserIcpLoop,
                             context = applicationContext,
                             cnnPostProcessEnabled = useCnnPost && preCnnReport == null,
-                            planeRefinementEnabled = usePostBaPlaneRefine && globalBaOk && !p2plApplied,
+                            planeRefinementEnabled = usePostBaPlaneRefine && globalBaOk && (postBaPlaneRef != null || !p2plApplied),
                             usingBoardCalibratedPlane = usedBoardPlane,
                             globalBaAccepted = globalBaOk,
                             generateStl = false,
+                            preRefinedPlane = postBaPlaneRef,
                             onStatus = { msg ->
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed && exporting == dir) {
@@ -11453,6 +11970,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == dir) {
                             res.onSuccess { out ->
+                                doneProcessingActive = false
+                                doneProcessingFailed = false
                                 laserOnlyExportResult = out
                                 if (migratedPhotoCount >= 3) {
                                     fusionReadyDir = dir
@@ -11477,6 +11996,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 copyNote = "Fusion scan ready: ${out.points} pts from ${out.frames} sweeps$photoPart (${out.poseSource}).$vioLoopNote$p2plNote$cnnNote$planeNote$loopNote$cleanNote"
                                 renderWizard()
                             }.onFailure { err ->
+                                doneProcessingActive = false
+                                doneProcessingFailed = true
                                 if (migratedPhotoCount >= 3) {
                                     fusionReadyDir = dir
                                 }
@@ -11490,6 +12011,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     Log.e(TAG, "finishLaserOnlyScan background failure", t)
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == dir) {
+                            doneProcessingActive = false
+                            doneProcessingFailed = true
                             copyNote = "Laser-only export failed: ${t.message ?: t.javaClass.simpleName}"
                             renderWizard()
                         }
@@ -11500,6 +12023,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         copied = null
         exporting = dir
+        doneProcessingActive = true
+        doneProcessingFailed = false
+        doneHapticFiredForDir = null
         freezeViewfinderForBackgroundWork(dir)
         syncSplatCameraMode()
         copyNote = when {
@@ -12052,7 +12578,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     }
                 }
                 active.dome.setTelemetry(telem)
-                b.overlay.splatDomeGuide = active.dome.snapshot()
+                if (!isFusionPass1 && active === splatSession) {
+                    b.overlay.splatDomeGuide = active.dome.snapshot()
+                } else if (b.overlay.splatDomeGuide != null && splatSession == null) {
+                    b.overlay.splatDomeGuide = null
+                }
 
                 if (lucky) {
                     if (!splatLuckyBurst.armed) {
@@ -12207,6 +12737,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
         lastCaptureKind = Step.SPLAT
         exporting = s.sessionDir
+        doneProcessingActive = true
+        doneProcessingFailed = false
+        doneHapticFiredForDir = null
         splatFinishedDir = null
         splatFinishedCount = s.savedCount
         splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
@@ -12287,6 +12820,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
+                            doneProcessingActive = false
+                            doneProcessingFailed = false
                             splatFinishedDir = s.sessionDir
                             splatFinishedCount = finalCount
                             splatFinishedResolution = finalResolution
@@ -12299,6 +12834,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     Log.e(TAG, "finishSplatScan background failure", t)
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
+                            doneProcessingActive = false
+                            doneProcessingFailed = true
                             splatFinishedDir = s.sessionDir
                             copyNote = "Splat save failed: ${t.message ?: t.javaClass.simpleName}"
                             renderWizard()
@@ -12524,6 +13061,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.command(Cmd.CLOUD_CLEAR)
         copied = null
         exporting = null
+        doneProcessingActive = false
+        doneProcessingFailed = false
+        doneHapticFiredForDir = null
+        donePrimaryAction = null
+        doneSecActions.fill(null)
         laserOnlyExportResult = null
         fusionReadyDir = null
         splatFinishedDir = null
@@ -12538,6 +13080,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         runOnUiThread {
             // a later Finish owns the Saved step now
             if (!isFinishing && !isDestroyed && exporting == dir) {
+                doneProcessingActive = false
+                doneProcessingFailed = res.isFailure
                 copied = res.getOrNull()
                 copyNote = res.fold(
                     { savedText(it) + extraNote },
@@ -13318,6 +13862,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val PREF_DUAL_CAM_PREVIEW = "dual_cam_preview"
         const val PREF_HUD_COMPACT = "hud_compact"
         const val PREF_GPU_MAX_LOCK = "gpu_max_clock_lock"
+        const val PREF_AR_SCAN_OVERLAY = "ar_scan_overlay_enabled"
 
         const val TAG = "EasyScanner"
         const val HUD_PERIOD_MS = 100L

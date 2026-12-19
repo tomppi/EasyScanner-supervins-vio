@@ -1815,6 +1815,10 @@ void backendWorkerLoop(VioState *st) {
             kf.p3d_cam.push_back(raw_p3);
             kf.n_kp++;
           }
+          kf.cam0_fx_sc = static_cast<float>(job.cam0_fx_sc);
+          kf.cam0_fy_sc = static_cast<float>(job.cam0_fy_sc);
+          kf.cam0_dcx = static_cast<float>(job.cam0_dcx);
+          kf.cam0_dcy = static_cast<float>(job.cam0_dcy);
 
           // Capture full-res 960x720 UW luma (zero-copy shared_ptr into Global BA for full-image
           // GPU coarse-to-fine ZNCC track completion) AND extract compact 15x15 patches as live
@@ -4318,18 +4322,18 @@ static supervins::OfflineGlobalRacoBa::MatchFn makeGlobalBaMatcher() {
   };
 }
 
-/// Configures offline unquantized FP16 RaCo (1024-2048 kp) + ALIKED (128-D) + LightGlue+
-/// onto `bopt` & `outMatchFn` for offline Pre-Scan BA and Post-Scan Global BA.
-/// Falls back cleanly to legacy 64-D XFeat + LighterGlue if offline FP16 models are unavailable.
+/// Configures offline high-res 896x672 FP32 RaCo (1024-2048 kp) + ALIKED (128-D) + LightGlue+
+/// onto `bopt` & `outMatchFn` for Post-Scan Global BA.
+/// Falls back cleanly to legacy 64-D XFeat + LighterGlue if offline models are unavailable.
 static void configureOfflineFp16Ba(
     supervins::OfflineGlobalRacoBa::Options &bopt,
     supervins::OfflineGlobalRacoBa::MatchFn &outMatchFn,
     int maxKp,
     int maxLgUpgradePairs,
     int maxLgTotalPairs,
-    bool preferHtpNpu) {
+    bool preferGpuFp32) {
   auto &eng = supervins::OfflineRacoAlikedLg::instance();
-  if (!eng.isConfigured() || !eng.ensureLoaded(preferHtpNpu)) {
+  if (!eng.isConfigured() || !eng.ensureLoaded(preferGpuFp32)) {
     outMatchFn = makeGlobalBaMatcher();
     return;
   }
@@ -4377,16 +4381,18 @@ static void configureOfflineFp16Ba(
     const bool needScale = (std::fabs(sx - 1.0f) > 1e-4f || std::fabs(sy - 1.0f) > 1e-4f);
     if (needScale) {
       for (int i = 0; i < nKp; ++i) {
-        dst.kp[i * 2 + 0] *= sx;
-        dst.kp[i * 2 + 1] *= sy;
+        dst.kp[i * 2 + 0] = (dst.kp[i * 2 + 0] + 0.5f) * sx - 0.5f;
+        dst.kp[i * 2 + 1] = (dst.kp[i * 2 + 1] + 0.5f) * sy - 0.5f;
         dst.cov[i * 3 + 0] *= sx * sx;
         dst.cov[i * 3 + 1] *= sx * sy;
         dst.cov[i * 3 + 2] *= sy * sy;
       }
     }
 
+    const auto kf_cam = cam.withFocusCorrection(
+        src.cam0_fx_sc, src.cam0_fy_sc, src.cam0_dcx, src.cam0_dcy);
     for (int i = 0; i < nKp; ++i) {
-      const Eigen::Vector2d un = cam.undistort(dst.kp[i * 2 + 0], dst.kp[i * 2 + 1]);
+      const Eigen::Vector2d un = kf_cam.undistort(dst.kp[i * 2 + 0], dst.kp[i * 2 + 1]);
       dst.un[i * 2 + 0] = float(un.x());
       dst.un[i * 2 + 1] = float(un.y());
     }
@@ -4962,7 +4968,8 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioLockPreScanBa(
 
 static jdoubleArray solveGlobalBaAndFreeImpl(
     JNIEnv *env, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ,
-    jstring sessionDirJ = nullptr, jdouble wideToVioTdShiftSec = 0.0) {
+    jstring sessionDirJ = nullptr, jdouble wideToVioTdShiftSec = 0.0,
+    jboolean preferCnnLaser = JNI_TRUE) {
   std::unique_ptr<supervins::OfflineGlobalRacoBa::Snapshot> snap(
       reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
   if (!snap) return nullptr;
@@ -4979,25 +4986,29 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
   bopt.max_lg_fallback_pairs = 300;
   bopt.enable_full_img_zncc_completion = true;
   bopt.include_wide_points_in_output = true;
+  // Post-Scan Global BA runs at full 896x672 FP32 + Full-Scan Laser Depth: use Pre-Scan BA Lock
+  // poses as a high-quality initial guess rather than hard-pinning them to lower-res visual-only poses.
+  bopt.unfreeze_prescan_anchors = true;
   supervins::OfflineGlobalRacoBa::MatchFn matchFn;
-  // Post-scan Global BA runs after live VIO pauses, so run the full FP16 models on Hexagon HTP NPU!
-  configureOfflineFp16Ba(bopt, matchFn, /*maxKp=*/1536, /*maxLgUpgradePairs=*/250, /*maxLgTotalPairs=*/320,
-                         /*preferHtpNpu=*/true);
+  // Post-scan Global BA runs after live VIO pauses: full 896x672 FP32 compute on Adreno GPU
+  // (`QNN-GPU-FP32`) with elevated LightGlue+ rescue budget (640 total / 500 upgrade @ thr=180).
+  configureOfflineFp16Ba(bopt, matchFn, /*maxKp=*/1536, /*maxLgUpgradePairs=*/500, /*maxLgTotalPairs=*/640,
+                         /*preferGpuFp32=*/true);
 
-  // Upgrade #1: Full-Scan 1:1 640x480 foreground-clustered laser depth coupling onto ALL 1,536
-  // offline FP16 keypoints right after Pass-1 visual BA establishes globally consistent poses.
+  // Upgrade #1: Full-Scan 1:1 640x480 foreground-clustered laser depth coupling onto ALL ZNCC-refined
+  // & newly completed UW observations after Pass-1 visual BA + UW ZNCC completion.
   std::shared_ptr<std::vector<supervins::LaserPostBaRefiner::SessionLaserFrame>> session_las_frames;
   if (sessionDirJ) {
     const char *sdir = env->GetStringUTFChars(sessionDirJ, nullptr);
     if (sdir && sdir[0] != '\0') {
       auto loaded = supervins::LaserPostBaRefiner::loadSessionLaserFrames(
           std::string(sdir), static_cast<double>(wideToVioTdShiftSec),
-          /*prefer_cnn_laser=*/true, &snap->live_drift_log);
+          preferCnnLaser == JNI_TRUE, &snap->live_drift_log);
       if (loaded.size() >= 10) {
         __android_log_print(
             ANDROID_LOG_INFO, VTAG,
-            "Post-Scan BA Upgrade #1: loaded %zu laser frames from %s for full-scan 640x480 depth tagging",
-            loaded.size(), sdir);
+            "Post-Scan BA Upgrade #1: loaded %zu laser frames from %s (cnn=%d) for full-scan 640x480 depth tagging",
+            loaded.size(), sdir, preferCnnLaser == JNI_TRUE ? 1 : 0);
         session_las_frames = std::make_shared<std::vector<supervins::LaserPostBaRefiner::SessionLaserFrame>>(
             std::move(loaded));
         bopt.use_laser_depth = true;
@@ -5006,15 +5017,17 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
         bopt.post_pass1_laser_depth_fn = [session_las_frames](
             const std::vector<const supervins::OfflineGlobalRacoBa::Keyframe *> &kfs,
             const supervins::OfflineGlobalRacoBa::Camera &cam,
+            const std::vector<std::vector<float>> &work_un,
             const std::vector<Eigen::Matrix3d> &R_cw_p1,
             const std::vector<Eigen::Vector3d> &t_cw_p1,
             std::vector<std::vector<float>> &io_laser_z) {
           const auto st = supervins::LaserPostBaRefiner::tagFullScanLaserDepthsForKfs(
               kfs, cam, R_cw_p1, t_cw_p1, *session_las_frames,
-              /*local_time_window_s=*/5.0, /*allow_fullscan_fallback=*/true, io_laser_z);
+              /*local_time_window_s=*/5.0, /*allow_fullscan_fallback=*/true,
+              io_laser_z, /*req_threads=*/0, &work_un);
           __android_log_print(
               ANDROID_LOG_INFO, VTAG,
-              "Post-Scan BA Upgrade #1 tagged %d/%d FP16 kps (local=%d, fullscan=%d, edgeRej=%d) in %.0f ms",
+              "Post-Scan BA Upgrade #1 tagged %d/%d ZNCC+FP32 obs (local=%d, fullscan=%d, edgeRej=%d) in %.0f ms",
               st.local_tagged + st.fullscan_tagged, st.total_kp,
               st.local_tagged, st.fullscan_tagged, st.edge_rejected, st.elapsed_ms);
         };
@@ -5072,14 +5085,15 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFreeWithPly
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFreeWithLaser(
     JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ,
-    jstring sessionDirJ, jdouble wideToVioTdShiftSec) {
-  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, outPlyPathJ, sessionDirJ, wideToVioTdShiftSec);
+    jstring sessionDirJ, jdouble wideToVioTdShiftSec, jboolean preferCnnLaser) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, outPlyPathJ, sessionDirJ,
+                                  wideToVioTdShiftSec, preferCnnLaser);
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeRefineLaserCrossSweepP2Pl(
     JNIEnv *env, jclass, jstring sessionDirJ, jboolean preferCnnLaser,
-    jdouble wideToVioTdShiftSec, jobjectArray outMeta2J) {
+    jdouble wideToVioTdShiftSec, jdoubleArray overridePlane4J, jobjectArray outMeta2J) {
   if (!sessionDirJ) return nullptr;
   const char *sdir = env->GetStringUTFChars(sessionDirJ, nullptr);
   if (!sdir || sdir[0] == '\0') {
@@ -5089,10 +5103,18 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRefineLaserCrossSweepP2Pl(
   const std::string dir_str(sdir);
   env->ReleaseStringUTFChars(sessionDirJ, sdir);
 
-  // Load already BA-polished frames.csv + laser_cnn/laser stripes (no live_drift_log inversion).
+  double plane_buf[4] = {0.0, 0.0, 0.0, 0.0};
+  const double *plane_ptr = nullptr;
+  if (overridePlane4J && env->GetArrayLength(overridePlane4J) >= 4) {
+    env->GetDoubleArrayRegion(overridePlane4J, 0, 4, plane_buf);
+    plane_ptr = plane_buf;
+  }
+
+  // Load already BA-polished frames.csv + laser_cnn/laser stripes (optional in-memory reprojection
+  // onto Post-BA 3-DoF refined plane; no live_drift_log inversion).
   const auto frames = supervins::LaserPostBaRefiner::loadSessionLaserFrames(
       dir_str, static_cast<double>(wideToVioTdShiftSec),
-      preferCnnLaser == JNI_TRUE, nullptr);
+      preferCnnLaser == JNI_TRUE, nullptr, plane_ptr);
   const auto res = supervins::LaserPostBaRefiner::runTwoStageCrossSweepP2Pl(frames);
   __android_log_print(
       ANDROID_LOG_INFO, VTAG,

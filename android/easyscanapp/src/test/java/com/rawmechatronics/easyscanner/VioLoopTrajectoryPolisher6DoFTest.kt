@@ -134,4 +134,43 @@ class VioLoopTrajectoryPolisher6DoFTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun polishSessionReportsTrueCameraShiftNotWorldOriginLeverArm() {
+        val dir = Files.createTempDirectory("raco_ba_lever_arm_test").toFile()
+        try {
+            // Camera standing 2.0 m from the world origin at p_wc = (2.0, 0.0, 0.0) => t_cw = (-2.0, 0.0, 0.0)
+            val poseFar = rotZ16(0.0, -2.0, 0.0, 0.0)
+            val csv = File(dir, "frames.csv")
+            csv.writeText(
+                "frame,ts_ns,vio_pose16\n" +
+                    "0,1000000000,${poseFar.joinToString(" ")}\n" +
+                    "1,2000000000,${poseFar.joinToString(" ")}\n",
+            )
+            // Pure 1 deg yaw rotation IN PLACE around the camera center p_wc = (2,0,0):
+            // R_res * p_wc + dt_res == p_wc => dt_res = p_wc - R_res * p_wc has |dt_res| ~ 34.9 mm,
+            // while true camera displacement |p_new - p_old| == 0.0 mm!
+            val yaw = Math.toRadians(1.0)
+            val dtx = 2.0 - 2.0 * cos(yaw)
+            val dty = -2.0 * sin(yaw)
+            val packed6 = doubleArrayOf(
+                1.0, cos(yaw * 0.5), 0.0, 0.0, sin(yaw * 0.5), dtx, dty, 0.0,
+                2.0, cos(yaw * 0.5), 0.0, 0.0, sin(yaw * 0.5), dtx, dty, 0.0,
+            )
+            val res = VioLoopTrajectoryPolisher.polishSession(
+                sessionDir = dir,
+                packedDeltas = null,
+                loopCount = 0,
+                anchorCount = 12,
+                packedDeltas6DoF = packed6,
+                globalBaJson = """{"accepted":true,"kfs_used":12}""",
+            )
+            assertNotNull(res)
+            // Must report ~0.0 mm true camera shift, NOT ~34.9 mm world-origin lever arm!
+            assertTrue("Expected true shift < 0.01 mm, got ${res!!.maxShiftMm}", res.maxShiftMm < 0.01)
+            assertEquals(1.0, res.maxYawDeg, 1e-3)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

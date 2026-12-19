@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Four corner mask brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M3,7V4.5A1.5,1.5 0,0 1,4.5 3H7M17,3H19.5A1.5,1.5 0,0 1,21 4.5V7M21,17V19.5A1.5,1.5 0,0 1,19.5 21H17M7,21H4.5A1.5,1.5 0,0 1,3 19.5V17"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.9" />
+    <!-- Isometric 3D bounding box inside -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,6.5L17,9.3V14.7L12,17.5L7,14.7V9.3Z"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M7,9.3L12,12L17,9.3M12,12V17.5"
+        android:strokeColor="#34D399"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.5" />
+</vector>

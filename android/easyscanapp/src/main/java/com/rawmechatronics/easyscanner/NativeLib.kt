@@ -112,11 +112,13 @@ internal object NativeLib {
         outPlyPath: String?,
         sessionDirPath: String?,
         wideToVioTdShiftSec: Double,
+        preferCnnLaser: Boolean,
     ): DoubleArray?
     @JvmStatic external fun nativeRefineLaserCrossSweepP2Pl(
         sessionDirPath: String,
         preferCnnLaser: Boolean,
         wideToVioTdShiftSec: Double,
+        overridePlane4: DoubleArray?,
         outMeta2: Array<String?>?,
     ): DoubleArray?
     @JvmStatic external fun nativeGlobalBaFree(snapHandle: Long)

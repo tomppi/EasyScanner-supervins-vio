@@ -66,6 +66,80 @@ object LaserOnlyExporter {
         onStatus = onStatus,
     )
 
+    /**
+     * Runs session-only Post-Global-BA 3-DoF rigid laser plane refinement directly on BA-polished
+     * `frames.csv` + `laser_cnn/` (or `laser/`) BEFORE Cross-Sweep P2Pl trajectory alignment.
+     * Never writes to `laser/`, `laser_cnn/`, `laser_plane.json`, or `auto_laser_plane.json`.
+     */
+    fun refineSessionLaserPlanePostBa(
+        sessionDir: File,
+        preferCnnLaser: Boolean = true,
+    ): VioLaserPlaneRefiner.RefinementResult? {
+        val csv = File(sessionDir, "frames.csv")
+        val laserDir = File(sessionDir, "laser")
+        if (!csv.isFile || !laserDir.isDirectory) return null
+        val cnnDir = if (preferCnnLaser) {
+            File(sessionDir, LaserCnnPostProcessor.OUTPUT_DIR_NAME)
+                .takeIf { it.isDirectory && (it.list()?.isNotEmpty() == true) }
+        } else null
+
+        val vioInputs = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        var boardCount = 0
+        csv.bufferedReader().use { br ->
+            val hdr = br.readLine()?.split(',') ?: return null
+            val iFrame = hdr.indexOf("frame")
+            val iPose = hdr.indexOf("pose16")
+            val iVio = hdr.indexOf("vio_pose16")
+            if (iFrame < 0 || iVio < 0) return null
+            while (true) {
+                val line = br.readLine() ?: break
+                if (line.isBlank()) continue
+                val cols = line.split(',')
+                val idx = cols.getOrNull(iFrame)?.trim()?.toIntOrNull() ?: continue
+                val fname = "f%05d.f32".format(idx)
+                val cnnCandidate = cnnDir?.let { File(it, fname) }
+                val f32 = if (cnnCandidate != null && cnnCandidate.isFile) cnnCandidate else File(laserDir, fname)
+                if (!f32.isFile || f32.length() < 12L) continue
+                val boardPose = if (iPose >= 0) cols.getOrNull(iPose)?.let { parsePoseString(it, 0.001) } else null
+                val vioPose = cols.getOrNull(iVio)?.let { parsePoseString(it, 1.0) }
+                if (boardPose != null) boardCount++
+                if (vioPose == null) continue
+                val camM = readLaserPointsMeters(f32)
+                if (camM.size < 3) continue
+                vioInputs += VioLaserPlaneRefiner.InputFrame(vioPose, camM)
+            }
+        }
+        if (vioInputs.size < 16 || boardCount >= vioInputs.size) return null
+
+        val ref = runCatching { VioLaserPlaneRefiner.refinePostGlobalBa(vioInputs) }.getOrNull() ?: return null
+        // Verify reprojection keeps >= 80% of frames and >= 75% of points before passing to P2Pl.
+        var origTotalPts = 0
+        var reprojTotalPts = 0
+        var keptFrames = 0
+        for (f in vioInputs) {
+            origTotalPts += f.pointsCamM.size / 3
+            val np = VioLaserPlaneRefiner.reprojectFramePointsMeters(
+                f.pointsCamM, ref.refinedPlane, zMinM = 0.04f, zMaxM = 2.00f,
+            )
+            if (np.size >= 3) {
+                keptFrames++
+                reprojTotalPts += np.size / 3
+            }
+        }
+        val framesKeptOk = keptFrames >= (vioInputs.size * 4) / 5
+        val ptsKeptOk = origTotalPts <= 0 || reprojTotalPts >= (origTotalPts * 3) / 4
+        if (!framesKeptOk || !ptsKeptOk) {
+            runCatching {
+                Log.w(
+                    TAG,
+                    "Pre-P2Pl plane refinement dropped too much geometry (frames=$keptFrames/${vioInputs.size}, pts=$reprojTotalPts/$origTotalPts); keeping original plane",
+                )
+            }
+            return null
+        }
+        return ref
+    }
+
     fun export(
         sessionDir: File,
         filesDir: File,
@@ -80,6 +154,7 @@ object LaserOnlyExporter {
         cleanReflections: Boolean = false,
         plyFileName: String = "laser-only.ply",
         splatPrefix: String = "laser-only",
+        preRefinedPlane: VioLaserPlaneRefiner.RefinementResult? = null,
         onStatus: ((String) -> Unit)? = null,
     ): Result {
         val csv = File(sessionDir, "frames.csv")
@@ -168,7 +243,7 @@ object LaserOnlyExporter {
         // NEVER overwrites `laser_plane.json` or `auto_laser_plane.json` on disk.
         var planeRefinedSummary: String? = null
         var planeBaselineDeltaMm = 0.0
-        val vioInputsForPlane = if (planeRefinementEnabled && vioFrames > 0 && boardFrames == 0) {
+        val vioInputsForPlane = if ((planeRefinementEnabled || preRefinedPlane != null) && vioFrames > 0 && boardFrames == 0) {
             frames.map { VioLaserPlaneRefiner.InputFrame(it.pose, it.pointsCamM) }
         } else null
         val isBoardCalibrated = usingBoardCalibratedPlane ?: (
@@ -177,7 +252,10 @@ object LaserOnlyExporter {
         val planeRefinedFrames: List<PosedLaserFrame> = if (vioInputsForPlane != null) {
             var usedPostBa3Dof = false
             val planeOriginTag = if (isBoardCalibrated) "board" else "auto"
-            val ref = runCatching {
+            val ref = if (preRefinedPlane != null) {
+                usedPostBa3Dof = true
+                preRefinedPlane
+            } else runCatching {
                 if (globalBaAccepted) {
                     // Never fall back to loose legacy refine() if strict refinePostGlobalBa declines.
                     onStatus?.invoke("Refining 3-DoF laser plane (session-only)…")

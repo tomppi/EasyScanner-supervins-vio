@@ -104,7 +104,11 @@
     <string name="discard_title">Discard this scan?</string>
     <string name="discard_body">Its points and photos are deleted from the phone.</string>
 
-    <string name="title_done">Saved</string>
+    <string name="title_done">Scan finished processing</string>
+    <string name="title_done_processing">Processing scan…</string>
+    <string name="title_done_finished">Scan finished processing</string>
+    <string name="title_done_failed">Scan processing failed</string>
+    <string name="act_open_cloud">Open Cloud</string>
     <string name="done_saving">Saving to Download/EasyScanner…</string>
     <string name="done_body">Saved to %1$s/: %2$s (%3$d files). scan.ply is the cloud in mm, Z up; the folder as a whole is a session for orbiter-recon.\nOn a computer: connect the phone over USB and open Download/EasyScanner.</string>
     <plurals name="photos">

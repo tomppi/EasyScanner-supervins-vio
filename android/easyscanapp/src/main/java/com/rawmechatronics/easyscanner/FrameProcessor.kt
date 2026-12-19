@@ -492,6 +492,18 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
         return RigidPose.fromRowMajor16(pWide, 1.0)
     }
+
+    /** Thread-safe snapshot of the latest focus-corrected Wide camera K(D), Brown-Conrady dist5, and analysis WxH. */
+    fun copyLiveWideCalibration(outK4: DoubleArray, outDist5: DoubleArray, outWH2: IntArray): Boolean {
+        synchronized(liveBoxKLock) {
+            if (liveBoxW <= 0 || liveBoxH <= 0 || liveBoxK4[0] <= 10.0) return false
+            System.arraycopy(liveBoxK4, 0, outK4, 0, 4)
+            System.arraycopy(liveBoxDist5, 0, outDist5, 0, 5)
+            outWH2[0] = liveBoxW
+            outWH2[1] = liveBoxH
+            return true
+        }
+    }
     @Volatile var uwDeliveredFrames: Long = 0L
     @Volatile var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
         private set

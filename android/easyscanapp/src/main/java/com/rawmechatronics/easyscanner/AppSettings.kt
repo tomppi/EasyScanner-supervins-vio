@@ -162,7 +162,6 @@ data class AppSettings(
                 else -> when {
                     boxAf -> BOX_AF
                     focusSweep -> FOCUS_SWEEP
-                    manualFocus -> LOCKED
                     else -> LIVE_LASER_AF
                 }
             }
@@ -301,6 +300,19 @@ data class AppSettings(
                     .putBoolean("keep_stereo_vio_in_box_v1_migrated", true)
                     .putBoolean("pause_wide_vio_in_box", DEFAULT_PAUSE_WIDE_VIO_IN_BOX)
                     .apply()
+            }
+            // Default to Live Laser AF on upgrade from builds where Lock Focus was the primary
+            // Calibrate CTA or where legacy manual_focus / Unlock AF left the lens stuck in LOCKED.
+            if (!p.getBoolean("default_live_laser_af_v1_migrated", false)) {
+                val ed = p.edit().putBoolean("default_live_laser_af_v1_migrated", true)
+                val savedMode = p.getString("laser_focus_mode", null)
+                val explicitOther = p.getBoolean("box_autofocus_enabled", false) ||
+                    p.getBoolean("focus_sweep_enabled", false)
+                if ((savedMode == null && !explicitOther) || savedMode == FocusMode.LOCKED.prefValue) {
+                    ed.putString("laser_focus_mode", FocusMode.LIVE_LASER_AF.prefValue)
+                    ed.putBoolean("manual_focus", false)
+                }
+                ed.apply()
             }
             fun str(k: String, d: String) = p.getString(k, d) ?: d
             fun int(k: String, d: Int) = str(k, d.toString()).trim().toIntOrNull() ?: d
@@ -481,9 +493,13 @@ data class AppSettings(
                 .putString("laser_focus_mode", mode.prefValue)
                 .putBoolean("box_autofocus_enabled", mode == FocusMode.BOX_AF)
                 .putBoolean("focus_sweep_enabled", mode == FocusMode.FOCUS_SWEEP)
-            if (mode == FocusMode.LOCKED && lockDioptersTenths != null) {
-                ed.putBoolean("manual_focus", true)
-                ed.putInt("focus_tenths", lockDioptersTenths.coerceIn(0, 100))
+            if (mode == FocusMode.LOCKED) {
+                if (lockDioptersTenths != null) {
+                    ed.putBoolean("manual_focus", true)
+                    ed.putInt("focus_tenths", lockDioptersTenths.coerceIn(0, 100))
+                }
+            } else {
+                ed.putBoolean("manual_focus", false)
             }
             ed.apply()
         }
