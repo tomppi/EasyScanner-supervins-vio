@@ -19,6 +19,8 @@ originally developed alongside [TrioSlicer](https://github.com/tomppi/trioslicer
 
 ![EasyScanner v1.6.11 board-free handheld laser + FP32 896x672 Global BA and Honest LM P2Pl scan](docs/images/scan_showcase_v1611.png)
 
+> **[Open Interactive 3D PLY Point Cloud Viewer (1.20M raw points, WebGL)](https://tomppi.github.io/EasyScanner-supervins-vio/)** — orbit, pan, and zoom the full raw `v1.6.11` point cloud directly in your browser with **Top (Box Axis · 4.0°)** & cross-section ortho presets, toggleable **`36 × 36 × 79 mm`** wireframe guide, one-click raw `.ply` download, and drag-and-drop support for any local `.ply`.
+
 **100% on-device, board-free handheld laser scan** captured on a Samsung Galaxy Z Fold5
 (session `20261211-211846`) with **no printed ChArUco board** — using board-free VIO-surface
 `AutoLaserPlane` calibration, 30 fps Vulkan GPU laser extraction, offline **GPU FP32 `896×672`

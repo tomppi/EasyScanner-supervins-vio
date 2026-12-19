@@ -1,0 +1,1291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>EasyScanner v1.6.11 — Interactive 3D PLY Point Cloud Viewer</title>
+<meta name="description" content="Interactive 100% client-side WebGL viewer for EasyScanner v1.6.11 board-free handheld laser scan (1.20M raw points, 36×36×79 mm cardboard box)." />
+<style>
+  :root {
+    --bg: #0b0f19;
+    --panel: rgba(15, 21, 35, 0.86);
+    --panel-solid: #0f1523;
+    --border: rgba(56, 75, 108, 0.55);
+    --border-hi: rgba(94, 129, 184, 0.7);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #34d399;
+    --sky: #38bdf8;
+    --amber: #fbbf24;
+    --pill-bg: rgba(24, 34, 56, 0.85);
+    --pill-hover: rgba(38, 53, 86, 0.95);
+    --pill-active: rgba(52, 211, 153, 0.18);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    touch-action: none;
+    user-select: none;
+  }
+  #glCanvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    cursor: grab;
+  }
+  #glCanvas:active { cursor: grabbing; }
+
+  /* Top-left info card */
+  .hud-top-left {
+    position: fixed; top: 14px; left: 14px; z-index: 10;
+    max-width: min(460px, calc(100vw - 140px));
+    background: var(--panel);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px 15px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  .hud-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .hud-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; color: var(--text); }
+  .badge {
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: rgba(52, 211, 153, 0.14); color: var(--accent);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+  }
+  .hud-sub {
+    margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.4;
+  }
+  .hud-stats {
+    margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px 12px;
+    font-size: 11.5px; color: #cbd5e1;
+  }
+  .hud-stats span strong { color: var(--accent); font-weight: 600; }
+  .hud-stats span.sky strong { color: var(--sky); }
+  .hud-stats span.amber strong { color: var(--amber); }
+
+  /* Top-right action buttons */
+  .hud-top-right {
+    position: fixed; top: 14px; right: 14px; z-index: 10;
+    display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;
+    max-width: 340px;
+  }
+  .btn {
+    appearance: none; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border-radius: 10px; padding: 7px 11px;
+    font-size: 12px; font-weight: 600; cursor: pointer;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--pill-hover); border-color: var(--border-hi); }
+  .btn.primary {
+    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(52, 211, 153, 0.14); color: var(--accent);
+  }
+  .btn.primary:hover { background: rgba(52, 211, 153, 0.24); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* Bottom dock */
+  .hud-bottom {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+    z-index: 10; width: min(960px, calc(100vw - 24px));
+    background: var(--panel);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 16px;
+    padding: 10px 12px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+    display: flex; flex-direction: column; gap: 8px;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  .dock-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .dock-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .dock-label {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--muted); margin-right: 2px;
+  }
+  .pill {
+    appearance: none; border: 1px solid var(--border);
+    background: var(--pill-bg); color: #cbd5e1;
+    border-radius: 8px; padding: 5px 9px;
+    font-size: 11.5px; font-weight: 600; cursor: pointer;
+    transition: all 0.14s ease; white-space: nowrap;
+  }
+  .pill:hover { background: var(--pill-hover); color: var(--text); border-color: var(--border-hi); }
+  .pill.active {
+    background: var(--pill-active); color: var(--accent);
+    border-color: rgba(52, 211, 153, 0.6);
+  }
+  .pill.sky-active {
+    background: rgba(56, 189, 248, 0.16); color: var(--sky);
+    border-color: rgba(56, 189, 248, 0.6);
+  }
+  .slider-wrap {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; color: var(--muted);
+    background: var(--pill-bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 9px;
+  }
+  .slider-wrap input[type="range"] {
+    width: 72px; accent-color: var(--accent); cursor: pointer;
+  }
+  .slider-wrap span.val { color: var(--text); font-weight: 600; min-width: 24px; text-align: right; }
+
+  /* Colorbar & hint */
+  .hud-legend {
+    position: fixed; left: 14px; bottom: 118px; z-index: 9;
+    background: var(--panel); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 7px 10px; font-size: 11px; color: var(--muted);
+    transition: opacity 0.2s ease;
+  }
+  .colorbar {
+    width: 170px; height: 9px; border-radius: 4px; margin: 4px 0 3px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: linear-gradient(90deg, #1d4ed8 0%, #0284c7 10%, #06b6d4 28%, #34d399 50%, #facc15 72%, #fb923c 88%, #f43f5e 100%);
+  }
+  .cb-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: #cbd5e1; }
+  .hint {
+    font-size: 11px; color: var(--muted);
+  }
+
+  /* Loading overlay */
+  #loader {
+    position: fixed; inset: 0; z-index: 30;
+    background: rgba(11, 15, 25, 0.9);
+    backdrop-filter: blur(8px);
+    display: flex; align-items: center; justify-content: center;
+    transition: opacity 0.3s ease;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+  .loader-card {
+    width: min(400px, calc(100vw - 32px));
+    background: var(--panel-solid);
+    border: 1px solid var(--border-hi);
+    border-radius: 16px; padding: 22px 24px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  }
+  .loader-title { font-size: 16px; font-weight: 700; color: var(--text); }
+  .loader-status { margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+  .progress-track {
+    margin-top: 14px; width: 100%; height: 7px; border-radius: 999px;
+    background: rgba(51, 65, 85, 0.7); overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--sky), var(--accent));
+    transition: width 0.12s linear;
+  }
+  .loader-err {
+    margin-top: 10px; font-size: 12px; color: #f87171; display: none;
+  }
+
+  /* Drag-and-drop overlay */
+  #dropOverlay {
+    position: fixed; inset: 16px; z-index: 40;
+    border: 2px dashed var(--accent); border-radius: 20px;
+    background: rgba(11, 15, 25, 0.85);
+    display: none; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: 700; color: var(--accent);
+    pointer-events: none;
+  }
+  #dropOverlay.show { display: flex; }
+
+  /* Hidden UI state */
+  body.ui-hidden .hud-top-left,
+  body.ui-hidden .hud-bottom,
+  body.ui-hidden .hud-legend,
+  body.ui-hidden .hide-with-ui {
+    opacity: 0; pointer-events: none;
+  }
+
+  @media (max-width: 720px) {
+    .hud-top-left { padding: 9px 11px; max-width: calc(100vw - 110px); }
+    .hud-title { font-size: 13.5px; }
+    .hud-sub { display: none; }
+    .hud-legend { display: none; }
+    .hud-bottom { padding: 8px 9px; bottom: 10px; }
+    .pill { padding: 5px 7px; font-size: 11px; }
+    .hint { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<canvas id="glCanvas"></canvas>
+
+<div class="hud-top-left" id="infoCard">
+  <div class="hud-title-row">
+    <span class="hud-title" id="scanTitle">EasyScanner v1.6.11 — Raw Laser Cloud</span>
+    <span class="badge" id="ptCountBadge">1,203,442 pts</span>
+  </div>
+  <div class="hud-sub" id="scanSubtitle">
+    Galaxy Z Fold5 · Board-free handheld laser + FP32 896×672 Global BA &amp; Honest LM P2Pl · 36×36×79 mm thin cardboard box (non-straight open-top)
+  </div>
+  <div class="hud-stats" id="scanStats">
+    <span>Wall MAD <strong>0.19–0.39 mm</strong></span>
+    <span>Sweep gap <strong>0.128 mm</strong></span>
+    <span class="sky">Perimeter <strong>144.7 mm (+0.5%)</strong></span>
+    <span class="amber">Height p95 <strong>78.3 mm</strong></span>
+  </div>
+</div>
+
+<div class="hud-top-right">
+  <a class="btn hide-with-ui" href="https://github.com/tomppi/EasyScanner-supervins-vio" target="_blank" rel="noopener">GitHub Repo</a>
+  <a class="btn hide-with-ui" href="https://github.com/tomppi/EasyScanner-supervins-vio/releases/tag/v1.6.11" target="_blank" rel="noopener">v1.6.11 APK</a>
+  <button class="btn primary hide-with-ui" id="btnDownload" disabled>Download .ply</button>
+  <label class="btn hide-with-ui" for="fileInput" title="Open any local .ply or .ply.gz file">Open .ply</label>
+  <input id="fileInput" type="file" accept=".ply,.gz" style="display:none" />
+  <button class="btn" id="btnToggleUi" title="Hide/Show HUD (H)">Hide UI</button>
+</div>
+
+<div class="hud-legend" id="legendBox">
+  <div id="legendTitle">Height above tabletop</div>
+  <div class="colorbar"></div>
+  <div class="cb-labels"><span id="cbLo">0 mm</span><span id="cbMid">42 mm</span><span id="cbHi">84 mm</span></div>
+</div>
+
+<div class="hud-bottom">
+  <div class="dock-row">
+    <div class="dock-group">
+      <span class="dock-label">View</span>
+      <button class="pill active" data-preset="3d">3D Box</button>
+      <button class="pill" data-preset="top">Top (Box Axis · 4.0°)</button>
+      <button class="pill" data-preset="front">Front (U–H)</button>
+      <button class="pill" data-preset="side">Side (V–H)</button>
+      <button class="pill" data-preset="scene">Full Scene</button>
+    </div>
+    <div class="hint">Drag: Orbit · Right/Shift-Drag: Pan · Scroll/Pinch: Zoom · Drop any .ply</div>
+  </div>
+  <div class="dock-row">
+    <div class="dock-group">
+      <span class="dock-label">Display</span>
+      <button class="pill" id="btnOrtho">Ortho: OFF</button>
+      <button class="pill active" id="btnRefBox">36×36×79 Box: ON</button>
+      <button class="pill active" id="btnGrid">10 mm Grid: ON</button>
+      <button class="pill sky-active" id="btnColor">Color: Height</button>
+      <button class="pill active" id="btnCrop">Crop: Box + Desk</button>
+      <button class="pill" id="btnCross">Slice: Off</button>
+    </div>
+    <div class="dock-group">
+      <div class="slider-wrap">
+        <span>Pt Size</span>
+        <input type="range" id="ptSizeSlider" min="1.0" max="5.0" step="0.2" value="2.0" />
+        <span class="val" id="ptSizeVal">2.0</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="loader">
+  <div class="loader-card">
+    <div class="loader-title" id="loaderTitle">Loading EasyScanner v1.6.11 Scan…</div>
+    <div class="loader-status" id="loaderStatus">Fetching 12.7 MB compressed PLY (1,203,442 raw laser points)…</div>
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="loader-err" id="loaderErr"></div>
+  </div>
+</div>
+
+<div id="dropOverlay">Drop .ply or .ply.gz point cloud to inspect</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // Exact rigid transform from raw laser-20261211-211846-fp32-v1611.ply (meters)
+  // into canonical mm frame (U, V, H) with H=0 on tabletop and box centered at (0, 0).
+  const BUILTIN_SCAN = {
+    url: "./scans/laser-20261211-211846-fp32-v1611.ply.gz",
+    filename: "laser-20261211-211846-fp32-v1611.ply",
+    originMm: [-106.245933, 1313.236397, 643.344020],
+    eu: [0.78624720, 0.61751610, 0.02211777],
+    ev: [-0.61649656, 0.78636482, -0.03952681],
+    eh: [-0.04180108, 0.01744231, 0.99897369],
+    boxAxis: [-0.06354098, -0.02871495, 0.99756604],
+    hRange: [0.0, 84.0],
+  };
+
+  // DOM refs
+  const canvas = document.getElementById("glCanvas");
+  const loaderEl = document.getElementById("loader");
+  const loaderTitle = document.getElementById("loaderTitle");
+  const loaderStatus = document.getElementById("loaderStatus");
+  const loaderErr = document.getElementById("loaderErr");
+  const progressFill = document.getElementById("progressFill");
+  const btnDownload = document.getElementById("btnDownload");
+  const fileInput = document.getElementById("fileInput");
+  const dropOverlay = document.getElementById("dropOverlay");
+
+  // WebGL initialization (prefer WebGL2, graceful fallback to WebGL1)
+  const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" })
+          || canvas.getContext("webgl", { antialias: true, alpha: false });
+  if (!gl) {
+    loaderStatus.textContent = "WebGL is unavailable in this browser.";
+    loaderErr.style.display = "block";
+    loaderErr.textContent = "Please enable hardware acceleration / WebGL to inspect the 3D point cloud.";
+    return;
+  }
+
+  // =========================================================================
+  // Shaders
+  // =========================================================================
+  const PT_VS = `
+    precision highp float;
+    attribute vec3 aPos;
+    attribute vec3 aCol;
+    uniform mat4 uMvp;
+    uniform float uPointSize;
+    uniform float uColorMode; // 0 = height colormap, 1 = raw PLY color
+    uniform vec2 uHRange;
+    uniform vec4 uCropBounds; // (maxXY, minZ, maxZ, enabled)
+    uniform vec3 uSlice;      // (mode: 0=off, 1=U-slice |V|<=10, 2=V-slice |U|<=10; halfWidth; unused)
+    varying vec3 vCol;
+    varying float vDiscard;
+
+    vec3 heightLut(float t) {
+      t = clamp(t, 0.0, 1.0);
+      vec3 c0 = vec3(0.114, 0.306, 0.847); // 0.00
+      vec3 c1 = vec3(0.008, 0.518, 0.780); // 0.10
+      vec3 c2 = vec3(0.024, 0.714, 0.831); // 0.28
+      vec3 c3 = vec3(0.204, 0.827, 0.600); // 0.50
+      vec3 c4 = vec3(0.980, 0.800, 0.082); // 0.72
+      vec3 c5 = vec3(0.984, 0.573, 0.235); // 0.88
+      vec3 c6 = vec3(0.957, 0.247, 0.369); // 1.00
+      if (t < 0.10) return mix(c0, c1, t / 0.10);
+      if (t < 0.28) return mix(c1, c2, (t - 0.10) / 0.18);
+      if (t < 0.50) return mix(c2, c3, (t - 0.28) / 0.22);
+      if (t < 0.72) return mix(c3, c4, (t - 0.50) / 0.22);
+      if (t < 0.88) return mix(c4, c5, (t - 0.72) / 0.16);
+      return mix(c5, c6, (t - 0.88) / 0.12);
+    }
+
+    void main() {
+      vDiscard = 0.0;
+      if (uCropBounds.w > 0.5) {
+        if (abs(aPos.x) > uCropBounds.x || abs(aPos.y) > uCropBounds.x ||
+            aPos.z < uCropBounds.y || aPos.z > uCropBounds.z) {
+          vDiscard = 1.0;
+        }
+      }
+      if (uSlice.x > 0.5 && uSlice.x < 1.5) {
+        if (abs(aPos.y) > uSlice.y) vDiscard = 1.0;
+      } else if (uSlice.x > 1.5) {
+        if (abs(aPos.x) > uSlice.y) vDiscard = 1.0;
+      }
+
+      if (vDiscard > 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 0.0;
+        vCol = vec3(0.0);
+        return;
+      }
+
+      float t = (aPos.z - uHRange.x) / max(uHRange.y - uHRange.x, 1e-4);
+      vec3 hCol = heightLut(t);
+      if (uCropBounds.w > 0.5 && aPos.z <= 4.0) {
+        float r = length(aPos.xy);
+        float fade = clamp(1.0 - 0.0055 * max(0.0, r - 38.0), 0.42, 1.0);
+        hCol *= fade;
+      }
+      vCol = mix(hCol, aCol, uColorMode);
+      gl_Position = uMvp * vec4(aPos, 1.0);
+      gl_PointSize = uPointSize;
+    }
+  `;
+
+  const PT_FS = `
+    precision mediump float;
+    varying vec3 vCol;
+    varying float vDiscard;
+    uniform float uRound;
+    void main() {
+      if (vDiscard > 0.5) discard;
+      if (uRound > 0.5) {
+        vec2 d = gl_PointCoord - vec2(0.5);
+        if (dot(d, d) > 0.25) discard;
+      }
+      gl_FragColor = vec4(vCol, 1.0);
+    }
+  `;
+
+  const LINE_VS = `
+    precision highp float;
+    attribute vec3 aPos;
+    attribute vec4 aCol;
+    uniform mat4 uMvp;
+    varying vec4 vCol;
+    void main() {
+      vCol = aCol;
+      gl_Position = uMvp * vec4(aPos, 1.0);
+    }
+  `;
+
+  const LINE_FS = `
+    precision mediump float;
+    varying vec4 vCol;
+    void main() {
+      gl_FragColor = vCol;
+    }
+  `;
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+  function createProgram(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+
+  const ptProg = createProgram(PT_VS, PT_FS);
+  const ptLoc = {
+    aPos: gl.getAttribLocation(ptProg, "aPos"),
+    aCol: gl.getAttribLocation(ptProg, "aCol"),
+    uMvp: gl.getUniformLocation(ptProg, "uMvp"),
+    uPointSize: gl.getUniformLocation(ptProg, "uPointSize"),
+    uColorMode: gl.getUniformLocation(ptProg, "uColorMode"),
+    uHRange: gl.getUniformLocation(ptProg, "uHRange"),
+    uCropBounds: gl.getUniformLocation(ptProg, "uCropBounds"),
+    uSlice: gl.getUniformLocation(ptProg, "uSlice"),
+    uRound: gl.getUniformLocation(ptProg, "uRound"),
+  };
+
+  const lineProg = createProgram(LINE_VS, LINE_FS);
+  const lineLoc = {
+    aPos: gl.getAttribLocation(lineProg, "aPos"),
+    aCol: gl.getAttribLocation(lineProg, "aCol"),
+    uMvp: gl.getUniformLocation(lineProg, "uMvp"),
+  };
+
+  // =========================================================================
+  // Math helpers (column-major mat4, vec3)
+  // =========================================================================
+  function v3Sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function v3Add(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+  function v3Scale(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+  function v3Dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function v3Cross(a, b) {
+    return [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0],
+    ];
+  }
+  function v3Norm(a) {
+    const l = Math.hypot(a[0], a[1], a[2]) || 1;
+    return [a[0] / l, a[1] / l, a[2] / l];
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function mat4Perspective(fovRad, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovRad * 0.5);
+    const nf = 1.0 / (near - far);
+    const out = new Float32Array(16);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = 2 * far * near * nf;
+    return out;
+  }
+
+  function mat4Ortho(halfH, aspect, near, far) {
+    const halfW = halfH * aspect;
+    const out = new Float32Array(16);
+    out[0] = 1 / halfW;
+    out[5] = 1 / halfH;
+    out[10] = -2 / (far - near);
+    out[14] = -(far + near) / (far - near);
+    out[15] = 1;
+    return out;
+  }
+
+  function mat4LookAt(eye, target, upHint) {
+    const z = v3Norm(v3Sub(eye, target));
+    let x = v3Cross(upHint, z);
+    if (Math.hypot(x[0], x[1], x[2]) < 1e-5) {
+      x = v3Cross([0, 1, 0], z);
+    }
+    x = v3Norm(x);
+    const y = v3Cross(z, x);
+    const out = new Float32Array(16);
+    out[0] = x[0]; out[4] = x[1]; out[8]  = x[2]; out[12] = -v3Dot(x, eye);
+    out[1] = y[0]; out[5] = y[1]; out[9]  = y[2]; out[13] = -v3Dot(y, eye);
+    out[2] = z[0]; out[6] = z[1]; out[10] = z[2]; out[14] = -v3Dot(z, eye);
+    out[3] = 0;    out[7] = 0;    out[11] = 0;    out[15] = 1;
+    return out;
+  }
+
+  // =========================================================================
+  // Geometry buffers: point cloud, 10 mm tabletop grid, dashed 36x36x79 mm box
+  // =========================================================================
+  const ptPosBuf = gl.createBuffer();
+  const ptColBuf = gl.createBuffer();
+  let ptCount = 0;
+
+  function buildLineBuf(verts, cols) {
+    const pb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+    const cb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, cb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(cols), gl.STATIC_DRAW);
+    return { pb, cb, count: verts.length / 3 };
+  }
+
+  // 10 mm tabletop grid (-120..+120 mm at Z=0) + small XYZ axis triad
+  const gridBuf = (() => {
+    const v = [], c = [];
+    const pushSeg = (ax, ay, az, bx, by, bz, r, g, b, a) => {
+      v.push(ax, ay, az, bx, by, bz);
+      c.push(r, g, b, a, r, g, b, a);
+    };
+    const ext = 120;
+    for (let k = -ext; k <= ext; k += 10) {
+      const major = (k % 50 === 0);
+      const col = k === 0 ? [0.28, 0.40, 0.58, 0.55] : (major ? [0.18, 0.26, 0.39, 0.55] : [0.12, 0.18, 0.28, 0.48]);
+      pushSeg(k, -ext, 0, k, ext, 0, ...col);
+      pushSeg(-ext, k, 0, ext, k, 0, ...col);
+    }
+    return buildLineBuf(v, c);
+  })();
+
+  // Dashed nominal 36 x 36 x 79 mm reference wireframe box
+  const refBoxBuf = (() => {
+    const v = [], c = [];
+    const pushDashed = (a, b, dashLen, gapLen, col) => {
+      const d = v3Sub(b, a);
+      const len = Math.hypot(d[0], d[1], d[2]);
+      const u = v3Scale(d, 1 / (len || 1));
+      let s = 0;
+      while (s < len) {
+        const e = Math.min(len, s + dashLen);
+        v.push(
+          a[0] + u[0] * s, a[1] + u[1] * s, a[2] + u[2] * s,
+          a[0] + u[0] * e, a[1] + u[1] * e, a[2] + u[2] * e
+        );
+        c.push(...col, ...col);
+        s += dashLen + gapLen;
+      }
+    };
+    const hx = 18.0, hy = 18.0, hz = 79.0;
+    const col = [0.95, 0.97, 1.0, 0.92];
+    const pts = [
+      [-hx, -hy, 0],  [ hx, -hy, 0],  [ hx,  hy, 0],  [-hx,  hy, 0],
+      [-hx, -hy, hz], [ hx, -hy, hz], [ hx,  hy, hz], [-hx,  hy, hz],
+    ];
+    const edges = [
+      [0,1],[1,2],[2,3],[3,0],
+      [4,5],[5,6],[6,7],[7,4],
+      [0,4],[1,5],[2,6],[3,7],
+    ];
+    for (const [i, j] of edges) {
+      pushDashed(pts[i], pts[j], 2.4, 1.8, col);
+    }
+    return buildLineBuf(v, c);
+  })();
+
+  // =========================================================================
+  // Viewer state & camera presets
+  // =========================================================================
+  const state = {
+    isBuiltin: true,
+    rawPlyBuffer: null,
+    downloadName: BUILTIN_SCAN.filename,
+    hRange: [0.0, 84.0],
+    ortho: false,
+    showRefBox: true,
+    showGrid: true,
+    colorMode: 0, // 0 height, 1 raw RGB
+    cropBox: true,
+    sliceMode: 0, // 0 off, 1 U-H (|V|<=10), 2 V-H (|U|<=10)
+    pointSize: 2.0,
+    sceneRadius: 90.0,
+    // Camera spherical/vector representation: eye = target + dir * dist
+    target: [0, 0, 39.5],
+    dir: v3Norm([0.62, -0.62, 0.48]),
+    up: [0, 0, 1],
+    dist: 175.0,
+    fovDeg: 38.0,
+    // Animation state
+    anim: null,
+  };
+
+  function getPreset(name) {
+    if (!state.isBuiltin) {
+      const r = state.sceneRadius;
+      if (name === "top")   return { target: [0, 0, 0], dir: [0, 0, 1], up: [0, 1, 0], dist: r * 2.4, ortho: true, slice: 0 };
+      if (name === "front") return { target: [0, 0, 0], dir: [0, -1, 0], up: [0, 0, 1], dist: r * 2.4, ortho: true, slice: 0 };
+      if (name === "side")  return { target: [0, 0, 0], dir: [1, 0, 0], up: [0, 0, 1], dist: r * 2.4, ortho: true, slice: 0 };
+      return { target: [0, 0, 0], dir: v3Norm([0.62, -0.62, 0.48]), up: [0, 0, 1], dist: r * 2.6, ortho: false, slice: 0 };
+    }
+    switch (name) {
+      case "top": {
+        // Rigid 3D orthographic view looking straight down the box's 4.0° centerline axis
+        const ax = BUILTIN_SCAN.boxAxis;
+        // Align screen-up with +V projected orthogonal to boxAxis
+        const uProj = v3Norm(v3Sub([0, 1, 0], v3Scale(ax, ax[1])));
+        return { target: [0, 0, 42.0], dir: ax, up: uProj, dist: 145.0, ortho: true, crop: true, slice: 0 };
+      }
+      case "front":
+        return { target: [0, 0, 41.0], dir: [0, -1, 0], up: [0, 0, 1], dist: 150.0, ortho: true, crop: true, slice: 1 };
+      case "side":
+        return { target: [0, 0, 41.0], dir: [1, 0, 0], up: [0, 0, 1], dist: 150.0, ortho: true, crop: true, slice: 2 };
+      case "scene":
+        return { target: [-45, 50, 20], dir: v3Norm([0.52, -0.65, 0.55]), up: [0, 0, 1], dist: 420.0, ortho: false, crop: false, slice: 0 };
+      case "3d":
+      default:
+        return { target: [0, 0, 38.0], dir: v3Norm([0.62, -0.62, 0.48]), up: [0, 0, 1], dist: 175.0, ortho: false, crop: true, slice: 0 };
+    }
+  }
+
+  function applyPreset(name, instant = false) {
+    const p = getPreset(name);
+    document.querySelectorAll("[data-preset]").forEach(el => {
+      el.classList.toggle("active", el.dataset.preset === name);
+    });
+    state.ortho = p.ortho;
+    if (p.crop !== undefined && state.isBuiltin) state.cropBox = p.crop;
+    if (p.slice !== undefined && state.isBuiltin) state.sliceMode = p.slice;
+    syncButtons();
+    if (instant) {
+      state.target = [...p.target];
+      state.dir = [...p.dir];
+      state.up = [...p.up];
+      state.dist = p.dist;
+      state.anim = null;
+      requestRender();
+      return;
+    }
+    state.anim = {
+      t0: performance.now(),
+      dur: 340,
+      fromTarget: [...state.target], toTarget: [...p.target],
+      fromDir: [...state.dir],       toDir: [...p.dir],
+      fromUp: [...state.up],         toUp: [...p.up],
+      fromDist: state.dist,          toDist: p.dist,
+    };
+    requestRender();
+  }
+
+  // =========================================================================
+  // Orbit / Pan / Zoom interactions (mouse + touch)
+  // =========================================================================
+  function getCameraBasis() {
+    const z = v3Norm(state.dir);
+    let x = v3Cross(state.up, z);
+    if (Math.hypot(x[0], x[1], x[2]) < 1e-5) {
+      x = v3Cross([0, 1, 0], z);
+    }
+    x = v3Norm(x);
+    const y = v3Norm(v3Cross(z, x));
+    return { x, y, z };
+  }
+
+  function orbitBy(dxPx, dyPx) {
+    state.anim = null;
+    const speed = 0.0055;
+    const { x, y, z } = getCameraBasis();
+    // Rotate camera direction around world-up (or current screen up if near pole) and screen right
+    const yaw = -dxPx * speed;
+    const pitch = dyPx * speed;
+
+    // Pitch around camera right vector x
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    let d1 = v3Norm(v3Add(v3Scale(z, cp), v3Scale(y, sp)));
+    let u1 = v3Norm(v3Sub(v3Scale(y, cp), v3Scale(z, sp)));
+
+    // Yaw around world Z (for intuitive turntable feel) unless looking nearly along Z
+    const yawAxis = Math.abs(d1[2]) > 0.96 ? u1 : [0, 0, 1];
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const rotRod = (v, k) => {
+      const kxv = v3Cross(k, v);
+      const kdv = v3Dot(k, v);
+      return [
+        v[0] * cy + kxv[0] * sy + k[0] * kdv * (1 - cy),
+        v[1] * cy + kxv[1] * sy + k[1] * kdv * (1 - cy),
+        v[2] * cy + kxv[2] * sy + k[2] * kdv * (1 - cy),
+      ];
+    };
+    state.dir = v3Norm(rotRod(d1, yawAxis));
+    state.up = v3Norm(rotRod(u1, yawAxis));
+    // Re-orthogonalize up to stay clean
+    const nx = v3Norm(v3Cross(state.up, state.dir));
+    state.up = v3Norm(v3Cross(state.dir, nx));
+    requestRender();
+  }
+
+  function panBy(dxPx, dyPx) {
+    state.anim = null;
+    const { x, y } = getCameraBasis();
+    const viewH = 2.0 * state.dist * Math.tan((state.fovDeg * Math.PI / 180) * 0.5);
+    const mmPerPx = viewH / Math.max(canvas.clientHeight, 1);
+    const shift = v3Add(v3Scale(x, -dxPx * mmPerPx), v3Scale(y, dyPx * mmPerPx));
+    state.target = v3Add(state.target, shift);
+    requestRender();
+  }
+
+  function zoomBy(factor) {
+    state.anim = null;
+    state.dist = Math.max(18.0, Math.min(state.sceneRadius * 18.0, state.dist * factor));
+    requestRender();
+  }
+
+  let dragMode = null; // "orbit" | "pan"
+  let lastX = 0, lastY = 0;
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+  canvas.addEventListener("mousedown", e => {
+    dragMode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener("mousemove", e => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === "pan") panBy(dx, dy);
+    else orbitBy(dx, dy);
+  });
+  window.addEventListener("mouseup", () => { dragMode = null; });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    zoomBy(Math.exp(e.deltaY * 0.0012));
+  }, { passive: false });
+  canvas.addEventListener("dblclick", () => applyPreset("3d"));
+
+  // Touch support (1 finger orbit, 2 finger pinch + pan)
+  let touches = [];
+  let prevPinchDist = 0;
+  canvas.addEventListener("touchstart", e => {
+    e.preventDefault();
+    touches = Array.from(e.touches);
+    if (touches.length === 2) {
+      prevPinchDist = Math.hypot(
+        touches[1].clientX - touches[0].clientX,
+        touches[1].clientY - touches[0].clientY
+      );
+    }
+  }, { passive: false });
+  canvas.addEventListener("touchmove", e => {
+    e.preventDefault();
+    const cur = Array.from(e.touches);
+    if (cur.length === 1 && touches.length === 1) {
+      orbitBy(cur[0].clientX - touches[0].clientX, cur[0].clientY - touches[0].clientY);
+    } else if (cur.length === 2 && touches.length === 2) {
+      const cx0 = 0.5 * (touches[0].clientX + touches[1].clientX);
+      const cy0 = 0.5 * (touches[0].clientY + touches[1].clientY);
+      const cx1 = 0.5 * (cur[0].clientX + cur[1].clientX);
+      const cy1 = 0.5 * (cur[0].clientY + cur[1].clientY);
+      panBy(cx1 - cx0, cy1 - cy0);
+      const d = Math.hypot(cur[1].clientX - cur[0].clientX, cur[1].clientY - cur[0].clientY);
+      if (prevPinchDist > 5 && d > 5) zoomBy(prevPinchDist / d);
+      prevPinchDist = d;
+    }
+    touches = cur;
+  }, { passive: false });
+  canvas.addEventListener("touchend", e => { touches = Array.from(e.touches); });
+
+  // =========================================================================
+  // Rendering loop (on-demand + during smooth transitions)
+  // =========================================================================
+  let rafId = 0;
+  function requestRender() {
+    if (!rafId) rafId = requestAnimationFrame(renderFrame);
+  }
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+  }
+  window.addEventListener("resize", () => { resizeCanvas(); requestRender(); });
+
+  function renderFrame(now) {
+    rafId = 0;
+    resizeCanvas();
+
+    if (state.anim) {
+      const a = state.anim;
+      let t = Math.min(1, (now - a.t0) / a.dur);
+      const e = 1 - Math.pow(1 - t, 3);
+      for (let i = 0; i < 3; i++) {
+        state.target[i] = a.fromTarget[i] + (a.toTarget[i] - a.fromTarget[i]) * e;
+        state.dir[i] = a.fromDir[i] + (a.toDir[i] - a.fromDir[i]) * e;
+        state.up[i] = a.fromUp[i] + (a.toUp[i] - a.fromUp[i]) * e;
+      }
+      state.dir = v3Norm(state.dir);
+      const nx = v3Norm(v3Cross(state.up, state.dir));
+      state.up = v3Norm(v3Cross(state.dir, nx));
+      state.dist = a.fromDist + (a.toDist - a.fromDist) * e;
+      if (t >= 1) state.anim = null;
+      else requestRender();
+    }
+
+    gl.clearColor(0.043, 0.059, 0.098, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    const fovRad = state.fovDeg * Math.PI / 180;
+    const halfH = state.dist * Math.tan(fovRad * 0.5);
+    const proj = state.ortho
+      ? mat4Ortho(halfH, aspect, -state.dist * 6.0, state.dist * 10.0)
+      : mat4Perspective(fovRad, aspect, Math.max(1.0, state.dist * 0.01), state.dist * 25.0);
+
+    const eye = v3Add(state.target, v3Scale(state.dir, state.dist));
+    const view = mat4LookAt(eye, state.target, state.up);
+    const mvp = mat4Mul(proj, view);
+
+    // 1. Tabletop 10 mm grid (behind cloud)
+    if (state.showGrid && state.isBuiltin) {
+      drawLines(gridBuf, mvp);
+    }
+
+    // 2. Raw 1.20M-point cloud
+    if (ptCount > 0) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      gl.useProgram(ptProg);
+      gl.uniformMatrix4fv(ptLoc.uMvp, false, mvp);
+      gl.uniform1f(ptLoc.uPointSize, state.pointSize * dpr);
+      gl.uniform1f(ptLoc.uColorMode, state.colorMode);
+      gl.uniform2f(ptLoc.uHRange, state.hRange[0], state.hRange[1]);
+      gl.uniform4f(ptLoc.uCropBounds, 82.0, -10.0, 95.0, (state.cropBox && state.isBuiltin) ? 1.0 : 0.0);
+      gl.uniform3f(ptLoc.uSlice, state.sliceMode, 10.0, 0.0);
+      gl.uniform1f(ptLoc.uRound, (state.pointSize * dpr >= 2.6) ? 1.0 : 0.0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, ptPosBuf);
+      gl.enableVertexAttribArray(ptLoc.aPos);
+      gl.vertexAttribPointer(ptLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, ptColBuf);
+      gl.enableVertexAttribArray(ptLoc.aCol);
+      gl.vertexAttribPointer(ptLoc.aCol, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+
+      gl.drawArrays(gl.POINTS, 0, ptCount);
+    }
+
+    // 3. Dashed 36x36x79 mm reference wireframe box ON TOP of cloud (always legible)
+    if (state.showRefBox && state.isBuiltin) {
+      gl.disable(gl.DEPTH_TEST);
+      drawLines(refBoxBuf, mvp);
+      gl.enable(gl.DEPTH_TEST);
+    }
+  }
+
+  function drawLines(buf, mvp) {
+    gl.useProgram(lineProg);
+    gl.uniformMatrix4fv(lineLoc.uMvp, false, mvp);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf.pb);
+    gl.enableVertexAttribArray(lineLoc.aPos);
+    gl.vertexAttribPointer(lineLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf.cb);
+    gl.enableVertexAttribArray(lineLoc.aCol);
+    gl.vertexAttribPointer(lineLoc.aCol, 4, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.LINES, 0, buf.count);
+  }
+
+  // =========================================================================
+  // General PLY parser (binary_little_endian + ascii)
+  // =========================================================================
+  const TYPE_SIZES = {
+    char: 1, int8: 1, uchar: 1, uint8: 1,
+    short: 2, int16: 2, ushort: 2, uint16: 2,
+    int: 4, int32: 4, uint: 4, uint32: 4, float: 4, float32: 4,
+    double: 8, float64: 8,
+  };
+
+  function parsePly(arrayBuffer, isBuiltin) {
+    const bytes = new Uint8Array(arrayBuffer);
+    // Find "end_header\n" or "end_header\r\n"
+    let headerEnd = -1;
+    const scanMax = Math.min(bytes.length, 65536);
+    const asciiHead = new TextDecoder("ascii").decode(bytes.subarray(0, scanMax));
+    const idxLF = asciiHead.indexOf("end_header\n");
+    const idxCRLF = asciiHead.indexOf("end_header\r\n");
+    if (idxCRLF >= 0 && (idxLF < 0 || idxCRLF < idxLF)) headerEnd = idxCRLF + 12;
+    else if (idxLF >= 0) headerEnd = idxLF + 11;
+    if (headerEnd < 0) throw new Error("Invalid PLY file: missing end_header");
+
+    const lines = asciiHead.slice(0, headerEnd).split(/\r?\n/);
+    let format = "ascii";
+    let vCount = 0;
+    let inVertex = false;
+    const props = [];
+    for (const raw of lines) {
+      const parts = raw.trim().split(/\s+/);
+      if (parts[0] === "format") format = parts[1];
+      else if (parts[0] === "element") {
+        inVertex = (parts[1] === "vertex");
+        if (inVertex) vCount = parseInt(parts[2], 10);
+      } else if (parts[0] === "property" && inVertex) {
+        if (parts[1] === "list") continue;
+        props.push({ type: parts[1], name: parts[2], size: TYPE_SIZES[parts[1]] || 4 });
+      }
+    }
+    if (vCount <= 0) throw new Error("PLY contains 0 vertices.");
+
+    const positions = new Float32Array(vCount * 3);
+    const colors = new Uint8Array(vCount * 3);
+    colors.fill(220);
+
+    let hasRgb = false;
+    if (format === "binary_little_endian") {
+      let stride = 0;
+      const offs = {};
+      for (const p of props) {
+        offs[p.name] = { off: stride, type: p.type };
+        stride += p.size;
+      }
+      const ox = offs.x, oy = offs.y, oz = offs.z;
+      if (!ox || !oy || !oz) throw new Error("PLY missing x/y/z vertex properties.");
+      const or = offs.red || offs.r, og = offs.green || offs.g, ob = offs.blue || offs.b;
+      hasRgb = Boolean(or && og && ob);
+      const dv = new DataView(arrayBuffer, headerEnd);
+
+      // Fast path for standard EasyScanner PLY: float x,y,z + uchar r,g,b (stride 15)
+      if (isBuiltin && stride === 15 && ox.off === 0 && oy.off === 4 && oz.off === 8 && or.off === 12) {
+        const o0 = BUILTIN_SCAN.originMm[0], o1 = BUILTIN_SCAN.originMm[1], o2 = BUILTIN_SCAN.originMm[2];
+        const eu0 = BUILTIN_SCAN.eu[0], eu1 = BUILTIN_SCAN.eu[1], eu2 = BUILTIN_SCAN.eu[2];
+        const ev0 = BUILTIN_SCAN.ev[0], ev1 = BUILTIN_SCAN.ev[1], ev2 = BUILTIN_SCAN.ev[2];
+        const eh0 = BUILTIN_SCAN.eh[0], eh1 = BUILTIN_SCAN.eh[1], eh2 = BUILTIN_SCAN.eh[2];
+        let pOff = 0;
+        for (let i = 0; i < vCount; i++) {
+          const rx = dv.getFloat32(pOff, true) * 1000.0 - o0;
+          const ry = dv.getFloat32(pOff + 4, true) * 1000.0 - o1;
+          const rz = dv.getFloat32(pOff + 8, true) * 1000.0 - o2;
+          const j = i * 3;
+          positions[j]     = rx * eu0 + ry * eu1 + rz * eu2;
+          positions[j + 1] = rx * ev0 + ry * ev1 + rz * ev2;
+          positions[j + 2] = rx * eh0 + ry * eh1 + rz * eh2;
+          colors[j]     = bytes[headerEnd + pOff + 12];
+          colors[j + 1] = bytes[headerEnd + pOff + 13];
+          colors[j + 2] = bytes[headerEnd + pOff + 14];
+          pOff += 15;
+        }
+      } else {
+        const readF = (base, info) => (info.type === "double" || info.type === "float64")
+          ? dv.getFloat64(base + info.off, true) : dv.getFloat32(base + info.off, true);
+        const readC = (base, info) => (info.type === "float" || info.type === "float32")
+          ? Math.max(0, Math.min(255, Math.round(dv.getFloat32(base + info.off, true) * 255)))
+          : dv.getUint8(base + info.off);
+        for (let i = 0; i < vCount; i++) {
+          const base = i * stride, j = i * 3;
+          positions[j]     = readF(base, ox);
+          positions[j + 1] = readF(base, oy);
+          positions[j + 2] = readF(base, oz);
+          if (hasRgb) {
+            colors[j]     = readC(base, or);
+            colors[j + 1] = readC(base, og);
+            colors[j + 2] = readC(base, ob);
+          }
+        }
+      }
+    } else if (format === "ascii") {
+      const ix = props.findIndex(p => p.name === "x");
+      const iy = props.findIndex(p => p.name === "y");
+      const iz = props.findIndex(p => p.name === "z");
+      const ir = props.findIndex(p => p.name === "red" || p.name === "r");
+      const ig = props.findIndex(p => p.name === "green" || p.name === "g");
+      const ib = props.findIndex(p => p.name === "blue" || p.name === "b");
+      hasRgb = (ir >= 0 && ig >= 0 && ib >= 0);
+      const bodyText = new TextDecoder("ascii").decode(bytes.subarray(headerEnd));
+      const bodyLines = bodyText.split(/\r?\n/);
+      let written = 0;
+      for (let i = 0; i < bodyLines.length && written < vCount; i++) {
+        const s = bodyLines[i].trim();
+        if (!s) continue;
+        const tok = s.split(/\s+/);
+        const j = written * 3;
+        positions[j]     = parseFloat(tok[ix]);
+        positions[j + 1] = parseFloat(tok[iy]);
+        positions[j + 2] = parseFloat(tok[iz]);
+        if (hasRgb) {
+          colors[j]     = parseInt(tok[ir], 10);
+          colors[j + 1] = parseInt(tok[ig], 10);
+          colors[j + 2] = parseInt(tok[ib], 10);
+        }
+        written++;
+      }
+      vCount = written;
+    } else {
+      throw new Error(`Unsupported PLY format: ${format}`);
+    }
+
+    // Center & auto-scale arbitrary user-dropped PLY clouds
+    let hRange = [...BUILTIN_SCAN.hRange];
+    let sceneRadius = 90.0;
+    if (!isBuiltin) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      const step = Math.max(1, Math.floor(vCount / 20000));
+      for (let i = 0; i < vCount; i += step) {
+        const x = positions[i*3], y = positions[i*3+1], z = positions[i*3+2];
+        if (!Number.isFinite(x + y + z)) continue;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      const cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY), cz = 0.5 * (minZ + maxZ);
+      const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-4);
+      const scale = span < 5.0 ? 1000.0 : 1.0; // convert meters -> mm if small
+      for (let i = 0; i < vCount; i++) {
+        positions[i*3]   = (positions[i*3]   - cx) * scale;
+        positions[i*3+1] = (positions[i*3+1] - cy) * scale;
+        positions[i*3+2] = (positions[i*3+2] - cz) * scale;
+      }
+      sceneRadius = Math.max(30.0, 0.5 * span * scale);
+      hRange = [(minZ - cz) * scale, (maxZ - cz) * scale];
+    }
+
+    return { positions, colors, count: vCount, hasRgb, hRange, sceneRadius };
+  }
+
+  function uploadCloud(parsed, isBuiltin, label, rawBuf) {
+    ptCount = parsed.count;
+    state.isBuiltin = isBuiltin;
+    state.rawPlyBuffer = rawBuf;
+    state.downloadName = label;
+    state.hRange = parsed.hRange;
+    state.sceneRadius = parsed.sceneRadius;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, ptPosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, parsed.positions, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, ptColBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, parsed.colors, gl.STATIC_DRAW);
+
+    document.getElementById("ptCountBadge").textContent = `${ptCount.toLocaleString()} pts`;
+    document.getElementById("cbLo").textContent = `${Math.round(state.hRange[0])} mm`;
+    document.getElementById("cbMid").textContent = `${Math.round(0.5 * (state.hRange[0] + state.hRange[1]))} mm`;
+    document.getElementById("cbHi").textContent = `${Math.round(state.hRange[1])} mm`;
+    btnDownload.disabled = !rawBuf;
+    btnDownload.textContent = rawBuf ? `Download .ply (${(rawBuf.byteLength / 1e6).toFixed(1)} MB)` : "Download .ply";
+
+    if (!isBuiltin) {
+      document.getElementById("scanTitle").textContent = label;
+      document.getElementById("scanSubtitle").textContent = "Local user point cloud loaded in-browser (100% client-side, never uploaded).";
+      document.getElementById("scanStats").innerHTML = `<span>Vertices <strong>${ptCount.toLocaleString()}</strong></span><span class="sky">Span <strong>${(state.sceneRadius * 2).toFixed(1)} mm</strong></span>`;
+      state.showRefBox = false;
+      state.showGrid = false;
+      state.cropBox = false;
+      state.sliceMode = 0;
+    }
+
+    applyPreset("3d", true);
+    loaderEl.classList.add("hidden");
+  }
+
+  async function gunzipBuffer(gzBuf) {
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("Browser lacks DecompressionStream('gzip'). Please use a modern Chrome/Edge/Firefox/Safari.");
+    }
+    const ds = new DecompressionStream("gzip");
+    const stream = new Blob([gzBuf]).stream().pipeThrough(ds);
+    return await new Response(stream).arrayBuffer();
+  }
+
+  async function loadBuiltinScan() {
+    try {
+      const resp = await fetch(BUILTIN_SCAN.url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching scan asset`);
+      const total = parseInt(resp.headers.get("Content-Length") || "12663658", 10);
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        const pct = Math.min(92, Math.round((received / Math.max(total, 1)) * 92));
+        progressFill.style.width = `${pct}%`;
+        loaderStatus.textContent = `Downloading scan… ${(received / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`;
+      }
+      loaderStatus.textContent = "Decompressing lossless binary PLY (1,203,442 pts)…";
+      progressFill.style.width = "95%";
+      const merged = new Uint8Array(received);
+      let off = 0;
+      for (const ch of chunks) { merged.set(ch, off); off += ch.byteLength; }
+      const rawPly = await gunzipBuffer(merged.buffer);
+
+      loaderStatus.textContent = "Uploading 1.20M vertices to WebGL GPU…";
+      progressFill.style.width = "99%";
+      await new Promise(r => setTimeout(r, 10));
+      const parsed = parsePly(rawPly, true);
+      progressFill.style.width = "100%";
+      uploadCloud(parsed, true, BUILTIN_SCAN.filename, rawPly);
+    } catch (err) {
+      loaderTitle.textContent = "Could not load scan";
+      loaderErr.style.display = "block";
+      loaderErr.textContent = String(err.message || err);
+    }
+  }
+
+  async function loadLocalFile(file) {
+    loaderEl.classList.remove("hidden");
+    loaderErr.style.display = "none";
+    loaderTitle.textContent = `Opening ${file.name}…`;
+    loaderStatus.textContent = "Reading file…";
+    progressFill.style.width = "40%";
+    try {
+      let buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (file.name.endsWith(".gz") || (bytes[0] === 0x1f && bytes[1] === 0x8b)) {
+        loaderStatus.textContent = "Decompressing gzip…";
+        progressFill.style.width = "70%";
+        buf = await gunzipBuffer(buf);
+      }
+      loaderStatus.textContent = "Parsing PLY vertices…";
+      progressFill.style.width = "90%";
+      const parsed = parsePly(buf, false);
+      progressFill.style.width = "100%";
+      uploadCloud(parsed, false, file.name.replace(/\.gz$/i, ""), buf);
+    } catch (err) {
+      loaderTitle.textContent = "Failed to open PLY";
+      loaderErr.style.display = "block";
+      loaderErr.textContent = String(err.message || err);
+    }
+  }
+
+  // =========================================================================
+  // UI controls & keyboard shortcuts
+  // =========================================================================
+  const btnOrtho = document.getElementById("btnOrtho");
+  const btnRefBox = document.getElementById("btnRefBox");
+  const btnGrid = document.getElementById("btnGrid");
+  const btnColor = document.getElementById("btnColor");
+  const btnCrop = document.getElementById("btnCrop");
+  const btnCross = document.getElementById("btnCross");
+  const btnToggleUi = document.getElementById("btnToggleUi");
+  const ptSizeSlider = document.getElementById("ptSizeSlider");
+  const ptSizeVal = document.getElementById("ptSizeVal");
+
+  function syncButtons() {
+    btnOrtho.textContent = `Ortho: ${state.ortho ? "ON" : "OFF"}`;
+    btnOrtho.classList.toggle("active", state.ortho);
+
+    btnRefBox.textContent = `36×36×79 Box: ${state.showRefBox ? "ON" : "OFF"}`;
+    btnRefBox.classList.toggle("active", state.showRefBox);
+    btnRefBox.style.display = state.isBuiltin ? "" : "none";
+
+    btnGrid.textContent = `10 mm Grid: ${state.showGrid ? "ON" : "OFF"}`;
+    btnGrid.classList.toggle("active", state.showGrid);
+    btnGrid.style.display = state.isBuiltin ? "" : "none";
+
+    btnColor.textContent = state.colorMode === 0 ? "Color: Height" : "Color: Raw RGB";
+    btnColor.classList.toggle("sky-active", state.colorMode === 0);
+    btnColor.classList.toggle("active", state.colorMode === 1);
+    document.getElementById("legendBox").style.opacity = state.colorMode === 0 ? "1" : "0.25";
+
+    btnCrop.textContent = state.cropBox ? "Crop: Box + Desk" : "Crop: Full Scene";
+    btnCrop.classList.toggle("active", state.cropBox);
+    btnCrop.style.display = state.isBuiltin ? "" : "none";
+
+    const slNames = ["Slice: Off", "Slice: U–H (±10mm)", "Slice: V–H (±10mm)"];
+    btnCross.textContent = slNames[state.sliceMode];
+    btnCross.classList.toggle("active", state.sliceMode !== 0);
+    btnCross.style.display = state.isBuiltin ? "" : "none";
+  }
+
+  document.querySelectorAll("[data-preset]").forEach(btn => {
+    btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+  });
+  btnOrtho.addEventListener("click", () => { state.ortho = !state.ortho; syncButtons(); requestRender(); });
+  btnRefBox.addEventListener("click", () => { state.showRefBox = !state.showRefBox; syncButtons(); requestRender(); });
+  btnGrid.addEventListener("click", () => { state.showGrid = !state.showGrid; syncButtons(); requestRender(); });
+  btnColor.addEventListener("click", () => { state.colorMode = state.colorMode === 0 ? 1 : 0; syncButtons(); requestRender(); });
+  btnCrop.addEventListener("click", () => { state.cropBox = !state.cropBox; syncButtons(); requestRender(); });
+  btnCross.addEventListener("click", () => { state.sliceMode = (state.sliceMode + 1) % 3; syncButtons(); requestRender(); });
+  ptSizeSlider.addEventListener("input", () => {
+    state.pointSize = parseFloat(ptSizeSlider.value);
+    ptSizeVal.textContent = state.pointSize.toFixed(1);
+    requestRender();
+  });
+
+  btnToggleUi.addEventListener("click", () => {
+    const hidden = document.body.classList.toggle("ui-hidden");
+    btnToggleUi.textContent = hidden ? "Show UI" : "Hide UI";
+  });
+
+  btnDownload.addEventListener("click", () => {
+    if (!state.rawPlyBuffer) return;
+    const blob = new Blob([state.rawPlyBuffer], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = state.downloadName;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  });
+
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files && fileInput.files[0]) loadLocalFile(fileInput.files[0]);
+  });
+
+  // Drag-and-drop handlers
+  let dragDepth = 0;
+  window.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; dropOverlay.classList.add("show"); });
+  window.addEventListener("dragover", e => { e.preventDefault(); });
+  window.addEventListener("dragleave", e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dropOverlay.classList.remove("show"); });
+  window.addEventListener("drop", e => {
+    e.preventDefault(); dragDepth = 0; dropOverlay.classList.remove("show");
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      loadLocalFile(e.dataTransfer.files[0]);
+    }
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", e => {
+    if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+    if (e.key === "1" || e.key === "r" || e.key === "R") applyPreset("3d");
+    else if (e.key === "2") applyPreset("top");
+    else if (e.key === "3") applyPreset("front");
+    else if (e.key === "4") applyPreset("side");
+    else if (e.key === "5") applyPreset("scene");
+    else if (e.key === "o" || e.key === "O") btnOrtho.click();
+    else if (e.key === "b" || e.key === "B") btnRefBox.click();
+    else if (e.key === "g" || e.key === "G") btnGrid.click();
+    else if (e.key === "c" || e.key === "C") btnColor.click();
+    else if (e.key === "h" || e.key === "H") btnToggleUi.click();
+  });
+
+  syncButtons();
+  resizeCanvas();
+  loadBuiltinScan();
+})();
+</script>
+</body>
+</html>
