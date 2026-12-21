@@ -51,7 +51,7 @@ Point-to-Plane** alignment with honest LM damping and neutral surfel gating.
   Pre-Scan (`PRE-VIO` / `3D Box`) to lock a 6-DoF BA anchor map and capture clean laser-OFF
   `1920×1440` HD photos, then sweep with the laser at **30 / 60 fps** via **Hybrid Vulkan GPU +
   Rayon CPU** stripe detection concurrent with **30 / 60 Hz `1920×1440` SuperVINS Stereo-VIO**,
-  board-free **3D VIO-Orbit laser-plane self-calibration**, live **Ultrawide epipolar & 2D
+  switchable board-free **`12–56 cm` Distance-Meter & `3D VIO-Orbit` laser-plane self-calibration**, live **Ultrawide epipolar & 2D
   cross-glare rejection**, **Live Laser Autofocus**, translucent **AR Scan Overlay**, offline
   **GPU FP32 `896×672` `RaCo + ALIKED + LightGlue+` 6-DoF Global BA**, and **Honest LM
   Cross-Sweep Laser Point-to-Plane** alignment. Export raw laser `.ply`/`.splat` via native C++

@@ -1122,14 +1122,13 @@ class VioRunner(
         measuredVisualHz = 0.0
         lastSentCam0Iso = -1
         lastSentCam1Iso = -1
-        // Dedicated high-priority 480 Hz IMU thread (~20 us/event): pin to 3-core LITTLE ({0,1,2})
-        // at nice -4 so it preempts background `vio-loop` (+4) immediately with zero context-switch
-        // interrupts on BIG_VIO ({5,6}).
+        // Dedicated high-priority 480 Hz IMU thread (~20 us/event): pin across DRAIN_IO
+        // (LITTLE + BIG_VIO) at nice -4 so 200+ ms loop-closure / recording bursts on LITTLE never delay IMU.
         val tImu = android.os.HandlerThread("vio-imu", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
         imuThread = tImu
         val imuHandler = android.os.Handler(tImu.looper)
         if (NativeLib.hasSuperVins) {
-            imuHandler.post { runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-imu", -4) } }
+            imuHandler.post { runCatching { NativeLib.nativePinCurrentThreadToDrainIo("vio-imu", -4) } }
         }
         sensors = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         sensors?.let { sm ->
@@ -1401,10 +1400,11 @@ class VioRunner(
 
     private fun needsChromaForCurrentState(timestampSec: Double): Boolean {
         if (detectorMode == VioDetectorMode.XFEAT) return false
-        if (!initialized || targetVioHz < 45) return true
+        if (!initialized || targetVioHz < 24) return true
         if (lastSyncedTotalTracks < minTracksFor60HzKlt(vioMaxTracks)) return true
         val lastNpu = lastNpuDetectTsSec
-        if (lastNpu < 0.0 || (timestampSec - lastNpu) > MAX_NPU_REFRESH_GAP_60HZ_SEC * 0.72) return true
+        val maxGapSec = maxNpuRefreshGapSecForHz(targetVioHz)
+        if (lastNpu < 0.0 || (timestampSec - lastNpu) > maxGapSec * 0.72) return true
         return !npuBusy.get() && readyAsyncNpu.get() == null
     }
 
@@ -2041,12 +2041,13 @@ class VioRunner(
         // 1. Pop any completed async `vio-npu` feature batch (`0.0 ms` HTP stall on `vio-vis`).
         var consumedAsyncBatch: DetectedFeatureBatch? = null
         val pendingAsync = readyAsyncNpu.get()
+        val maxNpuGapSec = maxNpuRefreshGapSecForHz(targetVioHz)
         if (pendingAsync != null) {
-            val validAsync = targetVioHz >= 45 &&
+            val validAsync = targetVioHz >= 24 &&
                 initialized &&
                 pendingAsync.detTimestampSec > 0.0 &&
                 pendingAsync.detTimestampSec < timestampSec - 2e-4 &&
-                (timestampSec - pendingAsync.detTimestampSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+                (timestampSec - pendingAsync.detTimestampSec) <= maxNpuGapSec
             readyAsyncNpu.compareAndSet(pendingAsync, null)
             if (validAsync) {
                 consumedAsyncBatch = pendingAsync
@@ -2054,19 +2055,19 @@ class VioRunner(
         }
 
         // 2. Decide whether this frame runs fast on `vio-vis` without blocking on Hexagon HTP:
-        //    either consuming `consumedAsyncBatch`, running pipelined 60 Hz KLT while `vio-npu`
+        //    either consuming `consumedAsyncBatch`, running pipelined 30/60 Hz KLT while `vio-npu`
         //    executes in parallel, or falling back to standard interleaved KLT / sync NPU.
         val nh = npuHandler
-        val canPipelineAsync = consumedAsyncBatch == null &&
-            nh != null &&
+        val allowAsyncPipeline = nh != null &&
             shouldPipelineAsyncNpu(
                 targetHz = targetVioHz,
                 isInitialized = initialized,
                 prevTrackedCount = lastSyncedTotalTracks,
-                lastNpuTsSec = lastNpuDetectTsSec,
-                candidateTsSec = timestampSec,
+                lastNpuTsSec = if (consumedAsyncBatch != null) timestampSec else lastNpuDetectTsSec,
+                candidateTsSec = if (consumedAsyncBatch != null) timestampSec + 1e-3 else timestampSec,
                 minTracks = minTracks,
             )
+        val canPipelineAsync = consumedAsyncBatch == null && allowAsyncPipeline
         val useFastKltFrame = consumedAsyncBatch == null && (
             canPipelineAsync ||
                 shouldUseInterleavedKltFrame(
@@ -2137,9 +2138,12 @@ class VioRunner(
             NativeLib.nativeVioUpdateScanBoxRoiAt(vHandle, timestampSec)
         }
 
-        // 3. Kick asynchronous `RaCo` + `XFeatDesc` onto `vio-npu` (`BIG_VIO`) when idle so the next
-        //    replenishment batch computes on Hexagon HTP while `vio-vis` tracks 60 Hz frames uninterrupted.
-        if (canPipelineAsync && nh != null && readyAsyncNpu.get() == null) {
+        // 3. Kick asynchronous `RaCo` + `XFeatDesc` onto `vio-npu` (`BIG_VIO_PRIME`) when idle so the
+        //    next replenishment batch computes on Hexagon HTP while `vio-vis` tracks 30/60 Hz uninterrupted.
+        //    At 30 Hz (`33.3 ms` frame period), relaunch immediately even on a `consumedAsyncBatch` frame
+        //    so <= 33 ms NPU completions deliver ~30 Hz NPU updates while > 33 ms spikes slip in a KLT frame!
+        val launchAsyncThisFrame = canPipelineAsync || (allowAsyncPipeline && consumedAsyncBatch != null && targetVioHz < 45)
+        if (launchAsyncThisFrame && nh != null && readyAsyncNpu.get() == null) {
             val haveChromaIfNeeded = detectorMode == VioDetectorMode.XFEAT ||
                 (u0 != null && v0 != null && u0.isNotEmpty() && v0.isNotEmpty() && uv0Stride > 0 && uv0PixStride > 0)
             if (haveChromaIfNeeded &&
@@ -3219,7 +3223,11 @@ class VioRunner(
         internal const val MIN_TRACKS_FOR_60HZ_KLT = 75
         internal const val MAX_INTERLEAVED_KLT_FRAMES_60HZ = 2
         internal const val MAX_NPU_REFRESH_GAP_60HZ_SEC = 0.145
+        internal const val MAX_NPU_REFRESH_GAP_30HZ_SEC = 0.220
         private val EMPTY_FLOAT_ARRAY = FloatArray(0)
+
+        internal fun maxNpuRefreshGapSecForHz(targetHz: Int): Double =
+            if (targetHz >= 45) MAX_NPU_REFRESH_GAP_60HZ_SEC else MAX_NPU_REFRESH_GAP_30HZ_SEC
 
         internal fun minTracksFor60HzKlt(maxTracks: Int): Int =
             ((maxTracks.coerceAtLeast(20) * 3) / 8).coerceIn(20, MIN_TRACKS_FOR_60HZ_KLT)
@@ -3241,7 +3249,7 @@ class VioRunner(
             maxKltFrames: Int = MAX_INTERLEAVED_KLT_FRAMES_60HZ,
             minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
         ): Boolean =
-            targetHz >= 45 &&
+            targetHz >= 24 &&
                 isInitialized &&
                 prevTrackedCount >= minTracks &&
                 (!nearLoopSnapshot || kltSinceLastNpu < 1) &&
@@ -3249,13 +3257,13 @@ class VioRunner(
                 lastNpuTsSec >= 0.0 &&
                 candidateTsSec.isFinite() &&
                 candidateTsSec > lastNpuTsSec &&
-                (candidateTsSec - lastNpuTsSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+                (candidateTsSec - lastNpuTsSec) <= maxNpuRefreshGapSecForHz(targetHz)
 
         /**
-         * True when `vio-vis` can continue running non-blocking 60 Hz `stereo0` KLT while `vio-npu`
+         * True when `vio-vis` can continue running non-blocking 30/60 Hz `stereo0` KLT while `vio-npu`
          * pipelines `RaCo` + `XFeatDesc` asynchronously in parallel. Falls back to synchronous NPU
          * if VIO is uninitialized, track count drops below [minTracks], or no NPU refresh arrived
-         * within [MAX_NPU_REFRESH_GAP_60HZ_SEC].
+         * within [maxNpuRefreshGapSecForHz].
          */
         internal fun shouldPipelineAsyncNpu(
             targetHz: Int,
@@ -3265,13 +3273,13 @@ class VioRunner(
             candidateTsSec: Double,
             minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
         ): Boolean =
-            targetHz >= 45 &&
+            targetHz >= 24 &&
                 isInitialized &&
                 prevTrackedCount >= minTracks &&
                 lastNpuTsSec >= 0.0 &&
                 candidateTsSec.isFinite() &&
                 candidateTsSec > lastNpuTsSec &&
-                (candidateTsSec - lastNpuTsSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+                (candidateTsSec - lastNpuTsSec) <= maxNpuRefreshGapSecForHz(targetHz)
 
         /** True when idle `vio-npu` should grab [candidateTsSec] as the next background NPU anchor. */
         internal fun shouldLaunchAsyncNpuJob(

@@ -855,56 +855,11 @@ object RigCalibrationWriter {
             writeAtomic(File(filesDir, IMU_BIAS_PRIOR_FILE), biasPriorJson, IMU_BIAS_PRIOR_FILE)
         }
 
-        // Keep wide_focus_curve.json in sync with the newly saved Wide intrinsics (the previous
-        // file is already preserved in backupDir above). If existing focus stops disagree with
-        // the new Wide K (>3.5 px / >2.5%) or carry >3.5 px residual, remove the stale curve so
-        // Factory(0D) + fresh Kalibr breathing takes over cleanly until re-calibrated.
-        val focusCurveFile = File(filesDir, FocusIntrinsicsModel.FILE_NAME)
-        if (focusCurveFile.isFile && focusCurveFile.length() > 20L) {
-            val newRefD = result.refFocusDiopters
-            val existingCurve = runCatching {
-                FocusIntrinsicsModel.fromJson(JSONObject(focusCurveFile.readText()))
-            }.getOrNull()
-            if (existingCurve != null && newRefD.isFinite() && newRefD in 0.2..12.0) {
-                val w960 = result.wide.toCanonical960()
-                val newWideAnchor = FocusIntrinsicsModel.Anchor(
-                    focusDiopters = newRefD,
-                    fx = w960.fx,
-                    fy = w960.fy,
-                    cx = w960.cx,
-                    cy = w960.cy,
-                    width = w960.width.toDouble(),
-                    height = w960.height.toDouble(),
-                    rmsPx = result.wide.rmsPx.takeIf { it.isFinite() && it > 0.05 } ?: 0.5,
-                    source = SOURCE_TAG,
-                )
-                val stale = FocusIntrinsicsModel.isCurveStaleAgainstBase(
-                    parsed = existingCurve,
-                    baseAnchor = newWideAnchor,
-                    curveMtimeMs = 1L,
-                    baseMtimeMs = 10_000L,
-                )
-                if (stale) {
-                    focusCurveFile.delete()
-                } else {
-                    val keptAnchors = existingCurve.anchors.filterNot {
-                        it.source == SOURCE_TAG || it.source == "kalibr" || it.source.startsWith("kalibr_")
-                    } + newWideAnchor
-                    val synced = FocusIntrinsicsModel(
-                        refDiopters = newRefD,
-                        focalLengthMm = existingCurve.focalLengthMm,
-                        anchors = keptAnchors.sortedBy { it.focusDiopters },
-                    )
-                    if (synced.hasEmpiricalCurve && (synced.fittedCurve?.maxResidualPx960 ?: 99.0) <= 3.5) {
-                        writeAtomic(focusCurveFile, synced.toJson().toString(2), FocusIntrinsicsModel.FILE_NAME)
-                    } else {
-                        focusCurveFile.delete()
-                    }
-                }
-            } else {
-                focusCurveFile.delete()
-            }
-        }
+        // Never overwrite or delete wide_focus_curve.json during Rig Calibration:
+        // wide_focus_curve.json is backed up in backupDir above, and FocusIntrinsicsModel.load()
+        // evaluates relative breathing & piecewise VCM rail shifts anchored strictly at the new
+        // live_intrinsics.json focus_diopters. Only a completed Focus Curve Calibration may
+        // overwrite wide_focus_curve.json.
 
         return SaveSummary(
             backupDir = backupDir,

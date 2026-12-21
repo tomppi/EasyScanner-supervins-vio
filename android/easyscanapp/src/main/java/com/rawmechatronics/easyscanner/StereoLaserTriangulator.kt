@@ -295,7 +295,7 @@ object StereoLaserTriangulator {
         val sh2D = sh2.toDouble()
         val smR = if (uwScale >= 1.5) 2 else 1
         val mergeSep = 2.5 * uwScale
-        val earlyExitCap = 11.0 * uwScale
+        val earlyExitCap = 15.0 * uwScale
         val stepChk = (2.0 * uwScale).roundToInt().coerceAtLeast(2)
         val ptTolPx = 1.5 + 0.9 * (uwScale - 1.0) // 1.5 px @ 960, 1.95 px @ 1440, 2.4 px @ 1920
         val perpOrder = if (uwScale >= 1.5) intArrayOf(0, -2, 2, -4, 4) else intArrayOf(0, -1, 1, -2, 2)
@@ -731,50 +731,101 @@ object StereoLaserTriangulator {
             return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "few_infov")
         }
 
-        // Estimate robust per-frame UW epipolar bias `s_bias`:
-        //  - Tier 1: nominal calibrated/VIO band `|s| <= 4.5 * uwScale` (auto-zeroes +-1.5 px sync/calib drift
-        //    while never getting pulled by nearby glossy reflections).
-        //  - Tier 2: unlocked-Z mount seating shift recovery (`|s| <= 11.0 * uwScale`): if Tier 1 confirms
+        // Precompute per-ray predicted inverse depth invZ (1/m) on the active plane so an unlocked-Z
+        // mount / auto-plane baseline residual scales expected UW epipolar offset proportionally to 1/Z
+        // across stepped 3D foreground objects instead of treating near boxes as off-plane reflections.
+        val rayInvZ = DoubleArray(rawCount) { Double.NaN }
+        for (i in 0 until rawCount) {
+            if (outOfFov[i]) continue
+            val uW = data[rawOffset + i * 2].toDouble()
+            val vW = data[rawOffset + i * 2 + 1].toDouble()
+            if (!uW.isFinite() || !vW.isFinite()) continue
+            undistortPixel(uW, vW, wideCam, normW)
+            val denom = planeNx * normW[0] + planeNy * normW[1] + planeNz
+            if (!denom.isFinite() || abs(denom) <= 0.025) continue
+            val zMm = planeDMm / denom
+            if (zMm.isFinite() && zMm in 50.0..1600.0) {
+                rayInvZ[i] = 1000.0 / zMm
+            }
+        }
+
+        // Estimate robust per-frame UW epipolar bias `s_bias` + reference inverse depth `invZRef`:
+        //  - Tier 1: nominal calibrated/VIO band `|s| <= 5.5 * uwScale`.
+        //  - Tier 2: unlocked-Z mount seating shift recovery (`|s| <= 15.0 * uwScale`): if Tier 1 confirms
         //    < 25% of in-FOV points, search all candidate peaks for a single dominant tight cluster
         //    (+-1.8 * uwScale, 1 vote max per Wide point) supported by >= 45% of in-FOV points (>= 24 pts).
-        val biasCap = 4.5 * uwScale
+        val biasCap = 5.5 * uwScale
         val tightCap = 1.8 * uwScale
         val nearBuf = DoubleArray(rawCount)
+        val nearInvZBuf = DoubleArray(rawCount)
         var nearN = 0
         for (i in 0 until rawCount) {
-            if (!outOfFov[i] && pkCount[i] > 0 && !pkPar[i * maxPeaks]) {
+            if (!outOfFov[i] && rayInvZ[i].isFinite() && pkCount[i] > 0 && !pkPar[i * maxPeaks]) {
                 val s0 = pkS[i * maxPeaks]
-                if (abs(s0) <= biasCap) nearBuf[nearN++] = s0
+                if (abs(s0) <= biasCap) {
+                    nearBuf[nearN] = s0
+                    nearInvZBuf[nearN] = rayInvZ[i]
+                    nearN++
+                }
             }
         }
         if (nearN < 8) {
             nearN = 0
             for (i in 0 until rawCount) {
-                if (!outOfFov[i] && pkCount[i] > 0) {
+                if (!outOfFov[i] && rayInvZ[i].isFinite() && pkCount[i] > 0) {
                     val s0 = pkS[i * maxPeaks]
-                    if (abs(s0) <= biasCap) nearBuf[nearN++] = s0
+                    if (abs(s0) <= biasCap) {
+                        nearBuf[nearN] = s0
+                        nearInvZBuf[nearN] = rayInvZ[i]
+                        nearN++
+                    }
                 }
             }
         }
+
+        fun expectedBiasAtRay(baseBias: Double, refInvZ: Double, idx: Int): Double {
+            if (!baseBias.isFinite()) return baseBias
+            val invZ = rayInvZ[idx]
+            if (refInvZ <= 0.1 || !invZ.isFinite()) return baseBias
+            return baseBias * (invZ / refInvZ).coerceIn(0.55, 1.85)
+        }
+
         var sBias = Double.NaN
+        var invZRef = 0.0
         var tier1Conf = 0
         if (nearN >= 8) {
-            nearBuf.sort(0, nearN)
-            val m0 = nearBuf[nearN / 2]
+            val sortScratch = nearBuf.copyOf(nearN).also { it.sort() }
+            val m0 = sortScratch[nearN / 2]
+            val tightS = DoubleArray(nearN)
+            val tightInvZ = DoubleArray(nearN)
             var tightN = 0
             for (k in 0 until nearN) {
-                if (abs(nearBuf[k] - m0) <= tightCap) nearBuf[tightN++] = nearBuf[k]
+                if (abs(nearBuf[k] - m0) <= tightCap) {
+                    tightS[tightN] = nearBuf[k]
+                    tightInvZ[tightN] = nearInvZBuf[k]
+                    tightN++
+                }
             }
-            sBias = if (tightN >= 6) nearBuf[tightN / 2] else m0
+            if (tightN >= 6) {
+                tightS.sort(0, tightN)
+                tightInvZ.sort(0, tightN)
+                sBias = tightS[tightN / 2]
+                invZRef = tightInvZ[tightN / 2]
+            } else {
+                sBias = m0
+                nearInvZBuf.sort(0, nearN)
+                invZRef = nearInvZBuf[nearN / 2]
+            }
             for (i in 0 until rawCount) {
                 if (outOfFov[i]) continue
                 val cnt = pkCount[i]
                 if (cnt <= 0) continue
+                val sExp = expectedBiasAtRay(sBias, invZRef, i)
                 val base = i * maxPeaks
                 var bestK = 0
-                var bestD = abs(pkS[base] - sBias)
+                var bestD = abs(pkS[base] - sExp)
                 for (k in 1 until cnt) {
-                    val d = abs(pkS[base + k] - sBias)
+                    val d = abs(pkS[base + k] - sExp)
                     if (d < bestD) { bestD = d; bestK = k }
                 }
                 if (pkPar[base + bestK] || bestD <= ptTolPx) tier1Conf++
@@ -782,7 +833,7 @@ object StereoLaserTriangulator {
         }
 
         if (!sBias.isFinite() || tier1Conf * 4 < inFovCount) {
-            val mountShiftCap = 11.0 * uwScale
+            val mountShiftCap = 15.0 * uwScale
             val minClusterPts = max(24, (inFovCount * 45 + 99) / 100)
             if (inFovCount >= minClusterPts) {
                 val allS = DoubleArray(rawCount * maxPeaks)
@@ -830,6 +881,16 @@ object StereoLaserTriangulator {
                     }
                     if (bestUnique >= minClusterPts && bestR >= bestL) {
                         sBias = sortedS[(bestL + bestR) ushr 1]
+                        val clusterInvZ = DoubleArray(bestR - bestL + 1)
+                        var czN = 0
+                        for (k in bestL..bestR) {
+                            val iv = rayInvZ[sortedPt[k]]
+                            if (iv.isFinite()) clusterInvZ[czN++] = iv
+                        }
+                        if (czN > 0) {
+                            clusterInvZ.sort(0, czN)
+                            invZRef = clusterInvZ[czN / 2]
+                        }
                     }
                 }
             }
@@ -838,7 +899,7 @@ object StereoLaserTriangulator {
             return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "no_uw_bias")
         }
 
-        // Select closest peak to s_bias for every point
+        // Select closest peak to 1/Z-scaled expected bias sExp(i) for every point
         val status = ByteArray(rawCount)
         val chosenS = DoubleArray(rawCount) { Double.NaN }
         val chosenU = DoubleArray(rawCount)
@@ -858,11 +919,12 @@ object StereoLaserTriangulator {
                 uwErrNorm[i] = 8.0
                 continue
             }
+            val sExp = expectedBiasAtRay(sBias, invZRef, i)
             val base = i * maxPeaks
             var bestK = 0
-            var bestD = abs(pkS[base] - sBias)
+            var bestD = abs(pkS[base] - sExp)
             for (k in 1 until cnt) {
-                val d = abs(pkS[base + k] - sBias)
+                val d = abs(pkS[base + k] - sExp)
                 if (d < bestD) { bestD = d; bestK = k }
             }
             val bIdx = base + bestK
@@ -876,7 +938,7 @@ object StereoLaserTriangulator {
                 status[i] = GATE_CONFIRMED
                 confirmedCount++
             } else {
-                val resid = pkS[bIdx] - sBias
+                val resid = pkS[bIdx] - sExp
                 chosenS[i] = resid
                 uwErrNorm[i] = abs(resid) / uwScale
                 if (abs(resid) <= ptTolPx) {
@@ -948,6 +1010,54 @@ object StereoLaserTriangulator {
         val ptSeg = IntArray(rawCount)
         for (si in 0 until nSeg) {
             for (k in segs[si * 2] until segs[si * 2 + 1]) ptSeg[k] = si
+        }
+
+        // Coherent closer-foreground object protection under combined unlocked-Z baseline + yaw plane residuals:
+        // a real closer 3D object segment (invZ_seg >= 1.08 * invZ_ref) can carry an extra flat yaw offset
+        // beyond pure 1/Z baseline scaling while remaining tightly coherent across UW.
+        if (nSeg > 1 && invZRef > 0.1) {
+            val maxYawExtraPx = min(3.5 * uwScale, 0.75 * abs(sBias) + 1.5 * uwScale)
+            val segResids = DoubleArray(rawCount)
+            val segInvZs = DoubleArray(rawCount)
+            for (si in 0 until nSeg) {
+                val rStart = segs[si * 2]
+                val rEnd = segs[si * 2 + 1]
+                if (rEnd - rStart < 10) continue
+                var segInFov = 0
+                var validN = 0
+                var invZN = 0
+                for (k in rStart until rEnd) {
+                    if (outOfFov[k]) continue
+                    segInFov++
+                    val iv = rayInvZ[k]
+                    if (iv.isFinite()) segInvZs[invZN++] = iv
+                    if (!isParLedge[k] && pkCount[k] > 0 && chosenS[k].isFinite()) {
+                        segResids[validN++] = chosenS[k]
+                    }
+                }
+                if (segInFov < 10 || validN * 4 < segInFov * 3 || invZN == 0) continue
+                segInvZs.sort(0, invZN)
+                val invZSeg = segInvZs[invZN / 2]
+                if (invZSeg < invZRef * 1.08) continue
+                segResids.sort(0, validN)
+                val medResid = segResids[validN / 2]
+                if ((abs(sBias) > 0.6 * uwScale && medResid * sBias < 0.0) || abs(medResid) > maxYawExtraPx) continue
+                var coherentN = 0
+                for (j in 0 until validN) {
+                    if (abs(segResids[j] - medResid) <= ptTolPx) coherentN++
+                }
+                if (coherentN * 5 < validN * 4) continue
+                for (k in rStart until rEnd) {
+                    if (outOfFov[k] || isParLedge[k] || pkCount[k] <= 0 || !chosenS[k].isFinite()) continue
+                    val adj = chosenS[k] - medResid
+                    chosenS[k] = adj
+                    uwErrNorm[k] = abs(adj) / uwScale
+                    if (abs(adj) <= ptTolPx && status[k] != GATE_CONFIRMED) {
+                        status[k] = GATE_CONFIRMED
+                        confirmedCount++
+                    }
+                }
+            }
         }
 
         // Cross-segment-only 1-to-1 UW cell uniqueness (zero self-stealing along the same stripe!)

@@ -1011,4 +1011,80 @@ class StereoLaserTriangulatorTest {
         assertEquals("All 90 real shifted points must be kept", 90, gate.keptCount)
         assertEquals("All 25 off-plane reflection points must still be rejected", 25, gate.droppedCount)
     }
+
+    @Test
+    fun uwPlaneGatePreservesForegroundCardboardBoxOnBoardUnderUnlockedZAutoPlaneOffset() {
+        // Exact Fold5 1920x1440 Wide + 1920x1440 UW reproduction of the 22:53 missing cardboard-box stripe:
+        //  - Active auto-plane locked at B = 56.90 mm, yaw = -3.46 deg (n = 0.9982, 0.0, -0.0604)
+        //  - True mount seating (no Z-stop) sits at B_true = 45.5 mm, yaw_true = -4.65 deg
+        //  - 240 background board points (Z_pred ≈ 407 mm -> s_board ≈ -4.5 px) dominate sBias
+        //  - 80 protruding foreground cardboard-box points (Z_pred ≈ 318 mm -> s_box ≈ -7.3 px,
+        //    which previously differed from flat scalar sBias by -2.85 px > ptTolPx=2.40 px and got 100% wiped!)
+        //  - Plus 25 off-plane glossy tabletop mirror reflection points (Z_pred ≈ 360 mm, Z_virt = 520 mm -> s > +2 px)
+        val wideCam = StereoLaserTriangulator.CameraModel(1920, 1440, 1325.90, 1326.58, 963.16, 724.79)
+        val uwCam = StereoLaserTriangulator.CameraModel(1920, 1440, 759.09, 760.34, 936.88, 708.30)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val predNx = 0.998164; val predNy = 0.0; val predNz = -0.060433; val predDMm = 56.903
+        // Verify BOTH regimes:
+        //  1) Combined baseline + yaw offset partially cancelling on board (B=45.50 mm, yaw=-4.65° -> s_board≈-1.4 px, s_box≈-4.1 px)
+        //  2) Exact 22:53 unlocked-Z mount offset (B=46.80 mm, yaw=-3.55° -> s_board≈-4.4 px, s_box≈-7.2 px)
+        for ((trueDMm, trueYawDeg) in listOf(45.50 to -4.65, 46.80 to -3.55)) {
+            val trueYawRad = Math.toRadians(trueYawDeg)
+            val trueNx = kotlin.math.cos(trueYawRad)
+            val trueNz = kotlin.math.sin(trueYawRad)
+
+            val uw = makeDarkUwYuv(1920, 1440)
+            val wideList = ArrayList<Float>()
+            val camList = ArrayList<Float>()
+            val uUv = DoubleArray(2)
+
+            fun addSheetRay(uW: Double, vW: Double) {
+                val dxW = (uW - wideCam.cx) / wideCam.fx
+                val dyW = (vW - wideCam.cy) / wideCam.fy
+                val zPredMm = predDMm / (predNx * dxW + predNz)
+                val zTrueM = (trueDMm * 0.001) / (trueNx * dxW + trueNz)
+                wideList.add(uW.toFloat()); wideList.add(vW.toFloat())
+                camList.add((dxW * zPredMm).toFloat())
+                camList.add((dyW * zPredMm).toFloat())
+                camList.add(zPredMm.toFloat())
+                assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, zTrueM, tUwFromWide, uwCam, uUv))
+                paintGreenLaserDot(uw, uUv[0], uUv[1])
+            }
+
+            // Left background board segment (60 pts at u_w = 1229)
+            for (i in 0 until 60) addSheetRay(1229.0, 260.0 + i * 2.0)
+            // Stepped foreground cardboard box segment (80 pts at u_w = 1281, +52 px step!)
+            for (i in 0 until 80) addSheetRay(1281.0, 420.0 + i * 2.0)
+            // Right background board segment after shadow gap (180 pts at u_w = 1230)
+            for (i in 0 until 180) addSheetRay(1230.0, 720.0 + i * 2.0)
+            // Glossy mirror reflection inside shadow gap (25 pts at u_w = 1248, virtual image behind board at Z_virt = 540 mm)
+            for (i in 0 until 25) {
+                val uW = 1248.0
+                val vW = 605.0 + i * 2.0
+                val dxW = (uW - wideCam.cx) / wideCam.fx
+                val dyW = (vW - wideCam.cy) / wideCam.fy
+                val zPredMm = predDMm / (predNx * dxW + predNz)
+                wideList.add(uW.toFloat()); wideList.add(vW.toFloat())
+                camList.add((dxW * zPredMm).toFloat()); camList.add((dyW * zPredMm).toFloat()); camList.add(zPredMm.toFloat())
+                assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, 0.540, tUwFromWide, uwCam, uUv))
+                paintGreenLaserDot(uw, uUv[0], uUv[1])
+            }
+
+            val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+            val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+                result = res, wideCam = wideCam, uw = uw, uwCam = uwCam,
+                tUwFromWide = tUwFromWide,
+                planeNx = predNx, planeNy = predNy, planeNz = predNz, planeDMm = predDMm,
+                laserColor = "green",
+            )
+            assertTrue("Gate must apply for B=$trueDMm yaw=$trueYawDeg", gate.applied)
+            assertEquals("All 320 real points (240 board + 80 foreground box) must survive for B=$trueDMm yaw=$trueYawDeg (sBias=${gate.sBiasPx})", 320, gate.keptCount)
+            assertEquals("All 25 glossy reflection points must still be rejected for B=$trueDMm yaw=$trueYawDeg", 25, gate.droppedCount)
+        }
+    }
 }

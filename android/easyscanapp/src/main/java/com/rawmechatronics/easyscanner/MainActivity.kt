@@ -5557,9 +5557,37 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         Toast.makeText(
             this,
-            "VIO restarted fresh — orbit any 3D object ≥60° across 3 angles, then tap Save Plane",
+            if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+                "VIO restarted fresh — sweep laser across 12–56 cm to fill the distance meter, then tap Save Plane"
+            } else {
+                "VIO restarted fresh — orbit any 3D object ≥60° across 3 angles, then tap Save Plane"
+            },
             Toast.LENGTH_SHORT,
         ).show()
+    }
+
+    /** Toggles between 12–56 cm Distance Sweep (with live bin meter) and 3D Object Orbit board-free calibration. */
+    private fun switchBoardFreePlaneMode() {
+        val cur = (settings ?: AppSettings.load(this)).boardFreePlaneMode
+        val next = if (cur == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+            AppSettings.BoardFreePlaneMode.VIO_ORBIT
+        } else {
+            AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
+        }
+        AppSettings.saveBoardFreePlaneMode(this, next)
+        applySettingsLive()
+        if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
+            processor.clearAutoLaserPlane(preservePriorGood = true)
+            processor.showPlaneRefitMarks = true
+            b.overlay.showPlaneRefitMarks = true
+        }
+        renderWizard()
+        val msg = if (next == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+            "Switched to 12–56 cm Distance Sweep (fill distance meter across flat surface)"
+        } else {
+            "Switched to 3D Object Orbit (orbit ≥60° across ≥3 angles)"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     /** Explicitly writes the calibrated board-free laser plane to disk, freezes it, and stops calibration VIO. */
@@ -5569,9 +5597,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val saved = processor.saveAndLockAutoLaserPlane()
         if (saved == null) {
             if (showToast) {
+                val modeNow = (settings ?: AppSettings.load(this)).boardFreePlaneMode
                 Toast.makeText(
                     this,
-                    "No solved laser plane to save yet — orbit a 3D object across ≥3 angles first",
+                    if (modeNow == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+                        "No solved laser plane yet — sweep across 12–56 cm to fill ≥4 distance bins first"
+                    } else {
+                        "No solved laser plane to save yet — orbit a 3D object across ≥3 angles first"
+                    },
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -6528,6 +6561,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.stereoLaserDirect = stereoRig != null && st.stereoLaserDirect
         if (suppressLaser) processor.lastStereoLaser = null
         processor.pauseWideVioInBoxEnabled = st.pauseWideVioInBox
+        processor.boardFreePlaneMode = st.boardFreePlaneMode
+        b.overlay.boardFreePlaneMode = st.boardFreePlaneMode
         syncFocusModeToPipeline(st)
         processor.updateTargetFps(st.targetFps)
         b.fusionPreviewView.targetArFps = st.targetFps
@@ -9664,12 +9699,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 Locale.US, ap.baselineMm, ap.yawDeg, ap.rollDeg, ap.residualMadMm, vioCalibTag,
                             )
                         vioNow == null || !vioNow.initialized ->
-                            "○ VIO-Orbit Plane: %s (move gently, then orbit any 3D object ≥60° across 3 angles)".format(vioCalibTag)
-                        vioOrb.baSolving ->
+                            if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+                                "○ 12–56cm Distance Sweep: %s (move gently, then sweep flat surface 12–56 cm & rotate ≥75°)".format(vioCalibTag)
+                            } else {
+                                "○ VIO-Orbit Plane: %s (move gently, then orbit any 3D object ≥60° across 3 angles)".format(vioCalibTag)
+                            }
+                        st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.VIO_ORBIT && vioOrb.baSolving ->
                             "⏳ VIO-Orbit Plane: running 6-DoF Global BA on %d frames (%.0f°)… · %s".format(
                                 Locale.US, vioOrb.framesAccepted, vioOrb.azimuthSpanDeg, vioCalibTag,
                             )
-                        vioOrb.framesAccepted > 0 ->
+                        st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.VIO_ORBIT && vioOrb.framesAccepted > 0 ->
                             "○ VIO-Orbit Plane: %d/%d angles · %.0f°/%.0f° · %d fr%s%s · %s".format(
                                 Locale.US,
                                 vioOrb.sectorsPopulated, vioOrb.requiredSectors,
@@ -9679,8 +9718,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 if (laserPausedNow) " · Laser OFF" else "",
                                 vioCalibTag,
                             )
-                        vioSurf.totalPoints > 0 || vioSurf.surfaceDetected ->
-                            "○ VIO-Orbit / Desk Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s%s".format(
+                        vioSurf.totalPoints > 0 || vioSurf.surfaceDetected || st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP ->
+                            "○ 12–56cm Sweep Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s%s".format(
                                 Locale.US, vioSurf.activeBins, vioSurf.requiredBins, vioSurf.zSpanMm, vioSurf.requiredSpanMm,
                                 vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
                                 if (laserPausedNow) " · Laser OFF" else "",
@@ -9709,7 +9748,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             "Active plane: $srcTag Auto-Plane (%.1f mm%s)".format(Locale.US, ap.baselineMm, saveStateTag)
                         }
                         st.stereoLaserDirect ->
-                            "Active plane: VIO-Orbit Auto-Plane (waiting for lock…)"
+                            if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+                                "Active plane: 12–56cm Sweep Auto-Plane (waiting for lock…)"
+                            } else {
+                                "Active plane: 3D Orbit Auto-Plane (waiting for lock…)"
+                            }
                         boardPlane != null && boardStale && ap != null -> {
                             val srcTag = when (ap.source) {
                                 AutoLaserPlane.SOURCE_VIO_SURFACE -> "VIO-surface"
@@ -9733,31 +9776,54 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             "Active plane: $srcTag Auto-Plane (%.1f mm%s)".format(Locale.US, ap.baselineMm, saveStateTag)
                         }
                         else ->
-                            "Active plane: Tap Refit Plane & orbit any 3D object ≥60°"
+                            if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
+                                "Active plane: Tap Refit Plane & sweep across 12–56 cm (Mode: ${st.boardFreePlaneMode.label})"
+                            } else {
+                                "Active plane: Tap Refit Plane & orbit any 3D object ≥60° (Mode: ${st.boardFreePlaneMode.label})"
+                            }
                     }
                     body = "$focusLine\n$stereoLine\n$activePlaneLine"
+                    val isSweepMode = st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
+                    val modeToggleLabel = if (isSweepMode) "Mode: 12–56cm" else "Mode: 3D Orbit"
                     val hasSolvedVioPlane = ap != null && ap.source != AutoLaserPlane.SOURCE_STEREO
-                    val canSavePlane = hasSolvedVioPlane && !vioOrb.baSolving && !vioOrb.solving
+                    val canSavePlane = hasSolvedVioPlane && (isSweepMode || (!vioOrb.baSolving && !vioOrb.solving))
                     acts = if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
-                        listOf(
-                            Act("Save Plane", enabled = canSavePlane) {
-                                saveCurrentBoardFreeLaserPlane()
-                            },
-                            Act(
-                                if (vioOrb.baSolving) "Solving BA…" else "Solve BA",
-                                enabled = stereoOn && vioOrb.framesAccepted >= 20 && !vioOrb.baSolving && !vioOrb.solving,
-                            ) {
-                                if (!processor.triggerVioOrbitGlobalBaSolve()) {
-                                    Toast.makeText(this, "Need ≥20 orbit frames across ≥3 angles first", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            Act("Reset", enabled = stereoOn && !vioOrb.baSolving) {
-                                startCleanBoardFreePlaneRefit()
-                            },
-                            Act("Cancel") {
-                                cancelBoardFreePlaneRefit()
-                            },
-                        )
+                        if (isSweepMode) {
+                            listOf(
+                                Act("Save Plane", enabled = canSavePlane) {
+                                    saveCurrentBoardFreeLaserPlane()
+                                },
+                                Act(modeToggleLabel, enabled = stereoOn) {
+                                    switchBoardFreePlaneMode()
+                                },
+                                Act("Reset", enabled = stereoOn) {
+                                    startCleanBoardFreePlaneRefit()
+                                },
+                                Act("Cancel") {
+                                    cancelBoardFreePlaneRefit()
+                                },
+                            )
+                        } else {
+                            listOf(
+                                Act("Save Plane", enabled = canSavePlane) {
+                                    saveCurrentBoardFreeLaserPlane()
+                                },
+                                Act(
+                                    if (vioOrb.baSolving) "Solving BA…" else "Solve BA",
+                                    enabled = stereoOn && vioOrb.framesAccepted >= 20 && !vioOrb.baSolving && !vioOrb.solving,
+                                ) {
+                                    if (!processor.triggerVioOrbitGlobalBaSolve()) {
+                                        Toast.makeText(this, "Need ≥20 orbit frames across ≥3 angles first", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                Act(modeToggleLabel, enabled = stereoOn && !vioOrb.baSolving) {
+                                    switchBoardFreePlaneMode()
+                                },
+                                Act("Cancel") {
+                                    cancelBoardFreePlaneRefit()
+                                },
+                            )
+                        }
                     } else if (hasSolvedVioPlane && processor.hasUnsavedAutoPlane) {
                         listOf(
                             Act("Save Plane", enabled = canSavePlane) {
@@ -9766,15 +9832,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             Act("Refit Plane", enabled = stereoOn) {
                                 startCleanBoardFreePlaneRefit()
                             },
+                            Act(modeToggleLabel, enabled = stereoOn) {
+                                switchBoardFreePlaneMode()
+                            },
                             Act("Cancel") {
                                 cancelBoardFreePlaneRefit()
                             },
-                            null,
                         )
                     } else {
                         listOf(
                             Act("Refit Plane", enabled = stereoOn) {
                                 startCleanBoardFreePlaneRefit()
+                            },
+                            Act(modeToggleLabel, enabled = stereoOn) {
+                                switchBoardFreePlaneMode()
                             },
                             if (st.focusMode == AppSettings.FocusMode.LOCKED) {
                                 Act("Use Laser AF") { applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF) }
@@ -9782,25 +9853,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 Act("AF Curve") { promptStartFocusCurveCalibration() }
                             },
                             when {
-                                st.focusMode == AppSettings.FocusMode.LOCKED ->
-                                    Act("AF Curve") { promptStartFocusCurveCalibration() }
                                 stereoOn && boardPlane != null ->
                                     Act(if (st.stereoLaserDirect) "Use Board" else "Use Stereo") {
                                         AppSettings.saveStereoLaserDirect(this, forceAutoPlane = !st.stereoLaserDirect)
                                         applySettingsLive()
                                     }
+                                st.focusMode == AppSettings.FocusMode.LOCKED ->
+                                    Act("AF Curve") { promptStartFocusCurveCalibration() }
                                 else ->
                                     Act("Range / Sweep") { showRangeDialog() }
-                            },
-                            when {
-                                st.focusMode == AppSettings.FocusMode.LOCKED || (stereoOn && boardPlane != null) ->
-                                    Act("Range / Sweep") { showRangeDialog() }
-                                hasLaserD ->
-                                    Act("Lock Focus") { applyStereoAutofocusAndLock() }
-                                d != null ->
-                                    Act("Lock Focus") { lockFocus(d) }
-                                else ->
-                                    Act("Lock Focus", enabled = false) {}
                             },
                         )
                     }
@@ -10638,8 +10699,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (focusCurveActive) {
             AlertDialog.Builder(this)
                 .setTitle("Focus Curve Calibration Running")
-                .setMessage("Stop ${focusCurveIdx + 1}/${focusCurveStops.size} is in progress. Stop and save completed stops?")
-                .setPositiveButton("Stop & Save") { _, _ ->
+                .setMessage("Stop ${focusCurveIdx + 1}/${focusCurveStops.size} is in progress. Cancel calibration? Your existing saved focus curve will be kept untouched.")
+                .setPositiveButton("Cancel Calibration") { _, _ ->
                     if (calibActive) {
                         focusCurveCancelling = true
                         processor.command(Cmd.CALIB_STOP)
@@ -10995,7 +11056,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         AppSettings.saveCalibWorkflow(this, focusCurveOrigWorkflow)
         val model = focusCurveModel
         var saved = false
-        if (model != null && model.hasEmpiricalCurve) {
+        if (completed && model != null && model.hasEmpiricalCurve) {
             saved = model.saveToFile(File(filesDir, FocusIntrinsicsModel.FILE_NAME))
         }
         // Reload Kalibr refFocus + newly fitted multi-focus curve into FrameProcessor & VioRunner.

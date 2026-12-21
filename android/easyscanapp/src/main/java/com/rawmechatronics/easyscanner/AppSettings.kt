@@ -76,6 +76,8 @@ data class AppSettings(
     val focusMode: FocusMode = FocusMode.LIVE_LASER_AF,
     /** Selected workflow inside the unified Calibrate step (Board-Guided vs Board-Free). */
     val calibWorkflow: CalibWorkflow = CalibWorkflow.BOARD_FREE,
+    /** Selected Board-Free laser-plane calibration method (12–56 cm Distance Sweep meter vs 3D Object Orbit). */
+    val boardFreePlaneMode: BoardFreePlaneMode = BoardFreePlaneMode.DISTANCE_SWEEP,
     /** Multi-depth VCM focus sweep: oscillates lens focus across near..far depths when enabled. */
     val focusSweepEnabled: Boolean = false,
     val focusSweepNearCm: Int = DEFAULT_SWEEP_NEAR_CM,
@@ -185,6 +187,19 @@ data class AppSettings(
                 BOARD_GUIDED.prefValue -> BOARD_GUIDED
                 BOARD_FREE.prefValue -> BOARD_FREE
                 else -> if (stereoRigEnabled) BOARD_FREE else BOARD_GUIDED
+            }
+        }
+    }
+
+    enum class BoardFreePlaneMode(val prefValue: String, val label: String) {
+        DISTANCE_SWEEP("distance_sweep", "12–56cm Sweep"),
+        VIO_ORBIT("vio_orbit", "3D Orbit");
+
+        companion object {
+            fun fromPref(pref: String?): BoardFreePlaneMode = when (pref) {
+                VIO_ORBIT.prefValue -> VIO_ORBIT
+                DISTANCE_SWEEP.prefValue -> DISTANCE_SWEEP
+                else -> DISTANCE_SWEEP
             }
         }
     }
@@ -413,6 +428,7 @@ data class AppSettings(
                 stereoSuperVins = p.getBoolean("stereo_supervins", true),
                 focusMode = resolvedFocusMode,
                 calibWorkflow = resolvedCalibWorkflow,
+                boardFreePlaneMode = BoardFreePlaneMode.fromPref(p.getString("board_free_plane_mode", null)),
                 focusSweepEnabled = resolvedFocusMode == FocusMode.FOCUS_SWEEP,
                 focusSweepNearCm = p.getInt("focus_sweep_near_cm", DEFAULT_SWEEP_NEAR_CM).coerceIn(10, 80),
                 focusSweepFarCm = p.getInt("focus_sweep_far_cm", DEFAULT_SWEEP_FAR_CM).coerceIn(15, 150),
@@ -562,6 +578,12 @@ data class AppSettings(
         fun saveCalibWorkflow(ctx: Context, workflow: CalibWorkflow) {
             PreferenceManager.getDefaultSharedPreferences(ctx).edit()
                 .putString("calib_workflow", workflow.prefValue)
+                .apply()
+        }
+
+        fun saveBoardFreePlaneMode(ctx: Context, mode: BoardFreePlaneMode) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("board_free_plane_mode", mode.prefValue)
                 .apply()
         }
 

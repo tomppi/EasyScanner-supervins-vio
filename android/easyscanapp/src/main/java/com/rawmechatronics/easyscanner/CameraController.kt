@@ -308,12 +308,12 @@ class CameraController(
 ) {
     private val thread = HandlerThread("es-camera").apply { start() }
     private val handler = Handler(thread.looper).also { h ->
-        // Pin lightweight 120 Hz Camera2 metadata/session callbacks to 3-core LITTLE ({0,1,2}) at
-        // nice -4 above `vio-loop` (+4) so BIG_VIO ({5,6}), BIG_LASER ({3,4}), and PRIME ({7}) stay isolated.
+        // Pin lightweight 120 Hz Camera2 metadata/session callbacks across DRAIN_IO (LITTLE + BIG_VIO)
+        // at nice -4 so 200+ ms loop-closure / recording bursts on LITTLE never cause CamX frame drops.
         h.post {
             runCatching {
                 if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-camera", -4)
+                    NativeLib.nativePinCurrentThreadToDrainIo("es-camera", -4)
                 }
             }
         }

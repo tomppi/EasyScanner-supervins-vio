@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.52] - 2026-12-21
+
+### Added
+- **Switchable Board-Free Laser Plane Calibration (`12–56 cm` Distance Meter & `3D Orbit`) (`AppSettings.kt`, `FrameProcessor.kt`, `OverlayView.kt`, `MainActivity.kt`, `LaserPlanePriorityTest.kt`)**:
+  - Added a 1-tap **`Mode: 12–56cm` / `Mode: 3D Orbit`** toggle on the Board-Free Calibrate card so both calibration workflows are always available: **`12–56 cm` Distance Sweep** (`VioSurfaceLaserCalibrator` with the live 22-bin `12cm [████████] 56cm` autofocus-range progress meter) and **`3D Orbit`** (`VioOrbitLaserCalibrator`).
+- **30.0 Hz Wall-Clock Async NPU + Interleaved KLT Parity in `30 Hz` VIO Mode (`VioRunner.kt`, `CameraController.kt`, `FrameProcessor.kt`, `VioRunnerCadenceTest.kt`)**:
+  - Enabled background `vio-npu` Hexagon HTP pipelining, interleaved KLT optical-flow frames (`maxNpuRefreshGapSec = 220 ms`), immediate async NPU relaunch, and `DRAIN_IO` camera/IMU thread pinning in `30 Hz` VIO mode so `30 Hz` locks cleanly to `30.0 Hz` wall-clock instead of stalling at `~22 Hz` on serial HTP + PyrLK, while preserving `100%` full-resolution `1920×1440` stereo on every frame.
+
+### Fixed
+- **Ultrawide Laser-Plane Gate (`uwGate`) Foreground 3D Object Preservation Under Unlocked-Z Offsets (`StereoLaserTriangulator.kt`, `native_live_pipeline_jni.cpp`, `StereoLaserTriangulatorTest.kt`)**:
+  - Fixed `uwGate` dropping protruding closer 3D objects (and starving Live Laser AF of foreground depth steps) when an unlocked-Z mount or board-free plane carries a residual baseline/yaw offset. Scales expected UW epipolar bias smoothly with `1/Z_plane` relative to the bias-cluster reference depth and protects coherent closer foreground segments (`invZ_seg >= 1.08 * invZ_ref`) while preserving 100% of glossy specular reflection rejection.
+- **Strict `wide_focus_curve.json` Persistence Guard (`FocusIntrinsicsModel.kt`, `RigCalibrationWriter.kt`, `MainActivity.kt`, `FocusIntrinsicsModelTest.kt`, `RigCalibrationWriterTest.kt`)**:
+  - Removed automatic `wide_focus_curve.json` deletion/rejection during rig saves and load-time linearity checks (`isCurveStaleAgainstBase`), and gated saving strictly on `completed == true` so an empirical Wide focus curve is never deleted or overwritten unless Focus Curve Calibration completes all stops.
+- **Live Orbit Fast 6-DoF BA Handheld Gravity-Tilt Gate (`vio_jni.cpp`)**:
+  - Relaxed `max_grav_delta_deg` from `4.0°` to `15.0°` in `solveFastLiveGlobalBaSnapshot` so converged (`< 1 px` RMS) camera-frame 3D orbit BA solves are applied instead of discarded due to handheld VIO initialization tilt.
+
 ## [1.6.50] - 2026-12-21
 
 ### Added

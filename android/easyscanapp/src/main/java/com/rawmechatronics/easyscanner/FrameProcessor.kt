@@ -437,6 +437,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var stereoDepthEngine: StereoDepthEngine? = null
     @Volatile var stereoDepthEnabled: Boolean = false
     @Volatile var stereoLaserMaskEnabled: Boolean = true
+    @Volatile var boardFreePlaneMode: AppSettings.BoardFreePlaneMode = AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
     @Volatile var stereoTurntableMaskEnabled: Boolean = false
     @Volatile var stereoAccumulateSeedCloud: Boolean = false
     /** Active Camera2 HAL physical crop/zoom reported for Wide / Ultrawide streams. */
@@ -1362,11 +1363,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     init {
         if (NativeLib.hasSuperVins) {
-            // Pin 60 Hz camera drain threads strictly to 3-core LITTLE ({0,1,2}) at nice -2:
-            // outranks `vio-loop` (+4) so Camera2 drains never stall, while eliminating all drain
-            // context-switch interrupts and cache evictions on `BIG_VIO` ({5,6}).
-            wideDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToLittle("es-wide-drain", -2) } }
-            uwDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToLittle("es-uw-drain", -2) } }
+            // Pin 60 Hz camera drain threads across DRAIN_IO (LITTLE + BIG_VIO) at nice -2 so
+            // 200+ ms pose-graph loop-closure + disk-recording bursts on LITTLE never cause CamX
+            // IS_ALGO frame drops, while nice -2 stays strictly below PyrLK (-6 / -5) on BIG_VIO.
+            wideDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToDrainIo("es-wide-drain", -2) } }
+            uwDrainHandler.post { runCatching { NativeLib.nativePinCurrentThreadToDrainIo("es-uw-drain", -2) } }
         }
         handler.post {
             try {
@@ -3446,7 +3447,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val needUpgrade = showPlaneRefitMarks || curLockedBeforeVio == null || curLockedBeforeVio.source == AutoLaserPlane.SOURCE_STEREO
             val vioSurfStride = if (needUpgrade) (if (targetFps >= 50) 2 else 1) else (if (targetFps >= 50) 6 else 3)
             if ((vioSurfaceFeedCounter++ % vioSurfStride) == 0) {
-                if (rawCount >= 18) {
+                val wantOrbitMode = boardFreePlaneMode == AppSettings.BoardFreePlaneMode.VIO_ORBIT
+                if (wantOrbitMode && rawCount >= 18) {
                     val orbitSeed = autoLaserPlane.lockedPlane
                         ?: priorGoodAutoPlane
                         ?: vioSurfaceCalibrator.lockedPlane
@@ -3514,12 +3516,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         }
                     }
                 }
-                // During explicit Refit Plane (`showPlaneRefitMarks`) or once VIO-Orbit has locked,
-                // never run `VioSurfaceLaserCalibrator` — fitting a flat desk plane to VIO landmarks
-                // while orbiting a 3D object produces biased desk MAD and overwrites VIO-Orbit!
-                val skipVioSurface = showPlaneRefitMarks ||
-                    vioOrbitCalibrator.lockedPlane != null ||
-                    autoLaserPlane.lockedPlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT
+                // Run 12–56 cm VIO-Surface distance-bin calibrator whenever DISTANCE_SWEEP mode is
+                // selected (including during interactive Refit Plane so the on-screen 12–56 cm meter
+                // fills live), or as a flat-desk background fallback when VIO-Orbit hasn't locked yet.
+                val skipVioSurface = (wantOrbitMode && showPlaneRefitMarks) ||
+                    (wantOrbitMode && (vioOrbitCalibrator.lockedPlane != null ||
+                        autoLaserPlane.lockedPlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT))
                 val landmarks = if (!skipVioSurface) runCatching { vr.getWorldLandmarks(256) }.getOrNull() ?: FloatArray(0) else FloatArray(0)
                 val loopAnchors = if (!skipVioSurface) runCatching { vr.getLoopAnchorPointsWorld(384) }.getOrNull() ?: FloatArray(0) else FloatArray(0)
                 if (!skipVioSurface && landmarks.size + loopAnchors.size >= 18) {
@@ -3536,14 +3538,22 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                         loopAnchorPointsM = loopAnchors,
                         loopClosureEpoch = vr.loopClosureCount,
                     )
-                    if (vioSurfPlane != null && vioSurfPlane !== lastVioSurfacePlaneRef &&
-                        !showPlaneRefitMarks &&
+                    val allowAcceptSurf = if (showPlaneRefitMarks) {
+                        !wantOrbitMode
+                    } else {
                         vioOrbitCalibrator.lockedPlane == null &&
-                        autoLaserPlane.lockedPlane?.source != AutoLaserPlane.SOURCE_VIO_ORBIT
-                    ) {
+                            autoLaserPlane.lockedPlane?.source != AutoLaserPlane.SOURCE_VIO_ORBIT
+                    }
+                    if (vioSurfPlane != null && vioSurfPlane !== lastVioSurfacePlaneRef && allowAcceptSurf) {
                         lastVioSurfacePlaneRef = vioSurfPlane
                         autoLaserPlane.seedPlane(vioSurfPlane)
-                        if (vioSurfPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
+                        if (showPlaneRefitMarks) {
+                            // Interactive 12–56 cm Distance Sweep refit: keep candidate live in memory
+                            // for explicit "Save Plane" confirmation without clobbering disk mid-sweep.
+                            hasUnsavedAutoPlane = true
+                            pendingBaselineJumpWarning = null
+                            pendingBaselineJumpPlane = null
+                        } else if (vioSurfPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
                             val prior = priorGoodAutoPlane
                             val jump = if (prior != null) {
                                 AutoLaserPlane.checkBaselineJump(prior.baselineMm, vioSurfPlane.baselineMm)

@@ -206,4 +206,20 @@ class LaserPlanePriorityTest {
         assertTrue("Expected finite Live Laser AF diopters during board-free refit, got $targetD", targetD.isFinite() && targetD > 3.0f)
         assertTrue("Laser AF HUD must remain active during board-free refit", tracker.hudState.hasLaser)
     }
+
+    @Test
+    fun boardFreePlaneModeDefaultsToDistanceSweepAndSwitchesToVioOrbit() {
+        assertEquals(
+            AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP,
+            AppSettings.BoardFreePlaneMode.fromPref(null),
+        )
+        assertEquals(
+            AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP,
+            AppSettings.BoardFreePlaneMode.fromPref("distance_sweep"),
+        )
+        assertEquals(
+            AppSettings.BoardFreePlaneMode.VIO_ORBIT,
+            AppSettings.BoardFreePlaneMode.fromPref("vio_orbit"),
+        )
+    }
 }

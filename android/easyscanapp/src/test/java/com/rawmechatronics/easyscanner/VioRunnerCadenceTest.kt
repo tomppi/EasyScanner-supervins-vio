@@ -631,8 +631,11 @@ class VioRunnerCadenceTest {
         assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 50, 1.000, 1.0167, false))
         assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.0167, true, kltSinceLastNpu = 0))
         assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.067, true, kltSinceLastNpu = 1))
-        // And 30 Hz mode NEVER skips NPU:
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.0167, false))
+        // Both 30 Hz and 60 Hz use interleaved KLT + async NPU so 30 Hz locks to 30.0 Hz wall-clock
+        // instead of stalling at 22 Hz on serial HTP+PyrLK; < 24 Hz disables interleaving:
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.0333, false))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.240, false))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(15, true, 150, 1.000, 1.0333, false))
     }
 
     @Test
@@ -696,13 +699,66 @@ class VioRunnerCadenceTest {
         assertTrue("Expected 180/180 frames (60.0 Hz) in 3.0 s, got $totalFrames", totalFrames == 180)
         assertTrue("Expected ~60 async NPU replenishments (20 Hz), got $asyncNpuConsumed", asyncNpuConsumed in 55..65)
 
-        // Guardrails: 30 Hz, uninitialized, low tracks (<75), or stale NPU (>145 ms) disable async pipeline -> sync NPU
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.0167))
+        // Guardrails: < 24 Hz, uninitialized, low tracks (<75), or stale NPU (>145 ms @ 60 Hz / >220 ms @ 30 Hz) disable async pipeline -> sync NPU
+        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.0333))
+        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.200))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.230))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(15, true, 140, 1.000, 1.0333))
         assertFalse(VioRunner.shouldPipelineAsyncNpu(60, false, 140, 1.000, 1.0167))
         assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 55, 1.000, 1.0167))
         assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 140, 1.000, 1.160))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(true, false, 1.000, 1.0167))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, true, 1.000, 1.0167))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, false, 1.0167, 1.0167))
+
+        // 30 Hz wall-clock verification under heavy laser load (52 ms background NPU > 33.3 ms period):
+        // must lock to exact 90/90 frames (30.0 Hz over 3.0 s) via interleaved KLT instead of 22 Hz!
+        run {
+            val tick30 = 1.0 / 30.0
+            val minDt30 = VioRunner.minVisualDtForHz(30)
+            var lastDisp30 = -1.0
+            var visBusy30 = 0.0
+            var npuBusy30 = 0.0
+            var npuDetTs30 = -1.0
+            var readyTs30 = -1.0
+            var lastNpuTs30 = 0.0
+            var lastLaunch30 = -1.0
+            var npu30 = 0
+            var klt30 = 0
+            for (k in 1..90) {
+                val now = k * tick30
+                if (npuDetTs30 > 0.0 && now >= npuBusy30) {
+                    readyTs30 = npuDetTs30
+                    npuDetTs30 = -1.0
+                }
+                val due = lastDisp30 < 0.0 || (now - lastDisp30) >= minDt30
+                if (!due || now < visBusy30) continue
+                lastDisp30 = now
+                val gap30 = VioRunner.maxNpuRefreshGapSecForHz(30)
+                if (readyTs30 > 0.0 && readyTs30 < now - 2e-4 && (now - readyTs30) <= gap30) {
+                    readyTs30 = -1.0
+                    lastNpuTs30 = now
+                    npu30++
+                    // Immediate relaunch on 30 Hz consumed frame
+                    if (VioRunner.shouldLaunchAsyncNpuJob(npuDetTs30 > 0.0, readyTs30 > 0.0, lastLaunch30, now)) {
+                        npuDetTs30 = now
+                        lastLaunch30 = now
+                        npuBusy30 = now + 0.052 // heavy 52 ms laser-ON NPU duration
+                    }
+                    visBusy30 = now + 0.0125
+                } else {
+                    assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 135, lastNpuTs30, now))
+                    if (VioRunner.shouldLaunchAsyncNpuJob(npuDetTs30 > 0.0, readyTs30 > 0.0, lastLaunch30, now)) {
+                        npuDetTs30 = now
+                        lastLaunch30 = now
+                        npuBusy30 = now + 0.052
+                    }
+                    klt30++
+                    visBusy30 = now + 0.0105
+                }
+            }
+            assertEquals("Expected exact 90/90 frames (30.0 Hz wall-clock over 3.0 s) even under 52 ms NPU load", 90, npu30 + klt30)
+            assertTrue("Expected >= 40 async NPU anchor updates in 3.0 s, got $npu30", npu30 >= 40)
+        }
     }
 }

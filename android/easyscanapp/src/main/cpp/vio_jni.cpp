@@ -4988,6 +4988,10 @@ static jdoubleArray solveGlobalBaFastAndFreeImpl(
   bopt.use_laser_depth = false;
   bopt.min_scale_ratio = 0.94;
   bopt.max_scale_ratio = 1.06;
+  // VioLaserPlaneRefiner projects BA 3D points into BA camera frames (R_i * P_w + t_i), which is
+  // strictly invariant to global world-frame tilt; allow handheld VIO init gravity corrections
+  // (e.g. 5-10 deg during fresh refit start) instead of discarding converged <1 px stereo BA solves.
+  bopt.max_grav_delta_deg = 15.0;
   supervins::OfflineGlobalRacoBa::MatchFn matchFn;
   const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, matchFn, bopt);
 

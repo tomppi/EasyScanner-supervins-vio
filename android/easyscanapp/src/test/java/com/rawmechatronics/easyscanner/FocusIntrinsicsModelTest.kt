@@ -391,101 +391,43 @@ class FocusIntrinsicsModelTest {
     }
 
     @Test
-    fun loadIgnoresStaleFocusCurveWhenNewerLiveIntrinsicsDisagrees() {
-        val tmp = java.nio.file.Files.createTempDirectory("focus_stale_test").toFile()
+    fun loadPreservesSavedMultiStopFocusCurveAcrossLiveIntrinsicsUpdatesAndCurvedVcmStops() {
+        val tmp = java.nio.file.Files.createTempDirectory("focus_preserve_test").toFile()
         try {
-            // Stale older wide_focus_curve.json with shifted cy (368.0 vs new 362.6 -> +5.4 px off!).
-            val staleModel = FocusIntrinsicsModel(
+            val factory = IntrinsicsGuess(
+                fx = 648.27, fy = 647.69, cx = 480.0, cy = 360.0,
+                dist = DoubleArray(5), width = 960.0, height = 720.0,
+            )
+            // Real Fold5 7-stop curve (1.4..5.5 D, 18..71 cm) with curved VCM cx at 1.4 D (maxResidualPx960 = 4.58 px).
+            val fold5SevenStop = FocusIntrinsicsModel(
                 refDiopters = 3.8,
                 focalLengthMm = 5.4,
                 anchors = listOf(
-                    FocusIntrinsicsModel.Anchor(1.8, 650.0, 648.0, 480.0, 367.5, 960.0, 720.0, 0.45, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(3.0, 658.0, 656.0, 480.5, 368.0, 960.0, 720.0, 0.50, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(4.5, 668.0, 666.0, 481.0, 368.5, 960.0, 720.0, 0.55, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(1.4, 651.198, 649.622, 485.642, 365.939, 960.0, 720.0, 0.091, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(1.8, 656.860, 655.596, 478.116, 362.840, 960.0, 720.0, 0.184, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(2.4, 655.295, 653.841, 478.570, 363.843, 960.0, 720.0, 0.204, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(3.0, 659.669, 658.955, 479.332, 362.786, 960.0, 720.0, 0.233, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(3.8, 660.523, 659.402, 478.957, 363.195, 960.0, 720.0, 0.217, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(4.5, 665.114, 664.468, 478.277, 363.564, 960.0, 720.0, 0.243, "focus_curve"),
+                    FocusIntrinsicsModel.Anchor(5.5, 673.149, 672.257, 481.335, 362.069, 960.0, 720.0, 0.322, "focus_curve"),
                 ),
             )
-            assertTrue(staleModel.hasEmpiricalCurve)
+            assertTrue("Expected 7-stop Fold5 curve to fit cleanly", fold5SevenStop.hasEmpiricalCurve)
             val curveFile = File(tmp, FocusIntrinsicsModel.FILE_NAME)
-            assertTrue(staleModel.saveToFile(curveFile))
+            assertTrue(fold5SevenStop.saveToFile(curveFile))
             curveFile.setLastModified(1_700_000_000_000L)
 
-            // Newer live_intrinsics.json from Full Rig Calibration (cy = 362.6 -> 5.6 px away from curve!).
+            // Newer live_intrinsics.json from Full Rig Calibration must NEVER silence or invalidate wide_focus_curve.json!
             val liveFile = File(tmp, "live_intrinsics.json")
             liveFile.writeText(
-                """{"calibrated":true,"width":960,"height":720,"fx":666.37,"fy":665.20,"cx":479.80,"cy":362.60,"focus_diopters":3.8,"rms_px":0.35}""",
+                """{"calibrated":true,"source":"onphone_rig_calib","width":960,"height":720,"fx":662.95,"fy":663.29,"cx":481.58,"cy":362.40,"focus_diopters":3.8,"rms_px":0.346}""",
             )
             liveFile.setLastModified(1_700_000_060_000L)
 
-            val factory = IntrinsicsGuess(
-                fx = 648.27, fy = 647.69, cx = 480.0, cy = 360.0,
-                dist = DoubleArray(5), width = 960.0, height = 720.0,
-            )
             val loaded = FocusIntrinsicsModel.load(tmp, focalLengthMm = 5.4, factoryGuess = factory)
-            assertNull("Stale focus curve disagreeing with newer live_intrinsics.json must be bypassed", loaded.fittedCurve)
-            assertNotNull("Must fall back cleanly to Factory(0D)+Kalibr breathing", loaded.factoryKalibrSlopePerD)
-        } finally {
-            tmp.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun loadRejectsHighResidualCurveAndSamePipelineDisagreementRegardlessOfMtime() {
-        val tmp = java.nio.file.Files.createTempDirectory("focus_mtime_guard_test").toFile()
-        try {
-            val factory = IntrinsicsGuess(
-                fx = 648.27, fy = 647.69, cx = 480.0, cy = 360.0,
-                dist = DoubleArray(5), width = 960.0, height = 720.0,
-            )
-
-            // Case 1: Noisy curve (maxResidualPx960 = 4.6 px, matching the real Fold5 1.4D cx jump)
-            // whose mtime is NEWER than live_intrinsics.json must STILL be rejected on load!
-            val noisyCurve = FocusIntrinsicsModel(
-                refDiopters = 3.8,
-                focalLengthMm = 5.4,
-                anchors = listOf(
-                    FocusIntrinsicsModel.Anchor(1.4, 651.2, 649.6, 485.6, 365.9, 960.0, 720.0, 0.25, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(1.8, 656.9, 655.6, 478.1, 362.8, 960.0, 720.0, 0.25, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(3.0, 659.7, 659.0, 479.3, 362.8, 960.0, 720.0, 0.25, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(4.5, 665.1, 664.5, 478.3, 363.6, 960.0, 720.0, 0.25, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(5.5, 673.1, 672.3, 481.3, 362.1, 960.0, 720.0, 0.30, "focus_curve"),
-                ),
-            )
-            assertTrue("Expected raw fit to exist with residual > 3.5 px", (noisyCurve.fittedCurve?.maxResidualPx960 ?: 0.0) > 3.5)
-            val curveFile = File(tmp, FocusIntrinsicsModel.FILE_NAME)
-            assertTrue(noisyCurve.saveToFile(curveFile))
-            val liveFile = File(tmp, "live_intrinsics.json")
-            liveFile.writeText(
-                """{"calibrated":true,"source":"kalibr","width":960,"height":720,"fx":666.37,"fy":666.76,"cx":478.96,"cy":362.63,"focus_diopters":3.8,"rms_px":0.35}""",
-            )
-            // Curve mtime NEWER than live_intrinsics.json!
-            liveFile.setLastModified(1_700_000_000_000L)
-            curveFile.setLastModified(1_700_000_120_000L)
-
-            val loadedNoisy = FocusIntrinsicsModel.load(tmp, focalLengthMm = 5.4, factoryGuess = factory)
-            assertNull("High-residual (>3.5 px) focus curve must be rejected regardless of mtime", loadedNoisy.fittedCurve)
-            assertNotNull(loadedNoisy.factoryKalibrSlopePerD)
-
-            // Case 2: Smooth curve disagreeing with same-pipeline onphone_rig_calib live_intrinsics.json
-            // (+5.4 px in cy) must be rejected even when curve mtime >= live mtime (e.g. after migration)!
-            val shiftedCurve = FocusIntrinsicsModel(
-                refDiopters = 3.8,
-                focalLengthMm = 5.4,
-                anchors = listOf(
-                    FocusIntrinsicsModel.Anchor(1.8, 650.0, 648.0, 480.0, 367.5, 960.0, 720.0, 0.45, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(3.0, 658.0, 656.0, 480.5, 368.0, 960.0, 720.0, 0.50, "focus_curve"),
-                    FocusIntrinsicsModel.Anchor(4.5, 668.0, 666.0, 481.0, 368.5, 960.0, 720.0, 0.55, "focus_curve"),
-                ),
-            )
-            assertTrue(shiftedCurve.hasEmpiricalCurve && shiftedCurve.fittedCurve!!.maxResidualPx960 < 1.0)
-            assertTrue(shiftedCurve.saveToFile(curveFile))
-            liveFile.writeText(
-                """{"calibrated":true,"source":"onphone_rig_calib","width":960,"height":720,"fx":666.37,"fy":666.76,"cx":478.96,"cy":362.63,"focus_diopters":3.8,"rms_px":0.35}""",
-            )
-            liveFile.setLastModified(1_700_000_000_000L)
-            curveFile.setLastModified(1_700_000_060_000L)
-
-            val loadedShifted = FocusIntrinsicsModel.load(tmp, focalLengthMm = 5.4, factoryGuess = factory)
-            assertNull("Same-pipeline onphone_rig_calib disagreement must be rejected regardless of mtime", loadedShifted.fittedCurve)
+            assertTrue("Saved 7-stop focus curve must remain active on load", loaded.hasEmpiricalCurve)
+            assertEquals(7, loaded.curveKnots.size)
+            assertTrue("Exact identity at live_intrinsics.json refDiopters (3.8 D)", loaded.correctionAt(3.8, 1920, 1440).isIdentity)
         } finally {
             tmp.deleteRecursively()
         }

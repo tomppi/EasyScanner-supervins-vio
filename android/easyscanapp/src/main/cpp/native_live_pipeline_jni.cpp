@@ -2200,7 +2200,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   const double sh2D = static_cast<double>(sh2);
   const int smR = (uwScale >= 1.5) ? 2 : 1;
   const double mergeSep = 2.5 * uwScale;
-  const double earlyExitCap = 11.0 * uwScale;
+  const double earlyExitCap = 15.0 * uwScale;
   const int stepChk = std::max(2, kotlinRoundToInt(2.0 * uwScale));
   const double ptTolPx = 1.5 + 0.9 * (uwScale - 1.0);
   const int perpOrder[5] = {
@@ -2679,46 +2679,83 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   }
 
   // ---------------- Phase 2: Bias Estimation, Continuity DP & Multi-Return Gating ----------------
-  const double biasCap = 4.5 * uwScale;
+  const double biasCap = 5.5 * uwScale;
   const double tightCap = 1.8 * uwScale;
-  thread_local std::vector<double> nearBuf;
+  thread_local std::vector<double> nearBuf, nearInvZBuf;
   nearBuf.resize(static_cast<size_t>(rawCount));
+  nearInvZBuf.resize(static_cast<size_t>(rawCount));
   int nearN = 0;
   for (int i = 0; i < rawCount; ++i) {
-    if (rayState[i] != 1u && pkCount[i] > 0 && !pkPar[i * MAX_GATE_PEAKS]) {
+    if (rayState[i] == 2u && pkCount[i] > 0 && !pkPar[i * MAX_GATE_PEAKS]) {
       const double s0 = pkS[i * MAX_GATE_PEAKS];
-      if (std::fabs(s0) <= biasCap) nearBuf[nearN++] = s0;
+      if (std::fabs(s0) <= biasCap) {
+        nearBuf[nearN] = s0;
+        nearInvZBuf[nearN] = 1.0 / std::max(0.05, rayZM[i]);
+        nearN++;
+      }
     }
   }
   if (nearN < 8) {
     nearN = 0;
     for (int i = 0; i < rawCount; ++i) {
-      if (rayState[i] != 1u && pkCount[i] > 0) {
+      if (rayState[i] == 2u && pkCount[i] > 0) {
         const double s0 = pkS[i * MAX_GATE_PEAKS];
-        if (std::fabs(s0) <= biasCap) nearBuf[nearN++] = s0;
+        if (std::fabs(s0) <= biasCap) {
+          nearBuf[nearN] = s0;
+          nearInvZBuf[nearN] = 1.0 / std::max(0.05, rayZM[i]);
+          nearN++;
+        }
       }
     }
   }
 
+  auto expectedBiasAtRay = [&](double baseBias, double invZRef, int idx) -> double {
+    if (!std::isfinite(baseBias)) return baseBias;
+    if (invZRef <= 0.1 || rayState[idx] != 2u) {
+      return baseBias;
+    }
+    const double invZ = 1.0 / std::max(0.05, rayZM[idx]);
+    const double scale = std::clamp(invZ / invZRef, 0.55, 1.85);
+    return baseBias * scale;
+  };
+
   double sBias = std::numeric_limits<double>::quiet_NaN();
+  double invZRef = 0.0;
   int tier1Conf = 0;
   if (nearN >= 8) {
-    std::sort(nearBuf.begin(), nearBuf.begin() + nearN);
-    const double m0 = nearBuf[nearN / 2];
+    thread_local std::vector<double> sortScratch, invZTight;
+    sortScratch.assign(nearBuf.begin(), nearBuf.begin() + nearN);
+    std::sort(sortScratch.begin(), sortScratch.end());
+    const double m0 = sortScratch[nearN / 2];
     int tightN = 0;
+    invZTight.resize(static_cast<size_t>(nearN));
     for (int k = 0; k < nearN; ++k) {
-      if (std::fabs(nearBuf[k] - m0) <= tightCap) nearBuf[tightN++] = nearBuf[k];
+      if (std::fabs(nearBuf[k] - m0) <= tightCap) {
+        sortScratch[tightN] = nearBuf[k];
+        invZTight[tightN] = nearInvZBuf[k];
+        tightN++;
+      }
     }
-    sBias = (tightN >= 6) ? nearBuf[tightN / 2] : m0;
+    if (tightN >= 6) {
+      std::sort(sortScratch.begin(), sortScratch.begin() + tightN);
+      std::sort(invZTight.begin(), invZTight.begin() + tightN);
+      sBias = sortScratch[tightN / 2];
+      invZRef = invZTight[tightN / 2];
+    } else {
+      sBias = m0;
+      std::sort(nearInvZBuf.begin(), nearInvZBuf.begin() + nearN);
+      invZRef = nearInvZBuf[nearN / 2];
+    }
     for (int i = 0; i < rawCount; ++i) {
       if (rayState[i] == 1u) continue;
       const int cnt = pkCount[i];
       if (cnt <= 0) continue;
+      const double sExp = expectedBiasAtRay(sBias, invZRef, i);
       const int base = i * MAX_GATE_PEAKS;
       int bestK = 0;
-      double bestD = std::fabs(pkS[base] - sBias);
+      double bestD = std::fabs(pkS[base] - sExp);
       for (int k = 1; k < cnt; ++k) {
-        const double d = std::fabs(pkS[base + k] - sBias);
+        const double d = std::fabs(pkS[base + k] - sExp);
         if (d < bestD) {
           bestD = d;
           bestK = k;
@@ -2729,11 +2766,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   }
 
   if (!std::isfinite(sBias) || tier1Conf * 4 < inFovCount) {
-    const double mountShiftCap = 11.0 * uwScale;
+    const double mountShiftCap = 15.0 * uwScale;
     const int minClusterPts = std::max(24, (inFovCount * 45 + 99) / 100);
     if (inFovCount >= minClusterPts) {
       thread_local std::vector<std::pair<double, int>> allPeaks;
       thread_local std::vector<int> ptFreq;
+      thread_local std::vector<double> clusterInvZ;
       allPeaks.clear();
       for (int i = 0; i < rawCount; ++i) {
         if (rayState[i] == 1u) continue;
@@ -2776,6 +2814,17 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         }
         if (bestUnique >= minClusterPts && bestR >= bestL) {
           sBias = allPeaks[(bestL + bestR) >> 1].first;
+          clusterInvZ.clear();
+          for (int k = bestL; k <= bestR; ++k) {
+            const int idx = allPeaks[k].second;
+            if (rayState[idx] == 2u) {
+              clusterInvZ.push_back(1.0 / std::max(0.05, rayZM[idx]));
+            }
+          }
+          if (!clusterInvZ.empty()) {
+            std::sort(clusterInvZ.begin(), clusterInvZ.end());
+            invZRef = clusterInvZ[clusterInvZ.size() / 2];
+          }
         }
       }
     }
@@ -2784,7 +2833,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     return writeBypass(UW_BYPASS_NO_UW_BIAS, rawCount, 0, inFovCount, outOfFovCount, 0.0);
   }
 
-  // Select closest peak to sBias for every point.
+  // Select closest peak to 1/Z-scaled expected bias sExp(i) for every point.
   thread_local std::vector<uint8_t> status, isParLedge, uwKeep;
   thread_local std::vector<double> chosenS, chosenU, chosenV, uwErrNorm;
   thread_local std::vector<int> chosenSc;
@@ -2808,11 +2857,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       uwErrNorm[i] = 8.0;
       continue;
     }
+    const double sExp = expectedBiasAtRay(sBias, invZRef, i);
     const int base = i * MAX_GATE_PEAKS;
     int bestK = 0;
-    double bestD = std::fabs(pkS[base] - sBias);
+    double bestD = std::fabs(pkS[base] - sExp);
     for (int k = 1; k < cnt; ++k) {
-      const double d = std::fabs(pkS[base + k] - sBias);
+      const double d = std::fabs(pkS[base + k] - sExp);
       if (d < bestD) {
         bestD = d;
         bestK = k;
@@ -2829,7 +2879,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       status[i] = GATE_CONFIRMED;
       confirmedCount++;
     } else {
-      const double resid = pkS[bIdx] - sBias;
+      const double resid = pkS[bIdx] - sExp;
       chosenS[i] = resid;
       uwErrNorm[i] = std::fabs(resid) / uwScale;
       if (std::fabs(resid) <= ptTolPx) {
@@ -2903,6 +2953,58 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   ptSeg.assign(static_cast<size_t>(rawCount), 0);
   for (int si = 0; si < nSeg; ++si) {
     for (int k = segs[si * 2]; k < segs[si * 2 + 1]; ++k) ptSeg[k] = si;
+  }
+
+  // Coherent closer-foreground object protection under combined unlocked-Z baseline + yaw plane residuals:
+  // a real closer 3D object segment (invZ_seg >= 1.08 * invZ_ref) can carry an extra flat yaw offset
+  // beyond pure 1/Z baseline scaling while remaining tightly coherent across UW.
+  if (nSeg > 1 && invZRef > 0.1) {
+    const double maxYawExtraPx = std::min(3.5 * uwScale, 0.75 * std::fabs(sBias) + 1.5 * uwScale);
+    thread_local std::vector<double> segResids, segInvZs;
+    for (int si = 0; si < nSeg; ++si) {
+      const int rStart = segs[si * 2];
+      const int rEnd = segs[si * 2 + 1];
+      if (rEnd - rStart < 10) continue;
+      int segInFov = 0;
+      segResids.clear();
+      segInvZs.clear();
+      for (int k = rStart; k < rEnd; ++k) {
+        if (rayState[k] == 1u) continue;
+        segInFov++;
+        if (rayState[k] == 2u) {
+          segInvZs.push_back(1.0 / std::max(0.05, rayZM[k]));
+        }
+        if (!isParLedge[k] && pkCount[k] > 0 && std::isfinite(chosenS[k])) {
+          segResids.push_back(chosenS[k]);
+        }
+      }
+      const int validN = static_cast<int>(segResids.size());
+      if (segInFov < 10 || validN * 4 < segInFov * 3 || segInvZs.empty()) continue;
+      std::sort(segInvZs.begin(), segInvZs.end());
+      const double invZSeg = segInvZs[segInvZs.size() / 2];
+      if (invZSeg < invZRef * 1.08) continue;
+      std::sort(segResids.begin(), segResids.end());
+      const double medResid = segResids[validN / 2];
+      if ((std::fabs(sBias) > 0.6 * uwScale && medResid * sBias < 0.0) ||
+          std::fabs(medResid) > maxYawExtraPx) {
+        continue;
+      }
+      int coherentN = 0;
+      for (double rv : segResids) {
+        if (std::fabs(rv - medResid) <= ptTolPx) coherentN++;
+      }
+      if (coherentN * 5 < validN * 4) continue;
+      for (int k = rStart; k < rEnd; ++k) {
+        if (rayState[k] == 1u || isParLedge[k] || pkCount[k] <= 0 || !std::isfinite(chosenS[k])) continue;
+        const double adj = chosenS[k] - medResid;
+        chosenS[k] = adj;
+        uwErrNorm[k] = std::fabs(adj) / uwScale;
+        if (std::fabs(adj) <= ptTolPx && status[k] != GATE_CONFIRMED) {
+          status[k] = GATE_CONFIRMED;
+          confirmedCount++;
+        }
+      }
+    }
   }
 
   // Cross-segment-only 1-to-1 UW cell uniqueness (flat open-addressed C++ hash table, 0 boxing).

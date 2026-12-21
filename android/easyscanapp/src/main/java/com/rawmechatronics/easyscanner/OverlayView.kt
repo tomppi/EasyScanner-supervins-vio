@@ -36,6 +36,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var targetTracker: TargetTracker3D? = null
     @Volatile var vioSurfaceCalibrator: VioSurfaceLaserCalibrator? = null
     @Volatile var vioOrbitCalibrator: VioOrbitLaserCalibrator? = null
+    @Volatile var boardFreePlaneMode: AppSettings.BoardFreePlaneMode = AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
     @Volatile var showPlaneRefitMarks: Boolean = false
     @Volatile var vioMemoryOverlay: VioMemoryOverlay? = null
     @Volatile var showVioMemoryPoints: Boolean = false
@@ -988,10 +989,11 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             canvas.drawPoints(refitInBuf, 0, n2, refitSurfacePtPaint)
         }
 
-        // 4. Compact diagnostic & orbit-coverage HUD card near bottom-left of preview.
+        // 4. Compact diagnostic & coverage HUD card near bottom-left of preview.
         val loc = java.util.Locale.US
-        val orb = vioOrbitCalibrator?.lastStatus
-        val lp = orb?.locked ?: ov.lockedPlane
+        val useOrbitMode = boardFreePlaneMode == AppSettings.BoardFreePlaneMode.VIO_ORBIT
+        val orb = if (useOrbitMode) vioOrbitCalibrator?.lastStatus else null
+        val lp = if (useOrbitMode) (orb?.locked ?: ov.lockedPlane) else (ov.lockedPlane ?: orb?.locked)
         val grade = lp?.qualityGrade()
         val badgeText: String? = when (grade) {
             AutoLaserPlane.QualityGrade.GOOD -> if (orb?.baPolished == true) "GOOD · BA" else "GOOD"
@@ -1001,9 +1003,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 ov.laserPaused -> "LASER OFF"
                 orb?.baSolving == true -> "SOLVING BA"
                 orb?.solving == true -> "SOLVING"
-                (orb?.framesAccepted ?: 0) > 0 -> "ORBIT"
-                ov.surfaceDetected -> "SWEEP"
-                else -> null
+                useOrbitMode && (orb?.framesAccepted ?: 0) > 0 -> "ORBIT"
+                ov.surfaceDetected -> "12–56CM"
+                else -> if (useOrbitMode) "ORBIT" else "12–56CM"
             }
         }
         val accentColor = when (grade) {
@@ -1051,18 +1053,22 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 zRangeStr,
                 ov.azimuthSpanDeg,
             )
-            else -> "Orbit any 3D object on desk ≥60° across ≥3 angles"
+            useOrbitMode -> "Orbit any 3D object on desk ≥60° across ≥3 angles"
+            else -> "Aim at flat textured surface & sweep distance 12–56 cm"
         }
         val line2 = if (lp != null) {
             val azPart = if (lp.azimuthSpanDeg.isFinite()) String.format(loc, " · Az %.0f°", lp.azimuthSpanDeg) else ""
             val deskPart = if (lp.deskMadMm.isFinite()) String.format(loc, " · Desk ±%.2fmm", lp.deskMadMm) else ""
             val errPart = if (lp.estErr30cmMm.isFinite()) String.format(loc, " · @30cm ±%.1fmm", lp.estErr30cmMm) else ""
+            val binLabel = if (useOrbitMode) "ang" else "bins"
+            val binCount = if (!useOrbitMode && ov.activeBins > lp.activeBins) ov.activeBins else lp.activeBins
             String.format(
                 loc,
-                "MAD %.2fmm · %s (%d ang)%s%s%s",
+                "MAD %.2fmm · %s (%d %s)%s%s%s",
                 lp.residualMadMm,
                 zRangeStr,
-                lp.activeBins,
+                binCount,
+                binLabel,
                 azPart,
                 deskPart,
                 errPart,
@@ -1111,12 +1117,14 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val line3: String? = if (lp != null) {
             val weak = lp.weakReasons()
             if (grade == AutoLaserPlane.QualityGrade.GOOD) {
-                "Solved — tap Save Plane (or Solve BA after full orbit)"
+                if (useOrbitMode) "Solved — tap Save Plane (or Solve BA after full orbit)"
+                else "Solved — tap Save Plane"
             } else if (ov.laserPaused) {
                 val need = if (weak.isNotEmpty()) " (" + weak.take(2).joinToString(" · ") + ")" else ""
-                "Laser OFF — turn ON to continue orbiting$need"
+                "Laser OFF — turn ON to continue$need"
             } else if (weak.isNotEmpty()) {
-                "Keep orbiting: " + weak.take(3).joinToString(" · ")
+                val verb = if (useOrbitMode) "Keep orbiting" else "Keep sweeping 12–56cm"
+                "$verb: " + weak.take(3).joinToString(" · ")
             } else null
         } else null
 

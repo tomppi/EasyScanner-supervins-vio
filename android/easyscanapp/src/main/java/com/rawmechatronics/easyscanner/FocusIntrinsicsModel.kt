@@ -423,37 +423,6 @@ class FocusIntrinsicsModel(
             return doubleArrayOf(fx, fy, last.cx, last.cy)
         }
 
-        /**
-         * Returns true when a loaded empirical `wide_focus_curve.json` has an unacceptable fit
-         * residual (`> 3.5 px @ 960w`) or disagrees with the active `live_intrinsics.json` anchor
-         * (e.g. after Full Rig Calibration updated Wide K while an older focus curve remained on
-         * disk, or after a file-migration touched mtimes).
-         */
-        internal fun isCurveStaleAgainstBase(
-            parsed: FocusIntrinsicsModel,
-            baseAnchor: Anchor,
-            curveMtimeMs: Long,
-            baseMtimeMs: Long,
-        ): Boolean {
-            val c = parsed.fittedCurve ?: return false
-            // Always reject a high-residual curve regardless of file mtimes.
-            if (c.maxResidualPx960 > 3.5) return true
-            val baseIsNewer = curveMtimeMs > 0L && baseMtimeMs > curveMtimeMs + 1000L
-            // On-phone Full Rig Calibration shares the exact same OpenCV ChArUco distortion model
-            // as focus_curve, so principal-point/focal disagreement with it is always stale
-            // regardless of mtime (external Kalibr radtan may carry a static distortion offset when
-            // focus_curve was freshly calibrated after Kalibr).
-            val samePipelineBase = baseAnchor.source == RigCalibrationWriter.SOURCE_TAG
-            if (!baseIsNewer && !samePipelineBase) return false
-            val base = baseAnchor.normalized()
-            val pred = evalCurveAt960(base.focusDiopters, c, parsed.curveKnots)
-            val dCx = abs(pred[2] - base.cx)
-            val dCy = abs(pred[3] - base.cy)
-            val relFx = abs(pred[0] - base.fx) / base.fx.coerceAtLeast(100.0)
-            val relFy = abs(pred[1] - base.fy) / base.fy.coerceAtLeast(100.0)
-            return dCx > 3.5 || dCy > 3.5 || relFx > 0.025 || relFy > 0.025
-        }
-
         /** Loads `files/wide_focus_curve.json` (and/or Kalibr `live_intrinsics.json` ref focus + optional factory 0 D guess). */
         fun load(
             filesDir: File,
@@ -469,29 +438,12 @@ class FocusIntrinsicsModel(
             val curveFile = File(filesDir, FILE_NAME)
             if (curveFile.isFile && curveFile.length() > 20L) {
                 val parsed = runCatching { fromJson(JSONObject(curveFile.readText()), focalLengthMm) }.getOrNull()
-                if (parsed != null) {
-                    val highResidual = (parsed.fittedCurve?.maxResidualPx960 ?: 0.0) > 3.5
-                    val staleAgainstBase = highResidual || (
-                        baseAnchor != null && isCurveStaleAgainstBase(
-                            parsed = parsed,
-                            baseAnchor = baseAnchor,
-                            curveMtimeMs = curveFile.lastModified(),
-                            baseMtimeMs = liveFile.lastModified(),
-                        )
-                        )
-                    if (!staleAgainstBase) {
-                        val refD = baseAnchor?.focusDiopters ?: parsed.refDiopters
-                        return FocusIntrinsicsModel(refD, focalLengthMm, parsed.anchors, facFx960, facFy960)
-                    }
-                    runCatching {
-                        android.util.Log.w(
-                            "FocusIntrinsicsModel",
-                            "Ignoring stale/noisy wide_focus_curve.json (maxRes=%.2f px); using fresh live_intrinsics.json + Factory(0D) breathing".format(
-                                java.util.Locale.US,
-                                parsed.fittedCurve?.maxResidualPx960 ?: -1.0,
-                            ),
-                        )
-                    }
+                if (parsed != null && parsed.hasEmpiricalCurve) {
+                    // Always honor a valid saved multi-stop focus curve: correctionAt() evaluates
+                    // relative breathing & piecewise VCM rail deltas anchored strictly at refD
+                    // (exact identity at live_intrinsics.json's focus_diopters).
+                    val refD = baseAnchor?.focusDiopters ?: parsed.refDiopters
+                    return FocusIntrinsicsModel(refD, focalLengthMm, parsed.anchors, facFx960, facFy960)
                 }
             }
             val refD = baseAnchor?.focusDiopters ?: Double.NaN
