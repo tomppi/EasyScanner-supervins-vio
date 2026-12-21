@@ -71,7 +71,7 @@ class FastSchurLmSolver {
         // immediately reverts to IRLS for the rest of that frame (zero risk of stalling).
         bool use_triggs_loss = true;
         double triggs_radial_floor = 0.50;
-        int triggs_start_iter = 1;
+        int triggs_start_iter = 2;
     };
 
     enum TermType {
@@ -130,12 +130,15 @@ class FastSchurLmSolver {
     FastSchurLmSolver(FastSchurLmSolver &&) = delete;
     FastSchurLmSolver &operator=(FastSchurLmSolver &&) = delete;
 
-    void reset(int n_frames, int n_cams, bool use_imu, bool est_ex, bool est_td) {
+    void reset(int n_frames, int n_cams, bool use_imu, bool est_ex, bool est_td,
+               int freeze_frames_before = 0) {
         n_frames_ = std::max(1, std::min(kMaxFrames, n_frames));
         n_cams_ = std::max(1, std::min(kMaxCams, n_cams));
         use_imu_ = use_imu;
         est_ex_ = est_ex;
         est_td_ = est_td;
+        freeze_before_ = std::clamp(freeze_frames_before, 0, std::max(0, n_frames_ - 1));
+        used_host_mask_ = 0u;
 
         features_.clear();
         mono_obs_.clear();
@@ -154,7 +157,7 @@ class FastSchurLmSolver {
         marg_active_.clear();
 
         // Assign contiguous F-block offsets in strictly increasing order:
-        //   Pose[0..N-1] -> SpeedBias[0..N-1] -> Ex_Pose[0..C-1] -> Td[0]
+        //   Pose[freeze_before..N-1] -> SpeedBias[freeze_before..N-1] -> Ex_Pose[0..C-1] -> Td[0]
         int off = 0;
         f_blocks_ = 0;
         for (int i = 0; i < kMaxFrames; ++i) {
@@ -165,7 +168,7 @@ class FastSchurLmSolver {
         off_td_ = -1;
 
         for (int i = 0; i < n_frames_; ++i) {
-            if (!use_imu_ && i == 0) continue;  // Pose[0] held constant in visual-only mode
+            if ((!use_imu_ && i == 0) || i < freeze_before_) continue;
             off_pose_[i] = off;
             off += 6;
             ++f_blocks_;
@@ -173,6 +176,7 @@ class FastSchurLmSolver {
         pose_end_ = off;
         if (use_imu_) {
             for (int i = 0; i < n_frames_; ++i) {
+                if (i < freeze_before_) continue;
                 off_sb_[i] = off;
                 off += 9;
                 ++f_blocks_;
@@ -244,7 +248,7 @@ class FastSchurLmSolver {
         td_val = state_.td;
         const int ne = static_cast<int>(state_.inv_dep.size());
         for (int f = 0; f < ne; ++f) {
-            para_Feature[f][0] = state_.inv_dep[f];
+            para_Feature[features_[f].para_idx][0] = state_.inv_dep[f];
         }
     }
 
@@ -356,10 +360,14 @@ class FastSchurLmSolver {
     }
 
     int beginFeature(int host_frame, const Eigen::Vector3d &pts_i, const Eigen::Vector2d &vel_i,
-                     double td_i, double init_inv_dep) {
+                     double td_i, double init_inv_dep, int para_idx = -1) {
         const int idx = static_cast<int>(features_.size());
         FeatureBlock fb;
         fb.host_frame = host_frame;
+        fb.para_idx = (para_idx >= 0) ? para_idx : idx;
+        if (host_frame >= 0 && host_frame < kMaxFrames) {
+            used_host_mask_ |= (1u << host_frame);
+        }
         fb.pts_i = pts_i;
         fb.vel_i = vel_i;
         fb.td_i = td_i;
@@ -651,9 +659,10 @@ class FastSchurLmSolver {
                 }
 
                 // Re-linearize at the new accepted state.
-                // Activate Triggs 2nd-order correction once in the local basin (relative cost
-                // drop < 25% and past triggs_start_iter), unless previously tripped on reject.
-                const bool in_basin = (actual_reduction < 0.25 * prev_cost);
+                // Activate Triggs 2nd-order correction only once settled in the local quadratic
+                // basin (relative cost drop < 5% and past triggs_start_iter), avoiding premature
+                // radial curvature reduction under rapid camera motion.
+                const bool in_basin = (actual_reduction < 0.05 * prev_cost);
                 use_triggs_loss_ = triggs_enabled && !triggs_tripped &&
                                    (sum.ok_steps >= opt.triggs_start_iter) &&
                                    in_basin;
@@ -738,6 +747,7 @@ class FastSchurLmSolver {
         double zupt_sigma_pos,
         MarginalizationInfo *out_info) {
         constexpr double kMargEps = 1e-8;
+        used_host_mask_ = ~0u;
         refreshStateFromArrays(para_Pose, para_SpeedBias, para_Ex_Pose, para_Td[0][0], para_Feature);
         buildKinematics(state_, true);
 
@@ -1550,7 +1560,7 @@ class FastSchurLmSolver {
         const int ne = static_cast<int>(features_.size());
         state_.inv_dep.resize(ne);
         for (int f = 0; f < ne; ++f) {
-            state_.inv_dep[f] = para_Feature[f][0];
+            state_.inv_dep[f] = para_Feature[features_[f].para_idx][0];
         }
     }
 
@@ -1658,6 +1668,7 @@ class FastSchurLmSolver {
 
     struct FeatureBlock {
         int host_frame = 0;
+        int para_idx = 0;
         Eigen::Vector3d pts_i;
         Eigen::Vector2d vel_i;
         double td_i = 0.0;
@@ -2042,8 +2053,11 @@ class FastSchurLmSolver {
 #if defined(__linux__)
         char tag[24];
         std::snprintf(tag, sizeof(tag), "vio-schur-%d", w_idx);
-        bool pinned_gpu_laser = supervins::isGpuLaserOffloadActive();
-        supervins::pinCurrentThreadToCluster(supervins::vioBigCluster(pinned_gpu_laser), tag, -4);
+        bool pinned_laser_suppressed = supervins::isLaserSearchSuppressed();
+        supervins::pinCurrentThreadToCluster(
+            supervins::vioBackendCluster(pinned_laser_suppressed),
+            tag,
+            supervins::vioBackendNice(pinned_laser_suppressed));
 #endif
         const int tid = w_idx + 1;
         uint64_t seen_epoch = init_epoch;
@@ -2062,8 +2076,8 @@ class FastSchurLmSolver {
                         const int act = static_cast<int>(word & 0xFu);
                         if (w_idx < act) {
                             got_work = true;
-                            break;
                         }
+                        break;
                     }
                     if (!pool_in_batch_.load(std::memory_order_relaxed)) break;
                     cpuRelax();
@@ -2074,7 +2088,12 @@ class FastSchurLmSolver {
                 pool_cv_.wait(lk, [&]() {
                     if (pool_stop_) return true;
                     const uint64_t w = pool_dispatch_word_.load(std::memory_order_acquire);
-                    return (w >> 4) != seen_epoch;
+                    if ((w >> 4) == seen_epoch) return false;
+                    if (w_idx >= static_cast<int>(w & 0xFu)) {
+                        seen_epoch = w >> 4;
+                        return false;
+                    }
+                    return true;
                 });
                 if (pool_stop_) break;
                 word = pool_dispatch_word_.load(std::memory_order_acquire);
@@ -2083,10 +2102,13 @@ class FastSchurLmSolver {
                 if (w_idx >= act) continue;
             }
 #if defined(__linux__)
-            const bool cur_gpu_laser = pool_gpu_laser_;
-            if (cur_gpu_laser != pinned_gpu_laser) {
-                pinned_gpu_laser = cur_gpu_laser;
-                supervins::pinCurrentThreadToCluster(supervins::vioBigCluster(pinned_gpu_laser), tag, -4);
+            const bool cur_laser_suppressed = pool_laser_suppressed_;
+            if (cur_laser_suppressed != pinned_laser_suppressed) {
+                pinned_laser_suppressed = cur_laser_suppressed;
+                supervins::pinCurrentThreadToCluster(
+                    supervins::vioBackendCluster(pinned_laser_suppressed),
+                    tag,
+                    supervins::vioBackendNice(pinned_laser_suppressed));
             }
 #endif
             executeWorkerTask(pool_task_, tid);
@@ -2101,7 +2123,7 @@ class FastSchurLmSolver {
     void runParallelTask(TaskKind kind, int n_threads) {
         const int n_workers = n_threads - 1;
         pool_task_ = kind;
-        pool_gpu_laser_ = supervins::isGpuLaserOffloadActive();
+        pool_laser_suppressed_ = supervins::isLaserSearchSuppressed();
         pool_remaining_.store(n_workers, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(pool_mtx_);
@@ -2209,6 +2231,7 @@ class FastSchurLmSolver {
             }
         }
         for (int i = 0; i < n_frames_; ++i) {
+            if (used_host_mask_ != 0u && !(used_host_mask_ & (1u << i))) continue;
             const Eigen::Vector3d R_i_tic0_plus_Pi = kin_.R[i] * st.tic[0] + st.P[i];
             for (int j = 0; j < n_frames_; ++j) {
                 if (i == j) continue;
@@ -2434,8 +2457,8 @@ class FastSchurLmSolver {
 
         double cost2 = vis_cost2;  // 2 * cost
 
-        // 1) Marginalization prior
-        if (marg_info_ && !marg_blocks_.empty()) {
+        // 1) Marginalization prior (skip when all prior blocks are held constant)
+        if (marg_info_ && !marg_blocks_.empty() && marg_act_cols_ > 0) {
             computeMargDxAndResidual(st);
             const double s = marg_r_.squaredNorm();
             if (!std::isfinite(s)) return false;
@@ -2443,13 +2466,17 @@ class FastSchurLmSolver {
         }
 
         // 2) Accel bias prior on SB[0].ba
-        if (has_accel_prior_ && use_imu_) {
+        if (has_accel_prior_ && use_imu_ && off_sb_[0] >= 0) {
             const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
             cost2 += r.squaredNorm();
         }
 
         // 3) IMU factors
         for (const auto &im : imu_factors_) {
+            if (off_pose_[im.i] < 0 && off_pose_[im.j] < 0 &&
+                off_sb_[im.i] < 0 && off_sb_[im.j] < 0) {
+                continue;
+            }
             const Eigen::Vector3d Vi = st.SB[im.i].segment<3>(0);
             const Eigen::Vector3d Bai = st.SB[im.i].segment<3>(3);
             const Eigen::Vector3d Bgi = st.SB[im.i].segment<3>(6);
@@ -2467,6 +2494,7 @@ class FastSchurLmSolver {
 
         // 4) Bias continuity factors
         for (const auto &bc : bias_cont_factors_) {
+            if (off_sb_[bc.i] < 0 && off_sb_[bc.j] < 0) continue;
             const Eigen::Vector3d r_ba = (st.SB[bc.j].segment<3>(3) - st.SB[bc.i].segment<3>(3)) * bc.inv_sig_ba;
             const Eigen::Vector3d r_bg = (st.SB[bc.j].segment<3>(6) - st.SB[bc.i].segment<3>(6)) * bc.inv_sig_bg;
             cost2 += r_ba.squaredNorm() + r_bg.squaredNorm();
@@ -2474,12 +2502,14 @@ class FastSchurLmSolver {
 
         // 5) ZUPT factors
         for (const auto &zp : zupt_pose_factors_) {
+            if (off_pose_[zp.i] < 0 && off_pose_[zp.j] < 0) continue;
             const Eigen::Vector3d r = (st.P[zp.j] - st.P[zp.i]) * zp.inv_sig;
             double rho0, w;
             evalHuber(r.squaredNorm(), zp.huber_delta, rho0, w);
             cost2 += rho0;
         }
         for (const auto &zv : zupt_vel_factors_) {
+            if (off_sb_[zv.k] < 0) continue;
             const Eigen::Vector3d r = st.SB[zv.k].segment<3>(0) * zv.inv_sig;
             double rho0, w;
             evalHuber(r.squaredNorm(), zv.huber_delta, rho0, w);
@@ -3076,31 +3106,29 @@ class FastSchurLmSolver {
         double cost2 = vis_cost2;
 
         // 1) Marginalization prior (precomputed H_marg_act_!)
-        if (marg_info_ && !marg_blocks_.empty()) {
+        if (marg_info_ && !marg_blocks_.empty() && marg_act_cols_ > 0) {
             computeMargDxAndResidual(st);
             const double s = marg_r_.squaredNorm();
             if (!std::isfinite(s)) return false;
             cost2 += s;
-            if (marg_act_cols_ > 0) {
-                marg_g_act_.noalias() = marg_J_act_.transpose() * marg_r_;
-                const int na = static_cast<int>(marg_active_.size());
-                for (int a = 0; a < na; ++a) {
-                    const auto &ma = marg_active_[a];
-                    b_f_.segment(ma.f_off, ma.lsz) += marg_g_act_.segment(ma.act_off, ma.lsz);
-                    H_ff_.block(ma.f_off, ma.f_off, ma.lsz, ma.lsz).triangularView<Eigen::Upper>() +=
-                        marg_H_act_.block(ma.act_off, ma.act_off, ma.lsz, ma.lsz);
-                    for (int b = a + 1; b < na; ++b) {
-                        const auto &mb = marg_active_[b];
-                        // marg_active_ is sorted by f_off ascending -> ma.f_off < mb.f_off (pure upper triangle!)
-                        H_ff_.block(ma.f_off, mb.f_off, ma.lsz, mb.lsz) +=
-                            marg_H_act_.block(ma.act_off, mb.act_off, ma.lsz, mb.lsz);
-                    }
+            marg_g_act_.noalias() = marg_J_act_.transpose() * marg_r_;
+            const int na = static_cast<int>(marg_active_.size());
+            for (int a = 0; a < na; ++a) {
+                const auto &ma = marg_active_[a];
+                b_f_.segment(ma.f_off, ma.lsz) += marg_g_act_.segment(ma.act_off, ma.lsz);
+                H_ff_.block(ma.f_off, ma.f_off, ma.lsz, ma.lsz).triangularView<Eigen::Upper>() +=
+                    marg_H_act_.block(ma.act_off, ma.act_off, ma.lsz, ma.lsz);
+                for (int b = a + 1; b < na; ++b) {
+                    const auto &mb = marg_active_[b];
+                    // marg_active_ is sorted by f_off ascending -> ma.f_off < mb.f_off (pure upper triangle!)
+                    H_ff_.block(ma.f_off, mb.f_off, ma.lsz, mb.lsz) +=
+                        marg_H_act_.block(ma.act_off, mb.act_off, ma.lsz, mb.lsz);
                 }
             }
         }
 
         // 2) Accel bias prior on SB[0].ba
-        if (has_accel_prior_ && use_imu_) {
+        if (has_accel_prior_ && use_imu_ && off_sb_[0] >= 0) {
             const int off = off_sb_[0] + 3;
             const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
             cost2 += r.squaredNorm();
@@ -3113,6 +3141,10 @@ class FastSchurLmSolver {
 
         // 3) IMU factors (15x30 analytic Jacobian, precomputed sqrt_info)
         for (const auto &im : imu_factors_) {
+            if (off_pose_[im.i] < 0 && off_pose_[im.j] < 0 &&
+                off_sb_[im.i] < 0 && off_sb_[im.j] < 0) {
+                continue;
+            }
             const Eigen::Vector3d &Pi = st.P[im.i];
             const Eigen::Quaterniond &Qi = st.Q[im.i];
             const Eigen::Vector3d Vi = st.SB[im.i].segment<3>(0);
@@ -3198,36 +3230,48 @@ class FastSchurLmSolver {
         for (const auto &bc : bias_cont_factors_) {
             const int oi = off_sb_[bc.i];
             const int oj = off_sb_[bc.j];
+            if (oi < 0 && oj < 0) continue;
             const Eigen::Vector3d r_ba = (st.SB[bc.j].segment<3>(3) - st.SB[bc.i].segment<3>(3)) * bc.inv_sig_ba;
             const Eigen::Vector3d r_bg = (st.SB[bc.j].segment<3>(6) - st.SB[bc.i].segment<3>(6)) * bc.inv_sig_bg;
             cost2 += r_ba.squaredNorm() + r_bg.squaredNorm();
             const double wa = bc.inv_sig_ba * bc.inv_sig_ba;
             const double wg = bc.inv_sig_bg * bc.inv_sig_bg;
-            const int lo = std::min(oi, oj);
-            const int hi = std::max(oi, oj);
-            for (int k = 0; k < 3; ++k) {
-                H_ff_(oi + 3 + k, oi + 3 + k) += wa;
-                H_ff_(oj + 3 + k, oj + 3 + k) += wa;
-                H_ff_(lo + 3 + k, hi + 3 + k) -= wa;
-                H_ff_(oi + 6 + k, oi + 6 + k) += wg;
-                H_ff_(oj + 6 + k, oj + 6 + k) += wg;
-                H_ff_(lo + 6 + k, hi + 6 + k) -= wg;
+            if (oi >= 0) {
+                for (int k = 0; k < 3; ++k) {
+                    H_ff_(oi + 3 + k, oi + 3 + k) += wa;
+                    H_ff_(oi + 6 + k, oi + 6 + k) += wg;
+                }
+                b_f_.segment<3>(oi + 3) -= bc.inv_sig_ba * r_ba;
+                b_f_.segment<3>(oi + 6) -= bc.inv_sig_bg * r_bg;
             }
-            b_f_.segment<3>(oi + 3) -= bc.inv_sig_ba * r_ba;
-            b_f_.segment<3>(oj + 3) += bc.inv_sig_ba * r_ba;
-            b_f_.segment<3>(oi + 6) -= bc.inv_sig_bg * r_bg;
-            b_f_.segment<3>(oj + 6) += bc.inv_sig_bg * r_bg;
+            if (oj >= 0) {
+                for (int k = 0; k < 3; ++k) {
+                    H_ff_(oj + 3 + k, oj + 3 + k) += wa;
+                    H_ff_(oj + 6 + k, oj + 6 + k) += wg;
+                }
+                b_f_.segment<3>(oj + 3) += bc.inv_sig_ba * r_ba;
+                b_f_.segment<3>(oj + 6) += bc.inv_sig_bg * r_bg;
+            }
+            if (oi >= 0 && oj >= 0) {
+                const int lo = std::min(oi, oj);
+                const int hi = std::max(oi, oj);
+                for (int k = 0; k < 3; ++k) {
+                    H_ff_(lo + 3 + k, hi + 3 + k) -= wa;
+                    H_ff_(lo + 6 + k, hi + 6 + k) -= wg;
+                }
+            }
         }
 
         // 5) ZUPT factors
         for (const auto &zp : zupt_pose_factors_) {
+            const int oi = off_pose_[zp.i];
+            const int oj = off_pose_[zp.j];
+            if (oi < 0 && oj < 0) continue;
             const Eigen::Vector3d r = (st.P[zp.j] - st.P[zp.i]) * zp.inv_sig;
             double rho0, w;
             Eigen::Matrix3d W_hess;
             evalHuber3DTriggs(r, r.squaredNorm(), zp.huber_delta, use_triggs_loss_, triggs_gamma_, rho0, w, W_hess);
             cost2 += rho0;
-            const int oi = off_pose_[zp.i];
-            const int oj = off_pose_[zp.j];
             const Eigen::Matrix3d WW = (zp.inv_sig * zp.inv_sig) * W_hess;
             const Eigen::Vector3d wg = (w * zp.inv_sig) * r;
             if (oi >= 0) {
@@ -3245,17 +3289,16 @@ class FastSchurLmSolver {
             }
         }
         for (const auto &zv : zupt_vel_factors_) {
+            const int ok = off_sb_[zv.k];
+            if (ok < 0) continue;
             const Eigen::Vector3d r = st.SB[zv.k].segment<3>(0) * zv.inv_sig;
             double rho0, w;
             Eigen::Matrix3d W_hess;
             evalHuber3DTriggs(r, r.squaredNorm(), zv.huber_delta, use_triggs_loss_, triggs_gamma_, rho0, w, W_hess);
             cost2 += rho0;
-            const int ok = off_sb_[zv.k];
-            if (ok >= 0) {
-                const Eigen::Matrix3d WW = (zv.inv_sig * zv.inv_sig) * W_hess;
-                H_ff_.block<3, 3>(ok, ok).triangularView<Eigen::Upper>() += WW;
-                b_f_.segment<3>(ok) += (w * zv.inv_sig) * r;
-            }
+            const Eigen::Matrix3d WW = (zv.inv_sig * zv.inv_sig) * W_hess;
+            H_ff_.block<3, 3>(ok, ok).triangularView<Eigen::Upper>() += WW;
+            b_f_.segment<3>(ok) += (w * zv.inv_sig) * r;
         }
 
         if (!std::isfinite(cost2)) return false;
@@ -3398,6 +3441,8 @@ class FastSchurLmSolver {
     bool use_imu_ = true;
     bool est_ex_ = false;
     bool est_td_ = false;
+    int freeze_before_ = 0;
+    uint32_t used_host_mask_ = 0u;
     int nf_ = 0;
     int pose_end_ = 0;
     int tail_start_ = 0;
@@ -3470,7 +3515,7 @@ class FastSchurLmSolver {
     std::atomic<bool> pool_stop_atomic_{false};
     std::atomic<int> pool_remaining_{0};
     bool pool_stop_ = false;
-    bool pool_gpu_laser_ = true;
+    bool pool_laser_suppressed_ = false;
     TaskKind pool_task_ = TaskKind::NONE;
     const State *pool_state_ = nullptr;
     double pool_mu_ = 0.0;

@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.6.50] - 2026-12-21
+
+### Added
+- **60 Hz `1920×1440` Concurrent Stereo-VIO + 55–60 fps Hybrid GPU/CPU Laser Pipeline (`vio_jni.cpp`, `supervins_frontend.cpp`, `optical_flow_pyr_pool.h`, `parallel_pyrlk.h`, `cpu_topology.h`, `gpu_laser.rs`, `laser.rs`, `VioRunner.kt`, `FrameProcessor.kt`, `CameraController.kt`)**:
+  - Unlocked selectable **30 / 60 Hz** VIO and **30 / 60 fps** concurrent `1920×1440` (`Ultrawide` + `Wide`) streaming and laser capture (`59.2 / 60 Hz` VIO-only peak; `55–59 fps` live laser tracking concurrent with `1440p` Stereo-VIO).
+  - Split laser stripe extraction into a **Hybrid Vulkan GPU + CPU** pipeline: Vulkan Pass 1 (`GpuLaserHybridP1`, cached host-visible staging buffers) computes per-pixel chroma response on Adreno GPU (`~2.5 ms`), while vectorized 2-thread Rayon CPU Phase 2 (`laser.rs`) runs subpixel centroiding, blooming saturated-core recovery, and 2D glare/stepped-ledge tracking on dedicated `BIG_LASER` cores (`5.2–13.3 ms`, zero extra GPU contention).
+  - Built **`PyramidSlabPool`** zero-allocation refcount-safe optical-flow slabs with **on-demand 16-wide ARM NEON Scharr derivative tiles** (`~0.1 ms` L2/L3-hot vs `~7.5 ms` full-frame DRAM writes, 100% bit-exact), dropped the redundant 3rd `mono` pyramid in stereo mode (`stereo0` + `stereo1` only), tuned live VIO Hexagon HTP `LighterGlue` to `K=200` (leaving post-scan BA FP16/FP32 models untouched), and optimized Stage-2 full-resolution `1920×1440` Stereo PyrLK (`seeded_lk_lvl = 1` forward + unified `level 0` backward verification around `pts_r0[k]`, cutting `st` from `27–37 ms` to `17–19 ms`).
+  - Partitioned heterogeneous Snapdragon 8-core clusters dynamically (`PRIME {7}` for `vio-vis`, `BIG_VIO {5,6}` for frontend/stereo PyrLK, `BIG_VIO_PRIME {5,6,7}` for `vio-npu` + Laser-ON 1-thread `fastLMl`, `BIG_LASER {3,4}` isolated for `es-proc` + Rayon laser, and `LITTLE {0,1,2}` for 60 Hz Camera2 drains, 480 Hz IMU, and loop closure).
+- **Board-Free 3D VIO-Orbit Laser Plane Self-Calibration (`VioOrbitLaserCalibrator.kt`, `native_laser_plane_solvers.cpp`, `fixed_baseline_stereo_ba.h`, `VioLaserPlaneRefiner.kt`, `FrameProcessor.kt`, `MainActivity.kt`)**:
+  - Added multi-view 3D VIO-orbit laser-plane self-calibration (`SOURCE_VIO_ORBIT`) solving directly from fixed-baseline Stereo-UW-VIO camera poses and undistorted Wide laser rays across `≥3` viewing sectors (`≥60°` azimuth span), with optional 1-tap Global BA polish (`Solve BA`) and baseline-shift protection.
+- **Native C++ Live Pipeline, 6-DoF Laser Sweep Loop Closer & PLY/Splat Exporter (`native_live_pipeline_jni.cpp`, `native_laser_sweep_loop_closer.cpp`, `native_laser_exporter.cpp`, `stereo_laser_jni.cpp`, `shaders/bilat_q8.comp`)**:
+  - Ported live laser filtering, 6-DoF laser-sweep loop closure, bilateral Q8 depth filtering, and post-scan `.ply`/`.splat` point-cloud export to native C++/NEON (`0` `GetPrimitiveArrayCritical` GC locks, `O(N)` pre-projected `computePlaneDeltas` & monotonic local-window stripe filtering, and pooled zero-LOS scratch buffers on `es-proc`).
+
+### Fixed
+- **Live Laser Autofocus Continuity During Board-Free Laser Calibration (`FrameProcessor.kt`, `AutoLaserPlane.kt`, `LaserPlanePriorityTest.kt`)**:
+  - Fixed a bug where starting board-free laser calibration cleared `autoLaserPlane.lockedPlane` while `skipStereoDuringVioRefit` simultaneously suppressed epipolar stereo (`cam=0` in `laserDiag`), starving `LaserAfSpotTracker` and freezing autofocus. Preserves a private AF-only depth plane (`refitAfStereoPlane` / `priorGoodAutoPlane`) with zero-allocation `< 0.03 ms` ray-plane triangulation (or a ~5-frame cold-install stereo seed) so Live Laser AF stays active at 60 Hz without locking `autoLaserPlane` or feeding VIO.
+- **Laser-OFF Suppression Guard (`MainActivity.kt`, `UsbLaserSwitch.kt`, `FrameProcessor.kt`)**:
+  - Fixed the software laser switch guard so turning the laser toggle OFF reliably suppresses live laser stripe search and switches `vio-backend` cleanly onto dedicated `BIG_LASER` cores even when no USB-OTG serial switch is attached.
+
 ## [1.6.11] - 2026-12-19
 
 ### Added

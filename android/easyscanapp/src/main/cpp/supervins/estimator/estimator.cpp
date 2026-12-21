@@ -139,13 +139,7 @@ void Estimator::clearState()
         std::lock_guard<std::mutex> llk(mLaserBuf);
         laser_scans_.clear();
     }
-    {
-        std::lock_guard<std::mutex> mlk(mLocalMapBuf);
-        local_map_obs_frames_.clear();
-    }
     last_laser_factors_ = 0;
-    last_local_map_factors_ = 0;
-    last_local_map_frames_ = 0;
     last_zupt_count_ = 0;
     last_zupt_newest_ = false;
     last_zupt_weight_ = 0.0;
@@ -169,6 +163,8 @@ void Estimator::clearState()
 
     failure_occur = 0;
     stereo_init_fail_streak_ = 0;
+    nonlinear_kf_opt_count_ = 0;
+    consec_non_kf_opts_ = 0;
     reset_counter_.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -189,35 +185,6 @@ void Estimator::inputLaserPoints(double t, const std::vector<Eigen::Vector3d> &r
     laser_scans_.push_back(std::move(f));
     while (laser_scans_.size() > 360)
         laser_scans_.pop_front();
-}
-
-void Estimator::inputLocalMapObservations(SplatObsFrame &&frame)
-{
-    if (!std::isfinite(frame.ts) || frame.obs.size() < 6) return;
-    std::lock_guard<std::mutex> mlk(mLocalMapBuf);
-    if (frame.anchor_epoch != active_local_map_epoch_)
-    {
-        local_map_obs_frames_.clear();
-        active_local_map_epoch_ = frame.anchor_epoch;
-    }
-    for (auto &existing : local_map_obs_frames_)
-    {
-        if (std::abs(existing.ts - frame.ts) < 0.002)
-        {
-            existing = std::move(frame);
-            return;
-        }
-    }
-    local_map_obs_frames_.push_back(std::move(frame));
-    while (local_map_obs_frames_.size() > 64)
-        local_map_obs_frames_.pop_front();
-}
-
-void Estimator::clearLocalMapObservations()
-{
-    std::lock_guard<std::mutex> mlk(mLocalMapBuf);
-    local_map_obs_frames_.clear();
-    ++active_local_map_epoch_;
 }
 
 void Estimator::setInitialBiasPrior(const Eigen::Vector3d &ba, const Eigen::Vector3d &bg)
@@ -1345,76 +1312,41 @@ void Estimator::double2vector()
 
     if (USE_IMU)
     {
-        bool global_gauge_safe = false;
-        const bool has_global_gauge = (last_local_map_factors_ >= 6);
-        if (has_global_gauge && !had_failure)
+        // Singularity-free optimal Z-axis (yaw-only) rotation aligning R0_ceres -> origin_R0_mat
+        // without ever using Euler R2ypr (which hits gimbal lock at Android upright pitch ~ -89.1 deg
+        // and previously tilted the entire world off fixed gravity G=(0,0,9.81), P0-02).
+        const Matrix3d R0_ceres = Quaterniond(
+            para_Pose[0][6], para_Pose[0][3], para_Pose[0][4], para_Pose[0][5])
+            .normalized().toRotationMatrix();
+        const Matrix3d M = origin_R0_mat * R0_ceres.transpose();
+        const double psi = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+        const double c = std::cos(psi);
+        const double s = std::sin(psi);
+        Matrix3d rot_diff = Matrix3d::Identity();
+        rot_diff(0, 0) = c;  rot_diff(0, 1) = -s;
+        rot_diff(1, 0) = s;  rot_diff(1, 1) = c;
+
+        for (int i = 0; i <= WINDOW_SIZE; i++)
         {
-            // Evaluate the global gauge jump (PersistentVioMap / Pre-Scan BA landmark anchors)
-            // at the newest active pose (where live factors directly observe the camera) rather than
-            // oldest slot 0 (which amplifies window lever arm).
-            const int nw = std::max(0, std::min(WINDOW_SIZE, frame_count));
-            const Eigen::Vector3d pn_new(para_Pose[nw][0], para_Pose[nw][1], para_Pose[nw][2]);
-            const Eigen::Quaterniond qn_new(para_Pose[nw][6], para_Pose[nw][3], para_Pose[nw][4], para_Pose[nw][5]);
-            if (pn_new.allFinite() && qn_new.coeffs().allFinite() && qn_new.norm() > 1e-6)
-            {
-                const Eigen::Matrix3d Rn_new = qn_new.normalized().toRotationMatrix();
-                const double dpn = (pn_new - Ps[nw]).norm();
-                const double dthetan = Eigen::AngleAxisd(Rs[nw].transpose() * Rn_new).angle();
-                global_gauge_safe = (dpn < 0.08 && dthetan < (6.5 * M_PI / 180.0));
-            }
-        }
 
-        if (global_gauge_safe)
-        {
-            // Global (X, Y, Z, yaw) gauge is directly observed by tightly-coupled PersistentVioMap
-            // and Pre-Scan BA landmark anchors; keep Ceres's solved world-frame poses & velocities intact!
-            for (int i = 0; i <= WINDOW_SIZE; i++)
-            {
-                Rs[i] = Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
-                Ps[i] = Vector3d(para_Pose[i][0], para_Pose[i][1], para_Pose[i][2]);
-                Vs[i] = Vector3d(para_SpeedBias[i][0], para_SpeedBias[i][1], para_SpeedBias[i][2]);
-                Bas[i] = Vector3d(para_SpeedBias[i][3], para_SpeedBias[i][4], para_SpeedBias[i][5]);
-                Bgs[i] = Vector3d(para_SpeedBias[i][6], para_SpeedBias[i][7], para_SpeedBias[i][8]);
-            }
-        }
-        else
-        {
-            // Singularity-free optimal Z-axis (yaw-only) rotation aligning R0_ceres -> origin_R0_mat
-            // without ever using Euler R2ypr (which hits gimbal lock at Android upright pitch ~ -89.1 deg
-            // and previously tilted the entire world off fixed gravity G=(0,0,9.81), P0-02).
-            const Matrix3d R0_ceres = Quaterniond(
-                para_Pose[0][6], para_Pose[0][3], para_Pose[0][4], para_Pose[0][5])
-                .normalized().toRotationMatrix();
-            const Matrix3d M = origin_R0_mat * R0_ceres.transpose();
-            const double psi = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
-            const double c = std::cos(psi);
-            const double s = std::sin(psi);
-            Matrix3d rot_diff = Matrix3d::Identity();
-            rot_diff(0, 0) = c;  rot_diff(0, 1) = -s;
-            rot_diff(1, 0) = s;  rot_diff(1, 1) = c;
+            Rs[i] = rot_diff * Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
 
-            for (int i = 0; i <= WINDOW_SIZE; i++)
-            {
+            Ps[i] = rot_diff * Vector3d(para_Pose[i][0] - para_Pose[0][0],
+                                        para_Pose[i][1] - para_Pose[0][1],
+                                        para_Pose[i][2] - para_Pose[0][2]) +
+                    origin_P0;
 
-                Rs[i] = rot_diff * Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4], para_Pose[i][5]).normalized().toRotationMatrix();
+            Vs[i] = rot_diff * Vector3d(para_SpeedBias[i][0],
+                                        para_SpeedBias[i][1],
+                                        para_SpeedBias[i][2]);
 
-                Ps[i] = rot_diff * Vector3d(para_Pose[i][0] - para_Pose[0][0],
-                                            para_Pose[i][1] - para_Pose[0][1],
-                                            para_Pose[i][2] - para_Pose[0][2]) +
-                        origin_P0;
+            Bas[i] = Vector3d(para_SpeedBias[i][3],
+                              para_SpeedBias[i][4],
+                              para_SpeedBias[i][5]);
 
-                Vs[i] = rot_diff * Vector3d(para_SpeedBias[i][0],
-                                            para_SpeedBias[i][1],
-                                            para_SpeedBias[i][2]);
-
-                Bas[i] = Vector3d(para_SpeedBias[i][3],
-                                  para_SpeedBias[i][4],
-                                  para_SpeedBias[i][5]);
-
-                Bgs[i] = Vector3d(para_SpeedBias[i][6],
-                                  para_SpeedBias[i][7],
-                                  para_SpeedBias[i][8]);
-            }
+            Bgs[i] = Vector3d(para_SpeedBias[i][6],
+                              para_SpeedBias[i][7],
+                              para_SpeedBias[i][8]);
         }
     }
     else
@@ -1840,6 +1772,40 @@ void Estimator::optimization()
     }
     const bool est_td = (ESTIMATE_TD && !(Vs[0].norm() < 0.2));
 
+    // Fast incremental local BA on discarded MARGIN_SECOND_NEW non-keyframes (~85-90% of 60 Hz
+    // frames): hold settled older keyframe poses/biases [0 .. WINDOW_SIZE-3], extrinsics, and td
+    // constant while jointly solving the active tail [WINDOW_SIZE-2 .. WINDOW_SIZE] (anchor KF +
+    // second-new + newest frame) and 100% of active tracked landmark inverse depths against all
+    // 15 frames of fixed keyframe anchors. Every MARGIN_OLD keyframe (plus at least 1 in 9
+    // stationary holds) still runs the full unconstrained 15-frame global sliding-window BA.
+    const bool fast_non_kf =
+        use_fast_lm &&
+        solver_flag == NON_LINEAR &&
+        frame_count == WINDOW_SIZE &&
+        WINDOW_SIZE >= 5 &&
+        marginalization_flag == MARGIN_SECOND_NEW &&
+        nonlinear_kf_opt_count_ >= 4 &&
+        consec_non_kf_opts_ < 8;
+    if (solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE)
+    {
+        if (marginalization_flag == MARGIN_OLD)
+        {
+            ++nonlinear_kf_opt_count_;
+            consec_non_kf_opts_ = 0;
+        }
+        else if (fast_non_kf)
+        {
+            ++consec_non_kf_opts_;
+        }
+        else
+        {
+            consec_non_kf_opts_ = 0;
+        }
+    }
+    const int freeze_before = fast_non_kf ? (WINDOW_SIZE - 2) : 0;
+    const bool eff_est_ex = fast_non_kf ? false : est_ex;
+    const bool eff_est_td = fast_non_kf ? false : est_td;
+
     struct ProblemDtorTimer {
         double *out_ms = nullptr;
         TicToc t;
@@ -1856,7 +1822,8 @@ void Estimator::optimization()
 
     if (use_fast_lm)
     {
-        fast_lm_solver_.reset(frame_count + 1, NUM_OF_CAM, USE_IMU != 0, est_ex, est_td);
+        fast_lm_solver_.reset(frame_count + 1, NUM_OF_CAM, USE_IMU != 0,
+                              eff_est_ex, eff_est_td, freeze_before);
         fast_lm_solver_.setInitialState(para_Pose, para_SpeedBias, para_Ex_Pose, para_Td[0][0]);
         fast_lm_solver_.setVisualSqrtInfo(
             ProjectionTwoFrameTwoCamFactor::sqrt_info,
@@ -1979,7 +1946,10 @@ void Estimator::optimization()
         // gentle enough (sigma = 0.35 m/s^2) for real motion to solve true MEMS bias freely (P0-01).
         const Eigen::Vector3d ba_anchor = has_bias_prior_ ? prior_ba_ : Eigen::Vector3d::Zero();
         if (use_fast_lm)
-            fast_lm_solver_.setAccelBiasPrior(ba_anchor, 0.35);
+        {
+            if (freeze_before == 0)
+                fast_lm_solver_.setAccelBiasPrior(ba_anchor, 0.35);
+        }
         else
             ceres_problem->AddResidualBlock(new AccelBiasPriorFactor(ba_anchor, 0.35), NULL, para_SpeedBias[0]);
 
@@ -1990,6 +1960,8 @@ void Estimator::optimization()
         for (int i = 0; i < frame_count; i++)
         {
             int j = i + 1;
+            if (fast_non_kf && j < freeze_before)
+                continue;
             if (!isUsableImuPreint(pre_integrations[j]))
             {
                 // Long stationary hold (>=10 s under MARGIN_SECOND_NEW) or degenerate <2-sample
@@ -2066,6 +2038,7 @@ void Estimator::optimization()
     int vis_st2_cnt = 0;
     int vis_st1_cnt = 0;
     int feature_index = -1;
+    std::vector<int> para_to_solver_feat(NUM_OF_F, -1);
     for (auto &it_per_id : f_manager.feature)
     {
         it_per_id.used_num = it_per_id.feature_per_frame.size();
@@ -2077,12 +2050,19 @@ void Estimator::optimization()
             break;
 
         int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
+        const int end_frame = imu_i + static_cast<int>(it_per_id.feature_per_frame.size()) - 1;
+        if (fast_non_kf && end_frame < freeze_before)
+            continue;
         const FeaturePerFrame &f0 = it_per_id.feature_per_frame[0];
         const Vector3d &pts_i = f0.point;
 
+        int solver_feat_idx = feature_index;
         if (use_fast_lm)
         {
-            fast_lm_solver_.beginFeature(imu_i, pts_i, f0.velocity, f0.cur_td, para_Feature[feature_index][0]);
+            solver_feat_idx = fast_lm_solver_.beginFeature(
+                imu_i, pts_i, f0.velocity, f0.cur_td,
+                para_Feature[feature_index][0], feature_index);
+            para_to_solver_feat[feature_index] = solver_feat_idx;
         }
 
         for (auto &it_per_frame : it_per_id.feature_per_frame)
@@ -2097,7 +2077,7 @@ void Estimator::optimization()
                 if (use_fast_lm)
                 {
                     fast_lm_solver_.addMonoObs(
-                        feature_index, imu_j, pts_j, it_per_frame.velocity,
+                        solver_feat_idx, imu_j, pts_j, it_per_frame.velocity,
                         it_per_frame.cur_td, sqrtInfoAniso);
                 }
                 else
@@ -2119,7 +2099,7 @@ void Estimator::optimization()
                     if (use_fast_lm)
                     {
                         fast_lm_solver_.addStereo2Obs(
-                            feature_index, imu_j, pts_j_right,
+                            solver_feat_idx, imu_j, pts_j_right,
                             it_per_frame.velocityRight, it_per_frame.cur_td);
                     }
                     else
@@ -2134,7 +2114,7 @@ void Estimator::optimization()
                 {
                     if (use_fast_lm)
                     {
-                        fast_lm_solver_.addStereo1Obs(feature_index, pts_j_right);
+                        fast_lm_solver_.addStereo1Obs(solver_feat_idx, pts_j_right);
                     }
                     else
                     {
@@ -2258,6 +2238,9 @@ void Estimator::optimization()
                 if (laser_factor_cnt >= kMaxLaserFactors)
                     break;
                 const int f_idx = cand.f_idx;
+                const int solver_f_idx = use_fast_lm ? para_to_solver_feat[f_idx] : f_idx;
+                if (solver_f_idx < 0)
+                    continue;
                 const FeaturePerId &it_per_id = *cand.feat;
 
                 const double inv_dep = para_Feature[f_idx][0];
@@ -2283,7 +2266,7 @@ void Estimator::optimization()
                             const double sigma_inv = std::max(laser_sig_min / z_l, laser_host_rel) * inv_l;
                             if (use_fast_lm)
                             {
-                                fast_lm_solver_.addLaserHostFactor(f_idx, inv_l, sigma_inv, laser_cauchy);
+                                fast_lm_solver_.addLaserHostFactor(solver_f_idx, inv_l, sigma_inv, laser_cauchy);
                             }
                             else
                             {
@@ -2317,7 +2300,7 @@ void Estimator::optimization()
                     const double sigma_z = std::max(laser_sig_min, laser_sig_rel * z_lj);
                     if (use_fast_lm)
                     {
-                        fast_lm_solver_.addLaserCrossFactor(f_idx, imu_j, z_lj, sigma_z, laser_cauchy);
+                        fast_lm_solver_.addLaserCrossFactor(solver_f_idx, imu_j, z_lj, sigma_z, laser_cauchy);
                     }
                     else
                     {
@@ -2333,135 +2316,8 @@ void Estimator::optimization()
     }
     last_laser_factors_ = laser_factor_cnt;
 
-    // Persistent full-scan local-map & Pre-Scan BA 2D-3D landmark re-observations (zero Schur
-    // dimension, non-marginalized, anchors global X/Y/Z/yaw directly inside the sliding window).
-    int local_map_factor_cnt = 0;
-    int local_map_frame_cnt = 0;
-    if (solver_flag == NON_LINEAR && USE_IMU && frame_count >= 1)
-    {
-        std::vector<SplatObsFrame> window_lm(frame_count + 1);
-        bool any_lm = false;
-        {
-            std::lock_guard<std::mutex> mlk(mLocalMapBuf);
-            if (!local_map_obs_frames_.empty())
-            {
-                const uint32_t cur_epoch = active_local_map_epoch_;
-                for (int w = 0; w <= frame_count; ++w)
-                {
-                    const double hw = Headers[w];
-                    double best_dt = 0.004;
-                    const SplatObsFrame *best = nullptr;
-                    for (const auto &lf : local_map_obs_frames_)
-                    {
-                        if (lf.anchor_epoch != cur_epoch) continue;
-                        const double dt = std::abs(lf.ts - hw);
-                        if (dt < best_dt)
-                        {
-                            best_dt = dt;
-                            best = &lf;
-                        }
-                    }
-                    if (best && best->obs.size() >= 6)
-                    {
-                        window_lm[w] = *best;
-                        any_lm = true;
-                    }
-                }
-                const double newest_ts = Headers[frame_count];
-                std::deque<SplatObsFrame> kept;
-                for (auto &lf : local_map_obs_frames_)
-                {
-                    if (lf.anchor_epoch != cur_epoch) continue;
-                    bool keep = (lf.ts > newest_ts - 0.25);
-                    if (!keep)
-                    {
-                        for (int w = 0; w <= frame_count; ++w)
-                        {
-                            if (std::abs(lf.ts - Headers[w]) < 0.004)
-                            {
-                                keep = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (keep) kept.push_back(std::move(lf));
-                }
-                local_map_obs_frames_.swap(kept);
-            }
-        }
-
-        if (any_lm)
-        {
-            ceres::LossFunction *lm_loss = nullptr;
-            constexpr int kMaxLocalPerFrame = 96;
-            constexpr int kMaxLocalTotal = 960;
-            std::vector<size_t> valid_idx;
-            std::vector<double> valid_errs;
-            valid_idx.reserve(96);
-            valid_errs.reserve(96);
-
-            for (int w = frame_count; w >= 0 && local_map_factor_cnt < kMaxLocalTotal; --w)
-            {
-                const auto &lf = window_lm[w];
-                if (lf.obs.size() < 6) continue;
-                if (!Rs[w].allFinite() || !Ps[w].allFinite() ||
-                    !ric[0].allFinite() || !tic[0].allFinite())
-                    continue;
-
-                valid_idx.clear();
-                valid_errs.clear();
-                for (size_t i = 0; i < lf.obs.size(); ++i)
-                {
-                    const auto &o = lf.obs[i];
-                    if (!o.p_w_vio.allFinite() || !o.uv_norm.allFinite()) continue;
-                    const Eigen::Vector3d pts_imu = Rs[w].transpose() * (o.p_w_vio - Ps[w]);
-                    const Eigen::Vector3d pts_cam = ric[0].transpose() * (pts_imu - tic[0]);
-                    if (!pts_cam.allFinite() || pts_cam.z() <= 0.05 || pts_cam.z() > 10.0) continue;
-                    const Eigen::Vector2d pred_uv(pts_cam.x() / pts_cam.z(), pts_cam.y() / pts_cam.z());
-                    const double err_px = (pred_uv - o.uv_norm).norm() * FOCAL_LENGTH;
-                    if (!std::isfinite(err_px) || err_px > 65.0) continue;
-                    valid_idx.push_back(i);
-                    valid_errs.push_back(err_px);
-                }
-                if (valid_idx.size() < 6) continue;
-
-                const size_t mid = valid_errs.size() / 2;
-                std::nth_element(valid_errs.begin(), valid_errs.begin() + mid, valid_errs.end());
-                const double med_err_px = valid_errs[mid];
-                if (med_err_px > 45.0) continue;
-
-                if (!use_fast_lm && !lm_loss) lm_loss = new ceres::HuberLoss(1.5);
-                // Pre-Scan Global BA locked points (source_kind == 4) are multi-view bundle-adjusted
-                // across the whole object -> tighter sub-pixel floor (1.15 px vs 1.65 px raw).
-                const double kLocalFloorPx = (lf.source_kind == 4) ? 1.15 : 1.65;
-                int added_frame = 0;
-                for (size_t idx_o : valid_idx)
-                {
-                    if (added_frame >= kMaxLocalPerFrame || local_map_factor_cnt >= kMaxLocalTotal) break;
-                    const auto &o = lf.obs[idx_o];
-                    const Eigen::Matrix2d W = SplatLandmarkReprojFactor::computeAnisotropicSqrtInfo(
-                        o.cov_xx, o.cov_xy, o.cov_yy, kLocalFloorPx, FOCAL_LENGTH);
-                    if (use_fast_lm)
-                    {
-                        fast_lm_solver_.addSplatFactor(w, o.p_w_vio, o.uv_norm, W, 1.5);
-                    }
-                    else
-                    {
-                        auto *fac = new SplatLandmarkReprojFactor(o.p_w_vio, o.uv_norm, W);
-                        ceres_problem->AddResidualBlock(fac, lm_loss, para_Pose[w], para_Ex_Pose[0]);
-                    }
-                    ++added_frame;
-                    ++local_map_factor_cnt;
-                }
-                if (added_frame > 0) ++local_map_frame_cnt;
-            }
-        }
-    }
-    last_local_map_factors_ = local_map_factor_cnt;
-    last_local_map_frames_ = local_map_frame_cnt;
-
-    ROS_DEBUG("visual measurement count: %d laser depth factors: %d local_map factors: %d (%d frames)",
-              f_m_cnt, laser_factor_cnt, local_map_factor_cnt, local_map_frame_cnt);
+    ROS_DEBUG("visual measurement count: %d laser depth factors: %d",
+              f_m_cnt, laser_factor_cnt);
     // printf("prepare for ceres: %f \n", t_prepare.toc());
 
     const double base_solver_time = (solver_time_override_sec_ > 0.0) ? solver_time_override_sec_ : SOLVER_TIME;
@@ -2477,8 +2333,8 @@ void Estimator::optimization()
     if (use_fast_lm)
     {
         FastSchurLmSolver::Options lm_opt;
-        lm_opt.max_iterations = max_iters;
-        lm_opt.max_time_sec = max_time_sec;
+        lm_opt.max_iterations = fast_non_kf ? std::min(max_iters, 5) : max_iters;
+        lm_opt.max_time_sec = fast_non_kf ? std::min(max_time_sec, 0.015) : max_time_sec;
         lm_opt.num_threads = ceres_num_threads_;
         TicToc t_solver;
         const FastSchurLmSolver::Summary sum = fast_lm_solver_.solve(lm_opt);
@@ -2492,7 +2348,7 @@ void Estimator::optimization()
         d.lin_ms = sum.lin_ms;
         d.tr_other_ms = sum.tr_other_ms;
         d.post_ms = 0.0;
-        d.feat_cnt = feature_index + 1;
+        d.feat_cnt = sum.e_blocks;
         d.mono_cnt = vis_mono_cnt;
         d.st2_cnt = vis_st2_cnt;
         d.st1_cnt = vis_st1_cnt;
@@ -2515,7 +2371,7 @@ void Estimator::optimization()
                 : static_cast<int>(ceres::FAILURE);
         d.is_margin_old = (marginalization_flag == MARGIN_OLD);
         std::snprintf(d.schur_given, sizeof(d.schur_given), "1x1");
-        std::snprintf(d.schur_used, sizeof(d.schur_used), "fastLMm");
+        std::snprintf(d.schur_used, sizeof(d.schur_used), "%s", fast_non_kf ? "fastLMl" : "fastLMm");
     }
     else
     {

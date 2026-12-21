@@ -87,6 +87,15 @@ struct CameraModel {
 
 using FeaturePacket = std::map<int, std::vector<std::pair<int, Eigen::Matrix<double, 10, 1>>>>;
 
+/// Compacted detections warped from an async `vio-npu` anchor timestamp `det_timestamp` onto the
+/// live `timestamp` frame at full 1920x1440 `stereo0` sub-pixel accuracy.
+struct WarpedDetectionsOut {
+  std::vector<float> kp_xy;
+  std::vector<float> desc;
+  std::vector<float> cov;
+  int count = 0;
+};
+
 /// SuperVINS front-end tracker:
 ///  - Spatially spaced RaCo-C / XFeat detections (min_dist px, laser-band masked)
 ///  - LightGlue NPU frame-to-frame matching (with optional KLT fallback)
@@ -105,6 +114,45 @@ public:
   const CameraModel &baseCamera() const { return base_cam_; }
   const CameraModel &activeCamera() const { return cam_; }
 
+  /// Unifies cam0 temporal PyrLK onto the stereo-rectified `stereo0` pyramid (eliminating the
+  /// redundant 3rd `mono` 1920x1440 pyramid when stereo is active). Preserved across `reset(cam)`.
+  void setRectifiedCam0(
+      int pyr_w, int pyr_h,
+      double rect_fx, double rect_fy, double rect_cx, double rect_cy,
+      const Eigen::Matrix3d &R_r0_c0,
+      int lk_win,
+      const cv::Mat &map_xy,
+      const cv::Mat &map_interp) {
+    rect_cam0_.enabled = (pyr_w >= 64 && pyr_h >= 64 && rect_fx > 10.0 && rect_fy > 10.0 && R_r0_c0.allFinite());
+    rect_cam0_.pyr_w = pyr_w;
+    rect_cam0_.pyr_h = pyr_h;
+    rect_cam0_.rect_fx = rect_fx;
+    rect_cam0_.rect_fy = rect_fy;
+    rect_cam0_.rect_cx = rect_cx;
+    rect_cam0_.rect_cy = rect_cy;
+    rect_cam0_.R_r0_c0 = R_r0_c0;
+    rect_cam0_.R_c0_r0 = R_r0_c0.transpose();
+    rect_cam0_.lk_win = std::max(15, lk_win);
+    rect_cam0_.map_xy = map_xy;
+    rect_cam0_.map_interp = map_interp;
+    prev_pyr_.clear();
+    saved_det_pyr_.clear();
+    saved_det_ts_ = -1.0;
+  }
+  void clearRectifiedCam0() {
+    rect_cam0_ = RectCam0Config{};
+    prev_pyr_.clear();
+    saved_det_pyr_.clear();
+    saved_det_ts_ = -1.0;
+  }
+  bool hasRectifiedCam0() const { return rect_cam0_.enabled; }
+
+  /// Marks the camera timestamp whose `stereo0` pyramid slab should be retained (zero-copy shallow
+  /// ref) so async `vio-npu` detections (`RaCo` + `XFeatDesc`) can be forward-tracked to `T_cur`.
+  void markDetAnchorTimestamp(double anchor_ts) {
+    det_anchor_ts_.store(anchor_ts, std::memory_order_release);
+  }
+
   /// Process one camera frame and emit SuperVINS feature observations with normalized velocities
   /// and optional 2x2 spatial covariances [sxx, sxy, syy] in canonical 640x480 px^2.
   /// `gray` may be 960x720 (native high-res PyrLK refinement) or 640x480; keypoints are mapped
@@ -120,7 +168,13 @@ public:
       const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr = {},
       const Eigen::Vector3d *omega_cam0 = nullptr,
       const Eigen::Vector3d *vel_cam0 = nullptr,
-      double med_depth_m = 0.45);
+      double med_depth_m = 0.45,
+      const Eigen::Matrix3d *dR_cam0_from_prev = nullptr,
+      const Eigen::Vector3d *dt_cam0_from_prev = nullptr,
+      double det_timestamp = -1.0,
+      const Eigen::Matrix3d *dR_cur_from_det = nullptr,
+      const Eigen::Vector3d *dt_cur_from_det = nullptr,
+      WarpedDetectionsOut *warped_det_out = nullptr);
 
   int lastTrackedCount() const { return last_tracked_; }
   int lastTotalCount() const { return last_total_; }
@@ -140,6 +194,21 @@ private:
     return sum / static_cast<float>(inlier_rate_hist_.size());
   }
 
+  struct RectCam0Config {
+    bool enabled = false;
+    int pyr_w = 0;
+    int pyr_h = 0;
+    double rect_fx = 0.0;
+    double rect_fy = 0.0;
+    double rect_cx = 0.0;
+    double rect_cy = 0.0;
+    Eigen::Matrix3d R_r0_c0 = Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d R_c0_r0 = Eigen::Matrix3d::Identity();
+    int lk_win = 21;
+    cv::Mat map_xy;
+    cv::Mat map_interp;
+  } rect_cam0_;
+
   CameraModel base_cam_;
   CameraModel cam_;
   cv::Size prev_size_{0, 0};
@@ -147,6 +216,14 @@ private:
   int prev_pyr_max_level_ = 0;
   int prev_pyr_win_ = 0;
   double prev_ts_ = -1.0;
+
+  // Retained single pyramid slab for the in-flight async `vio-npu` detection frame (`T_det`).
+  std::atomic<double> det_anchor_ts_{-1.0};
+  cv::Size saved_det_size_{0, 0};
+  std::vector<cv::Mat> saved_det_pyr_;
+  int saved_det_max_level_ = 0;
+  int saved_det_win_ = 0;
+  double saved_det_ts_ = -1.0;
   int next_id_ = 1;
   std::deque<float> inlier_rate_hist_;
   static constexpr size_t kInlierHistWindow = 15;

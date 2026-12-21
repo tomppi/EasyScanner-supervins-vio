@@ -120,6 +120,15 @@ class UsbLaserSwitch(
     val isLaserOn: Boolean get() = state == State.ON
     val isAttached: Boolean get() = state != State.DISCONNECTED
 
+    /** True when a supported USB-serial Arduino laser controller is currently enumerated on USB-OTG. */
+    fun hasSupportedUsbDevice(): Boolean {
+        if (closed.get()) return false
+        val mgr = usbManager ?: return false
+        return runCatching {
+            mgr.deviceList.values.any { identifyChip(it) != null }
+        }.getOrDefault(false)
+    }
+
     fun register() {
         if (closed.get() || receiverRegistered) return
         val filter = IntentFilter().apply {
@@ -613,5 +622,16 @@ class UsbLaserSwitch(
          */
         fun shouldAutoPauseLaserSearch(autoPauseEnabled: Boolean, state: State?): Boolean =
             autoPauseEnabled && state != null && state != State.DISCONNECTED && state != State.ON
+
+        /**
+         * Unified laser-off guard: suppresses live GPU/CPU laser stripe extraction whenever either
+         * the software `laser_enabled` switch is OFF (including when no USB switch is plugged in)
+         * or an attached USB laser switch is currently not `ON` with auto-pause enabled.
+         */
+        fun shouldSuppressLaserDetection(
+            laserEnabled: Boolean,
+            autoPauseUsbSearch: Boolean,
+            usbState: State?,
+        ): Boolean = !laserEnabled || shouldAutoPauseLaserSearch(autoPauseUsbSearch, usbState)
     }
 }

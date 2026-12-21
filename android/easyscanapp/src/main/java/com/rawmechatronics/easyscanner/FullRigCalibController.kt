@@ -125,6 +125,14 @@ class FullRigCalibController(
     private val stillImu = ArrayList<CalibSolver.Imu>(12000)
     private val motionGyro = ArrayList<ImuVec>(12000)
     private val motionAccel = ArrayList<ImuVec>(12000)
+    // Stationary / low-gyro 3-axis accel means from Step 1 (flat phone) & Step 2 (half-ball dome
+    // tilts) so Step 3 pins accelerometer bias ba directly onto the 9.81 m/s^2 gravity sphere.
+    private var stillAccelMean3: DoubleArray? = null
+    private val stereoStillAccels = ArrayList<DoubleArray>(64)
+    private val stereoAccelWinX = DoubleArray(16)
+    private val stereoAccelWinY = DoubleArray(16)
+    private val stereoAccelWinZ = DoubleArray(16)
+    private var stereoAccelWinCount = 0
     @Volatile private var imuStartNs: Long = 0L
     @Volatile private var imuElapsedSec: Double = 0.0
     @Volatile private var imuStillOk: Boolean = true
@@ -258,6 +266,57 @@ class FullRigCalibController(
                         synchronized(imuLock) {
                             stillImu.add(CalibSolver.Imu('a', tsSec, x, y, z))
                         }
+                    } else if (ph == Phase.STEREO_COLLECTING) {
+                        // Collect diverse low-gyro gravity samples across all dome tilts (~35 ms avg).
+                        if (liveGyroRadS < 0.20) {
+                            synchronized(imuLock) {
+                                if (stereoStillAccels.size < 48) {
+                                    stereoAccelWinX[stereoAccelWinCount] = x
+                                    stereoAccelWinY[stereoAccelWinCount] = y
+                                    stereoAccelWinZ[stereoAccelWinCount] = z
+                                    stereoAccelWinCount++
+                                    if (stereoAccelWinCount >= 16) {
+                                        var mx = 0.0; var my = 0.0; var mz = 0.0
+                                        for (k in 0 until 16) {
+                                            mx += stereoAccelWinX[k]
+                                            my += stereoAccelWinY[k]
+                                            mz += stereoAccelWinZ[k]
+                                        }
+                                        mx /= 16.0; my /= 16.0; mz /= 16.0
+                                        var v2 = 0.0
+                                        for (k in 0 until 16) {
+                                            val dx = stereoAccelWinX[k] - mx
+                                            val dy = stereoAccelWinY[k] - my
+                                            val dz = stereoAccelWinZ[k] - mz
+                                            v2 += dx * dx + dy * dy + dz * dz
+                                        }
+                                        stereoAccelWinCount = 0
+                                        val std = sqrt(v2 / 16.0)
+                                        val nrm = sqrt(mx * mx + my * my + mz * mz)
+                                        if (std < 0.14 && nrm in 8.5..11.2) {
+                                            val ux = mx / nrm; val uy = my / nrm; val uz = mz / nrm
+                                            // Keep directions >= 5 deg apart across the dome.
+                                            var distinct = true
+                                            for (prev in stereoStillAccels) {
+                                                val pn = sqrt(prev[0] * prev[0] + prev[1] * prev[1] + prev[2] * prev[2])
+                                                if (pn > 1e-6) {
+                                                    val dot = (prev[0] * ux + prev[1] * uy + prev[2] * uz) / pn
+                                                    if (dot > 0.9962) { // cos(5 deg)
+                                                        distinct = false
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                            if (distinct) {
+                                                stereoStillAccels.add(doubleArrayOf(mx, my, mz))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            synchronized(imuLock) { stereoAccelWinCount = 0 }
+                        }
                     } else if (ph == Phase.MOTION_RECORDING) {
                         val n = sqrt(x * x + y * y + z * z)
                         excAccelVar += abs(n - lastAccelNorm) * 0.015
@@ -303,13 +362,14 @@ class FullRigCalibController(
                         preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
                         preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                         filesDir = context.filesDir,
+                        userBaselineOverrideMm = st.stereoBaselineOverrideMm,
                     )
                     if (rig != null) {
                         if (resolvedWideId == null) resolvedWideId = rig.logicalCameraId
                         if (resolvedUwId == null) resolvedUwId = rig.uwPhysicalId
                         if (resolvedPairKey == null) resolvedPairKey = rig.pairKey
-                        if (resolvedFixedBaselineM <= 0.0 && rig.hasFactoryBaseline) {
-                            resolvedFixedBaselineM = rig.factoryBaselineMeters
+                        if (resolvedFixedBaselineM <= 0.0 && rig.hasProtectedBaseline) {
+                            resolvedFixedBaselineM = rig.protectedBaselineMeters
                         }
                     }
                 }
@@ -326,6 +386,11 @@ class FullRigCalibController(
         this.fixedBaselineMeters = if (hasStereo) resolvedFixedBaselineM else 0.0
         uwMeanLuma = -1
         imuNoise = null
+        synchronized(imuLock) {
+            stillAccelMean3 = null
+            stereoStillAccels.clear()
+            stereoAccelWinCount = 0
+        }
         solvedWide = null
         solvedUw = null
         solvedStereo = null
@@ -399,6 +464,20 @@ class FullRigCalibController(
                 return@execute
             }
             val n = CalibSolver.estimateNoise(sorted)
+            // Compute trimmed stationary 3-axis accelerometer mean (skip first/last 0.5 s tap jitter).
+            val tFirst = sorted.first().ts + 0.5
+            val tLast = sorted.last().ts - 0.5
+            var axS = 0.0; var ayS = 0.0; var azS = 0.0; var aCnt = 0
+            for (s in sorted) {
+                if (s.type == 'a' && s.ts in tFirst..tLast) {
+                    axS += s.x; ayS += s.y; azS += s.z; aCnt++
+                }
+            }
+            val meanStillA = if (aCnt >= 100) {
+                val mx = axS / aCnt; val my = ayS / aCnt; val mz = azS / aCnt
+                val nrm = sqrt(mx * mx + my * my + mz * mz)
+                if (nrm in 8.5..11.2) doubleArrayOf(mx, my, mz) else null
+            } else null
             val valid = stillOk && n.accelNd.isFinite() && n.gyroNd.isFinite() &&
                 n.accelNd in 1e-4..0.15 && n.gyroNd in 3e-5..0.02 && n.rateHz in 50.0..2000.0
             main.post {
@@ -412,6 +491,7 @@ class FullRigCalibController(
                     phase = Phase.IMU_WAIT
                     onStateChanged()
                 } else {
+                    synchronized(imuLock) { stillAccelMean3 = meanStillA }
                     imuNoise = RigCalibrationWriter.ImuNoiseResult(
                         accelNd = n.accelNd,
                         gyroNd = n.gyroNd,
@@ -446,6 +526,10 @@ class FullRigCalibController(
     fun startStereoCollecting() {
         if (phase != Phase.STEREO_WAIT && phase != Phase.STEREO_COLLECTING) return
         withNativeHandleRead(Unit) { h -> NativeLib.nativeRigCalibClear(h, true, false) }
+        synchronized(imuLock) {
+            stereoStillAccels.clear()
+            stereoAccelWinCount = 0
+        }
         stereoPairs = 0; wideViews = 0; uwViews = 0
         lastRecordedUwTsNs = Long.MIN_VALUE
         liveGyroRadS = 0.0
@@ -535,15 +619,19 @@ class FullRigCalibController(
         }
         val reasonTail = if (step2Reasons.isNotEmpty()) " · ${step2Reasons.first()}" else ""
         val summary = if (uw != null && stereo != null) {
-            String.format(
-                Locale.US,
-                "$prefix Wide %s (%.2fpx) · UW %s (%.2fpx) · Stereo %s (%.2fpx, %.1fmm)$reasonTail",
-                wideA.grade.label, wide.rmsPx,
-                uwA?.grade?.label ?: "-", uw.rmsPx,
-                stereoA?.grade?.label ?: "-", stereo.rmsPx, stereo.baselineMeters * 1000.0,
+            formatStep2Summary(
+                prefix = prefix,
+                wideGrade = wideA.grade.label,
+                wideRmsPx = wide.rmsPx,
+                uwGrade = uwA?.grade?.label ?: "-",
+                uwRmsPx = uw.rmsPx,
+                stereoGrade = stereoA?.grade?.label ?: "-",
+                stereoRmsPx = stereo.rmsPx,
+                baselineMm = stereo.baselineMeters * 1000.0,
+                reasonTail = reasonTail,
             )
         } else {
-            String.format(Locale.US, "$prefix Wide K %s · RMS %.2f px$reasonTail", wideA.grade.label, wide.rmsPx)
+            String.format(Locale.US, "%s Wide K %s · RMS %.2f px%s", prefix, wideA.grade.label, wide.rmsPx, reasonTail)
         }
         enterMotionWait(summary)
     }
@@ -605,9 +693,22 @@ class FullRigCalibController(
 
         val gyros: List<ImuVec>
         val accels: List<ImuVec>
+        val staticAccelsFlat: DoubleArray?
         synchronized(imuLock) {
             gyros = motionGyro.toList()
             accels = motionAccel.toList()
+            val list = ArrayList<DoubleArray>(1 + stereoStillAccels.size)
+            stillAccelMean3?.let { list.add(it.copyOf()) }
+            for (v in stereoStillAccels) list.add(v.copyOf())
+            staticAccelsFlat = if (list.isNotEmpty()) {
+                DoubleArray(list.size * 3).also { dst ->
+                    for (i in list.indices) {
+                        dst[i * 3] = list[i][0]
+                        dst[i * 3 + 1] = list[i][1]
+                        dst[i * 3 + 2] = list[i][2]
+                    }
+                }
+            } else null
         }
         val bg0 = imuNoise?.bg0
 
@@ -624,7 +725,7 @@ class FullRigCalibController(
             }
             val jsonStr = withNativeHandleRead("{\"ok\":false,\"error\":\"Calibration cancelled\"}") { h ->
                 try {
-                    NativeLib.nativeRigCalibSolveCamImu(h, paired, count, bg0)
+                    NativeLib.nativeRigCalibSolveCamImuWithStaticAccel(h, paired, count, bg0, staticAccelsFlat)
                 } catch (t: Throwable) {
                     "{\"ok\":false,\"error\":\"${t.message}\"}"
                 }
@@ -1057,7 +1158,15 @@ class FullRigCalibController(
             priority = Thread.MAX_PRIORITY
             start()
             imuThread = this
-            imuHandler = Handler(looper)
+            val hInit = Handler(looper)
+            imuHandler = hInit
+            hInit.post {
+                runCatching {
+                    if (NativeLib.hasSuperVins) {
+                        NativeLib.nativePinCurrentThreadToLittle("es-rig-imu", 0)
+                    }
+                }
+            }
         }
         val h = imuHandler ?: Handler(thr.looper).also { imuHandler = it }
         val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER_UNCALIBRATED)
@@ -1188,5 +1297,26 @@ class FullRigCalibController(
         private const val TARGET_AXIS_EXC_RAD = 6.0
         private const val TARGET_MOTION_EXC = 5.0
         private const val MAX_OVERLAY_CORNERS = 64
+
+        /** Formats Step-2 stereo summary safely even when [reasonTail] contains `%` (e.g. "coverage 52% — ..."). */
+        internal fun formatStep2Summary(
+            prefix: String,
+            wideGrade: String,
+            wideRmsPx: Double,
+            uwGrade: String,
+            uwRmsPx: Double,
+            stereoGrade: String,
+            stereoRmsPx: Double,
+            baselineMm: Double,
+            reasonTail: String,
+        ): String = String.format(
+            Locale.US,
+            "%s Wide %s (%.2fpx) · UW %s (%.2fpx) · Stereo %s (%.2fpx, %.2fmm)%s",
+            prefix,
+            wideGrade, wideRmsPx,
+            uwGrade, uwRmsPx,
+            stereoGrade, stereoRmsPx, baselineMm,
+            reasonTail,
+        )
     }
 }

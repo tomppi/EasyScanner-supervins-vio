@@ -243,10 +243,9 @@ void l2NormalizeXFeatGrid(float* dst, const float* src) {
 
 void sampleXFeatBicubic64(const float* descNhwc, float x, float y, float* out) {
   constexpr int kW = 640, kH = 480, kDW = 80, kDH = 60, kDim = 64;
-  const float gx = 2.0f * x / float(kW - 1) - 1.0f;
-  const float gy = 2.0f * y / float(kH - 1) - 1.0f;
-  const float fx = (gx + 1.0f) * 0.5f * kDW - 0.5f;
-  const float fy = (gy + 1.0f) * 0.5f * kDH - 0.5f;
+  // Exact align_corners=False pixel-center mapping matching RaCo/ALIKED kp640 coordinates.
+  const float fx = (x + 0.5f) * (float(kDW) / float(kW)) - 0.5f;
+  const float fy = (y + 0.5f) * (float(kDH) / float(kH)) - 0.5f;
   const int ix = (int)std::floor(fx);
   const int iy = (int)std::floor(fy);
   const float tx = fx - float(ix);
@@ -521,13 +520,19 @@ struct OfflineRacoAlikedLg::Impl {
     return diagSum > offSum + 1.0;
   }
 
+  enum class SlotPrecision {
+    kGpuFp32First,      // Full FP32 on Adreno GPU (RaCo keypoints & ALIKED descriptors) -> HTP-FP16 -> GPU-FP16 -> CPU
+    kHtpFp16ThenGpuFp32,// Mixed FP32/FP16: Hexagon NPU FP16 (LightGlue+, 4.7x faster, 100% match parity) -> GPU-FP32 -> CPU
+    kGpuFp16First,      // Fast FP16 mode (Pre-Scan BA, untouched) -> HTP-FP16 -> CPU
+  };
+
   template <typename BindFn, typename SanityFn>
   bool initSlotCascade(
       TflSlot& slot,
       const std::string& modelPath,
       const char* tag,
       const char* cacheToken,
-      bool preferGpuFp32,
+      SlotPrecision precision,
       BindFn&& bindFn,
       SanityFn&& sanityFn) {
     slot.destroyAll();
@@ -630,14 +635,24 @@ struct OfflineRacoAlikedLg::Impl {
     };
 
     bool ok = false;
-    if (preferGpuFp32) {
-      // Post-Scan Global BA: full FP32 compute on Adreno GPU first, with HTP/GPU-FP16/CPU fallbacks.
-      ok = tryGpuFp32();
-      if (!ok) ok = tryHtpFp16();
-      if (!ok) ok = tryGpuFp16();
-    } else {
-      ok = tryGpuFp16();
-      if (!ok) ok = tryHtpFp16();
+    switch (precision) {
+      case SlotPrecision::kGpuFp32First:
+        // Post-Scan Global BA extractors (RaCo, ALIKED): full FP32 on Adreno GPU first.
+        ok = tryGpuFp32();
+        if (!ok) ok = tryHtpFp16();
+        if (!ok) ok = tryGpuFp16();
+        break;
+      case SlotPrecision::kHtpFp16ThenGpuFp32:
+        // Post-Scan Global BA matcher (LightGlue+): Hexagon NPU FP16 first (181 ms vs 845 ms GPU-FP32,
+        // 720/720 exact match parity vs CPU-FP32), falling back directly to GPU-FP32 / CPU-FP32
+        // (skipping GPU-FP16/GPU-HYBRID which add noise on Adreno).
+        ok = tryHtpFp16();
+        if (!ok) ok = tryGpuFp32();
+        break;
+      case SlotPrecision::kGpuFp16First:
+        ok = tryGpuFp16();
+        if (!ok) ok = tryHtpFp16();
+        break;
     }
 
     if (!ok) {
@@ -732,8 +747,8 @@ struct OfflineRacoAlikedLg::Impl {
     }
     if (loadedModeKnown && loadedPreferGpuFp32 != preferGpuFp32) {
       OFFLINE_LOG("Switching offline BA delegate preference: %s -> %s",
-                  loadedPreferGpuFp32 ? "QNN-GPU-FP32" : "QNN-GPU-FP16",
-                  preferGpuFp32 ? "QNN-GPU-FP32" : "QNN-GPU-FP16");
+                  loadedPreferGpuFp32 ? "FP32+HTP-FP16(mixed)" : "QNN-GPU-FP16",
+                  preferGpuFp32 ? "FP32+HTP-FP16(mixed)" : "QNN-GPU-FP16");
       raco.destroyAll();
       aliked.destroyAll();
       lg.destroyAll();
@@ -743,23 +758,30 @@ struct OfflineRacoAlikedLg::Impl {
       lg_out_sim = nullptr; lg_out_z01 = nullptr;
       loadedModeKnown = false;
     }
-    // Post-Scan Global BA (`preferGpuFp32=true`) runs ALL THREE models in full FP32 on Adreno GPU
-    // (`QNN-GPU-FP32`, 1 partition each; verified exact parity vs CPU FP32: RaCo score_mae=3.8e-6,
-    // ALIKED cos_min=1.000000, LightGlue+ sim_mae=6.4e-5) with HTP/GPU-FP16/CPU-FP32 fallbacks.
+    // Post-Scan Global BA (`preferGpuFp32=true`) uses verified mixed FP32 + NPU-FP16 precision:
+    //  - RaCo & ALIKED on Adreno `QNN-GPU-FP32` (score_mae=4.0e-6, ALIKED cos_min=0.999999 vs CPU-FP32)
+    //  - LightGlue+ on Hexagon `QNN-HTP-FP16` (181 ms vs 845 ms GPU-FP32 = 4.7x faster, 720/720
+    //    exact match parity vs CPU-FP32, with QNN-GPU-FP32 -> CPU-FP32 fallback).
+    const SlotPrecision extPrec = preferGpuFp32 ? SlotPrecision::kGpuFp32First : SlotPrecision::kGpuFp16First;
+    const SlotPrecision lgPrec = preferGpuFp32 ? SlotPrecision::kHtpFp16ThenGpuFp32 : SlotPrecision::kGpuFp16First;
     const bool okR = raco.ready || initSlotCascade(
-        raco, racoPath, "RaCo-Offline", "offline_raco_896_fp16_v2", preferGpuFp32,
+        raco, racoPath, "RaCo-Offline", "offline_raco_896_fp16_v2", extPrec,
         [this](TfLiteInterpreter* itp) { return bindRaCo(itp); },
         [this]() { return sanityRaCo(); });
     if (!okR) return false;
 
     const bool okA = aliked.ready || initSlotCascade(
-        aliked, alikedPath, "ALIKED-Offline", "offline_aliked_896_fp16_v3", preferGpuFp32,
+        aliked, alikedPath, "ALIKED-Offline", "offline_aliked_896_fp16_v3", extPrec,
         [this](TfLiteInterpreter* itp) { return bindAliked(itp); },
         [this]() { return sanityAliked(); });
-    if (!okA) return false;
+    if (!okA) {
+      raco.destroyAll();
+      raco_in = nullptr; raco_out = nullptr;
+      return false;
+    }
 
     const bool okL = lg.ready || initSlotCascade(
-        lg, lgPath, "LightGlue+-Offline", "offline_lgplus_fp16_v1", preferGpuFp32,
+        lg, lgPath, "LightGlue+-Offline", "offline_lgplus_fp16_v1", lgPrec,
         [this](TfLiteInterpreter* itp) { return bindLg(itp); },
         [this]() { return sanityLg(); });
     if (okR && okA && okL) {
@@ -767,6 +789,13 @@ struct OfflineRacoAlikedLg::Impl {
       loadedPreferGpuFp32 = preferGpuFp32;
       return true;
     }
+    raco.destroyAll();
+    aliked.destroyAll();
+    lg.destroyAll();
+    raco_in = nullptr; raco_out = nullptr;
+    ak_in_img = nullptr; ak_in_kpts = nullptr; ak_out_desc = nullptr;
+    lg_in_desc = nullptr; lg_in_rope = nullptr; lg_in_mask = nullptr;
+    lg_out_sim = nullptr; lg_out_z01 = nullptr;
     return false;
   }
 };
@@ -995,7 +1024,9 @@ int OfflineRacoAlikedLg::matchLightGluePlus(
     int n1,
     int* outPairs,
     int maxPairs,
-    float scoreThresh) {
+    float scoreThresh,
+    int imgW,
+    int imgH) {
   if (!kp0_640 || !desc0_128 || !kp1_640 || !desc1_128 || !outPairs ||
       n0 <= 0 || n1 <= 0 || maxPairs <= 0) {
     return 0;
@@ -1015,10 +1046,11 @@ int OfflineRacoAlikedLg::matchLightGluePlus(
   std::memcpy(impl_->lg_desc01_buf.data(), desc0_128, (size_t)m0 * kAlikedDescDim * sizeof(float));
   std::memcpy(impl_->lg_desc01_buf.data() + (size_t)K * kAlikedDescDim, desc1_128, (size_t)m1 * kAlikedDescDim * sizeof(float));
 
-  constexpr float kHalfW = float(kImgW) * 0.5f;
-  constexpr float kHalfH = float(kImgH) * 0.5f;
-  constexpr float kScale = float(kImgW > kImgH ? kImgW : kImgH) * 0.5f;
-  constexpr float kInvScale = 1.0f / kScale;
+  const int effW = (imgW >= 64) ? imgW : kImgW;
+  const int effH = (imgH >= 64) ? imgH : kImgH;
+  const float halfW = float(effW) * 0.5f;
+  const float halfH = float(effH) * 0.5f;
+  const float invScale = 1.0f / (float(effW > effH ? effW : effH) * 0.5f);
 
   auto fillRope = [&](int slot, const float* kp, int m) {
     float* cOut = impl_->lg_rope01_buf.data() + (size_t)(slot * 2 + 0) * K * 64;
@@ -1027,8 +1059,8 @@ int OfflineRacoAlikedLg::matchLightGluePlus(
     for (int i = 0; i < m; ++i) {
       mOut[i] = 0.0f;
       // Exact match to RaCo (+0.5) + LightGlue normalize_keypoints
-      const float nx = (kp[i * 2 + 0] + 0.5f - kHalfW) * kInvScale;
-      const float ny = (kp[i * 2 + 1] + 0.5f - kHalfH) * kInvScale;
+      const float nx = (kp[i * 2 + 0] + 0.5f - halfW) * invScale;
+      const float ny = (kp[i * 2 + 1] + 0.5f - halfH) * invScale;
       float* ci = cOut + (size_t)i * 64;
       float* si = sOut + (size_t)i * 64;
       for (int r = 0; r < kOfflineLgPosHalf; ++r) {

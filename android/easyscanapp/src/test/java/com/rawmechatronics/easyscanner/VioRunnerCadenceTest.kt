@@ -478,4 +478,231 @@ class VioRunnerCadenceTest {
             )
         }
     }
+
+    @Test
+    fun simulated60HzVioInterleavedNpuAndKltLocksExact60Hz() {
+        assertEquals(30, AppSettings.normalizeVioTargetHz(30))
+        assertEquals(60, AppSettings.normalizeVioTargetHz(60))
+        assertEquals(VioRunner.VISUAL_FRAME_MIN_DT_SEC, VioRunner.minVisualDtForHz(30), 1e-12)
+        assertEquals(VioRunner.VISUAL_FRAME_MIN_DT_60HZ_SEC, VioRunner.minVisualDtForHz(60), 1e-12)
+
+        // Simulate 3.0 s of 60 Hz camera ticks (180 frames, dt = 16.6667 ms) where:
+        //  - Full NPU RaCo+LighterGlue frames take 26.0 ms (overlapping into the next tick by 9.3 ms)
+        //  - Up to 2 interleaved 1920x1440 Gyro/3D-seeded PyrLK + Stereo PyrLK + PoseLib + Ceres frames take 4.0 ms
+        // With 1-slot pending rescue + 1:2 NPU/KLT interleaving, all 180 camera frames in 3.0 s
+        // process cleanly (60 NPU + 120 KLT = 60.0 Hz)!
+        val tickSec = 1.0 / 60.0
+        val minDt60 = VioRunner.minVisualDtForHz(60)
+        var lastDispatch = -1.0
+        var lastNpuTs = -1.0
+        var kltStreak = 0
+        var busyUntil = 0.0
+        var pendingTs = -1.0
+        var pendingEnq = -1.0
+        var npuFrames = 0
+        var kltFrames = 0
+
+        assertEquals(200, VioRunner.DEFAULT_VIO_MAX_FEATURES)
+        assertEquals(200, VioRunner.DEFAULT_VIO_MAX_TRACKS)
+        assertEquals(2, VioRunner.MAX_INTERLEAVED_KLT_FRAMES_60HZ)
+        assertEquals(75, VioRunner.minTracksFor60HzKlt(200))
+        assertEquals(45, VioRunner.minTracksFor60HzKlt(120))
+
+        fun processFrame(ts: Double, startWall: Double): Double {
+            val useKlt = VioRunner.shouldUseInterleavedKltFrame(
+                targetHz = 60,
+                isInitialized = true,
+                prevTrackedCount = 150,
+                lastNpuTsSec = lastNpuTs,
+                candidateTsSec = ts,
+                nearLoopSnapshot = false,
+                kltSinceLastNpu = kltStreak,
+            )
+            return if (useKlt) {
+                kltFrames++
+                kltStreak++
+                startWall + 0.004
+            } else {
+                npuFrames++
+                lastNpuTs = ts
+                kltStreak = 0
+                startWall + 0.026
+            }
+        }
+
+        for (k in 0 until 180) {
+            val now = k * tickSec
+            if (pendingTs >= 0.0 && busyUntil <= now) {
+                val ageMs = (busyUntil - pendingEnq) * 1000.0
+                val pTs = pendingTs
+                pendingTs = -1.0
+                if (VioRunner.shouldRescuePendingPair(lastDispatch, pTs, ageMs, targetHz = 60)) {
+                    lastDispatch = pTs
+                    busyUntil = processFrame(pTs, busyUntil)
+                }
+            }
+            val due = lastDispatch < 0.0 || (now - lastDispatch) >= minDt60
+            if (!due) continue
+            if (now >= busyUntil) {
+                lastDispatch = now
+                busyUntil = processFrame(now, now)
+            } else if (now > pendingTs) {
+                pendingTs = now
+                pendingEnq = now
+            }
+        }
+        // Drain trailing rescued tick finishing right after k=179
+        if (pendingTs >= 0.0) {
+            val ageMs = (busyUntil - pendingEnq) * 1000.0
+            if (VioRunner.shouldRescuePendingPair(lastDispatch, pendingTs, ageMs, targetHz = 60)) {
+                lastDispatch = pendingTs
+                busyUntil = processFrame(pendingTs, busyUntil)
+            }
+        }
+
+        assertEquals("Expected exact 180 frames (60.0 Hz over 3.0 s)", 180, npuFrames + kltFrames)
+        assertEquals("Expected 60 full NPU anchor frames (20.0 Hz)", 60, npuFrames)
+        assertEquals("Expected 120 interleaved 1920x1440 KLT+Stereo+Ceres frames (40.0 Hz)", 120, kltFrames)
+
+        // Also simulate measured Fold5 1920x1440 timings (46.0 ms full NPU + 11.0 ms KLT) over 3.0 s:
+        // must achieve ~44-45 Hz with exact 1:2 NPU:KLT alternation (vs 18 Hz without KLT).
+        run {
+            var fLastDispatch = -1.0
+            var fLastNpuTs = -1.0
+            var fKltStreak = 0
+            var fBusyUntil = 0.0
+            var fPendingTs = -1.0
+            var fPendingEnq = -1.0
+            var fNpu = 0
+            var fKlt = 0
+            fun runFold5Frame(ts: Double, startWall: Double): Double {
+                val useKlt = VioRunner.shouldUseInterleavedKltFrame(
+                    targetHz = 60,
+                    isInitialized = true,
+                    prevTrackedCount = 115,
+                    lastNpuTsSec = fLastNpuTs,
+                    candidateTsSec = ts,
+                    nearLoopSnapshot = false,
+                    kltSinceLastNpu = fKltStreak,
+                )
+                return if (useKlt) {
+                    fKlt++
+                    fKltStreak++
+                    startWall + 0.011
+                } else {
+                    fNpu++
+                    fLastNpuTs = ts
+                    fKltStreak = 0
+                    startWall + 0.046
+                }
+            }
+            for (k in 0 until 180) {
+                val now = k * tickSec
+                while (fPendingTs >= 0.0 && fBusyUntil <= now) {
+                    val ageMs = (fBusyUntil - fPendingEnq) * 1000.0
+                    val pTs = fPendingTs
+                    fPendingTs = -1.0
+                    if (VioRunner.shouldRescuePendingPair(fLastDispatch, pTs, ageMs, targetHz = 60)) {
+                        fLastDispatch = pTs
+                        fBusyUntil = runFold5Frame(pTs, fBusyUntil)
+                    }
+                }
+                val due = fLastDispatch < 0.0 || (now - fLastDispatch) >= minDt60
+                if (!due) continue
+                if (now >= fBusyUntil) {
+                    fLastDispatch = now
+                    fBusyUntil = runFold5Frame(now, now)
+                } else if (now > fPendingTs) {
+                    fPendingTs = now
+                    fPendingEnq = now
+                }
+            }
+            val totalFold5 = fNpu + fKlt
+            assertTrue("Expected >= 124 VIO frames (~41+ Hz) in 3.0 s on 46ms/11ms Fold5 profile, got $totalFold5 ($fNpu NPU + $fKlt KLT)", totalFold5 >= 124)
+            assertTrue("Expected ~2 KLT frames per NPU cycle ($fNpu NPU vs $fKlt KLT)", kotlin.math.abs(fNpu * 2 - fKlt) <= 2)
+        }
+
+        // Guardrails: cap at 2 KLT frames, >145 ms stale gap, uninitialized, low tracks (<75), near loop KF (allows 1 fast KLT then forces NPU), or 30 Hz mode force NPU:
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.050, false, kltSinceLastNpu = 0))
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.100, false, kltSinceLastNpu = 1))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.117, false, kltSinceLastNpu = 2))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.160, false, kltSinceLastNpu = 0))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, false, 150, 1.000, 1.0167, false))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 50, 1.000, 1.0167, false))
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.0167, true, kltSinceLastNpu = 0))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.067, true, kltSinceLastNpu = 1))
+        // And 30 Hz mode NEVER skips NPU:
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.0167, false))
+    }
+
+    @Test
+    fun `async vio-npu pipeline sustains 55 to 60 Hz with strictly monotonic anchor alignment`() {
+        val tickSec = 1.0 / 60.0
+        val minDt60 = VioRunner.minVisualDtForHz(60)
+        var lastDispatch = -1.0
+        var visBusyUntil = 0.0
+        var npuBusyUntil = 0.0
+        var npuInFlightDetTs = -1.0
+        var readyDetTs = -1.0
+        var lastNpuConsumeTs = 0.0
+        var lastNpuLaunchTs = -1.0
+        var asyncNpuConsumed = 0
+        var kltTracked = 0
+
+        for (k in 1..180) {
+            val now = k * tickSec
+            if (npuInFlightDetTs > 0.0 && now >= npuBusyUntil) {
+                readyDetTs = npuInFlightDetTs
+                npuInFlightDetTs = -1.0
+            }
+            val due = lastDispatch < 0.0 || (now - lastDispatch) >= minDt60
+            if (!due || now < visBusyUntil) continue
+            lastDispatch = now
+
+            if (readyDetTs > 0.0 && readyDetTs < now - 2e-4 &&
+                (now - readyDetTs) <= VioRunner.MAX_NPU_REFRESH_GAP_60HZ_SEC
+            ) {
+                assertTrue("Expected strictly positive forward warp delta", now > readyDetTs)
+                readyDetTs = -1.0
+                lastNpuConsumeTs = now
+                asyncNpuConsumed++
+                visBusyUntil = now + 0.0115
+            } else {
+                val canAsync = VioRunner.shouldPipelineAsyncNpu(
+                    targetHz = 60,
+                    isInitialized = true,
+                    prevTrackedCount = 135,
+                    lastNpuTsSec = lastNpuConsumeTs,
+                    candidateTsSec = now,
+                )
+                assertTrue("Expected continuous non-blocking async pipeline at tick $k", canAsync)
+                if (VioRunner.shouldLaunchAsyncNpuJob(
+                        npuBusy = (npuInFlightDetTs > 0.0),
+                        hasReadyAsync = (readyDetTs > 0.0),
+                        lastLaunchTsSec = lastNpuLaunchTs,
+                        candidateTsSec = now,
+                    )
+                ) {
+                    npuInFlightDetTs = now
+                    lastNpuLaunchTs = now
+                    npuBusyUntil = now + 0.0285 // ~28.5 ms RaCo + XFeatDesc on Hexagon HTP
+                }
+                kltTracked++
+                visBusyUntil = now + 0.0102
+            }
+        }
+
+        val totalFrames = asyncNpuConsumed + kltTracked
+        assertTrue("Expected 180/180 frames (60.0 Hz) in 3.0 s, got $totalFrames", totalFrames == 180)
+        assertTrue("Expected ~60 async NPU replenishments (20 Hz), got $asyncNpuConsumed", asyncNpuConsumed in 55..65)
+
+        // Guardrails: 30 Hz, uninitialized, low tracks (<75), or stale NPU (>145 ms) disable async pipeline -> sync NPU
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, false, 140, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 55, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 140, 1.000, 1.160))
+        assertFalse(VioRunner.shouldLaunchAsyncNpuJob(true, false, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, true, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, false, 1.0167, 1.0167))
+    }
 }

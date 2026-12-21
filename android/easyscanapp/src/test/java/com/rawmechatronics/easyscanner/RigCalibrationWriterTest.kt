@@ -422,4 +422,55 @@ cam0:
         // Second pass must be a complete no-op!
         assertTrue("Second migration pass must be empty", RigCalibrationWriter.canonicalizeExistingFiles(dir).isEmpty())
     }
+
+    @Test
+    fun saveAllBacksUpAndPrunesStaleFocusCurveWhileKeepingConsistentCurveSynced() {
+        val dir = tmp.newFolder("files_focus_sync")
+        val curveFile = File(dir, FocusIntrinsicsModel.FILE_NAME)
+
+        // 1. Seed a stale wide_focus_curve.json whose cy disagrees by >5 px with sampleResult()'s cy=361.4.
+        val staleCurve = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 650.0, 648.0, 481.0, 368.0, 960.0, 720.0, 0.45, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 658.0, 656.0, 481.2, 368.2, 960.0, 720.0, 0.50, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 668.0, 666.0, 481.5, 368.5, 960.0, 720.0, 0.55, "focus_curve"),
+            ),
+        )
+        assertTrue(staleCurve.saveToFile(curveFile))
+
+        val sum1 = RigCalibrationWriter.saveAll(dir, sampleResult(), stamp = "20261220_120001")
+        assertNotNull("Stale focus curve must be backed up before removal", sum1.backupDir)
+        assertTrue(
+            "Backup folder must contain previous wide_focus_curve.json",
+            File(sum1.backupDir!!, FocusIntrinsicsModel.FILE_NAME).isFile,
+        )
+        assertFalse(
+            "Stale wide_focus_curve.json disagreeing with new Full Rig Wide K must be pruned",
+            curveFile.exists(),
+        )
+
+        // 2. Seed a clean consistent wide_focus_curve.json matching sampleResult()
+        //    (960x720 scaled: fx=670.75, fy=668.60, cx=488.75, cy=362.45 @ 3.8 D).
+        val goodCurve = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.8, 658.5, 656.5, 488.1, 362.0, 960.0, 720.0, 0.40, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 665.8, 663.8, 488.5, 362.3, 960.0, 720.0, 0.42, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 675.0, 672.9, 489.0, 362.6, 960.0, 720.0, 0.45, "focus_curve"),
+            ),
+        )
+        assertTrue(goodCurve.saveToFile(curveFile))
+
+        RigCalibrationWriter.saveAll(dir, sampleResult(), stamp = "20261220_120002")
+        assertTrue("Consistent tight wide_focus_curve.json must be preserved and synced", curveFile.isFile)
+        val reloaded = FocusIntrinsicsModel.load(dir)
+        assertTrue("Synced curve must remain empirically active", reloaded.hasEmpiricalCurve)
+        assertTrue(
+            "Synced curve must include fresh onphone_rig_calib anchor",
+            reloaded.anchors.any { it.source == RigCalibrationWriter.SOURCE_TAG },
+        )
+    }
 }

@@ -457,7 +457,7 @@ inline bool computeVisualFlowMetrics(
     const double med_px = mags[mags.size() / 2];
     const double p75_px = mags[(mags.size() * 3) / 4];
 
-    const double dt_coh = std::max(0.025, std::isfinite(dt_sec) ? dt_sec : 0.033);
+    const double dt_coh = std::max(0.012, std::isfinite(dt_sec) ? dt_sec : 0.033);
     const double dt_per_feat = std::max(0.10, dt_coh);
     out.coh_rate_pxps = out.coh_px / dt_coh;
     out.med_rate_pxps = med_px / dt_per_feat;

@@ -51,6 +51,24 @@ object LaserCnnPostProcessor {
     const val ROUGH_SLICE_PRIOR_BONUS = 2.2
     private const val REPORT_VERSION = 4
 
+    private val nativeSuperVinsReady: Boolean by lazy {
+        runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+    }
+
+    private fun IntrinsicsModel.toDoubleArray11(): DoubleArray = doubleArrayOf(
+        fx, fy, cx, cy, srcW.toDouble(), srcH.toDouble(),
+        dist.getOrElse(0) { 0.0 },
+        dist.getOrElse(1) { 0.0 },
+        dist.getOrElse(2) { 0.0 },
+        dist.getOrElse(3) { 0.0 },
+        dist.getOrElse(4) { 0.0 },
+    )
+
+    private fun CsvFrameRow.toTwist9OrNull(): DoubleArray? =
+        if (skewSec >= 0.0005 && fx > 10.0 && fy > 10.0) {
+            doubleArrayOf(skewSec, omegaX, omegaY, omegaZ, velX, velY, velZ, fy, cy)
+        } else null
+
     /** Spatial resolution scale relative to the legacy 384x288 grid (1.0 at 384x288, 2.5 at 960x720). */
     private fun resScale(cnnW: Int): Float = max(1f, cnnW.toFloat() / 384f)
 
@@ -157,6 +175,135 @@ object LaserCnnPostProcessor {
         var totalInferMs = 0.0
 
         val totalWithImg = rows.count { File(imgDir, "f%05d.jpg".format(it.frame)).isFile }
+        var capturePlane: LaserPlaneModel? = null
+        var handledNatively = false
+
+        if (nativeSuperVinsReady) {
+            handledNatively = runCatching {
+                val decodedSize2 = IntArray(2)
+                val stats4 = IntArray(4)
+                val aux2 = arrayOfNulls<FloatArray>(2)
+                val nativePlaneSamples = FloatArray(8192 * 3)
+                var nativePlaneSamplePts = 0
+                class NativePendingRec(
+                    val frame: Int,
+                    val intr11: DoubleArray,
+                    val twist9: DoubleArray?,
+                    val pixelsCnn2d: FloatArray,
+                )
+                val nativePending = ArrayList<NativePendingRec>()
+
+                for (row in rows) {
+                    val f32 = File(laserDir, "f%05d.f32".format(row.frame))
+                    val jpg = File(imgDir, "f%05d.jpg".format(row.frame))
+                    if (!jpg.isFile) {
+                        val rawMm = if (f32.isFile && f32.length() >= 12L) readFloatTriples(f32) else FloatArray(0)
+                        val rawCount = rawMm.size / 3
+                        totalInputPts += rawCount
+                        if (rawCount > 0) {
+                            frameOutputs[row.frame] = rawMm
+                            totalKeptPts += rawCount
+                        }
+                        continue
+                    }
+                    val prepOk = NativeLib.nativeLaserCnnPrepareInputAndExcess(
+                        jpg.absolutePath, null, 0, 0,
+                        LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H, isGreen,
+                        argbScratch, null, null, decodedSize2,
+                    )
+                    val inferMs = if (prepOk) {
+                        LaserCnnNpu.segmentArgb(argbScratch, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H, isGreen, probBuf, excessBuf)
+                    } else {
+                        LaserCnnNpu.segmentJpegFile(jpg, isGreen, probBuf, excessBuf, argbScratch)
+                    }
+                    if (inferMs < 0.0) {
+                        val rawMm = if (f32.isFile && f32.length() >= 12L) readFloatTriples(f32) else FloatArray(0)
+                        val rawCount = rawMm.size / 3
+                        totalInputPts += rawCount
+                        if (rawCount > 0) {
+                            frameOutputs[row.frame] = rawMm
+                            totalKeptPts += rawCount
+                        }
+                        continue
+                    }
+                    processedFrames++
+                    totalInferMs += inferMs
+                    if (processedFrames == 1 || processedFrames % 15 == 0 || processedFrames == totalWithImg) {
+                        onProgress?.invoke(processedFrames, max(1, totalWithImg), LaserCnnNpu.backend())
+                    }
+
+                    val effSrcW = if (infoSrcW > 0) infoSrcW else decodedSize2[0]
+                    val effSrcH = if (infoSrcH > 0) infoSrcH else decodedSize2[1]
+                    val intr = buildIntrinsics(row, effSrcW, effSrcH, distCoeffs)
+                    val intr11 = intr?.toDoubleArray11()
+                    val twist9 = row.toTwist9OrNull()
+                    aux2[0] = null; aux2[1] = null
+                    val keptMm = NativeLib.nativeLaserCnnGateAndRecoverFrame(
+                        probBuf, excessBuf, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H,
+                        null, if (f32.isFile) f32.absolutePath else null,
+                        intr11, null, twist9, null, null, null,
+                        null, stats4, aux2,
+                    ) ?: FloatArray(0)
+
+                    val keptCount = stats4[0]
+                    val removedCount = stats4[1]
+                    val rawCount = stats4[3]
+                    totalInputPts += rawCount
+                    totalKeptPts += keptCount
+                    totalRemovedPts += removedCount
+                    frameOutputs[row.frame] = keptMm
+
+                    val samp = aux2[1]
+                    if (samp != null && nativePlaneSamplePts < 8192) {
+                        val takePts = min(8192 - nativePlaneSamplePts, samp.size / 3)
+                        if (takePts > 0) {
+                            System.arraycopy(samp, 0, nativePlaneSamples, nativePlaneSamplePts * 3, takePts * 3)
+                            nativePlaneSamplePts += takePts
+                        }
+                    }
+                    val cand2d = aux2[0]
+                    if (cand2d != null && cand2d.isNotEmpty() && intr11 != null) {
+                        nativePending += NativePendingRec(row.frame, intr11, twist9, cand2d)
+                    }
+                }
+
+                val plane5 = if (nativePlaneSamplePts >= 30) {
+                    NativeLib.nativeLaserCnnFitVerifiedPlane(nativePlaneSamples, nativePlaneSamplePts)
+                } else null
+                capturePlane = if (plane5 != null && plane5.size >= 5 && plane5[4] <= 1.0) {
+                    LaserPlaneModel(plane5[0], plane5[1], plane5[2], plane5[3], plane5[4])
+                } else null
+
+                val cp = capturePlane
+                if (cp != null) {
+                    val plane4 = doubleArrayOf(cp.nx, cp.ny, cp.nz, cp.dMm)
+                    for (pr in nativePending) {
+                        val existing = frameOutputs[pr.frame] ?: FloatArray(0)
+                        val merged = NativeLib.nativeLaserCnnTriangulateRecovery(
+                            pr.pixelsCnn2d, existing,
+                            LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H,
+                            pr.intr11, plane4, pr.twist9, null,
+                        )
+                        if (merged != null && merged.size > existing.size) {
+                            frameOutputs[pr.frame] = merged
+                            totalRecoveredPts += (merged.size - existing.size) / 3
+                        }
+                    }
+                }
+                true
+            }.onFailure {
+                frameOutputs.clear()
+                processedFrames = 0
+                totalInputPts = 0
+                totalKeptPts = 0
+                totalRemovedPts = 0
+                totalRecoveredPts = 0
+                totalInferMs = 0.0
+                capturePlane = null
+            }.getOrDefault(false)
+        }
+
+        if (!handledNatively) {
         for (row in rows) {
             val f32 = File(laserDir, "f%05d.f32".format(row.frame))
             val rawMm = if (f32.isFile && f32.length() >= 12L) readFloatTriples(f32) else FloatArray(0)
@@ -187,6 +334,14 @@ object LaserCnnPostProcessor {
             }
 
             val intr = buildIntrinsics(row, infoSrcW, infoSrcH, distCoeffs)
+            val rsTwist = if (intr != null && row.skewSec > 0.0) {
+                LaserRollingShutter.FrameTwist.create(
+                    skewSec = row.skewSec,
+                    omegaX = row.omegaX, omegaY = row.omegaY, omegaZ = row.omegaZ,
+                    velX = row.velX, velY = row.velY, velZ = row.velZ,
+                    fy = intr.fy, cy = intr.cy, frameHeight = intr.srcH, dist = intr.dist,
+                )
+            } else null
             // Prepare separate probability maps for full-res gating vs dark-surface recovery:
             //   - `probBuf` (gating): real-data CNN + secondary bounce suppression ONLY. Does NOT
             //     apply the harsh 384x288 chroma ridge gate so thin/warm-wood/saturated-core full-res
@@ -194,24 +349,28 @@ object LaserCnnPostProcessor {
             //   - `recoverProbBuf` (new-point recovery): adds the strict physics excess-ridge gate
             //     (>= 0.045) so inventing brand-new 3D points on dark gaps stays 100% immune to room edges.
             prepareGateAndRecoveryMaps(probBuf, excessBuf, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H, recoverProbBuf)
-            val gated = gateFullResPoints(rawMm, intr, probBuf, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H)
+            val gated = gateFullResPoints(rawMm, intr, probBuf, LaserCnnNpu.CNN_W, LaserCnnNpu.CNN_H, rsTwist = rsTwist)
             val keptCount = gated.keptMm.size / 3
             val removedCount = rawCount - keptCount
             totalKeptPts += keptCount
             totalRemovedPts += removedCount
             frameOutputs[row.frame] = gated.keptMm
 
-            // Subsample CNN-verified full-res points for exact capture-plane estimation.
+            // Subsample CNN-verified full-res points for exact capture-plane estimation (inverted back
+            // to sensor-row pre-RS coordinates so fast sweeps still lie strictly on the rigid plane).
             if (keptCount > 0 && verifiedPlaneSamples.size < 8192) {
                 val step = max(1, keptCount / 24)
+                val rsInv4 = if (rsTwist != null) DoubleArray(4) else null
                 var i = 0
                 while (i < keptCount && verifiedPlaneSamples.size < 8192) {
                     val b = i * 3
-                    verifiedPlaneSamples += doubleArrayOf(
-                        gated.keptMm[b].toDouble(),
-                        gated.keptMm[b + 1].toDouble(),
-                        gated.keptMm[b + 2].toDouble(),
-                    )
+                    var px = gated.keptMm[b].toDouble()
+                    var py = gated.keptMm[b + 1].toDouble()
+                    var pz = gated.keptMm[b + 2].toDouble()
+                    if (rsTwist != null && rsInv4 != null && rsTwist.invertMidToPreRs(px, py, pz, 1000.0, rsInv4)) {
+                        px = rsInv4[0]; py = rsInv4[1]; pz = rsInv4[2]
+                    }
+                    verifiedPlaneSamples += doubleArrayOf(px, py, pz)
                     i += step
                 }
             }
@@ -225,17 +384,18 @@ object LaserCnnPostProcessor {
                 verifiedCenterY = gated.verifiedCenterY,
             )
             if (candidates.isNotEmpty() && intr != null) {
-                needRecoveryFrames += PendingRecovery(row.frame, intr, candidates)
+                needRecoveryFrames += PendingRecovery(row.frame, intr, candidates, rsTwist)
             }
         }
 
         // Pass 2: Fit exact capture-time laser plane from CNN-verified 3D points (self-checked <= 1.0 mm)
         // and triangulate all dark-surface recovery pixels into metric camera-frame mm points.
-        val capturePlane = fitCaptureLaserPlane(verifiedPlaneSamples)
+        capturePlane = fitCaptureLaserPlane(verifiedPlaneSamples)
             ?.takeIf { it.medianResidualMm <= 1.0 }
-        if (capturePlane != null) {
+        val cpKotlin = capturePlane
+        if (cpKotlin != null) {
             for (pr in needRecoveryFrames) {
-                val recMm = triangulateRecoveryPixels(pr.pixelsCnn, pr.intr, capturePlane)
+                val recMm = triangulateRecoveryPixels(pr.pixelsCnn, pr.intr, cpKotlin, rsTwist = pr.rsTwist)
                 if (recMm.isNotEmpty()) {
                     val existing = frameOutputs[pr.frame] ?: FloatArray(0)
                     val merged = FloatArray(existing.size + recMm.size)
@@ -245,6 +405,7 @@ object LaserCnnPostProcessor {
                     totalRecoveredPts += recMm.size / 3
                 }
             }
+        }
         }
 
         // Session-wide safety rail: if an unexpected laser hue/exposure causes the CNN to reject
@@ -336,6 +497,17 @@ object LaserCnnPostProcessor {
     ) {
         val n = cnnW * cnnH
         if (gateProb.size < n || recoverProb.size < n) return
+        if (nativeSuperVinsReady && excessMap.size >= n) {
+            val ok = runCatching {
+                val roi4 = intArrayOf(roiMinX, roiMinY, roiMaxX, roiMaxY)
+                NativeLib.nativeLaserCnnPrepareMaps(
+                    gateProb, excessMap, cnnW, cnnH, recoverProb,
+                    minRidgeContrast, roi4,
+                    roughSlicePx, roughSliceCount, roughSliceSrcW, roughSliceSrcH,
+                )
+            }.getOrDefault(false)
+            if (ok) return
+        }
         System.arraycopy(gateProb, 0, recoverProb, 0, n)
         suppressSecondaryProbRidges(
             gateProb, cnnW, cnnH,
@@ -676,6 +848,17 @@ object LaserCnnPostProcessor {
         cnnH: Int,
         keepThresh: Float = KEEP_PROB_THRESH,
         radiusPx: Int = -1,
+    ): GatedResult = gateFullResPoints(pointsMm, intr, probMap, cnnW, cnnH, keepThresh, radiusPx, rsTwist = null)
+
+    internal fun gateFullResPoints(
+        pointsMm: FloatArray,
+        intr: IntrinsicsModel?,
+        probMap: FloatArray,
+        cnnW: Int,
+        cnnH: Int,
+        keepThresh: Float = KEEP_PROB_THRESH,
+        radiusPx: Int = -1,
+        rsTwist: LaserRollingShutter.FrameTwist?,
     ): GatedResult {
         val coveredCols = BooleanArray(cnnW)
         val coveredRows = BooleanArray(cnnH)
@@ -688,16 +871,21 @@ object LaserCnnPostProcessor {
         val sx = cnnW.toDouble() / intr.srcW.toDouble()
         val sy = cnnH.toDouble() / intr.srcH.toDouble()
         val out = FloatArray(n * 3)
+        val rsInv4 = if (rsTwist != null) DoubleArray(4) else null
         var kept = 0
         var sumUx = 0.0
         var sumVy = 0.0
 
         for (i in 0 until n) {
             val b = i * 3
-            val x = pointsMm[b].toDouble()
-            val y = pointsMm[b + 1].toDouble()
-            val z = pointsMm[b + 2].toDouble()
+            var x = pointsMm[b].toDouble()
+            var y = pointsMm[b + 1].toDouble()
+            var z = pointsMm[b + 2].toDouble()
             if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 1e-3) continue
+            if (rsTwist != null && rsInv4 != null && rsTwist.invertMidToPreRs(x, y, z, 1000.0, rsInv4)) {
+                x = rsInv4[0]; y = rsInv4[1]; z = rsInv4[2]
+                if (z <= 1e-3) continue
+            }
 
             val uv = projectCameraToPixel(x, y, z, intr)
             val ux = (uv[0] + 0.5) * sx - 0.5
@@ -992,6 +1180,21 @@ object LaserCnnPostProcessor {
      */
     fun fitCaptureLaserPlane(pointsMm: List<DoubleArray>): LaserPlaneModel? {
         if (pointsMm.size < 30) return null
+        if (nativeSuperVinsReady) {
+            val res5 = runCatching {
+                val packed = FloatArray(pointsMm.size * 3)
+                for (i in pointsMm.indices) {
+                    val p = pointsMm[i]
+                    packed[i * 3] = p[0].toFloat()
+                    packed[i * 3 + 1] = p[1].toFloat()
+                    packed[i * 3 + 2] = p[2].toFloat()
+                }
+                NativeLib.nativeLaserCnnFitVerifiedPlane(packed, pointsMm.size)
+            }.getOrNull()
+            if (res5 != null && res5.size >= 5) {
+                return LaserPlaneModel(res5[0], res5[1], res5[2], res5[3], res5[4])
+            }
+        }
         var mx = 0.0
         var my = 0.0
         var mz = 0.0
@@ -1033,12 +1236,22 @@ object LaserCnnPostProcessor {
         plane: LaserPlaneModel,
         cnnW: Int = LaserCnnNpu.CNN_W,
         cnnH: Int = LaserCnnNpu.CNN_H,
+    ): FloatArray = triangulateRecoveryPixels(pixelsCnn, intr, plane, cnnW, cnnH, rsTwist = null)
+
+    internal fun triangulateRecoveryPixels(
+        pixelsCnn: FloatArray,
+        intr: IntrinsicsModel,
+        plane: LaserPlaneModel,
+        cnnW: Int = LaserCnnNpu.CNN_W,
+        cnnH: Int = LaserCnnNpu.CNN_H,
+        rsTwist: LaserRollingShutter.FrameTwist?,
     ): FloatArray {
         val count = pixelsCnn.size / 2
         if (count <= 0) return FloatArray(0)
         val sx = intr.srcW.toDouble() / cnnW.toDouble()
         val sy = intr.srcH.toDouble() / cnnH.toDouble()
         val out = FloatArray(count * 3)
+        val rsMid3 = if (rsTwist != null) DoubleArray(3) else null
         var kept = 0
         for (i in 0 until count) {
             val uSrc = (pixelsCnn[i * 2].toDouble() + 0.5) * sx - 0.5
@@ -1048,13 +1261,19 @@ object LaserCnnPostProcessor {
             if (abs(denom) < 1e-6) continue
             val zMm = plane.dMm / denom
             if (!zMm.isFinite() || zMm < 80.0 || zMm > 1100.0) continue
-            val xMm = ray[0] * zMm
-            val yMm = ray[1] * zMm
+            var xMm = ray[0] * zMm
+            var yMm = ray[1] * zMm
+            var zOutMm = zMm
             if (!xMm.isFinite() || !yMm.isFinite()) continue
+            if (rsTwist != null && rsMid3 != null) {
+                val dt = rsTwist.rowDtFromPixelRow(vSrc)
+                rsTwist.forwardPreRsToMid(xMm, yMm, zMm, dt, 1000.0, rsMid3)
+                xMm = rsMid3[0]; yMm = rsMid3[1]; zOutMm = rsMid3[2]
+            }
             val b = kept * 3
             out[b] = xMm.toFloat()
             out[b + 1] = yMm.toFloat()
-            out[b + 2] = zMm.toFloat()
+            out[b + 2] = zOutMm.toFloat()
             kept++
         }
         return if (kept == count) out else out.copyOf(kept * 3)
@@ -1109,12 +1328,20 @@ object LaserCnnPostProcessor {
         val fy: Double,
         val cx: Double,
         val cy: Double,
+        val omegaX: Double = 0.0,
+        val omegaY: Double = 0.0,
+        val omegaZ: Double = 0.0,
+        val velX: Double = 0.0,
+        val velY: Double = 0.0,
+        val velZ: Double = 0.0,
+        val skewSec: Double = 0.0,
     )
 
     private data class PendingRecovery(
         val frame: Int,
         val intr: IntrinsicsModel,
         val pixelsCnn: FloatArray,
+        val rsTwist: LaserRollingShutter.FrameTwist? = null,
     )
 
     private fun parseCsvRows(csv: File): List<CsvFrameRow> {
@@ -1126,6 +1353,13 @@ object LaserCnnPostProcessor {
             val iFy = hdr.indexOf("fy")
             val iCx = hdr.indexOf("cx")
             val iCy = hdr.indexOf("cy")
+            val iOmX = hdr.indexOf("omega_x")
+            val iOmY = hdr.indexOf("omega_y")
+            val iOmZ = hdr.indexOf("omega_z")
+            val iVelX = hdr.indexOf("vel_x")
+            val iVelY = hdr.indexOf("vel_y")
+            val iVelZ = hdr.indexOf("vel_z")
+            val iSkew = hdr.indexOf("skew_s")
             if (iFrame < 0) return out
             while (true) {
                 val line = br.readLine() ?: break
@@ -1136,7 +1370,14 @@ object LaserCnnPostProcessor {
                 val fy = if (iFy >= 0) cols.getOrNull(iFy)?.trim()?.toDoubleOrNull() ?: Double.NaN else Double.NaN
                 val cx = if (iCx >= 0) cols.getOrNull(iCx)?.trim()?.toDoubleOrNull() ?: Double.NaN else Double.NaN
                 val cy = if (iCy >= 0) cols.getOrNull(iCy)?.trim()?.toDoubleOrNull() ?: Double.NaN else Double.NaN
-                out += CsvFrameRow(idx, fx, fy, cx, cy)
+                val ox = if (iOmX >= 0) cols.getOrNull(iOmX)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val oy = if (iOmY >= 0) cols.getOrNull(iOmY)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val oz = if (iOmZ >= 0) cols.getOrNull(iOmZ)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val vx = if (iVelX >= 0) cols.getOrNull(iVelX)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val vy = if (iVelY >= 0) cols.getOrNull(iVelY)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val vz = if (iVelZ >= 0) cols.getOrNull(iVelZ)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                val skew = if (iSkew >= 0) cols.getOrNull(iSkew)?.trim()?.toDoubleOrNull() ?: 0.0 else 0.0
+                out += CsvFrameRow(idx, fx, fy, cx, cy, ox, oy, oz, vx, vy, vz, skew)
             }
         }
         return out
@@ -1296,6 +1537,40 @@ object LaserCnnPostProcessor {
             val col = runCatching { JSONObject(meta.readText()).optString("laser_color", "") }.getOrDefault("")
             if (col.equals("green", ignoreCase = true)) return true
             if (col.equals("red", ignoreCase = true)) return false
+        }
+
+        if (nativeSuperVinsReady) {
+            val autoGreen = runCatching {
+                val scores4 = DoubleArray(4)
+                var sampled = 0
+                for (row in rows) {
+                    if (sampled >= 8) break
+                    val jpg = File(imgDir, "f%05d.jpg".format(Locale.US, row.frame))
+                    val f32 = File(laserDir, "f%05d.f32".format(Locale.US, row.frame))
+                    if (!jpg.isFile || !f32.isFile || f32.length() < 48L) continue
+                    val intr = buildIntrinsics(row, infoSrcW, infoSrcH, distCoeffs) ?: continue
+                    if (NativeLib.nativeLaserCnnAutoColorAccumulate(jpg.absolutePath, f32.absolutePath, intr.toDoubleArray11(), scores4)) {
+                        sampled++
+                    }
+                }
+                if (sampled == 0) {
+                    var globalFrames = 0
+                    for (row in rows) {
+                        if (globalFrames >= 4) break
+                        val jpg = File(imgDir, "f%05d.jpg".format(Locale.US, row.frame))
+                        if (!jpg.isFile) continue
+                        if (NativeLib.nativeLaserCnnAutoColorAccumulate(jpg.absolutePath, null, null, scores4)) {
+                            globalFrames++
+                        }
+                    }
+                }
+                if (sampled > 0 || scores4[2] + scores4[3] > 0.0) {
+                    val rScore = if (scores4[0] + scores4[1] > 1.0) scores4[0] else scores4[2]
+                    val gScore = if (scores4[0] + scores4[1] > 1.0) scores4[1] else scores4[3]
+                    gScore > rScore * 1.15 && gScore > 50.0
+                } else null
+            }.getOrNull()
+            if (autoGreen != null) return autoGreen
         }
 
         // `laser_color == "auto"` (or unspecified): auto-detect dominant green vs red laser excess

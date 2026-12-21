@@ -696,6 +696,7 @@ class VioLaserPlaneRefinerTest {
         azStartDeg: Double = 0.0,
         azEndDeg: Double = 360.0,
         nFrames: Int = 96,
+        wallRows: Int = 24,
     ): List<VioLaserPlaneRefiner.InputFrame> {
         fun planeN(yawDeg: Double, rollDeg: Double): DoubleArray {
             val yr = Math.toRadians(yawDeg); val rr = Math.toRadians(rollDeg)
@@ -761,8 +762,8 @@ class VioLaserPlaneRefinerTest {
             }
             val visibleX = if (eyeX > 0) hBox else -hBox
             val visibleY = if (eyeY > 0) hBox else -hBox
-            for (kz in 1..24) {
-                val wz = kz * (topZ / 25.0)
+            for (kz in 1..wallRows) {
+                val wz = kz * (topZ / (wallRows + 1).toDouble())
                 intersectSegment(doubleArrayOf(visibleX, -hBox, wz), doubleArrayOf(visibleX, hBox, wz))
                 intersectSegment(doubleArrayOf(-hBox, visibleY, wz), doubleArrayOf(hBox, visibleY, wz))
             }
@@ -984,5 +985,273 @@ class VioLaserPlaneRefinerTest {
         } finally {
             tmpRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun baAnchoredPostBaRefinerLocksExactBoxDepthAndEliminatesConvexCanyonBias() {
+        // Coupled canyon shift (yaw -1.8° + baseline -6.0 mm): laser-only sharpness is flat along
+        // this canyon on a convex box, while BA 3D landmarks pin absolute 1.000x depth uniquely!
+        val trueYaw = 14.0
+        val trueRoll = -1.5
+        val trueBaseline = 50.5
+        val frames = make36x36x79BoxOrbit(
+            trueYawDeg = trueYaw, trueRollDeg = trueRoll, trueBaselineMm = trueBaseline,
+            recYawDeg = 12.2, recRollDeg = -1.5, recBaselineMm = 44.5,
+            nFrames = 96,
+            wallRows = 120,
+        )
+        // Generate synthetic BA 3D surface points on the 36x36x79 mm box + tabletop with realistic
+        // ±1.5 mm triangulation noise.
+        val rng = java.util.Random(42L)
+        val baList = ArrayList<Float>(12_000)
+        val hBox = 0.018
+        val topZ = 0.079
+        fun addPt(x: Double, y: Double, z: Double) {
+            baList.add((x + rng.nextGaussian() * 0.0012).toFloat())
+            baList.add((y + rng.nextGaussian() * 0.0012).toFloat())
+            baList.add((z + rng.nextGaussian() * 0.0012).toFloat())
+        }
+        for (kz in 0..26) {
+            val z = kz * (topZ / 26.0)
+            for (ks in -9..9) {
+                val s = ks * (hBox / 9.0)
+                addPt(hBox, s, z)
+                addPt(-hBox, s, z)
+                addPt(s, hBox, z)
+                addPt(s, -hBox, z)
+            }
+        }
+        for (kx in -8..8) {
+            for (ky in -8..8) {
+                addPt(kx * (hBox / 8.0), ky * (hBox / 8.0), topZ)
+            }
+        }
+        for (kx in -14..14) {
+            for (ky in -14..14) {
+                val x = kx * 0.008; val y = ky * 0.008
+                if (kotlin.math.abs(x) > hBox + 0.004 || kotlin.math.abs(y) > hBox + 0.004) {
+                    addPt(x, y, 0.0)
+                }
+            }
+        }
+        val baPts = baList.toFloatArray()
+        val res = VioLaserPlaneRefiner.refinePostGlobalBa(frames, baPointsWorldM = baPts)
+        assertNotNull("Expected BA-anchored refiner to converge from coupled canyon bias", res)
+        res!!
+        assertTrue(
+            "Expected >= 200 BA-laser anchors, got ${res.baAnchorHits}",
+            res.baAnchorHits >= 200,
+        )
+        assertTrue(
+            "Expected tight BA depth MAD < 3.5 mm, got ${res.baDepthMadMm}",
+            res.baDepthMadMm.isFinite() && res.baDepthMadMm < 3.5,
+        )
+        assertEquals("Recovered baseline must lock to true 50.5 mm", trueBaseline, res.refinedPlane.baselineMm, 1.2)
+        val yr = Math.toRadians(trueYaw); val rr = Math.toRadians(trueRoll)
+        val tNx = cos(yr) * cos(rr); val tNy = sin(rr); val tNz = sin(yr) * cos(rr)
+        val dotTrue = (tNx * res.refinedPlane.nx + tNy * res.refinedPlane.ny + tNz * res.refinedPlane.nz).coerceIn(-1.0, 1.0)
+        val angErrDeg = Math.toDegrees(kotlin.math.acos(dotTrue))
+        assertTrue("Recovered plane normal must match true within <= 0.5 deg (got $angErrDeg)", angErrDeg <= 0.5)
+    }
+
+    @Test
+    fun readBaPointsPlyMetersParsesAsciiAndBinaryPly() {
+        val tmp = java.io.File.createTempFile("ba_ply_test_", "").apply { delete(); mkdirs() }
+        try {
+            val ascii = java.io.File(tmp, "ascii.ply")
+            val sb = StringBuilder(
+                "ply\nformat ascii 1.0\nelement vertex 12\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n",
+            )
+            for (i in 0 until 12) {
+                sb.append("${i * 0.1f} ${i * 0.2f} ${i * 0.3f} 0 230 255\n")
+            }
+            ascii.writeText(sb.toString())
+            val pa = LaserOnlyExporter.readBaPointsPlyMeters(ascii)
+            assertNotNull(pa)
+            assertEquals(36, pa!!.size)
+            assertEquals(0.5f, pa[5 * 3], 1e-5f)
+            assertEquals(1.5f, pa[5 * 3 + 2], 1e-5f)
+
+            val bin = java.io.File(tmp, "bin.ply")
+            val hdr = "ply\nformat binary_little_endian 1.0\nelement vertex 12\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+            val bb = java.nio.ByteBuffer.allocate(12 * 15).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until 12) {
+                bb.putFloat(i * 0.1f); bb.putFloat(i * 0.2f); bb.putFloat(i * 0.3f)
+                bb.put(0); bb.put(230.toByte()); bb.put(255.toByte())
+            }
+            bin.writeBytes(hdr.toByteArray(Charsets.US_ASCII) + bb.array())
+            val pb = LaserOnlyExporter.readBaPointsPlyMeters(bin)
+            assertNotNull(pb)
+            assertEquals(36, pb!!.size)
+            assertEquals(0.7f, pb[7 * 3], 1e-5f)
+            assertEquals(2.1f, pb[7 * 3 + 2], 1e-5f)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun baAnchoredRefinerLocksRealFold5Cube130756WhenPresent() {
+        val dir = java.io.File("/home/tomppi/.gemini/antigravity/brain/50c65be5-7b91-46c7-a00f-94f8ec89fcd9/scratch/session_20261220-130756")
+        val laserDir = java.io.File(dir, "laser_sub")
+        val baPly = java.io.File(dir, "ba_object_points.ply")
+        org.junit.Assume.assumeTrue(
+            dir.isDirectory && java.io.File(dir, "frames.csv").isFile && laserDir.isDirectory && baPly.isFile,
+        )
+        val baPts = LaserOnlyExporter.readBaPointsPlyMeters(baPly)
+        assertNotNull("Expected real 130756 ba_object_points.ply to parse", baPts)
+        val frames = ArrayList<VioLaserPlaneRefiner.InputFrame>()
+        java.io.File(dir, "frames.csv").bufferedReader().use { br ->
+            val hdr = br.readLine()!!.split(',')
+            val iFrame = hdr.indexOf("frame")
+            val iVio = hdr.indexOf("vio_pose16")
+            while (true) {
+                val line = br.readLine() ?: break
+                val cols = line.split(',')
+                val idx = cols.getOrNull(iFrame)?.trim()?.toIntOrNull() ?: continue
+                val f32 = java.io.File(laserDir, "f%05d.f32".format(idx))
+                if (!f32.isFile || f32.length() < 12L) continue
+                val vp = cols.getOrNull(iVio)?.trim()?.split(Regex("[\\s;]+")) ?: continue
+                if (vp.size < 16) continue
+                val d = DoubleArray(16) { k -> vp[k].toDouble() }
+                val pose = RigidPose.fromRowMajor16(d, 1.0) ?: continue
+                val raw = f32.readBytes()
+                val n = raw.size / 12
+                val bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                val pts = FloatArray(n * 3) { bb.getFloat() * 0.001f }
+                frames.add(VioLaserPlaneRefiner.InputFrame(pose, pts))
+            }
+        }
+        val t0 = System.nanoTime()
+        val resRec = VioLaserPlaneRefiner.refinePostGlobalBa(frames, baPointsWorldM = baPts)
+        val msRec = (System.nanoTime() - t0) / 1e6
+        println("Real 130756 (recorded) BA-anchored refiner in %.1f ms: %s".format(msRec, resRec))
+        if (resRec != null) {
+            assertTrue("Expected >= 500 BA anchors on 130756, got ${resRec.baAnchorHits}", resRec.baAnchorHits >= 500)
+            assertTrue(
+                "BA-anchored baseline on 130756 must stay near ~44-47 mm (no convex bloat!), got ${resRec.refinedPlane.baselineMm}",
+                resRec.refinedPlane.baselineMm in 43.5..47.5,
+            )
+            assertTrue("Expected BA depth MAD < 6.0 mm, got ${resRec.baDepthMadMm}", resRec.baDepthMadMm < 6.0)
+        }
+
+        // Poison initial plane along the convex-canyon direction (B = 39.5 mm, yaw shifted -1.0 deg):
+        // BA-anchored refiner must pull it straight back to ~44-47 mm!
+        val initP = VioLaserPlaneRefiner.fitInitialPlaneMm(frames)!!
+        val aRad = Math.toRadians(-1.0)
+        val e1x = -initP.nz; val e1z = initP.nx
+        val e1l = sqrt(e1x * e1x + e1z * e1z)
+        val pNx = cos(aRad) * initP.nx + sin(aRad) * (e1x / e1l)
+        val pNy = cos(aRad) * initP.ny
+        val pNz = cos(aRad) * initP.nz + sin(aRad) * (e1z / e1l)
+        val pl = sqrt(pNx * pNx + pNy * pNy + pNz * pNz)
+        val canyonPoisoned = AutoLaserPlane.PlaneModel(
+            nx = pNx / pl, ny = pNy / pl, nz = pNz / pl, dMm = -39.5,
+            residualMadMm = 1.0, inlierCount = 1000, zSpanMm = 200.0, source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+        )
+        val poisonedFrames = frames.map { f ->
+            VioLaserPlaneRefiner.InputFrame(f.pose, VioLaserPlaneRefiner.reprojectFramePointsMeters(f.pointsCamM, canyonPoisoned))
+        }
+        val t1 = System.nanoTime()
+        val resHeal = VioLaserPlaneRefiner.refinePostGlobalBa(poisonedFrames, baPointsWorldM = baPts)
+        val msHeal = (System.nanoTime() - t1) / 1e6
+        println("Real 130756 (canyon-poisoned 39.5mm) BA-anchored refiner in %.1f ms: %s".format(msHeal, resHeal))
+        assertNotNull("BA-anchored refiner must heal canyon-poisoned 39.5 mm plane on 130756", resHeal)
+        resHeal!!
+        assertTrue("Expected >= 500 BA anchors, got ${resHeal.baAnchorHits}", resHeal.baAnchorHits >= 500)
+        assertTrue(
+            "Healed baseline must snap back to ~43.5..47.5 mm (got ${resHeal.refinedPlane.baselineMm})",
+            resHeal.refinedPlane.baselineMm in 43.5..47.5,
+        )
+        assertTrue("Expected BA depth MAD < 6.0 mm (got ${resHeal.baDepthMadMm})", resHeal.baDepthMadMm < 6.0)
+    }
+
+    @Test
+    fun rollingShutterTwistInvertsAndReprojectsLaserPointsWithoutPlaneShear() {
+        val twist = LaserRollingShutter.FrameTwist.create(
+            skewSec = 0.0155,
+            omegaX = 0.85,
+            omegaY = -1.45,
+            omegaZ = 0.42,
+            velX = -0.22,
+            velY = 0.14,
+            velZ = 0.31,
+            fy = 1330.4,
+            cy = 725.2,
+            frameHeight = 1440,
+            dist = doubleArrayOf(0.08, -0.14, 0.0005, -0.0004, 0.04),
+        )
+        assertNotNull("Expected valid FrameTwist", twist)
+        twist!!
+
+        val yawRad = Math.toRadians(2.4)
+        val plane = AutoLaserPlane.PlaneModel(
+            nx = cos(yawRad),
+            ny = 0.012,
+            nz = sin(yawRad),
+            dMm = -52.2,
+            residualMadMm = 0.3,
+            inlierCount = 200,
+            zSpanMm = 200.0,
+            source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+        )
+        val pLen = sqrt(plane.nx * plane.nx + plane.ny * plane.ny + plane.nz * plane.nz)
+        val pNx = plane.nx / pLen
+        val pNy = plane.ny / pLen
+        val pNz = plane.nz / pLen
+        val pDM = (plane.dMm / pLen) * 0.001
+
+        val n = 40
+        val midPtsM = FloatArray(n * 3)
+        val fwd = DoubleArray(3)
+        val inv = DoubleArray(4)
+        for (i in 0 until n) {
+            val ry = -0.36 + 0.72 * (i.toDouble() / (n - 1))
+            val zTv = 0.24 + 0.12 * (i.toDouble() / (n - 1))
+            val rx = -(pDM / zTv + pNy * ry + pNz) / pNx
+            val pxTv = rx * zTv
+            val pyTv = ry * zTv
+            val dt = twist.rowDtFromPreRsNorm(rx, ry)
+            twist.forwardPreRsToMid(pxTv, pyTv, zTv, dt, 1.0, fwd)
+            assertTrue(twist.invertMidToPreRs(fwd[0], fwd[1], fwd[2], 1.0, inv))
+            assertEquals("pxTv round-trip", pxTv, inv[0], 1e-6)
+            assertEquals("pyTv round-trip", pyTv, inv[1], 1e-6)
+            assertEquals("pzTv round-trip", zTv, inv[2], 1e-6)
+            midPtsM[i * 3] = fwd[0].toFloat()
+            midPtsM[i * 3 + 1] = fwd[1].toFloat()
+            midPtsM[i * 3 + 2] = fwd[2].toFloat()
+        }
+
+        // Reprojecting RS-unskewed points back onto their own true plane WITH rsTwist must be an identity (< 0.02 mm),
+        // whereas naive non-RS reprojection onto the same plane introduces multi-millimetre RS shear!
+        val reprojWithRs = VioLaserPlaneRefiner.reprojectFramePointsMeters(midPtsM, plane, rsTwist = twist)
+        val reprojNaive = VioLaserPlaneRefiner.reprojectFramePointsMeters(midPtsM, plane, rsTwist = null)
+        var maxRsErrMm = 0.0
+        var maxNaiveErrMm = 0.0
+        for (i in 0 until n) {
+            val dx = (reprojWithRs[i * 3] - midPtsM[i * 3]) * 1000.0
+            val dy = (reprojWithRs[i * 3 + 1] - midPtsM[i * 3 + 1]) * 1000.0
+            val dz = (reprojWithRs[i * 3 + 2] - midPtsM[i * 3 + 2]) * 1000.0
+            maxRsErrMm = maxOf(maxRsErrMm, sqrt(dx * dx + dy * dy + dz * dz))
+
+            val ndx = (reprojNaive[i * 3] - midPtsM[i * 3]) * 1000.0
+            val ndy = (reprojNaive[i * 3 + 1] - midPtsM[i * 3 + 1]) * 1000.0
+            val ndz = (reprojNaive[i * 3 + 2] - midPtsM[i * 3 + 2]) * 1000.0
+            maxNaiveErrMm = maxOf(maxNaiveErrMm, sqrt(ndx * ndx + ndy * ndy + ndz * ndz))
+        }
+        assertTrue("RS-aware reprojection onto own plane must stay < 0.05 mm, got $maxRsErrMm mm", maxRsErrMm < 0.05)
+        assertTrue("Naive non-RS reprojection under 1.45 rad/s yaw pan should shear > 2.0 mm, got $maxNaiveErrMm mm", maxNaiveErrMm > 2.0)
+
+        // fitInitialPlaneMm must also invert RS twist so the fitted initial plane matches the true rigid plane!
+        val identPose = RigidPose(
+            doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            doubleArrayOf(0.0, 0.0, 0.0),
+        )
+        val fitWithRs = VioLaserPlaneRefiner.fitInitialPlaneMm(
+            List(4) { VioLaserPlaneRefiner.InputFrame(identPose, midPtsM, rsTwist = twist) },
+        )
+        assertNotNull(fitWithRs)
+        assertEquals(plane.baselineMm, fitWithRs!!.baselineMm, 0.15)
+        assertTrue("Expected near-zero plane fit MAD with RS inversion, got ${fitWithRs.residualMadMm}", fitWithRs.residualMadMm < 0.05)
     }
 }

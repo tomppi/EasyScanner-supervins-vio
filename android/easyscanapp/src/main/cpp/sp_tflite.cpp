@@ -31,7 +31,7 @@ constexpr int DH = 60;
 constexpr int DESC_DIM = 64;
 constexpr int DESC_SIZE = DH * DW * DESC_DIM;
 constexpr int HM_SIZE = DH * DW;
-static std::atomic<int> g_feat_cap{400};
+static std::atomic<int> g_feat_cap{200};
 static supervins::ObjectRoiSeqlock g_sp_user_roi;
 constexpr float THRESH_PRIMARY = 0.05f;
 constexpr float THRESH_LOW_TEX = 0.005f;
@@ -100,9 +100,14 @@ void computeGrayNormParams(const unsigned char* u, float& outMean, float& outInv
 bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
   jsize len = env->GetArrayLength(grayJ);
   if (len != WH && len != 3 * WH) return false;
-  auto* pix = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(grayJ, nullptr));
-  if (!pix) return false;
-  const auto* u = reinterpret_cast<const unsigned char*>(pix);
+  thread_local std::vector<uint8_t> grayScratch;
+  if (static_cast<jsize>(grayScratch.size()) < len) grayScratch.resize(static_cast<size_t>(len));
+  env->GetByteArrayRegion(grayJ, 0, len, reinterpret_cast<jbyte*>(grayScratch.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+  const unsigned char* u = grayScratch.data();
   if (len == WH) {
     float fMean = 0.0f, invStd = 1.0f;
     computeGrayNormParams(u, fMean, invStd);
@@ -126,7 +131,6 @@ bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
     const float invStd = (float)(1.0 / std::sqrt(var + 1e-5));
     for (int i = 0; i < WH; i++) dst[i] = (dst[i] - fMean) * invStd;
   }
-  env->ReleasePrimitiveArrayCritical(grayJ, pix, JNI_ABORT);
   return true;
 }
 
@@ -135,9 +139,14 @@ bool fillGrayInputInt16(JNIEnv* env, jbyteArray grayJ, int16_t* dst, float scale
   if (!dst || scale <= 0.0f) return false;
   jsize len = env->GetArrayLength(grayJ);
   if (len != WH) return false;
-  auto* pix = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(grayJ, nullptr));
-  if (!pix) return false;
-  const auto* u = reinterpret_cast<const unsigned char*>(pix);
+  thread_local std::vector<uint8_t> grayScratch16;
+  if (static_cast<jsize>(grayScratch16.size()) < len) grayScratch16.resize(static_cast<size_t>(len));
+  env->GetByteArrayRegion(grayJ, 0, len, reinterpret_cast<jbyte*>(grayScratch16.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+  const unsigned char* u = grayScratch16.data();
   float fMean = 0.0f, invStd = 1.0f;
   computeGrayNormParams(u, fMean, invStd);
   int16_t lut[256];
@@ -149,7 +158,6 @@ bool fillGrayInputInt16(JNIEnv* env, jbyteArray grayJ, int16_t* dst, float scale
     lut[v] = (int16_t)(q < -32768 ? -32768 : (q > 32767 ? 32767 : q));
   }
   for (int i = 0; i < WH; ++i) dst[i] = lut[u[i]];
-  env->ReleasePrimitiveArrayCritical(grayJ, pix, JNI_ABORT);
   return true;
 }
 

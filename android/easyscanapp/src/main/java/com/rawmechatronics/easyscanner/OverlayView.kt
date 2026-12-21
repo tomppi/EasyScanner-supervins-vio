@@ -35,6 +35,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var tagTracker: TagTracker? = null
     @Volatile var targetTracker: TargetTracker3D? = null
     @Volatile var vioSurfaceCalibrator: VioSurfaceLaserCalibrator? = null
+    @Volatile var vioOrbitCalibrator: VioOrbitLaserCalibrator? = null
     @Volatile var showPlaneRefitMarks: Boolean = false
     @Volatile var vioMemoryOverlay: VioMemoryOverlay? = null
     @Volatile var showVioMemoryPoints: Boolean = false
@@ -987,16 +988,20 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             canvas.drawPoints(refitInBuf, 0, n2, refitSurfacePtPaint)
         }
 
-        // 4. Compact diagnostic & depth-bin coverage HUD card near bottom-left of preview.
+        // 4. Compact diagnostic & orbit-coverage HUD card near bottom-left of preview.
         val loc = java.util.Locale.US
-        val lp = ov.lockedPlane
+        val orb = vioOrbitCalibrator?.lastStatus
+        val lp = orb?.locked ?: ov.lockedPlane
         val grade = lp?.qualityGrade()
         val badgeText: String? = when (grade) {
-            AutoLaserPlane.QualityGrade.GOOD -> "GOOD"
+            AutoLaserPlane.QualityGrade.GOOD -> if (orb?.baPolished == true) "GOOD · BA" else "GOOD"
             AutoLaserPlane.QualityGrade.FAIR -> "FAIR"
             AutoLaserPlane.QualityGrade.BAD -> "BAD"
             null -> when {
                 ov.laserPaused -> "LASER OFF"
+                orb?.baSolving == true -> "SOLVING BA"
+                orb?.solving == true -> "SOLVING"
+                (orb?.framesAccepted ?: 0) > 0 -> "ORBIT"
                 ov.surfaceDetected -> "SWEEP"
                 else -> null
             }
@@ -1007,12 +1012,14 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             AutoLaserPlane.QualityGrade.BAD -> Color.rgb(239, 68, 68)
             null -> when {
                 ov.laserPaused -> Color.rgb(148, 163, 184)
-                ov.surfaceDetected -> Color.rgb(56, 189, 248)
+                (orb?.framesAccepted ?: 0) > 0 || ov.surfaceDetected -> Color.rgb(56, 189, 248)
                 else -> Color.argb(190, 56, 189, 248)
             }
         }
         val zRangeStr = if (ov.zMinMm.isFinite() && ov.zMaxMm.isFinite() && ov.zMaxMm > ov.zMinMm) {
             String.format(loc, "%.0f–%.0fcm", ov.zMinMm / 10.0, ov.zMaxMm / 10.0)
+        } else if (lp != null && lp.zSpanMm > 1.0) {
+            String.format(loc, "span %.0fmm", lp.zSpanMm)
         } else {
             String.format(loc, "%.0fmm", ov.zSpanMm)
         }
@@ -1024,6 +1031,17 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 lp.yawDeg,
                 lp.rollDeg,
             )
+            orb != null -> {
+                val why = when (orb.rejectReason) {
+                    "motion_fast" -> " (move slower)"
+                    "few_laser_px" -> if (ov.laserPaused) " (laser OFF)" else " (aim laser on object)"
+                    "pointing_straight_down" -> " (tilt ~30–45° toward object)"
+                    "solving_ba" -> " (running 6-DoF BA…)"
+                    "solving" -> " (fitting 3-DoF plane…)"
+                    else -> ""
+                }
+                "Orbit any 3D object on desk ≥60° across ≥3 angles$why"
+            }
             ov.surfaceDetected -> String.format(
                 loc,
                 "Flat ±%.1fmm · %d/%d bins · %s · Az %.0f°",
@@ -1033,18 +1051,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 zRangeStr,
                 ov.azimuthSpanDeg,
             )
-            else -> {
-                val why = when (ov.rejectReason) {
-                    "motion_fast" -> " (move slower)"
-                    "mad_high" -> " (surface not flat)"
-                    "few_laser_px" -> if (ov.laserPaused) " (laser OFF)" else " (laser not visible)"
-                    "few_landmarks", "too_few_front" -> " (need textured surface)"
-                    "not_2d_spread" -> " (need wider flat area)"
-                    "grazing_view" -> " (face surface more squarely)"
-                    else -> ""
-                }
-                "Aim at flat textured desk/wall · sweep 15–45 cm & rotate ≥75°$why"
-            }
+            else -> "Orbit any 3D object on desk ≥60° across ≥3 angles"
         }
         val line2 = if (lp != null) {
             val azPart = if (lp.azimuthSpanDeg.isFinite()) String.format(loc, " · Az %.0f°", lp.azimuthSpanDeg) else ""
@@ -1052,7 +1059,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             val errPart = if (lp.estErr30cmMm.isFinite()) String.format(loc, " · @30cm ±%.1fmm", lp.estErr30cmMm) else ""
             String.format(
                 loc,
-                "MAD %.2fmm · %s (%db)%s%s%s",
+                "MAD %.2fmm · %s (%d ang)%s%s%s",
                 lp.residualMadMm,
                 zRangeStr,
                 lp.activeBins,
@@ -1060,6 +1067,28 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 deskPart,
                 errPart,
             )
+        } else if (orb != null) {
+            if (ov.laserPaused) {
+                String.format(
+                    loc,
+                    "Angles %d/%d · Az %.0f°/%.0f° · Frames %d · turn laser ON",
+                    orb.sectorsPopulated,
+                    orb.requiredSectors,
+                    orb.azimuthSpanDeg,
+                    orb.requiredSpanDeg,
+                    orb.framesAccepted,
+                )
+            } else {
+                String.format(
+                    loc,
+                    "Angles %d/%d · Az %.0f°/%.0f° · Frames %d (target ≥20)",
+                    orb.sectorsPopulated,
+                    orb.requiredSectors,
+                    orb.azimuthSpanDeg,
+                    orb.requiredSpanDeg,
+                    orb.framesAccepted,
+                )
+            }
         } else {
             if (ov.laserPaused) {
                 String.format(
@@ -1082,15 +1111,12 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val line3: String? = if (lp != null) {
             val weak = lp.weakReasons()
             if (grade == AutoLaserPlane.QualityGrade.GOOD) {
-                val sYaw = if (lp.sigmaYawDeg.isFinite()) String.format(loc, "σYaw %.2f°", lp.sigmaYawDeg) else ""
-                val sRoll = if (lp.sigmaRollDeg.isFinite()) String.format(loc, " · σRoll %.2f°", lp.sigmaRollDeg) else ""
-                val biasStr = if (lp.maxBinBiasMm.isFinite()) String.format(loc, " · Bias %.1fmm", lp.maxBinBiasMm) else ""
-                "Ready to scan ($sYaw$sRoll$biasStr)"
+                "Solved — tap Save Plane (or Solve BA after full orbit)"
             } else if (ov.laserPaused) {
                 val need = if (weak.isNotEmpty()) " (" + weak.take(2).joinToString(" · ") + ")" else ""
-                "Laser OFF — turn ON to continue sweeping$need"
+                "Laser OFF — turn ON to continue orbiting$need"
             } else if (weak.isNotEmpty()) {
-                "Keep sweeping: " + weak.take(3).joinToString(" · ")
+                "Keep orbiting: " + weak.take(3).joinToString(" · ")
             } else null
         } else null
 
@@ -1099,7 +1125,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val rowGap = 13.5f * dp
         val badgePadX = 5f * dp
         val badgeW = if (badgeText != null) refitBadgeTextPaint.measureText(badgeText) + badgePadX * 2f + 6f * dp else 0f
-        val bins = ov.binFill
+        val bins = if (orb != null) FloatArray(0) else ov.binFill
         val showBinBar = bins.isNotEmpty()
         val binBarH = if (showBinBar) 13f * dp else 0f
         val line3H = if (line3 != null) rowGap else 0f
@@ -1270,32 +1296,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             line2Hint = "Laser stays live for focus/scale · 0 scan pts saved until Start"
             accentColor = Color.rgb(251, 191, 36)
         } else {
-            val prefix = when {
-                mov.baLocked -> "BA-LOCK MAP"
-                mov.preScanActive -> "PRE-SCAN VIO"
-                else -> "VIO MAP"
-            }
+            val prefix = if (mov.preScanActive) "PRE-SCAN VIO" else "VIO POINTS"
             val loopPart = if (mov.loopClosures > 0) " · ${mov.loopClosures} loops" else ""
-            val detailPart = if (mov.baLocked && mov.roiMapPts > 0 && mov.roiMapPts < mov.totalMapPts) {
-                "${mov.roiMapPts} obj + ${mov.totalMapPts - mov.roiMapPts} ctx"
-            } else {
-                "${mov.frozenMapPts} mem"
-            }
-            line1 = "$prefix · ${mov.totalMapPts} pts ($detailPart · ${mov.loopAnchors} KFs$loopPart)"
-            line2Hint = when {
-                mov.baLocked && mov.preScanActive ->
-                    "Zero-drift 3D jig locked — tap Start Scan"
-                mov.preScanActive && mov.loopAnchors >= 6 ->
-                    "Ready: tap Lock Map to freeze 3D points (or Start Scan to auto-lock)"
-                mov.preScanActive ->
-                    "Orbit 360° to capture points on all sides → tap Lock Map"
-                else -> null
-            }
-            accentColor = when {
-                mov.baLocked -> Color.rgb(34, 229, 139)
-                mov.preScanActive -> Color.rgb(0, 229, 255)
-                else -> Color.rgb(56, 189, 248)
-            }
+            line1 = "$prefix · ${mov.totalMapPts} pts (${mov.loopAnchors} KFs$loopPart)"
+            line2Hint = if (mov.preScanActive) {
+                "Laser OFF (HD photos) — orbit object, then tap Start Scan"
+            } else null
+            accentColor = if (mov.preScanActive) Color.rgb(0, 229, 255) else Color.rgb(56, 189, 248)
         }
 
         val visMem = objN + bgN

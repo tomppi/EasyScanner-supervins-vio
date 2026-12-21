@@ -136,12 +136,14 @@ endfunction()
 embed_vk_compute_shader(mnn64_batch MNN64_BATCH_SPV_HDR)
 embed_vk_compute_shader(mnn128_batch MNN128_BATCH_SPV_HDR)
 embed_vk_compute_shader(zncc_batch ZNCC_BATCH_SPV_HDR)
+embed_vk_compute_shader(bilat_q8 BILAT_Q8_SPV_HDR)
 embed_vk_compute_shader(stereo_rect_pyr STEREO_RECT_PYR_SPV_HDR)
 embed_vk_compute_shader(pyr_down PYR_DOWN_SPV_HDR)
 add_custom_target(vk_compute_shaders DEPENDS
   "${MNN64_BATCH_SPV_HDR}"
   "${MNN128_BATCH_SPV_HDR}"
   "${ZNCC_BATCH_SPV_HDR}"
+  "${BILAT_Q8_SPV_HDR}"
   "${STEREO_RECT_PYR_SPV_HDR}"
   "${PYR_DOWN_SPV_HDR}"
 )
@@ -162,6 +164,10 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/offline_raco_aliked_lg.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fastsam_tflite.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vk_compute_hub.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_live_pipeline_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_laser_sweep_loop_closer.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_laser_plane_solvers.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_laser_exporter.cpp
 )
 add_dependencies(supervins_jni vk_compute_shaders)
 set_target_properties(supervins_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

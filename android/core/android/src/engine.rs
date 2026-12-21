@@ -939,7 +939,16 @@ impl Engine {
             stripe::to_laser_plane(px, &k, n, d, |i, x| {
                 // Camera-frame metric laser points depend only on calibrated K and laser plane,
                 // so emit them even when the calibration board is out of view (freehand VIO mode).
-                laser_cam.push([x[0] as f32, x[1] as f32, x[2] as f32]);
+                // Reject extreme grazing / far outliers so downstream RS/VIO never sees wild depths.
+                if x[0].is_finite()
+                    && x[1].is_finite()
+                    && x[2].is_finite()
+                    && x[2] >= 60.0
+                    && x[2] <= 2400.0
+                    && x[0].hypot(x[1]) <= 2.5 * x[2]
+                {
+                    laser_cam.push([x[0] as f32, x[1] as f32, x[2] as f32]);
+                }
                 if let Some(p) = board_pose {
                     let b = p.to_board(x);
                     if vol.contains(&p, b, up) {

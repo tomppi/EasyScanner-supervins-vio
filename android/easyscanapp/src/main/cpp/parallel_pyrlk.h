@@ -13,6 +13,7 @@
 #include <opencv2/video/tracking.hpp>
 
 #include "cpu_topology.h"
+#include "optical_flow_pyr_pool.h"
 
 namespace supervins {
 
@@ -28,7 +29,14 @@ namespace supervins {
 class ParallelPyrLkPool {
 public:
   static ParallelPyrLkPool &instance() {
-    static ParallelPyrLkPool pool;
+    static ParallelPyrLkPool pool(/*stereo_pool=*/false);
+    return pool;
+  }
+
+  /// Dedicated Stage-2 stereo-matching pool (`vio-st-match` + 1 helper `vio-stlk-0` = 2 threads
+  /// matching 2 `BIG_VIO` cores 1:1 at nice -5) so `vio-vis` on PRIME never contends on `call_mtx_`.
+  static ParallelPyrLkPool &stereoInstance() {
+    static ParallelPyrLkPool pool(/*stereo_pool=*/true);
     return pool;
   }
 
@@ -50,6 +58,10 @@ public:
       err.clear();
       return;
     }
+    // Populate 16-wide NEON Scharr tiles on `pyr0` strictly for the patches queried by `prevPts`
+    // (~0.08-0.15 ms L2/L3-hot vs ~7.5 ms full-frame 47.5 MB DRAM writes, 100% bit-identical).
+    PyramidSlabPool::instance().ensureDerivForPoints(pyr0, prevPts, winSize, maxLevel);
+
     const bool useInitFlow = (flags & cv::OPTFLOW_USE_INITIAL_FLOW) != 0;
     if (!useInitFlow || nextPts.size() != n) {
       nextPts = prevPts;
@@ -65,7 +77,7 @@ public:
     std::lock_guard<std::mutex> call_lk(call_mtx_);
     const bool gpuLaser = isGpuLaserOffloadActive();
     const int totalWorkers = (int)workers_.size();
-    const int activeWorkers = gpuLaser ? totalWorkers : std::min(totalWorkers, 2);
+    const int activeWorkers = totalWorkers;
 
     job_.pyr0 = &pyr0;
     job_.pyr1 = &pyr1;
@@ -146,14 +158,26 @@ private:
     std::exception_ptr firstExc = nullptr;
   };
 
-  ParallelPyrLkPool() {
+  explicit ParallelPyrLkPool(bool stereo_pool)
+      : stereo_pool_(stereo_pool),
+        worker_nice_(stereo_pool ? -5 : -6) {
     const auto &topo = cachedCpuTopology();
-    // On 4+ BIG-core SoCs (e.g. Fold5 cpu3..6 + PRIME cpu7): allow up to 3 pool workers (+ calling
-    // PRIME thread = 4 fast threads) when GPU laser offload is active; in CPU laser mode dispatch
-    // is dynamically capped to min(workers, 2) on BIG_VIO so BIG_LASER keeps exact isolation.
-    const int nWorkers = (topo.big.size() >= 4)
-        ? 3
-        : ((topo.big.size() >= 2) ? std::min(2, std::max(1, (int)(topo.big.size() / 2))) : 0);
+    int nWorkers = 0;
+    if (stereo_pool_) {
+      // Calling `vio-st-match` thread already runs on `BIG_VIO` (2 cores on Fold5 cpu5..6),
+      // so 1 helper worker gives 2 total threads (1:1 with `BIG_VIO`, zero oversubscription).
+      nWorkers = (topo.big.size() >= 3) ? 1 : 0;
+    } else {
+      // Match worker count 1:1 to BIG_VIO core count (e.g. 2 workers on Fold5 cpu5..6 + calling
+      // PRIME thread cpu7 = 3 fast cores with zero oversubscription and zero spillover onto BIG_LASER).
+      if (topo.big.size() >= 4) {
+        nWorkers = std::min(3, (int)(topo.big.size() - topo.big.size() / 2));
+      } else if (topo.big.size() == 3) {
+        nWorkers = 2;
+      } else if (topo.big.size() >= 2) {
+        nWorkers = 1;
+      }
+    }
     workers_.reserve((size_t)nWorkers);
     for (int i = 0; i < nWorkers; ++i) {
       workers_.emplace_back([this, i] { workerLoop(i); });
@@ -213,9 +237,9 @@ private:
 
   void workerLoop(int idx) {
     char tag[24];
-    snprintf(tag, sizeof(tag), "vio-lk-%d", idx);
+    snprintf(tag, sizeof(tag), stereo_pool_ ? "vio-stlk-%d" : "vio-lk-%d", idx);
     bool pinnedGpuLaser = isGpuLaserOffloadActive();
-    pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, -6);
+    pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, worker_nice_);
     std::condition_variable &myCv = (idx < 2) ? cv_ : cv_extra_;
     uint64_t seenEpoch = 0;
     for (;;) {
@@ -231,7 +255,7 @@ private:
       }
       if (curGpuLaser != pinnedGpuLaser) {
         pinnedGpuLaser = curGpuLaser;
-        pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, -6);
+        pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, worker_nice_);
       }
       try {
         runSlices();
@@ -246,6 +270,8 @@ private:
     }
   }
 
+  bool stereo_pool_ = false;
+  int worker_nice_ = -6;
   std::mutex call_mtx_;
   std::mutex mtx_;
   std::condition_variable cv_;
@@ -272,6 +298,21 @@ inline void parallelCalcOpticalFlowPyrLK(
     cv::TermCriteria criteria,
     int flags = 0) {
   ParallelPyrLkPool::instance().calcOpticalFlowPyrLK(
+      pyr0, pyr1, prevPts, nextPts, status, err, winSize, maxLevel, criteria, flags);
+}
+
+inline void parallelCalcOpticalFlowPyrLKStereo(
+    const std::vector<cv::Mat> &pyr0,
+    const std::vector<cv::Mat> &pyr1,
+    const std::vector<cv::Point2f> &prevPts,
+    std::vector<cv::Point2f> &nextPts,
+    std::vector<uchar> &status,
+    std::vector<float> &err,
+    cv::Size winSize,
+    int maxLevel,
+    cv::TermCriteria criteria,
+    int flags = 0) {
+  ParallelPyrLkPool::stereoInstance().calcOpticalFlowPyrLK(
       pyr0, pyr1, prevPts, nextPts, status, err, winSize, maxLevel, criteria, flags);
 }
 

@@ -1,0 +1,136 @@
+#version 450
+
+// Shared-Memory 3x3 Bilateral Filter Compute Shader (Vulkan 1.1 core, zero extensions).
+//
+// Each 16x8 workgroup (128 threads = 2 Wave64s on Adreno 740) cooperatively loads a 66x10
+// tile of raw sensor pixels via integer `texelFetch` (1.29 fetches/pixel instead of 9 bilinear
+// fetches/pixel, zero duplicate global memory loads), evaluates the exact FP32 3x3 bilateral
+// filter in shared memory, and in a single fused pass writes:
+//   1) Coalesced 4x uint8 level-0 mono pyramid pixels (`flags & 1u`, 100% bit-identical), and/or
+//   2) Coalesced 2x uint16 Q8.8 fixed-point pixels (`flags & 2u`, 1/256 grey-level sub-LSB
+//      precision) for exact FP32 bilinear stereo undistort+rectify with zero R8 pre-quantization!
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) writeonly buffer PyrBuf {
+    uint dst_pyr_words[];
+};
+
+layout(std430, binding = 1) writeonly buffer Q8Buf {
+    uint dst_q8_words[];
+};
+
+layout(binding = 2) uniform sampler2D uSrcTex;
+
+layout(push_constant) uniform BilatParams {
+    uint src_w;
+    uint src_h;
+    uint mono_stride_u32;
+    uint mono_offset_u32;
+    uint q8_stride_u32;
+    uint q8_offset_u32;
+    // Bit 0: write_mono (uint8x4), Bit 1: write_q8 (uint16x2 Q8.8), Bits 8..23: sigma_r (Q8).
+    uint flags;
+    uint pad0;
+} pc;
+
+shared float s_tile[10][66];
+
+float evalBilateralTile(uint sy, uint sx, float inv_2sig2) {
+    float c = s_tile[sy][sx];
+    if (inv_2sig2 <= 0.0) return c;
+
+    float sum = c;
+    float wsum = 1.0;
+    float s;
+    float d;
+    float w;
+
+    // 4 axial neighbors (spatial weight exp(-0.5) = 0.60653066)
+    s = s_tile[sy][sx - 1u];
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy][sx + 1u];
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy - 1u][sx];
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy + 1u][sx];
+    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    // 4 diagonal neighbors (spatial weight exp(-1.0) = 0.36787944)
+    s = s_tile[sy - 1u][sx - 1u];
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy - 1u][sx + 1u];
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy + 1u][sx - 1u];
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    s = s_tile[sy + 1u][sx + 1u];
+    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
+
+    return sum / wsum;
+}
+
+void main() {
+    int bx = int(gl_WorkGroupID.x * 64u);
+    int by = int(gl_WorkGroupID.y * 8u);
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    int max_x = int(pc.src_w) - 1;
+    int max_y = int(pc.src_h) - 1;
+    for (uint idx = tid; idx < 10u * 66u; idx += 128u) {
+        uint ty = idx / 66u;
+        uint tx = idx - ty * 66u;
+        int sx = clamp(bx - 1 + int(tx), 0, max_x);
+        int sy = clamp(by - 1 + int(ty), 0, max_y);
+        s_tile[ty][tx] = texelFetch(uSrcTex, ivec2(sx, sy), 0).r * 255.0;
+    }
+    barrier();
+
+    uint word_x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint row_words_u8 = (pc.src_w + 3u) >> 2u;
+    if (word_x >= row_words_u8 || y >= pc.src_h) return;
+
+    float sigma_r = float((pc.flags >> 8u) & 0xFFFFu) * (1.0 / 256.0);
+    float inv_2sig2 = (sigma_r >= 0.5) ? (0.5 / (sigma_r * sigma_r)) : 0.0;
+
+    uint x0 = word_x << 2u;
+    uint sy = ly + 1u;
+    uint sx0 = (lx << 2u) + 1u;
+
+    float f0 = (x0 + 0u < pc.src_w) ? evalBilateralTile(sy, sx0 + 0u, inv_2sig2) : 0.0;
+    float f1 = (x0 + 1u < pc.src_w) ? evalBilateralTile(sy, sx0 + 1u, inv_2sig2) : 0.0;
+    float f2 = (x0 + 2u < pc.src_w) ? evalBilateralTile(sy, sx0 + 2u, inv_2sig2) : 0.0;
+    float f3 = (x0 + 3u < pc.src_w) ? evalBilateralTile(sy, sx0 + 3u, inv_2sig2) : 0.0;
+
+    if ((pc.flags & 1u) != 0u && word_x < pc.mono_stride_u32) {
+        uint p0 = (x0 + 0u < pc.src_w) ? uint(clamp(floor(f0 + 0.5), 0.0, 255.0)) : 0u;
+        uint p1 = (x0 + 1u < pc.src_w) ? uint(clamp(floor(f1 + 0.5), 0.0, 255.0)) : 0u;
+        uint p2 = (x0 + 2u < pc.src_w) ? uint(clamp(floor(f2 + 0.5), 0.0, 255.0)) : 0u;
+        uint p3 = (x0 + 3u < pc.src_w) ? uint(clamp(floor(f3 + 0.5), 0.0, 255.0)) : 0u;
+        dst_pyr_words[pc.mono_offset_u32 + y * pc.mono_stride_u32 + word_x] =
+            p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+    }
+
+    if ((pc.flags & 2u) != 0u) {
+        uint q0 = (x0 + 0u < pc.src_w) ? uint(clamp(floor(f0 * 256.0 + 0.5), 0.0, 65535.0)) : 0u;
+        uint q1 = (x0 + 1u < pc.src_w) ? uint(clamp(floor(f1 * 256.0 + 0.5), 0.0, 65535.0)) : 0u;
+        uint q2 = (x0 + 2u < pc.src_w) ? uint(clamp(floor(f2 * 256.0 + 0.5), 0.0, 65535.0)) : 0u;
+        uint q3 = (x0 + 3u < pc.src_w) ? uint(clamp(floor(f3 * 256.0 + 0.5), 0.0, 65535.0)) : 0u;
+        uint q8_wx = word_x << 1u;
+        uint row_base = pc.q8_offset_u32 + y * pc.q8_stride_u32;
+        if (q8_wx < pc.q8_stride_u32) {
+            dst_q8_words[row_base + q8_wx] = q0 | (q1 << 16u);
+        }
+        if (q8_wx + 1u < pc.q8_stride_u32) {
+            dst_q8_words[row_base + q8_wx + 1u] = q2 | (q3 << 16u);
+        }
+    }
+}

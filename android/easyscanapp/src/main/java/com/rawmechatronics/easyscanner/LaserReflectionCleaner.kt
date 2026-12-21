@@ -62,9 +62,37 @@ object LaserReflectionCleaner {
      * camera optical center on the rigid laser plane `n · X = d`, directly from sampled camera-frame
      * laser points. Returns `null` if points are insufficient or non-planar (planar RMS > 4 mm).
      */
+    private val nativeSuperVinsReady: Boolean by lazy {
+        runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+    }
+
     fun inferLaserEmitterCamMeters(
         framesPointsCamM: List<FloatArray>,
     ): FloatArray? {
+        if (framesPointsCamM.isEmpty()) return null
+        if (nativeSuperVinsReady && framesPointsCamM.size >= 8) {
+            val nativeEmitter = runCatching {
+                val nF = framesPointsCamM.size
+                val offsets = IntArray(nF)
+                val counts = IntArray(nF)
+                var totalFloats = 0
+                for (i in 0 until nF) {
+                    offsets[i] = totalFloats
+                    val c = framesPointsCamM[i].size / 3
+                    counts[i] = c
+                    totalFloats += c * 3
+                }
+                if (totalFloats >= 90) {
+                    val packed = FloatArray(totalFloats)
+                    for (i in 0 until nF) {
+                        val len = counts[i] * 3
+                        if (len > 0) System.arraycopy(framesPointsCamM[i], 0, packed, offsets[i], len)
+                    }
+                    true to NativeLib.nativeInferLaserEmitterCamMeters(packed, offsets, counts, nF)
+                } else null
+            }.getOrNull()
+            if (nativeEmitter != null) return nativeEmitter.second
+        }
         val sample = ArrayList<Double>(1500)
         val totalFrames = framesPointsCamM.size
         if (totalFrames == 0) return null
@@ -183,6 +211,37 @@ object LaserReflectionCleaner {
         val t0 = System.nanoTime()
         if (count < MIN_CLEAN_POINTS) {
             return CleanResult(false, count, 0, count, 0, 0, 0, 0, 0.0, "too_few_pts")
+        }
+        if (nativeSuperVinsReady) {
+            val nativeRes = runCatching {
+                val stats7 = IntArray(7)
+                val reason1 = arrayOfNulls<String>(1)
+                val applied = NativeLib.nativeCleanLaserReflections(
+                    worldXyzM = worldXyzM,
+                    worldCamM = worldCamM,
+                    frameIds = frameIds,
+                    count = count,
+                    worldEmitterM = worldEmitterM,
+                    voxelMm = voxelMm,
+                    sweepBucketFrames = sweepBucketFrames,
+                    outStats7 = stats7,
+                    outReason1 = reason1,
+                )
+                val elapsedMs = (System.nanoTime() - t0) / 1e6
+                CleanResult(
+                    applied = applied,
+                    keptCount = stats7[0],
+                    droppedCount = stats7[1],
+                    totalCount = stats7[2],
+                    behindOpaqueCount = stats7[3],
+                    ghostVoxelCount = stats7[4],
+                    carvedAirCount = stats7[5],
+                    isolatedSpeckCount = stats7[6],
+                    elapsedMs = elapsedMs,
+                    bypassReason = reason1[0].orEmpty(),
+                )
+            }.getOrNull()
+            if (nativeRes != null) return nativeRes
         }
         val hasEmitter = worldEmitterM != null && worldEmitterM.size >= count * 3
 

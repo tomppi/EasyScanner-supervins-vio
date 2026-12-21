@@ -23,6 +23,9 @@ class VioMemoryOverlay {
         private const val OCC_GRID_W = 240
         private const val OCC_GRID_H = 180
         private const val OCC_GRID_LEN = OCC_GRID_W * OCC_GRID_H
+        private val hasNativeProjector: Boolean by lazy {
+            runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+        }
     }
 
     class FrameSnapshot(capacity: Int) {
@@ -101,7 +104,26 @@ class VioMemoryOverlay {
         }
 
         if (worldCount == 0 || (fetchCounter++ % 6) == 0) {
-            worldCount = vio.getPersistentMapPointsWorld(wBuf, MAX_POINTS)
+            var n = 0
+            val active = vio.getWorldLandmarks(256)
+            val aPts = (active.size / 3).coerceAtMost(MAX_POINTS)
+            for (i in 0 until aPts) {
+                wBuf[n * 4 + 0] = active[i * 3 + 0]
+                wBuf[n * 4 + 1] = active[i * 3 + 1]
+                wBuf[n * 4 + 2] = active[i * 3 + 2]
+                wBuf[n * 4 + 3] = 0f
+                n++
+            }
+            val anchors = vio.getLoopAnchorPointsWorld((MAX_POINTS - n).coerceAtMost(1024))
+            val kPts = (anchors.size / 3).coerceAtMost(MAX_POINTS - n)
+            for (i in 0 until kPts) {
+                wBuf[n * 4 + 0] = anchors[i * 3 + 0]
+                wBuf[n * 4 + 1] = anchors[i * 3 + 1]
+                wBuf[n * 4 + 2] = anchors[i * 3 + 2]
+                wBuf[n * 4 + 3] = FLAG_FROZEN.toFloat()
+                n++
+            }
+            worldCount = n
         }
 
         val dst = snapSlots[writeSlotIdx]
@@ -113,12 +135,12 @@ class VioMemoryOverlay {
             roiActive = roiActive,
             dst = dst,
         )
-        dst.totalMapPts = maxOf(vio.localMapLandmarks, worldCount)
-        dst.frozenMapPts = vio.localMapFrozen
+        dst.totalMapPts = worldCount
+        dst.frozenMapPts = dst.memBgCount + dst.memObjCount
         dst.loopAnchors = vio.loopAnchorCount
         dst.loopClosures = vio.loopClosureCount
         dst.preScanActive = preScanActive
-        dst.baLocked = vio.localMapBaLocked
+        dst.baLocked = false
         dst.vioInitialized = true
         latest = dst
         writeSlotIdx = 1 - writeSlotIdx
@@ -133,6 +155,38 @@ class VioMemoryOverlay {
         roiActive: Boolean,
         dst: FrameSnapshot,
     ) {
+        if (hasNativeProjector) {
+            val counts5 = IntArray(5)
+            val ok = runCatching {
+                NativeLib.nativeProjectVioMemoryBuckets(
+                    worldXyzw = worldXyzw,
+                    count = count,
+                    poseR9 = poseWorldToCam.r,
+                    poseT3 = poseWorldToCam.t,
+                    fx = cam.fx, fy = cam.fy, cx = cam.cx, cy = cam.cy,
+                    dist5 = cam.dist,
+                    frameW = cam.width, frameH = cam.height,
+                    roiActive = roiActive,
+                    sensorRotDeg = 0,
+                    viewScale = 1f,
+                    viewOffsetX = 0f,
+                    viewOffsetY = 0f,
+                    outMemBgPx = dst.memBgPx,
+                    outMemObjPx = dst.memObjPx,
+                    outActivePx = dst.activePx,
+                    outRelockPx = dst.relockPx,
+                    outCounts5 = counts5,
+                )
+            }.getOrDefault(false)
+            if (ok) {
+                dst.memBgCount = counts5[0]
+                dst.memObjCount = counts5[1]
+                dst.activeCount = counts5[2]
+                dst.relockCount = counts5[3]
+                dst.roiMapPts = counts5[4]
+                return
+            }
+        }
         val r = poseWorldToCam.r
         val r00 = r[0].toFloat(); val r01 = r[1].toFloat(); val r02 = r[2].toFloat()
         val r10 = r[3].toFloat(); val r11 = r[4].toFloat(); val r12 = r[5].toFloat()

@@ -933,4 +933,82 @@ class StereoLaserTriangulatorTest {
         assertEquals("All 45 real blooming box pts must be kept", 45, gate.keptCount)
         assertEquals("All 30 nearby blooming reflection pts must be rejected by edge-pinned peak guard", 30, gate.droppedCount)
     }
+
+    @Test
+    fun compensateSyncTransformInPlaceMatchesAllocatingVersion() {
+        val tUwFromWide = doubleArrayOf(
+            0.9998, -0.0150, 0.0132, -0.01492,
+            0.0152, 0.9998, -0.0121, 0.0004,
+            -0.0130, 0.0123, 0.9998, -0.0012,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val omega = doubleArrayOf(0.25, -0.42, 0.18)
+        val vel = doubleArrayOf(-0.12, 0.08, 0.15)
+        val ref = StereoLaserTriangulator.compensateSyncTransform(tUwFromWide, 0.0042, omega, vel)
+        val inPlace = DoubleArray(16)
+        StereoLaserTriangulator.compensateSyncTransformInPlace(tUwFromWide, 0.0042, omega, vel, inPlace)
+        for (i in 0 until 16) {
+            assertEquals("element $i must match exactly", ref[i], inPlace[i], 1e-12)
+        }
+    }
+
+    @Test
+    fun uwPlaneGateRecoversStripeShiftedPastNominalCapByUnlockedZMountWhileRejectingReflection() {
+        // Unlocked-Z mount seating shift: nominal plane says B = 52.2 mm, but re-seated phone sits at
+        // true B = 57.4 mm -> at Z ≈ 220 mm across 1440x1080 UW (uwScale = 1.5, nominal biasCap = 6.75 px),
+        // the entire real stripe shifts by ~-9.6 px (> 6.75 px nominal cap, within 16.5 px Tier-2 cap!).
+        val wideCam = StereoLaserTriangulator.CameraModel(1920, 1440, 1296.0, 1296.0, 960.0, 720.0)
+        val uwCam = StereoLaserTriangulator.CameraModel(1440, 1080, 568.0, 568.0, 720.0, 540.0)
+        val tUwFromWide = doubleArrayOf(
+            1.0, 0.0, 0.0, 0.01492,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        )
+        val nominalPlaneDMm = 52.2
+        val trueSeatedDMm = 57.4
+        val uw = makeDarkUwYuv(1440, 1080)
+
+        val wideList = ArrayList<Float>()
+        val camList = ArrayList<Float>()
+        val uUv = DoubleArray(2)
+
+        // 90 real stripe points on re-seated mount (true Z = 220 mm, nominal plane predicts Z = 200.1 mm -> ~-4.2..9.5 px shift;
+        // let's use Z_true = 175 mm so nominal Z_plane = 159.1 mm -> epipolar shift = 568*14.92*(1/159.1 - 1/175) = +4.84 px,
+        // or trueSeatedDMm = 61.5 mm at Z_true = 185 mm -> nominal Z_plane = 157.0 mm -> shift = +8.2 px > 6.75 px nominal cap!).
+        val seatedDMm = 61.5
+        for (i in 0 until 90) {
+            val zTrueM = 0.185
+            val dxW = (seatedDMm * 0.001) / zTrueM
+            val dyW = -0.18 + i * 0.0038
+            val zNomMm = nominalPlaneDMm / dxW
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * zNomMm).toFloat()); camList.add((dyW * zNomMm).toFloat()); camList.add(zNomMm.toFloat())
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, zTrueM, tUwFromWide, uwCam, uUv))
+            paintGreenLaserDot(uw, uUv[0], uUv[1])
+        }
+        // Plus 25 glossy mirror reflection points (Z_virt = 340 mm while dxW corresponds to Z_nom = 195 mm)
+        for (i in 0 until 25) {
+            val dxW = nominalPlaneDMm / 195.0
+            val dyW = -0.10 + i * 0.004
+            wideList.add((wideCam.fx * dxW + wideCam.cx).toFloat())
+            wideList.add((wideCam.fy * dyW + wideCam.cy).toFloat())
+            camList.add((dxW * 195.0).toFloat()); camList.add((dyW * 195.0).toFloat()); camList.add(195f)
+            assertTrue(StereoLaserTriangulator.projectWideRayPointToUw(dxW, dyW, 0.340, tUwFromWide, uwCam, uUv))
+            paintGreenLaserDot(uw, uUv[0], uUv[1])
+        }
+
+        val res = buildLaserFrameResult(wideList.toFloatArray(), camList.toFloatArray(), wideCam)
+        val gate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
+            result = res, wideCam = wideCam, uw = uw, uwCam = uwCam,
+            tUwFromWide = tUwFromWide,
+            planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = nominalPlaneDMm,
+            laserColor = "green",
+        )
+        assertTrue("Tier-2 mount-shift bias recovery must apply (sBias=${gate.sBiasPx}, reason=${gate.bypassReason})", gate.applied)
+        assertTrue("Expected |sBias| > 6.75 px nominal cap, got ${gate.sBiasPx}", abs(gate.sBiasPx) > 6.75)
+        assertEquals("All 90 real shifted points must be kept", 90, gate.keptCount)
+        assertEquals("All 25 off-plane reflection points must still be rejected", 25, gate.droppedCount)
+    }
 }

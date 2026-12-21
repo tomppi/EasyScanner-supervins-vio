@@ -47,7 +47,7 @@
 namespace supervins {
 
 constexpr int LOOP_DESC_DIM = 64;
-constexpr int LOOP_MAX_KF_KP = 400;
+constexpr int LOOP_MAX_KF_KP = 200;
 constexpr int LOOP_MAX_KEYFRAMES = 6000;
 // Raised legacy 15x15 UW + sparse 21x21 Wide patch retention cap (no destructive 320-KF halving).
 constexpr int LOOP_MAX_PATCH_KFS = 2000;
@@ -2089,6 +2089,14 @@ public:
     const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
     const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
     if (ang_deg >= SNAPSHOT_ANGLE_DEG) return true;
+    // Slow-sweep heartbeat: prevent multi-second keyframe gaps during careful handheld laser
+    // sweeps where camera motion stays below 5 cm / 10 deg for > 1 s (avoiding linear delta lag).
+    if (ts > 0.0 && last_snap_ts_ > 0.0 &&
+        (ts - last_snap_ts_) >= 1.0 &&
+        (dist >= 0.008 || ang_deg >= 1.5) &&
+        nkf < (LOOP_MAX_KEYFRAMES - 60)) {
+      return true;
+    }
     if (!stationary_retry_used_ &&
         ts > 0.0 && last_snap_ts_ > 0.0 &&
         (ts - last_snap_ts_) >= STATIONARY_RETRY_SEC &&
@@ -2115,11 +2123,20 @@ public:
     if (nkf >= LOOP_MAX_KEYFRAMES) return false;
     std::lock_guard<std::mutex> slk(snap_mtx_);
     if (!has_last_snap_) return true;
-    if ((p_CinW - last_snap_p_).norm() >= 0.60 * SNAPSHOT_DIST_M) return true;
+    const double dist = (p_CinW - last_snap_p_).norm();
+    if (dist >= 0.60 * SNAPSHOT_DIST_M) return true;
     const double tr = (last_snap_R_.transpose() * R_WC).trace();
     const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
     const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
     if (ang_deg >= 0.60 * SNAPSHOT_ANGLE_DEG) return true;
+    // Pre-stage 1920x1440 Wide luma ahead of the 1.0 s slow-sweep heartbeat so slow laser sweeps
+    // retain full Wide ZNCC tracks in Global BA instead of arriving with `has_wide = false`.
+    if (ts > 0.0 && last_snap_ts_ > 0.0 &&
+        (ts - last_snap_ts_) >= 0.85 &&
+        (dist >= 0.006 || ang_deg >= 1.1) &&
+        nkf < (LOOP_MAX_KEYFRAMES - 60)) {
+      return true;
+    }
     if (!stationary_retry_used_ &&
         ts > 0.0 && last_snap_ts_ > 0.0 &&
         (ts - last_snap_ts_) >= 0.80 * STATIONARY_RETRY_SEC &&
@@ -2140,14 +2157,18 @@ public:
     {
       std::lock_guard<std::mutex> slk(snap_mtx_);
       bool moved = !has_last_snap_;
+      bool heartbeat_moved = false;
       if (has_last_snap_) {
         const double dist = (kf.p_CinW_vio - last_snap_p_).norm();
         const double tr = (last_snap_R_.transpose() * kf.R_WC_vio).trace();
         const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
         const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
         moved = (dist >= SNAPSHOT_DIST_M) || (ang_deg >= SNAPSHOT_ANGLE_DEG);
+        heartbeat_moved = (kf.ts > 0.0 && last_snap_ts_ > 0.0 &&
+                           (kf.ts - last_snap_ts_) >= 1.0 &&
+                           (dist >= 0.008 || ang_deg >= 1.5));
       }
-      if (moved) {
+      if (moved || heartbeat_moved) {
         last_snap_p_ = kf.p_CinW_vio;
         last_snap_R_ = kf.R_WC_vio;
         has_last_snap_ = true;
@@ -3077,17 +3098,36 @@ public:
   /// Export spatially deduplicated 3D world coordinates (metres, drift-corrected) of saved
   /// LighterGlue virtual-anchor points across captured keyframes so live preview overlays can
   /// visualize where VIO + LighterGlue have memorized persistent 3D marks.
+  /// Non-blocking (`try_to_lock`): if `vio-loop` is currently running a 200-500 ms 6-DoF pose-graph
+  /// solve on `map_mtx_`, returns the latest cached snapshot immediately (< 2 us) so `es-proc` never stalls.
   std::vector<float> exportAnchorPointsWorld(int max_pts) {
     std::vector<float> out;
     if (max_pts <= 0) return out;
-    std::lock_guard<std::mutex> lk(map_mtx_);
-    if (keyframes_.empty()) return out;
-    out.reserve(static_cast<size_t>(max_pts) * 3);
+    const uint64_t cur_gen = reset_gen_.load(std::memory_order_acquire);
+    std::unique_lock<std::mutex> lk(map_mtx_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+      std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
+      if (cached_anchor_gen_ == cur_gen && !cached_anchor_pts_.empty()) {
+        const size_t n_floats = std::min<size_t>(
+            cached_anchor_pts_.size(), static_cast<size_t>(max_pts) * 3u);
+        out.assign(cached_anchor_pts_.begin(),
+                   cached_anchor_pts_.begin() + static_cast<ptrdiff_t>(n_floats));
+      }
+      return out;
+    }
+    if (keyframes_.empty()) {
+      std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
+      cached_anchor_pts_.clear();
+      cached_anchor_gen_ = cur_gen;
+      return out;
+    }
+    const int build_cap = std::max(max_pts, 1024);
+    out.reserve(static_cast<size_t>(build_cap) * 3);
     std::unordered_set<uint64_t> seen;
-    seen.reserve(static_cast<size_t>(max_pts) * 2);
+    seen.reserve(static_cast<size_t>(build_cap) * 2);
     // Walk newest keyframes first so marks around the active workspace have top priority.
     const int n_kf = static_cast<int>(keyframes_.size());
-    for (int k = n_kf - 1; k >= 0 && static_cast<int>(out.size() / 3) < max_pts; --k) {
+    for (int k = n_kf - 1; k >= 0 && static_cast<int>(out.size() / 3) < build_cap; --k) {
       const auto &kf = keyframes_[k];
       const Drift6DoF drift = (k < static_cast<int>(graph_nodes_.size()))
           ? graph_nodes_[k].finalDrift6DoF()
@@ -3095,7 +3135,7 @@ public:
       const bool has_drift = drift.isNonTrivial();
       const Eigen::Matrix3d R_d = has_drift ? drift.R() : Eigen::Matrix3d::Identity();
       const int n_kp = std::min<int>(kf.n_kp, static_cast<int>(kf.p3d_cam.size()));
-      for (int i = 0; i < n_kp && static_cast<int>(out.size() / 3) < max_pts; ++i) {
+      for (int i = 0; i < n_kp && static_cast<int>(out.size() / 3) < build_cap; ++i) {
         // Only export multi-view parallax-verified landmarks (has_3d >= 2) to VioSurfaceLaserCalibrator
         // and the refit overlay so 1-frame 15 mm stereo depths used by RANSAC PnP cannot bias the
         // fitted flat desk plane.
@@ -3119,6 +3159,16 @@ public:
         out.push_back(static_cast<float>(p_w.z()));
       }
     }
+    lk.unlock();
+    {
+      std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
+      cached_anchor_pts_ = out;
+      cached_anchor_gen_ = cur_gen;
+    }
+    const size_t max_floats = static_cast<size_t>(max_pts) * 3u;
+    if (out.size() > max_floats) {
+      out.resize(max_floats);
+    }
     return out;
   }
 
@@ -3133,16 +3183,11 @@ private:
 
   void workerLoop() {
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST)
+    // Always offload asynchronous live loop closure (MNN64 + LO-RANSAC PnP + UW/Wide ZNCC + 6-DoF
+    // pose graph) onto LITTLE cores so bursty multi-candidate searches never heat BIG cores or
+    // steal cycles from 30 Hz es-proc / VIO backend.
     bool pinned_gpu_offload = supervins::isGpuLaserOffloadActive();
-    if (pinned_gpu_offload) {
-      // GPU laser offload frees lower BIG cores: run bursty loop closure (MNN64 +
-      // PnP + UW/Wide ZNCC + 6-DoF pose graph) on BIG at nice +4 so it yields cleanly to
-      // es-proc (-8), vio-lk (-6), and vio-backend (-4) while closing loops ~3x faster than LITTLE.
-      pinCurrentThreadToCluster(CpuCluster::BIG, "vio-loop", 4);
-    } else {
-      // CPU laser mode: keep vio-loop on LITTLE +10 so BIG cores stay dedicated to es-proc & VIO.
-      pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", 10);
-    }
+    pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", pinned_gpu_offload ? 4 : 10);
 #endif
     while (true) {
       VirtualAnchorKeyframe kf;
@@ -3161,11 +3206,7 @@ private:
       const bool cur_gpu_offload = supervins::isGpuLaserOffloadActive();
       if (cur_gpu_offload != pinned_gpu_offload) {
         pinned_gpu_offload = cur_gpu_offload;
-        if (pinned_gpu_offload) {
-          pinCurrentThreadToCluster(CpuCluster::BIG, "vio-loop", 4);
-        } else {
-          pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", 10);
-        }
+        pinCurrentThreadToCluster(CpuCluster::LITTLE, "vio-loop", pinned_gpu_offload ? 4 : 10);
       }
 #endif
       processKeyframe(std::move(kf), skip_loop_search);
@@ -5147,6 +5188,11 @@ private:
   Drift6DoF target_drift6_;
   Drift6DoF smooth_drift6_;
   std::vector<LiveDriftSample> live_drift_log_;
+
+  // Lock-free fallback cache for `exportAnchorPointsWorld()` when `vio-loop` holds `map_mtx_`
+  mutable std::mutex anchor_cache_mtx_;
+  std::vector<float> cached_anchor_pts_;
+  uint64_t cached_anchor_gen_ = 0;
 };
 
 #endif  // !VIO_LOOP_HOST_TEST || VIO_LOOP_HOST_CLOSER

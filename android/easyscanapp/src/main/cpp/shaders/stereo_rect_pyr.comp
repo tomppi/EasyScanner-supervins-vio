@@ -1,14 +1,14 @@
 #version 450
 
-// Fused Analytical Stereo Undistort + Rectify Compute Shader (Vulkan 1.1 core).
+// Analytical Stereo Undistort + Rectify Compute Shader (Vulkan 1.1 core, zero extensions).
 //
-// Reads a raw uint8 grayscale camera image via hardware bilinear VK_FORMAT_R8_UNORM
-// sampler2D, evaluates exact Brown-Conrady analytical undistort+rectify from push
-// constants (zero remap texture upload), optionally applies linear photometric
-// gain+offset matching for cam1, and packs 4 horizontal uint8 output pixels into
-// one coalesced uint32 store in the level-0 pyramid SSBO.
+// Evaluates exact FP32 Brown-Conrady analytical undistort+rectify from push constants and
+// performs exact FP32 2x2 bilinear interpolation over the pre-filtered Q8.8 (1/256 grey-level
+// sub-LSB precision) source buffer produced by `bilat_q8.comp` — eliminating 9x redundant warped
+// bilinear texture fetches and 8x transcendental `exp()` per pixel with zero R8 pre-quantization
+// and zero 8-bit hardware sub-texel weight truncation!
 //
-// Zero extensions required (pure Vulkan 1.1 core); 128-byte push constants.
+// Strict 128-byte push constants (Vulkan 1.1 minimum guarantee).
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
@@ -16,17 +16,19 @@ layout(std430, binding = 0) writeonly buffer OutBuf {
     uint dst_words[];
 };
 
-layout(binding = 1) uniform sampler2D uSrcTex;
+layout(std430, binding = 1) readonly buffer SrcQ8Buf {
+    uint q8_words[];
+};
 
 layout(push_constant) uniform Params {
     uint  dst_w;
     uint  dst_h;
     uint  dst_stride_u32;
     uint  dst_offset_u32;
-    float inv_src_w;
-    float inv_src_h;
-    float src_max_x;
-    float src_max_y;
+    uint  src_w;
+    uint  src_h;
+    uint  q8_stride_u32;
+    uint  q8_offset_u32;
     float inv_rect_fx;
     float inv_rect_fy;
     float rect_cx;
@@ -50,57 +52,49 @@ layout(push_constant) uniform Params {
     float r22;
     float photo_gain;
     float photo_offset;
-    // Bit 0: apply_photo, Bit 1: identity_pass (skip undistort/rectify), Bits 8..23: bilat sigma_r (Q8).
+    // Bit 0: apply_photo, Bit 1: identity_pass (skip undistort/rectify).
     uint  flags_bilat;
 } pc;
 
-float sampleBilateral3x3(vec2 uv, float inv_2sig2) {
-    float c = textureLod(uSrcTex, uv, 0.0).r * 255.0;
-    if (inv_2sig2 <= 0.0) return c;
-
-    float dx = pc.inv_src_w;
-    float dy = pc.inv_src_h;
-    float sum = c;
-    float wsum = 1.0;
-
-    // 4 axial neighbors (spatial weight exp(-0.5) = 0.60653066)
-    float s;
-    float d;
-    float w;
-
-    s = textureLod(uSrcTex, uv + vec2(-dx, 0.0), 0.0).r * 255.0;
-    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2( dx, 0.0), 0.0).r * 255.0;
-    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2(0.0, -dy), 0.0).r * 255.0;
-    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2(0.0,  dy), 0.0).r * 255.0;
-    d = s - c; w = 0.60653066 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    // 4 diagonal neighbors (spatial weight exp(-1.0) = 0.36787944)
-    s = textureLod(uSrcTex, uv + vec2(-dx, -dy), 0.0).r * 255.0;
-    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2( dx, -dy), 0.0).r * 255.0;
-    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2(-dx,  dy), 0.0).r * 255.0;
-    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    s = textureLod(uSrcTex, uv + vec2( dx,  dy), 0.0).r * 255.0;
-    d = s - c; w = 0.36787944 * exp(-d * d * inv_2sig2); sum += w * s; wsum += w;
-
-    return sum / wsum;
+void readQ8RowPair(uint x0, uint x1, uint y, out float a, out float b) {
+    uint row_base = pc.q8_offset_u32 + y * pc.q8_stride_u32;
+    uint w0_idx = x0 >> 1u;
+    uint w1_idx = x1 >> 1u;
+    uint w0 = q8_words[row_base + w0_idx];
+    uint qa = (w0 >> ((x0 & 1u) << 4u)) & 0xFFFFu;
+    uint w1 = (w1_idx == w0_idx) ? w0 : q8_words[row_base + w1_idx];
+    uint qb = (w1 >> ((x1 & 1u) << 4u)) & 0xFFFFu;
+    a = float(qa) * (1.0 / 256.0);
+    b = float(qb) * (1.0 / 256.0);
 }
 
-uint sampleRectPixel(uint x, uint y, float inv_2sig2, bool apply_photo, bool identity_pass) {
+float sampleQ8Bilinear(float u_src, float v_src) {
+    int max_x = int(pc.src_w) - 1;
+    int max_y = int(pc.src_h) - 1;
+    int ix0 = clamp(int(floor(u_src)), 0, max_x);
+    int iy0 = clamp(int(floor(v_src)), 0, max_y);
+    float fx = clamp(u_src - float(ix0), 0.0, 1.0);
+    float fy = clamp(v_src - float(iy0), 0.0, 1.0);
+    uint x0 = uint(ix0);
+    uint x1 = uint(min(ix0 + 1, max_x));
+    uint y0 = uint(iy0);
+    uint y1 = uint(min(iy0 + 1, max_y));
+
+    float v00, v10, v01, v11;
+    readQ8RowPair(x0, x1, y0, v00, v10);
+    if (y1 == y0) {
+        return mix(v00, v10, fx);
+    }
+    readQ8RowPair(x0, x1, y1, v01, v11);
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+uint sampleRectPixel(uint x, uint y, float src_max_x, float src_max_y, bool apply_photo, bool identity_pass) {
     if (x >= pc.dst_w) return 0u;
     float u_src;
     float v_src;
     if (identity_pass) {
+        if (x >= pc.src_w || y >= pc.src_h) return 0u;
         u_src = float(x);
         v_src = float(y);
     } else {
@@ -128,13 +122,12 @@ uint sampleRectPixel(uint x, uint y, float inv_2sig2, bool apply_photo, bool ide
 
         u_src = pc.fx_src * xd + pc.cx_src;
         v_src = pc.fy_src * yd + pc.cy_src;
-        if (u_src < 0.0 || u_src > pc.src_max_x || v_src < 0.0 || v_src > pc.src_max_y) {
+        if (u_src < 0.0 || u_src > src_max_x || v_src < 0.0 || v_src > src_max_y) {
             return 0u;
         }
     }
 
-    vec2 uv = vec2((u_src + 0.5) * pc.inv_src_w, (v_src + 0.5) * pc.inv_src_h);
-    float luma = sampleBilateral3x3(uv, inv_2sig2);
+    float luma = sampleQ8Bilinear(u_src, v_src);
     if (apply_photo) {
         float mapped = luma * pc.photo_gain + pc.photo_offset;
         return uint(clamp(floor(mapped + 0.5), 1.0, 255.0));
@@ -149,14 +142,14 @@ void main() {
 
     bool apply_photo = (pc.flags_bilat & 1u) != 0u;
     bool identity_pass = (pc.flags_bilat & 2u) != 0u;
-    float sigma_r = float((pc.flags_bilat >> 8u) & 0xFFFFu) * (1.0 / 256.0);
-    float inv_2sig2 = (sigma_r >= 0.5) ? (0.5 / (sigma_r * sigma_r)) : 0.0;
+    float src_max_x = float(pc.src_w - 1u);
+    float src_max_y = float(pc.src_h - 1u);
 
     uint x0 = word_x << 2u;
-    uint p0 = sampleRectPixel(x0 + 0u, y, inv_2sig2, apply_photo, identity_pass);
-    uint p1 = sampleRectPixel(x0 + 1u, y, inv_2sig2, apply_photo, identity_pass);
-    uint p2 = sampleRectPixel(x0 + 2u, y, inv_2sig2, apply_photo, identity_pass);
-    uint p3 = sampleRectPixel(x0 + 3u, y, inv_2sig2, apply_photo, identity_pass);
+    uint p0 = sampleRectPixel(x0 + 0u, y, src_max_x, src_max_y, apply_photo, identity_pass);
+    uint p1 = sampleRectPixel(x0 + 1u, y, src_max_x, src_max_y, apply_photo, identity_pass);
+    uint p2 = sampleRectPixel(x0 + 2u, y, src_max_x, src_max_y, apply_photo, identity_pass);
+    uint p3 = sampleRectPixel(x0 + 3u, y, src_max_x, src_max_y, apply_photo, identity_pass);
 
     uint packed = p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
     dst_words[pc.dst_offset_u32 + y * pc.dst_stride_u32 + word_x] = packed;

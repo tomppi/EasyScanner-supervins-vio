@@ -386,4 +386,44 @@ class LaserAfSpotTrackerTest {
         assertFalse(tracker.hudState.hasLaser)
         assertTrue(tracker.hudState.laserLostMs >= LaserAfSpotTracker.LASER_LOST_WARN_MS)
     }
+
+    @Test
+    fun scanningFarJumpHoldsForFiveFullSecondsBeforeSwitchingToDistantPoint() {
+        val tracker = LaserAfSpotTracker()
+        val nearObj = LaserAfSpotTracker.SpotReading(
+            diopters = 4.0f, distanceM = 0.25f, pointCount = 16,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.OBJECT_BREAK,
+        )
+        val farFlat = LaserAfSpotTracker.SpotReading(
+            diopters = 2.0f, distanceM = 0.50f, pointCount = 80,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.FLAT_LINE,
+        )
+        val farObj = LaserAfSpotTracker.SpotReading(
+            diopters = 2.5f, distanceM = 0.40f, pointCount = 14,
+            readU = 960f, readV = 720f, mode = LaserAfSpotTracker.DetectionMode.OBJECT_BREAK,
+        )
+
+        // Lock onto 25 cm cube during active scan.
+        assertEquals(4.0f, tracker.update(nearObj, nowMs = 1000L, scanning = true), 0.01f)
+
+        // Slip off onto distant 50 cm background: must stay locked past 2 s and up to 4.9 s!
+        assertEquals(4.0f, tracker.update(farFlat, nowMs = 1050L, scanning = true), 0.01f)
+        assertTrue(tracker.hudState.holdingJump)
+        assertEquals(4.0f, tracker.update(farFlat, nowMs = 3500L, scanning = true), 0.01f) // +2450 ms < 5000 ms
+        assertTrue(tracker.hudState.holdingJump)
+        assertEquals(4.0f, tracker.update(farFlat, nowMs = 5950L, scanning = true), 0.01f) // +4900 ms < 5000 ms
+        assertTrue(tracker.hudState.holdingJump)
+
+        // Return to cube at +4950 ms -> jump cancelled cleanly, focus never left 25 cm!
+        assertEquals(4.0f, tracker.update(nearObj, nowMs = 6000L, scanning = true), 0.01f)
+        assertFalse(tracker.hudState.holdingJump)
+
+        // Jump farther onto distant 40 cm object during scan: also holds full 5000 ms, then glides.
+        assertEquals(4.0f, tracker.update(farObj, nowMs = 7000L, scanning = true), 0.01f)
+        assertEquals(4.0f, tracker.update(farObj, nowMs = 11950L, scanning = true), 0.01f) // +4950 ms < 5000 ms
+        assertTrue(tracker.hudState.holdingJump)
+        val moved = tracker.update(farObj, nowMs = 12050L, scanning = true) // +5050 ms >= 5000 ms
+        assertFalse(tracker.hudState.holdingJump)
+        assertTrue("Expected smooth glide farther after 5.0 s scanning hold, got $moved", moved in 3.2f..3.9f)
+    }
 }

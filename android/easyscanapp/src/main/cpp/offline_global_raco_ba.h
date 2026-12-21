@@ -354,6 +354,11 @@ public:
     int max_lg_upgrade_pairs = 0;          // When > 0, also upgrade weak/loop MNN pairs with LightGlue+
     int lg_upgrade_inlier_thresh = 180;    // Upgrade verified pairs with fewer inliers than this
     bool unfreeze_prescan_anchors = false; // Post-Scan BA: use Pre-Scan BA poses as init guess, not frozen pins
+    // When true (board-free laser plane on calibrated protected-baseline Stereo-UW rig), scale-align
+    // Pass-2 laser depths by the Pass-1 median ratio so a biased auto-plane never stretches true
+    // Stereo-UW visual scale before Post-BA 3-DoF laser-plane refinement runs.
+    bool preserve_visual_scale_for_laser = false;
+    int laser_frames_loaded = 0;           // Diagnostic: session laser frames loaded for post-Pass-1 tagging
     std::string offline_backend_label;
   };
 
@@ -376,6 +381,12 @@ public:
     int tracks_built = 0;
     int points_final = 0;
     int laser_depth_terms = 0;
+    int laser_frames_loaded = 0;
+    int laser_obs_tagged = 0;
+    int laser_gate_n = 0;
+    double laser_gate_med = 1.0;
+    double laser_gate_iqr = 0.0;
+    bool laser_gate_skipped = false;
     int patch_tracks_refined = 0;
     int patch_obs_refined = 0;
     int uw_obs_completed = 0;
@@ -1594,6 +1605,8 @@ public:
           "\"fixed_anchors\":%d,\"prescan_anchors\":%d,\"pairs_tried\":%d,\"seq_pairs\":%d,\"loop_pairs\":%d,"
           "\"match_backend\":\"%s\",\"mnn_ms\":%.1f,\"lg_calls\":%d,\"lg_ms\":%.1f,"
           "\"tracks\":%d,\"points\":%d,\"laser_terms\":%d,"
+          "\"laser_frames_loaded\":%d,\"laser_obs_tagged\":%d,\"laser_gate_n\":%d,"
+          "\"laser_gate_med\":%.4f,\"laser_gate_iqr\":%.4f,\"laser_gate_skipped\":%s,"
           "\"patch_tracks\":%d,\"patch_obs\":%d,\"uw_obs_completed\":%d,\"patch_ms\":%.1f,"
           "\"wide_tracks\":%d,\"wide_obs\":%d,\"wide_points_exported\":%d,\"wide_ms\":%.1f,\"wide_rms_hi_px\":%.3f,"
           "\"used_gpu_zncc\":%s,"
@@ -1609,6 +1622,8 @@ public:
           res.pairs_tried, res.seq_pairs_verified, res.loop_pairs_verified,
           match_backend, res.mnn_ms, res.lg_fallback_calls, res.lg_ms,
           res.tracks_built, res.points_final, res.laser_depth_terms,
+          res.laser_frames_loaded, res.laser_obs_tagged, res.laser_gate_n,
+          res.laser_gate_med, res.laser_gate_iqr, res.laser_gate_skipped ? "true" : "false",
           res.patch_tracks_refined, res.patch_obs_refined, res.uw_obs_completed, res.patch_ms,
           res.wide_tracks_added, res.wide_obs_added, res.wide_points_exported, res.wide_patch_ms, res.wide_final_rms_px,
           res.used_gpu_zncc ? "true" : "false",
@@ -2133,7 +2148,7 @@ public:
     }
 
     const double init_path_len = computePathLength(R_cw, t_cw);
-    res.init_rms_px = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+    res.init_rms_px = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points, &kfs);
 
     // Pass 1: pull loop-drifted segments together with generous Huber knee.
     // When full-scan laser depth tagging (`post_pass1_laser_depth_fn`) is active, run Pass 1
@@ -2146,7 +2161,7 @@ public:
                    R_cw, t_cw, points, opt.pass1_iters, opt.pass1_huber_px, opt_p1);
 
     // Re-triangulate & prune bad observations / behind-camera points.
-    retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.8, opt.min_tri_angle_deg);
+    retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.8, opt.min_tri_angle_deg, &kfs);
 
     // Snapshot Pass-1 state for strict Pass-2 rollback guard.
     const std::vector<Eigen::Matrix3d> R_cw_p1 = R_cw;
@@ -2154,7 +2169,7 @@ public:
     const std::vector<BaPoint> points_p1 = points;
     const std::vector<std::vector<float>> work_un_p1 = work_un;
     const std::vector<std::vector<uint8_t>> work_refined_p1 = work_refined;
-    const double rms_p1 = computeRawRmsPx(work_un_p1, snap.cam, R_cw_p1, t_cw_p1, points_p1);
+    const double rms_p1 = computeRawRmsPx(work_un_p1, snap.cam, R_cw_p1, t_cw_p1, points_p1, &kfs);
     int valid_p1 = 0;
     for (const auto& p : points_p1) if (p.valid) ++valid_p1;
 
@@ -2190,6 +2205,7 @@ public:
           std::chrono::steady_clock::now() - t_p0).count();
     }
 
+    res.laser_frames_loaded = opt.laser_frames_loaded;
     // Optional full-scan laser depth tagging onto ALL observations in `work_un` (both original
     // ZNCC-refined keypoints AND newly completed UW observations) using Pass-1's 6-DoF poses.
     // Initialize to all zeros so stale live 4.5-px edge-jumped / reflection depths NEVER leak!
@@ -2201,19 +2217,34 @@ public:
         work_laser_z[i].assign(n_obs_kf, 0.0f);
       }
       opt.post_pass1_laser_depth_fn(kfs, snap.cam, work_un, R_cw_p1, t_cw_p1, work_laser_z);
+      int tagged_cnt = 0;
+      for (int i = 0; i < M; ++i) {
+        for (float rz : work_laser_z[i]) {
+          if (std::isfinite(rz) && rz >= 0.06f && rz <= 2.50f) ++tagged_cnt;
+        }
+      }
+      res.laser_obs_tagged = tagged_cnt;
     }
     Options opt_p2 = opt;
     const std::vector<std::vector<float>>* laser_z_ptr =
         work_laser_z.empty() ? nullptr : &work_laser_z;
 
-    // Self-consistency pre-gate: before injecting tight laser depth priors into Pass-2 BA, verify
-    // that the laser plane agrees with Pass-1's visual triangulation (catches bumped/uncalibrated
-    // laser planes before biased laser terms can overpower IMU gravity or visual scale).
+    // Self-consistency pre-gate: verify that the laser plane agrees with Pass-1's well-constrained
+    // multi-view foreground visual triangulation (catches truly bumped/wrong-rig planes without
+    // falsely rejecting legitimate Pass-1 visual scale drift or noisy 2-view background outliers).
     if (opt_p2.use_laser_depth) {
-      std::vector<double> z_ratios;
-      z_ratios.reserve(points.size() * 2);
+      std::vector<Camera> cam0_kf_gate((size_t)M, snap.cam);
+      for (int i = 0; i < M; ++i) {
+        cam0_kf_gate[i] = snap.cam.withFocusCorrection(
+            kfs[i]->cam0_fx_sc, kfs[i]->cam0_fy_sc, kfs[i]->cam0_dcx, kfs[i]->cam0_dcy);
+      }
+      std::vector<double> z_ratios_hq;
+      std::vector<double> z_ratios_all;
+      z_ratios_hq.reserve(points.size() * 2);
+      z_ratios_all.reserve(points.size() * 2);
       for (const auto& pt : points) {
         if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
+        const bool multi_view = (pt.obs.size() >= 3);
         for (const auto& ob : pt.obs) {
           if (ob.kf < 0 || ob.kf >= M || ob.kp < 0) continue;
           const std::vector<float>& lz_vec =
@@ -2225,25 +2256,56 @@ public:
           if (!std::isfinite(raw_z) || raw_z < 0.06f || raw_z > 2.50f) continue;
           const Eigen::Vector3d xc = R_cw_p1[ob.kf] * pt.X + t_cw_p1[ob.kf];
           if (!xc.allFinite() || xc.z() <= 0.05) continue;
+          double reproj_px = 0.0;
+          if (ob.kp * 2 + 1 < (int)work_un[ob.kf].size()) {
+            const double ux = double(work_un[ob.kf][ob.kp * 2 + 0]);
+            const double uy = double(work_un[ob.kf][ob.kp * 2 + 1]);
+            reproj_px = std::hypot(
+                cam0_kf_gate[ob.kf].fx * (xc.x() / xc.z() - ux),
+                cam0_kf_gate[ob.kf].fy * (xc.y() / xc.z() - uy));
+          }
           const double r = xc.z() / double(raw_z);
-          if (r >= 0.50 && r <= 2.00) z_ratios.push_back(r);
+          if (r >= 0.50 && r <= 2.00) {
+            if (reproj_px <= 3.5) {
+              z_ratios_all.push_back(r);
+            }
+            if (multi_view && raw_z <= 1.20f && reproj_px <= 2.5) {
+              z_ratios_hq.push_back(r);
+            }
+          }
         }
       }
+      auto& z_ratios = (z_ratios_hq.size() >= 24) ? z_ratios_hq : z_ratios_all;
       if (z_ratios.size() >= 12) {
         std::sort(z_ratios.begin(), z_ratios.end());
         const size_t n = z_ratios.size();
         const double med = z_ratios[n / 2];
         const double p25 = z_ratios[n / 4];
         const double p75 = z_ratios[(3 * n) / 4];
-        const double iqr = p75 - p25;
-        if (std::fabs(med - 1.0) > 0.055 || iqr > 0.12) {
-          GBALOGW("Pass-2 laser depth skipped: plane-vs-visual mismatch (n=%zu med=%.4f iqr=%.4f)",
-                  n, med, iqr);
+        const double rel_iqr = (p75 - p25) / std::max(med, 1e-6);
+        res.laser_gate_n = static_cast<int>(n);
+        res.laser_gate_med = med;
+        res.laser_gate_iqr = rel_iqr;
+        // Tolerance 12% median (covers Pass-1 visual scale drift up to ±8-10% + plane tol)
+        // and 18% relative IQR (rejects truly uncalibrated/bumped planes while surviving foreground depth mix).
+        if (std::fabs(med - 1.0) > 0.12 || rel_iqr > 0.18 ||
+            (opt_p2.preserve_visual_scale_for_laser && (std::fabs(med - 1.0) > 0.012 || rel_iqr > 0.055))) {
+          GBALOGW("Pass-2 laser depth skipped: plane-vs-visual mismatch (n=%zu med=%.4f rel_iqr=%.4f hq=%zu preserve_vis=%d)",
+                  n, med, rel_iqr, z_ratios_hq.size(), opt_p2.preserve_visual_scale_for_laser ? 1 : 0);
+          res.laser_gate_skipped = true;
           opt_p2.use_laser_depth = false;
           laser_z_ptr = nullptr;
         } else {
-          GBALOG("Pass-2 laser depth consistency OK (n=%zu med=%.4f iqr=%.4f)", n, med, iqr);
+          GBALOG("Pass-2 laser depth consistency OK (n=%zu med=%.4f rel_iqr=%.4f hq=%zu)",
+                 n, med, rel_iqr, z_ratios_hq.size());
         }
+      } else {
+        // Fewer than 12 valid visual-vs-laser overlap ratios (e.g. plane bumped >2x outside [0.5, 2.0]):
+        // never inject unverified laser depth priors into Pass-2 BA!
+        GBALOGW("Pass-2 laser depth skipped: insufficient visual overlap ratios (n=%zu < 12)", z_ratios.size());
+        res.laser_gate_skipped = true;
+        opt_p2.use_laser_depth = false;
+        laser_z_ptr = nullptr;
       }
     }
 
@@ -2298,9 +2360,10 @@ public:
         laser_z_ptr);
 
     // Re-triangulate surviving UW & Wide tracks before final metrics & export.
-    retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg);
+    retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg, &kfs);
     if (!wide_points.empty() && snap.has_cam1) {
-      retriangulateAndPruneWide(kfs, snap.cam1, R_cw, t_cw, wide_points, 2.0, opt.min_tri_angle_deg);
+      const double wide_f_scale = std::clamp(snap.cam1.fx / std::max(100.0, snap.cam.fx), 1.0, 2.5);
+      retriangulateAndPruneWide(kfs, snap.cam1, R_cw, t_cw, wide_points, 2.0 * wide_f_scale, opt.min_tri_angle_deg);
     }
 
     // Strict Pass-2 rollback guard: if Pass-2 degraded RMS vs Pass-1, broke pose finiteness,
@@ -2335,7 +2398,7 @@ public:
 
     int valid_final = 0;
     for (const auto& p : points) if (p.valid) ++valid_final;
-    double rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+    double rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points, &kfs);
     const bool p2_bad =
         !posesFinite(R_cw, t_cw) ||
         valid_final < std::min(40, valid_p1) ||
@@ -2364,10 +2427,10 @@ public:
           kfs, work_un, work_refined, snap.cam, R_cw_vio, t_cw_vio, is_fixed,
           R_cw, t_cw, points, opt.pass2_iters, opt.pass2_huber_px, opt_rollback,
           nullptr, nullptr, nullptr);
-      retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg);
+      retriangulateAndPrune(work_un, snap.cam, R_cw, t_cw, points, 3.0, opt.min_tri_angle_deg, &kfs);
       valid_final = 0;
       for (const auto& p : points) if (p.valid) ++valid_final;
-      rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points);
+      rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points, &kfs);
       const double scale_rb = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
       const double grav_rb = maxGravDelta(R_cw);
       const bool rb_scale_broke = p1_scale_ok && (scale_rb < opt.min_scale_ratio || scale_rb > opt.max_scale_ratio);
@@ -4935,10 +4998,18 @@ private:
       const std::vector<Eigen::Vector3d>& t_cw,
       std::vector<BaPoint>& points,
       double max_reproj_px,
-      double min_angle_deg) {
+      double min_angle_deg,
+      const std::vector<const Keyframe*>* kfs_opt = nullptr) {
     const int M = (int)R_cw.size();
     std::vector<Eigen::Vector3d> C_w((size_t)M);
-    for (int i = 0; i < M; ++i) C_w[i] = -R_cw[i].transpose() * t_cw[i];
+    std::vector<Camera> cam0_kf((size_t)M, cam);
+    for (int i = 0; i < M; ++i) {
+      C_w[i] = -R_cw[i].transpose() * t_cw[i];
+      if (kfs_opt && i < (int)kfs_opt->size() && (*kfs_opt)[i]) {
+        const auto& kf = *(*kfs_opt)[i];
+        cam0_kf[i] = cam.withFocusCorrection(kf.cam0_fx_sc, kf.cam0_fy_sc, kf.cam0_dcx, kf.cam0_dcy);
+      }
+    }
 
     for (auto& pt : points) {
       if (!pt.valid) continue;
@@ -4948,8 +5019,9 @@ private:
       for (const auto& ob : pt.obs) {
         const Eigen::Vector3d xc = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
         if (xc.z() < 0.05 || xc.z() > 12.0) continue;
-        const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
-        const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
+        const Camera& c0 = cam0_kf[ob.kf];
+        const double du = c0.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
+        const double dv = c0.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
         const double err = std::hypot(du, dv);
         if (std::isfinite(err) && err <= max_reproj_px) {
           kept.push_back(ob);
@@ -4994,15 +5066,16 @@ private:
           for (const auto& ob : kept) {
             const Eigen::Vector3d xc = R_cw[ob.kf] * X_cand + t_cw[ob.kf];
             if (xc.z() <= 0.05) continue;
+            const Camera& c0 = cam0_kf[ob.kf];
             const double iz = 1.0 / xc.z();
             const double xn = xc.x() * iz;
             const double yn = xc.y() * iz;
             const Eigen::Vector2d r2(
-                cam.fx * (xn - double(work_un[ob.kf][ob.kp * 2])),
-                cam.fy * (yn - double(work_un[ob.kf][ob.kp * 2 + 1])));
+                c0.fx * (xn - double(work_un[ob.kf][ob.kp * 2])),
+                c0.fy * (yn - double(work_un[ob.kf][ob.kp * 2 + 1])));
             Eigen::Matrix<double, 2, 3> Jp;
-            Jp << cam.fx * iz, 0.0, -cam.fx * xn * iz,
-                  0.0, cam.fy * iz, -cam.fy * yn * iz;
+            Jp << c0.fx * iz, 0.0, -c0.fx * xn * iz,
+                  0.0, c0.fy * iz, -c0.fy * yn * iz;
             const Eigen::Matrix<double, 2, 3> J = Jp * R_cw[ob.kf];
             H.noalias() += J.transpose() * J;
             g.noalias() += J.transpose() * r2;
@@ -5020,8 +5093,9 @@ private:
           for (const auto& ob : kept) {
             const Eigen::Vector3d xc = R_cw[ob.kf] * X_cand + t_cw[ob.kf];
             if (xc.z() < 0.05 || xc.z() > 12.0) continue;
-            const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
-            const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
+            const Camera& c0 = cam0_kf[ob.kf];
+            const double du = c0.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
+            const double dv = c0.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
             const double err = std::hypot(du, dv);
             if (std::isfinite(err) && err <= max_reproj_px) {
               kept_new.push_back(ob);
@@ -5173,7 +5247,18 @@ private:
       const Camera& cam,
       const std::vector<Eigen::Matrix3d>& R_cw,
       const std::vector<Eigen::Vector3d>& t_cw,
-      const std::vector<BaPoint>& points) {
+      const std::vector<BaPoint>& points,
+      const std::vector<const Keyframe*>* kfs_opt = nullptr) {
+    const int M = (int)R_cw.size();
+    std::vector<Camera> cam0_kf((size_t)M, cam);
+    if (kfs_opt) {
+      for (int i = 0; i < M && i < (int)kfs_opt->size(); ++i) {
+        if ((*kfs_opt)[i]) {
+          const auto& kf = *(*kfs_opt)[i];
+          cam0_kf[i] = cam.withFocusCorrection(kf.cam0_fx_sc, kf.cam0_fy_sc, kf.cam0_dcx, kf.cam0_dcy);
+        }
+      }
+    }
     double se = 0.0;
     int cnt = 0;
     for (const auto& pt : points) {
@@ -5181,8 +5266,9 @@ private:
       for (const auto& ob : pt.obs) {
         const Eigen::Vector3d xc = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
         if (xc.z() <= 1e-4) continue;
-        const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
-        const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
+        const Camera& c0 = cam0_kf[ob.kf];
+        const double du = c0.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
+        const double dv = c0.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
         se += du * du + dv * dv;
         ++cnt;
       }
@@ -5275,8 +5361,9 @@ private:
             ob.kf < (int)work_un.size() && ob.kp * 2 + 1 < (int)work_un[ob.kf].size()) {
           const Eigen::Vector3d xc = R_cw[ob.kf] * pt.X + t_cw[ob.kf];
           if (xc.z() > 1e-4) {
-            const double du = cam.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
-            const double dv = cam.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
+            const Camera c0 = cam.withFocusCorrection(kf.cam0_fx_sc, kf.cam0_fy_sc, kf.cam0_dcx, kf.cam0_dcy);
+            const double du = c0.fx * (xc.x() / xc.z() - double(work_un[ob.kf][ob.kp * 2]));
+            const double dv = c0.fy * (xc.y() / xc.z() - double(work_un[ob.kf][ob.kp * 2 + 1]));
             reproj_se += du * du + dv * dv;
             ++reproj_cnt;
             has_valid_reproj = true;
@@ -5449,7 +5536,9 @@ private:
           if (ob.kf < (int)sel.size()) {
             const Eigen::Vector3d xc0 = R_cw[ob.kf] * wp.X + t_cw[ob.kf];
             if (xc0.z() > 0.04) {
-              const Eigen::Vector2d uv0 = cam.projectNormalized(xc0.x() / xc0.z(), xc0.y() / xc0.z());
+              const Keyframe& kf0 = *kfs[ob.kf];
+              const Camera c0 = cam.withFocusCorrection(kf0.cam0_fx_sc, kf0.cam0_fy_sc, kf0.cam0_dcx, kf0.cam0_dcy);
+              const Eigen::Vector2d uv0 = c0.projectNormalized(xc0.x() / xc0.z(), xc0.y() / xc0.z());
               if (uv0.allFinite() &&
                   uv0.x() >= 2.0 && uv0.x() <= double(cam.width - 3) &&
                   uv0.y() >= 2.0 && uv0.y() <= double(cam.height - 3)) {
@@ -5486,9 +5575,10 @@ private:
             if (a > max_para_deg) max_para_deg = a;
           }
         }
+        const double wide_to_cam0_px = std::min(1.0, cam.fx / std::max(100.0, cam1->fx));
         op.obs_count = reproj_cnt;
         op.max_parallax_deg = static_cast<float>(max_para_deg);
-        op.rms_reproj_px = static_cast<float>(std::sqrt(reproj_se / double(reproj_cnt)));
+        op.rms_reproj_px = static_cast<float>(std::sqrt(reproj_se / double(reproj_cnt)) * wide_to_cam0_px);
         out.push_back(std::move(op));
         ++w_exported;
       }
@@ -5631,10 +5721,11 @@ private:
         const auto& wp = (*wide_points)[wide_map[lw]];
         for (const auto& ob : wp.obs) {
           const double w_eff = base_w * (ob.in_roi ? 1.20 : 1.0);
+          const double wide_f_ratio = std::clamp(cam1_kf[ob.kf].fx / std::max(100.0, cam.fx), 1.0, 2.5);
           terms.push_back({pt_local, ob.kf, true,
                            ob.un_x, ob.un_y,
                            cam1_kf[ob.kf].fx, cam1_kf[ob.kf].fy,
-                           w_eff, 0.0, w_eff, 1.2 * w_eff, 0.0, 0.0});
+                           w_eff, 0.0, w_eff, 1.2 * wide_f_ratio * w_eff, 0.0, 0.0});
         }
       }
     }

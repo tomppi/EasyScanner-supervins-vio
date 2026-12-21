@@ -224,6 +224,43 @@ internal object FusionArProjection {
 }
 
 /**
+ * Pure-Kotlin AR overlay pacing and pose-dedup rules (unit-testable on JVM).
+ *
+ * Caps `AR_OVERLAY` redraws to the camera preview cadence (30 fps default, up to 60 fps) instead
+ * of running unthrottled at 120 Hz on high-refresh displays, eliminating 4x redundant GPU draws
+ * and `VioRunner` lock contention while keeping AR projection locked 1:1 to every camera frame.
+ */
+internal object FusionArThrottle {
+    const val MIN_AR_FPS = 15
+    const val MAX_AR_FPS = 60
+    const val DEFAULT_AR_FPS = 30
+    /** 2 ms vsync slack so 120 Hz ticks (`4 * 8.33 ms = 33.33 ms`) hit 30 Hz cleanly without skipping. */
+    const val VSYNC_TOLERANCE_NS = 2_000_000L
+    private const val POSE_EPS = 5e-5
+
+    fun minIntervalNs(targetFps: Int): Long =
+        1_000_000_000L / targetFps.coerceIn(MIN_AR_FPS, MAX_AR_FPS).toLong()
+
+    fun shouldTriggerTick(nowNs: Long, lastTickNs: Long, targetFps: Int): Boolean {
+        if (lastTickNs <= 0L || nowNs < lastTickNs) return true
+        return (nowNs - lastTickNs) >= (minIntervalNs(targetFps) - VSYNC_TOLERANCE_NS)
+    }
+
+    fun isPoseUnchanged(prevR: DoubleArray, prevT: DoubleArray, nextPose: RigidPose): Boolean {
+        val nr = nextPose.r
+        val nt = nextPose.t
+        if (prevR.size < 9 || prevT.size < 3 || nr.size < 9 || nt.size < 3) return false
+        for (i in 0 until 3) {
+            if (kotlin.math.abs(prevT[i] - nt[i]) > POSE_EPS) return false
+        }
+        for (i in 0 until 9) {
+            if (kotlin.math.abs(prevR[i] - nr[i]) > POSE_EPS) return false
+        }
+        return true
+    }
+}
+
+/**
  * Translucent OpenGL ES 3.0 live 3D & Full-Screen AR Scan Overlay view for Fusion Capture.
  *
  * Built on [TextureView] (`isOpaque = false`) with a dedicated `EGL14` GLES 3.0 render thread so:
@@ -277,6 +314,9 @@ class FusionPreviewView @JvmOverloads constructor(
     @Volatile var viewMode: ViewMode = ViewMode.MINI_ORBIT
         private set
 
+    /** Target AR overlay cadence in Hz (synced to camera target FPS, default 30 Hz — never 120 Hz). */
+    @Volatile var targetArFps: Int = FusionArThrottle.DEFAULT_AR_FPS
+
     private val renderer = PreviewRenderer(
         queue = queue,
         displayDensity = displayDensity,
@@ -300,12 +340,18 @@ class FusionPreviewView @JvmOverloads constructor(
     private var surfaceW = 1
     private var surfaceH = 1
     private var arTickerPosted = false
+    @Volatile private var lastArTickNs = 0L
+    @Volatile private var lastPushTickNs = 0L
 
     private val arFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             arTickerPosted = false
             if (shouldRunArTicker()) {
-                requestRender()
+                val nowNs = System.nanoTime()
+                if (FusionArThrottle.shouldTriggerTick(nowNs, lastArTickNs, targetArFps)) {
+                    lastArTickNs = nowNs
+                    requestRender()
+                }
                 postArTicker()
             }
         }
@@ -345,8 +391,11 @@ class FusionPreviewView @JvmOverloads constructor(
     fun setViewMode(mode: ViewMode) {
         if (viewMode == mode) return
         viewMode = mode
+        lastArTickNs = 0L
+        lastPushTickNs = 0L
         queueEvent {
             renderer.fullscreenMode = (mode == ViewMode.FULL_ORBIT)
+            renderer.invalidateArCache()
         }
         requestRender()
         syncArTickerOnUi()
@@ -474,7 +523,20 @@ class FusionPreviewView @JvmOverloads constructor(
             }
         }
         queue.add(PendingBatch(capturedWorldLaser, liveWorldLaser, vioPose, isKeyframe))
-        requestRender()
+        if (viewMode == ViewMode.AR_OVERLAY) {
+            val nowNs = System.nanoTime()
+            val hasNewScanGeometry = capturedWorldLaser != null || isKeyframe
+            if (hasNewScanGeometry ||
+                !arTickerPosted ||
+                FusionArThrottle.shouldTriggerTick(nowNs, lastPushTickNs, targetArFps)
+            ) {
+                lastPushTickNs = nowNs
+                lastArTickNs = nowNs
+                requestRender()
+            }
+        } else {
+            requestRender()
+        }
     }
 
     fun clearPreview() {
@@ -612,6 +674,13 @@ class FusionPreviewView @JvmOverloads constructor(
         }
 
         override fun run() {
+            // Offload 30 Hz GLES3 VBO sub-uploads, uniform updates, and eglSwapBuffers onto LITTLE
+            // so foreground top-app GL command submission never wakes hot BIG cores.
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("es-fusion-gl", -2)
+                }
+            }
             if (!initEgl()) {
                 Log.e(TAG, "EGL14 init failed for FusionPreviewView")
                 return
@@ -659,8 +728,8 @@ class FusionPreviewView @JvmOverloads constructor(
                         renderer.onSurfaceChanged(curW, curH)
                     }
                     if (doDraw) {
-                        renderer.onDrawFrame()
-                        if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                        val swapped = renderer.onDrawFrame()
+                        if (swapped && !EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
                             val err = EGL14.eglGetError()
                             if (err == EGL14.EGL_CONTEXT_LOST) {
                                 Log.w(TAG, "EGL context lost — reinitializing")
@@ -822,6 +891,27 @@ class FusionPreviewView @JvmOverloads constructor(
         private val arScreenFit4 = FloatArray(4)
         private val arRcwColMajor = FloatArray(9)
 
+        // AR redraw deduplication state (skips idle transparent clears and identical-pose 524k draws).
+        private var cloudVersion = 0L
+        private var liveVersion = 0L
+        private var arClearedEmpty = false
+        private var hasLastArDraw = false
+        private val lastArR = DoubleArray(9)
+        private val lastArT = DoubleArray(3)
+        private var lastArFx = Double.NaN
+        private var lastArCloudVer = -1L
+        private var lastArLiveVer = -1L
+        private var lastArCloudCnt = -1
+        private var lastArLiveCnt = -1
+        private var lastArRotMode = -1
+        private var lastArW = -1
+        private var lastArH = -1
+
+        fun invalidateArCache() {
+            arClearedEmpty = false
+            hasLastArDraw = false
+        }
+
         // Small reusable 24 KB direct staging buffer (zero per-frame direct allocations).
         private val stageFloats = 6144
         private val stageBuf = ByteBuffer.allocateDirect(stageFloats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -892,6 +982,7 @@ class FusionPreviewView @JvmOverloads constructor(
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
             lastPoseCpu?.let { uploadFrustum(it) }
             lastLiveCpu?.let { uploadLiveLaser(it) }
+            invalidateArCache()
         }
 
         fun onSurfaceDestroyed() {
@@ -907,6 +998,7 @@ class FusionPreviewView @JvmOverloads constructor(
         fun onSurfaceChanged(width: Int, height: Int) {
             viewW = max(1, width); viewH = max(1, height)
             GLES30.glViewport(0, 0, viewW, viewH)
+            invalidateArCache()
         }
 
         fun clear() {
@@ -920,6 +1012,9 @@ class FusionPreviewView @JvmOverloads constructor(
             lastPoseCpu = null
             lastLiveCpu = null
             lastGridStep = -1f
+            cloudVersion++
+            liveVersion++
+            invalidateArCache()
             resetCamera()
         }
 
@@ -1050,8 +1145,12 @@ class FusionPreviewView @JvmOverloads constructor(
                     uploadedCloudPoints += b.capturedLaser.size / 3
                     stats.recordLaserPoints(b.capturedLaser)
                     anyAdded = true
+                    cloudVersion++
                 }
-                if (b.liveLaser != null) latestLive = b.liveLaser
+                if (b.liveLaser != null) {
+                    latestLive = b.liveLaser
+                    liveVersion++
+                }
                 if (b.pose != null) {
                     latestPose = b.pose
                     val c = b.pose.cameraCentre()
@@ -1144,32 +1243,39 @@ class FusionPreviewView @JvmOverloads constructor(
             seg(cx, cy, cz, aim[0], aim[1], aim[2])
         }
 
-        fun onDrawFrame() {
+        fun onDrawFrame(): Boolean {
             drainQueue()
-            if (getViewMode() == ViewMode.AR_OVERLAY) {
+            return if (getViewMode() == ViewMode.AR_OVERLAY) {
                 drawArOverlayFrame()
             } else {
                 drawOrbitFrame()
+                true
             }
         }
 
-        private fun drawArOverlayFrame() {
-            // 100% transparent clear so the real-world camera TextureView shines cleanly through.
+        private fun clearArTransparentOnce(): Boolean {
+            if (arClearedEmpty) return false
             GLES30.glClearColor(0f, 0f, 0f, 0f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-            if (arCloudProg == 0 || arLocPos < 0) return
-            if (cloudCount <= 0 && liveCount <= 0) return
+            arClearedEmpty = true
+            hasLastArDraw = false
+            return true
+        }
 
-            // Query 60 Hz IMU-propagated Wide pose matched to live TextureView timestamp;
+        private fun drawArOverlayFrame(): Boolean {
+            if (arCloudProg == 0 || arLocPos < 0) return clearArTransparentOnce()
+            if (cloudCount <= 0 && liveCount <= 0) return clearArTransparentOnce()
+
+            // Query IMU-propagated Wide pose matched to live TextureView timestamp;
             // fall back cleanly to TagTracker/last pushFrame pose + latest K(D) snapshot.
             val pose: RigidPose = getArPose(arK4, arDist5, arWH2) ?: run {
-                val p = lastPoseCpu ?: return
-                if (!getArCalibration(arK4, arDist5, arWH2)) return
+                val p = lastPoseCpu ?: return clearArTransparentOnce()
+                if (!getArCalibration(arK4, arDist5, arWH2)) return clearArTransparentOnce()
                 p
             }
             val fw = arWH2[0]
             val fh = arWH2[1]
-            if (fw <= 0 || fh <= 0 || arK4[0] <= 10.0) return
+            if (fw <= 0 || fh <= 0 || arK4[0] <= 10.0) return clearArTransparentOnce()
 
             val rot = ((getSensorOrientation() % 360) + 360) % 360
             val rotMode = when (rot) {
@@ -1178,6 +1284,23 @@ class FusionPreviewView @JvmOverloads constructor(
                 270 -> 3
                 else -> 0
             }
+            if (hasLastArDraw && !arClearedEmpty &&
+                lastArCloudVer == cloudVersion &&
+                lastArLiveVer == liveVersion &&
+                lastArCloudCnt == cloudCount &&
+                lastArLiveCnt == liveCount &&
+                lastArRotMode == rotMode &&
+                lastArW == viewW &&
+                lastArH == viewH &&
+                kotlin.math.abs(lastArFx - arK4[0]) < 1e-3 &&
+                FusionArThrottle.isPoseUnchanged(lastArR, lastArT, pose)
+            ) {
+                return false
+            }
+
+            // 100% transparent clear so the real-world camera TextureView shines cleanly through.
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
             FusionArProjection.computeScreenFit(viewW, viewH, fw, fh, rot, arScreenFit4)
 
             // Pack row-major RigidPose.r into column-major GLSL mat3 (`uRcw * aPos`).
@@ -1232,6 +1355,20 @@ class FusionPreviewView @JvmOverloads constructor(
             }
             GLES30.glDisableVertexAttribArray(arLocPos)
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+
+            System.arraycopy(pose.r, 0, lastArR, 0, 9)
+            System.arraycopy(pose.t, 0, lastArT, 0, 3)
+            lastArFx = arK4[0]
+            lastArCloudVer = cloudVersion
+            lastArLiveVer = liveVersion
+            lastArCloudCnt = cloudCount
+            lastArLiveCnt = liveCount
+            lastArRotMode = rotMode
+            lastArW = viewW
+            lastArH = viewH
+            arClearedEmpty = false
+            hasLastArDraw = true
+            return true
         }
 
         private fun drawOrbitFrame() {

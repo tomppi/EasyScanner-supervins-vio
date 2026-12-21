@@ -28,7 +28,12 @@ data class StereoVioCamera(
     val pairKey: String = "",
     /** Fixed hardware lens gap from Camera2 `LENS_POSE_TRANSLATION` (metres), or `0.0` if unavailable. */
     val factoryBaselineMeters: Double = 0.0,
-)
+    /** User-configured protected stereo baseline override (mm, `0.0` = use [factoryBaselineMeters]). */
+    val userBaselineOverrideMm: Double = 0.0,
+) {
+    val protectedBaselineMeters: Double
+        get() = AppSettings.resolveProtectedStereoBaselineMeters(userBaselineOverrideMm, factoryBaselineMeters)
+}
 
 /**
  * Feeds Camera2 YUV frames and IMU samples into the native SuperVINS VIO.
@@ -66,6 +71,9 @@ class VioRunner(
     private var imuThread: android.os.HandlerThread? = null
     private var visualThread: android.os.HandlerThread? = null
     @Volatile private var visualHandler: android.os.Handler? = null
+    private var npuThread: android.os.HandlerThread? = null
+    @Volatile private var npuHandler: android.os.Handler? = null
+    private val npuBusy = AtomicBoolean(false)
     private var cam1DownsampleExec: java.util.concurrent.ExecutorService? = null
     private val visualBusy = AtomicBoolean(false)
     private val visualLock = Any()
@@ -97,6 +105,26 @@ class VioRunner(
     @Volatile private var lastImuTs = 0.0
     private var lastFrameTs = 0.0
     @Volatile private var lastVisualDispatchTs = -1.0
+    @Volatile var targetVioHz: Int = AppSettings.DEFAULT_VIO_TARGET_HZ
+        private set
+    @Volatile var measuredVisualHz: Double = 0.0
+        private set
+    @Volatile private var lastNpuDetectTsSec: Double = -1.0
+    @Volatile private var lastAsyncNpuLaunchTsSec: Double = -1.0
+    private var kltStreakSinceNpu: Int = 0
+    @Volatile private var lastSyncedTotalTracks: Int = 0
+    private var npuFrameCount: Int = 0
+    private var kltInterleavedCount: Int = 0
+    private var hzWinStartSec: Double = -1.0
+    private var hzWinFrames: Int = 0
+
+    fun setTargetVioHz(hz: Int) {
+        val norm = AppSettings.normalizeVioTargetHz(hz)
+        if (targetVioHz != norm) {
+            targetVioHz = norm
+            Log.i(TAG, "VIO target rate set to ${norm} Hz")
+        }
+    }
     private var lastVisualFrameTs = -1.0
     private var poseLogCount = 0
     // IMU path diagnostics: a wrong rate/pairing here corrupts every propagation step.
@@ -152,17 +180,6 @@ class VioRunner(
     @Volatile var loopDriftYawDeg = 0f
         private set
     private val loopStatusBuf = FloatArray(6)
-    @Volatile var localMapLandmarks = 0
-        private set
-    @Volatile var localMapFrozen = 0
-        private set
-    @Volatile var localMapHits = 0
-        private set
-    @Volatile var localMapActiveInliers = 0
-        private set
-    @Volatile var localMapBaLocked = false
-        private set
-    private val localMapStatsBuf = IntArray(5)
 
     /** Calibrated Kalibr shutter-midpoint offset `td_UW - td_Wide` (seconds) for stereo laser sync. */
     @Volatile var stereoUwMinusWideTdSec: Double = 0.0
@@ -278,26 +295,6 @@ class VioRunner(
         return if (floats == tmp.size) tmp else tmp.copyOf(floats)
     }
 
-    /**
-     * Zero-allocation snapshot of ALL active & memorized 3D landmarks from `PersistentVioMap`
-     * packed as `[wx, wy, wz, flags]` (metres in displayed world frame; `flags` bitmask:
-     * `1=frozen/in-memory`, `2=in-ROI/on-object`, `4=actively re-locked`). Returns point count.
-     */
-    fun getPersistentMapPointsWorld(outBuf: FloatArray, maxPts: Int = 6000): Int {
-        val cap = maxPts.coerceIn(0, outBuf.size / 4)
-        if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return 0
-        val rl = handleLock.readLock()
-        rl.lock()
-        return try {
-            val h = vio
-            if (h != 0L) NativeLib.nativeVioGetPersistentMapPoints(h, outBuf, cap) else 0
-        } catch (_: Throwable) {
-            0
-        } finally {
-            rl.unlock()
-        }
-    }
-
     /** Optional CREStereo foreground keep-mask for Markerless Turntable background suppression. */
     fun setForegroundKeepMask(mask: BooleanArray?, w: Int, h: Int) {
         fgKeepMask = mask
@@ -407,11 +404,6 @@ class VioRunner(
         loopLastInliers = 0
         loopDriftMm = 0f
         loopDriftYawDeg = 0f
-        localMapLandmarks = 0
-        localMapFrozen = 0
-        localMapHits = 0
-        localMapActiveInliers = 0
-        localMapBaLocked = false
         val rl = handleLock.readLock()
         rl.lock()
         try {
@@ -446,6 +438,22 @@ class VioRunner(
         }
     }
 
+    /**
+     * Export per-keyframe full 6-DoF SE(3) residual deltas `[ts, qw, qx, qy, qz, dtx, dty, dtz, ...]`
+     * from the live solved pose graph (instant < 0.2 ms) for retroactive live drift removal.
+     */
+    fun exportPoseGraphDeltas6DoF(): DoubleArray? {
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            val h = vio
+            if (h == 0L) return null
+            return runCatching { NativeLib.nativeVioGetPoseGraphDeltas6DoF(h) }.getOrNull()
+        } finally {
+            rl.unlock()
+        }
+    }
+
     /** Export JSON array of verified loop-closure events for permanent session diagnostics. */
     fun exportLoopEventsJson(): String? {
         val rl = handleLock.readLock()
@@ -472,19 +480,6 @@ class VioRunner(
         }
     }
 
-    /** Export JSON object of PersistentVioMap (`locMap`) landmark & per-gate rejection stats. */
-    fun exportLocalMapReportJson(): String? {
-        val rl = handleLock.readLock()
-        rl.lock()
-        try {
-            val h = vio
-            if (h == 0L) return null
-            return runCatching { NativeLib.nativeVioGetLocalMapReportJson(h) }.getOrNull()
-        } finally {
-            rl.unlock()
-        }
-    }
-
     /** Export compact binary trace (`vio_loop_trace.bin`, ~500 KB) of keyframes + LightGlue pairs for offline replay. */
     fun exportLoopTraceBytes(): ByteArray? {
         val rl = handleLock.readLock()
@@ -505,47 +500,6 @@ class VioRunner(
      * Caller MUST pass the returned non-zero handle to [solveGlobalVisualBaSnapshot] (or
      * [freeGlobalVisualBaSnapshot]) to avoid leaking native memory.
      */
-    data class PreScanBaLockResult(
-        val accepted: Boolean,
-        val installedPoints: Int,
-        val summary: String?,
-        val jsonReport: String?,
-    )
-
-    /**
-     * Runs LighterGlue + 6-DoF Global RaCo-C Bundle Adjustment on the pre-scan keyframes on the
-     * calling background thread (never blocking 60 Hz preview) and installs the globally consistent
-     * 3D object landmarks & fixed pre-scan anchors straight into live `PersistentVioMap` + `VioLoopCloser`.
-     */
-    fun lockPreScanMapWithGlobalBa(): PreScanBaLockResult {
-        ensureOfflineFp16ModelsConfigured(appCtxRef)
-        val meta = arrayOfNulls<String>(2)
-        val installed = runCatching {
-            val rl = handleLock.readLock()
-            rl.lock()
-            try {
-                val h = vio
-                if (h == 0L || released) 0
-                else NativeLib.nativeVioLockPreScanBa(h, meta)
-            } finally {
-                rl.unlock()
-            }
-        }.onFailure {
-            Log.w(TAG, "Pre-Scan Global BA lock failed", it)
-        }.getOrDefault(0)
-        if (installed > 0) {
-            localMapBaLocked = true
-            localMapLandmarks = installed
-            localMapFrozen = installed
-        }
-        return PreScanBaLockResult(
-            accepted = installed > 0,
-            installedPoints = installed,
-            summary = meta[1]?.takeIf { it.isNotBlank() },
-            jsonReport = meta[0]?.takeIf { it.isNotBlank() },
-        )
-    }
-
     fun snapshotGlobalVisualBa(): Long {
         val rl = handleLock.readLock()
         rl.lock()
@@ -843,6 +797,8 @@ class VioRunner(
     @Volatile var lastFeatureTimestampNs: Long = 0L
     /** Active detector mode (defaults to RaCo-C + 2x2 covariances on QNN-HTP; switchable live in self-test). */
     @Volatile var detectorMode: VioDetectorMode = DEFAULT_DETECTOR_MODE
+    @Volatile private var vioMaxFeatures: Int = DEFAULT_VIO_MAX_FEATURES
+    @Volatile private var vioMaxTracks: Int = DEFAULT_VIO_MAX_TRACKS
     @Volatile var lastRaCoInferMs = 0.0
     @Volatile var lastRaCoPostMs = 0.0
     @Volatile var lastDescMs = 0.0
@@ -946,19 +902,11 @@ class VioRunner(
         val appCtxOffline = ctx.applicationContext ?: ctx
         appCtxRef = appCtxOffline
         // Stage offline unquantized FP16 RaCo + ALIKED + LightGlue+ model files lazily on a
-        // low-priority background thread (zero live 30 Hz VIO startup or NPU impact!).
+        // low-priority background thread (pure file copy + path config; never invokes QNN setenv
+        // concurrently with live SpTflite/LgTflite delegate creation below!).
         Thread({
             if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-offline-fp16-stage") }
             ensureOfflineFp16ModelsConfigured(appCtxOffline)
-            val flagFile = File(appCtxOffline.getExternalFilesDir(null), "bench_offline_fp16.flag")
-            if (flagFile.exists()) {
-                runCatching {
-                    val rep = NativeLib.nativeOfflineFp16Benchmark()
-                    Log.i(TAG, "OfflineFP16 self-test: $rep")
-                }.onFailure {
-                    Log.w(TAG, "OfflineFP16 self-test failed", it)
-                }
-            }
         }, "vio-offline-fp16-stage").start()
         // Load XFeat (64-D descriptors, 640x480 grayscale) on QNN HTP NPU.
         var spHandle = 0L
@@ -990,8 +938,10 @@ class VioRunner(
             Log.w(TAG, "XFeat model copy/init failed", e)
         }
         sp = spHandle
-        // Extract top 400 XFeat/RaCo keypoints to feed 400-kp LighterGlue (matches CERES_MAX_FEATURES=400).
-        SpTflite.setFeatureCap(400)
+        // Extract top 200 XFeat/RaCo keypoints to feed LighterGlue (matches CERES_MAX_FEATURES=200).
+        vioMaxFeatures = DEFAULT_VIO_MAX_FEATURES
+        vioMaxTracks = DEFAULT_VIO_MAX_TRACKS
+        SpTflite.setFeatureCap(vioMaxFeatures)
         // Handles are native pointers (Android tags the top byte, so they can look negative);
         // only 0 and the create error codes -1..-4 mean failure.
         if (sp == 0L || (sp >= -4L && sp <= -1L)) {
@@ -1095,9 +1045,9 @@ class VioRunner(
         try {
             val f = java.io.File(ctx.filesDir, "flood.txt")
             if (f.exists()) {
-                var mt = 400
+                var mt = DEFAULT_VIO_MAX_TRACKS
                 var md = 5.0f
-                var mf = 400
+                var mf = DEFAULT_VIO_MAX_FEATURES
                 var rq = 0
                 var lt = 0.08f
                 for (line in f.readLines()) {
@@ -1112,6 +1062,10 @@ class VioRunner(
                         }
                     }
                 }
+                mt = mt.coerceIn(20, 200)
+                mf = mf.coerceIn(40, 200)
+                vioMaxTracks = mt
+                vioMaxFeatures = mf
                 NativeLib.nativeVioSetCaps(mt, md)
                 SpTflite.setFeatureCap(mf)
                 NativeLib.nativeVioSetReacq(rq)
@@ -1129,10 +1083,21 @@ class VioRunner(
         if (NativeLib.hasSuperVins) {
             visHandler.post { runCatching { NativeLib.nativePinCurrentThreadToPrime("vio-vis") } }
         }
+        // Dedicated Hexagon HTP feature worker (`RaCo-C` + `XFeatDesc`) pinned across
+        // `BIG_VIO_PRIME` (`{5,6,7}`, nice -3) — never `LITTLE` A510 cores where 1920x1440 YUV prep
+        // stretches to 34 ms — so Cortex-X3 PRIME (`{7}`) executes 2.5 ms RaCo prep/post during
+        // `vio-vis` (nice -8) idle gaps without starving behind `vio-st-match`/`vio-lk` on `{5,6}`.
+        val tNpu = android.os.HandlerThread("vio-npu", android.os.Process.THREAD_PRIORITY_DEFAULT).apply { start() }
+        npuThread = tNpu
+        val nHandler = android.os.Handler(tNpu.looper)
+        npuHandler = nHandler
+        if (NativeLib.hasSuperVins) {
+            nHandler.post { runCatching { NativeLib.nativePinCurrentThreadToBigVioPrime("vio-npu", -3) } }
+        }
         val cam1Exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread({
-                // Explicitly pin vio-cam1-ds onto cool LITTLE cores so lazy creation from PRIME vio-vis
-                // never leaves cam1 downsampling inheriting PRIME {cpu7}.
+                // Pin lightweight startup cam1 prep onto LITTLE ({0,1,2}, nice 0) above `vio-loop` (+4)
+                // so it never steals cycles from BIG_VIO or PRIME.
                 if (NativeLib.hasSuperVins) {
                     runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-cam1-ds", 0) }
                 }
@@ -1141,17 +1106,30 @@ class VioRunner(
         }
         cam1DownsampleExec = cam1Exec
         visualBusy.set(false)
+        npuBusy.set(false)
+        readyAsyncNpu.set(null)
         synchronized(visualDispatchLock) { pendingStereoPair = null }
         pendingRescueCount = 0
         lastVisualDispatchTs = -1.0
+        lastNpuDetectTsSec = -1.0
+        lastAsyncNpuLaunchTsSec = -1.0
+        kltStreakSinceNpu = 0
+        lastSyncedTotalTracks = 0
+        npuFrameCount = 0
+        kltInterleavedCount = 0
+        hzWinStartSec = -1.0
+        hzWinFrames = 0
+        measuredVisualHz = 0.0
         lastSentCam0Iso = -1
         lastSentCam1Iso = -1
-        // Dedicated high-priority IMU thread on cool LITTLE cores (~20 us/event @ 480 Hz).
+        // Dedicated high-priority 480 Hz IMU thread (~20 us/event): pin to 3-core LITTLE ({0,1,2})
+        // at nice -4 so it preempts background `vio-loop` (+4) immediately with zero context-switch
+        // interrupts on BIG_VIO ({5,6}).
         val tImu = android.os.HandlerThread("vio-imu", android.os.Process.THREAD_PRIORITY_URGENT_AUDIO).apply { start() }
         imuThread = tImu
         val imuHandler = android.os.Handler(tImu.looper)
         if (NativeLib.hasSuperVins) {
-            imuHandler.post { runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-imu", 0) } }
+            imuHandler.post { runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-imu", -4) } }
         }
         sensors = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         sensors?.let { sm ->
@@ -1395,21 +1373,66 @@ class VioRunner(
         if (!tracking || vio == 0L || sp == 0L || visualHandler == null || visualBusy.get()) return false
         val timestampSec = timestampNs * 1e-9
         val last = lastVisualDispatchTs
-        return last < 0.0 || (timestampSec - last) >= VISUAL_FRAME_MIN_DT_SEC
+        return last < 0.0 || (timestampSec - last) >= minVisualDtForHz(targetVioHz)
     }
 
     /**
-     * True when VIO is active and [timestampNs] is at or past the 20 Hz cadence gate, ignoring
+     * True when VIO is active and [timestampNs] is at or past the target VIO cadence gate, ignoring
      * whether `vio-vis` is still finishing the previous frame. Allows Wide stereo caching and the
-     * 1-slot fresh pending handoff so a 1–8 ms near-miss rescues Tick 3 (`50 ms`) instead of
-     * dropping all the way to Tick 4 (`66.7 ms`).
+     * 1-slot fresh pending handoff so near-misses rescue cleanly without frame-skip jitter.
      */
     fun isWithinVisualCadence(timestampNs: Long): Boolean {
         if (!tracking || vio == 0L || sp == 0L || visualHandler == null) return false
         val timestampSec = timestampNs * 1e-9
         val last = lastVisualDispatchTs
-        return last < 0.0 || (timestampSec - last) >= VISUAL_FRAME_MIN_DT_SEC
+        return last < 0.0 || (timestampSec - last) >= minVisualDtForHz(targetVioHz)
     }
+
+    /**
+     * Lock-free (~10 ns) check telling 60 Hz `es-uw-drain` whether [timestampNs] can run RGB `RaCo`.
+     * Pure-luma interleaved KLT frames and cadence-skipped frames skip copying 1.38 MB of U+V chroma.
+     */
+    fun needsUwChromaForFrame(timestampNs: Long): Boolean {
+        if (!tracking || vio == 0L || sp == 0L || visualHandler == null) return false
+        if (detectorMode == VioDetectorMode.XFEAT) return false
+        if (!isWithinVisualCadence(timestampNs)) return false
+        return needsChromaForCurrentState(timestampNs * 1e-9)
+    }
+
+    private fun needsChromaForCurrentState(timestampSec: Double): Boolean {
+        if (detectorMode == VioDetectorMode.XFEAT) return false
+        if (!initialized || targetVioHz < 45) return true
+        if (lastSyncedTotalTracks < minTracksFor60HzKlt(vioMaxTracks)) return true
+        val lastNpu = lastNpuDetectTsSec
+        if (lastNpu < 0.0 || (timestampSec - lastNpu) > MAX_NPU_REFRESH_GAP_60HZ_SEC * 0.72) return true
+        return !npuBusy.get() && readyAsyncNpu.get() == null
+    }
+
+    private class DetectedFeatureBatch(
+        val detTimestampNs: Long,
+        val detTimestampSec: Double,
+        val kp: FloatArray,
+        val desc: FloatArray,
+        val cov: FloatArray?,
+        val rawPacked: FloatArray,
+        val rawCovs: FloatArray?,
+        val rawDetN: Int,
+        val nKeep: Int,
+        val detectorTag: String,
+        val racoInferMs: Double,
+        val racoPostMs: Double,
+        val descMs: Double,
+        val featMs: Double,
+        val maskMs: Double,
+    )
+
+    private val readyAsyncNpu = java.util.concurrent.atomic.AtomicReference<DetectedFeatureBatch?>(null)
+    // Private buffers owned exclusively by `vio-npu` while `npuBusy == true` (zero aliasing with `vio-vis`).
+    private var npuYPool = ByteArray(0)
+    private var npuUPool = ByteArray(0)
+    private var npuVPool = ByteArray(0)
+    private val npuGrayHiPool = ByteArray(stereoPyrW * stereoPyrH)
+    private val npuGray640Pool = ByteArray(GW * GH)
 
     private class PendingStereoFrame(
         val y0Bytes: ByteArray, val y0Stride: Int, val w0: Int, val h0: Int,
@@ -1462,8 +1485,9 @@ class VioRunner(
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
         val vh = visualHandler ?: return
+        val minDt = minVisualDtForHz(targetVioHz)
         val acquired = synchronized(visualDispatchLock) {
-            if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+            if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= minDt) &&
                 visualBusy.compareAndSet(false, true)
             ) {
                 pendingStereoPair = null
@@ -1545,8 +1569,9 @@ class VioRunner(
         if (!tracking || vio == 0L || sp == 0L) return
         val timestampSec = timestampNs * 1e-9
         val vh = visualHandler ?: return
+        val minDt = minVisualDtForHz(targetVioHz)
         val acquired = synchronized(visualDispatchLock) {
-            if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= VISUAL_FRAME_MIN_DT_SEC) &&
+            if ((lastVisualDispatchTs < 0.0 || (timestampSec - lastVisualDispatchTs) >= minDt) &&
                 visualBusy.compareAndSet(false, true)
             ) {
                 pendingStereoPair = null
@@ -1622,8 +1647,10 @@ class VioRunner(
         val timestampSec = timestampNs * 1e-9
         val cam1DtSec = ((cam1TimestampNs - timestampNs) * 1e-9).coerceIn(-0.05, 0.05)
         val vh = visualHandler ?: return
-        val needUv = detectorMode != VioDetectorMode.XFEAT &&
-            u0Bytes != null && v0Bytes != null && uv0Stride > 0 && uv0PixStride > 0
+        val needUv = needsChromaForCurrentState(timestampSec) &&
+            u0Bytes != null && v0Bytes != null &&
+            u0Bytes.isNotEmpty() && v0Bytes.isNotEmpty() &&
+            uv0Stride > 0 && uv0PixStride > 0
 
         fun copyIntoSlot(slot: PairPlaneSlot): PendingStereoFrame {
             if (slot.y0.size != y0Bytes.size) slot.y0 = ByteArray(y0Bytes.size)
@@ -1661,9 +1688,10 @@ class VioRunner(
             )
         }
 
+        val minDt = minVisualDtForHz(targetVioHz)
         val immediateFrame: PendingStereoFrame? = synchronized(visualDispatchLock) {
             val last = lastVisualDispatchTs
-            if (last >= 0.0 && (timestampSec - last) < VISUAL_FRAME_MIN_DT_SEC) {
+            if (last >= 0.0 && (timestampSec - last) < minDt) {
                 return
             }
             if (visualBusy.compareAndSet(false, true)) {
@@ -1713,6 +1741,7 @@ class VioRunner(
                         lastDispatchSec = lastVisualDispatchTs,
                         pendingTsSec = p.timestampSec,
                         pendingAgeMs = (System.nanoTime() - p.enqueuedNano) * 1e-6,
+                        targetHz = targetVioHz,
                     )
                 ) {
                     // Standby slot becomes the new active slot owned exclusively by vio-vis.
@@ -1740,186 +1769,128 @@ class VioRunner(
         return pose
     }
 
-    /** Runs XFeat (or optional RaCo + XFeat dense descriptors) + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
-    private fun runVisualFrame(
+    /**
+     * Thread-safe feature detection + XFeatDesc sampling + laser/foreground masking.
+     * Uses caller-private [gray640Scratch] and touches zero mutable [VioRunner] fields so it can run
+     * either synchronously on `vio-vis` (startup / 30 Hz / reacquisition) or asynchronously on `vio-npu`.
+     */
+    private fun detectAndMaskFeatures(
+        sHandle: Long,
         y: ByteArray, yStride: Int, width: Int, height: Int,
-        y1: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
+        gray0Hi: ByteArray,
+        u0: ByteArray?, v0: ByteArray?, uv0Stride: Int, uv0PixStride: Int,
         timestampNs: Long, timestampSec: Double,
-        cam1DtSec: Double = 0.0,
-        cam1FocusDiopters: Float = Float.NaN,
-        cam0FocusDiopters: Float = Float.NaN,
-        cam0ReadoutSec: Double = 0.0,
-        cam1ReadoutSec: Double = 0.0,
-        u0: ByteArray? = null,
-        v0: ByteArray? = null,
-        uv0Stride: Int = 0,
-        uv0PixStride: Int = 0,
-    ) = synchronized(visualLock) {
-        if (!tracking) return@synchronized
-        val vHandle = vio
-        val sHandle = sp
-        if (vHandle == 0L || sHandle == 0L) return@synchronized
-        syncLiveCameraIso(vHandle)
-        val tStage0 = System.nanoTime()
-        // Overlap cam1 960x720 downsampling AND stereo_thread (960x720 cam0_pyr + stereo remap +
-        // gain LUT + level-3 pyramids) on cool LITTLE cores during RaCo-C's ~18 ms HTP wait so all
-        // 3 high-res pyramids are finished before LighterGlue returns.
-        val gray0Latch = java.util.concurrent.CountDownLatch(1)
-        val gray0HiRef = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
-        val cam1Exec = cam1DownsampleExec
-        val haveCam1 = y1 != null && w1 > 0 && h1 > 0 && y1Stride >= w1
-        val cam1Future: java.util.concurrent.Future<ByteArray?>? =
-            if (cam1Exec != null && !cam1Exec.isShutdown && (haveCam1 || NativeLib.hasSuperVins)) {
-                runCatching {
-                    cam1Exec.submit<ByteArray?> {
-                        val g1Hi: ByteArray? = if (haveCam1 && y1 != null) {
-                            stripOrResizeToStereoPyr(
-                                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
-                                useNative = NativeLib.hasSuperVins,
-                            )
-                        } else null
-                        runCatching { gray0Latch.await() }
-                        val g0Hi = gray0HiRef.get()
-                        if (g0Hi != null && NativeLib.hasSuperVins) {
-                            NativeLib.nativeVioPrecomputeStereo(vHandle, g0Hi, g1Hi, timestampSec)
-                        }
-                        g1Hi
-                    }
-                }.getOrNull()
-            } else null
-
-        try {
-        val gray0Hi = try {
-            val g0Hi = stripOrResizeToStereoPyr(
-                y, yStride, width, height, vioGray0HiPool, stereoPyrW, stereoPyrH,
-                useNative = NativeLib.hasSuperVins,
-            )
-            gray0HiRef.set(g0Hi)
-            g0Hi
-        } finally {
-            if (NativeLib.hasSuperVins) {
-                NativeLib.nativeSetVioVisNpuBusy(false)
-            }
-            gray0Latch.countDown()
-        }
-        val gray = if (NativeLib.hasSuperVins && NativeLib.nativeDownsampleGray(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, vioGray0Pool, GW, GH)) {
-            vioGray0Pool
+        gray640Scratch: ByteArray,
+    ): DetectedFeatureBatch? {
+        val tFeat0 = System.nanoTime()
+        val gray = if (NativeLib.hasSuperVins &&
+            NativeLib.nativeDownsampleGray(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, gray640Scratch, GW, GH)
+        ) {
+            gray640Scratch
         } else {
             bilinearDownsampleY(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, GW, GH)
-        }
-        val gray1HiSync = if (cam1Future == null && haveCam1 && y1 != null) {
-            stripOrResizeToStereoPyr(
-                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
-                useNative = NativeLib.hasSuperVins,
-            )
-        } else null
-        tYConvMs = (System.nanoTime() - tStage0) / 1e6
-        val tFeat0 = System.nanoTime()
-        // Zero-lag 3D Scan Box projection: update tight 2D convex hull polygon at THIS frame's
-        // exact IMU-propagated camera pose right before RaCo/XFeat detects keypoints (~2 us).
-        if (NativeLib.hasSuperVins && lastObjectScanBox != null && lastObjectScanBoxGateEnabled) {
-            NativeLib.nativeVioUpdateScanBoxRoiAt(vHandle, timestampSec)
         }
         var feat: FloatArray? = null
         var covs: FloatArray? = null
         var directKp: FloatArray? = null
         var directDesc: FloatArray? = null
+        var racoInferMs = 0.0
+        var racoPostMs = 0.0
+        var descSampleMs = 0.0
+        var detTag = VioDetectorMode.XFEAT.shortLabel
         val mode = detectorMode
-        // Guard the entire vio-vis HTP chain (RaCo/XFeat -> XFeatDesc -> LighterGlue) so background
-        // vio-loop / PersistentVioMap / SplatLock never jump onto Hexagon HTP in the microsecond gaps
-        // between stages. Cleared in supervins_frontend.cpp right after LighterGlue returns (and in
-        // finally below on any early return / KLT path).
+        val uValid = u0?.takeIf { it.isNotEmpty() }
+        val vValid = v0?.takeIf { it.isNotEmpty() }
+        val uvStrideEff = if (uValid != null && vValid != null) uv0Stride else 0
+        val uvPixStrideEff = if (uValid != null && vValid != null) uv0PixStride else 0
+
         if (NativeLib.hasSuperVins) {
             NativeLib.nativeSetVioVisNpuBusy(true)
         }
-        if (mode != VioDetectorMode.XFEAT &&
-            NativeLib.hasSuperVins &&
-            NativeLib.nativeRaCoVariantReady(mode.racoVariant)
-        ) {
-            // Hybrid modes (Opt B Ranker, Union, Mix) run XFeat ONCE to get top-1000 candidates + cached dense desc!
-            var extraKps: FloatArray? = null
-            var extraCount = 0
-            var descCached = false
-            var tXfeatCandMs = 0.0
-            if (mode.needsXFeatCandidates) {
-                val tCand0 = System.nanoTime()
-                val candRaw = SpTflite.detectCandidates(sHandle, gray, 1600)
-                tXfeatCandMs = (System.nanoTime() - tCand0) / 1e6
-                if (candRaw != null && candRaw.isNotEmpty()) {
-                    val cn = candRaw[0].toInt().coerceAtLeast(0)
-                    if (cn > 0 && candRaw.size >= 1 + cn * 2) {
-                        extraKps = candRaw.copyOfRange(1, 1 + cn * 2)
-                        extraCount = cn
-                        descCached = true
-                    }
-                }
-            }
-
-            val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
-            val racoRaw = NativeLib.nativeRaCoDetectVariantYuvCrop(
-                mode.racoVariant,
-                y, u0, v0, yStride, uv0Stride, uv0PixStride, width, height, 400,
-                extraKps, extraCount, mode.mergeMode,
-                activeCrop,
-            )
-            if (racoRaw != null && racoRaw.size >= 4) {
-                val rn = racoRaw[0].toInt().coerceAtLeast(0)
-                lastRaCoInferMs = racoRaw[1].toDouble()
-                lastRaCoPostMs = racoRaw[2].toDouble()
-                val hasCov = racoRaw[3] > 0.5f
-                if (rn > 0 && racoRaw.size >= 4 + rn * 6) {
-                    val kpsXY = FloatArray(rn * 2)
-                    val cv = if (hasCov) FloatArray(rn * 3) else null
-                    for (i in 0 until rn) {
-                        val base = 4 + i * 6
-                        kpsXY[i * 2] = racoRaw[base]
-                        kpsXY[i * 2 + 1] = racoRaw[base + 1]
-                        if (cv != null) {
-                            cv[i * 3] = racoRaw[base + 3]
-                            cv[i * 3 + 1] = racoRaw[base + 4]
-                            cv[i * 3 + 2] = racoRaw[base + 5]
+        try {
+            if (mode != VioDetectorMode.XFEAT &&
+                NativeLib.hasSuperVins &&
+                NativeLib.nativeRaCoVariantReady(mode.racoVariant)
+            ) {
+                var extraKps: FloatArray? = null
+                var extraCount = 0
+                var descCached = false
+                var tXfeatCandMs = 0.0
+                val activeFeatureCap = vioMaxFeatures.coerceIn(40, 200)
+                if (mode.needsXFeatCandidates) {
+                    val tCand0 = System.nanoTime()
+                    val candRaw = SpTflite.detectCandidates(sHandle, gray, (activeFeatureCap * 4).coerceIn(160, 800))
+                    tXfeatCandMs = (System.nanoTime() - tCand0) / 1e6
+                    if (candRaw != null && candRaw.isNotEmpty()) {
+                        val cn = candRaw[0].toInt().coerceAtLeast(0)
+                        if (cn > 0 && candRaw.size >= 1 + cn * 2) {
+                            extraKps = candRaw.copyOfRange(1, 1 + cn * 2)
+                            extraCount = cn
+                            descCached = true
                         }
                     }
-                    val tDesc0 = System.nanoTime()
-                    // Pass gray=null when detectCandidates() already populated XFeat's dense descriptor map!
-                    val desc = SpTflite.sampleDescriptorsAt(sHandle, if (descCached) null else gray, kpsXY, rn)
-                    lastDescMs = tXfeatCandMs + (System.nanoTime() - tDesc0) / 1e6
-                    if (desc != null && desc.size >= rn * 64) {
-                        val packed = FloatArray(1 + rn * 2 + rn * 64)
-                        packed[0] = rn.toFloat()
-                        System.arraycopy(kpsXY, 0, packed, 1, rn * 2)
-                        System.arraycopy(desc, 0, packed, 1 + rn * 2, rn * 64)
-                        feat = packed
-                        covs = cv
-                        directKp = kpsXY
-                        directDesc = if (desc.size == rn * 64) desc else desc.copyOf(rn * 64)
-                        lastDetectorTag = mode.shortLabel
+                }
+
+                val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
+                val racoRaw = NativeLib.nativeRaCoDetectVariantYuvCrop(
+                    mode.racoVariant,
+                    y, uValid, vValid, yStride, uvStrideEff, uvPixStrideEff, width, height, activeFeatureCap,
+                    extraKps, extraCount, mode.mergeMode,
+                    activeCrop,
+                )
+                if (racoRaw != null && racoRaw.size >= 4) {
+                    val rn = racoRaw[0].toInt().coerceAtLeast(0)
+                    racoInferMs = racoRaw[1].toDouble()
+                    racoPostMs = racoRaw[2].toDouble()
+                    val hasCov = racoRaw[3] > 0.5f
+                    if (rn > 0 && racoRaw.size >= 4 + rn * 6) {
+                        val kpsXY = FloatArray(rn * 2)
+                        val cv = if (hasCov) FloatArray(rn * 3) else null
+                        for (i in 0 until rn) {
+                            val base = 4 + i * 6
+                            kpsXY[i * 2] = racoRaw[base]
+                            kpsXY[i * 2 + 1] = racoRaw[base + 1]
+                            if (cv != null) {
+                                cv[i * 3] = racoRaw[base + 3]
+                                cv[i * 3 + 1] = racoRaw[base + 4]
+                                cv[i * 3 + 2] = racoRaw[base + 5]
+                            }
+                        }
+                        val tDesc0 = System.nanoTime()
+                        val descSampled = SpTflite.sampleDescriptorsAt(sHandle, if (descCached) null else gray, kpsXY, rn)
+                        descSampleMs = tXfeatCandMs + (System.nanoTime() - tDesc0) / 1e6
+                        if (descSampled != null && descSampled.size >= rn * 64) {
+                            val packed = FloatArray(1 + rn * 2 + rn * 64)
+                            packed[0] = rn.toFloat()
+                            System.arraycopy(kpsXY, 0, packed, 1, rn * 2)
+                            System.arraycopy(descSampled, 0, packed, 1 + rn * 2, rn * 64)
+                            feat = packed
+                            covs = cv
+                            directKp = kpsXY
+                            directDesc = if (descSampled.size == rn * 64) descSampled else descSampled.copyOf(rn * 64)
+                            detTag = mode.shortLabel
+                        }
                     }
                 }
             }
+            if (feat == null) {
+                feat = SpTflite.features(sHandle, gray)
+                covs = null
+                detTag = VioDetectorMode.XFEAT.shortLabel
+            }
+        } finally {
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeSetVioVisNpuBusy(false)
+            }
         }
-        if (feat == null) {
-            // XFeat takes 1-channel grayscale natively — no YUV-to-RGB conversion needed.
-            feat = SpTflite.features(sHandle, gray)
-            covs = null
-            lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
-        }
-        tFeatMs = (System.nanoTime() - tFeat0) / 1e6
-        if (feat == null) {
-            if (frameCount % 30 == 0) Log.w(TAG, "features() null sp=" + sHandle)
-            return@synchronized
-        }
-        if (feat.isEmpty()) return@synchronized
-        lastFeaturePacked = feat
-        lastFeatureCovs = covs
-        lastFeatureTimestampNs = timestampNs
-        val n = feat[0].toInt()
-        lastDetN = n
-        if (n <= 0) return@synchronized
+
+        val frameFeatMs = (System.nanoTime() - tFeat0) / 1e6
+        val packed = feat ?: return null
+        if (packed.isEmpty()) return null
+        val n = packed[0].toInt()
+        if (n <= 0) return null
+
         val tMask0 = System.nanoTime()
-        // drop features on the laser stripe (they move with the line and corrupt tracks),
-        // and in Markerless Turntable mode also suppress static background features outside
-        // the CREStereo foreground mask so VIO tracks the rotating object instead of the room.
         val lSnap = laserMaskSnap
         val lw = lSnap.w
         val lh = lSnap.h
@@ -1932,10 +1903,9 @@ class VioRunner(
         var nKeep = 0
         var nKeepNoFg = 0
         for (i in 0 until n) {
-            val x = feat[1 + i * 2]
-            val yy = feat[2 + i * 2]
+            val x = packed[1 + i * 2]
+            val yy = packed[2 + i * 2]
             var ok = true
-            // Prefer exact per-pixel curved laser mask when available; fall back to line band only if empty.
             if (lpx.isNotEmpty() && lw > 0 && lh > 0) {
                 val sx = 640f / lw
                 val sy = 480f / lh
@@ -1967,28 +1937,26 @@ class VioRunner(
         } else {
             keep
         }
-        if (nKeep < 20) {
-            if (frameCount % 30 == 0) Log.w(TAG, "too few features after stripe mask: " + nKeep)
-            return@synchronized
-        }
+        if (nKeep < 20) return null
+
         val covSrc = covs
-        val kp: FloatArray
-        val desc: FloatArray
+        val kpOut: FloatArray
+        val descOut: FloatArray
         val covOut: FloatArray?
         if (nKeep == n && directKp != null && directDesc != null && directKp.size == n * 2 && directDesc.size == n * 64) {
-            kp = directKp
-            desc = directDesc
+            kpOut = directKp
+            descOut = directDesc
             covOut = if (covSrc != null && covSrc.size == n * 3) covSrc else null
         } else {
-            kp = FloatArray(nKeep * 2)
-            desc = FloatArray(nKeep * 64)
+            kpOut = FloatArray(nKeep * 2)
+            descOut = FloatArray(nKeep * 64)
             covOut = if (covSrc != null && covSrc.size >= n * 3) FloatArray(nKeep * 3) else null
             var w = 0
             for (i in 0 until n) {
                 if (!useKeep[i]) continue
-                kp[w * 2] = feat[1 + i * 2]
-                kp[w * 2 + 1] = feat[2 + i * 2]
-                System.arraycopy(feat, 1 + n * 2 + i * 64, desc, w * 64, 64)
+                kpOut[w * 2] = packed[1 + i * 2]
+                kpOut[w * 2 + 1] = packed[2 + i * 2]
+                System.arraycopy(packed, 1 + n * 2 + i * 64, descOut, w * 64, 64)
                 if (covOut != null && covSrc != null) {
                     covOut[w * 3] = covSrc[i * 3]
                     covOut[w * 3 + 1] = covSrc[i * 3 + 1]
@@ -1997,25 +1965,300 @@ class VioRunner(
                 w++
             }
         }
-        tMaskMs = (System.nanoTime() - tMask0) / 1e6
-        lastFeatureCount = nKeep
+        val frameMaskMs = (System.nanoTime() - tMask0) / 1e6
+        return DetectedFeatureBatch(
+            detTimestampNs = timestampNs,
+            detTimestampSec = timestampSec,
+            kp = kpOut,
+            desc = descOut,
+            cov = covOut,
+            rawPacked = packed,
+            rawCovs = covs,
+            rawDetN = n,
+            nKeep = nKeep,
+            detectorTag = detTag,
+            racoInferMs = racoInferMs,
+            racoPostMs = racoPostMs,
+            descMs = descSampleMs,
+            featMs = frameFeatMs,
+            maskMs = frameMaskMs,
+        )
+    }
+
+    private fun applyDetectedBatchTelemetry(batch: DetectedFeatureBatch) {
+        lastRaCoInferMs = batch.racoInferMs
+        lastRaCoPostMs = batch.racoPostMs
+        if (batch.descMs > 0.0) lastDescMs = batch.descMs
+        lastDetectorTag = batch.detectorTag
+        lastFeaturePacked = batch.rawPacked
+        lastFeatureCovs = batch.rawCovs
+        lastFeatureTimestampNs = batch.detTimestampNs
+        lastDetN = batch.rawDetN
+        lastFeatureCount = batch.nKeep
         val uRoi = activeUserTrackRoi640
         if (uRoi != null && !object3DGateActive) {
             val rx0 = uRoi[0]; val ry0 = uRoi[1]; val rx1 = uRoi[2]; val ry1 = uRoi[3]
             var inCnt = 0
             var ki = 0
-            while (ki + 1 < kp.size) {
-                val kx = kp[ki]; val ky = kp[ki + 1]
+            while (ki + 1 < batch.kp.size) {
+                val kx = batch.kp[ki]; val ky = batch.kp[ki + 1]
                 if (kx >= rx0 && kx <= rx1 && ky >= ry0 && ky <= ry1) inCnt++
                 ki += 2
             }
             userTrackRoiInCount = inCnt
-            userTrackRoiTotalCount = nKeep
+            userTrackRoiTotalCount = batch.nKeep
         } else if (!object3DGateActive) {
             userTrackRoiInCount = 0
-            userTrackRoiTotalCount = nKeep
+            userTrackRoiTotalCount = batch.nKeep
         }
-        lastKp = if (spOverlay) kp else null
+        lastKp = if (spOverlay) batch.kp else null
+    }
+
+    /** Runs XFeat (or optional RaCo + XFeat dense descriptors) + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
+    private fun runVisualFrame(
+        y: ByteArray, yStride: Int, width: Int, height: Int,
+        y1: ByteArray?, y1Stride: Int, w1: Int, h1: Int,
+        timestampNs: Long, timestampSec: Double,
+        cam1DtSec: Double = 0.0,
+        cam1FocusDiopters: Float = Float.NaN,
+        cam0FocusDiopters: Float = Float.NaN,
+        cam0ReadoutSec: Double = 0.0,
+        cam1ReadoutSec: Double = 0.0,
+        u0: ByteArray? = null,
+        v0: ByteArray? = null,
+        uv0Stride: Int = 0,
+        uv0PixStride: Int = 0,
+    ) = synchronized(visualLock) {
+        if (!tracking) return@synchronized
+        val vHandle = vio
+        val sHandle = sp
+        if (vHandle == 0L || sHandle == 0L) return@synchronized
+        syncLiveCameraIso(vHandle)
+        val tStage0 = System.nanoTime()
+        val minTracks = minTracksFor60HzKlt(vioMaxTracks)
+        val nearLoop = isNearLoopSnapshot()
+
+        // 1. Pop any completed async `vio-npu` feature batch (`0.0 ms` HTP stall on `vio-vis`).
+        var consumedAsyncBatch: DetectedFeatureBatch? = null
+        val pendingAsync = readyAsyncNpu.get()
+        if (pendingAsync != null) {
+            val validAsync = targetVioHz >= 45 &&
+                initialized &&
+                pendingAsync.detTimestampSec > 0.0 &&
+                pendingAsync.detTimestampSec < timestampSec - 2e-4 &&
+                (timestampSec - pendingAsync.detTimestampSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+            readyAsyncNpu.compareAndSet(pendingAsync, null)
+            if (validAsync) {
+                consumedAsyncBatch = pendingAsync
+            }
+        }
+
+        // 2. Decide whether this frame runs fast on `vio-vis` without blocking on Hexagon HTP:
+        //    either consuming `consumedAsyncBatch`, running pipelined 60 Hz KLT while `vio-npu`
+        //    executes in parallel, or falling back to standard interleaved KLT / sync NPU.
+        val nh = npuHandler
+        val canPipelineAsync = consumedAsyncBatch == null &&
+            nh != null &&
+            shouldPipelineAsyncNpu(
+                targetHz = targetVioHz,
+                isInitialized = initialized,
+                prevTrackedCount = lastSyncedTotalTracks,
+                lastNpuTsSec = lastNpuDetectTsSec,
+                candidateTsSec = timestampSec,
+                minTracks = minTracks,
+            )
+        val useFastKltFrame = consumedAsyncBatch == null && (
+            canPipelineAsync ||
+                shouldUseInterleavedKltFrame(
+                    targetHz = targetVioHz,
+                    isInitialized = initialized,
+                    prevTrackedCount = lastSyncedTotalTracks,
+                    lastNpuTsSec = lastNpuDetectTsSec,
+                    candidateTsSec = timestampSec,
+                    nearLoopSnapshot = nearLoop,
+                    kltSinceLastNpu = kltStreakSinceNpu,
+                    minTracks = minTracks,
+                )
+            )
+        val runSyncNpu = (consumedAsyncBatch == null && !useFastKltFrame)
+
+        // Only use `vio-cam1-ds` overlap on synchronous ~30 ms HTP NPU frames (startup / 30 Hz / reacq);
+        // on all 60 Hz pipelined frames (`runSyncNpu == false`, `tFeatMs = 0 ms`), kick `vio-stereo`
+        // directly from `PRIME` with zero thread-hop latency.
+        val gray0Latch = if (runSyncNpu) java.util.concurrent.CountDownLatch(1) else null
+        val gray0HiRef = if (runSyncNpu) java.util.concurrent.atomic.AtomicReference<ByteArray?>(null) else null
+        val cam1Exec = cam1DownsampleExec
+        val haveCam1 = y1 != null && w1 > 0 && h1 > 0 && y1Stride >= w1
+        val cam1Future: java.util.concurrent.Future<ByteArray?>? =
+            if (runSyncNpu && cam1Exec != null && !cam1Exec.isShutdown && (haveCam1 || NativeLib.hasSuperVins)) {
+                runCatching {
+                    cam1Exec.submit<ByteArray?> {
+                        val g1Hi: ByteArray? = if (haveCam1 && y1 != null) {
+                            stripOrResizeToStereoPyr(
+                                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
+                                useNative = NativeLib.hasSuperVins,
+                            )
+                        } else null
+                        runCatching { gray0Latch?.await() }
+                        val g0Hi = gray0HiRef?.get()
+                        if (g0Hi != null && NativeLib.hasSuperVins) {
+                            NativeLib.nativeVioPrecomputeStereo(vHandle, g0Hi, g1Hi, timestampSec, false)
+                        }
+                        g1Hi
+                    }
+                }.getOrNull()
+            } else null
+
+        try {
+        val gray0Hi = try {
+            val g0Hi = stripOrResizeToStereoPyr(
+                y, yStride, width, height, vioGray0HiPool, stereoPyrW, stereoPyrH,
+                useNative = NativeLib.hasSuperVins,
+            )
+            gray0HiRef?.set(g0Hi)
+            g0Hi
+        } finally {
+            if (NativeLib.hasSuperVins) {
+                NativeLib.nativeSetVioVisNpuBusy(false)
+            }
+            gray0Latch?.countDown()
+        }
+        val gray1HiSync = if (cam1Future == null && haveCam1 && y1 != null) {
+            stripOrResizeToStereoPyr(
+                y1, y1Stride, w1, h1, vioGray1HiPool, stereoPyrW, stereoPyrH,
+                useNative = NativeLib.hasSuperVins,
+            )
+        } else null
+        if (!runSyncNpu && NativeLib.hasSuperVins) {
+            NativeLib.nativeVioPrecomputeStereo(vHandle, gray0Hi, gray1HiSync, timestampSec, true)
+        }
+        tYConvMs = (System.nanoTime() - tStage0) / 1e6
+        if (NativeLib.hasSuperVins && lastObjectScanBox != null && lastObjectScanBoxGateEnabled) {
+            NativeLib.nativeVioUpdateScanBoxRoiAt(vHandle, timestampSec)
+        }
+
+        // 3. Kick asynchronous `RaCo` + `XFeatDesc` onto `vio-npu` (`BIG_VIO`) when idle so the next
+        //    replenishment batch computes on Hexagon HTP while `vio-vis` tracks 60 Hz frames uninterrupted.
+        if (canPipelineAsync && nh != null && readyAsyncNpu.get() == null) {
+            val haveChromaIfNeeded = detectorMode == VioDetectorMode.XFEAT ||
+                (u0 != null && v0 != null && u0.isNotEmpty() && v0.isNotEmpty() && uv0Stride > 0 && uv0PixStride > 0)
+            if (haveChromaIfNeeded &&
+                shouldLaunchAsyncNpuJob(
+                    npuBusy = npuBusy.get(),
+                    hasReadyAsync = (readyAsyncNpu.get() != null),
+                    lastLaunchTsSec = lastAsyncNpuLaunchTsSec,
+                    candidateTsSec = timestampSec,
+                ) &&
+                npuBusy.compareAndSet(false, true)
+            ) {
+                if (npuYPool.size != y.size) npuYPool = ByteArray(y.size)
+                System.arraycopy(y, 0, npuYPool, 0, y.size)
+                val yCopy = npuYPool
+                val uCopy: ByteArray?
+                val vCopy: ByteArray?
+                if (detectorMode != VioDetectorMode.XFEAT && u0 != null && v0 != null && u0.isNotEmpty() && v0.isNotEmpty()) {
+                    if (npuUPool.size != u0.size) npuUPool = ByteArray(u0.size)
+                    if (npuVPool.size != v0.size) npuVPool = ByteArray(v0.size)
+                    System.arraycopy(u0, 0, npuUPool, 0, u0.size)
+                    System.arraycopy(v0, 0, npuVPool, 0, v0.size)
+                    uCopy = npuUPool
+                    vCopy = npuVPool
+                } else {
+                    uCopy = null
+                    vCopy = null
+                }
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativeVioMarkAsyncDetAnchor(vHandle, timestampSec)
+                }
+                lastAsyncNpuLaunchTsSec = timestampSec
+                val posted = nh.post {
+                    try {
+                        if (tracking && sp == sHandle && sHandle != 0L) {
+                            val g0NpuHi = stripOrResizeToStereoPyr(
+                                yCopy, yStride, width, height, npuGrayHiPool, stereoPyrW, stereoPyrH,
+                                useNative = NativeLib.hasSuperVins,
+                            )
+                            val batch = detectAndMaskFeatures(
+                                sHandle = sHandle,
+                                y = yCopy, yStride = yStride, width = width, height = height,
+                                gray0Hi = g0NpuHi,
+                                u0 = uCopy, v0 = vCopy, uv0Stride = uv0Stride, uv0PixStride = uv0PixStride,
+                                timestampNs = timestampNs, timestampSec = timestampSec,
+                                gray640Scratch = npuGray640Pool,
+                            )
+                            if (batch != null && tracking) {
+                                readyAsyncNpu.set(batch)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "async vio-npu detect failed", t)
+                    } finally {
+                        npuBusy.set(false)
+                    }
+                }
+                if (!posted) {
+                    npuBusy.set(false)
+                }
+            }
+        }
+
+        val kp: FloatArray
+        val desc: FloatArray
+        val covOut: FloatArray?
+        val detTsForFeed: Double
+        val frameFeatMs: Double
+        val frameMaskMs: Double
+        var detLogCount = lastSyncedTotalTracks
+        if (consumedAsyncBatch != null) {
+            applyDetectedBatchTelemetry(consumedAsyncBatch)
+            kp = consumedAsyncBatch.kp
+            desc = consumedAsyncBatch.desc
+            covOut = consumedAsyncBatch.cov
+            detTsForFeed = consumedAsyncBatch.detTimestampSec
+            frameFeatMs = 0.0
+            frameMaskMs = 0.0
+            detLogCount = consumedAsyncBatch.rawDetN
+            lastNpuDetectTsSec = timestampSec
+            kltStreakSinceNpu = 0
+            npuFrameCount++
+        } else if (useFastKltFrame) {
+            // 60 Hz interleaved frame (~9-11 ms): 0 ms HTP wait on `vio-vis`, tracking at full
+            // 1920x1440 on `stereo0` via 480 Hz IMU + 3D world-seeded PyrLK + PoseLib + Stereo + Ceres.
+            kp = EMPTY_FLOAT_ARRAY
+            desc = EMPTY_FLOAT_ARRAY
+            covOut = null
+            detTsForFeed = timestampSec
+            frameFeatMs = 0.0
+            frameMaskMs = 0.0
+            kltStreakSinceNpu++
+            kltInterleavedCount++
+        } else {
+            val tSyncFeat0 = System.nanoTime()
+            val batch = detectAndMaskFeatures(
+                sHandle = sHandle,
+                y = y, yStride = yStride, width = width, height = height,
+                gray0Hi = gray0Hi,
+                u0 = u0, v0 = v0, uv0Stride = uv0Stride, uv0PixStride = uv0PixStride,
+                timestampNs = timestampNs, timestampSec = timestampSec,
+                gray640Scratch = vioGray0Pool,
+            )
+            if (batch == null) {
+                tFeatMs = (System.nanoTime() - tSyncFeat0) / 1e6
+                if (frameCount % 30 == 0) Log.w(TAG, "detectAndMaskFeatures returned null/insufficient sp=" + sHandle)
+                return@synchronized
+            }
+            applyDetectedBatchTelemetry(batch)
+            kp = batch.kp
+            desc = batch.desc
+            covOut = batch.cov
+            detTsForFeed = timestampSec
+            frameFeatMs = batch.featMs
+            frameMaskMs = batch.maskMs
+            detLogCount = batch.rawDetN
+            lastNpuDetectTsSec = timestampSec
+            kltStreakSinceNpu = 0
+            npuFrameCount++
+        }
         val curImuTs = lastImuTs
         if (curImuTs > 0.0) {
             val lead = curImuTs - timestampSec
@@ -2043,41 +2286,68 @@ class VioRunner(
             } else {
                 FocusIntrinsicsModel.FrameCorrection.IDENTITY
             }
+            val passFullCam1 = haveCam1 && !useFastKltFrame
             NativeLib.nativeVioFeedStereoFrame(
                 vHandle, gray0Hi, gray1Hi, timestampSec, cam1DtSec,
                 cam0Corr.fxScale, cam0Corr.fyScale, cam0Corr.dCxPx, cam0Corr.dCyPx,
                 cam1Corr.fxScale, cam1Corr.fyScale, cam1Corr.dCxPx, cam1Corr.dCyPx,
                 cam0ReadoutSec, cam1ReadoutSec,
                 kp, desc, covOut,
-                if (haveCam1) y1 else null, if (haveCam1) y1Stride else 0,
-                if (haveCam1) w1 else 0, if (haveCam1) h1 else 0,
+                if (passFullCam1) y1 else null, if (passFullCam1) y1Stride else 0,
+                if (passFullCam1) w1 else 0, if (passFullCam1) h1 else 0,
+                detTsForFeed,
             )
         } else {
             NativeLib.nativeVioFeedFrame(
                 vHandle, gray0Hi, timestampSec,
                 cam0Corr.fxScale, cam0Corr.fyScale, cam0Corr.dCxPx, cam0Corr.dCyPx,
                 cam0ReadoutSec, kp, desc, covOut,
+                detTsForFeed,
             )
         }
         if (NativeLib.hasSuperVins) {
             NativeLib.nativeSetVioVisNpuBusy(false)
         }
         if (!fed) {
+            if (useFastKltFrame) {
+                lastNpuDetectTsSec = -1.0
+                kltStreakSinceNpu = MAX_INTERLEAVED_KLT_FRAMES_60HZ
+            }
+            tFeatMs = frameFeatMs
+            tMaskMs = frameMaskMs
             tFeedMs = (System.nanoTime() - tFeed0) / 1e6
             return@synchronized
+        }
+        if (hzWinStartSec < 0.0 || timestampSec < hzWinStartSec) {
+            hzWinStartSec = timestampSec
+            hzWinFrames = 0
+        } else {
+            hzWinFrames++
+            val winDt = timestampSec - hzWinStartSec
+            if (winDt >= 1.0) {
+                val instHz = hzWinFrames / winDt
+                measuredVisualHz = if (measuredVisualHz > 1.0) 0.5 * measuredVisualHz + 0.5 * instHz else instHz
+                hzWinStartSec = timestampSec
+                hzWinFrames = 0
+            }
         }
         lastVisualFrameTs = timestampSec
         val now = NativeLib.nativeVioInitialized(vHandle)
         if (now != initialized) {
             initialized = now
             initializedAtMs = if (now) android.os.SystemClock.elapsedRealtime() else 0L
-            if (!now) resetOdometer()
+            if (!now) {
+                readyAsyncNpu.set(null)
+                lastAsyncNpuLaunchTsSec = -1.0
+                resetOdometer()
+            }
             Log.i(TAG, "VIO initialized=" + now)
         }
         if (now && NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)) {
             lastSpeedMps = Math.sqrt(stVel[0] * stVel[0] + stVel[1] * stVel[1] + stVel[2] * stVel[2])
         }
         if (NativeLib.hasSuperVins && NativeLib.nativeVioGetObjectGateStats(vHandle, objGateStatsBuf)) {
+            lastSyncedTotalTracks = objGateStatsBuf[1].coerceAtLeast(0)
             val active3d = objGateStatsBuf[3] != 0
             object3DGateActive = active3d
             object3DGateDemoted = objGateStatsBuf[2]
@@ -2095,19 +2365,8 @@ class VioRunner(
             loopDriftMm = loopStatusBuf[4]
             loopDriftYawDeg = loopStatusBuf[5]
         }
-        if (now && (frameCount and 3) == 0 && NativeLib.nativeVioGetLocalMapStats(vHandle, localMapStatsBuf)) {
-            localMapLandmarks = localMapStatsBuf[0]
-            localMapFrozen = localMapStatsBuf[1]
-            localMapHits = localMapStatsBuf[2]
-            localMapActiveInliers = localMapStatsBuf[3]
-            localMapBaLocked = localMapStatsBuf[4] != 0
-        } else if (!now) {
-            localMapLandmarks = 0
-            localMapFrozen = 0
-            localMapHits = 0
-            localMapActiveInliers = 0
-            localMapBaLocked = false
-        }
+        tFeatMs = frameFeatMs
+        tMaskMs = frameMaskMs
         tFeedMs = (System.nanoTime() - tFeed0) / 1e6
         frameCount++
         if (frameCount % 60 == 0) {
@@ -2130,7 +2389,9 @@ class VioRunner(
             feedDtSum = 0.0; lastFedTs = 0.0; statSamples = 0; imuRejected = 0
             gyroSum = 0.0; gyroMax = 0.0; camOffSum = 0.0; camOffMin = Double.POSITIVE_INFINITY; camOffN = 0
         }
-        if (frameCount % 60 == 0) Log.i(TAG, "VIO frames=" + frameCount + " init=" + initialized + " features=" + n +
+        if (frameCount % 60 == 0) Log.i(TAG, "VIO frames=" + frameCount + " init=" + initialized + " features=" + detLogCount +
+                " hz=" + String.format(java.util.Locale.US, "%.1f/%d", measuredVisualHz, targetVioHz) +
+                " npu=" + npuFrameCount + " klt=" + kltInterleavedCount +
                 " rescued=" + pendingRescueCount +
                 " imu: accelEv=" + imuAccelEvents + " gyroEv=" + imuGyroEvents + " fed=" + imuFed +
                 " reversed=" + imuRejected + " |a|=" + String.format(java.util.Locale.US, "%.2f", lastAccelNorm))
@@ -2138,7 +2399,7 @@ class VioRunner(
             if (NativeLib.hasSuperVins) {
                 NativeLib.nativeSetVioVisNpuBusy(false)
             }
-            gray0Latch.countDown()
+            gray0Latch?.countDown()
             if (cam1Future != null && !cam1Future.isDone) {
                 runCatching { cam1Future.get() }
             }
@@ -2191,7 +2452,7 @@ class VioRunner(
             val ov = stereoVioCamera
             if (cam0IsUw && ov != null && tCam0Imu != null) {
                 val tWideImu = stereoKalibr?.cam0?.tCamImu16?.let {
-                    resolveStereoCam1FromImu(tCam0Imu, it, ov.factoryBaselineMeters)
+                    resolveStereoCam1FromImu(tCam0Imu, it, ov.protectedBaselineMeters)
                 } ?: multiply4x4(ov.tWideFromUw, tCam0Imu)
                 sbMono.append("T_cam1_imu:\n")
                 for (r in 0 until 4) {
@@ -2220,7 +2481,7 @@ class VioRunner(
         if (stereoKalibr != null) {
             val c0Sec = if (cam0IsUw) stereoKalibr.cam1 else stereoKalibr.cam0
             val c1Sec = if (cam0IsUw) stereoKalibr.cam0 else stereoKalibr.cam1
-            tCam1Imu = resolveStereoCam1FromImu(tCam0Imu, c1Sec.tCamImu16, rig.factoryBaselineMeters)
+            tCam1Imu = resolveStereoCam1FromImu(tCam0Imu, c1Sec.tCamImu16, rig.protectedBaselineMeters)
             val (cw, ch) = RigCalibrationWriter.canonicalResolution(c1Sec.width, c1Sec.height)
             cam1W = cw; cam1H = ch
             cam1Scaled = scaleIntrinsicsWithCrop(
@@ -2289,7 +2550,7 @@ class VioRunner(
             TAG,
             "Stereo SuperVINS config ready (cam0=${if (cam0IsUw) "UW" else "Wide"}, " +
                 "source=${if (stereoKalibr != null) "kalibr_stereo" else "rig_extrinsic"}" +
-                "${if (rig.hasFactoryBaseline) "+fixedGap" else ""}, " +
+                "${if (rig.hasProtectedBaseline) "+protectedGap" else ""}, " +
                 "pyr=${stereoPyrW}x${stereoPyrH}, B=%.2fmm, cam1_fx=%.1f(%dx%d), interCamDt=%.2fms)".format(
                     java.util.Locale.US, rig.baselineMm, cam1Scaled[0], cam1W, cam1H, interCamDtSec * 1000.0,
                 ),
@@ -2559,6 +2820,8 @@ class VioRunner(
         }
     }
 
+    private val feedLaserUwScratchTl = ThreadLocal<FloatArray>()
+
     /** Feed calibrated camera-frame 3D laser points (mm, in Wide frame) into SuperVINS Ceres for tight metric scale locking. */
     fun feedLaserPointsCamMm(timestampNs: Long, xyzMm: FloatArray, count: Int) {
         if (count < 3 || !tracking) return
@@ -2568,16 +2831,21 @@ class VioRunner(
             val txMm = t[3] * 1000.0
             val tyMm = t[7] * 1000.0
             val tzMm = t[11] * 1000.0
-            FloatArray(count * 3).also { out ->
-                for (i in 0 until count) {
-                    val x = xyzMm[i * 3].toDouble()
-                    val y = xyzMm[i * 3 + 1].toDouble()
-                    val z = xyzMm[i * 3 + 2].toDouble()
-                    out[i * 3] = (t[0] * x + t[1] * y + t[2] * z + txMm).toFloat()
-                    out[i * 3 + 1] = (t[4] * x + t[5] * y + t[6] * z + tyMm).toFloat()
-                    out[i * 3 + 2] = (t[8] * x + t[9] * y + t[10] * z + tzMm).toFloat()
-                }
+            val need = count * 3
+            var out = feedLaserUwScratchTl.get()
+            if (out == null || out.size < need) {
+                out = FloatArray(maxOf(need, 4096 * 3))
+                feedLaserUwScratchTl.set(out)
             }
+            for (i in 0 until count) {
+                val x = xyzMm[i * 3].toDouble()
+                val y = xyzMm[i * 3 + 1].toDouble()
+                val z = xyzMm[i * 3 + 2].toDouble()
+                out[i * 3] = (t[0] * x + t[1] * y + t[2] * z + txMm).toFloat()
+                out[i * 3 + 1] = (t[4] * x + t[5] * y + t[6] * z + tyMm).toFloat()
+                out[i * 3 + 2] = (t[8] * x + t[9] * y + t[10] * z + tzMm).toFloat()
+            }
+            out
         } else {
             xyzMm
         }
@@ -2791,6 +3059,12 @@ class VioRunner(
         visualThread?.quitSafely()
         try { visualThread?.join(1500) } catch (_: InterruptedException) {}
         visualThread = null
+        readyAsyncNpu.set(null)
+        npuHandler = null
+        npuThread?.quitSafely()
+        try { npuThread?.join(1500) } catch (_: InterruptedException) {}
+        npuThread = null
+        npuBusy.set(false)
         synchronized(visualLock) { /* ensure any in-flight visual job finished before freeing native handles */ }
         cam1DownsampleExec?.shutdownNow()
         cam1DownsampleExec = null
@@ -2844,10 +3118,6 @@ class VioRunner(
         object3DGateDemoted = 0
         object3DGateActive = false
         lastObjectScanBoxSet = false
-        localMapLandmarks = 0
-        localMapFrozen = 0
-        localMapHits = 0
-        localMapActiveInliers = 0
         lastSpeedMps = 0.0
         frameCount = 0
         poseLogCount = 0
@@ -2860,6 +3130,14 @@ class VioRunner(
         lastFrameTs = 0.0
         lastVisualDispatchTs = -1.0
         lastVisualFrameTs = -1.0
+        lastNpuDetectTsSec = -1.0
+        kltStreakSinceNpu = 0
+        lastSyncedTotalTracks = 0
+        npuFrameCount = 0
+        kltInterleavedCount = 0
+        hzWinStartSec = -1.0
+        hzWinFrames = 0
+        measuredVisualHz = 0.0
         imuAccelEvents = 0L
         imuGyroEvents = 0L
         imuFed = 0L
@@ -2874,6 +3152,7 @@ class VioRunner(
         val deltas6DoF: DoubleArray?,
         val jsonReport: String?,
         val summary: String?,
+        val optPointsWorldM: FloatArray? = null,
     )
 
     companion object {
@@ -2931,8 +3210,80 @@ class VioRunner(
         internal val DEFAULT_DETECTOR_MODE: VioDetectorMode = VioDetectorMode.RACO_COV
         internal const val RACO_DISK_PREFIX = "v8_w8a16_"
         private const val RACO_COV_CACHE_TOKEN = "raco_cov_v8_w8a16_i16"
+        internal const val DEFAULT_VIO_MAX_FEATURES = 200
+        internal const val DEFAULT_VIO_MAX_TRACKS = 200
         internal const val VISUAL_FRAME_MIN_DT_SEC = 0.030
+        internal const val VISUAL_FRAME_MIN_DT_60HZ_SEC = 0.0135
         internal const val MAX_PENDING_PAIR_AGE_MS = 30.0
+        internal const val MAX_PENDING_PAIR_AGE_60HZ_MS = 24.0
+        internal const val MIN_TRACKS_FOR_60HZ_KLT = 75
+        internal const val MAX_INTERLEAVED_KLT_FRAMES_60HZ = 2
+        internal const val MAX_NPU_REFRESH_GAP_60HZ_SEC = 0.145
+        private val EMPTY_FLOAT_ARRAY = FloatArray(0)
+
+        internal fun minTracksFor60HzKlt(maxTracks: Int): Int =
+            ((maxTracks.coerceAtLeast(20) * 3) / 8).coerceIn(20, MIN_TRACKS_FOR_60HZ_KLT)
+
+        internal fun minVisualDtForHz(targetHz: Int): Double =
+            if (targetHz >= 45) VISUAL_FRAME_MIN_DT_60HZ_SEC else VISUAL_FRAME_MIN_DT_SEC
+
+        internal fun maxPendingAgeMsForHz(targetHz: Int): Double =
+            if (targetHz >= 45) MAX_PENDING_PAIR_AGE_60HZ_MS else MAX_PENDING_PAIR_AGE_MS
+
+        internal fun shouldUseInterleavedKltFrame(
+            targetHz: Int,
+            isInitialized: Boolean,
+            prevTrackedCount: Int,
+            lastNpuTsSec: Double,
+            candidateTsSec: Double,
+            nearLoopSnapshot: Boolean,
+            kltSinceLastNpu: Int = 0,
+            maxKltFrames: Int = MAX_INTERLEAVED_KLT_FRAMES_60HZ,
+            minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
+        ): Boolean =
+            targetHz >= 45 &&
+                isInitialized &&
+                prevTrackedCount >= minTracks &&
+                (!nearLoopSnapshot || kltSinceLastNpu < 1) &&
+                kltSinceLastNpu in 0 until maxKltFrames &&
+                lastNpuTsSec >= 0.0 &&
+                candidateTsSec.isFinite() &&
+                candidateTsSec > lastNpuTsSec &&
+                (candidateTsSec - lastNpuTsSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+
+        /**
+         * True when `vio-vis` can continue running non-blocking 60 Hz `stereo0` KLT while `vio-npu`
+         * pipelines `RaCo` + `XFeatDesc` asynchronously in parallel. Falls back to synchronous NPU
+         * if VIO is uninitialized, track count drops below [minTracks], or no NPU refresh arrived
+         * within [MAX_NPU_REFRESH_GAP_60HZ_SEC].
+         */
+        internal fun shouldPipelineAsyncNpu(
+            targetHz: Int,
+            isInitialized: Boolean,
+            prevTrackedCount: Int,
+            lastNpuTsSec: Double,
+            candidateTsSec: Double,
+            minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
+        ): Boolean =
+            targetHz >= 45 &&
+                isInitialized &&
+                prevTrackedCount >= minTracks &&
+                lastNpuTsSec >= 0.0 &&
+                candidateTsSec.isFinite() &&
+                candidateTsSec > lastNpuTsSec &&
+                (candidateTsSec - lastNpuTsSec) <= MAX_NPU_REFRESH_GAP_60HZ_SEC
+
+        /** True when idle `vio-npu` should grab [candidateTsSec] as the next background NPU anchor. */
+        internal fun shouldLaunchAsyncNpuJob(
+            npuBusy: Boolean,
+            hasReadyAsync: Boolean,
+            lastLaunchTsSec: Double,
+            candidateTsSec: Double,
+        ): Boolean =
+            !npuBusy &&
+                !hasReadyAsync &&
+                candidateTsSec.isFinite() &&
+                (lastLaunchTsSec < 0.0 || candidateTsSec > lastLaunchTsSec + 1e-4)
 
         /** Resolves dynamic stereo pyramid `(width, height)` (`1920x1440` when UW width >= 1440, else `960x720`). */
         internal fun resolveStereoPyrDims(uwWidth: Int): Pair<Int, Int> =
@@ -2995,6 +3346,7 @@ class VioRunner(
             sessionDirPath: String? = null,
             wideToVioTdShiftSec: Double = 0.0,
             preferCnnLaser: Boolean = true,
+            preserveVisualScaleForLaser: Boolean = false,
         ): GlobalVisualBaResult? {
             if (snapHandle == 0L) return null
             ensureOfflineFp16ModelsConfigured(appCtxRef)
@@ -3002,7 +3354,8 @@ class VioRunner(
             val deltas = runCatching {
                 when {
                     sessionDirPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithLaser(
-                        snapHandle, meta, outBaPointsPlyPath, sessionDirPath, wideToVioTdShiftSec, preferCnnLaser,
+                        snapHandle, meta, outBaPointsPlyPath, sessionDirPath, wideToVioTdShiftSec,
+                        preferCnnLaser, preserveVisualScaleForLaser,
                     )
                     outBaPointsPlyPath != null -> NativeLib.nativeGlobalBaSolveAndFreeWithPly(
                         snapHandle, meta, outBaPointsPlyPath,
@@ -3020,6 +3373,32 @@ class VioRunner(
                 deltas6DoF = if (ok) deltas else null,
                 jsonReport = json,
                 summary = if (ok) summary else null,
+            )
+        }
+
+        /**
+         * Fast live-safe pure-visual 6-DoF Global BA on already-extracted live RaCo + 64-D XFeat
+         * keyframes (zero GPU FP32 / HTP conflict while 30 Hz live VIO is running; ~1.5-3 s).
+         * Used by [VioOrbitLaserCalibrator] to eliminate live VIO drift before fitting the rigid laser plane.
+         */
+        fun solveFastLiveGlobalBaSnapshot(snapHandle: Long): GlobalVisualBaResult? {
+            if (snapHandle == 0L) return null
+            val meta = arrayOfNulls<String>(2)
+            val ptsHolder = arrayOfNulls<FloatArray>(1)
+            val deltas = runCatching {
+                NativeLib.nativeGlobalBaSolveFastWithPointsAndFree(snapHandle, meta, ptsHolder)
+            }.onFailure {
+                Log.w(TAG, "Fast live 6-DoF Global BA failed", it)
+            }.getOrNull()
+            val json = meta[0]?.takeIf { it.isNotBlank() }
+            val summary = meta[1]?.takeIf { it.isNotBlank() }
+            val ok = deltas != null && deltas.size >= 16
+            return GlobalVisualBaResult(
+                accepted = ok,
+                deltas6DoF = if (ok) deltas else null,
+                jsonReport = json,
+                summary = if (ok) summary else null,
+                optPointsWorldM = if (ok) ptsHolder[0] else null,
             )
         }
 
@@ -3067,22 +3446,19 @@ class VioRunner(
          * the primary VIO camera (`stereoVioCamera == null`). Fixed-focus UW returns IDENTITY.
          */
         /**
-         * Pure rule deciding whether to preserve memorized `PersistentVioMap` + `VioLoopCloser`
-         * keyframes when starting a scan session (enabling pre-scan VIO passes around the object
-         * before tapping Start scan to capture laser points).
+         * Pure rule deciding whether to preserve `VioLoopCloser` keyframes and staged pre-scan
+         * HD photos when starting a scan session (enabling 3D Scan Box framing and Fusion HD
+         * photo passes before tapping Start scan).
          */
         internal fun shouldPreservePreScanMemory(
             targetBoxLocked: Boolean,
-            localMapLandmarks: Int,
-            localMapFrozen: Int,
-            vioPointsOverlayOn: Boolean,
-            trackRoiOn: Boolean,
+            loopAnchorCount: Int = 0,
             preScanVioActive: Boolean = false,
+            hasPreScanPhotos: Boolean = false,
         ): Boolean {
             if (targetBoxLocked) return true
-            if (preScanVioActive && localMapLandmarks >= 10) return true
-            if (localMapFrozen >= 15) return true
-            if ((vioPointsOverlayOn || trackRoiOn) && localMapLandmarks >= 25) return true
+            if (hasPreScanPhotos) return true
+            if (preScanVioActive && loopAnchorCount >= 3) return true
             return false
         }
 
@@ -3104,12 +3480,14 @@ class VioRunner(
             lastDispatchSec: Double,
             pendingTsSec: Double,
             pendingAgeMs: Double,
+            targetHz: Int = AppSettings.DEFAULT_VIO_TARGET_HZ,
         ): Boolean {
-            if (!pendingAgeMs.isFinite() || pendingAgeMs < 0.0 || pendingAgeMs > MAX_PENDING_PAIR_AGE_MS) {
+            val maxAgeMs = maxPendingAgeMsForHz(targetHz)
+            if (!pendingAgeMs.isFinite() || pendingAgeMs < 0.0 || pendingAgeMs > maxAgeMs) {
                 return false
             }
             if (!pendingTsSec.isFinite()) return false
-            return lastDispatchSec < 0.0 || (pendingTsSec - lastDispatchSec) >= VISUAL_FRAME_MIN_DT_SEC
+            return lastDispatchSec < 0.0 || (pendingTsSec - lastDispatchSec) >= minVisualDtForHz(targetHz)
         }
         internal const val UW_OVERRIDE_MARKER = "# stereo_uw_override"
         private val CONFIGS = listOf("estimator_config.yaml", "kalibr_imu_chain.yaml", "kalibr_imucam_chain.yaml")

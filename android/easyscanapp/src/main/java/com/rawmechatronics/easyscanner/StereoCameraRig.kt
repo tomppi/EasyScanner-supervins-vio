@@ -49,14 +49,37 @@ data class StereoCameraRig(
     val sensorSyncType: Int,
     /**
      * Rigid physical lens-to-lens gap reported by Android Camera2 `LENS_POSE_TRANSLATION` (metres),
-     * or `0.0` if the HAL does not report a valid factory stereo baseline. When valid (>= 3 mm),
-     * this hardware distance is fixed and never overwritten by calibrated stereo extrinsics.
+     * or `0.0` if the HAL does not report a valid factory stereo baseline.
      */
     val factoryBaselineMeters: Double = 0.0,
+    /**
+     * User-configured override baseline (mm) from Settings (`0.0` = use [factoryBaselineMeters]).
+     * Read-only everywhere outside Settings; no solver or calibration file may ever change it.
+     */
+    val userBaselineOverrideMm: Double = 0.0,
+    /**
+     * Diagnostic only: raw baseline (mm) found in a legacy `stereo_extrinsics.json` when it
+     * differed from [protectedBaselineMeters] (signals R_uw_wide was solved unconstrained at the
+     * wrong baseline and should be re-calibrated).
+     */
+    val legacyFileBaselineMm: Double = Double.NaN,
 ) {
     val baselineMm: Double get() = baselineMeters * 1000.0
     val hasFactoryBaseline: Boolean
         get() = factoryBaselineMeters.isFinite() && factoryBaselineMeters >= MIN_BASELINE_M
+    val hasUserBaselineOverride: Boolean
+        get() = userBaselineOverrideMm.isFinite() &&
+            userBaselineOverrideMm in AppSettings.MIN_USER_STEREO_BASELINE_MM..AppSettings.MAX_USER_STEREO_BASELINE_MM
+    /** Single protected read-only physical stereo baseline (metres) enforced everywhere. */
+    val protectedBaselineMeters: Double
+        get() = AppSettings.resolveProtectedStereoBaselineMeters(userBaselineOverrideMm, factoryBaselineMeters)
+    val protectedBaselineMm: Double get() = protectedBaselineMeters * 1000.0
+    val hasProtectedBaseline: Boolean
+        get() = protectedBaselineMeters.isFinite() && protectedBaselineMeters >= MIN_BASELINE_M
+    /** True when the installed `stereo_extrinsics.json` was solved unconstrained at a mismatched baseline (>2% off). */
+    val hasLegacyBaselineMismatch: Boolean
+        get() = legacyFileBaselineMm.isFinite() && hasProtectedBaseline &&
+            abs(legacyFileBaselineMm - protectedBaselineMm) / protectedBaselineMm > 0.02
 
     /** Stable preference key identifying this logical + physical stereo camera pair. */
     val pairKey: String get() = "$logicalCameraId:$widePhysicalId:$uwPhysicalId"
@@ -90,14 +113,17 @@ data class StereoCameraRig(
         } else {
             logW("Ignoring live_intrinsics_uw.json: stored camera_id does not match UW '$uwPhysicalId'")
         }
-        resolveCalibratedExtrinsics(filesDir, pairKey, cur.factoryBaselineMeters)?.let { (applied, rawBaselineM) ->
-            if (cur.hasFactoryBaseline) {
-                val rawMm = rawBaselineM * 1000.0
-                val fixedMm = applied.baselineMeters * 1000.0
+        val protectedB = cur.protectedBaselineMeters
+        resolveCalibratedExtrinsics(filesDir, pairKey, protectedB)?.let { (applied, rawBaselineM) ->
+            val rawMm = rawBaselineM * 1000.0
+            val fixedMm = applied.baselineMeters * 1000.0
+            val mismatchMm = if (cur.hasProtectedBaseline && abs(rawMm - fixedMm) >= 0.05) rawMm else Double.NaN
+            if (cur.hasProtectedBaseline) {
+                val srcLabel = if (cur.hasUserBaselineOverride) "protected user" else "protected factory"
                 val detail = if (abs(rawMm - fixedMm) >= 0.01) {
-                    "fixed factory; calibrated file had %.2f mm".format(java.util.Locale.US, rawMm)
+                    "$srcLabel; legacy file had %.2f mm — recalibrate Stereo to match".format(java.util.Locale.US, rawMm)
                 } else {
-                    "fixed factory"
+                    srcLabel
                 }
                 logI(
                     "Loaded calibrated stereo rig extrinsics: B=%.2f mm (%s), angle=%.2f°".format(
@@ -116,6 +142,7 @@ data class StereoCameraRig(
                 tUwFromWide = applied.tUwFromWide,
                 baselineMeters = applied.baselineMeters,
                 relativeAngleDeg = applied.relativeAngleDeg,
+                legacyFileBaselineMm = mismatchMm,
             )
         }
         return cur
@@ -133,6 +160,19 @@ data class StereoCameraRig(
         /** Resolves the UW analysis long-side cap from the user's Wide [wideMaxLongSide] (`0` = max -> 1920). */
         internal fun resolveUwMaxLongSide(wideMaxLongSide: Int): Int =
             if (wideMaxLongSide <= 0) UW_MAX_LONG_SIDE else wideMaxLongSide.coerceIn(640, UW_MAX_LONG_SIDE)
+
+        /**
+         * Merges 60 Hz [highFpsDims] with full-FOV 30 Hz [base30Dims] (largest area first, deduplicated)
+         * so 4:3 streams like `1920x1440` stay eligible when a vendor HAL advertises 60 Hz via
+         * `StreamBasedFPSTable` / `CustomHFRFpsTable` rather than public `SCALER_AVAILABLE_MIN_FRAME_DURATIONS`.
+         */
+        internal fun mergeUwHighFpsDims(
+            highFpsDims: List<Pair<Int, Int>>,
+            base30Dims: List<Pair<Int, Int>>,
+        ): List<Pair<Int, Int>> =
+            (highFpsDims + base30Dims)
+                .distinct()
+                .sortedByDescending { (w, h) -> w.toLong() * h.toLong() }
 
         /**
          * Selects the preferred UW analysis `(width, height)` within [maxLongSide] (up to 1920),
@@ -186,6 +226,7 @@ data class StereoCameraRig(
             maxLongSide: Int,
             preferredLogicalId: String? = null,
             filesDir: java.io.File? = null,
+            userBaselineOverrideMm: Double = 0.0,
         ): List<StereoCameraRig> {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptyList()
             val candidates = ArrayList<Pair<Int, StereoCameraRig>>()
@@ -264,7 +305,14 @@ data class StereoCameraRig(
                         } else null
                         val candidatePairKey = "$logicalId:$wideId:$uwId"
                         val matchingCalExt = calExt?.takeIf { it.pairKey == null || it.pairKey == candidatePairKey }
-                        val ext = factoryExt ?: matchingCalExt ?: continue
+                        val rawExt = factoryExt ?: matchingCalExt ?: continue
+                        val factoryBM = factoryExt?.baselineMeters ?: 0.0
+                        val protectedBM = AppSettings.resolveProtectedStereoBaselineMeters(userBaselineOverrideMm, factoryBM)
+                        val ext = if (protectedBM >= MIN_BASELINE_M) {
+                            pinExtrinsicBaseline(rawExt, protectedBM)
+                        } else {
+                            rawExt
+                        }
 
                         val wideInfo = wideInfoCache.getOrPut(wideId) {
                             try {
@@ -275,10 +323,22 @@ data class StereoCameraRig(
                             }
                         } ?: continue
                         val uwMaxLongSide = resolveUwMaxLongSide(maxLongSide)
-                        val uwQueryFps = minOf(targetFps, 30)
                         val uwInfo = uwInfoCache.getOrPut(uwId) {
                             try {
-                                CameraInfo.query(mgr, uwId, uwQueryFps, uwMaxLongSide)
+                                val queried = CameraInfo.query(mgr, uwId, targetFps, uwMaxLongSide)
+                                if (targetFps > 30) {
+                                    val full30 = CameraInfo.query(mgr, uwId, 30, uwMaxLongSide)
+                                    val mergedDims = mergeUwHighFpsDims(
+                                        queried.analysisSizes.map { it.width to it.height },
+                                        full30.analysisSizes.map { it.width to it.height },
+                                    )
+                                    val byDim = (queried.analysisSizes + full30.analysisSizes)
+                                        .associateBy { it.width to it.height }
+                                    val mergedSizes = mergedDims.map { dim -> byDim[dim] ?: Size(dim.first, dim.second) }
+                                    if (mergedSizes != queried.analysisSizes) queried.copy(analysisSizes = mergedSizes) else queried
+                                } else {
+                                    queried
+                                }
                             } catch (e: Throwable) {
                                 Log.w(TAG, "StereoCameraRig: query secondary $uwId failed", e)
                                 null
@@ -321,7 +381,10 @@ data class StereoCameraRig(
                             wideLensPosRef = widePos.copyOf(3),
                             uwLensPosRef = (uwPos ?: floatArrayOf(0f, 0f, 0f)).copyOf(3),
                             sensorSyncType = syncType,
-                            factoryBaselineMeters = factoryExt?.baselineMeters ?: 0.0,
+                            factoryBaselineMeters = factoryBM,
+                            userBaselineOverrideMm = if (userBaselineOverrideMm.isFinite() &&
+                                userBaselineOverrideMm in AppSettings.MIN_USER_STEREO_BASELINE_MM..AppSettings.MAX_USER_STEREO_BASELINE_MM
+                            ) userBaselineOverrideMm else 0.0,
                         )
                         candidates += score to rig
                     }
@@ -341,8 +404,9 @@ data class StereoCameraRig(
             preferredLogicalId: String? = null,
             preferredPairKey: String? = null,
             filesDir: java.io.File? = null,
+            userBaselineOverrideMm: Double = 0.0,
         ): StereoCameraRig? {
-            val all = discoverAll(mgr, targetFps, maxLongSide, preferredLogicalId, filesDir)
+            val all = discoverAll(mgr, targetFps, maxLongSide, preferredLogicalId, filesDir, userBaselineOverrideMm)
             val chosen = if (!preferredPairKey.isNullOrBlank()) {
                 all.firstOrNull { it.pairKey == preferredPairKey } ?: all.firstOrNull()
             } else {

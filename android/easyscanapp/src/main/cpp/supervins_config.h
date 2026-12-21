@@ -71,7 +71,7 @@ struct SuperVinsConfig {
   double max_solver_time = 0.045;
   int max_num_iterations = 10;
   double keyframe_parallax = 10.0;
-  int max_cnt = 400;
+  int max_cnt = 200;
   int min_dist = 5;
   double ransac_reproj_px = 6.0;
   float matcher_threshold = 0.08f;

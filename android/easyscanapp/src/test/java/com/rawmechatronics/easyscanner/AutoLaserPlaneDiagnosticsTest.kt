@@ -79,18 +79,26 @@ class AutoLaserPlaneDiagnosticsTest {
         assertEquals(AutoLaserPlane.QualityGrade.FAIR, narrowAz.qualityGrade())
         assertTrue(narrowAz.weakReasons().any { it.contains("rotate") })
 
-        // Real 640x480 120° UW Fold5 metrics (surfaceMad=4.6mm, deskMad=1.85mm ≈ 3.2× mad,
-        // est30cm=2.4mm at B=71mm, az=97°) must reach GOOD, while genuinely poor desk/30cm metrics
-        // remain BAD.
+        // Real 640x480 120° UW Fold5 metrics (surfaceMad=4.4mm, deskMad=2.18mm as on exact Dec-17
+        // 48.5mm calib, est30cm=2.4mm, az=97°) must reach GOOD, while drifted/noisy fits
+        // (surfaceMad=4.68..4.79mm or deskMad=2.48mm as on shrunk Dec-19 refits) must stay FAIR,
+        // and genuinely poor desk/surface/30cm metrics remain BAD.
         val fold5UwGood = good.copy(
             residualMadMm = 0.58,
-            surfaceMadMm = 4.6,
-            deskMadMm = 1.85,
+            surfaceMadMm = 4.4,
+            deskMadMm = 2.18,
             estErr30cmMm = 2.4,
             azimuthSpanDeg = 97.0,
         )
         assertEquals(AutoLaserPlane.QualityGrade.GOOD, fold5UwGood.qualityGrade())
         assertTrue(fold5UwGood.weakReasons().isEmpty())
+        val noisySurfFair = fold5UwGood.copy(surfaceMadMm = 4.79)
+        assertEquals(AutoLaserPlane.QualityGrade.FAIR, noisySurfFair.qualityGrade())
+        assertTrue(noisySurfFair.weakReasons().any { it.contains("surf") })
+        val noisyDeskFair = fold5UwGood.copy(deskMadMm = 2.48)
+        assertEquals(AutoLaserPlane.QualityGrade.FAIR, noisyDeskFair.qualityGrade())
+        assertTrue(noisyDeskFair.weakReasons().any { it.contains("desk") })
+        assertEquals(AutoLaserPlane.QualityGrade.BAD, fold5UwGood.copy(surfaceMadMm = 5.6).qualityGrade())
         assertEquals(AutoLaserPlane.QualityGrade.BAD, fold5UwGood.copy(deskMadMm = 5.2).qualityGrade())
         assertEquals(AutoLaserPlane.QualityGrade.BAD, fold5UwGood.copy(estErr30cmMm = 5.4).qualityGrade())
 
@@ -118,6 +126,30 @@ class AutoLaserPlaneDiagnosticsTest {
         } finally {
             tmp.delete()
         }
+    }
+
+    @Test
+    fun baselineJumpWarningFlagsShiftsOverEightPercent() {
+        // Normal repeat refit variance within ±8% must not trigger a warning.
+        assertNull(AutoLaserPlane.checkBaselineJump(48.5, 48.1))
+        assertNull(AutoLaserPlane.checkBaselineJump(48.5, 45.14)) // -6.9% <= 8%
+        assertNull(AutoLaserPlane.checkBaselineJump(48.5, 52.0))  // +7.2% <= 8%
+
+        // Reported Dec-19 shrunk refit (48.5 -> 40.26 mm, -17.0%) must trigger a clear warning.
+        val warn = AutoLaserPlane.checkBaselineJump(48.5, 40.26)
+        assertNotNull(warn)
+        warn!!
+        assertEquals(-8.24, warn.deltaMm, 0.01)
+        assertEquals(-16.99, warn.relDeltaPct, 0.1)
+        assertTrue(warn.message().contains("48.5"))
+        assertTrue(warn.message().contains("40.3"))
+        assertEquals("-17%", warn.shortTag())
+
+        // Positive jump (> +8%, e.g. laser moved outward on a new rig) also warns clearly.
+        val upWarn = AutoLaserPlane.checkBaselineJump(48.5, 55.0)
+        assertNotNull(upWarn)
+        assertTrue(upWarn!!.relDeltaPct > 13.0)
+        assertEquals("+13%", upWarn.shortTag())
     }
 
     @Test

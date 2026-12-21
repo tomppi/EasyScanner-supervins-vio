@@ -168,6 +168,7 @@ class VioSurfaceLaserCalibrator {
     private var loopSettleCountdown = 0
     private var surfaceEpoch = 0
     private var consecutiveSurfaceMisses = 0
+    private var consecutiveDriftFrames = 0
     private var lastFitBestInliers = 0
     private var lastFitInlierFrac = 0.0
     private var lastFitMadMm = Double.NaN
@@ -186,6 +187,7 @@ class VioSurfaceLaserCalibrator {
     private var cachedSupportCount = 0
     private var cachedSupportCursor = 0
 
+    @Synchronized
     fun reset() {
         lockedPlane = null
         lastOverlay = null
@@ -197,6 +199,7 @@ class VioSurfaceLaserCalibrator {
         loopSettleCountdown = 0
         surfaceEpoch = 0
         consecutiveSurfaceMisses = 0
+        consecutiveDriftFrames = 0
         lastSolveReason = "idle"
         surfMadCount = 0
         surfMadCursor = 0
@@ -219,6 +222,7 @@ class VioSurfaceLaserCalibrator {
         )
     }
 
+    @Synchronized
     fun clearOverlay() {
         lastOverlay = null
     }
@@ -229,6 +233,24 @@ class VioSurfaceLaserCalibrator {
      * using live `K(D)` + Brown-Conrady distortion for real-time feedback while refitting the
      * laser plane.
      */
+    /**
+     * Handles a VIO reboot epoch transition identically from both [feed] and [updateRefitOverlay].
+     * A VIO reboot only occurs after tracking diverged/crashed, so pre-reboot frames must never
+     * remain mixed into [cellFrames] to poison the fresh post-reboot calibration.
+     */
+    private fun handleVioReboot(vioRebootEpoch: Int) {
+        if (lastRebootEpoch >= 0 && vioRebootEpoch != lastRebootEpoch) {
+            val prevLocked = lockedPlane
+            reset()
+            // Keep any already-locked GOOD plane intact; otherwise discard diverged pre-reboot samples.
+            if (prevLocked != null && prevLocked.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
+                lockedPlane = prevLocked
+            }
+        }
+        lastRebootEpoch = vioRebootEpoch
+    }
+
+    @Synchronized
     fun updateRefitOverlay(
         worldLandmarksM: FloatArray,
         loopAnchorPointsM: FloatArray,
@@ -237,10 +259,7 @@ class VioSurfaceLaserCalibrator {
         vioRebootEpoch: Int = 0,
         laserPaused: Boolean = false,
     ): RefitOverlay {
-        if (lastRebootEpoch >= 0 && vioRebootEpoch != lastRebootEpoch) {
-            clearSurfaceCache()
-        }
-        lastRebootEpoch = vioRebootEpoch
+        handleVioReboot(vioRebootEpoch)
 
         val r = poseWorldToCam.r
         val txMm = poseWorldToCam.t[0] * 1000.0
@@ -408,6 +427,7 @@ class VioSurfaceLaserCalibrator {
         cachedSupportCount = 0
         cachedSupportCursor = 0
         consecutiveSurfaceMisses = 0
+        consecutiveDriftFrames = 0
         surfaceEpoch++
     }
 
@@ -481,6 +501,7 @@ class VioSurfaceLaserCalibrator {
      * Returns the latest solved `AutoLaserPlane.PlaneModel` (`source = SOURCE_VIO_SURFACE`), or
      * `null` until `>= 110 mm` depth span across `>= 4` depth bins has been swept cleanly.
      */
+    @Synchronized
     fun feed(
         worldLandmarksM: FloatArray,
         poseWorldToCam: RigidPose,
@@ -494,16 +515,10 @@ class VioSurfaceLaserCalibrator {
         loopAnchorPointsM: FloatArray = FloatArray(0),
         loopClosureEpoch: Int = 0,
     ): AutoLaserPlane.PlaneModel? {
-        val curLocked = lockedPlane
-        if (!allowRefit) return curLocked
+        if (!allowRefit) return lockedPlane
 
-        if (lastRebootEpoch >= 0 && vioRebootEpoch != lastRebootEpoch) {
-            // World coordinates reset across a VIO reboot; freeze active frames to camera-frame
-            // surface planes and clear the world-space landmark cache while keeping all samples.
-            clearSurfaceCache()
-            loopSettleCountdown = 0
-        }
-        lastRebootEpoch = vioRebootEpoch
+        handleVioReboot(vioRebootEpoch)
+        val curLocked = lockedPlane
 
         if (lastLoopClosureEpoch >= 0 && loopClosureEpoch != lastLoopClosureEpoch) {
             // Live loop closure shifted the VIO world coordinate frame (often 20–40 mm). Freeze
@@ -731,12 +746,30 @@ class VioSurfaceLaserCalibrator {
                 if (mutateCache) {
                     consecutiveSurfaceMisses = 0
                     val prev = cachedSurface
-                    val sameSurface = prev != null && isSameWorldPlane(prev, fresh)
+                    var sameSurface = prev != null && isSameWorldPlane(prev, fresh)
+                    if (sameSurface && prev != null) {
+                        val driftDistMm = abs(prev.nx * fresh.cx + prev.ny * fresh.cy + prev.nz * fresh.cz + prev.dMm)
+                        if (driftDistMm > SMOOTH_DRIFT_SPLIT_MM) {
+                            if (++consecutiveDriftFrames >= SMOOTH_DRIFT_CONSECUTIVE) {
+                                // Smooth VIO Z-drift > 4.5 mm over a long sweep: freeze pre-drift frames
+                                // to their exact pre-drift camera-frame plane instead of sandwiching old
+                                // and drifted landmarks into one thick biased desk slab.
+                                freezeActiveEpochFramesToCameraPlane()
+                                sameSurface = false
+                                consecutiveDriftFrames = 0
+                            }
+                        } else {
+                            consecutiveDriftFrames = 0
+                        }
+                    } else {
+                        consecutiveDriftFrames = 0
+                    }
                     if (!sameSurface) {
                         cachedSupportCount = 0
+                        cachedSupportCursor = 0
                         surfaceEpoch++
                     }
-                    val seed = if (sameSurface) prev else fresh
+                    val seed = if (sameSurface && prev != null) prev else fresh
                     appendSupportInliers(seed, fxW, fyW, fzW, nFront)
                     val fused = if (cachedSupportCount >= MIN_SURFACE_LANDMARKS) {
                         refitFusedWorldPlane(seed, camWx, camWy, camWz) ?: fresh
@@ -967,6 +1000,44 @@ class VioSurfaceLaserCalibrator {
         camWz: Double,
         seedPlane: WorldPlane? = null,
     ): WorldPlane? {
+        if (VioLaserPlaneRefiner.hasNativePlaneRefiner) {
+            val nativeHandled = runCatching {
+                val seed4 = if (seedPlane != null) {
+                    doubleArrayOf(seedPlane.nx, seedPlane.ny, seedPlane.nz, seedPlane.dMm)
+                } else null
+                val out12 = DoubleArray(12)
+                val code = NativeLib.nativeVioSurfaceFitLocalPlaneRansac(
+                    xsMm = xs, ysMm = ys, zsMm = zs,
+                    count = n,
+                    camWxMm = camWx, camWyMm = camWy, camWzMm = camWz,
+                    seedPlane4 = seed4,
+                    outPlane12 = out12,
+                )
+                if (code < 0) return@runCatching null
+                lastFitBestInliers = out12[5].toInt()
+                lastFitInlierFrac = out12[9]
+                lastFitMadMm = out12[4]
+                lastFitReason = when (code) {
+                    0 -> "ok"
+                    1 -> "ransac_inliers"
+                    2 -> "svd_wsum"
+                    3 -> "svd_fail"
+                    4 -> "not_2d_spread"
+                    5 -> "post_svd_inliers"
+                    6 -> "mad_high"
+                    else -> "svd_fail"
+                }
+                val wp = if (code == 0) {
+                    WorldPlane(
+                        nx = out12[0], ny = out12[1], nz = out12[2], dMm = out12[3],
+                        madMm = out12[4], inlierCount = out12[5].toInt(),
+                        cx = out12[6], cy = out12[7], cz = out12[8],
+                    )
+                } else null
+                true to wp
+            }.getOrNull()
+            if (nativeHandled != null) return nativeHandled.second
+        }
         var bestInliers = 0
         var bestNx = 0.0; var bestNy = 0.0; var bestNz = 0.0; var bestD = 0.0
         // Seed candidate 0 from the previously locked flat desk/wall so RANSAC never randomly
@@ -1119,7 +1190,7 @@ class VioSurfaceLaserCalibrator {
             if (dAz > 180.0) dAz = 360.0 - dAz
             dAz >= 8.0 || abs(f.zMedMm - frame.zMedMm) >= 8.0
         }
-        if (oldestEpoch || newMad <= worstMad + 0.15 || distinctAngle) {
+        if (oldestEpoch || newMad <= worstMad + 0.15 || (distinctAngle && newMad <= worstMad + 0.8)) {
             cell[worstIdx] = frame
         }
     }
@@ -1253,6 +1324,94 @@ class VioSurfaceLaserCalibrator {
         }
 
         val azimuthSpanDeg = computeCircularSpanDeg(azList, azCount)
+
+        if (VioLaserPlaneRefiner.hasNativePlaneRefiner && total > 0) {
+            val nativeSolved = runCatching {
+                val out18 = DoubleArray(18)
+                val reasonHolder = arrayOfNulls<String>(1)
+                val ok = NativeLib.nativeVioSurfaceSolveGlobalPlaneIrls(
+                    xsMm = xs, ysMm = ys, zsMm = zs,
+                    rayCell = rayCell,
+                    deskA = deskA, deskDcMm = deskDc,
+                    totalPoints = total,
+                    numBins = numBins,
+                    azQuadrants = AZ_QUADRANTS,
+                    nStoredFrames = nStoredFrames,
+                    nDeskFrames = nDeskFrames,
+                    outModel18 = out18,
+                    outReason1 = reasonHolder,
+                )
+                if (!ok) {
+                    lastSolveReason = reasonHolder[0] ?: "svd_fail"
+                    return@runCatching true to existing
+                }
+                val nxN = out18[0]
+                val nyN = out18[1]
+                val nzN = out18[2]
+                val dN = out18[3]
+                val madMmN = out18[4]
+                val deskMadMmN = out18[16]
+                if (allowPrune && prunePoisonedFrames(nxN, nyN, nzN, dN, madMmN, deskMadMmN, nStoredFrames)) {
+                    return@runCatching true to trySolveLaserPlane(existing, allowPrune = false)
+                }
+                val surfMadMed = fusedSurf?.madMm?.takeIf { it.isFinite() } ?: if (surfMadCount > 0) {
+                    val copy = surfMadRing.copyOf(surfMadCount).also { it.sort() }
+                    copy[surfMadCount / 2]
+                } else Double.NaN
+                val model = AutoLaserPlane.PlaneModel(
+                    nx = nxN, ny = nyN, nz = nzN, dMm = dN,
+                    residualMadMm = madMmN,
+                    inlierCount = out18[5].toInt(),
+                    zSpanMm = out18[6],
+                    source = AutoLaserPlane.SOURCE_VIO_SURFACE,
+                    totalPoints = out18[7].toInt(),
+                    activeBins = out18[8].toInt(),
+                    framesAccepted = framesAccepted,
+                    zMinMm = out18[9],
+                    zMaxMm = out18[10],
+                    ySpanMm = out18[11],
+                    surfaceMadMm = surfMadMed,
+                    maxBinBiasMm = out18[12],
+                    sigmaYawDeg = out18[13],
+                    sigmaRollDeg = out18[14],
+                    estErr30cmMm = out18[15],
+                    azimuthSpanDeg = azimuthSpanDeg,
+                    deskMadMm = deskMadMmN,
+                )
+                true to model
+            }.getOrNull()
+            if (nativeSolved != null) {
+                val model = nativeSolved.second
+                if (model === existing || model == null) return existing
+                if (existing != null) {
+                    val oldRank = existing.qualityGrade().ordinal
+                    val newRank = model.qualityGrade().ordinal
+                    val gradeWorsened = newRank > oldRank
+                    val gradeImproved = newRank < oldRank
+                    val oldAz = if (existing.azimuthSpanDeg.isFinite()) existing.azimuthSpanDeg else 0.0
+                    val azExpanded = azimuthSpanDeg.isFinite() && azimuthSpanDeg > oldAz + 12.0
+                    val stillNeedsMultiAngle = oldAz < AutoLaserPlane.MIN_GOOD_AZIMUTH_SPAN_DEG &&
+                        azExpanded && model.residualMadMm <= 1.5
+                    val deskImproved = model.deskMadMm.isFinite() &&
+                        (!existing.deskMadMm.isFinite() || model.deskMadMm < existing.deskMadMm - 0.05)
+                    if (!gradeImproved && !stillNeedsMultiAngle && (gradeWorsened ||
+                        (model.residualMadMm > existing.residualMadMm + 0.5 &&
+                            model.zSpanMm <= existing.zSpanMm + 15.0 && !azExpanded && !deskImproved))
+                    ) {
+                        lastSolveReason = "keep_prev(g=%s,m=%.2f,d=%.2f,e=%.1f,az=%.0f)".format(
+                            java.util.Locale.US, model.qualityGrade().label, model.residualMadMm,
+                            if (model.deskMadMm.isFinite()) model.deskMadMm else -1.0,
+                            if (model.estErr30cmMm.isFinite()) model.estErr30cmMm else -1.0,
+                            azimuthSpanDeg,
+                        )
+                        return existing
+                    }
+                }
+                lastSolveReason = "ok(${model.qualityGrade().label})"
+                lockedPlane = model
+                return model
+            }
+        }
 
         val zSorted = zs.copyOf(total).also { it.sort() }
         val zMinMm = zSorted[total / 10]
@@ -1965,19 +2124,26 @@ class VioSurfaceLaserCalibrator {
         /**
          * Returns true ONLY when it is safe to feed triangulated laser 3D points into SuperVINS
          * as metric depth factors (`laserF`). Must return false while calibrating/refitting the
-         * laser plane (`showPlaneRefitMarks`) or when only an uncalibrated/stereo/BAD plane exists,
-         * preventing circular Laser -> VIO time-offset (`td`) and drift self-poisoning.
+         * laser plane (`showPlaneRefitMarks`), when an unconfirmed >8% baseline jump is pending,
+         * when calibrated protected-baseline Stereo-UW-VIO is already providing rigid metric stereo
+         * scale alongside a board-free auto-plane (preventing optical-axis tug-of-war snaps),
+         * or when only a stereo/FAIR/BAD auto-plane exists — preventing circular Laser -> VIO
+         * scale/time-offset (`td`) self-poisoning.
          */
         fun shouldFeedLaserDepthToVio(
             showPlaneRefitMarks: Boolean,
             usingCalibratedPlane: Boolean,
             lockedPlane: AutoLaserPlane.PlaneModel?,
+            baselineJumpUnconfirmed: Boolean = false,
+            stereoRigHasProtectedBaseline: Boolean = false,
         ): Boolean {
             if (showPlaneRefitMarks) return false
             if (usingCalibratedPlane) return true
+            if (stereoRigHasProtectedBaseline) return false
+            if (baselineJumpUnconfirmed) return false
             val lp = lockedPlane ?: return false
             if (lp.source == AutoLaserPlane.SOURCE_STEREO) return false
-            return lp.qualityGrade() != AutoLaserPlane.QualityGrade.BAD
+            return lp.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD
         }
 
         // World flat-surface landmark gates (tuned for 640x480 120° UW SuperVINS + LighterGlue anchors)
@@ -1994,16 +2160,18 @@ class VioSurfaceLaserCalibrator {
         private const val STRONG_SURFACE_INLIERS = 28
         private const val STRONG_SURFACE_INLIER_FRAC = 0.22
         private const val SURFACE_RANSAC_ITERS = 280
-        private const val SURFACE_INLIER_MM = 11.0
+        private const val SURFACE_INLIER_MM = 9.5
         private const val SURFACE_HUBER_MM = 3.0
         private const val FUSED_SURFACE_HUBER_MM = 2.2
         private const val SURFACE_MIN_TRI_AREA2_MM2 = 2200.0
-        private const val MAX_SURFACE_MAD_MM = 5.5
+        private const val MAX_SURFACE_MAD_MM = 5.0
         private const val MAX_CACHE_VERIFY_MAD_MM = 6.5
         private const val MIN_SURFACE_STD_MINOR_MM = 20.0
         private const val MIN_SURFACE_STD_MAJOR_MM = 38.0
         private const val SAME_SURFACE_MIN_COS = 0.990 // ~8 deg
-        private const val SAME_SURFACE_MAX_DIST_MM = 14.0
+        private const val SAME_SURFACE_MAX_DIST_MM = 10.0
+        private const val SMOOTH_DRIFT_SPLIT_MM = 4.5
+        private const val SMOOTH_DRIFT_CONSECUTIVE = 3
         private const val SURFACE_MISS_CLEAR_COUNT = 3
         private const val MAX_SUPPORT_CACHE = 512
         private const val SUPPORT_DEDUP_MM = 12.0
@@ -2035,7 +2203,7 @@ class VioSurfaceLaserCalibrator {
         private const val MIN_LASER_INLIER_FRAC = 0.55
         private const val MAX_LOCK_MAD_MM = 3.5
         private const val REFINE_EVERY_FRAMES = 6
-        private const val MIN_BASELINE_MM = 38.0
+        private const val MIN_BASELINE_MM = 20.0
         private const val MAX_BASELINE_MM = 450.0
         private const val MIN_MAJOR_AXIS_NORMAL = 0.85
     }

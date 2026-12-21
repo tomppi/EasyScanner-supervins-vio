@@ -46,7 +46,14 @@ object Da3NpuRunner {
     class PersistentSession(private val context: Context) {
         private val lock = Any()
         private val readExec = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "da3-worker-read").apply { isDaemon = true }
+            Thread({
+                runCatching {
+                    if (NativeLib.hasSuperVins) {
+                        NativeLib.nativePinCurrentThreadToLittle("da3-worker-read", 2)
+                    }
+                }
+                r.run()
+            }, "da3-worker-read").apply { isDaemon = true }
         }
         @Volatile private var closed = false
         @Volatile private var workerPid = -1

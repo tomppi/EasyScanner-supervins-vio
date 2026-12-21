@@ -129,4 +129,81 @@ class LaserPlanePriorityTest {
         assertFalse(none.shouldInjectAutoPlane)
         assertFalse(none.boardStaleFallback)
     }
+
+    @Test
+    fun boardFreeRefitKeepsLiveLaserAfActiveWithoutLockingAutoPlane() {
+        val samplePlane = AutoLaserPlane.PlaneModel(
+            nx = 0.9659258,
+            ny = 0.0,
+            nz = 0.2588190,
+            dMm = -70.0,
+            residualMadMm = 0.65,
+            inlierCount = 240,
+            totalPoints = 260,
+            zSpanMm = 220.0,
+            framesAccepted = 12,
+            source = AutoLaserPlane.SOURCE_STEREO,
+        )
+
+        // 1. Cold install (no active plane, no prior GOOD plane, no refit AF plane yet):
+        //    epipolar stereo seed runs so Live Laser AF gets 3D points from Frame 1.
+        assertTrue(
+            FrameProcessor.shouldRunRefitAfStereoSeed(
+                showPlaneRefitMarks = true,
+                activeAutoPlane = null,
+                priorGoodPlane = null,
+                refitAfPlane = null,
+            ),
+        )
+
+        // 2. As soon as refitAfPlane (preserved from prior stereo/VIO plane or locked after ~5 frames)
+        //    is available, epipolar stereo shuts off while selectRefitAfFallbackPlane supplies LASER_CAM
+        //    for Live Laser AF without locking autoLaserPlane.
+        assertFalse(
+            FrameProcessor.shouldRunRefitAfStereoSeed(
+                showPlaneRefitMarks = true,
+                activeAutoPlane = null,
+                priorGoodPlane = null,
+                refitAfPlane = samplePlane,
+            ),
+        )
+        val fb = FrameProcessor.selectRefitAfFallbackPlane(
+            showPlaneRefitMarks = true,
+            activeAutoPlane = null,
+            priorGoodPlane = null,
+            refitAfPlane = samplePlane,
+        )
+        assertEquals(samplePlane, fb)
+
+        // 3. End-to-end check: triangulateWidePixelsInto feeds 3D LASER_CAM points into LaserAfSpotTracker,
+        //    keeping hudState.hasLaser == true and dynamically updating focus diopters during refit!
+        val cam = StereoLaserTriangulator.CameraModel(
+            width = 1920, height = 1440,
+            fx = 1450.0, fy = 1450.0, cx = 960.0, cy = 720.0,
+            dist = DoubleArray(5),
+        )
+        // Vertical laser stripe at z ~= 270 mm (`x = (70 - 0.258819*z)/0.9659258 ~= 0 -> u ~= 960`)
+        val nPts = 64
+        val widePx = FloatArray(nPts * 2)
+        for (i in 0 until nPts) {
+            widePx[i * 2] = 960f
+            widePx[i * 2 + 1] = 300f + i * 12f
+        }
+        val triScratch = FloatArray(nPts * 3)
+        val triCount = AutoLaserPlane.triangulateWidePixelsInto(fb!!, widePx, 0, nPts, cam, triScratch)
+        assertEquals(nPts, triCount)
+
+        val spot = LaserAfSpotTracker.detectObjectBreak(
+            laserCamMm = triScratch,
+            pointCount = triCount,
+            fx = cam.fx, fy = cam.fy, cx = cam.cx, cy = cam.cy,
+            frameW = cam.width, frameH = cam.height,
+            maxDepthM = 1.1f,
+            preferredDiopters = Double.NaN,
+        )
+        val tracker = LaserAfSpotTracker()
+        val targetD = tracker.update(spot, nowMs = 1000L, scanning = false)
+        assertTrue("Expected finite Live Laser AF diopters during board-free refit, got $targetD", targetD.isFinite() && targetD > 3.0f)
+        assertTrue("Laser AF HUD must remain active during board-free refit", tracker.hudState.hasLaser)
+    }
 }

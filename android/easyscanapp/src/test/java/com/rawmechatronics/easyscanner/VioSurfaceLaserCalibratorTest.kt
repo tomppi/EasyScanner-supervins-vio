@@ -624,17 +624,29 @@ class VioSurfaceLaserCalibratorTest {
             surfaceMadMm = 2.0, maxBinBiasMm = 0.4, estErr30cmMm = 1.8,
             azimuthSpanDeg = 120.0, deskMadMm = 1.6,
         )
+        val fairPlane = goodPlane.copy(surfaceMadMm = 4.79, deskMadMm = 2.48)
         val badPlane = goodPlane.copy(residualMadMm = 1.9, maxBinBiasMm = 2.3, estErr30cmMm = 9.5, deskMadMm = 5.2)
         val stereoPlane = goodPlane.copy(source = AutoLaserPlane.SOURCE_STEREO)
+
+        assertEquals(AutoLaserPlane.QualityGrade.FAIR, fairPlane.qualityGrade())
 
         // Never feed laser depth back into VIO while calibrating/refitting!
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, false, goodPlane))
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, true, goodPlane))
-        // Never feed stereo-only or BAD/null planes
+        // Never feed stereo-only, FAIR, BAD, null, or unconfirmed baseline-jump planes into live VIO scale
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, null))
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, stereoPlane))
+        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, fairPlane))
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, badPlane))
-        // Allow board-calibrated plane or FAIR/GOOD VIO-surface plane when not refitting
+        assertFalse(
+            VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
+                showPlaneRefitMarks = false,
+                usingCalibratedPlane = false,
+                lockedPlane = goodPlane,
+                baselineJumpUnconfirmed = true,
+            ),
+        )
+        // Allow board-calibrated plane or confirmed GOOD VIO-surface plane when not refitting
         assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, true, null))
         assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, goodPlane))
     }
@@ -853,5 +865,127 @@ class VioSurfaceLaserCalibratorTest {
         assertEquals(16.5, plane.yawDeg, 0.20)
         assertEquals(-1.8, plane.rollDeg, 0.20)
         assertTrue("32 dense feeds + solves should finish fast (< 1000 ms on JVM), took $elapsedMs ms", elapsedMs < 1000.0)
+    }
+
+    @Test
+    fun vioRebootClearsDivergedPreRebootSamplesUnlessGoodLocked() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rng = Random(4401)
+        val landmarks = synthFlatTableLandmarksM(count = 140, halfExtentM = 0.28, noiseM = 0.001, outlierCount = 4, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+
+        // Feed 8 frames in VIO epoch 1 at a shallow Z span (accumulates frames without locking GOOD).
+        for (step in 0 until 8) {
+            val hM = 0.22 + 0.05 * (step / 7.0)
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = step * 0.25, tiltFromDownRad = 0.10)
+            val px = synthLaserPixelsOnTable(pose, cam, 0.996, -0.01, 0.088, -48.5, 0.25, rng)
+            cal.feed(landmarks, pose, px, 0, px.size / 2, cam, vioRebootEpoch = 1)
+        }
+        assertTrue("Expected pre-reboot frames accumulated", cal.lastStatus.framesAccepted >= 4)
+        assertTrue("Expected pre-reboot points accumulated", cal.lastStatus.totalPoints >= 40)
+
+        // VIO crashes and reboots (epoch 1 -> 2), first signaled through updateRefitOverlay.
+        val postPose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, 0.28), yawRad = 0.0, tiltFromDownRad = 0.08)
+        val sparseLm = FloatArray(12) // only 4 landmarks right after reboot
+        val ov = cal.updateRefitOverlay(sparseLm, FloatArray(0), postPose, cam, vioRebootEpoch = 2)
+        assertEquals("Pre-reboot frames must be wiped on VIO reboot so diverged frames cannot poison new calibration", 0, ov.framesAccepted)
+        assertEquals("Pre-reboot points must be wiped on VIO reboot", 0, ov.totalPoints)
+        assertNull("Unfinished pre-reboot plane must remain null after reboot", cal.lockedPlane)
+    }
+
+    @Test
+    fun smoothVioDeskDriftSplitsEpochWithoutSandwichingAndLocksGood() {
+        val cam = StereoLaserTriangulator.CameraModel(1920, 1440, 1320.0, 1320.0, 960.0, 720.0)
+        val rng = Random(5502)
+        val yr = Math.toRadians(6.0); val rr = Math.toRadians(-0.8)
+        val lx = cos(yr) * cos(rr); val ly = sin(rr); val lz = sin(yr) * cos(rr)
+        val ldMm = -35.8 // Also exercises compact 35.8 mm rig baseline (> 20 mm MIN_BASELINE_MM)
+
+        val baseLandmarks = synthFlatTableLandmarksM(count = 180, halfExtentM = 0.34, noiseM = 0.001, outlierCount = 6, rng = rng)
+        val cal = VioSurfaceLaserCalibrator()
+
+        // First half: desk at Z_world = 0.000 m across 14 frames.
+        for (step in 0 until 14) {
+            val hM = 0.17 + 0.14 * (step / 13.0)
+            val yaw = Math.toRadians(110.0 * (step / 13.0))
+            val pose = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hM), yawRad = yaw, tiltFromDownRad = 0.11)
+            val px = synthLaserPixelsOnTable(pose, cam, lx, ly, lz, ldMm, 0.25, rng)
+            cal.feed(baseLandmarks, pose, px, 0, px.size / 2, cam, vioRebootEpoch = 1)
+        }
+
+        // Second half: VIO world frame drifts +7.5 mm in Z (smooth drift inside old 14 mm same-plane tolerance,
+        // but above SMOOTH_DRIFT_SPLIT_MM = 4.5 mm -> must freeze pre-drift frames and start a clean new epoch).
+        val driftM = 0.0075
+        val driftedLandmarks = baseLandmarks.copyOf()
+        for (i in 0 until driftedLandmarks.size / 3) {
+            driftedLandmarks[i * 3 + 2] = (driftedLandmarks[i * 3 + 2] + driftM).toFloat()
+        }
+        for (step in 0 until 18) {
+            val hRelM = 0.28 + 0.20 * (step / 17.0)
+            val yaw = Math.toRadians(110.0 + 130.0 * (step / 17.0))
+            // Pose in drifted VIO world: camera is hRelM above the drifted desk at Z = driftM.
+            val poseRel = makePoseLookingAtTable(doubleArrayOf(0.0, 0.0, hRelM), yawRad = yaw, tiltFromDownRad = 0.11)
+            // Shift world origin by -driftM along world Z: t_drifted = t_rel - R * [0, 0, driftM]
+            val r = poseRel.r
+            val tDrifted = doubleArrayOf(
+                poseRel.t[0] - r[2] * driftM,
+                poseRel.t[1] - r[5] * driftM,
+                poseRel.t[2] - r[8] * driftM,
+            )
+            val poseDrifted = RigidPose(r, tDrifted)
+            // Laser pixels depend strictly on true physical camera-to-desk geometry (poseRel).
+            val px = synthLaserPixelsOnTable(poseRel, cam, lx, ly, lz, ldMm, 0.25, rng)
+            cal.feed(driftedLandmarks, poseDrifted, px, 0, px.size / 2, cam, vioRebootEpoch = 1)
+        }
+
+        val plane = cal.lockedPlane
+        assertNotNull("Expected smooth-drift epoch split + 35.8 mm compact rig to lock cleanly", plane)
+        plane!!
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, plane.qualityGrade())
+        assertEquals(35.8, plane.baselineMm, 1.0)
+        assertEquals(6.0, plane.yawDeg, 0.35)
+        assertEquals(-0.8, plane.rollDeg, 0.35)
+        assertTrue("Desk MAD must stay crisp (<= 2.25 mm) without sandwiching, got ${plane.deskMadMm}", plane.deskMadMm <= 2.25)
+    }
+
+    @Test
+    fun shouldFeedLaserDepthToVioDisablesBoardFreeTugOfWarOnProtectedStereoRig() {
+        val goodOrbit = AutoLaserPlane.PlaneModel(
+            nx = 0.999, ny = 0.0, nz = -0.024, dMm = -43.6,
+            residualMadMm = 0.55, inlierCount = 400, zSpanMm = 180.0,
+            source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+            azimuthSpanDeg = 120.0,
+        )
+        // Protected-baseline Stereo-UW-VIO + board-free auto-plane -> MUST return false so live
+        // laser depth cannot fight 14.92 mm stereo + frozen local_map along the optical axis!
+        assertFalse(
+            VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
+                showPlaneRefitMarks = false,
+                usingCalibratedPlane = false,
+                lockedPlane = goodOrbit,
+                baselineJumpUnconfirmed = false,
+                stereoRigHasProtectedBaseline = true,
+            ),
+        )
+        // Physical ChArUco calibrated board plane still feeds even on protected stereo rig.
+        assertTrue(
+            VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
+                showPlaneRefitMarks = false,
+                usingCalibratedPlane = true,
+                lockedPlane = goodOrbit,
+                baselineJumpUnconfirmed = false,
+                stereoRigHasProtectedBaseline = true,
+            ),
+        )
+        // Mono/unprotected rigs still feed GOOD board-free VIO planes as metric scale anchor.
+        assertTrue(
+            VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
+                showPlaneRefitMarks = false,
+                usingCalibratedPlane = false,
+                lockedPlane = goodOrbit,
+                baselineJumpUnconfirmed = false,
+                stereoRigHasProtectedBaseline = false,
+            ),
+        )
     }
 }

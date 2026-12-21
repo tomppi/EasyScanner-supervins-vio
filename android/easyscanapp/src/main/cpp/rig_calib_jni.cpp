@@ -33,6 +33,8 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect/charuco_detector.hpp>
 
+#include "fixed_baseline_stereo_ba.h"
+
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RigCalibJni", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "RigCalibJni", __VA_ARGS__)
 
@@ -890,6 +892,79 @@ struct GravityNormPrior {
     }
 };
 
+// Direct gravity-sphere residual |a_static - ba| = 9.81 m/s^2 for stationary / low-acceleration
+// accelerometer averages collected across Step 1 (flat phone), Step 2 (half-ball dome tilts),
+// and Step 3 pauses. Breaks (ba, g_b) collinearity and removes the 50% shrinkage that previously
+// left Fold5 |a - ba| = 9.92 m/s^2 instead of 9.81 m/s^2.
+struct StaticAccelGravityResidual {
+    Eigen::Vector3d a_meas;
+    double weight = 0.35;
+    template <typename T>
+    bool operator()(const T* const ba_arr, T* res) const {
+        T ax = T(a_meas.x()) - ba_arr[0];
+        T ay = T(a_meas.y()) - ba_arr[1];
+        T az = T(a_meas.z()) - ba_arr[2];
+        T n = ceres::sqrt(ax * ax + ay * ay + az * az + T(1e-12));
+        res[0] = T(weight) * (n - T(9.81));
+        return true;
+    }
+};
+
+static std::vector<Eigen::Vector3d> extractQuasiStaticAccels(
+    const std::vector<ImuSample>& imu,
+    const Eigen::Vector3d& bg,
+    const std::vector<Eigen::Vector3d>& seedAccels
+) {
+    std::vector<Eigen::Vector3d> out;
+    out.reserve(64);
+    auto tryAdd = [&](const Eigen::Vector3d& a, double minSepDeg) {
+        if (!a.allFinite()) return;
+        const double n = a.norm();
+        if (n < 8.5 || n > 11.2) return;
+        const Eigen::Vector3d u = a / n;
+        const double cosThr = std::cos(minSepDeg * (M_PI / 180.0));
+        for (const auto& prev : out) {
+            if ((prev.normalized()).dot(u) > cosThr) return;
+        }
+        out.push_back(a);
+    };
+    for (const auto& s : seedAccels) {
+        tryAdd(s, 3.0);
+        if (out.size() >= 64) return out;
+    }
+    if (imu.size() < 40) return out;
+    // Scan 0.20 s non-overlapping windows for low-gyro, low-accel-variance pauses during Step 3.
+    size_t start = 0;
+    while (start < imu.size() && out.size() < 64) {
+        const double t0 = imu[start].ts;
+        size_t end = start;
+        while (end < imu.size() && imu[end].ts - t0 < 0.20) ++end;
+        const size_t cnt = end - start;
+        if (cnt >= 25) {
+            Eigen::Vector3d meanA = Eigen::Vector3d::Zero();
+            double gyrSq = 0.0;
+            for (size_t i = start; i < end; ++i) {
+                meanA += imu[i].acc;
+                gyrSq += (imu[i].gyr - bg).squaredNorm();
+            }
+            meanA /= static_cast<double>(cnt);
+            const double gyrRms = std::sqrt(gyrSq / static_cast<double>(cnt));
+            if (gyrRms < 0.16) {
+                double accVar = 0.0;
+                for (size_t i = start; i < end; ++i) {
+                    accVar += (imu[i].acc - meanA).squaredNorm();
+                }
+                const double accStd = std::sqrt(accVar / static_cast<double>(cnt));
+                if (accStd < 0.14) {
+                    tryAdd(meanA, 4.0);
+                }
+            }
+        }
+        start = std::max(end, start + 1);
+    }
+    return out;
+}
+
 struct Vec3Prior {
     double weight;
     explicit Vec3Prior(double w) : weight(w) {}
@@ -994,7 +1069,8 @@ static CamImuFit solveCamImuTrajectory(
     const std::vector<MotionPose>& poses,
     const std::vector<ImuSample>& imu,
     const Eigen::Vector3d& bgInit,
-    bool hasBgPrior
+    bool hasBgPrior,
+    const std::vector<Eigen::Vector3d>& staticAccels = {}
 ) {
     CamImuFit out;
     if (poses.size() < 20 || imu.size() < 200) {
@@ -1184,15 +1260,30 @@ static CamImuFit solveCamImuTrajectory(
             new ceres::AutoDiffCostFunction<GravityNormPrior, 1, 3>(new GravityNormPrior{5.0}),
             nullptr, gbArr
         );
-        // Physical device priors: camera-to-IMU lever arm within ±120 mm (phones/foldables/tablets); accel bias < 1.0 m/s^2.
+        // Physical device priors: camera-to-IMU lever arm within ±120 mm (phones/foldables/tablets);
+        // loose ba regularization (0.08, not 0.50, so real 0.3-0.5 m/s^2 MEMS biases are never shrunk
+        // in half against the ~0.10 s velocity double-difference Jacobian!).
         prob2.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.6)),
+            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.5)),
             nullptr, tciArr
         );
         prob2.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.5)),
+            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.08)),
             nullptr, baArr
         );
+        const auto gravObs = extractQuasiStaticAccels(imu, bg, staticAccels);
+        if (!gravObs.empty()) {
+            const double wStat = 0.35 * std::sqrt(24.0 / std::max<double>(8.0, static_cast<double>(gravObs.size())));
+            for (const auto& aStat : gravObs) {
+                prob2.AddResidualBlock(
+                    new ceres::AutoDiffCostFunction<StaticAccelGravityResidual, 1, 3>(
+                        new StaticAccelGravityResidual{aStat, wStat}
+                    ),
+                    new ceres::HuberLoss(0.06),
+                    baArr
+                );
+            }
+        }
         for (int k = 0; k < 3; ++k) {
             prob2.SetParameterLowerBound(tciArr, k, -LEVER_ARM_BOUND_M);
             prob2.SetParameterUpperBound(tciArr, k, LEVER_ARM_BOUND_M);
@@ -1875,10 +1966,17 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveStereo(
                 return env->NewStringUTF(err.str().c_str());
             }
 
-            // Pass 2: Guarded Joint Stereo Bundle Adjustment (with Wide & UW equally weighted at 960w).
+            // Pass 2: Either run HARD-CONSTRAINED 5-DoF Ceres Stereo BA at the user's protected
+            // physical lens baseline (so R_uw_wide is solved AT exact fixedBaselineMeters with
+            // zero baseline/yaw correlation bias!), or fallback to guarded unconstrained Joint BA
+            // only on devices with no protected/factory baseline.
+            const bool useProtectedBaseline =
+                std::isfinite(fixedBaselineMeters) &&
+                fixedBaselineMeters >= 0.003 &&
+                fixedBaselineMeters <= 0.25;
             const bool hasExtraEdgeViews =
                 (uwViews.size() > pairs.size() + 3) || (wideViews.size() > pairs.size() + 3);
-            if (!hasExtraEdgeViews) {
+            if (!useProtectedBaseline && !hasExtraEdgeViews) {
                 const int baDistFlags =
                     cv::CALIB_USE_INTRINSIC_GUESS | cv::CALIB_FIX_K3 |
                     (mWide.distFlags & (cv::CALIB_FIX_K1 | cv::CALIB_FIX_K2 | cv::CALIB_ZERO_TANGENT_DIST)) |
@@ -1929,7 +2027,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveStereo(
                     mWide.edgeDistortPx960 = evalCornerDistortionPx960(wideW, wideH, mWide.K, mWide.dist);
                     mUw.edgeDistortPx960 = evalCornerDistortionPx960(uwW, uwH, mUw.K, mUw.dist);
                 }
-            } else {
+            } else if (!useProtectedBaseline) {
                 LOGI("Joint Stereo BA kept full-coverage single-cam intrinsics (wideViews=%zu, uwViews=%zu, pairs=%zu)",
                      wideViews.size(), uwViews.size(), pairs.size());
             }
@@ -1947,15 +2045,78 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveStereo(
                     << " mm, angle " << relAngleDeg << " deg)\"}";
                 return env->NewStringUTF(err.str().c_str());
             }
-            // Pin Euclidean stereo gap to the fixed physical Camera2 hardware distance when provided,
-            // preserving calibrated relative rotation R and unit epipolar direction t / ||t||.
-            if (std::isfinite(fixedBaselineMeters) && fixedBaselineMeters >= 0.003 &&
-                fixedBaselineMeters <= 0.25 && baselineM > 1e-6) {
+            if (useProtectedBaseline && baselineM > 1e-6) {
                 const double rawBaselineMm = baselineM * 1000.0;
-                t_uw_wide *= (fixedBaselineMeters / baselineM);
-                baselineM = t_uw_wide.norm();
-                LOGI("Stereo baseline pinned to fixed hardware gap: %.2f mm (raw ChArUco solve %.2f mm)",
-                     baselineM * 1000.0, rawBaselineMm);
+                const double rawAngleDeg = relAngleDeg;
+                rig_calib::StereoCamIntrinsics wideIntr{
+                    Kw.at<double>(0, 0), Kw.at<double>(1, 1), Kw.at<double>(0, 2), Kw.at<double>(1, 2),
+                    Dw.at<double>(0, 0), Dw.at<double>(0, 1), Dw.at<double>(0, 2), Dw.at<double>(0, 3)
+                };
+                rig_calib::StereoCamIntrinsics uwIntr{
+                    Ku.at<double>(0, 0), Ku.at<double>(1, 1), Ku.at<double>(0, 2), Ku.at<double>(1, 2),
+                    Du.at<double>(0, 0), Du.at<double>(0, 1), Du.at<double>(0, 2), Du.at<double>(0, 3)
+                };
+                std::vector<rig_calib::StereoBaView> baViews;
+                baViews.reserve(objClean.size());
+                for (size_t i = 0; i < objClean.size(); ++i) {
+                    cv::Mat rvecW, tvecW;
+                    if (!cv::solvePnP(objClean[i], imgWClean[i], Kw, Dw, rvecW, tvecW, false, cv::SOLVEPNP_ITERATIVE)) {
+                        continue;
+                    }
+                    rig_calib::StereoBaView vw;
+                    vw.objPtsM.reserve(objClean[i].size());
+                    vw.widePx.reserve(imgWClean[i].size());
+                    vw.uwPx.reserve(imgUClean[i].size());
+                    for (size_t k = 0; k < objClean[i].size(); ++k) {
+                        vw.objPtsM.emplace_back(objClean[i][k].x, objClean[i][k].y, objClean[i][k].z);
+                        vw.widePx.emplace_back(imgWClean[i][k].x, imgWClean[i][k].y);
+                        vw.uwPx.emplace_back(imgUClean[i][k].x, imgUClean[i][k].y);
+                    }
+                    vw.rvecWbInit = Eigen::Vector3d(rvecW.at<double>(0), rvecW.at<double>(1), rvecW.at<double>(2));
+                    vw.tvecWbInit = Eigen::Vector3d(tvecW.at<double>(0), tvecW.at<double>(1), tvecW.at<double>(2));
+                    baViews.push_back(std::move(vw));
+                }
+                rig_calib::FixedBaselineStereoBaResult baRes = rig_calib::solveFixedBaselineStereoBa(
+                    baViews, wideIntr, uwIntr, R_uw_wide, t_uw_wide, fixedBaselineMeters
+                );
+                if (baRes.ok) {
+                    R_uw_wide = baRes.R_uw_wide;
+                    t_uw_wide = baRes.t_uw_wide;
+                    baselineM = t_uw_wide.norm();
+                    if (std::isfinite(baRes.uwFocalScale) && baRes.uwFocalScale >= 0.97 && baRes.uwFocalScale <= 1.03) {
+                        Ku.at<double>(0, 0) *= baRes.uwFocalScale;
+                        Ku.at<double>(1, 1) *= baRes.uwFocalScale;
+                        mUw.K.at<double>(0, 0) *= baRes.uwFocalScale;
+                        mUw.K.at<double>(1, 1) *= baRes.uwFocalScale;
+                        mUw.edgeDistortPx960 = evalCornerDistortionPx960(uwW, uwH, mUw.K, mUw.dist);
+                    }
+                    double trNew = std::clamp((R_uw_wide.trace() - 1.0) * 0.5, -1.0, 1.0);
+                    relAngleDeg = std::acos(trNew) * (180.0 / M_PI);
+                    LOGI("Fixed-baseline Ceres coplanar stereo BA: B=%.2f mm (tx=%.2f, ty=%.2f, tz=%.2f mm; raw %.2f mm), "
+                         "uwFScale=%.4f, angle %.2f -> %.2f deg, sRms %.3f -> %.3f px (wide %.3f, uw %.3f, %zu views, %d pts)",
+                         baselineM * 1000.0, t_uw_wide.x() * 1000.0, t_uw_wide.y() * 1000.0, t_uw_wide.z() * 1000.0, rawBaselineMm,
+                         baRes.uwFocalScale, rawAngleDeg, relAngleDeg,
+                         baRes.initRmsPx, baRes.finalRmsPx, baRes.wideRmsPx, baRes.uwRmsPx,
+                         baViews.size(), baRes.totalCorners);
+                    stereoRms = baRes.finalRmsPx;
+                } else {
+                    const double xyNorm = std::hypot(t_uw_wide.x(), t_uw_wide.y());
+                    if (xyNorm >= 0.25 * baselineM) {
+                        const double maxTz = 0.04 * xyNorm;
+                        t_uw_wide.z() = std::clamp(t_uw_wide.z(), -maxTz, maxTz);
+                    }
+                    t_uw_wide = t_uw_wide.normalized() * fixedBaselineMeters;
+                    baselineM = t_uw_wide.norm();
+                    LOGW("Fixed-baseline Ceres BA skipped/failed (views=%zu); fallback pinned coplanar B=%.2f mm (raw %.2f mm)",
+                         baViews.size(), baselineM * 1000.0, rawBaselineMm);
+                }
+                if (!std::isfinite(stereoRms) || stereoRms > 3.5 * stereoScale) {
+                    std::ostringstream err;
+                    err << std::fixed << std::setprecision(2)
+                        << "{\"ok\":false,\"error\":\"Fixed-baseline stereo RMS too high (" << stereoRms
+                        << " px at " << (baselineM * 1000.0) << " mm — check baseline value in Settings)\"}";
+                    return env->NewStringUTF(err.str().c_str());
+                }
             }
             stereoOk = true;
         }
@@ -2146,13 +2307,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibFeedMotionFrame(
     }
 }
 
-JNIEXPORT jstring JNICALL
-Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
-    JNIEnv* env, jclass,
+static jstring solveRigCalibCamImuImpl(
+    JNIEnv* env,
     jlong handle,
     jdoubleArray imuFlatArr,
     jint sampleCount,
-    jdoubleArray bgInit3Arr
+    jdoubleArray bgInit3Arr,
+    jdoubleArray staticAccelFlat3Arr
 ) {
     try {
         if (handle == 0 || imuFlatArr == nullptr || sampleCount < 200) {
@@ -2197,6 +2358,25 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
             }
         }
 
+        std::vector<Eigen::Vector3d> seedStaticAccels;
+        if (staticAccelFlat3Arr) {
+            const jsize sLen = env->GetArrayLength(staticAccelFlat3Arr);
+            const jsize sCount = sLen / 3;
+            if (sCount > 0) {
+                ScopedDoubleArray sScoped(env, staticAccelFlat3Arr);
+                if (sScoped.ptr != nullptr) {
+                    seedStaticAccels.reserve(static_cast<size_t>(std::min<jsize>(sCount, 64)));
+                    for (jsize i = 0; i < sCount && seedStaticAccels.size() < 64; ++i) {
+                        Eigen::Vector3d v(sScoped.ptr[i * 3], sScoped.ptr[i * 3 + 1], sScoped.ptr[i * 3 + 2]);
+                        const double n = v.norm();
+                        if (v.allFinite() && n >= 8.5 && n <= 11.2) {
+                            seedStaticAccels.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+
         std::vector<MotionPose> uwPoses, widePoses;
         bool stereoValid;
         Eigen::Matrix3d R_uw_wide;
@@ -2212,7 +2392,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
 
         // Prefer Ultrawide as primary Camera-IMU anchor when stereo is calibrated (120° FOV + fixed focus!).
         const bool useUwPrimary = stereoValid && uwPoses.size() >= 25;
-        CamImuFit primary = solveCamImuTrajectory(useUwPrimary ? uwPoses : widePoses, imu, bgInit, hasBgPrior);
+        CamImuFit primary = solveCamImuTrajectory(
+            useUwPrimary ? uwPoses : widePoses, imu, bgInit, hasBgPrior, seedStaticAccels
+        );
         if (!primary.ok) {
             return env->NewStringUTF(("{\"ok\":false,\"error\":\"" + escapeJsonErr(primary.error) + "\"}").c_str());
         }
@@ -2402,6 +2584,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
                     double gArr[3] = {primary.gBoard[0], primary.gBoard[1], primary.gBoard[2]};
                     double baArr[3] = {primary.ba[0], primary.ba[1], primary.ba[2]};
 
+                    const auto jointGravObs = extractQuasiStaticAccels(imu, primary.bg, seedStaticAccels);
+                    const double jointStatW = jointGravObs.empty()
+                        ? 0.0
+                        : 0.35 * std::sqrt(24.0 / std::max<double>(8.0, static_cast<double>(jointGravObs.size())));
                     auto solveJointAccel = [&](const std::vector<CoupledAccelLeverResidual>& factors, double huberDelta) {
                         ceres::Problem prob;
                         for (const auto& f : factors) {
@@ -2419,9 +2605,18 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
                             nullptr, tArr
                         );
                         prob.AddResidualBlock(
-                            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.5)),
+                            new ceres::AutoDiffCostFunction<Vec3Prior, 3, 3>(new Vec3Prior(0.08)),
                             nullptr, baArr
                         );
+                        for (const auto& aStat : jointGravObs) {
+                            prob.AddResidualBlock(
+                                new ceres::AutoDiffCostFunction<StaticAccelGravityResidual, 1, 3>(
+                                    new StaticAccelGravityResidual{aStat, jointStatW}
+                                ),
+                                new ceres::HuberLoss(0.06),
+                                baArr
+                            );
+                        }
                         for (int k = 0; k < 3; ++k) {
                             prob.SetParameterLowerBound(tArr, k, -LEVER_ARM_BOUND_M);
                             prob.SetParameterUpperBound(tArr, k, LEVER_ARM_BOUND_M);
@@ -2499,6 +2694,16 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
             }
         }
 
+        const auto finalGravObs = extractQuasiStaticAccels(imu, primary.bg, seedStaticAccels);
+        double staticGravErr = -1.0;
+        if (!finalGravObs.empty()) {
+            double errSum = 0.0;
+            for (const auto& a : finalGravObs) {
+                errSum += std::abs((a - primary.ba).norm() - 9.81);
+            }
+            staticGravErr = errSum / static_cast<double>(finalGravObs.size());
+        }
+
         std::ostringstream oss;
         oss << std::setprecision(12);
         oss << "{\"ok\":true"
@@ -2507,6 +2712,8 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
             << ",\"accel_rms_mps\":" << primary.accelRmsMps
             << ",\"rot_pairs\":" << primary.rotPairs
             << ",\"accel_triples\":" << primary.accelTriples
+            << ",\"static_accel_count\":" << finalGravObs.size()
+            << ",\"static_grav_err_mps2\":" << staticGravErr
             << ",\"td_wide_s\":" << tdWide
             << ",\"td_uw_s\":" << tdUw
             << ",\"stereo_rot_check_deg\":" << stereoCheckDeg
@@ -2517,10 +2724,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
         oss << ",\"bg\":[" << primary.bg.x() << "," << primary.bg.y() << "," << primary.bg.z() << "]"
             << ",\"ba\":[" << primary.ba.x() << "," << primary.ba.y() << "," << primary.ba.z() << "]"
             << "}";
-        LOGI("Cam-IMU solved (%s, uwN=%zu wideN=%zu): rotRms=%.3fdeg (%d pairs), accelRms=%.4fm/s (%d triples), tdW=%.2fms tdU=%.2fms, t_uw_imu=(%.1f,%.1f,%.1f)mm (%.1fmm), t_w_imu=(%.1f,%.1f,%.1f)mm, check=%.2fdeg",
+        LOGI("Cam-IMU solved (%s, uwN=%zu wideN=%zu, statA=%zu gErr=%.4f): rotRms=%.3fdeg (%d pairs), accelRms=%.4fm/s (%d triples), ba=(%.3f,%.3f,%.3f), tdW=%.2fms tdU=%.2fms, t_uw_imu=(%.1f,%.1f,%.1f)mm (%.1fmm), t_w_imu=(%.1f,%.1f,%.1f)mm, check=%.2fdeg",
              useUwPrimary ? "UW" : "Wide", uwPoses.size(), widePoses.size(),
+             finalGravObs.size(), staticGravErr,
              primary.rotRmsDeg, primary.rotPairs,
-             primary.accelRmsMps, primary.accelTriples, tdWide * 1000.0, tdUw * 1000.0,
+             primary.accelRmsMps, primary.accelTriples,
+             primary.ba.x(), primary.ba.y(), primary.ba.z(),
+             tdWide * 1000.0, tdUw * 1000.0,
              t_uw_imu.x() * 1000.0, t_uw_imu.y() * 1000.0, t_uw_imu.z() * 1000.0, t_uw_imu.norm() * 1000.0,
              t_wide_imu.x() * 1000.0, t_wide_imu.y() * 1000.0, t_wide_imu.z() * 1000.0, stereoCheckDeg);
         return env->NewStringUTF(oss.str().c_str());
@@ -2531,6 +2741,29 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
         LOGW("nativeRigCalibSolveCamImu unknown exception");
         return env->NewStringUTF("{\"ok\":false,\"error\":\"Unknown native Cam-IMU solve error\"}");
     }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImu(
+    JNIEnv* env, jclass,
+    jlong handle,
+    jdoubleArray imuFlatArr,
+    jint sampleCount,
+    jdoubleArray bgInit3Arr
+) {
+    return solveRigCalibCamImuImpl(env, handle, imuFlatArr, sampleCount, bgInit3Arr, nullptr);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeRigCalibSolveCamImuWithStaticAccel(
+    JNIEnv* env, jclass,
+    jlong handle,
+    jdoubleArray imuFlatArr,
+    jint sampleCount,
+    jdoubleArray bgInit3Arr,
+    jdoubleArray staticAccelFlat3Arr
+) {
+    return solveRigCalibCamImuImpl(env, handle, imuFlatArr, sampleCount, bgInit3Arr, staticAccelFlat3Arr);
 }
 
 // Copies the latest live normalized ChArUco corners (Wide & UW) and cumulative UW outer-quadrant

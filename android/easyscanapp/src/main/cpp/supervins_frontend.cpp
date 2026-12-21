@@ -1,4 +1,5 @@
 #include "supervins_frontend.h"
+#include "optical_flow_pyr_pool.h"
 #include "parallel_pyrlk.h"
 #include "raco_object_roi.h"
 
@@ -27,11 +28,11 @@ namespace supervins {
 
 namespace {
 
-constexpr int LG_MAX_KP = 400;
-constexpr int CERES_MAX_FEATURES = 400;
+constexpr int LG_MAX_KP = 200;
+constexpr int CERES_MAX_FEATURES = 200;
 constexpr int DESC_DIM = 64;
 
-std::atomic<int> g_max_tracks{400};
+std::atomic<int> g_max_tracks{200};
 std::atomic<float> g_min_dist{5.0f};
 std::atomic<int> g_lightglue_on{1};
 std::atomic<int> g_klt_fallback_on{0};
@@ -163,6 +164,12 @@ void SuperVinsFrontend::reset(const CameraModel &cam) {
   prev_desc_.clear();
   prev_cov_.clear();
   emitted_ids_.clear();
+  det_anchor_ts_.store(-1.0, std::memory_order_release);
+  saved_det_size_ = cv::Size(0, 0);
+  saved_det_pyr_.clear();
+  saved_det_max_level_ = 0;
+  saved_det_win_ = 0;
+  saved_det_ts_ = -1.0;
 }
 
 FeaturePacket SuperVinsFrontend::trackFrame(
@@ -176,7 +183,13 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     const std::function<bool(std::vector<cv::Mat> &)> &await_cam0_pyr,
     const Eigen::Vector3d *omega_cam0,
     const Eigen::Vector3d *vel_cam0,
-    double med_depth_m) {
+    double med_depth_m,
+    const Eigen::Matrix3d *dR_cam0_from_prev,
+    const Eigen::Vector3d *dt_cam0_from_prev,
+    double det_timestamp,
+    const Eigen::Matrix3d *dR_cur_from_det,
+    const Eigen::Vector3d *dt_cur_from_det,
+    WarpedDetectionsOut *warped_det_out) {
   FeaturePacket packet;
   if (gray.empty() || gray.channels() != 1) return packet;
 
@@ -189,11 +202,33 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   const float invSx = 1.0f / sx;
   const float invSy = 1.0f / sy;
   const bool hiResPyr = (sx > 1.25f && sy > 1.25f);
-  auto toPyr = [&](const cv::Point2f &p) -> cv::Point2f {
-    return cv::Point2f((p.x + 0.5f) * sx - 0.5f, (p.y + 0.5f) * sy - 0.5f);
+  const bool useRect0 = rect_cam0_.enabled && rect_cam0_.pyr_w == pyrW && rect_cam0_.pyr_h == pyrH;
+  auto toPyr = [&](const cv::Point2f &p, cv::Point2f &out) -> bool {
+    if (!useRect0) {
+      out = cv::Point2f((p.x + 0.5f) * sx - 0.5f, (p.y + 0.5f) * sy - 0.5f);
+      return std::isfinite(out.x) && std::isfinite(out.y);
+    }
+    const Eigen::Vector2d un = base_cam_.undistort(p.x, p.y);
+    const Eigen::Vector3d pr = rect_cam0_.R_r0_c0 * Eigen::Vector3d(un.x(), un.y(), 1.0);
+    if (!pr.allFinite() || pr.z() <= 0.1) return false;
+    const double ur = rect_cam0_.rect_fx * (pr.x() / pr.z()) + rect_cam0_.rect_cx;
+    const double vr = rect_cam0_.rect_fy * (pr.y() / pr.z()) + rect_cam0_.rect_cy;
+    if (!std::isfinite(ur) || !std::isfinite(vr)) return false;
+    out = cv::Point2f((float)ur, (float)vr);
+    return inBounds(out, pyrW, pyrH);
   };
-  auto fromPyr = [&](const cv::Point2f &p) -> cv::Point2f {
-    return cv::Point2f((p.x + 0.5f) * invSx - 0.5f, (p.y + 0.5f) * invSy - 0.5f);
+  auto fromPyr = [&](const cv::Point2f &p, cv::Point2f &out) -> bool {
+    if (!useRect0) {
+      out = cv::Point2f((p.x + 0.5f) * invSx - 0.5f, (p.y + 0.5f) * invSy - 0.5f);
+      return std::isfinite(out.x) && std::isfinite(out.y);
+    }
+    if (!inBounds(p, pyrW, pyrH)) return false;
+    const Eigen::Vector3d ray_r(
+        ((double)p.x - rect_cam0_.rect_cx) / rect_cam0_.rect_fx,
+        ((double)p.y - rect_cam0_.rect_cy) / rect_cam0_.rect_fy,
+        1.0);
+    const Eigen::Vector3d p_c0 = rect_cam0_.R_c0_r0 * ray_r;
+    return base_cam_.project(p_c0, out);
   };
   const float min_dist = g_min_dist.load(std::memory_order_relaxed);
   const float min_dist2 = min_dist * min_dist;
@@ -254,8 +289,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   const int cur_pyr_win = kLkWin;
   int built_pyr_level = cur_pyr_max_level;
   std::vector<cv::Mat> cur_pyr;
+  double lg_ms = 0.0, pyr_wait_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
   auto ensureCurPyr = [&]() {
     if (!cur_pyr.empty()) return;
+    const auto t_pyr0 = std::chrono::steady_clock::now();
     if (await_cam0_pyr && await_cam0_pyr(cur_pyr) && !cur_pyr.empty() &&
         cur_pyr[0].cols == pyrW && cur_pyr[0].rows == pyrH) {
       const bool has_deriv = (cur_pyr.size() >= 2 && cur_pyr[1].type() == CV_16SC2);
@@ -264,25 +301,199 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           : (static_cast<int>(cur_pyr.size()) - 1);
       if (avail_levels >= cur_pyr_max_level) {
         built_pyr_level = std::min(avail_levels, cur_pyr_max_level);
+        pyr_wait_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_pyr0).count();
         return;
       }
     }
     cur_pyr.clear();
-    built_pyr_level = cv::buildOpticalFlowPyramid(
-        gray, cur_pyr, cv::Size(cur_pyr_win, cur_pyr_win), cur_pyr_max_level, true);
+    cv::Mat pyr_src = gray;
+    int build_win = cur_pyr_win;
+    if (useRect0 && !rect_cam0_.map_xy.empty()) {
+      cv::remap(gray, pyr_src, rect_cam0_.map_xy, rect_cam0_.map_interp,
+                cv::INTER_LINEAR, cv::BORDER_CONSTANT, 0);
+      build_win = std::max(cur_pyr_win, rect_cam0_.lk_win);
+    }
+    built_pyr_level = ParallelPyrBuilder::instance().buildFromCpuMat(
+        pyr_src, cur_pyr_max_level, build_win, cur_pyr);
+    if (built_pyr_level < 0) {
+      built_pyr_level = cv::buildOpticalFlowPyramid(
+          pyr_src, cur_pyr, cv::Size(build_win, build_win), cur_pyr_max_level, true);
+    }
+    pyr_wait_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_pyr0).count();
   };
   auto sharedPyrLevel = [&]() -> int {
     return std::max(0, std::min(prev_pyr_max_level_, built_pyr_level));
   };
   const int shared_pyr_win = (prev_pyr_win_ > 0) ? std::min(prev_pyr_win_, cur_pyr_win) : cur_pyr_win;
-  double lg_ms = 0.0, lk_ms = 0.0, pl_ms = 0.0;
+
+  // Step 1b: Async `vio-npu` forward optical-flow alignment (`T_det` -> `T_cur` on 1920x1440 `stereo0`).
+  // When `RaCo` + `XFeatDesc` ran asynchronously on `T_det` while `vio-vis` tracked `T_det..T_cur`
+  // continuously at 60 Hz, propagate `det_kp` from `saved_det_pyr_(T_det)` onto `cur_pyr(T_cur)`
+  // with 480 Hz IMU-integrated relative SE(3) seeding + forward-backward sub-pixel PyrLK.
+  const bool is_async_det = (n_det > 0 && det_timestamp > 0.0 && det_timestamp < timestamp - 2e-4);
+  bool async_det_ready = false;
+  if (warped_det_out != nullptr) {
+    warped_det_out->kp_xy.clear();
+    warped_det_out->desc.clear();
+    warped_det_out->cov.clear();
+    warped_det_out->count = 0;
+  }
+  if (is_async_det) {
+    const double det_gap = timestamp - det_timestamp;
+    const bool have_anchor_pyr =
+        saved_det_ts_ > 0.0 &&
+        std::fabs(saved_det_ts_ - det_timestamp) <= 2e-4 &&
+        saved_det_size_ == gray.size() &&
+        !saved_det_pyr_.empty() &&
+        det_gap > 0.0 && det_gap <= 0.16 &&
+        !det_kp.empty();
+    if (!have_anchor_pyr) {
+      det_kp.clear();
+      det_desc.clear();
+      det_cov.clear();
+      det_used.clear();
+      if (saved_det_ts_ > 0.0 && saved_det_ts_ <= det_timestamp + 2e-4) {
+        saved_det_pyr_.clear();
+        saved_det_ts_ = -1.0;
+      }
+    } else {
+      ensureCurPyr();
+      const auto t_w0 = std::chrono::steady_clock::now();
+      const int warp_lvl = std::max(0, std::min({3, saved_det_max_level_, built_pyr_level}));
+      const int warp_win = (saved_det_win_ > 0)
+          ? std::min({kLkWin, saved_det_win_, cur_pyr_win})
+          : std::min(kLkWin, cur_pyr_win);
+      const double eff_det_z = (std::isfinite(med_depth_m) && med_depth_m >= 0.10) ? med_depth_m : 0.45;
+      const bool have_det_se3 =
+          (dR_cur_from_det != nullptr && dt_cur_from_det != nullptr &&
+           dR_cur_from_det->allFinite() && dt_cur_from_det->allFinite());
+
+      std::vector<size_t> det_valid_b;
+      std::vector<cv::Point2f> det_pyr_pts;
+      std::vector<cv::Point2f> det_fwd_seed;
+      std::vector<cv::Point2f> det_fwd;
+      det_valid_b.reserve(det_kp.size());
+      det_pyr_pts.reserve(det_kp.size());
+      det_fwd_seed.reserve(det_kp.size());
+      det_fwd.reserve(det_kp.size());
+
+      for (size_t b = 0; b < det_kp.size(); ++b) {
+        cv::Point2f p0_pyr;
+        if (!toPyr(det_kp[b], p0_pyr)) continue;
+        det_valid_b.push_back(b);
+        det_pyr_pts.push_back(p0_pyr);
+        cv::Point2f seed_pyr = p0_pyr;
+        if (have_det_se3) {
+          const Eigen::Vector2d un_b = cam_.undistort(det_kp[b].x, det_kp[b].y);
+          const Eigen::Vector3d p_det(un_b.x() * eff_det_z, un_b.y() * eff_det_z, eff_det_z);
+          const Eigen::Vector3d p_cur = (*dR_cur_from_det) * p_det + (*dt_cur_from_det);
+          cv::Point2f pred_px, pred_pyr;
+          if (p_cur.z() > 0.08 && cam_.project(p_cur, pred_px) && inBounds(pred_px, W, H) &&
+              toPyr(pred_px, pred_pyr)) {
+            seed_pyr = pred_pyr;
+          }
+        }
+        det_fwd_seed.push_back(seed_pyr);
+        det_fwd.push_back(seed_pyr);
+      }
+
+      std::vector<cv::Point2f> warped_kp;
+      std::vector<std::vector<float>> warped_desc;
+      std::vector<Eigen::Vector3f> warped_cov;
+      if (!det_pyr_pts.empty()) {
+        const auto crit_w = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 14, 0.02);
+        std::vector<uchar> wst1, wst2;
+        std::vector<float> werr;
+        parallelCalcOpticalFlowPyrLK(
+            saved_det_pyr_, cur_pyr, det_pyr_pts, det_fwd, wst1, werr,
+            cv::Size(warp_win, warp_win), warp_lvl, crit_w, cv::OPTFLOW_USE_INITIAL_FLOW);
+
+        std::vector<size_t> wb_map;
+        std::vector<cv::Point2f> wb_fwd;
+        std::vector<cv::Point2f> wb_prev;
+        std::vector<cv::Point2f> wb_canon;
+        wb_map.reserve(det_pyr_pts.size());
+        wb_fwd.reserve(det_pyr_pts.size());
+        wb_prev.reserve(det_pyr_pts.size());
+        wb_canon.reserve(det_pyr_pts.size());
+        for (size_t s = 0; s < det_pyr_pts.size(); ++s) {
+          if (!wst1[s]) continue;
+          cv::Point2f fwdCanon;
+          if (!fromPyr(det_fwd[s], fwdCanon)) continue;
+          if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
+          wb_map.push_back(s);
+          wb_fwd.push_back(det_fwd[s]);
+          wb_canon.push_back(fwdCanon);
+          wb_prev.push_back(det_fwd[s] - (det_fwd_seed[s] - det_pyr_pts[s]));
+        }
+        if (!wb_fwd.empty()) {
+          parallelCalcOpticalFlowPyrLK(
+              cur_pyr, saved_det_pyr_, wb_fwd, wb_prev, wst2, werr,
+              cv::Size(warp_win, warp_win), warp_lvl, crit_w, cv::OPTFLOW_USE_INITIAL_FLOW);
+          warped_kp.reserve(wb_map.size());
+          warped_desc.reserve(wb_map.size());
+          warped_cov.reserve(wb_map.size());
+          const float max_warp_fb = hiResPyr ? 0.45f : 0.50f;
+          for (size_t j = 0; j < wb_map.size(); ++j) {
+            if (!wst2[j]) continue;
+            const size_t s = wb_map[j];
+            const size_t b = det_valid_b[s];
+            cv::Point2f bwdCanon;
+            if (!fromPyr(wb_prev[j], bwdCanon)) continue;
+            if (cv::norm(bwdCanon - det_kp[b]) > max_warp_fb) continue;
+            warped_kp.push_back(wb_canon[j]);
+            warped_desc.push_back(std::move(det_desc[b]));
+            warped_cov.push_back(det_cov[b]);
+          }
+        }
+      }
+      // Immediately release the anchor slab back to PyramidSlabPool (`refcount -> 1`).
+      saved_det_pyr_.clear();
+      saved_det_ts_ = -1.0;
+      lk_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_w0).count();
+
+      if (warped_kp.size() >= 12u) {
+        det_kp = std::move(warped_kp);
+        det_desc = std::move(warped_desc);
+        det_cov = std::move(warped_cov);
+        det_used.assign(det_kp.size(), 0);
+        async_det_ready = true;
+        if (warped_det_out != nullptr) {
+          const size_t wn = det_kp.size();
+          warped_det_out->count = static_cast<int>(wn);
+          warped_det_out->kp_xy.resize(wn * 2u);
+          warped_det_out->desc.resize(wn * static_cast<size_t>(DESC_DIM));
+          if (kp_cov != nullptr) warped_det_out->cov.resize(wn * 3u);
+          for (size_t i = 0; i < wn; ++i) {
+            warped_det_out->kp_xy[2u * i] = det_kp[i].x;
+            warped_det_out->kp_xy[2u * i + 1u] = det_kp[i].y;
+            std::memcpy(warped_det_out->desc.data() + i * static_cast<size_t>(DESC_DIM),
+                        det_desc[i].data(), static_cast<size_t>(DESC_DIM) * sizeof(float));
+            if (kp_cov != nullptr) {
+              warped_det_out->cov[3u * i + 0u] = det_cov[i].x();
+              warped_det_out->cov[3u * i + 1u] = det_cov[i].y();
+              warped_det_out->cov[3u * i + 2u] = det_cov[i].z();
+            }
+          }
+        }
+      } else {
+        det_kp.clear();
+        det_desc.clear();
+        det_cov.clear();
+        det_used.clear();
+      }
+    }
+  }
 
   // Step 2: Frame-to-frame matching against previous frame.
   if (prev_size_ == gray.size() && !prev_pyr_.empty() && !prev_kp_.empty()) {
     std::vector<char> prev_matched(prev_kp_.size(), 0);
     std::vector<char> prev_gated(prev_kp_.size(), 0);
 
-    if (use_lg && det_kp.size() >= 2 && prev_desc_.size() == prev_kp_.size()) {
+    if (!is_async_det && use_lg && det_kp.size() >= 2 && prev_desc_.size() == prev_kp_.size()) {
       const int n_prev = std::min((int)prev_kp_.size(), lg_cap);
       const int n_cur = std::min((int)det_kp.size(), lg_cap);
 
@@ -312,11 +523,14 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       lg_avg_conf = sp_lightglue_last_avg_score();
 
       std::vector<int> cand_a, cand_b;
-      std::vector<cv::Point2f> lk_prev, lk_seed, lk_fwd;
+      std::vector<cv::Point2f> lk_seed;
+      std::vector<size_t> lk_sub_k;
+      std::vector<cv::Point2f> lk_prev, lk_fwd;
       cand_a.reserve(np);
       cand_b.reserve(np);
-      lk_prev.reserve(np);
       lk_seed.reserve(np);
+      lk_sub_k.reserve(np);
+      lk_prev.reserve(np);
       lk_fwd.reserve(np);
 
       for (int m = 0; m < np; ++m) {
@@ -340,51 +554,69 @@ FeaturePacket SuperVinsFrontend::trackFrame(
 
         prev_matched[a] = 1;
         det_used[b] = 1;
+        const size_t k_idx = cand_a.size();
         cand_a.push_back(a);
         cand_b.push_back(b);
-        lk_prev.push_back(toPyr(prev_kp_[a]));
         lk_seed.push_back(det_kp[b]);
-        lk_fwd.push_back(toPyr(det_kp[b]));
+        cv::Point2f p0_pyr, p1_pyr;
+        if (toPyr(prev_kp_[a], p0_pyr) && toPyr(det_kp[b], p1_pyr)) {
+          lk_sub_k.push_back(k_idx);
+          lk_prev.push_back(p0_pyr);
+          lk_fwd.push_back(p1_pyr);
+        }
       }
 
-      // Refine LightGlue matches to sub-pixel accuracy with multi-level seeded PyrLK at full `gray`
-      // resolution (1920x1440 / 960x720 / 640x480), reusing prebuilt 4-level pyramids.
+      // Refine LightGlue matches to sub-pixel accuracy with multi-level seeded PyrLK at full
+      // pyramid resolution (1920x1440 stereo0 or 960x720 / 640x480), reusing prebuilt pyramids.
       if (!cand_a.empty()) {
-        const auto t_lk0 = std::chrono::steady_clock::now();
         ensureCurPyr();
-        const int ref_level = std::min(hiResPyr ? 2 : 1, sharedPyrLevel());
-        const int ref_win = std::min(kLkWin, shared_pyr_win);
-        const float maxFbCanonPx = hiResPyr ? 0.35f : 0.40f;
-        auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
-        std::vector<uchar> st1, st2;
-        std::vector<float> err;
-        parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
-
-        // Bit-exact forward pre-filter BEFORE backward PyrLK: skip backward LK for any point
-        // already rejected by forward status, bounds, laser band, or >2.0 px seed deviation.
-        std::vector<size_t> bwd_idx;
-        std::vector<cv::Point2f> bwd_fwd;
-        std::vector<cv::Point2f> bwd_prev;
-        bwd_idx.reserve(cand_a.size());
-        bwd_fwd.reserve(cand_a.size());
-        bwd_prev.reserve(cand_a.size());
-        for (size_t k = 0; k < cand_a.size(); ++k) {
-          if (!st1[k]) continue;
-          const cv::Point2f fwdCanon = fromPyr(lk_fwd[k]);
-          if (inBounds(fwdCanon, W, H) && !laserBandHit(fwdCanon.x, fwdCanon.y) &&
-              cv::norm(fwdCanon - lk_seed[k]) <= 2.0f) {
-            bwd_idx.push_back(k);
-            bwd_fwd.push_back(lk_fwd[k]);
-            bwd_prev.push_back(lk_prev[k]);
-          }
-        }
+        const auto t_lk0 = std::chrono::steady_clock::now();
         std::vector<char> lk_accepted(cand_a.size(), 0);
-        if (!bwd_fwd.empty()) {
-          parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, bwd_fwd, bwd_prev, st2, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
-          for (size_t j = 0; j < bwd_idx.size(); ++j) {
-            const size_t k = bwd_idx[j];
-            if (st2[j] && cv::norm(fromPyr(bwd_prev[j]) - prev_kp_[cand_a[k]]) <= maxFbCanonPx) {
-              lk_accepted[k] = 1;
+        std::vector<cv::Point2f> lk_refined_canon(cand_a.size());
+        if (!lk_sub_k.empty()) {
+          const int ref_level = std::min(hiResPyr ? 2 : 1, sharedPyrLevel());
+          const int ref_win = std::min(kLkWin, shared_pyr_win);
+          const float maxFbCanonPx = hiResPyr ? 0.35f : 0.40f;
+          auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 12, 0.02);
+          std::vector<uchar> st1, st2;
+          std::vector<float> err;
+          parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, lk_prev, lk_fwd, st1, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+
+          // Bit-exact forward pre-filter BEFORE backward PyrLK: skip backward LK for any point
+          // already rejected by forward status, bounds, laser band, or >2.0 px seed deviation.
+          std::vector<size_t> bwd_sub_idx;
+          std::vector<cv::Point2f> bwd_fwd;
+          std::vector<cv::Point2f> bwd_prev;
+          std::vector<cv::Point2f> fwd_canon_keep;
+          bwd_sub_idx.reserve(lk_sub_k.size());
+          bwd_fwd.reserve(lk_sub_k.size());
+          bwd_prev.reserve(lk_sub_k.size());
+          fwd_canon_keep.reserve(lk_sub_k.size());
+          for (size_t s = 0; s < lk_sub_k.size(); ++s) {
+            if (!st1[s]) continue;
+            const size_t k = lk_sub_k[s];
+            cv::Point2f fwdCanon;
+            if (!fromPyr(lk_fwd[s], fwdCanon)) continue;
+            if (inBounds(fwdCanon, W, H) && !laserBandHit(fwdCanon.x, fwdCanon.y) &&
+                cv::norm(fwdCanon - lk_seed[k]) <= 2.0f) {
+              bwd_sub_idx.push_back(s);
+              bwd_fwd.push_back(lk_fwd[s]);
+              bwd_prev.push_back(lk_prev[s]);
+              fwd_canon_keep.push_back(fwdCanon);
+            }
+          }
+          if (!bwd_fwd.empty()) {
+            parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, bwd_fwd, bwd_prev, st2, err, cv::Size(ref_win, ref_win), ref_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+            for (size_t j = 0; j < bwd_sub_idx.size(); ++j) {
+              if (!st2[j]) continue;
+              const size_t s = bwd_sub_idx[j];
+              const size_t k = lk_sub_k[s];
+              cv::Point2f bwdCanon;
+              if (fromPyr(bwd_prev[j], bwdCanon) &&
+                  cv::norm(bwdCanon - prev_kp_[cand_a[k]]) <= maxFbCanonPx) {
+                lk_accepted[k] = 1;
+                lk_refined_canon[k] = fwd_canon_keep[j];
+              }
             }
           }
         }
@@ -414,7 +646,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           const int b = cand_b[k];
           cv::Point2f pt = lk_seed[k];
           if (lk_accepted[k]) {
-            pt = fromPyr(lk_fwd[k]);
+            pt = lk_refined_canon[k];
             lg_refined++;
           }
           tracked_kp.push_back(pt);
@@ -444,9 +676,18 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         const int bridge_cap = std::max(0, max_tracks - 15 - (int)tracked_kp.size());
         if (!um_idx.empty() && bridge_cap > 0) {
           ensureCurPyr();
+          std::vector<int> um_valid_idx;
           std::vector<cv::Point2f> um_prev;
+          um_valid_idx.reserve(um_idx.size());
           um_prev.reserve(um_idx.size());
-          for (int idx : um_idx) um_prev.push_back(toPyr(prev_kp_[idx]));
+          for (int idx : um_idx) {
+            cv::Point2f p0_pyr;
+            if (toPyr(prev_kp_[idx], p0_pyr)) {
+              um_valid_idx.push_back(idx);
+              um_prev.push_back(p0_pyr);
+            }
+          }
+          if (!um_valid_idx.empty()) {
           auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
@@ -457,14 +698,14 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, um_fwd, um_bwd, st2, err, cv::Size(bridge_win, bridge_win), bridge_level, crit);
           std::vector<int> bridge_a;
           std::vector<cv::Point2f> bridge_pts;
-          bridge_a.reserve(std::min<size_t>(um_idx.size(), static_cast<size_t>(bridge_cap)));
-          bridge_pts.reserve(std::min<size_t>(um_idx.size(), static_cast<size_t>(bridge_cap)));
-          for (size_t k = 0; k < um_idx.size() && (int)bridge_pts.size() < bridge_cap; ++k) {
+          bridge_a.reserve(std::min<size_t>(um_valid_idx.size(), static_cast<size_t>(bridge_cap)));
+          bridge_pts.reserve(std::min<size_t>(um_valid_idx.size(), static_cast<size_t>(bridge_cap)));
+          for (size_t k = 0; k < um_valid_idx.size() && (int)bridge_pts.size() < bridge_cap; ++k) {
             if (!st1[k] || !st2[k]) continue;
-            const cv::Point2f fwdCanon = fromPyr(um_fwd[k]);
-            const cv::Point2f bwdCanon = fromPyr(um_bwd[k]);
+            cv::Point2f fwdCanon, bwdCanon;
+            if (!fromPyr(um_fwd[k], fwdCanon) || !fromPyr(um_bwd[k], bwdCanon)) continue;
             if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
-            const int a = um_idx[k];
+            const int a = um_valid_idx[k];
             if (cv::norm(bwdCanon - prev_kp_[a]) > 0.5f) continue;
             bridge_a.push_back(a);
             bridge_pts.push_back(fwdCanon);
@@ -502,53 +743,258 @@ FeaturePacket SuperVinsFrontend::trackFrame(
             tracked_cov.push_back(near_det >= 0 ? det_cov[near_det] : carriedCov);
             klt_carried++;
           }
+          }
         }
       }
-    } else if (!use_lg) {
-      // Multi-level KLT fallback (maxLevel = 3) when LightGlue NPU is unavailable or disabled.
+    } else {
+      // Multi-level KLT tracking on 60 Hz interleaved frames (`n_det == 0`) or when LightGlue NPU
+      // is disabled, seeded with exact 480 Hz IMU-pose-projected 3D world landmarks (`ts + td`)
+      // + exact 480 Hz IMU relative SE(3) fallback for newly born 1-frame tracks (~1.5 ms PyrLK).
+      sp_npu_vio_vis_set_busy(0);
       ensureCurPyr();
-      const int fb_level = std::min(3, sharedPyrLevel());
-      auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
+      const auto t_lk0 = std::chrono::steady_clock::now();
+      const int fb_win = std::min(kLkWin, shared_pyr_win);
+      const double seed_dt = (prev_ts_ > 0.0 && timestamp > prev_ts_) ? (timestamp - prev_ts_) : 0.0;
+      const double eff_med_z = (std::isfinite(med_depth_m) && med_depth_m >= 0.10) ? med_depth_m : 0.45;
+      const bool have_se3_seed =
+          (dR_cam0_from_prev != nullptr && dt_cam0_from_prev != nullptr &&
+           dR_cam0_from_prev->allFinite() && dt_cam0_from_prev->allFinite() &&
+           seed_dt >= 0.002 && seed_dt <= 0.15);
+      const bool have_gyro_seed =
+          (omega_cam0 != nullptr && omega_cam0->allFinite() && seed_dt >= 0.002 && seed_dt <= 0.10);
+      const bool have_vel_seed =
+          (have_gyro_seed && vel_cam0 != nullptr && vel_cam0->allFinite() &&
+           std::isfinite(med_depth_m) && med_depth_m >= 0.10);
+      const double inv_med_z = have_vel_seed ? (1.0 / med_depth_m) : 0.0;
+      std::vector<size_t> valid_prev_idx;
       std::vector<cv::Point2f> prev_pyr_pts;
+      std::vector<cv::Point2f> fwd_seed;
+      std::vector<cv::Point2f> fwd;
+      valid_prev_idx.reserve(prev_kp_.size());
       prev_pyr_pts.reserve(prev_kp_.size());
-      for (const auto &p : prev_kp_) prev_pyr_pts.push_back(toPyr(p));
-      std::vector<cv::Point2f> fwd, bwd;
+      fwd_seed.reserve(prev_kp_.size());
+      fwd.reserve(prev_kp_.size());
+      size_t seeded_cnt = 0;
+      for (size_t i = 0; i < prev_kp_.size(); ++i) {
+        cv::Point2f p0_pyr;
+        if (!toPyr(prev_kp_[i], p0_pyr)) continue;
+        valid_prev_idx.push_back(i);
+        prev_pyr_pts.push_back(p0_pyr);
+        cv::Point2f seed_pyr = p0_pyr;
+        bool seeded = false;
+        if (i < prev_ids_.size()) {
+          auto it_pred = predicted_pts_cam.find(prev_ids_[i]);
+          if (it_pred != predicted_pts_cam.end()) {
+            cv::Point2f pred_px, pred_pyr;
+            if (cam_.project(it_pred->second, pred_px) && inBounds(pred_px, W, H) &&
+                toPyr(pred_px, pred_pyr)) {
+              seed_pyr = pred_pyr;
+              seeded = true;
+            }
+          }
+        }
+        if (!seeded && have_se3_seed && i < prev_un_.size()) {
+          const Eigen::Vector3d p_prev(
+              prev_un_[i].x() * eff_med_z, prev_un_[i].y() * eff_med_z, eff_med_z);
+          const Eigen::Vector3d p_cur = (*dR_cam0_from_prev) * p_prev + (*dt_cam0_from_prev);
+          cv::Point2f pred_px, pred_pyr;
+          if (p_cur.z() > 0.08 && cam_.project(p_cur, pred_px) && inBounds(pred_px, W, H) &&
+              toPyr(pred_px, pred_pyr)) {
+            seed_pyr = pred_pyr;
+            seeded = true;
+          }
+        }
+        if (!seeded && have_gyro_seed && i < prev_un_.size()) {
+          const Eigen::Vector3d w_dt = (*omega_cam0) * seed_dt;
+          const Eigen::Vector3d ray(prev_un_[i].x(), prev_un_[i].y(), 1.0);
+          Eigen::Vector3d p_rot = ray - w_dt.cross(ray);
+          if (have_vel_seed) {
+            p_rot -= (*vel_cam0) * (seed_dt * inv_med_z);
+          }
+          cv::Point2f pred_px, pred_pyr;
+          if (p_rot.z() > 0.15 && cam_.project(p_rot, pred_px) && inBounds(pred_px, W, H) &&
+              toPyr(pred_px, pred_pyr)) {
+            seed_pyr = pred_pyr;
+            seeded = true;
+          }
+        }
+        if (seeded) ++seeded_cnt;
+        fwd_seed.push_back(seed_pyr);
+        fwd.push_back(seed_pyr);
+      }
+      // When exact 480 Hz IMU + 3D world seeds cover >= 50% of tracks, residual motion is < 2..8 px
+      // at 1920x1440, so maxLevel = 2 (+/-42 px basin around the seed, identical to NPU ref_level)
+      // avoids level-3 (240x180) 168x168-px background blur perturbation and converges in ~1.4 ms!
+      const bool well_seeded = !prev_pyr_pts.empty() && (seeded_cnt * 2u >= prev_pyr_pts.size());
+      const int fb_level = std::min(well_seeded ? (hiResPyr ? 2 : 1) : 3, sharedPyrLevel());
+      const auto crit = cv::TermCriteria(
+          cv::TermCriteria::COUNT | cv::TermCriteria::EPS, well_seeded ? 12 : 16, 0.02);
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      const int fb_win = std::min(kLkWin, shared_pyr_win);
-      parallelCalcOpticalFlowPyrLK(prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err, cv::Size(fb_win, fb_win), fb_level, crit);
-      parallelCalcOpticalFlowPyrLK(cur_pyr, prev_pyr_, fwd, bwd, st2, err, cv::Size(fb_win, fb_win), fb_level, crit);
+      if (!prev_pyr_pts.empty()) {
+        parallelCalcOpticalFlowPyrLK(
+            prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err,
+            cv::Size(fb_win, fb_win), fb_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      }
+      std::vector<size_t> bwd_map;
+      std::vector<cv::Point2f> bwd_fwd;
+      std::vector<cv::Point2f> bwd_prev;
+      std::vector<cv::Point2f> bwd_fwd_canon;
+      bwd_map.reserve(prev_pyr_pts.size());
+      bwd_fwd.reserve(prev_pyr_pts.size());
+      bwd_prev.reserve(prev_pyr_pts.size());
+      bwd_fwd_canon.reserve(prev_pyr_pts.size());
+      for (size_t k = 0; k < prev_pyr_pts.size(); ++k) {
+        if (!st1[k]) continue;
+        cv::Point2f fwdCanon;
+        if (!fromPyr(fwd[k], fwdCanon)) continue;
+        if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
+        bwd_map.push_back(k);
+        bwd_fwd.push_back(fwd[k]);
+        bwd_fwd_canon.push_back(fwdCanon);
+        // Subtract ONLY the predicted motion delta (not snapping to prev_pyr_pts[k]) so true
+        // large-flow matches stay within ~1-5 px of prev_pyr_pts[k] while bogus forward jumps
+        // start far from prev_pyr_pts[k] and fail forward-backward verification cleanly.
+        bwd_prev.push_back(fwd[k] - (fwd_seed[k] - prev_pyr_pts[k]));
+      }
       std::vector<size_t> klt_idx;
       std::vector<cv::Point2f> klt_pts;
-      klt_idx.reserve(prev_kp_.size());
-      klt_pts.reserve(prev_kp_.size());
-      for (size_t i = 0; i < prev_kp_.size(); ++i) {
-        if (!st1[i] || !st2[i]) continue;
-        const cv::Point2f fwdCanon = fromPyr(fwd[i]);
-        const cv::Point2f bwdCanon = fromPyr(bwd[i]);
-        if (!inBounds(fwdCanon, W, H) || laserBandHit(fwdCanon.x, fwdCanon.y)) continue;
-        if (cv::norm(bwdCanon - prev_kp_[i]) > 0.5f) continue;
-        klt_idx.push_back(i);
-        klt_pts.push_back(fwdCanon);
+      if (!bwd_fwd.empty()) {
+        parallelCalcOpticalFlowPyrLK(
+            cur_pyr, prev_pyr_, bwd_fwd, bwd_prev, st2, err,
+            cv::Size(fb_win, fb_win), fb_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+        klt_idx.reserve(bwd_map.size());
+        klt_pts.reserve(bwd_map.size());
+        for (size_t j = 0; j < bwd_map.size(); ++j) {
+          if (!st2[j]) continue;
+          const size_t k = bwd_map[j];
+          const size_t orig_i = valid_prev_idx[k];
+          cv::Point2f bwdCanon;
+          if (!fromPyr(bwd_prev[j], bwdCanon)) continue;
+          if (cv::norm(bwdCanon - prev_kp_[orig_i]) > 0.5f) continue;
+          klt_idx.push_back(orig_i);
+          klt_pts.push_back(bwd_fwd_canon[j]);
+        }
       }
-      // Lightweight cornerSubPix polish when KLT tracks RaCo-C / XFeat features (skips < 8 px border).
-      if (!klt_pts.empty()) {
-        refineCornerSubPixSafe(gray, klt_pts, W, H, (kp_cov != nullptr) ? 0.50f : 0.75f, 8, 0.02);
-      }
+      // Every survivor in `klt_pts` already converged under 21x21 sub-pixel forward+backward PyrLK
+      // (eps = 0.02, FB <= 0.50 px) — matching NPU frames' `lk_accepted` path without redundant
+      // single-threaded 15x15 cornerSubPix across all ~135 points at 1920x1440 (~15 ms saved).
+      lk_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lk0).count();
       for (size_t j = 0; j < klt_pts.size(); ++j) {
         const size_t i = klt_idx[j];
         const cv::Point2f &fwdCanon = klt_pts[j];
+        prev_matched[i] = 1;
+        int refresh_det = -1;
+        if (async_det_ready && !det_kp.empty()) {
+          float best_d2 = 12.25f;  // 3.5 px in canonical 640x480
+          const bool have_prev_d = (i < prev_desc_.size() && prev_desc_[i].size() == static_cast<size_t>(DESC_DIM));
+          for (size_t b = 0; b < det_kp.size(); ++b) {
+            if (det_used[b]) continue;
+            const float dx = fwdCanon.x - det_kp[b].x;
+            const float dy = fwdCanon.y - det_kp[b].y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 >= best_d2) continue;
+            if (have_prev_d) {
+              float dot = 0.0f;
+              const float *pa = prev_desc_[i].data();
+              const float *pb = det_desc[b].data();
+              for (int d = 0; d < DESC_DIM; ++d) dot += pa[d] * pb[d];
+              if (dot < 0.65f) continue;
+            }
+            best_d2 = d2;
+            refresh_det = static_cast<int>(b);
+          }
+          if (refresh_det >= 0) det_used[refresh_det] = 1;
+        }
         tracked_kp.push_back(fwdCanon);
         tracked_un.push_back(cam_.undistort(fwdCanon.x, fwdCanon.y));
         tracked_prev_kp.push_back(prev_kp_[i]);
         tracked_prev_un.push_back(prev_un_[i]);
         tracked_ids.push_back(prev_ids_[i]);
         tracked_age.push_back(prev_age_[i] + 1);
-        tracked_desc.push_back(prev_desc_[i]);
-        tracked_cov.push_back(i < prev_cov_.size()
-            ? Eigen::Vector3f(prev_cov_[i] * 1.15f)
-            : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+        tracked_desc.push_back(refresh_det >= 0 ? det_desc[refresh_det] : prev_desc_[i]);
+        if (refresh_det >= 0) {
+          tracked_cov.push_back(det_cov[refresh_det]);
+        } else {
+          tracked_cov.push_back(i < prev_cov_.size()
+              ? Eigen::Vector3f(prev_cov_[i] * 1.15f)
+              : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+        }
         klt_carried++;
+      }
+
+      // Self-healing LighterGlue re-anchoring on async-warped NPU frames whenever fast motion blur
+      // or brief occlusion drops KLT survival below 75% (or < 65 tracks): zero HTP cost during
+      // smooth 60 Hz tracking, instant NPU re-anchoring on sudden whip-pans!
+      if (async_det_ready && use_lg && prev_desc_.size() == prev_kp_.size() &&
+          (klt_pts.size() * 4u < prev_kp_.size() * 3u || klt_pts.size() < 65u)) {
+        std::vector<int> um_prev_map;
+        std::vector<int> um_det_map;
+        um_prev_map.reserve(prev_kp_.size());
+        um_det_map.reserve(det_kp.size());
+        for (size_t i = 0; i < prev_kp_.size() && static_cast<int>(um_prev_map.size()) < lg_cap; ++i) {
+          if (!prev_matched[i]) um_prev_map.push_back(static_cast<int>(i));
+        }
+        for (size_t b = 0; b < det_kp.size() && static_cast<int>(um_det_map.size()) < lg_cap; ++b) {
+          if (!det_used[b]) um_det_map.push_back(static_cast<int>(b));
+        }
+        const int n_prev_um = static_cast<int>(um_prev_map.size());
+        const int n_cur_um = static_cast<int>(um_det_map.size());
+        if (n_prev_um >= 4 && n_cur_um >= 4) {
+          std::vector<float> pk(static_cast<size_t>(n_prev_um) * 2u);
+          std::vector<float> pd(static_cast<size_t>(n_prev_um) * DESC_DIM);
+          std::vector<float> ck(static_cast<size_t>(n_cur_um) * 2u);
+          std::vector<float> cd(static_cast<size_t>(n_cur_um) * DESC_DIM);
+          for (int i = 0; i < n_prev_um; ++i) {
+            const int a = um_prev_map[i];
+            pk[2 * i] = prev_kp_[a].x;
+            pk[2 * i + 1] = prev_kp_[a].y;
+            std::memcpy(pd.data() + static_cast<size_t>(i) * DESC_DIM,
+                        prev_desc_[a].data(), DESC_DIM * sizeof(float));
+          }
+          for (int j = 0; j < n_cur_um; ++j) {
+            const int b = um_det_map[j];
+            ck[2 * j] = det_kp[b].x;
+            ck[2 * j + 1] = det_kp[b].y;
+            std::memcpy(cd.data() + static_cast<size_t>(j) * DESC_DIM,
+                        det_desc[b].data(), DESC_DIM * sizeof(float));
+          }
+          std::vector<int> pairs(static_cast<size_t>(n_prev_um) * 2u, -1);
+          const auto t_lg0 = std::chrono::steady_clock::now();
+          const int np = sp_lightglue_match(
+              pk.data(), pd.data(), n_prev_um, ck.data(), cd.data(), n_cur_um, pairs.data(), n_prev_um);
+          lg_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t_lg0).count();
+          lg_matches = np;
+          lg_avg_conf = sp_lightglue_last_avg_score();
+          for (int m = 0; m < np; ++m) {
+            const int ia = pairs[2 * m];
+            const int ib = pairs[2 * m + 1];
+            if (ia < 0 || ia >= n_prev_um || ib < 0 || ib >= n_cur_um) continue;
+            const int a = um_prev_map[ia];
+            const int b = um_det_map[ib];
+            if (prev_matched[a] || det_used[b]) continue;
+            auto it_pred = predicted_pts_cam.find(prev_ids_[a]);
+            if (it_pred != predicted_pts_cam.end()) {
+              cv::Point2f pred_px;
+              if (cam_.project(it_pred->second, pred_px) && cv::norm(det_kp[b] - pred_px) > 90.0f) {
+                lg_gated++;
+                continue;
+              }
+            }
+            prev_matched[a] = 1;
+            det_used[b] = 1;
+            const cv::Point2f &pt = det_kp[b];  // Already 1920x1440 PyrLK-refined during Step 1b warp
+            tracked_kp.push_back(pt);
+            tracked_un.push_back(cam_.undistort(pt.x, pt.y));
+            tracked_prev_kp.push_back(prev_kp_[a]);
+            tracked_prev_un.push_back(prev_un_[a]);
+            tracked_ids.push_back(prev_ids_[a]);
+            tracked_age.push_back(prev_age_[a] + 1);
+            tracked_desc.push_back(det_desc[b]);
+            tracked_cov.push_back(det_cov[b]);
+          }
+        }
       }
     }
 
@@ -879,10 +1325,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       ++cur_outside_tracks;
     }
   }
-  if (kp_cov == nullptr) {
-    refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f, 15, 0.01);
-  } else if (!use_lg || klt_bridge_on) {
-    refineCornerSubPixSafe(gray, new_pts, W, H, 0.65f, 8, 0.02);
+  if (!async_det_ready) {
+    if (kp_cov == nullptr) {
+      refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f, 15, 0.01);
+    } else if (!use_lg || klt_bridge_on) {
+      refineCornerSubPixSafe(gray, new_pts, W, H, 0.65f, 8, 0.02);
+    }
   }
   const bool haveInitOmega = (omega_cam0 != nullptr && omega_cam0->allFinite());
   const bool haveInitVel = (vel_cam0 != nullptr && vel_cam0->allFinite() &&
@@ -924,7 +1372,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   //  1) Continuing Ceres tracks (in emitted_ids_) are ALWAYS kept first (zero frame-gap holes).
   //  2) Vacant slots are filled from the 300-track pool ranked by (age desc, lowest RaCo-C
   //     2x2 covariance trace), preferring spatially well-spread (>= 14 px) promotions first.
-  const int ceres_cap = std::min((int)all_kp.size(), CERES_MAX_FEATURES);
+  const int ceres_cap = std::min((int)all_kp.size(), std::min(cfg_max_tracks, CERES_MAX_FEATURES));
   std::vector<size_t> emit_idx;
   emit_idx.reserve(ceres_cap);
   if ((int)all_kp.size() <= ceres_cap) {
@@ -1114,15 +1562,23 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     int age4 = 0;
     for (int a : all_age) if (a >= 4) age4++;
     __android_log_print(ANDROID_LOG_INFO, FTAG,
-                        "mode=%s pl=%s cov=%d/%zu obj=%d(3dOut=%d) det=%d/%d lg=%d(%.1fms) lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
+                        "mode=%s pl=%s cov=%d/%zu obj=%d(3dOut=%d) det=%d/%d lg=%d(%.1fms) pyr=%.1fms lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
                         use_lg ? "LightGlue" : "KLT", pl_mode, cov_cnt, emit_idx.size(), obj_emit_cnt, demoted_3d_cnt,
                         (int)det_kp.size(), n_det,
-                        lg_matches, lg_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_refined, klt_carried,
+                        lg_matches, lg_ms, pyr_wait_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_refined, klt_carried,
                         f_degenerate ? 1 : 0,
                         kept_tracked, age4, added, last_total_, historicalInlierRate());
   }
 
   ensureCurPyr();
+  const double anchor_ts = det_anchor_ts_.load(std::memory_order_acquire);
+  if (anchor_ts > 0.0 && std::fabs(timestamp - anchor_ts) <= 2e-4) {
+    saved_det_pyr_ = cur_pyr;
+    saved_det_size_ = gray.size();
+    saved_det_max_level_ = built_pyr_level;
+    saved_det_win_ = cur_pyr_win;
+    saved_det_ts_ = timestamp;
+  }
   prev_size_ = gray.size();
   prev_pyr_ = std::move(cur_pyr);
   prev_pyr_max_level_ = built_pyr_level;

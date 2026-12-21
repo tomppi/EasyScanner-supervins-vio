@@ -282,4 +282,69 @@ class AutoLaserPlaneTest {
         }
         assertEquals(locked.baselineMm, solver.lockedPlane!!.baselineMm, 1e-6)
     }
+
+    @Test
+    fun confirmedVioSurfaceGoodPlaneIsNeverWipedByNoisyStereoPoints() {
+        val solver = AutoLaserPlane()
+        val rng = Random(31415)
+        val rawLen = sqrt(0.998 * 0.998 + 0.005 * 0.005 + 0.062 * 0.062)
+        val vioGood = AutoLaserPlane.PlaneModel(
+            nx = 0.998 / rawLen,
+            ny = 0.005 / rawLen,
+            nz = -0.062 / rawLen,
+            dMm = -48.5,
+            residualMadMm = 0.48,
+            inlierCount = 720,
+            totalPoints = 750,
+            zSpanMm = 320.0,
+            zMinMm = 180.0,
+            zMaxMm = 500.0,
+            source = AutoLaserPlane.SOURCE_VIO_SURFACE,
+            activeBins = 16,
+            maxBinBiasMm = 0.35,
+            ySpanMm = 165.0,
+            surfaceMadMm = 2.1,
+            azimuthSpanDeg = 160.0,
+            deskMadMm = 1.4,
+            estErr30cmMm = 1.9,
+        )
+        assertEquals(AutoLaserPlane.QualityGrade.GOOD, vioGood.qualityGrade())
+        solver.seedPlane(vioGood)
+        val seeded = solver.lockedPlane!!
+        assertEquals(AutoLaserPlane.SOURCE_VIO_SURFACE, seeded.source)
+        assertEquals(48.5, seeded.baselineMm, 1e-6)
+
+        // Feed 30 wildly shifted noisy stereo frames with allowRefit = true (e.g. glossy reflection / dark part).
+        // A confirmed VIO-surface GOOD plane must NEVER be wiped or downgraded to source=stereo.
+        repeat(30) {
+            val noisyStereo = synthPlaneFrame(0.985, 0.0, 0.172, -95.0, 220.0, 420.0, 200, noiseMm = 5.0, outlierFrac = 0.2, rng = rng)
+            solver.feedStereoPoints(noisyStereo, 200, allowRefit = true, lowMotion = true)
+        }
+        val after = solver.lockedPlane
+        assertNotNull("Confirmed VIO-surface GOOD plane must stay locked", after)
+        assertEquals(AutoLaserPlane.SOURCE_VIO_SURFACE, after!!.source)
+        assertEquals(seeded.baselineMm, after.baselineMm, 1e-9)
+    }
+
+    @Test
+    fun compactRigBaselines22To36MmAcceptedWhileBogus15MmRejected() {
+        val rng = Random(27182)
+        // 35.8 mm compact rig (e.g. tight 3D-printed Fold5 mount) must be accepted now that MIN_BASELINE_MM = 20 mm.
+        val compactSolver = AutoLaserPlane()
+        repeat(8) {
+            val pts = synthPlaneFrame(0.997, 0.0, 0.075, -35.8, 220.0, 420.0, 200, noiseMm = 1.5, outlierFrac = 0.05, rng = rng)
+            compactSolver.feedStereoPoints(pts, 200, allowRefit = true, lowMotion = true)
+        }
+        val lockedCompact = compactSolver.lockedPlane
+        assertNotNull("35.8 mm compact rig baseline must lock (MIN_BASELINE_MM = 20 mm)", lockedCompact)
+        assertEquals(35.8, lockedCompact!!.baselineMm, 1.5)
+
+        // 15.5 mm bogus reflection/background plane (< 20 mm) must still be rejected.
+        val bogusSolver = AutoLaserPlane()
+        repeat(10) {
+            val pts = synthPlaneFrame(0.997, 0.0, 0.075, -15.5, 220.0, 420.0, 200, noiseMm = 1.5, outlierFrac = 0.0, rng = rng)
+            bogusSolver.feedStereoPoints(pts, 200, allowRefit = true, lowMotion = true)
+        }
+        assertNull("15.5 mm plane below MIN_BASELINE_MM = 20 mm must be rejected", bogusSolver.lockedPlane)
+    }
 }

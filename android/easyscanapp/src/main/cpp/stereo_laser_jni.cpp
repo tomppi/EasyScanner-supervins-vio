@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -887,48 +888,74 @@ inline void processRayRange(const TriangulateContext &ctx, int beginIdx, int end
   }
 }
 
-/// Persistent 3-worker + calling-thread (4 BIG-core) pool for parallel stereo laser triangulation.
+/// Persistent 2-worker + calling-thread (3-thread) pool for parallel stereo laser ops.
 /// Zero per-frame std::thread allocations; bit-for-bit identical deterministic output order.
+/// Uses an active-participant barrier so calling thread (es-proc) never stalls waiting for
+/// asleep/preempted helper threads that did not join before all chunks were consumed.
 class StereoLaserPool {
  public:
+  using RangeFn = void (*)(const void *, int, int);
+
   static StereoLaserPool &instance() {
     static StereoLaserPool pool;
     return pool;
   }
 
-  void run(const TriangulateContext &ctx) {
-    if (ctx.wideCount < PARALLEL_MIN_RAYS || workers_.empty()) {
-      processRayRange(ctx, 0, ctx.wideCount);
+  void runRange(const void *ctx, int count, RangeFn fn) {
+    if (count < PARALLEL_MIN_RAYS || workers_.empty()) {
+      fn(ctx, 0, count);
       return;
     }
     std::lock_guard<std::mutex> call_lk(call_mtx_);
-    active_ctx_ = &ctx;
-    next_idx_.store(0, std::memory_order_relaxed);
-    remaining_workers_.store(static_cast<int>(workers_.size()), std::memory_order_release);
     {
       std::lock_guard<std::mutex> lk(mtx_);
+      active_ctx_ = ctx;
+      active_count_ = count;
+      active_fn_ = fn;
+      next_idx_.store(0, std::memory_order_relaxed);
+      active_participants_.store(1, std::memory_order_release);
       ++epoch_;
     }
     cv_.notify_all();
 
-    // Calling thread participates alongside the 3 BIG-core worker threads (4 threads total).
-    runSlices();
+    // Calling thread (BIG_LASER) processes full 24-ray chunks immediately while awake LITTLE
+    // workers steal 6-ray micro-chunks (<30 us each); close the non-blocking join gate as soon as
+    // chunks run out so any sleeping/busy LITTLE worker adds 0 ns stall to es-proc.
+    runSlices(ctx, fn, count, kCallerChunkRays);
 
-    if (remaining_workers_.load(std::memory_order_acquire) > 0) {
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      active_ctx_ = nullptr;
+      active_count_ = 0;
+      active_fn_ = nullptr;
+    }
+    if (active_participants_.fetch_sub(1, std::memory_order_acq_rel) > 1) {
       std::unique_lock<std::mutex> dlk(done_mtx_);
       done_cv_.wait(dlk, [this] {
-        return remaining_workers_.load(std::memory_order_acquire) == 0;
+        return active_participants_.load(std::memory_order_acquire) == 0;
       });
     }
-    active_ctx_ = nullptr;
+  }
+
+  void run(const TriangulateContext &ctx) {
+    runRange(&ctx, ctx.wideCount, &triangulateThunk);
   }
 
  private:
-  static constexpr int kChunkRays = 16;
+  static constexpr int kCallerChunkRays = 24;
+  static constexpr int kWorkerChunkRays = 6;
+
+  static void triangulateThunk(const void *p, int beginIdx, int endIdx) {
+    processRayRange(*static_cast<const TriangulateContext *>(p), beginIdx, endIdx);
+  }
 
   StereoLaserPool() {
+    const auto &topo = supervins::cachedCpuTopology();
     const unsigned hw = std::thread::hardware_concurrency();
-    const int nWorkers = (hw >= 4u) ? 3 : ((hw >= 2u) ? static_cast<int>(hw - 1u) : 0);
+    const int nLittle = static_cast<int>(topo.little.size());
+    const int nWorkers = (nLittle > 0)
+        ? std::min(3, nLittle)
+        : ((hw >= 4u) ? 2 : ((hw >= 2u) ? 1 : 0));
     workers_.reserve(static_cast<size_t>(nWorkers));
     for (int i = 0; i < nWorkers; ++i) {
       workers_.emplace_back([this, i] { workerLoop(i); });
@@ -947,37 +974,48 @@ class StereoLaserPool {
     }
   }
 
-  void runSlices() {
-    const TriangulateContext *ctx = active_ctx_;
-    if (!ctx) return;
-    const int n = ctx->wideCount;
+  void runSlices(const void *ctx, RangeFn fn, int n, int chunkRays) {
+    if (!ctx || !fn || n <= 0) return;
+    const int step = std::max(1, chunkRays);
     for (;;) {
-      const int start = next_idx_.fetch_add(kChunkRays, std::memory_order_relaxed);
+      const int start = next_idx_.fetch_add(step, std::memory_order_relaxed);
       if (start >= n) break;
-      const int end = std::min(n, start + kChunkRays);
-      processRayRange(*ctx, start, end);
+      const int end = std::min(n, start + step);
+      fn(ctx, start, end);
     }
   }
 
   void workerLoop(int idx) {
     char tag[24];
     std::snprintf(tag, sizeof(tag), "st-laser-%d", idx);
-    // Pin the 3 dynamic work-stealing helpers 1:1 onto LITTLE cores (e.g. Fold5 cpu0..2) so
-    // stereo laser triangulation never crowds BIG {3..6}; fast caller (es-proc) steals larger
-    // shares via atomic kChunkRays=16 while LITTLE workers clear the tail cleanly.
-    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::LITTLE, tag, -4);
+    // Pin opportunistic work-stealing helpers onto LITTLE (e.g. Fold5 cpu0..2, 3x Cortex-A510) at
+    // nice -2: combined with 6-ray micro-chunks and the non-blocking active_participants_ gate,
+    // free LITTLE cores offload ~30-40% of 30 Hz uwGate & stereo rays off BIG_LASER with 0 barrier stalls.
+    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::LITTLE, tag, -2);
     uint64_t seenEpoch = 0;
     for (;;) {
+      const void *wCtx = nullptr;
+      RangeFn wFn = nullptr;
+      int wCount = 0;
       {
         std::unique_lock<std::mutex> lk(mtx_);
         cv_.wait(lk, [this, seenEpoch] { return stop_ || epoch_ != seenEpoch; });
         if (stop_) break;
         seenEpoch = epoch_;
+        if (active_ctx_ != nullptr &&
+            next_idx_.load(std::memory_order_relaxed) < active_count_) {
+          wCtx = active_ctx_;
+          wFn = active_fn_;
+          wCount = active_count_;
+          active_participants_.fetch_add(1, std::memory_order_acq_rel);
+        }
       }
-      runSlices();
-      if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        std::lock_guard<std::mutex> dlk(done_mtx_);
-        done_cv_.notify_one();
+      if (wCtx != nullptr) {
+        runSlices(wCtx, wFn, wCount, kWorkerChunkRays);
+        if (active_participants_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> dlk(done_mtx_);
+          done_cv_.notify_one();
+        }
       }
     }
   }
@@ -989,9 +1027,11 @@ class StereoLaserPool {
   std::condition_variable done_cv_;
   uint64_t epoch_ = 0;
   bool stop_ = false;
-  const TriangulateContext *active_ctx_ = nullptr;
+  const void *active_ctx_ = nullptr;
+  int active_count_ = 0;
+  RangeFn active_fn_ = nullptr;
   std::atomic<int> next_idx_{0};
-  std::atomic<int> remaining_workers_{0};
+  std::atomic<int> active_participants_{0};
   std::vector<std::thread> workers_;
 };
 
@@ -1064,6 +1104,501 @@ inline int triangulateBatch(
     }
   }
   return outN;
+}
+
+constexpr int MIN_UW_GATE_SCORE = 14;
+constexpr int MIN_UW_GATE_CONTRAST = 8;
+constexpr int MAX_GATE_PEAKS = 4;
+constexpr int MAX_GATE_PROF_LEN = 81;
+
+// Exact integer BT.601 UW laser sample for the live plane reflection gate (`UWv4`),
+// bit-for-bit identical to `StereoLaserTriangulator.sampleUwPlaneLaser`.
+inline FastLaserSample sampleUwPlaneLaserFast(const UwFrameView &uw, int xi, int yi, int mode) {
+  if (xi < 0 || xi >= uw.w || yi < 0 || yi >= uw.h) return {0, 0, 0};
+  const int yIdx = yi * uw.yStride + xi;
+  if (yIdx < 0 || yIdx >= uw.yLen) return {0, 0, 0};
+  const int uvIdx = (yi >> 1) * uw.uvStride + (xi >> 1) * uw.uvPixStride;
+  if (uvIdx < 0 || uvIdx >= uw.uLen || uvIdx >= uw.vLen) return {0, 0, 0};
+
+  const int yv = uw.y[yIdx];
+  const int cb = static_cast<int>(uw.u[uvIdx]) - 128;
+  const int cr = static_cast<int>(uw.v[uvIdx]) - 128;
+  int r = yv + ((359 * cr + 128) >> 8);
+  int g = yv - ((88 * cb + 183 * cr + 128) >> 8);
+  int b = yv + ((454 * cb + 128) >> 8);
+  if (r < 0) r = 0;
+  if (g < 0) g = 0;
+  if (b < 0) b = 0;
+
+  const int mx = (r >= g) ? ((r >= b) ? r : b) : ((g >= b) ? g : b);
+  const int mn = (r <= g) ? ((r <= b) ? r : b) : ((g <= b) ? g : b);
+  const int c = mx - mn;
+  const int sat = (mx <= 165) ? 44 : ((mx >= 240) ? 22 : (44 - (22 * (mx - 165)) / 75));
+
+  int chromaScore = 0;
+  if (c > 0 && 510 * c >= (2 * sat - 1) * mx) {
+    const bool greenOk = (g == mx) || (b == mx && (
+        (g >= 200 && b >= 230 && g > r + 40 && 60 * (r - g) < -42 * c) ||
+        60 * (r - g) < -48 * c));
+    const bool redOk = (r == mx) && (
+        (g >= b && 60 * (g - b) < 18 * c) ||
+        (g < b && (r >= 165 || 10 * (r - b) >= 3 * c)));
+    if (mode == MODE_GREEN) {
+      if (greenOk) chromaScore = c;
+    } else if (mode == MODE_AUTO) {
+      if (greenOk || redOk) chromaScore = c;
+    } else {
+      if (redOk) chromaScore = c;
+    }
+  }
+
+  int whiteCoreBoost = 0;
+  if (yv >= 215) {
+    int bias = 0;
+    bool satCore = false;
+    if (mode == MODE_GREEN) {
+      const int rb = r > b ? r : b;
+      bias = g > rb ? (g - rb) : 0;
+      satCore = (yv >= 236 && g >= 235 && g + 4 >= r && g + 4 >= b);
+    } else if (mode == MODE_AUTO) {
+      const int gb = g > b ? g : b;
+      const int rb = r > b ? r : b;
+      const int b1 = r > gb ? (r - gb) : 0;
+      const int b2 = g > rb ? (g - rb) : 0;
+      bias = b1 > b2 ? b1 : b2;
+      satCore = (yv >= 236 && ((r >= 235 && r + 4 >= g && r + 4 >= b) ||
+                               (g >= 235 && g + 4 >= r && g + 4 >= b)));
+    } else {
+      const int gb = g > b ? g : b;
+      bias = r > gb ? (r - gb) : 0;
+      satCore = (yv >= 236 && r >= 235 && r + 4 >= g && r + 4 >= b);
+    }
+    if (satCore) {
+      whiteCoreBoost = 215 + (yv - 215);
+    } else if (bias >= 8) {
+      whiteCoreBoost = std::max(0, yv - 160);
+    }
+  }
+  const int sc = chromaScore > whiteCoreBoost ? chromaScore : whiteCoreBoost;
+  return {sc > 255 ? 255 : sc, chromaScore > 255 ? 255 : chromaScore, yv};
+}
+
+struct UwPlaneGateContext {
+  const float *widePx = nullptr;
+  int rawCount = 0;
+  CamModel wideCam;
+  CamModel uwCam;
+  UwFrameView uw{};
+  double tUwW[16] = {};
+  double planeNx = 1.0, planeNy = 0.0, planeNz = 0.0, planeDMm = 40.0;
+  int mode = MODE_RED;
+  bool hasDiffRs = false;
+  double wideSkewSec = 0.0;
+  double uwSkewSec = 0.0;
+  double omegaW[3] = {0.0, 0.0, 0.0};
+  double velW[3] = {0.0, 0.0, 0.0};
+
+  // Output arrays: outPkCount[i] = -1 for outOfFov, else 0..4.
+  int8_t *outPkCount = nullptr;
+  double *outPkS = nullptr;
+  double *outPkU = nullptr;
+  double *outPkV = nullptr;
+  int32_t *outPkSc = nullptr;
+  int8_t *outPkPar = nullptr;
+};
+
+inline void processUwPlaneGateRange(const UwPlaneGateContext &ctx, int beginIdx, int endIdx) {
+  const double uwScale = std::clamp(static_cast<double>(ctx.uw.w) / 960.0, 1.0, 2.0);
+  const double wideScale = std::clamp(
+      static_cast<double>(std::max(ctx.wideCam.w, ctx.wideCam.h)) / 960.0, 0.6, 2.5);
+  const double fovMargin = 4.0 * uwScale;
+  const int searchHalf = std::clamp(static_cast<int>(std::floor(18.0 * uwScale + 0.5)), 16, 40);
+  const int profLen = 2 * searchHalf + 1;
+  const int sh1 = std::max(5, static_cast<int>(std::floor(6.0 * uwScale + 0.5)));
+  const int sh2 = std::max(8, static_cast<int>(std::floor(10.0 * uwScale + 0.5)));
+  const double sh1D = static_cast<double>(sh1);
+  const double sh2D = static_cast<double>(sh2);
+  const int smR = (uwScale >= 1.5) ? 2 : 1;
+  const double mergeSep = 2.5 * uwScale;
+  const double earlyExitCap = 11.0 * uwScale;
+  const int stepChk = std::max(2, static_cast<int>(std::floor(2.0 * uwScale + 0.5)));
+  const int perpOrder[5] = {
+      0,
+      (uwScale >= 1.5) ? -2 : -1,
+      (uwScale >= 1.5) ? 2 : 1,
+      (uwScale >= 1.5) ? -4 : -2,
+      (uwScale >= 1.5) ? 4 : 2,
+  };
+  const int tangentStep = std::clamp(static_cast<int>(std::floor(3.0 * wideScale + 0.5)), 2, 6);
+  const double minTanLen = 2.0 * wideScale;
+  const double maxTanLen = 40.0 * wideScale;
+
+  int scs[MAX_GATE_PROF_LEN];
+  int chs[MAX_GATE_PROF_LEN];
+  int yvs[MAX_GATE_PROF_LEN];
+  double en[MAX_GATE_PROF_LEN];
+  double enSm[MAX_GATE_PROF_LEN];
+  int bandPkK[MAX_GATE_PROF_LEN];
+  double bandPkE[MAX_GATE_PROF_LEN];
+  double candS[8], candU[8], candV[8];
+  int candSc[8];
+  bool candPar[8];
+  double tRow[16];
+
+  for (int i = beginIdx; i < endIdx; ++i) {
+    ctx.outPkCount[i] = 0;
+    const double uW = static_cast<double>(ctx.widePx[i * 2]);
+    const double vW = static_cast<double>(ctx.widePx[i * 2 + 1]);
+    if (!std::isfinite(uW) || !std::isfinite(vW)) {
+      continue;
+    }
+    double dxW = 0.0, dyW = 0.0;
+    undistortPixel(uW, vW, ctx.wideCam, dxW, dyW);
+    const double denom = ctx.planeNx * dxW + ctx.planeNy * dyW + ctx.planeNz;
+    if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) {
+      continue;
+    }
+    const double zMm = ctx.planeDMm / denom;
+    if (!std::isfinite(zMm) || zMm < 50.0 || zMm > 1600.0) {
+      continue;
+    }
+    const double zM = zMm * 0.001;
+
+    const double *tUse = ctx.tUwW;
+    double uMid = 0.0, vMid = 0.0;
+    if (!projectWideRayPointToUw(dxW, dyW, zM, tUse, ctx.uwCam, uMid, vMid)) {
+      ctx.outPkCount[i] = -1;
+      continue;
+    }
+    if (ctx.hasDiffRs) {
+      const double vUw0 = std::clamp(vMid, 0.0, static_cast<double>(ctx.uw.h - 1));
+      const double dtRow = (vUw0 / static_cast<double>(ctx.uw.h) - 0.5) * ctx.uwSkewSec -
+                           (vW / static_cast<double>(ctx.wideCam.h) - 0.5) * ctx.wideSkewSec;
+      if (std::fabs(dtRow) > 1e-5) {
+        compensateSyncTransformSe3(ctx.tUwW, dtRow, ctx.omegaW, ctx.velW, tRow);
+        tUse = tRow;
+        if (!projectWideRayPointToUw(dxW, dyW, zM, tUse, ctx.uwCam, uMid, vMid)) {
+          ctx.outPkCount[i] = -1;
+          continue;
+        }
+      }
+    }
+
+    if (uMid < fovMargin || uMid >= static_cast<double>(ctx.uw.w) - 1.0 - fovMargin ||
+        vMid < fovMargin || vMid >= static_cast<double>(ctx.uw.h) - 1.0 - fovMargin) {
+      ctx.outPkCount[i] = -1;
+      continue;
+    }
+
+    const double zNear = std::max(0.05, zM - 0.020);
+    const double zFar = zM + 0.020;
+    double nearU = 0.0, nearV = 0.0, farU = 0.0, farV = 0.0;
+    double tx = 1.0, ty = 0.0;
+    if (projectWideRayPointToUw(dxW, dyW, zNear, tUse, ctx.uwCam, nearU, nearV) &&
+        projectWideRayPointToUw(dxW, dyW, zFar, tUse, ctx.uwCam, farU, farV)) {
+      const double du = farU - nearU;
+      const double dv = farV - nearV;
+      const double segLen = std::sqrt(du * du + dv * dv);
+      if (std::isfinite(segLen) && segLen > 1e-4) {
+        tx = du / segLen;
+        ty = dv / segLen;
+      }
+    }
+    const double px = -ty;
+    const double py = tx;
+
+    bool wideParallelToEpi = false;
+    const int i0 = std::max(0, i - tangentStep);
+    const int i1 = std::min(ctx.rawCount - 1, i + tangentStep);
+    if (i1 > i0) {
+      const double wx = static_cast<double>(ctx.widePx[i1 * 2] - ctx.widePx[i0 * 2]);
+      const double wy = static_cast<double>(ctx.widePx[i1 * 2 + 1] - ctx.widePx[i0 * 2 + 1]);
+      const double wl = std::sqrt(wx * wx + wy * wy);
+      if (wl >= minTanLen && wl <= maxTanLen && std::fabs(wx * tx + wy * ty) >= 0.85 * wl) {
+        wideParallelToEpi = true;
+      }
+    }
+
+    int foundN = 0;
+    for (int pIdx = 0; pIdx < 5; ++pIdx) {
+      const int po = perpOrder[pIdx];
+      const double bu = uMid + px * po;
+      const double bv = vMid + py * po;
+      for (int k = 0; k < profLen; ++k) {
+        const int s = k - searchHalf;
+        const FastLaserSample smp = sampleUwPlaneLaserFast(
+            ctx.uw, static_cast<int>(bu + tx * s + 0.5), static_cast<int>(bv + ty * s + 0.5), ctx.mode);
+        scs[k] = smp.score;
+        chs[k] = smp.chroma;
+        yvs[k] = smp.yv;
+      }
+
+      for (int k = 0; k < profLen; ++k) {
+        if (scs[k] < MIN_UW_GATE_SCORE) {
+          en[k] = 0.0;
+        } else {
+          const int yL = std::min(yvs[std::max(0, k - sh1)], yvs[std::max(0, k - sh2)]);
+          const int yR = std::min(yvs[std::min(profLen - 1, k + sh1)], yvs[std::min(profLen - 1, k + sh2)]);
+          const int yExc = std::max(0, yvs[k] - std::max(yL, yR));
+          en[k] = static_cast<double>(scs[k]) + 4.0 * static_cast<double>(yExc);
+        }
+      }
+      for (int k = 0; k < profLen; ++k) {
+        if (scs[k] < MIN_UW_GATE_SCORE) {
+          enSm[k] = 0.0;
+          continue;
+        }
+        double sum = 0.0;
+        double wsum = 0.0;
+        for (int d = -smR; d <= smR; ++d) {
+          const int j = std::clamp(k + d, 0, profLen - 1);
+          const double w = static_cast<double>(smR + 1 - std::abs(d));
+          sum += w * en[j];
+          wsum += w;
+        }
+        enSm[k] = sum / wsum;
+      }
+
+      int b0 = 0;
+      while (b0 < profLen) {
+        if (scs[b0] < MIN_UW_GATE_SCORE) {
+          b0++;
+          continue;
+        }
+        int b1 = b0;
+        while (b1 + 1 < profLen &&
+               (scs[b1 + 1] >= MIN_UW_GATE_SCORE ||
+                (b1 + 2 < profLen && scs[b1 + 2] >= MIN_UW_GATE_SCORE))) {
+          b1++;
+        }
+        int bpN = 0;
+        for (int k = b0; k <= b1; ++k) {
+          const double ek = enSm[k];
+          if (ek <= 0.0) continue;
+          const double el = (k > b0) ? enSm[k - 1] : 0.0;
+          const double er = (k < b1) ? enSm[k + 1] : 0.0;
+          if (ek >= el && ek >= er && (ek > el || ek > er || k == b0)) {
+            if (bpN > 0) {
+              const int prevK = bandPkK[bpN - 1];
+              const double prevE = bandPkE[bpN - 1];
+              double minVal = std::numeric_limits<double>::infinity();
+              for (int j = prevK; j <= k; ++j) {
+                if (enSm[j] < minVal) minVal = enSm[j];
+              }
+              if (minVal > 0.65 * std::min(prevE, ek)) {
+                if (ek > prevE) {
+                  bandPkK[bpN - 1] = k;
+                  bandPkE[bpN - 1] = ek;
+                }
+                continue;
+              }
+            }
+            bandPkK[bpN] = k;
+            bandPkE[bpN] = ek;
+            bpN++;
+          }
+        }
+        if (bpN == 0) {
+          int bestK = b0;
+          for (int k = b0; k <= b1; ++k) {
+            if (enSm[k] > enSm[bestK]) bestK = k;
+          }
+          bandPkK[0] = bestK;
+          bandPkE[0] = enSm[bestK];
+          bpN = 1;
+        }
+
+        for (int pi = 0; pi < bpN; ++pi) {
+          const int pkK = bandPkK[pi];
+          const double pkE = bandPkE[pi];
+          int leftBound = b0;
+          if (pi > 0) {
+            int vk = bandPkK[pi - 1];
+            for (int j = vk; j <= pkK; ++j) {
+              if (enSm[j] < enSm[vk]) vk = j;
+            }
+            leftBound = vk;
+          }
+          int rightBound = b1;
+          if (pi + 1 < bpN) {
+            int vk = pkK;
+            for (int j = pkK; j <= bandPkK[pi + 1]; ++j) {
+              if (enSm[j] < enSm[vk]) vk = j;
+            }
+            rightBound = vk;
+          }
+
+          const int shL = std::min(scs[std::max(0, pkK - sh1)], scs[std::max(0, pkK - sh2)]);
+          const int shR = std::min(scs[std::min(profLen - 1, pkK + sh1)], scs[std::min(profLen - 1, pkK + sh2)]);
+          const int shMax = std::max(shL, shR);
+          const int chL = std::min(chs[std::max(0, pkK - sh1)], chs[std::max(0, pkK - sh2)]);
+          const int chR = std::min(chs[std::min(profLen - 1, pkK + sh1)], chs[std::min(profLen - 1, pkK + sh2)]);
+          const int chMax = std::max(chL, chR);
+          const int yL = std::min(yvs[std::max(0, pkK - sh1)], yvs[std::max(0, pkK - sh2)]);
+          const int yR = std::min(yvs[std::min(profLen - 1, pkK + sh1)], yvs[std::min(profLen - 1, pkK + sh2)]);
+          const int ySh = std::max(yL, yR);
+
+          int peakSc = 0, peakCh = 0, peakY = 0;
+          for (int j = leftBound; j <= rightBound; ++j) {
+            if (scs[j] > peakSc) peakSc = scs[j];
+            if (chs[j] > peakCh) peakCh = chs[j];
+            if (yvs[j] > peakY) peakY = yvs[j];
+          }
+
+          bool contrastOk =
+              (peakCh >= MIN_UW_GATE_SCORE && peakCh - chMax >= MIN_UW_GATE_CONTRAST &&
+               chMax <= static_cast<int>(static_cast<float>(peakCh) * 0.80f)) ||
+              (peakSc - shMax >= MIN_UW_GATE_CONTRAST &&
+               shMax <= static_cast<int>(static_cast<float>(peakSc) * 0.80f)) ||
+              (peakY >= 185 && peakY - ySh >= 24);
+          if (contrastOk && peakCh < 18) {
+            if (peakY - ySh < 28) {
+              contrastOk = false;
+            } else {
+              bool hasHalo = false;
+              const int hLo = std::max(0, leftBound - sh1);
+              const int hHi = std::min(profLen - 1, rightBound + sh1);
+              for (int j = hLo; j <= hHi; ++j) {
+                if (chs[j] >= 18) {
+                  hasHalo = true;
+                  break;
+                }
+              }
+              if (!hasHalo) contrastOk = false;
+            }
+          }
+
+          if (contrastOk) {
+            const double ped = 0.40 * pkE;
+            double wsum = 0.0, msum = 0.0;
+            for (int j = leftBound; j <= rightBound; ++j) {
+              const double wv = enSm[j] - ped;
+              if (wv > 0.0) {
+                wsum += wv;
+                msum += wv * static_cast<double>(j - searchHalf);
+              }
+            }
+            const double sSub = (wsum > 0.0) ? (msum / wsum) : static_cast<double>(pkK - searchHalf);
+            const int cSc = peakSc - std::abs(po) * 2;
+            bool merged = false;
+            for (int fi = 0; fi < foundN; ++fi) {
+              if (std::fabs(candS[fi] - sSub) < mergeSep) {
+                if (cSc > candSc[fi]) {
+                  candS[fi] = sSub;
+                  candSc[fi] = cSc;
+                  candU[fi] = bu + tx * sSub;
+                  candV[fi] = bv + ty * sSub;
+                  candPar[fi] = false;
+                }
+                merged = true;
+                break;
+              }
+            }
+            if (!merged && foundN < 8) {
+              candS[foundN] = sSub;
+              candSc[foundN] = cSc;
+              candU[foundN] = bu + tx * sSub;
+              candV[foundN] = bv + ty * sSub;
+              candPar[foundN] = false;
+              foundN++;
+            }
+          }
+        }
+        b0 = b1 + 1;
+      }
+
+      bool hasNearPeak = false;
+      for (int fi = 0; fi < foundN; ++fi) {
+        if (std::fabs(candS[fi]) < 2.2 * uwScale) {
+          hasNearPeak = true;
+          break;
+        }
+      }
+      if (wideParallelToEpi && !hasNearPeak) {
+        const int k0 = searchHalf;
+        if (scs[k0] >= MIN_UW_GATE_SCORE && scs[k0 - stepChk] >= 12 && scs[k0 + stepChk] >= 12) {
+          const int v0 = scs[k0];
+          const int ch0 = chs[k0];
+          const FastLaserSample sL1 = sampleUwPlaneLaserFast(
+              ctx.uw, static_cast<int>(bu - px * sh1D + 0.5), static_cast<int>(bv - py * sh1D + 0.5), ctx.mode);
+          const FastLaserSample sL2 = sampleUwPlaneLaserFast(
+              ctx.uw, static_cast<int>(bu - px * sh2D + 0.5), static_cast<int>(bv - py * sh2D + 0.5), ctx.mode);
+          const FastLaserSample sR1 = sampleUwPlaneLaserFast(
+              ctx.uw, static_cast<int>(bu + px * sh1D + 0.5), static_cast<int>(bv + py * sh1D + 0.5), ctx.mode);
+          const FastLaserSample sR2 = sampleUwPlaneLaserFast(
+              ctx.uw, static_cast<int>(bu + px * sh2D + 0.5), static_cast<int>(bv + py * sh2D + 0.5), ctx.mode);
+          const int psh = std::max(std::min(sL1.score, sL2.score), std::min(sR1.score, sR2.score));
+          const int pch = std::max(std::min(sL1.chroma, sL2.chroma), std::min(sR1.chroma, sR2.chroma));
+          if ((ch0 >= MIN_UW_GATE_SCORE && ch0 - pch >= MIN_UW_GATE_CONTRAST &&
+               pch <= static_cast<int>(static_cast<float>(ch0) * 0.80f)) ||
+              (v0 - psh >= MIN_UW_GATE_CONTRAST &&
+               psh <= static_cast<int>(static_cast<float>(v0) * 0.80f))) {
+            if (foundN < 8) {
+              candS[foundN] = 0.0;
+              candSc[foundN] = v0 - std::abs(po) * 2;
+              candU[foundN] = bu;
+              candV[foundN] = bv;
+              candPar[foundN] = true;
+              foundN++;
+            }
+          }
+        }
+      }
+
+      bool hasClose = false;
+      for (int fi = 0; fi < foundN; ++fi) {
+        if (std::fabs(candS[fi]) <= earlyExitCap) {
+          hasClose = true;
+          break;
+        }
+      }
+      if (hasClose) break;
+    }
+
+    for (int a = 1; a < foundN; ++a) {
+      const double ts = candS[a], tu = candU[a], tv = candV[a];
+      const int tsc = candSc[a];
+      const bool tp = candPar[a];
+      int b = a - 1;
+      while (b >= 0 && std::fabs(candS[b]) > std::fabs(ts)) {
+        candS[b + 1] = candS[b];
+        candU[b + 1] = candU[b];
+        candV[b + 1] = candV[b];
+        candSc[b + 1] = candSc[b];
+        candPar[b + 1] = candPar[b];
+        b--;
+      }
+      candS[b + 1] = ts;
+      candU[b + 1] = tu;
+      candV[b + 1] = tv;
+      candSc[b + 1] = tsc;
+      candPar[b + 1] = tp;
+    }
+
+    const int storeN = std::min(foundN, MAX_GATE_PEAKS);
+    ctx.outPkCount[i] = static_cast<int8_t>(storeN);
+    const int base = i * MAX_GATE_PEAKS;
+    for (int k = 0; k < storeN; ++k) {
+      ctx.outPkS[base + k] = candS[k];
+      ctx.outPkU[base + k] = candU[k];
+      ctx.outPkV[base + k] = candV[k];
+      ctx.outPkSc[base + k] = candSc[k];
+      ctx.outPkPar[base + k] = candPar[k] ? 1 : 0;
+    }
+  }
+}
+
+inline void uwPlaneGateThunk(const void *p, int beginIdx, int endIdx) {
+  processUwPlaneGateRange(*static_cast<const UwPlaneGateContext *>(p), beginIdx, endIdx);
+}
+
+inline void scanUwPlaneGateBatch(const UwPlaneGateContext &ctx, bool allowParallel) {
+  if (ctx.rawCount <= 0) return;
+  if (allowParallel && ctx.rawCount >= PARALLEL_MIN_RAYS) {
+    StereoLaserPool::instance().runRange(&ctx, ctx.rawCount, &uwPlaneGateThunk);
+  } else {
+    processUwPlaneGateRange(ctx, 0, ctx.rawCount);
+  }
 }
 
 }  // namespace stereo_laser
@@ -1178,6 +1713,205 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeStereoLaserTriangulate(
     }
   }
   return outN;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGateScan(
+    JNIEnv *env, jclass,
+    jfloatArray widePxJ, jint wideOffset, jint rawCount,
+    jdoubleArray wideCam19J,
+    jbyteArray uwYJ, jbyteArray uwUJ, jbyteArray uwVJ,
+    jint uwW, jint uwH, jint uwYStride, jint uwUvStride, jint uwUvPixStride,
+    jdoubleArray uwCam11J,
+    jdoubleArray tUwFromWide16J,
+    jdouble planeNx, jdouble planeNy, jdouble planeNz, jdouble planeDMm,
+    jint mode,
+    jbyteArray outPkCountByteJ,
+    jdoubleArray outPkSJ,
+    jdoubleArray outPkUJ,
+    jdoubleArray outPkVJ,
+    jintArray outPkScJ,
+    jbyteArray outPkParByteJ) {
+  if (!widePxJ || !wideCam19J || !uwYJ || !uwUJ || !uwVJ || !uwCam11J || !tUwFromWide16J ||
+      !outPkCountByteJ || !outPkSJ || !outPkUJ || !outPkVJ || !outPkScJ || !outPkParByteJ ||
+      rawCount <= 0 || uwW < 32 || uwH < 32 || uwYStride <= 0 || uwUvStride <= 0 || uwUvPixStride <= 0) {
+    return JNI_FALSE;
+  }
+  if (!std::isfinite(planeNx) || !std::isfinite(planeNy) || !std::isfinite(planeNz) ||
+      !std::isfinite(planeDMm) || std::fabs(planeDMm) < 15.0) {
+    return JNI_FALSE;
+  }
+  const jsize widePxLen = env->GetArrayLength(widePxJ);
+  if (wideOffset < 0 || wideOffset + rawCount * 2 > widePxLen) return JNI_FALSE;
+  const jsize wideCamLen = env->GetArrayLength(wideCam19J);
+  if (wideCamLen < 11 || env->GetArrayLength(uwCam11J) < 11 || env->GetArrayLength(tUwFromWide16J) < 16) {
+    return JNI_FALSE;
+  }
+  const jsize needSlots = rawCount * stereo_laser::MAX_GATE_PEAKS;
+  if (env->GetArrayLength(outPkCountByteJ) < rawCount ||
+      env->GetArrayLength(outPkSJ) < needSlots ||
+      env->GetArrayLength(outPkUJ) < needSlots ||
+      env->GetArrayLength(outPkVJ) < needSlots ||
+      env->GetArrayLength(outPkScJ) < needSlots ||
+      env->GetArrayLength(outPkParByteJ) < needSlots) {
+    return JNI_FALSE;
+  }
+
+  double wCamArr[19] = {0.0};
+  double uCamArr[11];
+  stereo_laser::UwPlaneGateContext ctx;
+  const jsize wideCopyLen = wideCamLen >= 19 ? 19 : 11;
+  env->GetDoubleArrayRegion(wideCam19J, 0, wideCopyLen, wCamArr);
+  env->GetDoubleArrayRegion(uwCam11J, 0, 11, uCamArr);
+  env->GetDoubleArrayRegion(tUwFromWide16J, 0, 16, ctx.tUwW);
+  if (env->ExceptionCheck()) return JNI_FALSE;
+
+  ctx.wideCam.load(wCamArr);
+  ctx.uwCam.load(uCamArr);
+  if (ctx.wideCam.fx <= 10.0 || ctx.wideCam.fy <= 10.0 || ctx.uwCam.fx <= 10.0 || ctx.uwCam.fy <= 10.0) {
+    return JNI_FALSE;
+  }
+  if (wideCopyLen >= 19) {
+    ctx.wideSkewSec = wCamArr[11];
+    ctx.uwSkewSec = wCamArr[12];
+    ctx.omegaW[0] = wCamArr[13]; ctx.omegaW[1] = wCamArr[14]; ctx.omegaW[2] = wCamArr[15];
+    ctx.velW[0] = wCamArr[16]; ctx.velW[1] = wCamArr[17]; ctx.velW[2] = wCamArr[18];
+    const bool allFin = std::isfinite(ctx.wideSkewSec) && std::isfinite(ctx.uwSkewSec) &&
+        std::isfinite(ctx.omegaW[0]) && std::isfinite(ctx.omegaW[1]) && std::isfinite(ctx.omegaW[2]) &&
+        std::isfinite(ctx.velW[0]) && std::isfinite(ctx.velW[1]) && std::isfinite(ctx.velW[2]);
+    const bool skewOk = (std::fabs(ctx.wideSkewSec) >= 1e-4 || std::fabs(ctx.uwSkewSec) >= 1e-4) &&
+        std::fabs(ctx.wideSkewSec) <= 0.05 && std::fabs(ctx.uwSkewSec) <= 0.05;
+    const bool twistNonZero =
+        (ctx.omegaW[0] * ctx.omegaW[0] + ctx.omegaW[1] * ctx.omegaW[1] + ctx.omegaW[2] * ctx.omegaW[2] > 1e-8) ||
+        (ctx.velW[0] * ctx.velW[0] + ctx.velW[1] * ctx.velW[1] + ctx.velW[2] * ctx.velW[2] > 1e-8);
+    ctx.hasDiffRs = allFin && skewOk && twistNonZero && ctx.wideCam.h > 1 && uwH > 1;
+  }
+
+  const jsize yLen = env->GetArrayLength(uwYJ);
+  const jsize uLen = env->GetArrayLength(uwUJ);
+  const jsize vLen = env->GetArrayLength(uwVJ);
+  if (yLen <= 0 || uLen <= 0 || vLen <= 0) return JNI_FALSE;
+
+  thread_local std::vector<float> widePx;
+  thread_local std::vector<uint8_t> yBuf, uBuf, vBuf;
+  thread_local std::vector<int8_t> outCnt, outPar;
+  thread_local std::vector<double> outS, outU, outV;
+  thread_local std::vector<int32_t> outSc;
+
+  widePx.resize(static_cast<size_t>(rawCount) * 2u);
+  env->GetFloatArrayRegion(widePxJ, wideOffset, rawCount * 2, widePx.data());
+  if (env->ExceptionCheck()) return JNI_FALSE;
+
+  // Compute exact UW row ROI [minUwRow..maxUwRow] touched by projected Wide laser rays so we copy
+  // only the active horizontal band (~0.6-1.2 MB in portrait) instead of all 5.53 MB of 1920x1440 YUV.
+  const double uwScalePre = std::clamp(static_cast<double>(uwW) / 960.0, 1.0, 2.0);
+  const double fovMarginPre = 4.0 * uwScalePre;
+  const int searchHalfPre = std::clamp(static_cast<int>(std::floor(18.0 * uwScalePre + 0.5)), 16, 40);
+  const int sh2Pre = std::max(8, static_cast<int>(std::floor(10.0 * uwScalePre + 0.5)));
+  const int rowPad = searchHalfPre + sh2Pre + 12;
+  int minUwRow = static_cast<int>(uwH);
+  int maxUwRow = -1;
+  double tRowPre[16];
+  for (int i = 0; i < static_cast<int>(rawCount); ++i) {
+    const double uW = static_cast<double>(widePx[i * 2]);
+    const double vW = static_cast<double>(widePx[i * 2 + 1]);
+    if (!std::isfinite(uW) || !std::isfinite(vW)) continue;
+    double dxW = 0.0, dyW = 0.0;
+    stereo_laser::undistortPixel(uW, vW, ctx.wideCam, dxW, dyW);
+    const double denom = static_cast<double>(planeNx) * dxW +
+                         static_cast<double>(planeNy) * dyW +
+                         static_cast<double>(planeNz);
+    if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) continue;
+    const double zMm = static_cast<double>(planeDMm) / denom;
+    if (!std::isfinite(zMm) || zMm < 50.0 || zMm > 1600.0) continue;
+    const double zM = zMm * 0.001;
+    double uMid = 0.0, vMid = 0.0;
+    if (!stereo_laser::projectWideRayPointToUw(dxW, dyW, zM, ctx.tUwW, ctx.uwCam, uMid, vMid)) continue;
+    if (ctx.hasDiffRs) {
+      const double vUw0 = std::clamp(vMid, 0.0, static_cast<double>(uwH - 1));
+      const double dtRow = (vUw0 / static_cast<double>(uwH) - 0.5) * ctx.uwSkewSec -
+                           (vW / static_cast<double>(ctx.wideCam.h) - 0.5) * ctx.wideSkewSec;
+      if (std::fabs(dtRow) > 1e-5) {
+        stereo_laser::compensateSyncTransformSe3(ctx.tUwW, dtRow, ctx.omegaW, ctx.velW, tRowPre);
+        if (!stereo_laser::projectWideRayPointToUw(dxW, dyW, zM, tRowPre, ctx.uwCam, uMid, vMid)) continue;
+      }
+    }
+    if (uMid < fovMarginPre || uMid >= static_cast<double>(uwW) - 1.0 - fovMarginPre ||
+        vMid < fovMarginPre || vMid >= static_cast<double>(uwH) - 1.0 - fovMarginPre) {
+      continue;
+    }
+    const int rLo = std::max(0, static_cast<int>(std::floor(vMid)) - rowPad);
+    const int rHi = std::min(static_cast<int>(uwH) - 1, static_cast<int>(std::ceil(vMid)) + rowPad);
+    if (rLo < minUwRow) minUwRow = rLo;
+    if (rHi > maxUwRow) maxUwRow = rHi;
+  }
+
+  if (static_cast<jsize>(yBuf.size()) != yLen) yBuf.resize(static_cast<size_t>(yLen));
+  if (static_cast<jsize>(uBuf.size()) != uLen) uBuf.resize(static_cast<size_t>(uLen));
+  if (static_cast<jsize>(vBuf.size()) != vLen) vBuf.resize(static_cast<size_t>(vLen));
+  if (minUwRow <= maxUwRow) {
+    const jsize yOff = std::clamp<jsize>(static_cast<jsize>(minUwRow) * uwYStride, 0, yLen);
+    const jsize yEnd = std::clamp<jsize>(
+        static_cast<jsize>(maxUwRow) * uwYStride + uwW, yOff, yLen);
+    if (yEnd > yOff) {
+      env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(yBuf.data() + yOff));
+    }
+    const int uvRowLo = std::max(0, (minUwRow >> 1) - 1);
+    const int uvRowHi = std::min(std::max(0, (static_cast<int>(uwH) >> 1) - 1), (maxUwRow >> 1) + 1);
+    const int cw = std::max(1, static_cast<int>(uwW) >> 1);
+    const jsize uvEndByte = static_cast<jsize>(uvRowHi) * uwUvStride +
+                            static_cast<jsize>(cw - 1) * uwUvPixStride + 1;
+    const jsize uOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, uLen);
+    const jsize uEnd = std::clamp<jsize>(uvEndByte, uOff, uLen);
+    if (uEnd > uOff) {
+      env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(uBuf.data() + uOff));
+    }
+    const jsize vOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, vLen);
+    const jsize vEnd = std::clamp<jsize>(uvEndByte, vOff, vLen);
+    if (vEnd > vOff) {
+      env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(vBuf.data() + vOff));
+    }
+    if (env->ExceptionCheck()) return JNI_FALSE;
+  }
+
+  const size_t slots = static_cast<size_t>(needSlots);
+  outCnt.resize(static_cast<size_t>(rawCount));
+  outS.resize(slots);
+  outU.resize(slots);
+  outV.resize(slots);
+  outSc.resize(slots);
+  outPar.resize(slots);
+
+  ctx.widePx = widePx.data();
+  ctx.rawCount = static_cast<int>(rawCount);
+  ctx.uw = stereo_laser::UwFrameView{
+      yBuf.data(), uBuf.data(), vBuf.data(),
+      static_cast<int>(yLen), static_cast<int>(uLen), static_cast<int>(vLen),
+      static_cast<int>(uwW), static_cast<int>(uwH),
+      static_cast<int>(uwYStride), static_cast<int>(uwUvStride), static_cast<int>(uwUvPixStride),
+  };
+  ctx.planeNx = static_cast<double>(planeNx);
+  ctx.planeNy = static_cast<double>(planeNy);
+  ctx.planeNz = static_cast<double>(planeNz);
+  ctx.planeDMm = static_cast<double>(planeDMm);
+  ctx.mode = static_cast<int>(mode);
+  ctx.outPkCount = outCnt.data();
+  ctx.outPkS = outS.data();
+  ctx.outPkU = outU.data();
+  ctx.outPkV = outV.data();
+  ctx.outPkSc = outSc.data();
+  ctx.outPkPar = outPar.data();
+
+  stereo_laser::scanUwPlaneGateBatch(ctx, /*allowParallel=*/true);
+
+  static_assert(sizeof(jint) == sizeof(int32_t), "jint must match int32_t");
+  env->SetByteArrayRegion(outPkCountByteJ, 0, rawCount, reinterpret_cast<const jbyte *>(outCnt.data()));
+  env->SetDoubleArrayRegion(outPkSJ, 0, needSlots, outS.data());
+  env->SetDoubleArrayRegion(outPkUJ, 0, needSlots, outU.data());
+  env->SetDoubleArrayRegion(outPkVJ, 0, needSlots, outV.data());
+  env->SetIntArrayRegion(outPkScJ, 0, needSlots, reinterpret_cast<const jint *>(outSc.data()));
+  env->SetByteArrayRegion(outPkParByteJ, 0, needSlots, reinterpret_cast<const jbyte *>(outPar.data()));
+  return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
 }
 
 namespace laser_ridge_filter {

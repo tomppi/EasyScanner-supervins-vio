@@ -140,6 +140,8 @@ public:
     if (!std::getline(csv, hdr)) return out;
     if (!hdr.empty() && hdr.back() == '\r') hdr.pop_back();
     int i_frame = -1, i_ts = -1, i_vio = -1;
+    int i_fy = -1, i_cy = -1;
+    int i_omx = -1, i_omy = -1, i_omz = -1, i_vx = -1, i_vy = -1, i_vz = -1, i_skew = -1;
     {
       std::stringstream ss(hdr);
       std::string col;
@@ -148,10 +150,53 @@ public:
         if (col == "frame") i_frame = idx;
         else if (col == "ts_ns") i_ts = idx;
         else if (col == "vio_pose16") i_vio = idx;
+        else if (col == "fy") i_fy = idx;
+        else if (col == "cy") i_cy = idx;
+        else if (col == "omega_x") i_omx = idx;
+        else if (col == "omega_y") i_omy = idx;
+        else if (col == "omega_z") i_omz = idx;
+        else if (col == "vel_x") i_vx = idx;
+        else if (col == "vel_y") i_vy = idx;
+        else if (col == "vel_z") i_vz = idx;
+        else if (col == "skew_s") i_skew = idx;
         ++idx;
       }
     }
     if (i_frame < 0 || i_ts < 0 || i_vio < 0) return out;
+
+    int info_src_h = 0;
+    {
+      std::ifstream inf(session_dir + "/laser_img/info.json");
+      if (inf.is_open()) {
+        std::string jstr((std::istreambuf_iterator<char>(inf)), std::istreambuf_iterator<char>());
+        auto pos = jstr.find("\"src_h\"");
+        if (pos != std::string::npos) {
+          pos = jstr.find(':', pos);
+          if (pos != std::string::npos) {
+            info_src_h = static_cast<int>(std::strtol(jstr.c_str() + pos + 1, nullptr, 10));
+          }
+        }
+      }
+    }
+    auto inferHeight = [&](double cy_val) -> int {
+      if (info_src_h >= 16) return info_src_h;
+      if (!std::isfinite(cy_val) || cy_val <= 16.0) return 0;
+      if (cy_val >= 640.0 && cy_val <= 820.0) return 1440;
+      if (cy_val >= 460.0 && cy_val <= 610.0) return 1080;
+      if (cy_val >= 310.0 && cy_val <= 410.0) return 720;
+      if (cy_val >= 200.0 && cy_val <= 280.0) return 480;
+      return std::max(16, static_cast<int>(std::lround(cy_val * 2.0)));
+    };
+    auto rodriguesRot = [](const Eigen::Vector3d& om_dt, const Eigen::Vector3d& p) -> Eigen::Vector3d {
+      const double th = om_dt.norm();
+      if (th > 1e-9) {
+        const Eigen::Vector3d k = om_dt / th;
+        const double s = std::sin(th);
+        const double c = std::cos(th);
+        return p * c + k.cross(p) * s + k * (k.dot(p) * (1.0 - c));
+      }
+      return p + om_dt.cross(p);
+    };
 
     const std::string cnn_dir = session_dir + "/laser_cnn";
     const std::string raw_dir = session_dir + "/laser";
@@ -241,6 +286,44 @@ public:
         p_wc = R_live.transpose() * (p_wc - live.t);
       }
 
+      bool has_rs = false;
+      double rs_fy = 0.0, rs_cy = 0.0, rs_skew = 0.0, rs_inv_hm1 = 0.0, rs_hm1 = 0.0;
+      Eigen::Vector3d rs_om = Eigen::Vector3d::Zero();
+      Eigen::Vector3d rs_vel = Eigen::Vector3d::Zero();
+      if (use_override_plane && i_fy >= 0 && i_cy >= 0 && i_skew >= 0 &&
+          i_omx >= 0 && i_omy >= 0 && i_omz >= 0 && i_vx >= 0 && i_vy >= 0 && i_vz >= 0) {
+        auto parseOptD = [&](int ci, double& dst) -> bool {
+          if (ci < 0 || ci >= static_cast<int>(cols.size()) || cols[ci].empty()) return false;
+          char* ep = nullptr;
+          const double v = std::strtod(cols[ci].c_str(), &ep);
+          if (ep == cols[ci].c_str() || !std::isfinite(v)) return false;
+          dst = v;
+          return true;
+        };
+        double ox = 0.0, oy = 0.0, oz = 0.0, vx = 0.0, vy = 0.0, vz = 0.0;
+        if (parseOptD(i_fy, rs_fy) && parseOptD(i_cy, rs_cy) && parseOptD(i_skew, rs_skew) &&
+            parseOptD(i_omx, ox) && parseOptD(i_omy, oy) && parseOptD(i_omz, oz) &&
+            parseOptD(i_vx, vx) && parseOptD(i_vy, vy) && parseOptD(i_vz, vz) &&
+            rs_fy > 10.0 && rs_skew >= 0.0005 && rs_skew <= 0.040) {
+          const int fh = inferHeight(rs_cy);
+          if (fh >= 16) {
+            Eigen::Vector3d om(ox, oy, oz);
+            Eigen::Vector3d vl(vx, vy, vz);
+            const double wn = om.norm();
+            const double vn = vl.norm();
+            if (wn >= 1e-4 || vn >= 1e-4) {
+              if (wn > 6.0) om *= (6.0 / wn);
+              if (vn > 2.5) vl *= (2.5 / vn);
+              rs_om = om;
+              rs_vel = vl;
+              rs_hm1 = static_cast<double>(fh - 1);
+              rs_inv_hm1 = 1.0 / rs_hm1;
+              has_rs = true;
+            }
+          }
+        }
+      }
+
       SessionLaserFrame sf;
       sf.frame_id = static_cast<int>(fid);
       sf.ts_vio = ts_vio;
@@ -253,15 +336,44 @@ public:
         float z = raw_mm[j * 3 + 2] * 0.001f;
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || z <= 0.03f) continue;
         if (use_override_plane) {
-          const double rx = double(x) / double(z);
-          const double ry = double(y) / double(z);
-          const double denom = pl_nx * rx + pl_ny * ry + pl_nz;
-          if (!std::isfinite(denom) || denom <= 0.025) continue;
-          const double zn = pl_neg_dm / denom;
-          if (!std::isfinite(zn) || zn < 0.04 || zn > 2.40) continue;
-          x = static_cast<float>(rx * zn);
-          y = static_cast<float>(ry * zn);
-          z = static_cast<float>(zn);
+          if (has_rs) {
+            const Eigen::Vector3d p_mid(static_cast<double>(x), static_cast<double>(y), static_cast<double>(z));
+            auto rowDt = [&](const Eigen::Vector3d& p_tv) -> double {
+              const double v_row = std::clamp(rs_fy * (p_tv.y() / p_tv.z()) + rs_cy, 0.0, rs_hm1);
+              return rs_skew * (v_row * rs_inv_hm1 - 0.5);
+            };
+            double dt = rowDt(p_mid);
+            Eigen::Vector3d p_tv = p_mid;
+            bool inv_ok = true;
+            for (int it = 0; it < 3; ++it) {
+              p_tv = rodriguesRot(-rs_om * dt, p_mid - rs_vel * dt);
+              if (!p_tv.allFinite() || p_tv.z() <= 0.02) { inv_ok = false; break; }
+              dt = rowDt(p_tv);
+            }
+            if (!inv_ok) continue;
+            const double rx = p_tv.x() / p_tv.z();
+            const double ry = p_tv.y() / p_tv.z();
+            const double denom = pl_nx * rx + pl_ny * ry + pl_nz;
+            if (!std::isfinite(denom) || denom <= 0.025) continue;
+            const double zn = pl_neg_dm / denom;
+            if (!std::isfinite(zn) || zn < 0.04 || zn > 2.40) continue;
+            const Eigen::Vector3d p_mid_new =
+                rodriguesRot(rs_om * dt, Eigen::Vector3d(rx * zn, ry * zn, zn)) + rs_vel * dt;
+            if (!p_mid_new.allFinite()) continue;
+            x = static_cast<float>(p_mid_new.x());
+            y = static_cast<float>(p_mid_new.y());
+            z = static_cast<float>(p_mid_new.z());
+          } else {
+            const double rx = double(x) / double(z);
+            const double ry = double(y) / double(z);
+            const double denom = pl_nx * rx + pl_ny * ry + pl_nz;
+            if (!std::isfinite(denom) || denom <= 0.025) continue;
+            const double zn = pl_neg_dm / denom;
+            if (!std::isfinite(zn) || zn < 0.04 || zn > 2.40) continue;
+            x = static_cast<float>(rx * zn);
+            y = static_cast<float>(ry * zn);
+            z = static_cast<float>(zn);
+          }
         }
         if (z >= 0.06f && z <= 2.40f) {
           sf.pts_cam_m.emplace_back(x, y, z);
@@ -412,8 +524,8 @@ public:
 
       auto query_grid = [&](const std::vector<std::vector<float>>& grid,
                             float u, float v, int min_hits, float& z_out, bool& edge_rej) -> bool {
-        const int gx0 = static_cast<int>(std::lround(double(u) * gx_scale));
-        const int gy0 = static_cast<int>(std::lround(double(v) * gy_scale));
+        const int gx0 = static_cast<int>(std::lround((double(u) + 0.5) * gx_scale - 0.5));
+        const int gy0 = static_cast<int>(std::lround((double(v) + 0.5) * gy_scale - 0.5));
         buf.clear();
         for (int dy = -3; dy <= 3; ++dy) {
           const int gy = gy0 + dy;
@@ -427,22 +539,21 @@ public:
         }
         if (static_cast<int>(buf.size()) < min_hits) return false;
         std::sort(buf.begin(), buf.end());
-        const float z_fg = buf[buf.size() / 10];
+        const float z_p10 = buf[buf.size() / 10];
         const float z_p90 = buf[(buf.size() * 9) / 10];
-        if (z_p90 - z_fg > 0.010f) {
+        if (z_p90 - z_p10 > 0.010f) {
           edge_rej = true;
           return false;
         }
-        size_t fg_end = 0;
-        while (fg_end < buf.size() && buf[fg_end] <= z_fg + 0.006f) ++fg_end;
-        if (static_cast<int>(fg_end) < min_hits) return false;
-        const float z_q25 = buf[fg_end / 4];
-        const float z_q75 = buf[(fg_end * 3) / 4];
-        if (z_q75 - z_q25 > 0.0045f) {
+        const float z_q25 = buf[buf.size() / 4];
+        const float z_q75 = buf[(buf.size() * 3) / 4];
+        if (z_q75 - z_q25 > 0.0055f) {
           edge_rej = true;
           return false;
         }
-        z_out = buf[fg_end / 2];
+        // Unbiased full-patch median once single-surface consistency (p90-p10 <= 10 mm) is verified:
+        // avoids the -1.0..-1.5 mm near-Z bias caused by chopping sloped walls at z_p10 + 6 mm.
+        z_out = buf[buf.size() / 2];
         return true;
       };
 
@@ -479,8 +590,8 @@ public:
             const double yn = pc.y() / pc.z();
             if (xn * xn + yn * yn > 4.0) continue;  // Guard against Brown-Conrady polynomial fold-back
             const Eigen::Vector2d uv = kf_cam.projectNormalized(xn, yn);
-            const int gx = static_cast<int>(std::lround(uv.x() * gx_scale));
-            const int gy = static_cast<int>(std::lround(uv.y() * gy_scale));
+            const int gx = static_cast<int>(std::lround((uv.x() + 0.5) * gx_scale - 0.5));
+            const int gy = static_cast<int>(std::lround((uv.y() + 0.5) * gy_scale - 0.5));
             if (gx < 0 || gx >= gridW || gy < 0 || gy >= gridH) continue;
             const size_t idx = static_cast<size_t>(gy * gridW + gx);
             if (is_local) {
@@ -676,11 +787,11 @@ public:
     const double t0 = init_frames.front().ts_vio;
     const double t1 = init_frames.back().ts_vio;
     const int K_grid = std::max(8, static_cast<int>(std::ceil((t1 - t0) / 0.35)) + 1);
-    res.deltas_6dof.reserve((size_t)(K_grid + 2) * 8);
+    res.deltas_6dof.reserve((size_t)(K_grid + 8) * 8);
 
-    // Prepend an Identity boundary knot 0.5 s before t_first_laser so Pre-Scan HD photos
-    // (captured before laser sweeps) stay locked to Visual-BA poses instead of inheriting
-    // the arbitrary local twist of the very first laser frame!
+    // Camera-center-pivoted leading and trailing 0.35 s feather knots back to Identity so both
+    // Pre-Scan HD photos (ts < t0) AND post-laser HD photos (ts > t1) stay locked to Visual-BA
+    // poses with zero world-origin lever-arm swing across the boundary transitions.
     auto pushKnot = [&](double ts_k, const Eigen::Matrix3d& R_res, const Eigen::Vector3d& dt_res) {
       Eigen::Quaterniond q(R_res);
       q.normalize();
@@ -694,7 +805,19 @@ public:
       res.deltas_6dof.push_back(dt_res.y());
       res.deltas_6dof.push_back(dt_res.z());
     };
-    pushKnot(t0 - 0.50, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    auto pushCameraPivotedFeather = [&](double ts_k, double u,
+                                        const Eigen::Vector3d& rot_vec,
+                                        const Eigen::Vector3d& p_init,
+                                        const Eigen::Vector3d& p_fin) {
+      const Eigen::Matrix3d R_u = so3Exp(u * rot_vec);
+      const Eigen::Vector3d dt_u = u * (p_fin - p_init) + (Eigen::Matrix3d::Identity() - R_u) * p_init;
+      pushKnot(ts_k, R_u, dt_u);
+    };
+    const Eigen::Matrix3d R_res_0 = final_frames.front().R_wc * init_frames.front().R_wc.transpose();
+    const Eigen::Vector3d rv_0 = so3Log(R_res_0);
+    pushKnot(t0 - 0.35, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    pushCameraPivotedFeather(t0 - 0.23, 1.0 / 3.0, rv_0, init_frames.front().p_wc, final_frames.front().p_wc);
+    pushCameraPivotedFeather(t0 - 0.11, 2.0 / 3.0, rv_0, init_frames.front().p_wc, final_frames.front().p_wc);
 
     double sum_sh = 0.0, max_sh = 0.0, max_rot = 0.0, max_tilt = 0.0;
     int prev_best = -1;
@@ -723,6 +846,11 @@ public:
       max_tilt = std::max(max_tilt, td);
       pushKnot(init_frames[best].ts_vio, R_res, dt_res);
     }
+    const Eigen::Matrix3d R_res_1 = final_frames.back().R_wc * init_frames.back().R_wc.transpose();
+    const Eigen::Vector3d rv_1 = so3Log(R_res_1);
+    pushCameraPivotedFeather(t1 + 0.11, 2.0 / 3.0, rv_1, init_frames.back().p_wc, final_frames.back().p_wc);
+    pushCameraPivotedFeather(t1 + 0.23, 1.0 / 3.0, rv_1, init_frames.back().p_wc, final_frames.back().p_wc);
+    pushKnot(t1 + 0.35, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
     res.knots = unique_k;
     res.mean_shift_mm = sum_sh / double(std::max(1, unique_k));
     res.max_shift_mm = max_sh;

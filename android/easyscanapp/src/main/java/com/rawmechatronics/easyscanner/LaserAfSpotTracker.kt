@@ -28,6 +28,7 @@ class LaserAfSpotTracker(
     private val nearJumpDiopterThresh: Double = DEFAULT_NEAR_JUMP_DIOPTER_THRESH,
     private val flatFarJumpDelayMs: Long = DEFAULT_FLAT_FAR_JUMP_DELAY_MS,
     private val objectFarJumpDelayMs: Long = DEFAULT_OBJECT_FAR_JUMP_DELAY_MS,
+    private val scanningFarJumpDelayMs: Long = DEFAULT_SCANNING_FAR_JUMP_DELAY_MS,
     private val nearJumpDelayMs: Long = DEFAULT_NEAR_JUMP_DELAY_MS,
 ) {
     enum class DetectionMode { NONE, OBJECT_BREAK, FLAT_LINE }
@@ -103,6 +104,7 @@ class LaserAfSpotTracker(
     fun update(
         reading: SpotReading?,
         nowMs: Long,
+        scanning: Boolean = false,
         clampDiopters: (Double) -> Double = { it.coerceIn(0.25, 10.0) },
     ): Float {
         if (reading == null || !reading.diopters.isFinite() || reading.diopters <= 0.15f) {
@@ -167,6 +169,7 @@ class LaserAfSpotTracker(
 
         if (isFarJump || isNearJump) {
             val requiredDelayMs = when {
+                isFarJump && scanning -> scanningFarJumpDelayMs
                 isFarJump && reading.mode == DetectionMode.FLAT_LINE -> flatFarJumpDelayMs
                 isFarJump -> objectFarJumpDelayMs
                 else -> nearJumpDelayMs
@@ -243,10 +246,12 @@ class LaserAfSpotTracker(
         const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.45
         /** Diopter rise threshold for a large near jump (e.g. 50 cm / 2.0 D -> 34 cm / 2.9 D). */
         const val DEFAULT_NEAR_JUMP_DIOPTER_THRESH = 0.90
-        /** Hold duration when slipping off an object onto a clean flat background line (wall/desk). */
+        /** Hold duration when slipping off an object onto a clean flat background line (idle preview). */
         const val DEFAULT_FLAT_FAR_JUMP_DELAY_MS = 2000L
-        /** Hold duration when jumping farther onto another detected object break. */
+        /** Hold duration when jumping farther onto another detected object break (idle preview). */
         const val DEFAULT_OBJECT_FAR_JUMP_DELAY_MS = 2000L
+        /** Hold duration before switching focus to a more distant point during active scanning (5.0 s). */
+        const val DEFAULT_SCANNING_FAR_JUMP_DELAY_MS = 5000L
         /** Brief glitch-filter hold before allowing a sudden jump much closer. */
         const val DEFAULT_NEAR_JUMP_DELAY_MS = 120L
         private const val JUMP_CONSISTENCY_D = 0.70

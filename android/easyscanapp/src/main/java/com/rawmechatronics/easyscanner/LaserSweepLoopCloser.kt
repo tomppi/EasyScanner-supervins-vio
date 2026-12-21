@@ -697,6 +697,10 @@ object LaserSweepLoopCloser {
         return dists[((dists.size - 1) * 0.5).roundToInt()]
     }
 
+    private val hasNativeLoopCloser: Boolean by lazy {
+        runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+    }
+
     /**
      * Runs two-stage tag-free laser surface alignment + global 360° SE(3) loop closure:
      * 1. Stage A ([alignLocalStrips]): repairs single-frame VIO teleport jumps and aligns short
@@ -705,6 +709,91 @@ object LaserSweepLoopCloser {
      *    solves the global SE(3) pose graph ([PatchPoseGraph]), and smoothly interpolates back.
      */
     fun refine(frames: List<InputFrame>): Result? {
+        if (frames.size < MIN_TOTAL_FRAMES) return null
+        if (hasNativeLoopCloser) {
+            val n = frames.size
+            var totalPoints = 0L
+            var validLayouts = n.toLong() * 12L <= Int.MAX_VALUE.toLong()
+            for (i in 0 until n) {
+                val f = frames[i]
+                if (f.pose.r.size < 9 || f.pose.t.size < 3) {
+                    validLayouts = false
+                    break
+                }
+                totalPoints += (f.pointsCamM.size / 3)
+            }
+            if (validLayouts && totalPoints * 3L <= Int.MAX_VALUE.toLong()) {
+                val poses12 = DoubleArray(n * 12)
+                val timestampsSec = DoubleArray(n)
+                val allPointsCamM = FloatArray((totalPoints * 3L).toInt())
+                val framePointOffsets = IntArray(n)
+                val framePointCounts = IntArray(n)
+                var ptCursor = 0
+                for (i in 0 until n) {
+                    val f = frames[i]
+                    val pBase = i * 12
+                    System.arraycopy(f.pose.r, 0, poses12, pBase, 9)
+                    poses12[pBase + 9] = f.pose.t[0]
+                    poses12[pBase + 10] = f.pose.t[1]
+                    poses12[pBase + 11] = f.pose.t[2]
+                    timestampsSec[i] = f.timestampSec
+                    val ptCount = f.pointsCamM.size / 3
+                    framePointOffsets[i] = ptCursor
+                    framePointCounts[i] = ptCount
+                    if (ptCount > 0) {
+                        System.arraycopy(f.pointsCamM, 0, allPointsCamM, ptCursor * 3, ptCount * 3)
+                        ptCursor += ptCount
+                    }
+                }
+                val outPoses12 = DoubleArray(n * 12)
+                val outStatsInt4 = IntArray(4)
+                val outStatsDouble4 = DoubleArray(4)
+                try {
+                    val accepted = NativeLib.nativeLaserSweepLoopClose(
+                        frameCount = n,
+                        poses12 = poses12,
+                        timestampsSec = timestampsSec,
+                        allPointsCamM = allPointsCamM,
+                        framePointOffsets = framePointOffsets,
+                        framePointCounts = framePointCounts,
+                        outPoses12 = outPoses12,
+                        outStatsInt4 = outStatsInt4,
+                        outStatsDouble4 = outStatsDouble4,
+                    )
+                    if (!accepted) return null
+                    val refinedFrames = ArrayList<InputFrame>(n)
+                    for (i in 0 until n) {
+                        val f = frames[i]
+                        val pBase = i * 12
+                        val r = DoubleArray(9)
+                        System.arraycopy(outPoses12, pBase, r, 0, 9)
+                        val t = doubleArrayOf(
+                            outPoses12[pBase + 9],
+                            outPoses12[pBase + 10],
+                            outPoses12[pBase + 11],
+                        )
+                        refinedFrames.add(InputFrame(RigidPose(r, t), f.pointsCamM, f.timestampSec))
+                    }
+                    return Result(
+                        refinedFrames = refinedFrames,
+                        chunkCount = outStatsInt4[0],
+                        loopEdgesAccepted = outStatsInt4[1],
+                        initialLoopErrorMm = outStatsDouble4[0],
+                        finalLoopErrorMm = outStatsDouble4[1],
+                        maxPoseShiftMm = outStatsDouble4[2],
+                        maxPoseShiftDeg = outStatsDouble4[3],
+                        localStripsAligned = outStatsInt4[2],
+                        vioJumpsRepaired = outStatsInt4[3],
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    // Fall through to pure-Kotlin implementation if native symbol is absent.
+                }
+            }
+        }
+        return refineKotlin(frames)
+    }
+
+    internal fun refineKotlin(frames: List<InputFrame>): Result? {
         if (frames.size < MIN_TOTAL_FRAMES) return null
 
         val localRes = alignLocalStrips(frames)

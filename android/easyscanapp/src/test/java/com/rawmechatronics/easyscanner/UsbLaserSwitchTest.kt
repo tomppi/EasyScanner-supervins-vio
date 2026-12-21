@@ -51,4 +51,51 @@ class UsbLaserSwitchTest {
         assertTrue(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.CONNECTING))
         assertTrue(UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPauseEnabled = true, state = UsbLaserSwitch.State.NEEDS_PERMISSION))
     }
+
+    @Test
+    fun softwareLaserDisabledAlwaysSuppressesDetectionEvenWhenUsbUnplugged() {
+        for (autoPause in listOf(false, true)) {
+            for (st in listOf(null) + UsbLaserSwitch.State.values().toList()) {
+                assertTrue(
+                    "laserEnabled=false must suppress laser search for autoPause=$autoPause state=$st",
+                    UsbLaserSwitch.shouldSuppressLaserDetection(
+                        laserEnabled = false,
+                        autoPauseUsbSearch = autoPause,
+                        usbState = st,
+                    ),
+                )
+            }
+        }
+        // Software ON + unplugged -> laser search active (not suppressed).
+        assertFalse(
+            UsbLaserSwitch.shouldSuppressLaserDetection(
+                laserEnabled = true,
+                autoPauseUsbSearch = true,
+                usbState = null,
+            ),
+        )
+        assertFalse(
+            UsbLaserSwitch.shouldSuppressLaserDetection(
+                laserEnabled = true,
+                autoPauseUsbSearch = true,
+                usbState = UsbLaserSwitch.State.DISCONNECTED,
+            ),
+        )
+        // Software ON + attached USB switch OFF + auto-pause ON -> suppressed.
+        assertTrue(
+            UsbLaserSwitch.shouldSuppressLaserDetection(
+                laserEnabled = true,
+                autoPauseUsbSearch = true,
+                usbState = UsbLaserSwitch.State.OFF,
+            ),
+        )
+        // Software ON + attached USB switch ON -> active (not suppressed).
+        assertFalse(
+            UsbLaserSwitch.shouldSuppressLaserDetection(
+                laserEnabled = true,
+                autoPauseUsbSearch = true,
+                usbState = UsbLaserSwitch.State.ON,
+            ),
+        )
+    }
 }

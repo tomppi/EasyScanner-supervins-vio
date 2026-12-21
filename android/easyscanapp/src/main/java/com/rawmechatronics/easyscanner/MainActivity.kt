@@ -187,7 +187,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private val splatLuckyBurst = SplatLuckyBurst()
     /** Background JPEG encoder for winning 60 Hz Lucky-Frame NV21 buffers. */
     private val splatLuckyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "es-splat-lucky").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("es-splat-lucky", 2)
+                }
+            }
+            r.run()
+        }, "es-splat-lucky").apply { isDaemon = true }
     }
     /** Marks an in-flight HD JPEG still as user-initiated (manual Snap bypasses blur rejection). */
     private val splatPendingManualStill = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -203,6 +210,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile private var vioStartingUwCrop: CreStereoRunner.StreamCrop? = null
     @Volatile private var vioStartingLogicalSync = false
     @Volatile private var vioStartGen = 0
+    @Volatile private var vioCalibStamp: Long = -1L
     /** Live DA3/MVS coarse mesh + real-time metric laser detail refinement. */
     private lateinit var liveMesh: LiveMeshController
     /** Real-time sub-pixel ArUco (DICT_4X4_50) 12 mm tag constellation tracker. */
@@ -237,6 +245,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         setContentView(b.root)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
+        restoreInterruptedCalibSettingsIfNeeded()
         settings = AppSettings.load(this)
         syncTrackRoiQuotaToPipeline()
         // Recover Kalibr live_intrinsics.json if a previous multi-focus calibration was interrupted.
@@ -310,6 +319,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.copyLiveWideCalibration(k4, d5, wh2)
         }
         b.overlay.vioSurfaceCalibrator = processor.vioSurfaceCalibrator
+        b.overlay.vioOrbitCalibrator = processor.vioOrbitCalibrator
         b.overlay.vioMemoryOverlay = processor.vioMemoryOverlay
         b.overlay.laserAfTracker = processor.laserAfTracker
         b.overlay.liveLaserDriftMonitor = processor.liveLaserDriftMonitor
@@ -363,6 +373,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 ) {
                     cancelPendingAutoBox(updateUi = true)
                     notifyAutoBox("3D box capture cancelled (VIO reboot) — start again")
+                }
+            }
+        }
+        processor.baselineJumpListener = { jump, prior, candidate ->
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    showBaselineJumpWarningDialog(jump, prior, candidate)
                 }
             }
         }
@@ -682,7 +699,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val uwJson = if (fUw.isFile) runCatching { JSONObject(fUw.readText()) }.getOrNull() else null
         val stereoJson = if (fStereo.isFile) runCatching { JSONObject(fStereo.readText()) }.getOrNull() else null
         val widePrior = info?.guess?.takeIf { it.width > 10.0 }?.let { it.fx * (960.0 / it.width) }
-        val factoryB = stereoRig?.takeIf { it.hasFactoryBaseline }?.factoryBaselineMeters
+        val factoryB = stereoRig?.takeIf { it.hasProtectedBaseline }?.protectedBaselineMeters
         cachedWideAssess = if (wideJson != null && wideJson.optBoolean("calibrated")) {
             CalibrationQuality.assessIntrinsicsJson(wideJson, isUltrawide = false, priorFx960 = widePrior)
         } else null
@@ -745,7 +762,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val useDock = useCleanCameraDock()
             val isCalib = readiness.isCalibStep(wizard.step)
             val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
-            val calibRunning = fullRigCalibActive || focusCurveActive || calibActive || planeActive
+            val calibRunning = fullRigCalibActive || focusCurveActive || calibActive || planeActive || planeRefitMarksRequested
             b.cleanDock.visibility = if (useDock && !isDoneStep) View.VISIBLE else View.GONE
             b.panel.visibility = if (useDock || isDoneStep) View.GONE else View.VISIBLE
             val showBottomStack = useDock && !liveMeshOn && !fusionPreviewExpanded
@@ -765,6 +782,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             applyFusionPreviewLayout()
         }
         syncTorchUi()
+        syncLaserSwitchUi()
     }
 
     private var liveLaserAfMismatchSinceMs: Long = 0L
@@ -1272,7 +1290,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanTorchBtn.setOnClickListener { toggleTorch() }
         b.cleanLibraryBtn.setOnClickListener { openScansLibrary() }
         b.cleanSettingsBtn.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
-        b.cleanUsbLaserPill.setOnClickListener { usbLaserSwitch?.toggle() }
+        b.cleanUsbLaserPill.setOnClickListener { onLaserSwitchTapped() }
         b.cleanUsbLaserPill.setOnLongClickListener {
             b.usbLaserButton.performLongClick()
             true
@@ -1324,6 +1342,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanModeSplat.setOnClickListener { openStep(Step.SPLAT) }
         b.cleanCalibHubLink.setOnClickListener { startActivity(Intent(this, CalibrationActivity::class.java)) }
         b.cleanCalibFocusRow.setOnClickListener { showRangeDialog() }
+        val reopenBaselineJumpIfPending = View.OnClickListener {
+            val w = processor.pendingBaselineJumpWarning
+            val prior = processor.priorGoodAutoPlane
+            val cand = processor.pendingBaselineJumpPlane
+            if (w != null && prior != null && cand != null) {
+                showBaselineJumpWarningDialog(w, prior, cand)
+            }
+        }
+        b.cleanCalibPlaneTitle.setOnClickListener(reopenBaselineJumpIfPending)
+        b.cleanCalibPlaneVal.setOnClickListener(reopenBaselineJumpIfPending)
         b.cleanCalibBoardFree.setOnClickListener {
             if (!focusCurveActive && !fullRigCalibActive) {
                 AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_FREE)
@@ -1337,13 +1365,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.cleanCalibBoardGuided.setOnClickListener {
             if (!focusCurveActive && !fullRigCalibActive) {
-                planeRefitMarksRequested = false
-                stopVioAfterFinishedScan()
-                AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
-                settings = AppSettings.load(this)
-                syncTrackRoiQuotaToPipeline()
-                syncSplatCameraMode()
-                renderWizard()
+                confirmLeaveWithUnsavedPlane {
+                    if (planeRefitMarksRequested) {
+                        cancelBoardFreePlaneRefit(showToast = false)
+                    } else {
+                        planeRefitMarksRequested = false
+                        stopVioAfterFinishedScan()
+                    }
+                    AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
+                    settings = AppSettings.load(this)
+                    syncTrackRoiQuotaToPipeline()
+                    syncSplatCameraMode()
+                    renderWizard()
+                }
             }
         }
         listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4).forEachIndexed { i, tv ->
@@ -1389,7 +1423,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.hudToggleButton.setOnClickListener { toggleHudCompact(userInitiated = true) }
         b.hud.setOnClickListener { toggleHudCompact(userInitiated = true) }
-        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
+        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
         b.gpuClockButton.setOnClickListener { toggleGpuClockLock() }
         syncGpuClockButtonUi(gpuClockLocker.snapshot)
         syncHudCompactUi()
@@ -1399,25 +1433,42 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
 
+    private fun syncGpuClockLock(forceRetry: Boolean = false) {
+        if (!::processor.isInitialized) return
+        val shouldLock = RootGpuClockLocker.shouldLockGpuClock(
+            enabled = gpuMaxLockEnabled,
+            resumed = viewfinderFreeze.activityResumed,
+            viewfinderFrozen = viewfinderFreeze.isFrozen,
+            recordingActive = processor.recordingActive,
+            planeRefitActive = processor.showPlaneRefitMarks,
+            laserActive = laserEnabled() && !shouldSuppressLaser(),
+            vioTrackingActive = vio?.tracking == true,
+        )
+        if (shouldLock) {
+            gpuClockLocker.acquire(forceRetry = forceRetry)
+        } else {
+            gpuClockLocker.release(shutdown = false)
+        }
+        syncGpuClockButtonUi(gpuClockLocker.snapshot)
+    }
+
     private fun toggleGpuClockLock() {
         val next = !gpuMaxLockEnabled
         gpuMaxLockEnabled = next
         prefs().edit().putBoolean(PREF_GPU_MAX_LOCK, next).apply()
-        if (next) {
-            gpuClockLocker.acquire()
-            showToast("GPU max-MHz lock ON (locking via root…)", Toast.LENGTH_SHORT)
-        } else {
-            gpuClockLocker.release(shutdown = false)
-            showToast("GPU max-MHz lock OFF (restored stock governor)", Toast.LENGTH_SHORT)
-        }
-        syncGpuClockButtonUi(gpuClockLocker.snapshot)
+        syncGpuClockLock(forceRetry = next)
+        showToast(
+            if (next) "Root GPU max-MHz lock ON during scanning"
+            else "Root GPU max-MHz lock OFF (stock governor)",
+            Toast.LENGTH_SHORT,
+        )
     }
 
     private fun syncGpuClockButtonUi(snap: RootGpuClockLocker.Snapshot = gpuClockLocker.snapshot) {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val style = when {
-            !gpuMaxLockEnabled || snap.status == RootGpuClockLocker.Status.OFF ->
+            !gpuMaxLockEnabled ->
                 GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
             snap.status == RootGpuClockLocker.Status.LOCKED ->
                 GpuPillStyle("GPU: ${snap.lockedMhz}M", 0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt())
@@ -1425,6 +1476,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 GpuPillStyle("GPU: …", 0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
             snap.status == RootGpuClockLocker.Status.DENIED ->
                 GpuPillStyle("GPU: NO-SU", 0xCC451A1A.toInt(), 0xFFF87171.toInt(), 0xFFFECACA.toInt())
+            snap.status == RootGpuClockLocker.Status.OFF ->
+                GpuPillStyle("GPU: SCAN", 0xCC1E293B.toInt(), 0xFF38BDF8.toInt(), 0xFFBAE6FD.toInt())
             else ->
                 GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF475569.toInt(), 0xFF94A3B8.toInt())
         }
@@ -1646,6 +1699,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
             processor.reloadFocusIntrinsicsModel()
+            stereoRig = stereoRig?.withCalibratedUwIntrinsics(filesDir)
+            processor.stereoRig = stereoRig
         }
         b.liveMeshView.onResume()
         b.fusionPreviewView.onResume()
@@ -1655,16 +1710,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         vio?.applyZuptConfig(zuptCfg)
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
-        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
-        if (prefGpuLock != gpuMaxLockEnabled) {
-            gpuMaxLockEnabled = prefGpuLock
-            if (!gpuMaxLockEnabled) gpuClockLocker.release(shutdown = false)
-        }
-        if (gpuMaxLockEnabled) {
-            gpuClockLocker.acquire()
-        } else {
-            syncGpuClockButtonUi()
-        }
+        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
+        gpuMaxLockEnabled = prefGpuLock
+        syncGpuClockLock()
         applyCleanChromeVisibility()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
@@ -1715,7 +1763,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             it.onStillFailed()
         }
         preScanVioActive = false
-        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         clearPreScanPhotos(deleteFiles = true)
         clearActiveSplatCapturePipeline()
@@ -1805,9 +1852,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.overlay.onTrackRoiLiveChanged = null
         b.overlay.onTrackRoiCommit = null
         VioRunner.clearNativeUserTrackRoi()
+        baselineJumpDialog?.dismiss()
+        baselineJumpDialog = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
         processor.vioRebootListener = null
+        processor.baselineJumpListener = null
         processor.liveLaserAfListener = null
         processor.boxAfListener = null
         processor.focusSweepListener = null
@@ -1835,9 +1885,32 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     ) {
         val wantLoop = st.vioLoopClosure &&
             (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF)
+        v?.setTargetVioHz(st.vioTargetHz)
         v?.setLoopClosureEnabled(wantLoop)
         v?.applyImuAndLaserTrust(st)
         v?.setGpuLaserOffload(st.laserGpuAccel)
+    }
+
+    private fun computeCalibFilesStamp(): Long {
+        val vioDir = File(filesDir, "openvins-config")
+        var h = 1125899906842597L
+        val files = arrayOf(
+            File(filesDir, "live_intrinsics.json"),
+            File(filesDir, "live_intrinsics_uw.json"),
+            File(filesDir, "stereo_extrinsics.json"),
+            File(filesDir, RigCalibrationWriter.IMU_BIAS_PRIOR_FILE),
+            File(vioDir, "kalibr_imucam_chain_stereo.yaml"),
+            File(vioDir, "kalibr_imucam_chain.yaml"),
+            File(vioDir, "kalibr_imucam_chain_uw.yaml"),
+            File(vioDir, "kalibr_imu_chain.yaml"),
+        )
+        for (f in files) {
+            val mt = if (f.isFile) f.lastModified() else 0L
+            val len = if (f.isFile) f.length() else 0L
+            h = (h * 31L) xor mt
+            h = (h * 31L) xor len
+        }
+        return h
     }
 
     /** Start the marker-free pose source on the processing thread (also registers IMU there). */
@@ -1853,6 +1926,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     uwCameraId = rig.uwPhysicalId,
                     pairKey = rig.pairKey,
                     factoryBaselineMeters = rig.factoryBaselineMeters,
+                    userBaselineOverrideMm = rig.userBaselineOverrideMm,
                 )
             }
         } else null
@@ -1861,12 +1935,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val wantWideCrop = camera.wideStreamCrop
         val wantUwCrop = camera.uwStreamCrop
         val wantLogicalSync = camera.logicalHardwareSyncActive
+        val wantCalibStamp = computeCalibFilesStamp()
         val existing = vio
         if (existing != null && !existing.released &&
+            vioCalibStamp == wantCalibStamp &&
             ((existing.stereoVioCamera != null) == (wantUwCam != null)) &&
             (existing.stereoVioCamera?.uwCameraId == wantUwCam?.uwCameraId) &&
             (existing.stereoVioCamera?.pairKey == wantUwCam?.pairKey) &&
+            (kotlin.math.abs((existing.stereoVioCamera?.factoryBaselineMeters ?: 0.0) - (wantUwCam?.factoryBaselineMeters ?: 0.0)) < 1e-6) &&
             (existing.stereoSuperVinsRig?.pairKey == wantStereoVio?.pairKey) &&
+            (kotlin.math.abs((existing.stereoSuperVinsRig?.protectedBaselineMeters ?: 0.0) - (wantStereoVio?.protectedBaselineMeters ?: 0.0)) < 1e-6) &&
             (existing.stereoPyrW == wantPyrW) &&
             VioRunner.cropsEquivalent(existing.wideStreamCrop, wantWideCrop) &&
             VioRunner.cropsEquivalent(existing.uwStreamCrop, wantUwCrop) &&
@@ -1896,6 +1974,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             val cur = vio
             if (cur != null && !cur.released &&
+                vioCalibStamp == wantCalibStamp &&
                 ((cur.stereoVioCamera != null) == (wantUwCam != null)) &&
                 (cur.stereoVioCamera?.uwCameraId == wantUwCam?.uwCameraId) &&
                 (cur.stereoVioCamera?.pairKey == wantUwCam?.pairKey) &&
@@ -1925,6 +2004,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     uwStreamCrop = wantUwCrop,
                     logicalHardwareSync = wantLogicalSync,
                 )
+                v.setTargetVioHz(st.vioTargetHz)
                 v.setGpuLaserOffload(st.laserGpuAccel)
                 // Temporarily unpin es-proc from BIG_LASER {cpu3,4} during VIO startup so TFLite/QNN/
                 // XNNPACK worker pools spawned during model init do not inherit the laser core mask.
@@ -1942,6 +2022,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
                 v.applyZuptConfig(ZuptCalibration.load(filesDir))
                 syncVioLoopClosureForTagMode(v, st)
+                vioCalibStamp = wantCalibStamp
                 vio = v
                 processor.vio = v
                 b.overlay.vio = v
@@ -2420,8 +2501,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile private var lastTrackRoiWideNorm: FloatArray? = null
     @Volatile private var vioPointsOverlayEnabled: Boolean = false
     @Volatile private var preScanVioActive: Boolean = false
-    @Volatile private var preScanBaLocking: Boolean = false
-    @Volatile private var preScanBaLockAttemptedForPass: Boolean = false
     private var lastVioPtsUiEnabled: Boolean? = null
     private var lastPreScanUiStyleKey: String = ""
 
@@ -2477,7 +2556,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private fun initUsbLaserSwitchUi() {
         b.usbLaserButton.setOnClickListener {
-            usbLaserSwitch?.toggle()
+            onLaserSwitchTapped()
         }
         b.usbLaserButton.setOnLongClickListener {
             val cur = settings?.usbLaserAutoPauseSearch
@@ -2495,6 +2574,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val sw = UsbLaserSwitch(applicationContext) { st, detail ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && ::b.isInitialized) {
+                    if (st == UsbLaserSwitch.State.ON && !laserEnabled()) {
+                        prefs().edit().putBoolean("laser_enabled", true).apply()
+                        applySettingsLive()
+                        updateLiveMeshButtons()
+                        renderButtons()
+                    }
                     updateUsbLaserButton(st, detail)
                     if (::processor.isInitialized && ::camera.isInitialized && settings != null && cameraStarted) {
                         syncSplatCameraMode()
@@ -2509,13 +2594,35 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         sw.register()
     }
 
-    private fun updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
-        val btn = b.usbLaserButton
-        if (st == UsbLaserSwitch.State.DISCONNECTED) {
-            btn.visibility = View.GONE
-            b.cleanUsbLaserPill.visibility = View.GONE
+    /**
+     * Toggles physical USB Arduino laser power when attached, or toggles software `laser_enabled`
+     * ON/OFF directly when running without a USB switch so GPU/CPU laser search can always be shut off.
+     */
+    private fun onLaserSwitchTapped() {
+        val sw = usbLaserSwitch
+        if (sw != null && (sw.currentState != UsbLaserSwitch.State.DISCONNECTED || sw.hasSupportedUsbDevice())) {
+            sw.toggle()
             return
         }
+        val next = !laserEnabled()
+        prefs().edit().putBoolean("laser_enabled", next).apply()
+        applySettingsLive()
+        updateLiveMeshButtons()
+        renderButtons()
+        syncLaserSwitchUi()
+        val msg = if (next) "Laser detection: ON" else "Laser detection: OFF"
+        status(msg)
+        showToast(msg, Toast.LENGTH_SHORT)
+    }
+
+    private fun syncLaserSwitchUi() {
+        if (!::b.isInitialized) return
+        updateUsbLaserButton(usbLaserSwitch?.currentState ?: UsbLaserSwitch.State.DISCONNECTED, "")
+    }
+
+    private fun updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
+        val btn = b.usbLaserButton
+        val softOn = laserEnabled()
         btn.visibility = View.VISIBLE
         b.cleanUsbLaserPill.visibility = View.VISIBLE
         val dp = resources.displayMetrics.density
@@ -2539,7 +2646,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     setColor(0xCC78350F.toInt())
                     setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFFFACC15.toInt())
                 }
-                UsbLaserSwitch.State.DISCONNECTED -> Unit
+                UsbLaserSwitch.State.DISCONNECTED -> {
+                    if (softOn) {
+                        setColor(0xCC064E3B.toInt())
+                        setStroke((1.3f * dp).toInt().coerceAtLeast(1), 0xFF34D399.toInt())
+                    } else {
+                        setColor(0xCC1E293B.toInt())
+                        setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF64748B.toInt())
+                    }
+                }
             }
         }
         btn.background = bg
@@ -2548,14 +2663,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             UsbLaserSwitch.State.OFF -> "LASER: OFF"
             UsbLaserSwitch.State.CONNECTING -> "LASER: …"
             UsbLaserSwitch.State.NEEDS_PERMISSION -> "LASER: USB"
-            UsbLaserSwitch.State.DISCONNECTED -> "LASER: OFF"
+            UsbLaserSwitch.State.DISCONNECTED -> if (softOn) "LASER: ON" else "LASER: OFF"
         }
         b.cleanUsbLaserPill.text = when (st) {
             UsbLaserSwitch.State.ON -> "⚡ Laser ON"
             UsbLaserSwitch.State.OFF -> "⚡ Laser OFF"
             UsbLaserSwitch.State.CONNECTING -> "⚡ Laser…"
             UsbLaserSwitch.State.NEEDS_PERMISSION -> "⚡ USB"
-            UsbLaserSwitch.State.DISCONNECTED -> ""
+            UsbLaserSwitch.State.DISCONNECTED -> if (softOn) "Laser ON" else "Laser OFF"
         }
         b.cleanUsbLaserPill.background = android.graphics.drawable.GradientDrawable().apply {
             shape = android.graphics.drawable.GradientDrawable.RECTANGLE
@@ -2577,7 +2692,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     setColor(0xCC78350F.toInt())
                     setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0xFFFACC15.toInt())
                 }
-                UsbLaserSwitch.State.DISCONNECTED -> Unit
+                UsbLaserSwitch.State.DISCONNECTED -> {
+                    if (softOn) {
+                        setColor(0xCC064E3B.toInt())
+                        setStroke((1.2f * dp).toInt().coerceAtLeast(1), 0xFF34D399.toInt())
+                    } else {
+                        setColor(0xA6111622.toInt())
+                        setStroke((1.0f * dp).toInt().coerceAtLeast(1), 0x2EFFFFFF)
+                    }
+                }
             }
         }
         b.cleanUsbLaserPill.setTextColor(
@@ -2586,7 +2709,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 UsbLaserSwitch.State.OFF -> 0xFF94A3B8.toInt()
                 UsbLaserSwitch.State.CONNECTING -> 0xFFE0F2FE.toInt()
                 UsbLaserSwitch.State.NEEDS_PERMISSION -> 0xFFFEF08A.toInt()
-                UsbLaserSwitch.State.DISCONNECTED -> 0xFF94A3B8.toInt()
+                UsbLaserSwitch.State.DISCONNECTED -> if (softOn) 0xFFA7F3D0.toInt() else 0xFF94A3B8.toInt()
             },
         )
         btn.setTextColor(
@@ -2595,7 +2718,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 UsbLaserSwitch.State.OFF -> 0xFFCBD5E1.toInt()
                 UsbLaserSwitch.State.CONNECTING -> 0xFFE0F2FE.toInt()
                 UsbLaserSwitch.State.NEEDS_PERMISSION -> 0xFFFEF08A.toInt()
-                UsbLaserSwitch.State.DISCONNECTED -> 0xFFCBD5E1.toInt()
+                UsbLaserSwitch.State.DISCONNECTED -> if (softOn) 0xFFA7F3D0.toInt() else 0xFFCBD5E1.toInt()
             },
         )
         if (detail.isNotEmpty() && st == UsbLaserSwitch.State.NEEDS_PERMISSION && detail.contains("denied", ignoreCase = true)) {
@@ -2798,6 +2921,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.showVioMemoryPoints = vioPointsOverlayEnabled
         b.overlay.showVioMemoryPoints = vioPointsOverlayEnabled
         processor.preScanVioActive = preScanEffective
+        syncGpuClockLock()
 
         val dp = resources.displayMetrics.density
         if (lastVioPtsUiEnabled != vioPointsOverlayEnabled) {
@@ -2836,7 +2960,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val onCleanSplatIdle = !pro && !expert && wizard.step == Step.SPLAT &&
             splatSession == null && !liveMeshOn
         val onCleanCalibIdle = !pro && !expert && readiness.isCalibStep(wizard.step) &&
-            !fullRigCalibActive && !focusCurveActive && !calibActive && !planeActive && !liveMeshOn
+            !fullRigCalibActive && !focusCurveActive && !calibActive && !planeActive && !planeRefitMarksRequested && !liveMeshOn
         if (!pro) {
             b.cleanContextRow.visibility = if (onCleanScanIdle || onCleanSplatIdle || onCleanCalibIdle) View.VISIBLE else View.GONE
             b.cleanSplatInfoPill.visibility = if (onCleanSplatIdle) View.VISIBLE else View.GONE
@@ -2853,16 +2977,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val photoBadge = if (prePhotos > 0) " · ${prePhotos}p" else ""
         if (pro) {
             val (styleKey, label, fillCol, strokeCol, txtCol) = when {
-                preScanBaLocking -> Quintuple("balock_busy", "LOCKING…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
                 vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
                 v != null && !v.released && v.tracking && !v.initialized ->
                     Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
-                v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
-                    Quintuple("ba_locked", "LOCKED ${v.localMapLandmarks}$photoBadge", 0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt())
-                v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
-                    Quintuple("ready_lock", "LOCK ${v.localMapLandmarks}$photoBadge", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
                 v != null && !v.released && v.tracking && v.initialized ->
-                    Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+                    Quintuple("orbit", "PRE ${v.loopAnchorCount}KF$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
                 else ->
                     Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
             }
@@ -2878,7 +2997,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             b.preScanVioButton.setIfChanged(label)
         } else if (onCleanScanIdle) {
-            val mappingActive = preScanBaLocking || vioStarting ||
+            val mappingActive = vioStarting ||
                 (v != null && !v.released && v.tracking)
             if (!mappingActive) {
                 b.cleanSubModeToggle.visibility = View.VISIBLE
@@ -2899,33 +3018,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 b.cleanMappingStatusPill.visibility = View.VISIBLE
                 val hdPart = if (prePhotos > 0) " · $prePhotos HD" else ""
                 val style = when {
-                    preScanBaLocking -> PreScanStripStyle(
-                        "balock_busy", "Locking 3D map (BA)…", "Wait…",
-                        0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
-                        0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
-                    )
                     vioStarting -> PreScanStripStyle(
                         "starting", "Starting VIO…", "Wait…",
                         0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
                         0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
                     )
                     v != null && !v.released && v.tracking && !v.initialized -> PreScanStripStyle(
-                        "init", "Mapping (laser OFF): move gently", "Manage",
+                        "init", "Pre-Scan (laser OFF): move gently", "Manage",
                         0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
                         0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
                     )
-                    v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked -> PreScanStripStyle(
-                        "ba_locked", "✓ 3D Map Locked · ${v.localMapLandmarks} pts$hdPart", "Manage",
-                        0xCC064E3B.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt(),
-                        0xCC065F46.toInt(), 0xFF34D399.toInt(), 0xFFECFDF5.toInt(),
-                    )
-                    v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 -> PreScanStripStyle(
-                        "ready_lock", "Mapping · ${v.loopAnchorCount} KFs$hdPart", "Lock Map",
-                        0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
-                        0xFFF59E0B.toInt(), 0xFFFDE68A.toInt(), 0xFF0B0D12.toInt(),
-                    )
                     else -> PreScanStripStyle(
-                        "orbit", "Mapping · ${v?.loopAnchorCount ?: 0}/6 KFs$hdPart", "Manage",
+                        "orbit", "Pre-Scan · ${v?.loopAnchorCount ?: 0} KFs$hdPart", "Manage",
                         0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
                         0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
                     )
@@ -3018,7 +3122,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             if (resetDomeToAnchor) {
                 processor.targetTracker.anchor?.let { a -> existing.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
             }
-            if (existing.paused && vio?.localMapBaLocked != true) {
+            if (existing.paused) {
                 existing.paused = false
                 preScanPhotoStartMs = android.os.SystemClock.elapsedRealtime()
             }
@@ -3125,7 +3229,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun clearVioMemoryForPreScan() {
-        preScanBaLockAttemptedForPass = false
         vio?.resetLoopMap()
         processor.vioMemoryOverlay.clear()
         clearPreScanPhotos(deleteFiles = true)
@@ -3133,71 +3236,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             startPreScanPhotoCapture()
         }
         syncVioPointsAndPreScanUi()
-        Toast.makeText(this, "VIO point memory & pre-scan photos cleared — ready for fresh orbit", Toast.LENGTH_SHORT).show()
-    }
-
-    /**
-     * Runs LighterGlue + 6-DoF Global RaCo-C Bundle Adjustment on the pre-scan keyframes off the UI
-     * thread (~0.4-0.9 s) and installs the globally consistent 3D object landmarks & fixed pre-scan
-     * anchors straight into live VIO before laser scanning starts.
-     */
-    private fun runPreScanBaLockAsync(onDone: ((VioRunner.PreScanBaLockResult?) -> Unit)? = null) {
-        val v = vio
-        if (preScanBaLocking || v == null || v.released || !v.tracking || !v.initialized) {
-            onDone?.invoke(null)
-            return
-        }
-        preScanBaLocking = true
-        preScanBaLockAttemptedForPass = true
-        banner("LOCKING 3D OBJECT MAP\nRunning LighterGlue + 6-DoF Global BA…")
-        status("Locking pre-scan 3D map with LighterGlue + Global BA…")
-        syncVioPointsAndPreScanUi()
-        Thread({
-            val res = runCatching { v.lockPreScanMapWithGlobalBa() }.getOrNull()
-            runOnUiThread {
-                preScanBaLocking = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                banner(null)
-                if (res != null && res.accepted) {
-                    preScanPhotoSession?.paused = true
-                    if (splatSession == null) b.overlay.splatDomeGuide = null
-                    val photoCount = preScanPhotoSession?.savedCount ?: 0
-                    val photoTag = if (photoCount > 0) " · $photoCount HD photos" else ""
-                    val msg = "3D map BA-locked (${res.installedPoints} zero-drift pts$photoTag)"
-                    Log.i(TAG, "$msg :: ${res.summary ?: res.jsonReport ?: ""}")
-                    status(msg)
-                    if (onDone == null) {
-                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    // Strict no-fallback policy: if Pre-Scan Global BA fails or is rejected,
-                    // do nothing (never silently proceed on an un-locked / degraded map).
-                    preScanBaLockAttemptedForPass = false
-                    val detail = res?.summary?.takeIf { it.isNotBlank() }
-                        ?: res?.jsonReport?.let { Regex("\"reason\"\\s*:\\s*\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1) }
-                        ?: "insufficient multi-view overlap"
-                    Log.w(TAG, "Pre-scan Global BA FAILED ($detail) :: ${res?.jsonReport ?: "null"} — no lock applied")
-                    status("Pre-Scan BA Lock failed ($detail) — orbit more angles and retry LOCK")
-                    Toast.makeText(
-                        this,
-                        "Pre-Scan BA Lock failed ($detail) — no lock applied. Orbit more angles and retry LOCK.",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                }
-                syncVioPointsAndPreScanUi()
-                renderWizard()
-                onDone?.invoke(res)
-            }
-        }, "prescan-ba-lock").start()
+        Toast.makeText(this, "VIO keyframes & pre-scan photos cleared — ready for fresh orbit", Toast.LENGTH_SHORT).show()
     }
 
     private fun onPreScanVioButtonClick() {
-        if (vioStarting || preScanBaLocking) return
+        if (vioStarting) return
         val cur = vio
         if (cur != null && !cur.released && cur.tracking) {
-            // If VIO is already tracking (e.g. started by framing the 3D Scan Box) but Pre-Scan
-            // photo capture wasn't active yet, enter Pre-Scan mode first so clean HD photos capture!
-            if (!preScanVioActive && !cur.localMapBaLocked) {
+            if (!preScanVioActive) {
                 preScanVioActive = true
                 if (!vioPointsOverlayEnabled) {
                     vioPointsOverlayEnabled = true
@@ -3209,27 +3255,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 renderWizard()
                 Toast.makeText(
                     this,
-                    "Pre-Scan active — laser OFF, orbit for HD photos & VIO points, then tap LOCK",
+                    "Pre-Scan active — laser OFF, orbit for HD photos, then tap Start Scan",
                     Toast.LENGTH_SHORT,
                 ).show()
-                return
-            }
-            // 1-tap immediate Global BA Lock whenever the button displays amber "LOCK <pts>".
-            // Long-press the button (or tap LOCKED / ORBIT) anytime for Clear memory / Stop VIO.
-            if (cur.initialized && !cur.localMapBaLocked && cur.loopAnchorCount >= 6) {
-                preScanVioActive = true
-                if (!vioPointsOverlayEnabled) {
-                    vioPointsOverlayEnabled = true
-                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
-                }
-                runPreScanBaLockAsync(onDone = null)
                 return
             }
             showPreScanVioDialog()
             return
         }
         preScanVioActive = true
-        preScanBaLockAttemptedForPass = false
         pendingScanStart = false
         if (!vioPointsOverlayEnabled) {
             vioPointsOverlayEnabled = true
@@ -3269,17 +3303,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         Toast.makeText(
             this,
-            "Pre-scan started (laser OFF) — orbit object to map 3D points & capture clean photos, then tap LOCK or Start Fusion",
+            "Pre-scan started (laser OFF) — orbit object for clean HD photos, then tap Start Scan",
             Toast.LENGTH_SHORT,
         ).show()
     }
 
     private fun showPreScanVioDialog() {
-        if (vioStarting || preScanBaLocking) return
+        if (vioStarting) return
         val cur = vio ?: return
         if (cur.released || !cur.tracking) return
-        val total = cur.localMapLandmarks
-        val frozen = cur.localMapFrozen
         val kfs = cur.loopAnchorCount
         val loops = cur.loopClosureCount
         val prePhotos = preScanPhotoSession?.savedCount ?: 0
@@ -3320,7 +3352,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         hdr.addView(TextView(this).apply {
-            text = if (cur.localMapBaLocked) "3D Map BA-Locked" else "Pre-Scan 3D Mapping"
+            text = "Pre-Scan HD Photos"
             textSize = 16.5f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -3340,22 +3372,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Stats card
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(0xFF161B27.toInt(), if (cur.localMapBaLocked) 0x5534D399 else 0x1EFFFFFF, r = 14f)
+            background = rounded(0xFF161B27.toInt(), 0x1EFFFFFF, r = 14f)
             setPadding(px(14f), px(12f), px(14f), px(12f))
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = px(14f)
             }
         }
-        val baTag = if (cur.localMapBaLocked) "✓ Globally BA-locked (zero-drift 3D jig)\n" else ""
         val phTag = if (prePhotos > 0) " · $prePhotos HD photos" else ""
         card.addView(TextView(this).apply {
-            text = "$baTag$total pts ($frozen mem · $kfs KFs · $loops loops$phTag)"
+            text = "$kfs KFs · $loops loops$phTag"
             textSize = 13.5f
             setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(if (cur.localMapBaLocked) 0xFF6EE7B7.toInt() else Color.WHITE)
+            setTextColor(Color.WHITE)
         })
         card.addView(TextView(this).apply {
-            text = "Laser stays OFF while mapping for clean photos & tracking. Tap Start Scan when ready to sweep."
+            text = "Laser stays OFF for clean HD photos. Tap Start Scan when ready to sweep with the laser."
             textSize = 12f
             setTextColor(0xFF94A3B8.toInt())
             setPadding(0, px(5f), 0, 0)
@@ -3381,28 +3412,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
 
-        if (!cur.localMapBaLocked && cur.initialized && kfs >= 6) {
-            sheet.addView(sheetBtn("Lock 3D Map (Global BA)", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
-                preScanVioActive = true
-                if (!vioPointsOverlayEnabled) {
-                    vioPointsOverlayEnabled = true
-                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
-                }
-                runPreScanBaLockAsync(onDone = null)
-            })
-        } else {
-            sheet.addView(sheetBtn("Keep Mapping", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
-                preScanVioActive = true
-                if (!vioPointsOverlayEnabled) {
-                    vioPointsOverlayEnabled = true
-                    trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
-                }
-                if (!cur.localMapBaLocked) ensurePreScanPhotoCaptureActive()
-                syncSplatCameraMode()
-                syncVioPointsAndPreScanUi()
-                renderWizard()
-            })
-        }
+        sheet.addView(sheetBtn("Keep Capturing Photos", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
+            preScanVioActive = true
+            ensurePreScanPhotoCaptureActive()
+            syncSplatCameraMode()
+            syncVioPointsAndPreScanUi()
+            renderWizard()
+        })
 
         val secondaryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3410,7 +3426,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 topMargin = px(8f)
             }
         }
-        val clearBtn = sheetBtn(if (cur.localMapBaLocked) "Unlock & Clear" else "Clear Memory", 0x16FFFFFF, 0x22FFFFFF, 0xFFE2E8F0.toInt()) {
+        val clearBtn = sheetBtn("Clear Photos & KFs", 0x16FFFFFF, 0x22FFFFFF, 0xFFE2E8F0.toInt()) {
             preScanVioActive = true
             clearVioMemoryForPreScan()
             renderWizard()
@@ -3419,7 +3435,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         val stopBtn = sheetBtn("Stop VIO", 0x28F43F5E, 0x66F43F5E, 0xFFFDA4AF.toInt()) {
             preScanVioActive = false
-            preScanBaLockAttemptedForPass = false
             processor.preScanVioActive = false
             clearPreScanPhotos(deleteFiles = true)
             if (vio?.tracking == true) toggleVioTracking()
@@ -5490,9 +5505,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
-    /** Automatically starts & warms up SuperVINS VIO so board-free VIO-surface plane refitting has live 3D landmarks. */
-    private fun ensureVioTrackingForPlaneRefit() {
-        if (fullRigCalibActive || focusCurveActive || shouldKeepVioStopped() || vioStarting) return
+    /**
+     * Automatically starts & warms up SuperVINS VIO so board-free VIO-surface plane refitting has
+     * live 3D landmarks. Pass [forceRestart] = true when starting an explicit Refit Plane so any
+     * prior laser-pinned or drifted VIO session is completely torn down first.
+     */
+    private fun ensureVioTrackingForPlaneRefit(forceRestart: Boolean = false) {
+        if (fullRigCalibActive || focusCurveActive || shouldKeepVioStopped()) return
+        if (!forceRestart && vioStarting) return
+        if (forceRestart && (vio != null || vioStarting)) {
+            stopVioAfterFinishedScan()
+        }
         val cur = vio
         if (cur == null || cur.released) {
             ensureVio {
@@ -5512,6 +5535,184 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
             }
         }
+    }
+
+    /** Clears the auto-plane (backing up any prior GOOD plane) and forces a clean VIO restart for board-free refit. */
+    private fun startCleanBoardFreePlaneRefit() {
+        val st = settings ?: AppSettings.load(this)
+        val boardPlane = readBoardPlaneSummaryCached()
+        baselineJumpDialog?.dismiss()
+        baselineJumpDialog = null
+        planeRefitMarksRequested = true
+        processor.clearAutoLaserPlane(preservePriorGood = true)
+        processor.showPlaneRefitMarks = true
+        b.overlay.showPlaneRefitMarks = true
+        syncGpuClockLock()
+        ensureVioTrackingForPlaneRefit(forceRestart = true)
+        if (boardPlane != null && !st.stereoLaserDirect) {
+            AppSettings.saveStereoLaserDirect(this, forceAutoPlane = true)
+            applySettingsLive()
+        } else {
+            renderWizard()
+        }
+        Toast.makeText(
+            this,
+            "VIO restarted fresh — orbit any 3D object ≥60° across 3 angles, then tap Save Plane",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    /** Explicitly writes the calibrated board-free laser plane to disk, freezes it, and stops calibration VIO. */
+    private fun saveCurrentBoardFreeLaserPlane(showToast: Boolean = true): Boolean {
+        baselineJumpDialog?.dismiss()
+        baselineJumpDialog = null
+        val saved = processor.saveAndLockAutoLaserPlane()
+        if (saved == null) {
+            if (showToast) {
+                Toast.makeText(
+                    this,
+                    "No solved laser plane to save yet — orbit a 3D object across ≥3 angles first",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            return false
+        }
+        planeRefitMarksRequested = false
+        processor.showPlaneRefitMarks = false
+        b.overlay.showPlaneRefitMarks = false
+        vio?.resetLoopMap()
+        stopVioAfterFinishedScan()
+        syncSplatCameraMode()
+        renderWizard()
+        if (showToast) {
+            Toast.makeText(
+                this,
+                String.format(
+                    Locale.US,
+                    "✓ Laser plane saved (%.1f mm · ±%.2f mm · %s)",
+                    saved.baselineMm,
+                    saved.residualMadMm,
+                    saved.qualityGrade().label,
+                ),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        return true
+    }
+
+    /** Aborts board-free laser plane refit, restores the previously saved plane if any, and stops calibration VIO. */
+    private fun cancelBoardFreePlaneRefit(showToast: Boolean = true) {
+        baselineJumpDialog?.dismiss()
+        baselineJumpDialog = null
+        val restored = processor.cancelAutoLaserPlaneRefit()
+        planeRefitMarksRequested = false
+        processor.showPlaneRefitMarks = false
+        b.overlay.showPlaneRefitMarks = false
+        vio?.resetLoopMap()
+        stopVioAfterFinishedScan()
+        syncSplatCameraMode()
+        renderWizard()
+        if (showToast) {
+            val msg = if (restored != null) {
+                String.format(Locale.US, "Refit cancelled — restored saved %.1f mm plane", restored.baselineMm)
+            } else {
+                "Laser plane refit cancelled"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Prompts before leaving board-free calibration if a newly solved laser plane has not been saved yet. */
+    private fun confirmLeaveWithUnsavedPlane(onProceed: () -> Unit) {
+        val cand = processor.autoLaserPlane.lockedPlane
+        if (!processor.hasUnsavedAutoPlane || cand == null || cand.source == AutoLaserPlane.SOURCE_STEREO) {
+            onProceed()
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            onProceed()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Save Calibrated Laser Plane?")
+            .setMessage(
+                String.format(
+                    Locale.US,
+                    "You calibrated a new laser plane (%.1f mm · ±%.2f mm · %s) that hasn't been saved yet.",
+                    cand.baselineMm,
+                    cand.residualMadMm,
+                    cand.qualityGrade().label,
+                ),
+            )
+            .setPositiveButton("Save & Continue") { _, _ ->
+                saveCurrentBoardFreeLaserPlane(showToast = true)
+                onProceed()
+            }
+            .setNegativeButton("Discard") { _, _ ->
+                cancelBoardFreePlaneRefit(showToast = false)
+                onProceed()
+            }
+            .setNeutralButton("Stay", null)
+            .show()
+    }
+
+    /** Warns the user whenever a refitted board-free plane shifts >8% from the previous GOOD baseline. */
+    private fun showBaselineJumpWarningDialog(
+        jump: AutoLaserPlane.BaselineJumpWarning,
+        prior: AutoLaserPlane.PlaneModel,
+        candidate: AutoLaserPlane.PlaneModel,
+    ) {
+        if (isFinishing || isDestroyed) return
+        if (baselineJumpDialog?.isShowing == true) return
+        val msg = String.format(
+            Locale.US,
+            "New plane baseline %.1f mm shifted %+.1f%% from your previous GOOD plane (%.1f mm).\n\n" +
+                "Unless you physically moved the laser on the mount, this usually means VIO scale " +
+                "drifted during sweeping — which will shrink or stretch your scans.\n\n" +
+                "Fit diagnostics: MAD %.2f mm · Desk ±%.2f mm · Surf %.2f mm",
+            jump.newBaselineMm,
+            jump.relDeltaPct,
+            jump.previousBaselineMm,
+            candidate.residualMadMm,
+            if (candidate.deskMadMm.isFinite()) candidate.deskMadMm else 0.0,
+            if (candidate.surfaceMadMm.isFinite()) candidate.surfaceMadMm else 0.0,
+        )
+        baselineJumpDialog = AlertDialog.Builder(this)
+            .setTitle("⚠ Laser Baseline Shifted (${jump.shortTag()})")
+            .setMessage(msg)
+            .setCancelable(true)
+            .setPositiveButton("Refit Again") { _, _ ->
+                startCleanBoardFreePlaneRefit()
+            }
+            .setNeutralButton(String.format(Locale.US, "Restore %.1f mm", prior.baselineMm)) { _, _ ->
+                baselineJumpDialog = null
+                val restored = processor.restorePriorGoodAutoPlane()
+                planeRefitMarksRequested = false
+                processor.showPlaneRefitMarks = false
+                b.overlay.showPlaneRefitMarks = false
+                stopVioAfterFinishedScan()
+                renderWizard()
+                if (restored != null) {
+                    Toast.makeText(
+                        this,
+                        String.format(Locale.US, "Restored previous %.1f mm laser plane", restored.baselineMm),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            .setNegativeButton(String.format(Locale.US, "Save %.1f mm (Rig Moved)", jump.newBaselineMm)) { _, _ ->
+                processor.confirmBaselineJumpPlane()
+                saveCurrentBoardFreeLaserPlane(showToast = true)
+            }
+            .setOnCancelListener {
+                processor.dismissPendingBaselineJumpWarning()
+            }
+            .setOnDismissListener {
+                baselineJumpDialog = null
+                renderWizard()
+            }
+            .show()
+        renderWizard()
     }
 
     /** The warm-up IS the OpenVINS static initialisation: still -> move -> initialized = tracking. */
@@ -5549,6 +5750,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         warmupActive = true
         v.warmupDone = false
         if (!v.tracking) v.startTrackingSilent()
+        syncGpuClockLock()
         val warmupStartMs = nowEl
         var initLockedAtMs = if (v.initialized) {
             v.initializedAtMs.takeIf { it > 0L } ?: nowEl
@@ -6065,15 +6267,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         vioStartingWideCrop = null
         vioStartingUwCrop = null
         vioStartingLogicalSync = false
+        vioCalibStamp = -1L
         preScanVioActive = false
-        preScanBaLocking = false
-        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         processor.vioMemoryOverlay.clear()
         val v = vio ?: return
         vio = null
         processor.vio = null
         b.overlay.vio = null
+        syncGpuClockLock()
         processor.handler.post { v.release() }
     }
 
@@ -6083,6 +6285,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      */
     private fun freezeViewfinderForBackgroundWork(dir: File) {
         viewfinderFreeze.freezeFor(dir)
+        syncGpuClockLock()
         if (cameraStarted) {
             camera.close()
             cameraStarted = false
@@ -6121,12 +6324,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
                 preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                 filesDir = filesDir,
+                userBaselineOverrideMm = st.stereoBaselineOverrideMm,
             )?.withCalibratedUwIntrinsics(filesDir)
         } else null
         stereoRig = rig
         stereoStatusText = if (rig != null) "Stereo: ${rig.summary}" else ""
         processor.stereoRig = rig
         processor.updateTargetFps(st.targetFps)
+        b.fusionPreviewView.targetArFps = st.targetFps
         val suppressLaser = shouldSuppressLaser()
         processor.laserSuppressed = suppressLaser
         processor.laserGpuAccel = st.laserGpuAccel
@@ -6265,26 +6470,48 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private fun isSplatPhotoPass(): Boolean =
         !expert && wizard.step == Step.SPLAT
 
-    /** True when the USB Arduino laser switch is attached & OFF and auto-pause laser search is enabled. */
-    private fun isLaserAutoPausedByUsbSwitch(): Boolean {
-        val autoPause = settings?.usbLaserAutoPauseSearch
-            ?: prefs().getBoolean("usb_laser_auto_pause_search", true)
-        return UsbLaserSwitch.shouldAutoPauseLaserSearch(autoPause, usbLaserSwitch?.currentState)
-    }
-
     /**
-     * Suppresses laser detection + QNN GPU CNN during Splat-Only, Pre-Scan photo/map orbit,
-     * ChArUco camera intrinsics calibration, frozen viewfinder, or while the connected USB laser
-     * switch is OFF with auto-pause enabled (saving ~30+ ms/frame without affecting Plane calib when ON).
+     * Suppresses laser detection + GPU/CPU laser pass when software `laser_enabled` is OFF, during
+     * Splat-Only, Pre-Scan photo/map orbit, ChArUco camera intrinsics calibration, frozen viewfinder,
+     * or while a connected USB laser switch is OFF with auto-pause enabled.
      */
     private fun shouldSuppressLaser(): Boolean =
-        isSplatPhotoPass() || preScanVioActive || focusCurveActive || calibActive || fullRigCalibActive ||
-            viewfinderFreeze.isFrozen || isLaserAutoPausedByUsbSwitch()
+        UsbLaserSwitch.shouldSuppressLaserDetection(
+            laserEnabled = laserEnabled(),
+            autoPauseUsbSearch = settings?.usbLaserAutoPauseSearch
+                ?: prefs().getBoolean("usb_laser_auto_pause_search", true),
+            usbState = usbLaserSwitch?.currentState,
+        ) || isSplatPhotoPass() || preScanVioActive || focusCurveActive ||
+            calibActive || fullRigCalibActive || viewfinderFreeze.isFrozen
 
     /** Settings changed here (focus lock, board, laser): reload them and hand them on. */
     private fun applySettingsLive() {
         val st = AppSettings.load(this)
         settings = st
+        stereoRig?.let { curRig ->
+            if (kotlin.math.abs(curRig.userBaselineOverrideMm - st.stereoBaselineOverrideMm) > 1e-4) {
+                val refreshed = curRig.copy(
+                    userBaselineOverrideMm = st.stereoBaselineOverrideMm,
+                ).let { r ->
+                    val pB = r.protectedBaselineMeters
+                    val base = if (pB >= 0.003) {
+                        val pinned = StereoCameraRig.pinTransformBaseline(r.tWideFromUw, pB)
+                        r.copy(
+                            tWideFromUw = pinned,
+                            tUwFromWide = StereoCameraRig.invertSe3(pinned),
+                            baselineMeters = pB,
+                        )
+                    } else r
+                    base.withCalibratedUwIntrinsics(filesDir)
+                }
+                stereoRig = refreshed
+                stereoStatusText = "Stereo: ${refreshed.summary}"
+                processor.stereoRig = refreshed
+                if (vio != null) {
+                    stopVioAfterFinishedScan()
+                }
+            }
+        }
         val suppressLaser = shouldSuppressLaser()
         if (::tagTracker.isInitialized) {
             tagTracker.setTagSizeMm(st.tagSizeMm)
@@ -6303,18 +6530,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.pauseWideVioInBoxEnabled = st.pauseWideVioInBox
         syncFocusModeToPipeline(st)
         processor.updateTargetFps(st.targetFps)
+        b.fusionPreviewView.targetArFps = st.targetFps
         syncRangeSettings()
         camera.applySettings(st)
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
         splatLaserSuppressed = suppressLaser
         syncLaserStraightnessOverlay()
-        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, false)
-        if (prefGpuLock != gpuMaxLockEnabled) {
-            gpuMaxLockEnabled = prefGpuLock
-            if (gpuMaxLockEnabled) gpuClockLocker.acquire() else gpuClockLocker.release(shutdown = false)
-            syncGpuClockButtonUi()
-        }
+        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
+        gpuMaxLockEnabled = prefGpuLock
+        syncGpuClockLock()
         applyCleanChromeVisibility()
+        syncLaserSwitchUi()
     }
 
     private fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
@@ -6663,15 +6889,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (rig != null) {
             val vioSrc = if (vio?.stereoVioCamera != null) "UW-120°" else "Wide"
             sb.append("\nstereo: %.1fmm  UW=%d  VIO=%s  ZUPT=%s".format(Locale.US, rig.baselineMm, processor.uwDeliveredFrames, vioSrc, zuptTag))
-            vio?.let { v ->
-                if (v.localMapLandmarks > 0) {
-                    if (v.localMapActiveInliers > 0) {
-                        sb.append("  mem=%d(↻%d)".format(Locale.US, v.localMapLandmarks, v.localMapActiveInliers))
-                    } else {
-                        sb.append("  mem=%d".format(Locale.US, v.localMapLandmarks))
-                    }
-                }
-            }
             processor.lastStereoLaser?.let { sl ->
                 sb.append("  slaser=%d/%d (%.1fms)".format(Locale.US, sl.pointCount, sl.attemptedCount, sl.syncGapMs))
                 if (sl.planeDeltaMedianMm.isFinite()) {
@@ -6680,15 +6897,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         } else {
             sb.append("  ZUPT=%s".format(Locale.US, zuptTag))
-            vio?.let { v ->
-                if (v.localMapLandmarks > 0) {
-                    if (v.localMapActiveInliers > 0) {
-                        sb.append("  mem=%d(↻%d)".format(Locale.US, v.localMapLandmarks, v.localMapActiveInliers))
-                    } else {
-                        sb.append("  mem=%d".format(Locale.US, v.localMapLandmarks))
-                    }
-                }
-            }
         }
         val photoState = f(H.PHOTO_STATE).toInt()
         if (photoState != Photo.OFF) {
@@ -6725,8 +6933,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     anchors > 0 -> " LC:0(${anchors}VA)"
                     else -> " LC:0"
                 }
-                val ba = if (vNow.localMapBaLocked) " BA✓" else ""
-                "VIO OK$lc$ba"
+                val hzStr = if (vNow.measuredVisualHz >= 1.0) {
+                    " %.0fHz".format(Locale.US, vNow.measuredVisualHz)
+                } else if (vNow.targetVioHz > 30) {
+                    " ${vNow.targetVioHz}Hz"
+                } else {
+                    ""
+                }
+                "VIO$hzStr OK$lc"
             }
         }
         if (hudCompact) {
@@ -6899,8 +7113,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 preScanVioActive -> Quintuple(
                     "prescan",
-                    if (vio?.localMapBaLocked == true) "Map Locked" else "Mapping",
-                    if (vio?.localMapBaLocked == true) 0xFF34D399.toInt() else 0xFF38BDF8.toInt(),
+                    "Pre-Scan",
+                    0xFF38BDF8.toInt(),
                     0xA6111622.toInt(),
                     0x4438BDF8,
                 )
@@ -7584,7 +7798,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     private enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
 
-    private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("es-autobox", 2)
+                }
+            }
+            r.run()
+        }, "es-autobox").apply { isDaemon = true }
+    }
     @Volatile private var autoBoxStage: AutoBoxStage = AutoBoxStage.IDLE
     @Volatile private var autoBoxFastSamWarming: Boolean = false
     @Volatile private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
@@ -7597,6 +7820,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     private var scanBoxLocked: Boolean = false
     /** When true, displays VIO 3D landmarks & LighterGlue saved marks on preview while refitting the laser plane. */
     private var planeRefitMarksRequested: Boolean = false
+    private var baselineJumpDialog: AlertDialog? = null
     private var scanBoxBar: android.widget.HorizontalScrollView? = null
     private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
     private var scanBoxAutoBtn: TextView? = null
@@ -8317,7 +8541,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         preScanVioActive = false
         processor.preScanVioActive = false
-        preScanBaLockAttemptedForPass = false
         clearPreScanPhotos(deleteFiles = true)
         syncSplatCameraMode()
         AutoBoxMasker.resetInitCooldown()
@@ -8505,7 +8728,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                     scanBoxLocked = true
                                     if (!processor.recordingActive && tagTracker.mode != TagTracker.Mode.TAGS_ONLY) {
                                         preScanVioActive = true
-                                        preScanBaLockAttemptedForPass = false
                                         ensurePreScanPhotoCaptureActive(resetDomeToAnchor = true)
                                         syncSplatCameraMode()
                                     }
@@ -8581,7 +8803,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         scanBoxLocked = false
         preScanVioActive = false
         processor.preScanVioActive = false
-        preScanBaLockAttemptedForPass = false
         clearPreScanPhotos(deleteFiles = true)
         processor.pendingTargetTap = null
         processor.pendingBoxDepthNudgeM = 0.0
@@ -8915,12 +9136,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             Toast.makeText(this, "Finish or Discard the active capture first", Toast.LENGTH_SHORT).show()
             return
         }
+        if (s != wizard.step && readiness.isCalibStep(wizard.step) && !readiness.isCalibStep(s)) {
+            confirmLeaveWithUnsavedPlane { openStepConfirmed(s) }
+            return
+        }
+        openStepConfirmed(s)
+    }
+
+    private fun openStepConfirmed(s: Step) {
         val prevStep = wizard.step
         val rd = currentReadiness()
         if (!wizard.open(s, rd)) {
             Toast.makeText(this, getString(R.string.step_locked, getString(stepLabel(rd.firstOpen))), Toast.LENGTH_SHORT).show()
         }
         if (wizard.step != prevStep) {
+            if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
+                processor.cancelAutoLaserPlaneRefit()
+            }
             planeRefitMarksRequested = false
             // Always tear down VIO + any old-frame 3D box / pre-scan photos on every tab switch
             // so accumulated drift from a previous tab can never corrupt the next capture.
@@ -8930,7 +9162,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             if (preScanVioActive || preScanPhotoSession != null) {
                 preScanVioActive = false
-                preScanBaLockAttemptedForPass = false
                 processor.preScanVioActive = false
                 clearPreScanPhotos(deleteFiles = true)
             }
@@ -8984,10 +9215,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (wasPlaneCalibrating && !processor.stereoPlaneCalibrating &&
             photoDir == null && splatSession == null && !processor.targetTracker.isLocked
         ) {
-            // Leaving board-free laser calibration -> clear calibration-desk KFs & point memory
-            // so desk keyframes never bleed into the next object Pre-Scan BA Lock or Global BA.
+            // Leaving board-free laser calibration -> clear calibration-desk KFs
+            // so desk keyframes never bleed into the next object Global BA.
             preScanVioActive = false
-            preScanBaLockAttemptedForPass = false
             processor.preScanVioActive = false
             vio?.resetLoopMap()
             processor.vioMemoryOverlay.clear()
@@ -8996,16 +9226,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         if (!inBoardFree) planeRefitMarksRequested = false
         val apNow = processor.autoLaserPlane.lockedPlane
+        val hasSavedVioPlane = apNow != null && !processor.hasUnsavedAutoPlane &&
+            (apNow.source == AutoLaserPlane.SOURCE_VIO_SURFACE || apNow.source == AutoLaserPlane.SOURCE_VIO_ORBIT)
         val showRefitMarks = inBoardFree && stereoRig != null && st.stereoLaserEnabled &&
-            (planeRefitMarksRequested || apNow == null || apNow.source != AutoLaserPlane.SOURCE_VIO_SURFACE ||
-                apNow.qualityGrade() != AutoLaserPlane.QualityGrade.GOOD)
+            (planeRefitMarksRequested || !hasSavedVioPlane)
         processor.showPlaneRefitMarks = showRefitMarks
         b.overlay.showPlaneRefitMarks = showRefitMarks
+        syncGpuClockLock()
         b.overlay.showLaserAfCrosshair = !suppressLaser &&
             !(::liveMesh.isInitialized && liveMesh.active) &&
             st.focusMode == AppSettings.FocusMode.LIVE_LASER_AF
         syncLaserStraightnessOverlay()
-        if (planeRefitMarksRequested && showRefitMarks && !fullRigCalibActive && !focusCurveActive && !vioStarting && vio?.tracking != true && !warmupActive) {
+        if (showRefitMarks && !fullRigCalibActive && !focusCurveActive && !vioStarting && vio?.tracking != true && !warmupActive) {
             ensureVioTrackingForPlaneRefit()
         }
         val liveMeshNeedsBoard = ::liveMesh.isInitialized && liveMesh.active &&
@@ -9256,7 +9488,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         )
                         planeActive -> listOf(
                             Act(getString(R.string.act_pause)) { processor.command(Cmd.PLANE_STOP) },
-                            Act(getString(R.string.act_force), enabled = f(H.PLANE_LINES) >= 3f) {
+                            Act("Fit & Save", enabled = f(H.PLANE_LINES) >= 3f) {
                                 processor.command(Cmd.PLANE_FORCE)
                             },
                             Act("Board") { chooseBoardOrImport(kFocus) },
@@ -9340,6 +9572,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val ap = processor.autoLaserPlane.lockedPlane
                     val prog = processor.autoLaserPlane.lastProgress
                     val vioSurf = processor.vioSurfaceCalibrator.lastStatus
+                    val vioOrb = processor.vioOrbitCalibrator.lastStatus
                     val vioOv = processor.vioSurfaceCalibrator.lastOverlay
                     val laserPausedNow = processor.laserSuppressed
                     val vioNow = vio
@@ -9351,6 +9584,34 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val stereoLine = when {
                         !stereoOn ->
                             "○ Stereo rig OFF — enable Wide + Ultrawide in Settings, or switch to Board-Guided"
+                        ap != null && ap.source == AutoLaserPlane.SOURCE_VIO_ORBIT -> {
+                            val grade = ap.qualityGrade()
+                            val icon = when (grade) {
+                                AutoLaserPlane.QualityGrade.GOOD -> "✓"
+                                AutoLaserPlane.QualityGrade.FAIR -> "◐"
+                                AutoLaserPlane.QualityGrade.BAD -> "⚠"
+                            }
+                            val modeTag = when {
+                                vioOrb.baSolving -> "VIO-orbit · solving 6-DoF BA…"
+                                vioOrb.baPolished -> "VIO-orbit · 6-DoF BA"
+                                else -> "VIO-orbit"
+                            }
+                            val extras = buildString {
+                                append("Err ±%.2fmm".format(Locale.US, ap.residualMadMm))
+                                if (ap.azimuthSpanDeg.isFinite()) append(" · Az %.0f°".format(Locale.US, ap.azimuthSpanDeg))
+                                if (ap.activeBins > 0) append(" · ${ap.activeBins} angles")
+                                if (ap.framesAccepted > 0) append(" · ${ap.framesAccepted} fr")
+                                if (ap.deskMadMm.isFinite()) append(" · Desk ±%.2fmm".format(Locale.US, ap.deskMadMm))
+                                val weak = ap.weakReasons()
+                                if (weak.isNotEmpty() && grade != AutoLaserPlane.QualityGrade.GOOD) {
+                                    append(" · Fix: ${weak.take(2).joinToString(", ")}")
+                                }
+                            }
+                            val jumpWarnLine = processor.pendingBaselineJumpWarning?.let { "\n${it.message()}" } ?: ""
+                            "%s Laser Plane [%s · %s]: %.1f mm · Yaw %+.2f° · Roll %+.2f° · %s\n%s%s".format(
+                                Locale.US, icon, grade.label, modeTag, ap.baselineMm, ap.yawDeg, ap.rollDeg, vioCalibTag, extras, jumpWarnLine,
+                            )
+                        }
                         ap != null && ap.source == AutoLaserPlane.SOURCE_VIO_SURFACE -> {
                             val grade = ap.qualityGrade()
                             val icon = when (grade) {
@@ -9378,22 +9639,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                     append(" · Fix: ${weak.take(2).joinToString(", ")}")
                                 }
                             }
-                            "%s Laser Plane [%s]: %.1f mm · Yaw %+.2f° · Roll %+.2f° · %s\n%s".format(
-                                Locale.US, icon, grade.label, ap.baselineMm, ap.yawDeg, ap.rollDeg, vioCalibTag, extras,
+                            val jumpWarnLine = processor.pendingBaselineJumpWarning?.let { "\n${it.message()}" } ?: ""
+                            "%s Laser Plane [%s]: %.1f mm · Yaw %+.2f° · Roll %+.2f° · %s\n%s%s".format(
+                                Locale.US, icon, grade.label, ap.baselineMm, ap.yawDeg, ap.rollDeg, vioCalibTag, extras, jumpWarnLine,
                             )
                         }
-                        ap != null && ap.source == AutoLaserPlane.SOURCE_VIO_ORBIT -> {
-                            val grade = ap.qualityGrade()
-                            val icon = when (grade) {
-                                AutoLaserPlane.QualityGrade.GOOD -> "✓"
-                                AutoLaserPlane.QualityGrade.FAIR -> "◐"
-                                AutoLaserPlane.QualityGrade.BAD -> "⚠"
-                            }
-                            val hint = if (grade == AutoLaserPlane.QualityGrade.BAD) " — tap Refit Plane" else ""
-                            "%s Laser Plane [%s]: %.1f mm · Yaw %+.2f° · Roll %+.2f° (±%.1f mm · VIO-fit%s) · %s".format(
-                                Locale.US, icon, grade.label, ap.baselineMm, ap.yawDeg, ap.rollDeg, ap.residualMadMm, hint, vioCalibTag,
+                        ap != null && vioOrb.framesAccepted > 0 ->
+                            "◐ Stereo %.1f mm (Yaw %+.1f°) · VIO-Orbit %d/%d angles · %.0f°/%.0f° · %d fr%s · %s".format(
+                                Locale.US, ap.baselineMm, ap.yawDeg,
+                                vioOrb.sectorsPopulated, vioOrb.requiredSectors,
+                                vioOrb.azimuthSpanDeg, vioOrb.requiredSpanDeg,
+                                vioOrb.framesAccepted,
+                                if (vioOrb.solving) " · solving…" else "",
+                                vioCalibTag,
                             )
-                        }
                         ap != null && (vioSurf.totalPoints > 0 || vioSurf.surfaceDetected) ->
                             "◐ Stereo %.1f mm (Yaw %+.1f° · ±%.1f) · VIO-Surf %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s".format(
                                 Locale.US, ap.baselineMm, ap.yawDeg, ap.residualMadMm,
@@ -9401,26 +9660,45 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
                             )
                         ap != null ->
-                            "◐ Laser Plane [STEREO]: %.1f mm · Yaw %+.2f° · Roll %+.2f° (±%.1f mm) · %s — sweep flat desk/wall 15–45 cm & rotate ≥75°".format(
+                            "◐ Laser Plane [STEREO]: %.1f mm · Yaw %+.2f° · Roll %+.2f° (±%.1f mm) · %s — orbit any 3D object ≥60° to lock VIO-orbit".format(
                                 Locale.US, ap.baselineMm, ap.yawDeg, ap.rollDeg, ap.residualMadMm, vioCalibTag,
                             )
                         vioNow == null || !vioNow.initialized ->
-                            "○ VIO-Surface Plane: %s (move & tilt >10°, then sweep flat desk/wall 15–45 cm & rotate ≥75°)".format(vioCalibTag)
+                            "○ VIO-Orbit Plane: %s (move gently, then orbit any 3D object ≥60° across 3 angles)".format(vioCalibTag)
+                        vioOrb.baSolving ->
+                            "⏳ VIO-Orbit Plane: running 6-DoF Global BA on %d frames (%.0f°)… · %s".format(
+                                Locale.US, vioOrb.framesAccepted, vioOrb.azimuthSpanDeg, vioCalibTag,
+                            )
+                        vioOrb.framesAccepted > 0 ->
+                            "○ VIO-Orbit Plane: %d/%d angles · %.0f°/%.0f° · %d fr%s%s · %s".format(
+                                Locale.US,
+                                vioOrb.sectorsPopulated, vioOrb.requiredSectors,
+                                vioOrb.azimuthSpanDeg, vioOrb.requiredSpanDeg,
+                                vioOrb.framesAccepted,
+                                if (vioOrb.solving) " · solving…" else "",
+                                if (laserPausedNow) " · Laser OFF" else "",
+                                vioCalibTag,
+                            )
                         vioSurf.totalPoints > 0 || vioSurf.surfaceDetected ->
-                            "○ VIO-Surface Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s%s".format(
+                            "○ VIO-Orbit / Desk Plane: %d/%d bins · %.0f/%.0f mm · Az %.0f° · %d/%d pts · %s%s".format(
                                 Locale.US, vioSurf.activeBins, vioSurf.requiredBins, vioSurf.zSpanMm, vioSurf.requiredSpanMm,
                                 vioSurf.azimuthSpanDeg, vioSurf.totalPoints, vioSurf.requiredPoints, vioCalibTag,
                                 if (laserPausedNow) " · Laser OFF" else "",
                             )
                         vioOv?.surfaceDetected == true && laserPausedNow ->
-                            "○ VIO-Surface Plane: flat surface ready (turn laser ON to sweep) · %s".format(vioCalibTag)
+                            "○ VIO-Orbit Plane: turn laser ON and orbit any 3D object ≥60° · %s".format(vioCalibTag)
                         else ->
-                            "○ VIO-Surface Plane: aim at flat textured desk/wall%s · %s".format(
+                            "○ VIO-Orbit Plane: point laser at a 3D object (cube/box) & orbit ≥60°%s · %s".format(
                                 if (laserPausedNow) " (laser OFF)" else "",
                                 vioCalibTag,
                             )
                     }
                     val boardStale = r?.flag(H.PLANE_STALE) == true || (boardPlane != null && r != null && !r.flag(H.PLANE_OK))
+                    val saveStateTag = when {
+                        ap == null || ap.source == AutoLaserPlane.SOURCE_STEREO -> ""
+                        processor.hasUnsavedAutoPlane -> " · UNSAVED — tap Save Plane"
+                        else -> " · Saved ✓"
+                    }
                     val activePlaneLine = when {
                         st.stereoLaserDirect && ap != null -> {
                             val srcTag = when (ap.source) {
@@ -9428,17 +9706,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 AutoLaserPlane.SOURCE_VIO_ORBIT -> "VIO-fit"
                                 else -> "Stereo"
                             }
-                            "Active plane: $srcTag Auto-Plane (%.0f mm · Board Calib overridden)".format(Locale.US, ap.baselineMm)
+                            "Active plane: $srcTag Auto-Plane (%.1f mm%s)".format(Locale.US, ap.baselineMm, saveStateTag)
                         }
                         st.stereoLaserDirect ->
-                            "Active plane: VIO-Surface / Stereo Auto-Plane (waiting for lock…)"
+                            "Active plane: VIO-Orbit Auto-Plane (waiting for lock…)"
                         boardPlane != null && boardStale && ap != null -> {
                             val srcTag = when (ap.source) {
                                 AutoLaserPlane.SOURCE_VIO_SURFACE -> "VIO-surface"
                                 AutoLaserPlane.SOURCE_VIO_ORBIT -> "VIO-fit"
                                 else -> "Stereo"
                             }
-                            "Active plane: $srcTag Auto-Plane (%.0f mm · Board Calib STALE — recalibrate on Board tab)".format(Locale.US, ap.baselineMm)
+                            "Active plane: $srcTag Auto-Plane (%.1f mm%s · Board Calib STALE)".format(Locale.US, ap.baselineMm, saveStateTag)
                         }
                         boardPlane != null && boardStale ->
                             "Active plane: Board Calib STALE (camera K changed) — recalibrate on Board tab"
@@ -9452,54 +9730,80 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 AutoLaserPlane.SOURCE_VIO_ORBIT -> "VIO-fit"
                                 else -> "Stereo"
                             }
-                            "Active plane: $srcTag Auto-Plane (%.0f mm)".format(Locale.US, ap.baselineMm)
+                            "Active plane: $srcTag Auto-Plane (%.1f mm%s)".format(Locale.US, ap.baselineMm, saveStateTag)
                         }
                         else ->
-                            "Active plane: Sweeping flat textured surface to lock"
+                            "Active plane: Tap Refit Plane & orbit any 3D object ≥60°"
                     }
                     body = "$focusLine\n$stereoLine\n$activePlaneLine"
-                    acts = listOf(
-                        Act("Refit Plane", enabled = stereoOn) {
-                            planeRefitMarksRequested = true
-                            processor.clearAutoLaserPlane()
-                            processor.showPlaneRefitMarks = true
-                            b.overlay.showPlaneRefitMarks = true
-                            ensureVioTrackingForPlaneRefit()
-                            if (boardPlane != null && !st.stereoLaserDirect) {
-                                AppSettings.saveStereoLaserDirect(this, forceAutoPlane = true)
-                                applySettingsLive()
-                            } else {
-                                renderWizard()
-                            }
-                            Toast.makeText(this, "Laser plane cleared — sweep flat textured desk/wall 16–45 cm (VIO-surface)", Toast.LENGTH_SHORT).show()
-                        },
-                        if (st.focusMode == AppSettings.FocusMode.LOCKED) {
-                            Act("Use Laser AF") { applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF) }
-                        } else {
-                            Act("AF Curve") { promptStartFocusCurveCalibration() }
-                        },
-                        when {
-                            st.focusMode == AppSettings.FocusMode.LOCKED ->
-                                Act("AF Curve") { promptStartFocusCurveCalibration() }
-                            stereoOn && boardPlane != null ->
-                                Act(if (st.stereoLaserDirect) "Use Board" else "Use Stereo") {
-                                    AppSettings.saveStereoLaserDirect(this, forceAutoPlane = !st.stereoLaserDirect)
-                                    applySettingsLive()
+                    val hasSolvedVioPlane = ap != null && ap.source != AutoLaserPlane.SOURCE_STEREO
+                    val canSavePlane = hasSolvedVioPlane && !vioOrb.baSolving && !vioOrb.solving
+                    acts = if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
+                        listOf(
+                            Act("Save Plane", enabled = canSavePlane) {
+                                saveCurrentBoardFreeLaserPlane()
+                            },
+                            Act(
+                                if (vioOrb.baSolving) "Solving BA…" else "Solve BA",
+                                enabled = stereoOn && vioOrb.framesAccepted >= 20 && !vioOrb.baSolving && !vioOrb.solving,
+                            ) {
+                                if (!processor.triggerVioOrbitGlobalBaSolve()) {
+                                    Toast.makeText(this, "Need ≥20 orbit frames across ≥3 angles first", Toast.LENGTH_SHORT).show()
                                 }
-                            else ->
-                                Act("Range / Sweep") { showRangeDialog() }
-                        },
-                        when {
-                            st.focusMode == AppSettings.FocusMode.LOCKED || (stereoOn && boardPlane != null) ->
-                                Act("Range / Sweep") { showRangeDialog() }
-                            hasLaserD ->
-                                Act("Lock Focus") { applyStereoAutofocusAndLock() }
-                            d != null ->
-                                Act("Lock Focus") { lockFocus(d) }
-                            else ->
-                                Act("Lock Focus", enabled = false) {}
-                        },
-                    )
+                            },
+                            Act("Reset", enabled = stereoOn && !vioOrb.baSolving) {
+                                startCleanBoardFreePlaneRefit()
+                            },
+                            Act("Cancel") {
+                                cancelBoardFreePlaneRefit()
+                            },
+                        )
+                    } else if (hasSolvedVioPlane && processor.hasUnsavedAutoPlane) {
+                        listOf(
+                            Act("Save Plane", enabled = canSavePlane) {
+                                saveCurrentBoardFreeLaserPlane()
+                            },
+                            Act("Refit Plane", enabled = stereoOn) {
+                                startCleanBoardFreePlaneRefit()
+                            },
+                            Act("Cancel") {
+                                cancelBoardFreePlaneRefit()
+                            },
+                            null,
+                        )
+                    } else {
+                        listOf(
+                            Act("Refit Plane", enabled = stereoOn) {
+                                startCleanBoardFreePlaneRefit()
+                            },
+                            if (st.focusMode == AppSettings.FocusMode.LOCKED) {
+                                Act("Use Laser AF") { applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF) }
+                            } else {
+                                Act("AF Curve") { promptStartFocusCurveCalibration() }
+                            },
+                            when {
+                                st.focusMode == AppSettings.FocusMode.LOCKED ->
+                                    Act("AF Curve") { promptStartFocusCurveCalibration() }
+                                stereoOn && boardPlane != null ->
+                                    Act(if (st.stereoLaserDirect) "Use Board" else "Use Stereo") {
+                                        AppSettings.saveStereoLaserDirect(this, forceAutoPlane = !st.stereoLaserDirect)
+                                        applySettingsLive()
+                                    }
+                                else ->
+                                    Act("Range / Sweep") { showRangeDialog() }
+                            },
+                            when {
+                                st.focusMode == AppSettings.FocusMode.LOCKED || (stereoOn && boardPlane != null) ->
+                                    Act("Range / Sweep") { showRangeDialog() }
+                                hasLaserD ->
+                                    Act("Lock Focus") { applyStereoAutofocusAndLock() }
+                                d != null ->
+                                    Act("Lock Focus") { lockFocus(d) }
+                                else ->
+                                    Act("Lock Focus", enabled = false) {}
+                            },
+                        )
+                    }
                 }
             }
             Step.BOARD, Step.FOCUS, Step.CAMERA, Step.LASER -> {
@@ -9545,11 +9849,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         "3D Box 2/2 (Wide) — turn ~90° to the widest side and tap directly on the object to mask & lock the 3D box"
                     preScanVioActive && vio?.initialized == true -> {
                         val v = vio!!
-                        if (v.localMapBaLocked) {
-                            "3D map BA-locked (${v.localMapLandmarks} pts$hdTag) — tap Start Fusion to turn laser ON and sweep."
-                        } else {
-                            "Pre-scan (laser OFF) · $hdCount HD photos · ${v.localMapLandmarks} pts (${v.loopAnchorCount} KFs) — orbit object, then tap LOCK or Start Fusion."
-                        }
+                        "Pre-scan (laser OFF) · $hdCount HD photos · ${v.loopAnchorCount} KFs — orbit object, then tap Start Fusion."
                     }
                     preScanVioActive ->
                         "Pre-scan VIO warming up (laser OFF) — move gently around object to start mapping & photo capture"
@@ -9678,10 +9978,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         autoBoxStage == AutoBoxStage.PICK_LONG -> "Box 1/2 · Tap object to mask" to 0xFFCBD5E1.toInt()
                         autoBoxStage == AutoBoxStage.PREVIEW_LONG -> "Box 1/2 masked · Tap ✓ Next" to 0xFFCBD5E1.toInt()
                         autoBoxStage == AutoBoxStage.PICK_WIDE || autoBoxView1 != null -> "Box 2/2 · Turn ~90° & tap object" to 0xFFCBD5E1.toInt()
-                        preScanVioActive && vio?.initialized == true && vio?.localMapBaLocked == true ->
-                            "3D map locked$hdTag · Tap Start Scan" to 0xFFCBD5E1.toInt()
                         preScanVioActive ->
-                            "Orbit slowly (laser OFF), then tap Lock Map" to 0xFFCBD5E1.toInt()
+                            "Pre-scan$hdTag (laser OFF) · Tap Start Scan when ready" to 0xFFCBD5E1.toInt()
                         afHealth != null ->
                             (if (afHealth.isError) "⚠ ${afHealth.cueText}" else afHealth.cueText) to afHealth.color
                         else ->
@@ -9763,7 +10061,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     open -> "Paused · $pairStr ($targetSize)$domeNote"
                     preScanVioActive && vio?.initialized == true -> {
                         val v = vio!!
-                        "Pre-scan VIO active · ${v.localMapLandmarks} pts (${v.localMapFrozen} mem · ${v.loopAnchorCount} KFs) — orbit object, then tap Start Splat"
+                        "Pre-scan VIO active · ${v.loopAnchorCount} KFs — orbit object, then tap Start Splat"
                     }
                     preScanVioActive -> "Pre-scan VIO warming up — move gently around object to build 3D memory"
                     else -> getString(R.string.body_splat)
@@ -9936,16 +10234,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 val autoPl = processor.autoLaserPlane.lockedPlane
                 val diodeMm = readDiodeOffsetCached()
                 val (wideGradeA, stereoGradeA, curveGradeA) = readCalibGradesCached()
-                val planeOk = autoPl != null || boardPl != null
-                val planePoor = autoPl?.qualityGrade()?.name == "BAD"
+                val jumpWarn = processor.pendingBaselineJumpWarning
+                val rigNow = stereoRig
+                val autoGrade = autoPl?.qualityGrade()
+                val autoIsStereoOnly = autoPl?.source == AutoLaserPlane.SOURCE_STEREO
+                val autoPlaneReady = autoPl != null && !autoIsStereoOnly &&
+                    autoGrade == AutoLaserPlane.QualityGrade.GOOD
+                val planeOk = (autoPlaneReady || (boardPl != null && !st.stereoLaserDirect)) && jumpWarn == null
+                val planePoor = autoGrade?.name == "BAD" || jumpWarn != null
+                val stereoLegacyMismatch = rigNow?.hasLegacyBaselineMismatch == true
                 val anyPoor = planePoor ||
+                    stereoLegacyMismatch ||
                     stereoGradeA?.grade == CalibrationQuality.Grade.POOR ||
                     wideGradeA?.grade == CalibrationQuality.Grade.POOR ||
                     curveGradeA?.grade == CalibrationQuality.Grade.POOR
                 b.cleanCalibHealthBadge.setIfChanged(
                     when {
+                        jumpWarn != null -> "Check Plane"
                         anyPoor -> "Check Calib"
                         planeOk -> "Ready to Scan"
+                        autoPl != null -> "Finish Plane"
                         else -> "Needs Plane"
                     },
                 )
@@ -9967,9 +10275,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         },
                     )
                 }
-                val autoGrade = autoPl?.qualityGrade()
                 b.cleanCalibPlaneTitle.setIfChanged(
                     when {
+                        jumpWarn != null -> "⚠ Plane · Jump"
+                        autoIsStereoOnly -> "◐ Plane · Stereo"
                         autoGrade != null -> "${if (autoGrade.name == "GOOD") "✓" else if (autoGrade.name == "FAIR") "◐" else "⚠"} Plane · ${autoGrade.label}"
                         boardPl != null -> "✓ Plane"
                         else -> "○ Plane"
@@ -9977,22 +10286,26 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 b.cleanCalibPlaneTitle.setTextColor(
                     when {
-                        autoGrade?.name == "BAD" -> 0xFFFB7185.toInt()
-                        autoGrade?.name == "FAIR" -> 0xFFFBBF24.toInt()
+                        jumpWarn != null || autoGrade?.name == "BAD" -> 0xFFFB7185.toInt()
+                        autoIsStereoOnly || autoGrade?.name == "FAIR" -> 0xFFFBBF24.toInt()
                         planeOk -> 0xFF34D399.toInt()
                         else -> 0xFFFBBF24.toInt()
                     },
                 )
                 b.cleanCalibPlaneVal.setIfChanged(
                     when {
-                        autoPl != null -> "%.1f mm".format(Locale.US, autoPl.baselineMm)
-                        boardPl != null -> "%.1f mm".format(Locale.US, boardPl.first)
-                        else -> "Sweep desk"
+                        jumpWarn != null && autoPl != null -> "%.1f mm (%s)".format(Locale.US, autoPl.baselineMm, jumpWarn.shortTag())
+                        autoIsStereoOnly && autoPl != null -> "%.1f mm · Refit".format(Locale.US, autoPl.baselineMm)
+                        autoPl != null && processor.hasUnsavedAutoPlane -> "%.1f mm · Unsaved".format(Locale.US, autoPl.baselineMm)
+                        autoPl != null && autoGrade == AutoLaserPlane.QualityGrade.FAIR -> "%.1f mm · Saved".format(Locale.US, autoPl.baselineMm)
+                        autoPl != null -> "%.1f mm · Saved".format(Locale.US, autoPl.baselineMm)
+                        boardPl != null -> "%.1f mm · Board".format(Locale.US, boardPl.first)
+                        else -> "Tap Refit"
                     },
                 )
-                val rigNow = stereoRig
                 b.cleanCalibStereoTitle.setIfChanged(
                     when {
+                        stereoLegacyMismatch -> "⚠ Stereo · Recalib"
                         stereoGradeA != null -> {
                             val icon = when (stereoGradeA.grade) {
                                 CalibrationQuality.Grade.GOOD -> "✓"
@@ -10007,14 +10320,20 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 b.cleanCalibStereoTitle.setTextColor(
                     when {
-                        stereoGradeA?.grade == CalibrationQuality.Grade.POOR -> 0xFFFB7185.toInt()
+                        stereoLegacyMismatch || stereoGradeA?.grade == CalibrationQuality.Grade.POOR -> 0xFFFB7185.toInt()
                         stereoGradeA?.grade == CalibrationQuality.Grade.FAIR -> 0xFFFBBF24.toInt()
                         rigNow != null || stereoGradeA != null -> 0xFF34D399.toInt()
                         else -> 0xFF94A3B8.toInt()
                     },
                 )
                 b.cleanCalibStereoVal.setIfChanged(
-                    rigNow?.let { "%.1f mm".format(Locale.US, it.baselineMm) } ?: "Mono",
+                    when {
+                        rigNow != null && stereoLegacyMismatch ->
+                            "%.2f mm (old %.1f)".format(Locale.US, rigNow.protectedBaselineMm, rigNow.legacyFileBaselineMm)
+                        rigNow != null ->
+                            "%.2f mm".format(Locale.US, rigNow.baselineMm)
+                        else -> "Mono"
+                    },
                 )
                 b.cleanCalibDiodeTitle.setIfChanged(if (diodeMm.isFinite()) "✓ Diode" else "◐ Diode")
                 b.cleanCalibDiodeTitle.setTextColor(if (diodeMm.isFinite()) 0xFF34D399.toInt() else 0xFFFBBF24.toInt())
@@ -10047,6 +10366,29 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     val cueLine = body.lineSequence().firstOrNull { it.isNotBlank() } ?: "Calibrating…"
                     b.cleanSmartCue.setIfChanged(cueLine)
                     b.cleanSmartCue.setTextColor(0xFFCBD5E1.toInt())
+                } else if (planeRefitMarksRequested) {
+                    val vioOrbSt = processor.vioOrbitCalibrator.lastStatus
+                    val vioCur = vio
+                    val solvedVio = autoPl != null && autoPl.source != AutoLaserPlane.SOURCE_STEREO
+                    val (cueLine, cueColor) = when {
+                        vioOrbSt.baSolving ->
+                            "⏳ Solving 6-DoF BA (%d fr · %.0f°)".format(
+                                Locale.US, vioOrbSt.framesAccepted, vioOrbSt.azimuthSpanDeg,
+                            ) to 0xFFFDE68A.toInt()
+                        solvedVio && autoPl != null ->
+                            "✓ %.1f mm (±%.2f mm · %s) — tap Save Plane".format(
+                                Locale.US, autoPl.baselineMm, autoPl.residualMadMm, autoPl.qualityGrade().label,
+                            ) to 0xFF6EE7B7.toInt()
+                        vioCur == null || !vioCur.initialized ->
+                            "Move gently to init VIO, then orbit object ≥60°" to 0xFFCBD5E1.toInt()
+                        else ->
+                            "Orbit: %d/%d angles · %.0f°/%.0f° · %d fr".format(
+                                Locale.US, vioOrbSt.sectorsPopulated, vioOrbSt.requiredSectors,
+                                vioOrbSt.azimuthSpanDeg, vioOrbSt.requiredSpanDeg, vioOrbSt.framesAccepted,
+                            ) to 0xFFCBD5E1.toInt()
+                    }
+                    b.cleanSmartCue.setIfChanged(cueLine)
+                    b.cleanSmartCue.setTextColor(cueColor)
                 }
                 // Bind Clean Calibrate action pills directly to `acts`
                 val calibBtns = listOf(b.cleanCalibAct1, b.cleanCalibAct2, b.cleanCalibAct3, b.cleanCalibAct4)
@@ -10432,6 +10774,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         focusCurveOrigFocusDiopters = st.focusDiopters
         focusCurveOrigManualFocus = st.manualFocus
         focusCurveOrigWorkflow = st.calibWorkflow
+        persistCalibSessionRestoreSnapshot(st)
         focusCurveStops = stops.copyOf()
         focusCurveIdx = 0
         focusCurveActive = true
@@ -10583,6 +10926,65 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
+    /**
+     * Persists the user's pre-calibration focus & workflow settings to disk before Full Rig or
+     * Focus Curve calibration overrides `SharedPreferences` to `FocusMode.LOCKED` / `BOARD_GUIDED`.
+     * If the app crashes or is killed mid-calibration, [restoreInterruptedCalibSettingsIfNeeded]
+     * restores the exact prior settings on next launch so the lens never stays silently locked.
+     */
+    private fun persistCalibSessionRestoreSnapshot(st: AppSettings) {
+        val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
+        if (snapFile.isFile && snapFile.length() > 10L) return
+        runCatching {
+            val j = JSONObject().apply {
+                put("focus_mode", st.focusMode.prefValue)
+                put("manual_focus", st.manualFocus)
+                put("focus_tenths", (st.focusDiopters * 10f).roundToInt().coerceIn(0, 100))
+                put("calib_workflow", st.calibWorkflow.prefValue)
+                put("calib_views", st.calibViews)
+            }
+            snapFile.writeText(j.toString())
+        }
+    }
+
+    private fun clearCalibSessionRestoreSnapshot() {
+        runCatching {
+            val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
+            if (snapFile.exists()) snapFile.delete()
+        }
+    }
+
+    private fun restoreInterruptedCalibSettingsIfNeeded() {
+        val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
+        if (!snapFile.isFile) return
+        runCatching {
+            val j = JSONObject(snapFile.readText())
+            val fm = AppSettings.FocusMode.fromPref(
+                j.optString("focus_mode", null),
+                manualFocus = j.optBoolean("manual_focus", false),
+                boxAf = false,
+                focusSweep = false,
+            )
+            val manual = j.optBoolean("manual_focus", false)
+            val tenths = j.optInt("focus_tenths", 30).coerceIn(0, 100)
+            val wf = AppSettings.CalibWorkflow.fromPref(
+                j.optString("calib_workflow", null),
+                stereoRigEnabled = prefs().getBoolean("stereo_rig_enabled", false),
+            )
+            val views = j.optInt("calib_views", -1)
+            AppSettings.saveFocusMode(this, fm, lockDioptersTenths = if (manual || fm == AppSettings.FocusMode.LOCKED) tenths else null)
+            if (fm != AppSettings.FocusMode.LOCKED && !manual) {
+                prefs().edit().putBoolean("manual_focus", false).apply()
+            }
+            AppSettings.saveCalibWorkflow(this, wf)
+            if (views >= 12) {
+                AppSettings.saveCalibViews(this, views)
+            }
+            Log.i(TAG, "Restored pre-calibration settings after interrupted calibration: focus=${fm.prefValue}, workflow=${wf.prefValue}")
+        }
+        clearCalibSessionRestoreSnapshot()
+    }
+
     private fun finishFocusCurveCalibration(completed: Boolean) {
         focusCurveActive = false
         b.overlay.domeGuide = null
@@ -10622,6 +11024,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             lockDiopters = restoreD,
             notify = false,
         )
+        clearCalibSessionRestoreSnapshot()
         applySettingsLive()
         renderWizard()
 
@@ -10759,6 +11162,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         fullRigOrigManualFocus = st.manualFocus
         fullRigOrigWorkflow = st.calibWorkflow
         fullRigOrigVioTracking = vio?.tracking == true
+        persistCalibSessionRestoreSnapshot(st)
 
         if (calibActive) processor.command(Cmd.CALIB_STOP)
         if (planeActive) processor.command(Cmd.PLANE_STOP)
@@ -10782,7 +11186,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             wideCameraId = rig?.logicalCameraId,
             uwCameraId = rig?.uwPhysicalId,
             pairKey = rig?.pairKey,
-            fixedBaselineMeters = rig?.factoryBaselineMeters ?: 0.0,
+            fixedBaselineMeters = rig?.protectedBaselineMeters ?: 0.0,
         )
         processor.rigCalibFrameHook = { tsNs, yBuf, yStride, w, h, uw ->
             ctrl.onStereoFrame(tsNs, yBuf, yStride, w, h, uw)
@@ -11225,9 +11629,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Log.i(TAG, "On-phone Full Rig Calibration saved (${summary.filesWritten.size} files, backup=${summary.backupDir?.name})")
         kFocusDiopters = result.refFocusDiopters
         lastIntrinsicsMtime = File(filesDir, "live_intrinsics.json").lastModified()
+        cachedCalibGradesKey = -1L
         stereoRig = stereoRig?.withCalibratedUwIntrinsics(filesDir)
         processor.stereoRig = stereoRig
         processor.reloadFocusIntrinsicsModel()
+        // Force a fresh VIO restart so newly calibrated UW intrinsics (live_intrinsics_uw.json),
+        // Wide intrinsics, Stereo extrinsics, and IMU chain YAMLs take effect immediately live.
+        stopVio()
 
         finishFullRigCalibration(saved = true)
 
@@ -11261,6 +11669,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             else -> null
         }
         applyFocusMode(fullRigOrigFocusMode, lockDiopters = restoreD, notify = false)
+        clearCalibSessionRestoreSnapshot()
         applySettingsLive()
         syncSplatCameraMode()
         ensureVio {
@@ -11286,6 +11695,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (laserEnabled()) return
         prefs().edit().putBoolean("laser_enabled", true).apply()
         applySettingsLive()
+        updateLiveMeshButtons()
+        renderButtons()
+        syncLaserSwitchUi()
     }
 
     /** Start (a new session for the first start), pause or resume a Fusion or Laser-Only scan. */
@@ -11298,14 +11710,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 "rangePaused=$rangePausedByApp tagMode=${tagTracker.mode} " +
                 "vioInit=${curVioDbg?.initialized} vioWarm=${curVioDbg?.warmupDone} warmupAct=$warmupActive",
         )
-        if (scanOpening || preScanBaLocking) {
-            Log.i(TAG, "toggleScan: ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
+        if (scanOpening) {
+            Log.i(TAG, "toggleScan: ignored while scanOpening=true")
             return
         }
         if (photoDir != null && !userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive)) {
             userPausedScan = true
             rangePausedByApp = false
             processor.recordingActive = false
+            syncGpuClockLock()
             fusionStillSession?.let {
                 it.paused = true
                 it.onStillFailed()
@@ -11383,11 +11796,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.resetRangeGate()
             processor.liveLaserDriftMonitor.reset()
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
-            ensureLaserOn()
             syncSplatCameraMode()
             processor.recordingActive = true
+            syncGpuClockLock()
             processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
-            status("Pass 2/2: Turn laser ON and sweep gaps & edges (60 Hz capped AF)")
+            status(
+                if (laserEnabled()) "Pass 2/2: Turn laser ON and sweep gaps & edges (60 Hz capped AF)"
+                else "Pass 2/2: Laser detection is OFF — tap Laser OFF pill to capture laser",
+            )
         } else {
             if (scanOn) processor.command(Cmd.SCAN_STOP)
             usbLaserSwitch?.ensureOff()
@@ -11408,27 +11824,23 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 attachSplatCaptureHooks(fs, isFusionPass1 = true)
             }
             processor.recordingActive = true
+            syncGpuClockLock()
             status("Pass 1/2: Turn laser OFF for clean HD Splat photos")
         }
         renderWizard()
     }
 
     private fun performScanStart(laserOnly: Boolean = false) {
-        if (scanOpening || preScanBaLocking) {
-            Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
+        if (scanOpening) {
+            Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=true")
             return
         }
         Log.i(TAG, "performScanStart(laserOnly=$laserOnly): photoDir=${photoDir?.name} infoReady=${info != null} stereoRig=${stereoRig != null}")
-        if (gpuMaxLockEnabled) gpuClockLocker.reassertIfNeeded()
         if (liveMesh.active) stopLiveMesh()
-        if (laserOnly) {
-            ensureLaserOn()
-        } else if (photoDir == null) {
+        if (!laserOnly && photoDir == null) {
             // Fresh Fusion session always starts in Pass 1 (clean laser-free Splat photos).
             fusionPass = FusionPass.PHOTOS
             usbLaserSwitch?.ensureOff()
-        } else if (fusionPass == FusionPass.LASER_FILL) {
-            ensureLaserOn()
         }
         if (!expert && !captureBoard && engineSkipBoard != true) {
             engineSkipBoard = true
@@ -11445,6 +11857,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             userPausedScan = false
             rangePausedByApp = false
             processor.recordingActive = true
+            syncGpuClockLock()
             if (!laserOnly) {
                 syncSplatCameraMode()
                 if (fusionPass == FusionPass.PHOTOS) {
@@ -11487,24 +11900,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // memorized 3D landmark & keyframe carries seamlessly into the laser scan from Frame 1!
         val keepPreScan = VioRunner.shouldPreservePreScanMemory(
             targetBoxLocked = processor.targetTracker.isLocked,
-            localMapLandmarks = vio?.localMapLandmarks ?: 0,
-            localMapFrozen = vio?.localMapFrozen ?: 0,
-            vioPointsOverlayOn = vioPointsOverlayEnabled,
-            trackRoiOn = trackRoiEnabled,
+            loopAnchorCount = vio?.loopAnchorCount ?: 0,
             preScanVioActive = preScanVioActive,
+            hasPreScanPhotos = carriedPhotos != null,
         )
-        val vNow = vio
-        if (keepPreScan &&
-            vNow != null && !vNow.released && vNow.tracking && vNow.initialized &&
-            !vNow.localMapBaLocked && !preScanBaLockAttemptedForPass && vNow.loopAnchorCount >= 6
-        ) {
-            runPreScanBaLockAsync { res ->
-                if (res != null && res.accepted && !isFinishing && !isDestroyed && photoDir == null) {
-                    performScanStart(laserOnly = laserOnly)
-                }
-            }
-            return
-        }
         if (!keepPreScan) {
             vio?.resetLoopMap()
             clearPreScanPhotos(deleteFiles = true)
@@ -11513,10 +11912,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val v = vio
             Log.i(
                 TAG,
-                "Preserving pre-scan VIO memory on $metaKind start: " +
+                "Preserving pre-scan VIO context on $metaKind start: " +
                     "boxLocked=${processor.targetTracker.isLocked} " +
-                    "baLocked=${v?.localMapBaLocked == true} " +
-                    "mem=${v?.localMapLandmarks ?: 0}(f=${v?.localMapFrozen ?: 0}) " +
                     "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0} " +
                     "preScanPhotos=${carriedPhotos?.savedCount ?: 0}",
             )
@@ -11528,12 +11925,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 clearPreScanPhotos(deleteFiles = true)
                 activeFusionPhotos = null
             }
-            val baTag = if (v?.localMapBaLocked == true) "BA-locked " else ""
             val phTag = if (carriedPhotos != null) " · ${carriedPhotos.savedCount} HD photos" else ""
-            status("Using ${baTag}pre-scan VIO map (${v?.localMapLandmarks ?: 0} pts · ${v?.loopAnchorCount ?: 0} KFs$phTag)")
+            status("Starting scan (${v?.loopAnchorCount ?: 0} KFs$phTag)")
         }
         preScanVioActive = false
-        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         syncSplatCameraMode()
         syncVioPointsAndPreScanUi()
@@ -11543,6 +11938,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             userPausedScan = false
             rangePausedByApp = false
             processor.recordingActive = true
+            syncGpuClockLock()
             scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
             if (stereoRig != null && stereoDepth.enabled) {
                 if (!laserOnly) {
@@ -11603,6 +11999,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = false
+        syncGpuClockLock()
         processor.stereoAccumulateSeedCloud = false
         val hasSeedCloud = stereoDepth.seedCloudSize() > 0
         val fs = fusionStillSession
@@ -11611,6 +12008,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val focusModelSnap = processor.focusIntrinsicsModel
         val stNow = settings ?: AppSettings.load(this)
         val useCnnPost = stNow.laserCnnPostProcess
+        val usedBoardPlane = processor.usingCalibratedPlane
+        val preserveScaleForBoardFree = !usedBoardPlane && (stereoRig?.hasProtectedBaseline == true)
         val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
@@ -11619,7 +12018,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
-        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -11683,6 +12081,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
                             sessionDirPath = dir.absolutePath,
                             wideToVioTdShiftSec = wideToVioTdShiftSec,
+                            preferCnnLaser = useCnnPost,
+                            preserveVisualScaleForLaser = preserveScaleForBoardFree,
                         )
                     } else null
                     val vioPolish = if (allowVioLoopPolish) {
@@ -11693,7 +12093,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
-                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -11787,6 +12186,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = false
+        syncGpuClockLock()
         val carriedPhotos = activeFusionPhotos
         activeFusionPhotos = null
         val camId = info?.id ?: "0"
@@ -11796,6 +12196,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
         val stNow = settings ?: AppSettings.load(this)
         val usedBoardPlane = processor.usingCalibratedPlane
+        val preserveScaleForBoardFree = !usedBoardPlane && (stereoRig?.hasProtectedBaseline == true)
         val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
             stNow.vioLoopClosure
         val useLoopClosure = stNow.laserLoopClosure && allowVioLoopPolish
@@ -11807,7 +12208,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
-        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -11881,6 +12281,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             sessionDirPath = dir.absolutePath,
                             wideToVioTdShiftSec = wideToVioTdShiftSec,
                             preferCnnLaser = useCnnPost,
+                            preserveVisualScaleForLaser = preserveScaleForBoardFree,
                         )
                     } else null
                     val vioPolish = if (allowVioLoopPolish) {
@@ -11891,7 +12292,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
-                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -11909,6 +12309,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                             LaserOnlyExporter.refineSessionLaserPlanePostBa(dir, preferCnnLaser = useCnnPost)
                         }.getOrNull()
                     } else null
+                    // Post-BA 3-DoF laser plane refinement is strictly session-only: the unlocked-Z
+                    // phone mount shifts slightly on each seating, and the completion toast explicitly
+                    // promises "(saved calibration unchanged)". Only the user's explicit "Save Plane"
+                    // / "Fit & Save" action in Calibrate may write auto_laser_plane.json to disk.
                     val overridePlane4 = postBaPlaneRef?.refinedPlane?.let {
                         doubleArrayOf(it.nx, it.ny, it.nz, it.dMm)
                     }
@@ -12040,10 +12444,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     // ── High-resolution Splat-Only capture ───────────────────────────────────
 
     private fun toggleSplatCapture() {
-        if (preScanBaLocking) {
-            Log.i(TAG, "toggleSplatCapture: ignored while preScanBaLocking")
-            return
-        }
         cancelPendingAutoBox(updateUi = false)
         val cur = splatSession
         if (cur != null) {
@@ -12437,10 +12837,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     private fun startSplatCapture() {
-        if (preScanBaLocking) {
-            Log.i(TAG, "startSplatCapture: ignored while preScanBaLocking")
-            return
-        }
         if (liveMesh.active) stopLiveMesh()
         cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
@@ -12455,24 +12851,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // Run Pre-Scan BA Lock BEFORE creating the session directory so no empty dir is left behind.
         val keepPreScan = VioRunner.shouldPreservePreScanMemory(
             targetBoxLocked = processor.targetTracker.isLocked,
-            localMapLandmarks = vio?.localMapLandmarks ?: 0,
-            localMapFrozen = vio?.localMapFrozen ?: 0,
-            vioPointsOverlayOn = vioPointsOverlayEnabled,
-            trackRoiOn = trackRoiEnabled,
+            loopAnchorCount = vio?.loopAnchorCount ?: 0,
             preScanVioActive = preScanVioActive,
+            hasPreScanPhotos = false,
         )
-        val vSplat = vio
-        if (keepPreScan &&
-            vSplat != null && !vSplat.released && vSplat.tracking && vSplat.initialized &&
-            !vSplat.localMapBaLocked && !preScanBaLockAttemptedForPass && vSplat.loopAnchorCount >= 6
-        ) {
-            runPreScanBaLockAsync { res ->
-                if (res != null && res.accepted && !isFinishing && !isDestroyed && splatSession == null) {
-                    startSplatCapture()
-                }
-            }
-            return
-        }
         val id = "splat-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val root = File(getExternalFilesDir(null), "sessions")
         val dir = generateSequence(1) { it + 1 }.map { File(root, if (it == 1) id else "$id-$it") }.first { !it.exists() }
@@ -12488,15 +12870,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val v = vio
             Log.i(
                 TAG,
-                "Preserving pre-scan VIO memory on Splat start: " +
+                "Preserving pre-scan VIO context on Splat start: " +
                     "boxLocked=${processor.targetTracker.isLocked} " +
-                    "baLocked=${v?.localMapBaLocked == true} " +
-                    "mem=${v?.localMapLandmarks ?: 0}(f=${v?.localMapFrozen ?: 0}) " +
                     "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
             )
         }
         preScanVioActive = false
-        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         syncVioPointsAndPreScanUi()
         lastCaptureKind = Step.SPLAT
@@ -12722,7 +13101,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
         val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
         val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
-        val vioLocalMap = vio?.exportLocalMapReportJson()
         val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
         val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
         val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
@@ -12795,7 +13173,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                                 packedDeltas6DoF = globalBaRes?.deltas6DoF,
                                 globalBaSummary = globalBaRes?.summary,
                                 globalBaJson = globalBaRes?.jsonReport,
-                                localMapJson = vioLocalMap,
                             )
                         }.getOrNull()
                     } else null
@@ -13028,10 +13405,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 processor.command(Cmd.CLOUD_CLEAR)
                 val recFlushed = endPhotos()
                 if (!processor.targetTracker.isLocked) {
-                    // Discarding a scan clears its keyframes & stale BA-lock state so a fresh
-                    // pre-scan orbit starts clean on the object and runs Pre-Scan BA Lock fresh.
+                    // Discarding a scan clears its keyframes so the next scan starts clean.
                     preScanVioActive = false
-                    preScanBaLockAttemptedForPass = false
                     processor.preScanVioActive = false
                     vio?.resetLoopMap()
                     processor.vioMemoryOverlay.clear()
@@ -13562,6 +13937,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         rangePausedByApp = false
         scanOpening = false
         processor.recordingActive = false
+        syncGpuClockLock()
         processor.stereoAccumulateSeedCloud = false
         val recFlushed = stopHybridRecorder()
         fusionStillSession = null
@@ -13859,6 +14235,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val EXTRA_FOCUS_CURVE_CALIB = "focus_curve_calib"
         const val EXTRA_FULL_RIG_CALIB = "full_rig_calib"
         const val FOCUS_CURVE_KALIBR_BAK = "live_intrinsics.kalibr_bak"
+        const val CALIB_SESSION_RESTORE_FILE = "calib_session_restore.json"
         const val PREF_DUAL_CAM_PREVIEW = "dual_cam_preview"
         const val PREF_HUD_COMPACT = "hud_compact"
         const val PREF_GPU_MAX_LOCK = "gpu_max_clock_lock"

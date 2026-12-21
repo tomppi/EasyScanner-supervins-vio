@@ -7,14 +7,17 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.Fragment
 import androidx.preference.EditTextPreference
@@ -430,6 +433,7 @@ class SettingsActivity : AppCompatActivity() {
                     maxLongSide = 960,
                     preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
                     filesDir = ctx.filesDir,
+                    userBaselineOverrideMm = st.stereoBaselineOverrideMm,
                 )
             }.getOrDefault(emptyList())
             val activeRig = if (st.stereoRigPair.isNotBlank()) {
@@ -446,6 +450,143 @@ class SettingsActivity : AppCompatActivity() {
                 enabled = activeRig != null,
             ) { on ->
                 prefs.edit().putBoolean("stereo_rig_enabled", on).apply()
+            }
+
+            if (activeRig != null) {
+                val factoryMm = if (activeRig.hasFactoryBaseline) activeRig.factoryBaselineMeters * 1000.0 else Double.NaN
+                val protectedMm = if (activeRig.hasProtectedBaseline) activeRig.protectedBaselineMm else activeRig.baselineMm
+                val baselineSub = when {
+                    activeRig.hasUserBaselineOverride && factoryMm.isFinite() ->
+                        String.format(
+                            Locale.US,
+                            "User locked · protected read-only everywhere (Factory %.2f mm)",
+                            factoryMm,
+                        )
+                    activeRig.hasUserBaselineOverride ->
+                        "User locked · protected read-only everywhere"
+                    factoryMm.isFinite() ->
+                        "Factory hardware gap · protected read-only everywhere (tap to adjust)"
+                    else ->
+                        "Tap to enter exact physical lens-to-lens distance (mm)"
+                }
+                addActionRow(
+                    scannerCard,
+                    title = "Stereo Lens Baseline",
+                    subtitle = baselineSub,
+                    pillText = String.format(Locale.US, "%.2f mm ▾", protectedMm),
+                    pillBg = if (activeRig.hasUserBaselineOverride) 0x266366F1 else 0x2210B981,
+                    pillFg = if (activeRig.hasUserBaselineOverride) 0xFFA5B4FC.toInt() else 0xFF6EE7B7.toInt(),
+                ) {
+                    val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(ctx)
+                    val sheet = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                            setColor(0xFF11151F.toInt())
+                            setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+                        }
+                        setPadding(px(18f), px(12f), px(18f), px(24f))
+                    }
+                    sheet.addView(View(ctx).apply {
+                        background = rounded(0x40FFFFFF, r = 99f)
+                        layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                            gravity = Gravity.CENTER_HORIZONTAL
+                            bottomMargin = px(14f)
+                        }
+                    })
+                    sheet.addView(TextView(ctx).apply {
+                        text = "Stereo Lens Baseline (mm)"
+                        textSize = 17f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                    })
+                    sheet.addView(TextView(ctx).apply {
+                        text = "Exact physical center-to-center distance between Wide & Ultrawide lenses. " +
+                            "Protected read-only everywhere else — no calibration or solver can change it."
+                        textSize = 12.5f
+                        setTextColor(0xFF94A3B8.toInt())
+                        setPadding(0, px(6f), 0, px(14f))
+                    })
+                    val input = EditText(ctx).apply {
+                        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                        setText(String.format(Locale.US, "%.2f", protectedMm))
+                        setSelection(text.length)
+                        setTextColor(Color.WHITE)
+                        setHintTextColor(0xFF64748B.toInt())
+                        hint = "e.g. 14.92"
+                        textSize = 16f
+                        background = rounded(0xFF161B27.toInt(), 0xFF6366F1.toInt(), r = 12f)
+                        setPadding(px(14f), px(12f), px(14f), px(12f))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = px(14f) }
+                    }
+                    sheet.addView(input)
+                    sheet.addView(TextView(ctx).apply {
+                        text = "Save Protected Baseline"
+                        textSize = 14.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        background = rounded(0xFF6366F1.toInt(), r = 12f)
+                        setPadding(px(16f), px(13f), px(16f), px(13f))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = px(8f) }
+                        setOnClickListener {
+                            val parsed = input.text?.toString()?.trim()?.replace(',', '.')?.toDoubleOrNull()
+                            if (parsed == null || !parsed.isFinite() ||
+                                parsed < AppSettings.MIN_USER_STEREO_BASELINE_MM ||
+                                parsed > AppSettings.MAX_USER_STEREO_BASELINE_MM
+                            ) {
+                                Toast.makeText(
+                                    ctx,
+                                    "Enter a value between ${AppSettings.MIN_USER_STEREO_BASELINE_MM.toInt()} and ${AppSettings.MAX_USER_STEREO_BASELINE_MM.toInt()} mm",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                return@setOnClickListener
+                            }
+                            AppSettings.saveStereoBaselineOverrideMm(ctx, parsed)
+                            dlg.dismiss()
+                            Toast.makeText(
+                                ctx,
+                                String.format(Locale.US, "Stereo baseline locked to %.2f mm", parsed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            rebuild()
+                        }
+                    })
+                    if (factoryMm.isFinite()) {
+                        sheet.addView(TextView(ctx).apply {
+                            text = String.format(Locale.US, "Use Factory Default (%.2f mm)", factoryMm)
+                            textSize = 13.5f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(0xFFCBD5E1.toInt())
+                            gravity = Gravity.CENTER
+                            background = rounded(0xFF1A2238.toInt(), 0x26FFFFFF, r = 12f)
+                            setPadding(px(16f), px(11f), px(16f), px(11f))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            )
+                            setOnClickListener {
+                                AppSettings.saveStereoBaselineOverrideMm(ctx, null)
+                                dlg.dismiss()
+                                Toast.makeText(
+                                    ctx,
+                                    String.format(Locale.US, "Stereo baseline reset to factory %.2f mm", factoryMm),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                rebuild()
+                            }
+                        })
+                    }
+                    dlg.setContentView(sheet)
+                    dlg.show()
+                }
             }
 
             val resEntries = resources.getStringArray(R.array.long_side_labels)
@@ -475,6 +616,27 @@ class SettingsActivity : AppCompatActivity() {
             ) {
                 showObsidianPickerSheet("Target Frame Rate", fpsEntries, fpsIdx) { which ->
                     prefs.edit().putString("target_fps", fpsValues[which]).apply()
+                    rebuild()
+                }
+            }
+
+            val vioHzEntries = resources.getStringArray(R.array.vio_target_hz_labels)
+            val vioHzValues = resources.getStringArray(R.array.vio_target_hz_values)
+            val vioHzIdx = vioHzValues.indexOf(st.vioTargetHz.toString()).coerceAtLeast(0)
+            val vioCappedByCam = st.vioTargetHz > st.targetFps
+            addActionRow(
+                scannerCard,
+                title = "VIO Tracking Rate",
+                subtitle = if (vioCappedByCam) {
+                    "Capped by ${st.targetFps} fps camera — set Target Frame Rate to 60 fps for 60 Hz VIO"
+                } else {
+                    "SuperVINS visual-inertial rate (30 Hz runs cooler; 60 Hz tracks every 60 fps frame)"
+                },
+                pillText = "${st.vioTargetHz} Hz ▾",
+                subtitleColor = if (vioCappedByCam) 0xFFFBBF24.toInt() else 0xFF94A3B8.toInt(),
+            ) {
+                showObsidianPickerSheet("VIO Tracking Rate", vioHzEntries, vioHzIdx) { which ->
+                    prefs.edit().putString("vio_target_hz", vioHzValues[which]).apply()
                     rebuild()
                 }
             }
@@ -619,24 +781,24 @@ class SettingsActivity : AppCompatActivity() {
             fun writeFlood() {
                 runCatching {
                     flood.writeText(
-                        "max_features=" + (floodValues["max_features"] ?: "400") + "\n" +
+                        "max_features=" + (floodValues["max_features"] ?: "200") + "\n" +
                             "min_dist=" + (floodValues["min_dist"] ?: "5") + "\n" +
-                            "max_tracks=" + (floodValues["max_tracks"] ?: "400") + "\n" +
+                            "max_tracks=" + (floodValues["max_tracks"] ?: "200") + "\n" +
                             "reacq=" + (floodValues["reacq"] ?: "0") + "\n" +
                             "lg_threshold=" + (floodValues["lg_threshold"] ?: "0.08") + "\n",
                     )
                 }
             }
             val floodDefaults = mapOf(
-                "max_features" to "400",
+                "max_features" to "200",
                 "min_dist" to "5",
-                "max_tracks" to "400",
+                "max_tracks" to "200",
                 "lg_threshold" to "0.08",
             )
             val specs = listOf(
-                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 400)?.toString() }),
+                Triple("vio_max_features", "max_features", { v: String -> v.toIntOrNull()?.coerceIn(40, 200)?.toString() }),
                 Triple("vio_min_dist", "min_dist", { v: String -> v.toFloatOrNull()?.coerceIn(2f, 60f)?.toString() }),
-                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 400)?.toString() }),
+                Triple("vio_max_tracks", "max_tracks", { v: String -> v.toIntOrNull()?.coerceIn(20, 200)?.toString() }),
                 Triple("vio_lg_threshold", "lg_threshold", { v: String -> v.toFloatOrNull()?.coerceIn(0.01f, 0.9f)?.toString() }),
             )
             for ((key, fileKey, normalize) in specs) {
@@ -706,6 +868,7 @@ class SettingsActivity : AppCompatActivity() {
                     maxLongSide = 960,
                     preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
                     filesDir = requireContext().filesDir,
+                    userBaselineOverrideMm = st.stereoBaselineOverrideMm,
                 )
             }.getOrDefault(emptyList())
             val stereoOn = st.stereoRigEnabled && rigs.isNotEmpty()

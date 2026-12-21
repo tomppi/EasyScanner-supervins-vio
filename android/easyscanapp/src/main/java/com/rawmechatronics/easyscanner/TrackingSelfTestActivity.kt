@@ -682,6 +682,7 @@ class TrackingSelfTestActivity : Activity() {
             preferredLogicalId = settings.cameraId,
             preferredPairKey = settings.stereoRigPair.takeIf { it.isNotBlank() },
             filesDir = filesDir,
+            userBaselineOverrideMm = settings.stereoBaselineOverrideMm,
         )?.withCalibratedUwIntrinsics(filesDir)
         stereoRig = rig
         useTwoCamVio = rig != null
@@ -697,6 +698,10 @@ class TrackingSelfTestActivity : Activity() {
                 uwIntrinsics = rig.uwInfo.guess,
                 tUwFromWide = rig.tUwFromWide,
                 tWideFromUw = rig.tWideFromUw,
+                uwCameraId = rig.uwPhysicalId,
+                pairKey = rig.pairKey,
+                factoryBaselineMeters = rig.factoryBaselineMeters,
+                userBaselineOverrideMm = rig.userBaselineOverrideMm,
             )
         } else {
             null

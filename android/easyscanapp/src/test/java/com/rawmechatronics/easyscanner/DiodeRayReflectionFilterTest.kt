@@ -292,6 +292,21 @@ class DiodeRayReflectionFilterTest {
         assertTrue("Flat-wall frames must not lock Ly", est.lockedOffsetMm.isNaN())
         assertEquals(0, est.framesObserved)
 
+        // 1b. Feed 35 slanted flat-desk frames (Z sloping 210..310 mm -> zSpan >= 45 mm, zero step edges ->
+        //     all 21 candidates have 0.0 collision rate): must NEVER false-lock -150 mm past FULL_FRAMES_TO_LOCK!
+        val slantedDeskPx = FloatArray(100 * 2)
+        for (i in 0 until 100) {
+            val z = 210.0 + i * 1.0
+            val yMm = -60.0 + i * 1.2
+            slantedDeskPx[i * 2] = (wideCam.cx + wideCam.fx * (planeD / z)).toFloat()
+            slantedDeskPx[i * 2 + 1] = (wideCam.cy + wideCam.fy * (yMm / z)).toFloat()
+        }
+        for (f in 0 until 60) {
+            est.feedFrame(slantedDeskPx, 0, 100, wideCam, 1.0, 0.0, 0.0, planeD)
+        }
+        assertTrue("Slanted flat-desk frames with zero contrast must never false-lock Ly", est.lockedOffsetMm.isNaN())
+        est.reset()
+
         // 2. Feed 20 synthetic oblique-shadow step-edge frames physically ray-traced from diode Ly = +105 mm!
         //    A foreground box at Z = 210 mm blocks diode rays over y_box in [-20, +25] mm, casting its exact
         //    shadow onto the table at Z = 290 mm.

@@ -77,8 +77,26 @@ class LiveMeshController(
     )
 
     private val main = Handler(Looper.getMainLooper())
-    private val npuExec = Executors.newSingleThreadExecutor { r -> Thread(r, "live-mesh-npu") }
-    private val rebuildExec = Executors.newSingleThreadExecutor { r -> Thread(r, "live-mesh-build") }
+    private val npuExec = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("live-mesh-npu", 0)
+                }
+            }
+            r.run()
+        }, "live-mesh-npu")
+    }
+    private val rebuildExec = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("live-mesh-build", 2)
+                }
+            }
+            r.run()
+        }, "live-mesh-build")
+    }
     private val rebuildScheduled = AtomicBoolean(false)
     private val bgPatchInFlight = AtomicBoolean(false)
     private val laserQueue = ConcurrentLinkedQueue<PendingLaser>()
@@ -191,7 +209,14 @@ class LiveMeshController(
 
     private val nativeRwLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private val cleanupExec = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "live-mesh-cleanup").apply { isDaemon = true }
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("live-mesh-cleanup", 6)
+                }
+            }
+            r.run()
+        }, "live-mesh-cleanup").apply { isDaemon = true }
     }
 
     /** Requests a new overlapping DA3 patch from the current viewpoint (stitched into the map). */

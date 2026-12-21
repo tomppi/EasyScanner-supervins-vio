@@ -463,8 +463,8 @@ struct PushConstants {
 
 const _: () = assert!(std::mem::size_of::<PushConstants>() == 128);
 const COL_SAT_CAP: usize = 1_048_576;
-const MAX_GPU_BANDS: usize = 4;
-const MAX_GPU_SUB_BANDS: usize = 32;
+const MAX_GPU_BANDS: usize = 64;
+const MAX_GPU_SUB_BANDS: usize = 64;
 /// Per-line stride in `peaks_u32`: 1 header word + up to 6 peaks * 5 words/peak (padded to 32).
 pub const PEAKS_STRIDE_U32: usize = 32;
 
@@ -698,28 +698,29 @@ impl Default for MappedBuf {
     }
 }
 
-/// Output views returned from a completed 4-stage Vulkan GPU laser dispatch
-/// (`laser_pass1` -> `laser_row_peaks` -> `laser_col_reduce` -> `laser_col_peaks`).
-/// Slices borrow the persistently mapped `HOST_CACHED` readback buffers inside `GpuLaserPass1`.
+/// Output views returned from Vulkan GPU Phase 1 (`laser_pass1.comp` only).
+/// Slices borrow the persistently mapped `HOST_CACHED` readback buffers inside `GpuLaserPass1`
+/// so CPU Phase 2 (`extract_row_peaks_from_resp` + `should_skip_col_pass` / column peaks + Viterbi
+/// + Steger Hessian) runs zero-copy across `BIG_LASER` cores.
 pub struct GpuPass1Output<'a> {
     /// Packed 16-bit Q8.8 response buffer: `rows` rows, each `resp_stride_u16` wide (4-pixel aligned >= w).
     /// Values are in `0..=65280` (`resp_f32 = val_q8 as f32 / 256.0`).
-    /// Read directly by CPU Steger Hessian refinement only around final accepted stripe points.
-    pub resp_q8: &'a [u16],
+    /// Mutably borrowed so CPU Phase 2a can restore saturated white-hot row cores in place.
+    pub resp_q8: &'a mut [u16],
     pub resp_stride_u16: usize,
     /// Per-row metadata: `[dirty_lo, dirty_hi, best_v_q8, best_x]` for `ry in 0..rows`.
-    pub row_meta: &'a [[u32; 4]],
-    /// 256-bin response histogram across `y0..y1` indexed by `resp_q8 >> 8` (including row saturated-core adjustments).
+    pub row_meta: &'a mut [[u32; 4]],
+    /// 256-bin response histogram across `y0..y1` indexed by `resp_q8 >> 8` (pre-sat-fill).
     pub hist: &'a [u32; 256],
-    /// Packed Top-6 row peaks (`rows * PEAKS_STRIDE_U32` u32s:
-    /// `[count, (w_mom_lo, w_mom_hi, w_mass, val_q8<<16|fwhm, raw_mass_q8)*6, pad]`).
-    pub row_peaks_u32: &'a [u32],
-    /// Packed Top-6 column peaks (`w * PEAKS_STRIDE_U32` u32s: `[(pre_sat_col_val_q8<<8)|count, ...]`).
-    pub col_peaks_u32: &'a [u32],
-    /// Column saturated-core patch pairs `[ (y<<16)|x, yv_q8, ... ]` (2 u32s per patched pixel).
-    pub col_sat_pairs: &'a [u32],
-    /// True if column sat-fills exceeded `COL_SAT_CAP` (caller falls back to CPU for bit-exactness).
-    pub col_sat_overflow: bool,
+    /// `HOST_CACHED` luma rows `[y0..y1)` already burst-copied during Pass 1 upload (`rows * y_stride_bytes`),
+    /// so CPU Phase 2 never touches uncached Camera2 Gralloc `DirectByteBuffer` planes.
+    pub y_cached: &'a [u8],
+    pub y_stride_bytes: usize,
+    /// `HOST_CACHED` interleaved 2-byte chroma rows `[cy_lo..=cy_hi]` (`c_rows * uv_stride_bytes`).
+    pub uv_cached: &'a [u8],
+    pub uv_stride_bytes: usize,
+    pub cy_lo: usize,
+    pub uv_nv21: bool,
     pub upload_ms: f32,
     pub dispatch_ms: f32,
     pub device_name: &'a str,
@@ -1837,16 +1838,21 @@ impl GpuLaserPass1 {
         let roi_cap_need = h * 8;
         let resp_cap_need = h * resp_stride_bytes;
         let row_meta_cap_need = h * 16;
-        let sub_per_band = band_rows.div_ceil(45).clamp(1, MAX_GPU_SUB_BANDS / n_bands);
+        let sub_per_band = band_rows
+            .div_ceil(45)
+            .clamp(1, (MAX_GPU_SUB_BANDS / n_bands).max(1));
         let sub_rows = band_rows.div_ceil(sub_per_band);
-        let n_sub = n_bands * sub_per_band;
-        let col_stats_cap_need = 3 * (n_sub * w).max(MAX_GPU_SUB_BANDS * w) * 4;
         let col_peaks_off_u32 = rows * PEAKS_STRIDE_U32;
         let col_sat_off_u32 = col_peaks_off_u32 + w * PEAKS_STRIDE_U32;
-        let peaks_cap_need = (h * PEAKS_STRIDE_U32 + w * PEAKS_STRIDE_U32 + 1 + 2 * COL_SAT_CAP) * 4;
+        // Phase 2 runs on CPU (`BIG_LASER`), so bindings 6 & 7 only need tiny 64-byte dummy buffers
+        // to satisfy the shared 8-binding descriptor set layout (saving ~8 MB of GPU buffer RAM).
+        let col_stats_cap_need = 64usize;
+        let peaks_cap_need = 64usize;
 
-        let ok = self.ensure_buf(BufSlot::Y, y_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
-            && self.ensure_buf(BufSlot::Uv, uv_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
+        // Allocate Y & UV upload buffers with `prefer_cached = true` (`HOST_CACHED`) so CPU Phase 2
+        // reads L1/L2-cached RAM instead of stalling on uncached Camera2 Gralloc DMA-BUF loads.
+        let ok = self.ensure_buf(BufSlot::Y, y_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
+            && self.ensure_buf(BufSlot::Uv, uv_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
             && self.ensure_buf(BufSlot::Roi, roi_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
             && self.ensure_buf(BufSlot::Resp, resp_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
             && self.ensure_buf(BufSlot::RowMeta, row_meta_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
@@ -2013,13 +2019,6 @@ impl GpuLaserPass1 {
 
         unsafe {
             (self.fns.cmd_fill_buffer)(self.cmd_buf, self.hist_buf.buf, 0, 256 * 4, 0);
-            (self.fns.cmd_fill_buffer)(
-                self.cmd_buf,
-                self.peaks_buf.buf,
-                (col_sat_off_u32 * 4) as VkDeviceSize,
-                4,
-                0,
-            );
 
             let pre_barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2093,7 +2092,8 @@ impl GpuLaserPass1 {
                 &push as *const PushConstants as *const c_void,
             );
 
-            // Stage 1: Pass 1a (YUV -> resp_u32, row_meta, g_hist)
+            // Phase 1 ONLY on GPU: dense 2D per-pixel YUV -> resp_u32, row_meta, g_hist.
+            // Sparse branchy 1D row/column peak walks run ~10x faster on out-of-order CPU cores.
             (self.fns.cmd_bind_pipeline)(
                 self.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -2101,83 +2101,11 @@ impl GpuLaserPass1 {
             );
             (self.fns.cmd_dispatch)(self.cmd_buf, 1, rows as u32, 1);
 
-            let stage_barrier = VkMemoryBarrier {
-                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                p_next: ptr::null(),
-                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            };
-            (self.fns.cmd_pipeline_barrier)(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                &stage_barrier,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-            );
-
-            // Stage 2: Pass 1b (1 thread per row, 64 rows/WG: row sat-fill + hist update + Top-3 row_peaks)
-            (self.fns.cmd_bind_pipeline)(
-                self.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.row_peaks_pipeline,
-            );
-            let row_peaks_wg_x = (rows as u32).div_ceil(64);
-            (self.fns.cmd_dispatch)(self.cmd_buf, row_peaks_wg_x, 1, 1);
-
-            (self.fns.cmd_pipeline_barrier)(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                &stage_barrier,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-            );
-
-            // Stage 3: Zero-atomic fine sub-band column reduction over resp_u32 (including row sat-fills)
-            (self.fns.cmd_bind_pipeline)(
-                self.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.col_pipeline,
-            );
-            let col_wg_x = (resp_stride_u32 as u32).div_ceil(64);
-            (self.fns.cmd_dispatch)(self.cmd_buf, col_wg_x, n_sub as u32, 1);
-
-            (self.fns.cmd_pipeline_barrier)(
-                self.cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                &stage_barrier,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-            );
-
-            // Stage 4: Pass 2b+2c (coalesced column sat-fill patch list + Top-3 col_peaks)
-            (self.fns.cmd_bind_pipeline)(
-                self.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.col_peaks_pipeline,
-            );
-            let col_peaks_wg_x = (w as u32).div_ceil(64);
-            (self.fns.cmd_dispatch)(self.cmd_buf, col_peaks_wg_x, 1, 1);
-
             let post_barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 p_next: ptr::null(),
                 src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
             };
             (self.fns.cmd_pipeline_barrier)(
                 self.cmd_buf,
@@ -2220,26 +2148,17 @@ impl GpuLaserPass1 {
         }
         self.last_dispatch_ms = (t_disp0.elapsed().as_secs_f64() * 1000.0) as f32;
 
-        // Invalidate readback caches if non-coherent (col_stats stays GPU-internal).
-        if !self.resp_buf.coherent
-            || !self.row_meta_buf.coherent
-            || !self.hist_buf.coherent
-            || !self.peaks_buf.coherent
-        {
+        // Invalidate Phase 1 readback caches if non-coherent.
+        if !self.resp_buf.coherent || !self.row_meta_buf.coherent || !self.hist_buf.coherent {
             let mut ranges = [VkMappedMemoryRange {
                 s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
                 p_next: ptr::null(),
                 memory: 0,
                 offset: 0,
                 size: VK_WHOLE_SIZE,
-            }; 4];
+            }; 3];
             let mut n_r = 0usize;
-            for b in [
-                &self.resp_buf,
-                &self.row_meta_buf,
-                &self.hist_buf,
-                &self.peaks_buf,
-            ] {
+            for b in [&self.resp_buf, &self.row_meta_buf, &self.hist_buf] {
                 if !b.coherent {
                     ranges[n_r].memory = b.mem;
                     n_r += 1;
@@ -2257,31 +2176,29 @@ impl GpuLaserPass1 {
         }
 
         let resp_q8 = unsafe {
-            std::slice::from_raw_parts(self.resp_buf.mapped as *const u16, rows * resp_stride_u16)
+            std::slice::from_raw_parts_mut(self.resp_buf.mapped as *mut u16, rows * resp_stride_u16)
         };
         let row_meta = unsafe {
-            std::slice::from_raw_parts(self.row_meta_buf.mapped as *const [u32; 4], rows)
+            std::slice::from_raw_parts_mut(self.row_meta_buf.mapped as *mut [u32; 4], rows)
         };
         let hist = unsafe { &*(self.hist_buf.mapped as *const [u32; 256]) };
-        let peaks_total_u32 = col_sat_off_u32 + 1 + 2 * COL_SAT_CAP;
-        let peaks_all = unsafe {
-            std::slice::from_raw_parts(self.peaks_buf.mapped as *const u32, peaks_total_u32)
+        let y_cached = unsafe {
+            std::slice::from_raw_parts(self.y_buf.mapped as *const u8, rows * y_stride_bytes)
         };
-        let row_peaks_u32 = &peaks_all[0..col_peaks_off_u32];
-        let col_peaks_u32 = &peaks_all[col_peaks_off_u32..col_sat_off_u32];
-        let raw_sat_cnt = peaks_all[col_sat_off_u32] as usize;
-        let col_sat_overflow = raw_sat_cnt > COL_SAT_CAP;
-        let clamped_sat = raw_sat_cnt.min(COL_SAT_CAP);
-        let col_sat_pairs = &peaks_all[col_sat_off_u32 + 1..col_sat_off_u32 + 1 + 2 * clamped_sat];
+        let uv_cached = unsafe {
+            std::slice::from_raw_parts(self.uv_buf.mapped as *const u8, c_rows * uv_stride_bytes)
+        };
         Some(GpuPass1Output {
             resp_q8,
             resp_stride_u16,
             row_meta,
             hist,
-            row_peaks_u32,
-            col_peaks_u32,
-            col_sat_pairs,
-            col_sat_overflow,
+            y_cached,
+            y_stride_bytes,
+            uv_cached,
+            uv_stride_bytes,
+            cy_lo,
+            uv_nv21,
             upload_ms: self.last_upload_ms,
             dispatch_ms: self.last_dispatch_ms,
             device_name: self.device_name.as_str(),

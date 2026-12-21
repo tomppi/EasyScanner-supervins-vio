@@ -47,7 +47,7 @@ enum class VioDetectorMode(
     ),
     RACO_XFEAT_MIX(
         shortLabel = "Mix-A",
-        menuLabel = "Mix 200 RaCo + 200 XFeat (Opt A · W8A16)",
+        menuLabel = "Mix 100 RaCo + 100 XFeat (Opt A · W8A16)",
         assetName = "raco_fast.tflite",
         racoVariant = 0,
         mergeMode = 3,

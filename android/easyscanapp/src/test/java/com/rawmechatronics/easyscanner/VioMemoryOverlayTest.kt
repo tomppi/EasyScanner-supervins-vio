@@ -9,59 +9,40 @@ class VioMemoryOverlayTest {
 
     @Test
     fun shouldPreservePreScanMemory_respectsColdStartAndPreScanStates() {
-        // Cold start with empty memory resets cleanly
+        // Cold start with no box, no pre-scan pass, and no photos resets cleanly
         assertFalse(
             VioRunner.shouldPreservePreScanMemory(
                 targetBoxLocked = false,
-                localMapLandmarks = 0,
-                localMapFrozen = 0,
-                vioPointsOverlayOn = false,
-                trackRoiOn = false,
+                loopAnchorCount = 0,
                 preScanVioActive = false,
+                hasPreScanPhotos = false,
             ),
         )
-        // Explicit PRE-VIO pass with >= 10 landmarks preserves memory
+        // Explicit PRE-VIO pass with >= 3 loop keyframes preserves context
         assertTrue(
             VioRunner.shouldPreservePreScanMemory(
                 targetBoxLocked = false,
-                localMapLandmarks = 12,
-                localMapFrozen = 0,
-                vioPointsOverlayOn = false,
-                trackRoiOn = false,
+                loopAnchorCount = 4,
                 preScanVioActive = true,
+                hasPreScanPhotos = false,
             ),
         )
-        // Frozen memorized points (>= 15) always preserve memory even if overlay was toggled off
+        // Staged pre-scan HD photos always preserve context so photos & laser share one VIO frame
         assertTrue(
             VioRunner.shouldPreservePreScanMemory(
                 targetBoxLocked = false,
-                localMapLandmarks = 20,
-                localMapFrozen = 15,
-                vioPointsOverlayOn = false,
-                trackRoiOn = false,
+                loopAnchorCount = 0,
                 preScanVioActive = false,
+                hasPreScanPhotos = true,
             ),
         )
-        // PTS overlay or ROI active with >= 25 landmarks preserves memory
-        assertTrue(
-            VioRunner.shouldPreservePreScanMemory(
-                targetBoxLocked = false,
-                localMapLandmarks = 25,
-                localMapFrozen = 4,
-                vioPointsOverlayOn = true,
-                trackRoiOn = false,
-                preScanVioActive = false,
-            ),
-        )
-        // Locked 3D Scan Box always preserves memory even with 0 local map landmarks
+        // Locked 3D Scan Box always preserves context even with 0 keyframes
         assertTrue(
             VioRunner.shouldPreservePreScanMemory(
                 targetBoxLocked = true,
-                localMapLandmarks = 0,
-                localMapFrozen = 0,
-                vioPointsOverlayOn = false,
-                trackRoiOn = false,
+                loopAnchorCount = 0,
                 preScanVioActive = false,
+                hasPreScanPhotos = false,
             ),
         )
     }

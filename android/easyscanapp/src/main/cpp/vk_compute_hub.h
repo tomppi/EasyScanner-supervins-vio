@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -151,6 +152,27 @@ class VkComputeHub {
       int lk_win_size,
       float bilat_sigma_r,
       std::vector<cv::Mat>& out_pyr);
+
+  /// Fused single-upload, single-submit Vulkan 1.1 GPU pyramid builder for BOTH cam0 temporal
+  /// mono PyrLK (`out_mono_pyr`, notified immediately via `on_mono_ready` as soon as its row-striped
+  /// NEON Scharr finishes) AND cam0/cam1 rectified stereo PyrLK (`out_stereo_pyr0`, `out_stereo_pyr1`).
+  /// Uses a short bounded lock wait so background `vio-loop` MNN64 batches (~1 ms) never force live
+  /// VIO onto the CPU fallback, and backs all output `cv::Mat`s with zero-alloc `PyramidSlabPool` slabs.
+  bool buildVioPyramids(
+      const cv::Mat& raw0,
+      const cv::Mat& raw1,
+      bool want_mono,
+      int mono_max_level,
+      int mono_lk_win,
+      float mono_bilat_sigma_r,
+      bool want_stereo,
+      const StereoRectConfig& stereo_cfg,
+      std::vector<cv::Mat>& out_mono_pyr,
+      const std::function<void(std::vector<cv::Mat>&)>& on_mono_ready,
+      std::vector<cv::Mat>& out_stereo_pyr0,
+      std::vector<cv::Mat>& out_stereo_pyr1,
+      bool eager_cam0 = false,
+      const std::atomic<bool>* cancel_flag = nullptr);
 #endif
 
   VkComputeHub(const VkComputeHub&) = delete;

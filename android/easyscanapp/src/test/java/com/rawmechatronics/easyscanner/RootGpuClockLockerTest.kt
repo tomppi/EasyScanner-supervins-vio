@@ -49,4 +49,71 @@ class RootGpuClockLockerTest {
         assertTrue(restoreScript.contains("echo 80 >"))
         assertTrue(restoreScript.contains("echo 0 > \"\$KGSL/force_clk_on\""))
     }
+
+    @Test
+    fun scanActiveGpuClockPolicyLocksOnlyDuringActiveLaserScanOrRefit() {
+        assertTrue("Root GPU max-MHz lock should default ON for rooted devices", RootGpuClockLocker.DEFAULT_ENABLED)
+        // Active laser scan in resumed foreground -> LOCK
+        assertTrue(
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = false,
+                recordingActive = true, planeRefitActive = false, laserActive = true,
+            ),
+        )
+        // Active plane refit -> LOCK
+        assertTrue(
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = false,
+                recordingActive = false, planeRefitActive = true, laserActive = true,
+            ),
+        )
+        // Idle viewfinder preview (not recording, not refitting) -> OFF (no idle heat!)
+        assertEquals(
+            false,
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = false,
+                recordingActive = false, planeRefitActive = false, laserActive = true,
+            ),
+        )
+        // Non-VIO Fusion Pass 1 photos (laser suppressed, VIO off) -> OFF
+        assertEquals(
+            false,
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = false,
+                recordingActive = true, planeRefitActive = false, laserActive = false,
+                vioTrackingActive = false,
+            ),
+        )
+        // Active 30/60 Hz VIO warmup or tracking with Laser OFF -> LOCK (VkComputeHub pyramids!)
+        assertTrue(
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = false,
+                recordingActive = false, planeRefitActive = false, laserActive = false,
+                vioTrackingActive = true,
+            ),
+        )
+        // Post-scan frozen viewfinder or paused activity or user-disabled -> OFF (even if VIO flag set)
+        assertEquals(
+            false,
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = true, viewfinderFrozen = true,
+                recordingActive = true, planeRefitActive = false, laserActive = true,
+                vioTrackingActive = true,
+            ),
+        )
+        assertEquals(
+            false,
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = true, resumed = false, viewfinderFrozen = false,
+                recordingActive = true, planeRefitActive = false, laserActive = true,
+            ),
+        )
+        assertEquals(
+            false,
+            RootGpuClockLocker.shouldLockGpuClock(
+                enabled = false, resumed = true, viewfinderFrozen = false,
+                recordingActive = true, planeRefitActive = true, laserActive = true,
+            ),
+        )
+    }
 }

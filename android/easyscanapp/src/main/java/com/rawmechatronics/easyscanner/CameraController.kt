@@ -308,12 +308,12 @@ class CameraController(
 ) {
     private val thread = HandlerThread("es-camera").apply { start() }
     private val handler = Handler(thread.looper).also { h ->
-        // Pin lightweight 120 Hz Camera2 metadata/session callbacks onto LITTLE cores so tiny
-        // capture-completed interrupts never bounce onto BIG/PRIME mid-scan.
+        // Pin lightweight 120 Hz Camera2 metadata/session callbacks to 3-core LITTLE ({0,1,2}) at
+        // nice -4 above `vio-loop` (+4) so BIG_VIO ({5,6}), BIG_LASER ({3,4}), and PRIME ({7}) stay isolated.
         h.post {
             runCatching {
                 if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-camera", -2)
+                    NativeLib.nativePinCurrentThreadToLittle("es-camera", -4)
                 }
             }
         }
@@ -1163,9 +1163,12 @@ class CameraController(
 
     private fun stepDownConcurrentUwReader(rig: StereoCameraRig, current: Size): Size? {
         val fallbackSz = fallbackUwAnalysisSize(rig, current) ?: return null
+        val attemptedFps = settings?.targetFps?.let { tf ->
+            (if (tf > 30 && !uwHighFpsRefused) tf else minOf(tf, 30)).coerceAtLeast(1)
+        } ?: 30
         Log.w(
             TAG,
-            "Concurrent UW ${current.width}x${current.height} @ 30fps refused — stepping UW down to " +
+            "Concurrent UW ${current.width}x${current.height} @ ${attemptedFps}fps refused — stepping UW down to " +
                 "${fallbackSz.width}x${fallbackSz.height} before dropping concurrent mode",
         )
         uwAnalysisOverride = fallbackSz
@@ -1196,9 +1199,8 @@ class CameraController(
         uwSession?.close()
         uwSession = null
         val targetFps = settings?.targetFps ?: 30
-        // Cap concurrent Ultrawide stream to 30 Hz (VIO never consumes >30 Hz) while Wide keeps
-        // full 60 Hz for laser capture — halves UW ISP/MIPI bandwidth and SoC heat.
-        val uwFps = minOf(targetFps, 30).coerceAtLeast(1)
+        val tryingUwHighFps = targetFps > 30 && !uwHighFpsRefused
+        val uwFps = (if (tryingUwHighFps) targetFps else minOf(targetFps, 30)).coerceAtLeast(1)
         val cfg = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
             listOf(OutputConfiguration(uwr.surface)),
@@ -1212,6 +1214,12 @@ class CameraController(
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     if (uwDevice !== ud || uwReader !== uwr) return
+                    if (tryingUwHighFps) {
+                        Log.w(TAG, "Concurrent UW HAL refused ${usz.width}x${usz.height} @ ${uwFps}fps — falling back UW to 30fps")
+                        uwHighFpsRefused = true
+                        startUwConcurrentSession()
+                        return
+                    }
                     if (stepDownConcurrentUwReader(rig, usz) != null) {
                         startUwConcurrentSession()
                         return
@@ -1222,11 +1230,16 @@ class CameraController(
         )
         runCatching {
             val sb = ud.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            val uwFpsRange = pickFpsRange(rig.uwInfo.fpsRanges, uwFps) ?: Range(uwFps, uwFps)
+            val uwFpsRange = if (tryingUwHighFps) {
+                Range(uwFps, uwFps)
+            } else {
+                pickFpsRange(rig.uwInfo.fpsRanges, uwFps) ?: Range(uwFps, uwFps)
+            }
             sb.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, uwFpsRange)
             sb.set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
             sb.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
             sb.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            if (tryingUwHighFps) SamsungCameraVendor.applyHighFps(sb, uwFps)
             SamsungCameraVendor.applyLowLatency(sb)
             cfg.sessionParameters = sb.build()
             Log.i(TAG, "Configuring concurrent UW ${usz.width}x${usz.height} @ ${uwFps}fps low-latency session ($uwFpsRange)")
@@ -1235,7 +1248,10 @@ class CameraController(
             ud.createCaptureSession(cfg)
         } catch (e: Exception) {
             Log.w(TAG, "Concurrent UW createCaptureSession failed (${usz.width}x${usz.height} @ ${uwFps}fps): ${e.message}")
-            if (stepDownConcurrentUwReader(rig, usz) != null) {
+            if (tryingUwHighFps) {
+                uwHighFpsRefused = true
+                startUwConcurrentSession()
+            } else if (stepDownConcurrentUwReader(rig, usz) != null) {
                 startUwConcurrentSession()
             } else if (!fallbackConcurrentToLogical("UW createCaptureSession: ${e.message}")) {
                 onStereoStatus?.invoke(false, "UW session error: ${e.message}")
@@ -1248,7 +1264,8 @@ class CameraController(
         val rig = activeStereoRig ?: return
         val uwr = uwReader ?: return
         val st = settings ?: return
-        val uwFps = minOf(st.targetFps, 30).coerceAtLeast(1)
+        val tryingUwHighFps = st.targetFps > 30 && !uwHighFpsRefused
+        val uwFps = (if (tryingUwHighFps) st.targetFps else minOf(st.targetFps, 30)).coerceAtLeast(1)
         try {
             val b = ud.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(uwr.surface)
@@ -1256,8 +1273,13 @@ class CameraController(
             b.set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
             b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
             b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-            val fpsRange = pickFpsRange(rig.uwInfo.fpsRanges, uwFps) ?: Range(uwFps, uwFps)
+            val fpsRange = if (tryingUwHighFps) {
+                Range(uwFps, uwFps)
+            } else {
+                pickFpsRange(rig.uwInfo.fpsRanges, uwFps) ?: Range(uwFps, uwFps)
+            }
             b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+            if (tryingUwHighFps) SamsungCameraVendor.applyHighFps(b, uwFps)
             SamsungCameraVendor.applyLowLatency(b)
             if (rig.uwInfo.hasStabilizationOff) {
                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
@@ -1288,6 +1310,11 @@ class CameraController(
             s.setRepeatingRequest(b.build(), uwFrameCallback, handler)
         } catch (e: Exception) {
             Log.w(TAG, "Concurrent UW repeating request failed", e)
+            if (tryingUwHighFps) {
+                Log.w(TAG, "Concurrent UW repeating request refused ${uwFps}fps — falling back UW to 30fps")
+                uwHighFpsRefused = true
+                startUwConcurrentSession()
+            }
         }
     }
 
@@ -1295,6 +1322,8 @@ class CameraController(
     fun setAnalysisSize(size: Size) = handler.post {
         if (size == analysisSize) return@post
         analysisSize = size
+        highFpsRefused = false
+        uwHighFpsRefused = false
         startSession()
     }
 
@@ -1525,9 +1554,9 @@ class CameraController(
 
         val targetFps = settings?.targetFps ?: 30
         val wideHighRes = size.width.toLong() * size.height.toLong() > 4_000_000L
-        val tryingHighFps = targetFps > 30 && !highFpsRefused && !wideHighRes
+        val tryingHighFps = targetFps > 30 && !highFpsRefused
         val wideYuvMaxImages = when {
-            wideHighRes -> 6 // 12 MP YUV (~18.7 MB each): 6 buffers = ~112 MB headroom for 12 MP / 1920x1440 stereo
+            wideHighRes -> 6 // 12 MP YUV (~18.7 MB each): 6 buffers = ~112 MB headroom for 12 MP / 60 Hz stereo
             rig != null || tryingHighFps -> 8
             else -> 3
         }
@@ -1689,7 +1718,7 @@ class CameraController(
                     onSizeFailed(size)
                 }
             })
-        if (tryingHighFps || concurrentStereoActive) {
+        if (tryingHighFps || wideHighRes || concurrentStereoActive) {
             runCatching {
                 val sb = if (useLogicalPhysical && rig != null) {
                     d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW, setOf(rig.widePhysicalId, rig.uwPhysicalId))
@@ -1711,8 +1740,9 @@ class CameraController(
                 if (tryingHighFps) SamsungCameraVendor.applyHighFps(sb, effFps)
                 SamsungCameraVendor.applyLowLatency(sb)
                 if (useLogicalPhysical && rig != null) {
-                    val uwCapFps = minOf(effFps, 30, rig.uwInfo.fpsRanges.maxOfOrNull { it.upper } ?: 30).coerceAtLeast(1)
-                    val uwFpsRange = pickFpsRange(rig.uwInfo.fpsRanges, uwCapFps) ?: Range(uwCapFps, uwCapFps)
+                    val uwTryHigh = tryingHighFps && !uwHighFpsRefused
+                    val uwCapFps = (if (uwTryHigh) effFps else minOf(effFps, 30, rig.uwInfo.fpsRanges.maxOfOrNull { it.upper } ?: 30)).coerceAtLeast(1)
+                    val uwFpsRange = if (uwTryHigh) Range(uwCapFps, uwCapFps) else (pickFpsRange(rig.uwInfo.fpsRanges, uwCapFps) ?: Range(uwCapFps, uwCapFps))
                     runCatching { sb.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rFps, rig.widePhysicalId) }
                     runCatching { sb.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, uwFpsRange, rig.uwPhysicalId) }
                 }
@@ -1764,7 +1794,7 @@ class CameraController(
         val st = settings ?: return null
         val rig = activeStereoRig
         val wideHighRes = (analysisSize?.let { it.width.toLong() * it.height.toLong() > 4_000_000L }) == true
-        val wantHighFps = st.targetFps > 30 && !highFpsRefused && !wideHighRes
+        val wantHighFps = st.targetFps > 30 && !highFpsRefused
         val useLogicalPhysical = rig != null && !concurrentStereoActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
         val needPhysicalKeys = useLogicalPhysical
         val reqBuilder = if (needPhysicalKeys) {
@@ -1772,7 +1802,7 @@ class CameraController(
         } else {
             d.createCaptureRequest(template)
         }
-        val effectiveFps = (if (wideHighRes || (st.targetFps > 30 && highFpsRefused)) minOf(st.targetFps, 30) else st.targetFps).coerceAtLeast(1)
+        val effectiveFps = (if (st.targetFps > 30 && highFpsRefused) minOf(st.targetFps, 30) else st.targetFps).coerceAtLeast(1)
         return reqBuilder.also { b ->
             preview?.let { b.addTarget(it) }
             b.addTarget(r.surface)
@@ -1800,8 +1830,9 @@ class CameraController(
                 SamsungCameraVendor.applyHighFps(b, st.targetFps)
                 if (useLogicalPhysical && rig != null && fpsRange != null) {
                     val wideDurNs = 1_000_000_000L / effectiveFps
-                    val uwCapFps = minOf(effectiveFps, 30, rig.uwInfo.fpsRanges.maxOfOrNull { it.upper } ?: 30).coerceAtLeast(1)
-                    val uwFpsRange = pickFpsRange(rig.uwInfo.fpsRanges, uwCapFps) ?: Range(uwCapFps, uwCapFps)
+                    val uwTryHigh = !uwHighFpsRefused && effectiveFps > 30
+                    val uwCapFps = (if (uwTryHigh) effectiveFps else minOf(effectiveFps, 30, rig.uwInfo.fpsRanges.maxOfOrNull { it.upper } ?: 30)).coerceAtLeast(1)
+                    val uwFpsRange = if (uwTryHigh) Range(uwCapFps, uwCapFps) else (pickFpsRange(rig.uwInfo.fpsRanges, uwCapFps) ?: Range(uwCapFps, uwCapFps))
                     val uwDurNs = 1_000_000_000L / uwCapFps
                     runCatching { b.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange, rig.widePhysicalId) }
                     runCatching { b.setPhysicalCameraKey(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, uwFpsRange, rig.uwPhysicalId) }

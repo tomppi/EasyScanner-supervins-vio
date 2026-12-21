@@ -27,6 +27,7 @@ object VioLaserPlaneRefiner {
     data class InputFrame(
         val pose: RigidPose,
         val pointsCamM: FloatArray,
+        internal val rsTwist: LaserRollingShutter.FrameTwist? = null,
     )
 
     data class RefinementResult(
@@ -36,7 +37,286 @@ object VioLaserPlaneRefiner {
         val refinedErrorMm: Double,
         val viewAngleSpanDeg: Double,
         val clusterCount: Int,
+        val baAnchorHits: Int = 0,
+        val baDepthMadMm: Double = Double.NaN,
     )
+
+    private class BaLaserAnchors(
+        val count: Int,
+        val rx: FloatArray,
+        val ry: FloatArray,
+        val zBaMm: FloatArray,
+        val weights: FloatArray,
+        val depthToPlaneScale: Double,
+    )
+
+    /**
+     * Collects exact `(BA_3D ∩ laser_stripe)` camera-frame depth anchors by projecting globally
+     * bundle-adjusted 3D world landmarks into subsampled laser frames, linearly interpolating the
+     * exact undistorted laser stripe ray `(rx_las, ry_las)` at each BA landmark's stripe coordinate,
+     * and keeping only tight (`< 0.0025 rad`, ~1.7 px @ 960w) surface intersections inside a
+     * generous initial depth corridor (`±120 mm`).
+     *
+     * Because the laser ray `(rx_las, ry_las)` is noiseless and all BA triangulation noise stays
+     * strictly in the dependent depth variable `zBaMm`, optimizing `z_las(alpha, beta, B) - zBaMm`
+     * scaled by one fixed scalar `depthToPlaneScale` has **zero errors-in-variables attenuation
+     * bias** and **zero Jensen's inequality bias**, eliminating convex-object canyon shrinkage.
+     */
+    private fun collectBaLaserAnchors(
+        frames: List<InputFrame>,
+        initial: AutoLaserPlane.PlaneModel,
+        baPointsWorldM: FloatArray?,
+        maxZFilterM: Double,
+        sortVertical: Boolean,
+    ): BaLaserAnchors? {
+        if (baPointsWorldM == null || baPointsWorldM.size < 30 || frames.isEmpty()) return null
+        val nBaTotal = baPointsWorldM.size / 3
+        if (nBaTotal < 10) return null
+        val baStride = max(1, (nBaTotal + MAX_BA_WORLD_POINTS - 1) / MAX_BA_WORLD_POINTS)
+        val fStep = max(1, (frames.size + 119) / 120)
+
+        val n0x = initial.nx; val n0y = initial.ny; val n0z = initial.nz
+        val negD0M = -initial.dMm * 0.001
+
+        // Store raw hits in growable primitive arrays (capped at 24k, then evenly downsampled to MAX_BA_ANCHORS).
+        var cap = 2048
+        var hitRx = FloatArray(cap)
+        var hitRy = FloatArray(cap)
+        var hitZMm = FloatArray(cap)
+        var hitCount = 0
+
+        var mainArr = FloatArray(512)
+        var perpArr = FloatArray(512)
+        // Per-frame 1D stripe Z-buffer (0.005 rad bins along stripe) eliminates occluded back-wall
+        // and behind-object tabletop BA points without chopping the far (+Z) Gaussian tail of a
+        // single front surface: corridor BA landmarks (`<= 0.022 rad`) populate per-bin depth lists
+        // and split only at genuine multi-layer occlusion jumps (`> 14 mm` gap or `> med + 18 mm`).
+        val maxZBufBins = 320
+        val corrHitBin = IntArray(1536)
+        val corrHitZ = FloatArray(1536)
+        val binCutZ = FloatArray(maxZBufBins)
+        val binScratch = FloatArray(256)
+        val frameHitBin = IntArray(512)
+        val frameHitRx = FloatArray(512)
+        val frameHitRy = FloatArray(512)
+        val frameHitZ = FloatArray(512)
+        val rsInv4 = DoubleArray(4)
+
+        var fi = 0
+        while (fi < frames.size && hitCount < 24_000) {
+            val f = frames[fi]
+            fi += fStep
+            val pts = f.pointsCamM
+            val tw = f.rsTwist
+            val pc = pts.size / 3
+            if (pc < MIN_POINTS_PER_FRAME) continue
+            val pStride = max(1, (pc + 511) / 512)
+            var m = 0
+            var pi = 0
+            while (pi < pc && m < 512) {
+                var x = pts[pi * 3]
+                var y = pts[pi * 3 + 1]
+                var z = pts[pi * 3 + 2]
+                pi += pStride
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z < 0.08f || z > maxZFilterM.toFloat()) continue
+                if (tw != null && tw.invertMidToPreRs(x.toDouble(), y.toDouble(), z.toDouble(), 1.0, rsInv4)) {
+                    x = rsInv4[0].toFloat()
+                    y = rsInv4[1].toFloat()
+                    z = rsInv4[2].toFloat()
+                    if (z < 0.08f || z > maxZFilterM.toFloat()) continue
+                }
+                val rx = x / z
+                val ry = y / z
+                if (sortVertical) {
+                    mainArr[m] = ry
+                    perpArr[m] = rx
+                } else {
+                    mainArr[m] = rx
+                    perpArr[m] = ry
+                }
+                m++
+            }
+            if (m < 8) continue
+            // Insertion sort along dominant stripe axis (laser pixels are already nearly ordered).
+            for (i in 1 until m) {
+                val km = mainArr[i]
+                val kp = perpArr[i]
+                var j = i - 1
+                while (j >= 0 && mainArr[j] > km) {
+                    mainArr[j + 1] = mainArr[j]
+                    perpArr[j + 1] = perpArr[j]
+                    j--
+                }
+                mainArr[j + 1] = km
+                perpArr[j + 1] = kp
+            }
+            val mainMin = mainArr[0]
+            val mainMax = mainArr[m - 1]
+            val mainSpan = (mainMax - mainMin).coerceAtLeast(1e-4f)
+            val binRad = max(0.005f, mainSpan / (maxZBufBins - 1))
+            val invBinRad = 1.0f / binRad
+            val nBins = (kotlin.math.ceil((mainSpan * invBinRad).toDouble()).toInt() + 1).coerceIn(1, maxZBufBins)
+            for (b in 0 until nBins) binCutZ[b] = Float.POSITIVE_INFINITY
+
+            var perpMin = perpArr[0]
+            var perpMax = perpArr[0]
+            for (i in 1 until m) {
+                val pv = perpArr[i]
+                if (pv < perpMin) perpMin = pv
+                if (pv > perpMax) perpMax = pv
+            }
+            val perpCorridorRad = 0.022f
+            val perpLo = perpMin - perpCorridorRad
+            val perpHi = perpMax + perpCorridorRad
+
+            val r = f.pose.r
+            val t = f.pose.t
+            val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
+            val r3 = r[3]; val r4 = r[4]; val r5 = r[5]
+            val r6 = r[6]; val r7 = r[7]; val r8 = r[8]
+            val tx = t[0]; val ty = t[1]; val tz = t[2]
+
+            var fHits = 0
+            var cHits = 0
+            var bi = 0
+            while (bi < nBaTotal && fHits < 512) {
+                val wx = baPointsWorldM[bi * 3].toDouble()
+                val wy = baPointsWorldM[bi * 3 + 1].toDouble()
+                val wz = baPointsWorldM[bi * 3 + 2].toDouble()
+                bi += baStride
+                if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
+                var zc = r6 * wx + r7 * wy + r8 * wz + tz
+                if (zc < 0.08 || zc > maxZFilterM) continue
+                var xc = r0 * wx + r1 * wy + r2 * wz + tx
+                var yc = r3 * wx + r4 * wy + r5 * wz + ty
+                if (tw != null && tw.invertMidToPreRs(xc, yc, zc, 1.0, rsInv4)) {
+                    xc = rsInv4[0]
+                    yc = rsInv4[1]
+                    zc = rsInv4[2]
+                    if (zc < 0.08 || zc > maxZFilterM) continue
+                }
+                val invZ = 1.0 / zc
+                val brx = (xc * invZ).toFloat()
+                val bry = (yc * invZ).toFloat()
+                val bMain = if (sortVertical) bry else brx
+                if (bMain <= mainMin || bMain >= mainMax) continue
+                val bPerp = if (sortVertical) brx else bry
+                if (bPerp < perpLo || bPerp > perpHi) continue
+
+                // Binary search first index i1 with mainArr[i1] >= bMain.
+                var lo = 0
+                var hi = m - 1
+                while (lo < hi) {
+                    val mid = (lo + hi) ushr 1
+                    if (mainArr[mid] < bMain) lo = mid + 1 else hi = mid
+                }
+                val i1 = lo
+                val i0 = i1 - 1
+                if (i0 < 0 || i1 >= m) continue
+                val dm = mainArr[i1] - mainArr[i0]
+                if (dm <= 1e-6f || dm > 0.006f) continue
+                // Never linearly interpolate across a depth-jump discontinuity (e.g. object edge to tabletop).
+                if (abs(perpArr[i1] - perpArr[i0]) > 0.015f) continue
+                val frac = (bMain - mainArr[i0]) / dm
+                val perpInterp = perpArr[i0] + frac * (perpArr[i1] - perpArr[i0])
+                val perpDiff = abs(perpInterp - bPerp)
+                if (perpDiff > perpCorridorRad) continue
+
+                val rxLas = if (sortVertical) perpInterp else bMain
+                val ryLas = if (sortVertical) bMain else perpInterp
+                val den0 = n0x * rxLas + n0y * ryLas + n0z
+                if (den0 <= 0.03) continue
+                val zLas0 = negD0M / den0
+                if (!zLas0.isFinite() || abs(zLas0 - zc) > BA_INITIAL_DEPTH_CORRIDOR_M) continue
+
+                val bin = ((bMain - mainMin) * invBinRad).toInt().coerceIn(0, nBins - 1)
+                val zf = zc.toFloat()
+                if (cHits < corrHitBin.size) {
+                    corrHitBin[cHits] = bin
+                    corrHitZ[cHits] = zf
+                    cHits++
+                }
+                if (perpDiff <= BA_STRIPE_MATCH_RAD) {
+                    frameHitBin[fHits] = bin
+                    frameHitRx[fHits] = rxLas
+                    frameHitRy[fHits] = ryLas
+                    frameHitZ[fHits] = zf
+                    fHits++
+                }
+            }
+            if (fHits == 0) continue
+
+            // Gap-based front-layer separator per bin [b-1..b+1] across wider corridor BA hits:
+            // keeps 100% of a single front surface's symmetric noise distribution (zero near-Z bias!)
+            // while rejecting occluded back-wall / tabletop layers separated by > 14 mm depth jumps.
+            for (b in 0 until nBins) {
+                var sc = 0
+                for (ci in 0 until cHits) {
+                    if (abs(corrHitBin[ci] - b) <= 1 && sc < binScratch.size) {
+                        binScratch[sc++] = corrHitZ[ci]
+                    }
+                }
+                if (sc == 0) continue
+                binScratch.sort(0, sc)
+                var frontEnd = 1
+                while (frontEnd < sc) {
+                    val gap = binScratch[frontEnd] - binScratch[frontEnd - 1]
+                    val medFront = binScratch[(frontEnd - 1) / 2]
+                    if (gap > 0.014f || binScratch[frontEnd] > medFront + 0.018f) break
+                    frontEnd++
+                }
+                binCutZ[b] = binScratch[frontEnd - 1] + 0.006f
+            }
+
+            for (k in 0 until fHits) {
+                if (hitCount >= 24_000) break
+                val b = frameHitBin[k]
+                if (frameHitZ[k] > binCutZ[b]) continue
+                if (hitCount >= cap) {
+                    val newCap = min(24_000, cap * 2)
+                    hitRx = hitRx.copyOf(newCap)
+                    hitRy = hitRy.copyOf(newCap)
+                    hitZMm = hitZMm.copyOf(newCap)
+                    cap = newCap
+                }
+                hitRx[hitCount] = frameHitRx[k]
+                hitRy[hitCount] = frameHitRy[k]
+                hitZMm[hitCount] = frameHitZ[k] * 1000.0f
+                hitCount++
+            }
+        }
+        if (hitCount < MIN_BA_ANCHORS) return null
+
+        val outCount = min(hitCount, MAX_BA_ANCHORS)
+        val outRx = FloatArray(outCount)
+        val outRy = FloatArray(outCount)
+        val outZ = FloatArray(outCount)
+        if (outCount == hitCount) {
+            System.arraycopy(hitRx, 0, outRx, 0, outCount)
+            System.arraycopy(hitRy, 0, outRy, 0, outCount)
+            System.arraycopy(hitZMm, 0, outZ, 0, outCount)
+        } else {
+            for (k in 0 until outCount) {
+                val src = ((k.toLong() * hitCount) / outCount).toInt()
+                outRx[k] = hitRx[src]
+                outRy[k] = hitRy[src]
+                outZ[k] = hitZMm[src]
+            }
+        }
+        val zSorted = outZ.copyOf().also { it.sort() }
+        val medZMm = zSorted[outCount / 2].toDouble().coerceIn(100.0, 1000.0)
+        // Per-anchor weight from the NOISELESS laser ray `zLas0(rx, ry)` (uncorrelated with BA
+        // triangulation noise -> zero attenuation/Jensen bias) so foreground object anchors are not
+        // drowned out by 4x-noisier distant background/desk BA points.
+        val outW = FloatArray(outCount)
+        for (k in 0 until outCount) {
+            val den0 = (n0x * outRx[k] + n0y * outRy[k] + n0z).coerceAtLeast(0.03)
+            val zLas0Mm = initial.baselineMm / den0
+            outW[k] = (medZMm / zLas0Mm).coerceIn(0.45, 2.20).toFloat()
+        }
+        val depthScale = (initial.baselineMm / medZMm).coerceIn(0.08, 0.35)
+        return BaLaserAnchors(outCount, outRx, outRy, outZ, outW, depthScale)
+    }
 
     private class ViewCluster(
         val count: Int,
@@ -62,8 +342,182 @@ object VioLaserPlaneRefiner {
      * - the camera did not orbit across >= 2 distinct viewpoints (`>= 25°` apart), or
      * - the initial plane is already well-aligned (never perturbs an already-calibrated plane).
      */
+    internal val hasNativePlaneRefiner: Boolean by lazy {
+        runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+    }
+
+    internal fun packTwists15OrNull(twists: List<LaserRollingShutter.FrameTwist?>): DoubleArray? {
+        if (twists.all { it == null }) return null
+        val out = DoubleArray(twists.size * 15)
+        for (i in twists.indices) {
+            val tw = twists[i] ?: continue
+            val b = i * 15
+            out[b] = tw.skewSec
+            out[b + 1] = tw.omX
+            out[b + 2] = tw.omY
+            out[b + 3] = tw.omZ
+            out[b + 4] = tw.velXMps
+            out[b + 5] = tw.velYMps
+            out[b + 6] = tw.velZMps
+            out[b + 7] = tw.fy
+            out[b + 8] = tw.cy
+            out[b + 9] = tw.frameHeight.toDouble()
+            out[b + 10] = tw.k1
+            out[b + 11] = tw.k2
+            out[b + 12] = tw.p1
+            out[b + 13] = tw.p2
+            out[b + 14] = tw.k3
+        }
+        return out
+    }
+
+    private class PackedNativeFrames(
+        val numFrames: Int,
+        val poses12: DoubleArray,
+        val allPointsCamM: FloatArray,
+        val pointCounts: IntArray,
+        val twists15: DoubleArray?,
+    )
+
+    private fun packInputFrames(frames: List<InputFrame>): PackedNativeFrames {
+        val n = frames.size
+        val poses12 = DoubleArray(n * 12)
+        val counts = IntArray(n)
+        var totalPts = 0
+        var anyTwist = false
+        for (i in 0 until n) {
+            val f = frames[i]
+            val pc = f.pointsCamM.size / 3
+            counts[i] = pc
+            totalPts += pc
+            if (f.rsTwist != null) anyTwist = true
+            System.arraycopy(f.pose.r, 0, poses12, i * 12, 9)
+            System.arraycopy(f.pose.t, 0, poses12, i * 12 + 9, 3)
+        }
+        val allPts = FloatArray(totalPts * 3)
+        var cursor = 0
+        for (i in 0 until n) {
+            val copyLen = counts[i] * 3
+            if (copyLen > 0) {
+                System.arraycopy(frames[i].pointsCamM, 0, allPts, cursor, copyLen)
+                cursor += copyLen
+            }
+        }
+        val twists15 = if (anyTwist) packTwists15OrNull(frames.map { it.rsTwist }) else null
+        return PackedNativeFrames(n, poses12, allPts, counts, twists15)
+    }
+
+    internal fun unpackRefinementResult26(r: DoubleArray): RefinementResult {
+        val initial = AutoLaserPlane.PlaneModel(
+            nx = r[0], ny = r[1], nz = r[2], dMm = r[3],
+            residualMadMm = r[4],
+            inlierCount = r[5].toInt(),
+            zSpanMm = r[6],
+            source = AutoLaserPlane.SOURCE_STEREO,
+        )
+        val refined = AutoLaserPlane.PlaneModel(
+            nx = r[7], ny = r[8], nz = r[9], dMm = r[10],
+            residualMadMm = r[11],
+            inlierCount = r[12].toInt(),
+            zSpanMm = r[13],
+            source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+            totalPoints = r[14].toInt(),
+            activeBins = r[15].toInt(),
+            framesAccepted = r[16].toInt(),
+            azimuthSpanDeg = r[17],
+            deskMadMm = r[18],
+        )
+        return RefinementResult(
+            initialPlane = initial,
+            refinedPlane = refined,
+            initialErrorMm = r[19],
+            refinedErrorMm = r[20],
+            viewAngleSpanDeg = r[21],
+            clusterCount = r[22].toInt(),
+            baAnchorHits = r[23].toInt(),
+            baDepthMadMm = r[24],
+        )
+    }
+
+    internal fun reprojectFramesBatchMeters(
+        framesPointsCamM: List<FloatArray>,
+        twists: List<LaserRollingShutter.FrameTwist?>,
+        plane: AutoLaserPlane.PlaneModel,
+        zMinM: Float = 0.06f,
+        zMaxM: Float = 1.10f,
+    ): List<FloatArray> {
+        val nFrames = framesPointsCamM.size
+        if (nFrames == 0) return emptyList()
+        if (hasNativePlaneRefiner) {
+            val nativeOut = runCatching {
+                val counts = IntArray(nFrames)
+                val offsetsPts = IntArray(nFrames)
+                var totalPts = 0
+                for (i in 0 until nFrames) {
+                    offsetsPts[i] = totalPts
+                    val pc = framesPointsCamM[i].size / 3
+                    counts[i] = pc
+                    totalPts += pc
+                }
+                val inPts = FloatArray(totalPts * 3)
+                for (i in 0 until nFrames) {
+                    val copyLen = counts[i] * 3
+                    if (copyLen > 0) {
+                        System.arraycopy(framesPointsCamM[i], 0, inPts, offsetsPts[i] * 3, copyLen)
+                    }
+                }
+                val twists15 = packTwists15OrNull(twists)
+                val outPts = FloatArray(totalPts * 3)
+                val outCounts = IntArray(nFrames)
+                val totalKept = NativeLib.nativeReprojectLaserFramesRs(
+                    numFrames = nFrames,
+                    allPointsCamM = inPts,
+                    framePointCounts = counts,
+                    frameTwists15 = twists15,
+                    planeNx = plane.nx, planeNy = plane.ny, planeNz = plane.nz, planeDMm = plane.dMm,
+                    zMinM = zMinM, zMaxM = zMaxM,
+                    outPointsCamM = outPts,
+                    outFramePointCounts = outCounts,
+                )
+                if (totalKept < 0) return@runCatching null
+                List(nFrames) { f ->
+                    val kept = outCounts[f]
+                    if (kept <= 0) FloatArray(0)
+                    else outPts.copyOfRange(offsetsPts[f] * 3, offsetsPts[f] * 3 + kept * 3)
+                }
+            }.getOrNull()
+            if (nativeOut != null) return nativeOut
+        }
+        return List(nFrames) { i ->
+            reprojectFramePointsMeters(
+                pointsCamM = framesPointsCamM[i],
+                plane = plane,
+                zMinM = zMinM,
+                zMaxM = zMaxM,
+                rsTwist = twists.getOrNull(i),
+            )
+        }
+    }
+
     fun refine(frames: List<InputFrame>): RefinementResult? {
         if (frames.size < 16) return null
+        if (hasNativePlaneRefiner) {
+            val nativeAttempt = runCatching {
+                val p = packInputFrames(frames)
+                val out26 = DoubleArray(26)
+                val ok = NativeLib.nativeLaserPlaneRefineOrbit(
+                    numFrames = p.numFrames,
+                    framePoses12 = p.poses12,
+                    allPointsCamM = p.allPointsCamM,
+                    framePointCounts = p.pointCounts,
+                    frameTwists15 = p.twists15,
+                    rollOnly = false,
+                    outResult26 = out26,
+                )
+                true to (if (ok) unpackRefinementResult26(out26) else null)
+            }.getOrNull()
+            if (nativeAttempt != null) return nativeAttempt.second
+        }
 
         val initial = fitInitialPlaneMm(frames) ?: return null
         if (initial.residualMadMm > MAX_INITIAL_PLANE_MAD_MM) return null
@@ -396,6 +850,23 @@ object VioLaserPlaneRefiner {
      */
     fun refineRollOnly(frames: List<InputFrame>): RefinementResult? {
         if (frames.size < 24) return null
+        if (hasNativePlaneRefiner) {
+            val nativeAttempt = runCatching {
+                val p = packInputFrames(frames)
+                val out26 = DoubleArray(26)
+                val ok = NativeLib.nativeLaserPlaneRefineOrbit(
+                    numFrames = p.numFrames,
+                    framePoses12 = p.poses12,
+                    allPointsCamM = p.allPointsCamM,
+                    framePointCounts = p.pointCounts,
+                    frameTwists15 = p.twists15,
+                    rollOnly = true,
+                    outResult26 = out26,
+                )
+                true to (if (ok) unpackRefinementResult26(out26) else null)
+            }.getOrNull()
+            if (nativeAttempt != null) return nativeAttempt.second
+        }
         val initial = fitInitialPlaneMm(frames) ?: return null
         if (initial.residualMadMm > MAX_INITIAL_PLANE_MAD_MM) return null
 
@@ -608,10 +1079,176 @@ object VioLaserPlaneRefiner {
      * sectors and `>= 60°`) and requires vertical walls to improve without degrading horizontal
      * surfaces — never optimizes 3-DoF `(baseline, yaw)` on a flat tabletop alone.
      */
-    fun refinePostGlobalBa(frames: List<InputFrame>): RefinementResult? {
-        if (frames.size < 24) return null
-        val initial = fitInitialPlaneMm(frames) ?: return null
-        if (initial.residualMadMm > MAX_INITIAL_PLANE_MAD_MM) return null
+    fun refinePostGlobalBa(
+        frames: List<InputFrame>,
+        baPointsWorldM: FloatArray? = null,
+    ): RefinementResult? =
+        refinePostGlobalBaInternal(frames, liveCalibrationMode = false, baPointsWorldM = baPointsWorldM)
+
+    /**
+     * Live Board-Free 3D VIO-Orbit laser-plane calibrator: uses exact multi-view 3D cross-viewpoint
+     * vertical-wall + horizontal-surface self-consistency directly on pure Stereo-UW-VIO camera
+     * poses (`R_i, t_i`) and undistorted laser rays — optionally anchored to globally bundle-adjusted
+     * 3D Stereo-UW visual landmarks ([baPointsWorldM]) to lock exact `1.000x` metric depth even on
+     * convex objects.
+     *
+     * Accepts any 3D object resting on a desk (e.g. a cube, box, or mug) orbited across `>= 3`
+     * viewing angles spanning `>= 60°`. When the initial seed plane is rough (`initScore > 3.5 mm`),
+     * optionally bootstraps via the wide multi-cluster coarse search before running the continuous
+     * 3-DoF canyon-aligned Nelder-Mead polish.
+     */
+    fun refineLiveOrbit(
+        frames: List<InputFrame>,
+        allowWideBootstrap: Boolean = true,
+        diagOut: StringBuilder? = null,
+        baPointsWorldM: FloatArray? = null,
+    ): RefinementResult? {
+        if (frames.size < 20) {
+            diagOut?.append("few_frames(${frames.size})")
+            return null
+        }
+        if (hasNativePlaneRefiner) {
+            val nativeAttempt = runCatching {
+                val p = packInputFrames(frames)
+                val out26 = DoubleArray(26)
+                val diagHolder = if (diagOut != null) arrayOfNulls<String>(1) else null
+                val ok = NativeLib.nativeLaserPlaneRefinePostBa(
+                    numFrames = p.numFrames,
+                    framePoses12 = p.poses12,
+                    allPointsCamM = p.allPointsCamM,
+                    framePointCounts = p.pointCounts,
+                    frameTwists15 = p.twists15,
+                    baPointsWorldM = baPointsWorldM,
+                    mode = if (allowWideBootstrap) 3 else 2,
+                    outResult26 = out26,
+                    outDiag1 = diagHolder,
+                )
+                diagHolder?.get(0)?.let { if (it.isNotEmpty()) diagOut?.append(it) }
+                true to (if (ok) unpackRefinementResult26(out26) else null)
+            }.getOrNull()
+            if (nativeAttempt != null) return nativeAttempt.second
+        }
+        val wantBaAnchors = baPointsWorldM != null && baPointsWorldM.size >= 30
+        val directDiag = StringBuilder()
+        var direct = refinePostGlobalBaInternal(
+            frames,
+            liveCalibrationMode = true,
+            diagOut = directDiag,
+            baPointsWorldM = baPointsWorldM,
+        )
+        // If direct converged geometrically from a rough seed before BA anchors fell inside ±120 mm,
+        // re-project once onto direct.refinedPlane so BA 3D anchors lock exact 1.000x metric scale.
+        if (direct != null && wantBaAnchors && direct.baAnchorHits < MIN_BA_ANCHORS) {
+            val repDirect = ArrayList<InputFrame>(frames.size)
+            for (f in frames) {
+                val rp = reprojectFramePointsMeters(f.pointsCamM, direct.refinedPlane, rsTwist = f.rsTwist)
+                if (rp.size >= MIN_POINTS_PER_FRAME * 3) {
+                    repDirect.add(InputFrame(f.pose, rp, f.rsTwist))
+                }
+            }
+            if (repDirect.size >= 20) {
+                val reAnchorDiag = StringBuilder()
+                val reAnchored = refinePostGlobalBaInternal(
+                    repDirect,
+                    liveCalibrationMode = true,
+                    diagOut = reAnchorDiag,
+                    baPointsWorldM = baPointsWorldM,
+                )
+                if (reAnchored != null && reAnchored.baAnchorHits >= MIN_BA_ANCHORS) {
+                    direct = reAnchored.copy(
+                        initialPlane = direct.initialPlane,
+                        initialErrorMm = direct.initialErrorMm,
+                    )
+                    directDiag.clear()
+                    directDiag.append("reBA+")?.append(reAnchorDiag)
+                }
+            }
+        }
+        if (direct != null && direct.refinedErrorMm <= LIVE_ORBIT_MAX_FINAL_THICK_MM &&
+            (!wantBaAnchors || direct.baAnchorHits >= MIN_BA_ANCHORS || !allowWideBootstrap)
+        ) {
+            diagOut?.append(directDiag)
+            return direct
+        }
+        if (!allowWideBootstrap) {
+            diagOut?.append(directDiag)
+            return direct
+        }
+        // Wide coarse bootstrap when starting from an uncalibrated or far-off seed (e.g. 50 mm default).
+        val wide = refine(frames)
+        if (wide == null) {
+            diagOut?.append(directDiag)
+            return direct
+        }
+        val reprojected = ArrayList<InputFrame>(frames.size)
+        for (f in frames) {
+            val rp = reprojectFramePointsMeters(f.pointsCamM, wide.refinedPlane, rsTwist = f.rsTwist)
+            if (rp.size >= MIN_POINTS_PER_FRAME * 3) {
+                reprojected.add(InputFrame(f.pose, rp, f.rsTwist))
+            }
+        }
+        if (reprojected.size < 20) {
+            diagOut?.append(directDiag)
+            return direct
+        }
+        val polishDiag = StringBuilder()
+        val polished = refinePostGlobalBaInternal(
+            reprojected,
+            liveCalibrationMode = true,
+            diagOut = polishDiag,
+            baPointsWorldM = baPointsWorldM,
+        )
+        if (polished == null) {
+            diagOut?.append("boot(")?.append(polishDiag)?.append(')')
+            return direct
+        }
+        diagOut?.append("boot+")?.append(polishDiag)
+        return polished.copy(
+            initialPlane = wide.initialPlane,
+            initialErrorMm = wide.initialErrorMm,
+        )
+    }
+
+    private fun refinePostGlobalBaInternal(
+        frames: List<InputFrame>,
+        liveCalibrationMode: Boolean,
+        diagOut: StringBuilder? = null,
+        baPointsWorldM: FloatArray? = null,
+    ): RefinementResult? {
+        if (frames.size < (if (liveCalibrationMode) 20 else 24)) {
+            diagOut?.append("few_frames(${frames.size})")
+            return null
+        }
+        if (hasNativePlaneRefiner) {
+            val nativeAttempt = runCatching {
+                val p = packInputFrames(frames)
+                val out26 = DoubleArray(26)
+                val diagHolder = if (diagOut != null) arrayOfNulls<String>(1) else null
+                val ok = NativeLib.nativeLaserPlaneRefinePostBa(
+                    numFrames = p.numFrames,
+                    framePoses12 = p.poses12,
+                    allPointsCamM = p.allPointsCamM,
+                    framePointCounts = p.pointCounts,
+                    frameTwists15 = p.twists15,
+                    baPointsWorldM = baPointsWorldM,
+                    mode = if (liveCalibrationMode) 1 else 0,
+                    outResult26 = out26,
+                    outDiag1 = diagHolder,
+                )
+                diagHolder?.get(0)?.let { if (it.isNotEmpty()) diagOut?.append(it) }
+                true to (if (ok) unpackRefinementResult26(out26) else null)
+            }.getOrNull()
+            if (nativeAttempt != null) return nativeAttempt.second
+        }
+        val initial = fitInitialPlaneMm(frames)
+        if (initial == null) {
+            diagOut?.append("init_plane_null")
+            return null
+        }
+        if (initial.residualMadMm > MAX_INITIAL_PLANE_MAD_MM) {
+            diagOut?.append("init_mad_high(%.1f)".format(java.util.Locale.US, initial.residualMadMm))
+            return null
+        }
 
         val maxZFilterM = max(0.90, initial.baselineMm * 0.008).coerceAtMost(1.25)
         val maxZProjM = max(1.05, maxZFilterM + 0.15)
@@ -634,11 +1271,29 @@ object VioLaserPlaneRefiner {
         val maxHorizRays = maxRaysPerSector * 12
         val vRx = FloatArray(maxVertRays)
         val vRy = FloatArray(maxVertRays)
+        val vRmx = FloatArray(maxVertRays)
+        val vRmy = FloatArray(maxVertRays)
+        val vRmz = FloatArray(maxVertRays)
+        val vVdx = FloatArray(maxVertRays)
+        val vVdy = FloatArray(maxVertRays)
+        val vVdz = FloatArray(maxVertRays)
         // Adjacent stripe rays for exact per-candidate vertical stripe tangent t1.
         val vRxA = FloatArray(maxVertRays)
         val vRyA = FloatArray(maxVertRays)
+        val vRmxA = FloatArray(maxVertRays)
+        val vRmyA = FloatArray(maxVertRays)
+        val vRmzA = FloatArray(maxVertRays)
+        val vVdxA = FloatArray(maxVertRays)
+        val vVdyA = FloatArray(maxVertRays)
+        val vVdzA = FloatArray(maxVertRays)
         val vRxB = FloatArray(maxVertRays)
         val vRyB = FloatArray(maxVertRays)
+        val vRmxB = FloatArray(maxVertRays)
+        val vRmyB = FloatArray(maxVertRays)
+        val vRmzB = FloatArray(maxVertRays)
+        val vVdxB = FloatArray(maxVertRays)
+        val vVdyB = FloatArray(maxVertRays)
+        val vVdzB = FloatArray(maxVertRays)
         val vFrame = IntArray(maxVertRays)
         val vSec = IntArray(maxVertRays)
         val vSecCount = IntArray(12)
@@ -646,6 +1301,12 @@ object VioLaserPlaneRefiner {
 
         val hRx = FloatArray(maxHorizRays)
         val hRy = FloatArray(maxHorizRays)
+        val hRmx = FloatArray(maxHorizRays)
+        val hRmy = FloatArray(maxHorizRays)
+        val hRmz = FloatArray(maxHorizRays)
+        val hVdx = FloatArray(maxHorizRays)
+        val hVdy = FloatArray(maxHorizRays)
+        val hVdz = FloatArray(maxHorizRays)
         val hFrame = IntArray(maxHorizRays)
         val hSec = IntArray(maxHorizRays)
         val hSecCount = IntArray(12)
@@ -657,6 +1318,16 @@ object VioLaserPlaneRefiner {
         var camX = FloatArray(512)
         var camY = FloatArray(512)
         var camZ = FloatArray(512)
+        val preRxTmp = FloatArray(512)
+        val preRyTmp = FloatArray(512)
+        val rmxTmp = FloatArray(512)
+        val rmyTmp = FloatArray(512)
+        val rmzTmp = FloatArray(512)
+        val vdxTmp = FloatArray(512)
+        val vdyTmp = FloatArray(512)
+        val vdzTmp = FloatArray(512)
+        val rsInv4 = DoubleArray(4)
+        val rsRot3 = DoubleArray(3)
         var wX = DoubleArray(512)
         var wY = DoubleArray(512)
         var wZ = DoubleArray(512)
@@ -684,6 +1355,7 @@ object VioLaserPlaneRefiner {
 
             // Collect valid points for this frame (capped at 512 evenly spaced points).
             val pStride = max(1, (pc + 511) / 512)
+            val tw = f.rsTwist
             var m = 0
             var pi = 0
             while (pi < pc && m < 512) {
@@ -693,21 +1365,46 @@ object VioLaserPlaneRefiner {
                 pi += pStride
                 if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z < 0.08f || z > maxZFilterM.toFloat()) continue
                 camX[m] = x; camY[m] = y; camZ[m] = z
+                if (tw != null && tw.invertMidToPreRs(x.toDouble(), y.toDouble(), z.toDouble(), 1.0, rsInv4)) {
+                    val prx = rsInv4[0] / rsInv4[2]
+                    val pry = rsInv4[1] / rsInv4[2]
+                    val dt = rsInv4[3]
+                    tw.rotateRay(prx, pry, 1.0, dt, rsRot3)
+                    preRxTmp[m] = prx.toFloat()
+                    preRyTmp[m] = pry.toFloat()
+                    rmxTmp[m] = rsRot3[0].toFloat()
+                    rmyTmp[m] = rsRot3[1].toFloat()
+                    rmzTmp[m] = rsRot3[2].toFloat()
+                    vdxTmp[m] = (tw.velXMps * dt).toFloat()
+                    vdyTmp[m] = (tw.velYMps * dt).toFloat()
+                    vdzTmp[m] = (tw.velZMps * dt).toFloat()
+                } else {
+                    val prx = x / z
+                    val pry = y / z
+                    preRxTmp[m] = prx
+                    preRyTmp[m] = pry
+                    rmxTmp[m] = prx
+                    rmyTmp[m] = pry
+                    rmzTmp[m] = 1.0f
+                    vdxTmp[m] = 0.0f
+                    vdyTmp[m] = 0.0f
+                    vdzTmp[m] = 0.0f
+                }
                 sortIdx[m] = m
                 m++
             }
             if (m < 8) continue
 
-            // Insertion sort indices along the stripe's normalized image coordinate (`ry` for
+            // Insertion sort indices along the stripe's normalized pre-RS image coordinate (`ry` for
             // vertical stripes, `rx` for horizontal stripes), NOT metric camY/camX, because a
             // foreground object and background tabletop at different depths share metric coords.
             for (i in 1 until m) {
                 val key = sortIdx[i]
-                val kCoord = if (sortVertical) camY[key] / camZ[key] else camX[key] / camZ[key]
+                val kCoord = if (sortVertical) preRyTmp[key] else preRxTmp[key]
                 var j = i - 1
                 while (j >= 0) {
                     val sj = sortIdx[j]
-                    val sCoord = if (sortVertical) camY[sj] / camZ[sj] else camX[sj] / camZ[sj]
+                    val sCoord = if (sortVertical) preRyTmp[sj] else preRxTmp[sj]
                     if (sCoord <= kCoord) break
                     sortIdx[j + 1] = sj
                     j--
@@ -768,15 +1465,30 @@ object VioLaserPlaneRefiner {
                     val off = enc and 3
                     val origA = sortIdx[sPos - off]
                     val origB = sortIdx[sPos + off]
-                    val z = camZ[orig]
-                    val zA = camZ[origA]
-                    val zB = camZ[origB]
-                    vRx[nVert] = camX[orig] / z
-                    vRy[nVert] = camY[orig] / z
-                    vRxA[nVert] = camX[origA] / zA
-                    vRyA[nVert] = camY[origA] / zA
-                    vRxB[nVert] = camX[origB] / zB
-                    vRyB[nVert] = camY[origB] / zB
+                    vRx[nVert] = preRxTmp[orig]
+                    vRy[nVert] = preRyTmp[orig]
+                    vRmx[nVert] = rmxTmp[orig]
+                    vRmy[nVert] = rmyTmp[orig]
+                    vRmz[nVert] = rmzTmp[orig]
+                    vVdx[nVert] = vdxTmp[orig]
+                    vVdy[nVert] = vdyTmp[orig]
+                    vVdz[nVert] = vdzTmp[orig]
+                    vRxA[nVert] = preRxTmp[origA]
+                    vRyA[nVert] = preRyTmp[origA]
+                    vRmxA[nVert] = rmxTmp[origA]
+                    vRmyA[nVert] = rmyTmp[origA]
+                    vRmzA[nVert] = rmzTmp[origA]
+                    vVdxA[nVert] = vdxTmp[origA]
+                    vVdyA[nVert] = vdyTmp[origA]
+                    vVdzA[nVert] = vdzTmp[origA]
+                    vRxB[nVert] = preRxTmp[origB]
+                    vRyB[nVert] = preRyTmp[origB]
+                    vRmxB[nVert] = rmxTmp[origB]
+                    vRmyB[nVert] = rmyTmp[origB]
+                    vRmzB[nVert] = rmzTmp[origB]
+                    vVdxB[nVert] = vdxTmp[origB]
+                    vVdyB[nVert] = vdyTmp[origB]
+                    vVdzB[nVert] = vdzTmp[origB]
                     vFrame[nVert] = nF
                     vSec[nVert] = sec
                     nVert++
@@ -790,9 +1502,14 @@ object VioLaserPlaneRefiner {
                 val keepH = min(hCnt, hRoom)
                 for (q in 0 until keepH) {
                     val orig = horizIdxTmp[(q * hCnt) / keepH]
-                    val z = camZ[orig]
-                    hRx[nHoriz] = camX[orig] / z
-                    hRy[nHoriz] = camY[orig] / z
+                    hRx[nHoriz] = preRxTmp[orig]
+                    hRy[nHoriz] = preRyTmp[orig]
+                    hRmx[nHoriz] = rmxTmp[orig]
+                    hRmy[nHoriz] = rmyTmp[orig]
+                    hRmz[nHoriz] = rmzTmp[orig]
+                    hVdx[nHoriz] = vdxTmp[orig]
+                    hVdy[nHoriz] = vdyTmp[orig]
+                    hVdz[nHoriz] = vdzTmp[orig]
                     hFrame[nHoriz] = nF
                     hSec[nHoriz] = sec
                     nHoriz++
@@ -821,7 +1538,10 @@ object VioLaserPlaneRefiner {
             }
         }
         val vertSectors = Integer.bitCount(validVertSecMask)
-        if (nF < 16 || nVert < 120 || vertSectors < 3) return null
+        if (nF < 16 || nVert < 120 || vertSectors < 3) {
+            diagOut?.append("low_vert(f=$nF,v=$nVert,sec=$vertSectors)")
+            return null
+        }
 
         var exactSpanDeg = 0.0
         for (i in 0 until nF) {
@@ -835,7 +1555,10 @@ object VioLaserPlaneRefiner {
             }
         }
         val spanDeg = exactSpanDeg
-        if (spanDeg < POSTBA_MIN_AZIMUTH_SPAN_DEG) return null
+        if (spanDeg < POSTBA_MIN_AZIMUTH_SPAN_DEG) {
+            diagOut?.append("low_vspan(%.0fdeg,v=$nVert,sec=$vertSectors)".format(java.util.Locale.US, spanDeg))
+            return null
+        }
 
         val hasHorizConstraint = nHoriz >= 120 && Integer.bitCount(horizSecMask) >= 3
 
@@ -893,13 +1616,83 @@ object VioLaserPlaneRefiner {
         val hwSrc = IntArray(maxHorizRays)
 
         val distScratch = DoubleArray(640)
-        // [totalScore, vScore, hScore, matchedNormV, matchedH, wallNormalMinorEig]
-        val scoreOut = DoubleArray(6)
+        // [totalScore, vScore, hScore, matchedNormV, matchedH, wallNormalMinorEig, baScoreMm, laserCrossMm]
+        val scoreOut = DoubleArray(8)
         var lastNv = 0
         val d0 = initial.baselineMm
 
+        // Optional BA-3D depth anchors: pin absolute 1.000x Stereo-UW metric depth along the
+        // convex-object (alpha, B) canyon so laser-only sharpness can never bloat or shrink parts.
+        val baAnchors = collectBaLaserAnchors(
+            frames = frames,
+            initial = initial,
+            baPointsWorldM = baPointsWorldM,
+            maxZFilterM = maxZFilterM,
+            sortVertical = sortVertical,
+        )
+        val nBaAnchors = baAnchors?.count ?: 0
+        val hasBaAnchors = baAnchors != null && nBaAnchors >= MIN_BA_ANCHORS
+        val baAbsScratch = if (hasBaAnchors) DoubleArray(nBaAnchors) else DoubleArray(0)
+        val baSignedScratch = if (hasBaAnchors) DoubleArray(nBaAnchors) else DoubleArray(0)
+
+        fun evalBaDepthScoreMm(nx: Double, ny: Double, nz: Double, baselineMm: Double): Double {
+            val ba = baAnchors ?: return Double.NaN
+            val rxA = ba.rx
+            val ryA = ba.ry
+            val zA = ba.zBaMm
+            val wA = ba.weights
+            val scale = ba.depthToPlaneScale
+            val cnt = ba.count
+            var sum = 0.0
+            var wSum = 0.0
+            var valid = 0
+            // Tight Charbonnier L1 (delta = 0.15 mm-eq ≈ 1.0 mm depth): sharp curvature across the
+            // (alpha, B) canyon while remaining C-infinity for Nelder-Mead with linear outlier tail.
+            val eps = 0.15
+            val eps2 = eps * eps
+            for (k in 0 until cnt) {
+                val den = nx * rxA[k].toDouble() + ny * ryA[k].toDouble() + nz
+                if (den <= 0.03) continue
+                val zLasMm = baselineMm / den
+                if (!zLasMm.isFinite() || zLasMm < 50.0 || zLasMm > 1500.0) continue
+                val rEq = (zLasMm - zA[k].toDouble()) * scale
+                val wk = wA[k].toDouble()
+                sum += wk * (sqrt(rEq * rEq + eps2) - eps)
+                wSum += wk
+                valid++
+            }
+            if (valid < (cnt * 90) / 100 || wSum <= 1e-6) return Double.POSITIVE_INFINITY
+            return sum / wSum
+        }
+
+        fun evalBaDepthStatsMm(nx: Double, ny: Double, nz: Double, baselineMm: Double): Pair<Double, Double> {
+            val ba = baAnchors ?: return Double.NaN to Double.NaN
+            val rxA = ba.rx
+            val ryA = ba.ry
+            val zA = ba.zBaMm
+            val cnt = ba.count
+            var w = 0
+            for (k in 0 until cnt) {
+                val den = nx * rxA[k].toDouble() + ny * ryA[k].toDouble() + nz
+                if (den <= 0.03) continue
+                val zLasMm = baselineMm / den
+                if (!zLasMm.isFinite() || zLasMm < 50.0 || zLasMm > 1500.0) continue
+                val dz = zLasMm - zA[k].toDouble()
+                baSignedScratch[w] = dz
+                baAbsScratch[w] = abs(dz)
+                w++
+            }
+            if (w < MIN_BA_ANCHORS) return Double.NaN to Double.NaN
+            baAbsScratch.sort(0, w)
+            baSignedScratch.sort(0, w)
+            return baAbsScratch[w / 2] to baSignedScratch[w / 2]
+        }
+
         fun projectSubset(
-            rxArr: FloatArray, ryArr: FloatArray, frameArr: IntArray, secArr: IntArray, count: Int,
+            rxArr: FloatArray, ryArr: FloatArray,
+            rmxArr: FloatArray, rmyArr: FloatArray, rmzArr: FloatArray,
+            vdxArr: FloatArray, vdyArr: FloatArray, vdzArr: FloatArray,
+            frameArr: IntArray, secArr: IntArray, count: Int,
             nx: Double, ny: Double, nz: Double, dM: Double,
             outX: DoubleArray, outY: DoubleArray, outZ: DoubleArray, outSec: IntArray, outSrc: IntArray,
         ): Int {
@@ -914,9 +1707,9 @@ object VioLaserPlaneRefiner {
                 val f = frameArr[i]
                 val ro = f * 9
                 val to = f * 3
-                val xc = rx * z - fT[to]
-                val yc = ry * z - fT[to + 1]
-                val dz = z - fT[to + 2]
+                val xc = rmxArr[i].toDouble() * z + vdxArr[i].toDouble() - fT[to]
+                val yc = rmyArr[i].toDouble() * z + vdyArr[i].toDouble() - fT[to + 1]
+                val dz = rmzArr[i].toDouble() * z + vdzArr[i].toDouble() - fT[to + 2]
                 outX[outN] = (fR[ro] * xc + fR[ro + 3] * yc + fR[ro + 6] * dz) * 1000.0
                 outY[outN] = (fR[ro + 1] * xc + fR[ro + 4] * yc + fR[ro + 7] * dz) * 1000.0
                 outZ[outN] = (fR[ro + 2] * xc + fR[ro + 5] * yc + fR[ro + 8] * dz) * 1000.0
@@ -927,6 +1720,11 @@ object VioLaserPlaneRefiner {
             return outN
         }
 
+        val maxBaselineDeltaMm = if (liveCalibrationMode) LIVE_ORBIT_MAX_BASELINE_DELTA_MM else POSTBA_MAX_BASELINE_DELTA_MM
+        val maxNormalAngleDeg = if (liveCalibrationMode) LIVE_ORBIT_MAX_NORMAL_ANGLE_DEG else POSTBA_MAX_NORMAL_ANGLE_DEG
+        val maxYawDeg = if (liveCalibrationMode) LIVE_ORBIT_MAX_YAW_DEG else POSTBA_MAX_YAW_DEG
+        val maxRollDeg = if (liveCalibrationMode) LIVE_ORBIT_MAX_ROLL_DEG else POSTBA_MAX_ROLL_DEG
+
         fun evalContinuousCrossView(alphaDeg: Double, betaDeg: Double, baselineMm: Double): Double {
             scoreOut[0] = Double.POSITIVE_INFINITY
             scoreOut[1] = Double.POSITIVE_INFINITY
@@ -934,11 +1732,13 @@ object VioLaserPlaneRefiner {
             scoreOut[3] = 0.0
             scoreOut[4] = 0.0
             scoreOut[5] = 0.0
+            scoreOut[6] = Double.NaN
+            scoreOut[7] = Double.POSITIVE_INFINITY
             if (baselineMm < MIN_BASELINE_MM || baselineMm > MAX_BASELINE_MM) return Double.POSITIVE_INFINITY
-            if (abs(baselineMm - d0) > POSTBA_MAX_BASELINE_DELTA_MM + 1e-6) return Double.POSITIVE_INFINITY
+            if (abs(baselineMm - d0) > maxBaselineDeltaMm + 1e-6) return Double.POSITIVE_INFINITY
             planeNormal(alphaDeg, betaDeg)
             val nx = tmpN[0]; val ny = tmpN[1]; val nz = tmpN[2]
-            if (normalAngleFromInitialDeg(nx, ny, nz) > POSTBA_MAX_NORMAL_ANGLE_DEG + 1e-6) {
+            if (normalAngleFromInitialDeg(nx, ny, nz) > maxNormalAngleDeg + 1e-6) {
                 return Double.POSITIVE_INFINITY
             }
             val dM = baselineMm * 0.001
@@ -947,7 +1747,10 @@ object VioLaserPlaneRefiner {
             //    point-to-plane distance (30°..90° sep). Projecting onto the local wall normal
             //    n_wall = normalize(t1 x t2) removes tangential stripe-spacing floor and eliminates
             //    contraction bias toward over-large baselines!
-            val nv = projectSubset(vRx, vRy, vFrame, vSec, nVert, nx, ny, nz, dM, vwX, vwY, vwZ, vwSec, vwSrc)
+            val nv = projectSubset(
+                vRx, vRy, vRmx, vRmy, vRmz, vVdx, vVdy, vVdz,
+                vFrame, vSec, nVert, nx, ny, nz, dM, vwX, vwY, vwZ, vwSec, vwSrc,
+            )
             lastNv = nv
             if (nv < max(100, (nVert * 70) / 100)) return Double.POSITIVE_INFINITY
 
@@ -988,9 +1791,9 @@ object VioLaserPlaneRefiner {
                     val zA = dM / denA; val zB = dM / denB
                     if (zA in 0.07..maxZProjM && zB in 0.07..maxZProjM) {
                         val ro = qFrame * 9
-                        val dcx = rxB * zB - rxA * zA
-                        val dcy = ryB * zB - ryA * zA
-                        val dcz = zB - zA
+                        val dcx = (vRmxB[src].toDouble() * zB + vVdxB[src].toDouble()) - (vRmxA[src].toDouble() * zA + vVdxA[src].toDouble())
+                        val dcy = (vRmyB[src].toDouble() * zB + vVdyB[src].toDouble()) - (vRmyA[src].toDouble() * zA + vVdyA[src].toDouble())
+                        val dcz = (vRmzB[src].toDouble() * zB + vVdzB[src].toDouble()) - (vRmzA[src].toDouble() * zA + vVdzA[src].toDouble())
                         t1x = fR[ro] * dcx + fR[ro + 3] * dcy + fR[ro + 6] * dcz
                         t1y = fR[ro + 1] * dcx + fR[ro + 4] * dcy + fR[ro + 7] * dcz
                         t1z = fR[ro + 2] * dcx + fR[ro + 5] * dcy + fR[ro + 8] * dcz
@@ -1095,7 +1898,10 @@ object VioLaserPlaneRefiner {
             var hScore = Double.NaN
             var matchedHCount = 0
             if (hasHorizConstraint) {
-                val nh = projectSubset(hRx, hRy, hFrame, hSec, nHoriz, nx, ny, nz, dM, hwX, hwY, hwZ, hwSec, hwSrc)
+                val nh = projectSubset(
+                    hRx, hRy, hRmx, hRmy, hRmz, hVdx, hVdy, hVdz,
+                    hFrame, hSec, nHoriz, nx, ny, nz, dM, hwX, hwY, hwZ, hwSec, hwSrc,
+                )
                 if (nh < max(80, (nHoriz * 70) / 100)) return Double.POSITIVE_INFINITY
                 val invCellH = 1.0 / 14.0
                 gridEpoch++
@@ -1155,13 +1961,23 @@ object VioLaserPlaneRefiner {
                 hScore = sumH / keepH
             }
 
-            val total = if (hScore.isFinite()) (0.65 * vScore + 0.35 * hScore) else vScore
+            val laserCross = if (hScore.isFinite()) (0.65 * vScore + 0.35 * hScore) else vScore
+            var baScore = Double.NaN
+            val total = if (hasBaAnchors) {
+                baScore = evalBaDepthScoreMm(nx, ny, nz, baselineMm)
+                if (!baScore.isFinite()) return Double.POSITIVE_INFINITY
+                0.50 * laserCross + 0.50 * baScore
+            } else {
+                laserCross
+            }
             scoreOut[0] = total
             scoreOut[1] = vScore
             scoreOut[2] = hScore
             scoreOut[3] = matchedNormV.toDouble()
             scoreOut[4] = matchedHCount.toDouble()
             scoreOut[5] = wallMinorEig
+            scoreOut[6] = baScore
+            scoreOut[7] = laserCross
             return total
         }
 
@@ -1171,7 +1987,20 @@ object VioLaserPlaneRefiner {
         val initMatchedNormV = scoreOut[3].toInt()
         val initMatchedH = scoreOut[4].toInt()
         val initWallMinorEig = scoreOut[5]
-        if (!initScore.isFinite() || initScore < 0.45) return null
+        val initBaScore = scoreOut[6]
+        val initLaserCross = scoreOut[7]
+        planeNormal(0.0, 0.0)
+        val (initBaDepthMadMm, initBaMedSignedMm) = if (hasBaAnchors) {
+            evalBaDepthStatsMm(tmpN[0], tmpN[1], tmpN[2], d0)
+        } else {
+            Double.NaN to Double.NaN
+        }
+        val initAlreadySharp = if (hasBaAnchors) {
+            initLaserCross < 0.45 && abs(initBaMedSignedMm) < 1.5 && initBaDepthMadMm < 4.5
+        } else {
+            initScore < 0.45
+        }
+        if (!initScore.isFinite() || (!liveCalibrationMode && initAlreadySharp)) return null
         // Reject a single flat vertical wall (all vertical surface normals nearly parallel):
         // baseline d and yaw are degenerate on a single plane even under wide camera sweeps.
         if (initWallMinorEig < POSTBA_MIN_WALL_NORMAL_EIG) return null
@@ -1195,10 +2024,10 @@ object VioLaserPlaneRefiner {
             return if (denRef > 0.05 && denNew > 0.05) denNew / denRef else 1.0
         }
 
-        val dMinBound = max(MIN_BASELINE_MM, max(d0 * 0.78, d0 - POSTBA_MAX_BASELINE_DELTA_MM))
-        val dMaxBound = min(MAX_BASELINE_MM, min(d0 * 1.24, d0 + POSTBA_MAX_BASELINE_DELTA_MM))
-        val dLo = max(dMinBound, d0 * 0.80)
-        val dHi = min(dMaxBound, d0 * 1.22)
+        val dMinBound = max(MIN_BASELINE_MM, max(d0 * (if (liveCalibrationMode) 0.55 else 0.78), d0 - maxBaselineDeltaMm))
+        val dMaxBound = min(MAX_BASELINE_MM, min(d0 * (if (liveCalibrationMode) 1.65 else 1.24), d0 + maxBaselineDeltaMm))
+        val dLo = max(dMinBound, d0 * (if (liveCalibrationMode) 0.58 else 0.80))
+        val dHi = min(dMaxBound, d0 * (if (liveCalibrationMode) 1.60 else 1.22))
 
         // Stage 1: Canyon-aligned 2D (yaw, baseline) scan at beta = 0 FIRST so roll cannot
         // overfit a baseline/yaw bias into a wrong-roll local minimum.
@@ -1211,10 +2040,16 @@ object VioLaserPlaneRefiner {
         var secBeta = 0.0
         var secD = d0
 
-        val perpOffsetsFrac = doubleArrayOf(-0.15, -0.09, -0.05, -0.02, 0.0, 0.02, 0.05, 0.09, 0.15)
+        val perpOffsetsFrac = if (liveCalibrationMode) {
+            doubleArrayOf(-0.32, -0.22, -0.14, -0.07, -0.03, 0.0, 0.03, 0.07, 0.14, 0.22, 0.32)
+        } else {
+            doubleArrayOf(-0.15, -0.09, -0.05, -0.02, 0.0, 0.02, 0.05, 0.09, 0.15)
+        }
+        val alphaStepDeg = if (liveCalibrationMode) 1.0 else 0.6
+        val alphaSteps = if (liveCalibrationMode) 8 else 6
         fun scanYawBaselineAtBeta(betaFixed: Double) {
-            for (ai in -6..6) {
-                val alpha = ai * 0.6
+            for (ai in -alphaSteps..alphaSteps) {
+                val alpha = ai * alphaStepDeg
                 val dValley = d0 * canyonScale(alpha, betaFixed, 0.0, 0.0)
                 for (fOff in perpOffsetsFrac) {
                     val d = dValley + fOff * d0
@@ -1269,7 +2104,7 @@ object VioLaserPlaneRefiner {
         // descent staircasing and ~2x fewer evaluations than nested 3D grids.
         fun polish3Dof(startA: Double, startB: Double, startD: Double): DoubleArray {
             fun evalParam(a: Double, b: Double, dp: Double): Double {
-                if (abs(a) > POSTBA_MAX_YAW_DEG || abs(b) > POSTBA_MAX_ROLL_DEG) return Double.POSITIVE_INFINITY
+                if (abs(a) > maxYawDeg || abs(b) > maxRollDeg) return Double.POSITIVE_INFINITY
                 val d = startD * canyonScale(a, b, startA, startB) + dp
                 if (d < dMinBound || d > dMaxBound) return Double.POSITIVE_INFINITY
                 return evalContinuousCrossView(a, b, d)
@@ -1279,8 +2114,8 @@ object VioLaserPlaneRefiner {
             val stepD = if (startD > dMaxBound - 2.0) -1.4 else 1.4
             val v = arrayOf(
                 doubleArrayOf(startA, startB, 0.0),
-                doubleArrayOf((startA + stepA).coerceIn(-POSTBA_MAX_YAW_DEG, POSTBA_MAX_YAW_DEG), startB, 0.0),
-                doubleArrayOf(startA, (startB + stepB).coerceIn(-POSTBA_MAX_ROLL_DEG, POSTBA_MAX_ROLL_DEG), 0.0),
+                doubleArrayOf((startA + stepA).coerceIn(-maxYawDeg, maxYawDeg), startB, 0.0),
+                doubleArrayOf(startA, (startB + stepB).coerceIn(-maxRollDeg, maxRollDeg), 0.0),
                 doubleArrayOf(startA, startB, stepD),
             )
             val f = DoubleArray(4) { i -> evalParam(v[i][0], v[i][1], v[i][2]) }
@@ -1358,6 +2193,14 @@ object VioLaserPlaneRefiner {
         val finalMatchedNormV = scoreOut[3].toInt()
         val finalMatchedH = scoreOut[4].toInt()
         val finalWallMinorEig = scoreOut[5]
+        val finalBaScore = scoreOut[6]
+        val finalLaserCross = scoreOut[7]
+        planeNormal(finalAlpha, finalBeta)
+        val (finalBaDepthMadMm, finalBaMedSignedMm) = if (hasBaAnchors) {
+            evalBaDepthStatsMm(tmpN[0], tmpN[1], tmpN[2], finalD)
+        } else {
+            Double.NaN to Double.NaN
+        }
         // Global 2D XY planarity check on the converged vertical walls: a single flat vertical
         // wall collapses onto a 2D line (minor std ~0-1.5 mm) even if initial baseline bias warped
         // local finite-difference normals within a sector.
@@ -1388,40 +2231,98 @@ object VioLaserPlaneRefiner {
         // - Vertical walls MUST strictly improve (>= 8%) without correspondence collapse (>= 65%).
         // - Horizontal surfaces (when present) MUST NOT regress or lose correspondences.
         // - Overall combined residual must strictly improve by >= 0.18 mm and >= 16%.
+        val maxFinalHorizMm = if (liveCalibrationMode) 3.2 else POSTBA_MAX_FINAL_HORIZ_MM
+        val maxFinalThickMm = if (liveCalibrationMode) LIVE_ORBIT_MAX_FINAL_THICK_MM else POSTBA_MAX_FINAL_THICK_MM
+        val maxFinalVertMm = if (liveCalibrationMode) LIVE_ORBIT_MAX_FINAL_VERT_MM else POSTBA_MAX_FINAL_VERT_MM
         if (!finalScore.isFinite() || !finalV.isFinite() ||
-            baselineDeltaMm > POSTBA_MAX_BASELINE_DELTA_MM + 1e-6 ||
-            normalDeltaDeg > POSTBA_MAX_NORMAL_ANGLE_DEG + 1e-6 ||
+            baselineDeltaMm > maxBaselineDeltaMm + 1e-6 ||
+            normalDeltaDeg > maxNormalAngleDeg + 1e-6 ||
             finalWallMinorEig < POSTBA_MIN_WALL_NORMAL_EIG ||
             finalWallXyMinorStdMm < POSTBA_MIN_WALL_XY_MINOR_STD_MM ||
-            finalScore >= initScore ||
-            finalScore > POSTBA_MAX_FINAL_THICK_MM ||
-            finalV > POSTBA_MAX_FINAL_VERT_MM ||
-            finalV > initV * 0.92 ||
-            finalMatchedNormV < max(60, (initMatchedNormV * 65) / 100) ||
-            (initScore - finalScore) < POSTBA_MIN_IMPROVEMENT_MM ||
-            finalScore > initScore * (1.0 - POSTBA_MIN_IMPROVEMENT_FRAC)
+            finalScore > maxFinalThickMm ||
+            finalV > maxFinalVertMm ||
+            finalMatchedNormV < max(60, (initMatchedNormV * 65) / 100)
         ) {
+            diagOut?.append(
+                "gate_fail(sc=%.2f/%.1f,v=%.2f/%.1f,h=%.2f,eig=%.2f,xy=%.1f,mV=%d/%d,dB=%.1f,dN=%.1f)".format(
+                    java.util.Locale.US,
+                    finalScore, maxFinalThickMm, finalV, maxFinalVertMm,
+                    if (finalH.isFinite()) finalH else -1.0,
+                    finalWallMinorEig, finalWallXyMinorStdMm, finalMatchedNormV, initMatchedNormV,
+                    baselineDeltaMm, normalDeltaDeg,
+                ),
+            )
+            return null
+        }
+        if (!liveCalibrationMode) {
+            val standardImproved = finalScore < initScore &&
+                finalV <= initV * 0.92 &&
+                (initScore - finalScore) >= POSTBA_MIN_IMPROVEMENT_MM &&
+                finalScore <= initScore * (1.0 - POSTBA_MIN_IMPROVEMENT_FRAC)
+            val baBiasCorrected = hasBaAnchors &&
+                finalScore < initScore &&
+                abs(initBaMedSignedMm) >= 1.5 &&
+                abs(finalBaMedSignedMm) <= abs(initBaMedSignedMm) * 0.45 &&
+                finalBaScore <= initBaScore * 0.94 &&
+                finalV <= initV * 1.05 + 0.10
+            if (!standardImproved && !baBiasCorrected) {
+                return null
+            }
+            if (hasBaAnchors && finalBaScore > initBaScore * 1.08 + 0.08) {
+                return null
+            }
+        }
+        if (liveCalibrationMode && finalScore > initScore + 0.05) {
+            diagOut?.append("worse(%.2f>%.2f)".format(java.util.Locale.US, finalScore, initScore))
             return null
         }
         if (hasHorizConstraint && (
                 !finalH.isFinite() ||
-                    finalH > POSTBA_MAX_FINAL_HORIZ_MM ||
-                    finalH > initH * 1.10 + 0.15 ||
+                    finalH > maxFinalHorizMm ||
+                    (!liveCalibrationMode && finalH > initH * 1.10 + 0.15) ||
                     finalMatchedH < max(80, (initMatchedH * 65) / 100)
                 )
         ) {
+            diagOut?.append(
+                "horiz_fail(h=%.2f/%.1f,sc=%.2f,v=%.2f,mH=%d/%d)".format(
+                    java.util.Locale.US,
+                    if (finalH.isFinite()) finalH else -1.0, maxFinalHorizMm, finalScore, finalV, finalMatchedH, initMatchedH,
+                ),
+            )
             return null
         }
+        diagOut?.append(
+            if (hasBaAnchors) {
+                "ok(sc=%.2f,l=%.2f,ba=%.2f[n=%d,z=%.1fmm],v=%.2f,h=%.2f,vN=%d,sec=%d,az=%.0f)".format(
+                    java.util.Locale.US,
+                    finalScore, finalLaserCross, finalBaScore, nBaAnchors, finalBaDepthMadMm,
+                    finalV, if (finalH.isFinite()) finalH else -1.0, nVert, vertSectors, spanDeg,
+                )
+            } else {
+                "ok(sc=%.2f,v=%.2f,h=%.2f,vN=%d,sec=%d,az=%.0f)".format(
+                    java.util.Locale.US,
+                    finalScore, finalV, if (finalH.isFinite()) finalH else -1.0, nVert, vertSectors, spanDeg,
+                )
+            },
+        )
 
+        val totalEvaluatedPts = (nVert + nHoriz + nBaAnchors).coerceAtLeast(1)
+        val matchedHorizPts = if (hasHorizConstraint) finalMatchedH.coerceIn(0, nHoriz) else nHoriz
+        val inlierEvaluatedPts = (lastNv.coerceIn(0, nVert) + matchedHorizPts + nBaAnchors).coerceIn(1, totalEvaluatedPts)
         val refined = AutoLaserPlane.PlaneModel(
             nx = tmpN[0],
             ny = tmpN[1],
             nz = tmpN[2],
             dMm = -finalD,
-            residualMadMm = finalScore,
-            inlierCount = nVert + nHoriz,
+            residualMadMm = if (finalLaserCross.isFinite()) finalLaserCross else finalScore,
+            inlierCount = inlierEvaluatedPts,
             zSpanMm = initial.zSpanMm,
             source = AutoLaserPlane.SOURCE_VIO_ORBIT,
+            totalPoints = totalEvaluatedPts,
+            activeBins = vertSectors,
+            framesAccepted = nF,
+            azimuthSpanDeg = spanDeg,
+            deskMadMm = if (finalH.isFinite()) finalH else Double.NaN,
         )
         return RefinementResult(
             initialPlane = initial,
@@ -1430,6 +2331,8 @@ object VioLaserPlaneRefiner {
             refinedErrorMm = finalScore,
             viewAngleSpanDeg = spanDeg,
             clusterCount = vertSectors,
+            baAnchorHits = nBaAnchors,
+            baDepthMadMm = finalBaDepthMadMm,
         )
     }
 
@@ -1442,6 +2345,14 @@ object VioLaserPlaneRefiner {
         plane: AutoLaserPlane.PlaneModel,
         zMinM: Float = 0.06f,
         zMaxM: Float = 1.10f,
+    ): FloatArray = reprojectFramePointsMeters(pointsCamM, plane, zMinM, zMaxM, rsTwist = null)
+
+    internal fun reprojectFramePointsMeters(
+        pointsCamM: FloatArray,
+        plane: AutoLaserPlane.PlaneModel,
+        zMinM: Float = 0.06f,
+        zMaxM: Float = 1.10f,
+        rsTwist: LaserRollingShutter.FrameTwist?,
     ): FloatArray {
         val n = pointsCamM.size / 3
         if (n <= 0) return FloatArray(0)
@@ -1450,21 +2361,38 @@ object VioLaserPlaneRefiner {
         val nz = plane.nz.toFloat()
         val negDM = (-plane.dMm * 0.001).toFloat()
         val out = FloatArray(n * 3)
+        val rsInv4 = if (rsTwist != null) DoubleArray(4) else null
+        val rsMid3 = if (rsTwist != null) DoubleArray(3) else null
         var w = 0
         for (i in 0 until n) {
             val x = pointsCamM[i * 3]
             val y = pointsCamM[i * 3 + 1]
             val z = pointsCamM[i * 3 + 2]
             if (!x.isFinite() || !y.isFinite() || !z.isFinite() || z <= 0.03f) continue
-            val rx = x / z
-            val ry = y / z
-            val denom = nx * rx + ny * ry + nz
-            if (!denom.isFinite() || denom <= 0.025f) continue
-            val zn = negDM / denom
-            if (!zn.isFinite() || zn < zMinM || zn > zMaxM) continue
-            out[w * 3] = rx * zn
-            out[w * 3 + 1] = ry * zn
-            out[w * 3 + 2] = zn
+            if (rsTwist != null && rsInv4 != null && rsMid3 != null &&
+                rsTwist.invertMidToPreRs(x.toDouble(), y.toDouble(), z.toDouble(), 1.0, rsInv4)
+            ) {
+                val rx = (rsInv4[0] / rsInv4[2]).toFloat()
+                val ry = (rsInv4[1] / rsInv4[2]).toFloat()
+                val denom = nx * rx + ny * ry + nz
+                if (!denom.isFinite() || denom <= 0.025f) continue
+                val zn = negDM / denom
+                if (!zn.isFinite() || zn < zMinM || zn > zMaxM) continue
+                rsTwist.forwardPreRsToMid((rx * zn).toDouble(), (ry * zn).toDouble(), zn.toDouble(), rsInv4[3], 1.0, rsMid3)
+                out[w * 3] = rsMid3[0].toFloat()
+                out[w * 3 + 1] = rsMid3[1].toFloat()
+                out[w * 3 + 2] = rsMid3[2].toFloat()
+            } else {
+                val rx = x / z
+                val ry = y / z
+                val denom = nx * rx + ny * ry + nz
+                if (!denom.isFinite() || denom <= 0.025f) continue
+                val zn = negDM / denom
+                if (!zn.isFinite() || zn < zMinM || zn > zMaxM) continue
+                out[w * 3] = rx * zn
+                out[w * 3 + 1] = ry * zn
+                out[w * 3 + 2] = zn
+            }
             w++
         }
         return if (w == n) out else out.copyOf(w * 3)
@@ -1535,19 +2463,27 @@ object VioLaserPlaneRefiner {
         var n = 0
         val frameStep = max(1, spanCount / 120)
         var fi = startIdx
+        val rsInv4 = DoubleArray(4)
         while (fi < frames.size && n < maxSamples) {
-            val pts = frames[fi].pointsCamM
+            val fr = frames[fi]
+            val pts = fr.pointsCamM
+            val tw = fr.rsTwist
             val pc = pts.size / 3
             if (pc >= 10) {
                 val pStep = max(1, pc / 20)
                 var pi = 0
                 while (pi < pc && n < maxSamples) {
-                    val x = pts[pi * 3] * 1000.0
-                    val y = pts[pi * 3 + 1] * 1000.0
-                    val z = pts[pi * 3 + 2] * 1000.0
+                    var x = pts[pi * 3] * 1000.0
+                    var y = pts[pi * 3 + 1] * 1000.0
+                    var z = pts[pi * 3 + 2] * 1000.0
                     if (x.isFinite() && y.isFinite() && z.isFinite() && z in 60.0..1100.0) {
-                        xs[n] = x; ys[n] = y; zs[n] = z
-                        n++
+                        if (tw != null && tw.invertMidToPreRs(x, y, z, 1000.0, rsInv4)) {
+                            x = rsInv4[0]; y = rsInv4[1]; z = rsInv4[2]
+                        }
+                        if (z in 60.0..1100.0) {
+                            xs[n] = x; ys[n] = y; zs[n] = z
+                            n++
+                        }
                     }
                     pi += pStep
                 }
@@ -1630,6 +2566,11 @@ object VioLaserPlaneRefiner {
         return Math.toDegrees(acos(dot))
     }
 
+    const val MIN_BA_ANCHORS = 40
+    private const val MAX_BA_ANCHORS = 4000
+    private const val MAX_BA_WORLD_POINTS = 16000
+    private const val BA_STRIPE_MATCH_RAD = 0.0025f
+    private const val BA_INITIAL_DEPTH_CORRIDOR_M = 0.12
     private const val MIN_POINTS_PER_FRAME = 18
     private const val MAX_INITIAL_PLANE_MAD_MM = 2.5
     private const val MAX_CLUSTERS = 4
@@ -1638,7 +2579,7 @@ object VioLaserPlaneRefiner {
     private const val MIN_FRAMES_PER_CLUSTER = 6
     private const val MAX_RAYS_PER_CLUSTER = 720
     private const val QUERY_RAYS_PER_CLUSTER = 180
-    private const val MIN_BASELINE_MM = 35.0
+    private const val MIN_BASELINE_MM = 20.0
     private const val MAX_BASELINE_MM = 450.0
     private const val MAX_TILT_DEG = 16.0
     private const val MAX_ROLL_DEG = 6.0
@@ -1654,6 +2595,12 @@ object VioLaserPlaneRefiner {
     private const val POSTBA_MAX_NORMAL_ANGLE_DEG = 4.0
     private const val POSTBA_MAX_YAW_DEG = 4.0
     private const val POSTBA_MAX_ROLL_DEG = 4.0
+    private const val LIVE_ORBIT_MAX_BASELINE_DELTA_MM = 22.0
+    private const val LIVE_ORBIT_MAX_NORMAL_ANGLE_DEG = 9.0
+    private const val LIVE_ORBIT_MAX_YAW_DEG = 9.0
+    private const val LIVE_ORBIT_MAX_ROLL_DEG = 6.0
+    private const val LIVE_ORBIT_MAX_FINAL_THICK_MM = 2.2
+    private const val LIVE_ORBIT_MAX_FINAL_VERT_MM = 2.5
     private const val POSTBA_MIN_VERT_RAYS_PER_SECTOR = 12
     private const val POSTBA_MIN_AZIMUTH_SPAN_DEG = 60.0
     private const val POSTBA_MIN_WALL_NORMAL_EIG = 0.04

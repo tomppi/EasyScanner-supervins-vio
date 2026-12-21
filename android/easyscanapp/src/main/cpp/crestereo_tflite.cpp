@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -79,6 +80,12 @@ struct CreStereoEngine {
   std::vector<uint8_t> tmpUwY, tmpUwU, tmpUwV;
   std::vector<uint8_t> rectLeftBgr = std::vector<uint8_t>(N_FULL * 3, 0);
   std::vector<uint8_t> rectRightBgr = std::vector<uint8_t>(N_FULL * 3, 0);
+  // Dedicated zero-copy direct-ByteBuffer 320x240 rectification staging slot (filled on es-proc
+  // in ~0.15 ms before img.close(), consumed on easyscan-crestereo by nativeInferStaged).
+  std::vector<uint8_t> stagedLeftBgr = std::vector<uint8_t>(N_FULL * 3, 0);
+  std::vector<uint8_t> stagedRightBgr = std::vector<uint8_t>(N_FULL * 3, 0);
+  double stagedRectifyMs = 0.0;
+  bool hasStagedPair = false;
   std::vector<float> inLeftFull = std::vector<float>(N_FULL * 3, 0.f);
   std::vector<float> inRightFull = std::vector<float>(N_FULL * 3, 0.f);
   std::vector<float> inLeftHalf = std::vector<float>(N_HALF * 3, 0.f);
@@ -1185,6 +1192,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeConfigureRectify(
 
   int oobL = 0, oobR = 0;
   rebuildRectifyMaps(g_cre, oobL, oobR);
+  g_cre->hasStagedPair = false;
   g_cre->rectifyReady = true;
 
   CLOG("CREStereo rectify configured: left=%s fRect=%.2fpx B=%.2fmm wide=%dx%d(fx=%.1f) uw=%dx%d(fx=%.1f cal=%d) oobL=%d oobR=%d",
@@ -1229,92 +1237,17 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeCurrentFRectPx(JNIEnv
   return (g_cre && g_cre->rectifyReady) ? g_cre->fRectPx : 0.0;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
-    JNIEnv* env, jclass,
-    jbyteArray jWideY, jbyteArray jWideU, jbyteArray jWideV, jint wideYStride, jint wideUvStride, jint wideUvPixStride,
-    jbyteArray jUwY, jbyteArray jUwU, jbyteArray jUwV, jint uwYStride, jint uwUvStride, jint uwUvPixStride,
-    jfloatArray jOutDisp, jfloatArray jOutDepthM, jbyteArray jOutRectLeftRgb, jdoubleArray jOutStats) {
-  std::lock_guard<std::mutex> lck(g_cre_mtx);
-  if (!g_cre || !g_cre->ready || !g_cre->rectifyReady) return JNI_FALSE;
-  if (!jWideY || !jWideU || !jWideV || !jUwY || !jUwU || !jUwV) return JNI_FALSE;
-  if (wideYStride <= 0 || wideUvStride <= 0 || wideUvPixStride <= 0 ||
-      uwYStride <= 0 || uwUvStride <= 0 || uwUvPixStride <= 0) {
-    return JNI_FALSE;
-  }
-
-  const int wyLen = env->GetArrayLength(jWideY);
-  const int wuLen = env->GetArrayLength(jWideU);
-  const int wvLen = env->GetArrayLength(jWideV);
-  const int uyLen = env->GetArrayLength(jUwY);
-  const int uuLen = env->GetArrayLength(jUwU);
-  const int uvLen = env->GetArrayLength(jUwV);
-  if (wyLen <= 0 || wuLen <= 0 || wvLen <= 0 || uyLen <= 0 || uuLen <= 0 || uvLen <= 0) {
-    return JNI_FALSE;
-  }
-
-  auto t0 = std::chrono::steady_clock::now();
-
-  // Copy planes into reusable native buffers via GetByteArrayRegion instead of pinning ~5 MB
-  // of Java arrays across rectification and scale verification (P2-35).
-  g_cre->tmpWideY.resize((size_t)wyLen);
-  g_cre->tmpWideU.resize((size_t)wuLen);
-  g_cre->tmpWideV.resize((size_t)wvLen);
-  g_cre->tmpUwY.resize((size_t)uyLen);
-  g_cre->tmpUwU.resize((size_t)uuLen);
-  g_cre->tmpUwV.resize((size_t)uvLen);
-  env->GetByteArrayRegion(jWideY, 0, wyLen, reinterpret_cast<jbyte*>(g_cre->tmpWideY.data()));
-  env->GetByteArrayRegion(jWideU, 0, wuLen, reinterpret_cast<jbyte*>(g_cre->tmpWideU.data()));
-  env->GetByteArrayRegion(jWideV, 0, wvLen, reinterpret_cast<jbyte*>(g_cre->tmpWideV.data()));
-  env->GetByteArrayRegion(jUwY, 0, uyLen, reinterpret_cast<jbyte*>(g_cre->tmpUwY.data()));
-  env->GetByteArrayRegion(jUwU, 0, uuLen, reinterpret_cast<jbyte*>(g_cre->tmpUwU.data()));
-  env->GetByteArrayRegion(jUwV, 0, uvLen, reinterpret_cast<jbyte*>(g_cre->tmpUwV.data()));
-  if (env->ExceptionCheck()) {
-    env->ExceptionClear();
-    return JNI_FALSE;
-  }
-
-  const uint8_t* wy = g_cre->tmpWideY.data();
-  const uint8_t* wu = g_cre->tmpWideU.data();
-  const uint8_t* wv = g_cre->tmpWideV.data();
-  const uint8_t* uy = g_cre->tmpUwY.data();
-  const uint8_t* uu = g_cre->tmpUwU.data();
-  const uint8_t* uv = g_cre->tmpUwV.data();
-
-  auto samplePair = [&]() {
-    if (g_cre->leftIsUw) {
-      sampleRectifiedYuvToBgr(
-          uy, uyLen, uwYStride,
-          uu, uuLen,
-          uv, uvLen,
-          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
-          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
-      sampleRectifiedYuvToBgr(
-          wy, wyLen, wideYStride,
-          wu, wuLen,
-          wv, wvLen,
-          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
-          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
-    } else {
-      sampleRectifiedYuvToBgr(
-          wy, wyLen, wideYStride,
-          wu, wuLen,
-          wv, wvLen,
-          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
-          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
-      sampleRectifiedYuvToBgr(
-          uy, uyLen, uwYStride,
-          uu, uuLen,
-          uv, uvLen,
-          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
-          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
-    }
-  };
-
-  samplePair();
-  if (!g_cre->scaleVerified && verifyAndCalibrateUwScale(g_cre)) {
-    samplePair();
-  }
+// Shared post-rectification CREStereo pipeline (photometric balance -> tensor pack -> TFLite/QNN
+// Invoke -> FP16 NaN fallback -> disparity-to-depth -> stats & RGB export). Caller holds g_cre_mtx
+// and has already populated g_cre->rectLeftBgr and g_cre->rectRightBgr.
+static jboolean runCreStereoOnRectifiedLocked(
+    JNIEnv* env,
+    double preRectMs,
+    jfloatArray jOutDisp,
+    jfloatArray jOutDepthM,
+    jbyteArray jOutRectLeftRgb,
+    jdoubleArray jOutStats) {
+  auto tPack0 = std::chrono::steady_clock::now();
 
   // Photometric balance between Ultrawide (f/2.2) and Wide (f/1.8): match both rectified views
   // to the same target mean (lifting very dark frames modestly, capped at 4x to limit sensor noise).
@@ -1358,7 +1291,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
 
   auto t1 = std::chrono::steady_clock::now();
-  const double rectMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double rectMs = preRectMs + std::chrono::duration<double, std::milli>(t1 - tPack0).count();
 
   if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) {
     CLOGW("CREStereo Invoke failed");
@@ -1373,7 +1306,7 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
   // Diagnostic pass on raw disparity + rectified image brightness.
   float rawMin = 1e30f, rawMax = -1e30f;
   double rawSum = 0.0;
-  int nanCnt = 0, satCnt = 0, negCnt = 0, posCnt = 0, zeroCnt = 0;
+  int nanCnt = 0, satCnt = 0, negCnt = 0, posCnt = 0;
   for (int i = 0; i < N_FULL; ++i) {
     const float d = g_cre->dispOut[i];
     if (!std::isfinite(d)) {
@@ -1388,7 +1321,6 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
       rawSum += d;
       if (d > 0.35f) posCnt++;
       else if (d < -0.35f) negCnt++;
-      else zeroCnt++;
     }
   }
   double meanL = 0.0, meanR = 0.0;
@@ -1600,6 +1532,229 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
     if (env->ExceptionCheck()) { env->ExceptionClear(); return JNI_FALSE; }
   }
   return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInfer(
+    JNIEnv* env, jclass,
+    jbyteArray jWideY, jbyteArray jWideU, jbyteArray jWideV, jint wideYStride, jint wideUvStride, jint wideUvPixStride,
+    jbyteArray jUwY, jbyteArray jUwU, jbyteArray jUwV, jint uwYStride, jint uwUvStride, jint uwUvPixStride,
+    jfloatArray jOutDisp, jfloatArray jOutDepthM, jbyteArray jOutRectLeftRgb, jdoubleArray jOutStats) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  if (!g_cre || !g_cre->ready || !g_cre->rectifyReady) return JNI_FALSE;
+  if (!jWideY || !jWideU || !jWideV || !jUwY || !jUwU || !jUwV) return JNI_FALSE;
+  if (wideYStride <= 0 || wideUvStride <= 0 || wideUvPixStride <= 0 ||
+      uwYStride <= 0 || uwUvStride <= 0 || uwUvPixStride <= 0) {
+    return JNI_FALSE;
+  }
+
+  const int wyLen = env->GetArrayLength(jWideY);
+  const int wuLen = env->GetArrayLength(jWideU);
+  const int wvLen = env->GetArrayLength(jWideV);
+  const int uyLen = env->GetArrayLength(jUwY);
+  const int uuLen = env->GetArrayLength(jUwU);
+  const int uvLen = env->GetArrayLength(jUwV);
+  if (wyLen <= 0 || wuLen <= 0 || wvLen <= 0 || uyLen <= 0 || uuLen <= 0 || uvLen <= 0) {
+    return JNI_FALSE;
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+
+  // Copy planes into reusable native buffers via GetByteArrayRegion instead of pinning ~5 MB
+  // of Java arrays across rectification and scale verification (P2-35).
+  g_cre->tmpWideY.resize((size_t)wyLen);
+  g_cre->tmpWideU.resize((size_t)wuLen);
+  g_cre->tmpWideV.resize((size_t)wvLen);
+  g_cre->tmpUwY.resize((size_t)uyLen);
+  g_cre->tmpUwU.resize((size_t)uuLen);
+  g_cre->tmpUwV.resize((size_t)uvLen);
+  env->GetByteArrayRegion(jWideY, 0, wyLen, reinterpret_cast<jbyte*>(g_cre->tmpWideY.data()));
+  env->GetByteArrayRegion(jWideU, 0, wuLen, reinterpret_cast<jbyte*>(g_cre->tmpWideU.data()));
+  env->GetByteArrayRegion(jWideV, 0, wvLen, reinterpret_cast<jbyte*>(g_cre->tmpWideV.data()));
+  env->GetByteArrayRegion(jUwY, 0, uyLen, reinterpret_cast<jbyte*>(g_cre->tmpUwY.data()));
+  env->GetByteArrayRegion(jUwU, 0, uuLen, reinterpret_cast<jbyte*>(g_cre->tmpUwU.data()));
+  env->GetByteArrayRegion(jUwV, 0, uvLen, reinterpret_cast<jbyte*>(g_cre->tmpUwV.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+
+  const uint8_t* wy = g_cre->tmpWideY.data();
+  const uint8_t* wu = g_cre->tmpWideU.data();
+  const uint8_t* wv = g_cre->tmpWideV.data();
+  const uint8_t* uy = g_cre->tmpUwY.data();
+  const uint8_t* uu = g_cre->tmpUwU.data();
+  const uint8_t* uv = g_cre->tmpUwV.data();
+
+  auto samplePair = [&]() {
+    if (g_cre->leftIsUw) {
+      sampleRectifiedYuvToBgr(
+          uy, uyLen, uwYStride,
+          uu, uuLen,
+          uv, uvLen,
+          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+      sampleRectifiedYuvToBgr(
+          wy, wyLen, wideYStride,
+          wu, wuLen,
+          wv, wvLen,
+          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+    } else {
+      sampleRectifiedYuvToBgr(
+          wy, wyLen, wideYStride,
+          wu, wuLen,
+          wv, wvLen,
+          wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+          g_cre->mapLeftX, g_cre->mapLeftY, g_cre->rectLeftBgr.data());
+      sampleRectifiedYuvToBgr(
+          uy, uyLen, uwYStride,
+          uu, uuLen,
+          uv, uvLen,
+          uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+          g_cre->mapRightX, g_cre->mapRightY, g_cre->rectRightBgr.data());
+    }
+  };
+
+  samplePair();
+  if (!g_cre->scaleVerified && verifyAndCalibrateUwScale(g_cre)) {
+    samplePair();
+  }
+
+  const double preRectMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return runCreStereoOnRectifiedLocked(env, preRectMs, jOutDisp, jOutDepthM, jOutRectLeftRgb, jOutStats);
+}
+
+/**
+ * Zero-copy ~0.15 ms 320x240 rectification staging on `es-proc` right before `img.close()`.
+ *
+ * Reads Wide YUV planes directly from Camera2 direct `ByteBuffer`s (`GetDirectBufferAddress` +
+ * strict capacity bounds check) and UW YUV planes with zero 11.06 MB YUV buffer copies, writing
+ * ONLY the 230 KB rectified `320x240` BGR pair (`stagedLeftBgr`, `stagedRightBgr`).
+ * Uses `try_to_lock` on `g_cre_mtx` so `es-proc` never blocks if `easyscan-crestereo` is busy.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeStageRectifiedDirect(
+    JNIEnv* env, jclass,
+    jobject jWideYBuf, jobject jWideUBuf, jobject jWideVBuf,
+    jint wideYStride, jint wideUvStride, jint wideUvPixStride,
+    jbyteArray jUwY, jbyteArray jUwU, jbyteArray jUwV,
+    jint uwYStride, jint uwUvStride, jint uwUvPixStride) {
+  std::unique_lock<std::mutex> lck(g_cre_mtx, std::try_to_lock);
+  if (!lck.owns_lock()) return JNI_FALSE;
+  if (!g_cre || !g_cre->ready || !g_cre->rectifyReady) return JNI_FALSE;
+  if (!jWideYBuf || !jWideUBuf || !jWideVBuf || !jUwY || !jUwU || !jUwV) return JNI_FALSE;
+  if (g_cre->wideW <= 0 || g_cre->wideH <= 0 || g_cre->uwW <= 0 || g_cre->uwH <= 0) return JNI_FALSE;
+  if (wideYStride < g_cre->wideW || wideUvStride <= 0 || wideUvPixStride <= 0 ||
+      uwYStride < g_cre->uwW || uwUvStride <= 0 || uwUvPixStride <= 0) {
+    return JNI_FALSE;
+  }
+
+  const auto* wy = static_cast<const uint8_t*>(env->GetDirectBufferAddress(jWideYBuf));
+  const auto* wu = static_cast<const uint8_t*>(env->GetDirectBufferAddress(jWideUBuf));
+  const auto* wv = static_cast<const uint8_t*>(env->GetDirectBufferAddress(jWideVBuf));
+  if (!wy || !wu || !wv) return JNI_FALSE;
+
+  const jlong wyCap = env->GetDirectBufferCapacity(jWideYBuf);
+  const jlong wuCap = env->GetDirectBufferCapacity(jWideUBuf);
+  const jlong wvCap = env->GetDirectBufferCapacity(jWideVBuf);
+  const jlong minWideY =
+      static_cast<jlong>(g_cre->wideH - 1) * wideYStride + static_cast<jlong>(g_cre->wideW);
+  const jlong minWideUv =
+      static_cast<jlong>(std::max(0, (g_cre->wideH >> 1) - 1)) * wideUvStride +
+      static_cast<jlong>(std::max(0, (g_cre->wideW >> 1) - 1)) * wideUvPixStride + 1;
+  if (wyCap < minWideY || wuCap < minWideUv || wvCap < minWideUv) {
+    return JNI_FALSE;
+  }
+
+  const int uyLen = env->GetArrayLength(jUwY);
+  const int uuLen = env->GetArrayLength(jUwU);
+  const int uvLen = env->GetArrayLength(jUwV);
+  const jlong minUwY =
+      static_cast<jlong>(g_cre->uwH - 1) * uwYStride + static_cast<jlong>(g_cre->uwW);
+  const jlong minUwUv =
+      static_cast<jlong>(std::max(0, (g_cre->uwH >> 1) - 1)) * uwUvStride +
+      static_cast<jlong>(std::max(0, (g_cre->uwW >> 1) - 1)) * uwUvPixStride + 1;
+  if (uyLen < minUwY || uuLen < minUwUv || uvLen < minUwUv) {
+    return JNI_FALSE;
+  }
+
+  const int wyLen = static_cast<int>(std::min<jlong>(wyCap, INT_MAX));
+  const int wuLen = static_cast<int>(std::min<jlong>(wuCap, INT_MAX));
+  const int wvLen = static_cast<int>(std::min<jlong>(wvCap, INT_MAX));
+
+  auto t0 = std::chrono::steady_clock::now();
+
+  // 1. Sample Wide 320x240 directly from Camera2 HardwareBuffer / Gralloc memory (0 copies).
+  uint8_t* wideDst = g_cre->leftIsUw ? g_cre->stagedRightBgr.data() : g_cre->stagedLeftBgr.data();
+  const cv::Mat& wideMapX = g_cre->leftIsUw ? g_cre->mapRightX : g_cre->mapLeftX;
+  const cv::Mat& wideMapY = g_cre->leftIsUw ? g_cre->mapRightY : g_cre->mapLeftY;
+  sampleRectifiedYuvToBgr(
+      wy, wyLen, wideYStride,
+      wu, wuLen,
+      wv, wvLen,
+      wideUvStride, wideUvPixStride, g_cre->wideW, g_cre->wideH,
+      wideMapX, wideMapY, wideDst);
+
+  // 2. Sample UW 320x240 via non-pinning GetByteArrayRegion into thread-local buffers so ART's
+  //    Concurrent Mark-Compact GC is never stalled by GetPrimitiveArrayCritical.
+  uint8_t* uwDst = g_cre->leftIsUw ? g_cre->stagedLeftBgr.data() : g_cre->stagedRightBgr.data();
+  const cv::Mat& uwMapX = g_cre->leftIsUw ? g_cre->mapLeftX : g_cre->mapRightX;
+  const cv::Mat& uwMapY = g_cre->leftIsUw ? g_cre->mapLeftY : g_cre->mapRightY;
+  if (uyLen <= 0 || uuLen <= 0 || uvLen <= 0) return JNI_FALSE;
+  thread_local std::vector<uint8_t> uwYScratch, uwUScratch, uwVScratch;
+  if (static_cast<int>(uwYScratch.size()) < uyLen) uwYScratch.resize(static_cast<size_t>(uyLen));
+  if (static_cast<int>(uwUScratch.size()) < uuLen) uwUScratch.resize(static_cast<size_t>(uuLen));
+  if (static_cast<int>(uwVScratch.size()) < uvLen) uwVScratch.resize(static_cast<size_t>(uvLen));
+  env->GetByteArrayRegion(jUwY, 0, uyLen, reinterpret_cast<jbyte*>(uwYScratch.data()));
+  env->GetByteArrayRegion(jUwU, 0, uuLen, reinterpret_cast<jbyte*>(uwUScratch.data()));
+  env->GetByteArrayRegion(jUwV, 0, uvLen, reinterpret_cast<jbyte*>(uwVScratch.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+  sampleRectifiedYuvToBgr(
+      uwYScratch.data(), uyLen, uwYStride,
+      uwUScratch.data(), uuLen,
+      uwVScratch.data(), uvLen,
+      uwUvStride, uwUvPixStride, g_cre->uwW, g_cre->uwH,
+      uwMapX, uwMapY, uwDst);
+
+  auto t1 = std::chrono::steady_clock::now();
+  g_cre->stagedRectifyMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  g_cre->hasStagedPair = true;
+  return JNI_TRUE;
+}
+
+/**
+ * Runs CREStereo TFLite/QNN inference + disparity-to-depth on `easyscan-crestereo` consuming
+ * the `320x240` pair previously staged by `nativeStageRectifiedDirect` with zero YUV copies.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInferStaged(
+    JNIEnv* env, jclass,
+    jfloatArray jOutDisp, jfloatArray jOutDepthM,
+    jbyteArray jOutRectLeftRgb, jdoubleArray jOutStats) {
+  std::lock_guard<std::mutex> lck(g_cre_mtx);
+  if (!g_cre || !g_cre->ready || !g_cre->rectifyReady || !g_cre->hasStagedPair) {
+    return JNI_FALSE;
+  }
+
+  g_cre->rectLeftBgr.swap(g_cre->stagedLeftBgr);
+  g_cre->rectRightBgr.swap(g_cre->stagedRightBgr);
+  const double stagedRectMs = g_cre->stagedRectifyMs;
+  g_cre->hasStagedPair = false;
+
+  // One-shot uncalibrated UW HAL digital-crop scale verification runs on the background
+  // easyscan-crestereo thread (never stalling 30/60 Hz es-proc). If maps were rebuilt (~1.54x),
+  // skip publishing this pre-rebuild frame so the next staged frame uses the calibrated maps.
+  if (!g_cre->scaleVerified && verifyAndCalibrateUwScale(g_cre)) {
+    return JNI_FALSE;
+  }
+
+  return runCreStereoOnRectifiedLocked(
+      env, stagedRectMs, jOutDisp, jOutDepthM, jOutRectLeftRgb, jOutStats);
 }
 
 extern "C" JNIEXPORT void JNICALL

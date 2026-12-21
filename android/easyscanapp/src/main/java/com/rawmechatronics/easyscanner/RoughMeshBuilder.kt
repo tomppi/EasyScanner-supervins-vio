@@ -143,6 +143,31 @@ class RoughMesh3D(
         val wF = frameW.toFloat()
         val hF = frameH.toFloat()
 
+        val nativeProjScreen: FloatArray? = if (pointCount >= 32 && runCatching { NativeLib.hasSuperVins }.getOrDefault(false)) {
+            runCatching {
+                val buf = FloatArray(pointCount * 2)
+                NativeLib.nativeProjectWorldPointsToScreen(
+                    worldPts = surfacePtsWorldM,
+                    inOffset = 0,
+                    pointCount = pointCount,
+                    inStride = 3,
+                    poseR9 = r,
+                    poseT3 = t,
+                    fx = effFx, fy = effFy, cx = effCx, cy = effCy,
+                    dist5 = dist,
+                    frameW = frameW, frameH = frameH,
+                    minZ = 0.07f, maxZ = 2.60f,
+                    sensorRotDeg = 0,
+                    viewScale = 1f, viewOffsetX = 0f, viewOffsetY = 0f,
+                    clipToFrame = false,
+                    outStride = 2,
+                    compactValid = false,
+                    outScreen = buf,
+                )
+                buf
+            }.getOrNull()
+        } else null
+
         for (i in 0 until pointCount) {
             val b = i * 3
             val wx = surfacePtsWorldM[b].toDouble()
@@ -164,9 +189,16 @@ class RoughMesh3D(
             val cNorm = sqrt(xc * xc + yc * yc + zc * zc)
             if (ncx * xc + ncy * yc + ncz * zc > 0.25 * cNorm) continue
 
-            TargetTracker3D.projectCamPointInto(xc, yc, zc, effFx, effFy, effCx, effCy, dist, uvScratch)
-            val u = uvScratch[0].toFloat()
-            val v = uvScratch[1].toFloat()
+            val u: Float
+            val v: Float
+            if (nativeProjScreen != null) {
+                u = nativeProjScreen[i * 2]
+                v = nativeProjScreen[i * 2 + 1]
+            } else {
+                TargetTracker3D.projectCamPointInto(xc, yc, zc, effFx, effFy, effCx, effCy, dist, uvScratch)
+                u = uvScratch[0].toFloat()
+                v = uvScratch[1].toFloat()
+            }
             if (!u.isFinite() || !v.isFinite() || u < 0f || u >= wF || v < 0f || v >= hF) continue
 
             frontZ[frontN++] = zc

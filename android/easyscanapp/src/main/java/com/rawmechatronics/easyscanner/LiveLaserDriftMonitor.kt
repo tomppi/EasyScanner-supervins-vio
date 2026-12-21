@@ -47,6 +47,31 @@ class LiveLaserDriftMonitor {
     )
 
     private val lock = Any()
+    internal val nativeHandle: Long = runCatching {
+        if (NativeLib.hasSuperVins) NativeLib.nativeDriftMonitorCreate() else 0L
+    }.getOrDefault(0L)
+    private val nativeMetrics9 = DoubleArray(9)
+    private val nativeBox7 = DoubleArray(7)
+
+    private fun unpackNativeSnapshot(m: DoubleArray): Snapshot {
+        val st = if (m[0] >= 0.5) Status.WARN else Status.OK
+        val src = when (m[6].toInt()) {
+            1 -> TriggerSource.CROSS_PASS
+            2 -> TriggerSource.STEREO_PLANE
+            3 -> TriggerSource.BOTH
+            else -> TriggerSource.NONE
+        }
+        return Snapshot(
+            status = st,
+            driftMm = m[1],
+            crossPassMedianMm = m[2],
+            crossPassSamples = m[3].toInt(),
+            stereoDeltaMm = m[4],
+            stereoConsecutiveHits = m[5].toInt(),
+            source = src,
+            voxelCount = m[7].toInt(),
+        )
+    }
 
     // Open-addressing spatial hash (power-of-two capacity, load factor <= 0.5, O(1) epoch reset).
     private val hashEpoch = IntArray(HASH_CAP)
@@ -118,6 +143,13 @@ class LiveLaserDriftMonitor {
 
     /** Resets all voxel history, rolling residual windows, and warning state in O(1) with zero GC. */
     fun reset() {
+        if (nativeHandle != 0L) {
+            synchronized(lock) {
+                runCatching { NativeLib.nativeDriftMonitorReset(nativeHandle) }
+                latest = EMPTY_SNAPSHOT
+            }
+            return
+        }
         synchronized(lock) {
             if (epoch == Int.MAX_VALUE) {
                 hashEpoch.fill(0)
@@ -149,7 +181,13 @@ class LiveLaserDriftMonitor {
     }
 
     /** Returns an exact current diagnostic snapshot (useful for telemetry and unit tests). */
-    fun snapshot(): Snapshot = synchronized(lock) { buildSnapshotLocked() }
+    fun snapshot(): Snapshot = synchronized(lock) {
+        if (nativeHandle != 0L) {
+            val ok = runCatching { NativeLib.nativeDriftMonitorGetSnapshot(nativeHandle, nativeMetrics9) }.getOrDefault(false)
+            if (ok) return@synchronized unpackNativeSnapshot(nativeMetrics9).also { latest = it }
+        }
+        buildSnapshotLocked()
+    }
 
     /**
      * Convenience entry point for [FrameProcessor]: reads `LASER_CAM` directly out of [result]
@@ -187,6 +225,42 @@ class LiveLaserDriftMonitor {
         scanBox: TargetTracker3D.Anchor? = null,
     ) {
         if (pointCount < MIN_POINTS_PER_FRAME || offset < 0 || offset + pointCount * 3 > camPtsMm.size) return
+        if (nativeHandle != 0L) {
+            synchronized(lock) {
+                val boxArr = if (scanBox != null) {
+                    nativeBox7[0] = scanBox.wx
+                    nativeBox7[1] = scanBox.wy
+                    nativeBox7[2] = scanBox.wz
+                    nativeBox7[3] = scanBox.halfX
+                    nativeBox7[4] = scanBox.halfY
+                    nativeBox7[5] = scanBox.halfZ
+                    nativeBox7[6] = scanBox.yawRad
+                    nativeBox7
+                } else null
+                val ok = runCatching {
+                    NativeLib.nativeProjectLaserWorldAndFeedDrift(
+                        handle = nativeHandle,
+                        frameData = camPtsMm,
+                        frameLength = camPtsMm.size,
+                        camOffset = offset,
+                        camCount = pointCount,
+                        clipMinMm = 0f,
+                        clipMaxMm = 0f,
+                        poseR9 = poseWorldToCam.r,
+                        poseT3 = poseWorldToCam.t,
+                        timestampNs = timestampNs,
+                        scanBox7 = boxArr,
+                        feedDrift = true,
+                        outWorldMeters = null,
+                        outMetrics9 = nativeMetrics9,
+                    ) >= 0
+                }.getOrDefault(false)
+                if (ok) {
+                    latest = unpackNativeSnapshot(nativeMetrics9)
+                    return
+                }
+            }
+        }
         val r = poseWorldToCam.r
         val t = poseWorldToCam.t
         val r0 = r[0]; val r1 = r[1]; val r2 = r[2]
@@ -541,6 +615,19 @@ class LiveLaserDriftMonitor {
     ) {
         if (comparedCount < MIN_STEREO_COMPARED_POINTS || !deltaMedianMm.isFinite()) return
         if (deltaMadMm.isFinite() && deltaMadMm > MAX_STEREO_MAD_MM) return
+        if (nativeHandle != 0L) {
+            synchronized(lock) {
+                val ok = runCatching {
+                    NativeLib.nativeDriftMonitorFeedStereoDelta(
+                        nativeHandle, deltaMedianMm, deltaMadMm, comparedCount, nativeMetrics9,
+                    )
+                }.getOrDefault(false)
+                if (ok) {
+                    latest = unpackNativeSnapshot(nativeMetrics9)
+                    return
+                }
+            }
+        }
 
         synchronized(lock) {
             stereoLastDeltaMm = deltaMedianMm

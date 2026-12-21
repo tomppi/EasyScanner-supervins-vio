@@ -305,7 +305,6 @@ object VioLoopTrajectoryPolisher {
         packedDeltas6DoF: DoubleArray? = null,
         globalBaSummary: String? = null,
         globalBaJson: String? = null,
-        localMapJson: String? = null,
     ): Result? {
         if (traceBytes != null && traceBytes.isNotEmpty()) {
             runCatching { File(sessionDir, TRACE_FILE).writeBytes(traceBytes) }
@@ -336,15 +335,12 @@ object VioLoopTrajectoryPolisher {
                 if (!globalBaJson.isNullOrBlank()) {
                     runCatching { report.put("global_raco_ba", JSONObject(globalBaJson)) }
                 }
-                if (!localMapJson.isNullOrBlank()) {
-                    runCatching { report.put("local_map", JSONObject(localMapJson)) }
-                }
                 File(sessionDir, REPORT_FILE).writeText(report.toString(2))
             }
         }
 
         if (!hasLoopDeltas) {
-            if (!diagJson.isNullOrBlank() || !globalBaJson.isNullOrBlank() || !localMapJson.isNullOrBlank()) {
+            if (!diagJson.isNullOrBlank() || !globalBaJson.isNullOrBlank()) {
                 writeReport(0, 0, 0.0, 0.0)
             }
             return null

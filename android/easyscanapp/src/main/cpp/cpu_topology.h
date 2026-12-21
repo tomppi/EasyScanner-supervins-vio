@@ -29,9 +29,11 @@ enum class CpuCluster {
   LITTLE,        // Efficiency cores (e.g. cpu0..2 Cortex-A510 on Snapdragon 8 Gen 2)
   BIG,           // All performance cores (e.g. cpu3..6 Cortex-A715/A710 on Snapdragon 8 Gen 2)
   BIG_LASER,     // Lower half of BIG cluster (e.g. cpu3..4) dedicated 1:1 to es-proc + Rayon laser
-  BIG_VIO,       // Upper half of BIG cluster (e.g. cpu5..6) dedicated to vio-backend/stereo/lk
+  BIG_VIO,       // Upper half of BIG cluster (e.g. cpu5..6) dedicated to vio-stereo/pyr/lk
+  BIG_VIO_PRIME, // Upper half of BIG + PRIME (e.g. cpu5..7): lets nice -3 vio-npu & 1-thread vio-backend utilize PRIME idle gaps
   BIG_DEDICATED, // Single dedicated high-IPC BIG core (e.g. cpu6) for vio-vis
   BIG_POOL,      // Remaining BIG cores (e.g. cpu3..5) for splat-lock / 3-thread work
+  DRAIN_IO,      // LITTLE + BIG_VIO (e.g. cpu0..2,5..6): unchokes 60 Hz camera/metadata drains without touching BIG_LASER or PRIME
   PRIME,         // Highest-clock single/prime cluster (e.g. cpu7 Cortex-X3 on Snapdragon 8 Gen 2)
   FAST_ALL,      // All non-LITTLE cores (BIG + PRIME)
   ALL_CORES      // Unpinned: restore full OS CPU mask (0..total_cpus-1) for neutral init/pools
@@ -138,14 +140,52 @@ inline void setGpuLaserOffloadActive(bool active) {
   gpuLaserOffloadFlag().store(active, std::memory_order_release);
 }
 
-// Effective BIG-cluster target for VIO worker threads (vio-backend, vio-stereo, vio-lk):
-// On 4+ BIG-core SoCs (e.g. Fold5 cpu3..6), when Vulkan GPU laser offload is active, grant VIO
-// the full BIG cluster while es-proc retains BIG_LASER at higher priority (nice -8) for brief
-// small-ROI CPU fallbacks. When CPU laser mode is active (or on <4 BIG-core SoCs), keep strict
-// BIG_VIO isolation so VIO never fights CPU Rayon laser threads or spills onto PRIME.
-inline CpuCluster vioBigCluster(bool gpu_laser_offload = isGpuLaserOffloadActive()) {
+inline std::atomic<bool>& laserSearchSuppressedFlag() {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+inline bool isLaserSearchSuppressed() {
+  return laserSearchSuppressedFlag().load(std::memory_order_acquire);
+}
+inline void setLaserSearchSuppressed(bool suppressed) {
+  laserSearchSuppressedFlag().store(suppressed, std::memory_order_release);
+}
+
+// Effective BIG-cluster target for VIO frontend worker threads (vio-stereo, vio-pyr-*, vio-lk-*):
+// Always isolate VIO frontend onto BIG_VIO (upper half of BIG, e.g. Fold5 cpu5..6 = 2 cores) whenever
+// the SoC has >= 3 BIG cores, keeping BIG_LASER (cpu3..4) uncontested by PyrLK spin-waiters.
+inline CpuCluster vioBigCluster(bool /*gpu_laser_offload*/ = isGpuLaserOffloadActive()) {
   const CpuTopology &topo = cachedCpuTopology();
-  return (gpu_laser_offload && topo.big.size() >= 4) ? CpuCluster::BIG : CpuCluster::BIG_VIO;
+  return (topo.big.size() >= 3) ? CpuCluster::BIG_VIO : CpuCluster::BIG;
+}
+
+// Effective BIG-cluster target for VIO backend Ceres solver threads (vio-backend, vio-schur-*):
+// - When laser stripe search is suppressed (`Laser OFF`, Pre-Scan VIO, Splat), `BIG_LASER` (cpu3..4)
+//   is completely idle (`es-proc` < 0.1 ms), so pinning 2-thread Ceres onto `BIG_LASER` at nice -4
+//   gives 100% physical core isolation between Ceres (`{3,4}`) and Frontend (`{5,6}` + PRIME `{7}`).
+// - When laser search is active (`Laser ON`), keep `BIG_LASER` (`{3,4}`) 100% isolated for `es-proc`
+//   + 2-thread Rayon `es-laser` (preventing cross-pool barrier stragglers on both Rayon and Schur),
+//   and run `vio-backend` 1-threaded (`vioBackendMaxThreads == 1`, zero `vio-schur-0` barrier wait)
+//   across `BIG_VIO_PRIME` (`{5,6,7}`) at nice -3 so Cortex-X3 PRIME (`{7}`) executes 1-thread
+//   `fastLMl` during `vio-vis` (nice -8) idle gaps without saturating `BIG_VIO` (`{5,6}`).
+inline CpuCluster vioBackendCluster(bool laser_suppressed = isLaserSearchSuppressed()) {
+  const CpuTopology &topo = cachedCpuTopology();
+  if (topo.big.size() >= 4) {
+    return laser_suppressed ? CpuCluster::BIG_LASER : CpuCluster::BIG_VIO_PRIME;
+  }
+  return (topo.big.size() >= 3) ? CpuCluster::BIG_VIO_PRIME : CpuCluster::BIG;
+}
+
+inline int vioBackendNice(bool laser_suppressed = isLaserSearchSuppressed()) {
+  return laser_suppressed ? -4 : -3;
+}
+
+inline int vioBackendMaxThreads(bool laser_suppressed = isLaserSearchSuppressed()) {
+  const CpuTopology &topo = cachedCpuTopology();
+  if (topo.big.size() >= 4) {
+    return laser_suppressed ? 2 : 1;
+  }
+  return 4;
 }
 
 // Pin calling thread (and any child threads it later spawns) to the requested CPU cluster and set
@@ -201,6 +241,24 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
         cname = "BIG_VIO->BIG";
       }
       break;
+    case CpuCluster::BIG_VIO_PRIME:
+      // Upper half of BIG + PRIME (e.g. Fold5 cpu5..7): keeps BIG_LASER (cpu3..4) 100% isolated for
+      // laser while allowing nice -3 `vio-npu` and 1-thread `vio-backend` to utilize PRIME's idle
+      // duty cycle (~45% free between nice -8 `vio-vis` bursts).
+      if (topo.big.size() >= 4) {
+        const size_t split = topo.big.size() / 2;
+        target.assign(topo.big.begin() + static_cast<ptrdiff_t>(split), topo.big.end());
+        target.insert(target.end(), topo.prime.begin(), topo.prime.end());
+        cname = "BIG_VIO+PRIME";
+      } else if (topo.big.size() == 3) {
+        target.assign(topo.big.begin() + 1, topo.big.end());
+        target.insert(target.end(), topo.prime.begin(), topo.prime.end());
+        cname = "BIG_VIO+PRIME";
+      } else {
+        target = topo.fast_all;
+        cname = "BIG_VIO+PRIME->BIG+PRIME";
+      }
+      break;
     case CpuCluster::BIG_DEDICATED:
       // Single isolated fastest BIG core (topo.big.back() picks highest-scored BIG tier on 4-tier
       // SoCs, and same BIG tier on 3-tier SoCs like Snapdragon 8 Gen 2) for zero-preemption vio-vis.
@@ -221,6 +279,26 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
       } else {
         target = topo.fast_all;
         cname = "BIG_POOL->BIG+PRIME";
+      }
+      break;
+    case CpuCluster::DRAIN_IO:
+      // Span LITTLE + BIG_VIO (e.g. Fold5 cpu0..2,5..6) so 60 Hz Camera2 drains, 120 Hz metadata
+      // callbacks, and 480 Hz IMU spill cleanly onto BIG_VIO whenever `vio-loop` + `live-mesh`
+      // saturate LITTLE (eliminating 1-frame Camera2 gaps), while `es-wide-drain` / `es-uw-drain`
+      // run at nice -2 strictly below `vio-lk` (-6) and `vio-st-match` / `vio-stlk` (-5).
+      target = topo.little;
+      if (topo.big.size() >= 4) {
+        const size_t split = topo.big.size() / 2;
+        target.insert(target.end(), topo.big.begin() + static_cast<ptrdiff_t>(split), topo.big.end());
+        cname = "LITTLE+BIG_VIO";
+      } else if (topo.big.size() == 3) {
+        target.insert(target.end(), topo.big.begin() + 1, topo.big.end());
+        cname = "LITTLE+BIG_VIO";
+      } else if (target.empty()) {
+        target = !topo.big.empty() ? topo.big : topo.fast_all;
+        cname = "LITTLE->BIG";
+      } else {
+        cname = "LITTLE";
       }
       break;
     case CpuCluster::PRIME:
@@ -267,6 +345,7 @@ inline int pinCurrentThreadToCluster(CpuCluster cluster, const char *tag, int ni
   // (returning EINVAL). Fall back to BIG+PRIME so latency-sensitive VIO threads stay off LITTLE.
   if ((cluster == CpuCluster::PRIME || cluster == CpuCluster::BIG ||
        cluster == CpuCluster::BIG_LASER || cluster == CpuCluster::BIG_VIO ||
+       cluster == CpuCluster::BIG_VIO_PRIME ||
        cluster == CpuCluster::BIG_DEDICATED || cluster == CpuCluster::BIG_POOL) &&
       !topo.fast_all.empty() && topo.fast_all != target) {
     const char *fb_label = (cluster == CpuCluster::PRIME) ? "PRIME->BIG+PRIME" : "BIG->BIG+PRIME";

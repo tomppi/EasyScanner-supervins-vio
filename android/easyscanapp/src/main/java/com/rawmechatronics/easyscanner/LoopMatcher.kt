@@ -29,10 +29,11 @@ object LoopMatcher {
             var ok = false
             var rc = -1
             try {
+                runCatching { File(ctx.filesDir, "v4_w8a16_400_lighterglue.tflite").delete() }
                 val lgQ = AssetCopy.ensure(
                     ctx,
                     "lighterglue_w8a16.tflite",
-                    File(ctx.filesDir, "v4_w8a16_400_lighterglue.tflite"),
+                    File(ctx.filesDir, "v4_w8a16_200_lighterglue.tflite"),
                 )
                 rc = NativeLib.nativeVioLightGlueInit(libDir, lgQ.absolutePath)
                 ok = rc == 0 && NativeLib.nativeVioLightGlueReady()
@@ -40,7 +41,8 @@ object LoopMatcher {
                 Log.w(TAG, "LighterGlue W8A16 init failed; falling back to FP32", e)
             }
             if (!ok) {
-                val model = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_300_lighterglue.tflite"))
+                runCatching { File(ctx.filesDir, "v3_300_lighterglue.tflite").delete() }
+                val model = AssetCopy.ensure(ctx, "lighterglue.tflite", File(ctx.filesDir, "v3_200_lighterglue.tflite"))
                 rc = NativeLib.nativeVioLightGlueInit(libDir, model.absolutePath)
                 ok = rc == 0 && NativeLib.nativeVioLightGlueReady()
             }

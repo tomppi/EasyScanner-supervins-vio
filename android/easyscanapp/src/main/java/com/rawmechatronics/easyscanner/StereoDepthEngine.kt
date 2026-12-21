@@ -581,7 +581,16 @@ class StereoDepthEngine {
         val uwCrop: CreStereoRunner.StreamCrop?,
     )
 
-    private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "easyscan-crestereo") }
+    private val exec = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLittle("easyscan-crestereo", 2)
+                }
+            }
+            r.run()
+        }, "easyscan-crestereo")
+    }
     private val busy = AtomicBoolean(false)
     private val initializing = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
@@ -731,6 +740,92 @@ class StereoDepthEngine {
 
     /** Returns true while an inference job is currently running on the NPU worker thread. */
     fun isBusy(): Boolean = busy.get()
+
+    /**
+     * Zero-copy direct-ByteBuffer fast path: stages ONLY the 320x240 rectified pair directly from
+     * Wide's Camera2 Image.Plane ByteBuffers on `es-proc` (~0.15 ms, zero 11.06 MB YUV ByteArray
+     * copies) before `img.close()`, then executes QNN/TFLite inference asynchronously on `LITTLE`.
+     */
+    fun tryStageAndSubmitDirect(
+        wideYBuf: java.nio.ByteBuffer,
+        wideUBuf: java.nio.ByteBuffer,
+        wideVBuf: java.nio.ByteBuffer,
+        wideYStride: Int,
+        wideUvStride: Int,
+        wideUvPixStride: Int,
+        wideTsNs: Long,
+        uw: StereoLaserTriangulator.UwYuvFrame,
+        poseAtFrame: RigidPose?,
+        accumulateSeedCloud: Boolean,
+    ): Boolean {
+        if (released.get() || !enabled || !ready || rectInfo == null) return false
+        val dtMs = abs(wideTsNs - uw.timestampNs) * 1e-6
+        if (dtMs > 45.0) return false
+        if (!busy.compareAndSet(false, true)) return false
+
+        val stagedOk = CreStereoRunner.stageRectifiedDirect(
+            wideYBuf, wideUBuf, wideVBuf, wideYStride, wideUvStride, wideUvPixStride,
+            uw.y, uw.u, uw.v, uw.yStride, uw.uvStride, uw.uvPixelStride,
+        )
+        if (!stagedOk) {
+            busy.set(false)
+            return false
+        }
+
+        val submitted = executeSafe {
+            try {
+                if (released.get()) return@executeSafe
+                val out = CreStereoRunner.inferStaged()
+                backend = CreStereoRunner.backendName()
+                val curInfo = rectInfo
+                if (out != null && curInfo != null) {
+                    val liveFRect = CreStereoRunner.currentFRectPx()
+                    val info = if (liveFRect > 50.0 && abs(liveFRect - curInfo.fRectPx) > 0.5) {
+                        curInfo.copy(fRectPx = liveFRect).also { rectInfo = it }
+                    } else curInfo
+                    val fg = segmentForeground(out.depthMeters)
+                    val snap = DepthSnapshot(
+                        timestampNs = wideTsNs,
+                        capturedAtMs = System.currentTimeMillis(),
+                        output = out,
+                        rectInfo = info,
+                        foreground = fg,
+                        poseAtFrame = poseAtFrame,
+                    )
+                    latestSnapshot = snap
+                    if (fg != null) {
+                        val prev = smoothedFocusDiopters
+                        smoothedFocusDiopters = if (!prev.isFinite()) {
+                            fg.optimalDiopters
+                        } else {
+                            prev * 0.65f + fg.optimalDiopters * 0.35f
+                        }
+                        if (accumulateSeedCloud && poseAtFrame != null) {
+                            accumulateForegroundSeedPoints(out, fg, info, poseAtFrame)
+                        }
+                    }
+                    status = if (fg != null) {
+                        String.format(
+                            Locale.US, "[%s] %.0fms · obj %.0fcm (%.0f–%.0fcm)",
+                            backend, out.inferMs, fg.zMeanM * 100f, fg.zNearM * 100f, fg.zFarM * 100f,
+                        )
+                    } else {
+                        String.format(Locale.US, "[%s] %.0fms · no fg", backend, out.inferMs)
+                    }
+                    onSnapshotReady?.invoke(snap)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "CREStereo inferStaged failed", t)
+            } finally {
+                busy.set(false)
+            }
+        }
+        if (!submitted) {
+            busy.set(false)
+            return false
+        }
+        return true
+    }
 
     /**
      * Dispatches a synchronized Wide + Ultrawide pair to CREStereo 160p asynchronously without

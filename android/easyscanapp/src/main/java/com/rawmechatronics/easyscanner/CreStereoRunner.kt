@@ -130,6 +130,18 @@ object CreStereoRunner {
         uwY: ByteArray, uwU: ByteArray, uwV: ByteArray, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
         outDisp: FloatArray, outDepthM: FloatArray, outRectLeftRgb: ByteArray, outStats: DoubleArray,
     ): Boolean
+    @JvmStatic private external fun nativeStageRectifiedDirect(
+        wideYBuf: java.nio.ByteBuffer, wideUBuf: java.nio.ByteBuffer, wideVBuf: java.nio.ByteBuffer,
+        wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
+        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
+        uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
+    ): Boolean
+    @JvmStatic private external fun nativeInferStaged(
+        outDisp: FloatArray,
+        outDepthM: FloatArray,
+        outRectLeftRgb: ByteArray,
+        outStats: DoubleArray,
+    ): Boolean
     @JvmStatic private external fun nativeUwFocalScale(): Double
     @JvmStatic private external fun nativeCurrentFRectPx(): Double
     @JvmStatic private external fun nativeRelease()
@@ -266,6 +278,44 @@ object CreStereoRunner {
 
     /** Current rectified focal length in pixels (may update after one-shot auto-scale verification). */
     fun currentFRectPx(): Double = if (nativeLoaded) nativeCurrentFRectPx() else 0.0
+
+    fun stageRectifiedDirect(
+        wideYBuf: java.nio.ByteBuffer, wideUBuf: java.nio.ByteBuffer, wideVBuf: java.nio.ByteBuffer,
+        wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
+        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
+        uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
+    ): Boolean {
+        if (!nativeLoaded) return false
+        return runCatching {
+            nativeStageRectifiedDirect(
+                wideYBuf, wideUBuf, wideVBuf, wideYStride, wideUvStride, wideUvPixStride,
+                uwY, uwU, uwV, uwYStride, uwUvStride, uwUvPixStride,
+            )
+        }.getOrDefault(false)
+    }
+
+    fun inferStaged(): FrameOutput? {
+        if (!nativeLoaded) return null
+        val disp = FloatArray(PIXELS)
+        val depth = FloatArray(PIXELS)
+        val rgb = ByteArray(PIXELS * 3)
+        val stats = DoubleArray(8)
+        val ok = runCatching { nativeInferStaged(disp, depth, rgb, stats) }.getOrDefault(false)
+        if (!ok) return null
+        return FrameOutput(
+            disparityPx = disp,
+            depthMeters = depth,
+            rectLeftRgb = rgb,
+            rectifyMs = stats[0],
+            inferMs = stats[1],
+            centerDepthM = stats[2],
+            medianDepthM = stats[3],
+            p10DepthM = stats[4],
+            p90DepthM = stats[5],
+            validPct = stats[6],
+            meanDispPx = stats[7],
+        )
+    }
 
     fun infer(
         wideY: ByteArray, wideU: ByteArray, wideV: ByteArray, wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,

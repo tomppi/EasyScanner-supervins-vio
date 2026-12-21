@@ -384,4 +384,89 @@ class StereoCameraRigTest {
         // Graceful fallback cap (960) picks 960x720 when 1920x1440 is refused by HAL.
         assertEquals(960 to 720, StereoCameraRig.pickUwAnalysisDim(fold5Sizes, StereoCameraRig.UW_FALLBACK_LONG_SIDE))
     }
+
+    @Test
+    fun protectedStereoBaselinePrefersUserOverrideAndFlagsLegacyMismatch() {
+        val factoryB = 0.01492089
+        // User override = 0.0 -> falls back to factory 14.92089 mm
+        assertEquals(factoryB, AppSettings.resolveProtectedStereoBaselineMeters(0.0, factoryB), 1e-12)
+        // Out-of-range / NaN / negative user override -> falls back to factory
+        assertEquals(factoryB, AppSettings.resolveProtectedStereoBaselineMeters(-5.0, factoryB), 1e-12)
+        assertEquals(factoryB, AppSettings.resolveProtectedStereoBaselineMeters(Double.NaN, factoryB), 1e-12)
+        assertEquals(factoryB, AppSettings.resolveProtectedStereoBaselineMeters(1.0, factoryB), 1e-12)
+        assertEquals(factoryB, AppSettings.resolveProtectedStereoBaselineMeters(500.0, factoryB), 1e-12)
+        // Valid user override (only settable via Settings UI) takes strict precedence over factory
+        assertEquals(0.01520, AppSettings.resolveProtectedStereoBaselineMeters(15.20, factoryB), 1e-12)
+        // Both missing -> 0.0 (unconstrained fallback)
+        assertEquals(0.0, AppSettings.resolveProtectedStereoBaselineMeters(0.0, 0.0), 1e-12)
+
+        // StereoCameraRig reports protectedBaselineMeters and flags >2% legacy baseline mismatch (16.26 vs 14.92 mm).
+        val ext = StereoCameraRig.computeExtrinsicFromAndroidPose(fold5WideRot, fold5WidePos, fold5UwRot, fold5UwPos)!!
+        val dummySize = android.util.Size(960, 720)
+        val dummyCam = CameraInfo(
+            id = "56",
+            label = "Wide",
+            sensorOrientation = 90,
+            analysisSizes = listOf(dummySize),
+            stillSizes = listOf(dummySize),
+            previewSize = dummySize,
+            textureSizes = listOf(dummySize),
+            guess = IntrinsicsGuess(662.0, 662.0, 480.0, 360.0, DoubleArray(5), 960.0, 720.0),
+            manualFocus = true,
+            maxDiopters = 10f,
+            manualSensor = true,
+            exposureRangeNs = null,
+            isoRange = null,
+            aeCompRange = android.util.Range(0, 0),
+            fpsRanges = emptyArray(),
+            hasOisOff = true,
+            hasDistortionOff = true,
+            hasStabilizationOff = true,
+            focalLengthMm = 5.4f,
+        )
+        val rigLegacyBad = StereoCameraRig(
+            logicalCameraId = "0",
+            widePhysicalId = "56",
+            uwPhysicalId = "2",
+            wideInfo = dummyCam,
+            uwInfo = dummyCam.copy(id = "2", label = "Ultrawide", focalLengthMm = 1.7f),
+            uwAnalysisSize = dummySize,
+            uwStillSizes = emptyList(),
+            tWideFromUw = ext.tWideFromUw,
+            tUwFromWide = ext.tUwFromWide,
+            baselineMeters = factoryB,
+            relativeAngleDeg = ext.relativeAngleDeg,
+            wideLensPosRef = fold5WidePos,
+            uwLensPosRef = fold5UwPos,
+            sensorSyncType = 1,
+            factoryBaselineMeters = factoryB,
+            userBaselineOverrideMm = 0.0,
+            legacyFileBaselineMm = 16.262,
+        )
+        assertEquals(factoryB, rigLegacyBad.protectedBaselineMeters, 1e-12)
+        assertFalse(rigLegacyBad.hasUserBaselineOverride)
+        assertTrue("16.26 mm legacy file must flag mismatch vs 14.92 mm protected baseline", rigLegacyBad.hasLegacyBaselineMismatch)
+
+        val rigRecalibOk = rigLegacyBad.copy(legacyFileBaselineMm = 14.921)
+        assertFalse("14.921 mm constrained file must NOT flag mismatch", rigRecalibOk.hasLegacyBaselineMismatch)
+
+        val rigUserOverride = rigLegacyBad.copy(userBaselineOverrideMm = 15.10, legacyFileBaselineMm = 14.921)
+        assertTrue(rigUserOverride.hasUserBaselineOverride)
+        assertEquals(0.01510, rigUserOverride.protectedBaselineMeters, 1e-12)
+        assertFalse("14.921 vs 15.10 is 1.18% (< 2% threshold)", rigUserOverride.hasLegacyBaselineMismatch)
+        val rigUserMismatch = rigUserOverride.copy(userBaselineOverrideMm = 16.00)
+        assertTrue("14.921 vs 16.00 is 6.7% (> 2% threshold) -> must prompt recalibration", rigUserMismatch.hasLegacyBaselineMismatch)
+    }
+
+    @Test
+    fun mergeUwHighFpsDimsPreserves1920x1440WhenHalHides4x3BehindVendorTable() {
+        val publicHighFpsOnly = listOf(1280 to 720, 640 to 480)
+        val full4x3At30 = listOf(1920 to 1440, 1440 to 1080, 960 to 720, 640 to 480)
+        val merged = StereoCameraRig.mergeUwHighFpsDims(publicHighFpsOnly, full4x3At30)
+        assertEquals(1920 to 1440, merged.first())
+        assertEquals(
+            1920 to 1440,
+            StereoCameraRig.pickUwAnalysisDim(merged, StereoCameraRig.UW_MAX_LONG_SIDE),
+        )
+    }
 }

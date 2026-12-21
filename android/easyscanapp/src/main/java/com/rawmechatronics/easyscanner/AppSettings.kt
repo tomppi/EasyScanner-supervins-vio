@@ -8,6 +8,8 @@ import org.json.JSONObject
 /** Everything the Settings screen controls (keys in `res/xml/preferences.xml`). */
 data class AppSettings(
     val targetFps: Int,
+    /** Target SuperVINS visual-inertial update rate in Hz (`30` default or `60` when camera runs at 60 fps). */
+    val vioTargetHz: Int = DEFAULT_VIO_TARGET_HZ,
     val autoResolution: Boolean,
     /** Longest side of the analysis stream; 0 = the largest the camera offers. */
     val maxLongSide: Int,
@@ -60,6 +62,12 @@ data class AppSettings(
     val stereoRigEnabled: Boolean = false,
     /** Selected stereo camera pair (`logicalId:primaryId:secondaryId`), or blank for Auto. */
     val stereoRigPair: String = "",
+    /**
+     * User-configured physical lens-to-lens stereo baseline (mm), or `0.0` to use the read-only
+     * Camera2 hardware factory distance (e.g. 14.92 mm on Fold5). Protected read-only everywhere
+     * outside Settings — no calibration solver or file may ever mutate this value.
+     */
+    val stereoBaselineOverrideMm: Double = 0.0,
     val stereoUwVio: Boolean = true,
     val stereoLaserEnabled: Boolean = true,
     val stereoLaserDirect: Boolean = false,
@@ -333,6 +341,7 @@ data class AppSettings(
             )
             return AppSettings(
                 targetFps = int("target_fps", 30).coerceIn(5, 120),
+                vioTargetHz = normalizeVioTargetHz(int("vio_target_hz", DEFAULT_VIO_TARGET_HZ)),
                 autoResolution = p.getBoolean("auto_resolution", true),
                 maxLongSide = int("max_long_side", 1920),
                 cameraId = str("camera_id", ""),
@@ -394,6 +403,10 @@ data class AppSettings(
                 tagMaskLaser = p.getBoolean("tag_mask_laser", true),
                 stereoRigEnabled = p.getBoolean("stereo_rig_enabled", false),
                 stereoRigPair = str("stereo_rig_pair", ""),
+                stereoBaselineOverrideMm = run {
+                    val v = dbl("stereo_baseline_override_mm", 0.0)
+                    if (v.isFinite() && v in MIN_USER_STEREO_BASELINE_MM..MAX_USER_STEREO_BASELINE_MM) v else 0.0
+                },
                 stereoUwVio = p.getBoolean("stereo_uw_vio", true),
                 stereoLaserEnabled = p.getBoolean("stereo_laser_enabled", true),
                 stereoLaserDirect = p.getBoolean("stereo_laser_direct", false),
@@ -446,6 +459,45 @@ data class AppSettings(
         const val DEFAULT_LASER_STL_VOXEL_MM = 0f
         const val DEFAULT_TRACK_ROI_QUOTA_PCT = 70
         const val DEFAULT_POST_BA_PLANE_REFINE = true
+        const val MIN_USER_STEREO_BASELINE_MM = 3.0
+        const val MAX_USER_STEREO_BASELINE_MM = 250.0
+
+        /**
+         * Single protected read-only resolver for the physical Wide↔Ultrawide stereo lens baseline
+         * (metres). Returns the user's explicit override in Settings when set, otherwise the device's
+         * fixed Camera2 factory lens gap (`LENS_POSE_TRANSLATION`, e.g. 14.92 mm on Fold5).
+         * No calibration file, solver, or runtime routine is ever allowed to mutate this value.
+         */
+        fun resolveProtectedStereoBaselineMeters(
+            userOverrideMm: Double,
+            factoryBaselineMeters: Double,
+        ): Double {
+            if (userOverrideMm.isFinite() &&
+                userOverrideMm in MIN_USER_STEREO_BASELINE_MM..MAX_USER_STEREO_BASELINE_MM
+            ) {
+                return userOverrideMm * 0.001
+            }
+            return if (factoryBaselineMeters.isFinite() && factoryBaselineMeters >= 0.003) {
+                factoryBaselineMeters
+            } else {
+                0.0
+            }
+        }
+
+        /**
+         * Saves or clears (`null` / `<= 0.0`) the user's protected stereo lens baseline override (mm).
+         * Must ONLY be called from explicit user input in Settings UI.
+         */
+        fun saveStereoBaselineOverrideMm(ctx: Context, overrideMm: Double?) {
+            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+            if (overrideMm == null || !overrideMm.isFinite() || overrideMm <= 0.0) {
+                ed.remove("stereo_baseline_override_mm")
+            } else {
+                val clamped = overrideMm.coerceIn(MIN_USER_STEREO_BASELINE_MM, MAX_USER_STEREO_BASELINE_MM)
+                ed.putString("stereo_baseline_override_mm", String.format(java.util.Locale.US, "%.2f", clamped))
+            }
+            ed.apply()
+        }
 
         const val DEFAULT_LASER_THRESH = 20
         const val DEFAULT_LASER_MIN_SAT = 60
@@ -455,7 +507,10 @@ data class AppSettings(
         const val DEFAULT_SWEEP_NEAR_CM = 12
         const val DEFAULT_SWEEP_FAR_CM = 60
         const val DEFAULT_SWEEP_SPEED_DPS = 3.0f
+        const val DEFAULT_VIO_TARGET_HZ = 30
         const val DEFAULT_VIO_ACC_NOISE_SCALE = 3.0f
+
+        fun normalizeVioTargetHz(hz: Int): Int = if (hz >= 45) 60 else 30
         const val DEFAULT_VIO_GYR_NOISE_SCALE = 1.0f
         const val DEFAULT_VIO_STEREO_LK_LEVELS = 2
         const val DEFAULT_VIO_UW_FOV_CROP = 1.0f

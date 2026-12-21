@@ -127,4 +127,48 @@ class FusionPreviewStatsTest {
         assertTrue("near ndcZ inside [-1, 1]", nearPt[2] in -1.0..1.0)
         assertTrue("far ndcZ inside [-1, 1]", farPt[2] in -1.0..1.0)
     }
+
+    @Test
+    fun arThrottleCaps120HzVsyncToCameraCadenceAndDeduplicatesStationaryPoses() {
+        // Simulate 1 second of 120 Hz Choreographer vsyncs (every 8.333 ms) at targetArFps = 30.
+        val vsyncNs = 8_333_333L
+        var lastTick = 0L
+        var fired30 = 0
+        for (i in 0 until 120) {
+            val now = 1_000_000_000L + i * vsyncNs
+            if (FusionArThrottle.shouldTriggerTick(now, lastTick, targetFps = 30)) {
+                lastTick = now
+                fired30++
+            }
+        }
+        assertEquals("120 Hz display must draw exactly 30 AR frames/sec at 30 fps target", 30, fired30)
+
+        // At 60 fps target, 120 Hz vsync must fire 60 times/sec (not 120).
+        lastTick = 0L
+        var fired60 = 0
+        for (i in 0 until 120) {
+            val now = 1_000_000_000L + i * vsyncNs
+            if (FusionArThrottle.shouldTriggerTick(now, lastTick, targetFps = 60)) {
+                lastTick = now
+                fired60++
+            }
+        }
+        assertEquals("120 Hz display must draw exactly 60 AR frames/sec at 60 fps target", 60, fired60)
+
+        // Pose dedup skips sub-0.05 mm noise and triggers on real motion.
+        val r0 = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        val t0 = doubleArrayOf(0.10, -0.05, 0.30)
+        assertTrue(
+            FusionArThrottle.isPoseUnchanged(
+                r0, t0,
+                RigidPose(r = r0.copyOf(), t = doubleArrayOf(0.10002, -0.05, 0.30)),
+            ),
+        )
+        assertTrue(
+            !FusionArThrottle.isPoseUnchanged(
+                r0, t0,
+                RigidPose(r = r0.copyOf(), t = doubleArrayOf(0.1005, -0.05, 0.30)),
+            ),
+        )
+    }
 }

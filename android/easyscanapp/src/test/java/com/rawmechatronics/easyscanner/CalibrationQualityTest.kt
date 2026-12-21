@@ -199,4 +199,21 @@ class CalibrationQualityTest {
         assertNotNull(a)
         assertEquals(CalibrationQuality.Grade.GOOD, a!!.grade)
     }
+
+    @Test
+    fun `step 2 stereo summary handles percent signs in quality reasons without crashing`() {
+        val summary = FullRigCalibController.formatStep2Summary(
+            prefix = "◐ [FAIR]",
+            wideGrade = "FAIR",
+            wideRmsPx = 0.59,
+            uwGrade = "FAIR",
+            uwRmsPx = 0.57,
+            stereoGrade = "GOOD",
+            stereoRmsPx = 0.74,
+            baselineMm = 14.92,
+            reasonTail = " · coverage 52% — fill more frame edges",
+        )
+        assertTrue(summary.contains("14.92mm"))
+        assertTrue(summary.contains("coverage 52% — fill more frame edges"))
+    }
 }

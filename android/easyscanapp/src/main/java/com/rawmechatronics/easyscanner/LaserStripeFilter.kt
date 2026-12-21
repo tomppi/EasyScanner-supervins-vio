@@ -476,10 +476,13 @@ object LaserStripeFilter {
                 if (stride == 2 && count > 0 && keptRawCount > 0) {
                     val req = (inCount + count) * 2
                     if (inBuf.size < req) inBuf = inBuf.copyOf(max(req, inBuf.size * 2))
+                    var hintIn = 0
                     for (i in 0 until count) {
                         val px = data[srcBase + i * 2]
                         val py = data[srcBase + i * 2 + 1]
-                        if (isNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f)) {
+                        val hit = findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintIn)
+                        if (hit >= 0) {
+                            hintIn = hit
                             inBuf[inCount * 2] = px
                             inBuf[inCount * 2 + 1] = py
                             inCount++
@@ -490,10 +493,13 @@ object LaserStripeFilter {
                 if (stride == 2 && count > 0 && keptRawCount > 0) {
                     val req = (outCount + count) * 2
                     if (outBuf.size < req) outBuf = outBuf.copyOf(max(req, outBuf.size * 2))
+                    var hintOut = 0
                     for (i in 0 until count) {
                         val px = data[srcBase + i * 2]
                         val py = data[srcBase + i * 2 + 1]
-                        if (isNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f)) {
+                        val hit = findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 4f, hintOut)
+                        if (hit >= 0) {
+                            hintOut = hit
                             outBuf[outCount * 2] = px
                             outBuf[outCount * 2 + 1] = py
                             outCount++
@@ -528,6 +534,7 @@ object LaserStripeFilter {
                     val k3 = dist?.getOrElse(4) { 0.0 } ?: 0.0
                     val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
                         abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
+                    var hintCam = 0
                     for (i in 0 until count) {
                         val off = srcBase + i * 3
                         val lz = data[off + 2]
@@ -547,13 +554,11 @@ object LaserStripeFilter {
                         }
                         val px = (fx * xd + cx).toFloat()
                         val py = (fy * yd + cy).toFloat()
-                        var near = false
-                        for (j in 0 until keptRawCount) {
-                            val dx = px - keptX[j]
-                            val dy = py - keptY[j]
-                            if (dx * dx + dy * dy <= 16f) { near = true; break }
-                        }
-                        if (near) {
+                        val hit = if (keptRawCount > 0) {
+                            findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 16f, hintCam)
+                        } else -1
+                        if (hit >= 0) {
+                            hintCam = hit
                             data[write++] = data[off]
                             data[write++] = data[off + 1]
                             data[write++] = data[off + 2]
@@ -614,21 +619,35 @@ object LaserStripeFilter {
         }
     }
 
-    private fun isNearKeptPoint(
+    private fun findNearKeptPoint(
         kx: FloatArray,
         ky: FloatArray,
         kCount: Int,
         x: Float,
         y: Float,
         dist2: Float,
-    ): Boolean {
-        if (!x.isFinite() || !y.isFinite()) return false
-        for (j in 0 until kCount) {
+        hintIdx: Int,
+    ): Int {
+        if (kCount <= 0 || !x.isFinite() || !y.isFinite()) return -1
+        val center = hintIdx.coerceIn(0, kCount - 1)
+        val lo = max(0, center - 32)
+        val hi = min(kCount - 1, center + 32)
+        for (j in lo..hi) {
             val dx = x - kx[j]
             val dy = y - ky[j]
-            if (dx * dx + dy * dy <= dist2) return true
+            if (dx * dx + dy * dy <= dist2) return j
         }
-        return false
+        for (j in 0 until lo) {
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            if (dx * dx + dy * dy <= dist2) return j
+        }
+        for (j in (hi + 1) until kCount) {
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            if (dx * dx + dy * dy <= dist2) return j
+        }
+        return -1
     }
 
     /** Core narrow-ridge check on `[x0, y0, x1, y1, ...]` pixel coordinates. */

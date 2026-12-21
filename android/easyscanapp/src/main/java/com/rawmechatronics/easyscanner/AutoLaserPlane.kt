@@ -98,6 +98,7 @@ class AutoLaserPlane {
                     (totalPoints > 0 && inlierFrac < 0.68) ||
                     (maxBinBiasMm.isFinite() && maxBinBiasMm > 1.5) ||
                     (estErr30cmMm.isFinite() && estErr30cmMm > MAX_BAD_EST_ERR_30CM_MM) ||
+                    (surfaceMadMm.isFinite() && surfaceMadMm > MAX_BAD_SURFACE_MAD_MM) ||
                     (deskMadMm.isFinite() && deskMadMm > MAX_BAD_DESK_MAD_MM) -> QualityGrade.BAD
                 residualMadMm <= 0.9 &&
                     zSpanMm >= 200.0 &&
@@ -113,7 +114,8 @@ class AutoLaserPlane {
             }
             SOURCE_VIO_ORBIT -> when {
                 !residualMadMm.isFinite() || residualMadMm > MAX_TRUSTED_VIO_MAD_MM -> QualityGrade.BAD
-                residualMadMm <= 2.2 -> QualityGrade.GOOD
+                residualMadMm <= 1.8 &&
+                    (!azimuthSpanDeg.isFinite() || azimuthSpanDeg >= 60.0) -> QualityGrade.GOOD
                 else -> QualityGrade.FAIR
             }
             else -> when {
@@ -153,10 +155,13 @@ class AutoLaserPlane {
                     }
                 }
                 SOURCE_VIO_ORBIT -> {
-                    if (residualMadMm > 2.2) out += String.format(Locale.US, "align %.1fmm", residualMadMm)
+                    if (residualMadMm > 1.8) out += String.format(Locale.US, "align %.2fmm", residualMadMm)
+                    if (azimuthSpanDeg.isFinite() && azimuthSpanDeg < 60.0) {
+                        out += String.format(Locale.US, "orbit %.0f°<60°", azimuthSpanDeg)
+                    }
                 }
                 else -> {
-                    out += "16mm stereo — sweep VIO-surface"
+                    out += "UW stereo — sweep VIO-surface"
                 }
             }
             return out
@@ -200,6 +205,7 @@ class AutoLaserPlane {
     private var framesSinceRefine = 0
     private var driftStrikeCount = 0
 
+    @Synchronized
     fun reset() {
         lockedPlane = null
         binCount.fill(0)
@@ -211,6 +217,7 @@ class AutoLaserPlane {
     }
 
     /** Seeds a previously locked rigid laser plane (e.g. loaded from disk across app restarts). */
+    @Synchronized
     fun seedPlane(model: PlaneModel) {
         val len = sqrt(model.nx * model.nx + model.ny * model.ny + model.nz * model.nz)
         if (!len.isFinite() || len < 1e-6 || !model.dMm.isFinite()) return
@@ -244,6 +251,7 @@ class AutoLaserPlane {
         return max(abs(nx), abs(ny)) >= MIN_MAJOR_AXIS_NORMAL
     }
 
+    @Synchronized
     fun loadFromFile(file: File): PlaneModel? {
         if (!file.isFile) return null
         return runCatching {
@@ -286,6 +294,7 @@ class AutoLaserPlane {
         }.getOrNull()
     }
 
+    @Synchronized
     fun saveToFile(file: File): Boolean {
         val p = lockedPlane ?: return false
         return runCatching {
@@ -340,6 +349,7 @@ class AutoLaserPlane {
      * are skipped once the plane is locked or partially populated, while cold-start frames still
      * ingest immediately so initial fit feedback stays responsive.
      */
+    @Synchronized
     fun feedStereoPoints(
         pointsWideMm: FloatArray,
         count: Int,
@@ -359,6 +369,13 @@ class AutoLaserPlane {
         framesSeen++
 
         if (cur != null) {
+            // A confirmed GOOD VIO plane (VIO-orbit or VIO-surface) must NEVER be silently wiped
+            // back to noisy 15 mm stereo by glossy/reflective idle frames — only explicit Refit Plane clears it.
+            if ((cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE) &&
+                cur.qualityGrade() == QualityGrade.GOOD
+            ) {
+                return cur
+            }
             // Protect accurate VIO-calibrated planes (VIO flat-surface or VIO-orbit) from biased
             // 15 mm stereo jitter, while still allowing untrusted noisy VIO-fits (> 6 mm MAD) or
             // gross physical remounts (> 55 mm) to unlock cleanly while idle.
@@ -462,33 +479,7 @@ class AutoLaserPlane {
         zMaxMm: Double = 1100.0,
     ): FloatArray? {
         val plane = lockedPlane ?: return null
-        if (wideCount <= 0 || wideOffset < 0 || wideOffset + wideCount * 2 > widePx.size) return null
-        val out = FloatArray(wideCount * 3)
-        val norm = DoubleArray(2)
-        var outN = 0
-        val nx = plane.nx
-        val ny = plane.ny
-        val nz = plane.nz
-        val negD = -plane.dMm // positive since dMm < 0
-
-        for (i in 0 until wideCount) {
-            val u = widePx[wideOffset + i * 2].toDouble()
-            val v = widePx[wideOffset + i * 2 + 1].toDouble()
-            if (!u.isFinite() || !v.isFinite()) continue
-            StereoLaserTriangulator.undistortPixel(u, v, wideCam, norm)
-            val xn = norm[0]
-            val yn = norm[1]
-            val denom = nx * xn + ny * yn + nz
-            if (!denom.isFinite() || denom <= 0.025) continue
-            val z = negD / denom
-            if (!z.isFinite() || z < zMinMm || z > zMaxMm) continue
-            out[outN * 3] = (xn * z).toFloat()
-            out[outN * 3 + 1] = (yn * z).toFloat()
-            out[outN * 3 + 2] = z.toFloat()
-            outN++
-        }
-        if (outN < 4) return null
-        return if (outN * 3 == out.size) out else out.copyOf(outN * 3)
+        return triangulateWidePixelsWithPlane(plane, widePx, wideOffset, wideCount, wideCam, zMinMm, zMaxMm)
     }
 
     private fun ingestPoints(pts: FloatArray, count: Int, maxTake: Int) {
@@ -638,6 +629,7 @@ class AutoLaserPlane {
             residualMadMm = madMm,
             inlierCount = inlierCnt,
             zSpanMm = zSpan,
+            totalPoints = total,
         )
         lockedPlane = model
         return model
@@ -734,16 +726,33 @@ class AutoLaserPlane {
         return doubleArrayOf(unx, uny, unz, d)
     }
 
+    data class BaselineJumpWarning(
+        val previousBaselineMm: Double,
+        val newBaselineMm: Double,
+        val deltaMm: Double,
+        val relDeltaPct: Double,
+    ) {
+        fun shortTag(): String = String.format(Locale.US, "%+.0f%%", relDeltaPct)
+        fun message(): String = String.format(
+            Locale.US,
+            "⚠ Laser baseline shifted %.1f → %.1f mm (%+.1f%%) — check mount or tap Refit Plane",
+            previousBaselineMm,
+            newBaselineMm,
+            relDeltaPct,
+        )
+    }
+
     companion object {
         const val SOURCE_STEREO = "stereo"
         const val SOURCE_VIO_ORBIT = "vio_orbit"
         const val SOURCE_VIO_SURFACE = "vio_surface"
         const val MIN_GOOD_AZIMUTH_SPAN_DEG = 75.0
         /**
-         * World-space desk triangulation MAD scales by `Z_avg / B ≈ 3.2×` relative to camera-frame
-         * laser plane MAD (`0.9 mm` plane MAD ↔ `~2.8 mm` desk MAD across 17–48 cm).
+         * World-space desk triangulation MAD scales by `Z_avg / B` relative to camera-frame
+         * laser plane MAD (`2.25 mm` passes crisp Fold5 sweeps like `2.18 mm` while flagging
+         * scale-drifted `2.48 mm+` fits as FAIR so they never lock live VIO scale).
          */
-        const val MAX_GOOD_DESK_MAD_MM = 2.8
+        const val MAX_GOOD_DESK_MAD_MM = 2.25
         const val MAX_BAD_DESK_MAD_MM = 5.0
         /**
          * Worst-case depth error at 30 cm (`hypot(sigmaPerp, maxBinBias) * 300 / B ≈ 4.24×`).
@@ -751,8 +760,93 @@ class AutoLaserPlane {
          */
         const val MAX_GOOD_EST_ERR_30CM_MM = 3.0
         const val MAX_BAD_EST_ERR_30CM_MM = 5.0
-        /** Individual 640×480 UW landmark scatter around the flat desk (`N ≈ 100..250` -> plane SE `~0.4 mm`). */
-        const val MAX_GOOD_SURFACE_MAD_MM = 5.0
+        /**
+         * Individual 640×480 UW landmark scatter around the flat desk (`3.8–4.4 mm` on a clean
+         * Fold5 sweep; `> 4.5 mm` signals bowed/drifted VIO landmarks and stays FAIR).
+         */
+        const val MAX_GOOD_SURFACE_MAD_MM = 4.5
+        const val MAX_BAD_SURFACE_MAD_MM = 5.5
+        /** Warn whenever a newly refitted board-free plane jumps > 8% from the prior GOOD baseline. */
+        const val MAX_BASELINE_JUMP_FRAC = 0.08
+
+        fun checkBaselineJump(
+            previousBaselineMm: Double,
+            newBaselineMm: Double,
+            maxRelJump: Double = MAX_BASELINE_JUMP_FRAC,
+        ): BaselineJumpWarning? {
+            if (!previousBaselineMm.isFinite() || !newBaselineMm.isFinite() ||
+                previousBaselineMm < MIN_BASELINE_MM || newBaselineMm < MIN_BASELINE_MM
+            ) {
+                return null
+            }
+            val delta = newBaselineMm - previousBaselineMm
+            val rel = abs(delta) / previousBaselineMm
+            if (rel <= maxRelJump) return null
+            return BaselineJumpWarning(
+                previousBaselineMm = previousBaselineMm,
+                newBaselineMm = newBaselineMm,
+                deltaMm = delta,
+                relDeltaPct = (delta / previousBaselineMm) * 100.0,
+            )
+        }
+
+        /**
+         * Zero-allocation ray-plane triangulation into caller-owned [outCamMm] (`size >= wideCount * 3`).
+         * Returns the number of valid 3D points written (`0` if fewer than 4 points are valid).
+         */
+        fun triangulateWidePixelsInto(
+            plane: PlaneModel,
+            widePx: FloatArray,
+            wideOffset: Int,
+            wideCount: Int,
+            wideCam: StereoLaserTriangulator.CameraModel,
+            outCamMm: FloatArray,
+            zMinMm: Double = 80.0,
+            zMaxMm: Double = 1100.0,
+        ): Int {
+            if (wideCount <= 0 || wideOffset < 0 || wideOffset + wideCount * 2 > widePx.size) return 0
+            if (outCamMm.size < wideCount * 3) return 0
+            val norm = DoubleArray(2)
+            var outN = 0
+            val nx = plane.nx
+            val ny = plane.ny
+            val nz = plane.nz
+            val negD = -plane.dMm // positive since dMm < 0
+
+            for (i in 0 until wideCount) {
+                val u = widePx[wideOffset + i * 2].toDouble()
+                val v = widePx[wideOffset + i * 2 + 1].toDouble()
+                if (!u.isFinite() || !v.isFinite()) continue
+                StereoLaserTriangulator.undistortPixel(u, v, wideCam, norm)
+                val xn = norm[0]
+                val yn = norm[1]
+                val denom = nx * xn + ny * yn + nz
+                if (!denom.isFinite() || denom <= 0.025) continue
+                val z = negD / denom
+                if (!z.isFinite() || z < zMinMm || z > zMaxMm) continue
+                outCamMm[outN * 3] = (xn * z).toFloat()
+                outCamMm[outN * 3 + 1] = (yn * z).toFloat()
+                outCamMm[outN * 3 + 2] = z.toFloat()
+                outN++
+            }
+            return if (outN >= 4) outN else 0
+        }
+
+        fun triangulateWidePixelsWithPlane(
+            plane: PlaneModel,
+            widePx: FloatArray,
+            wideOffset: Int,
+            wideCount: Int,
+            wideCam: StereoLaserTriangulator.CameraModel,
+            zMinMm: Double = 80.0,
+            zMaxMm: Double = 1100.0,
+        ): FloatArray? {
+            if (wideCount <= 0 || wideOffset < 0 || wideOffset + wideCount * 2 > widePx.size) return null
+            val out = FloatArray(wideCount * 3)
+            val n = triangulateWidePixelsInto(plane, widePx, wideOffset, wideCount, wideCam, out, zMinMm, zMaxMm)
+            if (n < 4) return null
+            return if (n * 3 == out.size) out else out.copyOf(n * 3)
+        }
         /** Max refined multi-view MAD error (mm) allowed before persisting a VIO-orbit self-calibrated plane. */
         const val MAX_TRUSTED_VIO_MAD_MM = 4.5
         private const val UNTRUSTED_VIO_MAD_MM = 6.0
@@ -775,7 +869,7 @@ class AutoLaserPlane {
         private const val RANSAC_INLIER_MM = 4.5
         private const val HUBER_MM = 1.2
         private const val MAX_LOCK_MAD_MM = 2.2
-        private const val MIN_BASELINE_MM = 38.0
+        private const val MIN_BASELINE_MM = 20.0
         private const val MAX_BASELINE_MM = 450.0
         private const val MIN_MAJOR_AXIS_NORMAL = 0.85
         private const val MIN_DRIFT_SAMPLES = 36

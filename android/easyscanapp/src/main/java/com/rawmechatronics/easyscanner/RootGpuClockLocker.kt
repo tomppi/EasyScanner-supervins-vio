@@ -57,6 +57,8 @@ class RootGpuClockLocker(
 
     @Volatile private var wantLocked = false
     @Volatile private var savedDefaults: SavedDefaults? = null
+    @Volatile private var lastLockApplyNs = 0L
+    private val reassertInFlight = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
 
     private val executor = Executors.newSingleThreadExecutor { r ->
@@ -73,11 +75,22 @@ class RootGpuClockLocker(
         }
     }
 
-    /** Asynchronously locks Adreno KGSL to its reported `max_clock_mhz`. */
-    fun acquire() {
+    /**
+     * Asynchronously locks Adreno KGSL to its reported `max_clock_mhz`.
+     *
+     * Strictly idempotent when already `LOCKED` or `LOCKING` (returns immediately with zero
+     * executor submission, zero sysfs read, and zero `su` fork — safe to call from 30 Hz UI sync).
+     * Avoids retrying `UNAVAILABLE` / `DENIED` within the same session unless [forceRetry] is set.
+     */
+    fun acquire(forceRetry: Boolean = false) {
         if (released.get()) return
+        val cur = snapshot
+        if (!forceRetry) {
+            if (cur.status == Status.UNAVAILABLE || cur.status == Status.DENIED) return
+            if (wantLocked && (cur.status == Status.LOCKING || cur.status == Status.LOCKED)) return
+        }
         wantLocked = true
-        publish(Snapshot(Status.LOCKING, lockedMhz = snapshot.lockedMhz, maxMhz = snapshot.maxMhz))
+        publish(Snapshot(Status.LOCKING, lockedMhz = cur.lockedMhz, maxMhz = cur.maxMhz))
         executor.execute {
             if (!wantLocked || released.get()) return@execute
             applyLockInternal()
@@ -85,25 +98,34 @@ class RootGpuClockLocker(
     }
 
     /**
-     * Re-applies the max-clock lock if the user has it enabled and the kernel/thermal daemon
-     * dropped `min_clock_mhz` below `max_clock_mhz`. Fast-paths with zero `su` fork when sysfs
-     * is directly readable and already at max.
+     * Re-applies the max-clock lock on explicit lifecycle resume if the kernel/thermal daemon
+     * dropped `min_clock_mhz` below `max_clock_mhz`. Rate-limited to at most once every
+     * [MIN_REASSERT_INTERVAL_MS] and guarded against queue pile-up because SELinux blocks direct
+     * non-root sysfs reads on Samsung/Android 15+.
      */
     fun reassertIfNeeded() {
         if (!wantLocked || released.get()) return
         val cur = snapshot
-        if (cur.status == Status.DENIED || cur.status == Status.UNAVAILABLE) return
+        if (cur.status == Status.DENIED || cur.status == Status.UNAVAILABLE || cur.status == Status.LOCKING) return
+        val nowNs = System.nanoTime()
+        if (lastLockApplyNs > 0L && nowNs - lastLockApplyNs < MIN_REASSERT_INTERVAL_NS) return
+        if (!reassertInFlight.compareAndSet(false, true)) return
         executor.execute {
-            if (!wantLocked || released.get()) return@execute
-            val curMin = readSysfsInt("$KGSL_DIR/min_clock_mhz")
-            val curMax = readSysfsInt("$KGSL_DIR/max_clock_mhz")
-            if (curMin != null && curMax != null && curMin >= curMax && curMax > 0) {
-                if (snapshot.status != Status.LOCKED) {
-                    publish(Snapshot(Status.LOCKED, lockedMhz = curMin, maxMhz = curMax, detail = "active"))
+            try {
+                if (!wantLocked || released.get()) return@execute
+                val curMin = readSysfsInt("$KGSL_DIR/min_clock_mhz")
+                val curMax = readSysfsInt("$KGSL_DIR/max_clock_mhz")
+                if (curMin != null && curMax != null && curMin >= curMax && curMax > 0) {
+                    lastLockApplyNs = System.nanoTime()
+                    if (snapshot.status != Status.LOCKED) {
+                        publish(Snapshot(Status.LOCKED, lockedMhz = curMin, maxMhz = curMax, detail = "active"))
+                    }
+                    return@execute
                 }
-                return@execute
+                applyLockInternal()
+            } finally {
+                reassertInFlight.set(false)
             }
-            applyLockInternal()
         }
     }
 
@@ -172,6 +194,7 @@ class RootGpuClockLocker(
         }
         val effectiveMhz = if (parsed.minMhz > 0) parsed.minMhz else parsed.curMhz
         if (effectiveMhz >= parsed.maxMhz || parsed.curMhz >= parsed.maxMhz) {
+            lastLockApplyNs = System.nanoTime()
             Log.i(
                 TAG,
                 "Locked Adreno GPU -> ${effectiveMhz} MHz (cur=${parsed.curMhz} max=${parsed.maxMhz}, " +
@@ -228,9 +251,34 @@ class RootGpuClockLocker(
     companion object {
         private const val TAG = "RootGpuClockLocker"
         const val KGSL_DIR = "/sys/class/kgsl/kgsl-3d0"
+        const val DEFAULT_ENABLED = true
         private const val DEFAULT_FALLBACK_MIN_MHZ = 220
         private const val DEFAULT_FALLBACK_PWRLEVEL = 9
         private const val DEFAULT_FALLBACK_IDLE_MS = 80
+        private const val MIN_REASSERT_INTERVAL_NS = 15_000_000_000L
+
+        /**
+         * Policy gating Adreno max-MHz lock (`730 MHz` + `force_{clk,bus,rail}_on = 1`) to active
+         * Vulkan GPU compute workloads:
+         *  - Live 30/60 Hz VIO warmup or tracking (`vioTrackingActive`, which runs `VkComputeHub`
+         *    `1920x1440` mono + stereo pyramids every frame even when `Laser OFF` is active), OR
+         *  - Active GPU laser scanning / board-free plane refit (`laserActive && (recordingActive || planeRefitActive)`).
+         * Preserves stock 220 MHz idle clocks and thermals when sitting in menus, idle preview
+         * before VIO starts, paused activity, or frozen post-scan export.
+         */
+        fun shouldLockGpuClock(
+            enabled: Boolean,
+            resumed: Boolean,
+            viewfinderFrozen: Boolean,
+            recordingActive: Boolean,
+            planeRefitActive: Boolean,
+            laserActive: Boolean,
+            vioTrackingActive: Boolean = false,
+        ): Boolean {
+            if (!enabled || !resumed || viewfinderFrozen) return false
+            val gpuLaserWork = laserActive && (recordingActive || planeRefitActive)
+            return gpuLaserWork || vioTrackingActive
+        }
 
         private val SU_CANDIDATES = arrayOf(
             "/system/bin/su",

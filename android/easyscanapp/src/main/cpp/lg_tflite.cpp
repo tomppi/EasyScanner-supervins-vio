@@ -19,7 +19,7 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "LGTFLITE", __VA_ARGS__)
 
 namespace {
-constexpr int DEFAULT_MAX_KP = 300;
+constexpr int DEFAULT_MAX_KP = 200;
 constexpr int HARD_MAX_KP = 1024;
 constexpr int DESC_DIM = 64;
 constexpr int POS_HALF = 48;
@@ -386,7 +386,7 @@ bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
     const TfLiteQnnDelegateHtpPrecision prec = quantizedHtp ? kHtpQuantized : kHtpFp16;
     const char* htpLabel = quantizedHtp ? "QNN-HTP-W8A16" : "QNN-HTP";
     const char* htpSignedLabel = quantizedHtp ? "QNN-HTP-W8A16-S" : "QNN-HTP-Signed";
-    const std::string ver = quantizedHtp ? "_v4_q" : "_300_v3";
+    const std::string ver = quantizedHtp ? "_v4_q200" : "_200_v3";
     // Tier 1a: QNN Hexagon HTP O3 + HMX + 8 MB VTCM + 4 HVX threads (Unsigned PD; DLBC unsupported on HTP V73).
     {
       auto qopt = TfLiteQnnDelegateOptionsDefault();
@@ -460,7 +460,7 @@ bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
     auto qopt = TfLiteQnnDelegateOptionsDefault();
     qopt.backend_type = kGpuBackend;
     std::string backend = skelDir + "/libQnnGpu.so";
-    std::string gpuCache = cacheDir + (allowHtp ? "/gpu_300" : "/gpu_loop_300");
+    std::string gpuCache = cacheDir + (allowHtp ? "/gpu_200" : "/gpu_loop_200");
     mkdir(gpuCache.c_str(), 0755);
     qopt.library_path = backend.c_str();
     qopt.gpu_options.precision = kGpuFp16;

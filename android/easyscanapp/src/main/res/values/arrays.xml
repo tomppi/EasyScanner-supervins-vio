@@ -13,6 +13,15 @@
         <item>60</item>
     </string-array>
 
+    <string-array name="vio_target_hz_labels">
+        <item>30 Hz (Balanced · full NPU every frame)</item>
+        <item>60 Hz (Every 60 fps frame · fastest tracking)</item>
+    </string-array>
+    <string-array name="vio_target_hz_values">
+        <item>30</item>
+        <item>60</item>
+    </string-array>
+
     <string-array name="long_side_labels">
         <item>Camera maximum</item>
         <item>4000 px</item>

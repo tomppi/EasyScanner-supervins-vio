@@ -108,7 +108,6 @@ class VioLoopTrajectoryPolisher6DoFTest {
                 packedDeltas6DoF = packed6,
                 globalBaSummary = "RaCo 6-DoF Global BA: 24 KFs · 8 loops · 420 pts (2.10→0.42 px · max 15.0 mm / 10.00°)",
                 globalBaJson = """{"accepted":true,"kfs_used":24,"loop_pairs":8}""",
-                localMapJson = """{"total_landmarks":612,"frozen_landmarks":540,"roi_landmarks":428,"total_hits":19,"avg_match_ms":0.82}""",
             )
             assertNotNull(res)
             assertTrue(res!!.usedGlobal6DoFBa)
@@ -124,12 +123,10 @@ class VioLoopTrajectoryPolisher6DoFTest {
             assertEquals(sin(roll), row1Pose[6], 1e-9)
             assertEquals(-0.015, row1Pose[3], 1e-9)
 
-            // Verify vio_loop_report.json persisted global_raco_ba & local_map metadata
+            // Verify vio_loop_report.json persisted global_raco_ba metadata
             val rep = JSONObject(File(dir, VioLoopTrajectoryPolisher.REPORT_FILE).readText())
             assertTrue(rep.getBoolean("used_global_6dof_ba"))
             assertEquals(24, rep.getJSONObject("global_raco_ba").getInt("kfs_used"))
-            assertEquals(612, rep.getJSONObject("local_map").getInt("total_landmarks"))
-            assertEquals(19, rep.getJSONObject("local_map").getInt("total_hits"))
         } finally {
             dir.deleteRecursively()
         }

@@ -3,6 +3,11 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <PreferenceCategory android:title="Scanner &amp; Laser">
+        <SwitchPreferenceCompat
+            android:key="laser_enabled"
+            android:title="Laser line detection"
+            android:summary="Run live GPU/CPU laser stripe extraction (turn OFF when running without a laser)"
+            android:defaultValue="true" />
         <ListPreference
             android:key="laser_color"
             android:title="Laser colour"
@@ -28,6 +33,13 @@
             android:defaultValue="30"
             android:entries="@array/fps_labels"
             android:entryValues="@array/fps_values"
+            app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            android:key="vio_target_hz"
+            android:title="VIO tracking rate"
+            android:defaultValue="30"
+            android:entries="@array/vio_target_hz_labels"
+            android:entryValues="@array/vio_target_hz_values"
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 

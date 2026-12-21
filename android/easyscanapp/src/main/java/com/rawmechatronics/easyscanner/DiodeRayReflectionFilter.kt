@@ -32,6 +32,10 @@ import kotlin.math.sqrt
  */
 object DiodeRayReflectionFilter {
 
+    private val hasNativeDiodeFilter: Boolean by lazy {
+        runCatching { NativeLib.hasSuperVins }.getOrDefault(false)
+    }
+
     private const val BIN_RAD = 0.0022
     private const val MIN_KEEP_POINTS = 8
     private const val CROSS_SEG_COLLISION_MM = 12.0
@@ -466,6 +470,69 @@ object DiodeRayReflectionFilter {
         if (rawOffset < 0 || rawCount < MIN_KEEP_POINTS) {
             return FilterResult(false, BooleanArray(0), rawCount, 0, bypassReason = "few_raw")
         }
+        if (hasNativeDiodeFilter) {
+            val nativeRes = runCatching {
+                val wideCam11 = doubleArrayOf(
+                    wideCam.width.toDouble(), wideCam.height.toDouble(),
+                    wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                    wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                    wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                    wideCam.dist.getOrElse(4) { 0.0 },
+                )
+                val mode = when {
+                    laserColor.equals("green", ignoreCase = true) -> 1
+                    laserColor.equals("auto", ignoreCase = true) -> 2
+                    else -> 0
+                }
+                val maskBytes = ByteArray(rawCount)
+                val counts5 = IntArray(5)
+                val yLim = wideYuv?.y?.limit() ?: 0
+                val uvLim = if (wideYuv != null) min(wideYuv.u.limit(), wideYuv.v.limit()) else 0
+                val ok = NativeLib.nativeDiodeRayFilterInPlace(
+                    frameData = result.data,
+                    frameLength = result.length,
+                    wideCam11 = wideCam11,
+                    planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                    diodeOffsetMm = diodeOffsetMm,
+                    mode = mode,
+                    wideYBuf = wideYuv?.y, wideUBuf = wideYuv?.u, wideVBuf = wideYuv?.v,
+                    wideYLimit = yLim, wideUvLimit = uvLim,
+                    wideYStride = wideYuv?.yStride ?: 0,
+                    wideUvStride = wideYuv?.uvStride ?: 0,
+                    wideUvPixStride = wideYuv?.uvPixelStride ?: 0,
+                    compactDist5 = dist,
+                    estBins42 = null,
+                    estState6 = null,
+                    outKeepMask = maskBytes,
+                    outCounts5 = counts5,
+                )
+                if (!ok && counts5[1] == 0 && counts5[4] == 0) return@runCatching null
+                val applied = counts5[0] == 1
+                if (applied && counts5[2] > 0 && counts5[3] > 0) {
+                    result.length = counts5[3]
+                }
+                val keepBool = BooleanArray(rawCount) { maskBytes[it].toInt() != 0 }
+                val reason = when (counts5[4]) {
+                    1 -> "few_raw"
+                    2 -> "no_offset"
+                    3 -> "bad_plane"
+                    4 -> "bad_cam"
+                    5 -> "no_segs"
+                    6 -> "few_kept"
+                    7 -> "diode_uw_mismatch"
+                    else -> ""
+                }
+                FilterResult(
+                    applied = applied,
+                    keep = keepBool,
+                    keptCount = counts5[1],
+                    droppedCount = counts5[2],
+                    uwMismatch = counts5[4] == 7,
+                    bypassReason = reason,
+                )
+            }.getOrNull()
+            if (nativeRes != null) return nativeRes
+        }
         val r = computeKeepMask(
             data = result.data,
             rawOffset = rawOffset,
@@ -539,6 +606,30 @@ class DiodeOffsetEstimator {
     private var frameCounter = 0
     private var mismatchStrikes = 0
     private var dirty = false
+    internal val nativeBins42 = LongArray(42)
+    internal val nativeState6 = DoubleArray(6)
+
+    internal fun packToNative() {
+        System.arraycopy(collidedPts, 0, nativeBins42, 0, 21)
+        System.arraycopy(evaluatedPts, 0, nativeBins42, 21, 21)
+        nativeState6[0] = lockedOffsetMm
+        nativeState6[1] = bestCollisionRate
+        nativeState6[2] = framesObserved.toDouble()
+        nativeState6[3] = frameCounter.toDouble()
+        nativeState6[4] = mismatchStrikes.toDouble()
+        nativeState6[5] = if (dirty) 1.0 else 0.0
+    }
+
+    internal fun unpackFromNative() {
+        System.arraycopy(nativeBins42, 0, collidedPts, 0, 21)
+        System.arraycopy(nativeBins42, 21, evaluatedPts, 0, 21)
+        lockedOffsetMm = nativeState6[0]
+        bestCollisionRate = nativeState6[1]
+        framesObserved = nativeState6[2].toInt()
+        frameCounter = nativeState6[3].toInt()
+        mismatchStrikes = nativeState6[4].toInt()
+        if (nativeState6[5] >= 0.5) dirty = true
+    }
 
     fun reset() {
         lockedOffsetMm = Double.NaN
@@ -706,20 +797,32 @@ class DiodeOffsetEstimator {
 
         framesObserved++
         if (framesObserved >= MIN_FRAMES_TO_LOCK) {
-            var bestIdx = 0
+            val rates = DoubleArray(CANDIDATES_MM.size) { Double.POSITIVE_INFINITY }
+            var bestIdx = -1
             var bestRate = Double.POSITIVE_INFINITY
             var worstRate = 0.0
             for (ci in CANDIDATES_MM.indices) {
                 val ev = evaluatedPts[ci]
                 if (ev <= 0L) continue
                 val rate = collidedPts[ci].toDouble() / ev.toDouble()
+                rates[ci] = rate
                 if (rate < bestRate) { bestRate = rate; bestIdx = ci }
                 if (rate > worstRate) worstRate = rate
             }
-            if (bestRate.isFinite() && bestRate <= 0.075 &&
-                (framesObserved >= FULL_FRAMES_TO_LOCK || (worstRate - bestRate) >= 0.025)
+            // Always require real self-occlusion contrast across hypotheses so slanted flat desks
+            // (zSpan >= 45 mm with zero step-edge occlusions -> all rates == 0.0) never false-lock.
+            val minContrast = if (framesObserved >= FULL_FRAMES_TO_LOCK) 0.012 else 0.025
+            if (bestIdx >= 0 && bestRate.isFinite() && bestRate <= 0.075 &&
+                (worstRate - bestRate) >= minContrast
             ) {
-                val newOff = CANDIDATES_MM[bestIdx]
+                // When multiple adjacent offsets share the zero/minimum-collision valley, select the
+                // valley midpoint rather than the lowest index on the collision cliff edge.
+                val plateauTol = bestRate + 0.0015
+                var pLo = bestIdx
+                var pHi = bestIdx
+                while (pLo > 0 && rates[pLo - 1] <= plateauTol) pLo--
+                while (pHi + 1 < CANDIDATES_MM.size && rates[pHi + 1] <= plateauTol) pHi++
+                val newOff = 0.5 * (CANDIDATES_MM[pLo] + CANDIDATES_MM[pHi])
                 bestCollisionRate = bestRate
                 if (!lockedOffsetMm.isFinite() || abs(newOff - lockedOffsetMm) >= 1.0) {
                     lockedOffsetMm = newOff

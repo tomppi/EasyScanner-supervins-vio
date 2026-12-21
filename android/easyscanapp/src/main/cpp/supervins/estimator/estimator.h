@@ -37,7 +37,6 @@
 #include "../factor/projectionTwoFrameTwoCamFactor.h"
 #include "../factor/projectionOneFrameTwoCamFactor.h"
 #include "../factor/laser_depth_factor.h"
-#include "../factor/splat_landmark_factor.h"
 #include "../factor/zupt_factor.h"
 #include <deque>
 
@@ -125,10 +124,6 @@ class Estimator
             }
         }
     }
-    /** Stores PoseLib-verified persistent full-scan local-map 2D-3D re-observations for live VIO drift lock. */
-    void inputLocalMapObservations(SplatObsFrame &&frame);
-    /** Flushes buffered persistent local-map observations (called on VIO reboot/reset). */
-    void clearLocalMapObservations();
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
     void processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
     void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 10, 1>>>> &image, const double header,
@@ -395,9 +390,6 @@ class Estimator
     void recordRecentVisualFrame();
     std::mutex mLaserBuf;
     std::deque<std::shared_ptr<const LaserScanFrame>> laser_scans_;
-    std::mutex mLocalMapBuf;
-    std::deque<SplatObsFrame> local_map_obs_frames_;
-    uint32_t active_local_map_epoch_ = 0;
     std::deque<RecentVisualFrame> recent_vis_frames_;
     ZuptLockAnchor zupt_lock_anchor_;
     ZuptAutoAdapter zupt_auto_adapter_;
@@ -408,8 +400,6 @@ class Estimator
     std::atomic<double> laser_sigma_rel_{0.018};
     std::atomic<double> laser_host_rel_{0.022};
     std::atomic<double> laser_cauchy_delta_{1.25};
-    int last_local_map_factors_ = 0;
-    int last_local_map_frames_ = 0;
     int last_zupt_count_ = 0;
     bool last_zupt_newest_ = false;
     double last_zupt_weight_ = 0.0;
@@ -472,4 +462,6 @@ class Estimator
     // Persistent zero-allocation Eigen LM + exact 1x1 Schur solver (replaces Ceres in optimization()).
     FastSchurLmSolver fast_lm_solver_;
     bool use_fast_lm_solver_ = true;
+    int nonlinear_kf_opt_count_ = 0;
+    int consec_non_kf_opts_ = 0;
 };

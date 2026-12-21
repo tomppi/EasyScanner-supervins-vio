@@ -609,8 +609,11 @@ class CalibrationActivity : android.app.Activity() {
                     preferredLogicalId = st.cameraId.takeIf { it.isNotBlank() },
                     preferredPairKey = st.stereoRigPair.takeIf { it.isNotBlank() },
                     filesDir = filesDir,
-                )?.takeIf { it.hasFactoryBaseline }?.factoryBaselineMeters ?: 0.0
-            } else 0.0
+                    userBaselineOverrideMm = st.stereoBaselineOverrideMm,
+                )?.takeIf { it.hasProtectedBaseline }?.protectedBaselineMeters ?: 0.0
+            } else {
+                AppSettings.resolveProtectedStereoBaselineMeters(st.stereoBaselineOverrideMm, 0.0)
+            }
         }.getOrDefault(0.0)
         val baselinePinned = factoryBaselineM >= 0.003
         val resolved = if (baselinePinned) {
@@ -979,23 +982,54 @@ class CalibrationActivity : android.app.Activity() {
             )
         }
 
-        // 3. Stereo Rig (graded GOOD / FAIR / POOR from stereo_extrinsics.json + UW intrinsics)
+        // 3. Stereo Rig (graded GOOD / FAIR / POOR from stereo_extrinsics.json + UW intrinsics;
+        //    always enforces the protected read-only baseline and flags legacy mismatched files).
+        val appSettingsNow = AppSettings.load(this)
+        val discoveredRig = runCatching {
+            val mgr = getSystemService(CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+            mgr?.let {
+                StereoCameraRig.discover(
+                    it, appSettingsNow.targetFps, appSettingsNow.maxLongSide,
+                    preferredLogicalId = appSettingsNow.cameraId.takeIf { id -> id.isNotBlank() },
+                    preferredPairKey = appSettingsNow.stereoRigPair.takeIf { pk -> pk.isNotBlank() },
+                    filesDir = filesDir,
+                    userBaselineOverrideMm = appSettingsNow.stereoBaselineOverrideMm,
+                )
+            }
+        }.getOrNull()
+        val protectedBaselineMm = discoveredRig?.takeIf { it.hasProtectedBaseline }?.protectedBaselineMm
+            ?: AppSettings.resolveProtectedStereoBaselineMeters(appSettingsNow.stereoBaselineOverrideMm, 0.0)
+                .takeIf { it >= 0.003 }?.let { it * 1000.0 }
         val stereoExt = readJson(File(filesDir, "stereo_extrinsics.json"))
         val uwCam = readJson(File(filesDir, "live_intrinsics_uw.json"))
         val stereoCard = if (stereoExt != null) {
-            val baseMm = stereoExt.optDouble("baseline_meters") * 1000.0
+            val fileBaseMm = stereoExt.optDouble("baseline_meters") * 1000.0
+            val shownBaseMm = protectedBaselineMm ?: fileBaseMm
+            val legacyMismatch = protectedBaselineMm != null && fileBaseMm.isFinite() &&
+                kotlin.math.abs(fileBaseMm - protectedBaselineMm) / protectedBaselineMm > 0.02
             val ang = stereoExt.optDouble("relative_angle_deg")
             val assess = CalibrationQuality.assessStereoJson(stereoExt, uwJson = uwCam)
-            val (acc, bg) = assess?.let { gradeStyle(it.grade) } ?: (green to greenBg)
+            val (acc, bg) = when {
+                legacyMismatch -> amber to amberBg
+                assess != null -> gradeStyle(assess.grade)
+                else -> green to greenBg
+            }
+            val badgeText = when {
+                legacyMismatch -> "RECALIB"
+                else -> assess?.grade?.label ?: "READY"
+            }
             val detailText = when {
+                legacyMismatch -> "File solved at %.2f mm — re-run Full Rig for exact %.2f mm".format(
+                    Locale.US, fileBaseMm, protectedBaselineMm!!,
+                )
                 assess == null -> "Wide + UW · tilt %.1f°".format(Locale.US, ang)
                 assess.reasons.isNotEmpty() -> assess.shortReason
                 else -> assess.summary
             }
             HealthCardData(
                 title = "Stereo Rig",
-                badge = assess?.grade?.label ?: "READY",
-                value = "%.1f mm".format(Locale.US, baseMm),
+                badge = badgeText,
+                value = "%.2f mm".format(Locale.US, shownBaseMm),
                 detail = detailText,
                 accent = acc,
                 badgeBg = bg,
@@ -1004,8 +1038,8 @@ class CalibrationActivity : android.app.Activity() {
             HealthCardData(
                 title = "Stereo Rig",
                 badge = "DEFAULT",
-                value = "Bundled",
-                detail = "Run Full Rig Calibration for exact T",
+                value = if (protectedBaselineMm != null) "%.2f mm".format(Locale.US, protectedBaselineMm) else "Bundled",
+                detail = "Run Full Rig Calibration for exact R at locked baseline",
                 accent = slate,
                 badgeBg = slateBg,
             )
@@ -1174,6 +1208,24 @@ class CalibrationActivity : android.app.Activity() {
                 uwCam.optInt("width"), uwCam.optInt("height"), uwCam.opt("rms_px") ?: "-"))
         }
         val stereoExt = readJson(File(filesDir, "stereo_extrinsics.json"))
+        val stSettings = AppSettings.load(this)
+        val reportRig = runCatching {
+            val mgr = getSystemService(CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+            mgr?.let {
+                StereoCameraRig.discover(
+                    it, stSettings.targetFps, stSettings.maxLongSide,
+                    preferredLogicalId = stSettings.cameraId.takeIf { id -> id.isNotBlank() },
+                    preferredPairKey = stSettings.stereoRigPair.takeIf { pk -> pk.isNotBlank() },
+                    filesDir = filesDir,
+                    userBaselineOverrideMm = stSettings.stereoBaselineOverrideMm,
+                )
+            }
+        }.getOrNull()
+        if (reportRig != null && reportRig.hasProtectedBaseline) {
+            val src = if (reportRig.hasUserBaselineOverride) "user setting" else "factory LENS_POSE_TRANSLATION"
+            sb.append("\nProtected Stereo Baseline (read-only)\n")
+            sb.append("  active baseline %.2f mm (%s)\n".format(Locale.US, reportRig.protectedBaselineMm, src))
+        }
         if (stereoExt != null) {
             sb.append("\nCalibrated Stereo Rig Extrinsics (stereo_extrinsics.json)\n")
             val stAssess = CalibrationQuality.assessStereoJson(stereoExt, uwJson = uwCam)
@@ -1181,13 +1233,19 @@ class CalibrationActivity : android.app.Activity() {
                 sb.append("  grade: ${stAssess.grade.label} (${stAssess.summary})\n")
                 if (stAssess.reasons.isNotEmpty()) sb.append("  weak: ${stAssess.reasonsJoined}\n")
             }
-            sb.append("  baseline %.2f mm  angle %.2f°  rms %s  source %s\n".format(
+            val fileBMm = stereoExt.optDouble("baseline_meters") * 1000.0
+            val protMm = reportRig?.takeIf { it.hasProtectedBaseline }?.protectedBaselineMm
+            val mismatchNote = if (protMm != null && fileBMm.isFinite() && kotlin.math.abs(fileBMm - protMm) / protMm > 0.02) {
+                "  ⚠ RECALIBRATE: file was solved unconstrained at %.2f mm vs protected %.2f mm\n".format(Locale.US, fileBMm, protMm)
+            } else ""
+            sb.append("  file baseline %.2f mm  angle %.2f°  rms %s  source %s\n".format(
                 Locale.US,
-                stereoExt.optDouble("baseline_meters") * 1000.0,
+                fileBMm,
                 stereoExt.optDouble("relative_angle_deg"),
                 stereoExt.opt("rms_px") ?: "-",
                 stereoExt.optString("source", "kalibr_stereo"),
             ))
+            if (mismatchNote.isNotEmpty()) sb.append(mismatchNote)
         }
         val uwYaml = yamlLines("kalibr_imucam_chain_uw.yaml")
         if (uwYaml.isNotEmpty()) {

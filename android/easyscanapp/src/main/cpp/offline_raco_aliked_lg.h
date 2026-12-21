@@ -39,7 +39,9 @@ class OfflineRacoAlikedLg {
   bool isConfigured() const;
 
   /// Lazy-load RaCo + ALIKED + LightGlue+ models (idempotent, thread-safe).
-  /// `preferGpuFp32=true`  (Post-Scan Global BA): QNN-GPU-FP32 -> QNN-HTP-FP16 -> QNN-GPU-FP16 -> CPU-XNNPACK.
+  /// `preferGpuFp32=true`  (Post-Scan Global BA mixed FP32+FP16):
+  ///   RaCo & ALIKED: QNN-GPU-FP32 -> QNN-HTP-FP16 -> QNN-GPU-FP16 -> CPU-XNNPACK.
+  ///   LightGlue+:    QNN-HTP-FP16 (4.7x faster, 100% match parity) -> QNN-GPU-FP32 -> CPU-XNNPACK.
   /// `preferGpuFp32=false` (fast FP16 mode):      QNN-GPU-FP16 -> QNN-HTP-FP16 -> CPU-XNNPACK.
   bool ensureLoaded(bool preferGpuFp32 = true);
 
@@ -75,7 +77,9 @@ class OfflineRacoAlikedLg {
       int n1,
       int* outPairs,
       int maxPairs,
-      float scoreThresh = 0.10f);
+      float scoreThresh = 0.10f,
+      int imgW = kImgW,
+      int imgH = kImgH);
 
   /// Sample 64-D L2-normalized XFeat descriptors at canonical 640x480 `(u, v)` locations
   /// using a private CPU-only `xfeat_desc.tflite` interpreter (zero contention with live VIO).

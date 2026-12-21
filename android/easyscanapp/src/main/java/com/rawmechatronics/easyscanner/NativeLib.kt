@@ -25,11 +25,15 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToBig(tag: String): Int
+    @JvmStatic external fun nativePinCurrentThreadToBigVio(tag: String, niceVal: Int): Int
+    @JvmStatic external fun nativePinCurrentThreadToBigVioPrime(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
+    @JvmStatic external fun nativePinCurrentThreadToDrainIo(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativeUnpinCurrentThread(tag: String): Int
     @JvmStatic external fun nativeSetVioVisNpuBusy(busy: Boolean)
     @JvmStatic external fun nativeSetGpuLaserOffload(enabled: Boolean)
-    @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double): Boolean
+    @JvmStatic external fun nativeSetLaserSuppressed(suppressed: Boolean)
+    @JvmStatic external fun nativeVioPrecomputeStereo(handle: Long, gray0: ByteArray, gray1: ByteArray?, timestampSec: Double, eagerMono: Boolean): Boolean
     @JvmStatic external fun nativeVioSetReacq(enabled: Int)
     @JvmStatic external fun nativeVioLightGlueInit(libDir: String, modelPath: String): Int
     @JvmStatic external fun nativeVioLightGlueReady(): Boolean
@@ -87,9 +91,8 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
     @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
     @JvmStatic external fun nativeVioIsNearLoopSnapshot(handle: Long): Boolean
-    @JvmStatic external fun nativeVioGetLocalMapStats(handle: Long, out5: IntArray): Boolean
-    @JvmStatic external fun nativeVioGetLocalMapReportJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
+    @JvmStatic external fun nativeVioGetPoseGraphDeltas6DoF(handle: Long): DoubleArray?
     @JvmStatic external fun nativeConfigureOfflineFp16Models(
         libDir: String,
         racoModelPath: String,
@@ -99,7 +102,12 @@ internal object NativeLib {
     )
     @JvmStatic external fun nativeOfflineFp16Benchmark(): String
     @JvmStatic external fun nativeVioSnapshotGlobalBa(handle: Long): Long
-    @JvmStatic external fun nativeVioLockPreScanBa(handle: Long, outMeta2: Array<String?>?): Int
+    @JvmStatic external fun nativeGlobalBaSolveFastAndFree(snapHandle: Long, outMeta2: Array<String?>?): DoubleArray?
+    @JvmStatic external fun nativeGlobalBaSolveFastWithPointsAndFree(
+        snapHandle: Long,
+        outMeta2: Array<String?>?,
+        outPointsHolder1: Array<FloatArray?>?,
+    ): DoubleArray?
     @JvmStatic external fun nativeGlobalBaSolveAndFree(snapHandle: Long, outMeta2: Array<String?>?): DoubleArray?
     @JvmStatic external fun nativeGlobalBaSolveAndFreeWithPly(
         snapHandle: Long,
@@ -113,6 +121,7 @@ internal object NativeLib {
         sessionDirPath: String?,
         wideToVioTdShiftSec: Double,
         preferCnnLaser: Boolean,
+        preserveVisualScaleForLaser: Boolean,
     ): DoubleArray?
     @JvmStatic external fun nativeRefineLaserCrossSweepP2Pl(
         sessionDirPath: String,
@@ -208,11 +217,13 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioCreate(configDir: String): Long
     @JvmStatic external fun nativeVioDestroy(handle: Long)
     @JvmStatic external fun nativeVioFeedImu(handle: Long, ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float, timestampSec: Double)
+    @JvmStatic external fun nativeVioMarkAsyncDetAnchor(handle: Long, anchorTsSec: Double)
     @JvmStatic external fun nativeVioFeedFrame(
         handle: Long, gray: ByteArray, timestampSec: Double,
         cam0FxScale: Double, cam0FyScale: Double, cam0DCxPx: Double, cam0DCyPx: Double,
         cam0ReadoutSec: Double,
         kp: FloatArray, desc: FloatArray, cov: FloatArray?,
+        detTsSec: Double,
     ): Boolean
     @JvmStatic external fun nativeVioInitialized(handle: Long): Boolean
     @JvmStatic external fun nativeVioInitReadyToMove(handle: Long): Boolean
@@ -230,7 +241,6 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
     @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
-    @JvmStatic external fun nativeVioGetPersistentMapPoints(handle: Long, outXyzFlags4: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
     @JvmStatic external fun nativeVioFeedStereoFrame(
         handle: Long,
@@ -255,6 +265,7 @@ internal object NativeLib {
         g1FullStride: Int,
         g1FullW: Int,
         g1FullH: Int,
+        detTsSec: Double,
     ): Boolean
 
     // Sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker (in libsupervins_jni.so).
@@ -315,6 +326,13 @@ internal object NativeLib {
         sampleCount: Int,
         bgInit3: DoubleArray?,
     ): String
+    @JvmStatic external fun nativeRigCalibSolveCamImuWithStaticAccel(
+        handle: Long,
+        imuFlat7: DoubleArray,
+        sampleCount: Int,
+        bgInit3: DoubleArray?,
+        staticAccelFlat3: DoubleArray?,
+    ): String
     @JvmStatic external fun nativeRigCalibGetLiveOverlay(
         handle: Long,
         outWideNormXY: FloatArray?,
@@ -337,6 +355,24 @@ internal object NativeLib {
         outWideIdx: IntArray?,
     ): Int
 
+    // Native C++ parallel Ultrawide laser-plane epipolar reflection gate peak scan (in libsupervins_jni.so).
+    @JvmStatic external fun nativeUwPlaneGateScan(
+        widePx: FloatArray, wideOffset: Int, rawCount: Int,
+        wideCam19: DoubleArray,
+        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
+        uwW: Int, uwH: Int, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
+        uwCam11: DoubleArray,
+        tUwFromWide16: DoubleArray,
+        planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double,
+        mode: Int,
+        outPkCountByte: ByteArray,
+        outPkS: DoubleArray,
+        outPkU: DoubleArray,
+        outPkV: DoubleArray,
+        outPkSc: IntArray,
+        outPkParByte: ByteArray,
+    ): Boolean
+
     // Native C++ direct-buffer per-pixel LaserStripeFilter ridge classifier (in libsupervins_jni.so).
     @JvmStatic external fun nativeClassifyLaserRidgePoints(
         yBuf: ByteBuffer, uBuf: ByteBuffer, vBuf: ByteBuffer,
@@ -346,6 +382,324 @@ internal object NativeLib {
         mode: Int,
         outCodes: ByteArray,
     ): Boolean
+
+    // ---------------- Native C++ Module 1: Live 30 fps Pipeline & HUD Projection ----------------
+    @JvmStatic external fun nativeUwPlaneGatePhase2AndPrune(
+        frameData: FloatArray,
+        frameLength: Int,
+        wideCam11: DoubleArray,
+        uwY: ByteArray, uwU: ByteArray, uwV: ByteArray,
+        uwW: Int, uwH: Int, uwYStride: Int, uwUvStride: Int, uwUvPixStride: Int,
+        uwCam11: DoubleArray,
+        tUwFromWide16: DoubleArray,
+        planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double,
+        mode: Int,
+        dtSec: Double,
+        omegaWide3: DoubleArray?,
+        velWide3: DoubleArray?,
+        wideSkewSec: Double,
+        uwSkewSec: Double,
+        compactDist5: DoubleArray?,
+        wideYBuf: ByteBuffer?, wideUBuf: ByteBuffer?, wideVBuf: ByteBuffer?,
+        wideYLimit: Int, wideUvLimit: Int,
+        wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
+        diodeOffsetMm: Double,
+        estBins42: LongArray?,
+        estState6: DoubleArray?,
+        outCounts11: IntArray,
+        outStats: DoubleArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeDiodeRayFilterInPlace(
+        frameData: FloatArray,
+        frameLength: Int,
+        wideCam11: DoubleArray,
+        planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double,
+        diodeOffsetMm: Double,
+        mode: Int,
+        wideYBuf: ByteBuffer?, wideUBuf: ByteBuffer?, wideVBuf: ByteBuffer?,
+        wideYLimit: Int, wideUvLimit: Int,
+        wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
+        compactDist5: DoubleArray?,
+        estBins42: LongArray?,
+        estState6: DoubleArray?,
+        outKeepMask: ByteArray?,
+        outCounts5: IntArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeDriftMonitorCreate(): Long
+    @JvmStatic external fun nativeDriftMonitorReset(handle: Long)
+    @JvmStatic external fun nativeDriftMonitorDestroy(handle: Long)
+    @JvmStatic external fun nativeDriftMonitorGetSnapshot(handle: Long, outMetrics8: DoubleArray): Boolean
+    @JvmStatic external fun nativeDriftMonitorFeedStereoDelta(
+        handle: Long,
+        deltaMedianMm: Double,
+        deltaMadMm: Double,
+        comparedCount: Int,
+        outMetrics8: DoubleArray?,
+    ): Boolean
+
+    @JvmStatic external fun nativeClipLaserCamByDepth(
+        frameData: FloatArray,
+        frameLength: Int,
+        minMm: Float,
+        maxMm: Float,
+    ): Int
+
+    @JvmStatic external fun nativeProjectLaserWorldAndFeedDrift(
+        handle: Long,
+        frameData: FloatArray,
+        frameLength: Int,
+        camOffset: Int,
+        camCount: Int,
+        clipMinMm: Float,
+        clipMaxMm: Float,
+        poseR9: DoubleArray?,
+        poseT3: DoubleArray?,
+        timestampNs: Long,
+        scanBox7: DoubleArray?,
+        feedDrift: Boolean,
+        outWorldMeters: FloatArray?,
+        outMetrics9: DoubleArray?,
+    ): Int
+
+    @JvmStatic external fun nativeProjectWorldPointsToScreen(
+        worldPts: FloatArray,
+        inOffset: Int,
+        pointCount: Int,
+        inStride: Int,
+        poseR9: DoubleArray?,
+        poseT3: DoubleArray?,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        dist5: DoubleArray?,
+        frameW: Int, frameH: Int,
+        minZ: Float, maxZ: Float,
+        sensorRotDeg: Int,
+        viewScale: Float, viewOffsetX: Float, viewOffsetY: Float,
+        clipToFrame: Boolean,
+        outStride: Int,
+        compactValid: Boolean,
+        outScreen: FloatArray,
+    ): Int
+
+    @JvmStatic external fun nativeProjectVioMemoryBuckets(
+        worldXyzw: FloatArray,
+        count: Int,
+        poseR9: DoubleArray,
+        poseT3: DoubleArray,
+        fx: Double, fy: Double, cx: Double, cy: Double,
+        dist5: DoubleArray?,
+        frameW: Int, frameH: Int,
+        roiActive: Boolean,
+        sensorRotDeg: Int,
+        viewScale: Float, viewOffsetX: Float, viewOffsetY: Float,
+        outMemBgPx: FloatArray,
+        outMemObjPx: FloatArray,
+        outActivePx: FloatArray,
+        outRelockPx: FloatArray,
+        outCounts5: IntArray,
+    ): Boolean
+
+    // ---------------- Native C++ Module 2: 6-DoF Cross-Sweep Laser ICP & Pose-Graph Loop Closer ----------------
+    @JvmStatic external fun nativeLaserSweepLoopClose(
+        frameCount: Int,
+        poses12: DoubleArray,
+        timestampsSec: DoubleArray,
+        allPointsCamM: FloatArray,
+        framePointOffsets: IntArray,
+        framePointCounts: IntArray,
+        outPoses12: DoubleArray,
+        outStatsInt4: IntArray,
+        outStatsDouble4: DoubleArray,
+    ): Boolean
+
+    // ---------------- Native C++ Module 3: 3-DoF Laser Plane Refiner, RS Reprojection & Plane Calibrators ----------------
+    @JvmStatic external fun nativeLaserPlaneRefinePostBa(
+        numFrames: Int,
+        framePoses12: DoubleArray,
+        allPointsCamM: FloatArray,
+        framePointCounts: IntArray,
+        frameTwists15: DoubleArray?,
+        baPointsWorldM: FloatArray?,
+        mode: Int,
+        outResult26: DoubleArray,
+        outDiag1: Array<String?>?,
+    ): Boolean
+
+    @JvmStatic external fun nativeLaserPlaneRefineOrbit(
+        numFrames: Int,
+        framePoses12: DoubleArray,
+        allPointsCamM: FloatArray,
+        framePointCounts: IntArray,
+        frameTwists15: DoubleArray?,
+        rollOnly: Boolean,
+        outResult26: DoubleArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeReprojectLaserFramesRs(
+        numFrames: Int,
+        allPointsCamM: FloatArray,
+        framePointCounts: IntArray,
+        frameTwists15: DoubleArray?,
+        planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double,
+        zMinM: Float, zMaxM: Float,
+        outPointsCamM: FloatArray,
+        outFramePointCounts: IntArray,
+    ): Int
+
+    @JvmStatic external fun nativeVioSurfaceFitLocalPlaneRansac(
+        xsMm: DoubleArray, ysMm: DoubleArray, zsMm: DoubleArray,
+        count: Int,
+        camWxMm: Double, camWyMm: Double, camWzMm: Double,
+        seedPlane4: DoubleArray?,
+        outPlane12: DoubleArray,
+    ): Int
+
+    @JvmStatic external fun nativeVioSurfaceSolveGlobalPlaneIrls(
+        xsMm: DoubleArray, ysMm: DoubleArray, zsMm: DoubleArray,
+        rayCell: IntArray,
+        deskA: DoubleArray, deskDcMm: DoubleArray,
+        totalPoints: Int,
+        numBins: Int,
+        azQuadrants: Int,
+        nStoredFrames: Int,
+        nDeskFrames: Int,
+        outModel18: DoubleArray,
+        outReason1: Array<String?>?,
+    ): Boolean
+
+    @JvmStatic external fun nativeVioOrbitSolvePlane(
+        numFrames: Int,
+        framePoses12: DoubleArray,
+        frameTimestampsSec: DoubleArray,
+        allRaysRx: FloatArray,
+        allRaysRy: FloatArray,
+        frameRayCounts: IntArray,
+        frameTwists15: DoubleArray?,
+        seedPlane4: DoubleArray?,
+        deltas6DoF8: DoubleArray?,
+        baPointsWorldM: FloatArray?,
+        allowWideBootstrap: Boolean,
+        outResult26: DoubleArray,
+        outDiag1: Array<String?>?,
+    ): Int
+
+    // ---------------- Native C++ Module 4: Laser CNN Post-Gate, Reflection Cleaner & Session Exporter ----------------
+    @JvmStatic external fun nativeLaserCnnPrepareInputAndExcess(
+        jpegPath: String?,
+        argb: IntArray?,
+        srcW: Int, srcH: Int,
+        cnnW: Int, cnnH: Int,
+        isGreen: Boolean,
+        outArgbCnn: IntArray?,
+        outInputTensor: FloatArray?,
+        outExcess: FloatArray?,
+        outDecodedSize2: IntArray?,
+    ): Boolean
+
+    @JvmStatic external fun nativeLaserCnnAutoColorAccumulate(
+        jpegPath: String,
+        f32Path: String?,
+        intr11: DoubleArray?,
+        outScores4: DoubleArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeLaserCnnPrepareMaps(
+        gateProb: FloatArray,
+        excessMap: FloatArray,
+        cnnW: Int, cnnH: Int,
+        recoverProb: FloatArray,
+        minRidgeContrast: Float,
+        roi4: IntArray?,
+        roughSlicePx: FloatArray?,
+        roughSliceCount: Int,
+        roughSliceSrcW: Int,
+        roughSliceSrcH: Int,
+    ): Boolean
+
+    @JvmStatic external fun nativeLaserCnnGateAndRecoverFrame(
+        probMap: FloatArray,
+        excessMap: FloatArray?,
+        cnnW: Int, cnnH: Int,
+        pointsMmIn: FloatArray?,
+        inF32Path: String?,
+        intr11: DoubleArray?,
+        plane4: DoubleArray?,
+        rsTwist9: DoubleArray?,
+        roi4: IntArray?,
+        roughSlicePx: FloatArray?,
+        roughSliceMeta3: IntArray?,
+        outF32Path: String?,
+        outStats: IntArray?,
+        outAuxHolders2: Array<FloatArray?>?,
+    ): FloatArray?
+
+    @JvmStatic external fun nativeLaserCnnTriangulateRecovery(
+        pixelsCnn2d: FloatArray,
+        existingKeptMm: FloatArray?,
+        cnnW: Int, cnnH: Int,
+        intr11: DoubleArray,
+        plane4: DoubleArray,
+        rsTwist9: DoubleArray?,
+        outF32Path: String?,
+    ): FloatArray?
+
+    @JvmStatic external fun nativeLaserCnnFitVerifiedPlane(
+        pointsMm: FloatArray,
+        pointCount: Int,
+    ): DoubleArray?
+
+    @JvmStatic external fun nativeLoadSessionLaserFrames(
+        sessionDirPath: String,
+        preferCnnLaser: Boolean,
+        zMinM: Float, zMaxM: Float,
+        outPosesHolder: Array<DoubleArray?>,
+        outTimestampsHolder: Array<DoubleArray?>?,
+        outTwistsHolder: Array<DoubleArray?>?,
+        outOffsetsHolder: Array<IntArray?>,
+        outCountsHolder: Array<IntArray?>,
+        outMeta4: IntArray?,
+    ): FloatArray?
+
+    @JvmStatic external fun nativeInferLaserEmitterCamMeters(
+        pointsCamM: FloatArray,
+        offsets: IntArray,
+        counts: IntArray,
+        frameCount: Int,
+    ): FloatArray?
+
+    @JvmStatic external fun nativeCleanLaserReflections(
+        worldXyzM: FloatArray,
+        worldCamM: FloatArray,
+        frameIds: IntArray,
+        count: Int,
+        worldEmitterM: FloatArray?,
+        voxelMm: Float,
+        sweepBucketFrames: Int,
+        outStats7: IntArray?,
+        outReason1: Array<String?>?,
+    ): Boolean
+
+    @JvmStatic external fun nativeVoxelExportPlyAndSplat(
+        poses12: DoubleArray,
+        pointsCamM: FloatArray,
+        offsets: IntArray,
+        counts: IntArray,
+        frameCount: Int,
+        zMinM: Float, zMaxM: Float,
+        voxelMm: Float,
+        cleanReflections: Boolean,
+        cleanVoxelMm: Float,
+        sweepBucketFrames: Int,
+        plyOutPath: String?,
+        splatOutPath: String?,
+        returnMode: Int,
+        outCounts3: IntArray?,
+        outBounds4: FloatArray?,
+        outCleanStats7: IntArray?,
+        outCleanReason1: Array<String?>?,
+        outAuxHolder1: Array<FloatArray?>?,
+    ): FloatArray?
 
     @JvmStatic external fun nativeCreate(filesDir: String): Long
     @JvmStatic external fun nativeDestroy(handle: Long)

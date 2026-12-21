@@ -1346,31 +1346,45 @@ static jfloatArray detectVariantYuvImpl(
   }
 
   auto tPrep0 = std::chrono::steady_clock::now();
-  // Zero-copy ART pinning avoids copying 5.5 MB of 1920x1440 YUV planes per frame.
-  auto* yPtr = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(yJ, nullptr));
-  auto* uPtr = (yPtr && uJ) ? static_cast<jbyte*>(env->GetPrimitiveArrayCritical(uJ, nullptr)) : nullptr;
-  auto* vPtr = (yPtr && vJ) ? static_cast<jbyte*>(env->GetPrimitiveArrayCritical(vJ, nullptr)) : nullptr;
-  if (!yPtr) {
+  if (yLen <= 0) {
     return nullptr;
   }
+  // Copy into thread-local native scratch buffers via GetByteArrayRegion instead of
+  // GetPrimitiveArrayCritical so ART's Concurrent Mark-Compact GC is never pinned on vio-npu.
+  thread_local std::vector<uint8_t> yScratch, uScratch, vScratch;
+  if (static_cast<jsize>(yScratch.size()) < yLen) yScratch.resize(static_cast<size_t>(yLen));
+  env->GetByteArrayRegion(yJ, 0, yLen, reinterpret_cast<jbyte*>(yScratch.data()));
+  const uint8_t* uPtr = nullptr;
+  const uint8_t* vPtr = nullptr;
+  if (uJ && uLen > 0) {
+    if (static_cast<jsize>(uScratch.size()) < uLen) uScratch.resize(static_cast<size_t>(uLen));
+    env->GetByteArrayRegion(uJ, 0, uLen, reinterpret_cast<jbyte*>(uScratch.data()));
+    uPtr = uScratch.data();
+  }
+  if (vJ && vLen > 0) {
+    if (static_cast<jsize>(vScratch.size()) < vLen) vScratch.resize(static_cast<size_t>(vLen));
+    env->GetByteArrayRegion(vJ, 0, vLen, reinterpret_cast<jbyte*>(vScratch.data()));
+    vPtr = vScratch.data();
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+  const uint8_t* yPtr = yScratch.data();
 
   if (e->in_is_int16) {
     fillRgbFromYuvInt16(
-        reinterpret_cast<const uint8_t*>(yPtr), (int)yLen,
-        reinterpret_cast<const uint8_t*>(uPtr), (int)uLen,
-        reinterpret_cast<const uint8_t*>(vPtr), (int)vLen,
+        yPtr, (int)yLen,
+        uPtr, (int)uLen,
+        vPtr, (int)vLen,
         yStride, uvStride, uvPixStride, srcW, srcH, e->inW, e->inH, e->rgb_lut, dst16, cf);
   } else {
     fillRgbFromYuv(
-        reinterpret_cast<const uint8_t*>(yPtr), (int)yLen,
-        reinterpret_cast<const uint8_t*>(uPtr), (int)uLen,
-        reinterpret_cast<const uint8_t*>(vPtr), (int)vLen,
+        yPtr, (int)yLen,
+        uPtr, (int)uLen,
+        vPtr, (int)vLen,
         yStride, uvStride, uvPixStride, srcW, srcH, e->inW, e->inH, e->in_buf.data(), cf);
   }
-
-  if (vPtr) env->ReleasePrimitiveArrayCritical(vJ, vPtr, JNI_ABORT);
-  if (uPtr) env->ReleasePrimitiveArrayCritical(uJ, uPtr, JNI_ABORT);
-  env->ReleasePrimitiveArrayCritical(yJ, yPtr, JNI_ABORT);
 
   auto t0 = std::chrono::steady_clock::now();
   const double prepMs = std::chrono::duration<double, std::milli>(t0 - tPrep0).count();

@@ -177,6 +177,94 @@ object StereoLaserTriangulator {
             return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, 0, 0, "stale_uw")
         }
 
+        if (hasNativeStereoLaser) {
+            val nativeGateRes = runCatching {
+                val wideCam11 = doubleArrayOf(
+                    wideCam.width.toDouble(), wideCam.height.toDouble(),
+                    wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                    wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                    wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                    wideCam.dist.getOrElse(4) { 0.0 },
+                )
+                val uwCam11 = doubleArrayOf(
+                    uwCam.width.toDouble(), uwCam.height.toDouble(),
+                    uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
+                    uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
+                    uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
+                    uwCam.dist.getOrElse(4) { 0.0 },
+                )
+                val modeNative = when (laserColor.lowercase()) {
+                    "green" -> MODE_GREEN
+                    "auto" -> MODE_AUTO
+                    else -> MODE_RED
+                }
+                diodeEstimator?.packToNative()
+                val counts11 = IntArray(11)
+                val stats1 = DoubleArray(1)
+                val yLim = wideYuv?.y?.limit() ?: 0
+                val uvLim = if (wideYuv != null) min(wideYuv.u.limit(), wideYuv.v.limit()) else 0
+                val ok = NativeLib.nativeUwPlaneGatePhase2AndPrune(
+                    frameData = result.data,
+                    frameLength = result.length,
+                    wideCam11 = wideCam11,
+                    uwY = uw.y, uwU = uw.u, uwV = uw.v,
+                    uwW = uw.width, uwH = uw.height,
+                    uwYStride = uw.yStride, uwUvStride = uw.uvStride, uwUvPixStride = uw.uvPixelStride,
+                    uwCam11 = uwCam11,
+                    tUwFromWide16 = tUwFromWide,
+                    planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                    mode = modeNative,
+                    dtSec = dtSec,
+                    omegaWide3 = omegaWide,
+                    velWide3 = velWide,
+                    wideSkewSec = wideSkewSec,
+                    uwSkewSec = uwSkewSec,
+                    compactDist5 = dist,
+                    wideYBuf = wideYuv?.y, wideUBuf = wideYuv?.u, wideVBuf = wideYuv?.v,
+                    wideYLimit = yLim, wideUvLimit = uvLim,
+                    wideYStride = wideYuv?.yStride ?: 0,
+                    wideUvStride = wideYuv?.uvStride ?: 0,
+                    wideUvPixStride = wideYuv?.uvPixelStride ?: 0,
+                    diodeOffsetMm = diodeOffsetMm,
+                    estBins42 = diodeEstimator?.nativeBins42,
+                    estState6 = diodeEstimator?.nativeState6,
+                    outCounts11 = counts11,
+                    outStats = stats1,
+                )
+                if (!ok && counts11[3] == 0 && counts11[10] == 0) return@runCatching null
+                diodeEstimator?.unpackFromNative()
+                val applied = counts11[0] == 1
+                if (applied && counts11[9] > 0) {
+                    result.length = counts11[9]
+                }
+                val mismatch = counts11[8] == 1
+                val bypass = when (counts11[10]) {
+                    1 -> "few_raw"
+                    2 -> "bad_model"
+                    3 -> "stale_uw"
+                    4 -> "few_infov"
+                    5 -> "no_uw_bias"
+                    6 -> "low_ok_${counts11[4]}/${counts11[5]}"
+                    7 -> "few_kept"
+                    else -> if (!applied && mismatch) "diode_uw_mismatch" else ""
+                }
+                UwPlaneGateResult(
+                    applied = applied,
+                    keptCount = counts11[1],
+                    droppedCount = counts11[2],
+                    totalCount = counts11[3],
+                    confirmedCount = counts11[4],
+                    inFovCount = counts11[5],
+                    outOfFovCount = counts11[6],
+                    bypassReason = bypass,
+                    sBiasPx = stats1[0],
+                    diodeDroppedCount = counts11[7],
+                    diodeMismatch = mismatch,
+                )
+            }.getOrNull()
+            if (nativeGateRes != null) return nativeGateRes
+        }
+
         val tUwFromWideEff = compensateSyncTransform(tUwFromWide, dtSec, omegaWide, velWide)
         val hasDiffRs = wideSkewSec.isFinite() && uwSkewSec.isFinite() &&
             (abs(wideSkewSec) >= 1e-4 || abs(uwSkewSec) >= 1e-4) &&
@@ -207,7 +295,7 @@ object StereoLaserTriangulator {
         val sh2D = sh2.toDouble()
         val smR = if (uwScale >= 1.5) 2 else 1
         val mergeSep = 2.5 * uwScale
-        val earlyExitCap = 5.0 * uwScale
+        val earlyExitCap = 11.0 * uwScale
         val stepChk = (2.0 * uwScale).roundToInt().coerceAtLeast(2)
         val ptTolPx = 1.5 + 0.9 * (uwScale - 1.0) // 1.5 px @ 960, 1.95 px @ 1440, 2.4 px @ 1920
         val perpOrder = if (uwScale >= 1.5) intArrayOf(0, -2, 2, -4, 4) else intArrayOf(0, -1, 1, -2, 2)
@@ -249,6 +337,73 @@ object StereoLaserTriangulator {
         var inFovCount = 0
         var outOfFovCount = 0
 
+        var usedNativeGate = false
+        if (hasNativeStereoLaser) {
+            try {
+                val wideCamArr = if (hasDiffRs) {
+                    doubleArrayOf(
+                        wideCam.width.toDouble(), wideCam.height.toDouble(),
+                        wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                        wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                        wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                        wideCam.dist.getOrElse(4) { 0.0 },
+                        wideSkewSec, uwSkewSec,
+                        omegaWide!![0], omegaWide[1], omegaWide[2],
+                        velWide!![0], velWide[1], velWide[2],
+                    )
+                } else {
+                    doubleArrayOf(
+                        wideCam.width.toDouble(), wideCam.height.toDouble(),
+                        wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                        wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                        wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                        wideCam.dist.getOrElse(4) { 0.0 },
+                    )
+                }
+                val uwCam11 = doubleArrayOf(
+                    uwCam.width.toDouble(), uwCam.height.toDouble(),
+                    uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
+                    uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
+                    uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
+                    uwCam.dist.getOrElse(4) { 0.0 },
+                )
+                val pkCountByte = ByteArray(rawCount)
+                val pkParByte = ByteArray(rawCount * maxPeaks)
+                usedNativeGate = NativeLib.nativeUwPlaneGateScan(
+                    data, rawOffset, rawCount,
+                    wideCamArr,
+                    uw.y, uw.u, uw.v,
+                    uw.width, uw.height, uw.yStride, uw.uvStride, uw.uvPixelStride,
+                    uwCam11,
+                    tUwFromWideEff,
+                    planeNx, planeNy, planeNz, planeDMm,
+                    mode,
+                    pkCountByte,
+                    pkS, pkU, pkV, pkSc, pkParByte,
+                )
+                if (usedNativeGate) {
+                    for (i in 0 until rawCount) {
+                        val c = pkCountByte[i].toInt()
+                        if (c < 0) {
+                            outOfFov[i] = true
+                            outOfFovCount++
+                        } else {
+                            pkCount[i] = c
+                            inFovCount++
+                            val base = i * maxPeaks
+                            for (k in 0 until c) {
+                                pkPar[base + k] = pkParByte[base + k].toInt() != 0
+                            }
+                        }
+                    }
+                }
+            } catch (_: UnsatisfiedLinkError) {
+                usedNativeGate = false
+            }
+        }
+
+        if (!usedNativeGate) {
+        val tRowScratch = DoubleArray(16)
         for (i in 0 until rawCount) {
             val uW = data[rawOffset + i * 2].toDouble()
             val vW = data[rawOffset + i * 2 + 1].toDouble()
@@ -282,7 +437,8 @@ object StereoLaserTriangulator {
                 val dtRow = (vUw0 / uw.height.toDouble() - 0.5) * uwSkewSec -
                     (vW / wideCam.height.toDouble() - 0.5) * wideSkewSec
                 if (abs(dtRow) > 1e-5) {
-                    tUse = compensateSyncTransform(tUwFromWideEff, dtRow, omegaWide, velWide)
+                    compensateSyncTransformInPlace(tUwFromWideEff, dtRow, omegaWide, velWide, tRowScratch)
+                    tUse = tRowScratch
                     if (!projectWideRayPointToUw(dxW, dyW, zM, tUse, uwCam, pMid)) {
                         outOfFov[i] = true
                         outOfFovCount++
@@ -569,13 +725,20 @@ object StereoLaserTriangulator {
                 pkPar[base + k] = candPar[k]
             }
         }
+        }
 
         if (inFovCount < MIN_GATE_PASS_POINTS) {
             return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "few_infov")
         }
 
-        // Estimate robust per-frame UW epipolar bias `s_bias` (auto-zeroes +-1.5 px calib/sync drift!)
+        // Estimate robust per-frame UW epipolar bias `s_bias`:
+        //  - Tier 1: nominal calibrated/VIO band `|s| <= 4.5 * uwScale` (auto-zeroes +-1.5 px sync/calib drift
+        //    while never getting pulled by nearby glossy reflections).
+        //  - Tier 2: unlocked-Z mount seating shift recovery (`|s| <= 11.0 * uwScale`): if Tier 1 confirms
+        //    < 25% of in-FOV points, search all candidate peaks for a single dominant tight cluster
+        //    (+-1.8 * uwScale, 1 vote max per Wide point) supported by >= 45% of in-FOV points (>= 24 pts).
         val biasCap = 4.5 * uwScale
+        val tightCap = 1.8 * uwScale
         val nearBuf = DoubleArray(rawCount)
         var nearN = 0
         for (i in 0 until rawCount) {
@@ -593,17 +756,87 @@ object StereoLaserTriangulator {
                 }
             }
         }
-        if (nearN < 8) {
+        var sBias = Double.NaN
+        var tier1Conf = 0
+        if (nearN >= 8) {
+            nearBuf.sort(0, nearN)
+            val m0 = nearBuf[nearN / 2]
+            var tightN = 0
+            for (k in 0 until nearN) {
+                if (abs(nearBuf[k] - m0) <= tightCap) nearBuf[tightN++] = nearBuf[k]
+            }
+            sBias = if (tightN >= 6) nearBuf[tightN / 2] else m0
+            for (i in 0 until rawCount) {
+                if (outOfFov[i]) continue
+                val cnt = pkCount[i]
+                if (cnt <= 0) continue
+                val base = i * maxPeaks
+                var bestK = 0
+                var bestD = abs(pkS[base] - sBias)
+                for (k in 1 until cnt) {
+                    val d = abs(pkS[base + k] - sBias)
+                    if (d < bestD) { bestD = d; bestK = k }
+                }
+                if (pkPar[base + bestK] || bestD <= ptTolPx) tier1Conf++
+            }
+        }
+
+        if (!sBias.isFinite() || tier1Conf * 4 < inFovCount) {
+            val mountShiftCap = 11.0 * uwScale
+            val minClusterPts = max(24, (inFovCount * 45 + 99) / 100)
+            if (inFovCount >= minClusterPts) {
+                val allS = DoubleArray(rawCount * maxPeaks)
+                val allPt = IntArray(rawCount * maxPeaks)
+                var allN = 0
+                for (i in 0 until rawCount) {
+                    if (outOfFov[i]) continue
+                    val cnt = pkCount[i]
+                    val base = i * maxPeaks
+                    for (k in 0 until cnt) {
+                        if (!pkPar[base + k]) {
+                            val sv = pkS[base + k]
+                            if (abs(sv) <= mountShiftCap) {
+                                allS[allN] = sv
+                                allPt[allN] = i
+                                allN++
+                            }
+                        }
+                    }
+                }
+                if (allN >= minClusterPts) {
+                    val order = Array(allN) { it }
+                    order.sortWith { a, b -> allS[a].compareTo(allS[b]) }
+                    val sortedS = DoubleArray(allN) { allS[order[it]] }
+                    val sortedPt = IntArray(allN) { allPt[order[it]] }
+                    val ptFreq = IntArray(rawCount)
+                    val winWidth = 2.0 * tightCap
+                    var uniquePts = 0
+                    var l = 0
+                    var bestUnique = 0
+                    var bestL = 0
+                    var bestR = -1
+                    for (r in 0 until allN) {
+                        val pr = sortedPt[r]
+                        if (ptFreq[pr]++ == 0) uniquePts++
+                        while (l < r && sortedS[r] - sortedS[l] > winWidth) {
+                            val pl = sortedPt[l++]
+                            if (--ptFreq[pl] == 0) uniquePts--
+                        }
+                        if (uniquePts > bestUnique) {
+                            bestUnique = uniquePts
+                            bestL = l
+                            bestR = r
+                        }
+                    }
+                    if (bestUnique >= minClusterPts && bestR >= bestL) {
+                        sBias = sortedS[(bestL + bestR) ushr 1]
+                    }
+                }
+            }
+        }
+        if (!sBias.isFinite()) {
             return UwPlaneGateResult(false, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, "no_uw_bias")
         }
-        nearBuf.sort(0, nearN)
-        val m0 = nearBuf[nearN / 2]
-        val tightCap = 1.8 * uwScale
-        var tightN = 0
-        for (k in 0 until nearN) {
-            if (abs(nearBuf[k] - m0) <= tightCap) nearBuf[tightN++] = nearBuf[k]
-        }
-        val sBias = if (tightN >= 6) nearBuf[tightN / 2] else m0
 
         // Select closest peak to s_bias for every point
         val status = ByteArray(rawCount)
@@ -653,8 +886,8 @@ object StereoLaserTriangulator {
             }
         }
 
-        // Frame-level safety fuse (covered UW, stale sync, gross plane error -> bypass cleanly!)
-        if (confirmedCount < MIN_GATE_PASS_POINTS || (inFovCount >= 40 && confirmedCount * 10 < inFovCount)) {
+        // Frame-level safety fuse (< 20% confirmed on covered UW, stale sync, or gross plane error -> bypass cleanly!)
+        if (confirmedCount < MIN_GATE_PASS_POINTS || (inFovCount >= 40 && confirmedCount * 5 < inFovCount)) {
             return UwPlaneGateResult(
                 false, rawCount, 0, rawCount, confirmedCount, inFovCount, outOfFovCount,
                 "low_ok_${confirmedCount}/${inFovCount}", sBiasPx = sBias,
@@ -1057,16 +1290,20 @@ object StereoLaserTriangulator {
                     outIdx,
                 )
                 usedNative = true
-                if (planeDeltas != null && planeLaserCamMm != null && outIdx != null) {
-                    for (k in 0 until outN) {
-                        val i = outIdx[k]
-                        val uW = widePx[wideOffset + i * 2].toDouble()
-                        val vW = widePx[wideOffset + i * 2 + 1].toDouble()
-                        val planeZ = findNearestPlaneZ(uW, vW, wideCam, planeLaserCamMm, planeLaserCount, i)
-                        if (planeZ.isFinite() && planeZ in effZMinMm..effZMaxMm) {
-                            planeDeltas[deltaN++] = out[k * 3 + 2].toDouble() - planeZ
-                        }
-                    }
+                if (planeDeltas != null && planeLaserCamMm != null && outIdx != null && outN > 0) {
+                    deltaN = computePlaneDeltas(
+                        widePx = widePx,
+                        wideOffset = wideOffset,
+                        wideCam = wideCam,
+                        planeCamMm = planeLaserCamMm,
+                        planeCount = planeLaserCount,
+                        stereoPtsMm = out,
+                        outIdx = outIdx,
+                        outN = outN,
+                        zMinMm = effZMinMm,
+                        zMaxMm = effZMaxMm,
+                        outDeltas = planeDeltas,
+                    )
                 }
             } catch (_: UnsatisfiedLinkError) {
                 usedNative = false
@@ -1188,16 +1425,20 @@ object StereoLaserTriangulator {
                 }
             }
 
-            if (planeDeltas != null && planeLaserCamMm != null) {
-                for (k in 0 until outN) {
-                    val i = outIdx[k]
-                    val uW = widePx[wideOffset + i * 2].toDouble()
-                    val vW = widePx[wideOffset + i * 2 + 1].toDouble()
-                    val planeZ = findNearestPlaneZ(uW, vW, wideCam, planeLaserCamMm, planeLaserCount, i)
-                    if (planeZ.isFinite() && planeZ in effZMinMm..effZMaxMm) {
-                        planeDeltas[deltaN++] = out[k * 3 + 2].toDouble() - planeZ
-                    }
-                }
+            if (planeDeltas != null && planeLaserCamMm != null && outN > 0) {
+                deltaN = computePlaneDeltas(
+                    widePx = widePx,
+                    wideOffset = wideOffset,
+                    wideCam = wideCam,
+                    planeCamMm = planeLaserCamMm,
+                    planeCount = planeLaserCount,
+                    stereoPtsMm = out,
+                    outIdx = outIdx,
+                    outN = outN,
+                    zMinMm = effZMinMm,
+                    zMaxMm = effZMaxMm,
+                    outDeltas = planeDeltas,
+                )
             }
         }
 
@@ -1323,6 +1564,66 @@ object StereoLaserTriangulator {
             tUwFromWide[11] - rShift[2],
         )
         return StereoCameraRig.buildSe3(rEff, tEff)
+    }
+
+    /** Zero-allocation in-place version of [compensateSyncTransform] for per-point loops. */
+    internal fun compensateSyncTransformInPlace(
+        tUwFromWide: DoubleArray,
+        dtSec: Double,
+        omegaWide: DoubleArray?,
+        velWide: DoubleArray?,
+        out16: DoubleArray,
+    ) {
+        if (!dtSec.isFinite() || abs(dtSec) < 1e-5 || abs(dtSec) > 0.05 ||
+            omegaWide == null || velWide == null || omegaWide.size < 3 || velWide.size < 3
+        ) {
+            System.arraycopy(tUwFromWide, 0, out16, 0, 16)
+            return
+        }
+        val wx = omegaWide[0]; val wy = omegaWide[1]; val wz = omegaWide[2]
+        val vx = velWide[0]; val vy = velWide[1]; val vz = velWide[2]
+        if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite() ||
+            !vx.isFinite() || !vy.isFinite() || !vz.isFinite()
+        ) {
+            System.arraycopy(tUwFromWide, 0, out16, 0, 16)
+            return
+        }
+        val rx = -wx * dtSec
+        val ry = -wy * dtSec
+        val rz = -wz * dtSec
+        val theta = sqrt(rx * rx + ry * ry + rz * rz)
+        val d00: Double; val d01: Double; val d02: Double
+        val d10: Double; val d11: Double; val d12: Double
+        val d20: Double; val d21: Double; val d22: Double
+        if (theta < 1e-9) {
+            d00 = 1.0; d01 = -rz; d02 = ry
+            d10 = rz; d11 = 1.0; d12 = -rx
+            d20 = -ry; d21 = rx; d22 = 1.0
+        } else {
+            val inv = 1.0 / theta
+            val kx = rx * inv; val ky = ry * inv; val kz = rz * inv
+            val c = cos(theta); val s = sin(theta); val c1 = 1.0 - c
+            d00 = c + kx * kx * c1; d01 = kx * ky * c1 - kz * s; d02 = kx * kz * c1 + ky * s
+            d10 = ky * kx * c1 + kz * s; d11 = c + ky * ky * c1; d12 = ky * kz * c1 - kx * s
+            d20 = kz * kx * c1 - ky * s; d21 = kz * ky * c1 + kx * s; d22 = c + kz * kz * c1
+        }
+        val a00 = tUwFromWide[0]; val a01 = tUwFromWide[1]; val a02 = tUwFromWide[2]
+        val a10 = tUwFromWide[4]; val a11 = tUwFromWide[5]; val a12 = tUwFromWide[6]
+        val a20 = tUwFromWide[8]; val a21 = tUwFromWide[9]; val a22 = tUwFromWide[10]
+        val e00 = a00 * d00 + a01 * d10 + a02 * d20
+        val e01 = a00 * d01 + a01 * d11 + a02 * d21
+        val e02 = a00 * d02 + a01 * d12 + a02 * d22
+        val e10 = a10 * d00 + a11 * d10 + a12 * d20
+        val e11 = a10 * d01 + a11 * d11 + a12 * d21
+        val e12 = a10 * d02 + a11 * d12 + a12 * d22
+        val e20 = a20 * d00 + a21 * d10 + a22 * d20
+        val e21 = a20 * d01 + a21 * d11 + a22 * d21
+        val e22 = a20 * d02 + a21 * d12 + a22 * d22
+        val sx = vx * dtSec; val sy = vy * dtSec; val sz = vz * dtSec
+        out16[0] = e00; out16[1] = e01; out16[2] = e02; out16[3] = tUwFromWide[3] - (e00 * sx + e01 * sy + e02 * sz)
+        out16[4] = e10; out16[5] = e11; out16[6] = e12; out16[7] = tUwFromWide[7] - (e10 * sx + e11 * sy + e12 * sz)
+        out16[8] = e20; out16[9] = e21; out16[10] = e22; out16[11] = tUwFromWide[11] - (e20 * sx + e21 * sy + e22 * sz)
+        out16[12] = 0.0; out16[13] = 0.0; out16[14] = 0.0; out16[15] = 1.0
     }
 
     /**
@@ -1470,6 +1771,152 @@ object StereoLaserTriangulator {
         return true
     }
 
+    /**
+     * Pre-projects `planeCamMm` once (`O(N)` instead of `O(N²)` per-point re-projection) and matches
+     * each stereo-triangulated ray `outIdx[k]` against its nearest projected plane point (`<= 4 px`).
+     */
+    private fun computePlaneDeltas(
+        widePx: FloatArray,
+        wideOffset: Int,
+        wideCam: CameraModel,
+        planeCamMm: FloatArray,
+        planeCount: Int,
+        stereoPtsMm: FloatArray,
+        outIdx: IntArray,
+        outN: Int,
+        zMinMm: Double,
+        zMaxMm: Double,
+        outDeltas: DoubleArray,
+    ): Int {
+        val effPlaneCount = min(planeCount, planeCamMm.size / 3)
+        if (effPlaneCount <= 0 || outN <= 0) return 0
+        val dist = wideCam.dist
+        val k1 = if (dist.isNotEmpty()) dist[0] else 0.0
+        val k2 = if (dist.size > 1) dist[1] else 0.0
+        val p1 = if (dist.size > 2) dist[2] else 0.0
+        val p2 = if (dist.size > 3) dist[3] else 0.0
+        val k3 = if (dist.size > 4) dist[4] else 0.0
+        val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
+            abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
+        val fx = wideCam.fx
+        val fy = wideCam.fy
+        val cx = wideCam.cx
+        val cy = wideCam.cy
+
+        val projU = FloatArray(effPlaneCount)
+        val projV = FloatArray(effPlaneCount)
+        val projZ = FloatArray(effPlaneCount)
+        for (j in 0 until effPlaneCount) {
+            val z = planeCamMm[j * 3 + 2].toDouble()
+            if (!z.isFinite() || z <= 10.0) {
+                projZ[j] = Float.NaN
+                continue
+            }
+            val xn = planeCamMm[j * 3].toDouble() / z
+            val yn = planeCamMm[j * 3 + 1].toDouble() / z
+            val r2 = xn * xn + yn * yn
+            if (!r2.isFinite() || r2 > 9.0) {
+                projZ[j] = Float.NaN
+                continue
+            }
+            val xd: Double
+            val yd: Double
+            if (hasDist) {
+                val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            } else {
+                xd = xn
+                yd = yn
+            }
+            val u = fx * xd + cx
+            val v = fy * yd + cy
+            if (!u.isFinite() || !v.isFinite()) {
+                projZ[j] = Float.NaN
+                continue
+            }
+            projU[j] = u.toFloat()
+            projV[j] = v.toFloat()
+            projZ[j] = z.toFloat()
+        }
+
+        var deltaN = 0
+        var lastMatchIdx = 0
+        for (k in 0 until outN) {
+            val i = outIdx[k]
+            val uW = widePx[wideOffset + i * 2]
+            val vW = widePx[wideOffset + i * 2 + 1]
+            if (!uW.isFinite() || !vW.isFinite()) continue
+
+            var planeZ = Double.NaN
+            if (i in 0 until effPlaneCount) {
+                val hz = projZ[i]
+                if (hz.isFinite()) {
+                    val dx = projU[i] - uW
+                    val dy = projV[i] - vW
+                    if (dx * dx + dy * dy <= 9.0f) {
+                        planeZ = hz.toDouble()
+                        lastMatchIdx = i
+                    }
+                }
+            }
+            if (!planeZ.isFinite()) {
+                var bestD2 = 16.0f
+                var bestIdx = -1
+                val center = if (lastMatchIdx in 0 until effPlaneCount) {
+                    lastMatchIdx
+                } else {
+                    i.coerceIn(0, effPlaneCount - 1)
+                }
+                val lo = max(0, center - 48)
+                val hi = min(effPlaneCount - 1, center + 48)
+                for (j in lo..hi) {
+                    val zj = projZ[j]
+                    if (!zj.isFinite()) continue
+                    val dx = projU[j] - uW
+                    val dy = projV[j] - vW
+                    val d2 = dx * dx + dy * dy
+                    if (d2 < bestD2) {
+                        bestD2 = d2
+                        bestIdx = j
+                    }
+                }
+                if (bestD2 > 0.25f) {
+                    for (j in 0 until lo) {
+                        val zj = projZ[j]
+                        if (!zj.isFinite()) continue
+                        val dx = projU[j] - uW
+                        val dy = projV[j] - vW
+                        val d2 = dx * dx + dy * dy
+                        if (d2 < bestD2) {
+                            bestD2 = d2
+                            bestIdx = j
+                        }
+                    }
+                    for (j in (hi + 1) until effPlaneCount) {
+                        val zj = projZ[j]
+                        if (!zj.isFinite()) continue
+                        val dx = projU[j] - uW
+                        val dy = projV[j] - vW
+                        val d2 = dx * dx + dy * dy
+                        if (d2 < bestD2) {
+                            bestD2 = d2
+                            bestIdx = j
+                        }
+                    }
+                }
+                if (bestIdx >= 0) {
+                    planeZ = projZ[bestIdx].toDouble()
+                    lastMatchIdx = bestIdx
+                }
+            }
+            if (planeZ.isFinite() && planeZ in zMinMm..zMaxMm) {
+                outDeltas[deltaN++] = stereoPtsMm[k * 3 + 2].toDouble() - planeZ
+            }
+        }
+        return deltaN
+    }
+
     internal fun findNearestPlaneZ(
         uW: Double, vW: Double, wideCam: CameraModel,
         planeCamMm: FloatArray, planeCount: Int, hintIdx: Int,
@@ -1487,18 +1934,38 @@ object StereoLaserTriangulator {
                 if (dx * dx + dy * dy <= 9.0) return z
             }
         }
+        val dist = wideCam.dist
+        val k1 = if (dist.isNotEmpty()) dist[0] else 0.0
+        val k2 = if (dist.size > 1) dist[1] else 0.0
+        val p1 = if (dist.size > 2) dist[2] else 0.0
+        val p2 = if (dist.size > 3) dist[3] else 0.0
+        val k3 = if (dist.size > 4) dist[4] else 0.0
+        val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
+            abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
+        val fx = wideCam.fx; val fy = wideCam.fy; val cx = wideCam.cx; val cy = wideCam.cy
         var bestD2 = 16.0
         var bestZ = Double.NaN
         for (j in 0 until planeCount) {
             val z = planeCamMm[j * 3 + 2].toDouble()
-            if (z <= 10.0) continue
-            if (!projectPointToCamPixel(
-                    planeCamMm[j * 3].toDouble(),
-                    planeCamMm[j * 3 + 1].toDouble(),
-                    z, wideCam, uv,
-                )
-            ) continue
-            val dx = uv[0] - uW; val dy = uv[1] - vW
+            if (!z.isFinite() || z <= 10.0) continue
+            val xn = planeCamMm[j * 3].toDouble() / z
+            val yn = planeCamMm[j * 3 + 1].toDouble() / z
+            val r2 = xn * xn + yn * yn
+            if (!r2.isFinite() || r2 > 9.0) continue
+            val xd: Double
+            val yd: Double
+            if (hasDist) {
+                val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            } else {
+                xd = xn
+                yd = yn
+            }
+            val u = fx * xd + cx
+            val v = fy * yd + cy
+            if (!u.isFinite() || !v.isFinite()) continue
+            val dx = u - uW; val dy = v - vW
             val d2 = dx * dx + dy * dy
             if (d2 < bestD2) {
                 bestD2 = d2
