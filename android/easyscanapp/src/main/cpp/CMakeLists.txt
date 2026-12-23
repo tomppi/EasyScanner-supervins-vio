@@ -139,6 +139,8 @@ embed_vk_compute_shader(zncc_batch ZNCC_BATCH_SPV_HDR)
 embed_vk_compute_shader(bilat_q8 BILAT_Q8_SPV_HDR)
 embed_vk_compute_shader(stereo_rect_pyr STEREO_RECT_PYR_SPV_HDR)
 embed_vk_compute_shader(pyr_down PYR_DOWN_SPV_HDR)
+embed_vk_compute_shader(uw_plane_gate UW_PLANE_GATE_SPV_HDR)
+embed_vk_compute_shader(laser_ridge_filter LASER_RIDGE_FILTER_SPV_HDR)
 add_custom_target(vk_compute_shaders DEPENDS
   "${MNN64_BATCH_SPV_HDR}"
   "${MNN128_BATCH_SPV_HDR}"
@@ -146,6 +148,8 @@ add_custom_target(vk_compute_shaders DEPENDS
   "${BILAT_Q8_SPV_HDR}"
   "${STEREO_RECT_PYR_SPV_HDR}"
   "${PYR_DOWN_SPV_HDR}"
+  "${UW_PLANE_GATE_SPV_HDR}"
+  "${LASER_RIDGE_FILTER_SPV_HDR}"
 )
 
 file(GLOB DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/*.cpp)

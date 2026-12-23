@@ -129,6 +129,131 @@ class VkComputeHub {
   };
 
   bool isStereoAvailable();
+  bool isLaserGateAvailable();
+
+  struct alignas(16) UwRayJob {
+    float uMid = 0.0f;
+    float vMid = 0.0f;
+    float tx = 1.0f;
+    float ty = 0.0f;
+    uint32_t flags = 0u;  // bit 0: valid (rayState==2), bit 1: wideParallelToEpi
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
+  };
+  static_assert(sizeof(UwRayJob) == 32, "UwRayJob must match GLSL std430");
+
+  struct alignas(16) UwRayResult {
+    int32_t pkCount = 0;
+    int32_t pkSc[4] = {0, 0, 0, 0};
+    uint32_t pkParMask = 0u;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    float pkS[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float pkU[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float pkV[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  };
+  static_assert(sizeof(UwRayResult) == 80, "UwRayResult must match GLSL std430");
+
+  struct UwPlaneGateConfig {
+    int uwW = 0;
+    int uwH = 0;
+    int yRowBase = 0;
+    int uwYStride = 0;
+    int uwYLen = 0;
+    int uvRowBase = 0;
+    int uwUvStride = 0;
+    int uwUvPixStride = 0;
+    int uwULen = 0;
+    int uwVLen = 0;
+    int mode = 1;
+    int searchHalf = 36;
+    int sh1 = 12;
+    int sh2 = 20;
+    int smR = 2;
+    int stepChk = 4;
+    int perpStep1 = 2;
+    float mergeSep = 5.0f;
+    float earlyExitCap = 30.0f;
+    float uwScale = 2.0f;
+  };
+
+  /// GPU Vulkan 1.1 compute Phase-1 epipolar 1D ridge profile & prominence peak scan for the
+  /// Ultrawide stereo laser reflection gate (`uwGate`). `fillYuv` copies the compact active UW
+  /// row band straight into Vulkan host-mapped staging memory (zero extra CPU copy).
+  bool runUwPlaneGatePhase1(
+      const UwPlaneGateConfig& cfg,
+      const std::function<bool(uint8_t* dstY, uint8_t* dstU, uint8_t* dstV)>& fillYuv,
+      const std::vector<UwRayJob>& jobs,
+      std::vector<UwRayResult>& out_results);
+
+  struct alignas(16) LaserRidgePointIn {
+    float px = 0.0f;
+    float py = 0.0f;
+    float nx = 0.0f;
+    float ny = 1.0f;
+  };
+  static_assert(sizeof(LaserRidgePointIn) == 16, "LaserRidgePointIn must match GLSL vec4");
+
+  struct LaserRidgeConfig {
+    int width = 0;
+    int height = 0;
+    int yRowBase = 0;
+    int yRowHi = 0;
+    int yStride = 0;
+    int yBandLen = 0;
+    int uvRowBase = 0;
+    int uvRowHi = 0;
+    int uvStride = 0;
+    int uvPixStride = 0;
+    int uvBandLen = 0;
+    int coreOff = 3;
+    int midDist = 5;
+    int shDist = 13;
+    int shOuter = 22;
+    int mode = 1;
+  };
+
+  struct CachedWideYuvBand {
+    const uint8_t* y = nullptr;
+    const uint8_t* u = nullptr;
+    const uint8_t* v = nullptr;
+    int yRowBase = 0;
+    int yRowHi = 0;
+    int yBandLen = 0;
+    int uvRowBase = 0;
+    int uvRowHi = 0;
+    int uvBandLen = 0;
+    int width = 0;
+    int height = 0;
+    int yStride = 0;
+    int uvStride = 0;
+    int uvPixStride = 0;
+  };
+
+  /// GPU Vulkan 1.1 compute Narrow-Ridge Laser Stripe Verifier (`LaserStripeFilter`).
+  /// Stages the active Wide YUV band into HOST_CACHED Vulkan memory so subsequent DiodeRayV3
+  /// on the exact same Wide frame can reuse it without a second uncached gralloc copy.
+  bool classifyLaserRidgePoints(
+      const LaserRidgeConfig& cfg,
+      const uint8_t* srcYPtr,
+      const std::function<bool(uint8_t* dstY, uint8_t* dstU, uint8_t* dstV)>& fillYuv,
+      const std::vector<LaserRidgePointIn>& pts,
+      std::vector<int8_t>& out_codes);
+
+  /// Zero-copy borrow of the HOST_CACHED Wide YUV band staged by [classifyLaserRidgePoints]
+  /// for the exact same Camera2 DirectByteBuffer pointer (`srcYPtr`) when `[needYRowLo..needYRowHi]`
+  /// falls inside the already-staged band.
+  bool tryBorrowCachedWideYuvBand(
+      const uint8_t* srcYPtr,
+      int width,
+      int height,
+      int yStride,
+      int uvStride,
+      int uvPixStride,
+      int needYRowLo,
+      int needYRowHi,
+      CachedWideYuvBand& out_band);
 
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
   /// Fused Vulkan 1.1 GPU stereo undistort+rectify + multi-level Gaussian pyramid for cam0 and cam1
@@ -200,6 +325,37 @@ inline VkComputeHub& VkComputeHub::instance() {
 
 inline bool VkComputeHub::isAvailable() { return false; }
 inline bool VkComputeHub::isStereoAvailable() { return false; }
+inline bool VkComputeHub::isLaserGateAvailable() { return false; }
+
+inline bool VkComputeHub::runUwPlaneGatePhase1(
+    const UwPlaneGateConfig& /*cfg*/,
+    const std::function<bool(uint8_t*, uint8_t*, uint8_t*)>& /*fillYuv*/,
+    const std::vector<UwRayJob>& /*jobs*/,
+    std::vector<UwRayResult>& /*out_results*/) {
+  return false;
+}
+
+inline bool VkComputeHub::classifyLaserRidgePoints(
+    const LaserRidgeConfig& /*cfg*/,
+    const uint8_t* /*srcYPtr*/,
+    const std::function<bool(uint8_t*, uint8_t*, uint8_t*)>& /*fillYuv*/,
+    const std::vector<LaserRidgePointIn>& /*pts*/,
+    std::vector<int8_t>& /*out_codes*/) {
+  return false;
+}
+
+inline bool VkComputeHub::tryBorrowCachedWideYuvBand(
+    const uint8_t* /*srcYPtr*/,
+    int /*width*/,
+    int /*height*/,
+    int /*yStride*/,
+    int /*uvStride*/,
+    int /*uvPixStride*/,
+    int /*needYRowLo*/,
+    int /*needYRowHi*/,
+    CachedWideYuvBand& /*out_band*/) {
+  return false;
+}
 
 inline bool VkComputeHub::matchMnn64Batch(
     const float* /*all_descs*/,

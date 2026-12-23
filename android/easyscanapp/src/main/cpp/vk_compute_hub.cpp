@@ -4,12 +4,15 @@
 
 #include "cpu_topology.h"
 #include "optical_flow_pyr_pool.h"
+#include "vk_mnn_batch_planner.h"
 #include "mnn64_batch_spv.h"
 #include "mnn128_batch_spv.h"
 #include "zncc_batch_spv.h"
 #include "bilat_q8_spv.h"
 #include "stereo_rect_pyr_spv.h"
 #include "pyr_down_spv.h"
+#include "uw_plane_gate_spv.h"
+#include "laser_ridge_filter_spv.h"
 
 #include <android/log.h>
 #include <vulkan/vulkan.h>
@@ -43,7 +46,7 @@ namespace {
 static constexpr int kDescDim = 64;
 static constexpr uint32_t kMaxMnnKpPerKf = 2048u;
 static constexpr uint32_t kMaxZnccBuckets = 4u;
-static constexpr size_t kMaxSafeSsboBytes = 64u * 1024u * 1024u;
+static constexpr size_t kMaxSafeSsboBytes = 512u * 1024u * 1024u;
 static constexpr size_t kMaxBatchOutBytes = 32u * 1024u * 1024u;
 static constexpr size_t kMaxPersistBufBytes = 8u * 1024u * 1024u;
 static constexpr size_t kMaxBucketImgBytes = 192u * 1024u * 1024u;
@@ -99,6 +102,52 @@ struct MnnPush {
   float ratio2;
 };
 static_assert(sizeof(MnnPush) == 16, "MnnPush layout mismatch");
+
+struct UwPlaneGatePush {
+  uint32_t rawCount;
+  int32_t uwW;
+  int32_t uwH;
+  int32_t yRowBase;
+  int32_t uwYStride;
+  int32_t uwYLen;
+  int32_t uvRowBase;
+  int32_t uwUvStride;
+  int32_t uwUvPixStride;
+  int32_t uwULen;
+  int32_t uwVLen;
+  int32_t mode;
+  int32_t searchHalf;
+  int32_t sh1;
+  int32_t sh2;
+  int32_t smR;
+  int32_t stepChk;
+  int32_t perpStep1;
+  float mergeSep;
+  float earlyExitCap;
+  float uwScale;
+  uint32_t pad0;
+};
+static_assert(sizeof(UwPlaneGatePush) == 88, "UwPlaneGatePush layout mismatch");
+
+struct LaserRidgePush {
+  uint32_t count;
+  int32_t width;
+  int32_t height;
+  int32_t yRowBase;
+  int32_t yStride;
+  int32_t yBandLen;
+  int32_t uvRowBase;
+  int32_t uvStride;
+  int32_t uvPixStride;
+  int32_t uvBandLen;
+  int32_t coreOff;
+  int32_t midDist;
+  int32_t shDist;
+  int32_t shOuter;
+  int32_t mode;
+  uint32_t pad0;
+};
+static_assert(sizeof(LaserRidgePush) == 64, "LaserRidgePush layout mismatch");
 
 struct alignas(16) GpuImageMeta {
   uint32_t bucket_idx;
@@ -410,6 +459,8 @@ struct VkComputeHub::Impl {
   bool mnn128_ready = false;
   bool zncc_ready = false;
   bool stereo_ready = false;
+  bool uw_gate_ready = false;
+  bool laser_ridge_ready = false;
 
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -463,6 +514,41 @@ struct VkComputeHub::Impl {
   VkPipelineLayout pyr_down_pl = VK_NULL_HANDLE;
   VkPipeline pyr_down_pipe = VK_NULL_HANDLE;
   VkDescriptorSet pyr_down_ds = VK_NULL_HANDLE;
+
+  // GPU Laser reflection-gate pipelines (UW epipolar gate + Wide narrow-ridge filter)
+  VkDescriptorSetLayout uw_gate_dsl = VK_NULL_HANDLE;
+  VkPipelineLayout uw_gate_pl = VK_NULL_HANDLE;
+  VkPipeline uw_gate_pipe = VK_NULL_HANDLE;
+  VkDescriptorSet uw_gate_ds = VK_NULL_HANDLE;
+
+  VkDescriptorSetLayout laser_ridge_dsl = VK_NULL_HANDLE;
+  VkPipelineLayout laser_ridge_pl = VK_NULL_HANDLE;
+  VkPipeline laser_ridge_pipe = VK_NULL_HANDLE;
+  VkDescriptorSet laser_ridge_ds = VK_NULL_HANDLE;
+
+  GpuBuf buf_uw_y;
+  GpuBuf buf_uw_u;
+  GpuBuf buf_uw_v;
+  GpuBuf buf_uw_jobs;
+  GpuBuf buf_uw_res;
+  uint64_t bound_uw_gen[5] = {0u, 0u, 0u, 0u, 0u};
+
+  GpuBuf buf_wide_y;
+  GpuBuf buf_wide_u;
+  GpuBuf buf_wide_v;
+  GpuBuf buf_ridge_pts;
+  GpuBuf buf_ridge_codes;
+  uint64_t bound_ridge_gen[5] = {0u, 0u, 0u, 0u, 0u};
+
+  // Cached metadata for buf_wide_y/u/v (HOST_CACHED) so DiodeRayV3 reuses the staged Wide band
+  // without a second uncached Camera2 gralloc copy.
+  const uint8_t* cached_wide_src_y = nullptr;
+  VkComputeHub::CachedWideYuvBand cached_wide_band{};
+  bool cached_wide_valid = false;
+  uint64_t uw_gate_gpu_frames = 0u;
+  double uw_gate_gpu_ms_sum = 0.0;
+  uint64_t ridge_gpu_frames = 0u;
+  double ridge_gpu_ms_sum = 0.0;
 
   GpuImage2D stereo_src_img[2];
   GpuBuf buf_stereo_stage;
@@ -1240,11 +1326,11 @@ struct VkComputeHub::Impl {
     }
 
     VkDescriptorPoolSize pool_sizes[2] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxZnccBuckets + 8u},
     };
     auto dpci = vkInit<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dpci.maxSets = 16u;
+    dpci.maxSets = 24u;
     dpci.poolSizeCount = 2u;
     dpci.pPoolSizes = pool_sizes;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool) != VK_SUCCESS) {
@@ -1330,14 +1416,30 @@ struct VkComputeHub::Impl {
                  device_name.c_str());
     }
 
-    if (!mnn64_ready && !mnn128_ready && !zncc_ready && !stereo_ready) {
+    if (createComputePipeline(
+            uw_plane_gate_spv, uw_plane_gate_spv_len, 5u, 0u, sizeof(UwPlaneGatePush),
+            uw_gate_dsl, uw_gate_pl, uw_gate_pipe, uw_gate_ds)) {
+      uw_gate_ready = true;
+    } else {
+      VKHUB_LOGW("Failed to create uw_plane_gate compute pipeline (CPU fallback active)");
+    }
+    if (createComputePipeline(
+            laser_ridge_filter_spv, laser_ridge_filter_spv_len, 5u, 0u, sizeof(LaserRidgePush),
+            laser_ridge_dsl, laser_ridge_pl, laser_ridge_pipe, laser_ridge_ds)) {
+      laser_ridge_ready = true;
+    } else {
+      VKHUB_LOGW("Failed to create laser_ridge_filter compute pipeline (CPU fallback active)");
+    }
+
+    if (!mnn64_ready && !mnn128_ready && !zncc_ready && !stereo_ready &&
+        !uw_gate_ready && !laser_ridge_ready) {
       destroyLocked(false);
       init_done.store(true, std::memory_order_release);
       return;
     }
 
     init_done.store(true, std::memory_order_release);
-    VKHUB_LOGI("Initialized on %s (API %u.%u, sg=%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d)",
+    VKHUB_LOGI("Initialized on %s (API %u.%u, sg=%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d)",
                device_name.c_str(),
                VK_VERSION_MAJOR(props2.properties.apiVersion),
                VK_VERSION_MINOR(props2.properties.apiVersion),
@@ -1347,7 +1449,9 @@ struct VkComputeHub::Impl {
                int(mnn64_ready),
                int(mnn128_ready),
                int(zncc_ready),
-               int(stereo_ready));
+               int(stereo_ready),
+               int(uw_gate_ready),
+               int(laser_ridge_ready));
   }
 
   void destroyLocked(bool wait_idle) {
@@ -1355,6 +1459,14 @@ struct VkComputeHub::Impl {
     mnn128_ready = false;
     zncc_ready = false;
     stereo_ready = false;
+    uw_gate_ready = false;
+    laser_ridge_ready = false;
+    cached_wide_valid = false;
+    cached_wide_src_y = nullptr;
+    for (int i = 0; i < 5; ++i) {
+      bound_uw_gen[i] = 0u;
+      bound_ridge_gen[i] = 0u;
+    }
     bound_bilat_img_gen[0] = 0u;
     bound_bilat_img_gen[1] = 0u;
     bound_bilat_pyr_gen[0] = 0u;
@@ -1378,6 +1490,16 @@ struct VkComputeHub::Impl {
       freeBuf(buf_stereo_stage);
       freeBuf(buf_bilat_q8);
       freeBuf(buf_stereo_pyr);
+      freeBuf(buf_uw_y);
+      freeBuf(buf_uw_u);
+      freeBuf(buf_uw_v);
+      freeBuf(buf_uw_jobs);
+      freeBuf(buf_uw_res);
+      freeBuf(buf_wide_y);
+      freeBuf(buf_wide_u);
+      freeBuf(buf_wide_v);
+      freeBuf(buf_ridge_pts);
+      freeBuf(buf_ridge_codes);
 
       freeImage2D(stereo_src_img[0]);
       freeImage2D(stereo_src_img[1]);
@@ -1415,6 +1537,16 @@ struct VkComputeHub::Impl {
       if (pyr_down_pl) { vkDestroyPipelineLayout(device, pyr_down_pl, nullptr); pyr_down_pl = VK_NULL_HANDLE; }
       if (pyr_down_dsl) { vkDestroyDescriptorSetLayout(device, pyr_down_dsl, nullptr); pyr_down_dsl = VK_NULL_HANDLE; }
       pyr_down_ds = VK_NULL_HANDLE;
+
+      if (uw_gate_pipe) { vkDestroyPipeline(device, uw_gate_pipe, nullptr); uw_gate_pipe = VK_NULL_HANDLE; }
+      if (uw_gate_pl) { vkDestroyPipelineLayout(device, uw_gate_pl, nullptr); uw_gate_pl = VK_NULL_HANDLE; }
+      if (uw_gate_dsl) { vkDestroyDescriptorSetLayout(device, uw_gate_dsl, nullptr); uw_gate_dsl = VK_NULL_HANDLE; }
+      uw_gate_ds = VK_NULL_HANDLE;
+
+      if (laser_ridge_pipe) { vkDestroyPipeline(device, laser_ridge_pipe, nullptr); laser_ridge_pipe = VK_NULL_HANDLE; }
+      if (laser_ridge_pl) { vkDestroyPipelineLayout(device, laser_ridge_pl, nullptr); laser_ridge_pl = VK_NULL_HANDLE; }
+      if (laser_ridge_dsl) { vkDestroyDescriptorSetLayout(device, laser_ridge_dsl, nullptr); laser_ridge_dsl = VK_NULL_HANDLE; }
+      laser_ridge_ds = VK_NULL_HANDLE;
 
       if (pipe_cache) { vkDestroyPipelineCache(device, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
       if (desc_pool) { vkDestroyDescriptorPool(device, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
@@ -2637,37 +2769,16 @@ static bool matchMnnBatchCommon(
   }
 
   // Validate all pairs and check per-KF descriptor cap (shader shared memory supports <= 2048).
-  std::vector<GpuPairInfo> all_pair_infos(pairs.size());
-  for (size_t p = 0; p < pairs.size(); ++p) {
-    const int ka = pairs[p].first;
-    const int kb = pairs[p].second;
-    if (ka < 0 || kb < 0) return false;
-    const int offA = kf_desc_offsets[ka];
-    const int cntA = kf_desc_counts[ka];
-    const int offB = kf_desc_offsets[kb];
-    const int cntB = kf_desc_counts[kb];
-    if (offA < 0 || cntA < 0 || offB < 0 || cntB < 0) return false;
-    if (static_cast<uint32_t>(cntA) > kMaxMnnKpPerKf ||
-        static_cast<uint32_t>(cntB) > kMaxMnnKpPerKf) {
-      return false;
-    }
-    if ((cntA > 0 && offA + cntA > total_descs) ||
-        (cntB > 0 && offB + cntB > total_descs)) {
-      return false;
-    }
-    all_pair_infos[p] = {
-        static_cast<uint32_t>(offA),
-        static_cast<uint32_t>(cntA),
-        static_cast<uint32_t>(offB),
-        static_cast<uint32_t>(cntB),
-    };
-  }
-
   const size_t max_ssbo = std::min<size_t>(impl->limits.maxStorageBufferRange, kMaxSafeSsboBytes);
   const size_t desc_bytes = static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim) * sizeof(uint16_t);
-  if (desc_bytes > max_ssbo) {
-    VKHUB_LOGW("matchMnn%dBatch: descriptor buffer %zu B > limit %zu B; falling back to CPU",
-               desc_dim, desc_bytes, max_ssbo);
+
+  bool single_pass_whole_map = false;
+  std::vector<MnnDescriptorBatch> desc_batches;
+  if (!planMnnDescriptorBatches(
+          total_descs, kf_desc_offsets, kf_desc_counts, desc_dim, kMaxMnnKpPerKf,
+          max_ssbo, pairs, single_pass_whole_map, desc_batches)) {
+    VKHUB_LOGW("matchMnn%dBatch: invalid inputs or single pair > %zu B SSBO limit; falling back to CPU",
+               desc_dim, max_ssbo);
     return false;
   }
 
@@ -2677,7 +2788,7 @@ static bool matchMnnBatchCommon(
   if (per_pair_match_bytes > max_out_bytes) return false;
 
   const uint32_t max_wg_x = std::min<uint32_t>(impl->limits.maxComputeWorkGroupCount[0], 65535u);
-  const size_t chunk_pairs = std::min<size_t>(
+  const size_t max_chunk_pairs = std::min<size_t>(
       pairs.size(),
       std::min<size_t>(max_wg_x, std::max<size_t>(1u, max_out_bytes / per_pair_match_bytes)));
 
@@ -2688,24 +2799,31 @@ static bool matchMnnBatchCommon(
     impl->trimLargeBuf(impl->buf_count_out);
   };
 
-  if (!impl->ensureBuf(impl->buf_descs, desc_bytes,
+  size_t peak_desc_bytes = desc_bytes;
+  if (!single_pass_whole_map) {
+    peak_desc_bytes = 0u;
+    for (const auto& b : desc_batches) {
+      const size_t b_bytes = static_cast<size_t>(b.total_descs) * static_cast<size_t>(desc_dim) * sizeof(uint16_t);
+      if (b_bytes > peak_desc_bytes) peak_desc_bytes = b_bytes;
+    }
+    VKHUB_LOGI("matchMnn%dBatch: descriptor map %zu MB > %zu MB SSBO limit -> auto-chunked into %zu GPU batches (%zu pairs)",
+               desc_dim, desc_bytes / (1024u * 1024u), max_ssbo / (1024u * 1024u),
+               desc_batches.size(), pairs.size());
+  }
+
+  if (!impl->ensureBuf(impl->buf_descs, std::max<size_t>(256u, peak_desc_bytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
-      !impl->ensureBuf(impl->buf_pair_infos, chunk_pairs * sizeof(GpuPairInfo),
+      !impl->ensureBuf(impl->buf_pair_infos, max_chunk_pairs * sizeof(GpuPairInfo),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
-      !impl->ensureBuf(impl->buf_match_out, chunk_pairs * per_pair_match_bytes,
+      !impl->ensureBuf(impl->buf_match_out, max_chunk_pairs * per_pair_match_bytes,
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
-      !impl->ensureBuf(impl->buf_count_out, chunk_pairs * sizeof(uint32_t),
+      !impl->ensureBuf(impl->buf_count_out, max_chunk_pairs * sizeof(uint32_t),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
     trimBuffers();
     return false;
   }
 
-  // Convert and upload all descriptors once (FP32 -> FP16).
-  convertFloatToHalfArray(all_descs, static_cast<uint16_t*>(impl->buf_descs.mapped),
-                          static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim));
-  impl->flushBuf(impl->buf_descs);
-
-  // Bind all 4 SSBOs.
+  // Bind all 4 SSBOs once (peak capacities are already allocated above).
   const GpuBuf* bufs[4] = {
       &impl->buf_descs,
       &impl->buf_pair_infos,
@@ -2730,49 +2848,100 @@ static bool matchMnnBatchCommon(
   const auto* match_src = static_cast<const int32_t*>(impl->buf_match_out.mapped);
   const auto* count_src = static_cast<const uint32_t*>(impl->buf_count_out.mapped);
 
-  for (size_t p0 = 0; p0 < pairs.size(); p0 += chunk_pairs) {
-    const size_t n = std::min(chunk_pairs, pairs.size() - p0);
-    std::memcpy(impl->buf_pair_infos.mapped, all_pair_infos.data() + p0, n * sizeof(GpuPairInfo));
-    impl->flushBuf(impl->buf_pair_infos);
+  auto dispatchPairsSlice = [&](const GpuPairInfo* pinfos,
+                                const size_t* orig_indices,
+                                size_t num_pairs_in_batch) -> bool {
+    for (size_t p0 = 0; p0 < num_pairs_in_batch; p0 += max_chunk_pairs) {
+      const size_t n = std::min(max_chunk_pairs, num_pairs_in_batch - p0);
+      std::memcpy(impl->buf_pair_infos.mapped, pinfos + p0, n * sizeof(GpuPairInfo));
+      impl->flushBuf(impl->buf_pair_infos);
 
-    if (!impl->beginCmd()) {
+      if (!impl->beginCmd()) return false;
+      vkCmdBindPipeline(impl->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      vkCmdBindDescriptorSets(impl->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                              0, 1, &ds, 0, nullptr);
+
+      const MnnPush pc{
+          static_cast<uint32_t>(n),
+          static_cast<uint32_t>(max_matches_per_pair),
+          min_dot,
+          ratio2,
+      };
+      vkCmdPushConstants(impl->cmd_buf, pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0, sizeof(pc), &pc);
+      vkCmdDispatch(impl->cmd_buf, static_cast<uint32_t>(n), 1u, 1u);
+
+      auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vkCmdPipelineBarrier(impl->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+      if (!impl->submitAndWait()) return false;
+      impl->invalidateBuf(impl->buf_match_out);
+      impl->invalidateBuf(impl->buf_count_out);
+
+      for (size_t k = 0; k < n; ++k) {
+        const uint32_t cnt = std::min(count_src[k], static_cast<uint32_t>(max_matches_per_pair));
+        if (cnt == 0u) continue;
+        const int32_t* src = match_src + k * static_cast<size_t>(max_matches_per_pair) * 2u;
+        const size_t out_idx = orig_indices ? orig_indices[p0 + k] : (p0 + k);
+        auto& dst = out_pair_matches[out_idx];
+        dst.resize(static_cast<size_t>(cnt) * 2u);
+        std::memcpy(dst.data(), src, static_cast<size_t>(cnt) * 2u * sizeof(int32_t));
+      }
+    }
+    return true;
+  };
+
+  if (single_pass_whole_map) {
+    // Fast path: whole map fits in one SSBO — upload all descriptors once.
+    convertFloatToHalfArray(all_descs, static_cast<uint16_t*>(impl->buf_descs.mapped),
+                            static_cast<size_t>(total_descs) * static_cast<size_t>(desc_dim));
+    impl->flushBuf(impl->buf_descs);
+
+    std::vector<GpuPairInfo> all_pair_infos(pairs.size());
+    for (size_t p = 0; p < pairs.size(); ++p) {
+      const int ka = pairs[p].first;
+      const int kb = pairs[p].second;
+      all_pair_infos[p] = {
+          static_cast<uint32_t>(kf_desc_offsets[ka]),
+          static_cast<uint32_t>(kf_desc_counts[ka]),
+          static_cast<uint32_t>(kf_desc_offsets[kb]),
+          static_cast<uint32_t>(kf_desc_counts[kb]),
+      };
+    }
+    if (!dispatchPairsSlice(all_pair_infos.data(), nullptr, all_pair_infos.size())) {
       trimBuffers();
       return false;
     }
-    vkCmdBindPipeline(impl->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    vkCmdBindDescriptorSets(impl->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
-                            0, 1, &ds, 0, nullptr);
+  } else {
+    // Auto-chunked path: upload each batch's compact KF descriptor subset into buf_descs and match.
+    auto* dst_half = static_cast<uint16_t*>(impl->buf_descs.mapped);
+    std::vector<GpuPairInfo> batch_pinfos;
+    std::vector<size_t> batch_orig_idx;
+    for (const auto& b : desc_batches) {
+      for (size_t i = 0; i < b.kf_ids.size(); ++i) {
+        const int kf = b.kf_ids[i];
+        const int cnt = kf_desc_counts[kf];
+        if (cnt <= 0) continue;
+        const size_t src_floats = static_cast<size_t>(kf_desc_offsets[kf]) * static_cast<size_t>(desc_dim);
+        const size_t dst_halves = static_cast<size_t>(b.kf_local_offsets[i]) * static_cast<size_t>(desc_dim);
+        convertFloatToHalfArray(all_descs + src_floats, dst_half + dst_halves,
+                                static_cast<size_t>(cnt) * static_cast<size_t>(desc_dim));
+      }
+      impl->flushBuf(impl->buf_descs);
 
-    const MnnPush pc{
-        static_cast<uint32_t>(n),
-        static_cast<uint32_t>(max_matches_per_pair),
-        min_dot,
-        ratio2,
-    };
-    vkCmdPushConstants(impl->cmd_buf, pl, VK_SHADER_STAGE_COMPUTE_BIT,
-                       0, sizeof(pc), &pc);
-    vkCmdDispatch(impl->cmd_buf, static_cast<uint32_t>(n), 1u, 1u);
-
-    auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(impl->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
-    if (!impl->submitAndWait()) {
-      trimBuffers();
-      return false;
-    }
-    impl->invalidateBuf(impl->buf_match_out);
-    impl->invalidateBuf(impl->buf_count_out);
-
-    for (size_t k = 0; k < n; ++k) {
-      const uint32_t cnt = std::min(count_src[k], static_cast<uint32_t>(max_matches_per_pair));
-      if (cnt == 0u) continue;
-      const int32_t* src = match_src + k * static_cast<size_t>(max_matches_per_pair) * 2u;
-      auto& dst = out_pair_matches[p0 + k];
-      dst.resize(static_cast<size_t>(cnt) * 2u);
-      std::memcpy(dst.data(), src, static_cast<size_t>(cnt) * 2u * sizeof(int32_t));
+      batch_pinfos.resize(b.pairs.size());
+      batch_orig_idx.resize(b.pairs.size());
+      for (size_t i = 0; i < b.pairs.size(); ++i) {
+        batch_pinfos[i] = {b.pairs[i].offA, b.pairs[i].cntA, b.pairs[i].offB, b.pairs[i].cntB};
+        batch_orig_idx[i] = b.pairs[i].orig_pair_idx;
+      }
+      if (!dispatchPairsSlice(batch_pinfos.data(), batch_orig_idx.data(), batch_pinfos.size())) {
+        trimBuffers();
+        return false;
+      }
     }
   }
 
@@ -3026,6 +3195,331 @@ bool VkComputeHub::alignZnccBatch(
   }
 
   trimBuffers();
+  return true;
+}
+
+bool VkComputeHub::isLaserGateAvailable() {
+  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
+  impl_->ensureInitializedLocked();
+  return impl_->uw_gate_ready || impl_->laser_ridge_ready;
+}
+
+bool VkComputeHub::runUwPlaneGatePhase1(
+    const UwPlaneGateConfig& cfg,
+    const std::function<bool(uint8_t* dstY, uint8_t* dstU, uint8_t* dstV)>& fillYuv,
+    const std::vector<UwRayJob>& jobs,
+    std::vector<UwRayResult>& out_results) {
+  if (jobs.empty() || !fillYuv || cfg.uwYLen <= 0 || cfg.uwULen <= 0 || cfg.uwVLen <= 0) {
+    return false;
+  }
+  // Yield briefly if a 60 Hz VIO pyramid build is waiting on the GPU mutex.
+  for (int spin = 0; spin < 4 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+    std::this_thread::sleep_for(std::chrono::microseconds(150));
+  }
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
+  if (!lock.owns_lock()) return false;
+  impl_->ensureInitializedLocked();
+  if (!impl_->uw_gate_ready) return false;
+
+  const uint32_t rawCount = static_cast<uint32_t>(jobs.size());
+  if (rawCount > impl_->limits.maxComputeWorkGroupCount[0]) return false;
+
+  const size_t yBytes = (static_cast<size_t>(cfg.uwYLen) + 3u) & ~size_t(3u);
+  const size_t uBytes = (static_cast<size_t>(cfg.uwULen) + 3u) & ~size_t(3u);
+  const size_t vBytes = (static_cast<size_t>(cfg.uwVLen) + 3u) & ~size_t(3u);
+  const size_t jobBytes = static_cast<size_t>(rawCount) * sizeof(UwRayJob);
+  const size_t resBytes = static_cast<size_t>(rawCount) * sizeof(UwRayResult);
+
+  if (!impl_->ensureBuf(impl_->buf_uw_y, std::max<size_t>(256u, yBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_uw_u, std::max<size_t>(256u, uBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_uw_v, std::max<size_t>(256u, vBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_uw_jobs, std::max<size_t>(256u, jobBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_uw_res, std::max<size_t>(256u, resBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    return false;
+  }
+
+  auto* dstY = static_cast<uint8_t*>(impl_->buf_uw_y.mapped);
+  auto* dstU = static_cast<uint8_t*>(impl_->buf_uw_u.mapped);
+  auto* dstV = static_cast<uint8_t*>(impl_->buf_uw_v.mapped);
+  if (!fillYuv(dstY, dstU, dstV)) return false;
+  // Zero trailing alignment pad bytes so uint loads at the end are deterministic.
+  for (size_t k = static_cast<size_t>(cfg.uwYLen); k < yBytes; ++k) dstY[k] = 0u;
+  for (size_t k = static_cast<size_t>(cfg.uwULen); k < uBytes; ++k) dstU[k] = 0u;
+  for (size_t k = static_cast<size_t>(cfg.uwVLen); k < vBytes; ++k) dstV[k] = 0u;
+
+  std::memcpy(impl_->buf_uw_jobs.mapped, jobs.data(), jobBytes);
+  impl_->flushBuf(impl_->buf_uw_y);
+  impl_->flushBuf(impl_->buf_uw_u);
+  impl_->flushBuf(impl_->buf_uw_v);
+  impl_->flushBuf(impl_->buf_uw_jobs);
+
+  const GpuBuf* bufs[5] = {
+      &impl_->buf_uw_y,
+      &impl_->buf_uw_u,
+      &impl_->buf_uw_v,
+      &impl_->buf_uw_jobs,
+      &impl_->buf_uw_res,
+  };
+  bool dirty = false;
+  for (int i = 0; i < 5; ++i) {
+    if (impl_->bound_uw_gen[i] != bufs[i]->gen) {
+      dirty = true;
+      break;
+    }
+  }
+  if (dirty) {
+    VkDescriptorBufferInfo binfos[5];
+    VkWriteDescriptorSet writes[5];
+    for (uint32_t i = 0; i < 5u; ++i) {
+      binfos[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
+      writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[i].dstSet = impl_->uw_gate_ds;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &binfos[i];
+      impl_->bound_uw_gen[i] = bufs[i]->gen;
+    }
+    vkUpdateDescriptorSets(impl_->device, 5u, writes, 0, nullptr);
+  }
+
+  if (!impl_->beginCmd()) return false;
+  const int64_t t_gpu0 = Impl::steadyNowNs();
+  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pl,
+                          0, 1, &impl_->uw_gate_ds, 0, nullptr);
+
+  const UwPlaneGatePush pc{
+      rawCount,
+      cfg.uwW,
+      cfg.uwH,
+      cfg.yRowBase,
+      cfg.uwYStride,
+      cfg.uwYLen,
+      cfg.uvRowBase,
+      cfg.uwUvStride,
+      cfg.uwUvPixStride,
+      cfg.uwULen,
+      cfg.uwVLen,
+      cfg.mode,
+      cfg.searchHalf,
+      cfg.sh1,
+      cfg.sh2,
+      cfg.smR,
+      cfg.stepChk,
+      cfg.perpStep1,
+      cfg.mergeSep,
+      cfg.earlyExitCap,
+      cfg.uwScale,
+      0u,
+  };
+  vkCmdPushConstants(impl_->cmd_buf, impl_->uw_gate_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0, sizeof(pc), &pc);
+  vkCmdDispatch(impl_->cmd_buf, rawCount, 1u, 1u);
+
+  auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+  if (!impl_->submitAndWait()) return false;
+  impl_->invalidateBuf(impl_->buf_uw_res);
+
+  out_results.resize(rawCount);
+  std::memcpy(out_results.data(), impl_->buf_uw_res.mapped, resBytes);
+  const double gpu_ms = static_cast<double>(Impl::steadyNowNs() - t_gpu0) * 1e-6;
+  impl_->uw_gate_gpu_frames++;
+  impl_->uw_gate_gpu_ms_sum += gpu_ms;
+  if (impl_->uw_gate_gpu_frames == 1u || (impl_->uw_gate_gpu_frames % 120u) == 0u) {
+    const double denom = (impl_->uw_gate_gpu_frames == 1u) ? 1.0 : 120.0;
+    VKHUB_LOGI("GpuUwGate frames=%llu pts=%u band=%d..%d gpu=%.2fms",
+               static_cast<unsigned long long>(impl_->uw_gate_gpu_frames),
+               rawCount, cfg.yRowBase, cfg.yRowBase + (cfg.uwYLen / std::max(1, cfg.uwYStride)),
+               impl_->uw_gate_gpu_ms_sum / denom);
+    impl_->uw_gate_gpu_ms_sum = 0.0;
+  }
+  return true;
+}
+
+bool VkComputeHub::classifyLaserRidgePoints(
+    const LaserRidgeConfig& cfg,
+    const uint8_t* srcYPtr,
+    const std::function<bool(uint8_t* dstY, uint8_t* dstU, uint8_t* dstV)>& fillYuv,
+    const std::vector<LaserRidgePointIn>& pts,
+    std::vector<int8_t>& out_codes) {
+  if (pts.empty() || !fillYuv || cfg.yBandLen <= 0 || cfg.uvBandLen <= 0) {
+    return false;
+  }
+  for (int spin = 0; spin < 4 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
+    std::this_thread::sleep_for(std::chrono::microseconds(150));
+  }
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
+  if (!lock.owns_lock()) return false;
+  impl_->ensureInitializedLocked();
+  if (!impl_->laser_ridge_ready) return false;
+
+  const uint32_t count = static_cast<uint32_t>(pts.size());
+  const size_t yBytes = (static_cast<size_t>(cfg.yBandLen) + 3u) & ~size_t(3u);
+  const size_t uvBytes = (static_cast<size_t>(cfg.uvBandLen) + 3u) & ~size_t(3u);
+  const size_t ptBytes = static_cast<size_t>(count) * sizeof(LaserRidgePointIn);
+  const size_t codeBytes = static_cast<size_t>(count) * sizeof(int32_t);
+
+  // Allocate Wide Y/U/V staging with MemKind::Readback (DEVICE_LOCAL | HOST_COHERENT | HOST_CACHED
+  // on Adreno 740) so GPU reads at full speed AND DiodeRayV3 on CPU can zero-copy borrow it cached!
+  impl_->cached_wide_valid = false;
+  if (!impl_->ensureBuf(impl_->buf_wide_y, std::max<size_t>(256u, yBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
+      !impl_->ensureBuf(impl_->buf_wide_u, std::max<size_t>(256u, uvBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
+      !impl_->ensureBuf(impl_->buf_wide_v, std::max<size_t>(256u, uvBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
+      !impl_->ensureBuf(impl_->buf_ridge_pts, std::max<size_t>(256u, ptBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(impl_->buf_ridge_codes, std::max<size_t>(256u, codeBytes),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    return false;
+  }
+
+  auto* dstY = static_cast<uint8_t*>(impl_->buf_wide_y.mapped);
+  auto* dstU = static_cast<uint8_t*>(impl_->buf_wide_u.mapped);
+  auto* dstV = static_cast<uint8_t*>(impl_->buf_wide_v.mapped);
+  if (!fillYuv(dstY, dstU, dstV)) return false;
+  for (size_t k = static_cast<size_t>(cfg.yBandLen); k < yBytes; ++k) dstY[k] = 0u;
+  for (size_t k = static_cast<size_t>(cfg.uvBandLen); k < uvBytes; ++k) {
+    dstU[k] = 0u;
+    dstV[k] = 0u;
+  }
+
+  std::memcpy(impl_->buf_ridge_pts.mapped, pts.data(), ptBytes);
+  impl_->flushBuf(impl_->buf_wide_y);
+  impl_->flushBuf(impl_->buf_wide_u);
+  impl_->flushBuf(impl_->buf_wide_v);
+  impl_->flushBuf(impl_->buf_ridge_pts);
+
+  // Record cached Wide YUV band metadata for instant DiodeRayV3 reuse on the exact same frame.
+  impl_->cached_wide_src_y = srcYPtr;
+  impl_->cached_wide_band = CachedWideYuvBand{
+      dstY, dstU, dstV,
+      cfg.yRowBase, cfg.yRowHi, cfg.yBandLen,
+      cfg.uvRowBase, cfg.uvRowHi, cfg.uvBandLen,
+      cfg.width, cfg.height, cfg.yStride, cfg.uvStride, cfg.uvPixStride,
+  };
+  impl_->cached_wide_valid = (srcYPtr != nullptr);
+
+  const GpuBuf* bufs[5] = {
+      &impl_->buf_wide_y,
+      &impl_->buf_wide_u,
+      &impl_->buf_wide_v,
+      &impl_->buf_ridge_pts,
+      &impl_->buf_ridge_codes,
+  };
+  bool dirty = false;
+  for (int i = 0; i < 5; ++i) {
+    if (impl_->bound_ridge_gen[i] != bufs[i]->gen) {
+      dirty = true;
+      break;
+    }
+  }
+  if (dirty) {
+    VkDescriptorBufferInfo binfos[5];
+    VkWriteDescriptorSet writes[5];
+    for (uint32_t i = 0; i < 5u; ++i) {
+      binfos[i] = {bufs[i]->buf, 0, VK_WHOLE_SIZE};
+      writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+      writes[i].dstSet = impl_->laser_ridge_ds;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &binfos[i];
+      impl_->bound_ridge_gen[i] = bufs[i]->gen;
+    }
+    vkUpdateDescriptorSets(impl_->device, 5u, writes, 0, nullptr);
+  }
+
+  if (!impl_->beginCmd()) return false;
+  const int64_t t_gpu0 = Impl::steadyNowNs();
+  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pl,
+                          0, 1, &impl_->laser_ridge_ds, 0, nullptr);
+
+  const LaserRidgePush pc{
+      count,
+      cfg.width,
+      cfg.height,
+      cfg.yRowBase,
+      cfg.yStride,
+      cfg.yBandLen,
+      cfg.uvRowBase,
+      cfg.uvStride,
+      cfg.uvPixStride,
+      cfg.uvBandLen,
+      cfg.coreOff,
+      cfg.midDist,
+      cfg.shDist,
+      cfg.shOuter,
+      cfg.mode,
+      0u,
+  };
+  vkCmdPushConstants(impl_->cmd_buf, impl_->laser_ridge_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0, sizeof(pc), &pc);
+  const uint32_t wgX = (count + 63u) / 64u;
+  vkCmdDispatch(impl_->cmd_buf, wgX, 1u, 1u);
+
+  auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+  if (!impl_->submitAndWait()) return false;
+  impl_->invalidateBuf(impl_->buf_ridge_codes);
+
+  const auto* src_codes = static_cast<const int32_t*>(impl_->buf_ridge_codes.mapped);
+  out_codes.resize(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    out_codes[i] = static_cast<int8_t>(src_codes[i]);
+  }
+  const double gpu_ms = static_cast<double>(Impl::steadyNowNs() - t_gpu0) * 1e-6;
+  impl_->ridge_gpu_frames++;
+  impl_->ridge_gpu_ms_sum += gpu_ms;
+  if (impl_->ridge_gpu_frames == 1u || (impl_->ridge_gpu_frames % 120u) == 0u) {
+    const double denom = (impl_->ridge_gpu_frames == 1u) ? 1.0 : 120.0;
+    VKHUB_LOGI("GpuLaserRidge frames=%llu pts=%u band=%d..%d gpu=%.2fms",
+               static_cast<unsigned long long>(impl_->ridge_gpu_frames),
+               count, cfg.yRowBase, cfg.yRowHi,
+               impl_->ridge_gpu_ms_sum / denom);
+    impl_->ridge_gpu_ms_sum = 0.0;
+  }
+  return true;
+}
+
+bool VkComputeHub::tryBorrowCachedWideYuvBand(
+    const uint8_t* srcYPtr,
+    int width,
+    int height,
+    int yStride,
+    int uvStride,
+    int uvPixStride,
+    int needYRowLo,
+    int needYRowHi,
+    CachedWideYuvBand& out_band) {
+  if (!srcYPtr) return false;
+  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(1));
+  if (!lock.owns_lock()) return false;
+  if (!impl_->cached_wide_valid || impl_->cached_wide_src_y != srcYPtr) return false;
+  const auto& b = impl_->cached_wide_band;
+  if (!b.y || !b.u || !b.v || b.width != width || b.height != height ||
+      b.yStride != yStride || b.uvStride != uvStride || b.uvPixStride != uvPixStride) {
+    return false;
+  }
+  if (needYRowLo < b.yRowBase || needYRowHi > b.yRowHi) return false;
+  out_band = b;
   return true;
 }
 
