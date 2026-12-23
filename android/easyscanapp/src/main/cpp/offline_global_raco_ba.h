@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -2575,12 +2576,14 @@ private:
   }
 
   static int effectiveMaxBaPoints(const Options& opt) {
+    if (opt.max_ba_points <= 0 || opt.max_points <= 0) return std::numeric_limits<int>::max();
     if (opt.max_ba_points != kMaxBaPoints) return std::max(1, opt.max_ba_points);
     if (opt.max_points != kMaxBaPoints) return std::max(1, opt.max_points);
     return kMaxBaPoints;
   }
 
   static int effectiveMaxWideBaPoints(const Options& opt) {
+    if (opt.max_wide_ba_points <= 0) return std::numeric_limits<int>::max();
     return std::max(0, opt.max_wide_ba_points);
   }
 
@@ -2782,13 +2785,13 @@ private:
 
   static std::vector<int> selectKeyframes(const std::vector<Keyframe>& kfs, int max_kfs) {
     const int N = (int)kfs.size();
-    const int cap = std::max(6, max_kfs);
-    if (N <= cap) {
-      // Keep ALL keyframes when total KFs <= opt.max_kfs (never drop fixed/prescan anchors!).
+    if (max_kfs <= 0 || N <= std::max(6, max_kfs)) {
+      // `max_kfs <= 0` = UNLIMITED: optimize 100% of captured keyframes with zero subsampling.
       std::vector<int> all((size_t)N);
       std::iota(all.begin(), all.end(), 0);
       return all;
     }
+    const int cap = std::max(6, max_kfs);
     std::vector<uint8_t> keep((size_t)N, 0);
     keep[0] = 1;
     keep[N - 1] = 1;
@@ -2913,8 +2916,9 @@ private:
     for (int i = 0; i < M; ++i) {
       std::vector<CandPair> row;
       for (int j = i + 4; j < M; ++j) {
-        const double dist = (kfs[j]->p_CinW_init - kfs[i]->p_CinW_init).norm();
         const double dot = look[i].dot(look[j]);
+        if (dot < 0.25) continue;
+        const double dist = (kfs[j]->p_CinW_init - kfs[i]->p_CinW_init).norm();
         double gsim = 0.0;
         if (!kfs[i]->global_desc_vec.empty() &&
             kfs[i]->global_desc_vec.size() == kfs[j]->global_desc_vec.size()) {
@@ -2949,16 +2953,26 @@ private:
     std::sort(loops.begin(), loops.end(),
               [](const CandPair& x, const CandPair& y) { return x.score > y.score; });
 
-    // Always keep sequential links (prioritizing step 1, then 2, then 3) + top loop pairs within cap.
-    std::vector<CandPair> out;
-    out.reserve((size_t)std::min(max_pairs, (int)(seq.size() + loops.size())));
-    const int loop_budget = std::min((int)loops.size(), std::max(40, max_pairs / 2));
-    const int seq_budget = std::max(M - 1, max_pairs - loop_budget);
     std::sort(seq.begin(), seq.end(),
               [](const CandPair& x, const CandPair& y) {
                 if (x.score != y.score) return x.score > y.score;
                 return x.a < y.a;
               });
+
+    if (max_pairs <= 0) {
+      // `max_pairs <= 0` = UNLIMITED: keep all sequential (k+1..k+3) + all top-6 loop pairs per KF.
+      std::vector<CandPair> out;
+      out.reserve(seq.size() + loops.size());
+      out.insert(out.end(), seq.begin(), seq.end());
+      out.insert(out.end(), loops.begin(), loops.end());
+      return out;
+    }
+
+    // Always keep sequential links (prioritizing step 1, then 2, then 3) + top loop pairs within cap.
+    std::vector<CandPair> out;
+    out.reserve((size_t)std::min(max_pairs, (int)(seq.size() + loops.size())));
+    const int loop_budget = std::min((int)loops.size(), std::max(40, max_pairs / 2));
+    const int seq_budget = std::max(M - 1, max_pairs - loop_budget);
     for (int i = 0; i < (int)seq.size() && (int)out.size() < seq_budget; ++i) out.push_back(seq[i]);
     for (int i = 0; i < loop_budget && (int)out.size() < max_pairs; ++i) out.push_back(loops[i]);
     return out;

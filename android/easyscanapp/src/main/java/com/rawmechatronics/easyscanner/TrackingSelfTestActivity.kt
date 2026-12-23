@@ -1184,7 +1184,8 @@ class TrackingSelfTestActivity : Activity() {
         val v = synchronized(vioLock) { vio }
         val vioSnap = if (v?.stereoVioCamera != null && uw != null) uw else wide
 
-        // Update LighterGlue + PoseLib match pairs from VioRunner's latest XFeat or RaCo packet when viewing LG.
+        // Update LighterGlue + PoseLib match pairs from VioRunner's latest XFeat or RaCo packet when viewing LG,
+        // or read live C++ LighterGlue pair count & latency directly from VioRunner in STEREO / DEPTH views.
         if (viewMode == ViewMode.LG && v != null && NativeLib.nativeVioLightGlueReady()) {
             val feat = v.lastFeaturePacked
             val covs = v.lastFeatureCovs
@@ -1261,6 +1262,9 @@ class TrackingSelfTestActivity : Activity() {
                     prevLgCovs = covs
                 }
             }
+        } else if (v != null) {
+            lgPairs = v.lastLgMatches
+            lgMs = v.lastLgMs
         }
 
         val auto = ((sensorOrientation - displayRotation + 360) % 360 + 360) % 360

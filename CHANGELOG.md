@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.53] - 2026-12-23
+
+### Added
+- **100%-GPU Vulkan 1.0 Sub-Pixel Normal-Steger Laser Pipeline (`laser_pass1.comp`, `laser_row_peaks.comp`, `laser_col_peaks.comp`, `laser_col_sat_apply.comp`, `laser_steger_1d.comp`, `gpu_laser.rs`, `laser.rs`, `engine.rs`)**:
+  - Moved live laser peak extraction, blooming saturated-core recovery, calibrated epipolar plane corridor clipping, and 1D normal-Steger sub-pixel centroiding (`~0.03–0.05 px`) 100% onto Vulkan 1.0 compute shaders with zero CPU Rayon laser worker wakeups when GPU offload is active, while preserving all reflection-rejection defenses (6-peak narrow-ridge, Viterbi DP continuity, 2D `+`/`T` cross-glare guard, and Stereo UW `uwGate`).
+- **60 Hz Pure-NPU `XFeat + LighterGlue` Live Tracking + Zero-Copy `1920×1440` Sub-Pixel Refinement (`VioRunner.kt`, `sp_tflite.cpp`, `supervins_frontend.cpp`, `vk_compute_hub.cpp`, `vio_jni.cpp`)**:
+  - Runs Hexagon HTP `XFeat + LighterGlue` + `PoseLib` on every live VIO / laser capture frame (`0` interleaved KLT frames; `RaCo` kept exclusively for Board-Free Laser Calibration and Post-Scan Global BA), with 1-to-1 track-prior hysteresis (`age >= 2`) + primary-only `age == 1` tie-breaking, rolling-shutter-safe 480 Hz IMU rigid static-scene gating, and 1-level `8`-iter forward-backward `1920×1440` PyrLK + `11×11` `cornerSubPix` refinement directly on the zero-copy Vulkan `stereo0` pyramid (`CERES_MAX_FEATURES = 180`).
+- **Unlimited VIO Keyframes, Adjustable Capture Spacing & Knot-Reduced `O(M)` 6-DoF Loop Closure (`vio_loop_closure.h`, `offline_global_raco_ba.h`, `AppSettings.kt`, `SettingsActivity.kt`, `MainActivity.kt`, `VioMemoryOverlay.kt`, `VioKfSpacingTest.kt`, `vio_loop_6dof_test.cpp`)**:
+  - Removed all artificial keyframe caps across live loop closure and offline Global BA, added user-adjustable keyframe density presets (`Auto Laser` `10 mm / 2.5°`, `Super-Tight` `4 mm / 1.0°`, `Tight`, `Normal`, `Custom`) plus an on-screen **`KF`** pill (`tap` = Super-Tight toggle, `long-press` = live tuner), tightened saved 3D map anchor deduplication to `6.25 mm` voxels (`up to 6,000` overlay points), and added physical-travel loop candidate diversity + knot-reduced `O(M)` 6-DoF pose-graph optimization (`2,000`-KF orbit solves in `< 3 ms`).
+- **Thermal-Headroom No-Prime Core Partitioning & Adaptive Ceres Cap (`cpu_topology.h`, `parallel_pyrlk.h`, `optical_flow_pyr_pool.h`, `estimator.cpp`)**:
+  - Parks `PRIME` (`cpu7` Cortex-X3) idle during sustained live scanning to eliminate `95°C` `cpuss` thermal throttling, isolates `vio-vis` + `vio-lk-0` on `BIG_LASER` (`cpu3..4` Cortex-A715) away from `vio-stereo` + `vio-st-match` on `BIG_VIO` (`cpu5..6` Cortex-A710), spans `vio-backend` across `BIG` (`cpu3..6`) with an adaptive live nonlinear iteration cap, and fences Camera2/IMU/NPU helper I/O onto `LITTLE` (`cpu0..2`).
+
+### Fixed
+- **Post-Ceres Live & Saved 3D Landmark Gate Recovery (`vio_jni.cpp`, `VioMemoryOverlay.kt`, `VioRunner.kt`, `MainActivity.kt`, `OverlayView.kt`)**:
+  - Fixed a `~95%` post-Ceres landmark drop where along-ray $Z^2/(fB)$ stereo depth convergence triggered a `4.5–10 mm` 3D Euclidean jump reset (`stable_solves = 1`) and `0.85 m` / `3`-hit stereo caps filtered out valid solved features. Decomposed landmark stability into tight cross-ray lateral screen stability vs physical $Z^2/(fB)$ along-ray depth convergence (keeping strict `≥ 3.5°` parallax for `VioSurfaceLaserCalibrator`), enabled automatic AE release when `Laser OFF` / `Pre-Scan VIO` is active, and lifted the bottom-left `VIO POINTS` card cleanly above the bottom quick-pill bar.
+
 ## [1.6.52] - 2026-12-21
 
 ### Added

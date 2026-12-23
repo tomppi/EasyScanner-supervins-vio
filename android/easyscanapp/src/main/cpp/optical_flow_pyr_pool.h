@@ -939,6 +939,7 @@ class ParallelPyrBuilder {
         if (stop_) break;
         seen_epoch = epoch_;
       }
+      ensureCurrentThreadPinnedPeriodic(vioBigCluster(), tag, -4);
       drainItems();
       if (rem_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         std::lock_guard<std::mutex> dlk(done_mtx_);

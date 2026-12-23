@@ -8,6 +8,14 @@ object SpTflite {
     external fun matmulInit(libDir: String, modelPath: String): Int
     external fun setFeatureCap(cap: Int)
     external fun features(handle: Long, gray: ByteArray): FloatArray?
+    external fun featuresCrop(
+        handle: Long,
+        graySrc: ByteArray,
+        srcStride: Int,
+        srcW: Int,
+        srcH: Int,
+        cropFrac: Float,
+    ): FloatArray?
     external fun detectCandidates(handle: Long, gray: ByteArray, maxCap: Int): FloatArray?
     external fun initDescOnly(handle: Long, libDir: String, modelPath: String): Int
     external fun sampleDescriptorsAt(handle: Long, gray: ByteArray?, kpsXY: FloatArray, count: Int): FloatArray?

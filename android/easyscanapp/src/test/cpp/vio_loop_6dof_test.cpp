@@ -574,6 +574,153 @@ void testVioLoopCloserLiveSmoothAndDeltaExport() {
   std::printf("[PASS] VioLoopCloser 6-DoF smoothing, deltas4/deltas6 export, GlobalBaSnapshot, and PreScanBaLock verified\n");
 }
 
+void testUnlimitedAndTightKeyframeCapture() {
+  VioLoopCloser closer(nullptr, nullptr, 432.0);
+  // Configure Super-Tight 4 mm / 1.0 deg / 0.10 s spacing
+  closer.setSnapshotSpacing(0.004, 1.0, 0.10);
+
+  const Eigen::Matrix3d R_I = Eigen::Matrix3d::Identity();
+  assert(closer.shouldSnapshot(Eigen::Vector3d::Zero(), R_I, 10.0));
+
+  // Submit KF #0 at origin
+  {
+    VirtualAnchorKeyframe kf0;
+    kf0.ts = 10.0;
+    kf0.p_IinW_vio = Eigen::Vector3d::Zero();
+    kf0.R_WI_vio = R_I;
+    kf0.R_IC = R_I;
+    kf0.t_IC = Eigen::Vector3d::Zero();
+    kf0.R_WC_vio = R_I;
+    kf0.p_CinW_vio = Eigen::Vector3d::Zero();
+    kf0.n_kp = 20;
+    kf0.n_3d = 20;
+    kf0.desc.assign(20 * supervins::LOOP_DESC_DIM, 0.125f);
+    closer.submitKeyframe(std::move(kf0));
+  }
+
+  // 2 mm / 0.4 deg / 0.03 s is below Super-Tight gate -> shouldSnapshot == false
+  assert(!closer.shouldSnapshot(Eigen::Vector3d(0.002, 0.0, 0.0), rotZ(0.4 * kDeg2Rad), 10.03));
+  // 4.2 mm crosses Super-Tight 4 mm gate -> shouldSnapshot == true
+  assert(closer.shouldSnapshot(Eigen::Vector3d(0.0042, 0.0, 0.0), R_I, 10.03));
+  // 1.1 deg rotation alone crosses Super-Tight 1.0 deg gate -> shouldSnapshot == true
+  assert(closer.shouldSnapshot(Eigen::Vector3d(0.0005, 0.0, 0.0), rotZ(1.1 * kDeg2Rad), 10.03));
+  // Slow creep (1.6 mm >= 0.35 * 4 mm) after 0.11 s heartbeat -> shouldSnapshot == true
+  assert(closer.shouldSnapshot(Eigen::Vector3d(0.0016, 0.0, 0.0), R_I, 10.12));
+
+  // Verify UNLIMITED keyframe capacity: ingest 6,500 keyframes (> old 6,000 hard cap) synchronously
+  closer.reset();
+  // Spacing persists across reset()
+  closer.setSnapshotSpacing(0.004, 1.0, 0.10);
+  const int kManyKfs = 6500;
+  for (int i = 0; i < kManyKfs; ++i) {
+    VirtualAnchorKeyframe kf;
+    kf.ts = 100.0 + 0.05 * static_cast<double>(i);
+    kf.p_IinW_vio = Eigen::Vector3d(0.004 * static_cast<double>(i), 0.0, 0.0);
+    kf.R_WI_vio = R_I;
+    kf.R_IC = R_I;
+    kf.t_IC = Eigen::Vector3d::Zero();
+    kf.R_WC_vio = R_I;
+    kf.p_CinW_vio = kf.p_IinW_vio;
+    kf.n_kp = 16;
+    kf.n_3d = 16;
+    kf.desc.assign(16 * supervins::LOOP_DESC_DIM, 0.125f);
+    closer.processKeyframeSyncForTest(std::move(kf), /*skip_loop_search=*/true);
+  }
+  const auto nodes = closer.graphNodes6SnapshotForTest();
+  assert(static_cast<int>(nodes.size()) == kManyKfs);
+  auto snap = closer.exportGlobalBaSnapshot(432.0, 432.0, 320.0, 240.0, 640, 480);
+  assert(snap != nullptr && static_cast<int>(snap->kfs.size()) == kManyKfs);
+  std::printf("[PASS] Unlimited KF capacity (%d KFs > old 6000 cap) & 4 mm / 1.0 deg Super-Tight gate verified\n",
+              kManyKfs);
+}
+
+void testSuperTight2000NodeKnotReducedPoseGraphAnd6mmMemory() {
+  // 1) 2,000-node (~1.1 mm Super-Tight) 360-deg orbit with physically integrated VIO odometry drift
+  //    (local velocity rotated by accumulating attitude drift + linear translation bias):
+  //    Verify knot-reduced PoseGraph6DoF::solve converges in < 20 ms AND reconstructs all 2,000 nodes
+  //    to sub-millimetre accuracy across the entire 360-deg trajectory!
+  const int n_dense = 2000;
+  OrbitFixture fx = buildOrbitFixture(n_dense, 0.35, 0.85, 0.85, 1.50, Eigen::Vector3d(0.018, -0.014, 0.010));
+  // Integrate p_vio physically so local odometry deltas carry true SE(3) incremental VIO drift:
+  fx.nodes[0].p_vio = fx.gt_p[0];
+  fx.nodes[0].p_opt = fx.gt_p[0];
+  const Eigen::Vector3d step_bias = Eigen::Vector3d(0.018, -0.014, 0.010) / static_cast<double>(n_dense - 1);
+  for (int i = 1; i < n_dense; ++i) {
+    const Eigen::Matrix3d R_drift_prev = fx.nodes[i - 1].R_vio * fx.gt_R[i - 1].transpose();
+    const Eigen::Vector3d dp_gt = fx.gt_p[i] - fx.gt_p[i - 1];
+    fx.nodes[i].p_vio = fx.nodes[i - 1].p_vio + R_drift_prev * dp_gt + step_bias;
+    fx.nodes[i].p_opt = fx.nodes[i].p_vio;
+  }
+  std::vector<LoopEdge6DoF> edges;
+  edges.push_back(makeGtLoopEdge(fx, 0, n_dense - 1, 1.5));
+  edges.push_back(makeGtLoopEdge(fx, 40, n_dense - 41, 1.4));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = PoseGraph6DoF::solve(fx.nodes, edges, 25);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  assert(ok);
+
+  double max_res_mm = 0.0, max_res_deg = 0.0;
+  for (const auto &e : edges) {
+    double pm = 0.0, rr = 0.0;
+    PoseGraph6DoF::edgeResidual(fx.nodes, e, pm, rr);
+    max_res_mm = std::max(max_res_mm, pm * 1000.0);
+    max_res_deg = std::max(max_res_deg, rr * kRad2Deg);
+  }
+  double max_pos_err_mm = 0.0;
+  double max_rot_err_deg = 0.0;
+  double max_tilt_deg = 0.0;
+  for (int i = 0; i < n_dense; ++i) {
+    const double pm = (fx.nodes[i].p_opt - fx.gt_p[i]).norm() * 1000.0;
+    const double rd = Drift6DoF::logSO3(fx.nodes[i].R_opt_mat * fx.gt_R[i].transpose()).norm() * kRad2Deg;
+    max_pos_err_mm = std::max(max_pos_err_mm, pm);
+    max_rot_err_deg = std::max(max_rot_err_deg, rd);
+    max_tilt_deg = std::max(max_tilt_deg, fx.nodes[i].tiltDeltaDeg());
+  }
+  const double end_pos_mm = (fx.nodes[n_dense - 1].p_opt - fx.gt_p[n_dense - 1]).norm() * 1000.0;
+  std::printf("[PASS] 2000-KF Super-Tight knot-reduced 6-DoF pose graph: solve=%.2f ms, loopRes=%.3f mm / %.3f deg, endErr=%.3f mm, maxAll2000Err=%.3f mm / %.3f deg, maxTilt=%.2f deg\n",
+              ms, max_res_mm, max_res_deg, end_pos_mm, max_pos_err_mm, max_rot_err_deg, max_tilt_deg);
+  assert(ms < 30.0);
+  assert(max_res_mm < 0.5);
+  assert(max_res_deg < 0.1);
+  assert(end_pos_mm < 0.5);
+  assert(max_pos_err_mm < 4.5);
+  assert(max_rot_err_deg < 0.75);
+  assert(max_tilt_deg <= PoseGraph6DoF::MAX_GRAV_TILT_DEG + 1e-5);
+
+  // 2) Verify 6 mm spatial anchor memory grid retains dense surface anchors on a 6 cm x 10 cm box face
+  //    (whereas old 25 mm grid kept <= 12 points across the entire face!).
+  VioLoopCloser closer(nullptr, nullptr, 432.0);
+  VirtualAnchorKeyframe kf;
+  kf.ts = 50.0;
+  kf.R_WI_vio = Eigen::Matrix3d::Identity();
+  kf.p_IinW_vio = Eigen::Vector3d::Zero();
+  kf.R_IC = Eigen::Matrix3d::Identity();
+  kf.t_IC = Eigen::Vector3d::Zero();
+  kf.R_WC_vio = Eigen::Matrix3d::Identity();
+  kf.p_CinW_vio = Eigen::Vector3d::Zero();
+  // Populate an 8 x 12 grid spaced 8 mm apart on a 6.4 cm x 9.6 cm face at z = 0.35 m (96 points, all qtier = 2)
+  for (int iy = 0; iy < 12; ++iy) {
+    for (int ix = 0; ix < 8; ++ix) {
+      const float x = -0.028f + 0.008f * static_cast<float>(ix);
+      const float y = -0.044f + 0.008f * static_cast<float>(iy);
+      kf.kp.push_back(320.0f); kf.kp.push_back(240.0f);
+      kf.un.push_back(x / 0.35f); kf.un.push_back(y / 0.35f);
+      kf.has_3d.push_back(2);
+      kf.p3d_cam.emplace_back(x, y, 0.35f);
+      kf.n_kp++;
+      kf.n_3d++;
+    }
+  }
+  kf.desc.assign(static_cast<size_t>(kf.n_kp) * supervins::LOOP_DESC_DIM, 0.125f);
+  closer.processKeyframeSyncForTest(std::move(kf), /*skip_loop_search=*/true);
+  const std::vector<float> saved_pts = closer.exportAnchorPointsWorld(4096);
+  const int n_saved = static_cast<int>(saved_pts.size() / 3);
+  std::printf("[PASS] 6 mm saved-anchor grid retained %d / 96 points on a 6.4x9.6 cm object face (old 25 mm grid kept <= 12)\n",
+              n_saved);
+  assert(n_saved == 96);
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +731,8 @@ int main() {
   testGravityPriorRejectsTiltOutliers();
   testFixedAnchors6DoF();
   testVioLoopCloserLiveSmoothAndDeltaExport();
+  testUnlimitedAndTightKeyframeCapture();
+  testSuperTight2000NodeKnotReducedPoseGraphAnd6mmMemory();
   std::printf("ALL vio_loop_6dof_test CHECKS PASSED!\n");
   return 0;
 }

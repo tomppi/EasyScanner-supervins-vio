@@ -180,11 +180,15 @@ public:
   int lastTotalCount() const { return last_total_; }
   int lastObjCount() const { return last_obj_count_; }
   int lastDemoted3DCount() const { return last_demoted_3d_; }
+  int lastLgMatches() const { return last_lg_matches_; }
+  double lastLgMs() const { return last_lg_ms_; }
   const std::vector<int> &prevIds() const { return prev_ids_; }
   const std::vector<int> &prevAge() const { return prev_age_; }
   const std::vector<cv::Point2f> &prevKp() const { return prev_kp_; }
+  const std::vector<Eigen::Vector2d> &prevUn() const { return prev_un_; }
   const std::vector<std::vector<float>> &prevDesc() const { return prev_desc_; }
   const std::vector<Eigen::Vector3f> &prevCov() const { return prev_cov_; }
+  const CameraModel &currentCamera() const { return cam_; }
 
 private:
   float historicalInlierRate() const {
@@ -232,6 +236,8 @@ private:
   int last_total_ = 0;
   int last_obj_count_ = 0;
   int last_demoted_3d_ = 0;
+  int last_lg_matches_ = 0;
+  double last_lg_ms_ = 0.0;
 
   std::vector<cv::Point2f> prev_kp_;
   std::vector<Eigen::Vector2d> prev_un_;

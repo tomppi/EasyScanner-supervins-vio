@@ -517,6 +517,7 @@ class VioRunnerCadenceTest {
                 candidateTsSec = ts,
                 nearLoopSnapshot = false,
                 kltSinceLastNpu = kltStreak,
+                detectorMode = VioDetectorMode.RACO_COV,
             )
             return if (useKlt) {
                 kltFrames++
@@ -584,6 +585,7 @@ class VioRunnerCadenceTest {
                     candidateTsSec = ts,
                     nearLoopSnapshot = false,
                     kltSinceLastNpu = fKltStreak,
+                    detectorMode = VioDetectorMode.RACO_COV,
                 )
                 return if (useKlt) {
                     fKlt++
@@ -622,20 +624,22 @@ class VioRunnerCadenceTest {
             assertTrue("Expected ~2 KLT frames per NPU cycle ($fNpu NPU vs $fKlt KLT)", kotlin.math.abs(fNpu * 2 - fKlt) <= 2)
         }
 
-        // Guardrails: cap at 2 KLT frames, >145 ms stale gap, uninitialized, low tracks (<75), near loop KF (allows 1 fast KLT then forces NPU), or 30 Hz mode force NPU:
-        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.050, false, kltSinceLastNpu = 0))
-        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.100, false, kltSinceLastNpu = 1))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.117, false, kltSinceLastNpu = 2))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.160, false, kltSinceLastNpu = 0))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, false, 150, 1.000, 1.0167, false))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 50, 1.000, 1.0167, false))
-        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.0167, true, kltSinceLastNpu = 0))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.067, true, kltSinceLastNpu = 1))
-        // Both 30 Hz and 60 Hz use interleaved KLT + async NPU so 30 Hz locks to 30.0 Hz wall-clock
-        // instead of stalling at 22 Hz on serial HTP+PyrLK; < 24 Hz disables interleaving:
-        assertTrue(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.0333, false))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.240, false))
-        assertFalse(VioRunner.shouldUseInterleavedKltFrame(15, true, 150, 1.000, 1.0333, false))
+        // Guardrails for RaCo calibration mode: cap at 2 KLT frames, >145 ms stale gap, uninitialized, low tracks (<75), near loop KF:
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.050, false, kltSinceLastNpu = 0, detectorMode = VioDetectorMode.RACO_COV))
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.100, false, kltSinceLastNpu = 1, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.117, false, kltSinceLastNpu = 2, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 115, 1.000, 1.160, false, kltSinceLastNpu = 0, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, false, 150, 1.000, 1.0167, false, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 50, 1.000, 1.0167, false, detectorMode = VioDetectorMode.RACO_COV))
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.0167, true, kltSinceLastNpu = 0, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 150, 1.000, 1.067, true, kltSinceLastNpu = 1, detectorMode = VioDetectorMode.RACO_COV))
+        assertTrue(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.0333, false, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 150, 1.000, 1.240, false, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(15, true, 150, 1.000, 1.0333, false, detectorMode = VioDetectorMode.RACO_COV))
+
+        // Live VIO / Laser Capture (default XFEAT, RaCo OFF) NEVER runs interleaved KLT frames:
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(60, true, 180, 1.000, 1.0167, false))
+        assertFalse(VioRunner.shouldUseInterleavedKltFrame(30, true, 180, 1.000, 1.0333, false))
     }
 
     @Test
@@ -677,6 +681,7 @@ class VioRunnerCadenceTest {
                     prevTrackedCount = 135,
                     lastNpuTsSec = lastNpuConsumeTs,
                     candidateTsSec = now,
+                    detectorMode = VioDetectorMode.RACO_COV,
                 )
                 assertTrue("Expected continuous non-blocking async pipeline at tick $k", canAsync)
                 if (VioRunner.shouldLaunchAsyncNpuJob(
@@ -699,20 +704,23 @@ class VioRunnerCadenceTest {
         assertTrue("Expected 180/180 frames (60.0 Hz) in 3.0 s, got $totalFrames", totalFrames == 180)
         assertTrue("Expected ~60 async NPU replenishments (20 Hz), got $asyncNpuConsumed", asyncNpuConsumed in 55..65)
 
-        // Guardrails: < 24 Hz, uninitialized, low tracks (<75), or stale NPU (>145 ms @ 60 Hz / >220 ms @ 30 Hz) disable async pipeline -> sync NPU
-        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.0333))
-        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.200))
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.230))
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(15, true, 140, 1.000, 1.0333))
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, false, 140, 1.000, 1.0167))
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 55, 1.000, 1.0167))
-        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 140, 1.000, 1.160))
+        // Guardrails for RaCo calibration mode:
+        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.0333, detectorMode = VioDetectorMode.RACO_COV))
+        assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.200, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 140, 1.000, 1.230, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(15, true, 140, 1.000, 1.0333, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, false, 140, 1.000, 1.0167, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 55, 1.000, 1.0167, detectorMode = VioDetectorMode.RACO_COV))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 140, 1.000, 1.160, detectorMode = VioDetectorMode.RACO_COV))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(true, false, 1.000, 1.0167))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, true, 1.000, 1.0167))
         assertFalse(VioRunner.shouldLaunchAsyncNpuJob(false, false, 1.0167, 1.0167))
 
-        // 30 Hz wall-clock verification under heavy laser load (52 ms background NPU > 33.3 ms period):
-        // must lock to exact 90/90 frames (30.0 Hz over 3.0 s) via interleaved KLT instead of 22 Hz!
+        // Live VIO / Laser Capture (default XFEAT, RaCo OFF) NEVER pipelines async NPU or KLT:
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(60, true, 180, 1.000, 1.0167))
+        assertFalse(VioRunner.shouldPipelineAsyncNpu(30, true, 180, 1.000, 1.0333))
+
+        // 30 Hz wall-clock verification in RaCo calibration mode under heavy 52 ms NPU load:
         run {
             val tick30 = 1.0 / 30.0
             val minDt30 = VioRunner.minVisualDtForHz(30)
@@ -739,15 +747,14 @@ class VioRunnerCadenceTest {
                     readyTs30 = -1.0
                     lastNpuTs30 = now
                     npu30++
-                    // Immediate relaunch on 30 Hz consumed frame
                     if (VioRunner.shouldLaunchAsyncNpuJob(npuDetTs30 > 0.0, readyTs30 > 0.0, lastLaunch30, now)) {
                         npuDetTs30 = now
                         lastLaunch30 = now
-                        npuBusy30 = now + 0.052 // heavy 52 ms laser-ON NPU duration
+                        npuBusy30 = now + 0.052
                     }
                     visBusy30 = now + 0.0125
                 } else {
-                    assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 135, lastNpuTs30, now))
+                    assertTrue(VioRunner.shouldPipelineAsyncNpu(30, true, 135, lastNpuTs30, now, detectorMode = VioDetectorMode.RACO_COV))
                     if (VioRunner.shouldLaunchAsyncNpuJob(npuDetTs30 > 0.0, readyTs30 > 0.0, lastLaunch30, now)) {
                         npuDetTs30 = now
                         lastLaunch30 = now
@@ -759,6 +766,35 @@ class VioRunnerCadenceTest {
             }
             assertEquals("Expected exact 90/90 frames (30.0 Hz wall-clock over 3.0 s) even under 52 ms NPU load", 90, npu30 + klt30)
             assertTrue("Expected >= 40 async NPU anchor updates in 3.0 s, got $npu30", npu30 >= 40)
+        }
+
+        // Pure 60 Hz NPU XFeat + LighterGlue + PoseLib verification (RaCo OFF, ~9.8 ms/frame):
+        // 180 / 180 frames at 60.0 Hz are synchronous NPU frames with ZERO interleaved KLT frames!
+        run {
+            val tick60 = 1.0 / 60.0
+            val minDt = VioRunner.minVisualDtForHz(60)
+            var lastDisp = -1.0
+            var busy = 0.0
+            var syncNpu60 = 0
+            var klt60 = 0
+            var lastNpu = -1.0
+            for (k in 0 until 180) {
+                val now = k * tick60
+                val due = lastDisp < 0.0 || (now - lastDisp) >= minDt
+                if (!due || now < busy) continue
+                lastDisp = now
+                val useKlt = VioRunner.shouldPipelineAsyncNpu(60, true, 180, lastNpu, now) ||
+                    VioRunner.shouldUseInterleavedKltFrame(60, true, 180, lastNpu, now, false, 0)
+                if (useKlt) {
+                    klt60++
+                } else {
+                    syncNpu60++
+                    lastNpu = now
+                }
+                busy = now + 0.0098 // XFeat (~4.1 ms) + LighterGlue (~5.0 ms) + PoseLib (~0.7 ms)
+            }
+            assertEquals("Expected 180/180 synchronous 60.0 Hz NPU frames over 3.0 s", 180, syncNpu60)
+            assertEquals("Expected ZERO interleaved KLT frames when RaCo is OFF", 0, klt60)
         }
     }
 }

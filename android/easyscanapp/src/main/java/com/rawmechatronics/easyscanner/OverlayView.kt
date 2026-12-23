@@ -1314,9 +1314,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         }
 
         val visMem = objN + bgN
+        val lgN = maxOf(mov.lgMatches, v?.lastLgMatches ?: 0)
         val sLive = "live $actN"
         val sMem = "mem $visMem"
-        val sRel = "re-lock $relN"
+        val sRel = if (relN > 0) "re-lock $relN" else "LG $lgN"
         val legendRowW = if (mov.vioInitialized) {
             3f * (9.5f * dp) + 2f * (10f * dp) +
                 refitLegendSubPaint.measureText(sLive) +
@@ -1329,12 +1330,13 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         val rows = 1 + (if (mov.vioInitialized) 1 else 0) + (if (line2Hint != null) 1 else 0)
         val boxH = padV * 2f + 11f * dp + (rows - 1) * rowGap + 2f * dp
         val left = 12f * dp
+        val baseBottomInset = (if (cleanHudMode) 60f else 12f) * dp
         val avoidBr = avoidBottomRightPx.toFloat()
         val collidesBottomRight = avoidBr > 0f && (left + boxW > width - avoidBr)
         val bottom = if (collidesBottomRight) {
-            (height - avoidBr - 6f * dp).coerceAtLeast(boxH + 8f * dp)
+            (height - maxOf(avoidBr + 6f * dp, baseBottomInset)).coerceAtLeast(boxH + 8f * dp)
         } else {
-            height - 12f * dp
+            (height - baseBottomInset).coerceAtLeast(boxH + 8f * dp)
         }
         memLegendRect.set(left, bottom - boxH, left + boxW, bottom)
         refitLegendBorderPaint.color = accentColor

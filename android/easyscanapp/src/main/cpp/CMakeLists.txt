@@ -228,7 +228,7 @@ add_library(poisson_jni SHARED poisson_jni.cpp)
 target_include_directories(poisson_jni PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(poisson_jni PRIVATE __ANDROID__ NDEBUG)
 target_compile_options(poisson_jni PRIVATE -O3 -std=c++17 -fexceptions -frtti -Wno-unused-parameter -Wno-sign-compare)
-target_link_libraries(poisson_jni log android)
+target_link_libraries(poisson_jni log android dl)
 
 # ---------------- Qualcomm AI Hub CREStereo stereo depth (TFLite + QNN HTP NPU) ----------------
 add_library(crestereotflite SHARED crestereo_tflite.cpp)

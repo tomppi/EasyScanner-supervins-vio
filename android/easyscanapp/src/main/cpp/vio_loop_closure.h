@@ -48,16 +48,13 @@ namespace supervins {
 
 constexpr int LOOP_DESC_DIM = 64;
 constexpr int LOOP_MAX_KF_KP = 200;
-constexpr int LOOP_MAX_KEYFRAMES = 6000;
-// Raised legacy 15x15 UW + sparse 21x21 Wide patch retention cap (no destructive 320-KF halving).
-constexpr int LOOP_MAX_PATCH_KFS = 2000;
 // Dynamic RAM budget bounds for full-res UW (960x720) + Wide (1920x1440) luma storage.
+// Note: Keyframe count, 15x15/21x21 ZNCC patches, and 60 Hz drift logs have NO upper cap so
+// 20+ minute scans retain 100% of captured keyframes without truncation.
 constexpr size_t LOOP_MIN_LUMA_RAM_BUDGET_BYTES = 256ull * 1024ull * 1024ull;
-constexpr size_t LOOP_MAX_LUMA_RAM_BUDGET_BYTES = 2560ull * 1024ull * 1024ull;
-constexpr size_t LOOP_DEFAULT_LUMA_RAM_BUDGET_BYTES = 512ull * 1024ull * 1024ull;
-constexpr size_t LOOP_PENDING_QUEUE_CAP = 64;
+constexpr size_t LOOP_MAX_LUMA_RAM_BUDGET_BYTES = 5632ull * 1024ull * 1024ull;
+constexpr size_t LOOP_DEFAULT_LUMA_RAM_BUDGET_BYTES = 1024ull * 1024ull * 1024ull;
 constexpr size_t LOOP_PENDING_SKIP_SEARCH_DEPTH = 12;
-constexpr size_t LOOP_LIVE_DRIFT_LOG_CAP = 65536;
 
 /// 4-DoF gravity-preserving world alignment transform:
 ///   R_corr = Rz(yaw) * R_raw
@@ -576,19 +573,19 @@ public:
   }
 
   /// Realistic calibrated-IMU yaw-drift ceiling (deg) for a loop closing after [path_len_m] metres
-  /// and [dt_sec] seconds of elapsed time: gyro-bias yaw drift grows with time (~0.045 deg/s) even
-  /// on slow scans, while short-duration Ultrawide PnP yaw hallucinations remain blocked.
+  /// and [dt_sec] seconds of elapsed time: accounts for near-object (25-40 cm) Ultrawide PnP
+  /// lever-arm geometry while real outliers remain gated by 2-hit + 6-DoF trial pose-graph consensus.
   static double maxImpliedYawDeg(double path_len_m, double dt_sec = 0.0) {
-    const double dist_cap = 0.60 + 0.35 * std::max(0.0, path_len_m);
-    const double time_cap = 0.60 + 0.045 * std::max(0.0, dt_sec);
-    return std::clamp(std::max(dist_cap, time_cap), 0.80, 4.0);
+    const double dist_cap = 1.75 + 0.55 * std::max(0.0, path_len_m);
+    const double time_cap = 1.75 + 0.060 * std::max(0.0, dt_sec);
+    return std::clamp(std::max(dist_cap, time_cap), 1.85, 4.8);
   }
 
   /// Realistic calibrated-IMU position-drift ceiling (m) for [path_len_m] metres and [dt_sec] s.
   static double maxImpliedPosErrM(double path_len_m, double dt_sec = 0.0) {
-    const double dist_cap = 0.06 * std::max(0.0, path_len_m) + 0.02;
-    const double time_cap = 0.0005 * std::max(0.0, dt_sec) + 0.02;
-    return std::clamp(std::max(dist_cap, time_cap), 0.04, 0.30);
+    const double dist_cap = 0.075 * std::max(0.0, path_len_m) + 0.045;
+    const double time_cap = 0.0008 * std::max(0.0, dt_sec) + 0.045;
+    return std::clamp(std::max(dist_cap, time_cap), 0.065, 0.35);
   }
 
   /// Implied world-frame 4-DoF drift at [cur_node] predicted by loop edge [edge] anchored on [old_node].
@@ -1090,50 +1087,16 @@ private:
     return true;
   }
 
-public:
-  /// Solve 6-DoF SE(3) sparse pose graph with soft IMU gravity priors, Cauchy IRLS,
-  /// Empirical-Bayes + DCS outlier scaling, and strict divergence / 2.5 deg tilt guards.
-  /// On any failure (non-finite, cost increase, or tilt > 2.5 deg), `nodes` is left untouched.
-  static bool solve(
+  static bool solveCore(
       std::vector<PoseGraphNode6DoF> &nodes,
       const std::vector<LoopEdge6DoF> &loop_edges,
-      int max_iters = 25,
-      double *out_sigma_m = nullptr,
-      double *out_min_dcs = nullptr) {
+      const std::vector<uint8_t> &edge_valid,
+      int valid_loop_count,
+      int fixed_anchor_count,
+      int max_iters,
+      double *out_sigma_m,
+      double *out_min_dcs) {
     const int n = static_cast<int>(nodes.size());
-    if (n < 2) return false;
-    int fixed_anchor_count = 0;
-    for (int i = 0; i < n; ++i) {
-      if (!nodes[i].p_vio.allFinite() || !nodes[i].R_vio.allFinite() ||
-          !nodes[i].p_opt.allFinite() || !nodes[i].R_opt_mat.allFinite()) {
-        return false;
-      }
-      if (nodes[i].is_fixed_anchor) ++fixed_anchor_count;
-    }
-
-    // Screen loop edges for valid indices, finite SE(3), and spherical triangle-inequality
-    // gravity consistency (<= 5.0 deg; any larger tilt cannot satisfy per-node <= 2.5 deg).
-    std::vector<uint8_t> edge_valid(loop_edges.size(), 0u);
-    int valid_loop_count = 0;
-    for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
-      const auto &e = loop_edges[ei];
-      if (e.from_idx < 0 || e.from_idx >= n || e.to_idx < 0 || e.to_idx >= n ||
-          e.from_idx == e.to_idx) {
-        continue;
-      }
-      if (!e.R_rel.allFinite() || !e.t_rel.allFinite() ||
-          !std::isfinite(e.weight) || e.weight <= 0.0) {
-        continue;
-      }
-      const double grav_mm = edgeGravityMismatchRad(nodes[e.from_idx], nodes[e.to_idx], e);
-      if (!std::isfinite(grav_mm) || grav_mm > MAX_EDGE_GRAV_TILT_RAD) {
-        continue;
-      }
-      edge_valid[ei] = 1u;
-      ++valid_loop_count;
-    }
-    if (valid_loop_count == 0 && fixed_anchor_count == 0) return false;
-
     std::vector<PoseGraphNode6DoF> work = nodes;
     double sig_p = 0.0025;
     double min_dcs = 1.0;
@@ -1187,7 +1150,6 @@ public:
       }
     }
 
-    // Strict post-solve finite & per-node IMU gravity tilt guard (<= 2.5 deg).
     for (int i = 0; i < n; ++i) {
       if (!work[i].p_opt.allFinite() || !work[i].R_opt_mat.allFinite()) return false;
       work[i].R_opt_mat = Drift6DoF::projectSO3(work[i].R_opt_mat);
@@ -1204,6 +1166,150 @@ public:
     if (out_sigma_m) *out_sigma_m = sig_p;
     if (out_min_dcs) *out_min_dcs = min_dcs;
     return true;
+  }
+
+public:
+  /// Solve 6-DoF SE(3) sparse pose graph with soft IMU gravity priors, Cauchy IRLS,
+  /// Empirical-Bayes + DCS outlier scaling, and strict divergence / 2.5 deg tilt guards.
+  /// Automatically condenses dense Tight / Super-Tight (e.g. 4 mm) intermediate odometry chains
+  /// into ~25 mm / 6 deg active knots (preserving 100% of loop endpoints & fixed anchors) and
+  /// geodesically reconstructs all N nodes in O(N), keeping odometry stiffness invariant to KF
+  /// capture density and keeping multi-minute 10,000+ KF live loop solves fast (< 30 ms).
+  /// On any failure (non-finite, cost increase, or tilt > 2.5 deg), `nodes` is left untouched.
+  static bool solve(
+      std::vector<PoseGraphNode6DoF> &nodes,
+      const std::vector<LoopEdge6DoF> &loop_edges,
+      int max_iters = 25,
+      double *out_sigma_m = nullptr,
+      double *out_min_dcs = nullptr) {
+    const int n = static_cast<int>(nodes.size());
+    if (n < 2) return false;
+    int fixed_anchor_count = 0;
+    for (int i = 0; i < n; ++i) {
+      if (!nodes[i].p_vio.allFinite() || !nodes[i].R_vio.allFinite() ||
+          !nodes[i].p_opt.allFinite() || !nodes[i].R_opt_mat.allFinite()) {
+        return false;
+      }
+      if (nodes[i].is_fixed_anchor) ++fixed_anchor_count;
+    }
+
+    // Screen loop edges for valid indices, finite SE(3), and spherical triangle-inequality
+    // gravity consistency (<= 5.0 deg; any larger tilt cannot satisfy per-node <= 2.5 deg).
+    std::vector<uint8_t> edge_valid(loop_edges.size(), 0u);
+    int valid_loop_count = 0;
+    for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
+      const auto &e = loop_edges[ei];
+      if (e.from_idx < 0 || e.from_idx >= n || e.to_idx < 0 || e.to_idx >= n ||
+          e.from_idx == e.to_idx) {
+        continue;
+      }
+      if (!e.R_rel.allFinite() || !e.t_rel.allFinite() ||
+          !std::isfinite(e.weight) || e.weight <= 0.0) {
+        continue;
+      }
+      const double grav_mm = edgeGravityMismatchRad(nodes[e.from_idx], nodes[e.to_idx], e);
+      if (!std::isfinite(grav_mm) || grav_mm > MAX_EDGE_GRAV_TILT_RAD) {
+        continue;
+      }
+      edge_valid[ei] = 1u;
+      ++valid_loop_count;
+    }
+    if (valid_loop_count == 0 && fixed_anchor_count == 0) return false;
+
+    if (n > 96) {
+      std::vector<uint8_t> must_keep(static_cast<size_t>(n), 0u);
+      must_keep[0] = 1u;
+      must_keep[n - 1] = 1u;
+      for (int i = 0; i < n; ++i) {
+        if (nodes[i].is_fixed_anchor) must_keep[i] = 1u;
+      }
+      for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
+        if (!edge_valid[ei]) continue;
+        must_keep[loop_edges[ei].from_idx] = 1u;
+        must_keep[loop_edges[ei].to_idx] = 1u;
+      }
+
+      std::vector<double> cum_s(static_cast<size_t>(n), 0.0);
+      std::vector<int> knot_idx;
+      knot_idx.reserve(static_cast<size_t>(n / 3 + 16));
+      knot_idx.push_back(0);
+      double acc_dist = 0.0;
+      double acc_rot_rad = 0.0;
+      constexpr double kKnotDistM = 0.025;
+      constexpr double kKnotRotRad = 6.0 * (M_PI / 180.0);
+      for (int i = 1; i < n; ++i) {
+        const double dp = (nodes[i].p_vio - nodes[i - 1].p_vio).norm();
+        const double dr = Drift6DoF::logSO3(nodes[i - 1].R_vio.transpose() * nodes[i].R_vio).norm();
+        cum_s[i] = cum_s[i - 1] + dp + 0.15 * dr;
+        acc_dist += dp;
+        acc_rot_rad += dr;
+        if (must_keep[i] || acc_dist >= kKnotDistM || acc_rot_rad >= kKnotRotRad) {
+          knot_idx.push_back(i);
+          acc_dist = 0.0;
+          acc_rot_rad = 0.0;
+        }
+      }
+
+      const int m_knots = static_cast<int>(knot_idx.size());
+      if (m_knots >= 2 && m_knots <= (n * 3) / 4) {
+        std::vector<int> orig_to_knot(static_cast<size_t>(n), -1);
+        std::vector<PoseGraphNode6DoF> knot_nodes(static_cast<size_t>(m_knots));
+        for (int m = 0; m < m_knots; ++m) {
+          orig_to_knot[knot_idx[m]] = m;
+          knot_nodes[m] = nodes[knot_idx[m]];
+        }
+        std::vector<LoopEdge6DoF> knot_edges = loop_edges;
+        for (size_t ei = 0; ei < knot_edges.size(); ++ei) {
+          if (!edge_valid[ei]) continue;
+          knot_edges[ei].from_idx = orig_to_knot[knot_edges[ei].from_idx];
+          knot_edges[ei].to_idx = orig_to_knot[knot_edges[ei].to_idx];
+        }
+        if (!solveCore(knot_nodes, knot_edges, edge_valid, valid_loop_count,
+                       fixed_anchor_count, max_iters, out_sigma_m, out_min_dcs)) {
+          return false;
+        }
+
+        std::vector<PoseGraphNode6DoF> work = nodes;
+        for (int m = 0; m < m_knots; ++m) {
+          const int idx = knot_idx[m];
+          work[idx].p_opt = knot_nodes[m].p_opt;
+          work[idx].R_opt_mat = knot_nodes[m].R_opt_mat;
+        }
+        // Translation-gauge-invariant two-sided local-chord SE(3) interpolation across intermediate KFs.
+        for (int m = 0; m + 1 < m_knots; ++m) {
+          const int ia = knot_idx[m];
+          const int ib = knot_idx[m + 1];
+          if (ib <= ia + 1) continue;
+          const Eigen::Matrix3d Ra_corr = Drift6DoF::projectSO3(work[ia].R_opt_mat * work[ia].R_vio.transpose());
+          const Eigen::Matrix3d Rb_corr = Drift6DoF::projectSO3(work[ib].R_opt_mat * work[ib].R_vio.transpose());
+          const Eigen::Vector3d w_ab = Drift6DoF::logSO3(Rb_corr * Ra_corr.transpose());
+          const double span = cum_s[ib] - cum_s[ia];
+          for (int i = ia + 1; i < ib; ++i) {
+            const double u = (span > 1e-9)
+                ? std::clamp((cum_s[i] - cum_s[ia]) / span, 0.0, 1.0)
+                : (static_cast<double>(i - ia) / static_cast<double>(ib - ia));
+            const Eigen::Matrix3d Ri_corr = Drift6DoF::expSO3(u * w_ab) * Ra_corr;
+            work[i].R_opt_mat = Drift6DoF::projectSO3(Ri_corr * work[i].R_vio);
+            const Eigen::Vector3d p_fwd = work[ia].p_opt + Ra_corr * (work[i].p_vio - work[ia].p_vio);
+            const Eigen::Vector3d p_bwd = work[ib].p_opt + Rb_corr * (work[i].p_vio - work[ib].p_vio);
+            work[i].p_opt = (1.0 - u) * p_fwd + u * p_bwd;
+            if (!work[i].p_opt.allFinite() || !work[i].R_opt_mat.allFinite()) return false;
+            const bool pinned = (fixed_anchor_count > 0) ? work[i].is_fixed_anchor : (i == 0);
+            if (!pinned) {
+              const double tilt_deg = work[i].tiltDeltaDeg();
+              if (!std::isfinite(tilt_deg) || tilt_deg > MAX_GRAV_TILT_DEG + 1e-6) {
+                return false;
+              }
+            }
+          }
+        }
+        nodes = std::move(work);
+        return true;
+      }
+    }
+
+    return solveCore(nodes, loop_edges, edge_valid, valid_loop_count,
+                     fixed_anchor_count, max_iters, out_sigma_m, out_min_dcs);
   }
 
   /// Evaluate a 6-DoF loop edge's solved position (m) and 3D rotation (rad) residual on `nodes`.
@@ -1441,16 +1547,17 @@ public:
   static constexpr double MAX_CONSENSUS_YAW_ERR_DEG = 1.0;
   static constexpr double MAX_PRIOR_RESIDUAL_INCREASE_M = 0.0020;
   static constexpr double MAX_ANY_EDGE_RES_M = 0.0085;
-  // 2-hit temporal confirmation (for initial / unanchored loops) + tight graph-confirmed acceptance
-  // for follow-up loops that agree directly with the already-closed pose graph.
+  // 2-hit temporal confirmation (for initial / unanchored loops) + graph-confirmed acceptance
+  // for follow-up loops that agree with the closed pose graph (backed by full 6-DoF trial-solve
+  // consensus + <= 2.5 deg per-node IMU gravity tilt guard right below).
   static constexpr int CONFIRM_MAX_KF_GAP = 6;
-  static constexpr double CONFIRM_MAX_POS_DIFF_M = 0.014;
-  static constexpr double CONFIRM_MAX_YAW_DIFF_DEG = 0.80;
-  static constexpr double GRAPH_CONFIRM_MAX_POS_DIFF_M = 0.016;
-  static constexpr double GRAPH_CONFIRM_MAX_YAW_DIFF_DEG = 0.85;
+  static constexpr double CONFIRM_MAX_POS_DIFF_M = 0.028;
+  static constexpr double CONFIRM_MAX_YAW_DIFF_DEG = 1.65;
+  static constexpr double GRAPH_CONFIRM_MAX_POS_DIFF_M = 0.035;
+  static constexpr double GRAPH_CONFIRM_MAX_YAW_DIFF_DEG = 1.75;
 
   // Tight-Tolerance On-Object Mode (auto-enabled ONLY when the user's ROI viewfinder square is
-  // active; ROI: OFF keeps 100% exact v1.5.0 thresholds above).
+  // active; ROI: OFF keeps thresholds above).
   static constexpr int OBJ_MIN_LOOP_KF_GAP = 6;
   static constexpr double OBJ_MIN_LOOP_PATH_DIST_M = 0.30;
   static constexpr double OBJ_MIN_LOOP_CUM_ROT_DEG = 55.0;
@@ -1458,10 +1565,10 @@ public:
   static constexpr double OBJ_MAX_REPROJ_PX = 1.45;
   static constexpr double OBJ_MIN_INLIER_SPAN_MAJOR_PX = 85.0;
   static constexpr double OBJ_MIN_INLIER_SPAN_MINOR_PX = 45.0;
-  static constexpr double OBJ_CONFIRM_MAX_POS_DIFF_M = 0.008;
-  static constexpr double OBJ_CONFIRM_MAX_YAW_DIFF_DEG = 0.55;
-  static constexpr double OBJ_GRAPH_CONFIRM_MAX_POS_DIFF_M = 0.009;
-  static constexpr double OBJ_GRAPH_CONFIRM_MAX_YAW_DIFF_DEG = 0.60;
+  static constexpr double OBJ_CONFIRM_MAX_POS_DIFF_M = 0.016;
+  static constexpr double OBJ_CONFIRM_MAX_YAW_DIFF_DEG = 1.15;
+  static constexpr double OBJ_GRAPH_CONFIRM_MAX_POS_DIFF_M = 0.020;
+  static constexpr double OBJ_GRAPH_CONFIRM_MAX_YAW_DIFF_DEG = 1.25;
   static constexpr double OBJ_MAX_CONSENSUS_POS_ERR_M = 0.005;
   static constexpr double OBJ_MAX_CONSENSUS_YAW_ERR_DEG = 0.70;
   static constexpr double OBJ_MAX_ANY_EDGE_RES_M = 0.005;
@@ -1936,7 +2043,7 @@ public:
     const size_t kb = (mem_avail_kb > 0) ? mem_avail_kb : mem_free_kb;
     if (kb == 0) return LOOP_DEFAULT_LUMA_RAM_BUDGET_BYTES;
     const size_t avail_bytes = kb * 1024ull;
-    const size_t budget = (avail_bytes / 10ull) * 3ull;
+    const size_t budget = avail_bytes / 2ull;
     return std::clamp(budget, LOOP_MIN_LUMA_RAM_BUDGET_BYTES, LOOP_MAX_LUMA_RAM_BUDGET_BYTES);
   }
 
@@ -2072,36 +2179,48 @@ public:
     last_inliers_.store(0, std::memory_order_relaxed);
     last_drift_mm_.store(0.0f, std::memory_order_relaxed);
     last_drift_yaw_deg_.store(0.0f, std::memory_order_relaxed);
+    last_loop_search_cum_dist_ = -1.0;
+    last_loop_search_cum_rot_ = -1.0;
+    last_loop_search_ts_ = -1.0;
   }
 
-  /// Fast O(1) check on VIO thread whether this frame crossed the 5 cm / 10 deg keyframe gate,
-  /// OR paused cleanly for 1.2 s after an unmatched arrival frame so LighterGlue can relocalize
-  /// the locked 3D Box / Rough Mesh on a crisp motion-free view without bloating the pose graph.
+  /// Dynamically configure keyframe capture spacing (unlimited KF capacity).
+  void setSnapshotSpacing(double dist_m, double angle_deg, double heartbeat_sec) {
+    const double dm = std::isfinite(dist_m) ? std::clamp(dist_m, 0.001, 0.250) : SNAPSHOT_DIST_M;
+    const double ad = std::isfinite(angle_deg) ? std::clamp(angle_deg, 0.25, 30.0) : SNAPSHOT_ANGLE_DEG;
+    const double hb = std::isfinite(heartbeat_sec) ? std::clamp(heartbeat_sec, 0.05, 5.0) : 0.80;
+    snap_dist_m_.store(dm, std::memory_order_relaxed);
+    snap_angle_deg_.store(ad, std::memory_order_relaxed);
+    snap_heartbeat_sec_.store(hb, std::memory_order_relaxed);
+  }
+
+  /// Fast O(1) check on VIO thread whether this frame crossed the configured keyframe spacing gate.
+  /// Zero artificial keyframe count cap: captures continuously across multi-minute / 20+ minute scans.
   bool shouldSnapshot(const Eigen::Vector3d &p_CinW, const Eigen::Matrix3d &R_WC, double ts = -1.0) const {
     if (!enabled_.load(std::memory_order_relaxed)) return false;
     const int nkf = kf_count_.load(std::memory_order_relaxed);
-    if (nkf >= LOOP_MAX_KEYFRAMES) return false;
+    const double req_dist_m = snap_dist_m_.load(std::memory_order_relaxed);
+    const double req_ang_deg = snap_angle_deg_.load(std::memory_order_relaxed);
+    const double req_hb_sec = snap_heartbeat_sec_.load(std::memory_order_relaxed);
+    const double hb_min_dist = std::min(0.008, 0.35 * req_dist_m);
+    const double hb_min_ang = std::min(1.5, 0.35 * req_ang_deg);
     std::lock_guard<std::mutex> slk(snap_mtx_);
     if (!has_last_snap_) return true;
     const double dist = (p_CinW - last_snap_p_).norm();
-    if (dist >= SNAPSHOT_DIST_M) return true;
+    if (dist >= req_dist_m) return true;
     const double tr = (last_snap_R_.transpose() * R_WC).trace();
     const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
     const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
-    if (ang_deg >= SNAPSHOT_ANGLE_DEG) return true;
-    // Slow-sweep heartbeat: prevent multi-second keyframe gaps during careful handheld laser
-    // sweeps where camera motion stays below 5 cm / 10 deg for > 1 s (avoiding linear delta lag).
+    if (ang_deg >= req_ang_deg) return true;
     if (ts > 0.0 && last_snap_ts_ > 0.0 &&
-        (ts - last_snap_ts_) >= 1.0 &&
-        (dist >= 0.008 || ang_deg >= 1.5) &&
-        nkf < (LOOP_MAX_KEYFRAMES - 60)) {
+        (ts - last_snap_ts_) >= req_hb_sec &&
+        (dist >= hb_min_dist || ang_deg >= hb_min_ang)) {
       return true;
     }
     if (!stationary_retry_used_ &&
         ts > 0.0 && last_snap_ts_ > 0.0 &&
         (ts - last_snap_ts_) >= STATIONARY_RETRY_SEC &&
         nkf >= OBJ_MIN_LOOP_KF_GAP &&
-        nkf < (LOOP_MAX_KEYFRAMES - 100) &&
         last_loop_kf_atomic_.load(std::memory_order_relaxed) < (nkf - 1)) {
       return true;
     }
@@ -2116,44 +2235,49 @@ public:
   }
 
   /// Fast O(1) predictive gate on `vio-vis` / camera thread so the 1920x1440 Wide luma buffer
-  /// (~2.76 MB) is ONLY copied when the camera is approaching a 5 cm / 10 deg keyframe snapshot.
+  /// (~2.76 MB) is pre-staged whenever approaching the configured keyframe threshold.
   bool isNearSnapshot(const Eigen::Vector3d &p_CinW, const Eigen::Matrix3d &R_WC, double ts = -1.0) const {
     if (!enabled_.load(std::memory_order_relaxed)) return false;
     const int nkf = kf_count_.load(std::memory_order_relaxed);
-    if (nkf >= LOOP_MAX_KEYFRAMES) return false;
+    const double req_dist_m = snap_dist_m_.load(std::memory_order_relaxed);
+    const double req_ang_deg = snap_angle_deg_.load(std::memory_order_relaxed);
+    const double req_hb_sec = snap_heartbeat_sec_.load(std::memory_order_relaxed);
+    const double hb_min_dist = std::min(0.006, 0.25 * req_dist_m);
+    const double hb_min_ang = std::min(1.1, 0.25 * req_ang_deg);
     std::lock_guard<std::mutex> slk(snap_mtx_);
     if (!has_last_snap_) return true;
     const double dist = (p_CinW - last_snap_p_).norm();
-    if (dist >= 0.60 * SNAPSHOT_DIST_M) return true;
+    if (dist >= 0.60 * req_dist_m) return true;
     const double tr = (last_snap_R_.transpose() * R_WC).trace();
     const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
     const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
-    if (ang_deg >= 0.60 * SNAPSHOT_ANGLE_DEG) return true;
-    // Pre-stage 1920x1440 Wide luma ahead of the 1.0 s slow-sweep heartbeat so slow laser sweeps
-    // retain full Wide ZNCC tracks in Global BA instead of arriving with `has_wide = false`.
+    if (ang_deg >= 0.60 * req_ang_deg) return true;
     if (ts > 0.0 && last_snap_ts_ > 0.0 &&
-        (ts - last_snap_ts_) >= 0.85 &&
-        (dist >= 0.006 || ang_deg >= 1.1) &&
-        nkf < (LOOP_MAX_KEYFRAMES - 60)) {
+        (ts - last_snap_ts_) >= 0.80 * req_hb_sec &&
+        (dist >= hb_min_dist || ang_deg >= hb_min_ang)) {
       return true;
     }
     if (!stationary_retry_used_ &&
         ts > 0.0 && last_snap_ts_ > 0.0 &&
         (ts - last_snap_ts_) >= 0.80 * STATIONARY_RETRY_SEC &&
         nkf >= OBJ_MIN_LOOP_KF_GAP &&
-        nkf < (LOOP_MAX_KEYFRAMES - 100) &&
         last_loop_kf_atomic_.load(std::memory_order_relaxed) < (nkf - 1)) {
       return true;
     }
     return false;
   }
 
-  /// Submit a newly constructed virtual-anchor keyframe (non-blocking push to background worker).
+  /// Submit a newly constructed virtual-anchor keyframe (non-blocking lossless push to background worker).
   void submitKeyframe(VirtualAnchorKeyframe &&kf) {
     if (!enabled_.load(std::memory_order_relaxed)) return;
     if (kf.n_3d < MIN_3D_ANCHORS_FOR_KF || kf.n_kp < MIN_3D_ANCHORS_FOR_KF) return;
     const uint64_t g = reset_gen_.load(std::memory_order_acquire);
     kf.gen = g;
+    const double req_dist_m = snap_dist_m_.load(std::memory_order_relaxed);
+    const double req_ang_deg = snap_angle_deg_.load(std::memory_order_relaxed);
+    const double req_hb_sec = snap_heartbeat_sec_.load(std::memory_order_relaxed);
+    const double hb_min_dist = std::min(0.008, 0.35 * req_dist_m);
+    const double hb_min_ang = std::min(1.5, 0.35 * req_ang_deg);
     {
       std::lock_guard<std::mutex> slk(snap_mtx_);
       bool moved = !has_last_snap_;
@@ -2163,10 +2287,10 @@ public:
         const double tr = (last_snap_R_.transpose() * kf.R_WC_vio).trace();
         const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
         const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
-        moved = (dist >= SNAPSHOT_DIST_M) || (ang_deg >= SNAPSHOT_ANGLE_DEG);
+        moved = (dist >= req_dist_m) || (ang_deg >= req_ang_deg);
         heartbeat_moved = (kf.ts > 0.0 && last_snap_ts_ > 0.0 &&
-                           (kf.ts - last_snap_ts_) >= 1.0 &&
-                           (dist >= 0.008 || ang_deg >= 1.5));
+                           (kf.ts - last_snap_ts_) >= req_hb_sec &&
+                           (dist >= hb_min_dist || ang_deg >= hb_min_ang));
       }
       if (moved || heartbeat_moved) {
         last_snap_p_ = kf.p_CinW_vio;
@@ -2174,12 +2298,10 @@ public:
         has_last_snap_ = true;
         stationary_retry_used_ = false;
       } else {
-        // Allow at most 1 stationary retry per pause spot so holding still never drains LOOP_MAX_KEYFRAMES.
         stationary_retry_used_ = true;
       }
       last_snap_ts_ = kf.ts;
     }
-    // Peek current smooth 6-DoF drift without stepping EMA (only live pose reads step EMA).
     kf.live_drift6_at_capture = peekSmoothDrift6DoF();
     kf.live_drift_at_capture = kf.live_drift6_at_capture.to4DoF();
     kf.computeGlobalDesc();
@@ -2187,7 +2309,6 @@ public:
     {
       std::lock_guard<std::mutex> lk(q_mtx_);
       if (reset_gen_.load(std::memory_order_acquire) != g) return;
-      if (pending_.size() >= LOOP_PENDING_QUEUE_CAP) pending_.pop_front();
       pending_.push_back(std::move(kf));
     }
     q_cv_.notify_one();
@@ -2215,7 +2336,7 @@ public:
     if (snapped_exact) {
       smooth_drift6_ = target_drift6_;
     }
-    if (ts > 0.0 && live_drift_log_.size() < LOOP_LIVE_DRIFT_LOG_CAP) {
+    if (ts > 0.0) {
       const bool first = live_drift_log_.empty();
       const double d_t_log = first
           ? 1.0
@@ -2902,7 +3023,7 @@ public:
       smooth_drift6_ = latest_drift6;
       if (latest_drift6.isNonTrivial(3e-5, 1e-6)) {
         has_loop_ = true;
-        if (lock_ts > 0.0 && live_drift_log_.size() < (LOOP_LIVE_DRIFT_LOG_CAP - 2)) {
+        if (lock_ts > 0.0) {
           const double log_ts = live_drift_log_.empty()
               ? lock_ts
               : std::max(lock_ts, live_drift_log_.back().ts + 1e-4);
@@ -3104,6 +3225,27 @@ public:
     std::vector<float> out;
     if (max_pts <= 0) return out;
     const uint64_t cur_gen = reset_gen_.load(std::memory_order_acquire);
+
+    // Snapshot smooth vs target 6-DoF loop drift BEFORE taking `map_mtx_` (no nested locks) so
+    // during the ~0.25 s SLERP ramp right after a loop closure, `T_smooth * T_target^-1` eases
+    // memorized points in exact lockstep with the live camera pose (zero visual jump on screen).
+    Eigen::Matrix3d R_ease = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_ease = Eigen::Vector3d::Zero();
+    bool has_ease = false;
+    {
+      std::lock_guard<std::mutex> dlk(drift_mtx_);
+      if (has_loop_) {
+        const Eigen::Matrix3d R_s = smooth_drift6_.R();
+        const Eigen::Matrix3d R_t = target_drift6_.R();
+        if (R_s.allFinite() && R_t.allFinite() && smooth_drift6_.t.allFinite() && target_drift6_.t.allFinite()) {
+          R_ease = R_s * R_t.transpose();
+          t_ease = smooth_drift6_.t - R_ease * target_drift6_.t;
+          has_ease = ((R_ease - Eigen::Matrix3d::Identity()).squaredNorm() > 1e-12 ||
+                      t_ease.squaredNorm() > 1e-12);
+        }
+      }
+    }
+
     std::unique_lock<std::mutex> lk(map_mtx_, std::try_to_lock);
     if (!lk.owns_lock()) {
       std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
@@ -3121,13 +3263,30 @@ public:
       cached_anchor_gen_ = cur_gen;
       return out;
     }
-    const int build_cap = std::max(max_pts, 1024);
-    out.reserve(static_cast<size_t>(build_cap) * 3);
-    std::unordered_set<uint64_t> seen;
-    seen.reserve(static_cast<size_t>(build_cap) * 2);
-    // Walk newest keyframes first so marks around the active workspace have top priority.
+
+    // Walk OLDEST keyframes first to lock each ~6.25 mm spatial anchor's canonical 3D coordinate on
+    // its first multi-view / stereo stable observation, with 3x3x3 5.5 mm Euclidean neighbor
+    // deduplication so small objects accumulate dense, non-flickering surface points across sweeps.
+    struct LockedAnchor {
+      Eigen::Vector3d p_opt;
+      int last_kf;
+    };
+    const int build_cap = std::max(max_pts, 4096);
+    std::vector<LockedAnchor> anchors;
+    anchors.reserve(static_cast<size_t>(build_cap) * 2u);
+    std::unordered_map<uint64_t, size_t> voxel_to_idx;
+    voxel_to_idx.reserve(static_cast<size_t>(build_cap) * 2u);
+
+    auto packVoxelKey = [](int64_t vx, int64_t vy, int64_t vz) -> uint64_t {
+      return ((static_cast<uint64_t>(vx & 0x1FFFFF)) << 42) |
+             ((static_cast<uint64_t>(vy & 0x1FFFFF)) << 21) |
+             (static_cast<uint64_t>(vz & 0x1FFFFF));
+    };
+    constexpr double kVoxelInvM = 160.0;                 // 6.25 mm 3D voxel cells
+    constexpr double kMinAnchorSep2 = 0.0055 * 0.0055;   // 5.5 mm Euclidean 3D separation
+
     const int n_kf = static_cast<int>(keyframes_.size());
-    for (int k = n_kf - 1; k >= 0 && static_cast<int>(out.size() / 3) < build_cap; --k) {
+    for (int k = 0; k < n_kf; ++k) {
       const auto &kf = keyframes_[k];
       const Drift6DoF drift = (k < static_cast<int>(graph_nodes_.size()))
           ? graph_nodes_[k].finalDrift6DoF()
@@ -3135,31 +3294,63 @@ public:
       const bool has_drift = drift.isNonTrivial();
       const Eigen::Matrix3d R_d = has_drift ? drift.R() : Eigen::Matrix3d::Identity();
       const int n_kp = std::min<int>(kf.n_kp, static_cast<int>(kf.p3d_cam.size()));
-      for (int i = 0; i < n_kp && static_cast<int>(out.size() / 3) < build_cap; ++i) {
-        // Only export multi-view parallax-verified landmarks (has_3d >= 2) to VioSurfaceLaserCalibrator
-        // and the refit overlay so 1-frame 15 mm stereo depths used by RANSAC PnP cannot bias the
-        // fitted flat desk plane.
+      for (int i = 0; i < n_kp; ++i) {
         if (i >= static_cast<int>(kf.has_3d.size()) || kf.has_3d[i] < 2) continue;
         const Eigen::Vector3f &p3 = kf.p3d_cam[i];
         if (!p3.allFinite() || p3.z() < 0.08f || p3.z() > 5.0f) continue;
         Eigen::Vector3d p_w = kf.R_WC_vio * p3.cast<double>() + kf.p_CinW_vio;
         if (has_drift) p_w = R_d * p_w + drift.t;
         if (!p_w.allFinite()) continue;
-        // 2.5 cm spatial deduplication voxel key so nearby keyframes don't stack identical dots.
-        const int64_t vx = static_cast<int64_t>(std::llround(p_w.x() * 40.0)) + 100000;
-        const int64_t vy = static_cast<int64_t>(std::llround(p_w.y() * 40.0)) + 100000;
-        const int64_t vz = static_cast<int64_t>(std::llround(p_w.z() * 40.0)) + 100000;
-        const uint64_t key =
-            ((static_cast<uint64_t>(vx & 0x1FFFFF)) << 42) |
-            ((static_cast<uint64_t>(vy & 0x1FFFFF)) << 21) |
-            (static_cast<uint64_t>(vz & 0x1FFFFF));
-        if (!seen.insert(key).second) continue;
-        out.push_back(static_cast<float>(p_w.x()));
-        out.push_back(static_cast<float>(p_w.y()));
-        out.push_back(static_cast<float>(p_w.z()));
+
+        const int64_t vx = static_cast<int64_t>(std::llround(p_w.x() * kVoxelInvM)) + 400000;
+        const int64_t vy = static_cast<int64_t>(std::llround(p_w.y() * kVoxelInvM)) + 400000;
+        const int64_t vz = static_cast<int64_t>(std::llround(p_w.z() * kVoxelInvM)) + 400000;
+        const uint64_t key = packVoxelKey(vx, vy, vz);
+        auto it_exact = voxel_to_idx.find(key);
+        if (it_exact != voxel_to_idx.end()) {
+          anchors[it_exact->second].last_kf = k;
+          continue;
+        }
+        bool matched_neighbor = false;
+        for (int64_t dz = -1; dz <= 1 && !matched_neighbor; ++dz) {
+          for (int64_t dy = -1; dy <= 1 && !matched_neighbor; ++dy) {
+            for (int64_t dx = -1; dx <= 1; ++dx) {
+              if (dx == 0 && dy == 0 && dz == 0) continue;
+              auto it_nb = voxel_to_idx.find(packVoxelKey(vx + dx, vy + dy, vz + dz));
+              if (it_nb != voxel_to_idx.end()) {
+                if ((anchors[it_nb->second].p_opt - p_w).squaredNorm() < kMinAnchorSep2) {
+                  anchors[it_nb->second].last_kf = k;
+                  matched_neighbor = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (matched_neighbor) continue;
+        if (static_cast<int>(anchors.size()) >= build_cap * 4) continue;
+        const size_t new_idx = anchors.size();
+        anchors.push_back(LockedAnchor{p_w, k});
+        voxel_to_idx.emplace(key, new_idx);
       }
     }
     lk.unlock();
+
+    if (static_cast<int>(anchors.size()) > build_cap) {
+      std::partial_sort(
+          anchors.begin(), anchors.begin() + build_cap, anchors.end(),
+          [](const LockedAnchor &a, const LockedAnchor &b) { return a.last_kf > b.last_kf; });
+      anchors.resize(static_cast<size_t>(build_cap));
+    }
+
+    out.reserve(anchors.size() * 3u);
+    for (const auto &a : anchors) {
+      const Eigen::Vector3d p_disp = has_ease ? (R_ease * a.p_opt + t_ease) : a.p_opt;
+      if (!p_disp.allFinite()) continue;
+      out.push_back(static_cast<float>(p_disp.x()));
+      out.push_back(static_cast<float>(p_disp.y()));
+      out.push_back(static_cast<float>(p_disp.z()));
+    }
     {
       std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
       cached_anchor_pts_ = out;
@@ -3230,7 +3421,6 @@ private:
     {
       std::lock_guard<std::mutex> mlk(map_mtx_);
       if (kf_gen != reset_gen_.load(std::memory_order_acquire)) return;
-      if ((int)keyframes_.size() >= LOOP_MAX_KEYFRAMES) return;
       cur_idx = (int)keyframes_.size();
       kf.id = cur_idx;
 
@@ -3315,35 +3505,40 @@ private:
       }
       if (cur_has_patches) {
         ++patch_kf_count_;
-        // Uniformly thin non-fixed older patches only past LOOP_MAX_PATCH_KFS (2000).
-        if (patch_kf_count_ > LOOP_MAX_PATCH_KFS) {
-          bool drop_toggle = false;
-          for (size_t pi = 0; pi + 1 < keyframes_.size() && patch_kf_count_ > LOOP_MAX_PATCH_KFS / 2; ++pi) {
-            auto &pkf = keyframes_[pi];
-            if (pkf.is_fixed_anchor || pkf.is_prescan_anchor ||
-                (pkf.patches.empty() && pkf.wide_patches.empty())) continue;
-            if (drop_toggle) {
-              pkf.clearPatches();
-              --patch_kf_count_;
-            }
-            drop_toggle = !drop_toggle;
-          }
-        }
       }
       kf_count_.store((int)keyframes_.size(), std::memory_order_relaxed);
 
       // Fixed splat-locked keyframes are stored in the map as zero-drift targets for future
       // unlocked/dropout segments, but skip loop search while actively locked to the splat.
-      // Backlogged keyframes (queue depth >= LOOP_PENDING_SKIP_SEARCH_DEPTH) are also ingested
-      // losslessly into the map/pose graph while skipping live loop search to drain immediately.
+      // During Tight / Super-Tight capture (e.g. 4 mm / 1.0 deg -> 15+ KFs/s), 100% of KFs are
+      // stored losslessly in `keyframes_` & `graph_nodes_` for Post-Scan RaCo BA while live
+      // LighterGlue NPU loop-candidate matching runs at a steady physical cadence (>= 25 mm,
+      // >= 6 deg, or >= 0.35 s) so live 60 Hz VIO NPU latency is never contended.
       const auto &cur = keyframes_[cur_idx];
       const bool cur_obj_mode = cur.roi_active;
-      const int min_kf_gap = cur_obj_mode ? OBJ_MIN_LOOP_KF_GAP : MIN_LOOP_KF_GAP;
+      // Physical-travel loop gates & candidate diversity (spacing-invariant across 4 mm .. 50 mm KFs!).
+      const int min_kf_gap = 4;
       const int lg_max_scored = cur_obj_mode ? 3 : 2;
       const int max_scored_cands = gpu_laser ? (cur_obj_mode ? 5 : 4) : lg_max_scored;
-      const int min_cand_sep = cur_obj_mode ? 3 : 5;
-      if (!skip_loop_search && !cur_is_fixed_anchor &&
-          cur_idx >= min_kf_gap && (cur_idx - last_loop_kf_idx_) >= MIN_LOOP_COOLDOWN_KFS) {
+      const double min_cand_sep_dist_m = cur_obj_mode ? 0.075 : 0.120;
+      const double min_cand_sep_rot_deg = cur_obj_mode ? 12.0 : 18.0;
+      const double cur_cdist = cum_dist_m_[cur_idx];
+      const double cur_crot = cum_rot_deg_[cur_idx];
+      const bool cooldown_passed =
+          (last_loop_kf_idx_ < 0) ||
+          (last_loop_kf_idx_ < cur_idx &&
+           ((cur_cdist - cum_dist_m_[last_loop_kf_idx_]) >= 0.020 ||
+            (cur_crot - cum_rot_deg_[last_loop_kf_idx_]) >= 4.0));
+      const bool loop_cadence_due =
+          (last_loop_search_cum_dist_ < 0.0) ||
+          ((cur_cdist - last_loop_search_cum_dist_) >= 0.025) ||
+          ((cur_crot - last_loop_search_cum_rot_) >= 6.0) ||
+          (cur.ts > 0.0 && last_loop_search_ts_ > 0.0 && (cur.ts - last_loop_search_ts_) >= 0.35);
+      if (!skip_loop_search && !cur_is_fixed_anchor && loop_cadence_due &&
+          cur_idx >= min_kf_gap && cooldown_passed) {
+        last_loop_search_cum_dist_ = cur_cdist;
+        last_loop_search_cum_rot_ = cur_crot;
+        last_loop_search_ts_ = cur.ts;
         ++diag_.checks_run;
         if (cur_obj_mode) ++diag_.obj_mode_checks;
         // Score eligible older keyframes using global XFeat descriptor cosine similarity + geometry.
@@ -3362,8 +3557,6 @@ private:
           const bool pair_obj = cur_obj_mode && old.roi_active;
           const double req_path_m = pair_obj ? OBJ_MIN_LOOP_PATH_DIST_M : MIN_LOOP_PATH_DIST_M;
           const double req_rot_deg = pair_obj ? OBJ_MIN_LOOP_CUM_ROT_DEG : MIN_LOOP_CUM_ROT_DEG;
-          const int req_gap = pair_obj ? OBJ_MIN_LOOP_KF_GAP : MIN_LOOP_KF_GAP;
-          if (cur_idx - old_i < req_gap) continue;
           const double path_dist = cum_dist_m_[cur_idx] - cum_dist_m_[old_i];
           const double path_rot_deg = cum_rot_deg_[cur_idx] - cum_rot_deg_[old_i];
           if (path_dist < req_path_m && path_rot_deg < req_rot_deg) continue;
@@ -3400,10 +3593,16 @@ private:
         std::sort(scored.begin(), scored.end(), [](const Cand &a, const Cand &b) {
           return a.score > b.score;
         });
+        auto candsPhysicallySeparated = [&](int idx_a, int idx_b) -> bool {
+          if (idx_a == idx_b) return false;
+          const double dd = std::fabs(cum_dist_m_[idx_a] - cum_dist_m_[idx_b]);
+          const double dr = std::fabs(cum_rot_deg_[idx_a] - cum_rot_deg_[idx_b]);
+          return dd >= min_cand_sep_dist_m || dr >= min_cand_sep_rot_deg;
+        };
         for (const auto &c : scored) {
           bool far_from_chosen = true;
           for (int prev_c : cand_indices) {
-            if (std::abs(c.idx - prev_c) < min_cand_sep) { far_from_chosen = false; break; }
+            if (!candsPhysicallySeparated(c.idx, prev_c)) { far_from_chosen = false; break; }
           }
           if (far_from_chosen) {
             cand_indices.push_back(c.idx);
@@ -3416,13 +3615,13 @@ private:
         if (best_prox_idx >= 0) {
           bool already_covered = false;
           for (int prev_c : cand_indices) {
-            if (std::abs(best_prox_idx - prev_c) < min_cand_sep) { already_covered = true; break; }
+            if (!candsPhysicallySeparated(best_prox_idx, prev_c)) { already_covered = true; break; }
           }
           if (!already_covered) cand_indices.push_back(best_prox_idx);
 
           bool lg_already_covered = false;
           for (int prev_c : lg_cand_indices) {
-            if (std::abs(best_prox_idx - prev_c) < min_cand_sep) { lg_already_covered = true; break; }
+            if (!candsPhysicallySeparated(best_prox_idx, prev_c)) { lg_already_covered = true; break; }
           }
           if (!lg_already_covered) lg_cand_indices.push_back(best_prox_idx);
         }
@@ -3447,9 +3646,11 @@ private:
     for (int old_i : cand_indices) {
       if (kf_gen != reset_gen_.load(std::memory_order_acquire)) return;
       VirtualAnchorKeyframe old_kf, cur_kf;
+      PoseGraphNode6DoF old_node_snap, cur_node_snap;
       double path_len_m = 0.0;
       bool obj_mode = false;
-      if (!loadCandidateKeyframes(old_i, cur_idx, kf_gen, old_kf, cur_kf, path_len_m, obj_mode)) {
+      if (!loadCandidateKeyframes(old_i, cur_idx, kf_gen, old_kf, cur_kf,
+                                  old_node_snap, cur_node_snap, path_len_m, obj_mode)) {
         continue;
       }
       if (cur_kf.n_kp <= 0 || old_kf.n_kp <= 0 ||
@@ -3468,7 +3669,8 @@ private:
       LoopAttemptRecord att;
       bool uw_rolled_back = false;
       if (verifyCandidateFromPairs(
-              old_kf, cur_kf, old_i, cur_idx, path_len_m, obj_mode, kf_gen,
+              old_kf, cur_kf, old_node_snap, cur_node_snap,
+              old_i, cur_idx, path_len_m, obj_mode, kf_gen,
               pairs_buf.data(), n_mnn, /*used_cpu_mnn=*/true, /*record_rejections=*/!lg_ready,
               edge, cand_ev, att, uw_rolled_back)) {
         recordRawMatchTrace(kf_gen, old_i, cur_idx, pairs_buf.data(), n_mnn);
@@ -3485,9 +3687,11 @@ private:
       for (int old_i : lg_cand_indices) {
         if (kf_gen != reset_gen_.load(std::memory_order_acquire)) return;
         VirtualAnchorKeyframe old_kf, cur_kf;
+        PoseGraphNode6DoF old_node_snap, cur_node_snap;
         double path_len_m = 0.0;
         bool obj_mode = false;
-        if (!loadCandidateKeyframes(old_i, cur_idx, kf_gen, old_kf, cur_kf, path_len_m, obj_mode)) {
+        if (!loadCandidateKeyframes(old_i, cur_idx, kf_gen, old_kf, cur_kf,
+                                    old_node_snap, cur_node_snap, path_len_m, obj_mode)) {
           continue;
         }
         const int n_pairs = match_fn_(
@@ -3502,7 +3706,8 @@ private:
         LoopAttemptRecord att;
         bool uw_rolled_back = false;
         if (verifyCandidateFromPairs(
-                old_kf, cur_kf, old_i, cur_idx, path_len_m, obj_mode, kf_gen,
+                old_kf, cur_kf, old_node_snap, cur_node_snap,
+                old_i, cur_idx, path_len_m, obj_mode, kf_gen,
                 pairs_buf.data(), n_pairs, /*used_cpu_mnn=*/false, /*record_rejections=*/true,
                 edge, cand_ev, att, uw_rolled_back)) {
           cand_edge = edge;
@@ -3538,10 +3743,16 @@ private:
       if (ev.uw_zncc_inliers > 0) ++diag_.uw_zncc_hits;
       if (cand_uw_zncc_rolled_back) ++diag_.uw_zncc_rollbacks;
 
-      // Prune stale unconfirmed hits older than CONFIRM_MAX_KF_GAP keyframes.
+      // Prune stale unconfirmed hits older than BOTH CONFIRM_MAX_KF_GAP keyframes AND 22 cm / 45 deg
+      // physical travel so Tight / Super-Tight (e.g. 4 mm) keyframe spacing never expires hit #1
+      // before the next 25 mm loop-search cadence runs.
       pending_loops_.erase(
           std::remove_if(pending_loops_.begin(), pending_loops_.end(), [&](const PendingLoopHit &h) {
-            return (cur_idx - h.cur_kf) > CONFIRM_MAX_KF_GAP || h.cur_kf >= cur_idx;
+            if (h.cur_kf < 0 || h.cur_kf >= cur_idx) return true;
+            if ((cur_idx - h.cur_kf) <= CONFIRM_MAX_KF_GAP) return false;
+            const double d_travel = cum_dist_m_[cur_idx] - cum_dist_m_[h.cur_kf];
+            const double d_rot = cum_rot_deg_[cur_idx] - cum_rot_deg_[h.cur_kf];
+            return d_travel > 0.22 || d_rot > 45.0;
           }),
           pending_loops_.end());
 
@@ -3738,12 +3949,17 @@ private:
   bool loadCandidateKeyframes(
       int old_i, int cur_i, uint64_t expected_gen,
       VirtualAnchorKeyframe &old_kf, VirtualAnchorKeyframe &cur_kf,
+      PoseGraphNode6DoF &old_node, PoseGraphNode6DoF &cur_node,
       double &path_len_m, bool &obj_mode) {
     std::lock_guard<std::mutex> mlk(map_mtx_);
     if (expected_gen != reset_gen_.load(std::memory_order_acquire)) return false;
-    if (old_i < 0 || cur_i >= (int)keyframes_.size() || old_i >= cur_i) return false;
+    if (old_i < 0 || cur_i >= (int)keyframes_.size() || cur_i >= (int)graph_nodes_.size() || old_i >= cur_i) {
+      return false;
+    }
     old_kf = keyframes_[old_i];
     cur_kf = keyframes_[cur_i];
+    old_node = graph_nodes_[old_i];
+    cur_node = graph_nodes_[cur_i];
     obj_mode = cur_kf.roi_active && old_kf.roi_active;
     const double req_path_m = obj_mode ? OBJ_MIN_LOOP_PATH_DIST_M : MIN_LOOP_PATH_DIST_M;
     const double req_rot_deg = obj_mode ? OBJ_MIN_LOOP_CUM_ROT_DEG : MIN_LOOP_CUM_ROT_DEG;
@@ -3757,6 +3973,8 @@ private:
   bool verifyCandidateFromPairs(
       const VirtualAnchorKeyframe &old_kf,
       const VirtualAnchorKeyframe &cur_kf,
+      const PoseGraphNode6DoF &old_node,
+      const PoseGraphNode6DoF &cur_node,
       int old_i,
       int cur_i,
       double path_len_m,
@@ -5066,22 +5284,36 @@ private:
     const Eigen::Matrix3d R_WI_cur_pnp = R_WC_cur_pnp * cur_kf.R_IC.transpose();
     const Eigen::Vector3d p_IinW_cur_pnp = p_CinW_cur_pnp - R_WI_cur_pnp * cur_kf.t_IC;
 
-    // Exact gimbal-free Z-axis yaw drift between PnP and raw VIO (works in portrait & straight-down!).
-    const double dyaw_loop = Drift4DoF::relativeYawZ(R_WI_cur_pnp, cur_kf.R_WI_vio);
-    const double implied_dyaw_deg = std::fabs(dyaw_loop) * (180.0 / M_PI);
-    const double implied_dp_m = (p_IinW_cur_pnp - cur_kf.p_IinW_vio).norm();
-    out_att.imp_mm = std::isfinite(implied_dp_m) ? implied_dp_m * 1000.0 : 999.0;
-    out_att.imp_yaw_deg = std::isfinite(implied_dyaw_deg) ? implied_dyaw_deg : 99.0;
+    // Express relative SE(3) loop measurement in old_kf's IMU body frame so we can check BOTH
+    // raw VIO drift AND residual drift relative to the already-optimized 6-DoF pose graph!
+    const Eigen::Matrix3d R_rel_meas = Drift6DoF::projectSO3(old_kf.R_WI_vio.transpose() * R_WI_cur_pnp);
+    const Eigen::Vector3d t_rel_meas = old_kf.R_WI_vio.transpose() * (p_IinW_cur_pnp - old_kf.p_IinW_vio);
+
+    const double dyaw_raw = Drift4DoF::relativeYawZ(R_WI_cur_pnp, cur_kf.R_WI_vio);
+    const double raw_dyaw_deg = std::fabs(dyaw_raw) * (180.0 / M_PI);
+    const double raw_dp_m = (p_IinW_cur_pnp - cur_kf.p_IinW_vio).norm();
+
+    const Eigen::Matrix3d R_WI_cur_graph = old_node.R_opt_mat * R_rel_meas;
+    const Eigen::Vector3d p_IinW_cur_graph = old_node.p_opt + old_node.R_opt_mat * t_rel_meas;
+    const double dyaw_graph = Drift4DoF::relativeYawZ(R_WI_cur_graph, cur_node.R_opt_mat);
+    const double graph_dyaw_deg = std::fabs(dyaw_graph) * (180.0 / M_PI);
+    const double graph_dp_m = (p_IinW_cur_graph - cur_node.p_opt).norm();
+
+    const double eff_dyaw_deg = std::min(raw_dyaw_deg, graph_dyaw_deg);
+    const double eff_dp_m = std::min(raw_dp_m, graph_dp_m);
+    out_att.imp_mm = std::isfinite(eff_dp_m) ? eff_dp_m * 1000.0 : 999.0;
+    out_att.imp_yaw_deg = std::isfinite(eff_dyaw_deg) ? eff_dyaw_deg : 99.0;
     const double dt_sec = std::max(0.0, cur_kf.ts - old_kf.ts);
     const double max_dp_m = PoseGraph4DoF::maxImpliedPosErrM(path_len_m, dt_sec);
-    const double max_dyaw_deg = PoseGraph4DoF::maxImpliedYawDeg(path_len_m, dt_sec);
-    if (!std::isfinite(dyaw_loop) || implied_dyaw_deg > max_dyaw_deg || implied_dp_m > max_dp_m) {
+    const double high_conf_yaw_bonus = (final_inliers >= 22 && grav_err_deg <= 1.4) ? 0.65 : 0.0;
+    const double max_dyaw_deg = std::min(5.0, PoseGraph4DoF::maxImpliedYawDeg(path_len_m, dt_sec) + high_conf_yaw_bonus);
+    if (!std::isfinite(dyaw_raw) || eff_dyaw_deg > max_dyaw_deg || eff_dp_m > max_dp_m) {
       out_att.reason = "physics";
       if (record_rejections) {
         recordRejectedAttempt(expected_gen, &LoopDiagStats::rej_physics, out_att, true);
         VLLOG("LOOP rejected (kf=%d->%d, inl=%d): physics drift gate imp=%.1fmm/%.2fdeg > max=%.1fmm/%.2fdeg (path=%.2fm, dt=%.1fs)",
               old_i, cur_i, final_inliers,
-              implied_dp_m * 1000.0, implied_dyaw_deg,
+              eff_dp_m * 1000.0, eff_dyaw_deg,
               max_dp_m * 1000.0, max_dyaw_deg, path_len_m, dt_sec);
       }
       return false;
@@ -5091,8 +5323,8 @@ private:
     // (preserving PoseLib P3P + Cauchy + UW/Wide ZNCC roll/pitch alongside yaw & XYZ!).
     out_edge.from_idx = old_i;
     out_edge.to_idx = cur_i;
-    out_edge.R_rel = Drift6DoF::projectSO3(old_kf.R_WI_vio.transpose() * R_WI_cur_pnp);
-    out_edge.t_rel = old_kf.R_WI_vio.transpose() * (p_IinW_cur_pnp - old_kf.p_IinW_vio);
+    out_edge.R_rel = R_rel_meas;
+    out_edge.t_rel = t_rel_meas;
     out_edge.inliers = final_inliers;
     const double inlier_w = std::clamp(0.70 + 0.045 * std::max(0, final_inliers - 14), 0.70, 2.0);
     const double epi_w = std::clamp(0.85 + 0.008 * std::max(0, epi_inliers - 20), 0.85, 1.35);
@@ -5117,8 +5349,8 @@ private:
     out_ev.obj_mode = obj_mode;
     out_ev.reproj_px = med_reproj_px;
     out_ev.grav_err_deg = grav_err_deg;
-    out_ev.implied_shift_mm = implied_dp_m * 1000.0;
-    out_ev.implied_yaw_deg = implied_dyaw_deg;
+    out_ev.implied_shift_mm = eff_dp_m * 1000.0;
+    out_ev.implied_yaw_deg = eff_dyaw_deg;
     return true;
   }
 
@@ -5179,6 +5411,12 @@ private:
   std::vector<RawMatchTrace> match_traces_;
   int last_loop_kf_idx_ = -100;
   int patch_kf_count_ = 0;
+  double last_loop_search_cum_dist_ = -1.0;
+  double last_loop_search_cum_rot_ = -1.0;
+  double last_loop_search_ts_ = -1.0;
+  std::atomic<double> snap_dist_m_{SNAPSHOT_DIST_M};
+  std::atomic<double> snap_angle_deg_{SNAPSHOT_ANGLE_DEG};
+  std::atomic<double> snap_heartbeat_sec_{0.80};
   size_t luma_ram_budget_bytes_ = LOOP_DEFAULT_LUMA_RAM_BUDGET_BYTES;
   size_t luma_ram_bytes_ = 0;
 

@@ -175,7 +175,10 @@ pub struct Engine {
     /// Camera-frame laser points for this frame (mm), for the offline recorder.
     laser_cam: Vec<[f32; 3]>,
     full_roi: Roi,
-    /// Dynamic tracked stripe corridor ROI for freehand 60 FPS VIO capture (auto-falls back to full_roi).
+    /// Laser-plane epipolar positive-depth ROI (`Z in [60..3000] mm`) when a plane is calibrated/locked.
+    epipolar_roi: Roi,
+    epipolar_miss_streak: u32,
+    /// Dynamic tracked stripe corridor ROI for freehand 60 FPS VIO capture (auto-falls back to epipolar/full_roi).
     tracked_roi: Roi,
     tracked_roi_valid: bool,
     tracked_roi_vertical: bool,
@@ -238,11 +241,19 @@ impl Engine {
             laser: {
                 let mut d = LaserDetector::default();
                 d.set_gpu_mode(if cfg.laser.gpu { GpuLaserMode::Auto } else { GpuLaserMode::ForceCpu });
+                #[cfg(target_os = "android")]
+                if cfg.laser.gpu {
+                    // Pre-warm Vulkan compute pipelines once during Engine startup so pressing
+                    // Start Scan never triggers a ~1.9 s lazy shader compilation freeze on `es-proc`.
+                    let _ = d.ensure_gpu_ready();
+                }
                 d
             },
             laser_px: Vec::new(),
             laser_cam: Vec::new(),
             full_roi: Roi::default(),
+            epipolar_roi: Roi::default(),
+            epipolar_miss_streak: 0,
             tracked_roi: Roi::default(),
             tracked_roi_valid: false,
             tracked_roi_vertical: true,
@@ -593,6 +604,15 @@ impl Engine {
         self.ext_roi_active = false;
         self.ext_roi_empty = false;
         self.ext_roi_paced_skip = false;
+        let active_plane_for_roi = if self.calib_active || self.plane_active {
+            None
+        } else if let Some(ext) = self.ext_plane {
+            Some(ext)
+        } else if ar.is_some() {
+            self.plane.as_ref().map(|p| (p.n, p.d))
+        } else {
+            self.usable_plane()
+        };
         if self.cfg.laser.enabled {
             if self.full_roi.spans.len() != f.height || self.full_roi.spans.first().map(|s| s.1) != Some(w) {
                 self.full_roi = Roi::full(f.width, f.height);
@@ -625,8 +645,14 @@ impl Engine {
                         if cx0 != sx0 || cx1 != sx1 {
                             self.ext_roi.spans.fill((cx0, cx1));
                         }
+                        if !self.plane_active
+                            && self.epipolar_miss_streak < 3
+                            && let Some((pn, pd)) = active_plane_for_roi
+                        {
+                            clip_roi_to_plane_epipolar(&mut self.ext_roi, &k, pn, pd, f.width, f.height);
+                        }
                         let full_area = (f.width * f.height).max(1);
-                        let ext_area = ((cx1 - cx0) as usize) * (cy1 - cy0);
+                        let ext_area = self.ext_roi.area();
                         let hi_scale = (f.width.max(f.height) as f32 / 1920.0).max(1.0);
                         let max_tracked_age = corridor_policy.max_tracked_age;
                         let min_tracked_pts = (40.0 * hi_scale).round() as usize;
@@ -739,8 +765,21 @@ impl Engine {
                 let max_tracked_age = corridor_policy.max_tracked_age;
                 let min_tracked_pts = (40.0 * hi_scale).round() as usize;
                 let full_area = (f.width * f.height).max(1);
-                // Reconstruct full-span tracked_roi from tracked_roi_bounds so transitioning from
-                // a Y-cropped 3D-Box ext_roi back into boxless freehand mode never scans a stale crop.
+                let have_epipolar = if !self.plane_active
+                    && self.epipolar_miss_streak < 3
+                    && let Some((pn, pd)) = active_plane_for_roi
+                {
+                    self.epipolar_roi.y0 = 0;
+                    self.epipolar_roi.spans.clear();
+                    self.epipolar_roi.spans.resize(f.height, (0, w));
+                    clip_roi_to_plane_epipolar(&mut self.epipolar_roi, &k, pn, pd, f.width, f.height);
+                    let ea = self.epipolar_roi.area();
+                    ea > 0 && ea < full_area
+                } else {
+                    false
+                };
+                // Reconstruct full-span tracked_roi from tracked_roi_bounds (intersected with the
+                // calibrated laser-plane epipolar depth band when active).
                 if self.tracked_roi_valid {
                     let (b_lo, b_hi) = self.tracked_roi_bounds;
                     if self.tracked_roi_vertical {
@@ -749,7 +788,17 @@ impl Engine {
                         if x1 > x0 {
                             self.tracked_roi.y0 = 0;
                             self.tracked_roi.spans.clear();
-                            self.tracked_roi.spans.resize(f.height, (x0, x1));
+                            if have_epipolar {
+                                self.tracked_roi.y0 = self.epipolar_roi.y0;
+                                self.tracked_roi.spans.extend(
+                                    self.epipolar_roi
+                                        .spans
+                                        .iter()
+                                        .map(|&(ex0, ex1)| (ex0.max(x0), ex1.min(x1))),
+                                );
+                            } else {
+                                self.tracked_roi.spans.resize(f.height, (x0, x1));
+                            }
                         } else {
                             self.tracked_roi_valid = false;
                         }
@@ -759,21 +808,38 @@ impl Engine {
                         if y1 > y0 {
                             self.tracked_roi.y0 = y0;
                             self.tracked_roi.spans.clear();
-                            self.tracked_roi.spans.resize(y1 - y0, (0, w));
+                            if have_epipolar {
+                                let ey0 = self.epipolar_roi.y0;
+                                let ey1 = self.epipolar_roi.y1();
+                                let iy0 = y0.max(ey0);
+                                let iy1 = y1.min(ey1);
+                                if iy1 > iy0 {
+                                    self.tracked_roi.y0 = iy0;
+                                    self.tracked_roi
+                                        .spans
+                                        .extend_from_slice(&self.epipolar_roi.spans[iy0 - ey0..iy1 - ey0]);
+                                } else {
+                                    self.tracked_roi_valid = false;
+                                }
+                            } else {
+                                self.tracked_roi.spans.resize(y1 - y0, (0, w));
+                            }
                         } else {
                             self.tracked_roi_valid = false;
                         }
                     }
                 }
+                let fallback_roi = if have_epipolar { &self.epipolar_roi } else { &self.full_roi };
+                let fallback_frac = fallback_roi.area() as f64 / full_area as f64;
                 let try_tracked = self.tracked_roi_valid
                     && self.tracked_roi_age < max_tracked_age
-                    && self.tracked_roi.area() * 100 < full_area * 60;
+                    && self.tracked_roi.area() > 0
+                    && self.tracked_roi.area() * 100 < fallback_roi.area().max(1) * 85;
                 let mut expand_next_frame = false;
                 if try_tracked {
                     roi_frac = self.tracked_roi.area() as f64 / full_area as f64;
                     found = self.laser.detect(f, &self.tracked_roi, &params, &mut self.laser_px);
                     self.tracked_roi_age += 1;
-                    // Check if stripe missed, dropped short, or approached within scaled pad of a clipped edge.
                     let edge_pad = 50.0f32 * hi_scale;
                     let (b_lo, b_hi) = self.tracked_roi_bounds;
                     let max_dim = if self.tracked_roi_vertical { f.width as u32 } else { f.height as u32 };
@@ -786,23 +852,19 @@ impl Engine {
                         || self.laser_px.len() < (min_tracked_pts / 2).max(16)
                         || (near_edge && corridor_policy.immediate_rescan_on_near_edge)
                     {
-                        roi_frac = 1.0;
-                        found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
+                        roi_frac = fallback_frac;
+                        found = self.laser.detect(f, fallback_roi, &params, &mut self.laser_px);
                         self.tracked_roi_age = 0;
                     } else if near_edge {
-                        // Pure CPU mode: avoid scanning twice on the same frame (which spikes latency 2x):
-                        // keep this frame's valid stripe and expand to full ROI on the next frame.
                         expand_next_frame = true;
                         self.tracked_roi_valid = false;
                         self.tracked_roi_age = 0;
                     }
                 } else {
-                    roi_frac = 1.0;
-                    found = self.laser.detect(f, &self.full_roi, &params, &mut self.laser_px);
+                    roi_frac = fallback_frac;
+                    found = self.laser.detect(f, fallback_roi, &params, &mut self.laser_px);
                     self.tracked_roi_age = 0;
                 }
-                // Update tracked corridor from current frame's detected stripe unless near_edge
-                // requested a next-frame full-frame expansion or GPU scans full-frame every frame.
                 if expand_next_frame || max_tracked_age == 0 {
                     self.tracked_roi_valid = false;
                 } else if found && self.laser_px.len() >= min_tracked_pts {
@@ -816,13 +878,14 @@ impl Engine {
                     }
                     let vertical = (max_y - min_y) >= (max_x - min_x);
                     if vertical {
-                        let pad = (f.width / 10).max(180);
+                        let pad = if gpu_laser_active {
+                            (f.width / 15).max(120)
+                        } else {
+                            (f.width / 10).max(180)
+                        };
                         let x0 = (min_x.floor() as isize - pad as isize).clamp(0, f.width as isize) as u32;
                         let x1 = (max_x.ceil() as isize + pad as isize).clamp(0, f.width as isize) as u32;
                         if x1 > x0 && ((x1 - x0) as usize) * 4 < f.width * 3 {
-                            self.tracked_roi.y0 = 0;
-                            self.tracked_roi.spans.clear();
-                            self.tracked_roi.spans.resize(f.height, (x0, x1));
                             self.tracked_roi_vertical = true;
                             self.tracked_roi_bounds = (x0, x1);
                             self.tracked_roi_valid = true;
@@ -830,13 +893,14 @@ impl Engine {
                             self.tracked_roi_valid = false;
                         }
                     } else {
-                        let pad = (f.height / 10).max(144);
+                        let pad = if gpu_laser_active {
+                            (f.height / 15).max(96)
+                        } else {
+                            (f.height / 10).max(144)
+                        };
                         let y0 = (min_y.floor() as isize - pad as isize).clamp(0, f.height as isize) as usize;
                         let y1 = (max_y.ceil() as isize + pad as isize).clamp(0, f.height as isize) as usize;
                         if y1 > y0 && (y1 - y0) * 4 < f.height * 3 {
-                            self.tracked_roi.y0 = y0;
-                            self.tracked_roi.spans.clear();
-                            self.tracked_roi.spans.resize(y1 - y0, (0, w));
                             self.tracked_roi_vertical = false;
                             self.tracked_roi_bounds = (y0 as u32, y1 as u32);
                             self.tracked_roi_valid = true;
@@ -860,6 +924,11 @@ impl Engine {
                     roi_frac = roi.area() as f64 / (f.width * f.height) as f64;
                     found = self.laser.detect(f, roi, &params, &mut self.laser_px);
                 }
+            }
+            if found {
+                self.epipolar_miss_streak = 0;
+            } else if active_plane_for_roi.is_some() && !ext_roi_empty {
+                self.epipolar_miss_streak = self.epipolar_miss_streak.saturating_add(1);
             }
             if let (true, Some(p)) = (found, pose) {
                 board_stripe = stripe::on_board(&self.laser_px, &k, &p, &vol);
@@ -1737,4 +1806,123 @@ fn remove_empty_session(photos: &Path) {
 /// the desktop prototype's fallback when nothing better is known: f = 1500 at 1920x1080.
 fn default_guess() -> Intrinsics {
     Intrinsics { fx: 1500.0, fy: 1500.0, cx: 960.0, cy: 540.0, dist: [0.0; 5], width: 1920.0, height: 1080.0 }
+}
+
+/// Intersects `roi` with the physical camera-space epipolar depth band `Z in [60, 3000] mm` of a
+/// calibrated/locked rigid laser plane `n·X = d`, eliminating the entire negative-depth half-space
+/// behind the laser infinity line (`Z <= 0`) and extreme near-field glare (`Z < 60 mm`) while
+/// accounting for exact Brown-Conrady lens distortion + rolling-shutter safety margin.
+fn clip_roi_to_plane_epipolar(
+    roi: &mut Roi,
+    k: &Intrinsics,
+    n: V3,
+    d: f64,
+    w: usize,
+    h: usize,
+) {
+    const Z_MIN_MM: f64 = 60.0;
+    const Z_MAX_MM: f64 = 3000.0;
+    if roi.spans.is_empty()
+        || w == 0
+        || h == 0
+        || !d.is_finite()
+        || d.abs() < 12.0
+        || k.fx <= 10.0
+        || k.fy <= 10.0
+        || (n[0].abs() < 0.25 && n[1].abs() < 0.25)
+    {
+        return;
+    }
+    let hi_scale = (w.max(h) as f64 / 1920.0).max(1.0);
+    let base_pad = 84.0 * hi_scale;
+
+    if n[0].abs() >= n[1].abs() {
+        let mut dist_pad = 0.0f64;
+        let y0 = roi.y0;
+        let n_rows = roi.spans.len();
+        for s in 0..=8 {
+            let ry = (s * n_rows.saturating_sub(1)) / 8;
+            let yn = ((y0 + ry) as f64 - k.cy) / k.fy;
+            for z in [Z_MIN_MM, Z_MAX_MM] {
+                let xn = (d / z - n[2] - n[1] * yn) / n[0];
+                if xn.abs() <= 2.5
+                    && let Some(proj) = k.project([xn * z, yn * z, z])
+                {
+                    let u_pin = k.cx + k.fx * xn;
+                    dist_pad = dist_pad.max((proj[0] - u_pin).abs());
+                }
+            }
+        }
+        let pad = base_pad + dist_pad.min(180.0 * hi_scale);
+        for (ry, span) in roi.spans.iter_mut().enumerate() {
+            if span.1 <= span.0 {
+                continue;
+            }
+            let yn = ((y0 + ry) as f64 - k.cy) / k.fy;
+            let u_near = k.cx + k.fx * ((d / Z_MIN_MM - n[2] - n[1] * yn) / n[0]);
+            let u_far = k.cx + k.fx * ((d / Z_MAX_MM - n[2] - n[1] * yn) / n[0]);
+            let lo = (u_near.min(u_far) - pad).floor().clamp(0.0, w as f64) as u32;
+            let hi = (u_near.max(u_far) + pad).ceil().clamp(0.0, w as f64) as u32;
+            let s0 = span.0.max(lo);
+            let s1 = span.1.min(hi);
+            *span = if s1 > s0 { (s0, s1) } else { (0, 0) };
+        }
+        if let Some(first) = roi.spans.iter().position(|&(a, b)| b > a) {
+            let last = roi.spans.iter().rposition(|&(a, b)| b > a).unwrap_or(first);
+            roi.spans.truncate(last + 1);
+            if first > 0 {
+                roi.spans.drain(0..first);
+                roi.y0 += first;
+            }
+        } else {
+            roi.spans.clear();
+        }
+    } else {
+        let (mut x_min, mut x_max) = (w as u32, 0u32);
+        for &(a, b) in &roi.spans {
+            if b > a {
+                x_min = x_min.min(a);
+                x_max = x_max.max(b.min(w as u32));
+            }
+        }
+        if x_max <= x_min {
+            return;
+        }
+        let mut dist_pad = 0.0f64;
+        let mut v_lo_f = f64::INFINITY;
+        let mut v_hi_f = f64::NEG_INFINITY;
+        for s in 0..=8 {
+            let x = x_min as f64 + (x_max - x_min) as f64 * (s as f64 / 8.0);
+            let xn = (x - k.cx) / k.fx;
+            for z in [Z_MIN_MM, Z_MAX_MM] {
+                let yn = (d / z - n[2] - n[0] * xn) / n[1];
+                let v_pin = k.cy + k.fy * yn;
+                v_lo_f = v_lo_f.min(v_pin);
+                v_hi_f = v_hi_f.max(v_pin);
+                if yn.abs() <= 2.5
+                    && let Some(proj) = k.project([xn * z, yn * z, z])
+                {
+                    dist_pad = dist_pad.max((proj[1] - v_pin).abs());
+                }
+            }
+        }
+        let pad = base_pad + dist_pad.min(180.0 * hi_scale);
+        let vlo = (v_lo_f - pad).floor().clamp(0.0, h as f64) as usize;
+        let vhi = (v_hi_f + pad).ceil().clamp(0.0, h as f64) as usize;
+        let old_y0 = roi.y0;
+        let old_y1 = roi.y1().min(h);
+        let new_y0 = old_y0.max(vlo);
+        let new_y1 = old_y1.min(vhi);
+        if new_y1 <= new_y0 {
+            roi.spans.clear();
+        } else {
+            if new_y1 < old_y1 {
+                roi.spans.truncate(new_y1 - old_y0);
+            }
+            if new_y0 > old_y0 {
+                roi.spans.drain(0..(new_y0 - old_y0));
+                roi.y0 = new_y0;
+            }
+        }
+    }
 }

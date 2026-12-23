@@ -2333,8 +2333,16 @@ void Estimator::optimization()
     if (use_fast_lm)
     {
         FastSchurLmSolver::Options lm_opt;
-        lm_opt.max_iterations = fast_non_kf ? std::min(max_iters, 5) : max_iters;
-        lm_opt.max_time_sec = fast_non_kf ? std::min(max_time_sec, 0.015) : max_time_sec;
+        // Adaptive thermal/load budget: initialization keeps full 15 iters / 80 ms, non-KFs cap at
+        // 5 iters, and when the previous nonlinear solve exceeded 12 ms (e.g. heavy 140-feature window
+        // or warm CPU clocks), cap live keyframe polish at 6 iters / 14 ms so 60 Hz stays locked.
+        const bool thermal_trim = (solver_flag == NON_LINEAR && !fast_non_kf && last_ceres_ms_ > 12.0);
+        lm_opt.max_iterations = fast_non_kf
+            ? std::min(max_iters, 5)
+            : (thermal_trim ? std::min(max_iters, 6) : max_iters);
+        lm_opt.max_time_sec = fast_non_kf
+            ? std::min(max_time_sec, 0.015)
+            : (thermal_trim ? std::min(max_time_sec, 0.014) : max_time_sec);
         lm_opt.num_threads = ceres_num_threads_;
         TicToc t_solver;
         const FastSchurLmSolver::Summary sum = fast_lm_solver_.solve(lm_opt);

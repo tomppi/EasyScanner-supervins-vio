@@ -127,6 +127,7 @@ impl<'a> CachedRoiYuv<'a> {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     fn from_gpu(
         width: usize,
@@ -158,6 +159,7 @@ impl<'a> CachedRoiYuv<'a> {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     fn y_row(&self, y: usize) -> &'a [u8] {
         let off = (y - self.y0) * self.y_stride;
@@ -819,33 +821,41 @@ fn pin_laser_rayon_worker_to_big_laser() {
     if tiers.len() < 2 {
         return;
     }
-    let big: Vec<usize> = if tiers.len() == 2 {
-        tiers[1].1.clone()
-    } else {
+    // Pin Rayon's 2 laser workers 1:1 to dedicated `BIG_LASER` (lower half of BIG, e.g. cpu3..4)
+    // so `par_iter` barriers are never preempted by `vio-vis` (`PRIME`) or `vio-stlk` (`BIG_VIO`),
+    // with automatic fallback to `BIG` and per-core online `fast_all` probing if any core is gated.
+    let big: Vec<usize> = if tiers.len() >= 3 {
         tiers[1..tiers.len() - 1].iter().flat_map(|t| t.1.iter().copied()).collect()
-    };
-    let target: &[usize] = if big.len() >= 4 {
-        &big[..big.len() / 2]
-    } else if big.len() == 3 {
-        &big[..1]
     } else {
-        &big[..]
+        tiers[1].1.clone()
     };
-    if target.is_empty() {
+    let fast_all: Vec<usize> = tiers[1..].iter().flat_map(|t| t.1.iter().copied()).collect();
+    if fast_all.is_empty() {
         return;
     }
+    let big_laser: &[usize] = if big.len() >= 2 { &big[..big.len() / 2] } else { &big[..] };
     let bits_per_word = std::mem::size_of::<usize>() * 8;
-    let mut mask = [0usize; 16];
-    for &cpu in target {
-        let word = cpu / bits_per_word;
-        let bit = cpu % bits_per_word;
-        if word < mask.len() {
-            mask[word] |= 1usize << bit;
+    let try_pin = |cpus: &[usize]| -> bool {
+        if cpus.is_empty() {
+            return false;
         }
+        let mut mask = [0usize; 16];
+        let mut any = false;
+        for &cpu in cpus {
+            let word = cpu / bits_per_word;
+            let bit = cpu % bits_per_word;
+            if word < mask.len() {
+                mask[word] |= 1usize << bit;
+                any = true;
+            }
+        }
+        any && unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) == 0 }
+    };
+    if try_pin(big_laser) || try_pin(&big) || try_pin(&fast_all) {
+        return;
     }
-    unsafe {
-        let _ = sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr());
-    }
+    let allowed_fast: Vec<usize> = fast_all.into_iter().filter(|&c| try_pin(&[c])).collect();
+    let _ = try_pin(&allowed_fast);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -934,6 +944,8 @@ pub struct LaserDetector {
     merged_fwhm: Vec<f32>,
     merge_grid: Vec<(u32, u32)>,
     out_fwhm: Vec<f32>,
+    steger_normals: Vec<[f32; 3]>,
+    gpu_steger_pts: Vec<crate::gpu_laser::GpuStegerPt>,
     gpu: Option<crate::gpu_laser::GpuLaserPass1>,
     gpu_init_attempted: bool,
     gpu_mode: GpuLaserMode,
@@ -1014,23 +1026,10 @@ impl LaserDetector {
 
         self.row_peaks.resize(h, LinePeaks::default());
         self.col_peaks.resize(w, LinePeaks::default());
-        INIT_LASER_RAYON.call_once(|| {
-            // Match the 2 dedicated BIG_LASER cores (cpu3..4 on Fold5) 1:1 with 2 Rayon workers
-            // explicitly pinned to BIG_LASER (nice -4) even if first initialized while es-proc
-            // was temporarily unpinned during VIO model startup.
-            let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .thread_name(|i| format!("es-laser-{i}"))
-                .start_handler(|_| {
-                    #[cfg(target_os = "android")]
-                    pin_laser_rayon_worker_to_big_laser();
-                })
-                .build_global();
-        });
         let rows = y1 - y0;
         let n_bands = rows
             .div_ceil(64)
-            .clamp(rayon::current_num_threads(), 32)
+            .clamp(2, 32)
             .min(rows)
             .max(1);
         let band_rows = rows.div_ceil(n_bands);
@@ -1074,11 +1073,10 @@ impl LaserDetector {
         let strong_thresh_q8: u16 = (p.thresh as u16) << 8;
         let max_plat_r = (halo_r * 2 + 4).max(20);
 
-        // ── Hybrid GPU Phase 1 (`laser_pass1.comp`) + CPU Phase 2 (`BIG_LASER` Rayon) ──
-        // GPU runs dense 2D per-pixel YUV->response filtering (~1.5 ms on Adreno 740); CPU runs
-        // sparse 1D row/column peak walks over HOST_CACHED `row_meta` + `resp_q8` (~1-2 ms on 2x
-        // 2.8 GHz out-of-order cores, skipping blank rows via `row_meta` and skipping column scans
-        // via `should_skip_col_pass`), avoiding ~20 ms of wave64 SIMT serial scanline divergence.
+        // ── Full-GPU Vulkan Pipeline (Stage 1: pass1 + row_peaks + col_reduce;
+        //    optional Stage 2A: col_peaks + col_sat_apply; Stage 2B: 1D Normal-Steger) ──
+        // Zero CPU pixel/scanline/Hessian loops, zero 2.76 MB response readback, and zero Rayon
+        // `es-laser` threads woken when GPU compute is active.
         let try_gpu = match self.gpu_mode {
             GpuLaserMode::ForceCpu => false,
             GpuLaserMode::ForceGpu => true,
@@ -1090,199 +1088,63 @@ impl LaserDetector {
         }
         if try_gpu {
             if let Some(gpu) = self.gpu.as_mut() {
-                if let Some(gpu_out) = gpu.run_pass1(
-                    f,
-                    roi,
-                    y0,
-                    y1,
-                    is_red,
-                    min_sat,
-                    red_cut4,
-                    grn_v_cut4,
-                    grn_s_cut4,
-                    n_bands,
-                    band_rows,
-                    win,
-                    halo_r,
-                    halo_min,
-                    max_plat_r,
-                    low_peak_val,
-                    low_min_mass,
-                    min_sep,
-                    strong_thresh_q8,
-                    min_col_v_without_halo,
-                ) {
-                    self.stats.gpu_used = true;
-                    let up_ms = gpu_out.upload_ms;
-                    let disp_ms = gpu_out.dispatch_ms;
-                    self.gpu_frames += 1;
-                    self.gpu_up_sum_ms += up_ms as f64;
-                    self.gpu_disp_sum_ms += disp_ms as f64;
-                    if self.gpu_frames == 1 || self.gpu_frames % 60 == 0 {
-                        let denom = if self.gpu_frames == 1 { 1.0 } else { 60.0 };
-                        log::info!(
-                            "GpuLaserHybridP1 frames={} dev='{}' {}x{} roi={}px upload={:.2}ms gpuP1={:.2}ms (cached={}, coherent={})",
-                            self.gpu_frames,
-                            gpu_out.device_name,
-                            w,
-                            h,
-                            roi.area(),
-                            self.gpu_up_sum_ms / denom,
-                            self.gpu_disp_sum_ms / denom,
-                            gpu_out.readback_cached,
-                            gpu_out.readback_coherent,
-                        );
-                        self.gpu_up_sum_ms = 0.0;
-                        self.gpu_disp_sum_ms = 0.0;
-                    }
-
-                    let stride_u16 = gpu_out.resp_stride_u16;
-                    let cf = CachedRoiYuv::from_gpu(
-                        w,
-                        h,
+                'gpu_full: {
+                    let Some(s1_out) = gpu.run_stage1(
+                        f,
+                        roi,
                         y0,
-                        gpu_out.cy_lo,
-                        gpu_out.y_cached,
-                        gpu_out.y_stride_bytes,
-                        gpu_out.uv_cached,
-                        gpu_out.uv_stride_bytes,
-                        gpu_out.uv_nv21,
-                    );
-                    if self.bands.len() < n_bands {
-                        self.bands.resize_with(n_bands, Band::default);
-                    }
+                        y1,
+                        is_red,
+                        min_sat,
+                        red_cut4,
+                        grn_v_cut4,
+                        grn_s_cut4,
+                        n_bands,
+                        band_rows,
+                        win,
+                        halo_r,
+                        halo_min,
+                        max_plat_r,
+                        low_peak_val,
+                        low_min_mass,
+                        min_sep,
+                        strong_thresh_q8,
+                        min_col_v_without_halo,
+                    ) else {
+                        break 'gpu_full;
+                    };
 
-                    // CPU Phase 2a: parallel row-band peak extraction + sparse [dirty_lo..dirty_hi]
-                    // column band stats directly over mapped `HOST_CACHED` GPU `resp_q8` + `row_meta`.
-                    gpu_out
-                        .resp_q8
-                        .par_chunks_mut(band_rows * stride_u16)
-                        .zip(gpu_out.row_meta.par_chunks_mut(band_rows))
-                        .zip(self.row_peaks[y0..y1].par_chunks_mut(band_rows))
-                        .zip(self.bands[..n_bands].par_iter_mut())
-                        .enumerate()
-                        .for_each(|(bi, (((resp_band, meta_band), peaks_band), band))| {
-                            band.col_val.clear();
-                            band.col_val.resize(w, 0);
-                            band.col_row.clear();
-                            band.col_row.resize(w, 0);
-                            band.col_y_lo.clear();
-                            band.col_y_lo.resize(w, h as u32);
-                            band.col_y_hi.clear();
-                            band.col_y_hi.resize(w, 0);
-                            band.hist_delta.clear();
-                            band.hist_delta.resize(256, 0);
-                            let by0 = y0 + bi * band_rows;
-                            for (ri, ((row_stride_slice, meta), line_peaks)) in resp_band
-                                .chunks_mut(stride_u16)
-                                .zip(meta_band.iter_mut())
-                                .zip(peaks_band.iter_mut())
-                                .enumerate()
-                            {
-                                line_peaks.clear();
-                                let y = by0 + ri;
-                                let yu = y as u32;
-                                let (sx0, sx1) = roi.spans[y - roi.y0];
-                                let (sx0, sx1) = ((sx0 as usize).min(w), (sx1 as usize).min(w));
-                                let mut dirty_lo = meta[0];
-                                let mut dirty_hi = meta[1];
-                                let best_u32 = meta[2];
-                                let best_x = meta[3] as usize;
-                                if sx1 <= sx0 || best_u32 == 0 || dirty_lo >= dirty_hi {
-                                    continue;
-                                }
-                                let row_out = &mut row_stride_slice[..w];
-                                let dlo = (dirty_lo as usize).min(w);
-                                let dhi = (dirty_hi as usize).min(w);
-                                for (off, &v) in row_out[dlo..dhi].iter().enumerate() {
-                                    if v != 0 {
-                                        let x = dlo + off;
-                                        if yu < band.col_y_lo[x] {
-                                            band.col_y_lo[x] = yu;
-                                        }
-                                        if yu + 1 > band.col_y_hi[x] {
-                                            band.col_y_hi[x] = yu + 1;
-                                        }
-                                        if v > band.col_val[x] {
-                                            band.col_val[x] = v;
-                                            band.col_row[x] = yu;
-                                        }
-                                    }
-                                }
-                                let y_row = cf.y_row(y);
-                                extract_row_peaks_from_resp(
-                                    &cf,
-                                    y,
-                                    w,
-                                    cw,
-                                    ch,
-                                    sx0,
-                                    sx1,
-                                    y_row,
-                                    row_out,
-                                    band,
-                                    line_peaks,
-                                    best_u32 as u16,
-                                    best_x,
-                                    &mut dirty_lo,
-                                    &mut dirty_hi,
-                                    color,
-                                    win,
-                                    halo_r,
-                                    halo_min,
-                                    max_plat_r,
-                                    low_peak_val,
-                                    low_min_mass,
-                                    min_sep,
-                                    strong_thresh_q8,
-                                    false,
-                                );
-                                meta[0] = dirty_lo;
-                                meta[1] = dirty_hi;
-                            }
-                        });
-
-                    let mut hist = *gpu_out.hist;
-                    for band in &self.bands[..n_bands] {
-                        for (hv, &dv) in hist.iter_mut().zip(&band.hist_delta) {
-                            if dv != 0 {
-                                *hv = (*hv as i64 + dv as i64).max(0) as u32;
-                            }
-                        }
-                    }
+                    let hist = *s1_out.hist;
+                    unpack_gpu_peaks_slice(s1_out.row_peaks_u32, &mut self.row_peaks[y0..y1]);
 
                     self.col_val.clear();
                     self.col_val.resize(w, 0);
-                    self.col_row.clear();
-                    self.col_row.resize(w, 0);
-                    self.col_y_lo.clear();
-                    self.col_y_lo.resize(w, h as u32);
-                    self.col_y_hi.clear();
-                    self.col_y_hi.resize(w, 0);
-                    for band in &self.bands[..n_bands] {
-                        for x in 0..w {
-                            if band.col_val[x] > self.col_val[x] {
-                                self.col_val[x] = band.col_val[x];
-                                self.col_row[x] = band.col_row[x];
-                            }
-                            if band.col_y_lo[x] < self.col_y_lo[x] {
-                                self.col_y_lo[x] = band.col_y_lo[x];
-                            }
-                            if band.col_y_hi[x] > self.col_y_hi[x] {
-                                self.col_y_hi[x] = band.col_y_hi[x];
+                    for sbi in 0..s1_out.n_sub {
+                        let sub_slice = &s1_out.col_max_packed[sbi * w..(sbi + 1) * w];
+                        for (cv, &pk) in self.col_val.iter_mut().zip(sub_slice.iter()) {
+                            let v = (pk >> 16) as u16;
+                            if v > *cv {
+                                *cv = v;
                             }
                         }
                     }
+                    let resp_stride_u32 = s1_out.resp_stride_u32;
+                    let up_ms = s1_out.upload_ms;
+                    let readback_cached = s1_out.readback_cached;
+                    let readback_coherent = s1_out.readback_coherent;
 
                     let peak = (1..256).rev().find(|&i| hist[i] > 0).unwrap_or(0);
+                    self.stats.gpu_used = true;
                     self.stats.peak = peak as u8;
                     if (peak as f32) < (p.thresh as f32).max(1.0) {
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
                         return false;
                     }
                     let level = (p.thresh as f32).max(p.frac * peak as f32);
                     let above: u32 = hist[(level.floor() as usize + 1).min(256)..].iter().sum();
                     self.stats.above_level = above;
                     if (above as usize) < p.min_points {
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
                         return false;
                     }
 
@@ -1321,15 +1183,11 @@ impl LaserDetector {
                     );
                     let min_strong_cols = (tol.min_chain / 3).max(5).min(tol.min_chain);
                     let mut active_col_count = 0usize;
-                    let mut strong_col_count = 0usize;
                     if !skip_col_pass {
                         for x in 0..w {
                             let v0 = self.col_val[x];
                             if v0 >= low_peak_val && (v0 >= halo_min || v0 > min_col_v_without_halo) {
                                 active_col_count += 1;
-                                if v0 >= strong_val_floor {
-                                    strong_col_count += 1;
-                                }
                             }
                         }
                     }
@@ -1340,415 +1198,28 @@ impl LaserDetector {
                             self.col_fwhm.clear();
                             break 'gpu_col_pass 0.0;
                         }
-                        // CPU Phase 2b: restore saturated white-hot cores on halo-bright columns
-                        // directly in-place inside `gpu_out.resp_q8` + `gpu_out.row_meta` (zero
-                        // `col_sat_sorted` allocations and zero per-pixel binary searches), merging
-                        // overlapping band windows so each `(x, yy)` is scanned at most once.
-                        #[inline(always)]
-                        fn gpu_base_at(
-                            resp: &[u16],
-                            stride: usize,
-                            meta: &[[u32; 4]],
-                            y0: usize,
-                            x: usize,
-                            yy: usize,
-                        ) -> u16 {
-                            let ry = yy - y0;
-                            let m = meta[ry];
-                            let xu = x as u32;
-                            if m[2] == 0 || xu < m[0] || xu >= m[1] {
-                                0
-                            } else {
-                                resp[ry * stride + x]
-                            }
-                        }
-                        #[inline(always)]
-                        fn gpu_col_at(
-                            resp: &[u16],
-                            stride: usize,
-                            meta: &[[u32; 4]],
-                            _col_sat: (),
-                            y0: usize,
-                            x: usize,
-                            yy: usize,
-                        ) -> u16 {
-                            gpu_base_at(resp, stride, meta, y0, x, yy)
-                        }
-
-                        let resp_rw: &mut [u16] = gpu_out.resp_q8;
-                        let meta_rw: &mut [[u32; 4]] = gpu_out.row_meta;
-                        let mut col_sat_fill: Vec<(usize, u8)> = Vec::new();
-                        let mut col_windows: Vec<(usize, usize)> = Vec::with_capacity(n_bands);
-                        let max_core = halo_r * 2;
-                        let rad = max_core + win;
+                        let Some(col_peaks_u32) = gpu.run_col_peaks(strong_val_floor) else {
+                            self.stats.gpu_used = false;
+                            break 'gpu_full;
+                        };
+                        let strong_floor_u8 = (strong_val_floor >> 8) as u8;
+                        let mut post_strong_cols = 0usize;
                         for x in 0..w {
-                            if self.col_val[x] < halo_min {
-                                continue;
-                            }
-                            col_windows.clear();
-                            for bi in 0..n_bands {
-                                if self.bands[bi].col_val[x] < halo_min {
-                                    continue;
-                                }
-                                let r = self.bands[bi].col_row[x] as usize;
-                                let scan_a = r.saturating_sub(rad).max(y0);
-                                let scan_b = (r + rad + 1).min(y1);
-                                if let Some(last) = col_windows.last_mut() {
-                                    if scan_a <= last.1 {
-                                        last.1 = last.1.max(scan_b);
-                                        continue;
-                                    }
-                                }
-                                col_windows.push((scan_a, scan_b));
-                            }
-                            for &(scan_a, scan_b) in &col_windows {
-                                col_sat_fill.clear();
-                                let mut last_halo: Option<usize> = None;
-                                for yy in scan_a..scan_b {
-                                    let rv = gpu_base_at(resp_rw, stride_u16, meta_rw, y0, x, yy);
-                                    let xy = cf.y_at(x, yy);
-                                    if rv >= halo_min && !(xy >= 245 && rv < (70 << 8)) {
-                                        if let Some(lh) = last_halo {
-                                            if yy > lh + 1 && yy - lh <= max_core + 1 {
-                                                for fy in (lh + 1)..yy {
-                                                    let yv = cf.y_at(x, fy);
-                                                    if yv < 215 {
-                                                        continue;
-                                                    }
-                                                    let yv_q8 = (yv as u16) << 8;
-                                                    let cur_rv =
-                                                        gpu_base_at(resp_rw, stride_u16, meta_rw, y0, x, fy);
-                                                    if cur_rv >= yv_q8 {
-                                                        continue;
-                                                    }
-                                                    let rgb = cf.rgb_at(x, fy);
-                                                    let dom = match color {
-                                                        LaserColor::Green => rgb[1],
-                                                        _ => rgb[0],
-                                                    };
-                                                    if dom >= 240 {
-                                                        col_sat_fill.push((fy, yv));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        last_halo = Some(yy);
-                                    } else if xy < 165 && rv < low_peak_val {
-                                        last_halo = None;
-                                    }
-                                }
-                                let xu = x as u32;
-                                for &(yy, yv) in &col_sat_fill {
-                                    let yv_q8 = (yv as u16) << 8;
-                                    let ry = yy - y0;
-                                    let row_base = ry * stride_u16;
-                                    let m = &mut meta_rw[ry];
-                                    if m[2] == 0 || m[0] >= m[1] {
-                                        resp_rw[row_base + x] = yv_q8;
-                                        m[0] = xu;
-                                        m[1] = xu + 1;
-                                        m[2] = yv_q8 as u32;
-                                        m[3] = xu;
-                                    } else {
-                                        if xu < m[0] {
-                                            let old_lo = m[0] as usize;
-                                            if x + 1 < old_lo {
-                                                resp_rw[row_base + x + 1..row_base + old_lo].fill(0);
-                                            }
-                                            m[0] = xu;
-                                        } else if xu >= m[1] {
-                                            let old_hi = m[1] as usize;
-                                            if old_hi < x {
-                                                resp_rw[row_base + old_hi..row_base + x].fill(0);
-                                            }
-                                            m[1] = xu + 1;
-                                        }
-                                        resp_rw[row_base + x] = yv_q8;
-                                        if (yv_q8 as u32) > m[2] {
-                                            m[2] = yv_q8 as u32;
-                                            m[3] = xu;
-                                        }
-                                    }
-                                    let yyu = yy as u32;
-                                    let obi = ((yy - y0) / band_rows).min(n_bands - 1);
-                                    let ob = &mut self.bands[obi];
-                                    if yyu < ob.col_y_lo[x] {
-                                        ob.col_y_lo[x] = yyu;
-                                    }
-                                    if yyu + 1 > ob.col_y_hi[x] {
-                                        ob.col_y_hi[x] = yyu + 1;
-                                    }
-                                    if yv_q8 > ob.col_val[x] {
-                                        ob.col_val[x] = yv_q8;
-                                        ob.col_row[x] = yyu;
-                                    }
-                                    if yyu < self.col_y_lo[x] {
-                                        self.col_y_lo[x] = yyu;
-                                    }
-                                    if yyu + 1 > self.col_y_hi[x] {
-                                        self.col_y_hi[x] = yyu + 1;
-                                    }
-                                    if yv_q8 > self.col_val[x] {
-                                        if self.col_val[x] < strong_val_floor && yv_q8 >= strong_val_floor {
-                                            strong_col_count += 1;
-                                        }
-                                        self.col_val[x] = yv_q8;
-                                        self.col_row[x] = yyu;
-                                    }
+                            let hdr = col_peaks_u32[x * crate::gpu_laser::PEAKS_STRIDE_U32];
+                            let pre_v = ((hdr >> 8) & 0xFFFF) as u16;
+                            if pre_v >= low_peak_val && (pre_v >= halo_min || pre_v > min_col_v_without_halo) {
+                                let post_u8 = (hdr >> 24) as u8;
+                                if post_u8 >= strong_floor_u8 {
+                                    post_strong_cols += 1;
                                 }
                             }
                         }
-
-                        if strong_col_count < min_strong_cols {
+                        if post_strong_cols < min_strong_cols {
                             self.col_pts.clear();
                             self.col_fwhm.clear();
                             break 'gpu_col_pass 0.0;
                         }
-
-                        // CPU Phase 2c (parallel): column-axis Top-6 peaks + FWHM
-                        let resp_ro: &[u16] = resp_rw;
-                        let meta_ro: &[[u32; 4]] = meta_rw;
-                        let bands_ref: &[Band] = &self.bands[..n_bands];
-                        let col_val_ref: &[u16] = &self.col_val;
-                        let col_row_ref: &[u32] = &self.col_row;
-                        let col_ylo_ref: &[u32] = &self.col_y_lo;
-                        let col_yhi_ref: &[u32] = &self.col_y_hi;
-                        let col_sat_ref = ();
-                        let strong_thresh = strong_val_floor;
-                        let low_min_mass_q8 = low_min_mass * 256.0;
-
-                        self.col_peaks[0..w]
-                            .par_iter_mut()
-                            .enumerate()
-                            .for_each(|(x, line_peaks)| {
-                                line_peaks.clear();
-                                let best_v0 = col_val_ref[x];
-                                if best_v0 < low_peak_val {
-                                    return;
-                                }
-                                if best_v0 < halo_min && best_v0 <= min_col_v_without_halo {
-                                    return;
-                                }
-                                let mut excl_spans = [(0usize, 0usize); MAX_SCAN_ATTEMPTS];
-                                let mut n_excl = 0usize;
-                                let mut r = col_row_ref[x] as usize;
-                                let mut best_v = best_v0;
-                                let cy_lo = (col_ylo_ref[x] as usize).max(y0);
-                                let cy_hi = (col_yhi_ref[x] as usize).min(y1);
-                                let brce_d1 = (win / 2).max(3);
-                                let brce_d2 = (win * 2).max(8);
-                                loop {
-                                    if best_v < low_peak_val {
-                                        break;
-                                    }
-                                    let plat_min = best_v.saturating_sub(2 << 8);
-                                    let lim_lo = r.saturating_sub(max_plat_r).max(y0);
-                                    let lim_hi = (r + max_plat_r).min(y1 - 1);
-                                    let mut p_lo = r;
-                                    while p_lo > lim_lo
-                                        && gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, p_lo - 1)
-                                            >= plat_min
-                                    {
-                                        p_lo -= 1;
-                                    }
-                                    let mut p_hi = r;
-                                    while p_hi < lim_hi
-                                        && gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, p_hi + 1)
-                                            >= plat_min
-                                    {
-                                        p_hi += 1;
-                                    }
-                                    let half_plat = (p_hi - p_lo) >> 1;
-                                    let win_eff = if p_hi > p_lo { win.max(half_plat + 3) } else { win };
-                                    let margin = win_eff.saturating_sub(half_plat);
-                                    let a_row = p_lo.saturating_sub(margin).max(y0);
-                                    let b_row = (p_hi + 1 + margin).min(y1);
-
-                                    let center_y = cf.y_at(x, r);
-                                    let center_rgb = cf.rgb_at(x, r);
-                                    let dom_c = match color {
-                                        LaserColor::Green => center_rgb[1],
-                                        _ => center_rgb[0],
-                                    };
-                                    let wide_clipped = p_hi >= p_lo + 4
-                                        && (best_v >= (215 << 8) || center_y >= 215 || dom_c >= 245);
-                                    let brce_d2_eff = if wide_clipped {
-                                        brce_d2.max((p_hi - p_lo) + win * 2)
-                                    } else {
-                                        brce_d2
-                                    };
-                                    let has_both_shoulders = p_lo >= y0 + brce_d1 && p_hi + brce_d1 < y1;
-                                    let (ridge_ok, sh_resp) = if has_both_shoulders {
-                                        let ly1 = p_lo - brce_d1;
-                                        let ly2 = p_lo.saturating_sub(brce_d2_eff).max(y0);
-                                        let ry1 = p_hi + brce_d1;
-                                        let ry2 = (p_hi + brce_d2_eff).min(y1 - 1);
-                                        bidirectional_ridge_check(
-                                            best_v,
-                                            center_rgb,
-                                            center_y,
-                                            cf.rgb_at(x, ly1),
-                                            cf.rgb_at(x, ly2),
-                                            cf.rgb_at(x, ry1),
-                                            cf.rgb_at(x, ry2),
-                                            cf.y_at(x, ly1),
-                                            cf.y_at(x, ly2),
-                                            cf.y_at(x, ry1),
-                                            cf.y_at(x, ry2),
-                                            gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, ly1),
-                                            gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, ly2),
-                                            gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, ry1),
-                                            gpu_col_at(resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, ry2),
-                                            color,
-                                        )
-                                    } else {
-                                        (true, 0)
-                                    };
-
-                                    let mut flat_lo = p_lo;
-                                    let mut flat_hi = p_hi;
-                                    if ridge_ok {
-                                        let ped_base = if best_v >= (245 << 8) && p_hi >= p_lo + 4 {
-                                            best_v >> 1
-                                        } else {
-                                            best_v >> 2
-                                        };
-                                        let ped = ped_base.max(sh_resp).min(best_v.saturating_sub(8 << 8));
-                                        let half_v = (((best_v as u32 + sh_resp as u32) >> 1).max(1)) as u16;
-                                        let mut f_lo = p_lo;
-                                        while f_lo > a_row
-                                            && gpu_col_at(
-                                                resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, f_lo - 1,
-                                            ) >= half_v
-                                        {
-                                            f_lo -= 1;
-                                        }
-                                        let mut f_hi = p_hi;
-                                        while f_hi + 1 < b_row
-                                            && gpu_col_at(
-                                                resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, f_hi + 1,
-                                            ) >= half_v
-                                        {
-                                            f_hi += 1;
-                                        }
-                                        let fwhm = (f_hi - f_lo + 1) as f32;
-                                        let (mut raw_mass, mut w_mass, mut w_moment) = (0u32, 0u32, 0u64);
-                                        for yy in a_row..b_row {
-                                            let rv = gpu_col_at(
-                                                resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, yy,
-                                            );
-                                            raw_mass += rv as u32;
-                                            let wv = rv.saturating_sub(ped) as u32;
-                                            if wv > 0 {
-                                                w_mass += wv;
-                                                w_moment += wv as u64 * yy as u64;
-                                            }
-                                        }
-                                        if raw_mass as f32 >= low_min_mass_q8 && w_mass > 0 {
-                                            let seam_pad = if wide_clipped {
-                                                (half_plat + 3).max(brce_d2_eff)
-                                            } else {
-                                                (half_plat + 3).max(4)
-                                            };
-                                            let ly = p_lo.saturating_sub(seam_pad).max(y0);
-                                            let ry = (p_hi + seam_pad).min(y1 - 1);
-                                            let seam = is_chroma_blend_seam(
-                                                center_rgb,
-                                                center_y,
-                                                cf.rgb_at(x, ly),
-                                                cf.y_at(x, ly),
-                                                cf.rgb_at(x, ry),
-                                                cf.y_at(x, ry),
-                                                color,
-                                            );
-                                            if !seam {
-                                                line_peaks.push(ScanPeak {
-                                                    pos: (w_moment as f64 / w_mass as f64) as f32,
-                                                    val: best_v,
-                                                    fwhm,
-                                                    mass: raw_mass as f32 * (1.0 / 256.0),
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        let flat_floor = best_v.saturating_sub(14 << 8).max(low_peak_val);
-                                        while flat_lo > y0
-                                            && gpu_col_at(
-                                                resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, flat_lo - 1,
-                                            ) >= flat_floor
-                                        {
-                                            flat_lo -= 1;
-                                        }
-                                        while flat_hi + 1 < y1
-                                            && gpu_col_at(
-                                                resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, flat_hi + 1,
-                                            ) >= flat_floor
-                                        {
-                                            flat_hi += 1;
-                                        }
-                                    }
-
-                                    excl_spans[n_excl] = (flat_lo.saturating_sub(min_sep), (flat_hi + min_sep).min(h));
-                                    n_excl += 1;
-                                    if best_v0 < strong_thresh
-                                        || line_peaks.count as usize >= MAX_PEAKS_PER_LINE
-                                        || n_excl >= MAX_SCAN_ATTEMPTS
-                                        || cy_hi.saturating_sub(cy_lo) <= min_sep
-                                    {
-                                        break;
-                                    }
-                                    let (mut next_v, mut next_y) = (0u16, 0usize);
-                                    for band in bands_ref.iter() {
-                                        let bv = band.col_val[x];
-                                        if bv <= next_v || bv < low_peak_val {
-                                            continue;
-                                        }
-                                        let br = band.col_row[x] as usize;
-                                        let mut peak_blocked = false;
-                                        for &(elo, ehi) in &excl_spans[..n_excl] {
-                                            if br >= elo && br <= ehi {
-                                                peak_blocked = true;
-                                                break;
-                                            }
-                                        }
-                                        if !peak_blocked {
-                                            next_v = bv;
-                                            next_y = br;
-                                        } else {
-                                            let blo = (band.col_y_lo[x] as usize).max(cy_lo);
-                                            let bhi = (band.col_y_hi[x] as usize).min(cy_hi);
-                                            let mut yy = blo;
-                                            while yy < bhi {
-                                                let mut jumped = false;
-                                                for &(elo, ehi) in &excl_spans[..n_excl] {
-                                                    if yy >= elo && yy <= ehi {
-                                                        yy = ehi + 1;
-                                                        jumped = true;
-                                                        break;
-                                                    }
-                                                }
-                                                if jumped {
-                                                    continue;
-                                                }
-                                                let v = gpu_col_at(
-                                                    resp_ro, stride_u16, meta_ro, col_sat_ref, y0, x, yy,
-                                                );
-                                                if v > next_v && v >= low_peak_val {
-                                                    next_v = v;
-                                                    next_y = yy;
-                                                }
-                                                yy += 1;
-                                            }
-                                        }
-                                    }
-                                    if next_v < low_peak_val {
-                                        break;
-                                    }
-                                    r = next_y;
-                                    best_v = next_v;
-                                }
-                            });
-
+                        unpack_gpu_peaks_slice(col_peaks_u32, &mut self.col_peaks[0..w]);
                         let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
                         extract_adaptive_contour(
                             &self.col_peaks[0..w],
@@ -1767,7 +1238,10 @@ impl LaserDetector {
                     let min_merge_run = (tol.min_chain / 2).max(6);
                     let a = col_score > 0.0;
                     match (a, b) {
-                        (false, false) => return false,
+                        (false, false) => {
+                            self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                            return false;
+                        }
                         (true, false) => {
                             merge_dual_axis_contours(
                                 &self.col_pts,
@@ -1830,6 +1304,7 @@ impl LaserDetector {
                         }
                     }
                     if self.merged_pts.len() < p.min_points {
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
                         return false;
                     }
                     let step = if p.max_points > 0 && self.merged_pts.len() > p.max_points {
@@ -1837,35 +1312,87 @@ impl LaserDetector {
                     } else {
                         1
                     };
+                    out.clear();
                     self.out_fwhm.clear();
                     for (pt, &fw) in self.merged_pts.iter().zip(self.merged_fwhm.iter()).step_by(step) {
                         out.push(*pt);
                         self.out_fwhm.push(fw);
                     }
+
                     let base_sigma =
                         (1.25 * (w.max(h) as f32 / 1280.0).sqrt()).clamp(1.0, 2.6 * hi_scale.sqrt());
-                    let view = RespView::Gpu {
-                        data: gpu_out.resp_q8,
-                        stride_u16,
-                        y0,
-                        y1,
-                        row_meta: gpu_out.row_meta,
+                    let sc = hi_scale.clamp(1.0, 2.5);
+                    let (kernels, fw_fine, fw_mid, fw_sat, curv_scale) =
+                        build_steger_params(base_sigma, hi_scale);
+                    compute_contour_normals(out, sc, &mut self.steger_normals);
+
+                    let mut gpu_kernels = [crate::gpu_laser::GpuStegerKernel::default(); 3];
+                    for (dst, src) in gpu_kernels.iter_mut().zip(kernels.iter()) {
+                        dst.rad = src.rad as u32;
+                        dst.klen = src.klen as u32;
+                        dst.g1[..MAX_STEGER_KLEN].copy_from_slice(&src.g1);
+                        dst.g2[..MAX_STEGER_KLEN].copy_from_slice(&src.g2);
+                    }
+                    let uniforms = crate::gpu_laser::GpuStegerUniforms {
+                        w: w as u32,
+                        h: h as u32,
+                        y0: y0 as u32,
+                        rows: rows as u32,
+                        resp_stride_u32,
+                        n_pts: out.len() as u32,
+                        fw_fine,
+                        fw_mid,
+                        fw_sat,
+                        curv_scale,
+                        pad0: 0,
+                        pad1: 0,
+                        kernels: gpu_kernels,
                     };
-                    refine_steger_hessian_adaptive(
-                        &view,
-                        w,
-                        h,
-                        out,
-                        &self.out_fwhm,
-                        base_sigma,
-                        hi_scale,
-                    );
+                    self.gpu_steger_pts.clear();
+                    self.gpu_steger_pts.reserve(out.len());
+                    for ((pt, &fw), &nm) in out.iter().zip(self.out_fwhm.iter()).zip(self.steger_normals.iter()) {
+                        self.gpu_steger_pts.push(crate::gpu_laser::GpuStegerPt {
+                            x: pt[0],
+                            y: pt[1],
+                            nx: nm[0],
+                            ny: nm[1],
+                            fwhm: fw,
+                            mode: nm[2],
+                            pad0: 0.0,
+                            pad1: 0.0,
+                        });
+                    }
+                    let Some(gpu_ref) = self.gpu.as_mut() else {
+                        out.clear();
+                        self.stats.gpu_used = false;
+                        break 'gpu_full;
+                    };
+                    if !gpu_ref.run_steger_1d(&uniforms, &mut self.gpu_steger_pts) {
+                        out.clear();
+                        self.stats.gpu_used = false;
+                        break 'gpu_full;
+                    }
+                    for (dst, src) in out.iter_mut().zip(self.gpu_steger_pts.iter()) {
+                        dst[0] = src.x;
+                        dst[1] = src.y;
+                    }
+                    self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
                     return true;
                 }
             }
         }
 
-        // ── CPU fallback path ──
+        // ── CPU fallback path (only initializes Rayon if GPU is disabled or unavailable) ──
+        INIT_LASER_RAYON.call_once(|| {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("es-laser-{i}"))
+                .start_handler(|_| {
+                    #[cfg(target_os = "android")]
+                    pin_laser_rayon_worker_to_big_laser();
+                })
+                .build_global();
+        });
         if self.resp_w != w || self.resp_h != h {
             self.resp.clear();
             self.resp.resize(w * h, 0);
@@ -2931,6 +2458,64 @@ impl LaserDetector {
         refine_steger_hessian_adaptive(&view, w, h, out, &self.out_fwhm, base_sigma, hi_scale);
         true
     }
+
+    fn record_gpu_timing(
+        &mut self,
+        w: usize,
+        h: usize,
+        roi_area: usize,
+        up_ms: f32,
+        readback_cached: bool,
+        readback_coherent: bool,
+    ) {
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let disp_ms = gpu.last_dispatch_ms;
+        self.gpu_frames += 1;
+        self.gpu_up_sum_ms += up_ms as f64;
+        self.gpu_disp_sum_ms += disp_ms as f64;
+        if self.gpu_frames == 1 || self.gpu_frames % 60 == 0 {
+            let denom = if self.gpu_frames == 1 { 1.0 } else { 60.0 };
+            log::info!(
+                "GpuLaserFull frames={} dev='{}' {}x{} roi={}px upload={:.2}ms gpuAll={:.2}ms (cached={}, coherent={})",
+                self.gpu_frames,
+                gpu.device_name,
+                w,
+                h,
+                roi_area,
+                self.gpu_up_sum_ms / denom,
+                self.gpu_disp_sum_ms / denom,
+                readback_cached,
+                readback_coherent,
+            );
+            self.gpu_up_sum_ms = 0.0;
+            self.gpu_disp_sum_ms = 0.0;
+        }
+    }
+}
+
+#[inline]
+fn unpack_gpu_peaks_slice(src_u32: &[u32], dst_lines: &mut [LinePeaks]) {
+    let stride = crate::gpu_laser::PEAKS_STRIDE_U32;
+    for (i, lp) in dst_lines.iter_mut().enumerate() {
+        lp.clear();
+        let base = i * stride;
+        let cnt = ((src_u32[base] & 0xFF) as usize).min(MAX_PEAKS_PER_LINE);
+        for k in 0..cnt {
+            let off = base + 1 + k * 5;
+            let w_mom = (src_u32[off] as u64) | ((src_u32[off + 1] as u64) << 32);
+            let w_mass = src_u32[off + 2];
+            let val_fwhm = src_u32[off + 3];
+            let raw_mass = src_u32[off + 4];
+            if w_mass > 0 {
+                lp.push(ScanPeak {
+                    pos: (w_mom as f64 / w_mass as f64) as f32,
+                    val: (val_fwhm >> 16) as u16,
+                    fwhm: (val_fwhm & 0xFFFF) as f32,
+                    mass: raw_mass as f32 * (1.0 / 256.0),
+                });
+            }
+        }
+    }
 }
 
 /// Merges the primary-axis contour with any contiguous non-duplicate perpendicular secondary-axis
@@ -3216,6 +2801,7 @@ fn should_skip_col_pass(
 /// (16-bit Q8.8 fixed-point response values `0..=65280`).
 /// Masks out any coordinates outside the active ROI/dirty spans so stale samples from prior frames
 /// are strictly zero without zeroing or copying megabytes of DRAM.
+#[allow(dead_code)]
 enum RespView<'a> {
     Cpu {
         data: &'a [u16],
@@ -3301,13 +2887,85 @@ impl StegerKernel {
     }
 }
 
-/// FWHM-adaptive multi-scale Steger 2-D Hessian ridge sub-pixel refinement over Q8.8 response.
-///
-/// Chooses among three precomputed Gaussian-derivative scales (fine/medium/broad, up to `sigma = 6.0`,
-/// `rad = 16` for 12 MP frames) per point from the measured stripe FWHM. Preserves exact symmetric
-/// plateau-centered centroids on flat-top saturated white cores and clean fallback at sharp 90°
-/// laser elbows, while measuring the `<= 0.65 px` displacement gate relative to the sub-pixel input
-/// `(x, y)` (never falsely rejecting small shifts near `.5` pixel boundaries).
+fn build_steger_params(base_sigma: f32, hi_scale: f32) -> ([StegerKernel; 3], f32, f32, f32, f32) {
+    let sc = hi_scale.clamp(1.0, 2.5);
+    let kernels = [
+        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 2.2 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 3.2 * sc.sqrt())),
+        StegerKernel::new((base_sigma * 2.15).clamp(2.3, (4.2 * sc.sqrt()).min(6.0))),
+    ];
+    (kernels, 3.6 * sc, 5.8 * sc, 5.0 * sc, 1.0 / sc)
+}
+
+/// Computes local stripe contour unit normals `[nx, ny, mode]` in `O(N)` from adjacent contour points:
+///   - `mode = +1.0`: valid smooth contour normal `(nx, ny)` for 1D directional Gaussian ridge refinement
+///   - `mode = -1.0`: sharp corner / 90-degree elbow or degenerate chord (preserve unrefined vertex)
+///   - `mode =  0.0`: isolated single point (`pts.len() == 1`, synthetic unit test fallback)
+fn compute_contour_normals(pts: &[[f32; 2]], sc: f32, out_normals: &mut Vec<[f32; 3]>) {
+    out_normals.clear();
+    let n = pts.len();
+    out_normals.reserve(n);
+    if n < 2 {
+        out_normals.resize(n, [0.0, 0.0, 0.0]);
+        return;
+    }
+    let max_step = 6.0 * sc;
+    let max_step2 = max_step * max_step;
+    for i in 0..n {
+        let mut i0 = i;
+        let min_i = i.saturating_sub(4);
+        while i0 > min_i {
+            let dx = pts[i0][0] - pts[i0 - 1][0];
+            let dy = pts[i0][1] - pts[i0 - 1][1];
+            if dx * dx + dy * dy > max_step2 {
+                break;
+            }
+            i0 -= 1;
+        }
+        let mut i1 = i;
+        let max_i = (i + 4).min(n - 1);
+        while i1 < max_i {
+            let dx = pts[i1 + 1][0] - pts[i1][0];
+            let dy = pts[i1 + 1][1] - pts[i1][1];
+            if dx * dx + dy * dy > max_step2 {
+                break;
+            }
+            i1 += 1;
+        }
+        if i0 < i && i1 > i {
+            let bx = pts[i][0] - pts[i0][0];
+            let by = pts[i][1] - pts[i0][1];
+            let fx = pts[i1][0] - pts[i][0];
+            let fy = pts[i1][1] - pts[i][1];
+            let bl = (bx * bx + by * by).sqrt();
+            let fl = (fx * fx + fy * fy).sqrt();
+            if bl >= 1.0 && fl >= 1.0 && (bx * fx + by * fy) < 0.55 * bl * fl {
+                out_normals.push([0.0, 0.0, -1.0]);
+                continue;
+            }
+        }
+        let tx = pts[i1][0] - pts[i0][0];
+        let ty = pts[i1][1] - pts[i0][1];
+        let tl = (tx * tx + ty * ty).sqrt();
+        if tl < 1.2 {
+            out_normals.push([0.0, 0.0, -1.0]);
+            continue;
+        }
+        let mut nx = -ty / tl;
+        let mut ny = tx / tl;
+        if ny.abs() < 0.05 {
+            nx = if nx >= 0.0 { 1.0 } else { -1.0 };
+            ny = 0.0;
+        } else if nx.abs() < 0.05 {
+            nx = 0.0;
+            ny = if ny >= 0.0 { 1.0 } else { -1.0 };
+        }
+        out_normals.push([nx, ny, 1.0]);
+    }
+}
+
+/// FWHM-adaptive multi-scale 1D Directional Normal-Steger sub-pixel ridge refinement over Q8.8 response
+/// (matching `laser_steger_1d.comp` bit-for-bit, with 2D Hessian fallback for `pts.len() == 1` unit tests).
 fn refine_steger_hessian_adaptive(
     resp: &RespView<'_>,
     w: usize,
@@ -3318,19 +2976,49 @@ fn refine_steger_hessian_adaptive(
     hi_scale: f32,
 ) {
     let sc = hi_scale.clamp(1.0, 2.5);
-    let kernels = [
-        StegerKernel::new((base_sigma * 0.90).clamp(1.0, 2.2 * sc.sqrt())),
-        StegerKernel::new((base_sigma * 1.40).clamp(1.5, 3.2 * sc.sqrt())),
-        StegerKernel::new((base_sigma * 2.15).clamp(2.3, (4.2 * sc.sqrt()).min(6.0))),
-    ];
-    let fw_fine = 3.6 * sc;
-    let fw_mid = 5.8 * sc;
-    let fw_sat = 5.0 * sc;
-    let curv_scale = 1.0 / sc;
+    let (kernels, fw_fine, fw_mid, fw_sat, curv_scale) = build_steger_params(base_sigma, hi_scale);
     let w_i = w as isize;
     let h_i = h as isize;
+    let mut normals = Vec::new();
+    compute_contour_normals(pts, sc, &mut normals);
 
-    let refine_one = |(pt, &fw): (&mut [f32; 2], &f32)| {
+    let load_px = |x: isize, y: isize| -> u16 {
+        if x < 0 || x >= w_i || y < 0 || y >= h_i {
+            0
+        } else {
+            resp.get(x as usize, y as usize)
+        }
+    };
+
+    let sample_bilinear = |fx: f32, fy: f32| -> f32 {
+        let x0 = fx.floor() as isize;
+        let y0 = fy.floor() as isize;
+        let tx = fx - (x0 as f32);
+        let ty = fy - (y0 as f32);
+        if tx == 0.0 && ty == 0.0 {
+            return (load_px(x0, y0) as f32) * (1.0 / 256.0);
+        }
+        let v00 = load_px(x0, y0) as f32;
+        let v10 = if tx > 0.0 { load_px(x0 + 1, y0) as f32 } else { v00 };
+        let v01 = if ty > 0.0 { load_px(x0, y0 + 1) as f32 } else { v00 };
+        let v11 = if tx > 0.0 && ty > 0.0 {
+            load_px(x0 + 1, y0 + 1) as f32
+        } else if tx > 0.0 {
+            v10
+        } else {
+            v01
+        };
+        let omx = 1.0 - tx;
+        let omy = 1.0 - ty;
+        let r0 = (omx * v00) + (tx * v10);
+        let r1 = (omx * v01) + (tx * v11);
+        ((omy * r0) + (ty * r1)) * (1.0 / 256.0)
+    };
+
+    for ((pt, &fw), &nm) in pts.iter_mut().zip(fwhms.iter()).zip(normals.iter()) {
+        if nm[2] < 0.0 {
+            continue;
+        }
         let k = if fw <= fw_fine {
             &kernels[0]
         } else if fw <= fw_mid {
@@ -3353,7 +3041,60 @@ fn refine_steger_hessian_adaptive(
                     || (resp.get(cx, cy - 1) >= SAT_Q8 && resp.get(cx, cy + 1) >= SAT_Q8))
         };
 
-        let eval_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
+        if nm[2] > 0.0 {
+            let nx = nm[0];
+            let ny = nm[1];
+            let eval_1d_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
+                if cx < rad_i || cy < rad_i || cx + rad_i >= w_i || cy + rad_i >= h_i {
+                    return None;
+                }
+                if is_sat_plateau(cx as usize, cy as usize) {
+                    return None;
+                }
+                let mut r1 = 0.0f32;
+                let mut r2 = 0.0f32;
+                let fcx = cx as f32;
+                let fcy = cy as f32;
+                for i in 0..k.klen {
+                    let s = (i as isize - rad_i) as f32;
+                    let sx = fcx + (s * nx);
+                    let sy = fcy + (s * ny);
+                    let v = sample_bilinear(sx, sy);
+                    r1 += v * k.g1[i];
+                    r2 += v * k.g2[i];
+                }
+                if r2 >= curv_floor || r2 >= -1e-4 {
+                    return None;
+                }
+                let t = (-r1) / r2;
+                Some((t * nx, t * ny))
+            };
+
+            let Some((dx, dy)) = eval_1d_at(ix, iy) else {
+                continue;
+            };
+            let mut cand_x = (ix as f32) + dx;
+            let mut cand_y = (iy as f32) + dy;
+            if dx.abs() > 0.55 || dy.abs() > 0.55 {
+                let ix2 = cand_x.round() as isize;
+                let iy2 = cand_y.round() as isize;
+                if (ix2 != ix || iy2 != iy) && (ix2 - ix).abs() <= 1 && (iy2 - iy).abs() <= 1 {
+                    let Some((dx2, dy2)) = eval_1d_at(ix2, iy2) else {
+                        continue;
+                    };
+                    cand_x = (ix2 as f32) + dx2;
+                    cand_y = (iy2 as f32) + dy2;
+                }
+            }
+            if (cand_x - orig_x).abs() <= 0.65 && (cand_y - orig_y).abs() <= 0.65 {
+                pt[0] = cand_x;
+                pt[1] = cand_y;
+            }
+            continue;
+        }
+
+        // Single isolated point fallback (`pts.len() == 1` unit tests):
+        let eval_2d_at = |cx: isize, cy: isize| -> Option<(f32, f32)> {
             if cx < rad_i || cy < rad_i || cx + rad_i >= w_i || cy + rad_i >= h_i {
                 return None;
             }
@@ -3383,13 +3124,11 @@ fn refine_steger_hessian_adaptive(
                 rxy += s1 * k.g1[dy];
                 ryy += s0 * k.g2[dy];
             }
-            // Most negative eigenvalue of [[rxx, rxy], [rxy, ryy]] = curvature across the stripe.
             let tr = rxx + ryy;
             let diff = rxx - ryy;
             let disc = (diff * diff + 4.0 * rxy * rxy).sqrt();
             let lambda_min = 0.5 * (tr - disc);
             let lambda_max = 0.5 * (tr + disc);
-            // Reject flat patches and isotropic 90-degree elbows where both eigenvalues are comparable.
             if lambda_min >= curv_floor || lambda_min.abs() <= 2.0 * lambda_max.abs() {
                 return None;
             }
@@ -3413,39 +3152,26 @@ fn refine_steger_hessian_adaptive(
             Some((t * nx, t * ny))
         };
 
-        let Some((dx, dy)) = eval_at(ix, iy) else {
-            return;
+        let Some((dx, dy)) = eval_2d_at(ix, iy) else {
+            continue;
         };
         let mut cand_x = ix as f32 + dx;
         let mut cand_y = iy as f32 + dy;
-        // Re-center once when the ridge peak crosses a half-pixel boundary from (ix, iy)
-        // so the 2nd-order Taylor step is centered on the closer integer pixel near `.5`.
         if dx.abs() > 0.55 || dy.abs() > 0.55 {
             let ix2 = cand_x.round() as isize;
             let iy2 = cand_y.round() as isize;
-            if (ix2 != ix || iy2 != iy)
-                && (ix2 - ix).abs() <= 1
-                && (iy2 - iy).abs() <= 1
-            {
-                let Some((dx2, dy2)) = eval_at(ix2, iy2) else {
-                    return;
+            if (ix2 != ix || iy2 != iy) && (ix2 - ix).abs() <= 1 && (iy2 - iy).abs() <= 1 {
+                let Some((dx2, dy2)) = eval_2d_at(ix2, iy2) else {
+                    continue;
                 };
                 cand_x = ix2 as f32 + dx2;
                 cand_y = iy2 as f32 + dy2;
             }
         }
-        // Measure displacement relative to the sub-pixel input `(orig_x, orig_y)` (not integer `ix, iy`)
-        // so genuine 0.15-0.65 px refinements near `.5` pixel boundaries are never falsely dropped.
         if (cand_x - orig_x).abs() <= 0.65 && (cand_y - orig_y).abs() <= 0.65 {
             pt[0] = cand_x;
             pt[1] = cand_y;
         }
-    };
-
-    if pts.len() >= 512 {
-        pts.par_iter_mut().zip(fwhms.par_iter()).for_each(refine_one);
-    } else {
-        pts.iter_mut().zip(fwhms.iter()).for_each(refine_one);
     }
 }
 

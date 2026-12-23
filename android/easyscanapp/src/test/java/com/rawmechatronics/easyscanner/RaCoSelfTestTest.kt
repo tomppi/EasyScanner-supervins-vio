@@ -83,11 +83,13 @@ class RaCoSelfTestTest {
     }
 
     @Test
-    fun superVinsDefaultsToRaCoCovWithCovariances() {
-        assertEquals(VioDetectorMode.RACO_COV, VioRunner.DEFAULT_DETECTOR_MODE)
-        assertEquals(2, VioRunner.DEFAULT_DETECTOR_MODE.racoVariant)
-        assertEquals(0, VioRunner.DEFAULT_DETECTOR_MODE.mergeMode)
-        assertEquals("raco.tflite", VioRunner.DEFAULT_DETECTOR_MODE.assetName)
+    fun superVinsDefaultsToPureXFeatAndUsesRaCoCovForCalibration() {
+        assertEquals(VioDetectorMode.XFEAT, VioRunner.DEFAULT_DETECTOR_MODE)
+        assertEquals(-1, VioRunner.DEFAULT_DETECTOR_MODE.racoVariant)
+        assertEquals(VioDetectorMode.RACO_COV, VioRunner.CALIBRATION_DETECTOR_MODE)
+        assertEquals(2, VioRunner.CALIBRATION_DETECTOR_MODE.racoVariant)
+        assertEquals(0, VioRunner.CALIBRATION_DETECTOR_MODE.mergeMode)
+        assertEquals("raco.tflite", VioRunner.CALIBRATION_DETECTOR_MODE.assetName)
         assertTrue(VioRunner.RACO_DISK_PREFIX.startsWith("v8_w8a16"))
     }
 

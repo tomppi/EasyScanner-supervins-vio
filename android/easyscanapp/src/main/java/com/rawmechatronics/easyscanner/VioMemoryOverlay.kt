@@ -43,6 +43,7 @@ class VioMemoryOverlay {
         @Volatile var roiMapPts: Int = 0
         @Volatile var loopAnchors: Int = 0
         @Volatile var loopClosures: Int = 0
+        @Volatile var lgMatches: Int = 0
         @Volatile var preScanActive: Boolean = false
         @Volatile var baLocked: Boolean = false
         @Volatile var vioInitialized: Boolean = false
@@ -61,16 +62,19 @@ class VioMemoryOverlay {
     @Volatile var latest: FrameSnapshot? = null
         private set
 
+    private var cachedAnchors: FloatArray = FloatArray(0)
+
     fun clear() {
         worldCount = 0
         fetchCounter = 0
+        cachedAnchors = FloatArray(0)
         latest = null
     }
 
     /**
-     * Refreshes the cached world-space 3D point list at ~10 Hz (every 6th preview frame) and
-     * projects all visible landmarks onto the current Wide frame at full 60 Hz using live `K(D)`
-     * + Brown-Conrady distortion.
+     * Refreshes active live landmarks at ~30 Hz (every 2nd preview frame) and saved loop-anchor
+     * map points at ~10 Hz (every 6th preview frame), projecting all visible landmarks onto the
+     * current Wide frame at full 60 Hz using live `K(D)` + Brown-Conrady distortion.
      */
     fun updateFromVio(
         vio: VioRunner?,
@@ -85,6 +89,7 @@ class VioMemoryOverlay {
         if (vio == null || !vio.initialized || poseWorldToCam == null) {
             worldCount = 0
             fetchCounter = 0
+            cachedAnchors = FloatArray(0)
             val dst = snapSlots[writeSlotIdx]
             dst.memBgCount = 0
             dst.memObjCount = 0
@@ -95,6 +100,7 @@ class VioMemoryOverlay {
             dst.roiMapPts = 0
             dst.loopAnchors = 0
             dst.loopClosures = 0
+            dst.lgMatches = 0
             dst.preScanActive = preScanActive
             dst.baLocked = false
             dst.vioInitialized = false
@@ -103,9 +109,12 @@ class VioMemoryOverlay {
             return
         }
 
-        if (worldCount == 0 || (fetchCounter++ % 6) == 0) {
+        val tick = fetchCounter++
+        if (worldCount == 0 || (tick % 2) == 0) {
             var n = 0
-            val active = vio.getWorldLandmarks(256)
+            val active = vio.getLiveLandmarks(300).let {
+                if (it.isNotEmpty() || hasNativeProjector) it else vio.getWorldLandmarks(256)
+            }
             val aPts = (active.size / 3).coerceAtMost(MAX_POINTS)
             for (i in 0 until aPts) {
                 wBuf[n * 4 + 0] = active[i * 3 + 0]
@@ -114,7 +123,10 @@ class VioMemoryOverlay {
                 wBuf[n * 4 + 3] = 0f
                 n++
             }
-            val anchors = vio.getLoopAnchorPointsWorld((MAX_POINTS - n).coerceAtMost(1024))
+            if (cachedAnchors.isEmpty() || (tick % 6) == 0) {
+                cachedAnchors = vio.getLoopAnchorPointsWorld((MAX_POINTS - n).coerceAtLeast(0))
+            }
+            val anchors = cachedAnchors
             val kPts = (anchors.size / 3).coerceAtMost(MAX_POINTS - n)
             for (i in 0 until kPts) {
                 wBuf[n * 4 + 0] = anchors[i * 3 + 0]
@@ -139,6 +151,7 @@ class VioMemoryOverlay {
         dst.frozenMapPts = dst.memBgCount + dst.memObjCount
         dst.loopAnchors = vio.loopAnchorCount
         dst.loopClosures = vio.loopClosureCount
+        dst.lgMatches = vio.lastLgMatches
         dst.preScanActive = preScanActive
         dst.baLocked = false
         dst.vioInitialized = true

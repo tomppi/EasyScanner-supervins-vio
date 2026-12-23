@@ -54,11 +54,11 @@ layout(std430, set = 0, binding = 4) readonly buffer RowMetaBuf { uvec4 row_meta
 layout(std430, set = 0, binding = 6) readonly buffer ColStatsBuf { uint col_stats[]; };
 layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
 
-// Track up to 8 committed band sat-fill slices per column with sorted [ylo, yhi] bounds.
-uint g_sat_slots[8];
-uint g_sat_ns[8];
-uint g_sat_ylo[8];
-uint g_sat_yhi[8];
+// Track up to 48 committed sorted sat-fill slices per column with [ylo, yhi] bounds (up to 3,072 rows/col).
+uint g_sat_slots[48];
+uint g_sat_ns[48];
+uint g_sat_ylo[48];
+uint g_sat_yhi[48];
 uint g_n_sat_slices = 0u;
 
 uint load_y_full(uint yy, uint x) {
@@ -166,44 +166,31 @@ bool bidirectional_ridge_check(
         || (c_y >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
 }
 
-void commit_sat_mask_word(
+bool flush_pending_sats(
     uint x,
-    uint y0,
-    uint nb,
-    uint mask,
-    uint base_y,
-    inout uint cur_slot,
-    inout uint b_pk0,
-    inout uint b_pk1,
-    inout uint b_pk2,
-    inout uint b_pk3,
+    uint pend_pk[64],
+    inout uint pend_n,
     inout uint col_ylo,
     inout uint col_yhi,
     inout uint col_val,
-    inout uint col_row
+    inout uint col_row,
+    inout uint sat_cnt
 ) {
-    while (mask != 0u) {
-        uint b = uint(findLSB(mask));
-        mask &= mask - 1u;
-        uint yy = base_y + b;
-        uint yv = load_y_full(yy, x);
-        uint yv_q8 = yv << 8;
-        uint off = pc.col_sat_off_u32 + 1u + cur_slot * 2u;
+    if (pend_n == 0u) {
+        return true;
+    }
+    uint base_slot = atomicAdd(peaks_u32[pc.col_sat_off_u32], pend_n);
+    if (base_slot + pend_n > pc.col_sat_cap || g_n_sat_slices >= 48u) {
+        atomicAdd(peaks_u32[pc.col_sat_off_u32], pc.col_sat_cap + 1u);
+        return false;
+    }
+    for (uint i = 0u; i < pend_n; ++i) {
+        uint pk = pend_pk[i];
+        uint yy = pk >> 16;
+        uint yv_q8 = (pk & 0xFFu) << 8;
+        uint off = pc.col_sat_off_u32 + 1u + (base_slot + i) * 2u;
         peaks_u32[off + 0u] = (yy << 16) | (x & 0xFFFFu);
         peaks_u32[off + 1u] = yv_q8;
-        cur_slot++;
-
-        uint obi = min((yy - y0) / pc.band_rows, nb - 1u);
-        uint npk = (yv_q8 << 16) | (0xFFFFu - yy);
-        if (obi == 0u) {
-            if (yv_q8 > (b_pk0 >> 16)) b_pk0 = npk;
-        } else if (obi == 1u) {
-            if (yv_q8 > (b_pk1 >> 16)) b_pk1 = npk;
-        } else if (obi == 2u) {
-            if (yv_q8 > (b_pk2 >> 16)) b_pk2 = npk;
-        } else {
-            if (yv_q8 > (b_pk3 >> 16)) b_pk3 = npk;
-        }
         col_ylo = min(col_ylo, yy);
         col_yhi = max(col_yhi, yy + 1u);
         if (yv_q8 > col_val) {
@@ -211,6 +198,14 @@ void commit_sat_mask_word(
             col_row = yy;
         }
     }
+    g_sat_slots[g_n_sat_slices] = base_slot;
+    g_sat_ns[g_n_sat_slices] = pend_n;
+    g_sat_ylo[g_n_sat_slices] = pend_pk[0] >> 16;
+    g_sat_yhi[g_n_sat_slices] = pend_pk[pend_n - 1u] >> 16;
+    g_n_sat_slices++;
+    sat_cnt += pend_n;
+    pend_n = 0u;
+    return true;
 }
 
 void main() {
@@ -221,14 +216,14 @@ void main() {
     uint out_base = pc.col_peaks_off_u32 + x * 32u;
     uint y0 = pc.y0;
     uint y1 = pc.y0 + pc.rows;
-    uint nb = min(pc.n_bands, 4u);
+    uint nb = min(pc.n_bands, 32u);
     uint n_sub = nb * pc.sub_per_band;
     uint n_col = n_sub * pc.w;
 
     uint col_pk = 0u;
     uint col_ylo = pc.h;
     uint col_yhi = 0u;
-    uint b_pk0 = 0u, b_pk1 = 0u, b_pk2 = 0u, b_pk3 = 0u;
+    uint b_pk[32];
 
     for (uint bi = 0u; bi < nb; ++bi) {
         uint bp = 0u;
@@ -244,10 +239,7 @@ void main() {
             }
         }
         col_pk = max(col_pk, bp);
-        if (bi == 0u) b_pk0 = bp;
-        else if (bi == 1u) b_pk1 = bp;
-        else if (bi == 2u) b_pk2 = bp;
-        else b_pk3 = bp;
+        b_pk[bi] = bp;
     }
 
     uint pre_sat_col_val = col_pk >> 16;
@@ -255,32 +247,48 @@ void main() {
     uint col_row = (col_val > 0u) ? (0xFFFFu - (col_pk & 0xFFFFu)) : 0u;
 
     if (col_val < pc.low_peak_val || (col_val < pc.halo_min && col_val <= pc.min_col_v_without_halo)) {
-        peaks_u32[out_base] = pre_sat_col_val << 8;
+        uint post_u8 = min(col_val >> 8, 255u);
+        peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8);
         return;
     }
 
     uint sat_cnt = 0u;
     g_n_sat_slices = 0u;
 
-    // ── Pass 2b: Restore saturated white-hot cores on halo-bright columns (256-bit mask, up to 8 slices) ──
+    // ── Pass 2b: Restore saturated white-hot cores on halo-bright columns across merged band windows ──
     if (col_val >= pc.halo_min) {
         uint max_core = pc.halo_r * 2u;
         uint rad = max_core + pc.win;
+        uint win_a[32];
+        uint win_b[32];
+        uint n_win = 0u;
         for (uint bi = 0u; bi < nb; ++bi) {
-            uint bp = (bi == 0u) ? b_pk0 : ((bi == 1u) ? b_pk1 : ((bi == 2u) ? b_pk2 : b_pk3));
-            uint bv = bp >> 16;
-            if (bv < pc.halo_min) {
+            uint bp = b_pk[bi];
+            if ((bp >> 16) < pc.halo_min) {
                 continue;
             }
             uint r = 0xFFFFu - (bp & 0xFFFFu);
             uint scan_a = max((r > rad) ? (r - rad) : 0u, y0);
             uint scan_b = min(r + rad + 1u, y1);
-            uint fm[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            if (n_win > 0u && scan_a <= win_b[n_win - 1u]) {
+                win_b[n_win - 1u] = max(win_b[n_win - 1u], scan_b);
+            } else {
+                win_a[n_win] = scan_a;
+                win_b[n_win] = scan_b;
+                n_win++;
+            }
+        }
+
+        uint pend_pk[64];
+        uint pend_n = 0u;
+        for (uint wi = 0u; wi < n_win; ++wi) {
+            uint scan_a = win_a[wi];
+            uint scan_b = win_b[wi];
             bool has_halo = false;
             uint last_halo = 0u;
 
             for (uint yy = scan_a; yy < scan_b; ++yy) {
-                uint rv = load_resp_col(yy, x, sat_cnt);
+                uint rv = load_resp_base(yy, x);
                 uint xy = load_y_full(yy, x);
                 if (rv >= pc.halo_min && !(xy >= 245u && rv < 17920u)) {
                     if (has_halo && yy > last_halo + 1u && (yy - last_halo) <= (max_core + 1u)) {
@@ -289,16 +297,21 @@ void main() {
                             if (yv < 215u) {
                                 continue;
                             }
-                            uint cur_r = load_resp_col(fy, x, sat_cnt);
+                            uint cur_r = load_resp_base(fy, x);
                             if (cur_r >= (yv << 8)) {
                                 continue;
                             }
                             ivec3 rgb = rgb_at_full(fy, x, yv);
                             int dom = (pc.is_red == 0u) ? rgb.g : rgb.r;
                             if (dom >= 240) {
-                                uint k = fy - scan_a;
-                                if (k < 256u) {
-                                    fm[k >> 5] |= (1u << (k & 31u));
+                                pend_pk[pend_n] = (fy << 16) | (yv & 0xFFu);
+                                pend_n++;
+                                if (pend_n == 64u) {
+                                    if (!flush_pending_sats(x, pend_pk, pend_n, col_ylo, col_yhi, col_val, col_row, sat_cnt)) {
+                                        uint post_u8 = min(col_val >> 8, 255u);
+                                        peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -309,33 +322,12 @@ void main() {
                     has_halo = false;
                 }
             }
-
-            uint local_n = 0u;
-            for (uint mi = 0u; mi < 8u; ++mi) {
-                local_n += uint(bitCount(fm[mi]));
-            }
-            if (local_n > 0u) {
-                uint base_slot = atomicAdd(peaks_u32[pc.col_sat_off_u32], local_n);
-                if (base_slot + local_n > pc.col_sat_cap || g_n_sat_slices >= 8u) {
-                    atomicAdd(peaks_u32[pc.col_sat_off_u32], pc.col_sat_cap + 1u);
-                    peaks_u32[out_base] = pre_sat_col_val << 8;
-                    return;
-                }
-                uint cur_slot = base_slot;
-                for (uint mi = 0u; mi < 8u; ++mi) {
-                    if (fm[mi] != 0u) {
-                        commit_sat_mask_word(x, y0, nb, fm[mi], scan_a + (mi << 5), cur_slot, b_pk0, b_pk1, b_pk2, b_pk3, col_ylo, col_yhi, col_val, col_row);
-                    }
-                }
-
-                uint first_off = pc.col_sat_off_u32 + 1u + base_slot * 2u;
-                uint last_off = pc.col_sat_off_u32 + 1u + (base_slot + local_n - 1u) * 2u;
-                g_sat_slots[g_n_sat_slices] = base_slot;
-                g_sat_ns[g_n_sat_slices] = local_n;
-                g_sat_ylo[g_n_sat_slices] = peaks_u32[first_off] >> 16;
-                g_sat_yhi[g_n_sat_slices] = peaks_u32[last_off] >> 16;
-                g_n_sat_slices++;
-                sat_cnt += local_n;
+        }
+        if (pend_n > 0u) {
+            if (!flush_pending_sats(x, pend_pk, pend_n, col_ylo, col_yhi, col_val, col_row, sat_cnt)) {
+                uint post_u8 = min(col_val >> 8, 255u);
+                peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8);
+                return;
             }
         }
     }
@@ -606,5 +598,6 @@ void main() {
         r = 0xFFFFu - (next_pk & 0xFFFFu);
     }
 
-    peaks_u32[out_base] = (pre_sat_col_val << 8) | peak_count;
+    uint post_u8 = min(col_val >> 8, 255u);
+    peaks_u32[out_base] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8) | (peak_count & 0xFFu);
 }

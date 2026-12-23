@@ -168,15 +168,9 @@ private:
       // so 1 helper worker gives 2 total threads (1:1 with `BIG_VIO`, zero oversubscription).
       nWorkers = (topo.big.size() >= 3) ? 1 : 0;
     } else {
-      // Match worker count 1:1 to BIG_VIO core count (e.g. 2 workers on Fold5 cpu5..6 + calling
-      // PRIME thread cpu7 = 3 fast cores with zero oversubscription and zero spillover onto BIG_LASER).
-      if (topo.big.size() >= 4) {
-        nWorkers = std::min(3, (int)(topo.big.size() - topo.big.size() / 2));
-      } else if (topo.big.size() == 3) {
-        nWorkers = 2;
-      } else if (topo.big.size() >= 2) {
-        nWorkers = 1;
-      }
+      // `vio-vis` now also runs on `BIG_VIO` (`PRIME` parked idle for thermal headroom),
+      // so 1 helper worker (`vio-lk-0`) matches the 2 `BIG_VIO` cores 1:1 with zero barrier stalls.
+      nWorkers = (topo.big.size() >= 3) ? 1 : 0;
     }
     workers_.reserve((size_t)nWorkers);
     for (int i = 0; i < nWorkers; ++i) {
@@ -239,7 +233,10 @@ private:
     char tag[24];
     snprintf(tag, sizeof(tag), stereo_pool_ ? "vio-stlk-%d" : "vio-lk-%d", idx);
     bool pinnedGpuLaser = isGpuLaserOffloadActive();
-    pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, worker_nice_);
+    auto targetCluster = [&](bool gpuLaser) -> CpuCluster {
+      return stereo_pool_ ? vioBigCluster(gpuLaser) : vioVisCluster();
+    };
+    pinCurrentThreadToCluster(targetCluster(pinnedGpuLaser), tag, worker_nice_);
     std::condition_variable &myCv = (idx < 2) ? cv_ : cv_extra_;
     uint64_t seenEpoch = 0;
     for (;;) {
@@ -255,7 +252,9 @@ private:
       }
       if (curGpuLaser != pinnedGpuLaser) {
         pinnedGpuLaser = curGpuLaser;
-        pinCurrentThreadToCluster(vioBigCluster(pinnedGpuLaser), tag, worker_nice_);
+        pinCurrentThreadToCluster(targetCluster(pinnedGpuLaser), tag, worker_nice_);
+      } else {
+        ensureCurrentThreadPinnedPeriodic(targetCluster(pinnedGpuLaser), tag, worker_nice_);
       }
       try {
         runSlices();

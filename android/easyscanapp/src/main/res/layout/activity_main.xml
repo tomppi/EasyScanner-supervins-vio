@@ -969,7 +969,7 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Clean Mode bottom thumb-reach action bar (3D Box · Laser · Focus left · Torch · Scans · Settings right) -->
+        <!-- Clean Mode bottom thumb-reach action bar (3D Box · Laser · Focus · AR · KF left · Torch · Scans · Settings right) -->
         <LinearLayout
             android:id="@+id/cleanViewfinderBottomRow"
             android:layout_width="match_parent"
@@ -977,104 +977,137 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <LinearLayout
-                android:id="@+id/cleanAutoBoxPill"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
+            <HorizontalScrollView
+                android:id="@+id/cleanBottomPillsScroll"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
                 android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_autobox_pill"
-                android:clickable="true"
-                android:contentDescription="Auto-mask object to 3D scan box"
-                android:elevation="3dp"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="11dp"
-                android:paddingEnd="13dp"
-                android:visibility="gone">
+                android:layout_weight="1"
+                android:fadingEdgeLength="12dp"
+                android:overScrollMode="never"
+                android:requiresFadingEdge="horizontal"
+                android:scrollbars="none">
 
-                <ImageView
-                    android:id="@+id/cleanAutoBoxIcon"
-                    android:layout_width="18dp"
-                    android:layout_height="18dp"
-                    android:layout_marginEnd="6dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_3d_box_mask" />
-
-                <TextView
-                    android:id="@+id/cleanAutoBoxLabel"
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:fontFamily="sans-serif-medium"
-                    android:maxLines="1"
-                    android:text="3D Box"
-                    android:textColor="#F8FAFC"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/cleanUsbLaserPill"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:layout_marginEnd="6dp"
-                android:background="@drawable/bg_glass_pill"
-                android:clickable="true"
-                android:contentDescription="Toggle USB Arduino laser power"
-                android:focusable="true"
-                android:fontFamily="sans-serif-medium"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingStart="11dp"
-                android:paddingEnd="11dp"
-                android:text="⚡ Laser"
-                android:textColor="#A7F3D0"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
+                    <LinearLayout
+                        android:id="@+id/cleanAutoBoxPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_autobox_pill"
+                        android:clickable="true"
+                        android:contentDescription="Auto-mask object to 3D scan box"
+                        android:elevation="3dp"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingStart="11dp"
+                        android:paddingEnd="13dp"
+                        android:visibility="gone">
 
-            <TextView
-                android:id="@+id/cleanFocusPill"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:background="@drawable/bg_glass_pill"
-                android:clickable="true"
-                android:contentDescription="Open focus mode and depth range"
-                android:focusable="true"
-                android:fontFamily="sans-serif-medium"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingStart="11dp"
-                android:paddingEnd="11dp"
-                android:text="Laser AF"
-                android:textColor="#6EE7B7"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                        <ImageView
+                            android:id="@+id/cleanAutoBoxIcon"
+                            android:layout_width="18dp"
+                            android:layout_height="18dp"
+                            android:layout_marginEnd="6dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_3d_box_mask" />
 
-            <TextView
-                android:id="@+id/cleanArOverlayPill"
-                android:layout_width="wrap_content"
-                android:layout_height="38dp"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/bg_glass_pill"
-                android:clickable="true"
-                android:contentDescription="Toggle full-screen translucent AR scan overlay"
-                android:focusable="true"
-                android:fontFamily="sans-serif-medium"
-                android:gravity="center"
-                android:maxLines="1"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:text="AR: ON"
-                android:textColor="#38BDF8"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/cleanAutoBoxLabel"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-medium"
+                            android:maxLines="1"
+                            android:text="3D Box"
+                            android:textColor="#F8FAFC"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
 
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+                    <TextView
+                        android:id="@+id/cleanUsbLaserPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_glass_pill"
+                        android:clickable="true"
+                        android:contentDescription="Toggle USB Arduino laser power"
+                        android:focusable="true"
+                        android:fontFamily="sans-serif-medium"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="11dp"
+                        android:paddingEnd="11dp"
+                        android:text="⚡ Laser"
+                        android:textColor="#A7F3D0"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/cleanFocusPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:background="@drawable/bg_glass_pill"
+                        android:clickable="true"
+                        android:contentDescription="Open focus mode and depth range"
+                        android:focusable="true"
+                        android:fontFamily="sans-serif-medium"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="11dp"
+                        android:paddingEnd="11dp"
+                        android:text="Laser AF"
+                        android:textColor="#6EE7B7"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/cleanArOverlayPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_glass_pill"
+                        android:clickable="true"
+                        android:contentDescription="Toggle full-screen translucent AR scan overlay"
+                        android:focusable="true"
+                        android:fontFamily="sans-serif-medium"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="AR: ON"
+                        android:textColor="#38BDF8"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/cleanKfTightPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_glass_pill"
+                        android:clickable="true"
+                        android:contentDescription="Toggle Super-Tight VIO keyframe capture (long-press to tune)"
+                        android:focusable="true"
+                        android:fontFamily="sans-serif-medium"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="KF: Auto"
+                        android:textColor="#CBD5E1"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </HorizontalScrollView>
 
             <ImageButton
                 android:id="@+id/cleanTorchBtn"

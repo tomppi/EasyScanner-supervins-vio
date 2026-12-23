@@ -2558,6 +2558,10 @@ bool VkComputeHub::buildVioPyramids(
       ok = ParallelPyrBuilder::instance().buildStereoFromGpuPacked(
           pyr_bytes_ptr, cam0_off_u32, cam1_off_u32, st_stride_u32,
           st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0, out_stereo_pyr1);
+      if (ok && on_mono_ready) {
+        std::vector<cv::Mat> mono_alias = out_stereo_pyr0;
+        on_mono_ready(mono_alias);
+      }
     }
   } else if (!want_mono && want_stereo) {
     impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);

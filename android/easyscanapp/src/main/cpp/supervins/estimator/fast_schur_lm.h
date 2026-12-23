@@ -2109,6 +2109,11 @@ class FastSchurLmSolver {
                     supervins::vioBackendCluster(pinned_laser_suppressed),
                     tag,
                     supervins::vioBackendNice(pinned_laser_suppressed));
+            } else {
+                supervins::ensureCurrentThreadPinnedPeriodic(
+                    supervins::vioBackendCluster(pinned_laser_suppressed),
+                    tag,
+                    supervins::vioBackendNice(pinned_laser_suppressed));
             }
 #endif
             executeWorkerTask(pool_task_, tid);

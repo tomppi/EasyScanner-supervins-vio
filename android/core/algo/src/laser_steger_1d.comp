@@ -1,0 +1,184 @@
+#version 450
+
+// Bit-exact Vulkan 1.0 1D Directional Normal-Steger sub-pixel ridge refinement.
+// Evaluates a 9..33-tap 1D Gaussian derivative zero-crossing directly along the known local
+// contour normal `(nx, ny)` in VRAM (`resp_u32`), avoiding 361-tap 2D Hessian convolutions
+// and zeroing out the 2.76 MB `resp_buf` CPU readback.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct GpuStegerKernel {
+    uint rad;
+    uint klen;
+    uint pad0;
+    uint pad1;
+    float g1[36];
+    float g2[36];
+};
+
+struct GpuStegerPt {
+    float x;
+    float y;
+    float nx;
+    float ny;
+    float fwhm;
+    float mode;
+    float pad0;
+    float pad1;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 4) readonly buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 8) readonly buffer StegerKernBuf {
+    uint st_w;
+    uint st_h;
+    uint st_y0;
+    uint st_rows;
+    uint st_resp_stride_u32;
+    uint st_n_pts;
+    float st_fw_fine;
+    float st_fw_mid;
+    float st_fw_sat;
+    float st_curv_scale;
+    uint st_pad0;
+    uint st_pad1;
+    GpuStegerKernel st_kernels[3];
+};
+layout(std430, set = 0, binding = 9) buffer StegerPtsBuf {
+    GpuStegerPt st_pts[];
+};
+
+int rust_round(float x) {
+    return int(x >= 0.0 ? floor(x + 0.5) : ceil(x - 0.5));
+}
+
+uint load_resp_px(int x, int y) {
+    if (x < 0 || x >= int(st_w) || y < int(st_y0) || y >= int(st_y0 + st_rows)) {
+        return 0u;
+    }
+    uint ry = uint(y - int(st_y0));
+    uvec4 m = row_meta[ry];
+    uint ux = uint(x);
+    if (m.z == 0u || ux < m.x || ux >= m.y) {
+        return 0u;
+    }
+    uint word = resp_u32[ry * st_resp_stride_u32 + (ux >> 1)];
+    return (word >> ((ux & 1u) << 4)) & 0xFFFFu;
+}
+
+float sample_resp_bilinear(float fx, float fy) {
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    precise float tx = fx - float(x0);
+    precise float ty = fy - float(y0);
+    if (tx == 0.0 && ty == 0.0) {
+        precise float v = float(load_resp_px(x0, y0)) * (1.0 / 256.0);
+        return v;
+    }
+    precise float v00 = float(load_resp_px(x0, y0));
+    precise float v10 = (tx > 0.0) ? float(load_resp_px(x0 + 1, y0)) : v00;
+    precise float v01 = (ty > 0.0) ? float(load_resp_px(x0, y0 + 1)) : v00;
+    precise float v11 = (tx > 0.0 && ty > 0.0)
+        ? float(load_resp_px(x0 + 1, y0 + 1))
+        : ((tx > 0.0) ? v10 : v01);
+    precise float omx = 1.0 - tx;
+    precise float omy = 1.0 - ty;
+    precise float r0 = (omx * v00) + (tx * v10);
+    precise float r1 = (omx * v01) + (tx * v11);
+    precise float val = ((omy * r0) + (ty * r1)) * (1.0 / 256.0);
+    return val;
+}
+
+bool is_sat_plateau(int cx, int cy, float fw) {
+    const uint SAT_Q8 = 250u << 8;
+    return (fw >= st_fw_sat)
+        && (load_resp_px(cx, cy) >= SAT_Q8)
+        && ((load_resp_px(cx - 1, cy) >= SAT_Q8 && load_resp_px(cx + 1, cy) >= SAT_Q8)
+            || (load_resp_px(cx, cy - 1) >= SAT_Q8 && load_resp_px(cx, cy + 1) >= SAT_Q8));
+}
+
+bool eval_1d_at(
+    uint ki,
+    int rad_i,
+    int klen_i,
+    int cx,
+    int cy,
+    float nx,
+    float ny,
+    float fw,
+    float curv_floor,
+    out float out_dx,
+    out float out_dy
+) {
+    if (cx < rad_i || cy < rad_i || cx + rad_i >= int(st_w) || cy + rad_i >= int(st_h)) {
+        return false;
+    }
+    if (is_sat_plateau(cx, cy, fw)) {
+        return false;
+    }
+    precise float r1 = 0.0;
+    precise float r2 = 0.0;
+    precise float fcx = float(cx);
+    precise float fcy = float(cy);
+    for (int i = 0; i < klen_i; ++i) {
+        precise float s = float(i - rad_i);
+        precise float sx = fcx + (s * nx);
+        precise float sy = fcy + (s * ny);
+        precise float v = sample_resp_bilinear(sx, sy);
+        precise float term1 = v * st_kernels[ki].g1[i];
+        precise float term2 = v * st_kernels[ki].g2[i];
+        r1 = r1 + term1;
+        r2 = r2 + term2;
+    }
+    if (r2 >= curv_floor || r2 >= -1e-4) {
+        return false;
+    }
+    precise float t = (-r1) / r2;
+    precise float dx = t * nx;
+    precise float dy = t * ny;
+    out_dx = dx;
+    out_dy = dy;
+    return true;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= st_n_pts) {
+        return;
+    }
+    GpuStegerPt p = st_pts[idx];
+    if (p.mode <= 0.0) {
+        return;
+    }
+    uint ki = (p.fwhm <= st_fw_fine) ? 0u : ((p.fwhm <= st_fw_mid) ? 1u : 2u);
+    int rad_i = int(st_kernels[ki].rad);
+    int klen_i = int(st_kernels[ki].klen);
+    int ix = rust_round(p.x);
+    int iy = rust_round(p.y);
+    precise float curv_floor = ((p.fwhm > st_fw_mid) ? -0.8 : -2.0) * st_curv_scale;
+
+    float dx = 0.0;
+    float dy = 0.0;
+    if (!eval_1d_at(ki, rad_i, klen_i, ix, iy, p.nx, p.ny, p.fwhm, curv_floor, dx, dy)) {
+        return;
+    }
+    precise float cand_x = float(ix) + dx;
+    precise float cand_y = float(iy) + dy;
+    if (abs(dx) > 0.55 || abs(dy) > 0.55) {
+        int ix2 = rust_round(cand_x);
+        int iy2 = rust_round(cand_y);
+        if ((ix2 != ix || iy2 != iy) && abs(ix2 - ix) <= 1 && abs(iy2 - iy) <= 1) {
+            float dx2 = 0.0;
+            float dy2 = 0.0;
+            if (!eval_1d_at(ki, rad_i, klen_i, ix2, iy2, p.nx, p.ny, p.fwhm, curv_floor, dx2, dy2)) {
+                return;
+            }
+            cand_x = float(ix2) + dx2;
+            cand_y = float(iy2) + dy2;
+        }
+    }
+    if (abs(cand_x - p.x) <= 0.65 && abs(cand_y - p.y) <= 0.65) {
+        st_pts[idx].x = cand_x;
+        st_pts[idx].y = cand_y;
+    }
+}

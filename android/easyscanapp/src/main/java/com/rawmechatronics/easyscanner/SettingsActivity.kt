@@ -1,6 +1,7 @@
 package com.rawmechatronics.easyscanner
 
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,8 +17,10 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.roundToInt
 import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.Fragment
 import androidx.preference.EditTextPreference
@@ -669,6 +672,46 @@ class SettingsActivity : AppCompatActivity() {
                 startActivity(Intent(ctx, CalibrationActivity::class.java))
             }
 
+            val kfSummary = when (st.vioKfDensity) {
+                AppSettings.VioKfDensity.AUTO_LASER ->
+                    "Unlimited KFs · 25 mm idle → auto 10 mm / 2.5° when Laser ON"
+                AppSettings.VioKfDensity.SUPER_TIGHT ->
+                    "Unlimited KFs · Super-Tight 4 mm / 1.0° / 100 ms"
+                AppSettings.VioKfDensity.TIGHT ->
+                    "Unlimited KFs · Tight 10 mm / 2.5° / 250 ms"
+                AppSettings.VioKfDensity.NORMAL ->
+                    "Unlimited KFs · Normal 25 mm / 7.0° / 800 ms"
+                AppSettings.VioKfDensity.CUSTOM -> String.format(
+                    Locale.US,
+                    "Unlimited KFs · Custom %.0f mm / %.1f° / %.0f ms",
+                    st.vioKfCustomDistMm,
+                    st.vioKfCustomAngleDeg,
+                    st.vioKfCustomHeartbeatSec * 1000f,
+                )
+            }
+            val (kfPillBg, kfPillFg) = when (st.vioKfDensity) {
+                AppSettings.VioKfDensity.SUPER_TIGHT -> 0x28F59E0B to 0xFFFDE68A.toInt()
+                AppSettings.VioKfDensity.AUTO_LASER,
+                AppSettings.VioKfDensity.TIGHT -> 0x2210B981 to 0xFF6EE7B7.toInt()
+                AppSettings.VioKfDensity.CUSTOM -> 0x266366F1 to 0xFFA5B4FC.toInt()
+                AppSettings.VioKfDensity.NORMAL -> 0x18FFFFFF to 0xFF93C5FD.toInt()
+            }
+            val kfPillLabel = if (st.vioKfDensity == AppSettings.VioKfDensity.CUSTOM) {
+                String.format(Locale.US, "%.0f mm ▾", st.vioKfCustomDistMm)
+            } else {
+                "${st.vioKfDensity.shortPill} ▾"
+            }
+            addActionRow(
+                trackCard,
+                title = "VIO Keyframe Capture",
+                subtitle = kfSummary,
+                pillText = kfPillLabel,
+                pillBg = kfPillBg,
+                pillFg = kfPillFg,
+            ) {
+                showKfCaptureSheet(ctx) { rebuild() }
+            }
+
             addSwitchRow(
                 trackCard,
                 title = "Track 12 mm ArUco Tags with VIO",
@@ -933,6 +976,306 @@ class SettingsActivity : AppCompatActivity() {
                     "OFF — unconstrained VIO (${cfg.summary()})"
                 }
             }
+        }
+    }
+
+    companion object {
+        /**
+         * Shared Obsidian bottom-sheet tuner for VIO keyframe capture density & custom thresholds.
+         * Keyframe capacity is strictly unlimited across 20+ minute scans and Post-Scan Global BA.
+         */
+        fun showKfCaptureSheet(
+            ctx: Context,
+            superTightSessionActive: Boolean = false,
+            onChanged: (clearSessionOverride: Boolean) -> Unit,
+        ) {
+            val dp = ctx.resources.displayMetrics.density
+            fun px(v: Float) = (v * dp).toInt()
+            fun rounded(fill: Int, stroke: Int = 0, r: Float = 12f) = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = r * dp
+                setColor(fill)
+                if (stroke != 0) setStroke(px(1f).coerceAtLeast(1), stroke)
+            }
+
+            val st = AppSettings.load(ctx)
+            val effectiveMode = if (superTightSessionActive) {
+                AppSettings.VioKfDensity.SUPER_TIGHT
+            } else {
+                st.vioKfDensity
+            }
+
+            val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(ctx)
+            val outer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
+                    setColor(0xFF11151F.toInt())
+                    setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
+                }
+                setPadding(px(16f), px(10f), px(16f), px(22f))
+            }
+
+            outer.addView(View(ctx).apply {
+                background = rounded(0x40FFFFFF, r = 99f)
+                layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    bottomMargin = px(12f)
+                }
+            })
+
+            val hdr = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = px(6f) }
+            }
+            hdr.addView(TextView(ctx).apply {
+                text = "VIO Keyframe Capture"
+                textSize = 16.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            hdr.addView(TextView(ctx).apply {
+                text = "Unlimited KFs"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(0xFF6EE7B7.toInt())
+                background = rounded(0x2210B981, 0x4034D399, r = 999f)
+                setPadding(px(10f), px(4f), px(10f), px(4f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = px(8f) }
+            })
+            hdr.addView(TextView(ctx).apply {
+                text = "Close"
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(0xFF94A3B8.toInt())
+                background = rounded(0x18FFFFFF, r = 999f)
+                setPadding(px(12f), px(5f), px(12f), px(5f))
+                setOnClickListener { dlg.dismiss() }
+            })
+            outer.addView(hdr)
+
+            outer.addView(TextView(ctx).apply {
+                text = "Zero max keyframe limit — 100% of captured keyframes are kept for multi-minute scans and Post-Scan RaCo Global BA."
+                textSize = 12f
+                setTextColor(0xFF94A3B8.toInt())
+                setPadding(0, 0, 0, px(12f))
+            })
+
+            val scroll = ScrollView(ctx)
+            val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            scroll.addView(col)
+
+            data class PresetItem(
+                val mode: AppSettings.VioKfDensity,
+                val title: String,
+                val sub: String,
+            )
+            val presets = listOf(
+                PresetItem(
+                    AppSettings.VioKfDensity.AUTO_LASER,
+                    "⚡ Auto (Tight when Laser ON)",
+                    "25 mm / 7.0° idle → auto-switches to 10 mm / 2.5° / 250 ms while Laser is ON",
+                ),
+                PresetItem(
+                    AppSettings.VioKfDensity.SUPER_TIGHT,
+                    "🎯 Super Tight (4 mm / 1.0°)",
+                    "Ultra-dense 4 mm / 1.0° / 100 ms knots for high-accuracy small-part sweeps",
+                ),
+                PresetItem(
+                    AppSettings.VioKfDensity.TIGHT,
+                    "Tight (10 mm / 2.5°)",
+                    "Always 10 mm / 2.5° / 250 ms whether Laser is ON or OFF",
+                ),
+                PresetItem(
+                    AppSettings.VioKfDensity.NORMAL,
+                    "Normal (25 mm / 7.0°)",
+                    "Lighter RAM footprint (25 mm / 7.0° / 800 ms) for room-scale walks",
+                ),
+            )
+
+            presets.forEachIndexed { idx, item ->
+                val active = effectiveMode == item.mode
+                val card = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = rounded(
+                        if (active) 0xFF1A2238.toInt() else 0xFF161B27.toInt(),
+                        if (active) 0xFF6366F1.toInt() else 0x1AFFFFFF,
+                        r = 12f,
+                    )
+                    setPadding(px(14f), px(11f), px(14f), px(11f))
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { if (idx > 0) topMargin = px(7f) }
+                    setOnClickListener {
+                        AppSettings.saveVioKfDensity(ctx, item.mode)
+                        dlg.dismiss()
+                        onChanged(true)
+                    }
+                }
+                val tCol = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                tCol.addView(TextView(ctx).apply {
+                    text = item.title
+                    textSize = 13.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(if (active) Color.WHITE else 0xFFE2E8F0.toInt())
+                })
+                tCol.addView(TextView(ctx).apply {
+                    text = item.sub
+                    textSize = 11.5f
+                    setTextColor(0xFF94A3B8.toInt())
+                    setPadding(0, px(2f), 0, 0)
+                })
+                card.addView(tCol)
+                if (active) {
+                    card.addView(TextView(ctx).apply {
+                        text = "✓"
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(0xFF818CF8.toInt())
+                        setPadding(px(8f), 0, 0, 0)
+                    })
+                }
+                col.addView(card)
+            }
+
+            // Custom tuner card with 3 live sliders (Distance mm, Rotation deg, Heartbeat ms)
+            val customActive = effectiveMode == AppSettings.VioKfDensity.CUSTOM
+            var curDistMm = st.vioKfCustomDistMm.coerceIn(AppSettings.MIN_KF_DIST_MM, AppSettings.MAX_KF_DIST_MM)
+            var curAngleDeg = st.vioKfCustomAngleDeg.coerceIn(AppSettings.MIN_KF_ANGLE_DEG, AppSettings.MAX_KF_ANGLE_DEG)
+            var curHbSec = st.vioKfCustomHeartbeatSec.coerceIn(AppSettings.MIN_KF_HEARTBEAT_SEC, AppSettings.MAX_KF_HEARTBEAT_SEC)
+
+            val customBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(
+                    if (customActive) 0xFF1A2238.toInt() else 0xFF151A26.toInt(),
+                    if (customActive) 0xFF6366F1.toInt() else 0x22FFFFFF,
+                    r = 14f,
+                )
+                setPadding(px(14f), px(12f), px(14f), px(14f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = px(10f) }
+            }
+            customBox.addView(TextView(ctx).apply {
+                text = if (customActive) "Custom Spacing (Active ✓)" else "Custom Spacing Tuner"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (customActive) 0xFFA5B4FC.toInt() else Color.WHITE)
+            })
+
+            fun addSlider(
+                label: String,
+                maxSteps: Int,
+                initStep: Int,
+                formatVal: (Int) -> String,
+                onStep: (Int) -> Unit,
+            ) {
+                val rowHdr = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, px(8f), 0, px(2f))
+                }
+                rowHdr.addView(TextView(ctx).apply {
+                    text = label
+                    textSize = 12f
+                    setTextColor(0xFFCBD5E1.toInt())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                val valTv = TextView(ctx).apply {
+                    text = formatVal(initStep)
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFF38BDF8.toInt())
+                }
+                rowHdr.addView(valTv)
+                customBox.addView(rowHdr)
+
+                val sb = SeekBar(ctx).apply {
+                    max = maxSteps
+                    progress = initStep.coerceIn(0, maxSteps)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
+                            valTv.text = formatVal(p)
+                            onStep(p)
+                        }
+                        override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                        override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                    })
+                }
+                customBox.addView(sb)
+            }
+
+            // Distance: 2..50 mm (step 1 mm -> 0..48)
+            addSlider(
+                label = "Distance between KFs",
+                maxSteps = 48,
+                initStep = (curDistMm - 2f).roundToInt(),
+                formatVal = { step -> "${2 + step} mm" },
+                onStep = { step -> curDistMm = (2 + step).toFloat() },
+            )
+            // Angle: 0.5..15.0 deg (step 0.5 deg -> 0..29)
+            addSlider(
+                label = "Rotation between KFs",
+                maxSteps = 29,
+                initStep = ((curAngleDeg - 0.5f) * 2f).roundToInt(),
+                formatVal = { step -> String.format(Locale.US, "%.1f°", 0.5f + step * 0.5f) },
+                onStep = { step -> curAngleDeg = 0.5f + step * 0.5f },
+            )
+            // Heartbeat: 80..1500 ms (step 20 ms -> 0..71)
+            addSlider(
+                label = "Slow-sweep heartbeat",
+                maxSteps = 71,
+                initStep = ((curHbSec * 1000f - 80f) / 20f).roundToInt(),
+                formatVal = { step -> "${80 + step * 20} ms" },
+                onStep = { step -> curHbSec = (80 + step * 20) / 1000f },
+            )
+
+            customBox.addView(TextView(ctx).apply {
+                text = "Apply Custom Spacing"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = rounded(0xFF6366F1.toInt(), r = 10f)
+                setPadding(px(14f), px(10f), px(14f), px(10f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = px(10f) }
+                setOnClickListener {
+                    AppSettings.saveVioKfCustom(
+                        ctx = ctx,
+                        distMm = curDistMm,
+                        angleDeg = curAngleDeg,
+                        heartbeatSec = curHbSec,
+                        activateCustom = true,
+                    )
+                    dlg.dismiss()
+                    onChanged(true)
+                }
+            })
+            col.addView(customBox)
+
+            outer.addView(scroll)
+            dlg.setContentView(outer)
+            dlg.show()
+            (outer.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
         }
     }
 }

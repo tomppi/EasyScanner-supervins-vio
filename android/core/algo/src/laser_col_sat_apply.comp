@@ -1,0 +1,73 @@
+#version 450
+
+// Applies Pass 2b saturated white-hot column core updates recorded in `peaks_u32[col_sat_off_u32..]`
+// directly into VRAM `resp_u32` + `row_meta_u32` before 1D Normal-Steger sub-pixel refinement runs.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
+layout(std430, set = 0, binding = 7) readonly buffer PeaksBuf { uint peaks_u32[]; };
+
+void main() {
+    uint total = peaks_u32[pc.col_sat_off_u32];
+    if (total == 0u || total > pc.col_sat_cap) {
+        return;
+    }
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < total; i += stride) {
+        uint off = pc.col_sat_off_u32 + 1u + i * 2u;
+        uint yx = peaks_u32[off];
+        uint yv_q8 = peaks_u32[off + 1u] & 0xFFFFu;
+        uint yy = yx >> 16;
+        uint x = yx & 0xFFFFu;
+        if (yy < pc.y0 || yy >= pc.y0 + pc.rows || x >= pc.w) {
+            continue;
+        }
+        uint ry = yy - pc.y0;
+        uint widx = ry * pc.resp_stride_u32 + (x >> 1);
+        uint shift = (x & 1u) << 4;
+        atomicAnd(resp_u32[widx], ~(0xFFFFu << shift));
+        atomicOr(resp_u32[widx], yv_q8 << shift);
+
+        uint mbase = ry * 4u;
+        atomicMin(row_meta_u32[mbase + 0u], x);
+        atomicMax(row_meta_u32[mbase + 1u], x + 1u);
+        atomicMax(row_meta_u32[mbase + 2u], yv_q8);
+    }
+}

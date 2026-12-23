@@ -124,6 +124,9 @@ class VioRunner(
             targetVioHz = norm
             Log.i(TAG, "VIO target rate set to ${norm} Hz")
         }
+        if (NativeLib.hasSuperVins) {
+            runCatching { NativeLib.nativeAdpfSetTargetHz(norm) }
+        }
     }
     private var lastVisualFrameTs = -1.0
     private var poseLogCount = 0
@@ -169,6 +172,12 @@ class VioRunner(
     // Live Universal VIO Virtual-Anchor Loop Closure diagnostics (5 cm keyframes + LighterGlue + 4-DoF pose graph).
     @Volatile var loopClosureEnabled = true
         private set
+    @Volatile var kfDistMm = 25.0f
+        private set
+    @Volatile var kfAngleDeg = 7.0f
+        private set
+    @Volatile var kfHeartbeatSec = 0.80f
+        private set
     @Volatile var loopAnchorCount = 0
         private set
     @Volatile var loopClosureCount = 0
@@ -192,6 +201,10 @@ class VioRunner(
     @Volatile private var gravCam0Cached: DoubleArray = doubleArrayOf(0.0, 0.0, 1.0)
     @Volatile private var stereoObsCached: Int = 0
     @Volatile private var landmarkCountCached: Int = 0
+    @Volatile var lastLgMatches: Int = 0
+        private set
+    @Volatile var lastLgMs: Double = 0.0
+        private set
     @Volatile private var fgKeepMask: BooleanArray? = null
     @Volatile private var fgKeepW: Int = 0
     @Volatile private var fgKeepH: Int = 0
@@ -199,7 +212,7 @@ class VioRunner(
     private fun refreshDiagnostics(): Boolean {
         val rl = handleLock.readLock()
         rl.lock()
-        val buf = DoubleArray(8)
+        val buf = DoubleArray(11)
         val ok = try {
             val h = vio
             h != 0L && NativeLib.hasSuperVins && NativeLib.nativeVioGetDiagnostics(h, buf)
@@ -225,6 +238,8 @@ class VioRunner(
             }
             if (buf[6].isFinite()) stereoObsCached = buf[6].toInt().coerceAtLeast(0)
             if (buf[7].isFinite()) landmarkCountCached = buf[7].toInt().coerceAtLeast(0)
+            if (buf[8].isFinite()) lastLgMatches = buf[8].toInt().coerceAtLeast(0)
+            if (buf[9].isFinite()) lastLgMs = buf[9].coerceAtLeast(0.0)
         }
         return ok
     }
@@ -273,11 +288,35 @@ class VioRunner(
     }
 
     /**
+     * Returns all active Ceres-solved + stereo-verified 3D landmarks `[x0, y0, z0, ...]` in
+     * drift-corrected VIO world metres for live `VIO POINTS` preview visualization without
+     * loosening [getWorldLandmarks]'s strict multi-view gate for `VioSurfaceLaserCalibrator`.
+     */
+    fun getLiveLandmarks(maxPts: Int = 256): FloatArray {
+        val cap = maxPts.coerceIn(0, 1024)
+        if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return FloatArray(0)
+        val tmp = FloatArray(cap * 3)
+        val rl = handleLock.readLock()
+        rl.lock()
+        val count = try {
+            val h = vio
+            if (h != 0L) NativeLib.nativeVioGetLiveLandmarksWorld(h, tmp, cap) else 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            rl.unlock()
+        }
+        if (count <= 0) return FloatArray(0)
+        val floats = (count * 3).coerceAtMost(tmp.size)
+        return if (floats == tmp.size) tmp else tmp.copyOf(floats)
+    }
+
+    /**
      * Returns spatially deduplicated 3D world positions `[x0, y0, z0, ...]` (metres, drift-corrected)
      * of saved LighterGlue virtual-anchor points across captured keyframes (up to [maxPts]).
      */
     fun getLoopAnchorPointsWorld(maxPts: Int = 384): FloatArray {
-        val cap = maxPts.coerceIn(0, 1024)
+        val cap = maxPts.coerceIn(0, 8192)
         if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return FloatArray(0)
         val tmp = FloatArray(cap * 3)
         val rl = handleLock.readLock()
@@ -394,6 +433,27 @@ class VioRunner(
         if (enabled && !LoopMatcher.isReady()) {
             val appCtx = ctx.applicationContext ?: ctx
             Thread({ runCatching { LoopMatcher.init(appCtx) } }, "vio-loop-lg-init").start()
+        }
+    }
+
+    /** Dynamically update VIO keyframe capture spacing (unlimited KFs — zero upper cap). */
+    fun setKeyframeSpacing(distMm: Float, angleDeg: Float, heartbeatSec: Float) {
+        val d = distMm.coerceIn(AppSettings.MIN_KF_DIST_MM, AppSettings.MAX_KF_DIST_MM)
+        val a = angleDeg.coerceIn(AppSettings.MIN_KF_ANGLE_DEG, AppSettings.MAX_KF_ANGLE_DEG)
+        val hb = heartbeatSec.coerceIn(AppSettings.MIN_KF_HEARTBEAT_SEC, AppSettings.MAX_KF_HEARTBEAT_SEC)
+        if (abs(kfDistMm - d) < 1e-3f && abs(kfAngleDeg - a) < 1e-3f && abs(kfHeartbeatSec - hb) < 1e-3f && vio != 0L) {
+            return
+        }
+        kfDistMm = d
+        kfAngleDeg = a
+        kfHeartbeatSec = hb
+        if (!NativeLib.hasSuperVins) return
+        val rl = handleLock.readLock()
+        rl.lock()
+        try {
+            runCatching { NativeLib.nativeVioSetKeyframeSpacing(vio, d, a, hb) }
+        } finally {
+            rl.unlock()
         }
     }
 
@@ -721,6 +781,7 @@ class VioRunner(
     @Volatile var spOverlay = false
     /** Latest SuperPoint keypoints in the native 640x480 frame (x,y pairs). */
     @Volatile var lastKp: FloatArray? = null
+    private val stableKpOverlayBuf = FloatArray(600)
     /** SuperPoint features submitted this frame (always updated, overlay or not). */
     @Volatile var lastFeatureCount = 0
     /** Active user adjustable viewfinder ROI in canonical 640x480 VIO cam0 pixels `[x0, y0, x1, y1]`, or null when off. */
@@ -795,8 +856,83 @@ class VioRunner(
     @Volatile var lastFeatureCovs: FloatArray? = null
     /** Sensor timestamp (ns) of [lastFeaturePacked]. */
     @Volatile var lastFeatureTimestampNs: Long = 0L
-    /** Active detector mode (defaults to RaCo-C + 2x2 covariances on QNN-HTP; switchable live in self-test). */
+    /** Active detector mode (defaults to pure 60 fps XFeat + LighterGlue + PoseLib; switches to RaCo-C during Board-Free Laser Calibration). */
     @Volatile var detectorMode: VioDetectorMode = DEFAULT_DETECTOR_MODE
+    @Volatile private var calibrationRaCoActive: Boolean = false
+    private val racoInitInFlight = AtomicBoolean(false)
+
+    /**
+     * Switches RaCo-C (`RACO_COV`) ON during Board-Free Laser Calibration and OFF (`XFEAT`, pure
+     * 60 fps NPU `XFeat + LighterGlue + PoseLib` with zero interleaved KLT) during live VIO / laser capture.
+     */
+    fun setCalibrationRaCoActive(active: Boolean) {
+        if (calibrationRaCoActive == active) {
+            val want = if (active) CALIBRATION_DETECTOR_MODE else DEFAULT_DETECTOR_MODE
+            if (!active || detectorMode == want) return
+        }
+        calibrationRaCoActive = active
+        if (active) {
+            detectorMode = CALIBRATION_DETECTOR_MODE
+            lastDetectorTag = CALIBRATION_DETECTOR_MODE.shortLabel
+            ensureRaCoCovReadyForCalibration()
+        } else {
+            detectorMode = DEFAULT_DETECTOR_MODE
+            lastDetectorTag = DEFAULT_DETECTOR_MODE.shortLabel
+            readyAsyncNpu.set(null)
+            kltStreakSinceNpu = 0
+        }
+    }
+
+    private fun ensureRaCoCovReadyForCalibration() {
+        if (!NativeLib.hasSuperVins) return
+        val racoMode = CALIBRATION_DETECTOR_MODE
+        val racoAsset = racoMode.assetName ?: "raco.tflite"
+        if (NativeLib.nativeRaCoVariantReady(racoMode.racoVariant)) {
+            val backend = NativeLib.nativeRaCoVariantBackend(racoMode.racoVariant)
+            if (backend.startsWith("CPU") && detectorMode == racoMode) {
+                detectorMode = VioDetectorMode.XFEAT
+                lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
+            }
+            return
+        }
+        if (!racoInitInFlight.compareAndSet(false, true)) return
+        val appCtx = ctx.applicationContext ?: ctx
+        val cacheDir = File(appCtx.filesDir, "qnn-cache")
+        val hasWarmCache = cacheDir.isDirectory &&
+            (cacheDir.listFiles()?.any { it.name.contains(RACO_COV_CACHE_TOKEN) && it.length() > 1024L } == true)
+        val initRaCoCov = Runnable {
+            try {
+                val modelFile = AssetCopy.ensure(appCtx, racoAsset, File(appCtx.filesDir, "$RACO_DISK_PREFIX$racoAsset"))
+                val rc = NativeLib.nativeRaCoInitVariant(
+                    racoMode.racoVariant,
+                    appCtx.applicationInfo.nativeLibraryDir,
+                    modelFile.absolutePath,
+                )
+                val backend = if (rc == 0) NativeLib.nativeRaCoVariantBackend(racoMode.racoVariant) else "ERR($rc)"
+                if (rc == 0 && backend.startsWith("CPU")) {
+                    if (detectorMode == racoMode) {
+                        detectorMode = VioDetectorMode.XFEAT
+                        lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
+                    }
+                    Log.w(TAG, "RaCo-C fell back to $backend (no NPU); using XFeat for VIO")
+                } else {
+                    Log.i(TAG, "RaCo-C ready for calibration rc=$rc backend=$backend (warmCache=$hasWarmCache)")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "RaCo-C calibration init failed; XFeat fallback active", t)
+            } finally {
+                racoInitInFlight.set(false)
+            }
+        }
+        if (hasWarmCache && Thread.currentThread() !== android.os.Looper.getMainLooper()?.thread) {
+            initRaCoCov.run()
+        } else {
+            Thread({
+                if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-raco-init") }
+                initRaCoCov.run()
+            }, "vio-raco-init").start()
+        }
+    }
     @Volatile private var vioMaxFeatures: Int = DEFAULT_VIO_MAX_FEATURES
     @Volatile private var vioMaxTracks: Int = DEFAULT_VIO_MAX_TRACKS
     @Volatile var lastRaCoInferMs = 0.0
@@ -948,54 +1084,10 @@ class VioRunner(
             Log.e(TAG, "XFeat engine create failed (" + sp + ") - marker-free pose disabled")
             sp = 0L
         }
-        // Initialize RaCo-C (W8A16 QNN-HTP NPU, ~18 ms, keypoints + 2x2 spatial covariances for Ceres)
-        // as SuperVINS's primary detector. Loads synchronously (~104 ms) when QNN cache is warm so
-        // frame 1 runs RaCo-C immediately; compiles asynchronously on a brand-new install (~6 s) while
-        // XFeat seamlessly covers startup, and auto-falls back to XFeat on CPU-only devices.
+        // Only initialize RaCo-C on QNN-HTP when Board-Free Laser Calibration explicitly requested RACO_COV;
+        // live VIO / laser capture runs pure 60 fps XFeat + LighterGlue + PoseLib without loading RaCo.
         if (NativeLib.hasSuperVins && detectorMode == VioDetectorMode.RACO_COV) {
-            val racoMode = VioDetectorMode.RACO_COV
-            val racoAsset = racoMode.assetName ?: "raco.tflite"
-            val appCtx = ctx.applicationContext ?: ctx
-            val cacheDir = File(appCtx.filesDir, "qnn-cache")
-            val hasWarmCache = cacheDir.isDirectory &&
-                (cacheDir.listFiles()?.any { it.name.contains(RACO_COV_CACHE_TOKEN) && it.length() > 1024L } == true)
-            val initRaCoCov = Runnable {
-                try {
-                    val modelFile = AssetCopy.ensure(appCtx, racoAsset, File(appCtx.filesDir, "$RACO_DISK_PREFIX$racoAsset"))
-                    val rc = NativeLib.nativeRaCoInitVariant(
-                        racoMode.racoVariant,
-                        appCtx.applicationInfo.nativeLibraryDir,
-                        modelFile.absolutePath,
-                    )
-                    val backend = if (rc == 0) NativeLib.nativeRaCoVariantBackend(racoMode.racoVariant) else "ERR($rc)"
-                    if (rc == 0 && backend.startsWith("CPU")) {
-                        if (detectorMode == VioDetectorMode.RACO_COV) {
-                            detectorMode = VioDetectorMode.XFEAT
-                            lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
-                        }
-                        Log.w(TAG, "RaCo-C fell back to $backend (no NPU); using XFeat for VIO")
-                    } else {
-                        Log.i(TAG, "RaCo-C ready rc=$rc backend=$backend (warmCache=$hasWarmCache)")
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "RaCo-C init failed; XFeat fallback active", t)
-                }
-            }
-            if (NativeLib.nativeRaCoVariantReady(racoMode.racoVariant)) {
-                val backend = NativeLib.nativeRaCoVariantBackend(racoMode.racoVariant)
-                if (backend.startsWith("CPU")) {
-                    detectorMode = VioDetectorMode.XFEAT
-                    lastDetectorTag = VioDetectorMode.XFEAT.shortLabel
-                }
-                Log.i(TAG, "RaCo-C already ready backend=$backend")
-            } else if (hasWarmCache) {
-                initRaCoCov.run()
-            } else {
-                Thread({
-                    if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-raco-init") }
-                    initRaCoCov.run()
-                }, "vio-raco-init").start()
-            }
+            ensureRaCoCovReadyForCalibration()
         }
         // Single shared XFeat LighterGlue NPU matcher (W8A16 HTP ~6.7 ms/pair, shared by VIO,
         // loop closure, Pre-Scan/Global BA, PersistentVioMap relock, and 2-World SplatLock).
@@ -1022,6 +1114,7 @@ class VioRunner(
         val vHandleInit = vio
         if (vHandleInit != 0L) {
             runCatching { NativeLib.nativeVioSetLoopClosure(vHandleInit, loopOn) }
+            runCatching { NativeLib.nativeVioSetKeyframeSpacing(vHandleInit, kfDistMm, kfAngleDeg, kfHeartbeatSec) }
         }
         if (loopOn && !LoopMatcher.isReady()) {
             val appCtx = ctx.applicationContext ?: ctx
@@ -1081,6 +1174,7 @@ class VioRunner(
         val visHandler = android.os.Handler(tVis.looper)
         visualHandler = visHandler
         if (NativeLib.hasSuperVins) {
+            runCatching { NativeLib.nativeAdpfSetTargetHz(targetVioHz) }
             visHandler.post { runCatching { NativeLib.nativePinCurrentThreadToPrime("vio-vis") } }
         }
         // Dedicated Hexagon HTP feature worker (`RaCo-C` + `XFeatDesc`) pinned across
@@ -1781,15 +1875,12 @@ class VioRunner(
         u0: ByteArray?, v0: ByteArray?, uv0Stride: Int, uv0PixStride: Int,
         timestampNs: Long, timestampSec: Double,
         gray640Scratch: ByteArray,
+        clearNpuBusyOnExit: Boolean = true,
     ): DetectedFeatureBatch? {
         val tFeat0 = System.nanoTime()
-        val gray = if (NativeLib.hasSuperVins &&
-            NativeLib.nativeDownsampleGray(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, gray640Scratch, GW, GH)
-        ) {
-            gray640Scratch
-        } else {
-            bilinearDownsampleY(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, GW, GH)
-        }
+        val mode = detectorMode
+        val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
+        val xfeatStereoOverlap = if (stereoVioCamera != null) uwFovCrop.coerceAtLeast(0.62f) else 1.0f
         var feat: FloatArray? = null
         var covs: FloatArray? = null
         var directKp: FloatArray? = null
@@ -1798,11 +1889,23 @@ class VioRunner(
         var racoPostMs = 0.0
         var descSampleMs = 0.0
         var detTag = VioDetectorMode.XFEAT.shortLabel
-        val mode = detectorMode
         val uValid = u0?.takeIf { it.isNotEmpty() }
         val vValid = v0?.takeIf { it.isNotEmpty() }
         val uvStrideEff = if (uValid != null && vValid != null) uv0Stride else 0
         val uvPixStrideEff = if (uValid != null && vValid != null) uv0PixStride else 0
+        var gray640Lazy: ByteArray? = null
+        fun ensureGray640(): ByteArray {
+            gray640Lazy?.let { return it }
+            val g = if (NativeLib.hasSuperVins &&
+                NativeLib.nativeDownsampleGray(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, gray640Scratch, GW, GH)
+            ) {
+                gray640Scratch
+            } else {
+                bilinearDownsampleY(gray0Hi, stereoPyrW, stereoPyrW, stereoPyrH, GW, GH)
+            }
+            gray640Lazy = g
+            return g
+        }
 
         if (NativeLib.hasSuperVins) {
             NativeLib.nativeSetVioVisNpuBusy(true)
@@ -1812,6 +1915,7 @@ class VioRunner(
                 NativeLib.hasSuperVins &&
                 NativeLib.nativeRaCoVariantReady(mode.racoVariant)
             ) {
+                val gray = ensureGray640()
                 var extraKps: FloatArray? = null
                 var extraCount = 0
                 var descCached = false
@@ -1831,7 +1935,6 @@ class VioRunner(
                     }
                 }
 
-                val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
                 val racoRaw = NativeLib.nativeRaCoDetectVariantYuvCrop(
                     mode.racoVariant,
                     y, uValid, vValid, yStride, uvStrideEff, uvPixStrideEff, width, height, activeFeatureCap,
@@ -1874,21 +1977,34 @@ class VioRunner(
                 }
             }
             if (feat == null) {
-                feat = SpTflite.features(sHandle, gray)
+                feat = SpTflite.featuresCrop(
+                    sHandle,
+                    gray0Hi,
+                    stereoPyrW,
+                    stereoPyrW,
+                    stereoPyrH,
+                    xfeatStereoOverlap,
+                ) ?: SpTflite.features(sHandle, ensureGray640())
                 covs = null
                 detTag = VioDetectorMode.XFEAT.shortLabel
             }
         } finally {
-            if (NativeLib.hasSuperVins) {
+            if ((clearNpuBusyOnExit || feat == null) && NativeLib.hasSuperVins) {
                 NativeLib.nativeSetVioVisNpuBusy(false)
             }
         }
 
         val frameFeatMs = (System.nanoTime() - tFeat0) / 1e6
         val packed = feat ?: return null
-        if (packed.isEmpty()) return null
+        if (packed.isEmpty()) {
+            if (NativeLib.hasSuperVins) NativeLib.nativeSetVioVisNpuBusy(false)
+            return null
+        }
         val n = packed[0].toInt()
-        if (n <= 0) return null
+        if (n <= 0) {
+            if (NativeLib.hasSuperVins) NativeLib.nativeSetVioVisNpuBusy(false)
+            return null
+        }
 
         val tMask0 = System.nanoTime()
         val lSnap = laserMaskSnap
@@ -1937,7 +2053,10 @@ class VioRunner(
         } else {
             keep
         }
-        if (nKeep < 20) return null
+        if (nKeep < 20) {
+            if (NativeLib.hasSuperVins) NativeLib.nativeSetVioVisNpuBusy(false)
+            return null
+        }
 
         val covSrc = covs
         val kpOut: FloatArray
@@ -2011,7 +2130,11 @@ class VioRunner(
             userTrackRoiInCount = 0
             userTrackRoiTotalCount = batch.nKeep
         }
-        lastKp = if (spOverlay) batch.kp else null
+        if (spOverlay && vio == 0L) {
+            lastKp = batch.kp
+        } else if (!spOverlay) {
+            lastKp = null
+        }
     }
 
     /** Runs XFeat (or optional RaCo + XFeat dense descriptors) + LighterGlue + Ceres optimization off the 30 Hz camera thread. */
@@ -2035,14 +2158,20 @@ class VioRunner(
         if (vHandle == 0L || sHandle == 0L) return@synchronized
         syncLiveCameraIso(vHandle)
         val tStage0 = System.nanoTime()
+        val modeNow = detectorMode
         val minTracks = minTracksFor60HzKlt(vioMaxTracks)
         val nearLoop = isNearLoopSnapshot()
 
-        // 1. Pop any completed async `vio-npu` feature batch (`0.0 ms` HTP stall on `vio-vis`).
+        // 1. When RaCo is OFF (`XFEAT` — live VIO / laser capture), run 100% pure synchronous NPU
+        //    (`XFeat` + `LighterGlue` + `PoseLib`) on EVERY frame with zero interleaved KLT frames
+        //    and zero async `vio-npu` warping. Async NPU + KLT interleaving only runs when RaCo is ON
+        //    (e.g. Board-Free Laser Calibration).
         var consumedAsyncBatch: DetectedFeatureBatch? = null
         val pendingAsync = readyAsyncNpu.get()
         val maxNpuGapSec = maxNpuRefreshGapSecForHz(targetVioHz)
-        if (pendingAsync != null) {
+        if (modeNow == VioDetectorMode.XFEAT) {
+            if (pendingAsync != null) readyAsyncNpu.set(null)
+        } else if (pendingAsync != null) {
             val validAsync = targetVioHz >= 24 &&
                 initialized &&
                 pendingAsync.detTimestampSec > 0.0 &&
@@ -2054,9 +2183,8 @@ class VioRunner(
             }
         }
 
-        // 2. Decide whether this frame runs fast on `vio-vis` without blocking on Hexagon HTP:
-        //    either consuming `consumedAsyncBatch`, running pipelined 30/60 Hz KLT while `vio-npu`
-        //    executes in parallel, or falling back to standard interleaved KLT / sync NPU.
+        // 2. Decide whether this frame runs fast on `vio-vis` without blocking on Hexagon HTP
+        //    (RaCo calibration mode only; always false when RaCo is OFF in live VIO / laser capture).
         val nh = npuHandler
         val allowAsyncPipeline = nh != null &&
             shouldPipelineAsyncNpu(
@@ -2066,6 +2194,7 @@ class VioRunner(
                 lastNpuTsSec = if (consumedAsyncBatch != null) timestampSec else lastNpuDetectTsSec,
                 candidateTsSec = if (consumedAsyncBatch != null) timestampSec + 1e-3 else timestampSec,
                 minTracks = minTracks,
+                detectorMode = modeNow,
             )
         val canPipelineAsync = consumedAsyncBatch == null && allowAsyncPipeline
         val useFastKltFrame = consumedAsyncBatch == null && (
@@ -2079,6 +2208,7 @@ class VioRunner(
                     nearLoopSnapshot = nearLoop,
                     kltSinceLastNpu = kltStreakSinceNpu,
                     minTracks = minTracks,
+                    detectorMode = modeNow,
                 )
             )
         val runSyncNpu = (consumedAsyncBatch == null && !useFastKltFrame)
@@ -2111,6 +2241,9 @@ class VioRunner(
             } else null
 
         try {
+        if (runSyncNpu && NativeLib.hasSuperVins) {
+            NativeLib.nativeSetVioVisNpuBusy(true)
+        }
         val gray0Hi = try {
             val g0Hi = stripOrResizeToStereoPyr(
                 y, yStride, width, height, vioGray0HiPool, stereoPyrW, stereoPyrH,
@@ -2119,9 +2252,6 @@ class VioRunner(
             gray0HiRef?.set(g0Hi)
             g0Hi
         } finally {
-            if (NativeLib.hasSuperVins) {
-                NativeLib.nativeSetVioVisNpuBusy(false)
-            }
             gray0Latch?.countDown()
         }
         val gray1HiSync = if (cam1Future == null && haveCam1 && y1 != null) {
@@ -2238,6 +2368,9 @@ class VioRunner(
             kltInterleavedCount++
         } else {
             val tSyncFeat0 = System.nanoTime()
+            if (NativeLib.hasSuperVins && modeNow == VioDetectorMode.XFEAT) {
+                NativeLib.nativeVioSyncTrackPriorsAt(vHandle, timestampSec)
+            }
             val batch = detectAndMaskFeatures(
                 sHandle = sHandle,
                 y = y, yStride = yStride, width = width, height = height,
@@ -2245,6 +2378,7 @@ class VioRunner(
                 u0 = u0, v0 = v0, uv0Stride = uv0Stride, uv0PixStride = uv0PixStride,
                 timestampNs = timestampNs, timestampSec = timestampSec,
                 gray640Scratch = vioGray0Pool,
+                clearNpuBusyOnExit = false,
             )
             if (batch == null) {
                 tFeatMs = (System.nanoTime() - tSyncFeat0) / 1e6
@@ -2322,6 +2456,12 @@ class VioRunner(
             tFeedMs = (System.nanoTime() - tFeed0) / 1e6
             return@synchronized
         }
+        if (spOverlay && NativeLib.hasSuperVins) {
+            val nStable = NativeLib.nativeVioGetStableTrackedKp640(vHandle, 4, stableKpOverlayBuf)
+            lastKp = if (nStable > 0) stableKpOverlayBuf.copyOf(nStable * 2) else FloatArray(0)
+        } else if (!spOverlay) {
+            lastKp = null
+        }
         if (hzWinStartSec < 0.0 || timestampSec < hzWinStartSec) {
             hzWinStartSec = timestampSec
             hzWinFrames = 0
@@ -2371,7 +2511,11 @@ class VioRunner(
         }
         tFeatMs = frameFeatMs
         tMaskMs = frameMaskMs
-        tFeedMs = (System.nanoTime() - tFeed0) / 1e6
+        val nowEndNs = System.nanoTime()
+        tFeedMs = (nowEndNs - tFeed0) / 1e6
+        if (NativeLib.hasSuperVins) {
+            NativeLib.nativeAdpfReportVisualFrameNs(nowEndNs - tStage0)
+        }
         frameCount++
         if (frameCount % 60 == 0) {
             val ok = NativeLib.nativeVioGetState(vHandle, stPos, stVel, stBg, stBa, stQuat)
@@ -3211,7 +3355,8 @@ class VioRunner(
         const val PYR_H = 720
         const val HI_PYR_W = 1920
         const val HI_PYR_H = 1440
-        internal val DEFAULT_DETECTOR_MODE: VioDetectorMode = VioDetectorMode.RACO_COV
+        internal val DEFAULT_DETECTOR_MODE: VioDetectorMode = VioDetectorMode.XFEAT
+        internal val CALIBRATION_DETECTOR_MODE: VioDetectorMode = VioDetectorMode.RACO_COV
         internal const val RACO_DISK_PREFIX = "v8_w8a16_"
         private const val RACO_COV_CACHE_TOKEN = "raco_cov_v8_w8a16_i16"
         internal const val DEFAULT_VIO_MAX_FEATURES = 200
@@ -3248,8 +3393,10 @@ class VioRunner(
             kltSinceLastNpu: Int = 0,
             maxKltFrames: Int = MAX_INTERLEAVED_KLT_FRAMES_60HZ,
             minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
+            detectorMode: VioDetectorMode = DEFAULT_DETECTOR_MODE,
         ): Boolean =
-            targetHz >= 24 &&
+            detectorMode != VioDetectorMode.XFEAT &&
+                targetHz >= 24 &&
                 isInitialized &&
                 prevTrackedCount >= minTracks &&
                 (!nearLoopSnapshot || kltSinceLastNpu < 1) &&
@@ -3261,9 +3408,8 @@ class VioRunner(
 
         /**
          * True when `vio-vis` can continue running non-blocking 30/60 Hz `stereo0` KLT while `vio-npu`
-         * pipelines `RaCo` + `XFeatDesc` asynchronously in parallel. Falls back to synchronous NPU
-         * if VIO is uninitialized, track count drops below [minTracks], or no NPU refresh arrived
-         * within [maxNpuRefreshGapSecForHz].
+         * pipelines `RaCo` + `XFeatDesc` asynchronously in parallel (RaCo calibration modes only;
+         * always false when RaCo is OFF in pure 60 fps NPU `XFEAT` live VIO / laser capture).
          */
         internal fun shouldPipelineAsyncNpu(
             targetHz: Int,
@@ -3272,8 +3418,10 @@ class VioRunner(
             lastNpuTsSec: Double,
             candidateTsSec: Double,
             minTracks: Int = MIN_TRACKS_FOR_60HZ_KLT,
+            detectorMode: VioDetectorMode = DEFAULT_DETECTOR_MODE,
         ): Boolean =
-            targetHz >= 24 &&
+            detectorMode != VioDetectorMode.XFEAT &&
+                targetHz >= 24 &&
                 isInitialized &&
                 prevTrackedCount >= minTracks &&
                 lastNpuTsSec >= 0.0 &&

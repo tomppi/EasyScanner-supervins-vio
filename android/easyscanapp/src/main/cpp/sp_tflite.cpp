@@ -34,11 +34,22 @@ constexpr int HM_SIZE = DH * DW;
 static std::atomic<int> g_feat_cap{200};
 static supervins::ObjectRoiSeqlock g_sp_user_roi;
 constexpr float THRESH_PRIMARY = 0.05f;
+constexpr float THRESH_TRACK_HYST = 0.030f;  // Schmitt-trigger lower bound for verified age>=2 IMU-predicted tracks
 constexpr float THRESH_LOW_TEX = 0.005f;
 constexpr int NMS = 2;       // XFeat official kernel_size=5 (radius 2)
 constexpr int BORDER = 4;    // margin from image edge
 
-struct Kp { float x, y, s; };
+struct Kp { float x, y, s, rankS = 0.0f; };
+
+struct TrackPriorList640 {
+  static constexpr int kMaxPriors = 200;
+  int count = 0;
+  float x[kMaxPriors];
+  float y[kMaxPriors];
+  float boost[kMaxPriors];
+};
+static std::mutex g_sp_track_priors_mtx;
+static TrackPriorList640 g_sp_track_priors;
 
 struct Engine {
   std::mutex mtx;
@@ -97,7 +108,7 @@ void computeGrayNormParams(const unsigned char* u, float& outMean, float& outInv
 }
 
 // Convert 1-channel grayscale (W*H) or planar 3-channel RGB (3*W*H) to InstanceNorm2d-normalized float.
-bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
+bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, float* dstPtr, std::vector<float>& fallbackBuf) {
   jsize len = env->GetArrayLength(grayJ);
   if (len != WH && len != 3 * WH) return false;
   thread_local std::vector<uint8_t> grayScratch;
@@ -107,6 +118,7 @@ bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
     env->ExceptionClear();
     return false;
   }
+  float* out = dstPtr ? dstPtr : fallbackBuf.data();
   const unsigned char* u = grayScratch.data();
   if (len == WH) {
     float fMean = 0.0f, invStd = 1.0f;
@@ -114,14 +126,13 @@ bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
     float lut[256];
     constexpr float kScale = 1.0f / 255.0f;
     for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
-    float* out = dst.data();
     for (int i = 0; i < WH; ++i) out[i] = lut[u[i]];
   } else {
     double sum = 0.0, sumSq = 0.0;
     constexpr float kScale = 1.0f / (3.0f * 255.0f);
     for (int i = 0; i < WH; i++) {
       const float v = static_cast<float>(u[i] + u[WH + i] + u[2 * WH + i]) * kScale;
-      dst[i] = v;
+      out[i] = v;
       sum += v;
       sumSq += (double)v * (double)v;
     }
@@ -129,8 +140,201 @@ bool fillGrayInput(JNIEnv* env, jbyteArray grayJ, std::vector<float>& dst) {
     const double var = std::max(0.0, sumSq / (double)WH - mean * mean);
     const float fMean = (float)mean;
     const float invStd = (float)(1.0 / std::sqrt(var + 1e-5));
-    for (int i = 0; i < WH; i++) dst[i] = (dst[i] - fMean) * invStd;
+    for (int i = 0; i < WH; i++) out[i] = (out[i] - fMean) * invStd;
   }
+  return true;
+}
+
+// Fused center-crop (`cropFrac` in [0.50..1.00]) + anti-aliased `INTER_AREA` box downsample to 640x480
+// + 256-bin histogram InstanceNorm2d LUT directly into XFeat's input tensor (~0.14 ms on ARM64).
+// Averages all 9 pixels per 3x3 block at 1920x1440 (3.0x shot-noise reduction at 1/500s ISO 1512;
+// pixel-centered bilinear previously hit exact integer coords `3*dx + 1.0` with wx=0, wy=0,
+// decimating 1-of-9 raw noisy pixels and aliasing high-ISO sensor grain into XFeat!).
+struct AreaSpan {
+  int start;
+  int count;
+  int w[8];
+};
+
+inline void buildAreaSpans(int dstN, int srcN, float roi0, float scale, AreaSpan* spans) {
+  for (int d = 0; d < dstN; ++d) {
+    const float a0 = std::clamp(roi0 + static_cast<float>(d) * scale, 0.0f, static_cast<float>(srcN));
+    const float a1 = std::clamp(roi0 + static_cast<float>(d + 1) * scale, a0 + 1e-4f, static_cast<float>(srcN));
+    const int i0 = std::clamp(static_cast<int>(std::floor(a0)), 0, srcN - 1);
+    const int i1 = std::clamp(static_cast<int>(std::ceil(a1)) - 1, i0, std::min(srcN - 1, i0 + 7));
+    const int cnt = i1 - i0 + 1;
+    spans[d].start = i0;
+    spans[d].count = cnt;
+    float ov[8];
+    float ovSum = 0.0f;
+    for (int k = 0; k < cnt; ++k) {
+      const float lo = std::max(a0, static_cast<float>(i0 + k));
+      const float hi = std::min(a1, static_cast<float>(i0 + k + 1));
+      ov[k] = std::max(0.0f, hi - lo);
+      ovSum += ov[k];
+    }
+    if (ovSum <= 1e-6f) {
+      spans[d].count = 1;
+      spans[d].w[0] = 256;
+      continue;
+    }
+    int wSum = 0;
+    int bestK = 0;
+    int bestW = -1;
+    const float invSum = 256.0f / ovSum;
+    for (int k = 0; k < cnt; ++k) {
+      const int wk = static_cast<int>(std::lrintf(ov[k] * invSum));
+      spans[d].w[k] = wk;
+      wSum += wk;
+      if (wk > bestW) {
+        bestW = wk;
+        bestK = k;
+      }
+    }
+    spans[d].w[bestK] += (256 - wSum);
+  }
+}
+
+bool fillGrayInputCrop(
+    JNIEnv* env, jbyteArray graySrcJ, int srcStride, int srcW, int srcH, float cropFrac,
+    float* dstPtr, std::vector<float>& fallbackBuf) {
+  if (!graySrcJ || srcW < 32 || srcH < 32 || srcStride < srcW) return false;
+  const int64_t reqLen = static_cast<int64_t>(srcH - 1) * static_cast<int64_t>(srcStride) + srcW;
+  const jsize arrLen = env->GetArrayLength(graySrcJ);
+  if (arrLen < reqLen) return false;
+
+  thread_local std::vector<uint8_t> srcScratch;
+  thread_local std::vector<uint8_t> crop640Scratch;
+  if (srcScratch.size() < static_cast<size_t>(reqLen)) srcScratch.resize(static_cast<size_t>(reqLen));
+  if (crop640Scratch.size() != static_cast<size_t>(WH)) crop640Scratch.resize(static_cast<size_t>(WH));
+  env->GetByteArrayRegion(graySrcJ, 0, static_cast<jsize>(reqLen), reinterpret_cast<jbyte*>(srcScratch.data()));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+
+  float* out = dstPtr ? dstPtr : fallbackBuf.data();
+  const float cf = std::isfinite(cropFrac) ? std::clamp(cropFrac, 0.50f, 1.0f) : 1.0f;
+  const uint8_t* src = srcScratch.data();
+
+  if (cf >= 0.9999f && srcW == W && srcH == H) {
+    if (srcStride == W) {
+      float fMean = 0.0f, invStd = 1.0f;
+      computeGrayNormParams(src, fMean, invStd);
+      float lut[256];
+      constexpr float kScale = 1.0f / 255.0f;
+      for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+      for (int i = 0; i < WH; ++i) out[i] = lut[src[i]];
+      return true;
+    }
+    uint8_t* c640 = crop640Scratch.data();
+    for (int y = 0; y < H; ++y) {
+      std::memcpy(c640 + y * W, src + static_cast<size_t>(y) * srcStride, W);
+    }
+  } else if (cf >= 0.9999f && srcW == W * 3 && srcH == H * 3) {
+    // Exact zero-phase 3x3 INTER_AREA box average for 1920x1440 -> 640x480 Live VIO.
+    uint8_t* c640 = crop640Scratch.data();
+    for (int dy = 0; dy < H; ++dy) {
+      const uint8_t* r0 = src + static_cast<size_t>(dy * 3) * srcStride;
+      const uint8_t* r1 = r0 + srcStride;
+      const uint8_t* r2 = r1 + srcStride;
+      uint8_t* dRow = c640 + dy * W;
+      for (int dx = 0; dx < W; ++dx) {
+        const int sx = dx * 3;
+        const int sum =
+            static_cast<int>(r0[sx]) + static_cast<int>(r0[sx + 1]) + static_cast<int>(r0[sx + 2]) +
+            static_cast<int>(r1[sx]) + static_cast<int>(r1[sx + 1]) + static_cast<int>(r1[sx + 2]) +
+            static_cast<int>(r2[sx]) + static_cast<int>(r2[sx + 1]) + static_cast<int>(r2[sx + 2]);
+        dRow[dx] = static_cast<uint8_t>((sum * 7282 + 32768) >> 16);
+      }
+    }
+  } else if (cf >= 0.9999f && srcW == W * 2 && srcH == H * 2) {
+    // Exact zero-phase 2x2 INTER_AREA box average for 1280x960 -> 640x480.
+    uint8_t* c640 = crop640Scratch.data();
+    for (int dy = 0; dy < H; ++dy) {
+      const uint8_t* r0 = src + static_cast<size_t>(dy * 2) * srcStride;
+      const uint8_t* r1 = r0 + srcStride;
+      uint8_t* dRow = c640 + dy * W;
+      for (int dx = 0; dx < W; ++dx) {
+        const int sx = dx * 2;
+        const int sum =
+            static_cast<int>(r0[sx]) + static_cast<int>(r0[sx + 1]) +
+            static_cast<int>(r1[sx]) + static_cast<int>(r1[sx + 1]);
+        dRow[dx] = static_cast<uint8_t>((sum + 2) >> 2);
+      }
+    }
+  } else {
+    const float roiW = static_cast<float>(srcW) * cf;
+    const float roiH = static_cast<float>(srcH) * cf;
+    const float roiX0 = 0.5f * (static_cast<float>(srcW) - roiW);
+    const float roiY0 = 0.5f * (static_cast<float>(srcH) - roiH);
+    const float fxScale = roiW / static_cast<float>(W);
+    const float fyScale = roiH / static_cast<float>(H);
+    uint8_t* c640 = crop640Scratch.data();
+
+    if (fxScale >= 1.05f && fyScale >= 1.05f && fxScale <= 7.0f && fyScale <= 7.0f) {
+      AreaSpan xSpans[W];
+      AreaSpan ySpans[H];
+      buildAreaSpans(W, srcW, roiX0, fxScale, xSpans);
+      buildAreaSpans(H, srcH, roiY0, fyScale, ySpans);
+      int rowAcc[W];
+      for (int dy = 0; dy < H; ++dy) {
+        const AreaSpan& ys = ySpans[dy];
+        std::memset(rowAcc, 0, sizeof(rowAcc));
+        for (int ky = 0; ky < ys.count; ++ky) {
+          const int wy = ys.w[ky];
+          const uint8_t* sRow = src + static_cast<size_t>(ys.start + ky) * srcStride;
+          for (int dx = 0; dx < W; ++dx) {
+            const AreaSpan& xs = xSpans[dx];
+            const uint8_t* sp = sRow + xs.start;
+            int hSum = 0;
+            for (int kx = 0; kx < xs.count; ++kx) hSum += sp[kx] * xs.w[kx];
+            rowAcc[dx] += hSum * wy;
+          }
+        }
+        uint8_t* dRow = c640 + dy * W;
+        for (int dx = 0; dx < W; ++dx) {
+          dRow[dx] = static_cast<uint8_t>(std::clamp((rowAcc[dx] + 32768) >> 16, 0, 255));
+        }
+      }
+    } else {
+      int x0Tab[W], x1Tab[W], wxTab[W];
+      for (int dx = 0; dx < W; ++dx) {
+        const float sx = std::clamp(roiX0 + (static_cast<float>(dx) + 0.5f) * fxScale - 0.5f,
+                                    0.0f, static_cast<float>(srcW - 1));
+        const int ix = static_cast<int>(sx);
+        x0Tab[dx] = ix;
+        x1Tab[dx] = std::min(srcW - 1, ix + 1);
+        wxTab[dx] = static_cast<int>((sx - static_cast<float>(ix)) * 256.0f + 0.5f);
+      }
+      for (int dy = 0; dy < H; ++dy) {
+        const float sy = std::clamp(roiY0 + (static_cast<float>(dy) + 0.5f) * fyScale - 0.5f,
+                                    0.0f, static_cast<float>(srcH - 1));
+        const int iy = static_cast<int>(sy);
+        const int iy1 = std::min(srcH - 1, iy + 1);
+        const int wy = static_cast<int>((sy - static_cast<float>(iy)) * 256.0f + 0.5f);
+        const int wy0 = 256 - wy;
+        const uint8_t* r0 = src + static_cast<size_t>(iy) * srcStride;
+        const uint8_t* r1 = src + static_cast<size_t>(iy1) * srcStride;
+        uint8_t* dRow = c640 + dy * W;
+        for (int dx = 0; dx < W; ++dx) {
+          const int ix0 = x0Tab[dx], ix1 = x1Tab[dx];
+          const int wx = wxTab[dx], wx0 = 256 - wx;
+          const int top = r0[ix0] * wx0 + r0[ix1] * wx;
+          const int bot = r1[ix0] * wx0 + r1[ix1] * wx;
+          dRow[dx] = static_cast<uint8_t>((top * wy0 + bot * wy + 32768) >> 16);
+        }
+      }
+    }
+  }
+
+  const uint8_t* u = crop640Scratch.data();
+  float fMean = 0.0f, invStd = 1.0f;
+  computeGrayNormParams(u, fMean, invStd);
+  float lut[256];
+  constexpr float kScale = 1.0f / 255.0f;
+  for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+  for (int i = 0; i < WH; ++i) out[i] = lut[u[i]];
   return true;
 }
 
@@ -285,106 +489,335 @@ void sampleDescriptorBicubic(const float* descNhwc, float x, float y, float* out
 #endif
 }
 
-// Run XFeat NPU inference + 5x5 NMS + reliability ranking + bicubic 64-D descriptors.
-bool runXFeat(Engine* e, int cap, std::vector<Kp>& kpsOut, std::vector<float>& descOut, double* inferMsOut) {
+// Run XFeat NPU inference + 5x5 NMS + 3x3 sub-pixel peak fit + reliability ranking + bicubic 64-D descriptors.
+// `cropFrac` maps input crops (always 1.0f in live VIO so XFeat + LighterGlue RoPE `kLgWPos` stay at
+// exact 1:1 640x480 training scale); `stereoRoiFrac` (< 0.99f when cam0=UW paired with Wide) applies
+// a soft 65% quota to the UW<->Wide stereo overlap while keeping 35% across the full 120° UW periphery
+// for wide-span parallax and loop closure.
+bool runXFeat(
+    Engine* e, int cap, std::vector<Kp>& kpsOut, std::vector<float>& descOut,
+    double* inferMsOut, bool inAlreadyDirect = false, float cropFrac = 1.0f,
+    float stereoRoiFrac = 1.0f) {
   auto t0 = std::chrono::steady_clock::now();
-  if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return false;
+  if (!inAlreadyDirect) {
+    if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return false;
+  }
   if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return false;
-  if (TfLiteTensorCopyToBuffer(e->out_scores, e->sc_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return false;
-  if (TfLiteTensorCopyToBuffer(e->out_hm, e->hm_buf.data(), (size_t)HM_SIZE * sizeof(float)) != kTfLiteOk) return false;
-  if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return false;
   auto t1 = std::chrono::steady_clock::now();
   const double inferMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
   if (inferMsOut) *inferMsOut = inferMs;
 
+  // Always burst-copy QNN-HTP outputs into L2/L3-cached heap buffers before running 25-tap 5x5 NMS
+  // and 16-tap bicubic interpolation (direct stencil reads on uncached ION RPC memory spike to 13.5 ms).
+  if (TfLiteTensorCopyToBuffer(e->out_scores, e->sc_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return false;
+  if (TfLiteTensorCopyToBuffer(e->out_hm, e->hm_buf.data(), (size_t)HM_SIZE * sizeof(float)) != kTfLiteOk) return false;
+  if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return false;
   const float* sc = e->sc_buf.data();
   const float* hm = e->hm_buf.data();
-  auto detectAtThresh = [&](float thresh) {
-    std::vector<Kp> out;
-    out.reserve(1024);
-    for (int y = BORDER; y < H - BORDER; y++) {
-      const float* row = sc + y * W;
-      for (int x = BORDER; x < W - BORDER; x++) {
-        const float v = row[x];
-        if (v <= thresh) continue;
-        bool mx = true;
-        for (int dy = -NMS; dy <= NMS && mx; dy++) {
-          const float* r2 = sc + (y + dy) * W;
-          for (int dx = -NMS; dx <= NMS && mx; dx++) {
-            if ((dx || dy) && r2[x + dx] > v) mx = false;
-          }
-        }
-        if (mx) {
-          const float rel = sampleHeatmapBilinear(hm, (float)x, (float)y);
-          out.push_back({(float)x, (float)y, v * rel});
-        }
-      }
-    }
-    return out;
+  const float* de = e->de_buf.data();
+
+  const float cf = std::isfinite(cropFrac) ? std::clamp(cropFrac, 0.50f, 1.0f) : 1.0f;
+  const bool isCropped = (cf < 0.9999f);
+  const float offX640 = 0.5f * (1.0f - cf) * (float)W;
+  const float offY640 = 0.5f * (1.0f - cf) * (float)H;
+  auto toFullX = [&](float kx) -> float {
+    return isCropped ? std::clamp(offX640 + cf * (kx + 0.5f) - 0.5f, 0.0f, (float)(W - 1)) : kx;
+  };
+  auto toFullY = [&](float ky) -> float {
+    return isCropped ? std::clamp(offY640 + cf * (ky + 0.5f) - 0.5f, 0.0f, (float)(H - 1)) : ky;
   };
 
-  const supervins::ObjectRoi2D roi = g_sp_user_roi.read();
-  const float roiQuota = std::clamp(roi.quota, 0.10f, 0.95f);
-  const bool roiValid = roi.validForQuota((float)W, (float)H);
-
-  kpsOut = detectAtThresh(THRESH_PRIMARY);
-  if (kpsOut.size() < 40) {
-    // Low-texture surface fallback so VIO never starves on smooth objects.
-    kpsOut = detectAtThresh(THRESH_LOW_TEX);
-  } else if (roiValid) {
-    const int objNeed = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
-    int inCnt = 0;
-    for (const auto& k : kpsOut) {
-      if (roi.contains(k.x, k.y)) ++inCnt;
-    }
-    if (inCnt < objNeed) {
-      kpsOut = detectAtThresh(THRESH_LOW_TEX);
+  // Snapshot IMU-predicted active track priors (`640x480` canonical coords) into an 8x8 px (`80x60`)
+  // spatial hash so active Ceres/LighterGlue tracks get Schmitt-trigger hysteresis (`v > 0.022f` +
+  // ranking boost) instead of flickering out on 1-frame `ISO 1512` `#200` / `0.05f` score dips.
+  TrackPriorList640 priors{};
+  if (!isCropped) {
+    std::lock_guard<std::mutex> plk(g_sp_track_priors_mtx);
+    priors = g_sp_track_priors;
+  }
+  int16_t priorHead[DH * DW];
+  int16_t priorNext[TrackPriorList640::kMaxPriors];
+  const bool havePriors = (priors.count > 0);
+  if (havePriors) {
+    std::fill(priorHead, priorHead + (DH * DW), static_cast<int16_t>(-1));
+    for (int i = 0; i < priors.count; ++i) {
+      const int cx = std::clamp(static_cast<int>(priors.x[i]) >> 3, 0, DW - 1);
+      const int cy = std::clamp(static_cast<int>(priors.y[i]) >> 3, 0, DH - 1);
+      const int cell = cy * DW + cx;
+      priorNext[i] = priorHead[cell];
+      priorHead[cell] = static_cast<int16_t>(i);
     }
   }
-  std::sort(kpsOut.begin(), kpsOut.end(), [](const Kp& a, const Kp& b) { return a.s > b.s; });
-  if (roiValid && ((roi.is3DBox || roi.userExplicit) || (int)kpsOut.size() > cap)) {
+  // 1-to-1 winner-take-all prior matching within a 4.2 px radius:
+  // at most ONE crisp NMS peak closest to each verified track prior gets a tie-breaker boost,
+  // preventing sub-threshold ISO noise clusters (547/178) while keeping `age4 >= 60` for 8 ms Ceres.
+  constexpr float kPriorRad2 = 4.2f * 4.2f;
+  int priorBoostedCnt = 0;
+  int32_t priorBestIdx[TrackPriorList640::kMaxPriors];
+  float priorBestScore[TrackPriorList640::kMaxPriors];
+  if (havePriors) {
+    std::fill(priorBestIdx, priorBestIdx + priors.count, -1);
+    std::fill(priorBestScore, priorBestScore + priors.count, -1.0f);
+  }
+
+  struct RawNmsPeak {
+    float x, y, v, rawScore;
+  };
+  std::vector<RawNmsPeak> nmsPeaks;
+  nmsPeaks.reserve(1200);
+
+  // Lossless 2-tier 5x5 NMS over cached `sc_buf`:
+  //   - Pass 1 scans `v > fastFloor` (`0.030f` with track priors, `0.050f` without) using 4-wide NEON
+  //     row-max skipping (`vmaxvq_f32`), covering 100% of primary & track-hysteresis keypoints.
+  //   - Pass 2 (`THRESH_LOW_TEX < v <= fastFloor`) is evaluated lazily ONLY on the <1% of ultra-dark /
+  //     blank frames where `primKps.size() < 40` or `inKps.size() < objQuota`.
+  const float fastFloor = havePriors ? THRESH_TRACK_HYST : THRESH_PRIMARY;
+  auto emitNmsPeakAt = [&](int x, int y, const float* row, const float* rowUp, const float* rowDn, float v) {
+    if (row[x - 1] > v || row[x + 1] > v || rowUp[x] > v || rowDn[x] > v) return false;
+    for (int dy = -NMS; dy <= NMS; dy++) {
+      const float* r2 = sc + (y + dy) * W;
+      for (int dx = -NMS; dx <= NMS; dx++) {
+        if ((dx || dy) && r2[x + dx] > v) return false;
+      }
+    }
+    const float sL = row[x - 1], sR = row[x + 1];
+    const float sU = rowUp[x], sD = rowDn[x];
+    const float denX = 2.0f * v - sL - sR;
+    const float denY = 2.0f * v - sU - sD;
+    const float dx = (denX > 1e-6f) ? std::clamp(0.5f * (sR - sL) / denX, -0.5f, 0.5f) : 0.0f;
+    const float dy = (denY > 1e-6f) ? std::clamp(0.5f * (sD - sU) / denY, -0.5f, 0.5f) : 0.0f;
+    const float sx = (float)x + dx;
+    const float sy = (float)y + dy;
+    const float rel = sampleHeatmapBilinear(hm, sx, sy);
+    const float rawScore = v * rel;
+    const int32_t peakIdx = static_cast<int32_t>(nmsPeaks.size());
+    nmsPeaks.push_back(RawNmsPeak{sx, sy, v, rawScore});
+    if (havePriors && v > THRESH_TRACK_HYST) {
+      const int cx0 = std::max(0, (static_cast<int>(sx) >> 3) - 1);
+      const int cx1 = std::min(DW - 1, (static_cast<int>(sx) >> 3) + 1);
+      const int cy0 = std::max(0, (static_cast<int>(sy) >> 3) - 1);
+      const int cy1 = std::min(DH - 1, (static_cast<int>(sy) >> 3) + 1);
+      for (int cy = cy0; cy <= cy1; ++cy) {
+        const int rowBase = cy * DW;
+        for (int cx = cx0; cx <= cx1; ++cx) {
+          for (int16_t pi = priorHead[rowBase + cx]; pi >= 0; pi = priorNext[pi]) {
+            const float pdx = sx - priors.x[pi];
+            const float pdy = sy - priors.y[pi];
+            const float d2 = pdx * pdx + pdy * pdy;
+            if (d2 <= kPriorRad2) {
+              const float proxScore = rawScore * (1.0f - 0.02f * d2);
+              if (proxScore > priorBestScore[pi]) {
+                priorBestScore[pi] = proxScore;
+                priorBestIdx[pi] = peakIdx;
+              }
+            }
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  for (int y = BORDER; y < H - BORDER; y++) {
+    const float* row = sc + y * W;
+    const float* rowUp = row - W;
+    const float* rowDn = row + W;
+    int x = BORDER;
+    while (x < W - BORDER) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+      if (x + 4 <= W - BORDER && vmaxvq_f32(vld1q_f32(row + x)) <= fastFloor) {
+        x += 4;
+        continue;
+      }
+#endif
+      const float v = row[x];
+      if (v > fastFloor) {
+        emitNmsPeakAt(x, y, row, rowUp, rowDn, v);
+      }
+      ++x;
+    }
+  }
+
+  std::vector<float> peakBoost(nmsPeaks.size(), 1.0f);
+  if (havePriors) {
+    for (int i = 0; i < priors.count; ++i) {
+      const int32_t idx = priorBestIdx[i];
+      if (idx >= 0 && static_cast<size_t>(idx) < peakBoost.size()) {
+        if (priors.boost[i] > peakBoost[idx]) {
+          if (peakBoost[idx] <= 1.0f) ++priorBoostedCnt;
+          peakBoost[idx] = priors.boost[i];
+        }
+      }
+    }
+  }
+
+  std::vector<Kp> primKps;
+  std::vector<Kp> lowTexExtra;
+  primKps.reserve(nmsPeaks.size());
+  for (size_t idx = 0; idx < nmsPeaks.size(); ++idx) {
+    const RawNmsPeak& p = nmsPeaks[idx];
+    const float boost = peakBoost[idx];
+    const Kp kp{p.x, p.y, p.rawScore, p.rawScore * boost};
+    if (p.v > THRESH_PRIMARY || (boost >= 1.20f && p.v > THRESH_TRACK_HYST)) {
+      primKps.push_back(kp);
+    } else {
+      lowTexExtra.push_back(kp);
+    }
+  }
+
+  bool lowTexScanned = false;
+  auto ensureLowTexExtra = [&]() {
+    if (lowTexScanned) return;
+    lowTexScanned = true;
+    for (int y = BORDER; y < H - BORDER; y++) {
+      const float* row = sc + y * W;
+      const float* rowUp = row - W;
+      const float* rowDn = row + W;
+      int x = BORDER;
+      while (x < W - BORDER) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (x + 4 <= W - BORDER && vmaxvq_f32(vld1q_f32(row + x)) <= THRESH_LOW_TEX) {
+          x += 4;
+          continue;
+        }
+#endif
+        const float v = row[x];
+        if (v > THRESH_LOW_TEX && v <= fastFloor) {
+          if (row[x - 1] <= v && row[x + 1] <= v && rowUp[x] <= v && rowDn[x] <= v) {
+            bool mx = true;
+            for (int dy = -NMS; dy <= NMS && mx; dy++) {
+              const float* r2 = sc + (y + dy) * W;
+              for (int dx = -NMS; dx <= NMS && mx; dx++) {
+                if ((dx || dy) && r2[x + dx] > v) mx = false;
+              }
+            }
+            if (mx) {
+              const float sL = row[x - 1], sR = row[x + 1];
+              const float sU = rowUp[x], sD = rowDn[x];
+              const float denX = 2.0f * v - sL - sR;
+              const float denY = 2.0f * v - sU - sD;
+              const float dx = (denX > 1e-6f) ? std::clamp(0.5f * (sR - sL) / denX, -0.5f, 0.5f) : 0.0f;
+              const float dy = (denY > 1e-6f) ? std::clamp(0.5f * (sD - sU) / denY, -0.5f, 0.5f) : 0.0f;
+              const float sx = (float)x + dx;
+              const float sy = (float)y + dy;
+              const float rawScore = v * sampleHeatmapBilinear(hm, sx, sy);
+              lowTexExtra.push_back(Kp{sx, sy, rawScore, rawScore});
+            }
+          }
+        }
+        ++x;
+      }
+    }
+  };
+
+  supervins::ObjectRoi2D roi = g_sp_user_roi.read();
+  bool roiValid = roi.validForQuota((float)W, (float)H);
+  const float sFrac = std::isfinite(stereoRoiFrac) ? std::clamp(stereoRoiFrac, 0.50f, 1.0f) : 1.0f;
+  if (!roiValid && !isCropped && sFrac < 0.99f) {
+    // Soft UW <-> Wide stereo-overlap ROI (65% inside Wide overlap for ~100+ instant stereo depths,
+    // 35% across outer 120° UW periphery for wide-angle parallax and 350+ px loop-closure span).
+    roi.active = true;
+    roi.userExplicit = false;
+    roi.is3DBox = false;
+    roi.quota = 0.65f;
+    roi.x0 = 0.5f * (1.0f - sFrac) * (float)W;
+    roi.y0 = 0.5f * (1.0f - sFrac) * (float)H;
+    roi.x1 = (float)W - roi.x0;
+    roi.y1 = (float)H - roi.y0;
+    roiValid = roi.validForQuota((float)W, (float)H);
+  }
+  const float roiQuota = std::clamp(roi.quota, 0.10f, 0.95f);
+  auto kpCmp = [](const Kp& a, const Kp& b) { return a.rankS > b.rankS; };
+  auto sortTopK = [&](std::vector<Kp>& vec, int k) {
+    if ((int)vec.size() > k) {
+      std::partial_sort(vec.begin(), vec.begin() + k, vec.end(), kpCmp);
+      vec.resize((size_t)k);
+    } else {
+      std::sort(vec.begin(), vec.end(), kpCmp);
+    }
+  };
+
+  if (!roiValid) {
+    kpsOut = std::move(primKps);
+    if (kpsOut.size() < 40) {
+      ensureLowTexExtra();
+      kpsOut.insert(kpsOut.end(), lowTexExtra.begin(), lowTexExtra.end());
+      lowTexExtra.clear();
+    }
+    sortTopK(kpsOut, cap);
+  } else {
     const int objQuota = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
-    std::vector<Kp> selected;
-    selected.reserve((size_t)cap);
-    std::vector<uint8_t> picked(kpsOut.size(), 0);
-    int objPicked = 0;
-    for (size_t i = 0; i < kpsOut.size() && objPicked < objQuota; ++i) {
-      const auto& k = kpsOut[i];
-      if (roi.contains(k.x, k.y)) {
-        selected.push_back(k);
-        picked[i] = 1;
-        ++objPicked;
+    const bool lowPrimary = (primKps.size() < 40);
+    std::vector<Kp> inKps;
+    std::vector<Kp> outKps;
+    inKps.reserve(primKps.size());
+    outKps.reserve(primKps.size());
+    for (const auto& k : primKps) {
+      if (roi.contains(toFullX(k.x), toFullY(k.y))) inKps.push_back(k);
+      else outKps.push_back(k);
+    }
+    primKps.clear();
+    if (lowPrimary || (int)inKps.size() < objQuota) {
+      ensureLowTexExtra();
+      const bool needOutLowTex = lowPrimary ||
+          (!roi.is3DBox && !roi.userExplicit && (int)(inKps.size() + outKps.size()) < cap);
+      for (const auto& k : lowTexExtra) {
+        if (roi.contains(toFullX(k.x), toFullY(k.y))) {
+          inKps.push_back(k);
+        } else if (needOutLowTex) {
+          outKps.push_back(k);
+        }
       }
+      lowTexExtra.clear();
     }
-    int maxOut = std::max(0, cap - objPicked);
-    if ((roi.is3DBox || roi.userExplicit) && objPicked >= 20) {
-      const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
-      const int floorOut = std::max(0, 100 - objPicked);
-      maxOut = std::min(maxOut, std::max(byRatio, floorOut));
-    }
-    int outAdded = 0;
-    for (size_t i = 0; i < kpsOut.size() && outAdded < maxOut; ++i) {
-      if (!picked[i] && !roi.contains(kpsOut[i].x, kpsOut[i].y)) {
-        selected.push_back(kpsOut[i]);
-        ++outAdded;
+    sortTopK(inKps, cap);
+    sortTopK(outKps, cap);
+
+    if ((roi.is3DBox || roi.userExplicit) || (int)(inKps.size() + outKps.size()) > cap) {
+      const int objPicked = std::min((int)inKps.size(), objQuota);
+      int maxOut = std::max(0, cap - objPicked);
+      if ((roi.is3DBox || roi.userExplicit) && objPicked >= 20) {
+        const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
+        const int floorOut = std::max(0, 100 - objPicked);
+        maxOut = std::min(maxOut, std::max(byRatio, floorOut));
       }
+      const int outAdded = std::min((int)outKps.size(), maxOut);
+      std::vector<Kp> selected;
+      selected.reserve((size_t)cap);
+      selected.insert(selected.end(), inKps.begin(), inKps.begin() + objPicked);
+      selected.insert(selected.end(), outKps.begin(), outKps.begin() + outAdded);
+      if (!roi.is3DBox && !roi.userExplicit && (int)selected.size() < cap) {
+        int ii = objPicked;
+        int oi = outAdded;
+        while ((int)selected.size() < cap && (ii < (int)inKps.size() || oi < (int)outKps.size())) {
+          const bool takeIn = (oi >= (int)outKps.size()) ||
+              (ii < (int)inKps.size() && inKps[ii].rankS >= outKps[oi].rankS);
+          selected.push_back(takeIn ? inKps[ii++] : outKps[oi++]);
+        }
+      }
+      std::sort(selected.begin(), selected.end(), kpCmp);
+      kpsOut = std::move(selected);
+    } else {
+      kpsOut = std::move(inKps);
+      kpsOut.insert(kpsOut.end(), outKps.begin(), outKps.end());
+      std::sort(kpsOut.begin(), kpsOut.end(), kpCmp);
     }
-    std::sort(selected.begin(), selected.end(), [](const Kp& a, const Kp& b) { return a.s > b.s; });
-    kpsOut = std::move(selected);
-  } else if ((int)kpsOut.size() > cap) {
-    kpsOut.resize(cap);
   }
 
   descOut.resize(kpsOut.size() * DESC_DIM);
   for (size_t i = 0; i < kpsOut.size(); i++) {
-    sampleDescriptorBicubic(e->de_buf.data(), kpsOut[i].x, kpsOut[i].y, descOut.data() + i * DESC_DIM);
+    sampleDescriptorBicubic(de, kpsOut[i].x, kpsOut[i].y, descOut.data() + i * DESC_DIM);
+    if (isCropped) {
+      kpsOut[i].x = toFullX(kpsOut[i].x);
+      kpsOut[i].y = toFullY(kpsOut[i].y);
+    }
   }
   auto t2 = std::chrono::steady_clock::now();
   static int s_log_cnt = 0;
   if (++s_log_cnt % 60 == 1) {
     const double postMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    LOG("XFeat [%s] infer=%.2fms post=%.2fms kp=%zu",
-        e->backendName.c_str(), inferMs, postMs, kpsOut.size());
+    LOG("XFeat [%s crop=%.2f stRoi=%.2f priors=%d/%d] infer=%.2fms post=%.2fms kp=%zu",
+        e->backendName.c_str(), cf, sFrac, priorBoostedCnt, priors.count, inferMs, postMs, kpsOut.size());
   }
   return true;
 }
@@ -749,13 +1182,14 @@ Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong han
   if (!e) return nullptr;
   std::lock_guard<std::mutex> lock(e->mtx);
   if (!e->interp) return nullptr;
-  if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+  float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
+  if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
 
   double inferMs = 0.0;
   std::vector<Kp> kpB;
   std::vector<float> dB;
   const int cap = g_feat_cap.load(std::memory_order_relaxed);
-  if (!runXFeat(e, cap, kpB, dB, &inferMs)) return nullptr;
+  if (!runXFeat(e, cap, kpB, dB, &inferMs, directIn != nullptr, 1.0f)) return nullptr;
 
   if (!e->have_prev) {
     e->prev_kp = kpB;
@@ -937,6 +1371,26 @@ extern "C" void sp_set_user_track_roi_poly(
   g_sp_user_roi.write(r);
 }
 
+extern "C" void sp_set_track_priors_640(const float* xy, const float* boost, int count) {
+  std::lock_guard<std::mutex> plk(g_sp_track_priors_mtx);
+  g_sp_track_priors.count = 0;
+  if (!xy || !boost || count <= 0) return;
+  const int lim = std::min(count, TrackPriorList640::kMaxPriors);
+  int w = 0;
+  for (int i = 0; i < lim; ++i) {
+    const float px = xy[2 * i];
+    const float py = xy[2 * i + 1];
+    const float b = boost[i];
+    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(b)) continue;
+    if (px < 0.0f || px >= (float)W || py < 0.0f || py >= (float)H) continue;
+    g_sp_track_priors.x[w] = px;
+    g_sp_track_priors.y[w] = py;
+    g_sp_track_priors.boost[w] = std::clamp(b, 1.0f, 3.0f);
+    ++w;
+  }
+  g_sp_track_priors.count = w;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_setFeatureCap(JNIEnv*, jclass, jint cap) {
   g_feat_cap.store(cap < 20 ? 20 : (cap > 2000 ? 2000 : cap), std::memory_order_relaxed);
@@ -949,11 +1403,45 @@ Java_com_rawmechatronics_easyscanner_SpTflite_features(JNIEnv* env, jclass, jlon
   if (!e) return nullptr;
   std::lock_guard<std::mutex> lock(e->mtx);
   if (!e->interp) return nullptr;
-  if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+  float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
+  if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
 
   std::vector<Kp> kps;
   std::vector<float> desc;
-  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr)) return nullptr;
+  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr, directIn != nullptr, 1.0f)) return nullptr;
+
+  std::vector<float> out;
+  out.reserve(1 + kps.size() * 2 + desc.size());
+  out.push_back((float)kps.size());
+  for (const auto& k : kps) { out.push_back(k.x); out.push_back(k.y); }
+  out.insert(out.end(), desc.begin(), desc.end());
+
+  jfloatArray arr = env->NewFloatArray((jsize)out.size());
+  if (!arr) return nullptr;
+  env->SetFloatArrayRegion(arr, 0, (jsize)out.size(), out.data());
+  return arr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_featuresCrop(
+    JNIEnv* env, jclass, jlong handle, jbyteArray graySrcJ,
+    jint srcStride, jint srcW, jint srcH, jfloat cropFrac) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  if (!e || !graySrcJ) return nullptr;
+  std::lock_guard<std::mutex> lock(e->mtx);
+  if (!e->interp) return nullptr;
+  float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
+  // Always downsample the full uncropped 640x480 FOV (`cropFrac = 1.0f`) into XFeat so its 64-D
+  // descriptors and LighterGlue's `kLgWPos` RoPE stay at exact 1:1 training scale; pass `cropFrac`
+  // as the soft UW<->Wide stereo-overlap ROI fraction (`stereoRoiFrac`).
+  if (!fillGrayInputCrop(env, graySrcJ, srcStride, srcW, srcH, 1.0f, directIn, e->img_buf)) return nullptr;
+
+  std::vector<Kp> kps;
+  std::vector<float> desc;
+  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr, directIn != nullptr, 1.0f, cropFrac)) {
+    return nullptr;
+  }
 
   std::vector<float> out;
   out.reserve(1 + kps.size() * 2 + desc.size());
@@ -975,9 +1463,12 @@ Java_com_rawmechatronics_easyscanner_SpTflite_detectCandidates(
   if (!e || !grayJ) return nullptr;
   std::lock_guard<std::mutex> lock(e->mtx);
   if (!e->interp) return nullptr;
-  if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
+  float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
+  if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
 
-  if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+  if (!directIn) {
+    if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+  }
   if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return nullptr;
   if (TfLiteTensorCopyToBuffer(e->out_scores, e->sc_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
   if (TfLiteTensorCopyToBuffer(e->out_hm, e->hm_buf.data(), (size_t)HM_SIZE * sizeof(float)) != kTfLiteOk) return nullptr;
@@ -1229,8 +1720,11 @@ Java_com_rawmechatronics_easyscanner_SpTflite_sampleDescriptorsAt(
         auto* inPtr = static_cast<int16_t*>(TfLiteTensorData(e->desc_in_img));
         if (!inPtr || !fillGrayInputInt16(env, grayJ, inPtr, e->desc_in_scale, e->desc_in_zp)) return nullptr;
       } else {
-        if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
-        if (TfLiteTensorCopyFromBuffer(e->desc_in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+        float* directDescIn = static_cast<float*>(TfLiteTensorData(e->desc_in_img));
+        if (!fillGrayInput(env, grayJ, directDescIn, e->img_buf)) return nullptr;
+        if (!directDescIn) {
+          if (TfLiteTensorCopyFromBuffer(e->desc_in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+        }
       }
       auto t1 = std::chrono::steady_clock::now();
       if (TfLiteInterpreterInvoke(e->desc_interp) != kTfLiteOk) return nullptr;
@@ -1248,8 +1742,11 @@ Java_com_rawmechatronics_easyscanner_SpTflite_sampleDescriptorsAt(
             std::chrono::duration<double, std::milli>(t3 - t2).count());
       }
     } else {
-      if (!fillGrayInput(env, grayJ, e->img_buf)) return nullptr;
-      if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+      float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
+      if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
+      if (!directIn) {
+        if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
+      }
       if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return nullptr;
       if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return nullptr;
     }

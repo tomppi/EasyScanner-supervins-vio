@@ -928,6 +928,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             b.cleanArOverlayPill.setIfChanged(if (arScanOverlayEnabled) "AR: ON" else "AR: OFF")
             b.cleanArOverlayPill.setTextColor(if (arScanOverlayEnabled) 0xFF38BDF8.toInt() else 0xFF94A3B8.toInt())
         }
+        syncVioKeyframeSpacing(st = st ?: AppSettings.load(this))
     }
 
     private fun syncCleanModeTabs() {
@@ -1094,6 +1095,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 accent = 0xFF38BDF8.toInt(),
                 dismissAfter = true,
             ) { showRangeDialog() }
+
+            val kfSpec = st.resolveActiveKfSpacing(
+                laserActive = !shouldSuppressLaser(),
+                superTightOverride = superTightKfOverride,
+            )
+            tiles += ToolTile(
+                title = "Keyframe Capture",
+                subtitle = "${kfSpec.distMm.toInt()}mm / ${String.format(java.util.Locale.US, "%.1f°", kfSpec.angleDeg)} · ∞ KFs",
+                badge = st.vioKfDensity.shortPill.takeIf { !superTightKfOverride } ?: "Super",
+                active = kfSpec.isSuperTight || kfSpec.isLaserTightened || st.vioKfDensity != AppSettings.VioKfDensity.NORMAL,
+                accent = if (kfSpec.isSuperTight) 0xFFF59E0B.toInt() else 0xFF34D399.toInt(),
+                dismissAfter = true,
+            ) {
+                SettingsActivity.showKfCaptureSheet(this, superTightKfOverride) { clearOverride ->
+                    if (clearOverride) superTightKfOverride = false
+                    applySettingsLive()
+                    syncCleanAutoBoxButton()
+                }
+            }
 
             tiles += ToolTile(
                 title = "Live Mesh",
@@ -1309,6 +1329,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanAutoBoxPill.setOnClickListener { onAutoBoxPressed() }
         b.cleanFocusPill.setOnClickListener { showRangeDialog() }
         b.cleanArOverlayPill.setOnClickListener { toggleArScanOverlay() }
+        b.cleanKfTightPill.setOnClickListener { onKfTightPillTapped() }
+        b.cleanKfTightPill.setOnLongClickListener {
+            SettingsActivity.showKfCaptureSheet(this, superTightKfOverride) { clearOverride ->
+                if (clearOverride) superTightKfOverride = false
+                applySettingsLive()
+                syncCleanAutoBoxButton()
+            }
+            true
+        }
         b.topStatsAndStatusStack.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
             if ((bottom - top) != (oldBottom - oldTop) && b.fusionPreviewCard.visibility == View.VISIBLE) {
                 applyFusionPreviewLayout()
@@ -1875,6 +1904,84 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         super.onDestroy()
     }
 
+    /** Session toggle for the on-screen Super-Tight (4 mm / 1.0° / 100 ms) keyframe capture pill. */
+    private var superTightKfOverride: Boolean = false
+
+    private fun onKfTightPillTapped() {
+        val st = settings ?: AppSettings.load(this)
+        val currentlySuper = superTightKfOverride || st.vioKfDensity == AppSettings.VioKfDensity.SUPER_TIGHT
+        if (currentlySuper) {
+            superTightKfOverride = false
+            if (st.vioKfDensity == AppSettings.VioKfDensity.SUPER_TIGHT) {
+                AppSettings.saveVioKfDensity(this, AppSettings.VioKfDensity.AUTO_LASER)
+                settings = AppSettings.load(this)
+            }
+            val updated = settings ?: AppSettings.load(this)
+            syncVioKeyframeSpacing(st = updated)
+            val spec = updated.resolveActiveKfSpacing(!shouldSuppressLaser(), superTightKfOverride)
+            val msg = "Keyframe capture: ${spec.activeLabel}"
+            status(msg)
+            showToast(msg, Toast.LENGTH_SHORT)
+        } else {
+            superTightKfOverride = true
+            syncVioKeyframeSpacing(st = st)
+            val msg = "🎯 Super-Tight KFs ON (4 mm / 1.0° · unlimited KFs)"
+            status(msg)
+            showToast(msg, Toast.LENGTH_SHORT)
+        }
+    }
+
+    /**
+     * Pushes resolved VIO keyframe spacing (`distMm`, `angleDeg`, `heartbeatSec`) into live C++
+     * `VioLoopCloser` (and `g_default_kf_*` for upcoming VIO sessions) and updates `cleanKfTightPill`.
+     */
+    private fun syncVioKeyframeSpacing(
+        v: VioRunner? = vio,
+        st: AppSettings = settings ?: AppSettings.load(this),
+    ) {
+        val laserActive = !shouldSuppressLaser()
+        val spec = st.resolveActiveKfSpacing(
+            laserActive = laserActive,
+            superTightOverride = superTightKfOverride,
+        )
+        if (v != null) {
+            v.setKeyframeSpacing(spec.distMm, spec.angleDeg, spec.heartbeatSec)
+        } else if (NativeLib.hasSuperVins) {
+            runCatching {
+                NativeLib.nativeVioSetKeyframeSpacing(0L, spec.distMm, spec.angleDeg, spec.heartbeatSec)
+            }
+        }
+        if (!::b.isInitialized) return
+        val showKfPill = !proHud && useCleanCameraDock() &&
+            !(::liveMesh.isInitialized && liveMesh.active) && !fusionPreviewExpanded &&
+            wizard.step != Step.DONE
+        b.cleanKfTightPill.visibility = if (showKfPill) View.VISIBLE else View.GONE
+        if (!showKfPill) return
+        b.cleanKfTightPill.setIfChanged(spec.pillText)
+        val dp = resources.displayMetrics.density
+        val (fillColor, strokeColor, strokeDp, txtColor) = when {
+            spec.isSuperTight ->
+                QuadColor(0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 1.3f, 0xFFFDE68A.toInt())
+            spec.isLaserTightened ->
+                QuadColor(0xCC064E3B.toInt(), 0xFF34D399.toInt(), 1.2f, 0xFFA7F3D0.toInt())
+            st.vioKfDensity == AppSettings.VioKfDensity.TIGHT ->
+                QuadColor(0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 1.1f, 0xFFBAE6FD.toInt())
+            st.vioKfDensity == AppSettings.VioKfDensity.CUSTOM ->
+                QuadColor(0xCC1E1B4B.toInt(), 0xFF818CF8.toInt(), 1.1f, 0xFFC7D2FE.toInt())
+            else ->
+                QuadColor(0xA6111622.toInt(), 0x2EFFFFFF, 1.0f, 0xFFCBD5E1.toInt())
+        }
+        b.cleanKfTightPill.setTextColor(txtColor)
+        b.cleanKfTightPill.background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = 999f * dp
+            setColor(fillColor)
+            setStroke((strokeDp * dp).toInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    private data class QuadColor(val fill: Int, val stroke: Int, val strokeDp: Float, val text: Int)
+
     /**
      * Keeps VIO LightGlue Virtual-Anchor Loop Closure disabled whenever 12 mm TagTracker is
      * active (`VIO_PLUS_TAGS` or `TAGS_ONLY`).
@@ -1889,6 +1996,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         v?.setLoopClosureEnabled(wantLoop)
         v?.applyImuAndLaserTrust(st)
         v?.setGpuLaserOffload(st.laserGpuAccel)
+        syncVioKeyframeSpacing(v, st)
     }
 
     private fun computeCalibFilesStamp(): Long {
@@ -1984,6 +2092,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 VioRunner.cropsEquivalent(cur.uwStreamCrop, wantUwCrop) &&
                 (cur.logicalHardwareSync == wantLogicalSync)
             ) {
+                cur.setCalibrationRaCoActive(processor.showPlaneRefitMarks)
                 syncVioLoopClosureForTagMode(cur, st)
                 main.post {
                     if (gen == vioStartGen) {
@@ -2006,6 +2115,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 )
                 v.setTargetVioHz(st.vioTargetHz)
                 v.setGpuLaserOffload(st.laserGpuAccel)
+                v.setCalibrationRaCoActive(processor.showPlaneRefitMarks)
                 // Temporarily unpin es-proc from BIG_LASER {cpu3,4} during VIO startup so TFLite/QNN/
                 // XNNPACK worker pools spawned during model init do not inherit the laser core mask.
                 if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("es-proc-vio-init") }
@@ -2586,6 +2696,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                     } else if (::processor.isInitialized) {
                         processor.laserSuppressed = shouldSuppressLaser()
                     }
+                    syncVioKeyframeSpacing()
                 }
             }
         }
@@ -2724,6 +2835,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (detail.isNotEmpty() && st == UsbLaserSwitch.State.NEEDS_PERMISSION && detail.contains("denied", ignoreCase = true)) {
             showToast(detail, Toast.LENGTH_SHORT)
         }
+        syncVioKeyframeSpacing()
     }
 
     private fun currentTrackRoiQuotaPct(): Int =
@@ -5547,6 +5659,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.clearAutoLaserPlane(preservePriorGood = true)
         processor.showPlaneRefitMarks = true
         b.overlay.showPlaneRefitMarks = true
+        vio?.setCalibrationRaCoActive(true)
         syncGpuClockLock()
         ensureVioTrackingForPlaneRefit(forceRestart = true)
         if (boardPlane != null && !st.stereoLaserDirect) {
@@ -5613,6 +5726,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         planeRefitMarksRequested = false
         processor.showPlaneRefitMarks = false
         b.overlay.showPlaneRefitMarks = false
+        vio?.setCalibrationRaCoActive(false)
         vio?.resetLoopMap()
         stopVioAfterFinishedScan()
         syncSplatCameraMode()
@@ -5641,6 +5755,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         planeRefitMarksRequested = false
         processor.showPlaneRefitMarks = false
         b.overlay.showPlaneRefitMarks = false
+        vio?.setCalibrationRaCoActive(false)
         vio?.resetLoopMap()
         stopVioAfterFinishedScan()
         syncSplatCameraMode()
@@ -6517,6 +6632,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         ) || isSplatPhotoPass() || preScanVioActive || focusCurveActive ||
             calibActive || fullRigCalibActive || viewfinderFreeze.isFrozen
 
+    /**
+     * When laser detection is suppressed (`Laser OFF`, `Pre-Scan VIO`, `Splat-Only`, or ChArUco
+     * calibration), release the dark 2 ms manual laser shutter so both cameras run clean Auto-Exposure
+     * (and immediately restore manual laser shutter when `Laser ON` resumes).
+     */
+    private fun effectiveCameraSettings(st: AppSettings, suppressLaser: Boolean = shouldSuppressLaser()): AppSettings =
+        if (suppressLaser && (st.manualExposure || st.uwManualExposure)) {
+            st.copy(manualExposure = false, uwManualExposure = false)
+        } else {
+            st
+        }
+
     /** Settings changed here (focus lock, board, laser): reload them and hand them on. */
     private fun applySettingsLive() {
         val st = AppSettings.load(this)
@@ -6567,7 +6694,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.updateTargetFps(st.targetFps)
         b.fusionPreviewView.targetArFps = st.targetFps
         syncRangeSettings()
-        camera.applySettings(st)
+        camera.applySettings(effectiveCameraSettings(st, suppressLaser))
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
         splatLaserSuppressed = suppressLaser
         syncLaserStraightnessOverlay()
@@ -6975,7 +7102,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 } else {
                     ""
                 }
-                "VIO$hzStr OK$lc"
+                val lgStr = vNow.lastLgMatches.takeIf { it > 0 }?.let { " LG:$it" } ?: ""
+                "VIO$hzStr OK$lgStr$lc"
             }
         }
         if (hudCompact) {
@@ -7929,7 +8057,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         settings = st
         syncFocusModeToPipeline(st)
         syncRangeSettings()
-        camera.applySettings(st)
+        camera.applySettings(effectiveCameraSettings(st))
         updateScanBoxBar()
         renderWizard()
         if (notify) {
@@ -9224,9 +9352,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val st = settings ?: return
         val suppressLaser = shouldSuppressLaser()
         val wantAf = shouldForceSplatAutofocus(isSplatPhotoPass())
-        if (camera.forceAutofocus != wantAf) {
-            camera.forceAutofocus = wantAf
-            camera.applySettings(st)
+        val camChanged = (camera.forceAutofocus != wantAf) || (suppressLaser != splatLaserSuppressed)
+        camera.forceAutofocus = wantAf
+        if (camChanged) {
+            camera.applySettings(effectiveCameraSettings(st, suppressLaser))
         }
         processor.laserSuppressed = suppressLaser
         processor.liveLaserCnnEnabled = false
@@ -9267,6 +9396,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             (planeRefitMarksRequested || !hasSavedVioPlane)
         processor.showPlaneRefitMarks = showRefitMarks
         b.overlay.showPlaneRefitMarks = showRefitMarks
+        vio?.setCalibrationRaCoActive(showRefitMarks)
         syncGpuClockLock()
         b.overlay.showLaserAfCrosshair = !suppressLaser &&
             !(::liveMesh.isInitialized && liveMesh.active) &&
@@ -12946,7 +13076,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.stereoAccumulateSeedCloud = true
         }
         camera.forceAutofocus = shouldForceSplatAutofocus(inSplat = true) && !splatLockFocusPref()
-        settings?.let { camera.applySettings(it) }
+        settings?.let { camera.applySettings(effectiveCameraSettings(it)) }
         if (!lucky && stillSizes.isNotEmpty()) {
             camera.setStills(stillSizes)
         }

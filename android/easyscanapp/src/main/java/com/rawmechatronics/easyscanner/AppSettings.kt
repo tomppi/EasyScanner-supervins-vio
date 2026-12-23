@@ -115,7 +115,121 @@ data class AppSettings(
     val postBaPlaneRefine: Boolean = DEFAULT_POST_BA_PLANE_REFINE,
     /** When true, exposes extra top-bar pro pills & expanded multi-line HUD (compact FPS/LC/thermal bar always stays visible). */
     val proHudEnabled: Boolean = false,
+    /** User-adjustable VIO keyframe capture density (unlimited KFs — zero upper cap across 20+ min scans). */
+    val vioKfDensity: VioKfDensity = VioKfDensity.AUTO_LASER,
+    val vioKfCustomDistMm: Float = DEFAULT_KF_CUSTOM_DIST_MM,
+    val vioKfCustomAngleDeg: Float = DEFAULT_KF_CUSTOM_ANGLE_DEG,
+    val vioKfCustomHeartbeatSec: Float = DEFAULT_KF_CUSTOM_HEARTBEAT_SEC,
 ) {
+    enum class VioKfDensity(
+        val prefValue: String,
+        val label: String,
+        val shortPill: String,
+        val distMm: Float,
+        val angleDeg: Float,
+        val heartbeatSec: Float,
+    ) {
+        AUTO_LASER("auto_laser", "Auto (Tight when Laser ON)", "Auto", 25.0f, 7.0f, 0.80f),
+        NORMAL("normal", "Normal (25 mm / 7.0°)", "25mm", 25.0f, 7.0f, 0.80f),
+        TIGHT("tight", "Tight (10 mm / 2.5°)", "Tight", 10.0f, 2.5f, 0.25f),
+        SUPER_TIGHT("super_tight", "Super Tight (4 mm / 1.0°)", "Super", 4.0f, 1.0f, 0.10f),
+        CUSTOM("custom", "Custom", "Custom", DEFAULT_KF_CUSTOM_DIST_MM, DEFAULT_KF_CUSTOM_ANGLE_DEG, DEFAULT_KF_CUSTOM_HEARTBEAT_SEC);
+
+        companion object {
+            fun fromPref(v: String?): VioKfDensity =
+                entries.firstOrNull { it.prefValue == v } ?: AUTO_LASER
+        }
+    }
+
+    data class KfSpacingSpec(
+        val distMm: Float,
+        val angleDeg: Float,
+        val heartbeatSec: Float,
+        val activeLabel: String,
+        val pillText: String,
+        val isSuperTight: Boolean,
+        val isLaserTightened: Boolean,
+    )
+
+    /**
+     * Resolves the live keyframe spacing (`distMm`, `angleDeg`, `heartbeatSec`) and HUD pill state
+     * from user settings, live laser switch/detection state, and the on-screen Super-Tight button.
+     */
+    fun resolveActiveKfSpacing(
+        laserActive: Boolean,
+        superTightOverride: Boolean = false,
+    ): KfSpacingSpec {
+        if (superTightOverride || vioKfDensity == VioKfDensity.SUPER_TIGHT) {
+            return KfSpacingSpec(
+                distMm = VioKfDensity.SUPER_TIGHT.distMm,
+                angleDeg = VioKfDensity.SUPER_TIGHT.angleDeg,
+                heartbeatSec = VioKfDensity.SUPER_TIGHT.heartbeatSec,
+                activeLabel = "Super Tight (4 mm / 1.0° / 100 ms)",
+                pillText = "🎯 KF: Super",
+                isSuperTight = true,
+                isLaserTightened = false,
+            )
+        }
+        return when (vioKfDensity) {
+            VioKfDensity.AUTO_LASER -> if (laserActive) {
+                KfSpacingSpec(
+                    distMm = VioKfDensity.TIGHT.distMm,
+                    angleDeg = VioKfDensity.TIGHT.angleDeg,
+                    heartbeatSec = VioKfDensity.TIGHT.heartbeatSec,
+                    activeLabel = "Auto · Laser Tight (10 mm / 2.5° / 250 ms)",
+                    pillText = "⚡ KF: Tight",
+                    isSuperTight = false,
+                    isLaserTightened = true,
+                )
+            } else {
+                KfSpacingSpec(
+                    distMm = VioKfDensity.NORMAL.distMm,
+                    angleDeg = VioKfDensity.NORMAL.angleDeg,
+                    heartbeatSec = VioKfDensity.NORMAL.heartbeatSec,
+                    activeLabel = "Auto · Idle (25 mm / 7.0° / 800 ms)",
+                    pillText = "KF: Auto",
+                    isSuperTight = false,
+                    isLaserTightened = false,
+                )
+            }
+            VioKfDensity.TIGHT -> KfSpacingSpec(
+                distMm = VioKfDensity.TIGHT.distMm,
+                angleDeg = VioKfDensity.TIGHT.angleDeg,
+                heartbeatSec = VioKfDensity.TIGHT.heartbeatSec,
+                activeLabel = "Tight (10 mm / 2.5° / 250 ms)",
+                pillText = "KF: Tight",
+                isSuperTight = false,
+                isLaserTightened = false,
+            )
+            VioKfDensity.NORMAL -> KfSpacingSpec(
+                distMm = VioKfDensity.NORMAL.distMm,
+                angleDeg = VioKfDensity.NORMAL.angleDeg,
+                heartbeatSec = VioKfDensity.NORMAL.heartbeatSec,
+                activeLabel = "Normal (25 mm / 7.0° / 800 ms)",
+                pillText = "KF: 25mm",
+                isSuperTight = false,
+                isLaserTightened = false,
+            )
+            VioKfDensity.SUPER_TIGHT -> error("handled above")
+            VioKfDensity.CUSTOM -> {
+                val d = (if (vioKfCustomDistMm.isFinite()) vioKfCustomDistMm else DEFAULT_KF_CUSTOM_DIST_MM)
+                    .coerceIn(MIN_KF_DIST_MM, MAX_KF_DIST_MM)
+                val a = (if (vioKfCustomAngleDeg.isFinite()) vioKfCustomAngleDeg else DEFAULT_KF_CUSTOM_ANGLE_DEG)
+                    .coerceIn(MIN_KF_ANGLE_DEG, MAX_KF_ANGLE_DEG)
+                val hb = (if (vioKfCustomHeartbeatSec.isFinite()) vioKfCustomHeartbeatSec else DEFAULT_KF_CUSTOM_HEARTBEAT_SEC)
+                    .coerceIn(MIN_KF_HEARTBEAT_SEC, MAX_KF_HEARTBEAT_SEC)
+                KfSpacingSpec(
+                    distMm = d,
+                    angleDeg = a,
+                    heartbeatSec = hb,
+                    activeLabel = String.format(java.util.Locale.US, "Custom (%.0f mm / %.1f° / %.0f ms)", d, a, hb * 1000f),
+                    pillText = String.format(java.util.Locale.US, "KF: %.0fmm", d),
+                    isSuperTight = d <= 5.0f && a <= 1.2f,
+                    isLaserTightened = false,
+                )
+            }
+        }
+    }
     /** Resolves target STL mesh cell size (mm) for the active Wide capture resolution. */
     fun resolvedLaserStlVoxelMm(wideLongSidePx: Int): Float {
         if (laserStlVoxelMm > 0f && laserStlVoxelMm.isFinite()) {
@@ -469,7 +583,50 @@ data class AppSettings(
                 trackRoiQuotaPct = p.getInt("track_roi_quota_pct", DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95),
                 postBaPlaneRefine = p.getBoolean("post_ba_plane_refine", DEFAULT_POST_BA_PLANE_REFINE),
                 proHudEnabled = p.getBoolean("pro_hud_enabled", false),
+                vioKfDensity = VioKfDensity.fromPref(p.getString("vio_kf_density", null)),
+                vioKfCustomDistMm = (p.getFloat("vio_kf_custom_dist_mm", DEFAULT_KF_CUSTOM_DIST_MM))
+                    .let { if (it.isFinite()) it else DEFAULT_KF_CUSTOM_DIST_MM }
+                    .coerceIn(MIN_KF_DIST_MM, MAX_KF_DIST_MM),
+                vioKfCustomAngleDeg = (p.getFloat("vio_kf_custom_angle_deg", DEFAULT_KF_CUSTOM_ANGLE_DEG))
+                    .let { if (it.isFinite()) it else DEFAULT_KF_CUSTOM_ANGLE_DEG }
+                    .coerceIn(MIN_KF_ANGLE_DEG, MAX_KF_ANGLE_DEG),
+                vioKfCustomHeartbeatSec = (p.getFloat("vio_kf_custom_hb_sec", DEFAULT_KF_CUSTOM_HEARTBEAT_SEC))
+                    .let { if (it.isFinite()) it else DEFAULT_KF_CUSTOM_HEARTBEAT_SEC }
+                    .coerceIn(MIN_KF_HEARTBEAT_SEC, MAX_KF_HEARTBEAT_SEC),
             )
+        }
+
+        const val MIN_KF_DIST_MM = 2.0f
+        const val MAX_KF_DIST_MM = 50.0f
+        const val MIN_KF_ANGLE_DEG = 0.5f
+        const val MAX_KF_ANGLE_DEG = 15.0f
+        const val MIN_KF_HEARTBEAT_SEC = 0.08f
+        const val MAX_KF_HEARTBEAT_SEC = 2.00f
+        const val DEFAULT_KF_CUSTOM_DIST_MM = 8.0f
+        const val DEFAULT_KF_CUSTOM_ANGLE_DEG = 2.0f
+        const val DEFAULT_KF_CUSTOM_HEARTBEAT_SEC = 0.20f
+
+        fun saveVioKfDensity(ctx: Context, density: VioKfDensity) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("vio_kf_density", density.prefValue)
+                .apply()
+        }
+
+        fun saveVioKfCustom(
+            ctx: Context,
+            distMm: Float,
+            angleDeg: Float,
+            heartbeatSec: Float,
+            activateCustom: Boolean = true,
+        ) {
+            val ed = PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putFloat("vio_kf_custom_dist_mm", distMm.coerceIn(MIN_KF_DIST_MM, MAX_KF_DIST_MM))
+                .putFloat("vio_kf_custom_angle_deg", angleDeg.coerceIn(MIN_KF_ANGLE_DEG, MAX_KF_ANGLE_DEG))
+                .putFloat("vio_kf_custom_hb_sec", heartbeatSec.coerceIn(MIN_KF_HEARTBEAT_SEC, MAX_KF_HEARTBEAT_SEC))
+            if (activateCustom) {
+                ed.putString("vio_kf_density", VioKfDensity.CUSTOM.prefValue)
+            }
+            ed.apply()
         }
 
         const val DEFAULT_LASER_STL_VOXEL_MM = 0f

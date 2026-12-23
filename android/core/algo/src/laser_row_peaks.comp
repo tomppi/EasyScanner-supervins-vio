@@ -161,6 +161,9 @@ void apply_sat_mask_word(
     uint ry,
     uint mask,
     uint base_x,
+    uint bucket_w,
+    bool have_sub_pk,
+    inout uint sub_pk[32],
     inout uint dirty_lo,
     inout uint dirty_hi,
     inout uint cand_v,
@@ -181,6 +184,10 @@ void apply_sat_mask_word(
         store_resp(ry, x, yv_q8);
         dirty_lo = min(dirty_lo, x);
         dirty_hi = max(dirty_hi, x + 1u);
+        if (have_sub_pk && yv_q8 >= pc.low_peak_val) {
+            uint sbi = min(x / bucket_w, 31u);
+            sub_pk[sbi] = max(sub_pk[sbi], (yv_q8 << 16) | (0xFFFFu - x));
+        }
         if (yv_q8 > cand_v) {
             cand_v = yv_q8;
             cand_x = x;
@@ -228,6 +235,9 @@ void main() {
     uint brce_d1 = max(pc.win >> 1, 3u);
     uint brce_d2 = max(pc.win * 2u, 8u);
     uint row_off = ry * pc.resp_stride_u32;
+    uint bucket_w = max(((pc.w + 63u) >> 5) & ~1u, 2u);
+    bool have_sub_pk = false;
+    uint sub_pk[32];
 
     for (uint attempt = 0u; attempt < 8u; ++attempt) {
         if (cand_v < pc.low_peak_val) {
@@ -272,7 +282,19 @@ void main() {
                 meta_changed = true;
                 for (uint mi = 0u; mi < 8u; ++mi) {
                     if (fm[mi] != 0u) {
-                        apply_sat_mask_word(ry, fm[mi], scan_a + (mi << 5), dirty_lo, dirty_hi, cand_v, cand_x, best);
+                        apply_sat_mask_word(
+                            ry,
+                            fm[mi],
+                            scan_a + (mi << 5),
+                            bucket_w,
+                            have_sub_pk,
+                            sub_pk,
+                            dirty_lo,
+                            dirty_hi,
+                            cand_v,
+                            cand_x,
+                            best
+                        );
                     }
                 }
             }
@@ -408,46 +430,106 @@ void main() {
             break;
         }
 
-        // 4. Fast 2-pixel packed `u32` (Q8.8) secondary peak scan across [dirty_lo..dirty_hi).
-        uint best_pk = 0u;
+        // 4. Fast 32-bucket register-cached secondary peak scan across [dirty_lo..dirty_hi):
+        //    Builds `sub_pk[0..31]` once on first multi-peak row, eliminating 8x full-row rescans.
         uint w_lo = dirty_lo >> 1;
         uint w_hi = (dirty_hi + 1u) >> 1;
-        for (uint wi = w_lo; wi < w_hi; ++wi) {
-            uint xb = wi << 1;
-            bool word_blocked = false;
+        if (!have_sub_pk) {
+            for (uint bi = 0u; bi < 32u; ++bi) {
+                sub_pk[bi] = 0u;
+            }
+            for (uint wi = w_lo; wi < w_hi; ++wi) {
+                uint word = resp_u32[row_off + wi];
+                if (word == 0u) {
+                    continue;
+                }
+                uint xb = wi << 1;
+                uint sbi = min(xb / bucket_w, 31u);
+                uint v0 = word & 0xFFFFu;
+                if (v0 >= pc.low_peak_val && xb >= dirty_lo && xb < dirty_hi) {
+                    sub_pk[sbi] = max(sub_pk[sbi], (v0 << 16) | (0xFFFFu - xb));
+                }
+                uint x1 = xb + 1u;
+                uint v1 = word >> 16;
+                if (v1 >= pc.low_peak_val && x1 >= dirty_lo && x1 < dirty_hi) {
+                    sub_pk[sbi] = max(sub_pk[sbi], (v1 << 16) | (0xFFFFu - x1));
+                }
+            }
+            have_sub_pk = true;
+        }
+
+        uint best_pk = 0u;
+        for (uint bi = 0u; bi < 32u; ++bi) {
+            uint pk = sub_pk[bi];
+            if (pk <= best_pk || (pk >> 16) < pc.low_peak_val) {
+                continue;
+            }
+            uint sx = 0xFFFFu - (pk & 0xFFFFu);
+            bool blocked = false;
             for (uint ei = 0u; ei < n_excl; ++ei) {
-                if (xb >= excl_lo[ei] && xb + 1u <= excl_hi[ei]) {
-                    word_blocked = true;
+                if (sx >= excl_lo[ei] && sx <= excl_hi[ei]) {
+                    blocked = true;
                     break;
                 }
             }
-            if (word_blocked) {
+            if (!blocked) {
+                best_pk = pk;
+            }
+        }
+        for (uint bi = 0u; bi < 32u; ++bi) {
+            uint pk = sub_pk[bi];
+            if (pk <= best_pk || (pk >> 16) < pc.low_peak_val) {
                 continue;
             }
-            uint word = resp_u32[row_off + wi];
-            if (word == 0u) {
+            uint sx = 0xFFFFu - (pk & 0xFFFFu);
+            bool peak_blocked = false;
+            for (uint ei = 0u; ei < n_excl; ++ei) {
+                if (sx >= excl_lo[ei] && sx <= excl_hi[ei]) {
+                    peak_blocked = true;
+                    break;
+                }
+            }
+            if (!peak_blocked) {
                 continue;
             }
-            for (uint lane = 0u; lane < 2u; ++lane) {
-                uint x = xb + lane;
-                if (x < dirty_lo || x >= dirty_hi) {
-                    continue;
-                }
-                uint v = (word >> (lane << 4)) & 0xFFFFu;
-                if (v < pc.low_peak_val) {
-                    continue;
-                }
-                bool blocked = false;
+            uint bw0 = max(w_lo, (bi * bucket_w) >> 1);
+            uint bw1 = min(w_hi, (bi == 31u) ? ((pc.w + 1u) >> 1) : (((bi + 1u) * bucket_w) >> 1));
+            for (uint wi = bw0; wi < bw1; ++wi) {
+                uint xb = wi << 1;
+                bool word_blocked = false;
                 for (uint ei = 0u; ei < n_excl; ++ei) {
-                    if (x >= excl_lo[ei] && x <= excl_hi[ei]) {
-                        blocked = true;
+                    if (xb >= excl_lo[ei] && xb + 1u <= excl_hi[ei]) {
+                        word_blocked = true;
                         break;
                     }
                 }
-                if (blocked) {
+                if (word_blocked) {
                     continue;
                 }
-                best_pk = max(best_pk, (v << 16) | (0xFFFFu - x));
+                uint word = resp_u32[row_off + wi];
+                if (word == 0u) {
+                    continue;
+                }
+                for (uint lane = 0u; lane < 2u; ++lane) {
+                    uint x = xb + lane;
+                    if (x < dirty_lo || x >= dirty_hi) {
+                        continue;
+                    }
+                    uint v = (word >> (lane << 4)) & 0xFFFFu;
+                    if (v < pc.low_peak_val) {
+                        continue;
+                    }
+                    bool blocked = false;
+                    for (uint ei = 0u; ei < n_excl; ++ei) {
+                        if (x >= excl_lo[ei] && x <= excl_hi[ei]) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (!blocked) {
+                        best_pk = max(best_pk, (v << 16) | (0xFFFFu - x));
+                    }
+                }
             }
         }
 

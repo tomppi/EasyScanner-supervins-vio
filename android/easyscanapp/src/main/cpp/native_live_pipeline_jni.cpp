@@ -421,6 +421,54 @@ inline WideYuvDirectView extractWideDirectView(
   return view;
 }
 
+// Stage only the active `[minY - pad .. maxY + pad]` Wide YUV horizontal band from Camera2's
+// uncached/WC `gralloc` `DirectByteBuffer` into L1/L2-cached thread-local memory via burst `memcpy`.
+inline WideYuvDirectView stageWideDirectViewBandCached(
+    WideYuvDirectView view, const float *data, int rawOffset, int rawCount) {
+  if (!view.valid || !data || rawOffset < 0 || rawCount <= 0) return view;
+  float minY = std::numeric_limits<float>::infinity();
+  float maxY = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < rawCount; ++i) {
+    const float py = data[rawOffset + i * 2 + 1];
+    if (std::isfinite(py)) {
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+  }
+  if (!std::isfinite(minY) || !std::isfinite(maxY)) return view;
+  thread_local std::vector<uint8_t> tlWideY, tlWideU, tlWideV;
+  if (static_cast<int>(tlWideY.size()) < view.yLimit) tlWideY.resize(static_cast<size_t>(view.yLimit));
+  if (static_cast<int>(tlWideU.size()) < view.uLimit) tlWideU.resize(static_cast<size_t>(view.uLimit));
+  if (static_cast<int>(tlWideV.size()) < view.vLimit) tlWideV.resize(static_cast<size_t>(view.vLimit));
+  constexpr int kPad = 24;
+  const int yRowLo = std::clamp(static_cast<int>(std::floor(minY)) - kPad, 0, view.h - 1);
+  const int yRowHi = std::clamp(static_cast<int>(std::ceil(maxY)) + kPad, yRowLo, view.h - 1);
+  const int yOff = std::clamp(yRowLo * view.yStride, 0, view.yLimit);
+  const int yEnd = std::clamp(yRowHi * view.yStride + view.w, yOff, view.yLimit);
+  if (yEnd > yOff) {
+    std::memcpy(tlWideY.data() + yOff, view.y + yOff, static_cast<size_t>(yEnd - yOff));
+  }
+  const int uvH = std::max(1, view.h >> 1);
+  const int uvW = std::max(1, view.w >> 1);
+  const int uvRowLo = std::clamp((yRowLo >> 1) - 1, 0, uvH - 1);
+  const int uvRowHi = std::clamp((yRowHi >> 1) + 1, uvRowLo, uvH - 1);
+  const int uvEndByte = uvRowHi * view.uvStride + (uvW - 1) * view.uvPixStride + 1;
+  const int uOff = std::clamp(uvRowLo * view.uvStride, 0, view.uLimit);
+  const int uEnd = std::clamp(uvEndByte, uOff, view.uLimit);
+  if (uEnd > uOff) {
+    std::memcpy(tlWideU.data() + uOff, view.u + uOff, static_cast<size_t>(uEnd - uOff));
+  }
+  const int vOff = std::clamp(uvRowLo * view.uvStride, 0, view.vLimit);
+  const int vEnd = std::clamp(uvEndByte, vOff, view.vLimit);
+  if (vEnd > vOff) {
+    std::memcpy(tlWideV.data() + vOff, view.v + vOff, static_cast<size_t>(vEnd - vOff));
+  }
+  view.y = tlWideY.data();
+  view.u = tlWideU.data();
+  view.v = tlWideV.data();
+  return view;
+}
+
 struct SheetBasis {
   double p0x = 0.0, p0y = 0.0, p0z = 0.0;
   double eLongX = 0.0, eLongY = 0.0, eLongZ = 0.0;
@@ -2410,11 +2458,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       }
     }
 
+    const double invSmWsum = 1.0 / static_cast<double>((smR + 1) * (smR + 1));
     int foundN = 0;
     for (int pIdx = 0; pIdx < 5; ++pIdx) {
       const int po = perpOrder[pIdx];
       const double bu = uMid + px * po;
       const double bv = vMid + py * po;
+      int maxSc = 0;
       for (int k = 0; k < profLen; ++k) {
         const int s = k - searchHalf;
         const FastLaserSample smp = sampleUwPlaneLaserFast(
@@ -2422,7 +2472,11 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         scs[k] = smp.score;
         chs[k] = smp.chroma;
         yvs[k] = smp.yv;
+        if (smp.score > maxSc) maxSc = smp.score;
       }
+      // Exact lossless fast-skip: when every sample on this perpendicular offset is below
+      // `MIN_UW_GATE_SCORE`, `en`, `enSm`, peak scan, and `wideParallelToEpi` are guaranteed no-ops.
+      if (maxSc < MIN_UW_GATE_SCORE) continue;
 
       for (int k = 0; k < profLen; ++k) {
         if (scs[k] < MIN_UW_GATE_SCORE) {
@@ -2440,14 +2494,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
           continue;
         }
         double sum = 0.0;
-        double wsum = 0.0;
         for (int d = -smR; d <= smR; ++d) {
           const int j = clampInt(k + d, 0, profLen - 1);
           const double w = static_cast<double>(smR + 1 - std::abs(d));
           sum += w * en[j];
-          wsum += w;
         }
-        enSm[k] = sum / wsum;
+        enSm[k] = sum * invSmWsum;
       }
 
       int b0 = 0;
@@ -3224,10 +3276,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   bool diodeMismatch = false;
 
   if (std::isfinite(effDiodeOffset)) {
-    const WideYuvDirectView wideYuv = extractWideDirectView(
-        env, wideYBufJ, wideUBufJ, wideVBufJ,
-        wideYLimit, wideUvLimit, wideCam.w, wideCam.h,
-        wideYStride, wideUvStride, wideUvPixStride);
+    const WideYuvDirectView wideYuv = stageWideDirectViewBandCached(
+        extractWideDirectView(
+            env, wideYBufJ, wideUBufJ, wideVBufJ,
+            wideYLimit, wideUvLimit, wideCam.w, wideCam.h,
+            wideYStride, wideUvStride, wideUvPixStride),
+        data.data(), rawOffset, rawCount);
     const DiodeRayMaskResult dr = computeDiodeRayKeepMask(
         data.data(), rawOffset, rawCount, wideCam,
         planeNx, planeNy, planeNz, planeDMm,
@@ -3390,10 +3444,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeDiodeRayFilterInPlace(
     if (!std::isfinite(effOffset)) effOffset = est.lockedOffsetMm;
   }
 
-  const WideYuvDirectView wideYuv = extractWideDirectView(
-      env, wideYBufJ, wideUBufJ, wideVBufJ,
-      wideYLimit, wideUvLimit, wideCam.w, wideCam.h,
-      wideYStride, wideUvStride, wideUvPixStride);
+  const WideYuvDirectView wideYuv = stageWideDirectViewBandCached(
+      extractWideDirectView(
+          env, wideYBufJ, wideUBufJ, wideVBufJ,
+          wideYLimit, wideUvLimit, wideCam.w, wideCam.h,
+          wideYStride, wideUvStride, wideUvPixStride),
+      data.data(), rawOffset, rawCount);
 
   thread_local std::vector<uint8_t> keepMask;
   const DiodeRayMaskResult dr = computeDiodeRayKeepMask(

@@ -13,7 +13,8 @@ use std::ptr;
 
 use crate::laser::{Roi, YuvFrame};
 use crate::laser_pass1_spv::{
-    LASER_COL_PEAKS_SPV, LASER_COL_REDUCE_SPV, LASER_PASS1_SPV, LASER_ROW_PEAKS_SPV,
+    LASER_COL_PEAKS_SPV, LASER_COL_REDUCE_SPV, LASER_COL_SAT_APPLY_SPV, LASER_PASS1_SPV,
+    LASER_ROW_PEAKS_SPV, LASER_STEGER_1D_SPV,
 };
 
 // ── Dynamic loader FFI (zero Cargo dependencies) ─────────────────────────────
@@ -425,7 +426,7 @@ const _: () = {
 // ── Push constants layout (must match all 4 `.comp` shaders verbatim) ────────
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PushConstants {
     w: u32,
     h: u32,
@@ -463,10 +464,69 @@ struct PushConstants {
 
 const _: () = assert!(std::mem::size_of::<PushConstants>() == 128);
 const COL_SAT_CAP: usize = 1_048_576;
-const MAX_GPU_BANDS: usize = 64;
+const MAX_GPU_BANDS: usize = 32;
 const MAX_GPU_SUB_BANDS: usize = 64;
 /// Per-line stride in `peaks_u32`: 1 header word + up to 6 peaks * 5 words/peak (padded to 32).
 pub const PEAKS_STRIDE_U32: usize = 32;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GpuStegerKernel {
+    pub rad: u32,
+    pub klen: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub g1: [f32; 36],
+    pub g2: [f32; 36],
+}
+
+impl Default for GpuStegerKernel {
+    fn default() -> Self {
+        Self {
+            rad: 0,
+            klen: 0,
+            pad0: 0,
+            pad1: 0,
+            g1: [0.0; 36],
+            g2: [0.0; 36],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GpuStegerUniforms {
+    pub w: u32,
+    pub h: u32,
+    pub y0: u32,
+    pub rows: u32,
+    pub resp_stride_u32: u32,
+    pub n_pts: u32,
+    pub fw_fine: f32,
+    pub fw_mid: f32,
+    pub fw_sat: f32,
+    pub curv_scale: f32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub kernels: [GpuStegerKernel; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuStegerUniforms>() == 960);
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct GpuStegerPt {
+    pub x: f32,
+    pub y: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub fwhm: f32,
+    pub mode: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuStegerPt>() == 32);
 
 // ── Vulkan function pointer table ────────────────────────────────────────────
 
@@ -698,29 +758,18 @@ impl Default for MappedBuf {
     }
 }
 
-/// Output views returned from Vulkan GPU Phase 1 (`laser_pass1.comp` only).
-/// Slices borrow the persistently mapped `HOST_CACHED` readback buffers inside `GpuLaserPass1`
-/// so CPU Phase 2 (`extract_row_peaks_from_resp` + `should_skip_col_pass` / column peaks + Viterbi
-/// + Steger Hessian) runs zero-copy across `BIG_LASER` cores.
-pub struct GpuPass1Output<'a> {
-    /// Packed 16-bit Q8.8 response buffer: `rows` rows, each `resp_stride_u16` wide (4-pixel aligned >= w).
-    /// Values are in `0..=65280` (`resp_f32 = val_q8 as f32 / 256.0`).
-    /// Mutably borrowed so CPU Phase 2a can restore saturated white-hot row cores in place.
-    pub resp_q8: &'a mut [u16],
-    pub resp_stride_u16: usize,
-    /// Per-row metadata: `[dirty_lo, dirty_hi, best_v_q8, best_x]` for `ry in 0..rows`.
-    pub row_meta: &'a mut [[u32; 4]],
-    /// 256-bin response histogram across `y0..y1` indexed by `resp_q8 >> 8` (pre-sat-fill).
+/// Compact Stage-1 readback views from Vulkan GPU (`laser_pass1` -> `laser_row_peaks` -> `laser_col_reduce`).
+/// Zero `2.76 MB` `resp_buf` readback: `resp_u32` and `row_meta` stay on the GPU for optional
+/// `run_col_peaks` and `run_steger_1d`.
+pub struct GpuStage1Output<'a> {
+    /// 256-bin response histogram across `y0..y1` (including row white-core restoration).
     pub hist: &'a [u32; 256],
-    /// `HOST_CACHED` luma rows `[y0..y1)` already burst-copied during Pass 1 upload (`rows * y_stride_bytes`),
-    /// so CPU Phase 2 never touches uncached Camera2 Gralloc `DirectByteBuffer` planes.
-    pub y_cached: &'a [u8],
-    pub y_stride_bytes: usize,
-    /// `HOST_CACHED` interleaved 2-byte chroma rows `[cy_lo..=cy_hi]` (`c_rows * uv_stride_bytes`).
-    pub uv_cached: &'a [u8],
-    pub uv_stride_bytes: usize,
-    pub cy_lo: usize,
-    pub uv_nv21: bool,
+    /// Compact row peaks (`rows * PEAKS_STRIDE_U32` u32s).
+    pub row_peaks_u32: &'a [u32],
+    /// Per-sub-band column max `(val_q8 << 16) | (0xFFFF - y)` (`n_sub * w` u32s).
+    pub col_max_packed: &'a [u32],
+    pub n_sub: usize,
+    pub resp_stride_u32: u32,
     pub upload_ms: f32,
     pub dispatch_ms: f32,
     pub device_name: &'a str,
@@ -740,6 +789,8 @@ pub struct GpuLaserPass1 {
     row_peaks_shader_module: VkShaderModule,
     col_shader_module: VkShaderModule,
     col_peaks_shader_module: VkShaderModule,
+    col_sat_apply_shader_module: VkShaderModule,
+    steger_1d_shader_module: VkShaderModule,
     pipeline_cache: VkPipelineCache,
     desc_set_layout: VkDescriptorSetLayout,
     pipeline_layout: VkPipelineLayout,
@@ -747,13 +798,15 @@ pub struct GpuLaserPass1 {
     row_peaks_pipeline: VkPipeline,
     col_pipeline: VkPipeline,
     col_peaks_pipeline: VkPipeline,
+    col_sat_apply_pipeline: VkPipeline,
+    steger_1d_pipeline: VkPipeline,
     desc_pool: VkDescriptorPool,
     desc_set: VkDescriptorSet,
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
 
-    // Persistent grow-only buffers (bindings 0..=7)
+    // Persistent grow-only buffers (bindings 0..=9)
     y_buf: MappedBuf,
     uv_buf: MappedBuf,
     roi_buf: MappedBuf,
@@ -762,7 +815,10 @@ pub struct GpuLaserPass1 {
     hist_buf: MappedBuf,
     col_stats_buf: MappedBuf,
     peaks_buf: MappedBuf,
+    steger_kern_buf: MappedBuf,
+    steger_pts_buf: MappedBuf,
 
+    last_push: PushConstants,
     pub device_name: String,
     pub readback_cached: bool,
     pub readback_coherent: bool,
@@ -981,7 +1037,7 @@ impl GpuLaserPass1 {
             let max_wg_inv = read_u32(528);
             let max_wg_x = read_u32(532);
 
-            if max_ssbo < 8 || max_shared < 4096 || max_wg_y < 4096 || max_wg_inv < 128 || max_wg_x < 128 {
+            if max_ssbo < 10 || max_shared < 4096 || max_wg_y < 4096 || max_wg_inv < 128 || max_wg_x < 128 {
                 continue;
             }
             // Never pick software Vulkan on Android phones.
@@ -1102,6 +1158,8 @@ impl GpuLaserPass1 {
             row_peaks_shader_module: 0,
             col_shader_module: 0,
             col_peaks_shader_module: 0,
+            col_sat_apply_shader_module: 0,
+            steger_1d_shader_module: 0,
             pipeline_cache: 0,
             desc_set_layout: 0,
             pipeline_layout: 0,
@@ -1109,6 +1167,8 @@ impl GpuLaserPass1 {
             row_peaks_pipeline: 0,
             col_pipeline: 0,
             col_peaks_pipeline: 0,
+            col_sat_apply_pipeline: 0,
+            steger_1d_pipeline: 0,
             desc_pool: 0,
             desc_set: 0,
             cmd_pool: 0,
@@ -1122,6 +1182,9 @@ impl GpuLaserPass1 {
             hist_buf: MappedBuf::default(),
             col_stats_buf: MappedBuf::default(),
             peaks_buf: MappedBuf::default(),
+            steger_kern_buf: MappedBuf::default(),
+            steger_pts_buf: MappedBuf::default(),
+            last_push: PushConstants::default(),
             device_name,
             readback_cached: false,
             readback_coherent: false,
@@ -1391,6 +1454,10 @@ impl GpuLaserPass1 {
         self.col_shader_module = sm2;
         let Some(sm3) = self.create_shader_mod(LASER_COL_PEAKS_SPV) else { return false };
         self.col_peaks_shader_module = sm3;
+        let Some(sm4) = self.create_shader_mod(LASER_COL_SAT_APPLY_SPV) else { return false };
+        self.col_sat_apply_shader_module = sm4;
+        let Some(sm5) = self.create_shader_mod(LASER_STEGER_1D_SPV) else { return false };
+        self.steger_1d_shader_module = sm5;
 
         let pc_ci = VkPipelineCacheCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -1411,7 +1478,7 @@ impl GpuLaserPass1 {
             return false;
         }
 
-        let bindings: [VkDescriptorSetLayoutBinding; 8] = std::array::from_fn(|i| {
+        let bindings: [VkDescriptorSetLayoutBinding; 10] = std::array::from_fn(|i| {
             VkDescriptorSetLayoutBinding {
                 binding: i as u32,
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1473,10 +1540,14 @@ impl GpuLaserPass1 {
         self.col_pipeline = p2;
         let Some(p3) = self.create_compute_pipe(self.col_peaks_shader_module) else { return false };
         self.col_peaks_pipeline = p3;
+        let Some(p4) = self.create_compute_pipe(self.col_sat_apply_shader_module) else { return false };
+        self.col_sat_apply_pipeline = p4;
+        let Some(p5) = self.create_compute_pipe(self.steger_1d_shader_module) else { return false };
+        self.steger_1d_pipeline = p5;
 
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 8,
+            descriptor_count: 10,
         };
         let dp_ci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1636,6 +1707,8 @@ impl GpuLaserPass1 {
             BufSlot::Hist => self.hist_buf.cap_bytes,
             BufSlot::ColStats => self.col_stats_buf.cap_bytes,
             BufSlot::Peaks => self.peaks_buf.cap_bytes,
+            BufSlot::StegerKern => self.steger_kern_buf.cap_bytes,
+            BufSlot::StegerPts => self.steger_pts_buf.cap_bytes,
         };
         if cur_cap >= req_bytes {
             return true;
@@ -1713,6 +1786,8 @@ impl GpuLaserPass1 {
             BufSlot::Hist => std::mem::replace(&mut self.hist_buf, new_b),
             BufSlot::ColStats => std::mem::replace(&mut self.col_stats_buf, new_b),
             BufSlot::Peaks => std::mem::replace(&mut self.peaks_buf, new_b),
+            BufSlot::StegerKern => std::mem::replace(&mut self.steger_kern_buf, new_b),
+            BufSlot::StegerPts => std::mem::replace(&mut self.steger_pts_buf, new_b),
         };
         let mut old = old;
         self.destroy_mapped_buf(&mut old);
@@ -1730,8 +1805,10 @@ impl GpuLaserPass1 {
             VkDescriptorBufferInfo { buffer: self.hist_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
             VkDescriptorBufferInfo { buffer: self.col_stats_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
             VkDescriptorBufferInfo { buffer: self.peaks_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.steger_kern_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
+            VkDescriptorBufferInfo { buffer: self.steger_pts_buf.buf, offset: 0, range: VK_WHOLE_SIZE },
         ];
-        let writes: [VkWriteDescriptorSet; 8] = std::array::from_fn(|i| VkWriteDescriptorSet {
+        let writes: [VkWriteDescriptorSet; 10] = std::array::from_fn(|i| VkWriteDescriptorSet {
             s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             p_next: ptr::null(),
             dst_set: self.desc_set,
@@ -1755,10 +1832,54 @@ impl GpuLaserPass1 {
         self.descriptors_dirty = false;
     }
 
-    /// Runs the full bit-exact 4-stage GPU laser pipeline (`laser_pass1` -> `laser_row_peaks` ->
-    /// `laser_col_reduce` -> `laser_col_peaks`) for rows `y0..y1` of `f` in a single Vulkan submit.
+    fn flush_buf_prefix(&self, b: &MappedBuf, len_bytes: usize) {
+        if b.coherent || len_bytes == 0 || b.cap_bytes == 0 {
+            return;
+        }
+        let aligned = (len_bytes.div_ceil(256) * 256).min(b.cap_bytes);
+        let size = if aligned >= b.cap_bytes {
+            VK_WHOLE_SIZE
+        } else {
+            aligned as VkDeviceSize
+        };
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: b.mem,
+            offset: 0,
+            size,
+        };
+        unsafe {
+            let _ = (self.fns.flush_mapped_memory_ranges)(self.device, 1, &range);
+        }
+    }
+
+    fn invalidate_buf_prefix(&self, b: &MappedBuf, len_bytes: usize) {
+        if b.coherent || len_bytes == 0 || b.cap_bytes == 0 {
+            return;
+        }
+        let aligned = (len_bytes.div_ceil(256) * 256).min(b.cap_bytes);
+        let size = if aligned >= b.cap_bytes {
+            VK_WHOLE_SIZE
+        } else {
+            aligned as VkDeviceSize
+        };
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: b.mem,
+            offset: 0,
+            size,
+        };
+        unsafe {
+            let _ = (self.fns.invalidate_mapped_memory_ranges)(self.device, 1, &range);
+        }
+    }
+
+    /// Stage 1 GPU submit: runs `laser_pass1` -> `laser_row_peaks` -> `laser_col_reduce` in a
+    /// single command buffer, keeping `resp_u32` and `row_meta` in VRAM (zero 2.76 MB readback).
     #[allow(clippy::too_many_arguments)]
-    pub fn run_pass1<'a>(
+    pub fn run_stage1<'a>(
         &'a mut self,
         f: &YuvFrame,
         roi: &Roi,
@@ -1780,7 +1901,7 @@ impl GpuLaserPass1 {
         min_sep: usize,
         strong_thresh_q8: u16,
         min_col_v_without_halo_q8: u16,
-    ) -> Option<GpuPass1Output<'a>> {
+    ) -> Option<GpuStage1Output<'a>> {
         let (w, h) = (f.width, f.height);
         if w == 0
             || h == 0
@@ -1803,12 +1924,10 @@ impl GpuLaserPass1 {
         let cy_hi = (((y1 - 1) >> 1) + 1).min(ch - 1);
         let c_rows = cy_hi - cy_lo + 1;
 
-        // Determine zero-repack fast paths for Y and interleaved NV12/NV21 UV planes.
         let y_direct = (f.y_stride & 3) == 0 && f.y_stride >= w;
         let y_stride_bytes = if y_direct { f.y_stride } else { (w + 3) & !3 };
         let y_stride_u32 = y_stride_bytes >> 2;
 
-        // Detect Android NV12 (v_ptr == u_ptr + 1) or NV21 (u_ptr == v_ptr + 1) with 4-byte-aligned stride.
         let u_addr = f.u.as_ptr() as usize;
         let v_addr = f.v.as_ptr() as usize;
         let uv_nv12 = f.uv_pixel_stride == 2
@@ -1832,7 +1951,6 @@ impl GpuLaserPass1 {
         let resp_stride_u32 = resp_stride_u16 >> 1;
         let resp_stride_bytes = resp_stride_u16 * 2;
 
-        // Pre-size buffers to full-frame capacity on first use so ROI shrinks/grows never reallocate.
         let y_cap_need = h * y_stride_bytes;
         let uv_cap_need = ch * uv_stride_bytes;
         let roi_cap_need = h * 8;
@@ -1842,20 +1960,24 @@ impl GpuLaserPass1 {
             .div_ceil(45)
             .clamp(1, (MAX_GPU_SUB_BANDS / n_bands).max(1));
         let sub_rows = band_rows.div_ceil(sub_per_band);
+        let n_sub = n_bands * sub_per_band;
         let col_peaks_off_u32 = rows * PEAKS_STRIDE_U32;
         let col_sat_off_u32 = col_peaks_off_u32 + w * PEAKS_STRIDE_U32;
-        // Phase 2 runs on CPU (`BIG_LASER`), so bindings 6 & 7 only need tiny 64-byte dummy buffers
-        // to satisfy the shared 8-binding descriptor set layout (saving ~8 MB of GPU buffer RAM).
-        let col_stats_cap_need = 64usize;
-        let peaks_cap_need = 64usize;
+        let col_stats_cap_need = MAX_GPU_SUB_BANDS * w * 3 * 4;
+        let peaks_cap_need = ((h + w) * PEAKS_STRIDE_U32 + 1 + COL_SAT_CAP * 2) * 4;
+        let steger_kern_cap_need = std::mem::size_of::<GpuStegerUniforms>();
+        let steger_pts_cap_need = (h + w).max(4096) * std::mem::size_of::<GpuStegerPt>();
 
-        // Allocate Y & UV upload buffers with `prefer_cached = true` (`HOST_CACHED`) so CPU Phase 2
-        // reads L1/L2-cached RAM instead of stalling on uncached Camera2 Gralloc DMA-BUF loads.
-        let ok = self.ensure_buf(BufSlot::Y, y_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
-            && self.ensure_buf(BufSlot::Uv, uv_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
+        let ok = self.ensure_buf(BufSlot::Y, y_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
+            && self.ensure_buf(BufSlot::Uv, uv_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
             && self.ensure_buf(BufSlot::Roi, roi_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
-            && self.ensure_buf(BufSlot::Resp, resp_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
-            && self.ensure_buf(BufSlot::RowMeta, row_meta_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)
+            && self.ensure_buf(
+                BufSlot::Resp,
+                resp_cap_need,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                false,
+            )
+            && self.ensure_buf(BufSlot::RowMeta, row_meta_cap_need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false)
             && self.ensure_buf(
                 BufSlot::Hist,
                 256 * 4,
@@ -1866,12 +1988,24 @@ impl GpuLaserPass1 {
                 BufSlot::ColStats,
                 col_stats_cap_need,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                false,
+                true,
             )
             && self.ensure_buf(
                 BufSlot::Peaks,
                 peaks_cap_need,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                true,
+            )
+            && self.ensure_buf(
+                BufSlot::StegerKern,
+                steger_kern_cap_need,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                false,
+            )
+            && self.ensure_buf(
+                BufSlot::StegerPts,
+                steger_pts_cap_need,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 true,
             );
         if !ok {
@@ -1884,7 +2018,8 @@ impl GpuLaserPass1 {
 
         // 1. Upload active Y rows [y0..y1)
         let t_up0 = std::time::Instant::now();
-        let y_dst = unsafe { std::slice::from_raw_parts_mut(self.y_buf.mapped, rows * y_stride_bytes) };
+        let y_upload_bytes = rows * y_stride_bytes;
+        let y_dst = unsafe { std::slice::from_raw_parts_mut(self.y_buf.mapped, y_upload_bytes) };
         if y_direct {
             let src_start = y0 * f.y_stride;
             let copy_len = ((y1 - 1) * f.y_stride + w) - src_start;
@@ -1905,10 +2040,10 @@ impl GpuLaserPass1 {
         }
 
         // 2. Upload active chroma rows [cy_lo..=cy_hi]
+        let uv_upload_bytes = c_rows * uv_stride_bytes;
         let uv_dst =
-            unsafe { std::slice::from_raw_parts_mut(self.uv_buf.mapped, c_rows * uv_stride_bytes) };
+            unsafe { std::slice::from_raw_parts_mut(self.uv_buf.mapped, uv_upload_bytes) };
         if uv_nv12 {
-            // Even byte = U (f.u), odd byte = V (f.v = f.u + 1).
             let src_start = cy_lo * f.uv_stride;
             let last_u_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
             let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
@@ -1918,11 +2053,9 @@ impl GpuLaserPass1 {
             let bulk = needed.min(f.u.len() - src_start);
             uv_dst[..bulk].copy_from_slice(&f.u[src_start..src_start + bulk]);
             if bulk < needed {
-                // Final V byte sits 1 byte past f.u.len() in f.v.
                 uv_dst[needed - 1] = f.v[cy_hi * f.uv_stride + 2 * (cw - 1)];
             }
         } else if uv_nv21 {
-            // Even byte = V (f.v), odd byte = U (f.u = f.v + 1).
             let src_start = cy_lo * f.uv_stride;
             let last_v_end = cy_hi * f.uv_stride + 2 * (cw - 1) + 1;
             let needed = (cy_hi - cy_lo) * f.uv_stride + 2 * cw;
@@ -1972,36 +2105,10 @@ impl GpuLaserPass1 {
         }
         let uv_swap_flags = uv_swap | if full_width_roi { 2 } else { 0 };
 
-        // Flush non-coherent upload buffers if needed.
-        if !self.y_buf.coherent || !self.uv_buf.coherent || !self.roi_buf.coherent {
-            let mut ranges = [VkMappedMemoryRange {
-                s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                p_next: ptr::null(),
-                memory: 0,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            }; 3];
-            let mut n_r = 0usize;
-            if !self.y_buf.coherent {
-                ranges[n_r].memory = self.y_buf.mem;
-                n_r += 1;
-            }
-            if !self.uv_buf.coherent {
-                ranges[n_r].memory = self.uv_buf.mem;
-                n_r += 1;
-            }
-            if !self.roi_buf.coherent {
-                ranges[n_r].memory = self.roi_buf.mem;
-                n_r += 1;
-            }
-            if n_r > 0 {
-                unsafe {
-                    (self.fns.flush_mapped_memory_ranges)(self.device, n_r as u32, ranges.as_ptr());
-                }
-            }
-        }
+        self.flush_buf_prefix(&self.y_buf, y_upload_bytes);
+        self.flush_buf_prefix(&self.uv_buf, uv_upload_bytes);
+        self.flush_buf_prefix(&self.roi_buf, rows * 8);
 
-        // 4. Record command buffer: zero hist + init col_stats -> barrier -> compute dispatch -> barrier.
         self.last_upload_ms = (t_up0.elapsed().as_secs_f64() * 1000.0) as f32;
         let t_disp0 = std::time::Instant::now();
         if unsafe { (self.fns.reset_command_buffer)(self.cmd_buf, 0) } != VK_SUCCESS {
@@ -2017,8 +2124,55 @@ impl GpuLaserPass1 {
             return None;
         }
 
+        let push = PushConstants {
+            w: w as u32,
+            h: h as u32,
+            cw: cw as u32,
+            ch: ch as u32,
+            y0: y0 as u32,
+            rows: rows as u32,
+            cy_lo: cy_lo as u32,
+            y_stride_u32: y_stride_u32 as u32,
+            uv_stride_u32: uv_stride_u32 as u32,
+            resp_stride_u32: resp_stride_u32 as u32,
+            uv_swap: uv_swap_flags,
+            is_red: if is_red { 1 } else { 0 },
+            min_sat: min_sat.max(0) as u32,
+            red_cut4: red_cut4 as u32,
+            grn_v_cut4: grn_v_cut4 as u32,
+            grn_s_cut4: grn_s_cut4 as u32,
+            n_bands: n_bands as u32,
+            band_rows: band_rows as u32,
+            win: win as u32,
+            halo_r: halo_r as u32,
+            halo_min: halo_min_q8 as u32,
+            max_plat_r: max_plat_r as u32,
+            low_peak_val: low_peak_val_q8 as u32,
+            low_min_mass: low_min_mass * 256.0,
+            min_sep: min_sep as u32,
+            strong_thresh: strong_thresh_q8 as u32,
+            col_peaks_off_u32: col_peaks_off_u32 as u32,
+            col_sat_off_u32: col_sat_off_u32 as u32,
+            col_sat_cap: COL_SAT_CAP as u32,
+            min_col_v_without_halo: min_col_v_without_halo_q8 as u32,
+            sub_per_band: sub_per_band as u32,
+            sub_rows: sub_rows as u32,
+        };
+        self.last_push = push;
+
         unsafe {
             (self.fns.cmd_fill_buffer)(self.cmd_buf, self.hist_buf.buf, 0, 256 * 4, 0);
+            if !full_width_roi {
+                // Zero active response rows when spans are cropped so non-rectangular ROI changes
+                // can never expose stale prior-frame pixels if `col_sat_apply` expands `dirty_lo..dirty_hi`.
+                (self.fns.cmd_fill_buffer)(
+                    self.cmd_buf,
+                    self.resp_buf.buf,
+                    0,
+                    (rows * resp_stride_bytes) as VkDeviceSize,
+                    0,
+                );
+            }
 
             let pre_barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2049,40 +2203,6 @@ impl GpuLaserPass1 {
                 0,
                 ptr::null(),
             );
-            let push = PushConstants {
-                w: w as u32,
-                h: h as u32,
-                cw: cw as u32,
-                ch: ch as u32,
-                y0: y0 as u32,
-                rows: rows as u32,
-                cy_lo: cy_lo as u32,
-                y_stride_u32: y_stride_u32 as u32,
-                uv_stride_u32: uv_stride_u32 as u32,
-                resp_stride_u32: resp_stride_u32 as u32,
-                uv_swap: uv_swap_flags,
-                is_red: if is_red { 1 } else { 0 },
-                min_sat: min_sat.max(0) as u32,
-                red_cut4: red_cut4 as u32,
-                grn_v_cut4: grn_v_cut4 as u32,
-                grn_s_cut4: grn_s_cut4 as u32,
-                n_bands: n_bands as u32,
-                band_rows: band_rows as u32,
-                win: win as u32,
-                halo_r: halo_r as u32,
-                halo_min: halo_min_q8 as u32,
-                max_plat_r: max_plat_r as u32,
-                low_peak_val: low_peak_val_q8 as u32,
-                low_min_mass: low_min_mass * 256.0,
-                min_sep: min_sep as u32,
-                strong_thresh: strong_thresh_q8 as u32,
-                col_peaks_off_u32: col_peaks_off_u32 as u32,
-                col_sat_off_u32: col_sat_off_u32 as u32,
-                col_sat_cap: COL_SAT_CAP as u32,
-                min_col_v_without_halo: min_col_v_without_halo_q8 as u32,
-                sub_per_band: sub_per_band as u32,
-                sub_rows: sub_rows as u32,
-            };
             (self.fns.cmd_push_constants)(
                 self.cmd_buf,
                 self.pipeline_layout,
@@ -2092,25 +2212,74 @@ impl GpuLaserPass1 {
                 &push as *const PushConstants as *const c_void,
             );
 
-            // Phase 1 ONLY on GPU: dense 2D per-pixel YUV -> resp_u32, row_meta, g_hist.
-            // Sparse branchy 1D row/column peak walks run ~10x faster on out-of-order CPU cores.
+            let comp_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+
+            // 1. Dense tiled YUV -> resp_u32, row_meta, g_hist
+            (self.fns.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline);
+            (self.fns.cmd_dispatch)(self.cmd_buf, 1, rows as u32, 1);
+
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &comp_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+
+            // 2. Row-axis white-core restoration + Top-6 peaks
             (self.fns.cmd_bind_pipeline)(
                 self.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.pipeline,
+                self.row_peaks_pipeline,
             );
-            (self.fns.cmd_dispatch)(self.cmd_buf, 1, rows as u32, 1);
+            (self.fns.cmd_dispatch)(self.cmd_buf, rows.div_ceil(64) as u32, 1, 1);
+
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &comp_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+
+            // 3. Sub-band column reduction (feeds `should_skip_col_pass` and optional `run_col_peaks`)
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.col_pipeline,
+            );
+            (self.fns.cmd_dispatch)(
+                self.cmd_buf,
+                resp_stride_u32.div_ceil(64) as u32,
+                n_sub as u32,
+                1,
+            );
 
             let post_barrier = VkMemoryBarrier {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 p_next: ptr::null(),
                 src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                dst_access_mask: VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
             };
             (self.fns.cmd_pipeline_barrier)(
                 self.cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_HOST_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
                 1,
                 &post_barrier,
@@ -2124,8 +2293,6 @@ impl GpuLaserPass1 {
         if unsafe { (self.fns.end_command_buffer)(self.cmd_buf) } != VK_SUCCESS {
             return None;
         }
-
-        // 5. Submit and wait for fence.
         let submit = VkSubmitInfo {
             s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
             p_next: ptr::null(),
@@ -2148,63 +2315,339 @@ impl GpuLaserPass1 {
         }
         self.last_dispatch_ms = (t_disp0.elapsed().as_secs_f64() * 1000.0) as f32;
 
-        // Invalidate Phase 1 readback caches if non-coherent.
-        if !self.resp_buf.coherent || !self.row_meta_buf.coherent || !self.hist_buf.coherent {
-            let mut ranges = [VkMappedMemoryRange {
-                s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                p_next: ptr::null(),
-                memory: 0,
-                offset: 0,
-                size: VK_WHOLE_SIZE,
-            }; 3];
-            let mut n_r = 0usize;
-            for b in [&self.resp_buf, &self.row_meta_buf, &self.hist_buf] {
-                if !b.coherent {
-                    ranges[n_r].memory = b.mem;
-                    n_r += 1;
-                }
-            }
-            if n_r > 0 {
-                unsafe {
-                    (self.fns.invalidate_mapped_memory_ranges)(
-                        self.device,
-                        n_r as u32,
-                        ranges.as_ptr(),
-                    );
-                }
-            }
-        }
+        self.invalidate_buf_prefix(&self.hist_buf, 256 * 4);
+        self.invalidate_buf_prefix(&self.peaks_buf, rows * PEAKS_STRIDE_U32 * 4);
+        self.invalidate_buf_prefix(&self.col_stats_buf, n_sub * w * 4);
 
-        let resp_q8 = unsafe {
-            std::slice::from_raw_parts_mut(self.resp_buf.mapped as *mut u16, rows * resp_stride_u16)
-        };
-        let row_meta = unsafe {
-            std::slice::from_raw_parts_mut(self.row_meta_buf.mapped as *mut [u32; 4], rows)
-        };
         let hist = unsafe { &*(self.hist_buf.mapped as *const [u32; 256]) };
-        let y_cached = unsafe {
-            std::slice::from_raw_parts(self.y_buf.mapped as *const u8, rows * y_stride_bytes)
+        let row_peaks_u32 = unsafe {
+            std::slice::from_raw_parts(self.peaks_buf.mapped as *const u32, rows * PEAKS_STRIDE_U32)
         };
-        let uv_cached = unsafe {
-            std::slice::from_raw_parts(self.uv_buf.mapped as *const u8, c_rows * uv_stride_bytes)
+        let col_max_packed = unsafe {
+            std::slice::from_raw_parts(self.col_stats_buf.mapped as *const u32, n_sub * w)
         };
-        Some(GpuPass1Output {
-            resp_q8,
-            resp_stride_u16,
-            row_meta,
+
+        Some(GpuStage1Output {
             hist,
-            y_cached,
-            y_stride_bytes,
-            uv_cached,
-            uv_stride_bytes,
-            cy_lo,
-            uv_nv21,
+            row_peaks_u32,
+            col_max_packed,
+            n_sub,
+            resp_stride_u32: resp_stride_u32 as u32,
             upload_ms: self.last_upload_ms,
             dispatch_ms: self.last_dispatch_ms,
             device_name: self.device_name.as_str(),
             readback_cached: self.readback_cached,
             readback_coherent: self.readback_coherent,
         })
+    }
+
+    /// Optional Stage 2A GPU submit (called ONLY when `!should_skip_col_pass`):
+    /// dispatches `laser_col_peaks` (with adaptive `strong_val_floor_q8`) -> `laser_col_sat_apply`
+    /// so white-hot column core updates are applied directly into VRAM `resp_u32` + `row_meta`.
+    pub fn run_col_peaks(&mut self, strong_val_floor_q8: u16) -> Option<&[u32]> {
+        let t0 = std::time::Instant::now();
+        let mut push = self.last_push;
+        push.strong_thresh = strong_val_floor_q8 as u32;
+        let w = push.w as usize;
+        let col_peaks_off = push.col_peaks_off_u32 as usize;
+        let col_sat_off = push.col_sat_off_u32 as usize;
+
+        if unsafe { (self.fns.reset_command_buffer)(self.cmd_buf, 0) } != VK_SUCCESS {
+            return None;
+        }
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        if unsafe { (self.fns.begin_command_buffer)(self.cmd_buf, &begin_info) } != VK_SUCCESS {
+            return None;
+        }
+
+        unsafe {
+            (self.fns.cmd_fill_buffer)(
+                self.cmd_buf,
+                self.peaks_buf.buf,
+                (col_sat_off * 4) as VkDeviceSize,
+                4,
+                0,
+            );
+            let pre_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &pre_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+
+            (self.fns.cmd_bind_descriptor_sets)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipeline_layout,
+                0,
+                1,
+                &self.desc_set,
+                0,
+                ptr::null(),
+            );
+            (self.fns.cmd_push_constants)(
+                self.cmd_buf,
+                self.pipeline_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                std::mem::size_of::<PushConstants>() as u32,
+                &push as *const PushConstants as *const c_void,
+            );
+
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.col_peaks_pipeline,
+            );
+            (self.fns.cmd_dispatch)(self.cmd_buf, w.div_ceil(64) as u32, 1, 1);
+
+            let comp_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &comp_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.col_sat_apply_pipeline,
+            );
+            (self.fns.cmd_dispatch)(self.cmd_buf, 64, 1, 1);
+
+            let post_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+            };
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &post_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+
+        if unsafe { (self.fns.end_command_buffer)(self.cmd_buf) } != VK_SUCCESS {
+            return None;
+        }
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &self.cmd_buf,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        if unsafe { (self.fns.queue_submit)(self.queue, 1, &submit, self.fence) } != VK_SUCCESS {
+            return None;
+        }
+        let wait_res =
+            unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000) };
+        let _ = unsafe { (self.fns.reset_fences)(self.device, 1, &self.fence) };
+        if wait_res != VK_SUCCESS {
+            return None;
+        }
+        self.last_dispatch_ms += (t0.elapsed().as_secs_f64() * 1000.0) as f32;
+
+        self.invalidate_buf_prefix(&self.peaks_buf, (col_sat_off + 1) * 4);
+        let all_u32 = unsafe {
+            std::slice::from_raw_parts(self.peaks_buf.mapped as *const u32, col_sat_off + 1)
+        };
+        if all_u32[col_sat_off] > COL_SAT_CAP as u32 {
+            return None;
+        }
+        Some(&all_u32[col_peaks_off..col_peaks_off + w * PEAKS_STRIDE_U32])
+    }
+
+    /// Stage 2B GPU submit: runs `laser_steger_1d` sub-pixel ridge refinement directly against
+    /// VRAM `resp_u32` + `row_meta` along each point's local contour normal `(nx, ny)`.
+    pub fn run_steger_1d(
+        &mut self,
+        uniforms: &GpuStegerUniforms,
+        pts: &mut [GpuStegerPt],
+    ) -> bool {
+        if pts.is_empty() {
+            return true;
+        }
+        let t0 = std::time::Instant::now();
+        let pts_bytes = std::mem::size_of_val(pts);
+        let kern_bytes = std::mem::size_of::<GpuStegerUniforms>();
+        if !self.ensure_buf(
+            BufSlot::StegerKern,
+            kern_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            false,
+        ) || !self.ensure_buf(
+            BufSlot::StegerPts,
+            pts_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            true,
+        ) {
+            return false;
+        }
+        if self.descriptors_dirty {
+            self.update_descriptors();
+        }
+
+        unsafe {
+            ptr::copy_nonoverlapping(
+                uniforms as *const GpuStegerUniforms as *const u8,
+                self.steger_kern_buf.mapped,
+                kern_bytes,
+            );
+            ptr::copy_nonoverlapping(
+                pts.as_ptr() as *const u8,
+                self.steger_pts_buf.mapped,
+                pts_bytes,
+            );
+        }
+        self.flush_buf_prefix(&self.steger_kern_buf, kern_bytes);
+        self.flush_buf_prefix(&self.steger_pts_buf, pts_bytes);
+
+        if unsafe { (self.fns.reset_command_buffer)(self.cmd_buf, 0) } != VK_SUCCESS {
+            return false;
+        }
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        if unsafe { (self.fns.begin_command_buffer)(self.cmd_buf, &begin_info) } != VK_SUCCESS {
+            return false;
+        }
+
+        unsafe {
+            let pre_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &pre_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+
+            (self.fns.cmd_bind_descriptor_sets)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipeline_layout,
+                0,
+                1,
+                &self.desc_set,
+                0,
+                ptr::null(),
+            );
+            (self.fns.cmd_bind_pipeline)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.steger_1d_pipeline,
+            );
+            (self.fns.cmd_dispatch)(self.cmd_buf, pts.len().div_ceil(64) as u32, 1, 1);
+
+            let post_barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+            };
+            (self.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                &post_barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+
+        if unsafe { (self.fns.end_command_buffer)(self.cmd_buf) } != VK_SUCCESS {
+            return false;
+        }
+        let submit = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &self.cmd_buf,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        if unsafe { (self.fns.queue_submit)(self.queue, 1, &submit, self.fence) } != VK_SUCCESS {
+            return false;
+        }
+        let wait_res =
+            unsafe { (self.fns.wait_for_fences)(self.device, 1, &self.fence, 1, 2_000_000_000) };
+        let _ = unsafe { (self.fns.reset_fences)(self.device, 1, &self.fence) };
+        if wait_res != VK_SUCCESS {
+            return false;
+        }
+        self.last_dispatch_ms += (t0.elapsed().as_secs_f64() * 1000.0) as f32;
+
+        self.invalidate_buf_prefix(&self.steger_pts_buf, pts_bytes);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.steger_pts_buf.mapped as *const GpuStegerPt,
+                pts.as_mut_ptr(),
+                pts.len(),
+            );
+        }
+        true
     }
 
     fn destroy_device_objects(&mut self) {
@@ -2222,6 +2665,8 @@ impl GpuLaserPass1 {
         let mut hist = std::mem::take(&mut self.hist_buf);
         let mut cs = std::mem::take(&mut self.col_stats_buf);
         let mut pk = std::mem::take(&mut self.peaks_buf);
+        let mut sk = std::mem::take(&mut self.steger_kern_buf);
+        let mut sp = std::mem::take(&mut self.steger_pts_buf);
         self.destroy_mapped_buf(&mut y);
         self.destroy_mapped_buf(&mut uv);
         self.destroy_mapped_buf(&mut roi);
@@ -2230,6 +2675,8 @@ impl GpuLaserPass1 {
         self.destroy_mapped_buf(&mut hist);
         self.destroy_mapped_buf(&mut cs);
         self.destroy_mapped_buf(&mut pk);
+        self.destroy_mapped_buf(&mut sk);
+        self.destroy_mapped_buf(&mut sp);
 
         unsafe {
             if self.fence != 0 {
@@ -2245,6 +2692,8 @@ impl GpuLaserPass1 {
                 self.desc_pool = 0;
             }
             for pipe in [
+                &mut self.steger_1d_pipeline,
+                &mut self.col_sat_apply_pipeline,
                 &mut self.col_peaks_pipeline,
                 &mut self.col_pipeline,
                 &mut self.row_peaks_pipeline,
@@ -2272,6 +2721,8 @@ impl GpuLaserPass1 {
                 self.pipeline_cache = 0;
             }
             for sm in [
+                &mut self.steger_1d_shader_module,
+                &mut self.col_sat_apply_shader_module,
                 &mut self.col_peaks_shader_module,
                 &mut self.col_shader_module,
                 &mut self.row_peaks_shader_module,
@@ -2315,4 +2766,6 @@ enum BufSlot {
     Hist,
     ColStats,
     Peaks,
+    StegerKern,
+    StegerPts,
 }

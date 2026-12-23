@@ -883,6 +883,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             if (yBuf.size != yLen) { yBuf = ByteArray(yLen); uwYPools[slot] = yBuf }
             yDup.get(yBuf)
             val vr = vio
+            vr?.setCalibrationRaCoActive(showPlaneRefitMarks && !usingCalibratedPlane)
             val sde = stereoDepthEngine
             val needUwChroma = rigCalibFrameHook != null ||
                 uwPreviewHook != null ||
@@ -3051,6 +3052,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     private fun dispatchFallbackVioVisualFrame(img: android.media.Image, vrFin: VioRunner) {
         runCatching {
+            vrFin.setCalibrationRaCoActive(showPlaneRefitMarks && !usingCalibratedPlane)
             val planesFin = img.planes
             val p0 = planesFin[0]
             if (vrFin.stereoSuperVinsRig != null) {

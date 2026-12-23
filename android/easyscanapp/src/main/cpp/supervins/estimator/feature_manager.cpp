@@ -119,7 +119,13 @@ bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vec
 
     //if (frame_count < 2 || last_track_num < 20)
     //if (frame_count < 2 || last_track_num < 20 || new_feature_num > 0.5 * last_track_num)
-    if (frame_count < 2 || last_track_num < 16 || long_track_num < 25 || new_feature_num > 0.5 * last_track_num)
+    // At 60 Hz with 200-kp XFeat + LighterGlue replenishment, ~65-85 fresh detections are added
+    // alongside ~115-135 tracked features every frame (`new_feature_num > 0.5 * last_track_num`),
+    // which previously forced MARGIN_OLD on 60/60 frames (~0.25 s window) even when stationary and
+    // wiped out multi-view 3D triangulation parallax. Only trigger the replenishment-ratio keyframe
+    // rule when tracked features drop below 60; otherwise let MIN_PARALLAX govern keyframing.
+    if (frame_count < 2 || last_track_num < 16 || long_track_num < 18 ||
+        (last_track_num < 50 && new_feature_num > 0.5 * last_track_num))
         return true;
 
     for (auto &it_per_id : feature)//遍历每个特征，找到最近两帧才刚刚首次观测到的、最后一次观测是在上一帧的特征点

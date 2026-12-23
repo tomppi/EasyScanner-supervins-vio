@@ -30,6 +30,8 @@ internal object NativeLib {
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativePinCurrentThreadToDrainIo(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativeUnpinCurrentThread(tag: String): Int
+    @JvmStatic external fun nativeAdpfSetTargetHz(hz: Int)
+    @JvmStatic external fun nativeAdpfReportVisualFrameNs(durationNs: Long)
     @JvmStatic external fun nativeSetVioVisNpuBusy(busy: Boolean)
     @JvmStatic external fun nativeSetGpuLaserOffload(enabled: Boolean)
     @JvmStatic external fun nativeSetLaserSuppressed(suppressed: Boolean)
@@ -75,6 +77,7 @@ internal object NativeLib {
         dist4: DoubleArray?, ransacPx: Double,
     ): FloatArray?
     @JvmStatic external fun nativeVioSetLoopClosure(handle: Long, enabled: Boolean)
+    @JvmStatic external fun nativeVioSetKeyframeSpacing(handle: Long, distMm: Float, angleDeg: Float, heartbeatSec: Float)
     @JvmStatic external fun nativeVioSetImuAndLaserTrust(
         handle: Long,
         accScale: Float,
@@ -196,6 +199,8 @@ internal object NativeLib {
         active: Boolean,
     )
     @JvmStatic external fun nativeVioUpdateScanBoxRoiAt(handle: Long, timestampSec: Double)
+    @JvmStatic external fun nativeVioSyncTrackPriorsAt(handle: Long, timestampSec: Double)
+    @JvmStatic external fun nativeVioGetStableTrackedKp640(handle: Long, minAge: Int, outKpXy: FloatArray): Int
     @JvmStatic external fun nativeVioGetObjectGateStats(handle: Long, out4: IntArray): Boolean
     @JvmStatic external fun nativeVioSetUserTrackRoi(
         x0: Float, y0: Float, x1: Float, y1: Float,
@@ -240,6 +245,7 @@ internal object NativeLib {
     ): Boolean
     @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
     @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
+    @JvmStatic external fun nativeVioGetLiveLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
     @JvmStatic external fun nativeVioFeedStereoFrame(

@@ -288,7 +288,7 @@
         <SwitchPreferenceCompat
             android:key="vio_loop_closure"
             android:title="Universal VIO loop closure (LightGlue virtual anchors)"
-            android:summary="Save 3D virtual-anchor keyframes every 5 cm for sticker-free loop closure &amp; pose graph"
+            android:summary="Unlimited 3D virtual-anchor keyframes (zero max cap) for live loop closure &amp; full-session Global RaCo BA"
             android:defaultValue="true" />
         <SwitchPreferenceCompat
             android:key="klt_fallback"

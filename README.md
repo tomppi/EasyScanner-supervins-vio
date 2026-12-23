@@ -49,8 +49,10 @@ Point-to-Plane** alignment with honest LM damping and neutral surfel gating.
 
 - **Unified Board-Free & ChArUco Fusion / Laser Scan** — Single streamlined workflow: orbit during
   Pre-Scan (`PRE-VIO` / `3D Box`) to lock a 6-DoF BA anchor map and capture clean laser-OFF
-  `1920×1440` HD photos, then sweep with the laser at **30 / 60 fps** via **Hybrid Vulkan GPU +
-  Rayon CPU** stripe detection concurrent with **30 / 60 Hz `1920×1440` SuperVINS Stereo-VIO**,
+  `1920×1440` HD photos, then sweep with the laser at **30 / 60 fps** via **100%-GPU Vulkan 1.0
+  Normal-Steger** sub-pixel stripe detection concurrent with **30 / 60 Hz Pure-NPU (`XFeat +
+  LighterGlue`) + `1920×1440` Sub-Pixel SuperVINS Stereo-VIO** and **unlimited adjustable keyframe
+  capture (`KF: Auto / 4mm`)**,
   switchable board-free **`12–56 cm` Distance-Meter & `3D VIO-Orbit` laser-plane self-calibration**, live **Ultrawide epipolar & 2D
   cross-glare rejection**, **Live Laser Autofocus**, translucent **AR Scan Overlay**, offline
   **GPU FP32 `896×672` `RaCo + ALIKED + LightGlue+` 6-DoF Global BA**, and **Honest LM
