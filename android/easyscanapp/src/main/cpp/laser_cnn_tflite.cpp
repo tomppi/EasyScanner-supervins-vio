@@ -102,24 +102,6 @@ bool bindTensors(LaserCnnEngine* e) {
   return true;
 }
 
-bool initCpuFallback(LaserCnnEngine* e) {
-  destroyInterpreter(e);
-  auto* opts = TfLiteInterpreterOptionsCreate();
-  TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-  e->interp = TfLiteInterpreterCreate(e->model, opts);
-  TfLiteInterpreterOptionsDelete(opts);
-  if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk || !bindTensors(e)) {
-    destroyInterpreter(e);
-    e->backendName = "FAILED";
-    return false;
-  }
-  e->usingQnn = false;
-  e->backendName = "CPU-4T";
-  e->ready = true;
-  LCLOG("LaserCNN ready on CPU-4T fallback");
-  return true;
-}
-
 bool initGpuFp16Fallback(LaserCnnEngine* e) {
   if (!e || e->savedLibDir.empty()) return false;
   destroyInterpreter(e);
@@ -544,15 +526,10 @@ int invokeLoadedInput(LaserCnnEngine* e) {
     }
   }
 
-  // Final safety fallback to CPU-4T if any QNN backend fails at runtime.
-  if (e->usingQnn && !e->nanFallbackDone) {
-    e->nanFallbackDone = true;
-    LCLOGW("Invoke/output issue (rc=%d) on %s; switching to CPU-4T", rc, e->backendName.c_str());
-    if (initCpuFallback(e)) {
-      rc = runOnce();
-      if (rc == 0) return 0;
-    }
-  }
+  __android_log_print(
+      ANDROID_LOG_ERROR, "LASER_CNN",
+      "LaserCNN QNN invoke FAILED (rc=%d, backend=%s) — CPU fallback disabled!",
+      rc, e->backendName.c_str());
   return rc;
 }
 
@@ -628,9 +605,9 @@ Java_com_rawmechatronics_easyscanner_LaserCnnNpu_nativeInit(
     ok = initQnnCascade(e, libDir, modelPath, tokenBase, t0);
   }
   if (!ok) {
-    ok = initCpuFallback(e);
-  }
-  if (!ok) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, "LASER_CNN",
+        "LaserCNN QNN HTP/GPU init FAILED — CPU fallback disabled!");
     destroyAll(e);
     if (libDir) env->ReleaseStringUTFChars(libDirJ, libDir);
     env->ReleaseStringUTFChars(modelPathJ, modelPath);

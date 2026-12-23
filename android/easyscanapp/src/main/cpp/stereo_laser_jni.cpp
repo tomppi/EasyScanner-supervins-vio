@@ -1,4 +1,5 @@
 #ifndef STEREO_LASER_HOST_TEST
+#include <android/log.h>
 #include <jni.h>
 #include "vk_compute_hub.h"
 #endif
@@ -2492,32 +2493,11 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
   }
 
   if (!usedGpu) {
-    // CPU fallback: stage active YUV band into thread-local RAM and classify per point.
-    thread_local std::vector<uint8_t> tlCachedY, tlCachedU, tlCachedV;
-    if (static_cast<int>(tlCachedY.size()) < effYLim) tlCachedY.resize(static_cast<size_t>(effYLim));
-    if (static_cast<int>(tlCachedU.size()) < effUvLim) tlCachedU.resize(static_cast<size_t>(effUvLim));
-    if (static_cast<int>(tlCachedV.size()) < effUvLim) tlCachedV.resize(static_cast<size_t>(effUvLim));
-    if (yBandLen > 0) {
-      std::memcpy(tlCachedY.data() + yOff, yPtr + yOff, static_cast<size_t>(yBandLen));
-    }
-    if (uvBandLen > 0) {
-      std::memcpy(tlCachedU.data() + uvOff, uPtr + uvOff, static_cast<size_t>(uvBandLen));
-      std::memcpy(tlCachedV.data() + uvOff, vPtr + uvOff, static_cast<size_t>(uvBandLen));
-    }
-    const laser_ridge_filter::YuvDirectView view{
-        tlCachedY.data(), tlCachedU.data(), tlCachedV.data(), effYLim, effUvLim,
-        static_cast<int>(width), static_cast<int>(height),
-        static_cast<int>(yStride), static_cast<int>(uvStride), static_cast<int>(uvPixelStride),
-    };
-    for (int i = 0; i < count; ++i) {
-      const auto& pt = ptsIn[i];
-      if (!std::isfinite(pt.px) || !std::isfinite(pt.py)) {
-        codes[i] = -1;
-        continue;
-      }
-      codes[i] = static_cast<int8_t>(laser_ridge_filter::classifyRidgePoint(
-          view, pt.px, pt.py, pt.nx, pt.ny, coreOff, midDist, shDist, shOuter, static_cast<int>(mode)));
-    }
+    __android_log_print(
+        ANDROID_LOG_ERROR, "StereoLaserJni",
+        "GpuLaserRidge FAILED (count=%d band=%d..%d mode=%d) — CPU fallback disabled!",
+        static_cast<int>(count), yRowLo, yRowHi, static_cast<int>(mode));
+    return JNI_FALSE;
   }
 
   env->SetByteArrayRegion(outCodesJ, 0, count, reinterpret_cast<const jbyte *>(codes.data()));

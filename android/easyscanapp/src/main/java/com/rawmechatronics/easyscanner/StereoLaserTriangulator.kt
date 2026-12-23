@@ -178,91 +178,120 @@ object StereoLaserTriangulator {
         }
 
         if (hasNativeStereoLaser) {
-            val nativeGateRes = runCatching {
-                val wideCam11 = doubleArrayOf(
-                    wideCam.width.toDouble(), wideCam.height.toDouble(),
-                    wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
-                    wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
-                    wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
-                    wideCam.dist.getOrElse(4) { 0.0 },
+            val wideCam11 = doubleArrayOf(
+                wideCam.width.toDouble(), wideCam.height.toDouble(),
+                wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
+                wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
+                wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
+                wideCam.dist.getOrElse(4) { 0.0 },
+            )
+            val uwCam11 = doubleArrayOf(
+                uwCam.width.toDouble(), uwCam.height.toDouble(),
+                uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
+                uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
+                uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
+                uwCam.dist.getOrElse(4) { 0.0 },
+            )
+            val modeNative = when (laserColor.lowercase()) {
+                "green" -> MODE_GREEN
+                "auto" -> MODE_AUTO
+                else -> MODE_RED
+            }
+            diodeEstimator?.packToNative()
+            val counts11 = IntArray(11)
+            val stats1 = DoubleArray(1)
+            val yLim = wideYuv?.y?.limit() ?: 0
+            val uvLim = if (wideYuv != null) min(wideYuv.u.limit(), wideYuv.v.limit()) else 0
+            val ok = NativeLib.nativeUwPlaneGatePhase2AndPrune(
+                frameData = result.data,
+                frameLength = result.length,
+                wideCam11 = wideCam11,
+                uwY = uw.y, uwU = uw.u, uwV = uw.v,
+                uwW = uw.width, uwH = uw.height,
+                uwYStride = uw.yStride, uwUvStride = uw.uvStride, uwUvPixStride = uw.uvPixelStride,
+                uwCam11 = uwCam11,
+                tUwFromWide16 = tUwFromWide,
+                planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
+                mode = modeNative,
+                dtSec = dtSec,
+                omegaWide3 = omegaWide,
+                velWide3 = velWide,
+                wideSkewSec = wideSkewSec,
+                uwSkewSec = uwSkewSec,
+                compactDist5 = dist,
+                wideYBuf = wideYuv?.y, wideUBuf = wideYuv?.u, wideVBuf = wideYuv?.v,
+                wideYLimit = yLim, wideUvLimit = uvLim,
+                wideYStride = wideYuv?.yStride ?: 0,
+                wideUvStride = wideYuv?.uvStride ?: 0,
+                wideUvPixStride = wideYuv?.uvPixelStride ?: 0,
+                diodeOffsetMm = diodeOffsetMm,
+                estBins42 = diodeEstimator?.nativeBins42,
+                estState6 = diodeEstimator?.nativeState6,
+                outCounts11 = counts11,
+                outStats = stats1,
+            )
+            if (!ok && counts11[10] == 8) {
+                android.util.Log.e(
+                    "StereoLaser",
+                    "GpuUwGate FAILED (raw=$rawCount inFov=${counts11[5]}) — CPU fallback disabled!",
                 )
-                val uwCam11 = doubleArrayOf(
-                    uwCam.width.toDouble(), uwCam.height.toDouble(),
-                    uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
-                    uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
-                    uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
-                    uwCam.dist.getOrElse(4) { 0.0 },
-                )
-                val modeNative = when (laserColor.lowercase()) {
-                    "green" -> MODE_GREEN
-                    "auto" -> MODE_AUTO
-                    else -> MODE_RED
-                }
-                diodeEstimator?.packToNative()
-                val counts11 = IntArray(11)
-                val stats1 = DoubleArray(1)
-                val yLim = wideYuv?.y?.limit() ?: 0
-                val uvLim = if (wideYuv != null) min(wideYuv.u.limit(), wideYuv.v.limit()) else 0
-                val ok = NativeLib.nativeUwPlaneGatePhase2AndPrune(
-                    frameData = result.data,
-                    frameLength = result.length,
-                    wideCam11 = wideCam11,
-                    uwY = uw.y, uwU = uw.u, uwV = uw.v,
-                    uwW = uw.width, uwH = uw.height,
-                    uwYStride = uw.yStride, uwUvStride = uw.uvStride, uwUvPixStride = uw.uvPixelStride,
-                    uwCam11 = uwCam11,
-                    tUwFromWide16 = tUwFromWide,
-                    planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
-                    mode = modeNative,
-                    dtSec = dtSec,
-                    omegaWide3 = omegaWide,
-                    velWide3 = velWide,
-                    wideSkewSec = wideSkewSec,
-                    uwSkewSec = uwSkewSec,
-                    compactDist5 = dist,
-                    wideYBuf = wideYuv?.y, wideUBuf = wideYuv?.u, wideVBuf = wideYuv?.v,
-                    wideYLimit = yLim, wideUvLimit = uvLim,
-                    wideYStride = wideYuv?.yStride ?: 0,
-                    wideUvStride = wideYuv?.uvStride ?: 0,
-                    wideUvPixStride = wideYuv?.uvPixelStride ?: 0,
-                    diodeOffsetMm = diodeOffsetMm,
-                    estBins42 = diodeEstimator?.nativeBins42,
-                    estState6 = diodeEstimator?.nativeState6,
-                    outCounts11 = counts11,
-                    outStats = stats1,
-                )
-                if (!ok && counts11[3] == 0 && counts11[10] == 0) return@runCatching null
-                diodeEstimator?.unpackFromNative()
-                val applied = counts11[0] == 1
-                if (applied && counts11[9] > 0) {
-                    result.length = counts11[9]
-                }
-                val mismatch = counts11[8] == 1
-                val bypass = when (counts11[10]) {
-                    1 -> "few_raw"
-                    2 -> "bad_model"
-                    3 -> "stale_uw"
-                    4 -> "few_infov"
-                    5 -> "no_uw_bias"
-                    6 -> "low_ok_${counts11[4]}/${counts11[5]}"
-                    7 -> "few_kept"
-                    else -> if (!applied && mismatch) "diode_uw_mismatch" else ""
-                }
-                UwPlaneGateResult(
-                    applied = applied,
-                    keptCount = counts11[1],
-                    droppedCount = counts11[2],
-                    totalCount = counts11[3],
-                    confirmedCount = counts11[4],
+                return UwPlaneGateResult(
+                    applied = false,
+                    keptCount = rawCount,
+                    droppedCount = 0,
+                    totalCount = rawCount,
+                    confirmedCount = 0,
                     inFovCount = counts11[5],
                     outOfFovCount = counts11[6],
-                    bypassReason = bypass,
-                    sBiasPx = stats1[0],
-                    diodeDroppedCount = counts11[7],
-                    diodeMismatch = mismatch,
+                    bypassReason = "gpu_uwgate_failed",
                 )
-            }.getOrNull()
-            if (nativeGateRes != null) return nativeGateRes
+            }
+            if (!ok && counts11[3] == 0 && counts11[10] == 0) {
+                android.util.Log.e(
+                    "StereoLaser",
+                    "nativeUwPlaneGatePhase2AndPrune returned false (raw=$rawCount) — CPU fallback disabled!",
+                )
+                return UwPlaneGateResult(
+                    applied = false,
+                    keptCount = rawCount,
+                    droppedCount = 0,
+                    totalCount = rawCount,
+                    confirmedCount = 0,
+                    inFovCount = 0,
+                    outOfFovCount = 0,
+                    bypassReason = "gpu_uwgate_failed",
+                )
+            }
+            diodeEstimator?.unpackFromNative()
+            val applied = counts11[0] == 1
+            if (applied && counts11[9] > 0) {
+                result.length = counts11[9]
+            }
+            val mismatch = counts11[8] == 1
+            val bypass = when (counts11[10]) {
+                1 -> "few_raw"
+                2 -> "bad_model"
+                3 -> "stale_uw"
+                4 -> "few_infov"
+                5 -> "no_uw_bias"
+                6 -> "low_ok_${counts11[4]}/${counts11[5]}"
+                7 -> "few_kept"
+                8 -> "gpu_uwgate_failed"
+                else -> if (!applied && mismatch) "diode_uw_mismatch" else ""
+            }
+            return UwPlaneGateResult(
+                applied = applied,
+                keptCount = counts11[1],
+                droppedCount = counts11[2],
+                totalCount = counts11[3],
+                confirmedCount = counts11[4],
+                inFovCount = counts11[5],
+                outOfFovCount = counts11[6],
+                bypassReason = bypass,
+                sBiasPx = stats1[0],
+                diodeDroppedCount = counts11[7],
+                diodeMismatch = mismatch,
+            )
         }
 
         val tUwFromWideEff = compensateSyncTransform(tUwFromWide, dtSec, omegaWide, velWide)
@@ -337,72 +366,7 @@ object StereoLaserTriangulator {
         var inFovCount = 0
         var outOfFovCount = 0
 
-        var usedNativeGate = false
-        if (hasNativeStereoLaser) {
-            try {
-                val wideCamArr = if (hasDiffRs) {
-                    doubleArrayOf(
-                        wideCam.width.toDouble(), wideCam.height.toDouble(),
-                        wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
-                        wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
-                        wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
-                        wideCam.dist.getOrElse(4) { 0.0 },
-                        wideSkewSec, uwSkewSec,
-                        omegaWide!![0], omegaWide[1], omegaWide[2],
-                        velWide!![0], velWide[1], velWide[2],
-                    )
-                } else {
-                    doubleArrayOf(
-                        wideCam.width.toDouble(), wideCam.height.toDouble(),
-                        wideCam.fx, wideCam.fy, wideCam.cx, wideCam.cy,
-                        wideCam.dist.getOrElse(0) { 0.0 }, wideCam.dist.getOrElse(1) { 0.0 },
-                        wideCam.dist.getOrElse(2) { 0.0 }, wideCam.dist.getOrElse(3) { 0.0 },
-                        wideCam.dist.getOrElse(4) { 0.0 },
-                    )
-                }
-                val uwCam11 = doubleArrayOf(
-                    uwCam.width.toDouble(), uwCam.height.toDouble(),
-                    uwCam.fx, uwCam.fy, uwCam.cx, uwCam.cy,
-                    uwCam.dist.getOrElse(0) { 0.0 }, uwCam.dist.getOrElse(1) { 0.0 },
-                    uwCam.dist.getOrElse(2) { 0.0 }, uwCam.dist.getOrElse(3) { 0.0 },
-                    uwCam.dist.getOrElse(4) { 0.0 },
-                )
-                val pkCountByte = ByteArray(rawCount)
-                val pkParByte = ByteArray(rawCount * maxPeaks)
-                usedNativeGate = NativeLib.nativeUwPlaneGateScan(
-                    data, rawOffset, rawCount,
-                    wideCamArr,
-                    uw.y, uw.u, uw.v,
-                    uw.width, uw.height, uw.yStride, uw.uvStride, uw.uvPixelStride,
-                    uwCam11,
-                    tUwFromWideEff,
-                    planeNx, planeNy, planeNz, planeDMm,
-                    mode,
-                    pkCountByte,
-                    pkS, pkU, pkV, pkSc, pkParByte,
-                )
-                if (usedNativeGate) {
-                    for (i in 0 until rawCount) {
-                        val c = pkCountByte[i].toInt()
-                        if (c < 0) {
-                            outOfFov[i] = true
-                            outOfFovCount++
-                        } else {
-                            pkCount[i] = c
-                            inFovCount++
-                            val base = i * maxPeaks
-                            for (k in 0 until c) {
-                                pkPar[base + k] = pkParByte[base + k].toInt() != 0
-                            }
-                        }
-                    }
-                }
-            } catch (_: UnsatisfiedLinkError) {
-                usedNativeGate = false
-            }
-        }
-
-        if (!usedNativeGate) {
+        // Host JVM unit tests only (Android always returns inside `if (hasNativeStereoLaser)` above).
         val tRowScratch = DoubleArray(16)
         for (i in 0 until rawCount) {
             val uW = data[rawOffset + i * 2].toDouble()
@@ -724,7 +688,6 @@ object StereoLaserTriangulator {
                 pkSc[base + k] = candSc[k]
                 pkPar[base + k] = candPar[k]
             }
-        }
         }
 
         if (inFovCount < MIN_GATE_PASS_POINTS) {

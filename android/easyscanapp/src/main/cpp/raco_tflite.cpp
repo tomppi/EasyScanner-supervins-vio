@@ -342,23 +342,10 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
     }
   }
 
-  // Tier 5: CPU XNNPACK (4 threads)
-  auto* opts = TfLiteInterpreterOptionsCreate();
-  TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-  e->interp = TfLiteInterpreterCreate(e->model, opts);
-  TfLiteInterpreterOptionsDelete(opts);
-  if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-    destroyInterp(e);
-    return false;
-  }
-  e->backendName = "CPU";
-  if (!bindTensors(e) || !sanityCheckEngine(e)) {
-    destroyInterp(e);
-    return false;
-  }
-  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  RACO_LOG("RaCo[v%d] CPU fallback ready in %.0f ms", e->variant, ms);
-  return true;
+  __android_log_print(
+      ANDROID_LOG_ERROR, "RACOTFLITE",
+      "RaCo[v%d] QNN HTP/GPU delegate FAILED — CPU XNNPACK fallback disabled!", e->variant);
+  return false;
 }
 #endif  // !RACO_DOWNSAMPLE_ONLY
 

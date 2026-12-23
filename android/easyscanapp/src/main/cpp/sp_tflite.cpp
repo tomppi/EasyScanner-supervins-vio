@@ -1109,33 +1109,15 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.log_level = kLogLevelWarn;
     ok = tryDelegate("QNN-GPU", qopt);
   }
-  // Tier 4: TFLite XNNPACK CPU fallback (all non-Qualcomm ARM64 devices).
   if (!ok) {
-    LOGW("XFeat QNN HTP/GPU unavailable, retrying on CPU");
-    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-    e->interp = TfLiteInterpreterCreate(e->model, cpuOpts);
-    TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!e->interp) {
-      LOGW("XFeat CPU interpreter create failed");
-      TfLiteModelDelete(e->model);
-      env->ReleaseStringUTFChars(libDirJ, libDir);
-      env->ReleaseStringUTFChars(modelPathJ, modelPath);
-      delete e;
-      return -3;
-    }
-    if (TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-      LOGW("XFeat CPU allocate tensors failed");
-      TfLiteInterpreterDelete(e->interp);
-      TfLiteModelDelete(e->model);
-      env->ReleaseStringUTFChars(libDirJ, libDir);
-      env->ReleaseStringUTFChars(modelPathJ, modelPath);
-      delete e;
-      return -4;
-    }
-    e->backendName = "CPU";
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    LOG("XFeat CPU fallback ready in %.0f ms", ms);
+    __android_log_print(
+        ANDROID_LOG_ERROR, "SPTFLITE",
+        "XFeat QNN HTP/GPU delegate FAILED — CPU XNNPACK fallback disabled!");
+    TfLiteModelDelete(e->model);
+    env->ReleaseStringUTFChars(libDirJ, libDir);
+    env->ReleaseStringUTFChars(modelPathJ, modelPath);
+    delete e;
+    return -3;
   }
 
   int nIn = TfLiteInterpreterGetInputTensorCount(e->interp);

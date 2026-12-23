@@ -1077,15 +1077,47 @@ impl LaserDetector {
         //    optional Stage 2A: col_peaks + col_sat_apply; Stage 2B: 1D Normal-Steger) ──
         // Zero CPU pixel/scanline/Hessian loops, zero 2.76 MB response readback, and zero Rayon
         // `es-laser` threads woken when GPU compute is active.
+        // On Android, GPU laser extraction is strictly mandatory (no silent CPU fallback).
         let try_gpu = match self.gpu_mode {
-            GpuLaserMode::ForceCpu => false,
+            GpuLaserMode::ForceCpu => {
+                #[cfg(target_os = "android")]
+                {
+                    log::error!(
+                        "GpuLaserFull: ForceCpu rejected on Android ({}x{}, roi={}px) — CPU fallback disabled",
+                        w,
+                        h,
+                        roi.area()
+                    );
+                    out.clear();
+                    self.stats.gpu_used = false;
+                    return false;
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    false
+                }
+            }
             GpuLaserMode::ForceGpu => true,
-            GpuLaserMode::Auto => roi.area() >= GPU_MIN_ROI_AREA,
+            GpuLaserMode::Auto => {
+                #[cfg(target_os = "android")]
+                {
+                    true
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    roi.area() >= GPU_MIN_ROI_AREA
+                }
+            }
         };
         if try_gpu && !self.gpu_init_attempted {
             self.gpu_init_attempted = true;
             self.gpu = crate::gpu_laser::GpuLaserPass1::try_new();
+            #[cfg(target_os = "android")]
+            if self.gpu.is_none() {
+                log::error!("GpuLaserFull: Vulkan GpuLaserPass1::try_new() FAILED — CPU fallback disabled");
+            }
         }
+        let mut gpu_fail_reason: &'static str = "gpu_unavailable";
         if try_gpu {
             if let Some(gpu) = self.gpu.as_mut() {
                 'gpu_full: {
@@ -1111,6 +1143,7 @@ impl LaserDetector {
                         strong_thresh_q8,
                         min_col_v_without_halo,
                     ) else {
+                        gpu_fail_reason = "run_stage1";
                         break 'gpu_full;
                     };
 
@@ -1199,6 +1232,7 @@ impl LaserDetector {
                             break 'gpu_col_pass 0.0;
                         }
                         let Some(col_peaks_u32) = gpu.run_col_peaks(strong_val_floor) else {
+                            gpu_fail_reason = "run_col_peaks";
                             self.stats.gpu_used = false;
                             break 'gpu_full;
                         };
@@ -1363,11 +1397,13 @@ impl LaserDetector {
                         });
                     }
                     let Some(gpu_ref) = self.gpu.as_mut() else {
+                        gpu_fail_reason = "gpu_ref_missing";
                         out.clear();
                         self.stats.gpu_used = false;
                         break 'gpu_full;
                     };
                     if !gpu_ref.run_steger_1d(&uniforms, &mut self.gpu_steger_pts) {
+                        gpu_fail_reason = "run_steger_1d";
                         out.clear();
                         self.stats.gpu_used = false;
                         break 'gpu_full;
@@ -1382,7 +1418,24 @@ impl LaserDetector {
             }
         }
 
-        // ── CPU fallback path (only initializes Rayon if GPU is disabled or unavailable) ──
+        #[cfg(target_os = "android")]
+        {
+            log::error!(
+                "GpuLaserFull FAILED at '{}' ({}x{}, roi={}px) — CPU fallback disabled on Android",
+                gpu_fail_reason,
+                w,
+                h,
+                roi.area()
+            );
+            out.clear();
+            self.stats.gpu_used = false;
+            return false;
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+        let _ = gpu_fail_reason;
+        // ── Host-only CPU path (used exclusively by non-Android unit tests) ──
         INIT_LASER_RAYON.call_once(|| {
             let _ = rayon::ThreadPoolBuilder::new()
                 .num_threads(2)
@@ -2457,6 +2510,7 @@ impl LaserDetector {
         let view = RespView::Cpu { data: &self.resp, w };
         refine_steger_hessian_adaptive(&view, w, h, out, &self.out_fwhm, base_sigma, hi_scale);
         true
+        }
     }
 
     fn record_gpu_timing(

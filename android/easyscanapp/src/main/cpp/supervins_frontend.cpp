@@ -313,6 +313,16 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
     }
     cur_pyr.clear();
+#if defined(__ANDROID__)
+    built_pyr_level = 0;
+    __android_log_print(
+        ANDROID_LOG_ERROR, FTAG,
+        "GPU cam0 pyramid unavailable (has_provider=%d want=%dx%d minLvl=%d) — CPU pyramid fallback disabled!",
+        await_cam0_pyr ? 1 : 0, pyrW, pyrH, min_req_pyr_level);
+    pyr_wait_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_pyr0).count();
+    return;
+#else
     cv::Mat pyr_src = gray;
     int build_win = cur_pyr_win;
     if (useRect0 && !rect_cam0_.map_xy.empty()) {
@@ -328,6 +338,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     }
     pyr_wait_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_pyr0).count();
+#endif
   };
   auto sharedPyrLevel = [&]() -> int {
     return std::max(0, std::min(prev_pyr_max_level_, built_pyr_level));
@@ -407,7 +418,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       std::vector<cv::Point2f> warped_kp;
       std::vector<std::vector<float>> warped_desc;
       std::vector<Eigen::Vector3f> warped_cov;
-      if (!det_pyr_pts.empty()) {
+      if (!det_pyr_pts.empty() && !cur_pyr.empty()) {
         const auto crit_w = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 14, 0.02);
         std::vector<uchar> wst1, wst2;
         std::vector<float> werr;
@@ -613,7 +624,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         const auto t_lk0 = std::chrono::steady_clock::now();
         std::vector<char> lk_accepted(cand_a.size(), 0);
         std::vector<cv::Point2f> lk_refined_canon(cand_a.size());
-        if (!lk_sub_k.empty() && !prev_pyr_.empty()) {
+        if (!lk_sub_k.empty() && !prev_pyr_.empty() && !cur_pyr.empty()) {
           const int want_lvl = fast_npu_hi_refine ? 1 : (hiResPyr ? 2 : 1);
           const int ref_level = std::min(want_lvl, sharedPyrLevel());
           const int ref_win = std::min(fast_npu_hi_refine ? (hiResPyr ? 17 : 15) : kLkWin, shared_pyr_win);
@@ -733,7 +744,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
               um_prev.push_back(p0_pyr);
             }
           }
-          if (!um_valid_idx.empty()) {
+          if (!um_valid_idx.empty() && !prev_pyr_.empty() && !cur_pyr.empty()) {
           auto crit = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, 0.02);
           std::vector<cv::Point2f> um_fwd, um_bwd;
           std::vector<uchar> st1, st2;
@@ -877,10 +888,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           cv::TermCriteria::COUNT | cv::TermCriteria::EPS, well_seeded ? 12 : 16, 0.02);
       std::vector<uchar> st1, st2;
       std::vector<float> err;
-      if (!prev_pyr_pts.empty()) {
+      if (!prev_pyr_pts.empty() && !prev_pyr_.empty() && !cur_pyr.empty()) {
         parallelCalcOpticalFlowPyrLK(
             prev_pyr_, cur_pyr, prev_pyr_pts, fwd, st1, err,
             cv::Size(fb_win, fb_win), fb_level, crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+      } else {
+        st1.assign(prev_pyr_pts.size(), 0);
       }
       std::vector<size_t> bwd_map;
       std::vector<cv::Point2f> bwd_fwd;

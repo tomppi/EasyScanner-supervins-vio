@@ -38,6 +38,7 @@
 
 #define VKHUB_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "VkComputeHub", __VA_ARGS__)
 #define VKHUB_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "VkComputeHub", __VA_ARGS__)
+#define VKHUB_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VkComputeHub", __VA_ARGS__)
 
 namespace supervins {
 
@@ -1345,14 +1346,14 @@ struct VkComputeHub::Impl {
               mnn_dsl, mnn_pl, mnn_pipe, mnn_ds)) {
         mnn64_ready = true;
       } else {
-        VKHUB_LOGW("Failed to create mnn64_batch compute pipeline (CPU fallback active)");
+        VKHUB_LOGE("Failed to create mnn64_batch compute pipeline — CPU fallback disabled!");
       }
       if (createComputePipeline(
               mnn128_batch_spv, mnn128_batch_spv_len, 4u, 0u, sizeof(MnnPush),
               mnn128_dsl, mnn128_pl, mnn128_pipe, mnn128_ds)) {
         mnn128_ready = true;
       } else {
-        VKHUB_LOGW("Failed to create mnn128_batch compute pipeline (CPU fallback active)");
+        VKHUB_LOGE("Failed to create mnn128_batch compute pipeline — CPU fallback disabled!");
       }
     } else {
       VKHUB_LOGW("Device %s lacks FP16/16-bit storage; MNN64/128 will use CPU NEON", device_name.c_str());
@@ -1382,7 +1383,7 @@ struct VkComputeHub::Impl {
               zncc_dsl, zncc_pl, zncc_pipe, zncc_ds)) {
         zncc_ready = true;
       } else {
-        VKHUB_LOGW("Failed to create zncc_batch compute pipeline (CPU fallback active)");
+        VKHUB_LOGE("Failed to create zncc_batch compute pipeline — CPU fallback disabled!");
       }
     } else {
       VKHUB_LOGW("Device %s lacks subgroup arithmetic (sg=%u ops=0x%x) or R8 linear; ZNCC will use CPU",
@@ -1412,7 +1413,7 @@ struct VkComputeHub::Impl {
         VKHUB_LOGW("Failed to create bilat_q8/stereo_rect_pyr/pyr_down pipelines (CPU stereo fallback active)");
       }
     } else {
-      VKHUB_LOGW("Device %s lacks R8 linear or compute limits for stereo pipeline (CPU fallback active)",
+      VKHUB_LOGE("Device %s lacks R8 linear or compute limits for stereo pipeline — CPU fallback disabled!",
                  device_name.c_str());
     }
 
@@ -1421,14 +1422,14 @@ struct VkComputeHub::Impl {
             uw_gate_dsl, uw_gate_pl, uw_gate_pipe, uw_gate_ds)) {
       uw_gate_ready = true;
     } else {
-      VKHUB_LOGW("Failed to create uw_plane_gate compute pipeline (CPU fallback active)");
+      VKHUB_LOGE("Failed to create uw_plane_gate compute pipeline — CPU fallback disabled!");
     }
     if (createComputePipeline(
             laser_ridge_filter_spv, laser_ridge_filter_spv_len, 5u, 0u, sizeof(LaserRidgePush),
             laser_ridge_dsl, laser_ridge_pl, laser_ridge_pipe, laser_ridge_ds)) {
       laser_ridge_ready = true;
     } else {
-      VKHUB_LOGW("Failed to create laser_ridge_filter compute pipeline (CPU fallback active)");
+      VKHUB_LOGE("Failed to create laser_ridge_filter compute pipeline — CPU fallback disabled!");
     }
 
     if (!mnn64_ready && !mnn128_ready && !zncc_ready && !stereo_ready &&
@@ -1911,7 +1912,14 @@ bool VkComputeHub::buildVioPyramids(
     ~PyrWaiterGuard() { cnt.fetch_sub(1u, std::memory_order_relaxed); }
   } waiter_guard(impl_->vio_pyr_waiters);
   std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(22));
-  if (!lock.owns_lock() || !impl_->stereo_ready) return false;
+  if (!lock.owns_lock()) {
+    VKHUB_LOGE("buildVioPyramids FAILED: VkComputeHub::mtx timed out after 22ms");
+    return false;
+  }
+  if (!impl_->stereo_ready) {
+    VKHUB_LOGE("buildVioPyramids FAILED: Vulkan stereo pipeline not ready");
+    return false;
+  }
   impl_->last_vio_pyr_ns.store(Impl::steadyNowNs(), std::memory_order_relaxed);
 
   const uint32_t max_dim = impl_->limits.maxImageDimension2D;
@@ -2961,7 +2969,10 @@ bool VkComputeHub::matchMnn64Batch(
     std::vector<std::vector<int>>& out_pair_matches) {
   std::lock_guard<std::timed_mutex> lock(impl_->mtx);
   impl_->ensureInitializedLocked();
-  if (!impl_->mnn64_ready) return false;
+  if (!impl_->mnn64_ready) {
+    VKHUB_LOGE("matchMnn64Batch FAILED: Vulkan mnn64 pipeline not ready");
+    return false;
+  }
   return matchMnnBatchCommon(
       impl_, kDescDim, impl_->mnn_pipe, impl_->mnn_pl, impl_->mnn_ds,
       all_descs, total_descs, kf_desc_offsets, kf_desc_counts,
@@ -2980,7 +2991,10 @@ bool VkComputeHub::matchMnn128Batch(
     std::vector<std::vector<int>>& out_pair_matches) {
   std::lock_guard<std::timed_mutex> lock(impl_->mtx);
   impl_->ensureInitializedLocked();
-  if (!impl_->mnn128_ready) return false;
+  if (!impl_->mnn128_ready) {
+    VKHUB_LOGE("matchMnn128Batch FAILED: Vulkan mnn128 pipeline not ready");
+    return false;
+  }
   return matchMnnBatchCommon(
       impl_, 128, impl_->mnn128_pipe, impl_->mnn128_pl, impl_->mnn128_ds,
       all_descs, total_descs, kf_desc_offsets, kf_desc_counts,
@@ -2997,7 +3011,10 @@ bool VkComputeHub::alignZnccBatch(
   }
   std::unique_lock<std::timed_mutex> lock(impl_->mtx);
   impl_->ensureInitializedLocked();
-  if (!impl_->zncc_ready) return false;
+  if (!impl_->zncc_ready) {
+    VKHUB_LOGE("alignZnccBatch FAILED: Vulkan zncc pipeline not ready");
+    return false;
+  }
 
   out_results.assign(jobs.size(), ZnccResult{});
   if (jobs.empty() || images.empty()) return true;
@@ -3190,7 +3207,10 @@ bool VkComputeHub::alignZnccBatch(
         std::this_thread::yield();
       }
       lock.lock();
-      if (!impl_->zncc_ready) return false;
+      if (!impl_->zncc_ready) {
+    VKHUB_LOGE("alignZnccBatch FAILED: Vulkan zncc pipeline not ready");
+    return false;
+  }
     }
   }
 
@@ -3217,9 +3237,15 @@ bool VkComputeHub::runUwPlaneGatePhase1(
     std::this_thread::sleep_for(std::chrono::microseconds(150));
   }
   std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
-  if (!lock.owns_lock()) return false;
+  if (!lock.owns_lock()) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: VkComputeHub::mtx timed out after 8ms (pts=%zu)", jobs.size());
+    return false;
+  }
   impl_->ensureInitializedLocked();
-  if (!impl_->uw_gate_ready) return false;
+  if (!impl_->uw_gate_ready) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: Vulkan uw_plane_gate pipeline not ready");
+    return false;
+  }
 
   const uint32_t rawCount = static_cast<uint32_t>(jobs.size());
   if (rawCount > impl_->limits.maxComputeWorkGroupCount[0]) return false;
@@ -3360,9 +3386,15 @@ bool VkComputeHub::classifyLaserRidgePoints(
     std::this_thread::sleep_for(std::chrono::microseconds(150));
   }
   std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
-  if (!lock.owns_lock()) return false;
+  if (!lock.owns_lock()) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: VkComputeHub::mtx timed out after 8ms (pts=%zu)", pts.size());
+    return false;
+  }
   impl_->ensureInitializedLocked();
-  if (!impl_->laser_ridge_ready) return false;
+  if (!impl_->laser_ridge_ready) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: Vulkan laser_ridge_filter pipeline not ready");
+    return false;
+  }
 
   const uint32_t count = static_cast<uint32_t>(pts.size());
   const size_t yBytes = (static_cast<size_t>(cfg.yBandLen) + 3u) & ~size_t(3u);

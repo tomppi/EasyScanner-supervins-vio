@@ -1051,20 +1051,13 @@ Java_com_rawmechatronics_easyscanner_CreStereoRunner_nativeInit(
   }
 
   if (!initCreStereoQnnCascade(e, libDir, modelPath, t0)) {
-    CLOGW("CREStereo QNN HTP/GPU unavailable, falling back to CPU (4 threads)");
-    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-    e->interp = TfLiteInterpreterCreate(e->model, cpuOpts);
-    TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-      CLOGW("CREStereo CPU init failed");
-      if (e->interp) TfLiteInterpreterDelete(e->interp);
-      TfLiteModelDelete(e->model);
-      delete e;
-      releaseStrings();
-      return -2;
-    }
-    e->backendName = "CPU";
+    __android_log_print(
+        ANDROID_LOG_ERROR, "CRESTEREO",
+        "CREStereo QNN HTP/GPU delegate FAILED — CPU XNNPACK fallback disabled!");
+    TfLiteModelDelete(e->model);
+    delete e;
+    releaseStrings();
+    return -2;
   }
 
   if (!mapCreStereoTensors(e)) {
@@ -1333,62 +1326,13 @@ static jboolean runCreStereoOnRectifiedLocked(
 
   g_cre->inferCount++;
 
-  // If a delegate genuinely overflows FP16 to NaN or >1000 px, fall back once to CPU FP32.
-  if (!g_cre->htpNanFallbackDone && (nanCnt + satCnt) > N_FULL / 2 && g_cre->usingQnn) {
-    g_cre->htpNanFallbackDone = true;
-    CLOGW("CREStereo %s produced %d NaN + %d overflow pixels — falling back to CPU-FP32",
-          g_cre->backendName.c_str(), nanCnt, satCnt);
-    g_cre->ready = false;
-    g_cre->leftFull = nullptr;
-    g_cre->rightFull = nullptr;
-    g_cre->leftHalf = nullptr;
-    g_cre->rightHalf = nullptr;
-    g_cre->outDisp = nullptr;
-    if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
-    if (g_cre->qnn) { TfLiteQnnDelegateDelete(g_cre->qnn); g_cre->qnn = nullptr; }
-    g_cre->usingQnn = false;
-    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-    g_cre->interp = TfLiteInterpreterCreate(g_cre->model, cpuOpts);
-    TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!g_cre->interp || TfLiteInterpreterAllocateTensors(g_cre->interp) != kTfLiteOk) {
-      if (g_cre->interp) { TfLiteInterpreterDelete(g_cre->interp); g_cre->interp = nullptr; }
-      g_cre->backendName = "FAILED";
-      return JNI_FALSE;
-    }
-    if (!mapCreStereoTensors(g_cre)) {
-      TfLiteInterpreterDelete(g_cre->interp);
-      g_cre->interp = nullptr;
-      g_cre->leftFull = nullptr;
-      g_cre->rightFull = nullptr;
-      g_cre->leftHalf = nullptr;
-      g_cre->rightHalf = nullptr;
-      g_cre->outDisp = nullptr;
-      g_cre->backendName = "FAILED";
-      return JNI_FALSE;
-    }
-    g_cre->backendName = "CPU-FP32";
-    g_cre->ready = true;
-    CLOG("CREStereo switched to CPU-FP32 — re-running frame");
-    if (!g_cre->halfResMode) {
-      TfLiteTensorCopyFromBuffer(g_cre->leftFull, g_cre->inLeftFull.data(), g_cre->inLeftFull.size() * sizeof(float));
-      TfLiteTensorCopyFromBuffer(g_cre->rightFull, g_cre->inRightFull.data(), g_cre->inRightFull.size() * sizeof(float));
-    }
-    TfLiteTensorCopyFromBuffer(g_cre->leftHalf, g_cre->inLeftHalf.data(), g_cre->inLeftHalf.size() * sizeof(float));
-    TfLiteTensorCopyFromBuffer(g_cre->rightHalf, g_cre->inRightHalf.data(), g_cre->inRightHalf.size() * sizeof(float));
-    auto tCpu0 = std::chrono::steady_clock::now();
-    if (TfLiteInterpreterInvoke(g_cre->interp) != kTfLiteOk) return JNI_FALSE;
-    auto tCpu1 = std::chrono::steady_clock::now();
-    inferMs = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count();
-    readDisparityToFull(g_cre);
-    posCnt = 0; negCnt = 0; nanCnt = 0; satCnt = 0;
-    for (int i = 0; i < N_FULL; ++i) {
-      const float d = g_cre->dispOut[i];
-      if (!std::isfinite(d)) nanCnt++;
-      else if (std::fabs(d) > 1000.0f) satCnt++;
-      else if (d > 0.35f) posCnt++;
-      else if (d < -0.35f) negCnt++;
-    }
+  // Strict hardware-only execution: if QNN overflows to NaN or >1000 px, fail loudly instead of silently running CPU.
+  if ((nanCnt + satCnt) > N_FULL / 2) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, "CRESTEREO",
+        "CREStereo %s produced %d NaN + %d overflow pixels — CPU fallback disabled!",
+        g_cre->backendName.c_str(), nanCnt, satCnt);
+    return JNI_FALSE;
   }
 
   // Handle inverted disparity sign gracefully while logging it loudly.

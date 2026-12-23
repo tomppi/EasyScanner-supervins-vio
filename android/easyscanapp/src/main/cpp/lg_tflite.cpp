@@ -489,29 +489,13 @@ extern "C" int sp_lightglue_init(const char* libDir, const char* modelPath) {
   const bool wantQuantHtp = (pathStr.find("w8a16") != std::string::npos);
 
   if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_", t0, /*allowHtp=*/true, /*quantizedHtp=*/wantQuantHtp)) {
-    if (wantQuantHtp) {
-      // Never run a W8A16 model on CPU — let caller fall back to FP32 lighterglue.tflite.
-      LOGW("LighterGlue W8A16 HTP unavailable; letting caller fall back to FP32");
-      TfLiteModelDelete(e->model); delete e; return -5;
-    }
-    LOGW("QNN HTP/GPU unavailable, retrying LighterGlue on CPU");
-    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-    e->interp = TfLiteInterpreterCreate(e->model, cpuOpts);
-    TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!e->interp) { LOGW("CPU interpreter create failed"); TfLiteModelDelete(e->model); delete e; return -2; }
-    if (TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-      LOGW("CPU allocate tensors failed");
-      TfLiteInterpreterDelete(e->interp); TfLiteModelDelete(e->model); delete e; return -3;
-    }
-    e->backendName = "CPU";
-    mapIO(e);
-    if (!verifySizes(e)) {
-      LOGW("CPU tensor contract mismatch");
-      TfLiteInterpreterDelete(e->interp); TfLiteModelDelete(e->model); delete e; return -4;
-    }
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    LOG("LighterGlue CPU fallback ready in %.0f ms", ms);
+    __android_log_print(
+        ANDROID_LOG_ERROR, "LGTFLITE",
+        "LighterGlue QNN HTP/GPU delegate FAILED (w8a16=%d) — CPU XNNPACK fallback disabled!",
+        wantQuantHtp ? 1 : 0);
+    TfLiteModelDelete(e->model);
+    delete e;
+    return wantQuantHtp ? -5 : -2;
   }
 
   e->ready = true;

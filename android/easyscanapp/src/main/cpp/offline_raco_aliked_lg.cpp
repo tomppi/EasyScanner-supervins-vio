@@ -656,86 +656,20 @@ struct OfflineRacoAlikedLg::Impl {
     }
 
     if (!ok) {
-      auto t0 = Clock::now();
-      auto* opts = TfLiteInterpreterOptionsCreate();
-      TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-      TfLiteInterpreter* itp = TfLiteInterpreterCreate(slot.model, opts);
-      TfLiteInterpreterOptionsDelete(opts);
-      if (itp && TfLiteInterpreterAllocateTensors(itp) == kTfLiteOk) {
-        slot.interp = itp;
-        slot.backend = "CPU-XNNPACK-FP32";
-        if (bindFn(itp) && sanityFn()) {
-          slot.ready = true;
-          OFFLINE_LOG("%s ready on CPU-XNNPACK-FP32 in %.0f ms", tag, msSince(t0));
-          return true;
-        }
-        slot.destroyInterp();
-      } else if (itp) {
-        TfLiteInterpreterDelete(itp);
-      }
-    }
-    if (!ok) {
+      __android_log_print(
+          ANDROID_LOG_ERROR, "OfflineFP16",
+          "%s QNN GPU/HTP delegate FAILED — CPU-XNNPACK-FP32 fallback disabled!", tag);
       slot.destroyAll();
+      return false;
     }
     return slot.ready;
   }
 
   bool ensureXFeatLoadedLocked() {
-    if (xfeat.ready) return true;
-    if (!fileExists(xfeatDescPath)) return false;
-    xfeat.destroyAll();
-    xfeat.model = TfLiteModelCreateFromFile(xfeatDescPath.c_str());
-    if (!xfeat.model) return false;
-    auto* opts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-    xfeat.interp = TfLiteInterpreterCreate(xfeat.model, opts);
-    TfLiteInterpreterOptionsDelete(opts);
-    if (!xfeat.interp || TfLiteInterpreterAllocateTensors(xfeat.interp) != kTfLiteOk) {
-      xfeat.destroyAll();
-      return false;
-    }
-    if (TfLiteInterpreterGetInputTensorCount(xfeat.interp) < 1 ||
-        TfLiteInterpreterGetOutputTensorCount(xfeat.interp) < 1) {
-      xfeat.destroyAll();
-      return false;
-    }
-    xf_in = TfLiteInterpreterGetInputTensor(xfeat.interp, 0);
-    xf_out = TfLiteInterpreterGetOutputTensor(xfeat.interp, 0);
-    if (!xf_in || !xf_out) {
-      xfeat.destroyAll();
-      return false;
-    }
-    const TfLiteType inTy = TfLiteTensorType(xf_in);
-    const bool isI16 = (inTy == kTfLiteInt16);
-    const bool isF32 = (inTy == kTfLiteFloat32);
-    if (!isI16 && !isF32) {
-      xfeat.destroyAll();
-      return false;
-    }
-    constexpr size_t kWh = (size_t)kImgW * kImgH;
-    constexpr size_t kDescGrid = 60u * 80u * 64u;
-    if (TfLiteTensorByteSize(xf_in) != kWh * (isI16 ? sizeof(int16_t) : sizeof(float)) ||
-        TfLiteTensorByteSize(xf_out) != kDescGrid * sizeof(float)) {
-      xfeat.destroyAll();
-      return false;
-    }
-    xf_in_int16 = isI16;
-    if (isI16) {
-      const TfLiteQuantizationParams qp = TfLiteTensorQuantizationParams(xf_in);
-      xf_in_scale = (qp.scale > 0.0f) ? qp.scale : (1.0f / 4096.0f);
-      xf_in_zp = qp.zero_point;
-    } else {
-      xf_in_scale = 1.0f;
-      xf_in_zp = 0;
-    }
-    xf_gray640_buf.resize(kWh);
-    xf_in_f32_buf.resize(kWh);
-    xf_grid_buf.resize(kDescGrid);
-    xfeat.backend = "CPU-XNNPACK";
-    xfeat.ready = true;
-    OFFLINE_LOG("Offline private XFeatDesc64 stamper ready (CPU-XNNPACK, in=%s)",
-                isI16 ? "int16" : "fp32");
-    return true;
+    __android_log_print(
+        ANDROID_LOG_ERROR, "OfflineFP16",
+        "Offline private XFeatDesc64 CPU-XNNPACK stamper disabled (no CPU TFLite fallbacks allowed)!");
+    return false;
   }
 
   bool ensureLoadedLocked(bool preferGpuFp32) {
