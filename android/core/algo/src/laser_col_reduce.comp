@@ -42,15 +42,21 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
 layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
 layout(std430, set = 0, binding = 4) readonly buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) writeonly buffer ColStatsBuf { uint col_stats[]; };
 
 void main() {
-    uint wi = gl_GlobalInvocationID.x;
+    uint roi_x0 = g_hist[259];
+    uint roi_x1 = g_hist[260];
+    uint roi_w0 = roi_x0 >> 1;
+    uint roi_w1 = min((roi_x1 + 1u) >> 1, pc.resp_stride_u32);
+    uint wi = roi_w0 + gl_GlobalInvocationID.x;
     uint sbi = gl_WorkGroupID.y;
     uint n_sub = pc.n_bands * pc.sub_per_band;
-    if (wi >= pc.resp_stride_u32 || sbi >= n_sub) {
+    if (wi >= roi_w1 || sbi >= n_sub) {
         return;
     }
 
@@ -62,11 +68,23 @@ void main() {
     uint ry1 = min(ry0 + pc.sub_rows, band_ry1);
 
     uint xbase = wi << 1;
+    uint y_wcol = wi >> 1;
+    uint y_shift = (wi & 1u) << 4;
     uint max0 = 0u, max1 = 0u;
     uint ylo0 = pc.h, ylo1 = pc.h;
     uint yhi0 = 0u, yhi1 = 0u;
+    uint has_y215_0 = 0u, has_y215_1 = 0u;
 
     for (uint ry = ry0; ry < ry1; ++ry) {
+        // Exact 4-pixel SWAR `y >= 215` check (0x80000000 bit in `yhi` -> lets `col_sat_find`
+        // skip Pass 2b halo scan completely on any sub-band with zero potential white-hot pixels).
+        uint yw = y_u32[ry * pc.y_stride_u32 + y_wcol];
+        uint y_hi = yw & ((yw & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
+        if (y_hi != 0u) {
+            uint yp = y_hi >> y_shift;
+            has_y215_0 |= yp & 0x0080u;
+            has_y215_1 |= yp & 0x8000u;
+        }
         uvec4 meta = row_meta[ry];
         // Fast skip rows with no nonzero response or whose dirty span doesn't overlap [xbase..xbase+1].
         if (meta.z == 0u || xbase + 2u <= meta.x || xbase >= meta.y) {
@@ -99,11 +117,11 @@ void main() {
     if (xbase < pc.w) {
         col_stats[base] = max0;
         col_stats[n_col + base] = ylo0;
-        col_stats[2u * n_col + base] = yhi0;
+        col_stats[2u * n_col + base] = yhi0 | ((has_y215_0 != 0u) ? 0x80000000u : 0u);
     }
     if (xbase + 1u < pc.w) {
         col_stats[base + 1u] = max1;
         col_stats[n_col + base + 1u] = ylo1;
-        col_stats[2u * n_col + base + 1u] = yhi1;
+        col_stats[2u * n_col + base + 1u] = yhi1 | ((has_y215_1 != 0u) ? 0x80000000u : 0u);
     }
 }

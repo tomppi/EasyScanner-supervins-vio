@@ -51,7 +51,7 @@ layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
 layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer RespBuf { uint resp_u32[]; };
-layout(std430, set = 0, binding = 4) writeonly buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer RowMetaBuf { uint row_meta_u32[]; };
 layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
 
 // Tile chroma cache: 256 chroma columns + 1 left halo + 1 right halo = 258 entries.
@@ -61,6 +61,8 @@ shared uint s_dirty_lo[128];
 shared uint s_dirty_hi[128];
 shared uint s_best_packed[128];
 shared uint s_hist[256];
+shared uint s_sub_pk[32];
+shared uint s_y215_mask;
 
 uint pack_chroma_sample(uint u0, uint v0, uint u1, uint v1) {
     uint u4 = 3u * u0 + u1;
@@ -182,13 +184,25 @@ void main() {
     uint sx1 = min(span.y, pc.w);
     if (sx1 <= sx0) {
         if (tid == 0u) {
-            row_meta[ry] = uvec4(pc.w, 0u, 0u, 0u);
+            uint mbase = ry * 4u;
+            row_meta_u32[mbase + 0u] = pc.w;
+            row_meta_u32[mbase + 1u] = 0u;
+            row_meta_u32[mbase + 2u] = 0u;
+            row_meta_u32[mbase + 3u] = 0u;
         }
         return;
     }
 
     s_hist[tid] = 0u;
     s_hist[tid + 128u] = 0u;
+    if (tid < 32u) {
+        s_sub_pk[tid] = 0u;
+    }
+    if (tid == 0u) {
+        s_y215_mask = 0u;
+    }
+    uint min_bw = max((pc.w + 31u) >> 5, 2u);
+    uint bucket_shift = uint(findMSB(min_bw - 1u)) + 1u;
 
     uint cy = min(y >> 1, pc.ch - 1u);
     uint cyn = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : min(cy + 1u, pc.ch - 1u);
@@ -264,8 +278,19 @@ void main() {
             uint packed0 = 0u;
             uint packed1 = 0u;
             uint xbase = wi << 2;
+            uint yword = y_u32[y_row_base + wi];
+            uint y_hi = yword & ((yword & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
+            if (y_hi != 0u) {
+                if (((y_hi & 0x00000080u) != 0u && xbase >= sx0 && xbase < sx1)
+                 || ((y_hi & 0x00008000u) != 0u && xbase + 1u >= sx0 && xbase + 1u < sx1)
+                 || ((y_hi & 0x00800000u) != 0u && xbase + 2u >= sx0 && xbase + 2u < sx1)
+                 || ((y_hi & 0x80000000u) != 0u && xbase + 3u >= sx0 && xbase + 3u < sx1)) {
+                    uint bm = (1u << (xbase >> bucket_shift))
+                            | (1u << (min(xbase + 3u, pc.w - 1u) >> bucket_shift));
+                    atomicOr(s_y215_mask, bm);
+                }
+            }
             if ((((pk_0 | pk_1 | pk_l | pk_r) >> 24) != 0u) || (xbase + 3u >= two_cw)) {
-                uint yword = y_u32[y_row_base + wi];
 
                 // Pixel 0 (even)
                 uint x0 = xbase;
@@ -284,7 +309,11 @@ void main() {
                         packed0 |= v;
                         t_dirty_lo = min(t_dirty_lo, x0);
                         t_dirty_hi = max(t_dirty_hi, x0 + 1u);
-                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x0));
+                        uint vpk = (v << 16) | (0xFFFFu - x0);
+                        t_best_packed = max(t_best_packed, vpk);
+                        if (v >= pc.low_peak_val) {
+                            atomicMax(s_sub_pk[x0 >> bucket_shift], vpk);
+                        }
                         atomicAdd(s_hist[v >> 8], 1u);
                     }
                 }
@@ -304,7 +333,11 @@ void main() {
                         packed0 |= (v << 16);
                         t_dirty_lo = min(t_dirty_lo, x1);
                         t_dirty_hi = max(t_dirty_hi, x1 + 1u);
-                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x1));
+                        uint vpk = (v << 16) | (0xFFFFu - x1);
+                        t_best_packed = max(t_best_packed, vpk);
+                        if (v >= pc.low_peak_val) {
+                            atomicMax(s_sub_pk[x1 >> bucket_shift], vpk);
+                        }
                         atomicAdd(s_hist[v >> 8], 1u);
                     }
                 }
@@ -326,7 +359,11 @@ void main() {
                         packed1 |= v;
                         t_dirty_lo = min(t_dirty_lo, x2);
                         t_dirty_hi = max(t_dirty_hi, x2 + 1u);
-                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x2));
+                        uint vpk = (v << 16) | (0xFFFFu - x2);
+                        t_best_packed = max(t_best_packed, vpk);
+                        if (v >= pc.low_peak_val) {
+                            atomicMax(s_sub_pk[x2 >> bucket_shift], vpk);
+                        }
                         atomicAdd(s_hist[v >> 8], 1u);
                     }
                 }
@@ -346,7 +383,11 @@ void main() {
                         packed1 |= (v << 16);
                         t_dirty_lo = min(t_dirty_lo, x3);
                         t_dirty_hi = max(t_dirty_hi, x3 + 1u);
-                        t_best_packed = max(t_best_packed, (v << 16) | (0xFFFFu - x3));
+                        uint vpk = (v << 16) | (0xFFFFu - x3);
+                        t_best_packed = max(t_best_packed, vpk);
+                        if (v >= pc.low_peak_val) {
+                            atomicMax(s_sub_pk[x3 >> bucket_shift], vpk);
+                        }
                         atomicAdd(s_hist[v >> 8], 1u);
                     }
                 }
@@ -379,10 +420,20 @@ void main() {
     if (tid == 0u) {
         uint bv = row_best >> 16;
         uint bx = (bv > 0u) ? (0xFFFFu - (row_best & 0xFFFFu)) : 0u;
-        row_meta[ry] = uvec4(s_dirty_lo[0], s_dirty_hi[0], bv, bx);
+        uint mbase = ry * 4u;
+        row_meta_u32[mbase + 0u] = s_dirty_lo[0];
+        row_meta_u32[mbase + 1u] = s_dirty_hi[0];
+        row_meta_u32[mbase + 2u] = bv;
+        row_meta_u32[mbase + 3u] = bx;
     }
 
     if (row_best != 0u) {
+        if (tid < 32u) {
+            row_meta_u32[pc.rows * 4u + tid * pc.rows + ry] = s_sub_pk[tid];
+        }
+        if (tid == 0u) {
+            row_meta_u32[pc.rows * 36u + ry] = s_y215_mask;
+        }
         uint h0 = s_hist[tid];
         if (h0 != 0u) {
             atomicAdd(g_hist[tid], h0);

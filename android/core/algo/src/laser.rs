@@ -952,6 +952,18 @@ pub struct LaserDetector {
     gpu_frames: u64,
     gpu_up_sum_ms: f64,
     gpu_disp_sum_ms: f64,
+    gpu_s1_wall_sum_ms: f64,
+    gpu_stg_wall_sum_ms: f64,
+    gpu_stg_hits: u64,
+    gpu_fill_hw_sum_ms: f64,
+    gpu_p1_hw_sum_ms: f64,
+    gpu_rpk_hw_sum_ms: f64,
+    gpu_cred_hw_sum_ms: f64,
+    gpu_csf_hw_sum_ms: f64,
+    gpu_csat_hw_sum_ms: f64,
+    gpu_cpk_hw_sum_ms: f64,
+    gpu_stg_hw_sum_ms: f64,
+    gpu_detect_sum_ms: f64,
     pub stats: LaserStats,
 }
 
@@ -1073,6 +1085,7 @@ impl LaserDetector {
         let strong_thresh_q8: u16 = (p.thresh as u16) << 8;
         let max_plat_r = (halo_r * 2 + 4).max(20);
 
+        let t_detect0 = std::time::Instant::now();
         // ── Full-GPU Vulkan Pipeline (Stage 1: pass1 + row_peaks + col_reduce;
         //    optional Stage 2A: col_peaks + col_sat_apply; Stage 2B: 1D Normal-Steger) ──
         // Zero CPU pixel/scanline/Hessian loops, zero 2.76 MB response readback, and zero Rayon
@@ -1142,43 +1155,46 @@ impl LaserDetector {
                         min_sep,
                         strong_thresh_q8,
                         min_col_v_without_halo,
+                        p.thresh,
+                        p.frac,
+                        p.min_points,
                     ) else {
                         gpu_fail_reason = "run_stage1";
                         break 'gpu_full;
                     };
 
                     let hist = *s1_out.hist;
-                    unpack_gpu_peaks_slice(s1_out.row_peaks_u32, &mut self.row_peaks[y0..y1]);
-
-                    self.col_val.clear();
-                    self.col_val.resize(w, 0);
-                    for sbi in 0..s1_out.n_sub {
-                        let sub_slice = &s1_out.col_max_packed[sbi * w..(sbi + 1) * w];
-                        for (cv, &pk) in self.col_val.iter_mut().zip(sub_slice.iter()) {
-                            let v = (pk >> 16) as u16;
-                            if v > *cv {
-                                *cv = v;
-                            }
-                        }
-                    }
                     let resp_stride_u32 = s1_out.resp_stride_u32;
                     let up_ms = s1_out.upload_ms;
                     let readback_cached = s1_out.readback_cached;
                     let readback_coherent = s1_out.readback_coherent;
+                    let roi_x0 = s1_out.roi_x0;
+                    let roi_x1 = s1_out.roi_x1;
+                    let col_sat_count = s1_out.col_sat_count;
 
                     let peak = (1..256).rev().find(|&i| hist[i] > 0).unwrap_or(0);
                     self.stats.gpu_used = true;
                     self.stats.peak = peak as u8;
                     if (peak as f32) < (p.thresh as f32).max(1.0) {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
                         return false;
                     }
                     let level = (p.thresh as f32).max(p.frac * peak as f32);
                     let above: u32 = hist[(level.floor() as usize + 1).min(256)..].iter().sum();
                     self.stats.above_level = above;
                     if (above as usize) < p.min_points {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
                         return false;
+                    }
+
+                    unpack_gpu_peaks_slice(s1_out.row_peaks_u32, &mut self.row_peaks[y0..y1]);
+
+                    let stride = crate::gpu_laser::PEAKS_STRIDE_U32;
+                    self.col_val.clear();
+                    self.col_val.resize(w, 0);
+                    for x in roi_x0..roi_x1 {
+                        let hdr = s1_out.col_peaks_u32[x * stride];
+                        self.col_val[x] = ((hdr >> 8) & 0xFFFF) as u16;
                     }
 
                     let strong_val_floor = (((level.ceil() as u8).max(p.thresh).max(1)) as u16) << 8;
@@ -1217,7 +1233,7 @@ impl LaserDetector {
                     let min_strong_cols = (tol.min_chain / 3).max(5).min(tol.min_chain);
                     let mut active_col_count = 0usize;
                     if !skip_col_pass {
-                        for x in 0..w {
+                        for x in roi_x0..roi_x1 {
                             let v0 = self.col_val[x];
                             if v0 >= low_peak_val && (v0 >= halo_min || v0 > min_col_v_without_halo) {
                                 active_col_count += 1;
@@ -1225,21 +1241,25 @@ impl LaserDetector {
                         }
                     }
 
+                    let mut undo_col_sat = false;
                     let col_score = 'gpu_col_pass: {
                         if skip_col_pass || active_col_count < tol.min_chain {
                             self.col_pts.clear();
                             self.col_fwhm.clear();
+                            undo_col_sat = col_sat_count > 0
+                                && col_sat_count <= crate::gpu_laser::COL_SAT_CAP as u32;
                             break 'gpu_col_pass 0.0;
                         }
-                        let Some(col_peaks_u32) = gpu.run_col_peaks(strong_val_floor) else {
-                            gpu_fail_reason = "run_col_peaks";
+                        if col_sat_count > crate::gpu_laser::COL_SAT_CAP as u32 {
+                            gpu_fail_reason = "col_sat_overflow";
                             self.stats.gpu_used = false;
                             break 'gpu_full;
-                        };
+                        }
+                        let col_peaks_u32 = s1_out.col_peaks_u32;
                         let strong_floor_u8 = (strong_val_floor >> 8) as u8;
                         let mut post_strong_cols = 0usize;
-                        for x in 0..w {
-                            let hdr = col_peaks_u32[x * crate::gpu_laser::PEAKS_STRIDE_U32];
+                        for x in roi_x0..roi_x1 {
+                            let hdr = col_peaks_u32[x * stride];
                             let pre_v = ((hdr >> 8) & 0xFFFF) as u16;
                             if pre_v >= low_peak_val && (pre_v >= halo_min || pre_v > min_col_v_without_halo) {
                                 let post_u8 = (hdr >> 24) as u8;
@@ -1253,7 +1273,18 @@ impl LaserDetector {
                             self.col_fwhm.clear();
                             break 'gpu_col_pass 0.0;
                         }
-                        unpack_gpu_peaks_slice(col_peaks_u32, &mut self.col_peaks[0..w]);
+                        for lp in &mut self.col_peaks[0..roi_x0] {
+                            lp.clear();
+                        }
+                        if roi_x0 < roi_x1 {
+                            unpack_gpu_peaks_slice(
+                                &col_peaks_u32[roi_x0 * stride..roi_x1 * stride],
+                                &mut self.col_peaks[roi_x0..roi_x1],
+                            );
+                        }
+                        for lp in &mut self.col_peaks[roi_x1..w] {
+                            lp.clear();
+                        }
                         let col_bounds = AxisBounds::from_roi_cols(roi, y1 - y0, w);
                         extract_adaptive_contour(
                             &self.col_peaks[0..w],
@@ -1273,7 +1304,7 @@ impl LaserDetector {
                     let a = col_score > 0.0;
                     match (a, b) {
                         (false, false) => {
-                            self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                            self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
                             return false;
                         }
                         (true, false) => {
@@ -1338,7 +1369,7 @@ impl LaserDetector {
                         }
                     }
                     if self.merged_pts.len() < p.min_points {
-                        self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                        self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
                         return false;
                     }
                     let step = if p.max_points > 0 && self.merged_pts.len() > p.max_points {
@@ -1402,7 +1433,7 @@ impl LaserDetector {
                         self.stats.gpu_used = false;
                         break 'gpu_full;
                     };
-                    if !gpu_ref.run_steger_1d(&uniforms, &mut self.gpu_steger_pts) {
+                    if !gpu_ref.run_steger_1d(&uniforms, &mut self.gpu_steger_pts, undo_col_sat) {
                         gpu_fail_reason = "run_steger_1d";
                         out.clear();
                         self.stats.gpu_used = false;
@@ -1412,7 +1443,7 @@ impl LaserDetector {
                         dst[0] = src.x;
                         dst[1] = src.y;
                     }
-                    self.record_gpu_timing(w, h, roi.area(), up_ms, readback_cached, readback_coherent);
+                    self.record_gpu_timing(w, h, roi.area(), up_ms, t_detect0.elapsed().as_secs_f64() * 1000.0, readback_cached, readback_coherent);
                     return true;
                 }
             }
@@ -2519,6 +2550,7 @@ impl LaserDetector {
         h: usize,
         roi_area: usize,
         up_ms: f32,
+        detect_ms: f64,
         readback_cached: bool,
         readback_coherent: bool,
     ) {
@@ -2527,22 +2559,81 @@ impl LaserDetector {
         self.gpu_frames += 1;
         self.gpu_up_sum_ms += up_ms as f64;
         self.gpu_disp_sum_ms += disp_ms as f64;
-        if self.gpu_frames == 1 || self.gpu_frames % 60 == 0 {
-            let denom = if self.gpu_frames == 1 { 1.0 } else { 60.0 };
+        self.gpu_s1_wall_sum_ms += gpu.last_s1_wall_ms as f64;
+        self.gpu_stg_wall_sum_ms += gpu.last_steger_wall_ms as f64;
+        if gpu.last_steger_ran {
+            self.gpu_stg_hits += 1;
+        }
+        self.gpu_fill_hw_sum_ms += gpu.last_fill_gpu_ms as f64;
+        self.gpu_p1_hw_sum_ms += gpu.last_pass1_gpu_ms as f64;
+        self.gpu_rpk_hw_sum_ms += gpu.last_row_pk_gpu_ms as f64;
+        self.gpu_cred_hw_sum_ms += gpu.last_col_red_gpu_ms as f64;
+        self.gpu_csf_hw_sum_ms += gpu.last_col_sf_gpu_ms as f64;
+        self.gpu_csat_hw_sum_ms += gpu.last_col_sat_gpu_ms as f64;
+        self.gpu_cpk_hw_sum_ms += gpu.last_col_pk_gpu_ms as f64;
+        self.gpu_stg_hw_sum_ms += gpu.last_steger_gpu_ms as f64;
+        self.gpu_detect_sum_ms += detect_ms;
+        const LOG_EVERY: u64 = 30;
+        if self.gpu_frames == 1 || self.gpu_frames % LOG_EVERY == 0 {
+            let denom = if self.gpu_frames == 1 { 1.0 } else { LOG_EVERY as f64 };
+            let up = self.gpu_up_sum_ms / denom;
+            let wall = self.gpu_disp_sum_ms / denom;
+            let s1_w = self.gpu_s1_wall_sum_ms / denom;
+            let stg_w = self.gpu_stg_wall_sum_ms / denom;
+            let fill_hw = self.gpu_fill_hw_sum_ms / denom;
+            let p1_hw = self.gpu_p1_hw_sum_ms / denom;
+            let rpk_hw = self.gpu_rpk_hw_sum_ms / denom;
+            let cred_hw = self.gpu_cred_hw_sum_ms / denom;
+            let csf_hw = self.gpu_csf_hw_sum_ms / denom;
+            let csat_hw = self.gpu_csat_hw_sum_ms / denom;
+            let cpk_hw = self.gpu_cpk_hw_sum_ms / denom;
+            let stg_hw = self.gpu_stg_hw_sum_ms / denom;
+            let hw_sum = fill_hw + p1_hw + rpk_hw + cred_hw + csf_hw + csat_hw + cpk_hw + stg_hw;
+            let det = self.gpu_detect_sum_ms / denom;
+            let cpu_rest = (det - up - wall).max(0.0);
+            let stg_pct = ((self.gpu_stg_hits as f64 / denom) * 100.0).round() as u32;
             log::info!(
-                "GpuLaserFull frames={} dev='{}' {}x{} roi={}px upload={:.2}ms gpuAll={:.2}ms (cached={}, coherent={})",
+                "GpuLaserFull frames={} dev='{}' {}x{} rows={} fullW={} roi={}px up={:.2}ms wallAll={:.2}ms(s1={:.2} stg={:.2}[{}%]) hwAll={:.2}ms(fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}) cpuRest={:.2}ms det={:.2}ms (cached={}, coh={})",
                 self.gpu_frames,
                 gpu.device_name,
                 w,
                 h,
+                gpu.last_rows,
+                gpu.last_full_width_roi,
                 roi_area,
-                self.gpu_up_sum_ms / denom,
-                self.gpu_disp_sum_ms / denom,
+                up,
+                wall,
+                s1_w,
+                stg_w,
+                stg_pct,
+                hw_sum,
+                fill_hw,
+                p1_hw,
+                rpk_hw,
+                cred_hw,
+                csf_hw,
+                csat_hw,
+                cpk_hw,
+                stg_hw,
+                cpu_rest,
+                det,
                 readback_cached,
                 readback_coherent,
             );
             self.gpu_up_sum_ms = 0.0;
             self.gpu_disp_sum_ms = 0.0;
+            self.gpu_s1_wall_sum_ms = 0.0;
+            self.gpu_stg_wall_sum_ms = 0.0;
+            self.gpu_stg_hits = 0;
+            self.gpu_fill_hw_sum_ms = 0.0;
+            self.gpu_p1_hw_sum_ms = 0.0;
+            self.gpu_rpk_hw_sum_ms = 0.0;
+            self.gpu_cred_hw_sum_ms = 0.0;
+            self.gpu_csf_hw_sum_ms = 0.0;
+            self.gpu_csat_hw_sum_ms = 0.0;
+            self.gpu_cpk_hw_sum_ms = 0.0;
+            self.gpu_stg_hw_sum_ms = 0.0;
+            self.gpu_detect_sum_ms = 0.0;
         }
     }
 }
@@ -5302,9 +5393,12 @@ mod tests {
         let gpu_ms = t_g0.elapsed().as_secs_f64() * 100.0;
         let (up_ms, disp_ms) = (up_sum / 10.0, disp_sum / 10.0);
         let post_ms = (gpu_ms - up_ms - disp_ms).max(0.0);
-        eprintln!(
-            "1920x1440 NV21 warm-wood (10-frame avg): CPU={cpu_ms:.2} ms vs GPU={gpu_ms:.2} ms (upload={up_ms:.2}ms, dispatch={disp_ms:.2}ms, cpu_post={post_ms:.2}ms)"
-        );
+        if let Some(g) = bench_gpu.gpu.as_ref() {
+            eprintln!(
+                "1920x1440 NV21 warm-wood (10-frame avg): CPU={cpu_ms:.2} ms vs GPU={gpu_ms:.2} ms (up={up_ms:.2}, disp={disp_ms:.2}[s1={:.2} stg={:.2}], hw: fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}, post={post_ms:.2})",
+                g.last_s1_wall_ms, g.last_steger_wall_ms, g.last_fill_gpu_ms, g.last_pass1_gpu_ms, g.last_row_pk_gpu_ms, g.last_col_red_gpu_ms, g.last_col_sf_gpu_ms, g.last_col_sat_gpu_ms, g.last_col_pk_gpu_ms, g.last_steger_gpu_ms
+            );
+        }
 
         // Also benchmark a cluttered reddish room (forces CPU full-frame Pass 1 across 100% of frame)
         let clutter = TestImage::new(w, h, |x, y| {
@@ -5352,9 +5446,12 @@ mod tests {
         let gpu_c_ms = tg1.elapsed().as_secs_f64() * 100.0;
         let (up_c, disp_c) = (up_c_sum / 10.0, disp_c_sum / 10.0);
         let post_c = (gpu_c_ms - up_c - disp_c).max(0.0);
-        eprintln!(
-            "1920x1440 NV21 cluttered-room (10-frame avg): CPU={cpu_c_ms:.2} ms vs GPU={gpu_c_ms:.2} ms (upload={up_c:.2}ms, dispatch={disp_c:.2}ms, cpu_post={post_c:.2}ms)"
-        );
+        if let Some(g) = bench_gpu.gpu.as_ref() {
+            eprintln!(
+                "1920x1440 NV21 cluttered-room (10-frame avg): CPU={cpu_c_ms:.2} ms vs GPU={gpu_c_ms:.2} ms (up={up_c:.2}, disp={disp_c:.2}[s1={:.2} stg={:.2}], hw: fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}, post={post_c:.2})",
+                g.last_s1_wall_ms, g.last_steger_wall_ms, g.last_fill_gpu_ms, g.last_pass1_gpu_ms, g.last_row_pk_gpu_ms, g.last_col_red_gpu_ms, g.last_col_sf_gpu_ms, g.last_col_sat_gpu_ms, g.last_col_pk_gpu_ms, g.last_steger_gpu_ms
+            );
+        }
 
         // 8. Worst-case Fold5 scenario: cluttered reddish room with NO laser at roi=100%
         // (forces BOTH row peak search AND full-frame column peak search across all 1920 cols!).
@@ -5394,9 +5491,12 @@ mod tests {
         let gpu_nl_ms = tg2.elapsed().as_secs_f64() * 100.0;
         let (up_nl, disp_nl) = (up_nl_sum / 10.0, disp_nl_sum / 10.0);
         let post_nl = (gpu_nl_ms - up_nl - disp_nl).max(0.0);
-        eprintln!(
-            "1920x1440 NV21 cluttered-NO-laser roi=100% (10-frame avg): CPU={cpu_nl_ms:.2} ms vs GPU={gpu_nl_ms:.2} ms (upload={up_nl:.2}ms, dispatch={disp_nl:.2}ms, cpu_post={post_nl:.2}ms)"
-        );
+        if let Some(g) = bench_gpu.gpu.as_ref() {
+            eprintln!(
+                "1920x1440 NV21 cluttered-NO-laser roi=100% (10-frame avg): CPU={cpu_nl_ms:.2} ms vs GPU={gpu_nl_ms:.2} ms (up={up_nl:.2}, disp={disp_nl:.2}[s1={:.2} stg={:.2}], hw: fill={:.2} p1={:.2} rowPk={:.2} colRed={:.2} colSF={:.2} colSA={:.2} colPk={:.2} stg={:.2}, post={post_nl:.2})",
+                g.last_s1_wall_ms, g.last_steger_wall_ms, g.last_fill_gpu_ms, g.last_pass1_gpu_ms, g.last_row_pk_gpu_ms, g.last_col_red_gpu_ms, g.last_col_sf_gpu_ms, g.last_col_sat_gpu_ms, g.last_col_pk_gpu_ms, g.last_steger_gpu_ms
+            );
+        }
 
         // 9. Stale-buffer guard: full-frame red clutter followed immediately by narrow tilted ROI
         // whose stripe sits right next to the ROI border (must NEVER read stale prior-frame bytes).

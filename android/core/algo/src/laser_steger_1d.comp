@@ -57,11 +57,7 @@ uint load_resp_px(int x, int y) {
         return 0u;
     }
     uint ry = uint(y - int(st_y0));
-    uvec4 m = row_meta[ry];
     uint ux = uint(x);
-    if (m.z == 0u || ux < m.x || ux >= m.y) {
-        return 0u;
-    }
     uint word = resp_u32[ry * st_resp_stride_u32 + (ux >> 1)];
     return (word >> ((ux & 1u) << 4)) & 0xFFFFu;
 }

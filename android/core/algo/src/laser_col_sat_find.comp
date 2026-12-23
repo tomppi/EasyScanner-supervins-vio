@@ -1,0 +1,303 @@
+#version 450
+
+// Bit-exact Vulkan Compute Pass 2b (Column-Axis Halo Sat-Fill Discovery + Column Summary).
+// Runs BEFORE `laser_col_sat_apply` and `laser_col_peaks` with ZERO per-thread private arrays:
+//   - Streams merged halo windows `(cur_a, cur_b)` directly inside the band reduction loop
+//     (eliminating `b_pk[32]`, `win_a[32]`, `win_b[32]`, `pend_pk[64]`, and `g_sat_*[48]`).
+//   - Records `(old_r << 16) | yv_q8` in `peaks_u32[col_sat_off..]` so `col_sat_apply` can apply
+//     updates into VRAM `resp_u32` + `col_stats` before `col_peaks`, AND optionally undo them
+//     before `steger_1d` if CPU decides `should_skip_col_pass == true`.
+//   - Writes a 6-word column summary into `peaks_u32[col_peaks_off + x*32 + 0..5]` (or finalizes
+//     inactive columns with `peaks_u32[out_base + 1] = 0u` so `col_peaks` skips them in 1 load).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint w;
+    uint h;
+    uint cw;
+    uint ch;
+    uint y0;
+    uint rows;
+    uint cy_lo;
+    uint y_stride_u32;
+    uint uv_stride_u32;
+    uint resp_stride_u32;
+    uint uv_swap;       // bit 0 = NV21 swap, bit 1 = full_width_roi
+    uint is_red;
+    uint min_sat;
+    uint red_cut4;
+    uint grn_v_cut4;
+    uint grn_s_cut4;
+    uint n_bands;
+    uint band_rows;
+    uint win;
+    uint halo_r;
+    uint halo_min;
+    uint max_plat_r;
+    uint low_peak_val;
+    float low_min_mass;
+    uint min_sep;
+    uint strong_thresh;
+    uint col_peaks_off_u32;
+    uint col_sat_off_u32;
+    uint col_sat_cap;
+    uint min_col_v_without_halo;
+    uint sub_per_band;
+    uint sub_rows;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 6) readonly buffer ColStatsBuf { uint col_stats[]; };
+layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
+
+uint load_y_full(uint yy, uint x) {
+    uint ry = yy - pc.y0;
+    uint word = y_u32[ry * pc.y_stride_u32 + (x >> 2)];
+    return (word >> ((x & 3u) << 3)) & 0xFFu;
+}
+
+uint load_resp_base(uint yy, uint x) {
+    uint ry = yy - pc.y0;
+    uint word = resp_u32[ry * pc.resp_stride_u32 + (x >> 1)];
+    return (word >> ((x & 1u) << 4)) & 0xFFFFu;
+}
+
+uvec2 load_uv(uint rcy, uint cx) {
+    uint widx = cx >> 1;
+    uint shift = (cx & 1u) << 4;
+    uint p = (uv_u32[rcy * pc.uv_stride_u32 + widx] >> shift) & 0xFFFFu;
+    uint b0 = p & 0xFFu;
+    uint b1 = (p >> 8) & 0xFFu;
+    return ((pc.uv_swap & 1u) == 0u) ? uvec2(b0, b1) : uvec2(b1, b0);
+}
+
+int dom_at_full(uint yy, uint x, uint yv_u8) {
+    uint cx = min(x >> 1, pc.cw - 1u);
+    uint cy = min(yy >> 1, pc.ch - 1u);
+    uvec2 uv = load_uv(cy - pc.cy_lo, cx);
+    int cb = int(uv.x) * 16 - 2048;
+    int cr = int(uv.y) * 16 - 2048;
+    int yv = int(yv_u8);
+    if (pc.is_red == 0u) {
+        int ag = -((88 * cb + 183 * cr + 2048) >> 12);
+        return clamp(yv + ag, 0, 255);
+    } else {
+        int ar = (359 * cr + 2048) >> 12;
+        return clamp(yv + ar, 0, 255);
+    }
+}
+
+void scan_sat_window(
+    uint x,
+    uint scan_a,
+    uint scan_b,
+    uint max_core,
+    inout uint col_ylo,
+    inout uint col_yhi,
+    inout uint sat_best_v,
+    inout uint sat_best_row,
+    inout uint active_lo,
+    inout uint active_hi
+) {
+    bool has_halo = false;
+    uint last_halo = 0u;
+    for (uint yy = scan_a; yy < scan_b; ++yy) {
+        uint rv = load_resp_base(yy, x);
+        uint xy = load_y_full(yy, x);
+        if (rv >= pc.halo_min && !(xy >= 245u && rv < 17920u)) {
+            if (has_halo && yy > last_halo + 1u && (yy - last_halo) <= (max_core + 1u)) {
+                for (uint fy = last_halo + 1u; fy < yy; ++fy) {
+                    uint yv = load_y_full(fy, x);
+                    if (yv < 215u) {
+                        continue;
+                    }
+                    uint yv_q8 = yv << 8;
+                    uint cur_r = load_resp_base(fy, x);
+                    if (cur_r >= yv_q8) {
+                        continue;
+                    }
+                    if (dom_at_full(fy, x, yv) >= 240) {
+                        uint slot = atomicAdd(peaks_u32[pc.col_sat_off_u32], 1u);
+                        if (slot < pc.col_sat_cap) {
+                            uint off = pc.col_sat_off_u32 + 1u + slot * 2u;
+                            peaks_u32[off + 0u] = (fy << 16) | (x & 0xFFFFu);
+                            peaks_u32[off + 1u] = (cur_r << 16) | (yv_q8 & 0xFFFFu);
+                        }
+                        col_ylo = min(col_ylo, fy);
+                        col_yhi = max(col_yhi, fy + 1u);
+                        if (yv_q8 > sat_best_v) {
+                            sat_best_v = yv_q8;
+                            sat_best_row = fy;
+                        }
+                        if (yv_q8 >= pc.low_peak_val) {
+                            uint fry = fy - pc.y0;
+                            uint fbi = min(fry / pc.band_rows, pc.n_bands - 1u);
+                            uint frem = fry - fbi * pc.band_rows;
+                            uint fsi = min(frem / pc.sub_rows, pc.sub_per_band - 1u);
+                            uint fsbi = fbi * pc.sub_per_band + fsi;
+                            if (fsbi < 32u) {
+                                active_lo |= (1u << fsbi);
+                            } else {
+                                active_hi |= (1u << (fsbi - 32u));
+                            }
+                        }
+                    }
+                }
+            }
+            has_halo = true;
+            last_halo = yy;
+        } else if (rv < pc.low_peak_val && xy < 165u) {
+            has_halo = false;
+        }
+    }
+}
+
+uint subband_of(uint yy) {
+    uint ry = yy - pc.y0;
+    uint bi = min(ry / pc.band_rows, pc.n_bands - 1u);
+    uint rem = ry - bi * pc.band_rows;
+    uint si = min(rem / pc.sub_rows, pc.sub_per_band - 1u);
+    return bi * pc.sub_per_band + si;
+}
+
+bool window_has_y215(uint scan_a, uint scan_b, uint y215_lo, uint y215_hi) {
+    if (scan_b <= scan_a) {
+        return false;
+    }
+    uint s0 = subband_of(scan_a);
+    uint s1 = subband_of(scan_b - 1u);
+    uint lo_mask = 0u;
+    if (s0 < 32u) {
+        uint e = min(s1, 31u);
+        uint d = e - s0;
+        lo_mask = (d >= 31u) ? 0xFFFFFFFFu : (((2u << d) - 1u) << s0);
+    }
+    uint hi_mask = 0u;
+    if (s1 >= 32u) {
+        uint b = (s0 > 32u) ? (s0 - 32u) : 0u;
+        uint e = min(s1 - 32u, 31u);
+        uint d = e - b;
+        hi_mask = (d >= 31u) ? 0xFFFFFFFFu : (((2u << d) - 1u) << b);
+    }
+    return ((y215_lo & lo_mask) | (y215_hi & hi_mask)) != 0u;
+}
+
+void main() {
+    if (g_hist[263] == 0u) {
+        return;
+    }
+    uint roi_x0 = g_hist[259];
+    uint roi_x1 = g_hist[260];
+    uint x = roi_x0 + gl_GlobalInvocationID.x;
+    if (x >= roi_x1) {
+        return;
+    }
+
+    uint out_base = pc.col_peaks_off_u32 + x * 32u;
+    uint y0 = pc.y0;
+    uint y1 = pc.y0 + pc.rows;
+    uint nb = min(pc.n_bands, 32u);
+    uint n_sub = nb * pc.sub_per_band;
+    uint n_col = n_sub * pc.w;
+
+    uint pre_pk = 0u;
+    uint col_ylo = pc.h;
+    uint col_yhi = 0u;
+    uint active_lo = 0u;
+    uint active_hi = 0u;
+    uint y215_lo = 0u;
+    uint y215_hi = 0u;
+
+    for (uint sbi = 0u; sbi < n_sub; ++sbi) {
+        uint idx = sbi * pc.w + x;
+        uint pk = col_stats[idx];
+        uint raw_yhi = col_stats[2u * n_col + idx];
+        if ((raw_yhi & 0x80000000u) != 0u) {
+            if (sbi < 32u) {
+                y215_lo |= (1u << sbi);
+            } else {
+                y215_hi |= (1u << (sbi - 32u));
+            }
+        }
+        if (pk != 0u) {
+            pre_pk = max(pre_pk, pk);
+            col_ylo = min(col_ylo, col_stats[n_col + idx]);
+            col_yhi = max(col_yhi, raw_yhi & 0xFFFFu);
+            if ((pk >> 16) >= pc.low_peak_val) {
+                if (sbi < 32u) {
+                    active_lo |= (1u << sbi);
+                } else {
+                    active_hi |= (1u << (sbi - 32u));
+                }
+            }
+        }
+    }
+
+    uint pre_sat_col_val = pre_pk >> 16;
+    uint col_val = pre_sat_col_val;
+    uint col_row = (pre_sat_col_val > 0u) ? (0xFFFFu - (pre_pk & 0xFFFFu)) : 0u;
+
+    // Exact early exit: if no pixel in the column has `y >= 215` (precomputed in 2D parallel by
+    // `laser_col_reduce`) OR the column never reaches `halo_min`, Pass 2b can emit 0 pixels!
+    if (pre_sat_col_val >= pc.halo_min && (y215_lo | y215_hi) != 0u) {
+        uint max_core = pc.halo_r * 2u;
+        uint rad = max_core + pc.win;
+        bool have_win = false;
+        uint cur_a = 0u;
+        uint cur_b = 0u;
+        uint sat_best_v = 0u;
+        uint sat_best_row = 0u;
+
+        for (uint bi = 0u; bi < nb; ++bi) {
+            uint bp = 0u;
+            uint s0 = bi * pc.sub_per_band;
+            uint s1 = s0 + pc.sub_per_band;
+            for (uint sbi = s0; sbi < s1; ++sbi) {
+                bp = max(bp, col_stats[sbi * pc.w + x]);
+            }
+            if ((bp >> 16) >= pc.halo_min) {
+                uint r = 0xFFFFu - (bp & 0xFFFFu);
+                uint scan_a = max((r > rad) ? (r - rad) : 0u, y0);
+                uint scan_b = min(r + rad + 1u, y1);
+                if (!have_win) {
+                    cur_a = scan_a;
+                    cur_b = scan_b;
+                    have_win = true;
+                } else if (scan_a <= cur_b) {
+                    cur_b = max(cur_b, scan_b);
+                } else {
+                    if (window_has_y215(cur_a, cur_b, y215_lo, y215_hi)) {
+                        scan_sat_window(x, cur_a, cur_b, max_core, col_ylo, col_yhi, sat_best_v, sat_best_row, active_lo, active_hi);
+                    }
+                    cur_a = scan_a;
+                    cur_b = scan_b;
+                }
+            }
+        }
+        if (have_win && window_has_y215(cur_a, cur_b, y215_lo, y215_hi)) {
+            scan_sat_window(x, cur_a, cur_b, max_core, col_ylo, col_yhi, sat_best_v, sat_best_row, active_lo, active_hi);
+        }
+        if (sat_best_v > col_val) {
+            col_val = sat_best_v;
+            col_row = sat_best_row;
+        }
+    }
+
+    if (col_val < pc.low_peak_val || (col_val < pc.halo_min && col_val <= pc.min_col_v_without_halo)) {
+        uint post_u8 = min(col_val >> 8, 255u);
+        peaks_u32[out_base + 0u] = (post_u8 << 24) | ((pre_sat_col_val & 0xFFFFu) << 8);
+        peaks_u32[out_base + 1u] = 0u;
+        return;
+    }
+
+    peaks_u32[out_base + 0u] = pre_sat_col_val;
+    peaks_u32[out_base + 1u] = col_val;
+    peaks_u32[out_base + 2u] = col_row;
+    peaks_u32[out_base + 3u] = (col_ylo << 16) | (col_yhi & 0xFFFFu);
+    peaks_u32[out_base + 4u] = active_lo;
+    peaks_u32[out_base + 5u] = active_hi;
+}
