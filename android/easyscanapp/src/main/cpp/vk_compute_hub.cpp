@@ -441,7 +441,16 @@ struct ImageChunk {
 }  // namespace
 
 struct VkComputeHub::Impl {
+  // Primary lane mutex: guards one-time Vulkan init, VIO stereo/mono pyramids, MNN64/128, and ZNCC.
   std::timed_mutex mtx;
+  // Dedicated laser compute lane mutex: completely decouples UW epipolar gate, Wide narrow-ridge
+  // filter, and cached Wide YUV band borrowing from buildVioPyramids (which holds mtx across GPU
+  // work + CPU NEON Scharr unpacking for 8-16 ms). Lock order when both are held (~VkComputeHub):
+  // mtx first, then laser_mtx.
+  std::timed_mutex laser_mtx;
+  // Serializes ONLY vkQueueSubmit (~15 us) when the physical device exposes a single compute queue
+  // (share_queue == true); never held across vkWaitForFences.
+  std::mutex queue_mtx;
   std::atomic<uint32_t> vio_pyr_waiters{0};
   std::atomic<int64_t> last_vio_pyr_ns{0};
 
@@ -467,6 +476,8 @@ struct VkComputeHub::Impl {
   VkPhysicalDevice phys = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
+  VkQueue laser_queue = VK_NULL_HANDLE;
+  bool share_queue = true;
   uint32_t q_family = 0;
 
   VkPhysicalDeviceMemoryProperties mem_props{};
@@ -478,6 +489,9 @@ struct VkComputeHub::Impl {
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
+  VkCommandPool laser_cmd_pool = VK_NULL_HANDLE;
+  VkCommandBuffer laser_cmd_buf = VK_NULL_HANDLE;
+  VkFence laser_fence = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
 
   // MNN64 compute pipeline (4 storage buffers)
@@ -555,7 +569,7 @@ struct VkComputeHub::Impl {
   GpuBuf buf_stereo_stage;
   GpuBuf buf_bilat_q8;
   GpuBuf buf_stereo_pyr;
-  uint64_t next_res_gen = 1u;
+  std::atomic<uint64_t> next_res_gen{1u};
   uint64_t bound_bilat_img_gen[2] = {0u, 0u};
   uint64_t bound_bilat_pyr_gen[2] = {0u, 0u};
   uint64_t bound_bilat_q8_gen[2] = {0u, 0u};
@@ -717,7 +731,7 @@ struct VkComputeHub::Impl {
     }
     b.capacity = alloc_sz;
     b.coherent = coherent;
-    b.gen = next_res_gen++;
+    b.gen = next_res_gen.fetch_add(1u, std::memory_order_relaxed);
     return true;
   }
 
@@ -918,7 +932,7 @@ struct VkComputeHub::Impl {
 
     out.width = w;
     out.height = h;
-    out.gen = next_res_gen++;
+    out.gen = next_res_gen.fetch_add(1u, std::memory_order_relaxed);
     return true;
   }
 
@@ -964,6 +978,13 @@ struct VkComputeHub::Impl {
     scharr_thread.join();
   }
 
+  void ensureInitialized() {
+    if (!init_done.load(std::memory_order_acquire)) {
+      std::lock_guard<std::timed_mutex> init_lk(mtx);
+      ensureInitializedLocked();
+    }
+  }
+
   bool beginCmd() {
     if (vkResetCommandBuffer(cmd_buf, 0) != VK_SUCCESS) return false;
     auto bi = vkInit<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -977,6 +998,10 @@ struct VkComputeHub::Impl {
     auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_buf;
+    if (share_queue) {
+      std::lock_guard<std::mutex> qlk(queue_mtx);
+      return vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
+    }
     return vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
   }
 
@@ -986,6 +1011,30 @@ struct VkComputeHub::Impl {
 
   bool submitAndWait() {
     return submitAsync() && waitFence();
+  }
+
+  bool beginLaserCmd() {
+    if (vkResetCommandBuffer(laser_cmd_buf, 0) != VK_SUCCESS) return false;
+    auto bi = vkInit<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    return vkBeginCommandBuffer(laser_cmd_buf, &bi) == VK_SUCCESS;
+  }
+
+  bool submitLaserAndWait() {
+    if (vkEndCommandBuffer(laser_cmd_buf) != VK_SUCCESS) return false;
+    if (vkResetFences(device, 1, &laser_fence) != VK_SUCCESS) return false;
+    auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &laser_cmd_buf;
+    VkResult sr = VK_SUCCESS;
+    if (share_queue) {
+      std::lock_guard<std::mutex> qlk(queue_mtx);
+      sr = vkQueueSubmit(laser_queue, 1, &si, laser_fence);
+    } else {
+      sr = vkQueueSubmit(laser_queue, 1, &si, laser_fence);
+    }
+    if (sr != VK_SUCCESS) return false;
+    return vkWaitForFences(device, 1, &laser_fence, VK_TRUE, kFenceTimeoutNs) == VK_SUCCESS;
   }
 
   bool createComputePipeline(
@@ -1135,6 +1184,7 @@ struct VkComputeHub::Impl {
     // Pick best Vulkan 1.1+ physical device with a compute queue.
     int best_score = -1;
     uint32_t best_qf = 0;
+    uint32_t best_qf_count = 1u;
     for (VkPhysicalDevice cand : devs) {
       VkPhysicalDeviceProperties p{};
       vkGetPhysicalDeviceProperties(cand, &p);
@@ -1165,6 +1215,7 @@ struct VkComputeHub::Impl {
         best_score = score;
         phys = cand;
         best_qf = chosen_qf;
+        best_qf_count = std::max<uint32_t>(1u, qfs[chosen_qf].queueCount);
       }
     }
 
@@ -1268,11 +1319,12 @@ struct VkComputeHub::Impl {
     auto en_feat_fp16 = vkInit<VkPhysicalDeviceShaderFloat16Int8FeaturesKHR>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR);
 
-    const float prio = 1.0f;
+    const uint32_t want_queues = (best_qf_count >= 2u) ? 2u : 1u;
+    const float prios[2] = {1.0f, 1.0f};
     auto qci = vkInit<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qci.queueFamilyIndex = q_family;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
+    qci.queueCount = want_queues;
+    qci.pQueuePriorities = prios;
 
     auto dci = vkInit<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     dci.queueCreateInfoCount = 1;
@@ -1297,6 +1349,13 @@ struct VkComputeHub::Impl {
       return;
     }
     vkGetDeviceQueue(device, q_family, 0, &queue);
+    if (want_queues >= 2u) {
+      vkGetDeviceQueue(device, q_family, 1, &laser_queue);
+      share_queue = false;
+    } else {
+      laser_queue = queue;
+      share_queue = true;
+    }
 
     auto pcci = vkInit<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
     if (vkCreatePipelineCache(device, &pcci, nullptr, &pipe_cache) != VK_SUCCESS) {
@@ -1322,6 +1381,29 @@ struct VkComputeHub::Impl {
 
     auto fci = vkInit<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
     if (vkCreateFence(device, &fci, nullptr, &fence) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
+    auto lcpci = vkInit<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    lcpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    lcpci.queueFamilyIndex = q_family;
+    if (vkCreateCommandPool(device, &lcpci, nullptr, &laser_cmd_pool) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
+    auto lcbai = vkInit<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+    lcbai.commandPool = laser_cmd_pool;
+    lcbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    lcbai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device, &lcbai, &laser_cmd_buf) != VK_SUCCESS) {
+      destroyLocked(false);
+      return;
+    }
+
+    auto lfci = vkInit<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+    if (vkCreateFence(device, &lfci, nullptr, &laser_fence) != VK_SUCCESS) {
       destroyLocked(false);
       return;
     }
@@ -1440,11 +1522,13 @@ struct VkComputeHub::Impl {
     }
 
     init_done.store(true, std::memory_order_release);
-    VKHUB_LOGI("Initialized on %s (API %u.%u, sg=%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d)",
+    VKHUB_LOGI("Initialized on %s (API %u.%u, sg=%u, queues=%u/%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d)",
                device_name.c_str(),
                VK_VERSION_MAJOR(props2.properties.apiVersion),
                VK_VERSION_MINOR(props2.properties.apiVersion),
                subgroup_size,
+               share_queue ? 1u : 2u,
+               best_qf_count,
                unsigned(limits.maxStorageBufferRange / (1024u * 1024u)),
                limits.maxImageArrayLayers,
                int(mnn64_ready),
@@ -1551,8 +1635,12 @@ struct VkComputeHub::Impl {
 
       if (pipe_cache) { vkDestroyPipelineCache(device, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
       if (desc_pool) { vkDestroyDescriptorPool(device, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
+      if (laser_fence) { vkDestroyFence(device, laser_fence, nullptr); laser_fence = VK_NULL_HANDLE; }
+      if (laser_cmd_pool) { vkDestroyCommandPool(device, laser_cmd_pool, nullptr); laser_cmd_pool = VK_NULL_HANDLE; }
+      laser_cmd_buf = VK_NULL_HANDLE;
       if (fence) { vkDestroyFence(device, fence, nullptr); fence = VK_NULL_HANDLE; }
       if (cmd_pool) { vkDestroyCommandPool(device, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
+      cmd_buf = VK_NULL_HANDLE;
 
       vkDestroyDevice(device, nullptr);
       device = VK_NULL_HANDLE;
@@ -1563,6 +1651,8 @@ struct VkComputeHub::Impl {
     }
     phys = VK_NULL_HANDLE;
     queue = VK_NULL_HANDLE;
+    laser_queue = VK_NULL_HANDLE;
+    share_queue = true;
   }
 
   bool uploadBuckets(
@@ -1834,7 +1924,7 @@ VkComputeHub::~VkComputeHub() {
   if (impl_) {
     impl_->stopScharrWorker();
     {
-      std::lock_guard<std::timed_mutex> lock(impl_->mtx);
+      std::scoped_lock lock(impl_->mtx, impl_->laser_mtx);
       impl_->destroyLocked(true);
     }
     delete impl_;
@@ -1848,16 +1938,12 @@ VkComputeHub& VkComputeHub::instance() {
 }
 
 bool VkComputeHub::isAvailable() {
-  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
-  impl_->ensureInitializedLocked();
+  impl_->ensureInitialized();
   return impl_->mnn64_ready || impl_->mnn128_ready || impl_->zncc_ready || impl_->stereo_ready;
 }
 
 bool VkComputeHub::isStereoAvailable() {
-  if (!impl_->init_done.load(std::memory_order_acquire)) {
-    std::lock_guard<std::timed_mutex> lock(impl_->mtx);
-    impl_->ensureInitializedLocked();
-  }
+  impl_->ensureInitialized();
   return impl_->stereo_ready;
 }
 
@@ -3219,8 +3305,7 @@ bool VkComputeHub::alignZnccBatch(
 }
 
 bool VkComputeHub::isLaserGateAvailable() {
-  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
-  impl_->ensureInitializedLocked();
+  impl_->ensureInitialized();
   return impl_->uw_gate_ready || impl_->laser_ridge_ready;
 }
 
@@ -3232,23 +3317,29 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   if (jobs.empty() || !fillYuv || cfg.uwYLen <= 0 || cfg.uwULen <= 0 || cfg.uwVLen <= 0) {
     return false;
   }
-  // Yield briefly if a 60 Hz VIO pyramid build is waiting on the GPU mutex.
-  for (int spin = 0; spin < 4 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
-    std::this_thread::sleep_for(std::chrono::microseconds(150));
-  }
-  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
-  if (!lock.owns_lock()) {
-    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: VkComputeHub::mtx timed out after 8ms (pts=%zu)", jobs.size());
+  impl_->ensureInitialized();
+  if (!impl_->uw_gate_ready) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: Vulkan uw_plane_gate pipeline not ready");
     return false;
   }
-  impl_->ensureInitializedLocked();
+  // Dedicated laser lane lock + command pool/buffer/fence: runs concurrently with buildVioPyramids
+  // without ever contending on impl_->mtx.
+  std::unique_lock<std::timed_mutex> lock(impl_->laser_mtx, std::chrono::milliseconds(25));
+  if (!lock.owns_lock()) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: VkComputeHub::laser_mtx timed out after 25ms (pts=%zu)", jobs.size());
+    return false;
+  }
   if (!impl_->uw_gate_ready) {
     VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: Vulkan uw_plane_gate pipeline not ready");
     return false;
   }
 
   const uint32_t rawCount = static_cast<uint32_t>(jobs.size());
-  if (rawCount > impl_->limits.maxComputeWorkGroupCount[0]) return false;
+  if (rawCount > impl_->limits.maxComputeWorkGroupCount[0]) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: rawCount=%u exceeds maxComputeWorkGroupCount[0]=%u",
+               rawCount, impl_->limits.maxComputeWorkGroupCount[0]);
+    return false;
+  }
 
   const size_t yBytes = (static_cast<size_t>(cfg.uwYLen) + 3u) & ~size_t(3u);
   const size_t uBytes = (static_cast<size_t>(cfg.uwULen) + 3u) & ~size_t(3u);
@@ -3266,6 +3357,8 @@ bool VkComputeHub::runUwPlaneGatePhase1(
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
       !impl_->ensureBuf(impl_->buf_uw_res, std::max<size_t>(256u, resBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: ensureBuf failed (pts=%u y=%zu u=%zu v=%zu)",
+               rawCount, yBytes, uBytes, vBytes);
     return false;
   }
 
@@ -3314,10 +3407,13 @@ bool VkComputeHub::runUwPlaneGatePhase1(
     vkUpdateDescriptorSets(impl_->device, 5u, writes, 0, nullptr);
   }
 
-  if (!impl_->beginCmd()) return false;
+  if (!impl_->beginLaserCmd()) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: beginLaserCmd failed");
+    return false;
+  }
   const int64_t t_gpu0 = Impl::steadyNowNs();
-  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pipe);
-  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pl,
+  vkCmdBindPipeline(impl_->laser_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pipe);
+  vkCmdBindDescriptorSets(impl_->laser_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->uw_gate_pl,
                           0, 1, &impl_->uw_gate_ds, 0, nullptr);
 
   const UwPlaneGatePush pc{
@@ -3344,17 +3440,20 @@ bool VkComputeHub::runUwPlaneGatePhase1(
       cfg.uwScale,
       0u,
   };
-  vkCmdPushConstants(impl_->cmd_buf, impl_->uw_gate_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+  vkCmdPushConstants(impl_->laser_cmd_buf, impl_->uw_gate_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                      0, sizeof(pc), &pc);
-  vkCmdDispatch(impl_->cmd_buf, rawCount, 1u, 1u);
+  vkCmdDispatch(impl_->laser_cmd_buf, rawCount, 1u, 1u);
 
   auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+  vkCmdPipelineBarrier(impl_->laser_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 
-  if (!impl_->submitAndWait()) return false;
+  if (!impl_->submitLaserAndWait()) {
+    VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: submitLaserAndWait failed (pts=%u)", rawCount);
+    return false;
+  }
   impl_->invalidateBuf(impl_->buf_uw_res);
 
   out_results.resize(rawCount);
@@ -3382,15 +3481,16 @@ bool VkComputeHub::classifyLaserRidgePoints(
   if (pts.empty() || !fillYuv || cfg.yBandLen <= 0 || cfg.uvBandLen <= 0) {
     return false;
   }
-  for (int spin = 0; spin < 4 && impl_->vio_pyr_waiters.load(std::memory_order_relaxed) > 0u; ++spin) {
-    std::this_thread::sleep_for(std::chrono::microseconds(150));
-  }
-  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(8));
-  if (!lock.owns_lock()) {
-    VKHUB_LOGE("classifyLaserRidgePoints FAILED: VkComputeHub::mtx timed out after 8ms (pts=%zu)", pts.size());
+  impl_->ensureInitialized();
+  if (!impl_->laser_ridge_ready) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: Vulkan laser_ridge_filter pipeline not ready");
     return false;
   }
-  impl_->ensureInitializedLocked();
+  std::unique_lock<std::timed_mutex> lock(impl_->laser_mtx, std::chrono::milliseconds(25));
+  if (!lock.owns_lock()) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: VkComputeHub::laser_mtx timed out after 25ms (pts=%zu)", pts.size());
+    return false;
+  }
   if (!impl_->laser_ridge_ready) {
     VKHUB_LOGE("classifyLaserRidgePoints FAILED: Vulkan laser_ridge_filter pipeline not ready");
     return false;
@@ -3415,6 +3515,8 @@ bool VkComputeHub::classifyLaserRidgePoints(
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
       !impl_->ensureBuf(impl_->buf_ridge_codes, std::max<size_t>(256u, codeBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: ensureBuf failed (pts=%u y=%zu uv=%zu)",
+               count, yBytes, uvBytes);
     return false;
   }
 
@@ -3474,10 +3576,13 @@ bool VkComputeHub::classifyLaserRidgePoints(
     vkUpdateDescriptorSets(impl_->device, 5u, writes, 0, nullptr);
   }
 
-  if (!impl_->beginCmd()) return false;
+  if (!impl_->beginLaserCmd()) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: beginLaserCmd failed");
+    return false;
+  }
   const int64_t t_gpu0 = Impl::steadyNowNs();
-  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pipe);
-  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pl,
+  vkCmdBindPipeline(impl_->laser_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pipe);
+  vkCmdBindDescriptorSets(impl_->laser_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->laser_ridge_pl,
                           0, 1, &impl_->laser_ridge_ds, 0, nullptr);
 
   const LaserRidgePush pc{
@@ -3498,18 +3603,21 @@ bool VkComputeHub::classifyLaserRidgePoints(
       cfg.mode,
       0u,
   };
-  vkCmdPushConstants(impl_->cmd_buf, impl_->laser_ridge_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+  vkCmdPushConstants(impl_->laser_cmd_buf, impl_->laser_ridge_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                      0, sizeof(pc), &pc);
   const uint32_t wgX = (count + 63u) / 64u;
-  vkCmdDispatch(impl_->cmd_buf, wgX, 1u, 1u);
+  vkCmdDispatch(impl_->laser_cmd_buf, wgX, 1u, 1u);
 
   auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+  vkCmdPipelineBarrier(impl_->laser_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 
-  if (!impl_->submitAndWait()) return false;
+  if (!impl_->submitLaserAndWait()) {
+    VKHUB_LOGE("classifyLaserRidgePoints FAILED: submitLaserAndWait failed (pts=%u)", count);
+    return false;
+  }
   impl_->invalidateBuf(impl_->buf_ridge_codes);
 
   const auto* src_codes = static_cast<const int32_t*>(impl_->buf_ridge_codes.mapped);
@@ -3542,7 +3650,7 @@ bool VkComputeHub::tryBorrowCachedWideYuvBand(
     int needYRowHi,
     CachedWideYuvBand& out_band) {
   if (!srcYPtr) return false;
-  std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(1));
+  std::unique_lock<std::timed_mutex> lock(impl_->laser_mtx, std::chrono::milliseconds(5));
   if (!lock.owns_lock()) return false;
   if (!impl_->cached_wide_valid || impl_->cached_wide_src_y != srcYPtr) return false;
   const auto& b = impl_->cached_wide_band;

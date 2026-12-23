@@ -7,19 +7,29 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Best-effort root (`su`) Qualcomm Adreno KGSL GPU max-clock locker.
+ * Best-effort root (`su`) Qualcomm Adreno KGSL GPU min-clock locker.
  *
  * On rooted Snapdragon devices (e.g., Galaxy Z Fold5 / Adreno 740 @ 730 MHz), Qualcomm's
- * `msm-adreno-tz` governor drops `gpuclk` to 220 MHz between short 1.5 ms Vulkan laser dispatches,
- * stretching `GpuLaser4Stage` from ~1.5 ms to 15–22 ms. Locking `min_clock_mhz = max_clock_mhz`,
- * `default_pwrlevel = 0`, and `force_{clk,bus,rail}_on = 1` while the scanner is in the foreground
- * keeps GPU dispatch at ~1.5 ms, and [release] cleanly restores the original floor on pause/exit.
+ * `msm-adreno-tz` governor drops `gpuclk` to 220 MHz between short Vulkan laser/VIO dispatches,
+ * adding DVFS ramp latency. Raising `min_clock_mhz = max_clock_mhz` (730 MHz) and
+ * `default_pwrlevel = 0` while keeping `force_{clk,bus,rail}_on = 0` and stock `idle_timer` keeps
+ * active GPU dispatches at 730 MHz while still allowing hardware clock/bus/rail gating between
+ * frames. [release] cleanly restores the original floor on pause/exit.
  *
  * Silently no-ops on non-rooted or non-KGSL devices without blocking the UI thread.
  */
-class RootGpuClockLocker(
+class RootGpuClockLocker internal constructor(
     private val onStateChanged: (Snapshot) -> Unit = {},
+    private val suFinder: () -> String? = ::findSuBinary,
+    private val suRunner: (suBin: String, script: String, timeoutMs: Long) -> Pair<Int, String> = ::runSuScriptProcess,
+    private val pinWorkerThread: Boolean = true,
 ) {
+    constructor(onStateChanged: (Snapshot) -> Unit = {}) : this(
+        onStateChanged = onStateChanged,
+        suFinder = ::findSuBinary,
+        suRunner = ::runSuScriptProcess,
+        pinWorkerThread = true,
+    )
     enum class Status {
         OFF,
         LOCKING,
@@ -55,7 +65,10 @@ class RootGpuClockLocker(
     @Volatile var snapshot: Snapshot = Snapshot(Status.OFF)
         private set
 
+    private val stateLock = Any()
     @Volatile private var wantLocked = false
+    private var hwLockDirty = false
+    private var restoreQueued = false
     @Volatile private var savedDefaults: SavedDefaults? = null
     @Volatile private var lastLockApplyNs = 0L
     private val reassertInFlight = AtomicBoolean(false)
@@ -63,9 +76,11 @@ class RootGpuClockLocker(
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread({
-            runCatching {
-                if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-gpu-clk", 10)
+            if (pinWorkerThread) {
+                runCatching {
+                    if (NativeLib.hasSuperVins) {
+                        NativeLib.nativePinCurrentThreadToLittle("es-gpu-clk", 10)
+                    }
                 }
             }
             r.run()
@@ -76,29 +91,38 @@ class RootGpuClockLocker(
     }
 
     /**
-     * Asynchronously locks Adreno KGSL to its reported `max_clock_mhz`.
+     * Asynchronously raises Adreno KGSL `min_clock_mhz` to its reported `max_clock_mhz` (730 MHz
+     * on Fold5) while preserving hardware clock/bus/rail idle gating.
      *
      * Strictly idempotent when already `LOCKED` or `LOCKING` (returns immediately with zero
      * executor submission, zero sysfs read, and zero `su` fork — safe to call from 30 Hz UI sync).
      * Avoids retrying `UNAVAILABLE` / `DENIED` within the same session unless [forceRetry] is set.
      */
     fun acquire(forceRetry: Boolean = false) {
-        if (released.get()) return
-        val cur = snapshot
-        if (!forceRetry) {
-            if (cur.status == Status.UNAVAILABLE || cur.status == Status.DENIED) return
-            if (wantLocked && (cur.status == Status.LOCKING || cur.status == Status.LOCKED)) return
+        val nextSnap: Snapshot?
+        synchronized(stateLock) {
+            if (released.get()) return
+            val cur = snapshot
+            if (!forceRetry) {
+                if (cur.status == Status.UNAVAILABLE || cur.status == Status.DENIED) return
+                if (wantLocked && (cur.status == Status.LOCKING || cur.status == Status.LOCKED)) return
+            }
+            wantLocked = true
+            hwLockDirty = true
+            nextSnap = Snapshot(Status.LOCKING, lockedMhz = cur.lockedMhz, maxMhz = cur.maxMhz)
+            snapshot = nextSnap
         }
-        wantLocked = true
-        publish(Snapshot(Status.LOCKING, lockedMhz = cur.lockedMhz, maxMhz = cur.maxMhz))
-        executor.execute {
-            if (!wantLocked || released.get()) return@execute
-            applyLockInternal()
+        onStateChanged(nextSnap!!)
+        runCatching {
+            executor.execute {
+                if (!wantLocked || released.get()) return@execute
+                applyLockInternal()
+            }
         }
     }
 
     /**
-     * Re-applies the max-clock lock on explicit lifecycle resume if the kernel/thermal daemon
+     * Re-applies the min-clock floor on explicit lifecycle resume if the kernel/thermal daemon
      * dropped `min_clock_mhz` below `max_clock_mhz`. Rate-limited to at most once every
      * [MIN_REASSERT_INTERVAL_MS] and guarded against queue pile-up because SELinux blocks direct
      * non-root sysfs reads on Samsung/Android 15+.
@@ -110,40 +134,87 @@ class RootGpuClockLocker(
         val nowNs = System.nanoTime()
         if (lastLockApplyNs > 0L && nowNs - lastLockApplyNs < MIN_REASSERT_INTERVAL_NS) return
         if (!reassertInFlight.compareAndSet(false, true)) return
-        executor.execute {
-            try {
-                if (!wantLocked || released.get()) return@execute
-                val curMin = readSysfsInt("$KGSL_DIR/min_clock_mhz")
-                val curMax = readSysfsInt("$KGSL_DIR/max_clock_mhz")
-                if (curMin != null && curMax != null && curMin >= curMax && curMax > 0) {
-                    lastLockApplyNs = System.nanoTime()
-                    if (snapshot.status != Status.LOCKED) {
-                        publish(Snapshot(Status.LOCKED, lockedMhz = curMin, maxMhz = curMax, detail = "active"))
+        runCatching {
+            executor.execute {
+                try {
+                    if (!wantLocked || released.get()) return@execute
+                    val curMin = readSysfsInt("$KGSL_DIR/min_clock_mhz")
+                    val curMax = readSysfsInt("$KGSL_DIR/max_clock_mhz")
+                    if (curMin != null && curMax != null && curMin >= curMax && curMax > 0) {
+                        lastLockApplyNs = System.nanoTime()
+                        val needPublish = synchronized(stateLock) {
+                            wantLocked && !released.get() && snapshot.status != Status.LOCKED
+                        }
+                        if (needPublish) {
+                            publishIfWanted(Snapshot(Status.LOCKED, lockedMhz = curMin, maxMhz = curMax, detail = "active"))
+                        }
+                        return@execute
                     }
-                    return@execute
+                    applyLockInternal()
+                } finally {
+                    reassertInFlight.set(false)
                 }
-                applyLockInternal()
-            } finally {
-                reassertInFlight.set(false)
             }
+        }.onFailure {
+            reassertInFlight.set(false)
         }
     }
 
-    /** Asynchronously restores the GPU clock floor and power rails to stock defaults. */
+    /**
+     * Asynchronously restores the GPU clock floor to stock defaults.
+     *
+     * Strictly idempotent even when called at 30 Hz while an async `su` restore is already in
+     * flight: transitions [snapshot] to [Status.OFF] synchronously and deduplicates restore jobs
+     * via [restoreQueued] / [hwLockDirty].
+     */
     fun release(shutdown: Boolean = false) {
-        val wasWanted = wantLocked || snapshot.status == Status.LOCKED || snapshot.status == Status.LOCKING
-        wantLocked = false
-        if (shutdown) released.set(true)
-        if (!wasWanted) {
-            publish(Snapshot(Status.OFF))
+        val needRestore: Boolean
+        val shouldPublishOff: Boolean
+        synchronized(stateLock) {
+            wantLocked = false
+            if (shutdown) released.set(true)
+            needRestore = hwLockDirty && !restoreQueued
+            if (needRestore) restoreQueued = true
+            shouldPublishOff = snapshot.status != Status.OFF
+            if (shouldPublishOff) {
+                snapshot = Snapshot(Status.OFF)
+            }
+        }
+        if (shouldPublishOff) {
+            onStateChanged(Snapshot(Status.OFF))
+        }
+        if (!needRestore) {
             if (shutdown) executor.shutdown()
             return
         }
         runCatching {
             executor.execute {
-                restoreDefaultsInternal()
-                publish(Snapshot(Status.OFF))
+                try {
+                    val stillWantRestore = synchronized(stateLock) { !wantLocked || released.get() }
+                    if (stillWantRestore) {
+                        restoreDefaultsInternal()
+                        synchronized(stateLock) {
+                            if (!wantLocked || released.get()) {
+                                hwLockDirty = false
+                            }
+                        }
+                    }
+                } finally {
+                    var publishOffNow = false
+                    synchronized(stateLock) {
+                        restoreQueued = false
+                        if ((!wantLocked || released.get()) && snapshot.status != Status.OFF) {
+                            snapshot = Snapshot(Status.OFF)
+                            publishOffNow = true
+                        }
+                    }
+                    if (publishOffNow) {
+                        onStateChanged(Snapshot(Status.OFF))
+                    }
+                }
             }
+        }.onFailure {
+            synchronized(stateLock) { restoreQueued = false }
         }
         if (shutdown) executor.shutdown()
     }
@@ -155,27 +226,30 @@ class RootGpuClockLocker(
     }
 
     private fun applyLockInternal() {
-        val suBin = findSuBinary()
+        val suBin = suFinder()
         if (suBin == null) {
-            Log.i(TAG, "No su binary found; GPU stays under stock governor")
-            publish(Snapshot(Status.UNAVAILABLE, detail = "No root (su)"))
+            logI("No su binary found; GPU stays under stock governor")
+            synchronized(stateLock) { hwLockDirty = false }
+            publishIfWanted(Snapshot(Status.UNAVAILABLE, detail = "No root (su)"))
             return
         }
-        val (exitCode, out) = runSuScript(suBin, buildLockScript(), timeoutMs = 4000L)
+        val (exitCode, out) = suRunner(suBin, buildLockScript(), 4000L)
         if (exitCode == 2) {
-            Log.i(TAG, "KGSL sysfs not present; GPU stays under stock governor")
-            publish(Snapshot(Status.UNAVAILABLE, detail = "Non-KGSL GPU"))
+            logI("KGSL sysfs not present; GPU stays under stock governor")
+            synchronized(stateLock) { hwLockDirty = false }
+            publishIfWanted(Snapshot(Status.UNAVAILABLE, detail = "Non-KGSL GPU"))
             return
         }
         if (exitCode != 0) {
-            Log.w(TAG, "GPU lock su failed (exit=$exitCode out='${out.take(120)}')")
-            publish(Snapshot(Status.DENIED, detail = "Root denied (exit $exitCode)"))
+            logW("GPU lock su failed (exit=$exitCode out='${out.take(120)}')")
+            synchronized(stateLock) { hwLockDirty = false }
+            publishIfWanted(Snapshot(Status.DENIED, detail = "Root denied (exit $exitCode)"))
             return
         }
         val parsed = parseLockOutput(out)
         if (parsed == null || parsed.maxMhz <= 0) {
-            Log.w(TAG, "GPU lock unexpected output: '$out'")
-            publish(Snapshot(Status.UNAVAILABLE, detail = "Parse error"))
+            logW("GPU lock unexpected output: '$out'")
+            publishIfWanted(Snapshot(Status.UNAVAILABLE, detail = "Parse error"))
             return
         }
         if (savedDefaults == null) {
@@ -195,58 +269,55 @@ class RootGpuClockLocker(
         val effectiveMhz = if (parsed.minMhz > 0) parsed.minMhz else parsed.curMhz
         if (effectiveMhz >= parsed.maxMhz || parsed.curMhz >= parsed.maxMhz) {
             lastLockApplyNs = System.nanoTime()
-            Log.i(
-                TAG,
-                "Locked Adreno GPU -> ${effectiveMhz} MHz (cur=${parsed.curMhz} max=${parsed.maxMhz}, " +
-                    "restore=${savedDefaults?.minMhz} MHz pwr=${savedDefaults?.defaultPwrlevel})",
+            logI(
+                "Locked Adreno GPU min_clock -> ${effectiveMhz} MHz (cur=${parsed.curMhz} max=${parsed.maxMhz}, " +
+                    "hwGating=on, restore=${savedDefaults?.minMhz} MHz pwr=${savedDefaults?.defaultPwrlevel})",
             )
-            publish(Snapshot(Status.LOCKED, lockedMhz = effectiveMhz, maxMhz = parsed.maxMhz))
+            publishIfWanted(Snapshot(Status.LOCKED, lockedMhz = effectiveMhz, maxMhz = parsed.maxMhz))
         } else {
-            Log.w(TAG, "GPU min_clock_mhz did not reach max (cur=${parsed.curMhz} min=${parsed.minMhz} max=${parsed.maxMhz})")
-            publish(Snapshot(Status.DENIED, lockedMhz = effectiveMhz, maxMhz = parsed.maxMhz, detail = "Kernel refused lock"))
+            logW("GPU min_clock_mhz did not reach max (cur=${parsed.curMhz} min=${parsed.minMhz} max=${parsed.maxMhz})")
+            publishIfWanted(Snapshot(Status.DENIED, lockedMhz = effectiveMhz, maxMhz = parsed.maxMhz, detail = "Kernel refused lock"))
         }
     }
 
     private fun restoreDefaultsInternal() {
-        val suBin = findSuBinary() ?: return
+        val suBin = suFinder() ?: return
         val def = savedDefaults ?: SavedDefaults(
             minMhz = DEFAULT_FALLBACK_MIN_MHZ,
             defaultPwrlevel = DEFAULT_FALLBACK_PWRLEVEL,
             idleTimerMs = DEFAULT_FALLBACK_IDLE_MS,
         )
-        val (exitCode, out) = runSuScript(suBin, buildRestoreScript(def), timeoutMs = 2500L)
+        val (exitCode, out) = suRunner(suBin, buildRestoreScript(def), 2500L)
         if (exitCode == 0) {
-            Log.i(TAG, "Restored Adreno GPU defaults ($out)")
+            logI("Restored Adreno GPU defaults ($out)")
         } else {
-            Log.w(TAG, "Adreno GPU restore returned exit=$exitCode ($out)")
+            logW("Adreno GPU restore returned exit=$exitCode ($out)")
         }
     }
 
-    private fun publish(snap: Snapshot) {
-        snapshot = snap
-        onStateChanged(snap)
+    private fun publishIfWanted(snap: Snapshot) {
+        val emit = synchronized(stateLock) {
+            if (!wantLocked || released.get()) {
+                false
+            } else {
+                snapshot = snap
+                true
+            }
+        }
+        if (emit) onStateChanged(snap)
+    }
+
+    private fun logI(msg: String) {
+        runCatching { Log.i(TAG, msg) }
+    }
+
+    private fun logW(msg: String) {
+        runCatching { Log.w(TAG, msg) }
     }
 
     private fun readSysfsInt(path: String): Int? = runCatching {
         File(path).takeIf { it.canRead() }?.readText()?.trim()?.toIntOrNull()
     }.getOrNull()
-
-    private fun runSuScript(suBin: String, script: String, timeoutMs: Long): Pair<Int, String> {
-        return try {
-            val proc = ProcessBuilder(suBin, "-c", script)
-                .redirectErrorStream(true)
-                .start()
-            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                return -1 to "timeout"
-            }
-            val out = runCatching { proc.inputStream.bufferedReader().readText().trim() }.getOrDefault("")
-            proc.exitValue() to out
-        } catch (t: Throwable) {
-            -2 to (t.message ?: t.javaClass.simpleName)
-        }
-    }
 
     companion object {
         private const val TAG = "RootGpuClockLocker"
@@ -258,13 +329,13 @@ class RootGpuClockLocker(
         private const val MIN_REASSERT_INTERVAL_NS = 15_000_000_000L
 
         /**
-         * Policy gating Adreno max-MHz lock (`730 MHz` + `force_{clk,bus,rail}_on = 1`) to active
-         * Vulkan GPU compute workloads:
+         * Policy gating Adreno min-clock raise (`730 MHz` floor with hardware clock/bus/rail
+         * gating left enabled) to active Vulkan GPU compute workloads:
          *  - Live 30/60 Hz VIO warmup or tracking (`vioTrackingActive`, which runs `VkComputeHub`
          *    `1920x1440` mono + stereo pyramids every frame even when `Laser OFF` is active), OR
          *  - Active GPU laser scanning / board-free plane refit (`laserActive && (recordingActive || planeRefitActive)`).
-         * Preserves stock 220 MHz idle clocks and thermals when sitting in menus, idle preview
-         * before VIO starts, paused activity, or frozen post-scan export.
+         * Preserves stock 220 MHz idle clocks when sitting in menus, idle preview before VIO
+         * starts, paused activity, or frozen post-scan export.
          */
         fun shouldLockGpuClock(
             enabled: Boolean,
@@ -297,6 +368,23 @@ class RootGpuClockLocker(
             return null
         }
 
+        private fun runSuScriptProcess(suBin: String, script: String, timeoutMs: Long): Pair<Int, String> {
+            return try {
+                val proc = ProcessBuilder(suBin, "-c", script)
+                    .redirectErrorStream(true)
+                    .start()
+                val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    return -1 to "timeout"
+                }
+                val out = runCatching { proc.inputStream.bufferedReader().readText().trim() }.getOrDefault("")
+                proc.exitValue() to out
+            } catch (t: Throwable) {
+                -2 to (t.message ?: t.javaClass.simpleName)
+            }
+        }
+
         internal fun buildLockScript(): String = """
             KGSL=$KGSL_DIR
             [ -d "${'$'}KGSL" ] || exit 2
@@ -308,12 +396,12 @@ class RootGpuClockLocker(
             LOW_MHZ=${'$'}(tr ' ' '\n' < "${'$'}KGSL/freq_table_mhz" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | head -n 1)
             NUM_PWR=${'$'}(cat "${'$'}KGSL/num_pwrlevels" 2>/dev/null)
             LOW_PWR=${'$'}(( ${'$'}{NUM_PWR:-10} - 1 ))
+            echo 0 > "${'$'}KGSL/force_clk_on" 2>/dev/null
+            echo 0 > "${'$'}KGSL/force_bus_on" 2>/dev/null
+            echo 0 > "${'$'}KGSL/force_rail_on" 2>/dev/null
+            [ "${'$'}{ORIG_IDLE:-80}" -gt 500 ] 2>/dev/null && echo $DEFAULT_FALLBACK_IDLE_MS > "${'$'}KGSL/idle_timer" 2>/dev/null
             echo 0 > "${'$'}KGSL/default_pwrlevel" 2>/dev/null
             echo "${'$'}MAX_MHZ" > "${'$'}KGSL/min_clock_mhz" 2>/dev/null
-            echo 1 > "${'$'}KGSL/force_clk_on" 2>/dev/null
-            echo 1 > "${'$'}KGSL/force_bus_on" 2>/dev/null
-            echo 1 > "${'$'}KGSL/force_rail_on" 2>/dev/null
-            echo 10000 > "${'$'}KGSL/idle_timer" 2>/dev/null
             CUR_MHZ=${'$'}(cat "${'$'}KGSL/clock_mhz" 2>/dev/null)
             NEW_MIN=${'$'}(cat "${'$'}KGSL/min_clock_mhz" 2>/dev/null)
             echo "OK cur=${'$'}CUR_MHZ min=${'$'}NEW_MIN max=${'$'}MAX_MHZ orig_min=${'$'}ORIG_MIN orig_def=${'$'}ORIG_DEF orig_idle=${'$'}ORIG_IDLE low_mhz=${'$'}LOW_MHZ low_pwr=${'$'}LOW_PWR"
