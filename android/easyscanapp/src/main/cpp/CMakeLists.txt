@@ -156,6 +156,12 @@ add_library(supervins_jni SHARED
   ${DBOW3_SRC}
   ${CMAKE_CURRENT_SOURCE_DIR}/supervins_frontend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vio_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_stereo_pipeline.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_backend_worker.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_pose_interpolator.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_offline_ba_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_tuning_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_system_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/loop_db_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tag_tracker_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp

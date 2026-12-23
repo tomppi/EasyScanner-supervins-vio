@@ -53,140 +53,140 @@ import kotlin.math.roundToInt
  */
 class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
-    private enum class Mode { VIEW, CAMERA, LASER, SCAN }
+    internal enum class Mode { VIEW, CAMERA, LASER, SCAN }
 
     /** One button of the guided panel. */
-    private class Act(val label: String, val enabled: Boolean = true, val run: () -> Unit)
+    internal class Act(val label: String, val enabled: Boolean = true, val run: () -> Unit)
 
-    private lateinit var b: ActivityMainBinding
-    private lateinit var mgr: CameraManager
-    private lateinit var processor: FrameProcessor
-    private lateinit var camera: CameraController
-    private val main = Handler(Looper.getMainLooper())
+    internal lateinit var b: ActivityMainBinding
+    internal lateinit var mgr: CameraManager
+    internal lateinit var processor: FrameProcessor
+    internal lateinit var camera: CameraController
+    internal val main = Handler(Looper.getMainLooper())
 
-    @Volatile private var info: CameraInfo? = null
+    @Volatile internal var info: CameraInfo? = null
     /** Active Wide + Ultrawide logical multi-camera rig when enabled in Settings. */
-    @Volatile private var stereoRig: StereoCameraRig? = null
-    private val stereoDepth = StereoDepthEngine()
-    private var stereoStatusText: String = ""
+    @Volatile internal var stereoRig: StereoCameraRig? = null
+    internal val stereoDepth = StereoDepthEngine()
+    internal var stereoStatusText: String = ""
     /** Lightweight live color UW preview renderer (active only when Dual Cam toggle is ON). */
-    private val uwPreviewRenderer = UwLivePreviewRenderer()
-    private var dualCamEnabled = false
-    private var torchEnabled = false
-    private var stereoUwYuvActive = false
-    private var hudCompact = false
-    private var autoCompactedHudForDual = false
-    private var lastUwPreviewStats: UwLivePreviewRenderer.FrameStats? = null
-    private var lastUwBorderColor = 0
+    internal val uwPreviewRenderer = UwLivePreviewRenderer()
+    internal var dualCamEnabled = false
+    internal var torchEnabled = false
+    internal var stereoUwYuvActive = false
+    internal var hudCompact = false
+    internal var autoCompactedHudForDual = false
+    internal var lastUwPreviewStats: UwLivePreviewRenderer.FrameStats? = null
+    internal var lastUwBorderColor = 0
     /** Best-effort root KGSL GPU max-MHz clock locker (auto-acquired on resume, restored on pause/destroy). */
-    private val gpuClockLocker = RootGpuClockLocker { snap ->
+    internal val gpuClockLocker = RootGpuClockLocker { snap ->
         main.post {
             if (!isFinishing && !isDestroyed && ::b.isInitialized) {
                 syncGpuClockButtonUi(snap)
             }
         }
     }
-    private var gpuMaxLockEnabled = true
+    internal var gpuMaxLockEnabled = true
     /** Analysis stream size chosen for this camera session (manifest metadata). */
-    private var analysisSize: android.util.Size? = null
-    @Volatile private var governor: ResolutionGovernor? = null
-    private var settings: AppSettings? = null
-    private var mode = Mode.VIEW
-    private var messages = JSONObject()
+    internal var analysisSize: android.util.Size? = null
+    @Volatile internal var governor: ResolutionGovernor? = null
+    internal var settings: AppSettings? = null
+    internal var mode = Mode.VIEW
+    internal var messages = JSONObject()
     /** Focus the saved camera calibration was taken at, diopters (NaN = unknown). */
-    private var kFocusDiopters = Double.NaN
+    internal var kFocusDiopters = Double.NaN
     /** The working-distance guard paused the scan; resume automatically when back in range. */
-    private var rangePausedByApp = false
+    internal var rangePausedByApp = false
     /** Explicit manual/lifecycle pause flag so updateRangeHud never auto-resumes a paused scan. */
-    private var userPausedScan = false
-    private var lastRangeCmdMs = 0L
-    private val fps = FpsMeter()
-    private val hudPending = AtomicBoolean(false)
+    internal var userPausedScan = false
+    internal var lastRangeCmdMs = 0L
+    internal val fps = FpsMeter()
+    internal val hudPending = AtomicBoolean(false)
 
     // last header values the buttons depend on (UI thread)
-    private var calibActive = false
-    private var planeActive = false
-    private var scanOn = false
+    internal var calibActive = false
+    internal var planeActive = false
+    internal var scanOn = false
 
     /** The open photo session's directory (set on the UI thread, read on the still thread). */
-    @Volatile private var photoDir: File? = null
+    @Volatile internal var photoDir: File? = null
     /** True while an async `Cmd.PHOTOS_START` open is in flight (prevents double-tap start races). */
-    private var scanOpening = false
+    internal var scanOpening = false
     /**
      * The serial this side gave its photo session. The core echoes the serial
      * of the last session it opened, so "off" with OUR serial means the core
      * closed it, and results from before the session started are told apart.
      */
-    private var photoSerial = 0
+    internal var photoSerial = 0
 
-    private val wizard = Wizard()
-    private var readiness = Readiness(boardConfirmed = true, focusLocked = true, calibrated = true, planeReady = true)
-    private val stepViews = ArrayList<TextView>()
-    private var acts: List<Act?> = emptyList()
+    internal val wizard = Wizard()
+    internal var readiness = Readiness(boardConfirmed = true, focusLocked = true, calibrated = true, planeReady = true)
+    internal val stepViews = ArrayList<TextView>()
+    internal var acts: List<Act?> = emptyList()
     /** The last copy to Download, for the Saved step, and the session it is of. */
-    private var copied: SessionExport.Copied? = null
-    private var exporting: File? = null
-    private var copyNote = ""
+    internal var copied: SessionExport.Copied? = null
+    internal var exporting: File? = null
+    internal var copyNote = ""
     /** Which capture tab produced the current Step.DONE result. */
-    private var lastCaptureKind: Step = Step.FUSION
+    internal var lastCaptureKind: Step = Step.FUSION
     /** Active high-res Splat-only capture session (null when idle). */
-    @Volatile private var splatSession: SplatCaptureSession? = null
+    @Volatile internal var splatSession: SplatCaptureSession? = null
     /** Active simultaneous high-res still session running alongside 30 Hz laser in Fusion mode. */
-    private enum class FusionPass { PHOTOS, LASER_FILL }
+    internal enum class FusionPass { PHOTOS, LASER_FILL }
 
-    @Volatile private var fusionStillSession: SplatCaptureSession? = null
-    @Volatile private var fusionPass: FusionPass = FusionPass.PHOTOS
+    @Volatile internal var fusionStillSession: SplatCaptureSession? = null
+    @Volatile internal var fusionPass: FusionPass = FusionPass.PHOTOS
     /** Clean 1920x1440 Lucky-Frame photos captured automatically during Pre-Scan VIO (laser OFF). */
-    @Volatile private var preScanPhotoSession: SplatCaptureSession? = null
+    @Volatile internal var preScanPhotoSession: SplatCaptureSession? = null
     /** Elapsed-realtime timestamp when Pre-Scan photo capture started (350 ms settle for USB laser OFF). */
-    @Volatile private var preScanPhotoStartMs: Long = 0L
+    @Volatile internal var preScanPhotoStartMs: Long = 0L
     /** Staged Pre-Scan photos carried into the active Fusion laser sweep until finish/discard. */
-    @Volatile private var activeFusionPhotos: SplatCaptureSession? = null
-    private var splatFinishedDir: File? = null
-    private var splatFinishedCount = 0
-    private var splatFinishedResolution = ""
+    @Volatile internal var activeFusionPhotos: SplatCaptureSession? = null
+    internal var splatFinishedDir: File? = null
+    internal var splatFinishedCount = 0
+    internal var splatFinishedResolution = ""
     /** Result of direct Laser-Only PLY + STL export for Step.DONE actions. */
-    private var laserOnlyExportResult: LaserOnlyExporter.Result? = null
+    internal var laserOnlyExportResult: LaserOnlyExporter.Result? = null
     /** Set once Fusion Post-Scan BA + Laser P2Pl + CNN finish so Step.DONE never races ahead. */
-    private var fusionReadyDir: File? = null
-    private var doneProcessingActive: Boolean = false
-    private var doneProcessingFailed: Boolean = false
-    private var doneHapticFiredForDir: File? = null
-    private var donePrimaryAction: (() -> Unit)? = null
-    private val doneSecActions = arrayOfNulls<(() -> Unit)?>(3)
-    private var pendingCaptureStep: Step = Step.FUSION
-    private var splatLaserSuppressed = false
-    private var engineSkipBoard: Boolean? = null
+    internal var fusionReadyDir: File? = null
+    internal var doneProcessingActive: Boolean = false
+    internal var doneProcessingFailed: Boolean = false
+    internal var doneHapticFiredForDir: File? = null
+    internal var donePrimaryAction: (() -> Unit)? = null
+    internal val doneSecActions = arrayOfNulls<(() -> Unit)?>(3)
+    internal var pendingCaptureStep: Step = Step.FUSION
+    internal var splatLaserSuppressed = false
+    internal var engineSkipBoard: Boolean? = null
     /** Unsaved sessions are offered once per process. */
-    private var pendingOffered = false
+    internal var pendingOffered = false
 
-    private val expert get() = settings?.expertMode == true
-    private val proHud get() = settings?.proHudEnabled == true || expert
-    private lateinit var thermalMonitor: DeviceThermalMonitor
-    private var lastPreScanStripStyleKey: String? = null
-    private var lastTopDistStyleKey: String? = null
-    private var cachedDiodeMtime: Long = -1L
-    private var cachedDiodeMm: Double = Double.NaN
-    private var lastCalibWorkflowUiKey: String? = null
+    internal val expert get() = settings?.expertMode == true
+    internal val proHud get() = settings?.proHudEnabled == true || expert
+    internal lateinit var thermalMonitor: DeviceThermalMonitor
+    internal var lastPreScanStripStyleKey: String? = null
+    internal var lastTopDistStyleKey: String? = null
+    internal var cachedDiodeMtime: Long = -1L
+    internal var cachedDiodeMm: Double = Double.NaN
+    internal var lastCalibWorkflowUiKey: String? = null
 
     // on a grant the activity resumes next, and onResume opens the camera
-    private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    internal val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) status(getString(R.string.need_camera))
     }
 
     /** The camera was (re)opened for the current resume; reset by onPause. */
-    private var cameraStarted = false
+    internal var cameraStarted = false
     /** Freezes Camera2/FrameProcessor during post-capture background export and resumes once done. */
-    private val viewfinderFreeze = ViewfinderFreezeGate()
+    internal val viewfinderFreeze = ViewfinderFreezeGate()
     /** True only when CameraController actually opened dual Wide+UW still streams for this session. */
-    private var stereoDualStillsActive = false
+    internal var stereoDualStillsActive = false
     /** Serializes high-res still writes on es-still against discardSplatScan directory deletion. */
-    private val stillWriteLock = Any()
-    private val discardedSessionDirs = java.util.Collections.synchronizedSet(HashSet<String>())
+    internal val stillWriteLock = Any()
+    internal val discardedSessionDirs = java.util.Collections.synchronizedSet(HashSet<String>())
     /** 60 Hz Lucky-Frame burst selector for Splat Capture v2 (zero alloc on es-proc). */
-    private val splatLuckyBurst = SplatLuckyBurst()
+    internal val splatLuckyBurst = SplatLuckyBurst()
     /** Background JPEG encoder for winning 60 Hz Lucky-Frame NV21 buffers. */
-    private val splatLuckyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    internal val splatLuckyExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
@@ -197,33 +197,39 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }, "es-splat-lucky").apply { isDaemon = true }
     }
     /** Marks an in-flight HD JPEG still as user-initiated (manual Snap bypasses blur rejection). */
-    private val splatPendingManualStill = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val splatPendingManualStill = java.util.concurrent.atomic.AtomicBoolean(false)
     /** Offline tracker development recorder (Settings -> Development). */
-    private var trackerRecorder: TrackerRecorder? = null
-    private var hybridRecorder: TrackerRecorder? = null
+    internal var trackerRecorder: TrackerRecorder? = null
+    internal var hybridRecorder: TrackerRecorder? = null
     /** Marker-free pose source (OpenVINS + SuperPoint on the NPU). */
-    @Volatile private var vio: VioRunner? = null
+    @Volatile internal var vio: VioRunner? = null
     /** True while [ensureVio] is asynchronously creating/loading SuperVINS on `es-proc`. */
-    @Volatile private var vioStarting = false
-    @Volatile private var vioStartingPyrW = 0
-    @Volatile private var vioStartingWideCrop: CreStereoRunner.StreamCrop? = null
-    @Volatile private var vioStartingUwCrop: CreStereoRunner.StreamCrop? = null
-    @Volatile private var vioStartingLogicalSync = false
-    @Volatile private var vioStartGen = 0
-    @Volatile private var vioCalibStamp: Long = -1L
+    @Volatile internal var vioStarting = false
+    @Volatile internal var vioStartingPyrW = 0
+    @Volatile internal var vioStartingWideCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile internal var vioStartingUwCrop: CreStereoRunner.StreamCrop? = null
+    @Volatile internal var vioStartingLogicalSync = false
+    @Volatile internal var vioStartGen = 0
+    @Volatile internal var vioCalibStamp: Long = -1L
     /** Live DA3/MVS coarse mesh + real-time metric laser detail refinement. */
-    private lateinit var liveMesh: LiveMeshController
+    internal lateinit var liveMesh: LiveMeshController
     /** Real-time sub-pixel ArUco (DICT_4X4_50) 12 mm tag constellation tracker. */
-    private lateinit var tagTracker: TagTracker
-    private val liveMeshRangeGate = CaptureRangeGate()
-    private var livePoseMode: LiveMeshController.PoseMode = LiveMeshController.PoseMode.VIO
-    private var fusionPreviewExpanded = false
-    private var arScanOverlayEnabled = true
-    @Volatile private var lastIdleTrailPos: DoubleArray? = null
-    private var lastIntrinsicsMtime = 0L
-    private var syncingCalibControls = false
-    private var cachedBoardPlaneMtime = -1L
-    private var cachedBoardPlaneSummary: Pair<Double, Double>? = null
+    internal lateinit var tagTracker: TagTracker
+    internal val isBindingReady: Boolean get() = ::b.isInitialized
+    internal val isProcessorReady: Boolean get() = ::processor.isInitialized
+    internal val isCameraReady: Boolean get() = ::camera.isInitialized
+    internal val isLiveMeshReady: Boolean get() = ::liveMesh.isInitialized
+    internal val isTagTrackerReady: Boolean get() = ::tagTracker.isInitialized
+    internal val isFullRigCalibReady: Boolean get() = ::fullRigCalib.isInitialized
+    internal val liveMeshRangeGate = CaptureRangeGate()
+    internal var livePoseMode: LiveMeshController.PoseMode = LiveMeshController.PoseMode.VIO
+    internal var fusionPreviewExpanded = false
+    internal var arScanOverlayEnabled = true
+    @Volatile internal var lastIdleTrailPos: DoubleArray? = null
+    internal var lastIntrinsicsMtime = 0L
+    internal var syncingCalibControls = false
+    internal var cachedBoardPlaneMtime = -1L
+    internal var cachedBoardPlaneSummary: Pair<Double, Double>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -572,19 +578,19 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.previewStage.post { fitPreviewToScreen(force = true) }
     }
 
-    private var lastFitStageW = 0
-    private var lastFitStageH = 0
-    private var lastFitRatioW = 0f
-    private var lastFitRatioH = 0f
-    private var lastFitDual = false
-    private var lastFitHoriz = true
+    internal var lastFitStageW = 0
+    internal var lastFitStageH = 0
+    internal var lastFitRatioW = 0f
+    internal var lastFitRatioH = 0f
+    internal var lastFitDual = false
+    internal var lastFitHoriz = true
 
     /**
      * Size the Wide (and optional Ultrawide) camera viewports inside [b.previewStage] using the
      * active sensor's aspect ratio. Automatically picks side-by-side on wide/unfolded screens and
      * top-bottom stacked on tall/folded screens whenever Dual Cam is ON.
      */
-    private fun fitPreviewToScreen(force: Boolean = false) {
+    internal fun fitPreviewToScreen(force: Boolean = false) {
         if (!::b.isInitialized) return
         val stage = b.previewStage
         val wAvail = stage.width - stage.paddingLeft - stage.paddingRight
@@ -663,14 +669,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun openScansLibrary() {
+    internal fun openScansLibrary() {
         val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.SplatLibraryActivity")
         runCatching { startActivity(intent) }.onFailure {
             startActivity(Intent(this, LibraryActivity::class.java))
         }
     }
 
-    private fun activeCleanToolsCount(): Int {
+    internal fun activeCleanToolsCount(): Int {
         var n = 0
         if (::processor.isInitialized && (processor.targetTracker.isLocked || autoBoxStage != AutoBoxStage.IDLE)) n++
         if (::tagTracker.isInitialized && tagTracker.enabled) n++
@@ -680,12 +686,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return n
     }
 
-    private var cachedCalibGradesKey: Long = -1L
-    private var cachedWideAssess: CalibrationQuality.Assessment? = null
-    private var cachedStereoAssess: CalibrationQuality.Assessment? = null
-    private var cachedCurveAssess: CalibrationQuality.Assessment? = null
+    internal var cachedCalibGradesKey: Long = -1L
+    internal var cachedWideAssess: CalibrationQuality.Assessment? = null
+    internal var cachedStereoAssess: CalibrationQuality.Assessment? = null
+    internal var cachedCurveAssess: CalibrationQuality.Assessment? = null
 
-    private fun readCalibGradesCached(): Triple<CalibrationQuality.Assessment?, CalibrationQuality.Assessment?, CalibrationQuality.Assessment?> {
+    internal fun readCalibGradesCached(): Triple<CalibrationQuality.Assessment?, CalibrationQuality.Assessment?, CalibrationQuality.Assessment?> {
         val fWide = File(filesDir, "live_intrinsics.json")
         val fUw = File(filesDir, "live_intrinsics_uw.json")
         val fStereo = File(filesDir, "stereo_extrinsics.json")
@@ -712,7 +718,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return Triple(cachedWideAssess, cachedStereoAssess, cachedCurveAssess)
     }
 
-    private fun readDiodeOffsetCached(): Double {
+    internal fun readDiodeOffsetCached(): Double {
         val f = File(filesDir, "laser_diode_offset.json")
         if (!f.isFile) {
             cachedDiodeMtime = -1L
@@ -726,11 +732,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return cachedDiodeMm
     }
 
-    private fun useCleanCameraDock(): Boolean =
+    internal fun useCleanCameraDock(): Boolean =
         !proHud && !expert &&
             (readiness.isCalibStep(wizard.step) || wizard.step == Step.FUSION || wizard.step == Step.LASER_ONLY || wizard.step == Step.SPLAT)
 
-    private fun applyCleanChromeVisibility() {
+    internal fun applyCleanChromeVisibility() {
         if (!::b.isInitialized) return
         val pro = proHud
         b.overlay.compactAfBadge = !pro
@@ -785,9 +791,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncLaserSwitchUi()
     }
 
-    private var liveLaserAfMismatchSinceMs: Long = 0L
+    internal var liveLaserAfMismatchSinceMs: Long = 0L
 
-    private data class LaserAfHealth(
+    internal data class LaserAfHealth(
         val pillLabel: String,
         val cueText: String,
         val color: Int,
@@ -800,7 +806,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Returns `null` when Live Laser AF is healthy or when the laser is intentionally suppressed
      * (Splat photo pass, Pre-Scan VIO, Live Mesh, or active rig/curve calibration).
      */
-    private fun liveLaserAfHealth(st: AppSettings = settings ?: AppSettings.load(this)): LaserAfHealth? {
+    internal fun liveLaserAfHealth(st: AppSettings = settings ?: AppSettings.load(this)): LaserAfHealth? {
         if (st.focusMode != AppSettings.FocusMode.LIVE_LASER_AF) {
             liveLaserAfMismatchSinceMs = 0L
             return null
@@ -894,7 +900,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Keeps the 1-tap bottom thumb-bar `3D Box` & `Focus` pills synced with active scan state. */
-    private fun syncCleanAutoBoxButton() {
+    internal fun syncCleanAutoBoxButton() {
         if (!::b.isInitialized) return
         val inScanOrSplat = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
         val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
@@ -931,7 +937,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioKeyframeSpacing(st = st ?: AppSettings.load(this))
     }
 
-    private fun syncCleanModeTabs() {
+    internal fun syncCleanModeTabs() {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val rd = currentReadiness()
@@ -965,7 +971,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanModeSplat.background = if (isSplat) activeBg else null
     }
 
-    private fun showQuickToolsDialog() {
+    internal fun showQuickToolsDialog() {
         val dp = resources.displayMetrics.density
         fun px(v: Float) = (v * dp).toInt()
         fun rounded(fill: Int, stroke: Int = 0, r: Float = 14f, sw: Float = 1f) =
@@ -1297,7 +1303,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         (root.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
-    private fun initDualCamAndHudUi() {
+    internal fun initDualCamAndHudUi() {
         dualCamEnabled = prefs().getBoolean(PREF_DUAL_CAM_PREVIEW, false)
         hudCompact = prefs().getBoolean(PREF_HUD_COMPACT, true)
         arScanOverlayEnabled = prefs().getBoolean(PREF_AR_SCAN_OVERLAY, true)
@@ -1460,9 +1466,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyCleanChromeVisibility()
     }
 
-    private data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
+    internal data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
 
-    private fun syncGpuClockLock(forceRetry: Boolean = false) {
+    internal fun syncGpuClockLock(forceRetry: Boolean = false) {
         if (!::processor.isInitialized) return
         val shouldLock = RootGpuClockLocker.shouldLockGpuClock(
             enabled = gpuMaxLockEnabled,
@@ -1481,7 +1487,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncGpuClockButtonUi(gpuClockLocker.snapshot)
     }
 
-    private fun toggleGpuClockLock() {
+    internal fun toggleGpuClockLock() {
         val next = !gpuMaxLockEnabled
         gpuMaxLockEnabled = next
         prefs().edit().putBoolean(PREF_GPU_MAX_LOCK, next).apply()
@@ -1493,7 +1499,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun syncGpuClockButtonUi(snap: RootGpuClockLocker.Snapshot = gpuClockLocker.snapshot) {
+    internal fun syncGpuClockButtonUi(snap: RootGpuClockLocker.Snapshot = gpuClockLocker.snapshot) {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val style = when {
@@ -1520,7 +1526,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun toggleTorch() {
+    internal fun toggleTorch() {
         val next = !torchEnabled
         if (next && cameraStarted && !camera.activeDeviceHasFlash && info?.hasFlash == false) {
             showToast("No rear flash available on this camera", Toast.LENGTH_SHORT)
@@ -1531,7 +1537,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncTorchUi()
     }
 
-    private fun syncTorchUi() {
+    internal fun syncTorchUi() {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val on = torchEnabled
@@ -1561,7 +1567,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.cleanTorchBtn.setColorFilter(if (on) 0xFFFEF3C7.toInt() else 0xFFE2E8F0.toInt())
     }
 
-    private fun toggleDualCamPreview() {
+    internal fun toggleDualCamPreview() {
         if (!dualCamEnabled && cameraStarted && stereoRig == null) {
             showToast("Dual camera view requires a Wide + Ultrawide stereo rig", Toast.LENGTH_SHORT)
             return
@@ -1592,7 +1598,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun toggleHudCompact(userInitiated: Boolean) {
+    internal fun toggleHudCompact(userInitiated: Boolean) {
         if (userInitiated) autoCompactedHudForDual = false
         hudCompact = !hudCompact
         prefs().edit().putBoolean(PREF_HUD_COMPACT, hudCompact).apply()
@@ -1601,7 +1607,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.previewStage.post { fitPreviewToScreen(force = true) }
     }
 
-    private fun syncHudCompactUi() {
+    internal fun syncHudCompactUi() {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         b.hud.maxLines = if (hudCompact) 1 else 10
@@ -1620,7 +1626,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun syncDualCamUi(forceRefit: Boolean = false) {
+    internal fun syncDualCamUi(forceRefit: Boolean = false) {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val on = dualCamEnabled
@@ -1669,7 +1675,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun applyUwFrameBorder(strokeColor: Int) {
+    internal fun applyUwFrameBorder(strokeColor: Int) {
         if (lastUwBorderColor == strokeColor) return
         lastUwBorderColor = strokeColor
         val dp = resources.displayMetrics.density
@@ -1680,14 +1686,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun formatExposureIso(expNs: Long, iso: Int): String {
+    internal fun formatExposureIso(expNs: Long, iso: Int): String {
         val parts = ArrayList<String>(2)
         if (expNs > 0L) parts.add("%.1fms".format(Locale.US, expNs / 1e6))
         if (iso > 0) parts.add("ISO$iso")
         return parts.joinToString(" ")
     }
 
-    private fun onUwPreviewFrame(bmp: Bitmap, stats: UwLivePreviewRenderer.FrameStats) {
+    internal fun onUwPreviewFrame(bmp: Bitmap, stats: UwLivePreviewRenderer.FrameStats) {
         if (!dualCamEnabled || isFinishing || isDestroyed || !::b.isInitialized) return
         lastUwPreviewStats = stats
         b.uwPreviewImage.setImageBitmap(bmp)
@@ -1905,9 +1911,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Session toggle for the on-screen Super-Tight (4 mm / 1.0° / 100 ms) keyframe capture pill. */
-    private var superTightKfOverride: Boolean = false
+    internal var superTightKfOverride: Boolean = false
 
-    private fun onKfTightPillTapped() {
+    internal fun onKfTightPillTapped() {
         val st = settings ?: AppSettings.load(this)
         val currentlySuper = superTightKfOverride || st.vioKfDensity == AppSettings.VioKfDensity.SUPER_TIGHT
         if (currentlySuper) {
@@ -1935,7 +1941,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Pushes resolved VIO keyframe spacing (`distMm`, `angleDeg`, `heartbeatSec`) into live C++
      * `VioLoopCloser` (and `g_default_kf_*` for upcoming VIO sessions) and updates `cleanKfTightPill`.
      */
-    private fun syncVioKeyframeSpacing(
+    internal fun syncVioKeyframeSpacing(
         v: VioRunner? = vio,
         st: AppSettings = settings ?: AppSettings.load(this),
     ) {
@@ -1980,13 +1986,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private data class QuadColor(val fill: Int, val stroke: Int, val strokeDp: Float, val text: Int)
+    internal data class QuadColor(val fill: Int, val stroke: Int, val strokeDp: Float, val text: Int)
 
     /**
      * Keeps VIO LightGlue Virtual-Anchor Loop Closure disabled whenever 12 mm TagTracker is
      * active (`VIO_PLUS_TAGS` or `TAGS_ONLY`).
      */
-    private fun syncVioLoopClosureForTagMode(
+    internal fun syncVioLoopClosureForTagMode(
         v: VioRunner? = vio,
         st: AppSettings = settings ?: AppSettings.load(this),
     ) {
@@ -1999,7 +2005,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioKeyframeSpacing(v, st)
     }
 
-    private fun computeCalibFilesStamp(): Long {
+    internal fun computeCalibFilesStamp(): Long {
         val vioDir = File(filesDir, "openvins-config")
         var h = 1125899906842597L
         val files = arrayOf(
@@ -2022,7 +2028,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Start the marker-free pose source on the processing thread (also registers IMU there). */
-    private fun ensureVio(onReady: (() -> Unit)? = null) {
+    internal fun ensureVio(onReady: (() -> Unit)? = null) {
         val st = settings ?: AppSettings.load(this)
         val rig = if (st.stereoRigEnabled) stereoRig else null
         val wantUwCam = if (rig != null && st.stereoUwVio) {
@@ -2173,7 +2179,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun onUwAnalysisSizeFallback(newSz: android.util.Size) {
+    internal fun onUwAnalysisSizeFallback(newSz: android.util.Size) {
         val curRig = stereoRig ?: return
         if (curRig.uwAnalysisSize.width == newSz.width && curRig.uwAnalysisSize.height == newSz.height) return
         val updated = curRig.copy(uwAnalysisSize = newSz)
@@ -2198,7 +2204,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun onStereoRigStatus(active: Boolean, detail: String) {
+    internal fun onStereoRigStatus(active: Boolean, detail: String) {
         stereoStatusText = if (active) "Stereo: $detail" else detail
         if (!active && stereoRig != null) {
             stereoRig = null
@@ -2220,7 +2226,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
-    private fun loadCalibratedWideGuess(): IntrinsicsGuess? {
+    internal fun loadCalibratedWideGuess(): IntrinsicsGuess? {
         val f = File(filesDir, "live_intrinsics.json")
         if (!f.isFile) return null
         return runCatching {
@@ -2238,7 +2244,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }.getOrNull()
     }
 
-    private fun initStereoDepthForSession(rig: StereoCameraRig, wideSz: android.util.Size) {
+    internal fun initStereoDepthForSession(rig: StereoCameraRig, wideSz: android.util.Size) {
         val uwSz = rig.uwAnalysisSize
         stereoDepth.initAsync(
             ctx = this,
@@ -2261,7 +2267,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun reconfigureStereoDepthCrops(
+    internal fun reconfigureStereoDepthCrops(
         wideCrop: CreStereoRunner.StreamCrop?,
         uwCrop: CreStereoRunner.StreamCrop?,
     ) {
@@ -2327,7 +2333,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * live CREStereo foreground depth (or nearest-cluster triangulated laser in dark exposure),
      * locks manual focus there, and locks the 3D world-space `ObjectVolume3D` when VIO is live.
      */
-    private fun applyStereoAutofocusAndLock(): Boolean {
+    internal fun applyStereoAutofocusAndLock(): Boolean {
         val laserD = processor.lastLaserFocusDiopters
         if (!laserD.isFinite() || laserD <= 0.2f) {
             status("Laser AF: aim the laser stripe at the object first")
@@ -2344,10 +2350,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return true
     }
 
-    private var calibStop: Runnable? = null
-    private var captureReturnToCalib = false
+    internal var calibStop: Runnable? = null
+    internal var captureReturnToCalib = false
 
-    private fun handleCalibCaptureIntent(intent: android.content.Intent?) {
+    internal fun handleCalibCaptureIntent(intent: android.content.Intent?) {
         val kind = intent?.getStringExtra(EXTRA_CALIB_CAPTURE) ?: return
         intent.removeExtra(EXTRA_CALIB_CAPTURE)
         captureReturnToCalib = true
@@ -2414,7 +2420,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         super.onBackPressed()
     }
 
-    private fun handleSplatBenchIntent(intent: android.content.Intent?) {
+    internal fun handleSplatBenchIntent(intent: android.content.Intent?) {
         val benchRel = intent?.getStringExtra(EXTRA_SPLAT_BENCH_FILE)?.takeIf { it.isNotBlank() } ?: return
         intent.removeExtra(EXTRA_SPLAT_BENCH_FILE)
         val launch = Intent().setClassName(packageName, "com.tomppi.splatproto.PipelineActivity")
@@ -2445,7 +2451,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Record a fixed-length calibration session (still IMU or board motion). */
-    private fun startCalibRecording(board: Boolean, seconds: Int = 30) {
+    internal fun startCalibRecording(board: Boolean, seconds: Int = 30) {
         if (captureActive) return
         calibStop?.let { main.removeCallbacks(it) }
         stopTrackerRecorder()
@@ -2506,15 +2512,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         main.postDelayed(tick, 100)
     }
 
-    private var vioTuneDialog: AlertDialog? = null
-    private var vioTuneTicker: Runnable? = null
+    internal var vioTuneDialog: AlertDialog? = null
+    internal var vioTuneTicker: Runnable? = null
 
     /**
      * Manual camera-IMU timing step: path/net distance live from the VIO, and a
      * single time-offset slider. OpenVINS reads the offset from its YAML at
      * startup, so applying restarts the filter without closing the camera.
      */
-    private fun showVioTunePanel() {
+    internal fun showVioTunePanel() {
         if (vioTuneDialog?.isShowing == true) return
         val dp = resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
@@ -2598,25 +2604,25 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         main.post(tick)
     }
 
-    private var zuptCalibDialog: AlertDialog? = null
-    private var zuptCalibTicker: Runnable? = null
-    private var imuTrustCalibDialog: AlertDialog? = null
-    private var imuTrustCalibTicker: Runnable? = null
-    @Volatile private var zuptGtSampleHook: ((FrameResult) -> Unit)? = null
-    private var cachedZuptEnabled: Boolean = true
-    @Volatile private var trackRoiEnabled: Boolean = true
-    private var trackRoiCx: Float = 0.5f
-    private var trackRoiCy: Float = 0.5f
-    private var trackRoiSizeFrac: Float = 0.55f
-    @Volatile private var lastTrackRoiWideNorm: FloatArray? = null
-    @Volatile private var vioPointsOverlayEnabled: Boolean = false
-    @Volatile private var preScanVioActive: Boolean = false
-    private var lastVioPtsUiEnabled: Boolean? = null
-    private var lastPreScanUiStyleKey: String = ""
+    internal var zuptCalibDialog: AlertDialog? = null
+    internal var zuptCalibTicker: Runnable? = null
+    internal var imuTrustCalibDialog: AlertDialog? = null
+    internal var imuTrustCalibTicker: Runnable? = null
+    @Volatile internal var zuptGtSampleHook: ((FrameResult) -> Unit)? = null
+    internal var cachedZuptEnabled: Boolean = true
+    @Volatile internal var trackRoiEnabled: Boolean = true
+    internal var trackRoiCx: Float = 0.5f
+    internal var trackRoiCy: Float = 0.5f
+    internal var trackRoiSizeFrac: Float = 0.55f
+    @Volatile internal var lastTrackRoiWideNorm: FloatArray? = null
+    @Volatile internal var vioPointsOverlayEnabled: Boolean = false
+    @Volatile internal var preScanVioActive: Boolean = false
+    internal var lastVioPtsUiEnabled: Boolean? = null
+    internal var lastPreScanUiStyleKey: String = ""
 
-    private fun trackRoiPrefs() = getSharedPreferences("easyscanner_track_roi", MODE_PRIVATE)
+    internal fun trackRoiPrefs() = getSharedPreferences("easyscanner_track_roi", MODE_PRIVATE)
 
-    private fun currentTrackRoiRefDepthM(): Double {
+    internal fun currentTrackRoiRefDepthM(): Double {
         val liveD = runCatching { camera.focusDiopters?.toDouble() }.getOrNull()
         if (liveD != null && liveD.isFinite() && liveD > 0.5) {
             return (1.0 / liveD).coerceIn(0.12, 1.5)
@@ -2628,7 +2634,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return 0.35
     }
 
-    private fun initTrackRoiUi() {
+    internal fun initTrackRoiUi() {
         val p = trackRoiPrefs()
         val savedMode = p.getString("mode", null)
         trackRoiEnabled = when (savedMode) {
@@ -2662,9 +2668,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioPointsAndPreScanUi()
     }
 
-    private var usbLaserSwitch: UsbLaserSwitch? = null
+    internal var usbLaserSwitch: UsbLaserSwitch? = null
 
-    private fun initUsbLaserSwitchUi() {
+    internal fun initUsbLaserSwitchUi() {
         b.usbLaserButton.setOnClickListener {
             onLaserSwitchTapped()
         }
@@ -2709,7 +2715,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Toggles physical USB Arduino laser power when attached, or toggles software `laser_enabled`
      * ON/OFF directly when running without a USB switch so GPU/CPU laser search can always be shut off.
      */
-    private fun onLaserSwitchTapped() {
+    internal fun onLaserSwitchTapped() {
         val sw = usbLaserSwitch
         if (sw != null && (sw.currentState != UsbLaserSwitch.State.DISCONNECTED || sw.hasSupportedUsbDevice())) {
             sw.toggle()
@@ -2726,12 +2732,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         showToast(msg, Toast.LENGTH_SHORT)
     }
 
-    private fun syncLaserSwitchUi() {
+    internal fun syncLaserSwitchUi() {
         if (!::b.isInitialized) return
         updateUsbLaserButton(usbLaserSwitch?.currentState ?: UsbLaserSwitch.State.DISCONNECTED, "")
     }
 
-    private fun updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
+    internal fun updateUsbLaserButton(st: UsbLaserSwitch.State, detail: String) {
         val btn = b.usbLaserButton
         val softOn = laserEnabled()
         btn.visibility = View.VISIBLE
@@ -2838,12 +2844,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncVioKeyframeSpacing()
     }
 
-    private fun currentTrackRoiQuotaPct(): Int =
+    internal fun currentTrackRoiQuotaPct(): Int =
         (settings?.trackRoiQuotaPct ?: AppSettings.DEFAULT_TRACK_ROI_QUOTA_PCT).coerceIn(30, 95)
 
-    private fun currentTrackRoiQuotaFrac(): Float = currentTrackRoiQuotaPct() / 100f
+    internal fun currentTrackRoiQuotaFrac(): Float = currentTrackRoiQuotaPct() / 100f
 
-    private fun syncTrackRoiQuotaToPipeline() {
+    internal fun syncTrackRoiQuotaToPipeline() {
         val pct = currentTrackRoiQuotaPct()
         val qFrac = pct / 100f
         val procReady = ::processor.isInitialized
@@ -2865,7 +2871,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         updateScanBoxBar()
     }
 
-    private fun applyTrackRoiQuotaPct(pct: Int, notify: Boolean = true) {
+    internal fun applyTrackRoiQuotaPct(pct: Int, notify: Boolean = true) {
         val clamped = pct.coerceIn(30, 95)
         AppSettings.saveTrackRoiQuotaPct(this, clamped)
         settings = AppSettings.load(this)
@@ -2875,14 +2881,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun cycleTrackRoiQuotaPct() {
+    internal fun cycleTrackRoiQuotaPct() {
         val cur = currentTrackRoiQuotaPct()
         val presets = intArrayOf(50, 60, 70, 80, 90, 95)
         val next = presets.firstOrNull { it > cur } ?: presets[0]
         applyTrackRoiQuotaPct(next, notify = true)
     }
 
-    private fun showTrackRoiQuotaDialog() {
+    internal fun showTrackRoiQuotaDialog() {
         val d = resources.displayMetrics.density
         var chosen = currentTrackRoiQuotaPct()
         val root = android.widget.LinearLayout(this).apply {
@@ -2937,7 +2943,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             .show()
     }
 
-    private fun updateTrackRoiButtonStyle() {
+    internal fun updateTrackRoiButtonStyle() {
         if (!::b.isInitialized) return
         val dp = resources.displayMetrics.density
         val on = trackRoiEnabled
@@ -2976,7 +2982,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun syncTrackRoiUi() {
+    internal fun syncTrackRoiUi() {
         val qPct = currentTrackRoiQuotaPct()
         val qFrac = qPct / 100f
         val procReady = ::processor.isInitialized
@@ -3007,7 +3013,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         updateScanBoxBar()
     }
 
-    private fun toggleTrackRoiEnabled() {
+    internal fun toggleTrackRoiEnabled() {
         trackRoiEnabled = !trackRoiEnabled
         trackRoiPrefs().edit()
             .putString("mode", if (trackRoiEnabled) "3D" else "OFF")
@@ -3027,7 +3033,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
-    private fun syncVioPointsAndPreScanUi() {
+    internal fun syncVioPointsAndPreScanUi() {
         val recNow = processor.recordingActive
         val preScanEffective = preScanVioActive && !recNow && photoDir == null && splatSession == null
         processor.showVioMemoryPoints = vioPointsOverlayEnabled
@@ -3169,7 +3175,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private data class PreScanStripStyle(
+    internal data class PreScanStripStyle(
         val key: String,
         val statusText: String,
         val actionText: String,
@@ -3181,9 +3187,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val actionTextCol: Int,
     )
 
-    private data class Quintuple<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+    internal data class Quintuple<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
 
-    private fun toggleVioPointsOverlay() {
+    internal fun toggleVioPointsOverlay() {
         vioPointsOverlayEnabled = !vioPointsOverlayEnabled
         trackRoiPrefs().edit().putBoolean("vio_points_overlay", vioPointsOverlayEnabled).apply()
         syncVioPointsAndPreScanUi()
@@ -3195,7 +3201,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
-    private fun clearPreScanPhotos(deleteFiles: Boolean) {
+    internal fun clearPreScanPhotos(deleteFiles: Boolean) {
         val old = preScanPhotoSession
         preScanPhotoSession = null
         if (old != null) {
@@ -3222,7 +3228,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * (whether entered via the `PRE-VIO` button, locking the 3D Scan Box, or resuming via dialog).
      * Turns the USB laser OFF automatically so every pre-scan photo is glare-free.
      */
-    private fun ensurePreScanPhotoCaptureActive(resetDomeToAnchor: Boolean = false) {
+    internal fun ensurePreScanPhotoCaptureActive(resetDomeToAnchor: Boolean = false) {
         if (expert || photoDir != null || splatSession != null) return
         if (wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY) return
         if (::tagTracker.isInitialized && tagTracker.mode == TagTracker.Mode.TAGS_ONLY) return
@@ -3248,7 +3254,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Starts zero-lag `1920x1440` Lucky-Frame RGB photo capture directly off the live Wide stream
      * during Pre-Scan VIO (laser OFF, zero Camera2 session reopen, zero VIO interruption).
      */
-    private fun startPreScanPhotoCapture() {
+    internal fun startPreScanPhotoCapture() {
         clearPreScanPhotos(deleteFiles = true)
         if (photoDir != null || splatSession != null) return
         val stageDir = File(cacheDir, "prescan-photos-${System.currentTimeMillis()}").apply { mkdirs() }
@@ -3259,7 +3265,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         attachPreScanPhotoHook(ps)
     }
 
-    private fun attachPreScanPhotoHook(session: SplatCaptureSession) {
+    internal fun attachPreScanPhotoHook(session: SplatCaptureSession) {
         splatLuckyBurst.cancel()
         processor.splatAutoCaptureHook = null
         val spacingDeg = splatSpacingDegPref()
@@ -3340,7 +3346,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun clearVioMemoryForPreScan() {
+    internal fun clearVioMemoryForPreScan() {
         vio?.resetLoopMap()
         processor.vioMemoryOverlay.clear()
         clearPreScanPhotos(deleteFiles = true)
@@ -3351,7 +3357,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, "VIO keyframes & pre-scan photos cleared — ready for fresh orbit", Toast.LENGTH_SHORT).show()
     }
 
-    private fun onPreScanVioButtonClick() {
+    internal fun onPreScanVioButtonClick() {
         if (vioStarting) return
         val cur = vio
         if (cur != null && !cur.released && cur.tracking) {
@@ -3420,7 +3426,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         ).show()
     }
 
-    private fun showPreScanVioDialog() {
+    internal fun showPreScanVioDialog() {
         if (vioStarting) return
         val cur = vio ?: return
         if (cur.released || !cur.tracking) return
@@ -3565,7 +3571,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
-    private fun syncZuptToggleUi(cfg: ZuptCalibration.Config = ZuptCalibration.load(filesDir)) {
+    internal fun syncZuptToggleUi(cfg: ZuptCalibration.Config = ZuptCalibration.load(filesDir)) {
         cachedZuptEnabled = cfg.enabled
         val dp = resources.displayMetrics.density
         val bg = android.graphics.drawable.GradientDrawable().apply {
@@ -3584,7 +3590,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.zuptToggleButton.setTextColor(if (cfg.enabled) 0xFFD1FAE5.toInt() else 0xFFFECACA.toInt())
     }
 
-    private fun toggleZuptEnabled() {
+    internal fun toggleZuptEnabled() {
         val next = ZuptCalibration.setEnabled(filesDir, !ZuptCalibration.isEnabled(filesDir))
         vio?.applyZuptConfig(next)
         syncZuptToggleUi(next)
@@ -3599,2839 +3605,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
-    /**
-     * 5-cycle **Hold Still vs. Very Slow Creep** ZUPT calibration with a live sensitivity slider
-     * and mode selector (`Full` / `Vel-only` / `Off`) that update SuperVINS in real time while
-     * the dialog is open.
-     */
-    private fun showZuptCalibrationDialog() {
-        if (zuptCalibDialog?.isShowing == true || imuTrustCalibDialog?.isShowing == true) return
-        if (captureActive || focusCurveActive || fullRigCalibActive) {
-            Toast.makeText(this, "Finish the current capture or calibration first.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val dp = resources.displayMetrics.density
-        fun px(v: Int) = (v * dp).toInt()
 
-        val imuFloor = ZuptCalibration.readImuNoiseFloor(filesDir)
-        var activeCfg = ZuptCalibration.load(filesDir)
-
-        val scroll = android.widget.ScrollView(this)
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(px(18), px(12), px(18), px(6))
-        }
-        scroll.addView(col)
-
-        val phaseBanner = TextView(this).apply {
-            textSize = 18f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(px(12), px(9), px(12), px(9))
-            setBackgroundColor(0xFF263238.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            text = "Starting SuperVINS VIO…"
-        }
-        col.addView(phaseBanner)
-
-        // Live optical/VIO speed coach banner shown during calibration staging, countdown & recording.
-        val speedBanner = TextView(this).apply {
-            textSize = 15f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(px(10), px(7), px(10), px(7))
-            setBackgroundColor(0xFF1E293B.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            text = "SPEED: 0.0 cm/s"
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = px(5) }
-        }
-        col.addView(speedBanner)
-
-        val liveStatusBadge = TextView(this).apply {
-            textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(px(10), px(7), px(10), px(7))
-            setBackgroundColor(0xFF37474F.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            text = "○ Waiting for VIO…"
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = px(6) }
-        }
-        col.addView(liveStatusBadge)
-
-        val progress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            progress = 0
-            setPadding(0, px(8), 0, px(2))
-        }
-        col.addView(progress)
-
-        val liveMetrics = TextView(this).apply {
-            textSize = 11.5f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(0, px(4), 0, px(4))
-            text = "Waiting for VIO initialization…"
-        }
-        col.addView(liveMetrics)
-
-        val controlsGroup = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        col.addView(controlsGroup)
-
-        var baseSnapshotCfg = activeCfg
-        var updatingSliders = false
-
-        fun makeHelpText(msg: String): TextView = TextView(this).apply {
-            text = msg
-            textSize = 11f
-            setTextColor(0xFFB0BEC5.toInt())
-            setPadding(0, 0, 0, px(6))
-        }
-
-        // Master ZUPT On/Off switch: cleanly toggles ZUPT without erasing saved Auto/Manual or sigma_p settings.
-        val masterSwitchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(10), px(8), px(10), px(8))
-            setBackgroundColor(0xFF14532D.toInt())
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = px(6) }
-        }
-        val masterSwitchLabel = TextView(this).apply {
-            text = "Zero-Velocity Update (ZUPT)"
-            textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(0xFFFFFFFF.toInt())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val masterSwitch = androidx.appcompat.widget.SwitchCompat(this).apply {
-            isChecked = activeCfg.enabled
-            text = if (activeCfg.enabled) "ON  " else "OFF "
-            setTextColor(0xFFFFFFFF.toInt())
-        }
-        masterSwitchRow.addView(masterSwitchLabel)
-        masterSwitchRow.addView(masterSwitch)
-        controlsGroup.addView(masterSwitchRow)
-
-        // Top source selector: Auto-Adjust (Live) vs Manual / Calibrated.
-        val sourceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, px(6), 0, px(2))
-        }
-        fun makeModeBtn(label: String): Button = Button(this).apply {
-            text = label
-            textSize = 12f
-            isAllCaps = false
-            layoutParams = LinearLayout.LayoutParams(0, px(36), 1f).apply {
-                setMargins(px(2), 0, px(2), 0)
-            }
-        }
-        val btnAuto = makeModeBtn("Auto-Adjust (Live)")
-        val btnManual = makeModeBtn("Manual Sliders")
-        sourceRow.addView(btnAuto)
-        sourceRow.addView(btnManual)
-        controlsGroup.addView(sourceRow)
-
-        // Live ZUPT mode switcher: Full / Vel-only (when ZUPT is ON).
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, px(2), 0, px(4))
-        }
-        val btnFull = makeModeBtn("Full ZUPT")
-        val btnVelOnly = makeModeBtn("Vel-only")
-        modeRow.addView(btnFull)
-        modeRow.addView(btnVelOnly)
-        controlsGroup.addView(modeRow)
-
-        val autoLockNotice = TextView(this).apply {
-            textSize = 11.5f
-            setTextColor(0xFF81D4FA.toInt())
-            setPadding(px(6), px(4), px(6), px(4))
-            setBackgroundColor(0x220277BD)
-            text = "Auto-Adjust ON — manual sliders are disabled. Live metric flow, noise-floor adapter & lock-anchor override manual thresholds automatically."
-        }
-        controlsGroup.addView(autoLockNotice)
-
-        val manualControlsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        controlsGroup.addView(manualControlsContainer)
-
-        // 1. Master Sensitivity Slider (0.30x .. 2.50x in 0.05x steps -> progress 0..44).
-        val sensLabel = TextView(this).apply {
-            textSize = 13.5f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, px(8), 0, px(2))
-        }
-        manualControlsContainer.addView(sensLabel)
-
-        fun scaleToProgress(scale: Double): Int =
-            (((scale.coerceIn(ZuptCalibration.MIN_SENSITIVITY_SCALE, ZuptCalibration.MAX_SENSITIVITY_SCALE) -
-                ZuptCalibration.MIN_SENSITIVITY_SCALE) / 0.05).roundToInt()).coerceIn(0, 44)
-
-        fun progressToScale(prog: Int): Double =
-            (ZuptCalibration.MIN_SENSITIVITY_SCALE + prog.coerceIn(0, 44) * 0.05)
-                .coerceIn(ZuptCalibration.MIN_SENSITIVITY_SCALE, ZuptCalibration.MAX_SENSITIVITY_SCALE)
-
-        val sensSeek = SeekBar(this).apply {
-            this.max = 44
-            this.progress = scaleToProgress(activeCfg.clampedSensitivity())
-        }
-        manualControlsContainer.addView(sensSeek)
-
-        val sensHints = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(TextView(this@MainActivity).apply {
-                text = "◀ Strict (breaks faster)"
-                textSize = 11f
-                layoutParams = lp
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "Locks easier ▶"
-                textSize = 11f
-                gravity = Gravity.END
-                layoutParams = lp
-            })
-        }
-        manualControlsContainer.addView(sensHints)
-        manualControlsContainer.addView(makeHelpText("Scales all manual motion cutoffs together. Left = breaks ZUPT faster on tiny creep; right = locks easier under hand tremor."))
-
-        // 2. Fine Adjustments header + collapsible container (collapsed when Auto-Adjust is ON so viewfinder stays open).
-        var fineExpanded = !activeCfg.autoAdjust
-        val fineHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, px(6), 0, px(2))
-        }
-        val fineToggleText = TextView(this).apply {
-            text = if (fineExpanded) "▾ Fine Adjustments" else "▸ Fine Adjustments"
-            textSize = 13f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val btnResetFine = Button(this).apply {
-            text = "Reset 1.00×"
-            textSize = 11f
-            isAllCaps = false
-            setPadding(px(10), 0, px(10), 0)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(32))
-        }
-        fineHeaderRow.addView(fineToggleText)
-        fineHeaderRow.addView(btnResetFine)
-        manualControlsContainer.addView(fineHeaderRow)
-
-        val fineContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(px(8), px(4), px(4), px(2))
-            setBackgroundColor(0x18FFFFFF)
-            visibility = if (fineExpanded) View.VISIBLE else View.GONE
-        }
-        manualControlsContainer.addView(fineContainer)
-
-        fineToggleText.setOnClickListener {
-            fineExpanded = !fineExpanded
-            fineContainer.visibility = if (fineExpanded) View.VISIBLE else View.GONE
-            fineToggleText.text = if (fineExpanded) "▾ Fine Adjustments" else "▸ Fine Adjustments"
-        }
-
-        fun makeFineSlider(maxSteps: Int, help: String): Pair<TextView, SeekBar> {
-            val lbl = TextView(this).apply {
-                textSize = 12f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(0, px(3), 0, 0)
-            }
-            val sb = SeekBar(this).apply { this.max = maxSteps }
-            fineContainer.addView(lbl)
-            fineContainer.addView(sb)
-            fineContainer.addView(makeHelpText(help))
-            return lbl to sb
-        }
-
-        // Fine 1: Visual Flow Cutoff (1.0 .. 25.0 px/s, step 0.5 -> 0..48)
-        val (flowLabel, flowSeek) = makeFineSlider(
-            48,
-            "Camera translation limit (coherent px/s). Lower breaks ZUPT on slower straight or closer/back creep; higher tolerates more handheld sway.",
-        )
-        // Fine 2: Gyro Rotation Cutoff (0.8 .. 10.0 deg/s, step 0.2 -> 0..46)
-        val (gyroLabel, gyroSeek) = makeFineSlider(
-            46,
-            "Allowed wrist rotation while locked (°/s, floored by IMU calibration). Raise if hand wobble breaks ZUPT; lower to release faster on slow arcs.",
-        )
-        // Fine 3: Accel Vibration Cutoff (0.05 .. 0.40 m/s², step 0.01 -> 0..35)
-        val (accLabel, accSeek) = makeFineSlider(
-            35,
-            "Allowed accelerometer shake while still (m/s², floored by IMU calibration). Raise if hand tremor breaks ZUPT; lower to catch sudden starts sooner.",
-        )
-        // Fine 4: Velocity Lock Strength sigma_v (5 .. 40 mm/s, step 1 -> 0..35)
-        val (velSigmaLabel, velSigmaSeek) = makeFineSlider(
-            35,
-            "How firmly ZUPT pulls VIO velocity to 0 when locked. Lower = firmer stop against stationary drift; higher = gentler pull.",
-        )
-        // Fine 5: Position Hold Strength sigma_p (0 = Off, 1..14 = 2..15 mm)
-        val (posSigmaLabel, posSigmaSeek) = makeFineSlider(
-            14,
-            "How firmly ZUPT pins consecutive still frames together. Lower = tighter position lock; 0 (Off) = velocity-only ZUPT with no position clamp.",
-        )
-
-        val instructions = TextView(this).apply {
-            textSize = 11.5f
-            setPadding(0, px(6), 0, px(4))
-            text = "Tap ChArUco Auto-Tune to open the live board viewfinder, line up your board until corners lock, then tap Start (40 s) to replay SuperVINS across 15 ZUPT configs against 0.2 mm optical ground truth."
-        }
-        controlsGroup.addView(instructions)
-
-        val resultView = TextView(this).apply {
-            textSize = 11.5f
-            setPadding(0, px(2), 0, px(4))
-            visibility = View.VISIBLE
-        }
-        controlsGroup.addView(resultView)
-
-        var running = false
-        var boardTuneStaging = false
-        var boardTuneCountdown = false
-        var boardTuneRecording = false
-        var boardTuneSolving = false
-        var finished = false
-        var startWallMs = 0L
-        var countdownStartMs = 0L
-        var lastPhaseIdx = -1
-        var failureNote: String? = null
-        var lastAutoTuneScorecard: String? = null
-        var lastRecordedSample: ZuptCalibration.MotionSample? = null
-        val stillSamples = ArrayList<ZuptCalibration.MotionSample>(256)
-        val slowMoveSamples = ArrayList<ZuptCalibration.MotionSample>(320)
-        val gtLock = Any()
-        val gtTsList = ArrayList<Double>(1400)
-        val gtXyzList = ArrayList<Double>(4200)
-        var cfgBeforeBoardTune = activeCfg
-        // Rolling 0.25 s optical board-speed ring (mm -> cm/s) for live pacing feedback.
-        val speedRingCap = 14
-        val speedRingTs = DoubleArray(speedRingCap)
-        val speedRingX = DoubleArray(speedRingCap)
-        val speedRingY = DoubleArray(speedRingCap)
-        val speedRingZ = DoubleArray(speedRingCap)
-        var speedRingCount = 0
-        var speedRingHead = 0
-        var smoothSpeedCmS = Double.NaN
-        var smoothSpeedFromBoard = false
-
-        fun flowToProg(pxps: Double): Int = (((pxps.coerceIn(1.0, 25.0) - 1.0) / 0.5).roundToInt()).coerceIn(0, 48)
-        fun progToFlow(p: Int): Double = 1.0 + p.coerceIn(0, 48) * 0.5
-
-        fun gyroDegToProg(deg: Double): Int = (((deg.coerceIn(0.8, 10.0) - 0.8) / 0.2).roundToInt()).coerceIn(0, 46)
-        fun progToGyroDeg(p: Int): Double = 0.8 + p.coerceIn(0, 46) * 0.2
-
-        fun accToProg(acc: Double): Int = (((acc.coerceIn(0.05, 0.40) - 0.05) / 0.01).roundToInt()).coerceIn(0, 35)
-        fun progToAcc(p: Int): Double = 0.05 + p.coerceIn(0, 35) * 0.01
-
-        fun velSigmaToProg(mps: Double): Int = ((mps * 1000.0).roundToInt() - 5).coerceIn(0, 35)
-        fun progToVelSigma(p: Int): Double = (5 + p.coerceIn(0, 35)) / 1000.0
-
-        fun posSigmaToProg(m: Double): Int =
-            if (m <= 0.0005) 0 else ((m * 1000.0).roundToInt() - 1).coerceIn(1, 14)
-        fun progToPosSigma(p: Int): Double =
-            if (p <= 0) 0.0 else (p.coerceIn(1, 14) + 1) / 1000.0
-
-        fun refreshControls() {
-            updatingSliders = true
-            try {
-                val s = activeCfg.clampedSensitivity()
-                val effGyroDeg = activeCfg.effectiveMeanGyroRadps(imuFloor) * (180.0 / kotlin.math.PI)
-                val effPeakDeg = activeCfg.effectivePeakGyroRadps(imuFloor) * (180.0 / kotlin.math.PI)
-                val effAcc = activeCfg.effectiveAccStdMps2(imuFloor)
-                val effCoh = activeCfg.effectiveFlowCohRatePxps()
-                val effMed = activeCfg.effectiveFlowMedRatePxps()
-                val effP75 = activeCfg.effectiveFlowP75RatePxps()
-
-                sensLabel.text = String.format(
-                    Locale.US,
-                    "Master Sensitivity: %.2f×  (gyro ≤%.2f°/s · coh ≤%.1f px/s)",
-                    s, effGyroDeg, effCoh,
-                )
-                flowLabel.text = String.format(
-                    Locale.US,
-                    "Visual Flow Cutoff: %.1f px/s  (med ≤%.1f · p75 ≤%.1f)",
-                    effCoh, effMed, effP75,
-                )
-                gyroLabel.text = String.format(
-                    Locale.US,
-                    "Gyro Rotation Cutoff: %.2f°/s  (peak ≤%.2f°/s)",
-                    effGyroDeg, effPeakDeg,
-                )
-                accLabel.text = String.format(Locale.US, "Accel Vibration Cutoff: %.2f m/s²", effAcc)
-                velSigmaLabel.text = String.format(Locale.US, "Velocity Lock Strength (σ_v): %.0f mm/s", activeCfg.sigmaVelMps * 1000.0)
-                posSigmaLabel.text = if (activeCfg.sigmaPosM <= 0.0005) {
-                    "Position Hold Strength (σ_p): Off (velocity-only)"
-                } else {
-                    String.format(Locale.US, "Position Hold Strength (σ_p): %.0f mm", activeCfg.sigmaPosM * 1000.0)
-                }
-
-                sensSeek.progress = scaleToProgress(s)
-                flowSeek.progress = flowToProg(effCoh)
-                gyroSeek.progress = gyroDegToProg(effGyroDeg)
-                accSeek.progress = accToProg(effAcc)
-                velSigmaSeek.progress = velSigmaToProg(activeCfg.sigmaVelMps)
-                posSigmaSeek.progress = posSigmaToProg(activeCfg.sigmaPosM)
-
-                masterSwitch.isChecked = activeCfg.enabled
-                masterSwitch.isEnabled = !running
-                masterSwitch.text = if (activeCfg.enabled) "ON  " else "OFF "
-                masterSwitchRow.setBackgroundColor(if (activeCfg.enabled) 0xFF14532D.toInt() else 0xFF451A1A.toInt())
-                masterSwitchRow.alpha = if (running) 0.45f else 1.0f
-
-                val isFull = activeCfg.sigmaPosM > 0.0
-                val isVel = activeCfg.sigmaPosM <= 0.0
-                val controlsActive = !running && activeCfg.enabled
-                fun styleBtn(b: Button, selected: Boolean, activeColor: Int) {
-                    b.setBackgroundColor(if (selected) activeColor else 0xFF37474F.toInt())
-                    b.setTextColor(0xFFFFFFFF.toInt())
-                    b.isEnabled = controlsActive
-                    b.alpha = if (controlsActive) 1.0f else 0.35f
-                }
-                styleBtn(btnAuto, activeCfg.autoAdjust, 0xFF0277BD.toInt())
-                styleBtn(btnManual, !activeCfg.autoAdjust, 0xFF2E7D32.toInt())
-                styleBtn(btnFull, isFull, 0xFF1B5E20.toInt())
-                styleBtn(btnVelOnly, isVel, 0xFF00695C.toInt())
-
-                val manualEditable = !running && activeCfg.enabled && !activeCfg.autoAdjust
-                if (!activeCfg.enabled) {
-                    autoLockNotice.visibility = View.VISIBLE
-                    autoLockNotice.setTextColor(0xFFFFCDD2.toInt())
-                    autoLockNotice.setBackgroundColor(0x28EF5350)
-                    autoLockNotice.text = "ZUPT is OFF — SuperVINS runs completely unconstrained. Your Auto/Manual & slider settings are preserved and restored when switched back ON."
-                } else if (activeCfg.autoAdjust) {
-                    autoLockNotice.visibility = View.VISIBLE
-                    autoLockNotice.setTextColor(0xFF81D4FA.toInt())
-                    autoLockNotice.setBackgroundColor(0x220277BD)
-                    autoLockNotice.text = "Auto-Adjust ON — manual sliders are disabled. Live metric flow, noise-floor adapter & lock-anchor override manual thresholds automatically."
-                } else {
-                    autoLockNotice.visibility = View.GONE
-                }
-                manualControlsContainer.alpha = if (manualEditable) 1.0f else 0.35f
-                btnResetFine.isEnabled = manualEditable
-                for (sb in listOf(sensSeek, flowSeek, gyroSeek, accSeek, velSigmaSeek, posSigmaSeek)) {
-                    sb.isEnabled = manualEditable
-                }
-
-                val lines = StringBuilder()
-                failureNote?.let { lines.append(it).append("\n\n") }
-                lastAutoTuneScorecard?.let { lines.append(it).append("\n\n") }
-                lines.append(activeCfg.summary(imuFloor))
-                if (activeCfg.note.isNotBlank()) lines.append('\n').append(activeCfg.note)
-                if (activeCfg.diagnostics.isNotBlank()) lines.append('\n').append(activeCfg.diagnostics)
-                resultView.text = lines.toString()
-            } finally {
-                updatingSliders = false
-            }
-        }
-
-        fun applyLiveConfig(saveToDisk: Boolean) {
-            failureNote = null
-            if (!activeCfg.autoAdjust && stillSamples.isNotEmpty() && slowMoveSamples.isNotEmpty()) {
-                activeCfg = activeCfg.reEvaluate(stillSamples, slowMoveSamples, imuFloor)
-            }
-            if (!running) {
-                vio?.applyZuptConfig(activeCfg)
-            }
-            if (saveToDisk) {
-                ZuptCalibration.save(filesDir, activeCfg)
-                android.util.Log.i("ZuptCalibration", "Live config saved: ${activeCfg.summary(imuFloor)}")
-            }
-            syncZuptToggleUi(activeCfg)
-            refreshControls()
-        }
-
-        fun bindLiveSeek(sb: SeekBar, onChange: (Int) -> Unit) {
-            sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, prog: Int, fromUser: Boolean) {
-                    if (!fromUser || running || updatingSliders || !activeCfg.enabled || activeCfg.autoAdjust) return
-                    onChange(prog)
-                    applyLiveConfig(saveToDisk = false)
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    if (running || updatingSliders || !activeCfg.enabled || activeCfg.autoAdjust) return
-                    applyLiveConfig(saveToDisk = true)
-                }
-            })
-        }
-
-        masterSwitch.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingSliders || running) return@setOnCheckedChangeListener
-            activeCfg = activeCfg.copy(enabled = isChecked)
-            applyLiveConfig(saveToDisk = true)
-        }
-
-        btnAuto.setOnClickListener {
-            if (running || !activeCfg.enabled) return@setOnClickListener
-            activeCfg = activeCfg.copy(autoAdjust = true)
-            applyLiveConfig(saveToDisk = true)
-        }
-        btnManual.setOnClickListener {
-            if (running || !activeCfg.enabled) return@setOnClickListener
-            activeCfg = activeCfg.copy(autoAdjust = false)
-            applyLiveConfig(saveToDisk = true)
-        }
-
-        bindLiveSeek(sensSeek) { prog ->
-            activeCfg = activeCfg.copy(sensitivityScale = progressToScale(prog))
-        }
-        bindLiveSeek(flowSeek) { prog ->
-            activeCfg = activeCfg.withEffectiveFlowCohRate(progToFlow(prog), imuFloor)
-        }
-        bindLiveSeek(gyroSeek) { prog ->
-            activeCfg = activeCfg.withEffectiveMeanGyroDeg(progToGyroDeg(prog), imuFloor)
-        }
-        bindLiveSeek(accSeek) { prog ->
-            activeCfg = activeCfg.withEffectiveAccStd(progToAcc(prog), imuFloor)
-        }
-        bindLiveSeek(velSigmaSeek) { prog ->
-            activeCfg = activeCfg.copy(sigmaVelMps = progToVelSigma(prog))
-        }
-        bindLiveSeek(posSigmaSeek) { prog ->
-            activeCfg = activeCfg.copy(sigmaPosM = progToPosSigma(prog))
-        }
-
-        btnResetFine.setOnClickListener {
-            if (running || !activeCfg.enabled || activeCfg.autoAdjust) return@setOnClickListener
-            activeCfg = baseSnapshotCfg.copy(autoAdjust = false, sensitivityScale = 1.0)
-            applyLiveConfig(saveToDisk = true)
-        }
-
-        btnFull.setOnClickListener {
-            if (running || !activeCfg.enabled) return@setOnClickListener
-            val keepPos = if (activeCfg.sigmaPosM > 0.0005) activeCfg.sigmaPosM else 0.006
-            activeCfg = activeCfg.copy(sigmaPosM = keepPos)
-            applyLiveConfig(saveToDisk = true)
-        }
-        btnVelOnly.setOnClickListener {
-            if (running || !activeCfg.enabled) return@setOnClickListener
-            activeCfg = activeCfg.copy(sigmaPosM = 0.0)
-            applyLiveConfig(saveToDisk = true)
-        }
-
-        refreshControls()
-
-        // Ensure VIO is running and apply the live ZUPT config immediately so the slider works live.
-        ensureVio {
-            val v = vio ?: return@ensureVio
-            if (!v.tracking) {
-                v.warmupDone = false
-                v.startTrackingSilent()
-            }
-            v.applyZuptConfig(if (running) ZuptCalibration.disabledForCalibration() else activeCfg)
-        }
-
-        // 10 phases = 5 cycles of [STILL (8.0 s), VERY SLOW CREEP (8.0 s)] after a 3.0 s prep countdown.
-        val prepCountdownMs = 3000L
-        val totalCycleMs = ZuptCalibration.STILL_MS + ZuptCalibration.SLOW_MOVE_MS
-        val totalDurationMs = totalCycleMs * ZuptCalibration.CYCLES
-
-        // 5-phase 40.0 s ChArUco Instrumental Auto-Tune sweep (8.0 s per move, starts after 3.0 s prep countdown):
-        // [0..8s] init circle, [8..16s] hold still, [16..24s] very slow creep,
-        // [24..32s] slow arc + up/down, [32..40s] return & hold still.
-        val boardPhaseEndsMs = longArrayOf(8000L, 16000L, 24000L, 32000L, 40000L)
-        val boardPhasePrompts = arrayOf(
-            "1/5 · GENTLE CIRCLE over board",
-            "2/5 · HOLD STILL over board",
-            "3/5 · VERY SLOW CREEP (1-2.5 cm/s)",
-            "4/5 · SLOW ARC + UP/DOWN",
-            "5/5 · RETURN & HOLD STILL",
-        )
-        val boardPhaseShortNext = arrayOf(
-            "Gentle circle",
-            "Hold still",
-            "Slow creep 1-2.5 cm/s",
-            "Slow arc + up/down",
-            "Hold still",
-        )
-        val boardPhaseColors = intArrayOf(
-            0xFF0277BD.toInt(),
-            0xFF00695C.toInt(),
-            0xFFE65100.toInt(),
-            0xFFEF6C00.toInt(),
-            0xFF00695C.toInt(),
-        )
-        val boardTotalMs = boardPhaseEndsMs.last()
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("ZUPT Auto-Tune & Live Sensitivity")
-            .setView(scroll)
-            .setPositiveButton("ChArUco Auto-Tune", null)
-            .setNeutralButton("5-Cycle (No Board)", null)
-            .setNegativeButton("Close", null)
-            .create()
-        dlg.setCanceledOnTouchOutside(false)
-
-        fun setCompactHudMode(compact: Boolean) {
-            controlsGroup.visibility = if (compact) View.GONE else View.VISIBLE
-            dlg.window?.let { w ->
-                w.setGravity(Gravity.BOTTOM)
-                w.setDimAmount(if (compact) 0.0f else 0.12f)
-            }
-        }
-
-        fun enterBoardAutoTuneStaging() {
-            val v = vio
-            if (v == null || !v.initialized) {
-                Toast.makeText(this, "Move phone gently until VIO is initialized first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            boardTuneStaging = true
-            boardTuneCountdown = false
-            boardTuneRecording = false
-            boardTuneSolving = false
-            running = false
-            finished = false
-            progress.progress = 0
-            speedBanner.visibility = View.VISIBLE
-            setCompactHudMode(true)
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Start (40 s)"
-                isEnabled = processor.results.latest()?.flag(FrameResult.H.DETECTED) == true
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Back"
-                isEnabled = true
-            }
-        }
-
-        fun exitBoardAutoTuneStaging() {
-            boardTuneStaging = false
-            boardTuneCountdown = false
-            speedBanner.visibility = View.GONE
-            setCompactHudMode(false)
-            progress.progress = 0
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = if (lastAutoTuneScorecard != null) "Redo Auto-Tune" else "ChArUco Auto-Tune"
-                isEnabled = vio?.initialized == true
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "5-Cycle (No Board)"
-                isEnabled = vio?.initialized == true
-            }
-        }
-
-        fun cancelBoardAutoTuneRecording() {
-            boardTuneCountdown = false
-            boardTuneRecording = false
-            running = false
-            zuptGtSampleHook = null
-            vio?.cancelZuptAutoTune()
-            vio?.applyZuptConfig(cfgBeforeBoardTune)
-            boardTuneStaging = true
-            progress.progress = 0
-            speedBanner.visibility = View.VISIBLE
-            setCompactHudMode(true)
-            refreshControls()
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Start (40 s)"
-                isEnabled = processor.results.latest()?.flag(FrameResult.H.DETECTED) == true
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Back"
-                isEnabled = true
-            }
-        }
-
-        fun cancelFiveCycleRun() {
-            running = false
-            finished = false
-            vio?.applyZuptConfig(activeCfg)
-            speedBanner.visibility = View.GONE
-            progress.progress = 0
-            refreshControls()
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = if (lastAutoTuneScorecard != null) "Redo Auto-Tune" else "ChArUco Auto-Tune"
-                isEnabled = vio?.initialized == true
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "5-Cycle (No Board)"
-                isEnabled = vio?.initialized == true
-            }
-        }
-
-        fun beginBoardCaptureNow() {
-            val v = vio ?: return
-            cfgBeforeBoardTune = activeCfg
-            synchronized(gtLock) {
-                gtTsList.clear()
-                gtXyzList.clear()
-            }
-            failureNote = null
-            lastAutoTuneScorecard = null
-            v.applyZuptConfig(ZuptCalibration.disabledForCalibration())
-            v.startZuptAutoTuneRecord()
-            zuptGtSampleHook = { r ->
-                if (r.flag(FrameResult.H.DETECTED)) {
-                    val rms = r[FrameResult.H.REPROJ_RMS].toDouble()
-                    val cx = r[FrameResult.H.CAM_X].toDouble()
-                    val cy = r[FrameResult.H.CAM_Y].toDouble()
-                    val cz = r[FrameResult.H.CAM_Z].toDouble()
-                    val tdShift = if (v.stereoVioCamera != null) v.stereoUwMinusWideTdSec else 0.0
-                    val ts = r.timestampNs * 1e-9 - tdShift
-                    if (ts > 0.0 && cx.isFinite() && cy.isFinite() && cz.isFinite() &&
-                        (!rms.isFinite() || rms <= 1.5) && kotlin.math.abs(cz) > 50.0
-                    ) {
-                        synchronized(gtLock) {
-                            if (gtTsList.isEmpty() || ts > gtTsList.last()) {
-                                gtTsList.add(ts)
-                                gtXyzList.add(cx * 0.001)
-                                gtXyzList.add(cy * 0.001)
-                                gtXyzList.add(cz * 0.001)
-                            }
-                        }
-                    }
-                }
-            }
-            boardTuneCountdown = false
-            boardTuneRecording = true
-            boardTuneSolving = false
-            lastPhaseIdx = -1
-            startWallMs = android.os.SystemClock.elapsedRealtime()
-            progress.progress = 0
-            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Recording 40 s…"
-                isEnabled = false
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-        }
-
-        fun startBoardAutoTune() {
-            val v = vio
-            if (v == null || !v.initialized) {
-                Toast.makeText(this, "Move phone gently until VIO is initialized first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            val latestR = processor.results.latest()
-            if (latestR?.flag(FrameResult.H.DETECTED) != true) {
-                Toast.makeText(this, "Point camera at your ChArUco board until corners lock first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            cfgBeforeBoardTune = activeCfg
-            running = true
-            boardTuneStaging = false
-            boardTuneCountdown = true
-            boardTuneRecording = false
-            boardTuneSolving = false
-            finished = false
-            lastPhaseIdx = -1
-            countdownStartMs = android.os.SystemClock.elapsedRealtime()
-            progress.progress = 0
-            speedBanner.visibility = View.VISIBLE
-            setCompactHudMode(true)
-            refreshControls()
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Starting…"
-                isEnabled = false
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-        }
-
-        fun startRun() {
-            val v = vio
-            if (v == null || !v.initialized) {
-                Toast.makeText(this, "Move phone gently until VIO is initialized first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            v.applyZuptConfig(ZuptCalibration.disabledForCalibration())
-            stillSamples.clear()
-            slowMoveSamples.clear()
-            lastRecordedSample = null
-            failureNote = null
-            lastAutoTuneScorecard = null
-            running = true
-            boardTuneStaging = false
-            boardTuneCountdown = false
-            boardTuneRecording = false
-            boardTuneSolving = false
-            finished = false
-            lastPhaseIdx = -1
-            startWallMs = android.os.SystemClock.elapsedRealtime()
-            progress.progress = 0
-            speedBanner.visibility = View.VISIBLE
-            refreshControls()
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-        }
-
-        val tick = object : Runnable {
-            override fun run() {
-                if (!dlg.isShowing) return
-                val v = vio
-                val m = v?.getMotionMetrics()
-                val latestR = processor.results.latest()
-                val boardSeen = latestR?.flag(FrameResult.H.DETECTED) == true
-                val boardCorners = latestR?.get(FrameResult.H.N_CORNERS)?.takeIf { it.isFinite() }?.toInt() ?: 0
-                val boardMarkers = latestR?.get(FrameResult.H.N_MARKERS)?.takeIf { it.isFinite() }?.toInt() ?: 0
-                val boardRms = latestR?.get(FrameResult.H.REPROJ_RMS)?.takeIf { it.isFinite() } ?: Float.NaN
-                val gtCollected = synchronized(gtLock) { gtTsList.size }
-
-                // Update live 0.25 s optical board speed (cm/s) from ChArUco CAM_X/Y/Z; fall back to VIO speed.
-                var instantBoardCmS = Double.NaN
-                if (latestR != null && boardSeen) {
-                    val ts = latestR.timestampNs * 1e-9
-                    val bx = latestR[FrameResult.H.CAM_X].toDouble()
-                    val by = latestR[FrameResult.H.CAM_Y].toDouble()
-                    val bz = latestR[FrameResult.H.CAM_Z].toDouble()
-                    if (ts > 0.0 && bx.isFinite() && by.isFinite() && bz.isFinite()) {
-                        val lastIdx = (speedRingHead - 1 + speedRingCap) % speedRingCap
-                        if (speedRingCount == 0 || ts > speedRingTs[lastIdx] + 1e-4) {
-                            speedRingTs[speedRingHead] = ts
-                            speedRingX[speedRingHead] = bx
-                            speedRingY[speedRingHead] = by
-                            speedRingZ[speedRingHead] = bz
-                            speedRingHead = (speedRingHead + 1) % speedRingCap
-                            if (speedRingCount < speedRingCap) speedRingCount++
-                        }
-                        var refIdx = -1
-                        var bestDiff = Double.MAX_VALUE
-                        for (k in 0 until speedRingCount) {
-                            val idx = (speedRingHead - 1 - k + speedRingCap) % speedRingCap
-                            val dt = ts - speedRingTs[idx]
-                            if (dt in 0.16..0.45) {
-                                val diff = kotlin.math.abs(dt - 0.25)
-                                if (diff < bestDiff) {
-                                    bestDiff = diff
-                                    refIdx = idx
-                                }
-                            }
-                        }
-                        if (refIdx >= 0) {
-                            val dt = ts - speedRingTs[refIdx]
-                            val dx = bx - speedRingX[refIdx]
-                            val dy = by - speedRingY[refIdx]
-                            val dz = bz - speedRingZ[refIdx]
-                            val spd = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) / (dt * 10.0)
-                            if (spd.isFinite() && spd < 250.0) {
-                                instantBoardCmS = spd
-                            }
-                        }
-                    }
-                }
-                val vioSpeedCmS = (v?.velocityNorm() ?: 0.0) * 100.0
-                if (instantBoardCmS.isFinite()) {
-                    smoothSpeedCmS = if (smoothSpeedCmS.isFinite()) 0.65 * smoothSpeedCmS + 0.35 * instantBoardCmS else instantBoardCmS
-                    smoothSpeedFromBoard = true
-                } else {
-                    smoothSpeedCmS = if (smoothSpeedCmS.isFinite()) 0.65 * smoothSpeedCmS + 0.35 * vioSpeedCmS else vioSpeedCmS
-                    smoothSpeedFromBoard = false
-                }
-                val liveSpdCmS = if (smoothSpeedCmS.isFinite()) smoothSpeedCmS else vioSpeedCmS
-                val spdSrc = if (smoothSpeedFromBoard) "board" else "VIO"
-
-                fun renderSpeedCoach(minCmS: Double, maxCmS: Double, label: String, stillOnly: Boolean = false) {
-                    speedBanner.visibility = View.VISIBLE
-                    if (stillOnly) {
-                        val ok = liveSpdCmS <= maxCmS
-                        speedBanner.setBackgroundColor(if (ok) 0xFF1B5E20.toInt() else 0xFFE65100.toInt())
-                        speedBanner.text = String.format(
-                            Locale.US,
-                            "SPEED: %4.1f cm/s (%s) · Target <%s · %s",
-                            liveSpdCmS, spdSrc, label,
-                            if (ok) "✓ STILL" else "● Hold steadier",
-                        )
-                    } else {
-                        val (bg, cue) = when {
-                            liveSpdCmS < minCmS -> 0xFF0277BD.toInt() to "▲ Move slightly faster"
-                            liveSpdCmS > maxCmS -> 0xFFB71C1C.toInt() to "▼ Slow down!"
-                            else -> 0xFF1B5E20.toInt() to "✓ Perfect pace"
-                        }
-                        speedBanner.setBackgroundColor(bg)
-                        speedBanner.text = String.format(
-                            Locale.US,
-                            "SPEED: %4.1f cm/s (%s) · Target %s · %s",
-                            liveSpdCmS, spdSrc, label, cue,
-                        )
-                    }
-                }
-
-                if (m != null) {
-                    val useAutoLive = activeCfg.autoAdjust && m.liveMaxFlowCohRatePxps > 0.0
-                    val gyroDeg = m.meanGyroRadps * (180.0 / kotlin.math.PI)
-                    val effGyroDeg = (if (useAutoLive && m.liveMaxMeanGyroRadps > 0.0) m.liveMaxMeanGyroRadps else activeCfg.effectiveMeanGyroRadps(imuFloor)) * (180.0 / kotlin.math.PI)
-                    val effAcc = if (useAutoLive && m.liveMaxAccStdMps2 > 0.0) m.liveMaxAccStdMps2 else activeCfg.effectiveAccStdMps2(imuFloor)
-                    val effCoh = if (useAutoLive) m.liveMaxFlowCohRatePxps else activeCfg.effectiveFlowCohRatePxps()
-                    val effMed = if (useAutoLive && m.liveMaxFlowMedRatePxps > 0.0) m.liveMaxFlowMedRatePxps else activeCfg.effectiveFlowMedRatePxps()
-                    val effP75 = if (useAutoLive && m.liveMaxFlowP75RatePxps > 0.0) m.liveMaxFlowP75RatePxps else activeCfg.effectiveFlowP75RatePxps()
-                    val effAnchor = (0.45 * effCoh).coerceIn(1.5, 4.5)
-                    val speedMmS = v.velocityNorm() * 1000.0
-                    val visMmS = m.visSpeedMps * 1000.0
-                    val depthCm = m.sceneDepthM * 100.0
-                    val pathMm = v.traveledMeters() * 1000.0
-                    val wPct = (m.zuptWeight * 100.0).roundToInt()
-                    val srcTag = if (activeCfg.autoAdjust) "AUTO" else "MAN"
-
-                    fun setSubtleStatusLine(text: String) {
-                        liveStatusBadge.setBackgroundColor(0x00000000)
-                        liveStatusBadge.textSize = 11.5f
-                        liveStatusBadge.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.NORMAL)
-                        liveStatusBadge.setTextColor(0xFFB0BEC5.toInt())
-                        liveStatusBadge.setPadding(px(2), px(2), px(2), px(2))
-                        liveStatusBadge.text = text
-                    }
-
-                    fun setColoredStatusBadge(bg: Int, text: String) {
-                        liveStatusBadge.setBackgroundColor(bg)
-                        liveStatusBadge.textSize = 14f
-                        liveStatusBadge.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
-                        liveStatusBadge.setTextColor(0xFFFFFFFF.toInt())
-                        liveStatusBadge.setPadding(px(10), px(7), px(10), px(7))
-                        liveStatusBadge.text = text
-                    }
-
-                    if (boardTuneSolving) {
-                        val (doneT, totT) = v.zuptAutoTuneProgress()
-                        setColoredStatusBadge(
-                            0xFF1565C0.toInt(),
-                            String.format(
-                                Locale.US,
-                                "⚙ Replaying SuperVINS Ceres (%d / %d) · %d GT frames",
-                                doneT, totT.coerceAtLeast(1), gtCollected,
-                            ),
-                        )
-                    } else if (boardTuneCountdown) {
-                        setSubtleStatusLine(
-                            if (boardSeen) "Board: $boardCorners corners locked · getting ready"
-                            else "Board: not seen (keep board in frame)",
-                        )
-                    } else if (boardTuneRecording) {
-                        setSubtleStatusLine(
-                            if (boardSeen) String.format(Locale.US, "Board: %d corners · %d GT frames", boardCorners, gtCollected)
-                            else String.format(Locale.US, "Board: out of view · %d GT frames", gtCollected),
-                        )
-                    } else if (boardTuneStaging) {
-                        setSubtleStatusLine(
-                            when {
-                                boardSeen -> String.format(
-                                    Locale.US,
-                                    "Board: %d corners (%.2f px) · 5 moves × 8 s: Circle → Still → Creep → Arc → Still",
-                                    boardCorners, if (boardRms.isFinite()) boardRms else 0f,
-                                )
-                                boardMarkers > 0 -> "Board: $boardMarkers markers seen (hold flat & steady)"
-                                else -> "Board: not seen yet · 3 s countdown before 40 s capture"
-                            },
-                        )
-                    } else if (running) {
-                        setSubtleStatusLine(
-                            String.format(Locale.US, "Sampling (ZUPT paused) · %.0f mm traveled", pathMm),
-                        )
-                    } else if (!activeCfg.enabled) {
-                        setColoredStatusBadge(
-                            0xFF616161.toInt(),
-                            String.format(Locale.US, "○ ZUPT OFF · %.1f mm/s · %.0f mm", speedMmS, pathMm),
-                        )
-                    } else if (m.zuptWeight >= 0.50 && activeCfg.sigmaPosM > 0.0) {
-                        setColoredStatusBadge(
-                            0xFF1B5E20.toInt(),
-                            String.format(
-                                Locale.US,
-                                "● %s LOCKED (%d%%) · %.1f mm/s · %.0f cm · %.0f mm",
-                                srcTag, wPct, speedMmS, depthCm, pathMm,
-                            ),
-                        )
-                    } else if (m.zuptActive) {
-                        setColoredStatusBadge(
-                            0xFF00695C.toInt(),
-                            String.format(
-                                Locale.US,
-                                "◐ %s SOFT (%d%% vel) · %.1f mm/s · %.0f cm · %.0f mm",
-                                srcTag, wPct, speedMmS, depthCm, pathMm,
-                            ),
-                        )
-                    } else {
-                        val why = activeCfg.blockingReasons(m, imuFloor).ifEmpty { "settling" }
-                        setColoredStatusBadge(
-                            0xFFE65100.toInt(),
-                            String.format(
-                                Locale.US,
-                                "○ %s MOVING (%s) · %.1f mm/s · %.0f cm · %.0f mm",
-                                srcTag, why, speedMmS, depthCm, pathMm,
-                            ),
-                        )
-                    }
-
-                    val anchorStr = when {
-                        m.anchorBroken -> "BROKEN"
-                        m.anchorActive -> String.format(Locale.US, "%.1f/%.1f px", m.anchorDispPx, effAnchor)
-                        else -> "—"
-                    }
-                    val boardStr = when {
-                        boardSeen -> String.format(Locale.US, "✓ %d crn (%.2f px)", boardCorners, if (boardRms.isFinite()) boardRms else 0f)
-                        boardMarkers > 0 -> "$boardMarkers markers (move closer)"
-                        else -> "not seen"
-                    }
-                    liveMetrics.text = String.format(
-                        Locale.US,
-                        "[%s] gyro: %.2f°/s (≤%.2f) · accStd: %.3f (≤%.3f)\n" +
-                            "flow@30cm: %.1f / %.1f / %.1f px/s (≤%.1f / %.1f / %.1f) · %d trk\n" +
-                            "depth: %.0f cm · vis: %.1f mm/s · anchor: %s · board: %s",
-                        srcTag, gyroDeg, effGyroDeg, m.accStdMps2, effAcc,
-                        m.flowCohRatePxps, m.flowMedRatePxps, m.flowP75RatePxps,
-                        effCoh, effMed, effP75, m.flowCount,
-                        depthCm, visMmS, anchorStr, boardStr,
-                    )
-                } else if (v == null || !v.initialized) {
-                    liveStatusBadge.setBackgroundColor(0xFF37474F.toInt())
-                    liveStatusBadge.text = "○ Initializing SuperVINS VIO…"
-                    liveMetrics.text = "Move phone gently in a small circle to initialize SuperVINS VIO…"
-                }
-
-                if (boardTuneStaging && !running) {
-                    val ready = v != null && v.initialized && m != null
-                    speedBanner.visibility = View.VISIBLE
-                    speedBanner.setBackgroundColor(0xFF1E293B.toInt())
-                    speedBanner.text = String.format(
-                        Locale.US,
-                        "LIVE SPEED: %4.1f cm/s (%s) · Slow creep = 1.0–2.5 cm/s",
-                        liveSpdCmS, spdSrc,
-                    )
-                    dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                        text = "Start (40 s)"
-                        isEnabled = ready && boardSeen
-                    }
-                    dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                        text = "Back"
-                        isEnabled = true
-                    }
-                    if (ready && boardSeen) {
-                        phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                        phaseBanner.text = "✓ Ready — Tap Start (3s prep + 5 × 8s moves)"
-                    } else if (ready && boardMarkers > 0) {
-                        phaseBanner.setBackgroundColor(0xFF37474F.toInt())
-                        phaseBanner.text = "Hold board flat & steady to lock corners"
-                    } else if (ready) {
-                        phaseBanner.setBackgroundColor(0xFF37474F.toInt())
-                        phaseBanner.text = "Aim camera at ChArUco board to begin"
-                    } else {
-                        phaseBanner.setBackgroundColor(0xFF263238.toInt())
-                        phaseBanner.text = "Initializing VIO (move phone gently)…"
-                    }
-                } else if (!running && !finished) {
-                    speedBanner.visibility = View.GONE
-                    val ready = v != null && v.initialized && m != null
-                    dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = ready
-                    dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = ready
-                    if (ready && boardSeen) {
-                        phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                        phaseBanner.text = "VIO + ChArUco Locked — ready for Auto-Tune"
-                    } else if (ready) {
-                        phaseBanner.setBackgroundColor(0xFF00695C.toInt())
-                        phaseBanner.text = "VIO Ready — adjust live or tap ChArUco Auto-Tune"
-                    } else {
-                        phaseBanner.setBackgroundColor(0xFF263238.toInt())
-                        phaseBanner.text = if (v?.initialized == true) "Waiting for visual tracks…" else "Initializing VIO (move phone gently)…"
-                    }
-                } else if (boardTuneSolving) {
-                    speedBanner.visibility = View.GONE
-                    val (doneT, totT) = v?.zuptAutoTuneProgress() ?: (0 to 15)
-                    progress.progress = if (totT > 0) ((doneT * 1000) / totT).coerceIn(0, 1000) else 0
-                    phaseBanner.setBackgroundColor(0xFF1565C0.toInt())
-                    phaseBanner.text = String.format(
-                        Locale.US,
-                        "Auto-Tuning ZUPT · Replay %d / %d…",
-                        doneT, totT.coerceAtLeast(1),
-                    )
-                } else if (boardTuneCountdown) {
-                    val prepElapsed = android.os.SystemClock.elapsedRealtime() - countdownStartMs
-                    if (prepElapsed >= prepCountdownMs) {
-                        beginBoardCaptureNow()
-                    } else {
-                        val remSec = ((prepCountdownMs - prepElapsed).coerceAtLeast(0L)) / 1000.0
-                        progress.progress = ((prepElapsed * 1000L) / prepCountdownMs).toInt().coerceIn(0, 1000)
-                        phaseBanner.setBackgroundColor(0xFF283593.toInt())
-                        phaseBanner.text = String.format(
-                            Locale.US,
-                            "GET READY (%.1fs) · First: 1/5 Gentle circle over board",
-                            remSec,
-                        )
-                        speedBanner.visibility = View.VISIBLE
-                        speedBanner.setBackgroundColor(0xFF1E293B.toInt())
-                        speedBanner.text = String.format(
-                            Locale.US,
-                            "LIVE SPEED: %4.1f cm/s (%s) · Phase 1 target: 3–10 cm/s",
-                            liveSpdCmS, spdSrc,
-                        )
-                    }
-                } else if (boardTuneRecording) {
-                    val elapsed = android.os.SystemClock.elapsedRealtime() - startWallMs
-                    if (elapsed >= boardTotalMs) {
-                        boardTuneRecording = false
-                        zuptGtSampleHook = null
-                        speedBanner.visibility = View.GONE
-                        setCompactHudMode(false)
-                        val (imuCnt, frameCnt) = v?.stopZuptAutoTuneRecord() ?: (0 to 0)
-                        val gtTsArr: DoubleArray
-                        val gtXyzArr: DoubleArray
-                        synchronized(gtLock) {
-                            gtTsArr = gtTsList.toDoubleArray()
-                            gtXyzArr = gtXyzList.toDoubleArray()
-                        }
-                        col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                        if (v == null || gtTsArr.size < 40 || frameCnt < 60 || imuCnt < 200) {
-                            running = false
-                            finished = true
-                            failureNote = String.format(
-                                Locale.US,
-                                "Not enough ChArUco frames (%d GT, %d VIO frames). Keep the board clearly visible during all 5 phases and retry.",
-                                gtTsArr.size, frameCnt,
-                            )
-                            v?.applyZuptConfig(cfgBeforeBoardTune)
-                            phaseBanner.setBackgroundColor(0xFFB71C1C.toInt())
-                            phaseBanner.text = "ChArUco Auto-Tune needs retry"
-                            refreshControls()
-                            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                                text = "Retry Auto-Tune"
-                                isEnabled = true
-                            }
-                            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                                text = "5-Cycle (No Board)"
-                                isEnabled = true
-                            }
-                        } else {
-                            boardTuneSolving = true
-                            progress.progress = 0
-                            phaseBanner.setBackgroundColor(0xFF1565C0.toInt())
-                            phaseBanner.text = "Auto-Tuning ZUPT · Replaying SuperVINS…"
-                            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.text = "Solving…"
-                            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                                text = "5-Cycle (No Board)"
-                                isEnabled = false
-                            }
-                            Thread({
-                                val tuneRes = v.runZuptAutoTune(gtTsArr, gtXyzArr, cfgBeforeBoardTune)
-                                main.post {
-                                    if (!dlg.isShowing) return@post
-                                    running = false
-                                    boardTuneSolving = false
-                                    finished = true
-                                    progress.progress = 1000
-                                    if (tuneRes != null) {
-                                        failureNote = null
-                                        lastAutoTuneScorecard = tuneRes.scorecard()
-                                        activeCfg = tuneRes.toConfig(cfgBeforeBoardTune)
-                                        baseSnapshotCfg = activeCfg
-                                        android.util.Log.i("ZuptCalibration", "ChArUco Auto-Tune OK: ${activeCfg.summary(imuFloor)} | ${tuneRes.scorecard().replace('\n', ' ')}")
-                                        ZuptCalibration.save(filesDir, activeCfg)
-                                        v.applyZuptConfig(activeCfg)
-                                        syncZuptToggleUi(activeCfg)
-                                        phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                                        phaseBanner.text = String.format(
-                                            Locale.US,
-                                            "✓ AUTO-TUNED (ATE %.1fmm · snap %.1fmm)",
-                                            tuneRes.bestAteMm, tuneRes.bestMaxSnapMm,
-                                        )
-                                        status("ZUPT ChArUco Auto-Tuned: ${activeCfg.summary(imuFloor)}")
-                                    } else {
-                                        failureNote = "Replay auto-tune did not converge (keep board visible with gentle motion in Phase 1). Restored previous config."
-                                        activeCfg = cfgBeforeBoardTune
-                                        v.applyZuptConfig(activeCfg)
-                                        syncZuptToggleUi(activeCfg)
-                                        phaseBanner.setBackgroundColor(0xFFB71C1C.toInt())
-                                        phaseBanner.text = "Auto-Tune failed — retry"
-                                    }
-                                    refreshControls()
-                                    dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                                        text = "Redo Auto-Tune"
-                                        isEnabled = true
-                                    }
-                                    dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                                        text = "5-Cycle (No Board)"
-                                        isEnabled = true
-                                    }
-                                }
-                            }, "zupt-autotune-solve").start()
-                        }
-                    } else {
-                        progress.progress = ((elapsed * 1000L) / boardTotalMs).toInt().coerceIn(0, 1000)
-                        var pIdx = boardPhaseEndsMs.lastIndex
-                        for (k in boardPhaseEndsMs.indices) {
-                            if (elapsed < boardPhaseEndsMs[k]) {
-                                pIdx = k
-                                break
-                            }
-                        }
-                        if (pIdx != lastPhaseIdx) {
-                            lastPhaseIdx = pIdx
-                            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                        }
-                        val remSec = ((boardPhaseEndsMs[pIdx] - elapsed).coerceAtLeast(0L)) / 1000.0
-                        val nextHint = if (remSec <= 1.5 && pIdx + 1 < boardPhaseShortNext.size) {
-                            "  → Next: ${boardPhaseShortNext[pIdx + 1]}"
-                        } else ""
-                        phaseBanner.setBackgroundColor(boardPhaseColors[pIdx])
-                        phaseBanner.text = String.format(Locale.US, "%s (%.1fs)%s", boardPhasePrompts[pIdx], remSec, nextHint)
-                        when (pIdx) {
-                            0 -> renderSpeedCoach(2.5, 11.0, "3–10 cm/s")
-                            1, 4 -> renderSpeedCoach(0.0, 0.6, "0.6 cm/s", stillOnly = true)
-                            2 -> renderSpeedCoach(0.8, 2.6, "1–2.5 cm/s")
-                            else -> renderSpeedCoach(1.4, 4.8, "1.5–4.5 cm/s")
-                        }
-                    }
-                } else if (running) {
-                    val rawElapsed = android.os.SystemClock.elapsedRealtime() - startWallMs
-                    if (rawElapsed < prepCountdownMs) {
-                        val remSec = ((prepCountdownMs - rawElapsed).coerceAtLeast(0L)) / 1000.0
-                        progress.progress = ((rawElapsed * 1000L) / prepCountdownMs).toInt().coerceIn(0, 1000)
-                        phaseBanner.setBackgroundColor(0xFF283593.toInt())
-                        phaseBanner.text = String.format(
-                            Locale.US,
-                            "GET READY (%.1fs) · First: Cycle 1/%d HOLD STILL",
-                            remSec, ZuptCalibration.CYCLES,
-                        )
-                        renderSpeedCoach(0.0, 0.6, "0.6 cm/s", stillOnly = true)
-                    } else {
-                        val elapsed = rawElapsed - prepCountdownMs
-                        if (elapsed >= totalDurationMs) {
-                            running = false
-                            finished = true
-                            speedBanner.visibility = View.GONE
-                            progress.progress = 1000
-                            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                            when (val outcome = ZuptCalibration.solve(stillSamples, slowMoveSamples, imuFloor = imuFloor)) {
-                                is ZuptCalibration.SolveOutcome.Ok -> {
-                                    failureNote = null
-                                    activeCfg = outcome.config
-                                    baseSnapshotCfg = outcome.config
-                                    android.util.Log.i("ZuptCalibration", "${activeCfg.summary(imuFloor)} | ${activeCfg.diagnostics} | ${activeCfg.note}")
-                                    ZuptCalibration.save(filesDir, activeCfg)
-                                    vio?.applyZuptConfig(activeCfg)
-                                    syncZuptToggleUi(activeCfg)
-                                    phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                                    phaseBanner.text = "CALIBRATED & SAVED — fine-tune live below"
-                                    status("ZUPT calibrated: ${activeCfg.summary(imuFloor)}")
-                                }
-                                is ZuptCalibration.SolveOutcome.Failed -> {
-                                    failureNote = outcome.reason
-                                    android.util.Log.w("ZuptCalibration", "Solve failed: ${outcome.reason}")
-                                    vio?.applyZuptConfig(activeCfg)
-                                    phaseBanner.setBackgroundColor(0xFFB71C1C.toInt())
-                                    phaseBanner.text = "Calibration needs retry"
-                                }
-                            }
-                            refreshControls()
-                            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-                            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                                text = "Redo (5 cycles)"
-                                isEnabled = true
-                            }
-                        } else {
-                            progress.progress = ((elapsed * 1000L) / totalDurationMs).toInt().coerceIn(0, 1000)
-                            val cycleIdx = (elapsed / totalCycleMs).toInt().coerceIn(0, ZuptCalibration.CYCLES - 1)
-                            val inCycleMs = elapsed % totalCycleMs
-                            val isStill = inCycleMs < ZuptCalibration.STILL_MS
-                            val phaseIdx = cycleIdx * 2 + if (isStill) 0 else 1
-                            val phaseLenMs = if (isStill) ZuptCalibration.STILL_MS else ZuptCalibration.SLOW_MOVE_MS
-                            val inPhaseMs = if (isStill) inCycleMs else (inCycleMs - ZuptCalibration.STILL_MS)
-                            val remSec = ((phaseLenMs - inPhaseMs).coerceAtLeast(0L)) / 1000.0
-
-                            if (phaseIdx != lastPhaseIdx) {
-                                lastPhaseIdx = phaseIdx
-                                col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                            }
-                            if (isStill) {
-                                val nextCue = if (remSec <= 1.1) {
-                                    " → Next: ${ZuptCalibration.SLOW_CREEP_PROMPTS[cycleIdx % ZuptCalibration.SLOW_CREEP_PROMPTS.size]}"
-                                } else ""
-                                phaseBanner.setBackgroundColor(0xFF00695C.toInt())
-                                phaseBanner.text = String.format(
-                                    Locale.US, "Cycle %d/%d · HOLD STILL (%.1fs)%s",
-                                    cycleIdx + 1, ZuptCalibration.CYCLES, remSec, nextCue,
-                                )
-                                renderSpeedCoach(0.0, 0.6, "0.6 cm/s", stillOnly = true)
-                            } else {
-                                val nextCue = if (remSec <= 1.1 && cycleIdx + 1 < ZuptCalibration.CYCLES) " → Next: HOLD STILL" else ""
-                                phaseBanner.setBackgroundColor(0xFFE65100.toInt())
-                                val cue = ZuptCalibration.SLOW_CREEP_PROMPTS[cycleIdx % ZuptCalibration.SLOW_CREEP_PROMPTS.size]
-                                phaseBanner.text = String.format(
-                                    Locale.US, "Cycle %d/%d · %s (%.1fs)%s",
-                                    cycleIdx + 1, ZuptCalibration.CYCLES, cue, remSec, nextCue,
-                                )
-                                renderSpeedCoach(0.8, 2.6, "1–2.5 cm/s")
-                            }
-
-                            // Record only unique VIO intervals inside trimmed interior of each phase.
-                            val inCore = inPhaseMs >= ZuptCalibration.EDGE_TRIM_START_MS &&
-                                inPhaseMs <= (phaseLenMs - ZuptCalibration.EDGE_TRIM_END_MS)
-                            if (inCore && m != null && m.flowCount >= 10 && m != lastRecordedSample) {
-                                lastRecordedSample = m
-                                if (isStill) stillSamples.add(m) else slowMoveSamples.add(m)
-                            }
-                        }
-                    }
-                }
-                if (dlg.isShowing) main.postDelayed(this, 50L)
-            }
-        }
-
-        dlg.setOnShowListener {
-            dlg.window?.let { w ->
-                w.setGravity(Gravity.BOTTOM)
-                w.setDimAmount(0.12f)
-            }
-            val pos = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
-            pos.isEnabled = false
-            pos.setOnClickListener {
-                when {
-                    boardTuneStaging -> startBoardAutoTune()
-                    !running -> enterBoardAutoTuneStaging()
-                }
-            }
-            val neu = dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
-            neu.isEnabled = false
-            neu.setOnClickListener {
-                when {
-                    boardTuneCountdown || boardTuneRecording -> cancelBoardAutoTuneRecording()
-                    boardTuneStaging -> exitBoardAutoTuneStaging()
-                    running && !boardTuneSolving -> cancelFiveCycleRun()
-                    !running -> startRun()
-                }
-            }
-        }
-        dlg.setOnDismissListener {
-            zuptCalibTicker?.let { main.removeCallbacks(it) }
-            zuptCalibTicker = null
-            zuptGtSampleHook = null
-            zuptCalibDialog = null
-            vio?.cancelZuptAutoTune()
-            // Restore freehand skip-board state once the ZUPT dialog closes.
-            syncSplatCameraMode()
-            // Persist any live slider/mode adjustment and ensure SuperVINS runs the active config.
-            if (!running) {
-                ZuptCalibration.save(filesDir, activeCfg)
-            }
-            val finalCfg = ZuptCalibration.load(filesDir)
-            vio?.applyZuptConfig(finalCfg)
-            syncZuptToggleUi(finalCfg)
-        }
-        zuptCalibDialog = dlg
-        zuptCalibTicker = tick
-        dlg.show()
-        // Force ChArUco board detection ON while the ZUPT dialog is open (even in Board-Free / Laser-Only / Fusion).
-        engineSkipBoard = false
-        processor.setSkipBoard(false)
-        syncSplatCameraMode()
-        main.post(tick)
-    }
-
-    /**
-     * ChArUco 30 cm Known-Distance Accelerometer Trust Calibration:
-     * Records synchronized 480 Hz IMU + SuperVINS stereo/mono feature packets + Wide ChArUco
-     * metric camera poses while the user slides ~30 cm across the board, then runs a 4-core
-     * headless SuperVINS replay sweep across ACC_N scales to hit exact 1.000 metric travel scale.
-     */
-    private fun showImuTrustCalibDialog() {
-        if (imuTrustCalibDialog?.isShowing == true || zuptCalibDialog?.isShowing == true) return
-        if (captureActive || focusCurveActive || fullRigCalibActive) {
-            Toast.makeText(this, "Finish the current capture or calibration first.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val dp = resources.displayMetrics.density
-        fun px(v: Int) = (v * dp).toInt()
-
-        val scroll = android.widget.ScrollView(this)
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(px(18), px(12), px(18), px(6))
-        }
-        scroll.addView(col)
-
-        val phaseBanner = TextView(this).apply {
-            textSize = 16.5f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(px(12), px(9), px(12), px(9))
-            setBackgroundColor(0xFF263238.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            text = "Starting SuperVINS VIO…"
-        }
-        col.addView(phaseBanner)
-
-        val travelBanner = TextView(this).apply {
-            textSize = 14.5f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(px(10), px(7), px(10), px(7))
-            setBackgroundColor(0xFF1E293B.toInt())
-            setTextColor(0xFFFFFFFF.toInt())
-            text = "TRAVEL:  0.0 / 30.0 cm"
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = px(6) }
-        }
-        col.addView(travelBanner)
-
-        val progress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            progress = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = px(6) }
-        }
-        col.addView(progress)
-
-        val detailText = TextView(this).apply {
-            textSize = 12f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(px(2), px(8), px(2), px(4))
-            setTextColor(0xFFDDE5ED.toInt())
-        }
-        col.addView(detailText)
-
-        // States: 0 = staging, 1 = warmup sway (2.5 s), 2 = 30 cm slide, 3 = endpoint settle (1.2 s),
-        // 4 = solving (4-core SuperVINS replay), 5 = done.
-        val STATE_STAGING = 0
-        val STATE_WARMUP = 1
-        val STATE_SLIDE = 2
-        val STATE_SETTLE = 3
-        val STATE_SOLVING = 4
-        val STATE_DONE = 5
-
-        val warmupDurationMs = 2500L
-        val settleDurationMs = 1200L
-        val maxSlideDurationMs = 40_000L
-        val targetSpanCm = 30.0
-        val minManualFinishCm = 18.0
-
-        var state = STATE_STAGING
-        var phaseStartMs = 0L
-        var cfgBeforeTune = ZuptCalibration.load(filesDir)
-        var lastScorecard: String? = null
-        var failureNote: String? = null
-
-        val gtLock = Any()
-        val gtTsList = ArrayList<Double>(512)
-        val gtXyzList = ArrayList<Double>(1536)
-        var hasLastGt = false
-        var lastGtTs = 0.0
-        var lastGtX = 0.0
-        var lastGtY = 0.0
-        var lastGtZ = 0.0
-        var hasAnchor = false
-        var anchorX = 0.0
-        var anchorY = 0.0
-        var anchorZ = 0.0
-        var liveDistCm = 0.0
-        var maxSpanCm = 0.0
-        var livePathCm = 0.0
-        var slideActive = false
-
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("Accelerometer Trust Calibration (30 cm)")
-            .setView(scroll)
-            .setPositiveButton("Start 30 cm Calibration", null)
-            .setNeutralButton("Reset to 3.5×", null)
-            .setNegativeButton("Close", null)
-            .create()
-        dlg.setCanceledOnTouchOutside(false)
-
-        fun setHudDim(activeCapture: Boolean) {
-            dlg.window?.let { w ->
-                w.setGravity(Gravity.BOTTOM)
-                w.setDimAmount(if (activeCapture) 0.0f else 0.12f)
-            }
-        }
-
-        fun refreshIdleDetail(boardStr: String) {
-            val saved = ImuTrustCalibration.load(filesDir)
-            val curSt = AppSettings.load(this)
-            val sb = StringBuilder()
-            if (failureNote != null) {
-                sb.append("Retry needed: ").append(failureNote).append("\n\n")
-            } else if (lastScorecard != null) {
-                sb.append(lastScorecard).append("\n\n")
-            }
-            if (saved != null) {
-                sb.append("Saved: ").append(saved.shortSummary()).append('\n')
-            } else {
-                sb.append(
-                    String.format(
-                        Locale.US,
-                        "Active preset: ACC_N %.2f× · GYR_N %.2f× (uncalibrated)\n",
-                        curSt.vioAccNoiseScale, curSt.vioGyrNoiseScale,
-                    ),
-                )
-            }
-            if (lastScorecard == null) {
-                sb.append("How it works:\n")
-                sb.append("1. Aim at one side of the ChArUco board (keep board visible).\n")
-                sb.append("2. Gentle 2.5 s sway to initialize replay VIO.\n")
-                sb.append("3. Smoothly slide ~30 cm across the board, then hold 1.2 s.\n")
-                sb.append("   (Or tap Finish & Solve anytime past 18 cm on smaller boards.)\n")
-            }
-            sb.append("Board: ").append(boardStr)
-            detailText.text = sb.toString()
-        }
-
-        fun cancelRun() {
-            zuptGtSampleHook = null
-            vio?.cancelZuptAutoTune()
-            vio?.applyZuptConfig(cfgBeforeTune)
-            synchronized(gtLock) { slideActive = false }
-            state = STATE_STAGING
-            progress.progress = 0
-            setHudDim(false)
-        }
-
-        fun beginSettlePhase() {
-            synchronized(gtLock) { slideActive = false }
-            state = STATE_SETTLE
-            phaseStartMs = android.os.SystemClock.elapsedRealtime()
-            progress.progress = 1000
-            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Settling…"
-                isEnabled = false
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-        }
-
-        fun beginSolve() {
-            zuptGtSampleHook = null
-            synchronized(gtLock) { slideActive = false }
-            setHudDim(false)
-            val v = vio
-            val (imuCnt, frameCnt) = v?.stopZuptAutoTuneRecord() ?: (0 to 0)
-            val gtTsArr: DoubleArray
-            val gtXyzArr: DoubleArray
-            val capturedSpanCm: Double
-            synchronized(gtLock) {
-                gtTsArr = gtTsList.toDoubleArray()
-                gtXyzArr = gtXyzList.toDoubleArray()
-                capturedSpanCm = maxSpanCm
-            }
-            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            if (v == null || gtTsArr.size < 25 || frameCnt < 40 || imuCnt < 200 || capturedSpanCm < 12.0) {
-                state = STATE_DONE
-                progress.progress = 0
-                v?.applyZuptConfig(cfgBeforeTune)
-                failureNote = String.format(
-                    Locale.US,
-                    "Not enough ChArUco travel (%d GT, %d VIO frames, %.1f cm span). Keep the ChArUco board in view and slide smoothly.",
-                    gtTsArr.size, frameCnt, capturedSpanCm,
-                )
-                phaseBanner.setBackgroundColor(0xFFB71C1C.toInt())
-                phaseBanner.text = "Calibration needs retry"
-                travelBanner.setBackgroundColor(0xFF451A1A.toInt())
-                travelBanner.text = String.format(Locale.US, "CAPTURED: %.1f cm · %d GT frames", capturedSpanCm, gtTsArr.size)
-                dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                    text = "Retry 30 cm Calibration"
-                    isEnabled = true
-                }
-                dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                    text = "Reset to 3.5×"
-                    isEnabled = ImuTrustCalibration.load(filesDir) != null
-                }
-                return
-            }
-
-            state = STATE_SOLVING
-            progress.progress = 0
-            phaseBanner.setBackgroundColor(0xFF1565C0.toInt())
-            phaseBanner.text = "Calibrating ACC_N · Replaying SuperVINS…"
-            travelBanner.setBackgroundColor(0xFF1E293B.toInt())
-            travelBanner.text = String.format(
-                Locale.US,
-                "SOLVING 4-CORE REPLAY · %.1f cm (%d GT / %d VIO frames)",
-                capturedSpanCm, gtTsArr.size, frameCnt,
-            )
-            detailText.text = "Sweeping ACC_N multipliers against metric ChArUco travel (ZUPT OFF, fixed-scale SE(3))…"
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Solving…"
-                isEnabled = false
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-            val curSt = AppSettings.load(this)
-            Thread({
-                val res = v.runImuTrustAutoTune(gtTsArr, gtXyzArr, curSt.vioAccNoiseScale, curSt.vioGyrNoiseScale)
-                main.post {
-                    if (!dlg.isShowing) return@post
-                    if (state != STATE_SOLVING) return@post
-                    state = STATE_DONE
-                    progress.progress = 1000
-                    v.applyZuptConfig(cfgBeforeTune)
-                    if (res != null) {
-                        failureNote = null
-                        lastScorecard = res.scorecard()
-                        val saved = res.toSaved()
-                        ImuTrustCalibration.save(this@MainActivity, saved)
-                        val refreshed = AppSettings.load(this@MainActivity)
-                        settings = refreshed
-                        v.applyImuAndLaserTrust(refreshed)
-                        android.util.Log.i(
-                            "ImuTrustCalibration",
-                            "ChArUco 30cm ACC_N Calibrated: ${saved.shortSummary()} | ${res.scorecard().replace('\n', ' ')}",
-                        )
-                        phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                        phaseBanner.text = String.format(
-                            Locale.US,
-                            "✓ CALIBRATED %.2f× (err %.1f mm · %.2f%%)",
-                            res.bestAccScale, res.bestDistErrMm, res.bestScaleErrPct,
-                        )
-                        travelBanner.setBackgroundColor(0xFF14532D.toInt())
-                        travelBanner.text = String.format(
-                            Locale.US,
-                            "BOARD %.1f cm vs VIO %.1f cm · ATE %.1f mm",
-                            res.gtSpanCm, res.bestVioSpanCm, res.bestAteMm,
-                        )
-                        status(String.format(Locale.US, "Accelerometer trust calibrated: %.2f× (%.1f mm err)", res.bestAccScale, res.bestDistErrMm))
-                    } else {
-                        failureNote = "Replay did not converge (keep the board well-lit & visible during the 2.5 s warmup sway and 30 cm slide)."
-                        phaseBanner.setBackgroundColor(0xFFB71C1C.toInt())
-                        phaseBanner.text = "Calibration failed — retry"
-                        travelBanner.setBackgroundColor(0xFF451A1A.toInt())
-                        travelBanner.text = "No valid replay — previous setting kept"
-                    }
-                    dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                        text = "Recalibrate (30 cm)"
-                        isEnabled = true
-                    }
-                    dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                        text = "Reset to 3.5×"
-                        isEnabled = ImuTrustCalibration.load(filesDir) != null
-                    }
-                }
-            }, "imu-trust-autotune-solve").start()
-        }
-
-        fun startCapture() {
-            val v = vio
-            if (v == null || !v.initialized) {
-                Toast.makeText(this, "Move phone gently until VIO is initialized first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            val latestR = processor.results.latest()
-            if (latestR?.flag(FrameResult.H.DETECTED) != true) {
-                Toast.makeText(this, "Point camera at the ChArUco board until corners lock first.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            cfgBeforeTune = ZuptCalibration.load(filesDir)
-            failureNote = null
-            lastScorecard = null
-            synchronized(gtLock) {
-                gtTsList.clear()
-                gtXyzList.clear()
-                hasLastGt = false
-                lastGtTs = 0.0
-                hasAnchor = false
-                liveDistCm = 0.0
-                maxSpanCm = 0.0
-                livePathCm = 0.0
-                slideActive = false
-            }
-            v.applyZuptConfig(ZuptCalibration.disabledForCalibration())
-            v.startZuptAutoTuneRecord()
-            zuptGtSampleHook = { r ->
-                if (r.flag(FrameResult.H.DETECTED)) {
-                    val rms = r[FrameResult.H.REPROJ_RMS].toDouble()
-                    val cx = r[FrameResult.H.CAM_X].toDouble()
-                    val cy = r[FrameResult.H.CAM_Y].toDouble()
-                    val cz = r[FrameResult.H.CAM_Z].toDouble()
-                    val tdShift = if (v.stereoVioCamera != null) v.stereoUwMinusWideTdSec else 0.0
-                    val ts = r.timestampNs * 1e-9 - tdShift
-                    if (ts > 0.0 && cx.isFinite() && cy.isFinite() && cz.isFinite() &&
-                        (!rms.isFinite() || rms <= 1.5) && kotlin.math.abs(cz) > 50.0
-                    ) {
-                        val xm = cx * 0.001
-                        val ym = cy * 0.001
-                        val zm = cz * 0.001
-                        synchronized(gtLock) {
-                            if (gtTsList.isEmpty() || ts > gtTsList.last()) {
-                                gtTsList.add(ts)
-                                gtXyzList.add(xm)
-                                gtXyzList.add(ym)
-                                gtXyzList.add(zm)
-                                val jumpOk = if (!hasLastGt) {
-                                    true
-                                } else {
-                                    val dt = ts - lastGtTs
-                                    val dx = xm - lastGtX
-                                    val dy = ym - lastGtY
-                                    val dz = zm - lastGtZ
-                                    val dM = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
-                                    dt > 0.18 || dM <= 0.14
-                                }
-                                if (jumpOk) {
-                                    if (slideActive) {
-                                        if (!hasAnchor) {
-                                            anchorX = xm; anchorY = ym; anchorZ = zm
-                                            hasAnchor = true
-                                        } else {
-                                            val ax = xm - anchorX
-                                            val ay = ym - anchorY
-                                            val az = zm - anchorZ
-                                            val dCm = kotlin.math.sqrt(ax * ax + ay * ay + az * az) * 100.0
-                                            liveDistCm = dCm
-                                            if (dCm > maxSpanCm) maxSpanCm = dCm
-                                            if (hasLastGt) {
-                                                val sx = xm - lastGtX
-                                                val sy = ym - lastGtY
-                                                val sz = zm - lastGtZ
-                                                val stepCm = kotlin.math.sqrt(sx * sx + sy * sy + sz * sz) * 100.0
-                                                if (stepCm in 0.18..12.0) livePathCm += stepCm
-                                            }
-                                        }
-                                    }
-                                    lastGtTs = ts
-                                    lastGtX = xm; lastGtY = ym; lastGtZ = zm
-                                    hasLastGt = true
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            state = STATE_WARMUP
-            phaseStartMs = android.os.SystemClock.elapsedRealtime()
-            progress.progress = 0
-            setHudDim(true)
-            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                text = "Warming up…"
-                isEnabled = false
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                text = "Cancel"
-                isEnabled = true
-            }
-        }
-
-        // Ensure VIO is running and tracking silently while dialog is open.
-        ensureVio {
-            val v = vio ?: return@ensureVio
-            if (!v.tracking) {
-                v.warmupDone = false
-                v.startTrackingSilent()
-            }
-        }
-
-        val tick = object : Runnable {
-            override fun run() {
-                if (!dlg.isShowing) return
-                val v = vio
-                val latestR = processor.results.latest()
-                val boardSeen = latestR?.flag(FrameResult.H.DETECTED) == true
-                val boardCorners = latestR?.get(FrameResult.H.N_CORNERS)?.takeIf { it.isFinite() }?.toInt() ?: 0
-                val boardMarkers = latestR?.get(FrameResult.H.N_MARKERS)?.takeIf { it.isFinite() }?.toInt() ?: 0
-                val boardRms = latestR?.get(FrameResult.H.REPROJ_RMS)?.takeIf { it.isFinite() } ?: Float.NaN
-                val boardStr = when {
-                    boardSeen -> String.format(Locale.US, "✓ %d crn (%.2f px)", boardCorners, if (boardRms.isFinite()) boardRms else 0f)
-                    boardMarkers > 0 -> "$boardMarkers markers (move closer)"
-                    else -> "not seen"
-                }
-
-                when (state) {
-                    STATE_STAGING -> {
-                        val ready = v != null && v.initialized
-                        val curSt = AppSettings.load(this@MainActivity)
-                        if (ready && boardSeen) {
-                            phaseBanner.setBackgroundColor(0xFF1B5E20.toInt())
-                            phaseBanner.text = "✓ VIO + ChArUco Locked — Ready for 30 cm Slide"
-                        } else if (ready) {
-                            phaseBanner.setBackgroundColor(0xFF37474F.toInt())
-                            phaseBanner.text = "Aim camera at ChArUco board to begin"
-                        } else {
-                            phaseBanner.setBackgroundColor(0xFF263238.toInt())
-                            phaseBanner.text = "Initializing VIO (move phone gently)…"
-                        }
-                        travelBanner.setBackgroundColor(0xFF1E293B.toInt())
-                        travelBanner.text = String.format(
-                            Locale.US,
-                            "ACTIVE ACC_N: %.2f× · Board: %s",
-                            curSt.vioAccNoiseScale, if (boardSeen) "LOCKED" else "waiting",
-                        )
-                        refreshIdleDetail(boardStr)
-                        dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                            text = if (ImuTrustCalibration.load(filesDir) != null) "Recalibrate (30 cm)" else "Start 30 cm Calibration"
-                            isEnabled = ready && boardSeen
-                        }
-                        dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
-                            text = "Reset to 3.5×"
-                            isEnabled = ImuTrustCalibration.load(filesDir) != null
-                        }
-                    }
-
-                    STATE_WARMUP -> {
-                        val elapsed = android.os.SystemClock.elapsedRealtime() - phaseStartMs
-                        val gtCnt = synchronized(gtLock) { gtTsList.size }
-                        if (elapsed >= warmupDurationMs) {
-                            synchronized(gtLock) {
-                                slideActive = true
-                                if (hasLastGt) {
-                                    anchorX = lastGtX; anchorY = lastGtY; anchorZ = lastGtZ
-                                    hasAnchor = true
-                                } else {
-                                    hasAnchor = false
-                                }
-                                liveDistCm = 0.0
-                                maxSpanCm = 0.0
-                                livePathCm = 0.0
-                            }
-                            state = STATE_SLIDE
-                            phaseStartMs = android.os.SystemClock.elapsedRealtime()
-                            progress.progress = 0
-                            col.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                        } else {
-                            val rem = ((warmupDurationMs - elapsed).coerceAtLeast(0L)) / 1000.0
-                            progress.progress = ((elapsed * 1000L) / warmupDurationMs).toInt().coerceIn(0, 1000)
-                            phaseBanner.setBackgroundColor(0xFF0277BD.toInt())
-                            phaseBanner.text = String.format(Locale.US, "1/3 · SMALL SWAY over start edge (%.1fs)", rem)
-                            travelBanner.setBackgroundColor(0xFF1E293B.toInt())
-                            travelBanner.text = String.format(
-                                Locale.US,
-                                "WARMUP (3–5 cm sway) · %d GT · %s",
-                                gtCnt, if (boardSeen) "board ✓" else "KEEP BOARD IN VIEW",
-                            )
-                            detailText.text = "Initializing replay estimator… Next: smooth 30 cm slide across board ($boardStr)"
-                        }
-                    }
-
-                    STATE_SLIDE -> {
-                        val elapsed = android.os.SystemClock.elapsedRealtime() - phaseStartMs
-                        val curSpan: Double
-                        val curPath: Double
-                        val curDist: Double
-                        val gtCnt: Int
-                        synchronized(gtLock) {
-                            curSpan = maxSpanCm
-                            curPath = livePathCm
-                            curDist = liveDistCm
-                            gtCnt = gtTsList.size
-                        }
-                        if (curSpan >= targetSpanCm || (curPath >= 45.0 && curSpan >= 20.0) || elapsed >= maxSlideDurationMs) {
-                            beginSettlePhase()
-                        } else {
-                            progress.progress = ((curSpan / targetSpanCm) * 1000.0).toInt().coerceIn(0, 1000)
-                            phaseBanner.setBackgroundColor(if (curSpan >= 24.0) 0xFF00695C.toInt() else 0xFFE65100.toInt())
-                            phaseBanner.text = "2/3 · SLIDE 30 cm smoothly across board"
-                            travelBanner.setBackgroundColor(
-                                when {
-                                    !boardSeen -> 0xFFB71C1C.toInt()
-                                    curSpan >= minManualFinishCm -> 0xFF0277BD.toInt()
-                                    else -> 0xFF1E293B.toInt()
-                                },
-                            )
-                            travelBanner.text = String.format(
-                                Locale.US,
-                                "TRAVEL: %4.1f / 30.0 cm (path %4.1f cm) · %s",
-                                curSpan, curPath, if (boardSeen) "board ✓" else "BOARD LOST!",
-                            )
-                            detailText.text = String.format(
-                                Locale.US,
-                                "Live dist from start: %.1f cm · %d GT frames · %s\nKeep board corners visible while sliding smoothly across.",
-                                curDist, gtCnt, boardStr,
-                            )
-                            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
-                                if (curSpan >= minManualFinishCm) {
-                                    text = String.format(Locale.US, "Finish & Solve (%.0f cm)", curSpan)
-                                    isEnabled = true
-                                } else {
-                                    text = "Slide to 30 cm…"
-                                    isEnabled = false
-                                }
-                            }
-                        }
-                    }
-
-                    STATE_SETTLE -> {
-                        val elapsed = android.os.SystemClock.elapsedRealtime() - phaseStartMs
-                        val curSpan: Double
-                        val curPath: Double
-                        synchronized(gtLock) {
-                            curSpan = maxSpanCm
-                            curPath = livePathCm
-                        }
-                        if (elapsed >= settleDurationMs) {
-                            beginSolve()
-                        } else {
-                            val rem = ((settleDurationMs - elapsed).coerceAtLeast(0L)) / 1000.0
-                            phaseBanner.setBackgroundColor(0xFF00695C.toInt())
-                            phaseBanner.text = String.format(Locale.US, "3/3 · HOLD STILL (%.1fs) to lock endpoint", rem)
-                            travelBanner.setBackgroundColor(0xFF14532D.toInt())
-                            travelBanner.text = String.format(
-                                Locale.US,
-                                "✓ %.1f cm span (%.1f cm path) · settling…",
-                                curSpan, curPath,
-                            )
-                            detailText.text = "Capturing end-of-travel deceleration ($boardStr)"
-                        }
-                    }
-
-                    STATE_SOLVING -> {
-                        val (doneT, totT) = v?.zuptAutoTuneProgress() ?: (0 to 14)
-                        val tot = totT.coerceAtLeast(1)
-                        progress.progress = ((doneT * 1000) / tot).coerceIn(0, 1000)
-                        phaseBanner.setBackgroundColor(0xFF1565C0.toInt())
-                        phaseBanner.text = String.format(Locale.US, "Calibrating ACC_N · Replay %d / %d…", doneT, tot)
-                    }
-
-                    STATE_DONE -> {
-                        refreshIdleDetail(boardStr)
-                        val ready = v != null && v.initialized
-                        dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = ready && boardSeen
-                    }
-                }
-                if (dlg.isShowing) main.postDelayed(this, 60L)
-            }
-        }
-
-        dlg.setOnShowListener {
-            setHudDim(false)
-            val pos = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
-            pos.isEnabled = false
-            pos.setOnClickListener {
-                when (state) {
-                    STATE_STAGING, STATE_DONE -> startCapture()
-                    STATE_SLIDE -> {
-                        val sp = synchronized(gtLock) { maxSpanCm }
-                        if (sp >= minManualFinishCm) beginSettlePhase()
-                    }
-                }
-            }
-            val neu = dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
-            neu.setOnClickListener {
-                when (state) {
-                    STATE_WARMUP, STATE_SLIDE, STATE_SETTLE, STATE_SOLVING -> cancelRun()
-                    STATE_STAGING, STATE_DONE -> {
-                        val existed = ImuTrustCalibration.clear(this@MainActivity)
-                        val refreshed = AppSettings.load(this@MainActivity)
-                        settings = refreshed
-                        vio?.applyImuAndLaserTrust(refreshed)
-                        lastScorecard = null
-                        failureNote = null
-                        state = STATE_STAGING
-                        Toast.makeText(
-                            this@MainActivity,
-                            if (existed) "Reset accelerometer trust to 3.5× default." else "Already on default preset.",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                }
-            }
-        }
-
-        dlg.setOnDismissListener {
-            imuTrustCalibTicker?.let { main.removeCallbacks(it) }
-            imuTrustCalibTicker = null
-            zuptGtSampleHook = null
-            imuTrustCalibDialog = null
-            vio?.cancelZuptAutoTune()
-            syncSplatCameraMode()
-            val finalZupt = ZuptCalibration.load(filesDir)
-            vio?.applyZuptConfig(finalZupt)
-            syncZuptToggleUi(finalZupt)
-        }
-
-        imuTrustCalibDialog = dlg
-        imuTrustCalibTicker = tick
-        dlg.show()
-        // Force ChArUco board detection ON while the dialog is open (even in Board-Free / Laser-Only / Fusion).
-        engineSkipBoard = false
-        processor.setSkipBoard(false)
-        syncSplatCameraMode()
-        main.post(tick)
-    }
-
-    private fun restartVioForTuning() {
-        warmupActive = false
-        warmupTicker?.let { main.removeCallbacks(it) }
-        stopVio()
-        main.postDelayed({
-            ensureVio {
-                val v = vio ?: return@ensureVio
-                v.warmupDone = false
-                v.startTrackingSilent()
-                startWarmup()
-            }
-        }, 300L)
-    }
-
-    private fun toggleVioTracking() {
-        val v = vio
-        if (v == null || v.released) {
-            banner("VIO STARTING\nLoading SuperVINS neural tracker…")
-            status("Starting SuperVINS VIO…")
-            ensureVio {
-                if (isFinishing || isDestroyed) return@ensureVio
-                val readyVio = vio
-                if (readyVio == null || readyVio.released) {
-                    banner(null)
-                    Toast.makeText(this, "SuperVINS VIO failed to start — check logs", Toast.LENGTH_LONG).show()
-                    renderWizard()
-                    return@ensureVio
-                }
-                if (!readyVio.tracking) {
-                    readyVio.tracking = true
-                    startWarmup()
-                    status("VIO tracking started")
-                }
-                renderWizard()
-            }
-            return
-        }
-        v.tracking = !v.tracking
-        if (!v.tracking) {
-            v.spOverlay = false
-            preScanVioActive = false
-            processor.preScanVioActive = false
-            processor.vioMemoryOverlay.clear()
-            warmupActive = false
-            warmupTicker?.let { main.removeCallbacks(it) }
-            registerStillSensor(false)
-            banner(null)
-            status("VIO tracking stopped")
-        } else {
-            startWarmup()
-            status("VIO tracking started")
-        }
-        syncVioPointsAndPreScanUi()
-        renderWizard()
-    }
-
-    /**
-     * Automatically starts & warms up SuperVINS VIO so board-free VIO-surface plane refitting has
-     * live 3D landmarks. Pass [forceRestart] = true when starting an explicit Refit Plane so any
-     * prior laser-pinned or drifted VIO session is completely torn down first.
-     */
-    private fun ensureVioTrackingForPlaneRefit(forceRestart: Boolean = false) {
-        if (fullRigCalibActive || focusCurveActive || shouldKeepVioStopped()) return
-        if (!forceRestart && vioStarting) return
-        if (forceRestart && (vio != null || vioStarting)) {
-            stopVioAfterFinishedScan()
-        }
-        val cur = vio
-        if (cur == null || cur.released) {
-            ensureVio {
-                if (!isFinishing && !isDestroyed && processor.showPlaneRefitMarks) {
-                    val v = vio ?: return@ensureVio
-                    if (!v.tracking) {
-                        v.startTrackingSilent()
-                        startWarmup()
-                    }
-                    renderWizard()
-                }
-            }
-        } else if (!cur.tracking) {
-            cur.startTrackingSilent()
-            startWarmup()
-            main.post {
-                if (!isFinishing && !isDestroyed && stepViews.isNotEmpty() && settings != null) renderWizard()
-            }
-        }
-    }
-
-    /** Clears the auto-plane (backing up any prior GOOD plane) and forces a clean VIO restart for board-free refit. */
-    private fun startCleanBoardFreePlaneRefit() {
-        val st = settings ?: AppSettings.load(this)
-        val boardPlane = readBoardPlaneSummaryCached()
-        baselineJumpDialog?.dismiss()
-        baselineJumpDialog = null
-        planeRefitMarksRequested = true
-        processor.clearAutoLaserPlane(preservePriorGood = true)
-        processor.showPlaneRefitMarks = true
-        b.overlay.showPlaneRefitMarks = true
-        vio?.setCalibrationRaCoActive(true)
-        syncGpuClockLock()
-        ensureVioTrackingForPlaneRefit(forceRestart = true)
-        if (boardPlane != null && !st.stereoLaserDirect) {
-            AppSettings.saveStereoLaserDirect(this, forceAutoPlane = true)
-            applySettingsLive()
-        } else {
-            renderWizard()
-        }
-        Toast.makeText(
-            this,
-            if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-                "VIO restarted fresh — sweep laser across 12–56 cm to fill the distance meter, then tap Save Plane"
-            } else {
-                "VIO restarted fresh — orbit any 3D object ≥60° across 3 angles, then tap Save Plane"
-            },
-            Toast.LENGTH_SHORT,
-        ).show()
-    }
-
-    /** Toggles between 12–56 cm Distance Sweep (with live bin meter) and 3D Object Orbit board-free calibration. */
-    private fun switchBoardFreePlaneMode() {
-        val cur = (settings ?: AppSettings.load(this)).boardFreePlaneMode
-        val next = if (cur == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-            AppSettings.BoardFreePlaneMode.VIO_ORBIT
-        } else {
-            AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
-        }
-        AppSettings.saveBoardFreePlaneMode(this, next)
-        applySettingsLive()
-        if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
-            processor.clearAutoLaserPlane(preservePriorGood = true)
-            processor.showPlaneRefitMarks = true
-            b.overlay.showPlaneRefitMarks = true
-        }
-        renderWizard()
-        val msg = if (next == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-            "Switched to 12–56 cm Distance Sweep (fill distance meter across flat surface)"
-        } else {
-            "Switched to 3D Object Orbit (orbit ≥60° across ≥3 angles)"
-        }
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-    }
-
-    /** Explicitly writes the calibrated board-free laser plane to disk, freezes it, and stops calibration VIO. */
-    private fun saveCurrentBoardFreeLaserPlane(showToast: Boolean = true): Boolean {
-        baselineJumpDialog?.dismiss()
-        baselineJumpDialog = null
-        val saved = processor.saveAndLockAutoLaserPlane()
-        if (saved == null) {
-            if (showToast) {
-                val modeNow = (settings ?: AppSettings.load(this)).boardFreePlaneMode
-                Toast.makeText(
-                    this,
-                    if (modeNow == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-                        "No solved laser plane yet — sweep across 12–56 cm to fill ≥4 distance bins first"
-                    } else {
-                        "No solved laser plane to save yet — orbit a 3D object across ≥3 angles first"
-                    },
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-            return false
-        }
-        planeRefitMarksRequested = false
-        processor.showPlaneRefitMarks = false
-        b.overlay.showPlaneRefitMarks = false
-        vio?.setCalibrationRaCoActive(false)
-        vio?.resetLoopMap()
-        stopVioAfterFinishedScan()
-        syncSplatCameraMode()
-        renderWizard()
-        if (showToast) {
-            Toast.makeText(
-                this,
-                String.format(
-                    Locale.US,
-                    "✓ Laser plane saved (%.1f mm · ±%.2f mm · %s)",
-                    saved.baselineMm,
-                    saved.residualMadMm,
-                    saved.qualityGrade().label,
-                ),
-                Toast.LENGTH_LONG,
-            ).show()
-        }
-        return true
-    }
-
-    /** Aborts board-free laser plane refit, restores the previously saved plane if any, and stops calibration VIO. */
-    private fun cancelBoardFreePlaneRefit(showToast: Boolean = true) {
-        baselineJumpDialog?.dismiss()
-        baselineJumpDialog = null
-        val restored = processor.cancelAutoLaserPlaneRefit()
-        planeRefitMarksRequested = false
-        processor.showPlaneRefitMarks = false
-        b.overlay.showPlaneRefitMarks = false
-        vio?.setCalibrationRaCoActive(false)
-        vio?.resetLoopMap()
-        stopVioAfterFinishedScan()
-        syncSplatCameraMode()
-        renderWizard()
-        if (showToast) {
-            val msg = if (restored != null) {
-                String.format(Locale.US, "Refit cancelled — restored saved %.1f mm plane", restored.baselineMm)
-            } else {
-                "Laser plane refit cancelled"
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    /** Prompts before leaving board-free calibration if a newly solved laser plane has not been saved yet. */
-    private fun confirmLeaveWithUnsavedPlane(onProceed: () -> Unit) {
-        val cand = processor.autoLaserPlane.lockedPlane
-        if (!processor.hasUnsavedAutoPlane || cand == null || cand.source == AutoLaserPlane.SOURCE_STEREO) {
-            onProceed()
-            return
-        }
-        if (isFinishing || isDestroyed) {
-            onProceed()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Save Calibrated Laser Plane?")
-            .setMessage(
-                String.format(
-                    Locale.US,
-                    "You calibrated a new laser plane (%.1f mm · ±%.2f mm · %s) that hasn't been saved yet.",
-                    cand.baselineMm,
-                    cand.residualMadMm,
-                    cand.qualityGrade().label,
-                ),
-            )
-            .setPositiveButton("Save & Continue") { _, _ ->
-                saveCurrentBoardFreeLaserPlane(showToast = true)
-                onProceed()
-            }
-            .setNegativeButton("Discard") { _, _ ->
-                cancelBoardFreePlaneRefit(showToast = false)
-                onProceed()
-            }
-            .setNeutralButton("Stay", null)
-            .show()
-    }
-
-    /** Warns the user whenever a refitted board-free plane shifts >8% from the previous GOOD baseline. */
-    private fun showBaselineJumpWarningDialog(
-        jump: AutoLaserPlane.BaselineJumpWarning,
-        prior: AutoLaserPlane.PlaneModel,
-        candidate: AutoLaserPlane.PlaneModel,
-    ) {
-        if (isFinishing || isDestroyed) return
-        if (baselineJumpDialog?.isShowing == true) return
-        val msg = String.format(
-            Locale.US,
-            "New plane baseline %.1f mm shifted %+.1f%% from your previous GOOD plane (%.1f mm).\n\n" +
-                "Unless you physically moved the laser on the mount, this usually means VIO scale " +
-                "drifted during sweeping — which will shrink or stretch your scans.\n\n" +
-                "Fit diagnostics: MAD %.2f mm · Desk ±%.2f mm · Surf %.2f mm",
-            jump.newBaselineMm,
-            jump.relDeltaPct,
-            jump.previousBaselineMm,
-            candidate.residualMadMm,
-            if (candidate.deskMadMm.isFinite()) candidate.deskMadMm else 0.0,
-            if (candidate.surfaceMadMm.isFinite()) candidate.surfaceMadMm else 0.0,
-        )
-        baselineJumpDialog = AlertDialog.Builder(this)
-            .setTitle("⚠ Laser Baseline Shifted (${jump.shortTag()})")
-            .setMessage(msg)
-            .setCancelable(true)
-            .setPositiveButton("Refit Again") { _, _ ->
-                startCleanBoardFreePlaneRefit()
-            }
-            .setNeutralButton(String.format(Locale.US, "Restore %.1f mm", prior.baselineMm)) { _, _ ->
-                baselineJumpDialog = null
-                val restored = processor.restorePriorGoodAutoPlane()
-                planeRefitMarksRequested = false
-                processor.showPlaneRefitMarks = false
-                b.overlay.showPlaneRefitMarks = false
-                stopVioAfterFinishedScan()
-                renderWizard()
-                if (restored != null) {
-                    Toast.makeText(
-                        this,
-                        String.format(Locale.US, "Restored previous %.1f mm laser plane", restored.baselineMm),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-            }
-            .setNegativeButton(String.format(Locale.US, "Save %.1f mm (Rig Moved)", jump.newBaselineMm)) { _, _ ->
-                processor.confirmBaselineJumpPlane()
-                saveCurrentBoardFreeLaserPlane(showToast = true)
-            }
-            .setOnCancelListener {
-                processor.dismissPendingBaselineJumpWarning()
-            }
-            .setOnDismissListener {
-                baselineJumpDialog = null
-                renderWizard()
-            }
-            .show()
-        renderWizard()
-    }
-
-    /** The warm-up IS the OpenVINS static initialisation: still -> move -> initialized = tracking. */
-    private fun launchPendingCaptureStep() {
-        when (pendingCaptureStep) {
-            Step.SPLAT -> startSplatCapture()
-            else -> performScanStart(laserOnly = true)
-        }
-    }
-
-    private fun startWarmup() {
-        val v = vio ?: return
-        val nowEl = android.os.SystemClock.elapsedRealtime()
-        val settleMs = VIO_WARMUP_SETTLE_MS
-        val alreadySettled = v.initialized && (
-            v.warmupDone ||
-                (v.initializedAtMs > 0L && (nowEl - v.initializedAtMs) >= settleMs)
-            )
-        if (alreadySettled) {
-            v.warmupDone = true
-            warmupActive = false
-            warmupTicker?.let { main.removeCallbacks(it) }
-            if (pendingScanStart) {
-                pendingScanStart = false
-                Log.i(TAG, "startWarmup: VIO already settled — launching $pendingCaptureStep immediately")
-                launchPendingCaptureStep()
-            }
-            return
-        }
-        // Never restart/reset an active countdown ticker when the user taps Start again mid-warmup.
-        if (warmupActive && warmupTicker != null && v.tracking) {
-            Log.i(TAG, "startWarmup: countdown already active (init=${v.initialized}, pendingScan=$pendingScanStart)")
-            return
-        }
-        warmupActive = true
-        v.warmupDone = false
-        if (!v.tracking) v.startTrackingSilent()
-        syncGpuClockLock()
-        val warmupStartMs = nowEl
-        var initLockedAtMs = if (v.initialized) {
-            v.initializedAtMs.takeIf { it > 0L } ?: nowEl
-        } else 0L
-        Log.i(TAG, "startWarmup: started (init=${v.initialized}, pendingScan=$pendingScanStart)")
-        val tick = object : Runnable {
-            override fun run() {
-                if (!warmupActive || vio?.tracking != true) return
-                val now = android.os.SystemClock.elapsedRealtime()
-                val init = v.initialized
-                if (init) {
-                    if (initLockedAtMs == 0L) {
-                        initLockedAtMs = v.initializedAtMs.takeIf { it > 0L } ?: now
-                    }
-                    val settledMs = now - initLockedAtMs
-                    val remainMs = settleMs - settledMs
-                    if (remainMs > 0L) {
-                        val maxSecs = (settleMs / 1000L).toInt().coerceAtLeast(1)
-                        val secsLeft = ((remainMs + 999L) / 1000L).toInt().coerceIn(1, maxSecs)
-                        banner("VIO WARM-UP (${secsLeft}s)\nMove the camera around gently to settle tracking")
-                        main.postDelayed(this, 100)
-                        return
-                    }
-                    v.warmupDone = true
-                    warmupActive = false
-                    if (pendingScanStart) {
-                        pendingScanStart = false
-                        banner("VIO READY\nStarting capture…")
-                        Log.i(TAG, "startWarmup: settled — launching pending $pendingCaptureStep")
-                        launchPendingCaptureStep()
-                    } else if (preScanVioActive) {
-                        banner("PRE-SCAN VIO READY\nOrbit object to build 3D point memory, then tap Start scan")
-                        syncVioPointsAndPreScanUi()
-                    } else {
-                        banner("VIO TRACKING\nminimap movement is the tracking indicator")
-                    }
-                    main.postDelayed({ if (vio?.tracking == true && !captureActive) banner(null) }, 2500)
-                    return
-                }
-                initLockedAtMs = 0L
-                val elapsedMs = now - warmupStartMs
-                if (v.stereoSuperVinsRig != null) {
-                    val sObs = v.stereoObsCount
-                    when {
-                        elapsedMs >= 3500L && sObs < 8 ->
-                            banner("STEREO VIO FAILED\nLow stereo matches ($sObs) — check Stereo Rig calibration or lens")
-                        elapsedMs >= 5000L ->
-                            banner("STEREO VIO INIT FAILED\nHold steady on textured scene (stereo=$sObs)")
-                        elapsedMs >= 1500L ->
-                            banner("STEREO VIO INIT\nHold steady briefly, then move gently (stereo=$sObs)")
-                        else ->
-                            banner("STEREO VIO INIT\nInitializing Wide + Ultrawide stereo…")
-                    }
-                } else {
-                    val ready = v.initReadyToMove()
-                    val line = when {
-                        ready -> "Move & tilt the camera around smoothly (>10°)"
-                        elapsedMs >= 1500L -> "Move & tilt the camera around gently"
-                        else -> "Hold still 1 s, then move the camera around gently"
-                    }
-                    banner("VIO INIT\n" + line)
-                }
-                main.postDelayed(this, 100)
-            }
-        }
-        warmupTicker?.let { main.removeCallbacks(it) }
-        warmupTicker = tick
-        main.postDelayed(tick, 100)
-    }
-
-    private fun toggleVioPoints() {
-        val v = vio ?: return
-        v.spOverlay = !v.spOverlay
-        status(if (v.spOverlay) "SuperPoint overlay on" else "SuperPoint overlay off")
-    }
-
-    private fun setFusionPreviewVisible(visible: Boolean, reset: Boolean = false) {
-        if (reset) {
-            b.fusionPreviewView.clearPreview()
-            lastIdleTrailPos = null
-        }
-        if (visible) {
-            b.overlay.hideMinimap = true
-            b.fusionPreviewCard.visibility = View.VISIBLE
-            b.fusionPreviewView.visibility = View.VISIBLE
-            b.fusionPreviewView.requestRender()
-            processor.fusionPreviewListener = { cap, live, pose, kf ->
-                val capturing = photoDir != null || splatSession != null
-                if (capturing) {
-                    b.fusionPreviewView.pushFrame(cap, live, pose, kf)
-                } else if (pose != null) {
-                    // Idle 3D VIO/Tags minimap: show live camera frustum + pointing ray + 2.5 cm breadcrumb trail.
-                    val c = pose.cameraCentre()
-                    val prev = lastIdleTrailPos
-                    val movedEnough = prev == null || run {
-                        val dx = c[0] - prev[0]; val dy = c[1] - prev[1]; val dz = c[2] - prev[2]
-                        dx * dx + dy * dy + dz * dz >= 0.025 * 0.025
-                    }
-                    if (movedEnough) lastIdleTrailPos = c
-                    b.fusionPreviewView.pushFrame(null, live, pose, movedEnough)
-                }
-            }
-            applyFusionPreviewLayout()
-        } else {
-            processor.fusionPreviewListener = null
-            fusionPreviewExpanded = false
-            b.fusionPreviewView.visibility = View.GONE
-            b.fusionPreviewCard.visibility = View.GONE
-            b.overlay.avoidBottomRightPx = 0
-            // Keep the legacy blue 2D Canvas minimap permanently hidden so it never flashes or pokes out.
-            b.overlay.hideMinimap = true
-        }
-    }
-
-    /** Replaces the legacy 2D VIO minimap with the 3D FusionPreviewView whenever VIO or Tags are tracking. */
-    private fun syncMinimapPreview() {
-        val captureOpen = photoDir != null || splatSession != null
-        val trackingLive = vio?.initialized == true || tagTracker.latest?.poseValid == true
-        val wantVisible = !liveMesh.active && (captureOpen || trackingLive)
-        if (wantVisible) {
-            if (b.fusionPreviewCard.visibility != View.VISIBLE) {
-                setFusionPreviewVisible(true, reset = !captureOpen)
-            }
-        } else if (b.fusionPreviewCard.visibility == View.VISIBLE) {
-            setFusionPreviewVisible(false)
-        }
-    }
-
-    private fun resolvedFusionPreviewMode(): FusionPreviewView.ViewMode {
-        if (fusionPreviewExpanded) return FusionPreviewView.ViewMode.FULL_ORBIT
-        val onCalib = readiness.isCalibStep(wizard.step)
-        val onSplat = splatSession != null || wizard.step == Step.SPLAT
-        if (arScanOverlayEnabled && !onCalib && !onSplat) {
-            return FusionPreviewView.ViewMode.AR_OVERLAY
-        }
-        return FusionPreviewView.ViewMode.MINI_ORBIT
-    }
-
-    private fun toggleArScanOverlay() {
-        arScanOverlayEnabled = !arScanOverlayEnabled
-        prefs().edit().putBoolean(PREF_AR_SCAN_OVERLAY, arScanOverlayEnabled).apply()
-        if (arScanOverlayEnabled && fusionPreviewExpanded) {
-            fusionPreviewExpanded = false
-        }
-        applyCleanChromeVisibility()
-        if (b.fusionPreviewCard.visibility == View.VISIBLE) {
-            applyFusionPreviewLayout()
-            updateFusionPreviewBadge()
-        }
-        renderWizard()
-        status(if (arScanOverlayEnabled) "Full-screen AR scan overlay ON" else "AR scan overlay OFF (3D minimap)")
-    }
-
-    private fun toggleFusionPreviewExpanded() {
-        if (b.fusionPreviewCard.visibility != View.VISIBLE) return
-        fusionPreviewExpanded = !fusionPreviewExpanded
-        applyCleanChromeVisibility()
-        applyFusionPreviewLayout()
-        updateFusionPreviewBadge()
-        renderWizard()
-    }
-
-    private fun applyFusionPreviewLayout() {
-        val lp = b.fusionPreviewCard.layoutParams as android.widget.FrameLayout.LayoutParams
-        val badgeLp = b.fusionPreviewBadge.layoutParams as android.widget.FrameLayout.LayoutParams
-        val expandLp = b.fusionPreviewExpandBtn.layoutParams as android.widget.FrameLayout.LayoutParams
-        val dp = resources.displayMetrics.density
-        val topHeaderH = b.topStatsAndStatusStack.height.takeIf { it > 0 }
-            ?: if (!proHud) (70 * dp).roundToInt() else (28 * dp).roundToInt()
-        val mode = resolvedFusionPreviewMode()
-        when (mode) {
-            FusionPreviewView.ViewMode.AR_OVERLAY -> {
-                val pfW = b.previewFrame.width
-                val pfH = b.previewFrame.height
-                val pfLeft: Int
-                val pfTop: Int
-                if (pfW > 0 && pfH > 0) {
-                    pfLeft = b.cameraSplitContainer.left + b.previewFrame.left
-                    pfTop = b.cameraSplitContainer.top + b.previewFrame.top
-                    lp.width = pfW
-                    lp.height = pfH
-                    lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
-                    lp.setMargins(pfLeft, pfTop, 0, 0)
-                } else {
-                    pfLeft = 0
-                    pfTop = 0
-                    lp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                    lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                    lp.gravity = android.view.Gravity.FILL
-                    lp.setMargins(0, 0, 0, 0)
-                    b.previewFrame.post {
-                        if (b.fusionPreviewCard.visibility == View.VISIBLE &&
-                            resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY
-                        ) {
-                            applyFusionPreviewLayout()
-                        }
-                    }
-                }
-                b.fusionPreviewCard.background = null
-                b.fusionPreviewCard.setPadding(0, 0, 0, 0)
-                val safeTop = (topHeaderH - pfTop).coerceAtLeast(0) + (6 * dp).roundToInt()
-                val sidePad = (8 * dp).roundToInt()
-                badgeLp.setMargins(sidePad, safeTop, sidePad, sidePad)
-                expandLp.setMargins(sidePad, safeTop, sidePad, sidePad)
-                b.fusionPreviewBadge.layoutParams = badgeLp
-                b.fusionPreviewExpandBtn.layoutParams = expandLp
-                b.fusionPreviewBadge.visibility = if (photoDir != null) View.VISIBLE else View.GONE
-                b.fusionPreviewExpandBtn.text = "3D ⤢"
-                b.overlay.avoidBottomRightPx = 0
-            }
-            FusionPreviewView.ViewMode.FULL_ORBIT -> {
-                lp.width = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                lp.height = android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                lp.gravity = android.view.Gravity.FILL
-                lp.setMargins(0, topHeaderH, 0, 0)
-                b.fusionPreviewCard.setBackgroundResource(R.drawable.bg_fusion_preview_card)
-                val pad = (1 * dp).roundToInt().coerceAtLeast(1)
-                b.fusionPreviewCard.setPadding(pad, pad, pad, pad)
-                val bm = (5 * dp).roundToInt()
-                val em = (4 * dp).roundToInt()
-                badgeLp.setMargins(bm, bm, bm, bm)
-                expandLp.setMargins(em, em, em, em)
-                b.fusionPreviewBadge.layoutParams = badgeLp
-                b.fusionPreviewExpandBtn.layoutParams = expandLp
-                b.fusionPreviewBadge.visibility = View.VISIBLE
-                b.fusionPreviewExpandBtn.text = "⤡"
-                b.overlay.avoidBottomRightPx = 0
-            }
-            FusionPreviewView.ViewMode.MINI_ORBIT -> {
-                val stageW = b.previewStage.width
-                val maxCard = (156 * dp).roundToInt()
-                val minCard = (112 * dp).roundToInt()
-                val sz = if (stageW > 0) {
-                    minOf(maxCard, (stageW * 0.34f).roundToInt().coerceAtLeast(minCard))
-                } else {
-                    (142 * dp).roundToInt()
-                }
-                val m = (8 * dp).roundToInt()
-                lp.width = sz
-                lp.height = sz
-                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.END
-                lp.setMargins(m, topHeaderH + (6 * dp).roundToInt(), m, m)
-                b.fusionPreviewCard.setBackgroundResource(R.drawable.bg_fusion_preview_card)
-                val pad = (1 * dp).roundToInt().coerceAtLeast(1)
-                b.fusionPreviewCard.setPadding(pad, pad, pad, pad)
-                val bm = (5 * dp).roundToInt()
-                val em = (4 * dp).roundToInt()
-                badgeLp.setMargins(bm, bm, bm, bm)
-                expandLp.setMargins(em, em, em, em)
-                b.fusionPreviewBadge.layoutParams = badgeLp
-                b.fusionPreviewExpandBtn.layoutParams = expandLp
-                b.fusionPreviewBadge.visibility = View.VISIBLE
-                b.fusionPreviewExpandBtn.text = "⤢"
-                b.overlay.avoidBottomRightPx = 0
-            }
-        }
-        b.fusionPreviewCard.layoutParams = lp
-        b.fusionPreviewView.setViewMode(mode)
-    }
-
-    private fun updateFusionPreviewBadge() {
-        syncMinimapPreview()
-        if (b.fusionPreviewCard.visibility != View.VISIBLE) return
-        val splat = splatSession
-        if (splat != null) {
-            val res = if (splat.lastWidth > 0) " · ${splat.lastWidth}×${splat.lastHeight}" else ""
-            val countLabel = if (splat.secondarySavedCount > 0) {
-                "${splat.primarySavedCount} pairs (${splat.savedCount} HD)"
-            } else {
-                "${splat.savedCount} photos"
-            }
-            b.fusionPreviewBadge.setIfChanged("$countLabel$res")
-            return
-        }
-        if (photoDir == null) {
-            val v = vio
-            val label = when {
-                tagTracker.mode == TagTracker.Mode.TAGS_ONLY -> "Tags 3D"
-                tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS && v?.initialized == true ->
-                    "VIO+Tags · %.0f mm".format(Locale.US, v.traveledMeters() * 1000.0)
-                v?.initialized == true ->
-                    "VIO 3D · %.0f mm".format(Locale.US, v.traveledMeters() * 1000.0)
-                else -> "3D Pose"
-            }
-            b.fusionPreviewBadge.setIfChanged(label)
-            return
-        }
-        val pts = b.fusionPreviewView.totalCapturedPoints
-        val kfs = b.fusionPreviewView.totalKeyframes
-        val ptsLabel = if (pts >= 1000) "%.1fk".format(Locale.US, pts / 1000f) else pts.toString()
-        val fs = activeFusionPhotos ?: fusionStillSession
-        val text = when {
-            fs != null && fs.savedCount > 0 -> "$ptsLabel pts · ${fs.savedCount} HD"
-            else -> "$ptsLabel pts"
-        }
-        val modeTag = if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) " · AR" else ""
-        if (resolvedFusionPreviewMode() == FusionPreviewView.ViewMode.AR_OVERLAY) {
-            b.fusionPreviewBadge.visibility = View.VISIBLE
-        }
-        b.fusionPreviewBadge.setIfChanged("$text$modeTag")
-    }
-
-    private fun startLiveMesh() {
-        cancelPendingAutoBox(updateUi = false)
-        setFusionPreviewVisible(false)
-        if ((livePoseMode == LiveMeshController.PoseMode.VIO || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) &&
-            vio?.initialized != true
-        ) {
-            val curVio = vio
-            if (curVio == null || curVio.released) {
-                ensureVio {
-                    if (!isFinishing && !isDestroyed && liveMesh.active) {
-                        vio?.let { v ->
-                            v.tracking = true
-                            startWarmup()
-                        }
-                    }
-                }
-            } else {
-                curVio.tracking = true
-                startWarmup()
-            }
-        }
-        // Keep the GL surface hidden until the first mesh is ready so the live camera,
-        // laser overlay, 3D minimap, and VIO INIT banner stay completely visible.
-        b.liveMeshView.visibility = View.GONE
-        b.liveMeshBar.visibility = View.VISIBLE
-        b.liveMeshDistPill.visibility = View.VISIBLE
-        liveMeshRangeGate.reset()
-        updateLiveMeshButtons()
-        liveMesh.nominalDepthM = (focusTargetMm()?.div(1000.0) ?: 0.50).coerceIn(0.25, 1.50)
-        liveMesh.start(livePoseMode)
-        syncSplatCameraMode()
-        renderButtons()
-    }
-
-    private fun stopLiveMesh() {
-        liveMesh.stop()
-        liveMeshRangeGate.reset()
-        b.liveMeshView.visibility = View.GONE
-        b.liveMeshBar.visibility = View.GONE
-        b.liveMeshDistPill.visibility = View.GONE
-        syncSplatCameraMode()
-        renderButtons()
-    }
-
-    private fun toggleLivePoseMode() {
-        livePoseMode = when (livePoseMode) {
-            LiveMeshController.PoseMode.VIO -> LiveMeshController.PoseMode.VIO_TAGS
-            LiveMeshController.PoseMode.VIO_TAGS -> LiveMeshController.PoseMode.TAGS
-            LiveMeshController.PoseMode.TAGS -> LiveMeshController.PoseMode.BOARD
-            LiveMeshController.PoseMode.BOARD -> LiveMeshController.PoseMode.VIO
-        }
-        when (livePoseMode) {
-            LiveMeshController.PoseMode.VIO_TAGS -> {
-                tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
-                processor.preferTagPose = false
-                AppSettings.saveTagMode(this, TagTracker.Mode.VIO_PLUS_TAGS)
-                if (liveMesh.active && vio?.initialized != true) {
-                    vio?.let { v ->
-                        v.tracking = true
-                        startWarmup()
-                    }
-                }
-            }
-            LiveMeshController.PoseMode.TAGS -> {
-                tagTracker.mode = TagTracker.Mode.TAGS_ONLY
-                processor.preferTagPose = true
-                AppSettings.saveTagMode(this, TagTracker.Mode.TAGS_ONLY)
-            }
-            LiveMeshController.PoseMode.VIO -> {
-                tagTracker.mode = TagTracker.Mode.OFF
-                processor.preferTagPose = false
-                AppSettings.saveTagMode(this, TagTracker.Mode.OFF)
-                if (liveMesh.active && vio?.initialized != true) {
-                    vio?.let { v ->
-                        v.tracking = true
-                        startWarmup()
-                    }
-                }
-            }
-            LiveMeshController.PoseMode.BOARD -> {
-                tagTracker.mode = TagTracker.Mode.OFF
-                processor.preferTagPose = false
-            }
-        }
-        syncVioLoopClosureForTagMode()
-        liveMesh.setPoseMode(livePoseMode)
-        syncSplatCameraMode()
-        updateLiveMeshButtons()
-        renderButtons()
-        status("Live pose source: " + livePoseMode.label)
-    }
-
-    private fun cycleLiveMeshShade() {
-        val modes = LiveMeshView.ShadeMode.values()
-        b.liveMeshView.shadeMode = modes[(b.liveMeshView.shadeMode.ordinal + 1) % modes.size]
-        updateLiveMeshButtons()
-    }
-
-    private fun toggleLiveMeshViewMode() {
-        b.liveMeshView.viewMode = if (b.liveMeshView.viewMode == LiveMeshView.ViewMode.ORBIT) {
-            LiveMeshView.ViewMode.AR_OVERLAY
-        } else {
-            LiveMeshView.ViewMode.ORBIT
-        }
-        updateLiveMeshButtons()
-    }
-
-    private fun resetLiveMeshAndVioIfDiverged() {
-        if (livePoseMode == LiveMeshController.PoseMode.TAGS || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) {
-            tagTracker.reset()
-        }
-        if ((livePoseMode == LiveMeshController.PoseMode.VIO || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) &&
-            (vio?.lastSpeedMps ?: 0.0) > 1.0
-        ) {
-            stopVio()
-            ensureVio {
-                vio?.let { v ->
-                    v.tracking = true
-                    startWarmup()
-                }
-            }
-        }
-        liveMesh.resetMap()
-    }
-
-    private fun toggleLiveMeshAuto() {
-        liveMesh.autoPatch = !liveMesh.autoPatch
-        updateLiveMeshButtons()
-    }
-
-    private fun toggleLiveMeshTsdf() {
-        liveMesh.setMeshMode(!liveMesh.useTsdf)
-        updateLiveMeshButtons()
-    }
-
-    private fun toggleLiveMeshLaser() {
-        val next = !laserEnabled()
-        prefs().edit().putBoolean("laser_enabled", next).apply()
-        applySettingsLive()
-        updateLiveMeshButtons()
-        renderButtons()
-        status(if (next) "Laser detection ON" else "Laser detection OFF")
-    }
-
-    private fun toggleLiveMeshSource() {
-        val next = if (liveMesh.depthSource == LiveMeshController.DepthSource.MVS) {
-            LiveMeshController.DepthSource.DA3
-        } else {
-            LiveMeshController.DepthSource.MVS
-        }
-        liveMesh.setDepthSource(next)
-        updateLiveMeshButtons()
-        status("Rough mesh source: " + next.label)
-    }
-
-    private fun updateLiveMeshButtons() {
-        val isDa3 = liveMesh.depthSource == LiveMeshController.DepthSource.DA3
-        b.liveMeshLaserBtn.text = if (laserEnabled()) "Laser: ON" else "Laser: OFF"
-        b.liveMeshSourceBtn.text = liveMesh.depthSource.label
-        b.liveMeshPoseBtn.text = "Pose: " + livePoseMode.label
-        b.liveMeshShadeBtn.text = b.liveMeshView.shadeMode.label
-        b.liveMeshTsdfBtn.text = if (liveMesh.useTsdf) "TSDF" else "Patch"
-        b.liveMeshTsdfBtn.visibility = if (isDa3) View.VISIBLE else View.GONE
-        b.liveMeshViewBtn.text = b.liveMeshView.viewMode.label
-        b.liveMeshAutoBtn.text = if (liveMesh.autoPatch) "Auto: ON" else "Auto: OFF"
-        b.liveMeshAutoBtn.visibility = if (isDa3) View.VISIBLE else View.GONE
-        b.liveMeshAddPatchBtn.visibility = if (isDa3) View.VISIBLE else View.GONE
-    }
-
-    private fun saveLiveMesh() {
-        b.liveMeshStatus.text = "Saving refined mesh PLY…"
-        liveMesh.saveMeshPly { file, msg ->
-            b.liveMeshStatus.text = msg
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-            if (file != null) shareScan(file)
-        }
-    }
-
-    /**
-     * True when VIO must stay stopped across lifecycle resumes: during Full Rig Calibration
-     * (which owns IMU + Stereo cameras exclusively, e.g. when returning from Settings) or on the
-     * Done screen after a finished standalone Laser-Only or Splat-Only scan.
-     */
-    private fun shouldKeepVioStopped(): Boolean =
-        fullRigCalibActive ||
-            (!expert && readiness.isCalibStep(wizard.step) && !planeRefitMarksRequested) ||
-            (!expert && wizard.step == Step.DONE && (lastCaptureKind == Step.LASER_ONLY || lastCaptureKind == Step.SPLAT || lastCaptureKind == Step.FUSION))
-
-    /**
-     * Fully tears down VIO (SuperPoint/LightGlue NPU, Ceres, 480 Hz IMU, loop closer) once a
-     * standalone Laser-Only or Splat-Only scan finishes so the Done screen uses zero VIO resources.
-     * Starting any new scan automatically recreates & warms up a clean VIO instance via [ensureVio].
-     */
-    private fun stopVioAfterFinishedScan() {
-        warmupActive = false
-        pendingScanStart = false
-        preScanVioActive = false
-        processor.preScanVioActive = false
-        processor.vioMemoryOverlay.clear()
-        warmupTicker?.let { main.removeCallbacks(it) }
-        warmupTicker = null
-        registerStillSensor(false)
-        banner(null)
-        stopVio()
-        syncVioPointsAndPreScanUi()
-    }
-
-    private fun stopVio() {
-        vioStartGen++
-        vioStarting = false
-        vioStartingPyrW = 0
-        vioStartingWideCrop = null
-        vioStartingUwCrop = null
-        vioStartingLogicalSync = false
-        vioCalibStamp = -1L
-        preScanVioActive = false
-        processor.preScanVioActive = false
-        processor.vioMemoryOverlay.clear()
-        val v = vio ?: return
-        vio = null
-        processor.vio = null
-        b.overlay.vio = null
-        syncGpuClockLock()
-        processor.handler.post { v.release() }
-    }
 
     /**
      * Closes Camera2 and freezes the last frame on the TextureView while post-capture background
      * export runs (freeing ISP, FrameProcessor CPU, and Gralloc YUV buffers for export/meshing).
      */
-    private fun freezeViewfinderForBackgroundWork(dir: File) {
+    internal fun freezeViewfinderForBackgroundWork(dir: File) {
         viewfinderFreeze.freezeFor(dir)
         syncGpuClockLock()
         if (cameraStarted) {
@@ -6445,7 +3625,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Resumes live camera preview once background processing for [dir] finishes (or on New Scan). */
-    private fun resumeViewfinderAfterBackgroundWork(dir: File? = null) {
+    internal fun resumeViewfinderAfterBackgroundWork(dir: File? = null) {
         if (!viewfinderFreeze.resumeAfter(dir)) return
         if (isFinishing || isDestroyed) return
         Log.i(TAG, "Resuming viewfinder after background processing (${dir?.name ?: "manual"})")
@@ -6454,7 +3634,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** (Re)read the settings and (re)open the camera with them. */
-    private fun startCamera() {
+    internal fun startCamera() {
         if (cameraStarted || !viewfinderFreeze.canStartCamera() || !b.texture.isAvailable || !hasCameraPermission()) return
         cameraStarted = true
         val st = AppSettings.load(this)
@@ -6554,7 +3734,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Start the offline tracker recorder when the Development switch is on. */
-    private fun startTrackerRecorder(st: AppSettings, inf: CameraInfo, size: android.util.Size) {
+    internal fun startTrackerRecorder(st: AppSettings, inf: CameraInfo, size: android.util.Size) {
         if (!st.trackerDebug) return
         stopTrackerRecorder()
         val meta = org.json.JSONObject()
@@ -6581,7 +3761,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Toast.makeText(this, "Tracker debug recording: " + (rec.sessionDir?.absolutePath ?: "?"), Toast.LENGTH_LONG).show()
     }
 
-    private fun stopTrackerRecorder() {
+    internal fun stopTrackerRecorder() {
         val rec = trackerRecorder ?: return
         if (processor.trackerRecorder === rec) processor.trackerRecorder = null
         trackerRecorder = null
@@ -6598,7 +3778,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** The camera refused [size]: continue one size smaller and never retry it. */
-    private fun fallBackFrom(size: android.util.Size) {
+    internal fun fallBackFrom(size: android.util.Size) {
         val sizes = info?.analysisSizes ?: return
         val next = sizes.indexOf(size) + 1
         if (next <= 0 || next > sizes.lastIndex) {
@@ -6611,41 +3791,51 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         camera.setAnalysisSize(sizes[next])
     }
 
-    private fun hasCameraPermission() =
+    internal fun hasCameraPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     /** True during Splat-Only (photo-only step where autofocus may be forced). */
-    private fun isSplatPhotoPass(): Boolean =
+    internal fun isSplatPhotoPass(): Boolean =
         !expert && wizard.step == Step.SPLAT
+
+    internal fun captureModeState(st: AppSettings? = settings, inSplat: Boolean = isSplatPhotoPass()): CaptureModePolicy.State =
+        CaptureModePolicy.State(
+            laserEnabled = laserEnabled(),
+            autoPauseUsbSearch = st?.usbLaserAutoPauseSearch
+                ?: prefs().getBoolean("usb_laser_auto_pause_search", true),
+            usbState = usbLaserSwitch?.currentState,
+            isSplatPhotoPass = inSplat,
+            preScanVioActive = preScanVioActive,
+            focusCurveActive = focusCurveActive,
+            calibActive = calibActive,
+            fullRigCalibActive = fullRigCalibActive,
+            viewfinderFrozen = viewfinderFreeze.isFrozen,
+            focusMode = st?.focusMode ?: AppSettings.FocusMode.LIVE_LASER_AF,
+            boxLocked = isProcessorReady && processor.targetTracker.isLocked,
+            tagsEnabled = if (isTagTrackerReady) tagTracker.enabled else (st?.tagMode != TagTracker.Mode.OFF),
+            liveMeshActive = isLiveMeshReady && liveMesh.active,
+            hasStereoRig = stereoRig != null,
+            stereoLaserSettingEnabled = st?.stereoLaserEnabled == true,
+        )
 
     /**
      * Suppresses laser detection + GPU/CPU laser pass when software `laser_enabled` is OFF, during
      * Splat-Only, Pre-Scan photo/map orbit, ChArUco camera intrinsics calibration, frozen viewfinder,
      * or while a connected USB laser switch is OFF with auto-pause enabled.
      */
-    private fun shouldSuppressLaser(): Boolean =
-        UsbLaserSwitch.shouldSuppressLaserDetection(
-            laserEnabled = laserEnabled(),
-            autoPauseUsbSearch = settings?.usbLaserAutoPauseSearch
-                ?: prefs().getBoolean("usb_laser_auto_pause_search", true),
-            usbState = usbLaserSwitch?.currentState,
-        ) || isSplatPhotoPass() || preScanVioActive || focusCurveActive ||
-            calibActive || fullRigCalibActive || viewfinderFreeze.isFrozen
+    internal fun shouldSuppressLaser(): Boolean =
+        CaptureModePolicy.evaluate(captureModeState()).suppressLaser
 
     /**
      * When laser detection is suppressed (`Laser OFF`, `Pre-Scan VIO`, `Splat-Only`, or ChArUco
      * calibration), release the dark 2 ms manual laser shutter so both cameras run clean Auto-Exposure
      * (and immediately restore manual laser shutter when `Laser ON` resumes).
      */
-    private fun effectiveCameraSettings(st: AppSettings, suppressLaser: Boolean = shouldSuppressLaser()): AppSettings =
-        if (suppressLaser && (st.manualExposure || st.uwManualExposure)) {
-            st.copy(manualExposure = false, uwManualExposure = false)
-        } else {
-            st
-        }
+    internal fun effectiveCameraSettings(st: AppSettings, suppressLaser: Boolean = shouldSuppressLaser()): AppSettings =
+        CaptureModePolicy.effectiveCameraSettings(st, suppressLaser)
 
     /** Settings changed here (focus lock, board, laser): reload them and hand them on. */
-    private fun applySettingsLive() {
+    internal fun applySettingsLive() {
         val st = AppSettings.load(this)
         settings = st
         stereoRig?.let { curRig ->
@@ -6672,7 +3862,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
         }
-        val suppressLaser = shouldSuppressLaser()
+        val decision = CaptureModePolicy.evaluate(captureModeState(st))
+        val suppressLaser = decision.suppressLaser
         if (::tagTracker.isInitialized) {
             tagTracker.setTagSizeMm(st.tagSizeMm)
             tagTracker.maskLaser = st.tagMaskLaser
@@ -6680,11 +3871,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             processor.preferTagPose = st.tagMode == TagTracker.Mode.TAGS_ONLY
         }
         syncVioLoopClosureForTagMode(st = st)
-        camera.forceAutofocus = shouldForceSplatAutofocus(isSplatPhotoPass())
+        val refreshedDecision = CaptureModePolicy.evaluate(captureModeState(st))
+        camera.forceAutofocus = refreshedDecision.forceSplatAutofocus
         processor.laserSuppressed = suppressLaser
         processor.laserGpuAccel = st.laserGpuAccel
         processor.liveLaserCnnEnabled = false
-        processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
+        processor.stereoLaserEnabled = refreshedDecision.enableStereoLaser
         processor.stereoLaserDirect = stereoRig != null && st.stereoLaserDirect
         if (suppressLaser) processor.lastStereoLaser = null
         processor.pauseWideVioInBoxEnabled = st.pauseWideVioInBox
@@ -6705,7 +3897,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncLaserSwitchUi()
     }
 
-    private fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
+    internal fun nativeConfigForCurrentStep(st: AppSettings, suppressLaser: Boolean): String {
         val raw = st.nativeConfig(info)
         if (!suppressLaser) return raw
         return runCatching {
@@ -6716,7 +3908,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Push locked-focus distance ± tolerance into FrameProcessor's live capture gate (inactive in AF). */
-    private fun syncRangeSettings() {
+    internal fun syncRangeSettings() {
         val st = settings ?: return
         val suppressLaser = shouldSuppressLaser()
         processor.applyRangeSettings(
@@ -6805,7 +3997,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** A still is back (still thread): route to active Splat / Fusion HD still session or Rust core photo session. */
-    private fun onStill(s: Still) {
+    internal fun onStill(s: Still) {
         val activeStill = splatSession ?: fusionStillSession
         if (activeStill != null) {
             val isManual = if (s.cameraIndex == 0) splatPendingManualStill.getAndSet(false) else false
@@ -6830,7 +4022,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Lucky-Frame encoded JPEG) with blur rejection, exact timestamp pose/focus lookup, and
      * 3D dome/preview updates.
      */
-    private fun recordSplatOrFusionStill(
+    internal fun recordSplatOrFusionStill(
         activeStill: SplatCaptureSession,
         rawStill: Still,
         overridePose16: DoubleArray?,
@@ -6960,7 +4152,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * A still did not happen: the core backs off (and stops the photos after a
      * few); when none is possible at all the session carries on without photos.
      */
-    private fun onStillFailed(msg: String, fatal: Boolean) {
+    internal fun onStillFailed(msg: String, fatal: Boolean) {
         val activeStill = splatSession ?: fusionStillSession
         if (activeStill != null) {
             activeStill.onStillFailed()
@@ -6998,7 +4190,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     // ── HUD / buttons ────────────────────────────────────────────────────────
 
-    private fun renderHud() {
+    internal fun renderHud() {
         if (viewfinderFreeze.isFrozen) {
             b.hud.text = VIEWFINDER_FROZEN_HUD
             return
@@ -7208,7 +4400,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * out-of-range frames are dropped in FrameProcessor and board cloud accumulation pauses
      * until the camera returns inside [captureMinCm..captureMaxCm].
      */
-    private fun updateRangeHud(r: FrameResult) {
+    internal fun updateRangeHud(r: FrameResult) {
         val st = settings ?: return
         val ev = processor.lastRangeEval
         val targetMm = focusTargetMm() ?: 380.0
@@ -7424,7 +4616,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Compact red-green-red focus distance dot shown during Live Mesh (works with laser ON or OFF
      * by falling back from laser depth to live TSDF center-raycast depth).
      */
-    private fun updateLiveMeshDistanceDot(targetMm: Double, tolCm: Int, laserEval: CaptureRangeGate.Eval) {
+    internal fun updateLiveMeshDistanceDot(targetMm: Double, tolCm: Int, laserEval: CaptureRangeGate.Eval) {
         val tolMm = tolCm * 10.0
         val minMm = (targetMm - tolMm).coerceAtLeast(80.0)
         val maxMm = targetMm + tolMm
@@ -7469,7 +4661,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Sleek obsidian bottom sheet to configure Focus Mode, Background Wall Clip, Range Gate, and Focus Sweep. */
-    private fun showRangeDialog() {
+    internal fun showRangeDialog() {
         val st = settings ?: return
         var enabled = st.captureRangeEnabled
         var tolCm = st.captureToleranceCm
@@ -7959,9 +5151,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
     }
 
-    private enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
+    internal enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
 
-    private val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    internal val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
@@ -7971,36 +5163,36 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             r.run()
         }, "es-autobox").apply { isDaemon = true }
     }
-    @Volatile private var autoBoxStage: AutoBoxStage = AutoBoxStage.IDLE
-    @Volatile private var autoBoxFastSamWarming: Boolean = false
-    @Volatile private var autoBoxView1: TwoViewAutoBox.ViewMask? = null
-    @Volatile private var autoBoxPendingView1: AutoBoxMasker.Output? = null
-    @Volatile private var autoBoxDidResetLoopForSession: Boolean = false
-    @Volatile private var autoBoxBusy: Boolean = false
-    private val autoBoxOverlaySeq = java.util.concurrent.atomic.AtomicLong(0L)
-    @Volatile private var autoBoxCaptureGen: Int = 0
+    @Volatile internal var autoBoxStage: AutoBoxStage = AutoBoxStage.IDLE
+    @Volatile internal var autoBoxFastSamWarming: Boolean = false
+    @Volatile internal var autoBoxView1: TwoViewAutoBox.ViewMask? = null
+    @Volatile internal var autoBoxPendingView1: AutoBoxMasker.Output? = null
+    @Volatile internal var autoBoxDidResetLoopForSession: Boolean = false
+    @Volatile internal var autoBoxBusy: Boolean = false
+    internal val autoBoxOverlaySeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile internal var autoBoxCaptureGen: Int = 0
     /** When true, the 3D Scan Box is frozen (XYZ dots hidden; taps cannot move the box). */
-    private var scanBoxLocked: Boolean = false
+    internal var scanBoxLocked: Boolean = false
     /** When true, displays VIO 3D landmarks & LighterGlue saved marks on preview while refitting the laser plane. */
-    private var planeRefitMarksRequested: Boolean = false
-    private var baselineJumpDialog: AlertDialog? = null
-    private var scanBoxBar: android.widget.HorizontalScrollView? = null
-    private var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
-    private var scanBoxAutoBtn: TextView? = null
-    private var scanBoxMinusBtn: TextView? = null
-    private var scanBoxSizeLabel: TextView? = null
-    private var scanBoxPlusBtn: TextView? = null
-    private var scanBoxNearBtn: TextView? = null
-    private var scanBoxFarBtn: TextView? = null
-    private var scanBoxLockBtn: TextView? = null
-    private var scanBoxTapBtn: TextView? = null
-    private var scanBoxQuotaBtn: TextView? = null
-    private var scanBoxAfBtn: TextView? = null
-    private var scanBoxTagsBtn: TextView? = null
-    private var scanBoxSweepBtn: TextView? = null
-    private var scanBoxClearBtn: TextView? = null
+    internal var planeRefitMarksRequested: Boolean = false
+    internal var baselineJumpDialog: AlertDialog? = null
+    internal var scanBoxBar: android.widget.HorizontalScrollView? = null
+    internal var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
+    internal var scanBoxAutoBtn: TextView? = null
+    internal var scanBoxMinusBtn: TextView? = null
+    internal var scanBoxSizeLabel: TextView? = null
+    internal var scanBoxPlusBtn: TextView? = null
+    internal var scanBoxNearBtn: TextView? = null
+    internal var scanBoxFarBtn: TextView? = null
+    internal var scanBoxLockBtn: TextView? = null
+    internal var scanBoxTapBtn: TextView? = null
+    internal var scanBoxQuotaBtn: TextView? = null
+    internal var scanBoxAfBtn: TextView? = null
+    internal var scanBoxTagsBtn: TextView? = null
+    internal var scanBoxSweepBtn: TextView? = null
+    internal var scanBoxClearBtn: TextView? = null
 
-    private fun toggleQuickBoxTags() {
+    internal fun toggleQuickBoxTags() {
         if (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy) {
             cancelPendingAutoBox(updateUi = false)
         }
@@ -8031,18 +5223,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun setBoxAutofocusEnabled(enabled: Boolean) {
+    internal fun setBoxAutofocusEnabled(enabled: Boolean) {
         val next = if (enabled) AppSettings.FocusMode.BOX_AF else AppSettings.FocusMode.LIVE_LASER_AF
         applyFocusMode(next)
     }
 
-    private fun setFocusSweepEnabled(enabled: Boolean) {
+    internal fun setFocusSweepEnabled(enabled: Boolean) {
         val next = if (enabled) AppSettings.FocusMode.FOCUS_SWEEP else AppSettings.FocusMode.LIVE_LASER_AF
         applyFocusMode(next)
     }
 
     /** Single authoritative focus-mode switcher shared across Calibrate, ScanBox bar, and Range dialog. */
-    private fun applyFocusMode(
+    internal fun applyFocusMode(
         focusMode: AppSettings.FocusMode,
         lockDiopters: Float? = null,
         notify: Boolean = true,
@@ -8078,7 +5270,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun syncFocusModeToPipeline(st: AppSettings) {
+    internal fun syncFocusModeToPipeline(st: AppSettings) {
         val fm = st.focusMode
         processor.liveLaserAfEnabled = fm == AppSettings.FocusMode.LIVE_LASER_AF
         processor.boxAutofocusEnabled = fm == AppSettings.FocusMode.BOX_AF
@@ -8113,7 +5305,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Reads `files/laser_plane.json` `(baselineMm, rmsMm)` cached by mtime for zero-I/O UI display. */
-    private fun readBoardPlaneSummaryCached(): Pair<Double, Double>? {
+    internal fun readBoardPlaneSummaryCached(): Pair<Double, Double>? {
         val f = File(filesDir, "laser_plane.json")
         if (!f.isFile) {
             cachedBoardPlaneMtime = -1L
@@ -8132,7 +5324,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return cachedBoardPlaneSummary
     }
 
-    private fun setupScanBoxFloatingBar() {
+    internal fun setupScanBoxFloatingBar() {
         val d = resources.displayMetrics.density
         val bg = android.graphics.drawable.GradientDrawable().apply {
             setColor(android.graphics.Color.argb(210, 10, 16, 26))
@@ -8266,7 +5458,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyCleanChromeVisibility()
     }
 
-    private fun toggleTapToPlaceBox() {
+    internal fun toggleTapToPlaceBox() {
         val next = !(settings?.tapToPlaceBox ?: false)
         AppSettings.saveTapToPlaceBox(this, next)
         settings = AppSettings.load(this)
@@ -8278,7 +5470,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun toggleScanBoxLock() {
+    internal fun toggleScanBoxLock() {
         if (!processor.targetTracker.isLocked) return
         scanBoxLocked = !scanBoxLocked
         updateScanBoxBar()
@@ -8289,7 +5481,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun updateScanBoxBar() {
+    internal fun updateScanBoxBar() {
         val bar = scanBoxBar ?: return
         val inScanStep = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
         val recordingOpen = photoDir != null || splatSession != null
@@ -8578,21 +5770,21 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private var activeToast: Toast? = null
+    internal var activeToast: Toast? = null
 
-    private fun showToast(msg: String, duration: Int = Toast.LENGTH_SHORT) {
+    internal fun showToast(msg: String, duration: Int = Toast.LENGTH_SHORT) {
         activeToast?.cancel()
         val t = Toast.makeText(this, msg, duration)
         activeToast = t
         t.show()
     }
 
-    private fun notifyAutoBox(msg: String) {
+    internal fun notifyAutoBox(msg: String) {
         status(msg)
         showToast(msg, Toast.LENGTH_SHORT)
     }
 
-    private fun cancelPendingAutoBox(updateUi: Boolean = true) {
+    internal fun cancelPendingAutoBox(updateUi: Boolean = true) {
         autoBoxCaptureGen++
         autoBoxStage = AutoBoxStage.IDLE
         autoBoxFastSamWarming = false
@@ -8625,7 +5817,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      *   places & locks the 3D Box while briefly flashing the View 2 FastSAM mask (auto-clears after
      *   700 ms or the instant the camera moves).
      */
-    private fun onAutoBoxPressed() {
+    internal fun onAutoBoxPressed() {
         if (autoBoxBusy) return
         processor.pendingTargetTap = null
         when (autoBoxStage) {
@@ -8737,7 +5929,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Handles direct viewfinder tap `(tapNormU, tapNormV)` in Wide sensor coords while creating a 2-angle 3D box. */
-    private fun onAutoBoxViewfinderTap(tapNormU: Float, tapNormV: Float) {
+    internal fun onAutoBoxViewfinderTap(tapNormU: Float, tapNormV: Float) {
         if (autoBoxBusy) return
         val stage = autoBoxStage
         if (stage == AutoBoxStage.IDLE) return
@@ -8961,7 +6153,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun clearTrackedTarget() {
+    internal fun clearTrackedTarget() {
         cancelPendingAutoBox(updateUi = false)
         scanBoxLocked = false
         preScanVioActive = false
@@ -8980,7 +6172,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
-    private fun focusTargetMm(): Double? {
+    internal fun focusTargetMm(): Double? {
         val fromCalib = kFocusDiopters
         if (fromCalib.isFinite() && fromCalib > 0.01) return 1000.0 / fromCalib
         val st = settings ?: return null
@@ -8988,7 +6180,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         return null
     }
 
-    private fun photoStateLabel(state: Int) = when (state) {
+    internal fun photoStateLabel(state: Int) = when (state) {
         Photo.WAITING -> "waiting"
         Photo.IN_FLIGHT -> "taking..."
         Photo.HOLD_NO_BOARD -> "due: no board"
@@ -9004,7 +6196,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * [keepSession]: leaving Scan only pauses the scan and saves its cloud (the
      * guided flow comes back to the same session); otherwise the session ends.
      */
-    private fun setMode(m: Mode, keepSession: Boolean = false) {
+    internal fun setMode(m: Mode, keepSession: Boolean = false) {
         // leaving a mode stops what it was doing
         when (mode) {
             Mode.CAMERA -> if (m != Mode.CAMERA && calibCollecting()) processor.command(Cmd.CALIB_STOP)
@@ -9025,12 +6217,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyCleanChromeVisibility()
     }
 
-    private fun calibCollecting() = calibActive
+    internal fun calibCollecting() = calibActive
 
-    private fun laserEnabled() = PreferenceManager.getDefaultSharedPreferences(this).getBoolean("laser_enabled", true)
+    internal fun laserEnabled() = PreferenceManager.getDefaultSharedPreferences(this).getBoolean("laser_enabled", true)
 
     /** Guided steps or the expert mode toggle, as the settings say. */
-    private fun applyInterface() {
+    internal fun applyInterface() {
         val e = expert
         b.steps.visibility = if (e) View.GONE else View.VISIBLE
         b.stepTitle.visibility = if (e) View.GONE else View.VISIBLE
@@ -9055,7 +6247,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyCleanChromeVisibility()
     }
 
-    private fun renderButtons() {
+    internal fun renderButtons() {
         if (!expert) {
             renderWizard()
             return
@@ -9088,7 +6280,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun renderStatus() {
+    internal fun renderStatus() {
         if (!expert) {
             renderWizard()
             return
@@ -9108,7 +6300,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun syncLaserStraightnessOverlay() {
+    internal fun syncLaserStraightnessOverlay() {
         val st = settings ?: return
         if (!::b.isInitialized) return
         val suppressLaser = shouldSuppressLaser()
@@ -9124,24 +6316,24 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     // ---- guided capture / warm-up feedback ----
-    private var captureActive = false
-    private var captureBoard = false
-    private var captureStartNs = 0L
-    private var captureLastNs = 0L
-    private var captureTargetS = 30.0
-    private var captureQuietS = 0.0
-    private var captureSeen = 0
-    private var captureFrames = 0
-    private var captureTicker: Runnable? = null
-    private var warmupActive = false
-    private var warmupGatherS = 0.0
-    private var pendingScanStart = false
-    private var warmupTicker: Runnable? = null
-    private var gyroMag = 0f
-    private var stillSensors: android.hardware.SensorManager? = null
-    private var stillGyroListener: android.hardware.SensorEventListener? = null
+    internal var captureActive = false
+    internal var captureBoard = false
+    internal var captureStartNs = 0L
+    internal var captureLastNs = 0L
+    internal var captureTargetS = 30.0
+    internal var captureQuietS = 0.0
+    internal var captureSeen = 0
+    internal var captureFrames = 0
+    internal var captureTicker: Runnable? = null
+    internal var warmupActive = false
+    internal var warmupGatherS = 0.0
+    internal var pendingScanStart = false
+    internal var warmupTicker: Runnable? = null
+    internal var gyroMag = 0f
+    internal var stillSensors: android.hardware.SensorManager? = null
+    internal var stillGyroListener: android.hardware.SensorEventListener? = null
 
-    private fun banner(text: String?) {
+    internal fun banner(text: String?) {
         val b = findViewById<android.widget.TextView>(R.id.captureBanner) ?: return
         if (text == null) {
             b.visibility = android.view.View.GONE
@@ -9151,7 +6343,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun registerStillSensor(on: Boolean) {
+    internal fun registerStillSensor(on: Boolean) {
         stillGyroListener?.let { l -> stillSensors?.unregisterListener(l) }
         stillGyroListener = null
         if (!on) return
@@ -9169,7 +6361,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             android.hardware.SensorManager.SENSOR_DELAY_GAME)
     }
 
-    private fun cancelCapture() {
+    internal fun cancelCapture() {
         captureActive = false
         captureTicker?.let { main.removeCallbacks(it) }
         captureTicker = null
@@ -9177,7 +6369,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         banner(null)
     }
 
-    private fun finishCapture() {
+    internal fun finishCapture() {
         if (!captureActive) return
         val elapsed = (System.nanoTime() - captureStartNs) / 1e9
         val boardMode = captureBoard
@@ -9198,11 +6390,11 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                else "Still calibration saved (%.1f s quiet)".format(quiet))
     }
 
-    private fun status(text: String) {
+    internal fun status(text: String) {
         b.status.text = text
     }
 
-    private fun onAction(i: Int) {
+    internal fun onAction(i: Int) {
         if (!expert) {
             acts.getOrNull(i)?.takeIf { it.enabled }?.run?.invoke()
             renderWizard()
@@ -9261,7 +6453,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     // ── guided steps ─────────────────────────────────────────────────────────
 
-    private fun readinessOf(r: FrameResult): Readiness {
+    internal fun readinessOf(r: FrameResult): Readiness {
         val st = settings
         val stereoLaserReady = stereoRig != null && st?.stereoLaserEnabled == true
         return Readiness(
@@ -9276,12 +6468,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         )
     }
 
-    private fun currentReadiness(): Readiness {
+    internal fun currentReadiness(): Readiness {
         processor.results.latest()?.let { readiness = readinessOf(it) }
         return readiness
     }
 
-    private fun modeFor(s: Step) = when (s) {
+    internal fun modeFor(s: Step) = when (s) {
         Step.CALIBRATE -> when {
             calibActive -> Mode.CAMERA
             planeActive -> Mode.LASER
@@ -9293,7 +6485,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         Step.BOARD, Step.FOCUS, Step.SPLAT, Step.DONE -> Mode.VIEW
     }
 
-    private fun openStep(s: Step) {
+    internal fun openStep(s: Step) {
         if (expert) return
         if ((photoDir != null || splatSession != null) && s != wizard.step) {
             Toast.makeText(this, "Finish or Discard the active capture first", Toast.LENGTH_SHORT).show()
@@ -9306,7 +6498,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         openStepConfirmed(s)
     }
 
-    private fun openStepConfirmed(s: Step) {
+    internal fun openStepConfirmed(s: Step) {
         val prevStep = wizard.step
         val rd = currentReadiness()
         if (!wizard.open(s, rd)) {
@@ -9341,17 +6533,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Keep lens focus locked in Splat-Only when ArUco tags are active, or let metric K(D)-clamped Box AF own focus when locked on a 3D box. */
-    private fun shouldForceSplatAutofocus(inSplat: Boolean): Boolean {
-        if (!inSplat || focusCurveActive || calibActive || fullRigCalibActive) return false
-        if (settings?.focusMode == AppSettings.FocusMode.BOX_AF && processor.targetTracker.isLocked) return false
-        val tagsOn = if (::tagTracker.isInitialized) tagTracker.enabled else (settings?.tagMode != TagTracker.Mode.OFF)
-        return !tagsOn
-    }
+    internal fun shouldForceSplatAutofocus(inSplat: Boolean): Boolean =
+        CaptureModePolicy.evaluate(captureModeState(inSplat = inSplat)).forceSplatAutofocus
 
-    private fun syncSplatCameraMode() {
+    internal fun syncSplatCameraMode() {
         val st = settings ?: return
-        val suppressLaser = shouldSuppressLaser()
-        val wantAf = shouldForceSplatAutofocus(isSplatPhotoPass())
+        val decision = CaptureModePolicy.evaluate(captureModeState(st))
+        val suppressLaser = decision.suppressLaser
+        val wantAf = decision.forceSplatAutofocus
         val camChanged = (camera.forceAutofocus != wantAf) || (suppressLaser != splatLaserSuppressed)
         camera.forceAutofocus = wantAf
         if (camChanged) {
@@ -9359,12 +6548,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         processor.laserSuppressed = suppressLaser
         processor.liveLaserCnnEnabled = false
-        processor.stereoLaserEnabled = !suppressLaser && stereoRig != null && st.stereoLaserEnabled
+        processor.stereoLaserEnabled = decision.enableStereoLaser
         if (suppressLaser) processor.lastStereoLaser = null
         if (::b.isInitialized) {
-            b.overlay.showLaserAfCrosshair = !suppressLaser &&
-                !(::liveMesh.isInitialized && liveMesh.active) &&
-                st.focusMode == AppSettings.FocusMode.LIVE_LASER_AF
+            b.overlay.showLaserAfCrosshair = decision.showLaserAfCrosshair
         }
         syncRangeSettings()
         if (suppressLaser != splatLaserSuppressed) {
@@ -9421,7 +6608,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun stepLabel(s: Step): Int = when (s) {
+    internal fun stepLabel(s: Step): Int = when (s) {
         Step.CALIBRATE -> R.string.step_calibrate
         Step.BOARD -> R.string.step_board
         Step.FOCUS -> R.string.step_focus
@@ -9434,7 +6621,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** The guided panel: step strip, title, what to do and how it goes, the buttons. */
-    private fun renderWizard() {
+    internal fun renderWizard() {
         if (expert) return
         val r = processor.results.latest()
         val rd = r?.let { readinessOf(it) } ?: readiness
@@ -10601,7 +7788,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyCleanChromeVisibility()
     }
 
-    private fun renderDoneStatusCard(titleResId: Int, body: String) {
+    internal fun renderDoneStatusCard(titleResId: Int, body: String) {
         if (!::b.isInitialized) return
         b.doneStatusTitle.setIfChanged(getString(titleResId))
         b.doneStatusSummary.setIfChanged(body)
@@ -10728,1171 +7915,53 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun TextView.setIfChanged(s: String) {
+    internal fun TextView.setIfChanged(s: String) {
         if (text.toString() != s) text = s
     }
 
-    private fun focusText(d: Float) = if (d > 0.01f) "%.1f D (%.0f cm)".format(d, 100f / d) else "infinity"
+    internal fun focusText(d: Float) = if (d > 0.01f) "%.1f D (%.0f cm)".format(d, 100f / d) else "infinity"
 
-    private fun pointsText(n: Float) = when {
+    internal fun pointsText(n: Float) = when {
         n.isNaN() -> "0"
         n >= 1e6f -> "%.1f M".format(n / 1e6f)
         n >= 1e3f -> "%.0f k".format(n / 1e3f)
         else -> n.toInt().toString()
     }
 
-    private fun prefs() = PreferenceManager.getDefaultSharedPreferences(this)
-
-    private fun confirmBoard() {
-        val st = settings ?: return
-        prefs().edit().putString("board_confirmed", st.board.key).apply()
-        settings = AppSettings.load(this)
-        syncTrackRoiQuotaToPipeline()
-        wizard.completed(currentReadiness())
-    }
-
-    private fun chooseBoard() {
-        val presets = AppSettings.BOARD_PRESETS
-        val labels = presets.map { it.label } + getString(R.string.board_other)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.board_pick)
-            .setItems(labels.toTypedArray()) { _, i ->
-                if (i < presets.size) {
-                    AppSettings.saveBoard(this, presets[i].board)
-                    applySettingsLive()
-                    renderWizard()
-                } else {
-                    startActivity(Intent(this, SettingsActivity::class.java))
-                }
-            }
-            .show()
-    }
-
-    private fun chooseBoardOrImport(kFocusDiopters: Float) {
-        val presets = AppSettings.BOARD_PRESETS
-        val labels = ArrayList<String>(presets.size + 6)
-        presets.forEach { labels += it.label }
-        val hasKFocus = !kFocusDiopters.isNaN() && kFocusDiopters > 0.1f
-        if (hasKFocus) labels += "Use calibrated K focus (${focusText(kFocusDiopters)})"
-        labels += "Full Rig Calib (On-Phone: Cam + Stereo + IMU)"
-        labels += "Calibrate 20–60 cm Focus Curve (3 stops)"
-        labels += "Import Kalibr / Calibration values…"
-        labels += getString(R.string.board_other)
-        val extraStart = presets.size + (if (hasKFocus) 1 else 0)
-        AlertDialog.Builder(this)
-            .setTitle("Board & Calibration profiles")
-            .setItems(labels.toTypedArray()) { _, i ->
-                when {
-                    i < presets.size -> {
-                        AppSettings.saveBoard(this, presets[i].board)
-                        applySettingsLive()
-                        renderWizard()
-                    }
-                    hasKFocus && i == presets.size -> lockFocus(kFocusDiopters)
-                    i == extraStart -> promptStartFullRigCalibration()
-                    i == extraStart + 1 -> promptStartFocusCurveCalibration()
-                    i == extraStart + 2 -> {
-                        stopVioAfterFinishedScan()
-                        syncMinimapPreview()
-                        startActivity(Intent(this, CalibrationActivity::class.java))
-                    }
-                    else -> startActivity(Intent(this, SettingsActivity::class.java))
-                }
-            }
-            .show()
-    }
+    internal fun prefs() = PreferenceManager.getDefaultSharedPreferences(this)
 
     // ------------------------------------------------- 20–60 cm multi-focus K(D) calibration wizard
 
-    private var focusCurveActive = false
-    private var focusCurveWaitingToStart = false
-    private var focusCurveCancelling = false
-    private var focusCurveStops = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS
-    private var focusCurveIdx = 0
-    private var focusCurveModel: FocusIntrinsicsModel? = null
-    private var focusCurveRefAnchor: FocusIntrinsicsModel.Anchor? = null
-    private val focusCurveDome = DomeCoverageTracker()
-    private var focusCurveLastCalibCount = 0
-    private var focusCurveOrigCalibViews = -1
-    private var focusCurveOrigFocusMode = AppSettings.FocusMode.LIVE_LASER_AF
-    private var focusCurveOrigFocusDiopters = 3.8f
-    private var focusCurveOrigManualFocus = true
-    private var focusCurveOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
+    internal var focusCurveActive = false
+    internal var focusCurveWaitingToStart = false
+    internal var focusCurveCancelling = false
+    internal var focusCurveStops = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS
+    internal var focusCurveIdx = 0
+    internal var focusCurveModel: FocusIntrinsicsModel? = null
+    internal var focusCurveRefAnchor: FocusIntrinsicsModel.Anchor? = null
+    internal val focusCurveDome = DomeCoverageTracker()
+    internal var focusCurveLastCalibCount = 0
+    internal var focusCurveOrigCalibViews = -1
+    internal var focusCurveOrigFocusMode = AppSettings.FocusMode.LIVE_LASER_AF
+    internal var focusCurveOrigFocusDiopters = 3.8f
+    internal var focusCurveOrigManualFocus = true
+    internal var focusCurveOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
 
-    private fun handleFocusCurveCalibIntent(intent: android.content.Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_FOCUS_CURVE_CALIB, false) != true) return
-        intent.removeExtra(EXTRA_FOCUS_CURVE_CALIB)
-        main.postDelayed({ promptStartFocusCurveCalibration() }, 450L)
-    }
-
-    private fun promptStartFocusCurveCalibration() {
-        if (focusCurveActive) {
-            AlertDialog.Builder(this)
-                .setTitle("Focus Curve Calibration Running")
-                .setMessage("Stop ${focusCurveIdx + 1}/${focusCurveStops.size} is in progress. Cancel calibration? Your existing saved focus curve will be kept untouched.")
-                .setPositiveButton("Cancel Calibration") { _, _ ->
-                    if (calibActive) {
-                        focusCurveCancelling = true
-                        processor.command(Cmd.CALIB_STOP)
-                    } else {
-                        finishFocusCurveCalibration(completed = false)
-                    }
-                }
-                .setNegativeButton("Continue", null)
-                .show()
-            return
-        }
-        val existing = processor.focusIntrinsicsModel
-        val savedStops = existing.anchors.filter { it.source == "focus_curve" }.sortedByDescending { it.focusDiopters }
-        if (savedStops.size >= 2 && existing.hasEmpiricalCurve) {
-            val gapStops = existing.suggestedGapStops()
-            val msg = StringBuilder()
-            msg.append("Your saved focus curve already has ${savedStops.size} calibrated stops:\n")
-            msg.append(existing.summaryText()).append("\n\n")
-            msg.append("Suggested gap-fill stops (keeps all ${savedStops.size} existing stops and refines piecewise-linear K(D)):\n")
-            gapStops.forEachIndexed { idx, dVal ->
-                val cm = (100f / dVal).roundToInt()
-                msg.append(String.format(Locale.US, "  %d. ~%d cm (%.2f D)\n", idx + 1, cm, dVal))
-            }
-            msg.append("\nHow to move (important!):\n")
-            msg.append("• Lay the ChArUco board flat on a table.\n")
-            msg.append("• Move the phone in a HALF-BALL (dome) shape over the board — tilting 30°–45° toward all sides while keeping the board in sight.\n")
-            msg.append("• Follow the Half-Ball compass in the bottom-right corner until its tilted wedges turn green. Avoid sliding flat/parallel to the board.")
-            AlertDialog.Builder(this)
-                .setTitle("Fill Focus Curve Gaps (${savedStops.size} saved)")
-                .setMessage(msg.toString())
-                .setPositiveButton("Fill Gaps (+${gapStops.size})") { _, _ ->
-                    startFocusCurveCalibration(stops = gapStops, preserveExisting = true)
-                }
-                .setNeutralButton("Add 1 Stop / Redo…") { _, _ ->
-                    showFocusCurveCustomOptions()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
-        }
-        val msg = StringBuilder()
-        msg.append("Calibrates Wide lens focus breathing & VCM center shift across 20–60 cm at 3 locked focus stops:\n\n")
-        msg.append("  1. Near:  ~22 cm (4.5 D)\n")
-        msg.append("  2. Mid:   ~33 cm (3.0 D)\n")
-        msg.append("  3. Far:   ~55 cm (1.8 D)\n\n")
-        msg.append("How to move for sharp accuracy:\n")
-        msg.append("• Lay the ChArUco board FLAT on a table.\n")
-        msg.append("• Move your phone in a HALF-BALL (dome) shape over it — tilting 30°–45° to the left, right, top, bottom & diagonals while keeping the board in sight.\n")
-        msg.append("• Follow the live Half-Ball compass on screen until the tilted wedges turn green. Your Kalibr calibration is backed up and preserved.")
-        if (existing.hasEmpiricalCurve || existing.factoryKalibrSlopePerD != null) {
-            msg.append("\n\nCurrent model:\n").append(existing.summaryText())
-        }
-        AlertDialog.Builder(this)
-            .setTitle("20–60 cm Autofocus Calibration")
-            .setMessage(msg.toString())
-            .setPositiveButton("Begin (3 stops)") { _, _ ->
-                startFocusCurveCalibration(
-                    stops = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS,
-                    preserveExisting = false,
-                )
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showFocusCurveCustomOptions() {
-        val curD = camera.focusDiopters?.takeIf { it.isFinite() && it in 0.8f..8.0f }
-        val options = ArrayList<Pair<String, () -> Unit>>()
-        options.add("Add ~18 cm (5.5 D) close-up stop (keep saved)" to {
-            startFocusCurveCalibration(floatArrayOf(5.5f), preserveExisting = true)
-        })
-        options.add("Add ~26 cm (3.8 D) mid-near stop (keep saved)" to {
-            startFocusCurveCalibration(floatArrayOf(3.8f), preserveExisting = true)
-        })
-        options.add("Add ~42 cm (2.4 D) mid-far stop (keep saved)" to {
-            startFocusCurveCalibration(floatArrayOf(2.4f), preserveExisting = true)
-        })
-        options.add("Add ~71 cm (1.4 D) far stop (keep saved)" to {
-            startFocusCurveCalibration(floatArrayOf(1.4f), preserveExisting = true)
-        })
-        if (curD != null) {
-            val rounded = (kotlin.math.round(curD * 10f) / 10f).coerceIn(1.0f, 7.5f)
-            val cm = (100f / rounded).roundToInt()
-            options.add(String.format(Locale.US, "Add current focus (~%d cm · %.1f D, keep saved)", cm, rounded) to {
-                startFocusCurveCalibration(floatArrayOf(rounded), preserveExisting = true)
-            })
-        }
-        options.add("Recalibrate all 3 stops from scratch (4.5 / 3.0 / 1.8 D)" to {
-            startFocusCurveCalibration(FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS, preserveExisting = false)
-        })
-        AlertDialog.Builder(this)
-            .setTitle("Focus Curve Stops")
-            .setItems(options.map { it.first }.toTypedArray()) { _, which ->
-                options[which].second.invoke()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun startFocusCurveCalibration(
-        stops: FloatArray = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS,
-        preserveExisting: Boolean = false,
-    ) {
-        val st = settings ?: AppSettings.load(this)
-        // Back up Kalibr live_intrinsics.json on disk so even an abrupt kill never loses it.
-        val liveFile = File(filesDir, "live_intrinsics.json")
-        val bakFile = File(filesDir, FOCUS_CURVE_KALIBR_BAK)
-        if (liveFile.isFile && liveFile.length() > 20L) {
-            runCatching { liveFile.copyTo(bakFile, overwrite = true) }
-        }
-        val kalibrAnchor = FocusIntrinsicsModel.readIntrinsicsAnchor(liveFile, defaultSource = "kalibr")
-        focusCurveRefAnchor = kalibrAnchor
-        val refD = kalibrAnchor?.focusDiopters ?: kFocusDiopters.takeIf { it.isFinite() && it > 0.1 } ?: 3.8
-        val seedAnchors = if (preserveExisting) {
-            val base = processor.focusIntrinsicsModel.anchors.toMutableList()
-            if (kalibrAnchor != null && base.none { it.source != "focus_curve" && kotlin.math.abs(it.focusDiopters - kalibrAnchor.focusDiopters) < 0.2 }) {
-                base.add(kalibrAnchor)
-            }
-            base.sortedBy { it.focusDiopters }
-        } else {
-            if (kalibrAnchor != null) listOf(kalibrAnchor) else emptyList()
-        }
-        focusCurveModel = FocusIntrinsicsModel(
-            refDiopters = refD,
-            focalLengthMm = processor.wideFocalLengthMm.toDouble(),
-            anchors = seedAnchors,
-            factoryInfinityFx960 = processor.focusIntrinsicsModel.factoryInfinityFx960,
-            factoryInfinityFy960 = processor.focusIntrinsicsModel.factoryInfinityFy960,
-        )
-        focusCurveOrigCalibViews = st.calibViews
-        focusCurveOrigFocusMode = st.focusMode
-        focusCurveOrigFocusDiopters = st.focusDiopters
-        focusCurveOrigManualFocus = st.manualFocus
-        focusCurveOrigWorkflow = st.calibWorkflow
-        persistCalibSessionRestoreSnapshot(st)
-        focusCurveStops = stops.copyOf()
-        focusCurveIdx = 0
-        focusCurveActive = true
-        focusCurveWaitingToStart = true
-        focusCurveCancelling = false
-
-        // Enable ChArUco detection & use 40 views per stop for rock-solid fx/fy/cx/cy estimation.
-        AppSettings.saveCalibViews(this, 40)
-        AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
-        engineSkipBoard = false
-        processor.setSkipBoard(false)
-        wizard.open(Step.CALIBRATE, currentReadiness())
-        prepareFocusCurveStop(0)
-    }
-
-    /** Locks focus to stop [idx] and waits for the user to position the board and tap Start Stop N. */
-    private fun prepareFocusCurveStop(idx: Int) {
-        if (!focusCurveActive || idx !in focusCurveStops.indices) return
-        focusCurveIdx = idx
-        focusCurveWaitingToStart = true
-        focusCurveCancelling = false
-        val stopD = focusCurveStops[idx]
-        val stopCm = (100f / stopD).toInt()
-        focusCurveDome.reset("STOP ${idx + 1}/${focusCurveStops.size} · ~${stopCm} cm", requiredSides = 6)
-        focusCurveLastCalibCount = 0
-        applyFocusMode(AppSettings.FocusMode.LOCKED, lockDiopters = stopD, notify = false)
-        applySettingsLive()
-        renderWizard()
-        val guide = "Stop ${idx + 1}/${focusCurveStops.size}: Focus locked ~$stopCm cm (${focusText(stopD)}). Lay board flat, hold ~$stopCm cm above it & tap Start Stop ${idx + 1}"
-        status(guide)
-    }
-
-    /** User tapped Start Stop N once the board is positioned at the target distance. */
-    private fun beginCurrentFocusCurveStopCapture() {
-        if (!focusCurveActive || calibActive) return
-        focusCurveWaitingToStart = false
-        focusCurveCancelling = false
-        val stopD = focusCurveStops[focusCurveIdx]
-        val stopCm = (100f / stopD).toInt()
-        focusCurveDome.reset("STOP ${focusCurveIdx + 1}/${focusCurveStops.size} · ~${stopCm} cm", requiredSides = 6)
-        focusCurveLastCalibCount = 0
-        lastIntrinsicsMtime = File(filesDir, "live_intrinsics.json").lastModified()
-        processor.command(Cmd.CALIB_START)
-        val guide = "Stop ${focusCurveIdx + 1}/${focusCurveStops.size} (~$stopCm cm): Move in a half-ball over the flat board (tilt 30–45° to all sides, keep board in sight)"
-        status(guide)
-        renderWizard()
-    }
-
-    private fun onFocusCurveStopFinished() {
-        val stopD = focusCurveStops.getOrNull(focusCurveIdx) ?: return
-        val liveFile = File(filesDir, "live_intrinsics.json")
-        val mt = liveFile.lastModified()
-        if (mt > 0L && mt != lastIntrinsicsMtime) {
-            lastIntrinsicsMtime = mt
-            val solved = FocusIntrinsicsModel.readIntrinsicsAnchor(liveFile, defaultSource = "focus_curve")
-            if (solved != null) {
-                val anchor = solved.copy(focusDiopters = stopD.toDouble(), source = "focus_curve")
-                // Immediate Stop-1 focal sanity check against Kalibr reference (±14%): catches
-                // parallel/flat-only captures (e.g. fx inflated to 2029 vs real 1341) right away!
-                val singleRefErr = FocusIntrinsicsModel.validateSingleStopAgainstRef(anchor, focusCurveRefAnchor)
-                if (singleRefErr != null) {
-                    focusCurveWaitingToStart = true
-                    focusCurveDome.reset("RETRY STOP ${focusCurveIdx + 1} · HALF-BALL", requiredSides = 6)
-                    focusCurveLastCalibCount = 0
-                    renderWizard()
-                    Log.w(
-                        TAG,
-                        "Focus curve stop %d/%d failed focal sanity @ %.2f D (fx=%.1f fy=%.1f rms=%.2f): %s".format(
-                            Locale.US, focusCurveIdx + 1, focusCurveStops.size,
-                            anchor.focusDiopters, anchor.fx, anchor.fy, anchor.rmsPx, singleRefErr,
-                        ),
-                    )
-                    val warn = "Stop ${focusCurveIdx + 1}/${focusCurveStops.size} rejected: $singleRefErr"
-                    status(warn)
-                    showToast("Tilt more in a half-ball — stop rejected", Toast.LENGTH_LONG)
-                    if (!isFinishing && !isDestroyed) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Stop ${focusCurveIdx + 1} Needs More Tilt")
-                            .setMessage(
-                                "$singleRefErr\n\n" +
-                                    "Tip: Lay the board flat on a table and arc the phone in a HALF-BALL (dome) " +
-                                    "over it — tilting 30°–45° toward left, right, top, and bottom while keeping the " +
-                                    "board in sight. Watch the Half-Ball compass turn green, then retry Stop ${focusCurveIdx + 1}.",
-                            )
-                            .setPositiveButton("Retry Stop ${focusCurveIdx + 1}", null)
-                            .show()
-                    }
-                    return
-                }
-                val prevModel = focusCurveModel ?: FocusIntrinsicsModel(stopD.toDouble())
-                val candidate = prevModel.withAnchor(anchor)
-                // When filling gaps on an already-valid curve, reject only a genuinely broken stop
-                // and log + show the exact diagnostic reason so the user sees what happened.
-                if (prevModel.hasEmpiricalCurve && !candidate.hasEmpiricalCurve) {
-                    focusCurveWaitingToStart = true
-                    renderWizard()
-                    val reason = candidate.rejectionReason.ifBlank { "outlier stop" }
-                    Log.w(
-                        TAG,
-                        "Focus curve gap stop %d/%d rejected @ %.2f D (fx=%.1f fy=%.1f cx=%.1f cy=%.1f rms=%.2f): %s".format(
-                            Locale.US, focusCurveIdx + 1, focusCurveStops.size,
-                            anchor.focusDiopters, anchor.fx, anchor.fy, anchor.cx, anchor.cy, anchor.rmsPx, reason,
-                        ),
-                    )
-                    val warn = String.format(
-                        Locale.US,
-                        "Stop %d/%d (~%d cm) rejected (%s) — saved stops kept intact. Tap Start Stop %d to retry or Skip Stop",
-                        focusCurveIdx + 1, focusCurveStops.size, (100f / stopD).roundToInt(), reason, focusCurveIdx + 1,
-                    )
-                    status(warn)
-                    showToast("Stop rejected: $reason", Toast.LENGTH_LONG)
-                    return
-                }
-                focusCurveModel = candidate
-                Log.i(
-                    TAG,
-                    "Focus curve stop %d/%d solved @ %.2f D: fx=%.1f fy=%.1f cx=%.1f cy=%.1f rms=%.2f".format(
-                        Locale.US, focusCurveIdx + 1, focusCurveStops.size,
-                        anchor.focusDiopters, anchor.fx, anchor.fy, anchor.cx, anchor.cy, anchor.rmsPx,
-                    ),
-                )
-                showToast(
-                    "Stop %d/%d saved (rms %.2f px)".format(Locale.US, focusCurveIdx + 1, focusCurveStops.size, anchor.rmsPx),
-                    Toast.LENGTH_SHORT,
-                )
-            }
-            if (focusCurveIdx + 1 < focusCurveStops.size) {
-                prepareFocusCurveStop(focusCurveIdx + 1)
-            } else {
-                finishFocusCurveCalibration(completed = true)
-            }
-        } else if (focusCurveCancelling) {
-            finishFocusCurveCalibration(completed = false)
-        } else {
-            // User tapped Pause mid-stop: stay on this stop and let them reposition & tap Start Stop N again.
-            focusCurveWaitingToStart = true
-            renderWizard()
-            status("Stop ${focusCurveIdx + 1}/${focusCurveStops.size} paused — tap Start Stop ${focusCurveIdx + 1} to resume or Cancel")
-        }
-    }
-
-    private fun restoreFocusCurveBackupIfNeeded() {
-        val bakFile = File(filesDir, FOCUS_CURVE_KALIBR_BAK)
-        if (bakFile.isFile && bakFile.length() > 20L) {
-            runCatching {
-                bakFile.copyTo(File(filesDir, "live_intrinsics.json"), overwrite = true)
-                bakFile.delete()
-            }
-        }
-    }
-
-    /**
-     * Persists the user's pre-calibration focus & workflow settings to disk before Full Rig or
-     * Focus Curve calibration overrides `SharedPreferences` to `FocusMode.LOCKED` / `BOARD_GUIDED`.
-     * If the app crashes or is killed mid-calibration, [restoreInterruptedCalibSettingsIfNeeded]
-     * restores the exact prior settings on next launch so the lens never stays silently locked.
-     */
-    private fun persistCalibSessionRestoreSnapshot(st: AppSettings) {
-        val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
-        if (snapFile.isFile && snapFile.length() > 10L) return
-        runCatching {
-            val j = JSONObject().apply {
-                put("focus_mode", st.focusMode.prefValue)
-                put("manual_focus", st.manualFocus)
-                put("focus_tenths", (st.focusDiopters * 10f).roundToInt().coerceIn(0, 100))
-                put("calib_workflow", st.calibWorkflow.prefValue)
-                put("calib_views", st.calibViews)
-            }
-            snapFile.writeText(j.toString())
-        }
-    }
-
-    private fun clearCalibSessionRestoreSnapshot() {
-        runCatching {
-            val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
-            if (snapFile.exists()) snapFile.delete()
-        }
-    }
-
-    private fun restoreInterruptedCalibSettingsIfNeeded() {
-        val snapFile = File(filesDir, CALIB_SESSION_RESTORE_FILE)
-        if (!snapFile.isFile) return
-        runCatching {
-            val j = JSONObject(snapFile.readText())
-            val fm = AppSettings.FocusMode.fromPref(
-                j.optString("focus_mode", null),
-                manualFocus = j.optBoolean("manual_focus", false),
-                boxAf = false,
-                focusSweep = false,
-            )
-            val manual = j.optBoolean("manual_focus", false)
-            val tenths = j.optInt("focus_tenths", 30).coerceIn(0, 100)
-            val wf = AppSettings.CalibWorkflow.fromPref(
-                j.optString("calib_workflow", null),
-                stereoRigEnabled = prefs().getBoolean("stereo_rig_enabled", false),
-            )
-            val views = j.optInt("calib_views", -1)
-            AppSettings.saveFocusMode(this, fm, lockDioptersTenths = if (manual || fm == AppSettings.FocusMode.LOCKED) tenths else null)
-            if (fm != AppSettings.FocusMode.LOCKED && !manual) {
-                prefs().edit().putBoolean("manual_focus", false).apply()
-            }
-            AppSettings.saveCalibWorkflow(this, wf)
-            if (views >= 12) {
-                AppSettings.saveCalibViews(this, views)
-            }
-            Log.i(TAG, "Restored pre-calibration settings after interrupted calibration: focus=${fm.prefValue}, workflow=${wf.prefValue}")
-        }
-        clearCalibSessionRestoreSnapshot()
-    }
-
-    private fun finishFocusCurveCalibration(completed: Boolean) {
-        focusCurveActive = false
-        b.overlay.domeGuide = null
-        restoreFocusCurveBackupIfNeeded()
-        if (focusCurveOrigCalibViews >= 12) {
-            AppSettings.saveCalibViews(this, focusCurveOrigCalibViews)
-        }
-        AppSettings.saveCalibWorkflow(this, focusCurveOrigWorkflow)
-        val model = focusCurveModel
-        var saved = false
-        if (completed && model != null && model.hasEmpiricalCurve) {
-            saved = model.saveToFile(File(filesDir, FocusIntrinsicsModel.FILE_NAME))
-        }
-        // Reload Kalibr refFocus + newly fitted multi-focus curve into FrameProcessor & VioRunner.
-        runCatching {
-            val f = File(filesDir, "live_intrinsics.json")
-            if (f.isFile) {
-                val d = JSONObject(f.readText()).optDouble("focus_diopters", Double.NaN)
-                if (d.isFinite() && d > 0.01) kFocusDiopters = d
-            }
-        }
-        val activeModel = processor.reloadFocusIntrinsicsModel()
-        // Keep Focus Sweep or Box AF active if the user started from them; otherwise switch to Live Laser AF on save.
-        val nextMode = when {
-            !saved -> focusCurveOrigFocusMode
-            focusCurveOrigFocusMode == AppSettings.FocusMode.FOCUS_SWEEP -> AppSettings.FocusMode.FOCUS_SWEEP
-            focusCurveOrigFocusMode == AppSettings.FocusMode.BOX_AF -> AppSettings.FocusMode.BOX_AF
-            else -> AppSettings.FocusMode.LIVE_LASER_AF
-        }
-        val restoreD = when {
-            focusCurveOrigManualFocus -> focusCurveOrigFocusDiopters
-            kFocusDiopters.isFinite() && kFocusDiopters > 0.1 -> kFocusDiopters.toFloat()
-            else -> null
-        }
-        applyFocusMode(
-            nextMode,
-            lockDiopters = restoreD,
-            notify = false,
-        )
-        clearCalibSessionRestoreSnapshot()
-        applySettingsLive()
-        renderWizard()
-
-        cachedCalibGradesKey = -1L
-        val curveAssess = if (saved) CalibrationQuality.assessFocusCurve(activeModel) else null
-        val title = when {
-            saved && curveAssess != null -> "Focus Curve Saved · [${curveAssess.grade.label}]"
-            saved -> "20–60 cm Autofocus Curve Saved!"
-            completed -> "Focus Curve Rejected"
-            else -> "Focus Curve Cancelled"
-        }
-        val bodyText = if (saved) {
-            val gradeHeader = curveAssess?.let { a ->
-                val why = if (a.reasons.isNotEmpty()) "\nNote: ${a.reasonsJoined}" else ""
-                "Quality: ${a.grade.label} (${a.summary})$why\n\n"
-            }.orEmpty()
-            val modeMsg = when (nextMode) {
-                AppSettings.FocusMode.FOCUS_SWEEP ->
-                    "Focus Sweep stays active with live K(D) across your calibrated range!"
-                AppSettings.FocusMode.BOX_AF ->
-                    "3D Scan Box AF stays active with live K(D) across your calibrated range!"
-                else ->
-                    "Active in Live Laser AF, 3D Box AF, and Focus Sweep — ready to scan across 20–60 cm!"
-            }
-            gradeHeader +
-                "Saved to wide_focus_curve.json and active across Laser, Focus Sweep, Stereo Plane, Stereo SuperVINS, & Recording:\n\n" +
-                activeModel.summaryText() +
-                "\n\n$modeMsg"
-        } else {
-            val why = model?.rejectionReason?.takeIf { it.isNotBlank() }
-                ?: "Need at least 2 solved stops spanning ≥ 0.8 D with plausible lens slopes."
-            "Could not fit curve: $why\n\n" +
-                "Your previous saved calibration was kept unchanged."
-        }
-        if (!isFinishing && !isDestroyed) {
-            AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(bodyText)
-                .setPositiveButton("OK", null)
-                .show()
-        }
-    }
 
     // ------------------------------------------------- Standalone On-Phone Full Rig Calibration (Cam + Stereo + IMU)
 
-    private lateinit var fullRigCalib: FullRigCalibController
-    private val fullRigCalibActive: Boolean
+    internal lateinit var fullRigCalib: FullRigCalibController
+    internal val fullRigCalibActive: Boolean
         get() = ::fullRigCalib.isInitialized && fullRigCalib.active
-    private var fullRigOrigFocusMode = AppSettings.FocusMode.LIVE_LASER_AF
-    private var fullRigOrigFocusDiopters = 3.8f
-    private var fullRigOrigManualFocus = true
-    private var fullRigOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
-    private var fullRigOrigVioTracking = false
+    internal var fullRigOrigFocusMode = AppSettings.FocusMode.LIVE_LASER_AF
+    internal var fullRigOrigFocusDiopters = 3.8f
+    internal var fullRigOrigManualFocus = true
+    internal var fullRigOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
+    internal var fullRigOrigVioTracking = false
 
-    private fun ensureFullRigController(): FullRigCalibController {
-        if (!::fullRigCalib.isInitialized) {
-            fullRigCalib = FullRigCalibController(
-                context = this,
-                onStateChanged = {
-                    if (!isFinishing && !isDestroyed) {
-                        b.overlay.domeGuide = if (fullRigCalib.active) fullRigCalib.domeSnapshot() else null
-                        b.overlay.rigDualPreview = if (fullRigCalib.active) fullRigCalib.dualPreviewSnapshot() else null
-                        b.overlay.postInvalidateOnAnimation()
-                        renderWizard()
-                    }
-                },
-                onReviewReady = { result ->
-                    if (!isFinishing && !isDestroyed) {
-                        showFullRigReviewDialog(result)
-                    }
-                },
-                onMessage = { msg ->
-                    if (!isFinishing && !isDestroyed) {
-                        status(msg)
-                        showToast(msg, Toast.LENGTH_LONG)
-                    }
-                },
-            )
-        }
-        return fullRigCalib
-    }
-
-    private fun handleFullRigCalibIntent(intent: android.content.Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_FULL_RIG_CALIB, false) != true) return
-        intent.removeExtra(EXTRA_FULL_RIG_CALIB)
-        main.postDelayed({ promptStartFullRigCalibration() }, 450L)
-    }
-
-    private fun promptStartFullRigCalibration() {
-        if (fullRigCalibActive) {
-            AlertDialog.Builder(this)
-                .setTitle("Full Rig Calibration Running")
-                .setMessage("Cancel the current on-phone rig calibration? No files have been overwritten yet.")
-                .setPositiveButton("Stop Calibration") { _, _ -> finishFullRigCalibration(saved = false) }
-                .setNegativeButton("Continue", null)
-                .show()
-            return
-        }
-        if (focusCurveActive) {
-            showToast("Finish or cancel Focus Curve calibration first", Toast.LENGTH_SHORT)
-            return
-        }
-        val rig = stereoRig
-        val modeLabel = if (rig != null) {
-            "Wide + Ultrawide Stereo Rig (${rig.widePhysicalId} + ${rig.uwPhysicalId})"
-        } else {
-            "Single Wide Camera + IMU"
-        }
-        val refD = kFocusDiopters.takeIf { it.isFinite() && it > 0.2 }
-            ?: settings?.focusDiopters?.toDouble()?.takeIf { it.isFinite() && it > 0.2 }
-            ?: 3.8
-        val refCm = (100.0 / refD).roundToInt()
-        val msg = buildString {
-            append("Calibrates the entire $modeLabel directly on your phone — no PC or Kalibr needed:\n\n")
-            append("1. IMU Noise (10 s, skippable)\n")
-            append("   Lay the phone completely still on a table to measure sensor noise & gyro bias.\n\n")
-            append("2. Half-Ball Camera + Stereo (at locked ~$refCm cm / %.1f D)\n".format(Locale.US, refD))
-            append("   Lay the ChArUco board FLAT on a table and move the phone in a HALF-BALL (dome) shape over it — tilting 30°–45° across all sides while keeping the board in sight.\n\n")
-            append("3. 6-DoF Camera ↔ IMU Dance (up to 35 s)\n")
-            append("   With the board still flat and in sight, smoothly sweep a full half-ball + figure-8: tilt forward/back, roll left/right, twist/yaw, and translate. Tap Solve Now anytime after 15 s once you've covered the dome.\n\n")
-            append("Your existing calibration files are backed up automatically before anything is saved (1-tap restore in Calibration screen). Manual exposure/shutter stays untouched.")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Full On-Phone Rig Calibration")
-            .setMessage(msg)
-            .setPositiveButton("Begin Calibration") { _, _ -> startFullRigCalibration(refD) }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun startFullRigCalibration(refFocusD: Double) {
-        val st = settings ?: AppSettings.load(this)
-        fullRigOrigFocusMode = st.focusMode
-        fullRigOrigFocusDiopters = st.focusDiopters
-        fullRigOrigManualFocus = st.manualFocus
-        fullRigOrigWorkflow = st.calibWorkflow
-        fullRigOrigVioTracking = vio?.tracking == true
-        persistCalibSessionRestoreSnapshot(st)
-
-        if (calibActive) processor.command(Cmd.CALIB_STOP)
-        if (planeActive) processor.command(Cmd.PLANE_STOP)
-        stopVio()
-
-        val ctrl = ensureFullRigController()
-        val rig = stereoRig
-        // Lock Wide focus at the chosen reference diopter (never touch manual exposure/shutter!).
-        AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
-        applyFocusMode(AppSettings.FocusMode.LOCKED, lockDiopters = refFocusD.toFloat(), notify = false)
-        applySettingsLive()
-        wizard.open(Step.CALIBRATE, currentReadiness())
-
-        ctrl.start(
-            board = st.board,
-            hasStereo = rig != null,
-            refFocusD = refFocusD,
-            wideGuess = info?.guess ?: rig?.wideInfo?.guess,
-            uwGuess = rig?.uwInfo?.guess,
-            sensorOrientation = processor.sensorOrientation,
-            wideCameraId = rig?.logicalCameraId,
-            uwCameraId = rig?.uwPhysicalId,
-            pairKey = rig?.pairKey,
-            fixedBaselineMeters = rig?.protectedBaselineMeters ?: 0.0,
-        )
-        processor.rigCalibFrameHook = { tsNs, yBuf, yStride, w, h, uw ->
-            ctrl.onStereoFrame(tsNs, yBuf, yStride, w, h, uw)
-        }
-        syncSplatCameraMode()
-        renderWizard()
-    }
-
-    private fun uwLiveDiag(ui: FullRigCalibController.UiState): String {
-        if (!ui.stereoExpected) return "Live corners: Wide ${ui.liveWideCorners}"
-        val luma = ui.uwMeanLuma
-        val warn = when {
-            ui.liveUwCorners >= 6 -> ""
-            luma < 0 -> " · ⚠ no UW frame"
-            luma >= 210 -> " · ⚠ UW overexposed (luma $luma/255 — lower UW ISO in Settings)"
-            luma <= 25 -> " · ⚠ UW too dark (luma $luma/255 — raise UW exposure in Settings)"
-            else -> " (UW luma $luma)"
-        }
-        return "Live corners: Wide ${ui.liveWideCorners} · UW ${ui.liveUwCorners}$warn"
-    }
-
-    private fun formatFullRigBody(
-        ui: FullRigCalibController.UiState,
-        snap: DomeCoverageTracker.Snapshot?,
-    ): String = buildString {
-        val refCm = (100.0 / ui.refFocusDiopters).roundToInt()
-        when (ui.phase) {
-            FullRigCalibController.Phase.IMU_WAIT -> {
-                append("● Step 1/3 · IMU Stationary Noise Floor (10 s)\n")
-                append("Lay the phone completely flat & untouched on a solid table.\n")
-                append("Tap Start 10s Still (or Skip IMU to keep existing noise profile).")
-            }
-            FullRigCalibController.Phase.IMU_RECORDING -> {
-                val rem = (ui.imuTargetSec - ui.imuElapsedSec).coerceAtLeast(0.0)
-                val stillText = if (ui.imuStillOk) "✓ phone still" else "⚠ movement detected — hold still!"
-                append(String.format(Locale.US, "● Step 1/3 · Recording IMU: %.1f s left · %d samples\n", rem, ui.imuSamples))
-                append("$stillText\nKeep phone untouched on the table.")
-            }
-            FullRigCalibController.Phase.STEREO_WAIT -> {
-                val label = if (ui.stereoExpected) "Wide + UW Stereo" else "Wide Camera"
-                append(String.format(Locale.US, "● Step 2/3 · Half-Ball %s (~%d cm · %.1f D)\n", label, refCm, ui.refFocusDiopters))
-                append("Lay board FLAT on table. Move phone in a HALF-BALL over it (tilt 30–45° all sides, keep board in sight).\n")
-                append(uwLiveDiag(ui))
-            }
-            FullRigCalibController.Phase.STEREO_COLLECTING -> {
-                val views = if (ui.stereoExpected) ui.stereoPairs else ui.wideViews
-                val sides = snap?.tiltedSidesCovered ?: 0
-                val tilt = snap?.liveTiltDeg?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.0f°", it) } ?: "--"
-                val kind = if (ui.stereoExpected) "stereo pairs" else "views"
-                append(String.format(Locale.US, "● Step 2/3 · Half-Ball: %d/%d %s · %d/8 sides · tilt %s\n", views, ui.stereoTarget, kind, sides, tilt))
-                append("Move in a half-ball over the flat board — turn at least 6/8 compass wedges green!\n")
-                append(uwLiveDiag(ui))
-            }
-            FullRigCalibController.Phase.STEREO_SOLVING -> {
-                append("● Step 2/3 · Solving Wide/UW Intrinsics & Stereo Extrinsics…\n")
-                append("Running OpenCV 4 bundle adjustment on your half-ball views.")
-            }
-            FullRigCalibController.Phase.MOTION_WAIT -> {
-                append("● Step 3/3 · 6-DoF Camera ↔ IMU Dance (35 s)\n")
-                append("Keep the board flat & in view. Smoothly sweep a full half-ball + figure-8: tilt, roll, twist (yaw), and translate!\n")
-                append(uwLiveDiag(ui))
-            }
-            FullRigCalibController.Phase.MOTION_RECORDING -> {
-                val rem = (ui.motionTargetSec - ui.motionElapsedSec).coerceAtLeast(0.0)
-                append(String.format(Locale.US, "● Step 3/3 · 6-DoF Motion: %.1f s left · IMU %d\n", rem, ui.motionImuSamples))
-                append("Board poses: UW ${ui.motionUwPoses} · Wide ${ui.motionWidePoses}\n")
-                append("Fill all 4 bars (P/R/Y/M): tilt, roll, twist & translate smoothly!")
-            }
-            FullRigCalibController.Phase.MOTION_SOLVING -> {
-                append("● Step 3/3 · Solving Camera ↔ IMU Extrinsics & Timeshift…\n")
-                append("Running global SVD + Ceres SO(3) + pre-integrated lever-arm solver.")
-            }
-            FullRigCalibController.Phase.REVIEW -> {
-                append("✓ Full Rig Calibration Solved — tap Review & Save to apply!")
-            }
-            FullRigCalibController.Phase.IDLE -> {}
-        }
-        if (ui.statusNote.isNotBlank()) {
-            append("\n").append(ui.statusNote)
-        }
-    }
-
-    private fun fullRigActions(ui: FullRigCalibController.UiState): List<Act?> = when (ui.phase) {
-        FullRigCalibController.Phase.IMU_WAIT -> listOf(
-            Act("Start 10s Still") { fullRigCalib.startImuStillRecording() },
-            Act("Skip IMU") { fullRigCalib.skipImuStep() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null,
-        )
-        FullRigCalibController.Phase.IMU_RECORDING -> listOf(
-            Act("Skip IMU") { fullRigCalib.skipImuStep() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null, null,
-        )
-        FullRigCalibController.Phase.STEREO_WAIT -> listOf(
-            Act("Start Half-Ball") { fullRigCalib.startStereoCollecting() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null, null,
-        )
-        FullRigCalibController.Phase.STEREO_COLLECTING -> listOf(
-            Act("Solve Now", enabled = fullRigCalib.canSolveStereoNow()) { fullRigCalib.triggerStereoSolve() },
-            Act("Reset Views") { fullRigCalib.startStereoCollecting() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null,
-        )
-        FullRigCalibController.Phase.STEREO_SOLVING,
-        FullRigCalibController.Phase.MOTION_SOLVING -> listOf(
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null, null, null,
-        )
-        FullRigCalibController.Phase.MOTION_WAIT -> listOf(
-            Act("Start 35s 6-DoF") { fullRigCalib.startMotionRecording() },
-            Act("Redo Step 2") { fullRigCalib.redoStereoStep() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null,
-        )
-        FullRigCalibController.Phase.MOTION_RECORDING -> listOf(
-            Act("Solve Now", enabled = fullRigCalib.canSolveMotionNow()) { fullRigCalib.triggerMotionSolve() },
-            Act("Cancel") { finishFullRigCalibration(saved = false) },
-            null, null,
-        )
-        FullRigCalibController.Phase.REVIEW -> listOf(
-            Act("Review & Save") { ui.finalResult?.let { showFullRigReviewDialog(it) } },
-            Act("Redo Step 2") { fullRigCalib.redoStereoStep() },
-            Act("Redo Step 3") { fullRigCalib.redoMotionStep() },
-            Act("Discard") { finishFullRigCalibration(saved = false) },
-        )
-        FullRigCalibController.Phase.IDLE -> listOf(null, null, null, null)
-    }
-
-    private fun showFullRigReviewDialog(result: RigCalibrationWriter.RigCalibResult) {
-        if (isFinishing || isDestroyed) return
-        val report = CalibrationQuality.assessFullRig(
-            result = result,
-            widePriorFx960 = result.widePriorFx960.takeIf { it.isFinite() && it > 50.0 },
-            uwPriorFx960 = result.uwPriorFx960.takeIf { it.isFinite() && it > 50.0 },
-            factoryBaselineMeters = result.factoryBaselineMeters.takeIf { it.isFinite() && it >= 0.003 },
-        )
-        val dp = resources.displayMetrics.density
-        fun d(v: Float) = (v * dp).toInt()
-        fun pillBg(fill: Int, stroke: Int, radiusDp: Float = 14f) = android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = radiusDp * dp
-            setColor(fill)
-            setStroke((1f * dp).toInt().coerceAtLeast(1), stroke)
-        }
-        fun gradeStyle(g: CalibrationQuality.Grade): Triple<Int, Int, Int> = when (g) {
-            CalibrationQuality.Grade.GOOD -> Triple(0xFF34D399.toInt(), 0x2610B981, 0x6634D399)
-            CalibrationQuality.Grade.FAIR -> Triple(0xFFFBBF24.toInt(), 0x28F59E0B, 0x66FBBF24)
-            CalibrationQuality.Grade.POOR -> Triple(0xFFFB7185.toInt(), 0x33F43F5E, 0x80FB7185.toInt())
-        }
-
-        val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(this)
-        val root = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
-                setColor(0xFF10131C.toInt())
-                setStroke((1f * dp).toInt().coerceAtLeast(1), 0x24FFFFFF)
-            }
-            setPadding(d(16f), d(10f), d(16f), d(24f))
-        }
-        root.addView(
-            android.view.View(this).apply {
-                background = pillBg(0x40FFFFFF, 0x00000000, 999f)
-                layoutParams = android.widget.LinearLayout.LayoutParams(d(40f), d(4f)).apply {
-                    gravity = android.view.Gravity.CENTER_HORIZONTAL
-                    bottomMargin = d(12f)
-                }
-            },
-        )
-        // Header with Overall Grade pill
-        val (ovFg, ovBg, ovStroke) = gradeStyle(report.overall)
-        val header = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            layoutParams = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = d(12f) }
-        }
-        val titleCol = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        titleCol.addView(
-            android.widget.TextView(this).apply {
-                text = "Rig Calibration Review"
-                textSize = 18f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(0xFFF8FAFC.toInt())
-            },
-        )
-        titleCol.addView(
-            android.widget.TextView(this).apply {
-                text = "Previous files backed up automatically before save"
-                textSize = 11.5f
-                setTextColor(0xFF94A3B8.toInt())
-            },
-        )
-        header.addView(titleCol)
-        header.addView(
-            android.widget.TextView(this).apply {
-                text = "OVERALL ${report.overall.label}"
-                textSize = 11f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(ovFg)
-                background = pillBg(ovBg, ovStroke, 999f)
-                setPadding(d(12f), d(6f), d(12f), d(6f))
-            },
-        )
-        root.addView(header)
-
-        val scroll = android.widget.ScrollView(this).apply {
-            layoutParams = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
-            isVerticalScrollBarEnabled = false
-        }
-        val bodyCol = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-        }
-
-        fun addMetricCard(
-            title: String,
-            assess: CalibrationQuality.Assessment,
-            metricsLine: String,
-            extraLine: String? = null,
-        ) {
-            val (fg, bg, stroke) = gradeStyle(assess.grade)
-            val card = android.widget.LinearLayout(this).apply {
-                orientation = android.widget.LinearLayout.VERTICAL
-                background = pillBg(0xFF161B28.toInt(), if (assess.grade == CalibrationQuality.Grade.POOR) 0x66FB7185 else 0x1EFFFFFF, 14f)
-                setPadding(d(14f), d(11f), d(14f), d(11f))
-                layoutParams = android.widget.LinearLayout.LayoutParams(
-                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = d(8f) }
-            }
-            val top = android.widget.LinearLayout(this).apply {
-                orientation = android.widget.LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }
-            top.addView(
-                android.widget.TextView(this).apply {
-                    text = title
-                    textSize = 14f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setTextColor(0xFFF8FAFC.toInt())
-                    layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                },
-            )
-            top.addView(
-                android.widget.TextView(this).apply {
-                    text = assess.grade.label
-                    textSize = 10.5f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setTextColor(fg)
-                    background = pillBg(bg, stroke, 999f)
-                    setPadding(d(9f), d(3f), d(9f), d(3f))
-                },
-            )
-            card.addView(top)
-            card.addView(
-                android.widget.TextView(this).apply {
-                    text = metricsLine
-                    textSize = 12f
-                    setTextColor(0xFFCBD5E1.toInt())
-                    setPadding(0, d(5f), 0, 0)
-                },
-            )
-            if (!extraLine.isNullOrBlank()) {
-                card.addView(
-                    android.widget.TextView(this).apply {
-                        text = extraLine
-                        textSize = 11f
-                        setTextColor(0xFF94A3B8.toInt())
-                        setPadding(0, d(2f), 0, 0)
-                    },
-                )
-            }
-            if (assess.reasons.isNotEmpty()) {
-                card.addView(
-                    android.widget.TextView(this).apply {
-                        text = "⚠ ${assess.reasonsJoined}"
-                        textSize = 11.5f
-                        setTextColor(fg)
-                        setPadding(0, d(5f), 0, 0)
-                    },
-                )
-            }
-            bodyCol.addView(card)
-        }
-
-        // Wide Camera K card
-        val w960 = result.wide.toCanonical960()
-        val wEdge = if (result.wide.edgeDistortPx960.isFinite()) result.wide.edgeDistortPx960 else RigCalibrationWriter.cornerDistortionPx960(w960)
-        val wCov = if (result.wide.coveragePct > 1.0) String.format(Locale.US, " · cov %.0f%%", result.wide.coveragePct) else ""
-        addMetricCard(
-            title = String.format(Locale.US, "Wide Camera K (%.1f D)", result.refFocusDiopters),
-            assess = report.wide,
-            metricsLine = String.format(Locale.US, "RMS %.2f px · fx %.1f · fy %.1f · corner %.1f px%s", result.wide.rmsPx, w960.fx, w960.fy, wEdge, wCov),
-            extraLine = String.format(Locale.US, "cx %.1f · cy %.1f · k1=%.3f k2=%.3f (%dx%d)", w960.cx, w960.cy, w960.dist.getOrElse(0) { 0.0 }, w960.dist.getOrElse(1) { 0.0 }, w960.width, w960.height),
-        )
-
-        // Ultrawide Camera K & Stereo Rig cards
-        if (result.uw != null && report.uw != null && result.stereo != null && report.stereo != null) {
-            val u960 = result.uw.toCanonical960()
-            val uEdge = if (result.uw.edgeDistortPx960.isFinite()) result.uw.edgeDistortPx960 else RigCalibrationWriter.cornerDistortionPx960(u960)
-            val uCov = if (result.uw.coveragePct > 1.0) String.format(Locale.US, " · cov %.0f%%", result.uw.coveragePct) else ""
-            addMetricCard(
-                title = "Ultrawide Camera K",
-                assess = report.uw,
-                metricsLine = String.format(Locale.US, "RMS %.2f px · fx %.1f · fy %.1f · corner %.1f px%s", result.uw.rmsPx, u960.fx, u960.fy, uEdge, uCov),
-                extraLine = String.format(Locale.US, "cx %.1f · cy %.1f · k1=%.3f k2=%.3f (%dx%d)", u960.cx, u960.cy, u960.dist.getOrElse(0) { 0.0 }, u960.dist.getOrElse(1) { 0.0 }, u960.width, u960.height),
-            )
-            val st = result.stereo
-            val crossStr = if (result.camImu.stereoRotCheckDeg > 0.001) {
-                String.format(Locale.US, " · stereo-IMU %.2f°", result.camImu.stereoRotCheckDeg)
-            } else ""
-            addMetricCard(
-                title = "Stereo Rig (Wide ↔ UW)",
-                assess = report.stereo,
-                metricsLine = String.format(Locale.US, "Baseline %.2f mm · tilt %.2f° · stereo RMS %.2f px%s", st.baselineMeters * 1000.0, st.relativeAngleDeg, st.rmsPx, crossStr),
-            )
-        }
-
-        // Camera ↔ IMU card
-        val ci = result.camImu
-        val primMat = if (ci.primaryCam == "uw") ci.tUwImu else ci.tWideImu
-        val primLever = ci.leverArmMm(primMat)
-        val tdStr = if (result.hasStereo) {
-            String.format(Locale.US, "Wide td %+.2f ms · UW td %+.2f ms", ci.tdWideSec * 1000.0, ci.tdUwSec * 1000.0)
-        } else {
-            String.format(Locale.US, "Wide td %+.2f ms", ci.tdWideSec * 1000.0)
-        }
-        addMetricCard(
-            title = "Camera ↔ IMU (${ci.primaryCam.uppercase(Locale.US)} anchor)",
-            assess = report.camImu,
-            metricsLine = String.format(Locale.US, "Rot RMS %.2f° (%d pairs) · Accel %.3f m/s (%d triples)", ci.rotRmsDeg, ci.rotPairs, ci.accelRmsMps, ci.accelTriples),
-            extraLine = String.format(Locale.US, "Lever arm %.1f mm · %s", primLever, tdStr),
-        )
-
-        if (report.overall == CalibrationQuality.Grade.POOR) {
-            bodyCol.addView(
-                android.widget.TextView(this).apply {
-                    text = "One or more sections scored POOR. Redoing Step 2 (half-ball + all 4 corners) or Step 3 (smooth 6-DoF motion) is recommended before saving."
-                    textSize = 11.5f
-                    setTextColor(0xFFFDA4AF.toInt())
-                    background = pillBg(0x28F43F5E, 0x66FB7185, 12f)
-                    setPadding(d(12f), d(10f), d(12f), d(10f))
-                    layoutParams = android.widget.LinearLayout.LayoutParams(
-                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = d(8f) }
-                },
-            )
-        }
-
-        scroll.addView(bodyCol)
-        root.addView(scroll)
-
-        // Primary Save & Apply CTA
-        root.addView(
-            android.widget.TextView(this).apply {
-                text = if (report.overall == CalibrationQuality.Grade.POOR) "Save Anyway" else "Save & Apply Calibration"
-                textSize = 14.5f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(0xFFFFFFFF.toInt())
-                gravity = android.view.Gravity.CENTER
-                background = pillBg(
-                    if (report.overall == CalibrationQuality.Grade.POOR) 0xFF9F1239.toInt() else 0xFF6366F1.toInt(),
-                    if (report.overall == CalibrationQuality.Grade.POOR) 0x80FB7185.toInt() else 0x40FFFFFF,
-                    14f,
-                )
-                setPadding(d(16f), d(13f), d(16f), d(13f))
-                layoutParams = android.widget.LinearLayout.LayoutParams(
-                    android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = d(10f); bottomMargin = d(8f) }
-                setOnClickListener {
-                    sheet.dismiss()
-                    cachedCalibGradesKey = -1L
-                    applyFullRigCalibration(result)
-                }
-            },
-        )
-        // Secondary actions row: Redo Step 2 | Redo Step 3 | Discard
-        val btnRow = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
-            layoutParams = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        fun addSecBtn(label: String, textColor: Int, marginEndDp: Float, onClick: () -> Unit) {
-            btnRow.addView(
-                android.widget.TextView(this).apply {
-                    text = label
-                    textSize = 12.5f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setTextColor(textColor)
-                    gravity = android.view.Gravity.CENTER
-                    background = pillBg(0xFF181D2B.toInt(), 0x24FFFFFF, 12f)
-                    setPadding(d(8f), d(10f), d(8f), d(10f))
-                    layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (marginEndDp > 0f) marginEnd = d(marginEndDp)
-                    }
-                    setOnClickListener {
-                        sheet.dismiss()
-                        onClick()
-                    }
-                },
-            )
-        }
-        addSecBtn("Redo Step 2", 0xFF93C5FD.toInt(), 6f) { fullRigCalib.redoStereoStep() }
-        addSecBtn("Redo Step 3", 0xFFE2E8F0.toInt(), 6f) { fullRigCalib.redoMotionStep() }
-        addSecBtn("Discard", 0xFFFDA4AF.toInt(), 0f) { finishFullRigCalibration(saved = false) }
-        root.addView(btnRow)
-
-        sheet.setContentView(root)
-        sheet.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
-        sheet.behavior.skipCollapsed = true
-        sheet.window?.findViewById<android.view.View>(com.google.android.material.R.id.design_bottom_sheet)
-            ?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        sheet.show()
-    }
-
-    private fun applyFullRigCalibration(result: RigCalibrationWriter.RigCalibResult) {
-        val summary = try {
-            RigCalibrationWriter.saveAll(filesDir, result)
-        } catch (e: Throwable) {
-            Log.e(TAG, "RigCalibrationWriter.saveAll failed", e)
-            showToast("Save failed: ${e.message}", Toast.LENGTH_LONG)
-            return
-        }
-        Log.i(TAG, "On-phone Full Rig Calibration saved (${summary.filesWritten.size} files, backup=${summary.backupDir?.name})")
-        kFocusDiopters = result.refFocusDiopters
-        lastIntrinsicsMtime = File(filesDir, "live_intrinsics.json").lastModified()
-        cachedCalibGradesKey = -1L
-        stereoRig = stereoRig?.withCalibratedUwIntrinsics(filesDir)
-        processor.stereoRig = stereoRig
-        processor.reloadFocusIntrinsicsModel()
-        // Force a fresh VIO restart so newly calibrated UW intrinsics (live_intrinsics_uw.json),
-        // Wide intrinsics, Stereo extrinsics, and IMU chain YAMLs take effect immediately live.
-        stopVio()
-
-        finishFullRigCalibration(saved = true)
-
-        val backupNote = summary.backupDir?.let { "\nPrevious calibration backed up in ${it.name} (1-tap restore in Calibration)." } ?: ""
-        if (!isFinishing && !isDestroyed) {
-            AlertDialog.Builder(this)
-                .setTitle("Rig Calibration Applied!")
-                .setMessage(
-                    "Saved ${summary.filesWritten.size} files and reloaded VIO, Stereo Rig, & Intrinsics live.$backupNote\n\n" +
-                        "Want to also calibrate the 20–60 cm multi-focus K(D) curve now for autofocus/sweep scanning?",
-                )
-                .setPositiveButton("Calibrate Focus Curve") { _, _ -> promptStartFocusCurveCalibration() }
-                .setNegativeButton("Done", null)
-                .show()
-        }
-    }
-
-    private fun finishFullRigCalibration(saved: Boolean) {
-        processor.rigCalibFrameHook = null
-        if (::fullRigCalib.isInitialized) {
-            fullRigCalib.cancel(silent = true)
-        }
-        b.overlay.domeGuide = null
-        b.overlay.rigDualPreview = null
-        b.overlay.postInvalidateOnAnimation()
-
-        AppSettings.saveCalibWorkflow(this, fullRigOrigWorkflow)
-        val restoreD = when {
-            saved && kFocusDiopters.isFinite() && kFocusDiopters > 0.1 -> kFocusDiopters.toFloat()
-            fullRigOrigManualFocus -> fullRigOrigFocusDiopters
-            else -> null
-        }
-        applyFocusMode(fullRigOrigFocusMode, lockDiopters = restoreD, notify = false)
-        clearCalibSessionRestoreSnapshot()
-        applySettingsLive()
-        syncSplatCameraMode()
-        ensureVio {
-            if (fullRigOrigVioTracking) vio?.tracking = true
-        }
-        renderWizard()
-    }
-
-    /** Lock the lens at [diopters] (where autofocus settled, calibrated K, or one-shot Laser AF). */
-    private fun lockFocus(diopters: Float) {
-        applyFocusMode(AppSettings.FocusMode.LOCKED, lockDiopters = diopters, notify = false)
-        if (!readiness.isCalibStep(wizard.step)) {
-            wizard.completed(currentReadiness())
-        }
-    }
-
-    private fun unlockFocus() {
-        prefs().edit().putBoolean("manual_focus", false).apply()
-        applyFocusMode(AppSettings.FocusMode.LIVE_LASER_AF, notify = true)
-    }
-
-    private fun ensureLaserOn() {
-        if (laserEnabled()) return
-        prefs().edit().putBoolean("laser_enabled", true).apply()
-        applySettingsLive()
-        updateLiveMeshButtons()
-        renderButtons()
-        syncLaserSwitchUi()
-    }
 
     /** Start (a new session for the first start), pause or resume a Fusion or Laser-Only scan. */
-    private fun toggleScan(laserOnly: Boolean = false) {
+    internal fun toggleScan(laserOnly: Boolean = false) {
         val curVioDbg = vio
         Log.i(
             TAG,
@@ -11966,10 +8035,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         performScanStart(laserOnly = laserOnly)
     }
 
-    private var scanStartGraceUntilMs = 0L
+    internal var scanStartGraceUntilMs = 0L
 
     /** Seamlessly switches an active Fusion session between Pass 1 (clean Splat photos) and Pass 2 (60 Hz laser fill) with zero VIO/Tag reset. */
-    private fun switchFusionPass(next: FusionPass) {
+    internal fun switchFusionPass(next: FusionPass) {
         if (photoDir == null || fusionPass == next) return
         cancelPendingAutoBox(updateUi = false)
         val inf = info ?: return
@@ -12021,7 +8090,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         renderWizard()
     }
 
-    private fun performScanStart(laserOnly: Boolean = false) {
+    internal fun performScanStart(laserOnly: Boolean = false) {
         if (scanOpening) {
             Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=true")
             return
@@ -12177,12 +8246,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private fun attachFusionStillAutoCaptureHook() {
+    internal fun attachFusionStillAutoCaptureHook() {
         fusionStillSession?.let { attachSplatCaptureHooks(it, isFusionPass1 = true) }
     }
 
     /** Close a Fusion session (the core stops the scan and writes its clouds) and copy it to Download. */
-    private fun finishScan() {
+    internal fun finishScan() {
         val dir = photoDir ?: return
         lastCaptureKind = Step.FUSION
         laserOnlyExportResult = null
@@ -12352,7 +8421,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         wizard.finished()
     }
 
-    private fun vioLoopLabel(v: VioRunner, base: String): String {
+    internal fun vioLoopLabel(v: VioRunner, base: String): String {
         if (!v.loopClosureEnabled) return base
         val anchors = v.loopAnchorCount
         val loops = v.loopClosureCount
@@ -12369,7 +8438,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      * Laser P2Pl across BOTH photos and laser sweeps, exports instant metric PLY + CloudView +
      * 0.5 mm STL, and enables 1-tap `Fuse & Mesh` when >= 3 Pre-Scan photos were captured.
      */
-    private fun finishLaserOnlyScan() {
+    internal fun finishLaserOnlyScan() {
         val dir = photoDir ?: return
         lastCaptureKind = Step.FUSION
         laserOnlyExportResult = null
@@ -12632,1734 +8701,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         wizard.finished()
     }
 
-    // ── High-resolution Splat-Only capture ───────────────────────────────────
 
-    private fun toggleSplatCapture() {
-        cancelPendingAutoBox(updateUi = false)
-        val cur = splatSession
-        if (cur != null) {
-            cur.paused = !cur.paused
-            if (cur.paused) {
-                cur.onStillFailed()
-                splatLuckyBurst.cancel()
-            } else {
-                // Re-attach still stream / Lucky 60Hz hook & photometry lock in case Activity paused/resumed mid-session.
-                val inf = info
-                val lucky = useLuckyFrameForSplat(inf)
-                if (!lucky && inf != null) {
-                    val sizes = selectedSplatStillSizes(inf)
-                    if (sizes.isNotEmpty()) camera.setStills(sizes)
-                }
-                if (splatLockPhotometryPref() && !camera.splatPhotometryLocked) {
-                    camera.lockSplatPhotometry(
-                        maxShutterNs = splatMaxShutterUsPref() * 1000L,
-                        lockFocus = splatLockFocusPref(),
-                    ) { main.post { if (!isFinishing && !isDestroyed) renderWizard() } }
-                }
-                attachSplatCaptureHooks(cur, isFusionPass1 = false)
-                triggerManualSplatSnap(cur)
-            }
-            renderWizard()
-            return
-        }
-        // Pure Tags-Only (Turntable) mode skips VIO warmup; Hybrid VIO + Tags warms up SuperVINS AND fuses tags.
-        // Preserve any active 12 mm tag constellation if a Rough Mesh / 3D Box is already locked in it!
-        val keepTagMap = processor.targetTracker.isLocked
-        if (tagTracker.mode == TagTracker.Mode.TAGS_ONLY) {
-            if (!keepTagMap) tagTracker.reset()
-            startSplatCapture()
-            return
-        }
-        if (tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS && !keepTagMap) {
-            tagTracker.reset()
-        }
-        // Auto-start SuperVINS VIO so Splat photos get metric motion-triggered capture & VIO-seeded SfM
-        // (re-create VIO if stopped after a prior finished scan).
-        val curVio = vio
-        if (curVio == null || curVio.released) {
-            pendingCaptureStep = Step.SPLAT
-            pendingScanStart = true
-            status("Starting SuperVINS VIO…")
-            ensureVio {
-                if (!isFinishing && !isDestroyed && pendingScanStart) {
-                    if (vio?.tracking != true) toggleVioTracking() else startWarmup()
-                }
-            }
-            return
-        }
-        val nowEl = android.os.SystemClock.elapsedRealtime()
-        if (!curVio.warmupDone && curVio.initialized && curVio.initializedAtMs > 0L && (nowEl - curVio.initializedAtMs) >= VIO_WARMUP_SETTLE_MS) {
-            curVio.warmupDone = true
-            warmupActive = false
-            warmupTicker?.let { main.removeCallbacks(it) }
-        }
-        if (!curVio.warmupDone) {
-            pendingCaptureStep = Step.SPLAT
-            pendingScanStart = true
-            if (!curVio.tracking) toggleVioTracking() else startWarmup()
-            status("Warm up SuperVINS first: hold still, then move gently")
-            return
-        }
-        startSplatCapture()
-    }
-
-    private fun splatStillResolutionPref(): String =
-        prefs().getString("splat_still_resolution", "lucky") ?: "lucky"
-
-    private fun splatMaxPhotosPref(): Int =
-        prefs().getInt("splat_max_photos", SplatCaptureSession.DEFAULT_MAX_PHOTOS).coerceIn(40, 300)
-
-    private fun splatLockPhotometryPref(): Boolean =
-        prefs().getBoolean("splat_lock_photometry", true)
-
-    private fun splatMaxShutterUsPref(): Long =
-        prefs().getLong("splat_max_shutter_us", CameraController.DEFAULT_SPLAT_MAX_SHUTTER_NS / 1000L)
-
-    private fun splatLockFocusPref(): Boolean =
-        prefs().getBoolean("splat_lock_focus", false)
-
-    private fun splatSpacingDegPref(): Double =
-        prefs().getFloat("splat_spacing_deg", SplatCaptureSession.DEFAULT_MIN_ROT_DEG.toFloat())
-            .toDouble()
-            .coerceIn(6.0, 20.0)
-
-    /**
-     * True when Splat Capture v2 should extract sharp "Lucky Frames" directly from the 60 Hz Wide
-     * YUV stream (zero session rebuild, zero HDR shifts, zero shutter lag). Automatically falls
-     * back to HD JPEG stills if the user picked a resolution above the active analysis stream.
-     */
-    private fun useLuckyFrameForSplat(inf: CameraInfo?): Boolean {
-        val pref = splatStillResolutionPref()
-        if (pref != "lucky") return false
-        val sz = analysisSize ?: inf?.analysisSizes?.firstOrNull() ?: return false
-        return maxOf(sz.width, sz.height) >= 1280
-    }
-
-    private fun selectedSplatStillSizes(inf: CameraInfo): List<android.util.Size> {
-        val pref = splatStillResolutionPref()
-        val key = if (pref == "lucky") "auto" else pref
-        return CameraController.pickSplatStillSizes(inf, maxLongSide = 2048, preferredKey = key)
-    }
-
-    private fun wideFocalPxForWidth(widthPx: Int): Double {
-        val g = info?.guess
-        if (g != null && g.width > 10.0 && g.fx > 10.0 && widthPx > 0) {
-            return g.fx * (widthPx.toDouble() / g.width)
-        }
-        return widthPx.coerceAtLeast(640) * 0.72
-    }
-
-    private fun estimateSplatTargetDepthM(
-        session: SplatCaptureSession,
-        pose: RigidPose?,
-        focusDiopters: Float,
-    ): Double {
-        val boxAnchor = processor.targetTracker.anchor
-        if (boxAnchor != null) {
-            session.dome.setTargetCenter(doubleArrayOf(boxAnchor.wx, boxAnchor.wy, boxAnchor.wz))
-        }
-        val dDome = session.dome.distanceToTargetM(pose)
-        if (dDome.isFinite() && dDome > 0.08) return dDome
-        if (focusDiopters.isFinite() && focusDiopters > 0.25f) {
-            return (1.0 / focusDiopters.toDouble()).coerceIn(0.15, 3.0)
-        }
-        return 0.50
-    }
-
-    private fun clearActiveSplatCapturePipeline() {
-        splatLuckyBurst.cancel()
-        splatPendingManualStill.set(false)
-        processor.splatAutoCaptureHook = null
-        processor.splatLiveImageHook = null
-        b.overlay.splatDomeGuide = null
-        camera.clearSplatPhotometryLock()
-    }
-
-    private fun remeterActiveSplatPhotometry() {
-        camera.remeterSplatPhotometry(
-            maxShutterNs = splatMaxShutterUsPref() * 1000L,
-            lockFocus = splatLockFocusPref(),
-        ) { label ->
-            main.post {
-                if (!isFinishing && !isDestroyed) {
-                    Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
-                    renderWizard()
-                }
-            }
-        }
-        renderWizard()
-    }
-
-    /** Sleek obsidian bottom sheet for Splat Capture v2 Setup. */
-    private fun showSplatCaptureSetupDialog() {
-        cancelPendingAutoBox(updateUi = false)
-        val inf = info ?: return
-        val dp = resources.displayMetrics.density
-        fun px(v: Float) = (v * dp).toInt()
-        fun rounded(fill: Int, stroke: Int = 0, r: Float = 12f, sw: Float = 1f) =
-            android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = r * dp
-                setColor(fill)
-                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
-            }
-
-        val yuvSz = analysisSize ?: inf.analysisSizes.firstOrNull()
-        val luckyLabel = if (yuvSz != null) "Lucky 60Hz (${yuvSz.width}×${yuvSz.height})" else "Lucky 60Hz (zero-lag)"
-        val autoSize = CameraController.pickSplatStillSizes(inf, maxLongSide = 2048).firstOrNull()
-        val autoLabel = if (autoSize != null) "HD Still Auto (${autoSize.width}×${autoSize.height})" else "HD Still Auto (≤2048)"
-        val sizes = inf.stillSizes.distinctBy { it.width to it.height }
-        val resKeys = ArrayList<String>(sizes.size + 2).apply {
-            add("lucky"); add("auto"); sizes.forEach { add("${it.width}x${it.height}") }
-        }
-        val resLabels = ArrayList<String>(sizes.size + 2).apply {
-            add(luckyLabel); add(autoLabel)
-            sizes.forEach { sz -> add(String.format(Locale.US, "HD %d×%d (%.1f MP)", sz.width, sz.height, sz.width * sz.height / 1e6)) }
-        }
-        var selResIdx = resKeys.indexOf(splatStillResolutionPref()).takeIf { it >= 0 } ?: 0
-
-        val budgetValues = listOf(80, 120, 160, 240)
-        var selBudgetIdx = budgetValues.indexOfFirst { it == splatMaxPhotosPref() }.takeIf { it >= 0 } ?: 1
-
-        val spacingValues = listOf(8f, 10f, 14f)
-        val spacingLabels = listOf("8° Tight", "10° Bal", "14° Wide")
-        var selSpacingIdx = spacingValues.indices.minByOrNull { kotlin.math.abs(spacingValues[it] - splatSpacingDegPref().toFloat()) } ?: 1
-
-        val shutterValuesUs = listOf(4_000L, 8_000L, 10_000L, 0L)
-        val shutterLabels = listOf("1/250s", "1/125s", "1/100s", "Auto")
-        var selShutterIdx = shutterValuesUs.indexOfFirst { it == splatMaxShutterUsPref() }.takeIf { it >= 0 } ?: 1
-
-        var lockPhoto = splatLockPhotometryPref()
-        var lockFocus = splatLockFocusPref()
-
-        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
-                setColor(0xFF11151F.toInt())
-                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
-            }
-            setPadding(px(16f), px(10f), px(16f), px(18f))
-        }
-        sheet.addView(View(this).apply {
-            background = rounded(0x40FFFFFF, r = 99f)
-            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = px(10f)
-            }
-        })
-        val hdr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = px(10f)
-            }
-        }
-        hdr.addView(TextView(this).apply {
-            text = "Splat Capture Setup"
-            textSize = 16.5f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        hdr.addView(TextView(this).apply {
-            text = "Cancel"
-            textSize = 12f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(0xFF94A3B8.toInt())
-            background = rounded(0x18FFFFFF, r = 999f)
-            setPadding(px(12f), px(5f), px(12f), px(5f))
-            setOnClickListener { dlg.dismiss() }
-        })
-        sheet.addView(hdr)
-
-        val scroll = android.widget.ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(content)
-        sheet.addView(scroll)
-
-        fun addHeading(t: String) {
-            content.addView(TextView(this).apply {
-                text = t.uppercase(Locale.US)
-                textSize = 10.5f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                letterSpacing = 0.08f
-                setTextColor(0xFF64748B.toInt())
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = px(12f)
-                    bottomMargin = px(6f)
-                }
-            })
-        }
-
-        fun addChipRow(labels: List<String>, getIdx: () -> Int, setIdx: (Int) -> Unit) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val views = ArrayList<TextView>()
-            fun paint() {
-                val cur = getIdx()
-                views.forEachIndexed { idx, tv ->
-                    val on = idx == cur
-                    tv.background = rounded(if (on) 0xFF6366F1.toInt() else 0xFF161B27.toInt(), if (on) 0xFF818CF8.toInt() else 0x1AFFFFFF, r = 10f)
-                    tv.setTextColor(if (on) Color.WHITE else 0xFF94A3B8.toInt())
-                    tv.setTypeface(null, if (on) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-                }
-            }
-            labels.forEachIndexed { idx, lbl ->
-                val tv = TextView(this).apply {
-                    text = lbl
-                    textSize = 12f
-                    gravity = Gravity.CENTER
-                    setPadding(px(6f), px(10f), px(6f), px(10f))
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx > 0) marginStart = px(6f)
-                    }
-                    setOnClickListener { setIdx(idx); paint() }
-                }
-                views += tv
-                row.addView(tv)
-            }
-            paint()
-            content.addView(row)
-        }
-
-        // Capture Resolution row (cycles / opens crisp obsidian list)
-        addHeading("Capture Mode & Resolution")
-        val resValTv = TextView(this).apply {
-            text = resLabels[selResIdx]
-            textSize = 13.5f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val resCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(0xFF161B27.toInt(), 0x24FFFFFF, r = 12f)
-            setPadding(px(14f), px(12f), px(14f), px(12f))
-            setOnClickListener {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Capture Mode & Resolution")
-                    .setSingleChoiceItems(resLabels.toTypedArray(), selResIdx) { d, w ->
-                        selResIdx = w
-                        resValTv.text = resLabels[w]
-                        d.dismiss()
-                    }
-                    .show()
-            }
-        }
-        resCard.addView(resValTv)
-        resCard.addView(TextView(this).apply { text = "Change ▾"; textSize = 12f; setTypeface(null, android.graphics.Typeface.BOLD); setTextColor(0xFF93C5FD.toInt()) })
-        content.addView(resCard)
-
-        addHeading("Photo Budget")
-        addChipRow(budgetValues.map { "$it" }, { selBudgetIdx }, { selBudgetIdx = it })
-
-        addHeading("Orbit Angular Spacing")
-        addChipRow(spacingLabels, { selSpacingIdx }, { selSpacingIdx = it })
-
-        addHeading("Shutter Speed Cap")
-        addChipRow(shutterLabels, { selShutterIdx }, { selShutterIdx = it })
-
-        addHeading("Photometric & Focus Lock")
-        val swCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(0xFF161B27.toInt(), 0x1AFFFFFF, r = 14f)
-            setPadding(px(14f), px(6f), px(14f), px(6f))
-        }
-        fun addSw(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-            val r = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, px(6f), 0, px(6f))
-            }
-            r.addView(TextView(this).apply {
-                text = label
-                textSize = 13f
-                setTextColor(0xFFE2E8F0.toInt())
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(8f) }
-            })
-            r.addView(com.google.android.material.materialswitch.MaterialSwitch(this).apply {
-                isChecked = checked
-                setOnCheckedChangeListener { _, c -> onChange(c) }
-            })
-            swCard.addView(r)
-        }
-        addSw("Lock AE + AWB on start (constant brightness)", lockPhoto) { lockPhoto = it }
-        swCard.addView(View(this).apply {
-            setBackgroundColor(0x14FFFFFF)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(1f).coerceAtLeast(1))
-        })
-        addSw("Lock focus distance on start (zero breathing)", lockFocus) { lockFocus = it }
-        content.addView(swCard)
-
-        sheet.addView(TextView(this).apply {
-            text = "Apply"
-            textSize = 14.5f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = rounded(0xFF6366F1.toInt(), 0xFF818CF8.toInt(), r = 13f)
-            setPadding(px(16f), px(13f), px(16f), px(13f))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = px(14f)
-            }
-            setOnClickListener {
-                prefs().edit()
-                    .putString("splat_still_resolution", resKeys[selResIdx.coerceIn(0, resKeys.lastIndex)])
-                    .putInt("splat_max_photos", budgetValues[selBudgetIdx.coerceIn(0, budgetValues.lastIndex)])
-                    .putFloat("splat_spacing_deg", spacingValues[selSpacingIdx.coerceIn(0, spacingValues.lastIndex)])
-                    .putBoolean("splat_lock_photometry", lockPhoto)
-                    .putLong("splat_max_shutter_us", shutterValuesUs[selShutterIdx.coerceIn(0, shutterValuesUs.lastIndex)])
-                    .putBoolean("splat_lock_focus", lockFocus)
-                    .apply()
-                renderWizard()
-                dlg.dismiss()
-            }
-        })
-
-        dlg.setContentView(sheet)
-        dlg.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
-        dlg.show()
-        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
-    }
-
-    private fun startSplatCapture() {
-        if (liveMesh.active) stopLiveMesh()
-        cancelPendingAutoBox(updateUi = false)
-        val inf = info ?: return
-        val lucky = useLuckyFrameForSplat(inf)
-        val stillSizes = if (lucky) emptyList() else selectedSplatStillSizes(inf)
-        if (!lucky && stillSizes.isEmpty()) {
-            Toast.makeText(this, getString(R.string.photos_unavailable), Toast.LENGTH_LONG).show()
-            return
-        }
-        // Preserve memorized VIO landmarks & loop keyframes if a Rough Mesh / 3D Scan Box is locked
-        // OR the user performed a Pre-Scan VIO pass before tapping Start Splat.
-        // Run Pre-Scan BA Lock BEFORE creating the session directory so no empty dir is left behind.
-        val keepPreScan = VioRunner.shouldPreservePreScanMemory(
-            targetBoxLocked = processor.targetTracker.isLocked,
-            loopAnchorCount = vio?.loopAnchorCount ?: 0,
-            preScanVioActive = preScanVioActive,
-            hasPreScanPhotos = false,
-        )
-        val id = "splat-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val root = File(getExternalFilesDir(null), "sessions")
-        val dir = generateSequence(1) { it + 1 }.map { File(root, if (it == 1) id else "$id-$it") }.first { !it.exists() }
-        dir.mkdirs()
-        persistScanRoiAsync(dir)
-
-        val session = SplatCaptureSession(dir, maxPhotos = splatMaxPhotosPref())
-        processor.targetTracker.anchor?.let { a -> session.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
-        splatSession = session
-        if (!keepPreScan) {
-            vio?.resetLoopMap()
-        } else {
-            val v = vio
-            Log.i(
-                TAG,
-                "Preserving pre-scan VIO context on Splat start: " +
-                    "boxLocked=${processor.targetTracker.isLocked} " +
-                    "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
-            )
-        }
-        preScanVioActive = false
-        processor.preScanVioActive = false
-        syncVioPointsAndPreScanUi()
-        lastCaptureKind = Step.SPLAT
-        splatFinishedDir = null
-        if (stereoRig != null && stereoDepth.enabled) {
-            stereoDepth.resetSeedCloud()
-            processor.stereoAccumulateSeedCloud = true
-        }
-        camera.forceAutofocus = shouldForceSplatAutofocus(inSplat = true) && !splatLockFocusPref()
-        settings?.let { camera.applySettings(effectiveCameraSettings(it)) }
-        if (!lucky && stillSizes.isNotEmpty()) {
-            camera.setStills(stillSizes)
-        }
-        if (splatLockPhotometryPref()) {
-            camera.lockSplatPhotometry(
-                maxShutterNs = splatMaxShutterUsPref() * 1000L,
-                lockFocus = splatLockFocusPref(),
-            ) { label ->
-                main.post {
-                    if (!isFinishing && !isDestroyed) {
-                        status(label)
-                        renderWizard()
-                    }
-                }
-            }
-        }
-        setFusionPreviewVisible(true, reset = true)
-        b.overlay.splatDomeGuide = session.dome.snapshot()
-
-        attachSplatCaptureHooks(session, isFusionPass1 = false)
-        renderWizard()
-    }
-
-    private fun attachSplatCaptureHooks(session: SplatCaptureSession, isFusionPass1: Boolean) {
-        splatLuckyBurst.cancel()
-        processor.splatAutoCaptureHook = null
-        val lucky = useLuckyFrameForSplat(info)
-        val spacingDeg = splatSpacingDegPref()
-
-        processor.splatLiveImageHook = { img, pose, pose16, omegaCam, skewNs, focusD ->
-            val active = if (isFusionPass1) {
-                if (fusionStillSession === session && fusionPass == FusionPass.PHOTOS && processor.recordingActive && !rangePausedByApp) {
-                    session
-                } else null
-            } else {
-                if (splatSession === session) session else null
-            }
-            if (active != null) {
-                val nowMs = android.os.SystemClock.elapsedRealtime()
-                val expNs = camera.splatLockedExposureNs.takeIf { camera.splatPhotometryLocked && it > 0L }
-                    ?: camera.wideExposureNs
-                val isoNow = camera.splatLockedIso.takeIf { camera.splatPhotometryLocked && it > 0 }
-                    ?: camera.wideIso
-                val targetDistM = estimateSplatTargetDepthM(active, pose, focusD)
-                val smearPx = SplatLuckyFrameSelector.computePixelSmearPx(
-                    speedMS = processor.lastVioSpeedMS,
-                    omegaDegS = processor.lastVioOmegaDegS,
-                    exposureNs = expNs,
-                    focalPx = wideFocalPxForWidth(img.width),
-                    sceneDepthM = targetDistM,
-                )
-                val settled = camera.focusSettled
-                // Keep 3-ring Dome HUD & telemetry live on every frame.
-                active.dome.updateFromPose(pose, recordShot = false, focusDiopters = focusD)
-                val telem = buildString {
-                    if (camera.splatPhotometryLocked && expNs > 0L) {
-                        val denom = (1_000_000_000.0 / expNs).toInt().coerceAtLeast(1)
-                        append("1/${denom}s ISO$isoNow")
-                    } else if (!settled) {
-                        append("AF settling…")
-                    } else {
-                        append(if (lucky) "60Hz" else "HD")
-                    }
-                    if (smearPx.isFinite()) {
-                        append(String.format(Locale.US, " · %.1fpx", smearPx))
-                    }
-                    if (active.rejectedBlurryCount > 0) {
-                        append(" · -${active.rejectedBlurryCount}blur")
-                    }
-                }
-                active.dome.setTelemetry(telem)
-                if (!isFusionPass1 && active === splatSession) {
-                    b.overlay.splatDomeGuide = active.dome.snapshot()
-                } else if (b.overlay.splatDomeGuide != null && splatSession == null) {
-                    b.overlay.splatDomeGuide = null
-                }
-
-                if (lucky) {
-                    if (!splatLuckyBurst.armed) {
-                        val shouldFire = active.shouldAutoCapture(
-                            nowMs = nowMs,
-                            pose = pose,
-                            minRotDeg = spacingDeg,
-                            speedMS = processor.lastVioSpeedMS,
-                            omegaDegS = processor.lastVioOmegaDegS,
-                            focusSettled = settled,
-                            pixelSmearPx = smearPx,
-                            targetDistM = targetDistM,
-                            dedupAllPoses = true,
-                        )
-                        if (shouldFire) {
-                            splatLuckyBurst.arm(nowMs, manual = false)
-                        }
-                    }
-                    if (splatLuckyBurst.armed) {
-                        val wasArmed = true
-                        val winner = splatLuckyBurst.offerImage(
-                            nowMs = nowMs,
-                            img = img,
-                            pose16 = pose16,
-                            omegaCam = omegaCam,
-                            focusDiopters = focusD,
-                            exposureNs = expNs,
-                            iso = isoNow,
-                            rollingShutterSkewNs = skewNs,
-                            aeLocked = camera.splatPhotometryLocked,
-                            pixelSmearPx = smearPx,
-                            focusSettled = settled,
-                        )
-                        if (winner != null) {
-                            encodeAndRecordLuckyFrame(active, winner)
-                        } else if (wasArmed && !splatLuckyBurst.armed) {
-                            // Burst expired without a settled/low-smear frame — release in-flight lock so next clean frame retries.
-                            active.onStillFailed()
-                        }
-                    }
-                } else {
-                    val shouldFire = active.shouldAutoCapture(
-                        nowMs = nowMs,
-                        pose = pose,
-                        minRotDeg = spacingDeg,
-                        speedMS = processor.lastVioSpeedMS,
-                        omegaDegS = processor.lastVioOmegaDegS,
-                        focusSettled = settled,
-                        pixelSmearPx = smearPx,
-                        targetDistM = targetDistM,
-                        dedupAllPoses = true,
-                    )
-                    if (shouldFire) {
-                        camera.captureStill()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun encodeAndRecordLuckyFrame(session: SplatCaptureSession, frame: SplatLuckyBurst.SelectedFrame) {
-        runCatching {
-            splatLuckyExecutor.execute {
-                if (session !== splatSession && session !== fusionStillSession && session !== preScanPhotoSession) return@execute
-                if (session.sessionDir.absolutePath in discardedSessionDirs) return@execute
-                try {
-                    val jpeg = SplatLuckyFrameSelector.encodeNv21ToJpeg(frame.nv21, frame.width, frame.height, quality = 95)
-                    val physId = stereoRig?.widePhysicalId ?: info?.id
-                    val still = Still(
-                        jpeg = jpeg,
-                        timestampNs = frame.timestampNs,
-                        width = frame.width,
-                        height = frame.height,
-                        rollingShutterSkewNs = frame.rollingShutterSkewNs,
-                        cameraIndex = 0,
-                        physicalId = physId,
-                        rigGroup = -1,
-                        exposureNs = frame.exposureNs,
-                        iso = frame.iso,
-                        focusDiopters = frame.focusDiopters,
-                        sharpness = frame.sharpness,
-                        pixelSmearPx = frame.pixelSmearPx,
-                        aeLocked = frame.aeLocked,
-                        captureSource = "lucky_yuv",
-                    )
-                    recordSplatOrFusionStill(
-                        activeStill = session,
-                        rawStill = still,
-                        overridePose16 = frame.pose16,
-                        overrideOmega = frame.omegaCam,
-                        isManual = frame.isManual,
-                    )
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Lucky-frame JPEG encode failed", t)
-                    session.onStillFailed()
-                }
-            }
-        }.onFailure {
-            session.onStillFailed()
-        }
-    }
-
-    private fun triggerManualSplatSnap(session: SplatCaptureSession) {
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (!session.markManualTrigger(nowMs)) return
-        if (useLuckyFrameForSplat(info)) {
-            if (!splatLuckyBurst.arm(nowMs, manual = true)) {
-                session.onStillFailed()
-            }
-        } else {
-            splatPendingManualStill.set(true)
-            camera.captureStill()
-        }
-    }
-
-    private fun snapSplatPhoto() {
-        val s = splatSession ?: return
-        triggerManualSplatSnap(s)
-    }
-
-    private fun finishSplatScan() {
-        val s = splatSession ?: return
-        splatSession = null
-        clearActiveSplatCapturePipeline()
-        processor.stereoAccumulateSeedCloud = false
-        setFusionPreviewVisible(false)
-        syncMinimapPreview()
-        camera.setStills(emptyList())
-
-        val camId = info?.id ?: "0"
-        val stNow = settings ?: AppSettings.load(this)
-        val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
-        val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
-        val allowVioLoopPolish = (!::tagTracker.isInitialized || tagTracker.mode == TagTracker.Mode.OFF) &&
-            stNow.vioLoopClosure
-        val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
-        val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
-        val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
-        val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
-        val vioTrace = if (allowVioLoopPolish) vio?.exportLoopTraceBytes() else null
-        val vioLoops = if (allowVioLoopPolish) (vio?.loopClosureCount ?: 0) else 0
-        val vioAnchors = if (allowVioLoopPolish) (vio?.loopAnchorCount ?: 0) else 0
-        val globalBaSnap = if (allowVioLoopPolish) (vio?.snapshotGlobalVisualBa() ?: 0L) else 0L
-        val hasSeedCloud = stereoDepth.seedCloudSize() > 0
-        val rigBaselineMm = stereoRig?.baselineMm
-        val savedFilesDir = filesDir
-        val focusModelSnap = processor.focusIntrinsicsModel
-
-        // Standalone Splat-Only scan is finished — tear down VIO immediately to free NPU/CPU/IMU resources.
-        stopVioAfterFinishedScan()
-
-        lastCaptureKind = Step.SPLAT
-        exporting = s.sessionDir
-        doneProcessingActive = true
-        doneProcessingFailed = false
-        doneHapticFiredForDir = null
-        splatFinishedDir = null
-        splatFinishedCount = s.savedCount
-        splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
-        freezeViewfinderForBackgroundWork(s.sessionDir)
-        copyNote = if (allowVioLoopPolish && globalBaSnap != 0L) {
-            "Running RaCo-C 6-DoF Global BA & saving Splat session…"
-        } else if (allowVioLoopPolish && vioLoops > 0) {
-            "Applying $vioLoops VIO LightGlue loop closure(s) & saving Splat session…"
-        } else {
-            "Saving Splat session (${s.savedCount} photos)…"
-        }
-        wizard.finished()
-        renderWizard()
-
-        // Move heavy disk/PLY/manifest I/O and VIO loop-closure polishing off the Main UI thread (P1-03).
-        Thread(
-            {
-                try {
-                    val seedPts = if (hasSeedCloud) {
-                        runCatching { stereoDepth.exportSeedCloudPly(File(s.sessionDir, "stereo_init.ply")) }.getOrDefault(0)
-                    } else 0
-                    val liveIntr = runCatching {
-                        val f = File(savedFilesDir, "live_intrinsics.json")
-                        if (f.isFile) f.readText() else null
-                    }.getOrNull()
-                    runCatching {
-                        val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
-                        if (fcFile.isFile) fcFile.copyTo(File(s.sessionDir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
-                    }
-                    val camSpecs = buildSplatCameraSpecs(s, liveIntr)
-                    runCatching {
-                        s.writeManifest(
-                            camId,
-                            liveIntr,
-                            markerSizeMm = activeMarkerMm,
-                            trackingMode = activeTrackMode,
-                            cameras = camSpecs,
-                            focusModel = focusModelSnap,
-                        )
-                    }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
-
-                    val globalBaRes = if (globalBaSnap != 0L) {
-                        VioRunner.solveGlobalVisualBaSnapshot(
-                            globalBaSnap,
-                            outBaPointsPlyPath = File(s.sessionDir, "ba_object_points.ply").absolutePath,
-                        )
-                    } else null
-                    val vioPolish = if (allowVioLoopPolish) {
-                        runCatching {
-                            VioLoopTrajectoryPolisher.polishSession(
-                                s.sessionDir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                                wideToVioTdShiftSec = wideToVioTdShiftSec,
-                                packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                                globalBaSummary = globalBaRes?.summary,
-                                globalBaJson = globalBaRes?.jsonReport,
-                            )
-                        }.getOrNull()
-                    } else null
-
-                    val finalCount = s.savedCount
-                    val finalResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
-                    val stereoSummary = buildString {
-                        if (s.secondarySavedCount > 0 && rigBaselineMm != null) {
-                            append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
-                                Locale.US, rigBaselineMm,
-                            ))
-                        }
-                        val domeCov = s.dome.coveredCount()
-                        if (domeCov > 0) append(" · Dome $domeCov/${SplatDomeTracker.TOTAL_CELLS}")
-                        if (s.rejectedBlurryCount > 0) append(" · ${s.rejectedBlurryCount} blurry skipped")
-                        if (s.stereoMaskCount > 0) append(" · ${s.stereoMaskCount} instant stereo masks")
-                        if (seedPts > 0) append(" · ${seedPts} metric seed pts")
-                        if (vioPolish != null) append("\n${vioPolish.summary()}")
-                    }
-                    val finalNote = "Saved $finalCount high-res photos ($finalResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
-                        "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
-
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
-                            doneProcessingActive = false
-                            doneProcessingFailed = false
-                            splatFinishedDir = s.sessionDir
-                            splatFinishedCount = finalCount
-                            splatFinishedResolution = finalResolution
-                            copyNote = finalNote
-                            renderWizard()
-                        }
-                        resumeViewfinderAfterBackgroundWork(s.sessionDir)
-                    }
-                } catch (t: Throwable) {
-                    Log.e(TAG, "finishSplatScan background failure", t)
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
-                            doneProcessingActive = false
-                            doneProcessingFailed = true
-                            splatFinishedDir = s.sessionDir
-                            copyNote = "Splat save failed: ${t.message ?: t.javaClass.simpleName}"
-                            renderWizard()
-                        }
-                        resumeViewfinderAfterBackgroundWork(s.sessionDir)
-                    }
-                }
-            },
-            "es-splat-finish",
-        ).start()
-    }
-
-    /** Builds multi-camera manifest metadata (Wide + Ultrawide with factory baseline) for Parallax rig import. */
-    private fun buildSplatCameraSpecs(
-        session: SplatCaptureSession,
-        liveIntrJson: String?,
-    ): List<SplatCaptureSession.CameraSpec> {
-        val rig = stereoRig
-        val wideSpec = run {
-            val liveObj = liveIntrJson?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val lw = liveObj?.optInt("width", 0) ?: 0
-            val lh = liveObj?.optInt("height", 0) ?: 0
-            val lfx = liveObj?.optDouble("fx", 0.0) ?: 0.0
-            val lfy = liveObj?.optDouble("fy", 0.0) ?: 0.0
-            if (lw > 0 && lh > 0 && lfx > 0.0 && lfy > 0.0) {
-                val da = liveObj?.optJSONArray("dist")
-                val dist = DoubleArray(5) { idx -> da?.optDouble(idx, 0.0) ?: 0.0 }
-                SplatCaptureSession.CameraSpec(
-                    index = 0,
-                    label = rig?.let { "Wide (${it.widePhysicalId})" } ?: "Wide",
-                    cameraId = rig?.logicalCameraId ?: (info?.id ?: "0"),
-                    physicalId = rig?.widePhysicalId,
-                    width = lw, height = lh,
-                    fx = lfx, fy = lfy,
-                    cx = liveObj!!.optDouble("cx", lw * 0.5),
-                    cy = liveObj.optDouble("cy", lh * 0.5),
-                    dist = dist,
-                    calibrated = liveObj.optBoolean("calibrated", true),
-                    lensPosition = rig?.wideLensPosRef,
-                )
-            } else {
-                val g = rig?.wideInfo?.guess ?: return emptyList()
-                SplatCaptureSession.CameraSpec(
-                    index = 0,
-                    label = "Wide (${rig.widePhysicalId})",
-                    cameraId = rig.logicalCameraId,
-                    physicalId = rig.widePhysicalId,
-                    width = g.width.roundToInt(), height = g.height.roundToInt(),
-                    fx = g.fx, fy = g.fy, cx = g.cx, cy = g.cy,
-                    dist = g.dist,
-                    calibrated = true,
-                    lensPosition = rig.wideLensPosRef,
-                )
-            }
-        }
-        // Always include cam0 even in single-camera / Lucky 60 Hz mode so per-image focus-breathing
-        // fx/fy/cx/cy from wide_focus_curve.json are written into splat_session.json.
-        if (rig == null || session.secondarySavedCount <= 0) return listOf(wideSpec)
-        val uwG = rig.uwInfo.guess ?: return listOf(wideSpec)
-        val uwSpec = SplatCaptureSession.CameraSpec(
-            index = 1,
-            label = "Ultrawide (${rig.uwPhysicalId})",
-            cameraId = rig.logicalCameraId,
-            physicalId = rig.uwPhysicalId,
-            width = uwG.width.roundToInt(), height = uwG.height.roundToInt(),
-            fx = uwG.fx, fy = uwG.fy, cx = uwG.cx, cy = uwG.cy,
-            dist = uwG.dist,
-            calibrated = true,
-            lensPosition = rig.uwLensPosRef,
-        )
-        return listOf(wideSpec, uwSpec)
-    }
-
-    private fun discardSplatScan() {
-        val s = splatSession ?: return
-        AlertDialog.Builder(this)
-            .setTitle(R.string.discard_title)
-            .setMessage("Delete ${s.savedCount} captured high-res Splat photos?")
-            .setPositiveButton(R.string.act_discard) { _, _ ->
-                val dirToDelete = s.sessionDir
-                discardedSessionDirs.add(dirToDelete.absolutePath)
-                s.paused = true
-                s.onStillFailed()
-                splatSession = null
-                clearActiveSplatCapturePipeline()
-                setFusionPreviewVisible(false)
-                camera.setStills(emptyList())
-                Thread({
-                    synchronized(stillWriteLock) {
-                        dirToDelete.deleteRecursively()
-                    }
-                    discardedSessionDirs.remove(dirToDelete.absolutePath)
-                }, "es-splat-discard").start()
-                renderWizard()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun exportSplatSessionToPc(dir: File) {
-        copyNote = "Copying high-res photos to Download/EasyScanner/${dir.name}…"
-        renderWizard()
-        Thread {
-            val res = runCatching { SessionExport.copyToDownloads(this, dir) }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                res.onSuccess { c ->
-                    copyNote = "Exported ${c.files} files to Download/${c.relativeDir}/.\n" +
-                        "Connect over USB to import splat_photos/ into Postshot, COLMAP, Brush, Nerfstudio, or RealityCapture."
-                    Toast.makeText(this, "Saved to Download/${c.relativeDir}", Toast.LENGTH_LONG).show()
-                }.onFailure { err ->
-                    copyNote = "Export to Download failed (${err.message}). Photos stay in ${dir.absolutePath}."
-                    Toast.makeText(this, copyNote, Toast.LENGTH_LONG).show()
-                }
-                renderWizard()
-            }
-        }.start()
-    }
-
-    private fun saveAndShareStl(stlPath: String) = Thread {
-        val file = File(stlPath)
-        if (!file.isFile || file.length() <= 0L) {
-            runOnUiThread {
-                Toast.makeText(this, "STL file not found", Toast.LENGTH_LONG).show()
-            }
-            return@Thread
-        }
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, file.name)
-            put(MediaStore.Downloads.MIME_TYPE, "model/stl")
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + SessionExport.DOWNLOADS_DIR)
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        var uri: Uri? = null
-        try {
-            uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("MediaStore refused the entry")
-            contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) {
-            Log.w(TAG, "copy STL to Downloads failed", e)
-            uri?.let { contentResolver.delete(it, null, null) }
-            uri = null
-        }
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            if (uri == null) {
-                Toast.makeText(this, getString(R.string.scan_copy_failed), Toast.LENGTH_LONG).show()
-                return@runOnUiThread
-            }
-            Toast.makeText(this, getString(R.string.scan_saved, "${SessionExport.DOWNLOADS_DIR}/${file.name}"), Toast.LENGTH_LONG).show()
-            val send = Intent(Intent.ACTION_SEND)
-                .setType("model/stl")
-                .putExtra(Intent.EXTRA_STREAM, uri)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivity(Intent.createChooser(send, "Share STL Mesh"))
-        }
-    }.start()
-
-    private fun openCloudView(splatName: String) {
-        val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.LaserCloudViewerActivity")
-            .putExtra("file", splatName)
-        runCatching { startActivity(intent) }.onFailure { e ->
-            Toast.makeText(this, "Could not open CloudView: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun discardScan() {
-        AlertDialog.Builder(this)
-            .setTitle(R.string.discard_title)
-            .setMessage(R.string.discard_body)
-            .setPositiveButton(R.string.act_discard) { _, _ ->
-                val dir = photoDir
-                Log.i(TAG, "discardScan: discarding ${dir?.name}")
-                val fs = fusionStillSession
-                if (fs != null) {
-                    discardedSessionDirs.add(fs.sessionDir.absolutePath)
-                    fs.paused = true
-                    fs.onStillFailed()
-                }
-                val af = activeFusionPhotos
-                activeFusionPhotos = null
-                if (af != null) {
-                    discardedSessionDirs.add(af.sessionDir.absolutePath)
-                    af.paused = true
-                    af.onStillFailed()
-                }
-                clearPreScanPhotos(deleteFiles = true)
-                // cleared first, so closing the session writes no cloud just to delete it
-                processor.command(Cmd.CLOUD_CLEAR)
-                val recFlushed = endPhotos()
-                if (!processor.targetTracker.isLocked) {
-                    // Discarding a scan clears its keyframes so the next scan starts clean.
-                    preScanVioActive = false
-                    processor.preScanVioActive = false
-                    vio?.resetLoopMap()
-                    processor.vioMemoryOverlay.clear()
-                    syncVioPointsAndPreScanUi()
-                    Log.i(TAG, "discardScan: cleared VIO loop & point memory for fresh pre-scan")
-                }
-                processor.command(Cmd.PHOTOS_STOP) {
-                    dir?.let {
-                        Thread({
-                            recFlushed?.let { l -> runCatching { l.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
-                            synchronized(stillWriteLock) {
-                                it.deleteRecursively()
-                                af?.sessionDir?.deleteRecursively()
-                            }
-                            if (fs != null) discardedSessionDirs.remove(fs.sessionDir.absolutePath)
-                            if (af != null) discardedSessionDirs.remove(af.sessionDir.absolutePath)
-                        }, "es-scan-discard").start()
-                    }
-                }
-                renderWizard()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
-    }
-
-    private fun newScan() {
-        processor.command(Cmd.CLOUD_CLEAR)
-        copied = null
-        exporting = null
-        doneProcessingActive = false
-        doneProcessingFailed = false
-        doneHapticFiredForDir = null
-        donePrimaryAction = null
-        doneSecActions.fill(null)
-        laserOnlyExportResult = null
-        fusionReadyDir = null
-        splatFinishedDir = null
-        wizard.newScan(currentReadiness(), returnTo = lastCaptureKind)
-        resumeViewfinderAfterBackgroundWork()
-        syncSplatCameraMode()
-        renderWizard()
-    }
-
-    private fun exportSession(dir: File, extraNote: String = "") = Thread {
-        val res = runCatching { SessionExport.copyToDownloads(this, dir) }
-        runOnUiThread {
-            // a later Finish owns the Saved step now
-            if (!isFinishing && !isDestroyed && exporting == dir) {
-                doneProcessingActive = false
-                doneProcessingFailed = res.isFailure
-                copied = res.getOrNull()
-                copyNote = res.fold(
-                    { savedText(it) + extraNote },
-                    // the core leaves no session behind when nothing was captured
-                    { if (dir.exists()) getString(R.string.done_failed, it.message, dir.absolutePath) + extraNote else getString(R.string.done_empty) },
-                )
-                renderWizard()
-            }
-            resumeViewfinderAfterBackgroundWork(dir)
-        }
-    }.start()
-
-    private fun savedText(c: SessionExport.Copied): String {
-        val parts = listOfNotNull(
-            SessionExport.SCAN_PLY.takeIf { it in c.names },
-            "laser.ply".takeIf { it in c.names },
-            if (c.photos > 0) resources.getQuantityString(R.plurals.photos, c.photos, c.photos) else null,
-            "session.json".takeIf { it in c.names },
-        )
-        return getString(R.string.done_body, c.relativeDir, parts.joinToString(", "), c.files)
-    }
-
-    /** The core closed the session mid-scan; its files go to Download now, with a note. */
-    private fun exportClosed(dir: File, waitLatch: java.util.concurrent.CountDownLatch? = null) = Thread {
-        waitLatch?.let { runCatching { it.await(8, java.util.concurrent.TimeUnit.SECONDS) } }
-        if (!dir.exists()) return@Thread
-        val res = runCatching { SessionExport.copyToDownloads(this, dir) }
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            val why = messages.optString("photos", "")
-            val note = res.fold({ getString(R.string.closed_saved, it.relativeDir) }, { getString(R.string.closed_kept, dir.name) })
-            Toast.makeText(this, if (why.isEmpty()) note else "$note\n$why", Toast.LENGTH_LONG).show()
-        }
-    }.start()
-
-    /** Sessions that never reached Download (the app was killed, or a scan from before): copy them on a yes. */
-    private fun offerPending() {
-        if (pendingOffered) return
-        pendingOffered = true
-        val root = File(getExternalFilesDir(null), "sessions")
-        val open = photoDir
-        Thread {
-            val pending = SessionExport.pending(root, open)
-            if (pending.isEmpty()) return@Thread
-            val latest = pending.last()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                AlertDialog.Builder(this)
-                    .setTitle(R.string.pending_title)
-                    .setMessage(getString(R.string.pending_body, pending.size, latest.name, SessionExport.photoCount(latest)))
-                    .setPositiveButton(R.string.act_save_now) { _, _ -> copyPending(pending) }
-                    .setNegativeButton(R.string.act_later, null)
-                    .show()
-            }
-        }.start()
-    }
-
-    private fun copyPending(dirs: List<File>) = Thread {
-        val ok = dirs.count { runCatching { SessionExport.copyToDownloads(this, it) }.onFailure { e -> Log.w(TAG, "copy ${it.name}", e) }.isSuccess }
-        runOnUiThread { Toast.makeText(this, getString(R.string.pending_saved, ok), Toast.LENGTH_LONG).show() }
-    }.start()
-
-    private fun sharePly(uri: Uri) {
-        val send = Intent(Intent.ACTION_SEND)
-            .setType(PLY_MIME)
-            .putExtra(Intent.EXTRA_STREAM, uri)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivity(Intent.createChooser(send, getString(R.string.share_scan)))
-    }
-
-    /** Hands the finished laser/fusion or high-res splat session to SplatProto for BA, MVS fusion, STL & 3DGS. */
-    private fun postProcessSession(dir: File, splatOnly: Boolean = false) {
-        val intent = Intent().setClassName(packageName, "com.tomppi.splatproto.PipelineActivity")
-            .putExtra("com.tomppi.splatproto.EASYSCAN_SESSION", dir.absolutePath)
-            .putExtra("com.tomppi.splatproto.SPLAT_ONLY", splatOnly)
-        val savedMarkerMm = readSessionMarkerMm(dir)
-        val markerMm = when {
-            savedMarkerMm > 0.0 -> savedMarkerMm.roundToInt()
-            ::tagTracker.isInitialized && tagTracker.enabled -> tagTracker.tagSizeMm.roundToInt()
-            else -> 0
-        }
-        if (markerMm > 0) {
-            intent.putExtra("com.tomppi.splatproto.MARKER_SIZE_MM", markerMm)
-        }
-        runCatching { startActivity(intent) }.onFailure { e ->
-            Toast.makeText(this, "Post-process unavailable: ${e.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun readSessionMarkerMm(dir: File): Double {
-        for (name in listOf("splat_session.json", "meta.json")) {
-            val f = File(dir, name)
-            if (!f.isFile) continue
-            val v = runCatching { JSONObject(f.readText()).optDouble("marker_size_mm", 0.0) }.getOrDefault(0.0)
-            if (v.isFinite() && v > 0.0) return v
-        }
-        return 0.0
-    }
-
-    private fun tagStatusSummary(): String {
-        val snap = tagTracker.latest
-        val sizeStr = String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)
-        if (tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS) {
-            val vioReady = vio?.initialized == true
-            if (!vioReady) {
-                val seen = snap?.visibleTags ?: 0
-                val vioState = if (vio?.tracking == true) "VIO init" else "VIO paused"
-                return if (seen > 0) "VIO+Tags · $vioState · $seen tags seen" else "VIO+Tags · $vioState"
-            }
-            return when {
-                snap == null -> "VIO+Tags · SuperVINS active"
-                snap.isHybridLocked -> {
-                    val lens = if (snap.isUltrawide) " UW" else ""
-                    String.format(
-                        Locale.US,
-                        "VIO+Tags locked%s · %d vis / %d map · %.2f px",
-                        lens, snap.visibleTags, snap.totalMappedTags, snap.reprojRmsPx,
-                    )
-                }
-                snap.totalMappedTags > 0 ->
-                    "VIO+Tags bridging · ${snap.visibleTags} vis / ${snap.totalMappedTags} map"
-                snap.visibleTags > 0 ->
-                    "VIO+Tags · ${snap.visibleTags} tags seeding"
-                else -> "VIO+Tags · SuperVINS active (0 tags)"
-            }
-        }
-        return when {
-            snap == null || snap.visibleTags == 0 ->
-                "Tags ($sizeStr mm): aim at stickers"
-            snap.poseValid -> {
-                val lens = if (snap.isUltrawide) " UW" else ""
-                String.format(
-                    Locale.US,
-                    "Tags locked%s · %d vis / %d map · %.2f px",
-                    lens, snap.visibleTags, snap.totalMappedTags, snap.reprojRmsPx,
-                )
-            }
-            else -> "Tags: ${snap.visibleTags} seen · locking…"
-        }
-    }
-
-    /** Sleek obsidian bottom sheet for SuperVINS VIO, Handheld VIO + 12 mm Tags, Turntable Tags Only, & A4 PDF printing. */
-    private fun showTagModeDialog() {
-        val sizeStr = String.format(Locale.US, "%.0f", tagTracker.tagSizeMm)
-        val cur = tagTracker.mode
-        val loopClosureOn = settings?.laserLoopClosure ?: AppSettings.load(this).laserLoopClosure
-
-        val dp = resources.displayMetrics.density
-        fun px(v: Float) = (v * dp).toInt()
-        fun rounded(fill: Int, stroke: Int = 0, r: Float = 13f, sw: Float = 1f) =
-            android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = r * dp
-                setColor(fill)
-                if (stroke != 0) setStroke((sw * dp).toInt().coerceAtLeast(1), stroke)
-            }
-
-        val dlg = com.google.android.material.bottomsheet.BottomSheetDialog(this)
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadii = floatArrayOf(24f * dp, 24f * dp, 24f * dp, 24f * dp, 0f, 0f, 0f, 0f)
-                setColor(0xFF11151F.toInt())
-                setStroke(px(1f).coerceAtLeast(1), 0x26FFFFFF)
-            }
-            setPadding(px(16f), px(10f), px(16f), px(20f))
-        }
-        sheet.addView(View(this).apply {
-            background = rounded(0x40FFFFFF, r = 99f)
-            layoutParams = LinearLayout.LayoutParams(px(36f), px(4f)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = px(10f)
-            }
-        })
-        val hdr = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = px(12f)
-            }
-        }
-        hdr.addView(TextView(this).apply {
-            text = "Tracking & $sizeStr mm Tags"
-            textSize = 16.5f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        hdr.addView(TextView(this).apply {
-            text = "Close"
-            textSize = 12f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(0xFF94A3B8.toInt())
-            background = rounded(0x18FFFFFF, r = 999f)
-            setPadding(px(12f), px(5f), px(12f), px(5f))
-            setOnClickListener { dlg.dismiss() }
-        })
-        sheet.addView(hdr)
-
-        fun addModeCard(title: String, sub: String, selected: Boolean, onClick: () -> Unit) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = rounded(
-                    if (selected) 0xFF1A2238.toInt() else 0xFF161B27.toInt(),
-                    if (selected) 0xFF6366F1.toInt() else 0x1AFFFFFF,
-                    r = 13f,
-                    sw = if (selected) 1.3f else 1f,
-                )
-                setPadding(px(14f), px(12f), px(14f), px(12f))
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = px(8f)
-                }
-                setOnClickListener {
-                    dlg.dismiss()
-                    onClick()
-                }
-            }
-            val tc = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            tc.addView(TextView(this).apply {
-                text = title
-                textSize = 14f
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(Color.WHITE)
-            })
-            tc.addView(TextView(this).apply {
-                text = sub
-                textSize = 11.5f
-                setTextColor(0xFF94A3B8.toInt())
-            })
-            card.addView(tc)
-            if (selected) {
-                card.addView(TextView(this).apply {
-                    text = "✓"
-                    textSize = 15f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setTextColor(0xFF818CF8.toInt())
-                })
-            }
-            sheet.addView(card)
-        }
-
-        addModeCard("SuperVINS VIO", "Marker-free visual-inertial tracking (recommended)", cur == TagTracker.Mode.OFF) {
-            if (cur != TagTracker.Mode.OFF && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
-                cancelPendingAutoBox(updateUi = false)
-            }
-            tagTracker.mode = TagTracker.Mode.OFF
-            processor.preferTagPose = false
-            AppSettings.saveTagMode(this, TagTracker.Mode.OFF)
-            syncVioLoopClosureForTagMode()
-            if (livePoseMode == LiveMeshController.PoseMode.TAGS || livePoseMode == LiveMeshController.PoseMode.VIO_TAGS) {
-                livePoseMode = LiveMeshController.PoseMode.VIO
-                liveMesh.setPoseMode(livePoseMode)
-                updateLiveMeshButtons()
-            }
-            updateScanBoxBar()
-            renderWizard()
-            status("Pose source: SuperVINS VIO")
-        }
-
-        addModeCard("VIO + $sizeStr mm Tags", "Handheld — fuse printed stickers with VIO for shiny parts", cur == TagTracker.Mode.VIO_PLUS_TAGS) {
-            if (cur != TagTracker.Mode.VIO_PLUS_TAGS && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
-                cancelPendingAutoBox(updateUi = false)
-            }
-            tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
-            processor.preferTagPose = false
-            AppSettings.saveTagMode(this, TagTracker.Mode.VIO_PLUS_TAGS)
-            syncVioLoopClosureForTagMode()
-            livePoseMode = LiveMeshController.PoseMode.VIO_TAGS
-            liveMesh.setPoseMode(livePoseMode)
-            updateLiveMeshButtons()
-            if (vio?.tracking != true) toggleVioTracking()
-            updateScanBoxBar()
-            renderWizard()
-            status("Pose source: Handheld VIO + $sizeStr mm Tags")
-        }
-
-        addModeCard("$sizeStr mm Tags Only (Turntable)", "Disable IMU — track solely from 3D sticker constellation", cur == TagTracker.Mode.TAGS_ONLY) {
-            if (cur != TagTracker.Mode.TAGS_ONLY && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
-                cancelPendingAutoBox(updateUi = false)
-            }
-            preScanVioActive = false
-            processor.preScanVioActive = false
-            tagTracker.mode = TagTracker.Mode.TAGS_ONLY
-            processor.preferTagPose = true
-            AppSettings.saveTagMode(this, TagTracker.Mode.TAGS_ONLY)
-            syncVioLoopClosureForTagMode()
-            livePoseMode = LiveMeshController.PoseMode.TAGS
-            liveMesh.setPoseMode(livePoseMode)
-            updateLiveMeshButtons()
-            syncVioPointsAndPreScanUi()
-            updateScanBoxBar()
-            renderWizard()
-            status("Pose source: $sizeStr mm Tags Only (Turntable)")
-        }
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = px(6f)
-            }
-        }
-        fun miniBtn(label: String, textCol: Int = 0xFF93C5FD.toInt(), onClick: () -> Unit): TextView = TextView(this).apply {
-            text = label
-            textSize = 12f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(textCol)
-            gravity = Gravity.CENTER
-            background = rounded(0x16FFFFFF, 0x22FFFFFF, r = 10f)
-            setPadding(px(10f), px(10f), px(10f), px(10f))
-            setOnClickListener {
-                dlg.dismiss()
-                onClick()
-            }
-        }
-        actionRow.addView(miniBtn("Print $sizeStr mm PDF") {
-            TagSheetExporter.saveAndShareA4Pdf(this, tagTracker.tagSizeMm)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(6f) }
-        })
-        if (cur != TagTracker.Mode.TAGS_ONLY) {
-            actionRow.addView(miniBtn(if (vio?.tracking == true) "Stop VIO" else "Start VIO", 0xFFE2E8F0.toInt()) {
-                toggleVioTracking()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-        } else {
-            actionRow.addView(miniBtn("Reset Tag Map", 0xFFFDA4AF.toInt()) {
-                tagTracker.reset()
-                status("3D tag constellation map reset")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
-        }
-        sheet.addView(actionRow)
-
-        if (cur != TagTracker.Mode.OFF && cur != TagTracker.Mode.TAGS_ONLY) {
-            sheet.addView(miniBtn("Reset 3D Tag Map", 0xFFFDA4AF.toInt()) {
-                tagTracker.reset()
-                status("3D tag constellation map reset")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = px(8f)
-                }
-            })
-        }
-
-        // Subtle footer toggle for experimental laser-strip ICP
-        val icpRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(4f), px(10f), px(2f), px(2f))
-        }
-        icpRow.addView(TextView(this).apply {
-            text = "Offline laser-strip ICP (experimental)"
-            textSize = 12f
-            setTextColor(0xFF94A3B8.toInt())
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        icpRow.addView(com.google.android.material.materialswitch.MaterialSwitch(this).apply {
-            isChecked = loopClosureOn
-            setOnCheckedChangeListener { _, next ->
-                AppSettings.saveLaserLoopClosure(this@MainActivity, next)
-                settings = AppSettings.load(this@MainActivity)
-                syncTrackRoiQuotaToPipeline()
-                status("Offline laser-strip ICP: ${if (next) "ON" else "OFF"}")
-            }
-        })
-        sheet.addView(icpRow)
-
-        dlg.setContentView(sheet)
-        dlg.show()
-        (sheet.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
-    }
-
-    // ── export and photo sessions ────────────────────────────────────────────
-
-    /**
-     * Copy an exported scan to Download/EasyScanner (our own MediaStore entry needs no
-     * storage permission) and offer it to other apps; the original stays in the app's files.
-     */
-    private fun shareScan(file: File) = Thread {
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, file.name)
-            put(MediaStore.Downloads.MIME_TYPE, PLY_MIME)
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + SessionExport.DOWNLOADS_DIR)
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        var uri: Uri? = null
-        try {
-            uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("MediaStore refused the entry")
-            contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) {
-            Log.w(TAG, "copy to Downloads failed", e)
-            uri?.let { contentResolver.delete(it, null, null) }
-            uri = null
-        }
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            if (uri == null) {
-                Toast.makeText(this, getString(R.string.scan_copy_failed), Toast.LENGTH_LONG).show()
-                return@runOnUiThread
-            }
-            Toast.makeText(this, getString(R.string.scan_saved, "${SessionExport.DOWNLOADS_DIR}/${file.name}"), Toast.LENGTH_LONG).show()
-            sharePly(uri)
-        }
-    }.start()
-
-    /**
-     * Open a photo session (orbiter-native's layout) under the app's files and,
-     * with [photos], add the still stream to the camera; without, the session
-     * only keeps the scan. [fresh]: a new scan (see `engine.rs` PhotosStartArg);
-     * [onOpen] runs once the core has opened it.
-     */
-    private fun startPhotos(
-        photos: Boolean = true,
-        fresh: Boolean = false,
-        imageEveryN: Int = 3,
-        metaKind: String? = null,
-        onOpen: () -> Unit = {},
-    ) {
-        cancelPendingAutoBox(updateUi = false)
-        val inf = info ?: return
-        if (photos && inf.stillSizes.isEmpty()) {
-            onError(getString(R.string.photos_unavailable))
-            return
-        }
-        val now = Date()
-        val id = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
-        val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-            .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(now)
-        val root = File(getExternalFilesDir(null), "sessions")
-        // the core refuses an existing directory: a second start within the same second gets a suffix
-        val dir = generateSequence(1) { it + 1 }.map { File(root, if (it == 1) id else "$id-$it") }.first { !it.exists() }
-        photoDir = dir
-        scanOpening = true
-        val serial = ++photoSerial
-        if (photos) camera.setStills(inf.stillSizes)
-        val arg = JSONObject().put("dir", dir.absolutePath).put("session_id", dir.name)
-            .put("started_utc", utc).put("serial", serial).put("photos", photos).put("fresh", fresh)
-        Log.i(TAG, "startPhotos: opening ${dir.name} (serial=$serial photos=$photos fresh=$fresh metaKind=$metaKind)")
-        processor.command(Cmd.PHOTOS_START, arg.toString()) { msg ->
-            Log.i(TAG, "PHOTOS_START(serial=$serial, curSerial=$photoSerial, dir=${photoDir?.name}) -> $msg")
-            if (photoSerial == serial) scanOpening = false
-            renderStatus()
-            // engine.rs open_photos: anything else is a refusal
-            if (msg.startsWith("photos on")) {
-                if (photoSerial == serial && photoDir != null) {
-                    startHybridRecorder(dir, imageEveryN = imageEveryN, metaKind = metaKind)
-                    onOpen()
-                }
-            } else if (photoSerial == serial && photoDir != null) {
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                endPhotos()
-            }
-        }
-        renderButtons()
-    }
-
-    private fun stopPhotos() {
-        processor.command(Cmd.PHOTOS_STOP) { msg ->
-            renderStatus()
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        }
-        endPhotos()
-    }
-
-    /** Forget the session on this side and give the camera its still stream back. */
-    private fun endPhotos(): java.util.concurrent.CountDownLatch? {
-        Log.i(TAG, "endPhotos(dir=${photoDir?.name}, recActive=${processor.recordingActive}, scanOn=$scanOn)")
-        userPausedScan = false
-        rangePausedByApp = false
-        scanOpening = false
-        processor.recordingActive = false
-        syncGpuClockLock()
-        processor.stereoAccumulateSeedCloud = false
-        val recFlushed = stopHybridRecorder()
-        fusionStillSession = null
-        fusionPass = FusionPass.PHOTOS
-        if (splatSession == null) clearActiveSplatCapturePipeline()
-        setFusionPreviewVisible(false)
-        photoDir = null
-        camera.setStills(emptyList())
-        syncSplatCameraMode()
-        syncMinimapPreview()
-        renderButtons()
-        return recFlushed
-    }
-
-    /** Record the scanner's IMU, VIO and laser streams into the same session as its photographs. */
-    private fun startHybridRecorder(dir: File, imageEveryN: Int = 3, metaKind: String? = null) {
-        stopHybridRecorder()
-        val stNow = settings ?: AppSettings.load(this)
-        val kind = metaKind ?: if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan"
-        val activeMarkerMm = if (::tagTracker.isInitialized && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
-        val activeTrackMode = if (::tagTracker.isInitialized) tagTracker.mode.prefValue else "off"
-        val metaObj = JSONObject()
-            .put("kind", kind)
-            .put("recorded_by", "easyscanner")
-            .put("session", dir.name)
-            .put("tracking_mode", activeTrackMode)
-            .put("laser_color", stNow.laserColor)
-            .put("live_cnn", false)
-            .put("cnn_post_process", stNow.laserCnnPostProcess)
-        if (activeMarkerMm > 0.0) metaObj.put("marker_size_mm", activeMarkerMm)
-        if (processor.refFocusDiopters.isFinite() && processor.refFocusDiopters > 0.05f) {
-            metaObj.put("ref_focus_d", processor.refFocusDiopters.toDouble())
-        }
-        if (processor.wideFocalLengthMm.isFinite() && processor.wideFocalLengthMm > 1.0f) {
-            metaObj.put("focal_length_mm", processor.wideFocalLengthMm.toDouble())
-        }
-        val meta = metaObj.toString(2)
-        // Record full-resolution (up to 960x720) laser JPEGs whenever post-processing CNN is enabled.
-        val laserImgEveryN = if (stNow.laserCnnPostProcess) 1 else 0
-        val rec = TrackerRecorder(
-            this, meta, gateOnScan = false, recordFrames = true,
-            imageEveryN = imageEveryN, targetDir = dir, laserImgEveryN = laserImgEveryN,
-        )
-        runCatching {
-            rec.start()
-            hybridRecorder = rec
-            processor.trackerRecorder = rec
-            writeHybridManifest(dir, kind)
-            persistScanRoiAsync(dir)
-        }.onFailure { Log.w(TAG, "hybrid recorder start failed", it) }
-    }
-
-    /**
-     * Asynchronously saves the locked 3D scan box (`scan_box.json`) and visual-hull rough mesh
-     * (`rough_mesh.ply`) into a newly started Fusion, Laser-Only, or Splat session directory
-     * (Plug-in #3c) without blocking the UI thread.
-     */
-    private fun persistScanRoiAsync(dir: File) {
-        if (!processor.targetTracker.isLocked) return
-        val rm = processor.targetTracker.roughMesh
-        val anchor = processor.targetTracker.anchor ?: rm?.anchor
-        if (anchor == null && rm == null) return
-        Thread(
-            {
-                if (!dir.isDirectory) return@Thread
-                if (anchor != null) {
-                    runCatching {
-                        val json = anchor.toJson().toString(2)
-                        val tmp = File(dir, ".scan_box.json.tmp")
-                        tmp.writeText(json)
-                        val dst = File(dir, "scan_box.json")
-                        if (dir.isDirectory && !tmp.renameTo(dst)) {
-                            dst.writeText(json)
-                            tmp.delete()
-                        }
-                    }.onFailure { Log.w(TAG, "Failed to write scan_box.json", it) }
-                }
-                if (rm != null) {
-                    runCatching {
-                        val tmp = File(dir, ".rough_mesh.ply.tmp")
-                        val ok = RoughMeshBuilder.writeRoughMeshPly(rm, tmp)
-                        val dst = File(dir, "rough_mesh.ply")
-                        if (ok && dir.isDirectory) {
-                            if (!tmp.renameTo(dst)) {
-                                tmp.copyTo(dst, overwrite = true)
-                                tmp.delete()
-                            }
-                        } else {
-                            tmp.delete()
-                        }
-                    }.onFailure { Log.w(TAG, "Failed to write rough_mesh.ply", it) }
-                }
-            },
-            "es-roi-persist",
-        ).start()
-    }
-
-    /**
-     * Bind the already-existing streams of a hybrid session in one manifest
-     * (docs/UNIFIED_CAPTURE_SESSION.md). The photo session and the tracker
-     * recorder write the data; this file only names the frames, conventions,
-     * calibration provenance and the join rules, so a consumer never has to
-     * guess which pose frame or timestamp it is holding.
-     */
-    private fun writeHybridManifest(dir: File, kind: String = "hybrid_scan") {
-        try {
-            val now = Date()
-            val utc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-                .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(now)
-            val version = runCatching {
-                packageManager.getPackageInfo(packageName, 0).versionName
-            }.getOrNull() ?: "?"
-            val stNow = settings ?: AppSettings.load(this)
-            val chainName = when {
-                vio?.stereoSuperVinsRig != null || (stereoRig != null && stNow.stereoSuperVins) ->
-                    "kalibr_imucam_chain_stereo.yaml"
-                vio?.stereoVioCamera != null || (stereoRig != null && stNow.stereoUwVio) ->
-                    "kalibr_imucam_chain_uw.yaml"
-                else -> "kalibr_imucam_chain.yaml"
-            }
-            val chain = File(filesDir, "openvins-config/$chainName").takeIf { it.exists() }
-                ?: File(filesDir, "openvins-config/kalibr_imucam_chain.yaml")
-            val chainRel = "files/openvins-config/${chain.name}"
-            val profile = if (chain.exists()) {
-                "${chain.name}/${chain.length()}/${chain.lastModified()}"
-            } else ""
-
-            val isBoardSession = expert || captureBoard
-            val poseFrame = when {
-                isBoardSession -> "board"
-                ::tagTracker.isInitialized && tagTracker.mode == TagTracker.Mode.TAGS_ONLY -> "tags_only"
-                ::tagTracker.isInitialized && tagTracker.mode == TagTracker.Mode.VIO_PLUS_TAGS -> "vio_tags"
-                else -> "vio"
-            }
-            val isHdFusion = kind == "fusion_hd_scan"
-            val isLaserOnly = kind == "laser_only_scan"
-            val frameObj = when (poseFrame) {
-                "board" -> JSONObject()
-                    .put("name", "board")
-                    .put("origin", "board centre")
-                    .put("axes", "+x width, +y up printed face, +z out of printed face")
-                    .put("units", "mm")
-                "tags_only" -> JSONObject()
-                    .put("name", "tags_only")
-                    .put("origin", "anchor 12mm ArUco tag")
-                    .put("axes", "right-handed metres")
-                    .put("units", "m")
-                else -> JSONObject()
-                    .put("name", poseFrame)
-                    .put("origin", "SuperVINS VIO world origin")
-                    .put("axes", "gravity-aligned +Z up")
-                    .put("units", "m")
-            }
-            val keyframesDir = when {
-                isHdFusion -> "splat_photos"
-                isLaserOnly -> ""
-                else -> "photos"
-            }
-            val keyframesJsonl = when {
-                isHdFusion -> SplatCaptureSession.MANIFEST_NAME
-                isLaserOnly -> ""
-                else -> "photos.jsonl"
-            }
-            val keyframePoseConv = if (poseFrame == "board") "board->camera" else "world->camera"
-
-            val aw = analysisSize?.width ?: 640
-            val ah = analysisSize?.height ?: 480
-            val o = JSONObject()
-                .put("schema", "easyscanner.hybrid_session.v1")
-                .put("session_id", dir.name)
-                .put("kind", kind)
-                .put("created_utc", utc)
-                .put("app", JSONObject().put("easyscan", version).put("core", "native"))
-                .put("frame", frameObj)
-                .put("analysis", JSONObject()
-                    .put("frames", "frames.csv")
-                    .put("imu", "imu.csv")
-                    .put("corners", "corners.csv")
-                    .put("width", aw)
-                    .put("height", ah)
-                    .put("timebase", "sensor_boottime_ns")
-                    .put("board_pose_column", "pose16")
-                    .put("vio_pose_column", "vio_pose16")
-                    .put("board_pose_convention", "board->camera (camera_point = R * board_point + t)")
-                    .put("vio_pose_convention", "world->camera (row-major, metres)"))
-                .put("keyframes", JSONObject()
-                    .put("jsonl", keyframesJsonl)
-                    .put("dir", keyframesDir)
-                    .put("pose_frame", poseFrame)
-                    .put("pose_convention", keyframePoseConv)
-                    .put("timestamp_field", "sensor_timestamp_ns")
-                    .put("laser_field", "laser_on"))
-                .put("laser", JSONObject()
-                    .put("dir", "laser")
-                    .put("filename", "f%05d.f32")
-                    .put("index", "frames.csv frame column")
-                    .put("layout", "float32 x,y,z per point")
-                    .put("frame", "analysis camera")
-                    .put("units", "mm"))
-                .put("calibration", JSONObject()
-                    .put("camera_model", "files/live_intrinsics.json")
-                    .put("imucam_chain", chainRel)
-                    .put("laser_plane", if (processor.usingCalibratedPlane) "files/laser_plane.json" else "files/auto_laser_plane.json")
-                    .put("profile_id", profile))
-                .put("mapping", JSONObject()
-                    .put("still_to_analysis", "nearest frames.csv row by |sensor_timestamp_ns - ts_ns| <= 50 ms")
-                    .put("analysis_to_laser", "laser/f{frame:05d}.f32; zero points means no laser in that frame")
-                    .put("laser_to_board", "apply that row's pose16: p_board = R^T (p_cam - t); do not use vio_pose16")
-                    .put("laser_to_vio", "apply inverted vio_pose16 only when the session is marker-free"))
-            File(dir, "hybrid.json").writeText(o.toString(2))
-        } catch (e: Throwable) {
-            Log.w(TAG, "hybrid manifest write failed", e)
-        }
-    }
-
-    private fun stopHybridRecorder(): java.util.concurrent.CountDownLatch? {
-        processor.recordingActive = false
-        rangePausedByApp = false
-        val rec = hybridRecorder ?: return null
-        hybridRecorder = null
-        if (processor.trackerRecorder === rec) processor.trackerRecorder = null
-        val done = java.util.concurrent.CountDownLatch(1)
-        Thread({
-            try {
-                runCatching { rec.stop() }
-            } finally {
-                done.countDown()
-            }
-        }, "es-hybrid-stop").start()
-        return done
-    }
 
     /**
      * Coordinates freezing the live viewfinder during post-capture background export and resuming
@@ -14402,7 +8744,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     /** Delivered frame rate from sensor timestamps (smoothed). */
-    private class FpsMeter {
+    internal class FpsMeter {
         @Volatile var fps = 0.0
             private set
         private var last = 0L
@@ -14416,7 +8758,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
     }
 
-    private companion object {
+    internal companion object {
         const val VIEWFINDER_FROZEN_HUD = "Viewfinder paused — processing scan in background…"
         const val EXTRA_CALIB_CAPTURE = "calib_capture"
         const val EXTRA_VIO_TUNE = "vio_tune"

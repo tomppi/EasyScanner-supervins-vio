@@ -31,19 +31,19 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         fun onError(msg: String)
     }
 
-    private val thread = HandlerThread("es-proc", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    internal val thread = HandlerThread("es-proc", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     val handler = Handler(thread.looper)
     /** Dedicated non-blocking drain thread for Wide ImageReader so heavy ChArUco frames never starve CamX HAL buffers. */
-    private val wideDrainThread = HandlerThread("es-wide-drain", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    internal val wideDrainThread = HandlerThread("es-wide-drain", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     val wideDrainHandler = Handler(wideDrainThread.looper)
     /** Dedicated non-blocking drain thread for Ultrawide ImageReader so UW drains at 60 fps even during 150 ms ChArUco frames. */
-    private val uwDrainThread = HandlerThread("es-uw-drain", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    internal val uwDrainThread = HandlerThread("es-uw-drain", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     val uwDrainHandler = Handler(uwDrainThread.looper)
-    private val widePendingLock = Any()
-    private var wideDrainScheduled = false
-    private var pendingWideImage: android.media.Image? = null
-    private val stereoPairLock = Any()
-    private val main = Handler(Looper.getMainLooper())
+    internal val widePendingLock = Any()
+    internal var wideDrainScheduled = false
+    internal var pendingWideImage: android.media.Image? = null
+    internal val stereoPairLock = Any()
+    internal val main = Handler(Looper.getMainLooper())
     val results = TripleBuffer { FrameResult() }
     /** Optional offline tracker development recorder (Settings -> Development). */
     @Volatile var trackerRecorder: TrackerRecorder? = null
@@ -72,7 +72,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Optional sub-pixel ArUco (DICT_4X4_50) 3D tag constellation tracker. */
     @Volatile var tagTracker: TagTracker? = null
     /** Frame counter for 30 Hz Wide / 15 Hz UW ArUco cadence while applying drift at 60 Hz. */
-    private var tagFrameCounter: Long = 0L
+    internal var tagFrameCounter: Long = 0L
     /** When true, recording / Splat / Fusion preview prefer the 3D tag constellation pose over VIO. */
     @Volatile var preferTagPose: Boolean = false
     /** When true the engine takes its camera pose from the VIO instead of the board. */
@@ -88,19 +88,19 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** frames the engine actually finished (used to gate calibration captures) */
     @Volatile var framesProcessed = 0
     /** Adjustable working-distance capture gate (enforced on TrackerRecorder and surfaced in the HUD). */
-    private val rangeGate = CaptureRangeGate()
+    internal val rangeGate = CaptureRangeGate()
     @Volatile var rangeGateEnabled = true
     @Volatile var rangeMinMm = 200.0
     @Volatile var rangeMaxMm = 550.0
     /** Reject laser 3D points farther than this depth (mm) to keep back walls out of clouds & STLs. */
     @Volatile var laserMaxDepthMm = AppSettings.DEFAULT_LASER_MAX_DEPTH_CM * 10.0
-    private var laserClipScratch = FloatArray(0)
-    private var afCamPtsScratch = FloatArray(0)
-    private var vioCamPtsScratch = FloatArray(0)
-    private var vioMergedCamScratch = FloatArray(0)
-    private var stereoPlanePtsScratch = FloatArray(0)
-    private var planeTriangulateScratch = FloatArray(0)
-    private var focusSweepPtsScratch = FloatArray(0)
+    internal var laserClipScratch = FloatArray(0)
+    internal var afCamPtsScratch = FloatArray(0)
+    internal var vioCamPtsScratch = FloatArray(0)
+    internal var vioMergedCamScratch = FloatArray(0)
+    internal var stereoPlanePtsScratch = FloatArray(0)
+    internal var planeTriangulateScratch = FloatArray(0)
+    internal var focusSweepPtsScratch = FloatArray(0)
     /** True while an active Fusion / Laser-Only scan is unpaused by the user (manual Pause sets false). */
     @Volatile var recordingActive = false
         set(value) {
@@ -143,7 +143,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         private set
     @Volatile var lastLaserCnnRecovered: Int = 0
         private set
-    private val cnnExecutorLazy = lazy {
+    internal val cnnExecutorLazy = lazy {
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread({
                 runCatching {
@@ -155,8 +155,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             }, "es-laser-cnn-npu").apply { priority = Thread.MAX_PRIORITY - 1 }
         }
     }
-    private val cnnExecutor by cnnExecutorLazy
-    private val autoPlaneSaveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    internal val cnnExecutor by cnnExecutorLazy
+    internal val autoPlaneSaveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
@@ -166,35 +166,35 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             r.run()
         }, "es-plane-io").apply { priority = Thread.MIN_PRIORITY + 1 }
     }
-    private val liveCnnProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
-    private val liveCnnExcess by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
-    private val liveCnnRecoverProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
+    internal val liveCnnProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
+    internal val liveCnnExcess by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
+    internal val liveCnnRecoverProb by lazy { FloatArray(LaserCnnNpu.CNN_PIXELS) }
     /** `[minU, minV, maxU, maxV, maxProbX10000]` written by GPU CNN before `cnnFuture.get()` returns. */
-    private val liveCnnRoi5 = IntArray(5)
-    private val curCnnRect = IntArray(4)
-    private val boxLaserRect = IntArray(4)
-    private var lastPreScanLaserNs = 0L
-    private var prevCnnHadLaser = false
-    private var prevCnnRoiX0 = 0
-    private var prevCnnRoiY0 = 0
-    private var prevCnnRoiX1 = 0
-    private var prevCnnRoiY1 = 0
-    @Volatile private var lastAutoPlaneSaveNs = 0L
-    private val calibLaserPlaneFile: File = File(filesDir, "laser_plane.json")
-    private var calibPlaneMtime: Long = -1L
-    private var calibPlaneND: DoubleArray? = null
-    private var calibPlaneEngineOk: Boolean = true
-    private var lastLoggedPlaneKey: String = ""
-    private var lastBoardStereoDeltaLogNs: Long = 0L
+    internal val liveCnnRoi5 = IntArray(5)
+    internal val curCnnRect = IntArray(4)
+    internal val boxLaserRect = IntArray(4)
+    internal var lastPreScanLaserNs = 0L
+    internal var prevCnnHadLaser = false
+    internal var prevCnnRoiX0 = 0
+    internal var prevCnnRoiY0 = 0
+    internal var prevCnnRoiX1 = 0
+    internal var prevCnnRoiY1 = 0
+    @Volatile internal var lastAutoPlaneSaveNs = 0L
+    internal val calibLaserPlaneFile: File = File(filesDir, "laser_plane.json")
+    internal var calibPlaneMtime: Long = -1L
+    internal var calibPlaneND: DoubleArray? = null
+    internal var calibPlaneEngineOk: Boolean = true
+    internal var lastLoggedPlaneKey: String = ""
+    internal var lastBoardStereoDeltaLogNs: Long = 0L
     /** Compact 140-keyframe ring buffer of pre-RS laser rays + VIO poses for online roll self-calibration. */
-    private val onlinePlaneKfs = ArrayDeque<VioLaserPlaneRefiner.InputFrame>(ONLINE_PLANE_RING_CAP)
-    private val onlinePlaneYawsDeg = ArrayDeque<Double>(ONLINE_PLANE_RING_CAP)
-    private var onlinePlaneLastPose: RigidPose? = null
-    private var onlinePlaneRef: AutoLaserPlane.PlaneModel? = null
-    private val onlinePlaneInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var lastOnlinePlaneRefineNs = 0L
-    private val onlinePlaneResetSeq = java.util.concurrent.atomic.AtomicInteger(0)
-    private var seenOnlinePlaneResetSeq = 0
+    internal val onlinePlaneKfs = ArrayDeque<VioLaserPlaneRefiner.InputFrame>(ONLINE_PLANE_RING_CAP)
+    internal val onlinePlaneYawsDeg = ArrayDeque<Double>(ONLINE_PLANE_RING_CAP)
+    internal var onlinePlaneLastPose: RigidPose? = null
+    internal var onlinePlaneRef: AutoLaserPlane.PlaneModel? = null
+    internal val onlinePlaneInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal var lastOnlinePlaneRefineNs = 0L
+    internal val onlinePlaneResetSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    internal var seenOnlinePlaneResetSeq = 0
     /** Hard gate that suppresses all laser post-filtering, stereo triangulation, AF, and recording (Splat / Fusion Pass 1 / Laser OFF). */
     @Volatile var laserSuppressed: Boolean = false
         set(value) {
@@ -211,8 +211,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var lastVioSpeedMS: Double = Double.NaN
     @Volatile var lastVioOmegaDegS: Double = Double.NaN
     /** Thread-safe 64-slot ring buffer of `(tsNs, activePose16, omegaCam3)` for exact-timestamp still lookup. */
-    private val poseOmegaRing = PoseOmegaRing(64)
-    private var lastRecordedTagMode: TagTracker.Mode? = null
+    internal val poseOmegaRing = PoseOmegaRing(64)
+    internal var lastRecordedTagMode: TagTracker.Mode? = null
 
     /**
      * Queries the exact or SE(3)-interpolated `(pose16, omegaCam3)` at [tsNs] from the 64-slot
@@ -247,12 +247,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Supplies live Ultrawide SENSOR_SENSITIVITY (ISO) from Camera2 CaptureResult. */
     @Volatile var uwIsoProvider: (() -> Int)? = null
 
-    private fun activeWideSkewSec(): Double {
+    internal fun activeWideSkewSec(): Double {
         val ns = rollingShutterSkewNsProvider?.invoke() ?: 0L
         return if (ns in 1_000_000L..40_000_000L) ns * 1e-9 else 0.0
     }
 
-    private fun activeUwSkewSec(): Double {
+    internal fun activeUwSkewSec(): Double {
         val ns = uwRollingShutterSkewNsProvider?.invoke() ?: 0L
         return if (ns in 1_000_000L..40_000_000L) ns * 1e-9 else 0.0
     }
@@ -281,29 +281,29 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var showVioMemoryPoints: Boolean = false
     /** True while performing a pre-scan VIO pass around the object before starting laser capture. */
     @Volatile var preScanVioActive: Boolean = false
-    private val autoPlaneStateLock = Any()
-    @Volatile private var vioSurfaceFeedCounter = 0
-    private var lastVioSurfaceDiagLogNs = 0L
-    @Volatile private var lastVioSurfacePlaneRef: AutoLaserPlane.PlaneModel? = null
-    @Volatile private var lastVioOrbitPlaneRef: AutoLaserPlane.PlaneModel? = null
-    private var lastVioOrbitDiagLogNs = 0L
+    internal val autoPlaneStateLock = Any()
+    @Volatile internal var vioSurfaceFeedCounter = 0
+    internal var lastVioSurfaceDiagLogNs = 0L
+    @Volatile internal var lastVioSurfacePlaneRef: AutoLaserPlane.PlaneModel? = null
+    @Volatile internal var lastVioOrbitPlaneRef: AutoLaserPlane.PlaneModel? = null
+    internal var lastVioOrbitDiagLogNs = 0L
     /** Last confirmed GOOD VIO-based auto-plane preserved across Refit Plane to catch >8% baseline jumps. */
     @Volatile var priorGoodAutoPlane: AutoLaserPlane.PlaneModel? = null
-        private set
+        internal set
     /**
      * Private AF-only fallback plane estimator used strictly during Board-Free Laser Calibration
      * (`showPlaneRefitMarks == true` while `autoLaserPlane.lockedPlane == null`) so `LASER_CAM` stays
      * populated for Live Laser AF (`LaserAfSpotTracker`) without locking `autoLaserPlane` or feeding VIO.
      */
-    private val refitAfStereoPlane = AutoLaserPlane()
+    internal val refitAfStereoPlane = AutoLaserPlane()
     /** True while an interactive Refit Plane candidate has solved in memory and awaits explicit Save Plane. */
     @Volatile var hasUnsavedAutoPlane: Boolean = false
-        private set
+        internal set
     /** Non-null when a newly refitted GOOD board-free plane jumped >8% from [priorGoodAutoPlane] and awaits confirmation. */
     @Volatile var pendingBaselineJumpWarning: AutoLaserPlane.BaselineJumpWarning? = null
-        private set
+        internal set
     @Volatile var pendingBaselineJumpPlane: AutoLaserPlane.PlaneModel? = null
-        private set
+        internal set
     @Volatile var baselineJumpListener: ((AutoLaserPlane.BaselineJumpWarning, AutoLaserPlane.PlaneModel, AutoLaserPlane.PlaneModel) -> Unit)? = null
     val autoLaserPlaneFile: File = File(filesDir, "auto_laser_plane.json")
     val diodeOffsetFile: File = File(filesDir, "laser_diode_offset.json")
@@ -397,7 +397,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var liveLaserAfListener: ((Float) -> Unit)? = null
     /** Center-spot Laser AF tracker with large-jump hold delay (shared with OverlayView crosshair). */
     val laserAfTracker = LaserAfSpotTracker()
-    private var smoothedLiveLaserD: Double = Double.NaN
+    internal var smoothedLiveLaserD: Double = Double.NaN
 
     fun resetLiveLaserAf() {
         smoothedLiveLaserD = Double.NaN
@@ -407,8 +407,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var boxAutofocusEnabled: Boolean = false
     @Volatile var boxAfListener: ((normCx: Float, normCy: Float, normHalfW: Float, normHalfH: Float, diopters: Float) -> Unit)? = null
     @Volatile var lastBoxFocusDiopters: Float = Float.NaN
-        private set
-    private var smoothedBoxFocusD: Double = Double.NaN
+        internal set
+    internal var smoothedBoxFocusD: Double = Double.NaN
 
     fun resetBoxFocusSmoothing() {
         smoothedBoxFocusD = Double.NaN
@@ -431,8 +431,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var targetUpdateListener: ((TargetTracker3D.FrameUpdate?) -> Unit)? = null
     @Volatile var targetLockListener: ((TargetTracker3D.Anchor?, String) -> Unit)? = null
     @Volatile var vioRebootListener: ((Int) -> Unit)? = null
-    private var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
-    private var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
+    internal var lastSavedAutoPlaneRef: AutoLaserPlane.PlaneModel? = null
+    internal var lastLoggedAutoPlaneBaselineMm: Double = Double.NaN
     /** Live half-res 160p CREStereo depth/mask/AF/seed-cloud engine (shared with MainActivity). */
     @Volatile var stereoDepthEngine: StereoDepthEngine? = null
     @Volatile var stereoDepthEnabled: Boolean = false
@@ -450,8 +450,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Dynamic stereo pairing window: 18.0 ms at <=30 fps (> half 33.33 ms period) and 9.5 ms at 60 fps (> half 16.67 ms period) so free-running sensor clocks never hit an anti-phase dead zone. */
     @Volatile var stereoPairMaxGapNs: Long = STEREO_PAIR_MAX_GAP_NS
         private set
-    @Volatile private var targetFps: Int = 30
-    private var stereoLaserCheckCounter: Int = 0
+    @Volatile internal var targetFps: Int = 30
+    internal var stereoLaserCheckCounter: Int = 0
 
     fun updateTargetFps(targetFps: Int) {
         this.targetFps = targetFps
@@ -475,12 +475,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     /** Latest 60 Hz Wide camera capture timestamp (ns) updated directly on `es-wide-drain` (0 ms laser lag). */
     @Volatile var latestWideDeliveredTsNs: Long = 0L
         private set
-    private val liveBoxKLock = Any()
-    private val liveBoxK4 = DoubleArray(4)
-    private val liveBoxDist5 = DoubleArray(5)
-    private var liveBoxW: Int = 0
-    private var liveBoxH: Int = 0
-    @Volatile private var liveBoxHasTagPose: Boolean = false
+    internal val liveBoxKLock = Any()
+    internal val liveBoxK4 = DoubleArray(4)
+    internal val liveBoxDist5 = DoubleArray(5)
+    internal var liveBoxW: Int = 0
+    internal var liveBoxH: Int = 0
+    @Volatile internal var liveBoxHasTagPose: Boolean = false
 
     /**
      * Thread-safe, ~10 us read-only 60 Hz Wide camera pose query for zero-lag 3D Scan Box
@@ -543,17 +543,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     @Volatile var uwDeliveredFrames: Long = 0L
     @Volatile var latestUwFrame: StereoLaserTriangulator.UwYuvFrame? = null
         private set
-    private val frameOmegaCam = DoubleArray(3)
-    private val frameVelCam = DoubleArray(3)
-    private val uwOmegaTmp = DoubleArray(3)
-    private val uwVelTmp = DoubleArray(3)
-    private val frameOmegaCamFloat = FloatArray(3)
-    private val frameVelCamFloat = FloatArray(3)
-    private val uwOmegaCamFloat = FloatArray(3)
-    private val uwVelCamFloat = FloatArray(3)
-    private var lastVioRebootEpoch: Int = -1
+    internal val frameOmegaCam = DoubleArray(3)
+    internal val frameVelCam = DoubleArray(3)
+    internal val uwOmegaTmp = DoubleArray(3)
+    internal val uwVelTmp = DoubleArray(3)
+    internal val frameOmegaCamFloat = FloatArray(3)
+    internal val frameVelCamFloat = FloatArray(3)
+    internal val uwOmegaCamFloat = FloatArray(3)
+    internal val uwVelCamFloat = FloatArray(3)
+    internal var lastVioRebootEpoch: Int = -1
 
-    private class WideYFrame(
+    internal class WideYFrame(
         val y: ByteArray,
         val yStride: Int,
         val width: Int,
@@ -565,19 +565,19 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val uvStride: Int = 0,
         val uvPixelStride: Int = 0,
     )
-    @Volatile private var latestWideForStereo: WideYFrame? = null
-    @Volatile private var lastStereoPairTsNs: Long = -1L
+    @Volatile internal var latestWideForStereo: WideYFrame? = null
+    @Volatile internal var lastStereoPairTsNs: Long = -1L
     // Timestamped ring views over the 8-slot uwYPools / wideYPools (5/8 UW, 4/8 Wide => >=3-4 slots
     // wrap headroom) so post-laser Wide frames and incoming UW frames always find the closest exposure
     // partner even when free-running 30/60 Hz sensor clocks drift across anti-phase.
-    private val uwHistory = arrayOfNulls<StereoLaserTriangulator.UwYuvFrame>(UW_HISTORY_SIZE)
-    private val uwHistoryTs = LongArray(UW_HISTORY_SIZE)
-    private var uwHistoryHead = 0
-    private val wideHistory = arrayOfNulls<WideYFrame>(WIDE_HISTORY_SIZE)
-    private val wideHistoryTs = LongArray(WIDE_HISTORY_SIZE)
-    private var wideHistoryHead = 0
+    internal val uwHistory = arrayOfNulls<StereoLaserTriangulator.UwYuvFrame>(UW_HISTORY_SIZE)
+    internal val uwHistoryTs = LongArray(UW_HISTORY_SIZE)
+    internal var uwHistoryHead = 0
+    internal val wideHistory = arrayOfNulls<WideYFrame>(WIDE_HISTORY_SIZE)
+    internal val wideHistoryTs = LongArray(WIDE_HISTORY_SIZE)
+    internal var wideHistoryHead = 0
 
-    private fun resetStereoPairHistory() {
+    internal fun resetStereoPairHistory() {
         synchronized(stereoPairLock) {
             uwHistory.fill(null)
             uwHistoryTs.fill(0L)
@@ -590,7 +590,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         latestWideForStereo = null
     }
 
-    private fun recordUwFrame(snap: StereoLaserTriangulator.UwYuvFrame) {
+    internal fun recordUwFrame(snap: StereoLaserTriangulator.UwYuvFrame) {
         synchronized(stereoPairLock) {
             val idx = uwHistoryHead
             uwHistory[idx] = snap
@@ -600,7 +600,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         latestUwFrame = snap
     }
 
-    private fun recordWideForStereo(wf: WideYFrame) {
+    internal fun recordWideForStereo(wf: WideYFrame) {
         synchronized(stereoPairLock) {
             val idx = wideHistoryHead
             wideHistory[idx] = wf
@@ -610,7 +610,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         latestWideForStereo = wf
     }
 
-    private fun findClosestUwFrameReadOnly(
+    internal fun findClosestUwFrameReadOnly(
         wideTsNs: Long,
         tdUwMinusWideNs: Long,
         maxGapNs: Long,
@@ -630,7 +630,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun claimBestWideForUw(uwTsNs: Long, vr: VioRunner): WideYFrame? {
+    internal fun claimBestWideForUw(uwTsNs: Long, vr: VioRunner): WideYFrame? {
         val cam0IsUw = vr.stereoVioCamera != null
         val tdDiffNs = (vr.stereoUwMinusWideTdSec * 1e9).toLong()
         synchronized(stereoPairLock) {
@@ -653,7 +653,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun claimBestUwForWide(wideTsNs: Long, vr: VioRunner): StereoLaserTriangulator.UwYuvFrame? {
+    internal fun claimBestUwForWide(wideTsNs: Long, vr: VioRunner): StereoLaserTriangulator.UwYuvFrame? {
         val cam0IsUw = vr.stereoVioCamera != null
         val tdDiffNs = (vr.stereoUwMinusWideTdSec * 1e9).toLong()
         synchronized(stereoPairLock) {
@@ -678,42 +678,42 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
 
     // Multi-slot YUV pools so uwDrainHandler (60 Hz) and handler (Wide processing) can run
     // concurrently with zero data races and zero per-frame Large Object Space allocations.
-    private val uwYPools = Array(8) { ByteArray(0) }
-    private val uwUPools = Array(8) { ByteArray(0) }
-    private val uwVPools = Array(8) { ByteArray(0) }
-    private val emptyUwChroma = ByteArray(0)
-    private var uwPoolSlot = 0
+    internal val uwYPools = Array(8) { ByteArray(0) }
+    internal val uwUPools = Array(8) { ByteArray(0) }
+    internal val uwVPools = Array(8) { ByteArray(0) }
+    internal val emptyUwChroma = ByteArray(0)
+    internal var uwPoolSlot = 0
     // 8-slot Wide ring (133 ms at 60 Hz, matching UW) so VioRunner.dispatchVisualFramePair can
     // hand buffers directly to vio-vis with zero 8.3 MB System.arraycopy on the camera thread.
-    private val wideYPools = Array(8) { ByteArray(0) }
-    private val wideUPools = Array(8) { ByteArray(0) }
-    private val wideVPools = Array(8) { ByteArray(0) }
-    private var widePoolSlot = 0
+    internal val wideYPools = Array(8) { ByteArray(0) }
+    internal val wideUPools = Array(8) { ByteArray(0) }
+    internal val wideVPools = Array(8) { ByteArray(0) }
+    internal var widePoolSlot = 0
     // Dedicated 2-slot full-res (1920x1440, 2.76 MB x 2) Wide Y pool used ONLY near 5 cm / 10 deg
     // VIO keyframes so the 8-slot 960x720 stereo ring stays compact (5.5 MB) with zero GC churn.
-    private val wideFullYPools = Array(2) { ByteArray(0) }
-    private var wideFullPoolSlot = 0
+    internal val wideFullYPools = Array(2) { ByteArray(0) }
+    internal var wideFullPoolSlot = 0
     // 2-slot reusable YUV pools for async CREStereo dispatch and Full Rig Calibration
     // (eliminates 4.14 MB Large-Object GC churn and races against the 60 Hz UW drain ring).
-    private val stereoDepthYPool = arrayOfNulls<ByteArray>(2)
-    private val stereoDepthUPool = arrayOfNulls<ByteArray>(2)
-    private val stereoDepthVPool = arrayOfNulls<ByteArray>(2)
-    private val stereoDepthUwYPool = arrayOfNulls<ByteArray>(2)
-    private val stereoDepthUwUPool = arrayOfNulls<ByteArray>(2)
-    private val stereoDepthUwVPool = arrayOfNulls<ByteArray>(2)
-    private var stereoDepthPoolSlot = 0
-    private val rigCalibUwYPool = arrayOfNulls<ByteArray>(2)
-    private val rigCalibUwUPool = arrayOfNulls<ByteArray>(2)
-    private val rigCalibUwVPool = arrayOfNulls<ByteArray>(2)
-    private var rigCalibUwPoolSlot = 0
+    internal val stereoDepthYPool = arrayOfNulls<ByteArray>(2)
+    internal val stereoDepthUPool = arrayOfNulls<ByteArray>(2)
+    internal val stereoDepthVPool = arrayOfNulls<ByteArray>(2)
+    internal val stereoDepthUwYPool = arrayOfNulls<ByteArray>(2)
+    internal val stereoDepthUwUPool = arrayOfNulls<ByteArray>(2)
+    internal val stereoDepthUwVPool = arrayOfNulls<ByteArray>(2)
+    internal var stereoDepthPoolSlot = 0
+    internal val rigCalibUwYPool = arrayOfNulls<ByteArray>(2)
+    internal val rigCalibUwUPool = arrayOfNulls<ByteArray>(2)
+    internal val rigCalibUwVPool = arrayOfNulls<ByteArray>(2)
+    internal var rigCalibUwPoolSlot = 0
     // Dedicated single-slot UW YUV copy owned exclusively by es-proc so 60 Hz uwDrainHandler
     // ring wraps can never overwrite uwSnap mid-frame (e.g. during 150+ ms ChArUco or tag solves).
-    private val esProcUwYPool = arrayOfNulls<ByteArray>(1)
-    private val esProcUwUPool = arrayOfNulls<ByteArray>(1)
-    private val esProcUwVPool = arrayOfNulls<ByteArray>(1)
-    private var lastStereoDepthSubmitNs = 0L
+    internal val esProcUwYPool = arrayOfNulls<ByteArray>(1)
+    internal val esProcUwUPool = arrayOfNulls<ByteArray>(1)
+    internal val esProcUwVPool = arrayOfNulls<ByteArray>(1)
+    internal var lastStereoDepthSubmitNs = 0L
 
-    private fun cloneUwIntoPool(
+    internal fun cloneUwIntoPool(
         uw: StereoLaserTriangulator.UwYuvFrame,
         yPool: Array<ByteArray?>,
         uPool: Array<ByteArray?>,
@@ -763,12 +763,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         )
     }
 
-    private fun trueStereoExposureGapNs(uwTsNs: Long, wideTsNs: Long, vr: VioRunner): Long {
+    internal fun trueStereoExposureGapNs(uwTsNs: Long, wideTsNs: Long, vr: VioRunner): Long {
         val tdDiffNs = (vr.stereoUwMinusWideTdSec * 1e9).toLong()
         return trueStereoExposureGapNs(uwTsNs, wideTsNs, tdDiffNs)
     }
 
-    private data class WideYSlice(
+    internal data class WideYSlice(
         val bytes: ByteArray,
         val rowStride: Int,
         val width: Int,
@@ -776,7 +776,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         val fromFullPool: Boolean = false,
     )
 
-    private fun copyWideYIntoPool(buf: ByteBuffer): ByteArray {
+    internal fun copyWideYIntoPool(buf: ByteBuffer): ByteArray {
         val dup = buf.duplicate().also { it.rewind() }
         val n = dup.remaining()
         val slot = widePoolSlot
@@ -790,7 +790,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         return pool
     }
 
-    private fun copyWideFullYIntoPool(buf: ByteBuffer): ByteArray {
+    internal fun copyWideFullYIntoPool(buf: ByteBuffer): ByteArray {
         val dup = buf.duplicate().also { it.rewind() }
         val n = dup.remaining()
         val slot = wideFullPoolSlot
@@ -813,7 +813,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
      * (`useFullYPool = true`), copies the untouched full-res plane (`<= 4200x3200`) into the
      * dedicated 2-slot pool for Wide Stereo 6-DoF BA & live loop refinement.
      */
-    private fun prepareWideYForVio(
+    internal fun prepareWideYForVio(
         buf: ByteBuffer,
         rowStride: Int,
         width: Int,
@@ -846,7 +846,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         return WideYSlice(bytes, rowStride, width, height, fromFullPool = useFull)
     }
 
-    private fun copyWideUVIntoPool(uBuf: ByteBuffer, vBuf: ByteBuffer): Pair<ByteArray, ByteArray> {
+    internal fun copyWideUVIntoPool(uBuf: ByteBuffer, vBuf: ByteBuffer): Pair<ByteArray, ByteArray> {
         val slot = (widePoolSlot - 1) and 7 // matches the Y slot just written by copyWideYIntoPool
         val uDup = uBuf.duplicate().also { it.rewind() }
         val vDup = vBuf.duplicate().also { it.rewind() }
@@ -996,344 +996,6 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         laserColor = st.laserColor
     }
 
-    /** Loads a previously stereo-locked rigid laser plane from disk if present. */
-    fun loadSavedAutoLaserPlane(): AutoLaserPlane.PlaneModel? {
-        val loadedDiode = diodeOffsetEstimator.loadFromFile(diodeOffsetFile)
-        if (loadedDiode.isFinite()) {
-            Log.i(TAG, "Loaded saved DiodeOffset: L_long=%+.1fmm".format(java.util.Locale.US, loadedDiode))
-        }
-        val loaded = autoLaserPlane.loadFromFile(autoLaserPlaneFile)
-        if (loaded != null) {
-            hasUnsavedAutoPlane = false
-            lastSavedAutoPlaneRef = loaded
-            lastLoggedAutoPlaneBaselineMm = loaded.baselineMm
-            if (loaded.source != AutoLaserPlane.SOURCE_STEREO) {
-                priorGoodAutoPlane = loaded
-            }
-            Log.i(
-                TAG,
-                "Loaded saved AutoLaserPlane: baseline=%.1fmm mad=%.2fmm n=(%.3f,%.3f,%.3f)".format(
-                    java.util.Locale.US,
-                    loaded.baselineMm, loaded.residualMadMm, loaded.nx, loaded.ny, loaded.nz,
-                ),
-            )
-        }
-        return loaded
-    }
-
-    /** Clears the locked rigid laser plane in memory (and on disk when [preservePriorGood] is false) so VIO-orbit re-fits fresh. */
-    fun clearAutoLaserPlane(preservePriorGood: Boolean = true) {
-        synchronized(autoPlaneStateLock) {
-            onlinePlaneResetSeq.incrementAndGet()
-            val curLocked = autoLaserPlane.lockedPlane
-            if (preservePriorGood) {
-                if (pendingBaselineJumpWarning == null && !hasUnsavedAutoPlane) {
-                    val curSaved = curLocked?.takeIf {
-                        it.source != AutoLaserPlane.SOURCE_STEREO
-                    }
-                    if (curSaved != null) {
-                        priorGoodAutoPlane = curSaved
-                    }
-                }
-            } else {
-                priorGoodAutoPlane = null
-            }
-            refitAfStereoPlane.reset()
-            if (preservePriorGood && curLocked != null) {
-                // Keep a private AF-only depth plane across Refit Plane (even if the prior plane was
-                // SOURCE_STEREO) so Live Laser AF never loses 3D LASER_CAM points when refit starts.
-                refitAfStereoPlane.seedPlane(curLocked)
-            }
-            hasUnsavedAutoPlane = false
-            pendingBaselineJumpWarning = null
-            pendingBaselineJumpPlane = null
-            autoLaserPlane.reset()
-            diodeOffsetEstimator.reset()
-            vioSurfaceCalibrator.reset()
-            vioOrbitCalibrator.reset()
-            vioSurfaceFeedCounter = 0
-            lastVioSurfacePlaneRef = null
-            lastVioOrbitPlaneRef = null
-            stereoLaserCheckCounter = 0
-            lastSavedAutoPlaneRef = null
-            lastLoggedAutoPlaneBaselineMm = Double.NaN
-        }
-        handler.post {
-            if (handle != 0L && autoLaserPlane.lockedPlane == null) {
-                runCatching { NativeLib.nativeSetLaserPlane(handle, 0.0, 0.0, 0.0, 0.0, false) }
-            }
-        }
-        if (!preservePriorGood) {
-            runCatching { autoLaserPlaneFile.delete() }
-            runCatching { diodeOffsetFile.delete() }
-        }
-    }
-
-    /**
-     * Explicitly saves and locks the currently calibrated board-free laser plane to
-     * `auto_laser_plane.json`, clears any baseline-jump warning, and resets interactive refit
-     * buffers so subsequent camera motion cannot overwrite it. Returns the saved plane or `null`.
-     */
-    fun saveAndLockAutoLaserPlane(): AutoLaserPlane.PlaneModel? = synchronized(autoPlaneStateLock) {
-        onlinePlaneResetSeq.incrementAndGet()
-        val candidate = autoLaserPlane.lockedPlane
-            ?: vioOrbitCalibrator.lockedPlane
-            ?: vioSurfaceCalibrator.lockedPlane
-            ?: pendingBaselineJumpPlane
-            ?: return null
-        pendingBaselineJumpWarning = null
-        pendingBaselineJumpPlane = null
-        autoLaserPlane.seedPlane(candidate)
-        val saved = autoLaserPlane.lockedPlane ?: candidate
-        val ok = autoLaserPlane.saveToFile(autoLaserPlaneFile)
-        if (!ok) {
-            Log.e(TAG, "Failed to save auto_laser_plane.json (B=%.2fmm)".format(java.util.Locale.US, saved.baselineMm))
-            return null
-        }
-        if (saved.source != AutoLaserPlane.SOURCE_STEREO) {
-            priorGoodAutoPlane = saved
-        }
-        hasUnsavedAutoPlane = false
-        refitAfStereoPlane.reset()
-        vioSurfaceCalibrator.reset()
-        vioOrbitCalibrator.reset()
-        vioSurfaceFeedCounter = 0
-        lastVioSurfacePlaneRef = saved
-        lastVioOrbitPlaneRef = saved
-        lastSavedAutoPlaneRef = saved
-        lastLoggedAutoPlaneBaselineMm = saved.baselineMm
-        lastAutoPlaneSaveNs = System.nanoTime()
-        Log.i(
-            TAG,
-            "Saved & locked AutoLaserPlane [%s · %s]: B=%.2fmm yaw=%+.2fdeg roll=%+.2fdeg err=%.2fmm".format(
-                java.util.Locale.US,
-                saved.qualityGrade().label, saved.source,
-                saved.baselineMm, saved.yawDeg, saved.rollDeg, saved.residualMadMm,
-            ),
-        )
-        saved
-    }
-
-    /** Cancels an active Refit Plane session, restoring [priorGoodAutoPlane] (or disk file) cleanly. */
-    fun cancelAutoLaserPlaneRefit(): AutoLaserPlane.PlaneModel? = synchronized(autoPlaneStateLock) {
-        onlinePlaneResetSeq.incrementAndGet()
-        pendingBaselineJumpWarning = null
-        pendingBaselineJumpPlane = null
-        hasUnsavedAutoPlane = false
-        refitAfStereoPlane.reset()
-        vioSurfaceCalibrator.reset()
-        vioOrbitCalibrator.reset()
-        vioSurfaceFeedCounter = 0
-        val restored = restorePriorGoodAutoPlane() ?: loadSavedAutoLaserPlane()
-        if (restored == null) {
-            autoLaserPlane.reset()
-            lastVioSurfacePlaneRef = null
-            lastVioOrbitPlaneRef = null
-            lastSavedAutoPlaneRef = null
-            handler.post {
-                if (handle != 0L && autoLaserPlane.lockedPlane == null) {
-                    runCatching { NativeLib.nativeSetLaserPlane(handle, 0.0, 0.0, 0.0, 0.0, false) }
-                }
-            }
-        }
-        restored
-    }
-
-    /** Clears an unconfirmed baseline-jump dialog dismissal (Back / outside tap) without deadlocking future solves. */
-    fun dismissPendingBaselineJumpWarning() = synchronized(autoPlaneStateLock) {
-        if (pendingBaselineJumpWarning != null) {
-            pendingBaselineJumpWarning = null
-            pendingBaselineJumpPlane = null
-            val prior = priorGoodAutoPlane
-            if (prior != null && !showPlaneRefitMarks) {
-                autoLaserPlane.seedPlane(prior)
-                lastVioOrbitPlaneRef = prior
-            }
-        }
-    }
-
-    /** Confirms a >8% baseline-jumped board-free plane (e.g. after moving the laser on a new rig) and persists it. */
-    fun confirmBaselineJumpPlane() = synchronized(autoPlaneStateLock) {
-        onlinePlaneResetSeq.incrementAndGet()
-        val candidate = pendingBaselineJumpPlane ?: autoLaserPlane.lockedPlane
-        pendingBaselineJumpWarning = null
-        pendingBaselineJumpPlane = null
-        if (candidate != null) {
-            if (candidate.source != AutoLaserPlane.SOURCE_STEREO &&
-                candidate.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD
-            ) {
-                priorGoodAutoPlane = candidate
-            }
-            autoLaserPlane.seedPlane(candidate)
-            hasUnsavedAutoPlane = false
-            lastSavedAutoPlaneRef = candidate
-            lastLoggedAutoPlaneBaselineMm = candidate.baselineMm
-            lastAutoPlaneSaveNs = System.nanoTime()
-            runCatching {
-                autoPlaneSaveExecutor.execute {
-                    autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                }
-            }
-        }
-    }
-
-    /** Restores the backed-up prior GOOD auto-plane after a scale-drifted Refit Plane attempt. */
-    fun restorePriorGoodAutoPlane(): AutoLaserPlane.PlaneModel? = synchronized(autoPlaneStateLock) {
-        val prior = priorGoodAutoPlane ?: return null
-        onlinePlaneResetSeq.incrementAndGet()
-        pendingBaselineJumpWarning = null
-        pendingBaselineJumpPlane = null
-        hasUnsavedAutoPlane = false
-        vioSurfaceCalibrator.reset()
-        vioOrbitCalibrator.reset()
-        vioSurfaceFeedCounter = 0
-        lastVioSurfacePlaneRef = prior
-        lastVioOrbitPlaneRef = prior
-        autoLaserPlane.seedPlane(prior)
-        lastSavedAutoPlaneRef = prior
-        lastLoggedAutoPlaneBaselineMm = prior.baselineMm
-        lastAutoPlaneSaveNs = System.nanoTime()
-        runCatching {
-            autoPlaneSaveExecutor.execute {
-                autoLaserPlane.saveToFile(autoLaserPlaneFile)
-            }
-        }
-        prior
-    }
-
-    /** Manually triggers an immediate 6-DoF Global Visual BA + 3-DoF laser plane solve on buffered orbit frames. */
-    fun triggerVioOrbitGlobalBaSolve(): Boolean {
-        val vr = vio ?: return false
-        if (!vr.initialized || recordingActive || usingCalibratedPlane) return false
-        val orbitSeed = autoLaserPlane.lockedPlane
-            ?: priorGoodAutoPlane
-            ?: vioSurfaceCalibrator.lockedPlane
-        val dispatchResetSeq = onlinePlaneResetSeq.get()
-        val dispatchRefitMarks = showPlaneRefitMarks
-        return vioOrbitCalibrator.triggerGlobalBaSolveAsync(
-            seedPlane = orbitSeed,
-            poseGraphDeltas6DoFProvider = { vr.exportPoseGraphDeltas6DoF() },
-            fastGlobalBaProvider = {
-                val sh = vr.snapshotGlobalVisualBa()
-                val res = if (sh != 0L) VioRunner.solveFastLiveGlobalBaSnapshot(sh) else null
-                val d = res?.deltas6DoF
-                if (d != null) VioOrbitLaserCalibrator.FastBaBundle(d, res.optPointsWorldM) else null
-            },
-            onSolved = { orbitPlane ->
-                handler.post { applyVioOrbitPlaneLocked(orbitPlane, dispatchResetSeq, dispatchRefitMarks) }
-            },
-        )
-    }
-
-    /**
-     * Auto-syncs a verified 1.000x-scale Post-BA [VioLaserPlaneRefiner] solution back onto the
-     * live [autoLaserPlane] and `auto_laser_plane.json` so subsequent scans start from the exact
-     * physical laser sheet.
-     */
-    fun applyPostBaRefinedAutoPlane(refined: AutoLaserPlane.PlaneModel) {
-        handler.post {
-            if (recordingActive || usingCalibratedPlane || showPlaneRefitMarks) return@post
-            pendingBaselineJumpWarning = null
-            pendingBaselineJumpPlane = null
-            hasUnsavedAutoPlane = false
-            autoLaserPlane.seedPlane(refined)
-            lastVioOrbitPlaneRef = refined
-            lastSavedAutoPlaneRef = refined
-            lastLoggedAutoPlaneBaselineMm = refined.baselineMm
-            lastAutoPlaneSaveNs = System.nanoTime()
-            if (refined.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
-                priorGoodAutoPlane = refined
-            }
-            onlinePlaneResetSeq.incrementAndGet()
-            runCatching {
-                autoPlaneSaveExecutor.execute {
-                    autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                }
-            }
-            Log.i(
-                TAG,
-                "Auto-synced Post-BA refined laser plane [%s]: B=%.2fmm yaw=%+.2fdeg roll=%+.2fdeg err=%.2fmm".format(
-                    java.util.Locale.US,
-                    refined.qualityGrade().label,
-                    refined.baselineMm, refined.yawDeg, refined.rollDeg, refined.residualMadMm,
-                ),
-            )
-        }
-    }
-
-    private fun applyVioOrbitPlaneLocked(
-        orbitPlane: AutoLaserPlane.PlaneModel,
-        expectedResetSeq: Int,
-        wasRefitSession: Boolean,
-    ) {
-        var warningToFire: Triple<AutoLaserPlane.BaselineJumpWarning, AutoLaserPlane.PlaneModel, AutoLaserPlane.PlaneModel>? = null
-        synchronized(autoPlaneStateLock) {
-            if (onlinePlaneResetSeq.get() != expectedResetSeq) return
-            if (wasRefitSession && !showPlaneRefitMarks) return
-            if (recordingActive || usingCalibratedPlane || (!showPlaneRefitMarks && pendingBaselineJumpWarning != null)) return
-            if (orbitPlane === lastVioOrbitPlaneRef) return
-            val curLocked = autoLaserPlane.lockedPlane
-            if (curLocked != null && curLocked.source == AutoLaserPlane.SOURCE_VIO_ORBIT &&
-                curLocked.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD &&
-                orbitPlane.qualityGrade() != AutoLaserPlane.QualityGrade.GOOD
-            ) {
-                return
-            }
-            if (showPlaneRefitMarks) {
-                // Interactive Refit Plane session: keep the solved candidate live in memory and wait
-                // for the user's explicit "Save Plane" tap (never clobber disk or pop up a jump modal
-                // against a previous mount seating when the user intentionally chose Refit Plane).
-                lastVioOrbitPlaneRef = orbitPlane
-                autoLaserPlane.seedPlane(orbitPlane)
-                hasUnsavedAutoPlane = true
-                pendingBaselineJumpWarning = null
-                pendingBaselineJumpPlane = null
-            } else {
-                val prior = priorGoodAutoPlane
-                val jump = if (orbitPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD && prior != null) {
-                    AutoLaserPlane.checkBaselineJump(prior.baselineMm, orbitPlane.baselineMm)
-                } else null
-                if (jump != null && prior != null) {
-                    // Do NOT seed the unconfirmed jumped plane before user confirmation.
-                    pendingBaselineJumpWarning = jump
-                    pendingBaselineJumpPlane = orbitPlane
-                    Log.w(TAG, jump.message())
-                    warningToFire = Triple(jump, prior, orbitPlane)
-                } else {
-                    lastVioOrbitPlaneRef = orbitPlane
-                    autoLaserPlane.seedPlane(orbitPlane)
-                    pendingBaselineJumpWarning = null
-                    pendingBaselineJumpPlane = null
-                    if (orbitPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
-                        priorGoodAutoPlane = orbitPlane
-                    }
-                    if (orbitPlane.residualMadMm <= 3.8) {
-                        hasUnsavedAutoPlane = false
-                        lastSavedAutoPlaneRef = orbitPlane
-                        lastAutoPlaneSaveNs = System.nanoTime()
-                        runCatching {
-                            autoPlaneSaveExecutor.execute {
-                                autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        warningToFire?.let { (jump, prior, cand) -> baselineJumpListener?.invoke(jump, prior, cand) }
-        Log.i(
-            TAG,
-            "VioOrbitLaserCalibrator locked [%s]: B=%.2fmm yaw=%+.2fdeg roll=%+.2fdeg err=%.2fmm az=%.0fdeg bins=%d f=%d n=(%.4f,%.4f,%.4f)".format(
-                java.util.Locale.US,
-                orbitPlane.qualityGrade().label,
-                orbitPlane.baselineMm, orbitPlane.yawDeg, orbitPlane.rollDeg,
-                orbitPlane.residualMadMm,
-                if (orbitPlane.azimuthSpanDeg.isFinite()) orbitPlane.azimuthSpanDeg else -1.0,
-                orbitPlane.activeBins, orbitPlane.framesAccepted,
-                orbitPlane.nx, orbitPlane.ny, orbitPlane.nz,
-            ),
-        )
-    }
 
     fun resetRangeGate() {
         rangeGate.reset()
@@ -1341,26 +1003,26 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     }
 
     // Instrumentation: rates and per-stage times, logged once a second while frames run.
-    private val deliveredFrames = java.util.concurrent.atomic.AtomicLong(0L)
-    private var lastLogNs = 0L
-    private var lastLogDelivered = 0L
-    private var lastLogProcessed = 0L
-    private var lastBoardMs = 0.0
-    private var lastLaserMs = 0.0
-    private var lastStLaserMs = 0.0
-    private var lastUwGateMs = 0.0
-    @Volatile private var lastUwGate: StereoLaserTriangulator.UwPlaneGateResult? = null
-    private var lastFilterMs = 0.0
-    private var lastSnapMs = 0.0
-    private var lastEngMs = 0.0
-    private var lastVioMs = 0.0
-    private var lastRestMs = 0.0
-    private var lastArLane = 0
-    private val vioK = DoubleArray(11)
-    private var handle = 0L
-    @Volatile private var desiredSkipBoard: Boolean = true
-    private var loggedW = 0
-    private var loggedH = 0
+    internal val deliveredFrames = java.util.concurrent.atomic.AtomicLong(0L)
+    internal var lastLogNs = 0L
+    internal var lastLogDelivered = 0L
+    internal var lastLogProcessed = 0L
+    internal var lastBoardMs = 0.0
+    internal var lastLaserMs = 0.0
+    internal var lastStLaserMs = 0.0
+    internal var lastUwGateMs = 0.0
+    @Volatile internal var lastUwGate: StereoLaserTriangulator.UwPlaneGateResult? = null
+    internal var lastFilterMs = 0.0
+    internal var lastSnapMs = 0.0
+    internal var lastEngMs = 0.0
+    internal var lastVioMs = 0.0
+    internal var lastRestMs = 0.0
+    internal var lastArLane = 0
+    internal val vioK = DoubleArray(11)
+    internal var handle = 0L
+    @Volatile internal var desiredSkipBoard: Boolean = true
+    internal var loggedW = 0
+    internal var loggedH = 0
 
     init {
         if (NativeLib.hasSuperVins) {
@@ -1477,7 +1139,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         processWideImage(img)
     }
 
-    private fun drainPendingWideImages() {
+    internal fun drainPendingWideImages() {
         val next = synchronized(widePendingLock) {
             val img = pendingWideImage
             pendingWideImage = null
@@ -1514,7 +1176,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun processWideImage(img: android.media.Image) {
+    internal fun processWideImage(img: android.media.Image) {
         var cnnFuture: java.util.concurrent.Future<Double>? = null
         try {
             val p = img.planes
@@ -2874,7 +2536,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun maybeEmitAutoBoxSnapshot(
+    internal fun maybeEmitAutoBoxSnapshot(
         img: android.media.Image,
         p: Array<android.media.Image.Plane>,
         out: FrameResult,
@@ -2931,7 +2593,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun updateTargetTrackerForFrame(
+    internal fun updateTargetTrackerForFrame(
         img: android.media.Image,
         out: FrameResult,
         vioRigid: RigidPose?,
@@ -3050,7 +2712,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         return upd
     }
 
-    private fun dispatchFallbackVioVisualFrame(img: android.media.Image, vrFin: VioRunner) {
+    internal fun dispatchFallbackVioVisualFrame(img: android.media.Image, vrFin: VioRunner) {
         runCatching {
             vrFin.setCalibrationRaCoActive(showPlaneRefitMarks && !usingCalibratedPlane)
             val planesFin = img.planes
@@ -3141,1291 +2803,23 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun persistDiodeOffsetIfDirty() {
-        if (!diodeOffsetEstimator.consumeDirty()) return
-        val off = diodeOffsetEstimator.lockedOffsetMm
-        if (!off.isFinite()) return
-        val colPct = if (diodeOffsetEstimator.bestCollisionRate.isFinite()) {
-            diodeOffsetEstimator.bestCollisionRate * 100.0
-        } else 0.0
-        Log.i(
-            TAG,
-            "DiodeOffsetEstimator locked: L_long=%+.1fmm (frames=%d, col=%.2f%%)".format(
-                java.util.Locale.US, off, diodeOffsetEstimator.framesObserved, colPct,
-            ),
-        )
-        runCatching {
-            autoPlaneSaveExecutor.execute {
-                diodeOffsetEstimator.saveToFile(diodeOffsetFile)
-            }
-        }
-    }
-
-    /** Runs Exp 3 epipolar stereo laser triangulation and optionally injects LASER_CAM. */
-    private fun runStereoLaserTriangulation(
-        out: FrameResult,
-        wideW: Int,
-        wideH: Int,
-        wideTsNs: Long,
-        uw: StereoLaserTriangulator.UwYuvFrame?,
-        rig: StereoCameraRig,
-        haveVioTwist: Boolean,
-        vioRigid: RigidPose?,
-        vioOnlyRigid: RigidPose?,
-        vr: VioRunner?,
-        wideSkewSec: Double,
-        uwSkewSec: Double,
-        injectedAutoPlane: AutoLaserPlane.PlaneModel? = null,
-        cnnRecoveredCount: Int = 0,
-        useBoardPlane: Boolean = false,
-        wideYuv: LaserStripeFilter.YuvPlanes? = null,
-    ) {
-        var rawOffset = -1
-        var rawCount = 0
-        var existingCamOffset = -1
-        var existingCamCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
-                rawOffset = offset
-                rawCount = count
-            } else if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
-                existingCamOffset = offset
-                existingCamCount = count
-            }
-        }
-        if (rawOffset < 0 || rawCount < 4) {
-            lastStereoLaser = null
-            lastUwGate = null
-            lastUwGateMs = 0.0
-            return
-        }
-        refreshArDist()
-        // `out` already carries exact per-frame focus-compensated intrinsics K(D) written right
-        // after nativeProcess/nativeProcessAr (zero double-application).
-        val wFx = out[FrameResult.H.FX].toDouble()
-        val wFy = out[FrameResult.H.FY].toDouble()
-        val wCx = out[FrameResult.H.CX].toDouble()
-        val wCy = out[FrameResult.H.CY].toDouble()
-        if (!wFx.isFinite() || wFx <= 10.0 || !wFy.isFinite() || wFy <= 10.0) return
-
-        val wideCam = StereoLaserTriangulator.CameraModel(
-            wideW, wideH, wFx, wFy, wCx, wCy, arDist,
-        )
-
-        val prevPlane = autoLaserPlane.lockedPlane
-        // Once a rigid laser plane is locked (or calibrated), throttle the 4-15 ms epipolar UW
-        // cross-check:
-        //  - Hard lock (VIO-surface or calibrated board plane): 2 Hz (every 30th @ 60 fps)
-        //  - Soft stereo fallback lock (stereo_laser_direct + stereo plane): 10 Hz (every 6th @ 60 fps)
-        //    so `processed` FPS stays crisp (~45-55 fps) while VIO-surface refit runs.
-        //  - Unlocked plane: every frame so initial lock is instant.
-        val hardLocked = useBoardPlane ||
-            prevPlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
-            prevPlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT ||
-            (!stereoLaserDirect && prevPlane != null) ||
-            (recordingActive && prevPlane != null)
-        val softStereoLocked = prevPlane != null && !hardLocked
-        val needRefitAfStereoSeed = shouldRunRefitAfStereoSeed(
-            showPlaneRefitMarks = showPlaneRefitMarks,
-            activeAutoPlane = prevPlane,
-            priorGoodPlane = priorGoodAutoPlane,
-            refitAfPlane = refitAfStereoPlane.lockedPlane,
-        )
-        val skipStereoDuringVioRefit = showPlaneRefitMarks && vr != null && vr.initialized && !needRefitAfStereoSeed
-        val runEpipolarStereo = when {
-            skipStereoDuringVioRefit -> false
-            needRefitAfStereoSeed -> true
-            hardLocked -> (stereoLaserCheckCounter++ % (if (targetFps >= 50) 30 else 15)) == 0
-            softStereoLocked -> (stereoLaserCheckCounter++ % (if (targetFps >= 50) 6 else 3)) == 0
-            else -> {
-                stereoLaserCheckCounter = 0
-                true
-            }
-        }
-
-        val boxSpanM = targetTracker.cameraDepthSpanM(vioRigid)
-        val zMinMm = if (boxSpanM != null) {
-            (boxSpanM.first * 1000.0 - 100.0).coerceIn(100.0, 1400.0)
-        } else {
-            100.0
-        }
-        val zMaxMm = if (boxSpanM != null) {
-            (boxSpanM.second * 1000.0 + 100.0).coerceIn(maxOf(zMinMm + 100.0, 200.0), 1500.0)
-        } else {
-            1500.0
-        }
-
-        val uwGuess = rig.uwInfo.guess
-        val uwCam: StereoLaserTriangulator.CameraModel?
-        val dtSec: Double
-        if (uw != null && uwGuess != null && uwGuess.width > 1.0 && uwGuess.height > 1.0) {
-            val uwScale = activeUwFocalScale()
-            val uwScaled = VioRunner.scaleIntrinsicsWithCrop(
-                uwGuess.fx, uwGuess.fy, uwGuess.cx, uwGuess.cy,
-                uwGuess.width, uwGuess.height,
-                uw.width.toDouble(), uw.height.toDouble(),
-                crop = uwStreamCrop,
-            )
-            uwCam = StereoLaserTriangulator.CameraModel(
-                uw.width, uw.height,
-                uwScaled[0] * uwScale, uwScaled[1] * uwScale,
-                uwScaled[2], uwScaled[3],
-                uwGuess.dist,
-            )
-            val tdBiasSec = vr?.stereoUwMinusWideTdSec ?: 0.0
-            dtSec = (uw.timestampNs - wideTsNs) * 1e-9 + tdBiasSec
-        } else {
-            uwCam = null
-            dtSec = 0.0
-        }
-
-        fun applyUwPlaneReflectionGate(planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double) {
-            if (uw == null || uwCam == null) {
-                val lOff = diodeOffsetEstimator.lockedOffsetMm
-                if (lOff.isFinite()) {
-                    val tGate0 = System.nanoTime()
-                    val dr = DiodeRayReflectionFilter.filterInPlace(
-                        result = out, wideCam = wideCam,
-                        planeNx = planeNx, planeNy = planeNy, planeNz = planeNz, planeDMm = planeDMm,
-                        diodeOffsetMm = lOff, laserColor = laserColor,
-                        wideYuv = wideYuv, dist = arDist,
-                    )
-                    lastUwGateMs = (System.nanoTime() - tGate0) / 1e6
-                    lastUwGate = if (dr.applied) {
-                        StereoLaserTriangulator.UwPlaneGateResult(
-                            applied = true, keptCount = dr.keptCount,
-                            droppedCount = dr.droppedCount, totalCount = rawCount,
-                            confirmedCount = 0, inFovCount = 0, outOfFovCount = rawCount,
-                            diodeDroppedCount = dr.droppedCount,
-                        )
-                    } else null
-                } else {
-                    lastUwGate = null
-                    lastUwGateMs = 0.0
-                }
-                return
-            }
-            val tGate0 = System.nanoTime()
-            lastUwGate = StereoLaserTriangulator.gateReflectionsOnUwPlane(
-                result = out,
-                wideCam = wideCam,
-                uw = uw,
-                uwCam = uwCam,
-                tUwFromWide = rig.tUwFromWide,
-                planeNx = planeNx,
-                planeNy = planeNy,
-                planeNz = planeNz,
-                planeDMm = planeDMm,
-                laserColor = laserColor,
-                dtSec = dtSec,
-                omegaWide = if (haveVioTwist) frameOmegaCam else null,
-                velWide = if (haveVioTwist) frameVelCam else null,
-                wideSkewSec = wideSkewSec,
-                uwSkewSec = uwSkewSec,
-                dist = arDist,
-                wideYuv = wideYuv,
-                diodeEstimator = diodeOffsetEstimator,
-            )
-            lastUwGateMs = (System.nanoTime() - tGate0) / 1e6
-            persistDiodeOffsetIfDirty()
-        }
-
-        val res: StereoLaserTriangulator.Result? = if (runEpipolarStereo && uw != null && uwCam != null) {
-            var planePts: FloatArray? = null
-            var planeCount = 0
-            if (existingCamOffset >= 0 && existingCamCount > 0 &&
-                (useBoardPlane || !stereoLaserDirect || injectedAutoPlane != null)
-            ) {
-                val need = existingCamCount * 3
-                if (stereoPlanePtsScratch.size < need) {
-                    stereoPlanePtsScratch = FloatArray(maxOf(need, 4096 * 3))
-                }
-                System.arraycopy(out.data, existingCamOffset, stereoPlanePtsScratch, 0, need)
-                planePts = stereoPlanePtsScratch
-                planeCount = existingCamCount
-            }
-            StereoLaserTriangulator.triangulate(
-                widePx = out.data,
-                wideOffset = rawOffset,
-                wideCount = rawCount,
-                wideCam = wideCam,
-                uw = uw,
-                uwCam = uwCam,
-                tUwFromWide = rig.tUwFromWide,
-                laserColor = laserColor,
-                dtSec = dtSec,
-                omegaWide = if (haveVioTwist) frameOmegaCam else null,
-                velWide = if (haveVioTwist) frameVelCam else null,
-                planeLaserCamMm = planePts,
-                planeLaserCount = planeCount,
-                zMinMm = zMinMm,
-                zMaxMm = zMaxMm,
-                wideSkewSec = wideSkewSec,
-                uwSkewSec = uwSkewSec,
-            )
-        } else null
-        if (res != null) {
-            lastStereoLaser = res
-            // Signal B (read-only diagnostic): feed 2 Hz stereo plane-delta readout into the live
-            // drift monitor during recording for BOTH Board and Auto planes — NEVER mutates or
-            // unlocks the active plane mid-recording.
-            if (recordingActive && res.planeDeltaMedianMm.isFinite()) {
-                liveLaserDriftMonitor.feedStereoPlaneDelta(
-                    deltaMedianMm = res.planeDeltaMedianMm,
-                    deltaMadMm = res.planeDeltaMadMm,
-                    comparedCount = res.planeComparedCount,
-                    timestampNs = wideTsNs,
-                )
-            }
-        }
-        // Calibrated ChArUco `laser_plane.json` ALWAYS wins when active (`useBoardPlane == true`):
-        // epipolar 16 mm Wide↔UW stereo is diagnostic telemetry ONLY and must NEVER override
-        // `laser_plane.json`, replace `LASER_CAM`, or churn `auto_laser_plane.json`.
-        // Still run the `< 0.3 ms` live UW laser-plane reflection gate against `laser_plane.json`
-        // to strip off-plane glossy/mirror reflections from `LASER_RAW` & `LASER_CAM`.
-        if (useBoardPlane) {
-            if (res != null && res.planeDeltaMedianMm.isFinite() && kotlin.math.abs(res.planeDeltaMedianMm) > 25.0) {
-                val nowNs = System.nanoTime()
-                if (nowNs - lastBoardStereoDeltaLogNs >= 30_000_000_000L) {
-                    lastBoardStereoDeltaLogNs = nowNs
-                    Log.i(
-                        TAG,
-                        "Board laser_plane.json active (keeping calibrated plane; diagnostic stereo delta=%+.1f±%.1fmm ignored)".format(
-                            java.util.Locale.US, res.planeDeltaMedianMm, res.planeDeltaMadMm,
-                        ),
-                    )
-                }
-            }
-            val boardPlane = loadCalibPlaneCached()
-            if (boardPlane != null) {
-                applyUwPlaneReflectionGate(boardPlane[0], boardPlane[1], boardPlane[2], boardPlane[3])
-            } else {
-                lastUwGate = null
-                lastUwGateMs = 0.0
-            }
-            return
-        }
-
-        // Freeze the rigid laser plane while actively recording OR during a pre-scan VIO pass
-        // (once a plane is already locked) so orbiting a 3D object never unlocks or refits it.
-        val allowRefit = !recordingActive && !(preScanVioActive && prevPlane != null)
-        val speed = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
-            kotlin.math.sqrt(
-                frameVelCam[0] * frameVelCam[0] +
-                    frameVelCam[1] * frameVelCam[1] +
-                    frameVelCam[2] * frameVelCam[2],
-            )
-        } else Double.NaN
-        val omega = if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
-            kotlin.math.sqrt(
-                frameOmegaCam[0] * frameOmegaCam[0] +
-                    frameOmegaCam[1] * frameOmegaCam[1] +
-                    frameOmegaCam[2] * frameOmegaCam[2],
-            )
-        } else Double.NaN
-        val lowMotion = vr?.isZuptActive == true ||
-            (haveVioTwist && speed.isFinite() && omega.isFinite() && speed < 0.08 && omega < 0.35)
-        val motionOkForVioSurface = !haveVioTwist ||
-            ((!speed.isFinite() || speed < 0.25) && (!omega.isFinite() || omega < 0.45))
-
-        // Board-free VIO laser-plane calibration:
-        //  1) Primary: `VioOrbitLaserCalibrator` runs multi-view 3D VIO-orbit self-calibration
-        //     (`VioLaserPlaneRefiner.refineLiveOrbit`) directly on pure Stereo-UW-VIO camera poses
-        //     and undistorted Wide laser rays — zero dependence on sparse live VIO landmarks.
-        //  2) Fallback: `VioSurfaceLaserCalibrator` uses converged VIO landmarks on a flat desk
-        //     when the user sweeps a flat table without orbiting a 3D object, never overwriting a
-        //     locked `SOURCE_VIO_ORBIT [GOOD]` plane.
-        // Only run when explicitly refitting on the Calibrate tab (`showPlaneRefitMarks`), when no
-        // plane exists yet, or when upgrading a stereo-only fallback — NEVER silently refit an
-        // existing VIO plane while aiming at 3D objects on the Scan tab.
-        val curLockedBeforeVio = autoLaserPlane.lockedPlane
-        val shouldRunVioSurfaceCalib = showPlaneRefitMarks ||
-            curLockedBeforeVio == null ||
-            curLockedBeforeVio.source == AutoLaserPlane.SOURCE_STEREO
-        if (allowRefit && !usingCalibratedPlane && pendingBaselineJumpWarning == null &&
-            shouldRunVioSurfaceCalib &&
-            vr != null && vr.initialized && vioOnlyRigid != null && rawCount >= 10
-        ) {
-            val needUpgrade = showPlaneRefitMarks || curLockedBeforeVio == null || curLockedBeforeVio.source == AutoLaserPlane.SOURCE_STEREO
-            val vioSurfStride = if (needUpgrade) (if (targetFps >= 50) 2 else 1) else (if (targetFps >= 50) 6 else 3)
-            if ((vioSurfaceFeedCounter++ % vioSurfStride) == 0) {
-                val wantOrbitMode = boardFreePlaneMode == AppSettings.BoardFreePlaneMode.VIO_ORBIT
-                if (wantOrbitMode && rawCount >= 18) {
-                    val orbitSeed = autoLaserPlane.lockedPlane
-                        ?: priorGoodAutoPlane
-                        ?: vioSurfaceCalibrator.lockedPlane
-                    val vioTsSec = if (vr.stereoVioCamera != null) {
-                        (wideTsNs - (vr.stereoUwMinusWideTdSec * 1e9).toLong()) * 1e-9
-                    } else {
-                        wideTsNs * 1e-9
-                    }
-                    val orbitRsTwist = if (haveVioTwist && wideSkewSec > 0.0) {
-                        LaserRollingShutter.FrameTwist.create(
-                            skewSec = wideSkewSec,
-                            omegaX = frameOmegaCam[0],
-                            omegaY = frameOmegaCam[1],
-                            omegaZ = frameOmegaCam[2],
-                            velX = frameVelCam[0],
-                            velY = frameVelCam[1],
-                            velZ = frameVelCam[2],
-                            fy = wideCam.fy,
-                            cy = wideCam.cy,
-                            frameHeight = wideCam.height,
-                            dist = wideCam.dist,
-                        )
-                    } else null
-                    val dispatchResetSeq = onlinePlaneResetSeq.get()
-                    val dispatchRefitMarks = showPlaneRefitMarks
-                    vioOrbitCalibrator.feed(
-                        poseWorldToCam = vioOnlyRigid,
-                        widePx = out.data,
-                        wideOffset = rawOffset,
-                        wideCount = rawCount,
-                        wideCam = wideCam,
-                        vioTsSec = vioTsSec,
-                        seedPlane = orbitSeed,
-                        vioRebootEpoch = vr.rebootEpoch,
-                        motionAcceptable = motionOkForVioSurface,
-                        rsTwist = orbitRsTwist,
-                        asyncSolve = true,
-                        poseGraphDeltas6DoFProvider = { vr.exportPoseGraphDeltas6DoF() },
-                        fastGlobalBaProvider = {
-                            val sh = vr.snapshotGlobalVisualBa()
-                            val res = if (sh != 0L) VioRunner.solveFastLiveGlobalBaSnapshot(sh) else null
-                            val d = res?.deltas6DoF
-                            if (d != null) VioOrbitLaserCalibrator.FastBaBundle(d, res.optPointsWorldM) else null
-                        },
-                        onSolved = { orbitPlane ->
-                            handler.post { applyVioOrbitPlaneLocked(orbitPlane, dispatchResetSeq, dispatchRefitMarks) }
-                        },
-                    )
-                    if (showPlaneRefitMarks) {
-                        val nowOrbNs = System.nanoTime()
-                        if (nowOrbNs - lastVioOrbitDiagLogNs >= 1_000_000_000L) {
-                            lastVioOrbitDiagLogNs = nowOrbNs
-                            val ost = vioOrbitCalibrator.lastStatus
-                            Log.i(
-                                TAG,
-                                "VioOrbitDiag: fr=%d sec=%d/%d az=%.0f/%.0fdeg err=%.2fmm ba=%s solving=%s reason=%s diag=%s".format(
-                                    java.util.Locale.US,
-                                    ost.framesAccepted, ost.sectorsPopulated, ost.requiredSectors,
-                                    ost.azimuthSpanDeg, ost.requiredSpanDeg,
-                                    if (ost.alignErrorMm.isFinite()) ost.alignErrorMm else -1.0,
-                                    if (ost.baSolving) "RUN" else if (ost.baPolished) "OK" else "no",
-                                    ost.solving, ost.rejectReason, ost.lastSolveDiag,
-                                ),
-                            )
-                        }
-                    }
-                }
-                // Run 12–56 cm VIO-Surface distance-bin calibrator whenever DISTANCE_SWEEP mode is
-                // selected (including during interactive Refit Plane so the on-screen 12–56 cm meter
-                // fills live), or as a flat-desk background fallback when VIO-Orbit hasn't locked yet.
-                val skipVioSurface = (wantOrbitMode && showPlaneRefitMarks) ||
-                    (wantOrbitMode && (vioOrbitCalibrator.lockedPlane != null ||
-                        autoLaserPlane.lockedPlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT))
-                val landmarks = if (!skipVioSurface) runCatching { vr.getWorldLandmarks(256) }.getOrNull() ?: FloatArray(0) else FloatArray(0)
-                val loopAnchors = if (!skipVioSurface) runCatching { vr.getLoopAnchorPointsWorld(384) }.getOrNull() ?: FloatArray(0) else FloatArray(0)
-                if (!skipVioSurface && landmarks.size + loopAnchors.size >= 18) {
-                    val vioSurfPlane = vioSurfaceCalibrator.feed(
-                        worldLandmarksM = landmarks,
-                        poseWorldToCam = vioOnlyRigid,
-                        widePx = out.data,
-                        wideOffset = rawOffset,
-                        wideCount = rawCount,
-                        wideCam = wideCam,
-                        vioRebootEpoch = vr.rebootEpoch,
-                        allowRefit = true,
-                        motionAcceptable = motionOkForVioSurface,
-                        loopAnchorPointsM = loopAnchors,
-                        loopClosureEpoch = vr.loopClosureCount,
-                    )
-                    val allowAcceptSurf = if (showPlaneRefitMarks) {
-                        !wantOrbitMode
-                    } else {
-                        vioOrbitCalibrator.lockedPlane == null &&
-                            autoLaserPlane.lockedPlane?.source != AutoLaserPlane.SOURCE_VIO_ORBIT
-                    }
-                    if (vioSurfPlane != null && vioSurfPlane !== lastVioSurfacePlaneRef && allowAcceptSurf) {
-                        lastVioSurfacePlaneRef = vioSurfPlane
-                        autoLaserPlane.seedPlane(vioSurfPlane)
-                        if (showPlaneRefitMarks) {
-                            // Interactive 12–56 cm Distance Sweep refit: keep candidate live in memory
-                            // for explicit "Save Plane" confirmation without clobbering disk mid-sweep.
-                            hasUnsavedAutoPlane = true
-                            pendingBaselineJumpWarning = null
-                            pendingBaselineJumpPlane = null
-                        } else if (vioSurfPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
-                            val prior = priorGoodAutoPlane
-                            val jump = if (prior != null) {
-                                AutoLaserPlane.checkBaselineJump(prior.baselineMm, vioSurfPlane.baselineMm)
-                            } else null
-                            if (jump != null && prior != null) {
-                                pendingBaselineJumpWarning = jump
-                                pendingBaselineJumpPlane = vioSurfPlane
-                                Log.w(TAG, jump.message())
-                                baselineJumpListener?.invoke(jump, prior, vioSurfPlane)
-                            } else {
-                                pendingBaselineJumpWarning = null
-                                pendingBaselineJumpPlane = null
-                                priorGoodAutoPlane = vioSurfPlane
-                            }
-                        }
-                        Log.i(
-                            TAG,
-                            "VioSurfaceLaserCalibrator locked [%s]: B=%.1fmm yaw=%+.2fdeg roll=%+.2fdeg mad=%.2fmm desk=%.2fmm az=%.0fdeg inl=%d/%d(%.0f%%) zSpan=%.0fmm(%.0f-%.0f) ySpan=%.0fmm bias=%.2fmm est30cm=±%.1fmm bins=%d f=%d n=(%.4f,%.4f,%.4f)".format(
-                                java.util.Locale.US,
-                                vioSurfPlane.qualityGrade().label,
-                                vioSurfPlane.baselineMm, vioSurfPlane.yawDeg, vioSurfPlane.rollDeg,
-                                vioSurfPlane.residualMadMm,
-                                if (vioSurfPlane.deskMadMm.isFinite()) vioSurfPlane.deskMadMm else -1.0,
-                                if (vioSurfPlane.azimuthSpanDeg.isFinite()) vioSurfPlane.azimuthSpanDeg else -1.0,
-                                vioSurfPlane.inlierCount, vioSurfPlane.totalPoints, vioSurfPlane.inlierFrac * 100.0,
-                                vioSurfPlane.zSpanMm,
-                                if (vioSurfPlane.zMinMm.isFinite()) vioSurfPlane.zMinMm else 0.0,
-                                if (vioSurfPlane.zMaxMm.isFinite()) vioSurfPlane.zMaxMm else 0.0,
-                                if (vioSurfPlane.ySpanMm.isFinite()) vioSurfPlane.ySpanMm else 0.0,
-                                if (vioSurfPlane.maxBinBiasMm.isFinite()) vioSurfPlane.maxBinBiasMm else -1.0,
-                                if (vioSurfPlane.estErr30cmMm.isFinite()) vioSurfPlane.estErr30cmMm else -1.0,
-                                vioSurfPlane.activeBins, vioSurfPlane.framesAccepted,
-                                vioSurfPlane.nx, vioSurfPlane.ny, vioSurfPlane.nz,
-                            ),
-                        )
-                    }
-                    if (showPlaneRefitMarks) {
-                        val nowDiagNs = System.nanoTime()
-                        if (nowDiagNs - lastVioSurfaceDiagLogNs >= 1_000_000_000L) {
-                            lastVioSurfaceDiagLogNs = nowDiagNs
-                            val dg = vioSurfaceCalibrator.lastDiag
-                            val st = vioSurfaceCalibrator.lastStatus
-                            Log.i(
-                                TAG,
-                                "VioSurfaceDiag: lm=%d anc=%d front=%d inl=%d(%.0f%%) mad=%.1fmm px=%d add=%d bins=%d/%d span=%.0fmm az=%.0fdeg pts=%d/%d reason=%s solve=%s".format(
-                                    java.util.Locale.US,
-                                    dg.lmCount, dg.anchorCount, dg.frontCount,
-                                    dg.bestInliers, dg.inlierFrac * 100.0,
-                                    if (dg.surfaceMadMm.isFinite()) dg.surfaceMadMm else -1.0,
-                                    dg.laserCount, dg.addedPoints,
-                                    st.activeBins, st.requiredBins, st.zSpanMm, st.azimuthSpanDeg,
-                                    st.totalPoints, st.requiredPoints, dg.rejectReason, dg.solveReason,
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // During explicit board-free VIO-surface Refit Plane (`showPlaneRefitMarks`), NEVER let
-        // noisy 15 mm stereo race in and lock `source=stereo` ahead of `VioSurfaceLaserCalibrator`.
-        val blockStereoDuringVioRefit = showPlaneRefitMarks && vr != null
-        if (blockStereoDuringVioRefit && res != null && res.pointCount >= 16 && refitAfStereoPlane.lockedPlane == null) {
-            // Cold first-time calibration with no prior plane: lock a private AF-only stereo plane
-            // in ~5 frames so Live Laser AF stays active at 60 Hz without touching `autoLaserPlane`.
-            refitAfStereoPlane.feedStereoPoints(
-                res.pointsWideMm, res.pointCount,
-                allowRefit = true,
-                lowMotion = lowMotion,
-            )
-        }
-        val activePlane = if (res != null && res.pointCount >= 16 && !blockStereoDuringVioRefit) {
-            autoLaserPlane.feedStereoPoints(
-                res.pointsWideMm, res.pointCount,
-                allowRefit = allowRefit,
-                lowMotion = lowMotion,
-            )
-        } else {
-            autoLaserPlane.lockedPlane ?: prevPlane
-        }
-        val nowPlaneSaveNs = System.nanoTime()
-        val planeSourceUpgraded = activePlane != null && activePlane.source != lastSavedAutoPlaneRef?.source
-        val maxSaveMadMm = if (activePlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
-            activePlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT
-        ) 3.8 else 2.4
-        // Never persist a noisy 15 mm stereo-only fallback onto disk while actively refitting a
-        // board-free VIO-surface plane — otherwise aborting early traps scans on source=stereo.
-        val blockStereoPersistDuringRefit =
-            showPlaneRefitMarks && activePlane?.source == AutoLaserPlane.SOURCE_STEREO
-        if (activePlane != null && activePlane !== lastSavedAutoPlaneRef && allowRefit &&
-            !showPlaneRefitMarks &&
-            pendingBaselineJumpWarning == null &&
-            !blockStereoPersistDuringRefit &&
-            activePlane.residualMadMm <= maxSaveMadMm &&
-            (planeSourceUpgraded || lastAutoPlaneSaveNs == 0L || (nowPlaneSaveNs - lastAutoPlaneSaveNs) >= 3_000_000_000L)
-        ) {
-            hasUnsavedAutoPlane = false
-            lastSavedAutoPlaneRef = activePlane
-            lastAutoPlaneSaveNs = nowPlaneSaveNs
-            runCatching {
-                autoPlaneSaveExecutor.execute {
-                    autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                }
-            }
-        }
-        if (activePlane != null &&
-            (!lastLoggedAutoPlaneBaselineMm.isFinite() ||
-                kotlin.math.abs(activePlane.baselineMm - lastLoggedAutoPlaneBaselineMm) > 2.0)
-        ) {
-            lastLoggedAutoPlaneBaselineMm = activePlane.baselineMm
-            Log.i(
-                TAG,
-                "AutoLaserPlane locked: baseline=%.1fmm mad=%.2fmm inliers=%d zSpan=%.0fmm n=(%.3f,%.3f,%.3f)".format(
-                    java.util.Locale.US,
-                    activePlane.baselineMm, activePlane.residualMadMm,
-                    activePlane.inlierCount, activePlane.zSpanMm,
-                    activePlane.nx, activePlane.ny, activePlane.nz,
-                ),
-            )
-        }
-        if (activePlane != null) {
-            val rustAlreadyTriangulated =
-                injectedAutoPlane === activePlane && cnnRecoveredCount == 0 && existingCamCount >= 4
-            if (rustAlreadyTriangulated) {
-                clipLaserCamByDepth(out, 80f, 1100f)
-            } else {
-                val need = rawCount * 3
-                if (planeTriangulateScratch.size < need) {
-                    planeTriangulateScratch = FloatArray(maxOf(need, 4096 * 3))
-                }
-                val triCount = AutoLaserPlane.triangulateWidePixelsInto(
-                    activePlane, out.data, rawOffset, rawCount, wideCam, planeTriangulateScratch,
-                )
-                if (triCount >= 4) {
-                    StereoLaserTriangulator.injectLaserCamIntoResult(out, planeTriangulateScratch, triCount)
-                } else {
-                    // Never fall back to noisy un-constrained per-frame stereo points (or stale
-                    // mismatched calibrated points) once the rigid laser plane is locked.
-                    StereoLaserTriangulator.replaceLaserCamInResult(out, FloatArray(0), 0)
-                }
-            }
-            if (!showPlaneRefitMarks) {
-                applyUwPlaneReflectionGate(activePlane.nx, activePlane.ny, activePlane.nz, -activePlane.dMm)
-            } else {
-                lastUwGate = null
-                lastUwGateMs = 0.0
-            }
-        } else {
-            // Board-Free Laser Calibration (`showPlaneRefitMarks`) clears `autoLaserPlane.lockedPlane`
-            // so VIO-orbit can solve fresh; still triangulate `LASER_CAM` from the private AF fallback
-            // plane (`< 0.03 ms`, never fed to VIO or `VioOrbitLaserCalibrator`) so Live Laser AF
-            // stays continuously active while orbiting!
-            val afFallback = selectRefitAfFallbackPlane(
-                showPlaneRefitMarks = showPlaneRefitMarks,
-                activeAutoPlane = null,
-                priorGoodPlane = priorGoodAutoPlane,
-                refitAfPlane = refitAfStereoPlane.lockedPlane,
-            )
-            val afTriCount = if (afFallback != null && rawCount >= 4) {
-                val need = rawCount * 3
-                if (planeTriangulateScratch.size < need) {
-                    planeTriangulateScratch = FloatArray(maxOf(need, 4096 * 3))
-                }
-                AutoLaserPlane.triangulateWidePixelsInto(
-                    afFallback, out.data, rawOffset, rawCount, wideCam, planeTriangulateScratch,
-                )
-            } else 0
-            if (afTriCount >= 4) {
-                StereoLaserTriangulator.injectLaserCamIntoResult(out, planeTriangulateScratch, afTriCount)
-                lastUwGate = null
-                lastUwGateMs = 0.0
-            } else if (res != null && res.pointCount >= 4) {
-                StereoLaserTriangulator.injectLaserCamIntoResult(out, res.pointsWideMm, res.pointCount)
-                lastUwGate = null
-                lastUwGateMs = 0.0
-            } else {
-                if (injectedAutoPlane != null) {
-                    StereoLaserTriangulator.replaceLaserCamInResult(out, FloatArray(0), 0)
-                }
-                lastUwGate = null
-                lastUwGateMs = 0.0
-            }
-        }
-    }
-
-    private fun clearOnlinePlaneRing() {
-        onlinePlaneKfs.clear()
-        onlinePlaneYawsDeg.clear()
-        onlinePlaneLastPose = null
-        onlinePlaneRef = null
-    }
-
-    /**
-     * Retains a compact 140-keyframe ring buffer of pre-RS camera-frame laser rays + VIO poses
-     * while idle (`!recordingActive && autoLaserPlane.lockedPlane != null`) spaced `>= 3°` or `>= 3 cm`.
-     * Once yaw span reaches `>= 45°` (`>= 24 KFs`, throttled to at most once per 15 s), dispatches
-     * [VioLaserPlaneRefiner.refineRollOnly] asynchronously on [autoPlaneSaveExecutor] and seeds/persists
-     * `auto_laser_plane.json` back onto [autoLaserPlane] on the processing thread when improved.
-     */
-    private fun maybeRecordOnlinePlaneKeyframe(
-        out: FrameResult,
-        vioRigid: RigidPose,
-        lockedPlane: AutoLaserPlane.PlaneModel,
-    ) {
-        if (showPlaneRefitMarks || pendingBaselineJumpWarning != null ||
-            lockedPlane.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
-            (lockedPlane.source == AutoLaserPlane.SOURCE_VIO_ORBIT &&
-                lockedPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD)
-        ) return
-        val resetSeq = onlinePlaneResetSeq.get()
-        if (resetSeq != seenOnlinePlaneResetSeq || onlinePlaneRef !== lockedPlane) {
-            seenOnlinePlaneResetSeq = resetSeq
-            clearOnlinePlaneRing()
-            onlinePlaneRef = lockedPlane
-        }
-        val prev = onlinePlaneLastPose
-        if (prev != null && !exceedsOnlineKfSpacing(prev, vioRigid)) {
-            return
-        }
-        var camOff = -1
-        var camCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
-                camOff = offset
-                camCount = count
-            }
-        }
-        if (camOff < 0 || camCount < ONLINE_PLANE_MIN_PTS_PER_KF) return
-
-        val step = maxOf(1, (camCount + ONLINE_PLANE_MAX_PTS_PER_KF - 1) / ONLINE_PLANE_MAX_PTS_PER_KF)
-        val cap = (camCount + step - 1) / step
-        val ptsM = FloatArray(cap * 3)
-        var w = 0
-        var i = 0
-        while (i < camCount && w < cap) {
-            val b = camOff + i * 3
-            val x = out.data[b]
-            val y = out.data[b + 1]
-            val z = out.data[b + 2]
-            if (x.isFinite() && y.isFinite() && z.isFinite() && z in 80f..1100f) {
-                ptsM[w * 3] = x * 0.001f
-                ptsM[w * 3 + 1] = y * 0.001f
-                ptsM[w * 3 + 2] = z * 0.001f
-                w++
-            }
-            i += step
-        }
-        if (w < ONLINE_PLANE_MIN_PTS_PER_KF) return
-        val packed = if (w == cap) ptsM else ptsM.copyOf(w * 3)
-        val r = vioRigid.r
-        val yawDeg = Math.toDegrees(kotlin.math.atan2(r[7], r[6]))
-        if (!yawDeg.isFinite()) return
-
-        if (onlinePlaneKfs.size >= ONLINE_PLANE_RING_CAP) {
-            onlinePlaneKfs.removeFirst()
-            onlinePlaneYawsDeg.removeFirst()
-        }
-        onlinePlaneKfs.addLast(VioLaserPlaneRefiner.InputFrame(vioRigid, packed))
-        onlinePlaneYawsDeg.addLast(yawDeg)
-        onlinePlaneLastPose = vioRigid
-
-        if (onlinePlaneKfs.size < ONLINE_PLANE_MIN_KFS) return
-        val nowNs = System.nanoTime()
-        if (lastOnlinePlaneRefineNs != 0L && (nowNs - lastOnlinePlaneRefineNs) < ONLINE_PLANE_INTERVAL_NS) {
-            return
-        }
-        if (onlinePlaneInFlight.get()) return
-        val yawSpanDeg = maxPairwiseYawSpanDeg(onlinePlaneYawsDeg)
-        if (yawSpanDeg < ONLINE_PLANE_MIN_YAW_SPAN_DEG) return
-
-        val snapshot = ArrayList(onlinePlaneKfs)
-        val planeAtDispatch = lockedPlane
-        lastOnlinePlaneRefineNs = nowNs
-        if (!onlinePlaneInFlight.compareAndSet(false, true)) return
-        runCatching {
-            autoPlaneSaveExecutor.execute {
-                try {
-                    val res = VioLaserPlaneRefiner.refineRollOnly(snapshot)
-                    if (res != null && !recordingActive) {
-                        handler.post {
-                            if (!recordingActive && autoLaserPlane.lockedPlane === planeAtDispatch) {
-                                autoLaserPlane.seedPlane(res.refinedPlane)
-                                val seeded = autoLaserPlane.lockedPlane
-                                if (seeded != null) {
-                                    clearOnlinePlaneRing()
-                                    onlinePlaneRef = seeded
-                                    lastSavedAutoPlaneRef = seeded
-                                    lastAutoPlaneSaveNs = System.nanoTime()
-                                    runCatching {
-                                        autoPlaneSaveExecutor.execute {
-                                            autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                                        }
-                                    }
-                                    Log.i(
-                                        TAG,
-                                        "Online VIO roll refine: ny %.4f->%.4f mad %.2f->%.2fmm span=%.0fdeg kfs=%d".format(
-                                            java.util.Locale.US,
-                                            res.initialPlane.ny, res.refinedPlane.ny,
-                                            res.initialErrorMm, res.refinedErrorMm,
-                                            res.viewAngleSpanDeg, snapshot.size,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Online VIO roll refine failed", t)
-                } finally {
-                    onlinePlaneInFlight.set(false)
-                }
-            }
-        }.onFailure {
-            onlinePlaneInFlight.set(false)
-        }
-    }
-
-    private fun exceedsOnlineKfSpacing(a: RigidPose, b: RigidPose): Boolean {
-        val ar = a.r; val br = b.r
-        val tr = ar[0] * br[0] + ar[1] * br[1] + ar[2] * br[2] +
-            ar[3] * br[3] + ar[4] * br[4] + ar[5] * br[5] +
-            ar[6] * br[6] + ar[7] * br[7] + ar[8] * br[8]
-        val rotDeg = Math.toDegrees(kotlin.math.acos(((tr - 1.0) * 0.5).coerceIn(-1.0, 1.0)))
-        if (rotDeg >= ONLINE_PLANE_MIN_ROT_DEG) return true
-        val at = a.t; val bt = b.t
-        val acx = -(ar[0] * at[0] + ar[3] * at[1] + ar[6] * at[2])
-        val acy = -(ar[1] * at[0] + ar[4] * at[1] + ar[7] * at[2])
-        val acz = -(ar[2] * at[0] + ar[5] * at[1] + ar[8] * at[2])
-        val bcx = -(br[0] * bt[0] + br[3] * bt[1] + br[6] * bt[2])
-        val bcy = -(br[1] * bt[0] + br[4] * bt[1] + br[7] * bt[2])
-        val bcz = -(br[2] * bt[0] + br[5] * bt[1] + br[8] * bt[2])
-        val dx = bcx - acx; val dy = bcy - acy; val dz = bcz - acz
-        return (dx * dx + dy * dy + dz * dz) >= ONLINE_PLANE_MIN_TRANS_M * ONLINE_PLANE_MIN_TRANS_M
-    }
-
-    private fun maxPairwiseYawSpanDeg(yaws: ArrayDeque<Double>): Double {
-        val n = yaws.size
-        var maxSpan = 0.0
-        for (i in 0 until n) {
-            val yi = yaws[i]
-            for (j in i + 1 until n) {
-                var d = kotlin.math.abs(yaws[j] - yi)
-                if (d > 180.0) d = 360.0 - d
-                if (d > maxSpan) maxSpan = d
-            }
-        }
-        return maxSpan
-    }
-
-    /**
-     * Loads and caches the calibrated ChArUco laser plane (`n · X = d`, camera frame mm) from
-     * `laser_plane.json` and triangulates all `LASER_RAW` pixels onto it when live CNN recovery
-     * added dark-surface pixels not yet present in `LASER_CAM`.
-     */
-    private fun triangulateCalibPlaneIfNeeded(out: FrameResult, wideW: Int, wideH: Int) {
-        val plane = loadCalibPlaneCached() ?: return
-        var rawOffset = -1
-        var rawCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0) {
-                rawOffset = offset
-                rawCount = count
-            }
-        }
-        if (rawOffset < 0 || rawCount <= 0) return
-        refreshArDist()
-        // `out` already holds exact per-frame K(D).
-        val wFx = out[FrameResult.H.FX].toDouble()
-        val wFy = out[FrameResult.H.FY].toDouble()
-        val wCx = out[FrameResult.H.CX].toDouble()
-        val wCy = out[FrameResult.H.CY].toDouble()
-        if (!wFx.isFinite() || wFx <= 10.0 || !wFy.isFinite() || wFy <= 10.0) return
-        val wideCam = StereoLaserTriangulator.CameraModel(
-            wideW, wideH, wFx, wFy, wCx, wCy, arDist,
-        )
-        val nx = plane[0]; val ny = plane[1]; val nz = plane[2]; val d = plane[3]
-        val pts = FloatArray(rawCount * 3)
-        val norm = DoubleArray(2)
-        var outN = 0
-        for (i in 0 until rawCount) {
-            val u = out.data[rawOffset + i * 2].toDouble()
-            val v = out.data[rawOffset + i * 2 + 1].toDouble()
-            if (!u.isFinite() || !v.isFinite()) continue
-            StereoLaserTriangulator.undistortPixel(u, v, wideCam, norm)
-            val denom = nx * norm[0] + ny * norm[1] + nz
-            if (!denom.isFinite() || kotlin.math.abs(denom) <= 0.025) continue
-            val z = d / denom
-            if (!z.isFinite() || z < 80.0 || z > 1100.0) continue
-            pts[outN * 3] = (norm[0] * z).toFloat()
-            pts[outN * 3 + 1] = (norm[1] * z).toFloat()
-            pts[outN * 3 + 2] = z.toFloat()
-            outN++
-        }
-        if (outN >= 4) {
-            StereoLaserTriangulator.injectLaserCamIntoResult(out, pts, outN)
-        } else {
-            StereoLaserTriangulator.replaceLaserCamInResult(out, FloatArray(0), 0)
-        }
-    }
-
-    private fun loadCalibPlaneCached(): DoubleArray? {
-        if (!calibLaserPlaneFile.isFile) {
-            calibPlaneMtime = -1L
-            calibPlaneND = null
-            calibPlaneEngineOk = false
-            return null
-        }
-        val mt = calibLaserPlaneFile.lastModified()
-        if (mt == calibPlaneMtime) return calibPlaneND
-        calibPlaneMtime = mt
-        calibPlaneEngineOk = true
-        lastLoggedPlaneKey = ""
-        calibPlaneND = runCatching {
-            val j = org.json.JSONObject(calibLaserPlaneFile.readText())
-            val arr = j.optJSONArray("n") ?: j.optJSONArray("normal") ?: return@runCatching null
-            if (arr.length() < 3) return@runCatching null
-            val nx = arr.getDouble(0); val ny = arr.getDouble(1); val nz = arr.getDouble(2)
-            val d = j.getDouble("d")
-            val len = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
-            if (!len.isFinite() || len < 1e-6 || !d.isFinite()) return@runCatching null
-            doubleArrayOf(nx / len, ny / len, nz / len, d / len)
-        }.getOrNull()
-        return calibPlaneND
-    }
-
-    private fun logActiveLaserPlaneIfChanged(
-        decision: PlaneSelectionDecision,
-        calibPlane: DoubleArray?,
-        autoPlane: AutoLaserPlane.PlaneModel?,
-        enginePlaneOk: Boolean,
-        enginePlaneStale: Boolean,
-    ) {
-        val key = when (decision.source) {
-            ActivePlaneSource.BOARD_CALIB -> {
-                if (calibPlane != null) {
-                    "BOARD:%.3f,%.3f,%.3f,%.2f".format(
-                        java.util.Locale.US, calibPlane[0], calibPlane[1], calibPlane[2], calibPlane[3],
-                    )
-                } else {
-                    "BOARD:engine"
-                }
-            }
-            ActivePlaneSource.AUTO_PLANE -> {
-                val ap = autoPlane
-                "AUTO:%s:%.1f:%.3f,%.3f,%.3f:direct=%b:stale=%b".format(
-                    java.util.Locale.US,
-                    ap?.source ?: "?",
-                    ap?.baselineMm ?: -1.0,
-                    ap?.nx ?: 0.0, ap?.ny ?: 0.0, ap?.nz ?: 0.0,
-                    stereoLaserDirect,
-                    decision.boardStaleFallback,
-                )
-            }
-            ActivePlaneSource.NONE -> {
-                "NONE:ok=%b:stale=%b:direct=%b:stereo=%b".format(
-                    java.util.Locale.US, enginePlaneOk, enginePlaneStale, stereoLaserDirect, stereoLaserEnabled,
-                )
-            }
-        }
-        if (key == lastLoggedPlaneKey) return
-        lastLoggedPlaneKey = key
-        when (decision.source) {
-            ActivePlaneSource.BOARD_CALIB -> {
-                if (calibPlane != null) {
-                    Log.i(
-                        TAG,
-                        "Active laser plane: BOARD laser_plane.json baseline=%.1fmm n=(%.4f,%.4f,%.4f) d=%.2fmm".format(
-                            java.util.Locale.US,
-                            kotlin.math.abs(calibPlane[3]), calibPlane[0], calibPlane[1], calibPlane[2], calibPlane[3],
-                        ),
-                    )
-                } else {
-                    Log.i(TAG, "Active laser plane: BOARD laser_plane.json (engine PLANE_OK=true)")
-                }
-            }
-            ActivePlaneSource.AUTO_PLANE -> {
-                val ap = autoPlane
-                if (decision.boardStaleFallback) {
-                    Log.w(
-                        TAG,
-                        "Board laser_plane.json STALE/unusable (PLANE_OK=%b, PLANE_STALE=%b) — falling back to AutoLaserPlane (%s, baseline=%.1fmm n=(%.3f,%.3f,%.3f))".format(
-                            java.util.Locale.US,
-                            enginePlaneOk, enginePlaneStale,
-                            ap?.source ?: "?", ap?.baselineMm ?: -1.0,
-                            ap?.nx ?: 0.0, ap?.ny ?: 0.0, ap?.nz ?: 0.0,
-                        ),
-                    )
-                } else {
-                    Log.i(
-                        TAG,
-                        "Active laser plane: AutoLaserPlane (source=%s, direct=%b) baseline=%.1fmm mad=%.2fmm n=(%.4f,%.4f,%.4f)".format(
-                            java.util.Locale.US,
-                            ap?.source ?: "?", stereoLaserDirect,
-                            ap?.baselineMm ?: -1.0, ap?.residualMadMm ?: -1.0,
-                            ap?.nx ?: 0.0, ap?.ny ?: 0.0, ap?.nz ?: 0.0,
-                        ),
-                    )
-                }
-            }
-            ActivePlaneSource.NONE -> {
-                if (decision.boardStaleFallback) {
-                    Log.w(
-                        TAG,
-                        "Active laser plane: NONE — Board laser_plane.json STALE/unusable (PLANE_OK=%b, PLANE_STALE=%b) and no AutoLaserPlane locked".format(
-                            java.util.Locale.US, enginePlaneOk, enginePlaneStale,
-                        ),
-                    )
-                } else {
-                    Log.i(
-                        TAG,
-                        "Active laser plane: NONE (uncalibrated; stereo=%b, direct=%b)".format(
-                            java.util.Locale.US, stereoLaserEnabled, stereoLaserDirect,
-                        ),
-                    )
-                }
-            }
-        }
-    }
-
-    /** Compacts `LASER_CAM` points in [out] to keep only `z in [minMm, maxMm]`. */
-    private fun clipLaserCamByDepth(out: FrameResult, minMm: Float, maxMm: Float) {
-        if (runCatching { NativeLib.hasSuperVins }.getOrDefault(false)) {
-            val newLen = runCatching {
-                NativeLib.nativeClipLaserCamByDepth(out.data, out.length, minMm, maxMm)
-            }.getOrDefault(-1)
-            if (newLen > 0) {
-                out.length = newLen
-                return
-            }
-        }
-        var camOff = -1
-        var camCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
-                camOff = offset
-                camCount = count
-            }
-        }
-        if (camOff < 0 || camCount <= 0) return
-        val needed = camCount * 3
-        if (laserClipScratch.size < needed) {
-            laserClipScratch = FloatArray(needed)
-        }
-        val dst = laserClipScratch
-        var kept = 0
-        for (i in 0 until camCount) {
-            val b = camOff + i * 3
-            val x = out.data[b]
-            val y = out.data[b + 1]
-            val z = out.data[b + 2]
-            if (x.isFinite() && y.isFinite() && z.isFinite() && z in minMm..maxMm) {
-                val w = kept * 3
-                dst[w] = x
-                dst[w + 1] = y
-                dst[w + 2] = z
-                kept++
-            }
-        }
-        if (kept < camCount) {
-            StereoLaserTriangulator.replaceLaserCamInResult(out, dst, kept)
-        }
-    }
-
-    /**
-     * Clamps a live AF target diopter (Box AF or Live Laser AF) to the calibrated `K(D)` curve
-     * range (with `±0.35 D` padding), or falls back to the VIO-safe band around `refFocusDiopters`
-     * when no empirical multi-focus curve is installed.
-     */
-    internal fun clampAfDiopters(rawD: Double): Double = clampAfDioptersToModel(
-        rawD = rawD,
-        maxFocusDiopters = maxFocusDiopters.toDouble(),
-        refFocusDiopters = refFocusDiopters.toDouble(),
-        maxDriftD = maxLaserFocusDriftD,
-        calibratedRangeDiopters = focusIntrinsicsModel.calibratedRangeDiopters,
-    )
-
-    /**
-     * Rough-Mesh × Laser-Plane (or 3D Scan Box center fallback) autofocus:
-     * drives Wide VCM focus directly to the front surface where the calibrated laser plane slices
-     * the rough mesh (trimmed by live on-object laser points when present), clamped to the
-     * calibrated `K(D)` curve range. Actual physical `LENS_FOCUS_DISTANCE` drives `K(D)`.
-     */
-    private fun updateBoxAf(
-        upd: TargetTracker3D.FrameUpdate?,
-        meshSlice: RoughMesh3D.FocusSliceResult? = null,
-    ) {
-        if (meshSlice != null && meshSlice.valid && meshSlice.focusDiopters.isFinite() && meshSlice.focusDiopters > 0.2f) {
-            val clamped = clampAfDiopters(meshSlice.focusDiopters.toDouble())
-            smoothedBoxFocusD = if (smoothedBoxFocusD.isFinite()) {
-                smoothedBoxFocusD * 0.65 + clamped * 0.35
-            } else clamped
-            lastBoxFocusDiopters = smoothedBoxFocusD.toFloat()
-            boxAfListener?.invoke(
-                meshSlice.normCx, meshSlice.normCy,
-                meshSlice.normHalfW, meshSlice.normHalfH,
-                lastBoxFocusDiopters,
-            )
-            return
-        }
-        if (upd == null) {
-            smoothedBoxFocusD = Double.NaN
-            lastBoxFocusDiopters = Float.NaN
-            return
-        }
-        if (!upd.visible) return
-        val boxD = upd.boxFocusDiopters
-        val targetD = if (boxD.isFinite() && boxD > 0.2f) {
-            val clamped = clampAfDiopters(boxD.toDouble())
-            smoothedBoxFocusD = if (smoothedBoxFocusD.isFinite()) {
-                smoothedBoxFocusD * 0.70 + clamped * 0.30
-            } else clamped
-            lastBoxFocusDiopters = smoothedBoxFocusD.toFloat()
-            lastBoxFocusDiopters
-        } else {
-            lastBoxFocusDiopters = Float.NaN
-            Float.NaN
-        }
-        boxAfListener?.invoke(upd.boxNormCx, upd.boxNormCy, upd.boxNormHalfW, upd.boxNormHalfH, targetD)
-    }
-
-    /**
-     * Straight-line break Live Laser AF: detects where a scanned object protrudes off the flat
-     * background laser line (works anywhere on screen regardless of phone tilt), focuses directly
-     * onto that object break, and applies a brief hold delay on sudden large depth jumps.
-     */
-    private fun updateLiveLaserAf(spotReading: LaserAfSpotTracker.SpotReading?) {
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        val targetD = laserAfTracker.update(spotReading, nowMs, scanning = recordingActive) { rawD ->
-            clampAfDiopters(rawD)
-        }
-        if (!targetD.isFinite() || targetD <= 0.2f) return
-        lastLaserFocusDiopters = targetD
-        smoothedLiveLaserD = targetD.toDouble()
-        if (liveLaserAfEnabled) {
-            liveLaserAfListener?.invoke(targetD)
-        }
-    }
-
-    /** Detects all distinct depths on the live laser line, drives focus sweep only when multi-depth, and applies dynamic DOF sharpness gate. */
-    private fun runFocusSweepPass(out: FrameResult, timestampNs: Long, haveVioTwist: Boolean) {
-        var camOff = -1
-        var camCount = 0
-        out.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
-                camOff = offset
-                camCount = count
-            }
-        }
-        val slice = if (focusSweep.enabled && camOff >= 0 && camCount > 0) {
-            val need = camCount * 3
-            if (focusSweepPtsScratch.size < need) {
-                focusSweepPtsScratch = FloatArray(maxOf(need, 4096 * 3))
-            }
-            System.arraycopy(out.data, camOff, focusSweepPtsScratch, 0, need)
-            focusSweepPtsScratch
-        } else null
-        val actualD = actualFocusDioptersProvider?.invoke(timestampNs) ?: Float.NaN
-        val handSpeed = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
-            kotlin.math.sqrt(
-                frameVelCam[0] * frameVelCam[0] +
-                    frameVelCam[1] * frameVelCam[1] +
-                    frameVelCam[2] * frameVelCam[2],
-            )
-        } else Double.NaN
-        val handOmega = if (haveVioTwist && frameOmegaCam.all(Double::isFinite)) {
-            kotlin.math.sqrt(
-                frameOmegaCam[0] * frameOmegaCam[0] +
-                    frameOmegaCam[1] * frameOmegaCam[1] +
-                    frameOmegaCam[2] * frameOmegaCam[2],
-            )
-        } else Double.NaN
-        val st = focusSweep.update(
-            nowNs = timestampNs,
-            laserCamMm = slice,
-            laserCount = camCount,
-            maxDiopters = maxFocusDiopters,
-            actualLensDiopters = actualD,
-            handSpeedMps = handSpeed,
-            handOmegaRadps = handOmega,
-        )
-        focusSweepListener?.invoke(st)
-        if (st.sweeping && camOff >= 0 && camCount > 0) {
-            val needed = camCount * 3
-            if (laserClipScratch.size < needed) {
-                laserClipScratch = FloatArray(needed)
-            }
-            val kept = focusSweep.filterSharpLaserPointsMm(out.data, camOff, camCount, laserClipScratch)
-            if (kept in 0 until camCount) {
-                StereoLaserTriangulator.replaceLaserCamInResult(out, laserClipScratch, kept)
-            }
-        }
-    }
-
-    // Kalibr live_intrinsics_uw.json supplies calibrated Ultrawide intrinsics directly (CREStereo disabled).
-    private fun activeUwFocalScale(): Double = 1.0
-
-    /** Projects Wide camera-frame 3D laser points (mm) into Ultrawide pixel coordinates to mask UW VIO features. */
-    /**
-     * Synthesize 24 camera-frame 3D points (mm) along the active laser plane `nx*x + ny*y + nz*z = dPos`
-     * at the scene's working depth `zRefMm` (and `zRefMm + 110 mm` background desk depth) so VIO keeps
-     * background desk/wall laser stripes masked even when 3D-Box ROI skips pixels outside the box.
-     */
-    private fun synthesizeLaserPlaneCamPoints(
-        nx: Double,
-        ny: Double,
-        nz: Double,
-        dPos: Double,
-        zRefMm: Double,
-    ): FloatArray? {
-        val vertical = kotlin.math.abs(nx) >= kotlin.math.abs(ny)
-        val denomAxis = if (vertical) nx else ny
-        if (!denomAxis.isFinite() || kotlin.math.abs(denomAxis) < 0.15) return null
-        val depths = doubleArrayOf(zRefMm, (zRefMm + 110.0).coerceAtMost(1200.0))
-        val steps = 12
-        val out = FloatArray(depths.size * steps * 3)
-        var w = 0
-        for (z in depths) {
-            for (i in 0 until steps) {
-                val frac = -0.75 + 1.50 * (i.toDouble() / (steps - 1))
-                val xn: Double
-                val yn: Double
-                if (vertical) {
-                    yn = frac * 0.85
-                    xn = (dPos / z - nz - ny * yn) / nx
-                } else {
-                    xn = frac
-                    yn = (dPos / z - nz - nx * xn) / ny
-                }
-                if (xn.isFinite() && yn.isFinite() && kotlin.math.abs(xn) < 1.6 && kotlin.math.abs(yn) < 1.4) {
-                    out[w++] = (xn * z).toFloat()
-                    out[w++] = (yn * z).toFloat()
-                    out[w++] = z.toFloat()
-                }
-            }
-        }
-        return if (w >= 9) (if (w == out.size) out else out.copyOf(w)) else null
-    }
-
-    private fun projectLaserCamToUwPixels(
-        camMm: FloatArray,
-        count: Int,
-        rig: StereoCameraRig,
-        uwW: Int,
-        uwH: Int,
-    ): FloatArray {
-        val g = rig.uwInfo.guess ?: return FloatArray(0)
-        if (g.width <= 1.0 || g.height <= 1.0) return FloatArray(0)
-        val uwScale = activeUwFocalScale()
-        val uwScaled = VioRunner.scaleIntrinsicsWithCrop(
-            g.fx, g.fy, g.cx, g.cy,
-            g.width, g.height,
-            uwW.toDouble(), uwH.toDouble(),
-            crop = uwStreamCrop,
-        )
-        val fx = uwScaled[0] * uwScale
-        val fy = uwScaled[1] * uwScale
-        val cx = uwScaled[2]
-        val cy = uwScaled[3]
-        val t = rig.tUwFromWide
-        val tx = t[3] * 1000.0; val ty = t[7] * 1000.0; val tz = t[11] * 1000.0
-        val k1 = g.dist.getOrElse(0) { 0.0 }
-        val k2 = g.dist.getOrElse(1) { 0.0 }
-        val p1 = g.dist.getOrElse(2) { 0.0 }
-        val p2 = g.dist.getOrElse(3) { 0.0 }
-        val k3 = g.dist.getOrElse(4) { 0.0 }
-        val hasDist = k1 != 0.0 || k2 != 0.0 || p1 != 0.0 || p2 != 0.0 || k3 != 0.0
-        val out = FloatArray(count * 2)
-        var w = 0
-        for (i in 0 until count) {
-            val x = camMm[i * 3].toDouble()
-            val y = camMm[i * 3 + 1].toDouble()
-            val z = camMm[i * 3 + 2].toDouble()
-            val uz = t[8] * x + t[9] * y + t[10] * z + tz
-            if (!uz.isFinite() || uz <= 20.0) continue
-            val ux = t[0] * x + t[1] * y + t[2] * z + tx
-            val uy = t[4] * x + t[5] * y + t[6] * z + ty
-            val xn = ux / uz
-            val yn = uy / uz
-            val xd: Double
-            val yd: Double
-            if (hasDist) {
-                val r2 = xn * xn + yn * yn
-                if (r2 > 9.0) continue
-                val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
-                if (!radial.isFinite() || radial <= 0.1) continue
-                xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
-                yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
-            } else {
-                xd = xn
-                yd = yn
-            }
-            val u = fx * xd + cx
-            val v = fy * yd + cy
-            if (u.isFinite() && v.isFinite() && u >= 0.0 && u < uwW && v >= 0.0 && v < uwH) {
-                out[w++] = u.toFloat()
-                out[w++] = v.toFloat()
-            }
-        }
-        return if (w == out.size) out else out.copyOf(w)
-    }
-
-    private fun extractWorldLaserMeters(r: FrameResult, pose: RigidPose): FloatArray? {
-        if (runCatching { NativeLib.hasSuperVins }.getOrDefault(false)) {
-            var camCount = 0
-            r.forEachLayer { kind, stride, count, _ ->
-                if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camCount == 0) {
-                    camCount = count
-                }
-            }
-            if (camCount <= 0) return null
-            val nativePts = runCatching {
-                val buf = FloatArray(camCount * 3)
-                val kept = NativeLib.nativeProjectLaserWorldAndFeedDrift(
-                    handle = 0L,
-                    frameData = r.data,
-                    frameLength = r.length,
-                    camOffset = -1,
-                    camCount = 0,
-                    clipMinMm = 0f,
-                    clipMaxMm = 0f,
-                    poseR9 = pose.r,
-                    poseT3 = pose.t,
-                    timestampNs = 0L,
-                    scanBox7 = null,
-                    feedDrift = false,
-                    outWorldMeters = buf,
-                    outMetrics9 = null,
-                )
-                if (kept > 0) (if (kept * 3 == buf.size) buf else buf.copyOf(kept * 3)) else FloatArray(0)
-            }.getOrNull()
-            if (nativePts != null) return nativePts.takeIf { it.size >= 3 }
-        }
-        var out: FloatArray? = null
-        r.forEachLayer { kind, stride, count, offset ->
-            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0) {
-                val pts = FloatArray(count * 3)
-                var w = 0
-                for (i in 0 until count) {
-                    val lx = r.data[offset + i * 3] / 1000.0
-                    val ly = r.data[offset + i * 3 + 1] / 1000.0
-                    val lz = r.data[offset + i * 3 + 2] / 1000.0
-                    if (!lx.isFinite() || !ly.isFinite() || !lz.isFinite() || lz <= 0.04 || lz > 4.0) continue
-                    val wp = pose.cameraToWorld(lx, ly, lz)
-                    pts[w++] = wp[0].toFloat()
-                    pts[w++] = wp[1].toFloat()
-                    pts[w++] = wp[2].toFloat()
-                }
-                if (w >= 3) out = if (w == pts.size) pts else pts.copyOf(w)
-            }
-        }
-        return out
-    }
 
     // ---------------------------------------------------------------- VIO AR lane
     // The engine AR lane wants the pose board-frame -> camera in MILLIMETRES. VIO gives
     // world-frame -> camera in metres. A board detection supplies the one-time anchor
     // T_board<-world; it is validated against later board detections before AR frames are fed.
-    private var arLane = false
-    private var anchorSet = false
-    private val anchor = DoubleArray(16)
-    private var anchorGood = 0
-    private var anchorReadyLogged = false
-    private val arK = DoubleArray(11)
-    private val frameArK = DoubleArray(11)
-    private var lastArSkipLogNs = 0L
-    private var lastAnchorLogNs = 0L
-    @Volatile private var lastVio: VioRunner? = null
+    internal var arLane = false
+    internal var anchorSet = false
+    internal val anchor = DoubleArray(16)
+    internal var anchorGood = 0
+    internal var anchorReadyLogged = false
+    internal val arK = DoubleArray(11)
+    internal val frameArK = DoubleArray(11)
+    internal var lastArSkipLogNs = 0L
+    internal var lastAnchorLogNs = 0L
+    @Volatile internal var lastVio: VioRunner? = null
 
-    private fun sendArMode(on: Boolean) {
+    internal fun sendArMode(on: Boolean) {
         if (handle == 0L) return
         try {
             NativeLib.nativeCommand(handle, Cmd.AR_MODE.code, if (on) "1" else "0")
@@ -4435,15 +2829,15 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private var arDistMtime = -1L
-    private val arDist = DoubleArray(5)
-    private val calBaseK = DoubleArray(6) // fx, fy, cx, cy, w, h from live_intrinsics.json
-    private val tagK = DoubleArray(4)     // fx, fy, cx, cy scaled to current frame
-    private val lastEngineK = DoubleArray(4)
-    private var lastEngineKW = 0
-    private var lastEngineKH = 0
+    internal var arDistMtime = -1L
+    internal val arDist = DoubleArray(5)
+    internal val calBaseK = DoubleArray(6) // fx, fy, cx, cy, w, h from live_intrinsics.json
+    internal val tagK = DoubleArray(4)     // fx, fy, cx, cy scaled to current frame
+    internal val lastEngineK = DoubleArray(4)
+    internal var lastEngineKW = 0
+    internal var lastEngineKH = 0
 
-    private fun refreshArDist() {
+    internal fun refreshArDist() {
         val f = java.io.File(filesDir, "live_intrinsics.json")
         if (!f.isFile) {
             if (arDistMtime != -1L) {
@@ -4480,7 +2874,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun refreshTagIntrinsics(w: Int, h: Int, actualFocusD: Double = Double.NaN) {
+    internal fun refreshTagIntrinsics(w: Int, h: Int, actualFocusD: Double = Double.NaN) {
         refreshArDist()
         val fc = focusIntrinsicsModel.correctionAt(actualFocusD, w, h)
         if (calBaseK[0] > 0.0 && calBaseK[4] > 1.0 && calBaseK[5] > 1.0) {
@@ -4502,7 +2896,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun updateArK(
+    internal fun updateArK(
         out: FrameResult,
         w: Int,
         h: Int,
@@ -4525,7 +2919,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         for (i in 0 until 5) arK[6 + i] = arDist[i]
     }
 
-    private fun updateAnchor(
+    internal fun updateAnchor(
         out: FrameResult,
         frameVioPose: DoubleArray?,
         w: Int,
@@ -4585,12 +2979,12 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
     }
 
-    private fun buildArPose(worldToCam: DoubleArray): DoubleArray? {
+    internal fun buildArPose(worldToCam: DoubleArray): DoubleArray? {
         if (!anchorSet || !arK[0].isFinite() || arK[0] <= 0.0) return null
         return AnchorMath.boardToCamMm(anchor, AnchorMath.worldToCamMm(worldToCam))
     }
 
-    private fun pullMessages() {
+    internal fun pullMessages() {
         val json = try {
             NativeLib.nativeMessages(handle)
         } catch (e: RuntimeException) {
@@ -4599,7 +2993,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         main.post { listener.onMessages(json) }
     }
 
-    private fun report(msg: String) = main.post { listener.onError(msg) }
+    internal fun report(msg: String) = main.post { listener.onError(msg) }
 
     /** Process an ARCore camera frame with its pose and intrinsics, on the processing thread. */
     fun processArFrame(
@@ -4655,7 +3049,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     }
 
     companion object {
-        private const val TAG = "EasyScanner"
+        internal const val TAG = "EasyScanner"
         // Must strictly exceed half the frame period (16.67 ms @ 30 fps, 8.33 ms @ 60 fps)
         // so independent free-running sensor clocks never hit an anti-phase pairing blackout.
         internal const val STEREO_PAIR_MAX_GAP_NS = 18_000_000L
@@ -4710,14 +3104,14 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         internal fun isFullWideKeyframeSize(width: Int, height: Int): Boolean =
             width in 640..FULL_WIDE_KF_MAX_W && height in 480..FULL_WIDE_KF_MAX_H
         private const val STEREO_DEPTH_MIN_INTERVAL_NS = 200_000_000L // ~5 Hz (well inside 700 ms mask freshness)
-        private const val ONLINE_PLANE_RING_CAP = 140
-        private const val ONLINE_PLANE_MIN_KFS = 24
-        private const val ONLINE_PLANE_MIN_YAW_SPAN_DEG = 45.0
-        private const val ONLINE_PLANE_MIN_ROT_DEG = 3.0
-        private const val ONLINE_PLANE_MIN_TRANS_M = 0.03
-        private const val ONLINE_PLANE_MAX_PTS_PER_KF = 120
-        private const val ONLINE_PLANE_MIN_PTS_PER_KF = 20
-        private const val ONLINE_PLANE_INTERVAL_NS = 15_000_000_000L
+        internal const val ONLINE_PLANE_RING_CAP = 140
+        internal const val ONLINE_PLANE_MIN_KFS = 24
+        internal const val ONLINE_PLANE_MIN_YAW_SPAN_DEG = 45.0
+        internal const val ONLINE_PLANE_MIN_ROT_DEG = 3.0
+        internal const val ONLINE_PLANE_MIN_TRANS_M = 0.03
+        internal const val ONLINE_PLANE_MAX_PTS_PER_KF = 120
+        internal const val ONLINE_PLANE_MIN_PTS_PER_KF = 20
+        internal const val ONLINE_PLANE_INTERVAL_NS = 15_000_000_000L
 
         /**
          * Pre-scan VIO heat-pacing period (ns) between laser frames (0 = run every frame).
@@ -4857,8 +3251,8 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
  *   `p_mid = exp([omegaCam * dt]_x) * p_tv + velCam * dt * 1000.0`
  */
 object LaserRollingShutter {
-    private const val MAX_OMEGA_RAD_S = 6.0
-    private const val MAX_VEL_M_S = 2.5
+    internal const val MAX_OMEGA_RAD_S = 6.0
+    internal const val MAX_VEL_M_S = 2.5
 
     class FrameTwist private constructor(
         val skewSec: Double,
@@ -5110,7 +3504,7 @@ private object AnchorMath {
         return m
     }
 
-    private fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
+    internal fun mul3(a: DoubleArray, b: DoubleArray): DoubleArray {
         val c = DoubleArray(9)
         for (i in 0..2) for (j in 0..2) {
             var v = 0.0
@@ -5120,11 +3514,11 @@ private object AnchorMath {
         return c
     }
 
-    private fun transpose3(a: DoubleArray): DoubleArray = doubleArrayOf(
+    internal fun transpose3(a: DoubleArray): DoubleArray = doubleArrayOf(
         a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]
     )
 
-    private fun mulVec3(a: DoubleArray, v: DoubleArray): DoubleArray = doubleArrayOf(
+    internal fun mulVec3(a: DoubleArray, v: DoubleArray): DoubleArray = doubleArrayOf(
         a[0] * v[0] + a[1] * v[1] + a[2] * v[2],
         a[3] * v[0] + a[4] * v[1] + a[5] * v[2],
         a[6] * v[0] + a[7] * v[1] + a[8] * v[2]
@@ -5195,11 +3589,11 @@ private object AnchorMath {
  * SE(3) pose & angular-velocity lookup on delayed high-resolution camera stills.
  */
 internal class PoseOmegaRing(private val capacity: Int = 64) {
-    private val timestamps = LongArray(capacity)
-    private val poses = arrayOfNulls<DoubleArray>(capacity)
-    private val omegas = arrayOfNulls<FloatArray>(capacity)
-    private var count = 0
-    private var head = 0
+    internal val timestamps = LongArray(capacity)
+    internal val poses = arrayOfNulls<DoubleArray>(capacity)
+    internal val omegas = arrayOfNulls<FloatArray>(capacity)
+    internal var count = 0
+    internal var head = 0
 
     @Synchronized
     fun record(timestampNs: Long, pose16: DoubleArray, omegaCam3: FloatArray) {
