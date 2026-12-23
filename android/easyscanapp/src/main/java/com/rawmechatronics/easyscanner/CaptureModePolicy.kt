@@ -34,7 +34,6 @@ object CaptureModePolicy {
         val forceSplatAutofocus: Boolean,
         val enableStereoLaser: Boolean,
         val showLaserAfCrosshair: Boolean,
-        val releaseManualExposureToAuto: Boolean,
     )
 
     fun evaluate(s: State): Decision {
@@ -64,7 +63,6 @@ object CaptureModePolicy {
             forceSplatAutofocus = forceSplatAf,
             enableStereoLaser = enableStereoLaser,
             showLaserAfCrosshair = showLaserAfCrosshair,
-            releaseManualExposureToAuto = suppressLaser,
         )
     }
 
@@ -83,14 +81,10 @@ object CaptureModePolicy {
     }
 
     /**
-     * Releases manual laser exposure to hardware Auto-Exposure whenever laser search is suppressed
-     * (`Laser OFF`, `Pre-Scan VIO`, `Splat-Only`, ChArUco/Rig calibration), and preserves the user's
-     * manual laser exposure unchanged whenever `Laser ON` is active.
+     * Preserves the user's configured exposure / ISO / shutter settings verbatim.
+     * Toggling the laser ON/OFF button (or USB laser switch) must ONLY toggle laser detection /
+     * diode power and must NEVER silently alter manual exposure, ISO, or shutter speed.
      */
-    fun effectiveCameraSettings(st: AppSettings, suppressLaser: Boolean): AppSettings =
-        if (suppressLaser && (st.manualExposure || st.uwManualExposure)) {
-            st.copy(manualExposure = false, uwManualExposure = false)
-        } else {
-            st
-        }
+    @Suppress("UNUSED_PARAMETER")
+    fun effectiveCameraSettings(st: AppSettings, suppressLaser: Boolean): AppSettings = st
 }

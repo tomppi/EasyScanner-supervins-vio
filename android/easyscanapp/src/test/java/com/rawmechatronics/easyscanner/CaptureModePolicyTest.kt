@@ -65,38 +65,45 @@ class CaptureModePolicyTest {
     fun laserOnKeepsManualExposureStereoLaserAndLaserAfCrosshair() {
         val d = CaptureModePolicy.evaluate(baseState())
         assertFalse(d.suppressLaser)
-        assertFalse(d.releaseManualExposureToAuto)
         assertTrue(d.enableStereoLaser)
         assertTrue(d.showLaserAfCrosshair)
         assertFalse(d.forceSplatAutofocus)
 
         val st = testAppSettings(manualExposure = true, uwManualExposure = true)
         val eff = CaptureModePolicy.effectiveCameraSettings(st, d.suppressLaser)
+        assertEquals(st, eff)
         assertTrue(eff.manualExposure)
         assertTrue(eff.uwManualExposure)
+        assertEquals(2000, eff.exposureUs)
+        assertEquals(400, eff.iso)
     }
 
     @Test
-    fun laserOffSuppressesLaserAndReleasesDarkManualShutterToAuto() {
+    fun laserOffSuppressesLaserWithoutChangingExposureOrIso() {
         val d = CaptureModePolicy.evaluate(baseState().copy(laserEnabled = false))
         assertTrue(d.suppressLaser)
-        assertTrue(d.releaseManualExposureToAuto)
         assertFalse(d.enableStereoLaser)
         assertFalse(d.showLaserAfCrosshair)
 
         val st = testAppSettings(manualExposure = true, uwManualExposure = true)
         val eff = CaptureModePolicy.effectiveCameraSettings(st, d.suppressLaser)
-        assertFalse(eff.manualExposure)
-        assertFalse(eff.uwManualExposure)
+        assertEquals(st, eff)
+        assertTrue(eff.manualExposure)
+        assertTrue(eff.uwManualExposure)
+        assertEquals(2000, eff.exposureUs)
+        assertEquals(400, eff.iso)
     }
 
     @Test
-    fun preScanVioSuppressesLaserAndUsesAutoExposure() {
+    fun preScanVioSuppressesLaserWithoutOverridingManualExposure() {
         val d = CaptureModePolicy.evaluate(baseState().copy(preScanVioActive = true))
         assertTrue(d.suppressLaser)
-        assertTrue(d.releaseManualExposureToAuto)
         assertFalse(d.enableStereoLaser)
         assertFalse(d.showLaserAfCrosshair)
+
+        val st = testAppSettings(manualExposure = true, uwManualExposure = true)
+        val eff = CaptureModePolicy.effectiveCameraSettings(st, d.suppressLaser)
+        assertEquals(st, eff)
     }
 
     @Test
@@ -119,7 +126,7 @@ class CaptureModePolicyTest {
     }
 
     @Test
-    fun usbSwitchOffWithAutoPauseSuppressesLaserAndExposureLock() {
+    fun usbSwitchOffWithAutoPauseSuppressesLaserWithoutTouchingExposure() {
         val d = CaptureModePolicy.evaluate(
             baseState().copy(
                 laserEnabled = true,
@@ -128,7 +135,10 @@ class CaptureModePolicyTest {
             ),
         )
         assertTrue(d.suppressLaser)
-        assertTrue(d.releaseManualExposureToAuto)
         assertEquals(false, d.enableStereoLaser)
+
+        val st = testAppSettings(manualExposure = true, uwManualExposure = true)
+        val eff = CaptureModePolicy.effectiveCameraSettings(st, d.suppressLaser)
+        assertEquals(st, eff)
     }
 }
