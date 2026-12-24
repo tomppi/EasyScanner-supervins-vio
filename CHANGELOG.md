@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.6.54] - 2026-12-24
+
+### Added
+- **Full Vulkan 1.3 (SPIR-V 1.6) Upgrade Across All GPU Compute Pipelines (`gpu_laser.rs`, `laser_*.comp`, `vk_compute_hub.cpp`, `bilat_q8.comp`, `stereo_rect_pyr.comp`, `pyr_down.comp`, `laser_ridge_filter.comp`, `uw_plane_gate.comp`, `voxel_normals.comp`, `voxel_normals_smooth.comp`, `resplat_vulkan.cpp`, `resplat_*.comp`, `splat_*.comp`)**:
+  - Upgraded `GpuLaserPass1`, `VkComputeHub` (VIO stereo pyramids, GPU MNN64/MNN128, ZNCC, `GpuLaserRidge`, `uwGate`), `splatproto` (`Cross3DGS` / `ReSplat`), and post-scan laser normal estimation to Vulkan 1.3 with `synchronization2`, `computeFullSubgroups`, `maintenance4`, `storageBuffer8BitAccess`, `storageBuffer16BitAccess`, `shaderInt16`, `shaderFloat16`, `timelineSemaphore`, `VkPipelineCache`, and `DEVICE_LOCAL` VRAM / `HOST_CACHED` readback buffers.
+  - Eliminated `stereo_src_img` staging copies and image barriers in VIO stereo pyramids via direct `uint8_t` / `uint16_t` Q8.8 SSBO access + FP16/INT16 shared-memory tiles, added `subgroupAny`/`subgroupAdd` reductions in `splatproto`, and offloaded post-scan voxel camera-normal estimation + bilateral crease-preserving smoothing onto Vulkan 1.3 compute shaders.
+- **GPU Offload for `LaserStripeFilter` (`GpuLaserRidge`) & `uwGate` + Auto-Chunked GPU MNN (`vk_compute_hub.cpp`, `vk_mnn_batch_planner.h`, `stereo_laser_jni.cpp`, `offline_global_raco_ba.h`)**:
+  - Decoupled the `VkComputeHub` laser queue from VIO pyramid contention, moved live laser ridge filtering and reflection gating onto Vulkan compute, removed silent GPU/NPU CPU fallbacks on Android (fail-loudly diagnostics), and removed the root GPU 730 MHz clock-lock workaround.
+- **Modular Architecture Cleanup (`MainActivity*.kt`, `FrameProcessor*.kt`, `VioRunner*.kt`, `Overlay*.kt`, `vio_*.cpp`)**:
+  - Split monolithic `MainActivity`, `FrameProcessor`, `VioRunner`, `OverlayView`, and `vio_jni.cpp` into cohesive flow/pipeline modules and preserved camera exposure/ISO across USB laser toggles (`CaptureModePolicy`).
+
+### Fixed
+- **Wide Keyframe Attachment at `1920×1440` & `960×720` (`vio_jni.cpp`, `vio_system_jni.cpp`)**:
+  - Fixed `g1FullW > st->pyr_w` evaluating false whenever Wide resolution matched stereo pyramid resolution (`1920 == 1920` or `960 == 960`), which dropped ~55% of Wide keyframes while moving via stale `near_kf_snapshot` checks. Switched to `g1FullW >= st->pyr_w` with zero-copy `saved_g1_pre` reuse on both precompute and fallback-kick paths, and raised `pre_gray_pool` capacity from `8` to `16`.
+
 ## [1.6.53] - 2026-12-23
 
 ### Added
