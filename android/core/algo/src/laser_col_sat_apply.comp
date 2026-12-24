@@ -1,7 +1,14 @@
 #version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Applies Pass 2b saturated white-hot column core updates recorded in `peaks_u32[col_sat_off_u32..]`
-// directly into VRAM `resp_u32` + `row_meta_u32` before 1D Normal-Steger sub-pixel refinement runs.
+// Applies (g_hist[261] == 0) or undoes (g_hist[261] != 0) Pass 2b saturated white-hot column
+// core updates recorded in `peaks_u32[col_sat_off_u32..]`.
+//   - Apply mode: writes `yv_q8` into VRAM `resp_u32`, expands `row_meta_u32`, and updates
+//     `col_stats` sub-band peaks/spans so `laser_col_peaks` reads `resp_u32` directly with
+//     zero per-thread sat-slice arrays or binary searches.
+//   - Undo mode: restores `old_r` (stored in upper 16 bits of each entry) into `resp_u32`
+//     right before `laser_steger_1d` whenever CPU skips the column pass (`should_skip_col_pass`).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -40,8 +47,10 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
-layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
 layout(std430, set = 0, binding = 7) readonly buffer PeaksBuf { uint peaks_u32[]; };
 
 void main() {
@@ -49,25 +58,37 @@ void main() {
     if (total == 0u || total > pc.col_sat_cap) {
         return;
     }
+    bool undo = (g_hist[261] != 0u);
+    uint n_col = (pc.n_bands * pc.sub_per_band) * pc.w;
     uint stride = gl_NumWorkGroups.x * 64u;
     for (uint i = gl_GlobalInvocationID.x; i < total; i += stride) {
         uint off = pc.col_sat_off_u32 + 1u + i * 2u;
         uint yx = peaks_u32[off];
-        uint yv_q8 = peaks_u32[off + 1u] & 0xFFFFu;
+        uint packed_v = peaks_u32[off + 1u];
+        uint val_q8 = undo ? (packed_v >> 16) : (packed_v & 0xFFFFu);
         uint yy = yx >> 16;
         uint x = yx & 0xFFFFu;
         if (yy < pc.y0 || yy >= pc.y0 + pc.rows || x >= pc.w) {
             continue;
         }
         uint ry = yy - pc.y0;
-        uint widx = ry * pc.resp_stride_u32 + (x >> 1);
-        uint shift = (x & 1u) << 4;
-        atomicAnd(resp_u32[widx], ~(0xFFFFu << shift));
-        atomicOr(resp_u32[widx], yv_q8 << shift);
+        // Vulkan 1.3 native 16-bit write: every (x, yy) sat-fill entry is unique -> zero 32-bit atomics!
+        resp_u16[ry * (pc.resp_stride_u32 << 1) + x] = uint16_t(val_q8);
 
-        uint mbase = ry * 4u;
-        atomicMin(row_meta_u32[mbase + 0u], x);
-        atomicMax(row_meta_u32[mbase + 1u], x + 1u);
-        atomicMax(row_meta_u32[mbase + 2u], yv_q8);
+        if (!undo) {
+            uint mbase = ry * 4u;
+            atomicMin(row_meta_u32[mbase + 0u], x);
+            atomicMax(row_meta_u32[mbase + 1u], x + 1u);
+            atomicMax(row_meta_u32[mbase + 2u], val_q8);
+
+            uint bi = min(ry / pc.band_rows, pc.n_bands - 1u);
+            uint rem = ry - bi * pc.band_rows;
+            uint si = min(rem / pc.sub_rows, pc.sub_per_band - 1u);
+            uint sbi = bi * pc.sub_per_band + si;
+            uint idx = sbi * pc.w + x;
+            atomicMax(col_stats[idx], (val_q8 << 16) | (0xFFFFu - yy));
+            atomicMin(col_stats[n_col + idx], yy);
+            atomicMax(col_stats[2u * n_col + idx], 0x80000000u | (yy + 1u));
+        }
     }
 }

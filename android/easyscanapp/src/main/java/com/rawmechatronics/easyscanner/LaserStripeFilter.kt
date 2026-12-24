@@ -206,36 +206,44 @@ object LaserStripeFilter {
         var fShoulder = 0
 
         var usedNative = false
-        if (hasNativeRidgeFilter && planes.y.isDirect && planes.u.isDirect && planes.v.isDirect) {
-            try {
-                val codes = ByteArray(count)
-                usedNative = NativeLib.nativeClassifyLaserRidgePoints(
-                    planes.y, planes.u, planes.v,
-                    planes.y.limit(), min(planes.u.limit(), planes.v.limit()),
-                    planes.width, planes.height, planes.yStride, planes.uvStride, planes.uvPixelStride,
-                    coords, offset, count,
-                    mode,
-                    codes,
+        if (hasNativeRidgeFilter) {
+            if (!planes.y.isDirect || !planes.u.isDirect || !planes.v.isDirect) {
+                android.util.Log.e(
+                    "LaserStripeFilter",
+                    "GpuLaserRidge FAILED: non-direct YUV planes (count=$count) — CPU fallback disabled!",
                 )
-                if (usedNative) {
-                    for (i in 0 until count) {
-                        when (codes[i].toInt()) {
-                            RIDGE_PASS -> { rawPass[i] = true; ridgePassCount++ }
-                            FAIL_EDGE -> fEdge++
-                            FAIL_SAT_HALO -> fSatHalo++
-                            FAIL_CORE -> fCore++
-                            FAIL_PEAK -> fPeak++
-                            FAIL_SUB_INK -> fInk++
-                            FAIL_SHOULDER -> fShoulder++
-                        }
-                    }
+                return rawPass
+            }
+            val codes = ByteArray(count)
+            usedNative = NativeLib.nativeClassifyLaserRidgePoints(
+                planes.y, planes.u, planes.v,
+                planes.y.limit(), min(planes.u.limit(), planes.v.limit()),
+                planes.width, planes.height, planes.yStride, planes.uvStride, planes.uvPixelStride,
+                coords, offset, count,
+                mode,
+                codes,
+            )
+            if (!usedNative) {
+                android.util.Log.e(
+                    "LaserStripeFilter",
+                    "GpuLaserRidge FAILED in native Vulkan path (count=$count) — CPU fallback disabled!",
+                )
+                return rawPass
+            }
+            for (i in 0 until count) {
+                when (codes[i].toInt()) {
+                    RIDGE_PASS -> { rawPass[i] = true; ridgePassCount++ }
+                    FAIL_EDGE -> fEdge++
+                    FAIL_SAT_HALO -> fSatHalo++
+                    FAIL_CORE -> fCore++
+                    FAIL_PEAK -> fPeak++
+                    FAIL_SUB_INK -> fInk++
+                    FAIL_SHOULDER -> fShoulder++
                 }
-            } catch (_: UnsatisfiedLinkError) {
-                usedNative = false
             }
         }
 
-        if (!usedNative) {
+        if (!hasNativeRidgeFilter) {
             for (i in 0 until count) {
                 val px = coords[offset + i * 2]
                 val py = coords[offset + i * 2 + 1]

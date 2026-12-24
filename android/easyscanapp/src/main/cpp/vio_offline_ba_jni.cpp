@@ -1,0 +1,528 @@
+#include "vio_state.h"
+
+using namespace vio_internal;
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioSnapshotGlobalBa(JNIEnv *, jclass, jlong h) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !st->loop_closer) return 0;
+  auto snap = st->loop_closer->exportGlobalBaSnapshot(
+      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height,
+      st->cfg.k1, st->cfg.k2, st->cfg.p1, st->cfg.p2,
+      st->stereo_active && st->cfg.has_cam1_intrinsics,
+      st->cfg.cam1_fx, st->cfg.cam1_fy, st->cfg.cam1_cx, st->cfg.cam1_cy,
+      st->cfg.cam1_k1, st->cfg.cam1_k2, st->cfg.cam1_p1, st->cfg.cam1_p2);
+  if (!snap) return 0;
+  return reinterpret_cast<jlong>(snap.release());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaFree(JNIEnv *, jclass, jlong snapH) {
+  auto *snap = reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH);
+  delete snap;
+}
+
+namespace {
+
+static supervins::OfflineGlobalRacoBa::MatchFn makeGlobalBaMatcher() {
+  if (!sp_lightglue_ready()) return nullptr;
+  return [](const float *kp0, const float *desc0, int n0,
+            const float *kp1, const float *desc1, int n1,
+            int *out_pairs, int max_pairs) -> int {
+    // Single shared QNN-HTP LighterGlue (~6.7 ms/pair on Hexagon NPU).
+    const int nm = sp_lightglue_wait_match_scored(
+        kp0, desc0, n0, kp1, desc1, n1, 0.14f, out_pairs, nullptr, max_pairs);
+    if (nm >= 0) return nm;
+    return supervins::OfflineGlobalRacoBa::matchMnn64(desc0, n0, desc1, n1, out_pairs, max_pairs);
+  };
+}
+
+/// Configures offline high-res 896x672 FP32 RaCo (1024-2048 kp) + ALIKED (128-D) + LightGlue+
+/// onto `bopt` & `outMatchFn` for Post-Scan Global BA.
+/// Falls back cleanly to legacy 64-D XFeat + LighterGlue if offline models are unavailable.
+static void configureOfflineFp16Ba(
+    supervins::OfflineGlobalRacoBa::Options &bopt,
+    supervins::OfflineGlobalRacoBa::MatchFn &outMatchFn,
+    int maxKp,
+    int maxLgUpgradePairs,
+    int maxLgTotalPairs,
+    bool preferGpuFp32,
+    int camW = supervins::OfflineRacoAlikedLg::kImgW,
+    int camH = supervins::OfflineRacoAlikedLg::kImgH) {
+  auto &eng = supervins::OfflineRacoAlikedLg::instance();
+  if (!eng.isConfigured() || !eng.ensureLoaded(preferGpuFp32)) {
+    outMatchFn = makeGlobalBaMatcher();
+    return;
+  }
+
+  bopt.offline_backend_label = eng.backendSummary();
+  bopt.max_lg_fallback_pairs = maxLgTotalPairs;
+  bopt.max_lg_upgrade_pairs = maxLgUpgradePairs;
+  bopt.lg_upgrade_inlier_thresh = 180;
+  bopt.offline_extract_fn = [maxKp](
+      const supervins::OfflineGlobalRacoBa::Keyframe &src,
+      const supervins::OfflineGlobalRacoBa::Camera &cam,
+      supervins::OfflineGlobalRacoBa::Keyframe &dst) -> bool {
+    if (!src.uw_luma || src.uw_luma->empty() || src.uw_luma_w < 64 || src.uw_luma_h < 64) {
+      return false;
+    }
+    std::vector<float> kp640, cov3, desc128;
+    int nKp = 0;
+    if (!supervins::OfflineRacoAlikedLg::instance().extractKeyframe(
+            src.uw_luma->data(), src.uw_luma_w, src.uw_luma_h, maxKp,
+            kp640, cov3, desc128, nKp) || nKp < 14) {
+      return false;
+    }
+
+    dst = src;
+    dst.n_kp = nKp;
+    dst.desc_dim = supervins::OfflineRacoAlikedLg::kAlikedDescDim;
+    dst.kp = std::move(kp640);
+    dst.cov = std::move(cov3);
+    dst.desc = std::move(desc128);
+    dst.un.resize((size_t)nKp * 2);
+    dst.in_roi.assign((size_t)nKp, 0u);
+    dst.has_3d.assign((size_t)nKp, 0u);
+    dst.p3d_cam.assign((size_t)nKp, Eigen::Vector3f::Zero());
+    dst.laser_z_m.assign((size_t)nKp, 0.0f);
+    // Full-res uw_luma and wide_luma remain attached for GPU 1920x1440 ZNCC; drop stale live patches.
+    dst.patches.clear();
+    dst.patch_valid.clear();
+    dst.wide_patch_idx.clear();
+    dst.wide_seed_uv.clear();
+    dst.wide_patches.clear();
+
+    // Scale coordinates if camera width/height differs from 640x480 canonical grid.
+    const float sx = (cam.width > 0) ? (float(cam.width) / float(supervins::OfflineRacoAlikedLg::kImgW)) : 1.0f;
+    const float sy = (cam.height > 0) ? (float(cam.height) / float(supervins::OfflineRacoAlikedLg::kImgH)) : 1.0f;
+    const bool needScale = (std::fabs(sx - 1.0f) > 1e-4f || std::fabs(sy - 1.0f) > 1e-4f);
+    if (needScale) {
+      for (int i = 0; i < nKp; ++i) {
+        dst.kp[i * 2 + 0] = (dst.kp[i * 2 + 0] + 0.5f) * sx - 0.5f;
+        dst.kp[i * 2 + 1] = (dst.kp[i * 2 + 1] + 0.5f) * sy - 0.5f;
+        dst.cov[i * 3 + 0] *= sx * sx;
+        dst.cov[i * 3 + 1] *= sx * sy;
+        dst.cov[i * 3 + 2] *= sy * sy;
+      }
+    }
+
+    const auto kf_cam = cam.withFocusCorrection(
+        src.cam0_fx_sc, src.cam0_fy_sc, src.cam0_dcx, src.cam0_dcy);
+    for (int i = 0; i < nKp; ++i) {
+      const Eigen::Vector2d un = kf_cam.undistort(dst.kp[i * 2 + 0], dst.kp[i * 2 + 1]);
+      dst.un[i * 2 + 0] = float(un.x());
+      dst.un[i * 2 + 1] = float(un.y());
+    }
+
+    // Preserve ROI flags & calibrated laser depth priors from nearest live keypoint within 4.5 px.
+    if (src.n_kp > 0 && src.kp.size() >= (size_t)src.n_kp * 2) {
+      const bool haveRoi = (src.in_roi.size() >= (size_t)src.n_kp);
+      const bool haveLaser = (src.laser_z_m.size() >= (size_t)src.n_kp);
+      if (haveRoi || haveLaser) {
+        constexpr float kMaxRoiDist2 = 4.5f * 4.5f;
+        constexpr float kMaxLaserDist2 = 1.8f * 1.8f;
+        for (int i = 0; i < nKp; ++i) {
+          const float ux = dst.kp[i * 2 + 0];
+          const float uy = dst.kp[i * 2 + 1];
+          float bestD2 = kMaxRoiDist2;
+          int bestK = -1;
+          for (int k = 0; k < src.n_kp; ++k) {
+            const float dx = ux - src.kp[k * 2 + 0];
+            const float dy = uy - src.kp[k * 2 + 1];
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestK = k;
+            }
+          }
+          if (bestK >= 0) {
+            if (haveRoi) dst.in_roi[i] = src.in_roi[bestK];
+            if (haveLaser && bestD2 <= kMaxLaserDist2) dst.laser_z_m[i] = src.laser_z_m[bestK];
+          }
+        }
+      }
+    }
+
+    // Build L2-normalized 128-D ALIKED global descriptor for visual loop candidate discovery.
+    constexpr int kD = supervins::OfflineRacoAlikedLg::kAlikedDescDim;
+    dst.global_desc_vec.assign(kD, 0.0f);
+    for (int i = 0; i < nKp; ++i) {
+      const float *d = dst.desc.data() + (size_t)i * kD;
+      for (int c = 0; c < kD; ++c) dst.global_desc_vec[c] += d[c];
+    }
+    double gn2 = 0.0;
+    for (int c = 0; c < kD; ++c) gn2 += double(dst.global_desc_vec[c]) * double(dst.global_desc_vec[c]);
+    if (std::isfinite(gn2) && gn2 > 1e-12) {
+      const float inv = float(1.0 / std::sqrt(gn2));
+      for (int c = 0; c < kD; ++c) dst.global_desc_vec[c] *= inv;
+    }
+    return true;
+  };
+
+  outMatchFn = [camW, camH](const float *kp0, const float *desc0, int n0,
+                            const float *kp1, const float *desc1, int n1,
+                            int *out_pairs, int max_pairs) -> int {
+    return supervins::OfflineRacoAlikedLg::instance().matchLightGluePlus(
+        kp0, desc0, n0, kp1, desc1, n1, out_pairs, max_pairs, 0.10f, camW, camH);
+  };
+}
+
+static bool writeBaPointsPly(
+    const char *path,
+    const std::vector<supervins::OfflineGlobalRacoBa::OptPoint> &pts,
+    bool requireMultiViewVisual = false) {
+  if (!path || path[0] == '\0' || pts.empty()) return false;
+  auto acceptPt = [&](const supervins::OfflineGlobalRacoBa::OptPoint &p) -> bool {
+    if (!supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(p)) return false;
+    if (requireMultiViewVisual && (p.obs_count < 3 || p.max_parallax_deg < 4.0f)) return false;
+    return true;
+  };
+  size_t hq_count = 0;
+  for (const auto &p : pts) {
+    if (acceptPt(p)) ++hq_count;
+  }
+  const bool filter_hq = (hq_count > 0);
+  const size_t n_write = filter_hq ? hq_count : pts.size();
+  FILE *fp = std::fopen(path, "w");
+  if (!fp) return false;
+  std::fprintf(
+      fp,
+      "ply\nformat ascii 1.0\n"
+      "comment EasyScanner Global RaCo-C 6-DoF BA 3D landmarks (gold=laser-pinned, cyan=in-ROI, blue=context; obs>=3,>=6deg,<=1.8px)\n"
+      "element vertex %zu\n"
+      "property float x\nproperty float y\nproperty float z\n"
+      "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+      "end_header\n",
+      n_write);
+  for (const auto &p : pts) {
+    if (filter_hq && !acceptPt(p)) continue;
+    int r = 110, g = 168, b = 254;
+    if (p.has_laser_depth) {
+      r = 255; g = 215; b = 0;      // Gold: laser-depth-coupled BA landmark
+    } else if (p.in_roi) {
+      r = 0; g = 230; b = 255;      // Cyan: on-object ROI BA landmark
+    }
+    std::fprintf(fp, "%.6f %.6f %.6f %d %d %d\n",
+                 p.p_w.x(), p.p_w.y(), p.p_w.z(), r, g, b);
+  }
+  std::fclose(fp);
+  return true;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeConfigureOfflineFp16Models(
+    JNIEnv *env, jclass,
+    jstring libDirJ, jstring racoPathJ, jstring alikedPathJ, jstring lgPathJ, jstring xfeatDescPathJ) {
+  auto toStr = [&](jstring js) -> std::string {
+    if (!js) return {};
+    const char *p = env->GetStringUTFChars(js, nullptr);
+    std::string s = p ? std::string(p) : std::string();
+    if (p) env->ReleaseStringUTFChars(js, p);
+    return s;
+  };
+  supervins::OfflineRacoAlikedLg::instance().configure(
+      toStr(libDirJ), toStr(racoPathJ), toStr(alikedPathJ), toStr(lgPathJ), toStr(xfeatDescPathJ));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeOfflineFp16Benchmark(JNIEnv *env, jclass) {
+  const std::string rep = supervins::OfflineRacoAlikedLg::instance().runSelfTestBenchmark();
+  return env->NewStringUTF(rep.c_str());
+}
+
+static jdoubleArray solveGlobalBaAndFreeImpl(
+    JNIEnv *env, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ,
+    jstring sessionDirJ = nullptr, jdouble wideToVioTdShiftSec = 0.0,
+    jboolean preferCnnLaser = JNI_TRUE,
+    jboolean preserveVisualScaleForLaser = JNI_FALSE) {
+  std::unique_ptr<supervins::OfflineGlobalRacoBa::Snapshot> snap(
+      reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
+  if (!snap) return nullptr;
+
+  supervins::OfflineGlobalRacoBa::Options bopt;
+  // Unlimited KFs, pairs, and 3D landmarks: never subsample or drop tight/20-min scan keyframes.
+  bopt.max_kfs = 0;
+  bopt.max_pairs = 0;
+  bopt.pass1_iters = 24;
+  bopt.pass2_iters = 32;
+  bopt.max_points = 0;
+  bopt.max_ba_points = 0;
+  bopt.max_wide_ba_points = 0;
+  bopt.use_hybrid_cpu_gpu_matcher = true;
+  const int nSnapKfs = static_cast<int>(snap->kfs.size());
+  bopt.max_lg_fallback_pairs = std::max(300, nSnapKfs / 2);
+  bopt.enable_full_img_zncc_completion = true;
+  bopt.include_wide_points_in_output = true;
+  // Post-Scan Global BA runs at full 896x672 FP32 + Full-Scan Laser Depth: use Pre-Scan BA Lock
+  // poses as a high-quality initial guess rather than hard-pinning them to lower-res visual-only poses.
+  bopt.unfreeze_prescan_anchors = true;
+  bopt.preserve_visual_scale_for_laser = (preserveVisualScaleForLaser == JNI_TRUE);
+  supervins::OfflineGlobalRacoBa::MatchFn matchFn;
+  // Post-scan Global BA runs after live VIO pauses: full 896x672 FP32 compute on Adreno GPU
+  // (`QNN-GPU-FP32`) with LightGlue+ rescue budget scaled linearly to full keyframe count.
+  const int lgUpgradeBudget = std::max(500, nSnapKfs);
+  const int lgTotalBudget = std::max(640, (nSnapKfs * 3) / 2);
+  configureOfflineFp16Ba(bopt, matchFn, /*maxKp=*/1536,
+                         /*maxLgUpgradePairs=*/lgUpgradeBudget,
+                         /*maxLgTotalPairs=*/lgTotalBudget,
+                         /*preferGpuFp32=*/true, snap->cam.width, snap->cam.height);
+
+  // Upgrade #1: Full-Scan 1:1 640x480 foreground-clustered laser depth coupling onto ALL ZNCC-refined
+  // & newly completed UW observations after Pass-1 visual BA + UW ZNCC completion.
+  std::shared_ptr<std::vector<supervins::LaserPostBaRefiner::SessionLaserFrame>> session_las_frames;
+  if (sessionDirJ) {
+    const char *sdir = env->GetStringUTFChars(sessionDirJ, nullptr);
+    if (sdir && sdir[0] != '\0') {
+      auto loaded = supervins::LaserPostBaRefiner::loadSessionLaserFrames(
+          std::string(sdir), static_cast<double>(wideToVioTdShiftSec),
+          preferCnnLaser == JNI_TRUE, &snap->live_drift_log);
+      bopt.laser_frames_loaded = static_cast<int>(loaded.size());
+      if (loaded.size() >= 10) {
+        __android_log_print(
+            ANDROID_LOG_INFO, VTAG,
+            "Post-Scan BA Upgrade #1: loaded %zu laser frames from %s (cnn=%d) for full-scan 640x480 depth tagging",
+            loaded.size(), sdir, preferCnnLaser == JNI_TRUE ? 1 : 0);
+        session_las_frames = std::make_shared<std::vector<supervins::LaserPostBaRefiner::SessionLaserFrame>>(
+            std::move(loaded));
+        bopt.use_laser_depth = true;
+        bopt.laser_depth_sigma_min_m = 0.0015;
+        bopt.laser_depth_sigma_rel = 0.006;
+        const bool boardFreeSameSideOnly = (preserveVisualScaleForLaser == JNI_TRUE);
+        bopt.post_pass1_laser_depth_fn = [session_las_frames, boardFreeSameSideOnly](
+            const std::vector<const supervins::OfflineGlobalRacoBa::Keyframe *> &kfs,
+            const supervins::OfflineGlobalRacoBa::Camera &cam,
+            const std::vector<std::vector<float>> &work_un,
+            const std::vector<Eigen::Matrix3d> &R_cw_p1,
+            const std::vector<Eigen::Vector3d> &t_cw_p1,
+            std::vector<std::vector<float>> &io_laser_z) {
+          const auto st = supervins::LaserPostBaRefiner::tagFullScanLaserDepthsForKfs(
+              kfs, cam, R_cw_p1, t_cw_p1, *session_las_frames,
+              /*local_time_window_s=*/boardFreeSameSideOnly ? 2.0 : 5.0,
+              /*allow_fullscan_fallback=*/!boardFreeSameSideOnly,
+              io_laser_z, /*req_threads=*/0, &work_un);
+          __android_log_print(
+              ANDROID_LOG_INFO, VTAG,
+              "Post-Scan BA Upgrade #1 tagged %d/%d ZNCC+FP32 obs (local=%d, fullscan=%d, edgeRej=%d) in %.0f ms",
+              st.local_tagged + st.fullscan_tagged, st.total_kp,
+              st.local_tagged, st.fullscan_tagged, st.edge_rejected, st.elapsed_ms);
+        };
+      } else {
+        __android_log_print(
+            ANDROID_LOG_WARN, VTAG,
+            "Post-Scan BA Upgrade #1 skipped: only %zu laser frames loaded from %s (need >= 10)",
+            loaded.size(), sdir);
+      }
+    }
+    if (sdir) env->ReleaseStringUTFChars(sessionDirJ, sdir);
+  }
+
+  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, matchFn, bopt);
+  // Release HTP FP16 delegates immediately after post-scan BA (compiled binaries stay cached on disk).
+  supervins::OfflineRacoAlikedLg::instance().release();
+  if (outMeta2J) {
+    const jsize len = env->GetArrayLength(outMeta2J);
+    if (len >= 1) {
+      jstring jJson = env->NewStringUTF(res.json_report.c_str());
+      if (jJson) {
+        env->SetObjectArrayElement(outMeta2J, 0, jJson);
+        env->DeleteLocalRef(jJson);
+      }
+    }
+    if (len >= 2) {
+      jstring jSum = env->NewStringUTF(res.summary.c_str());
+      if (jSum) {
+        env->SetObjectArrayElement(outMeta2J, 1, jSum);
+        env->DeleteLocalRef(jSum);
+      }
+    }
+  }
+  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (outPlyPathJ && !res.opt_points.empty()) {
+    const char *cpath = env->GetStringUTFChars(outPlyPathJ, nullptr);
+    if (cpath) {
+      writeBaPointsPly(cpath, res.opt_points, /*requireMultiViewVisual=*/preserveVisualScaleForLaser == JNI_TRUE);
+      env->ReleaseStringUTFChars(outPlyPathJ, cpath);
+    }
+  }
+  jdoubleArray arr = env->NewDoubleArray((jsize)res.deltas_6dof.size());
+  if (!arr) return nullptr;
+  env->SetDoubleArrayRegion(arr, 0, (jsize)res.deltas_6dof.size(), res.deltas_6dof.data());
+  return arr;
+}
+
+static jdoubleArray solveGlobalBaFastAndFreeImpl(
+    JNIEnv *env, jlong snapH, jobjectArray outMeta2J, jobjectArray outPointsHolder1J) {
+  std::unique_ptr<supervins::OfflineGlobalRacoBa::Snapshot> snap(
+      reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
+  if (!snap || snap->kfs.size() < 6) return nullptr;
+
+  // Live-safe fast 6-DoF visual BA using already-extracted live RaCo + 64-D XFeat + 15x15 patches
+  // (zero HTP LighterGlue mutex lock & zero full-image Vulkan ZNCC flood while 30 Hz live VIO runs).
+  // Pure Stereo-UW visual scale (use_laser_depth = false, tight +/-6% scale guard) + converged Wide
+  // landmarks exported so VioLaserPlaneRefiner anchors absolute 1.000x depth to BA 3D surface points.
+  supervins::OfflineGlobalRacoBa::Options bopt;
+  bopt.max_kfs = 0;
+  bopt.max_pairs = 0;
+  bopt.pass1_iters = 14;
+  bopt.pass2_iters = 16;
+  bopt.max_points = 0;
+  bopt.max_ba_points = 0;
+  bopt.max_wide_ba_points = 0;
+  bopt.use_hybrid_cpu_gpu_matcher = true;
+  bopt.max_lg_fallback_pairs = 0;
+  bopt.enable_full_img_zncc_completion = false;
+  bopt.include_wide_points_in_output = true;
+  bopt.use_laser_depth = false;
+  bopt.min_scale_ratio = 0.94;
+  bopt.max_scale_ratio = 1.06;
+  // VioLaserPlaneRefiner projects BA 3D points into BA camera frames (R_i * P_w + t_i), which is
+  // strictly invariant to global world-frame tilt; allow handheld VIO init gravity corrections
+  // (e.g. 5-10 deg during fresh refit start) instead of discarding converged <1 px stereo BA solves.
+  bopt.max_grav_delta_deg = 15.0;
+  supervins::OfflineGlobalRacoBa::MatchFn matchFn;
+  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, matchFn, bopt);
+
+  __android_log_print(
+      ANDROID_LOG_INFO, VTAG,
+      "Live Orbit Fast 6-DoF BA: ok=%d kfs=%d/%d pts=%d (opt=%zu) rms=%.2f->%.2fpx shift=%.1fmm %.0fms (%s)",
+      res.accepted ? 1 : 0, res.kfs_used, res.kfs_total, res.points_final, res.opt_points.size(),
+      res.init_rms_px, res.final_rms_px, res.max_shift_mm, res.total_ms,
+      res.reject_reason.c_str());
+
+  if (outMeta2J) {
+    const jsize len = env->GetArrayLength(outMeta2J);
+    if (len >= 1) {
+      jstring jJson = env->NewStringUTF(res.json_report.c_str());
+      if (jJson) { env->SetObjectArrayElement(outMeta2J, 0, jJson); env->DeleteLocalRef(jJson); }
+    }
+    if (len >= 2) {
+      jstring jSum = env->NewStringUTF(res.summary.c_str());
+      if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
+    }
+  }
+  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (outPointsHolder1J && env->GetArrayLength(outPointsHolder1J) >= 1 && !res.opt_points.empty()) {
+    std::vector<const supervins::OfflineGlobalRacoBa::OptPoint *> picked;
+    picked.reserve(res.opt_points.size());
+    for (const auto &p : res.opt_points) {
+      if (supervins::OfflineGlobalRacoBa::isHighAccuracyAnchor(p) && p.p_w.allFinite()) {
+        picked.push_back(&p);
+      }
+    }
+    if (picked.size() < 40) {
+      picked.clear();
+      for (const auto &p : res.opt_points) {
+        if (p.p_w.allFinite() && p.obs_count >= 3 && p.max_parallax_deg >= 3.5f &&
+            std::isfinite(p.rms_reproj_px) && p.rms_reproj_px >= 0.0f && p.rms_reproj_px <= 2.4f) {
+          picked.push_back(&p);
+        }
+      }
+    }
+    const size_t maxExport = 8000;
+    const size_t nOut = std::min(picked.size(), maxExport);
+    if (nOut >= 20) {
+      std::vector<jfloat> xyz(nOut * 3);
+      for (size_t i = 0; i < nOut; ++i) {
+        const size_t idx = (nOut == picked.size()) ? i : ((i * picked.size()) / nOut);
+        const auto &pw = picked[idx]->p_w;
+        xyz[i * 3] = static_cast<jfloat>(pw.x());
+        xyz[i * 3 + 1] = static_cast<jfloat>(pw.y());
+        xyz[i * 3 + 2] = static_cast<jfloat>(pw.z());
+      }
+      jfloatArray jPts = env->NewFloatArray(static_cast<jsize>(xyz.size()));
+      if (jPts) {
+        env->SetFloatArrayRegion(jPts, 0, static_cast<jsize>(xyz.size()), xyz.data());
+        env->SetObjectArrayElement(outPointsHolder1J, 0, jPts);
+        env->DeleteLocalRef(jPts);
+      }
+    }
+  }
+  jdoubleArray arr = env->NewDoubleArray((jsize)res.deltas_6dof.size());
+  if (!arr) return nullptr;
+  env->SetDoubleArrayRegion(arr, 0, (jsize)res.deltas_6dof.size(), res.deltas_6dof.data());
+  return arr;
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveFastAndFree(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J) {
+  return solveGlobalBaFastAndFreeImpl(env, snapH, outMeta2J, nullptr);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveFastWithPointsAndFree(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J, jobjectArray outPointsHolder1J) {
+  return solveGlobalBaFastAndFreeImpl(env, snapH, outMeta2J, outPointsHolder1J);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFree(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, nullptr, nullptr, 0.0);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFreeWithPly(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, outPlyPathJ, nullptr, 0.0);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaSolveAndFreeWithLaser(
+    JNIEnv *env, jclass, jlong snapH, jobjectArray outMeta2J, jstring outPlyPathJ,
+    jstring sessionDirJ, jdouble wideToVioTdShiftSec, jboolean preferCnnLaser,
+    jboolean preserveVisualScaleForLaser) {
+  return solveGlobalBaAndFreeImpl(env, snapH, outMeta2J, outPlyPathJ, sessionDirJ,
+                                  wideToVioTdShiftSec, preferCnnLaser,
+                                  preserveVisualScaleForLaser);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeRefineLaserCrossSweepP2Pl(
+    JNIEnv *env, jclass, jstring sessionDirJ, jboolean preferCnnLaser,
+    jdouble wideToVioTdShiftSec, jdoubleArray overridePlane4J, jobjectArray outMeta2J) {
+  if (!sessionDirJ) return nullptr;
+  const char *sdir = env->GetStringUTFChars(sessionDirJ, nullptr);
+  if (!sdir || sdir[0] == '\0') {
+    if (sdir) env->ReleaseStringUTFChars(sessionDirJ, sdir);
+    return nullptr;
+  }
+  const std::string dir_str(sdir);
+  env->ReleaseStringUTFChars(sessionDirJ, sdir);
+
+  double plane_buf[4] = {0.0, 0.0, 0.0, 0.0};
+  const double *plane_ptr = nullptr;
+  if (overridePlane4J && env->GetArrayLength(overridePlane4J) >= 4) {
+    env->GetDoubleArrayRegion(overridePlane4J, 0, 4, plane_buf);
+    plane_ptr = plane_buf;
+  }
+
+  // Load already BA-polished frames.csv + laser_cnn/laser stripes (optional in-memory reprojection
+  // onto Post-BA 3-DoF refined plane; no live_drift_log inversion).
+  const auto frames = supervins::LaserPostBaRefiner::loadSessionLaserFrames(
+      dir_str, static_cast<double>(wideToVioTdShiftSec),
+      preferCnnLaser == JNI_TRUE, nullptr, plane_ptr);
+  const auto res = supervins::LaserPostBaRefiner::runTwoStageCrossSweepP2Pl(frames);
+  __android_log_print(
+      ANDROID_LOG_INFO, VTAG,
+      "Post-Scan BA Upgrade #2: %s", res.summary.c_str());
+
+  if (outMeta2J) {
+    const jsize len = env->GetArrayLength(outMeta2J);
+    if (len >= 1) {
+      jstring jJson = env->NewStringUTF(res.json_report.c_str());
+      if (jJson) { env->SetObjectArrayElement(outMeta2J, 0, jJson); env->DeleteLocalRef(jJson); }
+    }
+    if (len >= 2) {
+      jstring jSum = env->NewStringUTF(res.summary.c_str());
+      if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
+    }
+  }
+  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  jdoubleArray arr = env->NewDoubleArray((jsize)res.deltas_6dof.size());
+  if (!arr) return nullptr;
+  env->SetDoubleArrayRegion(arr, 0, (jsize)res.deltas_6dof.size(), res.deltas_6dof.data());
+  return arr;
+}

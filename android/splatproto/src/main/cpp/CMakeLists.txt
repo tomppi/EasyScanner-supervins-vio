@@ -18,10 +18,10 @@ function(embed_shader name out_var)
     set(hdr "${GENERATED_DIR}/${name}_spv.h")
     add_custom_command(
         OUTPUT "${hdr}"
-        COMMAND "${GLSLC}" --target-env=vulkan1.1 -I"${SHADER_DIR}" "${SHADER_DIR}/${name}.comp" -o "${spv}"
+        COMMAND "${GLSLC}" -O --target-env=vulkan1.3 -I"${SHADER_DIR}" "${SHADER_DIR}/${name}.comp" -o "${spv}"
         COMMAND python3 "${EMBED_PY}" "${spv}" "${hdr}" "${name}_spv"
         DEPENDS "${SHADER_DIR}/${name}.comp" "${SHADER_DIR}/shared_camera.glsl" "${EMBED_PY}"
-        COMMENT "Embedding shader ${name}"
+        COMMENT "Compiling and embedding Vulkan 1.3 shader ${name}"
         VERBATIM
     )
     set(${out_var} "${hdr}" PARENT_SCOPE)

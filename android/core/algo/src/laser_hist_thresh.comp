@@ -1,0 +1,60 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single-workgroup Vulkan 1.3 GPU histogram threshold pass (256 threads).
+// Uses hardware subgroupMax / subgroupAdd (2 barriers total instead of 16) to compute
+// exact bit-identical `peak`, `level`, `above`, `strong_val_floor`, and `run_col` gate.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
+
+shared uint s_sg_max[32];
+shared uint s_sg_sum[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint cnt = g_hist[tid];
+    uint my_bin = (tid > 0u && cnt > 0u) ? tid : 0u;
+    uint sg_max = subgroupMax(my_bin);
+    if (subgroupElect()) {
+        s_sg_max[gl_SubgroupID] = sg_max;
+    }
+    barrier();
+
+    uint peak = 0u;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+        peak = max(peak, s_sg_max[sg]);
+    }
+
+    uint thresh = g_hist[256];
+    float frac = uintBitsToFloat(g_hist[257]);
+    uint min_points = g_hist[258];
+
+    precise float f_thresh = float(thresh);
+    precise float f_peak = float(peak);
+    precise float level = max(f_thresh, frac * f_peak);
+    uint start_bin = min(uint(floor(level)) + 1u, 256u);
+
+    uint sg_sum = subgroupAdd((tid >= start_bin) ? cnt : 0u);
+    if (subgroupElect()) {
+        s_sg_sum[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint above = 0u;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+            above += s_sg_sum[sg];
+        }
+        bool ok = (f_peak >= max(f_thresh, 1.0)) && (above >= min_points);
+        uint ceil_lvl = clamp(uint(ceil(level)), 0u, 255u);
+        uint floor_u8 = max(max(ceil_lvl, thresh), 1u);
+        g_hist[261] = 0u; // col_sat_undo_mode = 0 (apply)
+        g_hist[262] = floor_u8 << 8; // strong_val_floor (Q8.8)
+        g_hist[263] = ok ? 1u : 0u;  // gpu_run_col
+        g_hist[264] = peak;
+        g_hist[265] = above;
+    }
+}

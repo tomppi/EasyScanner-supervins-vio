@@ -1,4 +1,7 @@
+#include <android/log.h>
 #include <jni.h>
+
+#include "vk_compute_hub.h"
 
 #include <algorithm>
 #include <climits>
@@ -153,6 +156,8 @@ struct WideYuvDirectView {
   int yStride = 0;
   int uvStride = 0;
   int uvPixStride = 0;
+  int yRowBase = 0;
+  int uvRowBase = 0;
   bool valid = false;
 };
 
@@ -360,8 +365,11 @@ inline uint32_t sampleWideRgbDirect(const WideYuvDirectView &p, int xi, int yi) 
   if (!p.valid || p.w <= 0 || p.h <= 0) return 0u;
   const int x = clampInt(xi, 0, p.w - 1);
   const int y = clampInt(yi, 0, p.h - 1);
-  const int yIdx = y * p.yStride + x;
-  const int uvIdx = (y >> 1) * p.uvStride + (x >> 1) * p.uvPixStride;
+  const int yRel = y - p.yRowBase;
+  const int uvRel = (y >> 1) - p.uvRowBase;
+  if (yRel < 0 || uvRel < 0) return 0u;
+  const int yIdx = yRel * p.yStride + x;
+  const int uvIdx = uvRel * p.uvStride + (x >> 1) * p.uvPixStride;
   if (yIdx < 0 || yIdx >= p.yLimit || uvIdx < 0 || uvIdx >= p.uLimit || uvIdx >= p.vLimit) {
     return 0u;
   }
@@ -436,13 +444,31 @@ inline WideYuvDirectView stageWideDirectViewBandCached(
     }
   }
   if (!std::isfinite(minY) || !std::isfinite(maxY)) return view;
+  constexpr int kPad = 24;
+  const int yRowLo = std::clamp(static_cast<int>(std::floor(minY)) - kPad, 0, view.h - 1);
+  const int yRowHi = std::clamp(static_cast<int>(std::ceil(maxY)) + kPad, yRowLo, view.h - 1);
+
+  // Zero-copy fast path: borrow the HOST_CACHED Wide YUV band already staged on this exact frame
+  // by GPU `LaserStripeFilter` (eliminating the second ~3 MB uncached Camera2 gralloc memcpy).
+  supervins::VkComputeHub::CachedWideYuvBand cachedBand;
+  if (supervins::VkComputeHub::instance().tryBorrowCachedWideYuvBand(
+          view.y, view.w, view.h, view.yStride, view.uvStride, view.uvPixStride,
+          yRowLo, yRowHi, cachedBand)) {
+    view.y = cachedBand.y;
+    view.u = cachedBand.u;
+    view.v = cachedBand.v;
+    view.yLimit = cachedBand.yBandLen;
+    view.uLimit = cachedBand.uvBandLen;
+    view.vLimit = cachedBand.uvBandLen;
+    view.yRowBase = cachedBand.yRowBase;
+    view.uvRowBase = cachedBand.uvRowBase;
+    return view;
+  }
+
   thread_local std::vector<uint8_t> tlWideY, tlWideU, tlWideV;
   if (static_cast<int>(tlWideY.size()) < view.yLimit) tlWideY.resize(static_cast<size_t>(view.yLimit));
   if (static_cast<int>(tlWideU.size()) < view.uLimit) tlWideU.resize(static_cast<size_t>(view.uLimit));
   if (static_cast<int>(tlWideV.size()) < view.vLimit) tlWideV.resize(static_cast<size_t>(view.vLimit));
-  constexpr int kPad = 24;
-  const int yRowLo = std::clamp(static_cast<int>(std::floor(minY)) - kPad, 0, view.h - 1);
-  const int yRowHi = std::clamp(static_cast<int>(std::ceil(maxY)) + kPad, yRowLo, view.h - 1);
   const int yOff = std::clamp(yRowLo * view.yStride, 0, view.yLimit);
   const int yEnd = std::clamp(yRowHi * view.yStride + view.w, yOff, view.yLimit);
   if (yEnd > yOff) {
@@ -2347,41 +2373,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     return writeBypass(UW_BYPASS_NO_UW_BIAS, rawCount, 0, inFovCount, outOfFovCount, 0.0);
   }
 
-  thread_local std::vector<uint8_t> uwYBuf, uwUBuf, uwVBuf;
-  if (static_cast<jsize>(uwYBuf.size()) != yLen) uwYBuf.resize(static_cast<size_t>(yLen));
-  if (static_cast<jsize>(uwUBuf.size()) != uLen) uwUBuf.resize(static_cast<size_t>(uLen));
-  if (static_cast<jsize>(uwVBuf.size()) != vLen) uwVBuf.resize(static_cast<size_t>(vLen));
-  {
-    const jsize yOff = std::clamp<jsize>(static_cast<jsize>(minUwRow) * uwYStride, 0, yLen);
-    const jsize yEnd = std::clamp<jsize>(static_cast<jsize>(maxUwRow) * uwYStride + uwW, yOff, yLen);
-    if (yEnd > yOff) {
-      env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(uwYBuf.data() + yOff));
-    }
-    const int uvRowLo = std::max(0, (minUwRow >> 1) - 1);
-    const int uvRowHi = std::min(std::max(0, (static_cast<int>(uwH) >> 1) - 1), (maxUwRow >> 1) + 1);
-    const int cw = std::max(1, static_cast<int>(uwW) >> 1);
-    const jsize uvEndByte = static_cast<jsize>(uvRowHi) * uwUvStride +
-                            static_cast<jsize>(cw - 1) * uwUvPixStride + 1;
-    const jsize uOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, uLen);
-    const jsize uEnd = std::clamp<jsize>(uvEndByte, uOff, uLen);
-    if (uEnd > uOff) {
-      env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(uwUBuf.data() + uOff));
-    }
-    const jsize vOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, vLen);
-    const jsize vEnd = std::clamp<jsize>(uvEndByte, vOff, vLen);
-    if (vEnd > vOff) {
-      env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(uwVBuf.data() + vOff));
-    }
-    if (env->ExceptionCheck()) return JNI_FALSE;
-  }
-
-  const UwFrameView uw{
-      uwYBuf.data(), uwUBuf.data(), uwVBuf.data(),
-      static_cast<int>(yLen), static_cast<int>(uLen), static_cast<int>(vLen),
-      static_cast<int>(uwW), static_cast<int>(uwH),
-      static_cast<int>(uwYStride), static_cast<int>(uwUvStride), static_cast<int>(uwUvPixStride),
-  };
-
   // ---------------- Phase 1: Epipolar 1D Ridge Profile & Prominence Peak Scan ----------------
   const size_t peakSlots = static_cast<size_t>(rawCount) * MAX_GATE_PEAKS;
   thread_local std::vector<int> pkCount, pkSc;
@@ -2395,19 +2386,27 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   pkSc.resize(peakSlots);
   pkPar.assign(peakSlots, 0u);
 
-  int scs[MAX_GATE_PROF_LEN];
-  int chs[MAX_GATE_PROF_LEN];
-  int yvs[MAX_GATE_PROF_LEN];
-  double en[MAX_GATE_PROF_LEN];
-  double enSm[MAX_GATE_PROF_LEN];
-  int bandPkK[MAX_GATE_PROF_LEN];
-  double bandPkE[MAX_GATE_PROF_LEN];
-  double candS[8], candU[8], candV[8];
-  int candSc[8];
-  bool candPar[8];
+  const jsize yOff = std::clamp<jsize>(static_cast<jsize>(minUwRow) * uwYStride, 0, yLen);
+  const jsize yEnd = std::clamp<jsize>(static_cast<jsize>(maxUwRow) * uwYStride + uwW, yOff, yLen);
+  const int uvRowLo = std::max(0, (minUwRow >> 1) - 1);
+  const int uvRowHi = std::min(std::max(0, (static_cast<int>(uwH) >> 1) - 1), (maxUwRow >> 1) + 1);
+  const int cw = std::max(1, static_cast<int>(uwW) >> 1);
+  const jsize uvEndByte = static_cast<jsize>(uvRowHi) * uwUvStride +
+                          static_cast<jsize>(cw - 1) * uwUvPixStride + 1;
+  const jsize uOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, uLen);
+  const jsize uEnd = std::clamp<jsize>(uvEndByte, uOff, uLen);
+  const jsize vOff = std::clamp<jsize>(static_cast<jsize>(uvRowLo) * uwUvStride, 0, vLen);
+  const jsize vEnd = std::clamp<jsize>(uvEndByte, vOff, vLen);
 
+  // Build compact GPU ray descriptors (FP64 epipolar tangent + rolling-shutter projection).
+  thread_local std::vector<supervins::VkComputeHub::UwRayJob> gpuJobs;
+  thread_local std::vector<supervins::VkComputeHub::UwRayResult> gpuRes;
+  gpuJobs.resize(static_cast<size_t>(rawCount));
   for (int i = 0; i < rawCount; ++i) {
-    if (rayState[i] != 2u) continue;
+    if (rayState[i] != 2u) {
+      gpuJobs[i] = {};
+      continue;
+    }
     const double dxW = rayDxW[i];
     const double dyW = rayDyW[i];
     const double zM = rayZM[i];
@@ -2417,7 +2416,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     const double *tUse = tUwWEff;
     if (hasDiffRs) {
       const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
-      // Re-evaluate exact row-compensated transform matching Phase-1 pre-pass.
       double u0 = 0.0, v0 = 0.0;
       projectWideRayPointToUw(dxW, dyW, zM, tUwWEff, uwCam, u0, v0);
       const double vUw0 = std::clamp(v0, 0.0, static_cast<double>(uwH - 1));
@@ -2443,8 +2441,6 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         ty = dv / segLen;
       }
     }
-    const double px = -ty;
-    const double py = tx;
 
     bool wideParallelToEpi = false;
     const int i0 = std::max(0, i - tangentStep);
@@ -2458,276 +2454,79 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       }
     }
 
-    const double invSmWsum = 1.0 / static_cast<double>((smR + 1) * (smR + 1));
-    int foundN = 0;
-    for (int pIdx = 0; pIdx < 5; ++pIdx) {
-      const int po = perpOrder[pIdx];
-      const double bu = uMid + px * po;
-      const double bv = vMid + py * po;
-      int maxSc = 0;
-      for (int k = 0; k < profLen; ++k) {
-        const int s = k - searchHalf;
-        const FastLaserSample smp = sampleUwPlaneLaserFast(
-            uw, static_cast<int>(bu + tx * s + 0.5), static_cast<int>(bv + ty * s + 0.5), mode);
-        scs[k] = smp.score;
-        chs[k] = smp.chroma;
-        yvs[k] = smp.yv;
-        if (smp.score > maxSc) maxSc = smp.score;
-      }
-      // Exact lossless fast-skip: when every sample on this perpendicular offset is below
-      // `MIN_UW_GATE_SCORE`, `en`, `enSm`, peak scan, and `wideParallelToEpi` are guaranteed no-ops.
-      if (maxSc < MIN_UW_GATE_SCORE) continue;
+    supervins::VkComputeHub::UwRayJob job;
+    job.uMid = static_cast<float>(uMid);
+    job.vMid = static_cast<float>(vMid);
+    job.tx = static_cast<float>(tx);
+    job.ty = static_cast<float>(ty);
+    job.flags = 1u | (wideParallelToEpi ? 2u : 0u);
+    gpuJobs[i] = job;
+  }
 
-      for (int k = 0; k < profLen; ++k) {
-        if (scs[k] < MIN_UW_GATE_SCORE) {
-          en[k] = 0.0;
-        } else {
-          const int yL = std::min(yvs[std::max(0, k - sh1)], yvs[std::max(0, k - sh2)]);
-          const int yR = std::min(yvs[std::min(profLen - 1, k + sh1)], yvs[std::min(profLen - 1, k + sh2)]);
-          const int yExc = std::max(0, yvs[k] - std::max(yL, yR));
-          en[k] = static_cast<double>(scs[k]) + 4.0 * static_cast<double>(yExc);
-        }
-      }
-      for (int k = 0; k < profLen; ++k) {
-        if (scs[k] < MIN_UW_GATE_SCORE) {
-          enSm[k] = 0.0;
-          continue;
-        }
-        double sum = 0.0;
-        for (int d = -smR; d <= smR; ++d) {
-          const int j = clampInt(k + d, 0, profLen - 1);
-          const double w = static_cast<double>(smR + 1 - std::abs(d));
-          sum += w * en[j];
-        }
-        enSm[k] = sum * invSmWsum;
-      }
+  bool usedGpuPhase1 = false;
+  if (yEnd > yOff && uEnd > uOff && vEnd > vOff) {
+    supervins::VkComputeHub::UwPlaneGateConfig gCfg;
+    gCfg.uwW = static_cast<int>(uwW);
+    gCfg.uwH = static_cast<int>(uwH);
+    gCfg.yRowBase = minUwRow;
+    gCfg.uwYStride = static_cast<int>(uwYStride);
+    gCfg.uwYLen = static_cast<int>(yEnd - yOff);
+    gCfg.uvRowBase = uvRowLo;
+    gCfg.uwUvStride = static_cast<int>(uwUvStride);
+    gCfg.uwUvPixStride = static_cast<int>(uwUvPixStride);
+    gCfg.uwULen = static_cast<int>(uEnd - uOff);
+    gCfg.uwVLen = static_cast<int>(vEnd - vOff);
+    gCfg.mode = static_cast<int>(mode);
+    gCfg.searchHalf = searchHalf;
+    gCfg.sh1 = sh1;
+    gCfg.sh2 = sh2;
+    gCfg.smR = smR;
+    gCfg.stepChk = stepChk;
+    gCfg.perpStep1 = (uwScale >= 1.5) ? 2 : 1;
+    gCfg.mergeSep = static_cast<float>(mergeSep);
+    gCfg.earlyExitCap = static_cast<float>(earlyExitCap);
+    gCfg.uwScale = static_cast<float>(uwScale);
 
-      int b0 = 0;
-      while (b0 < profLen) {
-        if (scs[b0] < MIN_UW_GATE_SCORE) {
-          b0++;
-          continue;
-        }
-        int b1 = b0;
-        while (b1 + 1 < profLen &&
-               (scs[b1 + 1] >= MIN_UW_GATE_SCORE ||
-                (b1 + 2 < profLen && scs[b1 + 2] >= MIN_UW_GATE_SCORE))) {
-          b1++;
-        }
-        int bpN = 0;
-        for (int k = b0; k <= b1; ++k) {
-          const double ek = enSm[k];
-          if (ek <= 0.0) continue;
-          const double el = (k > b0) ? enSm[k - 1] : 0.0;
-          const double er = (k < b1) ? enSm[k + 1] : 0.0;
-          if (ek >= el && ek >= er && (ek > el || ek > er || k == b0)) {
-            if (bpN > 0) {
-              const int prevK = bandPkK[bpN - 1];
-              const double prevE = bandPkE[bpN - 1];
-              double minVal = std::numeric_limits<double>::infinity();
-              for (int j = prevK; j <= k; ++j) {
-                if (enSm[j] < minVal) minVal = enSm[j];
-              }
-              if (minVal > 0.65 * std::min(prevE, ek)) {
-                if (ek > prevE) {
-                  bandPkK[bpN - 1] = k;
-                  bandPkE[bpN - 1] = ek;
-                }
-                continue;
-              }
-            }
-            bandPkK[bpN] = k;
-            bandPkE[bpN] = ek;
-            bpN++;
-          }
-        }
-        if (bpN == 0) {
-          int bestK = b0;
-          for (int k = b0; k <= b1; ++k) {
-            if (enSm[k] > enSm[bestK]) bestK = k;
-          }
-          bandPkK[0] = bestK;
-          bandPkE[0] = enSm[bestK];
-          bpN = 1;
-        }
-
-        for (int pi = 0; pi < bpN; ++pi) {
-          const int pkK = bandPkK[pi];
-          const double pkE = bandPkE[pi];
-          int leftBound = b0;
-          if (pi > 0) {
-            int vk = bandPkK[pi - 1];
-            for (int j = vk; j <= pkK; ++j) {
-              if (enSm[j] < enSm[vk]) vk = j;
-            }
-            leftBound = vk;
-          }
-          int rightBound = b1;
-          if (pi + 1 < bpN) {
-            int vk = pkK;
-            for (int j = pkK; j <= bandPkK[pi + 1]; ++j) {
-              if (enSm[j] < enSm[vk]) vk = j;
-            }
-            rightBound = vk;
-          }
-
-          const int shL = std::min(scs[std::max(0, pkK - sh1)], scs[std::max(0, pkK - sh2)]);
-          const int shR = std::min(scs[std::min(profLen - 1, pkK + sh1)], scs[std::min(profLen - 1, pkK + sh2)]);
-          const int shMax = std::max(shL, shR);
-          const int chL = std::min(chs[std::max(0, pkK - sh1)], chs[std::max(0, pkK - sh2)]);
-          const int chR = std::min(chs[std::min(profLen - 1, pkK + sh1)], chs[std::min(profLen - 1, pkK + sh2)]);
-          const int chMax = std::max(chL, chR);
-          const int yL = std::min(yvs[std::max(0, pkK - sh1)], yvs[std::max(0, pkK - sh2)]);
-          const int yR = std::min(yvs[std::min(profLen - 1, pkK + sh1)], yvs[std::min(profLen - 1, pkK + sh2)]);
-          const int ySh = std::max(yL, yR);
-
-          int peakSc = 0, peakCh = 0, peakY = 0;
-          for (int j = leftBound; j <= rightBound; ++j) {
-            if (scs[j] > peakSc) peakSc = scs[j];
-            if (chs[j] > peakCh) peakCh = chs[j];
-            if (yvs[j] > peakY) peakY = yvs[j];
-          }
-
-          bool contrastOk =
-              (peakCh >= MIN_UW_GATE_SCORE && peakCh - chMax >= MIN_UW_GATE_CONTRAST &&
-               chMax <= static_cast<int>(static_cast<float>(peakCh) * 0.80f)) ||
-              (peakSc - shMax >= MIN_UW_GATE_CONTRAST &&
-               shMax <= static_cast<int>(static_cast<float>(peakSc) * 0.80f)) ||
-              (peakY >= 185 && peakY - ySh >= 24);
-          if (contrastOk && peakCh < 18) {
-            if (peakY - ySh < 28) {
-              contrastOk = false;
-            } else {
-              bool hasHalo = false;
-              const int hLo = std::max(0, leftBound - sh1);
-              const int hHi = std::min(profLen - 1, rightBound + sh1);
-              for (int j = hLo; j <= hHi; ++j) {
-                if (chs[j] >= 18) {
-                  hasHalo = true;
-                  break;
-                }
-              }
-              if (!hasHalo) contrastOk = false;
-            }
-          }
-
-          if (contrastOk) {
-            const double ped = 0.40 * pkE;
-            double wsum = 0.0, msum = 0.0;
-            for (int j = leftBound; j <= rightBound; ++j) {
-              const double wv = enSm[j] - ped;
-              if (wv > 0.0) {
-                wsum += wv;
-                msum += wv * static_cast<double>(j - searchHalf);
-              }
-            }
-            const double sSub = (wsum > 0.0) ? (msum / wsum) : static_cast<double>(pkK - searchHalf);
-            const int cSc = peakSc - std::abs(po) * 2;
-            bool merged = false;
-            for (int fi = 0; fi < foundN; ++fi) {
-              if (std::fabs(candS[fi] - sSub) < mergeSep) {
-                if (cSc > candSc[fi]) {
-                  candS[fi] = sSub;
-                  candSc[fi] = cSc;
-                  candU[fi] = bu + tx * sSub;
-                  candV[fi] = bv + ty * sSub;
-                  candPar[fi] = false;
-                }
-                merged = true;
-                break;
-              }
-            }
-            if (!merged && foundN < 8) {
-              candS[foundN] = sSub;
-              candSc[foundN] = cSc;
-              candU[foundN] = bu + tx * sSub;
-              candV[foundN] = bv + ty * sSub;
-              candPar[foundN] = false;
-              foundN++;
-            }
-          }
-        }
-        b0 = b1 + 1;
-      }
-
-      bool hasNearPeak = false;
-      for (int fi = 0; fi < foundN; ++fi) {
-        if (std::fabs(candS[fi]) < 2.2 * uwScale) {
-          hasNearPeak = true;
-          break;
+    auto fillUw = [&](uint8_t* dstY, uint8_t* dstU, uint8_t* dstV) -> bool {
+      env->GetByteArrayRegion(uwYJ, yOff, yEnd - yOff, reinterpret_cast<jbyte *>(dstY));
+      env->GetByteArrayRegion(uwUJ, uOff, uEnd - uOff, reinterpret_cast<jbyte *>(dstU));
+      env->GetByteArrayRegion(uwVJ, vOff, vEnd - vOff, reinterpret_cast<jbyte *>(dstV));
+      return !env->ExceptionCheck();
+    };
+    usedGpuPhase1 = supervins::VkComputeHub::instance().runUwPlaneGatePhase1(
+        gCfg, fillUw, gpuJobs, gpuRes);
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    if (usedGpuPhase1 && static_cast<int>(gpuRes.size()) == rawCount) {
+      for (int i = 0; i < rawCount; ++i) {
+        const auto& r = gpuRes[i];
+        const int cnt = clampInt(r.pkCount, 0, MAX_GATE_PEAKS);
+        pkCount[i] = cnt;
+        const int base = i * MAX_GATE_PEAKS;
+        for (int k = 0; k < cnt; ++k) {
+          pkS[base + k] = static_cast<double>(r.pkS[k]);
+          pkU[base + k] = static_cast<double>(r.pkU[k]);
+          pkV[base + k] = static_cast<double>(r.pkV[k]);
+          pkSc[base + k] = r.pkSc[k];
+          pkPar[base + k] = ((r.pkParMask >> k) & 1u) ? 1u : 0u;
         }
       }
-      if (wideParallelToEpi && !hasNearPeak) {
-        const int k0 = searchHalf;
-        if (scs[k0] >= MIN_UW_GATE_SCORE && scs[k0 - stepChk] >= 12 && scs[k0 + stepChk] >= 12) {
-          const int v0 = scs[k0];
-          const int ch0 = chs[k0];
-          const FastLaserSample sL1 = sampleUwPlaneLaserFast(
-              uw, static_cast<int>(bu - px * sh1D + 0.5), static_cast<int>(bv - py * sh1D + 0.5), mode);
-          const FastLaserSample sL2 = sampleUwPlaneLaserFast(
-              uw, static_cast<int>(bu - px * sh2D + 0.5), static_cast<int>(bv - py * sh2D + 0.5), mode);
-          const FastLaserSample sR1 = sampleUwPlaneLaserFast(
-              uw, static_cast<int>(bu + px * sh1D + 0.5), static_cast<int>(bv + py * sh1D + 0.5), mode);
-          const FastLaserSample sR2 = sampleUwPlaneLaserFast(
-              uw, static_cast<int>(bu + px * sh2D + 0.5), static_cast<int>(bv + py * sh2D + 0.5), mode);
-          const int psh = std::max(std::min(sL1.score, sL2.score), std::min(sR1.score, sR2.score));
-          const int pch = std::max(std::min(sL1.chroma, sL2.chroma), std::min(sR1.chroma, sR2.chroma));
-          if ((ch0 >= MIN_UW_GATE_SCORE && ch0 - pch >= MIN_UW_GATE_CONTRAST &&
-               pch <= static_cast<int>(static_cast<float>(ch0) * 0.80f)) ||
-              (v0 - psh >= MIN_UW_GATE_CONTRAST &&
-               psh <= static_cast<int>(static_cast<float>(v0) * 0.80f))) {
-            if (foundN < 8) {
-              candS[foundN] = 0.0;
-              candSc[foundN] = v0 - std::abs(po) * 2;
-              candU[foundN] = bu;
-              candV[foundN] = bv;
-              candPar[foundN] = true;
-              foundN++;
-            }
-          }
-        }
-      }
-
-      bool hasClose = false;
-      for (int fi = 0; fi < foundN; ++fi) {
-        if (std::fabs(candS[fi]) <= earlyExitCap) {
-          hasClose = true;
-          break;
-        }
-      }
-      if (hasClose) break;
+    } else {
+      usedGpuPhase1 = false;
     }
+  }
 
-    for (int a = 1; a < foundN; ++a) {
-      const double ts = candS[a], tu = candU[a], tv = candV[a];
-      const int tsc = candSc[a];
-      const bool tp = candPar[a];
-      int b = a - 1;
-      while (b >= 0 && std::fabs(candS[b]) > std::fabs(ts)) {
-        candS[b + 1] = candS[b];
-        candU[b + 1] = candU[b];
-        candV[b + 1] = candV[b];
-        candSc[b + 1] = candSc[b];
-        candPar[b + 1] = candPar[b];
-        b--;
-      }
-      candS[b + 1] = ts;
-      candU[b + 1] = tu;
-      candV[b + 1] = tv;
-      candSc[b + 1] = tsc;
-      candPar[b + 1] = tp;
+  if (!usedGpuPhase1) {
+    __android_log_print(
+        ANDROID_LOG_ERROR, "NativeLivePipe",
+        "GpuUwGate FAILED (raw=%d inFov=%d band=%d..%d mode=%d) — CPU fallback disabled!",
+        rawCount, inFovCount, minUwRow, maxUwRow, static_cast<int>(mode));
+    jint failCounts[11] = {0, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, 0, 0, 0, 8};
+    env->SetIntArrayRegion(outCounts11J, 0, 11, failCounts);
+    if (outStatsJ) {
+      jdouble s0 = 0.0;
+      env->SetDoubleArrayRegion(outStatsJ, 0, 1, &s0);
     }
-
-    const int storeN = std::min(foundN, MAX_GATE_PEAKS);
-    pkCount[i] = storeN;
-    const int base = i * MAX_GATE_PEAKS;
-    for (int k = 0; k < storeN; ++k) {
-      pkS[base + k] = candS[k];
-      pkU[base + k] = candU[k];
-      pkV[base + k] = candV[k];
-      pkSc[base + k] = candSc[k];
-      pkPar[base + k] = candPar[k] ? 1u : 0u;
-    }
+    return JNI_FALSE;
   }
 
   // ---------------- Phase 2: Bias Estimation, Continuity DP & Multi-Return Gating ----------------

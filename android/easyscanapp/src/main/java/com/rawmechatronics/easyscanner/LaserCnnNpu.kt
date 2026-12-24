@@ -120,6 +120,11 @@ object LaserCnnNpu {
         warmingUp = true
         val appCtx = ctx.applicationContext
         Thread({
+            runCatching {
+                if (NativeLib.hasSuperVins) {
+                    NativeLib.nativePinCurrentThreadToLaserPrime("es-laser-cnn-init", 4)
+                }
+            }
             try {
                 ensureReady(appCtx)
             } finally {

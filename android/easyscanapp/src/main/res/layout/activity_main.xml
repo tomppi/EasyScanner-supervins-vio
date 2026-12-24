@@ -98,25 +98,6 @@
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/gpuClockButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="#CC1E293B"
-                    android:clickable="true"
-                    android:contentDescription="Toggle root GPU max-MHz clock lock"
-                    android:focusable="true"
-                    android:fontFamily="monospace"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:paddingStart="9dp"
-                    android:paddingEnd="9dp"
-                    android:text="GPU: MAX"
-                    android:textColor="#CBD5E1"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
                     android:id="@+id/zuptToggleButton"
                     android:layout_width="wrap_content"
                     android:layout_height="32dp"

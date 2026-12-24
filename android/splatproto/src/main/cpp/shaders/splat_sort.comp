@@ -15,6 +15,7 @@ void main() {
     uint tile = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint n = counts[tile];
+    if (n <= 1u) return;
     if (n > MAX_PER_TILE) n = MAX_PER_TILE;
     uint base = tile * MAX_PER_TILE;
 

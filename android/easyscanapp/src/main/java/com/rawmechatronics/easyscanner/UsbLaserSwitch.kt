@@ -53,7 +53,7 @@ class UsbLaserSwitch(
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("usb-laser-io", 0)
+                    NativeLib.nativePinCurrentThreadToLaserPrime("usb-laser-io", 4)
                 }
             }
             r.run()

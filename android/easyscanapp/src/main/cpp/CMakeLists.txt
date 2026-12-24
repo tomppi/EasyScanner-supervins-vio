@@ -112,7 +112,7 @@ target_include_directories(supervins_core PRIVATE
 )
 target_link_libraries(supervins_core PUBLIC poselib_vio)
 
-# ---------------- Vulkan 1.1 Compute Shaders (VkComputeHub: MNN64 + ZNCC) ----------------
+# ---------------- Vulkan 1.3 (SPIR-V 1.6) Compute Shaders (VkComputeHub) ----------------
 set(VK_GLSLC "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64/glslc")
 set(VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(VK_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -124,10 +124,10 @@ function(embed_vk_compute_shader name out_var)
   set(hdr "${VK_GENERATED_DIR}/${name}_spv.h")
   add_custom_command(
     OUTPUT "${hdr}"
-    COMMAND "${VK_GLSLC}" -O --target-env=vulkan1.1 "${VK_SHADER_DIR}/${name}.comp" -o "${spv}"
+    COMMAND "${VK_GLSLC}" -O --target-env=vulkan1.3 "${VK_SHADER_DIR}/${name}.comp" -o "${spv}"
     COMMAND python3 "${VK_EMBED_PY}" "${spv}" "${hdr}" "${name}_spv"
     DEPENDS "${VK_SHADER_DIR}/${name}.comp" "${VK_EMBED_PY}"
-    COMMENT "Compiling and embedding Vulkan 1.1 compute shader ${name}"
+    COMMENT "Compiling and embedding Vulkan 1.3 compute shader ${name}"
     VERBATIM
   )
   set(${out_var} "${hdr}" PARENT_SCOPE)
@@ -139,6 +139,10 @@ embed_vk_compute_shader(zncc_batch ZNCC_BATCH_SPV_HDR)
 embed_vk_compute_shader(bilat_q8 BILAT_Q8_SPV_HDR)
 embed_vk_compute_shader(stereo_rect_pyr STEREO_RECT_PYR_SPV_HDR)
 embed_vk_compute_shader(pyr_down PYR_DOWN_SPV_HDR)
+embed_vk_compute_shader(uw_plane_gate UW_PLANE_GATE_SPV_HDR)
+embed_vk_compute_shader(laser_ridge_filter LASER_RIDGE_FILTER_SPV_HDR)
+embed_vk_compute_shader(voxel_normals VOXEL_NORMALS_SPV_HDR)
+embed_vk_compute_shader(voxel_normals_smooth VOXEL_NORMALS_SMOOTH_SPV_HDR)
 add_custom_target(vk_compute_shaders DEPENDS
   "${MNN64_BATCH_SPV_HDR}"
   "${MNN128_BATCH_SPV_HDR}"
@@ -146,6 +150,10 @@ add_custom_target(vk_compute_shaders DEPENDS
   "${BILAT_Q8_SPV_HDR}"
   "${STEREO_RECT_PYR_SPV_HDR}"
   "${PYR_DOWN_SPV_HDR}"
+  "${UW_PLANE_GATE_SPV_HDR}"
+  "${LASER_RIDGE_FILTER_SPV_HDR}"
+  "${VOXEL_NORMALS_SPV_HDR}"
+  "${VOXEL_NORMALS_SMOOTH_SPV_HDR}"
 )
 
 file(GLOB DBOW3_SRC ${CMAKE_CURRENT_SOURCE_DIR}/dbow3/*.cpp)
@@ -156,6 +164,12 @@ add_library(supervins_jni SHARED
   ${DBOW3_SRC}
   ${CMAKE_CURRENT_SOURCE_DIR}/supervins_frontend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vio_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_stereo_pipeline.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_backend_worker.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_pose_interpolator.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_offline_ba_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_tuning_jni.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vio_system_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/loop_db_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/tag_tracker_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/stereo_laser_jni.cpp

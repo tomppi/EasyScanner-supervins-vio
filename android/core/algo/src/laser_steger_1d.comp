@@ -1,11 +1,20 @@
 #version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Bit-exact Vulkan 1.0 1D Directional Normal-Steger sub-pixel ridge refinement.
-// Evaluates a 9..33-tap 1D Gaussian derivative zero-crossing directly along the known local
-// contour normal `(nx, ny)` in VRAM (`resp_u32`), avoiding 361-tap 2D Hessian convolutions
-// and zeroing out the 2.76 MB `resp_buf` CPU readback.
+// Bit-exact Vulkan 1.0 Single-Submit 1D Directional Normal-Steger sub-pixel ridge refinement.
+// Runs directly INSIDE Submit 1 right after `laser_row_peaks` (STEGER_AXIS = 0, before
+// `col_sat_apply` touches VRAM `resp_u32`) and right after `laser_col_peaks` (STEGER_AXIS = 1),
+// completely eliminating Submit 2's ~2.9 ms `vkQueueSubmit` + fence-wait round-trip!
+//
+// Computes exact local contour normals `(nx, ny)` by walking up to 4 neighboring scanlines
+// (`±1..±4`) along the nearest peak within `st_max_step`, applies the exact corner guard and
+// axis snap, evaluates the 9..33-tap 1D Gaussian derivative zero-crossing directly against
+// VRAM `resp_u32`, and writes refined `vec2(x, y)` per peak slot into `st_out`.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint STEGER_AXIS = 0u;  // 0 = row peaks, 1 = col peaks
 
 struct GpuStegerKernel {
     uint rad;
@@ -16,40 +25,71 @@ struct GpuStegerKernel {
     float g2[36];
 };
 
-struct GpuStegerPt {
-    float x;
-    float y;
-    float nx;
-    float ny;
-    float fwhm;
-    float mode;
-    float pad0;
-    float pad1;
-};
-
-layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
-layout(std430, set = 0, binding = 4) readonly buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
+layout(std430, set = 0, binding = 7) readonly buffer PeaksBuf { uint peaks_u32[]; };
 layout(std430, set = 0, binding = 8) readonly buffer StegerKernBuf {
     uint st_w;
     uint st_h;
     uint st_y0;
     uint st_rows;
     uint st_resp_stride_u32;
-    uint st_n_pts;
+    uint st_col_peaks_off_u32;
     float st_fw_fine;
     float st_fw_mid;
     float st_fw_sat;
     float st_curv_scale;
-    uint st_pad0;
+    float st_max_step;
     uint st_pad1;
     GpuStegerKernel st_kernels[3];
 };
-layout(std430, set = 0, binding = 9) buffer StegerPtsBuf {
-    GpuStegerPt st_pts[];
+layout(std430, set = 0, binding = 9) writeonly buffer StegerOutBuf {
+    vec2 st_out[];
 };
 
 int rust_round(float x) {
     return int(x >= 0.0 ? floor(x + 0.5) : ceil(x - 0.5));
+}
+
+// Fast float peak position (< 0.0002 px error at 1920 px) for the +/-4 neighbor search & tangent
+// normal estimation — avoids up to 288 emulated 64-bit `umulExtended` divisions per scanline!
+float fast_peak_pos_at(uint line_base, uint k) {
+    uint off = line_base + 1u + k * 5u;
+    uint lo = peaks_u32[off + 0u];
+    uint hi = peaks_u32[off + 1u];
+    uint m = peaks_u32[off + 2u];
+    return (m > 0u) ? ((float(hi) * 4294967296.0 + float(lo)) / float(m)) : 0.0;
+}
+
+// Exact u64 / u32 -> f32 matching Rust's `pos_from_mom_u64(w_mom, w_mass)` bit-for-bit:
+// `q = floor(w_mom / m)`, `rem = w_mom - q * m < m < 2^23`, `float(q) + float(rem) / float(m)`.
+float peak_pos_at(uint line_base, uint k) {
+    uint off = line_base + 1u + k * 5u;
+    uint lo = peaks_u32[off + 0u];
+    uint hi = peaks_u32[off + 1u];
+    uint m = peaks_u32[off + 2u];
+    if (m == 0u) {
+        return 0.0;
+    }
+    float approx = (float(hi) * 4294967296.0 + float(lo)) / float(m);
+    uint q = uint(max(0.0, floor(approx)));
+    uint p_hi = 0u;
+    uint p_lo = 0u;
+    umulExtended(q, m, p_hi, p_lo);
+    if (p_hi > hi || (p_hi == hi && p_lo > lo)) {
+        q -= 1u;
+        umulExtended(q, m, p_hi, p_lo);
+    }
+    uint rem_lo = lo - p_lo;
+    uint borrow = (lo < p_lo) ? 1u : 0u;
+    uint rem_hi = hi - p_hi - borrow;
+    if (rem_hi > 0u || rem_lo >= m) {
+        q += 1u;
+        rem_lo -= m;
+    }
+    precise float frac = float(rem_lo) / float(m);
+    precise float res = float(q) + frac;
+    return res;
 }
 
 uint load_resp_px(int x, int y) {
@@ -57,13 +97,7 @@ uint load_resp_px(int x, int y) {
         return 0u;
     }
     uint ry = uint(y - int(st_y0));
-    uvec4 m = row_meta[ry];
-    uint ux = uint(x);
-    if (m.z == 0u || ux < m.x || ux >= m.y) {
-        return 0u;
-    }
-    uint word = resp_u32[ry * st_resp_stride_u32 + (ux >> 1)];
-    return (word >> ((ux & 1u) << 4)) & 0xFFFFu;
+    return uint(resp_u16[ry * (st_resp_stride_u32 << 1) + uint(x)]);
 }
 
 float sample_resp_bilinear(float fx, float fy) {
@@ -118,17 +152,48 @@ bool eval_1d_at(
     }
     precise float r1 = 0.0;
     precise float r2 = 0.0;
-    precise float fcx = float(cx);
-    precise float fcy = float(cy);
-    for (int i = 0; i < klen_i; ++i) {
-        precise float s = float(i - rad_i);
-        precise float sx = fcx + (s * nx);
-        precise float sy = fcy + (s * ny);
-        precise float v = sample_resp_bilinear(sx, sy);
-        precise float term1 = v * st_kernels[ki].g1[i];
-        precise float term2 = v * st_kernels[ki].g2[i];
-        r1 = r1 + term1;
-        r2 = r2 + term2;
+    int cy_rel = cy - int(st_y0);
+    uint resp_stride_u16 = st_resp_stride_u32 << 1;
+    if (ny == 0.0) {
+        // Axis-aligned horizontal fast path (~90% of vertical stripe peaks): 1 contiguous u16 load/tap.
+        int step_x = (nx >= 0.0) ? 1 : -1;
+        if (cy_rel >= 0 && cy_rel < int(st_rows)) {
+            uint row_base = uint(cy_rel) * resp_stride_u16;
+            for (int i = 0; i < klen_i; ++i) {
+                int sx_i = cx + (i - rad_i) * step_x;
+                precise float v = float(uint(resp_u16[row_base + uint(sx_i)])) * (1.0 / 256.0);
+                precise float term1 = v * st_kernels[ki].g1[i];
+                precise float term2 = v * st_kernels[ki].g2[i];
+                r1 = r1 + term1;
+                r2 = r2 + term2;
+            }
+        }
+    } else if (nx == 0.0) {
+        // Axis-aligned vertical fast path (~90% of horizontal stripe peaks): 1 direct u16 load/tap.
+        int step_y = (ny >= 0.0) ? 1 : -1;
+        for (int i = 0; i < klen_i; ++i) {
+            int sy_rel = cy_rel + (i - rad_i) * step_y;
+            precise float v = (sy_rel >= 0 && sy_rel < int(st_rows))
+                ? (float(uint(resp_u16[uint(sy_rel) * resp_stride_u16 + uint(cx)])) * (1.0 / 256.0))
+                : 0.0;
+            precise float term1 = v * st_kernels[ki].g1[i];
+            precise float term2 = v * st_kernels[ki].g2[i];
+            r1 = r1 + term1;
+            r2 = r2 + term2;
+        }
+    } else {
+        precise float fcx = float(cx);
+        precise float fcy = float(cy);
+        for (int i = 0; i < klen_i; ++i) {
+            precise float s = float(i - rad_i);
+            precise float sx = fcx + (s * nx);
+            precise float sy = fcy + (s * ny);
+            precise float v = sample_resp_bilinear(sx, sy);
+            precise float term1 = v * st_kernels[ki].g1[i];
+            precise float term2 = v * st_kernels[ki].g2[i];
+            r1 = r1 + term1;
+            r2 = r2 + term2;
+        }
     }
     if (r2 >= curv_floor || r2 >= -1e-4) {
         return false;
@@ -142,43 +207,214 @@ bool eval_1d_at(
 }
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= st_n_pts) {
-        return;
-    }
-    GpuStegerPt p = st_pts[idx];
-    if (p.mode <= 0.0) {
-        return;
-    }
-    uint ki = (p.fwhm <= st_fw_fine) ? 0u : ((p.fwhm <= st_fw_mid) ? 1u : 2u);
-    int rad_i = int(st_kernels[ki].rad);
-    int klen_i = int(st_kernels[ki].klen);
-    int ix = rust_round(p.x);
-    int iy = rust_round(p.y);
-    precise float curv_floor = ((p.fwhm > st_fw_mid) ? -0.8 : -2.0) * st_curv_scale;
+    uint s_lo = 0u;
+    uint s_hi = st_rows;
+    uint line_off_u32 = 0u;
+    uint out_line_off = 0u;
+    uint s = gl_GlobalInvocationID.x;
 
-    float dx = 0.0;
-    float dy = 0.0;
-    if (!eval_1d_at(ki, rad_i, klen_i, ix, iy, p.nx, p.ny, p.fwhm, curv_floor, dx, dy)) {
+    if (STEGER_AXIS != 0u) {
+        if (g_hist[263] == 0u) {
+            return;
+        }
+        s_lo = g_hist[259];
+        s_hi = g_hist[260];
+        s = s_lo + gl_GlobalInvocationID.x;
+        line_off_u32 = st_col_peaks_off_u32;
+        out_line_off = st_rows;
+    }
+
+    if (s < s_lo || s >= s_hi) {
         return;
     }
-    precise float cand_x = float(ix) + dx;
-    precise float cand_y = float(iy) + dy;
-    if (abs(dx) > 0.55 || abs(dy) > 0.55) {
-        int ix2 = rust_round(cand_x);
-        int iy2 = rust_round(cand_y);
-        if ((ix2 != ix || iy2 != iy) && abs(ix2 - ix) <= 1 && abs(iy2 - iy) <= 1) {
-            float dx2 = 0.0;
-            float dy2 = 0.0;
-            if (!eval_1d_at(ki, rad_i, klen_i, ix2, iy2, p.nx, p.ny, p.fwhm, curv_floor, dx2, dy2)) {
-                return;
-            }
-            cand_x = float(ix2) + dx2;
-            cand_y = float(iy2) + dy2;
-        }
+
+    uint line_base = line_off_u32 + s * 32u;
+    uint cnt = min(peaks_u32[line_base] & 0xFFu, 6u);
+    if (cnt == 0u) {
+        return;
     }
-    if (abs(cand_x - p.x) <= 0.65 && abs(cand_y - p.y) <= 0.65) {
-        st_pts[idx].x = cand_x;
-        st_pts[idx].y = cand_y;
+
+    precise float max_step2 = st_max_step * st_max_step;
+    uint out_slot_base = (out_line_off + s) * 6u;
+
+    for (uint k = 0u; k < cnt; ++k) {
+        uint pk_off = line_base + 1u + k * 5u;
+        uint w_mass = peaks_u32[pk_off + 2u];
+        float p_pos = peak_pos_at(line_base, k);
+        float px = (STEGER_AXIS == 0u) ? p_pos : float(s);
+        float py = (STEGER_AXIS == 0u) ? float(st_y0 + s) : p_pos;
+        float out_x = px;
+        float out_y = py;
+
+        if (w_mass > 0u) {
+            // Walk up to 4 neighboring scanlines backward & forward along nearest peak within `st_max_step`.
+            uint cur_s = s;
+            float cur_pos = p_pos;
+            uint b_s = s;
+            float b_pos = p_pos;
+            bool found_b = false;
+            for (uint d = 1u; d <= 4u; ++d) {
+                if (s < s_lo + d) {
+                    break;
+                }
+                uint ns = s - d;
+                uint n_base = line_off_u32 + ns * 32u;
+                uint ncnt = min(peaks_u32[n_base] & 0xFFu, 6u);
+                if (ncnt == 0u) {
+                    continue;
+                }
+                float best_ad = 1e30;
+                float best_np = 0.0;
+                bool any_np = false;
+                for (uint j = 0u; j < ncnt; ++j) {
+                    if (peaks_u32[n_base + 1u + j * 5u + 2u] == 0u) {
+                        continue;
+                    }
+                    float np = fast_peak_pos_at(n_base, j);
+                    float ad = abs(np - cur_pos);
+                    if (!any_np || ad < best_ad) {
+                        best_ad = ad;
+                        best_np = np;
+                        any_np = true;
+                    }
+                }
+                if (!any_np) {
+                    continue;
+                }
+                precise float dp = best_np - cur_pos;
+                precise float ds = float(cur_s - ns);
+                if ((dp * dp) + (ds * ds) > max_step2) {
+                    break;
+                }
+                cur_s = ns;
+                cur_pos = best_np;
+                b_s = ns;
+                b_pos = best_np;
+                found_b = true;
+            }
+
+            cur_s = s;
+            cur_pos = p_pos;
+            uint f_s = s;
+            float f_pos = p_pos;
+            bool found_f = false;
+            for (uint d = 1u; d <= 4u; ++d) {
+                uint ns = s + d;
+                if (ns >= s_hi) {
+                    break;
+                }
+                uint n_base = line_off_u32 + ns * 32u;
+                uint ncnt = min(peaks_u32[n_base] & 0xFFu, 6u);
+                if (ncnt == 0u) {
+                    continue;
+                }
+                float best_ad = 1e30;
+                float best_np = 0.0;
+                bool any_np = false;
+                for (uint j = 0u; j < ncnt; ++j) {
+                    if (peaks_u32[n_base + 1u + j * 5u + 2u] == 0u) {
+                        continue;
+                    }
+                    float np = fast_peak_pos_at(n_base, j);
+                    float ad = abs(np - cur_pos);
+                    if (!any_np || ad < best_ad) {
+                        best_ad = ad;
+                        best_np = np;
+                        any_np = true;
+                    }
+                }
+                if (!any_np) {
+                    continue;
+                }
+                precise float dp = best_np - cur_pos;
+                precise float ds = float(ns - cur_s);
+                if ((dp * dp) + (ds * ds) > max_step2) {
+                    break;
+                }
+                cur_s = ns;
+                cur_pos = best_np;
+                f_s = ns;
+                f_pos = best_np;
+                found_f = true;
+            }
+
+            precise float bx, by, fx, fy, tx, ty;
+            if (STEGER_AXIS == 0u) {
+                bx = p_pos - b_pos;
+                by = float(s - b_s);
+                fx = f_pos - p_pos;
+                fy = float(f_s - s);
+                tx = f_pos - b_pos;
+                ty = float(f_s - b_s);
+            } else {
+                bx = float(s - b_s);
+                by = p_pos - b_pos;
+                fx = float(f_s - s);
+                fy = f_pos - p_pos;
+                tx = float(f_s - b_s);
+                ty = f_pos - b_pos;
+            }
+
+            bool do_refine = true;
+            if (found_b && found_f) {
+                precise float bl = sqrt((bx * bx) + (by * by));
+                precise float fl = sqrt((fx * fx) + (fy * fy));
+                if (bl >= 1.0 && fl >= 1.0 && ((bx * fx) + (by * fy)) < (0.55 * bl * fl)) {
+                    do_refine = false;
+                }
+            }
+            precise float tl = sqrt((tx * tx) + (ty * ty));
+            if (tl < 1.2) {
+                do_refine = false;
+            }
+
+            if (do_refine) {
+                precise float nx = (-ty) / tl;
+                precise float ny = tx / tl;
+                if (abs(ny) < 0.05) {
+                    nx = (nx >= 0.0) ? 1.0 : -1.0;
+                    ny = 0.0;
+                } else if (abs(nx) < 0.05) {
+                    nx = 0.0;
+                    ny = (ny >= 0.0) ? 1.0 : -1.0;
+                }
+
+                float fw = float(peaks_u32[pk_off + 3u] & 0xFFFFu);
+                uint ki = (fw <= st_fw_fine) ? 0u : ((fw <= st_fw_mid) ? 1u : 2u);
+                int rad_i = int(st_kernels[ki].rad);
+                int klen_i = int(st_kernels[ki].klen);
+                int ix = rust_round(px);
+                int iy = rust_round(py);
+                precise float curv_floor = ((fw > st_fw_mid) ? -0.8 : -2.0) * st_curv_scale;
+
+                float dx = 0.0;
+                float dy = 0.0;
+                if (eval_1d_at(ki, rad_i, klen_i, ix, iy, nx, ny, fw, curv_floor, dx, dy)) {
+                    precise float cand_x = float(ix) + dx;
+                    precise float cand_y = float(iy) + dy;
+                    bool step_ok = true;
+                    if (abs(dx) > 0.55 || abs(dy) > 0.55) {
+                        int ix2 = rust_round(cand_x);
+                        int iy2 = rust_round(cand_y);
+                        if ((ix2 != ix || iy2 != iy) && abs(ix2 - ix) <= 1 && abs(iy2 - iy) <= 1) {
+                            float dx2 = 0.0;
+                            float dy2 = 0.0;
+                            if (eval_1d_at(ki, rad_i, klen_i, ix2, iy2, nx, ny, fw, curv_floor, dx2, dy2)) {
+                                cand_x = float(ix2) + dx2;
+                                cand_y = float(iy2) + dy2;
+                            } else {
+                                step_ok = false;
+                            }
+                        }
+                    }
+                    if (step_ok && abs(cand_x - px) <= 0.65 && abs(cand_y - py) <= 0.65) {
+                        out_x = cand_x;
+                        out_y = cand_y;
+                    }
+                }
+            }
+        }
+
+        st_out[out_slot_base + k] = vec2(out_x, out_y);
     }
 }

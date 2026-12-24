@@ -1,0 +1,283 @@
+#version 450
+
+// Vulkan 1.3 Post-Scan Laser Exporter — Pass 1: Camera-Oriented 27/125-Neighbor PCA Voxel Normals
+// (SPIR-V 1.6, Adreno 740 Wave64, zero Private/Function scratch spills).
+//
+// Faithful GPU port of `estimateVoxelCameraNormals` Pass 1 (`native_laser_exporter.cpp`):
+//   - Probes `FlatExportVoxelMap`'s open-addressing 64-bit SplitMix64 hash table directly using
+//     32-bit `umulExtended` (zero `shaderInt64` required, bit-exact 64-bit hash parity).
+//   - Searches 3x3x3 (27) neighbors first; if < 5 found, expands to 5x5x5 (125) neighbors.
+//   - Single-pass local-origin covariance (`r = q - p`) + parallel-axis shift eliminates any
+//     125-element neighbor stack array (`priv=0 func=0`) while preserving full FP32 precision.
+//   - Register-only 3x3 symmetric Jacobi eigensolver (trace-normalized, 16 sweeps) selects the
+//     smallest eigenvector and orients it toward the camera vector `(cam - p)`.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer HashBuf {
+    // (key_lo, key_hi, out_idx, pad); empty slot has key_lo == 0xFFFFFFFF && key_hi == 0xFFFFFFFF
+    uvec4 hash_slots[];
+};
+
+layout(std430, binding = 1) readonly buffer CoordBuf {
+    ivec4 vox_coords[]; // (kx, ky, kz, 0)
+};
+
+layout(std430, binding = 2) readonly buffer PosWeightBuf {
+    vec4 pos_w[]; // (px, py, pz, min(16.0, weight))
+};
+
+layout(std430, binding = 3) readonly buffer CamBuf {
+    vec4 cam_pos[]; // (cx, cy, cz, 0)
+};
+
+layout(std430, binding = 4) writeonly buffer RawNormBuf {
+    vec4 raw_normals[]; // (nx, ny, nz, 0)
+};
+
+layout(push_constant) uniform Params {
+    uint start_idx;
+    uint count;
+    uint hash_mask;
+    float inv_two_sigma2;
+} pc;
+
+uvec2 packVoxelKey21(int kx, int ky, int kz) {
+    uint ux = uint(kx) & 0x1FFFFFu;
+    uint uy = uint(ky) & 0x1FFFFFu;
+    uint uz = uint(kz) & 0x1FFFFFu;
+    uint lo = uz | (uy << 21u);
+    uint hi = (uy >> 11u) | (ux << 10u);
+    return uvec2(lo, hi);
+}
+
+uvec2 mul64(uvec2 a, uvec2 b) {
+    uint hi0, lo0;
+    umulExtended(a.x, b.x, hi0, lo0);
+    return uvec2(lo0, hi0 + a.x * b.y + a.y * b.x);
+}
+
+uvec2 shr64(uvec2 a, uint s) {
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+uint hashMix64Low(uvec2 k) {
+    k ^= shr64(k, 30u);
+    k = mul64(k, uvec2(0x1ce4e5b9u, 0xbf58476du));
+    k ^= shr64(k, 27u);
+    k = mul64(k, uvec2(0x133111ebu, 0x94d049bbu));
+    k ^= shr64(k, 31u);
+    return k.x;
+}
+
+int findOutIdx(int kx, int ky, int kz) {
+    uvec2 key = packVoxelKey21(kx, ky, kz);
+    uint idx = hashMix64Low(key) & pc.hash_mask;
+    // Open-addressing linear probe (load factor <= 0.60, bounded to prevent infinite loop on corrupt input)
+    for (uint probe = 0u; probe < 1024u; ++probe) {
+        uvec4 s = hash_slots[idx];
+        if (s.x == key.x && s.y == key.y) {
+            return int(s.z);
+        }
+        if (s.x == 0xFFFFFFFFu && s.y == 0xFFFFFFFFu) {
+            return -1;
+        }
+        idx = (idx + 1u) & pc.hash_mask;
+    }
+    return -1;
+}
+
+bool smallestEigenvector3x3(
+    float c00, float c01, float c02,
+    float c11, float c12, float c22,
+    out vec3 outN)
+{
+    float tr = c00 + c11 + c22;
+    if (!(tr > 1e-20)) return false;
+    float invTr = 1.0 / tr;
+    float a00 = c00 * invTr;
+    float a01 = c01 * invTr;
+    float a02 = c02 * invTr;
+    float a11 = c11 * invTr;
+    float a12 = c12 * invTr;
+    float a22 = c22 * invTr;
+
+    vec3 v0 = vec3(1.0, 0.0, 0.0);
+    vec3 v1 = vec3(0.0, 1.0, 0.0);
+    vec3 v2 = vec3(0.0, 0.0, 1.0);
+
+    for (int iter = 0; iter < 16; ++iter) {
+        float m01 = abs(a01);
+        float m02 = abs(a02);
+        float m12 = abs(a12);
+        float maxOff = max(m01, max(m02, m12));
+        if (maxOff < 1e-7) break;
+
+        if (m01 >= m02 && m01 >= m12) {
+            float diff = a11 - a00;
+            float phi = diff / (2.0 * a01);
+            float t = (phi >= 0.0)
+                ? (1.0 / (phi + sqrt(1.0 + phi * phi)))
+                : (-1.0 / (-phi + sqrt(1.0 + phi * phi)));
+            float c = inversesqrt(1.0 + t * t);
+            float s = t * c;
+            float app = a00;
+            float aqq = a11;
+            float apq = a01;
+            a00 = app - t * apq;
+            a11 = aqq + t * apq;
+            a01 = 0.0;
+            float a20 = a02;
+            float a21 = a12;
+            a02 = c * a20 - s * a21;
+            a12 = s * a20 + c * a21;
+            vec3 nv0 = c * v0 - s * v1;
+            vec3 nv1 = s * v0 + c * v1;
+            v0 = nv0;
+            v1 = nv1;
+        } else if (m02 >= m12) {
+            float diff = a22 - a00;
+            float phi = diff / (2.0 * a02);
+            float t = (phi >= 0.0)
+                ? (1.0 / (phi + sqrt(1.0 + phi * phi)))
+                : (-1.0 / (-phi + sqrt(1.0 + phi * phi)));
+            float c = inversesqrt(1.0 + t * t);
+            float s = t * c;
+            float app = a00;
+            float aqq = a22;
+            float apq = a02;
+            a00 = app - t * apq;
+            a22 = aqq + t * apq;
+            a02 = 0.0;
+            float a10 = a01;
+            float a12_old = a12;
+            a01 = c * a10 - s * a12_old;
+            a12 = s * a10 + c * a12_old;
+            vec3 nv0 = c * v0 - s * v2;
+            vec3 nv2 = s * v0 + c * v2;
+            v0 = nv0;
+            v2 = nv2;
+        } else {
+            float diff = a22 - a11;
+            float phi = diff / (2.0 * a12);
+            float t = (phi >= 0.0)
+                ? (1.0 / (phi + sqrt(1.0 + phi * phi)))
+                : (-1.0 / (-phi + sqrt(1.0 + phi * phi)));
+            float c = inversesqrt(1.0 + t * t);
+            float s = t * c;
+            float app = a11;
+            float aqq = a22;
+            float apq = a12;
+            a11 = app - t * apq;
+            a22 = aqq + t * apq;
+            a12 = 0.0;
+            float a01_old = a01;
+            float a02_old = a02;
+            a01 = c * a01_old - s * a02_old;
+            a02 = s * a01_old + c * a02_old;
+            vec3 nv1 = c * v1 - s * v2;
+            vec3 nv2 = s * v1 + c * v2;
+            v1 = nv1;
+            v2 = nv2;
+        }
+    }
+
+    vec3 best = v0;
+    float bestVal = a00;
+    if (a11 < bestVal) { bestVal = a11; best = v1; }
+    if (a22 < bestVal) { best = v2; }
+    float n2 = dot(best, best);
+    if (!(n2 > 1e-12)) return false;
+    outN = best * inversesqrt(n2);
+    return true;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.count) return;
+    uint i = pc.start_idx + gid;
+
+    ivec3 k0 = vox_coords[i].xyz;
+    vec3 p = pos_w[i].xyz;
+    vec3 v = cam_pos[i].xyz - p;
+    float v2 = dot(v, v);
+    if (v2 > 1e-12) {
+        v *= inversesqrt(v2);
+    } else {
+        v = vec3(0.0, 0.0, 1.0);
+    }
+
+    int nbCount = 0;
+    float wSum = 0.0;
+    vec3 dm = vec3(0.0);
+    float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+
+    // Pass A: 3x3x3 neighborhood (27 cells)
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int j = findOutIdx(k0.x + dx, k0.y + dy, k0.z + dz);
+                if (j >= 0) {
+                    vec4 qw = pos_w[uint(j)];
+                    vec3 r = qw.xyz - p;
+                    float d2 = dot(r, r);
+                    float w = qw.w * exp(-d2 * pc.inv_two_sigma2);
+                    nbCount++;
+                    wSum += w;
+                    dm = fma(vec3(w), r, dm);
+                    s00 = fma(w * r.x, r.x, s00);
+                    s01 = fma(w * r.x, r.y, s01);
+                    s02 = fma(w * r.x, r.z, s02);
+                    s11 = fma(w * r.y, r.y, s11);
+                    s12 = fma(w * r.y, r.z, s12);
+                    s22 = fma(w * r.z, r.z, s22);
+                }
+            }
+        }
+    }
+
+    // Pass B: If < 5 neighbors in 3x3x3, accumulate outer shell of 5x5x5 (98 remaining cells)
+    if (nbCount < 5) {
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (abs(dx) <= 1 && abs(dy) <= 1 && abs(dz) <= 1) continue;
+                    int j = findOutIdx(k0.x + dx, k0.y + dy, k0.z + dz);
+                    if (j >= 0) {
+                        vec4 qw = pos_w[uint(j)];
+                        vec3 r = qw.xyz - p;
+                        float d2 = dot(r, r);
+                        float w = qw.w * exp(-d2 * pc.inv_two_sigma2);
+                        nbCount++;
+                        wSum += w;
+                        dm = fma(vec3(w), r, dm);
+                        s00 = fma(w * r.x, r.x, s00);
+                        s01 = fma(w * r.x, r.y, s01);
+                        s02 = fma(w * r.x, r.z, s02);
+                        s11 = fma(w * r.y, r.y, s11);
+                        s12 = fma(w * r.y, r.z, s12);
+                        s22 = fma(w * r.z, r.z, s22);
+                    }
+                }
+            }
+        }
+    }
+
+    vec3 outN = v;
+    if (nbCount >= 4 && wSum > 1e-9) {
+        vec3 m = dm / wSum;
+        float c00 = max(0.0, s00 - wSum * m.x * m.x);
+        float c01 = s01 - wSum * m.x * m.y;
+        float c02 = s02 - wSum * m.x * m.z;
+        float c11 = max(0.0, s11 - wSum * m.y * m.y);
+        float c12 = s12 - wSum * m.y * m.z;
+        float c22 = max(0.0, s22 - wSum * m.z * m.z);
+        vec3 eigN;
+        if (smallestEigenvector3x3(c00, c01, c02, c11, c12, c22, eigN)) {
+            if (dot(eigN, v) < 0.0) eigN = -eigN;
+            outN = eigN;
+        }
+    }
+
+    raw_normals[i] = vec4(outN, 0.0);
+}

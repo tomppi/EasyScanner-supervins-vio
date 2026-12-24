@@ -80,7 +80,7 @@ class VioOrbitLaserCalibrator {
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-vio-orbit-calib", 4)
+                    NativeLib.nativePinCurrentThreadToLaserPrime("es-vio-orbit-calib", 4)
                 }
             }
             r.run()

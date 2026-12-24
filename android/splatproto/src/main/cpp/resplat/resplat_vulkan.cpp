@@ -60,8 +60,20 @@ struct ResplatVulkan::Impl {
   VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+  VkPipelineCache pipe_cache = VK_NULL_HANDLE;
 
-  // SDPA pipeline (2 storage buffers, requires Vulkan 1.1 subgroup shuffle >= 16)
+  // Vulkan 1.3 capabilities & function pointers
+  uint32_t active_api_version = VK_API_VERSION_1_1;
+  uint32_t subgroup_size = 0;
+  bool sync2_ok = false;
+  bool full_subgroups_ok = false;
+  bool maint4_ok = false;
+  bool fp16_ok = false;
+  bool timeline_sem_ok = false;
+  PFN_vkCmdPipelineBarrier2 pfn_cmd_pipeline_barrier2 = nullptr;
+  PFN_vkQueueSubmit2 pfn_queue_submit2 = nullptr;
+
+  // SDPA pipeline (2 storage buffers, requires Vulkan 1.3 FP16 + subgroup shuffle >= 16)
   bool sdpa_ready = false;
   VkDescriptorSetLayout sdpa_dsl = VK_NULL_HANDLE;
   VkPipelineLayout sdpa_pl = VK_NULL_HANDLE;
@@ -110,10 +122,19 @@ struct ResplatVulkan::Impl {
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device, b.buf, &req);
+    // Prefer 0xf (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED) on Adreno 740:
+    // coherent with GPU L2 + fast L1/L2 cached CPU reads on readback, zero flush/invalidate ioctls.
     uint32_t mt = findMemType(req.memoryTypeBits,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                              VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt == UINT32_MAX) {
+      mt = findMemType(req.memoryTypeBits,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
     if (mt == UINT32_MAX) {
       mt = findMemType(req.memoryTypeBits,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -173,13 +194,19 @@ struct ResplatVulkan::Impl {
 
     VkComputePipelineCreateInfo cp_ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.flags = full_subgroups_ok
+        ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+        : 0u;
     cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp_ci.stage.module = sm;
     cp_ci.stage.pName = "main";
     cp_ci.layout = out_pl;
-    VkResult res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &out_pipe);
+    VkResult res = vkCreateComputePipelines(device, pipe_cache, 1, &cp_ci, nullptr, &out_pipe);
     vkDestroyShaderModule(device, sm, nullptr);
-    if (res != VK_SUCCESS) return false;
+    if (res != VK_SUCCESS) {
+      VK_LOGW("vkCreateComputePipelines failed (res=%d, fullSg=%d)", int(res), int(full_subgroups_ok));
+      return false;
+    }
 
     VkDescriptorSetAllocateInfo ds_ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ds_ai.descriptorPool = desc_pool;
@@ -204,12 +231,32 @@ struct ResplatVulkan::Impl {
   }
 
   bool submitAndWait() {
+    if (sync2_ok && pfn_cmd_pipeline_barrier2) {
+      VkMemoryBarrier2 mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+      mb2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb2.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb2.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      mb2.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      dep.memoryBarrierCount = 1;
+      dep.pMemoryBarriers = &mb2;
+      pfn_cmd_pipeline_barrier2(cmd_buf, &dep);
+    }
     if (vkEndCommandBuffer(cmd_buf) != VK_SUCCESS) return false;
     vkResetFences(device, 1, &fence);
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_buf;
-    if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+    if (sync2_ok && pfn_queue_submit2) {
+      VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+      cbi.commandBuffer = cmd_buf;
+      VkSubmitInfo2 si2{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+      si2.commandBufferInfoCount = 1;
+      si2.pCommandBufferInfos = &cbi;
+      if (pfn_queue_submit2(queue, 1, &si2, fence) != VK_SUCCESS) return false;
+    } else {
+      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cmd_buf;
+      if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+    }
     return vkWaitForFences(device, 1, &fence, VK_TRUE, 15000000000ULL) == VK_SUCCESS;
   }
 
@@ -228,6 +275,7 @@ struct ResplatVulkan::Impl {
       if (rast_pipe) vkDestroyPipeline(device, rast_pipe, nullptr);
       if (rast_pl) vkDestroyPipelineLayout(device, rast_pl, nullptr);
       if (rast_dsl) vkDestroyDescriptorSetLayout(device, rast_dsl, nullptr);
+      if (pipe_cache) vkDestroyPipelineCache(device, pipe_cache, nullptr);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
       if (fence) vkDestroyFence(device, fence, nullptr);
       if (cmd_pool) vkDestroyCommandPool(device, cmd_pool, nullptr);
@@ -255,14 +303,24 @@ bool ResplatVulkan::init() {
   release();
   impl_ = new Impl();
 
+  uint32_t loader_ver = VK_API_VERSION_1_1;
+  auto pfn_enum_inst_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+      vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+  if (pfn_enum_inst_ver) {
+    pfn_enum_inst_ver(&loader_ver);
+  }
+  const uint32_t req_api_ver =
+      (loader_ver >= VK_API_VERSION_1_3) ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "ReSplat";
-  app.apiVersion = VK_API_VERSION_1_1;
+  app.apiVersion = req_api_ver;
 
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo = &app;
   if (vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) {
-    VK_LOGW("vkCreateInstance failed");
+    VK_LOGW("vkCreateInstance(%u.%u) failed",
+            VK_VERSION_MAJOR(req_api_ver), VK_VERSION_MINOR(req_api_ver));
     release();
     return false;
   }
@@ -279,10 +337,53 @@ bool ResplatVulkan::init() {
   props2.pNext = &sub_props;
   vkGetPhysicalDeviceProperties2(impl_->phys, &props2);
   device_name_ = props2.properties.deviceName;
+  impl_->subgroup_size = sub_props.subgroupSize;
+  const bool dev_vk13 =
+      (req_api_ver >= VK_API_VERSION_1_3) && (props2.properties.apiVersion >= VK_API_VERSION_1_3);
+  impl_->active_api_version = dev_vk13 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+
   const bool subgroup_shuffle_ok =
       (sub_props.subgroupSize >= 16u) &&
       ((sub_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
       ((sub_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+  const bool subgroup_vote_ok =
+      ((sub_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+      ((sub_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0u) &&
+      ((sub_props.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0u);
+
+  VkPhysicalDeviceVulkan11Features en_v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+  VkPhysicalDeviceVulkan12Features en_v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  VkPhysicalDeviceVulkan13Features en_v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  if (dev_vk13) {
+    VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 feats2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    feats2.pNext = &v11;
+    v11.pNext = &v12;
+    v12.pNext = &v13;
+    vkGetPhysicalDeviceFeatures2(impl_->phys, &feats2);
+
+    impl_->fp16_ok = (v12.shaderFloat16 == VK_TRUE);
+    impl_->timeline_sem_ok = (v12.timelineSemaphore == VK_TRUE);
+    impl_->sync2_ok = (v13.synchronization2 == VK_TRUE);
+    impl_->full_subgroups_ok =
+        (v13.subgroupSizeControl == VK_TRUE) &&
+        (v13.computeFullSubgroups == VK_TRUE) &&
+        (sub_props.subgroupSize >= 8u) &&
+        (sub_props.subgroupSize <= 64u) &&
+        ((sub_props.subgroupSize & (sub_props.subgroupSize - 1u)) == 0u);
+    impl_->maint4_ok = (v13.maintenance4 == VK_TRUE);
+
+    en_v11.storageBuffer16BitAccess = v11.storageBuffer16BitAccess;
+    en_v12.shaderFloat16 = impl_->fp16_ok ? VK_TRUE : VK_FALSE;
+    en_v12.storageBuffer8BitAccess = v12.storageBuffer8BitAccess;
+    en_v12.timelineSemaphore = impl_->timeline_sem_ok ? VK_TRUE : VK_FALSE;
+    en_v13.synchronization2 = impl_->sync2_ok ? VK_TRUE : VK_FALSE;
+    en_v13.subgroupSizeControl = impl_->full_subgroups_ok ? VK_TRUE : VK_FALSE;
+    en_v13.computeFullSubgroups = impl_->full_subgroups_ok ? VK_TRUE : VK_FALSE;
+    en_v13.maintenance4 = impl_->maint4_ok ? VK_TRUE : VK_FALSE;
+  }
 
   uint32_t n_qf = 0;
   vkGetPhysicalDeviceQueueFamilyProperties(impl_->phys, &n_qf, nullptr);
@@ -307,11 +408,30 @@ bool ResplatVulkan::init() {
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
+  if (dev_vk13) {
+    en_v11.pNext = &en_v12;
+    en_v12.pNext = &en_v13;
+    dci.pNext = &en_v11;
+  }
   if (vkCreateDevice(impl_->phys, &dci, nullptr, &impl_->device) != VK_SUCCESS) {
     release();
     return false;
   }
+  if (impl_->sync2_ok) {
+    impl_->pfn_cmd_pipeline_barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+        vkGetDeviceProcAddr(impl_->device, "vkCmdPipelineBarrier2"));
+    impl_->pfn_queue_submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+        vkGetDeviceProcAddr(impl_->device, "vkQueueSubmit2"));
+    if (!impl_->pfn_cmd_pipeline_barrier2 || !impl_->pfn_queue_submit2) {
+      impl_->sync2_ok = false;
+    }
+  }
   vkGetDeviceQueue(impl_->device, impl_->q_family, 0, &impl_->queue);
+
+  VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  if (vkCreatePipelineCache(impl_->device, &pcci, nullptr, &impl_->pipe_cache) != VK_SUCCESS) {
+    impl_->pipe_cache = VK_NULL_HANDLE;
+  }
 
   VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -345,22 +465,22 @@ bool ResplatVulkan::init() {
     return false;
   }
 
-  if (subgroup_shuffle_ok) {
+  if (subgroup_shuffle_ok && impl_->fp16_ok) {
     if (impl_->createComputePipeline(
             resplat_flash_sdpa_spv, resplat_flash_sdpa_spv_len, 2, sizeof(SdpaPush),
             impl_->sdpa_dsl, impl_->sdpa_pl, impl_->sdpa_pipe, impl_->sdpa_ds)) {
       impl_->sdpa_ready = true;
     } else {
-      VK_LOGW("Failed to create Wave64 SDPA compute pipeline (rasterizer still available)");
+      VK_LOGW("Failed to create Vulkan 1.3 Wave64 FP16-KV SDPA compute pipeline");
     }
   } else {
-    VK_LOGW("Device lacks Vulkan 1.1 subgroup shuffle (sg=%u ops=0x%x); SDPA will use CPU",
-            sub_props.subgroupSize, sub_props.supportedOperations);
+    VK_LOGW("Device lacks Vulkan 1.3 subgroup shuffle/FP16 (sg=%u ops=0x%x fp16=%d); SDPA disabled",
+            sub_props.subgroupSize, sub_props.supportedOperations, int(impl_->fp16_ok));
   }
-  if (!impl_->createComputePipeline(
+  if (!subgroup_vote_ok || !impl_->createComputePipeline(
           resplat_gsplat_raster_spv, resplat_gsplat_raster_spv_len, 4, sizeof(RasterPush),
           impl_->rast_dsl, impl_->rast_pl, impl_->rast_pipe, impl_->rast_ds)) {
-    VK_LOGW("Failed to create Raster compute pipeline");
+    VK_LOGW("Failed to create Vulkan 1.3 Raster compute pipeline (vote=%d)", int(subgroup_vote_ok));
     release();
     return false;
   }
@@ -456,8 +576,17 @@ bool ResplatVulkan::init() {
       release();
       return false;
     }
-    VK_LOGI("Vulkan compute ready on %s (Wave64-SDPA=%s sg=%u err=%.2e, Raster err=%.2e)",
-            device_name_.c_str(), impl_->sdpa_ready ? "ON" : "OFF", sub_props.subgroupSize, max_err, r_err);
+    VK_LOGI("Vulkan %u.%u compute ready on %s (sync2=%d fullSg=%d maint4=%d fp16=%d tsem=%d Wave64-SDPA=%s sg=%u err=%.2e, Raster err=%.2e)",
+            VK_VERSION_MAJOR(impl_->active_api_version),
+            VK_VERSION_MINOR(impl_->active_api_version),
+            device_name_.c_str(),
+            int(impl_->sync2_ok),
+            int(impl_->full_subgroups_ok),
+            int(impl_->maint4_ok),
+            int(impl_->fp16_ok),
+            int(impl_->timeline_sem_ok),
+            impl_->sdpa_ready ? "ON" : "OFF",
+            sub_props.subgroupSize, max_err, r_err);
   }
   return true;
 }

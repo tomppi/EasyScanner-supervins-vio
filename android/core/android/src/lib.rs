@@ -23,6 +23,11 @@ use scan_algo::laser::YuvFrame;
 
 use engine::Engine;
 
+// Re-export cached Wide YUV staging copy symbol so `libsupervins_jni.so` (`GpuLaserRidge`)
+// can copy straight from `GpuLaserPass1`'s `HOST_CACHED` Vulkan 1.3 buffer via `dlsym` instead
+// of performing a second uncached Camera2 gralloc read every laser frame.
+pub use scan_algo::gpu_laser::easyscan_copy_cached_wide_yuv;
+
 /// Run `f`, turning an `Err` or a panic into a Java `RuntimeException`.
 fn guard<'l, R>(env: &mut JNIEnv<'l>, fallback: R, f: impl FnOnce(&mut JNIEnv<'l>) -> Result<R, String>) -> R {
     let msg = match catch_unwind(AssertUnwindSafe(|| f(&mut *env))) {

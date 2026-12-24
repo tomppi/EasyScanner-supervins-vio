@@ -1,16 +1,15 @@
 #version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // Bit-exact Vulkan Compute Pass 1b (Row-Axis Peak Extraction) for EasyScanner `laser.rs`.
-// 1 thread per row (`local_size_x = 64`):
+// 1 thread per row (`local_size_x = 64`), ZERO per-thread private array DRAM spills:
 //   - 16-bit Q8.8 fixed-point response (`resp_u32` packed 2x u16 per u32)
-//   - Saturated white-hot core restoration using a 256-bit register bitmask (`fm[8]`)
-//   - Plateau expansion + bidirectional bRCE ridge prominence check
-//   - Exact 64-bit integer `(w_mom_lo, w_mom_hi)` / `w_mass` centroid, FWHM, raw_mass
-//   - 4:2:0 chroma-blend seam rejection
-//   - Up to 6 peaks / 8 scan attempts per row (`32` u32s/row stride in `peaks_u32`)
-//
-// Dispatch: (ceil(rows / 64), 1, 1). Each thread owns row `ry` exclusively (zero word races on
-// `resp_u32` or `row_meta`).
+//   - Saturated white-hot core restoration using 8 scalar GPR mask words (`fm0..fm7`)
+//   - Exclusion spans packed into 8 scalar GPRs (`e0..e7`)
+//   - Coalesced precomputed 32-bucket `row_sub_pk` from `laser_pass1.comp` stored in
+//     `row_meta_u32[rows*4 + bi*rows + ry]` — eliminates full-row uncoalesced resp scans
+//     and caches post-exclusion bucket maxima back into VRAM so blocked buckets scan at most once.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -49,17 +48,16 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
-layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
 layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
-layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uvec4 row_meta[]; };
+layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
 layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
 
 uint load_y(uint ry, uint x) {
-    uint word = y_u32[ry * pc.y_stride_u32 + (x >> 2)];
-    return (word >> ((x & 3u) << 3)) & 0xFFu;
+    return uint(y_u8[ry * (pc.y_stride_u32 << 2) + x]);
 }
 
 uint load_resp(uint ry, uint x) {
@@ -157,13 +155,41 @@ bool bidirectional_ridge_check(
         || (c_y >= 215 && brce_y >= 40 && (brce_dom >= 12 || dom_c >= 245));
 }
 
+bool hit_e(uint x, uint e) {
+    return x >= (e & 0xFFFFu) && x <= (e >> 16);
+}
+
+bool is_excl(uint x, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    return hit_e(x, e0) || hit_e(x, e1) || hit_e(x, e2) || hit_e(x, e3)
+        || hit_e(x, e4) || hit_e(x, e5) || hit_e(x, e6) || hit_e(x, e7);
+}
+
+uint skip_excl(uint xx, uint e0, uint e1, uint e2, uint e3, uint e4, uint e5, uint e6, uint e7) {
+    for (uint k = 0u; k < 8u; ++k) {
+        uint nx = xx;
+        if (hit_e(nx, e0)) nx = (e0 >> 16) + 1u;
+        if (hit_e(nx, e1)) nx = (e1 >> 16) + 1u;
+        if (hit_e(nx, e2)) nx = (e2 >> 16) + 1u;
+        if (hit_e(nx, e3)) nx = (e3 >> 16) + 1u;
+        if (hit_e(nx, e4)) nx = (e4 >> 16) + 1u;
+        if (hit_e(nx, e5)) nx = (e5 >> 16) + 1u;
+        if (hit_e(nx, e6)) nx = (e6 >> 16) + 1u;
+        if (hit_e(nx, e7)) nx = (e7 >> 16) + 1u;
+        if (nx == xx) {
+            return xx;
+        }
+        xx = nx;
+    }
+    return xx;
+}
+
 void apply_sat_mask_word(
     uint ry,
     uint mask,
     uint base_x,
-    uint bucket_w,
-    bool have_sub_pk,
-    inout uint sub_pk[32],
+    uint bucket_shift,
+    uint sub_pk_base,
+    inout uint active_buckets,
     inout uint dirty_lo,
     inout uint dirty_hi,
     inout uint cand_v,
@@ -184,9 +210,11 @@ void apply_sat_mask_word(
         store_resp(ry, x, yv_q8);
         dirty_lo = min(dirty_lo, x);
         dirty_hi = max(dirty_hi, x + 1u);
-        if (have_sub_pk && yv_q8 >= pc.low_peak_val) {
-            uint sbi = min(x / bucket_w, 31u);
-            sub_pk[sbi] = max(sub_pk[sbi], (yv_q8 << 16) | (0xFFFFu - x));
+        if (yv_q8 >= pc.low_peak_val) {
+            uint sbi = x >> bucket_shift;
+            uint sp_idx = sub_pk_base + sbi * pc.rows + ry;
+            row_meta_u32[sp_idx] = max(row_meta_u32[sp_idx], (yv_q8 << 16) | (0xFFFFu - x));
+            active_buckets |= (1u << sbi);
         }
         if (yv_q8 > cand_v) {
             cand_v = yv_q8;
@@ -205,12 +233,16 @@ void main() {
     }
     uint out_base = ry * 32u;
 
-    uvec4 meta = row_meta[ry];
+    uint meta_base = ry * 4u;
+    uint dirty_lo = row_meta_u32[meta_base + 0u];
+    uint dirty_hi = row_meta_u32[meta_base + 1u];
+    uint best = row_meta_u32[meta_base + 2u];
+    uint cand_x = row_meta_u32[meta_base + 3u];
     uvec2 span = roi_spans[ry];
     uint sx0 = min(span.x, pc.w);
     uint sx1 = min(span.y, pc.w);
 
-    if (meta.z == 0u || meta.x >= meta.y || sx1 <= sx0) {
+    if (best == 0u || dirty_lo >= dirty_hi || sx1 <= sx0) {
         peaks_u32[out_base] = 0u;
         return;
     }
@@ -221,43 +253,85 @@ void main() {
     uint rcy0 = cy - pc.cy_lo;
     uint rcy1 = cyn - pc.cy_lo;
 
-    uint dirty_lo = meta.x;
-    uint dirty_hi = meta.y;
-    uint best = meta.z;
-    uint cand_v = meta.z;
-    uint cand_x = meta.w;
+    uint cand_v = best;
     bool meta_changed = false;
 
     uint peak_count = 0u;
     uint n_excl = 0u;
-    uint excl_lo[8];
-    uint excl_hi[8];
+    uint e0 = 0x0000FFFFu;
+    uint e1 = 0x0000FFFFu;
+    uint e2 = 0x0000FFFFu;
+    uint e3 = 0x0000FFFFu;
+    uint e4 = 0x0000FFFFu;
+    uint e5 = 0x0000FFFFu;
+    uint e6 = 0x0000FFFFu;
+    uint e7 = 0x0000FFFFu;
+
     uint brce_d1 = max(pc.win >> 1, 3u);
     uint brce_d2 = max(pc.win * 2u, 8u);
     uint row_off = ry * pc.resp_stride_u32;
-    uint bucket_w = max(((pc.w + 63u) >> 5) & ~1u, 2u);
-    bool have_sub_pk = false;
-    uint sub_pk[32];
+    uint sub_pk_base = pc.rows * 4u;
+    uint row_y215_mask = row_meta_u32[pc.rows * 36u + ry];
+    uint min_bw = max((pc.w + 31u) >> 5, 2u);
+    uint bucket_shift = uint(findMSB(min_bw - 1u)) + 1u;
+    bool have_active = false;
+    uint active_buckets = 0u;
 
     for (uint attempt = 0u; attempt < 8u; ++attempt) {
         if (cand_v < pc.low_peak_val) {
             break;
         }
 
-        // 1. O(N) single-pass saturated white-hot core restoration within laser-hue halo (256-bit mask).
-        if (cand_v >= pc.halo_min) {
+        // 1. O(N) single-pass saturated white-hot core restoration within laser-hue halo (8 scalar GPRs).
+        //    Exact early skip when no pixel in `[scan_a..scan_b)` has luma `y >= 215` (precomputed in Pass 1).
+        if (cand_v >= pc.halo_min && row_y215_mask != 0u && dirty_hi > dirty_lo + 2u) {
             uint max_core = pc.halo_r * 2u;
             uint rad = max_core + pc.win;
-            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, sx0);
-            uint scan_b = min(cand_x + rad + 1u, sx1);
-            uint fm[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, max(sx0, dirty_lo));
+            uint scan_b = min(cand_x + rad + 1u, min(sx1, dirty_hi));
+            if (scan_b > scan_a + 2u) {
+            uint sb0 = scan_a >> bucket_shift;
+            uint sb1 = (scan_b - 1u) >> bucket_shift;
+            uint dsb = sb1 - sb0;
+            uint span_mask = (dsb >= 31u) ? 0xFFFFFFFFu : (((2u << dsb) - 1u) << sb0);
+            if ((row_y215_mask & span_mask) != 0u) {
+            uint fm0 = 0u, fm1 = 0u, fm2 = 0u, fm3 = 0u;
+            uint fm4 = 0u, fm5 = 0u, fm6 = 0u, fm7 = 0u;
             bool has_halo = false;
             uint last_halo = 0u;
-            for (uint x = scan_a; x < scan_b; ++x) {
+            uint x = scan_a;
+            while (x < scan_b) {
+                if (has_halo && x > last_halo + max_core + 1u) {
+                    has_halo = false;
+                }
+                if (!has_halo) {
+                    uint wi = x >> 1;
+                    uint rw = resp_u32[row_off + wi];
+                    if (rw == 0u) {
+                        x = (wi + 1u) << 1;
+                        continue;
+                    }
+                    uint rv0 = (rw >> ((x & 1u) << 4)) & 0xFFFFu;
+                    if (rv0 < pc.halo_min) {
+                        x++;
+                        continue;
+                    }
+                    if (rv0 < 17920u && load_y(ry, x) >= 245u) {
+                        x++;
+                        continue;
+                    }
+                    has_halo = true;
+                    last_halo = x;
+                    x++;
+                    continue;
+                }
                 uint rv = load_resp(ry, x);
-                uint xy = load_y(ry, x);
-                if (rv >= pc.halo_min && !(xy >= 245u && rv < 17920u)) {
-                    if (has_halo && x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
+                if (rv >= pc.halo_min) {
+                    if (rv < 17920u && load_y(ry, x) >= 245u) {
+                        x++;
+                        continue;
+                    }
+                    if (x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
                         for (uint fx = last_halo + 1u; fx < x; ++fx) {
                             uint yv = load_y(ry, fx);
                             if (yv < 215u || load_resp(ry, fx) >= (yv << 8)) {
@@ -267,36 +341,39 @@ void main() {
                             if (dom >= 240) {
                                 uint k = fx - scan_a;
                                 if (k < 256u) {
-                                    fm[k >> 5] |= (1u << (k & 31u));
+                                    uint mw = k >> 5;
+                                    uint mb = 1u << (k & 31u);
+                                    if (mw == 0u) fm0 |= mb;
+                                    else if (mw == 1u) fm1 |= mb;
+                                    else if (mw == 2u) fm2 |= mb;
+                                    else if (mw == 3u) fm3 |= mb;
+                                    else if (mw == 4u) fm4 |= mb;
+                                    else if (mw == 5u) fm5 |= mb;
+                                    else if (mw == 6u) fm6 |= mb;
+                                    else fm7 |= mb;
                                 }
                             }
                         }
                     }
                     has_halo = true;
                     last_halo = x;
-                } else if (rv < pc.low_peak_val && xy < 165u) {
+                } else if (rv < pc.low_peak_val && load_y(ry, x) < 165u) {
                     has_halo = false;
                 }
+                x++;
             }
-            if ((fm[0] | fm[1] | fm[2] | fm[3] | fm[4] | fm[5] | fm[6] | fm[7]) != 0u) {
+            if ((fm0 | fm1 | fm2 | fm3 | fm4 | fm5 | fm6 | fm7) != 0u) {
                 meta_changed = true;
-                for (uint mi = 0u; mi < 8u; ++mi) {
-                    if (fm[mi] != 0u) {
-                        apply_sat_mask_word(
-                            ry,
-                            fm[mi],
-                            scan_a + (mi << 5),
-                            bucket_w,
-                            have_sub_pk,
-                            sub_pk,
-                            dirty_lo,
-                            dirty_hi,
-                            cand_v,
-                            cand_x,
-                            best
-                        );
-                    }
-                }
+                if (fm0 != 0u) apply_sat_mask_word(ry, fm0, scan_a,        bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm1 != 0u) apply_sat_mask_word(ry, fm1, scan_a + 32u,  bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm2 != 0u) apply_sat_mask_word(ry, fm2, scan_a + 64u,  bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm3 != 0u) apply_sat_mask_word(ry, fm3, scan_a + 96u,  bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm4 != 0u) apply_sat_mask_word(ry, fm4, scan_a + 128u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm5 != 0u) apply_sat_mask_word(ry, fm5, scan_a + 160u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm6 != 0u) apply_sat_mask_word(ry, fm6, scan_a + 192u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+                if (fm7 != 0u) apply_sat_mask_word(ry, fm7, scan_a + 224u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+            }
+            }
             }
         }
 
@@ -421,115 +498,98 @@ void main() {
 
         uint elo = (flat_lo > pc.min_sep) ? (flat_lo - pc.min_sep) : 0u;
         uint ehi = min(flat_hi + pc.min_sep, pc.w);
-        excl_lo[n_excl] = elo;
-        excl_hi[n_excl] = ehi;
+        uint epk = (elo & 0xFFFFu) | (ehi << 16);
+        if (n_excl == 0u) e0 = epk;
+        else if (n_excl == 1u) e1 = epk;
+        else if (n_excl == 2u) e2 = epk;
+        else if (n_excl == 3u) e3 = epk;
+        else if (n_excl == 4u) e4 = epk;
+        else if (n_excl == 5u) e5 = epk;
+        else if (n_excl == 6u) e6 = epk;
+        else e7 = epk;
         n_excl++;
 
         uint dspan = (dirty_hi > dirty_lo) ? (dirty_hi - dirty_lo) : 0u;
-        if (attempt == 7u || best < pc.strong_thresh || peak_count >= 6u || n_excl >= 8u || dspan <= pc.min_sep * 2u) {
+        if (attempt == 7u || best < pc.strong_thresh || peak_count >= 6u || n_excl >= 8u || dspan <= pc.min_sep * 2u || (elo <= dirty_lo && ehi + 1u >= dirty_hi)) {
             break;
         }
 
-        // 4. Fast 32-bucket register-cached secondary peak scan across [dirty_lo..dirty_hi):
-        //    Builds `sub_pk[0..31]` once on first multi-peak row, eliminating 8x full-row rescans.
-        uint w_lo = dirty_lo >> 1;
-        uint w_hi = (dirty_hi + 1u) >> 1;
-        if (!have_sub_pk) {
-            for (uint bi = 0u; bi < 32u; ++bi) {
-                sub_pk[bi] = 0u;
-            }
-            for (uint wi = w_lo; wi < w_hi; ++wi) {
-                uint word = resp_u32[row_off + wi];
-                if (word == 0u) {
+        // 4. Coalesced 32-bucket secondary peak search using precomputed `row_sub_pk` from Pass 1:
+        //    ZERO full-row scans, ZERO private arrays, and post-exclusion writeback so blocked
+        //    buckets are scanned at most once across attempts.
+        uint best_pk = 0u;
+        uint blocked_mask = 0u;
+        if (!have_active) {
+            uint bi_lo = dirty_lo >> bucket_shift;
+            uint bi_hi = (dirty_hi - 1u) >> bucket_shift;
+            for (uint bi = bi_lo; bi <= bi_hi; ++bi) {
+                uint pk = row_meta_u32[sub_pk_base + bi * pc.rows + ry];
+                if ((pk >> 16) < pc.low_peak_val) {
                     continue;
                 }
-                uint xb = wi << 1;
-                uint sbi = min(xb / bucket_w, 31u);
-                uint v0 = word & 0xFFFFu;
-                if (v0 >= pc.low_peak_val && xb >= dirty_lo && xb < dirty_hi) {
-                    sub_pk[sbi] = max(sub_pk[sbi], (v0 << 16) | (0xFFFFu - xb));
-                }
-                uint x1 = xb + 1u;
-                uint v1 = word >> 16;
-                if (v1 >= pc.low_peak_val && x1 >= dirty_lo && x1 < dirty_hi) {
-                    sub_pk[sbi] = max(sub_pk[sbi], (v1 << 16) | (0xFFFFu - x1));
+                active_buckets |= (1u << bi);
+                uint sx = 0xFFFFu - (pk & 0xFFFFu);
+                if (is_excl(sx, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                    blocked_mask |= (1u << bi);
+                } else if (pk > best_pk) {
+                    best_pk = pk;
                 }
             }
-            have_sub_pk = true;
+            have_active = true;
+        } else {
+            uint am = active_buckets;
+            while (am != 0u) {
+                uint bi = uint(findLSB(am));
+                am &= am - 1u;
+                uint pk = row_meta_u32[sub_pk_base + bi * pc.rows + ry];
+                if ((pk >> 16) < pc.low_peak_val) {
+                    active_buckets &= ~(1u << bi);
+                    continue;
+                }
+                uint sx = 0xFFFFu - (pk & 0xFFFFu);
+                if (is_excl(sx, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                    blocked_mask |= (1u << bi);
+                } else if (pk > best_pk) {
+                    best_pk = pk;
+                }
+            }
         }
 
-        uint best_pk = 0u;
-        for (uint bi = 0u; bi < 32u; ++bi) {
-            uint pk = sub_pk[bi];
+        uint bm = blocked_mask;
+        while (bm != 0u) {
+            uint bi = uint(findLSB(bm));
+            bm &= bm - 1u;
+            uint sp_idx = sub_pk_base + bi * pc.rows + ry;
+            uint pk = row_meta_u32[sp_idx];
             if (pk <= best_pk || (pk >> 16) < pc.low_peak_val) {
                 continue;
             }
-            uint sx = 0xFFFFu - (pk & 0xFFFFu);
-            bool blocked = false;
-            for (uint ei = 0u; ei < n_excl; ++ei) {
-                if (sx >= excl_lo[ei] && sx <= excl_hi[ei]) {
-                    blocked = true;
+            uint bx0 = max(dirty_lo, bi << bucket_shift);
+            uint bx1 = min(dirty_hi, (bi + 1u) << bucket_shift);
+            uint sub_best = 0u;
+            uint x = bx0;
+            while (x < bx1) {
+                x = skip_excl(x, e0, e1, e2, e3, e4, e5, e6, e7);
+                if (x >= bx1) {
                     break;
                 }
-            }
-            if (!blocked) {
-                best_pk = pk;
-            }
-        }
-        for (uint bi = 0u; bi < 32u; ++bi) {
-            uint pk = sub_pk[bi];
-            if (pk <= best_pk || (pk >> 16) < pc.low_peak_val) {
-                continue;
-            }
-            uint sx = 0xFFFFu - (pk & 0xFFFFu);
-            bool peak_blocked = false;
-            for (uint ei = 0u; ei < n_excl; ++ei) {
-                if (sx >= excl_lo[ei] && sx <= excl_hi[ei]) {
-                    peak_blocked = true;
-                    break;
-                }
-            }
-            if (!peak_blocked) {
-                continue;
-            }
-            uint bw0 = max(w_lo, (bi * bucket_w) >> 1);
-            uint bw1 = min(w_hi, (bi == 31u) ? ((pc.w + 1u) >> 1) : (((bi + 1u) * bucket_w) >> 1));
-            for (uint wi = bw0; wi < bw1; ++wi) {
-                uint xb = wi << 1;
-                bool word_blocked = false;
-                for (uint ei = 0u; ei < n_excl; ++ei) {
-                    if (xb >= excl_lo[ei] && xb + 1u <= excl_hi[ei]) {
-                        word_blocked = true;
-                        break;
-                    }
-                }
-                if (word_blocked) {
-                    continue;
-                }
+                uint wi = x >> 1;
                 uint word = resp_u32[row_off + wi];
                 if (word == 0u) {
+                    x = (wi + 1u) << 1;
                     continue;
                 }
-                for (uint lane = 0u; lane < 2u; ++lane) {
-                    uint x = xb + lane;
-                    if (x < dirty_lo || x >= dirty_hi) {
-                        continue;
-                    }
-                    uint v = (word >> (lane << 4)) & 0xFFFFu;
-                    if (v < pc.low_peak_val) {
-                        continue;
-                    }
-                    bool blocked = false;
-                    for (uint ei = 0u; ei < n_excl; ++ei) {
-                        if (x >= excl_lo[ei] && x <= excl_hi[ei]) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if (!blocked) {
-                        best_pk = max(best_pk, (v << 16) | (0xFFFFu - x));
-                    }
+                uint v = (word >> ((x & 1u) << 4)) & 0xFFFFu;
+                if (v >= pc.low_peak_val) {
+                    sub_best = max(sub_best, (v << 16) | (0xFFFFu - x));
                 }
+                x++;
+            }
+            row_meta_u32[sp_idx] = sub_best;
+            if (sub_best == 0u) {
+                active_buckets &= ~(1u << bi);
+            } else if (sub_best > best_pk) {
+                best_pk = sub_best;
             }
         }
 
@@ -543,6 +603,8 @@ void main() {
 
     peaks_u32[out_base] = peak_count;
     if (meta_changed) {
-        row_meta[ry] = uvec4(dirty_lo, dirty_hi, best, meta.w);
+        row_meta_u32[meta_base + 0u] = dirty_lo;
+        row_meta_u32[meta_base + 1u] = dirty_hi;
+        row_meta_u32[meta_base + 2u] = best;
     }
 }

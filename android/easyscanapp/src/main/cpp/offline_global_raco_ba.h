@@ -1862,7 +1862,17 @@ public:
           res.used_gpu_mnn = true;
         }
       }
-#endif
+      if (!gpu_mnn_ok && !valid_cand_idx.empty()) {
+        __android_log_print(
+            ANDROID_LOG_ERROR, "GlobalRacoBa",
+            "Vulkan GPU MNN%d FAILED for %zu pairs (%zu KFs) — CPU fallback disabled on Android!",
+            active_desc_dim, valid_cand_idx.size(), kfs.size());
+        res.accepted = false;
+        res.reject_reason = "gpu_mnn_failed";
+        finalizeReport();
+        return res;
+      }
+#else
       if (!gpu_mnn_ok && !valid_cand_idx.empty()) {
         const int n_valid = (int)valid_cand_idx.size();
         const int n_w = (num_threads > 1 && n_valid >= 4) ? std::min(num_threads, n_valid) : 1;
@@ -1901,6 +1911,7 @@ public:
           for (auto& th : threads) th.join();
         }
       }
+#endif
       res.mnn_ms = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_mnn0).count();
 
@@ -2724,9 +2735,15 @@ private:
         return;
       }
     }
-#endif
+    __android_log_print(
+        ANDROID_LOG_ERROR, "GlobalRacoBa",
+        "Vulkan GPU ZNCC FAILED for %zu jobs (%zu images) — CPU fallback disabled on Android!",
+        jobs.size(), images.size());
+    out_used_gpu = false;
+    return;
+#else
 
-    // Parallel CPU coarse-to-fine ZNCC fallback (deterministic per-job output slot).
+    // Host-only CPU coarse-to-fine ZNCC path (non-Android unit tests only).
     const int n_jobs = (int)jobs.size();
     const int n_w = (num_threads > 1 && n_jobs >= 32) ? std::min(num_threads, n_jobs) : 1;
     auto runRange = [&](int j0, int j1) {
@@ -2781,6 +2798,7 @@ private:
       runRange(0, (int)((int64_t)n_jobs / (int64_t)n_w));
       for (auto& th : threads) th.join();
     }
+#endif
   }
 
   static std::vector<int> selectKeyframes(const std::vector<Keyframe>& kfs, int max_kfs) {

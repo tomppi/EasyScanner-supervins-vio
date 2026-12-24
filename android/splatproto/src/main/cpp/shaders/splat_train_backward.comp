@@ -1,5 +1,8 @@
 #version 450
-// Training backward pass. One invocation per pixel. Recomputes the front-to-back
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Vulkan 1.3 training backward pass (SPIR-V 1.6, 8x8 = 1 Wave64 on Adreno 740).
+// Uses subgroupAdd for zero-barrier loss reduction and 64x fewer camera-gradient global atomics.
 // compositing chain (so it breaks at exactly the same splat the forward pass did),
 // then walks it backwards to obtain dL/dalpha for every contributor, chains that
 // through the Gaussian, the projection and the parameter activations, and adds
@@ -29,7 +32,7 @@ const float GRAD_SCALE = 65536.0;      // 2^16 fixed point
 const float GRAD_LIMIT = 2147483647.0; // +-32768 in float units
 const float WA = 0.5;                  // coverage-loss weight
 
-shared float sLoss[64];
+shared float sLoss[8];
 
 void addGrad(uint splat, uint slot, float v) {
     float x = clamp(v * GRAD_SCALE, -GRAD_LIMIT, GRAD_LIMIT);
@@ -48,8 +51,11 @@ void main() {
     uint w = uint(cam.params.x);
     uint h = uint(cam.params.y);
     uint tid = gl_LocalInvocationIndex;
+    uint frameIndex = uint(cam.params.z);
     bool pixelActive = pix.x < w && pix.y < h;
     float pixLoss = 0.0;
+    vec3 camGradSum = vec3(0.0);
+    vec3 camRotSum = vec3(0.0);
 
     if (pixelActive) {
         uint pidx = pix.y * w + pix.x;
@@ -77,7 +83,6 @@ void main() {
             vec2 pf = vec2(pix) + vec2(0.5);
             float fx = cam.intr.x, fy = cam.intr.y, cx = cam.intr.z, cy = cam.intr.w;
             float f = max(fx, fy);
-            uint frameIndex = uint(cam.params.z);
             CamDelta fd = camDeltas[frameIndex];
 
             vec3 gC = 2.0 * diff;
@@ -112,8 +117,6 @@ void main() {
             // Pass 2: reverse walk, scatter gradients.
             float P = 1.0;
             float hSuffix = -dLdA;
-            vec3 camGradSum = vec3(0.0);
-            vec3 camRotSum = vec3(0.0);
             for (int k = int(processed) - 1; k >= 0; --k) {
                 uvec2 e = entries[base + uint(k)];
                 uint idx = e.x;
@@ -182,23 +185,38 @@ void main() {
 
                 hSuffix = a * ciG + (1.0 - a) * hSuffix;
             }
-            addCamGrad(frameIndex, 0u, camGradSum.x);
-            addCamGrad(frameIndex, 1u, camGradSum.y);
-            addCamGrad(frameIndex, 2u, camGradSum.z);
-            addCamGrad(frameIndex, 3u, camRotSum.x);
-            addCamGrad(frameIndex, 4u, camRotSum.y);
-            addCamGrad(frameIndex, 5u, camRotSum.z);
         }
     }
 
-    sLoss[tid] = pixLoss;
-    barrier();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) sLoss[tid] += sLoss[tid + stride];
-        barrier();
+    // Uniform subgroup reductions across the 8x8 tile (1 Wave64 on Adreno 740):
+    // 64x fewer global camera-pose atomics and zero shared-memory tree barriers.
+    vec3 sgCamGrad = subgroupAdd(camGradSum);
+    vec3 sgCamRot = subgroupAdd(camRotSum);
+    if (gl_SubgroupInvocationID == 0u) {
+        if (sgCamGrad.x != 0.0) addCamGrad(frameIndex, 0u, sgCamGrad.x);
+        if (sgCamGrad.y != 0.0) addCamGrad(frameIndex, 1u, sgCamGrad.y);
+        if (sgCamGrad.z != 0.0) addCamGrad(frameIndex, 2u, sgCamGrad.z);
+        if (sgCamRot.x != 0.0) addCamGrad(frameIndex, 3u, sgCamRot.x);
+        if (sgCamRot.y != 0.0) addCamGrad(frameIndex, 4u, sgCamRot.y);
+        if (sgCamRot.z != 0.0) addCamGrad(frameIndex, 5u, sgCamRot.z);
     }
-    if (tid == 0u) {
-        uint total = uint(clamp(sLoss[0] * 256.0, 0.0, 4.0e9));
-        atomicAdd(aux.loss, total);
+
+    float sgLoss = subgroupAdd(pixLoss);
+    if (gl_NumSubgroups == 1u) {
+        if (gl_SubgroupInvocationID == 0u) {
+            uint total = uint(clamp(sgLoss * 256.0, 0.0, 4.0e9));
+            atomicAdd(aux.loss, total);
+        }
+    } else {
+        if (gl_SubgroupInvocationID == 0u) {
+            sLoss[gl_SubgroupID] = sgLoss;
+        }
+        barrier();
+        if (tid == 0u) {
+            float sumLoss = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) sumLoss += sLoss[s];
+            uint total = uint(clamp(sumLoss * 256.0, 0.0, 4.0e9));
+            atomicAdd(aux.loss, total);
+        }
     }
 }

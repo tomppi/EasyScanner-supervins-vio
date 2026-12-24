@@ -158,15 +158,17 @@ inline void setLaserSearchSuppressed(bool suppressed) {
   laserSearchSuppressedFlag().store(suppressed, std::memory_order_release);
 }
 
-// Dedicated non-interfering performance-cluster partitioning with automatic `cpuset` fallback:
-//  - `PRIME` (e.g. cpu7): dedicated to 60 Hz `vio-vis` synchronous XFeat+LG+PoseLib frontend.
-//  - `BIG_LASER` (lower half of BIG, e.g. cpu3..4): dedicated 1:1 to `es-proc` + 2 Rust Rayon
-//    `es-laser-0..1` workers so Rayon `par_iter` barriers are never preempted by VIO threads.
-//  - `BIG_VIO` (upper half of BIG, e.g. cpu5..6): dedicated to `vio-stereo`, `vio-st-match`,
-//    `vio-stlk-*`, `vio-pyr-*`, and `vio-lk-*`.
-//  - `vio-backend`: 2-thread Schur on idle `BIG_LASER` (`nice -4`) when laser is OFF; 1-thread
-//    barrier-free Schur on `BIG_VIO_PRIME` (`nice -3`) when laser is ON (zero barrier straggler).
-//  - `LITTLE` (e.g. cpu0..2): fences background batch jobs (`vio-loop`, CREStereo, live mesh).
+// Dedicated non-interfering performance-cluster partitioning with PRIME parked offline:
+//  - `PRIME` (e.g. Fold5 cpu7 Cortex-X3 @ 3.36 GHz): PARKED 100% IDLE during live scanning so
+//    its 76-95 C hotspot never triggers whole-SoC `cpuss` thermal throttling!
+//  - `BIG_LASER` (lower half of BIG, e.g. cpu3..4 @ 2.80 GHz): `vio-vis` (`nice -8`), `vio-lk-0`
+//    (`nice -6`), and lightweight GPU-offloaded `es-proc` (`nice -6`, ~15-20% of 1 core CPU).
+//  - `BIG_VIO` (upper half of BIG, e.g. cpu5..6 @ 2.80 GHz): `vio-stereo` (`-5`), `vio-st-match`
+//    (`-5`), `vio-stlk-*` (`-5`), `vio-pyr-*` (`-4`), `vio-cam1-ds` (`-4`).
+//  - `vio-backend` + `vio-schur-0`: 2-thread Schur across all 4 BIG cores (`cpu3..6`) at `nice -4`
+//    (laser OFF) / `nice -2` (laser ON) so Ceres fills idle gaps without preempting `vio-vis`/`es-proc`.
+//  - `LITTLE` (e.g. cpu0..2): `es-camera`, `vio-imu`, `vio-npu`, camera drains (`DRAIN_IO`),
+//    `vio-loop`, and background laser helpers (`usb-laser-io`, `es-plane-io`, `es-laser-cnn-*`).
 inline std::vector<int> topoBigLaser(const CpuTopology &topo) {
   if (topo.big.size() < 2) return topo.big;
   const size_t half = topo.big.size() / 2;
@@ -219,7 +221,10 @@ inline CpuCluster vioBackendCluster(bool laser_suppressed = isLaserSearchSuppres
 }
 
 inline int vioBackendNice(bool laser_suppressed = isLaserSearchSuppressed()) {
-  return laser_suppressed ? -4 : -3;
+  // PRIME (cpu7) is parked offline and es-proc shares BIG_LASER at nice -6 (below vio-vis -8).
+  // Keep vio-backend + vio-schur-0 at nice -2 during active laser so Ceres fills BIG idle gaps
+  // without ever delaying vio-vis (-8), es-proc (-6), vio-stereo/st-match (-5), or vio-cam1-ds (-4).
+  return laser_suppressed ? -4 : -2;
 }
 
 inline int vioBackendMaxThreads(bool laser_suppressed = isLaserSearchSuppressed()) {

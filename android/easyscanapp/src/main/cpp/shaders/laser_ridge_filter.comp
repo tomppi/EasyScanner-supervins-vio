@@ -1,0 +1,462 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// GPU Narrow-Ridge Laser Stripe Verifier.
+// Bit-for-bit faithful port of `laser_ridge_filter::classifyRidgePoint` (stereo_laser_jni.cpp).
+//
+// Dispatch: vkCmdDispatch(cmd, (count + 63) / 64, 1, 1) — 1 thread per candidate Wide laser point.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const int MODE_RED = 0;
+const int MODE_GREEN = 1;
+const int MODE_AUTO = 2;
+
+const int RIDGE_PASS = 0;
+const int FAIL_EDGE = 1;
+const int FAIL_SAT_HALO = 2;
+const int FAIL_CORE = 3;
+const int FAIL_PEAK = 4;
+const int FAIL_SUB_INK = 5;
+const int FAIL_SHOULDER = 6;
+
+const int MIN_CORE_SAT = 52;
+const int MIN_HALO_SAT = 44;
+const int MIN_CORE_RESPONSE = 32;
+const int MIN_DOM_CHANNEL = 95;
+const int MIN_CHROMA_CONTRAST = 24;
+const int MIN_DOM_CONTRAST = 22;
+const float MAX_SHOULDER_RATIO = 0.60;
+
+layout(std430, set = 0, binding = 0) readonly buffer WideYBuf { uint8_t wideY[]; };
+layout(std430, set = 0, binding = 1) readonly buffer WideUBuf { uint8_t wideU[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WideVBuf { uint8_t wideV[]; };
+layout(std430, set = 0, binding = 3) readonly buffer PtsInBuf { vec4 ptsIn[]; };  // (px, py, nx, ny)
+layout(std430, set = 0, binding = 4) writeonly buffer CodesOutBuf { int codesOut[]; };
+
+layout(push_constant) uniform Push {
+  uint count;
+  int width;
+  int height;
+  int yRowBase;
+  int yStride;
+  int yBandLen;
+  int uvRowBase;
+  int uvStride;
+  int uvPixStride;
+  int uvBandLen;
+  int coreOff;
+  int midDist;
+  int shDist;
+  int shOuter;
+  int mode;
+  int uvInterleaved;
+} pc;
+
+int kRoundToInt(float v) {
+  return int(floor(v + 0.5));
+}
+
+int loadByteY(int idx) {
+  return int(wideY[uint(idx)]);
+}
+
+int loadByteU(int idx) {
+  if (pc.uvInterleaved == 2) return int(wideU[uint(idx + 1)]);
+  return int(wideU[uint(idx)]);
+}
+
+int loadByteV(int idx) {
+  if (pc.uvInterleaved == 1) return int(wideU[uint(idx + 1)]);
+  if (pc.uvInterleaved == 2) return int(wideU[uint(idx)]);
+  return int(wideV[uint(idx)]);
+}
+
+uint sampleRgbBilinear(int x, int y) {
+  int yIdx = (y - pc.yRowBase) * pc.yStride + x;
+  int cw = max(1, pc.width >> 1);
+  int ch = max(1, pc.height >> 1);
+  int cx = min(x >> 1, cw - 1);
+  int cy = min(y >> 1, ch - 1);
+  int cyRel = cy - pc.uvRowBase;
+  int i00 = cyRel * pc.uvStride + cx * pc.uvPixStride;
+  int uvMaxIdx = (pc.uvInterleaved != 0) ? (pc.uvBandLen - 1) : pc.uvBandLen;
+  if (yIdx < 0 || yIdx >= pc.yBandLen || cyRel < 0 || i00 < 0 || i00 >= uvMaxIdx) {
+    return 0u;
+  }
+  int nx = ((x & 1) == 0) ? max(0, cx - 1) : min(cw - 1, cx + 1);
+  int ny = ((y & 1) == 0) ? max(0, cy - 1) : min(ch - 1, cy + 1);
+  int nyRel = ny - pc.uvRowBase;
+
+  int u00 = loadByteU(i00);
+  int v00 = loadByteV(i00);
+  int i10 = cyRel * pc.uvStride + nx * pc.uvPixStride;
+  int u10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadByteU(i10) : u00;
+  int v10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadByteV(i10) : v00;
+  int i01 = nyRel * pc.uvStride + cx * pc.uvPixStride;
+  int u01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadByteU(i01) : u00;
+  int v01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadByteV(i01) : v00;
+  int i11 = nyRel * pc.uvStride + nx * pc.uvPixStride;
+  int u11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadByteU(i11) : u01;
+  int v11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadByteV(i11) : v01;
+
+  int u16 = 9 * u00 + 3 * u10 + 3 * u01 + u11;
+  int v16 = 9 * v00 + 3 * v10 + 3 * v01 + v11;
+  int cb16 = u16 - 2048;
+  int cr16 = v16 - 2048;
+  int yv = loadByteY(yIdx);
+  int r = clamp(yv + ((359 * cr16 + 2048) >> 12), 0, 255);
+  int g = clamp(yv - ((88 * cb16 + 183 * cr16 + 2048) >> 12), 0, 255);
+  int b = clamp(yv + ((454 * cb16 + 2048) >> 12), 0, 255);
+  return (uint(yv) << 24u) | (uint(r) << 16u) | (uint(g) << 8u) | uint(b);
+}
+
+int effSatFloor(int mx, int baseSat) {
+  if (baseSat <= 22 || mx <= 165) return baseSat;
+  if (mx >= 240) return 22;
+  return baseSat - ((baseSat - 22) * (mx - 165)) / 75;
+}
+
+int redResponse(int r, int g, int b) {
+  int mx = max(r, max(g, b));
+  int mn = min(r, min(g, b));
+  int c = mx - mn;
+  int sat = effSatFloor(mx, MIN_CORE_SAT);
+  if (c == 0 || 510 * c < (2 * sat - 1) * mx) return 0;
+  bool ok = (r == mx) && ((g >= b) ? (60 * (g - b) < 18 * c) : (r >= 165 || 10 * (r - b) >= 3 * c));
+  return ok ? c : 0;
+}
+
+int greenResponse(int r, int g, int b) {
+  int mx = max(r, max(g, b));
+  int mn = min(r, min(g, b));
+  int c = mx - mn;
+  int sat = effSatFloor(mx, MIN_CORE_SAT);
+  if (c == 0 || 510 * c < (2 * sat - 1) * mx) return 0;
+  bool ok = false;
+  if (r != mx) {
+    if (g == mx) {
+      ok = (60 * (b - r) >= -41 * c);
+    } else if (g >= 200 && b >= 230 && g > r + 40) {
+      ok = (60 * (r - g) < -42 * c);
+    } else {
+      ok = (60 * (r - g) < -48 * c);
+    }
+  }
+  return ok ? c : 0;
+}
+
+int greenHaloResponse(int r, int g, int b) {
+  int mx = max(r, max(g, b));
+  int mn = min(r, min(g, b));
+  int c = mx - mn;
+  int sat = effSatFloor(mx, MIN_HALO_SAT);
+  if (c == 0 || 510 * c < (2 * sat - 1) * mx) return 0;
+  bool ok = false;
+  if (r != mx) {
+    if (g == mx) {
+      ok = (g >= 230) ? (60 * (b - r) >= -50 * c) : (60 * (b - r) >= -41 * c);
+    } else if (g >= 200 && b >= 230 && g > r + 40) {
+      ok = (60 * (r - g) < -42 * c);
+    } else {
+      ok = (60 * (r - g) < -48 * c);
+    }
+  }
+  return ok ? c : 0;
+}
+
+int pixelResponse(int r, int g, int b) {
+  if (pc.mode == MODE_GREEN) return greenResponse(r, g, b);
+  if (pc.mode == MODE_AUTO) return max(redResponse(r, g, b), greenResponse(r, g, b));
+  return redResponse(r, g, b);
+}
+
+int classifyPoint(float px, float py, float nx, float ny) {
+  int lx1 = kRoundToInt(px - nx * float(pc.shDist));
+  int ly1 = kRoundToInt(py - ny * float(pc.shDist));
+  int rx1 = kRoundToInt(px + nx * float(pc.shDist));
+  int ry1 = kRoundToInt(py + ny * float(pc.shDist));
+  if (lx1 < 0 || lx1 >= pc.width || ly1 < 0 || ly1 >= pc.height ||
+      rx1 < 0 || rx1 >= pc.width || ry1 < 0 || ry1 >= pc.height) {
+    return FAIL_EDGE;
+  }
+
+  uint c0 = sampleRgbBilinear(clamp(kRoundToInt(px), 0, pc.width - 1),
+                              clamp(kRoundToInt(py), 0, pc.height - 1));
+  int c0R = int((c0 >> 16u) & 0xFFu);
+  int c0G = int((c0 >> 8u) & 0xFFu);
+  int c0B = int(c0 & 0xFFu);
+  int c0Resp = pixelResponse(c0R, c0G, c0B);
+
+  int peakResp = 0;
+  int peakDom = 0;
+  int peakLuma = 0;
+  int coreR = c0R;
+  int coreG = c0G;
+  int coreB = c0B;
+  bool isGreenCore = (pc.mode == MODE_GREEN);
+
+  for (int k = -1; k <= 1; ++k) {
+    int sx = clamp(kRoundToInt(px + nx * float(k * pc.coreOff)), 0, pc.width - 1);
+    int sy = clamp(kRoundToInt(py + ny * float(k * pc.coreOff)), 0, pc.height - 1);
+    uint rgb = sampleRgbBilinear(sx, sy);
+    int r = int((rgb >> 16u) & 0xFFu);
+    int g = int((rgb >> 8u) & 0xFFu);
+    int b = int(rgb & 0xFFu);
+    int yv = int((rgb >> 24u) & 0xFFu);
+    int resp;
+    int dom;
+    bool greenHere;
+    if (pc.mode == MODE_GREEN) {
+      resp = greenResponse(r, g, b); dom = g; greenHere = true;
+    } else if (pc.mode == MODE_AUTO) {
+      int rr = redResponse(r, g, b);
+      int gg = greenResponse(r, g, b);
+      if (rr >= gg) { resp = rr; dom = r; greenHere = false; }
+      else { resp = gg; dom = g; greenHere = true; }
+    } else {
+      resp = redResponse(r, g, b); dom = r; greenHere = false;
+    }
+    if (resp > peakResp) {
+      peakResp = resp;
+      coreR = r; coreG = g; coreB = b;
+      isGreenCore = greenHere;
+    }
+    if (dom > peakDom) peakDom = dom;
+    if (yv > peakLuma) peakLuma = yv;
+  }
+
+  bool tightCoreOk = (peakResp >= ((peakDom >= 220) ? 24 : MIN_CORE_RESPONSE));
+  int whiteHalfL = 0, whiteHalfR = 0;
+  int clipHalfL = 0, clipHalfR = 0;
+  bool leftDropped = false, rightDropped = false;
+  bool satHaloBothSides = false, satHaloAny = false;
+  bool enterBloomWalk = (peakLuma >= 215 && peakDom >= 235) ||
+      ((pc.mode == MODE_GREEN || isGreenCore) && peakDom >= 245);
+
+  if (enterBloomWalk) {
+    int maxSatHalf = max(pc.shDist, pc.coreOff * 12);
+    int haloProbeSpan = max(pc.coreOff * 4, 8);
+    int haloThresh = (peakDom >= 220) ? 24 : MIN_CORE_RESPONSE;
+    int leftHaloResp = 0, rightHaloResp = 0;
+
+    for (int side = 0; side < 2; ++side) {
+      float dir = (side == 0) ? -1.0 : 1.0;
+      int haloResp = 0;
+      int whiteHalf = 0;
+      int clipHalf = 0;
+      bool dropped = false;
+      int d = 1;
+      while (d <= maxSatHalf) {
+        int sx = clamp(kRoundToInt(px + dir * nx * float(d)), 0, pc.width - 1);
+        int sy = clamp(kRoundToInt(py + dir * ny * float(d)), 0, pc.height - 1);
+        uint rgb = sampleRgbBilinear(sx, sy);
+        int r = int((rgb >> 16u) & 0xFFu);
+        int g = int((rgb >> 8u) & 0xFFu);
+        int b = int(rgb & 0xFFu);
+        int yv = int((rgb >> 24u) & 0xFFu);
+        int resp;
+        int dom;
+        bool greenHere;
+        if (pc.mode == MODE_GREEN) {
+          resp = greenHaloResponse(r, g, b); dom = g; greenHere = true;
+        } else if (pc.mode == MODE_AUTO) {
+          int rr = redResponse(r, g, b);
+          int gg = greenHaloResponse(r, g, b);
+          if (rr >= gg) { resp = rr; dom = r; greenHere = false; }
+          else { resp = gg; dom = g; greenHere = true; }
+        } else {
+          resp = redResponse(r, g, b); dom = r; greenHere = false;
+        }
+        if (resp > haloResp) haloResp = resp;
+        if (resp > peakResp) {
+          peakResp = resp;
+          coreR = r; coreG = g; coreB = b;
+          isGreenCore = greenHere;
+        }
+        if (dom > peakDom) peakDom = dom;
+        bool isWhiteSat = yv >= 210 && dom >= 235 && resp < haloThresh;
+        bool isClippedDom = dom >= 240 && (yv >= 210 || resp >= haloThresh);
+        if (isWhiteSat || isClippedDom) {
+          if (isWhiteSat) whiteHalf = d;
+          clipHalf = d;
+          d++;
+        } else {
+          dropped = true;
+          int endD = min(maxSatHalf + haloProbeSpan, d + haloProbeSpan);
+          for (int hd = d; hd <= endD; ++hd) {
+            int hx = clamp(kRoundToInt(px + dir * nx * float(hd)), 0, pc.width - 1);
+            int hy = clamp(kRoundToInt(py + dir * ny * float(hd)), 0, pc.height - 1);
+            uint hrgb = sampleRgbBilinear(hx, hy);
+            int hr = int((hrgb >> 16u) & 0xFFu);
+            int hg = int((hrgb >> 8u) & 0xFFu);
+            int hb = int(hrgb & 0xFFu);
+            int hresp;
+            int hdom;
+            bool hGreen;
+            if (pc.mode == MODE_GREEN) {
+              hresp = greenHaloResponse(hr, hg, hb); hdom = hg; hGreen = true;
+            } else if (pc.mode == MODE_AUTO) {
+              int rr = redResponse(hr, hg, hb);
+              int gg = greenHaloResponse(hr, hg, hb);
+              if (rr >= gg) { hresp = rr; hdom = hr; hGreen = false; }
+              else { hresp = gg; hdom = hg; hGreen = true; }
+            } else {
+              hresp = redResponse(hr, hg, hb); hdom = hr; hGreen = false;
+            }
+            if (hresp > haloResp) haloResp = hresp;
+            if (hresp > peakResp) {
+              peakResp = hresp;
+              coreR = hr; coreG = hg; coreB = hb;
+              isGreenCore = hGreen;
+            }
+            if (hdom > peakDom) peakDom = hdom;
+            if (haloResp >= haloThresh && hd > d + pc.coreOff) break;
+          }
+          break;
+        }
+      }
+      if (side == 0) {
+        leftHaloResp = haloResp; whiteHalfL = whiteHalf; clipHalfL = clipHalf; leftDropped = dropped;
+      } else {
+        rightHaloResp = haloResp; whiteHalfR = whiteHalf; clipHalfR = clipHalf; rightDropped = dropped;
+      }
+    }
+
+    satHaloBothSides = leftHaloResp >= haloThresh && rightHaloResp >= haloThresh;
+    satHaloAny = satHaloBothSides ||
+        (tightCoreOk && (leftHaloResp >= haloThresh || rightHaloResp >= haloThresh));
+    if (!tightCoreOk && (whiteHalfL > pc.coreOff * 2 || whiteHalfR > pc.coreOff * 2) && !satHaloBothSides) {
+      return FAIL_SAT_HALO;
+    }
+  }
+  if (peakResp < 24 || peakDom < 54) return FAIL_CORE;
+
+  if (peakDom < 220) {
+    uint ml = sampleRgbBilinear(clamp(kRoundToInt(px - nx * float(pc.midDist)), 0, pc.width - 1),
+                                clamp(kRoundToInt(py - ny * float(pc.midDist)), 0, pc.height - 1));
+    uint mr = sampleRgbBilinear(clamp(kRoundToInt(px + nx * float(pc.midDist)), 0, pc.width - 1),
+                                clamp(kRoundToInt(py + ny * float(pc.midDist)), 0, pc.height - 1));
+    int mlR = int((ml >> 16u) & 0xFFu), mlG = int((ml >> 8u) & 0xFFu), mlB = int(ml & 0xFFu);
+    int mrR = int((mr >> 16u) & 0xFFu), mrG = int((mr >> 8u) & 0xFFu), mrB = int(mr & 0xFFu);
+    int respMl = isGreenCore ? greenResponse(mlR, mlG, mlB) : redResponse(mlR, mlG, mlB);
+    int respMr = isGreenCore ? greenResponse(mrR, mrG, mrB) : redResponse(mrR, mrG, mrB);
+    int minMidResp = min(respMl, respMr);
+    int dom0 = isGreenCore ? c0G : c0R;
+    int avgMidDom = isGreenCore ? ((mlG + mrG) / 2) : ((mlR + mrR) / 2);
+    if (minMidResp * 100 >= max(1, c0Resp) * 65 && dom0 <= avgMidDom + 12) {
+      return FAIL_PEAK;
+    }
+  }
+
+  int bloomPadL = (satHaloAny && leftDropped && clipHalfL > pc.coreOff)
+      ? (clipHalfL + pc.coreOff * (isGreenCore ? 8 : 4)) : 0;
+  int bloomPadR = (satHaloAny && rightDropped && clipHalfR > pc.coreOff)
+      ? (clipHalfR + pc.coreOff * (isGreenCore ? 8 : 4)) : 0;
+  int effShOuterL = pc.shOuter + bloomPadL;
+  int effShOuterR = pc.shOuter + bloomPadR;
+  int lx2 = clamp(kRoundToInt(px - nx * float(effShOuterL)), 0, pc.width - 1);
+  int ly2 = clamp(kRoundToInt(py - ny * float(effShOuterL)), 0, pc.height - 1);
+  int rx2 = clamp(kRoundToInt(px + nx * float(effShOuterR)), 0, pc.width - 1);
+  int ry2 = clamp(kRoundToInt(py + ny * float(effShOuterR)), 0, pc.height - 1);
+
+  uint l1 = sampleRgbBilinear(lx1, ly1);
+  uint l2 = sampleRgbBilinear(lx2, ly2);
+  uint r1 = sampleRgbBilinear(rx1, ry1);
+  uint r2 = sampleRgbBilinear(rx2, ry2);
+
+  int l1R = int((l1 >> 16u) & 0xFFu), l1G = int((l1 >> 8u) & 0xFFu), l1B = int(l1 & 0xFFu), l1Y = int((l1 >> 24u) & 0xFFu);
+  int l2R = int((l2 >> 16u) & 0xFFu), l2G = int((l2 >> 8u) & 0xFFu), l2B = int(l2 & 0xFFu), l2Y = int((l2 >> 24u) & 0xFFu);
+  int r1R = int((r1 >> 16u) & 0xFFu), r1G = int((r1 >> 8u) & 0xFFu), r1B = int(r1 & 0xFFu), r1Y = int((r1 >> 24u) & 0xFFu);
+  int r2R = int((r2 >> 16u) & 0xFFu), r2G = int((r2 >> 8u) & 0xFFu), r2B = int(r2 & 0xFFu), r2Y = int((r2 >> 24u) & 0xFFu);
+
+  if (!isGreenCore && peakLuma < 215) {
+    int lb = max(l1B, l2B), lr = min(l1R, l2R);
+    int rb = max(r1B, r2B), rr = min(r1R, r2R);
+    if (lb > lr + 12 && rb > rr + 12 && coreB + 12 < min(lb, rb)) {
+      return FAIL_SUB_INK;
+    }
+  }
+
+  int respL1 = isGreenCore ? greenResponse(l1R, l1G, l1B) : redResponse(l1R, l1G, l1B);
+  int respL2 = isGreenCore ? greenResponse(l2R, l2G, l2B) : redResponse(l2R, l2G, l2B);
+  int respR1 = isGreenCore ? greenResponse(r1R, r1G, r1B) : redResponse(r1R, r1G, r1B);
+  int respR2 = isGreenCore ? greenResponse(r2R, r2G, r2B) : redResponse(r2R, r2G, r2B);
+  int maxShoulderResp = max(min(respL1, respL2), min(respR1, respR2));
+
+  int leftDom = isGreenCore ? min(l1G, l2G) : min(l1R, l2R);
+  int rightDom = isGreenCore ? min(r1G, r2G) : min(r1R, r2R);
+  int maxShoulderDom = max(leftDom, rightDom);
+  int dDom = peakDom - maxShoulderDom;
+
+  int leftLuma = (bloomPadL > 0) ? min(l1Y, l2Y) : ((l1Y + l2Y) / 2);
+  int rightLuma = (bloomPadR > 0) ? min(r1Y, r2Y) : ((r1Y + r2Y) / 2);
+  int maxShoulderLuma = max(leftLuma, rightLuma);
+
+  if (peakLuma < 215 && peakDom < 205) {
+    int minShY = min(min(l1Y, l2Y), min(r1Y, r2Y));
+    if (isGreenCore && dDom < 90) {
+      int minShR = min(min(l1R, l2R), min(r1R, r2R));
+      if (peakLuma + 6 < minShY || coreR + 8 < minShR) return FAIL_SUB_INK;
+    } else if (!isGreenCore && dDom < 60) {
+      int minShG = min(min(l1G, l2G), min(r1G, r2G));
+      int minShB = min(min(l1B, l2B), min(r1B, r2B));
+      if (peakLuma + 6 < minShY || (coreG + 14 < minShG && coreB + 14 < minShB)) return FAIL_SUB_INK;
+    }
+  }
+
+  if (peakDom < MIN_DOM_CHANNEL) {
+    bool darkOk = maxShoulderDom <= 42 &&
+        maxShoulderResp <= 10 &&
+        dDom >= 28 &&
+        peakDom * 10 >= maxShoulderDom * 18 &&
+        peakLuma >= maxShoulderLuma + 10 &&
+        peakResp >= 28;
+    if (!darkOk) return FAIL_CORE;
+  }
+  if (peakResp < MIN_CORE_RESPONSE) {
+    bool brightOk = peakDom >= 220 && dDom >= 22 && maxShoulderResp <= 10 && peakLuma >= maxShoulderLuma + 8;
+    bool darkOk = maxShoulderDom <= 42 && maxShoulderResp <= 10 && dDom >= 28 && peakResp >= 28;
+    if (!brightOk && !darkOk) return FAIL_CORE;
+  }
+
+  int maxShOrth = isGreenCore
+      ? max(min(l1R, l2R), min(r1R, r2R))
+      : max(min(l1G, l2G), min(r1G, r2G));
+  int coreOrth = isGreenCore ? coreR : coreG;
+  int dOrth = max(0, coreOrth - maxShOrth);
+  bool cyanBrightOk = isGreenCore && peakDom >= 205 && coreB >= 215 && coreB > coreR + 55 &&
+      float(dOrth) <= 0.72 * float(max(1, dDom));
+  bool spectralOk = peakLuma >= 215 || (isGreenCore && peakDom >= 245) || cyanBrightOk ||
+      float(dOrth) <= 0.32 * float(max(1, dDom));
+
+  bool domProminent = spectralOk && (dDom >= MIN_DOM_CONTRAST ||
+      (peakDom >= 245 && maxShoulderDom <= 232));
+  int minChromaContrast = (peakDom >= 220) ? 18 : MIN_CHROMA_CONTRAST;
+  if (domProminent &&
+      peakResp - maxShoulderResp >= minChromaContrast &&
+      maxShoulderResp <= int(float(peakResp) * MAX_SHOULDER_RATIO)) {
+    return RIDGE_PASS;
+  }
+
+  if (spectralOk && dDom >= 36 && (peakLuma - maxShoulderLuma) >= 22 && peakResp - maxShoulderResp >= 16) {
+    return RIDGE_PASS;
+  }
+
+  return (peakLuma >= 215 && (peakLuma - maxShoulderLuma) >= 48 &&
+          peakResp >= ((peakDom >= 220) ? 24 : MIN_CORE_RESPONSE))
+      ? RIDGE_PASS
+      : FAIL_SHOULDER;
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+  vec4 p = ptsIn[i];
+  if (isnan(p.x) || isnan(p.y) || isinf(p.x) || isinf(p.y)) {
+    codesOut[i] = -1;
+    return;
+  }
+  codesOut[i] = classifyPoint(p.x, p.y, p.z, p.w);
+}

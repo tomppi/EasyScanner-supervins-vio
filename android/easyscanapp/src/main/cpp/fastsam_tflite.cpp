@@ -482,22 +482,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeFastSamInit(
     qopt.log_level = kLogLevelWarn;
     ok = tryInitDelegate(e, "QNN-HTP-FP16", qopt, t0);
   }
-  // Tier 4: CPU XNNPACK 4-thread fallback.
   if (!ok) {
-    auto* opts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(opts, 4);
-    e->interp = TfLiteInterpreterCreate(e->model, opts);
-    TfLiteInterpreterOptionsDelete(opts);
-    if (!e->interp || TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk || !mapAndVerify(e)) {
-      FSLOGW("FastSAM CPU fallback failed");
-      if (e->interp) TfLiteInterpreterDelete(e->interp);
-      TfLiteModelDelete(e->model);
-      delete e;
-      return -2;
-    }
-    e->backend = "CPU";
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    FSLOG("FastSAM-S CPU fallback ready in %.0f ms", ms);
+    __android_log_print(
+        ANDROID_LOG_ERROR, "FASTSAM",
+        "FastSAM-S QNN GPU/HTP delegate FAILED — CPU XNNPACK fallback disabled!");
+    TfLiteModelDelete(e->model);
+    delete e;
+    return -2;
   }
 
   e->ready = true;

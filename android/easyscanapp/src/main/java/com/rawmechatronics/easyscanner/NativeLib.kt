@@ -25,6 +25,7 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToBig(tag: String): Int
+    @JvmStatic external fun nativePinCurrentThreadToLaserPrime(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativePinCurrentThreadToBigVio(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativePinCurrentThreadToBigVioPrime(tag: String, niceVal: Int): Int
     @JvmStatic external fun nativePinCurrentThreadToLittle(tag: String, niceVal: Int): Int

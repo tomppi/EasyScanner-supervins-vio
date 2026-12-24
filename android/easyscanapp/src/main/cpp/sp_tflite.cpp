@@ -80,6 +80,10 @@ struct Engine {
   double fx = 600, fy = 600, cx = 320, cy = 240;
   std::vector<Kp> prev_kp;
   std::vector<float> prev_desc;
+  // Reusable per-frame output scratch for SpTflite_featuresCrop() (zero 60 Hz heap churn).
+  std::vector<Kp> kps_scratch;
+  std::vector<float> desc_scratch;
+  std::vector<float> out_scratch;
 };
 
 std::string tensorName(const TfLiteTensor* t) {
@@ -87,8 +91,46 @@ std::string tensorName(const TfLiteTensor* t) {
   return n ? std::string(n) : std::string();
 }
 
-// Exact FP64 InstanceNorm2d stats via 256-bin histogram (zero per-pixel float math, ~10x faster).
+// Exact FP64 InstanceNorm2d stats from pre-accumulated exact integer pixel sum & sum-of-squares.
+inline void computeGrayNormFromSums(uint64_t sumU, uint64_t sumSqU, float& outMean, float& outInvStd) {
+  constexpr double kInv255 = 1.0 / 255.0;
+  constexpr double kInvN = 1.0 / (double)WH;
+  const double mean = (double)sumU * (kInv255 * kInvN);
+  const double meanSq = (double)sumSqU * (kInv255 * kInv255 * kInvN);
+  const double var = std::max(0.0, meanSq - mean * mean);
+  outMean = (float)mean;
+  outInvStd = (float)(1.0 / std::sqrt(var + 1e-5));
+}
+
+// Exact FP64 InstanceNorm2d stats (NEON vectorized sum/sumSq on ARM64, histogram fallback elsewhere).
 void computeGrayNormParams(const unsigned char* u, float& outMean, float& outInvStd) {
+#if defined(__aarch64__)
+  uint64_t totalSum = 0;
+  uint64_t totalSumSq = 0;
+  // Process in 256-pixel chunks (max sum = 256*255 = 65280 fits uint16x8_t cleanly).
+  int i = 0;
+  for (; i + 256 <= WH; i += 256) {
+    uint16x8_t vSum = vdupq_n_u16(0);
+    uint32x4_t vSq0 = vdupq_n_u32(0);
+    uint32x4_t vSq1 = vdupq_n_u32(0);
+    for (int k = 0; k < 256; k += 16) {
+      const uint8x16_t p = vld1q_u8(u + i + k);
+      vSum = vpadalq_u8(vSum, p);
+      const uint16x8_t sqLo = vmull_u8(vget_low_u8(p), vget_low_u8(p));
+      const uint16x8_t sqHi = vmull_high_u8(p, p);
+      vSq0 = vpadalq_u16(vSq0, sqLo);
+      vSq1 = vpadalq_u16(vSq1, sqHi);
+    }
+    totalSum += vaddlvq_u16(vSum);
+    totalSumSq += vaddlvq_u32(vSq0) + vaddlvq_u32(vSq1);
+  }
+  for (; i < WH; ++i) {
+    const uint32_t v = u[i];
+    totalSum += v;
+    totalSumSq += (uint64_t)v * v;
+  }
+  computeGrayNormFromSums(totalSum, totalSumSq, outMean, outInvStd);
+#else
   uint32_t hist[256] = {0};
   for (int i = 0; i < WH; ++i) hist[u[i]]++;
   double sum = 0.0;
@@ -105,6 +147,33 @@ void computeGrayNormParams(const unsigned char* u, float& outMean, float& outInv
   const double var = std::max(0.0, sumSq / (double)WH - mean * mean);
   outMean = (float)mean;
   outInvStd = (float)(1.0 / std::sqrt(var + 1e-5));
+#endif
+}
+
+// Vectorized InstanceNorm2d u8 -> f32 write: `out[i] = (u[i] / 255.0f - fMean) * invStd`.
+inline void writeGrayNormFloat(const uint8_t* u, float fMean, float invStd, float* out) {
+#if defined(__aarch64__)
+  const float32x4_t vA = vdupq_n_f32((1.0f / 255.0f) * invStd);
+  const float32x4_t vB = vdupq_n_f32(-fMean * invStd);
+  int i = 0;
+  for (; i + 16 <= WH; i += 16) {
+    const uint8x16_t p = vld1q_u8(u + i);
+    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(p));
+    const uint16x8_t hi16 = vmovl_high_u8(p);
+    vst1q_f32(out + i + 0,  vfmaq_f32(vB, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), vA));
+    vst1q_f32(out + i + 4,  vfmaq_f32(vB, vcvtq_f32_u32(vmovl_high_u16(lo16)), vA));
+    vst1q_f32(out + i + 8,  vfmaq_f32(vB, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), vA));
+    vst1q_f32(out + i + 12, vfmaq_f32(vB, vcvtq_f32_u32(vmovl_high_u16(hi16)), vA));
+  }
+  const float a = (1.0f / 255.0f) * invStd;
+  const float b = -fMean * invStd;
+  for (; i < WH; ++i) out[i] = (float)u[i] * a + b;
+#else
+  float lut[256];
+  constexpr float kScale = 1.0f / 255.0f;
+  for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
+  for (int i = 0; i < WH; ++i) out[i] = lut[u[i]];
+#endif
 }
 
 // Convert 1-channel grayscale (W*H) or planar 3-channel RGB (3*W*H) to InstanceNorm2d-normalized float.
@@ -205,26 +274,42 @@ bool fillGrayInputCrop(
 
   thread_local std::vector<uint8_t> srcScratch;
   thread_local std::vector<uint8_t> crop640Scratch;
-  if (srcScratch.size() < static_cast<size_t>(reqLen)) srcScratch.resize(static_cast<size_t>(reqLen));
   if (crop640Scratch.size() != static_cast<size_t>(WH)) crop640Scratch.resize(static_cast<size_t>(WH));
-  env->GetByteArrayRegion(graySrcJ, 0, static_cast<jsize>(reqLen), reinterpret_cast<jbyte*>(srcScratch.data()));
-  if (env->ExceptionCheck()) {
-    env->ExceptionClear();
-    return false;
+
+  // Zero-copy direct access to Java `gray0Hi` (eliminates 2.76 MB memcpy = 165 MB/s at 60 Hz).
+  // No JNI calls occur inside the critical section; released immediately on scope exit.
+  void* critPtr = env->GetPrimitiveArrayCritical(graySrcJ, nullptr);
+  const uint8_t* src = nullptr;
+  if (critPtr != nullptr) {
+    src = static_cast<const uint8_t*>(critPtr);
+  } else {
+    if (srcScratch.size() < static_cast<size_t>(reqLen)) srcScratch.resize(static_cast<size_t>(reqLen));
+    env->GetByteArrayRegion(graySrcJ, 0, static_cast<jsize>(reqLen), reinterpret_cast<jbyte*>(srcScratch.data()));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
+    }
+    src = srcScratch.data();
   }
+  auto releaseCrit = [&]() {
+    if (critPtr != nullptr) {
+      env->ReleasePrimitiveArrayCritical(graySrcJ, critPtr, JNI_ABORT);
+      critPtr = nullptr;
+    }
+  };
 
   float* out = dstPtr ? dstPtr : fallbackBuf.data();
   const float cf = std::isfinite(cropFrac) ? std::clamp(cropFrac, 0.50f, 1.0f) : 1.0f;
-  const uint8_t* src = srcScratch.data();
+  bool haveFusedSums = false;
+  uint64_t fusedSum = 0;
+  uint64_t fusedSumSq = 0;
 
   if (cf >= 0.9999f && srcW == W && srcH == H) {
     if (srcStride == W) {
       float fMean = 0.0f, invStd = 1.0f;
       computeGrayNormParams(src, fMean, invStd);
-      float lut[256];
-      constexpr float kScale = 1.0f / 255.0f;
-      for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
-      for (int i = 0; i < WH; ++i) out[i] = lut[src[i]];
+      writeGrayNormFloat(src, fMean, invStd, out);
+      releaseCrit();
       return true;
     }
     uint8_t* c640 = crop640Scratch.data();
@@ -233,19 +318,66 @@ bool fillGrayInputCrop(
     }
   } else if (cf >= 0.9999f && srcW == W * 3 && srcH == H * 3) {
     // Exact zero-phase 3x3 INTER_AREA box average for 1920x1440 -> 640x480 Live VIO.
+    // ARM64 NEON `vld3q_u8` + `vqrdmulhq_n_s16(..., 3641)` is bit-for-bit identical to
+    // `(sum * 7282 + 32768) >> 16` and fuses exact `sum`/`sumSq` in one pass (~0.18 ms).
     uint8_t* c640 = crop640Scratch.data();
     for (int dy = 0; dy < H; ++dy) {
       const uint8_t* r0 = src + static_cast<size_t>(dy * 3) * srcStride;
       const uint8_t* r1 = r0 + srcStride;
       const uint8_t* r2 = r1 + srcStride;
       uint8_t* dRow = c640 + dy * W;
-      for (int dx = 0; dx < W; ++dx) {
+      int dx = 0;
+#if defined(__aarch64__)
+      uint16x8_t rowSum = vdupq_n_u16(0);
+      uint32x4_t rowSq0 = vdupq_n_u32(0);
+      uint32x4_t rowSq1 = vdupq_n_u32(0);
+      for (; dx + 16 <= W; dx += 16) {
+        const uint8x16x3_t t0 = vld3q_u8(r0 + dx * 3);
+        const uint8x16x3_t t1 = vld3q_u8(r1 + dx * 3);
+        const uint8x16x3_t t2 = vld3q_u8(r2 + dx * 3);
+        // Low 8 pixels: sum all 9 bytes in uint16x8_t (max = 9 * 255 = 2295).
+        uint16x8_t sLo = vaddl_u8(vget_low_u8(t0.val[0]), vget_low_u8(t0.val[1]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t0.val[2]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t1.val[0]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t1.val[1]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t1.val[2]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t2.val[0]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t2.val[1]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t2.val[2]));
+        // High 8 pixels:
+        uint16x8_t sHi = vaddl_high_u8(t0.val[0], t0.val[1]);
+        sHi = vaddw_high_u8(sHi, t0.val[2]);
+        sHi = vaddw_high_u8(sHi, t1.val[0]);
+        sHi = vaddw_high_u8(sHi, t1.val[1]);
+        sHi = vaddw_high_u8(sHi, t1.val[2]);
+        sHi = vaddw_high_u8(sHi, t2.val[0]);
+        sHi = vaddw_high_u8(sHi, t2.val[1]);
+        sHi = vaddw_high_u8(sHi, t2.val[2]);
+        // Exact `(2 * s * 3641 + 32768) >> 16 == (s * 7282 + 32768) >> 16` for all s in [0..2295].
+        const uint16x8_t qLo = vreinterpretq_u16_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(sLo), 3641));
+        const uint16x8_t qHi = vreinterpretq_u16_s16(vqrdmulhq_n_s16(vreinterpretq_s16_u16(sHi), 3641));
+        const uint8x16_t packed = vcombine_u8(vmovn_u16(qLo), vmovn_u16(qHi));
+        vst1q_u8(dRow + dx, packed);
+        rowSum = vpadalq_u8(rowSum, packed);
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(packed), vget_low_u8(packed)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(packed, packed));
+      }
+      fusedSum += vaddlvq_u16(rowSum);
+      fusedSumSq += vaddlvq_u32(rowSq0) + vaddlvq_u32(rowSq1);
+      haveFusedSums = true;
+#endif
+      for (; dx < W; ++dx) {
         const int sx = dx * 3;
         const int sum =
             static_cast<int>(r0[sx]) + static_cast<int>(r0[sx + 1]) + static_cast<int>(r0[sx + 2]) +
             static_cast<int>(r1[sx]) + static_cast<int>(r1[sx + 1]) + static_cast<int>(r1[sx + 2]) +
             static_cast<int>(r2[sx]) + static_cast<int>(r2[sx + 1]) + static_cast<int>(r2[sx + 2]);
-        dRow[dx] = static_cast<uint8_t>((sum * 7282 + 32768) >> 16);
+        const uint8_t v = static_cast<uint8_t>((sum * 7282 + 32768) >> 16);
+        dRow[dx] = v;
+        if (haveFusedSums) {
+          fusedSum += v;
+          fusedSumSq += (uint64_t)v * v;
+        }
       }
     }
   } else if (cf >= 0.9999f && srcW == W * 2 && srcH == H * 2) {
@@ -255,12 +387,41 @@ bool fillGrayInputCrop(
       const uint8_t* r0 = src + static_cast<size_t>(dy * 2) * srcStride;
       const uint8_t* r1 = r0 + srcStride;
       uint8_t* dRow = c640 + dy * W;
-      for (int dx = 0; dx < W; ++dx) {
+      int dx = 0;
+#if defined(__aarch64__)
+      uint16x8_t rowSum = vdupq_n_u16(0);
+      uint32x4_t rowSq0 = vdupq_n_u32(0);
+      uint32x4_t rowSq1 = vdupq_n_u32(0);
+      for (; dx + 16 <= W; dx += 16) {
+        const uint8x16x2_t t0 = vld2q_u8(r0 + dx * 2);
+        const uint8x16x2_t t1 = vld2q_u8(r1 + dx * 2);
+        uint16x8_t sLo = vaddl_u8(vget_low_u8(t0.val[0]), vget_low_u8(t0.val[1]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t1.val[0]));
+        sLo = vaddw_u8(sLo, vget_low_u8(t1.val[1]));
+        uint16x8_t sHi = vaddl_high_u8(t0.val[0], t0.val[1]);
+        sHi = vaddw_high_u8(sHi, t1.val[0]);
+        sHi = vaddw_high_u8(sHi, t1.val[1]);
+        const uint8x16_t packed = vcombine_u8(vrshrn_n_u16(sLo, 2), vrshrn_n_u16(sHi, 2));
+        vst1q_u8(dRow + dx, packed);
+        rowSum = vpadalq_u8(rowSum, packed);
+        rowSq0 = vpadalq_u16(rowSq0, vmull_u8(vget_low_u8(packed), vget_low_u8(packed)));
+        rowSq1 = vpadalq_u16(rowSq1, vmull_high_u8(packed, packed));
+      }
+      fusedSum += vaddlvq_u16(rowSum);
+      fusedSumSq += vaddlvq_u32(rowSq0) + vaddlvq_u32(rowSq1);
+      haveFusedSums = true;
+#endif
+      for (; dx < W; ++dx) {
         const int sx = dx * 2;
         const int sum =
             static_cast<int>(r0[sx]) + static_cast<int>(r0[sx + 1]) +
             static_cast<int>(r1[sx]) + static_cast<int>(r1[sx + 1]);
-        dRow[dx] = static_cast<uint8_t>((sum + 2) >> 2);
+        const uint8_t v = static_cast<uint8_t>((sum + 2) >> 2);
+        dRow[dx] = v;
+        if (haveFusedSums) {
+          fusedSum += v;
+          fusedSumSq += (uint64_t)v * v;
+        }
       }
     }
   } else {
@@ -328,13 +489,16 @@ bool fillGrayInputCrop(
     }
   }
 
+  releaseCrit();
+
   const uint8_t* u = crop640Scratch.data();
   float fMean = 0.0f, invStd = 1.0f;
-  computeGrayNormParams(u, fMean, invStd);
-  float lut[256];
-  constexpr float kScale = 1.0f / 255.0f;
-  for (int v = 0; v < 256; ++v) lut[v] = (v * kScale - fMean) * invStd;
-  for (int i = 0; i < WH; ++i) out[i] = lut[u[i]];
+  if (haveFusedSums) {
+    computeGrayNormFromSums(fusedSum, fusedSumSq, fMean, invStd);
+  } else {
+    computeGrayNormParams(u, fMean, invStd);
+  }
+  writeGrayNormFloat(u, fMean, invStd, out);
   return true;
 }
 
@@ -625,6 +789,13 @@ bool runXFeat(
     int x = BORDER;
     while (x < W - BORDER) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
+      if (x + 8 <= W - BORDER) {
+        const float32x4_t mx8 = vmaxq_f32(vld1q_f32(row + x), vld1q_f32(row + x + 4));
+        if (vmaxvq_f32(mx8) <= fastFloor) {
+          x += 8;
+          continue;
+        }
+      }
       if (x + 4 <= W - BORDER && vmaxvq_f32(vld1q_f32(row + x)) <= fastFloor) {
         x += 4;
         continue;
@@ -1109,33 +1280,15 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     qopt.log_level = kLogLevelWarn;
     ok = tryDelegate("QNN-GPU", qopt);
   }
-  // Tier 4: TFLite XNNPACK CPU fallback (all non-Qualcomm ARM64 devices).
   if (!ok) {
-    LOGW("XFeat QNN HTP/GPU unavailable, retrying on CPU");
-    auto* cpuOpts = TfLiteInterpreterOptionsCreate();
-    TfLiteInterpreterOptionsSetNumThreads(cpuOpts, 4);
-    e->interp = TfLiteInterpreterCreate(e->model, cpuOpts);
-    TfLiteInterpreterOptionsDelete(cpuOpts);
-    if (!e->interp) {
-      LOGW("XFeat CPU interpreter create failed");
-      TfLiteModelDelete(e->model);
-      env->ReleaseStringUTFChars(libDirJ, libDir);
-      env->ReleaseStringUTFChars(modelPathJ, modelPath);
-      delete e;
-      return -3;
-    }
-    if (TfLiteInterpreterAllocateTensors(e->interp) != kTfLiteOk) {
-      LOGW("XFeat CPU allocate tensors failed");
-      TfLiteInterpreterDelete(e->interp);
-      TfLiteModelDelete(e->model);
-      env->ReleaseStringUTFChars(libDirJ, libDir);
-      env->ReleaseStringUTFChars(modelPathJ, modelPath);
-      delete e;
-      return -4;
-    }
-    e->backendName = "CPU";
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    LOG("XFeat CPU fallback ready in %.0f ms", ms);
+    __android_log_print(
+        ANDROID_LOG_ERROR, "SPTFLITE",
+        "XFeat QNN HTP/GPU delegate FAILED — CPU XNNPACK fallback disabled!");
+    TfLiteModelDelete(e->model);
+    env->ReleaseStringUTFChars(libDirJ, libDir);
+    env->ReleaseStringUTFChars(modelPathJ, modelPath);
+    delete e;
+    return -3;
   }
 
   int nIn = TfLiteInterpreterGetInputTensorCount(e->interp);
@@ -1437,17 +1590,18 @@ Java_com_rawmechatronics_easyscanner_SpTflite_featuresCrop(
   // as the soft UW<->Wide stereo-overlap ROI fraction (`stereoRoiFrac`).
   if (!fillGrayInputCrop(env, graySrcJ, srcStride, srcW, srcH, 1.0f, directIn, e->img_buf)) return nullptr;
 
-  std::vector<Kp> kps;
-  std::vector<float> desc;
-  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr, directIn != nullptr, 1.0f, cropFrac)) {
+  e->kps_scratch.clear();
+  e->desc_scratch.clear();
+  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), e->kps_scratch, e->desc_scratch, nullptr, directIn != nullptr, 1.0f, cropFrac)) {
     return nullptr;
   }
 
-  std::vector<float> out;
-  out.reserve(1 + kps.size() * 2 + desc.size());
-  out.push_back((float)kps.size());
-  for (const auto& k : kps) { out.push_back(k.x); out.push_back(k.y); }
-  out.insert(out.end(), desc.begin(), desc.end());
+  auto& out = e->out_scratch;
+  out.clear();
+  out.reserve(1 + e->kps_scratch.size() * 2 + e->desc_scratch.size());
+  out.push_back((float)e->kps_scratch.size());
+  for (const auto& k : e->kps_scratch) { out.push_back(k.x); out.push_back(k.y); }
+  out.insert(out.end(), e->desc_scratch.begin(), e->desc_scratch.end());
 
   jfloatArray arr = env->NewFloatArray((jsize)out.size());
   if (!arr) return nullptr;

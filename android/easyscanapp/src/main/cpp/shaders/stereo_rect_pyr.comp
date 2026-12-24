@@ -1,14 +1,16 @@
 #version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Analytical Stereo Undistort + Rectify Compute Shader (Vulkan 1.1 core, zero extensions).
+// Vulkan 1.3 Analytical Stereo Undistort + Rectify Compute Shader (SPIR-V 1.6, Adreno 740 Wave64).
 //
 // Evaluates exact FP32 Brown-Conrady analytical undistort+rectify from push constants and
-// performs exact FP32 2x2 bilinear interpolation over the pre-filtered Q8.8 (1/256 grey-level
-// sub-LSB precision) source buffer produced by `bilat_q8.comp` — eliminating 9x redundant warped
-// bilinear texture fetches and 8x transcendental `exp()` per pixel with zero R8 pre-quantization
+// performs exact FP32 2x2 bilinear interpolation via native `uint16_t` SSBO loads
+// (`StorageBuffer16BitAccess`) over the pre-filtered Q8.8 (1/256 grey-level sub-LSB precision)
+// source buffer produced by `bilat_q8.comp` — zero shift/mask unpacking, zero R8 pre-quantization,
 // and zero 8-bit hardware sub-texel weight truncation!
 //
-// Strict 128-byte push constants (Vulkan 1.1 minimum guarantee).
+// Strict 128-byte push constants.
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
@@ -17,7 +19,7 @@ layout(std430, binding = 0) writeonly buffer OutBuf {
 };
 
 layout(std430, binding = 1) readonly buffer SrcQ8Buf {
-    uint q8_words[];
+    uint16_t q8_u16[];
 };
 
 layout(push_constant) uniform Params {
@@ -57,15 +59,9 @@ layout(push_constant) uniform Params {
 } pc;
 
 void readQ8RowPair(uint x0, uint x1, uint y, out float a, out float b) {
-    uint row_base = pc.q8_offset_u32 + y * pc.q8_stride_u32;
-    uint w0_idx = x0 >> 1u;
-    uint w1_idx = x1 >> 1u;
-    uint w0 = q8_words[row_base + w0_idx];
-    uint qa = (w0 >> ((x0 & 1u) << 4u)) & 0xFFFFu;
-    uint w1 = (w1_idx == w0_idx) ? w0 : q8_words[row_base + w1_idx];
-    uint qb = (w1 >> ((x1 & 1u) << 4u)) & 0xFFFFu;
-    a = float(qa) * (1.0 / 256.0);
-    b = float(qb) * (1.0 / 256.0);
+    uint row_base = (pc.q8_offset_u32 + y * pc.q8_stride_u32) << 1u;
+    a = float(uint(q8_u16[row_base + x0])) * (1.0 / 256.0);
+    b = float(uint(q8_u16[row_base + x1])) * (1.0 / 256.0);
 }
 
 float sampleQ8Bilinear(float u_src, float v_src) {
