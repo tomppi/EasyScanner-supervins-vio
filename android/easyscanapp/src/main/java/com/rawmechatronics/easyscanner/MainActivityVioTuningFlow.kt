@@ -2111,7 +2111,6 @@ internal fun MainActivity.startCleanBoardFreePlaneRefit() {
     processor.showPlaneRefitMarks = true
     b.overlay.showPlaneRefitMarks = true
     vio?.setCalibrationRaCoActive(true)
-    syncGpuClockLock()
     ensureVioTrackingForPlaneRefit(forceRestart = true)
     if (boardPlane != null && !st.stereoLaserDirect) {
         AppSettings.saveStereoLaserDirect(this, forceAutoPlane = true)

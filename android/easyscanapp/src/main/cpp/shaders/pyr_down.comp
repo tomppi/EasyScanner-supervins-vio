@@ -1,15 +1,16 @@
 #version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Separable 5x5 Gaussian Pyramid Downsampler ([1, 4, 6, 4, 1] / 16) matching OpenCV pyrDown
-// with BORDER_REFLECT_101 edge reflection (strict Vulkan 1.1 core, zero extensions).
+// Vulkan 1.3 Separable 5x5 Gaussian Pyramid Downsampler ([1, 4, 6, 4, 1] / 16) matching OpenCV
+// pyrDown with BORDER_REFLECT_101 edge reflection (SPIR-V 1.6, Adreno 740 Wave64).
 //
 // Operates on packed 4-byte-per-uint32 grayscale buffers so all pyramid levels 0..4 live in
 // one contiguous SSBO with disjoint [src_offset_u32, dst_offset_u32] ranges separated by a
-// compute pipeline barrier between dispatches.
+// Vulkan 1.3 synchronization2 compute barrier between dispatches.
 //
 // Workgroup: 8x8 (64 threads = 1 Wave64 on Adreno 740), producing a 32x8 destination tile
 // (4 horizontal pixels packed into 1 coalesced uint32 write per thread).
-// Shared memory: 20*68*4 + 20*32*4 = 8,000 bytes; 100% uniform control flow across barriers.
+// Shared memory: 20*68*2 + 20*32*2 = 4,000 bytes (2x higher occupancy vs uint32 shared mem).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -28,8 +29,8 @@ layout(push_constant) uniform Params {
     uint dst_offset_u32;
 } pc;
 
-shared uint s_pix[20][68];
-shared uint s_h[20][32];
+shared uint16_t s_pix[20][68];
+shared uint16_t s_h[20][32];
 
 int reflect101(int i, int n) {
     if (n <= 1) return 0;
@@ -55,19 +56,19 @@ void main() {
         int sy = reflect101(2 * by - 2 + int(ry), sh);
         int sx = reflect101(2 * bx - 2 + int(rx), sw);
         uint w = words[pc.src_offset_u32 + uint(sy) * pc.src_stride_u32 + (uint(sx) >> 2u)];
-        s_pix[ry][rx] = (w >> ((uint(sx) & 3u) << 3u)) & 0xFFu;
+        s_pix[ry][rx] = uint16_t((w >> ((uint(sx) & 3u) << 3u)) & 0xFFu);
     }
     barrier();
 
-    // Stage 2: Horizontal 5-tap Gaussian [1, 4, 6, 4, 1] at even source columns 2*(bx + tx).
+    // Stage 2: Horizontal 5-tap Gaussian [1, 4, 6, 4, 1] in native uint16 (max 16*255 = 4080).
     for (uint idx = tid; idx < 20u * 32u; idx += 64u) {
         uint ry = idx >> 5u;
         uint tx = idx & 31u;
         uint cx = (tx << 1u) + 2u;
         s_h[ry][tx] = s_pix[ry][cx - 2u]
-                    + 4u * s_pix[ry][cx - 1u]
-                    + 6u * s_pix[ry][cx]
-                    + 4u * s_pix[ry][cx + 1u]
+                    + uint16_t(4u) * s_pix[ry][cx - 1u]
+                    + uint16_t(6u) * s_pix[ry][cx]
+                    + uint16_t(4u) * s_pix[ry][cx + 1u]
                     + s_pix[ry][cx + 2u];
     }
     barrier();
@@ -82,11 +83,11 @@ void main() {
             uint tx = (lx4 << 2u) + k;
             uint dx = uint(bx) + tx;
             if (dx < pc.dst_w) {
-                uint sum = s_h[cy - 2u][tx]
-                         + 4u * s_h[cy - 1u][tx]
-                         + 6u * s_h[cy][tx]
-                         + 4u * s_h[cy + 1u][tx]
-                         + s_h[cy + 2u][tx];
+                uint sum = uint(s_h[cy - 2u][tx])
+                         + 4u * uint(s_h[cy - 1u][tx])
+                         + 6u * uint(s_h[cy][tx])
+                         + 4u * uint(s_h[cy + 1u][tx])
+                         + uint(s_h[cy + 2u][tx]);
                 uint val = (sum + 128u) >> 8u;
                 packed |= (min(val, 255u) << (k << 3u));
             }

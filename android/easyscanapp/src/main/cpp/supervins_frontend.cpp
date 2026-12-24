@@ -555,10 +555,12 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       const int n_prev = std::min((int)prev_kp_.size(), lg_cap);
       const int n_cur = std::min((int)det_kp.size(), lg_cap);
 
-      std::vector<float> pk((size_t)n_prev * 2);
-      std::vector<float> pd((size_t)n_prev * DESC_DIM);
-      std::vector<float> ck((size_t)n_cur * 2);
-      std::vector<float> cd((size_t)n_cur * DESC_DIM);
+      thread_local std::vector<float> pk, pd, ck, cd;
+      thread_local std::vector<int> pairs;
+      pk.resize((size_t)n_prev * 2);
+      pd.resize((size_t)n_prev * DESC_DIM);
+      ck.resize((size_t)n_cur * 2);
+      cd.resize((size_t)n_cur * DESC_DIM);
       for (int i = 0; i < n_prev; ++i) {
         pk[2 * i] = prev_kp_[i].x;
         pk[2 * i + 1] = prev_kp_[i].y;
@@ -570,7 +572,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         std::memcpy(cd.data() + (size_t)i * DESC_DIM, det_desc[i].data(), DESC_DIM * sizeof(float));
       }
 
-      std::vector<int> pairs((size_t)n_prev * 2, -1);
+      pairs.assign((size_t)n_prev * 2, -1);
       const auto t_lg0 = std::chrono::steady_clock::now();
       const int np = sp_lightglue_match(pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur, pairs.data(), n_prev);
       // Release the vio-vis HTP priority hint immediately after LighterGlue finishes so background

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // GPU Narrow-Ridge Laser Stripe Verifier.
 // Bit-for-bit faithful port of `laser_ridge_filter::classifyRidgePoint` (stereo_laser_jni.cpp).
@@ -27,9 +29,9 @@ const int MIN_CHROMA_CONTRAST = 24;
 const int MIN_DOM_CONTRAST = 22;
 const float MAX_SHOULDER_RATIO = 0.60;
 
-layout(std430, set = 0, binding = 0) readonly buffer WideYBuf { uint wideY[]; };
-layout(std430, set = 0, binding = 1) readonly buffer WideUBuf { uint wideU[]; };
-layout(std430, set = 0, binding = 2) readonly buffer WideVBuf { uint wideV[]; };
+layout(std430, set = 0, binding = 0) readonly buffer WideYBuf { uint8_t wideY[]; };
+layout(std430, set = 0, binding = 1) readonly buffer WideUBuf { uint8_t wideU[]; };
+layout(std430, set = 0, binding = 2) readonly buffer WideVBuf { uint8_t wideV[]; };
 layout(std430, set = 0, binding = 3) readonly buffer PtsInBuf { vec4 ptsIn[]; };  // (px, py, nx, ny)
 layout(std430, set = 0, binding = 4) writeonly buffer CodesOutBuf { int codesOut[]; };
 
@@ -49,7 +51,7 @@ layout(push_constant) uniform Push {
   int shDist;
   int shOuter;
   int mode;
-  uint pad0;
+  int uvInterleaved;
 } pc;
 
 int kRoundToInt(float v) {
@@ -57,18 +59,18 @@ int kRoundToInt(float v) {
 }
 
 int loadByteY(int idx) {
-  uint w = wideY[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  return int(wideY[uint(idx)]);
 }
 
 int loadByteU(int idx) {
-  uint w = wideU[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  if (pc.uvInterleaved == 2) return int(wideU[uint(idx + 1)]);
+  return int(wideU[uint(idx)]);
 }
 
 int loadByteV(int idx) {
-  uint w = wideV[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  if (pc.uvInterleaved == 1) return int(wideU[uint(idx + 1)]);
+  if (pc.uvInterleaved == 2) return int(wideU[uint(idx)]);
+  return int(wideV[uint(idx)]);
 }
 
 uint sampleRgbBilinear(int x, int y) {
@@ -79,7 +81,8 @@ uint sampleRgbBilinear(int x, int y) {
   int cy = min(y >> 1, ch - 1);
   int cyRel = cy - pc.uvRowBase;
   int i00 = cyRel * pc.uvStride + cx * pc.uvPixStride;
-  if (yIdx < 0 || yIdx >= pc.yBandLen || cyRel < 0 || i00 < 0 || i00 >= pc.uvBandLen) {
+  int uvMaxIdx = (pc.uvInterleaved != 0) ? (pc.uvBandLen - 1) : pc.uvBandLen;
+  if (yIdx < 0 || yIdx >= pc.yBandLen || cyRel < 0 || i00 < 0 || i00 >= uvMaxIdx) {
     return 0u;
   }
   int nx = ((x & 1) == 0) ? max(0, cx - 1) : min(cw - 1, cx + 1);
@@ -89,14 +92,14 @@ uint sampleRgbBilinear(int x, int y) {
   int u00 = loadByteU(i00);
   int v00 = loadByteV(i00);
   int i10 = cyRel * pc.uvStride + nx * pc.uvPixStride;
-  int u10 = (i10 >= 0 && i10 < pc.uvBandLen) ? loadByteU(i10) : u00;
-  int v10 = (i10 >= 0 && i10 < pc.uvBandLen) ? loadByteV(i10) : v00;
+  int u10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadByteU(i10) : u00;
+  int v10 = (i10 >= 0 && i10 < uvMaxIdx) ? loadByteV(i10) : v00;
   int i01 = nyRel * pc.uvStride + cx * pc.uvPixStride;
-  int u01 = (nyRel >= 0 && i01 >= 0 && i01 < pc.uvBandLen) ? loadByteU(i01) : u00;
-  int v01 = (nyRel >= 0 && i01 >= 0 && i01 < pc.uvBandLen) ? loadByteV(i01) : v00;
+  int u01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadByteU(i01) : u00;
+  int v01 = (nyRel >= 0 && i01 >= 0 && i01 < uvMaxIdx) ? loadByteV(i01) : v00;
   int i11 = nyRel * pc.uvStride + nx * pc.uvPixStride;
-  int u11 = (nyRel >= 0 && i11 >= 0 && i11 < pc.uvBandLen) ? loadByteU(i11) : u01;
-  int v11 = (nyRel >= 0 && i11 >= 0 && i11 < pc.uvBandLen) ? loadByteV(i11) : v01;
+  int u11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadByteU(i11) : u01;
+  int v11 = (nyRel >= 0 && i11 >= 0 && i11 < uvMaxIdx) ? loadByteV(i11) : v01;
 
   int u16 = 9 * u00 + 3 * u10 + 3 * u01 + u11;
   int v16 = 9 * v00 + 3 * v10 + 3 * v01 + v11;

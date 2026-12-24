@@ -467,7 +467,6 @@ internal fun MainActivity.syncVioPointsAndPreScanUi() {
     processor.showVioMemoryPoints = vioPointsOverlayEnabled
     b.overlay.showVioMemoryPoints = vioPointsOverlayEnabled
     processor.preScanVioActive = preScanEffective
-    syncGpuClockLock()
 
     val dp = resources.displayMetrics.density
     if (lastVioPtsUiEnabled != vioPointsOverlayEnabled) {

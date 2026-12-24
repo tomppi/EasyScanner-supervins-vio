@@ -491,6 +491,7 @@ static jboolean feedFrameInternal(
           st->stereo_cancel.store(true, std::memory_order_release);
         }
         st->stereo_pre_saved_g0.release();
+        st->stereo_pre_saved_g1.release();
       }
     };
     if (st->pending_frontend_reset.exchange(false, std::memory_order_acq_rel)) {
@@ -639,6 +640,7 @@ static jboolean feedFrameInternal(
     }
 
     cv::Mat gray0;
+    cv::Mat saved_g1_pre;
     {
       std::lock_guard<std::mutex> slk(st->stereo_mtx);
       if (st->stereo_pre_ts == ts &&
@@ -646,6 +648,9 @@ static jboolean feedFrameInternal(
           st->stereo_pre_saved_g0.rows == g0H &&
           st->stereo_pre_saved_g0.cols == g0W) {
         gray0 = st->stereo_pre_saved_g0;
+        if (!st->stereo_pre_saved_g1.empty()) {
+          saved_g1_pre = st->stereo_pre_saved_g1;
+        }
       }
     }
     std::vector<float> kp(kp_len), desc(desc_len);
@@ -664,7 +669,7 @@ static jboolean feedFrameInternal(
         }
         if (gray0.empty()) {
           gray0.create(g0H, g0W, CV_8UC1);
-          if (st->pre_gray_pool.size() < 8u) st->pre_gray_pool.push_back(gray0);
+          if (st->pre_gray_pool.size() < 16u) st->pre_gray_pool.push_back(gray0);
         }
       }
       env->GetByteArrayRegion(gray0J, 0, g0W * g0H, reinterpret_cast<jbyte *>(gray0.data));
@@ -733,11 +738,14 @@ static jboolean feedFrameInternal(
             }
             if (gray1.empty()) {
               gray1.create(g1H, g1W, CV_8UC1);
-              if (st->pre_gray_pool.size() < 8u) st->pre_gray_pool.push_back(gray1);
+              if (st->pre_gray_pool.size() < 16u) st->pre_gray_pool.push_back(gray1);
             }
           }
           env->GetByteArrayRegion(gray1J, 0, g1W * g1H, reinterpret_cast<jbyte *>(gray1.data));
           if (env->ExceptionCheck()) return JNI_FALSE;
+          if (saved_g1_pre.empty()) {
+            saved_g1_pre = gray1;
+          }
         }
         std::unique_lock<std::mutex> slk(st->stereo_mtx);
         st->stereo_cv.wait(slk, [&] {
@@ -802,6 +810,7 @@ static jboolean feedFrameInternal(
         st->stereo_pre_ts = -1.0;
         st->stereo_pre_has_cam1 = false;
         st->stereo_pre_saved_g0.release();
+        st->stereo_pre_saved_g1.release();
       }
       ~StereoPrepGuard() { await(nullptr, nullptr); }
     } stereoPrepGuard{st, stereo_kicked};
@@ -1012,7 +1021,9 @@ static jboolean feedFrameInternal(
       st->near_kf_snapshot_hint.store(false, std::memory_order_relaxed);
     }
     if (eff_raw_n > 0 &&
-        (near_kf_snapshot || (is_init_now && st->stereo_active && g1FullW > st->pyr_w)) &&
+        (near_kf_snapshot ||
+         (is_init_now && st->stereo_active && st->loop_closer && st->loop_closer->isEnabled() &&
+          g1FullW >= st->pyr_w)) &&
         gray1FullJ != nullptr &&
         g1FullW >= CAM_W && g1FullH >= CAM_H &&
         g1FullW <= 4200 && g1FullH <= 3200 &&
@@ -1023,6 +1034,11 @@ static jboolean feedFrameInternal(
       const int64_t req_len =
           static_cast<int64_t>(g1FullStride) * static_cast<int64_t>(g1FullH - 1) + g1FullW;
       if (full_len >= req_len) {
+        if (!saved_g1_pre.empty() && saved_g1_pre.cols == g1FullW && saved_g1_pre.rows == g1FullH &&
+            saved_g1_pre.type() == CV_8UC1) {
+          // Zero-copy shallow ref (~5 ns) to the exact 1920x1440 gray1 already staged by precompute.
+          job.gray1_full = saved_g1_pre;
+        } else {
         cv::Mat g1_full(g1FullH, g1FullW, CV_8UC1);
         bool copy_ok = false;
         if (g1FullStride == g1FullW) {
@@ -1050,6 +1066,7 @@ static jboolean feedFrameInternal(
         }
         if (copy_ok) {
           job.gray1_full = std::move(g1_full);
+        }
         }
       }
     }

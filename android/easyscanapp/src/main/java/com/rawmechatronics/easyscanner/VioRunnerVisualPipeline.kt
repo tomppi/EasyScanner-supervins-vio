@@ -507,9 +507,6 @@ internal fun VioRunner.detectAndMaskFeatures(
 
     val tMask0 = System.nanoTime()
     val lSnap = laserMaskSnap
-    val lw = lSnap.w
-    val lh = lSnap.h
-    val lpx = lSnap.px
     val fgMask = fgKeepMask
     val fgW = fgKeepW
     val fgH = fgKeepH
@@ -521,17 +518,8 @@ internal fun VioRunner.detectAndMaskFeatures(
         val x = packed[1 + i * 2]
         val yy = packed[2 + i * 2]
         var ok = true
-        if (lpx.isNotEmpty() && lw > 0 && lh > 0) {
-            val sx = 640f / lw
-            val sy = 480f / lh
-            val r2 = 14f * 14f
-            var p = 0
-            while (p + 1 < lpx.size) {
-                val dx = x - lpx[p] * sx
-                val dy = yy - lpx[p + 1] * sy
-                if (dx * dx + dy * dy < r2) { ok = false; break }
-                p += 2
-            }
+        if (lSnap.hasGrid) {
+            if (lSnap.isNear640(x, yy)) ok = false
         } else if (bandOn) {
             val d = bandNx * (x - bandCx) + bandNy * (yy - bandCy)
             if (kotlin.math.abs(d) < bandHw) ok = false

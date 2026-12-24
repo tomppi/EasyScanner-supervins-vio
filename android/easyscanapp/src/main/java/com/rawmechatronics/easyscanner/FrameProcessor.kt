@@ -148,11 +148,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             Thread({
                 runCatching {
                     if (NativeLib.hasSuperVins) {
-                        NativeLib.nativePinCurrentThreadToLittle("es-laser-cnn-npu", 0)
+                        NativeLib.nativePinCurrentThreadToLaserPrime("es-laser-cnn-npu", 2)
                     }
                 }
                 r.run()
-            }, "es-laser-cnn-npu").apply { priority = Thread.MAX_PRIORITY - 1 }
+            }, "es-laser-cnn-npu").apply { priority = Thread.NORM_PRIORITY }
         }
     }
     internal val cnnExecutor by cnnExecutorLazy
@@ -160,7 +160,7 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         Thread({
             runCatching {
                 if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-plane-io", 10)
+                    NativeLib.nativePinCurrentThreadToLaserPrime("es-plane-io", 10)
                 }
             }
             r.run()
@@ -706,11 +706,16 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
     internal val rigCalibUwUPool = arrayOfNulls<ByteArray>(2)
     internal val rigCalibUwVPool = arrayOfNulls<ByteArray>(2)
     internal var rigCalibUwPoolSlot = 0
-    // Dedicated single-slot UW YUV copy owned exclusively by es-proc so 60 Hz uwDrainHandler
-    // ring wraps can never overwrite uwSnap mid-frame (e.g. during 150+ ms ChArUco or tag solves).
+    // Dedicated single-slot UW YUV copy fallback owned exclusively by es-proc (used only if a
+    // candidate frame has no ringSlot or is concurrently being written); normal 60 Hz frames pin
+    // their 8-slot uwYPools slot zero-copy via `uwSlotLock` / `esProcPinnedUwSlot` (-250 MB/s).
     internal val esProcUwYPool = arrayOfNulls<ByteArray>(1)
     internal val esProcUwUPool = arrayOfNulls<ByteArray>(1)
     internal val esProcUwVPool = arrayOfNulls<ByteArray>(1)
+    internal val uwSlotLock = Any()
+    internal var esProcPinnedUwSlot = -1
+    internal var uwWritingSlot = -1
+    internal var lastVioMemOverlayNs = 0L
     internal var lastStereoDepthSubmitNs = 0L
 
     internal fun cloneUwIntoPool(
@@ -872,11 +877,17 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         } catch (_: IllegalStateException) {
             null
         } ?: return@OnImageAvailableListener
+        var slot = -1
         try {
             uwDeliveredFrames++
             val p = img.planes
-            val slot = uwPoolSlot
-            uwPoolSlot = (slot + 1) and 7
+            slot = synchronized(uwSlotLock) {
+                var s = uwPoolSlot
+                if (s == esProcPinnedUwSlot) s = (s + 1) and 7
+                uwPoolSlot = (s + 1) and 7
+                uwWritingSlot = s
+                s
+            }
             val yDup = p[0].buffer.duplicate().also { it.rewind() }
             val yLen = yDup.remaining()
             var yBuf = uwYPools[slot]
@@ -919,7 +930,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 v = vBuf,
                 uvStride = p[1].rowStride,
                 uvPixelStride = p[1].pixelStride,
+                ringSlot = slot,
             )
+            synchronized(uwSlotLock) {
+                if (uwWritingSlot == slot) uwWritingSlot = -1
+            }
             recordUwFrame(snap)
             uwPreviewHook?.invoke(snap)
             if (vr != null && vr.tracking) {
@@ -983,6 +998,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         } catch (t: Throwable) {
             Log.w(TAG, "UW frame receive failed", t)
         } finally {
+            if (slot >= 0) {
+                synchronized(uwSlotLock) {
+                    if (uwWritingSlot == slot) uwWritingSlot = -1
+                }
+            }
             img.close()
         }
     }
@@ -1034,12 +1054,11 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
         }
         handler.post {
             try {
-                // Pin es-proc (and the 3 Rayon laser workers it spawns) to the 4-core BIG cluster
-                // (e.g. Fold5 cpu3..6 @ 2.80 GHz) so all 3 Rayon workers run in true parallel with
-                // zero 4-on-1 thrashing, leaving PRIME (cpu7 @ 3.36 GHz) exclusively for vio-vis
-                // and LITTLE (cpu0..2) for Ceres / loop / IMU / drains.
+                // Pin es-proc (and all laser helper threads) exclusively to PRIME (e.g. Fold5 cpu7
+                // Cortex-X3 @ 3.36 GHz) at nice -6 so all 4 BIG cores (cpu3..6) belong 100% to VIO
+                // (`vio-vis`, `vio-stereo`, `vio-st-match`, `vio-backend`, `vio-schur-0`).
                 if (NativeLib.hasSuperVins) {
-                    runCatching { NativeLib.nativePinCurrentThreadToBig("es-proc") }
+                    runCatching { NativeLib.nativePinCurrentThreadToLaserPrime("es-proc", -6) }
                 }
                 handle = NativeLib.nativeCreate(filesDir)
                 if (handle != 0L) {
@@ -1358,8 +1377,20 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 (!laserSuppressed && stereoLaserEnabled && rig != null && !skipUwForRefit) ||
                 (stereoDepthEnabled && sdeEarly != null && sdeEarly.enabled && rig != null) ||
                 wideVioPausedByBoxLaser
+            // Zero-copy pin of the 8-slot UW ring buffer slot for the duration of this es-proc frame
+            // (uwImageListener skips `esProcPinnedUwSlot`, eliminating a 4.15 MB memcpy every laser frame!).
             val uwSnap = if (needEsProcUwPixels && uwCandidate != null) {
-                cloneUwIntoPool(uwCandidate, esProcUwYPool, esProcUwUPool, esProcUwVPool, 0)
+                val pinnedDirect = synchronized(uwSlotLock) {
+                    val rs = uwCandidate.ringSlot
+                    if (rs in 0..7 && rs != uwWritingSlot && uwYPools[rs] === uwCandidate.y) {
+                        esProcPinnedUwSlot = rs
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (pinnedDirect) uwCandidate
+                else cloneUwIntoPool(uwCandidate, esProcUwYPool, esProcUwUPool, esProcUwVPool, 0)
             } else null
             val frameFocusD = actualFocusDioptersProvider?.invoke(img.timestamp)?.toDouble() ?: Double.NaN
             val frameFc = focusIntrinsicsModel.correctionAt(frameFocusD, img.width, img.height)
@@ -2031,21 +2062,25 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
                 vioSurfaceCalibrator.clearOverlay()
             }
             // Project ALL active & memorized PersistentVioMap 3D landmarks onto the live preview
-            // at 60 Hz (works both during pre-scan VIO passes and while actively scanning!).
+            // paced to ~15 Hz (imperceptible vs 60 Hz for HUD dots, saves JNI + projection work on es-proc).
             if (showVioMemoryPoints && !showPlaneRefitMarks &&
                 liveFx.isFinite() && liveFx > 10.0 && liveFy.isFinite() && liveFy > 10.0
             ) {
-                refreshArDist()
-                val wideCamMem = StereoLaserTriangulator.CameraModel(
-                    img.width, img.height, liveFx, liveFy, liveCx, liveCy, arDist,
-                )
-                vioMemoryOverlay.updateFromVio(
-                    vio = vr,
-                    poseWorldToCam = vioOnlyRigidForStereo,
-                    wideCam = wideCamMem,
-                    roiActive = (vr?.object3DGateActive == true) || (vr?.activeUserTrackRoi640 != null),
-                    preScanActive = preScanVioActive && !recordingActive,
-                )
+                val nowMemNs = System.nanoTime()
+                if (vioMemoryOverlay.latest == null || (nowMemNs - lastVioMemOverlayNs) >= 66_000_000L) {
+                    lastVioMemOverlayNs = nowMemNs
+                    refreshArDist()
+                    val wideCamMem = StereoLaserTriangulator.CameraModel(
+                        img.width, img.height, liveFx, liveFy, liveCx, liveCy, arDist,
+                    )
+                    vioMemoryOverlay.updateFromVio(
+                        vio = vr,
+                        poseWorldToCam = vioOnlyRigidForStereo,
+                        wideCam = wideCamMem,
+                        roiActive = (vr?.object3DGateActive == true) || (vr?.activeUserTrackRoi640 != null),
+                        preScanActive = preScanVioActive && !recordingActive,
+                    )
+                }
             } else if (vioMemoryOverlay.latest != null) {
                 vioMemoryOverlay.clear()
             }
@@ -2527,6 +2562,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             Log.e(TAG, "frame failed", e)
             report(e.message ?: "frame failed")
         } finally {
+            synchronized(uwSlotLock) {
+                esProcPinnedUwSlot = -1
+            }
             // CRITICAL: Always wait for any in-flight Hexagon HTP NPU read on `img.planes` before `img.close()`.
             val pendingCnn = cnnFuture
             if (pendingCnn != null) {

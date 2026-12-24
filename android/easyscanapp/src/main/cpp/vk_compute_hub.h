@@ -212,6 +212,8 @@ class VkComputeHub {
     int shDist = 13;
     int shOuter = 22;
     int mode = 1;
+    // 0 = separate U/V buffers; 1 = NV12 interleaved [U,V] in buf_wide_u; 2 = NV21 interleaved [V,U] in buf_wide_u.
+    int uvInterleaved = 0;
   };
 
   struct CachedWideYuvBand {
@@ -254,6 +256,28 @@ class VkComputeHub {
       int needYRowLo,
       int needYRowHi,
       CachedWideYuvBand& out_band);
+
+  struct alignas(16) VoxelHashSlot {
+    uint32_t key_lo = 0xFFFFFFFFu;
+    uint32_t key_hi = 0xFFFFFFFFu;
+    int32_t out_idx = -1;
+    uint32_t pad = 0u;
+  };
+  static_assert(sizeof(VoxelHashSlot) == 16, "VoxelHashSlot must match GLSL uvec4");
+
+  /// Vulkan 1.3 GPU post-scan laser exporter normal estimator:
+  /// Pass 1: 27/125-neighbor camera-oriented PCA (single-pass local-origin covariance + 3x3 Jacobi)
+  /// Pass 2: 26-neighbor bilateral crease-preserving normal smoothing in one command buffer.
+  bool estimateVoxelCameraNormalsGpu(
+      size_t hash_capacity,
+      const std::function<void(VoxelHashSlot* dst)>& fill_hash_slots,
+      const int32_t* vox_coords3,
+      const float* out_xyz_m,
+      const float* out_cam_m,
+      const float* out_weights,
+      int count,
+      float vox_m,
+      std::vector<float>& out_normals);
 
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
   /// Fused Vulkan 1.1 GPU stereo undistort+rectify + multi-level Gaussian pyramid for cam0 and cam1
@@ -387,6 +411,19 @@ inline bool VkComputeHub::alignZnccBatch(
     const std::vector<FullImageView>& /*images*/,
     const std::vector<ZnccJob>& /*jobs*/,
     std::vector<ZnccResult>& /*out_results*/) {
+  return false;
+}
+
+inline bool VkComputeHub::estimateVoxelCameraNormalsGpu(
+    size_t /*hash_capacity*/,
+    const std::function<void(VoxelHashSlot*)>& /*fill_hash_slots*/,
+    const int32_t* /*vox_coords3*/,
+    const float* /*out_xyz_m*/,
+    const float* /*out_cam_m*/,
+    const float* /*out_weights*/,
+    int /*count*/,
+    float /*vox_m*/,
+    std::vector<float>& /*out_normals*/) {
   return false;
 }
 

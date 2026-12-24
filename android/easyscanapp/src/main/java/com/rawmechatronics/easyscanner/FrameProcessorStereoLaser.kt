@@ -1215,37 +1215,52 @@ internal fun FrameProcessor.projectLaserCamToUwPixels(
     val p2 = g.dist.getOrElse(3) { 0.0 }
     val k3 = g.dist.getOrElse(4) { 0.0 }
     val hasDist = k1 != 0.0 || k2 != 0.0 || p1 != 0.0 || p2 != 0.0 || k3 != 0.0
-    val out = FloatArray(count * 2)
+    val step = if (count > 360) 2 else 1
+    val out = FloatArray(((count + step - 1) / step) * 2)
     var w = 0
-    for (i in 0 until count) {
+    var i = 0
+    while (i < count) {
         val x = camMm[i * 3].toDouble()
         val y = camMm[i * 3 + 1].toDouble()
         val z = camMm[i * 3 + 2].toDouble()
         val uz = t[8] * x + t[9] * y + t[10] * z + tz
-        if (!uz.isFinite() || uz <= 20.0) continue
-        val ux = t[0] * x + t[1] * y + t[2] * z + tx
-        val uy = t[4] * x + t[5] * y + t[6] * z + ty
-        val xn = ux / uz
-        val yn = uy / uz
-        val xd: Double
-        val yd: Double
-        if (hasDist) {
-            val r2 = xn * xn + yn * yn
-            if (r2 > 9.0) continue
-            val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
-            if (!radial.isFinite() || radial <= 0.1) continue
-            xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
-            yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
-        } else {
-            xd = xn
-            yd = yn
+        if (uz.isFinite() && uz > 20.0) {
+            val ux = t[0] * x + t[1] * y + t[2] * z + tx
+            val uy = t[4] * x + t[5] * y + t[6] * z + ty
+            val xn = ux / uz
+            val yn = uy / uz
+            val xd: Double
+            val yd: Double
+            var distOk = true
+            if (hasDist) {
+                val r2 = xn * xn + yn * yn
+                if (r2 > 9.0) {
+                    distOk = false
+                    xd = 0.0; yd = 0.0
+                } else {
+                    val radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                    if (!radial.isFinite() || radial <= 0.1) {
+                        distOk = false
+                        xd = 0.0; yd = 0.0
+                    } else {
+                        xd = xn * radial + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                        yd = yn * radial + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+                    }
+                }
+            } else {
+                xd = xn
+                yd = yn
+            }
+            if (distOk) {
+                val u = fx * xd + cx
+                val v = fy * yd + cy
+                if (u.isFinite() && v.isFinite() && u >= 0.0 && u < uwW && v >= 0.0 && v < uwH) {
+                    out[w++] = u.toFloat()
+                    out[w++] = v.toFloat()
+                }
+            }
         }
-        val u = fx * xd + cx
-        val v = fy * yd + cy
-        if (u.isFinite() && v.isFinite() && u >= 0.0 && u < uwW && v >= 0.0 && v < uwH) {
-            out[w++] = u.toFloat()
-            out[w++] = v.toFloat()
-        }
+        i += step
     }
     return if (w == out.size) out else out.copyOf(w)
 }

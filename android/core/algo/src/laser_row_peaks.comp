@@ -1,4 +1,6 @@
 #version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // Bit-exact Vulkan Compute Pass 1b (Row-Axis Peak Extraction) for EasyScanner `laser.rs`.
 // 1 thread per row (`local_size_x = 64`), ZERO per-thread private array DRAM spills:
@@ -46,7 +48,7 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
-layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
 layout(std430, set = 0, binding = 2) readonly buffer RoiBuf { uvec2 roi_spans[]; };
 layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
@@ -55,8 +57,7 @@ layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
 
 uint load_y(uint ry, uint x) {
-    uint word = y_u32[ry * pc.y_stride_u32 + (x >> 2)];
-    return (word >> ((x & 3u) << 3)) & 0xFFu;
+    return uint(y_u8[ry * (pc.y_stride_u32 << 2) + x]);
 }
 
 uint load_resp(uint ry, uint x) {
@@ -283,11 +284,12 @@ void main() {
 
         // 1. O(N) single-pass saturated white-hot core restoration within laser-hue halo (8 scalar GPRs).
         //    Exact early skip when no pixel in `[scan_a..scan_b)` has luma `y >= 215` (precomputed in Pass 1).
-        if (cand_v >= pc.halo_min && row_y215_mask != 0u) {
+        if (cand_v >= pc.halo_min && row_y215_mask != 0u && dirty_hi > dirty_lo + 2u) {
             uint max_core = pc.halo_r * 2u;
             uint rad = max_core + pc.win;
-            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, sx0);
-            uint scan_b = min(cand_x + rad + 1u, sx1);
+            uint scan_a = max((cand_x > rad) ? (cand_x - rad) : 0u, max(sx0, dirty_lo));
+            uint scan_b = min(cand_x + rad + 1u, min(sx1, dirty_hi));
+            if (scan_b > scan_a + 2u) {
             uint sb0 = scan_a >> bucket_shift;
             uint sb1 = (scan_b - 1u) >> bucket_shift;
             uint dsb = sb1 - sb0;
@@ -297,13 +299,39 @@ void main() {
             uint fm4 = 0u, fm5 = 0u, fm6 = 0u, fm7 = 0u;
             bool has_halo = false;
             uint last_halo = 0u;
-            for (uint x = scan_a; x < scan_b; ++x) {
+            uint x = scan_a;
+            while (x < scan_b) {
+                if (has_halo && x > last_halo + max_core + 1u) {
+                    has_halo = false;
+                }
+                if (!has_halo) {
+                    uint wi = x >> 1;
+                    uint rw = resp_u32[row_off + wi];
+                    if (rw == 0u) {
+                        x = (wi + 1u) << 1;
+                        continue;
+                    }
+                    uint rv0 = (rw >> ((x & 1u) << 4)) & 0xFFFFu;
+                    if (rv0 < pc.halo_min) {
+                        x++;
+                        continue;
+                    }
+                    if (rv0 < 17920u && load_y(ry, x) >= 245u) {
+                        x++;
+                        continue;
+                    }
+                    has_halo = true;
+                    last_halo = x;
+                    x++;
+                    continue;
+                }
                 uint rv = load_resp(ry, x);
                 if (rv >= pc.halo_min) {
                     if (rv < 17920u && load_y(ry, x) >= 245u) {
+                        x++;
                         continue;
                     }
-                    if (has_halo && x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
+                    if (x > last_halo + 1u && (x - last_halo) <= (max_core + 1u)) {
                         for (uint fx = last_halo + 1u; fx < x; ++fx) {
                             uint yv = load_y(ry, fx);
                             if (yv < 215u || load_resp(ry, fx) >= (yv << 8)) {
@@ -329,9 +357,10 @@ void main() {
                     }
                     has_halo = true;
                     last_halo = x;
-                } else if (has_halo && rv < pc.low_peak_val && load_y(ry, x) < 165u) {
+                } else if (rv < pc.low_peak_val && load_y(ry, x) < 165u) {
                     has_halo = false;
                 }
+                x++;
             }
             if ((fm0 | fm1 | fm2 | fm3 | fm4 | fm5 | fm6 | fm7) != 0u) {
                 meta_changed = true;
@@ -343,6 +372,7 @@ void main() {
                 if (fm5 != 0u) apply_sat_mask_word(ry, fm5, scan_a + 160u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
                 if (fm6 != 0u) apply_sat_mask_word(ry, fm6, scan_a + 192u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
                 if (fm7 != 0u) apply_sat_mask_word(ry, fm7, scan_a + 224u, bucket_shift, sub_pk_base, active_buckets, dirty_lo, dirty_hi, cand_v, cand_x, best);
+            }
             }
             }
         }

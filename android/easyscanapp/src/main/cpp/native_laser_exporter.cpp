@@ -22,6 +22,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "cpu_topology.h"
+#include "vk_compute_hub.h"
 
 #define LEXP_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "NativeLaserExp", __VA_ARGS__)
 #define LEXP_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "NativeLaserExp", __VA_ARGS__)
@@ -2369,7 +2370,7 @@ bool writeHeightColoredSplatMmCpp(
     return writer.finish();
 }
 
-// Fast flat-hash 27/125-neighbor camera-oriented PCA normal estimator + 1-pass bilateral smooth.
+// Vulkan 1.3 GPU 27/125-neighbor camera-oriented PCA normal estimator + 26-neighbor bilateral smooth.
 void estimateVoxelCameraNormals(
     const FlatExportVoxelMap& voxMap,
     const std::vector<int32_t>& voxCoords3,
@@ -2383,6 +2384,35 @@ void estimateVoxelCameraNormals(
     outNormals.assign(static_cast<size_t>(n) * 3, 0.0f);
     if (n <= 0) return;
 
+#if defined(__ANDROID__)
+    auto fillHashSlots = [&](supervins::VkComputeHub::VoxelHashSlot* dst) {
+        const size_t cap = voxMap.capacity();
+        const ExportVoxelSlot* src = voxMap.data();
+        for (size_t s = 0; s < cap; ++s) {
+            const uint64_t key = src[s].key;
+            dst[s].key_lo = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+            dst[s].key_hi = static_cast<uint32_t>(key >> 32u);
+            dst[s].out_idx = src[s].outIdx;
+            dst[s].pad = 0u;
+        }
+    };
+    const bool ok = supervins::VkComputeHub::instance().estimateVoxelCameraNormalsGpu(
+        voxMap.capacity(),
+        fillHashSlots,
+        voxCoords3.data(),
+        outXyzM.data(),
+        outCamM.data(),
+        outWeights.data(),
+        n,
+        voxM,
+        outNormals
+    );
+    if (!ok) {
+        LEXP_LOGE("estimateVoxelCameraNormals FAILED on Vulkan 1.3 GPU (n=%d hashCap=%zu) — CPU fallback disabled!",
+                  n, voxMap.capacity());
+    }
+    return;
+#else
     const float sigma2 = std::max(1e-8f, (2.2f * voxM) * (2.2f * voxM));
     const float invTwoSigma2 = 0.5f / sigma2;
 
@@ -2535,6 +2565,7 @@ void estimateVoxelCameraNormals(
         smoothed[i * 3 + 2] = sz;
     }
     outNormals.swap(smoothed);
+#endif
 }
 
 // Sign-extend 21-bit unsigned field back to signed int32_t.

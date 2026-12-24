@@ -1,4 +1,7 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 
 // Bit-exact Vulkan Compute Pass 1a for EasyScanner `laser.rs`:
 //   - Tiled shared-memory chroma pre-pass (512 px / 256 chroma cols per tile):
@@ -57,9 +60,9 @@ layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
 // Tile chroma cache: 256 chroma columns + 1 left halo + 1 right halo = 258 entries.
 // Packed per chroma sample: bits [0..10] = u4 (0..1020), [11..21] = v4 (0..1020), [24..31] = cand (0..255).
 shared uint s_chroma[258];
-shared uint s_dirty_lo[128];
-shared uint s_dirty_hi[128];
-shared uint s_best_packed[128];
+shared uint s_dirty_lo[16];
+shared uint s_dirty_hi[16];
+shared uint s_best_packed[16];
 shared uint s_hist[256];
 shared uint s_sub_pk[32];
 shared uint s_y215_mask;
@@ -267,30 +270,41 @@ void main() {
         barrier();
 
         uint wi = tile_w0 + tid;
-        if (wi < word_hi) {
+        uint lane_y215_bm = 0u;
+        bool in_tile = (wi < word_hi);
+        uint pk_l = 0u, pk_0 = 0u, pk_1 = 0u, pk_r = 0u;
+        uint packed0 = 0u;
+        uint packed1 = 0u;
+        uint xbase = wi << 2;
+        uint yword = 0u;
+        bool cand_active = false;
+        if (in_tile) {
             // In s_chroma: index (2*tid + 1) corresponds to chroma col (base_cx + 2*tid) clamped to cw-1.
             uint s_idx = (tid << 1) + 1u;
-            uint pk_l = s_chroma[s_idx - 1u];
-            uint pk_0 = s_chroma[s_idx];
-            uint pk_1 = s_chroma[s_idx + 1u];
-            uint pk_r = s_chroma[s_idx + 2u];
+            pk_l = s_chroma[s_idx - 1u];
+            pk_0 = s_chroma[s_idx];
+            pk_1 = s_chroma[s_idx + 1u];
+            pk_r = s_chroma[s_idx + 2u];
 
-            uint packed0 = 0u;
-            uint packed1 = 0u;
-            uint xbase = wi << 2;
-            uint yword = y_u32[y_row_base + wi];
+            yword = y_u32[y_row_base + wi];
             uint y_hi = yword & ((yword & 0x7F7F7F7Fu) + 0x29292929u) & 0x80808080u;
             if (y_hi != 0u) {
                 if (((y_hi & 0x00000080u) != 0u && xbase >= sx0 && xbase < sx1)
                  || ((y_hi & 0x00008000u) != 0u && xbase + 1u >= sx0 && xbase + 1u < sx1)
                  || ((y_hi & 0x00800000u) != 0u && xbase + 2u >= sx0 && xbase + 2u < sx1)
                  || ((y_hi & 0x80000000u) != 0u && xbase + 3u >= sx0 && xbase + 3u < sx1)) {
-                    uint bm = (1u << (xbase >> bucket_shift))
-                            | (1u << (min(xbase + 3u, pc.w - 1u) >> bucket_shift));
-                    atomicOr(s_y215_mask, bm);
+                    lane_y215_bm = (1u << (xbase >> bucket_shift))
+                                 | (1u << (min(xbase + 3u, pc.w - 1u) >> bucket_shift));
                 }
             }
-            if ((((pk_0 | pk_1 | pk_l | pk_r) >> 24) != 0u) || (xbase + 3u >= two_cw)) {
+            cand_active = ((((pk_0 | pk_1 | pk_l | pk_r) >> 24) != 0u) || (xbase + 3u >= two_cw));
+        }
+        uint sg_y215 = subgroupOr(lane_y215_bm);
+        if (sg_y215 != 0u && subgroupElect()) {
+            atomicOr(s_y215_mask, sg_y215);
+        }
+        if (subgroupAny(cand_active)) {
+            if (cand_active) {
 
                 // Pixel 0 (even)
                 uint x0 = xbase;
@@ -392,7 +406,8 @@ void main() {
                     }
                 }
             }
-
+        }
+        if (in_tile) {
             uint rwi = wi << 1;
             resp_u32[resp_row_base + rwi] = packed0;
             if (rwi + 1u < pc.resp_stride_u32) {
@@ -402,31 +417,38 @@ void main() {
         barrier();
     }
 
-    s_dirty_lo[tid] = t_dirty_lo;
-    s_dirty_hi[tid] = t_dirty_hi;
-    s_best_packed[tid] = t_best_packed;
+    // Vulkan 1.3 hardware subgroup reduction (replaces 7 tree-reduction barriers with 1!).
+    uint sg_lo = subgroupMin(t_dirty_lo);
+    uint sg_hi = subgroupMax(t_dirty_hi);
+    uint sg_best = subgroupMax(t_best_packed);
+    if (subgroupElect()) {
+        s_dirty_lo[gl_SubgroupID] = sg_lo;
+        s_dirty_hi[gl_SubgroupID] = sg_hi;
+        s_best_packed[gl_SubgroupID] = sg_best;
+    }
     barrier();
 
-    for (uint stride = 64u; stride > 0u; stride >>= 1) {
-        if (tid < stride) {
-            s_dirty_lo[tid] = min(s_dirty_lo[tid], s_dirty_lo[tid + stride]);
-            s_dirty_hi[tid] = max(s_dirty_hi[tid], s_dirty_hi[tid + stride]);
-            s_best_packed[tid] = max(s_best_packed[tid], s_best_packed[tid + stride]);
-        }
-        barrier();
-    }
-
-    uint row_best = s_best_packed[0];
     if (tid == 0u) {
-        uint bv = row_best >> 16;
-        uint bx = (bv > 0u) ? (0xFFFFu - (row_best & 0xFFFFu)) : 0u;
+        uint row_lo = s_dirty_lo[0];
+        uint row_hi = s_dirty_hi[0];
+        uint row_best_acc = s_best_packed[0];
+        for (uint sg = 1u; sg < gl_NumSubgroups; ++sg) {
+            row_lo = min(row_lo, s_dirty_lo[sg]);
+            row_hi = max(row_hi, s_dirty_hi[sg]);
+            row_best_acc = max(row_best_acc, s_best_packed[sg]);
+        }
+        s_best_packed[0] = row_best_acc;
+        uint bv = row_best_acc >> 16;
+        uint bx = (bv > 0u) ? (0xFFFFu - (row_best_acc & 0xFFFFu)) : 0u;
         uint mbase = ry * 4u;
-        row_meta_u32[mbase + 0u] = s_dirty_lo[0];
-        row_meta_u32[mbase + 1u] = s_dirty_hi[0];
+        row_meta_u32[mbase + 0u] = row_lo;
+        row_meta_u32[mbase + 1u] = row_hi;
         row_meta_u32[mbase + 2u] = bv;
         row_meta_u32[mbase + 3u] = bx;
     }
+    barrier();
 
+    uint row_best = s_best_packed[0];
     if (row_best != 0u) {
         if (tid < 32u) {
             row_meta_u32[pc.rows * 4u + tid * pc.rows + ry] = s_sub_pk[tid];

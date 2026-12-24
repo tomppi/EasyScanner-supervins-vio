@@ -57,6 +57,7 @@ object StereoLaserTriangulator {
         val v: ByteArray,
         val uvStride: Int,
         val uvPixelStride: Int,
+        val ringSlot: Int = -1,
     )
 
     data class Result(

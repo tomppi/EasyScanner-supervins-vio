@@ -411,6 +411,7 @@ struct VioState {
   cv::Mat stereo_in0;
   cv::Mat stereo_in1;
   cv::Mat stereo_pre_saved_g0;
+  cv::Mat stereo_pre_saved_g1;
   std::vector<cv::Mat> pre_gray_pool;
   std::vector<cv::Mat> cam0_pyr;
   std::vector<cv::Mat> stereo_pyr0;

@@ -1,4 +1,8 @@
 #version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // Bit-exact Vulkan Compute Pass 2c (Column-Axis Top-6 Peak Extraction) for `laser.rs`.
 // ZERO per-thread private array DRAM spills (down from 1,472 B/thread!):
@@ -46,23 +50,19 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
-layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint y_u32[]; };
+layout(std430, set = 0, binding = 0) readonly buffer YBuf { uint8_t y_u8[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UvBuf { uint uv_u32[]; };
-layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
 layout(std430, set = 0, binding = 7) buffer PeaksBuf { uint peaks_u32[]; };
 
 uint load_y_full(uint yy, uint x) {
-    uint ry = yy - pc.y0;
-    uint word = y_u32[ry * pc.y_stride_u32 + (x >> 2)];
-    return (word >> ((x & 3u) << 3)) & 0xFFu;
+    return uint(y_u8[(yy - pc.y0) * (pc.y_stride_u32 << 2) + x]);
 }
 
 uint load_resp_base(uint yy, uint x) {
-    uint ry = yy - pc.y0;
-    uint word = resp_u32[ry * pc.resp_stride_u32 + (x >> 1)];
-    return (word >> ((x & 1u) << 4)) & 0xFFFFu;
+    return uint(resp_u16[(yy - pc.y0) * (pc.resp_stride_u32 << 1) + x]);
 }
 
 uvec2 load_uv(uint rcy, uint cx) {

@@ -641,7 +641,6 @@ internal fun MainActivity.syncSplatCameraMode() {
     processor.showPlaneRefitMarks = showRefitMarks
     b.overlay.showPlaneRefitMarks = showRefitMarks
     vio?.setCalibrationRaCoActive(showRefitMarks)
-    syncGpuClockLock()
     b.overlay.showLaserAfCrosshair = !suppressLaser &&
         !(isLiveMeshReady && liveMesh.active) &&
         st.focusMode == AppSettings.FocusMode.LIVE_LASER_AF

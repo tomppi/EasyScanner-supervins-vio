@@ -1,12 +1,18 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
-// GPU Phase-1 Epipolar 1D Ridge Profile & Prominence Peak Scan for Ultrawide Laser Reflection Gate.
+// Vulkan 1.3 GPU Phase-1 Epipolar 1D Ridge Profile & Prominence Peak Scan for Ultrawide Laser Gate.
 // Bit-for-bit faithful port of `nativeUwPlaneGatePhase2AndPrune` Phase 1 (native_live_pipeline_jni.cpp).
 //
-// Dispatch: vkCmdDispatch(cmd, rawCount, 1, 1) — one 64-thread workgroup per Wide laser ray
-// (matching Adreno 740 native subgroup size sg=64). All 64 threads sample the 1D epipolar
-// profile in parallel into 1 KB of workgroup shared memory; thread 0 runs the compact <=81-sample
-// prominence peak extraction and writes up to 4 peaks sorted by |s|.
+// Vulkan 1.3 Adreno 740 Wave64 optimizations (PrivateVars=0 FuncVars=0):
+//   - Native 8-bit SSBO loads (`uint8_t uwY/uwU/uwV`) via StorageBuffer8BitAccess.
+//   - Zero private stack spill: thread-0 candidate/band-peak arrays live in on-chip `shared` memory
+//     instead of 51.7 KB/workgroup DRAM private memory spill across 64 lanes.
+//   - Hardware `subgroupMax` / `subgroupOr` reductions (zero shared atomics; avoids Adreno qglc
+//     bugs with `subgroupMemoryBarrierShared` and `subgroupBroadcastFirst`).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -44,9 +50,9 @@ struct GpuUwRayResult {
   vec4 pkV;
 };
 
-layout(std430, set = 0, binding = 0) readonly buffer UwYBuf { uint uwY[]; };
-layout(std430, set = 0, binding = 1) readonly buffer UwUBuf { uint uwU[]; };
-layout(std430, set = 0, binding = 2) readonly buffer UwVBuf { uint uwV[]; };
+layout(std430, set = 0, binding = 0) readonly buffer UwYBuf { uint8_t uwY[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UwUBuf { uint8_t uwU[]; };
+layout(std430, set = 0, binding = 2) readonly buffer UwVBuf { uint8_t uwV[]; };
 layout(std430, set = 0, binding = 3) readonly buffer RayJobsBuf { GpuUwRayJob jobs[]; };
 layout(std430, set = 0, binding = 4) writeonly buffer RayResBuf { GpuUwRayResult results[]; };
 
@@ -78,22 +84,27 @@ layout(push_constant) uniform Push {
 shared uint s_pack[84];  // yv | (chroma << 8) | (score << 16)
 shared float s_en[84];
 shared float s_enSm[84];
-shared uint s_maxSc;
+shared uint s_sgMax[8];
 shared uint s_hasClose;
+// Thread-0-only scratch in on-chip shared memory (eliminates 51.7 KB/wave DRAM private spill!).
+shared int s_bandPkK[81];
+shared float s_bandPkE[81];
+shared float s_candS[8];
+shared float s_candU[8];
+shared float s_candV[8];
+shared int s_candSc[8];
+shared uint s_candPar[8];
 
 int loadByteY(int idx) {
-  uint w = uwY[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  return int(uwY[uint(idx)]);
 }
 
 int loadByteU(int idx) {
-  uint w = uwU[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  return int(uwU[uint(idx)]);
 }
 
 int loadByteV(int idx) {
-  uint w = uwV[uint(idx) >> 2u];
-  return int((w >> ((uint(idx) & 3u) << 3u)) & 0xFFu);
+  return int(uwV[uint(idx)]);
 }
 
 // Returns packed (yv | (chroma << 8) | (score << 16)), bit-for-bit identical to sampleUwPlaneLaserFast.
@@ -205,31 +216,16 @@ void main() {
   bool wideParallelToEpi = (job.flags & 2u) != 0u;
   float invSmWsum = 1.0 / float((pc.smR + 1) * (pc.smR + 1));
 
-  int perpOrder[5];
-  perpOrder[0] = 0;
-  perpOrder[1] = -pc.perpStep1;
-  perpOrder[2] = pc.perpStep1;
-  perpOrder[3] = -2 * pc.perpStep1;
-  perpOrder[4] = 2 * pc.perpStep1;
-
-  // Candidate storage owned by thread 0 across perpendicular offsets.
+  // Candidate count owned by thread 0 (candidate arrays live in on-chip shared memory).
   int foundN = 0;
-  float candS[8];
-  float candU[8];
-  float candV[8];
-  int candSc[8];
-  bool candPar[8];
 
   for (int pIdx = 0; pIdx < 5; ++pIdx) {
-    int po = perpOrder[pIdx];
+    int po = (pIdx == 0) ? 0
+           : ((pIdx == 1) ? -pc.perpStep1
+           : ((pIdx == 2) ? pc.perpStep1
+           : ((pIdx == 3) ? (-2 * pc.perpStep1) : (2 * pc.perpStep1))));
     float bu = uMid + px * float(po);
     float bv = vMid + py * float(po);
-
-    if (tid == 0u) {
-      s_maxSc = 0u;
-      s_hasClose = 0u;
-    }
-    barrier();
 
     uint localMax = 0u;
     for (int k = int(tid); k < profLen; k += 64) {
@@ -241,12 +237,21 @@ void main() {
       uint sc = (packed >> 16u) & 0xFFu;
       if (sc > localMax) localMax = sc;
     }
-    if (localMax > 0u) {
-      atomicMax(s_maxSc, localMax);
+
+    uint maxSc = subgroupMax(localMax);
+    if (gl_NumSubgroups > 1u) {
+      if (subgroupElect()) {
+        s_sgMax[gl_SubgroupID] = maxSc;
+      }
+      barrier();
+      maxSc = 0u;
+      for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+        maxSc = max(maxSc, s_sgMax[sg]);
+      }
     }
     barrier();
 
-    if (int(s_maxSc) < MIN_UW_GATE_SCORE) {
+    if (int(maxSc) < MIN_UW_GATE_SCORE) {
       continue;
     }
 
@@ -283,10 +288,8 @@ void main() {
     barrier();
 
     // Thread 0 executes the compact <=81-sample band-peak extraction + early exit check.
+    uint hasCloseLocal = 0u;
     if (tid == 0u) {
-      int bandPkK[81];
-      float bandPkE[81];
-
       int b0 = 0;
       while (b0 < profLen) {
         if (unpackSc(s_pack[b0]) < MIN_UW_GATE_SCORE) {
@@ -307,22 +310,22 @@ void main() {
           float er = (k < b1) ? s_enSm[k + 1] : 0.0;
           if (ek >= el && ek >= er && (ek > el || ek > er || k == b0)) {
             if (bpN > 0) {
-              int prevK = bandPkK[bpN - 1];
-              float prevE = bandPkE[bpN - 1];
+              int prevK = s_bandPkK[bpN - 1];
+              float prevE = s_bandPkE[bpN - 1];
               float minVal = 1e30;
               for (int j = prevK; j <= k; ++j) {
                 if (s_enSm[j] < minVal) minVal = s_enSm[j];
               }
               if (minVal > 0.65 * min(prevE, ek)) {
                 if (ek > prevE) {
-                  bandPkK[bpN - 1] = k;
-                  bandPkE[bpN - 1] = ek;
+                  s_bandPkK[bpN - 1] = k;
+                  s_bandPkE[bpN - 1] = ek;
                 }
                 continue;
               }
             }
-            bandPkK[bpN] = k;
-            bandPkE[bpN] = ek;
+            s_bandPkK[bpN] = k;
+            s_bandPkE[bpN] = ek;
             bpN++;
           }
         }
@@ -331,17 +334,17 @@ void main() {
           for (int k = b0; k <= b1; ++k) {
             if (s_enSm[k] > s_enSm[bestK]) bestK = k;
           }
-          bandPkK[0] = bestK;
-          bandPkE[0] = s_enSm[bestK];
+          s_bandPkK[0] = bestK;
+          s_bandPkE[0] = s_enSm[bestK];
           bpN = 1;
         }
 
         for (int pi = 0; pi < bpN; ++pi) {
-          int pkK = bandPkK[pi];
-          float pkE = bandPkE[pi];
+          int pkK = s_bandPkK[pi];
+          float pkE = s_bandPkE[pi];
           int leftBound = b0;
           if (pi > 0) {
-            int vk = bandPkK[pi - 1];
+            int vk = s_bandPkK[pi - 1];
             for (int j = vk; j <= pkK; ++j) {
               if (s_enSm[j] < s_enSm[vk]) vk = j;
             }
@@ -350,7 +353,7 @@ void main() {
           int rightBound = b1;
           if (pi + 1 < bpN) {
             int vk = pkK;
-            for (int j = pkK; j <= bandPkK[pi + 1]; ++j) {
+            for (int j = pkK; j <= s_bandPkK[pi + 1]; ++j) {
               if (s_enSm[j] < s_enSm[vk]) vk = j;
             }
             rightBound = vk;
@@ -416,24 +419,24 @@ void main() {
             int cSc = peakSc - abs(po) * 2;
             bool merged = false;
             for (int fi = 0; fi < foundN; ++fi) {
-              if (abs(candS[fi] - sSub) < pc.mergeSep) {
-                if (cSc > candSc[fi]) {
-                  candS[fi] = sSub;
-                  candSc[fi] = cSc;
-                  candU[fi] = bu + tx * sSub;
-                  candV[fi] = bv + ty * sSub;
-                  candPar[fi] = false;
+              if (abs(s_candS[fi] - sSub) < pc.mergeSep) {
+                if (cSc > s_candSc[fi]) {
+                  s_candS[fi] = sSub;
+                  s_candSc[fi] = cSc;
+                  s_candU[fi] = bu + tx * sSub;
+                  s_candV[fi] = bv + ty * sSub;
+                  s_candPar[fi] = 0u;
                 }
                 merged = true;
                 break;
               }
             }
             if (!merged && foundN < 8) {
-              candS[foundN] = sSub;
-              candSc[foundN] = cSc;
-              candU[foundN] = bu + tx * sSub;
-              candV[foundN] = bv + ty * sSub;
-              candPar[foundN] = false;
+              s_candS[foundN] = sSub;
+              s_candSc[foundN] = cSc;
+              s_candU[foundN] = bu + tx * sSub;
+              s_candV[foundN] = bv + ty * sSub;
+              s_candPar[foundN] = 0u;
               foundN++;
             }
           }
@@ -443,7 +446,7 @@ void main() {
 
       bool hasNearPeak = false;
       for (int fi = 0; fi < foundN; ++fi) {
-        if (abs(candS[fi]) < 2.2 * pc.uwScale) {
+        if (abs(s_candS[fi]) < 2.2 * pc.uwScale) {
           hasNearPeak = true;
           break;
         }
@@ -468,11 +471,11 @@ void main() {
               (v0 - psh >= MIN_UW_GATE_CONTRAST &&
                psh <= int(float(v0) * 0.80))) {
             if (foundN < 8) {
-              candS[foundN] = 0.0;
-              candSc[foundN] = v0 - abs(po) * 2;
-              candU[foundN] = bu;
-              candV[foundN] = bv;
-              candPar[foundN] = true;
+              s_candS[foundN] = 0.0;
+              s_candSc[foundN] = v0 - abs(po) * 2;
+              s_candU[foundN] = bu;
+              s_candV[foundN] = bv;
+              s_candPar[foundN] = 1u;
               foundN++;
             }
           }
@@ -480,69 +483,78 @@ void main() {
       }
 
       for (int fi = 0; fi < foundN; ++fi) {
-        if (abs(candS[fi]) <= pc.earlyExitCap) {
-          s_hasClose = 1u;
+        if (abs(s_candS[fi]) <= pc.earlyExitCap) {
+          hasCloseLocal = 1u;
           break;
         }
       }
+      if (gl_NumSubgroups > 1u) {
+        s_hasClose = hasCloseLocal;
+      }
+    }
+
+    uint hasClose = subgroupOr(hasCloseLocal);
+    if (gl_NumSubgroups > 1u) {
+      barrier();
+      hasClose = s_hasClose;
     }
     barrier();
 
-    if (s_hasClose != 0u) {
+    if (hasClose != 0u) {
       break;
     }
   }
 
   if (tid == 0u) {
     for (int a = 1; a < foundN; ++a) {
-      float ts = candS[a];
-      float tu = candU[a];
-      float tv = candV[a];
-      int tsc = candSc[a];
-      bool tp = candPar[a];
+      float ts = s_candS[a];
+      float tu = s_candU[a];
+      float tv = s_candV[a];
+      int tsc = s_candSc[a];
+      uint tp = s_candPar[a];
       int b = a - 1;
-      while (b >= 0 && abs(candS[b]) > abs(ts)) {
-        candS[b + 1] = candS[b];
-        candU[b + 1] = candU[b];
-        candV[b + 1] = candV[b];
-        candSc[b + 1] = candSc[b];
-        candPar[b + 1] = candPar[b];
+      while (b >= 0 && abs(s_candS[b]) > abs(ts)) {
+        s_candS[b + 1] = s_candS[b];
+        s_candU[b + 1] = s_candU[b];
+        s_candV[b + 1] = s_candV[b];
+        s_candSc[b + 1] = s_candSc[b];
+        s_candPar[b + 1] = s_candPar[b];
         b--;
       }
-      candS[b + 1] = ts;
-      candU[b + 1] = tu;
-      candV[b + 1] = tv;
-      candSc[b + 1] = tsc;
-      candPar[b + 1] = tp;
+      s_candS[b + 1] = ts;
+      s_candU[b + 1] = tu;
+      s_candV[b + 1] = tv;
+      s_candSc[b + 1] = tsc;
+      s_candPar[b + 1] = tp;
     }
 
     int storeN = min(foundN, MAX_GATE_PEAKS);
     GpuUwRayResult outR;
     outR.pkCount = storeN;
-    outR.pkSc0 = (storeN > 0) ? candSc[0] : 0;
-    outR.pkSc1 = (storeN > 1) ? candSc[1] : 0;
-    outR.pkSc2 = (storeN > 2) ? candSc[2] : 0;
-    outR.pkSc3 = (storeN > 3) ? candSc[3] : 0;
+    outR.pkSc0 = (storeN > 0) ? s_candSc[0] : 0;
+    outR.pkSc1 = (storeN > 1) ? s_candSc[1] : 0;
+    outR.pkSc2 = (storeN > 2) ? s_candSc[2] : 0;
+    outR.pkSc3 = (storeN > 3) ? s_candSc[3] : 0;
     uint mask = 0u;
-    if (storeN > 0 && candPar[0]) mask |= 1u;
-    if (storeN > 1 && candPar[1]) mask |= 2u;
-    if (storeN > 2 && candPar[2]) mask |= 4u;
-    if (storeN > 3 && candPar[3]) mask |= 8u;
+    if (storeN > 0 && s_candPar[0] != 0u) mask |= 1u;
+    if (storeN > 1 && s_candPar[1] != 0u) mask |= 2u;
+    if (storeN > 2 && s_candPar[2] != 0u) mask |= 4u;
+    if (storeN > 3 && s_candPar[3] != 0u) mask |= 8u;
     outR.pkParMask = mask;
     outR.pad0 = 0u;
     outR.pad1 = 0u;
-    outR.pkS = vec4((storeN > 0) ? candS[0] : 0.0,
-                    (storeN > 1) ? candS[1] : 0.0,
-                    (storeN > 2) ? candS[2] : 0.0,
-                    (storeN > 3) ? candS[3] : 0.0);
-    outR.pkU = vec4((storeN > 0) ? candU[0] : 0.0,
-                    (storeN > 1) ? candU[1] : 0.0,
-                    (storeN > 2) ? candU[2] : 0.0,
-                    (storeN > 3) ? candU[3] : 0.0);
-    outR.pkV = vec4((storeN > 0) ? candV[0] : 0.0,
-                    (storeN > 1) ? candV[1] : 0.0,
-                    (storeN > 2) ? candV[2] : 0.0,
-                    (storeN > 3) ? candV[3] : 0.0);
+    outR.pkS = vec4((storeN > 0) ? s_candS[0] : 0.0,
+                    (storeN > 1) ? s_candS[1] : 0.0,
+                    (storeN > 2) ? s_candS[2] : 0.0,
+                    (storeN > 3) ? s_candS[3] : 0.0);
+    outR.pkU = vec4((storeN > 0) ? s_candU[0] : 0.0,
+                    (storeN > 1) ? s_candU[1] : 0.0,
+                    (storeN > 2) ? s_candU[2] : 0.0,
+                    (storeN > 3) ? s_candU[3] : 0.0);
+    outR.pkV = vec4((storeN > 0) ? s_candV[0] : 0.0,
+                    (storeN > 1) ? s_candV[1] : 0.0,
+                    (storeN > 2) ? s_candV[2] : 0.0,
+                    (storeN > 3) ? s_candV[3] : 0.0);
     results[i] = outR;
   }
 }

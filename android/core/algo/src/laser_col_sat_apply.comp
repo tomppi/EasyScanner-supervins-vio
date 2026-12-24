@@ -1,4 +1,6 @@
 #version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // Applies (g_hist[261] == 0) or undoes (g_hist[261] != 0) Pass 2b saturated white-hot column
 // core updates recorded in `peaks_u32[col_sat_off_u32..]`.
@@ -45,7 +47,7 @@ layout(push_constant) uniform Push {
     uint sub_rows;
 } pc;
 
-layout(std430, set = 0, binding = 3) buffer RespBuf { uint resp_u32[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer RespBuf { uint16_t resp_u16[]; };
 layout(std430, set = 0, binding = 4) buffer RowMetaBuf { uint row_meta_u32[]; };
 layout(std430, set = 0, binding = 5) readonly buffer HistBuf { uint g_hist[]; };
 layout(std430, set = 0, binding = 6) buffer ColStatsBuf { uint col_stats[]; };
@@ -70,10 +72,8 @@ void main() {
             continue;
         }
         uint ry = yy - pc.y0;
-        uint widx = ry * pc.resp_stride_u32 + (x >> 1);
-        uint shift = (x & 1u) << 4;
-        atomicAnd(resp_u32[widx], ~(0xFFFFu << shift));
-        atomicOr(resp_u32[widx], val_q8 << shift);
+        // Vulkan 1.3 native 16-bit write: every (x, yy) sat-fill entry is unique -> zero 32-bit atomics!
+        resp_u16[ry * (pc.resp_stride_u32 << 1) + x] = uint16_t(val_q8);
 
         if (!undo) {
             uint mbase = ry * 4u;

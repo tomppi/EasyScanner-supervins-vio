@@ -78,15 +78,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var autoCompactedHudForDual = false
     internal var lastUwPreviewStats: UwLivePreviewRenderer.FrameStats? = null
     internal var lastUwBorderColor = 0
-    /** Best-effort root KGSL GPU max-MHz clock locker (auto-acquired on resume, restored on pause/destroy). */
-    internal val gpuClockLocker = RootGpuClockLocker { snap ->
-        main.post {
-            if (!isFinishing && !isDestroyed && ::b.isInitialized) {
-                syncGpuClockButtonUi(snap)
-            }
-        }
-    }
-    internal var gpuMaxLockEnabled = true
     /** Analysis stream size chosen for this camera session (manifest metadata). */
     internal var analysisSize: android.util.Size? = null
     @Volatile internal var governor: ResolutionGovernor? = null
@@ -749,7 +740,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         if (pro) {
             val proVis = View.VISIBLE
             b.dualCamButton.visibility = proVis
-            b.gpuClockButton.visibility = proVis
             b.zuptToggleButton.visibility = proVis
             b.trackRoiButton.visibility = proVis
             b.vioPointsButton.visibility = proVis
@@ -1459,72 +1449,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         b.hudToggleButton.setOnClickListener { toggleHudCompact(userInitiated = true) }
         b.hud.setOnClickListener { toggleHudCompact(userInitiated = true) }
-        gpuMaxLockEnabled = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
-        b.gpuClockButton.setOnClickListener { toggleGpuClockLock() }
-        syncGpuClockButtonUi(gpuClockLocker.snapshot)
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
         applyCleanChromeVisibility()
-    }
-
-    internal data class GpuPillStyle(val label: String, val fill: Int, val stroke: Int, val text: Int)
-
-    internal fun syncGpuClockLock(forceRetry: Boolean = false) {
-        if (!::processor.isInitialized) return
-        val shouldLock = RootGpuClockLocker.shouldLockGpuClock(
-            enabled = gpuMaxLockEnabled,
-            resumed = viewfinderFreeze.activityResumed,
-            viewfinderFrozen = viewfinderFreeze.isFrozen,
-            recordingActive = processor.recordingActive,
-            planeRefitActive = processor.showPlaneRefitMarks,
-            laserActive = laserEnabled() && !shouldSuppressLaser(),
-            vioTrackingActive = vio?.tracking == true,
-        )
-        if (shouldLock) {
-            gpuClockLocker.acquire(forceRetry = forceRetry)
-        } else {
-            gpuClockLocker.release(shutdown = false)
-        }
-        syncGpuClockButtonUi(gpuClockLocker.snapshot)
-    }
-
-    internal fun toggleGpuClockLock() {
-        val next = !gpuMaxLockEnabled
-        gpuMaxLockEnabled = next
-        prefs().edit().putBoolean(PREF_GPU_MAX_LOCK, next).apply()
-        syncGpuClockLock(forceRetry = next)
-        showToast(
-            if (next) "Root GPU max-MHz lock ON during scanning"
-            else "Root GPU max-MHz lock OFF (stock governor)",
-            Toast.LENGTH_SHORT,
-        )
-    }
-
-    internal fun syncGpuClockButtonUi(snap: RootGpuClockLocker.Snapshot = gpuClockLocker.snapshot) {
-        if (!::b.isInitialized) return
-        val dp = resources.displayMetrics.density
-        val style = when {
-            !gpuMaxLockEnabled ->
-                GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
-            snap.status == RootGpuClockLocker.Status.LOCKED ->
-                GpuPillStyle("GPU: ${snap.lockedMhz}M", 0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt())
-            snap.status == RootGpuClockLocker.Status.LOCKING ->
-                GpuPillStyle("GPU: …", 0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
-            snap.status == RootGpuClockLocker.Status.DENIED ->
-                GpuPillStyle("GPU: NO-SU", 0xCC451A1A.toInt(), 0xFFF87171.toInt(), 0xFFFECACA.toInt())
-            snap.status == RootGpuClockLocker.Status.OFF ->
-                GpuPillStyle("GPU: SCAN", 0xCC1E293B.toInt(), 0xFF38BDF8.toInt(), 0xFFBAE6FD.toInt())
-            else ->
-                GpuPillStyle("GPU: AUTO", 0xCC1E293B.toInt(), 0xFF475569.toInt(), 0xFF94A3B8.toInt())
-        }
-        b.gpuClockButton.text = style.label
-        b.gpuClockButton.setTextColor(style.text)
-        b.gpuClockButton.background = android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = 6f * dp
-            setColor(style.fill)
-            setStroke((1.2f * dp).toInt().coerceAtLeast(1), style.stroke)
-        }
     }
 
     internal fun toggleTorch() {
@@ -1746,9 +1673,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         vio?.applyZuptConfig(zuptCfg)
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
-        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
-        gpuMaxLockEnabled = prefGpuLock
-        syncGpuClockLock()
         applyCleanChromeVisibility()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
@@ -1805,7 +1729,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.liveMeshView.onPause()
         b.fusionPreviewView.onPause()
         usbLaserSwitch?.ensureOff()
-        gpuClockLocker.release(shutdown = false)
         stopVio()
         pendingScanStart = false
         super.onPause()
@@ -1828,7 +1751,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         imuTrustCalibDialog = null
         usbLaserSwitch?.release()
         usbLaserSwitch = null
-        gpuClockLocker.releaseBlocking()
         main.removeCallbacksAndMessages(null)
         if (focusCurveActive) {
             restoreFocusCurveBackupIfNeeded()
@@ -2064,7 +1986,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
      */
     internal fun freezeViewfinderForBackgroundWork(dir: File) {
         viewfinderFreeze.freezeFor(dir)
-        syncGpuClockLock()
         if (cameraStarted) {
             camera.close()
             cameraStarted = false
@@ -2337,9 +2258,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.configure(nativeConfigForCurrentStep(st, suppressLaser))
         splatLaserSuppressed = suppressLaser
         syncLaserStraightnessOverlay()
-        val prefGpuLock = prefs().getBoolean(PREF_GPU_MAX_LOCK, RootGpuClockLocker.DEFAULT_ENABLED)
-        gpuMaxLockEnabled = prefGpuLock
-        syncGpuClockLock()
         applyCleanChromeVisibility()
         syncLaserSwitchUi()
     }
@@ -2642,7 +2560,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val CALIB_SESSION_RESTORE_FILE = "calib_session_restore.json"
         const val PREF_DUAL_CAM_PREVIEW = "dual_cam_preview"
         const val PREF_HUD_COMPACT = "hud_compact"
-        const val PREF_GPU_MAX_LOCK = "gpu_max_clock_lock"
         const val PREF_AR_SCAN_OVERLAY = "ar_scan_overlay_enabled"
 
         const val TAG = "EasyScanner"

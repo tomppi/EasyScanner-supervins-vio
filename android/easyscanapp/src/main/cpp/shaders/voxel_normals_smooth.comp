@@ -1,0 +1,118 @@
+#version 450
+
+// Vulkan 1.3 Post-Scan Laser Exporter — Pass 2: 26-Neighbor Bilateral Voxel Normal Smoothing
+// (SPIR-V 1.6, Adreno 740 Wave64, zero Private/Function scratch spills).
+//
+// Faithful GPU port of `estimateVoxelCameraNormals` Pass 2 (`native_laser_exporter.cpp`):
+// preserves sharp creases (>= ~37 deg, dot <= 0.25) and re-orients smoothed normals toward
+// the camera vector `(cam - p)`.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer HashBuf {
+    uvec4 hash_slots[];
+};
+
+layout(std430, binding = 1) readonly buffer CoordBuf {
+    ivec4 vox_coords[];
+};
+
+layout(std430, binding = 2) readonly buffer PosWeightBuf {
+    vec4 pos_w[];
+};
+
+layout(std430, binding = 3) readonly buffer CamBuf {
+    vec4 cam_pos[];
+};
+
+layout(std430, binding = 4) readonly buffer RawNormBuf {
+    vec4 raw_normals[];
+};
+
+layout(std430, binding = 5) writeonly buffer SmoothNormBuf {
+    vec4 smooth_normals[];
+};
+
+layout(push_constant) uniform Params {
+    uint start_idx;
+    uint count;
+    uint hash_mask;
+    float inv_two_sigma2;
+} pc;
+
+uvec2 packVoxelKey21(int kx, int ky, int kz) {
+    uint ux = uint(kx) & 0x1FFFFFu;
+    uint uy = uint(ky) & 0x1FFFFFu;
+    uint uz = uint(kz) & 0x1FFFFFu;
+    uint lo = uz | (uy << 21u);
+    uint hi = (uy >> 11u) | (ux << 10u);
+    return uvec2(lo, hi);
+}
+
+uvec2 mul64(uvec2 a, uvec2 b) {
+    uint hi0, lo0;
+    umulExtended(a.x, b.x, hi0, lo0);
+    return uvec2(lo0, hi0 + a.x * b.y + a.y * b.x);
+}
+
+uvec2 shr64(uvec2 a, uint s) {
+    return uvec2((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+uint hashMix64Low(uvec2 k) {
+    k ^= shr64(k, 30u);
+    k = mul64(k, uvec2(0x1ce4e5b9u, 0xbf58476du));
+    k ^= shr64(k, 27u);
+    k = mul64(k, uvec2(0x133111ebu, 0x94d049bbu));
+    k ^= shr64(k, 31u);
+    return k.x;
+}
+
+int findOutIdx(int kx, int ky, int kz) {
+    uvec2 key = packVoxelKey21(kx, ky, kz);
+    uint idx = hashMix64Low(key) & pc.hash_mask;
+    for (uint probe = 0u; probe < 1024u; ++probe) {
+        uvec4 s = hash_slots[idx];
+        if (s.x == key.x && s.y == key.y) {
+            return int(s.z);
+        }
+        if (s.x == 0xFFFFFFFFu && s.y == 0xFFFFFFFFu) {
+            return -1;
+        }
+        idx = (idx + 1u) & pc.hash_mask;
+    }
+    return -1;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.count) return;
+    uint i = pc.start_idx + gid;
+
+    ivec3 k0 = vox_coords[i].xyz;
+    vec3 n0 = raw_normals[i].xyz;
+    vec3 acc = n0 * 2.0;
+
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                int j = findOutIdx(k0.x + dx, k0.y + dy, k0.z + dz);
+                if (j < 0) continue;
+                vec3 nj = raw_normals[uint(j)].xyz;
+                float d = dot(n0, nj);
+                if (d > 0.25) {
+                    acc = fma(vec3(d * d), nj, acc);
+                }
+            }
+        }
+    }
+
+    float len2 = dot(acc, acc);
+    vec3 s = (len2 > 1e-12) ? (acc * inversesqrt(len2)) : n0;
+    vec3 v = cam_pos[i].xyz - pos_w[i].xyz;
+    if (dot(s, v) < 0.0) {
+        s = -s;
+    }
+    smooth_normals[i] = vec4(s, 0.0);
+}

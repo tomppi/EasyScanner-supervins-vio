@@ -257,13 +257,13 @@ internal fun MainActivity.ensureVio(onReady: (() -> Unit)? = null) {
             v.setTargetVioHz(st.vioTargetHz)
             v.setGpuLaserOffload(st.laserGpuAccel)
             v.setCalibrationRaCoActive(processor.showPlaneRefitMarks)
-            // Temporarily unpin es-proc from BIG_LASER {cpu3,4} during VIO startup so TFLite/QNN/
+            // Temporarily unpin es-proc from PRIME {cpu7} during VIO startup so TFLite/QNN/
             // XNNPACK worker pools spawned during model init do not inherit the laser core mask.
             if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("es-proc-vio-init") }
             try {
                 v.start(processor.handler)
             } finally {
-                if (NativeLib.hasSuperVins) runCatching { NativeLib.nativePinCurrentThreadToBig("es-proc") }
+                if (NativeLib.hasSuperVins) runCatching { NativeLib.nativePinCurrentThreadToLaserPrime("es-proc", -6) }
             }
             // Re-check generation after blocking native startup so an interleaved stopVio()/onPause()
             // or newer ensureVio() never leaves an orphaned VioRunner published or leaking sensors.

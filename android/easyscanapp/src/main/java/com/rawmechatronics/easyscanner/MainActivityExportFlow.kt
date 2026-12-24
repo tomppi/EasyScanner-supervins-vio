@@ -657,7 +657,6 @@ internal fun MainActivity.endPhotos(): java.util.concurrent.CountDownLatch? {
     rangePausedByApp = false
     scanOpening = false
     processor.recordingActive = false
-    syncGpuClockLock()
     processor.stereoAccumulateSeedCloud = false
     val recFlushed = stopHybridRecorder()
     fusionStillSession = null

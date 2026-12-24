@@ -1,31 +1,33 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Single-workgroup GPU histogram threshold pass (256 threads).
-// Computes the exact bit-identical `peak`, `level`, `above`, `strong_val_floor`, and `run_col`
-// gate from `g_hist[0..256]` + params in `g_hist[256..259]` so column sat-fill and column peak
-// extraction execute inside Submit 1 with zero CPU fence-wait stall.
+// Single-workgroup Vulkan 1.3 GPU histogram threshold pass (256 threads).
+// Uses hardware subgroupMax / subgroupAdd (2 barriers total instead of 16) to compute
+// exact bit-identical `peak`, `level`, `above`, `strong_val_floor`, and `run_col` gate.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 5) buffer HistBuf { uint g_hist[]; };
 
-shared uint s_max_bin[256];
-shared uint s_above[256];
+shared uint s_sg_max[32];
+shared uint s_sg_sum[32];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint cnt = g_hist[tid];
-    s_max_bin[tid] = (tid > 0u && cnt > 0u) ? tid : 0u;
+    uint my_bin = (tid > 0u && cnt > 0u) ? tid : 0u;
+    uint sg_max = subgroupMax(my_bin);
+    if (subgroupElect()) {
+        s_sg_max[gl_SubgroupID] = sg_max;
+    }
     barrier();
 
-    for (uint s = 128u; s > 0u; s >>= 1) {
-        if (tid < s) {
-            s_max_bin[tid] = max(s_max_bin[tid], s_max_bin[tid + s]);
-        }
-        barrier();
+    uint peak = 0u;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+        peak = max(peak, s_sg_max[sg]);
     }
 
-    uint peak = s_max_bin[0];
     uint thresh = g_hist[256];
     float frac = uintBitsToFloat(g_hist[257]);
     uint min_points = g_hist[258];
@@ -35,18 +37,17 @@ void main() {
     precise float level = max(f_thresh, frac * f_peak);
     uint start_bin = min(uint(floor(level)) + 1u, 256u);
 
-    s_above[tid] = (tid >= start_bin) ? cnt : 0u;
+    uint sg_sum = subgroupAdd((tid >= start_bin) ? cnt : 0u);
+    if (subgroupElect()) {
+        s_sg_sum[gl_SubgroupID] = sg_sum;
+    }
     barrier();
 
-    for (uint s = 128u; s > 0u; s >>= 1) {
-        if (tid < s) {
-            s_above[tid] += s_above[tid + s];
-        }
-        barrier();
-    }
-
     if (tid == 0u) {
-        uint above = s_above[0];
+        uint above = 0u;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
+            above += s_sg_sum[sg];
+        }
         bool ok = (f_peak >= max(f_thresh, 1.0)) && (above >= min_points);
         uint ceil_lvl = clamp(uint(ceil(level)), 0u, 255u);
         uint floor_u8 = max(max(ceil_lvl, thresh), 1u);

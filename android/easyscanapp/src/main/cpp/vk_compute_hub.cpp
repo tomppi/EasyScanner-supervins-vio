@@ -13,6 +13,8 @@
 #include "pyr_down_spv.h"
 #include "uw_plane_gate_spv.h"
 #include "laser_ridge_filter_spv.h"
+#include "voxel_normals_spv.h"
+#include "voxel_normals_smooth_spv.h"
 
 #include <android/log.h>
 #include <vulkan/vulkan.h>
@@ -79,15 +81,6 @@ struct GpuImageArray {
   uint32_t layers = 0;
 };
 
-struct GpuImage2D {
-  VkImage image = VK_NULL_HANDLE;
-  VkDeviceMemory mem = VK_NULL_HANDLE;
-  VkImageView view = VK_NULL_HANDLE;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint64_t gen = 0;
-};
-
 struct alignas(16) GpuPairInfo {
   uint32_t offA;
   uint32_t cntA;
@@ -146,7 +139,7 @@ struct LaserRidgePush {
   int32_t shDist;
   int32_t shOuter;
   int32_t mode;
-  uint32_t pad0;
+  int32_t uvInterleaved;
 };
 static_assert(sizeof(LaserRidgePush) == 64, "LaserRidgePush layout mismatch");
 
@@ -200,7 +193,7 @@ struct BilatQ8Push {
   uint32_t q8_offset_u32;
   // Bit 0: write_mono, Bit 1: write_q8, Bits 8..23: bilat sigma_r in Q8 fixed point.
   uint32_t flags;
-  uint32_t pad0;
+  uint32_t src_offset_bytes;
 };
 static_assert(sizeof(BilatQ8Push) == 32, "BilatQ8Push layout must be 32 B");
 
@@ -266,6 +259,14 @@ struct PyrDownPush {
   uint32_t dst_offset_u32;
 };
 static_assert(sizeof(PyrDownPush) == 32, "PyrDownPush layout mismatch");
+
+struct VoxelNormalsPush {
+  uint32_t start_idx;
+  uint32_t count;
+  uint32_t hash_mask;
+  float inv_two_sigma2;
+};
+static_assert(sizeof(VoxelNormalsPush) == 16, "VoxelNormalsPush layout mismatch");
 
 inline int reflect101Host(int i, int n) {
   if (n <= 1) return 0;
@@ -471,6 +472,7 @@ struct VkComputeHub::Impl {
   bool stereo_ready = false;
   bool uw_gate_ready = false;
   bool laser_ridge_ready = false;
+  bool voxel_normals_ready = false;
 
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -483,6 +485,16 @@ struct VkComputeHub::Impl {
   VkPhysicalDeviceMemoryProperties mem_props{};
   VkPhysicalDeviceLimits limits{};
   uint32_t subgroup_size = 0;
+  uint32_t active_api_version = VK_API_VERSION_1_1;
+  bool sync2_ok = false;
+  bool full_subgroups_ok = false;
+  bool maint4_ok = false;
+  bool storage_8bit_ok = false;
+  bool storage_16bit_ok = false;
+  bool shader_int16_ok = false;
+  bool timeline_sem_ok = false;
+  PFN_vkCmdPipelineBarrier2 pfn_cmd_pipeline_barrier2 = nullptr;
+  PFN_vkQueueSubmit2 pfn_queue_submit2 = nullptr;
   std::string device_name;
 
   VkPipelineCache pipe_cache = VK_NULL_HANDLE;
@@ -518,7 +530,7 @@ struct VkComputeHub::Impl {
   VkDescriptorSetLayout bilat_dsl = VK_NULL_HANDLE;
   VkPipelineLayout bilat_pl = VK_NULL_HANDLE;
   VkPipeline bilat_pipe = VK_NULL_HANDLE;
-  VkDescriptorSet bilat_ds[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSet bilat_ds = VK_NULL_HANDLE;
 
   VkDescriptorSetLayout stereo_rect_dsl = VK_NULL_HANDLE;
   VkPipelineLayout stereo_rect_pl = VK_NULL_HANDLE;
@@ -540,6 +552,17 @@ struct VkComputeHub::Impl {
   VkPipelineLayout laser_ridge_pl = VK_NULL_HANDLE;
   VkPipeline laser_ridge_pipe = VK_NULL_HANDLE;
   VkDescriptorSet laser_ridge_ds = VK_NULL_HANDLE;
+
+  // Post-scan laser exporter Vulkan 1.3 voxel normal PCA + bilateral smoothing pipelines
+  VkDescriptorSetLayout voxel_norm_dsl = VK_NULL_HANDLE;
+  VkPipelineLayout voxel_norm_pl = VK_NULL_HANDLE;
+  VkPipeline voxel_norm_pipe = VK_NULL_HANDLE;
+  VkDescriptorSet voxel_norm_ds = VK_NULL_HANDLE;
+
+  VkDescriptorSetLayout voxel_smooth_dsl = VK_NULL_HANDLE;
+  VkPipelineLayout voxel_smooth_pl = VK_NULL_HANDLE;
+  VkPipeline voxel_smooth_pipe = VK_NULL_HANDLE;
+  VkDescriptorSet voxel_smooth_ds = VK_NULL_HANDLE;
 
   GpuBuf buf_uw_y;
   GpuBuf buf_uw_u;
@@ -565,14 +588,13 @@ struct VkComputeHub::Impl {
   uint64_t ridge_gpu_frames = 0u;
   double ridge_gpu_ms_sum = 0.0;
 
-  GpuImage2D stereo_src_img[2];
   GpuBuf buf_stereo_stage;
   GpuBuf buf_bilat_q8;
   GpuBuf buf_stereo_pyr;
   std::atomic<uint64_t> next_res_gen{1u};
-  uint64_t bound_bilat_img_gen[2] = {0u, 0u};
-  uint64_t bound_bilat_pyr_gen[2] = {0u, 0u};
-  uint64_t bound_bilat_q8_gen[2] = {0u, 0u};
+  uint64_t bound_bilat_stage_gen = 0u;
+  uint64_t bound_bilat_pyr_gen = 0u;
+  uint64_t bound_bilat_q8_gen = 0u;
   uint64_t bound_rect_pyr_gen = 0u;
   uint64_t bound_rect_q8_gen = 0u;
   uint64_t bound_pyr_down_gen = 0u;
@@ -856,86 +878,6 @@ struct VkComputeHub::Impl {
     return true;
   }
 
-  void freeImage2D(GpuImage2D& img) {
-    if (img.view) {
-      vkDestroyImageView(device, img.view, nullptr);
-      img.view = VK_NULL_HANDLE;
-    }
-    if (img.image) {
-      vkDestroyImage(device, img.image, nullptr);
-      img.image = VK_NULL_HANDLE;
-    }
-    if (img.mem) {
-      vkFreeMemory(device, img.mem, nullptr);
-      img.mem = VK_NULL_HANDLE;
-    }
-    img.width = 0;
-    img.height = 0;
-    img.gen = 0u;
-  }
-
-  bool ensureImage2D(uint32_t w, uint32_t h, GpuImage2D& out) {
-    if (out.image && out.view && out.width == w && out.height == h) return true;
-    freeImage2D(out);
-    if (w == 0u || h == 0u) return false;
-
-    auto ici = vkInit<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_R8_UNORM;
-    ici.extent = {w, h, 1u};
-    ici.mipLevels = 1u;
-    ici.arrayLayers = 1u;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(device, &ici, nullptr, &out.image) != VK_SUCCESS) {
-      freeImage2D(out);
-      return false;
-    }
-
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(device, out.image, &req);
-    bool unused_coherent = true;
-    const uint32_t mt = findMemType(req.memoryTypeBits, MemKind::DeviceLocal, unused_coherent);
-    if (mt == UINT32_MAX) {
-      freeImage2D(out);
-      return false;
-    }
-
-    auto mai = vkInit<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (vkAllocateMemory(device, &mai, nullptr, &out.mem) != VK_SUCCESS) {
-      freeImage2D(out);
-      return false;
-    }
-    if (vkBindImageMemory(device, out.image, out.mem, 0) != VK_SUCCESS) {
-      freeImage2D(out);
-      return false;
-    }
-
-    auto ivci = vkInit<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-    ivci.image = out.image;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8_UNORM;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ivci.subresourceRange.baseMipLevel = 0u;
-    ivci.subresourceRange.levelCount = 1u;
-    ivci.subresourceRange.baseArrayLayer = 0u;
-    ivci.subresourceRange.layerCount = 1u;
-    if (vkCreateImageView(device, &ivci, nullptr, &out.view) != VK_SUCCESS) {
-      freeImage2D(out);
-      return false;
-    }
-
-    out.width = w;
-    out.height = h;
-    out.gen = next_res_gen.fetch_add(1u, std::memory_order_relaxed);
-    return true;
-  }
-
   void ensureScharrWorkerStarted() {
     if (scharr_thread.joinable()) return;
     scharr_stop = false;
@@ -992,17 +934,126 @@ struct VkComputeHub::Impl {
     return vkBeginCommandBuffer(cmd_buf, &bi) == VK_SUCCESS;
   }
 
+  void cmdComputeToComputeBarrier(VkCommandBuffer cb) const {
+    if (sync2_ok && pfn_cmd_pipeline_barrier2) {
+      auto mb2 = vkInit<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+      mb2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb2.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb2.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+      auto dep = vkInit<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+      dep.memoryBarrierCount = 1u;
+      dep.pMemoryBarriers = &mb2;
+      pfn_cmd_pipeline_barrier2(cb, &dep);
+    } else {
+      auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+    }
+  }
+
+  void cmdComputeToHostBarrier(VkCommandBuffer cb) const {
+    if (sync2_ok && pfn_cmd_pipeline_barrier2) {
+      auto mb2 = vkInit<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+      mb2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb2.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb2.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      mb2.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      auto dep = vkInit<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+      dep.memoryBarrierCount = 1;
+      dep.pMemoryBarriers = &mb2;
+      pfn_cmd_pipeline_barrier2(cb, &dep);
+    } else {
+      auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+  }
+
+  void cmdImageArrayBarriers(
+      VkCommandBuffer cb,
+      const GpuImageArray* imgs,
+      size_t count,
+      VkImageLayout old_layout,
+      VkImageLayout new_layout,
+      bool to_transfer_dst) const {
+    if (count == 0u) return;
+    if (sync2_ok && pfn_cmd_pipeline_barrier2) {
+      std::vector<VkImageMemoryBarrier2> b2(count);
+      for (size_t i = 0; i < count; ++i) {
+        b2[i] = vkInit<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b2[i].srcStageMask = to_transfer_dst ? VK_PIPELINE_STAGE_2_NONE
+                                             : VK_PIPELINE_STAGE_2_COPY_BIT;
+        b2[i].srcAccessMask = to_transfer_dst ? VK_ACCESS_2_NONE
+                                              : VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b2[i].dstStageMask = to_transfer_dst ? VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+                                             : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b2[i].dstAccessMask = to_transfer_dst ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                                              : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b2[i].oldLayout = old_layout;
+        b2[i].newLayout = new_layout;
+        b2[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2[i].image = imgs[i].image;
+        b2[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, imgs[i].layers};
+      }
+      auto dep = vkInit<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+      dep.imageMemoryBarrierCount = static_cast<uint32_t>(b2.size());
+      dep.pImageMemoryBarriers = b2.data();
+      pfn_cmd_pipeline_barrier2(cb, &dep);
+    } else {
+      std::vector<VkImageMemoryBarrier> b1(count);
+      for (size_t i = 0; i < count; ++i) {
+        b1[i] = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+        b1[i].srcAccessMask = to_transfer_dst ? 0u : VK_ACCESS_TRANSFER_WRITE_BIT;
+        b1[i].dstAccessMask = to_transfer_dst ? VK_ACCESS_TRANSFER_WRITE_BIT
+                                              : VK_ACCESS_SHADER_READ_BIT;
+        b1[i].oldLayout = old_layout;
+        b1[i].newLayout = new_layout;
+        b1[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1[i].image = imgs[i].image;
+        b1[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, imgs[i].layers};
+      }
+      vkCmdPipelineBarrier(
+          cb,
+          to_transfer_dst ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+          to_transfer_dst ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(b1.size()), b1.data());
+    }
+  }
+
+  bool submitQueue(VkQueue q, VkCommandBuffer cb, VkFence f) {
+    if (sync2_ok && pfn_queue_submit2) {
+      auto cbi = vkInit<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+      cbi.commandBuffer = cb;
+      auto si2 = vkInit<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+      si2.commandBufferInfoCount = 1;
+      si2.pCommandBufferInfos = &cbi;
+      if (share_queue) {
+        std::lock_guard<std::mutex> qlk(queue_mtx);
+        return pfn_queue_submit2(q, 1, &si2, f) == VK_SUCCESS;
+      }
+      return pfn_queue_submit2(q, 1, &si2, f) == VK_SUCCESS;
+    }
+    auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    if (share_queue) {
+      std::lock_guard<std::mutex> qlk(queue_mtx);
+      return vkQueueSubmit(q, 1, &si, f) == VK_SUCCESS;
+    }
+    return vkQueueSubmit(q, 1, &si, f) == VK_SUCCESS;
+  }
+
   bool submitAsync() {
     if (vkEndCommandBuffer(cmd_buf) != VK_SUCCESS) return false;
     if (vkResetFences(device, 1, &fence) != VK_SUCCESS) return false;
-    auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_buf;
-    if (share_queue) {
-      std::lock_guard<std::mutex> qlk(queue_mtx);
-      return vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
-    }
-    return vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS;
+    return submitQueue(queue, cmd_buf, fence);
   }
 
   bool waitFence() {
@@ -1023,17 +1074,7 @@ struct VkComputeHub::Impl {
   bool submitLaserAndWait() {
     if (vkEndCommandBuffer(laser_cmd_buf) != VK_SUCCESS) return false;
     if (vkResetFences(device, 1, &laser_fence) != VK_SUCCESS) return false;
-    auto si = vkInit<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &laser_cmd_buf;
-    VkResult sr = VK_SUCCESS;
-    if (share_queue) {
-      std::lock_guard<std::mutex> qlk(queue_mtx);
-      sr = vkQueueSubmit(laser_queue, 1, &si, laser_fence);
-    } else {
-      sr = vkQueueSubmit(laser_queue, 1, &si, laser_fence);
-    }
-    if (sr != VK_SUCCESS) return false;
+    if (!submitQueue(laser_queue, laser_cmd_buf, laser_fence)) return false;
     return vkWaitForFences(device, 1, &laser_fence, VK_TRUE, kFenceTimeoutNs) == VK_SUCCESS;
   }
 
@@ -1095,13 +1136,20 @@ struct VkComputeHub::Impl {
 
     auto cp_ci = vkInit<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.flags = full_subgroups_ok
+        ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+        : 0u;
     cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp_ci.stage.module = sm;
     cp_ci.stage.pName = "main";
     cp_ci.layout = out_pl;
     const VkResult res = vkCreateComputePipelines(device, pipe_cache, 1, &cp_ci, nullptr, &out_pipe);
     vkDestroyShaderModule(device, sm, nullptr);
-    if (res != VK_SUCCESS) return false;
+    if (res != VK_SUCCESS) {
+      VKHUB_LOGE("vkCreateComputePipelines failed (res=%d, spvBytes=%zu, ssbos=%u, samplers=%u, push=%u, fullSg=%d)",
+                 int(res), spv_bytes, num_ssbos, num_samplers, push_bytes, int(full_subgroups_ok));
+      return false;
+    }
 
     auto ds_ai = vkInit<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
     ds_ai.descriptorPool = desc_pool;
@@ -1114,34 +1162,17 @@ struct VkComputeHub::Impl {
     if (!createImageArray(1u, 1u, 1u, dummy_img)) return false;
     if (!beginCmd()) return false;
 
-    auto b1 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    b1.srcAccessMask = 0;
-    b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b1.image = dummy_img.image;
-    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+    cmdImageArrayBarriers(cmd_buf, &dummy_img, 1u,
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
 
     VkClearColorValue zero_color{};
     VkImageSubresourceRange clear_rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
     vkCmdClearColorImage(cmd_buf, dummy_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          &zero_color, 1, &clear_rng);
 
-    auto b2 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b2.image = dummy_img.image;
-    b2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+    cmdImageArrayBarriers(cmd_buf, &dummy_img, 1u,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
 
     return submitAndWait();
   }
@@ -1154,17 +1185,27 @@ struct VkComputeHub::Impl {
       ~InitDoneGuard() { f.store(true, std::memory_order_release); }
     } done_guard{init_done};
 
+    uint32_t loader_ver = VK_API_VERSION_1_1;
+    auto pfn_enum_inst_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    if (pfn_enum_inst_ver) {
+      pfn_enum_inst_ver(&loader_ver);
+    }
+    const uint32_t req_api_ver =
+        (loader_ver >= VK_API_VERSION_1_3) ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+
     auto app = vkInit<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.pApplicationName = "EasyScannerVkComputeHub";
     app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
     app.pEngineName = "SuperVINS";
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = req_api_ver;
 
     auto ici = vkInit<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
     ici.pApplicationInfo = &app;
     if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) {
-      VKHUB_LOGW("vkCreateInstance(1.1) failed; GPU compute disabled");
+      VKHUB_LOGW("vkCreateInstance(%u.%u) failed; GPU compute disabled",
+                 VK_VERSION_MAJOR(req_api_ver), VK_VERSION_MINOR(req_api_ver));
       destroyLocked(false);
       return;
     }
@@ -1258,40 +1299,118 @@ struct VkComputeHub::Impl {
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     const bool r8_linear_ok = (fmt_props.optimalTilingFeatures & req_img_feats) == req_img_feats;
 
-    // Probe device extensions for FP16 + 16-bit storage.
-    uint32_t n_ext = 0;
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &n_ext, nullptr);
-    std::vector<VkExtensionProperties> exts(n_ext);
-    if (n_ext > 0) {
-      vkEnumerateDeviceExtensionProperties(phys, nullptr, &n_ext, exts.data());
-    }
+    const bool dev_vk13 =
+        (req_api_ver >= VK_API_VERSION_1_3) && (props2.properties.apiVersion >= VK_API_VERSION_1_3);
+    active_api_version = dev_vk13 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+
+    bool fp16_ok = false;
     bool has_ext_fp16 = false;
     bool has_ext_16bit_storage = false;
-    for (const auto& e : exts) {
-      if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) {
-        has_ext_fp16 = true;
-      } else if (std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME) == 0) {
-        has_ext_16bit_storage = true;
-      }
-    }
+    bool has_ext_8bit_storage = false;
+    sync2_ok = false;
+    full_subgroups_ok = false;
+    maint4_ok = false;
+    storage_8bit_ok = false;
+    storage_16bit_ok = false;
+    shader_int16_ok = false;
+    timeline_sem_ok = false;
 
-    auto feat16 = vkInit<VkPhysicalDevice16BitStorageFeatures>(
+    auto en_feats2 = vkInit<VkPhysicalDeviceFeatures2>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    auto en_v11 = vkInit<VkPhysicalDeviceVulkan11Features>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    auto en_v12 = vkInit<VkPhysicalDeviceVulkan12Features>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    auto en_v13 = vkInit<VkPhysicalDeviceVulkan13Features>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    auto en_feat16 = vkInit<VkPhysicalDevice16BitStorageFeatures>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
-    auto feat_fp16 = vkInit<VkPhysicalDeviceShaderFloat16Int8FeaturesKHR>(
+    auto en_feat_fp16 = vkInit<VkPhysicalDeviceShaderFloat16Int8FeaturesKHR>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR);
-    auto feats2 = vkInit<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-    feats2.pNext = &feat16;
-    if (has_ext_fp16) {
-      feat16.pNext = &feat_fp16;
-    }
-    vkGetPhysicalDeviceFeatures2(phys, &feats2);
+    auto en_feat8 = vkInit<VkPhysicalDevice8BitStorageFeaturesKHR>(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR);
+    std::vector<const char*> enabled_exts;
 
-    const bool fp16_ok =
-        wg64_ok &&
-        has_ext_fp16 &&
-        (feat_fp16.shaderFloat16 == VK_TRUE) &&
-        (feat16.storageBuffer16BitAccess == VK_TRUE) &&
-        (limits.maxComputeSharedMemorySize >= 14000u);
+    if (dev_vk13) {
+      auto v11 = vkInit<VkPhysicalDeviceVulkan11Features>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+      auto v12 = vkInit<VkPhysicalDeviceVulkan12Features>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+      auto v13 = vkInit<VkPhysicalDeviceVulkan13Features>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+      auto feats2 = vkInit<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+      feats2.pNext = &v11;
+      v11.pNext = &v12;
+      v12.pNext = &v13;
+      vkGetPhysicalDeviceFeatures2(phys, &feats2);
+
+      storage_16bit_ok = (v11.storageBuffer16BitAccess == VK_TRUE);
+      shader_int16_ok = (feats2.features.shaderInt16 == VK_TRUE);
+      fp16_ok =
+          wg64_ok &&
+          (v12.shaderFloat16 == VK_TRUE) &&
+          storage_16bit_ok &&
+          (limits.maxComputeSharedMemorySize >= 14000u);
+      storage_8bit_ok = (v12.storageBuffer8BitAccess == VK_TRUE);
+      timeline_sem_ok = (v12.timelineSemaphore == VK_TRUE);
+      sync2_ok = (v13.synchronization2 == VK_TRUE);
+      full_subgroups_ok =
+          (v13.subgroupSizeControl == VK_TRUE) &&
+          (v13.computeFullSubgroups == VK_TRUE) &&
+          (subgroup_size >= 8u) &&
+          (subgroup_size <= 64u) &&
+          ((subgroup_size & (subgroup_size - 1u)) == 0u);
+      maint4_ok = (v13.maintenance4 == VK_TRUE);
+
+      en_feats2.features.shaderInt16 = shader_int16_ok ? VK_TRUE : VK_FALSE;
+      en_v11.storageBuffer16BitAccess = storage_16bit_ok ? VK_TRUE : VK_FALSE;
+      en_v12.shaderFloat16 = fp16_ok ? VK_TRUE : VK_FALSE;
+      en_v12.storageBuffer8BitAccess = storage_8bit_ok ? VK_TRUE : VK_FALSE;
+      en_v12.timelineSemaphore = timeline_sem_ok ? VK_TRUE : VK_FALSE;
+      en_v13.synchronization2 = sync2_ok ? VK_TRUE : VK_FALSE;
+      en_v13.subgroupSizeControl = full_subgroups_ok ? VK_TRUE : VK_FALSE;
+      en_v13.computeFullSubgroups = full_subgroups_ok ? VK_TRUE : VK_FALSE;
+      en_v13.maintenance4 = maint4_ok ? VK_TRUE : VK_FALSE;
+    } else {
+      // Legacy Vulkan 1.1 fallback probe for non-1.3 devices.
+      uint32_t n_ext = 0;
+      vkEnumerateDeviceExtensionProperties(phys, nullptr, &n_ext, nullptr);
+      std::vector<VkExtensionProperties> exts(n_ext);
+      if (n_ext > 0) {
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &n_ext, exts.data());
+      }
+      for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME) == 0) {
+          has_ext_fp16 = true;
+        } else if (std::strcmp(e.extensionName, VK_KHR_16BIT_STORAGE_EXTENSION_NAME) == 0) {
+          has_ext_16bit_storage = true;
+        } else if (std::strcmp(e.extensionName, VK_KHR_8BIT_STORAGE_EXTENSION_NAME) == 0) {
+          has_ext_8bit_storage = true;
+        }
+      }
+      auto feat16 = vkInit<VkPhysicalDevice16BitStorageFeatures>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
+      auto feat_fp16 = vkInit<VkPhysicalDeviceShaderFloat16Int8FeaturesKHR>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR);
+      auto feat8 = vkInit<VkPhysicalDevice8BitStorageFeaturesKHR>(
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR);
+      auto feats2 = vkInit<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+      void** tail = &feats2.pNext;
+      *tail = &feat16; tail = &feat16.pNext;
+      if (has_ext_fp16) { *tail = &feat_fp16; tail = &feat_fp16.pNext; }
+      if (has_ext_8bit_storage) { *tail = &feat8; tail = &feat8.pNext; }
+      vkGetPhysicalDeviceFeatures2(phys, &feats2);
+
+      storage_16bit_ok = (feat16.storageBuffer16BitAccess == VK_TRUE);
+      shader_int16_ok = (feats2.features.shaderInt16 == VK_TRUE);
+      fp16_ok =
+          wg64_ok &&
+          has_ext_fp16 &&
+          (feat_fp16.shaderFloat16 == VK_TRUE) &&
+          storage_16bit_ok &&
+          (limits.maxComputeSharedMemorySize >= 14000u);
+      storage_8bit_ok = has_ext_8bit_storage && (feat8.storageBuffer8BitAccess == VK_TRUE);
+    }
 
     const bool want_zncc = zncc_subgroup_ok && r8_linear_ok;
     const bool stereo_wg_ok =
@@ -1300,24 +1419,17 @@ struct VkComputeHub::Impl {
         limits.maxComputeWorkGroupSize[1] >= 8u &&
         limits.maxComputeSharedMemorySize >= 8192u &&
         limits.maxPushConstantsSize >= sizeof(StereoRectPush) &&
-        limits.maxPerStageDescriptorStorageBuffers >= 2u &&
-        limits.maxPerStageDescriptorSampledImages >= 1u;
-    const bool want_stereo = stereo_wg_ok && r8_linear_ok;
+        limits.maxPerStageDescriptorStorageBuffers >= 3u;
+    const bool want_stereo =
+        stereo_wg_ok && storage_8bit_ok && storage_16bit_ok && shader_int16_ok && fp16_ok;
 
     if (!fp16_ok && !want_zncc && !want_stereo) {
-      VKHUB_LOGW("Device %s lacks required Vulkan 1.1 compute capabilities (fp16=%d zncc_sg=%d stereo=%d r8=%d)",
+      VKHUB_LOGW("Device %s lacks required Vulkan compute capabilities (fp16=%d zncc_sg=%d stereo=%d r8=%d)",
                  device_name.c_str(), int(fp16_ok), int(zncc_subgroup_ok), int(stereo_wg_ok), int(r8_linear_ok));
       destroyLocked(false);
       init_done.store(true, std::memory_order_release);
       return;
     }
-
-    // Create logical device enabling only verified features/extensions.
-    std::vector<const char*> enabled_exts;
-    auto en_feat16 = vkInit<VkPhysicalDevice16BitStorageFeatures>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
-    auto en_feat_fp16 = vkInit<VkPhysicalDeviceShaderFloat16Int8FeaturesKHR>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR);
 
     const uint32_t want_queues = (best_qf_count >= 2u) ? 2u : 1u;
     const float prios[2] = {1.0f, 1.0f};
@@ -1330,15 +1442,30 @@ struct VkComputeHub::Impl {
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
 
-    if (fp16_ok) {
-      enabled_exts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-      if (has_ext_16bit_storage) {
-        enabled_exts.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+    if (dev_vk13) {
+      en_feats2.pNext = &en_v11;
+      en_v11.pNext = &en_v12;
+      en_v12.pNext = &en_v13;
+      dci.pNext = &en_feats2;
+    } else {
+      en_feats2.features.shaderInt16 = shader_int16_ok ? VK_TRUE : VK_FALSE;
+      dci.pNext = &en_feats2;
+      void** tail = &en_feats2.pNext;
+      if (fp16_ok) {
+        enabled_exts.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+        if (has_ext_16bit_storage) {
+          enabled_exts.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+        }
+        en_feat16.storageBuffer16BitAccess = VK_TRUE;
+        en_feat_fp16.shaderFloat16 = VK_TRUE;
+        *tail = &en_feat16; tail = &en_feat16.pNext;
+        *tail = &en_feat_fp16; tail = &en_feat_fp16.pNext;
       }
-      en_feat16.storageBuffer16BitAccess = VK_TRUE;
-      en_feat_fp16.shaderFloat16 = VK_TRUE;
-      en_feat16.pNext = &en_feat_fp16;
-      dci.pNext = &en_feat16;
+      if (storage_8bit_ok) {
+        enabled_exts.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+        en_feat8.storageBuffer8BitAccess = VK_TRUE;
+        *tail = &en_feat8; tail = &en_feat8.pNext;
+      }
     }
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
     dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
@@ -1347,6 +1474,15 @@ struct VkComputeHub::Impl {
       VKHUB_LOGW("vkCreateDevice failed on %s", device_name.c_str());
       destroyLocked(false);
       return;
+    }
+    if (sync2_ok) {
+      pfn_cmd_pipeline_barrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+          vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2"));
+      pfn_queue_submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+          vkGetDeviceProcAddr(device, "vkQueueSubmit2"));
+      if (!pfn_cmd_pipeline_barrier2 || !pfn_queue_submit2) {
+        sync2_ok = false;
+      }
     }
     vkGetDeviceQueue(device, q_family, 0, &queue);
     if (want_queues >= 2u) {
@@ -1409,11 +1545,11 @@ struct VkComputeHub::Impl {
     }
 
     VkDescriptorPoolSize pool_sizes[2] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96u},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxZnccBuckets + 8u},
     };
     auto dpci = vkInit<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dpci.maxSets = 24u;
+    dpci.maxSets = 32u;
     dpci.poolSizeCount = 2u;
     dpci.pPoolSizes = pool_sizes;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool) != VK_SUCCESS) {
@@ -1441,7 +1577,7 @@ struct VkComputeHub::Impl {
       VKHUB_LOGW("Device %s lacks FP16/16-bit storage; MNN64/128 will use CPU NEON", device_name.c_str());
     }
 
-    if (want_zncc || want_stereo) {
+    if (want_zncc) {
       auto sci = vkInit<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
       sci.magFilter = VK_FILTER_LINEAR;
       sci.minFilter = VK_FILTER_LINEAR;
@@ -1472,17 +1608,10 @@ struct VkComputeHub::Impl {
                  device_name.c_str(), subgroup_size, sub_props.supportedOperations);
     }
 
-    if (want_stereo && linear_sampler != VK_NULL_HANDLE) {
-      bool ok_bilat = createComputePipeline(
-          bilat_q8_spv, bilat_q8_spv_len, 2u, 1u, sizeof(BilatQ8Push),
-          bilat_dsl, bilat_pl, bilat_pipe, bilat_ds[0]);
-      if (ok_bilat) {
-        auto ds_ai = vkInit<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-        ds_ai.descriptorPool = desc_pool;
-        ds_ai.descriptorSetCount = 1;
-        ds_ai.pSetLayouts = &bilat_dsl;
-        ok_bilat = (vkAllocateDescriptorSets(device, &ds_ai, &bilat_ds[1]) == VK_SUCCESS);
-      }
+    if (want_stereo) {
+      const bool ok_bilat = createComputePipeline(
+          bilat_q8_spv, bilat_q8_spv_len, 3u, 0u, sizeof(BilatQ8Push),
+          bilat_dsl, bilat_pl, bilat_pipe, bilat_ds);
       const bool ok_rect = ok_bilat && createComputePipeline(
           stereo_rect_pyr_spv, stereo_rect_pyr_spv_len, 2u, 0u, sizeof(StereoRectPush),
           stereo_rect_dsl, stereo_rect_pl, stereo_rect_pipe, stereo_rect_ds);
@@ -1492,10 +1621,10 @@ struct VkComputeHub::Impl {
       if (ok_pyr) {
         stereo_ready = true;
       } else {
-        VKHUB_LOGW("Failed to create bilat_q8/stereo_rect_pyr/pyr_down pipelines (CPU stereo fallback active)");
+        VKHUB_LOGE("Failed to create Vulkan 1.3 bilat_q8/stereo_rect_pyr/pyr_down pipelines — CPU fallback disabled!");
       }
     } else {
-      VKHUB_LOGE("Device %s lacks R8 linear or compute limits for stereo pipeline — CPU fallback disabled!",
+      VKHUB_LOGE("Device %s lacks Vulkan 1.3 8/16-bit storage or int16/fp16 for stereo pipeline — CPU fallback disabled!",
                  device_name.c_str());
     }
 
@@ -1513,19 +1642,39 @@ struct VkComputeHub::Impl {
     } else {
       VKHUB_LOGE("Failed to create laser_ridge_filter compute pipeline — CPU fallback disabled!");
     }
+    if (createComputePipeline(
+            voxel_normals_spv, voxel_normals_spv_len, 5u, 0u, sizeof(VoxelNormalsPush),
+            voxel_norm_dsl, voxel_norm_pl, voxel_norm_pipe, voxel_norm_ds) &&
+        createComputePipeline(
+            voxel_normals_smooth_spv, voxel_normals_smooth_spv_len, 6u, 0u, sizeof(VoxelNormalsPush),
+            voxel_smooth_dsl, voxel_smooth_pl, voxel_smooth_pipe, voxel_smooth_ds)) {
+      voxel_normals_ready = true;
+    } else {
+      VKHUB_LOGE("Failed to create voxel_normals/voxel_normals_smooth compute pipelines — CPU fallback disabled!");
+    }
 
     if (!mnn64_ready && !mnn128_ready && !zncc_ready && !stereo_ready &&
-        !uw_gate_ready && !laser_ridge_ready) {
+        !uw_gate_ready && !laser_ridge_ready && !voxel_normals_ready) {
       destroyLocked(false);
       init_done.store(true, std::memory_order_release);
       return;
     }
 
     init_done.store(true, std::memory_order_release);
-    VKHUB_LOGI("Initialized on %s (API %u.%u, sg=%u, queues=%u/%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d)",
+    VKHUB_LOGI("Initialized on %s (API %u.%u active=%u.%u sync2=%d fullSg=%d maint4=%d s8=%d s16=%d i16=%d fp16=%d tsem=%d, sg=%u, queues=%u/%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d, voxNorm=%d)",
                device_name.c_str(),
                VK_VERSION_MAJOR(props2.properties.apiVersion),
                VK_VERSION_MINOR(props2.properties.apiVersion),
+               VK_VERSION_MAJOR(active_api_version),
+               VK_VERSION_MINOR(active_api_version),
+               int(sync2_ok),
+               int(full_subgroups_ok),
+               int(maint4_ok),
+               int(storage_8bit_ok),
+               int(storage_16bit_ok),
+               int(shader_int16_ok),
+               int(fp16_ok),
+               int(timeline_sem_ok),
                subgroup_size,
                share_queue ? 1u : 2u,
                best_qf_count,
@@ -1536,7 +1685,8 @@ struct VkComputeHub::Impl {
                int(zncc_ready),
                int(stereo_ready),
                int(uw_gate_ready),
-               int(laser_ridge_ready));
+               int(laser_ridge_ready),
+               int(voxel_normals_ready));
   }
 
   void destroyLocked(bool wait_idle) {
@@ -1546,18 +1696,16 @@ struct VkComputeHub::Impl {
     stereo_ready = false;
     uw_gate_ready = false;
     laser_ridge_ready = false;
+    voxel_normals_ready = false;
     cached_wide_valid = false;
     cached_wide_src_y = nullptr;
     for (int i = 0; i < 5; ++i) {
       bound_uw_gen[i] = 0u;
       bound_ridge_gen[i] = 0u;
     }
-    bound_bilat_img_gen[0] = 0u;
-    bound_bilat_img_gen[1] = 0u;
-    bound_bilat_pyr_gen[0] = 0u;
-    bound_bilat_pyr_gen[1] = 0u;
-    bound_bilat_q8_gen[0] = 0u;
-    bound_bilat_q8_gen[1] = 0u;
+    bound_bilat_stage_gen = 0u;
+    bound_bilat_pyr_gen = 0u;
+    bound_bilat_q8_gen = 0u;
     bound_rect_pyr_gen = 0u;
     bound_rect_q8_gen = 0u;
     bound_pyr_down_gen = 0u;
@@ -1586,8 +1734,6 @@ struct VkComputeHub::Impl {
       freeBuf(buf_ridge_pts);
       freeBuf(buf_ridge_codes);
 
-      freeImage2D(stereo_src_img[0]);
-      freeImage2D(stereo_src_img[1]);
       freeImageArray(dummy_img);
       if (linear_sampler) {
         vkDestroySampler(device, linear_sampler, nullptr);
@@ -1610,8 +1756,7 @@ struct VkComputeHub::Impl {
       if (bilat_pipe) { vkDestroyPipeline(device, bilat_pipe, nullptr); bilat_pipe = VK_NULL_HANDLE; }
       if (bilat_pl) { vkDestroyPipelineLayout(device, bilat_pl, nullptr); bilat_pl = VK_NULL_HANDLE; }
       if (bilat_dsl) { vkDestroyDescriptorSetLayout(device, bilat_dsl, nullptr); bilat_dsl = VK_NULL_HANDLE; }
-      bilat_ds[0] = VK_NULL_HANDLE;
-      bilat_ds[1] = VK_NULL_HANDLE;
+      bilat_ds = VK_NULL_HANDLE;
 
       if (stereo_rect_pipe) { vkDestroyPipeline(device, stereo_rect_pipe, nullptr); stereo_rect_pipe = VK_NULL_HANDLE; }
       if (stereo_rect_pl) { vkDestroyPipelineLayout(device, stereo_rect_pl, nullptr); stereo_rect_pl = VK_NULL_HANDLE; }
@@ -1632,6 +1777,16 @@ struct VkComputeHub::Impl {
       if (laser_ridge_pl) { vkDestroyPipelineLayout(device, laser_ridge_pl, nullptr); laser_ridge_pl = VK_NULL_HANDLE; }
       if (laser_ridge_dsl) { vkDestroyDescriptorSetLayout(device, laser_ridge_dsl, nullptr); laser_ridge_dsl = VK_NULL_HANDLE; }
       laser_ridge_ds = VK_NULL_HANDLE;
+
+      if (voxel_norm_pipe) { vkDestroyPipeline(device, voxel_norm_pipe, nullptr); voxel_norm_pipe = VK_NULL_HANDLE; }
+      if (voxel_norm_pl) { vkDestroyPipelineLayout(device, voxel_norm_pl, nullptr); voxel_norm_pl = VK_NULL_HANDLE; }
+      if (voxel_norm_dsl) { vkDestroyDescriptorSetLayout(device, voxel_norm_dsl, nullptr); voxel_norm_dsl = VK_NULL_HANDLE; }
+      voxel_norm_ds = VK_NULL_HANDLE;
+
+      if (voxel_smooth_pipe) { vkDestroyPipeline(device, voxel_smooth_pipe, nullptr); voxel_smooth_pipe = VK_NULL_HANDLE; }
+      if (voxel_smooth_pl) { vkDestroyPipelineLayout(device, voxel_smooth_pl, nullptr); voxel_smooth_pl = VK_NULL_HANDLE; }
+      if (voxel_smooth_dsl) { vkDestroyDescriptorSetLayout(device, voxel_smooth_dsl, nullptr); voxel_smooth_dsl = VK_NULL_HANDLE; }
+      voxel_smooth_ds = VK_NULL_HANDLE;
 
       if (pipe_cache) { vkDestroyPipelineCache(device, pipe_cache, nullptr); pipe_cache = VK_NULL_HANDLE; }
       if (desc_pool) { vkDestroyDescriptorPool(device, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
@@ -1682,22 +1837,8 @@ struct VkComputeHub::Impl {
 
     // Transition all newly created buckets UNDEFINED -> TRANSFER_DST_OPTIMAL.
     if (!beginCmd()) return false;
-    std::vector<VkImageMemoryBarrier> pre_barriers(out_buckets.size());
-    for (size_t s = 0; s < out_buckets.size(); ++s) {
-      auto b = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-      b.srcAccessMask = 0;
-      b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-      b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      b.image = out_buckets[s].image;
-      b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, out_buckets[s].layers};
-      pre_barriers[s] = b;
-    }
-    vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
-                         static_cast<uint32_t>(pre_barriers.size()), pre_barriers.data());
+    cmdImageArrayBarriers(cmd_buf, out_buckets.data(), out_buckets.size(),
+                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
 
     size_t stage_off = 0;
     struct PendingCopy {
@@ -1717,22 +1858,9 @@ struct VkComputeHub::Impl {
         pending_copies.clear();
       }
       if (final_batch) {
-        std::vector<VkImageMemoryBarrier> post_barriers(out_buckets.size());
-        for (size_t s = 0; s < out_buckets.size(); ++s) {
-          auto b = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-          b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-          b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-          b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-          b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-          b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-          b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-          b.image = out_buckets[s].image;
-          b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, out_buckets[s].layers};
-          post_barriers[s] = b;
-        }
-        vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
-                             static_cast<uint32_t>(post_barriers.size()), post_barriers.data());
+        cmdImageArrayBarriers(cmd_buf, out_buckets.data(), out_buckets.size(),
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
       }
       if (!submitAndWait()) return false;
       stage_off = 0;
@@ -1896,11 +2024,7 @@ struct VkComputeHub::Impl {
         vkCmdDispatch(cmd_buf, cnt, 1u, 1u);
       }
 
-      auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-      vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+      cmdComputeToHostBarrier(cmd_buf);
 
       if (!submitAndWait()) {
         cleanupBuckets();
@@ -2108,17 +2232,8 @@ bool VkComputeHub::buildVioPyramids(
   const size_t raw1_bytes = have_cam1 ? (static_cast<size_t>(raw1.cols) * static_cast<size_t>(raw1.rows)) : 0u;
   const size_t stage_bytes = have_cam1 ? (off1_bytes + raw1_bytes) : raw0_bytes;
 
-  if (!impl_->ensureImage2D(static_cast<uint32_t>(raw0.cols), static_cast<uint32_t>(raw0.rows),
-                            impl_->stereo_src_img[0])) {
-    return false;
-  }
-  if (have_cam1 &&
-      !impl_->ensureImage2D(static_cast<uint32_t>(raw1.cols), static_cast<uint32_t>(raw1.rows),
-                            impl_->stereo_src_img[1])) {
-    return false;
-  }
   if (!impl_->ensureBuf(impl_->buf_stereo_stage, stage_bytes,
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemKind::Upload) ||
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
       !impl_->ensureBuf(impl_->buf_bilat_q8, std::max<size_t>(256u, q8_bytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::DeviceLocal) ||
       !impl_->ensureBuf(impl_->buf_stereo_pyr, pyr_bytes,
@@ -2139,39 +2254,28 @@ bool VkComputeHub::buildVioPyramids(
   };
   uint8_t* stage_ptr = static_cast<uint8_t*>(impl_->buf_stereo_stage.mapped);
 
+  const uint64_t cur_stage_gen = impl_->buf_stereo_stage.gen;
   const uint64_t cur_pyr_gen = impl_->buf_stereo_pyr.gen;
   const uint64_t cur_q8_gen = impl_->buf_bilat_q8.gen;
-  const uint64_t cur_img0_gen = impl_->stereo_src_img[0].gen;
-  const uint64_t cur_img1_gen = have_cam1 ? impl_->stereo_src_img[1].gen : 0u;
-  const bool b0_changed =
-      (cur_pyr_gen == 0u || impl_->bound_bilat_pyr_gen[0] != cur_pyr_gen) ||
-      (cur_q8_gen == 0u || impl_->bound_bilat_q8_gen[0] != cur_q8_gen) ||
-      (cur_img0_gen == 0u || impl_->bound_bilat_img_gen[0] != cur_img0_gen);
-  const bool b1_changed = have_cam1 && (
-      (cur_pyr_gen == 0u || impl_->bound_bilat_pyr_gen[1] != cur_pyr_gen) ||
-      (cur_q8_gen == 0u || impl_->bound_bilat_q8_gen[1] != cur_q8_gen) ||
-      (cur_img1_gen == 0u || impl_->bound_bilat_img_gen[1] != cur_img1_gen));
+  const bool bilat_changed =
+      (cur_pyr_gen == 0u || impl_->bound_bilat_pyr_gen != cur_pyr_gen) ||
+      (cur_q8_gen == 0u || impl_->bound_bilat_q8_gen != cur_q8_gen) ||
+      (cur_stage_gen == 0u || impl_->bound_bilat_stage_gen != cur_stage_gen);
   const bool rect_changed = want_stereo && (
       (cur_pyr_gen == 0u || impl_->bound_rect_pyr_gen != cur_pyr_gen) ||
       (cur_q8_gen == 0u || impl_->bound_rect_q8_gen != cur_q8_gen));
   const bool pyrd_changed = (cur_pyr_gen == 0u || impl_->bound_pyr_down_gen != cur_pyr_gen);
 
-  if (b0_changed || b1_changed || rect_changed || pyrd_changed) {
+  if (bilat_changed || rect_changed || pyrd_changed) {
     VkDescriptorBufferInfo pyr_binfo{impl_->buf_stereo_pyr.buf, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo q8_binfo{impl_->buf_bilat_q8.buf, 0, VK_WHOLE_SIZE};
-    VkDescriptorImageInfo iinfo0{impl_->linear_sampler, impl_->stereo_src_img[0].view,
-                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo iinfo1{};
-    if (have_cam1) {
-      iinfo1 = {impl_->linear_sampler, impl_->stereo_src_img[1].view,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    }
+    VkDescriptorBufferInfo stage_binfo{impl_->buf_stereo_stage.buf, 0, VK_WHOLE_SIZE};
 
-    VkWriteDescriptorSet writes[9];
+    VkWriteDescriptorSet writes[6];
     uint32_t wcnt = 0u;
-    if (b0_changed) {
+    if (bilat_changed) {
       writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[0];
+      writes[wcnt].dstSet = impl_->bilat_ds;
       writes[wcnt].dstBinding = 0u;
       writes[wcnt].descriptorCount = 1u;
       writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -2179,7 +2283,7 @@ bool VkComputeHub::buildVioPyramids(
       ++wcnt;
 
       writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[0];
+      writes[wcnt].dstSet = impl_->bilat_ds;
       writes[wcnt].dstBinding = 1u;
       writes[wcnt].descriptorCount = 1u;
       writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -2187,45 +2291,16 @@ bool VkComputeHub::buildVioPyramids(
       ++wcnt;
 
       writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[0];
+      writes[wcnt].dstSet = impl_->bilat_ds;
       writes[wcnt].dstBinding = 2u;
       writes[wcnt].descriptorCount = 1u;
-      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      writes[wcnt].pImageInfo = &iinfo0;
-      ++wcnt;
-
-      impl_->bound_bilat_pyr_gen[0] = cur_pyr_gen;
-      impl_->bound_bilat_q8_gen[0] = cur_q8_gen;
-      impl_->bound_bilat_img_gen[0] = cur_img0_gen;
-    }
-    if (b1_changed) {
-      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[1];
-      writes[wcnt].dstBinding = 0u;
-      writes[wcnt].descriptorCount = 1u;
       writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[wcnt].pBufferInfo = &pyr_binfo;
+      writes[wcnt].pBufferInfo = &stage_binfo;
       ++wcnt;
 
-      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[1];
-      writes[wcnt].dstBinding = 1u;
-      writes[wcnt].descriptorCount = 1u;
-      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[wcnt].pBufferInfo = &q8_binfo;
-      ++wcnt;
-
-      writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-      writes[wcnt].dstSet = impl_->bilat_ds[1];
-      writes[wcnt].dstBinding = 2u;
-      writes[wcnt].descriptorCount = 1u;
-      writes[wcnt].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      writes[wcnt].pImageInfo = &iinfo1;
-      ++wcnt;
-
-      impl_->bound_bilat_pyr_gen[1] = cur_pyr_gen;
-      impl_->bound_bilat_q8_gen[1] = cur_q8_gen;
-      impl_->bound_bilat_img_gen[1] = cur_img1_gen;
+      impl_->bound_bilat_pyr_gen = cur_pyr_gen;
+      impl_->bound_bilat_q8_gen = cur_q8_gen;
+      impl_->bound_bilat_stage_gen = cur_stage_gen;
     }
     if (rect_changed) {
       writes[wcnt] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -2304,38 +2379,6 @@ bool VkComputeHub::buildVioPyramids(
 
     if (!impl_->beginCmd()) return false;
 
-    auto pre0 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    pre0.srcAccessMask = 0;
-    pre0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    pre0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    pre0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    pre0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre0.image = impl_->stereo_src_img[0].image;
-    pre0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1u, &pre0);
-
-    VkBufferImageCopy reg0{};
-    reg0.bufferOffset = 0u;
-    reg0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-    reg0.imageExtent = {static_cast<uint32_t>(raw0.cols), static_cast<uint32_t>(raw0.rows), 1u};
-    vkCmdCopyBufferToImage(impl_->cmd_buf, impl_->buf_stereo_stage.buf,
-                           impl_->stereo_src_img[0].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1u, &reg0);
-
-    auto rd0 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    rd0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    rd0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    rd0.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    rd0.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    rd0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd0.image = impl_->stereo_src_img[0].image;
-    rd0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1u, &rd0);
-
     const uint32_t raw0_words = (static_cast<uint32_t>(raw0.cols) + 3u) / 4u;
     const uint32_t b0_gx = (raw0_words + 15u) / 16u;
     const uint32_t b0_gy = (static_cast<uint32_t>(raw0.rows) + 7u) / 8u;
@@ -2345,18 +2388,15 @@ bool VkComputeHub::buildVioPyramids(
     bp0.q8_stride_u32 = q8_stride_u32[0];
     bp0.q8_offset_u32 = q8_off_u32[0];
     bp0.flags = packBilatFlags(false, true, cfg.cam0.bilat_sigma_r);
+    bp0.src_offset_bytes = 0u;
     vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
-                            0u, 1u, &impl_->bilat_ds[0], 0u, nullptr);
+                            0u, 1u, &impl_->bilat_ds, 0u, nullptr);
     vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                        0u, sizeof(bp0), &bp0);
     vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
 
-    auto q8_b0 = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    q8_b0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    q8_b0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &q8_b0, 0, nullptr, 0, nullptr);
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
 
     const uint32_t rect_gx = (st_stride_u32[0] + 15u) / 16u;
     const uint32_t rect_gy = (static_cast<uint32_t>(cfg.dst_h) + 7u) / 8u;
@@ -2374,11 +2414,7 @@ bool VkComputeHub::buildVioPyramids(
       vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
                               0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
       for (int l = 1; l <= st_actual_max; ++l) {
-        auto cb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-        cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &cb, 0, nullptr, 0, nullptr);
+        impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
         const uint32_t pyr_gx = (static_cast<uint32_t>(st_lvl_w[l]) + 31u) / 32u;
         const uint32_t pyr_gy = (static_cast<uint32_t>(st_lvl_h[l]) + 7u) / 8u;
         const PyrDownPush pd0{
@@ -2393,11 +2429,7 @@ bool VkComputeHub::buildVioPyramids(
       }
     }
 
-    auto mb0 = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    mb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb0.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb0, 0, nullptr, 0, nullptr);
+    impl_->cmdComputeToHostBarrier(impl_->cmd_buf);
 
     if (!impl_->submitAsync()) return false;
 
@@ -2427,40 +2459,8 @@ bool VkComputeHub::buildVioPyramids(
       return true;
     }
 
-    // Pass 2: Build `stereo1` (cam1 rectified) while `PRIME` runs temporal KLT + PoseLib on `stereo0`.
+    // Pass 2: Build `stereo1` (cam1 rectified) while VIO runs temporal KLT + PoseLib on `stereo0`.
     if (!impl_->beginCmd()) return false;
-
-    auto pre1 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    pre1.srcAccessMask = 0;
-    pre1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    pre1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    pre1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    pre1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre1.image = impl_->stereo_src_img[1].image;
-    pre1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1u, &pre1);
-
-    VkBufferImageCopy reg1{};
-    reg1.bufferOffset = static_cast<VkDeviceSize>(off1_bytes);
-    reg1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-    reg1.imageExtent = {static_cast<uint32_t>(raw1.cols), static_cast<uint32_t>(raw1.rows), 1u};
-    vkCmdCopyBufferToImage(impl_->cmd_buf, impl_->buf_stereo_stage.buf,
-                           impl_->stereo_src_img[1].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1u, &reg1);
-
-    auto rd1 = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    rd1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    rd1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    rd1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    rd1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    rd1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd1.image = impl_->stereo_src_img[1].image;
-    rd1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1u, &rd1);
 
     const uint32_t raw1_words = (static_cast<uint32_t>(raw1.cols) + 3u) / 4u;
     const uint32_t b1_gx = (raw1_words + 15u) / 16u;
@@ -2471,18 +2471,15 @@ bool VkComputeHub::buildVioPyramids(
     bp1.q8_stride_u32 = q8_stride_u32[1];
     bp1.q8_offset_u32 = q8_off_u32[1];
     bp1.flags = packBilatFlags(false, true, cfg.cam1.bilat_sigma_r);
+    bp1.src_offset_bytes = static_cast<uint32_t>(off1_bytes);
     vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
-                            0u, 1u, &impl_->bilat_ds[1], 0u, nullptr);
+                            0u, 1u, &impl_->bilat_ds, 0u, nullptr);
     vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                        0u, sizeof(bp1), &bp1);
     vkCmdDispatch(impl_->cmd_buf, b1_gx, b1_gy, 1u);
 
-    auto q8_b1 = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    q8_b1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    q8_b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &q8_b1, 0, nullptr, 0, nullptr);
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
 
     const StereoRectPush pc1 = makeRectPush(
         cfg.cam1, raw1.cols, raw1.rows, q8_stride_u32[1], q8_off_u32[1], cam1_off_u32[0]);
@@ -2498,11 +2495,7 @@ bool VkComputeHub::buildVioPyramids(
       vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
                               0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
       for (int l = 1; l <= st_actual_max; ++l) {
-        auto cb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-        cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &cb, 0, nullptr, 0, nullptr);
+        impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
         const uint32_t pyr_gx = (static_cast<uint32_t>(st_lvl_w[l]) + 31u) / 32u;
         const uint32_t pyr_gy = (static_cast<uint32_t>(st_lvl_h[l]) + 7u) / 8u;
         const PyrDownPush pd1{
@@ -2517,11 +2510,7 @@ bool VkComputeHub::buildVioPyramids(
       }
     }
 
-    auto mb1 = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    mb1.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb1.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb1, 0, nullptr, 0, nullptr);
+    impl_->cmdComputeToHostBarrier(impl_->cmd_buf);
 
     if (!impl_->submitAndWait()) return false;
     impl_->invalidateBufRange(impl_->buf_stereo_pyr, cam0_pyr_bytes, pyr_bytes - cam0_pyr_bytes);
@@ -2539,65 +2528,16 @@ bool VkComputeHub::buildVioPyramids(
 
   if (!impl_->beginCmd()) return false;
 
-  const uint32_t num_imgs = have_cam1 ? 2u : 1u;
-  VkImageMemoryBarrier pre_barriers[2];
-  for (uint32_t i = 0; i < num_imgs; ++i) {
-    pre_barriers[i] = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    pre_barriers[i].srcAccessMask = 0;
-    pre_barriers[i].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    pre_barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    pre_barriers[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    pre_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    pre_barriers[i].image = impl_->stereo_src_img[i].image;
-    pre_barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-  }
-  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, num_imgs, pre_barriers);
-
-  VkBufferImageCopy reg0{};
-  reg0.bufferOffset = 0u;
-  reg0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-  reg0.imageExtent = {static_cast<uint32_t>(raw0.cols), static_cast<uint32_t>(raw0.rows), 1u};
-  vkCmdCopyBufferToImage(impl_->cmd_buf, impl_->buf_stereo_stage.buf,
-                         impl_->stereo_src_img[0].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         1u, &reg0);
-
-  if (have_cam1) {
-    VkBufferImageCopy reg1{};
-    reg1.bufferOffset = static_cast<VkDeviceSize>(off1_bytes);
-    reg1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
-    reg1.imageExtent = {static_cast<uint32_t>(raw1.cols), static_cast<uint32_t>(raw1.rows), 1u};
-    vkCmdCopyBufferToImage(impl_->cmd_buf, impl_->buf_stereo_stage.buf,
-                           impl_->stereo_src_img[1].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1u, &reg1);
-  }
-
-  VkImageMemoryBarrier rd_barriers[2];
-  for (uint32_t i = 0; i < num_imgs; ++i) {
-    rd_barriers[i] = vkInit<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    rd_barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    rd_barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    rd_barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    rd_barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    rd_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    rd_barriers[i].image = impl_->stereo_src_img[i].image;
-    rd_barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-  }
-  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, num_imgs, rd_barriers);
-
-  // Stage 1: Shared-memory 3x3 bilateral filter ONCE per camera.
+  // Stage 1: Vulkan 1.3 direct-SSBO shared-memory 3x3 bilateral filter ONCE per camera.
   vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
+                          0u, 1u, &impl_->bilat_ds, 0u, nullptr);
   const uint32_t raw0_words = (static_cast<uint32_t>(raw0.cols) + 3u) / 4u;
   const uint32_t b0_gx = (raw0_words + 15u) / 16u;
   const uint32_t b0_gy = (static_cast<uint32_t>(raw0.rows) + 7u) / 8u;
   const bool same_cam0_sigma =
       !want_mono || !want_stereo || (std::fabs(mono_bilat_sigma_r - cfg.cam0.bilat_sigma_r) <= 1e-3f);
   if (want_mono || want_stereo) {
-    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
-                            0u, 1u, &impl_->bilat_ds[0], 0u, nullptr);
     if (same_cam0_sigma) {
       BilatQ8Push bp0{};
       bp0.src_w = static_cast<uint32_t>(raw0.cols);
@@ -2608,6 +2548,7 @@ bool VkComputeHub::buildVioPyramids(
       bp0.q8_offset_u32 = want_stereo ? q8_off_u32[0] : 0u;
       bp0.flags = packBilatFlags(
           want_mono, want_stereo, want_mono ? mono_bilat_sigma_r : cfg.cam0.bilat_sigma_r);
+      bp0.src_offset_bytes = 0u;
       vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                          0u, sizeof(bp0), &bp0);
       vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
@@ -2618,6 +2559,7 @@ bool VkComputeHub::buildVioPyramids(
       bpm.mono_stride_u32 = mono_stride_u32[0];
       bpm.mono_offset_u32 = mono_off_u32[0];
       bpm.flags = packBilatFlags(true, false, mono_bilat_sigma_r);
+      bpm.src_offset_bytes = 0u;
       vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                          0u, sizeof(bpm), &bpm);
       vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
@@ -2628,6 +2570,7 @@ bool VkComputeHub::buildVioPyramids(
       bpc0.q8_stride_u32 = q8_stride_u32[0];
       bpc0.q8_offset_u32 = q8_off_u32[0];
       bpc0.flags = packBilatFlags(false, true, cfg.cam0.bilat_sigma_r);
+      bpc0.src_offset_bytes = 0u;
       vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                          0u, sizeof(bpc0), &bpc0);
       vkCmdDispatch(impl_->cmd_buf, b0_gx, b0_gy, 1u);
@@ -2645,20 +2588,15 @@ bool VkComputeHub::buildVioPyramids(
       bp1.q8_stride_u32 = q8_stride_u32[1];
       bp1.q8_offset_u32 = q8_off_u32[1];
       bp1.flags = packBilatFlags(false, true, cfg.cam1.bilat_sigma_r);
-      vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->bilat_pl,
-                              0u, 1u, &impl_->bilat_ds[1], 0u, nullptr);
+      bp1.src_offset_bytes = static_cast<uint32_t>(off1_bytes);
       vkCmdPushConstants(impl_->cmd_buf, impl_->bilat_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                          0u, sizeof(bp1), &bp1);
       vkCmdDispatch(impl_->cmd_buf, b1_gx, b1_gy, 1u);
     }
 
-    auto q8_barrier = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-    q8_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    q8_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &q8_barrier, 0, nullptr, 0, nullptr);
+    impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
 
-    // Stage 2: Exact FP32 Brown-Conrady undistort+rectify + FP32 2x2 bilinear over Q8.8 buffers.
+    // Stage 2: Exact FP32 Brown-Conrady undistort+rectify + native uint16 Q8.8 2x2 bilinear.
     vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pipe);
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->stereo_rect_pl,
                             0u, 1u, &impl_->stereo_rect_ds, 0u, nullptr);
@@ -2686,11 +2624,7 @@ bool VkComputeHub::buildVioPyramids(
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pyr_down_pl,
                             0u, 1u, &impl_->pyr_down_ds, 0u, nullptr);
     for (int l = 1; l <= max_any_level; ++l) {
-      auto cb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-      cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-      vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &cb, 0, nullptr, 0, nullptr);
+      impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
 
       if (want_mono && l <= mono_actual_max) {
         const uint32_t pyr_gx = (static_cast<uint32_t>(mono_lvl_w[l]) + 31u) / 32u;
@@ -2734,11 +2668,7 @@ bool VkComputeHub::buildVioPyramids(
     }
   }
 
-  auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(impl_->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1u, &mb, 0, nullptr, 0, nullptr);
+  impl_->cmdComputeToHostBarrier(impl_->cmd_buf);
 
   if (!impl_->submitAndWait()) return false;
 
@@ -2965,11 +2895,7 @@ static bool matchMnnBatchCommon(
                          0, sizeof(pc), &pc);
       vkCmdDispatch(impl->cmd_buf, static_cast<uint32_t>(n), 1u, 1u);
 
-      auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-      vkCmdPipelineBarrier(impl->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+      impl->cmdComputeToHostBarrier(impl->cmd_buf);
 
       if (!impl->submitAndWait()) return false;
       impl->invalidateBuf(impl->buf_match_out);
@@ -3443,12 +3369,7 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   vkCmdPushConstants(impl_->laser_cmd_buf, impl_->uw_gate_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                      0, sizeof(pc), &pc);
   vkCmdDispatch(impl_->laser_cmd_buf, rawCount, 1u, 1u);
-
-  auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(impl_->laser_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  impl_->cmdComputeToHostBarrier(impl_->laser_cmd_buf);
 
   if (!impl_->submitLaserAndWait()) {
     VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: submitLaserAndWait failed (pts=%u)", rawCount);
@@ -3497,8 +3418,10 @@ bool VkComputeHub::classifyLaserRidgePoints(
   }
 
   const uint32_t count = static_cast<uint32_t>(pts.size());
+  const bool interleavedUv = (cfg.uvInterleaved == 1 || cfg.uvInterleaved == 2);
   const size_t yBytes = (static_cast<size_t>(cfg.yBandLen) + 3u) & ~size_t(3u);
-  const size_t uvBytes = (static_cast<size_t>(cfg.uvBandLen) + 3u) & ~size_t(3u);
+  const size_t uBytes = (static_cast<size_t>(cfg.uvBandLen) + 3u) & ~size_t(3u);
+  const size_t vBytes = interleavedUv ? 256u : uBytes;
   const size_t ptBytes = static_cast<size_t>(count) * sizeof(LaserRidgePointIn);
   const size_t codeBytes = static_cast<size_t>(count) * sizeof(int32_t);
 
@@ -3507,41 +3430,55 @@ bool VkComputeHub::classifyLaserRidgePoints(
   impl_->cached_wide_valid = false;
   if (!impl_->ensureBuf(impl_->buf_wide_y, std::max<size_t>(256u, yBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
-      !impl_->ensureBuf(impl_->buf_wide_u, std::max<size_t>(256u, uvBytes),
+      !impl_->ensureBuf(impl_->buf_wide_u, std::max<size_t>(256u, uBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
-      !impl_->ensureBuf(impl_->buf_wide_v, std::max<size_t>(256u, uvBytes),
+      !impl_->ensureBuf(impl_->buf_wide_v, std::max<size_t>(256u, vBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback) ||
       !impl_->ensureBuf(impl_->buf_ridge_pts, std::max<size_t>(256u, ptBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
       !impl_->ensureBuf(impl_->buf_ridge_codes, std::max<size_t>(256u, codeBytes),
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
     VKHUB_LOGE("classifyLaserRidgePoints FAILED: ensureBuf failed (pts=%u y=%zu uv=%zu)",
-               count, yBytes, uvBytes);
+               count, yBytes, uBytes);
     return false;
   }
 
   auto* dstY = static_cast<uint8_t*>(impl_->buf_wide_y.mapped);
   auto* dstU = static_cast<uint8_t*>(impl_->buf_wide_u.mapped);
-  auto* dstV = static_cast<uint8_t*>(impl_->buf_wide_v.mapped);
+  auto* dstV = interleavedUv ? nullptr : static_cast<uint8_t*>(impl_->buf_wide_v.mapped);
   if (!fillYuv(dstY, dstU, dstV)) return false;
   for (size_t k = static_cast<size_t>(cfg.yBandLen); k < yBytes; ++k) dstY[k] = 0u;
-  for (size_t k = static_cast<size_t>(cfg.uvBandLen); k < uvBytes; ++k) {
-    dstU[k] = 0u;
-    dstV[k] = 0u;
+  for (size_t k = static_cast<size_t>(cfg.uvBandLen); k < uBytes; ++k) dstU[k] = 0u;
+  if (dstV) {
+    for (size_t k = static_cast<size_t>(cfg.uvBandLen); k < vBytes; ++k) dstV[k] = 0u;
   }
 
   std::memcpy(impl_->buf_ridge_pts.mapped, pts.data(), ptBytes);
-  impl_->flushBuf(impl_->buf_wide_y);
-  impl_->flushBuf(impl_->buf_wide_u);
-  impl_->flushBuf(impl_->buf_wide_v);
-  impl_->flushBuf(impl_->buf_ridge_pts);
+  impl_->flushBufRange(impl_->buf_wide_y, 0u, yBytes);
+  impl_->flushBufRange(impl_->buf_wide_u, 0u, uBytes);
+  if (dstV) impl_->flushBufRange(impl_->buf_wide_v, 0u, vBytes);
+  impl_->flushBufRange(impl_->buf_ridge_pts, 0u, ptBytes);
 
   // Record cached Wide YUV band metadata for instant DiodeRayV3 reuse on the exact same frame.
+  // For interleaved NV12/NV21 (`uvInterleaved` 1 or 2), expose exact U and V pointers into the
+  // single staged `dstU` plane so DiodeRayV3 stays zero-copy with half the gralloc memcpy traffic!
+  const uint8_t* cachedU = dstU;
+  const uint8_t* cachedV = dstV;
+  int cachedUvLen = cfg.uvBandLen;
+  if (cfg.uvInterleaved == 1 && cfg.uvBandLen > 1) {
+    cachedU = dstU;
+    cachedV = dstU + 1;
+    cachedUvLen = cfg.uvBandLen - 1;
+  } else if (cfg.uvInterleaved == 2 && cfg.uvBandLen > 1) {
+    cachedU = dstU + 1;
+    cachedV = dstU;
+    cachedUvLen = cfg.uvBandLen - 1;
+  }
   impl_->cached_wide_src_y = srcYPtr;
   impl_->cached_wide_band = CachedWideYuvBand{
-      dstY, dstU, dstV,
+      dstY, cachedU, cachedV,
       cfg.yRowBase, cfg.yRowHi, cfg.yBandLen,
-      cfg.uvRowBase, cfg.uvRowHi, cfg.uvBandLen,
+      cfg.uvRowBase, cfg.uvRowHi, cachedUvLen,
       cfg.width, cfg.height, cfg.yStride, cfg.uvStride, cfg.uvPixStride,
   };
   impl_->cached_wide_valid = (srcYPtr != nullptr);
@@ -3601,18 +3538,13 @@ bool VkComputeHub::classifyLaserRidgePoints(
       cfg.shDist,
       cfg.shOuter,
       cfg.mode,
-      0u,
+      cfg.uvInterleaved,
   };
   vkCmdPushConstants(impl_->laser_cmd_buf, impl_->laser_ridge_pl, VK_SHADER_STAGE_COMPUTE_BIT,
                      0, sizeof(pc), &pc);
   const uint32_t wgX = (count + 63u) / 64u;
   vkCmdDispatch(impl_->laser_cmd_buf, wgX, 1u, 1u);
-
-  auto mb = vkInit<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-  vkCmdPipelineBarrier(impl_->laser_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  impl_->cmdComputeToHostBarrier(impl_->laser_cmd_buf);
 
   if (!impl_->submitLaserAndWait()) {
     VKHUB_LOGE("classifyLaserRidgePoints FAILED: submitLaserAndWait failed (pts=%u)", count);
@@ -3660,6 +3592,174 @@ bool VkComputeHub::tryBorrowCachedWideYuvBand(
   }
   if (needYRowLo < b.yRowBase || needYRowHi > b.yRowHi) return false;
   out_band = b;
+  return true;
+}
+
+bool VkComputeHub::estimateVoxelCameraNormalsGpu(
+    size_t hash_capacity,
+    const std::function<void(VoxelHashSlot* dst)>& fill_hash_slots,
+    const int32_t* vox_coords3,
+    const float* out_xyz_m,
+    const float* out_cam_m,
+    const float* out_weights,
+    int count,
+    float vox_m,
+    std::vector<float>& out_normals) {
+  if (count <= 0 || !fill_hash_slots || !vox_coords3 || !out_xyz_m || !out_cam_m || !out_weights ||
+      hash_capacity == 0u || (hash_capacity & (hash_capacity - 1u)) != 0u) {
+    return false;
+  }
+  if (!impl_->init_done.load(std::memory_order_acquire)) {
+    std::lock_guard<std::timed_mutex> init_lk(impl_->mtx);
+    impl_->ensureInitializedLocked();
+  }
+  std::lock_guard<std::timed_mutex> lock(impl_->mtx);
+  if (!impl_->voxel_normals_ready) {
+    VKHUB_LOGE("estimateVoxelCameraNormalsGpu FAILED: Vulkan 1.3 voxel normal pipelines not ready");
+    return false;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t n = static_cast<size_t>(count);
+  const size_t hash_bytes = hash_capacity * sizeof(VoxelHashSlot);
+  const size_t vec4_bytes = n * 16u;
+  const size_t max_ssbo = std::min<size_t>(impl_->limits.maxStorageBufferRange, kMaxSafeSsboBytes);
+  if (hash_bytes > max_ssbo || vec4_bytes > max_ssbo) {
+    VKHUB_LOGE("estimateVoxelCameraNormalsGpu FAILED: SSBO size exceeds limit (hash=%zu vec4=%zu max=%zu)",
+               hash_bytes, vec4_bytes, max_ssbo);
+    return false;
+  }
+
+  GpuBuf buf_hash, buf_coords, buf_pos_w, buf_cam, buf_raw_n, buf_smooth_n;
+  struct BufGuard {
+    Impl* impl;
+    GpuBuf* bufs[6];
+    ~BufGuard() {
+      for (GpuBuf* b : bufs) impl->freeBuf(*b);
+    }
+  } guard{impl_, {&buf_hash, &buf_coords, &buf_pos_w, &buf_cam, &buf_raw_n, &buf_smooth_n}};
+
+  if (!impl_->ensureBuf(buf_hash, hash_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(buf_coords, vec4_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(buf_pos_w, vec4_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(buf_cam, vec4_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Upload) ||
+      !impl_->ensureBuf(buf_raw_n, vec4_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::DeviceLocal) ||
+      !impl_->ensureBuf(buf_smooth_n, vec4_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemKind::Readback)) {
+    VKHUB_LOGE("estimateVoxelCameraNormalsGpu FAILED: buffer allocation failed for %d voxels", count);
+    return false;
+  }
+
+  fill_hash_slots(static_cast<VoxelHashSlot*>(buf_hash.mapped));
+  auto* dst_coords = static_cast<int32_t*>(buf_coords.mapped);
+  auto* dst_pos_w = static_cast<float*>(buf_pos_w.mapped);
+  auto* dst_cam = static_cast<float*>(buf_cam.mapped);
+  for (size_t i = 0; i < n; ++i) {
+    const size_t i3 = i * 3u;
+    const size_t i4 = i * 4u;
+    dst_coords[i4 + 0u] = vox_coords3[i3 + 0u];
+    dst_coords[i4 + 1u] = vox_coords3[i3 + 1u];
+    dst_coords[i4 + 2u] = vox_coords3[i3 + 2u];
+    dst_coords[i4 + 3u] = 0;
+    dst_pos_w[i4 + 0u] = out_xyz_m[i3 + 0u];
+    dst_pos_w[i4 + 1u] = out_xyz_m[i3 + 1u];
+    dst_pos_w[i4 + 2u] = out_xyz_m[i3 + 2u];
+    dst_pos_w[i4 + 3u] = std::min(16.0f, out_weights[i]);
+    dst_cam[i4 + 0u] = out_cam_m[i3 + 0u];
+    dst_cam[i4 + 1u] = out_cam_m[i3 + 1u];
+    dst_cam[i4 + 2u] = out_cam_m[i3 + 2u];
+    dst_cam[i4 + 3u] = 0.0f;
+  }
+  impl_->flushBufRange(buf_hash, 0u, hash_bytes);
+  impl_->flushBufRange(buf_coords, 0u, vec4_bytes);
+  impl_->flushBufRange(buf_pos_w, 0u, vec4_bytes);
+  impl_->flushBufRange(buf_cam, 0u, vec4_bytes);
+
+  const VkDescriptorBufferInfo binfos[6] = {
+      {buf_hash.buf, 0, VK_WHOLE_SIZE},
+      {buf_coords.buf, 0, VK_WHOLE_SIZE},
+      {buf_pos_w.buf, 0, VK_WHOLE_SIZE},
+      {buf_cam.buf, 0, VK_WHOLE_SIZE},
+      {buf_raw_n.buf, 0, VK_WHOLE_SIZE},
+      {buf_smooth_n.buf, 0, VK_WHOLE_SIZE},
+  };
+  VkWriteDescriptorSet writes[11];
+  for (uint32_t i = 0; i < 5u; ++i) {
+    writes[i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    writes[i].dstSet = impl_->voxel_norm_ds;
+    writes[i].dstBinding = i;
+    writes[i].descriptorCount = 1u;
+    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[i].pBufferInfo = &binfos[i];
+  }
+  for (uint32_t i = 0; i < 6u; ++i) {
+    writes[5u + i] = vkInit<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    writes[5u + i].dstSet = impl_->voxel_smooth_ds;
+    writes[5u + i].dstBinding = i;
+    writes[5u + i].descriptorCount = 1u;
+    writes[5u + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[5u + i].pBufferInfo = &binfos[i];
+  }
+  vkUpdateDescriptorSets(impl_->device, 11u, writes, 0, nullptr);
+
+  const auto t1 = std::chrono::steady_clock::now();
+  if (!impl_->beginCmd()) return false;
+
+  const float sigma2 = std::max(1e-8f, (2.2f * vox_m) * (2.2f * vox_m));
+  const float inv_two_sigma2 = 0.5f / sigma2;
+  const uint32_t hash_mask = static_cast<uint32_t>(hash_capacity - 1u);
+  const uint32_t max_wg_x = std::min<uint32_t>(impl_->limits.maxComputeWorkGroupCount[0], 65535u);
+  const uint32_t max_chunk = max_wg_x * 64u;
+
+  // Pass 1: 27/125-neighbor PCA camera-oriented normals
+  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->voxel_norm_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->voxel_norm_pl,
+                          0u, 1u, &impl_->voxel_norm_ds, 0u, nullptr);
+  for (uint32_t off = 0u; off < static_cast<uint32_t>(count); off += max_chunk) {
+    const uint32_t chunk = std::min<uint32_t>(max_chunk, static_cast<uint32_t>(count) - off);
+    const VoxelNormalsPush pc{off, chunk, hash_mask, inv_two_sigma2};
+    vkCmdPushConstants(impl_->cmd_buf, impl_->voxel_norm_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, (chunk + 63u) / 64u, 1u, 1u);
+  }
+
+  impl_->cmdComputeToComputeBarrier(impl_->cmd_buf);
+
+  // Pass 2: 26-neighbor bilateral crease-preserving normal smoothing
+  vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->voxel_smooth_pipe);
+  vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->voxel_smooth_pl,
+                          0u, 1u, &impl_->voxel_smooth_ds, 0u, nullptr);
+  for (uint32_t off = 0u; off < static_cast<uint32_t>(count); off += max_chunk) {
+    const uint32_t chunk = std::min<uint32_t>(max_chunk, static_cast<uint32_t>(count) - off);
+    const VoxelNormalsPush pc{off, chunk, hash_mask, inv_two_sigma2};
+    vkCmdPushConstants(impl_->cmd_buf, impl_->voxel_smooth_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0u, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, (chunk + 63u) / 64u, 1u, 1u);
+  }
+
+  impl_->cmdComputeToHostBarrier(impl_->cmd_buf);
+  if (!impl_->submitAndWait()) {
+    VKHUB_LOGE("estimateVoxelCameraNormalsGpu FAILED: Vulkan submit/wait failed for %d voxels", count);
+    return false;
+  }
+
+  const auto t2 = std::chrono::steady_clock::now();
+  impl_->invalidateBufRange(buf_smooth_n, 0u, vec4_bytes);
+  const auto* src_n = static_cast<const float*>(buf_smooth_n.mapped);
+  out_normals.resize(n * 3u);
+  for (size_t i = 0; i < n; ++i) {
+    const size_t i3 = i * 3u;
+    const size_t i4 = i * 4u;
+    out_normals[i3 + 0u] = src_n[i4 + 0u];
+    out_normals[i3 + 1u] = src_n[i4 + 1u];
+    out_normals[i3 + 2u] = src_n[i4 + 2u];
+  }
+  const auto t3 = std::chrono::steady_clock::now();
+  VKHUB_LOGI("estimateVoxelCameraNormalsGpu: %d voxels (hashCap=%zu) in %.2f ms (up=%.2f gpu=%.2f read=%.2f)",
+             count, hash_capacity,
+             std::chrono::duration<double, std::milli>(t3 - t0).count(),
+             std::chrono::duration<double, std::milli>(t1 - t0).count(),
+             std::chrono::duration<double, std::milli>(t2 - t1).count(),
+             std::chrono::duration<double, std::milli>(t3 - t2).count());
   return true;
 }
 

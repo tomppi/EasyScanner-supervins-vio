@@ -570,7 +570,74 @@ class VioRunner(
     // drawn by the UI thread while the VIO thread appends: must be thread-safe
     internal val trajectory = java.util.concurrent.CopyOnWriteArrayList<FloatArray>()
     internal val odometer = VioOdometer()
-    internal class LaserMaskSnapshot(val px: FloatArray, val w: Int, val h: Int)
+    internal class LaserMaskSnapshot(val px: FloatArray, val w: Int, val h: Int) {
+        val hasGrid: Boolean
+        val px640: FloatArray
+        val cellHead: IntArray
+        val ptNext: IntArray
+
+        init {
+            val nPts = if (w > 0 && h > 0) px.size / 2 else 0
+            if (nPts > 0) {
+                val sx = 640f / w
+                val sy = 480f / h
+                val p640 = FloatArray(nPts * 2)
+                val head = IntArray(GRID_W * GRID_H) { -1 }
+                val next = IntArray(nPts)
+                for (i in 0 until nPts) {
+                    val lx = px[i * 2] * sx
+                    val ly = px[i * 2 + 1] * sy
+                    p640[i * 2] = lx
+                    p640[i * 2 + 1] = ly
+                    val cx = (lx.toInt() shr 4).coerceIn(0, GRID_W - 1)
+                    val cy = (ly.toInt() shr 4).coerceIn(0, GRID_H - 1)
+                    val cell = cy * GRID_W + cx
+                    next[i] = head[cell]
+                    head[cell] = i
+                }
+                hasGrid = true
+                px640 = p640
+                cellHead = head
+                ptNext = next
+            } else {
+                hasGrid = false
+                px640 = EMPTY_FLOATS
+                cellHead = EMPTY_INTS
+                ptNext = EMPTY_INTS
+            }
+        }
+
+        /** O(1) bit-exact 14 px laser exclusion lookup in canonical 640x480 feature space. */
+        fun isNear640(x: Float, y: Float, r2: Float = 196f): Boolean {
+            if (!hasGrid) return false
+            val cx = (x.toInt() shr 4).coerceIn(0, GRID_W - 1)
+            val cy = (y.toInt() shr 4).coerceIn(0, GRID_H - 1)
+            val y0 = if (cy > 0) cy - 1 else 0
+            val y1 = if (cy < GRID_H - 1) cy + 1 else GRID_H - 1
+            val x0 = if (cx > 0) cx - 1 else 0
+            val x1 = if (cx < GRID_W - 1) cx + 1 else GRID_W - 1
+            for (gy in y0..y1) {
+                val rowBase = gy * GRID_W
+                for (gx in x0..x1) {
+                    var idx = cellHead[rowBase + gx]
+                    while (idx >= 0) {
+                        val dx = x - px640[idx * 2]
+                        val dy = y - px640[idx * 2 + 1]
+                        if (dx * dx + dy * dy < r2) return true
+                        idx = ptNext[idx]
+                    }
+                }
+            }
+            return false
+        }
+
+        companion object {
+            private const val GRID_W = 40 // 640 / 16 px cells (> 14 px mask radius)
+            private const val GRID_H = 30 // 480 / 16 px cells
+            private val EMPTY_FLOATS = FloatArray(0)
+            private val EMPTY_INTS = IntArray(0)
+        }
+    }
     @Volatile internal var laserMaskSnap = LaserMaskSnapshot(FloatArray(0), 0, 0)
     // Laser stripe exclusion band: line through (cx,cy) with unit normal (nx,ny), half width hw,
     // all in 640x480 feature coordinates. The stripe is fixed to the camera, so its points do not
@@ -803,10 +870,11 @@ class VioRunner(
         }
         val cam1Exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread({
-                // Pin lightweight startup cam1 prep onto LITTLE ({0,1,2}, nice 0) above `vio-loop` (+4)
-                // so it never steals cycles from BIG_VIO or PRIME.
+                // Pin `vio-cam1-ds` onto BIG_VIO (same cluster as `vio-stereo`, which waits on it!)
+                // at nice -4 so 5.5 MB `nativeVioPrecomputeStereo` kicks Vulkan pyramids immediately
+                // inside XFeat's 6 ms NPU window instead of stalling behind 6 LITTLE threads at nice 0.
                 if (NativeLib.hasSuperVins) {
-                    runCatching { NativeLib.nativePinCurrentThreadToLittle("vio-cam1-ds", 0) }
+                    runCatching { NativeLib.nativePinCurrentThreadToBigVio("vio-cam1-ds", -4) }
                 }
                 r.run()
             }, "vio-cam1-ds").apply { isDaemon = true }

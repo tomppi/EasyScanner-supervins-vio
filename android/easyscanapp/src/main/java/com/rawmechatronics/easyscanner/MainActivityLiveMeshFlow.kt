@@ -80,7 +80,6 @@ internal fun MainActivity.startWarmup() {
     warmupActive = true
     v.warmupDone = false
     if (!v.tracking) v.startTrackingSilent()
-    syncGpuClockLock()
     val warmupStartMs = nowEl
     var initLockedAtMs = if (v.initialized) {
         v.initializedAtMs.takeIf { it > 0L } ?: nowEl
@@ -605,6 +604,5 @@ internal fun MainActivity.stopVio() {
     vio = null
     processor.vio = null
     b.overlay.vio = null
-    syncGpuClockLock()
     processor.handler.post { v.release() }
 }

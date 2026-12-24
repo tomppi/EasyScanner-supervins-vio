@@ -248,7 +248,6 @@ internal fun MainActivity.toggleScan(laserOnly: Boolean = false) {
         userPausedScan = true
         rangePausedByApp = false
         processor.recordingActive = false
-        syncGpuClockLock()
         fusionStillSession?.let {
             it.paused = true
             it.onStillFailed()
@@ -326,7 +325,6 @@ internal fun MainActivity.switchFusionPass(next: FusionPass) {
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
         syncSplatCameraMode()
         processor.recordingActive = true
-        syncGpuClockLock()
         processor.command(Cmd.SCAN_START, if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null)
         status(
             if (laserEnabled()) "Pass 2/2: Turn laser ON and sweep gaps & edges (60 Hz capped AF)"
@@ -352,7 +350,6 @@ internal fun MainActivity.switchFusionPass(next: FusionPass) {
             attachSplatCaptureHooks(fs, isFusionPass1 = true)
         }
         processor.recordingActive = true
-        syncGpuClockLock()
         status("Pass 1/2: Turn laser OFF for clean HD Splat photos")
     }
     renderWizard()
@@ -385,7 +382,6 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = true
-        syncGpuClockLock()
         if (!laserOnly) {
             syncSplatCameraMode()
             if (fusionPass == FusionPass.PHOTOS) {
@@ -466,7 +462,6 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = true
-        syncGpuClockLock()
         scanStartGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 1500L
         if (stereoRig != null && stereoDepth.enabled) {
             if (!laserOnly) {
@@ -527,7 +522,6 @@ internal fun MainActivity.finishScan() {
     userPausedScan = false
     rangePausedByApp = false
     processor.recordingActive = false
-    syncGpuClockLock()
     processor.stereoAccumulateSeedCloud = false
     val hasSeedCloud = stereoDepth.seedCloudSize() > 0
     val fs = fusionStillSession
@@ -714,7 +708,6 @@ internal fun MainActivity.finishLaserOnlyScan() {
     userPausedScan = false
     rangePausedByApp = false
     processor.recordingActive = false
-    syncGpuClockLock()
     val carriedPhotos = activeFusionPhotos
     activeFusionPhotos = null
     val camId = info?.id ?: "0"

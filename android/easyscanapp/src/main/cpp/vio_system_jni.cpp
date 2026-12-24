@@ -103,11 +103,24 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToBig(
     JNIEnv *env, jclass, jstring tagJ) {
   const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
-  const std::string tag = raw ? raw : "big";
+  const std::string tag = raw ? raw : "es-proc";
   if (raw) env->ReleaseStringUTFChars(tagJ, raw);
-  // Route es-proc (and its 2-thread Rayon laser pool) onto dedicated BIG_LASER cores (cpu3..4)
-  // at nice -4 so 30 Hz laser extraction runs cleanly without contending with VIO on BIG_VIO (cpu5..6).
-  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_LASER, tag.c_str(), -4);
+  // Park PRIME (cpu7) idle for thermal headroom: route laser frame coordinator (`es-proc`) onto
+  // BIG_LASER (e.g. Fold5 cpu3..4 @ 2.80 GHz) at nice -6 (below vio-vis -8).
+  return (jint)supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_LASER, tag.c_str(), -6);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativePinCurrentThreadToLaserPrime(
+    JNIEnv *env, jclass, jstring tagJ, jint niceVal) {
+  const char *raw = tagJ ? env->GetStringUTFChars(tagJ, nullptr) : nullptr;
+  const std::string tag = raw ? raw : "laser-worker";
+  if (raw) env->ReleaseStringUTFChars(tagJ, raw);
+  // Keep PRIME (cpu7) completely parked offline for thermal headroom:
+  //   - Latency-critical `es-proc` (nice < 0) runs on `BIG_LASER` ({3,4}, nice -6)
+  //   - Background laser helpers (USB I/O, plane I/O, CNN/orbit calib, nice >= 0) run on `LITTLE` ({0,1,2}).
+  const auto cluster = (niceVal < 0) ? supervins::CpuCluster::BIG_LASER : supervins::CpuCluster::LITTLE;
+  return (jint)supervins::pinCurrentThreadToCluster(cluster, tag.c_str(), (int)niceVal);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -230,11 +243,11 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioPrecomputeStereo(
     }
     if (g0.empty()) {
       g0.create(g0H, g0W, CV_8UC1);
-      if (st->pre_gray_pool.size() < 8u) st->pre_gray_pool.push_back(g0);
+      if (st->pre_gray_pool.size() < 16u) st->pre_gray_pool.push_back(g0);
     }
     if (wantGray1 && g1.empty()) {
       g1.create(g1H, g1W, CV_8UC1);
-      if (st->pre_gray_pool.size() < 8u) st->pre_gray_pool.push_back(g1);
+      if (st->pre_gray_pool.size() < 16u) st->pre_gray_pool.push_back(g1);
     }
   }
   env->GetByteArrayRegion(gray0J, 0, (jsize)g0W * (jsize)g0H, reinterpret_cast<jbyte *>(g0.data));
@@ -262,6 +275,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioPrecomputeStereo(
   if (st->shutting_down.load(std::memory_order_relaxed)) return JNI_FALSE;
   st->stereo_cancel.store(false, std::memory_order_release);
   st->stereo_pre_saved_g0 = g0;
+  st->stereo_pre_saved_g1 = g1;
   st->stereo_in0 = std::move(g0);
   st->stereo_in1 = std::move(g1);
   st->stereo_pre_ts = ts;

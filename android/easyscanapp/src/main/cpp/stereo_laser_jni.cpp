@@ -1,5 +1,6 @@
 #ifndef STEREO_LASER_HOST_TEST
 #include <android/log.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include "vk_compute_hub.h"
 #endif
@@ -952,16 +953,9 @@ class StereoLaserPool {
   }
 
   StereoLaserPool() {
-    const auto &topo = supervins::cachedCpuTopology();
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int nLittle = static_cast<int>(topo.little.size());
-    const int nWorkers = (nLittle > 0)
-        ? std::min(3, nLittle)
-        : ((hw >= 4u) ? 2 : ((hw >= 2u) ? 1 : 0));
-    workers_.reserve(static_cast<size_t>(nWorkers));
-    for (int i = 0; i < nWorkers; ++i) {
-      workers_.emplace_back([this, i] { workerLoop(i); });
-    }
+    // Keep PRIME (cpu7) parked idle for thermal headroom and execute lightweight CPU Phase-2
+    // stereo laser math inline on es-proc (BIG_LASER) with zero extra worker wakeups.
+    // (Phase-1 epipolar scan runs on Adreno 740 Vulkan compute.)
   }
 
   ~StereoLaserPool() {
@@ -990,10 +984,8 @@ class StereoLaserPool {
   void workerLoop(int idx) {
     char tag[24];
     std::snprintf(tag, sizeof(tag), "st-laser-%d", idx);
-    // Pin opportunistic work-stealing helpers onto LITTLE (e.g. Fold5 cpu0..2, 3x Cortex-A510) at
-    // nice -2: combined with 6-ray micro-chunks and the non-blocking active_participants_ gate,
-    // free LITTLE cores offload ~30-40% of 30 Hz uwGate & stereo rays off BIG_LASER with 0 barrier stalls.
-    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::LITTLE, tag, -2);
+    // Pin stereo laser helpers exclusively to PRIME (multi-PRIME SoCs only; 0 workers on 1-core PRIME).
+    supervins::pinCurrentThreadToCluster(supervins::CpuCluster::BIG_LASER, tag, -5);
     uint64_t seenEpoch = 0;
     for (;;) {
       const void *wCtx = nullptr;
@@ -2452,14 +2444,32 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
   const int yEnd = std::clamp(yRowHi * static_cast<int>(yStride) + static_cast<int>(width), yOff, effYLim);
   const int yBandLen = std::max(0, yEnd - yOff);
 
+  // Detect semi-planar Camera2 NV12 (`vPtr == uPtr + 1`) / NV21 (`uPtr == vPtr + 1`) so we copy
+  // the 1.38 MB uncached gralloc UV plane ONCE instead of twice (-83 MB/s uncached reads!).
+  int uvInterleaved = 0;
+  const uint8_t* uvBasePtr = uPtr;
+  int effUvBaseLim = effUvLim;
+  if (uvPixelStride == 2) {
+    if (vPtr == uPtr + 1 && uCap >= effUvLim + 1) {
+      uvInterleaved = 1;  // NV12: [U, V, ...]
+      uvBasePtr = uPtr;
+      effUvBaseLim = static_cast<int>(std::min<jlong>(uCap, static_cast<jlong>(effUvLim) + 1));
+    } else if (uPtr == vPtr + 1 && vCap >= effUvLim + 1) {
+      uvInterleaved = 2;  // NV21: [V, U, ...]
+      uvBasePtr = vPtr;
+      effUvBaseLim = static_cast<int>(std::min<jlong>(vCap, static_cast<jlong>(effUvLim) + 1));
+    }
+  }
+
   const int uvH = std::max(1, static_cast<int>(height) / 2);
   const int uvW = std::max(1, static_cast<int>(width) / 2);
   const int uvRowLo = std::clamp((yRowLo >> 1) - 1, 0, uvH - 1);
   const int uvRowHi = std::clamp((yRowHi >> 1) + 1, uvRowLo, uvH - 1);
-  const int uvOff = std::clamp(uvRowLo * static_cast<int>(uvStride), 0, effUvLim);
+  const int uvOff = std::clamp(uvRowLo * static_cast<int>(uvStride), 0, effUvBaseLim);
+  const int uvTail = (uvInterleaved != 0) ? 2 : 1;
   const int uvEnd = std::clamp(
-      uvRowHi * static_cast<int>(uvStride) + (uvW - 1) * static_cast<int>(uvPixelStride) + 1,
-      uvOff, effUvLim);
+      uvRowHi * static_cast<int>(uvStride) + (uvW - 1) * static_cast<int>(uvPixelStride) + uvTail,
+      uvOff, effUvBaseLim);
   const int uvBandLen = std::max(0, uvEnd - uvOff);
 
   bool usedGpu = false;
@@ -2481,11 +2491,74 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeClassifyLaserRidgePoints(
     rCfg.shDist = shDist;
     rCfg.shOuter = shOuter;
     rCfg.mode = static_cast<int>(mode);
+    rCfg.uvInterleaved = uvInterleaved;
 
     auto fillWide = [&](uint8_t* dstY, uint8_t* dstU, uint8_t* dstV) -> bool {
-      std::memcpy(dstY, yPtr + yOff, static_cast<size_t>(yBandLen));
-      std::memcpy(dstU, uPtr + uvOff, static_cast<size_t>(uvBandLen));
-      std::memcpy(dstV, vPtr + uvOff, static_cast<size_t>(uvBandLen));
+      using CopyCachedWideYuvFn = int32_t (*)(
+          const uint8_t* src_y_ptr,
+          int32_t width, int32_t height,
+          int32_t dst_y_off, int32_t dst_y_stride, uint8_t* dst_y, int32_t dst_y_len,
+          int32_t dst_uv_off, int32_t dst_uv_stride, int32_t dst_uv_interleaved,
+          uint8_t* dst_uv, int32_t dst_uv_len,
+          int32_t* out_y_start, int32_t* out_y_end,
+          int32_t* out_uv_start, int32_t* out_uv_end);
+      static std::atomic<int> sCachedFnState{0};
+      static CopyCachedWideYuvFn sCachedFn = nullptr;
+      if (sCachedFnState.load(std::memory_order_acquire) == 0) {
+        void* sym = dlsym(RTLD_DEFAULT, "easyscan_copy_cached_wide_yuv");
+        sCachedFn = reinterpret_cast<CopyCachedWideYuvFn>(sym);
+        sCachedFnState.store(sym ? 1 : 2, std::memory_order_release);
+      }
+
+      int32_t yDoneStart = 0, yDoneEnd = 0, uvDoneStart = 0, uvDoneEnd = 0;
+      bool usedSharedCache = false;
+      if (uvInterleaved != 0 && sCachedFn != nullptr) {
+        const int32_t rc = sCachedFn(
+            yPtr,
+            static_cast<int32_t>(width), static_cast<int32_t>(height),
+            static_cast<int32_t>(yOff), static_cast<int32_t>(yStride),
+            dstY, static_cast<int32_t>(yBandLen),
+            static_cast<int32_t>(uvOff), static_cast<int32_t>(uvStride),
+            static_cast<int32_t>(uvInterleaved),
+            dstU, static_cast<int32_t>(uvBandLen),
+            &yDoneStart, &yDoneEnd, &uvDoneStart, &uvDoneEnd);
+        usedSharedCache = (rc == 1);
+      }
+
+      if (usedSharedCache) {
+        if (yDoneStart > 0) {
+          std::memcpy(dstY, yPtr + yOff, static_cast<size_t>(yDoneStart));
+        }
+        if (yDoneEnd < yBandLen) {
+          std::memcpy(dstY + yDoneEnd, yPtr + yOff + yDoneEnd,
+                      static_cast<size_t>(yBandLen - yDoneEnd));
+        }
+        if (uvDoneStart > 0) {
+          std::memcpy(dstU, uvBasePtr + uvOff, static_cast<size_t>(uvDoneStart));
+        }
+        if (uvDoneEnd < uvBandLen) {
+          std::memcpy(dstU + uvDoneEnd, uvBasePtr + uvOff + uvDoneEnd,
+                      static_cast<size_t>(uvBandLen - uvDoneEnd));
+        }
+        static std::atomic<uint32_t> sHitLog{0};
+        const uint32_t hits = sHitLog.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (hits == 1u || (hits % 240u) == 0u) {
+          const int yCovPct = (yBandLen > 0) ? ((yDoneEnd - yDoneStart) * 100 / yBandLen) : 0;
+          const int uvCovPct = (uvBandLen > 0) ? ((uvDoneEnd - uvDoneStart) * 100 / uvBandLen) : 0;
+          __android_log_print(
+              ANDROID_LOG_INFO, "StereoLaserJni",
+              "Wide YUV shared-cache hit #%u (Y=%d%% UV=%d%% cached from GpuLaserPass1 0xf)",
+              hits, yCovPct, uvCovPct);
+        }
+      } else {
+        std::memcpy(dstY, yPtr + yOff, static_cast<size_t>(yBandLen));
+        if (uvInterleaved != 0) {
+          std::memcpy(dstU, uvBasePtr + uvOff, static_cast<size_t>(uvBandLen));
+        } else {
+          std::memcpy(dstU, uPtr + uvOff, static_cast<size_t>(uvBandLen));
+          std::memcpy(dstV, vPtr + uvOff, static_cast<size_t>(uvBandLen));
+        }
+      }
       return true;
     };
     usedGpu = supervins::VkComputeHub::instance().classifyLaserRidgePoints(
