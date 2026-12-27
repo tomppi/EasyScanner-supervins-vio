@@ -31,15 +31,31 @@ constexpr int DH = 60;
 constexpr int DESC_DIM = 64;
 constexpr int DESC_SIZE = DH * DW * DESC_DIM;
 constexpr int HM_SIZE = DH * DW;
+// Unified single-pass RaCo + frozen 64-D XFeat descriptor grid constants
+constexpr int RACO_SC_W = 320;
+constexpr int RACO_SC_H = 240;
+constexpr int RACO_SC_SIZE = RACO_SC_W * RACO_SC_H;
+constexpr int RACO_AUX_W = 160;
+constexpr int RACO_AUX_H = 120;
+constexpr int RACO_AUX_CH = 4;
+constexpr int RACO_AUX_SIZE = RACO_AUX_W * RACO_AUX_H * RACO_AUX_CH;
+constexpr int RACO_BORDER = 2;
+constexpr float RACO_SUBPIX_TEMP = 0.5f;
+constexpr float RACO_COV_SCALE_X = 640.0f / 384.0f;
+constexpr float RACO_COV_SCALE_Y = 480.0f / 288.0f;
 static std::atomic<int> g_feat_cap{200};
 static supervins::ObjectRoiSeqlock g_sp_user_roi;
 constexpr float THRESH_PRIMARY = 0.05f;
 constexpr float THRESH_TRACK_HYST = 0.030f;  // Schmitt-trigger lower bound for verified age>=2 IMU-predicted tracks
-constexpr float THRESH_LOW_TEX = 0.005f;
+constexpr float THRESH_BOX_LOW_TEX = 0.020f; // Crisp secondary threshold inside active 3D Scan Box (avoids ISO speckles)
+constexpr float THRESH_LOW_TEX = 0.008f;     // Emergency blank-wall fallback (<40 total peaks)
 constexpr int NMS = 2;       // XFeat official kernel_size=5 (radius 2)
 constexpr int BORDER = 4;    // margin from image edge
 
-struct Kp { float x, y, s, rankS = 0.0f; };
+struct Kp {
+  float x, y, s, rankS = 0.0f;
+  uint8_t priorTier = 0;  // 0=fresh, 1=age1 primary prior, 2=age2..3 prior, 3=age>=4 prior
+};
 
 struct TrackPriorList640 {
   static constexpr int kMaxPriors = 200;
@@ -57,9 +73,13 @@ struct Engine {
   TfLiteInterpreter* interp = nullptr;
   TfLiteDelegate* qnn = nullptr;
   TfLiteTensor* in_img = nullptr;
-  TfLiteTensor* out_scores = nullptr;   // [1, 480, 640]
-  TfLiteTensor* out_hm = nullptr;       // [1, 60, 80]
+  TfLiteTensor* out_scores = nullptr;   // [1, 480, 640] (legacy xfeat.tflite)
+  TfLiteTensor* out_hm = nullptr;       // [1, 60, 80] (legacy xfeat.tflite)
   TfLiteTensor* out_desc = nullptr;     // [1, 60, 80, 64] NHWC
+  // Unified single-pass RaCo + frozen XFeat descriptors (xfeat_raco.tflite)
+  bool isUnifiedRaCo = false;
+  TfLiteTensor* out_raco_score = nullptr;  // [1, 240, 320, 1]
+  TfLiteTensor* out_raco_aux = nullptr;    // [1, 120, 160, 4] (rank_norm, L11_raw, L21, L22_raw)
   std::string backendName = "CPU";
   // Optional fast descriptor-only W8A16 model (xfeat_desc.tflite: 33 ops, no kp/hm heads).
   TfLiteModel* desc_model = nullptr;
@@ -75,6 +95,8 @@ struct Engine {
   std::vector<float> sc_buf;
   std::vector<float> hm_buf;
   std::vector<float> de_buf;
+  std::vector<float> raco_sc_buf;
+  std::vector<float> raco_aux_buf;
   // Cached previous frame keypoints + 64-D descriptors for SpTflite_run() self-test
   bool have_prev = false;
   double fx = 600, fy = 600, cx = 320, cy = 240;
@@ -83,6 +105,7 @@ struct Engine {
   // Reusable per-frame output scratch for SpTflite_featuresCrop() (zero 60 Hz heap churn).
   std::vector<Kp> kps_scratch;
   std::vector<float> desc_scratch;
+  std::vector<float> cov_scratch;
   std::vector<float> out_scratch;
 };
 
@@ -654,10 +677,10 @@ void sampleDescriptorBicubic(const float* descNhwc, float x, float y, float* out
 }
 
 // Run XFeat NPU inference + 5x5 NMS + 3x3 sub-pixel peak fit + reliability ranking + bicubic 64-D descriptors.
-// `cropFrac` maps input crops (always 1.0f in live VIO so XFeat + LighterGlue RoPE `kLgWPos` stay at
-// exact 1:1 640x480 training scale); `stereoRoiFrac` (< 0.99f when cam0=UW paired with Wide) applies
-// a soft 65% quota to the UW<->Wide stereo overlap while keeping 35% across the full 120° UW periphery
-// for wide-span parallax and loop closure.
+// When `cropFrac < 1.0f` (e.g. 0.58 for 72° Wide-matched UW crop), crops the source image directly to
+// the centered `cropFrac` FOV at full 640x480 NPU resolution and maps output keypoints back to exact
+// canonical full-frame 640x480 coordinates. When uncropped (`cropFrac == 1.0f`) and `stereoRoiFrac < 0.99f`,
+// applies a soft 65% stereo-overlap quota inside `stereoRoiFrac`.
 bool runXFeat(
     Engine* e, int cap, std::vector<Kp>& kpsOut, std::vector<float>& descOut,
     double* inferMsOut, bool inAlreadyDirect = false, float cropFrac = 1.0f,
@@ -692,12 +715,29 @@ bool runXFeat(
   };
 
   // Snapshot IMU-predicted active track priors (`640x480` canonical coords) into an 8x8 px (`80x60`)
-  // spatial hash so active Ceres/LighterGlue tracks get Schmitt-trigger hysteresis (`v > 0.022f` +
-  // ranking boost) instead of flickering out on 1-frame `ISO 1512` `#200` / `0.05f` score dips.
+  // spatial hash so active Ceres/LighterGlue tracks get Schmitt-trigger hysteresis (`v > 0.030f` +
+  // ranking boost) instead of flickering out on 1-frame high-ISO score dips. When cropped, transform
+  // full-frame priors into exact crop-space 640x480 coordinates so hysteresis stays active.
   TrackPriorList640 priors{};
-  if (!isCropped) {
+  {
     std::lock_guard<std::mutex> plk(g_sp_track_priors_mtx);
     priors = g_sp_track_priors;
+  }
+  if (isCropped && priors.count > 0) {
+    const float invCf = 1.0f / cf;
+    int dst = 0;
+    for (int i = 0; i < priors.count; ++i) {
+      const float pxCrop = (priors.x[i] + 0.5f - offX640) * invCf - 0.5f;
+      const float pyCrop = (priors.y[i] + 0.5f - offY640) * invCf - 0.5f;
+      if (pxCrop >= static_cast<float>(BORDER) && pxCrop < static_cast<float>(W - BORDER) &&
+          pyCrop >= static_cast<float>(BORDER) && pyCrop < static_cast<float>(H - BORDER)) {
+        priors.x[dst] = pxCrop;
+        priors.y[dst] = pyCrop;
+        priors.boost[dst] = priors.boost[i];
+        ++dst;
+      }
+    }
+    priors.count = dst;
   }
   int16_t priorHead[DH * DW];
   int16_t priorNext[TrackPriorList640::kMaxPriors];
@@ -712,10 +752,13 @@ bool runXFeat(
       priorHead[cell] = static_cast<int16_t>(i);
     }
   }
-  // 1-to-1 winner-take-all prior matching within a 4.2 px radius:
+  // 1-to-1 winner-take-all prior matching within a 4.2 px full-frame radius (scaled by 1/cf in crop space):
   // at most ONE crisp NMS peak closest to each verified track prior gets a tie-breaker boost,
-  // preventing sub-threshold ISO noise clusters (547/178) while keeping `age4 >= 60` for 8 ms Ceres.
-  constexpr float kPriorRad2 = 4.2f * 4.2f;
+  // preventing sub-threshold ISO noise clusters while keeping `age4 >= 60` for fast Ceres solves.
+  const float priorRad = isCropped ? (4.2f / cf) : 4.2f;
+  const float priorRad2 = priorRad * priorRad;
+  const float priorDistFullScale2 = cf * cf;
+  const int priorCellSpan = isCropped ? std::max(1, static_cast<int>(std::ceil(priorRad / 8.0f))) : 1;
   int priorBoostedCnt = 0;
   int32_t priorBestIdx[TrackPriorList640::kMaxPriors];
   float priorBestScore[TrackPriorList640::kMaxPriors];
@@ -757,10 +800,10 @@ bool runXFeat(
     const int32_t peakIdx = static_cast<int32_t>(nmsPeaks.size());
     nmsPeaks.push_back(RawNmsPeak{sx, sy, v, rawScore});
     if (havePriors && v > THRESH_TRACK_HYST) {
-      const int cx0 = std::max(0, (static_cast<int>(sx) >> 3) - 1);
-      const int cx1 = std::min(DW - 1, (static_cast<int>(sx) >> 3) + 1);
-      const int cy0 = std::max(0, (static_cast<int>(sy) >> 3) - 1);
-      const int cy1 = std::min(DH - 1, (static_cast<int>(sy) >> 3) + 1);
+      const int cx0 = std::max(0, (static_cast<int>(sx) >> 3) - priorCellSpan);
+      const int cx1 = std::min(DW - 1, (static_cast<int>(sx) >> 3) + priorCellSpan);
+      const int cy0 = std::max(0, (static_cast<int>(sy) >> 3) - priorCellSpan);
+      const int cy1 = std::min(DH - 1, (static_cast<int>(sy) >> 3) + priorCellSpan);
       for (int cy = cy0; cy <= cy1; ++cy) {
         const int rowBase = cy * DW;
         for (int cx = cx0; cx <= cx1; ++cx) {
@@ -768,8 +811,8 @@ bool runXFeat(
             const float pdx = sx - priors.x[pi];
             const float pdy = sy - priors.y[pi];
             const float d2 = pdx * pdx + pdy * pdy;
-            if (d2 <= kPriorRad2) {
-              const float proxScore = rawScore * (1.0f - 0.02f * d2);
+            if (d2 <= priorRad2) {
+              const float proxScore = rawScore * (1.0f - 0.02f * (d2 * priorDistFullScale2));
               if (proxScore > priorBestScore[pi]) {
                 priorBestScore[pi] = proxScore;
                 priorBestIdx[pi] = peakIdx;
@@ -810,6 +853,7 @@ bool runXFeat(
   }
 
   std::vector<float> peakBoost(nmsPeaks.size(), 1.0f);
+  std::vector<uint8_t> peakTier(nmsPeaks.size(), 0);
   if (havePriors) {
     for (int i = 0; i < priors.count; ++i) {
       const int32_t idx = priorBestIdx[i];
@@ -817,43 +861,60 @@ bool runXFeat(
         if (priors.boost[i] > peakBoost[idx]) {
           if (peakBoost[idx] <= 1.0f) ++priorBoostedCnt;
           peakBoost[idx] = priors.boost[i];
+          const uint8_t tier = (priors.boost[i] >= 1.40f) ? 3 : ((priors.boost[i] >= 1.20f) ? 2 : 1);
+          if (tier > peakTier[idx]) peakTier[idx] = tier;
         }
       }
     }
   }
 
   std::vector<Kp> primKps;
-  std::vector<Kp> lowTexExtra;
+  std::vector<Kp> boxLowTexCands;
   primKps.reserve(nmsPeaks.size());
   for (size_t idx = 0; idx < nmsPeaks.size(); ++idx) {
     const RawNmsPeak& p = nmsPeaks[idx];
     const float boost = peakBoost[idx];
-    const Kp kp{p.x, p.y, p.rawScore, p.rawScore * boost};
-    if (p.v > THRESH_PRIMARY || (boost >= 1.20f && p.v > THRESH_TRACK_HYST)) {
-      primKps.push_back(kp);
-    } else {
-      lowTexExtra.push_back(kp);
+    const uint8_t tier = peakTier[idx];
+    const bool isVerifiedPrior = (tier >= 2 && p.v > THRESH_TRACK_HYST);
+    const bool isAge1Prior = (tier == 1 && p.v > THRESH_PRIMARY);
+    if (p.v > THRESH_PRIMARY || isVerifiedPrior) {
+      const uint8_t effTier = isVerifiedPrior ? tier : (isAge1Prior ? 1 : 0);
+      primKps.push_back(Kp{p.x, p.y, p.rawScore, p.rawScore * boost, effTier});
+    } else if (p.v > THRESH_BOX_LOW_TEX) {
+      boxLowTexCands.push_back(Kp{p.x, p.y, p.rawScore, p.rawScore, 0});
     }
   }
 
-  bool lowTexScanned = false;
-  auto ensureLowTexExtra = [&]() {
-    if (lowTexScanned) return;
-    lowTexScanned = true;
-    for (int y = BORDER; y < H - BORDER; y++) {
+  // Fast bounding-box-clipped secondary NMS scan:
+  //  - For active 3D Scan Box refill, only scans the ROI's crop-space bounding box down to
+  //    THRESH_BOX_LOW_TEX (0.020) — ~5-10x faster than scanning all 307k pixels to 0.005 ISO noise!
+  //  - Full-frame THRESH_LOW_TEX (0.008) only runs on the <1% emergency frames with < 40 peaks total.
+  auto scanLowTexRegion = [&](int minX, int maxX, int minY, int maxY, float minV, float maxV, std::vector<Kp>& dst) {
+    const int y0 = std::clamp(minY, BORDER, H - BORDER - 1);
+    const int y1 = std::clamp(maxY, BORDER, H - BORDER);
+    const int x0 = std::clamp(minX, BORDER, W - BORDER - 1);
+    const int x1 = std::clamp(maxX, BORDER, W - BORDER);
+    for (int y = y0; y < y1; y++) {
       const float* row = sc + y * W;
       const float* rowUp = row - W;
       const float* rowDn = row + W;
-      int x = BORDER;
-      while (x < W - BORDER) {
+      int x = x0;
+      while (x < x1) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        if (x + 4 <= W - BORDER && vmaxvq_f32(vld1q_f32(row + x)) <= THRESH_LOW_TEX) {
+        if (x + 8 <= x1) {
+          const float32x4_t mx8 = vmaxq_f32(vld1q_f32(row + x), vld1q_f32(row + x + 4));
+          if (vmaxvq_f32(mx8) <= minV) {
+            x += 8;
+            continue;
+          }
+        }
+        if (x + 4 <= x1 && vmaxvq_f32(vld1q_f32(row + x)) <= minV) {
           x += 4;
           continue;
         }
 #endif
         const float v = row[x];
-        if (v > THRESH_LOW_TEX && v <= fastFloor) {
+        if (v > minV && v <= maxV) {
           if (row[x - 1] <= v && row[x + 1] <= v && rowUp[x] <= v && rowDn[x] <= v) {
             bool mx = true;
             for (int dy = -NMS; dy <= NMS && mx; dy++) {
@@ -872,7 +933,7 @@ bool runXFeat(
               const float sx = (float)x + dx;
               const float sy = (float)y + dy;
               const float rawScore = v * sampleHeatmapBilinear(hm, sx, sy);
-              lowTexExtra.push_back(Kp{sx, sy, rawScore, rawScore});
+              dst.push_back(Kp{sx, sy, rawScore, rawScore, 0});
             }
           }
         }
@@ -898,81 +959,193 @@ bool runXFeat(
     roiValid = roi.validForQuota((float)W, (float)H);
   }
   const float roiQuota = std::clamp(roi.quota, 0.10f, 0.95f);
-  auto kpCmp = [](const Kp& a, const Kp& b) { return a.rankS > b.rankS; };
-  auto sortTopK = [&](std::vector<Kp>& vec, int k) {
-    if ((int)vec.size() > k) {
-      std::partial_sort(vec.begin(), vec.begin() + k, vec.end(), kpCmp);
-      vec.resize((size_t)k);
-    } else {
-      std::sort(vec.begin(), vec.end(), kpCmp);
+
+  // Rank comparator: prior-matched tracked peaks ALWAYS sort ahead of fresh detections (higher
+  // track-age tier first, then higher XFeat score), eliminating Top-200 eviction of active tracks
+  // while keeping 100% genuine neural XFeat NMS peaks (zero KLT!).
+  auto priorAwareCmp = [](const Kp& a, const Kp& b) {
+    if (a.priorTier != b.priorTier) return a.priorTier > b.priorTier;
+    return a.rankS > b.rankS;
+  };
+  // Spatial minimum-distance deduplication in canonical 640x480 coordinates (matching RaCo &
+  // SuperVinsFrontend): eliminates < 4.5-6 px duplicate clumps sitting in the same 8x8 XFeat
+  // descriptor cell that previously stole ~60/200 slots and split LighterGlue Sinkhorn scores.
+  // Because prior-matched tracks are added first in age-tier order, active tracks never flip
+  // score order against nearby fresh corners!
+  constexpr float kPriorMinDistFull2 = 3.5f * 3.5f;   // 3.5 px canonical (~6.0 px at crop=0.58)
+  constexpr float kBoxMinDistFull2 = 4.5f * 4.5f;     // 4.5 px canonical (~7.8 px at crop=0.58, ~1 desc cell)
+  constexpr float kFreshMinDistFull2 = 6.0f * 6.0f;   // 6.0 px canonical (~10.3 px at crop=0.58, >1 desc cell)
+
+  std::vector<Kp> selected;
+  selected.reserve((size_t)cap);
+  std::vector<float> selFullX;
+  std::vector<float> selFullY;
+  selFullX.reserve((size_t)cap);
+  selFullY.reserve((size_t)cap);
+  int priorsKeptCnt = 0;
+
+  auto tryAppendDedup = [&](const Kp& k, float minDistFull2) -> bool {
+    if ((int)selected.size() >= cap) return false;
+    const float fx = toFullX(k.x);
+    const float fy = toFullY(k.y);
+    for (size_t j = 0; j < selFullX.size(); ++j) {
+      const float dx = fx - selFullX[j];
+      const float dy = fy - selFullY[j];
+      if (dx * dx + dy * dy < minDistFull2) return false;
     }
+    selected.push_back(k);
+    selFullX.push_back(fx);
+    selFullY.push_back(fy);
+    if (k.priorTier > 0) ++priorsKeptCnt;
+    return true;
   };
 
   if (!roiValid) {
-    kpsOut = std::move(primKps);
-    if (kpsOut.size() < 40) {
-      ensureLowTexExtra();
-      kpsOut.insert(kpsOut.end(), lowTexExtra.begin(), lowTexExtra.end());
-      lowTexExtra.clear();
+    if (primKps.size() < 40) {
+      if (fastFloor > THRESH_LOW_TEX) {
+        scanLowTexRegion(BORDER, W - BORDER, BORDER, H - BORDER, THRESH_LOW_TEX, fastFloor, boxLowTexCands);
+      }
+      primKps.insert(primKps.end(), boxLowTexCands.begin(), boxLowTexCands.end());
+      boxLowTexCands.clear();
     }
-    sortTopK(kpsOut, cap);
+    std::sort(primKps.begin(), primKps.end(), priorAwareCmp);
+    for (const auto& k : primKps) {
+      if ((int)selected.size() >= cap) break;
+      const float d2 = (k.priorTier > 0) ? kPriorMinDistFull2 : kFreshMinDistFull2;
+      tryAppendDedup(k, d2);
+    }
+    // If strict 6 px dedup left spare slots on a dense-clutter scene, top up with 4 px spacing.
+    if ((int)selected.size() < cap) {
+      for (const auto& k : primKps) {
+        if ((int)selected.size() >= cap) break;
+        if (k.priorTier > 0) continue;
+        tryAppendDedup(k, kBoxMinDistFull2);
+      }
+    }
+    kpsOut = std::move(selected);
   } else {
+    const bool explicitGate = roi.is3DBox || roi.userExplicit;
     const int objQuota = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
     const bool lowPrimary = (primKps.size() < 40);
-    std::vector<Kp> inKps;
-    std::vector<Kp> outKps;
-    inKps.reserve(primKps.size());
-    outKps.reserve(primKps.size());
+    std::vector<Kp> inPrior, inFresh, outPrior, outFresh;
+    inPrior.reserve(primKps.size() / 2);
+    inFresh.reserve(primKps.size() / 2);
+    outPrior.reserve(primKps.size() / 2);
+    outFresh.reserve(primKps.size() / 2);
     for (const auto& k : primKps) {
-      if (roi.contains(toFullX(k.x), toFullY(k.y))) inKps.push_back(k);
-      else outKps.push_back(k);
+      const bool inside = roi.contains(toFullX(k.x), toFullY(k.y));
+      if (inside) {
+        if (k.priorTier > 0) inPrior.push_back(k); else inFresh.push_back(k);
+      } else {
+        if (k.priorTier > 0) outPrior.push_back(k); else outFresh.push_back(k);
+      }
     }
     primKps.clear();
-    if (lowPrimary || (int)inKps.size() < objQuota) {
-      ensureLowTexExtra();
-      const bool needOutLowTex = lowPrimary ||
-          (!roi.is3DBox && !roi.userExplicit && (int)(inKps.size() + outKps.size()) < cap);
-      for (const auto& k : lowTexExtra) {
-        if (roi.contains(toFullX(k.x), toFullY(k.y))) {
-          inKps.push_back(k);
-        } else if (needOutLowTex) {
-          outKps.push_back(k);
-        }
-      }
-      lowTexExtra.clear();
-    }
-    sortTopK(inKps, cap);
-    sortTopK(outKps, cap);
 
-    if ((roi.is3DBox || roi.userExplicit) || (int)(inKps.size() + outKps.size()) > cap) {
-      const int objPicked = std::min((int)inKps.size(), objQuota);
-      int maxOut = std::max(0, cap - objPicked);
-      if ((roi.is3DBox || roi.userExplicit) && objPicked >= 20) {
-        const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
-        const int floorOut = std::max(0, 100 - objPicked);
-        maxOut = std::min(maxOut, std::max(byRatio, floorOut));
+    // Only pull bounded low-tex peaks inside the ROI bounding box when primary peaks inside ROI
+    // cannot fill objQuota (or full-frame emergency when total primary < 40).
+    if (lowPrimary) {
+      if (fastFloor > THRESH_LOW_TEX) {
+        scanLowTexRegion(BORDER, W - BORDER, BORDER, H - BORDER, THRESH_LOW_TEX, fastFloor, boxLowTexCands);
       }
-      const int outAdded = std::min((int)outKps.size(), maxOut);
-      std::vector<Kp> selected;
-      selected.reserve((size_t)cap);
-      selected.insert(selected.end(), inKps.begin(), inKps.begin() + objPicked);
-      selected.insert(selected.end(), outKps.begin(), outKps.begin() + outAdded);
-      if (!roi.is3DBox && !roi.userExplicit && (int)selected.size() < cap) {
-        int ii = objPicked;
-        int oi = outAdded;
-        while ((int)selected.size() < cap && (ii < (int)inKps.size() || oi < (int)outKps.size())) {
-          const bool takeIn = (oi >= (int)outKps.size()) ||
-              (ii < (int)inKps.size() && inKps[ii].rankS >= outKps[oi].rankS);
-          selected.push_back(takeIn ? inKps[ii++] : outKps[oi++]);
+      for (const auto& k : boxLowTexCands) {
+        if (roi.contains(toFullX(k.x), toFullY(k.y))) inFresh.push_back(k);
+        else outFresh.push_back(k);
+      }
+      boxLowTexCands.clear();
+    } else if ((int)(inPrior.size() + inFresh.size()) < objQuota) {
+      if (fastFloor > THRESH_BOX_LOW_TEX) {
+        const float invCf = isCropped ? (1.0f / cf) : 1.0f;
+        const int rx0 = isCropped ? static_cast<int>(std::floor((roi.x0 + 0.5f - offX640) * invCf)) : static_cast<int>(std::floor(roi.x0));
+        const int rx1 = isCropped ? static_cast<int>(std::ceil((roi.x1 + 0.5f - offX640) * invCf)) : static_cast<int>(std::ceil(roi.x1));
+        const int ry0 = isCropped ? static_cast<int>(std::floor((roi.y0 + 0.5f - offY640) * invCf)) : static_cast<int>(std::floor(roi.y0));
+        const int ry1 = isCropped ? static_cast<int>(std::ceil((roi.y1 + 0.5f - offY640) * invCf)) : static_cast<int>(std::ceil(roi.y1));
+        scanLowTexRegion(rx0, rx1, ry0, ry1, THRESH_BOX_LOW_TEX, fastFloor, boxLowTexCands);
+      }
+      for (const auto& k : boxLowTexCands) {
+        if (roi.contains(toFullX(k.x), toFullY(k.y))) inFresh.push_back(k);
+      }
+      boxLowTexCands.clear();
+    }
+
+    std::sort(inPrior.begin(), inPrior.end(), priorAwareCmp);
+    std::sort(inFresh.begin(), inFresh.end(), priorAwareCmp);
+    std::sort(outPrior.begin(), outPrior.end(), priorAwareCmp);
+    std::sort(outFresh.begin(), outFresh.end(), priorAwareCmp);
+
+    const float inFreshDist2 = explicitGate ? kBoxMinDistFull2 : kFreshMinDistFull2;
+    int objPicked = 0;
+
+    // Pass 1A: Guaranteed reservation of continuing active tracks INSIDE the ROI.
+    for (const auto& k : inPrior) {
+      if (objPicked >= objQuota || (int)selected.size() >= cap) break;
+      if (tryAppendDedup(k, kPriorMinDistFull2)) ++objPicked;
+    }
+    // Pass 1B: Fill remaining inside-ROI quota with deduped fresh primary corners.
+    for (const auto& k : inFresh) {
+      if (objPicked >= objQuota || (int)selected.size() >= cap) break;
+      if (tryAppendDedup(k, inFreshDist2)) ++objPicked;
+    }
+
+    // Compute outside-ROI budget (mirrors raco_object_roi.h: keep >= 160 total VIO floor even on small boxes).
+    int maxOut = std::max(0, cap - objPicked);
+    if (explicitGate && objPicked >= 20) {
+      const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
+      const int floorOut = std::max(0, 160 - objPicked);
+      maxOut = std::min(maxOut, std::max(byRatio, floorOut));
+    }
+
+    // Pass 2A: Guaranteed reservation of continuing active tracks OUTSIDE the ROI (keeps wide-FOV
+    // rotational anchors & multi-frame Ceres constraints alive instead of churning every frame).
+    int outPicked = 0;
+    for (const auto& k : outPrior) {
+      if (outPicked >= maxOut || (int)selected.size() >= cap) break;
+      if (tryAppendDedup(k, kPriorMinDistFull2)) ++outPicked;
+    }
+
+    // Pass 2B: Spread remaining outside-ROI fresh corners across a 4x3 grid (just like RaCo)
+    // so background points give full wide-FOV rotational leverage instead of clumping on one corner.
+    if (outPicked < maxOut && !outFresh.empty() && (int)selected.size() < cap) {
+      constexpr int kGridC = 4;
+      constexpr int kGridR = 3;
+      constexpr int kCells = kGridC * kGridR;
+      std::vector<size_t> cellLists[kCells];
+      for (size_t i = 0; i < outFresh.size(); ++i) {
+        const float fx = toFullX(outFresh[i].x);
+        const float fy = toFullY(outFresh[i].y);
+        const int gx = std::clamp((int)(fx * (float)kGridC / (float)W), 0, kGridC - 1);
+        const int gy = std::clamp((int)(fy * (float)kGridR / (float)H), 0, kGridR - 1);
+        cellLists[gy * kGridC + gx].push_back(i);
+      }
+      size_t cursor[kCells] = {};
+      bool progressed = true;
+      while (outPicked < maxOut && (int)selected.size() < cap && progressed) {
+        progressed = false;
+        for (int c = 0; c < kCells && outPicked < maxOut && (int)selected.size() < cap; ++c) {
+          while (cursor[c] < cellLists[c].size()) {
+            const size_t idx = cellLists[c][cursor[c]++];
+            if (tryAppendDedup(outFresh[idx], kFreshMinDistFull2)) {
+              ++outPicked;
+              progressed = true;
+              break;
+            }
+          }
         }
       }
-      std::sort(selected.begin(), selected.end(), kpCmp);
-      kpsOut = std::move(selected);
-    } else {
-      kpsOut = std::move(inKps);
-      kpsOut.insert(kpsOut.end(), outKps.begin(), outKps.end());
-      std::sort(kpsOut.begin(), kpsOut.end(), kpCmp);
     }
+
+    // Pass 3: If soft ROI (or sparse outside) left unused capacity up to cap, top up cleanly.
+    if (!explicitGate && (int)selected.size() < cap) {
+      for (const auto& k : inFresh) {
+        if ((int)selected.size() >= cap) break;
+        tryAppendDedup(k, kFreshMinDistFull2);
+      }
+      for (const auto& k : outFresh) {
+        if ((int)selected.size() >= cap) break;
+        tryAppendDedup(k, kBoxMinDistFull2);
+      }
+    }
+    kpsOut = std::move(selected);
   }
 
   descOut.resize(kpsOut.size() * DESC_DIM);
@@ -987,8 +1160,442 @@ bool runXFeat(
   static int s_log_cnt = 0;
   if (++s_log_cnt % 60 == 1) {
     const double postMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    LOG("XFeat [%s crop=%.2f stRoi=%.2f priors=%d/%d] infer=%.2fms post=%.2fms kp=%zu",
-        e->backendName.c_str(), cf, sFrac, priorBoostedCnt, priors.count, inferMs, postMs, kpsOut.size());
+    LOG("XFeat [%s crop=%.2f stRoi=%.2f priors=%d/%d/%d] infer=%.2fms post=%.2fms kp=%zu",
+        e->backendName.c_str(), cf, sFrac, priorsKeptCnt, priorBoostedCnt, priors.count, inferMs, postMs, kpsOut.size());
+  }
+  return true;
+}
+
+inline float racoSoftplusStable(float x) {
+  return (x > 20.0f) ? x : std::log1p(std::exp(x));
+}
+
+inline float sampleRacoAuxBilinear(const float* aux, int ch, bool applySoftplus, float x640, float y640) {
+  const float cx = std::clamp((x640 + 0.5f) * ((float)RACO_AUX_W / (float)W) - 0.5f, 0.0f, (float)(RACO_AUX_W - 1));
+  const float cy = std::clamp((y640 + 0.5f) * ((float)RACO_AUX_H / (float)H) - 0.5f, 0.0f, (float)(RACO_AUX_H - 1));
+  const int x0 = static_cast<int>(std::floor(cx));
+  const int y0 = static_cast<int>(std::floor(cy));
+  const int x1 = std::min(RACO_AUX_W - 1, x0 + 1);
+  const int y1 = std::min(RACO_AUX_H - 1, y0 + 1);
+  const float ax = cx - (float)x0;
+  const float ay = cy - (float)y0;
+  auto at = [&](int px, int py) -> float {
+    const float v = aux[((size_t)py * RACO_AUX_W + px) * RACO_AUX_CH + ch];
+    return applySoftplus ? racoSoftplusStable(v) : v;
+  };
+  const float v00 = at(x0, y0);
+  const float v10 = at(x1, y0);
+  const float v01 = at(x0, y1);
+  const float v11 = at(x1, y1);
+  return (1.0f - ay) * ((1.0f - ax) * v00 + ax * v10) + ay * ((1.0f - ax) * v01 + ax * v11);
+}
+
+// Single-pass Unified RaCo + frozen 64-D XFeat descriptors (xfeat_raco.tflite):
+//   - Zero XFeat detector: 100% distilled RaCo dense 240x320 score peaks, learned 3D-stability rank,
+//     and learned 2x2 anisotropic Cholesky covariance ellipses, paired with bit-exact 64-D LighterGlue
+//     descriptors in ONE ~4.5 ms Hexagon HTP FP16 invoke + < 0.5 ms C++ postprocessing!
+//   - Sub-pixel 3x3 softmax (T=0.5) and 2x2 softplus covariance run ONLY on the final <= cap keypoints.
+bool runUnifiedRaCo(
+    Engine* e, int cap,
+    std::vector<Kp>& kpsOut, std::vector<float>& descOut, std::vector<float>& covOut,
+    double* outInferMs = nullptr, bool directInputWritten = false,
+    float cropFrac = 1.0f, float stereoRoiFrac = 1.0f) {
+  auto t0 = std::chrono::steady_clock::now();
+  if (!directInputWritten) {
+    if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return false;
+  }
+  if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return false;
+  auto t1 = std::chrono::steady_clock::now();
+  const double inferMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  if (outInferMs) *outInferMs = inferMs;
+
+  const float* sc = static_cast<const float*>(TfLiteTensorData(e->out_raco_score));
+  if (!sc) {
+    if (TfLiteTensorCopyToBuffer(e->out_raco_score, e->raco_sc_buf.data(), (size_t)RACO_SC_SIZE * sizeof(float)) != kTfLiteOk) return false;
+    sc = e->raco_sc_buf.data();
+  }
+  const float* aux = static_cast<const float*>(TfLiteTensorData(e->out_raco_aux));
+  if (!aux) {
+    if (TfLiteTensorCopyToBuffer(e->out_raco_aux, e->raco_aux_buf.data(), (size_t)RACO_AUX_SIZE * sizeof(float)) != kTfLiteOk) return false;
+    aux = e->raco_aux_buf.data();
+  }
+  const float* de = static_cast<const float*>(TfLiteTensorData(e->out_desc));
+  if (!de) {
+    if (TfLiteTensorCopyToBuffer(e->out_desc, e->de_buf.data(), (size_t)DESC_SIZE * sizeof(float)) != kTfLiteOk) return false;
+    de = e->de_buf.data();
+  }
+
+  const float cf = std::isfinite(cropFrac) ? std::clamp(cropFrac, 0.50f, 1.0f) : 1.0f;
+  const bool isCropped = (cf < 0.9999f);
+  const float offX640 = 0.5f * (1.0f - cf) * (float)W;
+  const float offY640 = 0.5f * (1.0f - cf) * (float)H;
+  auto toFullX = [&](float cx) -> float {
+    return isCropped ? std::clamp(offX640 + cf * (cx + 0.5f) - 0.5f, 0.0f, (float)(W - 1)) : cx;
+  };
+  auto toFullY = [&](float cy) -> float {
+    return isCropped ? std::clamp(offY640 + cf * (cy + 0.5f) - 0.5f, 0.0f, (float)(H - 1)) : cy;
+  };
+
+  // Snapshot active IMU-predicted VIO track priors in crop-space 640x480 for zero-KLT track persistence.
+  TrackPriorList640 priors;
+  {
+    std::lock_guard<std::mutex> plk(g_sp_track_priors_mtx);
+    priors = g_sp_track_priors;
+  }
+  if (isCropped && priors.count > 0) {
+    int w = 0;
+    const float invCf = 1.0f / cf;
+    for (int i = 0; i < priors.count; ++i) {
+      const float cx = (priors.x[i] + 0.5f - offX640) * invCf - 0.5f;
+      const float cy = (priors.y[i] + 0.5f - offY640) * invCf - 0.5f;
+      if (cx >= 4.0f && cx < (float)(W - 4) && cy >= 4.0f && cy < (float)(H - 4)) {
+        priors.x[w] = cx;
+        priors.y[w] = cy;
+        priors.boost[w] = priors.boost[i];
+        ++w;
+      }
+    }
+    priors.count = w;
+  }
+  const bool havePriors = (priors.count > 0);
+  int16_t priorHead[DW * DH];
+  int16_t priorNext[TrackPriorList640::kMaxPriors];
+  int32_t priorBestIdx[TrackPriorList640::kMaxPriors];
+  float priorBestScore[TrackPriorList640::kMaxPriors];
+  const float priorRadCrop = isCropped ? std::min(16.0f, 3.5f / cf) : 3.5f;
+  const float priorRad2 = priorRadCrop * priorRadCrop;
+  const int priorCellSpan = std::max(1, static_cast<int>(std::ceil(priorRadCrop / 8.0f)));
+  if (havePriors) {
+    std::memset(priorHead, -1, sizeof(priorHead));
+    for (int i = 0; i < priors.count; ++i) {
+      const int gx = std::clamp(static_cast<int>(priors.x[i]) >> 3, 0, DW - 1);
+      const int gy = std::clamp(static_cast<int>(priors.y[i]) >> 3, 0, DH - 1);
+      const int cell = gy * DW + gx;
+      priorNext[i] = priorHead[cell];
+      priorHead[cell] = static_cast<int16_t>(i);
+      priorBestIdx[i] = -1;
+      priorBestScore[i] = -1e30f;
+    }
+  }
+
+  // Pass 1: Fast unrolled 3x3 NMS with horizontal early-skip over 240x320 score map (zero exp/softplus!).
+  // Empirically calibrated floor (kMinRawScore = 0.0f): flat/gradient frames peak at <= -0.22 while
+  // real Fold5 scenes peak at +2.3..+5.5 (and eliminates negative-logit non-peaks from top-200).
+  constexpr float kMinRawScore = 0.0f;
+  struct RaCoPeak {
+    int gx, gy;
+    float x640, y640;
+    float rawScore;
+    float rank;
+    uint8_t priorTier;
+  };
+  std::vector<RaCoPeak> peaks;
+  peaks.reserve(2500);
+  for (int y = RACO_BORDER; y < RACO_SC_H - RACO_BORDER; ++y) {
+    const float* rPrev = sc + (size_t)(y - 1) * RACO_SC_W;
+    const float* rCurr = rPrev + RACO_SC_W;
+    const float* rNext = rCurr + RACO_SC_W;
+    for (int x = RACO_BORDER; x < RACO_SC_W - RACO_BORDER; ++x) {
+      const float v = rCurr[x];
+      if (v < kMinRawScore) continue;
+      const float rVal = rCurr[x + 1];
+      if (v < rVal) continue;
+      const float lVal = rCurr[x - 1];
+      if (v >= lVal &&
+          v >= rPrev[x - 1] && v >= rPrev[x] && v >= rPrev[x + 1] &&
+          v >= rNext[x - 1] && v >= rNext[x] && v >= rNext[x + 1]) {
+        if (v > lVal || v > rVal ||
+            v > rPrev[x - 1] || v > rPrev[x] || v > rPrev[x + 1] ||
+            v > rNext[x - 1] || v > rNext[x] || v > rNext[x + 1]) {
+          const float x640 = ((float)x + 0.5f) * 2.0f - 0.5f;
+          const float y640 = ((float)y + 0.5f) * 2.0f - 0.5f;
+          peaks.push_back(RaCoPeak{x, y, x640, y640, v, 0.0f, 0});
+        }
+      }
+      if (v > rVal) ++x;
+    }
+  }
+
+  supervins::ObjectRoi2D roi = g_sp_user_roi.read();
+  bool roiValid = roi.validForQuota((float)W, (float)H);
+  const float sFrac = std::isfinite(stereoRoiFrac) ? std::clamp(stereoRoiFrac, 0.50f, 1.0f) : 1.0f;
+  if (!roiValid && !isCropped && sFrac < 0.99f) {
+    roi.active = true;
+    roi.userExplicit = false;
+    roi.is3DBox = false;
+    roi.quota = 0.65f;
+    roi.x0 = 0.5f * (1.0f - sFrac) * (float)W;
+    roi.y0 = 0.5f * (1.0f - sFrac) * (float)H;
+    roi.x1 = (float)W - roi.x0;
+    roi.y1 = (float)H - roi.y0;
+    roiValid = roi.validForQuota((float)W, (float)H);
+  }
+  const float roiQuota = std::clamp(roi.quota, 0.10f, 0.95f);
+
+  // Cap raw peaks to 2048 (preserving ROI headroom when 3D Scan Box is active).
+  constexpr int kCandCap = 2048;
+  if ((int)peaks.size() > kCandCap) {
+    if (roiValid) {
+      std::vector<RaCoPeak> inside, outside;
+      inside.reserve(peaks.size() / 2);
+      outside.reserve(peaks.size());
+      for (const auto& p : peaks) {
+        if (roi.contains(toFullX(p.x640), toFullY(p.y640))) inside.push_back(p);
+        else outside.push_back(p);
+      }
+      const int wantIn = std::min((int)inside.size(),
+          std::max(1, (int)std::ceil(kCandCap * std::clamp(roiQuota, 0.35f, 0.95f))));
+      if ((int)inside.size() > wantIn) {
+        std::nth_element(inside.begin(), inside.begin() + wantIn, inside.end(),
+                         [](const RaCoPeak& a, const RaCoPeak& b) { return a.rawScore > b.rawScore; });
+        inside.resize((size_t)wantIn);
+      }
+      const int wantOut = std::min((int)outside.size(), std::max(0, kCandCap - (int)inside.size()));
+      if ((int)outside.size() > wantOut) {
+        std::nth_element(outside.begin(), outside.begin() + wantOut, outside.end(),
+                         [](const RaCoPeak& a, const RaCoPeak& b) { return a.rawScore > b.rawScore; });
+        outside.resize((size_t)wantOut);
+      }
+      peaks = std::move(inside);
+      peaks.insert(peaks.end(), outside.begin(), outside.end());
+    } else {
+      std::nth_element(peaks.begin(), peaks.begin() + kCandCap, peaks.end(),
+                       [](const RaCoPeak& a, const RaCoPeak& b) { return a.rawScore > b.rawScore; });
+      peaks.resize(kCandCap);
+    }
+  }
+
+  // Pass 2: Sample learned RaCo rank (ch 0), match active track priors by learned 3D stability rank
+  // (+ mild score & distance tie-break), and gate out pure dark/blank-wall ISO noise peaks.
+  // Empirically calibrated on Fold5: pure ISO noise has rank med ~0.42 while even 12%-darkened
+  // real scenes have top-200 min rank >= 0.93 (normal scenes med 1.75-1.98).
+  constexpr float kMinPriorRank = 0.30f;
+  constexpr float kMinFreshRank = 0.52f;
+  for (size_t idx = 0; idx < peaks.size(); ++idx) {
+    auto& p = peaks[idx];
+    p.rank = sampleRacoAuxBilinear(aux, 0, false, p.x640, p.y640);
+    if (havePriors && p.rank >= kMinPriorRank) {
+      const int cx0 = std::max(0, (static_cast<int>(p.x640) >> 3) - priorCellSpan);
+      const int cx1 = std::min(DW - 1, (static_cast<int>(p.x640) >> 3) + priorCellSpan);
+      const int cy0 = std::max(0, (static_cast<int>(p.y640) >> 3) - priorCellSpan);
+      const int cy1 = std::min(DH - 1, (static_cast<int>(p.y640) >> 3) + priorCellSpan);
+      for (int cy = cy0; cy <= cy1; ++cy) {
+        const int rowBase = cy * DW;
+        for (int cx = cx0; cx <= cx1; ++cx) {
+          for (int16_t pi = priorHead[rowBase + cx]; pi >= 0; pi = priorNext[pi]) {
+            const float pdx = p.x640 - priors.x[pi];
+            const float pdy = p.y640 - priors.y[pi];
+            const float d2 = pdx * pdx + pdy * pdy;
+            if (d2 <= priorRad2) {
+              const float proxScore = p.rank + 0.15f * p.rawScore - 0.10f * std::sqrt(d2);
+              if (proxScore > priorBestScore[pi]) {
+                priorBestScore[pi] = proxScore;
+                priorBestIdx[pi] = static_cast<int32_t>(idx);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  int priorBoostedCnt = 0;
+  if (havePriors) {
+    for (int i = 0; i < priors.count; ++i) {
+      const int32_t idx = priorBestIdx[i];
+      if (idx >= 0 && static_cast<size_t>(idx) < peaks.size()) {
+        const uint8_t tier = (priors.boost[i] >= 1.40f) ? 3 : ((priors.boost[i] >= 1.20f) ? 2 : 1);
+        if (peaks[idx].priorTier == 0) ++priorBoostedCnt;
+        if (tier > peaks[idx].priorTier) peaks[idx].priorTier = tier;
+      }
+    }
+  }
+
+  // Drop low-repeatability sensor-noise peaks before top-200 selection so pitch-black/blank frames
+  // never hallucinate 200 bogus tracks into LighterGlue/SuperVINS.
+  peaks.erase(
+      std::remove_if(peaks.begin(), peaks.end(), [&](const RaCoPeak& p) {
+        return (p.priorTier > 0) ? (p.rank < kMinPriorRank) : (p.rank < kMinFreshRank);
+      }),
+      peaks.end());
+
+  auto peakCmp = [](const RaCoPeak& a, const RaCoPeak& b) {
+    if (a.priorTier != b.priorTier) return a.priorTier > b.priorTier;
+    return a.rank > b.rank;
+  };
+  constexpr float kPriorMinDistFull2 = 3.5f * 3.5f;
+  constexpr float kBoxMinDistFull2 = 4.5f * 4.5f;
+  constexpr float kFreshMinDistFull2 = 6.0f * 6.0f;
+
+  std::vector<RaCoPeak> selected;
+  selected.reserve((size_t)cap);
+  std::vector<float> selFullX, selFullY;
+  selFullX.reserve((size_t)cap);
+  selFullY.reserve((size_t)cap);
+  int priorsKeptCnt = 0;
+
+  auto tryAppend = [&](const RaCoPeak& p, float minDistFull2) -> bool {
+    if ((int)selected.size() >= cap) return false;
+    const float fx = toFullX(p.x640);
+    const float fy = toFullY(p.y640);
+    for (size_t j = 0; j < selFullX.size(); ++j) {
+      const float dx = fx - selFullX[j];
+      const float dy = fy - selFullY[j];
+      if (dx * dx + dy * dy < minDistFull2) return false;
+    }
+    selected.push_back(p);
+    selFullX.push_back(fx);
+    selFullY.push_back(fy);
+    if (p.priorTier > 0) ++priorsKeptCnt;
+    return true;
+  };
+
+  if (!roiValid) {
+    std::sort(peaks.begin(), peaks.end(), peakCmp);
+    for (const auto& p : peaks) {
+      if ((int)selected.size() >= cap) break;
+      tryAppend(p, (p.priorTier > 0) ? kPriorMinDistFull2 : kFreshMinDistFull2);
+    }
+    if ((int)selected.size() < cap) {
+      for (const auto& p : peaks) {
+        if ((int)selected.size() >= cap) break;
+        if (p.priorTier > 0) continue;
+        tryAppend(p, kBoxMinDistFull2);
+      }
+    }
+  } else {
+    const bool explicitGate = roi.is3DBox || roi.userExplicit;
+    const int objQuota = std::max(1, std::min(cap, (int)std::ceil(cap * roiQuota)));
+    std::vector<RaCoPeak> inPrior, inFresh, outPrior, outFresh;
+    inPrior.reserve(peaks.size() / 2);
+    inFresh.reserve(peaks.size() / 2);
+    outPrior.reserve(peaks.size() / 2);
+    outFresh.reserve(peaks.size() / 2);
+    for (const auto& p : peaks) {
+      if (roi.contains(toFullX(p.x640), toFullY(p.y640))) {
+        if (p.priorTier > 0) inPrior.push_back(p); else inFresh.push_back(p);
+      } else {
+        if (p.priorTier > 0) outPrior.push_back(p); else outFresh.push_back(p);
+      }
+    }
+    std::sort(inPrior.begin(), inPrior.end(), peakCmp);
+    std::sort(inFresh.begin(), inFresh.end(), peakCmp);
+    std::sort(outPrior.begin(), outPrior.end(), peakCmp);
+    std::sort(outFresh.begin(), outFresh.end(), peakCmp);
+
+    const float inFreshDist2 = explicitGate ? kBoxMinDistFull2 : kFreshMinDistFull2;
+    int objPicked = 0;
+    for (const auto& p : inPrior) {
+      if (objPicked >= objQuota || (int)selected.size() >= cap) break;
+      if (tryAppend(p, kPriorMinDistFull2)) ++objPicked;
+    }
+    for (const auto& p : inFresh) {
+      if (objPicked >= objQuota || (int)selected.size() >= cap) break;
+      if (tryAppend(p, inFreshDist2)) ++objPicked;
+    }
+
+    int maxOut = std::max(0, cap - objPicked);
+    if (explicitGate && objPicked >= 20) {
+      const int byRatio = (int)std::ceil((double)objPicked * (1.0 - (double)roiQuota) / (double)roiQuota);
+      const int floorOut = std::max(0, 160 - objPicked);
+      maxOut = std::min(maxOut, std::max(byRatio, floorOut));
+    }
+    int outPicked = 0;
+    for (const auto& p : outPrior) {
+      if (outPicked >= maxOut || (int)selected.size() >= cap) break;
+      if (tryAppend(p, kPriorMinDistFull2)) ++outPicked;
+    }
+    if (outPicked < maxOut && !outFresh.empty() && (int)selected.size() < cap) {
+      constexpr int kGridC = 4, kGridR = 3, kCells = kGridC * kGridR;
+      std::vector<size_t> cellLists[kCells];
+      for (size_t i = 0; i < outFresh.size(); ++i) {
+        const int gx = std::clamp((int)(toFullX(outFresh[i].x640) * (float)kGridC / (float)W), 0, kGridC - 1);
+        const int gy = std::clamp((int)(toFullY(outFresh[i].y640) * (float)kGridR / (float)H), 0, kGridR - 1);
+        cellLists[gy * kGridC + gx].push_back(i);
+      }
+      size_t cursor[kCells] = {};
+      bool progressed = true;
+      while (outPicked < maxOut && (int)selected.size() < cap && progressed) {
+        progressed = false;
+        for (int c = 0; c < kCells && outPicked < maxOut && (int)selected.size() < cap; ++c) {
+          while (cursor[c] < cellLists[c].size()) {
+            const size_t idx = cellLists[c][cursor[c]++];
+            if (tryAppend(outFresh[idx], kFreshMinDistFull2)) {
+              ++outPicked;
+              progressed = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!explicitGate && (int)selected.size() < cap) {
+      for (const auto& p : inFresh) {
+        if ((int)selected.size() >= cap) break;
+        tryAppend(p, kFreshMinDistFull2);
+      }
+      for (const auto& p : outFresh) {
+        if ((int)selected.size() >= cap) break;
+        tryAppend(p, kBoxMinDistFull2);
+      }
+    }
+  }
+
+  // Pass 3: ONLY on the final <= cap (200) selected keypoints, compute:
+  //   (a) 3x3 temperature-sharpened softmax sub-pixel location (T=0.5)
+  //   (b) learned RaCo 2x2 anisotropic Cholesky covariance (sxx, sxy, syy in full 640x480 px^2)
+  //   (c) bit-exact frozen 64-D XFeat descriptor for LighterGlue
+  constexpr float kInvTemp = 1.0f / RACO_SUBPIX_TEMP;
+  const float covScaleX = RACO_COV_SCALE_X * cf;
+  const float covScaleY = RACO_COV_SCALE_Y * cf;
+
+  kpsOut.clear();
+  kpsOut.reserve(selected.size());
+  descOut.resize(selected.size() * DESC_DIM);
+  covOut.resize(selected.size() * 3);
+
+  for (size_t i = 0; i < selected.size(); ++i) {
+    const auto& p = selected[i];
+    const float maxL = p.rawScore;
+    const float* rPrev = sc + (size_t)(p.gy - 1) * RACO_SC_W + p.gx;
+    const float* rCurr = rPrev + RACO_SC_W;
+    const float* rNext = rCurr + RACO_SC_W;
+    const float w00 = std::exp((rPrev[-1] - maxL) * kInvTemp);
+    const float w01 = std::exp((rPrev[ 0] - maxL) * kInvTemp);
+    const float w02 = std::exp((rPrev[ 1] - maxL) * kInvTemp);
+    const float w10 = std::exp((rCurr[-1] - maxL) * kInvTemp);
+    const float w12 = std::exp((rCurr[ 1] - maxL) * kInvTemp);
+    const float w20 = std::exp((rNext[-1] - maxL) * kInvTemp);
+    const float w21 = std::exp((rNext[ 0] - maxL) * kInvTemp);
+    const float w22 = std::exp((rNext[ 1] - maxL) * kInvTemp);
+    const float sumW = 1.0f + w00 + w01 + w02 + w10 + w12 + w20 + w21 + w22;
+    const float offX = (w02 + w12 + w22) - (w00 + w10 + w20);
+    const float offY = (w20 + w21 + w22) - (w00 + w01 + w02);
+    const float invSum = 1.0f / sumW;
+    const float subX = (float)p.gx + offX * invSum;
+    const float subY = (float)p.gy + offY * invSum;
+    const float sx = std::clamp((subX + 0.5f) * 2.0f - 0.5f, 0.0f, (float)(W - 1));
+    const float sy = std::clamp((subY + 0.5f) * 2.0f - 0.5f, 0.0f, (float)(H - 1));
+
+    const float L11 = sampleRacoAuxBilinear(aux, 1, true, sx, sy) * covScaleX;
+    const float L21 = sampleRacoAuxBilinear(aux, 2, false, sx, sy) * covScaleX;
+    const float L22 = sampleRacoAuxBilinear(aux, 3, true, sx, sy) * covScaleY;
+    covOut[i * 3 + 0] = L11 * L11;
+    covOut[i * 3 + 1] = L11 * L21;
+    covOut[i * 3 + 2] = L21 * L21 + L22 * L22;
+
+    sampleDescriptorBicubic(de, sx, sy, descOut.data() + i * DESC_DIM);
+    const float fx = toFullX(sx);
+    const float fy = toFullY(sy);
+    kpsOut.push_back(Kp{fx, fy, p.rawScore, p.rank, p.priorTier});
+  }
+
+  auto t2 = std::chrono::steady_clock::now();
+  static int s_u_log_cnt = 0;
+  if (++s_u_log_cnt % 60 == 1) {
+    const double postMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    LOG("RaCo-Unified [%s crop=%.2f stRoi=%.2f priors=%d/%d/%d] infer=%.2fms post=%.2fms kp=%zu cov=%zu",
+        e->backendName.c_str(), cf, sFrac, priorsKeptCnt, priorBoostedCnt, priors.count, inferMs, postMs, kpsOut.size(), selected.size());
   }
   return true;
 }
@@ -1307,16 +1914,23 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
       e->out_hm = t;
     } else if (nd == 4 && TfLiteTensorDim(t, 1) == DH && TfLiteTensorDim(t, 2) == DW && TfLiteTensorDim(t, 3) == DESC_DIM) {
       e->out_desc = t;
+    } else if ((nd == 4 && TfLiteTensorDim(t, 1) == RACO_SC_H && TfLiteTensorDim(t, 2) == RACO_SC_W && TfLiteTensorDim(t, 3) == 1) ||
+               (nd == 3 && TfLiteTensorDim(t, 1) == RACO_SC_H && TfLiteTensorDim(t, 2) == RACO_SC_W)) {
+      e->out_raco_score = t;
+    } else if (nd == 4 && TfLiteTensorDim(t, 1) == RACO_AUX_H && TfLiteTensorDim(t, 2) == RACO_AUX_W && TfLiteTensorDim(t, 3) == RACO_AUX_CH) {
+      e->out_raco_aux = t;
     }
   }
 
   env->ReleaseStringUTFChars(libDirJ, libDir);
   env->ReleaseStringUTFChars(modelPathJ, modelPath);
 
-  if (!e->in_img || !e->out_scores || !e->out_hm || !e->out_desc ||
+  const bool legacyOk = (e->out_scores && e->out_hm && e->out_desc);
+  const bool unifiedOk = (e->out_raco_score && e->out_raco_aux && e->out_desc);
+  if (!e->in_img || (!legacyOk && !unifiedOk) ||
       TfLiteTensorByteSize(e->in_img) != (size_t)WH * sizeof(float)) {
-    LOGW("XFeat tensor contract mismatch: in=%p sc=%p hm=%p de=%p inBytes=%zu",
-         e->in_img, e->out_scores, e->out_hm, e->out_desc,
+    LOGW("XFeat/RaCo tensor contract mismatch: in=%p sc=%p hm=%p de=%p rSc=%p rAux=%p inBytes=%zu",
+         e->in_img, e->out_scores, e->out_hm, e->out_desc, e->out_raco_score, e->out_raco_aux,
          e->in_img ? TfLiteTensorByteSize(e->in_img) : (size_t)0);
     TfLiteInterpreterDelete(e->interp);
     if (e->qnn) TfLiteQnnDelegateDelete(e->qnn);
@@ -1324,7 +1938,14 @@ Java_com_rawmechatronics_easyscanner_SpTflite_create(JNIEnv* env, jclass, jstrin
     delete e;
     return -4;
   }
-  LOG("XFeat ready (backend=%s, 640x480x1 -> scores+hm+desc64)", e->backendName.c_str());
+  e->isUnifiedRaCo = unifiedOk;
+  if (unifiedOk) {
+    e->raco_sc_buf.resize(RACO_SC_SIZE);
+    e->raco_aux_buf.resize(RACO_AUX_SIZE);
+    LOG("RaCo-Unified ready (backend=%s, 640x480x1 -> raco_score+rank+cov2x2+desc64)", e->backendName.c_str());
+  } else {
+    LOG("XFeat ready (backend=%s, 640x480x1 -> scores+hm+desc64)", e->backendName.c_str());
+  }
   return reinterpret_cast<jlong>(e);
 }
 
@@ -1341,8 +1962,12 @@ Java_com_rawmechatronics_easyscanner_SpTflite_run(JNIEnv* env, jclass, jlong han
   double inferMs = 0.0;
   std::vector<Kp> kpB;
   std::vector<float> dB;
+  std::vector<float> cB;
   const int cap = g_feat_cap.load(std::memory_order_relaxed);
-  if (!runXFeat(e, cap, kpB, dB, &inferMs, directIn != nullptr, 1.0f)) return nullptr;
+  const bool ok = e->isUnifiedRaCo
+      ? runUnifiedRaCo(e, cap, kpB, dB, cB, &inferMs, directIn != nullptr, 1.0f)
+      : runXFeat(e, cap, kpB, dB, &inferMs, directIn != nullptr, 1.0f);
+  if (!ok) return nullptr;
 
   if (!e->have_prev) {
     e->prev_kp = kpB;
@@ -1549,6 +2174,13 @@ Java_com_rawmechatronics_easyscanner_SpTflite_setFeatureCap(JNIEnv*, jclass, jin
   g_feat_cap.store(cap < 20 ? 20 : (cap > 2000 ? 2000 : cap), std::memory_order_relaxed);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_SpTflite_isUnifiedRaCo(JNIEnv*, jclass, jlong handle) {
+  { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return JNI_FALSE; }
+  auto* e = reinterpret_cast<Engine*>(handle);
+  return (e && e->isUnifiedRaCo) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_rawmechatronics_easyscanner_SpTflite_features(JNIEnv* env, jclass, jlong handle, jbyteArray grayJ) {
   { intptr_t hi = reinterpret_cast<intptr_t>(handle); if (hi >= -4 && hi <= 0) return nullptr; }
@@ -1561,13 +2193,19 @@ Java_com_rawmechatronics_easyscanner_SpTflite_features(JNIEnv* env, jclass, jlon
 
   std::vector<Kp> kps;
   std::vector<float> desc;
-  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), kps, desc, nullptr, directIn != nullptr, 1.0f)) return nullptr;
+  std::vector<float> cov;
+  const int cap = g_feat_cap.load(std::memory_order_relaxed);
+  const bool ok = e->isUnifiedRaCo
+      ? runUnifiedRaCo(e, cap, kps, desc, cov, nullptr, directIn != nullptr, 1.0f)
+      : runXFeat(e, cap, kps, desc, nullptr, directIn != nullptr, 1.0f);
+  if (!ok) return nullptr;
 
   std::vector<float> out;
-  out.reserve(1 + kps.size() * 2 + desc.size());
+  out.reserve(1 + kps.size() * 2 + desc.size() + cov.size());
   out.push_back((float)kps.size());
   for (const auto& k : kps) { out.push_back(k.x); out.push_back(k.y); }
   out.insert(out.end(), desc.begin(), desc.end());
+  if (!cov.empty()) out.insert(out.end(), cov.begin(), cov.end());
 
   jfloatArray arr = env->NewFloatArray((jsize)out.size());
   if (!arr) return nullptr;
@@ -1585,23 +2223,25 @@ Java_com_rawmechatronics_easyscanner_SpTflite_featuresCrop(
   std::lock_guard<std::mutex> lock(e->mtx);
   if (!e->interp) return nullptr;
   float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
-  // Always downsample the full uncropped 640x480 FOV (`cropFrac = 1.0f`) into XFeat so its 64-D
-  // descriptors and LighterGlue's `kLgWPos` RoPE stay at exact 1:1 training scale; pass `cropFrac`
-  // as the soft UW<->Wide stereo-overlap ROI fraction (`stereoRoiFrac`).
-  if (!fillGrayInputCrop(env, graySrcJ, srcStride, srcW, srcH, 1.0f, directIn, e->img_buf)) return nullptr;
+  const float cf = std::isfinite(cropFrac) ? std::clamp(cropFrac, 0.50f, 1.0f) : 1.0f;
+  if (!fillGrayInputCrop(env, graySrcJ, srcStride, srcW, srcH, cf, directIn, e->img_buf)) return nullptr;
 
   e->kps_scratch.clear();
   e->desc_scratch.clear();
-  if (!runXFeat(e, g_feat_cap.load(std::memory_order_relaxed), e->kps_scratch, e->desc_scratch, nullptr, directIn != nullptr, 1.0f, cropFrac)) {
-    return nullptr;
-  }
+  e->cov_scratch.clear();
+  const int cap = g_feat_cap.load(std::memory_order_relaxed);
+  const bool ok = e->isUnifiedRaCo
+      ? runUnifiedRaCo(e, cap, e->kps_scratch, e->desc_scratch, e->cov_scratch, nullptr, directIn != nullptr, cf, 1.0f)
+      : runXFeat(e, cap, e->kps_scratch, e->desc_scratch, nullptr, directIn != nullptr, cf, 1.0f);
+  if (!ok) return nullptr;
 
   auto& out = e->out_scratch;
   out.clear();
-  out.reserve(1 + e->kps_scratch.size() * 2 + e->desc_scratch.size());
+  out.reserve(1 + e->kps_scratch.size() * 2 + e->desc_scratch.size() + e->cov_scratch.size());
   out.push_back((float)e->kps_scratch.size());
   for (const auto& k : e->kps_scratch) { out.push_back(k.x); out.push_back(k.y); }
   out.insert(out.end(), e->desc_scratch.begin(), e->desc_scratch.end());
+  if (!e->cov_scratch.empty()) out.insert(out.end(), e->cov_scratch.begin(), e->cov_scratch.end());
 
   jfloatArray arr = env->NewFloatArray((jsize)out.size());
   if (!arr) return nullptr;
@@ -1620,6 +2260,24 @@ Java_com_rawmechatronics_easyscanner_SpTflite_detectCandidates(
   float* directIn = static_cast<float*>(TfLiteTensorData(e->in_img));
   if (!fillGrayInput(env, grayJ, directIn, e->img_buf)) return nullptr;
 
+  if (e->isUnifiedRaCo) {
+    std::vector<Kp> kps;
+    std::vector<float> desc, cov;
+    const int cap = std::max(16, std::min(2000, (int)maxCap));
+    if (!runUnifiedRaCo(e, cap, kps, desc, cov, nullptr, directIn != nullptr, 1.0f)) return nullptr;
+    // Also populate de_buf so a subsequent sampleDescriptorsAt(null) can reuse it cleanly.
+    if (const float* rawDe = static_cast<const float*>(TfLiteTensorData(e->out_desc))) {
+      std::memcpy(e->de_buf.data(), rawDe, (size_t)DESC_SIZE * sizeof(float));
+    }
+    std::vector<float> out;
+    out.reserve(1 + kps.size() * 2);
+    out.push_back((float)kps.size());
+    for (const auto& k : kps) { out.push_back(k.x); out.push_back(k.y); }
+    jfloatArray arr = env->NewFloatArray((jsize)out.size());
+    if (!arr) return nullptr;
+    env->SetFloatArrayRegion(arr, 0, (jsize)out.size(), out.data());
+    return arr;
+  }
   if (!directIn) {
     if (TfLiteTensorCopyFromBuffer(e->in_img, e->img_buf.data(), (size_t)WH * sizeof(float)) != kTfLiteOk) return nullptr;
   }

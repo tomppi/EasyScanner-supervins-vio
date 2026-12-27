@@ -507,17 +507,28 @@ fn extract_row_peaks_from_resp(
             }
         }
 
+        let excl = &excl_spans[..n_excl];
+        let is_excl = |pos: usize| -> bool {
+            for &(elo, ehi) in excl {
+                if pos >= elo && pos <= ehi {
+                    return true;
+                }
+            }
+            false
+        };
         let plat_min = cand_v.saturating_sub(2 << 8);
         let lim_lo = cand_x.saturating_sub(max_plat_r).max(sx0);
         let lim_hi = (cand_x + max_plat_r).min(sx1 - 1);
         let mut p_lo = cand_x;
-        while p_lo > lim_lo && row_out[p_lo - 1] >= plat_min {
+        while p_lo > lim_lo && !is_excl(p_lo - 1) && row_out[p_lo - 1] >= plat_min {
             p_lo -= 1;
         }
         let mut p_hi = cand_x;
-        while p_hi < lim_hi && row_out[p_hi + 1] >= plat_min {
+        while p_hi < lim_hi && !is_excl(p_hi + 1) && row_out[p_hi + 1] >= plat_min {
             p_hi += 1;
         }
+        let skirt_of_excl = (p_lo > sx0 && is_excl(p_lo - 1) && row_out[p_lo - 1] >= plat_min)
+            || (p_hi + 1 < sx1 && is_excl(p_hi + 1) && row_out[p_hi + 1] >= plat_min);
         let half_plat = (p_hi - p_lo) >> 1;
         let win_eff = if p_hi > p_lo { win.max(half_plat + 3) } else { win };
         let margin = win_eff.saturating_sub(half_plat);
@@ -537,7 +548,9 @@ fn extract_row_peaks_from_resp(
             brce_d2
         };
         let has_both_shoulders = p_lo >= sx0 + brce_d1 && p_hi + brce_d1 < sx1;
-        let (ridge_ok, sh_resp) = if has_both_shoulders {
+        let (ridge_ok, sh_resp) = if skirt_of_excl {
+            (false, 0)
+        } else if has_both_shoulders {
             let lx1 = p_lo - brce_d1;
             let lx2 = p_lo.saturating_sub(brce_d2_eff).max(sx0);
             let rx1 = p_hi + brce_d1;
@@ -585,11 +598,15 @@ fn extract_row_peaks_from_resp(
             let fwhm = (f_hi - f_lo + 1) as f32;
             let (mut raw_mass, mut w_mass, mut w_moment) = (0u32, 0u32, 0u64);
             for (xi, &rv) in row_out[a..b].iter().enumerate() {
+                let x = a + xi;
+                if is_excl(x) {
+                    continue;
+                }
                 raw_mass += rv as u32;
                 let wv = rv.saturating_sub(ped) as u32;
                 if wv > 0 {
                     w_mass += wv;
-                    w_moment += wv as u64 * (a + xi) as u64;
+                    w_moment += wv as u64 * x as u64;
                 }
             }
             if raw_mass as f32 >= low_min_mass_q8 && w_mass > 0 {
@@ -623,10 +640,10 @@ fn extract_row_peaks_from_resp(
             }
         } else {
             let flat_floor = cand_v.saturating_sub(14 << 8).max(low_peak_val);
-            while flat_lo > sx0 && row_out[flat_lo - 1] >= flat_floor {
+            while flat_lo > sx0 && !is_excl(flat_lo - 1) && row_out[flat_lo - 1] >= flat_floor {
                 flat_lo -= 1;
             }
-            while flat_hi + 1 < sx1 && row_out[flat_hi + 1] >= flat_floor {
+            while flat_hi + 1 < sx1 && !is_excl(flat_hi + 1) && row_out[flat_hi + 1] >= flat_floor {
                 flat_hi += 1;
             }
         }
@@ -2252,17 +2269,28 @@ impl LaserDetector {
                         if best_v < low_peak_val {
                             break;
                         }
+                        let excl = &excl_spans[..n_excl];
+                        let is_excl = |pos: usize| -> bool {
+                            for &(elo, ehi) in excl {
+                                if pos >= elo && pos <= ehi {
+                                    return true;
+                                }
+                            }
+                            false
+                        };
                         let plat_min = best_v.saturating_sub(2 << 8);
                         let lim_lo = r.saturating_sub(max_plat_r).max(y0);
                         let lim_hi = (r + max_plat_r).min(y1 - 1);
                         let mut p_lo = r;
-                        while p_lo > lim_lo && resp_ref[(p_lo - 1) * w + x] >= plat_min {
+                        while p_lo > lim_lo && !is_excl(p_lo - 1) && resp_ref[(p_lo - 1) * w + x] >= plat_min {
                             p_lo -= 1;
                         }
                         let mut p_hi = r;
-                        while p_hi < lim_hi && resp_ref[(p_hi + 1) * w + x] >= plat_min {
+                        while p_hi < lim_hi && !is_excl(p_hi + 1) && resp_ref[(p_hi + 1) * w + x] >= plat_min {
                             p_hi += 1;
                         }
+                        let skirt_of_excl = (p_lo > y0 && is_excl(p_lo - 1) && resp_ref[(p_lo - 1) * w + x] >= plat_min)
+                            || (p_hi + 1 < y1 && is_excl(p_hi + 1) && resp_ref[(p_hi + 1) * w + x] >= plat_min);
                         let half_plat = (p_hi - p_lo) >> 1;
                         let win_eff = if p_hi > p_lo { win.max(half_plat + 3) } else { win };
                         let margin = win_eff.saturating_sub(half_plat);
@@ -2282,7 +2310,9 @@ impl LaserDetector {
                             brce_d2
                         };
                         let has_both_shoulders = p_lo >= y0 + brce_d1 && p_hi + brce_d1 < y1;
-                        let (ridge_ok, sh_resp) = if has_both_shoulders {
+                        let (ridge_ok, sh_resp) = if skirt_of_excl {
+                            (false, 0)
+                        } else if has_both_shoulders {
                             let ly1 = p_lo - brce_d1;
                             let ly2 = p_lo.saturating_sub(brce_d2_eff).max(y0);
                             let ry1 = p_hi + brce_d1;
@@ -2330,6 +2360,9 @@ impl LaserDetector {
                             let fwhm = (f_hi - f_lo + 1) as f32;
                             let (mut raw_mass, mut w_mass, mut w_moment) = (0u32, 0u32, 0u64);
                             for yy in a_row..b_row {
+                                if is_excl(yy) {
+                                    continue;
+                                }
                                 let rv = resp_ref[yy * w + x];
                                 raw_mass += rv as u32;
                                 let wv = rv.saturating_sub(ped) as u32;
@@ -2369,10 +2402,10 @@ impl LaserDetector {
                             }
                         } else {
                             let flat_floor = best_v.saturating_sub(14 << 8).max(low_peak_val);
-                            while flat_lo > y0 && resp_ref[(flat_lo - 1) * w + x] >= flat_floor {
+                            while flat_lo > y0 && !is_excl(flat_lo - 1) && resp_ref[(flat_lo - 1) * w + x] >= flat_floor {
                                 flat_lo -= 1;
                             }
-                            while flat_hi + 1 < y1 && resp_ref[(flat_hi + 1) * w + x] >= flat_floor {
+                            while flat_hi + 1 < y1 && !is_excl(flat_hi + 1) && resp_ref[(flat_hi + 1) * w + x] >= flat_floor {
                                 flat_hi += 1;
                             }
                         }
@@ -4278,8 +4311,47 @@ fn extract_adaptive_contour(
         if won >= chain_len {
             continue;
         }
+        // Inter-chain dedup: never recover a weaker candidate chain that runs parallel within
+        // `min_sep_dp` of an already-recovered Stage D chain on overlapping scanlines.
+        let mut too_close_to_recovered = false;
         let s_first = ch.points.first().unwrap().0;
         let s_last = ch.points.last().unwrap().0;
+        for (rv, &is_rec) in scratch.recover_whole.iter().enumerate() {
+            if !is_rec {
+                continue;
+            }
+            let rpts = &chains[scratch.valid_ids[rv]].points;
+            if rpts.is_empty()
+                || s_last < rpts.first().unwrap().0
+                || rpts.last().unwrap().0 < s_first
+            {
+                continue;
+            }
+            let (mut ia, mut ib) = (0usize, 0usize);
+            let mut ov = 0usize;
+            let mut dp_sum = 0.0f32;
+            while ia < ch.points.len() && ib < rpts.len() {
+                let sa = ch.points[ia].0;
+                let sb = rpts[ib].0;
+                if sa == sb {
+                    ov += 1;
+                    dp_sum += (ch.points[ia].1.pos - rpts[ib].1.pos).abs();
+                    ia += 1;
+                    ib += 1;
+                } else if sa < sb {
+                    ia += 1;
+                } else {
+                    ib += 1;
+                }
+            }
+            if ov > 0 && (dp_sum / ov as f32) < min_sep_dp {
+                too_close_to_recovered = true;
+                break;
+            }
+        }
+        if too_close_to_recovered {
+            continue;
+        }
         let mean_fwhm = (ch.sum_fwhm / chain_len as f32).max(1.0);
         let mean_val = ch.sum_val / chain_len as f32;
 
@@ -6841,6 +6913,70 @@ mod tests {
             let mut out_sg = Vec::new();
             assert!(gpu.detect(&stepped_img.frame(), &roi, &p, &mut out_sg));
             assert_eq!(out_sc, out_sg, "Z-stepped ambient-green CPU vs GPU mismatch");
+        }
+    }
+
+    #[test]
+    fn blooming_wide_saturated_stripe_emits_no_skirt_twins_and_matches_gpu() {
+        // Reproduces close-range 960x720 blooming saturated green stripe whose outer shoulder
+        // exceeds the primary peak's exclusion radius (`half_w_excl` / `min_sep`). Previously,
+        // `plat_min` plateau walk-back could cross into the excluded primary span and emit a
+        // duplicate skirt peak on the same row/col, which Stage D could also recover as a twin.
+        let (w, h) = (960usize, 720usize);
+        let roi = Roi::full(w, h);
+        let p = LaserParams {
+            color: LaserColor::Green,
+            ..LaserParams::default()
+        };
+        let img = TestImage::new(w, h, |x, y| {
+            let mut bg = [44.0, 48.0, 42.0];
+            if (60..=660).contains(&y) {
+                let d = (x as f64 - 480.35).abs();
+                if d <= 5.5 {
+                    // Wide white-core saturated plateau (11 px core)
+                    return [252, 255, 252];
+                } else if d < 18.0 {
+                    // Broad green halo skirt with a gentle shoulder ripple outside the core
+                    let k = (-((d - 5.5) * (d - 5.5)) / (2.0 * 4.2 * 4.2)).exp();
+                    let ripple = if (d - 8.5).abs() < 1.8 { 0.08 } else { 0.0 };
+                    let a = (k + ripple).clamp(0.0, 1.0);
+                    let halo = [30.0, 255.0, 110.0];
+                    bg = [0, 1, 2].map(|i| bg[i] * (1.0 - a) + halo[i] * a);
+                }
+            }
+            bg.map(|v| v.round().clamp(0.0, 255.0) as u8)
+        });
+
+        let mut cpu = LaserDetector::default();
+        cpu.set_gpu_mode(GpuLaserMode::ForceCpu);
+        let mut out_c = Vec::new();
+        assert!(cpu.detect(&img.frame(), &roi, &p, &mut out_c));
+        assert!(out_c.len() >= 580, "primary blooming stripe missing: {}", out_c.len());
+
+        // Every detected point must belong to the single true stripe at x = 480.35 (no skirt twins).
+        let mut per_row = vec![0usize; h];
+        for pt in &out_c {
+            let r = pt[1].round() as usize;
+            if r < h {
+                per_row[r] += 1;
+            }
+            assert!(
+                (pt[0] as f64 - 480.35).abs() < 1.5,
+                "phantom skirt/twin peak emitted at ({:.2}, {:.2})",
+                pt[0],
+                pt[1]
+            );
+        }
+        let multi_rows = per_row.iter().filter(|&&c| c > 1).count();
+        assert_eq!(multi_rows, 0, "expected 0 rows with duplicate skirt peaks, got {multi_rows}");
+
+        let mut gpu = LaserDetector::default();
+        gpu.set_gpu_mode(GpuLaserMode::ForceGpu);
+        let mut out_g = Vec::new();
+        let ok_g = gpu.detect(&img.frame(), &roi, &p, &mut out_g);
+        if gpu.stats.gpu_used {
+            assert!(ok_g);
+            assert_eq!(out_c, out_g, "blooming skirt CPU vs GPU mismatch");
         }
     }
 }

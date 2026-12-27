@@ -404,6 +404,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioDestroy(JNIEnv *, jclass
     st->has_prev_track_pose = false;
     st->prev_track_ts = -1.0;
     st->landmarks_world_xyz.clear();
+    st->landmarks_world_cov6.clear();
     st->live_landmarks_world_xyz.clear();
   }
   delete st;
@@ -1388,6 +1389,44 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLandmarksWorld(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLandmarksWorldWithCov(
+    JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jfloatArray outCov6J, jint maxPts) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !outXyzJ || maxPts <= 0) return 0;
+  const jsize arrLen = env->GetArrayLength(outXyzJ);
+  int cap = std::min<int>(static_cast<int>(maxPts), static_cast<int>(arrLen / 3));
+  const bool wantCov = (outCov6J != nullptr);
+  if (wantCov) {
+    cap = std::min<int>(cap, static_cast<int>(env->GetArrayLength(outCov6J) / 6));
+  }
+  if (cap <= 0) return 0;
+  std::vector<float> snap_xyz;
+  std::vector<float> snap_cov;
+  {
+    std::lock_guard<std::mutex> slk(st->state_mtx);
+    if (!st->initialized || st->landmarks_world_xyz.empty()) return 0;
+    const size_t availPts = st->landmarks_world_xyz.size() / 3;
+    const size_t nPts = std::min<size_t>(static_cast<size_t>(cap), availPts);
+    snap_xyz.assign(st->landmarks_world_xyz.begin(), st->landmarks_world_xyz.begin() + nPts * 3);
+    if (wantCov) {
+      if (st->landmarks_world_cov6.size() >= nPts * 6) {
+        snap_cov.assign(st->landmarks_world_cov6.begin(), st->landmarks_world_cov6.begin() + nPts * 6);
+      } else {
+        snap_cov.assign(nPts * 6, 0.0f);
+      }
+    }
+  }
+  const jsize nPts = static_cast<jsize>(snap_xyz.size() / 3);
+  if (nPts > 0) {
+    env->SetFloatArrayRegion(outXyzJ, 0, nPts * 3, snap_xyz.data());
+    if (wantCov && snap_cov.size() >= static_cast<size_t>(nPts) * 6) {
+      env->SetFloatArrayRegion(outCov6J, 0, nPts * 6, snap_cov.data());
+    }
+  }
+  return nPts;
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLiveLandmarksWorld(
     JNIEnv *env, jclass, jlong h, jfloatArray outXyzJ, jint maxPts) {
   auto *st = reinterpret_cast<VioState *>(h);
@@ -1865,6 +1904,19 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetLoopStatus(JNIEnv *en
   float out6[6] = {};
   st->loop_closer->getStatus(out6);
   env->SetFloatArrayRegion(out6J, 0, 6, out6);
+  return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioGetPreScanBaLockStatus(
+    JNIEnv *env, jclass, jlong h, jintArray out2J) {
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || !st->loop_closer || !out2J || env->GetArrayLength(out2J) < 2) return JNI_FALSE;
+  jint out2[2] = {
+      static_cast<jint>(st->loop_closer->fixedAnchorCount()),
+      static_cast<jint>(st->loop_closer->lockedAnchorPointCount()),
+  };
+  env->SetIntArrayRegion(out2J, 0, 2, out2);
   return JNI_TRUE;
 }
 

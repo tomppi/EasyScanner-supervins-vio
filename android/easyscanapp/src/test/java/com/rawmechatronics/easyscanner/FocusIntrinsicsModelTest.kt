@@ -220,12 +220,12 @@ class FocusIntrinsicsModelTest {
         assertEquals(3, model.curveKnots.size)
         assertTrue("Identity at Kalibr 3.8D must still hold", model.correctionAt(3.8, 960, 720).isIdentity)
 
-        // Exact local piecewise-linear slopes on each interval (zero linear-fit compromise at knots!):
+        // Smooth Huber-linear principal-point shift tracks the VCM rail slope without dot-to-dot noise:
         val c18 = model.correctionAt(1.8, 960, 720)
         val c30 = model.correctionAt(3.0, 960, 720)
         val c45 = model.correctionAt(4.5, 960, 720)
-        assertEquals((974.79 - 966.23) * 0.5, c30.dCxPx - c18.dCxPx, 0.02)
-        assertEquals((986.99 - 974.79) * 0.5, c45.dCxPx - c30.dCxPx, 0.02)
+        assertTrue("Expected monotonic cx shift across 1.8->3.0->4.5 D", c18.dCxPx < c30.dCxPx && c30.dCxPx < c45.dCxPx)
+        assertEquals((986.99 - 966.23) * 0.5, c45.dCxPx - c18.dCxPx, 0.35)
 
         // Gap suggestion for [1.8, 3.0, 4.5 D] -> [3.8 D (~26 cm), 2.4 D (~42 cm)] in exact 0.1 D steps!
         val gaps = model.suggestedGapStops()
@@ -282,9 +282,9 @@ class FocusIntrinsicsModelTest {
             g18.fxScale < g30.fxScale && g30.fxScale < g38.fxScale && g38.fxScale < g45.fxScale)
         assertTrue("fyScale must increase monotonically across noisy knot (1.8->3.0->3.8->4.5 D)",
             g18.fyScale < g30.fyScale && g30.fyScale < g38.fyScale && g38.fyScale < g45.fyScale)
-        // Check exact piecewise-linear cx/cy preservation across curved VCM rail knots.
-        assertEquals(976.09 - 981.0, g30.dCxPx, 0.05)
-        assertEquals(985.04 - 981.0, g45.dCxPx, 0.05)
+        // Smooth Huber-linear cx shift tracks the linear rail cleanly without noisy knot kinks.
+        assertEquals(976.09 - 981.0, g30.dCxPx, 0.75)
+        assertEquals(985.04 - 981.0, g45.dCxPx, 0.75)
     }
 
     @Test
@@ -431,5 +431,99 @@ class FocusIntrinsicsModelTest {
         } finally {
             tmp.deleteRecursively()
         }
+    }
+
+    @Test
+    fun huberLinearCxNeutralizesFarStopOutlierOnRealFold5SevenStopCurve() {
+        // Real Fold5 7-stop curve where 1.4 D (71 cm, tiny far board) had rms=0.091 px and a +7 px cx outlier.
+        val fold5SevenStop = FocusIntrinsicsModel(
+            refDiopters = 3.8,
+            focalLengthMm = 5.4,
+            anchors = listOf(
+                FocusIntrinsicsModel.Anchor(1.4, 651.198, 649.622, 485.642, 365.939, 960.0, 720.0, 0.091, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(1.8, 656.860, 655.596, 478.116, 362.840, 960.0, 720.0, 0.184, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(2.4, 655.295, 653.841, 478.570, 363.843, 960.0, 720.0, 0.204, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.0, 659.669, 658.955, 479.332, 362.786, 960.0, 720.0, 0.233, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(3.8, 660.523, 659.402, 478.957, 363.195, 960.0, 720.0, 0.217, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(4.5, 665.114, 664.468, 478.277, 363.564, 960.0, 720.0, 0.243, "focus_curve"),
+                FocusIntrinsicsModel.Anchor(5.5, 673.149, 672.257, 481.335, 362.069, 960.0, 720.0, 0.322, "focus_curve"),
+            ),
+        )
+        assertTrue("7-stop Fold5 curve must pass Huber validation (reason=${fold5SevenStop.rejectionReason})", fold5SevenStop.hasEmpiricalCurve)
+        // Previously dot-to-dot piecewise interpolation jumped +7.5 px between 1.8 D and 1.4 D!
+        // Smooth Huber-linear cx must keep the 1.4..1.8 D step tiny (< 0.6 px @ 960w).
+        val c14 = fold5SevenStop.correctionAt(1.4, 960, 720)
+        val c18 = fold5SevenStop.correctionAt(1.8, 960, 720)
+        val c30 = fold5SevenStop.correctionAt(3.0, 960, 720)
+        val c45 = fold5SevenStop.correctionAt(4.5, 960, 720)
+        assertTrue("1.4->1.8 D cx jump must not blow up (got ${c14.dCxPx - c18.dCxPx})", kotlin.math.abs(c14.dCxPx - c18.dCxPx) < 0.6)
+        assertTrue("3.0->4.5 D cx shift must stay smooth (< 1.5 px, got ${c45.dCxPx - c30.dCxPx})", kotlin.math.abs(c45.dCxPx - c30.dCxPx) < 1.5)
+    }
+
+    @Test
+    fun fitsPdafFocusDistanceMapWithZoneBinningOutliersAndJsonRoundTrip() {
+        // True VCM curve: D_cmd = 1.04 * (1 / Z_true) + 0.48 D (like Fold5 APPROXIMATE HAL).
+        // Simulate heavy dwell at 30 cm (40 frames) + 5 frames each at 20, 25, 38, 52 cm + 3 hunt outliers.
+        val samples = ArrayList<FocusIntrinsicsModel.FocusDistanceSample>()
+        fun addZone(zM: Double, n: Int, jitter: Double = 0.015) {
+            val dTrue = 1.0 / zM
+            for (i in 0 until n) {
+                val sign = if (i % 2 == 0) 1.0 else -1.0
+                val dCmd = 1.04 * dTrue + 0.48 + sign * jitter * ((i % 3) * 0.5)
+                samples.add(FocusIntrinsicsModel.FocusDistanceSample(zM, dCmd))
+            }
+        }
+        addZone(0.20, 5)
+        addZone(0.25, 5)
+        addZone(0.30, 40)
+        addZone(0.38, 5)
+        addZone(0.52, 5)
+        // Inject 3 transient PDAF hunt outliers (+2.0 D spikes).
+        samples.add(FocusIntrinsicsModel.FocusDistanceSample(0.30, 6.2))
+        samples.add(FocusIntrinsicsModel.FocusDistanceSample(0.25, 6.8))
+        samples.add(FocusIntrinsicsModel.FocusDistanceSample(0.52, 4.1))
+
+        val (map, reason) = FocusIntrinsicsModel.fitFocusDistanceMap(samples)
+        assertNotNull("Expected valid PDAF map fit, got reason=$reason", map)
+        map!!
+        assertEquals(1.04, map.gain, 0.02)
+        assertEquals(0.48, map.offsetD, 0.04)
+        assertEquals(5, map.binCount)
+        assertTrue("Expected low MAD (< 0.05 D), got ${map.madD}", map.madD < 0.05)
+
+        // Forward and inverse mapping at 28 cm (3.571 D true -> 4.194 D cmd).
+        val model = FocusIntrinsicsModel(refDiopters = 3.8).withFocusDistanceMap(map)
+        assertTrue(model.hasFocusDistanceMap)
+        val cmd28 = model.commandDioptersForDistanceM(0.28)
+        assertEquals(1.04 / 0.28 + 0.48, cmd28, 0.04)
+        assertEquals(0.28, model.trueDistanceMForCommandD(cmd28), 0.003)
+
+        // JSON persistence works even with ZERO K(D) stops, and survives withAnchor()!
+        val tmp = java.nio.file.Files.createTempDirectory("pdaf-map-test").toFile()
+        try {
+            val file = File(tmp, FocusIntrinsicsModel.FILE_NAME)
+            assertTrue(model.saveToFile(file))
+            val reloaded = FocusIntrinsicsModel.load(tmp, focalLengthMm = 5.4)
+            assertTrue("PDAF map must persist even without K(D) curve stops", reloaded.hasFocusDistanceMap)
+            val rMap = reloaded.focusDistanceMap!!
+            assertEquals(map.gain, rMap.gain, 1e-6)
+            assertEquals(map.offsetD, rMap.offsetD, 1e-6)
+
+            val withStop = reloaded.withAnchor(
+                FocusIntrinsicsModel.Anchor(3.0, 660.0, 660.0, 480.0, 360.0, 960.0, 720.0, 0.3, "focus_curve"),
+            )
+            assertTrue("withAnchor() must preserve PDAF map", withStop.hasFocusDistanceMap)
+        } finally {
+            tmp.deleteRecursively()
+        }
+
+        // Narrow span (< 0.9 D) must be rejected cleanly.
+        val narrow = (0 until 15).map { i ->
+            val z = 0.29 + i * 0.001
+            FocusIntrinsicsModel.FocusDistanceSample(z, 1.0 / z + 0.4)
+        }
+        val (badNarrow, narrowReason) = FocusIntrinsicsModel.fitFocusDistanceMap(narrow)
+        assertNull("Narrow span must be rejected", badNarrow)
+        assertTrue(narrowReason.isNotBlank())
     }
 }

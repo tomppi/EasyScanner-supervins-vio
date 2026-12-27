@@ -37,6 +37,8 @@ object LaserOnlyExporter {
         val loopClosureSummary: String? = null,
         val cnnSummary: String? = null,
         val reflectionCleanSummary: String? = null,
+        val objectPlyFile: File? = null,
+        val objectIsolationSummary: String? = null,
     )
 
     private data class PosedLaserFrame(
@@ -703,6 +705,48 @@ object LaserOnlyExporter {
             SplatExporter.writeHeightColoredSplatMm(splatFile, worldXyzM, ptCount, minZ, maxZ) > 0
         }.getOrDefault(false)
 
+        // Non-destructive companion Object-Only export when pre_scan_table.json exists (never
+        // modifies raw laser-only.ply and skips instant raw-preview.ply so preview stays < 1 s).
+        var objectPlyFile: File? = null
+        var objectIsolationSummary: String? = null
+        if (plyFileName == "laser-only.ply" && ptCount >= 200) {
+            val preTable = PreScanTableSurface.loadFromFile(File(sessionDir, PreScanTableSurface.FILE_NAME))
+            if (preTable != null) {
+                runCatching {
+                    val boxAnc = loadScanBoxAnchor(File(sessionDir, "scan_box.json"))
+                    val iso = preTable.computeObjectOnlyMask(worldXyzM, ptCount, anchor = boxAnc)
+                    if (iso.keptPoints >= 100) {
+                        val objXyz = FloatArray(iso.keptPoints * 3)
+                        var w = 0
+                        var oMinZ = Float.POSITIVE_INFINITY
+                        var oMaxZ = Float.NEGATIVE_INFINITY
+                        for (i in 0 until ptCount) {
+                            if (!iso.keepMask[i]) continue
+                            val ox = worldXyzM[i * 3]
+                            val oy = worldXyzM[i * 3 + 1]
+                            val oz = worldXyzM[i * 3 + 2]
+                            objXyz[w * 3] = ox
+                            objXyz[w * 3 + 1] = oy
+                            objXyz[w * 3 + 2] = oz
+                            if (oz < oMinZ) oMinZ = oz
+                            if (oz > oMaxZ) oMaxZ = oz
+                            w++
+                        }
+                        val outObj = File(sessionDir, "object-only.ply")
+                        writeHeightColoredPlyMm(outObj, objXyz, w, oMinZ, oMaxZ)
+                        val objSplat = File(splatsDir, "object-only-${sessionDir.name}.splat")
+                        runCatching { SplatExporter.writeHeightColoredSplatMm(objSplat, objXyz, w, oMinZ, oMaxZ) }
+                        objectPlyFile = outObj
+                        val pctRm = (100.0 * iso.removedTablePoints / iso.totalPoints.coerceAtLeast(1)).toInt()
+                        objectIsolationSummary = "object-only $w pts (-$pctRm% table)"
+                        runCatching { Log.i(TAG, "${sessionDir.name}: $objectIsolationSummary") }
+                    }
+                }.onFailure { e ->
+                    runCatching { Log.w(TAG, "Companion object-only export failed; raw cloud intact", e) }
+                }
+            }
+        }
+
         val spanM = robustSpanMetres(worldXyzM, ptCount).toFloat()
         val poissonCfg = resolvePoissonConfig(spanM, preferredVoxelMm)
         val depth = poissonCfg.depth
@@ -755,7 +799,31 @@ object LaserOnlyExporter {
             loopClosureSummary = loopClosureSummary,
             cnnSummary = cnnSummary,
             reflectionCleanSummary = reflectionCleanSummary,
+            objectPlyFile = objectPlyFile,
+            objectIsolationSummary = objectIsolationSummary,
         )
+    }
+
+    private fun loadScanBoxAnchor(file: File): TargetTracker3D.Anchor? {
+        if (!file.isFile || file.length() < 16L) return null
+        return runCatching {
+            val j = org.json.JSONObject(file.readText())
+            val cArr = j.optJSONArray("center_m")
+            val hArr = j.optJSONArray("half_extents_m")
+            val wx = cArr?.optDouble(0, Double.NaN) ?: j.optDouble("wx", Double.NaN)
+            val wy = cArr?.optDouble(1, Double.NaN) ?: j.optDouble("wy", Double.NaN)
+            val wz = cArr?.optDouble(2, Double.NaN) ?: j.optDouble("wz", Double.NaN)
+            val hx = hArr?.optDouble(0, Double.NaN) ?: j.optDouble("half_x", Double.NaN)
+            val hy = hArr?.optDouble(1, Double.NaN) ?: j.optDouble("half_y", Double.NaN)
+            val hz = hArr?.optDouble(2, Double.NaN) ?: j.optDouble("half_z", Double.NaN)
+            val yaw = j.optDouble("yaw_rad", 0.0)
+            if (wx.isFinite() && wy.isFinite() && wz.isFinite() &&
+                hx.isFinite() && hy.isFinite() && hz.isFinite() &&
+                hx > 1e-3 && hy > 1e-3 && hz > 1e-3 && yaw.isFinite()
+            ) {
+                TargetTracker3D.Anchor(wx, wy, wz, hx, hy, hz, isLaserTarget = true, yawRad = yaw)
+            } else null
+        }.getOrNull()
     }
 
     private fun parsePoseString(raw: String, translationScale: Double): RigidPose? {

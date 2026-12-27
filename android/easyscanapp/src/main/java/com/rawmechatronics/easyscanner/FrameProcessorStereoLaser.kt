@@ -112,6 +112,7 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
     //    so `processed` FPS stays crisp (~45-55 fps) while VIO-surface refit runs.
     //  - Unlocked plane: every frame so initial lock is instant.
     val hardLocked = useBoardPlane ||
+        prevPlane?.source == AutoLaserPlane.SOURCE_VIO_GUIDED_BA ||
         prevPlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
         prevPlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT ||
         (!stereoLaserDirect && prevPlane != null) ||
@@ -171,7 +172,13 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
         dtSec = 0.0
     }
 
-    fun applyUwPlaneReflectionGate(planeNx: Double, planeNy: Double, planeNz: Double, planeDMm: Double) {
+    fun applyUwPlaneReflectionGate(
+        planeNx: Double,
+        planeNy: Double,
+        planeNz: Double,
+        planeDMm: Double,
+        calibratedPlaneHint: Boolean = true,
+    ) {
         if (uw == null || uwCam == null) {
             val lOff = diodeOffsetEstimator.lockedOffsetMm
             if (lOff.isFinite()) {
@@ -217,7 +224,34 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
             dist = arDist,
             wideYuv = wideYuv,
             diodeEstimator = diodeOffsetEstimator,
+            calibratedPlaneHint = calibratedPlaneHint,
         )
+        if (lastUwGate?.bypassReason == "gpu_uwgate_failed") {
+            lastUwGateGpuFailMs = android.os.SystemClock.elapsedRealtime()
+            ScanFlightLog.failRateLimited(
+                key = "kt_uw_gate_fail",
+                subsys = "UW_GATE",
+                message = "UW stereo reflection gate BYPASSED (gpu_uwgate_failed, raw=$rawCount)",
+                level = ScanFlightLog.Level.FAIL,
+                intervalMs = 5000L,
+                updateStatus = ScanFlightLog.State.BYPASS,
+            )
+        } else if (lastUwGate?.applied == true) {
+            lastUwGateGpuFailMs = 0L
+            ScanFlightLog.recover(
+                key = "kt_uw_gate_fail",
+                subsys = "UW_GATE",
+                detail = "Active (${lastUwGate!!.keptCount}/${lastUwGate!!.totalCount} kept)",
+                newStatus = ScanFlightLog.State.OK,
+            )
+        } else if (lastUwGate?.bypassReason != null) {
+            ScanFlightLog.setStatus(
+                "UW_GATE",
+                ScanFlightLog.State.WARN,
+                "Bypassed: ${lastUwGate!!.bypassReason}",
+                logTransition = false,
+            )
+        }
         lastUwGateMs = (System.nanoTime() - tGate0) / 1e6
         persistDiodeOffsetIfDirty()
     }
@@ -290,7 +324,10 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
         }
         val boardPlane = loadCalibPlaneCached()
         if (boardPlane != null) {
-            applyUwPlaneReflectionGate(boardPlane[0], boardPlane[1], boardPlane[2], boardPlane[3])
+            applyUwPlaneReflectionGate(
+                boardPlane[0], boardPlane[1], boardPlane[2], boardPlane[3],
+                calibratedPlaneHint = true,
+            )
         } else {
             lastUwGate = null
             lastUwGateMs = 0.0
@@ -330,10 +367,12 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
     // Only run when explicitly refitting on the Calibrate tab (`showPlaneRefitMarks`), when no
     // plane exists yet, or when upgrading a stereo-only fallback — NEVER silently refit an
     // existing VIO plane while aiming at 3D objects on the Scan tab.
+    // Interactive board-free calibration (`showPlaneRefitMarks == true`) is owned exclusively by
+    // `GuidedLaserPlaneCalibrator` (fed directly in FrameProcessor.kt) so legacy background
+    // calibrators never race or overwrite `autoLaserPlane` with drifted live-VIO fits.
     val curLockedBeforeVio = autoLaserPlane.lockedPlane
-    val shouldRunVioSurfaceCalib = showPlaneRefitMarks ||
-        curLockedBeforeVio == null ||
-        curLockedBeforeVio.source == AutoLaserPlane.SOURCE_STEREO
+    val shouldRunVioSurfaceCalib = !showPlaneRefitMarks &&
+        (curLockedBeforeVio == null || curLockedBeforeVio.source == AutoLaserPlane.SOURCE_STEREO)
     if (allowRefit && !usingCalibratedPlane && pendingBaselineJumpWarning == null &&
         shouldRunVioSurfaceCalib &&
         vr != null && vr.initialized && vioOnlyRigid != null && rawCount >= 10
@@ -531,7 +570,8 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
     }
     val nowPlaneSaveNs = System.nanoTime()
     val planeSourceUpgraded = activePlane != null && activePlane.source != lastSavedAutoPlaneRef?.source
-    val maxSaveMadMm = if (activePlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
+    val maxSaveMadMm = if (activePlane?.source == AutoLaserPlane.SOURCE_VIO_GUIDED_BA ||
+        activePlane?.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
         activePlane?.source == AutoLaserPlane.SOURCE_VIO_ORBIT
     ) 3.8 else 2.4
     // Never persist a noisy 15 mm stereo-only fallback onto disk while actively refitting a
@@ -591,7 +631,11 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
             }
         }
         if (!showPlaneRefitMarks) {
-            applyUwPlaneReflectionGate(activePlane.nx, activePlane.ny, activePlane.nz, -activePlane.dMm)
+            val activePlaneCalibrated = activePlane.source != AutoLaserPlane.SOURCE_STEREO
+            applyUwPlaneReflectionGate(
+                activePlane.nx, activePlane.ny, activePlane.nz, -activePlane.dMm,
+                calibratedPlaneHint = activePlaneCalibrated,
+            )
         } else {
             lastUwGate = null
             lastUwGateMs = 0.0
@@ -654,6 +698,7 @@ internal fun FrameProcessor.maybeRecordOnlinePlaneKeyframe(
     lockedPlane: AutoLaserPlane.PlaneModel,
 ) {
     if (showPlaneRefitMarks || pendingBaselineJumpWarning != null ||
+        lockedPlane.source == AutoLaserPlane.SOURCE_VIO_GUIDED_BA ||
         lockedPlane.source == AutoLaserPlane.SOURCE_VIO_SURFACE ||
         (lockedPlane.source == AutoLaserPlane.SOURCE_VIO_ORBIT &&
             lockedPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD)
@@ -1036,7 +1081,11 @@ internal fun FrameProcessor.updateBoxAf(
     meshSlice: RoughMesh3D.FocusSliceResult? = null,
 ) {
     if (meshSlice != null && meshSlice.valid && meshSlice.focusDiopters.isFinite() && meshSlice.focusDiopters > 0.2f) {
-        val clamped = clampAfDiopters(meshSlice.focusDiopters.toDouble())
+        val cmdRaw = focusIntrinsicsModel.commandDioptersForTrueD(
+            meshSlice.focusDiopters.toDouble(),
+            maxFocusDiopters.toDouble(),
+        )
+        val clamped = clampAfDiopters(cmdRaw)
         smoothedBoxFocusD = if (smoothedBoxFocusD.isFinite()) {
             smoothedBoxFocusD * 0.65 + clamped * 0.35
         } else clamped
@@ -1056,7 +1105,11 @@ internal fun FrameProcessor.updateBoxAf(
     if (!upd.visible) return
     val boxD = upd.boxFocusDiopters
     val targetD = if (boxD.isFinite() && boxD > 0.2f) {
-        val clamped = clampAfDiopters(boxD.toDouble())
+        val cmdRaw = focusIntrinsicsModel.commandDioptersForTrueD(
+            boxD.toDouble(),
+            maxFocusDiopters.toDouble(),
+        )
+        val clamped = clampAfDiopters(cmdRaw)
         smoothedBoxFocusD = if (smoothedBoxFocusD.isFinite()) {
             smoothedBoxFocusD * 0.70 + clamped * 0.30
         } else clamped
@@ -1074,9 +1127,17 @@ internal fun FrameProcessor.updateBoxAf(
  * background laser line (works anywhere on screen regardless of phone tilt), focuses directly
  * onto that object break, and applies a brief hold delay on sudden large depth jumps.
  */
-internal fun FrameProcessor.updateLiveLaserAf(spotReading: LaserAfSpotTracker.SpotReading?) {
+internal fun FrameProcessor.updateLiveLaserAf(
+    spotReading: LaserAfSpotTracker.SpotReading?,
+    worldPose: RigidPose? = null,
+) {
     val nowMs = android.os.SystemClock.elapsedRealtime()
-    val targetD = laserAfTracker.update(spotReading, nowMs, scanning = recordingActive) { rawD ->
+    val targetD = laserAfTracker.update(
+        reading = spotReading,
+        nowMs = nowMs,
+        scanning = recordingActive,
+        worldPose = worldPose,
+    ) { rawD ->
         clampAfDiopters(rawD)
     }
     if (!targetD.isFinite() || targetD <= 0.2f) return
@@ -1088,7 +1149,12 @@ internal fun FrameProcessor.updateLiveLaserAf(spotReading: LaserAfSpotTracker.Sp
 }
 
 /** Detects all distinct depths on the live laser line, drives focus sweep only when multi-depth, and applies dynamic DOF sharpness gate. */
-internal fun FrameProcessor.runFocusSweepPass(out: FrameResult, timestampNs: Long, haveVioTwist: Boolean) {
+internal fun FrameProcessor.runFocusSweepPass(
+    out: FrameResult,
+    timestampNs: Long,
+    haveVioTwist: Boolean,
+    worldPose: RigidPose? = null,
+) {
     var camOff = -1
     var camCount = 0
     out.forEachLayer { kind, stride, count, offset ->
@@ -1097,13 +1163,78 @@ internal fun FrameProcessor.runFocusSweepPass(out: FrameResult, timestampNs: Lon
             camCount = count
         }
     }
+    var sliceCount = camCount
     val slice = if (focusSweep.enabled && camOff >= 0 && camCount > 0) {
         val need = camCount * 3
         if (focusSweepPtsScratch.size < need) {
             focusSweepPtsScratch = FloatArray(maxOf(need, 4096 * 3))
         }
-        System.arraycopy(out.data, camOff, focusSweepPtsScratch, 0, need)
-        focusSweepPtsScratch
+        val activeBox = if (laserBoxMarker.active) null else targetTracker.anchor
+        val activeTbl = if (laserBoxMarker.active) null else preScanTableSurface
+        if (worldPose != null && activeBox != null && activeTbl != null) {
+            // Filter Focus Sweep depth-binning to foreground object points (re-anchored above table
+            // inside 3D Box) so Focus Sweep never wastes cycles sweeping across the bare table,
+            // while leaving raw recorded scan points 100% untouched!
+            val r = worldPose.r
+            val t = worldPose.t
+            val hRaw = DoubleArray(camCount)
+            val tblScratch = DoubleArray(camCount)
+            var tblN = 0
+            for (i in 0 until camCount) {
+                val base = camOff + i * 3
+                val dx = out.data[base] * 0.001 - t[0]
+                val dy = out.data[base + 1] * 0.001 - t[1]
+                val dz = out.data[base + 2] * 0.001 - t[2]
+                val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                val h = activeTbl.planeHeightMeters(wx, wy, wz)
+                hRaw[i] = h
+                if (kotlin.math.abs(h) <= 0.012) tblScratch[tblN++] = h
+            }
+            val hFloor = if (tblN >= 25) {
+                tblScratch.sort(0, tblN)
+                tblScratch[((tblN - 1) * 35) / 100]
+            } else 0.0
+            val cYaw = if (activeBox.yawRad != 0.0) kotlin.math.cos(activeBox.yawRad) else 1.0
+            val sYaw = if (activeBox.yawRad != 0.0) kotlin.math.sin(activeBox.yawRad) else 0.0
+            val hxLim = activeBox.halfX + 0.005
+            val hyLim = activeBox.halfY + 0.005
+            val hzLim = activeBox.halfZ + 0.010
+            var fgW = 0
+            for (i in 0 until camCount) {
+                if (hRaw[i] - hFloor < LaserAfSpotTracker.FOREGROUND_HEIGHT_MIN_M) continue
+                val base = camOff + i * 3
+                val dx = out.data[base] * 0.001 - t[0]
+                val dy = out.data[base + 1] * 0.001 - t[1]
+                val dz = out.data[base + 2] * 0.001 - t[2]
+                val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                if (kotlin.math.abs(wz - activeBox.wz) > hzLim) continue
+                val bx = wx - activeBox.wx
+                val by = wy - activeBox.wy
+                val lx = cYaw * bx + sYaw * by
+                val ly = -sYaw * bx + cYaw * by
+                if (kotlin.math.abs(lx) <= hxLim && kotlin.math.abs(ly) <= hyLim) {
+                    focusSweepPtsScratch[fgW * 3] = out.data[base]
+                    focusSweepPtsScratch[fgW * 3 + 1] = out.data[base + 1]
+                    focusSweepPtsScratch[fgW * 3 + 2] = out.data[base + 2]
+                    fgW++
+                }
+            }
+            if (fgW >= 6) {
+                sliceCount = fgW
+                focusSweepPtsScratch
+            } else {
+                // Off-object on bare table: pass 0 pts so Focus Sweep stays calmly idle on last bins
+                sliceCount = 0
+                null
+            }
+        } else {
+            System.arraycopy(out.data, camOff, focusSweepPtsScratch, 0, need)
+            focusSweepPtsScratch
+        }
     } else null
     val actualD = actualFocusDioptersProvider?.invoke(timestampNs) ?: Float.NaN
     val handSpeed = if (haveVioTwist && frameVelCam.all(Double::isFinite)) {
@@ -1123,7 +1254,7 @@ internal fun FrameProcessor.runFocusSweepPass(out: FrameResult, timestampNs: Lon
     val st = focusSweep.update(
         nowNs = timestampNs,
         laserCamMm = slice,
-        laserCount = camCount,
+        laserCount = sliceCount,
         maxDiopters = maxFocusDiopters,
         actualLensDiopters = actualD,
         handSpeedMps = handSpeed,

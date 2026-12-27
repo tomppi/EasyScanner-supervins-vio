@@ -742,7 +742,126 @@ class SettingsActivity : AppCompatActivity() {
             }
             contentCol.addView(trackCard)
 
-            // ── Group 3: Interface & Advanced ───────────────────────────────────
+            // ── Group 3: PC Processing (CUDA GPU) ───────────────────────────────
+            addGroupHeader("PC Processing (CUDA GPU)")
+            val pcCard = makeCard()
+            addActionRow(
+                pcCard,
+                title = "PC Worker Address",
+                subtitle = st.pcWorkerUrl,
+                pillText = "Edit ▸",
+                pillBg = 0x2438BDF8,
+                pillFg = 0xFF7DD3FC.toInt(),
+            ) {
+                val input = EditText(ctx).apply {
+                    setText(st.pcWorkerUrl)
+                    hint = AppSettings.DEFAULT_PC_WORKER_URL
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    setSingleLine(true)
+                }
+                val pad = px(18f)
+                val wrap = FrameLayout(ctx).apply {
+                    setPadding(pad, px(8f), pad, 0)
+                    addView(input)
+                }
+                AlertDialog.Builder(ctx)
+                    .setTitle("PC CUDA Worker URL")
+                    .setMessage("Address of EasyScanner pc-worker on your GPU PC (default: ${AppSettings.DEFAULT_PC_WORKER_URL}).")
+                    .setView(wrap)
+                    .setPositiveButton("Save") { _, _ ->
+                        val cleaned = PcOffloadClient.parseCandidateUrls(input.text.toString()).joinToString(", ")
+                        AppSettings.savePcWorkerUrl(ctx, cleaned)
+                        rebuild()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+
+            addSwitchRow(
+                pcCard,
+                title = "Auto-Send Scans to PC on Finish",
+                subtitle = "Stream scan to GPU box automatically and download the processed .ply / .splat",
+                checked = st.pcWorkerAutoSend,
+            ) { on ->
+                AppSettings.savePcWorkerAutoSend(ctx, on)
+            }
+
+            val wolSummary = when {
+                st.pcWorkerWolUrl.isNotBlank() && st.pcWorkerWolMac.isNotBlank() ->
+                    "Relay: ${st.pcWorkerWolUrl} · MAC: ${st.pcWorkerWolMac}"
+                st.pcWorkerWolUrl.isNotBlank() -> "Relay: ${st.pcWorkerWolUrl}"
+                st.pcWorkerWolMac.isNotBlank() -> "LAN MAC: ${st.pcWorkerWolMac}"
+                else -> "Optional — auto-wake sleeping GPU box before uploading"
+            }
+            addActionRow(
+                pcCard,
+                title = "Wake-on-LAN (Optional)",
+                subtitle = wolSummary,
+                pillText = if (st.pcWorkerWolUrl.isNotBlank() || st.pcWorkerWolMac.isNotBlank()) "Set ▸" else "Off ▸",
+            ) {
+                val urlIn = EditText(ctx).apply {
+                    setText(st.pcWorkerWolUrl)
+                    hint = "Pi Relay URL (e.g. http://192.168.3.214:8786/wake)"
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                    setSingleLine(true)
+                }
+                val macIn = EditText(ctx).apply {
+                    setText(st.pcWorkerWolMac)
+                    hint = "Direct LAN MAC (e.g. b4:2e:99:f2:6a:35)"
+                    inputType = InputType.TYPE_CLASS_TEXT
+                    setSingleLine(true)
+                }
+                val box = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(px(18f), px(8f), px(18f), 0)
+                    addView(urlIn)
+                    addView(macIn)
+                }
+                AlertDialog.Builder(ctx)
+                    .setTitle("Wake-on-LAN Settings")
+                    .setMessage("Leave blank to skip auto-wake, or set your Raspberry Pi WoL relay URL and/or LAN MAC.")
+                    .setView(box)
+                    .setPositiveButton("Save") { _, _ ->
+                        AppSettings.savePcWorkerWol(ctx, urlIn.text.toString(), macIn.text.toString())
+                        rebuild()
+                    }
+                    .setNeutralButton("Clear") { _, _ ->
+                        AppSettings.savePcWorkerWol(ctx, "", "")
+                        rebuild()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+
+            addActionRow(
+                pcCard,
+                title = "Test PC GPU Connection",
+                subtitle = "Check CUDA GPU, VRAM, native BA core & 3DGS availability",
+                pillText = "Test ▸",
+                pillBg = 0x2210B981,
+                pillFg = 0xFF6EE7B7.toInt(),
+            ) {
+                Toast.makeText(ctx, "Testing ${st.pcWorkerUrl}…", Toast.LENGTH_SHORT).show()
+                Thread({
+                    val h = PcOffloadClient.checkHealth(st.pcWorkerUrl, timeoutMs = 4500)
+                    activity?.runOnUiThread {
+                        if (!isAdded) return@runOnUiThread
+                        val msg = if (h.ok) {
+                            "Connected to ${h.hostname}\n${h.shortSummary()}\nActive jobs: ${h.activeJobs}"
+                        } else {
+                            "Could not connect to ${st.pcWorkerUrl}\n${h.shortSummary()}"
+                        }
+                        AlertDialog.Builder(ctx)
+                            .setTitle(if (h.ok) "PC GPU Ready" else "PC Worker Offline")
+                            .setMessage(msg)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                    }
+                }, "es-pc-health").start()
+            }
+            contentCol.addView(pcCard)
+
+            // ── Group 4: Interface & Advanced ───────────────────────────────────
             addGroupHeader("Interface & Advanced")
             val uiCard = makeCard()
             addSwitchRow(

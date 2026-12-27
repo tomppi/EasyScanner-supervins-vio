@@ -69,6 +69,8 @@ data class CameraInfo(
     val sensorWidthMm: Float = 7.5f,
     /** Whether this camera advertises an integrated flash/torch unit (`FLASH_INFO_AVAILABLE`). */
     val hasFlash: Boolean = false,
+    /** Whether Camera2 advertises `CONTROL_AF_MODE_CONTINUOUS_PICTURE` (Dual-Pixel PDAF calibration). */
+    val hasContinuousPictureAf: Boolean = true,
 ) {
     /**
      * The preview stream next to an [analysis] stream: the same size when the
@@ -192,6 +194,8 @@ data class CameraInfo(
                 apertureFNumber = aperture?.takeIf { it.isFinite() && it in 0.7f..16f } ?: 1.8f,
                 sensorWidthMm = physSize?.width?.takeIf { it.isFinite() && it in 1.5f..40f } ?: 7.5f,
                 hasFlash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                hasContinuousPictureAf = CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in
+                    (c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)),
             )
         }
 
@@ -374,6 +378,16 @@ class CameraController(
     private var lastOpenCameraKey: String? = null
     private var lastOpenTargetFps: Int = -1
     @Volatile private var loggedPhysicalStreams = false
+    @Volatile private var loggedWideOisTelemetry = false
+    @Volatile private var loggedUwOisTelemetry = false
+    @Volatile var wideOisMode: Int = -1
+        private set
+    @Volatile var wideOisDataMode: Int = -1
+        private set
+    @Volatile var uwOisMode: Int = -1
+        private set
+    @Volatile var uwOisDataMode: Int = -1
+        private set
     private val rigCounter = AtomicInteger(0)
     @Volatile private var pendingWideRigGroup = -1
     @Volatile private var pendingUwRigGroup = -1
@@ -413,6 +427,30 @@ class CameraController(
             field = value
             handler.post { session?.let { repeat(it) } }
         }
+
+    // --- Dual-Pixel PDAF Focus-Distance Calibration override (highest priority while active) ---
+    @Volatile var pdafCalibActive: Boolean = false
+        private set
+    @Volatile private var pdafCalibNormCx: Float = 0.5f
+    @Volatile private var pdafCalibNormCy: Float = 0.5f
+
+    /**
+     * Enables or disables hardware Dual-Pixel PDAF calibration mode on a centered AF window.
+     * Overrides manual focus, Live Laser AF, Box AF, and Focus Sweep until disabled.
+     */
+    fun setPdafCalibrationActive(active: Boolean, normCx: Float = 0.5f, normCy: Float = 0.5f) {
+        val cx = normCx.coerceIn(0.20f, 0.80f)
+        val cy = normCy.coerceIn(0.20f, 0.80f)
+        val changed = pdafCalibActive != active ||
+            abs(pdafCalibNormCx - cx) >= 0.04f ||
+            abs(pdafCalibNormCy - cy) >= 0.04f
+        pdafCalibActive = active
+        pdafCalibNormCx = cx
+        pdafCalibNormCy = cy
+        if (changed) {
+            handler.post { session?.let { repeat(it) } }
+        }
+    }
 
     // --- 3D Target Tracking AF (hardware CONTROL_AF_REGIONS in AF + smooth metric follow-focus in MF) ---
     @Volatile private var trackingAfActive: Boolean = false
@@ -599,7 +637,18 @@ class CameraController(
         }
 
         val label: String
-        if (inf != null && inf.manualSensor && curExp > 0L && curIso > 0) {
+        val manualUserExp = settings?.manualExposure == true && inf != null && inf.manualSensor
+        if (manualUserExp) {
+            // Never override the user's explicit manual shutter/ISO; only lock AWB (and optional focus).
+            splatLockedExposureNs = 0L
+            splatLockedIso = 0
+            splatAeFallbackLock = false
+            splatPhotometryLocked = true
+            val afTag = if (splatFocusLockDiopters.isFinite()) {
+                if (splatFocusLockDiopters > 0.05f) " · AF ${(100f / splatFocusLockDiopters).toInt()}cm" else " · AF ∞"
+            } else ""
+            label = "Manual exp/ISO · AWB$afTag"
+        } else if (inf != null && inf.manualSensor && curExp > 0L && curIso > 0) {
             val (cappedExp, cappedIso) = computeCappedExposureIso(
                 meteredExpNs = curExp,
                 meteredIso = curIso,
@@ -651,6 +700,110 @@ class CameraController(
     /** Autofocus had settled (or the focus is manual) at [focusDiopters]. */
     @Volatile var focusSettled = false
         private set
+    /** Latest Camera2 `CONTROL_AF_STATE` reported on the Wide lens. */
+    @Volatile var afState: Int = CaptureResult.CONTROL_AF_STATE_INACTIVE
+        private set
+    /** Latest Camera2 `LENS_STATE` reported on the Wide lens (`LENS_STATE_STATIONARY` vs `LENS_STATE_MOVING`). */
+    @Volatile var lensState: Int = CaptureResult.LENS_STATE_STATIONARY
+        private set
+    /** True ONLY when hardware autofocus (not manual focus) is active, focused, and the VCM lens is stationary. */
+    @Volatile var isHardwarePdafSettled: Boolean = false
+        private set
+    /** Timestamp-indexed 16-slot ring buffer of `(SENSOR_TIMESTAMP_NS -> SENSOR_EXPOSURE_TIME_NS)` for exact exposure lookup. */
+    private val wideExposureHistoryLock = Any()
+    private val wideExpHistTs = LongArray(16)
+    private val wideExpHistNs = LongArray(16)
+    private var wideExpHistHead = 0
+    private var wideExpHistCount = 0
+
+    private fun recordWideExposure(tsNs: Long, expNs: Long) {
+        if (expNs <= 0L) return
+        wideExposureNs = expNs
+        latestWideExposureNs = expNs
+        if (tsNs <= 0L) return
+        synchronized(wideExposureHistoryLock) {
+            wideExpHistTs[wideExpHistHead] = tsNs
+            wideExpHistNs[wideExpHistHead] = expNs
+            wideExpHistHead = (wideExpHistHead + 1) and 15
+            if (wideExpHistCount < 16) wideExpHistCount++
+        }
+    }
+
+    /** Returns the exact `SENSOR_EXPOSURE_TIME` (ns) recorded at [timestampNs], or latest [wideExposureNs]. */
+    fun wideExposureNsAt(timestampNs: Long): Long {
+        if (timestampNs > 0L) {
+            synchronized(wideExposureHistoryLock) {
+                var bestExp = 0L
+                var bestDiff = 50_000_000L
+                for (i in 0 until wideExpHistCount) {
+                    val d = abs(wideExpHistTs[i] - timestampNs)
+                    if (d < bestDiff) {
+                        bestDiff = d
+                        bestExp = wideExpHistNs[i]
+                        if (d == 0L) break
+                    }
+                }
+                if (bestExp > 0L) return bestExp
+            }
+        }
+        return wideExposureNs
+    }
+
+    /**
+     * Dual-exposure mid-timestamp offset `0.5 * (expWide - expUw)` in seconds (clamped to ±25 ms),
+     * or `0.0` when either exposure is unavailable.
+     */
+    fun dualExposureMidShiftSec(): Double = computeDualExposureMidShiftSec(wideExposureNs, uwExposureNs)
+
+    private fun checkAndLogOisTelemetry(label: String, result: CaptureResult, requestedOff: Boolean, isUw: Boolean) {
+        val oisMode = runCatching { result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE) }.getOrNull()
+        val oisDataMode = runCatching { result.get(CaptureResult.STATISTICS_OIS_DATA_MODE) }.getOrNull()
+        val oisSamples = runCatching { result.get(CaptureResult.STATISTICS_OIS_SAMPLES)?.size ?: 0 }.getOrDefault(0)
+        val oisInt = oisMode ?: -1
+        val dataInt = oisDataMode ?: -1
+        val prevMode = if (isUw) uwOisMode else wideOisMode
+        val alreadyLogged = if (isUw) loggedUwOisTelemetry else loggedWideOisTelemetry
+        if (isUw) {
+            uwOisMode = oisInt
+            uwOisDataMode = dataInt
+        } else {
+            wideOisMode = oisInt
+            wideOisDataMode = dataInt
+        }
+        val oisOn = oisMode == CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+        val dataOn = oisDataMode == CameraMetadata.STATISTICS_OIS_DATA_MODE_ON
+        val unexpected = oisOn || dataOn || oisSamples > 0
+        val flippedOnMidSession = alreadyLogged && oisOn && prevMode != CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+        if (!alreadyLogged || flippedOnMidSession) {
+            if (isUw) loggedUwOisTelemetry = true else loggedWideOisTelemetry = true
+            val modeStr = when (oisMode) {
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF -> "OFF"
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON -> "ON"
+                null -> "null"
+                else -> oisMode.toString()
+            }
+            val dataStr = when (oisDataMode) {
+                CameraMetadata.STATISTICS_OIS_DATA_MODE_OFF -> "OFF"
+                CameraMetadata.STATISTICS_OIS_DATA_MODE_ON -> "ON"
+                null -> "null"
+                else -> oisDataMode.toString()
+            }
+            if (unexpected) {
+                val msg = "OIS[$label] UNEXPECTEDLY ACTIVE (requestedOff=$requestedOff): " +
+                    "oisMode=$modeStr oisDataMode=$dataStr samples=$oisSamples"
+                Log.w(TAG, msg)
+                ScanFlightLog.warn("CAMERA_OIS", msg)
+                ScanFlightLog.setStatus("CAMERA_OIS", ScanFlightLog.State.WARN, "$label OIS=$modeStr data=$dataStr")
+            } else {
+                val msg = "OIS[$label] telemetry: oisMode=$modeStr oisDataMode=$dataStr samples=$oisSamples (requestedOff=$requestedOff)"
+                Log.i(TAG, msg)
+                ScanFlightLog.info("CAMERA_OIS", msg)
+                if (!isUw) {
+                    ScanFlightLog.setStatus("CAMERA_OIS", ScanFlightLog.State.OK, "$label OIS=$modeStr data=$dataStr", logTransition = false)
+                }
+            }
+        }
+    }
     /** Measured hardware rolling-shutter readout duration from row 0 to row H-1 (ns), 0 if unavailable. */
     @Volatile var rollingShutterSkewNs: Long = 0L
         private set
@@ -782,11 +935,20 @@ class CameraController(
                 if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
             }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exp ->
-                if (exp > 0L) uwExposureNs = exp
+                if (exp > 0L) {
+                    uwExposureNs = exp
+                    latestUwExposureNs = exp
+                }
             }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                 if (iso > 0) uwIso = iso
             }
+            checkAndLogOisTelemetry(
+                label = "UW",
+                result = result,
+                requestedOff = activeStereoRig?.uwInfo?.hasOisOff == true,
+                isUw = true,
+            )
             val newUwCrop = extractStreamCrop(result, activeStereoRig?.uwInfo?.activeArray)
             if (newUwCrop != uwStreamCrop) {
                 uwStreamCrop = newUwCrop
@@ -810,18 +972,20 @@ class CameraController(
             wideStats.onLost()
         }
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-            val af = result.get(CaptureResult.CONTROL_AF_STATE)
+            val reqAfMode = request.get(CaptureRequest.CONTROL_AF_MODE) ?: CameraMetadata.CONTROL_AF_MODE_OFF
+            var effAf = result.get(CaptureResult.CONTROL_AF_STATE)
+            var effLens = result.get(CaptureResult.LENS_STATE)
             var frameTsNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
             var frameFocusD = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
             focusDiopters = frameFocusD
-            focusSettled = request.get(CaptureRequest.CONTROL_AF_MODE) == CameraMetadata.CONTROL_AF_MODE_OFF ||
-                af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            val settled = reqAfMode == CameraMetadata.CONTROL_AF_MODE_OFF ||
+                effAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || effAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            focusSettled = settled
+            latestFocusSettled = settled
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                 if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
             }
-            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exp ->
-                if (exp > 0L) wideExposureNs = exp
-            }
+            var frameWideExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                 if (iso > 0) wideIso = iso
             }
@@ -831,6 +995,7 @@ class CameraController(
                     // Concurrent stereo streams Wide & UW on independent CameraDevices:
                     // UW skew/crop/exposure/ISO come from uwFrameCallback, so never inspect
                     // physicalCameraTotalResults here or clobber uwStreamCrop / uwRollingShutterSkewNs.
+                    checkAndLogOisTelemetry("Wide", result, info?.hasOisOff == true, isUw = false)
                     val newWideCrop = extractStreamCrop(result, rig.wideInfo.activeArray ?: info?.activeArray)
                     if (newWideCrop != wideStreamCrop) {
                         wideStreamCrop = newWideCrop
@@ -859,11 +1024,13 @@ class CameraController(
                                 frameFocusD = fd
                             }
                         }
+                        pw?.get(CaptureResult.CONTROL_AF_STATE)?.let { pAf -> effAf = pAf }
+                        pw?.get(CaptureResult.LENS_STATE)?.let { pLens -> effLens = pLens }
                         pw?.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { skew ->
                             if (skew in 1_000_000L..40_000_000L) rollingShutterSkewNs = skew
                         }
                         pw?.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exp ->
-                            if (exp > 0L) wideExposureNs = exp
+                            if (exp > 0L) frameWideExpNs = exp
                         }
                         pw?.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                             if (iso > 0) wideIso = iso
@@ -872,10 +1039,17 @@ class CameraController(
                             if (skew in 1_000_000L..40_000_000L) uwRollingShutterSkewNs = skew
                         }
                         pu?.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { exp ->
-                            if (exp > 0L) uwExposureNs = exp
+                            if (exp > 0L) {
+                                uwExposureNs = exp
+                                latestUwExposureNs = exp
+                            }
                         }
                         pu?.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                             if (iso > 0) uwIso = iso
+                        }
+                        checkAndLogOisTelemetry("Wide", pw ?: result, rig.wideInfo.hasOisOff || info?.hasOisOff == true, isUw = false)
+                        if (pu != null) {
+                            checkAndLogOisTelemetry("UW", pu, rig.uwInfo.hasOisOff, isUw = true)
                         }
                         if (!loggedPhysicalStreams) {
                             loggedPhysicalStreams = true
@@ -923,6 +1097,22 @@ class CameraController(
                         onStreamCropsChanged?.invoke(newWideCrop, newUwCrop)
                     }
                 }
+            } else {
+                checkAndLogOisTelemetry("Wide", result, info?.hasOisOff == true, isUw = false)
+            }
+            val isAutoAf = reqAfMode != CameraMetadata.CONTROL_AF_MODE_OFF
+            val afLocked = effAf == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                effAf == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+            val lensStationary = effLens == null || effLens == CaptureResult.LENS_STATE_STATIONARY
+            afState = effAf ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
+            lensState = effLens ?: CaptureResult.LENS_STATE_STATIONARY
+            isHardwarePdafSettled = isAutoAf && afLocked && lensStationary
+            if (isAutoAf) {
+                focusSettled = afLocked
+                latestFocusSettled = afLocked
+            }
+            if (frameWideExpNs > 0L) {
+                recordWideExposure(frameTsNs, frameWideExpNs)
             }
             val fd = frameFocusD
             if (frameTsNs > 0L && fd != null && fd.isFinite() && fd >= 0f) {
@@ -969,6 +1159,12 @@ class CameraController(
         this.uwHighFpsRefused = false
         this.concurrentStereoActive = false
         this.loggedPhysicalStreams = false
+        this.loggedWideOisTelemetry = false
+        this.loggedUwOisTelemetry = false
+        this.wideOisMode = -1
+        this.wideOisDataMode = -1
+        this.uwOisMode = -1
+        this.uwOisDataMode = -1
         this.rigCounter.set(0)
         preview = Surface(texture)
 
@@ -1062,6 +1258,7 @@ class CameraController(
         val inf = info ?: return false
         generation++
         Log.w(TAG, "Concurrent stereo failed ($reason) — falling back to Logical ${rig.logicalCameraId}")
+        ScanFlightLog.warn("CAMERA", "Concurrent stereo failed ($reason); falling back to Logical ${rig.logicalCameraId}")
         concurrentStereoRefused = true
         concurrentStereoActive = false
         open(inf, tex, sz, st, rig, stereoDualStillsWanted, stereoUwYuvWanted)
@@ -1486,6 +1683,7 @@ class CameraController(
                         stillMetaLock.unlock()
                     }
                     onStillFailed("still capture failed (reason ${failure.reason})", false)
+                    ScanFlightLog.warn("CAMERA", "Still capture failed (Camera2 reason=${failure.reason})")
                 }
             }, handler)
         } catch (e: Exception) {
@@ -1757,6 +1955,7 @@ class CameraController(
             }
         } catch (e: Exception) {
             Log.w(TAG, "createCaptureSession failed (stereo=${rig != null}, concurrent=$concurrentStereoActive)", e)
+            ScanFlightLog.fail("CAMERA", "createCaptureSession failed (stereo=${rig != null}, concurrent=$concurrentStereoActive)", e)
             if (concurrentStereoActive && rig != null) {
                 if (fallbackConcurrentToLogical("Wide concurrent createCaptureSession: ${e.message}")) return
             }
@@ -1850,7 +2049,28 @@ class CameraController(
             if (inf.hasDistortionOff) {
                 b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
             }
-            if (splatFocusLockDiopters.isFinite() && splatFocusLockDiopters >= 0f && inf.manualFocus) {
+            if (pdafCalibActive) {
+                val pdafMode = if (inf.hasContinuousPictureAf) {
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                } else {
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                }
+                b.set(CaptureRequest.CONTROL_AF_MODE, pdafMode)
+                val aa = inf.activeArray
+                if (aa != null && inf.maxAfRegions > 0) {
+                    val w = aa.width().toFloat()
+                    val h = aa.height().toFloat()
+                    val half = 0.16f
+                    val l = (aa.left + ((pdafCalibNormCx - half) * w).toInt()).coerceIn(aa.left, aa.right - 16)
+                    val t = (aa.top + ((pdafCalibNormCy - half) * h).toInt()).coerceIn(aa.top, aa.bottom - 16)
+                    val rgt = (aa.left + ((pdafCalibNormCx + half) * w).toInt()).coerceIn(l + 16, aa.right)
+                    val bot = (aa.top + ((pdafCalibNormCy + half) * h).toInt()).coerceIn(t + 16, aa.bottom)
+                    b.set(
+                        CaptureRequest.CONTROL_AF_REGIONS,
+                        arrayOf(MeteringRectangle(l, t, rgt - l, bot - t, MeteringRectangle.METERING_WEIGHT_MAX)),
+                    )
+                }
+            } else if (splatFocusLockDiopters.isFinite() && splatFocusLockDiopters >= 0f && inf.manualFocus) {
                 b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                 b.set(CaptureRequest.LENS_FOCUS_DISTANCE, splatFocusLockDiopters.coerceIn(0f, inf.maxDiopters))
             } else if (!forceAutofocus && sweepFocusActive && sweepFocusDiopters.isFinite() && inf.manualFocus) {
@@ -1881,7 +2101,28 @@ class CameraController(
                     )
                 }
             }
-            if (splatPhotometryLocked) {
+            if (st.manualExposure && inf.manualSensor) {
+                // User's manual shutter & ISO ALWAYS win globally — nothing may override them.
+                val exp = (st.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
+                val iso = inf.isoRange?.clamp(st.iso) ?: st.iso
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, splatPhotometryLocked)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 1_000_000_000L / effectiveFps))
+                // The Samsung HAL ignores the standard exposure keys; the vendor
+                // keys are what the vendor camera path actually applies. In Logical
+                // Multi-Camera mode, prefer per-physical vendor keys so Wide's manual
+                // exposure does not overwrite UW's independent exposure.
+                val appliedPhysicalWide = if (needPhysicalKeys && rig != null) {
+                    SamsungCameraVendor.applyExposurePhysical(b, exp, iso, rig.widePhysicalId)
+                } else {
+                    false
+                }
+                if (!appliedPhysicalWide) {
+                    SamsungCameraVendor.applyExposure(b, exp, iso)
+                }
+            } else if (splatPhotometryLocked) {
                 b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 val lExp = splatLockedExposureNs
                 val lIso = splatLockedIso
@@ -1895,26 +2136,6 @@ class CameraController(
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     b.set(CaptureRequest.CONTROL_AE_LOCK, true)
                     b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, inf.aeCompRange.clamp(st.exposureComp))
-                }
-            } else if (st.manualExposure && inf.manualSensor) {
-                val exp = (st.exposureUs * 1000L).let { e -> inf.exposureRangeNs?.clamp(e) ?: e }
-                b.set(CaptureRequest.CONTROL_AWB_LOCK, false)
-                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
-                b.set(CaptureRequest.SENSOR_SENSITIVITY, inf.isoRange?.clamp(st.iso) ?: st.iso)
-                b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 1_000_000_000L / effectiveFps))
-                // The Samsung HAL ignores the standard exposure keys; the vendor
-                // keys are what the vendor camera path actually applies. In Logical
-                // Multi-Camera mode, prefer per-physical vendor keys so Wide's dark
-                // laser exposure does not overwrite UW's independent exposure.
-                val iso = inf.isoRange?.clamp(st.iso) ?: st.iso
-                val appliedPhysicalWide = if (needPhysicalKeys && rig != null) {
-                    SamsungCameraVendor.applyExposurePhysical(b, exp, iso, rig.widePhysicalId)
-                } else {
-                    false
-                }
-                if (!appliedPhysicalWide) {
-                    SamsungCameraVendor.applyExposure(b, exp, iso)
                 }
             } else {
                 b.set(CaptureRequest.CONTROL_AWB_LOCK, false)
@@ -2034,7 +2255,7 @@ class CameraController(
             } else {
                 stillRollingShutterSkewNs.takeIf { it > 0L } ?: rollingShutterSkewNs
             }
-            val expNs = meta?.exposureNs?.takeIf { it > 0L } ?: (if (isUw) uwExposureNs else wideExposureNs)
+            val expNs = meta?.exposureNs?.takeIf { it > 0L } ?: (if (isUw) uwExposureNs else wideExposureNsAt(ts))
             val isoVal = meta?.iso?.takeIf { it > 0 } ?: (if (isUw) uwIso else wideIso)
             val focusD = meta?.focusDiopters?.takeIf { it.isFinite() && it >= 0f }
                 ?: if (!isUw) focusDioptersAt(ts) else Float.NaN
@@ -2110,14 +2331,30 @@ class CameraController(
         activeStereoRig = null
         stereoDualJpegActive = false
         focusHistory.clear()
+        synchronized(wideExposureHistoryLock) {
+            wideExpHistHead = 0
+            wideExpHistCount = 0
+        }
         focusDiopters = null
         focusSettled = false
+        latestFocusSettled = false
+        afState = CaptureResult.CONTROL_AF_STATE_INACTIVE
+        lensState = CaptureResult.LENS_STATE_STATIONARY
+        isHardwarePdafSettled = false
         rollingShutterSkewNs = 0L
         uwRollingShutterSkewNs = 0L
         stillRollingShutterSkewNs = 0L
         uwStillRollingShutterSkewNs = 0L
         wideExposureNs = 0L
         uwExposureNs = 0L
+        latestWideExposureNs = 0L
+        latestUwExposureNs = 0L
+        loggedWideOisTelemetry = false
+        loggedUwOisTelemetry = false
+        wideOisMode = -1
+        wideOisDataMode = -1
+        uwOisMode = -1
+        uwOisDataMode = -1
         wideIso = 0
         uwIso = 0
         wideStreamCrop = null
@@ -2151,6 +2388,25 @@ class CameraController(
         private const val TAG = "EasyScanner"
         /** Default handheld shutter ceiling for locked Splat capture: 1/125 s (8 ms). */
         const val DEFAULT_SPLAT_MAX_SHUTTER_NS = 8_000_000L
+
+        /** Latest measured Wide sensor exposure time (ns) from the active Camera2 session. */
+        @Volatile var latestWideExposureNs: Long = 0L
+            private set
+        /** Latest measured Ultrawide sensor exposure time (ns) from the active Camera2 session. */
+        @Volatile var latestUwExposureNs: Long = 0L
+            private set
+        /** Latest AF settlement flag from the active Camera2 session. */
+        @Volatile var latestFocusSettled: Boolean = false
+            private set
+
+        /**
+         * Dual-exposure mid-timestamp offset `0.5 * (wideExpNs - uwExpNs)` in seconds (clamped to
+         * `±25 ms`), or `0.0` when either exposure is unavailable.
+         */
+        fun computeDualExposureMidShiftSec(wideExpNs: Long, uwExpNs: Long): Double {
+            if (wideExpNs <= 0L || uwExpNs <= 0L) return 0.0
+            return (0.5 * (wideExpNs - uwExpNs) * 1e-9).coerceIn(-0.025, 0.025)
+        }
 
         /**
          * Caps a metered `(expNs, iso)` pair at [maxShutterNs] while preserving brightness by

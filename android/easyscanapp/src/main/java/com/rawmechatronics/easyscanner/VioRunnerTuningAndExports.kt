@@ -29,6 +29,9 @@ internal fun VioRunner.refreshDiagnostics(): Boolean {
             val prevEpoch = rebootEpochCached
             rebootEpochCached = newEpoch
             if (newEpoch > prevEpoch) {
+                localMapBaLocked = false
+                baLockedKfCount = 0
+                baLockedPointCount = 0
                 resetOdometer()
                 Log.w(TAG, "VIO reboot epoch $prevEpoch -> $newEpoch; odometer reset")
             }
@@ -65,6 +68,33 @@ fun VioRunner.getWorldLandmarks(maxPts: Int = 256): FloatArray {
     if (count <= 0) return FloatArray(0)
     val floats = (count * 3).coerceAtMost(tmp.size)
     return if (floats == tmp.size) tmp else tmp.copyOf(floats)
+}
+
+/**
+ * Returns converged SuperVINS 3D landmarks `[x0, y0, z0, ...]` AND their matching RaCo-propagated
+ * symmetric 3x3 world covariances `[xx, xy, xz, yy, yz, zz, ...]` (m^2) for anisotropic desk fitting.
+ */
+fun VioRunner.getWorldLandmarksWithCov(maxPts: Int = 256): Pair<FloatArray, FloatArray> {
+    val cap = maxPts.coerceIn(0, 1024)
+    if (cap <= 0 || !initialized || !NativeLib.hasSuperVins) return FloatArray(0) to FloatArray(0)
+    val tmpXyz = FloatArray(cap * 3)
+    val tmpCov = FloatArray(cap * 6)
+    val rl = handleLock.readLock()
+    rl.lock()
+    val count = try {
+        val h = vio
+        if (h != 0L) NativeLib.nativeVioGetLandmarksWorldWithCov(h, tmpXyz, tmpCov, cap) else 0
+    } catch (_: Throwable) {
+        0
+    } finally {
+        rl.unlock()
+    }
+    if (count <= 0) return FloatArray(0) to FloatArray(0)
+    val nXyz = (count * 3).coerceAtMost(tmpXyz.size)
+    val nCov = (count * 6).coerceAtMost(tmpCov.size)
+    val xyzOut = if (nXyz == tmpXyz.size) tmpXyz else tmpXyz.copyOf(nXyz)
+    val covOut = if (nCov == tmpCov.size) tmpCov else tmpCov.copyOf(nCov)
+    return xyzOut to covOut
 }
 
 /**
@@ -210,6 +240,71 @@ fun VioRunner.snapshotGlobalVisualBa(): Long {
     } finally {
         rl.unlock()
     }
+}
+
+/**
+ * Runs fast on-phone 6-DoF Global Visual BA on the live pre-scan keyframes in C++ and pins
+ * every solved keyframe (`is_fixed_anchor = true, is_prescan_anchor = true`) with refined
+ * high-accuracy BA 3D anchor points so subsequent laser/fusion/splat sweeps re-localize
+ * directly onto a globally drift-free scaffold.
+ *
+ * Strict zero-fallback: on failure/rejection, nothing is locked and the exact native reason
+ * is returned in [VioRunner.PreScanBaLockResult.summary].
+ */
+fun VioRunner.lockPreScanMapWithGlobalBa(): VioRunner.PreScanBaLockResult {
+    if (!NativeLib.hasSuperVins || released) {
+        return VioRunner.PreScanBaLockResult(
+            accepted = false,
+            lockedKfs = 0,
+            lockedPoints = 0,
+            summary = "VIO not ready",
+            jsonReport = null,
+        )
+    }
+    val meta = arrayOfNulls<String>(2)
+    val counts = IntArray(2)
+    val rl = handleLock.readLock()
+    rl.lock()
+    val lockedKfs = try {
+        val h = vio
+        if (h == 0L) {
+            return VioRunner.PreScanBaLockResult(
+                accepted = false,
+                lockedKfs = 0,
+                lockedPoints = 0,
+                summary = "VIO handle closed",
+                jsonReport = null,
+            )
+        }
+        NativeLib.nativeVioLockPreScanBa(h, meta, counts)
+    } catch (t: Throwable) {
+        Log.e(TAG, "lockPreScanMapWithGlobalBa native exception", t)
+        return VioRunner.PreScanBaLockResult(
+            accepted = false,
+            lockedKfs = 0,
+            lockedPoints = 0,
+            summary = t.message ?: t.javaClass.simpleName,
+            jsonReport = null,
+        )
+    } finally {
+        rl.unlock()
+    }
+    val json = meta[0]?.takeIf { it.isNotBlank() }
+    val summary = meta[1]?.takeIf { it.isNotBlank() }
+    val pts = counts[1].coerceAtLeast(0)
+    val ok = lockedKfs > 0
+    if (ok) {
+        baLockedKfCount = lockedKfs
+        baLockedPointCount = pts
+        localMapBaLocked = true
+    }
+    return VioRunner.PreScanBaLockResult(
+        accepted = ok,
+        lockedKfs = if (ok) lockedKfs else 0,
+        lockedPoints = if (ok) pts else 0,
+        summary = summary ?: if (ok) "Locked $lockedKfs KFs" else "Pre-Scan BA rejected",
+        jsonReport = json,
+    )
 }
 
 /** Push calibrated (or temporarily disabled) ZUPT thresholds live into SuperVINS & 60 Hz propagation. */

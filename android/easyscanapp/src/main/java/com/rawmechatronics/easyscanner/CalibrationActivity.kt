@@ -32,6 +32,7 @@ class CalibrationActivity : android.app.Activity() {
     private lateinit var statusBanner: TextView
     private lateinit var cardsContainer: LinearLayout
     private lateinit var focusCurveBtn: TextView
+    private lateinit var pdafCalibBtn: TextView
     private lateinit var zuptCalibBtn: TextView
     private lateinit var imuTrustBtn: TextView
     private lateinit var advBody: LinearLayout
@@ -227,6 +228,20 @@ class CalibrationActivity : android.app.Activity() {
             startActivity(i)
         }
         primaryCard.addView(focusCurveBtn)
+
+        pdafCalibBtn = makeActionButton(
+            "Calibrate PDAF Focus Distance (15 s · Dual-Pixel AF)",
+            fill = 0xFF0F2937.toInt(),
+            stroke = 0xFF38BDF8.toInt(),
+            textColor = 0xFFE0F2FE.toInt(),
+        ) {
+            val i = Intent(this, MainActivity::class.java).apply {
+                putExtra("pdaf_focus_calib", true)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(i)
+        }
+        primaryCard.addView(pdafCalibBtn)
 
         primaryCard.addView(
             makeActionButton(
@@ -1131,6 +1146,19 @@ class CalibrationActivity : android.app.Activity() {
                 "Fill / Calibrate 20–60 cm Focus Curve ($savedFocusStops stops saved)"
             } else {
                 "Calibrate 20–60 cm Focus Curve (3 stops)"
+            }
+        }
+        if (::pdafCalibBtn.isInitialized) {
+            val pMap = existingCurve.focusDistanceMap
+            pdafCalibBtn.text = if (pMap != null) {
+                String.format(
+                    Locale.US,
+                    "Recalibrate PDAF Focus Distance (@30cm %+.2f D · MAD %.2f D)",
+                    pMap.biasAtDistanceM(0.30),
+                    pMap.madD,
+                )
+            } else {
+                "Calibrate PDAF Focus Distance (15 s · Dual-Pixel AF)"
             }
         }
         val existingZupt = ZuptCalibration.load(filesDir)

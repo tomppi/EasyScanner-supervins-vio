@@ -62,22 +62,26 @@ struct VioLandmarkGatePolicy {
     p.live_stereo.max_depth_m = 3.20;
 
     // 3) Saved Tier-2 map anchors for `VioLoopCloser` keyframes (`mem` points).
+    //    Multi-view anchors require genuine camera baseline (>= 1.8 deg); close-range stereo-only
+    //    anchors are capped at 0.75 m so 14.92 mm baseline disparity noise (sigma_Z ~ Z^2 / fB)
+    //    cannot freeze noisy 1-2.5 m background points into the saved map before motion parallax.
     p.loop_hq_mv = p.strict_calib;
     p.loop_hq_mv.min_obs = 3;
     p.loop_hq_mv.min_obs_high_parallax = 3;
-    p.loop_hq_mv.min_parallax_deg = 1.15;
-    p.loop_hq_mv.high_parallax_deg = 1.15;
-    p.loop_hq_mv.max_rms_reproj_px = 1.65;
-    p.loop_hq_mv.max_single_reproj_px = 3.0;
+    p.loop_hq_mv.min_parallax_deg = 1.80;
+    p.loop_hq_mv.high_parallax_deg = 1.80;
+    p.loop_hq_mv.max_rms_reproj_px = 1.35;
+    p.loop_hq_mv.max_single_reproj_px = 2.40;
+    p.loop_hq_mv.max_depth_m = 3.50;
 
     p.loop_hq_stereo = p.loop_hq_mv;
-    p.loop_hq_stereo.min_obs = 2;
-    p.loop_hq_stereo.min_obs_high_parallax = 2;
+    p.loop_hq_stereo.min_obs = 3;
+    p.loop_hq_stereo.min_obs_high_parallax = 3;
     p.loop_hq_stereo.min_parallax_deg = 0.0;
     p.loop_hq_stereo.high_parallax_deg = 0.0;
-    p.loop_hq_stereo.max_rms_reproj_px = 1.60;
-    p.loop_hq_stereo.max_single_reproj_px = 2.8;
-    p.loop_hq_stereo.max_depth_m = 2.50;
+    p.loop_hq_stereo.max_rms_reproj_px = 1.25;
+    p.loop_hq_stereo.max_single_reproj_px = 2.20;
+    p.loop_hq_stereo.max_depth_m = 0.75;
 
     return p;
   }
@@ -138,7 +142,7 @@ struct VioLandmarkGatePolicy {
 
   /// Minimum consecutive solves required for a Tier-2 saved loop anchor.
   static int requiredAnchorSolves(int stereo_obs_cnt, int n_obs) {
-    return (stereo_obs_cnt >= 2 || n_obs >= 4) ? 2 : 3;
+    return (n_obs >= 5 && stereo_obs_cnt >= 2) ? 2 : 3;
   }
 
   /// Whether a stereo-observed feature qualifies for the `loop_hq_stereo` Tier-2 anchor path.
@@ -146,7 +150,8 @@ struct VioLandmarkGatePolicy {
       bool stereo_active, int stereo_obs_cnt, int n_obs, double depth_m,
       const LandmarkQualityConfig &st_cfg) {
     return stereo_active &&
-           ((stereo_obs_cnt >= 2 && n_obs >= 2) || (stereo_obs_cnt >= 1 && n_obs >= 3)) &&
+           stereo_obs_cnt >= 2 &&
+           n_obs >= st_cfg.min_obs &&
            depth_m <= st_cfg.max_depth_m;
   }
 };

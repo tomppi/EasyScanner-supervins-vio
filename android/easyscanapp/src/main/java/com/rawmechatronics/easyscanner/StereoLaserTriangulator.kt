@@ -156,6 +156,7 @@ object StereoLaserTriangulator {
         wideYuv: LaserStripeFilter.YuvPlanes? = null,
         diodeOffsetMm: Double = Double.NaN,
         diodeEstimator: DiodeOffsetEstimator? = null,
+        calibratedPlaneHint: Boolean = true,
     ): UwPlaneGateResult {
         var rawOffset = -1
         var rawCount = 0
@@ -226,6 +227,7 @@ object StereoLaserTriangulator {
                 wideUvStride = wideYuv?.uvStride ?: 0,
                 wideUvPixStride = wideYuv?.uvPixelStride ?: 0,
                 diodeOffsetMm = diodeOffsetMm,
+                calibratedPlaneHint = calibratedPlaneHint,
                 estBins42 = diodeEstimator?.nativeBins42,
                 estState6 = diodeEstimator?.nativeState6,
                 outCounts11 = counts11,

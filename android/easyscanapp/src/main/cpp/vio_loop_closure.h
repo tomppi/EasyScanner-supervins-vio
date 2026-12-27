@@ -32,6 +32,12 @@
 #include "cpu_topology.h"
 #include "offline_global_raco_ba.h"
 #include <PoseLib/robust.h>
+#include <PoseLib/robust/bundle.h>
+#include <PoseLib/robust/ransac_impl.h>
+#include <PoseLib/robust/sampling.h>
+#include <PoseLib/robust/utils.h>
+#include <PoseLib/solvers/up1p2pl.h>
+#include <PoseLib/solvers/up2p.h>
 #define VLLOG(...) __android_log_print(ANDROID_LOG_INFO, "VioLoopClosure", __VA_ARGS__)
 #define VLLOGW(...) __android_log_print(ANDROID_LOG_WARN, "VioLoopClosure", __VA_ARGS__)
 #else
@@ -39,10 +45,19 @@
 #ifdef VIO_LOOP_HOST_CLOSER
 #include "offline_global_raco_ba.h"
 #include <PoseLib/robust.h>
+#ifdef VIO_LOOP_HOST_POSELIB
+#include <PoseLib/robust/bundle.h>
+#include <PoseLib/robust/ransac_impl.h>
+#include <PoseLib/robust/sampling.h>
+#include <PoseLib/robust/utils.h>
+#include <PoseLib/solvers/up1p2pl.h>
+#include <PoseLib/solvers/up2p.h>
+#endif
 #endif
 #define VLLOG(...) do { std::printf("[VioLoop] "); std::printf(__VA_ARGS__); std::printf("\n"); } while (0)
 #define VLLOGW(...) do { std::printf("[VioLoop WARN] "); std::printf(__VA_ARGS__); std::printf("\n"); } while (0)
 #endif
+#include <random>
 
 namespace supervins {
 
@@ -691,6 +706,10 @@ struct LoopEdge6DoF {
   Eigen::Vector3d t_rel = Eigen::Vector3d::Zero();
   double weight = 1.0;
   int inliers = 0;
+  // Regularized PSD 6x6 information matrix in node `from_idx`'s IMU body tangent frame
+  // ordered as `[dt_rel (3, m), dphi_rel (3, rad)]` retained from loop LM (`J^T W J`).
+  Eigen::Matrix<double, 6, 6> info6 = Eigen::Matrix<double, 6, 6>::Zero();
+  bool has_info6 = false;
 
   static LoopEdge6DoF from4DoF(
       const LoopEdge4DoF &e4,
@@ -833,7 +852,7 @@ private:
         const Eigen::Vector3d rth = Drift6DoF::logSO3(RiT * st[i + 1].R_opt_mat * odom_R[i].transpose());
         cost += 0.5 * (odom_w_pos[i] * rp.squaredNorm() + odom_w_rot[i] * rth.squaredNorm());
       }
-      // 4. Loop edges (full 6-DoF SE(3) with Cauchy robust loss)
+      // 4. Loop edges (full 6-DoF SE(3) with 6x6 Hessian information or isotropic scalar + Cauchy robust loss)
       for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
         if (ei >= edge_valid.size() || !edge_valid[ei]) continue;
         const auto &e = loop_edges[ei];
@@ -842,9 +861,20 @@ private:
         const Eigen::Matrix3d RiT = st[e.from_idx].R_opt_mat.transpose();
         const Eigen::Vector3d rp = RiT * (st[e.to_idx].p_opt - st[e.from_idx].p_opt) - e.t_rel;
         const Eigen::Vector3d rth = Drift6DoF::logSO3(RiT * st[e.to_idx].R_opt_mat * e.R_rel.transpose());
-        const double u2 = rp.squaredNorm() * inv_dp2 + rth.squaredNorm() * inv_dr2;
-        const double alpha_k = (e.weight * sc) * cauchy_alpha_unit;
-        cost += 0.5 * alpha_k * std::log1p(u2);
+        if (e.has_info6) {
+          Eigen::Matrix<double, 6, 1> r6;
+          r6.head<3>() = rp;
+          r6.tail<3>() = rth;
+          // 7-sigma Mahalanobis Cauchy scale (~14-20 mm knee for 2 mm-floor info6), preventing
+          // excessive LM damping retries when closing 15-25 mm accumulated drift loops.
+          constexpr double kCauchyM2 = 49.0;
+          const double m2 = std::max(0.0, double(r6.transpose() * (e.info6 * r6)));
+          cost += 0.5 * sc * kCauchyM2 * std::log1p(m2 / kCauchyM2);
+        } else {
+          const double u2 = rp.squaredNorm() * inv_dp2 + rth.squaredNorm() * inv_dr2;
+          const double alpha_k = (e.weight * sc) * cauchy_alpha_unit;
+          cost += 0.5 * alpha_k * std::log1p(u2);
+        }
       }
       return std::isfinite(cost) ? cost : 1e30;
     };
@@ -945,6 +975,57 @@ private:
       emitLowerOff6(i, j, Hij);
     };
 
+    auto addSe3EdgeInfo6 = [&](int i, int j,
+                               const Eigen::Matrix3d &R_meas,
+                               const Eigen::Vector3d &t_meas,
+                               const Eigen::Matrix<double, 6, 6> &info6,
+                               double sc,
+                               Eigen::VectorXd &g_vec) {
+      const Eigen::Matrix3d &Ri = state[i].R_opt_mat;
+      const Eigen::Matrix3d &Rj = state[j].R_opt_mat;
+      const Eigen::Vector3d dp_w = state[j].p_opt - state[i].p_opt;
+      const Eigen::Matrix3d RiT = Ri.transpose();
+
+      const Eigen::Vector3d rp = RiT * dp_w - t_meas;
+      const Eigen::Vector3d rth = Drift6DoF::logSO3(RiT * Rj * R_meas.transpose());
+      Eigen::Matrix<double, 6, 1> r6;
+      r6.head<3>() = rp;
+      r6.tail<3>() = rth;
+
+      constexpr double kCauchyM2 = 49.0;
+      const double m2 = std::max(0.0, double(r6.transpose() * (info6 * r6)));
+      const double rob = 1.0 / (1.0 + m2 / kCauchyM2);
+      const Eigen::Matrix<double, 6, 6> W = (sc * rob) * info6;
+
+      const Eigen::Matrix3d B = RiT * Drift6DoF::skew3(dp_w);
+      const Eigen::Matrix3d C = Drift6DoF::invLeftJacobianSO3(rth) * RiT;
+
+      Eigen::Matrix<double, 6, 6> Ji = Eigen::Matrix<double, 6, 6>::Zero();
+      Ji.topLeftCorner<3, 3>() = -RiT;
+      Ji.topRightCorner<3, 3>() = B;
+      Ji.bottomRightCorner<3, 3>() = -C;
+
+      Eigen::Matrix<double, 6, 6> Jj = Eigen::Matrix<double, 6, 6>::Zero();
+      Jj.topLeftCorner<3, 3>() = RiT;
+      Jj.bottomRightCorner<3, 3>() = C;
+
+      const Eigen::Matrix<double, 6, 6> WJi = W * Ji;
+      const Eigen::Matrix<double, 6, 6> WJj = W * Jj;
+      const Eigen::Matrix<double, 6, 6> Hii = Ji.transpose() * WJi;
+      const Eigen::Matrix<double, 6, 6> Hjj = Jj.transpose() * WJj;
+      const Eigen::Matrix<double, 6, 6> Hij = Ji.transpose() * WJj;
+      const Eigen::Matrix<double, 6, 1> Wr = W * r6;
+
+      const int bi = 6 * i;
+      const int bj = 6 * j;
+      g_vec.segment<6>(bi).noalias() += Ji.transpose() * Wr;
+      g_vec.segment<6>(bj).noalias() += Jj.transpose() * Wr;
+
+      emitLowerSym6(bi, Hii);
+      emitLowerSym6(bj, Hjj);
+      emitLowerOff6(i, j, Hij);
+    };
+
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
     bool pattern_analyzed = false;
     double lm_lambda = 1e-4;
@@ -1006,16 +1087,20 @@ private:
                    /*use_cauchy=*/false, g_vec);
       }
 
-      // 4. Loop edges (full 6-DoF SE(3) with Cauchy IRLS weighting)
+      // 4. Loop edges (full 6-DoF SE(3): anisotropic 6x6 Hessian info6 when available, else scalar Cauchy IRLS)
       for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
         if (ei >= edge_valid.size() || !edge_valid[ei]) continue;
         const auto &e = loop_edges[ei];
         const double sc = (edge_scales && ei < edge_scales->size()) ? (*edge_scales)[ei] : 1.0;
         if (sc <= 1e-8) continue;
-        const double w_pos = (e.weight * sc) * inv_sp2;
-        const double w_rot = (e.weight * sc) * inv_sr2;
-        addSe3Edge(e.from_idx, e.to_idx, e.R_rel, e.t_rel, w_pos, w_rot,
-                   /*use_cauchy=*/true, g_vec);
+        if (e.has_info6) {
+          addSe3EdgeInfo6(e.from_idx, e.to_idx, e.R_rel, e.t_rel, e.info6, sc, g_vec);
+        } else {
+          const double w_pos = (e.weight * sc) * inv_sp2;
+          const double w_rot = (e.weight * sc) * inv_sr2;
+          addSe3Edge(e.from_idx, e.to_idx, e.R_rel, e.t_rel, w_pos, w_rot,
+                     /*use_cauchy=*/true, g_vec);
+        }
       }
 
       Eigen::SparseMatrix<double> H_base(dim, dim);
@@ -1220,8 +1305,15 @@ public:
       std::vector<uint8_t> must_keep(static_cast<size_t>(n), 0u);
       must_keep[0] = 1u;
       must_keep[n - 1] = 1u;
+      // Only keep pinned Pre-Scan BA anchors that border a free node or participate in a loop edge;
+      // interior pinned anchors with no loop edges are rigidly fixed at `anchor_p_target / anchor_R_target`
+      // and don't need 6-DoF variables in sparse Cholesky (keeps 800+ KF solves < 50 ms!).
       for (int i = 0; i < n; ++i) {
-        if (nodes[i].is_fixed_anchor) must_keep[i] = 1u;
+        if (!nodes[i].is_fixed_anchor) continue;
+        const bool borders_free =
+            (i > 0 && !nodes[i - 1].is_fixed_anchor) ||
+            (i + 1 < n && !nodes[i + 1].is_fixed_anchor);
+        if (borders_free) must_keep[i] = 1u;
       }
       for (size_t ei = 0; ei < loop_edges.size(); ++ei) {
         if (!edge_valid[ei]) continue;
@@ -1241,6 +1333,9 @@ public:
         const double dp = (nodes[i].p_vio - nodes[i - 1].p_vio).norm();
         const double dr = Drift6DoF::logSO3(nodes[i - 1].R_vio.transpose() * nodes[i].R_vio).norm();
         cum_s[i] = cum_s[i - 1] + dp + 0.15 * dr;
+        if (nodes[i].is_fixed_anchor && !must_keep[i]) {
+          continue;
+        }
         acc_dist += dp;
         acc_rot_rad += dr;
         if (must_keep[i] || acc_dist >= kKnotDistM || acc_rot_rad >= kKnotRotRad) {
@@ -1251,12 +1346,14 @@ public:
       }
 
       const int m_knots = static_cast<int>(knot_idx.size());
-      if (m_knots >= 2 && m_knots <= (n * 3) / 4) {
+      if (m_knots >= 2 && m_knots <= (n * 9) / 10) {
         std::vector<int> orig_to_knot(static_cast<size_t>(n), -1);
         std::vector<PoseGraphNode6DoF> knot_nodes(static_cast<size_t>(m_knots));
+        int knot_fixed_anchors = 0;
         for (int m = 0; m < m_knots; ++m) {
           orig_to_knot[knot_idx[m]] = m;
           knot_nodes[m] = nodes[knot_idx[m]];
+          if (knot_nodes[m].is_fixed_anchor) ++knot_fixed_anchors;
         }
         std::vector<LoopEdge6DoF> knot_edges = loop_edges;
         for (size_t ei = 0; ei < knot_edges.size(); ++ei) {
@@ -1265,7 +1362,7 @@ public:
           knot_edges[ei].to_idx = orig_to_knot[knot_edges[ei].to_idx];
         }
         if (!solveCore(knot_nodes, knot_edges, edge_valid, valid_loop_count,
-                       fixed_anchor_count, max_iters, out_sigma_m, out_min_dcs)) {
+                       knot_fixed_anchors, max_iters, out_sigma_m, out_min_dcs)) {
           return false;
         }
 
@@ -1285,6 +1382,11 @@ public:
           const Eigen::Vector3d w_ab = Drift6DoF::logSO3(Rb_corr * Ra_corr.transpose());
           const double span = cum_s[ib] - cum_s[ia];
           for (int i = ia + 1; i < ib; ++i) {
+            if (work[i].is_fixed_anchor && work[i].has_anchor_target) {
+              work[i].p_opt = work[i].anchor_p_target;
+              work[i].R_opt_mat = work[i].anchor_R_target;
+              continue;
+            }
             const double u = (span > 1e-9)
                 ? std::clamp((cum_s[i] - cum_s[ia]) / span, 0.0, 1.0)
                 : (static_cast<double>(i - ia) / static_cast<double>(ib - ia));
@@ -1401,6 +1503,9 @@ struct VirtualAnchorKeyframe {
   std::vector<uint8_t> in_roi;
   std::vector<uint8_t> has_3d;
   std::vector<Eigen::Vector3f> p3d_cam;
+  // Optional per-keypoint camera-frame 3x3 landmark covariance Sigma_3D [xx, xy, xz, yy, yz, zz] (m^2),
+  // populated for Pre-Scan BA locked anchors so relocalization PnP propagates true 3D uncertainty.
+  std::vector<std::array<float, 6>> p3d_cov_cam;
   std::vector<float> laser_z_m;
   float patch_scale = 0.0f;
   std::vector<uint8_t> patches;
@@ -1483,8 +1588,22 @@ struct VirtualAnchorKeyframe {
       }
     }
     const bool boost_roi = have_roi && (roi_cnt >= 20);
+    const bool have_cov = (static_cast<int>(cov.size()) >= n_kp * 3);
     for (int i = 0; i < n_kp; ++i) {
-      const float w = (boost_roi && in_roi[i]) ? 2.0f : 1.0f;
+      // Weight descriptor aggregation by spatial covariance sharpness `1 / sqrt(max(0.25, tr(cov)))`
+      // and RaCo rank rather than flat 1.0/2.0 so crisp corners dominate retrieval over blurry blobs.
+      float w_cov = 1.0f;
+      if (have_cov) {
+        const float sxx = cov[static_cast<size_t>(i) * 3 + 0];
+        const float syy = cov[static_cast<size_t>(i) * 3 + 2];
+        if (std::isfinite(sxx) && std::isfinite(syy) && sxx > 0.0f && syy > 0.0f) {
+          w_cov = 1.0f / std::sqrt(std::max(0.25f, sxx + syy));
+        }
+      }
+      const float rank_frac = (n_kp > 1) ? (static_cast<float>(i) / static_cast<float>(n_kp - 1)) : 0.0f;
+      const float w_rank = 1.15f - 0.50f * rank_frac;
+      const float w_roi = (boost_roi && in_roi[i]) ? 1.65f : 1.0f;
+      const float w = w_cov * w_rank * w_roi;
       const float *d = desc.data() + (size_t)i * LOOP_DESC_DIM;
       for (int c = 0; c < LOOP_DESC_DIM; ++c) global_desc[c] += w * d[c];
     }
@@ -1621,6 +1740,78 @@ public:
     W_out(1, 0) = 0.0;
     W_out(1, 1) = W11;
     return true;
+  }
+
+  /// Propagates a 3D landmark's camera-frame 3x3 covariance `cov3d_src` (m^2) into the target
+  /// image plane via `Sigma_eff = Sigma_2D_RaCo + (Jp * R_to_target) * cov3d_src * (Jp * R_to_target)^T`
+  /// and computes the normalized whitened square-root information `M_out = scale_s * sqrt(1.5) * Sigma_eff^{-1/2}`.
+  /// Reduces identically to `scale_s * W_2d` when `has_cov3d == false` or `cov3d_src == 0`.
+  static void computeEffectiveSqrtInfoWith3dCov(
+      const Eigen::Matrix2d &W_2d,
+      double scale_s,
+      bool has_cov3d,
+      const Eigen::Matrix3d &cov3d_src,
+      const Eigen::Matrix<double, 2, 3> &Jp,
+      const Eigen::Matrix3d &R_to_target,
+      Eigen::Matrix2d &M_out) {
+    if (!has_cov3d) {
+      M_out = scale_s * W_2d;
+      return;
+    }
+    constexpr double kRefVar = 1.5;
+    // W_2d is upper triangular (W00, W01; 0, W11) with (W_2d^T W_2d) = kRefVar * Sigma_2D^{-1}
+    const double w00 = std::max(W_2d(0, 0), 1e-6);
+    const double w01 = W_2d(0, 1);
+    const double w11 = std::max(W_2d(1, 1), 1e-6);
+    const double inv00 = 1.0 / w00;
+    const double inv11 = 1.0 / w11;
+    const double inv01 = -w01 * inv00 * inv11;
+    Eigen::Matrix2d S2d;
+    S2d(0, 0) = kRefVar * (inv00 * inv00 + inv01 * inv01);
+    S2d(0, 1) = kRefVar * (inv01 * inv11);
+    S2d(1, 0) = S2d(0, 1);
+    S2d(1, 1) = kRefVar * (inv11 * inv11);
+
+    const Eigen::Matrix<double, 2, 3> J_eff = Jp * R_to_target;
+    const Eigen::Matrix2d S_tot = S2d + J_eff * cov3d_src * J_eff.transpose();
+    const double a = S_tot(0, 0) / kRefVar;
+    const double b = 0.5 * (S_tot(0, 1) + S_tot(1, 0)) / kRefVar;
+    const double d = S_tot(1, 1) / kRefVar;
+    if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(d) || a <= 1e-6 || d <= 1e-6) {
+      M_out = scale_s * W_2d;
+      return;
+    }
+    const double tr = a + d;
+    const double diff = a - d;
+    const double disc = std::hypot(diff, 2.0 * b);
+    const double lamMax = std::clamp(0.5 * (tr + disc), 0.35, 36.0);
+    const double lamMin = std::clamp(0.5 * (tr - disc), 0.35, 36.0);
+    double cxx, cxy, cyy;
+    if (disc > 1e-12) {
+      const double th = 0.5 * std::atan2(2.0 * b, diff);
+      const double c = std::cos(th), sn = std::sin(th);
+      cxx = lamMax * c * c + lamMin * sn * sn;
+      cxy = (lamMax - lamMin) * c * sn;
+      cyy = lamMax * sn * sn + lamMin * c * c;
+    } else {
+      cxx = cyy = lamMax;
+      cxy = 0.0;
+    }
+    const double det = std::max(cxx * cyy - cxy * cxy, 1e-9);
+    const double ixx = cyy / det;
+    const double ixy = -cxy / det;
+    const double iyy = cxx / det;
+    const double e00 = std::sqrt(std::max(ixx, 1e-6));
+    const double e01 = ixy / e00;
+    const double e11 = std::sqrt(std::max(iyy - e01 * e01, 1e-6));
+    if (!std::isfinite(e00) || !std::isfinite(e01) || !std::isfinite(e11)) {
+      M_out = scale_s * W_2d;
+      return;
+    }
+    M_out(0, 0) = scale_s * e00;
+    M_out(0, 1) = scale_s * e01;
+    M_out(1, 0) = 0.0;
+    M_out(1, 1) = scale_s * e11;
   }
 
   /// Mild near-object depth preference used in On-Object Mode (0.25 m -> 0.94, 0.50 m -> 0.81, 1.40 m -> 0.45).
@@ -2157,12 +2348,15 @@ public:
       last_loop_kf_idx_ = -100;
       patch_kf_count_ = 0;
       luma_ram_bytes_ = 0;
+      prescan_world_anchors_.clear();
     }
+    prescan_anchors_gen_.fetch_add(1, std::memory_order_acq_rel);
     {
       std::lock_guard<std::mutex> slk(snap_mtx_);
       has_last_snap_ = false;
       last_snap_ts_ = -1.0;
       stationary_retry_used_ = false;
+      blur_defer_cnt_ = 0;
     }
     {
       std::lock_guard<std::mutex> dlk(drift_mtx_);
@@ -2174,6 +2368,8 @@ public:
     loop_count_.store(0, std::memory_order_relaxed);
     kf_count_.store(0, std::memory_order_relaxed);
     wide_kf_count_.store(0, std::memory_order_relaxed);
+    locked_kf_count_.store(0, std::memory_order_relaxed);
+    locked_pt_count_.store(0, std::memory_order_relaxed);
     last_wide_scale_.store(0.0f, std::memory_order_relaxed);
     last_loop_kf_atomic_.store(-100, std::memory_order_relaxed);
     last_inliers_.store(0, std::memory_order_relaxed);
@@ -2196,7 +2392,10 @@ public:
 
   /// Fast O(1) check on VIO thread whether this frame crossed the configured keyframe spacing gate.
   /// Zero artificial keyframe count cap: captures continuously across multi-minute / 20+ minute scans.
-  bool shouldSnapshot(const Eigen::Vector3d &p_CinW, const Eigen::Matrix3d &R_WC, double ts = -1.0) const {
+  /// Includes 1-3 frame high-omega blur deferral (`omega_radps > 1.8 rad/s`, max 3 frames) so
+  /// `wide_luma` isn't permanently dropped mid-pan when the camera settles 1-2 frames later.
+  bool shouldSnapshot(const Eigen::Vector3d &p_CinW, const Eigen::Matrix3d &R_WC,
+                      double ts = -1.0, double omega_radps = 0.0) const {
     if (!enabled_.load(std::memory_order_relaxed)) return false;
     const int nkf = kf_count_.load(std::memory_order_relaxed);
     const double req_dist_m = snap_dist_m_.load(std::memory_order_relaxed);
@@ -2205,26 +2404,45 @@ public:
     const double hb_min_dist = std::min(0.008, 0.35 * req_dist_m);
     const double hb_min_ang = std::min(1.5, 0.35 * req_ang_deg);
     std::lock_guard<std::mutex> slk(snap_mtx_);
-    if (!has_last_snap_) return true;
+    if (!has_last_snap_) {
+      blur_defer_cnt_ = 0;
+      return true;
+    }
+    bool want_snap = false;
     const double dist = (p_CinW - last_snap_p_).norm();
-    if (dist >= req_dist_m) return true;
-    const double tr = (last_snap_R_.transpose() * R_WC).trace();
-    const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
-    const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
-    if (ang_deg >= req_ang_deg) return true;
-    if (ts > 0.0 && last_snap_ts_ > 0.0 &&
-        (ts - last_snap_ts_) >= req_hb_sec &&
-        (dist >= hb_min_dist || ang_deg >= hb_min_ang)) {
-      return true;
+    if (dist >= req_dist_m) {
+      want_snap = true;
+    } else {
+      const double tr = (last_snap_R_.transpose() * R_WC).trace();
+      const double cos_ang = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+      const double ang_deg = std::acos(cos_ang) * (180.0 / M_PI);
+      if (ang_deg >= req_ang_deg) {
+        want_snap = true;
+      } else if (ts > 0.0 && last_snap_ts_ > 0.0 &&
+                 (ts - last_snap_ts_) >= req_hb_sec &&
+                 (dist >= hb_min_dist || ang_deg >= hb_min_ang)) {
+        want_snap = true;
+      } else if (!stationary_retry_used_ &&
+                 ts > 0.0 && last_snap_ts_ > 0.0 &&
+                 (ts - last_snap_ts_) >= STATIONARY_RETRY_SEC &&
+                 nkf >= OBJ_MIN_LOOP_KF_GAP &&
+                 last_loop_kf_atomic_.load(std::memory_order_relaxed) < (nkf - 1)) {
+        want_snap = true;
+      }
     }
-    if (!stationary_retry_used_ &&
-        ts > 0.0 && last_snap_ts_ > 0.0 &&
-        (ts - last_snap_ts_) >= STATIONARY_RETRY_SEC &&
-        nkf >= OBJ_MIN_LOOP_KF_GAP &&
-        last_loop_kf_atomic_.load(std::memory_order_relaxed) < (nkf - 1)) {
-      return true;
+    if (!want_snap) {
+      blur_defer_cnt_ = 0;
+      return false;
     }
-    return false;
+    constexpr double kBlurDeferOmegaRadps = 1.8;
+    constexpr int kMaxBlurDeferFrames = 3;
+    if (std::isfinite(omega_radps) && omega_radps > kBlurDeferOmegaRadps &&
+        blur_defer_cnt_ < kMaxBlurDeferFrames) {
+      ++blur_defer_cnt_;
+      return false;
+    }
+    blur_defer_cnt_ = 0;
+    return true;
   }
 
   /// Lock-free telemetry of how many captured keyframes carry Wide patches and at what scale.
@@ -2245,7 +2463,7 @@ public:
     const double hb_min_dist = std::min(0.006, 0.25 * req_dist_m);
     const double hb_min_ang = std::min(1.1, 0.25 * req_ang_deg);
     std::lock_guard<std::mutex> slk(snap_mtx_);
-    if (!has_last_snap_) return true;
+    if (!has_last_snap_ || blur_defer_cnt_ > 0) return true;
     const double dist = (p_CinW - last_snap_p_).norm();
     if (dist >= 0.60 * req_dist_m) return true;
     const double tr = (last_snap_R_.transpose() * R_WC).trace();
@@ -2301,6 +2519,7 @@ public:
         stationary_retry_used_ = true;
       }
       last_snap_ts_ = kf.ts;
+      blur_defer_cnt_ = 0;
     }
     kf.live_drift6_at_capture = peekSmoothDrift6DoF();
     kf.live_drift_at_capture = kf.live_drift6_at_capture.to4DoF();
@@ -2379,6 +2598,33 @@ public:
     out6[3] = (float)last_inliers_.load(std::memory_order_relaxed);
     out6[4] = last_drift_mm_.load(std::memory_order_relaxed);
     out6[5] = last_drift_yaw_deg_.load(std::memory_order_relaxed);
+  }
+
+  int fixedAnchorCount() const {
+    return locked_kf_count_.load(std::memory_order_acquire);
+  }
+
+  int lockedAnchorPointCount() const {
+    return locked_pt_count_.load(std::memory_order_acquire);
+  }
+
+  /// Pre-Scan BA locked world landmark snapshot expressed in the lock-time raw VIO world frame
+  /// (consumed by `vio_backend_worker.cpp` to wire `FastSchurLmSolver::addSplatFactor`).
+  struct LockedWorldAnchor {
+    Eigen::Vector3d p_w_vio = Eigen::Vector3d::Zero();
+    double sigma_m = 0.005;
+    std::array<float, LOOP_DESC_DIM> desc{};
+  };
+
+  uint64_t preScanLockedAnchorsGen() const {
+    return prescan_anchors_gen_.load(std::memory_order_acquire);
+  }
+
+  bool copyPreScanLockedAnchors(uint64_t &out_gen, std::vector<LockedWorldAnchor> &out) const {
+    std::lock_guard<std::mutex> lk(map_mtx_);
+    out_gen = prescan_anchors_gen_.load(std::memory_order_acquire);
+    out = prescan_world_anchors_;
+    return !out.empty();
   }
 
   size_t lumaRamBudgetBytes() const {
@@ -2956,6 +3202,7 @@ public:
               const auto &nj = graph_nodes_[static_cast<size_t>(e.to_idx)];
               e.R_rel = Drift6DoF::projectSO3(ni.R_opt_mat.transpose() * nj.R_opt_mat);
               e.t_rel = ni.R_opt_mat.transpose() * (nj.p_opt - ni.p_opt);
+              e.has_info6 = false;
               ++realigned_edges;
             }
           }
@@ -2975,9 +3222,17 @@ public:
       }
 
       // Refresh 3D camera-frame anchors on every pre-scan keyframe from verified multi-view BA points
-      // (prunes noisy 2-view / narrow-angle depth-tail points before locking keyframe anchors).
+      // (prunes noisy 2-view / narrow-angle depth-tail points before locking keyframe anchors) AND
+      // snapshot high-accuracy world anchors into lock-time raw VIO coordinates for live `addSplatFactor`.
+      int locked_hq_pts = 0;
+      const Drift6DoF d_lock_ref = !sel_drifts.empty() ? sel_drifts.back().drift : Drift6DoF{};
+      std::vector<LockedWorldAnchor> next_world_anchors;
+      next_world_anchors.reserve(std::min<size_t>(opt_points.size(), 512u));
       for (const auto &op : opt_points) {
         if (!OfflineGlobalRacoBa::isHighAccuracyAnchor(op)) continue;
+        bool wrote_any = false;
+        std::array<float, LOOP_DESC_DIM> mean_desc{};
+        int desc_cnt = 0;
         for (const auto &ob : op.obs) {
           auto it_s = orig_to_slot.find(ob.kf_orig);
           if (it_s == orig_to_slot.end()) continue;
@@ -2994,12 +3249,66 @@ public:
           if (kf.has_3d[static_cast<size_t>(ob.kp)] == 0) kf.n_3d++;
           kf.has_3d[static_cast<size_t>(ob.kp)] = 2;
           kf.p3d_cam[static_cast<size_t>(ob.kp)] = p_cam.cast<float>();
+          if (static_cast<int>(kf.desc.size()) >= (ob.kp + 1) * LOOP_DESC_DIM) {
+            const float *dp = kf.desc.data() + static_cast<size_t>(ob.kp) * LOOP_DESC_DIM;
+            for (int c = 0; c < LOOP_DESC_DIM; ++c) mean_desc[static_cast<size_t>(c)] += dp[c];
+            ++desc_cnt;
+          }
+          if (op.has_cov3d) {
+            if (static_cast<int>(kf.p3d_cov_cam.size()) < kf.n_kp) {
+              kf.p3d_cov_cam.resize(static_cast<size_t>(kf.n_kp), {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+            }
+            Eigen::Matrix3d Sw;
+            Sw << op.cov3d_w[0], op.cov3d_w[1], op.cov3d_w[2],
+                  op.cov3d_w[1], op.cov3d_w[3], op.cov3d_w[4],
+                  op.cov3d_w[2], op.cov3d_w[4], op.cov3d_w[5];
+            const Eigen::Matrix3d Sc = opt_R_WC[static_cast<size_t>(s)].transpose() * Sw * opt_R_WC[static_cast<size_t>(s)];
+            if (Sc.allFinite() && Sc(0, 0) > 0.0 && Sc(1, 1) > 0.0 && Sc(2, 2) > 0.0) {
+              kf.p3d_cov_cam[static_cast<size_t>(ob.kp)] = {
+                  static_cast<float>(Sc(0, 0)),
+                  static_cast<float>(0.5 * (Sc(0, 1) + Sc(1, 0))),
+                  static_cast<float>(0.5 * (Sc(0, 2) + Sc(2, 0))),
+                  static_cast<float>(Sc(1, 1)),
+                  static_cast<float>(0.5 * (Sc(1, 2) + Sc(2, 1))),
+                  static_cast<float>(Sc(2, 2)),
+              };
+            }
+          }
+          wrote_any = true;
         }
+        if (wrote_any) {
+          ++locked_hq_pts;
+          if (desc_cnt > 0 && next_world_anchors.size() < 512u && op.p_w.allFinite()) {
+            double n2 = 0.0;
+            for (int c = 0; c < LOOP_DESC_DIM; ++c) n2 += double(mean_desc[static_cast<size_t>(c)]) * double(mean_desc[static_cast<size_t>(c)]);
+            if (n2 > 1e-8) {
+              const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+              for (int c = 0; c < LOOP_DESC_DIM; ++c) mean_desc[static_cast<size_t>(c)] *= inv;
+              const Eigen::Vector3d p_w_vio = d_lock_ref.R_corr.transpose() * (op.p_w - d_lock_ref.t);
+              if (p_w_vio.allFinite()) {
+                double sig_m = 0.005;
+                if (op.has_cov3d) {
+                  const double tr3 = std::max(0.0, double(op.cov3d_w[0]) + double(op.cov3d_w[3]) + double(op.cov3d_w[5]));
+                  if (std::isfinite(tr3) && tr3 > 0.0) {
+                    sig_m = std::clamp(std::sqrt(tr3 / 3.0), 0.0025, 0.015);
+                  }
+                }
+                next_world_anchors.push_back(LockedWorldAnchor{p_w_vio, sig_m, mean_desc});
+              }
+            }
+          }
+        }
+      }
+      if (!next_world_anchors.empty()) {
+        prescan_world_anchors_ = std::move(next_world_anchors);
+        prescan_anchors_gen_.fetch_add(1, std::memory_order_acq_rel);
       }
 
       if (locked_kfs > 0 && n >= 2) {
         pending_loops_.clear();
         ba_gen_.fetch_add(1, std::memory_order_acq_rel);
+        locked_kf_count_.store(locked_kfs, std::memory_order_release);
+        locked_pt_count_.store(locked_hq_pts, std::memory_order_release);
         double sig_m = 0.0025;
         double min_dcs = 1.0;
         PoseGraph6DoF::solve(graph_nodes_, loop_edges_, 25, &sig_m, &min_dcs);
@@ -3007,8 +3316,8 @@ public:
         latest_shift_mm = (graph_nodes_[n - 1].p_opt - graph_nodes_[n - 1].p_vio).norm() * 1000.0;
         lock_ts = graph_nodes_[n - 1].ts;
         have_drift = true;
-        VLLOG("Pre-Scan BA lock applied (6-DoF): %d selected + %d interp KFs anchored (maxIdx=%d/%zu), %d/%zu stale loop edges realigned (sig=%.2fmm, minDCS=%.2f)",
-              selected_locked, interp_locked, max_selected_idx, n,
+        VLLOG("Pre-Scan BA lock applied (6-DoF): %d selected + %d interp KFs anchored (%d BA pts, maxIdx=%d/%zu), %d/%zu stale loop edges realigned (sig=%.2fmm, minDCS=%.2f)",
+              selected_locked, interp_locked, locked_hq_pts, max_selected_idx, n,
               realigned_edges, loop_edges_.size(), sig_m * 1000.0, min_dcs);
       }
     }
@@ -3225,6 +3534,7 @@ public:
     std::vector<float> out;
     if (max_pts <= 0) return out;
     const uint64_t cur_gen = reset_gen_.load(std::memory_order_acquire);
+    const uint64_t cur_ba_gen = ba_gen_.load(std::memory_order_acquire);
 
     // Snapshot smooth vs target 6-DoF loop drift BEFORE taking `map_mtx_` (no nested locks) so
     // during the ~0.25 s SLERP ramp right after a loop closure, `T_smooth * T_target^-1` eases
@@ -3246,30 +3556,67 @@ public:
       }
     }
 
+    auto serveFromCache = [&](const std::vector<float> &base_pts) -> std::vector<float> {
+      const size_t n_floats = std::min<size_t>(
+          base_pts.size(), static_cast<size_t>(max_pts) * 3u);
+      std::vector<float> res;
+      res.reserve(n_floats);
+      if (!has_ease) {
+        res.assign(base_pts.begin(), base_pts.begin() + static_cast<ptrdiff_t>(n_floats));
+      } else {
+        for (size_t idx = 0; idx + 2 < n_floats; idx += 3) {
+          const Eigen::Vector3d p_opt(base_pts[idx], base_pts[idx + 1], base_pts[idx + 2]);
+          const Eigen::Vector3d p_disp = R_ease * p_opt + t_ease;
+          if (!p_disp.allFinite()) continue;
+          res.push_back(static_cast<float>(p_disp.x()));
+          res.push_back(static_cast<float>(p_disp.y()));
+          res.push_back(static_cast<float>(p_disp.z()));
+        }
+      }
+      return res;
+    };
+
     std::unique_lock<std::mutex> lk(map_mtx_, std::try_to_lock);
     if (!lk.owns_lock()) {
       std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
       if (cached_anchor_gen_ == cur_gen && !cached_anchor_pts_.empty()) {
-        const size_t n_floats = std::min<size_t>(
-            cached_anchor_pts_.size(), static_cast<size_t>(max_pts) * 3u);
-        out.assign(cached_anchor_pts_.begin(),
-                   cached_anchor_pts_.begin() + static_cast<ptrdiff_t>(n_floats));
+        return serveFromCache(cached_anchor_pts_);
       }
       return out;
     }
-    if (keyframes_.empty()) {
+    const size_t cur_kf_cnt = keyframes_.size();
+    const size_t cur_loop_cnt = loop_edges_.size();
+    if (cur_kf_cnt == 0) {
+      lk.unlock();
       std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
       cached_anchor_pts_.clear();
       cached_anchor_gen_ = cur_gen;
+      cached_anchor_ba_gen_ = cur_ba_gen;
+      cached_anchor_kf_count_ = 0;
+      cached_anchor_loop_edges_ = 0;
+      cached_anchor_cap_ = 0;
       return out;
     }
+    // Cache hit: keyframes, loop edges, and BA generation haven't changed since the last build — avoid
+    // re-walking hundreds of keyframes x 27-cell hash maps on 60 Hz camera/UI threads!
+    {
+      std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
+      if (cached_anchor_gen_ == cur_gen &&
+          cached_anchor_ba_gen_ == cur_ba_gen &&
+          cached_anchor_kf_count_ == cur_kf_cnt &&
+          cached_anchor_loop_edges_ == cur_loop_cnt &&
+          cached_anchor_cap_ >= max_pts) {
+        lk.unlock();
+        return serveFromCache(cached_anchor_pts_);
+      }
+    }
 
-    // Walk OLDEST keyframes first to lock each ~6.25 mm spatial anchor's canonical 3D coordinate on
-    // its first multi-view / stereo stable observation, with 3x3x3 5.5 mm Euclidean neighbor
-    // deduplication so small objects accumulate dense, non-flickering surface points across sweeps.
+    // Walk keyframes and lock each ~6.25 mm spatial anchor's sharpest 3D coordinate (lowest
+    // RaCo-propagated 3D covariance trace wins!), with 3x3x3 5.5 mm Euclidean neighbor deduplication.
     struct LockedAnchor {
       Eigen::Vector3d p_opt;
       int last_kf;
+      float cov_trace;
     };
     const int build_cap = std::max(max_pts, 4096);
     std::vector<LockedAnchor> anchors;
@@ -3302,13 +3649,25 @@ public:
         if (has_drift) p_w = R_d * p_w + drift.t;
         if (!p_w.allFinite()) continue;
 
+        float cov_tr = 1e-3f;
+        if (i < static_cast<int>(kf.p3d_cov_cam.size())) {
+          const auto &c = kf.p3d_cov_cam[static_cast<size_t>(i)];
+          const float tr = c[0] + c[3] + c[5];
+          if (std::isfinite(tr) && tr > 1e-10f) cov_tr = tr;
+        }
+
         const int64_t vx = static_cast<int64_t>(std::llround(p_w.x() * kVoxelInvM)) + 400000;
         const int64_t vy = static_cast<int64_t>(std::llround(p_w.y() * kVoxelInvM)) + 400000;
         const int64_t vz = static_cast<int64_t>(std::llround(p_w.z() * kVoxelInvM)) + 400000;
         const uint64_t key = packVoxelKey(vx, vy, vz);
         auto it_exact = voxel_to_idx.find(key);
         if (it_exact != voxel_to_idx.end()) {
-          anchors[it_exact->second].last_kf = k;
+          auto &a = anchors[it_exact->second];
+          a.last_kf = k;
+          if (cov_tr < a.cov_trace * 0.85f) {
+            a.p_opt = p_w;
+            a.cov_trace = cov_tr;
+          }
           continue;
         }
         bool matched_neighbor = false;
@@ -3318,8 +3677,13 @@ public:
               if (dx == 0 && dy == 0 && dz == 0) continue;
               auto it_nb = voxel_to_idx.find(packVoxelKey(vx + dx, vy + dy, vz + dz));
               if (it_nb != voxel_to_idx.end()) {
-                if ((anchors[it_nb->second].p_opt - p_w).squaredNorm() < kMinAnchorSep2) {
-                  anchors[it_nb->second].last_kf = k;
+                auto &a = anchors[it_nb->second];
+                if ((a.p_opt - p_w).squaredNorm() < kMinAnchorSep2) {
+                  a.last_kf = k;
+                  if (cov_tr < a.cov_trace * 0.85f) {
+                    a.p_opt = p_w;
+                    a.cov_trace = cov_tr;
+                  }
                   matched_neighbor = true;
                   break;
                 }
@@ -3330,7 +3694,7 @@ public:
         if (matched_neighbor) continue;
         if (static_cast<int>(anchors.size()) >= build_cap * 4) continue;
         const size_t new_idx = anchors.size();
-        anchors.push_back(LockedAnchor{p_w, k});
+        anchors.push_back(LockedAnchor{p_w, k, cov_tr});
         voxel_to_idx.emplace(key, new_idx);
       }
     }
@@ -3343,24 +3707,24 @@ public:
       anchors.resize(static_cast<size_t>(build_cap));
     }
 
-    out.reserve(anchors.size() * 3u);
+    std::vector<float> base_pts;
+    base_pts.reserve(anchors.size() * 3u);
     for (const auto &a : anchors) {
-      const Eigen::Vector3d p_disp = has_ease ? (R_ease * a.p_opt + t_ease) : a.p_opt;
-      if (!p_disp.allFinite()) continue;
-      out.push_back(static_cast<float>(p_disp.x()));
-      out.push_back(static_cast<float>(p_disp.y()));
-      out.push_back(static_cast<float>(p_disp.z()));
+      if (!a.p_opt.allFinite()) continue;
+      base_pts.push_back(static_cast<float>(a.p_opt.x()));
+      base_pts.push_back(static_cast<float>(a.p_opt.y()));
+      base_pts.push_back(static_cast<float>(a.p_opt.z()));
     }
     {
       std::lock_guard<std::mutex> clk(anchor_cache_mtx_);
-      cached_anchor_pts_ = out;
+      cached_anchor_pts_ = base_pts;
       cached_anchor_gen_ = cur_gen;
+      cached_anchor_ba_gen_ = cur_ba_gen;
+      cached_anchor_kf_count_ = cur_kf_cnt;
+      cached_anchor_loop_edges_ = cur_loop_cnt;
+      cached_anchor_cap_ = build_cap;
     }
-    const size_t max_floats = static_cast<size_t>(max_pts) * 3u;
-    if (out.size() > max_floats) {
-      out.resize(max_floats);
-    }
-    return out;
+    return serveFromCache(base_pts);
   }
 
 private:
@@ -4013,18 +4377,26 @@ private:
     }
 
     // Bidirectional 3D-2D correspondences with per-keypoint RaCo-C 2x2 anisotropic sqrt-info
-    // whitening (and near-object depth/ROI weighting in On-Object Mode), deduplicated by unique
-    // matched pair `k` so `MIN_PNP_INLIERS` reflects distinct physical 3D landmarks.
+    // whitening + optional 3x3 locked-anchor covariance propagation (total least squares),
+    // deduplicated by unique matched pair `k` so `MIN_PNP_INLIERS` reflects distinct 3D landmarks.
     struct BiCorr {
       int cur_kp = -1;
       int old_kp = -1;
       bool has_old3d = false;
       bool has_cur3d = false;
+      bool has_old_cov3d = false;
+      bool has_cur_cov3d = false;
       bool in_roi = false;
       Eigen::Vector3d p3_old = Eigen::Vector3d::Zero();
       Eigen::Vector2d un_cur = Eigen::Vector2d::Zero();
       Eigen::Vector3d p3_cur = Eigen::Vector3d::Zero();
       Eigen::Vector2d un_old = Eigen::Vector2d::Zero();
+      Eigen::Matrix3d cov3d_old = Eigen::Matrix3d::Zero();
+      Eigen::Matrix3d cov3d_cur = Eigen::Matrix3d::Zero();
+      Eigen::Matrix2d W_cur = Eigen::Matrix2d::Identity();
+      Eigen::Matrix2d W_old = Eigen::Matrix2d::Identity();
+      double s_fwd = 1.0;
+      double s_rev = 1.0;
       Eigen::Matrix2d M_fwd = Eigen::Matrix2d::Identity();
       Eigen::Matrix2d M_rev = Eigen::Matrix2d::Identity();
     };
@@ -4042,12 +4414,22 @@ private:
     const bool have_old_cov = ((int)old_kf.cov.size() >= old_kf.n_kp * 3);
     const bool have_cur_roi = cur_kf.roi_active && ((int)cur_kf.in_roi.size() >= cur_kf.n_kp);
     const bool have_old_roi = old_kf.roi_active && ((int)old_kf.in_roi.size() >= old_kf.n_kp);
+    std::vector<Eigen::Vector2d> all_un_cur, all_un_old;
+    all_un_cur.reserve((size_t)n_pairs);
+    all_un_old.reserve((size_t)n_pairs);
     for (int k = 0; k < n_pairs; ++k) {
       const int a = pairs[k * 2];      // index in cur_kf
       const int b = pairs[k * 2 + 1];  // index in old_kf
       if (a < 0 || a >= cur_kf.n_kp || b < 0 || b >= old_kf.n_kp) continue;
+      const Eigen::Vector2d un_cur_k(cur_kf.un[a * 2], cur_kf.un[a * 2 + 1]);
+      const Eigen::Vector2d un_old_k(old_kf.un[b * 2], old_kf.un[b * 2 + 1]);
+      if (un_cur_k.allFinite() && un_old_k.allFinite()) {
+        all_un_cur.push_back(un_cur_k);
+        all_un_old.push_back(un_old_k);
+      }
 
       bool ok_old = false;
+      bool old_laser_upgraded = false;
       Eigen::Vector3d p3_old = Eigen::Vector3d::Zero();
       if (b < (int)old_kf.has_3d.size() && b < (int)old_kf.p3d_cam.size() && old_kf.has_3d[b]) {
         const Eigen::Vector3f &p3 = old_kf.p3d_cam[b];
@@ -4058,14 +4440,39 @@ private:
           p3_old = p3.cast<double>();
         }
       }
+      // Phase 3C: Upgrade live loop-closure 3D depth using calibrated millimeter laser_z_m when valid
+      // (`0.08 < z < 1.2 m` and consistent within 25 mm if stereo/multi-view exists, or direct if missing).
+      if (b < (int)old_kf.laser_z_m.size()) {
+        const float lz = old_kf.laser_z_m[static_cast<size_t>(b)];
+        if (std::isfinite(lz) && lz > 0.08f && lz < 1.20f) {
+          const double lzd = static_cast<double>(lz);
+          if (!ok_old || std::fabs(lzd - p3_old.z()) <= 0.025) {
+            p3_old = Eigen::Vector3d(un_old_k.x() * lzd, un_old_k.y() * lzd, lzd);
+            ok_old = p3_old.allFinite();
+            old_laser_upgraded = ok_old;
+          }
+        }
+      }
 
       bool ok_cur = false;
+      bool cur_laser_upgraded = false;
       Eigen::Vector3d p3_cur = Eigen::Vector3d::Zero();
       if (a < (int)cur_kf.has_3d.size() && a < (int)cur_kf.p3d_cam.size() && cur_kf.has_3d[a]) {
         const Eigen::Vector3f &p3 = cur_kf.p3d_cam[a];
         if (p3.allFinite() && p3.z() >= 0.08f && p3.z() <= MAX_PNP_ANCHOR_DEPTH_M) {
           ok_cur = true;
           p3_cur = p3.cast<double>();
+        }
+      }
+      if (a < (int)cur_kf.laser_z_m.size()) {
+        const float lz = cur_kf.laser_z_m[static_cast<size_t>(a)];
+        if (std::isfinite(lz) && lz > 0.08f && lz < 1.20f) {
+          const double lzd = static_cast<double>(lz);
+          if (!ok_cur || std::fabs(lzd - p3_cur.z()) <= 0.025) {
+            p3_cur = Eigen::Vector3d(un_cur_k.x() * lzd, un_cur_k.y() * lzd, lzd);
+            ok_cur = p3_cur.allFinite();
+            cur_laser_upgraded = ok_cur;
+          }
         }
       }
 
@@ -4077,9 +4484,9 @@ private:
       bc.has_cur3d = ok_cur;
       bc.in_roi = (have_cur_roi && cur_kf.in_roi[a] != 0) || (have_old_roi && old_kf.in_roi[b] != 0);
       bc.p3_old = p3_old;
-      bc.un_cur = Eigen::Vector2d(cur_kf.un[a * 2], cur_kf.un[a * 2 + 1]);
+      bc.un_cur = un_cur_k;
       bc.p3_cur = p3_cur;
-      bc.un_old = Eigen::Vector2d(old_kf.un[b * 2], old_kf.un[b * 2 + 1]);
+      bc.un_old = un_old_k;
 
       Eigen::Matrix2d W_cur = Eigen::Matrix2d::Identity();
       if (have_cur_cov) {
@@ -4092,8 +4499,40 @@ private:
       const double roi_sc = obj_mode ? (bc.in_roi ? 1.25 : 0.85) : 1.0;
       const double s_fwd = obj_mode && ok_old ? (objectDepthWeight(p3_old.z()) * roi_sc) : 1.0;
       const double s_rev = obj_mode && ok_cur ? (objectDepthWeight(p3_cur.z()) * roi_sc) : 1.0;
+      bc.W_cur = W_cur;
+      bc.W_old = W_old;
+      bc.s_fwd = s_fwd;
+      bc.s_rev = s_rev;
       bc.M_fwd = s_fwd * W_cur;
       bc.M_rev = s_rev * W_old;
+      if (ok_old && old_laser_upgraded) {
+        const double s_xy = std::max(0.0005, (1.2 / std::max(150.0, fx_640_)) * p3_old.z());
+        const double s_z = std::max(0.0012, 0.003 * p3_old.z());
+        bc.cov3d_old = Eigen::Vector3d(s_xy * s_xy, s_xy * s_xy, s_z * s_z).asDiagonal();
+        bc.has_old_cov3d = true;
+      } else if (ok_old && b < (int)old_kf.p3d_cov_cam.size()) {
+        const auto &c = old_kf.p3d_cov_cam[static_cast<size_t>(b)];
+        if (c[0] > 0.0f && c[3] > 0.0f && c[5] > 0.0f) {
+          bc.cov3d_old << c[0], c[1], c[2],
+                          c[1], c[3], c[4],
+                          c[2], c[4], c[5];
+          if (bc.cov3d_old.allFinite()) bc.has_old_cov3d = true;
+        }
+      }
+      if (ok_cur && cur_laser_upgraded) {
+        const double s_xy = std::max(0.0005, (1.2 / std::max(150.0, fx_640_)) * p3_cur.z());
+        const double s_z = std::max(0.0012, 0.003 * p3_cur.z());
+        bc.cov3d_cur = Eigen::Vector3d(s_xy * s_xy, s_xy * s_xy, s_z * s_z).asDiagonal();
+        bc.has_cur_cov3d = true;
+      } else if (ok_cur && a < (int)cur_kf.p3d_cov_cam.size()) {
+        const auto &c = cur_kf.p3d_cov_cam[static_cast<size_t>(a)];
+        if (c[0] > 0.0f && c[3] > 0.0f && c[5] > 0.0f) {
+          bc.cov3d_cur << c[0], c[1], c[2],
+                          c[1], c[3], c[4],
+                          c[2], c[4], c[5];
+          if (bc.cov3d_cur.allFinite()) bc.has_cur_cov3d = true;
+        }
+      }
       bi_corrs.push_back(bc);
 
       if (ok_old) {
@@ -4107,9 +4546,16 @@ private:
     }
     const int n_unique = (int)bi_corrs.size();
     out_att.p3d = n_unique;
-    // Need >= MIN_PNP_INLIERS_WITH_EPI unique 3D-2D pairs total (standalone requires >= MIN_PNP_INLIERS,
-    // or >= MIN_PNP_INLIERS_WITH_EPI backed by >= MIN_EPIPOLAR_INLIERS 2D-2D epipolar matches).
-    if (n_unique < MIN_PNP_INLIERS_WITH_EPI) {
+    // Phase 2B: Allow sparse-3D hybrid rescue (`up2p + up1p2pl + refine_hybrid_pose`) down to
+    // 1-2 valid 3D anchors whenever backed by >= MIN_EPIPOLAR_INLIERS 2D-2D LighterGlue matches.
+#if !defined(VIO_LOOP_HOST_TEST) || defined(VIO_LOOP_HOST_POSELIB)
+    const bool allow_sparse_hybrid =
+        (n_unique >= 1 && (int)all_un_cur.size() >= MIN_EPIPOLAR_INLIERS &&
+         cur_kf.R_WC_vio.allFinite() && old_kf.R_WC_vio.allFinite());
+#else
+    const bool allow_sparse_hybrid = false;
+#endif
+    if (n_unique < MIN_PNP_INLIERS_WITH_EPI && !allow_sparse_hybrid) {
       out_att.reason = "p3d";
       if (record_rejections) {
         recordRejectedAttempt(expected_gen, &LoopDiagStats::rej_p3d, out_att, out_att.p3d >= 10);
@@ -4134,6 +4580,10 @@ private:
       return Eigen::Matrix3d::Identity() + std::sin(th) * K_w + (1.0 - std::cos(th)) * (K_w * K_w);
     };
 
+    const Eigen::Matrix3d R_vio_co = cur_kf.R_WC_vio.transpose() * old_kf.R_WC_vio;
+    const Eigen::Vector3d t_vio_co = cur_kf.R_WC_vio.transpose() * (old_kf.p_CinW_vio - cur_kf.p_CinW_vio);
+    const bool have_vio_prior = R_vio_co.allFinite() && t_vio_co.allFinite();
+
     auto tryRansacSeed = [&](const std::vector<Eigen::Vector3d> &obj,
                              const std::vector<Eigen::Vector2d> &img,
                              bool invert_to_cur_old,
@@ -4148,15 +4598,26 @@ private:
         pObj.emplace_back(obj[k].x(), obj[k].y(), obj[k].z());
         pImg.emplace_back(img[k].x(), img[k].y());
       }
-      // PoseLib LambdaTwist P3P MSAC LO-RANSAC + Cauchy non-linear LM refinement.
+      // PoseLib LambdaTwist P3P MSAC LO-RANSAC (PROSAC + VIO initial-model score) + Cauchy LM.
       poselib::RansacOptions ransacOpt;
       ransacOpt.max_iterations = 600;
       ransacOpt.min_iterations = 60;
       ransacOpt.success_prob = 0.995;
       ransacOpt.max_reproj_error = reproj_norm;
+      ransacOpt.progressive_sampling = true;
+      ransacOpt.score_initial_model = have_vio_prior;
       ransacOpt.seed = 42;
 
       poselib::CameraPose pose;
+      if (have_vio_prior) {
+        if (invert_to_cur_old) {
+          pose.q = poselib::rotmat_to_quat(R_vio_co.transpose());
+          pose.t = -R_vio_co.transpose() * t_vio_co;
+        } else {
+          pose.q = poselib::rotmat_to_quat(R_vio_co);
+          pose.t = t_vio_co;
+        }
+      }
       std::vector<char> inliers;
       const poselib::RansacStats stats = poselib::ransac_pnp(pImg, pObj, ransacOpt, &pose, &inliers);
       if (stats.num_inliers < 6 || inliers.size() != obj.size()) return false;
@@ -4190,15 +4651,253 @@ private:
       return R_out.allFinite() && t_out.allFinite();
     };
 
+#if !defined(VIO_LOOP_HOST_TEST) || defined(VIO_LOOP_HOST_POSELIB)
+    // Phase 2B: Upright Hybrid PoseLib LO-RANSAC (up2p + up1p2pl + refine_hybrid_pose) jointly
+    // fusing 3D anchors + 2D-2D LighterGlue matches + IMU gravity, rescuing sparse-3D & gravity-
+    // sensitive loops down to 1-2 valid 3D anchors with PROSAC + VIO initial-model seeding.
+    auto uprightRotFromGravityLoop = [](const Eigen::Vector3d &g_in) -> Eigen::Matrix3d {
+      const Eigen::Vector3d g = g_in.normalized();
+      const Eigen::Vector3d y(0.0, 1.0, 0.0);
+      const Eigen::Vector3d v = g.cross(y);
+      const double c = std::clamp(g.dot(y), -1.0, 1.0);
+      if (v.norm() < 1e-9) {
+        return (c > 0.0) ? Eigen::Matrix3d::Identity()
+                         : Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitX()).toRotationMatrix();
+      }
+      return Eigen::AngleAxisd(std::acos(c), v.normalized()).toRotationMatrix();
+    };
+
+    class UprightHybridPoseEstimator {
+     public:
+      UprightHybridPoseEstimator(const poselib::RansacOptions &opt,
+                                 const std::vector<poselib::Point2D> &x2d3d,
+                                 const std::vector<poselib::Point3D> &X3d,
+                                 const std::vector<poselib::Point2D> &x2d_q,
+                                 const std::vector<poselib::Point2D> &x2d_m,
+                                 const Eigen::Vector3d &g_cam_in,
+                                 const Eigen::Vector3d &g_world_in,
+                                 double epi_thr,
+                                 const Eigen::Matrix3d &R_al_c,
+                                 const Eigen::Matrix3d &R_al_w)
+          : opt(opt),
+            x3(x2d3d),
+            X3(X3d),
+            xq(x2d_q),
+            xm(x2d_m),
+            g_cam(g_cam_in.normalized()),
+            g_world(g_world_in.normalized()),
+            epi_thresh(epi_thr),
+            R_align_cam(R_al_c),
+            R_align_w(R_al_w),
+            rng(opt.seed) {
+        V_map_w.resize(xm.size());
+        for (size_t i = 0; i < xm.size(); ++i) {
+          V_map_w[i] = (R_align_w * xm[i].homogeneous().normalized()).normalized();
+        }
+        num_data = x3.size() + xq.size();
+        sample_sz = (x3.size() >= 2 && xq.size() < 2) ? 2 : 3;
+        if (x3.size() >= 2) {
+          sampler_up2p = std::make_unique<poselib::RandomSampler>(
+              x3.size(), 2, opt.seed, opt.progressive_sampling, opt.max_prosac_iterations);
+        }
+        if (xq.size() >= 2) {
+          sampler_epi2 = std::make_unique<poselib::RandomSampler>(
+              xq.size(), 2, opt.seed + 1337u, opt.progressive_sampling, opt.max_prosac_iterations);
+        }
+        s2_buf.resize(2);
+      }
+
+      void generate_models(std::vector<poselib::CameraPose> *models) {
+        models->clear();
+        const bool can_up2p = (x3.size() >= 2);
+        const bool can_up1p2pl = (x3.size() >= 1 && xq.size() >= 2);
+        if (!can_up2p && !can_up1p2pl) return;
+
+        const double p_hybrid = !can_up2p ? 1.0 : (!can_up1p2pl ? 0.0 : (x3.size() <= 8 ? 0.65 : 0.35));
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        if (u01(rng) < p_hybrid) {
+          // PROSAC-weighted preference for top-ranked 3D anchors in early draws.
+          size_t i0 = 0;
+          if (x3.size() > 1) {
+            const size_t pool3 = (opt.progressive_sampling && draw_cnt_ < 40)
+                ? std::min(x3.size(), std::max<size_t>(2, (draw_cnt_ / 2) + 2))
+                : x3.size();
+            std::uniform_int_distribution<size_t> d3(0, pool3 - 1);
+            i0 = d3(rng);
+          }
+          ++draw_cnt_;
+          sampler_epi2->generate_sample(&s2_buf);
+          const size_t j0 = s2_buf[0];
+          const size_t j1 = s2_buf[1];
+
+          std::vector<Eigen::Vector3d> xp = {R_align_cam * x3[i0].homogeneous().normalized()};
+          std::vector<Eigen::Vector3d> Xp = {R_align_w * X3[i0]};
+          std::vector<Eigen::Vector3d> xl = {
+              R_align_cam * xq[j0].homogeneous().normalized(),
+              R_align_cam * xq[j1].homogeneous().normalized(),
+          };
+          std::vector<Eigen::Vector3d> Xl = {Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero()};
+          std::vector<Eigen::Vector3d> Vl = {V_map_w[j0], V_map_w[j1]};
+
+          poselib::CameraPoseVector aligned;
+          poselib::up1p2pl(xp, Xp, xl, Xl, Vl, &aligned);
+          for (const auto &ap : aligned) {
+            const Eigen::Matrix3d R_raw = R_align_cam.transpose() * ap.R() * R_align_w;
+            const Eigen::Vector3d t_raw = R_align_cam.transpose() * ap.t;
+            if (!R_raw.allFinite() || !t_raw.allFinite()) continue;
+            poselib::CameraPose p;
+            p.q = poselib::rotmat_to_quat(R_raw);
+            p.t = t_raw;
+            models->push_back(p);
+          }
+        } else {
+          sampler_up2p->generate_sample(&s2_buf);
+          std::vector<Eigen::Vector3d> xs = {
+              x3[s2_buf[0]].homogeneous().normalized(),
+              x3[s2_buf[1]].homogeneous().normalized()};
+          std::vector<Eigen::Vector3d> Xs = {X3[s2_buf[0]], X3[s2_buf[1]]};
+          poselib::up2p(xs, Xs, g_cam, g_world, models);
+        }
+      }
+
+      double score_model(const poselib::CameraPose &pose, size_t *inlier_count) const {
+        size_t inl3 = 0, inl2 = 0;
+        const double s3 = !x3.empty()
+            ? poselib::compute_msac_score(pose, x3, X3, opt.max_reproj_error * opt.max_reproj_error, &inl3)
+            : 0.0;
+        const double s2 = !xq.empty()
+            ? poselib::compute_sampson_msac_score(pose, xm, xq, epi_thresh * epi_thresh, &inl2)
+            : 0.0;
+        *inlier_count = inl3 + inl2;
+        return s3 + 0.5 * s2;
+      }
+
+      void refine_model(poselib::CameraPose *pose) const {
+        if (xq.empty()) {
+          poselib::BundleOptions bopt;
+          bopt.loss_type = poselib::BundleOptions::TRUNCATED_LE_ZACH;
+          bopt.loss_scale = opt.max_reproj_error;
+          bopt.max_iterations = 20;
+          poselib::bundle_adjust(x3, X3, pose, bopt);
+          return;
+        }
+        poselib::PairwiseMatches pm;
+        pm.cam_id1 = 0;
+        pm.cam_id2 = 0;
+        pm.x1 = xm;
+        pm.x2 = xq;
+        std::vector<poselib::PairwiseMatches> mvec = {pm};
+        std::vector<poselib::CameraPose> map_ext(1);  // identity map camera at old_kf
+        poselib::BundleOptions bopt;
+        bopt.loss_type = poselib::BundleOptions::TRUNCATED_LE_ZACH;
+        bopt.loss_scale = opt.max_reproj_error;
+        bopt.max_iterations = 20;
+        poselib::refine_hybrid_pose(x3, X3, mvec, map_ext, pose, bopt, epi_thresh);
+      }
+
+      size_t sample_sz = 3;
+      size_t num_data = 0;
+
+     private:
+      const poselib::RansacOptions &opt;
+      const std::vector<poselib::Point2D> &x3;
+      const std::vector<poselib::Point3D> &X3;
+      const std::vector<poselib::Point2D> &xq;
+      const std::vector<poselib::Point2D> &xm;
+      Eigen::Vector3d g_cam, g_world;
+      double epi_thresh;
+      Eigen::Matrix3d R_align_cam, R_align_w;
+      std::vector<Eigen::Vector3d> V_map_w;
+      std::unique_ptr<poselib::RandomSampler> sampler_up2p;
+      std::unique_ptr<poselib::RandomSampler> sampler_epi2;
+      std::vector<size_t> s2_buf;
+      size_t draw_cnt_ = 0;
+      std::mt19937 rng;
+    };
+
+    auto tryHybridSeed = [&](const std::vector<Eigen::Vector3d> &obj,
+                             const std::vector<Eigen::Vector2d> &img,
+                             const std::vector<Eigen::Vector2d> &x_q,
+                             const std::vector<Eigen::Vector2d> &x_m,
+                             const Eigen::Vector3d &g_q,
+                             const Eigen::Vector3d &g_m,
+                             bool invert_to_cur_old,
+                             Eigen::Matrix3d &R_out,
+                             Eigen::Vector3d &t_out) -> bool {
+      if (obj.empty() || (obj.size() < 2 && x_q.size() < 2)) return false;
+      if (!g_q.allFinite() || !g_m.allFinite() || g_q.norm() < 0.5 || g_m.norm() < 0.5) return false;
+      std::vector<poselib::Point3D> pObj(obj.begin(), obj.end());
+      std::vector<poselib::Point2D> pImg(img.begin(), img.end());
+      std::vector<poselib::Point2D> pxQ(x_q.begin(), x_q.end());
+      std::vector<poselib::Point2D> pxM(x_m.begin(), x_m.end());
+
+      const double epi_thr = 2.5 / std::max(150.0, fx_640_);
+      poselib::RansacOptions hOpt;
+      hOpt.max_iterations = 450;
+      hOpt.min_iterations = 40;
+      hOpt.success_prob = 0.995;
+      hOpt.max_reproj_error = reproj_norm;
+      hOpt.max_epipolar_error = epi_thr;
+      hOpt.progressive_sampling = true;
+      hOpt.score_initial_model = have_vio_prior;
+      hOpt.seed = 42;
+
+      poselib::CameraPose pose;
+      if (have_vio_prior) {
+        if (invert_to_cur_old) {
+          pose.q = poselib::rotmat_to_quat(R_vio_co.transpose());
+          pose.t = -R_vio_co.transpose() * t_vio_co;
+        } else {
+          pose.q = poselib::rotmat_to_quat(R_vio_co);
+          pose.t = t_vio_co;
+        }
+      }
+      const Eigen::Matrix3d R_al_c = uprightRotFromGravityLoop(g_q);
+      const Eigen::Matrix3d R_al_w = uprightRotFromGravityLoop(g_m);
+      UprightHybridPoseEstimator est(hOpt, pImg, pObj, pxQ, pxM, g_q, g_m, epi_thr, R_al_c, R_al_w);
+      const poselib::RansacStats stats = poselib::ransac(est, hOpt, &pose);
+      if (stats.num_inliers < 4 || !pose.R().allFinite() || !pose.t.allFinite()) return false;
+
+      // Full 6-DoF hybrid Cauchy refinement over all 3D anchors + 2D-2D matches.
+      if (!pxQ.empty()) {
+        poselib::PairwiseMatches pm;
+        pm.cam_id1 = 0;
+        pm.cam_id2 = 0;
+        pm.x1 = pxM;
+        pm.x2 = pxQ;
+        std::vector<poselib::PairwiseMatches> mvec = {pm};
+        std::vector<poselib::CameraPose> map_ext(1);
+        poselib::BundleOptions bOpt;
+        bOpt.loss_type = poselib::BundleOptions::CAUCHY;
+        bOpt.loss_scale = reproj_norm;
+        bOpt.max_iterations = 25;
+        poselib::refine_hybrid_pose(pImg, pObj, mvec, map_ext, &pose, bOpt, epi_thr);
+      }
+
+      const Eigen::Matrix3d R_raw = pose.R();
+      const Eigen::Vector3d t_raw = pose.t;
+      if (!R_raw.allFinite() || !t_raw.allFinite()) return false;
+      if (invert_to_cur_old) {
+        R_out = R_raw.transpose();
+        t_out = -R_out * t_raw;
+      } else {
+        R_out = R_raw;
+        t_out = t_raw;
+      }
+      return R_out.allFinite() && t_out.allFinite();
+    };
+#endif
+
     // Joint symmetric 6-DoF SE(3) Levenberg-Marquardt minimizing RaCo-C 2x2 anisotropic
-    // covariance-whitened (and near-object depth/ROI weighted) Huber bidirectional residuals.
+    // + propagated 3x3 locked-anchor covariance-whitened Huber bidirectional residuals.
     auto runJointLM = [&](const std::vector<BiCorr> &corrs,
                           Eigen::Matrix3d &R_co,
                           Eigen::Vector3d &t_co,
                           const std::vector<int> &active_idx,
                           const std::vector<uint8_t> &dir_mask,
                           double huber_px,
-                          int max_iters) {
+                          int max_iters,
+                          Eigen::Matrix<double, 6, 6> *out_H_cam = nullptr) {
       auto evalCost = [&](const Eigen::Matrix3d &R, const Eigen::Vector3d &t) -> double {
         const Eigen::Matrix3d Roc = R.transpose();
         double cost = 0.0;
@@ -4208,17 +4907,33 @@ private:
           if ((dm & 1) && bc.has_old3d) {
             const Eigen::Vector3d q = R * bc.p3_old + t;
             if (!q.allFinite() || q.z() <= 0.05) return 1e18;
-            const Eigen::Vector2d r_px((q.x() / q.z() - bc.un_cur.x()) * fx_640_,
-                                       (q.y() / q.z() - bc.un_cur.y()) * fx_640_);
-            const double e = (bc.M_fwd * r_px).norm();
+            const double inv_z = 1.0 / q.z();
+            const Eigen::Vector2d r_px((q.x() * inv_z - bc.un_cur.x()) * fx_640_,
+                                       (q.y() * inv_z - bc.un_cur.y()) * fx_640_);
+            Eigen::Matrix2d M_eff = bc.M_fwd;
+            if (bc.has_old_cov3d) {
+              Eigen::Matrix<double, 2, 3> Jp;
+              Jp << fx_640_ * inv_z, 0.0, -fx_640_ * q.x() * inv_z * inv_z,
+                    0.0, fx_640_ * inv_z, -fx_640_ * q.y() * inv_z * inv_z;
+              computeEffectiveSqrtInfoWith3dCov(bc.W_cur, bc.s_fwd, true, bc.cov3d_old, Jp, R, M_eff);
+            }
+            const double e = (M_eff * r_px).norm();
             cost += (e <= huber_px) ? (0.5 * e * e) : (huber_px * (e - 0.5 * huber_px));
           }
           if ((dm & 2) && bc.has_cur3d) {
             const Eigen::Vector3d p = Roc * (bc.p3_cur - t);
             if (!p.allFinite() || p.z() <= 0.05) return 1e18;
-            const Eigen::Vector2d r_px((p.x() / p.z() - bc.un_old.x()) * fx_640_,
-                                       (p.y() / p.z() - bc.un_old.y()) * fx_640_);
-            const double e = (bc.M_rev * r_px).norm();
+            const double inv_z = 1.0 / p.z();
+            const Eigen::Vector2d r_px((p.x() * inv_z - bc.un_old.x()) * fx_640_,
+                                       (p.y() * inv_z - bc.un_old.y()) * fx_640_);
+            Eigen::Matrix2d M_eff = bc.M_rev;
+            if (bc.has_cur_cov3d) {
+              Eigen::Matrix<double, 2, 3> Jp;
+              Jp << fx_640_ * inv_z, 0.0, -fx_640_ * p.x() * inv_z * inv_z,
+                    0.0, fx_640_ * inv_z, -fx_640_ * p.y() * inv_z * inv_z;
+              computeEffectiveSqrtInfoWith3dCov(bc.W_old, bc.s_rev, true, bc.cov3d_cur, Jp, Roc, M_eff);
+            }
+            const double e = (M_eff * r_px).norm();
             cost += (e <= huber_px) ? (0.5 * e * e) : (huber_px * (e - 0.5 * huber_px));
           }
         }
@@ -4239,16 +4954,20 @@ private:
               const double inv_z = 1.0 / q.z();
               const Eigen::Vector2d r_px((q.x() * inv_z - bc.un_cur.x()) * fx_640_,
                                          (q.y() * inv_z - bc.un_cur.y()) * fx_640_);
-              const Eigen::Vector2d r_w = bc.M_fwd * r_px;
-              const double e = r_w.norm();
-              const double w = (e > huber_px) ? (huber_px / e) : 1.0;
               Eigen::Matrix<double, 2, 3> Jp;
               Jp << fx_640_ * inv_z, 0.0, -fx_640_ * q.x() * inv_z * inv_z,
                     0.0, fx_640_ * inv_z, -fx_640_ * q.y() * inv_z * inv_z;
+              Eigen::Matrix2d M_eff = bc.M_fwd;
+              if (bc.has_old_cov3d) {
+                computeEffectiveSqrtInfoWith3dCov(bc.W_cur, bc.s_fwd, true, bc.cov3d_old, Jp, R_co, M_eff);
+              }
+              const Eigen::Vector2d r_w = M_eff * r_px;
+              const double e = r_w.norm();
+              const double w = (e > huber_px) ? (huber_px / e) : 1.0;
               Eigen::Matrix<double, 2, 6> J;
               J.block<2, 3>(0, 0) = -Jp * skew3(q);
               J.block<2, 3>(0, 3) = Jp;
-              const Eigen::Matrix<double, 2, 6> Jw = bc.M_fwd * J;
+              const Eigen::Matrix<double, 2, 6> Jw = M_eff * J;
               H.noalias() += w * (Jw.transpose() * Jw);
               g.noalias() += w * (Jw.transpose() * r_w);
             }
@@ -4259,17 +4978,21 @@ private:
               const double inv_z = 1.0 / p.z();
               const Eigen::Vector2d r_px((p.x() * inv_z - bc.un_old.x()) * fx_640_,
                                          (p.y() * inv_z - bc.un_old.y()) * fx_640_);
-              const Eigen::Vector2d r_w = bc.M_rev * r_px;
-              const double e = r_w.norm();
-              const double w = (e > huber_px) ? (huber_px / e) : 1.0;
               Eigen::Matrix<double, 2, 3> Jp;
               Jp << fx_640_ * inv_z, 0.0, -fx_640_ * p.x() * inv_z * inv_z,
                     0.0, fx_640_ * inv_z, -fx_640_ * p.y() * inv_z * inv_z;
+              Eigen::Matrix2d M_eff = bc.M_rev;
+              if (bc.has_cur_cov3d) {
+                computeEffectiveSqrtInfoWith3dCov(bc.W_old, bc.s_rev, true, bc.cov3d_cur, Jp, Roc, M_eff);
+              }
+              const Eigen::Vector2d r_w = M_eff * r_px;
+              const double e = r_w.norm();
+              const double w = (e > huber_px) ? (huber_px / e) : 1.0;
               const Eigen::Matrix<double, 2, 3> JpR = Jp * Roc;
               Eigen::Matrix<double, 2, 6> J;
               J.block<2, 3>(0, 0) = JpR * skew3(bc.p3_cur);
               J.block<2, 3>(0, 3) = -JpR;
-              const Eigen::Matrix<double, 2, 6> Jw = bc.M_rev * J;
+              const Eigen::Matrix<double, 2, 6> Jw = M_eff * J;
               H.noalias() += w * (Jw.transpose() * Jw);
               g.noalias() += w * (Jw.transpose() * r_w);
             }
@@ -4290,9 +5013,15 @@ private:
           t_co = t_try;
           cur_cost = try_cost;
           lm_lambda = std::max(1e-6, lm_lambda * 0.3);
-          if (dx.norm() < 1e-7) break;
+          if (dx.norm() < 1e-7) {
+            if (out_H_cam) *out_H_cam = H;
+            break;
+          }
         } else {
           lm_lambda = std::min(1e4, lm_lambda * 5.0);
+        }
+        if (out_H_cam && iter + 1 == max_iters) {
+          *out_H_cam = H;
         }
       }
     };
@@ -4311,6 +5040,8 @@ private:
       std::vector<double> errs;
       errs.reserve(corrs.size() * 2);
       const Eigen::Matrix3d R_oc = R_co.transpose();
+      constexpr double PNP_MAHAL_GATE = 2.85;
+      constexpr double PNP_EUCL_CAP_PX = 3.2;
       for (int i = 0; i < (int)corrs.size(); ++i) {
         const auto &bc = corrs[i];
         bool ok_fwd = false, ok_rev = false;
@@ -4318,15 +5049,39 @@ private:
         if (bc.has_old3d) {
           const Eigen::Vector3d q = R_co * bc.p3_old + t_co;
           if (q.allFinite() && q.z() > 0.05) {
-            e_fwd = std::hypot(q.x() / q.z() - bc.un_cur.x(), q.y() / q.z() - bc.un_cur.y()) * fx_640_;
-            ok_fwd = std::isfinite(e_fwd) && e_fwd <= PNP_INLIER_PX;
+            const double inv_z = 1.0 / q.z();
+            const Eigen::Vector2d r_px((q.x() * inv_z - bc.un_cur.x()) * fx_640_,
+                                       (q.y() * inv_z - bc.un_cur.y()) * fx_640_);
+            e_fwd = r_px.norm();
+            Eigen::Matrix2d M_eff = bc.W_cur;
+            if (bc.has_old_cov3d) {
+              Eigen::Matrix<double, 2, 3> Jp;
+              Jp << fx_640_ * inv_z, 0.0, -fx_640_ * q.x() * inv_z * inv_z,
+                    0.0, fx_640_ * inv_z, -fx_640_ * q.y() * inv_z * inv_z;
+              computeEffectiveSqrtInfoWith3dCov(bc.W_cur, 1.0, true, bc.cov3d_old, Jp, R_co, M_eff);
+            }
+            const double e_m = (M_eff * r_px).norm();
+            ok_fwd = std::isfinite(e_fwd) && std::isfinite(e_m) &&
+                     e_fwd <= PNP_EUCL_CAP_PX && e_m <= PNP_MAHAL_GATE;
           }
         }
         if (bc.has_cur3d) {
           const Eigen::Vector3d p = R_oc * (bc.p3_cur - t_co);
           if (p.allFinite() && p.z() > 0.05) {
-            e_rev = std::hypot(p.x() / p.z() - bc.un_old.x(), p.y() / p.z() - bc.un_old.y()) * fx_640_;
-            ok_rev = std::isfinite(e_rev) && e_rev <= PNP_INLIER_PX;
+            const double inv_z = 1.0 / p.z();
+            const Eigen::Vector2d r_px((p.x() * inv_z - bc.un_old.x()) * fx_640_,
+                                       (p.y() * inv_z - bc.un_old.y()) * fx_640_);
+            e_rev = r_px.norm();
+            Eigen::Matrix2d M_eff = bc.W_old;
+            if (bc.has_cur_cov3d) {
+              Eigen::Matrix<double, 2, 3> Jp;
+              Jp << fx_640_ * inv_z, 0.0, -fx_640_ * p.x() * inv_z * inv_z,
+                    0.0, fx_640_ * inv_z, -fx_640_ * p.y() * inv_z * inv_z;
+              computeEffectiveSqrtInfoWith3dCov(bc.W_old, 1.0, true, bc.cov3d_cur, Jp, R_oc, M_eff);
+            }
+            const double e_m = (M_eff * r_px).norm();
+            ok_rev = std::isfinite(e_rev) && std::isfinite(e_m) &&
+                     e_rev <= PNP_EUCL_CAP_PX && e_m <= PNP_MAHAL_GATE;
           }
         }
         const uint8_t dm = (ok_fwd ? 1u : 0u) | (ok_rev ? 2u : 0u);
@@ -4352,8 +5107,9 @@ private:
     std::vector<uint8_t> best_dirs;
     double best_med_px = 99.0;
     bool have_seed = false;
+    bool used_hybrid_seed = false;
 
-    auto considerSeed = [&](const Eigen::Matrix3d &R_cand, const Eigen::Vector3d &t_cand) {
+    auto considerSeed = [&](const Eigen::Matrix3d &R_cand, const Eigen::Vector3d &t_cand, bool from_hybrid = false) {
       if (!R_cand.allFinite() || !t_cand.allFinite()) return;
       std::vector<int> cand_inl;
       std::vector<uint8_t> cand_dirs;
@@ -4367,21 +5123,38 @@ private:
         best_dirs = std::move(cand_dirs);
         best_med_px = cand_med;
         have_seed = true;
+        used_hybrid_seed = from_hybrid;
       }
     };
 
-    // Seed 1 & 2: Blind bidirectional OpenCV EPNP RANSAC (works even under >20 cm / >15° drift).
     Eigen::Matrix3d R_cand;
     Eigen::Vector3d t_cand;
+#if !defined(VIO_LOOP_HOST_TEST) || defined(VIO_LOOP_HOST_POSELIB)
+    // Seed 0 (Phase 2B): Upright Hybrid PoseLib (`up2p + up1p2pl + refine_hybrid_pose`) combining
+    // 3D anchors + 2D-2D LighterGlue matches + IMU gravity (PROSAC + VIO initial-model score).
+    if (cur_kf.R_WC_vio.allFinite() && old_kf.R_WC_vio.allFinite()) {
+      const Eigen::Vector3d g_cur = (cur_kf.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0)).normalized();
+      const Eigen::Vector3d g_old = (old_kf.R_WC_vio.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0)).normalized();
+      if (tryHybridSeed(fwd_obj, fwd_img, all_un_cur, all_un_old, g_cur, g_old,
+                        /*invert_to_cur_old=*/false, R_cand, t_cand)) {
+        considerSeed(R_cand, t_cand, /*from_hybrid=*/true);
+      }
+      if (tryHybridSeed(rev_obj, rev_img, all_un_old, all_un_cur, g_old, g_cur,
+                        /*invert_to_cur_old=*/true, R_cand, t_cand)) {
+        considerSeed(R_cand, t_cand, /*from_hybrid=*/true);
+      }
+    }
+#endif
+    // Seed 1 & 2: Blind bidirectional PoseLib P3P LO-RANSAC fallback (works even if gravity drifted).
     if (tryRansacSeed(fwd_obj, fwd_img, /*invert_to_cur_old=*/false, R_cand, t_cand)) {
-      considerSeed(R_cand, t_cand);
+      considerSeed(R_cand, t_cand, false);
     }
     if (tryRansacSeed(rev_obj, rev_img, /*invert_to_cur_old=*/true, R_cand, t_cand)) {
-      considerSeed(R_cand, t_cand);
+      considerSeed(R_cand, t_cand, false);
     }
     // Seed 3: VIO relative pose + coarse-to-fine bidirectional Huber 6-DoF LM across ALL pairs
     // simultaneously (recovers high-inlier optima even when fwd_obj & rev_obj each have < 12 pts).
-    {
+    if (n_unique >= 6) {
       Eigen::Matrix3d R_vio_seed = cur_kf.R_WC_vio.transpose() * old_kf.R_WC_vio;
       Eigen::Vector3d t_vio_seed = cur_kf.R_WC_vio.transpose() * (old_kf.p_CinW_vio - cur_kf.p_CinW_vio);
       if (R_vio_seed.allFinite() && t_vio_seed.allFinite()) {
@@ -4390,11 +5163,12 @@ private:
         std::vector<uint8_t> all_dirs(bi_corrs.size(), 3u);
         runJointLM(bi_corrs, R_vio_seed, t_vio_seed, all_idx, all_dirs, 8.0, 12);
         runJointLM(bi_corrs, R_vio_seed, t_vio_seed, all_idx, all_dirs, 2.5, 12);
-        considerSeed(R_vio_seed, t_vio_seed);
+        considerSeed(R_vio_seed, t_vio_seed, false);
       }
     }
 
-    if (!have_seed || (int)best_inliers.size() < 6) {
+    const int min_seed_inliers = (allow_sparse_hybrid && used_hybrid_seed) ? 1 : 6;
+    if (!have_seed || (int)best_inliers.size() < min_seed_inliers) {
       out_att.inliers = (int)best_inliers.size();
       out_att.reason = "inl";
       if (record_rejections) {
@@ -4403,8 +5177,15 @@ private:
       return false;
     }
 
-    // Final tight Huber 6-DoF SE(3) LM refinement over the winning seed's verified bidirectional inliers.
-    runJointLM(bi_corrs, R_cur_old, t_cur_old, best_inliers, best_dirs, 1.5, 12);
+    // Final tight Huber 6-DoF SE(3) LM refinement over the winning seed's verified bidirectional inliers
+    // (skip 3D-only LM in sparse hybrid mode < 6 3D anchors since refine_hybrid_pose already jointly
+    // refined 3D + 2D-2D epipolar residuals). Retain final 6x6 J^T W J Hessian for PoseGraph6DoF!
+    Eigen::Matrix<double, 6, 6> H_cam_final = Eigen::Matrix<double, 6, 6>::Zero();
+    bool has_H_cam_final = false;
+    if ((int)best_inliers.size() >= 6) {
+      runJointLM(bi_corrs, R_cur_old, t_cur_old, best_inliers, best_dirs, 1.5, 12, &H_cam_final);
+      has_H_cam_final = H_cam_final.allFinite() && H_cam_final.norm() > 1e-6;
+    }
 
     // Re-score final unique bidirectional inliers & median reprojection error after joint LM.
     int final_inliers = evalBiInliers(bi_corrs, R_cur_old, t_cur_old, best_inliers, best_dirs, best_med_px);
@@ -4638,7 +5419,8 @@ private:
 
           Eigen::Matrix3d R_uw = R_cur_old;
           Eigen::Vector3d t_uw = t_cur_old;
-          runJointLM(bi_corrs_zncc, R_uw, t_uw, best_inliers, best_dirs, 1.2, 12);
+          Eigen::Matrix<double, 6, 6> H_uw = Eigen::Matrix<double, 6, 6>::Zero();
+          runJointLM(bi_corrs_zncc, R_uw, t_uw, best_inliers, best_dirs, 1.2, 12, &H_uw);
 
           bool accept_uw_zncc = false;
           std::vector<int> zncc_inl;
@@ -4715,6 +5497,10 @@ private:
             best_med_px = zncc_med_after;
             final_inliers = n_zncc_inl;
             uw_zncc_inliers = n_uw_zncc_pairs;
+            if (H_uw.allFinite() && H_uw.norm() > 1e-6) {
+              H_cam_final = H_uw;
+              has_H_cam_final = true;
+            }
           } else {
             out_uw_zncc_rolled_back = true;
           }
@@ -5010,6 +5796,7 @@ private:
 
             Eigen::Matrix3d R_dual = R_cur_old;
             Eigen::Vector3d t_dual = t_cur_old;
+            Eigen::Matrix<double, 6, 6> H_dual = Eigen::Matrix<double, 6, 6>::Zero();
             double lm_lambda = 1e-3;
             double cur_cost = evalDualCost(R_dual, t_dual);
             for (int iter = 0; iter < 10; ++iter) {
@@ -5100,10 +5887,14 @@ private:
                 t_dual = t_try;
                 cur_cost = try_cost;
                 lm_lambda = std::max(1e-6, lm_lambda * 0.3);
-                if (dx.norm() < 1e-7) break;
+                if (dx.norm() < 1e-7) {
+                  H_dual = H;
+                  break;
+                }
               } else {
                 lm_lambda = std::min(1e4, lm_lambda * 5.0);
               }
+              if (iter + 1 == 10) H_dual = H;
             }
 
             // Rollback guard: accept Dual-Camera polish only if both UW and Wide stay sharp.
@@ -5155,6 +5946,10 @@ private:
                 best_med_px = dual_uw_med;
                 final_inliers = n_dual_inl;
                 wide_loop_inliers = (int)wide_terms.size();
+                if (H_dual.allFinite() && H_dual.norm() > 1e-6) {
+                  H_cam_final = H_dual;
+                  has_H_cam_final = true;
+                }
               }
             }
           }
@@ -5168,6 +5963,8 @@ private:
     // (or pure-rotation ray agreement when baseline < 2.5 cm) so strong 80-100 match return-arc
     // frames with 14-17 converged 3D anchors are still geometrically verified by 30-70+ matches.
     int epi_inliers = 0;
+    std::vector<int> epi_inlier_cur_kps;
+    epi_inlier_cur_kps.reserve((size_t)n_pairs);
     const double base_m = t_cur_old.norm();
     if (base_m >= 0.025) {
       const Eigen::Matrix3d E = skew3(t_cur_old / base_m) * R_cur_old;
@@ -5183,7 +5980,10 @@ private:
         const double den = Ex1.x() * Ex1.x() + Ex1.y() * Ex1.y() + Etx2.x() * Etx2.x() + Etx2.y() * Etx2.y();
         if (den > 1e-12) {
           const double sampson_px = std::fabs(num) / std::sqrt(den) * fx_640_;
-          if (std::isfinite(sampson_px) && sampson_px <= 2.5) ++epi_inliers;
+          if (std::isfinite(sampson_px) && sampson_px <= 2.5) {
+            ++epi_inliers;
+            epi_inlier_cur_kps.push_back(a);
+          }
         }
       }
     } else {
@@ -5195,13 +5995,21 @@ private:
         const Eigen::Vector3d r2 = R_cur_old * r1;
         if (r2.z() > 0.1) {
           const double e = std::hypot(r2.x() / r2.z() - cur_kf.un[a * 2], r2.y() / r2.z() - cur_kf.un[a * 2 + 1]) * fx_640_;
-          if (std::isfinite(e) && e <= 4.0) ++epi_inliers;
+          if (std::isfinite(e) && e <= 4.0) {
+            ++epi_inliers;
+            epi_inlier_cur_kps.push_back(a);
+          }
         }
       }
     }
 
+    const bool pass_hybrid_rescue =
+        used_hybrid_seed && epi_inliers >= MIN_EPIPOLAR_INLIERS &&
+        ((old_kf.is_prescan_anchor && final_inliers >= 1) ||
+         (final_inliers >= 2 && epi_inliers >= 28));
     const bool pass_inliers = (final_inliers >= MIN_PNP_INLIERS) ||
-        (final_inliers >= MIN_PNP_INLIERS_WITH_EPI && epi_inliers >= MIN_EPIPOLAR_INLIERS);
+        (final_inliers >= MIN_PNP_INLIERS_WITH_EPI && epi_inliers >= MIN_EPIPOLAR_INLIERS) ||
+        pass_hybrid_rescue;
     if (!pass_inliers) {
       out_att.reason = "inl";
       if (record_rejections) {
@@ -5210,8 +6018,9 @@ private:
       return false;
     }
 
-    const double inlier_ratio = (double)final_inliers / (double)n_unique;
-    if (inlier_ratio < 0.40 && final_inliers < 32 && !(epi_inliers >= 45 && inlier_ratio >= 0.32)) {
+    const double inlier_ratio = (n_unique > 0) ? ((double)final_inliers / (double)n_unique) : 0.0;
+    if (!pass_hybrid_rescue &&
+        inlier_ratio < 0.40 && final_inliers < 32 && !(epi_inliers >= 45 && inlier_ratio >= 0.32)) {
       out_att.reason = "ratio";
       if (record_rejections) {
         recordRejectedAttempt(expected_gen, &LoopDiagStats::rej_ratio, out_att, true);
@@ -5219,7 +6028,8 @@ private:
       return false;
     }
 
-    // 2D spatial parallax spread check across unique inlier rays in cur_kf.
+    // 2D spatial parallax spread check across unique inlier rays in cur_kf (for sparse hybrid rescues
+    // with < MIN_PNP_INLIERS_WITH_EPI 3D points, span is measured across the verified epipolar+3D set).
     double min_ux = 1e9, max_ux = -1e9, min_uy = 1e9, max_uy = -1e9;
     int roi_inliers = 0;
     for (int idx : best_inliers) {
@@ -5230,6 +6040,16 @@ private:
       if (ux > max_ux) max_ux = ux;
       if (uy < min_uy) min_uy = uy;
       if (uy > max_uy) max_uy = uy;
+    }
+    if (pass_hybrid_rescue && final_inliers < MIN_PNP_INLIERS_WITH_EPI) {
+      for (int a : epi_inlier_cur_kps) {
+        const double ux = static_cast<double>(cur_kf.un[a * 2]) * fx_640_;
+        const double uy = static_cast<double>(cur_kf.un[a * 2 + 1]) * fx_640_;
+        if (ux < min_ux) min_ux = ux;
+        if (ux > max_ux) max_ux = ux;
+        if (uy < min_uy) min_uy = uy;
+        if (uy > max_uy) max_uy = uy;
+      }
     }
     out_att.roi_inliers = roi_inliers;
     const double span_x = max_ux - min_ux;
@@ -5334,6 +6154,46 @@ private:
     const double roi_edge_w = obj_mode ? (1.0 + 0.35 * roi_frac) : 1.0;
     const double stereo_wide_w = (wide_loop_inliers >= 6) ? 1.15 : 1.0;
     out_edge.weight = inlier_w * epi_w * grav_w * reproj_w * roi_edge_w * stereo_wide_w;
+    out_edge.has_info6 = false;
+    out_edge.info6.setZero();
+
+    // Phase 3C: Retain exact regularized PSD 6x6 `J^T W J` information matrix from `runJointLM`
+    // (or Dual Wide LM) transformed into node `old_i`'s IMU body tangent `[dt_rel; dphi_rel]`.
+    if (has_H_cam_final && final_inliers >= 6 && old_kf.R_IC.allFinite() && cur_kf.t_IC.allFinite()) {
+      const Eigen::Matrix3d Q = old_kf.R_IC * R_cur_old.transpose();
+      const Eigen::Matrix3d Qt = Q.transpose();
+      Eigen::Matrix<double, 6, 6> A_inv = Eigen::Matrix<double, 6, 6>::Zero();
+      A_inv.topRightCorner<3, 3>() = -Qt;
+      A_inv.bottomLeftCorner<3, 3>() = -Qt;
+      A_inv.bottomRightCorner<3, 3>() = Qt * skew3(R_rel_meas * cur_kf.t_IC);
+
+      // Divide by kRefVar = 1.5 so H_body matches physical inverse variance (m^-2, rad^-2),
+      // then apply scale-invariant D-whitened covariance floor (2.0 mm pos, 0.20 deg rot).
+      Eigen::Matrix<double, 6, 6> H_body = (1.0 / 1.5) * (A_inv.transpose() * H_cam_final * A_inv);
+      H_body = 0.5 * (H_body + H_body.transpose());
+      Eigen::Matrix<double, 6, 1> d_std;
+      d_std << 0.0020, 0.0020, 0.0020, 0.0035, 0.0035, 0.0035;
+      const Eigen::Matrix<double, 6, 6> D = d_std.asDiagonal();
+      const Eigen::Matrix<double, 6, 6> D_inv = d_std.cwiseInverse().asDiagonal();
+      const Eigen::Matrix<double, 6, 6> H_n = 0.5 * (D * H_body * D + (D * H_body * D).transpose());
+      Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(H_n);
+      if (es.info() == Eigen::Success && es.eigenvalues().allFinite() && es.eigenvectors().allFinite()) {
+        Eigen::Matrix<double, 6, 1> lam_reg;
+        for (int k = 0; k < 6; ++k) {
+          const double lk = std::max(0.0, es.eigenvalues()(k));
+          lam_reg(k) = std::clamp(lk / (1.5 + lk), 1e-4, 1.0);
+        }
+        const double q_scale = std::clamp(grav_w * reproj_w * roi_edge_w * stereo_wide_w, 0.50, 1.35);
+        const Eigen::Matrix<double, 6, 6> V = es.eigenvectors();
+        Eigen::Matrix<double, 6, 6> info_reg =
+            q_scale * (D_inv * (V * lam_reg.asDiagonal() * V.transpose()) * D_inv);
+        info_reg = 0.5 * (info_reg + info_reg.transpose());
+        if (info_reg.allFinite()) {
+          out_edge.info6 = info_reg;
+          out_edge.has_info6 = true;
+        }
+      }
+    }
 
     out_ev.old_kf = old_i;
     out_ev.cur_kf = cur_i;
@@ -5373,6 +6233,9 @@ private:
   std::atomic<bool> enabled_{true};
   std::atomic<uint64_t> reset_gen_{0};
   std::atomic<uint64_t> ba_gen_{0};
+  std::atomic<uint64_t> prescan_anchors_gen_{0};
+  std::atomic<int> locked_kf_count_{0};
+  std::atomic<int> locked_pt_count_{0};
   std::atomic<int> kf_count_{0};
   std::atomic<int> wide_kf_count_{0};
   std::atomic<float> last_wide_scale_{0.0f};
@@ -5387,6 +6250,7 @@ private:
   bool has_last_snap_ = false;
   double last_snap_ts_ = -1.0;
   bool stationary_retry_used_ = false;
+  mutable int blur_defer_cnt_ = 0;
   Eigen::Vector3d last_snap_p_ = Eigen::Vector3d::Zero();
   Eigen::Matrix3d last_snap_R_ = Eigen::Matrix3d::Identity();
 
@@ -5409,6 +6273,7 @@ private:
   LoopDiagStats diag_;
   std::vector<LoopAttemptRecord> attempt_log_;
   std::vector<RawMatchTrace> match_traces_;
+  std::vector<LockedWorldAnchor> prescan_world_anchors_;
   int last_loop_kf_idx_ = -100;
   int patch_kf_count_ = 0;
   double last_loop_search_cum_dist_ = -1.0;
@@ -5427,10 +6292,14 @@ private:
   Drift6DoF smooth_drift6_;
   std::vector<LiveDriftSample> live_drift_log_;
 
-  // Lock-free fallback cache for `exportAnchorPointsWorld()` when `vio-loop` holds `map_mtx_`
+  // Lock-free fallback & keyframe/loop-keyed cache for `exportAnchorPointsWorld()`
   mutable std::mutex anchor_cache_mtx_;
   std::vector<float> cached_anchor_pts_;
   uint64_t cached_anchor_gen_ = 0;
+  uint64_t cached_anchor_ba_gen_ = 0;
+  size_t cached_anchor_kf_count_ = 0;
+  size_t cached_anchor_loop_edges_ = 0;
+  int cached_anchor_cap_ = 0;
 };
 
 #endif  // !VIO_LOOP_HOST_TEST || VIO_LOOP_HOST_CLOSER

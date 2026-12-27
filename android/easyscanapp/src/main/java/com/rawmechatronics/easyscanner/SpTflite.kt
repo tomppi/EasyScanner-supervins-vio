@@ -20,5 +20,6 @@ object SpTflite {
     external fun initDescOnly(handle: Long, libDir: String, modelPath: String): Int
     external fun sampleDescriptorsAt(handle: Long, gray: ByteArray?, kpsXY: FloatArray, count: Int): FloatArray?
     external fun backendName(handle: Long): String
+    external fun isUnifiedRaCo(handle: Long): Boolean
     external fun close(handle: Long)
 }

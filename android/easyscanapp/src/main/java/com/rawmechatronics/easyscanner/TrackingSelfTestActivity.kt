@@ -101,8 +101,8 @@ class TrackingSelfTestActivity : Activity() {
     private var stereoRig: StereoCameraRig? = null
     @Volatile private var useTwoCamVio = true
     @Volatile private var viewMode = ViewMode.STEREO
-    /** Default to Auto-Exposure in self-test so VIO & CREStereo see normal room lighting (not 1/500s dark laser exposure). */
-    @Volatile private var useAutoExposure = true
+    /** Respect user's configured manual exposure/ISO by default (never silently force Auto-Exposure). */
+    @Volatile private var useAutoExposure = false
 
     // cvg/RaCo (NPU) + XFeat hybrid + PoseLib self-test detector state (defaults to SuperVINS's RaCo-C).
     @Volatile private var selectedDetectorMode: VioDetectorMode = VioRunner.DEFAULT_DETECTOR_MODE
@@ -554,15 +554,6 @@ class TrackingSelfTestActivity : Activity() {
         }
         creEnabled = true
         viewMode = ViewMode.DEPTH
-        if (!useAutoExposure) {
-            useAutoExposure = true
-            camHandler?.post {
-                val d = device ?: return@post
-                val s = session ?: return@post
-                val wr = wideReader ?: return@post
-                applyRepeatingRequest(d, s, wr, uwReader, stereoRig, AppSettings.load(this))
-            }
-        }
         updateButtonsUi()
 
         if (creReady) {

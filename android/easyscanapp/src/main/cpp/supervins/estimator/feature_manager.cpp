@@ -9,6 +9,272 @@
 
 #include "feature_manager.h"
 #include <PoseLib/robust.h>
+#if defined(__ANDROID__) || defined(SUPERVINS_USE_POSELIB_FULL)
+#include <PoseLib/robust/bundle.h>
+#include <PoseLib/robust/ransac_impl.h>
+#include <PoseLib/robust/sampling.h>
+#include <PoseLib/robust/utils.h>
+#include <PoseLib/solvers/ugp2p.h>
+#include <PoseLib/solvers/up2p.h>
+#endif
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+inline Eigen::Matrix2d computeUnitSqrtInfo(
+    double sxx, double sxy, double syy,
+    double floor_px, double min_sig, double max_sig, double ref_sig)
+{
+    if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
+        sxx <= 0.0 || syy <= 0.0)
+    {
+        return Eigen::Matrix2d::Identity();
+    }
+    const double det = sxx * syy - sxy * sxy;
+    if (!std::isfinite(det) || det <= 1e-8)
+    {
+        return Eigen::Matrix2d::Identity();
+    }
+    const double fv = floor_px * floor_px;
+    const double a = sxx + fv;
+    const double b = sxy;
+    const double c = syy + fv;
+    const double tr = a + c;
+    const double diff = a - c;
+    const double disc = std::sqrt(diff * diff + 4.0 * b * b);
+    const double lam1 = std::max(0.5 * (tr + disc), 1e-6);
+    const double lam2 = std::max(0.5 * (tr - disc), 1e-6);
+    const double sig1 = std::min(max_sig, std::max(min_sig, std::sqrt(lam1)));
+    const double sig2 = std::min(max_sig, std::max(min_sig, std::sqrt(lam2)));
+
+    double vx = 1.0, vy = 0.0;
+    if (std::fabs(b) > 1e-9 || std::fabs(diff) > 1e-9)
+    {
+        const double ang = 0.5 * std::atan2(2.0 * b, diff);
+        vx = std::cos(ang);
+        vy = std::sin(ang);
+    }
+    const double w1 = ref_sig / sig1;
+    const double w2 = ref_sig / sig2;
+    Eigen::Matrix2d W;
+    W(0, 0) = w1 * vx * vx + w2 * vy * vy;
+    W(0, 1) = (w1 - w2) * vx * vy;
+    W(1, 0) = W(0, 1);
+    W(1, 1) = w1 * vy * vy + w2 * vx * vx;
+    return W.allFinite() ? W : Eigen::Matrix2d::Identity();
+}
+
+inline Eigen::Matrix3d expSO3Local(const Eigen::Vector3d &w)
+{
+    const double th = w.norm();
+    if (th < 1e-9)
+    {
+        Eigen::Matrix3d K;
+        K << 0.0, -w.z(), w.y(),
+             w.z(), 0.0, -w.x(),
+             -w.y(), w.x(), 0.0;
+        return Eigen::Matrix3d::Identity() + K + 0.5 * K * K;
+    }
+    const Eigen::Vector3d a = w / th;
+    Eigen::Matrix3d K;
+    K << 0.0, -a.z(), a.y(),
+         a.z(), 0.0, -a.x(),
+         -a.y(), a.x(), 0.0;
+    return Eigen::Matrix3d::Identity() + std::sin(th) * K + (1.0 - std::cos(th)) * (K * K);
+}
+
+inline void triangulatePointWeighted(
+    const Eigen::Matrix<double, 3, 4> &Pose0, const Eigen::Matrix<double, 3, 4> &Pose1,
+    const Eigen::Vector2d &point0, const Eigen::Vector2d &point1,
+    const Eigen::Matrix2d &W0, const Eigen::Matrix2d &W1,
+    Eigen::Vector3d &point_3d)
+{
+    Eigen::Matrix<double, 2, 4> r0, r1;
+    r0.row(0) = point0[0] * Pose0.row(2) - Pose0.row(0);
+    r0.row(1) = point0[1] * Pose0.row(2) - Pose0.row(1);
+    r1.row(0) = point1[0] * Pose1.row(2) - Pose1.row(0);
+    r1.row(1) = point1[1] * Pose1.row(2) - Pose1.row(1);
+    Eigen::Matrix4d design_matrix;
+    design_matrix.topRows<2>() = W0 * r0;
+    design_matrix.bottomRows<2>() = W1 * r1;
+    const Eigen::Vector4d triangulated_point =
+        design_matrix.jacobiSvd(Eigen::ComputeFullV).matrixV().rightCols<1>();
+    point_3d(0) = triangulated_point(0) / triangulated_point(3);
+    point_3d(1) = triangulated_point(1) / triangulated_point(3);
+    point_3d(2) = triangulated_point(2) / triangulated_point(3);
+}
+
+#if defined(__ANDROID__) || defined(SUPERVINS_USE_POSELIB_FULL)
+inline Eigen::Matrix3d uprightRotFromGravityLocal(const Eigen::Vector3d &g_in)
+{
+    const Eigen::Vector3d g = g_in.normalized();
+    const Eigen::Vector3d y(0.0, 1.0, 0.0);
+    const Eigen::Vector3d v = g.cross(y);
+    const double c = std::clamp(g.dot(y), -1.0, 1.0);
+    if (v.norm() < 1e-9)
+    {
+        return (c > 0.0) ? Eigen::Matrix3d::Identity()
+                         : Eigen::AngleAxisd(M_PI, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    }
+    return Eigen::AngleAxisd(std::acos(c), v.normalized()).toRotationMatrix();
+}
+
+// Generalized upright 2-pt LO-RANSAC (ugp2p) combining UW (cam0) + Wide (cam1) + IMU gravity.
+class UprightStereoPnPEstimator {
+ public:
+    UprightStereoPnPEstimator(const poselib::RansacOptions &opt,
+                              const std::vector<std::vector<poselib::Point2D>> &x_cams,
+                              const std::vector<std::vector<poselib::Point3D>> &X_cams,
+                              const std::vector<poselib::CameraPose> &cam_ext,
+                              const Eigen::Vector3d &g_rig,
+                              const Eigen::Vector3d &g_world)
+        : opt(opt),
+          x_cams(x_cams),
+          X_cams(X_cams),
+          cam_ext(cam_ext),
+          R_al_rig(uprightRotFromGravityLocal(g_rig)),
+          R_al_w(uprightRotFromGravityLocal(g_world))
+    {
+        for (size_t c = 0; c < x_cams.size(); ++c)
+        {
+            const Eigen::Matrix3d R_rc = cam_ext[c].R().transpose();
+            const Eigen::Vector3d p_c_in_rig = -R_rc * cam_ext[c].t;
+            for (size_t i = 0; i < x_cams[c].size(); ++i)
+            {
+                p_flat.push_back(R_al_rig * p_c_in_rig);
+                d_flat.push_back((R_al_rig * R_rc * x_cams[c][i].homogeneous().normalized()).normalized());
+                X_flat.push_back(R_al_w * X_cams[c][i]);
+            }
+        }
+        num_data = p_flat.size();
+        sampler = std::make_unique<poselib::RandomSampler>(
+            num_data, sample_sz, opt.seed, opt.progressive_sampling, opt.max_prosac_iterations);
+        sample.resize(sample_sz);
+    }
+
+    void generate_models(std::vector<poselib::CameraPose> *models)
+    {
+        models->clear();
+        if (num_data < 2) return;
+        sampler->generate_sample(&sample);
+        std::vector<Eigen::Vector3d> ps = {p_flat[sample[0]], p_flat[sample[1]]};
+        std::vector<Eigen::Vector3d> ds = {d_flat[sample[0]], d_flat[sample[1]]};
+        std::vector<Eigen::Vector3d> Xs = {X_flat[sample[0]], X_flat[sample[1]]};
+        poselib::CameraPoseVector aligned;
+        poselib::ugp2p(ps, ds, Xs, &aligned);
+        for (const auto &ap : aligned)
+        {
+            const Eigen::Matrix3d R_rw = R_al_rig.transpose() * ap.R() * R_al_w;
+            const Eigen::Vector3d t_rw = R_al_rig.transpose() * ap.t;
+            if (!R_rw.allFinite() || !t_rw.allFinite()) continue;
+            poselib::CameraPose p;
+            p.q = poselib::rotmat_to_quat(R_rw);
+            p.t = t_rw;
+            models->push_back(p);
+        }
+    }
+
+    double score_model(const poselib::CameraPose &rig_pose, size_t *inlier_count) const
+    {
+        double score = 0.0;
+        size_t total_inl = 0;
+        const double sq_thr = opt.max_reproj_error * opt.max_reproj_error;
+        for (size_t c = 0; c < x_cams.size(); ++c)
+        {
+            poselib::CameraPose cp;
+            cp.q = poselib::rotmat_to_quat(cam_ext[c].R() * rig_pose.R());
+            cp.t = cam_ext[c].R() * rig_pose.t + cam_ext[c].t;
+            size_t inl = 0;
+            score += poselib::compute_msac_score(cp, x_cams[c], X_cams[c], sq_thr, &inl);
+            total_inl += inl;
+        }
+        *inlier_count = total_inl;
+        return score;
+    }
+
+    void refine_model(poselib::CameraPose *rig_pose) const
+    {
+        poselib::BundleOptions bopt;
+        bopt.loss_type = poselib::BundleOptions::TRUNCATED_LE_ZACH;
+        bopt.loss_scale = opt.max_reproj_error;
+        bopt.max_iterations = 20;
+        poselib::generalized_bundle_adjust(x_cams, X_cams, cam_ext, rig_pose, bopt);
+    }
+
+    const size_t sample_sz = 2;
+    size_t num_data = 0;
+
+ private:
+    const poselib::RansacOptions &opt;
+    const std::vector<std::vector<poselib::Point2D>> &x_cams;
+    const std::vector<std::vector<poselib::Point3D>> &X_cams;
+    const std::vector<poselib::CameraPose> &cam_ext;
+    Eigen::Matrix3d R_al_rig, R_al_w;
+    std::vector<Eigen::Vector3d> p_flat, d_flat, X_flat;
+    std::unique_ptr<poselib::RandomSampler> sampler;
+    std::vector<size_t> sample;
+};
+
+// Monocular upright 2-pt LO-RANSAC (up2p) fallback when stereo observations are sparse.
+class UprightMonoPnPEstimator {
+ public:
+    UprightMonoPnPEstimator(const poselib::RansacOptions &opt,
+                            const std::vector<poselib::Point2D> &x,
+                            const std::vector<poselib::Point3D> &X,
+                            const Eigen::Vector3d &g_cam,
+                            const Eigen::Vector3d &g_world)
+        : num_data(x.size()),
+          opt(opt),
+          x(x),
+          X(X),
+          g_cam(g_cam.normalized()),
+          g_world(g_world.normalized()),
+          sampler(num_data, sample_sz, opt.seed, opt.progressive_sampling, opt.max_prosac_iterations)
+    {
+        sample.resize(sample_sz);
+    }
+
+    void generate_models(std::vector<poselib::CameraPose> *models)
+    {
+        models->clear();
+        if (num_data < 2) return;
+        sampler.generate_sample(&sample);
+        std::vector<Eigen::Vector3d> xs = {
+            x[sample[0]].homogeneous().normalized(),
+            x[sample[1]].homogeneous().normalized()};
+        std::vector<Eigen::Vector3d> Xs = {X[sample[0]], X[sample[1]]};
+        poselib::up2p(xs, Xs, g_cam, g_world, models);
+    }
+
+    double score_model(const poselib::CameraPose &pose, size_t *inlier_count) const
+    {
+        return poselib::compute_msac_score(pose, x, X, opt.max_reproj_error * opt.max_reproj_error, inlier_count);
+    }
+
+    void refine_model(poselib::CameraPose *pose) const
+    {
+        poselib::BundleOptions bopt;
+        bopt.loss_type = poselib::BundleOptions::TRUNCATED_LE_ZACH;
+        bopt.loss_scale = opt.max_reproj_error;
+        bopt.max_iterations = 20;
+        poselib::bundle_adjust(x, X, pose, bopt);
+    }
+
+    const size_t sample_sz = 2;
+    const size_t num_data;
+
+ private:
+    const poselib::RansacOptions &opt;
+    const std::vector<poselib::Point2D> &x;
+    const std::vector<poselib::Point3D> &X;
+    Eigen::Vector3d g_cam, g_world;
+    poselib::RandomSampler sampler;
+    std::vector<size_t> sample;
+};
+#endif
+
+} // namespace
 
 int FeaturePerId::endFrame()
 {
@@ -256,7 +522,8 @@ void FeatureManager::triangulatePoint(Eigen::Matrix<double, 3, 4> &Pose0, Eigen:
 
 
 bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P, 
-                                      vector<cv::Point2f> &pts2D, vector<cv::Point3f> &pts3D)
+                                      vector<cv::Point2f> &pts2D, vector<cv::Point3f> &pts3D,
+                                      const vector<Eigen::Vector3d> *ptsCov)
 {
     Eigen::Matrix3d R_initial;
     Eigen::Vector3d P_initial;
@@ -269,7 +536,8 @@ bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P,
     {
         return false;
     }
-    const double reprojThresh = 4.0 / std::max(150.0, FOCAL_LENGTH);
+    const double focal_px = std::max(150.0, FOCAL_LENGTH);
+    const double reprojThresh = 4.0 / focal_px;
     std::vector<poselib::Point3D> pObj;
     std::vector<poselib::Point2D> pImg;
     pObj.reserve(pts3D.size());
@@ -285,6 +553,7 @@ bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P,
     ransacOpt.min_iterations = 30;
     ransacOpt.success_prob = 0.99;
     ransacOpt.max_reproj_error = reprojThresh;
+    ransacOpt.progressive_sampling = true;
     ransacOpt.score_initial_model = true;
     ransacOpt.seed = 42;
 
@@ -315,8 +584,127 @@ bool FeatureManager::solvePoseByPnP(Eigen::Matrix3d &R, Eigen::Vector3d &P,
         poselib::bundle_adjust(inlier2D, inlier3D, &pose, bundleOpt);
     }
 
-    const Eigen::Matrix3d R_pnp = pose.R();
-    const Eigen::Vector3d T_pnp = pose.t;
+    Eigen::Matrix3d R_pnp = pose.R();
+    Eigen::Vector3d T_pnp = pose.t;
+
+    // Anisotropic RaCo 2x2 covariance-whitened 6-DoF SE(3) Huber LM refinement (~0.04 ms):
+    // upgrades PoseLib's isotropic PnP pose to full directional covariance weighting.
+    if (ptsCov != nullptr && ptsCov->size() == pts2D.size() && R_pnp.allFinite() && T_pnp.allFinite())
+    {
+        struct AnisoPnpObs {
+            Eigen::Vector3d pw;
+            Eigen::Vector2d uv;
+            Eigen::Matrix2d W;
+        };
+        std::vector<AnisoPnpObs> obs;
+        obs.reserve(pts2D.size());
+        bool any_cov = false;
+        const double hard_cap = 2.0 * reprojThresh;
+        for (size_t k = 0; k < pts2D.size(); ++k)
+        {
+            const Eigen::Vector3d pw(pts3D[k].x, pts3D[k].y, pts3D[k].z);
+            const Eigen::Vector3d qc = R_pnp * pw + T_pnp;
+            if (!qc.allFinite() || qc.z() <= 0.02) continue;
+            const Eigen::Vector2d uv(pts2D[k].x, pts2D[k].y);
+            const Eigen::Vector2d res = qc.head<2>() / qc.z() - uv;
+            const double eu = res.norm();
+            if (!std::isfinite(eu) || eu > hard_cap) continue;
+            const Eigen::Vector3d &cv = (*ptsCov)[k];
+            const bool hc = (cv.x() > 0.0 && cv.z() > 0.0);
+            if (hc) any_cov = true;
+            const Eigen::Matrix2d W = hc
+                ? computeUnitSqrtInfo(cv.x(), cv.y(), cv.z(), 0.60, 0.70, 5.0, 1.50)
+                : Eigen::Matrix2d::Identity();
+            if ((W * res).norm() <= reprojThresh || (inliers[k] && eu <= reprojThresh))
+            {
+                obs.push_back(AnisoPnpObs{pw, uv, W});
+            }
+        }
+        if (any_cov && obs.size() >= 6)
+        {
+            const double huber_d = 2.0 / focal_px;
+            auto evalCost = [&](const Eigen::Matrix3d &Rm, const Eigen::Vector3d &tm) -> double {
+                double c = 0.0;
+                for (const auto &o : obs)
+                {
+                    const Eigen::Vector3d q = Rm * o.pw + tm;
+                    if (q.z() <= 0.02) return 1e30;
+                    const Eigen::Vector2d r = o.W * (q.head<2>() / q.z() - o.uv);
+                    const double n = r.norm();
+                    if (!std::isfinite(n)) return 1e30;
+                    c += (n <= huber_d) ? (0.5 * n * n) : (huber_d * (n - 0.5 * huber_d));
+                }
+                return c;
+            };
+            Eigen::Matrix3d R_lm = R_pnp;
+            Eigen::Vector3d T_lm = T_pnp;
+            double cur_cost = evalCost(R_lm, T_lm);
+            double lambda = 1e-3;
+            for (int iter = 0; iter < 6; ++iter)
+            {
+                Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+                for (const auto &o : obs)
+                {
+                    const Eigen::Vector3d rp = R_lm * o.pw;
+                    const Eigen::Vector3d q = rp + T_lm;
+                    if (q.z() <= 0.02) continue;
+                    const double iz = 1.0 / q.z();
+                    const double iz2 = iz * iz;
+                    const Eigen::Vector2d r = o.W * (Eigen::Vector2d(q.x() * iz, q.y() * iz) - o.uv);
+                    const double rn = r.norm();
+                    const double hw = (rn > huber_d) ? (huber_d / rn) : 1.0;
+
+                    Eigen::Matrix<double, 2, 3> Jp;
+                    Jp << iz, 0.0, -q.x() * iz2,
+                          0.0, iz, -q.y() * iz2;
+                    const Eigen::Matrix<double, 2, 3> WJp = o.W * Jp;
+                    // Left-decoupled update R' = exp([dphi]_x) R, t' = t + dt => dq = dt - [R*pw]_x dphi
+                    Eigen::Matrix3d neg_skew;
+                    neg_skew << 0.0, rp.z(), -rp.y(),
+                                -rp.z(), 0.0, rp.x(),
+                                rp.y(), -rp.x(), 0.0;
+                    Eigen::Matrix<double, 2, 6> J;
+                    J.leftCols<3>() = WJp;
+                    J.rightCols<3>() = WJp * neg_skew;
+                    H.noalias() += hw * (J.transpose() * J);
+                    g.noalias() += hw * (J.transpose() * r);
+                }
+                Eigen::Matrix<double, 6, 6> Hd = H;
+                for (int d = 0; d < 6; ++d) Hd(d, d) += lambda * std::max(1.0, H(d, d));
+                Eigen::LDLT<Eigen::Matrix<double, 6, 6>> ldlt(Hd);
+                if (ldlt.info() != Eigen::Success)
+                {
+                    lambda *= 10.0;
+                    continue;
+                }
+                const Eigen::Matrix<double, 6, 1> dx = ldlt.solve(-g);
+                if (!dx.allFinite()) break;
+                const Eigen::Matrix3d R_try = expSO3Local(dx.tail<3>()) * R_lm;
+                const Eigen::Vector3d T_try = T_lm + dx.head<3>();
+                const double try_cost = evalCost(R_try, T_try);
+                if (try_cost < cur_cost)
+                {
+                    R_lm = R_try;
+                    T_lm = T_try;
+                    cur_cost = try_cost;
+                    lambda = std::max(1e-6, lambda * 0.3);
+                    if (dx.norm() < 1e-5) break;
+                }
+                else
+                {
+                    lambda = std::min(1e4, lambda * 10.0);
+                }
+            }
+            const Eigen::Matrix3d R_cand = R_lm.transpose();
+            const Eigen::Vector3d P_cand = R_cand * (-T_lm);
+            if (R_cand.allFinite() && P_cand.allFinite() && (P_cand - P).norm() <= 1.5)
+            {
+                R_pnp = R_lm;
+                T_pnp = T_lm;
+            }
+        }
+    }
 
     // cam_T_w ---> w_T_cam
     Eigen::Matrix3d R_out = R_pnp.transpose();
@@ -338,6 +726,12 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
     {
         vector<cv::Point2f> pts2D;
         vector<cv::Point3f> pts3D;
+        vector<Eigen::Vector3d> ptsCov;
+#if defined(__ANDROID__) || defined(SUPERVINS_USE_POSELIB_FULL)
+        std::vector<poselib::Point2D> x_uw, x_wide;
+        std::vector<poselib::Point3D> X_uw, X_wide;
+        std::vector<Eigen::Vector3d> cov_uw, cov_wide;
+#endif
         for (auto &it_per_id : feature)
         {
             if (it_per_id.estimated_depth > 0)
@@ -347,21 +741,298 @@ void FeatureManager::initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs
                 {
                     Vector3d ptsInCam = ric[0] * (it_per_id.feature_per_frame[0].point * it_per_id.estimated_depth) + tic[0];
                     Vector3d ptsInWorld = Rs[it_per_id.start_frame] * ptsInCam + Ps[it_per_id.start_frame];
+                    if (!ptsInWorld.allFinite()) continue;
 
+                    const auto &fk = it_per_id.feature_per_frame[index];
                     cv::Point3f point3d(ptsInWorld.x(), ptsInWorld.y(), ptsInWorld.z());
-                    cv::Point2f point2d(it_per_id.feature_per_frame[index].point.x(), it_per_id.feature_per_frame[index].point.y());
+                    cv::Point2f point2d(fk.point.x(), fk.point.y());
                     pts3D.push_back(point3d);
                     pts2D.push_back(point2d); 
+                    const Eigen::Vector3d c0 = fk.has_cov
+                        ? Eigen::Vector3d(fk.cov_xx, fk.cov_xy, fk.cov_yy)
+                        : Eigen::Vector3d::Zero();
+                    ptsCov.push_back(c0);
+#if defined(__ANDROID__) || defined(SUPERVINS_USE_POSELIB_FULL)
+                    x_uw.emplace_back(fk.point.x(), fk.point.y());
+                    X_uw.push_back(ptsInWorld);
+                    cov_uw.push_back(c0);
+                    if (STEREO && NUM_OF_CAM >= 2 && fk.is_stereo && fk.pointRight.allFinite() &&
+                        std::fabs(fk.pointRight.z()) > 1e-6)
+                    {
+                        x_wide.emplace_back(fk.pointRight.x() / fk.pointRight.z(),
+                                            fk.pointRight.y() / fk.pointRight.z());
+                        X_wide.push_back(ptsInWorld);
+                        cov_wide.push_back(fk.has_cov_right
+                            ? Eigen::Vector3d(fk.covRight_xx, fk.covRight_xy, fk.covRight_yy)
+                            : Eigen::Vector3d::Zero());
+                    }
+#endif
                 }
             }
         }
+
+#if defined(__ANDROID__) || defined(SUPERVINS_USE_POSELIB_FULL)
+        const double focal_px = std::max(150.0, FOCAL_LENGTH);
+        const double reprojThresh = 4.0 / focal_px;
+        const bool have_gravity = (USE_IMU != 0 && G.allFinite() && G.norm() > 1.0 &&
+                                   Rs[frameCnt].allFinite() && Rs[frameCnt - 1].allFinite());
+
+        // Phase 2C primary: Generalized upright 2-pt LO-RANSAC (ugp2p) fusing BOTH UW (cam0) and
+        // Wide (cam1) observations with IMU gravity + calibrated generalized_bundle_adjust + RaCo LM.
+        if (have_gravity && STEREO && NUM_OF_CAM >= 2 &&
+            x_uw.size() >= 3 && x_wide.size() >= 2 && (x_uw.size() + x_wide.size()) >= 6)
+        {
+            const Eigen::Vector3d g_world = G.normalized();
+            const Eigen::Matrix3d R_imu_prior = Rs[frameCnt];
+            const Eigen::Vector3d P_imu_prior = Ps[frameCnt - 1];
+            const Eigen::Vector3d g_rig = (R_imu_prior.transpose() * g_world).normalized();
+
+            std::vector<std::vector<poselib::Point2D>> x_cams = {x_uw, x_wide};
+            std::vector<std::vector<poselib::Point3D>> X_cams = {X_uw, X_wide};
+            std::vector<poselib::CameraPose> cam_ext(2);
+            for (int c = 0; c < 2; ++c)
+            {
+                const Eigen::Matrix3d R_ci = ric[c].transpose();
+                cam_ext[c].q = poselib::rotmat_to_quat(R_ci);
+                cam_ext[c].t = -R_ci * tic[c];
+            }
+
+            poselib::RansacOptions rOpt;
+            rOpt.max_iterations = 250;
+            rOpt.min_iterations = 25;
+            rOpt.success_prob = 0.99;
+            rOpt.max_reproj_error = reprojThresh;
+            rOpt.progressive_sampling = true;
+            rOpt.score_initial_model = true;
+            rOpt.seed = 42;
+
+            poselib::CameraPose rig_pose;
+            rig_pose.q = poselib::rotmat_to_quat(R_imu_prior.transpose());
+            rig_pose.t = -R_imu_prior.transpose() * P_imu_prior;
+
+            UprightStereoPnPEstimator est(rOpt, x_cams, X_cams, cam_ext, g_rig, g_world);
+            const poselib::RansacStats stats = poselib::ransac(est, rOpt, &rig_pose);
+            if (stats.num_inliers >= 6 && rig_pose.R().allFinite() && rig_pose.t.allFinite())
+            {
+                // Final 6-DoF calibrated stereo bundle adjustment on all stereo inliers.
+                std::vector<std::vector<poselib::Point2D>> inl_x(2);
+                std::vector<std::vector<poselib::Point3D>> inl_X(2);
+                const double sq_thr = reprojThresh * reprojThresh;
+                size_t inl_total = 0;
+                for (int c = 0; c < 2; ++c)
+                {
+                    poselib::CameraPose cp;
+                    cp.q = poselib::rotmat_to_quat(cam_ext[c].R() * rig_pose.R());
+                    cp.t = cam_ext[c].R() * rig_pose.t + cam_ext[c].t;
+                    std::vector<char> m;
+                    poselib::get_inliers(cp, x_cams[c], X_cams[c], sq_thr, &m);
+                    for (size_t k = 0; k < m.size(); ++k)
+                    {
+                        if (m[k])
+                        {
+                            inl_x[c].push_back(x_cams[c][k]);
+                            inl_X[c].push_back(X_cams[c][k]);
+                            ++inl_total;
+                        }
+                    }
+                }
+                if (inl_total >= 6)
+                {
+                    poselib::BundleOptions bOpt;
+                    bOpt.loss_type = poselib::BundleOptions::CAUCHY;
+                    bOpt.loss_scale = reprojThresh;
+                    bOpt.max_iterations = 20;
+                    poselib::generalized_bundle_adjust(inl_x, inl_X, cam_ext, &rig_pose, bOpt);
+
+                    // Anisotropic RaCo covariance-whitened 6-DoF stereo SE(3) Huber LM polish (~0.04 ms).
+                    struct StereoObs {
+                        int cam;
+                        Eigen::Vector3d pw;
+                        Eigen::Vector2d uv;
+                        Eigen::Matrix2d W;
+                    };
+                    std::vector<StereoObs> sobs;
+                    sobs.reserve(x_uw.size() + x_wide.size());
+                    const double hard_cap = 2.0 * reprojThresh;
+                    constexpr double kStereoVsMonoRatio = 1.50 / 1.80;
+                    const Eigen::Matrix3d R_rw0 = rig_pose.R();
+                    const Eigen::Vector3d t_rw0 = rig_pose.t;
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const Eigen::Matrix3d R_ci = cam_ext[c].R();
+                        const Eigen::Vector3d t_ci = cam_ext[c].t;
+                        const auto &covs = (c == 0) ? cov_uw : cov_wide;
+                        for (size_t k = 0; k < x_cams[c].size(); ++k)
+                        {
+                            const Eigen::Vector3d q = R_ci * (R_rw0 * X_cams[c][k] + t_rw0) + t_ci;
+                            if (!q.allFinite() || q.z() <= 0.02) continue;
+                            const Eigen::Vector2d res = q.head<2>() / q.z() - x_cams[c][k];
+                            const double eu = res.norm();
+                            if (!std::isfinite(eu) || eu > hard_cap) continue;
+                            const bool hc = (covs[k].x() > 0.0 && covs[k].z() > 0.0);
+                            Eigen::Matrix2d W;
+                            if (c == 0)
+                            {
+                                W = hc ? computeUnitSqrtInfo(covs[k].x(), covs[k].y(), covs[k].z(), 0.60, 0.70, 5.0, 1.50)
+                                       : Eigen::Matrix2d::Identity();
+                            }
+                            else
+                            {
+                                W = hc ? Eigen::Matrix2d(computeUnitSqrtInfo(covs[k].x(), covs[k].y(), covs[k].z(), 0.95, 1.05, 6.0, 1.80) * kStereoVsMonoRatio)
+                                       : Eigen::Matrix2d(Eigen::Matrix2d::Identity() * kStereoVsMonoRatio);
+                            }
+                            if ((W * res).norm() <= reprojThresh || eu <= reprojThresh)
+                            {
+                                sobs.push_back(StereoObs{c, X_cams[c][k], x_cams[c][k], W});
+                            }
+                        }
+                    }
+                    Eigen::Matrix3d R_lm = R_rw0;
+                    Eigen::Vector3d t_lm = t_rw0;
+                    if (sobs.size() >= 6)
+                    {
+                        const double huber_d = 2.0 / focal_px;
+                        const Eigen::Matrix3d R_ci_arr[2] = {cam_ext[0].R(), cam_ext[1].R()};
+                        const Eigen::Vector3d t_ci_arr[2] = {cam_ext[0].t, cam_ext[1].t};
+                        auto evalCost = [&](const Eigen::Matrix3d &Rm, const Eigen::Vector3d &tm) -> double {
+                            double cost = 0.0;
+                            for (const auto &o : sobs)
+                            {
+                                const Eigen::Vector3d q = R_ci_arr[o.cam] * (Rm * o.pw + tm) + t_ci_arr[o.cam];
+                                if (q.z() <= 0.02) return 1e30;
+                                const Eigen::Vector2d r = o.W * (q.head<2>() / q.z() - o.uv);
+                                const double n = r.norm();
+                                if (!std::isfinite(n)) return 1e30;
+                                cost += (n <= huber_d) ? (0.5 * n * n) : (huber_d * (n - 0.5 * huber_d));
+                            }
+                            return cost;
+                        };
+                        double cur_cost = evalCost(R_lm, t_lm);
+                        double lambda = 1e-3;
+                        for (int iter = 0; iter < 6; ++iter)
+                        {
+                            Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                            Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+                            for (const auto &o : sobs)
+                            {
+                                const Eigen::Vector3d rp = R_lm * o.pw;
+                                const Eigen::Vector3d pr = rp + t_lm;
+                                const Eigen::Vector3d q = R_ci_arr[o.cam] * pr + t_ci_arr[o.cam];
+                                if (q.z() <= 0.02) continue;
+                                const double iz = 1.0 / q.z();
+                                const double iz2 = iz * iz;
+                                const Eigen::Vector2d r = o.W * (Eigen::Vector2d(q.x() * iz, q.y() * iz) - o.uv);
+                                const double rn = r.norm();
+                                const double hw = (rn > huber_d) ? (huber_d / rn) : 1.0;
+                                Eigen::Matrix<double, 2, 3> Jp;
+                                Jp << iz, 0.0, -q.x() * iz2,
+                                      0.0, iz, -q.y() * iz2;
+                                const Eigen::Matrix<double, 2, 3> WJpR = (o.W * Jp) * R_ci_arr[o.cam];
+                                Eigen::Matrix3d neg_skew;
+                                neg_skew << 0.0, rp.z(), -rp.y(),
+                                            -rp.z(), 0.0, rp.x(),
+                                            rp.y(), -rp.x(), 0.0;
+                                Eigen::Matrix<double, 2, 6> J;
+                                J.leftCols<3>() = WJpR;
+                                J.rightCols<3>() = WJpR * neg_skew;
+                                H.noalias() += hw * (J.transpose() * J);
+                                g.noalias() += hw * (J.transpose() * r);
+                            }
+                            Eigen::Matrix<double, 6, 6> Hd = H;
+                            for (int d = 0; d < 6; ++d) Hd(d, d) += lambda * std::max(1.0, H(d, d));
+                            Eigen::LDLT<Eigen::Matrix<double, 6, 6>> ldlt(Hd);
+                            if (ldlt.info() != Eigen::Success) { lambda *= 10.0; continue; }
+                            const Eigen::Matrix<double, 6, 1> dx = ldlt.solve(-g);
+                            if (!dx.allFinite()) break;
+                            const Eigen::Matrix3d R_try = expSO3Local(dx.tail<3>()) * R_lm;
+                            const Eigen::Vector3d t_try = t_lm + dx.head<3>();
+                            const double try_cost = evalCost(R_try, t_try);
+                            if (try_cost < cur_cost)
+                            {
+                                R_lm = R_try;
+                                t_lm = t_try;
+                                cur_cost = try_cost;
+                                lambda = std::max(1e-6, lambda * 0.3);
+                                if (dx.norm() < 1e-5) break;
+                            }
+                            else
+                            {
+                                lambda = std::min(1e4, lambda * 10.0);
+                            }
+                        }
+                    }
+                    const Eigen::Matrix3d R_out = R_lm.transpose();
+                    const Eigen::Vector3d P_out = R_out * (-t_lm);
+                    if (R_out.allFinite() && P_out.allFinite() && (P_out - P_imu_prior).norm() <= 1.5)
+                    {
+                        Rs[frameCnt] = R_out;
+                        Ps[frameCnt] = P_out;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Fallback 1: Monocular upright 2-pt LO-RANSAC (up2p) when gravity is valid but stereo is sparse.
+        if (have_gravity && x_uw.size() >= 6)
+        {
+            const Eigen::Vector3d g_world = G.normalized();
+            const Eigen::Matrix3d RCam_prior = Rs[frameCnt] * ric[0];
+            const Eigen::Vector3d PCam_prior = Rs[frameCnt - 1] * tic[0] + Ps[frameCnt - 1];
+            const Eigen::Vector3d g_cam = (RCam_prior.transpose() * g_world).normalized();
+
+            poselib::RansacOptions rOpt;
+            rOpt.max_iterations = 250;
+            rOpt.min_iterations = 25;
+            rOpt.success_prob = 0.99;
+            rOpt.max_reproj_error = reprojThresh;
+            rOpt.progressive_sampling = true;
+            rOpt.score_initial_model = true;
+            rOpt.seed = 42;
+
+            poselib::CameraPose cam_pose;
+            cam_pose.q = poselib::rotmat_to_quat(RCam_prior.transpose());
+            cam_pose.t = -RCam_prior.transpose() * PCam_prior;
+
+            UprightMonoPnPEstimator est_mono(rOpt, x_uw, X_uw, g_cam, g_world);
+            const poselib::RansacStats stats = poselib::ransac(est_mono, rOpt, &cam_pose);
+            if (stats.num_inliers >= 6 && cam_pose.R().allFinite() && cam_pose.t.allFinite())
+            {
+                std::vector<char> m;
+                poselib::get_inliers(cam_pose, x_uw, X_uw, reprojThresh * reprojThresh, &m);
+                std::vector<poselib::Point2D> inl2;
+                std::vector<poselib::Point3D> inl3;
+                for (size_t k = 0; k < m.size(); ++k)
+                {
+                    if (m[k]) { inl2.push_back(x_uw[k]); inl3.push_back(X_uw[k]); }
+                }
+                if (inl2.size() >= 6)
+                {
+                    poselib::BundleOptions bOpt;
+                    bOpt.loss_type = poselib::BundleOptions::CAUCHY;
+                    bOpt.loss_scale = reprojThresh;
+                    poselib::bundle_adjust(inl2, inl3, &cam_pose, bOpt);
+                    const Eigen::Matrix3d RCam_out = cam_pose.R().transpose();
+                    const Eigen::Vector3d PCam_out = RCam_out * (-cam_pose.t);
+                    if (RCam_out.allFinite() && PCam_out.allFinite() && (PCam_out - PCam_prior).norm() <= 1.5)
+                    {
+                        Rs[frameCnt] = RCam_out * ric[0].transpose();
+                        Ps[frameCnt] = -RCam_out * ric[0].transpose() * tic[0] + PCam_out;
+                        return;
+                    }
+                }
+            }
+        }
+#endif
+
         Eigen::Matrix3d RCam;
         Eigen::Vector3d PCam;
+        // Fallback 2: Full 6-DoF PoseLib P3P + RaCo anisotropic LM (`solvePoseByPnP`).
         // trans to w_T_cam
         RCam = Rs[frameCnt - 1] * ric[0];
         PCam = Rs[frameCnt - 1] * tic[0] + Ps[frameCnt - 1];
 
-        if(solvePoseByPnP(RCam, PCam, pts2D, pts3D))
+        if(solvePoseByPnP(RCam, PCam, pts2D, pts3D, &ptsCov))
         {
             // trans to w_T_imu
             Rs[frameCnt] = RCam * ric[0].transpose(); 
@@ -413,13 +1084,14 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
 
                 Eigen::Matrix<double, 3, 4> view_P[kMaxViews];
                 Eigen::Vector2d view_xy[kMaxViews];
+                Eigen::Matrix2d view_W[kMaxViews];
                 int stereo_ks[kMaxWin];
                 int n_views = 0;
                 int n_stereo = 0;
                 const bool apply_rs = (n_obs > 1 && ROLLING_SHUTTER && std::isfinite(td));
 
                 // Collect ALL valid left (cam0) and right (cam1) observations across the window
-                // expressed in the host cam0 coordinate frame for well-conditioned multi-view DLT/SVD.
+                // expressed in the host cam0 coordinate frame for anisotropic RaCo-weighted multi-view DLT/SVD.
                 for (int k = 0; k < n_obs; ++k)
                 {
                     const int imu_j = imu_host + k;
@@ -450,6 +1122,9 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                         }
                         view_P[n_views] = P0;
                         view_xy[n_views] = Eigen::Vector2d(pt_l.x() / pt_l.z(), pt_l.y() / pt_l.z());
+                        view_W[n_views] = fk.has_cov
+                            ? computeUnitSqrtInfo(fk.cov_xx, fk.cov_xy, fk.cov_yy, 0.60, 0.70, 5.0, 1.50)
+                            : Eigen::Matrix2d::Identity();
                         ++n_views;
                     }
 
@@ -471,6 +1146,10 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                             P1.rightCols<1>() = R_cw1[imu_j] * (t_wc0[imu_host] - t_wc1[imu_j]);
                             view_P[n_views] = P1;
                             view_xy[n_views] = Eigen::Vector2d(pt_r.x() / pt_r.z(), pt_r.y() / pt_r.z());
+                            constexpr double kStereoVsMonoRatio = 1.50 / 1.80;
+                            view_W[n_views] = fk.has_cov_right
+                                ? Eigen::Matrix2d(computeUnitSqrtInfo(fk.covRight_xx, fk.covRight_xy, fk.covRight_yy, 0.95, 1.05, 6.0, 1.80) * kStereoVsMonoRatio)
+                                : Eigen::Matrix2d(Eigen::Matrix2d::Identity() * kStereoVsMonoRatio);
                             ++n_views;
                         }
                     }
@@ -479,15 +1158,17 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                 const double focal_px = std::max(150.0, FOCAL_LENGTH);
                 constexpr double kMaxTriangReprojPx = 12.0;
 
-                // 1) Multi-view stereo+mono DLT/SVD triangulation across all window cameras.
+                // 1) Anisotropic RaCo-weighted multi-view stereo+mono DLT/SVD triangulation.
                 if (n_views >= 2)
                 {
                     MultiSvdMat svd_A(2 * n_views, 4);
                     for (int vi = 0; vi < n_views; ++vi)
                     {
                         const Eigen::Vector3d f = Eigen::Vector3d(view_xy[vi].x(), view_xy[vi].y(), 1.0).normalized();
-                        svd_A.row(2 * vi + 0) = f[0] * view_P[vi].row(2) - f[2] * view_P[vi].row(0);
-                        svd_A.row(2 * vi + 1) = f[1] * view_P[vi].row(2) - f[2] * view_P[vi].row(1);
+                        Eigen::Matrix<double, 2, 4> rows;
+                        rows.row(0) = f[0] * view_P[vi].row(2) - f[2] * view_P[vi].row(0);
+                        rows.row(1) = f[1] * view_P[vi].row(2) - f[2] * view_P[vi].row(1);
+                        svd_A.block<2, 4>(2 * vi, 0) = view_W[vi] * rows;
                     }
                     const Eigen::Vector4d svd_v =
                         Eigen::JacobiSVD<MultiSvdMat>(svd_A, Eigen::ComputeFullV).matrixV().rightCols<1>();
@@ -507,15 +1188,17 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                                     views_ok = false;
                                     break;
                                 }
-                                const double e_px = std::hypot(
+                                const Eigen::Vector2d raw_res(
                                     pc.x() / pc.z() - view_xy[vi].x(),
-                                    pc.y() / pc.z() - view_xy[vi].y()) * focal_px;
-                                if (!std::isfinite(e_px))
+                                    pc.y() / pc.z() - view_xy[vi].y());
+                                const double eu_px = raw_res.norm() * focal_px;
+                                const double e_aniso_px = (view_W[vi] * raw_res).norm() * focal_px;
+                                if (!std::isfinite(eu_px) || !std::isfinite(e_aniso_px) || eu_px > 20.0)
                                 {
                                     views_ok = false;
                                     break;
                                 }
-                                err_sq_sum += e_px * e_px;
+                                err_sq_sum += e_aniso_px * e_aniso_px;
                             }
                             if (views_ok)
                             {
@@ -530,8 +1213,7 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                     }
                 }
 
-                // 2) Fallback: best single-stereo pair across the window (guards against an
-                //    unrefined intermediate pose or single outlier view during initialization).
+                // 2) Fallback: best single-stereo pair across the window (anisotropic-weighted DLT + RMS).
                 double best_depth = -1.0;
                 double best_pair_rms = 1e9;
                 for (int si = 0; si < n_stereo; ++si)
@@ -549,10 +1231,18 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                     rightPose.leftCols<3>() = R_cw1[imu_s];
                     rightPose.rightCols<1>() = t_cw1[imu_s];
 
-                    Eigen::Vector2d point0 = it_per_id.feature_per_frame[k].point.head(2);
-                    Eigen::Vector2d point1 = it_per_id.feature_per_frame[k].pointRight.head(2);
+                    const FeaturePerFrame &fs = it_per_id.feature_per_frame[k];
+                    Eigen::Vector2d point0 = fs.point.head(2);
+                    Eigen::Vector2d point1 = fs.pointRight.head(2);
+                    const Eigen::Matrix2d W_l = fs.has_cov
+                        ? computeUnitSqrtInfo(fs.cov_xx, fs.cov_xy, fs.cov_yy, 0.60, 0.70, 5.0, 1.50)
+                        : Eigen::Matrix2d::Identity();
+                    constexpr double kStereoVsMonoRatio = 1.50 / 1.80;
+                    const Eigen::Matrix2d W_r = fs.has_cov_right
+                        ? Eigen::Matrix2d(computeUnitSqrtInfo(fs.covRight_xx, fs.covRight_xy, fs.covRight_yy, 0.95, 1.05, 6.0, 1.80) * kStereoVsMonoRatio)
+                        : Eigen::Matrix2d(Eigen::Matrix2d::Identity() * kStereoVsMonoRatio);
                     Eigen::Vector3d point3d;
-                    triangulatePoint(leftPose, rightPose, point0, point1, point3d);
+                    triangulatePointWeighted(leftPose, rightPose, point0, point1, W_l, W_r, point3d);
                     if (!point3d.allFinite())
                         continue;
 
@@ -566,8 +1256,12 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                     if (!std::isfinite(depth) || depth <= 0.08 || depth >= 20.0)
                         continue;
 
-                    const double e_l = std::hypot(p_l.x() / p_l.z() - point0.x(), p_l.y() / p_l.z() - point0.y()) * focal_px;
-                    const double e_r = std::hypot(p_r.x() / p_r.z() - point1.x(), p_r.y() / p_r.z() - point1.y()) * focal_px;
+                    const Eigen::Vector2d rl(p_l.x() / p_l.z() - point0.x(), p_l.y() / p_l.z() - point0.y());
+                    const Eigen::Vector2d rr(p_r.x() / p_r.z() - point1.x(), p_r.y() / p_r.z() - point1.y());
+                    if (rl.norm() * focal_px > 20.0 || rr.norm() * focal_px > 20.0)
+                        continue;
+                    const double e_l = (W_l * rl).norm() * focal_px;
+                    const double e_r = (W_r * rr).norm() * focal_px;
                     const double pair_rms = std::sqrt(0.5 * (e_l * e_l + e_r * e_r));
                     if (std::isfinite(pair_rms) && pair_rms < kMaxTriangReprojPx && pair_rms < best_pair_rms)
                     {
@@ -628,8 +1322,14 @@ void FeatureManager::triangulate(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vec
                 pt_rs.y() -= dt_rs * it_per_frame.velocity.y();
             }
             Eigen::Vector3d f = pt_rs.normalized();
-            svd_A.row(svd_idx++) = f[0] * P.row(2) - f[2] * P.row(0);
-            svd_A.row(svd_idx++) = f[1] * P.row(2) - f[2] * P.row(1);
+            Eigen::Matrix<double, 2, 4> rows;
+            rows.row(0) = f[0] * P.row(2) - f[2] * P.row(0);
+            rows.row(1) = f[1] * P.row(2) - f[2] * P.row(1);
+            const Eigen::Matrix2d W_k = it_per_frame.has_cov
+                ? computeUnitSqrtInfo(it_per_frame.cov_xx, it_per_frame.cov_xy, it_per_frame.cov_yy, 0.60, 0.70, 5.0, 1.50)
+                : Eigen::Matrix2d::Identity();
+            svd_A.block<2, 4>(svd_idx, 0) = W_k * rows;
+            svd_idx += 2;
         }
         ROS_ASSERT(svd_idx == svd_A.rows());
         Eigen::Vector4d svd_V = Eigen::JacobiSVD<SvdMat>(svd_A, Eigen::ComputeFullV).matrixV().rightCols<1>();

@@ -48,6 +48,7 @@ import kotlin.math.roundToInt
 import com.rawmechatronics.easyscanner.MainActivity.Act
 import com.rawmechatronics.easyscanner.MainActivity.AutoBoxStage
 import com.rawmechatronics.easyscanner.MainActivity.Companion.EXTRA_FOCUS_CURVE_CALIB
+import com.rawmechatronics.easyscanner.MainActivity.Companion.EXTRA_PDAF_FOCUS_CALIB
 import com.rawmechatronics.easyscanner.MainActivity.Companion.EXTRA_FULL_RIG_CALIB
 import com.rawmechatronics.easyscanner.MainActivity.Companion.FOCUS_CURVE_KALIBR_BAK
 import com.rawmechatronics.easyscanner.MainActivity.Companion.CALIB_SESSION_RESTORE_FILE
@@ -88,6 +89,7 @@ internal fun MainActivity.chooseBoardOrImport(kFocusDiopters: Float) {
     if (hasKFocus) labels += "Use calibrated K focus (${focusText(kFocusDiopters)})"
     labels += "Full Rig Calib (On-Phone: Cam + Stereo + IMU)"
     labels += "Calibrate 20–60 cm Focus Curve (3 stops)"
+    labels += "Calibrate PDAF Focus Distance (15 s)"
     labels += "Import Kalibr / Calibration values…"
     labels += getString(R.string.board_other)
     val extraStart = presets.size + (if (hasKFocus) 1 else 0)
@@ -103,7 +105,8 @@ internal fun MainActivity.chooseBoardOrImport(kFocusDiopters: Float) {
                 hasKFocus && i == presets.size -> lockFocus(kFocusDiopters)
                 i == extraStart -> promptStartFullRigCalibration()
                 i == extraStart + 1 -> promptStartFocusCurveCalibration()
-                i == extraStart + 2 -> {
+                i == extraStart + 2 -> promptStartPdafFocusCalibration()
+                i == extraStart + 3 -> {
                     stopVioAfterFinishedScan()
                     syncMinimapPreview()
                     startActivity(Intent(this, CalibrationActivity::class.java))
@@ -118,6 +121,175 @@ internal fun MainActivity.handleFocusCurveCalibIntent(intent: android.content.In
     if (intent?.getBooleanExtra(EXTRA_FOCUS_CURVE_CALIB, false) != true) return
     intent.removeExtra(EXTRA_FOCUS_CURVE_CALIB)
     main.postDelayed({ promptStartFocusCurveCalibration() }, 450L)
+}
+
+internal fun MainActivity.handlePdafFocusCalibIntent(intent: android.content.Intent?) {
+    if (intent?.getBooleanExtra(EXTRA_PDAF_FOCUS_CALIB, false) != true) return
+    intent.removeExtra(EXTRA_PDAF_FOCUS_CALIB)
+    main.postDelayed({ promptStartPdafFocusCalibration() }, 450L)
+}
+
+internal fun MainActivity.promptStartPdafFocusCalibration() {
+    if (pdafCalibActive) {
+        AlertDialog.Builder(this)
+            .setTitle("PDAF Focus Calibration Running")
+            .setMessage("Stop the active Dual-Pixel PDAF focus-distance calibration? Your existing saved focus curve will stay untouched.")
+            .setPositiveButton("Stop Calibration") { _, _ -> finishPdafFocusCalibration(completed = false) }
+            .setNegativeButton("Continue", null)
+            .show()
+        return
+    }
+    if (focusCurveActive || fullRigCalibActive) {
+        showToast("Finish or cancel the active calibration first", Toast.LENGTH_SHORT)
+        return
+    }
+    val curMap = processor.focusIntrinsicsModel.focusDistanceMap
+    val curNote = if (curMap != null) {
+        String.format(
+            Locale.US,
+            "\n\nCurrent PDAF focus map:\n  D_cmd = %.3f × (1/Z) %+.2f D\n  bias @30 cm: %+.2f D · MAD %.2f D (%d settled frames)",
+            curMap.gain, curMap.offsetD, curMap.biasAtDistanceM(0.30), curMap.madD, curMap.sampleCount,
+        )
+    } else {
+        "\n\nNot calibrated yet (Laser AF currently assumes raw 1/Z)."
+    }
+    AlertDialog.Builder(this)
+        .setTitle("Dual-Pixel PDAF Focus Calibration (15 s)")
+        .setMessage(
+            "Measures your phone's exact VCM lens focus scale vs true metric distance so Live Laser AF, " +
+                "3D Box AF, and Focus Sweep nail razor-sharp focus on every sweep.\n\n" +
+                "How to do it (takes ~15 seconds):\n" +
+                "• Point squarely at your flat ChArUco board with the board centered in the frame.\n" +
+                "• Slowly move to each mark (~20, 25, 31, 39, 49 cm) and pause ~1 s at each mark until it turns ✓.\n" +
+                "• Auto-saves after 5 marks (or tap Save after 3+). Your existing K(D) stops and Kalibr files stay intact." +
+                curNote,
+        )
+        .setPositiveButton("Start (15 s)") { _, _ -> startPdafFocusCalibration() }
+        .setNegativeButton("Cancel", null)
+        .show()
+}
+
+internal fun MainActivity.startPdafFocusCalibration() {
+    val st = settings ?: AppSettings.load(this)
+    pdafOrigFocusMode = st.focusMode
+    pdafOrigFocusDiopters = st.focusDiopters
+    pdafOrigManualFocus = st.manualFocus
+    pdafOrigWorkflow = st.calibWorkflow
+    persistCalibSessionRestoreSnapshot(st)
+    AppSettings.saveCalibWorkflow(this, AppSettings.CalibWorkflow.BOARD_GUIDED)
+    engineSkipBoard = false
+    processor.setSkipBoard(false)
+    pdafCalibrator.start()
+    camera.setPdafCalibrationActive(true, normCx = 0.5f, normCy = 0.5f)
+    wizard.open(Step.CALIBRATE, currentReadiness())
+    applySettingsLive()
+    renderWizard()
+    status("PDAF Focus Calibration: point squarely at ChArUco board and move slowly 20–55 cm")
+}
+
+internal fun MainActivity.finishPdafFocusCalibration(completed: Boolean, showDialog: Boolean = true) {
+    val wasActive = pdafCalibActive
+    if (!wasActive) return
+    val (solvedMap, failReason) = if (completed) pdafCalibrator.solve() else (null to "cancelled")
+    val zoneDiag = pdafCalibrator.formatZoneDiagnostics()
+    pdafCalibrator.stop()
+    camera.setPdafCalibrationActive(false)
+    AppSettings.saveCalibWorkflow(this, pdafOrigWorkflow)
+
+    var saved = false
+    if (completed && solvedMap != null) {
+        val updated = processor.focusIntrinsicsModel.withFocusDistanceMap(solvedMap)
+        saved = updated.saveToFile(File(filesDir, FocusIntrinsicsModel.FILE_NAME))
+        if (saved) {
+            Log.i(
+                TAG,
+                "Saved Dual-Pixel PDAF focus map: gain=%.4f offset=%+.3fD @30cm=%+.3fD mad=%.3fD n=%d bins=%d | %s".format(
+                    Locale.US, solvedMap.gain, solvedMap.offsetD, solvedMap.biasAtDistanceM(0.30),
+                    solvedMap.madD, solvedMap.sampleCount, solvedMap.binCount, zoneDiag,
+                ),
+            )
+        }
+    }
+    val activeModel = processor.reloadFocusIntrinsicsModel()
+    val restoreD = when {
+        pdafOrigManualFocus -> pdafOrigFocusDiopters
+        kFocusDiopters.isFinite() && kFocusDiopters > 0.1 -> kFocusDiopters.toFloat()
+        else -> null
+    }
+    applyFocusMode(pdafOrigFocusMode, lockDiopters = restoreD, notify = false)
+    clearCalibSessionRestoreSnapshot()
+    applySettingsLive()
+    renderWizard()
+    cachedCalibGradesKey = -1L
+
+    if (!showDialog || isFinishing || isDestroyed) return
+    val title = when {
+        saved -> "PDAF Focus Distance Saved!"
+        completed -> "PDAF Calibration Incomplete"
+        else -> "PDAF Calibration Cancelled"
+    }
+    val body = if (saved && solvedMap != null) {
+        val bias30 = solvedMap.biasAtDistanceM(0.30)
+        val cmd30 = solvedMap.commandDioptersForDistanceM(0.30)
+        val nominal30Cm = 100.0 / cmd30
+        val nearCm = 100.0 / solvedMap.dTrueMax
+        val farCm = 100.0 / solvedMap.dTrueMin
+        String.format(
+            Locale.US,
+            "Dual-Pixel PDAF measured your VCM lens focus curve:\n\n" +
+                "  D_cmd = %.3f × (1 / Z_true) %+.2f D\n" +
+                "  At 30.0 cm true: commands %.2f D (%+.2f D vs nominal %.1f cm)\n" +
+                "  Coverage: %.0f–%.0f cm (%d zones · %d settled frames)\n" +
+                "  Residual MAD: %.3f D (max zone err %.3f D)\n\n" +
+                "Now active across Live Laser AF, 3D Box AF, and Focus Sweep.\n\n%s",
+            solvedMap.gain, solvedMap.offsetD,
+            cmd30, bias30, nominal30Cm,
+            nearCm, farCm, solvedMap.binCount, solvedMap.sampleCount,
+            solvedMap.madD, solvedMap.maxErrD,
+            activeModel.summaryText(),
+        )
+    } else if (completed) {
+        "Could not fit PDAF focus map: ${failReason.ifBlank { "insufficient settled samples" }}\n\n" +
+            "Your previous calibration was kept untouched."
+    } else {
+        "Dual-Pixel PDAF calibration cancelled. Your previous calibration was kept untouched."
+    }
+    AlertDialog.Builder(this)
+        .setTitle(title)
+        .setMessage(body)
+        .setPositiveButton("OK", null)
+        .show()
+}
+
+internal fun MainActivity.formatPdafCalibBody(ui: PdafFocusDistanceCalibrator.UiState): String {
+    val liveLine = if (ui.liveBoardCm.isFinite() && ui.livePdafD.isFinite()) {
+        val lockStr = if (ui.pdafSettled) "PDAF locked ✓" else "PDAF focusing…"
+        String.format(
+            Locale.US,
+            "Board %.1f cm (%.2f D) · Lens %.2f D (%+.2f D) · %s",
+            ui.liveBoardCm, 100.0 / ui.liveBoardCm, ui.livePdafD, ui.liveBiasD, lockStr,
+        )
+    } else if (ui.liveBoardCm.isFinite()) {
+        String.format(Locale.US, "Board %.1f cm · waiting for lens focus telemetry…", ui.liveBoardCm)
+    } else {
+        "Point squarely at the ChArUco board (center it in frame)"
+    }
+    val fitLine = ui.previewMap?.let { m ->
+        String.format(
+            Locale.US,
+            "\nFit preview: gain %.3f · offset %+.2f D (@30cm %+.2f D · MAD %.2f D)",
+            m.gain, m.offsetD, m.biasAtDistanceM(0.30), m.madD,
+        )
+    } ?: ""
+    return String.format(
+        Locale.US,
+        "● Dual-Pixel PDAF Focus Map (%d/%d zones · %d pts)\n%s\n%s\n%s%s",
+        ui.filledZones, ui.targetZones, ui.totalSamples,
+        ui.zoneBarText(),
+        liveLine,
+        ui.cue,
+        fitLine,
+    )
 }
 
 internal fun MainActivity.promptStartFocusCurveCalibration() {
@@ -178,22 +350,28 @@ internal fun MainActivity.promptStartFocusCurveCalibration() {
     if (existing.hasEmpiricalCurve || existing.factoryKalibrSlopePerD != null) {
         msg.append("\n\nCurrent model:\n").append(existing.summaryText())
     }
-    AlertDialog.Builder(this)
-        .setTitle("20–60 cm Autofocus Calibration")
-        .setMessage(msg.toString())
-        .setPositiveButton("Begin (3 stops)") { _, _ ->
-            startFocusCurveCalibration(
-                stops = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS,
-                preserveExisting = false,
-            )
-        }
-        .setNegativeButton("Cancel", null)
-        .show()
+        AlertDialog.Builder(this)
+            .setTitle("20–60 cm Autofocus Calibration")
+            .setMessage(msg.toString())
+            .setPositiveButton("Begin (3 stops)") { _, _ ->
+                startFocusCurveCalibration(
+                    stops = FocusIntrinsicsModel.DEFAULT_CALIB_STOPS_DIOPTERS,
+                    preserveExisting = false,
+                )
+            }
+            .setNeutralButton("PDAF Distance (15 s)") { _, _ ->
+                promptStartPdafFocusCalibration()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
 }
 
 internal fun MainActivity.showFocusCurveCustomOptions() {
     val curD = camera.focusDiopters?.takeIf { it.isFinite() && it in 0.8f..8.0f }
     val options = ArrayList<Pair<String, () -> Unit>>()
+    options.add("Calibrate Dual-Pixel PDAF Focus Distance (15 s · keeps K stops)" to {
+        promptStartPdafFocusCalibration()
+    })
     options.add("Add ~18 cm (5.5 D) close-up stop (keep saved)" to {
         startFocusCurveCalibration(floatArrayOf(5.5f), preserveExisting = true)
     })
@@ -254,6 +432,7 @@ internal fun MainActivity.startFocusCurveCalibration(
         anchors = seedAnchors,
         factoryInfinityFx960 = processor.focusIntrinsicsModel.factoryInfinityFx960,
         factoryInfinityFy960 = processor.focusIntrinsicsModel.factoryInfinityFy960,
+        focusDistanceMap = processor.focusIntrinsicsModel.focusDistanceMap,
     )
     focusCurveOrigCalibViews = st.calibViews
     focusCurveOrigFocusMode = st.focusMode
@@ -283,7 +462,7 @@ internal fun MainActivity.prepareFocusCurveStop(idx: Int) {
     focusCurveWaitingToStart = true
     focusCurveCancelling = false
     val stopD = focusCurveStops[idx]
-    val stopCm = (100f / stopD).toInt()
+    val stopCm = (processor.focusIntrinsicsModel.trueDistanceMForCommandD(stopD.toDouble()) * 100.0).roundToInt()
     focusCurveDome.reset("STOP ${idx + 1}/${focusCurveStops.size} · ~${stopCm} cm", requiredSides = 6)
     focusCurveLastCalibCount = 0
     applyFocusMode(AppSettings.FocusMode.LOCKED, lockDiopters = stopD, notify = false)
@@ -299,7 +478,7 @@ internal fun MainActivity.beginCurrentFocusCurveStopCapture() {
     focusCurveWaitingToStart = false
     focusCurveCancelling = false
     val stopD = focusCurveStops[focusCurveIdx]
-    val stopCm = (100f / stopD).toInt()
+    val stopCm = (processor.focusIntrinsicsModel.trueDistanceMForCommandD(stopD.toDouble()) * 100.0).roundToInt()
     focusCurveDome.reset("STOP ${focusCurveIdx + 1}/${focusCurveStops.size} · ~${stopCm} cm", requiredSides = 6)
     focusCurveLastCalibCount = 0
     lastIntrinsicsMtime = File(filesDir, "live_intrinsics.json").lastModified()
@@ -317,7 +496,11 @@ internal fun MainActivity.onFocusCurveStopFinished() {
         lastIntrinsicsMtime = mt
         val solved = FocusIntrinsicsModel.readIntrinsicsAnchor(liveFile, defaultSource = "focus_curve")
         if (solved != null) {
-            val anchor = solved.copy(focusDiopters = stopD.toDouble(), source = "focus_curve")
+            val reportedD = camera.focusDiopters?.takeIf {
+                it.isFinite() && it > 0.2f && kotlin.math.abs(it - stopD) <= 0.35f
+            }?.toDouble()
+            val actualStopD = reportedD ?: stopD.toDouble()
+            val anchor = solved.copy(focusDiopters = actualStopD, source = "focus_curve")
             // Immediate Stop-1 focal sanity check against Kalibr reference (±14%): catches
             // parallel/flat-only captures (e.g. fx inflated to 2029 vs real 1341) right away!
             val singleRefErr = FocusIntrinsicsModel.validateSingleStopAgainstRef(anchor, focusCurveRefAnchor)

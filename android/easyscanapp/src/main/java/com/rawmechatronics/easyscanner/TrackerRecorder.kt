@@ -170,6 +170,7 @@ class TrackerRecorder private constructor(
         val velY: Float = Float.NaN,
         val velZ: Float = Float.NaN,
         val skewSec: Double = 0.0,
+        val laserQualityQ8: ByteArray? = null,
     )
 
     private data class JpegJob(
@@ -257,7 +258,7 @@ class TrackerRecorder private constructor(
 
     enum class CaptureStatus { SKIPPED, DROPPED, LASER_ONLY, KEYFRAME }
 
-    /** Copy the planes while the Image is valid; write `.f32`/CSV on `metaIo` and JPEGs on `jpegPool`. */
+    /** Copy the planes while the Image is valid; write `.f32`/`.q8`/CSV on `metaIo` and JPEGs on `jpegPool`. */
     fun capture(
         img: Image,
         r: FrameResult,
@@ -267,6 +268,7 @@ class TrackerRecorder private constructor(
         omegaCam: FloatArray? = null,
         velCam: FloatArray? = null,
         skewSec: Double = 0.0,
+        laserQualityQ8: ByteArray? = null,
     ): CaptureStatus {
         val w = img.width
         val h = img.height
@@ -289,6 +291,7 @@ class TrackerRecorder private constructor(
             omegaCam = omegaCam,
             velCam = velCam,
             skewSec = skewSec,
+            laserQualityQ8 = laserQualityQ8,
         )
     }
 
@@ -328,6 +331,7 @@ class TrackerRecorder private constructor(
         omegaCam: FloatArray? = null,
         velCam: FloatArray? = null,
         skewSec: Double = 0.0,
+        laserQualityQ8: ByteArray? = null,
     ): CaptureStatus {
         if (!accepting || sessionDir == null) return CaptureStatus.SKIPPED
         if (!recordFrames) return CaptureStatus.SKIPPED
@@ -362,6 +366,7 @@ class TrackerRecorder private constructor(
         val vz = if (velCam != null && velCam.size >= 3) velCam[2] else Float.NaN
         val resultCopy = r.data.copyOf(r.length)
         val vioCopy = vioPose?.copyOf()
+        val q8Copy = laserQualityQ8?.takeIf { it.isNotEmpty() }?.copyOf()
 
         synchronized(enqueueLock) {
             val dir = sessionDir
@@ -413,6 +418,7 @@ class TrackerRecorder private constructor(
                 velY = vy,
                 velZ = vz,
                 skewSec = skewSec,
+                laserQualityQ8 = q8Copy,
             )
             if (!metaQueue.offer(metaFrame)) {
                 droppedFrames++
@@ -439,6 +445,19 @@ class TrackerRecorder private constructor(
         }
     }
 
+    private fun ensureLaserImgInfoWritten(dir: File, srcW: Int, srcH: Int, dstW: Int, dstH: Int) {
+        if (srcW <= 0 || srcH <= 0) return
+        if (laserImgInfoWritten.compareAndSet(false, true)) {
+            runCatching {
+                val laserImgDir = File(dir, "laser_img")
+                if (!laserImgDir.isDirectory) laserImgDir.mkdirs()
+                File(laserImgDir, "info.json").writeText(
+                    """{"src_w":$srcW,"src_h":$srcH,"dst_w":$dstW,"dst_h":$dstH}"""
+                )
+            }
+        }
+    }
+
     private fun writeJpegJob(job: JpegJob) {
         val dir = job.dir
         val idx = job.idx
@@ -452,13 +471,7 @@ class TrackerRecorder private constructor(
             if (job.laserNv21.isNotEmpty() && job.laserW > 0 && job.laserH > 0) {
                 val laserImgDir = File(dir, "laser_img")
                 if (!laserImgDir.isDirectory) laserImgDir.mkdirs()
-                if (laserImgInfoWritten.compareAndSet(false, true)) {
-                    runCatching {
-                        File(laserImgDir, "info.json").writeText(
-                            """{"src_w":${job.w},"src_h":${job.h},"dst_w":${job.laserW},"dst_h":${job.laserH}}"""
-                        )
-                    }
-                }
+                ensureLaserImgInfoWritten(dir, job.w, job.h, job.laserW, job.laserH)
                 val laserBytes = if (mainJpegBytes != null && job.laserNv21 === job.nv21 && job.laserW == job.w && job.laserH == job.h) {
                     mainJpegBytes
                 } else {
@@ -480,6 +493,14 @@ class TrackerRecorder private constructor(
         val dir = f.dir ?: sessionDir ?: return
         val idx = f.idx
         try {
+            // Always persist tiny laser_img/info.json (src_w, src_h) even when heavy laser_img/*.jpg
+            // recording is disabled (PC-offload default), because LaserPostBaRefiner & trajectory.py
+            // read src_h from laser_img/info.json for exact rolling-shutter row height!
+            if (f.w > 0 && f.h > 0 && !laserImgInfoWritten.get()) {
+                val lw = minOf(f.w, LaserCnnNpu.CNN_W) and 1.inv()
+                val lh = minOf(f.h, LaserCnnNpu.CNN_H) and 1.inv()
+                ensureLaserImgInfoWritten(dir, f.w, f.h, lw, lh)
+            }
             var laserDir: File? = null
             var laserCamCount = 0
             var poseStr = ""
@@ -502,6 +523,14 @@ class TrackerRecorder private constructor(
                         File(lDir, "f%05d.f32".format(Locale.US, idx)).writeBytes(bb.array())
                         laserCamCount = count
                         laserFilesWritten++
+                        val q8 = f.laserQualityQ8
+                        if (q8 != null && q8.size == count) {
+                            runCatching {
+                                File(lDir, "f%05d.q8".format(Locale.US, idx)).writeBytes(q8)
+                            }.onFailure { e ->
+                                safeLogW("laser q8 write failed idx=$idx count=$count", e)
+                            }
+                        }
                     } catch (e: Exception) {
                         safeLogW("laser file write failed idx=$idx count=$count", e)
                     }

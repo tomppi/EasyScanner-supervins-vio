@@ -73,6 +73,9 @@ fun FrameProcessor.clearAutoLaserPlane(preservePriorGood: Boolean = true) {
         pendingBaselineJumpPlane = null
         autoLaserPlane.reset()
         diodeOffsetEstimator.reset()
+        guidedPlaneCalibrator.reset()
+        cachedGuidedLoopAnc = FloatArray(0)
+        lastGuidedAncFetchNs = 0L
         vioSurfaceCalibrator.reset()
         vioOrbitCalibrator.reset()
         vioSurfaceFeedCounter = 0
@@ -100,7 +103,8 @@ fun FrameProcessor.clearAutoLaserPlane(preservePriorGood: Boolean = true) {
  */
 fun FrameProcessor.saveAndLockAutoLaserPlane(): AutoLaserPlane.PlaneModel? = synchronized(autoPlaneStateLock) {
     onlinePlaneResetSeq.incrementAndGet()
-    val candidate = autoLaserPlane.lockedPlane
+    val candidate = guidedPlaneCalibrator.lastSolvedResult?.plane
+        ?: autoLaserPlane.lockedPlane
         ?: vioOrbitCalibrator.lockedPlane
         ?: vioSurfaceCalibrator.lockedPlane
         ?: pendingBaselineJumpPlane
@@ -119,6 +123,7 @@ fun FrameProcessor.saveAndLockAutoLaserPlane(): AutoLaserPlane.PlaneModel? = syn
     }
     hasUnsavedAutoPlane = false
     refitAfStereoPlane.reset()
+    guidedPlaneCalibrator.reset()
     vioSurfaceCalibrator.reset()
     vioOrbitCalibrator.reset()
     vioSurfaceFeedCounter = 0
@@ -145,6 +150,7 @@ fun FrameProcessor.cancelAutoLaserPlaneRefit(): AutoLaserPlane.PlaneModel? = syn
     pendingBaselineJumpPlane = null
     hasUnsavedAutoPlane = false
     refitAfStereoPlane.reset()
+    guidedPlaneCalibrator.reset()
     vioSurfaceCalibrator.reset()
     vioOrbitCalibrator.reset()
     vioSurfaceFeedCounter = 0
@@ -208,6 +214,7 @@ fun FrameProcessor.restorePriorGoodAutoPlane(): AutoLaserPlane.PlaneModel? = syn
     pendingBaselineJumpWarning = null
     pendingBaselineJumpPlane = null
     hasUnsavedAutoPlane = false
+    guidedPlaneCalibrator.reset()
     vioSurfaceCalibrator.reset()
     vioOrbitCalibrator.reset()
     vioSurfaceFeedCounter = 0
@@ -247,6 +254,233 @@ fun FrameProcessor.triggerVioOrbitGlobalBaSolve(): Boolean {
             handler.post { applyVioOrbitPlaneLocked(orbitPlane, dispatchResetSeq, dispatchRefitMarks) }
         },
     )
+}
+
+/**
+ * Runs the unified **On-Phone Fast 6-DoF Global Visual BA** + flat-desk 3-DoF laser-plane solve
+ * on the frames buffered in [guidedPlaneCalibrator].
+ *
+ * Also saves the exact same `ba_snapshot.bin` + `calib_frames.json` bundle to [guidedPlaneCalibDir]
+ * so the user can tap **Upgrade on PC (CUDA)** inside the Review Dialog without re-sweeping.
+ * Strictly fails loudly on any error (zero silent fallback to drifted live VIO).
+ */
+fun FrameProcessor.solveGuidedLaserPlaneOnPhone(
+    onComplete: (Result<GuidedLaserPlaneCalibrator.SolveResult>) -> Unit,
+): Boolean {
+    val vr = vio
+    if (vr == null || !vr.initialized) {
+        onComplete(Result.failure(IllegalStateException("VIO is not initialized yet — move gently across the desk first")))
+        return false
+    }
+    if (guidedPlaneCalibrator.bufferedFrameCount() < GuidedLaserPlaneCalibrator.MIN_FRAMES_EARLY_SOLVE) {
+        onComplete(
+            Result.failure(
+                IllegalStateException(
+                    "Need at least ${GuidedLaserPlaneCalibrator.MIN_FRAMES_EARLY_SOLVE} clean frames across multiple distances first",
+                ),
+            ),
+        )
+        return false
+    }
+    if (!guidedPlaneSolveInFlight.compareAndSet(false, true)) return false
+    val dispatchResetSeq = onlinePlaneResetSeq.get()
+    guidedPlaneCalibrator.setSolving(onPc = false)
+    // Pause live VIO feeding right after snapshotting so Vulkan VkComputeHub::mtx & CPU cores
+    // belong 100% to the 6-DoF BA solve (zero pyramid lock timeouts, zero 500 ms loop contention).
+    ScanFlightLog.act("GUIDED_CALIB", "Starting On-Phone 6-DoF Global BA plane solve (${guidedPlaneCalibrator.bufferedFrameCount()} frames)")
+
+    guidedPlaneSolveExecutor.execute {
+        val t0 = System.nanoTime()
+        var pausedVio = false
+        val outcome: Result<GuidedLaserPlaneCalibrator.SolveResult> = try {
+            val baseTdShiftSec = if (vr.stereoVioCamera != null) -vr.stereoUwMinusWideTdSec else 0.0
+            val expMidShiftSec = if (vr.stereoVioCamera != null) {
+                CameraController.computeDualExposureMidShiftSec(activeWideExposureNs(), activeUwExposureNs())
+            } else 0.0
+            val framesJson = guidedPlaneCalibrator.exportCalibFramesJson(
+                wideToVioTdShiftSec = baseTdShiftSec + expMidShiftSec,
+            )
+            val snapForPhone = vr.snapshotGlobalVisualBa()
+            if (snapForPhone == 0L) {
+                Result.failure(IllegalStateException("Not enough VIO keyframes yet — move smoothly across the desk"))
+            } else {
+                // Capture PC upgrade snapshot BEFORE pausing VIO, then immediately pause live VIO.
+                val snapForPc = runCatching { vr.snapshotGlobalVisualBa() }.getOrDefault(0L)
+                vr.pauseTracking()
+                pausedVio = true
+                // Save identical bundle on disk so Upgrade on PC (CUDA) reuses the exact same sweep.
+                if (snapForPc != 0L) {
+                    runCatching {
+                        guidedPlaneCalibDir.mkdirs()
+                        File(guidedPlaneCalibDir, "calib_frames.json").writeText(framesJson)
+                        VioRunner.saveGlobalBaSnapshotAndFree(snapForPc, File(guidedPlaneCalibDir, "ba_snapshot.bin"))
+                    }
+                }
+                val baRes = VioRunner.solveFastLiveGlobalBaSnapshot(snapForPhone)
+                if (baRes == null || !baRes.accepted || baRes.deltas6DoF == null || baRes.optPointsWorldM == null) {
+                    Result.failure(
+                        IllegalStateException(
+                            "On-Phone 6-DoF Global BA failed (${baRes?.summary ?: "no converged keyframes"})",
+                        ),
+                    )
+                } else {
+                    val rmsFinalPx = baRes.jsonReport?.let { j ->
+                        Regex(""""rms_final_px"\s*:\s*(-?\d+(?:\.\d+)?)""").find(j)?.groupValues?.get(1)?.toDoubleOrNull()
+                    } ?: Double.NaN
+                    val elapsedSec = (System.nanoTime() - t0) * 1e-9
+                    guidedPlaneCalibrator.solveWithGlobalBa(
+                        deltas6DoF = baRes.deltas6DoF,
+                        baPointsWorldM = baRes.optPointsWorldM,
+                        baPointsCov6M2 = baRes.optPointsCov6M2,
+                        solverLabel = "On-Phone 6-DoF BA",
+                        solvedOnPc = false,
+                        baRmsPx = rmsFinalPx,
+                        elapsedSec = elapsedSec,
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            guidedPlaneSolveInFlight.set(false)
+        }
+
+        handler.post {
+            if (onlinePlaneResetSeq.get() != dispatchResetSeq) {
+                guidedPlaneCalibrator.clearSolving()
+                return@post
+            }
+            outcome.onSuccess { res ->
+                synchronized(autoPlaneStateLock) {
+                    guidedPlaneCalibrator.applySolvedResult(res)
+                    autoLaserPlane.seedPlane(res.plane)
+                    hasUnsavedAutoPlane = true
+                    pendingBaselineJumpWarning = null
+                    pendingBaselineJumpPlane = null
+                }
+                ScanFlightLog.ok("GUIDED_CALIB", "On-Phone BA solved in %.1fs: %s".format(java.util.Locale.US, res.elapsedSec, res.summary))
+            }.onFailure { err ->
+                if (pausedVio && showPlaneRefitMarks) {
+                    runCatching { vr.startTrackingSilent() }
+                }
+                val msg = err.message ?: "On-Phone BA solve failed"
+                guidedPlaneCalibrator.clearSolving(msg)
+                ScanFlightLog.fail("GUIDED_CALIB", "On-Phone BA solve failed: $msg")
+            }
+            onComplete(outcome)
+        }
+    }
+    return true
+}
+
+/**
+ * Runs the unified **TOMPPIX PC CUDA 6-DoF Global BA** (`896×672 RaCo+ALIKED+LightGlue+`) +
+ * flat-desk 3-DoF laser-plane solve via `POST /calibrate_plane`.
+ *
+ * When [reuseSavedBundle] is true and a previously exported `ba_snapshot.bin` + `calib_frames.json`
+ * exists in [guidedPlaneCalibDir], upgrades that exact same sweep on PC without needing live VIO.
+ * Strictly fails loudly on any network/PC error — ZERO silent fallback to the phone!
+ */
+fun FrameProcessor.solveGuidedLaserPlaneOnPc(
+    rawPcBaseUrl: String,
+    wolRelayUrl: String = "",
+    wolMac: String = "",
+    reuseSavedBundle: Boolean = false,
+    onComplete: (Result<GuidedLaserPlaneCalibrator.SolveResult>) -> Unit,
+): Boolean {
+    val snapFile = File(guidedPlaneCalibDir, "ba_snapshot.bin")
+    val framesFile = File(guidedPlaneCalibDir, "calib_frames.json")
+    val canReuse = reuseSavedBundle && snapFile.isFile && snapFile.length() > 64L &&
+        framesFile.isFile && framesFile.length() > 32L
+    val vr = vio
+    if (!canReuse) {
+        if (vr == null || !vr.initialized) {
+            onComplete(Result.failure(IllegalStateException("VIO is not initialized yet — move gently across the desk first")))
+            return false
+        }
+        if (guidedPlaneCalibrator.bufferedFrameCount() < GuidedLaserPlaneCalibrator.MIN_FRAMES_EARLY_SOLVE) {
+            onComplete(
+                Result.failure(
+                    IllegalStateException(
+                        "Need at least ${GuidedLaserPlaneCalibrator.MIN_FRAMES_EARLY_SOLVE} clean frames across multiple distances first",
+                    ),
+                ),
+            )
+            return false
+        }
+    }
+    if (!guidedPlaneSolveInFlight.compareAndSet(false, true)) return false
+    val dispatchResetSeq = onlinePlaneResetSeq.get()
+    guidedPlaneCalibrator.setSolving(onPc = true)
+    ScanFlightLog.act("GUIDED_CALIB", "Starting PC CUDA 6-DoF Global BA plane solve (reuse=$canReuse, url=$rawPcBaseUrl)")
+
+    guidedPlaneSolveExecutor.execute {
+        var pausedVio = false
+        val outcome: Result<GuidedLaserPlaneCalibrator.SolveResult> = try {
+            if (!canReuse) {
+                val snapH = vr!!.snapshotGlobalVisualBa()
+                if (snapH == 0L) {
+                    throw IllegalStateException("Not enough VIO keyframes yet — move smoothly across the desk")
+                }
+                vr.pauseTracking()
+                pausedVio = true
+                guidedPlaneCalibDir.mkdirs()
+                val baseTdShiftSec = if (vr.stereoVioCamera != null) -vr.stereoUwMinusWideTdSec else 0.0
+                val expMidShiftSec = if (vr.stereoVioCamera != null) {
+                    CameraController.computeDualExposureMidShiftSec(activeWideExposureNs(), activeUwExposureNs())
+                } else 0.0
+                framesFile.writeText(
+                    guidedPlaneCalibrator.exportCalibFramesJson(
+                        wideToVioTdShiftSec = baseTdShiftSec + expMidShiftSec,
+                    ),
+                )
+                val saved = VioRunner.saveGlobalBaSnapshotAndFree(snapH, snapFile)
+                if (!saved || !snapFile.isFile) {
+                    throw IllegalStateException("Failed to export BA snapshot for PC CUDA solve")
+                }
+            } else if (vr != null && vr.tracking) {
+                vr.pauseTracking()
+                pausedVio = true
+            }
+            val pcRes = PcOffloadClient.solveLaserPlaneOnPc(
+                calibDir = guidedPlaneCalibDir,
+                rawBaseUrl = rawPcBaseUrl,
+                wolUrl = wolRelayUrl,
+                wolMac = wolMac,
+            )
+            Result.success(pcRes)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            guidedPlaneSolveInFlight.set(false)
+        }
+
+        handler.post {
+            if (onlinePlaneResetSeq.get() != dispatchResetSeq) {
+                guidedPlaneCalibrator.clearSolving()
+                return@post
+            }
+            outcome.onSuccess { res ->
+                synchronized(autoPlaneStateLock) {
+                    guidedPlaneCalibrator.applySolvedResult(res)
+                    autoLaserPlane.seedPlane(res.plane)
+                    hasUnsavedAutoPlane = true
+                    pendingBaselineJumpWarning = null
+                    pendingBaselineJumpPlane = null
+                }
+                ScanFlightLog.ok("GUIDED_CALIB", "PC CUDA BA solved in %.1fs: %s".format(java.util.Locale.US, res.elapsedSec, res.summary))
+            }.onFailure { err ->
+                if (pausedVio && showPlaneRefitMarks && guidedPlaneCalibrator.lastSolvedResult == null) {
+                    runCatching { vr?.startTrackingSilent() }
+                }
+                val msg = err.message ?: "PC CUDA solve failed"
+                guidedPlaneCalibrator.clearSolving(msg)
+                ScanFlightLog.fail("GUIDED_CALIB", "PC CUDA BA solve failed: $msg")
+            }
+            onComplete(outcome)
+        }
+    }
+    return true
 }
 
 /**

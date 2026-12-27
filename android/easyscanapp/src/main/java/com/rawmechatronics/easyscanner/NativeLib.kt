@@ -23,6 +23,9 @@ internal object NativeLib {
     }
 
     @JvmStatic external fun nativeVioSetCaps(maxTracks: Int, minDist: Float)
+    @JvmStatic external fun nativeFlightLogSetFile(path: String?)
+    @JvmStatic external fun nativeFlightLogDrainEvents(afterSeq: Long): String?
+    @JvmStatic external fun nativeFlightLogGetStatuses(): String?
     @JvmStatic external fun nativePinCurrentThreadToPrime(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToBig(tag: String): Int
     @JvmStatic external fun nativePinCurrentThreadToLaserPrime(tag: String, niceVal: Int): Int
@@ -94,6 +97,12 @@ internal object NativeLib {
     @JvmStatic external fun nativeVioSetCameraIso(handle: Long, cam0Iso: Int, cam1Iso: Int)
     @JvmStatic external fun nativeVioResetLoopMap(handle: Long)
     @JvmStatic external fun nativeVioGetLoopStatus(handle: Long, out6: FloatArray): Boolean
+    @JvmStatic external fun nativeVioGetPreScanBaLockStatus(handle: Long, out2: IntArray): Boolean
+    @JvmStatic external fun nativeVioLockPreScanBa(
+        handle: Long,
+        outMeta2: Array<String?>?,
+        outCounts2: IntArray?,
+    ): Int
     @JvmStatic external fun nativeVioIsNearLoopSnapshot(handle: Long): Boolean
     @JvmStatic external fun nativeVioGetPoseGraphDeltas(handle: Long): DoubleArray?
     @JvmStatic external fun nativeVioGetPoseGraphDeltas6DoF(handle: Long): DoubleArray?
@@ -135,6 +144,7 @@ internal object NativeLib {
         outMeta2: Array<String?>?,
     ): DoubleArray?
     @JvmStatic external fun nativeGlobalBaFree(snapHandle: Long)
+    @JvmStatic external fun nativeSaveGlobalBaSnapshotAndFree(snapHandle: Long, outPath: String): Boolean
     @JvmStatic external fun nativeVioGetLoopEventsJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetLoopDiagJson(handle: Long): String?
     @JvmStatic external fun nativeVioGetLoopTraceBytes(handle: Long): ByteArray?
@@ -246,6 +256,7 @@ internal object NativeLib {
     ): Boolean
     @JvmStatic external fun nativeVioGetDiagnostics(handle: Long, out8: DoubleArray): Boolean
     @JvmStatic external fun nativeVioGetLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
+    @JvmStatic external fun nativeVioGetLandmarksWorldWithCov(handle: Long, outXyz: FloatArray, outCov6: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLiveLandmarksWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetLoopAnchorPointsWorld(handle: Long, outXyz: FloatArray, maxPts: Int): Int
     @JvmStatic external fun nativeVioGetState(handle: Long, pos: DoubleArray, vel: DoubleArray, bg: DoubleArray, ba: DoubleArray, quat: DoubleArray): Boolean
@@ -411,6 +422,7 @@ internal object NativeLib {
         wideYLimit: Int, wideUvLimit: Int,
         wideYStride: Int, wideUvStride: Int, wideUvPixStride: Int,
         diodeOffsetMm: Double,
+        calibratedPlaneHint: Boolean,
         estBins42: LongArray?,
         estState6: DoubleArray?,
         outCounts11: IntArray,

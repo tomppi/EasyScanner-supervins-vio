@@ -16,34 +16,33 @@
 Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::sqrt_info;
 double ProjectionTwoFrameOneCamFactor::sum_t;
 
-Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(double sxx, double sxy, double syy)
+Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+    double sxx, double sxy, double syy,
+    double floor_px, double min_sigma, double max_sigma,
+    const Eigen::Matrix2d &fallback_sqrt_info)
 {
     if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
         sxx <= 0.0 || syy <= 0.0)
     {
-        return sqrt_info;
+        return fallback_sqrt_info;
     }
     const double det = sxx * syy - sxy * sxy;
     if (!std::isfinite(det) || det <= 1e-8)
     {
-        return sqrt_info;
+        return fallback_sqrt_info;
     }
-    // Add 0.75 px optical/subpixel floor in quadrature so RaCo-C's median geometric mean (~1.45 px)
-    // matches SuperVINS's tuned 1.5 px baseline while preserving full directional anisotropy.
-    constexpr double kFloorVar = 0.75 * 0.75;
-    constexpr double kMinSigma = 0.85;
-    constexpr double kMaxSigma = 5.0;
-    const double a = sxx + kFloorVar;
+    const double floor_var = floor_px * floor_px;
+    const double a = sxx + floor_var;
     const double b = sxy;
-    const double c = syy + kFloorVar;
+    const double c = syy + floor_var;
 
     const double tr = a + c;
     const double diff = a - c;
     const double disc = std::sqrt(diff * diff + 4.0 * b * b);
     const double lam1 = std::max(0.5 * (tr + disc), 1e-6);
     const double lam2 = std::max(0.5 * (tr - disc), 1e-6);
-    const double sig1 = std::min(kMaxSigma, std::max(kMinSigma, std::sqrt(lam1)));
-    const double sig2 = std::min(kMaxSigma, std::max(kMinSigma, std::sqrt(lam2)));
+    const double sig1 = std::min(max_sigma, std::max(min_sigma, std::sqrt(lam1)));
+    const double sig2 = std::min(max_sigma, std::max(min_sigma, std::sqrt(lam2)));
 
     double vx = 1.0, vy = 0.0;
     if (std::fabs(b) > 1e-9 || std::fabs(diff) > 1e-9)
@@ -62,9 +61,17 @@ Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(doubl
     W(1, 1) = w1 * vy * vy + w2 * vx * vx;
     if (!W.allFinite())
     {
-        return sqrt_info;
+        return fallback_sqrt_info;
     }
     return W;
+}
+
+Eigen::Matrix2d ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo(double sxx, double sxy, double syy)
+{
+    // Calibrated for Unified RaCo + 1920x1440 PyrLK polish: 0.60 px optical/subpixel floor
+    // with [0.70, 5.0] px bounds keeps PyrLK-locked corners crisp (~0.9-1.0 px) and median
+    // tracks aligned with SuperVINS's 1.5 px baseline while preserving full directional anisotropy.
+    return computeAnisotropicSqrtInfoCustom(sxx, sxy, syy, 0.60, 0.70, 5.0, sqrt_info);
 }
 
 ProjectionTwoFrameOneCamFactor::ProjectionTwoFrameOneCamFactor(const Eigen::Vector3d &_pts_i, const Eigen::Vector3d &_pts_j, 

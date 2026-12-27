@@ -2,6 +2,7 @@
 
 #if defined(__ANDROID__) && !defined(VIO_LOOP_HOST_TEST) && !defined(GLOBAL_RACO_BA_HOST_TEST)
 
+#include "flight_log.h"
 #include "cpu_topology.h"
 #include "optical_flow_pyr_pool.h"
 #include "vk_mnn_batch_planner.h"
@@ -25,11 +26,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -56,6 +60,67 @@ static constexpr size_t kMaxBucketImgBytes = 192u * 1024u * 1024u;
 static constexpr size_t kMaxPassVramBytes = 512u * 1024u * 1024u;
 static constexpr size_t kTargetStagingBytes = 16u * 1024u * 1024u;
 static constexpr uint64_t kFenceTimeoutNs = 15000000000ULL;  // 15 s
+static constexpr size_t kMaxPipeCacheBlobBytes = 16u * 1024u * 1024u;
+
+std::mutex g_pipe_cache_path_mtx;
+std::string g_pipe_cache_path_override;
+
+struct PipeCacheFileHeader {
+  uint32_t magic = 0x43504B56u;  // "VKPC"
+  uint32_t version = 1u;
+  uint32_t vendor_id = 0u;
+  uint32_t device_id = 0u;
+  uint32_t driver_ver = 0u;
+  uint32_t api_ver = 0u;
+  uint64_t shader_sig = 0ull;
+  uint8_t uuid[VK_UUID_SIZE] = {};
+};
+
+inline uint64_t fnv1aUpdate(uint64_t h, const void* data, size_t bytes) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < bytes; ++i) {
+    h ^= static_cast<uint64_t>(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+uint64_t computeEmbeddedShadersSignature() {
+  uint64_t h = 14695981039346656037ull;
+  h = fnv1aUpdate(h, mnn64_batch_spv, mnn64_batch_spv_len);
+  h = fnv1aUpdate(h, mnn128_batch_spv, mnn128_batch_spv_len);
+  h = fnv1aUpdate(h, zncc_batch_spv, zncc_batch_spv_len);
+  h = fnv1aUpdate(h, bilat_q8_spv, bilat_q8_spv_len);
+  h = fnv1aUpdate(h, stereo_rect_pyr_spv, stereo_rect_pyr_spv_len);
+  h = fnv1aUpdate(h, pyr_down_spv, pyr_down_spv_len);
+  h = fnv1aUpdate(h, uw_plane_gate_spv, uw_plane_gate_spv_len);
+  h = fnv1aUpdate(h, laser_ridge_filter_spv, laser_ridge_filter_spv_len);
+  h = fnv1aUpdate(h, voxel_normals_spv, voxel_normals_spv_len);
+  h = fnv1aUpdate(h, voxel_normals_smooth_spv, voxel_normals_smooth_spv_len);
+  return h;
+}
+
+std::string resolvePipelineCacheFilePath(uint32_t vendor_id, uint32_t device_id, uint32_t driver_ver) {
+  std::string override_path;
+  {
+    std::lock_guard<std::mutex> lk(g_pipe_cache_path_mtx);
+    override_path = g_pipe_cache_path_override;
+  }
+  if (!override_path.empty()) return override_path;
+
+  std::ifstream cmd("/proc/self/cmdline", std::ios::binary);
+  if (!cmd) return {};
+  std::string pkg;
+  std::getline(cmd, pkg, '\0');
+  if (pkg.empty() || pkg.size() > 128u) return {};
+  for (unsigned char c : pkg) {
+    if (!std::isalnum(c) && c != '.' && c != '_') return {};
+  }
+  char fname[128];
+  std::snprintf(fname, sizeof(fname), "vk_compute_hub_pipe_v1_%04x_%04x_%08x.bin",
+                vendor_id, device_id, driver_ver);
+  return std::string("/data/user/0/") + pkg + "/cache/" + fname;
+}
 
 enum class MemKind {
   Upload,
@@ -1087,7 +1152,8 @@ struct VkComputeHub::Impl {
       VkDescriptorSetLayout& out_dsl,
       VkPipelineLayout& out_pl,
       VkPipeline& out_pipe,
-      VkDescriptorSet& out_ds) {
+      VkDescriptorSet& out_ds,
+      bool require_full_subgroups = false) {
     if (!spv_data || spv_bytes == 0 || (spv_bytes % 4u) != 0u) return false;
     std::vector<uint32_t> spv_words(spv_bytes / 4u);
     std::memcpy(spv_words.data(), spv_data, spv_bytes);
@@ -1134,9 +1200,10 @@ struct VkComputeHub::Impl {
     VkShaderModule sm = VK_NULL_HANDLE;
     if (vkCreateShaderModule(device, &sm_ci, nullptr, &sm) != VK_SUCCESS) return false;
 
+    const bool use_full_sg = require_full_subgroups && full_subgroups_ok;
     auto cp_ci = vkInit<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cp_ci.stage.flags = full_subgroups_ok
+    cp_ci.stage.flags = use_full_sg
         ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
         : 0u;
     cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1147,7 +1214,10 @@ struct VkComputeHub::Impl {
     vkDestroyShaderModule(device, sm, nullptr);
     if (res != VK_SUCCESS) {
       VKHUB_LOGE("vkCreateComputePipelines failed (res=%d, spvBytes=%zu, ssbos=%u, samplers=%u, push=%u, fullSg=%d)",
-                 int(res), spv_bytes, num_ssbos, num_samplers, push_bytes, int(full_subgroups_ok));
+                 int(res), spv_bytes, num_ssbos, num_samplers, push_bytes, int(use_full_sg));
+      flightLog(FlightLevel::FAIL, "VK_HUB",
+                "vkCreateComputePipelines failed res=%d spv=%zuB ssbos=%u samplers=%u push=%u fullSg=%d",
+                int(res), spv_bytes, num_ssbos, num_samplers, push_bytes, int(use_full_sg));
       return false;
     }
 
@@ -1493,9 +1563,53 @@ struct VkComputeHub::Impl {
       share_queue = true;
     }
 
+    PipeCacheFileHeader pipe_cache_hdr{};
+    pipe_cache_hdr.vendor_id = props2.properties.vendorID;
+    pipe_cache_hdr.device_id = props2.properties.deviceID;
+    pipe_cache_hdr.driver_ver = props2.properties.driverVersion;
+    pipe_cache_hdr.api_ver = active_api_version;
+    pipe_cache_hdr.shader_sig = computeEmbeddedShadersSignature();
+    std::memcpy(pipe_cache_hdr.uuid, props2.properties.pipelineCacheUUID, VK_UUID_SIZE);
+
+    const std::string pipe_cache_path = resolvePipelineCacheFilePath(
+        pipe_cache_hdr.vendor_id, pipe_cache_hdr.device_id, pipe_cache_hdr.driver_ver);
+    std::vector<uint8_t> loaded_cache_blob;
+    bool pipe_cache_loaded = false;
+    if (!pipe_cache_path.empty()) {
+      std::ifstream ifs(pipe_cache_path, std::ios::binary | std::ios::ate);
+      if (ifs) {
+        const std::streamoff fsz = ifs.tellg();
+        if (fsz > static_cast<std::streamoff>(sizeof(PipeCacheFileHeader)) &&
+            fsz <= static_cast<std::streamoff>(sizeof(PipeCacheFileHeader) + kMaxPipeCacheBlobBytes)) {
+          ifs.seekg(0, std::ios::beg);
+          PipeCacheFileHeader disk_hdr{};
+          if (ifs.read(reinterpret_cast<char*>(&disk_hdr), sizeof(disk_hdr)) &&
+              std::memcmp(&disk_hdr, &pipe_cache_hdr, sizeof(disk_hdr)) == 0) {
+            const size_t blob_sz = static_cast<size_t>(fsz) - sizeof(PipeCacheFileHeader);
+            loaded_cache_blob.resize(blob_sz);
+            if (ifs.read(reinterpret_cast<char*>(loaded_cache_blob.data()), static_cast<std::streamsize>(blob_sz))) {
+              pipe_cache_loaded = true;
+            } else {
+              loaded_cache_blob.clear();
+            }
+          }
+        }
+      }
+    }
+
     auto pcci = vkInit<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
+    if (pipe_cache_loaded && !loaded_cache_blob.empty()) {
+      pcci.initialDataSize = loaded_cache_blob.size();
+      pcci.pInitialData = loaded_cache_blob.data();
+    }
     if (vkCreatePipelineCache(device, &pcci, nullptr, &pipe_cache) != VK_SUCCESS) {
-      pipe_cache = VK_NULL_HANDLE;  // non-fatal; pipelines still compile without cache
+      pipe_cache_loaded = false;
+      loaded_cache_blob.clear();
+      pcci.initialDataSize = 0u;
+      pcci.pInitialData = nullptr;
+      if (vkCreatePipelineCache(device, &pcci, nullptr, &pipe_cache) != VK_SUCCESS) {
+        pipe_cache = VK_NULL_HANDLE;  // non-fatal; pipelines still compile without cache
+      }
     }
 
     auto cpci = vkInit<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -1561,14 +1675,14 @@ struct VkComputeHub::Impl {
     if (fp16_ok) {
       if (createComputePipeline(
               mnn64_batch_spv, mnn64_batch_spv_len, 4u, 0u, sizeof(MnnPush),
-              mnn_dsl, mnn_pl, mnn_pipe, mnn_ds)) {
+              mnn_dsl, mnn_pl, mnn_pipe, mnn_ds, /*require_full_subgroups=*/true)) {
         mnn64_ready = true;
       } else {
         VKHUB_LOGE("Failed to create mnn64_batch compute pipeline — CPU fallback disabled!");
       }
       if (createComputePipeline(
               mnn128_batch_spv, mnn128_batch_spv_len, 4u, 0u, sizeof(MnnPush),
-              mnn128_dsl, mnn128_pl, mnn128_pipe, mnn128_ds)) {
+              mnn128_dsl, mnn128_pl, mnn128_pipe, mnn128_ds, /*require_full_subgroups=*/true)) {
         mnn128_ready = true;
       } else {
         VKHUB_LOGE("Failed to create mnn128_batch compute pipeline — CPU fallback disabled!");
@@ -1598,7 +1712,7 @@ struct VkComputeHub::Impl {
           initDummyImage() &&
           createComputePipeline(
               zncc_batch_spv, zncc_batch_spv_len, 3u, kMaxZnccBuckets, sizeof(ZnccPush),
-              zncc_dsl, zncc_pl, zncc_pipe, zncc_ds)) {
+              zncc_dsl, zncc_pl, zncc_pipe, zncc_ds, /*require_full_subgroups=*/true)) {
         zncc_ready = true;
       } else {
         VKHUB_LOGE("Failed to create zncc_batch compute pipeline — CPU fallback disabled!");
@@ -1632,15 +1746,19 @@ struct VkComputeHub::Impl {
             uw_plane_gate_spv, uw_plane_gate_spv_len, 5u, 0u, sizeof(UwPlaneGatePush),
             uw_gate_dsl, uw_gate_pl, uw_gate_pipe, uw_gate_ds)) {
       uw_gate_ready = true;
+      flightSetStatus("UW_GATE", SubsysState::OK, "Vulkan uw_plane_gate ready");
     } else {
       VKHUB_LOGE("Failed to create uw_plane_gate compute pipeline — CPU fallback disabled!");
+      flightSetStatus("UW_GATE", SubsysState::FAIL, "uw_plane_gate pipeline compile failed (CPU fallback disabled)");
     }
     if (createComputePipeline(
             laser_ridge_filter_spv, laser_ridge_filter_spv_len, 5u, 0u, sizeof(LaserRidgePush),
             laser_ridge_dsl, laser_ridge_pl, laser_ridge_pipe, laser_ridge_ds)) {
       laser_ridge_ready = true;
+      flightSetStatus("LASER_RIDGE", SubsysState::OK, "Vulkan laser_ridge_filter ready");
     } else {
       VKHUB_LOGE("Failed to create laser_ridge_filter compute pipeline — CPU fallback disabled!");
+      flightSetStatus("LASER_RIDGE", SubsysState::FAIL, "laser_ridge_filter pipeline compile failed");
     }
     if (createComputePipeline(
             voxel_normals_spv, voxel_normals_spv_len, 5u, 0u, sizeof(VoxelNormalsPush),
@@ -1655,13 +1773,72 @@ struct VkComputeHub::Impl {
 
     if (!mnn64_ready && !mnn128_ready && !zncc_ready && !stereo_ready &&
         !uw_gate_ready && !laser_ridge_ready && !voxel_normals_ready) {
+      flightSetStatus("VK_HUB", SubsysState::FAIL, "All Vulkan compute pipelines failed on %s", device_name.c_str());
+      flightLog(FlightLevel::FAIL, "VK_HUB", "All Vulkan compute pipelines failed on %s", device_name.c_str());
       destroyLocked(false);
       init_done.store(true, std::memory_order_release);
       return;
     }
 
+    // Persist compiled VkPipelineCache to app cache directory so cold starts skip shader recompilation.
+    size_t saved_cache_bytes = loaded_cache_blob.size();
+    bool pipe_cache_saved = false;
+    if (pipe_cache != VK_NULL_HANDLE && !pipe_cache_path.empty()) {
+      size_t blob_sz = 0u;
+      if (vkGetPipelineCacheData(device, pipe_cache, &blob_sz, nullptr) == VK_SUCCESS &&
+          blob_sz > 0u && blob_sz <= kMaxPipeCacheBlobBytes) {
+        std::vector<uint8_t> cur_blob(blob_sz);
+        if (vkGetPipelineCacheData(device, pipe_cache, &blob_sz, cur_blob.data()) == VK_SUCCESS &&
+            blob_sz > 0u) {
+          cur_blob.resize(blob_sz);
+          const bool changed = !pipe_cache_loaded ||
+                               cur_blob.size() != loaded_cache_blob.size() ||
+                               std::memcmp(cur_blob.data(), loaded_cache_blob.data(), cur_blob.size()) != 0;
+          if (changed) {
+            const std::string tmp_path = pipe_cache_path + ".tmp";
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (ofs &&
+                ofs.write(reinterpret_cast<const char*>(&pipe_cache_hdr), sizeof(pipe_cache_hdr)) &&
+                ofs.write(reinterpret_cast<const char*>(cur_blob.data()), static_cast<std::streamsize>(cur_blob.size()))) {
+              ofs.flush();
+              ofs.close();
+              if (std::rename(tmp_path.c_str(), pipe_cache_path.c_str()) == 0) {
+                pipe_cache_saved = true;
+                saved_cache_bytes = cur_blob.size();
+              } else {
+                std::remove(tmp_path.c_str());
+              }
+            }
+          }
+        }
+      }
+    }
+
     init_done.store(true, std::memory_order_release);
-    VKHUB_LOGI("Initialized on %s (API %u.%u active=%u.%u sync2=%d fullSg=%d maint4=%d s8=%d s16=%d i16=%d fp16=%d tsem=%d, sg=%u, queues=%u/%u, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d, voxNorm=%d)",
+    const bool all_core_ok = mnn64_ready && mnn128_ready && zncc_ready && stereo_ready &&
+                             uw_gate_ready && laser_ridge_ready && voxel_normals_ready;
+    flightSetStatus(
+        "VK_HUB",
+        all_core_ok ? SubsysState::OK : SubsysState::FAIL,
+        "%s API %u.%u: stereo=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
+        device_name.c_str(),
+        VK_VERSION_MAJOR(active_api_version), VK_VERSION_MINOR(active_api_version),
+        int(stereo_ready), int(uw_gate_ready), int(laser_ridge_ready),
+        int(mnn64_ready), int(mnn128_ready), int(zncc_ready), int(voxel_normals_ready));
+    flightLog(
+        all_core_ok ? FlightLevel::OK : FlightLevel::FAIL,
+        "VK_HUB",
+        "Init %s (API %u.%u sg=%u q=%u/%u pcache=%s/%zuKB): stereo=%d uwGate=%d ridge=%d mnn64=%d mnn128=%d zncc=%d voxNorm=%d",
+        device_name.c_str(),
+        VK_VERSION_MAJOR(active_api_version), VK_VERSION_MINOR(active_api_version),
+        subgroup_size, share_queue ? 1u : 2u, best_qf_count,
+        pipe_cache_loaded ? "HIT" : (pipe_cache_saved ? "SAVED" : "MISS"),
+        saved_cache_bytes / 1024u,
+        int(stereo_ready), int(uw_gate_ready), int(laser_ridge_ready),
+        int(mnn64_ready), int(mnn128_ready), int(zncc_ready), int(voxel_normals_ready));
+    flightSetStatus("VIO_PYR", stereo_ready ? SubsysState::OK : SubsysState::FAIL,
+                    stereo_ready ? "Vulkan stereo_rect_pyr + pyr_down ready" : "Vulkan stereo pyramid pipeline failed");
+    VKHUB_LOGI("Initialized on %s (API %u.%u active=%u.%u sync2=%d fullSg=%d maint4=%d s8=%d s16=%d i16=%d fp16=%d tsem=%d, sg=%u, queues=%u/%u, pcache=%s/%zuKB, maxSSBO=%uMB, maxLayers=%u, mnn64=%d, mnn128=%d, zncc=%d, stereo=%d, uwGate=%d, ridge=%d, voxNorm=%d)",
                device_name.c_str(),
                VK_VERSION_MAJOR(props2.properties.apiVersion),
                VK_VERSION_MINOR(props2.properties.apiVersion),
@@ -1678,6 +1855,8 @@ struct VkComputeHub::Impl {
                subgroup_size,
                share_queue ? 1u : 2u,
                best_qf_count,
+               pipe_cache_loaded ? "HIT" : (pipe_cache_saved ? "SAVED" : "MISS"),
+               saved_cache_bytes / 1024u,
                unsigned(limits.maxStorageBufferRange / (1024u * 1024u)),
                limits.maxImageArrayLayers,
                int(mnn64_ready),
@@ -2116,20 +2295,34 @@ bool VkComputeHub::buildVioPyramids(
   // while still yielding cleanly if Offline BA owns the GPU for hundreds of milliseconds.
   struct PyrWaiterGuard {
     std::atomic<uint32_t>& cnt;
+    bool active = true;
     explicit PyrWaiterGuard(std::atomic<uint32_t>& c) : cnt(c) {
       cnt.fetch_add(1u, std::memory_order_relaxed);
     }
-    ~PyrWaiterGuard() { cnt.fetch_sub(1u, std::memory_order_relaxed); }
+    void release() {
+      if (active) {
+        active = false;
+        cnt.fetch_sub(1u, std::memory_order_relaxed);
+      }
+    }
+    ~PyrWaiterGuard() { release(); }
   } waiter_guard(impl_->vio_pyr_waiters);
   std::unique_lock<std::timed_mutex> lock(impl_->mtx, std::chrono::milliseconds(22));
   if (!lock.owns_lock()) {
     VKHUB_LOGE("buildVioPyramids FAILED: VkComputeHub::mtx timed out after 22ms");
+    flightSetStatus("VIO_PYR", SubsysState::FAIL, "VkComputeHub::mtx timed out (>22ms)");
+    flightLogRateLimited("vk_vio_pyr_mtx", FlightLevel::FAIL, "VIO_PYR", 5000,
+                         "buildVioPyramids FAILED: VkComputeHub::mtx timed out after 22ms");
     return false;
   }
   if (!impl_->stereo_ready) {
     VKHUB_LOGE("buildVioPyramids FAILED: Vulkan stereo pipeline not ready");
+    flightSetStatus("VIO_PYR", SubsysState::FAIL, "Vulkan stereo pyramid pipeline not ready");
+    flightLogRateLimited("vk_vio_pyr_ready", FlightLevel::FAIL, "VIO_PYR", 5000,
+                         "buildVioPyramids FAILED: Vulkan stereo pipeline not ready");
     return false;
   }
+  flightLogRecovered("vk_vio_pyr_mtx", "VIO_PYR", "buildVioPyramids lock acquired cleanly");
   impl_->last_vio_pyr_ns.store(Impl::steadyNowNs(), std::memory_order_relaxed);
 
   const uint32_t max_dim = impl_->limits.maxImageDimension2D;
@@ -2442,24 +2635,36 @@ bool VkComputeHub::buildVioPyramids(
     const size_t cam0_pyr_bytes = static_cast<size_t>(cam0_end_u32) * 4u;
     impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, cam0_pyr_bytes);
 
-    const auto* pyr_bytes_ptr = static_cast<const uint8_t*>(impl_->buf_stereo_pyr.mapped);
-    const int st_win = std::clamp(cfg.lk_win_size, 5, 41);
-    if (!ParallelPyrBuilder::instance().buildFromGpuPacked(
-            pyr_bytes_ptr, cam0_off_u32, st_stride_u32,
-            st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0)) {
-      return false;
+    // Copy Pass 1 readback out of mapped GPU buffer into thread-local scratch (~0.12 ms) so we
+    // can submit Pass 2 immediately (overlapping Adreno GPU Pass 2 with stereo0 CPU NEON unpack)
+    // and unlock `impl_->mtx` BEFORE stereo1 CPU NEON Scharr unpacking!
+    thread_local std::vector<uint8_t> pyr_readback_scratch;
+    if (pyr_readback_scratch.size() < pyr_bytes) {
+      pyr_readback_scratch.resize(pyr_bytes);
     }
-    {
-      std::vector<cv::Mat> mono_alias = out_stereo_pyr0;
-      on_mono_ready(mono_alias);
-    }
+    const auto* gpu_pyr_ptr = static_cast<const uint8_t*>(impl_->buf_stereo_pyr.mapped);
+    std::memcpy(pyr_readback_scratch.data(), gpu_pyr_ptr, cam0_pyr_bytes);
 
-    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+    const int st_win = std::clamp(cfg.lk_win_size, 5, 41);
+    const bool cancelled_after_p1 = (cancel_flag && cancel_flag->load(std::memory_order_acquire));
+    if (cancelled_after_p1) {
+      lock.unlock();
+      waiter_guard.release();
+      if (!ParallelPyrBuilder::instance().buildFromGpuPacked(
+              pyr_readback_scratch.data(), cam0_off_u32, st_stride_u32,
+              st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0)) {
+        return false;
+      }
+      {
+        std::vector<cv::Mat> mono_alias = out_stereo_pyr0;
+        on_mono_ready(mono_alias);
+      }
       out_stereo_pyr1.clear();
       return true;
     }
 
-    // Pass 2: Build `stereo1` (cam1 rectified) while VIO runs temporal KLT + PoseLib on `stereo0`.
+    // Pass 2: Launch `stereo1` (cam1 rectified) asynchronously on GPU right away so it overlaps
+    // `stereo0` CPU NEON Scharr unpacking + `on_mono_ready` wakeup!
     if (!impl_->beginCmd()) return false;
 
     const uint32_t raw1_words = (static_cast<uint32_t>(raw1.cols) + 3u) / 4u;
@@ -2512,11 +2717,37 @@ bool VkComputeHub::buildVioPyramids(
 
     impl_->cmdComputeToHostBarrier(impl_->cmd_buf);
 
-    if (!impl_->submitAndWait()) return false;
+    if (!impl_->submitAsync()) return false;
+
+    // Unpack `stereo0` from local scratch & wake `PRIME` while Adreno executes Pass 2!
+    if (!ParallelPyrBuilder::instance().buildFromGpuPacked(
+            pyr_readback_scratch.data(), cam0_off_u32, st_stride_u32,
+            st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0)) {
+      impl_->waitFence();
+      return false;
+    }
+    {
+      std::vector<cv::Mat> mono_alias = out_stereo_pyr0;
+      on_mono_ready(mono_alias);
+    }
+
+    if (!impl_->waitFence()) return false;
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+      lock.unlock();
+      waiter_guard.release();
+      out_stereo_pyr1.clear();
+      return true;
+    }
     impl_->invalidateBufRange(impl_->buf_stereo_pyr, cam0_pyr_bytes, pyr_bytes - cam0_pyr_bytes);
+    std::memcpy(pyr_readback_scratch.data() + cam0_pyr_bytes,
+                gpu_pyr_ptr + cam0_pyr_bytes,
+                pyr_bytes - cam0_pyr_bytes);
+    // Unlock `impl_->mtx` BEFORE CPU NEON Scharr unpacking of `stereo1` so other GPU lanes never stall!
+    lock.unlock();
+    waiter_guard.release();
 
     return ParallelPyrBuilder::instance().buildFromGpuPacked(
-        pyr_bytes_ptr, cam1_off_u32, st_stride_u32,
+        pyr_readback_scratch.data(), cam1_off_u32, st_stride_u32,
         st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr1);
   }
 
@@ -2672,10 +2903,21 @@ bool VkComputeHub::buildVioPyramids(
 
   if (!impl_->submitAndWait()) return false;
 
-  const auto* pyr_bytes_ptr = static_cast<const uint8_t*>(impl_->buf_stereo_pyr.mapped);
+  // Copy GPU readback into thread-local scratch (~0.25 ms at LPDDR5X speed) and IMMEDIATELY
+  // release `impl_->mtx` BEFORE running CPU NEON Scharr unpacking or `on_mono_ready(...)`,
+  // eliminating `VkComputeHub::mtx timed out (>22ms)` contention stalls!
+  impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);
+  thread_local std::vector<uint8_t> pyr_readback_scratch;
+  if (pyr_readback_scratch.size() < pyr_bytes) {
+    pyr_readback_scratch.resize(pyr_bytes);
+  }
+  std::memcpy(pyr_readback_scratch.data(), impl_->buf_stereo_pyr.mapped, pyr_bytes);
+  lock.unlock();
+  waiter_guard.release();
+
+  const uint8_t* pyr_bytes_ptr = pyr_readback_scratch.data();
   bool ok = true;
   if (want_mono && want_stereo && have_cam1) {
-    impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);
     const int m_win = std::clamp(mono_lk_win, 5, 41);
     const int st_win = std::clamp(cfg.lk_win_size, 5, 41);
     ok = ParallelPyrBuilder::instance().buildMonoAndStereoFromGpuPacked(
@@ -2689,11 +2931,7 @@ bool VkComputeHub::buildVioPyramids(
   } else if (!want_mono && want_stereo && have_cam1) {
     const int st_win = std::clamp(cfg.lk_win_size, 5, 41);
     if (on_mono_ready) {
-      // Single-submit eager-stereo0 unpack: compute both `stereo0 + stereo1` in ONE Vulkan fence
-      // (eliminating the 2nd driver submit/fence round-trip), unpack `stereo0` first (~0.4 ms) and
-      // wake `PRIME` immediately so seed setup overlaps with `stereo1` unpack (~0.4 ms).
-      const size_t cam0_pyr_bytes = static_cast<size_t>(cam0_end_u32) * 4u;
-      impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, cam0_pyr_bytes);
+      // Single-submit eager-stereo0 unpack (already unlocked from `impl_->mtx`!).
       ok = ParallelPyrBuilder::instance().buildFromGpuPacked(
           pyr_bytes_ptr, cam0_off_u32, st_stride_u32,
           st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0);
@@ -2702,7 +2940,6 @@ bool VkComputeHub::buildVioPyramids(
         on_mono_ready(mono_alias);
       }
       if (ok && !(cancel_flag && cancel_flag->load(std::memory_order_acquire))) {
-        impl_->invalidateBufRange(impl_->buf_stereo_pyr, cam0_pyr_bytes, pyr_bytes - cam0_pyr_bytes);
         ok = ParallelPyrBuilder::instance().buildFromGpuPacked(
             pyr_bytes_ptr, cam1_off_u32, st_stride_u32,
             st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr1);
@@ -2710,7 +2947,6 @@ bool VkComputeHub::buildVioPyramids(
         out_stereo_pyr1.clear();
       }
     } else {
-      impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);
       ok = ParallelPyrBuilder::instance().buildStereoFromGpuPacked(
           pyr_bytes_ptr, cam0_off_u32, cam1_off_u32, st_stride_u32,
           st_lvl_w, st_lvl_h, st_num_levels, st_win, out_stereo_pyr0, out_stereo_pyr1);
@@ -2720,7 +2956,6 @@ bool VkComputeHub::buildVioPyramids(
       }
     }
   } else if (!want_mono && want_stereo) {
-    impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);
     out_stereo_pyr1.clear();
     const int st_win = std::clamp(cfg.lk_win_size, 5, 41);
     ok = ParallelPyrBuilder::instance().buildFromGpuPacked(
@@ -2731,7 +2966,6 @@ bool VkComputeHub::buildVioPyramids(
       on_mono_ready(mono_alias);
     }
   } else if (want_mono) {
-    impl_->invalidateBufRange(impl_->buf_stereo_pyr, 0u, pyr_bytes);
     const int m_win = std::clamp(mono_lk_win, 5, 41);
     ok = ParallelPyrBuilder::instance().buildFromGpuPacked(
         pyr_bytes_ptr, mono_off_u32, mono_stride_u32,
@@ -3246,6 +3480,9 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   impl_->ensureInitialized();
   if (!impl_->uw_gate_ready) {
     VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: Vulkan uw_plane_gate pipeline not ready");
+    flightSetStatus("UW_GATE", SubsysState::FAIL, "uw_plane_gate pipeline not ready (bypassed)");
+    flightLogRateLimited("vk_uw_gate_nr", FlightLevel::FAIL, "UW_GATE", 5000,
+                         "runUwPlaneGatePhase1 FAILED: uw_plane_gate pipeline not ready (pts=%zu)", jobs.size());
     return false;
   }
   // Dedicated laser lane lock + command pool/buffer/fence: runs concurrently with buildVioPyramids
@@ -3253,6 +3490,9 @@ bool VkComputeHub::runUwPlaneGatePhase1(
   std::unique_lock<std::timed_mutex> lock(impl_->laser_mtx, std::chrono::milliseconds(25));
   if (!lock.owns_lock()) {
     VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: VkComputeHub::laser_mtx timed out after 25ms (pts=%zu)", jobs.size());
+    flightSetStatus("UW_GATE", SubsysState::FAIL, "laser_mtx timed out (>25ms)");
+    flightLogRateLimited("vk_uw_gate_mtx", FlightLevel::FAIL, "UW_GATE", 5000,
+                         "runUwPlaneGatePhase1 FAILED: laser_mtx timed out after 25ms (pts=%zu)", jobs.size());
     return false;
   }
   if (!impl_->uw_gate_ready) {
@@ -3373,8 +3613,13 @@ bool VkComputeHub::runUwPlaneGatePhase1(
 
   if (!impl_->submitLaserAndWait()) {
     VKHUB_LOGE("runUwPlaneGatePhase1 FAILED: submitLaserAndWait failed (pts=%u)", rawCount);
+    flightSetStatus("UW_GATE", SubsysState::FAIL, "GPU submit/wait failed (pts=%u)", rawCount);
+    flightLogRateLimited("vk_uw_gate_sub", FlightLevel::FAIL, "UW_GATE", 5000,
+                         "runUwPlaneGatePhase1 FAILED: submitLaserAndWait failed (pts=%u)", rawCount);
     return false;
   }
+  flightLogRecovered("vk_uw_gate_mtx", "UW_GATE", "runUwPlaneGatePhase1 GPU dispatch succeeded");
+  flightLogRecovered("vk_uw_gate_sub", "UW_GATE", "runUwPlaneGatePhase1 GPU dispatch succeeded");
   impl_->invalidateBuf(impl_->buf_uw_res);
 
   out_results.resize(rawCount);
@@ -3405,11 +3650,17 @@ bool VkComputeHub::classifyLaserRidgePoints(
   impl_->ensureInitialized();
   if (!impl_->laser_ridge_ready) {
     VKHUB_LOGE("classifyLaserRidgePoints FAILED: Vulkan laser_ridge_filter pipeline not ready");
+    flightSetStatus("LASER_RIDGE", SubsysState::FAIL, "laser_ridge_filter pipeline not ready");
+    flightLogRateLimited("vk_ridge_nr", FlightLevel::FAIL, "LASER_RIDGE", 5000,
+                         "classifyLaserRidgePoints FAILED: pipeline not ready (pts=%zu)", pts.size());
     return false;
   }
   std::unique_lock<std::timed_mutex> lock(impl_->laser_mtx, std::chrono::milliseconds(25));
   if (!lock.owns_lock()) {
     VKHUB_LOGE("classifyLaserRidgePoints FAILED: VkComputeHub::laser_mtx timed out after 25ms (pts=%zu)", pts.size());
+    flightSetStatus("LASER_RIDGE", SubsysState::FAIL, "laser_mtx timed out (>25ms)");
+    flightLogRateLimited("vk_ridge_mtx", FlightLevel::FAIL, "LASER_RIDGE", 5000,
+                         "classifyLaserRidgePoints FAILED: laser_mtx timed out after 25ms (pts=%zu)", pts.size());
     return false;
   }
   if (!impl_->laser_ridge_ready) {
@@ -3764,5 +4015,10 @@ bool VkComputeHub::estimateVoxelCameraNormalsGpu(
 }
 
 }  // namespace supervins
+
+extern "C" void vk_compute_hub_set_pipeline_cache_path(const char* path) {
+  std::lock_guard<std::mutex> lk(supervins::g_pipe_cache_path_mtx);
+  supervins::g_pipe_cache_path_override = (path && path[0]) ? std::string(path) : std::string();
+}
 
 #endif  // __ANDROID__ && !VIO_LOOP_HOST_TEST && !GLOBAL_RACO_BA_HOST_TEST

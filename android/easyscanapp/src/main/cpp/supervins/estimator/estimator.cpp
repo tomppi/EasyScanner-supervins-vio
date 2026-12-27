@@ -9,8 +9,168 @@
 
 #include "estimator.h"
 #include "../../raco_object_roi.h"
+#include <PoseLib/robust.h>
+#include <PoseLib/robust/bundle.h>
+#include <unordered_map>
 
 namespace {
+std::mutex g_est_readout_mtx;
+std::unordered_map<const Estimator *, double> g_est_cam0_readout;
+
+void setEstimatorReadoutSec(const Estimator *est, double readout_sec)
+{
+    if (!std::isfinite(readout_sec) || readout_sec < 0.0 || readout_sec > 0.1) return;
+    std::lock_guard<std::mutex> lk(g_est_readout_mtx);
+    g_est_cam0_readout[est] = readout_sec;
+}
+
+double getEstimatorReadoutSec(const Estimator *est)
+{
+    std::lock_guard<std::mutex> lk(g_est_readout_mtx);
+    auto it = g_est_cam0_readout.find(est);
+    return (it != g_est_cam0_readout.end()) ? it->second : 0.0;
+}
+
+void eraseEstimatorReadoutSec(const Estimator *est)
+{
+    std::lock_guard<std::mutex> lk(g_est_readout_mtx);
+    g_est_cam0_readout.erase(est);
+}
+inline Eigen::Matrix2d rotation2dFrom3d(const Eigen::Matrix3d &R)
+{
+    const double c = R(0, 0) + R(1, 1);
+    const double s = R(1, 0) - R(0, 1);
+    const double n = std::hypot(c, s);
+    Eigen::Matrix2d R2 = Eigen::Matrix2d::Identity();
+    if (n > 1e-6 && std::isfinite(n))
+    {
+        const double cn = c / n;
+        const double sn = s / n;
+        R2(0, 0) = cn;  R2(0, 1) = -sn;
+        R2(1, 0) = sn;  R2(1, 1) = cn;
+    }
+    return R2;
+}
+
+inline Eigen::Matrix2d rotateCov2d(const Eigen::Matrix2d &R2, double sxx, double sxy, double syy)
+{
+    Eigen::Matrix2d S;
+    S(0, 0) = sxx; S(0, 1) = sxy;
+    S(1, 0) = sxy; S(1, 1) = syy;
+    return R2 * S * R2.transpose();
+}
+
+inline const Eigen::Matrix2d &anisotropicStereoSqrtInfoForPair(
+    const FeaturePerId &feat, const FeaturePerFrame &fj,
+    const Eigen::Matrix2d &R_c1_c0_2d, bool isSameFrame, bool &usedAniso)
+{
+    // Calibrated for Unified RaCo + rectified stereo PyrLK: 0.95 px quadrature floor with
+    // [1.05, 6.0] px bounds matches SuperVINS's 1.8 px stereo baseline on median tracks while
+    // tightening crisp stereo corners (~1.24 px) and downweighting epipolar-aligned edges (up to 6 px).
+    constexpr double kStereoFloorPx = 0.95;
+    constexpr double kStereoMinSigma = 1.05;
+    constexpr double kStereoMaxSigma = 6.0;
+
+    if (isSameFrame)
+    {
+        if (fj.cached_st1_epoch == feat.host_epoch)
+        {
+            usedAniso = fj.cached_st1_used;
+            return fj.cached_st1_W;
+        }
+        const FeaturePerFrame &fi = feat.feature_per_frame[0];
+        if (fj.has_cov_right)
+        {
+            fj.cached_st1_used = true;
+            fj.cached_st1_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+                fj.covRight_xx, fj.covRight_xy, fj.covRight_yy,
+                kStereoFloorPx, kStereoMinSigma, kStereoMaxSigma,
+                ProjectionOneFrameTwoCamFactor::sqrt_info);
+        }
+        else if (fi.has_cov)
+        {
+            const Eigen::Matrix2d Sr = rotateCov2d(R_c1_c0_2d, fi.cov_xx, fi.cov_xy, fi.cov_yy);
+            fj.cached_st1_used = true;
+            fj.cached_st1_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+                Sr(0, 0), Sr(0, 1), Sr(1, 1),
+                kStereoFloorPx, kStereoMinSigma, kStereoMaxSigma,
+                ProjectionOneFrameTwoCamFactor::sqrt_info);
+        }
+        else
+        {
+            fj.cached_st1_used = false;
+            fj.cached_st1_W = ProjectionOneFrameTwoCamFactor::sqrt_info;
+        }
+        fj.cached_st1_epoch = feat.host_epoch;
+        usedAniso = fj.cached_st1_used;
+        return fj.cached_st1_W;
+    }
+
+    if (fj.cached_st2_epoch == feat.host_epoch)
+    {
+        usedAniso = fj.cached_st2_used;
+        return fj.cached_st2_W;
+    }
+    const FeaturePerFrame &fi = feat.feature_per_frame[0];
+    const bool have_i = fi.has_cov;
+    const bool have_j = fj.has_cov_right || fj.has_cov;
+    if (have_i && have_j)
+    {
+        const Eigen::Matrix2d Si = rotateCov2d(R_c1_c0_2d, fi.cov_xx, fi.cov_xy, fi.cov_yy);
+        Eigen::Matrix2d Sj;
+        if (fj.has_cov_right)
+        {
+            Sj(0, 0) = fj.covRight_xx; Sj(0, 1) = fj.covRight_xy;
+            Sj(1, 0) = fj.covRight_xy; Sj(1, 1) = fj.covRight_yy;
+        }
+        else
+        {
+            Sj = rotateCov2d(R_c1_c0_2d, fj.cov_xx, fj.cov_xy, fj.cov_yy);
+        }
+        const Eigen::Matrix2d Sm = 0.5 * (Si + Sj);
+        fj.cached_st2_used = true;
+        fj.cached_st2_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+            Sm(0, 0), Sm(0, 1), Sm(1, 1),
+            kStereoFloorPx, kStereoMinSigma, kStereoMaxSigma,
+            ProjectionTwoFrameTwoCamFactor::sqrt_info);
+    }
+    else if (have_j)
+    {
+        Eigen::Matrix2d Sj;
+        if (fj.has_cov_right)
+        {
+            Sj(0, 0) = fj.covRight_xx; Sj(0, 1) = fj.covRight_xy;
+            Sj(1, 0) = fj.covRight_xy; Sj(1, 1) = fj.covRight_yy;
+        }
+        else
+        {
+            Sj = rotateCov2d(R_c1_c0_2d, fj.cov_xx, fj.cov_xy, fj.cov_yy);
+        }
+        fj.cached_st2_used = true;
+        fj.cached_st2_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+            Sj(0, 0), Sj(0, 1), Sj(1, 1),
+            kStereoFloorPx, kStereoMinSigma, kStereoMaxSigma,
+            ProjectionTwoFrameTwoCamFactor::sqrt_info);
+    }
+    else if (have_i)
+    {
+        const Eigen::Matrix2d Si = rotateCov2d(R_c1_c0_2d, fi.cov_xx, fi.cov_xy, fi.cov_yy);
+        fj.cached_st2_used = true;
+        fj.cached_st2_W = ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfoCustom(
+            Si(0, 0), Si(0, 1), Si(1, 1),
+            kStereoFloorPx, kStereoMinSigma, kStereoMaxSigma,
+            ProjectionTwoFrameTwoCamFactor::sqrt_info);
+    }
+    else
+    {
+        fj.cached_st2_used = false;
+        fj.cached_st2_W = ProjectionTwoFrameTwoCamFactor::sqrt_info;
+    }
+    fj.cached_st2_epoch = feat.host_epoch;
+    usedAniso = fj.cached_st2_used;
+    return fj.cached_st2_W;
+}
+
 inline const Eigen::Matrix2d &anisotropicSqrtInfoForPair(
     const FeaturePerId &feat, const FeaturePerFrame &fj, bool &usedAniso)
 {
@@ -66,6 +226,7 @@ Estimator::~Estimator()
         processThread.join();
     }
     clearState();
+    eraseEstimatorReadoutSec(this);
 }
 
 void Estimator::clearState()
@@ -160,6 +321,8 @@ void Estimator::clearState()
     last_marginalization_parameter_blocks.clear();
 
     f_manager.clearState();
+    fast_lm_solver_.clearWorldLandmarkAnchors();
+    setEstimatorReadoutSec(this, 0.0);
 
     failure_occur = 0;
     stereo_init_fail_streak_ = 0;
@@ -584,6 +747,10 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     }
     ROS_DEBUG("new image coming ------------------------------------------");
     ROS_DEBUG("Adding feature points %lu", image.size());
+    if (cam0_readout_sec > 0.0)
+    {
+        setEstimatorReadoutSec(this, cam0_readout_sec);
+    }
     if (f_manager.addFeatureCheckParallax(frame_count, image, td, cam0_readout_sec)) // 检查特征的视差来判断边缘化情况（判断是否为加入滑窗的关键帧），同时这个函数也会将特征推入feature_manager
     {
         marginalization_flag = MARGIN_OLD; // 要是当前帧特征质量好，就把最老的关键帧边缘化掉
@@ -699,6 +866,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                 bool stereoInitOk = false;
                 bool finiteOk = true;
                 double maxBa = 0.0, maxBg = 0.0, maxV = 0.0;
+                double maxBaDev = 0.0, maxBgDev = 0.0;
                 if (triangulated >= 8)
                 {
                     Vector3d pBackup[WINDOW_SIZE + 1];
@@ -750,11 +918,24 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                         if (bg_segs >= 4)
                         {
                             const Vector3d delta_bg = A_bg.ldlt().solve(b_bg);
-                            ROS_INFO("solveGyroscopeBias: delta_bg=(%.4f,%.4f,%.4f) |dbg|=%.4f",
-                                     delta_bg.x(), delta_bg.y(), delta_bg.z(), delta_bg.norm());
-                            if (delta_bg.allFinite() && delta_bg.norm() < 0.08)
+                            ROS_INFO("solveGyroscopeBias: delta_bg=(%.4f,%.4f,%.4f) |dbg|=%.4f (hasPrior=%d)",
+                                     delta_bg.x(), delta_bg.y(), delta_bg.z(), delta_bg.norm(),
+                                     has_bias_prior_ ? 1 : 0);
+                            const double max_dbg = has_bias_prior_ ? 0.025 : 0.08;
+                            if (delta_bg.allFinite() && delta_bg.norm() < max_dbg)
                             {
-                                const Vector3d new_bg = Bgs[0] + delta_bg;
+                                Vector3d new_bg = Bgs[0] + delta_bg;
+                                if (has_bias_prior_)
+                                {
+                                    // Keep calibrated IMU gyro bias prior anchored within +-0.015 rad/s (~0.86 deg/s)
+                                    // during stereo init/reboot so noisy short tracks can never blow bg to -2 deg/s.
+                                    const Vector3d from_prior = new_bg - prior_bg_;
+                                    const double fp_norm = from_prior.norm();
+                                    if (fp_norm > 0.015)
+                                    {
+                                        new_bg = prior_bg_ + from_prior * (0.015 / fp_norm);
+                                    }
+                                }
                                 if (new_bg.allFinite() && new_bg.norm() < 0.25)
                                 {
                                     for (int k = 0; k <= WINDOW_SIZE; k++)
@@ -780,9 +961,18 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                         }
                         maxBa = std::max(maxBa, Bas[k].norm());
                         maxBg = std::max(maxBg, Bgs[k].norm());
+                        if (has_bias_prior_)
+                        {
+                            maxBaDev = std::max(maxBaDev, (Bas[k] - prior_ba_).norm());
+                            maxBgDev = std::max(maxBgDev, (Bgs[k] - prior_bg_).norm());
+                        }
                         maxV = std::max(maxV, Vs[k].norm());
                     }
-                    if (finiteOk && maxBa < 1.5 && maxBg < 0.25 && maxV < 3.0)
+                    // Reject unphysical initial bias jumps so short stereo windows never accept
+                    // a 10-14 deg/s gyro bias or ~6 deg gravity/accel-bias tilt on startup/reboot.
+                    const bool bgInitOk = has_bias_prior_ ? (maxBgDev < 0.030 && maxBg < 0.10) : (maxBg < 0.08);
+                    const bool baInitOk = has_bias_prior_ ? (maxBaDev < 0.45 && maxBa < 1.2) : (maxBa < 1.2);
+                    if (finiteOk && baInitOk && bgInitOk && maxV < 3.0)
                     {
                         last_R = Rs[WINDOW_SIZE];
                         last_P = Ps[WINDOW_SIZE];
@@ -807,8 +997,8 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                         }
                         slideWindow();
                         stereoInitOk = true;
-                        ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated, max|ba|=%.3f max|bg|=%.4f max|v|=%.2f)",
-                                 triangulated, maxBa, maxBg, maxV);
+                        ROS_INFO("Stereo+IMU Initialization finish! (%d triangulated, max|ba|=%.3f(d=%.3f) max|bg|=%.4f(d=%.4f) max|v|=%.2f)",
+                                 triangulated, maxBa, maxBaDev, maxBg, maxBgDev, maxV);
                     }
                     if (!stereoInitOk)
                     {
@@ -863,8 +1053,8 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                         }
                         else
                         {
-                            ROS_WARN("Stereo+IMU init deferred (streak=%d, tri=%d, finite=%d, max|ba|=%.2f max|bg|=%.3f max|v|=%.2f)",
-                                     stereo_init_fail_streak_, triangulated, finiteOk ? 1 : 0, maxBa, maxBg, maxV);
+                            ROS_WARN("Stereo+IMU init deferred (streak=%d, tri=%d, finite=%d, max|ba|=%.2f(d=%.2f) max|bg|=%.3f(d=%.3f) max|v|=%.2f)",
+                                     stereo_init_fail_streak_, triangulated, finiteOk ? 1 : 0, maxBa, maxBaDev, maxBg, maxBgDev, maxV);
                         }
                     }
                     // If stereo features exist but bias/velocity fail persistently (e.g. initFirstIMUPose
@@ -1100,22 +1290,82 @@ bool Estimator::initialStructure()
                      pts_3_vector.size(), i, sfm_tracked_points.size());
             return false;
         }
-        // 求解PnP，这里可以看出，有一帧要是没求解出来，整个initialStructure就算失败了
-        if (!cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, 1))
+        // Robust PoseLib LO-RANSAC P3P + Cauchy bundle adjustment (replacing un-robust cv::solvePnP),
+        // with clean fallback to cv::solvePnP only if PoseLib fails to find >= 6 inliers.
+        bool pnp_solved = false;
+        MatrixXd R_pnp, tmp_R_pnp;
+        MatrixXd T_pnp;
         {
-            if (!cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, false, cv::SOLVEPNP_EPNP))
+            const double focal_px = std::max(150.0, FOCAL_LENGTH);
+            const double reproj_thr = 6.0 / focal_px;
+            std::vector<poselib::Point2D> pImg;
+            std::vector<poselib::Point3D> pObj;
+            pImg.reserve(pts_2_vector.size());
+            pObj.reserve(pts_3_vector.size());
+            for (size_t k = 0; k < pts_3_vector.size(); ++k)
             {
-                ROS_WARN("initialStructure: all_image_frame solvePnP failed (pts=%zu, i=%d)", pts_3_vector.size(), i);
-                return false;
+                pImg.emplace_back(pts_2_vector[k].x, pts_2_vector[k].y);
+                pObj.emplace_back(pts_3_vector[k].x, pts_3_vector[k].y, pts_3_vector[k].z);
+            }
+            poselib::RansacOptions rOpt;
+            rOpt.max_iterations = 300;
+            rOpt.min_iterations = 20;
+            rOpt.success_prob = 0.99;
+            rOpt.max_reproj_error = reproj_thr;
+            rOpt.progressive_sampling = true;
+            rOpt.score_initial_model = true;
+            rOpt.seed = 42;
+
+            poselib::CameraPose pose_pnp(R_inital, P_inital);
+            std::vector<char> inliers;
+            const poselib::RansacStats stats = poselib::ransac_pnp(pImg, pObj, rOpt, &pose_pnp, &inliers);
+            if (stats.num_inliers >= 6 && inliers.size() == pObj.size() &&
+                pose_pnp.R().allFinite() && pose_pnp.t.allFinite())
+            {
+                std::vector<poselib::Point2D> inl2;
+                std::vector<poselib::Point3D> inl3;
+                inl2.reserve(stats.num_inliers);
+                inl3.reserve(stats.num_inliers);
+                for (size_t k = 0; k < inliers.size(); ++k)
+                {
+                    if (inliers[k])
+                    {
+                        inl2.push_back(pImg[k]);
+                        inl3.push_back(pObj[k]);
+                    }
+                }
+                if (inl2.size() >= 6)
+                {
+                    poselib::BundleOptions bOpt;
+                    bOpt.loss_type = poselib::BundleOptions::CAUCHY;
+                    bOpt.loss_scale = reproj_thr;
+                    poselib::bundle_adjust(inl2, inl3, &pose_pnp, bOpt);
+                }
+                if (pose_pnp.R().allFinite() && pose_pnp.t.allFinite())
+                {
+                    tmp_R_pnp = pose_pnp.R();
+                    R_pnp = tmp_R_pnp.transpose();
+                    T_pnp = R_pnp * (-pose_pnp.t);
+                    pnp_solved = true;
+                }
             }
         }
-        cv::Rodrigues(rvec, r);
-        MatrixXd R_pnp, tmp_R_pnp;
-        cv::cv2eigen(r, tmp_R_pnp);
-        R_pnp = tmp_R_pnp.transpose();
-        MatrixXd T_pnp;
-        cv::cv2eigen(t, T_pnp);
-        T_pnp = R_pnp * (-T_pnp);
+        if (!pnp_solved)
+        {
+            if (!cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, 1))
+            {
+                if (!cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, false, cv::SOLVEPNP_EPNP))
+                {
+                    ROS_WARN("initialStructure: all_image_frame solvePnP failed (pts=%zu, i=%d)", pts_3_vector.size(), i);
+                    return false;
+                }
+            }
+            cv::Rodrigues(rvec, r);
+            cv::cv2eigen(r, tmp_R_pnp);
+            R_pnp = tmp_R_pnp.transpose();
+            cv::cv2eigen(t, T_pnp);
+            T_pnp = R_pnp * (-T_pnp);
+        }
         frame_it->second.R = R_pnp * RIC[0].transpose();
         frame_it->second.T = T_pnp;
     }
@@ -1320,6 +1570,12 @@ void Estimator::double2vector()
             .normalized().toRotationMatrix();
         const Matrix3d M = origin_R0_mat * R0_ceres.transpose();
         const double psi = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+
+        // Always enforce the exact 4-DoF (XYZ + Z-yaw) gauge lock on frame 0.
+        // Stereo+IMU has an unobservable 4-DoF world nullspace whose FEJ/marginalization
+        // residual can pull para_Pose[0] several degrees per solve; cancelling `psi` and
+        // anchoring `origin_P0` eliminates that nullspace drift completely, while
+        // `VioLoopCloser` (`PoseGraph6DoF`) owns locking live poses onto Pre-Scan BA anchors.
         const double c = std::cos(psi);
         const double s = std::sin(psi);
         Matrix3d rot_diff = Matrix3d::Identity();
@@ -1391,29 +1647,39 @@ void Estimator::double2vector()
 
 bool Estimator::failureDetection()
 {
+    char reasonBuf[96];
     if (!Ps[WINDOW_SIZE].allFinite() || !Vs[WINDOW_SIZE].allFinite() || !Rs[WINDOW_SIZE].allFinite())
     {
+        last_failure_reason = "non-finite VIO state";
         ROS_ERROR("non-finite VIO state detected, rebooting estimator");
         return true;
     }
     if (Bas[WINDOW_SIZE].norm() > 2.5)
     {
+        std::snprintf(reasonBuf, sizeof(reasonBuf), "big IMU acc bias (%.3f > 2.5)", Bas[WINDOW_SIZE].norm());
+        last_failure_reason = reasonBuf;
         ROS_WARN("big IMU acc bias estimation %.3f, rebooting", Bas[WINDOW_SIZE].norm());
         return true;
     }
     if (Bgs[WINDOW_SIZE].norm() > 0.5)
     {
+        std::snprintf(reasonBuf, sizeof(reasonBuf), "big IMU gyr bias (%.3f > 0.5)", Bgs[WINDOW_SIZE].norm());
+        last_failure_reason = reasonBuf;
         ROS_WARN("big IMU gyr bias estimation %.3f, rebooting", Bgs[WINDOW_SIZE].norm());
         return true;
     }
     if (Vs[WINDOW_SIZE].norm() > 8.0)
     {
+        std::snprintf(reasonBuf, sizeof(reasonBuf), "runaway velocity |v|=%.2f m/s", Vs[WINDOW_SIZE].norm());
+        last_failure_reason = reasonBuf;
         ROS_WARN("runaway velocity |v|=%.2f m/s, rebooting", Vs[WINDOW_SIZE].norm());
         return true;
     }
     Vector3d tmp_P = Ps[WINDOW_SIZE];
     if ((tmp_P - last_P).norm() > 2.0)
     {
+        std::snprintf(reasonBuf, sizeof(reasonBuf), "big position jump %.3f m", (tmp_P - last_P).norm());
+        last_failure_reason = reasonBuf;
         ROS_WARN("big position jump %.3f m, rebooting", (tmp_P - last_P).norm());
         return true;
     }
@@ -1770,7 +2036,34 @@ void Estimator::optimization()
     {
         openExEstimation = 1;
     }
-    const bool est_td = (ESTIMATE_TD && !(Vs[0].norm() < 0.2));
+    double td_speed_mps = Vs[0].allFinite() ? Vs[0].norm() : 0.0;
+    if (frame_count > 0 && frame_count <= WINDOW_SIZE && Vs[frame_count].allFinite())
+    {
+        td_speed_mps = std::max(td_speed_mps, Vs[frame_count].norm());
+    }
+    double td_omega_radps = 0.0;
+    if (USE_IMU && frame_count > 0 && frame_count <= WINDOW_SIZE)
+    {
+        const int k_beg = std::max(1, frame_count - 2);
+        double w_sum = 0.0;
+        int w_cnt = 0;
+        for (int k = k_beg; k <= frame_count; ++k)
+        {
+            const Vector3d &bg_k = Bgs[k];
+            for (const auto &gyr : angular_velocity_buf[k])
+            {
+                const Vector3d w = gyr - bg_k;
+                if (w.allFinite())
+                {
+                    w_sum += w.norm();
+                    ++w_cnt;
+                }
+            }
+        }
+        if (w_cnt > 0) td_omega_radps = w_sum / static_cast<double>(w_cnt);
+    }
+    // Relax ESTIMATE_TD threshold from 0.20 -> 0.08 m/s (or omega >= 0.15 rad/s) so slow handheld scans converge td.
+    const bool est_td = (ESTIMATE_TD && (td_speed_mps >= 0.08 || td_omega_radps >= 0.15));
 
     // Fast incremental local BA on discarded MARGIN_SECOND_NEW non-keyframes (~85-90% of 60 Hz
     // frames): hold settled older keyframe poses/biases [0 .. WINDOW_SIZE-3], extrinsics, and td
@@ -1941,17 +2234,31 @@ void Estimator::optimization()
     };
     if (USE_IMU)
     {
-        // Soft accel-bias prior on oldest slot para_SpeedBias[0] (NEVER marginalized so it never
-        // double-counts): lifts the stationary (gravity-tilt, ba) nullspace ~7000x while remaining
-        // gentle enough (sigma = 0.35 m/s^2) for real motion to solve true MEMS bias freely (P0-01).
+        // Soft accel & gyro bias priors on oldest slot para_SpeedBias[0] (NEVER marginalized so
+        // they never double-count): lifts the stationary (gravity-tilt, ba) nullspace and prevents
+        // short-baseline stereo / init tremor from pulling bg to 0.15-0.25 rad/s while still
+        // letting real MEMS thermal drift settle freely (P0-01).
         const Eigen::Vector3d ba_anchor = has_bias_prior_ ? prior_ba_ : Eigen::Vector3d::Zero();
+        const Eigen::Vector3d bg_anchor = has_bias_prior_ ? prior_bg_ : Eigen::Vector3d::Zero();
+        const double sigma_ba = has_bias_prior_
+            ? ((solver_flag == INITIAL) ? 0.15 : 0.25)
+            : 0.35;
+        const double sigma_bg = has_bias_prior_
+            ? ((solver_flag == INITIAL) ? 0.008 : 0.015)
+            : 0.040;
         if (use_fast_lm)
         {
             if (freeze_before == 0)
-                fast_lm_solver_.setAccelBiasPrior(ba_anchor, 0.35);
+            {
+                fast_lm_solver_.setAccelBiasPrior(ba_anchor, sigma_ba);
+                fast_lm_solver_.setGyroBiasPrior(bg_anchor, sigma_bg);
+            }
         }
         else
-            ceres_problem->AddResidualBlock(new AccelBiasPriorFactor(ba_anchor, 0.35), NULL, para_SpeedBias[0]);
+        {
+            ceres_problem->AddResidualBlock(new AccelBiasPriorFactor(ba_anchor, sigma_ba), NULL, para_SpeedBias[0]);
+            ceres_problem->AddResidualBlock(new GyroBiasPriorFactor(bg_anchor, sigma_bg), NULL, para_SpeedBias[0]);
+        }
 
         ceres::LossFunction *zupt_loss = nullptr;
         bool any_zupt = false;
@@ -2033,6 +2340,7 @@ void Estimator::optimization()
     last_zupt_weight_ = newest_eval.weight;
     last_zupt_newest_ = newest_eval.seg_freeze;
 
+    const Eigen::Matrix2d R_c1_c0_2d = STEREO ? rotation2dFrom3d(ric[1].transpose() * ric[0]) : Eigen::Matrix2d::Identity();
     int f_m_cnt = 0;
     int vis_mono_cnt = 0;
     int vis_st2_cnt = 0;
@@ -2096,30 +2404,40 @@ void Estimator::optimization()
                 const Vector3d &pts_j_right = it_per_frame.pointRight;
                 if (imu_i != imu_j)
                 {
+                    bool usedStereoAniso = false;
+                    const Eigen::Matrix2d &sqrtInfoSt2 = anisotropicStereoSqrtInfoForPair(
+                        it_per_id, it_per_frame, R_c1_c0_2d, /*isSameFrame=*/false, usedStereoAniso);
                     if (use_fast_lm)
                     {
                         fast_lm_solver_.addStereo2Obs(
                             solver_feat_idx, imu_j, pts_j_right,
-                            it_per_frame.velocityRight, it_per_frame.cur_td);
+                            it_per_frame.velocityRight, it_per_frame.cur_td, sqrtInfoSt2);
                     }
                     else
                     {
-                        ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
-                                                                                               f0.cur_td, it_per_frame.cur_td);
+                        ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(
+                            pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
+                            f0.cur_td, it_per_frame.cur_td,
+                            usedStereoAniso ? &sqrtInfoSt2 : nullptr);
                         ceres_problem->AddResidualBlock(f, getVisualLoss(), para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
                     }
                     ++vis_st2_cnt;
                 }
                 else
                 {
+                    bool usedStereoAniso = false;
+                    const Eigen::Matrix2d &sqrtInfoSt1 = anisotropicStereoSqrtInfoForPair(
+                        it_per_id, it_per_frame, R_c1_c0_2d, /*isSameFrame=*/true, usedStereoAniso);
                     if (use_fast_lm)
                     {
-                        fast_lm_solver_.addStereo1Obs(solver_feat_idx, pts_j_right);
+                        fast_lm_solver_.addStereo1Obs(solver_feat_idx, pts_j_right, sqrtInfoSt1);
                     }
                     else
                     {
-                        ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
-                                                                                               f0.cur_td, it_per_frame.cur_td);
+                        ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(
+                            pts_i, pts_j_right, f0.velocity, it_per_frame.velocityRight,
+                            f0.cur_td, it_per_frame.cur_td,
+                            usedStereoAniso ? &sqrtInfoSt1 : nullptr);
                         ceres_problem->AddResidualBlock(f, getVisualLoss(), para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
                     }
                     ++vis_st1_cnt;
@@ -2300,7 +2618,46 @@ void Estimator::optimization()
                     const double sigma_z = std::max(laser_sig_min, laser_sig_rel * z_lj);
                     if (use_fast_lm)
                     {
-                        fast_lm_solver_.addLaserCrossFactor(solver_f_idx, imu_j, z_lj, sigma_z, laser_cauchy);
+                        const double rs_skew_s = (ROLLING_SHUTTER && USE_IMU) ? getEstimatorReadoutSec(this) : 0.0;
+                        if (rs_skew_s > 1e-5 && rs_skew_s < 0.06)
+                        {
+                            // Rolling-shutter row-time warp dt = skew_s * (v_norm - 0.5) in target camera frame j.
+                            double v_norm = std::clamp(0.5 + (FOCAL_LENGTH / std::max(1, ROW)) * ray_j.y(), 0.0, 1.0);
+                            const int rel_j = imu_j - imu_i;
+                            if (rel_j >= 0 && rel_j < static_cast<int>(it_per_id.feature_per_frame.size()) && ROW > 0)
+                            {
+                                const double uv_y = it_per_id.feature_per_frame[rel_j].uv.y();
+                                if (std::isfinite(uv_y) && uv_y >= 0.0 && uv_y <= static_cast<double>(ROW))
+                                {
+                                    v_norm = uv_y / static_cast<double>(ROW);
+                                }
+                            }
+                            const int buf_k = (imu_j > 0 && !angular_velocity_buf[imu_j].empty())
+                                ? imu_j
+                                : ((imu_j + 1 <= frame_count && !angular_velocity_buf[imu_j + 1].empty()) ? (imu_j + 1) : -1);
+                            Vector3d omega_imu_j = Vector3d::Zero();
+                            if (buf_k >= 0)
+                            {
+                                const Vector3d &bg_k = Bgs[imu_j];
+                                int cnt_w = 0;
+                                for (const auto &g_s : angular_velocity_buf[buf_k])
+                                {
+                                    const Vector3d w = g_s - bg_k;
+                                    if (w.allFinite()) { omega_imu_j += w; ++cnt_w; }
+                                }
+                                if (cnt_w > 0) omega_imu_j /= static_cast<double>(cnt_w);
+                            }
+                            const Vector3d omega_cam_j = ric[0].transpose() * omega_imu_j;
+                            const Vector3d vel_cam_j = ric[0].transpose() *
+                                (Rs[imu_j].transpose() * Vs[imu_j] + omega_imu_j.cross(tic[0]));
+                            fast_lm_solver_.addLaserCrossFactorRs(
+                                solver_f_idx, imu_j, z_lj, sigma_z, laser_cauchy,
+                                v_norm, rs_skew_s, omega_cam_j, vel_cam_j);
+                        }
+                        else
+                        {
+                            fast_lm_solver_.addLaserCrossFactor(solver_f_idx, imu_j, z_lj, sigma_z, laser_cauchy);
+                        }
                     }
                     else
                     {
@@ -2316,8 +2673,71 @@ void Estimator::optimization()
     }
     last_laser_factors_ = laser_factor_cnt;
 
-    ROS_DEBUG("visual measurement count: %d laser depth factors: %d",
-              f_m_cnt, laser_factor_cnt);
+    // Phase 3B: Wire Pre-Scan BA locked world landmarks into FastSchurLmSolver::addSplatFactor
+    // with conservative Huber scale (~3.0 px) and metric weight cap so the 60 Hz sliding window
+    // stays tightly anchored against accumulated drift at negligible CPU cost (~0.01 ms).
+    int splat_factor_cnt = 0;
+    if (use_fast_lm && solver_flag == NON_LINEAR)
+    {
+        const auto world_anchors = fast_lm_solver_.worldLandmarkAnchors();
+        if (!world_anchors.empty())
+        {
+            std::unordered_map<int, size_t> anchor_by_fid;
+            anchor_by_fid.reserve(world_anchors.size() * 2 + 16);
+            for (size_t ai = 0; ai < world_anchors.size(); ++ai)
+            {
+                if (world_anchors[ai].feature_id >= 0 && world_anchors[ai].p_w.allFinite())
+                {
+                    anchor_by_fid[world_anchors[ai].feature_id] = ai;
+                }
+            }
+            const double focal_px = std::max(150.0, FOCAL_LENGTH);
+            constexpr int kMaxSplatFactors = 256;
+            for (const auto &it_per_id : f_manager.feature)
+            {
+                if (splat_factor_cnt >= kMaxSplatFactors) break;
+                auto ait = anchor_by_fid.find(it_per_id.feature_id);
+                if (ait == anchor_by_fid.end()) continue;
+                const auto &anc = world_anchors[ait->second];
+                const int host = it_per_id.start_frame;
+                if (host < 0 || host > frame_count) continue;
+                // Optional 3D consistency guard when local VIO already triangulated this track.
+                if (it_per_id.estimated_depth > 0.08 && it_per_id.estimated_depth < 15.0)
+                {
+                    const Vector3d p_w_est = Rs[host] * (ric[0] * (it_per_id.feature_per_frame[0].point * it_per_id.estimated_depth) + tic[0]) + Ps[host];
+                    if (p_w_est.allFinite() && (p_w_est - anc.p_w).norm() > 0.06)
+                    {
+                        continue;
+                    }
+                }
+                const int n_obs = static_cast<int>(it_per_id.feature_per_frame.size());
+                for (int k = 0; k < n_obs && splat_factor_cnt < kMaxSplatFactors; ++k)
+                {
+                    const int w = host + k;
+                    if (w < freeze_before || w > frame_count) continue;
+                    const auto &fk = it_per_id.feature_per_frame[k];
+                    const Vector3d pc = ric[0].transpose() * (Rs[w].transpose() * (anc.p_w - Ps[w]) - tic[0]);
+                    if (!pc.allFinite() || pc.z() <= 0.08 || pc.z() > 4.0) continue;
+                    const Vector2d uv_norm = fk.point.head<2>();
+                    const Vector2d err_norm(pc.x() / pc.z() - uv_norm.x(), pc.y() / pc.z() - uv_norm.y());
+                    const double reproj_px = err_norm.norm() * focal_px;
+                    if (!std::isfinite(reproj_px) || reproj_px > 36.0) continue;
+                    const double sigma_m = std::clamp(anc.sigma_m, 0.0025, 0.015);
+                    const double sig_px = std::clamp(
+                        std::hypot(1.8, (sigma_m / std::max(0.20, pc.z())) * focal_px),
+                        2.0, 6.0);
+                    const Eigen::Matrix2d W_splat = (focal_px / sig_px) * Eigen::Matrix2d::Identity();
+                    const double huber_px = std::clamp(anc.huber_px, 1.5, 4.0);
+                    const double huber_delta = std::clamp(huber_px / sig_px, 1.0, 2.5);
+                    fast_lm_solver_.addSplatFactor(w, anc.p_w, uv_norm, W_splat, huber_delta);
+                    ++splat_factor_cnt;
+                }
+            }
+        }
+    }
+
+    ROS_DEBUG("visual measurement count: %d laser depth factors: %d splat factors: %d",
+              f_m_cnt, laser_factor_cnt, splat_factor_cnt);
     // printf("prepare for ceres: %f \n", t_prepare.toc());
 
     const double base_solver_time = (solver_time_override_sec_ > 0.0) ? solver_time_override_sec_ : SOLVER_TIME;
@@ -2573,8 +2993,13 @@ void Estimator::optimization()
                             Vector3d pts_j_right = it_per_frame.pointRight;
                             if (imu_i != imu_j)
                             {
-                                ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                                       it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
+                                bool usedStereoAniso = false;
+                                const Eigen::Matrix2d &sqrtInfoSt2 = anisotropicStereoSqrtInfoForPair(
+                                    it_per_id, it_per_frame, R_c1_c0_2d, /*isSameFrame=*/false, usedStereoAniso);
+                                ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(
+                                    pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
+                                    it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td,
+                                    usedStereoAniso ? &sqrtInfoSt2 : nullptr);
                                 ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, marg_vis_loss_ptr,
                                                                                                vector<double *>{para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
                                                                                                vector<int>{0, 4});
@@ -2582,8 +3007,13 @@ void Estimator::optimization()
                             }
                             else
                             {
-                                ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
-                                                                                                       it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
+                                bool usedStereoAniso = false;
+                                const Eigen::Matrix2d &sqrtInfoSt1 = anisotropicStereoSqrtInfoForPair(
+                                    it_per_id, it_per_frame, R_c1_c0_2d, /*isSameFrame=*/true, usedStereoAniso);
+                                ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(
+                                    pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
+                                    it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td,
+                                    usedStereoAniso ? &sqrtInfoSt1 : nullptr);
                                 ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(f, marg_vis_loss_ptr,
                                                                                                vector<double *>{para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]},
                                                                                                vector<int>{2});
@@ -2964,25 +3394,72 @@ void Estimator::outliersRejection(set<int> &removeIndex)
             }
             if (STEREO && it_per_frame.is_stereo)
             {
+                const Eigen::Matrix2d R_c1_c0_2d_rej = rotation2dFrom3d(ric[1].transpose() * ric[0]);
                 if (imu_i != imu_j)
                 {
                     Vector3d pts_j_right = it_per_frame.pointRight;
                     pts_j_right.x() -= dt_j * it_per_frame.velocityRight.x();
                     pts_j_right.y() -= dt_j * it_per_frame.velocityRight.y();
-                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
-                                                         Rs[imu_j], Ps[imu_j], ric[1], tic[1],
-                                                         depth, pts_i, pts_j_right);
-                    err += tmp_error;
+                    bool usedStAniso = false;
+                    const Eigen::Matrix2d &W_st = anisotropicStereoSqrtInfoForPair(
+                        it_per_id, it_per_frame, R_c1_c0_2d_rej, /*isSameFrame=*/false, usedStAniso);
+                    if (usedStAniso)
+                    {
+                        Vector3d pts_w = Rs[imu_i] * (ric[0] * (depth * pts_i) + tic[0]) + Ps[imu_i];
+                        Vector3d pts_cj = ric[1].transpose() * (Rs[imu_j].transpose() * (pts_w - Ps[imu_j]) - tic[1]);
+                        if (!pts_cj.allFinite() || pts_cj.z() <= 1e-4)
+                        {
+                            hardOutlier = true;
+                            err += 1.0;
+                        }
+                        else
+                        {
+                            Vector2d res = (pts_cj / pts_cj.z()).head<2>() - pts_j_right.head<2>();
+                            if (res.norm() * FOCAL_LENGTH > 9.0) hardOutlier = true;
+                            const double tmp_error = 1.8 * (W_st * res).norm() / FOCAL_LENGTH;
+                            err += tmp_error;
+                        }
+                    }
+                    else
+                    {
+                        double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
+                                                             Rs[imu_j], Ps[imu_j], ric[1], tic[1],
+                                                             depth, pts_i, pts_j_right);
+                        err += tmp_error;
+                    }
                     errCnt++;
                 }
                 else
                 {
                     // Same-frame stereo obs are already synchronized to t_obs0 (matching ProjectionOneFrameTwoCamFactor).
                     Vector3d pts_j_right_raw = it_per_frame.pointRight;
-                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
-                                                         Rs[imu_j], Ps[imu_j], ric[1], tic[1],
-                                                         depth, pts_i_raw, pts_j_right_raw);
-                    err += tmp_error;
+                    bool usedStAniso = false;
+                    const Eigen::Matrix2d &W_st = anisotropicStereoSqrtInfoForPair(
+                        it_per_id, it_per_frame, R_c1_c0_2d_rej, /*isSameFrame=*/true, usedStAniso);
+                    if (usedStAniso)
+                    {
+                        Vector3d pts_w = Rs[imu_i] * (ric[0] * (depth * pts_i_raw) + tic[0]) + Ps[imu_i];
+                        Vector3d pts_cj = ric[1].transpose() * (Rs[imu_j].transpose() * (pts_w - Ps[imu_j]) - tic[1]);
+                        if (!pts_cj.allFinite() || pts_cj.z() <= 1e-4)
+                        {
+                            hardOutlier = true;
+                            err += 1.0;
+                        }
+                        else
+                        {
+                            Vector2d res = (pts_cj / pts_cj.z()).head<2>() - pts_j_right_raw.head<2>();
+                            if (res.norm() * FOCAL_LENGTH > 9.0) hardOutlier = true;
+                            const double tmp_error = 1.8 * (W_st * res).norm() / FOCAL_LENGTH;
+                            err += tmp_error;
+                        }
+                    }
+                    else
+                    {
+                        double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0],
+                                                             Rs[imu_j], Ps[imu_j], ric[1], tic[1],
+                                                             depth, pts_i_raw, pts_j_right_raw);
+                        err += tmp_error;
+                    }
                     errCnt++;
                 }
             }

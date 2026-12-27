@@ -204,7 +204,7 @@
             app:useSimpleSummaryProvider="true" />
         <ListPreference
             android:key="vio_uw_fov_crop"
-            android:title="Ultrawide VIO FOV (RaCo crop)"
+            android:title="Ultrawide VIO FOV crop"
             android:defaultValue="1.0"
             android:entries="@array/vio_uw_fov_crop_labels"
             android:entryValues="@array/vio_uw_fov_crop_values"

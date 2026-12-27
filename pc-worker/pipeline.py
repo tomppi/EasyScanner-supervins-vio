@@ -1,0 +1,1060 @@
+"""
+End-to-end EasyScanner PC CUDA Reconstruction Pipeline.
+
+Drives EasyScanner's exact compiled C++ core (`libpc_worker_core.so`) with PyTorch CUDA
+RaCo + ALIKED + Pure ALL-pairs LightGlue+, Upgrade #1 Full-Scan Laser Depth BA,
+Session-Only 3-DoF Laser Plane Refinement, Upgrade #2 2-Stage Cross-Sweep Laser P2Pl,
+metric binary `.ply` export (Laser-Only & Fusion), and `gsplat` CUDA 3DGS Splat training.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import numpy as np
+
+from models import CudaOfflineBaModels
+from splat_trainer import HAS_GSPLAT, train_gaussian_splat_cuda
+from trajectory import (
+    export_laser_ply,
+    export_poisson_mesh_ply,
+    isolate_object_only_points,
+    load_deltas_6dof,
+    load_scan_box_aabb_m,
+    polish_frames_csv,
+    polish_splat_manifest,
+    refine_laser_plane_post_ba,
+    taubin_smooth_mesh_ply,
+    write_laser_ply_from_xyz_m,
+)
+
+# C callback signatures matching pc_worker_core.cpp
+EXTRACT_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+)
+
+EXTRACT_CB_V2_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+)
+
+MATCH_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.c_int,
+)
+
+MATCH_CB_V2_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int,
+)
+
+PROGRESS_CB_TYPE = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_char_p,
+    ctypes.c_int,
+    ctypes.c_char_p,
+)
+
+
+class NativeCore:
+    def __init__(self, so_path: Path):
+        self.so_path = Path(so_path)
+        if not self.so_path.is_file():
+            raise FileNotFoundError(
+                f"Native core library not found: {self.so_path} (run pc-worker/native/build.sh)"
+            )
+        self.lib = ctypes.CDLL(str(self.so_path))
+        self._bind()
+
+    def _bind(self):
+        self.lib.pc_ba_snapshot_info.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        self.lib.pc_ba_snapshot_info.restype = ctypes.c_int
+
+        self.lib.pc_run_global_ba.argtypes = [
+            ctypes.c_char_p,  # snap_path
+            ctypes.c_char_p,  # session_dir
+            ctypes.c_double,  # wide_to_vio_td_shift_sec
+            ctypes.c_int,     # prefer_cnn_laser
+            ctypes.c_int,     # preserve_visual_scale_for_laser
+            ctypes.c_int,     # max_kp
+            ctypes.c_int,     # enable_zncc
+            ctypes.c_char_p,  # backend_label
+            EXTRACT_CB_TYPE,  # extract_cb
+            MATCH_CB_TYPE,    # match_cb
+            PROGRESS_CB_TYPE, # progress_cb
+            ctypes.c_char_p,  # out_ply_path
+            ctypes.c_char_p,  # out_deltas_path
+            ctypes.c_char_p,  # out_json
+            ctypes.c_int,     # out_json_cap
+            ctypes.c_char_p,  # out_summary
+            ctypes.c_int,     # out_summary_cap
+        ]
+        self.lib.pc_run_global_ba.restype = ctypes.c_int
+
+        self.lib.pc_run_laser_p2pl.argtypes = [
+            ctypes.c_char_p,                  # session_dir
+            ctypes.c_int,                     # prefer_cnn_laser
+            ctypes.c_double,                  # wide_to_vio_td_shift_sec
+            ctypes.POINTER(ctypes.c_double),  # override_plane_4
+            ctypes.c_int,                     # num_threads
+            ctypes.c_char_p,                  # out_deltas_path
+            ctypes.c_char_p,                  # out_json
+            ctypes.c_int,                     # out_json_cap
+            ctypes.c_char_p,                  # out_summary
+            ctypes.c_int,                     # out_summary_cap
+        ]
+        self.lib.pc_run_laser_p2pl.restype = ctypes.c_int
+
+        self.lib.pc_run_laser_p2pl_v2.argtypes = [
+            ctypes.c_char_p,                  # session_dir
+            ctypes.c_int,                     # prefer_cnn_laser
+            ctypes.c_double,                  # wide_to_vio_td_shift_sec
+            ctypes.POINTER(ctypes.c_double),  # override_plane_4
+            ctypes.c_int,                     # global_ba_accepted
+            ctypes.c_int,                     # enable_joint_plane
+            ctypes.c_int,                     # init_plane_from_ba
+            ctypes.c_int,                     # num_threads
+            ctypes.c_char_p,                  # out_deltas_path
+            ctypes.POINTER(ctypes.c_double),  # out_refined_plane_4
+            ctypes.c_char_p,                  # out_json
+            ctypes.c_int,                     # out_json_cap
+            ctypes.c_char_p,                  # out_summary
+            ctypes.c_int,                     # out_summary_cap
+        ]
+        self.lib.pc_run_laser_p2pl_v2.restype = ctypes.c_int
+
+        self.lib.pc_export_clean_laser_cloud.argtypes = [
+            ctypes.c_char_p,                  # session_dir
+            ctypes.c_int,                     # prefer_cnn_laser
+            ctypes.c_double,                  # wide_to_vio_td_shift_sec
+            ctypes.POINTER(ctypes.c_double),  # override_plane_4
+            ctypes.c_int,                     # enable_reflection_clean
+            ctypes.c_float,                   # clean_voxel_mm
+            ctypes.c_int,                     # sweep_bucket_frames
+            ctypes.c_int,                     # num_threads
+            ctypes.c_char_p,                  # out_world_f32_path
+            ctypes.c_char_p,                  # out_json
+            ctypes.c_int,                     # out_json_cap
+        ]
+        self.lib.pc_export_clean_laser_cloud.restype = ctypes.c_int
+
+        # Optional v2 / Poisson exports (checked with hasattr so older .so never fails to load).
+        self.has_global_ba_v2 = hasattr(self.lib, "pc_run_global_ba_v2")
+        if self.has_global_ba_v2:
+            self.lib.pc_run_global_ba_v2.argtypes = [
+                ctypes.c_char_p,     # snap_path
+                ctypes.c_char_p,     # session_dir
+                ctypes.c_double,     # wide_to_vio_td_shift_sec
+                ctypes.c_int,        # prefer_cnn_laser
+                ctypes.c_int,        # preserve_visual_scale_for_laser
+                ctypes.c_int,        # max_kp
+                ctypes.c_int,        # enable_zncc
+                ctypes.c_char_p,     # backend_label
+                EXTRACT_CB_V2_TYPE,  # extract_cb_v2 (with out_rank)
+                MATCH_CB_V2_TYPE,    # match_cb_v2 (with out_scores)
+                PROGRESS_CB_TYPE,    # progress_cb
+                ctypes.c_char_p,     # out_ply_path
+                ctypes.c_char_p,     # out_deltas_path
+                ctypes.c_char_p,     # out_json
+                ctypes.c_int,        # out_json_cap
+                ctypes.c_char_p,     # out_summary
+                ctypes.c_int,        # out_summary_cap
+            ]
+            self.lib.pc_run_global_ba_v2.restype = ctypes.c_int
+
+        self.has_export_clean_v2 = hasattr(self.lib, "pc_export_clean_laser_cloud_v2")
+        if self.has_export_clean_v2:
+            self.lib.pc_export_clean_laser_cloud_v2.argtypes = [
+                ctypes.c_char_p,                  # session_dir
+                ctypes.c_int,                     # prefer_cnn_laser
+                ctypes.c_double,                  # wide_to_vio_td_shift_sec
+                ctypes.POINTER(ctypes.c_double),  # override_plane_4
+                ctypes.POINTER(ctypes.c_float),   # scan_box_aabb6
+                ctypes.c_int,                     # enable_reflection_clean
+                ctypes.c_float,                   # clean_voxel_mm
+                ctypes.c_int,                     # sweep_bucket_frames
+                ctypes.c_int,                     # num_threads
+                ctypes.c_char_p,                  # out_world_f32_path
+                ctypes.c_char_p,                  # out_cam_f32_path
+                ctypes.c_char_p,                  # out_json
+                ctypes.c_int,                     # out_json_cap
+            ]
+            self.lib.pc_export_clean_laser_cloud_v2.restype = ctypes.c_int
+
+        self.has_poisson_mesh = hasattr(self.lib, "pc_build_poisson_mesh")
+        if self.has_poisson_mesh:
+            self.lib.pc_build_poisson_mesh.argtypes = [
+                ctypes.c_char_p,  # world_xyz_f32_path
+                ctypes.c_char_p,  # world_cam_f32_path
+                ctypes.c_int,     # point_count
+                ctypes.c_float,   # voxel_fuse_mm
+                ctypes.c_int,     # min_voxel_hits
+                ctypes.c_int,     # poisson_depth
+                ctypes.c_float,   # samples_per_node
+                ctypes.c_float,   # point_weight
+                ctypes.c_float,   # trim_level
+                ctypes.c_int,     # normal_smooth_passes
+                ctypes.c_int,     # num_threads
+                ctypes.c_char_p,  # out_ply_path
+                ctypes.c_char_p,  # out_json
+                ctypes.c_int,     # out_json_cap
+            ]
+            self.lib.pc_build_poisson_mesh.restype = ctypes.c_int
+
+
+def _detect_job_mode(session_dir: Path, requested_mode: str, job_meta: Dict) -> str:
+    mode = (job_meta.get("mode") or requested_mode or "").strip().lower()
+    if mode in ("laser_only", "fusion", "splat"):
+        return mode
+    has_laser = (session_dir / "laser").is_dir() and any((session_dir / "laser").glob("f*.f32"))
+    has_photos = (session_dir / "splat_photos").is_dir() and any((session_dir / "splat_photos").glob("*.jpg"))
+    if has_laser and has_photos:
+        return "fusion"
+    if has_laser:
+        return "laser_only"
+    if has_photos or (session_dir / "splat_session.json").is_file():
+        return "splat"
+    return "laser_only"
+
+
+def run_reconstruction_job(
+    session_dir: Path,
+    output_dir: Path,
+    core: NativeCore,
+    models: CudaOfflineBaModels,
+    requested_mode: str = "",
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Dict:
+    """
+    Runs full PC reconstruction on `session_dir`, writing final downloadable artifacts into `output_dir`.
+    Returns a structured metrics + artifact report dict.
+    """
+    t_start = time.time()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(stage: str, pct: int, detail: str):
+        if progress_cb:
+            progress_cb(stage, int(max(0, min(100, pct))), detail)
+
+    def check_cancel():
+        if cancel_check and cancel_check():
+            raise RuntimeError("Job cancelled by user")
+
+    # Read optional phone job metadata (`pc_job.json`).
+    job_meta: Dict = {}
+    meta_file = session_dir / "pc_job.json"
+    if meta_file.is_file():
+        try:
+            job_meta = json.loads(meta_file.read_text())
+        except Exception:
+            job_meta = {}
+
+    mode = _detect_job_mode(session_dir, requested_mode, job_meta)
+    wide_td_shift = float(job_meta.get("wide_to_vio_td_shift_sec", 0.0) or 0.0)
+    preserve_scale = bool(job_meta.get("preserve_scale_for_board_free", False))
+    use_plane_refine = bool(job_meta.get("post_ba_plane_refine", True))
+    prefer_cnn = bool(job_meta.get("prefer_cnn_laser", True))
+    max_kp = int(job_meta.get("max_kp", 1536) or 1536)
+    splat_steps = int(job_meta.get("splat_steps", 3500) or 3500)
+
+    metrics: Dict = {
+        "mode": mode,
+        "device": models.device_label,
+        "gpu": models.gpu_name,
+        "global_ba_accepted": False,
+        "p2pl_accepted": False,
+    }
+    artifacts: List[Dict] = []
+
+    def register_artifact(path: Path, kind: str):
+        if path.is_file() and path.stat().st_size > 0:
+            artifacts.append(
+                {
+                    "name": path.name,
+                    "kind": kind,
+                    "size_bytes": path.stat().st_size,
+                }
+            )
+
+    # ── Stage 1: CUDA Global 6-DoF BA (when ba_snapshot.bin is present) ────────
+    snap_path = session_dir / "ba_snapshot.bin"
+    ba_accepted = False
+    applied_deltas: List[np.ndarray] = []
+    if snap_path.is_file() and snap_path.stat().st_size > 64:
+        check_cancel()
+        emit("loading_models", 8, f"Loading RaCo + ALIKED + LightGlue+ on {models.device_label}...")
+        models.ensure_loaded()
+
+        ba_ply_path = session_dir / "ba_object_points.ply"
+        ba_deltas_path = session_dir / "ba_deltas_6dof.bin"
+        json_buf = ctypes.create_string_buffer(65536)
+        sum_buf = ctypes.create_string_buffer(1024)
+
+        @PROGRESS_CB_TYPE
+        def _prog_cb(stage_b, pct_i, detail_b):
+            emit(
+                stage_b.decode("utf-8", errors="ignore") if stage_b else "global_ba",
+                int(pct_i),
+                detail_b.decode("utf-8", errors="ignore") if detail_b else "",
+            )
+
+        backend_label = f"PC-{models.device_label} Pure-LG+".encode("utf-8")
+        has_laser = (session_dir / "laser").is_dir()
+
+        if hasattr(core.lib, "pc_run_global_ba_v2"):
+            @EXTRACT_CB_V2_TYPE
+            def _extract_cb_v2(kf_idx, total_kfs, luma_ptr, w, h, kp_cap, out_kp, out_cov, out_desc, out_rank):
+                if cancel_check and cancel_check():
+                    return -1
+                try:
+                    img = np.ctypeslib.as_array(luma_ptr, shape=(h, w))
+                    kp, cov, desc, ranks = models.extract_keyframe_with_ranks(img, max_kp=int(kp_cap))
+                    n = int(kp.shape[0])
+                    if n <= 0:
+                        return 0
+                    ctypes.memmove(out_kp, kp.ctypes.data, n * 2 * 4)
+                    ctypes.memmove(out_cov, cov.ctypes.data, n * 3 * 4)
+                    ctypes.memmove(out_desc, desc.ctypes.data, n * 128 * 4)
+                    if out_rank:
+                        ctypes.memmove(out_rank, ranks.ctypes.data, n * 4)
+                    return n
+                except Exception as e:
+                    print(f"[pc-worker] extract_cb_v2 error on KF {kf_idx}: {e}", flush=True)
+                    return -1
+
+            @MATCH_CB_V2_TYPE
+            def _match_cb_v2(pair_idx, kp0_p, d0_p, n0, kp1_p, d1_p, n1, cam_w, cam_h, out_pairs_p, out_scores_p, max_pairs):
+                if cancel_check and cancel_check():
+                    return 0
+                try:
+                    kp0 = np.ctypeslib.as_array(kp0_p, shape=(n0, 2))
+                    d0 = np.ctypeslib.as_array(d0_p, shape=(n0, 128))
+                    kp1 = np.ctypeslib.as_array(kp1_p, shape=(n1, 2))
+                    d1 = np.ctypeslib.as_array(d1_p, shape=(n1, 128))
+                    pairs, scores = models.match_lightglue_plus_with_scores(
+                        kp0, d0, kp1, d1, cam_w=int(cam_w), cam_h=int(cam_h)
+                    )
+                    m = min(int(pairs.shape[0]), int(max_pairs))
+                    if m > 0:
+                        flat = np.ascontiguousarray(pairs[:m], dtype=np.int32)
+                        ctypes.memmove(out_pairs_p, flat.ctypes.data, m * 2 * 4)
+                        if out_scores_p:
+                            sc_c = np.ascontiguousarray(scores[:m], dtype=np.float32)
+                            ctypes.memmove(out_scores_p, sc_c.ctypes.data, m * 4)
+                    return m
+                except Exception as e:
+                    print(f"[pc-worker] match_cb_v2 error on pair {pair_idx}: {e}", flush=True)
+                    return 0
+
+            rc = core.lib.pc_run_global_ba_v2(
+                str(snap_path).encode("utf-8"),
+                str(session_dir).encode("utf-8") if has_laser else b"",
+                ctypes.c_double(wide_td_shift),
+                ctypes.c_int(1 if prefer_cnn else 0),
+                ctypes.c_int(1 if preserve_scale else 0),
+                ctypes.c_int(max_kp),
+                ctypes.c_int(1),
+                backend_label,
+                _extract_cb_v2,
+                _match_cb_v2,
+                _prog_cb,
+                str(ba_ply_path).encode("utf-8"),
+                str(ba_deltas_path).encode("utf-8"),
+                json_buf,
+                len(json_buf),
+                sum_buf,
+                len(sum_buf),
+            )
+        else:
+            @EXTRACT_CB_TYPE
+            def _extract_cb(kf_idx, total_kfs, luma_ptr, w, h, kp_cap, out_kp, out_cov, out_desc):
+                if cancel_check and cancel_check():
+                    return -1
+                try:
+                    img = np.ctypeslib.as_array(luma_ptr, shape=(h, w))
+                    kp, cov, desc = models.extract_keyframe(img, max_kp=int(kp_cap))
+                    n = int(kp.shape[0])
+                    if n <= 0:
+                        return 0
+                    ctypes.memmove(out_kp, kp.ctypes.data, n * 2 * 4)
+                    ctypes.memmove(out_cov, cov.ctypes.data, n * 3 * 4)
+                    ctypes.memmove(out_desc, desc.ctypes.data, n * 128 * 4)
+                    return n
+                except Exception as e:
+                    print(f"[pc-worker] extract_cb error on KF {kf_idx}: {e}", flush=True)
+                    return -1
+
+            @MATCH_CB_TYPE
+            def _match_cb(pair_idx, kp0_p, d0_p, n0, kp1_p, d1_p, n1, cam_w, cam_h, out_pairs_p, max_pairs):
+                if cancel_check and cancel_check():
+                    return 0
+                try:
+                    kp0 = np.ctypeslib.as_array(kp0_p, shape=(n0, 2))
+                    d0 = np.ctypeslib.as_array(d0_p, shape=(n0, 128))
+                    kp1 = np.ctypeslib.as_array(kp1_p, shape=(n1, 2))
+                    d1 = np.ctypeslib.as_array(d1_p, shape=(n1, 128))
+                    pairs = models.match_lightglue_plus(kp0, d0, kp1, d1, cam_w=int(cam_w), cam_h=int(cam_h))
+                    m = min(int(pairs.shape[0]), int(max_pairs))
+                    if m > 0:
+                        flat = np.ascontiguousarray(pairs[:m], dtype=np.int32)
+                        ctypes.memmove(out_pairs_p, flat.ctypes.data, m * 2 * 4)
+                    return m
+                except Exception as e:
+                    print(f"[pc-worker] match_cb error on pair {pair_idx}: {e}", flush=True)
+                    return 0
+
+            rc = core.lib.pc_run_global_ba(
+                str(snap_path).encode("utf-8"),
+                str(session_dir).encode("utf-8") if has_laser else b"",
+                ctypes.c_double(wide_td_shift),
+                ctypes.c_int(1 if prefer_cnn else 0),
+                ctypes.c_int(1 if preserve_scale else 0),
+                ctypes.c_int(max_kp),
+                ctypes.c_int(1),
+                backend_label,
+                _extract_cb,
+                _match_cb,
+                _prog_cb,
+                str(ba_ply_path).encode("utf-8"),
+                str(ba_deltas_path).encode("utf-8"),
+                json_buf,
+                len(json_buf),
+                sum_buf,
+                len(sum_buf),
+            )
+
+        ba_summary = sum_buf.value.decode("utf-8", errors="ignore")
+        ba_json_raw = json_buf.value.decode("utf-8", errors="ignore")
+        metrics["global_ba_summary"] = ba_summary
+        if ba_json_raw:
+            try:
+                metrics["global_raco_ba"] = json.loads(ba_json_raw)
+            except Exception:
+                pass
+
+        if rc == 1 and ba_deltas_path.is_file():
+            ba_accepted = True
+            metrics["global_ba_accepted"] = True
+            emit("polish_trajectory", 66, "Applying 6-DoF Global BA poses to session trajectory...")
+            deltas = load_deltas_6dof(ba_deltas_path)
+            if deltas.shape[0] > 0:
+                applied_deltas.append(deltas)
+            csv_upd, max_sh = polish_frames_csv(session_dir / "frames.csv", deltas, wide_td_shift)
+            splat_upd = polish_splat_manifest(session_dir / "splat_session.json", deltas, wide_td_shift)
+            metrics["ba_csv_rows_updated"] = csv_upd
+            metrics["ba_splat_rows_updated"] = splat_upd
+            metrics["ba_max_shift_mm"] = round(max_sh, 3)
+        else:
+            emit("global_ba", 66, f"Global BA skipped/rejected ({ba_summary}); continuing with VIO trajectory")
+    else:
+        emit("global_ba", 25, "No ba_snapshot.bin in bundle; refining recorded VIO trajectory directly")
+
+    check_cancel()
+
+    # ── Stage 2: Mode-specific Reconstruction ──────────────────────────────────
+    if mode in ("laser_only", "fusion"):
+        # 2a. Session-only 3-DoF rigid laser plane refinement (BA-3D anchored)
+        override_plane_4: Optional[List[float]] = None
+        if use_plane_refine and ba_accepted:
+            emit("plane_refine", 70, "Refining session-only 3-DoF laser plane against BA landmarks...")
+            pref = refine_laser_plane_post_ba(session_dir, prefer_cnn_laser=prefer_cnn)
+            if pref and pref.get("accepted"):
+                override_plane_4 = pref["plane4"]
+                metrics["plane_refinement"] = pref
+
+        check_cancel()
+
+        # 2b. Upgrade #2: 2-Stage (+ Adaptive Pull-In) Cross-Sweep Laser P2Pl + Joint 3-DoF Plane
+        emit("laser_p2pl", 74, "Running joint 3-DoF plane + 6-DoF cross-sweep Laser P2Pl alignment...")
+        p2pl_deltas_path = session_dir / "p2pl_deltas_6dof.bin"
+        p2pl_json_buf = ctypes.create_string_buffer(32768)
+        p2pl_sum_buf = ctypes.create_string_buffer(1024)
+        plane_arr = (ctypes.c_double * 4)(*override_plane_4) if override_plane_4 else None
+        refined_plane_arr = (ctypes.c_double * 4)(0.0, 0.0, 0.0, 0.0)
+        p2pl_threads = min(12, max(4, os.cpu_count() or 6))
+
+        rc_p2pl = core.lib.pc_run_laser_p2pl_v2(
+            str(session_dir).encode("utf-8"),
+            ctypes.c_int(1 if prefer_cnn else 0),
+            ctypes.c_double(wide_td_shift),
+            plane_arr,
+            ctypes.c_int(1 if ba_accepted else 0),
+            ctypes.c_int(1 if use_plane_refine else 0),
+            ctypes.c_int(1 if override_plane_4 is not None else 0),
+            ctypes.c_int(p2pl_threads),
+            str(p2pl_deltas_path).encode("utf-8"),
+            refined_plane_arr,
+            p2pl_json_buf,
+            len(p2pl_json_buf),
+            p2pl_sum_buf,
+            len(p2pl_sum_buf),
+        )
+        p2pl_summary = p2pl_sum_buf.value.decode("utf-8", errors="ignore")
+        p2pl_json_raw = p2pl_json_buf.value.decode("utf-8", errors="ignore")
+        metrics["p2pl_summary"] = p2pl_summary
+        if p2pl_json_raw:
+            try:
+                metrics["laser_p2pl"] = json.loads(p2pl_json_raw)
+            except Exception:
+                pass
+        if rc_p2pl == 1 and p2pl_deltas_path.is_file():
+            metrics["p2pl_accepted"] = True
+            p2pl_deltas = load_deltas_6dof(p2pl_deltas_path)
+            if p2pl_deltas.shape[0] > 0:
+                applied_deltas.append(p2pl_deltas)
+            polish_frames_csv(session_dir / "frames.csv", p2pl_deltas, wide_td_shift)
+            polish_splat_manifest(session_dir / "splat_session.json", p2pl_deltas, wide_td_shift)
+            p2_meta = metrics.get("laser_p2pl") or {}
+            if p2_meta.get("plane_refined") and abs(float(refined_plane_arr[3])) >= 15.0:
+                override_plane_4 = [float(refined_plane_arr[i]) for i in range(4)]
+                metrics["final_laser_plane_4"] = override_plane_4
+            emit("laser_p2pl", 88, p2pl_summary)
+        else:
+            emit("laser_p2pl", 88, p2pl_summary or "Cross-sweep Laser P2Pl skipped")
+
+        check_cancel()
+
+        # 2c. Export crisp metric binary .ply + Screened Poisson mesh (`laser-mesh.ply`)
+        is_fusion = mode == "fusion"
+        primary_name = "fusion-cloud.ply" if is_fusion else "laser-only.ply"
+        out_ply = output_dir / primary_name
+        scan_box_aabb6 = load_scan_box_aabb_m(session_dir, deltas=applied_deltas if applied_deltas else None)
+        if scan_box_aabb6 is not None:
+            metrics["scan_box_aabb_m"] = [round(v, 4) for v in scan_box_aabb6]
+
+        want_poisson_mesh = (job_meta.get("export_poisson_mesh") is not False) and core.has_poisson_mesh
+        has_pre_scan_table = (session_dir / "pre_scan_table.json").is_file()
+        need_clean_f32 = want_poisson_mesh or has_pre_scan_table
+        # Persist cleaned xyz + camera-center caches under job_dir/mesh_cache so Live PC Mesh Studio
+        # can re-solve Screened Poisson interactively in ~0.5–2 s without re-running BA/P2Pl!
+        mesh_cache_dir = output_dir.parent / "mesh_cache"
+        mesh_cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_full_xyz = mesh_cache_dir / "full_xyz.f32"
+        cache_full_cam = mesh_cache_dir / "full_cam.f32"
+        cache_obj_xyz = mesh_cache_dir / "object_xyz.f32"
+        cache_obj_cam = mesh_cache_dir / "object_cam.f32"
+        full_cached_pts = 0
+        obj_cached_pts = 0
+
+        emit("export_ply", 91, f"Cleaning reflections & exporting metric binary {primary_name}...")
+        ply_stats = export_laser_ply(
+            session_dir=session_dir,
+            out_ply_path=out_ply,
+            prefer_cnn_laser=prefer_cnn,
+            override_plane_4=override_plane_4,
+            colorize_fusion_photos=is_fusion,
+            core=core,
+            wide_to_vio_td_shift_sec=wide_td_shift,
+            enable_reflection_clean=True,
+            num_threads=p2pl_threads,
+            scan_box_aabb6=scan_box_aabb6,
+            out_clean_xyz_f32=cache_full_xyz if need_clean_f32 else None,
+            out_clean_cam_f32=cache_full_cam if need_clean_f32 else None,
+        )
+        metrics["ply"] = ply_stats
+        register_artifact(out_ply, "ply")
+        if cache_full_xyz.is_file() and cache_full_cam.is_file():
+            full_cached_pts = min(cache_full_xyz.stat().st_size, cache_full_cam.stat().st_size) // 12
+
+        if (
+            want_poisson_mesh
+            and cache_full_xyz.is_file()
+            and cache_full_cam.is_file()
+            and int(ply_stats.get("points", 0)) >= 200
+        ):
+            check_cancel()
+            out_mesh_ply = output_dir / "laser-mesh.ply"
+            emit("poisson_mesh", 94, "Building Screened Poisson surface mesh (laser-mesh.ply)...")
+            mesh_stats = export_poisson_mesh_ply(
+                core=core,
+                world_xyz_f32_path=cache_full_xyz,
+                world_cam_f32_path=cache_full_cam,
+                point_count=int(ply_stats["points"]),
+                out_mesh_ply_path=out_mesh_ply,
+                session_dir=session_dir,
+                colorize_fusion_photos=is_fusion,
+                num_threads=p2pl_threads,
+            )
+            if mesh_stats is not None:
+                metrics["poisson_mesh"] = mesh_stats
+                register_artifact(out_mesh_ply, "mesh_ply")
+
+        # Non-destructive Clean Object-Only isolation (table removed via pre_scan_table.json
+        # 2D heightmap + 2-stage footprint subtraction; full laser-only.ply stays 100% untouched!).
+        if has_pre_scan_table and cache_full_xyz.is_file() and int(ply_stats.get("points", 0)) >= 200:
+            check_cancel()
+            emit("object_isolation", 96, "Subtracting pre-scanned table for clean object-only.ply...")
+            try:
+                raw_xyz = np.fromfile(str(cache_full_xyz), dtype=np.float32)
+                n_all = raw_xyz.size // 3
+                xyz_all = raw_xyz[: n_all * 3].reshape(n_all, 3)
+                cam_all = None
+                if cache_full_cam.is_file():
+                    raw_cam = np.fromfile(str(cache_full_cam), dtype=np.float32)
+                    if raw_cam.size // 3 == n_all:
+                        cam_all = raw_cam[: n_all * 3].reshape(n_all, 3)
+                iso = isolate_object_only_points(
+                    xyz_m=xyz_all,
+                    cam_m=cam_all,
+                    session_dir=session_dir,
+                    deltas=applied_deltas if applied_deltas else None,
+                    scan_box_aabb6=scan_box_aabb6,
+                )
+                if iso is not None:
+                    obj_xyz, obj_cam, iso_stats = iso
+                    out_obj_ply = output_dir / "object-only.ply"
+                    obj_ply_stats = write_laser_ply_from_xyz_m(
+                        xyz_m=obj_xyz,
+                        out_ply_path=out_obj_ply,
+                        session_dir=session_dir,
+                        cam_m=obj_cam,
+                        colorize_fusion_photos=is_fusion,
+                        comment="EasyScanner PC-CUDA clean object-only point cloud (pre-scan table removed, mm)",
+                    )
+                    iso_stats["size_bytes"] = obj_ply_stats["size_bytes"]
+                    iso_stats["colored_from_photos"] = obj_ply_stats["colored_from_photos"]
+                    metrics["object_isolation"] = iso_stats
+                    register_artifact(out_obj_ply, "object_ply")
+
+                    if obj_cam is not None and len(obj_xyz) >= 200:
+                        np.ascontiguousarray(obj_xyz, dtype=np.float32).tofile(str(cache_obj_xyz))
+                        np.ascontiguousarray(obj_cam, dtype=np.float32).tofile(str(cache_obj_cam))
+                        obj_cached_pts = int(len(obj_xyz))
+                        if want_poisson_mesh:
+                            check_cancel()
+                            emit("object_mesh", 98, "Building clean table-free mesh (object-mesh.ply)...")
+                            out_obj_mesh = output_dir / "object-mesh.ply"
+                            obj_mesh_stats = export_poisson_mesh_ply(
+                                core=core,
+                                world_xyz_f32_path=cache_obj_xyz,
+                                world_cam_f32_path=cache_obj_cam,
+                                point_count=obj_cached_pts,
+                                out_mesh_ply_path=out_obj_mesh,
+                                session_dir=session_dir,
+                                colorize_fusion_photos=is_fusion,
+                                num_threads=p2pl_threads,
+                            )
+                            if obj_mesh_stats is not None:
+                                metrics["object_poisson_mesh"] = obj_mesh_stats
+                                register_artifact(out_obj_mesh, "object_mesh_ply")
+            except Exception as e:
+                print(f"[pc-worker] Non-destructive object isolation failed (raw cloud intact): {e}", flush=True)
+
+        # Save mesh_cache/meta.json for Live PC Mesh Studio.
+        if full_cached_pts >= 200 or obj_cached_pts >= 200:
+            try:
+                (mesh_cache_dir / "meta.json").write_text(json.dumps({
+                    "has_full": full_cached_pts >= 200,
+                    "full_points": full_cached_pts,
+                    "has_object": obj_cached_pts >= 200,
+                    "object_points": obj_cached_pts,
+                    "default_source": "object" if obj_cached_pts >= 200 else "full",
+                    "is_fusion": is_fusion,
+                }, indent=2))
+            except Exception:
+                pass
+
+        # Also copy BA landmarks if produced.
+        ba_ply = session_dir / "ba_object_points.ply"
+        if ba_ply.is_file():
+            dst_ba = output_dir / "ba_object_points.ply"
+            shutil.copy2(ba_ply, dst_ba)
+            register_artifact(dst_ba, "ba_ply")
+
+    elif mode == "splat":
+        # Unload RaCo/ALIKED/LightGlue+ from VRAM so RTX 3060 Ti has full 8 GB for gsplat.
+        models.unload()
+        if not HAS_GSPLAT:
+            raise RuntimeError(
+                "Splat mode requires gsplat on the CUDA GPU box (use /home/tomppix/worldmirror/venv)"
+            )
+        # If the session contains laser sweeps but no cleaned laser PLY yet, build a temporary
+        # cleaned laser cloud so 3DGS gets metric laser seeding + RGB+ED depth supervision!
+        laser_seed_ply: Optional[Path] = None
+        tmp_splat_laser: Optional[Path] = None
+        for cand_d in (output_dir, session_dir):
+            for nm in ("fusion-cloud.ply", "laser-only.ply"):
+                cp = cand_d / nm
+                if cp.is_file() and cp.stat().st_size >= 64:
+                    laser_seed_ply = cp
+                    break
+            if laser_seed_ply is not None:
+                break
+        if (
+            laser_seed_ply is None
+            and (session_dir / "laser").is_dir()
+            and any((session_dir / "laser").glob("f*.f32"))
+            and (session_dir / "frames.csv").is_file()
+        ):
+            try:
+                tmp_splat_laser = session_dir / "_splat_laser_seed.ply"
+                scan_box_aabb6 = load_scan_box_aabb_m(session_dir, deltas=applied_deltas if applied_deltas else None)
+                export_laser_ply(
+                    session_dir=session_dir,
+                    out_ply_path=tmp_splat_laser,
+                    prefer_cnn_laser=prefer_cnn,
+                    colorize_fusion_photos=False,
+                    core=core,
+                    wide_to_vio_td_shift_sec=wide_td_shift,
+                    enable_reflection_clean=True,
+                    scan_box_aabb6=scan_box_aabb6,
+                )
+                if tmp_splat_laser.is_file() and tmp_splat_laser.stat().st_size >= 64:
+                    laser_seed_ply = tmp_splat_laser
+            except Exception:
+                laser_seed_ply = None
+
+        out_ply = output_dir / "splat.ply"
+        out_splat = output_dir / "scene.splat"
+        try:
+            splat_stats = train_gaussian_splat_cuda(
+                session_dir=session_dir,
+                out_ply_path=out_ply,
+                out_splat_path=out_splat,
+                steps=splat_steps,
+                progress_cb=lambda pct, msg: emit("train_splat", pct, msg),
+                cancel_check=cancel_check,
+                laser_ply_path=laser_seed_ply,
+            )
+        finally:
+            if tmp_splat_laser is not None:
+                try:
+                    if tmp_splat_laser.is_file():
+                        tmp_splat_laser.unlink()
+                except Exception:
+                    pass
+        metrics["splat"] = splat_stats
+        register_artifact(out_ply, "splat_ply")
+        register_artifact(out_splat, "splat")
+
+    # Write combined reconstruction report JSON as downloadable artifact too.
+    metrics["elapsed_s"] = round(time.time() - t_start, 2)
+    report_path = output_dir / "pc_reconstruction_report.json"
+    report_path.write_text(json.dumps(metrics, indent=2))
+    register_artifact(report_path, "report")
+
+    emit("done", 100, _format_done_summary(mode, metrics))
+    return {"metrics": metrics, "artifacts": artifacts}
+
+
+def _format_done_summary(mode: str, metrics: Dict) -> str:
+    parts = []
+    if mode in ("laser_only", "fusion") and "ply" in metrics:
+        pts = metrics["ply"]["points"]
+        fr = metrics["ply"]["frames"]
+        col = " (RGB photo-colored)" if metrics["ply"].get("colored_from_photos") else ""
+        parts.append(f"{pts:,} pts ({fr} sweeps{col})")
+    elif mode == "splat" and "splat" in metrics:
+        sp = metrics["splat"]
+        parts.append(f"{sp['gaussians']:,} Gaussians ({sp['psnr_db']:.1f} dB)")
+    if metrics.get("global_ba_accepted"):
+        ba = metrics.get("global_raco_ba") or {}
+        if "rms_final_px" in ba:
+            parts.append(f"BA {ba['rms_final_px']:.2f} px")
+        else:
+            parts.append("6-DoF BA OK")
+    if metrics.get("p2pl_accepted"):
+        p2 = metrics.get("laser_p2pl") or {}
+        if "init_p2pl_med_mm" in p2 and "final_p2pl_med_mm" in p2:
+            pl_note = ""
+            if p2.get("plane_refined"):
+                pl_note = f", dB={p2.get('plane_baseline_delta_mm', 0.0):+.2f}mm"
+            parts.append(f"P2Pl {p2['init_p2pl_med_mm']:.2f}->{p2['final_p2pl_med_mm']:.2f} mm{pl_note}")
+    rc = (metrics.get("ply") or {}).get("reflection_clean") or {}
+    if rc.get("clean_applied") and rc.get("dropped_points", 0) > 0:
+        parts.append(f"-{rc['dropped_points']:,} refl")
+    pm = metrics.get("poisson_mesh") or {}
+    if pm.get("triangles", 0) > 0:
+        parts.append(f"mesh {pm['triangles']:,} tris")
+    oi = metrics.get("object_isolation") or {}
+    if oi.get("object_points", 0) > 0:
+        parts.append(f"obj {oi['object_points']:,} pts (-{oi.get('table_removed_pct', 0):.0f}% tbl)")
+    parts.append(f"{metrics.get('elapsed_s', 0):.1f} s on {metrics.get('gpu', 'PC')}")
+    return " · ".join(parts)
+
+
+def ensure_job_mesh_cache(job_dir: Path, core: NativeCore) -> Dict:
+    """
+    Ensures `job_dir/mesh_cache/{full,object}_{xyz,cam}.f32` exists so Live PC Mesh Studio works
+    instantaneously on both brand-new jobs AND older completed jobs without re-running BA/P2Pl.
+    """
+    cache_dir = job_dir / "mesh_cache"
+    meta_path = cache_dir / "meta.json"
+    full_xyz = cache_dir / "full_xyz.f32"
+    full_cam = cache_dir / "full_cam.f32"
+    obj_xyz = cache_dir / "object_xyz.f32"
+    obj_cam = cache_dir / "object_cam.f32"
+
+    if meta_path.is_file() and (full_xyz.is_file() or obj_xyz.is_file()):
+        try:
+            meta = json.loads(meta_path.read_text())
+            if meta.get("has_full") or meta.get("has_object"):
+                return meta
+        except Exception:
+            pass
+
+    sess_dir = job_dir / "input"
+    out_dir = job_dir / "output"
+    if not sess_dir.is_dir() or not (sess_dir / "frames.csv").is_file():
+        raise FileNotFoundError("Session input frames not found for live remeshing")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    report: Dict = {}
+    rep_p = out_dir / "pc_reconstruction_report.json"
+    if rep_p.is_file():
+        try:
+            report = json.loads(rep_p.read_text())
+        except Exception:
+            report = {}
+    job_meta: Dict = {}
+    jm_p = sess_dir / "pc_job.json"
+    if jm_p.is_file():
+        try:
+            job_meta = json.loads(jm_p.read_text())
+        except Exception:
+            job_meta = {}
+
+    override_plane_4 = report.get("final_laser_plane_4")
+    if override_plane_4 is None and isinstance(report.get("plane_refinement"), dict):
+        override_plane_4 = report["plane_refinement"].get("plane4")
+    scan_box_aabb6 = report.get("scan_box_aabb_m")
+    wide_td_shift = float(job_meta.get("wide_to_vio_td_shift_sec", 0.0) or 0.0)
+    prefer_cnn = bool(job_meta.get("prefer_cnn_laser", False))
+    is_fusion = str(report.get("mode") or job_meta.get("mode") or "").lower() == "fusion"
+
+    dummy_ply = cache_dir / "_tmp_rebuild.ply"
+    try:
+        export_laser_ply(
+            session_dir=sess_dir,
+            out_ply_path=dummy_ply,
+            prefer_cnn_laser=prefer_cnn,
+            override_plane_4=override_plane_4,
+            colorize_fusion_photos=False,
+            core=core,
+            wide_to_vio_td_shift_sec=wide_td_shift,
+            enable_reflection_clean=True,
+            num_threads=min(12, max(4, os.cpu_count() or 6)),
+            scan_box_aabb6=scan_box_aabb6,
+            out_clean_xyz_f32=full_xyz,
+            out_clean_cam_f32=full_cam,
+        )
+    finally:
+        dummy_ply.unlink(missing_ok=True)
+
+    full_pts = min(full_xyz.stat().st_size, full_cam.stat().st_size) // 12 if (full_xyz.is_file() and full_cam.is_file()) else 0
+    obj_pts = 0
+
+    # Also build cached object-only cloud if pre_scan_table.json (or an existing object-only.ply) is present!
+    if full_pts >= 200 and ((sess_dir / "pre_scan_table.json").is_file() or (out_dir / "object-only.ply").is_file()):
+        try:
+            xyz_all = np.fromfile(str(full_xyz), dtype=np.float32).reshape(full_pts, 3)
+            cam_all = np.fromfile(str(full_cam), dtype=np.float32).reshape(full_pts, 3)
+            iso_dir = sess_dir
+            tmp_tbl_dir = None
+            if not (sess_dir / "pre_scan_table.json").is_file():
+                # Synthesize table prior for legacy job that already had object-only.ply generated.
+                z_p30 = float(np.percentile(xyz_all[:, 2], 30))
+                cand = xyz_all[xyz_all[:, 2] <= z_p30 + 0.015][::10].astype(np.float64)
+                if len(cand) >= 50:
+                    mu = cand.mean(axis=0)
+                    _, _, vh = np.linalg.svd(cand - mu, full_matrices=False)
+                    n = vh[-1]
+                    if n[2] < 0:
+                        n = -n
+                    tmp_tbl_dir = cache_dir / "_legacy_tbl"
+                    tmp_tbl_dir.mkdir(exist_ok=True)
+                    (tmp_tbl_dir / "pre_scan_table.json").write_text(json.dumps({
+                        "schema": "easyscanner.pre_scan_table.v1",
+                        "units": "m", "frame": "z_up",
+                        "normal": n.tolist(), "d": -float(np.dot(n, mu)),
+                        "cell_size_m": 0.015, "table_mad_mm": 0.8, "point_count": len(cand),
+                        "from_pre_scan_sweep": False, "cells": [],
+                    }))
+                    iso_dir = tmp_tbl_dir
+            iso = isolate_object_only_points(
+                xyz_m=xyz_all, cam_m=cam_all, session_dir=iso_dir, scan_box_aabb6=scan_box_aabb6,
+            )
+            if tmp_tbl_dir is not None:
+                shutil.rmtree(tmp_tbl_dir, ignore_errors=True)
+            if iso is not None:
+                ox, oc, _ = iso
+                if oc is not None and len(ox) >= 200:
+                    np.ascontiguousarray(ox, dtype=np.float32).tofile(str(obj_xyz))
+                    np.ascontiguousarray(oc, dtype=np.float32).tofile(str(obj_cam))
+                    obj_pts = int(len(ox))
+        except Exception as e:
+            print(f"[pc-worker] Lazy object mesh_cache build skipped: {e}", flush=True)
+
+    meta = {
+        "has_full": full_pts >= 200,
+        "full_points": full_pts,
+        "has_object": obj_pts >= 200,
+        "object_points": obj_pts,
+        "default_source": "object" if obj_pts >= 200 else "full",
+        "is_fusion": is_fusion,
+    }
+    meta_path.write_text(json.dumps(meta, indent=2))
+    return meta
+
+
+def remesh_job_live(
+    job_dir: Path,
+    core: NativeCore,
+    params: Dict,
+) -> tuple[Path, Dict]:
+    """
+    Runs interactive Screened Poisson remeshing + optional volume-preserving Taubin smoothing
+    directly from `job_dir/mesh_cache` (two-level cache so changing only `taubin_iters` takes
+    < 0.25 s without re-solving Poisson!). Returns `(ply_path, meta_dict)`.
+    """
+    if not core.has_poisson_mesh:
+        raise RuntimeError("Native core lacks pc_build_poisson_mesh")
+
+    info = ensure_job_mesh_cache(job_dir, core)
+    cache_dir = job_dir / "mesh_cache"
+    sess_dir = job_dir / "input"
+    out_dir = job_dir / "output"
+
+    req_src = str(params.get("source") or info.get("default_source") or "full").strip().lower()
+    if req_src == "object" and info.get("has_object"):
+        src = "object"
+        xyz_p = cache_dir / "object_xyz.f32"
+        cam_p = cache_dir / "object_cam.f32"
+        n_pts = int(info["object_points"])
+    elif info.get("has_full"):
+        src = "full"
+        xyz_p = cache_dir / "full_xyz.f32"
+        cam_p = cache_dir / "full_cam.f32"
+        n_pts = int(info["full_points"])
+    else:
+        raise RuntimeError("No cached point cloud available for live remeshing")
+
+    depth = int(max(6, min(11, int(params.get("poisson_depth", 9)))))
+    spn = float(max(1.0, min(25.0, float(params.get("samples_per_node", 1.8)))))
+    pw = float(max(0.0, min(16.0, float(params.get("point_weight", 4.5)))))
+    trim = float(max(0.0, min(0.95, float(params.get("trim_level", 0.55)))))
+    nsmooth = int(max(0, min(6, int(params.get("normal_smooth_passes", 2)))))
+    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.35)))))
+    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 1)))))
+    taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 0)))))
+    colorize = bool(params.get("colorize", False)) and bool(info.get("is_fusion", False))
+
+    poisson_key = json.dumps({
+        "src": src, "depth": depth, "spn": round(spn, 2), "pw": round(pw, 2),
+        "trim": round(trim, 3), "nsmooth": nsmooth, "vfuse": round(vfuse, 3),
+        "min_hits": min_hits, "colorize": colorize,
+    }, sort_keys=True)
+
+    last_key_p = cache_dir / "_live_poisson_key.txt"
+    last_raw_ply = cache_dir / "_live_poisson_raw.ply"
+    last_raw_meta_p = cache_dir / "_live_poisson_meta.json"
+    out_live_ply = cache_dir / "_live_out.ply"
+
+    cache_hit = False
+    meta: Dict = {}
+    if last_key_p.is_file() and last_raw_ply.is_file() and last_raw_meta_p.is_file():
+        try:
+            if last_key_p.read_text().strip() == poisson_key:
+                meta = json.loads(last_raw_meta_p.read_text())
+                cache_hit = True
+        except Exception:
+            cache_hit = False
+
+    if not cache_hit:
+        threads = min(12, max(4, os.cpu_count() or 6))
+        mstats = export_poisson_mesh_ply(
+            core=core,
+            world_xyz_f32_path=xyz_p,
+            world_cam_f32_path=cam_p,
+            point_count=n_pts,
+            out_mesh_ply_path=last_raw_ply,
+            session_dir=sess_dir if colorize else None,
+            colorize_fusion_photos=colorize,
+            voxel_fuse_mm=vfuse,
+            min_voxel_hits=min_hits,
+            poisson_depth=depth,
+            samples_per_node=spn,
+            point_weight=pw,
+            trim_level=trim,
+            normal_smooth_passes=nsmooth,
+            num_threads=threads,
+        )
+        if mstats is None or not last_raw_ply.is_file():
+            raise RuntimeError("Poisson remesh failed (try lower trim or higher point count)")
+        meta = dict(mstats)
+        last_key_p.write_text(poisson_key)
+        last_raw_meta_p.write_text(json.dumps(meta))
+
+    taubin_ms = 0.0
+    if taubin_iters > 0:
+        t_res = taubin_smooth_mesh_ply(last_raw_ply, out_live_ply, iterations=taubin_iters)
+        taubin_ms = float(t_res.get("taubin_ms", 0.0))
+        final_ply = out_live_ply
+    else:
+        final_ply = last_raw_ply
+
+    meta["source"] = src
+    meta["cache_hit"] = cache_hit
+    meta["taubin_iters"] = taubin_iters
+    meta["taubin_ms"] = round(taubin_ms, 1)
+    meta["size_bytes"] = final_ply.stat().st_size
+
+    save_name = str(params.get("save_as") or "").strip()
+    if save_name and all(c.isalnum() or c in "._-" for c in save_name) and save_name.endswith(".ply"):
+        dst = out_dir / save_name
+        shutil.copy2(final_ply, dst)
+        meta["saved_artifact"] = save_name
+
+    return final_ply, meta

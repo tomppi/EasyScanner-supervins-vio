@@ -333,6 +333,28 @@ class TargetTracker3D {
         }
     }
 
+    /**
+     * Adjusts ONLY the top face (`+Z`) of the 3D Scan Box while keeping the bottom face
+     * (`wz - halfZ`) pinned flat on the laser-measured ground/table plane.
+     * Dragging the top `↕Z` viewfinder handle up/down by `deltaM` moves the lid 1-to-1 with the finger.
+     */
+    fun resizeTopFaceZ(deltaM: Double): Boolean {
+        synchronized(stateLock) {
+            if (!deltaM.isFinite() || deltaM == 0.0) return false
+            val a = anchor ?: return false
+            val step = deltaM.coerceIn(-0.35, 0.35)
+            val zBottom = a.wz - a.halfZ
+            val minHeight = MIN_AXIS_HALF_M * 2.0
+            val newHeight = (a.halfZ * 2.0 + step).coerceIn(minHeight, MAX_BOX_SIZE_M)
+            val newHalfZ = newHeight * 0.5
+            val next = a.copy(wz = zBottom + newHalfZ, halfZ = newHalfZ)
+            anchor = next
+            roughMesh = roughMesh?.withAnchor(next)
+            preferredBoxSizeM = next.sizeM.coerceIn(MIN_BOX_SIZE_M, MAX_BOX_SIZE_M)
+            return true
+        }
+    }
+
     /** Returns the camera-space `(zNearM, zFarM)` depth span of the locked 3D Scan Box's 8 corners. */
     fun cameraDepthSpanM(pose: RigidPose?): Pair<Double, Double>? {
         val a = synchronized(stateLock) { anchor } ?: return null

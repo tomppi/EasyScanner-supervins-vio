@@ -56,6 +56,10 @@ object LaserStripeFilter {
     var lastDiag: FilterDiag = FilterDiag()
         private set
 
+    @Volatile
+    var lastGpuFailed: Boolean = false
+        private set
+
     /**
      * Samples a compact `(R,G,B,Y)` cross-section along `(nx, ny)` around `(px, py)` for 1 Hz
      * diagnostic logging. Called only once per second; never on the hot 60 Hz path.
@@ -140,10 +144,12 @@ object LaserStripeFilter {
         }
         if (!hasAnyLaser) {
             lastDiag = FilterDiag()
+            lastGpuFailed = false
             return Verdict(true, 0, 0)
         }
         if (rawOffset < 0 || rawCount < MIN_PASS_POINTS) {
             lastDiag = FilterDiag(raw = rawCount)
+            lastGpuFailed = false
             result.clearLaserLayers()
             return Verdict(false, 0, rawCount)
         }
@@ -206,11 +212,18 @@ object LaserStripeFilter {
         var fShoulder = 0
 
         var usedNative = false
+        lastGpuFailed = false
         if (hasNativeRidgeFilter) {
             if (!planes.y.isDirect || !planes.u.isDirect || !planes.v.isDirect) {
+                lastGpuFailed = true
                 android.util.Log.e(
                     "LaserStripeFilter",
                     "GpuLaserRidge FAILED: non-direct YUV planes (count=$count) — CPU fallback disabled!",
+                )
+                ScanFlightLog.failRateLimited(
+                    key = "kt_ridge_nondirect",
+                    subsys = "LASER_RIDGE",
+                    message = "GpuLaserRidge FAILED: non-direct YUV planes (count=$count)",
                 )
                 return rawPass
             }
@@ -224,12 +237,20 @@ object LaserStripeFilter {
                 codes,
             )
             if (!usedNative) {
+                lastGpuFailed = true
                 android.util.Log.e(
                     "LaserStripeFilter",
                     "GpuLaserRidge FAILED in native Vulkan path (count=$count) — CPU fallback disabled!",
                 )
+                ScanFlightLog.failRateLimited(
+                    key = "kt_ridge_native",
+                    subsys = "LASER_RIDGE",
+                    message = "GpuLaserRidge FAILED in native Vulkan path (count=$count)",
+                )
                 return rawPass
             }
+            ScanFlightLog.recover("kt_ridge_native", "LASER_RIDGE", "Vulkan ridge filter active (count=$count)")
+            ScanFlightLog.recover("kt_ridge_nondirect", "LASER_RIDGE", "Vulkan ridge filter active")
             for (i in 0 until count) {
                 when (codes[i].toInt()) {
                     RIDGE_PASS -> { rawPass[i] = true; ridgePassCount++ }
@@ -525,7 +546,9 @@ object LaserStripeFilter {
                 data[write++] = stride.toFloat()
                 write++
                 var kept = 0
-                if (count == rawCount) {
+                if (keptRawCount <= 0) {
+                    // All raw points were rejected — drop all LASER_CAM points unconditionally.
+                } else if (count == rawCount) {
                     for (i in 0 until count) {
                         if (!keep[i]) continue
                         val off = srcBase + i * 3
@@ -542,6 +565,7 @@ object LaserStripeFilter {
                     val k3 = dist?.getOrElse(4) { 0.0 } ?: 0.0
                     val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
                         abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
+                    val usedRaw = BooleanArray(keptRawCount)
                     var hintCam = 0
                     for (i in 0 until count) {
                         val off = srcBase + i * 3
@@ -562,10 +586,11 @@ object LaserStripeFilter {
                         }
                         val px = (fx * xd + cx).toFloat()
                         val py = (fy * yd + cy).toFloat()
-                        val hit = if (keptRawCount > 0) {
-                            findNearKeptPoint(keptX, keptY, keptRawCount, px, py, 16f, hintCam)
-                        } else -1
+                        // Strict 1-to-1 nearest unused kept raw match within 2.0 px (dist2 <= 4.0)
+                        // so rejected nearby speckles/twins never leak into LASER_CAM (cam <= raw).
+                        val hit = findNearestUnusedKeptPoint(keptX, keptY, usedRaw, keptRawCount, px, py, 4f, hintCam)
                         if (hit >= 0) {
+                            usedRaw[hit] = true
                             hintCam = hit
                             data[write++] = data[off]
                             data[write++] = data[off + 1]
@@ -573,7 +598,7 @@ object LaserStripeFilter {
                             kept++
                         }
                     }
-                } else {
+                } else if (keptRawCount >= rawCount) {
                     for (i in 0 until count) {
                         val off = srcBase + i * 3
                         data[write++] = data[off]
@@ -658,6 +683,57 @@ object LaserStripeFilter {
         return -1
     }
 
+    private fun findNearestUnusedKeptPoint(
+        kx: FloatArray,
+        ky: FloatArray,
+        used: BooleanArray,
+        kCount: Int,
+        x: Float,
+        y: Float,
+        dist2: Float,
+        hintIdx: Int,
+    ): Int {
+        if (kCount <= 0 || !x.isFinite() || !y.isFinite()) return -1
+        val center = hintIdx.coerceIn(0, kCount - 1)
+        val lo = max(0, center - 32)
+        val hi = min(kCount - 1, center + 32)
+        var bestIdx = -1
+        var bestD2 = dist2
+        for (j in lo..hi) {
+            if (used[j]) continue
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            val d2 = dx * dx + dy * dy
+            if (d2 <= bestD2) {
+                bestD2 = d2
+                bestIdx = j
+                if (d2 <= 0.25f) return j
+            }
+        }
+        if (bestIdx >= 0) return bestIdx
+        for (j in 0 until lo) {
+            if (used[j]) continue
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            val d2 = dx * dx + dy * dy
+            if (d2 <= bestD2) {
+                bestD2 = d2
+                bestIdx = j
+            }
+        }
+        for (j in (hi + 1) until kCount) {
+            if (used[j]) continue
+            val dx = x - kx[j]
+            val dy = y - ky[j]
+            val d2 = dx * dx + dy * dy
+            if (d2 <= bestD2) {
+                bestD2 = d2
+                bestIdx = j
+            }
+        }
+        return bestIdx
+    }
+
     /** Core narrow-ridge check on `[x0, y0, x1, y1, ...]` pixel coordinates. */
     fun verifyRawPoints(
         coords: FloatArray,
@@ -670,6 +746,300 @@ object LaserStripeFilter {
         var passed = 0
         for (k in keep) if (k) passed++
         return Verdict(passed >= MIN_PASS_POINTS, passed, count)
+    }
+
+    /**
+     * Frame-level UW stereo plane-gate quality factor in `[0.50, 1.0]`.
+     * Returns `1.0f` when UW gating is not active on this frame, rewards cleanly confirmed
+     * low-bias UW-gated frames, and mildly discounts bypassed/mismatched frames.
+     */
+    fun computeUwQualityFactor(uwGate: StereoLaserTriangulator.UwPlaneGateResult?): Float {
+        if (uwGate == null) return 1.0f
+        if (!uwGate.applied) {
+            return when {
+                uwGate.bypassReason.isEmpty() -> 1.0f
+                uwGate.bypassReason == "gpu_uwgate_failed" ||
+                    uwGate.bypassReason.startsWith("low_ok") ||
+                    uwGate.bypassReason == "diode_uw_mismatch" -> 0.72f
+                else -> 0.88f
+            }
+        }
+        var f = 1.0f
+        if (uwGate.inFovCount > 0) {
+            val confFrac = (uwGate.confirmedCount.toFloat() / uwGate.inFovCount.toFloat()).coerceIn(0f, 1f)
+            f *= (0.72f + 0.28f * confFrac)
+            val absBias = abs(uwGate.sBiasPx.toFloat())
+            if (absBias.isFinite() && absBias > 0.8f) {
+                f *= (1.0f - (absBias - 0.8f) * 0.06f).coerceIn(0.72f, 1.0f)
+            }
+        }
+        if (uwGate.diodeMismatch) f *= 0.80f
+        return f.coerceIn(0.50f, 1.0f)
+    }
+
+    /**
+     * Computes a compact per-point `uint8` (`1..255`) quality score live on the raw Wide YUV frame
+     * for `[x0, y0, x1, y1, ...]` pixel coordinates (zero per-point allocations, `< 0.2 ms/frame`).
+     *
+     * Formula: `q = clamp(snrNorm * widthFactor * uwFactor, 0.10f, 1.0f)` -> `(q * 255f).toInt().coerceIn(1, 255)`.
+     *  - `snrNorm`: ridge peak prominence above flanking shoulders penalized by elevated shoulder chroma.
+     *  - `widthFactor`: anti-bloom sharpness penalty comparing `±midDist` flanks against peak core.
+     *  - `uwFactor`: UW plane-gate epipolar confirmation / bias factor when UW gate ran.
+     */
+    fun computeQualityQ8(
+        coords: FloatArray,
+        offset: Int,
+        count: Int,
+        planes: YuvPlanes,
+        color: String,
+        uwGate: StereoLaserTriangulator.UwPlaneGateResult? = null,
+        outQ8: ByteArray? = null,
+    ): ByteArray {
+        val dst = if (outQ8 != null && outQ8.size >= count) outQ8 else ByteArray(count)
+        if (count <= 0) return dst
+        if (planes.width < 16 || planes.height < 16 || offset < 0 || offset + count * 2 > coords.size) {
+            for (i in 0 until count) dst[i] = DEFAULT_QUALITY_Q8
+            return dst
+        }
+        val mode = when (color.lowercase()) {
+            "green" -> MODE_GREEN
+            "auto" -> MODE_AUTO
+            else -> MODE_RED
+        }
+        val w = planes.width
+        val h = planes.height
+        val wMax = w - 1
+        val hMax = h - 1
+        val scale = (max(w, h) / 960f).coerceAtLeast(0.6f)
+        val midDist = max(2, (2.5f * scale).roundToInt())
+        val shDist = max(4, (6.5f * scale).roundToInt())
+        val maxSegGap2 = (16f * scale) * (16f * scale)
+        val uwFactor = computeUwQualityFactor(uwGate)
+
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (i in 0 until count) {
+            val px = coords[offset + i * 2]
+            val py = coords[offset + i * 2 + 1]
+            if (!px.isFinite() || !py.isFinite()) continue
+            if (px < minX) minX = px
+            if (px > maxX) maxX = px
+            if (py < minY) minY = py
+            if (py > maxY) maxY = py
+        }
+        val globalNx = if ((maxX - minX) >= (maxY - minY)) 0f else 1f
+        val globalNy = if ((maxX - minX) >= (maxY - minY)) 1f else 0f
+
+        for (i in 0 until count) {
+            val px = coords[offset + i * 2]
+            val py = coords[offset + i * 2 + 1]
+            if (!px.isFinite() || !py.isFinite() || px < 0f || px >= w || py < 0f || py >= h) {
+                dst[i] = MIN_QUALITY_Q8
+                continue
+            }
+            var i0 = i
+            var k = 1
+            while (k <= 2) {
+                val prev = i - k
+                if (prev < 0) break
+                val dx = coords[offset + prev * 2] - coords[offset + (prev + 1) * 2]
+                val dy = coords[offset + prev * 2 + 1] - coords[offset + (prev + 1) * 2 + 1]
+                if (!dx.isFinite() || !dy.isFinite() || dx * dx + dy * dy > maxSegGap2) break
+                i0 = prev
+                k++
+            }
+            var i1 = i
+            k = 1
+            while (k <= 2) {
+                val next = i + k
+                if (next >= count) break
+                val dx = coords[offset + next * 2] - coords[offset + (next - 1) * 2]
+                val dy = coords[offset + next * 2 + 1] - coords[offset + (next - 1) * 2 + 1]
+                if (!dx.isFinite() || !dy.isFinite() || dx * dx + dy * dy > maxSegGap2) break
+                i1 = next
+                k++
+            }
+            val tx = coords[offset + i1 * 2] - coords[offset + i0 * 2]
+            val ty = coords[offset + i1 * 2 + 1] - coords[offset + i0 * 2 + 1]
+            val tlen2 = tx * tx + ty * ty
+            val nx: Float
+            val ny: Float
+            if (tlen2 > 4f) {
+                val invLen = 1f / kotlin.math.sqrt(tlen2)
+                nx = -ty * invLen
+                ny = tx * invLen
+            } else {
+                nx = globalNx
+                ny = globalNy
+            }
+
+            val c0 = sampleRgbFast(planes, px.roundToInt().coerceIn(0, wMax), py.roundToInt().coerceIn(0, hMax))
+            val ml = sampleRgbFast(
+                planes,
+                (px - nx * midDist).roundToInt().coerceIn(0, wMax),
+                (py - ny * midDist).roundToInt().coerceIn(0, hMax),
+            )
+            val mr = sampleRgbFast(
+                planes,
+                (px + nx * midDist).roundToInt().coerceIn(0, wMax),
+                (py + ny * midDist).roundToInt().coerceIn(0, hMax),
+            )
+            val sl = sampleRgbFast(
+                planes,
+                (px - nx * shDist).roundToInt().coerceIn(0, wMax),
+                (py - ny * shDist).roundToInt().coerceIn(0, hMax),
+            )
+            val sr = sampleRgbFast(
+                planes,
+                (px + nx * shDist).roundToInt().coerceIn(0, wMax),
+                (py + ny * shDist).roundToInt().coerceIn(0, hMax),
+            )
+
+            val y0 = (c0 ushr 24) and 0xff; val r0 = (c0 ushr 16) and 0xff; val g0 = (c0 ushr 8) and 0xff; val b0 = c0 and 0xff
+            val yMl = (ml ushr 24) and 0xff; val rMl = (ml ushr 16) and 0xff; val gMl = (ml ushr 8) and 0xff; val bMl = ml and 0xff
+            val yMr = (mr ushr 24) and 0xff; val rMr = (mr ushr 16) and 0xff; val gMr = (mr ushr 8) and 0xff; val bMr = mr and 0xff
+            val ySl = (sl ushr 24) and 0xff; val rSl = (sl ushr 16) and 0xff; val gSl = (sl ushr 8) and 0xff; val bSl = sl and 0xff
+            val ySr = (sr ushr 24) and 0xff; val rSr = (sr ushr 16) and 0xff; val gSr = (sr ushr 8) and 0xff; val bSr = sr and 0xff
+
+            val isGreen = when (mode) {
+                MODE_GREEN -> true
+                MODE_RED -> false
+                else -> {
+                    val gScore = greenResponse(r0, g0, b0) + max(0, g0 - r0)
+                    val rScore = redResponse(r0, g0, b0) + max(0, r0 - g0)
+                    gScore > rScore
+                }
+            }
+
+            val resp0 = if (isGreen) greenResponse(r0, g0, b0) else redResponse(r0, g0, b0)
+            val respMl = if (isGreen) greenResponse(rMl, gMl, bMl) else redResponse(rMl, gMl, bMl)
+            val respMr = if (isGreen) greenResponse(rMr, gMr, bMr) else redResponse(rMr, gMr, bMr)
+            val respSl = if (isGreen) greenResponse(rSl, gSl, bSl) else redResponse(rSl, gSl, bSl)
+            val respSr = if (isGreen) greenResponse(rSr, gSr, bSr) else redResponse(rSr, gSr, bSr)
+
+            val dom0 = if (isGreen) g0 else r0
+            val domMl = if (isGreen) gMl else rMl
+            val domMr = if (isGreen) gMr else rMr
+            val domSl = if (isGreen) gSl else rSl
+            val domSr = if (isGreen) gSr else rSr
+
+            val maxShResp = max(respSl, respSr)
+            val maxShDom = max(domSl, domSr)
+            val maxShY = max(ySl, ySr)
+            val peakResp = if (y0 >= 215) max(resp0, max(respMl, respMr)) else resp0
+            val dResp = max(0, peakResp - maxShResp).toFloat()
+            val dDom = max(0, dom0 - maxShDom).toFloat()
+            val dY = max(0, y0 - maxShY).toFloat()
+            val prom = max(dResp, max(dDom, if (y0 >= 215) dY else dY * 0.65f))
+            val contrastRatio = prom / (prom + maxShResp.toFloat() + 1f)
+            val snrNorm = ((prom / 110f) * (0.45f + 0.55f * contrastRatio)).coerceIn(0.15f, 1.0f)
+
+            val bgDom = (domSl + domSr) * 0.5f
+            val bgY = (ySl + ySr) * 0.5f
+            val sig0 = max(resp0.toFloat(), max(max(0f, dom0 - bgDom), if (y0 >= 210) max(0f, y0 - bgY) else 0f))
+            val sigMl = max(respMl.toFloat(), max(max(0f, domMl - bgDom), if (yMl >= 210) max(0f, yMl - bgY) else 0f))
+            val sigMr = max(respMr.toFloat(), max(max(0f, domMr - bgDom), if (yMr >= 210) max(0f, yMr - bgY) else 0f))
+            val midRatio = if (sig0 > 1f) ((sigMl + sigMr) * 0.5f) / sig0 else 1.0f
+            val excessWidth = (midRatio - 0.45f).coerceIn(0f, 0.75f)
+            var widthFactor = (1.0f - excessWidth * 0.70f).coerceIn(0.35f, 1.0f)
+            if (y0 >= 238 && yMl >= 225 && yMr >= 225) {
+                widthFactor *= 0.75f
+            }
+
+            val q = (snrNorm * widthFactor * uwFactor).coerceIn(0.10f, 1.0f)
+            dst[i] = (q * 255f).toInt().coerceIn(1, 255).toByte()
+        }
+        return dst
+    }
+
+    /**
+     * Computes a compact `uint8` (`1..255`) quality array in strict 1:1 index correspondence with
+     * `result`'s final `LASER_CAM` layer `[x, y, z, ...]` (mm).
+     *
+     * Uses `LASER_RAW` directly in O(1) when [camMatchesRaw] is true and `rawCount == camCount`;
+     * otherwise reprojects each surviving `LASER_CAM` point (inverting rolling-shutter twist when
+     * [rsTwist] is provided) back onto the raw Wide YUV plane.
+     */
+    fun computeLaserCamQualityQ8(
+        result: FrameResult,
+        planes: YuvPlanes,
+        color: String,
+        dist: DoubleArray? = null,
+        uwGate: StereoLaserTriangulator.UwPlaneGateResult? = null,
+        rsTwist: LaserRollingShutter.FrameTwist? = null,
+        camMatchesRaw: Boolean = false,
+        uvScratch: FloatArray? = null,
+    ): ByteArray? {
+        var camOff = -1
+        var camCount = 0
+        var rawOff = -1
+        var rawCount = 0
+        result.forEachLayer { kind, stride, count, offset ->
+            if (kind == FrameResult.Layer.LASER_CAM && stride == 3 && count > 0 && camOff < 0) {
+                camOff = offset
+                camCount = count
+            } else if (kind == FrameResult.Layer.LASER_RAW && stride == 2 && count > 0 && rawOff < 0) {
+                rawOff = offset
+                rawCount = count
+            }
+        }
+        if (camOff < 0 || camCount <= 0) return null
+        if (camMatchesRaw && rawOff >= 0 && rawCount == camCount) {
+            return computeQualityQ8(result.data, rawOff, camCount, planes, color, uwGate)
+        }
+        val fx = result[FrameResult.H.FX].toDouble()
+        val fy = result[FrameResult.H.FY].toDouble()
+        val cx = result[FrameResult.H.CX].toDouble()
+        val cy = result[FrameResult.H.CY].toDouble()
+        if (!fx.isFinite() || fx <= 10.0 || !fy.isFinite() || fy <= 10.0) {
+            val uwf = computeUwQualityFactor(uwGate)
+            val fallbackByte = (uwf.coerceIn(0.10f, 1.0f) * 255f).toInt().coerceIn(1, 255).toByte()
+            return ByteArray(camCount) { fallbackByte }
+        }
+        val uvBuf = if (uvScratch != null && uvScratch.size >= camCount * 2) uvScratch else FloatArray(camCount * 2)
+        val k1 = dist?.getOrElse(0) { 0.0 } ?: 0.0
+        val k2 = dist?.getOrElse(1) { 0.0 } ?: 0.0
+        val p1 = dist?.getOrElse(2) { 0.0 } ?: 0.0
+        val p2 = dist?.getOrElse(3) { 0.0 } ?: 0.0
+        val k3 = dist?.getOrElse(4) { 0.0 } ?: 0.0
+        val hasDist = abs(k1) >= 1e-8 || abs(k2) >= 1e-8 ||
+            abs(p1) >= 1e-8 || abs(p2) >= 1e-8 || abs(k3) >= 1e-8
+        val tmp4 = if (rsTwist != null) DoubleArray(4) else null
+        val data = result.data
+        for (i in 0 until camCount) {
+            val b = camOff + i * 3
+            var px = data[b].toDouble()
+            var py = data[b + 1].toDouble()
+            var pz = data[b + 2].toDouble()
+            if (rsTwist != null && tmp4 != null && rsTwist.invertMidToPreRs(px, py, pz, 1000.0, tmp4)) {
+                px = tmp4[0]
+                py = tmp4[1]
+                pz = tmp4[2]
+            }
+            if (!px.isFinite() || !py.isFinite() || !pz.isFinite() || pz <= 1.0) {
+                uvBuf[i * 2] = Float.NaN
+                uvBuf[i * 2 + 1] = Float.NaN
+                continue
+            }
+            val xn = px / pz
+            val yn = py / pz
+            val xd: Double
+            val yd: Double
+            if (hasDist) {
+                val r2 = xn * xn + yn * yn
+                val rad = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+                xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+                yd = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            } else {
+                xd = xn
+                yd = yn
+            }
+            uvBuf[i * 2] = (fx * xd + cx).toFloat()
+            uvBuf[i * 2 + 1] = (fy * yd + cy).toFloat()
+        }
+        return computeQualityQ8(uvBuf, 0, camCount, planes, color, uwGate)
     }
 
     private fun classifyRidgePoint(
@@ -1218,4 +1588,6 @@ object LaserStripeFilter {
     private const val MIN_CHROMA_CONTRAST = 24
     private const val MIN_DOM_CONTRAST = 22
     private const val MAX_SHOULDER_RATIO = 0.60f
+    internal const val MIN_QUALITY_Q8: Byte = 25.toByte()
+    internal const val DEFAULT_QUALITY_Q8: Byte = 192.toByte()
 }

@@ -160,6 +160,10 @@ pub struct Engine {
     ar_mode: bool,
     /// Freehand VIO/Tags capture: skip per-frame ChArUco board detection and keep full-frame laser ROI.
     skip_board: bool,
+    /// Saved OpenCV thread count while `libopencv_java4.so` TBB threads are capped to match
+    /// `es-proc`'s affinity mask during active ChArUco board detection/calibration (`None` when
+    /// uncapped; restored explicitly to the saved count when leaving board mode).
+    board_cv_threads_saved: Option<i32>,
     cloud: PointCloud,
     /// Latched Z-up sign of the frame in which `cloud` points were accumulated:
     /// `< 0` for OpenCV board frame (objects at `-Z`), `> 0` for Z-up AR/world frame (objects at `+Z`).
@@ -235,6 +239,7 @@ impl Engine {
             scan_on: false,
             ar_mode: false,
             skip_board: false,
+            board_cv_threads_saved: None,
             cloud_unsaved: false,
             preview: Vec::new(),
             frame_no: 0,
@@ -505,6 +510,7 @@ impl Engine {
         if ar.is_none() {
             self.poll_calibration();
         }
+        self.sync_board_cv_threads(ar.is_some());
 
         let k = match &ar {
             Some((_, k, _)) => *k,
@@ -1312,7 +1318,56 @@ impl Engine {
         }
     }
 
+    /// Whether ChArUco board detection (`libopencv_java4.so` on `es-proc`) is active for this mode.
+    fn board_detection_active(&self, ar_active: bool) -> bool {
+        self.plane_active || (!ar_active && (!self.skip_board || self.calib_active))
+    }
+
+    /// Cap `libopencv_java4.so` oneTBB threads while board detection/calibration is active so
+    /// 8 TBB workers do not spin-thrash on `es-proc`'s 2-core `BIG_LASER` affinity mask, and
+    /// restore OpenCV's default (`-1`) as soon as board mode ends so offline OpenCV callers
+    /// (`libparallaxcore`, `AutoBoxMasker`, `LoopCheck`, `PatchMap`) keep full multi-core speed.
+    ///
+    /// Never toggles while `calib.solving()` runs `cv::calibrateCamera` on its background thread
+    /// because `cv::setNumThreads` is not thread-safe with concurrent OpenCV calls.
+    fn sync_board_cv_threads(&mut self, ar_active: bool) {
+        if self.calib.solving() {
+            return;
+        }
+        let want_cap = self.board_detection_active(ar_active);
+        let is_capped = self.board_cv_threads_saved.is_some();
+        if want_cap == is_capped {
+            return;
+        }
+        let prev = opencv::core::get_num_threads().unwrap_or(-1);
+        let (target, avail) = if want_cap {
+            board_opencv_thread_target()
+        } else {
+            let restore = self.board_cv_threads_saved.unwrap_or(-1);
+            (if restore > 0 { restore } else { -1 }, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        };
+        match opencv::core::set_num_threads(target) {
+            Ok(()) => {
+                self.board_cv_threads_saved = if want_cap { Some(prev) } else { None };
+                let now = opencv::core::get_num_threads().unwrap_or(target);
+                log::info!(
+                    "OpenCV (libopencv_java4) threads: {} -> {} (req={}, affinity={}, board_active={})",
+                    prev, now, target, avail, want_cap
+                );
+            }
+            Err(e) => {
+                log::warn!("Failed to set OpenCV threads to {target}: {e}");
+            }
+        }
+    }
+
     pub fn command(&mut self, code: i32, arg: &str) -> String {
+        let msg = self.command_inner(code, arg);
+        self.sync_board_cv_threads(self.ar_mode);
+        msg
+    }
+
+    fn command_inner(&mut self, code: i32, arg: &str) -> String {
         self.events |= ev::MESSAGES;
         let solving = self.calib.solving();
         let msg = match code {
@@ -1783,6 +1838,24 @@ impl Engine {
         })
         .to_string()
     }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(saved) = self.board_cv_threads_saved.take() && !self.calib.solving() {
+            let _ = opencv::core::set_num_threads(if saved > 0 { saved } else { -1 });
+        }
+    }
+}
+
+/// Target OpenCV thread count while ChArUco board detection runs on `es-proc`.
+/// `libopencv_java4.so` (oneTBB) queries `sysconf(_SC_NPROCESSORS_ONLN)` instead of
+/// `sched_getaffinity`, so on a 2-core pinned thread (`BIG_LASER {3,4}`) it otherwise spawns
+/// 8 TBB workers that spin-thrash on 2 cores.
+fn board_opencv_thread_target() -> (i32, usize) {
+    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let target = if avail <= 1 { 0 } else { avail.min(2) as i32 };
+    (target, avail)
 }
 
 /// Remove a photo session's `photos/` and the session directory itself when

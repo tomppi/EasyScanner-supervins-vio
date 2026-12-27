@@ -76,9 +76,19 @@ class AutoLaserPlane {
         val azimuthSpanDeg: Double = Double.NaN,
         /** End-to-end 3D world-desk reconstruction MAD (mm) verified across all calibration rays. */
         val deskMadMm: Double = Double.NaN,
+        /** Epoch milliseconds when this laser plane was calibrated/saved (`0L` = unknown / legacy). */
+        val calibratedAtMs: Long = 0L,
     ) {
         val baselineMm: Double get() = abs(dMm)
         val verticalStripe: Boolean get() = abs(nx) >= abs(ny)
+
+        /** True when this plane was calibrated more than [STALE_CALIB_AGE_DAYS] days ago. */
+        fun isStale(nowMs: Long = System.currentTimeMillis()): Boolean =
+            calibratedAtMs > 0L && (nowMs - calibratedAtMs) > STALE_CALIB_AGE_MS
+
+        /** Whole age in days (`-1` if calibration timestamp is unknown). */
+        fun ageDays(nowMs: Long = System.currentTimeMillis()): Int =
+            if (calibratedAtMs > 0L && nowMs >= calibratedAtMs) ((nowMs - calibratedAtMs) / 86_400_000L).toInt() else -1
 
         /** Signed laser-sheet toe-in angle (deg) toward camera optical axis (`atan2(nz, |major|)`). */
         val yawDeg: Double
@@ -92,6 +102,19 @@ class AutoLaserPlane {
             get() = if (totalPoints > 0) (inlierCount.toDouble() / totalPoints).coerceIn(0.0, 1.0) else 1.0
 
         fun qualityGrade(): QualityGrade = when (source) {
+            SOURCE_VIO_GUIDED_BA -> when {
+                !residualMadMm.isFinite() || residualMadMm > 1.5 ||
+                    zSpanMm < 110.0 ||
+                    (maxBinBiasMm.isFinite() && maxBinBiasMm > 1.6) ||
+                    (deskMadMm.isFinite() && deskMadMm > MAX_BAD_DESK_MAD_MM) -> QualityGrade.BAD
+                residualMadMm <= 0.9 &&
+                    zSpanMm >= 170.0 &&
+                    (!maxBinBiasMm.isFinite() || maxBinBiasMm <= 0.9) &&
+                    (!estErr30cmMm.isFinite() || estErr30cmMm <= MAX_GOOD_EST_ERR_30CM_MM) &&
+                    (!azimuthSpanDeg.isFinite() || azimuthSpanDeg >= 75.0) &&
+                    (!deskMadMm.isFinite() || deskMadMm <= MAX_GOOD_DESK_MAD_MM) -> QualityGrade.GOOD
+                else -> QualityGrade.FAIR
+            }
             SOURCE_VIO_SURFACE -> when {
                 !residualMadMm.isFinite() || residualMadMm > 1.5 ||
                     zSpanMm < 130.0 ||
@@ -128,6 +151,22 @@ class AutoLaserPlane {
         fun weakReasons(): List<String> {
             val out = ArrayList<String>(6)
             when (source) {
+                SOURCE_VIO_GUIDED_BA -> {
+                    if (zSpanMm < 170.0) out += String.format(Locale.US, "depth span %.0fcm<17cm", zSpanMm * 0.1)
+                    if (azimuthSpanDeg.isFinite() && azimuthSpanDeg < 75.0) {
+                        out += String.format(Locale.US, "arc %.0f°<75°", azimuthSpanDeg)
+                    }
+                    if (deskMadMm.isFinite() && deskMadMm > MAX_GOOD_DESK_MAD_MM) {
+                        out += String.format(Locale.US, "desk ±%.2fmm", deskMadMm)
+                    }
+                    if (residualMadMm > 0.9) out += String.format(Locale.US, "MAD %.2fmm", residualMadMm)
+                    if (maxBinBiasMm.isFinite() && maxBinBiasMm > 0.9) {
+                        out += String.format(Locale.US, "depth bias %.1fmm", maxBinBiasMm)
+                    }
+                    if (estErr30cmMm.isFinite() && estErr30cmMm > MAX_GOOD_EST_ERR_30CM_MM) {
+                        out += String.format(Locale.US, "@30cm ±%.1fmm", estErr30cmMm)
+                    }
+                }
                 SOURCE_VIO_SURFACE -> {
                     if (azimuthSpanDeg.isFinite() && azimuthSpanDeg < MIN_GOOD_AZIMUTH_SPAN_DEG) {
                         out += String.format(Locale.US, "rotate %.0f°<%.0f°", azimuthSpanDeg, MIN_GOOD_AZIMUTH_SPAN_DEG)
@@ -281,6 +320,9 @@ class AutoLaserPlane {
             val est30 = num("est_err_30cm_mm") ?: Double.NaN
             val azSpan = num("azimuth_span_deg") ?: Double.NaN
             val deskMad = num("desk_mad_mm") ?: Double.NaN
+            val calAtMs = num("calibrated_at_ms")?.toLong()?.takeIf { it > 0L }
+                ?: file.lastModified().takeIf { it > 0L }
+                ?: 0L
             val m = PlaneModel(
                 nx = nx, ny = ny, nz = nz, dMm = dMm,
                 residualMadMm = mad, inlierCount = inliers, zSpanMm = zSpan, source = src,
@@ -288,6 +330,7 @@ class AutoLaserPlane {
                 zMinMm = zMin, zMaxMm = zMax, ySpanMm = ySpan, surfaceMadMm = surfMad,
                 maxBinBiasMm = maxBias, sigmaYawDeg = sigYaw, sigmaRollDeg = sigRoll,
                 estErr30cmMm = est30, azimuthSpanDeg = azSpan, deskMadMm = deskMad,
+                calibratedAtMs = calAtMs,
             )
             seedPlane(m)
             lockedPlane
@@ -296,7 +339,9 @@ class AutoLaserPlane {
 
     @Synchronized
     fun saveToFile(file: File): Boolean {
-        val p = lockedPlane ?: return false
+        val raw = lockedPlane ?: return false
+        val stampedMs = if (raw.calibratedAtMs > 0L) raw.calibratedAtMs else System.currentTimeMillis()
+        val p = if (raw.calibratedAtMs == stampedMs) raw else raw.copy(calibratedAtMs = stampedMs).also { lockedPlane = it }
         return runCatching {
             val json = buildString {
                 append("{\n")
@@ -323,6 +368,7 @@ class AutoLaserPlane {
                 if (p.estErr30cmMm.isFinite()) append(String.format(Locale.US, "  \"est_err_30cm_mm\": %.4f,\n", p.estErr30cmMm))
                 if (p.azimuthSpanDeg.isFinite()) append(String.format(Locale.US, "  \"azimuth_span_deg\": %.2f,\n", p.azimuthSpanDeg))
                 if (p.deskMadMm.isFinite()) append(String.format(Locale.US, "  \"desk_mad_mm\": %.4f,\n", p.deskMadMm))
+                append("  \"calibrated_at_ms\": ${p.calibratedAtMs},\n")
                 append("  \"quality_grade\": \"${p.qualityGrade().label}\",\n")
                 append("  \"source\": \"${p.source}\"\n")
                 append("}\n")
@@ -369,17 +415,19 @@ class AutoLaserPlane {
         framesSeen++
 
         if (cur != null) {
-            // A confirmed GOOD VIO plane (VIO-orbit or VIO-surface) must NEVER be silently wiped
+            // A confirmed GOOD VIO plane (Guided BA, VIO-orbit, or VIO-surface) must NEVER be silently wiped
             // back to noisy 15 mm stereo by glossy/reflective idle frames — only explicit Refit Plane clears it.
-            if ((cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE) &&
+            if ((cur.source == SOURCE_VIO_GUIDED_BA || cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE) &&
                 cur.qualityGrade() == QualityGrade.GOOD
             ) {
                 return cur
             }
-            // Protect accurate VIO-calibrated planes (VIO flat-surface or VIO-orbit) from biased
+            // Protect accurate VIO-calibrated planes (Guided BA, VIO flat-surface, or VIO-orbit) from biased
             // 15 mm stereo jitter, while still allowing untrusted noisy VIO-fits (> 6 mm MAD) or
             // gross physical remounts (> 55 mm) to unlock cleanly while idle.
-            val isVioPlane = cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE
+            val isVioPlane = cur.source == SOURCE_VIO_GUIDED_BA ||
+                cur.source == SOURCE_VIO_ORBIT ||
+                cur.source == SOURCE_VIO_SURFACE
             val medErr = medianAbsPlaneError(cur, pointsWideMm, count, minSamples = MIN_DRIFT_SAMPLES)
             val unlockThresh = when {
                 !isVioPlane -> DRIFT_UNLOCK_MM
@@ -742,10 +790,81 @@ class AutoLaserPlane {
         )
     }
 
+    data class CalibrationNotice(
+        val shortCue: String,
+        val fullMessage: String,
+        val isBad: Boolean,
+    )
+
     companion object {
         const val SOURCE_STEREO = "stereo"
+        const val SOURCE_VIO_GUIDED_BA = "vio_guided_ba"
         const val SOURCE_VIO_ORBIT = "vio_orbit"
         const val SOURCE_VIO_SURFACE = "vio_surface"
+        const val STALE_CALIB_AGE_DAYS = 14
+        const val STALE_CALIB_AGE_MS = STALE_CALIB_AGE_DAYS * 86_400_000L
+
+        /**
+         * Returns a non-blocking informational notice whenever the active laser-plane calibration
+         * is missing, weak (`FAIR`/`BAD`/`stereo`), legacy (pre-Guided 6-DoF BA), or older than
+         * [STALE_CALIB_AGE_DAYS] days. Never blocks scanning — simply tells the user to recalibrate
+         * if results look off. Returns `null` when a fresh `GOOD` calibration is active.
+         */
+        fun calibrationNotice(
+            usingCalibratedPlane: Boolean,
+            boardPlaneFileMtimeMs: Long,
+            lockedPlane: PlaneModel?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): CalibrationNotice? {
+            if (usingCalibratedPlane) {
+                if (boardPlaneFileMtimeMs > 0L && (nowMs - boardPlaneFileMtimeMs) > STALE_CALIB_AGE_MS) {
+                    val days = ((nowMs - boardPlaneFileMtimeMs) / 86_400_000L).toInt()
+                    return CalibrationNotice(
+                        shortCue = "Old board calibration (${days}d) — recalibrate if results look off",
+                        fullMessage = "Notice: Old board laser calibration (${days}d old) is in use. If you see bad results, calibrate again.",
+                        isBad = false,
+                    )
+                }
+                return null
+            }
+            val p = lockedPlane ?: return CalibrationNotice(
+                shortCue = "No laser calibration — calibrate if results look off",
+                fullMessage = "Notice: No calibrated laser plane is active. If you see bad results, calibrate the laser plane.",
+                isBad = true,
+            )
+            if (p.source == SOURCE_STEREO) {
+                return CalibrationNotice(
+                    shortCue = "Rough stereo laser plane — live laser-VIO off; calibrate if off",
+                    fullMessage = "Notice: Using rough stereo-only laser calibration (live laser-VIO aid off). If you see bad results, calibrate again.",
+                    isBad = true,
+                )
+            }
+            val grade = p.qualityGrade()
+            if (grade != QualityGrade.GOOD) {
+                return CalibrationNotice(
+                    shortCue = "${grade.label} laser calibration — live laser-VIO off; calibrate if off",
+                    fullMessage = "Notice: Current laser calibration is ${grade.label} (live laser-VIO aid off). If you see bad results, calibrate again.",
+                    isBad = grade == QualityGrade.BAD,
+                )
+            }
+            if (p.source != SOURCE_VIO_GUIDED_BA) {
+                val ageTag = p.ageDays(nowMs).takeIf { it > 0 }?.let { " (${it}d)" } ?: ""
+                return CalibrationNotice(
+                    shortCue = "Old laser calibration$ageTag — live laser-VIO off; calibrate if off",
+                    fullMessage = "Notice: Old legacy laser calibration$ageTag is in use (live laser-VIO aid off). If you see bad results, calibrate again with Guided 6-DoF BA.",
+                    isBad = false,
+                )
+            }
+            if (p.isStale(nowMs)) {
+                val days = p.ageDays(nowMs)
+                return CalibrationNotice(
+                    shortCue = "Old laser calibration (${days}d) — recalibrate if results look off",
+                    fullMessage = "Notice: Old laser calibration data (${days}d old) is in use (live laser-VIO aid off). If you see bad results, calibrate again.",
+                    isBad = false,
+                )
+            }
+            return null
+        }
         const val MIN_GOOD_AZIMUTH_SPAN_DEG = 75.0
         /**
          * World-space desk triangulation MAD scales by `Z_avg / B` relative to camera-frame

@@ -1,4 +1,5 @@
 #include "vio_state.h"
+#include "flight_log.h"
 
 namespace vio_internal {
 
@@ -140,6 +141,22 @@ void stereoWorkerLoop(VioState *st) {
           vk_cfg.cam1.p1 = static_cast<float>(st->cfg.cam1_p1);
           vk_cfg.cam1.p2 = static_cast<float>(st->cfg.cam1_p2);
           const Eigen::Matrix3d R_c1_r1 = st->R_r1_c1.transpose();
+      const Eigen::Vector3d e_r0_disp = st->rect_horizontal
+          ? Eigen::Vector3d(1.0, 0.0, 0.0)
+          : Eigen::Vector3d(0.0, 1.0, 0.0);
+      const Eigen::Vector3d d_c0_disp = st->R_r0_c0.transpose() * e_r0_disp;
+      // Exact thread-safe 2D SO(2) in-plane rotation from cam0 -> cam1 using rectified stereo pair (R_r1_r0 = I).
+      const Eigen::Matrix3d R_c1_c0_rect = R_c1_r1 * st->R_r0_c0;
+      Eigen::Matrix2d R_c1_c0_2d = Eigen::Matrix2d::Identity();
+      {
+        const double rc = R_c1_c0_rect(0, 0) + R_c1_c0_rect(1, 1);
+        const double rs = R_c1_c0_rect(1, 0) - R_c1_c0_rect(0, 1);
+        const double rn = std::hypot(rc, rs);
+        if (rn > 1e-6 && std::isfinite(rn)) {
+          R_c1_c0_2d(0, 0) = rc / rn;  R_c1_c0_2d(0, 1) = -rs / rn;
+          R_c1_c0_2d(1, 0) = rs / rn;  R_c1_c0_2d(1, 1) = rc / rn;
+        }
+      }
           for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
               vk_cfg.cam1.R_c_from_r[r * 3 + c] = static_cast<float>(R_c1_r1(r, c));
@@ -168,8 +185,14 @@ void stereoWorkerLoop(VioState *st) {
           ANDROID_LOG_ERROR, VTAG,
           "VkComputeHub::buildVioPyramids FAILED (mono=%d stereo=%d %dx%d) — CPU fallback disabled!",
           want_mono ? 1 : 0, want_stereo ? 1 : 0, g0.cols, g0.rows);
+      supervins::flightLogRateLimited(
+          "vio_pyr_build", supervins::FlightLevel::FAIL, "VIO_PYR", 5000,
+          "buildVioPyramids FAILED (mono=%d stereo=%d %dx%d)",
+          want_mono ? 1 : 0, want_stereo ? 1 : 0, g0.cols, g0.rows);
       pyr0.clear();
       pyr1.clear();
+    } else if (gpu_ok) {
+      supervins::flightLogRecovered("vio_pyr_build", "VIO_PYR", "GPU pyramid build healthy (%dx%d)", g0.cols, g0.rows);
     }
     publishMono(c0pyr);
 
@@ -225,7 +248,7 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
 
   const auto t_st0 = std::chrono::steady_clock::now();
   int stereoObs = 0;
-  int stFov = 0, stVel = 0, stFb = 0, stEpi = 0, stDep = 0;
+  int stFov = 0, stVel = 0, stCov = 0, stFb = 0, stEpi = 0, stDep = 0;
   const double pyr_vs_960 = st->pyr_scale / 1.5;
   const double max_epi_px =
       std::clamp(static_cast<double>(st->stereo_epi_px.load(std::memory_order_relaxed)), 1.0, 8.0) * pyr_vs_960;
@@ -253,6 +276,22 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
       const double raw_cam1_dt = (std::isfinite(cam1DtSec) ? cam1DtSec : 0.0) + st->inter_cam_dt_sec;
       const double eff_inter_cam_dt = std::clamp(raw_cam1_dt, -0.05, 0.05);
       const Eigen::Matrix3d R_c1_r1 = st->R_r1_c1.transpose();
+      const Eigen::Vector3d e_r0_disp = st->rect_horizontal
+          ? Eigen::Vector3d(1.0, 0.0, 0.0)
+          : Eigen::Vector3d(0.0, 1.0, 0.0);
+      const Eigen::Vector3d d_c0_disp = st->R_r0_c0.transpose() * e_r0_disp;
+      // Exact thread-safe 2D SO(2) in-plane rotation from cam0 -> cam1 using rectified stereo pair (R_r1_r0 = I).
+      const Eigen::Matrix3d R_c1_c0_rect = R_c1_r1 * st->R_r0_c0;
+      Eigen::Matrix2d R_c1_c0_2d = Eigen::Matrix2d::Identity();
+      {
+        const double rc = R_c1_c0_rect(0, 0) + R_c1_c0_rect(1, 1);
+        const double rs = R_c1_c0_rect(1, 0) - R_c1_c0_rect(0, 1);
+        const double rn = std::hypot(rc, rs);
+        if (rn > 1e-6 && std::isfinite(rn)) {
+          R_c1_c0_2d(0, 0) = rc / rn;  R_c1_c0_2d(0, 1) = -rs / rn;
+          R_c1_c0_2d(1, 0) = rs / rn;  R_c1_c0_2d(1, 1) = rc / rn;
+        }
+      }
 
       Eigen::Vector3d v_c1_local = Eigen::Vector3d::Zero();
       Eigen::Vector3d v_r1_local = Eigen::Vector3d::Zero();
@@ -277,6 +316,9 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
       std::vector<double> cand_y0_r_true;
       std::vector<double> cand_u0_true;
       std::vector<double> cand_v0_true;
+      std::vector<uint8_t> cand_has_cov;
+      std::vector<Eigen::Vector3d> cand_cov0;
+      std::vector<Eigen::Vector2d> cand_disp_dir;
       std::vector<cv::Point2f> pts_r0;
       std::vector<cv::Point2f> pts_r1;
       cand_ids.reserve(packet.size());
@@ -286,6 +328,9 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
       cand_y0_r_true.reserve(packet.size());
       cand_u0_true.reserve(packet.size());
       cand_v0_true.reserve(packet.size());
+      cand_has_cov.reserve(packet.size());
+      cand_cov0.reserve(packet.size());
+      cand_disp_dir.reserve(packet.size());
       pts_r0.reserve(packet.size());
       pts_r1.reserve(packet.size());
 
@@ -417,6 +462,41 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
           continue;
         }
         stFov++;
+
+        // Disparity-axis RaCo 2x2 covariance aperture gate: project cam0's learned uncertainty ellipse
+        // onto the local stereo epipolar/disparity unit vector `e` (tangent to the rectified baseline).
+        // Rejects 1D edges parallel to the stereo baseline (aperture problem -> sliding bogus depth)
+        // and grossly unlocalized blobs BEFORE running PyrLK, while preserving edges perpendicular
+        // to the baseline (which yield crisp disparity!).
+        double ex = d_c0_disp.x() - d_c0_disp.z() * obs0[0];
+        double ey = d_c0_disp.y() - d_c0_disp.z() * obs0[1];
+        const double en = std::hypot(ex, ey);
+        if (en > 1e-6 && std::isfinite(en)) {
+          ex /= en;
+          ey /= en;
+        } else {
+          ex = st->rect_horizontal ? 1.0 : 0.0;
+          ey = st->rect_horizontal ? 0.0 : 1.0;
+        }
+        const double sxx0 = obs0[7];
+        const double sxy0 = obs0[8];
+        const double syy0 = obs0[9];
+        const bool has_cov0 = std::isfinite(sxx0) && std::isfinite(sxy0) && std::isfinite(syy0) &&
+                              sxx0 > 0.0 && syy0 > 0.0 && (sxx0 * syy0 - sxy0 * sxy0) > 1e-8;
+        if (has_cov0) {
+          const double var_disp = ex * ex * sxx0 + 2.0 * ex * ey * sxy0 + ey * ey * syy0;
+          const double var_perp = ey * ey * sxx0 - 2.0 * ex * ey * sxy0 + ex * ex * syy0;
+          const double sig_disp = std::sqrt(std::max(0.0, var_disp));
+          const double sig_perp = std::sqrt(std::max(0.0, var_perp));
+          const bool epipolar_aligned_edge =
+              (sig_disp >= 1.45 && sig_disp >= 2.60 * std::max(0.35, sig_perp));
+          const bool gross_disp_blob = (sig_disp >= 3.00);
+          if (epipolar_aligned_edge || gross_disp_blob) {
+            stCov++;
+            continue;
+          }
+        }
+
         cand_ids.push_back(kv.first);
         cand_seeded3d.push_back((has_3d_depth_seed && seed_projected_ok) ? uint8_t(1) : uint8_t(0));
         cand_dt_row0.push_back(dt_row0);
@@ -424,6 +504,9 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
         cand_y0_r_true.push_back(yr0);
         cand_u0_true.push_back(u0_true);
         cand_v0_true.push_back(v0_true);
+        cand_has_cov.push_back(has_cov0 ? uint8_t(1) : uint8_t(0));
+        cand_cov0.emplace_back(has_cov0 ? sxx0 : 0.0, has_cov0 ? sxy0 : 0.0, has_cov0 ? syy0 : 0.0);
+        cand_disp_dir.emplace_back(ex, ey);
         pts_r0.emplace_back((float)u0_img, (float)v0_img);
         pts_r1.emplace_back((float)ug, (float)vg);
       }
@@ -725,8 +808,33 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
 
             const double u1_canon = (fp.u1_sync + 0.5) / st->pyr_scale - 0.5;
             const double v1_canon = (fp.v1_sync + 0.5) / st->pyr_scale_y - 0.5;
+            // Propagate cam0 RaCo 2x2 covariance into cam1 + empirical stereo PyrLK lock uncertainty
+            // (FB error along disparity axis, epipolar residual across epipolar line) for anisotropic
+            // stereo BA, marginalization, outlier rejection, and weighted multi-view triangulation.
+            double r_sxx = 0.0, r_sxy = 0.0, r_syy = 0.0;
+            if (cand_has_cov[k]) {
+              const Eigen::Vector3d &c0 = cand_cov0[k];
+              Eigen::Matrix2d S0;
+              S0(0, 0) = c0.x(); S0(0, 1) = c0.y();
+              S0(1, 0) = c0.y(); S0(1, 1) = c0.z();
+              Eigen::Matrix2d S1 = R_c1_c0_2d * S0 * R_c1_c0_2d.transpose();
+              const double inv_pyr_sc = 1.0 / std::max(0.5, st->pyr_scale);
+              const double fb_canon = std::hypot((double)fbx, (double)fby) * inv_pyr_sc;
+              const double epi_canon = std::fabs(fp.epi_signed) * inv_pyr_sc;
+              const Eigen::Vector2d e1 = R_c1_c0_2d * cand_disp_dir[k];
+              const Eigen::Vector2d e1_p(-e1.y(), e1.x());
+              const double add_disp = (1.5 * fb_canon) * (1.5 * fb_canon);
+              const double add_epi = (0.5 * epi_canon) * (0.5 * epi_canon) + fb_canon * fb_canon;
+              S1 += add_disp * (e1 * e1.transpose()) + add_epi * (e1_p * e1_p.transpose());
+              if (S1.allFinite() && S1(0, 0) > 0.0 && S1(1, 1) > 0.0 &&
+                  (S1(0, 0) * S1(1, 1) - S1(0, 1) * S1(0, 1)) > 1e-8) {
+                r_sxx = S1(0, 0);
+                r_sxy = S1(0, 1);
+                r_syy = S1(1, 1);
+              }
+            }
             Eigen::Matrix<double, 10, 1> obs1;
-            obs1 << xn1, yn1, 1.0, u1_canon, v1_canon, vx1, vy1, 0.0, 0.0, 0.0;
+            obs1 << xn1, yn1, 1.0, u1_canon, v1_canon, vx1, vy1, r_sxx, r_sxy, r_syy;
             packet[fid].emplace_back(1, obs1);
             stereoObs++;
           }
@@ -784,6 +892,7 @@ void executeStereoMatchStage(VioState *st, StereoMatchJob &sjob) {
   job.st_fb = stFb;
   job.st_epi = stEpi;
   job.st_dep = stDep;
+  job.st_cov = stCov;
   job.st_epi_gate = max_epi_px;
   job.st_epi_med = stEpiMed;
   job.st_has_epi_med = stHasEpiMed;

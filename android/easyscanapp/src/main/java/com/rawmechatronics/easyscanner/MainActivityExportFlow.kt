@@ -100,6 +100,103 @@ internal fun MainActivity.openCloudView(splatName: String) {
     }
 }
 
+internal fun MainActivity.openResultFile(file: File, isGaussianSplat: Boolean) {
+    val intent = if (isGaussianSplat && file.extension.equals("ply", ignoreCase = true)) {
+        Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.SplatViewerActivity")
+            .putExtra("splat_path", file.absolutePath)
+            .putExtra("splat_title", file.nameWithoutExtension)
+    } else {
+        Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.LaserCloudViewerActivity")
+            .putExtra("path", file.absolutePath)
+            .putExtra("title", file.nameWithoutExtension)
+    }
+    runCatching { startActivity(intent) }.onFailure { e ->
+        Toast.makeText(this, "Could not open ${file.name}: ${e.message}", Toast.LENGTH_LONG).show()
+    }
+}
+
+internal fun MainActivity.openPcMeshStudio(jobId: String, sessionDir: File?) {
+    val stNow = settings ?: AppSettings.load(this)
+    val intent = Intent().setClassName(packageName, "com.rawmechatronics.easyscanner.splat.PcMeshStudioActivity")
+        .putExtra("pc_job_id", jobId)
+        .putExtra("session_id", sessionDir?.name.orEmpty())
+        .putExtra("pc_base_url", stNow.pcWorkerUrl)
+        .apply { sessionDir?.let { putExtra("session_dir", it.absolutePath) } }
+    runCatching { startActivity(intent) }.onFailure { e ->
+        Toast.makeText(this, "Could not open Live Mesh Studio: ${e.message}", Toast.LENGTH_LONG).show()
+    }
+}
+
+/**
+ * Streams a saved scan session directory to the configured PC CUDA worker, tracks live
+ * progress (`0..100%`) on the Done status card, and downloads the processed `.ply` / `.splat`
+ * directly back to the phone (session folder + Scans & Splats library + Downloads).
+ */
+internal fun MainActivity.startPcOffload(dir: File, mode: String) {
+    val stNow = settings ?: AppSettings.load(this)
+    val cancel = AtomicBoolean(false)
+    pcOffloadCancelFlag?.set(true)
+    pcOffloadCancelFlag = cancel
+    pcOffloadSessionDir = dir
+    pcOffloadMode = mode
+    pcOffloadResult = null
+    exporting = dir
+    doneProcessingActive = true
+    doneProcessingFailed = false
+    doneProgressPct = 1
+    copyNote = "Connecting to PC GPU worker (${stNow.pcWorkerUrl})…"
+    renderWizard()
+
+    Thread({
+        try {
+            val res = PcOffloadClient.uploadAndProcessSession(
+                ctx = applicationContext,
+                sessionDir = dir,
+                mode = mode,
+                rawBaseUrl = stNow.pcWorkerUrl,
+                wolUrl = stNow.pcWorkerWolUrl,
+                wolMac = stNow.pcWorkerWolMac,
+                cancelFlag = cancel,
+            ) { pct, stageText ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && exporting == dir) {
+                        doneProgressPct = pct
+                        copyNote = stageText
+                        renderWizard()
+                    }
+                }
+            }
+            ScanFlightLog.copyToSessionDir(dir)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && exporting == dir) {
+                    doneProcessingActive = false
+                    doneProcessingFailed = false
+                    doneProgressPct = 100
+                    pcOffloadResult = res
+                    val extras = listOfNotNull(res.meshFile?.name, res.objectFile?.name, res.objectMeshFile?.name)
+                    val extraNote = if (extras.isNotEmpty()) " + ${extras.joinToString(" + ")}" else ""
+                    val dlNote = res.downloadsRelativeDir?.let { "\nSaved to $it/${res.primaryFile.name}$extraNote" } ?: ""
+                    copyNote = "PC GPU complete: ${res.primaryFile.name}$extraNote\n${res.summary}$dlNote"
+                    renderWizard()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "PC offload failed for ${dir.name}", t)
+            ScanFlightLog.fail("PC_OFFLOAD", "PC offload failed (${dir.name}): ${t.message}")
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && exporting == dir) {
+                    doneProcessingActive = false
+                    doneProcessingFailed = true
+                    doneProgressPct = -1
+                    copyNote = "PC processing failed: ${t.message ?: t.javaClass.simpleName}\n" +
+                        "Raw scan bundle is safely saved in ${dir.name}. Tap Send to PC to retry."
+                    renderWizard()
+                }
+            }
+        }
+    }, "es-pc-offload").apply { isDaemon = true }.start()
+}
+
 internal fun MainActivity.discardScan() {
     AlertDialog.Builder(this)
         .setTitle(R.string.discard_title)
@@ -107,6 +204,7 @@ internal fun MainActivity.discardScan() {
         .setPositiveButton(R.string.act_discard) { _, _ ->
             val dir = photoDir
             Log.i(TAG, "discardScan: discarding ${dir?.name}")
+            ScanFlightLog.act("SCAN", "User discarded scan ${dir?.name ?: "none"}")
             val fs = fusionStillSession
             if (fs != null) {
                 discardedSessionDirs.add(fs.sessionDir.absolutePath)
@@ -127,6 +225,7 @@ internal fun MainActivity.discardScan() {
             if (!processor.targetTracker.isLocked) {
                 // Discarding a scan clears its keyframes so the next scan starts clean.
                 preScanVioActive = false
+                preScanBaLockAttemptedForPass = false
                 processor.preScanVioActive = false
                 vio?.resetLoopMap()
                 processor.vioMemoryOverlay.clear()
@@ -158,6 +257,9 @@ internal fun MainActivity.newScan() {
     exporting = null
     doneProcessingActive = false
     doneProcessingFailed = false
+    doneProgressPct = -1
+    pcOffloadResult = null
+    pcOffloadSessionDir = null
     doneHapticFiredForDir = null
     donePrimaryAction = null
     doneSecActions.fill(null)
@@ -171,7 +273,14 @@ internal fun MainActivity.newScan() {
 }
 
 internal fun MainActivity.exportSession(dir: File, extraNote: String = "") = Thread {
+    ScanFlightLog.act("EXPORT", "Copying session ${dir.name} to Downloads")
+    ScanFlightLog.copyToSessionDir(dir)
     val res = runCatching { SessionExport.copyToDownloads(this, dir) }
+    res.onSuccess {
+        ScanFlightLog.ok("EXPORT", "Copied session ${dir.name} to Downloads (${it.files} files)")
+    }.onFailure {
+        ScanFlightLog.fail("EXPORT", "Copy session ${dir.name} to Downloads failed", it)
+    }
     runOnUiThread {
         // a later Finish owns the Saved step now
         if (!isFinishing && !isDestroyed && exporting == dir) {
@@ -424,7 +533,7 @@ internal fun MainActivity.showTagModeDialog() {
     }
 
     addModeCard("SuperVINS VIO", "Marker-free visual-inertial tracking (recommended)", cur == TagTracker.Mode.OFF) {
-        if (cur != TagTracker.Mode.OFF && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+        if (cur != TagTracker.Mode.OFF && autoBoxStage != AutoBoxStage.IDLE) {
             cancelPendingAutoBox(updateUi = false)
         }
         tagTracker.mode = TagTracker.Mode.OFF
@@ -442,7 +551,7 @@ internal fun MainActivity.showTagModeDialog() {
     }
 
     addModeCard("VIO + $sizeStr mm Tags", "Handheld — fuse printed stickers with VIO for shiny parts", cur == TagTracker.Mode.VIO_PLUS_TAGS) {
-        if (cur != TagTracker.Mode.VIO_PLUS_TAGS && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+        if (cur != TagTracker.Mode.VIO_PLUS_TAGS && autoBoxStage != AutoBoxStage.IDLE) {
             cancelPendingAutoBox(updateUi = false)
         }
         tagTracker.mode = TagTracker.Mode.VIO_PLUS_TAGS
@@ -459,10 +568,11 @@ internal fun MainActivity.showTagModeDialog() {
     }
 
     addModeCard("$sizeStr mm Tags Only (Turntable)", "Disable IMU — track solely from 3D sticker constellation", cur == TagTracker.Mode.TAGS_ONLY) {
-        if (cur != TagTracker.Mode.TAGS_ONLY && (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)) {
+        if (cur != TagTracker.Mode.TAGS_ONLY && autoBoxStage != AutoBoxStage.IDLE) {
             cancelPendingAutoBox(updateUi = false)
         }
         preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         tagTracker.mode = TagTracker.Mode.TAGS_ONLY
         processor.preferTagPose = true
@@ -678,6 +788,10 @@ internal fun MainActivity.startHybridRecorder(dir: File, imageEveryN: Int = 3, m
     val kind = metaKind ?: if (imageEveryN == 0) "laser_only_scan" else "hybrid_scan"
     val activeMarkerMm = if (isTagTrackerReady && tagTracker.enabled) tagTracker.tagSizeMm else 0.0
     val activeTrackMode = if (isTagTrackerReady) tagTracker.mode.prefValue else "off"
+    // Skip encoding/writing heavy laser_img/fNNNNN.jpg on PC-offload scans (default workflow) since
+    // PC CUDA reconstruction uses live .q8 quality sidecars + 960x720 geometry (prefer_cnn_laser=false);
+    // TrackerRecorder still writes tiny laser_img/info.json unconditionally for rolling-shutter src_h.
+    val recordLaserImgJpegs = stNow.laserCnnPostProcess && !stNow.pcWorkerAutoSend
     val metaObj = JSONObject()
         .put("kind", kind)
         .put("recorded_by", "easyscanner")
@@ -686,6 +800,7 @@ internal fun MainActivity.startHybridRecorder(dir: File, imageEveryN: Int = 3, m
         .put("laser_color", stNow.laserColor)
         .put("live_cnn", false)
         .put("cnn_post_process", stNow.laserCnnPostProcess)
+        .put("laser_img_jpegs", recordLaserImgJpegs)
     if (activeMarkerMm > 0.0) metaObj.put("marker_size_mm", activeMarkerMm)
     if (processor.refFocusDiopters.isFinite() && processor.refFocusDiopters > 0.05f) {
         metaObj.put("ref_focus_d", processor.refFocusDiopters.toDouble())
@@ -694,8 +809,7 @@ internal fun MainActivity.startHybridRecorder(dir: File, imageEveryN: Int = 3, m
         metaObj.put("focal_length_mm", processor.wideFocalLengthMm.toDouble())
     }
     val meta = metaObj.toString(2)
-    // Record full-resolution (up to 960x720) laser JPEGs whenever post-processing CNN is enabled.
-    val laserImgEveryN = if (stNow.laserCnnPostProcess) 1 else 0
+    val laserImgEveryN = if (recordLaserImgJpegs) 1 else 0
     val rec = TrackerRecorder(
         this, meta, gateOnScan = false, recordFrames = true,
         imageEveryN = imageEveryN, targetDir = dir, laserImgEveryN = laserImgEveryN,
@@ -710,15 +824,15 @@ internal fun MainActivity.startHybridRecorder(dir: File, imageEveryN: Int = 3, m
 }
 
 /**
- * Asynchronously saves the locked 3D scan box (`scan_box.json`) and visual-hull rough mesh
- * (`rough_mesh.ply`) into a newly started Fusion, Laser-Only, or Splat session directory
- * (Plug-in #3c) without blocking the UI thread.
+ * Asynchronously saves the locked 3D scan box (`scan_box.json`), pre-scan table heightmap
+ * (`pre_scan_table.json`), and visual-hull rough mesh (`rough_mesh.ply`) into a newly started
+ * Fusion, Laser-Only, or Splat session directory without blocking the UI thread.
  */
 internal fun MainActivity.persistScanRoiAsync(dir: File) {
-    if (!processor.targetTracker.isLocked) return
-    val rm = processor.targetTracker.roughMesh
-    val anchor = processor.targetTracker.anchor ?: rm?.anchor
-    if (anchor == null && rm == null) return
+    val rm = if (processor.targetTracker.isLocked) processor.targetTracker.roughMesh else null
+    val anchor = if (processor.targetTracker.isLocked) (processor.targetTracker.anchor ?: rm?.anchor) else null
+    val tableSurface = processor.preScanTableSurface
+    if (anchor == null && rm == null && tableSurface == null) return
     Thread(
         {
             if (!dir.isDirectory) return@Thread
@@ -733,6 +847,11 @@ internal fun MainActivity.persistScanRoiAsync(dir: File) {
                         tmp.delete()
                     }
                 }.onFailure { Log.w(TAG, "Failed to write scan_box.json", it) }
+            }
+            if (tableSurface != null) {
+                runCatching {
+                    tableSurface.saveToFile(File(dir, PreScanTableSurface.FILE_NAME))
+                }.onFailure { Log.w(TAG, "Failed to write ${PreScanTableSurface.FILE_NAME}", it) }
             }
             if (rm != null) {
                 runCatching {

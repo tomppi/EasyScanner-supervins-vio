@@ -1,3 +1,5 @@
+#include "lg_tflite.h"
+
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
@@ -22,11 +24,12 @@ namespace {
 constexpr int DEFAULT_MAX_KP = 200;
 constexpr int HARD_MAX_KP = 1024;
 constexpr int DESC_DIM = 64;
-constexpr int POS_HALF = 48;
+constexpr int POS_HALF_LEGACY = 48;
+constexpr int POS_HALF_T2 = 32;
 constexpr float V4_MASK_NEG = -32.0f;
 
-// Learned 2D positional encoding projection W_pos [48, 2] extracted from XFeat LighterGlue.
-static constexpr float kLgWPos[POS_HALF][2] = {
+// Learned 2D positional encoding projection W_pos [48, 2] extracted from legacy XFeat LighterGlue (D=96).
+static constexpr float kLgWPos[POS_HALF_LEGACY][2] = {
   {0.000180963631f, 0.000322296401f}, {0.00132276968f, -0.000146895909f},
   {0.000279494678f, -0.00797594432f}, {0.00300775259f, 0.000201620744f},
   {0.00531384489f, 0.00322874635f}, {-0.00142061955f, 0.00432579545f},
@@ -53,8 +56,28 @@ static constexpr float kLgWPos[POS_HALF][2] = {
   {0.00144370855f, 0.0028444354f}, {-0.00484415377f, 0.0036845163f},
 };
 
+// Learned 2D positional encoding projection W_pos [32, 2] for HTP-native Tier 2 LighterGlue (4L, D=64, H=1, FP16).
+static constexpr float kLgWPosTier2[POS_HALF_T2][2] = {
+  {0.0010596005f, 0.00731211109f}, {0.00508804619f, 0.000198624301f},
+  {0.000121681631f, -0.00416812766f}, {-4.9576076e-05f, -0.0183916818f},
+  {0.00102405075f, -0.0138134882f}, {-0.0045019486f, 0.00385375926f},
+  {-0.000844045251f, -0.00468739448f}, {-0.00473916857f, -0.00371690257f},
+  {0.000826304662f, 0.0372676216f}, {-0.00105315633f, -0.00678515853f},
+  {0.00222999603f, -0.000421857403f}, {-0.00425407384f, 0.00176674954f},
+  {0.0147526776f, -0.000183149547f}, {-0.00947622303f, -0.00396660995f},
+  {-0.00430951966f, 0.00311748637f}, {-0.00545330578f, 0.00161364954f},
+  {0.000521269336f, -0.00618827296f}, {-0.000718340219f, -0.00491055241f},
+  {-0.00220551318f, 0.0021573524f}, {-0.000658956589f, -0.00535323936f},
+  {0.000165604011f, -0.00525250752f}, {0.000747782353f, 0.00253941282f},
+  {-0.0017519031f, 0.00528607517f}, {-0.00526844803f, 0.000547161675f},
+  {-0.00393218733f, -0.000701960991f}, {-0.00139078964f, -0.00395350624f},
+  {0.0287454184f, -0.00923814811f}, {-0.00113085785f, 0.00448647514f},
+  {0.000372863811f, -0.000171752545f}, {0.00359538943f, 0.00106415909f},
+  {-0.00403363397f, -0.00271686609f}, {0.00229234248f, -0.00444641849f},
+};
+
 std::atomic<float> g_vio_score_thresh{0.08f};
-std::atomic<float> g_loop_score_thresh{0.20f};
+std::atomic<float> g_loop_score_thresh{0.12f};
 std::atomic<float> g_last_vio_avg_score{0.0f};
 
 struct LGEngine {
@@ -66,12 +89,13 @@ struct LGEngine {
   TfLiteTensor* kp1 = nullptr; TfLiteTensor* d1 = nullptr; TfLiteTensor* n1 = nullptr;
   TfLiteTensor* matches0 = nullptr;
   TfLiteTensor* mscores0 = nullptr;
-  // Batched v4 HMX/W8A16 5-in / 1-out ABI (lighterglue_w8a16.tflite)
+  // Batched v4 HMX/W8A8 or W8A16 5-in / 1-out ABI (lighterglue_tier2_w8a8.tflite / lighterglue_w8a16.tflite)
   bool isV4 = false;
   int maxKp = DEFAULT_MAX_KP;
+  int posHalf = POS_HALF_LEGACY;
   TfLiteTensor* v4_desc = nullptr;   // [1, 2, maxKp, 64]
-  TfLiteTensor* v4_cos = nullptr;    // [1, 2, maxKp, 48]
-  TfLiteTensor* v4_sin = nullptr;    // [1, 2, maxKp, 48]
+  TfLiteTensor* v4_cos = nullptr;    // [1, 2, maxKp, posHalf]
+  TfLiteTensor* v4_sin = nullptr;    // [1, 2, maxKp, posHalf]
   TfLiteTensor* v4_mask = nullptr;   // [1, 2, 1, maxKp]
   TfLiteTensor* v4_valid = nullptr;  // [1, 2, maxKp, 1]
   const TfLiteTensor* v4_scores = nullptr;  // [1, maxKp, maxKp]
@@ -85,8 +109,19 @@ struct LGEngine {
   std::vector<float> v4_scores_buf;
   std::vector<int> rowBestJ = std::vector<int>(DEFAULT_MAX_KP, -1);
   std::vector<float> rowBestV = std::vector<float>(DEFAULT_MAX_KP, -1.f);
+  std::vector<int> rowBest2J = std::vector<int>(DEFAULT_MAX_KP, -1);
+  std::vector<float> rowBest2V = std::vector<float>(DEFAULT_MAX_KP, -1.f);
+  std::vector<float> rowSum = std::vector<float>(DEFAULT_MAX_KP, 0.f);
   std::vector<int> colBestI = std::vector<int>(DEFAULT_MAX_KP, -1);
   std::vector<float> colBestV = std::vector<float>(DEFAULT_MAX_KP, -1.f);
+  std::vector<float> colBest2V = std::vector<float>(DEFAULT_MAX_KP, -1.f);
+  struct MutualCand {
+    int i;
+    int j;
+    float s;
+    float margin;
+  };
+  std::vector<MutualCand> mutualCands;
   bool ready = false;
   bool usingQnn = false;
   std::string backendName = "CPU";
@@ -135,8 +170,13 @@ void resizeStagingBuffers(LGEngine* e) {
   e->ms0.assign(K, 0.f);
   e->rowBestJ.assign(K, -1);
   e->rowBestV.assign(K, -1.f);
+  e->rowBest2J.assign(K, -1);
+  e->rowBest2V.assign(K, -1.f);
+  e->rowSum.assign(K, 0.f);
   e->colBestI.assign(K, -1);
   e->colBestV.assign(K, -1.f);
+  e->colBest2V.assign(K, -1.f);
+  e->mutualCands.reserve(K);
   e->v4_scores_buf.clear();
 }
 
@@ -167,6 +207,11 @@ void mapIO(LGEngine* e) {
     } else if (e->v4_desc && TfLiteTensorNumDims(e->v4_desc) >= 3) {
       const int k = TfLiteTensorDim(e->v4_desc, 2);
       if (k >= 16 && k <= HARD_MAX_KP) e->maxKp = k;
+    }
+    e->posHalf = POS_HALF_LEGACY;
+    if (e->v4_cos && TfLiteTensorNumDims(e->v4_cos) >= 4) {
+      const int ph = TfLiteTensorDim(e->v4_cos, 3);
+      if (ph == POS_HALF_T2 || ph == POS_HALF_LEGACY) e->posHalf = ph;
     }
     resizeStagingBuffers(e);
     return;
@@ -209,10 +254,12 @@ bool verifySizes(const LGEngine* e) {
   if (!e || e->maxKp < 16 || e->maxKp > HARD_MAX_KP) return false;
   const size_t K = (size_t)e->maxKp;
   if (e->isV4) {
-    return e->v4_desc && e->v4_cos && e->v4_sin && e->v4_mask && e->v4_valid && e->v4_scores &&
+    const size_t ph = (size_t)e->posHalf;
+    return (e->posHalf == POS_HALF_T2 || e->posHalf == POS_HALF_LEGACY) &&
+           e->v4_desc && e->v4_cos && e->v4_sin && e->v4_mask && e->v4_valid && e->v4_scores &&
            TfLiteTensorByteSize(e->v4_desc) == (size_t)2 * K * DESC_DIM * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_cos) == (size_t)2 * K * POS_HALF * sizeof(float) &&
-           TfLiteTensorByteSize(e->v4_sin) == (size_t)2 * K * POS_HALF * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_cos) == (size_t)2 * K * ph * sizeof(float) &&
+           TfLiteTensorByteSize(e->v4_sin) == (size_t)2 * K * ph * sizeof(float) &&
            TfLiteTensorByteSize(e->v4_mask) == (size_t)2 * K * sizeof(float) &&
            TfLiteTensorByteSize(e->v4_valid) == (size_t)2 * K * sizeof(float) &&
            TfLiteTensorByteSize(e->v4_scores) == K * K * sizeof(float);
@@ -238,11 +285,13 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
   auto* vPtr = static_cast<float*>(TfLiteTensorData(e->v4_valid));
   if (!dPtr || !cPtr || !sPtr || !mPtr || !vPtr) return false;
   const int K = e->maxKp;
+  const int posHalf = e->posHalf;
+  const float (*wPos)[2] = (posHalf == POS_HALF_T2) ? kLgWPosTier2 : kLgWPos;
 
   auto fillOne = [&](int slot, const float* kp, const float* desc, int n) {
     float* dOut = dPtr + (size_t)slot * K * DESC_DIM;
-    float* cOut = cPtr + (size_t)slot * K * POS_HALF;
-    float* sOut = sPtr + (size_t)slot * K * POS_HALF;
+    float* cOut = cPtr + (size_t)slot * K * posHalf;
+    float* sOut = sPtr + (size_t)slot * K * posHalf;
     float* mOut = mPtr + (size_t)slot * K;
     float* vOut = vPtr + (size_t)slot * K;
 
@@ -254,10 +303,10 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
     for (int i = 0; i < n; ++i) {
       const float x = kp[2 * i] - 320.0f;
       const float y = kp[2 * i + 1] - 240.0f;
-      float* ci = cOut + (size_t)i * POS_HALF;
-      float* si = sOut + (size_t)i * POS_HALF;
-      for (int p = 0; p < POS_HALF; ++p) {
-        const float ang = x * kLgWPos[p][0] + y * kLgWPos[p][1];
+      float* ci = cOut + (size_t)i * posHalf;
+      float* si = sOut + (size_t)i * posHalf;
+      for (int p = 0; p < posHalf; ++p) {
+        const float ang = x * wPos[p][0] + y * wPos[p][1];
         sincosf(ang, &si[p], &ci[p]);
       }
       mOut[i] = 0.0f;
@@ -265,9 +314,9 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
     }
     if (n < K) {
       const int rem = K - n;
-      float* cPad = cOut + (size_t)n * POS_HALF;
-      float* sPad = sOut + (size_t)n * POS_HALF;
-      const int remPos = rem * POS_HALF;
+      float* cPad = cOut + (size_t)n * posHalf;
+      float* sPad = sOut + (size_t)n * posHalf;
+      const int remPos = rem * posHalf;
       for (int k = 0; k < remPos; ++k) {
         cPad[k] = 1.0f;
         sPad[k] = 0.0f;
@@ -285,32 +334,41 @@ bool fillV4Inputs(LGEngine* e, const float* kp0, const float* desc0, int n0,
 }
 
 bool sanityCheckV4(LGEngine* e) {
-  constexpr int N = 16;
-  float kp0[N * 2], kp1[N * 2];
-  float d0[N * DESC_DIM], d1[N * DESC_DIM];
+  // Full-scale N=128 noisy-descriptor sanity check: catches HTP quantization/compiler collapse
+  // at realistic attention density (unlike a tiny N=16 identical-vector check).
+  constexpr int N = 128;
+  std::vector<float> kp0(N * 2), kp1(N * 2);
+  std::vector<float> d0(N * DESC_DIM), d1(N * DESC_DIM);
   uint32_t seed = 0x12345678u;
   auto nextf = [&]() -> float {
     seed = seed * 1664525u + 1013904223u;
     return ((float)(seed >> 8) / 16777216.0f) * 2.0f - 1.0f;
   };
   for (int i = 0; i < N; ++i) {
-    kp0[2 * i] = 80.0f + (float)(i % 4) * 140.0f;
-    kp0[2 * i + 1] = 80.0f + (float)(i / 4) * 100.0f;
-    kp1[2 * i] = kp0[2 * i] + 2.0f;
-    kp1[2 * i + 1] = kp0[2 * i + 1] - 1.5f;
+    kp0[2 * i] = 40.0f + (float)(i % 16) * 37.0f;
+    kp0[2 * i + 1] = 40.0f + (float)(i / 16) * 52.0f;
+    kp1[2 * i] = kp0[2 * i] + 2.0f * nextf();
+    kp1[2 * i + 1] = kp0[2 * i + 1] + 2.0f * nextf();
     float s2 = 0.0f;
     for (int c = 0; c < DESC_DIM; ++c) {
       const float v = nextf();
       d0[i * DESC_DIM + c] = v;
       s2 += v * v;
     }
-    const float inv = 1.0f / std::sqrt(s2 + 1e-6f);
+    const float inv0 = 1.0f / std::sqrt(s2 + 1e-6f);
+    float s2_1 = 0.0f;
     for (int c = 0; c < DESC_DIM; ++c) {
-      d0[i * DESC_DIM + c] *= inv;
-      d1[i * DESC_DIM + c] = d0[i * DESC_DIM + c];
+      d0[i * DESC_DIM + c] *= inv0;
+      const float v1 = d0[i * DESC_DIM + c] + 0.08f * nextf();
+      d1[i * DESC_DIM + c] = v1;
+      s2_1 += v1 * v1;
+    }
+    const float inv1 = 1.0f / std::sqrt(s2_1 + 1e-6f);
+    for (int c = 0; c < DESC_DIM; ++c) {
+      d1[i * DESC_DIM + c] *= inv1;
     }
   }
-  if (!fillV4Inputs(e, kp0, d0, N, kp1, d1, N)) return false;
+  if (!fillV4Inputs(e, kp0.data(), d0.data(), N, kp1.data(), d1.data(), N)) return false;
   if (TfLiteInterpreterInvoke(e->interp) != kTfLiteOk) return false;
   const int K = e->maxKp;
   const auto* scores = static_cast<const float*>(TfLiteTensorData(e->v4_scores));
@@ -323,6 +381,7 @@ bool sanityCheckV4(LGEngine* e) {
   }
   int diagHits = 0;
   float maxS = 0.0f;
+  float diagSum = 0.0f;
   for (int i = 0; i < N; ++i) {
     const float* row = scores + (size_t)i * K;
     int bestJ = -1;
@@ -333,11 +392,12 @@ bool sanityCheckV4(LGEngine* e) {
       if (v > bestV) { bestV = v; bestJ = j; }
     }
     if (bestV > maxS) maxS = bestV;
+    diagSum += row[i];
     if (bestJ == i && bestV > 0.10f) diagHits++;
   }
-  LOG("LighterGlue v4 sanity check [%s, maxKp=%d]: diagHits=%d/%d maxScore=%.3f",
-      e->backendName.c_str(), K, diagHits, N, maxS);
-  return diagHits >= 8 && maxS > 0.15f;
+  LOG("LighterGlue v4 sanity check [%s, maxKp=%d]: diagHits=%d/%d meanDiag=%.3f maxScore=%.3f",
+      e->backendName.c_str(), K, diagHits, N, diagSum / (float)N, maxS);
+  return diagHits >= 85 && maxS > 0.40f;
 }
 bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
                     const std::string& tokenPrefix, std::chrono::steady_clock::time_point t0,
@@ -383,10 +443,16 @@ bool initQnnCascade(LGEngine* e, const char* libDir, const char* modelPath,
   };
 
   if (allowHtp) {
+    const bool isT2Fp16 = (baseName.find("t2_fp16") != std::string::npos) ||
+                          (baseName.find("tier2_fp16") != std::string::npos);
+    const bool isW8A8 = (baseName.find("w8a8") != std::string::npos);
     const TfLiteQnnDelegateHtpPrecision prec = quantizedHtp ? kHtpQuantized : kHtpFp16;
-    const char* htpLabel = quantizedHtp ? "QNN-HTP-W8A16" : "QNN-HTP";
-    const char* htpSignedLabel = quantizedHtp ? "QNN-HTP-W8A16-S" : "QNN-HTP-Signed";
-    const std::string ver = quantizedHtp ? "_v4_q200" : "_200_v3";
+    const char* htpLabel = isT2Fp16 ? "QNN-HTP-T2-FP16"
+        : (isW8A8 ? "QNN-HTP-T2-W8A8" : (quantizedHtp ? "QNN-HTP-W8A16" : "QNN-HTP-FP16"));
+    const char* htpSignedLabel = isT2Fp16 ? "QNN-HTP-T2-FP16-S"
+        : (isW8A8 ? "QNN-HTP-T2-W8A8-S" : (quantizedHtp ? "QNN-HTP-W8A16-S" : "QNN-HTP-Signed"));
+    const std::string ver = isT2Fp16 ? "_t2_fp16_200"
+        : (isW8A8 ? "_t2_w8a8_200" : (quantizedHtp ? "_v4_q200" : "_200_v3"));
     // Tier 1a: QNN Hexagon HTP O3 + HMX + 8 MB VTCM + 4 HVX threads (Unsigned PD; DLBC unsupported on HTP V73).
     {
       auto qopt = TfLiteQnnDelegateOptionsDefault();
@@ -486,7 +552,8 @@ extern "C" int sp_lightglue_init(const char* libDir, const char* modelPath) {
   if (!e->model) { LOGW("model create failed: %s", modelPath ? modelPath : "null"); delete e; return -1; }
 
   const std::string pathStr(modelPath ? modelPath : "");
-  const bool wantQuantHtp = (pathStr.find("w8a16") != std::string::npos);
+  const bool wantQuantHtp = (pathStr.find("w8a16") != std::string::npos) ||
+                            (pathStr.find("w8a8") != std::string::npos);
 
   if (!initQnnCascade(e, libDir, modelPath, "xfeat_lg_", t0, /*allowHtp=*/true, /*quantizedHtp=*/wantQuantHtp)) {
     __android_log_print(
@@ -522,12 +589,16 @@ int matchPrimaryLocked(LGEngine* e,
                        const float* kp0, const float* desc0, int n0,
                        const float* kp1, const float* desc1, int n1,
                        float thresh, int* pairs, float* outScores,
-                       int maxPairs, bool updateVioStats) {
+                       int maxPairs, bool updateVioStats,
+                       LgMatchMatrixExtras* extras = nullptr) {
   if (!e || !e->ready || !kp0 || !desc0 || !kp1 || !desc1 || !pairs || maxPairs <= 0) return 0;
   if (n0 <= 0 || n1 <= 0) return 0;
   const int K = e->maxKp;
   if (n0 > K) n0 = K;
   if (n1 > K) n1 = K;
+  const int altLimit = (extras != nullptr)
+      ? ((extras->alt_cap > 0) ? std::min(n0, extras->alt_cap) : n0)
+      : 0;
 
   if (e->isV4) {
     auto tPrep0 = std::chrono::steady_clock::now();
@@ -552,46 +623,106 @@ int matchPrimaryLocked(LGEngine* e,
       scores = e->v4_scores_buf.data();
     }
 
-    // Single-pass row & column argmax over active [n0 x n1] submatrix using pre-allocated heap buffers.
+    // Single-pass row & column top-2 argmax + row marginal matchability over active [n0 x n1]
+    // submatrix already in RAM (zero extra NPU MACs).
     int* rowBestJ = e->rowBestJ.data();
     float* rowBestV = e->rowBestV.data();
+    int* rowBest2J = e->rowBest2J.data();
+    float* rowBest2V = e->rowBest2V.data();
+    float* rowSum = e->rowSum.data();
     int* colBestI = e->colBestI.data();
     float* colBestV = e->colBestV.data();
+    float* colBest2V = e->colBest2V.data();
     for (int j = 0; j < n1; ++j) {
       colBestI[j] = -1;
       colBestV[j] = -1.0f;
+      colBest2V[j] = -1.0f;
     }
     for (int i = 0; i < n0; ++i) {
       const float* row = scores + (size_t)i * K;
-      int bj = -1;
-      float bv = -1.0f;
+      int bj = -1, bj2 = -1;
+      float bv = -1.0f, bv2 = -1.0f;
+      float rsum = 0.0f;
       for (int j = 0; j < n1; ++j) {
         const float v = row[j];
-        if (v > bv) { bv = v; bj = j; }
-        if (v > colBestV[j]) { colBestV[j] = v; colBestI[j] = i; }
+        if (!std::isfinite(v)) continue;
+        if (v > 0.0f) rsum += v;
+        if (v > bv) {
+          bv2 = bv;
+          bj2 = bj;
+          bv = v;
+          bj = j;
+        } else if (v > bv2) {
+          bv2 = v;
+          bj2 = j;
+        }
+        if (v > colBestV[j]) {
+          colBest2V[j] = colBestV[j];
+          colBestV[j] = v;
+          colBestI[j] = i;
+        } else if (v > colBest2V[j]) {
+          colBest2V[j] = v;
+        }
       }
       rowBestJ[i] = bj;
       rowBestV[i] = bv;
+      rowBest2J[i] = bj2;
+      rowBest2V[i] = bv2;
+      rowSum[i] = rsum;
     }
 
-    int count = 0;
+    if (extras != nullptr) {
+      constexpr float kMinAltScore = 0.04f;
+      for (int i = 0; i < altLimit; ++i) {
+        if (extras->matchability0) {
+          extras->matchability0[i] = rowSum[i];
+        }
+        const bool haveAlt = (rowBest2J[i] >= 0 && rowBest2J[i] < n1 && rowBest2V[i] >= kMinAltScore);
+        if (extras->alt_idx1) {
+          extras->alt_idx1[i] = haveAlt ? rowBest2J[i] : -1;
+        }
+        if (extras->alt_score) {
+          extras->alt_score[i] = haveAlt ? rowBest2V[i] : 0.0f;
+        }
+      }
+    }
+
+    e->mutualCands.clear();
     int raw_valid = 0;
     float max_s = 0.f;
-    float score_sum = 0.f;
-    for (int i = 0; i < n0 && count < maxPairs; ++i) {
+    for (int i = 0; i < n0; ++i) {
       const int j = rowBestJ[i];
       if (j >= 0 && j < n1 && colBestI[j] == i) {
         const float s = rowBestV[i];
         raw_valid++;
         if (s > max_s) max_s = s;
         if (s >= thresh) {
-          pairs[count * 2] = i;
-          pairs[count * 2 + 1] = j;
-          if (outScores) outScores[count] = s;
-          score_sum += s;
-          count++;
+          const float r2 = (rowBest2V[i] > 0.0f) ? rowBest2V[i] : 0.0f;
+          const float c2 = (colBest2V[j] > 0.0f) ? colBest2V[j] : 0.0f;
+          const float margin = std::max(0.0f, s - std::max(r2, c2));
+          e->mutualCands.push_back({i, j, s, margin});
         }
       }
+    }
+    // Sort returned mutual matches by descending confidence score (<5 us) so PoseLib PROSAC
+    // works automatically for every caller (live frontend, loop closure, Pre-Scan lock, Global BA).
+    std::sort(e->mutualCands.begin(), e->mutualCands.end(),
+              [](const LGEngine::MutualCand& a, const LGEngine::MutualCand& b) {
+                if (a.s != b.s) return a.s > b.s;
+                return a.i < b.i;
+              });
+    const int count = std::min((int)e->mutualCands.size(), maxPairs);
+    float score_sum = 0.f;
+    for (int k = 0; k < count; ++k) {
+      const auto& c = e->mutualCands[k];
+      pairs[k * 2] = c.i;
+      pairs[k * 2 + 1] = c.j;
+      if (outScores) outScores[k] = c.s;
+      if (extras) {
+        if (extras->scores) extras->scores[k] = c.s;
+        if (extras->margins) extras->margins[k] = c.margin;
+      }
+      score_sum += c.s;
     }
     auto t2 = std::chrono::steady_clock::now();
     if (updateVioStats) {
@@ -640,23 +771,45 @@ int matchPrimaryLocked(LGEngine* e,
     LOGW("TfLiteTensorCopyToBuffer failed");
     return 0;
   }
-  int count = 0;
+  if (extras != nullptr) {
+    for (int i = 0; i < altLimit; ++i) {
+      const bool valid = (e->m0[i] >= 0 && e->m0[i] < n1);
+      if (extras->matchability0) extras->matchability0[i] = valid ? std::max(0.0f, e->ms0[i]) : 0.0f;
+      if (extras->alt_idx1) extras->alt_idx1[i] = -1;
+      if (extras->alt_score) extras->alt_score[i] = 0.0f;
+    }
+  }
+  e->mutualCands.clear();
   int raw_valid = 0;
   float max_s = 0.f;
-  float score_sum = 0.f;
-  for (int i = 0; i < n0 && count < maxPairs; i++) {
+  for (int i = 0; i < n0; i++) {
     int32_t j = e->m0[i];
     if (j >= 0 && j < n1) {
       raw_valid++;
-      if (e->ms0[i] > max_s) max_s = e->ms0[i];
-      if (e->ms0[i] >= thresh) {
-        pairs[count * 2] = i;
-        pairs[count * 2 + 1] = (int)j;
-        if (outScores) outScores[count] = e->ms0[i];
-        score_sum += e->ms0[i];
-        count++;
+      const float s = e->ms0[i];
+      if (s > max_s) max_s = s;
+      if (s >= thresh) {
+        e->mutualCands.push_back({i, (int)j, s, s});
       }
     }
+  }
+  std::sort(e->mutualCands.begin(), e->mutualCands.end(),
+            [](const LGEngine::MutualCand& a, const LGEngine::MutualCand& b) {
+              if (a.s != b.s) return a.s > b.s;
+              return a.i < b.i;
+            });
+  const int count = std::min((int)e->mutualCands.size(), maxPairs);
+  float score_sum = 0.f;
+  for (int k = 0; k < count; ++k) {
+    const auto& c = e->mutualCands[k];
+    pairs[k * 2] = c.i;
+    pairs[k * 2 + 1] = c.j;
+    if (outScores) outScores[k] = c.s;
+    if (extras) {
+      if (extras->scores) extras->scores[k] = c.s;
+      if (extras->margins) extras->margins[k] = c.margin;
+    }
+    score_sum += c.s;
   }
   if (updateVioStats) {
     const float avg_s = (count > 0) ? (score_sum / (float)count) : 0.f;
@@ -673,14 +826,15 @@ int matchPrimaryLocked(LGEngine* e,
 int waitMatchScoredInternal(const float* kp0, const float* desc0, int n0,
                             const float* kp1, const float* desc1, int n1,
                             float scoreThresh, int* pairs, float* outScores,
-                            int maxPairs, int maxWaitMs) {
+                            int maxPairs, int maxWaitMs,
+                            LgMatchMatrixExtras* extras = nullptr) {
   if (!g_lg_ready.load(std::memory_order_acquire)) return -2;
   waitForVioVisNpuIdle(maxWaitMs);
   std::lock_guard<std::mutex> lck(g_lg_mtx);
   if (!g_lg || !g_lg->ready) return -2;
   return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
                             scoreThresh, pairs, outScores, maxPairs,
-                            /*updateVioStats=*/false);
+                            /*updateVioStats=*/false, extras);
 }
 }  // namespace
 
@@ -690,14 +844,22 @@ extern "C" int sp_lightglue_match(const float* kp0, const float* desc0, int n0,
   std::lock_guard<std::mutex> lck(g_lg_mtx);
   return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
                             g_vio_score_thresh.load(std::memory_order_relaxed),
-                            pairs, nullptr, maxPairs, /*updateVioStats=*/true);
+                            pairs, nullptr, maxPairs, /*updateVioStats=*/true, nullptr);
+}
+
+extern "C" int sp_lightglue_match_rich(const float* kp0, const float* desc0, int n0,
+                                       const float* kp1, const float* desc1, int n1,
+                                       int* pairs, float* outScores, int maxPairs,
+                                       LgMatchMatrixExtras* extras) {
+  std::lock_guard<std::mutex> lck(g_lg_mtx);
+  return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
+                            g_vio_score_thresh.load(std::memory_order_relaxed),
+                            pairs, outScores, maxPairs, /*updateVioStats=*/true, extras);
 }
 
 // Non-blocking borrow of the already-loaded QNN-HTP-W8A16 v4 LighterGlue (~7-11 ms) for 2-World
 // SplatLock SfM / Render-and-Match. Returns >= 0 match count, -1 if HTP is currently busy with
 // live VIO (caller skips without stalling), or -2 if QNN HTP is not initialized/active.
-extern "C" int sp_npu_vio_vis_is_busy();
-
 extern "C" int sp_lightglue_try_match_scored(const float* kp0, const float* desc0, int n0,
                                              const float* kp1, const float* desc1, int n1,
                                              float scoreThresh, int* pairs, float* outScores,
@@ -709,7 +871,7 @@ extern "C" int sp_lightglue_try_match_scored(const float* kp0, const float* desc
   if (!g_lg || !g_lg->ready || !g_lg->usingQnn) return -2;
   return matchPrimaryLocked(g_lg, kp0, desc0, n0, kp1, desc1, n1,
                             scoreThresh, pairs, outScores, maxPairs,
-                            /*updateVioStats=*/false);
+                            /*updateVioStats=*/false, nullptr);
 }
 
 // Blocking single-instance LighterGlue call (QNN-HTP W8A16 ~6.7 ms/pair on Fold5):
@@ -722,7 +884,16 @@ extern "C" int sp_lightglue_wait_match_scored(const float* kp0, const float* des
                                               int maxPairs) {
   return waitMatchScoredInternal(
       kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs,
-      kMaxNpuBusyWaitMs);
+      kMaxNpuBusyWaitMs, nullptr);
+}
+
+extern "C" int sp_lightglue_wait_match_rich(const float* kp0, const float* desc0, int n0,
+                                            const float* kp1, const float* desc1, int n1,
+                                            float scoreThresh, int* pairs, float* outScores,
+                                            int maxPairs, LgMatchMatrixExtras* extras) {
+  return waitMatchScoredInternal(
+      kp0, desc0, n0, kp1, desc1, n1, scoreThresh, pairs, outScores, maxPairs,
+      kMaxNpuBusyWaitMs, extras);
 }
 
 extern "C" float sp_lightglue_last_avg_score() {

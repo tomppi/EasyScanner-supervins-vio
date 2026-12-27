@@ -810,7 +810,7 @@ internal fun MainActivity.showRangeDialog() {
 }
 
 internal fun MainActivity.toggleQuickBoxTags() {
-    if (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy) {
+    if (autoBoxStage != AutoBoxStage.IDLE) {
         cancelPendingAutoBox(updateUi = false)
     }
     val next = if (tagTracker.enabled) TagTracker.Mode.OFF else TagTracker.Mode.VIO_PLUS_TAGS
@@ -870,10 +870,17 @@ internal fun MainActivity.applyFocusMode(
     updateScanBoxBar()
     renderWizard()
     if (notify) {
-        val calRng = processor.focusIntrinsicsModel.calibratedRangeDiopters
+        val fmModel = processor.focusIntrinsicsModel
+        val calRng = fmModel.calibratedRangeDiopters
+        val pdafTag = if (fmModel.hasFocusDistanceMap) " + PDAF" else ""
         val kdNote = if (calRng != null) {
-            "K(D) live %.0f–%.0f cm".format(Locale.US, 100.0 / calRng.second, 100.0 / calRng.first)
-        } else "±1.6 D VIO-safe cap"
+            "K(D) live %.0f–%.0f cm%s".format(
+                Locale.US,
+                fmModel.trueDistanceMForCommandD(calRng.second) * 100.0,
+                fmModel.trueDistanceMForCommandD(calRng.first) * 100.0,
+                pdafTag,
+            )
+        } else "±1.6 D VIO-safe cap$pdafTag"
         val msg = when (focusMode) {
             AppSettings.FocusMode.LOCKED ->
                 if (st.manualFocus) "Focus: Locked at ${focusText(st.focusDiopters)}"
@@ -943,9 +950,13 @@ internal fun MainActivity.readBoardPlaneSummaryCached(): Pair<Double, Double>? {
 
 /** Distance the lens was focused at, mm: the saved calibration focus first, then the lock. */
 internal fun MainActivity.focusTargetMm(): Double? {
+    val mapToMm: (Double) -> Double = { d ->
+        if (isProcessorReady) processor.focusIntrinsicsModel.trueDistanceMForCommandD(d) * 1000.0
+        else 1000.0 / d
+    }
     val fromCalib = kFocusDiopters
-    if (fromCalib.isFinite() && fromCalib > 0.01) return 1000.0 / fromCalib
+    if (fromCalib.isFinite() && fromCalib > 0.01) return mapToMm(fromCalib)
     val st = settings ?: return null
-    if (st.manualFocus && st.focusDiopters > 0.01f) return 1000.0 / st.focusDiopters.toDouble()
+    if (st.manualFocus && st.focusDiopters > 0.01f) return mapToMm(st.focusDiopters.toDouble())
     return null
 }

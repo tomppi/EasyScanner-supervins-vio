@@ -17,10 +17,280 @@ import android.view.MotionEvent
 import android.view.View
 import com.rawmechatronics.easyscanner.FrameResult.Layer
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.sin
 
 import com.rawmechatronics.easyscanner.OverlayView.RigDualPreviewSnapshot
+
+/**
+ * Draws the single unified **Guided Board-Free Laser Calibration** HUD:
+ * 1. Live emerald flat-desk landmarks + dim amber clutter landmarks on the preview.
+ * 2. Coach header with phase badge + 1-line action headline + subline.
+ * 3. Left: 4-quadrant relative Arc Compass (`Front / Right / Opposite / Left`) with pulsing next
+ *    target wedge and live glowing camera position dot.
+ * 4. Right: 8-zone `14–54 cm` Distance Ladder with pulsing target rung and live sliding depth pointer.
+ * 5. Bottom row: explicit truthful gate chips (`VIO`, `Desk`, `Laser`, `Speed`) + frame counter.
+ * Zero per-frame allocations.
+ */
+internal fun OverlayView.drawGuidedPlaneCalibrationOverlay(
+    canvas: Canvas,
+    ov: GuidedLaserPlaneCalibrator.OverlayState,
+) {
+    // 1. Off-plane landmarks (dim amber) + flat desk inliers (vivid emerald) on the preview.
+    val offPx = ov.offPlanePx
+    val offN = min(ov.offPlaneCount, offPx.size / 2)
+    if (offN > 0) {
+        val n2 = offN * 2
+        if (refitOffBuf.size < n2) refitOffBuf = FloatArray(n2)
+        m.mapPoints(refitOffBuf, 0, offPx, 0, offN)
+        refitHaloPtPaint.strokeWidth = 6.0f * dp
+        canvas.drawPoints(refitOffBuf, 0, n2, refitHaloPtPaint)
+        refitOffPlanePtPaint.strokeWidth = 3.8f * dp
+        canvas.drawPoints(refitOffBuf, 0, n2, refitOffPlanePtPaint)
+    }
+    val inPx = ov.surfaceInlierPx
+    val inN = min(ov.surfaceInlierCount, inPx.size / 2)
+    if (inN > 0) {
+        val n2 = inN * 2
+        if (refitInBuf.size < n2) refitInBuf = FloatArray(n2)
+        m.mapPoints(refitInBuf, 0, inPx, 0, inN)
+        refitHaloPtPaint.strokeWidth = 9.5f * dp
+        canvas.drawPoints(refitInBuf, 0, n2, refitHaloPtPaint)
+        refitSurfacePtPaint.strokeWidth = 6.6f * dp
+        canvas.drawPoints(refitInBuf, 0, n2, refitSurfacePtPaint)
+    }
+
+    val loc = java.util.Locale.US
+    val accentColor = when (ov.phase) {
+        GuidedLaserPlaneCalibrator.Phase.READY_TO_SOLVE -> Color.rgb(34, 229, 139)
+        GuidedLaserPlaneCalibrator.Phase.SOLVED -> when (ov.solvedResult?.plane?.qualityGrade()) {
+            AutoLaserPlane.QualityGrade.GOOD -> Color.rgb(34, 229, 139)
+            AutoLaserPlane.QualityGrade.BAD -> Color.rgb(239, 68, 68)
+            else -> Color.rgb(245, 158, 11)
+        }
+        GuidedLaserPlaneCalibrator.Phase.SOLVING_PHONE,
+        GuidedLaserPlaneCalibrator.Phase.SOLVING_PC -> Color.rgb(168, 85, 247)
+        GuidedLaserPlaneCalibrator.Phase.COLLECTING -> Color.rgb(56, 189, 248)
+        GuidedLaserPlaneCalibrator.Phase.LASER_OFF -> Color.rgb(248, 113, 113)
+        GuidedLaserPlaneCalibrator.Phase.MOVE_SLOWER,
+        GuidedLaserPlaneCalibrator.Phase.WAIT_VIO,
+        GuidedLaserPlaneCalibrator.Phase.FIND_SURFACE -> Color.rgb(245, 158, 11)
+    }
+
+    val pulse = (0.55f + 0.45f * sin((SystemClock.uptimeMillis() % 1200L) * (2.0 * Math.PI / 1200.0)).toFloat())
+    val pulseAlpha = (140 + (pulse * 115f).toInt()).coerceIn(130, 255)
+
+    // 2. Main guided calibration card anchored at bottom of preview.
+    val padH = 11f * dp
+    val padV = 9f * dp
+    val cardW = (width - 20f * dp).coerceAtLeast(240f * dp).coerceAtMost(460f * dp)
+    val cardH = 128f * dp
+    val cardLeft = ((width - cardW) * 0.5f).coerceAtLeast(10f * dp)
+    val cardBottom = height - 10f * dp
+    refitLegendRect.set(cardLeft, cardBottom - cardH, cardLeft + cardW, cardBottom)
+    refitLegendBgPaint.color = Color.argb(226, 8, 12, 22)
+    refitLegendBorderPaint.color = accentColor
+    canvas.drawRoundRect(refitLegendRect, 11f * dp, 11f * dp, refitLegendBgPaint)
+    canvas.drawRoundRect(refitLegendRect, 11f * dp, 11f * dp, refitLegendBorderPaint)
+
+    // Row 1: Phase badge + 1-line coach headline + subline.
+    val badgePadX = 6f * dp
+    val headerY = refitLegendRect.top + padV + 10.5f * dp
+    var hx = refitLegendRect.left + padH
+    val bw = refitBadgeTextPaint.measureText(ov.badge) + badgePadX * 2f
+    refitBadgeRect.set(hx, headerY - 9.8f * dp, hx + bw, headerY + 2.5f * dp)
+    refitBadgeBgPaint.color = accentColor
+    canvas.drawRoundRect(refitBadgeRect, 4f * dp, 4f * dp, refitBadgeBgPaint)
+    canvas.drawText(ov.badge, hx + badgePadX, headerY - 0.8f * dp, refitBadgeTextPaint)
+    hx += bw + 7f * dp
+
+    val maxHeadW = (refitLegendRect.right - padH - hx).coerceAtLeast(40f * dp)
+    val headText = trimOverlayText(ov.coachHeadline, refitLegendTitlePaint, maxHeadW)
+    canvas.drawText(headText, hx, headerY, refitLegendTitlePaint)
+
+    val subY = headerY + 13.5f * dp
+    val maxSubW = (refitLegendRect.right - refitLegendRect.left - padH * 2f).coerceAtLeast(60f * dp)
+    val subText = trimOverlayText(ov.coachSubline, refitLegendSubPaint, maxSubW)
+    canvas.drawText(subText, refitLegendRect.left + padH, subY, refitLegendSubPaint)
+
+    // Row 2: Side-by-side meters (Left: 4-quadrant Arc Compass, Right: 8-zone 14-54 cm Distance Ladder).
+    val metersTop = subY + 8f * dp
+    val compassSize = 54f * dp
+    val compassCx = refitLegendRect.left + padH + compassSize * 0.5f + 6f * dp
+    val compassCy = metersTop + compassSize * 0.5f + 2f * dp
+    val ringR = compassSize * 0.40f
+    guidedCompassArcPaint.strokeWidth = 6.2f * dp
+    guidedArcRect.set(compassCx - ringR, compassCy - ringR, compassCx + ringR, compassCy + ringR)
+
+    // Quadrants: 0=Front (top, -90°), 1=Right (0°), 2=Opposite (+90°), 3=Left (180°)
+    val quadStarts = floatArrayOf(-130f, -40f, 50f, 140f)
+    for (q in 0 until GuidedLaserPlaneCalibrator.ARC_QUADS) {
+        val f = ov.arcFill.getOrElse(q) { 0f }.coerceIn(0f, 1f)
+        val isTarget = q == ov.targetArcQuad && !ov.readyToSolve
+        guidedCompassArcPaint.color = when {
+            f >= 0.5f -> Color.rgb(34, 229, 139)
+            isTarget -> Color.argb(pulseAlpha, 56, 189, 248)
+            f > 0.05f -> Color.rgb(245, 158, 11)
+            else -> Color.rgb(30, 41, 59)
+        }
+        canvas.drawArc(guidedArcRect, quadStarts[q], 80f, false, guidedCompassArcPaint)
+    }
+
+    // Center reticle (represents the desk spot) + cardinal letters F/R/B/L.
+    refitBinPaint.color = Color.argb(110, 148, 163, 184)
+    canvas.drawCircle(compassCx, compassCy, 2.2f * dp, refitBinPaint)
+    guidedSmallLabelPaint.color = Color.rgb(148, 163, 184)
+    val labelOff = ringR + 8.5f * dp
+    canvas.drawText("F", compassCx - 2.6f * dp, compassCy - ringR - 4.2f * dp, guidedSmallLabelPaint)
+    canvas.drawText("R", compassCx + labelOff - 2f * dp, compassCy + 3f * dp, guidedSmallLabelPaint)
+    canvas.drawText("B", compassCx - 2.6f * dp, compassCy + ringR + 10.5f * dp, guidedSmallLabelPaint)
+    canvas.drawText("L", compassCx - labelOff - 3.5f * dp, compassCy + 3f * dp, guidedSmallLabelPaint)
+
+    // Live glowing camera heading + tilt dot inside the Arc Compass.
+    if (ov.liveRelAzDeg.isFinite()) {
+        val azRad = Math.toRadians(ov.liveRelAzDeg.toDouble() - 90.0)
+        val tiltFrac = if (ov.liveTiltDeg.isFinite()) (ov.liveTiltDeg / 45f).coerceIn(0.22f, 0.92f) else 0.55f
+        val dotR = (ringR - 5f * dp) * tiltFrac
+        val dx = compassCx + (cos(azRad) * dotR).toFloat()
+        val dy = compassCy + (sin(azRad) * dotR).toFloat()
+        refitHaloPaint.color = Color.argb(120, 56, 189, 248)
+        canvas.drawCircle(dx, dy, 5.2f * dp, refitHaloPaint)
+        guidedCursorPaint.color = Color.rgb(56, 189, 248)
+        canvas.drawCircle(dx, dy, 3.2f * dp, guidedCursorPaint)
+        canvas.drawCircle(dx, dy, 1.5f * dp, guidedCursorCorePaint)
+        refitHaloPaint.color = Color.argb(185, 6, 10, 18)
+    }
+
+    // Right side: 8-zone Distance Ladder (14..54 cm) + live sliding depth cursor.
+    val ladderLeft = compassCx + ringR + 22f * dp
+    val ladderRight = refitLegendRect.right - padH
+    val ladderW = (ladderRight - ladderLeft).coerceAtLeast(110f * dp)
+    val ladderHeaderY = metersTop + 9f * dp
+    guidedSmallLabelPaint.color = Color.rgb(148, 163, 184)
+    canvas.drawText(
+        "DISTANCE ${ov.depthZonesCovered}/${ov.requiredDepthZones}",
+        ladderLeft,
+        ladderHeaderY,
+        guidedSmallLabelPaint,
+    )
+    val liveDepthStr = if (ov.liveDepthCm.isFinite()) {
+        String.format(loc, "NOW %.0f cm", ov.liveDepthCm)
+    } else {
+        "NOW -- cm"
+    }
+    guidedSmallLabelPaint.color = if (ov.liveDepthCm.isFinite()) Color.rgb(56, 189, 248) else Color.rgb(100, 116, 139)
+    val ldW = guidedSmallLabelPaint.measureText(liveDepthStr)
+    canvas.drawText(liveDepthStr, ladderRight - ldW, ladderHeaderY, guidedSmallLabelPaint)
+
+    val barTop = ladderHeaderY + 10f * dp
+    val barBottom = barTop + 15f * dp
+    val nZones = ov.depthFill.size.coerceAtLeast(1)
+    val gap = 2.5f * dp
+    val cellW = ((ladderW - gap * (nZones - 1)) / nZones.toFloat()).coerceAtLeast(6f * dp)
+    for (z in 0 until nZones) {
+        val fill = ov.depthFill[z].coerceIn(0f, 1f)
+        val isTarget = z == ov.targetDepthZone && !ov.readyToSolve
+        val bx = ladderLeft + z * (cellW + gap)
+        refitBinRect.set(bx, barTop, bx + cellW, barBottom)
+        refitBinPaint.color = when {
+            fill >= 0.5f -> Color.rgb(34, 229, 139)
+            fill > 0.05f -> Color.rgb(245, 158, 11)
+            isTarget -> Color.argb((pulseAlpha * 0.42f).toInt(), 56, 189, 248)
+            else -> Color.rgb(30, 41, 59)
+        }
+        canvas.drawRoundRect(refitBinRect, 3f * dp, 3f * dp, refitBinPaint)
+        if (isTarget) {
+            guidedTargetOutlinePaint.color = Color.argb(pulseAlpha, 56, 189, 248)
+            canvas.drawRoundRect(refitBinRect, 3f * dp, 3f * dp, guidedTargetOutlinePaint)
+        }
+    }
+
+    // Live sliding depth pointer along 14..54 cm.
+    if (ov.liveDepthCm.isFinite()) {
+        val minCm = (GuidedLaserPlaneCalibrator.MIN_Z_MM * 0.1).toFloat()
+        val maxCm = (GuidedLaserPlaneCalibrator.MAX_Z_MM * 0.1).toFloat()
+        val frac = ((ov.liveDepthCm - minCm) / (maxCm - minCm)).coerceIn(0f, 1f)
+        val px = ladderLeft + frac * ladderW
+        val triY = barTop - 2f * dp
+        guidedPointerPath.rewind()
+        guidedPointerPath.moveTo(px, triY)
+        guidedPointerPath.lineTo(px - 4.2f * dp, triY - 5.5f * dp)
+        guidedPointerPath.lineTo(px + 4.2f * dp, triY - 5.5f * dp)
+        guidedPointerPath.close()
+        guidedCursorPaint.color = Color.rgb(56, 189, 248)
+        canvas.drawPath(guidedPointerPath, guidedCursorPaint)
+        canvas.drawRect(px - 1f * dp, barTop, px + 1f * dp, barBottom, guidedCursorCorePaint)
+    }
+
+    // Scale labels + arc/frame summary directly under the distance ladder.
+    val tickY = barBottom + 10.5f * dp
+    guidedSmallLabelPaint.color = Color.rgb(148, 163, 184)
+    canvas.drawText("14cm", ladderLeft, tickY, guidedSmallLabelPaint)
+    val midLbl = String.format(loc, "Arc %d/%d (%.0f°)", ov.arcQuadsCovered, ov.requiredArcQuads, ov.azSpanDeg)
+    val midW = guidedSmallLabelPaint.measureText(midLbl)
+    canvas.drawText(midLbl, ladderLeft + (ladderW - midW) * 0.5f, tickY, guidedSmallLabelPaint)
+    val farLbl = "54cm"
+    val farW = guidedSmallLabelPaint.measureText(farLbl)
+    canvas.drawText(farLbl, ladderRight - farW, tickY, guidedSmallLabelPaint)
+
+    // Row 3: Truthful Gate Status Chips (`VIO`, `Desk`, `Laser`, `Speed`, plus frame count).
+    val chipH = 15.5f * dp
+    val chipBottom = refitLegendRect.bottom - 7.5f * dp
+    val chipTop = chipBottom - chipH
+    val chipTextY = chipBottom - 4.2f * dp
+    var cx = refitLegendRect.left + padH
+    val chipGap = 5f * dp
+
+    fun drawChip(label: String, ok: Boolean, warn: Boolean = false) {
+        val tw = guidedChipTextPaint.measureText(label)
+        val cw = tw + 10f * dp
+        if (cx + cw > refitLegendRect.right - padH + 1f) return
+        guidedChipRect.set(cx, chipTop, cx + cw, chipBottom)
+        guidedChipBgPaint.color = when {
+            ok -> Color.argb(58, 34, 229, 139)
+            warn -> Color.argb(65, 245, 158, 11)
+            else -> Color.argb(65, 239, 68, 68)
+        }
+        guidedChipTextPaint.color = when {
+            ok -> Color.rgb(110, 231, 183)
+            warn -> Color.rgb(253, 224, 71)
+            else -> Color.rgb(252, 165, 165)
+        }
+        canvas.drawRoundRect(guidedChipRect, 4.5f * dp, 4.5f * dp, guidedChipBgPaint)
+        canvas.drawText(label, cx + 5f * dp, chipTextY, guidedChipTextPaint)
+        cx += cw + chipGap
+    }
+
+    drawChip(if (ov.vioReady) "VIO ✓" else "VIO …", ok = ov.vioReady, warn = true)
+    val deskLabel = if (ov.surfaceDetected && ov.surfaceMadMm.isFinite()) {
+        String.format(loc, "Desk ±%.1fmm", ov.surfaceMadMm)
+    } else {
+        "Desk …"
+    }
+    drawChip(deskLabel, ok = ov.surfaceDetected, warn = true)
+    val laserLabel = when {
+        ov.laserPaused -> "Laser OFF"
+        ov.laserVisible -> "Laser ✓"
+        else -> "No Laser"
+    }
+    drawChip(laserLabel, ok = ov.laserVisible && !ov.laserPaused, warn = !ov.laserPaused)
+    drawChip(if (ov.speedOk) "Speed ✓" else "Slow ↓", ok = ov.speedOk, warn = true)
+
+    val frLbl = "${ov.framesAccepted} fr"
+    val frW = guidedSmallLabelPaint.measureText(frLbl)
+    guidedSmallLabelPaint.color = if (ov.readyToSolve) Color.rgb(110, 231, 183) else Color.rgb(148, 163, 184)
+    if (cx + frW <= refitLegendRect.right - padH + 2f) {
+        canvas.drawText(frLbl, refitLegendRect.right - padH - frW, chipTextY, guidedSmallLabelPaint)
+    }
+}
+
+private fun trimOverlayText(text: String, paint: Paint, maxWidthPx: Float): String {
+    if (paint.measureText(text) <= maxWidthPx) return text
+    val n = paint.breakText(text, true, (maxWidthPx - paint.measureText("…")).coerceAtLeast(10f), null)
+    return if (n > 1) text.substring(0, n).trimEnd() + "…" else text.take(1)
+}
 
 /**
  * Draws converged VIO 3D landmarks (emerald = on flat surface, amber = off-plane) and saved

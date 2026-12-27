@@ -240,8 +240,8 @@ internal fun MainActivity.toggleScan(laserOnly: Boolean = false) {
             "rangePaused=$rangePausedByApp tagMode=${tagTracker.mode} " +
             "vioInit=${curVioDbg?.initialized} vioWarm=${curVioDbg?.warmupDone} warmupAct=$warmupActive",
     )
-    if (scanOpening) {
-        Log.i(TAG, "toggleScan: ignored while scanOpening=true")
+    if (scanOpening || preScanBaLocking) {
+        Log.i(TAG, "toggleScan: ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
         return
     }
     if (photoDir != null && !userPausedScan && (scanOn || rangePausedByApp || processor.recordingActive)) {
@@ -262,6 +262,12 @@ internal fun MainActivity.toggleScan(laserOnly: Boolean = false) {
         userPausedScan = false
         rangePausedByApp = false
         processor.recordingActive = false
+        // Non-blocking notice if laser calibration is old/legacy/weak — never restricts scanning.
+        val calibNotice = processor.activeLaserCalibrationNotice()
+        if (calibNotice != null) {
+            ScanFlightLog.warn("LASER_CALIB", calibNotice.fullMessage)
+            Toast.makeText(this, calibNotice.fullMessage, Toast.LENGTH_LONG).show()
+        }
     }
     // Pure Tags-Only (Turntable) mode tracks 12 mm ArUco stickers without IMU / VIO warmup.
     // Hybrid VIO + Tags runs SuperVINS warmup AND fuses 12 mm tags alongside it.
@@ -356,11 +362,15 @@ internal fun MainActivity.switchFusionPass(next: FusionPass) {
 }
 
 internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
-    if (scanOpening) {
-        Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=true")
+    if (scanOpening || preScanBaLocking) {
+        Log.i(TAG, "performScanStart(laserOnly=$laserOnly): ignored while scanOpening=$scanOpening preScanBaLocking=$preScanBaLocking")
         return
     }
     Log.i(TAG, "performScanStart(laserOnly=$laserOnly): photoDir=${photoDir?.name} infoReady=${info != null} stereoRig=${stereoRig != null}")
+    ScanFlightLog.act(
+        "SCAN",
+        "performScanStart(laserOnly=$laserOnly, resume=${photoDir != null}, stereoRig=${stereoRig != null}, boxLocked=${processor.targetTracker.isLocked})",
+    )
     if (liveMesh.active) stopLiveMesh()
     if (!laserOnly && photoDir == null) {
         // Fresh Fusion session always starts in Pass 1 (clean laser-free Splat photos).
@@ -376,6 +386,7 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
     cancelPendingAutoBox(updateUi = false)
     val inf = info ?: run {
         Log.w(TAG, "performScanStart: camera info is null, aborting")
+        ScanFlightLog.fail("SCAN", "performScanStart aborted: camera info is null")
         return
     }
     if (photoDir != null) {
@@ -427,7 +438,25 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
         loopAnchorCount = vio?.loopAnchorCount ?: 0,
         preScanVioActive = preScanVioActive,
         hasPreScanPhotos = carriedPhotos != null,
+        baLocked = vio?.localMapBaLocked == true,
     )
+    val vNow = vio
+    if (keepPreScan &&
+        vNow != null && !vNow.released && vNow.tracking && vNow.initialized &&
+        !vNow.localMapBaLocked && !preScanBaLockAttemptedForPass && vNow.loopAnchorCount >= 6
+    ) {
+        preScanBaLockAttemptedForPass = true
+        runPreScanBaLockAsync { res ->
+            if (isFinishing || isDestroyed || photoDir != null) return@runPreScanBaLockAsync
+            if (res != null && res.accepted) {
+                performScanStart(laserOnly = laserOnly)
+            } else {
+                // Strict zero-fallback: never silently start an unlocked scan when Pre-Scan BA Lock failed.
+                preScanBaLockAttemptedForPass = false
+            }
+        }
+        return
+    }
     if (!keepPreScan) {
         vio?.resetLoopMap()
         clearPreScanPhotos(deleteFiles = true)
@@ -438,6 +467,7 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
             TAG,
             "Preserving pre-scan VIO context on $metaKind start: " +
                 "boxLocked=${processor.targetTracker.isLocked} " +
+                "baLocked=${v?.localMapBaLocked == true} baKfs=${v?.baLockedKfCount ?: 0} " +
                 "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0} " +
                 "preScanPhotos=${carriedPhotos?.savedCount ?: 0}",
         )
@@ -450,9 +480,11 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
             activeFusionPhotos = null
         }
         val phTag = if (carriedPhotos != null) " · ${carriedPhotos.savedCount} HD photos" else ""
-        status("Starting scan (${v?.loopAnchorCount ?: 0} KFs$phTag)")
+        val lockTag = if (v?.localMapBaLocked == true) "BA-Locked ${v.baLockedKfCount} KFs" else "${v?.loopAnchorCount ?: 0} KFs"
+        status("Starting scan ($lockTag$phTag)")
     }
     preScanVioActive = false
+    preScanBaLockAttemptedForPass = false
     processor.preScanVioActive = false
     syncSplatCameraMode()
     syncVioPointsAndPreScanUi()
@@ -503,6 +535,7 @@ internal fun MainActivity.performScanStart(laserOnly: Boolean = false) {
             val scanArg = if (stereoRig != null && settings?.stereoLaserEnabled == true) "stereo" else null
             processor.command(Cmd.SCAN_START, scanArg) { msg ->
                 Log.i(TAG, "SCAN_START(fresh, arg=$scanArg) -> $msg")
+                ScanFlightLog.setStatus("SCAN", ScanFlightLog.State.OK, "Recording ${photoDir?.name ?: ""} ($msg)")
             }
         }
         renderWizard()
@@ -516,6 +549,7 @@ internal fun MainActivity.attachFusionStillAutoCaptureHook() {
 /** Close a Fusion session (the core stops the scan and writes its clouds) and copy it to Download. */
 internal fun MainActivity.finishScan() {
     val dir = photoDir ?: return
+    ScanFlightLog.act("SCAN", "finishScan started: dir=${dir.name} loops=${vio?.loopClosureCount ?: 0} anchors=${vio?.loopAnchorCount ?: 0}")
     lastCaptureKind = Step.FUSION
     laserOnlyExportResult = null
     fusionReadyDir = null
@@ -536,7 +570,9 @@ internal fun MainActivity.finishScan() {
     val activeTrackMode = if (isTagTrackerReady) tagTracker.mode.prefValue else "off"
     val allowVioLoopPolish = (!isTagTrackerReady || tagTracker.mode == TagTracker.Mode.OFF) &&
         stNow.vioLoopClosure
-    val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
+    val baseWideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
+    val dualExpMidShiftSec = if (vio?.stereoVioCamera != null) camera.dualExposureMidShiftSec() else 0.0
+    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec
     val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
     val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
     val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
@@ -652,6 +688,7 @@ internal fun MainActivity.finishScan() {
                         append("\nLaser CNN (${cnnReport.backend}): kept ${cnnReport.keptPoints}/${cnnReport.inputPoints} pts")
                     }
                 }
+                ScanFlightLog.copyToSessionDir(dir)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && exporting == dir) {
                         fusionReadyDir = dir
@@ -661,6 +698,9 @@ internal fun MainActivity.finishScan() {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "finishScan background failure", t)
+                ScanFlightLog.fail("SCAN", "finishScan failed (${dir.name})", t)
+                ScanFlightLog.setStatus("SCAN", ScanFlightLog.State.FAIL, "finishScan failed: ${t.message}", logTransition = false)
+                ScanFlightLog.copyToSessionDir(dir)
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && exporting == dir) {
                         copyNote = getString(R.string.done_failed, t.message ?: t.javaClass.simpleName, dir.absolutePath)
@@ -702,6 +742,7 @@ internal fun MainActivity.vioLoopLabel(v: VioRunner, base: String): String {
  */
 internal fun MainActivity.finishLaserOnlyScan() {
     val dir = photoDir ?: return
+    ScanFlightLog.act("SCAN", "finishLaserOnlyScan started: dir=${dir.name} loops=${vio?.loopClosureCount ?: 0} anchors=${vio?.loopAnchorCount ?: 0}")
     lastCaptureKind = Step.FUSION
     laserOnlyExportResult = null
     fusionReadyDir = null
@@ -721,7 +762,11 @@ internal fun MainActivity.finishLaserOnlyScan() {
     val allowVioLoopPolish = (!isTagTrackerReady || tagTracker.mode == TagTracker.Mode.OFF) &&
         stNow.vioLoopClosure
     val useLoopClosure = stNow.laserLoopClosure && allowVioLoopPolish
-    val wideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
+    val baseWideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
+    val wideExpNsAtExport = camera.wideExposureNs
+    val uwExpNsAtExport = camera.uwExposureNs
+    val dualExpMidShiftSec = if (vio?.stereoVioCamera != null) camera.dualExposureMidShiftSec() else 0.0
+    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec
     val wideLongSideAtExport = analysisSize?.let { maxOf(it.width, it.height) } ?: stNow.maxLongSide
     val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
     val useCnnPost = stNow.laserCnnPostProcess
@@ -774,159 +819,87 @@ internal fun MainActivity.finishLaserOnlyScan() {
                     carriedPhotos?.let { runCatching { it.sessionDir.deleteRecursively() } }
                     0
                 }
-                // 1. Run full-res HTP NPU Laser CNN FIRST when enabled so both Upgrade #1 (Full-Scan
-                //    Laser Depth BA) and Upgrade #2 (Cross-Sweep Laser P2Pl) use specular-free stripes.
-                val preCnnReport = if (useCnnPost && File(dir, LaserCnnPostProcessor.INPUT_IMG_DIR_NAME).isDirectory) {
-                    runCatching {
-                        LaserCnnPostProcessor.refineSession(applicationContext, dir) { done, total, backend ->
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed && exporting == dir) {
-                                    copyNote = "Full-res CNN ($backend): $done / $total frames…"
-                                    renderWizard()
-                                }
-                            }
-                        }
-                    }.getOrNull()
-                } else null
-                // 2. Post-Scan GPU FP32 896x672 Global BA + Upgrade #1 (Full-Scan 640x480 Laser Depth Coupling).
-                val globalBaRes = if (globalBaSnap != 0L) {
+
+                // 1. Save lossless in-memory Global BA keyframe snapshot for PC CUDA reconstruction
+                //    (zero heavy on-phone BA, P2Pl, CNN, or Poisson meshing!).
+                val baSnapSaved = if (globalBaSnap != 0L) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && exporting == dir) {
-                            copyNote = "Running GPU FP32 896×672 6-DoF Global BA + Full-Scan Laser Depth…"
+                            doneProgressPct = 1
+                            copyNote = "Saving raw scan & BA keyframe snapshot for PC…"
                             renderWizard()
                         }
                     }
-                    VioRunner.solveGlobalVisualBaSnapshot(
-                        globalBaSnap,
-                        outBaPointsPlyPath = File(dir, "ba_object_points.ply").absolutePath,
-                        sessionDirPath = dir.absolutePath,
-                        wideToVioTdShiftSec = wideToVioTdShiftSec,
-                        preferCnnLaser = useCnnPost,
-                        preserveVisualScaleForLaser = preserveScaleForBoardFree,
-                    )
-                } else null
-                val vioPolish = if (allowVioLoopPolish) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.polishSession(
-                            dir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                            globalBaSummary = globalBaRes?.summary,
-                            globalBaJson = globalBaRes?.jsonReport,
-                        )
-                    }.getOrNull()
-                } else null
-                val globalBaOk = (globalBaRes?.accepted == true) || (vioPolish?.usedGlobal6DoFBa == true)
-                // 2b. Session-only Post-BA 3-DoF rigid laser plane refinement BEFORE Cross-Sweep P2Pl
-                //     so any small rig/diode shift is removed cleanly before P2Pl optimizes camera poses!
-                val postBaPlaneRef = if (usePostBaPlaneRefine && globalBaOk && File(dir, "laser").isDirectory) {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && exporting == dir) {
-                            copyNote = "Refining 3-DoF laser plane (session-only)…"
-                            renderWizard()
-                        }
-                    }
-                    runCatching {
-                        LaserOnlyExporter.refineSessionLaserPlanePostBa(dir, preferCnnLaser = useCnnPost)
-                    }.getOrNull()
-                } else null
-                // Post-BA 3-DoF laser plane refinement is strictly session-only: the unlocked-Z
-                // phone mount shifts slightly on each seating, and the completion toast explicitly
-                // promises "(saved calibration unchanged)". Only the user's explicit "Save Plane"
-                // / "Fit & Save" action in Calibrate may write auto_laser_plane.json to disk.
-                val overridePlane4 = postBaPlaneRef?.refinedPlane?.let {
-                    doubleArrayOf(it.nx, it.ny, it.nz, it.dMm)
-                }
-                // 3. Upgrade #2: 2-Stage Coarse->Fine Cross-Sweep Laser Point-to-Plane 6-DoF Polish.
-                val p2plRes = if (allowVioLoopPolish && File(dir, "laser").isDirectory) {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && exporting == dir) {
-                            copyNote = "Running 2-stage cross-sweep laser P2Pl alignment…"
-                            renderWizard()
-                        }
-                    }
-                    VioRunner.refineLaserCrossSweepP2Pl(
-                        sessionDirPath = dir.absolutePath,
-                        preferCnnLaser = useCnnPost,
-                        wideToVioTdShiftSec = wideToVioTdShiftSec,
-                        overridePlane4 = overridePlane4,
-                    )
-                } else null
-                val p2plApplied = if (p2plRes != null) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.applyLaserP2PlDeltas(
-                            dir,
-                            packedDeltas6DoF = p2plRes.deltas6DoF,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            laserP2PlJson = p2plRes.jsonReport,
-                            laserP2PlSummary = p2plRes.summary,
-                        )
-                    }.getOrDefault(false)
+                    VioRunner.saveGlobalBaSnapshotAndFree(globalBaSnap, File(dir, "ba_snapshot.bin"))
                 } else false
-                // Never stack legacy 1D-stripe Kotlin ICP on top of 6-DoF Global BA or 2-Stage Cross-Sweep P2Pl.
-                val runLaserIcpLoop = useLoopClosure &&
-                    !globalBaOk &&
-                    !p2plApplied &&
-                    (vioPolish?.loopCount ?: 0) == 0 &&
-                    vioLoops == 0
-                val res = runCatching {
+
+                // Persist raw VIO loop metadata/trace alongside the bundle for PC worker diagnostics.
+                if (vioTrace != null && vioTrace.isNotEmpty()) {
+                    runCatching { File(dir, VioLoopTrajectoryPolisher.TRACE_FILE).writeBytes(vioTrace) }
+                }
+                val jobMode = if (migratedPhotoCount >= 3) "fusion" else "laser_only"
+                runCatching {
+                    val jobJson = JSONObject()
+                        .put("session_id", dir.name)
+                        .put("mode", jobMode)
+                        .put("wide_to_vio_td_shift_sec", wideToVioTdShiftSec)
+                        .put("wide_exposure_ns", wideExpNsAtExport)
+                        .put("uw_exposure_ns", uwExpNsAtExport)
+                        .put("dual_exp_mid_shift_sec", dualExpMidShiftSec)
+                        .put("used_board_plane", usedBoardPlane)
+                        .put("preserve_scale_for_board_free", preserveScaleForBoardFree)
+                        .put("post_ba_plane_refine", usePostBaPlaneRefine)
+                        .put("prefer_cnn_laser", false)
+                        .put("has_ba_snapshot", baSnapSaved)
+                        .put("photo_count", migratedPhotoCount)
+                        .put("vio_loops", vioLoops)
+                        .put("vio_anchors", vioAnchors)
+                    File(dir, PcOffloadClient.JOB_META_FILE).writeText(jobJson.toString(2))
+                }
+
+                // 2. Build an instant (< 1 s) raw VIO preview cloud on-phone so the user can inspect
+                //    coverage immediately while the CUDA GPU box runs full-accuracy Global BA + P2Pl.
+                val previewRes = runCatching {
                     LaserOnlyExporter.export(
                         dir,
                         filesDir,
                         preferredVoxelMm = targetStlVoxelMm,
-                        loopClosureEnabled = runLaserIcpLoop,
-                        context = applicationContext,
-                        cnnPostProcessEnabled = useCnnPost && preCnnReport == null,
-                        planeRefinementEnabled = usePostBaPlaneRefine && globalBaOk && (postBaPlaneRef != null || !p2plApplied),
+                        loopClosureEnabled = false,
+                        context = null,
+                        cnnPostProcessEnabled = false,
+                        planeRefinementEnabled = false,
                         usingBoardCalibratedPlane = usedBoardPlane,
-                        globalBaAccepted = globalBaOk,
+                        globalBaAccepted = false,
                         generateStl = false,
-                        preRefinedPlane = postBaPlaneRef,
-                        onStatus = { msg ->
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed && exporting == dir) {
-                                    copyNote = msg
-                                    renderWizard()
-                                }
-                            }
-                        },
+                        plyFileName = "raw-preview.ply",
+                        splatPrefix = "raw-preview",
                     )
+                }.onFailure { err ->
+                    Log.w(TAG, "Instant raw VIO preview failed (${dir.name})", err)
+                }.getOrNull()
+
+                if (previewRes != null) {
+                    ScanFlightLog.ok("EXPORT", "Instant raw preview ready (${dir.name}): ${previewRes.points} pts, ${previewRes.frames} sweeps, baSnap=$baSnapSaved")
                 }
+                ScanFlightLog.copyToSessionDir(dir)
+
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && exporting == dir) {
-                        res.onSuccess { out ->
+                        laserOnlyExportResult = previewRes
+                        pcOffloadSessionDir = dir
+                        pcOffloadMode = jobMode
+                        if (migratedPhotoCount >= 3) {
+                            fusionReadyDir = dir
+                        }
+                        if (stNow.pcWorkerAutoSend) {
+                            startPcOffload(dir, jobMode)
+                        } else {
                             doneProcessingActive = false
                             doneProcessingFailed = false
-                            laserOnlyExportResult = out
-                            if (migratedPhotoCount >= 3) {
-                                fusionReadyDir = dir
-                            }
-                            if (kotlin.math.abs(out.planeBaselineDeltaMm) > 1.5) {
-                                Toast.makeText(
-                                    this,
-                                    "Laser plane adjusted %+.1f mm for export (saved calibration unchanged)".format(
-                                        Locale.US,
-                                        out.planeBaselineDeltaMm,
-                                    ),
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
+                            doneProgressPct = -1
+                            val ptsInfo = previewRes?.let { "${it.points} raw pts (${it.frames} sweeps)" } ?: "Raw bundle saved"
                             val photoPart = if (migratedPhotoCount > 0) " + $migratedPhotoCount HD photos" else ""
-                            val vioLoopNote = vioPolish?.let { "\n${it.summary()}" } ?: ""
-                            val p2plNote = if (p2plApplied && !p2plRes?.summary.isNullOrBlank()) "\n${p2plRes.summary}" else ""
-                            val cnnNote = (preCnnReport?.summary() ?: out.cnnSummary)?.let { "\n$it" } ?: ""
-                            val planeNote = out.planeRefinedSummary?.let { "\n$it" } ?: ""
-                            val loopNote = out.loopClosureSummary?.let { "\n$it" } ?: ""
-                            val cleanNote = out.reflectionCleanSummary?.let { "\n$it" } ?: ""
-                            copyNote = "Fusion scan ready: ${out.points} pts from ${out.frames} sweeps$photoPart (${out.poseSource}).$vioLoopNote$p2plNote$cnnNote$planeNote$loopNote$cleanNote"
-                            renderWizard()
-                        }.onFailure { err ->
-                            doneProcessingActive = false
-                            doneProcessingFailed = true
-                            if (migratedPhotoCount >= 3) {
-                                fusionReadyDir = dir
-                            }
-                            copyNote = "Fusion export failed: ${err.message ?: err.javaClass.simpleName}"
+                            copyNote = "$ptsInfo$photoPart saved in ${dir.name}.\nTap Send to PC to run CUDA Global BA + P2Pl and download .ply."
                             renderWizard()
                         }
                     }

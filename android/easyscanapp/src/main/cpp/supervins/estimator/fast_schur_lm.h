@@ -152,6 +152,7 @@ class FastSchurLmSolver {
         zupt_pose_factors_.clear();
         zupt_vel_factors_.clear();
         has_accel_prior_ = false;
+        has_gyro_prior_ = false;
         marg_info_ = nullptr;
         marg_blocks_.clear();
         marg_active_.clear();
@@ -324,6 +325,12 @@ class FastSchurLmSolver {
         accel_prior_inv_sig_ = 1.0 / std::max(0.05, sigma_ba);
     }
 
+    void setGyroBiasPrior(const Eigen::Vector3d &prior_bg, double sigma_bg) {
+        has_gyro_prior_ = true;
+        gyro_prior_bg_ = prior_bg.allFinite() ? prior_bg : Eigen::Vector3d::Zero();
+        gyro_prior_inv_sig_ = 1.0 / std::max(0.002, sigma_bg);
+    }
+
     void addImuFactor(int i, int j, IntegrationBase *pi) {
         ImuEntry e;
         e.i = i;
@@ -396,19 +403,23 @@ class FastSchurLmSolver {
     }
 
     void addStereo2Obs(int feat_idx, int target_frame, const Eigen::Vector3d &pts_j_right,
-                       const Eigen::Vector2d &vel_j_right, double td_j) {
+                       const Eigen::Vector2d &vel_j_right, double td_j,
+                       const Eigen::Matrix2d &sqrt_info) {
         Stereo2Obs o;
         o.j = target_frame;
         o.pts_j = pts_j_right.head<2>();
         o.vel_j = vel_j_right;
         o.td_j = td_j;
+        o.W = sqrt_info.allFinite() ? sqrt_info : st2_W_;
         st2_obs_.push_back(o);
         features_[feat_idx].st2_end = static_cast<uint32_t>(st2_obs_.size());
     }
 
-    void addStereo1Obs(int feat_idx, const Eigen::Vector3d &pts_right) {
+    void addStereo1Obs(int feat_idx, const Eigen::Vector3d &pts_right,
+                       const Eigen::Matrix2d &sqrt_info) {
         Stereo1Obs o;
         o.pts_j = pts_right.head<2>();
+        o.W = sqrt_info.allFinite() ? sqrt_info : st1_W_;
         features_[feat_idx].st1_idx = static_cast<int32_t>(st1_obs_.size());
         st1_obs_.push_back(o);
     }
@@ -422,12 +433,64 @@ class FastSchurLmSolver {
         laser_host_.push_back(e);
     }
 
+    struct WorldLandmarkAnchor {
+        int feature_id = -1;
+        Eigen::Vector3d p_w = Eigen::Vector3d::Zero();
+        double sigma_m = 0.005;
+        double huber_px = 3.0;
+    };
+
+    void setWorldLandmarkAnchors(std::vector<WorldLandmarkAnchor> anchors) {
+        std::lock_guard<std::mutex> lk(anchor_mtx_);
+        world_landmark_anchors_ = std::move(anchors);
+    }
+
+    void clearWorldLandmarkAnchors() {
+        std::lock_guard<std::mutex> lk(anchor_mtx_);
+        world_landmark_anchors_.clear();
+    }
+
+    std::vector<WorldLandmarkAnchor> worldLandmarkAnchors() const {
+        std::lock_guard<std::mutex> lk(anchor_mtx_);
+        return world_landmark_anchors_;
+    }
+
+    int lastSplatFactorCount() const {
+        return static_cast<int>(splat_obs_.size());
+    }
+
     void addLaserCrossFactor(int feat_idx, int target_frame, double z_meas, double sigma_z, double cauchy_delta) {
         LaserCrossEntry e;
         e.j = target_frame;
         e.z_meas = z_meas;
         e.inv_sig = 1.0 / std::max(1e-4, sigma_z);
         e.cauchy_sq = cauchy_delta * cauchy_delta;
+        e.has_rs = false;
+        e.R_rs_T.setIdentity();
+        e.t_rs_shift.setZero();
+        features_[feat_idx].laser_cross_idx = static_cast<int32_t>(laser_cross_.size());
+        laser_cross_.push_back(e);
+    }
+
+    void addLaserCrossFactorRs(int feat_idx, int target_frame, double z_meas, double sigma_z, double cauchy_delta,
+                               double v_norm, double skew_s,
+                               const Eigen::Vector3d &omega_cam_j, const Eigen::Vector3d &vel_cam_j) {
+        LaserCrossEntry e;
+        e.j = target_frame;
+        e.z_meas = z_meas;
+        e.inv_sig = 1.0 / std::max(1e-4, sigma_z);
+        e.cauchy_sq = cauchy_delta * cauchy_delta;
+        const double dt = skew_s * (std::clamp(v_norm, 0.0, 1.0) - 0.5);
+        if (std::isfinite(dt) && std::fabs(dt) > 1e-7 && std::fabs(dt) < 0.05 &&
+            omega_cam_j.allFinite() && vel_cam_j.allFinite()) {
+            e.has_rs = true;
+            e.R_rs_T = expSO3Small(-omega_cam_j * dt);
+            e.t_rs_shift = -e.R_rs_T * (vel_cam_j * dt);
+        } else {
+            e.has_rs = false;
+            e.R_rs_T.setIdentity();
+            e.t_rs_shift.setZero();
+        }
         features_[feat_idx].laser_cross_idx = static_cast<int32_t>(laser_cross_.size());
         laser_cross_.push_back(e);
     }
@@ -461,6 +524,7 @@ class FastSchurLmSolver {
         int rblk = 0, rdim = 0;
         if (marg_info_ && !marg_blocks_.empty()) { rblk += 1; rdim += marg_info_->n; }
         if (has_accel_prior_) { rblk += 1; rdim += 3; }
+        if (has_gyro_prior_) { rblk += 1; rdim += 3; }
         rblk += static_cast<int>(imu_factors_.size()); rdim += 15 * static_cast<int>(imu_factors_.size());
         rblk += static_cast<int>(bias_cont_factors_.size()); rdim += 6 * static_cast<int>(bias_cont_factors_.size());
         rblk += static_cast<int>(zupt_pose_factors_.size()); rdim += 3 * static_cast<int>(zupt_pose_factors_.size());
@@ -1187,7 +1251,7 @@ class FastSchurLmSolver {
                 const double inv_dep_j = 1.0 / dep_j;
                 const double inv_dep_j2 = inv_dep_j * inv_dep_j;
                 const double dt_j = td - o.td_j;
-                const Eigen::Vector2d res = st2_W_ * Eigen::Vector2d(
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                     pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
                     pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
                 const double sq = res.squaredNorm();
@@ -1198,7 +1262,7 @@ class FastSchurLmSolver {
                 Eigen::Matrix<double, 2, 3> reduce;
                 reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
                 reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = st2_W_ * reduce;
+                reduce = o.W * reduce;
 
                 const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_cj_ci_10[0][j];
                 const Eigen::Vector2d j_inv = red_R10 * (pts_i_td * neg_dep2);
@@ -1223,7 +1287,7 @@ class FastSchurLmSolver {
                 touchPose(0).noalias() += J_i.transpose() * w_j_inv;
                 touchPose(j).noalias() += J_j.transpose() * w_j_inv;
 
-                const Eigen::Vector2d j_td = red_R10 * (vel_i_3d * (-dep)) + st2_W_ * o.vel_j;
+                const Eigen::Vector2d j_td = red_R10 * (vel_i_3d * (-dep)) + o.W * o.vel_j;
                 marg_A_rem_(off_t, off_t) += w * j_td.squaredNorm();
                 marg_b_rem_(off_t) += j_td.dot(w_res);
                 if (!touched_td) { touched_td = true; h_e_td = 0.0; }
@@ -1265,7 +1329,7 @@ class FastSchurLmSolver {
                 if (std::isfinite(dep_j) && std::fabs(dep_j) >= 1e-12) {
                     const double inv_dep_j = 1.0 / dep_j;
                     const double inv_dep_j2 = inv_dep_j * inv_dep_j;
-                    const Eigen::Vector2d res = st1_W_ * Eigen::Vector2d(
+                    const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                         pcj.x() * inv_dep_j - o.pts_j.x(),
                         pcj.y() * inv_dep_j - o.pts_j.y());
                     const double sq = res.squaredNorm();
@@ -1276,7 +1340,7 @@ class FastSchurLmSolver {
                         Eigen::Matrix<double, 2, 3> reduce;
                         reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
                         reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                        reduce = st1_W_ * reduce;
+                        reduce = o.W * reduce;
 
                         const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_c1_c0;
                         const Eigen::Vector2d j_inv = red_R10 * (fb.pts_i * neg_dep2);
@@ -1692,10 +1756,12 @@ class FastSchurLmSolver {
         Eigen::Vector2d pts_j;
         Eigen::Vector2d vel_j;
         double td_j = 0.0;
+        Eigen::Matrix2d W;
     };
 
     struct Stereo1Obs {
         Eigen::Vector2d pts_j;
+        Eigen::Matrix2d W;
     };
 
     struct LaserHostEntry {
@@ -1709,7 +1775,24 @@ class FastSchurLmSolver {
         double z_meas = 0.0;
         double inv_sig = 0.0;
         double cauchy_sq = 1.0;
+        bool has_rs = false;
+        Eigen::Matrix3d R_rs_T = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d t_rs_shift = Eigen::Vector3d::Zero();
     };
+
+    static inline Eigen::Matrix3d expSO3Small(const Eigen::Vector3d &w) {
+        const double th = w.norm();
+        Eigen::Matrix3d K;
+        K << 0.0, -w.z(), w.y(),
+             w.z(), 0.0, -w.x(),
+             -w.y(), w.x(), 0.0;
+        if (th < 1e-7) {
+            return Eigen::Matrix3d::Identity() + K + 0.5 * K * K;
+        }
+        const double s = std::sin(th) / th;
+        const double c = (1.0 - std::cos(th)) / (th * th);
+        return Eigen::Matrix3d::Identity() + s * K + c * (K * K);
+    }
 
     struct SplatEntry {
         int w = 0;
@@ -2371,7 +2454,7 @@ class FastSchurLmSolver {
                 const double dep_j = pcj.z();
                 if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
                 const double dt_j = td - o.td_j;
-                const Eigen::Vector2d res = st2_W_ * Eigen::Vector2d(
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                     pcj.x() / dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
                     pcj.y() / dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
                 const double s = res.squaredNorm();
@@ -2387,7 +2470,7 @@ class FastSchurLmSolver {
                 const Eigen::Vector3d pcj = kin_.R_c1_c0 * (fb.pts_i * dep) + kin_.t_c1_c0;
                 const double dep_j = pcj.z();
                 if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
-                const Eigen::Vector2d res = st1_W_ * Eigen::Vector2d(
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                     pcj.x() / dep_j - o.pts_j.x(),
                     pcj.y() / dep_j - o.pts_j.y());
                 const double s = res.squaredNorm();
@@ -2406,12 +2489,16 @@ class FastSchurLmSolver {
                 cost2 += rho0;
             }
 
-            // Laser cross-frame depth factor (clamped inv_dep >= 1e-4 matching LaserCrossDepthFactor)
+            // Laser cross-frame depth factor (clamped inv_dep >= 1e-4 matching LaserCrossDepthFactor,
+            // with optional exact rolling-shutter row-time warp dt = skew_s * (v_norm - 0.5)).
             if (fb.laser_cross_idx >= 0) {
                 const auto &lc = laser_cross_[fb.laser_cross_idx];
                 const double inv_clamped = std::max(1e-4, inv_dep);
                 const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][lc.j] * (fb.pts_i / inv_clamped) + kin_.t_cj_ci_00[i][lc.j];
-                const double r = (pcj.z() - lc.z_meas) * lc.inv_sig;
+                const double z_pred = lc.has_rs
+                    ? (lc.R_rs_T.row(2).dot(pcj) + lc.t_rs_shift.z())
+                    : pcj.z();
+                const double r = (z_pred - lc.z_meas) * lc.inv_sig;
                 if (!std::isfinite(r)) return false;
                 double rho0, w;
                 evalCauchy(r * r, lc.cauchy_sq, rho0, w);
@@ -2470,9 +2557,13 @@ class FastSchurLmSolver {
             cost2 += s;
         }
 
-        // 2) Accel bias prior on SB[0].ba
+        // 2) Accel & gyro bias priors on SB[0]
         if (has_accel_prior_ && use_imu_ && off_sb_[0] >= 0) {
             const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
+            cost2 += r.squaredNorm();
+        }
+        if (has_gyro_prior_ && use_imu_ && off_sb_[0] >= 0) {
+            const Eigen::Vector3d r = (st.SB[0].segment<3>(6) - gyro_prior_bg_) * gyro_prior_inv_sig_;
             cost2 += r.squaredNorm();
         }
 
@@ -2668,7 +2759,7 @@ class FastSchurLmSolver {
                 const double inv_dep_j = 1.0 / dep_j;
                 const double inv_dep_j2 = inv_dep_j * inv_dep_j;
                 const double dt_j = td - o.td_j;
-                const Eigen::Vector2d res = st2_W_ * Eigen::Vector2d(
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                     pcj.x() * inv_dep_j - (o.pts_j.x() - dt_j * o.vel_j.x()),
                     pcj.y() * inv_dep_j - (o.pts_j.y() - dt_j * o.vel_j.y()));
                 const double sq = res.squaredNorm();
@@ -2684,7 +2775,7 @@ class FastSchurLmSolver {
                 Eigen::Matrix<double, 2, 3> reduce;
                 reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
                 reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = st2_W_ * reduce;
+                reduce = o.W * reduce;
                 if (use_proj) reduce = P_triggs * reduce;
 
                 const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_cj_ci_10[i][j];
@@ -2716,7 +2807,7 @@ class FastSchurLmSolver {
 
                 Eigen::Vector2d j_td;
                 if (o_td >= 0) {
-                    Eigen::Vector2d w_vel_j = st2_W_ * o.vel_j;
+                    Eigen::Vector2d w_vel_j = o.W * o.vel_j;
                     if (use_proj) w_vel_j = P_triggs * w_vel_j;
                     j_td = red_R10 * (vel_i_3d * (-dep)) + w_vel_j;
                     H_dst(o_td, o_td) += w * j_td.squaredNorm();
@@ -2764,7 +2855,7 @@ class FastSchurLmSolver {
                 if (!std::isfinite(dep_j) || std::fabs(dep_j) < 1e-12) return false;
                 const double inv_dep_j = 1.0 / dep_j;
                 const double inv_dep_j2 = inv_dep_j * inv_dep_j;
-                const Eigen::Vector2d res = st1_W_ * Eigen::Vector2d(
+                const Eigen::Vector2d res = o.W * Eigen::Vector2d(
                     pcj.x() * inv_dep_j - o.pts_j.x(),
                     pcj.y() * inv_dep_j - o.pts_j.y());
                 const double sq = res.squaredNorm();
@@ -2780,7 +2871,7 @@ class FastSchurLmSolver {
                 Eigen::Matrix<double, 2, 3> reduce;
                 reduce(0, 0) = inv_dep_j; reduce(0, 1) = 0.0;       reduce(0, 2) = -pcj.x() * inv_dep_j2;
                 reduce(1, 0) = 0.0;       reduce(1, 1) = inv_dep_j; reduce(1, 2) = -pcj.y() * inv_dep_j2;
-                reduce = st1_W_ * reduce;
+                reduce = o.W * reduce;
                 if (use_proj) reduce = P_triggs * reduce;
 
                 const Eigen::Matrix<double, 2, 3> red_R10 = reduce * kin_.R_c1_c0;
@@ -2822,7 +2913,7 @@ class FastSchurLmSolver {
                 b_e += w_grad * lh.inv_sig * r;
             }
 
-            // 6e) Laser cross-frame depth factor
+            // 6e) Laser cross-frame depth factor (with exact RS row-time Jacobian when enabled)
             if (fb.laser_cross_idx >= 0) {
                 const auto &lc = laser_cross_[fb.laser_cross_idx];
                 const int j = lc.j;
@@ -2832,13 +2923,18 @@ class FastSchurLmSolver {
                 const Eigen::Vector3d pc_i_raw = fb.pts_i * dep_c;
                 const Eigen::Vector3d p_imu_i_raw = kin_.ric[0] * pc_i_raw + st.tic[0];
                 const Eigen::Vector3d pcj = kin_.R_cj_ci_00[i][j] * pc_i_raw + kin_.t_cj_ci_00[i][j];
-                const double r = (pcj.z() - lc.z_meas) * lc.inv_sig;
+                const double z_pred = lc.has_rs
+                    ? (lc.R_rs_T.row(2).dot(pcj) + lc.t_rs_shift.z())
+                    : pcj.z();
+                const double r = (z_pred - lc.z_meas) * lc.inv_sig;
                 if (!std::isfinite(r)) return false;
                 double rho0, w_grad, w_hess;
                 evalCauchy1DTriggs(r * r, lc.cauchy_sq, use_triggs_loss_, triggs_gamma_, rho0, w_grad, w_hess);
                 cost2 += rho0;
 
-                const Eigen::RowVector3d red(0.0, 0.0, lc.inv_sig);
+                const Eigen::RowVector3d red = lc.has_rs
+                    ? Eigen::RowVector3d(lc.inv_sig * lc.R_rs_T.row(2))
+                    : Eigen::RowVector3d(0.0, 0.0, lc.inv_sig);
                 const double j_inv = (inv_dep <= 1e-4)
                     ? 0.0
                     : (red * (kin_.R_cj_ci_00[i][j] * (fb.pts_i * (-(dep_c * dep_c)))))(0);
@@ -3132,7 +3228,7 @@ class FastSchurLmSolver {
             }
         }
 
-        // 2) Accel bias prior on SB[0].ba
+        // 2) Accel & gyro bias priors on SB[0]
         if (has_accel_prior_ && use_imu_ && off_sb_[0] >= 0) {
             const int off = off_sb_[0] + 3;
             const Eigen::Vector3d r = (st.SB[0].segment<3>(3) - accel_prior_ba_) * accel_prior_inv_sig_;
@@ -3142,6 +3238,16 @@ class FastSchurLmSolver {
             H_ff_(off + 1, off + 1) += w2;
             H_ff_(off + 2, off + 2) += w2;
             b_f_.segment<3>(off) += accel_prior_inv_sig_ * r;
+        }
+        if (has_gyro_prior_ && use_imu_ && off_sb_[0] >= 0) {
+            const int off = off_sb_[0] + 6;
+            const Eigen::Vector3d r = (st.SB[0].segment<3>(6) - gyro_prior_bg_) * gyro_prior_inv_sig_;
+            cost2 += r.squaredNorm();
+            const double w2 = gyro_prior_inv_sig_ * gyro_prior_inv_sig_;
+            H_ff_(off + 0, off + 0) += w2;
+            H_ff_(off + 1, off + 1) += w2;
+            H_ff_(off + 2, off + 2) += w2;
+            b_f_.segment<3>(off) += gyro_prior_inv_sig_ * r;
         }
 
         // 3) IMU factors (15x30 analytic Jacobian, precomputed sqrt_info)
@@ -3476,6 +3582,9 @@ class FastSchurLmSolver {
     bool has_accel_prior_ = false;
     Eigen::Vector3d accel_prior_ba_ = Eigen::Vector3d::Zero();
     double accel_prior_inv_sig_ = 1.0 / 0.35;
+    bool has_gyro_prior_ = false;
+    Eigen::Vector3d gyro_prior_bg_ = Eigen::Vector3d::Zero();
+    double gyro_prior_inv_sig_ = 1.0 / 0.015;
 
     std::vector<ImuEntry> imu_factors_;
     std::vector<BiasContEntry> bias_cont_factors_;
@@ -3496,6 +3605,8 @@ class FastSchurLmSolver {
     std::vector<LaserHostEntry> laser_host_;
     std::vector<LaserCrossEntry> laser_cross_;
     std::vector<SplatEntry> splat_obs_;
+    mutable std::mutex anchor_mtx_;
+    std::vector<WorldLandmarkAnchor> world_landmark_anchors_;
 
     Eigen::MatrixXd H_ff_;
     Eigen::MatrixXd S_;

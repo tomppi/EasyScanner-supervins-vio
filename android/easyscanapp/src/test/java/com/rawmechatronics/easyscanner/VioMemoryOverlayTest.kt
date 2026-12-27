@@ -45,6 +45,17 @@ class VioMemoryOverlayTest {
                 hasPreScanPhotos = false,
             ),
         )
+        // BA-Locked pre-scan map ALWAYS preserves context even if preScanVioActive toggled off
+        assertTrue(
+            VioRunner.shouldPreservePreScanMemory(
+                targetBoxLocked = false,
+                loopAnchorCount = 0,
+                preScanVioActive = false,
+                hasPreScanPhotos = false,
+                baLocked = true,
+            ),
+        )
+        assertFalse(VioMemoryOverlay.FrameSnapshot(4).baLocked)
     }
 
     @Test

@@ -25,6 +25,9 @@
 #include <Eigen/Dense>
 #include "PoseLib/robust.h"
 #include "raco_object_roi.h"
+#if !defined(RACO_DOWNSAMPLE_ONLY)
+#include "flight_log.h"
+#endif
 #include "tensorflow/lite/core/c/c_api.h"
 #include "QnnTFLiteDelegate.h"
 
@@ -250,6 +253,10 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
       if (bindTensors(e) && sanityCheckEngine(e)) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         RACO_LOG("RaCo[v%d] %s ready in %.0f ms", e->variant, label, ms);
+        supervins::flightSetStatus("NPU_RACO", supervins::SubsysState::OK,
+                                   "v%d %s ready (%.0fms)", e->variant, label, ms);
+        supervins::flightLog(supervins::FlightLevel::OK, "NPU_RACO",
+                             "RaCo[v%d] %s initialized in %.0f ms", e->variant, label, ms);
         return true;
       }
       destroyInterp(e);
@@ -345,6 +352,10 @@ bool initRaCoCascade(RaCoEngine* e, const char* libDir, const char* modelPath) {
   __android_log_print(
       ANDROID_LOG_ERROR, "RACOTFLITE",
       "RaCo[v%d] QNN HTP/GPU delegate FAILED — CPU XNNPACK fallback disabled!", e->variant);
+  supervins::flightSetStatus("NPU_RACO", supervins::SubsysState::FAIL,
+                             "RaCo[v%d] QNN HTP/GPU delegate FAILED", e->variant);
+  supervins::flightLog(supervins::FlightLevel::FAIL, "NPU_RACO",
+                       "RaCo[v%d] QNN HTP/GPU delegate FAILED (CPU fallback disabled)", e->variant);
   return false;
 }
 #endif  // !RACO_DOWNSAMPLE_ONLY

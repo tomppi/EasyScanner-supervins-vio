@@ -104,7 +104,7 @@ BundleStats bundle_adjust(const std::vector<Point2D> &x, const std::vector<Point
                           const BundleOptions &opt, const std::vector<double> &weights) {
     poselib::Camera camera;
     camera.model_id = NullCameraModel::model_id;
-    return bundle_adjust(x, X, camera, pose, opt);
+    return bundle_adjust(x, X, camera, pose, opt, weights);
 }
 
 template <typename WeightType, typename CameraModel, typename LossFunction>

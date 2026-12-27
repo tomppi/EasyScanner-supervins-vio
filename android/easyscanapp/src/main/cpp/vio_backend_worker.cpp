@@ -1,4 +1,9 @@
 #include "vio_state.h"
+#include "flight_log.h"
+
+namespace supervins {
+void setFrontendGravityHint(const Eigen::Vector3d &g_cam0, double ts);
+}
 
 namespace vio_internal {
 
@@ -89,6 +94,10 @@ void backendWorkerLoop(VioState *st) {
       const supervins::CameraModel cam0_frame =
           makeCam0Model(st->cfg, job.cam0_fx_sc, job.cam0_fy_sc, job.cam0_dcx, job.cam0_dcy);
 
+      // Keep raw sliding-window VIO strictly gauge-locked and decoupled from the Pre-Scan BA
+      // locked world: `VioLoopCloser` (`PoseGraph6DoF`) is the single owner that pins post-lock
+      // poses and the 3D Scan Box to Pre-Scan BA anchors without fighting `last_marginalization_info`
+      // or IMU gravity.
       const auto t_opt0 = std::chrono::steady_clock::now();
       const double prev_before = st->est->prevTime;
       st->est->inputFeature(job.ts, job.packet, job.cam0_readout_sec);
@@ -161,18 +170,114 @@ void backendWorkerLoop(VioState *st) {
         const double gn = g_c0.norm();
         if (g_c0.allFinite() && gn > 1e-6) {
           grav_cam0_cur = g_c0 / gn;
+          supervins::setFrontendGravityHint(grav_cam0_cur, job.ts);
         }
       }
+
+      // Shared helper: propagate per-view anisotropic RaCo 2x2 covariance into raw VIO-world
+      // 3x3 Sigma_3D = H_pp^{-1} (used for both display landmark ranking and live kf.p3d_cov_cam).
+      const double cam0_focal_px =
+          (cam0_frame.fx > 50.0 && cam0_frame.fy > 50.0) ? 0.5 * (cam0_frame.fx + cam0_frame.fy) : 450.0;
+      const Eigen::Matrix3d R_IC1_cur_shared = st->est->ric[1];
+      const Eigen::Vector3d t_IC1_cur_shared = st->est->tic[1];
+      const double cam1_focal_px_shared = (st->cfg.has_cam1_intrinsics && st->cfg.cam1_fx > 50.0)
+          ? 0.5 * (st->cfg.cam1_fx + st->cfg.cam1_fy)
+          : cam0_focal_px;
+      auto computeLiveLandmarkCov3dRaw = [&](
+          const FeaturePerId &feat,
+          const Eigen::Vector3d &p_w_raw,
+          Eigen::Matrix3d &out_Sw_raw,
+          double &out_sigma_max_m) -> bool {
+        out_Sw_raw.setZero();
+        out_sigma_max_m = 0.02;
+        Eigen::Matrix3d H_pp = Eigen::Matrix3d::Zero();
+        const int sf_l = feat.start_frame;
+        for (size_t k = 0; k < feat.feature_per_frame.size(); ++k) {
+          const int fi = sf_l + static_cast<int>(k);
+          if (fi < 0 || fi > idx) break;
+          if (!st->est->Rs[fi].allFinite() || !st->est->Ps[fi].allFinite()) continue;
+          const auto &obs = feat.feature_per_frame[k];
+          const Eigen::Matrix3d R_wc = st->est->Rs[fi] * R_IC_cur;
+          const Eigen::Vector3d p_wc = st->est->Ps[fi] + st->est->Rs[fi] * t_IC_cur;
+          const Eigen::Matrix3d R_cw = R_wc.transpose();
+          const Eigen::Vector3d xc = R_cw * (p_w_raw - p_wc);
+          if (xc.z() > 0.05) {
+            Eigen::Matrix2d S2_inv = Eigen::Matrix2d::Identity() / 1.5;
+            if (obs.has_cov) {
+              const double a = obs.cov_xx + 0.25;
+              const double b = obs.cov_xy;
+              const double d = obs.cov_yy + 0.25;
+              const double tr = a + d;
+              const double diff = a - d;
+              const double disc = std::hypot(diff, 2.0 * b);
+              const double lmax = std::clamp(0.5 * (tr + disc), 0.45, 25.0);
+              const double lmin = std::clamp(0.5 * (tr - disc), 0.45, 25.0);
+              double cxx, cxy, cyy;
+              if (disc > 1e-12) {
+                const double th = 0.5 * std::atan2(2.0 * b, diff);
+                const double cs = std::cos(th), sn = std::sin(th);
+                cxx = lmax * cs * cs + lmin * sn * sn;
+                cxy = (lmax - lmin) * cs * sn;
+                cyy = lmax * sn * sn + lmin * cs * cs;
+              } else {
+                cxx = cyy = lmax;
+                cxy = 0.0;
+              }
+              const double det = std::max(cxx * cyy - cxy * cxy, 1e-9);
+              S2_inv << cyy / det, -cxy / det,
+                       -cxy / det,  cxx / det;
+            }
+            const double iz = 1.0 / xc.z();
+            Eigen::Matrix<double, 2, 3> Jc;
+            Jc << cam0_focal_px * iz, 0.0, -cam0_focal_px * xc.x() * iz * iz,
+                  0.0, cam0_focal_px * iz, -cam0_focal_px * xc.y() * iz * iz;
+            const Eigen::Matrix<double, 2, 3> Jw = Jc * R_cw;
+            H_pp.noalias() += Jw.transpose() * S2_inv * Jw;
+          }
+          if (obs.is_stereo && st->stereo_active) {
+            const Eigen::Matrix3d R_wc1 = st->est->Rs[fi] * R_IC1_cur_shared;
+            const Eigen::Vector3d p_wc1 = st->est->Ps[fi] + st->est->Rs[fi] * t_IC1_cur_shared;
+            const Eigen::Matrix3d R_cw1 = R_wc1.transpose();
+            const Eigen::Vector3d xc1 = R_cw1 * (p_w_raw - p_wc1);
+            if (xc1.z() > 0.05) {
+              Eigen::Matrix2d S2r_inv = Eigen::Matrix2d::Identity() / 2.5;
+              if (obs.has_cov_right) {
+                const double a = std::clamp(obs.covRight_xx + 0.35, 0.70, 36.0);
+                const double b = obs.covRight_xy;
+                const double d = std::clamp(obs.covRight_yy + 0.35, 0.70, 36.0);
+                const double det = std::max(a * d - b * b, 0.25);
+                S2r_inv << d / det, -b / det,
+                          -b / det,  a / det;
+              }
+              const double iz1 = 1.0 / xc1.z();
+              Eigen::Matrix<double, 2, 3> Jc1;
+              Jc1 << cam1_focal_px_shared * iz1, 0.0, -cam1_focal_px_shared * xc1.x() * iz1 * iz1,
+                     0.0, cam1_focal_px_shared * iz1, -cam1_focal_px_shared * xc1.y() * iz1 * iz1;
+              const Eigen::Matrix<double, 2, 3> Jw1 = Jc1 * R_cw1;
+              H_pp.noalias() += Jw1.transpose() * S2r_inv * Jw1;
+            }
+          }
+        }
+        const Eigen::Matrix3d Hs = 0.5 * (H_pp + H_pp.transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(Hs);
+        if (es.info() != Eigen::Success) return false;
+        const Eigen::Vector3d ev = es.eigenvalues();
+        if (!ev.allFinite() || ev[0] <= 1.0) return false;
+        const Eigen::Matrix3d V = es.eigenvectors();
+        out_Sw_raw = V * Eigen::Vector3d(1.0 / ev[0], 1.0 / ev[1], 1.0 / ev[2]).asDiagonal() * V.transpose();
+        if (!out_Sw_raw.allFinite()) return false;
+        out_sigma_max_m = std::sqrt(1.0 / ev[0]);
+        return std::isfinite(out_sigma_max_m);
+      };
 
       // Snapshot up to 256 tightly triangulated multi-view 3D landmarks into drift-corrected world
       // metres (via peekSmoothDrift so the live loop-closure EMA is never mutated by diagnostics).
       // Rejects 1-frame/2-frame 15 mm stereo-only depths, low-parallax hovering features, and high
       // multi-frame reprojection outliers so VioSurfaceLaserCalibrator fits an unbiased surface.
       std::vector<float> landmarks_world_tmp;
+      std::vector<float> landmarks_world_cov6_tmp;
       std::vector<float> live_landmarks_world_tmp;
       std::unordered_map<int, Eigen::Vector3d> solved_world_pts_tmp;
-      const double cam0_focal_px =
-          (cam0_frame.fx > 50.0 && cam0_frame.fy > 50.0) ? 0.5 * (cam0_frame.fx + cam0_frame.fy) : 450.0;
       std::vector<Eigen::Vector3d> obs_rays_scratch;
       obs_rays_scratch.reserve(WINDOW_SIZE + 1);
       if (is_init && R_WI_cur.allFinite() && p_IinW_cur.allFinite() &&
@@ -206,6 +311,7 @@ void backendWorkerLoop(VioState *st) {
         struct ScoredLandmark {
           double score;
           Eigen::Vector3f p_w;
+          std::array<float, 6> cov6;
         };
         std::vector<ScoredLandmark> scored;
         std::vector<ScoredLandmark> live_scored;
@@ -213,6 +319,27 @@ void backendWorkerLoop(VioState *st) {
         live_scored.reserve(st->est->f_manager.feature.size());
         solved_world_pts_tmp.reserve(st->est->f_manager.feature.size());
         const uint64_t cur_bf = st->processed_frames;
+
+        auto computeLiveLandmarkCov3d = [&](
+            const FeaturePerId &feat,
+            const Eigen::Vector3d &p_w_raw,
+            std::array<float, 6> &out_cov6,
+            double &out_sigma_max_m) -> bool {
+          out_cov6 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          Eigen::Matrix3d Sw;
+          if (!computeLiveLandmarkCov3dRaw(feat, p_w_raw, Sw, out_sigma_max_m)) return false;
+          if (has_drift) Sw = R_align * Sw * R_align.transpose();
+          if (!Sw.allFinite()) return false;
+          out_cov6 = {
+              static_cast<float>(Sw(0, 0)),
+              static_cast<float>(0.5 * (Sw(0, 1) + Sw(1, 0))),
+              static_cast<float>(0.5 * (Sw(0, 2) + Sw(2, 0))),
+              static_cast<float>(Sw(1, 1)),
+              static_cast<float>(0.5 * (Sw(1, 2) + Sw(2, 1))),
+              static_cast<float>(Sw(2, 2)),
+          };
+          return true;
+        };
 
         for (const auto &f : st->est->f_manager.feature) {
           if (f.solve_flag != 1) continue;
@@ -285,11 +412,17 @@ void backendWorkerLoop(VioState *st) {
           const Eigen::Vector3d p_w_disp = has_drift ? (R_align * sl.p_w_locked + t_align) : sl.p_w_locked;
           if (!p_w_disp.allFinite()) continue;
 
+          std::array<float, 6> lm_cov6 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          double lm_sig_max_m = 0.015;
+          const bool have_lm_cov = computeLiveLandmarkCov3d(f, sl.p_w_locked, lm_cov6, lm_sig_max_m);
+          // Favor 3D-tight RaCo corners over aperture-degenerate 1D edges in top-N landmark ranking.
+          const double aniso_bonus = have_lm_cov ? std::clamp(0.010 / (0.002 + lm_sig_max_m), 0.25, 3.0) : 1.0;
+
           if (q_strict.ok && sl.stable_solves >= 3) {
-            scored.push_back(ScoredLandmark{q_strict.quality_score, p_w_disp.cast<float>()});
+            scored.push_back(ScoredLandmark{q_strict.quality_score * aniso_bonus, p_w_disp.cast<float>(), lm_cov6});
           }
           if (q_live.ok) {
-            live_scored.push_back(ScoredLandmark{q_live.quality_score, p_w_disp.cast<float>()});
+            live_scored.push_back(ScoredLandmark{q_live.quality_score * aniso_bonus, p_w_disp.cast<float>(), lm_cov6});
           }
         }
 
@@ -313,10 +446,12 @@ void backendWorkerLoop(VioState *st) {
           scored.resize(MAX_LANDMARKS);
         }
         landmarks_world_tmp.reserve(scored.size() * 3);
+        landmarks_world_cov6_tmp.reserve(scored.size() * 6);
         for (const auto &s : scored) {
           landmarks_world_tmp.push_back(s.p_w.x());
           landmarks_world_tmp.push_back(s.p_w.y());
           landmarks_world_tmp.push_back(s.p_w.z());
+          for (int c = 0; c < 6; ++c) landmarks_world_cov6_tmp.push_back(s.cov6[static_cast<size_t>(c)]);
         }
 
         if (live_scored.size() > MAX_LIVE_LANDMARKS) {
@@ -359,6 +494,7 @@ void backendWorkerLoop(VioState *st) {
         st->grav_cam0 = grav_cam0_cur;
         st->stereo_obs_snapshot = job.stereo_obs;
         st->landmarks_world_xyz.swap(landmarks_world_tmp);
+        st->landmarks_world_cov6.swap(landmarks_world_cov6_tmp);
         st->live_landmarks_world_xyz.swap(live_landmarks_world_tmp);
         if (is_init) {
           if (!st->state_history.empty() && job.ts <= st->state_history.back().pose_cam_ts) {
@@ -394,7 +530,12 @@ void backendWorkerLoop(VioState *st) {
         st->solved_world_pts_snapshot.swap(solved_world_pts_tmp);
       }
       if (rebooted) {
+        const std::string reboot_reason = !st->est->last_failure_reason.empty()
+            ? st->est->last_failure_reason
+            : (est_reset ? "estimator reset" : "init lost");
+        st->est->last_failure_reason.clear();
         st->stable_landmarks.clear();
+        st->est->fast_lm_solver_.clearWorldLandmarkAnchors();
         // Re-seed cleared Estimator IMU queues from recent_imu (valid lock order: est_backend_mtx -> imu_mtx)
         // so the first post-reboot frame never runs with 1 IMU sample or rank-12 covariance.
         if (est_reset) {
@@ -422,8 +563,13 @@ void backendWorkerLoop(VioState *st) {
         st->backend_space_cv.notify_all();
         if (st->loop_closer) {
           __android_log_print(ANDROID_LOG_WARN, VTAG,
-                              "SuperVINS reboot/reset detected (epoch=%u, est_reset=%d); resetting VioLoopCloser",
-                              new_epoch, est_reset ? 1 : 0);
+                              "SuperVINS reboot/reset detected (epoch=%u, est_reset=%d, reason=%s); resetting VioLoopCloser",
+                              new_epoch, est_reset ? 1 : 0, reboot_reason.c_str());
+          supervins::flightLog(supervins::FlightLevel::WARN, "VIO",
+                               "SuperVINS reboot (epoch=%u): %s; loop map cleared",
+                               new_epoch, reboot_reason.c_str());
+          supervins::flightSetStatus("VIO", supervins::SubsysState::WARN,
+                                     "Rebooted (epoch=%u: %s)", new_epoch, reboot_reason.c_str());
           st->loop_closer->reset();
           st->near_kf_snapshot_hint.store(false, std::memory_order_relaxed);
         }
@@ -437,8 +583,9 @@ void backendWorkerLoop(VioState *st) {
       // visual frame (~11 ms later) runs full 200-kp NPU RaCo-C + XFeatDesc + full Wide luma.
       if (is_init && st->loop_closer && R_WI_cur.allFinite() && p_IinW_cur.allFinite()) {
         const Eigen::Vector3d p_CinW_cur = p_IinW_cur + R_WI_cur * t_IC_cur;
+        const double cur_omega_radps = job.have_omega_imu ? job.omega_imu.norm() : 0.0;
         bool submitted_kf = false;
-        if (job.raw_n > 0 && st->loop_closer->shouldSnapshot(p_CinW_cur, R_WC_cur, job.ts)) {
+        if (job.raw_n > 0 && st->loop_closer->shouldSnapshot(p_CinW_cur, R_WC_cur, job.ts, cur_omega_radps)) {
           const supervins::CameraModel &cam = cam0_frame;
 
           // Two-tier 3D anchor quality inside VioLoopCloser keyframes:
@@ -447,9 +594,12 @@ void backendWorkerLoop(VioState *st) {
           //    on `p3d` (solvePnPRansac + 2.4 px reproj + gravity check rejects outliers).
           //  - quality = 2: strict multi-view parallax + reprojection verified landmark, exported by
           //    `exportAnchorPointsWorld()` for VioSurfaceLaserCalibrator & cyan refit diamonds.
+          //  - Phase 3B: populate `cov_cam6` directly from live RaCo Sigma_3D (`computeLiveLandmarkCov3dRaw`)
+          //    rotated into `cam0_cur` so live loop closures receive full anisotropic 3D covariance!
           struct LoopAnchor3d {
             Eigen::Vector3f p_cam;
             uint8_t quality;
+            std::array<float, 6> cov_cam6;
           };
           std::unordered_map<int, LoopAnchor3d> fid_to_p3d;
           fid_to_p3d.reserve(st->est->f_manager.feature.size());
@@ -461,7 +611,9 @@ void backendWorkerLoop(VioState *st) {
             if (f.solve_flag != 1) continue;
             if (!std::isfinite(f.estimated_depth) || f.estimated_depth < 0.08 || f.estimated_depth > 8.0) continue;
             if (f.feature_per_frame.empty()) continue;
-            const bool well_obs = (f.feature_per_frame.size() >= 3) || f.hasStereoObservation();
+            const bool well_obs =
+                (f.feature_per_frame.size() >= 3) ||
+                (f.hasStereoObservation() && f.estimated_depth <= 0.85);
             if (!well_obs) continue;
             const int sf = f.start_frame;
             if (sf < 0 || sf > idx) continue;
@@ -473,6 +625,7 @@ void backendWorkerLoop(VioState *st) {
 
             uint8_t qtier = 1;
             Eigen::Vector3d p_cam_export = p_cam_cur;
+            Eigen::Vector3d p_w_for_cov = p_w;
             const int n_f_obs = static_cast<int>(f.feature_per_frame.size());
             if (n_f_obs >= 2) {
               int st_obs_cnt = 0;
@@ -502,16 +655,33 @@ void backendWorkerLoop(VioState *st) {
                   if (p_cam_locked.allFinite() && p_cam_locked.z() >= 0.08 && p_cam_locked.z() <= 8.0) {
                     qtier = 2;
                     p_cam_export = p_cam_locked;
+                    p_w_for_cov = it_sl->second.p_w_locked;
                   }
                 }
               }
             }
-            fid_to_p3d[f.feature_id] = LoopAnchor3d{p_cam_export.cast<float>(), qtier};
+            std::array<float, 6> cov_cam6 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            Eigen::Matrix3d Sw_raw;
+            double sig_max_tmp = 0.02;
+            if (computeLiveLandmarkCov3dRaw(f, p_w_for_cov, Sw_raw, sig_max_tmp)) {
+              const Eigen::Matrix3d Sc = R_WC_cur.transpose() * Sw_raw * R_WC_cur;
+              if (Sc.allFinite() && Sc(0, 0) > 0.0 && Sc(1, 1) > 0.0 && Sc(2, 2) > 0.0) {
+                cov_cam6 = {
+                    static_cast<float>(Sc(0, 0)),
+                    static_cast<float>(0.5 * (Sc(0, 1) + Sc(1, 0))),
+                    static_cast<float>(0.5 * (Sc(0, 2) + Sc(2, 0))),
+                    static_cast<float>(Sc(1, 1)),
+                    static_cast<float>(0.5 * (Sc(1, 2) + Sc(2, 1))),
+                    static_cast<float>(Sc(2, 2)),
+                };
+              }
+            }
+            fid_to_p3d[f.feature_id] = LoopAnchor3d{p_cam_export.cast<float>(), qtier, cov_cam6};
           }
 
           // Enrich freshly born stereo features (e.g., on kf 0..2 before 3-frame parallax)
           // using closed-form cam0-cam1 triangulation (quality = 1; multi-view calibration
-          // export still strictly requires quality == 2).
+          // export still strictly requires quality == 2) + exact 2-view stereo cam0 covariance.
           if (st->stereo_active && job.stereo_obs > 0) {
             const Eigen::Matrix3d R_IC1_cur = st->est->ric[1];
             const Eigen::Vector3d t_IC1_cur = st->est->tic[1];
@@ -537,12 +707,40 @@ void backendWorkerLoop(VioState *st) {
                   if (uu < 1e-10) continue;
                   const double z0 = -u.dot(t_c1_c0.cross(r1)) / uu;
                   if (!std::isfinite(z0) || z0 < 0.10 || z0 > 0.85) continue;
+                  const Eigen::Vector3d p_c0 = z0 * r0;
                   const Eigen::Vector3d p_c1 = z0 * a + t_c1_c0;
                   if (!p_c1.allFinite() || p_c1.z() <= 0.08) continue;
                   const double e1_px = std::hypot(p_c1.x() / p_c1.z() - r1.x(),
                                                   p_c1.y() / p_c1.z() - r1.y()) * cam0_focal_px;
                   if (std::isfinite(e1_px) && e1_px <= 1.8) {
-                    fid_to_p3d[pkv.first] = LoopAnchor3d{(z0 * r0).cast<float>(), 1};
+                    std::array<float, 6> st_cov6 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    const double iz0 = 1.0 / p_c0.z();
+                    const double iz1 = 1.0 / p_c1.z();
+                    Eigen::Matrix<double, 2, 3> J0, J1;
+                    J0 << cam0_focal_px * iz0, 0.0, -cam0_focal_px * p_c0.x() * iz0 * iz0,
+                          0.0, cam0_focal_px * iz0, -cam0_focal_px * p_c0.y() * iz0 * iz0;
+                    J1 << cam1_focal_px_shared * iz1, 0.0, -cam1_focal_px_shared * p_c1.x() * iz1 * iz1,
+                          0.0, cam1_focal_px_shared * iz1, -cam1_focal_px_shared * p_c1.y() * iz1 * iz1;
+                    const Eigen::Matrix<double, 2, 3> J1_c0 = J1 * R_c1_c0;
+                    const Eigen::Matrix3d Hc =
+                        (1.0 / 1.5) * (J0.transpose() * J0) + (1.0 / 2.5) * (J1_c0.transpose() * J1_c0);
+                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es(0.5 * (Hc + Hc.transpose()));
+                    if (es.info() == Eigen::Success && es.eigenvalues().allFinite() && es.eigenvalues()[0] > 1.0) {
+                      const Eigen::Matrix3d Sc = es.eigenvectors() *
+                          Eigen::Vector3d(1.0 / es.eigenvalues()[0], 1.0 / es.eigenvalues()[1], 1.0 / es.eigenvalues()[2]).asDiagonal() *
+                          es.eigenvectors().transpose();
+                      if (Sc.allFinite() && Sc(0, 0) > 0.0 && Sc(1, 1) > 0.0 && Sc(2, 2) > 0.0) {
+                        st_cov6 = {
+                            static_cast<float>(Sc(0, 0)),
+                            static_cast<float>(0.5 * (Sc(0, 1) + Sc(1, 0))),
+                            static_cast<float>(0.5 * (Sc(0, 2) + Sc(2, 0))),
+                            static_cast<float>(Sc(1, 1)),
+                            static_cast<float>(0.5 * (Sc(1, 2) + Sc(2, 1))),
+                            static_cast<float>(Sc(2, 2)),
+                        };
+                      }
+                    }
+                    fid_to_p3d[pkv.first] = LoopAnchor3d{p_c0.cast<float>(), 1, st_cov6};
                   }
                 }
               }
@@ -575,6 +773,7 @@ void backendWorkerLoop(VioState *st) {
           kf.in_roi.reserve((size_t)supervins::LOOP_MAX_KF_KP);
           kf.has_3d.reserve((size_t)supervins::LOOP_MAX_KF_KP);
           kf.p3d_cam.reserve((size_t)supervins::LOOP_MAX_KF_KP);
+          kf.p3d_cov_cam.reserve((size_t)supervins::LOOP_MAX_KF_KP);
 
           const size_t nt = std::min({job.t_ids.size(), job.t_kp.size(), job.t_desc.size()});
           std::vector<int> kf_tracked_fids;
@@ -612,6 +811,7 @@ void backendWorkerLoop(VioState *st) {
             kf.in_roi.push_back(in_r_flag);
             kf.has_3d.push_back(it3->second.quality);
             kf.p3d_cam.push_back(it3->second.p_cam);
+            kf.p3d_cov_cam.push_back(it3->second.cov_cam6);
             kf_tracked_fids.push_back(job.t_ids[i]);
             kf.n_kp++;
             kf.n_3d++;
@@ -664,6 +864,7 @@ void backendWorkerLoop(VioState *st) {
             kf.in_roi.push_back(raw_in_r);
             kf.has_3d.push_back(0u);
             kf.p3d_cam.push_back(Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+            kf.p3d_cov_cam.push_back({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
             kf.n_kp++;
           }
           kf.cam0_fx_sc = static_cast<float>(job.cam0_fx_sc);
@@ -837,8 +1038,8 @@ void backendWorkerLoop(VioState *st) {
         } else if (st->stereo_active) {
           if (job.st_has_epi_med) {
             std::snprintf(st_detail, sizeof(st_detail),
-                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d epiMed=%+.1fpx fx=%.3f dc=%+.1f,%+.1f%s)",
-                          job.st_fov, job.st_vel, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
+                          "(fov=%d vel=%d cov=%d fb=%d epi=%d/%.1f dep=%d epiMed=%+.1fpx fx=%.3f dc=%+.1f,%+.1f%s)",
+                          job.st_fov, job.st_vel, job.st_cov, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
                           job.st_epi_med,
                           log_c0_corr ? job.cam0_fx_sc : job.st_cam1_fx_sc,
                           log_c0_corr ? job.cam0_dcx : job.st_cam1_dcx,
@@ -846,8 +1047,8 @@ void backendWorkerLoop(VioState *st) {
                           log_c0_corr ? " c0K(D)" : "");
           } else if (job.st_has_raw_d) {
             std::snprintf(st_detail, sizeof(st_detail),
-                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d rawD=%+.1f,%+.1fpx fx=%.3f dc=%+.1f,%+.1f%s)",
-                          job.st_fov, job.st_vel, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
+                          "(fov=%d vel=%d cov=%d fb=%d epi=%d/%.1f dep=%d rawD=%+.1f,%+.1fpx fx=%.3f dc=%+.1f,%+.1f%s)",
+                          job.st_fov, job.st_vel, job.st_cov, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
                           job.st_raw_dx_med, job.st_raw_dy_med,
                           log_c0_corr ? job.cam0_fx_sc : job.st_cam1_fx_sc,
                           log_c0_corr ? job.cam0_dcx : job.st_cam1_dcx,
@@ -855,8 +1056,8 @@ void backendWorkerLoop(VioState *st) {
                           log_c0_corr ? " c0K(D)" : "");
           } else {
             std::snprintf(st_detail, sizeof(st_detail),
-                          "(fov=%d vel=%d fb=%d epi=%d/%.1f dep=%d fx=%.3f dc=%+.1f,%+.1f%s)",
-                          job.st_fov, job.st_vel, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
+                          "(fov=%d vel=%d cov=%d fb=%d epi=%d/%.1f dep=%d fx=%.3f dc=%+.1f,%+.1f%s)",
+                          job.st_fov, job.st_vel, job.st_cov, job.st_fb, job.st_epi, job.st_epi_gate, job.st_dep,
                           log_c0_corr ? job.cam0_fx_sc : job.st_cam1_fx_sc,
                           log_c0_corr ? job.cam0_dcx : job.st_cam1_dcx,
                           log_c0_corr ? job.cam0_dcy : job.st_cam1_dcy,

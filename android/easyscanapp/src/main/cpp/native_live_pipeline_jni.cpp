@@ -2,6 +2,7 @@
 #include <jni.h>
 
 #include "vk_compute_hub.h"
+#include "flight_log.h"
 
 #include <algorithm>
 #include <climits>
@@ -48,6 +49,48 @@ constexpr int MODE_AUTO = 2;
 constexpr uint8_t GATE_UNCONFIRMED = 0;
 constexpr uint8_t GATE_CONFIRMED = 1;
 constexpr uint8_t GATE_OUT_OF_FOV = 2;
+constexpr uint8_t GATE_INVALID_DEPTH = 3;
+
+constexpr double UW_GATE_MAX_VALID_DEPTH_MM = 1150.0;
+
+// Temporal sBias EMA state (V9) — 48 bytes, zero allocations, resets on plane/res change or >2.5s stale.
+struct TemporalUwBiasEma {
+  bool valid = false;
+  double bias = 0.0;
+  double invZ = 3.0;
+  int lockFrames = 0;
+  int missFrames = 0;
+  int jumpStreak = 0;
+  double jumpBias = 0.0;
+  int prevUwW = 0;
+  bool hasPrevPlane = false;
+  double prevNx = 0.0, prevNy = 0.0, prevNz = 0.0, prevDMm = 0.0;
+
+  void reset() {
+    valid = false;
+    bias = 0.0;
+    invZ = 3.0;
+    lockFrames = 0;
+    missFrames = 0;
+    jumpStreak = 0;
+    jumpBias = 0.0;
+  }
+
+  void checkContext(int uwW, double nx, double ny, double nz, double dMm) {
+    if (hasPrevPlane) {
+      const double dotN = nx * prevNx + ny * prevNy + nz * prevNz;
+      if (uwW != prevUwW || dotN < 0.9999 || std::fabs(dMm - prevDMm) > 1.0) {
+        reset();
+      }
+    }
+    prevUwW = uwW;
+    prevNx = nx;
+    prevNy = ny;
+    prevNz = nz;
+    prevDMm = dMm;
+    hasPrevPlane = true;
+  }
+};
 
 constexpr int MIN_GATE_PASS_POINTS = 8;
 constexpr int MIN_UW_GATE_SCORE = 14;
@@ -1136,6 +1179,50 @@ inline bool isNearKeptPoint(
   return false;
 }
 
+inline int findNearestUnusedKeptPoint(
+    const float *kx, const float *ky, const uint8_t *used, int kCount,
+    float x, float y, float dist2, int hintIdx) {
+  if (kCount <= 0 || !std::isfinite(x) || !std::isfinite(y)) return -1;
+  const int center = std::max(0, std::min(kCount - 1, hintIdx));
+  const int lo = std::max(0, center - 32);
+  const int hi = std::min(kCount - 1, center + 32);
+  int bestIdx = -1;
+  float bestD2 = dist2;
+  for (int j = lo; j <= hi; ++j) {
+    if (used[j]) continue;
+    const float dx = x - kx[j];
+    const float dy = y - ky[j];
+    const float d2 = dx * dx + dy * dy;
+    if (d2 <= bestD2) {
+      bestD2 = d2;
+      bestIdx = j;
+      if (d2 <= 0.25f) return j;
+    }
+  }
+  if (bestIdx >= 0) return bestIdx;
+  for (int j = 0; j < lo; ++j) {
+    if (used[j]) continue;
+    const float dx = x - kx[j];
+    const float dy = y - ky[j];
+    const float d2 = dx * dx + dy * dy;
+    if (d2 <= bestD2) {
+      bestD2 = d2;
+      bestIdx = j;
+    }
+  }
+  for (int j = hi + 1; j < kCount; ++j) {
+    if (used[j]) continue;
+    const float dx = x - kx[j];
+    const float dy = y - ky[j];
+    const float d2 = dx * dx + dy * dy;
+    if (d2 <= bestD2) {
+      bestD2 = d2;
+      bestIdx = j;
+    }
+  }
+  return bestIdx;
+}
+
 // Exact in-place FrameResult.data layer compactor matching LaserStripeFilter.compactLaserLayers.
 inline int compactLaserLayersInBuffer(
     std::vector<float> &data,
@@ -1219,7 +1306,9 @@ inline int compactLaserLayersInBuffer(
       data[write++] = static_cast<float>(stride);
       write++;
       int kept = 0;
-      if (count == rawCount) {
+      if (keptRawCount <= 0) {
+        // All raw points were rejected — drop all LASER_CAM points unconditionally.
+      } else if (count == rawCount) {
         for (int i = 0; i < count; ++i) {
           if (!keep[i]) continue;
           const int off = srcBase + i * 3;
@@ -1240,6 +1329,9 @@ inline int compactLaserLayersInBuffer(
         const bool hasDist = (std::fabs(k1) >= 1e-8 || std::fabs(k2) >= 1e-8 ||
                               std::fabs(p1) >= 1e-8 || std::fabs(p2) >= 1e-8 ||
                               std::fabs(k3) >= 1e-8);
+        thread_local std::vector<uint8_t> usedRaw;
+        usedRaw.assign(static_cast<size_t>(keptRawCount), 0u);
+        int hintCam = 0;
         for (int i = 0; i < count; ++i) {
           const int off = srcBase + i * 3;
           const float x = data[off];
@@ -1257,14 +1349,20 @@ inline int compactLaserLayersInBuffer(
           }
           const float px = static_cast<float>(static_cast<double>(fx) * xd + static_cast<double>(cx));
           const float py = static_cast<float>(static_cast<double>(fy) * yd + static_cast<double>(cy));
-          if (isNearKeptPoint(keptX.data(), keptY.data(), keptRawCount, px, py, 16.0f)) {
+          // Strict 1-to-1 nearest unused kept raw match within 2.0 px (dist2 <= 4.0)
+          // so rejected nearby speckles/twins never leak into LASER_CAM (cam <= raw).
+          const int hit = findNearestUnusedKeptPoint(
+              keptX.data(), keptY.data(), usedRaw.data(), keptRawCount, px, py, 4.0f, hintCam);
+          if (hit >= 0) {
+            usedRaw[static_cast<size_t>(hit)] = 1u;
+            hintCam = hit;
             data[write++] = x;
             data[write++] = y;
             data[write++] = lz;
             kept++;
           }
         }
-      } else {
+      } else if (keptRawCount >= rawCount) {
         for (int i = 0; i < count; ++i) {
           const int off = srcBase + i * 3;
           const float x = data[off];
@@ -2146,10 +2244,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     jint wideYLimit, jint wideUvLimit,
     jint wideYStride, jint wideUvStride, jint wideUvPixStride,
     jdouble diodeOffsetMm,
+    jboolean calibratedPlaneHintJ,
     jlongArray estBins42J,
     jdoubleArray estState6J,
     jintArray outCounts11J,
     jdoubleArray outStatsJ) {
+  const bool calibratedPlaneHint = (calibratedPlaneHintJ == JNI_TRUE);
   if (!frameDataJ || !outCounts11J || !outStatsJ || frameLength < H_LEN) {
     return JNI_FALSE;
   }
@@ -2180,6 +2280,48 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     };
     const double sOut = std::isfinite(sBias) ? sBias : 0.0;
     env->SetIntArrayRegion(outCounts11J, 0, 11, counts);
+    env->SetDoubleArrayRegion(outStatsJ, 0, 1, &sOut);
+    return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+  };
+
+  auto writeAppliedPrune = [&](int rawOff, int rawCnt, const uint8_t *keepPtr, int keptCnt,
+                               int confCnt, int inFov, int outFov, int diodeDrop,
+                               bool diodeMis, double sBiasOut) -> jboolean {
+    double cDist[5] = {};
+    const double *cDistPtr = nullptr;
+    if (compactDist5J && env->GetArrayLength(compactDist5J) >= 4) {
+      const jsize dLen = std::min<jsize>(5, env->GetArrayLength(compactDist5J));
+      env->GetDoubleArrayRegion(compactDist5J, 0, dLen, cDist);
+      if (env->ExceptionCheck()) return JNI_FALSE;
+      cDistPtr = cDist;
+    }
+    int newLen = frameLength;
+    const int totDrop = rawCnt - keptCnt;
+    if (totDrop > 0) {
+      newLen = compactLaserLayersInBuffer(
+          data, frameLength, rawOff, rawCnt, keepPtr, keptCnt, cDistPtr);
+      if (newLen <= dataCap) {
+        env->SetFloatArrayRegion(frameDataJ, 0, newLen, data.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+      } else {
+        return JNI_FALSE;
+      }
+    }
+    jint outC[11] = {
+        1,
+        static_cast<jint>(keptCnt),
+        static_cast<jint>(totDrop),
+        static_cast<jint>(rawCnt),
+        static_cast<jint>(confCnt),
+        static_cast<jint>(inFov),
+        static_cast<jint>(outFov),
+        static_cast<jint>(diodeDrop),
+        diodeMis ? 1 : 0,
+        static_cast<jint>(newLen),
+        UW_BYPASS_NONE,
+    };
+    const double sOut = std::isfinite(sBiasOut) ? sBiasOut : 0.0;
+    env->SetIntArrayRegion(outCounts11J, 0, 11, outC);
     env->SetDoubleArrayRegion(outStatsJ, 0, 1, &sOut);
     return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
   };
@@ -2304,25 +2446,26 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   int maxUwRow = -1;
   int inFovCount = 0;
   int outOfFovCount = 0;
+  int invalidDepthCount = 0;
   double tRowScratch[16];
 
   for (int i = 0; i < rawCount; ++i) {
     const double uW = static_cast<double>(data[rawOffset + i * 2]);
     const double vW = static_cast<double>(data[rawOffset + i * 2 + 1]);
     if (!std::isfinite(uW) || !std::isfinite(vW)) {
-      inFovCount++;
+      invalidDepthCount++;
       continue;
     }
     double dxW = 0.0, dyW = 0.0;
     undistortPixel(uW, vW, wideCam, dxW, dyW);
     const double denom = planeNx * dxW + planeNy * dyW + planeNz;
     if (!std::isfinite(denom) || std::fabs(denom) <= 0.025) {
-      inFovCount++;
+      invalidDepthCount++;
       continue;
     }
     const double zMm = planeDMm / denom;
-    if (!std::isfinite(zMm) || zMm < 50.0 || zMm > 1600.0) {
-      inFovCount++;
+    if (!std::isfinite(zMm) || zMm < 50.0 || zMm > UW_GATE_MAX_VALID_DEPTH_MM) {
+      invalidDepthCount++;
       continue;
     }
     const double zM = zMm * 0.001;
@@ -2366,11 +2509,24 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     if (rHi > maxUwRow) maxUwRow = rHi;
   }
 
-  if (inFovCount < MIN_GATE_PASS_POINTS) {
-    return writeBypass(UW_BYPASS_FEW_INFOV, rawCount, 0, inFovCount, outOfFovCount, 0.0);
-  }
-  if (minUwRow > maxUwRow) {
-    return writeBypass(UW_BYPASS_NO_UW_BIAS, rawCount, 0, inFovCount, outOfFovCount, 0.0);
+  thread_local TemporalUwBiasEma biasEma;
+  biasEma.checkContext(static_cast<int>(uwW), planeNx, planeNy, planeNz, planeDMm);
+
+  if (inFovCount < MIN_GATE_PASS_POINTS || minUwRow > maxUwRow) {
+    if (invalidDepthCount > 0) {
+      thread_local std::vector<uint8_t> validKeep;
+      validKeep.resize(static_cast<size_t>(rawCount));
+      int keptValid = 0;
+      for (int i = 0; i < rawCount; ++i) {
+        const uint8_t ok = (rayState[i] != 0u) ? 1u : 0u;
+        validKeep[i] = ok;
+        if (ok) keptValid++;
+      }
+      return writeAppliedPrune(rawOffset, rawCount, validKeep.data(), keptValid,
+                               0, inFovCount, outOfFovCount, 0, false, 0.0);
+    }
+    return writeBypass(inFovCount < MIN_GATE_PASS_POINTS ? UW_BYPASS_FEW_INFOV : UW_BYPASS_NO_UW_BIAS,
+                       rawCount, 0, inFovCount, outOfFovCount, 0.0);
   }
 
   // ---------------- Phase 1: Epipolar 1D Ridge Profile & Prominence Peak Scan ----------------
@@ -2401,7 +2557,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   // Build compact GPU ray descriptors (FP64 epipolar tangent + rolling-shutter projection).
   thread_local std::vector<supervins::VkComputeHub::UwRayJob> gpuJobs;
   thread_local std::vector<supervins::VkComputeHub::UwRayResult> gpuRes;
+  thread_local std::vector<uint8_t> isWidePar;
   gpuJobs.resize(static_cast<size_t>(rawCount));
+  isWidePar.assign(static_cast<size_t>(rawCount), 0u);
+  const double maxSegGap2 = (16.0 * wideScale) * (16.0 * wideScale);
   for (int i = 0; i < rawCount; ++i) {
     if (rayState[i] != 2u) {
       gpuJobs[i] = {};
@@ -2442,9 +2601,23 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       }
     }
 
+    // Segment-bounded Wide tangent walk: stop at Wide gaps (> 16 * wideScale) so endpoint
+    // tangents never smear across disjoint segments.
     bool wideParallelToEpi = false;
-    const int i0 = std::max(0, i - tangentStep);
-    const int i1 = std::min(rawCount - 1, i + tangentStep);
+    int i0 = i;
+    for (int s = 0; s < tangentStep && i0 > 0; ++s) {
+      const double gdx = static_cast<double>(data[rawOffset + i0 * 2] - data[rawOffset + (i0 - 1) * 2]);
+      const double gdy = static_cast<double>(data[rawOffset + i0 * 2 + 1] - data[rawOffset + (i0 - 1) * 2 + 1]);
+      if (gdx * gdx + gdy * gdy > maxSegGap2) break;
+      i0--;
+    }
+    int i1 = i;
+    for (int s = 0; s < tangentStep && i1 + 1 < rawCount; ++s) {
+      const double gdx = static_cast<double>(data[rawOffset + (i1 + 1) * 2] - data[rawOffset + i1 * 2]);
+      const double gdy = static_cast<double>(data[rawOffset + (i1 + 1) * 2 + 1] - data[rawOffset + i1 * 2 + 1]);
+      if (gdx * gdx + gdy * gdy > maxSegGap2) break;
+      i1++;
+    }
     if (i1 > i0) {
       const double wx = static_cast<double>(data[rawOffset + i1 * 2] - data[rawOffset + i0 * 2]);
       const double wy = static_cast<double>(data[rawOffset + i1 * 2 + 1] - data[rawOffset + i0 * 2 + 1]);
@@ -2453,6 +2626,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         wideParallelToEpi = true;
       }
     }
+    isWidePar[i] = wideParallelToEpi ? 1u : 0u;
 
     supervins::VkComputeHub::UwRayJob job;
     job.uMid = static_cast<float>(uMid);
@@ -2464,6 +2638,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   }
 
   bool usedGpuPhase1 = false;
+  int raysWithAnyPeak = 0;
   if (yEnd > yOff && uEnd > uOff && vEnd > vOff) {
     supervins::VkComputeHub::UwPlaneGateConfig gCfg;
     gCfg.uwW = static_cast<int>(uwW);
@@ -2501,6 +2676,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         const auto& r = gpuRes[i];
         const int cnt = clampInt(r.pkCount, 0, MAX_GATE_PEAKS);
         pkCount[i] = cnt;
+        if (rayState[i] == 2u && cnt > 0) raysWithAnyPeak++;
         const int base = i * MAX_GATE_PEAKS;
         for (int k = 0; k < cnt; ++k) {
           pkS[base + k] = static_cast<double>(r.pkS[k]);
@@ -2520,6 +2696,12 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         ANDROID_LOG_ERROR, "NativeLivePipe",
         "GpuUwGate FAILED (raw=%d inFov=%d band=%d..%d mode=%d) — CPU fallback disabled!",
         rawCount, inFovCount, minUwRow, maxUwRow, static_cast<int>(mode));
+    supervins::flightSetStatus("UW_GATE", supervins::SubsysState::BYPASS,
+                               "GpuUwGate FAILED (raw=%d inFov=%d)", rawCount, inFovCount);
+    supervins::flightLogRateLimited(
+        "native_uw_gate", supervins::FlightLevel::FAIL, "UW_GATE", 5000,
+        "GpuUwGate FAILED (raw=%d inFov=%d band=%d..%d mode=%d)",
+        rawCount, inFovCount, minUwRow, maxUwRow, static_cast<int>(mode));
     jint failCounts[11] = {0, rawCount, 0, rawCount, 0, inFovCount, outOfFovCount, 0, 0, 0, 8};
     env->SetIntArrayRegion(outCounts11J, 0, 11, failCounts);
     if (outStatsJ) {
@@ -2528,159 +2710,281 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     }
     return JNI_FALSE;
   }
+  supervins::flightLogRecovered("native_uw_gate", "UW_GATE", "GpuUwGate active (raw=%d inFov=%d)", rawCount, inFovCount);
 
-  // ---------------- Phase 2: Bias Estimation, Continuity DP & Multi-Return Gating ----------------
+  // ---------------- Phase 2: Bias Estimation (Stage-1A Anti-Hijack + V9 Temporal EMA) ----------------
   const double biasCap = 5.5 * uwScale;
+  const double calibTightCap = 2.2 * uwScale;
   const double tightCap = 1.8 * uwScale;
-  thread_local std::vector<double> nearBuf, nearInvZBuf;
-  nearBuf.resize(static_cast<size_t>(rawCount));
-  nearInvZBuf.resize(static_cast<size_t>(rawCount));
-  int nearN = 0;
-  for (int i = 0; i < rawCount; ++i) {
-    if (rayState[i] == 2u && pkCount[i] > 0 && !pkPar[i * MAX_GATE_PEAKS]) {
-      const double s0 = pkS[i * MAX_GATE_PEAKS];
-      if (std::fabs(s0) <= biasCap) {
-        nearBuf[nearN] = s0;
-        nearInvZBuf[nearN] = 1.0 / std::max(0.05, rayZM[i]);
-        nearN++;
-      }
-    }
-  }
-  if (nearN < 8) {
-    nearN = 0;
-    for (int i = 0; i < rawCount; ++i) {
-      if (rayState[i] == 2u && pkCount[i] > 0) {
-        const double s0 = pkS[i * MAX_GATE_PEAKS];
-        if (std::fabs(s0) <= biasCap) {
-          nearBuf[nearN] = s0;
-          nearInvZBuf[nearN] = 1.0 / std::max(0.05, rayZM[i]);
-          nearN++;
-        }
-      }
-    }
-  }
+  const bool uwLooksBlind = (raysWithAnyPeak < std::max(MIN_GATE_PASS_POINTS, inFovCount / 6));
 
-  auto expectedBiasAtRay = [&](double baseBias, double invZRef, int idx) -> double {
+  auto expectedBiasAtRay = [&](double baseBias, double invZRefVal, int idx) -> double {
     if (!std::isfinite(baseBias)) return baseBias;
-    if (invZRef <= 0.1 || rayState[idx] != 2u) {
+    if (invZRefVal <= 0.1 || rayState[idx] != 2u) {
       return baseBias;
     }
     const double invZ = 1.0 / std::max(0.05, rayZM[idx]);
-    const double scale = std::clamp(invZ / invZRef, 0.55, 1.85);
+    const double scale = std::clamp(invZ / invZRefVal, 0.55, 1.85);
     return baseBias * scale;
   };
 
-  double sBias = std::numeric_limits<double>::quiet_NaN();
-  double invZRef = 0.0;
-  int tier1Conf = 0;
-  if (nearN >= 8) {
-    thread_local std::vector<double> sortScratch, invZTight;
-    sortScratch.assign(nearBuf.begin(), nearBuf.begin() + nearN);
-    std::sort(sortScratch.begin(), sortScratch.end());
-    const double m0 = sortScratch[nearN / 2];
-    int tightN = 0;
-    invZTight.resize(static_cast<size_t>(nearN));
-    for (int k = 0; k < nearN; ++k) {
-      if (std::fabs(nearBuf[k] - m0) <= tightCap) {
-        sortScratch[tightN] = nearBuf[k];
-        invZTight[tightN] = nearInvZBuf[k];
-        tightN++;
+  thread_local std::vector<std::pair<double, double>> modeSorted;
+  thread_local std::vector<double> modeInvZT;
+  auto findModeCluster = [&](const std::vector<std::pair<double, double>> &pairs,
+                             double winHalf, bool preferNearCenter, double centerRef,
+                             double &outBias, double &outInvZ, int &outCnt) {
+    outCnt = 0;
+    const int n = static_cast<int>(pairs.size());
+    if (n <= 0) return;
+    modeSorted = pairs;
+    std::sort(modeSorted.begin(), modeSorted.end(),
+              [](const std::pair<double, double> &a, const std::pair<double, double> &b) {
+                return a.first < b.first;
+              });
+    int bestL = 0, bestR = 0;
+    double bestScore = -1.0;
+    int l = 0;
+    for (int r = 0; r < n; ++r) {
+      while (l < r && modeSorted[r].first - modeSorted[l].first > 2.0 * winHalf) l++;
+      const int cnt = r - l + 1;
+      const double midS = modeSorted[(l + r) >> 1].first;
+      const double zw = preferNearCenter
+          ? (1.0 / (1.0 + 0.15 * std::fabs(midS - centerRef) / uwScale))
+          : 1.0;
+      const double sc = static_cast<double>(cnt) * zw;
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestL = l;
+        bestR = r;
       }
     }
-    if (tightN >= 6) {
-      std::sort(sortScratch.begin(), sortScratch.begin() + tightN);
-      std::sort(invZTight.begin(), invZTight.begin() + tightN);
-      sBias = sortScratch[tightN / 2];
-      invZRef = invZTight[tightN / 2];
-    } else {
-      sBias = m0;
-      std::sort(nearInvZBuf.begin(), nearInvZBuf.begin() + nearN);
-      invZRef = nearInvZBuf[nearN / 2];
+    outCnt = bestR - bestL + 1;
+    outBias = modeSorted[(bestL + bestR) >> 1].first;
+    modeInvZT.resize(static_cast<size_t>(outCnt));
+    for (int k = 0; k < outCnt; ++k) {
+      modeInvZT[k] = modeSorted[bestL + k].second;
     }
-    for (int i = 0; i < rawCount; ++i) {
-      if (rayState[i] == 1u) continue;
-      const int cnt = pkCount[i];
-      if (cnt <= 0) continue;
-      const double sExp = expectedBiasAtRay(sBias, invZRef, i);
-      const int base = i * MAX_GATE_PEAKS;
-      int bestK = 0;
-      double bestD = std::fabs(pkS[base] - sExp);
-      for (int k = 1; k < cnt; ++k) {
-        const double d = std::fabs(pkS[base + k] - sExp);
-        if (d < bestD) {
-          bestD = d;
-          bestK = k;
+    std::sort(modeInvZT.begin(), modeInvZT.end());
+    outInvZ = modeInvZT[outCnt / 2];
+  };
+
+  auto runBiasSearch = [&](bool lockCalib) -> std::pair<double, double> {
+    double bOut = std::numeric_limits<double>::quiet_NaN();
+    double izOut = 0.0;
+    bool lockedStage1A = false;
+
+    if (lockCalib) {
+      // Stage 1A: On a calibrated/locked plane, search ONLY |s| <= 2.2 * uwScale across non-parallel
+      // rays first so 200+ off-plane reflections at s=+3..12 px can never outvote a real 30-pt object.
+      thread_local std::vector<std::pair<double, double>> stage1A;
+      stage1A.clear();
+      for (int i = 0; i < rawCount; ++i) {
+        if (rayState[i] != 2u || pkCount[i] <= 0 || isWidePar[i]) continue;
+        const int base = i * MAX_GATE_PEAKS;
+        for (int k = 0; k < pkCount[i]; ++k) {
+          if (!pkPar[base + k] && std::fabs(pkS[base + k]) <= calibTightCap) {
+            stage1A.emplace_back(pkS[base + k], 1.0 / std::max(0.05, rayZM[i]));
+            break;
+          }
         }
       }
-      if (pkPar[base + bestK] || bestD <= ptTolPx) tier1Conf++;
+      if (static_cast<int>(stage1A.size()) >= 12) {
+        double bA = 0.0, izA = 0.0;
+        int cntA = 0;
+        findModeCluster(stage1A, tightCap, true, 0.0, bA, izA, cntA);
+        if (cntA >= 12) {
+          bOut = bA;
+          izOut = izA;
+          lockedStage1A = true;
+        }
+      }
+    }
+
+    if (!lockedStage1A) {
+      thread_local std::vector<std::pair<double, double>> nearPairs;
+      nearPairs.clear();
+      for (int i = 0; i < rawCount; ++i) {
+        if (rayState[i] == 2u && pkCount[i] > 0 && !pkPar[i * MAX_GATE_PEAKS] && !isWidePar[i]) {
+          const double s0 = pkS[i * MAX_GATE_PEAKS];
+          if (std::fabs(s0) <= biasCap) {
+            nearPairs.emplace_back(s0, 1.0 / std::max(0.05, rayZM[i]));
+          }
+        }
+      }
+      if (static_cast<int>(nearPairs.size()) < 8) {
+        nearPairs.clear();
+        for (int i = 0; i < rawCount; ++i) {
+          if (rayState[i] == 2u && pkCount[i] > 0) {
+            const double s0 = pkS[i * MAX_GATE_PEAKS];
+            if (std::fabs(s0) <= biasCap) {
+              nearPairs.emplace_back(s0, 1.0 / std::max(0.05, rayZM[i]));
+            }
+          }
+        }
+      }
+      if (static_cast<int>(nearPairs.size()) >= 8) {
+        int cntB = 0;
+        findModeCluster(nearPairs, tightCap, lockCalib, 0.0, bOut, izOut, cntB);
+        if (lockCalib && std::fabs(bOut) > 2.8 * uwScale && cntB * 2 < inFovCount) {
+          bOut = std::numeric_limits<double>::quiet_NaN();
+        }
+      }
+    }
+
+    int t1Conf = 0;
+    int t1NonParConf = 0;
+    if (std::isfinite(bOut)) {
+      for (int i = 0; i < rawCount; ++i) {
+        if (rayState[i] != 2u || pkCount[i] <= 0) continue;
+        const double sExp = expectedBiasAtRay(bOut, izOut, i);
+        const int base = i * MAX_GATE_PEAKS;
+        int bestK = 0;
+        double bestD = std::fabs(pkS[base] - sExp);
+        for (int k = 1; k < pkCount[i]; ++k) {
+          const double d = std::fabs(pkS[base + k] - sExp);
+          if (d < bestD) {
+            bestD = d;
+            bestK = k;
+          }
+        }
+        if (pkPar[base + bestK] || bestD <= ptTolPx) {
+          t1Conf++;
+          if (!pkPar[base + bestK] && !isWidePar[i]) t1NonParConf++;
+        }
+      }
+    }
+
+    // Tier-2 +-15 px mount-shift recovery ONLY on unlocked-Z stereo planes without a solid near-zero core.
+    bool allowTier2 = !std::isfinite(bOut) || (t1Conf * 4 < inFovCount);
+    if (lockedStage1A || lockCalib) {
+      allowTier2 = false;
+    } else if (std::isfinite(bOut) && std::fabs(bOut) <= 2.5 * uwScale && t1NonParConf >= 24) {
+      allowTier2 = false;
+    }
+
+    if (allowTier2) {
+      const double mountShiftCap = 15.0 * uwScale;
+      const int minClusterPts = std::max(24, (inFovCount * 45 + 99) / 100);
+      if (inFovCount >= minClusterPts) {
+        thread_local std::vector<std::pair<double, int>> allPeaks;
+        thread_local std::vector<int> ptFreq;
+        thread_local std::vector<double> clusterInvZ;
+        allPeaks.clear();
+        for (int i = 0; i < rawCount; ++i) {
+          if (rayState[i] != 2u) continue;
+          const int cnt = pkCount[i];
+          const int base = i * MAX_GATE_PEAKS;
+          for (int k = 0; k < cnt; ++k) {
+            if (!pkPar[base + k]) {
+              const double sv = pkS[base + k];
+              if (std::fabs(sv) <= mountShiftCap) {
+                allPeaks.emplace_back(sv, i);
+              }
+            }
+          }
+        }
+        const int allN = static_cast<int>(allPeaks.size());
+        if (allN >= minClusterPts) {
+          std::stable_sort(allPeaks.begin(), allPeaks.end(),
+                           [](const std::pair<double, int> &a, const std::pair<double, int> &b) {
+                             return a.first < b.first;
+                           });
+          ptFreq.assign(static_cast<size_t>(rawCount), 0);
+          const double winWidth = 2.0 * tightCap;
+          int uniquePts = 0, l = 0, bestUnique = 0, bestL = 0, bestR = -1;
+          for (int r = 0; r < allN; ++r) {
+            const int pr = allPeaks[r].second;
+            if (ptFreq[pr]++ == 0) uniquePts++;
+            while (l < r && allPeaks[r].first - allPeaks[l].first > winWidth) {
+              const int pl = allPeaks[l++].second;
+              if (--ptFreq[pl] == 0) uniquePts--;
+            }
+            if (uniquePts > bestUnique) {
+              bestUnique = uniquePts;
+              bestL = l;
+              bestR = r;
+            }
+          }
+          if (bestUnique >= minClusterPts && bestR >= bestL) {
+            bOut = allPeaks[(bestL + bestR) >> 1].first;
+            clusterInvZ.clear();
+            for (int k = bestL; k <= bestR; ++k) {
+              const int idx = allPeaks[k].second;
+              if (rayState[idx] == 2u) {
+                clusterInvZ.push_back(1.0 / std::max(0.05, rayZM[idx]));
+              }
+            }
+            if (!clusterInvZ.empty()) {
+              std::sort(clusterInvZ.begin(), clusterInvZ.end());
+              izOut = clusterInvZ[clusterInvZ.size() / 2];
+            }
+          }
+        }
+      }
+    }
+    return {bOut, izOut};
+  };
+
+  auto biasPair = runBiasSearch(calibratedPlaneHint);
+  double sBias = biasPair.first;
+  double invZRef = biasPair.second;
+
+  // V9 Temporal sBias EMA Anti-Hijack (primarily protects unlocked-Z auto-planes against mirror/pure-refl bursts
+  // while immediately allowing genuine sudden plane shifts with overwhelming clean support).
+  bool effectiveCalibLock = calibratedPlaneHint;
+  if (!calibratedPlaneHint && biasEma.valid && biasEma.lockFrames >= 2 && std::isfinite(sBias)) {
+    const double jump = std::fabs(sBias - biasEma.bias);
+    if (jump > 2.2 * uwScale) {
+      int candConf = 0;
+      for (int i = 0; i < rawCount; ++i) {
+        if (rayState[i] != 2u || pkCount[i] <= 0) continue;
+        const double sExp = expectedBiasAtRay(sBias, invZRef, i);
+        const int base = i * MAX_GATE_PEAKS;
+        double bestD = std::fabs(pkS[base] - sExp);
+        bool bestPar = (pkPar[base] != 0u);
+        for (int k = 1; k < pkCount[i]; ++k) {
+          const double d = std::fabs(pkS[base + k] - sExp);
+          if (d < bestD) { bestD = d; bestPar = (pkPar[base + k] != 0u); }
+        }
+        if (bestPar || bestD <= ptTolPx) candConf++;
+      }
+      const bool consistent = (biasEma.jumpStreak > 0 && std::fabs(sBias - biasEma.jumpBias) <= 1.8 * uwScale);
+      const bool strongReal = (candConf >= 45 && candConf * 100 >= std::max(1, rawCount) * 45);
+      const bool overwhelming = (candConf >= 60 && candConf * 100 >= std::max(1, rawCount) * 60);
+      if (overwhelming || (consistent && strongReal)) {
+        // Genuine unlocked-Z plane shift: adopt new bias and re-anchor EMA.
+        biasEma.bias = sBias;
+        biasEma.invZ = invZRef;
+        biasEma.lockFrames = 2;
+        biasEma.jumpStreak = 0;
+      } else {
+        // Reflection hijack suspected: refuse jump and lock back around EMA / calibrated zero.
+        biasEma.jumpStreak = consistent ? (biasEma.jumpStreak + 1) : 1;
+        biasEma.jumpBias = sBias;
+        effectiveCalibLock = true;
+        auto lockedPair = runBiasSearch(true);
+        if (std::isfinite(lockedPair.first) && std::fabs(lockedPair.first - biasEma.bias) <= 2.2 * uwScale) {
+          sBias = lockedPair.first;
+          invZRef = lockedPair.second;
+        } else {
+          sBias = biasEma.bias;
+          invZRef = biasEma.invZ;
+        }
+      }
+    } else {
+      biasEma.jumpStreak = 0;
     }
   }
 
-  if (!std::isfinite(sBias) || tier1Conf * 4 < inFovCount) {
-    const double mountShiftCap = 15.0 * uwScale;
-    const int minClusterPts = std::max(24, (inFovCount * 45 + 99) / 100);
-    if (inFovCount >= minClusterPts) {
-      thread_local std::vector<std::pair<double, int>> allPeaks;
-      thread_local std::vector<int> ptFreq;
-      thread_local std::vector<double> clusterInvZ;
-      allPeaks.clear();
-      for (int i = 0; i < rawCount; ++i) {
-        if (rayState[i] == 1u) continue;
-        const int cnt = pkCount[i];
-        const int base = i * MAX_GATE_PEAKS;
-        for (int k = 0; k < cnt; ++k) {
-          if (!pkPar[base + k]) {
-            const double sv = pkS[base + k];
-            if (std::fabs(sv) <= mountShiftCap) {
-              allPeaks.emplace_back(sv, i);
-            }
-          }
-        }
-      }
-      const int allN = static_cast<int>(allPeaks.size());
-      if (allN >= minClusterPts) {
-        std::stable_sort(allPeaks.begin(), allPeaks.end(),
-                         [](const std::pair<double, int> &a, const std::pair<double, int> &b) {
-                           return a.first < b.first;
-                         });
-        ptFreq.assign(static_cast<size_t>(rawCount), 0);
-        const double winWidth = 2.0 * tightCap;
-        int uniquePts = 0;
-        int l = 0;
-        int bestUnique = 0;
-        int bestL = 0;
-        int bestR = -1;
-        for (int r = 0; r < allN; ++r) {
-          const int pr = allPeaks[r].second;
-          if (ptFreq[pr]++ == 0) uniquePts++;
-          while (l < r && allPeaks[r].first - allPeaks[l].first > winWidth) {
-            const int pl = allPeaks[l++].second;
-            if (--ptFreq[pl] == 0) uniquePts--;
-          }
-          if (uniquePts > bestUnique) {
-            bestUnique = uniquePts;
-            bestL = l;
-            bestR = r;
-          }
-        }
-        if (bestUnique >= minClusterPts && bestR >= bestL) {
-          sBias = allPeaks[(bestL + bestR) >> 1].first;
-          clusterInvZ.clear();
-          for (int k = bestL; k <= bestR; ++k) {
-            const int idx = allPeaks[k].second;
-            if (rayState[idx] == 2u) {
-              clusterInvZ.push_back(1.0 / std::max(0.05, rayZM[idx]));
-            }
-          }
-          if (!clusterInvZ.empty()) {
-            std::sort(clusterInvZ.begin(), clusterInvZ.end());
-            invZRef = clusterInvZ[clusterInvZ.size() / 2];
-          }
-        }
-      }
-    }
-  }
   if (!std::isfinite(sBias)) {
+    if (!uwLooksBlind) {
+      biasEma.missFrames++;
+      if (biasEma.missFrames > 150) biasEma.reset();
+      thread_local std::vector<uint8_t> zeroKeep;
+      zeroKeep.assign(static_cast<size_t>(rawCount), 0u);
+      return writeAppliedPrune(rawOffset, rawCount, zeroKeep.data(), 0,
+                               0, inFovCount, outOfFovCount, 0, false, 0.0);
+    }
     return writeBypass(UW_BYPASS_NO_UW_BIAS, rawCount, 0, inFovCount, outOfFovCount, 0.0);
   }
 
@@ -2697,8 +3001,14 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
   chosenSc.assign(static_cast<size_t>(rawCount), 0);
   uwErrNorm.assign(static_cast<size_t>(rawCount), std::numeric_limits<double>::quiet_NaN());
   int confirmedCount = 0;
+  int nonParConfirmedCount = 0;
 
   for (int i = 0; i < rawCount; ++i) {
+    if (rayState[i] == 0u) {
+      status[i] = GATE_INVALID_DEPTH;
+      uwErrNorm[i] = 8.0;
+      continue;
+    }
     if (rayState[i] == 1u) {
       status[i] = GATE_OUT_OF_FOV;
       continue;
@@ -2736,63 +3046,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       if (std::fabs(resid) <= ptTolPx) {
         status[i] = GATE_CONFIRMED;
         confirmedCount++;
-      }
-    }
-  }
-
-  // Frame-level safety fuse (< 20% confirmed on covered UW).
-  if (confirmedCount < MIN_GATE_PASS_POINTS || (inFovCount >= 40 && confirmedCount * 5 < inFovCount)) {
-    return writeBypass(UW_BYPASS_LOW_OK, rawCount, confirmedCount, inFovCount, outOfFovCount, sBias);
-  }
-
-  // Bridge-gate parallel-to-epipolar runs.
-  const double parGap2 = (16.0 * wideScale) * (16.0 * wideScale);
-  const double anchorR2 = (14.0 * wideScale) * (14.0 * wideScale);
-  {
-    int pi = 0;
-    while (pi < rawCount) {
-      if (!isParLedge[pi]) {
-        pi++;
-        continue;
-      }
-      const int r0 = pi;
-      while (pi < rawCount && isParLedge[pi]) {
-        if (pi > r0) {
-          const double dx = static_cast<double>(data[rawOffset + pi * 2] - data[rawOffset + (pi - 1) * 2]);
-          const double dy = static_cast<double>(data[rawOffset + pi * 2 + 1] - data[rawOffset + (pi - 1) * 2 + 1]);
-          if (dx * dx + dy * dy > parGap2) break;
-        }
-        pi++;
-      }
-      const int r1 = pi;
-      if (r1 - r0 >= 4) {
-        const double sx = static_cast<double>(data[rawOffset + r0 * 2]);
-        const double sy = static_cast<double>(data[rawOffset + r0 * 2 + 1]);
-        const double ex = static_cast<double>(data[rawOffset + (r1 - 1) * 2]);
-        const double ey = static_cast<double>(data[rawOffset + (r1 - 1) * 2 + 1]);
-        bool connStart = false;
-        bool connEnd = false;
-        for (int k = 0; k < rawCount; ++k) {
-          if (isParLedge[k] || status[k] != GATE_CONFIRMED) continue;
-          const double kx = static_cast<double>(data[rawOffset + k * 2]);
-          const double ky = static_cast<double>(data[rawOffset + k * 2 + 1]);
-          if (!connStart) {
-            const double d2 = (kx - sx) * (kx - sx) + (ky - sy) * (ky - sy);
-            if (d2 <= anchorR2) connStart = true;
-          }
-          if (!connEnd) {
-            const double d2 = (kx - ex) * (kx - ex) + (ky - ey) * (ky - ey);
-            if (d2 <= anchorR2) connEnd = true;
-          }
-          if (connStart && connEnd) break;
-        }
-        if (!(connStart && connEnd)) {
-          for (int k = r0; k < r1; ++k) {
-            if (status[k] == GATE_CONFIRMED) confirmedCount--;
-            status[k] = GATE_UNCONFIRMED;
-            uwErrNorm[k] = 4.0;
-          }
-        }
+        if (!isWidePar[i]) nonParConfirmedCount++;
       }
     }
   }
@@ -2806,10 +3060,136 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     for (int k = segs[si * 2]; k < segs[si * 2 + 1]; ++k) ptSeg[k] = si;
   }
 
-  // Coherent closer-foreground object protection under combined unlocked-Z baseline + yaw plane residuals:
-  // a real closer 3D object segment (invZ_seg >= 1.08 * invZ_ref) can carry an extra flat yaw offset
-  // beyond pure 1/Z baseline scaling while remaining tightly coherent across UW.
-  if (nSeg > 1 && invZRef > 0.1) {
+  // Bridge-gate parallel-to-epipolar runs BEFORE low_ok: any parallel run (isParLedge || isWidePar)
+  // has zero epipolar depth observability and must bridge TWO distinct viable confirmed non-parallel
+  // segments at genuinely different depths (>= 12 mm) with bounded interior depth.
+  {
+    const double parGap2 = (16.0 * wideScale) * (16.0 * wideScale);
+    const double anchorR2 = (14.0 * wideScale) * (14.0 * wideScale);
+    auto isParPoint = [&](int idx) -> bool {
+      return (isParLedge[idx] != 0u) || (isWidePar[idx] != 0u);
+    };
+    thread_local std::vector<uint8_t> viableAnchor;
+    viableAnchor.assign(static_cast<size_t>(rawCount), 0u);
+    for (int si = 0; si < nSeg; ++si) {
+      const int a = segs[si * 2];
+      const int b = segs[si * 2 + 1];
+      int npConf = 0;
+      int npInFov = 0;
+      for (int k = a; k < b; ++k) {
+        if (isParPoint(k) || status[k] == GATE_INVALID_DEPTH || status[k] == GATE_OUT_OF_FOV) continue;
+        npInFov++;
+        if (status[k] == GATE_CONFIRMED) npConf++;
+      }
+      if (npConf >= 4 && npConf * 4 >= npInFov) {
+        for (int k = a; k < b; ++k) {
+          if (!isParPoint(k) && status[k] == GATE_CONFIRMED) viableAnchor[k] = 1u;
+        }
+      }
+    }
+
+    int pi = 0;
+    while (pi < rawCount) {
+      if (!isParPoint(pi)) {
+        pi++;
+        continue;
+      }
+      const int r0 = pi;
+      while (pi < rawCount && isParPoint(pi)) {
+        if (pi > r0) {
+          const double dx = static_cast<double>(data[rawOffset + pi * 2] - data[rawOffset + (pi - 1) * 2]);
+          const double dy = static_cast<double>(data[rawOffset + pi * 2 + 1] - data[rawOffset + (pi - 1) * 2 + 1]);
+          if (dx * dx + dy * dy > parGap2) break;
+        }
+        pi++;
+      }
+      const int r1 = pi;
+      if (r1 - r0 >= 4) {
+        const double sx = static_cast<double>(data[rawOffset + r0 * 2]);
+        const double sy = static_cast<double>(data[rawOffset + r0 * 2 + 1]);
+        const double ex = static_cast<double>(data[rawOffset + (r1 - 1) * 2]);
+        const double ey = static_cast<double>(data[rawOffset + (r1 - 1) * 2 + 1]);
+        int startAnchor = -1;
+        int endAnchor = -1;
+        double bestStartD2 = anchorR2;
+        double bestEndD2 = anchorR2;
+        for (int k = 0; k < rawCount; ++k) {
+          if (!viableAnchor[k]) continue;
+          const double kx = static_cast<double>(data[rawOffset + k * 2]);
+          const double ky = static_cast<double>(data[rawOffset + k * 2 + 1]);
+          const double ds2 = (kx - sx) * (kx - sx) + (ky - sy) * (ky - sy);
+          if (ds2 <= bestStartD2) { bestStartD2 = ds2; startAnchor = k; }
+          const double de2 = (kx - ex) * (kx - ex) + (ky - ey) * (ky - ey);
+          if (de2 <= bestEndD2) { bestEndD2 = de2; endAnchor = k; }
+        }
+        bool keepBridge = (startAnchor >= 0 && endAnchor >= 0);
+        if (keepBridge) {
+          const double anchorSep = std::hypot(
+              static_cast<double>(data[rawOffset + startAnchor * 2] - data[rawOffset + endAnchor * 2]),
+              static_cast<double>(data[rawOffset + startAnchor * 2 + 1] - data[rawOffset + endAnchor * 2 + 1]));
+          const double dzAnchor = std::fabs(rayZM[startAnchor] - rayZM[endAnchor]);
+          const double runSpan = std::hypot(ex - sx, ey - sy);
+          if (anchorSep < runSpan * 0.55 || dzAnchor < 0.012) {
+            keepBridge = false;
+          }
+          if (keepBridge) {
+            const double zMin = std::min(rayZM[startAnchor], rayZM[endAnchor]) - 0.015;
+            const double zMax = std::max(rayZM[startAnchor], rayZM[endAnchor]) + 0.015;
+            int outRange = 0;
+            for (int k = r0; k < r1; ++k) {
+              if (rayZM[k] < zMin || rayZM[k] > zMax) outRange++;
+            }
+            if (outRange * 4 > (r1 - r0)) keepBridge = false;
+          }
+        }
+        if (!keepBridge) {
+          for (int k = r0; k < r1; ++k) {
+            if (status[k] == GATE_CONFIRMED) confirmedCount--;
+            status[k] = GATE_UNCONFIRMED;
+            uwErrNorm[k] = 4.0;
+          }
+        }
+      }
+    }
+  }
+
+  // Smart frame-level safety fuse: NEVER fail open when UW clearly sees laser peaks (just off-plane
+  // reflections or far floor!). Only bypass when UW looks genuinely covered/blind.
+  if (confirmedCount < MIN_GATE_PASS_POINTS) {
+    if (uwLooksBlind) {
+      return writeBypass(UW_BYPASS_LOW_OK, rawCount, confirmedCount, inFovCount, outOfFovCount, sBias);
+    }
+    biasEma.missFrames++;
+    if (biasEma.missFrames > 150) biasEma.reset();
+    thread_local std::vector<uint8_t> zeroKeep;
+    zeroKeep.assign(static_cast<size_t>(rawCount), 0u);
+    return writeAppliedPrune(rawOffset, rawCount, zeroKeep.data(), 0,
+                             confirmedCount, inFovCount, outOfFovCount, 0, false, sBias);
+  }
+
+  // Update V9 Temporal sBias EMA strictly on high-confidence clean frames.
+  if (nonParConfirmedCount >= 28 && confirmedCount >= 35 &&
+      confirmedCount * 100 >= inFovCount * 65 &&
+      confirmedCount * 100 >= rawCount * 50 &&
+      (!effectiveCalibLock || std::fabs(sBias) <= 2.2 * uwScale)) {
+    if (!biasEma.valid) {
+      biasEma.bias = sBias;
+      biasEma.invZ = invZRef;
+      biasEma.valid = true;
+      biasEma.lockFrames = 1;
+    } else {
+      biasEma.bias = 0.78 * biasEma.bias + 0.22 * sBias;
+      biasEma.invZ = 0.78 * biasEma.invZ + 0.22 * invZRef;
+      biasEma.lockFrames = std::min(100, biasEma.lockFrames + 1);
+    }
+    biasEma.missFrames = 0;
+  } else {
+    biasEma.missFrames++;
+    if (biasEma.missFrames > 150) biasEma.reset();
+  }
+
+  // Coherent closer-foreground rescue ONLY for genuine unlocked-Z mount shifts (|sBias| >= 1.8*uwScale).
+  if (!effectiveCalibLock && std::fabs(sBias) >= 1.8 * uwScale && nSeg > 1 && invZRef > 0.1) {
     const double maxYawExtraPx = std::min(3.5 * uwScale, 0.75 * std::fabs(sBias) + 1.5 * uwScale);
     thread_local std::vector<double> segResids, segInvZs;
     for (int si = 0; si < nSeg; ++si) {
@@ -2820,11 +3200,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       segResids.clear();
       segInvZs.clear();
       for (int k = rStart; k < rEnd; ++k) {
-        if (rayState[k] == 1u) continue;
+        if (rayState[k] != 2u) continue;
         segInFov++;
-        if (rayState[k] == 2u) {
-          segInvZs.push_back(1.0 / std::max(0.05, rayZM[k]));
-        }
+        segInvZs.push_back(1.0 / std::max(0.05, rayZM[k]));
         if (!isParLedge[k] && pkCount[k] > 0 && std::isfinite(chosenS[k])) {
           segResids.push_back(chosenS[k]);
         }
@@ -2846,7 +3224,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
       }
       if (coherentN * 5 < validN * 4) continue;
       for (int k = rStart; k < rEnd; ++k) {
-        if (rayState[k] == 1u || isParLedge[k] || pkCount[k] <= 0 || !std::isfinite(chosenS[k])) continue;
+        if (rayState[k] != 2u || isParLedge[k] || pkCount[k] <= 0 || !std::isfinite(chosenS[k])) continue;
         const double adj = chosenS[k] - medResid;
         chosenS[k] = adj;
         uwErrNorm[k] = std::fabs(adj) / uwScale;
@@ -2908,10 +3286,21 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     }
   }
 
-  // Segment-aware continuity & baseline-occlusion protection.
+  // Segment-aware continuity, off-plane bridge blocking, and isolated 1-4 pt speckle guard.
   const int maxBridgePts = clampInt(kotlinRoundToInt(12.0 * wideScale), 8, 24);
   const int maxEndBlurPts = clampInt(kotlinRoundToInt(4.0 * wideScale), 3, 6);
   uwKeep.assign(static_cast<size_t>(rawCount), 0u);
+
+  thread_local std::vector<uint8_t> strongSeg;
+  strongSeg.assign(static_cast<size_t>(nSeg), 0u);
+  int strongSegCount = 0;
+  for (int si = 0; si < nSeg; ++si) {
+    const int rStart = segs[si * 2];
+    const int rEnd = segs[si * 2 + 1];
+    int c = 0;
+    for (int k = rStart; k < rEnd; ++k) if (status[k] == GATE_CONFIRMED) c++;
+    if (c >= 8) { strongSeg[si] = 1u; strongSegCount++; }
+  }
 
   for (int si = 0; si < nSeg; ++si) {
     const int rStart = segs[si * 2];
@@ -2919,14 +3308,52 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     int runInFov = 0;
     int runConf = 0;
     for (int k = rStart; k < rEnd; ++k) {
+      if (status[k] == GATE_INVALID_DEPTH) continue;
       if (status[k] != GATE_OUT_OF_FOV) {
         runInFov++;
         if (status[k] == GATE_CONFIRMED) runConf++;
       }
     }
-    if (runInFov < 6 || runConf * 4 >= runInFov) {
+    if (runInFov == 0) {
       for (int k = rStart; k < rEnd; ++k) {
-        if (status[k] != GATE_UNCONFIRMED) uwKeep[k] = 1u;
+        if (status[k] == GATE_OUT_OF_FOV) uwKeep[k] = 1u;
+      }
+      continue;
+    }
+
+    bool passSeg = false;
+    if (runInFov <= 4 && strongSegCount > 0) {
+      int tightConf = 0;
+      for (int k = rStart; k < rEnd; ++k) {
+        if (status[k] == GATE_CONFIRMED && std::isfinite(chosenS[k]) &&
+            std::fabs(chosenS[k]) <= ptTolPx * 0.65) {
+          tightConf++;
+        }
+      }
+      bool nearStrong = (runInFov >= 3);
+      if (!nearStrong && tightConf > 0) {
+        const double mx = static_cast<double>(data[rawOffset + rStart * 2]);
+        const double my = static_cast<double>(data[rawOffset + rStart * 2 + 1]);
+        const double r2Lim = (28.0 * wideScale) * (28.0 * wideScale);
+        for (int sj = 0; sj < nSeg && !nearStrong; ++sj) {
+          if (!strongSeg[sj]) continue;
+          const int a = segs[sj * 2];
+          const int b = segs[sj * 2 + 1];
+          for (int k = a; k < b; k += 2) {
+            const double dx = static_cast<double>(data[rawOffset + k * 2]) - mx;
+            const double dy = static_cast<double>(data[rawOffset + k * 2 + 1]) - my;
+            if (dx * dx + dy * dy <= r2Lim) { nearStrong = true; break; }
+          }
+        }
+      }
+      passSeg = nearStrong && (tightConf * 5 >= runInFov * 3);
+    } else {
+      passSeg = (runInFov < 6 || runConf * 4 >= runInFov);
+    }
+
+    if (passSeg) {
+      for (int k = rStart; k < rEnd; ++k) {
+        if (status[k] == GATE_CONFIRMED || status[k] == GATE_OUT_OF_FOV) uwKeep[k] = 1u;
       }
       int k = rStart;
       while (k < rEnd) {
@@ -2937,14 +3364,28 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         const int gStart = k;
         while (k < rEnd && status[k] == GATE_UNCONFIRMED) k++;
         const int gLen = k - gStart;
-        const bool hasLeftOk = (gStart > rStart);
-        const bool hasRightOk = (k < rEnd);
+        const bool hasLeftOk = (gStart > rStart && status[gStart - 1] == GATE_CONFIRMED);
+        const bool hasRightOk = (k < rEnd && status[k] == GATE_CONFIRMED);
         if (hasLeftOk && hasRightOk) {
-          if (gLen <= maxBridgePts) {
+          bool bridgeBlocked = false;
+          if (gLen >= 5) {
+            int strongOffPlane = 0;
+            for (int j = gStart; j < k; ++j) {
+              if (std::isfinite(chosenS[j]) && std::fabs(chosenS[j]) >= ptTolPx * 1.4) strongOffPlane++;
+            }
+            if (strongOffPlane * 2 >= gLen) bridgeBlocked = true;
+          }
+          if (!bridgeBlocked && gLen <= maxBridgePts) {
             for (int j = gStart; j < k; ++j) uwKeep[j] = 1u;
           }
         } else if (hasLeftOk || hasRightOk) {
-          if (gLen <= maxEndBlurPts) {
+          bool endBlocked = false;
+          int strongOff = 0;
+          for (int j = gStart; j < k; ++j) {
+            if (std::isfinite(chosenS[j]) && std::fabs(chosenS[j]) >= ptTolPx * 1.35) strongOff++;
+          }
+          if (strongOff * 2 >= gLen) endBlocked = true;
+          if (!endBlocked && gLen <= maxEndBlurPts) {
             for (int j = gStart; j < k; ++j) uwKeep[j] = 1u;
           }
         }
@@ -2952,7 +3393,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     }
   }
 
-  // Hysteresis walk-back from strong UW-rejected off-plane tails + detached steep off-plane ramp drop.
+  // Clean hysteresis walk-back (0.32 * ptTolPx) + confirmed-core immune rampDrop.
   thread_local std::vector<double> rampBuf, rampAbs;
   rampBuf.resize(static_cast<size_t>(rawCount));
   rampAbs.resize(static_cast<size_t>(rawCount));
@@ -2966,9 +3407,18 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
         continue;
       }
       const int j0 = k;
-      while (k < b && !uwKeep[k]) k++;
+      while (k < b) {
+        if (!uwKeep[k]) { k++; continue; }
+        if (k + 1 < b && !uwKeep[k + 1] &&
+            std::isfinite(chosenS[k]) && std::fabs(chosenS[k]) >= ptTolPx * 0.55) {
+          uwKeep[k] = 0u;
+          k++;
+          continue;
+        }
+        break;
+      }
       const int j1 = k;
-      if (j1 - j0 >= 10) {
+      if (j1 - j0 >= 6) {
         int posC = 0, negC = 0;
         for (int j = j0; j < j1; ++j) {
           const double sv = chosenS[j];
@@ -2978,10 +3428,10 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
           }
         }
         double sgn = 0.0;
-        if (posC * 3 >= (posC + negC) * 2 && posC >= 6) sgn = 1.0;
-        else if (negC * 3 >= (posC + negC) * 2 && negC >= 6) sgn = -1.0;
+        if (posC * 3 >= (posC + negC) * 2 && posC >= 5) sgn = 1.0;
+        else if (negC * 3 >= (posC + negC) * 2 && negC >= 5) sgn = -1.0;
         if (sgn != 0.0) {
-          const double weakTol = ptTolPx * 0.35;
+          const double weakTol = ptTolPx * 0.32;
           int p = j0;
           while (p > a) {
             p--;
@@ -3006,22 +3456,33 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     }
 
     const int segLen = b - a;
-    if (segLen >= 12) {
+    if (segLen >= 10) {
+      int maxSolidRun = 0, curRun = 0;
+      for (int j = a; j < b; ++j) {
+        if (status[j] == GATE_CONFIRMED && std::isfinite(chosenS[j]) &&
+            std::fabs(chosenS[j]) <= ptTolPx * 0.65) {
+          curRun++;
+          if (curRun > maxSolidRun) maxSolidRun = curRun;
+        } else {
+          curRun = 0;
+        }
+      }
+      const bool hasSolidCore = (maxSolidRun >= 20);
       int unconfCnt = 0;
       for (int j = a; j < b; ++j) {
         if (status[j] == GATE_UNCONFIRMED) unconfCnt++;
       }
-      if (unconfCnt * 100 >= segLen * 38) {
+      if (!hasSolidCore && unconfCnt * 100 >= segLen * 34) {
         int vn = 0;
         for (int j = a; j < b; ++j) {
           const double sv = chosenS[j];
-          if (rayState[j] != 1u && std::isfinite(sv)) {
+          if (rayState[j] == 2u && std::isfinite(sv)) {
             rampBuf[vn] = sv;
             rampAbs[vn] = std::fabs(sv);
             vn++;
           }
         }
-        if (vn >= 10) {
+        if (vn >= 8) {
           std::sort(rampBuf.begin(), rampBuf.begin() + vn);
           const double med = rampBuf[vn / 2];
           int sameSign = 0;
@@ -3029,7 +3490,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
             if (rampBuf[j] * med > 0.0) sameSign++;
           }
           std::sort(rampAbs.begin(), rampAbs.begin() + vn);
-          if (rampAbs[(vn * 4) / 5] >= ptTolPx * 1.4 && sameSign * 100 >= vn * 75) {
+          if (rampAbs[(vn * 4) / 5] >= ptTolPx * 1.30 && sameSign * 100 >= vn * 72) {
             for (int j = a; j < b; ++j) uwKeep[j] = 0u;
           }
         }
@@ -3042,7 +3503,13 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     if (uwKeep[i]) uwKeptCount++;
   }
   if (uwKeptCount < MIN_GATE_PASS_POINTS) {
-    return writeBypass(UW_BYPASS_FEW_KEPT, rawCount, confirmedCount, inFovCount, outOfFovCount, sBias);
+    if (uwLooksBlind) {
+      return writeBypass(UW_BYPASS_FEW_KEPT, rawCount, confirmedCount, inFovCount, outOfFovCount, sBias);
+    }
+    thread_local std::vector<uint8_t> zeroKeep;
+    zeroKeep.assign(static_cast<size_t>(rawCount), 0u);
+    return writeAppliedPrune(rawOffset, rawCount, zeroKeep.data(), 0,
+                             confirmedCount, inFovCount, outOfFovCount, 0, false, sBias);
   }
 
   // Feed passive Auto-Ly DiodeOffsetEstimator using ONLY UW-confirmed points.
@@ -3113,44 +3580,9 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeUwPlaneGatePhase2AndPrune(
     if (env->ExceptionCheck()) return JNI_FALSE;
   }
 
-  double compactDist[5] = {};
-  const double *compactDistPtr = nullptr;
-  if (compactDist5J && env->GetArrayLength(compactDist5J) >= 4) {
-    const jsize dLen = std::min<jsize>(5, env->GetArrayLength(compactDist5J));
-    env->GetDoubleArrayRegion(compactDist5J, 0, dLen, compactDist);
-    if (env->ExceptionCheck()) return JNI_FALSE;
-    compactDistPtr = compactDist;
-  }
-
-  int newLength = frameLength;
-  const int totalDropped = rawCount - finalKeptCount;
-  if (totalDropped > 0) {
-    newLength = compactLaserLayersInBuffer(
-        data, frameLength, rawOffset, rawCount, finalKeepPtr, finalKeptCount, compactDistPtr);
-    if (newLength <= dataCap) {
-      env->SetFloatArrayRegion(frameDataJ, 0, newLength, data.data());
-      if (env->ExceptionCheck()) return JNI_FALSE;
-    } else {
-      return JNI_FALSE;
-    }
-  }
-
-  jint outCounts[11] = {
-      1,
-      static_cast<jint>(finalKeptCount),
-      static_cast<jint>(totalDropped),
-      static_cast<jint>(rawCount),
-      static_cast<jint>(confirmedCount),
-      static_cast<jint>(inFovCount),
-      static_cast<jint>(outOfFovCount),
-      static_cast<jint>(diodeDropped),
-      diodeMismatch ? 1 : 0,
-      static_cast<jint>(newLength),
-      UW_BYPASS_NONE,
-  };
-  env->SetIntArrayRegion(outCounts11J, 0, 11, outCounts);
-  env->SetDoubleArrayRegion(outStatsJ, 0, 1, &sBias);
-  return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+  return writeAppliedPrune(rawOffset, rawCount, finalKeepPtr, finalKeptCount,
+                           confirmedCount, inFovCount, outOfFovCount,
+                           diodeDropped, diodeMismatch, sBias);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

@@ -522,11 +522,16 @@ internal fun MainActivity.syncVioPointsAndPreScanUi() {
     val photoBadge = if (prePhotos > 0) " · ${prePhotos}p" else ""
     if (pro) {
         val (styleKey, label, fillCol, strokeCol, txtCol) = when {
+            preScanBaLocking -> Quintuple("locking", "LOCKING…", 0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt())
             vioStarting -> Quintuple("starting", "VIO…", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
             v != null && !v.released && v.tracking && !v.initialized ->
                 Quintuple("init", "VIO INIT", 0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt())
+            v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked ->
+                Quintuple("locked", "LOCKED ${v.baLockedKfCount}KF$photoBadge", 0xCC064E3B.toInt(), 0xFF34D399.toInt(), 0xFFD1FAE5.toInt())
+            v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 ->
+                Quintuple("ready_lock", "LOCK ${v.loopAnchorCount}KF$photoBadge", 0xCC78350F.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt())
             v != null && !v.released && v.tracking && v.initialized ->
-                Quintuple("orbit", "PRE ${v.loopAnchorCount}KF$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
+                Quintuple("orbit", "ORBIT ${v.loopAnchorCount}/6$photoBadge", 0xCC0E4F5C.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt())
             else ->
                 Quintuple("idle", "PRE-VIO", 0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFCBD5E1.toInt())
         }
@@ -542,7 +547,7 @@ internal fun MainActivity.syncVioPointsAndPreScanUi() {
         }
         b.preScanVioButton.setIfChanged(label)
     } else if (onCleanScanIdle) {
-        val mappingActive = vioStarting ||
+        val mappingActive = vioStarting || preScanBaLocking ||
             (v != null && !v.released && v.tracking)
         if (!mappingActive) {
             b.cleanSubModeToggle.visibility = View.VISIBLE
@@ -563,18 +568,35 @@ internal fun MainActivity.syncVioPointsAndPreScanUi() {
             b.cleanMappingStatusPill.visibility = View.VISIBLE
             val hdPart = if (prePhotos > 0) " · $prePhotos HD" else ""
             val style = when {
+                preScanBaLocking -> PreScanStripStyle(
+                    "balock_busy", "Locking 3D map (BA)…", "Wait…",
+                    0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
+                    0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
+                )
                 vioStarting -> PreScanStripStyle(
                     "starting", "Starting VIO…", "Wait…",
                     0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
                     0xCC78350F.toInt(), 0xFFFBBF24.toInt(), 0xFFFEF3C7.toInt(),
                 )
                 v != null && !v.released && v.tracking && !v.initialized -> PreScanStripStyle(
-                    "init", "Pre-Scan (laser OFF): move gently", "Manage",
+                    "init",
+                    if (preScanVioActive && preScanPhotoSession?.paused == false) "Pre-Scan (laser OFF): move gently" else "VIO init: move gently",
+                    "Manage",
                     0xCC452A0A.toInt(), 0xFFF59E0B.toInt(), 0xFFFEF3C7.toInt(),
                     0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
                 )
+                v != null && !v.released && v.tracking && v.initialized && v.localMapBaLocked -> PreScanStripStyle(
+                    "ba_locked", "✓ 3D Map BA-Locked · ${v.baLockedKfCount} KFs$hdPart", "Manage",
+                    0xCC064E3B.toInt(), 0xFF34D399.toInt(), 0xFFD1FAE5.toInt(),
+                    0xCC1E293B.toInt(), 0xFF34D399.toInt(), 0xFFD1FAE5.toInt(),
+                )
+                v != null && !v.released && v.tracking && v.initialized && v.loopAnchorCount >= 6 -> PreScanStripStyle(
+                    "ready_lock", "Mapping · ${v.loopAnchorCount} KFs$hdPart", "Lock Map",
+                    0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
+                    0xFFF59E0B.toInt(), 0xFFFBBF24.toInt(), 0xFF0B0D12.toInt(),
+                )
                 else -> PreScanStripStyle(
-                    "orbit", "Pre-Scan · ${v?.loopAnchorCount ?: 0} KFs$hdPart", "Manage",
+                    "orbit", "Mapping · ${v?.loopAnchorCount ?: 0}/6 KFs$hdPart", "Manage",
                     0xCC0C4A6E.toInt(), 0xFF38BDF8.toInt(), 0xFFE0F2FE.toInt(),
                     0xCC1E293B.toInt(), 0xFF64748B.toInt(), 0xFFE2E8F0.toInt(),
                 )
@@ -643,7 +665,7 @@ internal fun MainActivity.clearPreScanPhotos(deleteFiles: Boolean) {
  */
 internal fun MainActivity.ensurePreScanPhotoCaptureActive(resetDomeToAnchor: Boolean = false) {
     if (expert || photoDir != null || splatSession != null) return
-    if (wizard.step != Step.FUSION && wizard.step != Step.LASER_ONLY) return
+    if (wizard.step != Step.FUSION) return
     if (isTagTrackerReady && tagTracker.mode == TagTracker.Mode.TAGS_ONLY) return
     usbLaserSwitch?.ensureOff()
     val existing = preScanPhotoSession
@@ -653,7 +675,7 @@ internal fun MainActivity.ensurePreScanPhotoCaptureActive(resetDomeToAnchor: Boo
         if (resetDomeToAnchor) {
             processor.targetTracker.anchor?.let { a -> existing.dome.reset(doubleArrayOf(a.wx, a.wy, a.wz)) }
         }
-        if (existing.paused) {
+        if (existing.paused && vio?.localMapBaLocked != true) {
             existing.paused = false
             preScanPhotoStartMs = android.os.SystemClock.elapsedRealtime()
         }
@@ -760,6 +782,7 @@ internal fun MainActivity.attachPreScanPhotoHook(session: SplatCaptureSession) {
 }
 
 internal fun MainActivity.clearVioMemoryForPreScan() {
+    preScanBaLockAttemptedForPass = false
     vio?.resetLoopMap()
     processor.vioMemoryOverlay.clear()
     clearPreScanPhotos(deleteFiles = true)
@@ -770,10 +793,72 @@ internal fun MainActivity.clearVioMemoryForPreScan() {
     Toast.makeText(this, "VIO keyframes & pre-scan photos cleared — ready for fresh orbit", Toast.LENGTH_SHORT).show()
 }
 
+/**
+ * Runs on-phone 6-DoF Global BA over the live pre-scan keyframes off the UI thread and pins
+ * every solved keyframe (`is_fixed_anchor = true`) with refined BA 3D anchor points.
+ * Strict zero-fallback: on failure/rejection, nothing is locked and the exact native reason is reported.
+ */
+internal fun MainActivity.runPreScanBaLockAsync(
+    onDone: ((VioRunner.PreScanBaLockResult?) -> Unit)? = null,
+) {
+    if (preScanBaLocking) return
+    val cur = vio
+    if (cur == null || cur.released || !cur.tracking || !cur.initialized) {
+        Toast.makeText(this, "VIO is not initialized yet", Toast.LENGTH_SHORT).show()
+        onDone?.invoke(null)
+        return
+    }
+    val kfsBefore = cur.loopAnchorCount
+    if (kfsBefore < 6) {
+        Toast.makeText(this, "Orbit a bit more first ($kfsBefore/6 keyframes)", Toast.LENGTH_SHORT).show()
+        onDone?.invoke(null)
+        return
+    }
+    preScanBaLocking = true
+    ScanFlightLog.act("PRESCAN_BA", "Starting Pre-Scan 6-DoF BA Lock ($kfsBefore KFs)")
+    banner("LOCKING 3D MAP (6-DoF BA)\nOptimizing $kfsBefore pre-scan keyframes…")
+    status("Locking 3D map with 6-DoF BA ($kfsBefore KFs)…")
+    syncVioPointsAndPreScanUi()
+    renderWizard()
+
+    Thread({
+        val res = cur.lockPreScanMapWithGlobalBa()
+        runOnUiThread {
+            preScanBaLocking = false
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            banner(null)
+            if (res.accepted) {
+                preScanPhotoSession?.paused = true
+                val msg = "✓ 3D Map BA-Locked (${res.lockedKfs} KFs · ${res.lockedPoints} pts)"
+                status("$msg — tap Start Scan to sweep with laser")
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } else {
+                val reason = res.summary?.takeIf { it.isNotBlank() } ?: "rejected"
+                val msg = "Pre-Scan BA Lock failed: $reason"
+                status(msg)
+                Toast.makeText(this, "$msg — orbit more smoothly or Clear & retry", Toast.LENGTH_LONG).show()
+            }
+            syncVioPointsAndPreScanUi()
+            renderWizard()
+            onDone?.invoke(res)
+        }
+    }, "prescan-ba-lock").start()
+}
+
 internal fun MainActivity.onPreScanVioButtonClick() {
-    if (vioStarting) return
+    if (vioStarting || preScanBaLocking) return
     val cur = vio
     if (cur != null && !cur.released && cur.tracking) {
+        if (cur.initialized && !cur.localMapBaLocked && cur.loopAnchorCount >= 6) {
+            preScanVioActive = true
+            if (!vioPointsOverlayEnabled) {
+                vioPointsOverlayEnabled = true
+                trackRoiPrefs().edit().putBoolean("vio_points_overlay", true).apply()
+            }
+            syncSplatCameraMode()
+            runPreScanBaLockAsync(onDone = null)
+            return
+        }
         if (!preScanVioActive) {
             preScanVioActive = true
             if (!vioPointsOverlayEnabled) {
@@ -786,7 +871,7 @@ internal fun MainActivity.onPreScanVioButtonClick() {
             renderWizard()
             Toast.makeText(
                 this,
-                "Pre-Scan active — laser OFF, orbit for HD photos, then tap Start Scan",
+                "Pre-Scan active — laser OFF, orbit ≥6 KFs then tap Lock Map or Start Scan",
                 Toast.LENGTH_SHORT,
             ).show()
             return
@@ -840,12 +925,15 @@ internal fun MainActivity.onPreScanVioButtonClick() {
 }
 
 internal fun MainActivity.showPreScanVioDialog() {
-    if (vioStarting) return
+    if (vioStarting || preScanBaLocking) return
     val cur = vio ?: return
     if (cur.released || !cur.tracking) return
     val kfs = cur.loopAnchorCount
     val loops = cur.loopClosureCount
     val prePhotos = preScanPhotoSession?.savedCount ?: 0
+    val isLocked = cur.localMapBaLocked
+    val lockedKfs = cur.baLockedKfCount
+    val lockedPts = cur.baLockedPointCount
 
     val dp = resources.displayMetrics.density
     fun px(v: Float) = (v * dp).toInt()
@@ -883,10 +971,10 @@ internal fun MainActivity.showPreScanVioDialog() {
         }
     }
     hdr.addView(TextView(this).apply {
-        text = "Pre-Scan HD Photos"
+        text = if (isLocked) "3D Map BA-Locked" else "Pre-Scan 3D Mapping"
         textSize = 16.5f
         setTypeface(null, android.graphics.Typeface.BOLD)
-        setTextColor(Color.WHITE)
+        setTextColor(if (isLocked) 0xFF34D399.toInt() else Color.WHITE)
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
     })
     hdr.addView(TextView(this).apply {
@@ -903,7 +991,11 @@ internal fun MainActivity.showPreScanVioDialog() {
     // Stats card
     val card = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(0xFF161B27.toInt(), 0x1EFFFFFF, r = 14f)
+        background = rounded(
+            if (isLocked) 0xFF0A2A22.toInt() else 0xFF161B27.toInt(),
+            if (isLocked) 0x5534D399 else 0x1EFFFFFF,
+            r = 14f,
+        )
         setPadding(px(14f), px(12f), px(14f), px(12f))
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = px(14f)
@@ -911,13 +1003,21 @@ internal fun MainActivity.showPreScanVioDialog() {
     }
     val phTag = if (prePhotos > 0) " · $prePhotos HD photos" else ""
     card.addView(TextView(this).apply {
-        text = "$kfs KFs · $loops loops$phTag"
+        text = if (isLocked) {
+            "✓ $lockedKfs KFs · $lockedPts BA pts · $loops loops$phTag"
+        } else {
+            "$kfs KFs · $loops loops$phTag"
+        }
         textSize = 13.5f
         setTypeface(null, android.graphics.Typeface.BOLD)
-        setTextColor(Color.WHITE)
+        setTextColor(if (isLocked) 0xFFD1FAE5.toInt() else Color.WHITE)
     })
     card.addView(TextView(this).apply {
-        text = "Laser stays OFF for clean HD photos. Tap Start Scan when ready to sweep with the laser."
+        text = if (isLocked) {
+            "6-DoF anchors are pinned globally. Tap Start Scan to sweep with the laser onto this drift-free scaffold."
+        } else {
+            "Orbit around the object to collect ≥6 keyframes, then Lock 3D Map (6-DoF BA) before sweeping with the laser."
+        }
         textSize = 12f
         setTextColor(0xFF94A3B8.toInt())
         setPadding(0, px(5f), 0, 0)
@@ -943,13 +1043,27 @@ internal fun MainActivity.showPreScanVioDialog() {
         }
     }
 
-    sheet.addView(sheetBtn("Keep Capturing Photos", 0xFF6366F1.toInt(), 0xFF818CF8.toInt(), Color.WHITE) {
-        preScanVioActive = true
-        ensurePreScanPhotoCaptureActive()
-        syncSplatCameraMode()
-        syncVioPointsAndPreScanUi()
-        renderWizard()
-    })
+    if (!isLocked && cur.initialized && kfs >= 6) {
+        sheet.addView(sheetBtn("Lock 3D Map (6-DoF BA)", 0xFFF59E0B.toInt(), 0xFFFBBF24.toInt(), 0xFF0B0D12.toInt()) {
+            preScanVioActive = true
+            runPreScanBaLockAsync(onDone = null)
+        })
+    }
+
+    sheet.addView(
+        sheetBtn(
+            if (isLocked) "Keep Mapping / Orbit More" else "Keep Mapping & Photos",
+            if (!isLocked && cur.initialized && kfs >= 6) 0x16FFFFFF else 0xFF6366F1.toInt(),
+            if (!isLocked && cur.initialized && kfs >= 6) 0x22FFFFFF else 0xFF818CF8.toInt(),
+            if (!isLocked && cur.initialized && kfs >= 6) 0xFFE2E8F0.toInt() else Color.WHITE,
+        ) {
+            preScanVioActive = true
+            ensurePreScanPhotoCaptureActive()
+            syncSplatCameraMode()
+            syncVioPointsAndPreScanUi()
+            renderWizard()
+        },
+    )
 
     val secondaryRow = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -957,7 +1071,7 @@ internal fun MainActivity.showPreScanVioDialog() {
             topMargin = px(8f)
         }
     }
-    val clearBtn = sheetBtn("Clear Photos & KFs", 0x16FFFFFF, 0x22FFFFFF, 0xFFE2E8F0.toInt()) {
+    val clearBtn = sheetBtn(if (isLocked) "Unlock & Clear" else "Clear Photos & KFs", 0x16FFFFFF, 0x22FFFFFF, 0xFFE2E8F0.toInt()) {
         preScanVioActive = true
         clearVioMemoryForPreScan()
         renderWizard()
@@ -966,6 +1080,7 @@ internal fun MainActivity.showPreScanVioDialog() {
     }
     val stopBtn = sheetBtn("Stop VIO", 0x28F43F5E, 0x66F43F5E, 0xFFFDA4AF.toInt()) {
         preScanVioActive = false
+        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         clearPreScanPhotos(deleteFiles = true)
         if (vio?.tracking == true) toggleVioTracking()

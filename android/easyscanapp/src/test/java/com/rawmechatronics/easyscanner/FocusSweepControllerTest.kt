@@ -254,4 +254,52 @@ class FocusSweepControllerTest {
         val wallBlocked = StereoDepthEngine.focusDioptersFromLaserCamMm(wallOnly, 280, maxDiopters = 10f, maxDepthM = 0.55f)
         assertTrue("Wall beyond maxDepthM (55 cm) must be ignored by Live Laser AF", wallBlocked == null)
     }
+
+    @Test
+    fun appliesPdafFocusDistanceMapToCommandedSweepAndDofSharpnessSlice() {
+        val pdafMap = FocusIntrinsicsModel.FocusDistanceMap(
+            gain = 1.0,
+            offsetD = 0.50,
+            dTrueMin = 1.8,
+            dTrueMax = 5.0,
+            sampleCount = 24,
+            binCount = 4,
+            madD = 0.02,
+            maxErrD = 0.04,
+        )
+        val ctrl = FocusSweepController().apply {
+            nearCm = 12
+            farCm = 80
+            sweepRateDps = 3.5
+            focusDistanceMap = pdafMap
+            enabled = true
+        }
+        // Single flat surface at 250 mm (4.00 D true -> calibrated command = 4.50 D).
+        val flat25 = FloatArray(16 * 3)
+        for (i in 0 until 16) {
+            flat25[i * 3] = i * 2f; flat25[i * 3 + 1] = 0f; flat25[i * 3 + 2] = 250f
+        }
+        val singleSt = ctrl.update(1_000_000_000L, flat25, 16, maxDiopters = 10f, actualLensDiopters = 4.5f)
+        assertFalse(singleSt.sweeping)
+        assertEquals("Calibrated single-depth target must shift +0.50 D to 4.50 D", 4.50f, singleSt.targetDiopters, 0.15f)
+
+        // Two-depth scene (200 mm = 5.0 D true -> 5.5 D cmd; 250 mm = 4.0 D true -> 4.5 D cmd).
+        // When actual physical lens is at 4.50 D cmd (= 250 mm true sharp plane!), DOF gate MUST keep 250 mm and drop 200 mm!
+        ctrl.reset()
+        val twoDepth = FloatArray(20 * 3)
+        for (i in 0 until 10) {
+            twoDepth[i * 3] = -20f + i * 2f; twoDepth[i * 3 + 1] = 0f; twoDepth[i * 3 + 2] = 200f
+        }
+        for (i in 10 until 20) {
+            twoDepth[i * 3] = 20f + (i - 10) * 2f; twoDepth[i * 3 + 1] = 0f; twoDepth[i * 3 + 2] = 250f
+        }
+        val sweepSt = ctrl.update(2_000_000_000L, twoDepth, 20, maxDiopters = 10f, actualLensDiopters = 4.50f)
+        assertTrue(sweepSt.sweeping)
+        val dst = FloatArray(twoDepth.size)
+        val kept = ctrl.filterSharpLaserPointsMm(twoDepth, 0, 20, dst)
+        assertEquals("At 4.50 D cmd (250 mm sharp), must keep all 10 points at 250 mm and reject 200 mm", 10, kept)
+        for (k in 0 until kept) {
+            assertEquals(250f, dst[k * 3 + 2], 1f)
+        }
+    }
 }

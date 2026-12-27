@@ -34,6 +34,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     @Volatile var vio: VioRunner? = null
     @Volatile var tagTracker: TagTracker? = null
     @Volatile var targetTracker: TargetTracker3D? = null
+    @Volatile var guidedPlaneCalibrator: GuidedLaserPlaneCalibrator? = null
     @Volatile var vioSurfaceCalibrator: VioSurfaceLaserCalibrator? = null
     @Volatile var vioOrbitCalibrator: VioOrbitLaserCalibrator? = null
     @Volatile var boardFreePlaneMode: AppSettings.BoardFreePlaneMode = AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
@@ -427,6 +428,39 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
         color = Color.rgb(30, 41, 59)
         style = Paint.Style.FILL
     }
+    internal val guidedCompassArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.BUTT
+    }
+    internal val guidedTargetOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * dp
+    }
+    internal val guidedCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(56, 189, 248)
+        style = Paint.Style.FILL
+    }
+    internal val guidedCursorCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    internal val guidedChipBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    internal val guidedChipTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(226, 232, 240)
+        textSize = 8.4f * dp
+        isFakeBoldText = true
+    }
+    internal val guidedSmallLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(148, 163, 184)
+        textSize = 8.2f * dp
+        isFakeBoldText = true
+    }
+    internal val guidedArcRect = RectF()
+    internal val guidedChipRect = RectF()
+    internal val guidedPointerPath = Path()
     internal val refitLegendRect = RectF()
     internal val refitBadgeRect = RectF()
     internal val refitBinRect = RectF()
@@ -842,9 +876,9 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                 drawLiveLaserDriftWarning(canvas)
 
                 if (showPlaneRefitMarks) {
-                    val ov = vioSurfaceCalibrator?.lastOverlay
-                    if (ov != null) {
-                        drawPlaneRefitMarks(canvas, ov)
+                    val gov = guidedPlaneCalibrator?.lastOverlay
+                    if (gov != null) {
+                        drawGuidedPlaneCalibrationOverlay(canvas, gov)
                     } else {
                         drawPlaneRefitWaitingPill(canvas)
                     }
@@ -1001,12 +1035,25 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             }
             line2Hint = "Laser stays live for focus/scale · 0 scan pts saved until Start"
             accentColor = Color.rgb(251, 191, 36)
+        } else if (mov.baLocked) {
+            val loopPart = if (mov.loopClosures > 0) " · ${mov.loopClosures} loops" else ""
+            line1 = "✓ BA-LOCKED MAP · ${mov.totalMapPts} pts (${mov.loopAnchors} KFs$loopPart)"
+            line2Hint = if (mov.preScanActive) {
+                "6-DoF anchors pinned — tap Start Scan to sweep with laser"
+            } else {
+                "6-DoF pre-scan anchors pinned"
+            }
+            accentColor = Color.rgb(52, 211, 153)
         } else {
             val prefix = if (mov.preScanActive) "PRE-SCAN VIO" else "VIO POINTS"
             val loopPart = if (mov.loopClosures > 0) " · ${mov.loopClosures} loops" else ""
             line1 = "$prefix · ${mov.totalMapPts} pts (${mov.loopAnchors} KFs$loopPart)"
             line2Hint = if (mov.preScanActive) {
-                "Laser OFF (HD photos) — orbit object, then tap Start Scan"
+                if (mov.loopAnchors >= 6) {
+                    "Ready — tap Lock Map (6-DoF BA) or Start Scan"
+                } else {
+                    "Orbit object (${mov.loopAnchors}/6 KFs), then Lock Map or Start Scan"
+                }
             } else null
             accentColor = if (mov.preScanActive) Color.rgb(0, 229, 255) else Color.rgb(56, 189, 248)
         }
@@ -1295,9 +1342,15 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
             if (hitAxis >= 0) {
                 activeGizmoAxis = hitAxis
                 activePointerId = e.getPointerId(0)
-                gizmoHoldStill = onGizmoAxisResize != null
-                gizmoResizeMode = false
+                // Top +Z handle enters immediate ground-anchored height drag on touch-down (zero hold delay).
+                // +X and +Y handles slide immediately and switch to resize after holding still briefly.
+                val instantZHeight = (hitAxis == 2 && onGizmoAxisResize != null)
+                gizmoResizeMode = instantZHeight
+                gizmoHoldStill = !instantZHeight && onGizmoAxisResize != null
                 gizmoHoldDownMs = SystemClock.uptimeMillis()
+                if (instantZHeight) {
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
                 val rx = gizmoScreenPts[hitAxis * 4]
                 val ry = gizmoScreenPts[hitAxis * 4 + 1]
                 val dx = gizmoScreenPts[hitAxis * 4 + 2]
@@ -2172,16 +2225,21 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                     gizmoStemPaint.strokeWidth = (if (active) 3.6f else 2.2f) * dp
                     canvas.drawLine(rx, ry, dx, dy, gizmoStemPaint)
 
-                    val dotR = (if (active) 15f else 12f) * dp
+                    val dotR = (if (active) 15f else if (ax == 2) 13.5f else 12f) * dp
                     gizmoDotFill.color = col
                     canvas.drawCircle(dx, dy, dotR, gizmoDotFill)
                     canvas.drawCircle(dx, dy, dotR, if (active) gizmoDotActiveRing else gizmoDotHalo)
 
                     if (active && gizmoResizeMode) {
-                        // Active RESIZE mode: glowing amber outer ring + "↔X" label + hint pill.
+                        // Active RESIZE / HEIGHT mode: glowing amber outer ring + arrow + live pill.
                         canvas.drawCircle(dx, dy, dotR + 4.5f * dp, gizmoResizeRing)
-                        canvas.drawText("↔", dx, dy + textDy, gizmoTextPaint)
-                        val modeTag = "RESIZE ${gizmoLetters[ax]}"
+                        canvas.drawText(if (ax == 2) "↕" else "↔", dx, dy + textDy, gizmoTextPaint)
+                        val modeTag = if (ax == 2) {
+                            val hCm = targetTracker?.anchor?.let { Math.round(it.halfZ * 200.0).toInt() }
+                            if (hCm != null) "HEIGHT ${hCm}cm" else "HEIGHT"
+                        } else {
+                            "RESIZE ${gizmoLetters[ax]}"
+                        }
                         val mw = tagLabelPaint.measureText(modeTag)
                         val mpH = 5f * dp
                         val mh = 16f * dp
@@ -2190,9 +2248,10 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
                         canvas.drawRoundRect(mx0, my0, mx0 + mw + mpH * 2f, my0 + mh, 4f * dp, 4f * dp, targetBadgeBg)
                         canvas.drawText(modeTag, mx0 + mpH, my0 + mh - 4f * dp, tagLabelPaint)
                     } else {
-                        canvas.drawText(gizmoLetters[ax], dx, dy + textDy, gizmoTextPaint)
+                        val idleGlyph = if (ax == 2 && onGizmoAxisResize != null) "↕Z" else gizmoLetters[ax]
+                        canvas.drawText(idleGlyph, dx, dy + textDy, gizmoTextPaint)
                         if (active && gizmoHoldStill) {
-                            // Live 0..3s circular progress ring counting up to Resize mode!
+                            // Live circular progress ring counting up to X/Y Resize mode.
                             val elapsed = (SystemClock.uptimeMillis() - gizmoHoldDownMs).coerceAtLeast(0L)
                             val frac = (elapsed.toFloat() / GIZMO_RESIZE_HOLD_MS.toFloat()).coerceIn(0f, 1f)
                             val ringR = dotR + 5f * dp
@@ -2499,7 +2558,7 @@ class OverlayView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? =
     }
 
     companion object {
-        private const val GIZMO_RESIZE_HOLD_MS = 3000L
+        private const val GIZMO_RESIZE_HOLD_MS = 800L
         private const val TRACK_ROI_MIN_SIZE_FRAC = 0.18f
         private const val TRACK_ROI_MAX_SIZE_FRAC = 0.92f
         private const val ROI_DRAG_NONE = 0

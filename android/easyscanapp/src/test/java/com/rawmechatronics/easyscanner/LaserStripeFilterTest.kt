@@ -614,6 +614,68 @@ class LaserStripeFilterTest {
     }
 
     @Test
+    fun compactLaserLayersNeverLeaksNearbyRejectedCamPoints() {
+        val w = 640
+        val h = 480
+        val fx = 500.0; val fy = 500.0; val cx = w / 2.0; val cy = h / 2.0
+        val zMm = 300.0
+        val stripeX = 320f
+        // Build 25 genuine raw stripe points + 10 nearby rejected ghost/twin points 3.0 px away + 1 unmatched extra raw point
+        // so LASER_CAM.count != LASER_RAW.count and fallback reprojection runs.
+        val rawPts = ArrayList<Pair<Float, Float>>()
+        val camPts = ArrayList<Float>()
+        val keep = BooleanArray(36)
+        for (i in 0 until 25) {
+            val vPx = 120f + i * 8f
+            rawPts += stripeX to vPx
+            keep[i] = true
+            camPts += ((stripeX - cx) / fx * zMm).toFloat()
+            camPts += ((vPx - cy) / fy * zMm).toFloat()
+            camPts += zMm.toFloat()
+        }
+        // 10 nearby rejected speckles only 3.0 px from kept points (old 4 px / dist2=16 many-to-one matched them!)
+        for (i in 0 until 10) {
+            val vPx = 120f + i * 8f
+            val gx = stripeX + 3.0f
+            rawPts += gx to vPx
+            keep[25 + i] = false
+            camPts += ((gx - cx) / fx * zMm).toFloat()
+            camPts += ((vPx - cy) / fy * zMm).toFloat()
+            camPts += zMm.toFloat()
+        }
+        // 1 extra raw point with no LASER_CAM entry (forces count=35 != rawCount=36)
+        rawPts += 100f to 100f
+        keep[35] = false
+
+        val r = FrameResult(8192)
+        r.data[FrameResult.H.FRAME_W] = w.toFloat()
+        r.data[FrameResult.H.FRAME_H] = h.toFloat()
+        r.data[FrameResult.H.FX] = fx.toFloat()
+        r.data[FrameResult.H.FY] = fy.toFloat()
+        r.data[FrameResult.H.CX] = cx.toFloat()
+        r.data[FrameResult.H.CY] = cy.toFloat()
+        r.data[FrameResult.H.LASER_STATE] = 2f
+        r.data[FrameResult.H.LASER_POINTS] = rawPts.size.toFloat()
+        var p = FrameResult.H.LEN
+        val rawOff = p + 3
+        r.data[p++] = FrameResult.Layer.LASER_RAW.toFloat(); r.data[p++] = 2f; r.data[p++] = rawPts.size.toFloat()
+        for ((x, y) in rawPts) { r.data[p++] = x; r.data[p++] = y }
+        r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat(); r.data[p++] = 3f; r.data[p++] = (camPts.size / 3).toFloat()
+        for (v in camPts) r.data[p++] = v
+        r.length = p
+
+        LaserStripeFilter.compactLaserLayers(r, rawOff, rawPts.size, keep, 25, null)
+        var keptRaw = 0
+        var keptCam = 0
+        r.forEachLayer { kind, _, count, _ ->
+            if (kind == FrameResult.Layer.LASER_RAW) keptRaw = count
+            if (kind == FrameResult.Layer.LASER_CAM) keptCam = count
+        }
+        assertEquals(25, keptRaw)
+        assertEquals("Rejected 3 px speckles must not leak into LASER_CAM (cam <= raw)", 25, keptCam)
+    }
+
+    @Test
     fun acceptsCloseRangeBloomingGreenLaser1920x1440AndRejectsWhiteLamp() {
         val w = 1920
         val h = 1440
@@ -950,5 +1012,157 @@ class LaserStripeFilterTest {
         }
         val markerV = LaserStripeFilter.filterInPlace(markerRes, markerImg, "red")
         assertFalse("Subtractive red marker on beige cardboard must be rejected: $markerV", markerV.accepted)
+    }
+
+    @Test
+    fun computeQualityQ8_ranksCrispOverDimAndBloomedAndAppliesUwGateFactor() {
+        val w = 320
+        val h = 240
+        val pts = (40..180 step 2).map { 160f to it.toFloat() }
+        val coords = FloatArray(pts.size * 2)
+        for (i in pts.indices) {
+            coords[i * 2] = pts[i].first
+            coords[i * 2 + 1] = pts[i].second
+        }
+
+        // 1. Crisp narrow green laser stripe (high SNR, sharp width)
+        val crispImg = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            val k = exp(-(d * d) / (2.0 * 1.1 * 1.1))
+            intArrayOf(
+                (20.0 + 10.0 * k).toInt().coerceIn(0, 255),
+                (22.0 + 215.0 * k).toInt().coerceIn(0, 255),
+                (20.0 + 15.0 * k).toInt().coerceIn(0, 255),
+            )
+        }
+        // 2. Dim narrow green stripe on matte dark surface
+        val dimImg = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            val k = exp(-(d * d) / (2.0 * 1.2 * 1.2))
+            intArrayOf(
+                (24.0 + 4.0 * k).toInt().coerceIn(0, 255),
+                (24.0 + 48.0 * k).toInt().coerceIn(0, 255),
+                (24.0 + 4.0 * k).toInt().coerceIn(0, 255),
+            )
+        }
+        // 3. Saturated wide bloom stripe (broad white clipped core across +/-4 px)
+        val bloomImg = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            when {
+                d <= 3.5 -> intArrayOf(255, 255, 255)
+                d <= 7.0 -> intArrayOf(120, 220, 120)
+                else -> intArrayOf(25, 25, 25)
+            }
+        }
+
+        val qCrisp = LaserStripeFilter.computeQualityQ8(coords, 0, pts.size, crispImg, "green")
+        val qDim = LaserStripeFilter.computeQualityQ8(coords, 0, pts.size, dimImg, "green")
+        val qBloom = LaserStripeFilter.computeQualityQ8(coords, 0, pts.size, bloomImg, "green")
+
+        assertEquals(pts.size, qCrisp.size)
+        for (b in qCrisp) assertTrue("q8 must be in 1..255", (b.toInt() and 0xFF) in 1..255)
+        for (b in qDim) assertTrue("q8 must be in 1..255", (b.toInt() and 0xFF) in 1..255)
+        for (b in qBloom) assertTrue("q8 must be in 1..255", (b.toInt() and 0xFF) in 1..255)
+
+        val avgCrisp = qCrisp.map { it.toInt() and 0xFF }.average()
+        val avgDim = qDim.map { it.toInt() and 0xFF }.average()
+        val avgBloom = qBloom.map { it.toInt() and 0xFF }.average()
+
+        assertTrue("Crisp stripe ($avgCrisp) should score near max (>= 230)", avgCrisp >= 230.0)
+        assertTrue("Crisp ($avgCrisp) must outscore dim ($avgDim)", avgCrisp > avgDim + 50.0)
+        assertTrue("Crisp ($avgCrisp) must outscore saturated bloom ($avgBloom)", avgCrisp > avgBloom + 40.0)
+
+        val uwBypassed = StereoLaserTriangulator.UwPlaneGateResult(
+            applied = false,
+            keptCount = pts.size,
+            droppedCount = 0,
+            totalCount = pts.size,
+            confirmedCount = 0,
+            inFovCount = pts.size,
+            outOfFovCount = 0,
+            bypassReason = "low_ok",
+        )
+        val qBypassed = LaserStripeFilter.computeQualityQ8(coords, 0, pts.size, crispImg, "green", uwGate = uwBypassed)
+        val avgBypassed = qBypassed.map { it.toInt() and 0xFF }.average()
+        assertTrue("UW bypassed ($avgBypassed) must be discounted vs clean ($avgCrisp)", avgBypassed < avgCrisp - 40.0)
+
+        val uwConfirmed = StereoLaserTriangulator.UwPlaneGateResult(
+            applied = true,
+            keptCount = pts.size,
+            droppedCount = 0,
+            totalCount = pts.size,
+            confirmedCount = pts.size,
+            inFovCount = pts.size,
+            outOfFovCount = 0,
+            sBiasPx = 0.2,
+        )
+        assertEquals(1.0f, LaserStripeFilter.computeUwQualityFactor(uwConfirmed), 1e-4f)
+        val uwHighBias = uwConfirmed.copy(sBiasPx = 4.0, diodeMismatch = true)
+        assertTrue("High-bias + diodeMismatch UW gate must be discounted", LaserStripeFilter.computeUwQualityFactor(uwHighBias) < 0.72f)
+    }
+
+    @Test
+    fun computeLaserCamQualityQ8_matchesExactLaserCamCountViaFastAndReprojectPaths() {
+        val w = 320
+        val h = 240
+        val fx = 280.0
+        val fy = 280.0
+        val cx = 160.0
+        val cy = 120.0
+        val img = makeYuv(w, h) { x, _ ->
+            val d = abs(x - 160.0)
+            val k = exp(-(d * d) / (2.0 * 1.1 * 1.1))
+            intArrayOf(
+                (20.0 + 10.0 * k).toInt(),
+                (20.0 + 215.0 * k).toInt(),
+                (20.0 + 10.0 * k).toInt(),
+            )
+        }
+        val pts = (40..160 step 4).map { 160f to it.toFloat() }
+        val r = FrameResult(4096)
+        r.data[FrameResult.H.FRAME_W] = w.toFloat()
+        r.data[FrameResult.H.FRAME_H] = h.toFloat()
+        r.data[FrameResult.H.FX] = fx.toFloat()
+        r.data[FrameResult.H.FY] = fy.toFloat()
+        r.data[FrameResult.H.CX] = cx.toFloat()
+        r.data[FrameResult.H.CY] = cy.toFloat()
+        r.data[FrameResult.H.LASER_STATE] = 2f
+        r.data[FrameResult.H.LASER_POINTS] = pts.size.toFloat()
+        var p = FrameResult.H.LEN
+        r.data[p++] = FrameResult.Layer.LASER_RAW.toFloat()
+        r.data[p++] = 2f
+        r.data[p++] = pts.size.toFloat()
+        for ((x, y) in pts) {
+            r.data[p++] = x; r.data[p++] = y
+        }
+        r.data[p++] = FrameResult.Layer.LASER_CAM.toFloat()
+        r.data[p++] = 3f
+        r.data[p++] = pts.size.toFloat()
+        val zMm = 300.0
+        for ((x, y) in pts) {
+            r.data[p++] = ((x - cx) / fx * zMm).toFloat()
+            r.data[p++] = ((y - cy) / fy * zMm).toFloat()
+            r.data[p++] = zMm.toFloat()
+        }
+        r.length = p
+
+        val qFast = LaserStripeFilter.computeLaserCamQualityQ8(
+            result = r,
+            planes = img,
+            color = "green",
+            camMatchesRaw = true,
+        )
+        val qReproj = LaserStripeFilter.computeLaserCamQualityQ8(
+            result = r,
+            planes = img,
+            color = "green",
+            camMatchesRaw = false,
+            uvScratch = FloatArray(pts.size * 2),
+        )
+        assertTrue(qFast != null && qFast.size == pts.size)
+        assertTrue(qReproj != null && qReproj.size == pts.size)
+        for (i in pts.indices) {
+            assertEquals("Fast and reprojected quality should agree at pt $i", qFast!![i].toInt() and 0xFF, qReproj!![i].toInt() and 0xFF)
+        }
     }
 }

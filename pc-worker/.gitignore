@@ -1,0 +1,7 @@
+weights/
+work/
+native/build/
+native/vendor/
+libpc_worker_core.so
+__pycache__/
+*.pyc

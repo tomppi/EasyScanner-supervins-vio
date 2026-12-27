@@ -16,9 +16,11 @@ double ProjectionTwoFrameTwoCamFactor::sum_t;
 
 ProjectionTwoFrameTwoCamFactor::ProjectionTwoFrameTwoCamFactor(const Eigen::Vector3d &_pts_i, const Eigen::Vector3d &_pts_j,
                                                                const Eigen::Vector2d &_velocity_i, const Eigen::Vector2d &_velocity_j,
-                                                               const double _td_i, const double _td_j) : 
+                                                               const double _td_i, const double _td_j,
+                                                               const Eigen::Matrix2d *_sqrt_info_override) : 
                                                                pts_i(_pts_i), pts_j(_pts_j), 
-                                                               td_i(_td_i), td_j(_td_j)
+                                                               td_i(_td_i), td_j(_td_j),
+                                                               sqrt_info_local((_sqrt_info_override && _sqrt_info_override->allFinite()) ? *_sqrt_info_override : sqrt_info)
 {
     velocity_i.x() = _velocity_i.x();
     velocity_i.y() = _velocity_i.y();
@@ -76,7 +78,7 @@ bool ProjectionTwoFrameTwoCamFactor::Evaluate(double const *const *parameters, d
     residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
 
-    residual = sqrt_info * residual;
+    residual = sqrt_info_local * residual;
 
     if (jacobians)
     {
@@ -100,7 +102,7 @@ bool ProjectionTwoFrameTwoCamFactor::Evaluate(double const *const *parameters, d
         reduce << 1. / dep_j, 0, -pts_camera_j(0) / (dep_j * dep_j),
             0, 1. / dep_j, -pts_camera_j(1) / (dep_j * dep_j);
 #endif
-        reduce = sqrt_info * reduce;
+        reduce = sqrt_info_local * reduce;
 
         if (jacobians[0])
         {
@@ -156,7 +158,7 @@ bool ProjectionTwoFrameTwoCamFactor::Evaluate(double const *const *parameters, d
         {
             Eigen::Map<Eigen::Vector2d> jacobian_td(jacobians[5]);
             jacobian_td = reduce * ric2.transpose() * Rj.transpose() * Ri * ric * velocity_i / inv_dep_i * -1.0  +
-                          sqrt_info * velocity_j.head(2);
+                          sqrt_info_local * velocity_j.head(2);
         }
     }
 
@@ -227,7 +229,7 @@ void ProjectionTwoFrameTwoCamFactor::check(double **parameters)
     double dep_j = pts_camera_j.z();
     residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
-    residual = sqrt_info * residual;
+    residual = sqrt_info_local * residual;
 
     puts("num");
     std::cout << residual.transpose() << std::endl;
@@ -296,7 +298,7 @@ void ProjectionTwoFrameTwoCamFactor::check(double **parameters)
         double dep_j = pts_camera_j.z();
         tmp_residual = (pts_camera_j / dep_j).head<2>() - pts_j_td.head<2>();
 #endif
-        tmp_residual = sqrt_info * tmp_residual;
+        tmp_residual = sqrt_info_local * tmp_residual;
         num_jacobian.col(k) = (tmp_residual - residual) / eps;
     }
     std::cout << num_jacobian.block<2, 6>(0, 0) << std::endl;

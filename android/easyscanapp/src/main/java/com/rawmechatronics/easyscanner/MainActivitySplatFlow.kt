@@ -55,6 +55,7 @@ import com.rawmechatronics.easyscanner.MainActivity.Mode
 // ── High-resolution Splat-Only capture ───────────────────────────────────
 
 internal fun MainActivity.toggleSplatCapture() {
+    if (preScanBaLocking) return
     cancelPendingAutoBox(updateUi = false)
     val cur = splatSession
     if (cur != null) {
@@ -448,6 +449,7 @@ internal fun MainActivity.showSplatCaptureSetupDialog() {
 }
 
 internal fun MainActivity.startSplatCapture() {
+    if (preScanBaLocking) return
     if (liveMesh.active) stopLiveMesh()
     cancelPendingAutoBox(updateUi = false)
     val inf = info ?: return
@@ -465,7 +467,25 @@ internal fun MainActivity.startSplatCapture() {
         loopAnchorCount = vio?.loopAnchorCount ?: 0,
         preScanVioActive = preScanVioActive,
         hasPreScanPhotos = false,
+        baLocked = vio?.localMapBaLocked == true,
     )
+    val vSplat = vio
+    if (keepPreScan &&
+        vSplat != null && !vSplat.released && vSplat.tracking && vSplat.initialized &&
+        !vSplat.localMapBaLocked && !preScanBaLockAttemptedForPass && vSplat.loopAnchorCount >= 6
+    ) {
+        preScanBaLockAttemptedForPass = true
+        runPreScanBaLockAsync { res ->
+            if (isFinishing || isDestroyed || splatSession != null) return@runPreScanBaLockAsync
+            if (res != null && res.accepted) {
+                startSplatCapture()
+            } else {
+                // Strict zero-fallback: never silently start an unlocked Splat scan when Pre-Scan BA Lock failed.
+                preScanBaLockAttemptedForPass = false
+            }
+        }
+        return
+    }
     val id = "splat-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
     val root = File(getExternalFilesDir(null), "sessions")
     val dir = generateSequence(1) { it + 1 }.map { File(root, if (it == 1) id else "$id-$it") }.first { !it.exists() }
@@ -483,10 +503,12 @@ internal fun MainActivity.startSplatCapture() {
             TAG,
             "Preserving pre-scan VIO context on Splat start: " +
                 "boxLocked=${processor.targetTracker.isLocked} " +
+                "baLocked=${v?.localMapBaLocked == true} baKfs=${v?.baLockedKfCount ?: 0} " +
                 "kfs=${v?.loopAnchorCount ?: 0} loops=${v?.loopClosureCount ?: 0}",
         )
     }
     preScanVioActive = false
+    preScanBaLockAttemptedForPass = false
     processor.preScanVioActive = false
     syncVioPointsAndPreScanUi()
     lastCaptureKind = Step.SPLAT
@@ -728,18 +750,16 @@ internal fun MainActivity.finishSplatScan() {
     exporting = s.sessionDir
     doneProcessingActive = true
     doneProcessingFailed = false
+    doneProgressPct = 1
+    pcOffloadResult = null
+    pcOffloadSessionDir = s.sessionDir
+    pcOffloadMode = "splat"
     doneHapticFiredForDir = null
     splatFinishedDir = null
     splatFinishedCount = s.savedCount
     splatFinishedResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
     freezeViewfinderForBackgroundWork(s.sessionDir)
-    copyNote = if (allowVioLoopPolish && globalBaSnap != 0L) {
-        "Running RaCo-C 6-DoF Global BA & saving Splat session…"
-    } else if (allowVioLoopPolish && vioLoops > 0) {
-        "Applying $vioLoops VIO LightGlue loop closure(s) & saving Splat session…"
-    } else {
-        "Saving Splat session (${s.savedCount} photos)…"
-    }
+    copyNote = "Saving Splat bundle (${s.savedCount} photos) for PC CUDA training…"
     wizard.finished()
     renderWizard()
 
@@ -770,51 +790,54 @@ internal fun MainActivity.finishSplatScan() {
                     )
                 }.onFailure { Log.w(TAG, "splat manifest write failed", it) }
 
-                val globalBaRes = if (globalBaSnap != 0L) {
-                    VioRunner.solveGlobalVisualBaSnapshot(
-                        globalBaSnap,
-                        outBaPointsPlyPath = File(s.sessionDir, "ba_object_points.ply").absolutePath,
-                    )
-                } else null
-                val vioPolish = if (allowVioLoopPolish) {
-                    runCatching {
-                        VioLoopTrajectoryPolisher.polishSession(
-                            s.sessionDir, vioDeltas, vioLoops, vioAnchors, vioEvents, vioDiag, vioTrace,
-                            wideToVioTdShiftSec = wideToVioTdShiftSec,
-                            packedDeltas6DoF = globalBaRes?.deltas6DoF,
-                            globalBaSummary = globalBaRes?.summary,
-                            globalBaJson = globalBaRes?.jsonReport,
-                        )
-                    }.getOrNull()
-                } else null
+                // Save lossless BA snapshot for PC CUDA Global BA + gsplat 3DGS training (zero on-phone BA!).
+                val baSnapSaved = if (globalBaSnap != 0L) {
+                    VioRunner.saveGlobalBaSnapshotAndFree(globalBaSnap, File(s.sessionDir, "ba_snapshot.bin"))
+                } else false
+                if (vioTrace != null && vioTrace.isNotEmpty()) {
+                    runCatching { File(s.sessionDir, VioLoopTrajectoryPolisher.TRACE_FILE).writeBytes(vioTrace) }
+                }
+                runCatching {
+                    val jobJson = JSONObject()
+                        .put("session_id", s.sessionDir.name)
+                        .put("mode", "splat")
+                        .put("wide_to_vio_td_shift_sec", wideToVioTdShiftSec)
+                        .put("has_ba_snapshot", baSnapSaved)
+                        .put("photo_count", s.savedCount)
+                    File(s.sessionDir, PcOffloadClient.JOB_META_FILE).writeText(jobJson.toString(2))
+                }
+                ScanFlightLog.copyToSessionDir(s.sessionDir)
 
                 val finalCount = s.savedCount
                 val finalResolution = if (s.lastWidth > 0) "${s.lastWidth}×${s.lastHeight}" else "high-res"
                 val stereoSummary = buildString {
                     if (s.secondarySavedCount > 0 && rigBaselineMm != null) {
-                        append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide stereo rig pairs · %.1f mm baseline)".format(
+                        append(" (${s.primarySavedCount} Wide + ${s.secondarySavedCount} Ultrawide · %.1f mm baseline)".format(
                             Locale.US, rigBaselineMm,
                         ))
                     }
                     val domeCov = s.dome.coveredCount()
                     if (domeCov > 0) append(" · Dome $domeCov/${SplatDomeTracker.TOTAL_CELLS}")
-                    if (s.rejectedBlurryCount > 0) append(" · ${s.rejectedBlurryCount} blurry skipped")
-                    if (s.stereoMaskCount > 0) append(" · ${s.stereoMaskCount} instant stereo masks")
                     if (seedPts > 0) append(" · ${seedPts} metric seed pts")
-                    if (vioPolish != null) append("\n${vioPolish.summary()}")
                 }
-                val finalNote = "Saved $finalCount high-res photos ($finalResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
-                    "Tap Train Splat to mask, reconstruct, and train Cross3DGS."
 
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed && exporting == s.sessionDir) {
-                        doneProcessingActive = false
-                        doneProcessingFailed = false
                         splatFinishedDir = s.sessionDir
                         splatFinishedCount = finalCount
                         splatFinishedResolution = finalResolution
-                        copyNote = finalNote
-                        renderWizard()
+                        pcOffloadSessionDir = s.sessionDir
+                        pcOffloadMode = "splat"
+                        if (stNow.pcWorkerAutoSend) {
+                            startPcOffload(s.sessionDir, "splat")
+                        } else {
+                            doneProcessingActive = false
+                            doneProcessingFailed = false
+                            doneProgressPct = -1
+                            copyNote = "Saved $finalCount high-res photos ($finalResolution)$stereoSummary in ${s.sessionDir.name}.\n" +
+                                "Tap Send to PC to run CUDA Global BA + 3DGS Splat training and download .ply / .splat."
+                            renderWizard()
+                        }
                     }
                     resumeViewfinderAfterBackgroundWork(s.sessionDir)
                 }

@@ -63,11 +63,13 @@ class VioMemoryOverlay {
         private set
 
     private var cachedAnchors: FloatArray = FloatArray(0)
+    private var lastBaLocked: Boolean = false
 
     fun clear() {
         worldCount = 0
         fetchCounter = 0
         cachedAnchors = FloatArray(0)
+        lastBaLocked = false
         latest = null
     }
 
@@ -90,6 +92,7 @@ class VioMemoryOverlay {
             worldCount = 0
             fetchCounter = 0
             cachedAnchors = FloatArray(0)
+            lastBaLocked = false
             val dst = snapSlots[writeSlotIdx]
             dst.memBgCount = 0
             dst.memObjCount = 0
@@ -109,8 +112,12 @@ class VioMemoryOverlay {
             return
         }
 
+        val curBaLocked = vio.localMapBaLocked
+        val baLockChanged = curBaLocked != lastBaLocked
+        lastBaLocked = curBaLocked
+
         val tick = fetchCounter++
-        if (worldCount == 0 || (tick % 2) == 0) {
+        if (worldCount == 0 || baLockChanged || (tick % 2) == 0) {
             var n = 0
             val active = vio.getLiveLandmarks(300).let {
                 if (it.isNotEmpty() || hasNativeProjector) it else vio.getWorldLandmarks(256)
@@ -123,7 +130,7 @@ class VioMemoryOverlay {
                 wBuf[n * 4 + 3] = 0f
                 n++
             }
-            if (cachedAnchors.isEmpty() || (tick % 6) == 0) {
+            if (cachedAnchors.isEmpty() || baLockChanged || (tick % 6) == 0) {
                 cachedAnchors = vio.getLoopAnchorPointsWorld((MAX_POINTS - n).coerceAtLeast(0))
             }
             val anchors = cachedAnchors
@@ -153,7 +160,7 @@ class VioMemoryOverlay {
         dst.loopClosures = vio.loopClosureCount
         dst.lgMatches = vio.lastLgMatches
         dst.preScanActive = preScanActive
-        dst.baLocked = false
+        dst.baLocked = curBaLocked
         dst.vioInitialized = true
         latest = dst
         writeSlotIdx = 1 - writeSlotIdx

@@ -94,6 +94,20 @@ struct CreStereoEngine {
   std::vector<float> dispOut = std::vector<float>(N_FULL, 0.f);
   std::vector<float> depthOutTmp = std::vector<float>(N_FULL, 0.f);
   std::vector<uint8_t> outRgbTmp = std::vector<uint8_t>(N_FULL * 3, 0);
+
+  // Phase 6C: CREStereo vertical epipolar residual (ch1 = dy) filter & Wide<->UW drift telemetry.
+  bool hasDyStats = false;
+  float lastDyMed = 0.0f;
+  float lastDyRms = 0.0f;
+  float lastDySlopeX = 0.0f;
+  float lastDySlopeY = 0.0f;
+  float lastDyRejPct = 0.0f;
+  double dyEmaMed = 0.0;
+  double dyEmaRms = 0.0;
+  double dyEmaSlopeX = 0.0;
+  double dyEmaSlopeY = 0.0;
+  int dyEmaFrames = 0;
+  int dyDriftWarnStreak = 0;
 };
 
 std::mutex g_cre_mtx;
@@ -954,30 +968,138 @@ bool truncateCreStereoHalfRes(std::vector<uint8_t>& buf, std::vector<int>& outSk
 
 void readDisparityToFull(CreStereoEngine* e) {
   if (!e->halfResMode) {
+    e->hasDyStats = false;
     TfLiteTensorCopyToBuffer(e->outDisp, e->dispOut.data(), N_FULL * sizeof(float));
     return;
   }
   TfLiteTensorCopyToBuffer(e->outDisp, e->halfFlowOut.data(), N_HALF * 2 * sizeof(float));
-  // Channel 0 of [1, 2, 120, 160] is horizontal disparity in 160x120 px units (= 0.5x full-res disp).
-  // Bilinearly upsample 2x to 320x240 and scale by 2.0 to keep exact metric calibration with fRect_320.
-  const float* src = e->halfFlowOut.data();
+  // Channel 0 of [1, 2, 120, 160] is horizontal disparity `dx` in 160x120 px units (= 0.5x full-res disp).
+  // Channel 1 is vertical epipolar residual `dy` in 160x120 px units (= 0.5x full-res dy).
+  // Phase 6C:
+  //  1) Measure running median, RMS, and linear x/y slopes of full-res `dy` to monitor Wide<->UW
+  //     epipolar calibration drift automatically.
+  //  2) Bilinearly upsample both `dx` and `dy` 2x to 320x240 and reject occluded/specular/mismatched
+  //     disparity pixels where `|dy_full| > 0.75 px` (zeroed cleanly, never NaN).
+  const float* srcDx = e->halfFlowOut.data();
+  const float* srcDy = e->halfFlowOut.data() + N_HALF;
   float* dst = e->dispOut.data();
+
+  thread_local std::vector<float> dySamples;
+  dySamples.clear();
+  dySamples.reserve(N_HALF);
+  double dySqSum = 0.0;
+  double fitCnt = 0.0;
+  double sumDyFit = 0.0;
+  double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumYY = 0.0;
+  double sumXDy = 0.0, sumYDy = 0.0;
+  for (int hy = 0; hy < H_HALF; ++hy) {
+    const double yn = (static_cast<double>(hy) + 0.5) / static_cast<double>(H_HALF) - 0.5;
+    const float* rx = srcDx + hy * W_HALF;
+    const float* ry = srcDy + hy * W_HALF;
+    for (int hx = 0; hx < W_HALF; ++hx) {
+      const float dx = rx[hx];
+      const float dy = ry[hx];
+      if (!std::isfinite(dx) || !std::isfinite(dy)) continue;
+      if (std::fabs(dx) < 0.20f || std::fabs(dx) > 250.0f) continue;
+      const float dyFull = 2.0f * dy;
+      if (std::fabs(dyFull) > 20.0f) continue;
+      dySamples.push_back(dyFull);
+      dySqSum += static_cast<double>(dyFull) * static_cast<double>(dyFull);
+      if (std::fabs(dyFull) <= 2.5f) {
+        const double xn = (static_cast<double>(hx) + 0.5) / static_cast<double>(W_HALF) - 0.5;
+        fitCnt += 1.0;
+        sumDyFit += static_cast<double>(dyFull);
+        sumX += xn;
+        sumY += yn;
+        sumXX += xn * xn;
+        sumYY += yn * yn;
+        sumXDy += xn * static_cast<double>(dyFull);
+        sumYDy += yn * static_cast<double>(dyFull);
+      }
+    }
+  }
+
+  float dyMed = 0.0f, dyRms = 0.0f, dySlopeX = 0.0f, dySlopeY = 0.0f;
+  if (!dySamples.empty()) {
+    const size_t mid = dySamples.size() / 2;
+    std::nth_element(dySamples.begin(), dySamples.begin() + mid, dySamples.end());
+    dyMed = dySamples[mid];
+    dyRms = static_cast<float>(std::sqrt(dySqSum / static_cast<double>(dySamples.size())));
+    if (fitCnt >= 64.0) {
+      const double meanX = sumX / fitCnt;
+      const double meanY = sumY / fitCnt;
+      const double meanDy = sumDyFit / fitCnt;
+      const double varX = sumXX - fitCnt * meanX * meanX;
+      const double varY = sumYY - fitCnt * meanY * meanY;
+      if (varX > 1e-4) {
+        dySlopeX = static_cast<float>((sumXDy - fitCnt * meanX * meanDy) / varX);
+      }
+      if (varY > 1e-4) {
+        dySlopeY = static_cast<float>((sumYDy - fitCnt * meanY * meanDy) / varY);
+      }
+    }
+  }
+
+  constexpr float kMaxEpipolarDyPx = 0.75f;
+  int activeDispPx = 0;
+  int dyRejectedPx = 0;
   for (int y = 0; y < H_FULL; ++y) {
     const float fy = std::clamp((y + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(H_HALF - 1));
     const int y0 = (int)fy;
     const int y1 = (y0 + 1 < H_HALF) ? (y0 + 1) : y0;
     const float wy = fy - (float)y0;
-    const float* r0 = src + y0 * W_HALF;
-    const float* r1 = src + y1 * W_HALF;
+    const float* rx0 = srcDx + y0 * W_HALF;
+    const float* rx1 = srcDx + y1 * W_HALF;
+    const float* ry0 = srcDy + y0 * W_HALF;
+    const float* ry1 = srcDy + y1 * W_HALF;
     float* outRow = dst + y * W_FULL;
     for (int x = 0; x < W_FULL; ++x) {
       const float fx = std::clamp((x + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(W_HALF - 1));
       const int x0 = (int)fx;
       const int x1 = (x0 + 1 < W_HALF) ? (x0 + 1) : x0;
       const float wx = fx - (float)x0;
-      const float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
-      const float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
-      outRow[x] = 2.0f * (top + (bot - top) * wy);
+      const float topX = rx0[x0] + (rx0[x1] - rx0[x0]) * wx;
+      const float botX = rx1[x0] + (rx1[x1] - rx1[x0]) * wx;
+      const float dxFull = 2.0f * (topX + (botX - topX) * wy);
+      const float topY = ry0[x0] + (ry0[x1] - ry0[x0]) * wx;
+      const float botY = ry1[x0] + (ry1[x1] - ry1[x0]) * wx;
+      const float dyFull = 2.0f * (topY + (botY - topY) * wy);
+      const bool active = std::isfinite(dxFull) && std::fabs(dxFull) > 0.35f;
+      if (active) ++activeDispPx;
+      if (!std::isfinite(dyFull) || std::fabs(dyFull) > kMaxEpipolarDyPx) {
+        if (active) ++dyRejectedPx;
+        outRow[x] = 0.0f;
+      } else {
+        outRow[x] = dxFull;
+      }
+    }
+  }
+
+  e->hasDyStats = !dySamples.empty();
+  e->lastDyMed = dyMed;
+  e->lastDyRms = dyRms;
+  e->lastDySlopeX = dySlopeX;
+  e->lastDySlopeY = dySlopeY;
+  e->lastDyRejPct = (activeDispPx > 0)
+      ? (100.0f * static_cast<float>(dyRejectedPx) / static_cast<float>(activeDispPx))
+      : 0.0f;
+  if (e->hasDyStats) {
+    ++e->dyEmaFrames;
+    const double alpha = (e->dyEmaFrames <= 5) ? (1.0 / static_cast<double>(e->dyEmaFrames)) : 0.12;
+    e->dyEmaMed += alpha * (static_cast<double>(dyMed) - e->dyEmaMed);
+    e->dyEmaRms += alpha * (static_cast<double>(dyRms) - e->dyEmaRms);
+    e->dyEmaSlopeX += alpha * (static_cast<double>(dySlopeX) - e->dyEmaSlopeX);
+    e->dyEmaSlopeY += alpha * (static_cast<double>(dySlopeY) - e->dyEmaSlopeY);
+    const bool highDrift = (std::fabs(e->dyEmaMed) > 0.45) || (e->dyEmaRms > 0.65) ||
+                           (std::fabs(e->dyEmaSlopeX) > 0.60) || (std::fabs(e->dyEmaSlopeY) > 0.60);
+    if (highDrift) {
+      ++e->dyDriftWarnStreak;
+      if (e->dyDriftWarnStreak == 10 || (e->dyDriftWarnStreak > 10 && (e->dyDriftWarnStreak % 30) == 0)) {
+        CLOGW("Wide<->UW epipolar drift alert (streak=%d): dyEma[med=%+.2fpx rms=%.2fpx sx=%+.2f sy=%+.2f] rej=%.1f%%",
+              e->dyDriftWarnStreak, e->dyEmaMed, e->dyEmaRms, e->dyEmaSlopeX, e->dyEmaSlopeY, e->lastDyRejPct);
+      }
+    } else {
+      e->dyDriftWarnStreak = 0;
     }
   }
 }
@@ -1444,10 +1566,13 @@ static jboolean runCreStereoOnRectifiedLocked(
       }
     }
     const int finCnt = N_FULL - nanCnt - satCnt;
-    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] ctr=%.1fcm med=%.1fcm valid=%.1f%% ncc[dx=%d dy=%d r=%.2f] meanL=%.0f meanR=%.0f",
+    CLOG("CREStereo #%d [%s] infer=%.1fms rect=%.1fms disp[min=%.2f max=%.2f mean=%.2f] ctr=%.1fcm med=%.1fcm valid=%.1f%% dy[med=%+.2f rms=%.2f sx=%+.2f sy=%+.2f rej=%.1f%% ema=%+.2f/%.2f] ncc[dx=%d dy=%d r=%.2f] meanL=%.0f meanR=%.0f",
          g_cre->inferCount, g_cre->backendName.c_str(), inferMs, rectMs,
          (N_FULL - nanCnt) > 0 ? rawMin : 0.f, (N_FULL - nanCnt) > 0 ? rawMax : 0.f, finCnt > 0 ? (rawSum / finCnt) : 0.0,
-         centerM * 100.0, med * 100.0, validPct, bestDx, bestDy, bestR, meanL, meanR);
+         centerM * 100.0, med * 100.0, validPct,
+         g_cre->lastDyMed, g_cre->lastDyRms, g_cre->lastDySlopeX, g_cre->lastDySlopeY, g_cre->lastDyRejPct,
+         g_cre->dyEmaMed, g_cre->dyEmaRms,
+         bestDx, bestDy, bestR, meanL, meanR);
   }
 
   if (jOutDisp && env->GetArrayLength(jOutDisp) >= N_FULL) {

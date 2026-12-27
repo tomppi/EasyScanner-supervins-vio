@@ -1,10 +1,13 @@
 package com.rawmechatronics.easyscanner
 
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Geometry-driven Live Laser Autofocus that detects **where the scanned object breaks the
@@ -46,6 +49,11 @@ class LaserAfSpotTracker(
         val spanU1: Float = Float.NaN,
         val spanV1: Float = Float.NaN,
         val maxProtrusionMm: Float = 0f,
+        /** Median 3D world-space anchor of the winning object cluster (metres, NaN if pre-VIO). */
+        val worldX: Double = Double.NaN,
+        val worldY: Double = Double.NaN,
+        val worldZ: Double = Double.NaN,
+        val sourceTag: String = "",
     )
 
     /** Live UI snapshot rendered by [OverlayView] right on the detected laser object break. */
@@ -54,6 +62,10 @@ class LaserAfSpotTracker(
         val hasLaser: Boolean = false,
         val mode: DetectionMode = DetectionMode.NONE,
         val holdingJump: Boolean = false,
+        /** True when a big focus jump was outright rejected during active scanning (never times out). */
+        val rejectedJump: Boolean = false,
+        /** True during active capture when focus is changing faster than safe scan tracking speed. */
+        val focusTooFast: Boolean = false,
         val jumpProgress: Float = 0f,
         val focusCm: Int = 0,
         val pendingCm: Int = 0,
@@ -70,33 +82,269 @@ class LaserAfSpotTracker(
         val clampedRange: Boolean = false,
         /** Unclamped raw laser distance in cm (0 when unknown). */
         val rawCm: Int = 0,
+        /** True when focus is smoothly held on the last confirmed 3D object world point via live VIO. */
+        val vioHolding: Boolean = false,
     )
+
+    /**
+     * Lightweight online world-space dominant background-plane learner for **immovable / box-free**
+     * objects (horizontal desks, tilted tables, OR vertical walls — arbitrary 3D orientation).
+     * Converges within ~1 second of live laser sweeps via deterministic 80-iter RANSAC + 3x3 Jacobi SVD.
+     */
+    class OnlineWorldPlaneLearner {
+        data class Plane3D(val nx: Double, val ny: Double, val nz: Double, val d: Double) {
+            fun signedDistMeters(wx: Double, wy: Double, wz: Double): Double =
+                nx * wx + ny * wy + nz * wz + d
+        }
+
+        private val wxs = DoubleArray(MAX_BUFFER_PTS)
+        private val wys = DoubleArray(MAX_BUFFER_PTS)
+        private val wzs = DoubleArray(MAX_BUFFER_PTS)
+        private var count = 0
+        private var frameTick = 0
+        private var lastFitCount = 0
+
+        @Volatile
+        var plane: Plane3D? = null
+            private set
+
+        fun reset() {
+            count = 0
+            frameTick = 0
+            lastFitCount = 0
+            plane = null
+        }
+
+        fun feedCameraPoints(laserCamMm: FloatArray, pointCount: Int, worldPose: RigidPose) {
+            if (count >= MAX_BUFFER_PTS || pointCount < 6 || laserCamMm.size < pointCount * 3) return
+            val tick = frameTick++
+            if (tick % SAMPLE_FRAME_STRIDE != 0) return
+
+            val r = worldPose.r
+            val t = worldPose.t
+            var i = 0
+            while (i < pointCount && count < MAX_BUFFER_PTS) {
+                val x = laserCamMm[i * 3].toDouble()
+                val y = laserCamMm[i * 3 + 1].toDouble()
+                val z = laserCamMm[i * 3 + 2].toDouble()
+                if (x.isFinite() && y.isFinite() && z.isFinite() && z in 80.0..1200.0) {
+                    val dx = x * 0.001 - t[0]
+                    val dy = y * 0.001 - t[1]
+                    val dz = z * 0.001 - t[2]
+                    val wx = r[0] * dx + r[3] * dy + r[6] * dz
+                    val wy = r[1] * dx + r[4] * dy + r[7] * dz
+                    val wz = r[2] * dx + r[5] * dy + r[8] * dz
+                    if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+                        wxs[count] = wx
+                        wys[count] = wy
+                        wzs[count] = wz
+                        count++
+                    }
+                }
+                i += SAMPLE_PT_STRIDE
+            }
+
+            if (count >= MIN_FIT_PTS && (lastFitCount == 0 || count - lastFitCount >= FIT_MILESTONE_STEP || count == MAX_BUFFER_PTS)) {
+                lastFitCount = count
+                fitPlaneLocked(count)
+            }
+        }
+
+        internal fun feedWorldPointsDirect(xs: DoubleArray, ys: DoubleArray, zs: DoubleArray, n: Int) {
+            val take = min(n, MAX_BUFFER_PTS - count).coerceAtLeast(0)
+            for (i in 0 until take) {
+                if (xs[i].isFinite() && ys[i].isFinite() && zs[i].isFinite()) {
+                    wxs[count] = xs[i]
+                    wys[count] = ys[i]
+                    wzs[count] = zs[i]
+                    count++
+                }
+            }
+            if (count >= MIN_FIT_PTS) {
+                lastFitCount = count
+                fitPlaneLocked(count)
+            }
+        }
+
+        private fun fitPlaneLocked(n: Int) {
+            var rng = 0x2545F4914F6CDD1DUL.toLong() xor (n.toLong() shl 11)
+            fun nextInt(bound: Int): Int {
+                rng = rng * 6364136223846793005L + 1442695040888963407L
+                return ((rng ushr 17) % bound).toInt()
+            }
+            var bestCount = 0
+            var bestNx = 0.0; var bestNy = 0.0; var bestNz = 1.0; var bestD = 0.0
+            for (iter in 0 until ONLINE_RANSAC_ITERS) {
+                val i0 = nextInt(n)
+                val i1 = nextInt(n)
+                val i2 = nextInt(n)
+                if (i0 == i1 || i1 == i2 || i0 == i2) continue
+                val ax = wxs[i1] - wxs[i0]; val ay = wys[i1] - wys[i0]; val az = wzs[i1] - wzs[i0]
+                val bx = wxs[i2] - wxs[i0]; val by = wys[i2] - wys[i0]; val bz = wzs[i2] - wzs[i0]
+                var nx = ay * bz - az * by
+                var ny = az * bx - ax * bz
+                var nz = ax * by - ay * bx
+                val len = sqrt(nx * nx + ny * ny + nz * nz)
+                if (len < 1e-6) continue
+                nx /= len; ny /= len; nz /= len
+                val d = -(nx * wxs[i0] + ny * wys[i0] + nz * wzs[i0])
+                var inl = 0
+                for (k in 0 until n) {
+                    if (abs(nx * wxs[k] + ny * wys[k] + nz * wzs[k] + d) <= ONLINE_INLIER_THRESH_M) inl++
+                }
+                if (inl > bestCount) {
+                    bestCount = inl
+                    bestNx = nx; bestNy = ny; bestNz = nz; bestD = d
+                }
+            }
+            val minReq = max(60, (n * 35) / 100)
+            if (bestCount < minReq) return
+            val inlIdx = IntArray(n)
+            var inlN = 0
+            for (k in 0 until n) {
+                if (abs(bestNx * wxs[k] + bestNy * wys[k] + bestNz * wzs[k] + bestD) <= ONLINE_INLIER_THRESH_M) {
+                    inlIdx[inlN++] = k
+                }
+            }
+            if (inlN < minReq) return
+            val refined = PreScanTableSurface.refinePlaneJacobi(
+                wxs, wys, wzs, inlIdx, inlN, enforcePositiveZ = false,
+            ) ?: doubleArrayOf(bestNx, bestNy, bestNz, bestD)
+            if (refined[0].isFinite() && refined[1].isFinite() && refined[2].isFinite() && refined[3].isFinite()) {
+                plane = Plane3D(refined[0], refined[1], refined[2], refined[3])
+            }
+        }
+
+        companion object {
+            private const val MAX_BUFFER_PTS = 600
+            private const val MIN_FIT_PTS = 150
+            private const val FIT_MILESTONE_STEP = 150
+            private const val SAMPLE_FRAME_STRIDE = 3
+            private const val SAMPLE_PT_STRIDE = 10
+            private const val ONLINE_RANSAC_ITERS = 80
+            private const val ONLINE_INLIER_THRESH_M = 0.004
+        }
+    }
 
     @Volatile
     var hudState: HudState = HudState()
         private set
+
+    /**
+     * Optional Dual-Pixel PDAF `Z_true -> D_cmd` map so Live Laser AF commands true sharp focus
+     * on `APPROXIMATE`-calibrated VCM lenses while keeping HUD distances in real metric cm.
+     */
+    @Volatile
+    var focusDistanceMap: FocusIntrinsicsModel.FocusDistanceMap? = null
 
     @Volatile
     private var smoothedD: Double = Double.NaN
     private var pendingJumpD: Double = Double.NaN
     private var pendingJumpStartMs: Long = 0L
     private var lastLaserSeenMs: Long = 0L
+    private var lastUpdateMs: Long = 0L
+    private var prevTargetD: Double = Double.NaN
+    private var focusRateEmaDPerSec: Double = 0.0
+    private var focusTooFastUntilMs: Long = 0L
+
+    /** Online world-space background-plane learner for immovable / box-free scans. */
+    private val onlinePlaneLearner = OnlineWorldPlaneLearner()
+    val onlineBackgroundPlane: OnlineWorldPlaneLearner.Plane3D?
+        get() = onlinePlaneLearner.plane
+
+    private var hasSeenObjectBreak: Boolean = false
+    private var lastObjWorldX: Double = Double.NaN
+    private var lastObjWorldY: Double = Double.NaN
+    private var lastObjWorldZ: Double = Double.NaN
+    private var nearStreakCount: Int = 0
+    private var nearStreakMinD: Double = 0.0
+    private var nearStreakMaxD: Double = 0.0
+    private var nearStreakLastMs: Long = 0L
+    private var boxEmptySinceMs: Long = 0L
 
     /** Latest tracked focus diopters (`Double.NaN` before initial lock), used for cluster continuity. */
     val currentDiopters: Double
         get() = smoothedD
+
+    fun feedOnlineBackgroundPlane(laserCamMm: FloatArray, pointCount: Int, worldPose: RigidPose) {
+        onlinePlaneLearner.feedCameraPoints(laserCamMm, pointCount, worldPose)
+    }
+
+    /**
+     * True when a boxed scan has NEVER seen an object >= 4.5 mm tall for >= 600 ms (e.g. flat PCB
+     * or coin lying inside the 3D Box), enabling graceful flat-surface focus acquisition.
+     */
+    fun shouldAllowFlatBoxFallback(nowMs: Long): Boolean =
+        !hasSeenObjectBreak && boxEmptySinceMs > 0L && (nowMs - boxEmptySinceMs) >= FLAT_BOX_FALLBACK_MS
 
     fun reset() {
         smoothedD = Double.NaN
         pendingJumpD = Double.NaN
         pendingJumpStartMs = 0L
         lastLaserSeenMs = 0L
+        lastUpdateMs = 0L
+        prevTargetD = Double.NaN
+        focusRateEmaDPerSec = 0.0
+        focusTooFastUntilMs = 0L
+        hasSeenObjectBreak = false
+        lastObjWorldX = Double.NaN
+        lastObjWorldY = Double.NaN
+        lastObjWorldZ = Double.NaN
+        nearStreakCount = 0
+        nearStreakMinD = 0.0
+        nearStreakMaxD = 0.0
+        nearStreakLastMs = 0L
+        boxEmptySinceMs = 0L
+        onlinePlaneLearner.reset()
         hudState = HudState()
+    }
+
+    private fun recordObjectWorldAnchor(reading: SpotReading) {
+        if (reading.worldX.isFinite() && reading.worldY.isFinite() && reading.worldZ.isFinite()) {
+            lastObjWorldX = reading.worldX
+            lastObjWorldY = reading.worldY
+            lastObjWorldZ = reading.worldZ
+        }
+    }
+
+    private fun computeVioHoldCmdDiopters(
+        worldPose: RigidPose?,
+        clampDiopters: (Double) -> Double,
+    ): Double {
+        if (worldPose == null || !hasSeenObjectBreak) return Double.NaN
+        if (!lastObjWorldX.isFinite() || !lastObjWorldY.isFinite() || !lastObjWorldZ.isFinite()) return Double.NaN
+        val pc = worldPose.worldToCamera(lastObjWorldX, lastObjWorldY, lastObjWorldZ)
+        val zCamM = pc[2]
+        if (!zCamM.isFinite() || zCamM !in 0.10..1.20) return Double.NaN
+        val trueD = 1.0 / zCamM
+        val rawCmd = focusDistanceMap?.commandDioptersForTrueD(trueD, maxDiopters = 14.0) ?: trueD
+        val clamped = clampDiopters(rawCmd)
+        return if (clamped.isFinite() && clamped > 0.15) clamped else Double.NaN
+    }
+
+    private fun applyVioHoldStep(vioCmdD: Double, dtSec: Double): Boolean {
+        if (!vioCmdD.isFinite() || !smoothedD.isFinite()) return false
+        val dd = vioCmdD - smoothedD
+        if (abs(dd) >= VIO_HOLD_DEADBAND_D) {
+            val maxStep = VIO_HOLD_SLEW_D_PER_SEC * dtSec
+            smoothedD += (dd * 0.35).coerceIn(-maxStep, maxStep)
+        }
+        return true
+    }
+
+    private fun commandDioptersToTrueCm(cmdD: Double): Int {
+        if (!cmdD.isFinite() || cmdD <= 0.05) return 0
+        val distM = focusDistanceMap?.trueDistanceMForCommandD(cmdD) ?: (1.0 / cmdD)
+        return if (distM.isFinite() && distM > 0.05) (distM * 100.0).roundToInt() else 0
     }
 
     /**
      * Advances the Laser AF state machine with the latest [reading] (or `null` when no valid
-     * laser stripe is visible) at monotonic time [nowMs].
+     * foreground laser stripe is visible) at monotonic time [nowMs].
+     *
+     * When [worldPose] is provided and a 3D object break has been confirmed, sweeping off the
+     * object onto the table/background (or out of the 3D Box) smoothly holds focus pinned to the
+     * last confirmed 3D object world point using live VIO camera motion instead of chasing the desk.
      *
      * Returns the target diopter to push to the camera, or `Float.NaN` if no focus has been
      * established yet.
@@ -105,49 +353,85 @@ class LaserAfSpotTracker(
         reading: SpotReading?,
         nowMs: Long,
         scanning: Boolean = false,
+        worldPose: RigidPose? = null,
         clampDiopters: (Double) -> Double = { it.coerceIn(0.25, 10.0) },
     ): Float {
         if (reading == null || !reading.diopters.isFinite() || reading.diopters <= 0.15f) {
             pendingJumpD = Double.NaN
             pendingJumpStartMs = 0L
+            nearStreakCount = 0
+            if (!hasSeenObjectBreak && boxEmptySinceMs == 0L) {
+                boxEmptySinceMs = nowMs
+            }
             val hasCur = smoothedD.isFinite() && smoothedD > 0.15
+            var vioHoldActive = false
+            if (hasCur && scanning && hasSeenObjectBreak) {
+                val vioCmdD = computeVioHoldCmdDiopters(worldPose, clampDiopters)
+                if (vioCmdD.isFinite()) {
+                    val rawDtMs = if (lastUpdateMs > 0L) (nowMs - lastUpdateMs).coerceAtLeast(1L) else 17L
+                    val dtSec = rawDtMs.coerceIn(1L, 250L) * 0.001
+                    lastUpdateMs = nowMs
+                    vioHoldActive = applyVioHoldStep(vioCmdD, dtSec)
+                }
+            }
             val lostMs = if (lastLaserSeenMs > 0L) (nowMs - lastLaserSeenMs).coerceAtLeast(0L) else Long.MAX_VALUE
             hudState = HudState(
                 hasFocus = hasCur,
                 hasLaser = false,
                 mode = DetectionMode.NONE,
-                holdingJump = false,
+                holdingJump = vioHoldActive,
                 jumpProgress = 0f,
-                focusCm = if (hasCur) (100.0 / smoothedD).roundToInt() else 0,
+                focusCm = if (hasCur) commandDioptersToTrueCm(smoothedD) else 0,
                 pendingCm = 0,
                 laserLostMs = lostMs,
                 clampedRange = false,
                 rawCm = 0,
+                vioHolding = vioHoldActive,
             )
             return if (hasCur) smoothedD.toFloat() else Float.NaN
         }
 
-        val rawD = reading.diopters.toDouble()
-        val targetD = clampDiopters(rawD)
+        val rawTrueD = reading.diopters.toDouble()
+        val rawCmdD = focusDistanceMap?.commandDioptersForTrueD(rawTrueD, maxDiopters = 14.0) ?: rawTrueD
+        if (!rawCmdD.isFinite() || rawCmdD <= 0.15) {
+            return if (smoothedD.isFinite()) smoothedD.toFloat() else Float.NaN
+        }
+        val targetD = clampDiopters(rawCmdD)
         if (!targetD.isFinite() || targetD <= 0.15) {
             return if (smoothedD.isFinite()) smoothedD.toFloat() else Float.NaN
         }
         lastLaserSeenMs = nowMs
-        val isClamped = abs(targetD - rawD) > 0.25
-        val rawCmVal = (100.0 / rawD).roundToInt()
+        val isClamped = abs(targetD - rawCmdD) > 0.25
+        val rawCmVal = if (reading.distanceM.isFinite() && reading.distanceM > 0.05f) {
+            (reading.distanceM * 100f).roundToInt()
+        } else {
+            (100.0 / rawTrueD).roundToInt()
+        }
 
         // First acquisition locks immediately so the lens is sharp right away.
         if (!smoothedD.isFinite()) {
             smoothedD = targetD
             pendingJumpD = Double.NaN
             pendingJumpStartMs = 0L
+            nearStreakCount = 0
+            lastUpdateMs = nowMs
+            prevTargetD = targetD
+            focusRateEmaDPerSec = 0.0
+            focusTooFastUntilMs = 0L
+            if (reading.mode == DetectionMode.OBJECT_BREAK) {
+                hasSeenObjectBreak = true
+                boxEmptySinceMs = 0L
+                recordObjectWorldAnchor(reading)
+            }
             hudState = HudState(
                 hasFocus = true,
                 hasLaser = true,
                 mode = reading.mode,
                 holdingJump = false,
+                rejectedJump = false,
+                focusTooFast = false,
                 jumpProgress = 0f,
-                focusCm = (100.0 / smoothedD).roundToInt(),
+                focusCm = commandDioptersToTrueCm(smoothedD),
                 pendingCm = 0,
                 readU = reading.readU,
                 readV = reading.readV,
@@ -159,17 +443,161 @@ class LaserAfSpotTracker(
                 laserLostMs = 0L,
                 clampedRange = isClamped,
                 rawCm = rawCmVal,
+                vioHolding = false,
             )
             return smoothedD.toFloat()
+        }
+
+        val rawDtMs = if (lastUpdateMs > 0L) (nowMs - lastUpdateMs).coerceAtLeast(1L) else 17L
+        val dtSec = rawDtMs.coerceIn(1L, 250L) * 0.001
+        lastUpdateMs = nowMs
+        if (!scanning) {
+            prevTargetD = targetD
+            focusRateEmaDPerSec = 0.0
+            focusTooFastUntilMs = 0L
+            nearStreakCount = 0
+        } else if (rawDtMs > 300L) {
+            focusRateEmaDPerSec = 0.0
         }
 
         val deltaD = targetD - smoothedD // negative = jumping farther (e.g. 25 cm -> 50 cm)
         val isFarJump = -deltaD >= farJumpDiopterThresh
         val isNearJump = deltaD >= nearJumpDiopterThresh
 
+        // Asymmetric "off-object" gate during active scanning: once an object break has been locked,
+        // ANY FLAT_LINE reading >= 0.15 D farther than current focus holds (and tracks VIO world
+        // anchor if available) instead of chasing a table or wall 0.3–0.8 D behind the object.
+        if (scanning && reading.mode == DetectionMode.FLAT_LINE && hasSeenObjectBreak && -deltaD >= ASYMMETRIC_FLAT_HOLD_D) {
+            pendingJumpD = Double.NaN
+            pendingJumpStartMs = 0L
+            nearStreakCount = 0
+            val vioCmdD = computeVioHoldCmdDiopters(worldPose, clampDiopters)
+            val vioHoldActive = applyVioHoldStep(vioCmdD, dtSec)
+            if (isFarJump) {
+                focusTooFastUntilMs = nowMs + FOCUS_TOO_FAST_HOLD_MS
+            }
+            hudState = HudState(
+                hasFocus = true,
+                hasLaser = true,
+                mode = reading.mode,
+                holdingJump = true,
+                rejectedJump = isFarJump,
+                focusTooFast = isFarJump,
+                jumpProgress = 0f,
+                focusCm = commandDioptersToTrueCm(smoothedD),
+                pendingCm = commandDioptersToTrueCm(targetD),
+                readU = reading.readU,
+                readV = reading.readV,
+                spanU0 = reading.spanU0,
+                spanV0 = reading.spanV0,
+                spanU1 = reading.spanU1,
+                spanV1 = reading.spanV1,
+                objectPointCount = reading.pointCount,
+                laserLostMs = 0L,
+                clampedRange = isClamped,
+                rawCm = rawCmVal,
+                vioHolding = vioHoldActive,
+            )
+            return smoothedD.toFloat()
+        }
+
         if (isFarJump || isNearJump) {
+            // During active scanning:
+            // - Far jumps are ALWAYS outright rejected (and held via VIO 3D world point when available).
+            // - Near jumps reject 1..3-frame reflection glitches, while a sustained genuine closer
+            //   OBJECT_BREAK (>= 4 consecutive frames within 0.35 D) smoothly glides forward so focus
+            //   never gets permanently trapped behind the object!
+            if (scanning) {
+                pendingJumpD = Double.NaN
+                pendingJumpStartMs = 0L
+                if (isNearJump && reading.mode == DetectionMode.OBJECT_BREAK) {
+                    val contiguous = nearStreakCount > 0 && (nowMs - nearStreakLastMs) in 1L..NEAR_STREAK_MAX_GAP_MS
+                    if (contiguous) {
+                        val nextMin = min(nearStreakMinD, targetD)
+                        val nextMax = max(nearStreakMaxD, targetD)
+                        if (nextMax - nextMin <= NEAR_STREAK_MAX_SPREAD_D) {
+                            nearStreakCount++
+                            nearStreakMinD = nextMin
+                            nearStreakMaxD = nextMax
+                            nearStreakLastMs = nowMs
+                        } else {
+                            nearStreakCount = 1
+                            nearStreakMinD = targetD
+                            nearStreakMaxD = targetD
+                            nearStreakLastMs = nowMs
+                        }
+                    } else {
+                        nearStreakCount = 1
+                        nearStreakMinD = targetD
+                        nearStreakMaxD = targetD
+                        nearStreakLastMs = nowMs
+                    }
+                    if (nearStreakCount >= NEAR_STREAK_REQUIRED_FRAMES) {
+                        hasSeenObjectBreak = true
+                        boxEmptySinceMs = 0L
+                        recordObjectWorldAnchor(reading)
+                        prevTargetD = targetD
+                        val maxStep = NEAR_RECOVERY_SLEW_D_PER_SEC * dtSec
+                        smoothedD += (deltaD * 0.55).coerceIn(-maxStep, maxStep)
+                        hudState = HudState(
+                            hasFocus = true,
+                            hasLaser = true,
+                            mode = reading.mode,
+                            holdingJump = false,
+                            rejectedJump = false,
+                            focusTooFast = nowMs <= focusTooFastUntilMs,
+                            jumpProgress = 0f,
+                            focusCm = commandDioptersToTrueCm(smoothedD),
+                            pendingCm = 0,
+                            readU = reading.readU,
+                            readV = reading.readV,
+                            spanU0 = reading.spanU0,
+                            spanV0 = reading.spanV0,
+                            spanU1 = reading.spanU1,
+                            spanV1 = reading.spanV1,
+                            objectPointCount = reading.pointCount,
+                            laserLostMs = 0L,
+                            clampedRange = isClamped,
+                            rawCm = rawCmVal,
+                            vioHolding = false,
+                        )
+                        return smoothedD.toFloat()
+                    }
+                } else {
+                    nearStreakCount = 0
+                }
+                val vioHoldActive = if (isFarJump) {
+                    applyVioHoldStep(computeVioHoldCmdDiopters(worldPose, clampDiopters), dtSec)
+                } else false
+                focusTooFastUntilMs = nowMs + FOCUS_TOO_FAST_HOLD_MS
+                hudState = HudState(
+                    hasFocus = true,
+                    hasLaser = true,
+                    mode = reading.mode,
+                    holdingJump = true,
+                    rejectedJump = true,
+                    focusTooFast = true,
+                    jumpProgress = 0f,
+                    focusCm = commandDioptersToTrueCm(smoothedD),
+                    pendingCm = commandDioptersToTrueCm(targetD),
+                    readU = reading.readU,
+                    readV = reading.readV,
+                    spanU0 = reading.spanU0,
+                    spanV0 = reading.spanV0,
+                    spanU1 = reading.spanU1,
+                    spanV1 = reading.spanV1,
+                    objectPointCount = reading.pointCount,
+                    laserLostMs = 0L,
+                    clampedRange = isClamped,
+                    rawCm = rawCmVal,
+                    vioHolding = vioHoldActive,
+                )
+                return smoothedD.toFloat()
+            }
+
+            // Idle preview (before Start Scan): hold briefly so deliberate re-framing to a different
+            // object still works, while brief slips off an edge never jerk focus away.
             val requiredDelayMs = when {
-                isFarJump && scanning -> scanningFarJumpDelayMs
                 isFarJump && reading.mode == DetectionMode.FLAT_LINE -> flatFarJumpDelayMs
                 isFarJump -> objectFarJumpDelayMs
                 else -> nearJumpDelayMs
@@ -188,9 +616,11 @@ class LaserAfSpotTracker(
                     hasLaser = true,
                     mode = reading.mode,
                     holdingJump = true,
+                    rejectedJump = false,
+                    focusTooFast = false,
                     jumpProgress = progress,
-                    focusCm = (100.0 / smoothedD).roundToInt(),
-                    pendingCm = (100.0 / pendingJumpD).roundToInt(),
+                    focusCm = commandDioptersToTrueCm(smoothedD),
+                    pendingCm = commandDioptersToTrueCm(pendingJumpD),
                     readU = reading.readU,
                     readV = reading.readV,
                     spanU0 = reading.spanU0,
@@ -201,11 +631,17 @@ class LaserAfSpotTracker(
                     laserLostMs = 0L,
                     clampedRange = isClamped,
                     rawCm = rawCmVal,
+                    vioHolding = false,
                 )
                 return smoothedD.toFloat()
             }
             val glideAlpha = if (isFarJump) 0.26 else 0.48
             smoothedD = smoothedD * (1.0 - glideAlpha) + pendingJumpD * glideAlpha
+            if (reading.mode == DetectionMode.OBJECT_BREAK) {
+                hasSeenObjectBreak = true
+                boxEmptySinceMs = 0L
+                recordObjectWorldAnchor(reading)
+            }
             if (abs(smoothedD - pendingJumpD) < min(farJumpDiopterThresh, nearJumpDiopterThresh) * 0.6) {
                 pendingJumpD = Double.NaN
                 pendingJumpStartMs = 0L
@@ -213,17 +649,46 @@ class LaserAfSpotTracker(
         } else {
             pendingJumpD = Double.NaN
             pendingJumpStartMs = 0L
-            val alpha = if (deltaD > 0.0) 0.55 else 0.35
-            smoothedD = smoothedD * (1.0 - alpha) + targetD * alpha
+            nearStreakCount = 0
+            if (reading.mode == DetectionMode.OBJECT_BREAK) {
+                hasSeenObjectBreak = true
+                boxEmptySinceMs = 0L
+                recordObjectWorldAnchor(reading)
+            }
+            if (scanning) {
+                if (prevTargetD.isFinite()) {
+                    val instRate = abs(targetD - prevTargetD) / dtSec
+                    focusRateEmaDPerSec = focusRateEmaDPerSec * 0.72 + min(instRate, 16.0) * 0.28
+                }
+                prevTargetD = targetD
+                // During active scanning, keep tracking responsive with a light deadband and generous
+                // slew cap so normal smooth hand motion never lags behind into the jump guard.
+                if (abs(deltaD) >= SCAN_DEADBAND_D) {
+                    val alpha = if (deltaD > 0.0) 0.55 else 0.42
+                    val rawStep = deltaD * alpha
+                    val maxStep = SCAN_MAX_SLEW_D_PER_SEC * dtSec
+                    val slewSaturated = abs(rawStep) > maxStep && abs(deltaD) >= FOCUS_LAG_WARN_D
+                    smoothedD += rawStep.coerceIn(-maxStep, maxStep)
+                    if (slewSaturated || focusRateEmaDPerSec >= FOCUS_TOO_FAST_RATE_D_PER_SEC) {
+                        focusTooFastUntilMs = nowMs + FOCUS_TOO_FAST_HOLD_MS
+                    }
+                }
+            } else {
+                val alpha = if (deltaD > 0.0) 0.60 else 0.45
+                smoothedD = smoothedD * (1.0 - alpha) + targetD * alpha
+            }
         }
 
+        val tooFastNow = scanning && nowMs <= focusTooFastUntilMs
         hudState = HudState(
             hasFocus = true,
             hasLaser = true,
             mode = reading.mode,
             holdingJump = false,
+            rejectedJump = false,
+            focusTooFast = tooFastNow,
             jumpProgress = 0f,
-            focusCm = (100.0 / smoothedD).roundToInt(),
+            focusCm = commandDioptersToTrueCm(smoothedD),
             pendingCm = 0,
             readU = reading.readU,
             readV = reading.readV,
@@ -235,6 +700,7 @@ class LaserAfSpotTracker(
             laserLostMs = 0L,
             clampedRange = isClamped,
             rawCm = rawCmVal,
+            vioHolding = false,
         )
         return smoothedD.toFloat()
     }
@@ -242,19 +708,50 @@ class LaserAfSpotTracker(
     companion object {
         /** Elapsed time without a valid 3D laser reading before warning the user that Laser AF lost tracking. */
         const val LASER_LOST_WARN_MS = 1500L
-        /** Diopter drop threshold for a distant jump (e.g. 25 cm / 4.0 D -> 28.5+ cm / <= 3.55 D). */
-        const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.45
-        /** Diopter rise threshold for a large near jump (e.g. 50 cm / 2.0 D -> 34 cm / 2.9 D). */
-        const val DEFAULT_NEAR_JUMP_DIOPTER_THRESH = 0.90
+        /** Diopter drop threshold for a big distant jump (e.g. 25 cm / 4.0 D -> 33+ cm / <= 3.1 D). */
+        const val DEFAULT_FAR_JUMP_DIOPTER_THRESH = 0.90
+        /** Diopter rise threshold for a big near jump (e.g. 33 cm / 3.0 D -> 25 cm / >= 3.95 D). */
+        const val DEFAULT_NEAR_JUMP_DIOPTER_THRESH = 0.95
+        /** Maximum VCM focus slew rate during active scanning (diopters/sec). */
+        const val SCAN_MAX_SLEW_D_PER_SEC = 4.5
+        /** Small deadband during active scanning (diopters) so tiny surface ripples don't jitter VCM. */
+        const val SCAN_DEADBAND_D = 0.03
+        /** Raw laser focus-change rate (diopters/sec) that triggers the capture "Slow down" indicator. */
+        const val FOCUS_TOO_FAST_RATE_D_PER_SEC = 4.0
+        /** Minimum focus lag (diopters) while slew-saturated to trigger the capture "Slow down" indicator. */
+        const val FOCUS_LAG_WARN_D = 0.35
+        /** Hold duration (ms) for the "Slow down" indicator so it stays legible without lingering. */
+        const val FOCUS_TOO_FAST_HOLD_MS = 450L
         /** Hold duration when slipping off an object onto a clean flat background line (idle preview). */
         const val DEFAULT_FLAT_FAR_JUMP_DELAY_MS = 2000L
         /** Hold duration when jumping farther onto another detected object break (idle preview). */
         const val DEFAULT_OBJECT_FAR_JUMP_DELAY_MS = 2000L
-        /** Hold duration before switching focus to a more distant point during active scanning (5.0 s). */
+        /** Legacy constant retained for binary compatibility (scanning now outright rejects big jumps). */
         const val DEFAULT_SCANNING_FAR_JUMP_DELAY_MS = 5000L
-        /** Brief glitch-filter hold before allowing a sudden jump much closer. */
-        const val DEFAULT_NEAR_JUMP_DELAY_MS = 120L
-        private const val JUMP_CONSISTENCY_D = 0.70
+        /** Brief glitch-filter hold before allowing a sudden jump much closer (idle preview). */
+        const val DEFAULT_NEAR_JUMP_DELAY_MS = 350L
+        /** Asymmetric off-object FLAT_LINE hold threshold during active scanning (diopters behind object). */
+        const val ASYMMETRIC_FLAT_HOLD_D = 0.15
+        /** Consecutive tight OBJECT_BREAK frames (~120 ms) required to recover from a big near jump. */
+        const val NEAR_STREAK_REQUIRED_FRAMES = 4
+        const val NEAR_STREAK_MAX_GAP_MS = 250L
+        const val NEAR_STREAK_MAX_SPREAD_D = 0.35
+        const val NEAR_RECOVERY_SLEW_D_PER_SEC = 5.0
+        const val VIO_HOLD_SLEW_D_PER_SEC = 3.5
+        const val VIO_HOLD_DEADBAND_D = 0.02
+        private const val FLAT_BOX_FALLBACK_MS = 600L
+        private const val JUMP_CONSISTENCY_D = 0.85
+
+        /** Per-frame re-anchored foreground height threshold above table/background plane (metres). */
+        const val FOREGROUND_HEIGHT_MIN_M = 0.0045
+        private const val REANCHOR_BAND_M = 0.012
+        private const val REANCHOR_MIN_PTS = 25
+        private const val BOX_AF_PAD_XY_M = 0.005
+        private const val BOX_AF_PAD_Z_M = 0.010
+        private const val FG_CLUSTER_EDGE_MAX = 0.78
+        private const val FG_CLUSTER_GAP_MM = 25.0
+        private const val CONCAVE_BRACKET_PAD_MM = 12.0
+        private const val CONCAVE_MAX_DEPTH_MM = 120.0
 
         private const val RANSAC_ITERS = 64
         private const val MIN_PAIR_SPAN_MM = 20.0
@@ -307,6 +804,11 @@ class LaserAfSpotTracker(
             maxDiopters: Float = 10f,
             maxDepthM: Float = 1.50f,
             preferredDiopters: Double = Double.NaN,
+            worldPose: RigidPose? = null,
+            scanBox: TargetTracker3D.Anchor? = null,
+            preScanTable: PreScanTableSurface? = null,
+            onlinePlane: OnlineWorldPlaneLearner.Plane3D? = null,
+            allowFlatFallbackWhenBoxEmpty: Boolean = false,
         ): SpotReading? {
             if (pointCount < 4 || laserCamMm.size < pointCount * 3) return null
             if (!fx.isFinite() || !fy.isFinite() || fx <= 10.0 || fy <= 10.0) return null
@@ -318,6 +820,11 @@ class LaserAfSpotTracker(
             val zs = DoubleArray(pointCount)
             val us = FloatArray(pointCount)
             val vs = FloatArray(pointCount)
+            val wxs = if (worldPose != null) DoubleArray(pointCount) else null
+            val wys = if (worldPose != null) DoubleArray(pointCount) else null
+            val wzs = if (worldPose != null) DoubleArray(pointCount) else null
+            val wpR = worldPose?.r
+            val wpT = worldPose?.t
             var n = 0
             var minX = Double.POSITIVE_INFINITY; var maxX = Double.NEGATIVE_INFINITY
             var minY = Double.POSITIVE_INFINITY; var maxY = Double.NEGATIVE_INFINITY
@@ -332,6 +839,14 @@ class LaserAfSpotTracker(
                 if (!u.isFinite() || !v.isFinite()) continue
                 xs[n] = x; ys[n] = y; zs[n] = z
                 us[n] = u; vs[n] = v
+                if (wpR != null && wpT != null && wxs != null && wys != null && wzs != null) {
+                    val dx = x * 0.001 - wpT[0]
+                    val dy = y * 0.001 - wpT[1]
+                    val dz = z * 0.001 - wpT[2]
+                    wxs[n] = wpR[0] * dx + wpR[3] * dy + wpR[6] * dz
+                    wys[n] = wpR[1] * dx + wpR[4] * dy + wpR[7] * dz
+                    wzs[n] = wpR[2] * dx + wpR[5] * dy + wpR[8] * dz
+                }
                 if (x < minX) minX = x; if (x > maxX) maxX = x
                 if (y < minY) minY = y; if (y > maxY) maxY = y
                 n++
@@ -356,6 +871,106 @@ class LaserAfSpotTracker(
             val meanAllEdgeFrac = sumAllEdgeFrac / n
             val scratch = DoubleArray(n)
 
+            // ── Path A: Movable / Boxed Mode (3D Scan Box + Per-Frame Re-Anchored Pre-Scan Table) ──
+            if (wxs != null && wys != null && wzs != null && scanBox != null && preScanTable != null) {
+                val hRaw = DoubleArray(n)
+                var tblCandN = 0
+                for (k in 0 until n) {
+                    val h = preScanTable.planeHeightMeters(wxs[k], wys[k], wzs[k])
+                    hRaw[k] = h
+                    if (abs(h) <= REANCHOR_BAND_M) {
+                        scratch[tblCandN++] = h
+                    }
+                }
+                // Per-frame 35th percentile re-anchor cancels ±4–6 mm live VIO vertical Z drift!
+                val hFloor = if (tblCandN >= REANCHOR_MIN_PTS) {
+                    scratch.sort(0, tblCandN)
+                    scratch[((tblCandN - 1) * 35) / 100]
+                } else 0.0
+
+                val cYaw = if (scanBox.yawRad != 0.0) cos(scanBox.yawRad) else 1.0
+                val sYaw = if (scanBox.yawRad != 0.0) sin(scanBox.yawRad) else 0.0
+                val hxLim = scanBox.halfX + BOX_AF_PAD_XY_M
+                val hyLim = scanBox.halfY + BOX_AF_PAD_XY_M
+                val hzLim = scanBox.halfZ + BOX_AF_PAD_Z_M
+                val fgIdx = IntArray(n)
+                var fgN = 0
+                val inBoxIdx = if (allowFlatFallbackWhenBoxEmpty) IntArray(n) else null
+                var inBoxN = 0
+                for (k in 0 until n) {
+                    if (edgeFracs[k] > FG_CLUSTER_EDGE_MAX) continue
+                    val dz = wzs[k] - scanBox.wz
+                    if (abs(dz) > hzLim) continue
+                    val dx = wxs[k] - scanBox.wx
+                    val dy = wys[k] - scanBox.wy
+                    val lx = cYaw * dx + sYaw * dy
+                    val ly = -sYaw * dx + cYaw * dy
+                    if (abs(lx) > hxLim || abs(ly) > hyLim) continue
+                    if (inBoxIdx != null) inBoxIdx[inBoxN++] = k
+                    if (hRaw[k] - hFloor >= FOREGROUND_HEIGHT_MIN_M) {
+                        fgIdx[fgN++] = k
+                    }
+                }
+                if (fgN >= 6) {
+                    val reading = selectBestForegroundCluster(
+                        candIdx = fgIdx, candN = fgN, minClusterSize = 6,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs,
+                        wxs = wxs, wys = wys, wzs = wzs, scratch = scratch,
+                        preferredDiopters = preferredDiopters,
+                        nearK = 1.0, continuityTolD = 0.75, continuityBonus = 1.45,
+                        zPercentile = 0.40, maxDiopters = maxDiopters, sourceTag = "BOX+TBL",
+                    )
+                    if (reading != null) return reading
+                }
+                // Off-object (swept onto empty table or outside box): return null so update()
+                // engages VIO 3D world-point hold — unless scanning an ultra-thin flat coin/PCB!
+                if (allowFlatFallbackWhenBoxEmpty && inBoxIdx != null && inBoxN >= 6) {
+                    return buildMiddleWeightedReading(
+                        indices = inBoxIdx, count = inBoxN,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                        mode = DetectionMode.FLAT_LINE, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
+                        wxs = wxs, wys = wys, wzs = wzs, sourceTag = "BOX_FLAT",
+                    )
+                }
+                return null
+            }
+
+            // ── Path B: Immovable / Box-Free Mode with Learned Online Background Plane ──
+            if (wxs != null && wys != null && wzs != null && scanBox == null && onlinePlane != null) {
+                val hRaw = DoubleArray(n)
+                var plCandN = 0
+                for (k in 0 until n) {
+                    val h = onlinePlane.signedDistMeters(wxs[k], wys[k], wzs[k])
+                    hRaw[k] = h
+                    if (abs(h) <= REANCHOR_BAND_M) {
+                        scratch[plCandN++] = h
+                    }
+                }
+                val hOff = if (plCandN >= REANCHOR_MIN_PTS) {
+                    scratch.sort(0, plCandN)
+                    scratch[plCandN / 2]
+                } else 0.0
+
+                val offIdx = IntArray(n)
+                var offN = 0
+                for (k in 0 until n) {
+                    if (edgeFracs[k] <= FG_CLUSTER_EDGE_MAX && abs(hRaw[k] - hOff) >= FOREGROUND_HEIGHT_MIN_M) {
+                        offIdx[offN++] = k
+                    }
+                }
+                if (offN >= 6) {
+                    val reading = selectBestForegroundCluster(
+                        candIdx = offIdx, candN = offN, minClusterSize = 5,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs,
+                        wxs = wxs, wys = wys, wzs = wzs, scratch = scratch,
+                        preferredDiopters = preferredDiopters,
+                        nearK = 1.1, continuityTolD = 0.85, continuityBonus = 1.35,
+                        zPercentile = 0.35, maxDiopters = maxDiopters, sourceTag = "PLANE",
+                    )
+                    if (reading != null) return reading
+                }
+            }
+
             // Narrow stub (< 20 mm or < 8 pts): treat extreme-edge stubs as FLAT_LINE so they get
             // held by the 550 ms flat jump delay instead of snapping AF to the edge of the frame.
             if (sSpan < MIN_PAIR_SPAN_MM || n < 8) {
@@ -369,6 +984,7 @@ class LaserAfSpotTracker(
                     indices = allIdx, count = n,
                     ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
                     mode = stubMode, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
+                    wxs = wxs, wys = wys, wzs = wzs, sourceTag = "STUB",
                 )
             }
 
@@ -414,6 +1030,7 @@ class LaserAfSpotTracker(
                     indices = allIdx, count = n,
                     ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
                     mode = fbMode, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
+                    wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FALLBACK",
                 )
             }
 
@@ -459,6 +1076,7 @@ class LaserAfSpotTracker(
                     indices = allIdx, count = n,
                     ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
                     mode = DetectionMode.FLAT_LINE, maxDiopters = maxDiopters, maxProtrusionMm = 0f,
+                    wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FLAT",
                 )
             }
 
@@ -564,28 +1182,42 @@ class LaserAfSpotTracker(
             scratch.sort(0, coreInlN)
             val lineMadMm = scratch[coreInlN / 2]
 
-            // 3. Clamped protrusion vs depth order: NEVER extrapolate a sloped line past its span!
+            // 3. Clamped protrusion + bracketed concave recess vs depth order: NEVER extrapolate a sloped line!
             val protIdx = IntArray(n)
             val protByPt = DoubleArray(n)
             var protN = 0
+            val concaveIdx = IntArray(n)
+            val concaveByPt = DoubleArray(n)
+            var concaveN = 0
             val behindIdx = IntArray(n)
             var behindCount = 0
+            val canBracketConcave = (lineSMax - lineSMin) > CONCAVE_BRACKET_PAD_MM * 2.5
             for (k in 0 until n) {
                 val sv = ss[k]
                 val zv = zs[k]
                 val zBg = lineM * sv + lineB
-                val pth = max(6.5, min(14.0, max(lineMadMm * 3.5, zBg * 0.018)))
+                // Tighter 3.8–9.5 mm break detector catches thin 5 mm flanges & fine features!
+                val pth = max(3.8, min(9.5, max(lineMadMm * 3.0, zBg * 0.012)))
                 val inSpan = sv >= (lineSMin - LINE_SPAN_PAD_MM) && sv <= (lineSMax + LINE_SPAN_PAD_MM)
                 if (inSpan) {
                     val prot = zBg - zv
-                    if (prot >= pth && zv <= lineZMax - 4.0) {
+                    if (prot >= pth && zv <= lineZMax - 3.5) {
                         protIdx[protN++] = k
                         protByPt[k] = prot
-                    } else if (-prot >= max(18.0, zBg * 0.04)) {
-                        behindIdx[behindCount++] = k
+                    } else if (-prot >= pth) {
+                        val recess = -prot
+                        val strictlyBracketed = canBracketConcave &&
+                            sv >= (lineSMin + CONCAVE_BRACKET_PAD_MM) &&
+                            sv <= (lineSMax - CONCAVE_BRACKET_PAD_MM)
+                        if (strictlyBracketed && recess <= CONCAVE_MAX_DEPTH_MM && edgeFracs[k] <= MAX_CLUSTER_EDGE_FRAC) {
+                            concaveIdx[concaveN++] = k
+                            concaveByPt[k] = recess
+                        } else if (recess >= max(18.0, zBg * 0.04)) {
+                            behindIdx[behindCount++] = k
+                        }
                     }
                 } else {
-                    val outPth = max(6.5, min(14.0, max(lineMadMm * 3.5, lineZMin * 0.018)))
+                    val outPth = max(3.8, min(9.5, max(lineMadMm * 3.0, lineZMin * 0.012)))
                     if (zv <= lineZMin - outPth) {
                         protIdx[protN++] = k
                         protByPt[k] = lineZMin - zv
@@ -675,6 +1307,7 @@ class LaserAfSpotTracker(
                             mode = DetectionMode.OBJECT_BREAK,
                             maxDiopters = maxDiopters,
                             maxProtrusionMm = cMaxProt[bestC].toFloat(),
+                            wxs = wxs, wys = wys, wzs = wzs, sourceTag = "BREAK",
                         )
                         if (reading != null) return reading
                     }
@@ -691,6 +1324,7 @@ class LaserAfSpotTracker(
                         mode = DetectionMode.OBJECT_BREAK,
                         maxDiopters = maxDiopters,
                         maxProtrusionMm = 0f,
+                        wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FG_CORE",
                     )
                 }
                 // Edge-only foreground rail in front of an interior wall: focus on the interior wall.
@@ -700,7 +1334,64 @@ class LaserAfSpotTracker(
                     mode = DetectionMode.FLAT_LINE,
                     maxDiopters = maxDiopters,
                     maxProtrusionMm = 0f,
+                    wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FLAT",
                 )
+            }
+
+            // 5b. Case B2: Bracketed concave recess/groove carved inside a flat surface (wall on both sides).
+            if (concaveN >= 5) {
+                sortIndicesBy(concaveIdx, 0, concaveN, ss)
+                var bestStart = -1
+                var bestEnd = -1
+                var bestRecess = 0.0
+                var bestSc = -1.0
+                var cStart = 0
+                for (i in 1..concaveN) {
+                    val split = if (i == concaveN) true else {
+                        val prev = concaveIdx[i - 1]
+                        val curr = concaveIdx[i]
+                        abs(ss[curr] - ss[prev]) > CLUSTER_GAP_S_MM ||
+                            abs(zs[curr] - zs[prev]) > CLUSTER_GAP_Z_MM
+                    }
+                    if (split) {
+                        val cSize = i - cStart
+                        if (cSize >= 5) {
+                            var efSum = 0.0
+                            var maxR = 0.0
+                            for (j in cStart until i) {
+                                val idx = concaveIdx[j]
+                                efSum += edgeFracs[idx]
+                                if (concaveByPt[idx] > maxR) maxR = concaveByPt[idx]
+                            }
+                            val meanEf = efSum / cSize
+                            if (meanEf <= MAX_CLUSTER_EDGE_FRAC) {
+                                val sc = exp(-MIDDLE_GRAVITY_K * meanEf * meanEf) *
+                                    (0.5 + 0.5 * min(1.0, maxR / 30.0)) *
+                                    (0.7 + 0.3 * min(1.0, cSize / 20.0))
+                                if (sc > bestSc) {
+                                    bestSc = sc
+                                    bestStart = cStart
+                                    bestEnd = i
+                                    bestRecess = maxR
+                                }
+                            }
+                        }
+                        cStart = i
+                    }
+                }
+                if (bestStart >= 0) {
+                    val bLen = bestEnd - bestStart
+                    val winIdx = IntArray(bLen) { concaveIdx[bestStart + it] }
+                    val reading = buildMiddleWeightedReading(
+                        indices = winIdx, count = bLen,
+                        ss = ss, zs = zs, us = us, vs = vs, edgeFracs = edgeFracs, scratch = scratch,
+                        mode = DetectionMode.OBJECT_BREAK,
+                        maxDiopters = maxDiopters,
+                        maxProtrusionMm = bestRecess.toFloat(),
+                        wxs = wxs, wys = wys, wzs = wzs, sourceTag = "CONCAVE",
+                    )
+                    if (reading != null) return reading
+                }
             }
 
             // 6. Case C: Pure clean flat straight line (empty wall or bare desk — no interior break).
@@ -730,6 +1421,138 @@ class LaserAfSpotTracker(
                 mode = DetectionMode.FLAT_LINE,
                 maxDiopters = maxDiopters,
                 maxProtrusionMm = 0f,
+                wxs = wxs, wys = wys, wzs = wzs, sourceTag = "FLAT",
+            )
+        }
+
+        /**
+         * Clusters foreground world-plane/box candidates along `(s, z)`, picks the highest-scoring
+         * interior object cluster (closeness + center gravity + size + temporal continuity), and
+         * returns an `OBJECT_BREAK` reading focused on the cluster's front [zPercentile] depth.
+         */
+        private fun selectBestForegroundCluster(
+            candIdx: IntArray,
+            candN: Int,
+            minClusterSize: Int,
+            ss: DoubleArray,
+            zs: DoubleArray,
+            us: FloatArray,
+            vs: FloatArray,
+            edgeFracs: DoubleArray,
+            wxs: DoubleArray,
+            wys: DoubleArray,
+            wzs: DoubleArray,
+            scratch: DoubleArray,
+            preferredDiopters: Double,
+            nearK: Double,
+            continuityTolD: Double,
+            continuityBonus: Double,
+            zPercentile: Double,
+            maxDiopters: Float,
+            sourceTag: String,
+        ): SpotReading? {
+            if (candN < minClusterSize) return null
+            sortIndicesBy(candIdx, 0, candN, ss)
+            val cStarts = IntArray(candN)
+            val cEnds = IntArray(candN)
+            val cMeanEf = DoubleArray(candN)
+            val cMedZ = DoubleArray(candN)
+            var validClusters = 0
+            var maxClusterD = 0.0
+
+            var cStart = 0
+            for (i in 1..candN) {
+                val split = if (i == candN) true else {
+                    val prev = candIdx[i - 1]
+                    val curr = candIdx[i]
+                    abs(ss[curr] - ss[prev]) > FG_CLUSTER_GAP_MM ||
+                        abs(zs[curr] - zs[prev]) > FG_CLUSTER_GAP_MM
+                }
+                if (split) {
+                    val cSize = i - cStart
+                    if (cSize >= minClusterSize) {
+                        var efSum = 0.0
+                        for (j in cStart until i) efSum += edgeFracs[candIdx[j]]
+                        val medZ = medianOfKeys(candIdx, cStart, i, zs, scratch)
+                        val cD = 1000.0 / max(80.0, medZ)
+                        cStarts[validClusters] = cStart
+                        cEnds[validClusters] = i
+                        cMeanEf[validClusters] = efSum / cSize
+                        cMedZ[validClusters] = medZ
+                        if (cD > maxClusterD) maxClusterD = cD
+                        validClusters++
+                    }
+                    cStart = i
+                }
+            }
+            if (validClusters == 0) return null
+
+            var bestC = -1
+            var bestScore = -1.0
+            for (c in 0 until validClusters) {
+                val ef = cMeanEf[c]
+                val cSize = cEnds[c] - cStarts[c]
+                val cD = 1000.0 / max(80.0, cMedZ[c])
+                var sc = exp(-1.2 * ef * ef) * exp(-nearK * max(0.0, maxClusterD - cD))
+                sc *= (0.60 + 0.40 * min(1.0, cSize / 20.0))
+                if (preferredDiopters.isFinite() && preferredDiopters > 0.15 &&
+                    abs(cD - preferredDiopters) <= continuityTolD
+                ) {
+                    sc *= continuityBonus
+                }
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestC = c
+                }
+            }
+            if (bestC < 0) return null
+
+            val bStart = cStarts[bestC]
+            val bLen = cEnds[bestC] - bStart
+            for (k in 0 until bLen) scratch[k] = zs[candIdx[bStart + k]]
+            scratch.sort(0, bLen)
+            val pIdx = ((bLen - 1) * zPercentile).toInt().coerceIn(0, bLen - 1)
+            val zFrontMm = scratch[pIdx]
+
+            val winIdx = IntArray(bLen) { candIdx[bStart + it] }
+            val order = winIdx.copyOf()
+            sortIndicesBy(order, 0, bLen, edgeFracs)
+            val pickCount = max(3, min(16, bLen / 3)).coerceAtMost(bLen)
+            var sumU = 0f; var sumV = 0f
+            for (k in 0 until pickCount) {
+                sumU += us[order[k]]
+                sumV += vs[order[k]]
+            }
+            var minS = Double.POSITIVE_INFINITY; var maxS = Double.NEGATIVE_INFINITY
+            var u0 = Float.NaN; var v0 = Float.NaN; var u1 = Float.NaN; var v1 = Float.NaN
+            for (k in 0 until bLen) {
+                val idx = winIdx[k]
+                val sv = ss[idx]
+                if (sv < minS) { minS = sv; u0 = us[idx]; v0 = vs[idx] }
+                if (sv > maxS) { maxS = sv; u1 = us[idx]; v1 = vs[idx] }
+            }
+            val medWx = medianOfKeys(winIdx, 0, bLen, wxs, scratch)
+            val medWy = medianOfKeys(winIdx, 0, bLen, wys, scratch)
+            val medWz = medianOfKeys(winIdx, 0, bLen, wzs, scratch)
+
+            val zM = (zFrontMm * 0.001).toFloat()
+            val diopters = (1f / zM.coerceAtLeast(0.08f)).coerceIn(0.15f, maxDiopters)
+            return SpotReading(
+                diopters = diopters,
+                distanceM = zM,
+                pointCount = bLen,
+                readU = sumU / pickCount,
+                readV = sumV / pickCount,
+                mode = DetectionMode.OBJECT_BREAK,
+                spanU0 = u0,
+                spanV0 = v0,
+                spanU1 = u1,
+                spanV1 = v1,
+                maxProtrusionMm = 0f,
+                worldX = medWx,
+                worldY = medWy,
+                worldZ = medWz,
+                sourceTag = sourceTag,
             )
         }
 
@@ -750,6 +1573,10 @@ class LaserAfSpotTracker(
             mode: DetectionMode,
             maxDiopters: Float,
             maxProtrusionMm: Float,
+            wxs: DoubleArray? = null,
+            wys: DoubleArray? = null,
+            wzs: DoubleArray? = null,
+            sourceTag: String = "",
         ): SpotReading? {
             if (count < 3) return null
             val order = indices.copyOf(count)
@@ -777,6 +1604,10 @@ class LaserAfSpotTracker(
                 if (sv > maxS) { maxS = sv; u1 = us[idx]; v1 = vs[idx] }
             }
 
+            val medWx = if (wxs != null) medianOfKeys(indices, 0, count, wxs, scratch) else Double.NaN
+            val medWy = if (wys != null) medianOfKeys(indices, 0, count, wys, scratch) else Double.NaN
+            val medWz = if (wzs != null) medianOfKeys(indices, 0, count, wzs, scratch) else Double.NaN
+
             val zM = (zMedMm * 0.001).toFloat()
             val diopters = (1f / zM.coerceAtLeast(0.08f)).coerceIn(0.15f, maxDiopters)
             return SpotReading(
@@ -791,6 +1622,10 @@ class LaserAfSpotTracker(
                 spanU1 = u1,
                 spanV1 = v1,
                 maxProtrusionMm = maxProtrusionMm,
+                worldX = medWx,
+                worldY = medWy,
+                worldZ = medWz,
+                sourceTag = sourceTag,
             )
         }
 

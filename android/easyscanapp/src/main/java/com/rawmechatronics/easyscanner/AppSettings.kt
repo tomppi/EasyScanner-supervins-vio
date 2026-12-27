@@ -120,6 +120,14 @@ data class AppSettings(
     val vioKfCustomDistMm: Float = DEFAULT_KF_CUSTOM_DIST_MM,
     val vioKfCustomAngleDeg: Float = DEFAULT_KF_CUSTOM_ANGLE_DEG,
     val vioKfCustomHeartbeatSec: Float = DEFAULT_KF_CUSTOM_HEARTBEAT_SEC,
+    /** LAN/Tailscale URL of the PC CUDA reconstruction worker (e.g. http://192.168.3.18:8785). */
+    val pcWorkerUrl: String = DEFAULT_PC_WORKER_URL,
+    /** Automatically upload & process scans on the PC GPU worker when Finish is tapped. */
+    val pcWorkerAutoSend: Boolean = true,
+    /** Optional Wake-on-LAN HTTP relay URL (e.g. Raspberry Pi http://192.168.3.214:8786/wake). */
+    val pcWorkerWolUrl: String = "",
+    /** Optional direct LAN Wake-on-LAN MAC address (e.g. b4:2e:99:f2:6a:35). */
+    val pcWorkerWolMac: String = "",
 ) {
     enum class VioKfDensity(
         val prefValue: String,
@@ -593,7 +601,33 @@ data class AppSettings(
                 vioKfCustomHeartbeatSec = (p.getFloat("vio_kf_custom_hb_sec", DEFAULT_KF_CUSTOM_HEARTBEAT_SEC))
                     .let { if (it.isFinite()) it else DEFAULT_KF_CUSTOM_HEARTBEAT_SEC }
                     .coerceIn(MIN_KF_HEARTBEAT_SEC, MAX_KF_HEARTBEAT_SEC),
+                pcWorkerUrl = str("pc_worker_url", DEFAULT_PC_WORKER_URL).trim().ifEmpty { DEFAULT_PC_WORKER_URL },
+                pcWorkerAutoSend = p.getBoolean("pc_worker_auto_send", true),
+                pcWorkerWolUrl = str("pc_worker_wol_url", "").trim(),
+                pcWorkerWolMac = str("pc_worker_wol_mac", "").trim(),
             )
+        }
+
+        const val DEFAULT_PC_WORKER_URL = "http://192.168.3.18:8785, http://100.67.93.61:8785"
+
+        fun savePcWorkerUrl(ctx: Context, url: String) {
+            val cleaned = url.trim().ifEmpty { DEFAULT_PC_WORKER_URL }
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("pc_worker_url", cleaned)
+                .apply()
+        }
+
+        fun savePcWorkerAutoSend(ctx: Context, enabled: Boolean) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putBoolean("pc_worker_auto_send", enabled)
+                .apply()
+        }
+
+        fun savePcWorkerWol(ctx: Context, wolUrl: String, wolMac: String) {
+            PreferenceManager.getDefaultSharedPreferences(ctx).edit()
+                .putString("pc_worker_wol_url", wolUrl.trim())
+                .putString("pc_worker_wol_mac", wolMac.trim())
+                .apply()
         }
 
         const val MIN_KF_DIST_MM = 2.0f

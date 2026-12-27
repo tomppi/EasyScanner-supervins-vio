@@ -51,18 +51,8 @@ int rust_round(float x) {
     return int(x >= 0.0 ? floor(x + 0.5) : ceil(x - 0.5));
 }
 
-// Fast float peak position (< 0.0002 px error at 1920 px) for the +/-4 neighbor search & tangent
-// normal estimation — avoids up to 288 emulated 64-bit `umulExtended` divisions per scanline!
-float fast_peak_pos_at(uint line_base, uint k) {
-    uint off = line_base + 1u + k * 5u;
-    uint lo = peaks_u32[off + 0u];
-    uint hi = peaks_u32[off + 1u];
-    uint m = peaks_u32[off + 2u];
-    return (m > 0u) ? ((float(hi) * 4294967296.0 + float(lo)) / float(m)) : 0.0;
-}
-
 // Exact u64 / u32 -> f32 matching Rust's `pos_from_mom_u64(w_mom, w_mass)` bit-for-bit:
-// `q = floor(w_mom / m)`, `rem = w_mom - q * m < m < 2^23`, `float(q) + float(rem) / float(m)`.
+// fast single 32-bit integer divide when hi == 0 (99.9% of peaks), exact 64-bit fallback otherwise.
 float peak_pos_at(uint line_base, uint k) {
     uint off = line_base + 1u + k * 5u;
     uint lo = peaks_u32[off + 0u];
@@ -70,6 +60,13 @@ float peak_pos_at(uint line_base, uint k) {
     uint m = peaks_u32[off + 2u];
     if (m == 0u) {
         return 0.0;
+    }
+    if (hi == 0u) {
+        uint q = lo / m;
+        uint rem = lo - q * m;
+        precise float frac = float(rem) / float(m);
+        precise float res = float(q) + frac;
+        return res;
     }
     float approx = (float(hi) * 4294967296.0 + float(lo)) / float(m);
     uint q = uint(max(0.0, floor(approx)));
@@ -270,7 +267,7 @@ void main() {
                     if (peaks_u32[n_base + 1u + j * 5u + 2u] == 0u) {
                         continue;
                     }
-                    float np = fast_peak_pos_at(n_base, j);
+                    float np = peak_pos_at(n_base, j);
                     float ad = abs(np - cur_pos);
                     if (!any_np || ad < best_ad) {
                         best_ad = ad;
@@ -315,7 +312,7 @@ void main() {
                     if (peaks_u32[n_base + 1u + j * 5u + 2u] == 0u) {
                         continue;
                     }
-                    float np = fast_peak_pos_at(n_base, j);
+                    float np = peak_pos_at(n_base, j);
                     float ad = abs(np - cur_pos);
                     if (!any_np || ad < best_ad) {
                         best_ad = ad;

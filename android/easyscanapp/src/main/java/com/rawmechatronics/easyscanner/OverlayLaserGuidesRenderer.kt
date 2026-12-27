@@ -340,27 +340,59 @@ internal fun OverlayView.drawLaserAfTarget(canvas: Canvas) {
         canvas.drawArc(laserAfArcRect, -90f, 360f * hud.jumpProgress, false, laserAfJumpArcPaint)
     }
 
-    // Compact floating pill right beneath the reticle (hidden in Clean Mode unless holding a depth jump).
-    if (compactAfBadge && !hud.holdingJump) return
-    val label = when {
-        hud.holdingJump && hud.focusCm > 0 && hud.pendingCm > 0 ->
-            if (isObject) "HOLD ${hud.focusCm}→${hud.pendingCm} cm"
-            else "HOLD ${hud.focusCm}→${hud.pendingCm} cm · FLAT"
-        isObject && hud.focusCm > 0 ->
-            "OBJ AF · ${hud.focusCm} cm"
-        hud.focusCm > 0 ->
-            "FLAT · ${hud.focusCm} cm"
-        else ->
-            "LASER AF"
+    // Compact floating pill right beneath the reticle (hidden in Clean Mode unless holding/rejecting a jump).
+    if (!compactAfBadge || hud.holdingJump) {
+        val label = when {
+            hud.vioHolding && hud.focusCm > 0 ->
+                "VIO HOLD · ${hud.focusCm} cm"
+            hud.rejectedJump && hud.focusCm > 0 && hud.pendingCm > 0 ->
+                "LOCK ${hud.focusCm} cm (rej ${hud.pendingCm})"
+            hud.holdingJump && hud.focusCm > 0 && hud.pendingCm > 0 ->
+                if (isObject) "HOLD ${hud.focusCm}→${hud.pendingCm} cm"
+                else "HOLD ${hud.focusCm}→${hud.pendingCm} cm · FLAT"
+            isObject && hud.focusCm > 0 ->
+                "OBJ AF · ${hud.focusCm} cm"
+            hud.focusCm > 0 ->
+                "FLAT · ${hud.focusCm} cm"
+            else ->
+                "LASER AF"
+        }
+        val tw = laserAfBadgeTextPaint.measureText(label)
+        val padH = 8f * dp
+        val bh = 18f * dp
+        val bw = tw + padH * 2f
+        val bx = (rx - bw * 0.5f).coerceIn(8f * dp, (width - bw - 8f * dp).coerceAtLeast(8f * dp))
+        val by = (ry + tickOuter + 6f * dp).coerceIn(8f * dp, (height - bh - 8f * dp).coerceAtLeast(8f * dp))
+        laserAfBadgeRect.set(bx, by, bx + bw, by + bh)
+        canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBgPaint)
+        canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBorderPaint)
+        canvas.drawText(label, bx + bw * 0.5f, by + bh - 5.2f * dp, laserAfBadgeTextPaint)
     }
-    val tw = laserAfBadgeTextPaint.measureText(label)
-    val padH = 8f * dp
-    val bh = 18f * dp
-    val bw = tw + padH * 2f
-    val bx = (rx - bw * 0.5f).coerceIn(8f * dp, (width - bw - 8f * dp).coerceAtLeast(8f * dp))
-    val by = (ry + tickOuter + 6f * dp).coerceIn(8f * dp, (height - bh - 8f * dp).coerceAtLeast(8f * dp))
-    laserAfBadgeRect.set(bx, by, bx + bw, by + bh)
-    canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBgPaint)
-    canvas.drawRoundRect(laserAfBadgeRect, 9f * dp, 9f * dp, laserAfBadgeBorderPaint)
-    canvas.drawText(label, bx + bw * 0.5f, by + bh - 5.2f * dp, laserAfBadgeTextPaint)
+
+    // Top-center amber "SLOW DOWN" pill during active capture whenever focus is changing too fast
+    // or a big jump was rejected, stacked cleanly below any active laser drift banner.
+    if (hud.focusTooFast && width > 0 && height > 0) {
+        val warnText = if (hud.rejectedJump && hud.focusCm > 0) {
+            "⚠ SLOW DOWN · Focus jump rejected (${hud.focusCm} cm locked)"
+        } else {
+            "⚠ SLOW DOWN · Focus changing too fast"
+        }
+        driftWarnBgPaint.color = Color.argb(228, 30, 18, 6)
+        driftWarnBorderPaint.color = Color.rgb(245, 158, 11)
+        driftWarnTextPaint.color = Color.rgb(254, 243, 199)
+        val wtw = driftWarnTextPaint.measureText(warnText)
+        val wPadH = 12f * dp
+        val wBh = 26f * dp
+        val wBw = (wtw + wPadH * 2f).coerceAtMost(width - 24f * dp)
+        val wCx = width * 0.5f
+        val driftActive = liveLaserDriftMonitor?.latest?.status == LiveLaserDriftMonitor.Status.WARN
+        val wTop = ((previewScreenRect.top + 10f * dp).coerceAtLeast(10f * dp)) + if (driftActive) 32f * dp else 0f
+        driftWarnRect.set(wCx - wBw * 0.5f, wTop, wCx + wBw * 0.5f, wTop + wBh)
+        val wRad = wBh * 0.5f
+        canvas.drawRoundRect(driftWarnRect, wRad, wRad, driftWarnBgPaint)
+        canvas.drawRoundRect(driftWarnRect, wRad, wRad, driftWarnBorderPaint)
+        val wFm = driftWarnTextPaint.fontMetrics
+        val wBase = driftWarnRect.centerY() - (wFm.ascent + wFm.descent) * 0.5f
+        canvas.drawText(warnText, wCx, wBase, driftWarnTextPaint)
+    }
 }

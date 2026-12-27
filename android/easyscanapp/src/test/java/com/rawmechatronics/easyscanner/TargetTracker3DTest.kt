@@ -369,4 +369,27 @@ class TargetTracker3DTest {
             kotlin.math.abs(yDist - yPin) > 0.15f,
         )
     }
+
+    @Test
+    fun resizeTopFaceZKeepsBottomPlanePinnedAndMovesLidOneToOne() {
+        val tracker = TargetTracker3D()
+        // Bottom at z = 0.05 m, height = 0.14 m -> wz = 0.12 m, halfZ = 0.07 m, top = 0.19 m
+        val anchor = TargetTracker3D.Anchor(0.10, -0.05, 0.12, 0.11, 0.09, 0.07, true, yawRad = 0.3)
+        tracker.setScanBox(anchor, clearMesh = true)
+
+        assertTrue(tracker.resizeTopFaceZ(+0.08))
+        val taller = tracker.anchor!!
+        // Bottom stays glued to 0.05 m; top raises by +0.08 m to 0.27 m (height = 0.22 m)
+        assertEquals(0.05, taller.wz - taller.halfZ, 1e-6)
+        assertEquals(0.27, taller.wz + taller.halfZ, 1e-6)
+        assertEquals(0.11, taller.halfZ, 1e-6)
+        assertEquals(0.10, taller.wx, 1e-6)
+        assertEquals(-0.05, taller.wy, 1e-6)
+
+        // Shrinking clamps at MIN_AXIS_HALF_M * 2 while keeping bottom glued to 0.05 m
+        assertTrue(tracker.resizeTopFaceZ(-0.30))
+        val clamped = tracker.anchor!!
+        assertEquals(0.05, clamped.wz - clamped.halfZ, 1e-6)
+        assertEquals(TargetTracker3D.MIN_AXIS_HALF_M, clamped.halfZ, 1e-6)
+    }
 }

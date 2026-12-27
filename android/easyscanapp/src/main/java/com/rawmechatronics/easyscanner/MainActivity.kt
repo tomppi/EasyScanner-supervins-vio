@@ -142,6 +142,13 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var fusionReadyDir: File? = null
     internal var doneProcessingActive: Boolean = false
     internal var doneProcessingFailed: Boolean = false
+    /** Determinate progress bar percentage (`0..100`) on `doneStatusCard`, or `-1` for indeterminate. */
+    internal var doneProgressPct: Int = -1
+    /** Current session directory & mode queued/processed on the PC CUDA worker. */
+    internal var pcOffloadSessionDir: File? = null
+    internal var pcOffloadMode: String = "laser_only"
+    internal var pcOffloadResult: PcOffloadClient.OffloadResult? = null
+    internal var pcOffloadCancelFlag: AtomicBoolean? = null
     internal var doneHapticFiredForDir: File? = null
     internal var donePrimaryAction: (() -> Unit)? = null
     internal val doneSecActions = arrayOfNulls<(() -> Unit)?>(3)
@@ -225,6 +232,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching {
+            @Suppress("DEPRECATION")
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val vc = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else @Suppress("DEPRECATION") pi.versionCode
+            ScanFlightLog.init(applicationContext, pi.versionName ?: "", vc)
+        }.onFailure {
+            ScanFlightLog.init(applicationContext)
+        }
         val benchRel = intent?.getStringExtra(EXTRA_SPLAT_BENCH_FILE)?.takeIf { it.isNotBlank() }
         if (benchRel != null) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
@@ -316,6 +331,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         b.fusionPreviewView.arCalibrationProvider = { k4, d5, wh2 ->
             processor.copyLiveWideCalibration(k4, d5, wh2)
         }
+        b.overlay.guidedPlaneCalibrator = processor.guidedPlaneCalibrator
         b.overlay.vioSurfaceCalibrator = processor.vioSurfaceCalibrator
         b.overlay.vioOrbitCalibrator = processor.vioOrbitCalibrator
         b.overlay.vioMemoryOverlay = processor.vioMemoryOverlay
@@ -327,9 +343,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 processor.pendingTargetTap = u to v
             }
         }
-        b.overlay.onAutoBoxMaskTap = { nu, nv ->
-            onAutoBoxViewfinderTap(nu, nv)
-        }
+        b.overlay.onAutoBoxMaskTap = null
         b.overlay.onPreviewDoubleTap = {
             if (!scanBoxLocked) {
                 clearTrackedTarget()
@@ -347,12 +361,30 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
         }
         b.overlay.onGizmoAxisResize = { axis, deltaM ->
-            if (!scanBoxLocked && processor.targetTracker.resizeAlongLocalAxis(axis, deltaM)) {
-                updateScanBoxBar()
+            if (!scanBoxLocked) {
+                val changed = if (axis == 2) {
+                    processor.targetTracker.resizeTopFaceZ(deltaM)
+                } else {
+                    processor.targetTracker.resizeAlongLocalAxis(axis, deltaM)
+                }
+                if (changed) {
+                    updateScanBoxBar()
+                }
             }
         }
         setupScanBoxFloatingBar()
-        AutoBoxMasker.registerOwner()
+        processor.laserBoxProgressListener = { _ ->
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastLaserBoxUiMs >= 100L) {
+                lastLaserBoxUiMs = now
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && autoBoxStage == AutoBoxStage.LASER_MARKING) {
+                        updateScanBoxBar()
+                        renderWizard()
+                    }
+                }
+            }
+        }
         processor.targetLockListener = { _, msg ->
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
@@ -366,11 +398,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         }
         processor.vioRebootListener = { _ ->
             runOnUiThread {
-                if (!isFinishing && !isDestroyed &&
-                    (autoBoxStage != AutoBoxStage.IDLE || autoBoxView1 != null || autoBoxBusy)
-                ) {
+                if (!isFinishing && !isDestroyed && autoBoxStage != AutoBoxStage.IDLE) {
                     cancelPendingAutoBox(updateUi = true)
-                    notifyAutoBox("3D box capture cancelled (VIO reboot) — start again")
+                    notifyAutoBox("Laser Box marking cancelled (VIO reboot) — start again")
                 }
             }
         }
@@ -549,6 +579,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         handleCalibCaptureIntent(intent)
         handleSplatBenchIntent(intent)
         handleFocusCurveCalibIntent(intent)
+        handlePdafFocusCalibIntent(intent)
         handleFullRigCalibIntent(intent)
         if (intent?.getBooleanExtra(EXTRA_VIO_TUNE, false) == true) {
             intent.removeExtra(EXTRA_VIO_TUNE)
@@ -743,6 +774,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             b.zuptToggleButton.visibility = proVis
             b.trackRoiButton.visibility = proVis
             b.vioPointsButton.visibility = proVis
+            b.logPillButton.visibility = proVis
             b.hudToggleButton.visibility = proVis
             b.libraryButton.visibility = View.VISIBLE
             b.stepTitle.visibility = View.VISIBLE
@@ -868,6 +900,17 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         isError = false,
                     )
                 }
+                if (hud.vioHolding && hud.focusCm > 0) {
+                    if (hud.laserLostMs >= 5000L) {
+                        return LaserAfHealth(
+                            pillLabel = "AF ${hud.focusCm}cm·H",
+                            cueText = "VIO Hold ${hud.focusCm} cm — aim laser back onto object",
+                            color = 0xFF38BDF8.toInt(),
+                            isError = false,
+                        )
+                    }
+                    return null
+                }
                 if (hud.laserLostMs >= LaserAfSpotTracker.LASER_LOST_WARN_MS) {
                     return LaserAfHealth(
                         pillLabel = "AF: Lost",
@@ -876,6 +919,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                         isError = true,
                     )
                 }
+            } else if (hud.focusTooFast) {
+                val cue = if (hud.rejectedJump && hud.focusCm > 0) {
+                    "Slow down — focus jump rejected (${hud.focusCm} cm locked)"
+                } else {
+                    "Slow down — focus changing too fast"
+                }
+                return LaserAfHealth(
+                    pillLabel = "AF: Slow ↓",
+                    cueText = cue,
+                    color = 0xFFFBBF24.toInt(),
+                    isError = true,
+                )
             } else if (hud.clampedRange && hud.rawCm > 0 && hud.focusCm > 0) {
                 val hasCurve = processor.focusIntrinsicsModel.calibratedRangeDiopters != null
                 val hint = if (hasCurve) "outside K(D) range" else "calibrate AF Curve"
@@ -896,7 +951,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val inScanOrSplat = wizard.step == Step.LASER_ONLY || wizard.step == Step.FUSION || wizard.step == Step.SPLAT
         val liveMeshOn = ::liveMesh.isInitialized && liveMesh.active
         val recordingOpen = photoDir != null || splatSession != null
-        val inMaskFlow = autoBoxStage != AutoBoxStage.IDLE || autoBoxBusy
+        val inMaskFlow = autoBoxStage != AutoBoxStage.IDLE
         val boxLocked = ::processor.isInitialized && processor.targetTracker.isLocked
         val showAutoBox = !proHud && useCleanCameraDock() && inScanOrSplat && !liveMeshOn &&
             !recordingOpen && !inMaskFlow && !boxLocked && !fusionPreviewExpanded
@@ -908,6 +963,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         val (fLabel, fColor) = when {
             fm == AppSettings.FocusMode.LIVE_LASER_AF && afIssue != null ->
                 afIssue.pillLabel to afIssue.color
+            fm == AppSettings.FocusMode.LIVE_LASER_AF && hud != null && hud.vioHolding && hud.focusCm > 0 ->
+                "AF ${hud.focusCm}cm·H" to 0xFF38BDF8.toInt()
             fm == AppSettings.FocusMode.LIVE_LASER_AF && hud != null && hud.hasLaser && hud.focusCm > 0 ->
                 "AF ${hud.focusCm}cm" to 0xFF6EE7B7.toInt()
             fm == AppSettings.FocusMode.LIVE_LASER_AF ->
@@ -1060,8 +1117,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             val tiles = ArrayList<ToolTile>()
 
             tiles += ToolTile(
-                title = "3D Object Box",
-                subtitle = if (boxActive) "Tap to clear box" else "2-angle crop",
+                title = "Laser 3D Box",
+                subtitle = if (boxActive) "Tap to clear box" else "Sweep laser + drag ↕Z",
                 badge = if (boxActive) "ON" else "OFF",
                 active = boxActive,
                 accent = 0xFF34D399.toInt(),
@@ -1335,6 +1392,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             }
             true
         }
+        b.cleanLogPill.setOnClickListener { showFlightLogDialog() }
+        b.logPillButton.setOnClickListener { showFlightLogDialog() }
         b.topStatsAndStatusStack.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
             if ((bottom - top) != (oldBottom - oldTop) && b.fusionPreviewCard.visibility == View.VISIBLE) {
                 applyFusionPreviewLayout()
@@ -1646,6 +1705,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
 
     override fun onResume() {
         super.onResume()
+        ScanFlightLog.act("APP", "onResume (cameraStarted=$cameraStarted frozen=${!viewfinderFreeze.canStartCamera()})")
         viewfinderFreeze.onResume()
         if (!::processor.isInitialized) return
         settings = AppSettings.load(this)
@@ -1674,6 +1734,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         syncHudCompactUi()
         syncDualCamUi(forceRefit = false)
         applyCleanChromeVisibility()
+        lastFlightPillUpdateMs = 0L
+        updateFlightLogPills()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             askCamera.launch(Manifest.permission.CAMERA)
         } else if (viewfinderFreeze.canStartCamera()) {
@@ -1699,9 +1761,18 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         // the scan session stays open and carries on after the resume (unless the
         // settings change the board or the camera); its cloud goes to disk now,
         // in case the process does not come back
-        if (photoDir != null) processor.command(Cmd.CHECKPOINT)
+        val pausedDir = photoDir
+        if (pausedDir != null) {
+            processor.command(Cmd.CHECKPOINT)
+            ScanFlightLog.act("SCAN", "onPause checkpoint requested (dir=${pausedDir.name}, wasScanning=$scanOn)")
+            ScanFlightLog.copyToSessionDir(pausedDir)
+        } else {
+            ScanFlightLog.act("APP", "onPause (no active scan)")
+        }
+        ScanFlightLog.flushSync(500L)
         cancelPendingAutoBox(updateUi = false)
         if (captureActive) cancelCapture()
+        if (pdafCalibActive) finishPdafFocusCalibration(completed = false, showDialog = false)
         warmupActive = false
         warmupTicker?.let { main.removeCallbacks(it) }
         registerStillSensor(false)
@@ -1723,6 +1794,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             it.onStillFailed()
         }
         preScanVioActive = false
+        preScanBaLocking = false
+        preScanBaLockAttemptedForPass = false
         processor.preScanVioActive = false
         clearPreScanPhotos(deleteFiles = true)
         clearActiveSplatCapturePipeline()
@@ -1735,6 +1808,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     override fun onDestroy() {
+        ScanFlightLog.act("APP", "onDestroy (finishing=$isFinishing)")
+        ScanFlightLog.flushSync(500L)
+        dismissFlightLogDialog()
         vioTuneTicker?.let { main.removeCallbacks(it) }
         vioTuneTicker = null
         runCatching { vioTuneDialog?.dismiss() }
@@ -1780,6 +1856,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.stereoDepthEngine = null
         b.overlay.tagTracker = null
         b.overlay.targetTracker = null
+        b.overlay.guidedPlaneCalibrator = null
         b.overlay.vioSurfaceCalibrator = null
         b.overlay.showPlaneRefitMarks = false
         b.overlay.vioMemoryOverlay = null
@@ -1787,6 +1864,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.showVioMemoryPoints = false
         processor.preScanVioActive = false
         preScanVioActive = false
+        preScanBaLocking = false
+        preScanBaLockAttemptedForPass = false
         clearPreScanPhotos(deleteFiles = true)
         activeFusionPhotos?.let { af ->
             discardedSessionDirs.add(af.sessionDir.absolutePath)
@@ -1812,8 +1891,12 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         VioRunner.clearNativeUserTrackRoi()
         baselineJumpDialog?.dismiss()
         baselineJumpDialog = null
+        guidedPlaneReviewDialog?.dismiss()
+        guidedPlaneReviewDialog = null
         processor.targetUpdateListener = null
         processor.targetLockListener = null
+        processor.laserBoxProgressListener = null
+        processor.laserBoxMarker.clear()
         processor.vioRebootListener = null
         processor.baselineJumpListener = null
         processor.liveLaserAfListener = null
@@ -1821,8 +1904,6 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         processor.focusSweepListener = null
         processor.actualFocusDioptersProvider = null
         processor.pendingAutoBoxCapture = null
-        autoBoxExecutor.shutdownNow()
-        AutoBoxMasker.unregisterOwnerAsync()
         stereoDepth.release()
         liveMesh.release()
         tagTracker.release()
@@ -1925,6 +2006,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         handleCalibCaptureIntent(intent)
         handleSplatBenchIntent(intent)
         handleFocusCurveCalibIntent(intent)
+        handlePdafFocusCalibIntent(intent)
         handleFullRigCalibIntent(intent)
         if (intent.getBooleanExtra(EXTRA_VIO_TUNE, false)) {
             intent.removeExtra(EXTRA_VIO_TUNE)
@@ -1949,6 +2031,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var zuptCalibTicker: Runnable? = null
     internal var imuTrustCalibDialog: AlertDialog? = null
     internal var imuTrustCalibTicker: Runnable? = null
+    internal var flightLogDialog: AlertDialog? = null
+    internal var flightLogTicker: Runnable? = null
+    internal var lastFlightPillUpdateMs: Long = 0L
+    internal var lastFlightPillStyleKey: String = ""
     @Volatile internal var zuptGtSampleHook: ((FrameResult) -> Unit)? = null
     internal var cachedZuptEnabled: Boolean = true
     @Volatile internal var trackRoiEnabled: Boolean = true
@@ -1958,6 +2044,8 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     @Volatile internal var lastTrackRoiWideNorm: FloatArray? = null
     @Volatile internal var vioPointsOverlayEnabled: Boolean = false
     @Volatile internal var preScanVioActive: Boolean = false
+    @Volatile internal var preScanBaLocking: Boolean = false
+    @Volatile internal var preScanBaLockAttemptedForPass: Boolean = false
     internal var lastVioPtsUiEnabled: Boolean? = null
     internal var lastPreScanUiStyleKey: String = ""
 
@@ -2015,6 +2103,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         applyInterface()
         val ids = CameraInfo.backCameraIds(mgr)
         if (ids.isEmpty()) {
+            ScanFlightLog.setStatus("CAMERA", ScanFlightLog.State.FAIL, "No rear camera found")
             status(getString(R.string.no_camera))
             return
         }
@@ -2029,6 +2118,15 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         } else null
         stereoRig = rig
         stereoStatusText = if (rig != null) "Stereo: ${rig.summary}" else ""
+        ScanFlightLog.setStatus(
+            "CAMERA",
+            ScanFlightLog.State.OK,
+            if (rig != null) {
+                "Stereo ${rig.summary} target=${st.targetFps}fps longSide=${st.maxLongSide}"
+            } else {
+                "Mono cam=${st.cameraId.ifBlank { ids.first() }} target=${st.targetFps}fps longSide=${st.maxLongSide}"
+            },
+        )
         processor.stereoRig = rig
         processor.updateTargetFps(st.targetFps)
         b.fusionPreviewView.targetArFps = st.targetFps
@@ -2188,6 +2286,9 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
             liveMeshActive = isLiveMeshReady && liveMesh.active,
             hasStereoRig = stereoRig != null,
             stereoLaserSettingEnabled = st?.stereoLaserEnabled == true,
+            preScanCapturesPhotos = preScanPhotoSession?.let { !it.paused } == true,
+            laserBoxMarkingActive = autoBoxStage == AutoBoxStage.LASER_MARKING,
+            pdafCalibActive = pdafCalibActive,
         )
 
     /**
@@ -2322,6 +2423,30 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
                 }
             }
         }
+        if (pdafCalibActive) {
+            val obs = PdafFocusDistanceCalibrator.extractBoardObservation(r)
+            val corners = r[H.N_CORNERS].let { if (it.isFinite()) it.toInt() else 0 }
+            val rms = r[H.REPROJ_RMS].toDouble()
+            val pdafD = camera.focusDioptersAt(r.timestampNs).toDouble()
+            val autoDone = pdafCalibrator.feed(
+                PdafFocusDistanceCalibrator.FrameInput(
+                    timestampNs = r.timestampNs,
+                    boardDetected = r.flag(H.DETECTED),
+                    cornerCount = corners,
+                    reprojRmsPx = rms,
+                    boardCenterZMeters = obs.first,
+                    boardNormalAbsZ = obs.second,
+                    boardCoversCenter = obs.third,
+                    pdafFocusDiopters = pdafD,
+                    pdafSettled = camera.isHardwarePdafSettled,
+                ),
+            )
+            if (autoDone) {
+                main.post {
+                    if (pdafCalibActive) finishPdafFocusCalibration(completed = true)
+                }
+            }
+        }
         // Drive live Half-Ball Dome HUD during Focus Curve or single Camera K calibration.
         if (!fullRigCalibActive) {
             if (focusCurveActive || r.flag(H.CALIB_ACTIVE)) {
@@ -2371,6 +2496,10 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     }
 
     override fun onError(msg: String) {
+        ScanFlightLog.fail("CAMERA", msg)
+        ScanFlightLog.setStatus("CAMERA", ScanFlightLog.State.FAIL, msg, logTransition = false)
+        lastFlightPillUpdateMs = 0L
+        updateFlightLogPills()
         status(msg)
         showToast(msg, Toast.LENGTH_SHORT)
     }
@@ -2378,31 +2507,16 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     // ── HUD / buttons ────────────────────────────────────────────────────────
 
 
-    internal enum class AutoBoxStage { IDLE, PICK_LONG, PREVIEW_LONG, PICK_WIDE }
+    internal enum class AutoBoxStage { IDLE, LASER_MARKING }
 
-    internal val autoBoxExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread({
-            runCatching {
-                if (NativeLib.hasSuperVins) {
-                    NativeLib.nativePinCurrentThreadToLittle("es-autobox", 2)
-                }
-            }
-            r.run()
-        }, "es-autobox").apply { isDaemon = true }
-    }
     @Volatile internal var autoBoxStage: AutoBoxStage = AutoBoxStage.IDLE
-    @Volatile internal var autoBoxFastSamWarming: Boolean = false
-    @Volatile internal var autoBoxView1: TwoViewAutoBox.ViewMask? = null
-    @Volatile internal var autoBoxPendingView1: AutoBoxMasker.Output? = null
-    @Volatile internal var autoBoxDidResetLoopForSession: Boolean = false
-    @Volatile internal var autoBoxBusy: Boolean = false
-    internal val autoBoxOverlaySeq = java.util.concurrent.atomic.AtomicLong(0L)
-    @Volatile internal var autoBoxCaptureGen: Int = 0
+    @Volatile internal var lastLaserBoxUiMs: Long = 0L
     /** When true, the 3D Scan Box is frozen (XYZ dots hidden; taps cannot move the box). */
     internal var scanBoxLocked: Boolean = false
     /** When true, displays VIO 3D landmarks & LighterGlue saved marks on preview while refitting the laser plane. */
     internal var planeRefitMarksRequested: Boolean = false
     internal var baselineJumpDialog: AlertDialog? = null
+    internal var guidedPlaneReviewDialog: AlertDialog? = null
     internal var scanBoxBar: android.widget.HorizontalScrollView? = null
     internal var scanBoxBarBg: android.graphics.drawable.GradientDrawable? = null
     internal var scanBoxAutoBtn: TextView? = null
@@ -2475,6 +2589,14 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
     internal var focusCurveOrigFocusDiopters = 3.8f
     internal var focusCurveOrigManualFocus = true
     internal var focusCurveOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
+
+    // ------------------------------------------------- 15-second Dual-Pixel PDAF Focus-Distance calibration
+    internal val pdafCalibrator = PdafFocusDistanceCalibrator()
+    internal val pdafCalibActive: Boolean get() = pdafCalibrator.active
+    internal var pdafOrigFocusMode = AppSettings.FocusMode.LIVE_LASER_AF
+    internal var pdafOrigFocusDiopters = 3.8f
+    internal var pdafOrigManualFocus = true
+    internal var pdafOrigWorkflow = AppSettings.CalibWorkflow.BOARD_FREE
 
 
     // ------------------------------------------------- Standalone On-Phone Full Rig Calibration (Cam + Stereo + IMU)
@@ -2555,6 +2677,7 @@ class MainActivity : AppCompatActivity(), FrameProcessor.Listener {
         const val EXTRA_IMU_TRUST_CALIB = "imu_trust_calib"
         const val EXTRA_SPLAT_BENCH_FILE = "splat_bench_file"
         const val EXTRA_FOCUS_CURVE_CALIB = "focus_curve_calib"
+        const val EXTRA_PDAF_FOCUS_CALIB = "pdaf_focus_calib"
         const val EXTRA_FULL_RIG_CALIB = "full_rig_calib"
         const val FOCUS_CURVE_KALIBR_BAK = "live_intrinsics.kalibr_bak"
         const val CALIB_SESSION_RESTORE_FILE = "calib_session_restore.json"

@@ -1,4 +1,6 @@
 #include "supervins_frontend.h"
+#include "flight_log.h"
+#include "lg_tflite.h"
 #include "optical_flow_pyr_pool.h"
 #include "parallel_pyrlk.h"
 #include "raco_object_roi.h"
@@ -7,22 +9,24 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
 
 #include <android/log.h>
 #include <opencv2/calib3d/calib3d.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 #include <PoseLib/robust.h>
+#include <PoseLib/robust/bundle.h>
+#include <PoseLib/robust/ransac.h>
+#include <PoseLib/robust/ransac_impl.h>
+#include <PoseLib/robust/sampling.h>
+#include <PoseLib/robust/utils.h>
+#include <PoseLib/solvers/relpose_upright_3pt.h>
 
 #define FTAG "SuperVinsTrack"
 
-extern "C" int sp_lightglue_ready();
-extern "C" int sp_lightglue_max_kp();
-extern "C" int sp_lightglue_match(const float *kp0, const float *desc0, int n0,
-                                  const float *kp1, const float *desc1, int n1,
-                                  int *pairs, int maxPairs);
-extern "C" float sp_lightglue_last_avg_score();
-extern "C" void sp_npu_vio_vis_set_busy(int busy);
 extern "C" void sp_set_track_priors_640(const float *xy, const float *boost, int count);
 
 namespace supervins {
@@ -52,6 +56,63 @@ inline bool laserBandHit(float x, float y) {
 
 inline bool inBounds(const cv::Point2f &p, int w, int h) {
   return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= 2.0f && p.y >= 2.0f && p.x <= w - 3.0f && p.y <= h - 3.0f;
+}
+
+// True when a keypoint's learned RaCo 2x2 covariance flags a 1D edge (high anisotropy) or broad
+// blob where isotropic cornerSubPix would slide along the edge or diverge from RaCo's softmax peak.
+inline bool isAnisotropicEdgeCov(const Eigen::Vector3f &c) {
+  const float sxx = c.x(), sxy = c.y(), syy = c.z();
+  if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
+      sxx <= 0.0f || syy <= 0.0f) {
+    return false;
+  }
+  const float det = sxx * syy - sxy * sxy;
+  if (!std::isfinite(det) || det <= 1e-6f) return false;
+  const float tr = sxx + syy;
+  const float diff = sxx - syy;
+  const float disc = std::sqrt(std::max(0.0f, diff * diff + 4.0f * sxy * sxy));
+  const float sigMax = std::sqrt(std::max(0.5f * (tr + disc), 1e-6f));
+  const float sigMin = std::sqrt(std::max(0.5f * (tr - disc), 1e-6f));
+  return (sigMax > 2.50f) || (sigMax > 1.75f * std::max(0.40f, sigMin));
+}
+
+// Dimensionless relative 2x2 pixel covariance S_rel = Sigma_eff / (1.50^2) matching
+// ProjectionTwoFrameOneCamFactor::computeAnisotropicSqrtInfo (floor=0.60 px, [0.70, 5.0] px)
+// for exact covariance-propagated PoseLib Sampson & Homography Mahalanobis scoring.
+inline Eigen::Matrix2d effectiveRelCov2d(const Eigen::Vector3f &c) {
+  const double sxx = c.x(), sxy = c.y(), syy = c.z();
+  if (!std::isfinite(sxx) || !std::isfinite(sxy) || !std::isfinite(syy) ||
+      sxx <= 0.0 || syy <= 0.0) {
+    return Eigen::Matrix2d::Identity();
+  }
+  const double det = sxx * syy - sxy * sxy;
+  if (!std::isfinite(det) || det <= 1e-8) return Eigen::Matrix2d::Identity();
+  constexpr double kFloorVar = 0.60 * 0.60;
+  constexpr double kMinSig = 0.70;
+  constexpr double kMaxSig = 5.0;
+  constexpr double kInvRefVar = 1.0 / (1.50 * 1.50);
+  const double a = sxx + kFloorVar;
+  const double b = sxy;
+  const double d = syy + kFloorVar;
+  const double tr = a + d;
+  const double diff = a - d;
+  const double disc = std::sqrt(diff * diff + 4.0 * b * b);
+  const double s1 = std::clamp(std::sqrt(std::max(0.5 * (tr + disc), 1e-6)), kMinSig, kMaxSig);
+  const double s2 = std::clamp(std::sqrt(std::max(0.5 * (tr - disc), 1e-6)), kMinSig, kMaxSig);
+  const double v1 = s1 * s1 * kInvRefVar;
+  const double v2 = s2 * s2 * kInvRefVar;
+  double vx = 1.0, vy = 0.0;
+  if (std::fabs(b) > 1e-9 || std::fabs(diff) > 1e-9) {
+    const double ang = 0.5 * std::atan2(2.0 * b, diff);
+    vx = std::cos(ang);
+    vy = std::sin(ang);
+  }
+  Eigen::Matrix2d S;
+  S(0, 0) = v1 * vx * vx + v2 * vy * vy;
+  S(0, 1) = (v1 - v2) * vx * vy;
+  S(1, 0) = S(0, 1);
+  S(1, 1) = v1 * vy * vy + v2 * vx * vx;
+  return S.allFinite() ? S : Eigen::Matrix2d::Identity();
 }
 
 // Refine keypoints to true sub-pixel corners in `gray`'s native resolution (1920x1440, 960x720,
@@ -104,7 +165,91 @@ void refineCornerSubPixSafe(
   }
 }
 
+struct FrontendGravityHint {
+  std::mutex mtx;
+  double ts = -1.0;
+  Eigen::Vector3d g_cam0 = Eigen::Vector3d::Zero();
+  bool valid = false;
+};
+FrontendGravityHint g_frontend_grav_hint;
+
+struct FrontendSideState {
+  std::unordered_map<int, uint8_t> low_matchab_streak;
+  std::deque<std::pair<double, Eigen::Matrix3d>> rel_rot_hist;
+};
+std::mutex g_side_state_mtx;
+std::unordered_map<const SuperVinsFrontend *, FrontendSideState> g_side_states;
+
+FrontendSideState &sideStateFor(const SuperVinsFrontend *self) {
+  std::lock_guard<std::mutex> lk(g_side_state_mtx);
+  return g_side_states[self];
+}
+
+// PoseLib Upright 3-pt Relative Pose LO-RANSAC Estimator with PROSAC sampling.
+class UprightRelPoseEstimator {
+ public:
+  UprightRelPoseEstimator(const poselib::RansacOptions &opt,
+                          const std::vector<poselib::Point2D> &x1,
+                          const std::vector<poselib::Point2D> &x2,
+                          const Eigen::Vector3d &g1,
+                          const Eigen::Vector3d &g2)
+      : num_data(x1.size()),
+        opt(opt),
+        x1(x1),
+        x2(x2),
+        g1(g1.normalized()),
+        g2(g2.normalized()),
+        sampler(num_data, sample_sz, opt.seed, opt.progressive_sampling, opt.max_prosac_iterations) {
+    x1s.resize(sample_sz);
+    x2s.resize(sample_sz);
+    sample.resize(sample_sz);
+  }
+
+  void generate_models(std::vector<poselib::CameraPose> *models) {
+    sampler.generate_sample(&sample);
+    for (size_t k = 0; k < sample_sz; ++k) {
+      x1s[k] = x1[sample[k]].homogeneous().normalized();
+      x2s[k] = x2[sample[k]].homogeneous().normalized();
+    }
+    poselib::relpose_upright_3pt(x1s, x2s, g1, g2, models);
+  }
+
+  double score_model(const poselib::CameraPose &pose, size_t *inlier_count) const {
+    return poselib::compute_sampson_msac_score(
+        pose, x1, x2, opt.max_epipolar_error * opt.max_epipolar_error, inlier_count);
+  }
+
+  void refine_model(poselib::CameraPose *pose) const {
+    poselib::BundleOptions bopt;
+    bopt.loss_type = poselib::BundleOptions::TRUNCATED;
+    bopt.loss_scale = opt.max_epipolar_error;
+    bopt.max_iterations = 15;
+    poselib::refine_relpose(x1, x2, pose, bopt);
+  }
+
+  const size_t sample_sz = 3;
+  const size_t num_data;
+
+ private:
+  const poselib::RansacOptions &opt;
+  const std::vector<poselib::Point2D> &x1;
+  const std::vector<poselib::Point2D> &x2;
+  Eigen::Vector3d g1, g2;
+  poselib::RandomSampler sampler;
+  std::vector<Eigen::Vector3d> x1s, x2s;
+  std::vector<size_t> sample;
+};
+
 }  // namespace
+
+void setFrontendGravityHint(const Eigen::Vector3d &g_cam0, double ts) {
+  const double n = g_cam0.norm();
+  if (!g_cam0.allFinite() || n < 0.5) return;
+  std::lock_guard<std::mutex> lk(g_frontend_grav_hint.mtx);
+  g_frontend_grav_hint.g_cam0 = g_cam0 / n;
+  g_frontend_grav_hint.ts = ts;
+  g_frontend_grav_hint.valid = true;
+}
 
 void setLaserBand(float cx, float cy, float nx, float ny, float half_width, int on) {
   g_band_cx.store(cx, std::memory_order_relaxed);
@@ -173,6 +318,16 @@ void SuperVinsFrontend::reset(const CameraModel &cam) {
   saved_det_max_level_ = 0;
   saved_det_win_ = 0;
   saved_det_ts_ = -1.0;
+  {
+    auto &side = sideStateFor(this);
+    side.low_matchab_streak.clear();
+    side.rel_rot_hist.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_frontend_grav_hint.mtx);
+    g_frontend_grav_hint.valid = false;
+    g_frontend_grav_hint.ts = -1.0;
+  }
   sp_set_track_priors_640(nullptr, nullptr, 0);
 }
 
@@ -275,15 +430,20 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   std::vector<int> tracked_age;
   std::vector<std::vector<float>> tracked_desc;
   std::vector<Eigen::Vector3f> tracked_cov;
+  std::vector<Eigen::Vector3f> tracked_prev_cov;
+  std::vector<float> tracked_score;
+  std::vector<float> tracked_margin;
   std::vector<char> det_used(det_kp.size(), 0);
 
   int lg_matches = 0;
   int lg_gated = 0;
+  int lg_rescued = 0;
   int lg_refined = 0;
   int klt_carried = 0;
   float lg_avg_conf = 0.0f;
   bool f_degenerate = false;
   const char *pl_mode = "none";
+  auto &side_state = sideStateFor(this);
 
   // Always maintain a multi-level (maxLevel = 3) cam0 optical-flow pyramid so fast motion tracks
   // cleanly across 1920x1440 / 960x720 / 640x480 whenever KLT runs or seeded PyrLK refines matches.
@@ -318,6 +478,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     __android_log_print(
         ANDROID_LOG_ERROR, FTAG,
         "GPU cam0 pyramid unavailable (has_provider=%d want=%dx%d minLvl=%d) — CPU pyramid fallback disabled!",
+        await_cam0_pyr ? 1 : 0, pyrW, pyrH, min_req_pyr_level);
+    supervins::flightLogRateLimited(
+        "vio_cam0_pyr_missing", supervins::FlightLevel::FAIL, "VIO_PYR", 5000,
+        "GPU cam0 pyramid unavailable (provider=%d want=%dx%d minLvl=%d)",
         await_cam0_pyr ? 1 : 0, pyrW, pyrH, min_req_pyr_level);
     pyr_wait_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_pyr0).count();
@@ -505,10 +669,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
   }
 
   // Step 2: Frame-to-frame matching against previous frame.
-  // Live 60 Hz mode (`kp_cov == nullptr`) runs NPU XFeat + LighterGlue on every frame (zero
-  // interleaved KLT frames) AND polishes every matched track + newly spawned point to ~0.05 px
-  // on the already-built Vulkan GPU 1920x1440 `stereo0` pyramid (`fast_npu_hi_refine`).
-  const bool fast_npu_hi_refine = use_lg && !is_async_det && det_kp.size() >= 2 && kp_cov == nullptr && !klt_bridge_on;
+  // Live 60 Hz synchronous NPU mode (Unified RaCo or XFeat + LighterGlue, zero interleaved KLT)
+  // polishes every matched track + newly spawned point to ~0.05 px on the already-built Vulkan
+  // GPU 1920x1440 `stereo0` pyramid (`fast_npu_hi_refine`), while keeping learned RaCo 2x2 cov!
+  const bool fast_npu_hi_refine = use_lg && !is_async_det && det_kp.size() >= 2 && !klt_bridge_on;
   if (prev_size_ == gray.size() &&
       (!prev_pyr_.empty() || (use_lg && !is_async_det && det_kp.size() >= 2)) &&
       !prev_kp_.empty()) {
@@ -521,30 +685,70 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     const double rel_trans_m = have_rel_se3 ? dt_cam0_from_prev->norm() : 0.0;
     const double omega_norm = (omega_cam0 != nullptr && omega_cam0->allFinite()) ? omega_cam0->norm() : 0.0;
     const bool calm_stationary_gate = have_rel_se3 && rel_trans_m < 0.0020 && omega_norm < 0.25;
+    if (have_rel_se3) {
+      side_state.rel_rot_hist.emplace_back(timestamp, *dR_cam0_from_prev);
+      while (side_state.rel_rot_hist.size() > 24u) side_state.rel_rot_hist.pop_front();
+    }
+    const double eff_gate_f = std::max(cam_.fx, cam_.fy);
+    const double eff_gate_z = (std::isfinite(med_depth_m) && med_depth_m >= 0.12 && med_depth_m <= 4.0)
+        ? med_depth_m : 0.45;
+    Eigen::Matrix3d E_imu_gate = Eigen::Matrix3d::Zero();
+    const bool have_imu_epi = (have_rel_se3 && rel_trans_m >= 0.0025 && eff_gate_f > 1.0);
+    if (have_imu_epi) {
+      const Eigen::Vector3d t_hat = dt_cam0_from_prev->normalized();
+      Eigen::Matrix3d tx;
+      tx << 0.0, -t_hat.z(), t_hat.y(),
+            t_hat.z(), 0.0, -t_hat.x(),
+            -t_hat.y(), t_hat.x(), 0.0;
+      E_imu_gate = tx * (*dR_cam0_from_prev);
+    }
 
     // Rolling-shutter-safe rigid static-scene guard on LighterGlue matches:
-    //  1) 480 Hz IMU-propagated 3D world landmark reprojection gate (20 px vs legacy 90 px) blocks
-    //     repetitive ChArUco jumps & gross reflection jumps without killing 80 deg/s rolling-shutter UW tracks.
-    //  2) Calm/stationary 480 Hz IMU pure-rotation gate (`|dt| < 2 mm` & `|omega| < 14 deg/s`, where
-    //     rolling-shutter skew across 480 rows is < 0.35 px) rejects moving objects/shimmer > 5.5 px
-    //     even on brand-new age 1..3 tracks before 3D depth exists.
-    auto passesRigidMatchGate = [&](int a, const cv::Point2f &cur_pt) -> bool {
+    //  1) 480 Hz IMU-propagated 3D world landmark reprojection gate (20 px, or 10 px under strict low-margin/rescue)
+    //     blocks repetitive ChArUco jumps & gross reflection jumps without killing 80 deg/s rolling-shutter UW tracks.
+    //  2) Calm/stationary 480 Hz IMU pure-rotation gate (`|dt| < 2 mm` & `|omega| < 14 deg/s`) rejects shimmer > 5.5 px.
+    //  3) Under `strict_gate` (low margin < 0.08 or top-2 rescue), additionally enforces 480 Hz IMU epipolar +
+    //     rotation-compensated parallax bounds so repetitive patterns resolve cleanly at ~0% false rate.
+    auto passesRigidMatchGate = [&](int a, const cv::Point2f &cur_pt, bool strict_gate = false) -> bool {
       auto it_pred = predicted_pts_cam.find(prev_ids_[a]);
       if (it_pred != predicted_pts_cam.end()) {
         cv::Point2f pred_px;
         if (cam_.project(it_pred->second, pred_px)) {
-          if (cv::norm(cur_pt - pred_px) > 20.0f) {
+          const float lim_px = strict_gate ? 10.0f : 20.0f;
+          if (cv::norm(cur_pt - pred_px) > lim_px) {
             return false;
           }
         }
       }
       if (calm_stationary_gate && a >= 0 && static_cast<size_t>(a) < prev_un_.size()) {
         const Eigen::Vector3d ray_prev(prev_un_[a].x(), prev_un_[a].y(), 1.0);
-        const Eigen::Vector3d p_rot = ((*dR_cam0_from_prev) * ray_prev) * 0.45 + (*dt_cam0_from_prev);
+        const Eigen::Vector3d p_rot = ((*dR_cam0_from_prev) * ray_prev) * eff_gate_z + (*dt_cam0_from_prev);
         cv::Point2f uv_pred;
         if (p_rot.allFinite() && cam_.project(p_rot, uv_pred)) {
-          if (cv::norm(cur_pt - uv_pred) > 5.5f) {
+          const float lim_px = strict_gate ? 3.5f : 5.5f;
+          if (cv::norm(cur_pt - uv_pred) > lim_px) {
             return false;
+          }
+        }
+      }
+      if (strict_gate && have_rel_se3 && a >= 0 && static_cast<size_t>(a) < prev_un_.size() && eff_gate_f > 1.0) {
+        const Eigen::Vector2d cur_un = cam_.undistort(cur_pt.x, cur_pt.y);
+        const Eigen::Vector3d x0(prev_un_[a].x(), prev_un_[a].y(), 1.0);
+        const Eigen::Vector3d x1(cur_un.x(), cur_un.y(), 1.0);
+        const Eigen::Vector3d r_pred = (*dR_cam0_from_prev) * x0;
+        if (!r_pred.allFinite() || r_pred.z() <= 0.08) return false;
+        const Eigen::Vector2d u_rot(r_pred.x() / r_pred.z(), r_pred.y() / r_pred.z());
+        const double rot_disp_px = (cur_un - u_rot).norm() * eff_gate_f;
+        const double max_par_px = std::clamp(14.0 + (rel_trans_m / 0.14) * eff_gate_f, 14.0, 48.0);
+        if (rot_disp_px > max_par_px) return false;
+        if (have_imu_epi) {
+          const Eigen::Vector3d Ex0 = E_imu_gate * x0;
+          const Eigen::Vector3d Etx1 = E_imu_gate.transpose() * x1;
+          const double den = Ex0.head<2>().squaredNorm() + Etx1.head<2>().squaredNorm();
+          if (den > 1e-18) {
+            const double num = x1.dot(Ex0);
+            const double samp_px = std::sqrt((num * num) / den) * eff_gate_f;
+            if (!std::isfinite(samp_px) || samp_px > 6.0) return false;
           }
         }
       }
@@ -557,6 +761,8 @@ FeaturePacket SuperVinsFrontend::trackFrame(
 
       thread_local std::vector<float> pk, pd, ck, cd;
       thread_local std::vector<int> pairs;
+      thread_local std::vector<float> lg_scores, lg_margins, lg_alt_score, lg_matchab0;
+      thread_local std::vector<int> lg_alt_idx1;
       pk.resize((size_t)n_prev * 2);
       pd.resize((size_t)n_prev * DESC_DIM);
       ck.resize((size_t)n_cur * 2);
@@ -573,8 +779,23 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       }
 
       pairs.assign((size_t)n_prev * 2, -1);
+      lg_scores.assign((size_t)n_prev, 0.0f);
+      lg_margins.assign((size_t)n_prev, 0.0f);
+      lg_alt_idx1.assign((size_t)n_prev, -1);
+      lg_alt_score.assign((size_t)n_prev, 0.0f);
+      lg_matchab0.assign((size_t)n_prev, 1.0f);
+      LgMatchMatrixExtras lg_extras{};
+      lg_extras.scores = lg_scores.data();
+      lg_extras.margins = lg_margins.data();
+      lg_extras.alt_idx1 = lg_alt_idx1.data();
+      lg_extras.alt_score = lg_alt_score.data();
+      lg_extras.matchability0 = lg_matchab0.data();
+      lg_extras.alt_cap = n_prev;
+
       const auto t_lg0 = std::chrono::steady_clock::now();
-      const int np = sp_lightglue_match(pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur, pairs.data(), n_prev);
+      const int np = sp_lightglue_match_rich(
+          pk.data(), pd.data(), n_prev, ck.data(), cd.data(), n_cur,
+          pairs.data(), lg_scores.data(), n_prev, &lg_extras);
       // Release the vio-vis HTP priority hint immediately after LighterGlue finishes so background
       // vio-loop / SplatLock can use Hexagon HTP during PoseLib without waiting for feed return.
       sp_npu_vio_vis_set_busy(0);
@@ -582,40 +803,92 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       lg_matches = np;
       lg_avg_conf = sp_lightglue_last_avg_score();
 
+      // Update per-track marginal matchability eviction state (`m_i < 0.03` flags specular/unmatchable clutter).
+      for (int a = 0; a < n_prev; ++a) {
+        if (lg_matchab0[a] < 0.03f) {
+          uint8_t &st = side_state.low_matchab_streak[prev_ids_[a]];
+          if (st < 10) ++st;
+          prev_gated[a] = 1;
+        } else {
+          side_state.low_matchab_streak.erase(prev_ids_[a]);
+        }
+      }
+
       std::vector<int> cand_a, cand_b;
+      std::vector<float> cand_score, cand_margin;
+      std::vector<char> cand_rescued;
+      std::vector<int> rescue_cands;
       std::vector<cv::Point2f> lk_seed;
       std::vector<size_t> lk_sub_k;
       std::vector<cv::Point2f> lk_prev, lk_fwd;
       cand_a.reserve(np);
       cand_b.reserve(np);
+      cand_score.reserve(np);
+      cand_margin.reserve(np);
+      cand_rescued.reserve(np);
+      rescue_cands.reserve(np);
       lk_seed.reserve(np);
       lk_sub_k.reserve(np);
       lk_prev.reserve(np);
       lk_fwd.reserve(np);
 
-      for (int m = 0; m < np; ++m) {
-        const int a = pairs[2 * m];
-        const int b = pairs[2 * m + 1];
-        if (a < 0 || a >= n_prev || b < 0 || b >= n_cur) continue;
-        if (prev_matched[a] || det_used[b]) continue;
-
-        if (!passesRigidMatchGate(a, det_kp[b])) {
-          lg_gated++;
-          prev_gated[a] = 1;
-          continue;
-        }
-
+      auto acceptLgPair = [&](int a, int b, float sc, float mg, bool rescued) {
         prev_matched[a] = 1;
         det_used[b] = 1;
         const size_t k_idx = cand_a.size();
         cand_a.push_back(a);
         cand_b.push_back(b);
+        cand_score.push_back(sc);
+        cand_margin.push_back(mg);
+        cand_rescued.push_back(rescued ? 1 : 0);
         lk_seed.push_back(det_kp[b]);
         cv::Point2f p0_pyr, p1_pyr;
         if (toPyr(prev_kp_[a], p0_pyr) && toPyr(det_kp[b], p1_pyr)) {
           lk_sub_k.push_back(k_idx);
           lk_prev.push_back(p0_pyr);
           lk_fwd.push_back(p1_pyr);
+        }
+      };
+
+      // Pass 1: Score-sorted mutual top-1 matches with low-margin stricter rigid/epipolar gate.
+      for (int m = 0; m < np; ++m) {
+        const int a = pairs[2 * m];
+        const int b = pairs[2 * m + 1];
+        if (a < 0 || a >= n_prev || b < 0 || b >= n_cur) continue;
+        if (prev_matched[a] || det_used[b] || prev_gated[a]) continue;
+
+        const float sc = lg_scores[m];
+        const float mg = lg_margins[m];
+        const bool low_margin = (mg < 0.08f);
+        if (!passesRigidMatchGate(a, det_kp[b], low_margin)) {
+          lg_gated++;
+          if (lg_alt_idx1[a] >= 0 && lg_alt_score[a] >= 0.05f && lg_matchab0[a] >= 0.08f) {
+            rescue_cands.push_back(a);
+          } else {
+            prev_gated[a] = 1;
+          }
+          continue;
+        }
+        acceptLgPair(a, b, sc, mg, false);
+      }
+
+      // Pass 2: Top-2 IMU-epipolar rescue for repetitive textures where top-1 jumped to a shifted copy.
+      if (!rescue_cands.empty()) {
+        for (int a : rescue_cands) {
+          if (prev_matched[a] || prev_gated[a]) continue;
+          const int b2 = lg_alt_idx1[a];
+          const float s2 = lg_alt_score[a];
+          if (b2 < 0 || b2 >= n_cur || det_used[b2] || s2 < 0.05f) {
+            prev_gated[a] = 1;
+            continue;
+          }
+          const bool have_guidance = have_rel_se3 || (predicted_pts_cam.find(prev_ids_[a]) != predicted_pts_cam.end());
+          if (have_guidance && passesRigidMatchGate(a, det_kp[b2], /*strict_gate=*/true)) {
+            acceptLgPair(a, b2, s2, 0.05f, true);
+            lg_rescued++;
+          } else {
+            prev_gated[a] = 1;
+          }
         }
       }
 
@@ -679,11 +952,16 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           }
         }
 
-        // Evaluate 1920x1440 cornerSubPix fallback for any match that bypassed PyrLK.
+        // Evaluate 1920x1440 cornerSubPix fallback for non-PyrLK matches, skipping 1D edge features
+        // whose learned RaCo covariance flags high anisotropy (where isotropic cornerSubPix slides
+        // along the edge instead of staying on RaCo's T=0.5 softmax peak).
         std::vector<cv::Point2f> fallback_seeds;
         std::vector<size_t> fallback_k;
         for (size_t k = 0; k < cand_a.size(); ++k) {
           if (!lk_accepted[k]) {
+            if (kp_cov != nullptr && isAnisotropicEdgeCov(det_cov[cand_b[k]])) {
+              continue;
+            }
             fallback_seeds.push_back(lk_seed[k]);
             fallback_k.push_back(k);
           }
@@ -704,9 +982,23 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           const int a = cand_a[k];
           const int b = cand_b[k];
           cv::Point2f pt = lk_seed[k];
+          // Coordinate RaCo covariance scale with 1920x1440 PyrLK polish status while preserving
+          // RaCo's exact anisotropy orientation & ratio: tighten PyrLK-locked tracks (0.75x var),
+          // gently inflate un-locked fallback tracks (1.35x var) so BA favors locked tracks.
+          Eigen::Vector3f eff_cov = det_cov[b];
+          const bool has_det_cov = (eff_cov.x() > 0.0f && eff_cov.z() > 0.0f);
           if (lk_accepted[k]) {
             pt = lk_refined_canon[k];
             lg_refined++;
+            if (has_det_cov) eff_cov *= 0.75f;
+          } else if (has_det_cov) {
+            eff_cov *= 1.35f;
+          }
+          // Margin weighting: down-weight ambiguous repetitive-texture matches (`margin < 0.08`)
+          // and rescued runner-ups gently in BA covariance so unambiguous matches anchor pose.
+          if (has_det_cov) {
+            if (cand_margin[k] < 0.08f) eff_cov *= 1.45f;
+            if (cand_rescued[k]) eff_cov *= 1.20f;
           }
           tracked_kp.push_back(pt);
           tracked_un.push_back(cam_.undistort(pt.x, pt.y));
@@ -715,7 +1007,11 @@ FeaturePacket SuperVinsFrontend::trackFrame(
           tracked_ids.push_back(prev_ids_[a]);
           tracked_age.push_back(prev_age_[a] + 1);
           tracked_desc.push_back(det_desc[b]);
-          tracked_cov.push_back(det_cov[b]);
+          tracked_cov.push_back(eff_cov);
+          tracked_prev_cov.push_back(a < (int)prev_cov_.size()
+              ? prev_cov_[a] : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+          tracked_score.push_back(cand_score[k]);
+          tracked_margin.push_back(cand_margin[k]);
         }
       }
 
@@ -800,6 +1096,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
                 ? Eigen::Vector3f(prev_cov_[a] * 1.15f)
                 : Eigen::Vector3f(0.0f, 0.0f, 0.0f);
             tracked_cov.push_back(near_det >= 0 ? det_cov[near_det] : carriedCov);
+            tracked_prev_cov.push_back(a < (int)prev_cov_.size()
+                ? prev_cov_[a] : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+            tracked_score.push_back(0.35f);
+            tracked_margin.push_back(0.20f);
             klt_carried++;
           }
           }
@@ -981,6 +1281,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
               ? Eigen::Vector3f(prev_cov_[i] * 1.15f)
               : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
         }
+        tracked_prev_cov.push_back(i < prev_cov_.size()
+            ? prev_cov_[i] : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+        tracked_score.push_back(0.35f);
+        tracked_margin.push_back(0.20f);
         klt_carried++;
       }
 
@@ -1050,6 +1354,10 @@ FeaturePacket SuperVinsFrontend::trackFrame(
             tracked_age.push_back(prev_age_[a] + 1);
             tracked_desc.push_back(det_desc[b]);
             tracked_cov.push_back(det_cov[b]);
+            tracked_prev_cov.push_back(a < (int)prev_cov_.size()
+                ? prev_cov_[a] : Eigen::Vector3f(0.0f, 0.0f, 0.0f));
+            tracked_score.push_back(0.45f);
+            tracked_margin.push_back(0.25f);
           }
         }
       }
@@ -1087,6 +1395,7 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         ransacOpt.success_prob = 0.99;
         ransacOpt.max_epipolar_error = norm_thresh;
         ransacOpt.max_reproj_error = norm_thresh;
+        ransacOpt.progressive_sampling = true;  // PROSAC: matches are score-sorted descending
         ransacOpt.seed = 42;
 
         poselib::BundleOptions bundleOpt;
@@ -1094,83 +1403,218 @@ FeaturePacket SuperVinsFrontend::trackFrame(
         bundleOpt.loss_type = poselib::BundleOptions::CAUCHY;
         bundleOpt.loss_scale = norm_thresh;
 
+        // Propagate backend IMU gravity hint to exact prev/cur camera frames using 480 Hz dR history.
+        Eigen::Vector3d g1_cam = Eigen::Vector3d::Zero();
+        Eigen::Vector3d g2_cam = Eigen::Vector3d::Zero();
+        bool have_grav_pair = false;
+        if (have_rel_se3 && prev_ts_ > 0.0) {
+          double hint_ts = -1.0;
+          Eigen::Vector3d hint_g = Eigen::Vector3d::Zero();
+          bool hint_ok = false;
+          {
+            std::lock_guard<std::mutex> lk(g_frontend_grav_hint.mtx);
+            hint_ok = g_frontend_grav_hint.valid;
+            hint_ts = g_frontend_grav_hint.ts;
+            hint_g = g_frontend_grav_hint.g_cam0;
+          }
+          if (hint_ok && hint_ts > 0.0 && timestamp >= hint_ts - 0.02 && (timestamp - hint_ts) <= 0.35) {
+            Eigen::Vector3d g_p = hint_g;
+            if (std::fabs(hint_ts - timestamp) <= 2e-4) {
+              g2_cam = g_p.normalized();
+              g1_cam = (dR_cam0_from_prev->transpose() * g2_cam).normalized();
+            } else {
+              for (const auto &rh : side_state.rel_rot_hist) {
+                if (rh.first > hint_ts + 2e-4 && rh.first <= prev_ts_ + 2e-4) {
+                  g_p = rh.second * g_p;
+                }
+              }
+              g1_cam = g_p.normalized();
+              g2_cam = ((*dR_cam0_from_prev) * g1_cam).normalized();
+            }
+            have_grav_pair = g1_cam.allFinite() && g2_cam.allFinite() &&
+                             g1_cam.norm() > 0.5 && g2_cam.norm() > 0.5;
+          }
+        }
+
+        const bool have_scores = (tracked_score.size() == tracked_kp.size() &&
+                                  tracked_margin.size() == tracked_kp.size());
+        auto refineAndVerifyRelPose = [&](poselib::CameraPose &relPose,
+                                          std::vector<char> &maskE,
+                                          size_t &inlE) {
+          if (inlE < 8) return;
+          std::vector<poselib::Point2D> inl0, inl1;
+          std::vector<double> inlW;
+          inl0.reserve(inlE);
+          inl1.reserve(inlE);
+          if (have_scores) inlW.reserve(inlE);
+          for (size_t i = 0; i < tracked_kp.size(); ++i) {
+            if (maskE[i]) {
+              inl0.push_back(pts0[i]);
+              inl1.push_back(pts1[i]);
+              if (have_scores) {
+                const double w = std::clamp(
+                    (double)tracked_score[i] * (0.35 + 1.2 * (double)tracked_margin[i]), 0.15, 1.5);
+                inlW.push_back(w);
+              }
+            }
+          }
+          // Always run full 6-DoF relative-pose refinement afterward (even after upright 3-pt).
+          poselib::refine_relpose(inl0, inl1, &relPose, bundleOpt, inlW);
+          const Eigen::Matrix3d R = relPose.R();
+          const Eigen::Vector3d t = relPose.t;
+          if (!R.allFinite() || !t.allFinite()) return;
+          Eigen::Matrix3d tx;
+          tx << 0.0, -t.z(), t.y(),
+                t.z(), 0.0, -t.x(),
+                -t.y(), t.x(), 0.0;
+          const Eigen::Matrix3d E = tx * R;
+          const Eigen::Matrix3d Et = E.transpose();
+          const double thr2 = norm_thresh * norm_thresh;
+          const double hard_eu_thr2 = 6.25 * thr2;  // Hard 2.5x Euclidean cap prevents gross outliers in wide ellipses
+          const bool have_cov_e = (tracked_cov.size() == tracked_kp.size() &&
+                                   tracked_prev_cov.size() == tracked_kp.size());
+          std::vector<char> refMask(tracked_kp.size(), 0);
+          size_t refInl = 0;
+          for (size_t i = 0; i < tracked_kp.size(); ++i) {
+            const Eigen::Vector3d x0(pts0[i].x(), pts0[i].y(), 1.0);
+            const Eigen::Vector3d x1(pts1[i].x(), pts1[i].y(), 1.0);
+            const Eigen::Vector3d Ex0 = E * x0;
+            const Eigen::Vector3d Etx1 = Et * x1;
+            const double num = x1.dot(Ex0);
+            const double num2 = num * num;
+            const Eigen::Vector2d g0 = Etx1.head<2>();
+            const Eigen::Vector2d g1 = Ex0.head<2>();
+            const double den_eu = g0.squaredNorm() + g1.squaredNorm();
+            if (den_eu <= 1e-18) continue;
+            if (have_cov_e) {
+              if (num2 > hard_eu_thr2 * den_eu) continue;
+              const Eigen::Matrix2d S0 = effectiveRelCov2d(tracked_prev_cov[i]);
+              const Eigen::Matrix2d S1 = effectiveRelCov2d(tracked_cov[i]);
+              const double den_cov = g0.dot(S0 * g0) + g1.dot(S1 * g1);
+              if (den_cov > 1e-18 && num2 <= thr2 * den_cov) {
+                refMask[i] = 1;
+                refInl++;
+              }
+            } else if (num2 <= thr2 * den_eu) {
+              refMask[i] = 1;
+              refInl++;
+            }
+          }
+          if (refInl >= inlE || (have_cov_e && refInl >= 10 && refInl * 4 >= inlE * 3)) {
+            maskE = std::move(refMask);
+            inlE = refInl;
+          }
+        };
+
         std::vector<char> chosen_mask;
         size_t chosen_inliers = 0;
         bool verified = false;
         std::vector<char> valid_maskE;
         size_t valid_inlE = 0;
+        const char *valid_modeE = "PL-E";
 
         if (avg_disp >= 1.5f) {
-          poselib::CameraPose relPose;
-          std::vector<char> maskE;
-          const poselib::RansacStats statsE = poselib::ransac_relpose(pts0, pts1, ransacOpt, &relPose, &maskE);
-          size_t inlE = (maskE.size() == tracked_kp.size()) ? statsE.num_inliers : 0;
-          if (inlE >= 8) {
-            std::vector<poselib::Point2D> inl0, inl1;
-            inl0.reserve(inlE);
-            inl1.reserve(inlE);
-            for (size_t i = 0; i < tracked_kp.size(); ++i) {
-              if (maskE[i]) {
-                inl0.push_back(pts0[i]);
-                inl1.push_back(pts1[i]);
+          const bool seed_imu = have_rel_se3 && (rel_trans_m > 1e-3);
+          poselib::RansacOptions relOpt = ransacOpt;
+          relOpt.score_initial_model = seed_imu;
+
+          // Primary: Gravity-aided Upright 3-pt LO-RANSAC (PROSAC + IMU seed) + 6-DoF refine_relpose.
+          if (have_grav_pair) {
+            poselib::CameraPose relPoseU3;
+            if (seed_imu) {
+              relPoseU3.q = poselib::rotmat_to_quat(*dR_cam0_from_prev);
+              relPoseU3.t = dt_cam0_from_prev->normalized();
+            }
+            UprightRelPoseEstimator u3_est(relOpt, pts0, pts1, g1_cam, g2_cam);
+            const poselib::RansacStats statsU3 = poselib::ransac(u3_est, relOpt, &relPoseU3);
+            std::vector<char> maskU3;
+            size_t inlU3 = 0;
+            if (statsU3.num_inliers >= 8 && relPoseU3.R().allFinite() && relPoseU3.t.allFinite()) {
+              inlU3 = (size_t)poselib::get_inliers(relPoseU3, pts0, pts1, norm_thresh * norm_thresh, &maskU3);
+              if (maskU3.size() == tracked_kp.size() && inlU3 >= 8) {
+                refineAndVerifyRelPose(relPoseU3, maskU3, inlU3);
               }
             }
-            poselib::refine_relpose(inl0, inl1, &relPose, bundleOpt);
-            const Eigen::Matrix3d R = relPose.R();
-            const Eigen::Vector3d t = relPose.t;
-            if (R.allFinite() && t.allFinite()) {
-              Eigen::Matrix3d tx;
-              tx << 0.0, -t.z(), t.y(),
-                    t.z(), 0.0, -t.x(),
-                    -t.y(), t.x(), 0.0;
-              const Eigen::Matrix3d E = tx * R;
-              const Eigen::Matrix3d Et = E.transpose();
-              const double thr2 = norm_thresh * norm_thresh;
-              std::vector<char> refMask(tracked_kp.size(), 0);
-              size_t refInl = 0;
-              for (size_t i = 0; i < tracked_kp.size(); ++i) {
-                const Eigen::Vector3d x0(pts0[i].x(), pts0[i].y(), 1.0);
-                const Eigen::Vector3d x1(pts1[i].x(), pts1[i].y(), 1.0);
-                const Eigen::Vector3d Ex0 = E * x0;
-                const Eigen::Vector3d Etx1 = Et * x1;
-                const double num = x1.dot(Ex0);
-                const double den = Ex0.x() * Ex0.x() + Ex0.y() * Ex0.y() +
-                                   Etx1.x() * Etx1.x() + Etx1.y() * Etx1.y();
-                if (den > 1e-18 && (num * num) <= thr2 * den) {
-                  refMask[i] = 1;
-                  refInl++;
-                }
-              }
-              if (refInl >= inlE) {
-                maskE = std::move(refMask);
-                inlE = refInl;
-              }
+            if (maskU3.size() == tracked_kp.size() && inlU3 >= 10) {
+              chosen_mask = std::move(maskU3);
+              chosen_inliers = inlU3;
+              verified = true;
+              pl_mode = "PL-U3";
+            } else if (maskU3.size() == tracked_kp.size() && inlU3 >= 8) {
+              valid_maskE = std::move(maskU3);
+              valid_inlE = inlU3;
+              valid_modeE = "PL-U3";
             }
           }
-          if (maskE.size() == tracked_kp.size() && inlE >= 10) {
-            chosen_mask = std::move(maskE);
-            chosen_inliers = inlE;
-            verified = true;
-            pl_mode = "PL-E";
-          } else if (maskE.size() == tracked_kp.size() && inlE >= 8) {
-            valid_maskE = std::move(maskE);
-            valid_inlE = inlE;
+
+          // Clean fallback to 5-pt Essential LO-RANSAC (PROSAC + IMU seed) when gravity is unavailable
+          // or upright 3-pt didn't clear the 10-inlier bar.
+          if (!verified) {
+            poselib::CameraPose relPose;
+            if (seed_imu) {
+              relPose.q = poselib::rotmat_to_quat(*dR_cam0_from_prev);
+              relPose.t = dt_cam0_from_prev->normalized();
+            }
+            std::vector<char> maskE;
+            const poselib::RansacStats statsE = poselib::ransac_relpose(pts0, pts1, relOpt, &relPose, &maskE);
+            size_t inlE = (maskE.size() == tracked_kp.size()) ? statsE.num_inliers : 0;
+            if (inlE >= 8) {
+              refineAndVerifyRelPose(relPose, maskE, inlE);
+            }
+            if (maskE.size() == tracked_kp.size() && inlE >= 10) {
+              chosen_mask = std::move(maskE);
+              chosen_inliers = inlE;
+              verified = true;
+              pl_mode = "PL-E";
+            } else if (maskE.size() == tracked_kp.size() && inlE >= 8 && inlE > valid_inlE) {
+              valid_maskE = std::move(maskE);
+              valid_inlE = inlE;
+              valid_modeE = "PL-E";
+            }
           }
         }
 
         // Stationary, pure-rotation (`avg_disp < 1.5 px`), or <10-inlier planar fallback:
-        // PoseLib 4-pt Homography LO-RANSAC + Cauchy BA (~0.2 ms; never double-runs when PL-E >= 10).
+        // PoseLib 4-pt Homography LO-RANSAC + Cauchy BA + RaCo anisotropic Mahalanobis verification.
         if (!verified) {
           Eigen::Matrix3d Hmat = Eigen::Matrix3d::Identity();
           std::vector<char> maskH;
           const poselib::RansacStats statsH = poselib::estimate_homography(
               pts0, pts1, ransacOpt, bundleOpt, &Hmat, &maskH);
-          const size_t inlH = (maskH.size() == tracked_kp.size()) ? statsH.num_inliers : 0;
+          size_t inlH = (maskH.size() == tracked_kp.size()) ? statsH.num_inliers : 0;
+          if (inlH >= 8 && Hmat.allFinite() &&
+              tracked_cov.size() == tracked_kp.size() &&
+              tracked_prev_cov.size() == tracked_kp.size()) {
+            const double thr2 = norm_thresh * norm_thresh;
+            const double hard_eu_thr2 = 6.25 * thr2;
+            std::vector<char> refMaskH(tracked_kp.size(), 0);
+            size_t refInlH = 0;
+            for (size_t i = 0; i < tracked_kp.size(); ++i) {
+              const Eigen::Vector3d hx = Hmat * Eigen::Vector3d(pts0[i].x(), pts0[i].y(), 1.0);
+              if (!hx.allFinite() || std::fabs(hx.z()) < 1e-8) continue;
+              const Eigen::Vector2d r(hx.x() / hx.z() - pts1[i].x(), hx.y() / hx.z() - pts1[i].y());
+              const double r2 = r.squaredNorm();
+              if (!std::isfinite(r2) || r2 > hard_eu_thr2) continue;
+              const Eigen::Matrix2d S_rel = 0.5 * (effectiveRelCov2d(tracked_prev_cov[i]) + effectiveRelCov2d(tracked_cov[i]));
+              const double detS = S_rel(0, 0) * S_rel(1, 1) - S_rel(0, 1) * S_rel(1, 0);
+              if (detS <= 1e-9) continue;
+              const double invDet = 1.0 / detS;
+              const double m2 = (S_rel(1, 1) * r.x() * r.x() - 2.0 * S_rel(0, 1) * r.x() * r.y() + S_rel(0, 0) * r.y() * r.y()) * invDet;
+              if (std::isfinite(m2) && m2 <= thr2) {
+                refMaskH[i] = 1;
+                refInlH++;
+              }
+            }
+            if (refInlH >= inlH || (refInlH >= 8 && refInlH * 4 >= inlH * 3)) {
+              maskH = std::move(refMaskH);
+              inlH = refInlH;
+            }
+          }
           if (valid_inlE >= 8 && valid_inlE >= inlH) {
             chosen_mask = std::move(valid_maskE);
             chosen_inliers = valid_inlE;
             verified = true;
-            pl_mode = "PL-E";
+            pl_mode = valid_modeE;
           } else if (maskH.size() == tracked_kp.size() && inlH >= 8) {
             chosen_mask = std::move(maskH);
             chosen_inliers = inlH;
@@ -1385,13 +1829,32 @@ FeaturePacket SuperVinsFrontend::trackFrame(
       ++cur_outside_tracks;
     }
   }
-  if (!async_det_ready) {
-    if (fast_npu_hi_refine) {
+  if (!async_det_ready && !new_pts.empty()) {
+    // Only run isotropic cornerSubPix on genuine 2D corners when RaCo covariance is present;
+    // leave 1D edge features at RaCo's learned T=0.5 softmax peak so they don't slide along edges.
+    if (kp_cov != nullptr) {
+      std::vector<cv::Point2f> corner_pts;
+      std::vector<size_t> corner_j;
+      corner_pts.reserve(new_pts.size());
+      corner_j.reserve(new_pts.size());
+      for (size_t j = 0; j < new_pts.size(); ++j) {
+        if (!isAnisotropicEdgeCov(det_cov[new_det_idx[j]])) {
+          corner_pts.push_back(new_pts[j]);
+          corner_j.push_back(j);
+        }
+      }
+      if (!corner_pts.empty()) {
+        if (fast_npu_hi_refine) {
+          refineCornerSubPixSafe(gray, corner_pts, W, H, 0.90f, 8, 0.025);
+        } else if (!use_lg || klt_bridge_on) {
+          refineCornerSubPixSafe(gray, corner_pts, W, H, 0.65f, 8, 0.02);
+        }
+        for (size_t c = 0; c < corner_j.size(); ++c) new_pts[corner_j[c]] = corner_pts[c];
+      }
+    } else if (fast_npu_hi_refine) {
       refineCornerSubPixSafe(gray, new_pts, W, H, 0.90f, 8, 0.025);
-    } else if (kp_cov == nullptr) {
+    } else {
       refineCornerSubPixSafe(gray, new_pts, W, H, 1.25f, 15, 0.01);
-    } else if (!use_lg || klt_bridge_on) {
-      refineCornerSubPixSafe(gray, new_pts, W, H, 0.65f, 8, 0.02);
     }
   }
   const bool haveInitOmega = (omega_cam0 != nullptr && omega_cam0->allFinite());
@@ -1426,6 +1889,78 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     all_desc.push_back(det_desc[b]);
     all_cov.push_back(det_cov[b]);
     added++;
+  }
+
+  // Exposure-invariant 2x2 local structure-tensor anisotropy covariance for detectors without native
+  // spatial covariances (XFeat): mirrors RaCo-C's anisotropic Ceres weighting by keeping crisp 2D
+  // corners tight (~1.15 px) while down-weighting 1D aperture/edge-sliding directions up to 4.5 px.
+  if (kp_cov == nullptr && !gray.empty() && gray.type() == CV_8UC1) {
+    const int gW = gray.cols;
+    const int gH = gray.rows;
+    const size_t gStep = static_cast<size_t>(gray.step);
+    const uint8_t *gData = gray.data;
+    constexpr float kFloorVar = 0.60f * 0.60f;  // Matches computeAnisotropicSqrtInfo floor
+    for (size_t i = 0; i < all_kp.size(); ++i) {
+      if (all_cov[i].x() > 0.0f && all_cov[i].z() > 0.0f) continue;
+      const int cx = static_cast<int>(std::lrintf((all_kp[i].x + 0.5f) * sx - 0.5f));
+      const int cy = static_cast<int>(std::lrintf((all_kp[i].y + 0.5f) * sy - 0.5f));
+      if (cx < 3 || cx >= gW - 3 || cy < 3 || cy >= gH - 3) continue;
+      float mxx = 0.0f, mxy = 0.0f, myy = 0.0f;
+      for (int dy = -2; dy <= 2; ++dy) {
+        const uint8_t *rUp = gData + static_cast<size_t>(cy + dy - 1) * gStep;
+        const uint8_t *rCur = gData + static_cast<size_t>(cy + dy) * gStep;
+        const uint8_t *rDn = gData + static_cast<size_t>(cy + dy + 1) * gStep;
+        for (int dx = -2; dx <= 2; ++dx) {
+          const int px = cx + dx;
+          const float ix = 0.5f * (static_cast<float>(rCur[px + 1]) - static_cast<float>(rCur[px - 1]));
+          const float iy = 0.5f * (static_cast<float>(rDn[px]) - static_cast<float>(rUp[px]));
+          mxx += ix * ix;
+          mxy += ix * iy;
+          myy += iy * iy;
+        }
+      }
+      mxx *= (1.0f / 25.0f);
+      mxy *= (1.0f / 25.0f);
+      myy *= (1.0f / 25.0f);
+      const float tr = mxx + myy;
+      const float diff = mxx - myy;
+      const float disc = std::sqrt(std::max(0.0f, diff * diff + 4.0f * mxy * mxy));
+      const float lam1 = 0.5f * (tr + disc);
+      const float lam2 = std::max(0.0f, 0.5f * (tr - disc));
+      if (lam1 < 4.0f) {
+        // Very low contrast patch: isotropic gentle down-weight (~2.4 px).
+        all_cov[i] = Eigen::Vector3f(5.2f, 0.0f, 5.2f);
+        continue;
+      }
+      const float gradNorm = std::sqrt(lam1);
+      const float sigPerp = (gradNorm >= 12.0f)
+          ? 1.15f
+          : std::clamp(1.15f * (12.0f / std::max(gradNorm, 3.0f)), 1.15f, 2.50f);
+      const float ratio = lam1 / std::max(lam2, lam1 * 0.04f + 1.0f);
+      const float sigPar = std::clamp(sigPerp * std::sqrt(std::max(1.0f, ratio)), sigPerp, 4.50f);
+      const float varPerp = std::max(0.25f, sigPerp * sigPerp - kFloorVar);
+      const float varPar = std::max(varPerp, sigPar * sigPar - kFloorVar);
+      float vx = 1.0f, vy = 0.0f;
+      if (std::fabs(mxy) > 1e-5f || std::fabs(diff) > 1e-5f) {
+        const float tx = mxy;
+        const float ty = lam1 - mxx;
+        const float n = std::hypot(tx, ty);
+        if (n > 1e-6f) {
+          vx = tx / n;
+          vy = ty / n;
+        } else if (myy > mxx) {
+          vx = 0.0f;
+          vy = 1.0f;
+        }
+      }
+      // e1 = (vx, vy) is across-edge (tight varPerp); e2 = (-vy, vx) is along-edge (wide varPar).
+      const float sxx = varPerp * vx * vx + varPar * vy * vy;
+      const float sxy = (varPerp - varPar) * vx * vy;
+      const float syy = varPerp * vy * vy + varPar * vx * vx;
+      if (std::isfinite(sxx) && std::isfinite(sxy) && std::isfinite(syy) && (sxx * syy - sxy * sxy) > 1e-4f) {
+        all_cov[i] = Eigen::Vector3f(sxx, sxy, syy);
+      }
+    }
   }
 
   // Step 5: Sticky Top-200 selection for SuperVINS Ceres BA + stereo matching.
@@ -1629,12 +2164,23 @@ FeaturePacket SuperVinsFrontend::trackFrame(
     int age4 = 0;
     for (int a : all_age) if (a >= 4) age4++;
     __android_log_print(ANDROID_LOG_INFO, FTAG,
-                        "mode=%s pl=%s cov=%d/%zu obj=%d(3dOut=%d) det=%d/%d lg=%d(%.1fms) pyr=%.1fms lk=%.1fms plMs=%.1fms conf=%.2f gated=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
+                        "mode=%s pl=%s cov=%d/%zu obj=%d(3dOut=%d) det=%d/%d lg=%d(%.1fms) pyr=%.1fms lk=%.1fms plMs=%.1fms conf=%.2f gated=%d resc=%d ref=%d klt=%d fdeg=%d tracked=%d age4=%d added=%d total=%d inlier=%.2f",
                         use_lg ? "LightGlue" : "KLT", pl_mode, cov_cnt, emit_idx.size(), obj_emit_cnt, demoted_3d_cnt,
                         (int)det_kp.size(), n_det,
-                        lg_matches, lg_ms, pyr_wait_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_refined, klt_carried,
+                        lg_matches, lg_ms, pyr_wait_ms, lk_ms, pl_ms, lg_avg_conf, lg_gated, lg_rescued, lg_refined, klt_carried,
                         f_degenerate ? 1 : 0,
                         kept_tracked, age4, added, last_total_, historicalInlierRate());
+  }
+
+  // Prune low-matchability streak map to active tracks so it never grows unbounded.
+  if (!side_state.low_matchab_streak.empty()) {
+    for (auto it = side_state.low_matchab_streak.begin(); it != side_state.low_matchab_streak.end();) {
+      if (emitted_ids_.count(it->first) == 0) {
+        it = side_state.low_matchab_streak.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   const double anchor_ts = det_anchor_ts_.load(std::memory_order_acquire);

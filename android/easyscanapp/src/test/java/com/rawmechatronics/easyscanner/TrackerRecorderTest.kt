@@ -203,4 +203,74 @@ class TrackerRecorderTest {
             assertTrue("Tail laser frame $i must be flushed on stop()", File(dir, "laser/f%05d.f32".format(Locale.US, i)).isFile)
         }
     }
+
+    @Test
+    fun writesQ8SidecarAndPreservesLaserImgInfoJsonWhenLaserImgEveryNIsZero() {
+        val dir = tmp.newFolder("tracker-q8-no-jpg")
+        val rec = TrackerRecorder.createForTest(
+            targetDir = dir,
+            metaJson = """{"test":true}""",
+            gateOnScan = false,
+            recordFrames = true,
+            imageEveryN = 0,
+            laserImgEveryN = 0,
+        )
+        rec.start()
+        val q0 = byteArrayOf(25.toByte(), 128.toByte(), 200.toByte(), 240.toByte(), 255.toByte())
+        val qMismatch = byteArrayOf(200.toByte(), 210.toByte()) // length != 5 -> must NOT write .q8
+        try {
+            rec.captureRaw(
+                w = 960,
+                h = 720,
+                nv21Provider = { ByteArray(0) },
+                laserNv21Provider = { _, _, _ -> ByteArray(0) },
+                r = makeLaserFrameResult(0, laserPoints = 5),
+                procMs = 1.0,
+                laserQualityQ8 = q0,
+            )
+            rec.captureRaw(
+                w = 960,
+                h = 720,
+                nv21Provider = { ByteArray(0) },
+                laserNv21Provider = { _, _, _ -> ByteArray(0) },
+                r = makeLaserFrameResult(1, laserPoints = 5),
+                procMs = 1.0,
+                laserQualityQ8 = qMismatch,
+            )
+            rec.captureRaw(
+                w = 960,
+                h = 720,
+                nv21Provider = { ByteArray(0) },
+                laserNv21Provider = { _, _, _ -> ByteArray(0) },
+                r = makeLaserFrameResult(2, laserPoints = 5),
+                procMs = 1.0,
+                laserQualityQ8 = null,
+            )
+        } finally {
+            rec.stop()
+        }
+
+        // Frame 0: both .f32 and exact 5-byte .q8 written.
+        val f0 = File(dir, "laser/f00000.f32")
+        val q0File = File(dir, "laser/f00000.q8")
+        assertTrue(f0.isFile)
+        assertTrue(q0File.isFile)
+        assertTrue(q0.contentEquals(q0File.readBytes()))
+
+        // Frame 1 (mismatched length) & Frame 2 (null): .f32 written, .q8 NOT written.
+        assertTrue(File(dir, "laser/f00001.f32").isFile)
+        assertFalse(File(dir, "laser/f00001.q8").exists())
+        assertTrue(File(dir, "laser/f00002.f32").isFile)
+        assertFalse(File(dir, "laser/f00002.q8").exists())
+
+        // CRITICAL GUARDRAIL: laser_img/info.json MUST be written with src_w/src_h even when laserImgEveryN == 0,
+        // and ZERO heavy laser_img/*.jpg files may be created!
+        val infoFile = File(dir, "laser_img/info.json")
+        assertTrue("laser_img/info.json must ALWAYS be written when laserImgEveryN == 0", infoFile.isFile)
+        val infoJson = org.json.JSONObject(infoFile.readText())
+        assertEquals(960, infoJson.getInt("src_w"))
+        assertEquals(720, infoJson.getInt("src_h"))
+        val jpgs = File(dir, "laser_img").listFiles { f -> f.name.endsWith(".jpg", ignoreCase = true) }.orEmpty()
+        assertEquals("Zero laser_img/*.jpg files should be written when laserImgEveryN == 0", 0, jpgs.size)
+    }
 }

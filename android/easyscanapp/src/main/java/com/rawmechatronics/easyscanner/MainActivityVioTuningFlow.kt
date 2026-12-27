@@ -2100,12 +2100,14 @@ internal fun MainActivity.ensureVioTrackingForPlaneRefit(forceRestart: Boolean =
     }
 }
 
-/** Clears the auto-plane (backing up any prior GOOD plane) and forces a clean VIO restart for board-free refit. */
+/** Clears the auto-plane (backing up any prior GOOD plane) and forces a clean VIO restart for guided board-free calibration. */
 internal fun MainActivity.startCleanBoardFreePlaneRefit() {
     val st = settings ?: AppSettings.load(this)
     val boardPlane = readBoardPlaneSummaryCached()
     baselineJumpDialog?.dismiss()
     baselineJumpDialog = null
+    guidedPlaneReviewDialog?.dismiss()
+    guidedPlaneReviewDialog = null
     planeRefitMarksRequested = true
     processor.clearAutoLaserPlane(preservePriorGood = true)
     processor.showPlaneRefitMarks = true
@@ -2120,54 +2122,129 @@ internal fun MainActivity.startCleanBoardFreePlaneRefit() {
     }
     Toast.makeText(
         this,
-        if (st.boardFreePlaneMode == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-            "VIO restarted fresh — sweep laser across 12–56 cm to fill the distance meter, then tap Save Plane"
-        } else {
-            "VIO restarted fresh — orbit any 3D object ≥60° across 3 angles, then tap Save Plane"
-        },
+        "VIO restarted — follow the on-screen coach: sweep 14–54 cm & arc 3 sides, then tap Solve Plane",
         Toast.LENGTH_SHORT,
     ).show()
 }
 
-/** Toggles between 12–56 cm Distance Sweep (with live bin meter) and 3D Object Orbit board-free calibration. */
-internal fun MainActivity.switchBoardFreePlaneMode() {
-    val cur = (settings ?: AppSettings.load(this)).boardFreePlaneMode
-    val next = if (cur == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-        AppSettings.BoardFreePlaneMode.VIO_ORBIT
+/**
+ * Runs the unified guided 6-DoF Global BA laser-plane solver strictly on the chosen backend:
+ * - `onPc = false`: Fast On-Phone 6-DoF Global BA (~2–3 s, offline, default)
+ * - `onPc = true`: TOMPPIX CUDA GPU 6-DoF Global BA (`896×672 RaCo+ALIKED+LightGlue+`, ~5–8 s)
+ * ZERO silent fallbacks between PC and phone; surfaces any failure explicitly in a dialog.
+ */
+internal fun MainActivity.triggerGuidedLaserPlaneSolve(
+    onPc: Boolean,
+    reuseSavedBundle: Boolean = false,
+) {
+    val st = settings ?: AppSettings.load(this)
+    guidedPlaneReviewDialog?.dismiss()
+    guidedPlaneReviewDialog = null
+
+    val onDone: (Result<GuidedLaserPlaneCalibrator.SolveResult>) -> Unit = { outcome ->
+        main.post {
+            if (isFinishing || isDestroyed) return@post
+            renderWizard()
+            outcome.onSuccess { res ->
+                showGuidedPlaneReviewDialog(res)
+            }.onFailure { err ->
+                val msg = err.message ?: if (onPc) "PC CUDA solve failed" else "On-Phone 6-DoF BA solve failed"
+                AlertDialog.Builder(this)
+                    .setTitle(if (onPc) "PC CUDA Calibration Failed" else "Calibration Solve Failed")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
+    }
+
+    val started = if (onPc) {
+        processor.solveGuidedLaserPlaneOnPc(
+            rawPcBaseUrl = st.pcWorkerUrl,
+            wolRelayUrl = st.pcWorkerWolUrl,
+            wolMac = st.pcWorkerWolMac,
+            reuseSavedBundle = reuseSavedBundle,
+            onComplete = onDone,
+        )
     } else {
-        AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP
+        processor.solveGuidedLaserPlaneOnPhone(onComplete = onDone)
     }
-    AppSettings.saveBoardFreePlaneMode(this, next)
-    applySettingsLive()
-    if (planeRefitMarksRequested || processor.showPlaneRefitMarks) {
-        processor.clearAutoLaserPlane(preservePriorGood = true)
-        processor.showPlaneRefitMarks = true
-        b.overlay.showPlaneRefitMarks = true
+    if (started) {
+        renderWizard()
     }
-    renderWizard()
-    val msg = if (next == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-        "Switched to 12–56 cm Distance Sweep (fill distance meter across flat surface)"
-    } else {
-        "Switched to 3D Object Orbit (orbit ≥60° across ≥3 angles)"
+}
+
+/** Displays honest 6-DoF BA calibration metrics with Save & Lock, Upgrade on PC (CUDA), and Redo actions. */
+internal fun MainActivity.showGuidedPlaneReviewDialog(result: GuidedLaserPlaneCalibrator.SolveResult) {
+    if (isFinishing || isDestroyed) return
+    guidedPlaneReviewDialog?.dismiss()
+    val p = result.plane
+    val grade = p.qualityGrade()
+    val icon = when (grade) {
+        AutoLaserPlane.QualityGrade.GOOD -> "✓"
+        AutoLaserPlane.QualityGrade.FAIR -> "◐"
+        AutoLaserPlane.QualityGrade.BAD -> "⚠"
     }
-    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    val weak = p.weakReasons()
+    val msg = buildString {
+        appendLine("Solver: ${result.solverLabel} (${String.format(Locale.US, "%.1f", result.elapsedSec)} s)")
+        appendLine()
+        appendLine(String.format(Locale.US, "• Baseline:  %.2f mm", p.baselineMm))
+        appendLine(String.format(Locale.US, "• Yaw / Roll:  %+.2f°  /  %+.2f°", p.yawDeg, p.rollDeg))
+        if (p.deskMadMm.isFinite()) {
+            appendLine(String.format(Locale.US, "• Desk Flatness (3D):  ±%.2f mm", p.deskMadMm))
+        }
+        appendLine(String.format(Locale.US, "• Laser Plane MAD:  ±%.2f mm", p.residualMadMm))
+        if (p.maxBinBiasMm.isFinite()) {
+            appendLine(String.format(Locale.US, "• Near↔Far Bias:  %.2f mm", p.maxBinBiasMm))
+        }
+        if (p.zMinMm.isFinite() && p.zMaxMm.isFinite()) {
+            appendLine(String.format(Locale.US, "• Depth Range:  %.0f–%.0f cm (%.0f mm span)", p.zMinMm * 0.1, p.zMaxMm * 0.1, p.zSpanMm))
+        }
+        if (p.azimuthSpanDeg.isFinite()) {
+            appendLine(String.format(Locale.US, "• Arc Span:  %.0f°  (%d frames)", p.azimuthSpanDeg, result.framesUsed))
+        }
+        if (result.baRmsPx.isFinite()) {
+            appendLine(String.format(Locale.US, "• 6-DoF BA Reproj:  %.2f px  (%d desk pts)", result.baRmsPx, result.baLandmarksUsed))
+        }
+        if (weak.isNotEmpty()) {
+            appendLine()
+            append("Notes: ${weak.joinToString(" · ")}")
+        }
+    }
+    val builder = AlertDialog.Builder(this)
+        .setTitle("$icon Laser Plane [${grade.label}]")
+        .setMessage(msg)
+        .setCancelable(true)
+        .setPositiveButton("Save & Lock Plane") { _, _ ->
+            saveCurrentBoardFreeLaserPlane(showToast = true)
+        }
+        .setNegativeButton("Redo") { _, _ ->
+            startCleanBoardFreePlaneRefit()
+        }
+    if (!result.solvedOnPc) {
+        builder.setNeutralButton("Upgrade on PC (CUDA)") { _, _ ->
+            triggerGuidedLaserPlaneSolve(onPc = true, reuseSavedBundle = true)
+        }
+    }
+    guidedPlaneReviewDialog = builder.setOnDismissListener {
+        guidedPlaneReviewDialog = null
+        renderWizard()
+    }.show()
 }
 
 /** Explicitly writes the calibrated board-free laser plane to disk, freezes it, and stops calibration VIO. */
 internal fun MainActivity.saveCurrentBoardFreeLaserPlane(showToast: Boolean = true): Boolean {
     baselineJumpDialog?.dismiss()
     baselineJumpDialog = null
+    guidedPlaneReviewDialog?.dismiss()
+    guidedPlaneReviewDialog = null
     val saved = processor.saveAndLockAutoLaserPlane()
     if (saved == null) {
         if (showToast) {
-            val modeNow = (settings ?: AppSettings.load(this)).boardFreePlaneMode
             Toast.makeText(
                 this,
-                if (modeNow == AppSettings.BoardFreePlaneMode.DISTANCE_SWEEP) {
-                    "No solved laser plane yet — sweep across 12–56 cm to fill ≥4 distance bins first"
-                } else {
-                    "No solved laser plane to save yet — orbit a 3D object across ≥3 angles first"
-                },
+                "No solved laser plane yet — sweep the desk and tap Solve Plane first",
                 Toast.LENGTH_SHORT,
             ).show()
         }
@@ -2201,6 +2278,8 @@ internal fun MainActivity.saveCurrentBoardFreeLaserPlane(showToast: Boolean = tr
 internal fun MainActivity.cancelBoardFreePlaneRefit(showToast: Boolean = true) {
     baselineJumpDialog?.dismiss()
     baselineJumpDialog = null
+    guidedPlaneReviewDialog?.dismiss()
+    guidedPlaneReviewDialog = null
     val restored = processor.cancelAutoLaserPlaneRefit()
     planeRefitMarksRequested = false
     processor.showPlaneRefitMarks = false

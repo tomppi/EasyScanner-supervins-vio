@@ -163,6 +163,40 @@ class AccelBiasPriorFactor : public ceres::SizedCostFunction<3, 9> {
 };
 
 /**
+ * Gentle soft prior on para_SpeedBias[0].bg (indices 6..8) around prior_bg_ (or 0).
+ *
+ * Added ONLY to the live Ceres/FastLM problem (never to MarginalizationInfo so it never
+ * double-counts or freezes bg across window slides). Prevents short-baseline stereo noise or
+ * initial hand tremor from pulling bg to 0.15-0.25 rad/s (8-14 deg/s) during Stereo+IMU init
+ * or low-excitation windows, while remaining loose enough for real thermal drift to settle.
+ */
+class GyroBiasPriorFactor : public ceres::SizedCostFunction<3, 9> {
+  public:
+    GyroBiasPriorFactor(const Eigen::Vector3d &prior_bg, double sigma_bg = 0.015)
+        : prior_bg_(prior_bg.allFinite() ? prior_bg : Eigen::Vector3d::Zero()),
+          inv_sigma_(1.0 / std::max(0.002, sigma_bg)) {}
+
+    bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const override {
+        const double *sb = parameters[0];
+        residuals[0] = (sb[6] - prior_bg_.x()) * inv_sigma_;
+        residuals[1] = (sb[7] - prior_bg_.y()) * inv_sigma_;
+        residuals[2] = (sb[8] - prior_bg_.z()) * inv_sigma_;
+        if (jacobians && jacobians[0]) {
+            Eigen::Map<Eigen::Matrix<double, 3, 9, Eigen::RowMajor>> J(jacobians[0]);
+            J.setZero();
+            J(0, 6) = inv_sigma_;
+            J(1, 7) = inv_sigma_;
+            J(2, 8) = inv_sigma_;
+        }
+        return true;
+    }
+
+  private:
+    Eigen::Vector3d prior_bg_;
+    double inv_sigma_;
+};
+
+/**
  * Runtime-configurable ZUPT thresholds & factor weights (loaded from files/zupt_calib.json
  * after the 5-cycle Hold-Still vs Very-Slow-Creep calibration, or handheld-safe defaults).
  *

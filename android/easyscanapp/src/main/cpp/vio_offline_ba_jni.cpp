@@ -1,4 +1,6 @@
 #include "vio_state.h"
+#include "ba_snapshot_io.h"
+#include "flight_log.h"
 
 using namespace vio_internal;
 
@@ -20,6 +22,41 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_rawmechatronics_easyscanner_NativeLib_nativeGlobalBaFree(JNIEnv *, jclass, jlong snapH) {
   auto *snap = reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH);
   delete snap;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeSaveGlobalBaSnapshotAndFree(
+    JNIEnv *env, jclass, jlong snapH, jstring outPathJ) {
+  std::unique_ptr<supervins::OfflineGlobalRacoBa::Snapshot> snap(
+      reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
+  if (!snap || !outPathJ) return JNI_FALSE;
+  const char *cpath = env->GetStringUTFChars(outPathJ, nullptr);
+  if (!cpath || cpath[0] == '\0') {
+    if (cpath) env->ReleaseStringUTFChars(outPathJ, cpath);
+    return JNI_FALSE;
+  }
+  const std::string path(cpath);
+  env->ReleaseStringUTFChars(outPathJ, cpath);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t n_kfs = snap->kfs.size();
+  const bool ok = supervins::ba_snapshot_io::saveSnapshot(*snap, path);
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  if (ok) {
+    __android_log_print(ANDROID_LOG_INFO, VTAG,
+                        "Saved BA snapshot (%zu KFs) to %s in %.0f ms",
+                        n_kfs, path.c_str(), ms);
+    supervins::flightLog(supervins::FlightLevel::OK, "PC_OFFLOAD",
+                         "Saved ba_snapshot.bin (%zu KFs, %.0f ms)", n_kfs, ms);
+  } else {
+    __android_log_print(ANDROID_LOG_ERROR, VTAG,
+                        "Failed to save BA snapshot (%zu KFs) to %s",
+                        n_kfs, path.c_str());
+    supervins::flightLog(supervins::FlightLevel::FAIL, "PC_OFFLOAD",
+                         "Failed to save ba_snapshot.bin (%zu KFs)", n_kfs);
+  }
+  return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 namespace {
@@ -188,10 +225,12 @@ static bool writeBaPointsPly(
   std::fprintf(
       fp,
       "ply\nformat ascii 1.0\n"
-      "comment EasyScanner Global RaCo-C 6-DoF BA 3D landmarks (gold=laser-pinned, cyan=in-ROI, blue=context; obs>=3,>=6deg,<=1.8px)\n"
+      "comment EasyScanner Global RaCo-C 6-DoF BA 3D landmarks (meters + symmetric Sigma_3D m^2; obs>=3,>=6deg,<=1.8px)\n"
       "element vertex %zu\n"
       "property float x\nproperty float y\nproperty float z\n"
       "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+      "property float cov_xx\nproperty float cov_xy\nproperty float cov_xz\n"
+      "property float cov_yy\nproperty float cov_yz\nproperty float cov_zz\n"
       "end_header\n",
       n_write);
   for (const auto &p : pts) {
@@ -202,8 +241,15 @@ static bool writeBaPointsPly(
     } else if (p.in_roi) {
       r = 0; g = 230; b = 255;      // Cyan: on-object ROI BA landmark
     }
-    std::fprintf(fp, "%.6f %.6f %.6f %d %d %d\n",
-                 p.p_w.x(), p.p_w.y(), p.p_w.z(), r, g, b);
+    const float cxx = p.has_cov3d ? p.cov3d_w[0] : 0.0f;
+    const float cxy = p.has_cov3d ? p.cov3d_w[1] : 0.0f;
+    const float cxz = p.has_cov3d ? p.cov3d_w[2] : 0.0f;
+    const float cyy = p.has_cov3d ? p.cov3d_w[3] : 0.0f;
+    const float cyz = p.has_cov3d ? p.cov3d_w[4] : 0.0f;
+    const float czz = p.has_cov3d ? p.cov3d_w[5] : 0.0f;
+    std::fprintf(fp, "%.6f %.6f %.6f %d %d %d %.7g %.7g %.7g %.7g %.7g %.7g\n",
+                 p.p_w.x(), p.p_w.y(), p.p_w.z(), r, g, b,
+                 cxx, cxy, cxz, cyy, cyz, czz);
   }
   std::fclose(fp);
   return true;
@@ -252,6 +298,12 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
   bopt.max_wide_ba_points = 0;
   bopt.use_hybrid_cpu_gpu_matcher = true;
   const int nSnapKfs = static_cast<int>(snap->kfs.size());
+  supervins::flightLog(supervins::FlightLevel::ACT, "POST_BA",
+                       "Global BA started: kfs=%d cnn=%d preserveScale=%d",
+                       nSnapKfs, preferCnnLaser == JNI_TRUE ? 1 : 0,
+                       preserveVisualScaleForLaser == JNI_TRUE ? 1 : 0);
+  supervins::flightSetStatus("POST_BA", supervins::SubsysState::INIT,
+                             "Solving Global BA (%d KFs)...", nSnapKfs);
   bopt.max_lg_fallback_pairs = std::max(300, nSnapKfs / 2);
   bopt.enable_full_img_zncc_completion = true;
   bopt.include_wide_points_in_output = true;
@@ -313,6 +365,9 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
             ANDROID_LOG_WARN, VTAG,
             "Post-Scan BA Upgrade #1 skipped: only %zu laser frames loaded from %s (need >= 10)",
             loaded.size(), sdir);
+        supervins::flightLog(supervins::FlightLevel::WARN, "POST_BA",
+                             "Laser depth tagging skipped: only %zu laser frames (need >=10)",
+                             loaded.size());
       }
     }
     if (sdir) env->ReleaseStringUTFChars(sessionDirJ, sdir);
@@ -338,7 +393,20 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
       }
     }
   }
-  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (!res.accepted || res.deltas_6dof.size() < 16) {
+    const char *why = !res.summary.empty()
+        ? res.summary.c_str()
+        : (!res.reject_reason.empty() ? res.reject_reason.c_str() : "unknown");
+    supervins::flightSetStatus("POST_BA", supervins::SubsysState::FAIL,
+                               "Global BA rejected/failed (%s)", why);
+    supervins::flightLog(supervins::FlightLevel::FAIL, "POST_BA",
+                         "Global BA FAILED/rejected: %s", why);
+    return nullptr;
+  }
+  supervins::flightSetStatus("POST_BA", supervins::SubsysState::OK,
+                             "Accepted (%s)", res.summary.c_str());
+  supervins::flightLog(supervins::FlightLevel::OK, "POST_BA",
+                       "Global BA completed: %s", res.summary.c_str());
   if (outPlyPathJ && !res.opt_points.empty()) {
     const char *cpath = env->GetStringUTFChars(outPlyPathJ, nullptr);
     if (cpath) {
@@ -358,22 +426,26 @@ static jdoubleArray solveGlobalBaFastAndFreeImpl(
       reinterpret_cast<supervins::OfflineGlobalRacoBa::Snapshot *>(snapH));
   if (!snap || snap->kfs.size() < 6) return nullptr;
 
-  // Live-safe fast 6-DoF visual BA using already-extracted live RaCo + 64-D XFeat + 15x15 patches
-  // (zero HTP LighterGlue mutex lock & zero full-image Vulkan ZNCC flood while 30 Hz live VIO runs).
-  // Pure Stereo-UW visual scale (use_laser_depth = false, tight +/-6% scale guard) + converged Wide
-  // landmarks exported so VioLaserPlaneRefiner anchors absolute 1.000x depth to BA 3D surface points.
+  // Fast on-phone 6-DoF visual BA using already-extracted live RaCo + 64-D XFeat + 15x15 UW patches
+  // (zero HTP LighterGlue lock, zero slow 1920x1440 CPU Wide patch BA, zero full-image ZNCC flood).
+  // Pure Stereo-UW visual scale (use_laser_depth = false, tight +/-6% scale guard).
+  // Normal 15-25s sweeps produce 45-90 KFs (zero thinning); capping at 120 KFs / 700 pairs prevents
+  // accidental multi-minute idle sweeps (e.g. 490 KFs) from stalling mobile CPU for >100 s.
+  // For full unbounded FP32 RaCo+ALIKED+LightGlue+ + Wide BA on all KFs, use "Solve on PC (CUDA)".
   supervins::OfflineGlobalRacoBa::Options bopt;
-  bopt.max_kfs = 0;
-  bopt.max_pairs = 0;
-  bopt.pass1_iters = 14;
-  bopt.pass2_iters = 16;
+  bopt.max_kfs = 120;
+  bopt.max_pairs = 700;
+  bopt.pass1_iters = 12;
+  bopt.pass2_iters = 14;
   bopt.max_points = 0;
   bopt.max_ba_points = 0;
   bopt.max_wide_ba_points = 0;
   bopt.use_hybrid_cpu_gpu_matcher = true;
   bopt.max_lg_fallback_pairs = 0;
   bopt.enable_full_img_zncc_completion = false;
-  bopt.include_wide_points_in_output = true;
+  bopt.use_patch_refine = true;
+  bopt.use_wide_patch_ba = false;
+  bopt.include_wide_points_in_output = false;
   bopt.use_laser_depth = false;
   bopt.min_scale_ratio = 0.94;
   bopt.max_scale_ratio = 1.06;
@@ -402,7 +474,20 @@ static jdoubleArray solveGlobalBaFastAndFreeImpl(
       if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
     }
   }
-  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (!res.accepted || res.deltas_6dof.size() < 16) {
+    const char *why = !res.summary.empty()
+        ? res.summary.c_str()
+        : (!res.reject_reason.empty() ? res.reject_reason.c_str() : "unknown");
+    supervins::flightSetStatus("POST_BA", supervins::SubsysState::FAIL,
+                               "Global BA rejected/failed (%s)", why);
+    supervins::flightLog(supervins::FlightLevel::FAIL, "POST_BA",
+                         "Global BA FAILED/rejected: %s", why);
+    return nullptr;
+  }
+  supervins::flightSetStatus("POST_BA", supervins::SubsysState::OK,
+                             "Accepted (%s)", res.summary.c_str());
+  supervins::flightLog(supervins::FlightLevel::OK, "POST_BA",
+                       "Global BA completed: %s", res.summary.c_str());
   if (outPointsHolder1J && env->GetArrayLength(outPointsHolder1J) >= 1 && !res.opt_points.empty()) {
     std::vector<const supervins::OfflineGlobalRacoBa::OptPoint *> picked;
     picked.reserve(res.opt_points.size());
@@ -423,19 +508,33 @@ static jdoubleArray solveGlobalBaFastAndFreeImpl(
     const size_t maxExport = 8000;
     const size_t nOut = std::min(picked.size(), maxExport);
     if (nOut >= 20) {
+      const bool wantCov = (env->GetArrayLength(outPointsHolder1J) >= 2);
       std::vector<jfloat> xyz(nOut * 3);
+      std::vector<jfloat> cov6(wantCov ? nOut * 6 : 0, 0.0f);
       for (size_t i = 0; i < nOut; ++i) {
         const size_t idx = (nOut == picked.size()) ? i : ((i * picked.size()) / nOut);
-        const auto &pw = picked[idx]->p_w;
+        const auto *op = picked[idx];
+        const auto &pw = op->p_w;
         xyz[i * 3] = static_cast<jfloat>(pw.x());
         xyz[i * 3 + 1] = static_cast<jfloat>(pw.y());
         xyz[i * 3 + 2] = static_cast<jfloat>(pw.z());
+        if (wantCov && op->has_cov3d) {
+          for (int c = 0; c < 6; ++c) cov6[i * 6 + c] = static_cast<jfloat>(op->cov3d_w[c]);
+        }
       }
       jfloatArray jPts = env->NewFloatArray(static_cast<jsize>(xyz.size()));
       if (jPts) {
         env->SetFloatArrayRegion(jPts, 0, static_cast<jsize>(xyz.size()), xyz.data());
         env->SetObjectArrayElement(outPointsHolder1J, 0, jPts);
         env->DeleteLocalRef(jPts);
+      }
+      if (wantCov) {
+        jfloatArray jCov = env->NewFloatArray(static_cast<jsize>(cov6.size()));
+        if (jCov) {
+          env->SetFloatArrayRegion(jCov, 0, static_cast<jsize>(cov6.size()), cov6.data());
+          env->SetObjectArrayElement(outPointsHolder1J, 1, jCov);
+          env->DeleteLocalRef(jCov);
+        }
       }
     }
   }
@@ -501,10 +600,15 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRefineLaserCrossSweepP2Pl(
 
   // Load already BA-polished frames.csv + laser_cnn/laser stripes (optional in-memory reprojection
   // onto Post-BA 3-DoF refined plane; no live_drift_log inversion).
+  // Keep joint plane refinement disabled on this legacy JNI entrypoint because its caller only
+  // consumes 6-DoF trajectory deltas (PC worker `pc_run_laser_p2pl_v2` consumes refined_plane_4).
   const auto frames = supervins::LaserPostBaRefiner::loadSessionLaserFrames(
       dir_str, static_cast<double>(wideToVioTdShiftSec),
       preferCnnLaser == JNI_TRUE, nullptr, plane_ptr);
-  const auto res = supervins::LaserPostBaRefiner::runTwoStageCrossSweepP2Pl(frames);
+  supervins::LaserPostBaRefiner::P2PlRunOptions p2_opts;
+  p2_opts.enable_joint_plane = false;
+  p2_opts.init_plane_4 = plane_ptr;
+  const auto res = supervins::LaserPostBaRefiner::runTwoStageCrossSweepP2Pl(frames, p2_opts);
   __android_log_print(
       ANDROID_LOG_INFO, VTAG,
       "Post-Scan BA Upgrade #2: %s", res.summary.c_str());
@@ -520,9 +624,175 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeRefineLaserCrossSweepP2Pl(
       if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
     }
   }
-  if (!res.accepted || res.deltas_6dof.size() < 16) return nullptr;
+  if (!res.accepted || res.deltas_6dof.size() < 16) {
+    supervins::flightSetStatus("POST_P2PL", supervins::SubsysState::FAIL,
+                               "Laser P2Pl rejected/failed (%s)", res.summary.c_str());
+    supervins::flightLog(supervins::FlightLevel::FAIL, "POST_P2PL",
+                         "Laser P2Pl FAILED/rejected: %s", res.summary.c_str());
+    return nullptr;
+  }
+  supervins::flightSetStatus("POST_P2PL", supervins::SubsysState::OK,
+                             "Accepted (%s)", res.summary.c_str());
+  supervins::flightLog(supervins::FlightLevel::OK, "POST_P2PL",
+                       "Laser P2Pl completed: %s", res.summary.c_str());
   jdoubleArray arr = env->NewDoubleArray((jsize)res.deltas_6dof.size());
   if (!arr) return nullptr;
   env->SetDoubleArrayRegion(arr, 0, (jsize)res.deltas_6dof.size(), res.deltas_6dof.data());
   return arr;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioLockPreScanBa(
+    JNIEnv *env, jclass, jlong h, jobjectArray outMeta2J, jintArray outCounts2J) {
+  auto writeMeta = [&](const std::string &json, const std::string &summary) {
+    if (!outMeta2J) return;
+    const jsize len = env->GetArrayLength(outMeta2J);
+    if (len >= 1) {
+      jstring jJson = env->NewStringUTF(json.c_str());
+      if (jJson) { env->SetObjectArrayElement(outMeta2J, 0, jJson); env->DeleteLocalRef(jJson); }
+    }
+    if (len >= 2) {
+      jstring jSum = env->NewStringUTF(summary.c_str());
+      if (jSum) { env->SetObjectArrayElement(outMeta2J, 1, jSum); env->DeleteLocalRef(jSum); }
+    }
+  };
+  auto writeCounts = [&](int kfs, int pts) {
+    if (!outCounts2J || env->GetArrayLength(outCounts2J) < 2) return;
+    jint buf[2] = {static_cast<jint>(kfs), static_cast<jint>(pts)};
+    env->SetIntArrayRegion(outCounts2J, 0, 2, buf);
+  };
+  writeCounts(0, 0);
+
+  auto *st = reinterpret_cast<VioState *>(h);
+  if (!st || st->shutting_down.load(std::memory_order_relaxed) || !st->loop_closer) {
+    writeMeta("{\"accepted\":false,\"reason\":\"vio_not_ready\"}", "vio_not_ready");
+    return 0;
+  }
+
+  const uint32_t epoch_before = st->reboot_epoch_.load(std::memory_order_acquire);
+  const uint64_t loop_gen_before = st->loop_closer->resetGen();
+  auto snap = st->loop_closer->exportGlobalBaSnapshot(
+      st->cfg.fx, st->cfg.fy, st->cfg.cx, st->cfg.cy, st->cfg.width, st->cfg.height,
+      st->cfg.k1, st->cfg.k2, st->cfg.p1, st->cfg.p2,
+      st->stereo_active && st->cfg.has_cam1_intrinsics,
+      st->cfg.cam1_fx, st->cfg.cam1_fy, st->cfg.cam1_cx, st->cfg.cam1_cy,
+      st->cfg.cam1_k1, st->cfg.cam1_k2, st->cfg.cam1_p1, st->cfg.cam1_p2);
+  if (!snap || snap->kfs.size() < 6) {
+    writeMeta("{\"accepted\":false,\"reason\":\"too_few_keyframes\"}",
+              "need at least 6 keyframes");
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "Pre-Scan BA Lock skipped: fewer than 6 keyframes (%zu)",
+                         snap ? snap->kfs.size() : 0u);
+    return 0;
+  }
+
+  // Count calibrated millimeter laser-depth observations attached to live pre-scan keyframes.
+  // When the user swept the laser across the ground/scene before locking (with a calibrated plane),
+  // enable laser-depth residuals automatically so the locked 6-DoF scaffold has true millimeter
+  // scale (and allow up to +-12% scale correction on drifted stereo VIO). Without enough laser
+  // observations (e.g. laser-OFF photo pre-scan), stay pure stereo visual BA.
+  int laser_tagged_pts = 0;
+  int laser_tagged_kfs = 0;
+  for (const auto& kf : snap->kfs) {
+    int kf_cnt = 0;
+    for (float lz : kf.laser_z_m) {
+      if (std::isfinite(lz) && lz >= 0.06f && lz <= 2.50f) {
+        kf_cnt++;
+      }
+    }
+    if (kf_cnt > 0) {
+      laser_tagged_pts += kf_cnt;
+      laser_tagged_kfs++;
+    }
+  }
+  const bool use_laser_metric = (laser_tagged_pts >= 20 && laser_tagged_kfs >= 2);
+
+  // Fast on-phone 6-DoF visual BA on live pre-scan keyframes (~2-3 s, zero HTP LighterGlue lock,
+  // zero slow mobile CPU Wide-patch BA) so live VIO stays responsive while pre-scan KFs lock.
+  supervins::OfflineGlobalRacoBa::Options bopt;
+  bopt.max_kfs = 120;
+  bopt.max_pairs = 700;
+  bopt.pass1_iters = 12;
+  bopt.pass2_iters = 14;
+  bopt.max_points = 0;
+  bopt.max_ba_points = 0;
+  bopt.max_wide_ba_points = 0;
+  bopt.use_hybrid_cpu_gpu_matcher = true;
+  bopt.max_lg_fallback_pairs = 0;
+  bopt.enable_full_img_zncc_completion = false;
+  bopt.use_patch_refine = true;
+  bopt.use_wide_patch_ba = false;
+  bopt.include_wide_points_in_output = false;
+  bopt.use_laser_depth = use_laser_metric;
+  if (use_laser_metric) {
+    bopt.laser_depth_sigma_min_m = 0.005;
+    bopt.laser_depth_sigma_rel = 0.015;
+    bopt.min_scale_ratio = 0.88;
+    bopt.max_scale_ratio = 1.12;
+  } else {
+    bopt.min_scale_ratio = 0.92;
+    bopt.max_scale_ratio = 1.08;
+  }
+  // Keep Pre-Scan BA scaffold tightly leveled to IMU gravity (~0.29 deg prior) so
+  // post-lock 6-DoF loop closures match live Stereo+IMU gravity with < 0.4 deg tilt.
+  bopt.grav_sigma_rad = 0.005;
+  bopt.max_grav_delta_deg = 6.0;
+  supervins::OfflineGlobalRacoBa::MatchFn matchFn;
+  const auto res = supervins::OfflineGlobalRacoBa::solve(*snap, matchFn, bopt);
+
+  __android_log_print(
+      ANDROID_LOG_INFO, VTAG,
+      "Pre-Scan 6-DoF BA Lock (%s, laserPts=%d/%dKFs): ok=%d kfs=%d/%d loops=%d pts=%d rms=%.2f->%.2fpx scale=%.4f shift=%.1fmm rot=%.2fdeg %.0fms (%s)",
+      use_laser_metric ? "laser-metric" : "stereo-visual",
+      laser_tagged_pts, laser_tagged_kfs,
+      res.accepted ? 1 : 0, res.kfs_used, res.kfs_total, res.loop_pairs_verified,
+      res.points_final, res.init_rms_px, res.final_rms_px, res.scale_ratio,
+      res.max_shift_mm, res.max_rot_deg, res.total_ms, res.reject_reason.c_str());
+
+  const std::string fail_summary = !res.summary.empty()
+      ? res.summary
+      : (!res.reject_reason.empty() ? res.reject_reason : "unknown");
+  writeMeta(res.json_report, res.accepted ? res.summary : fail_summary);
+
+  if (!res.accepted || res.selected_indices.size() < 6) {
+    supervins::flightSetStatus("PRESCAN_BA", supervins::SubsysState::FAIL,
+                               "Pre-Scan BA rejected (%s)", fail_summary.c_str());
+    supervins::flightLog(supervins::FlightLevel::FAIL, "PRESCAN_BA",
+                         "Pre-Scan BA Lock FAILED: %s (kfs=%d/%d rms=%.2f->%.2fpx scale=%.3f)",
+                         fail_summary.c_str(), res.kfs_used, res.kfs_total,
+                         res.init_rms_px, res.final_rms_px, res.scale_ratio);
+    return 0;
+  }
+
+  if (st->shutting_down.load(std::memory_order_acquire) ||
+      st->reboot_epoch_.load(std::memory_order_acquire) != epoch_before) {
+    writeMeta("{\"accepted\":false,\"reason\":\"vio_rebooted\"}", "VIO restarted during BA");
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "Pre-Scan BA Lock aborted: VIO restarted during solve");
+    return 0;
+  }
+
+  const int locked_kfs = st->loop_closer->applyPreScanBaLock(
+      res.selected_indices, res.opt_R_WC, res.opt_p_CinW, res.opt_points, loop_gen_before);
+  if (locked_kfs <= 0) {
+    writeMeta("{\"accepted\":false,\"reason\":\"loop_map_reset\"}",
+              "loop map was cleared during BA");
+    supervins::flightLog(supervins::FlightLevel::WARN, "PRESCAN_BA",
+                         "Pre-Scan BA Lock aborted: loop map reset raced with lock");
+    return 0;
+  }
+
+  const int locked_pts = st->loop_closer->lockedAnchorPointCount();
+  writeCounts(locked_kfs, locked_pts);
+  const char* ba_mode = use_laser_metric ? "laser-metric" : "stereo";
+  supervins::flightSetStatus("PRESCAN_BA", supervins::SubsysState::OK,
+                             "Locked %d KFs · %d pts (%s, %.2f->%.2fpx)",
+                             locked_kfs, locked_pts, ba_mode, res.init_rms_px, res.final_rms_px);
+  supervins::flightLog(supervins::FlightLevel::OK, "PRESCAN_BA",
+                       "Pre-Scan BA Locked (%s, laserPts=%d/%dKFs) %d KFs · %d BA pts in %.1fs (%.2f->%.2fpx, scale=%.4f, max %.1fmm / %.2fdeg)",
+                       ba_mode, laser_tagged_pts, laser_tagged_kfs,
+                       locked_kfs, locked_pts, res.total_ms * 1e-3,
+                       res.init_rms_px, res.final_rms_px, res.scale_ratio,
+                       res.max_shift_mm, res.max_rot_deg);
+  return static_cast<jint>(locked_kfs);
 }

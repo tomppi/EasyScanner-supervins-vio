@@ -202,6 +202,7 @@ class Estimator
 
     double prevTime, curTime;
     bool openExEstimation;
+    std::string last_failure_reason;
 
     std::thread trackThread;
     std::thread processThread;

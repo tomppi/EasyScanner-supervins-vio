@@ -185,6 +185,7 @@ struct BackendJob {
   int st_fb = 0;
   int st_epi = 0;
   int st_dep = 0;
+  int st_cov = 0;
   double st_epi_gate = 3.0;
   double st_epi_med = 0.0;
   bool st_has_epi_med = false;
@@ -300,6 +301,7 @@ struct VioState {
   Eigen::Vector3d grav_cam0 = Eigen::Vector3d(0.0, 0.0, 1.0);
   int stereo_obs_snapshot = 0;
   std::vector<float> landmarks_world_xyz;
+  std::vector<float> landmarks_world_cov6; // 6 floats/pt: symmetric Sigma_3D [xx,xy,xz,yy,yz,zz] (m^2)
   std::vector<float> live_landmarks_world_xyz;
   bool stereo_active = false;
   std::deque<PoseSnapshot> state_history;

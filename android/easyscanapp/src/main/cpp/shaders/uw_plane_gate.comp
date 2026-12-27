@@ -1,18 +1,17 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // Vulkan 1.3 GPU Phase-1 Epipolar 1D Ridge Profile & Prominence Peak Scan for Ultrawide Laser Gate.
 // Bit-for-bit faithful port of `nativeUwPlaneGatePhase2AndPrune` Phase 1 (native_live_pipeline_jni.cpp).
 //
-// Vulkan 1.3 Adreno 740 Wave64 optimizations (PrivateVars=0 FuncVars=0):
-//   - Native 8-bit SSBO loads (`uint8_t uwY/uwU/uwV`) via StorageBuffer8BitAccess.
-//   - Zero private stack spill: thread-0 candidate/band-peak arrays live in on-chip `shared` memory
-//     instead of 51.7 KB/workgroup DRAM private memory spill across 64 lanes.
-//   - Hardware `subgroupMax` / `subgroupOr` reductions (zero shared atomics; avoids Adreno qglc
-//     bugs with `subgroupMemoryBarrierShared` and `subgroupBroadcastFirst`).
+// Adreno 740 (`qglc`) clean structured-CFG design:
+//   - Zero early returns before `barrier()` and zero `continue`/`break` across `barrier()`s:
+//     all 64 lanes traverse every loop iteration and every workgroup barrier uniformly.
+//   - Zero subgroup ops and zero shared atomics (uses `s_laneMax[64]` reduction).
+//   - Single `sampleUwPlaneLaserPacked` call site: Pass A samples both the <=81 epipolar profile
+//     and the 4 perpendicular shoulder samples in parallel across the 64-lane workgroup.
+//   - Zero Private / Function spill arrays: all scratch lives in compact on-chip `shared` memory.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -81,31 +80,17 @@ layout(push_constant) uniform Push {
   uint pad0;
 } pc;
 
-shared uint s_pack[84];  // yv | (chroma << 8) | (score << 16)
+shared uint s_pack[84];       // yv | (chroma << 8) | (score << 16)
+shared uint s_perpPack[4];    // 4 perpendicular shoulder samples for wideParallelToEpi
 shared float s_en[84];
 shared float s_enSm[84];
-shared uint s_sgMax[8];
+shared uint s_laneMax[64];
+shared uint s_maxSc;
 shared uint s_hasClose;
-// Thread-0-only scratch in on-chip shared memory (eliminates 51.7 KB/wave DRAM private spill!).
 shared int s_bandPkK[81];
 shared float s_bandPkE[81];
-shared float s_candS[8];
-shared float s_candU[8];
-shared float s_candV[8];
-shared int s_candSc[8];
-shared uint s_candPar[8];
-
-int loadByteY(int idx) {
-  return int(uwY[uint(idx)]);
-}
-
-int loadByteU(int idx) {
-  return int(uwU[uint(idx)]);
-}
-
-int loadByteV(int idx) {
-  return int(uwV[uint(idx)]);
-}
+shared vec4 s_candSUV[8];     // x = s, y = u, z = v
+shared ivec2 s_candScPar[8];  // x = score, y = parFlag (0 or 1)
 
 // Returns packed (yv | (chroma << 8) | (score << 16)), bit-for-bit identical to sampleUwPlaneLaserFast.
 uint sampleUwPlaneLaserPacked(int xi, int yi) {
@@ -117,9 +102,9 @@ uint sampleUwPlaneLaserPacked(int xi, int yi) {
   int uvIdx = uvRow * pc.uwUvStride + (xi >> 1) * pc.uwUvPixStride;
   if (uvIdx < 0 || uvIdx >= pc.uwULen || uvIdx >= pc.uwVLen) return 0u;
 
-  int yv = loadByteY(yIdx);
-  int cb = loadByteU(uvIdx) - 128;
-  int cr = loadByteV(uvIdx) - 128;
+  int yv = int(uwY[uint(yIdx)]);
+  int cb = int(uwU[uint(uvIdx)]) - 128;
+  int cr = int(uwV[uint(uvIdx)]) - 128;
   int r = max(0, yv + ((359 * cr + 128) >> 8));
   int g = max(0, yv - ((88 * cb + 183 * cr + 128) >> 8));
   int b = max(0, yv + ((454 * cb + 128) >> 8));
@@ -134,7 +119,11 @@ uint sampleUwPlaneLaserPacked(int xi, int yi) {
     bool greenOk = (g == mx) || (b == mx && (
         (g >= 200 && b >= 230 && g > r + 40 && 60 * (r - g) < -42 * c) ||
         60 * (r - g) < -48 * c));
+    // Fix: When R channel clips (r >= 244), Bayer crosstalk lifts G faster than B -> orange-red hue (20-45 deg).
+    // Without redSatClip, the exact center of a bright red laser craters to sc=0 between sc=200 halo rims.
+    bool redSatClip = (r >= 244 && r - b >= 55 && g >= b && 60 * (g - b) < 46 * c);
     bool redOk = (r == mx) && (
+        redSatClip ||
         (g >= b && 60 * (g - b) < 18 * c) ||
         (g < b && (r >= 165 || 10 * (r - b) >= 3 * c)));
     if (pc.mode == MODE_GREEN) {
@@ -147,7 +136,7 @@ uint sampleUwPlaneLaserPacked(int xi, int yi) {
   }
 
   int whiteCoreBoost = 0;
-  if (yv >= 215) {
+  if (yv >= 205) {
     int bias = 0;
     bool satCore = false;
     if (pc.mode == MODE_GREEN) {
@@ -161,15 +150,17 @@ uint sampleUwPlaneLaserPacked(int xi, int yi) {
       int b2 = (g > rb) ? (g - rb) : 0;
       bias = max(b1, b2);
       satCore = (yv >= 236 && ((r >= 235 && r + 4 >= g && r + 4 >= b) ||
-                               (g >= 235 && g + 4 >= r && g + 4 >= b)));
+                               (g >= 235 && g + 4 >= r && g + 4 >= b))) ||
+                (yv >= 205 && r >= 246 && r - b >= 55 && r + 4 >= g);
     } else {
       int gb = max(g, b);
       bias = (r > gb) ? (r - gb) : 0;
-      satCore = (yv >= 236 && r >= 235 && r + 4 >= g && r + 4 >= b);
+      satCore = (yv >= 236 && r >= 235 && r + 4 >= g && r + 4 >= b) ||
+                (yv >= 205 && r >= 246 && r - b >= 55 && r + 4 >= g);
     }
     if (satCore) {
-      whiteCoreBoost = 215 + (yv - 215);
-    } else if (bias >= 8) {
+      whiteCoreBoost = yv;
+    } else if (yv >= 215 && bias >= 8) {
       whiteCoreBoost = max(0, yv - 160);
     }
   }
@@ -183,14 +174,422 @@ int unpackY(uint p) { return int(p & 0xFFu); }
 int unpackCh(uint p) { return int((p >> 8u) & 0xFFu); }
 int unpackSc(uint p) { return int((p >> 16u) & 0xFFu); }
 
+void insertOrMergeCandidate(inout int foundN, float sSub, float uPos, float vPos, int cSc, int parFlag) {
+  bool merged = false;
+  for (int fi = 0; fi < foundN; ++fi) {
+    if (!merged && abs(s_candSUV[fi].x - sSub) < pc.mergeSep) {
+      if (cSc > s_candScPar[fi].x) {
+        s_candSUV[fi] = vec4(sSub, uPos, vPos, 0.0);
+        s_candScPar[fi] = ivec2(cSc, parFlag);
+      }
+      merged = true;
+    }
+  }
+  if (!merged && foundN < 8) {
+    s_candSUV[foundN] = vec4(sSub, uPos, vPos, 0.0);
+    s_candScPar[foundN] = ivec2(cSc, parFlag);
+    foundN++;
+  }
+}
+
+void extractBandCandidates(
+    int profLen, int po, float bu, float bv, float tx, float ty,
+    bool wideParallelToEpi, float invSmWsum, inout int foundN) {
+  int sepSplitMin = max(3, int(floor(3.5 * pc.uwScale + 0.5)));
+  int sepForceMin = max(5, int(floor(5.5 * pc.uwScale + 0.5)));
+  int b0 = 0;
+  while (b0 < profLen) {
+    if (unpackSc(s_pack[b0]) < MIN_UW_GATE_SCORE) {
+      b0++;
+    } else {
+      int b1 = b0;
+      while (b1 + 1 < profLen &&
+             (unpackSc(s_pack[b1 + 1]) >= MIN_UW_GATE_SCORE ||
+              (b1 + 2 < profLen && unpackSc(s_pack[b1 + 2]) >= MIN_UW_GATE_SCORE))) {
+        b1++;
+      }
+
+      // Per-band flat outer-edge background (max of immediate outside pixels b0-1 and b1+1).
+      // Eliminates close-reflection k+-sh1/sh2 cliffs, flat Y=255 glare phantom edge peaks,
+      // and ChArUco black/white edge centroid pull. Also preserves bridged 1-px interior YUV420
+      // chroma-subsampling holes so saturated blooms never manufacture phantom split peaks.
+      int bgL = (b0 > 0) ? unpackY(s_pack[b0 - 1]) : unpackY(s_pack[0]);
+      int bgR = (b1 + 1 < profLen) ? unpackY(s_pack[b1 + 1]) : unpackY(s_pack[profLen - 1]);
+      float flatBg = float(max(bgL, bgR));
+      for (int k = b0; k <= b1; ++k) {
+        uint pk = s_pack[k];
+        int sc = unpackSc(pk);
+        if (sc < MIN_UW_GATE_SCORE) {
+          if (k > b0 && k < b1) {
+            int yv = unpackY(pk);
+            float yExc = max(0.0, float(yv) - flatBg);
+            int scL = unpackSc(s_pack[k - 1]);
+            int scR = unpackSc(s_pack[k + 1]);
+            float interpSc = 0.5 * float(min(scL, scR));
+            s_en[k] = 0.65 * interpSc + 4.0 * yExc;
+          } else {
+            s_en[k] = 0.0;
+          }
+        } else {
+          int ch = unpackCh(pk);
+          int yv = unpackY(pk);
+          float yExc = max(0.0, float(yv) - flatBg);
+          float effSc = (sc > ch)
+              ? max(float(ch), min(float(sc), 5.0 * yExc))
+              : float(sc);
+          s_en[k] = 0.65 * effSc + 4.0 * yExc;
+        }
+      }
+      float bandMaxE = 0.0;
+      for (int k = b0; k <= b1; ++k) {
+        if (unpackSc(s_pack[k]) < MIN_UW_GATE_SCORE && !(k > b0 && k < b1)) {
+          s_enSm[k] = 0.0;
+        } else {
+          float sum = 0.0;
+          for (int d = -pc.smR; d <= pc.smR; ++d) {
+            int j = k + d;
+            float ej = (j >= b0 && j <= b1) ? s_en[j] : 0.0;
+            sum += float(pc.smR + 1 - abs(d)) * ej;
+          }
+          float smVal = sum * invSmWsum;
+          s_enSm[k] = smVal;
+          bandMaxE = max(bandMaxE, smVal);
+        }
+      }
+
+      // Plateau-centered peak scan + monotone-luma halo-ring suppression + close double-stripe split.
+      int bpN = 0;
+      int k = b0;
+      while (k <= b1) {
+        float ek = s_enSm[k];
+        if (ek <= 0.0) {
+          k++;
+        } else {
+          int kEnd = k;
+          while (kEnd + 1 <= b1 && abs(s_enSm[kEnd + 1] - ek) <= 0.5) {
+            kEnd++;
+          }
+          float el = (k > b0) ? s_enSm[k - 1] : 0.0;
+          float er = (kEnd < b1) ? s_enSm[kEnd + 1] : 0.0;
+          if (ek >= el && ek >= er && (ek > el || ek > er || (k == b0 && kEnd == b1))) {
+            int pkCenter = (k + kEnd) >> 1;
+            bool mergedPrev = false;
+            if (bpN > 0) {
+              int prevK = s_bandPkK[bpN - 1];
+              float prevE = s_bandPkE[bpN - 1];
+              float minVal = 1e30;
+              int minY = 255;
+              for (int j = prevK; j <= pkCenter; ++j) {
+                minVal = min(minVal, s_enSm[j]);
+                minY = min(minY, unpackY(s_pack[j]));
+              }
+              int yPrev = unpackY(s_pack[prevK]);
+              int yCur = unpackY(s_pack[pkCenter]);
+              int peakMinY = min(yPrev, yCur);
+              int sep = pkCenter - prevK;
+              float minPkE = min(prevE, ek);
+              bool isHaloRing = ((yPrev >= yCur + 14 && minY >= yCur - 3) ||
+                                 (yCur >= yPrev + 14 && minY >= yPrev - 3));
+              bool distinctDoubleStripe =
+                  (sep >= sepForceMin && minPkE >= 0.55 * bandMaxE && minVal <= 0.985 * minPkE) ||
+                  (sep >= sepSplitMin && minPkE >= 0.42 * bandMaxE &&
+                   (minVal <= 0.88 * minPkE || minY <= peakMinY - 20));
+              bool shouldMerge = isHaloRing || (!distinctDoubleStripe && (minVal > 0.65 * minPkE));
+              if (shouldMerge) {
+                bool takeCur = isHaloRing ? (yCur > yPrev) : (ek > prevE);
+                if (takeCur) {
+                  s_bandPkK[bpN - 1] = pkCenter;
+                  s_bandPkE[bpN - 1] = ek;
+                }
+                mergedPrev = true;
+              }
+            }
+            if (!mergedPrev) {
+              s_bandPkK[bpN] = pkCenter;
+              s_bandPkE[bpN] = ek;
+              bpN++;
+            }
+          }
+          k = kEnd + 1;
+        }
+      }
+      if (bpN == 0) {
+        int bestK = b0;
+        for (int j = b0; j <= b1; ++j) {
+          if (s_enSm[j] > s_enSm[bestK]) bestK = j;
+        }
+        s_bandPkK[0] = bestK;
+        s_bandPkE[0] = s_enSm[bestK];
+        bpN = 1;
+      }
+
+      for (int pi = 0; pi < bpN; ++pi) {
+        int pkK = s_bandPkK[pi];
+        float pkE = s_bandPkE[pi];
+        int leftBound = b0;
+        if (pi > 0) {
+          int vk = s_bandPkK[pi - 1];
+          for (int j = vk; j <= pkK; ++j) {
+            if (s_enSm[j] < s_enSm[vk]) vk = j;
+          }
+          leftBound = vk;
+        }
+        int rightBound = b1;
+        if (pi + 1 < bpN) {
+          int vk = pkK;
+          for (int j = pkK; j <= s_bandPkK[pi + 1]; ++j) {
+            if (s_enSm[j] < s_enSm[vk]) vk = j;
+          }
+          rightBound = vk;
+        }
+
+        int kL1 = max(0, pkK - pc.sh1);
+        int kL2 = max(0, pkK - pc.sh2);
+        int kR1 = min(profLen - 1, pkK + pc.sh1);
+        int kR2 = min(profLen - 1, pkK + pc.sh2);
+
+        int shL = min(unpackSc(s_pack[kL1]), unpackSc(s_pack[kL2]));
+        int shR = min(unpackSc(s_pack[kR1]), unpackSc(s_pack[kR2]));
+        int chL = min(unpackCh(s_pack[kL1]), unpackCh(s_pack[kL2]));
+        int chR = min(unpackCh(s_pack[kR1]), unpackCh(s_pack[kR2]));
+        int yL = min(unpackY(s_pack[kL1]), unpackY(s_pack[kL2]));
+        int yR = min(unpackY(s_pack[kR1]), unpackY(s_pack[kR2]));
+
+        // Valley-aware shoulders: include inter-peak valley or dark band edge within sh2
+        // so an adjacent reflection 5-10 px away does not poison a real laser's shoulder.
+        if (pi > 0) {
+          shL = min(shL, unpackSc(s_pack[leftBound]));
+          chL = min(chL, unpackCh(s_pack[leftBound]));
+          yL = min(yL, unpackY(s_pack[leftBound]));
+        } else if (b0 > 0 && pkK - b0 <= pc.sh2) {
+          shL = min(shL, unpackSc(s_pack[b0 - 1]));
+          chL = min(chL, unpackCh(s_pack[b0 - 1]));
+          yL = min(yL, unpackY(s_pack[b0 - 1]));
+        }
+        if (pi + 1 < bpN) {
+          shR = min(shR, unpackSc(s_pack[rightBound]));
+          chR = min(chR, unpackCh(s_pack[rightBound]));
+          yR = min(yR, unpackY(s_pack[rightBound]));
+        } else if (b1 + 1 < profLen && b1 - pkK <= pc.sh2) {
+          shR = min(shR, unpackSc(s_pack[b1 + 1]));
+          chR = min(chR, unpackCh(s_pack[b1 + 1]));
+          yR = min(yR, unpackY(s_pack[b1 + 1]));
+        }
+
+        int shMax = max(shL, shR);
+        int chMax = max(chL, chR);
+        int ySh = max(yL, yR);
+
+        int peakSc = 0;
+        int peakCh = 0;
+        int peakY = 0;
+        for (int j = leftBound; j <= rightBound; ++j) {
+          uint pj = s_pack[j];
+          peakSc = max(peakSc, unpackSc(pj));
+          peakCh = max(peakCh, unpackCh(pj));
+          peakY = max(peakY, unpackY(pj));
+        }
+
+        bool contrastOk =
+            (peakCh >= MIN_UW_GATE_SCORE && peakCh - chMax >= MIN_UW_GATE_CONTRAST &&
+             chMax <= int(float(peakCh) * 0.80)) ||
+            (peakSc - shMax >= MIN_UW_GATE_CONTRAST &&
+             shMax <= int(float(peakSc) * 0.80)) ||
+            (peakY >= 185 && peakY - ySh >= 24);
+        if (contrastOk && peakCh < 18) {
+          if (peakY - ySh < 28) {
+            contrastOk = false;
+          } else {
+            bool hasHalo = false;
+            int hLo = max(0, leftBound - pc.sh1);
+            int hHi = min(profLen - 1, rightBound + pc.sh1);
+            for (int j = hLo; j <= hHi; ++j) {
+              if (unpackCh(s_pack[j]) >= 18) hasHalo = true;
+            }
+            if (!hasHalo) contrastOk = false;
+          }
+        }
+
+        if (contrastOk) {
+          // Valley-clamped sub-pixel centroid walk: stop at first rising inflection so adjacent
+          // asymmetric reflection lobes do not pull a real laser's centroid off-center.
+          int cLo = leftBound;
+          float curMinL = pkE;
+          bool stopL = false;
+          for (int j = pkK - 1; j >= leftBound; --j) {
+            if (!stopL) {
+              if (s_enSm[j] > curMinL + 2.0) {
+                cLo = j + 1;
+                stopL = true;
+              } else if (s_enSm[j] < curMinL) {
+                curMinL = s_enSm[j];
+              }
+            }
+          }
+          int cHi = rightBound;
+          float curMinR = pkE;
+          bool stopR = false;
+          for (int j = pkK + 1; j <= rightBound; ++j) {
+            if (!stopR) {
+              if (s_enSm[j] > curMinR + 2.0) {
+                cHi = j - 1;
+                stopR = true;
+              } else if (s_enSm[j] < curMinR) {
+                curMinR = s_enSm[j];
+              }
+            }
+          }
+
+          float ped = 0.45 * pkE;
+          float wsum = 0.0;
+          float msum = 0.0;
+          for (int j = cLo; j <= cHi; ++j) {
+            float wv = s_enSm[j] - ped;
+            if (wv > 0.0) {
+              wsum += wv;
+              msum += wv * float(j - pc.searchHalf);
+            }
+          }
+          float sSub = (wsum > 0.0) ? (msum / wsum) : float(pkK - pc.searchHalf);
+          int cSc = peakSc - abs(po) * 2;
+          insertOrMergeCandidate(foundN, sSub, bu + tx * sSub, bv + ty * sSub, cSc, 0);
+        }
+      }
+      b0 = b1 + 1;
+    }
+  }
+
+  bool hasNearPeak = false;
+  for (int fi = 0; fi < foundN; ++fi) {
+    if (abs(s_candSUV[fi].x) < 2.2 * pc.uwScale) hasNearPeak = true;
+  }
+  if (wideParallelToEpi && !hasNearPeak) {
+    int k0 = pc.searchHalf;
+    int v0 = unpackSc(s_pack[k0]);
+    int ch0 = unpackCh(s_pack[k0]);
+    if (v0 >= MIN_UW_GATE_SCORE &&
+        unpackSc(s_pack[k0 - pc.stepChk]) >= 12 &&
+        unpackSc(s_pack[k0 + pc.stepChk]) >= 12) {
+      int pshL = min(unpackSc(s_perpPack[0]), unpackSc(s_perpPack[1]));
+      int pchL = min(unpackCh(s_perpPack[0]), unpackCh(s_perpPack[1]));
+      int pshR = min(unpackSc(s_perpPack[2]), unpackSc(s_perpPack[3]));
+      int pchR = min(unpackCh(s_perpPack[2]), unpackCh(s_perpPack[3]));
+      int psh = max(pshL, pshR);
+      int pch = max(pchL, pchR);
+      if ((ch0 >= MIN_UW_GATE_SCORE && ch0 - pch >= MIN_UW_GATE_CONTRAST &&
+           pch <= int(float(ch0) * 0.80)) ||
+          (v0 - psh >= MIN_UW_GATE_CONTRAST &&
+           psh <= int(float(v0) * 0.80))) {
+        if (foundN < 8) {
+          s_candSUV[foundN] = vec4(0.0, bu, bv, 0.0);
+          s_candScPar[foundN] = ivec2(v0 - abs(po) * 2, 1);
+          foundN++;
+        }
+      }
+    }
+  }
+
+  for (int fi = 0; fi < foundN; ++fi) {
+    if (abs(s_candSUV[fi].x) <= pc.earlyExitCap) {
+      s_hasClose = 1u;
+    }
+  }
+}
+
 void main() {
   uint i = gl_WorkGroupID.x;
   uint tid = gl_LocalInvocationID.x;
-  if (i >= pc.rawCount) return;
+  bool inBounds = (i < pc.rawCount);
 
-  GpuUwRayJob job = jobs[i];
-  if ((job.flags & 1u) == 0u) {
+  float uMid = 0.0;
+  float vMid = 0.0;
+  float tx = 1.0;
+  float ty = 0.0;
+  uint flags = 0u;
+  if (inBounds) {
+    GpuUwRayJob job = jobs[i];
+    uMid = job.uMid;
+    vMid = job.vMid;
+    tx = job.tx;
+    ty = job.ty;
+    flags = job.flags;
+  }
+  bool validJob = inBounds && ((flags & 1u) != 0u);
+  bool wideParallelToEpi = (flags & 2u) != 0u;
+  float px = -ty;
+  float py = tx;
+  int profLen = min(MAX_GATE_PROF_LEN, 2 * pc.searchHalf + 1);
+  float invSmWsum = 1.0 / float((pc.smR + 1) * (pc.smR + 1));
+
+  if (tid == 0u) {
+    s_hasClose = 0u;
+    s_maxSc = 0u;
+  }
+  barrier();
+
+  int foundN = 0;
+
+  // All 64 lanes traverse all 5 iterations and every barrier uniformly (zero continue/break).
+  for (int pIdx = 0; pIdx < 5; ++pIdx) {
+    bool runBand = validJob && (s_hasClose == 0u);
+    int po = (pIdx == 0) ? 0
+           : ((pIdx == 1) ? -pc.perpStep1
+           : ((pIdx == 2) ? pc.perpStep1
+           : ((pIdx == 3) ? (-2 * pc.perpStep1) : (2 * pc.perpStep1))));
+    float bu = uMid + px * float(po);
+    float bv = vMid + py * float(po);
+
+    uint localMax = 0u;
+    if (runBand) {
+      int totalSamples = profLen + (wideParallelToEpi ? 4 : 0);
+      for (int k = int(tid); k < totalSamples; k += 64) {
+        int xi;
+        int yi;
+        if (k < profLen) {
+          int s = k - pc.searchHalf;
+          xi = int(bu + tx * float(s) + 0.5);
+          yi = int(bv + ty * float(s) + 0.5);
+        } else {
+          int si = k - profLen;
+          float dist = ((si & 1) == 0) ? float(pc.sh1) : float(pc.sh2);
+          float sgn = (si < 2) ? -1.0 : 1.0;
+          xi = int(bu + px * sgn * dist + 0.5);
+          yi = int(bv + py * sgn * dist + 0.5);
+        }
+        uint packed = sampleUwPlaneLaserPacked(xi, yi);
+        if (k < profLen) {
+          s_pack[k] = packed;
+          uint sc = (packed >> 16u) & 0xFFu;
+          localMax = max(localMax, sc);
+        } else {
+          s_perpPack[k - profLen] = packed;
+        }
+      }
+    }
+    s_laneMax[tid] = localMax;
+    barrier();
+
     if (tid == 0u) {
+      uint mx = 0u;
+      if (runBand) {
+        for (int t = 0; t < 64; ++t) {
+          mx = max(mx, s_laneMax[t]);
+        }
+      }
+      s_maxSc = mx;
+    }
+    barrier();
+
+    bool doWork = runBand && (int(s_maxSc) >= MIN_UW_GATE_SCORE);
+
+    if (doWork && tid == 0u) {
+      extractBandCandidates(profLen, po, bu, bv, tx, ty, wideParallelToEpi, invSmWsum, foundN);
+    }
+    barrier();
+  }
+
+  if (inBounds && tid == 0u) {
+    if (!validJob) {
       results[i].pkCount = 0;
       results[i].pkSc0 = 0;
       results[i].pkSc1 = 0;
@@ -202,359 +601,46 @@ void main() {
       results[i].pkS = vec4(0.0);
       results[i].pkU = vec4(0.0);
       results[i].pkV = vec4(0.0);
-    }
-    return;
-  }
-
-  int profLen = min(MAX_GATE_PROF_LEN, 2 * pc.searchHalf + 1);
-  float uMid = job.uMid;
-  float vMid = job.vMid;
-  float tx = job.tx;
-  float ty = job.ty;
-  float px = -ty;
-  float py = tx;
-  bool wideParallelToEpi = (job.flags & 2u) != 0u;
-  float invSmWsum = 1.0 / float((pc.smR + 1) * (pc.smR + 1));
-
-  // Candidate count owned by thread 0 (candidate arrays live in on-chip shared memory).
-  int foundN = 0;
-
-  for (int pIdx = 0; pIdx < 5; ++pIdx) {
-    int po = (pIdx == 0) ? 0
-           : ((pIdx == 1) ? -pc.perpStep1
-           : ((pIdx == 2) ? pc.perpStep1
-           : ((pIdx == 3) ? (-2 * pc.perpStep1) : (2 * pc.perpStep1))));
-    float bu = uMid + px * float(po);
-    float bv = vMid + py * float(po);
-
-    uint localMax = 0u;
-    for (int k = int(tid); k < profLen; k += 64) {
-      int s = k - pc.searchHalf;
-      int xi = int(bu + tx * float(s) + 0.5);
-      int yi = int(bv + ty * float(s) + 0.5);
-      uint packed = sampleUwPlaneLaserPacked(xi, yi);
-      s_pack[k] = packed;
-      uint sc = (packed >> 16u) & 0xFFu;
-      if (sc > localMax) localMax = sc;
-    }
-
-    uint maxSc = subgroupMax(localMax);
-    if (gl_NumSubgroups > 1u) {
-      if (subgroupElect()) {
-        s_sgMax[gl_SubgroupID] = maxSc;
-      }
-      barrier();
-      maxSc = 0u;
-      for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
-        maxSc = max(maxSc, s_sgMax[sg]);
-      }
-    }
-    barrier();
-
-    if (int(maxSc) < MIN_UW_GATE_SCORE) {
-      continue;
-    }
-
-    // Parallel ridge energy evaluation.
-    for (int k = int(tid); k < profLen; k += 64) {
-      uint pk = s_pack[k];
-      int sc = unpackSc(pk);
-      if (sc < MIN_UW_GATE_SCORE) {
-        s_en[k] = 0.0;
-      } else {
-        int yv = unpackY(pk);
-        int yL = min(unpackY(s_pack[max(0, k - pc.sh1)]), unpackY(s_pack[max(0, k - pc.sh2)]));
-        int yR = min(unpackY(s_pack[min(profLen - 1, k + pc.sh1)]), unpackY(s_pack[min(profLen - 1, k + pc.sh2)]));
-        int yExc = max(0, yv - max(yL, yR));
-        s_en[k] = float(sc) + 4.0 * float(yExc);
-      }
-    }
-    barrier();
-
-    // Parallel triangular smoothing.
-    for (int k = int(tid); k < profLen; k += 64) {
-      if (unpackSc(s_pack[k]) < MIN_UW_GATE_SCORE) {
-        s_enSm[k] = 0.0;
-      } else {
-        float sum = 0.0;
-        for (int d = -pc.smR; d <= pc.smR; ++d) {
-          int j = clamp(k + d, 0, profLen - 1);
-          float w = float(pc.smR + 1 - abs(d));
-          sum += w * s_en[j];
+    } else {
+      for (int a = 1; a < foundN; ++a) {
+        vec4 tSuv = s_candSUV[a];
+        ivec2 tSp = s_candScPar[a];
+        int b = a - 1;
+        while (b >= 0 && abs(s_candSUV[b].x) > abs(tSuv.x)) {
+          s_candSUV[b + 1] = s_candSUV[b];
+          s_candScPar[b + 1] = s_candScPar[b];
+          b--;
         }
-        s_enSm[k] = sum * invSmWsum;
+        s_candSUV[b + 1] = tSuv;
+        s_candScPar[b + 1] = tSp;
       }
+
+      int storeN = min(foundN, MAX_GATE_PEAKS);
+      results[i].pkCount = storeN;
+      results[i].pkSc0 = (storeN > 0) ? s_candScPar[0].x : 0;
+      results[i].pkSc1 = (storeN > 1) ? s_candScPar[1].x : 0;
+      results[i].pkSc2 = (storeN > 2) ? s_candScPar[2].x : 0;
+      results[i].pkSc3 = (storeN > 3) ? s_candScPar[3].x : 0;
+      uint mask = 0u;
+      if (storeN > 0 && s_candScPar[0].y != 0) mask |= 1u;
+      if (storeN > 1 && s_candScPar[1].y != 0) mask |= 2u;
+      if (storeN > 2 && s_candScPar[2].y != 0) mask |= 4u;
+      if (storeN > 3 && s_candScPar[3].y != 0) mask |= 8u;
+      results[i].pkParMask = mask;
+      results[i].pad0 = 0u;
+      results[i].pad1 = 0u;
+      results[i].pkS = vec4((storeN > 0) ? s_candSUV[0].x : 0.0,
+                            (storeN > 1) ? s_candSUV[1].x : 0.0,
+                            (storeN > 2) ? s_candSUV[2].x : 0.0,
+                            (storeN > 3) ? s_candSUV[3].x : 0.0);
+      results[i].pkU = vec4((storeN > 0) ? s_candSUV[0].y : 0.0,
+                            (storeN > 1) ? s_candSUV[1].y : 0.0,
+                            (storeN > 2) ? s_candSUV[2].y : 0.0,
+                            (storeN > 3) ? s_candSUV[3].y : 0.0);
+      results[i].pkV = vec4((storeN > 0) ? s_candSUV[0].z : 0.0,
+                            (storeN > 1) ? s_candSUV[1].z : 0.0,
+                            (storeN > 2) ? s_candSUV[2].z : 0.0,
+                            (storeN > 3) ? s_candSUV[3].z : 0.0);
     }
-    barrier();
-
-    // Thread 0 executes the compact <=81-sample band-peak extraction + early exit check.
-    uint hasCloseLocal = 0u;
-    if (tid == 0u) {
-      int b0 = 0;
-      while (b0 < profLen) {
-        if (unpackSc(s_pack[b0]) < MIN_UW_GATE_SCORE) {
-          b0++;
-          continue;
-        }
-        int b1 = b0;
-        while (b1 + 1 < profLen &&
-               (unpackSc(s_pack[b1 + 1]) >= MIN_UW_GATE_SCORE ||
-                (b1 + 2 < profLen && unpackSc(s_pack[b1 + 2]) >= MIN_UW_GATE_SCORE))) {
-          b1++;
-        }
-        int bpN = 0;
-        for (int k = b0; k <= b1; ++k) {
-          float ek = s_enSm[k];
-          if (ek <= 0.0) continue;
-          float el = (k > b0) ? s_enSm[k - 1] : 0.0;
-          float er = (k < b1) ? s_enSm[k + 1] : 0.0;
-          if (ek >= el && ek >= er && (ek > el || ek > er || k == b0)) {
-            if (bpN > 0) {
-              int prevK = s_bandPkK[bpN - 1];
-              float prevE = s_bandPkE[bpN - 1];
-              float minVal = 1e30;
-              for (int j = prevK; j <= k; ++j) {
-                if (s_enSm[j] < minVal) minVal = s_enSm[j];
-              }
-              if (minVal > 0.65 * min(prevE, ek)) {
-                if (ek > prevE) {
-                  s_bandPkK[bpN - 1] = k;
-                  s_bandPkE[bpN - 1] = ek;
-                }
-                continue;
-              }
-            }
-            s_bandPkK[bpN] = k;
-            s_bandPkE[bpN] = ek;
-            bpN++;
-          }
-        }
-        if (bpN == 0) {
-          int bestK = b0;
-          for (int k = b0; k <= b1; ++k) {
-            if (s_enSm[k] > s_enSm[bestK]) bestK = k;
-          }
-          s_bandPkK[0] = bestK;
-          s_bandPkE[0] = s_enSm[bestK];
-          bpN = 1;
-        }
-
-        for (int pi = 0; pi < bpN; ++pi) {
-          int pkK = s_bandPkK[pi];
-          float pkE = s_bandPkE[pi];
-          int leftBound = b0;
-          if (pi > 0) {
-            int vk = s_bandPkK[pi - 1];
-            for (int j = vk; j <= pkK; ++j) {
-              if (s_enSm[j] < s_enSm[vk]) vk = j;
-            }
-            leftBound = vk;
-          }
-          int rightBound = b1;
-          if (pi + 1 < bpN) {
-            int vk = pkK;
-            for (int j = pkK; j <= s_bandPkK[pi + 1]; ++j) {
-              if (s_enSm[j] < s_enSm[vk]) vk = j;
-            }
-            rightBound = vk;
-          }
-
-          int kL1 = max(0, pkK - pc.sh1);
-          int kL2 = max(0, pkK - pc.sh2);
-          int kR1 = min(profLen - 1, pkK + pc.sh1);
-          int kR2 = min(profLen - 1, pkK + pc.sh2);
-
-          int shMax = max(min(unpackSc(s_pack[kL1]), unpackSc(s_pack[kL2])),
-                          min(unpackSc(s_pack[kR1]), unpackSc(s_pack[kR2])));
-          int chMax = max(min(unpackCh(s_pack[kL1]), unpackCh(s_pack[kL2])),
-                          min(unpackCh(s_pack[kR1]), unpackCh(s_pack[kR2])));
-          int ySh = max(min(unpackY(s_pack[kL1]), unpackY(s_pack[kL2])),
-                        min(unpackY(s_pack[kR1]), unpackY(s_pack[kR2])));
-
-          int peakSc = 0;
-          int peakCh = 0;
-          int peakY = 0;
-          for (int j = leftBound; j <= rightBound; ++j) {
-            uint pj = s_pack[j];
-            peakSc = max(peakSc, unpackSc(pj));
-            peakCh = max(peakCh, unpackCh(pj));
-            peakY = max(peakY, unpackY(pj));
-          }
-
-          bool contrastOk =
-              (peakCh >= MIN_UW_GATE_SCORE && peakCh - chMax >= MIN_UW_GATE_CONTRAST &&
-               chMax <= int(float(peakCh) * 0.80)) ||
-              (peakSc - shMax >= MIN_UW_GATE_CONTRAST &&
-               shMax <= int(float(peakSc) * 0.80)) ||
-              (peakY >= 185 && peakY - ySh >= 24);
-          if (contrastOk && peakCh < 18) {
-            if (peakY - ySh < 28) {
-              contrastOk = false;
-            } else {
-              bool hasHalo = false;
-              int hLo = max(0, leftBound - pc.sh1);
-              int hHi = min(profLen - 1, rightBound + pc.sh1);
-              for (int j = hLo; j <= hHi; ++j) {
-                if (unpackCh(s_pack[j]) >= 18) {
-                  hasHalo = true;
-                  break;
-                }
-              }
-              if (!hasHalo) contrastOk = false;
-            }
-          }
-
-          if (contrastOk) {
-            float ped = 0.40 * pkE;
-            float wsum = 0.0;
-            float msum = 0.0;
-            for (int j = leftBound; j <= rightBound; ++j) {
-              float wv = s_enSm[j] - ped;
-              if (wv > 0.0) {
-                wsum += wv;
-                msum += wv * float(j - pc.searchHalf);
-              }
-            }
-            float sSub = (wsum > 0.0) ? (msum / wsum) : float(pkK - pc.searchHalf);
-            int cSc = peakSc - abs(po) * 2;
-            bool merged = false;
-            for (int fi = 0; fi < foundN; ++fi) {
-              if (abs(s_candS[fi] - sSub) < pc.mergeSep) {
-                if (cSc > s_candSc[fi]) {
-                  s_candS[fi] = sSub;
-                  s_candSc[fi] = cSc;
-                  s_candU[fi] = bu + tx * sSub;
-                  s_candV[fi] = bv + ty * sSub;
-                  s_candPar[fi] = 0u;
-                }
-                merged = true;
-                break;
-              }
-            }
-            if (!merged && foundN < 8) {
-              s_candS[foundN] = sSub;
-              s_candSc[foundN] = cSc;
-              s_candU[foundN] = bu + tx * sSub;
-              s_candV[foundN] = bv + ty * sSub;
-              s_candPar[foundN] = 0u;
-              foundN++;
-            }
-          }
-        }
-        b0 = b1 + 1;
-      }
-
-      bool hasNearPeak = false;
-      for (int fi = 0; fi < foundN; ++fi) {
-        if (abs(s_candS[fi]) < 2.2 * pc.uwScale) {
-          hasNearPeak = true;
-          break;
-        }
-      }
-      if (wideParallelToEpi && !hasNearPeak) {
-        int k0 = pc.searchHalf;
-        int v0 = unpackSc(s_pack[k0]);
-        int ch0 = unpackCh(s_pack[k0]);
-        if (v0 >= MIN_UW_GATE_SCORE &&
-            unpackSc(s_pack[k0 - pc.stepChk]) >= 12 &&
-            unpackSc(s_pack[k0 + pc.stepChk]) >= 12) {
-          float sh1F = float(pc.sh1);
-          float sh2F = float(pc.sh2);
-          uint sL1 = sampleUwPlaneLaserPacked(int(bu - px * sh1F + 0.5), int(bv - py * sh1F + 0.5));
-          uint sL2 = sampleUwPlaneLaserPacked(int(bu - px * sh2F + 0.5), int(bv - py * sh2F + 0.5));
-          uint sR1 = sampleUwPlaneLaserPacked(int(bu + px * sh1F + 0.5), int(bv + py * sh1F + 0.5));
-          uint sR2 = sampleUwPlaneLaserPacked(int(bu + px * sh2F + 0.5), int(bv + py * sh2F + 0.5));
-          int psh = max(min(unpackSc(sL1), unpackSc(sL2)), min(unpackSc(sR1), unpackSc(sR2)));
-          int pch = max(min(unpackCh(sL1), unpackCh(sL2)), min(unpackCh(sR1), unpackCh(sR2)));
-          if ((ch0 >= MIN_UW_GATE_SCORE && ch0 - pch >= MIN_UW_GATE_CONTRAST &&
-               pch <= int(float(ch0) * 0.80)) ||
-              (v0 - psh >= MIN_UW_GATE_CONTRAST &&
-               psh <= int(float(v0) * 0.80))) {
-            if (foundN < 8) {
-              s_candS[foundN] = 0.0;
-              s_candSc[foundN] = v0 - abs(po) * 2;
-              s_candU[foundN] = bu;
-              s_candV[foundN] = bv;
-              s_candPar[foundN] = 1u;
-              foundN++;
-            }
-          }
-        }
-      }
-
-      for (int fi = 0; fi < foundN; ++fi) {
-        if (abs(s_candS[fi]) <= pc.earlyExitCap) {
-          hasCloseLocal = 1u;
-          break;
-        }
-      }
-      if (gl_NumSubgroups > 1u) {
-        s_hasClose = hasCloseLocal;
-      }
-    }
-
-    uint hasClose = subgroupOr(hasCloseLocal);
-    if (gl_NumSubgroups > 1u) {
-      barrier();
-      hasClose = s_hasClose;
-    }
-    barrier();
-
-    if (hasClose != 0u) {
-      break;
-    }
-  }
-
-  if (tid == 0u) {
-    for (int a = 1; a < foundN; ++a) {
-      float ts = s_candS[a];
-      float tu = s_candU[a];
-      float tv = s_candV[a];
-      int tsc = s_candSc[a];
-      uint tp = s_candPar[a];
-      int b = a - 1;
-      while (b >= 0 && abs(s_candS[b]) > abs(ts)) {
-        s_candS[b + 1] = s_candS[b];
-        s_candU[b + 1] = s_candU[b];
-        s_candV[b + 1] = s_candV[b];
-        s_candSc[b + 1] = s_candSc[b];
-        s_candPar[b + 1] = s_candPar[b];
-        b--;
-      }
-      s_candS[b + 1] = ts;
-      s_candU[b + 1] = tu;
-      s_candV[b + 1] = tv;
-      s_candSc[b + 1] = tsc;
-      s_candPar[b + 1] = tp;
-    }
-
-    int storeN = min(foundN, MAX_GATE_PEAKS);
-    GpuUwRayResult outR;
-    outR.pkCount = storeN;
-    outR.pkSc0 = (storeN > 0) ? s_candSc[0] : 0;
-    outR.pkSc1 = (storeN > 1) ? s_candSc[1] : 0;
-    outR.pkSc2 = (storeN > 2) ? s_candSc[2] : 0;
-    outR.pkSc3 = (storeN > 3) ? s_candSc[3] : 0;
-    uint mask = 0u;
-    if (storeN > 0 && s_candPar[0] != 0u) mask |= 1u;
-    if (storeN > 1 && s_candPar[1] != 0u) mask |= 2u;
-    if (storeN > 2 && s_candPar[2] != 0u) mask |= 4u;
-    if (storeN > 3 && s_candPar[3] != 0u) mask |= 8u;
-    outR.pkParMask = mask;
-    outR.pad0 = 0u;
-    outR.pad1 = 0u;
-    outR.pkS = vec4((storeN > 0) ? s_candS[0] : 0.0,
-                    (storeN > 1) ? s_candS[1] : 0.0,
-                    (storeN > 2) ? s_candS[2] : 0.0,
-                    (storeN > 3) ? s_candS[3] : 0.0);
-    outR.pkU = vec4((storeN > 0) ? s_candU[0] : 0.0,
-                    (storeN > 1) ? s_candU[1] : 0.0,
-                    (storeN > 2) ? s_candU[2] : 0.0,
-                    (storeN > 3) ? s_candU[3] : 0.0);
-    outR.pkV = vec4((storeN > 0) ? s_candV[0] : 0.0,
-                    (storeN > 1) ? s_candV[1] : 0.0,
-                    (storeN > 2) ? s_candV[2] : 0.0,
-                    (storeN > 3) ? s_candV[3] : 0.0);
-    results[i] = outR;
   }
 }

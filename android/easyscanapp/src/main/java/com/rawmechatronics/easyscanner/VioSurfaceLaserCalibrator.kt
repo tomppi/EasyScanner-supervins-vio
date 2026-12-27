@@ -2125,10 +2125,13 @@ class VioSurfaceLaserCalibrator {
          * Returns true ONLY when it is safe to feed triangulated laser 3D points into SuperVINS
          * as metric depth factors (`laserF`). Must return false while calibrating/refitting the
          * laser plane (`showPlaneRefitMarks`), when an unconfirmed >8% baseline jump is pending,
-         * when calibrated protected-baseline Stereo-UW-VIO is already providing rigid metric stereo
-         * scale alongside a board-free auto-plane (preventing optical-axis tug-of-war snaps),
-         * or when only a stereo/FAIR/BAD auto-plane exists — preventing circular Laser -> VIO
-         * scale/time-offset (`td`) self-poisoning.
+         * or when the active plane is missing, stereo-only, `FAIR`/`BAD`, or stale (> 14 days).
+         *
+         * On protected-baseline Stereo-UW rigs (e.g. Fold5 `14.92 mm`), live laser depth unlocks
+         * strictly for physical ChArUco board calibrations OR fresh `GOOD` Guided 6-DoF BA planes
+         * (`SOURCE_VIO_GUIDED_BA`, solved directly in the rig's exact `1.000×` stereo metric frame),
+         * while legacy drifted `SOURCE_VIO_SURFACE` / `SOURCE_VIO_ORBIT` planes stay blocked from
+         * fighting the stereo baseline.
          */
         fun shouldFeedLaserDepthToVio(
             showPlaneRefitMarks: Boolean,
@@ -2136,14 +2139,19 @@ class VioSurfaceLaserCalibrator {
             lockedPlane: AutoLaserPlane.PlaneModel?,
             baselineJumpUnconfirmed: Boolean = false,
             stereoRigHasProtectedBaseline: Boolean = false,
+            nowMs: Long = System.currentTimeMillis(),
         ): Boolean {
             if (showPlaneRefitMarks) return false
             if (usingCalibratedPlane) return true
-            if (stereoRigHasProtectedBaseline) return false
             if (baselineJumpUnconfirmed) return false
             val lp = lockedPlane ?: return false
             if (lp.source == AutoLaserPlane.SOURCE_STEREO) return false
-            return lp.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD
+            if (lp.qualityGrade() != AutoLaserPlane.QualityGrade.GOOD) return false
+            if (stereoRigHasProtectedBaseline) {
+                if (lp.source != AutoLaserPlane.SOURCE_VIO_GUIDED_BA) return false
+                if (lp.isStale(nowMs)) return false
+            }
+            return true
         }
 
         // World flat-surface landmark gates (tuned for 640x480 120° UW SuperVINS + LighterGlue anchors)

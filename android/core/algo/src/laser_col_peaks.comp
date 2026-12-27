@@ -265,13 +265,20 @@ void main() {
         uint lim_hi = min(r + pc.max_plat_r, y1 - 1u);
 
         uint p_lo = r;
-        while (p_lo > lim_lo && load_resp_base(p_lo - 1u, x) >= plat_min) {
+        while (p_lo > lim_lo
+            && !is_excl(p_lo - 1u, e0, e1, e2, e3, e4, e5, e6, e7)
+            && load_resp_base(p_lo - 1u, x) >= plat_min) {
             p_lo--;
         }
         uint p_hi = r;
-        while (p_hi < lim_hi && load_resp_base(p_hi + 1u, x) >= plat_min) {
+        while (p_hi < lim_hi
+            && !is_excl(p_hi + 1u, e0, e1, e2, e3, e4, e5, e6, e7)
+            && load_resp_base(p_hi + 1u, x) >= plat_min) {
             p_hi++;
         }
+        bool skirt_of_excl =
+            (p_lo > y0 && is_excl(p_lo - 1u, e0, e1, e2, e3, e4, e5, e6, e7) && load_resp_base(p_lo - 1u, x) >= plat_min)
+            || (p_hi + 1u < y1 && is_excl(p_hi + 1u, e0, e1, e2, e3, e4, e5, e6, e7) && load_resp_base(p_hi + 1u, x) >= plat_min);
 
         uint half_plat = (p_hi - p_lo) >> 1;
         uint win_eff = (p_hi > p_lo) ? max(pc.win, half_plat + 3u) : pc.win;
@@ -287,9 +294,9 @@ void main() {
             ? max(brce_d2, (p_hi - p_lo) + pc.win * 2u)
             : brce_d2;
         bool has_both_shoulders = (p_lo >= y0 + brce_d1) && (p_hi + brce_d1 < y1);
-        bool ridge_ok = true;
+        bool ridge_ok = !skirt_of_excl;
         uint sh_resp = 0u;
-        if (has_both_shoulders) {
+        if (ridge_ok && has_both_shoulders) {
             uint ly1 = p_lo - brce_d1;
             uint ly2 = max((p_lo > brce_d2_eff) ? (p_lo - brce_d2_eff) : 0u, y0);
             uint ry1 = p_hi + brce_d1;
@@ -339,6 +346,9 @@ void main() {
             uint w_mom_lo = 0u;
             uint w_mom_hi = 0u;
             for (uint yy = a_row; yy < b_row_end; ++yy) {
+                if (is_excl(yy, e0, e1, e2, e3, e4, e5, e6, e7)) {
+                    continue;
+                }
                 uint rv = load_resp_base(yy, x);
                 raw_mass += rv;
                 uint wv = (rv > ped) ? (rv - ped) : 0u;
@@ -377,10 +387,14 @@ void main() {
             }
         } else {
             uint flat_floor = max((best_v > 3584u) ? (best_v - 3584u) : 0u, pc.low_peak_val);
-            while (flat_lo > y0 && load_resp_base(flat_lo - 1u, x) >= flat_floor) {
+            while (flat_lo > y0
+                && !is_excl(flat_lo - 1u, e0, e1, e2, e3, e4, e5, e6, e7)
+                && load_resp_base(flat_lo - 1u, x) >= flat_floor) {
                 flat_lo--;
             }
-            while (flat_hi + 1u < y1 && load_resp_base(flat_hi + 1u, x) >= flat_floor) {
+            while (flat_hi + 1u < y1
+                && !is_excl(flat_hi + 1u, e0, e1, e2, e3, e4, e5, e6, e7)
+                && load_resp_base(flat_hi + 1u, x) >= flat_floor) {
                 flat_hi++;
             }
         }

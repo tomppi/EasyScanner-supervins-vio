@@ -141,4 +141,30 @@ class CaptureModePolicyTest {
         val eff = CaptureModePolicy.effectiveCameraSettings(st, d.suppressLaser)
         assertEquals(st, eff)
     }
+
+    @Test
+    fun laserOnlyPreScanWithoutPhotosAllowsLiveLaserForMetricBa() {
+        val d = CaptureModePolicy.evaluate(
+            baseState().copy(
+                preScanVioActive = true,
+                preScanCapturesPhotos = false,
+            ),
+        )
+        assertFalse(d.suppressLaser)
+        assertTrue(d.enableStereoLaser)
+    }
+
+    @Test
+    fun laserBoxMarkingKeepsLaserActiveEvenInSplatOrPreScan() {
+        val d = CaptureModePolicy.evaluate(
+            baseState().copy(
+                isSplatPhotoPass = true,
+                preScanVioActive = true,
+                preScanCapturesPhotos = true,
+                laserBoxMarkingActive = true,
+            ),
+        )
+        assertFalse(d.suppressLaser)
+        assertTrue(d.enableStereoLaser)
+    }
 }

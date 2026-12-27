@@ -178,6 +178,7 @@ add_library(supervins_jni SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/offline_raco_aliked_lg.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fastsam_tflite.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vk_compute_hub.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/flight_log.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/native_live_pipeline_jni.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/native_laser_sweep_loop_closer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/native_laser_plane_solvers.cpp

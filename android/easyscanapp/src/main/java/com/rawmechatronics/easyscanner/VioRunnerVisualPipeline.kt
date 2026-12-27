@@ -379,7 +379,6 @@ internal fun VioRunner.detectAndMaskFeatures(
     val tFeat0 = System.nanoTime()
     val mode = detectorMode
     val activeCrop = if (stereoVioCamera != null) uwFovCrop else 1.0f
-    val xfeatStereoOverlap = if (stereoVioCamera != null) uwFovCrop.coerceAtLeast(0.62f) else 1.0f
     var feat: FloatArray? = null
     var covs: FloatArray? = null
     var directKp: FloatArray? = null
@@ -482,10 +481,16 @@ internal fun VioRunner.detectAndMaskFeatures(
                 stereoPyrW,
                 stereoPyrW,
                 stereoPyrH,
-                xfeatStereoOverlap,
+                activeCrop,
             ) ?: SpTflite.features(sHandle, ensureGray640())
-            covs = null
-            detTag = VioDetectorMode.XFEAT.shortLabel
+            val fn = feat?.firstOrNull()?.toInt() ?: 0
+            if (feat != null && fn > 0 && feat.size >= 1 + fn * 69) {
+                covs = feat.copyOfRange(1 + fn * 66, 1 + fn * 69)
+                detTag = "RaCo"
+            } else {
+                covs = null
+                detTag = VioDetectorMode.XFEAT.shortLabel
+            }
         }
     } finally {
         if ((clearNpuBusyOnExit || feat == null) && NativeLib.hasSuperVins) {
@@ -970,6 +975,9 @@ internal fun VioRunner.runVisualFrame(
         if (!now) {
             readyAsyncNpu.set(null)
             lastAsyncNpuLaunchTsSec = -1.0
+            localMapBaLocked = false
+            baLockedKfCount = 0
+            baLockedPointCount = 0
             resetOdometer()
         }
         Log.i(TAG, "VIO initialized=" + now)
@@ -995,6 +1003,13 @@ internal fun VioRunner.runVisualFrame(
         loopLastInliers = loopStatusBuf[3].toInt()
         loopDriftMm = loopStatusBuf[4]
         loopDriftYawDeg = loopStatusBuf[5]
+        if (NativeLib.nativeVioGetPreScanBaLockStatus(vHandle, baLockStatusBuf)) {
+            val kfs = baLockStatusBuf[0].coerceAtLeast(0)
+            val pts = baLockStatusBuf[1].coerceAtLeast(0)
+            baLockedKfCount = kfs
+            baLockedPointCount = pts
+            localMapBaLocked = kfs > 0
+        }
     }
     tFeatMs = frameFeatMs
     tMaskMs = frameMaskMs
@@ -1024,12 +1039,42 @@ internal fun VioRunner.runVisualFrame(
         feedDtSum = 0.0; lastFedTs = 0.0; statSamples = 0; imuRejected = 0
         gyroSum = 0.0; gyroMax = 0.0; camOffSum = 0.0; camOffMin = Double.POSITIVE_INFINITY; camOffN = 0
     }
-    if (frameCount % 60 == 0) Log.i(TAG, "VIO frames=" + frameCount + " init=" + initialized + " features=" + detLogCount +
+    if (frameCount % 60 == 0) {
+        Log.i(TAG, "VIO frames=" + frameCount + " init=" + initialized + " features=" + detLogCount +
             " hz=" + String.format(java.util.Locale.US, "%.1f/%d", measuredVisualHz, targetVioHz) +
             " npu=" + npuFrameCount + " klt=" + kltInterleavedCount +
             " rescued=" + pendingRescueCount +
             " imu: accelEv=" + imuAccelEvents + " gyroEv=" + imuGyroEvents + " fed=" + imuFed +
             " reversed=" + imuRejected + " |a|=" + String.format(java.util.Locale.US, "%.2f", lastAccelNorm))
+        if (initialized) {
+            if (npuFrameCount >= 120 && kltInterleavedCount == 0 && measuredVisualHz < targetVioHz * 0.78) {
+                ScanFlightLog.failRateLimited(
+                    key = "vio_klt_zero",
+                    subsys = "VIO",
+                    message = "VIO running NPU-only (klt=0, npu=$npuFrameCount): %.1f/%dHz feats=$detLogCount".format(
+                        java.util.Locale.US, measuredVisualHz, targetVioHz,
+                    ),
+                    level = ScanFlightLog.Level.WARN,
+                    intervalMs = 10_000L,
+                    updateStatus = ScanFlightLog.State.WARN,
+                )
+            } else if (measuredVisualHz > 1.0 && measuredVisualHz < targetVioHz * 0.65) {
+                ScanFlightLog.failRateLimited(
+                    key = "vio_low_hz",
+                    subsys = "VIO",
+                    message = "VIO rate degraded: %.1f/%dHz (npu=$npuFrameCount klt=$kltInterleavedCount feats=$detLogCount)".format(
+                        java.util.Locale.US, measuredVisualHz, targetVioHz,
+                    ),
+                    level = ScanFlightLog.Level.WARN,
+                    intervalMs = 10_000L,
+                    updateStatus = ScanFlightLog.State.WARN,
+                )
+            } else {
+                ScanFlightLog.recover("vio_klt_zero", "VIO", "VIO healthy %.1f/%dHz (klt=$kltInterleavedCount)".format(java.util.Locale.US, measuredVisualHz, targetVioHz))
+                ScanFlightLog.recover("vio_low_hz", "VIO", "VIO healthy %.1f/%dHz".format(java.util.Locale.US, measuredVisualHz, targetVioHz))
+            }
+        }
+    }
     } finally {
         if (NativeLib.hasSuperVins) {
             NativeLib.nativeSetVioVisNpuBusy(false)

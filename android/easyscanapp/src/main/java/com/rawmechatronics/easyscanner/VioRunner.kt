@@ -189,6 +189,16 @@ class VioRunner(
     @Volatile var loopDriftYawDeg = 0f
         internal set
     internal val loopStatusBuf = FloatArray(6)
+    /** True once on-phone 6-DoF Global BA has locked pre-scan keyframes as fixed anchors in C++. */
+    @Volatile var localMapBaLocked = false
+        internal set
+    /** Number of pre-scan keyframes pinned as fixed 6-DoF anchors by [lockPreScanMapWithGlobalBa]. */
+    @Volatile var baLockedKfCount = 0
+        internal set
+    /** Number of high-accuracy BA 3D anchor points written into pinned keyframes. */
+    @Volatile var baLockedPointCount = 0
+        internal set
+    internal val baLockStatusBuf = IntArray(2)
 
     /** Calibrated Kalibr shutter-midpoint offset `td_UW - td_Wide` (seconds) for stereo laser sync. */
     @Volatile var stereoUwMinusWideTdSec: Double = 0.0
@@ -239,6 +249,9 @@ class VioRunner(
     }
     /** Start feeding VIO without the warm-up banner (calibration captures). */
     fun startTrackingSilent() { tracking = true }
+
+    /** Pause feeding live camera frames into VIO without destroying keyframes (e.g. during calibration BA solve). */
+    fun pauseTracking() { tracking = false }
 
     /** Center crop fraction (0.50..1.0) applied to Ultrawide before RaCo detection (1.0 = full UW FOV). */
     @Volatile internal var uwFovCrop: Float = AppSettings.DEFAULT_VIO_UW_FOV_CROP
@@ -361,6 +374,9 @@ class VioRunner(
         loopLastInliers = 0
         loopDriftMm = 0f
         loopDriftYawDeg = 0f
+        localMapBaLocked = false
+        baLockedKfCount = 0
+        baLockedPointCount = 0
         val rl = handleLock.readLock()
         rl.lock()
         try {
@@ -472,13 +488,23 @@ class VioRunner(
     /** Active detector mode (defaults to pure 60 fps XFeat + LighterGlue + PoseLib; switches to RaCo-C during Board-Free Laser Calibration). */
     @Volatile var detectorMode: VioDetectorMode = DEFAULT_DETECTOR_MODE
     @Volatile internal var calibrationRaCoActive: Boolean = false
+    @Volatile internal var unifiedRaCoActive: Boolean = false
     internal val racoInitInFlight = AtomicBoolean(false)
 
     /**
-     * Switches RaCo-C (`RACO_COV`) ON during Board-Free Laser Calibration and OFF (`XFEAT`, pure
-     * 60 fps NPU `XFeat + LighterGlue + PoseLib` with zero interleaved KLT) during live VIO / laser capture.
+     * Switches RaCo-C (`RACO_COV`) ON during Board-Free Laser Calibration when legacy XFeat is loaded.
+     * When single-pass Unified RaCo (`xfeat_raco.tflite`) is active, RaCo + 2x2 cov already runs on
+     * every 60 Hz frame with zero KLT and zero 14 s legacy model reload.
      */
     fun setCalibrationRaCoActive(active: Boolean) {
+        if (unifiedRaCoActive) {
+            calibrationRaCoActive = active
+            detectorMode = DEFAULT_DETECTOR_MODE
+            lastDetectorTag = "RaCo"
+            readyAsyncNpu.set(null)
+            kltStreakSinceNpu = 0
+            return
+        }
         if (calibrationRaCoActive == active) {
             val want = if (active) CALIBRATION_DETECTOR_MODE else DEFAULT_DETECTOR_MODE
             if (!active || detectorMode == want) return
@@ -724,14 +750,24 @@ class VioRunner(
             if (NativeLib.hasSuperVins) runCatching { NativeLib.nativeUnpinCurrentThread("vio-offline-fp16-stage") }
             ensureOfflineFp16ModelsConfigured(appCtxOffline)
         }, "vio-offline-fp16-stage").start()
-        // Load XFeat (64-D descriptors, 640x480 grayscale) on QNN HTP NPU.
+        // Load Unified Single-Pass RaCo + 64-D LighterGlue Descriptors (`xfeat_raco.tflite`) on QNN HTP NPU,
+        // falling back cleanly to legacy `xfeat.tflite` if the unified asset is absent.
         var spHandle = 0L
+        unifiedRaCoActive = false
         try {
-            val model = AssetCopy.ensure(ctx, "xfeat.tflite", File(ctx.filesDir, "xfeat.tflite"))
+            val primaryAsset = try {
+                ctx.assets.open("xfeat_raco.tflite").close()
+                "xfeat_raco.tflite"
+            } catch (_: Exception) {
+                "xfeat.tflite"
+            }
+            val model = AssetCopy.ensure(ctx, primaryAsset, File(ctx.filesDir, primaryAsset))
             val h = SpTflite.create(ctx.applicationInfo.nativeLibraryDir, model.absolutePath, 0.0, 0.0, 0.0, 0.0)
             if (h != 0L && !(h >= -4L && h <= -1L)) {
                 spHandle = h
-                Log.i(TAG, "XFeat model: xfeat.tflite (" + model.length() + " bytes)")
+                unifiedRaCoActive = SpTflite.isUnifiedRaCo(spHandle)
+                if (unifiedRaCoActive) lastDetectorTag = "RaCo"
+                Log.i(TAG, "Detector model: $primaryAsset (${model.length()} bytes, unifiedRaCo=$unifiedRaCoActive)")
                 try {
                     val descModel = AssetCopy.ensure(
                         ctx,
@@ -744,14 +780,26 @@ class VioRunner(
                         descModel.absolutePath,
                     )
                     Log.i(TAG, "XFeat descriptor-only model init rc=$drc (" + descModel.length() + " bytes)")
+                    ScanFlightLog.setStatus(
+                        "NPU_XFEAT",
+                        if (drc >= 0 || unifiedRaCoActive) ScanFlightLog.State.OK else ScanFlightLog.State.WARN,
+                        if (unifiedRaCoActive) "Unified RaCo+Desc QNN-HTP ready" else "XFeat ready, XFeatDesc rc=$drc",
+                    )
                 } catch (e: Exception) {
-                    Log.w(TAG, "XFeat descriptor-only init failed; using full xfeat.tflite", e)
+                    Log.w(TAG, "XFeat descriptor-only init failed; using primary model", e)
+                    ScanFlightLog.setStatus(
+                        "NPU_XFEAT",
+                        if (unifiedRaCoActive) ScanFlightLog.State.OK else ScanFlightLog.State.WARN,
+                        if (unifiedRaCoActive) "Unified RaCo+Desc QNN-HTP ready" else "XFeatDesc init failed (${e.message})",
+                    )
                 }
             } else {
-                Log.w(TAG, "XFeat model create failed (" + h + ")")
+                Log.w(TAG, "Detector model $primaryAsset create failed (" + h + ")")
+                ScanFlightLog.setStatus("NPU_XFEAT", ScanFlightLog.State.FAIL, "$primaryAsset create failed (rc=$h)")
             }
         } catch (e: Exception) {
-            Log.w(TAG, "XFeat model copy/init failed", e)
+            Log.w(TAG, "Detector model copy/init failed", e)
+            ScanFlightLog.setStatus("NPU_XFEAT", ScanFlightLog.State.FAIL, "Detector init exception: ${e.message}")
         }
         sp = spHandle
         // Extract top 200 XFeat/RaCo keypoints to feed LighterGlue (matches CERES_MAX_FEATURES=200).
@@ -778,9 +826,15 @@ class VioRunner(
                 val qnn = LoopMatcher.init(ctx)
                 NativeLib.nativeVioSetLightGlue(if (qnn) 1 else 0)
                 Log.i(TAG, "LighterGlue (single NPU instance) enabled=$qnn")
+                ScanFlightLog.setStatus(
+                    "NPU_LG",
+                    if (qnn) ScanFlightLog.State.OK else ScanFlightLog.State.FAIL,
+                    if (qnn) "${LoopMatcher.activeModelTag} ready" else "LighterGlue QNN-HTP FAILED",
+                )
             } else {
                 NativeLib.nativeVioSetLightGlue(0)
                 Log.i(TAG, "LighterGlue disabled by settings")
+                ScanFlightLog.setStatus("NPU_LG", ScanFlightLog.State.OFF, "Disabled in settings")
             }
         } catch (e: Exception) {
             NativeLib.nativeVioSetLightGlue(0)
@@ -811,6 +865,7 @@ class VioRunner(
             val on = kf.exists() && kf.readText().trim() == "1"
             NativeLib.nativeVioSetKltFallback(if (on) 1 else 0)
             Log.i(TAG, "KLT track bridge=" + on)
+            ScanFlightLog.act("VIO", "KLT track bridge=${if (on) "ON" else "OFF"}")
         } catch (e: Exception) {
             Log.w(TAG, "KLT fallback read failed", e)
         }
@@ -1110,6 +1165,7 @@ class VioRunner(
                 initialized = true
                 if (initializedAtMs == 0L) initializedAtMs = android.os.SystemClock.elapsedRealtime()
                 Log.i(TAG, "VIO initialized=true")
+                ScanFlightLog.setStatus("VIO", ScanFlightLog.State.OK, "Initialized (${targetVioHz}Hz target)")
             }
         }
         return if (initialized) cameraPoseAndTwistAtFrame(timestampSec, omegaCamOut, velCamOut) else null
@@ -1521,6 +1577,9 @@ class VioRunner(
         initialized = false
         initializedAtMs = 0L
         tracking = false
+        localMapBaLocked = false
+        baLockedKfCount = 0
+        baLockedPointCount = 0
         resetOdometer()
         zuptActiveCached = false
         rebootEpochCached = 0
@@ -1570,6 +1629,15 @@ class VioRunner(
         val jsonReport: String?,
         val summary: String?,
         val optPointsWorldM: FloatArray? = null,
+        val optPointsCov6M2: FloatArray? = null,
+    )
+
+    data class PreScanBaLockResult(
+        val accepted: Boolean,
+        val lockedKfs: Int,
+        val lockedPoints: Int,
+        val summary: String?,
+        val jsonReport: String?,
     )
 
     companion object {
@@ -1762,6 +1830,21 @@ class VioRunner(
         }
 
         /**
+         * Losslessly saves a standalone Global BA snapshot produced by [snapshotGlobalVisualBa]
+         * to `ba_snapshot.bin` for PC CUDA processing and frees the native snapshot handle.
+         */
+        fun saveGlobalBaSnapshotAndFree(snapHandle: Long, outFile: File): Boolean {
+            if (snapHandle == 0L) return false
+            return runCatching {
+                outFile.parentFile?.mkdirs()
+                NativeLib.nativeSaveGlobalBaSnapshotAndFree(snapHandle, outFile.absolutePath)
+            }.onFailure {
+                Log.w(TAG, "saveGlobalBaSnapshotAndFree failed", it)
+                runCatching { NativeLib.nativeGlobalBaFree(snapHandle) }
+            }.getOrDefault(false)
+        }
+
+        /**
          * Solves & frees a standalone native snapshot produced by [snapshotGlobalVisualBa].
          * Safe to invoke on any background thread even after [VioRunner.release] has completed.
          */
@@ -1809,7 +1892,7 @@ class VioRunner(
         fun solveFastLiveGlobalBaSnapshot(snapHandle: Long): GlobalVisualBaResult? {
             if (snapHandle == 0L) return null
             val meta = arrayOfNulls<String>(2)
-            val ptsHolder = arrayOfNulls<FloatArray>(1)
+            val ptsHolder = arrayOfNulls<FloatArray>(2)
             val deltas = runCatching {
                 NativeLib.nativeGlobalBaSolveFastWithPointsAndFree(snapHandle, meta, ptsHolder)
             }.onFailure {
@@ -1824,6 +1907,7 @@ class VioRunner(
                 jsonReport = json,
                 summary = if (ok) summary else null,
                 optPointsWorldM = if (ok) ptsHolder[0] else null,
+                optPointsCov6M2 = if (ok) ptsHolder[1] else null,
             )
         }
 
@@ -1880,7 +1964,9 @@ class VioRunner(
             loopAnchorCount: Int = 0,
             preScanVioActive: Boolean = false,
             hasPreScanPhotos: Boolean = false,
+            baLocked: Boolean = false,
         ): Boolean {
+            if (baLocked) return true
             if (targetBoxLocked) return true
             if (hasPreScanPhotos) return true
             if (preScanVioActive && loopAnchorCount >= 3) return true

@@ -67,6 +67,12 @@ class FeaturePerFrame
         uvRight.y() = _point(4);
         velocityRight.x() = _point(5); 
         velocityRight.y() = _point(6); 
+        covRight_xx = _point(7);
+        covRight_xy = _point(8);
+        covRight_yy = _point(9);
+        has_cov_right = std::isfinite(covRight_xx) && std::isfinite(covRight_xy) && std::isfinite(covRight_yy) &&
+                        covRight_xx > 0.0 && covRight_yy > 0.0 &&
+                        (covRight_xx * covRight_yy - covRight_xy * covRight_xy) > 1e-8;
         is_stereo = true;
     }
     double cur_td;
@@ -75,11 +81,19 @@ class FeaturePerFrame
     Vector2d velocity, velocityRight;
     double cov_xx = 0.0, cov_xy = 0.0, cov_yy = 0.0;
     bool has_cov = false;
+    double covRight_xx = 0.0, covRight_xy = 0.0, covRight_yy = 0.0;
+    bool has_cov_right = false;
     bool is_stereo;
     // Cached pair anisotropic sqrt_info against the owning FeaturePerId's current host frame (epoch-guarded).
     mutable uint32_t cached_aniso_epoch = 0;
     mutable bool cached_aniso_used = false;
     mutable Eigen::Matrix2d cached_aniso_W = Eigen::Matrix2d::Identity();
+    mutable uint32_t cached_st2_epoch = 0;
+    mutable bool cached_st2_used = false;
+    mutable Eigen::Matrix2d cached_st2_W = Eigen::Matrix2d::Identity();
+    mutable uint32_t cached_st1_epoch = 0;
+    mutable bool cached_st1_used = false;
+    mutable Eigen::Matrix2d cached_st1_W = Eigen::Matrix2d::Identity();
 };
 
 class FeaturePerId
@@ -138,7 +152,8 @@ class FeatureManager
                             Eigen::Vector2d &point0, Eigen::Vector2d &point1, Eigen::Vector3d &point_3d);
     void initFramePoseByPnP(int frameCnt, Vector3d Ps[], Matrix3d Rs[], Vector3d tic[], Matrix3d ric[]);
     bool solvePoseByPnP(Eigen::Matrix3d &R_initial, Eigen::Vector3d &P_initial, 
-                            vector<cv::Point2f> &pts2D, vector<cv::Point3f> &pts3D);
+                            vector<cv::Point2f> &pts2D, vector<cv::Point3f> &pts3D,
+                            const vector<Eigen::Vector3d> *ptsCov = nullptr);
     void removeBackShiftDepth(Eigen::Matrix3d marg_R, Eigen::Vector3d marg_P, Eigen::Matrix3d new_R, Eigen::Vector3d new_P, double td = 0.0);
     void removeBack();
     void removeFront(int frame_count);

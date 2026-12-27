@@ -289,11 +289,16 @@ object CalibrationQuality {
         }
 
         val rngTxt = if (dMin > 0.05 && dMax > 0.05) {
-            us("%.0f–%.0f cm", 100.0 / dMax, 100.0 / dMin)
+            us(
+                "%.0f–%.0f cm",
+                model.trueDistanceMForCommandD(dMax) * 100.0,
+                model.trueDistanceMForCommandD(dMin) * 100.0,
+            )
         } else {
             us("%.1f D span", dSpan)
         }
-        val summary = us("%d stops · %s · RMS %.2f px", curveStops.size, rngTxt, meanRms)
+        val pdafTag = if (model.hasFocusDistanceMap) " · PDAF" else ""
+        val summary = us("%d stops · %s · RMS %.2f px%s", curveStops.size, rngTxt, meanRms, pdafTag)
         return Assessment(grade = grade, summary = summary, reasons = reasons.distinct())
     }
 

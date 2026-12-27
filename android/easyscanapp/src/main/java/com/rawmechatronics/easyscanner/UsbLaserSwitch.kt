@@ -466,6 +466,13 @@ class UsbLaserSwitch(
         state = next
         detail = info
         if (changed) {
+            val st = when (next) {
+                State.ON, State.OFF -> ScanFlightLog.State.OK
+                State.NEEDS_PERMISSION -> ScanFlightLog.State.WARN
+                State.CONNECTING -> ScanFlightLog.State.INIT
+                State.DISCONNECTED -> ScanFlightLog.State.OFF
+            }
+            ScanFlightLog.setStatus("USB_LASER", st, "${next.name}${if (info.isNotBlank()) " ($info)" else ""}")
             onStateChanged(next, info)
         }
     }

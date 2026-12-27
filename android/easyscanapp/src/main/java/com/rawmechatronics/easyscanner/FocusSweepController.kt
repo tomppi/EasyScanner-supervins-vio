@@ -93,6 +93,10 @@ class FocusSweepController {
     @Volatile
     var calibratedRangeDiopters: Pair<Double, Double>? = null
 
+    /** Optional Dual-Pixel PDAF `Z_true -> D_cmd` map so Focus Sweep commands and slices at true sharp focus. */
+    @Volatile
+    var focusDistanceMap: FocusIntrinsicsModel.FocusDistanceMap? = null
+
     private fun clampToAllowedBand(diopters: Double, minD: Double, maxD: Double): Double {
         val cal = calibratedRangeDiopters
         if (cal != null && cal.first.isFinite() && cal.second.isFinite() && cal.second >= cal.first) {
@@ -186,7 +190,8 @@ class FocusSweepController {
             for (i in 0 until laserCount) {
                 val zMm = laserCamMm[i * 3 + 2].toDouble()
                 if (!zMm.isFinite() || zMm < minZMm || zMm > maxZMm) continue
-                val d = (1000.0 / zMm).coerceIn(BIN_MIN_D, maxD)
+                val rawTrueD = 1000.0 / zMm
+                val d = (focusDistanceMap?.commandDioptersForTrueD(rawTrueD, maxD) ?: rawTrueD).coerceIn(BIN_MIN_D, maxD)
                 val idx = ((d - BIN_MIN_D) / BIN_STEP_D).toInt().coerceIn(0, NUM_BINS - 1)
                 binCounts[idx]++
                 sumD += d
@@ -328,6 +333,7 @@ class FocusSweepController {
         val st = latest
         if (!st.enabled || !st.sweeping || !st.activeFocusDiopters.isFinite() || srcCount <= 0) return -1
         val focusD = st.activeFocusDiopters.toDouble()
+        val focusTrueD = focusDistanceMap?.trueDioptersForCommandD(focusD) ?: focusD
         val tolD = st.activeDofHalfBandD.toDouble().coerceIn(MIN_DOF_HALF_BAND_D, MAX_DOF_HALF_BAND_D)
         var kept = 0
         for (i in 0 until srcCount) {
@@ -335,7 +341,7 @@ class FocusSweepController {
             val zMm = srcMm[b + 2].toDouble()
             if (!zMm.isFinite() || zMm < 70.0 || zMm > 2200.0) continue
             val ptD = 1000.0 / zMm
-            if (abs(ptD - focusD) <= tolD) {
+            if (abs(ptD - focusTrueD) <= tolD) {
                 val w = kept * 3
                 dstMm[w] = srcMm[b]
                 dstMm[w + 1] = srcMm[b + 1]

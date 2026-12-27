@@ -27,6 +27,12 @@ object CaptureModePolicy {
         val hasStereoRig: Boolean,
         val stereoLaserSettingEnabled: Boolean,
         val splatLockFocus: Boolean = false,
+        /** True when Pre-Scan VIO is actively taking clean HD RGB photos (suppresses laser glare). */
+        val preScanCapturesPhotos: Boolean = true,
+        /** True while actively sweeping the laser to mark the 3D Scan Box footprint. */
+        val laserBoxMarkingActive: Boolean = false,
+        /** True while running the 15-second Dual-Pixel PDAF Focus-Distance calibration. */
+        val pdafCalibActive: Boolean = false,
     )
 
     data class Decision(
@@ -37,16 +43,23 @@ object CaptureModePolicy {
     )
 
     fun evaluate(s: State): Decision {
-        val suppressLaser = UsbLaserSwitch.shouldSuppressLaserDetection(
+        val usbOrSoftSuppressed = UsbLaserSwitch.shouldSuppressLaserDetection(
             laserEnabled = s.laserEnabled,
             autoPauseUsbSearch = s.autoPauseUsbSearch,
             usbState = s.usbState,
-        ) || s.isSplatPhotoPass || s.preScanVioActive || s.focusCurveActive ||
-            s.calibActive || s.fullRigCalibActive || s.viewfinderFrozen
+        )
+        val suppressLaser = if (s.laserBoxMarkingActive) {
+            usbOrSoftSuppressed || s.focusCurveActive || s.pdafCalibActive || s.calibActive ||
+                s.fullRigCalibActive || s.viewfinderFrozen
+        } else {
+            usbOrSoftSuppressed || s.isSplatPhotoPass ||
+                (s.preScanVioActive && s.preScanCapturesPhotos) ||
+                s.focusCurveActive || s.pdafCalibActive || s.calibActive || s.fullRigCalibActive || s.viewfinderFrozen
+        }
 
         val forceSplatAf = shouldForceSplatAutofocus(
             inSplat = s.isSplatPhotoPass,
-            focusCurveActive = s.focusCurveActive,
+            focusCurveActive = s.focusCurveActive || s.pdafCalibActive,
             calibActive = s.calibActive,
             fullRigCalibActive = s.fullRigCalibActive,
             focusMode = s.focusMode,

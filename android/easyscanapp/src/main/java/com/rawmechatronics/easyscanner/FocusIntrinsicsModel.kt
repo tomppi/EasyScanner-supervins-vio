@@ -33,7 +33,107 @@ class FocusIntrinsicsModel(
     /** Optional factory infinity (`0.0 D`) lens intrinsics (`LENS_INTRINSIC_CALIBRATION`) to auto-measure real breathing vs Kalibr `refDiopters`. */
     val factoryInfinityFx960: Double = Double.NaN,
     val factoryInfinityFy960: Double = Double.NaN,
+    /**
+     * Optional Dual-Pixel PDAF calibrated mapping from true metric optical diopters `1 / Z_true`
+     * to Camera2 hardware `LENS_FOCUS_DISTANCE` (`D_cmd = gain * (1 / Z_true) + offsetD`).
+     * Corrects `focusDistanceCalibration = APPROXIMATE` HAL bias on VCM lenses (e.g. Fold5 Wide).
+     */
+    val focusDistanceMap: FocusDistanceMap? = null,
 ) {
+    /** One settled Dual-Pixel PDAF sample paired with exact ChArUco board optical-axis distance `Z_true`. */
+    data class FocusDistanceSample(
+        val trueDistanceM: Double,
+        val pdafFocusDiopters: Double,
+        val weight: Double = 1.0,
+    )
+
+    /**
+     * Calibrated linear VCM focus-distance mapping:
+     * `D_cmd = gain * (1 / Z_true_m) + offsetD`.
+     */
+    data class FocusDistanceMap(
+        val gain: Double,
+        val offsetD: Double,
+        val dTrueMin: Double,
+        val dTrueMax: Double,
+        val sampleCount: Int,
+        val binCount: Int,
+        val madD: Double,
+        val maxErrD: Double,
+        val source: String = "pdaf_charuco",
+    ) {
+        fun commandDioptersForTrueD(trueD: Double, maxDiopters: Double = 10.0): Double {
+            if (!trueD.isFinite() || trueD <= 0.05) return Double.NaN
+            return (gain * trueD + offsetD).coerceIn(0.15, maxDiopters.coerceIn(2.0, 14.0))
+        }
+
+        fun commandDioptersForDistanceM(distanceM: Double, maxDiopters: Double = 10.0): Double {
+            if (!distanceM.isFinite() || distanceM <= 0.05) return Double.NaN
+            return commandDioptersForTrueD(1.0 / distanceM, maxDiopters)
+        }
+
+        fun trueDioptersForCommandD(cmdD: Double): Double {
+            if (!cmdD.isFinite() || !gain.isFinite() || gain < 0.25) return cmdD
+            return ((cmdD - offsetD) / gain).coerceIn(0.15, 14.0)
+        }
+
+        fun trueDistanceMForCommandD(cmdD: Double): Double {
+            val td = trueDioptersForCommandD(cmdD)
+            return if (td.isFinite() && td > 0.05) 1.0 / td else Double.NaN
+        }
+
+        /** Signed HAL diopter bias `(D_cmd - D_true)` at reference metric distance [distanceM] (default 30 cm). */
+        fun biasAtDistanceM(distanceM: Double = 0.30): Double {
+            if (!distanceM.isFinite() || distanceM <= 0.05) return 0.0
+            val dTrue = 1.0 / distanceM
+            return (gain * dTrue + offsetD) - dTrue
+        }
+
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("gain", gain)
+            put("offset_d", offsetD)
+            put("d_true_min", dTrueMin)
+            put("d_true_max", dTrueMax)
+            put("sample_count", sampleCount)
+            put("bin_count", binCount)
+            put("mad_d", madD)
+            put("max_err_d", maxErrD)
+            put("source", source)
+        }
+
+        companion object {
+            fun fromJson(o: JSONObject?): FocusDistanceMap? {
+                if (o == null) return null
+                val gain = o.optDouble("gain", Double.NaN)
+                val offsetD = o.optDouble("offset_d", Double.NaN)
+                val dMin = o.optDouble("d_true_min", Double.NaN)
+                val dMax = o.optDouble("d_true_max", Double.NaN)
+                val n = o.optInt("sample_count", 0)
+                val bins = o.optInt("bin_count", 0)
+                val mad = o.optDouble("mad_d", 0.0)
+                val maxErr = o.optDouble("max_err_d", mad)
+                val src = o.optString("source", "pdaf_charuco").ifBlank { "pdaf_charuco" }
+                if (!gain.isFinite() || !offsetD.isFinite() || !dMin.isFinite() || !dMax.isFinite() ||
+                    gain !in PDAF_MIN_GAIN..PDAF_MAX_GAIN ||
+                    offsetD !in PDAF_MIN_OFFSET_D..PDAF_MAX_OFFSET_D ||
+                    dMax < dMin
+                ) {
+                    return null
+                }
+                return FocusDistanceMap(
+                    gain = gain,
+                    offsetD = offsetD,
+                    dTrueMin = dMin,
+                    dTrueMax = dMax,
+                    sampleCount = n,
+                    binCount = bins,
+                    madD = if (mad.isFinite() && mad >= 0.0) mad else 0.0,
+                    maxErrD = if (maxErr.isFinite() && maxErr >= 0.0) maxErr else 0.0,
+                    source = src,
+                )
+            }
+        }
+    }
     /** One calibrated ChArUco intrinsics measurement at a locked focus distance (normalized to 960x720). */
     data class Anchor(
         val focusDiopters: Double,
@@ -106,6 +206,34 @@ class FocusIntrinsicsModel(
 
     val fittedCurve: FittedCurve? = fitCurve(anchors)
     val hasEmpiricalCurve: Boolean get() = fittedCurve != null
+    val hasFocusDistanceMap: Boolean get() = focusDistanceMap != null
+
+    /** Maps a true metric distance (meters) to calibrated Camera2 `LENS_FOCUS_DISTANCE` (diopters). */
+    fun commandDioptersForDistanceM(distanceM: Double, maxDiopters: Double = 10.0): Double {
+        if (!distanceM.isFinite() || distanceM <= 0.05) return Double.NaN
+        return commandDioptersForTrueD(1.0 / distanceM, maxDiopters)
+    }
+
+    /** Maps true optical diopters (`1 / Z_true_m`) to calibrated Camera2 `LENS_FOCUS_DISTANCE`. */
+    fun commandDioptersForTrueD(trueD: Double, maxDiopters: Double = 10.0): Double {
+        if (!trueD.isFinite() || trueD <= 0.05) return Double.NaN
+        val map = focusDistanceMap
+        if (map != null) return map.commandDioptersForTrueD(trueD, maxDiopters)
+        return trueD.coerceIn(0.15, maxDiopters.coerceIn(2.0, 14.0))
+    }
+
+    /** Maps a hardware `LENS_FOCUS_DISTANCE` command back to true optical diopters (`1 / Z_true_m`). */
+    fun trueDioptersForCommandD(cmdD: Double): Double {
+        if (!cmdD.isFinite() || cmdD <= 0.05) return cmdD
+        val map = focusDistanceMap
+        return map?.trueDioptersForCommandD(cmdD) ?: cmdD
+    }
+
+    /** Maps a hardware `LENS_FOCUS_DISTANCE` command back to true sharp focus distance (meters). */
+    fun trueDistanceMForCommandD(cmdD: Double): Double {
+        val td = trueDioptersForCommandD(cmdD)
+        return if (td.isFinite() && td > 0.05) 1.0 / td else Double.NaN
+    }
 
     /** Human-readable reason why [fittedCurve] is null (or empty string when valid). */
     val rejectionReason: String = if (fittedCurve != null) "" else diagnoseFitFailure(anchors)
@@ -172,12 +300,11 @@ class FocusIntrinsicsModel(
 
         val c = fittedCurve
         if (c != null) {
-            // Smooth weighted-linear regression for (fx, fy) across all diopters (eliminating
-            // raw-knot negative local slopes and refDiopters dip bias) + piecewise-linear (cx, cy)
-            // across calibrated knots inside [dMin, dMax] for curved VCM rail bend, anchored
-            // strictly at refDiopters so D == refDiopters is always exact identity with Kalibr.
-            val atRef = evalCurveAt960(refDiopters, c, curveKnots)
-            val atCur = evalCurveAt960(dClamped, c, curveKnots)
+            // Smooth Huber-weighted linear regression for (fx, fy, cx, cy) anchored strictly at
+            // refDiopters (exact identity at Kalibr focus): eliminates raw-knot depth-coupling
+            // zig-zag and far-stop principal-point outliers while clamping (cx, cy) at [dMin, dMax].
+            val atRef = evalCurveAt960(refDiopters, c)
+            val atCur = evalCurveAt960(dClamped, c)
             val fxScale = (atCur[0] / atRef[0]).coerceIn(0.92, 1.08)
             val fyScale = (atCur[1] / atRef[1]).coerceIn(0.92, 1.08)
             val maxShiftX = MAX_SHIFT_PX_960 * targetWidth / REF_W
@@ -201,36 +328,47 @@ class FocusIntrinsicsModel(
 
     /** Human-readable multi-line calibration summary for CalibrationActivity / dialogs. */
     fun summaryText(): String {
+        val pdafLine = focusDistanceMap?.let { m ->
+            val bias30 = m.biasAtDistanceM(0.30)
+            val nearCm = if (m.dTrueMax > 0.05) 100.0 / m.dTrueMax else 0.0
+            val farCm = if (m.dTrueMin > 0.05) 100.0 / m.dTrueMin else 0.0
+            String.format(
+                java.util.Locale.US,
+                "  PDAF focus map: gain %.3f · offset %+.2f D (@30cm %+.2f D · %.0f–%.0f cm · MAD %.2f D · %d pts)",
+                m.gain, m.offsetD, bias30, nearCm, farCm, m.madD, m.sampleCount,
+            )
+        } ?: "  PDAF focus map: uncalibrated (using nominal 1/Z — run 15s PDAF calibration)"
+
         val c = fittedCurve
         if (c == null) {
             val fk = factoryKalibrSlopePerD
             val refStr = if (refDiopters.isFinite() && refDiopters > 0.05) {
-                "%.2f D (%.0f cm)".format(java.util.Locale.US, refDiopters, 100.0 / refDiopters)
+                "%.2f D (%.0f cm)".format(java.util.Locale.US, refDiopters, trueDistanceMForCommandD(refDiopters) * 100.0)
             } else "uncalibrated"
             if (fk != null) {
                 return String.format(
                     java.util.Locale.US,
                     "Auto Factory(0D) + Kalibr(%s) breathing active across 20–60 cm\n" +
                         "  breathing: fx %+.2f%%/D · fy %+.2f%%/D (0 px VCM shift)\n" +
+                        "%s\n" +
                         "  (optional: run 3-stop ChArUco curve to also measure VCM cx/cy shift)",
-                    refStr, fk.first * 100.0, fk.second * 100.0,
+                    refStr, fk.first * 100.0, fk.second * 100.0, pdafLine,
                 )
             }
-            return "Thin-lens fallback anchored at $refStr (${anchors.size} stops — calibrate 3 stops for 20–60 cm AF)"
+            return "Thin-lens fallback anchored at $refStr (${anchors.size} stops — calibrate 3 stops for 20–60 cm AF)\n$pdafLine"
         }
-        val nearCm = 100.0 / c.dMax
-        val farCm = 100.0 / c.dMin
+        val nearCm = trueDistanceMForCommandD(c.dMax) * 100.0
+        val farCm = trueDistanceMForCommandD(c.dMin) * 100.0
         val stopList = if (curveKnots.isNotEmpty()) {
             curveKnots.sortedByDescending { it.focusDiopters }
-                .joinToString(" · ") { "%.0f cm".format(java.util.Locale.US, 100.0 / it.focusDiopters) }
+                .joinToString(" · ") { "%.0f cm".format(java.util.Locale.US, trueDistanceMForCommandD(it.focusDiopters) * 100.0) }
         } else ""
-        val interpLabel = if (curveKnots.size >= 3) "piecewise-linear" else "linear"
         return buildString {
             append(
                 String.format(
                     java.util.Locale.US,
-                    "%d stops covering %.0f–%.0f cm (%.1f–%.1f D · %s)\n",
-                    c.anchorCount, nearCm, farCm, c.dMin, c.dMax, interpLabel,
+                    "%d stops covering %.0f–%.0f cm (%.1f–%.1f D · Huber-linear)\n",
+                    c.anchorCount, nearCm, farCm, c.dMin, c.dMax,
                 ),
             )
             if (stopList.isNotEmpty()) {
@@ -241,12 +379,13 @@ class FocusIntrinsicsModel(
                     java.util.Locale.US,
                     "  breathing: fx %+.2f%%/D · fy %+.2f%%/D\n" +
                         "  VCM center shift: cx %+.2f · cy %+.2f px/D (@960w)\n" +
-                        "  linear fit max residual: %.2f px",
+                        "  Huber fit max residual: %.2f px\n",
                     c.fxFracPerD * 100.0, c.fyFracPerD * 100.0,
                     c.cxPx960PerD, c.cyPx720PerD,
                     c.maxResidualPx960,
                 ),
             )
+            append(pdafLine)
         }
     }
 
@@ -301,8 +440,19 @@ class FocusIntrinsicsModel(
             anchors = kept.sortedBy { it.focusDiopters },
             factoryInfinityFx960 = factoryInfinityFx960,
             factoryInfinityFy960 = factoryInfinityFy960,
+            focusDistanceMap = focusDistanceMap,
         )
     }
+
+    /** Returns a copy with an updated Dual-Pixel PDAF focus-distance map while preserving all K(D) anchors. */
+    fun withFocusDistanceMap(map: FocusDistanceMap?): FocusIntrinsicsModel = FocusIntrinsicsModel(
+        refDiopters = refDiopters,
+        focalLengthMm = focalLengthMm,
+        anchors = anchors,
+        factoryInfinityFx960 = factoryInfinityFx960,
+        factoryInfinityFy960 = factoryInfinityFy960,
+        focusDistanceMap = map,
+    )
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema", SCHEMA)
@@ -328,6 +478,9 @@ class FocusIntrinsicsModel(
                 put("cx_px960_per_d", c.cxPx960PerD); put("cy_px720_per_d", c.cyPx720PerD)
                 put("max_residual_px960", c.maxResidualPx960)
             })
+        }
+        focusDistanceMap?.let { m ->
+            put("focus_distance_map", m.toJson())
         }
     }
 
@@ -361,8 +514,178 @@ class FocusIntrinsicsModel(
         // - fx/fy has ±1-1.5% (~7-10 px @ 960) natural ChArUco depth-coupling variance -> allow <= 14 px.
         // - cx/cy is tighter and captures real curved VCM rail bend -> allow <= 8 px.
         private const val MAX_FOCAL_RESIDUAL_PX_960 = 14.0
-        private const val MAX_CENTER_RESIDUAL_PX_960 = 8.0
+        private const val MAX_CENTER_RESIDUAL_PX_960 = 8.5
         private const val MAX_SHIFT_PX_960 = 24.0
+
+        // Dual-Pixel PDAF focus-distance calibration bounds (`D_cmd = gain * (1 / Z_true) + offsetD`).
+        private const val PDAF_MIN_SAMPLES = 12
+        private const val PDAF_MIN_BINS = 3
+        private const val PDAF_BIN_STEP_D = 0.25
+        private const val PDAF_MIN_SPAN_D = 0.90
+        private const val PDAF_MIN_GAIN = 0.65
+        private const val PDAF_MAX_GAIN = 1.45
+        private const val PDAF_MIN_OFFSET_D = -1.50
+        private const val PDAF_MAX_OFFSET_D = 2.00
+        private const val PDAF_MAX_MAD_D = 0.28
+        private const val PDAF_HUBER_DELTA_D = 0.12
+
+        /**
+         * Fits a robust `Z_true -> D_cmd` mapping from settled Dual-Pixel PDAF observations using
+         * 0.25 D distance-zone medians + Huber IRLS linear regression so uneven dwell times or
+         * brief PDAF hunt frames never skew the fitted VCM gain/offset.
+         */
+        fun fitFocusDistanceMap(samples: List<FocusDistanceSample>): Pair<FocusDistanceMap?, String> {
+            val valid = samples.filter {
+                it.trueDistanceM.isFinite() && it.trueDistanceM in 0.11..1.20 &&
+                    it.pdafFocusDiopters.isFinite() && it.pdafFocusDiopters in 0.20..12.0 &&
+                    it.weight.isFinite() && it.weight > 0.0
+            }
+            if (valid.size < PDAF_MIN_SAMPLES) {
+                return null to "need at least $PDAF_MIN_SAMPLES settled PDAF frames (have ${valid.size})"
+            }
+
+            // Group by 0.25 D true optical-diopter zone and take per-zone medians.
+            val byBin = LinkedHashMap<Int, ArrayList<Pair<Double, Double>>>()
+            for (s in valid) {
+                val dTrue = 1.0 / s.trueDistanceM
+                val b = kotlin.math.floor(dTrue / PDAF_BIN_STEP_D).toInt()
+                byBin.getOrPut(b) { ArrayList() }.add(dTrue to s.pdafFocusDiopters)
+            }
+            if (byBin.size < PDAF_MIN_BINS) {
+                return null to "need at least $PDAF_MIN_BINS distance zones (have ${byBin.size}) — move steadily between ~20 cm and ~55 cm"
+            }
+
+            val xs = DoubleArray(byBin.size)
+            val ys = DoubleArray(byBin.size)
+            val ws = DoubleArray(byBin.size)
+            var idx = 0
+            for (list in byBin.values) {
+                val ds = DoubleArray(list.size) { list[it].first }.apply { sort() }
+                val ps = DoubleArray(list.size) { list[it].second }.apply { sort() }
+                xs[idx] = medianSorted(ds)
+                ys[idx] = medianSorted(ps)
+                ws[idx] = min(3.0, kotlin.math.sqrt(list.size.toDouble()))
+                idx++
+            }
+            val dMin = xs.minOrNull() ?: 0.0
+            val dMax = xs.maxOrNull() ?: 0.0
+            val span = dMax - dMin
+            if (span < PDAF_MIN_SPAN_D) {
+                return null to String.format(
+                    java.util.Locale.US,
+                    "distance span %.2f D is narrower than %.1f D — cover both near (~20 cm) and far (~50 cm)",
+                    span, PDAF_MIN_SPAN_D,
+                )
+            }
+
+            val (slope, intercept) = fitHuberLine(xs, ys, ws, delta = PDAF_HUBER_DELTA_D, iters = 10)
+                ?: return null to "degenerate distance spacing"
+            if (!slope.isFinite() || !intercept.isFinite()) {
+                return null to "non-finite PDAF focus fit"
+            }
+            if (slope !in PDAF_MIN_GAIN..PDAF_MAX_GAIN) {
+                return null to String.format(
+                    java.util.Locale.US,
+                    "implausible VCM focus gain %.2f (expected %.2f..%.2f)",
+                    slope, PDAF_MIN_GAIN, PDAF_MAX_GAIN,
+                )
+            }
+            if (intercept !in PDAF_MIN_OFFSET_D..PDAF_MAX_OFFSET_D) {
+                return null to String.format(
+                    java.util.Locale.US,
+                    "implausible VCM focus offset %+.2f D (expected %+.1f..%+.1f D)",
+                    intercept, PDAF_MIN_OFFSET_D, PDAF_MAX_OFFSET_D,
+                )
+            }
+
+            val rawAbsErrs = DoubleArray(valid.size) { i ->
+                val dTrue = 1.0 / valid[i].trueDistanceM
+                abs(valid[i].pdafFocusDiopters - (slope * dTrue + intercept))
+            }.apply { sort() }
+            val madD = medianSorted(rawAbsErrs)
+            var maxBinErr = 0.0
+            for (i in xs.indices) {
+                val e = abs(ys[i] - (slope * xs[i] + intercept))
+                if (e > maxBinErr) maxBinErr = e
+            }
+            if (madD > PDAF_MAX_MAD_D) {
+                return null to String.format(
+                    java.util.Locale.US,
+                    "noisy PDAF focus readings (MAD %.2f D > %.2f D) — pause briefly at each distance for crisp AF lock",
+                    madD, PDAF_MAX_MAD_D,
+                )
+            }
+
+            return FocusDistanceMap(
+                gain = slope,
+                offsetD = intercept,
+                dTrueMin = dMin,
+                dTrueMax = dMax,
+                sampleCount = valid.size,
+                binCount = byBin.size,
+                madD = madD,
+                maxErrD = maxBinErr,
+                source = "pdaf_charuco",
+            ) to ""
+        }
+
+        private fun medianSorted(sorted: DoubleArray): Double {
+            val n = sorted.size
+            if (n == 0) return Double.NaN
+            return if (n % 2 == 1) sorted[n / 2] else 0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+        }
+
+        /**
+         * Robust Huber IRLS linear regression `y ≈ slope * x + intercept` (returns `slope to intercept`).
+         * With `n == 2`, reduces cleanly to the exact 2-point line.
+         */
+        private fun fitHuberLine(
+            xs: DoubleArray,
+            ys: DoubleArray,
+            baseWeights: DoubleArray,
+            delta: Double,
+            iters: Int = 8,
+        ): Pair<Double, Double>? {
+            val n = xs.size
+            if (n < 2 || ys.size != n || baseWeights.size != n) return null
+            val w = DoubleArray(n) { baseWeights[it].coerceAtLeast(1e-6) }
+            var slope = 0.0
+            var intercept = 0.0
+            val loops = if (n <= 2) 1 else iters.coerceAtLeast(1)
+            for (iter in 0 until loops) {
+                var sw = 0.0
+                var sx = 0.0
+                var sy = 0.0
+                for (i in 0 until n) {
+                    val wi = w[i]
+                    sw += wi
+                    sx += wi * xs[i]
+                    sy += wi * ys[i]
+                }
+                if (sw <= 1e-12) return null
+                val xMean = sx / sw
+                val yMean = sy / sw
+                var sxx = 0.0
+                var sxy = 0.0
+                for (i in 0 until n) {
+                    val wi = w[i]
+                    val dx = xs[i] - xMean
+                    sxx += wi * dx * dx
+                    sxy += wi * dx * (ys[i] - yMean)
+                }
+                if (sxx <= 1e-12) return null
+                slope = sxy / sxx
+                intercept = yMean - slope * xMean
+                if (iter + 1 < loops) {
+                    for (i in 0 until n) {
+                        val r = abs(ys[i] - (slope * xs[i] + intercept))
+                        val huber = if (r <= delta) 1.0 else (delta / r)
+                        w[i] = baseWeights[i].coerceAtLeast(1e-6) * huber
+                    }
+                }
+            }
+            return slope to intercept
+        }
 
         internal fun selectCurveKnots(rawAnchors: List<Anchor>): List<Anchor> {
             val allNorm = rawAnchors.map { it.normalized() }.filter {
@@ -378,49 +701,21 @@ class FocusIntrinsicsModel(
             return if (sameCurve.size >= 2 && sameSpan >= MIN_SPAN_DIOPTERS) sameCurve else allNorm
         }
 
-        private fun evalCurveAt960(d: Double, c: FittedCurve, knots: List<Anchor>): DoubleArray {
+        private fun evalCurveAt960(d: Double, c: FittedCurve): DoubleArray {
             val slopeFx = c.fxFracPerD * c.fxAtMean
             val slopeFy = c.fyFracPerD * c.fyAtMean
             val ddMean = d - c.dMean
-            // Evaluate (fx, fy) from the smooth weighted linear fit (physical VCM focal breathing
-            // is linear in diopters, whereas raw ChArUco knots carry ±1% depth-coupling noise).
+            // Evaluate (fx, fy) from the smooth Huber-weighted linear fit (physical VCM focal
+            // breathing is linear in diopters, whereas raw ChArUco knots carry ±1% depth-coupling noise).
             val fx = (c.fxAtMean + slopeFx * ddMean).coerceAtLeast(100.0)
             val fy = (c.fyAtMean + slopeFy * ddMean).coerceAtLeast(100.0)
-            if (knots.size < 2) {
-                val ddCenter = d.coerceIn(c.dMin, c.dMax) - c.dMean
-                return doubleArrayOf(
-                    fx,
-                    fy,
-                    c.cxAtMean + c.cxPx960PerD * ddCenter,
-                    c.cyAtMean + c.cyPx720PerD * ddCenter,
-                )
-            }
-            val first = knots.first()
-            if (d <= first.focusDiopters) {
-                // Clamp VCM principal-point shift at calibrated [dMin, dMax] stops: physical VCM
-                // lens rails bend non-monotonically and hit mechanical stops outside the calibrated
-                // range, whereas focal breathing (fx, fy) remains linear in diopters.
-                return doubleArrayOf(fx, fy, first.cx, first.cy)
-            }
-            val last = knots.last()
-            if (d >= last.focusDiopters) {
-                return doubleArrayOf(fx, fy, last.cx, last.cy)
-            }
-            for (i in 0 until knots.size - 1) {
-                val a = knots[i]
-                val b = knots[i + 1]
-                if (d <= b.focusDiopters) {
-                    val span = b.focusDiopters - a.focusDiopters
-                    val t = if (span > 1e-6) ((d - a.focusDiopters) / span).coerceIn(0.0, 1.0) else 0.0
-                    return doubleArrayOf(
-                        fx,
-                        fy,
-                        a.cx + t * (b.cx - a.cx),
-                        a.cy + t * (b.cy - a.cy),
-                    )
-                }
-            }
-            return doubleArrayOf(fx, fy, last.cx, last.cy)
+            // Evaluate (cx, cy) from the smooth Huber-weighted linear fit clamped strictly to the
+            // calibrated [dMin, dMax] range: eliminates per-stop ChArUco principal-point zig-zag
+            // and far-stop outliers while preventing uncalibrated extrapolation outside VCM stops.
+            val ddCenter = d.coerceIn(c.dMin, c.dMax) - c.dMean
+            val cx = c.cxAtMean + c.cxPx960PerD * ddCenter
+            val cy = c.cyAtMean + c.cyPx720PerD * ddCenter
+            return doubleArrayOf(fx, fy, cx, cy)
         }
 
         /** Loads `files/wide_focus_curve.json` (and/or Kalibr `live_intrinsics.json` ref focus + optional factory 0 D guess). */
@@ -436,19 +731,23 @@ class FocusIntrinsicsModel(
             val facFy960 = factoryGuess?.takeIf { it.height > 100.0 && it.fy > 50.0 }
                 ?.let { it.fy * (REF_H / it.height) } ?: Double.NaN
             val curveFile = File(filesDir, FILE_NAME)
+            var loadedDistMap: FocusDistanceMap? = null
             if (curveFile.isFile && curveFile.length() > 20L) {
                 val parsed = runCatching { fromJson(JSONObject(curveFile.readText()), focalLengthMm) }.getOrNull()
-                if (parsed != null && parsed.hasEmpiricalCurve) {
-                    // Always honor a valid saved multi-stop focus curve: correctionAt() evaluates
-                    // relative breathing & piecewise VCM rail deltas anchored strictly at refD
-                    // (exact identity at live_intrinsics.json's focus_diopters).
-                    val refD = baseAnchor?.focusDiopters ?: parsed.refDiopters
-                    return FocusIntrinsicsModel(refD, focalLengthMm, parsed.anchors, facFx960, facFy960)
+                if (parsed != null) {
+                    loadedDistMap = parsed.focusDistanceMap
+                    if (parsed.hasEmpiricalCurve) {
+                        // Always honor a valid saved multi-stop focus curve: correctionAt() evaluates
+                        // relative breathing & smooth VCM rail deltas anchored strictly at refD
+                        // (exact identity at live_intrinsics.json's focus_diopters).
+                        val refD = baseAnchor?.focusDiopters ?: parsed.refDiopters
+                        return FocusIntrinsicsModel(refD, focalLengthMm, parsed.anchors, facFx960, facFy960, loadedDistMap)
+                    }
                 }
             }
             val refD = baseAnchor?.focusDiopters ?: Double.NaN
             val initialAnchors = if (baseAnchor != null) listOf(baseAnchor.normalized()) else emptyList()
-            return FocusIntrinsicsModel(refD, focalLengthMm, initialAnchors, facFx960, facFy960)
+            return FocusIntrinsicsModel(refD, focalLengthMm, initialAnchors, facFx960, facFy960, loadedDistMap)
         }
 
         fun readIntrinsicsAnchor(file: File, defaultSource: String = "charuco"): Anchor? {
@@ -499,7 +798,13 @@ class FocusIntrinsicsModel(
                     }
                 }
             }
-            return FocusIntrinsicsModel(refD, fl, anchors.sortedBy { it.focusDiopters })
+            val distMap = FocusDistanceMap.fromJson(o.optJSONObject("focus_distance_map"))
+            return FocusIntrinsicsModel(
+                refDiopters = refD,
+                focalLengthMm = fl,
+                anchors = anchors.sortedBy { it.focusDiopters },
+                focusDistanceMap = distMap,
+            )
         }
 
         /**
@@ -549,41 +854,45 @@ class FocusIntrinsicsModel(
                 )
             }
 
-            // Weighted linear regression in diopters (inverse-variance weight from reprojection RMS).
-            var sw = 0.0; var sd = 0.0
-            for (a in norm) {
-                val w = 1.0 / (max(0.25, a.rmsPx) * max(0.25, a.rmsPx))
-                sw += w
-                sd += w * a.focusDiopters
+            // Robust Huber IRLS linear regression in diopters (inverse-variance base weight from
+            // reprojection RMS, floored at 0.30 px so small far boards with low subpixel RMS do
+            // not dominate high-leverage endpoints; Huber downweights outlier stops cleanly).
+            val n = norm.size
+            val ds = DoubleArray(n) { norm[it].focusDiopters }
+            val fxs = DoubleArray(n) { norm[it].fx }
+            val fys = DoubleArray(n) { norm[it].fy }
+            val cxs = DoubleArray(n) { norm[it].cx }
+            val cys = DoubleArray(n) { norm[it].cy }
+            val baseW = DoubleArray(n) { i ->
+                val effRms = max(0.30, norm[i].rmsPx)
+                1.0 / (effRms * effRms)
+            }
+            var sw = 0.0
+            var sd = 0.0
+            for (i in 0 until n) {
+                sw += baseW[i]
+                sd += baseW[i] * ds[i]
             }
             if (sw <= 1e-9) return null to "zero calibration weight"
             val dMean = sd / sw
 
-            var sdd = 0.0
-            var sfx = 0.0; var sfy = 0.0; var scx = 0.0; var scy = 0.0
-            for (a in norm) {
-                val w = 1.0 / (max(0.25, a.rmsPx) * max(0.25, a.rmsPx))
-                val dd = a.focusDiopters - dMean
-                sdd += w * dd * dd
-                sfx += w * a.fx; sfy += w * a.fy; scx += w * a.cx; scy += w * a.cy
-            }
-            if (sdd <= 1e-6) return null to "degenerate diopter spacing"
-            val fxMean = sfx / sw; val fyMean = sfy / sw
-            val cxMean = scx / sw; val cyMean = scy / sw
+            val fxFit = fitHuberLine(ds, fxs, baseW, delta = 4.0, iters = 8)
+                ?: return null to "degenerate diopter spacing"
+            val fyFit = fitHuberLine(ds, fys, baseW, delta = 4.0, iters = 8)
+                ?: return null to "degenerate diopter spacing"
+            val cxFit = fitHuberLine(ds, cxs, baseW, delta = 1.5, iters = 8)
+                ?: return null to "degenerate diopter spacing"
+            val cyFit = fitHuberLine(ds, cys, baseW, delta = 1.5, iters = 8)
+                ?: return null to "degenerate diopter spacing"
 
-            var dfx = 0.0; var dfy = 0.0; var dcx = 0.0; var dcy = 0.0
-            for (a in norm) {
-                val w = 1.0 / (max(0.25, a.rmsPx) * max(0.25, a.rmsPx))
-                val dd = a.focusDiopters - dMean
-                dfx += w * dd * (a.fx - fxMean)
-                dfy += w * dd * (a.fy - fyMean)
-                dcx += w * dd * (a.cx - cxMean)
-                dcy += w * dd * (a.cy - cyMean)
-            }
-            val slopeFx = dfx / sdd
-            val slopeFy = dfy / sdd
-            val slopeCx = dcx / sdd
-            val slopeCy = dcy / sdd
+            val slopeFx = fxFit.first
+            val slopeFy = fyFit.first
+            val slopeCx = cxFit.first
+            val slopeCy = cyFit.first
+            val fxMean = fxFit.second + slopeFx * dMean
+            val fyMean = fyFit.second + slopeFy * dMean
+            val cxMean = cxFit.second + slopeCx * dMean
+            val cyMean = cyFit.second + slopeCy * dMean
 
             val fxFrac = slopeFx / fxMean
             val fyFrac = slopeFy / fyMean

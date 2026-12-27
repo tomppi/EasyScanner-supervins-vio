@@ -331,6 +331,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioZuptTuneRun(
         s->has_prev_track_pose = false;
         s->prev_track_ts = -1.0;
         s->landmarks_world_xyz.clear();
+        s->landmarks_world_cov6.clear();
         s->live_landmarks_world_xyz.clear();
         s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel);
         s->tune_solving.store(false, std::memory_order_release);
@@ -670,6 +671,7 @@ Java_com_rawmechatronics_easyscanner_NativeLib_nativeVioImuTrustTuneRun(
         s->has_prev_track_pose = false;
         s->prev_track_ts = -1.0;
         s->landmarks_world_xyz.clear();
+        s->landmarks_world_cov6.clear();
         s->live_landmarks_world_xyz.clear();
         s->reboot_epoch_.fetch_add(1, std::memory_order_acq_rel);
         s->tune_solving.store(false, std::memory_order_release);

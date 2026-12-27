@@ -1,6 +1,33 @@
 #include "vio_state.h"
+#include "flight_log.h"
 
 using namespace vio_internal;
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeFlightLogSetFile(
+    JNIEnv *env, jclass, jstring pathJ) {
+  if (!pathJ) {
+    supervins::flightLogSetFile(nullptr);
+    return;
+  }
+  const char *raw = env->GetStringUTFChars(pathJ, nullptr);
+  supervins::flightLogSetFile(raw);
+  if (raw) env->ReleaseStringUTFChars(pathJ, raw);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeFlightLogDrainEvents(
+    JNIEnv *env, jclass, jlong afterSeq) {
+  const std::string out = supervins::flightLogDrainEvents(static_cast<int64_t>(afterSeq));
+  return out.empty() ? nullptr : env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_rawmechatronics_easyscanner_NativeLib_nativeFlightLogGetStatuses(
+    JNIEnv *env, jclass) {
+  const std::string out = supervins::flightLogGetStatuses();
+  return out.empty() ? nullptr : env->NewStringUTF(out.c_str());
+}
 
 /**
  * NEON-accelerated pixel-centered grayscale downsampler for VIO (`1920x1440 -> 640x480` exact

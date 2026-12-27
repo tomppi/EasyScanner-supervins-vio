@@ -97,7 +97,7 @@ import java.util.Locale
  */
 class SplatLibraryActivity : ComponentActivity() {
 
-    private enum class Tab { FILES, SESSIONS }
+    private enum class Tab { FILES, SESSIONS, PC }
     private enum class FileFilter(val label: String) { ALL("All Scans"), LASER("Laser"), SPLATS("Splats") }
     private var fileFilter by mutableStateOf(FileFilter.ALL)
 
@@ -125,6 +125,11 @@ class SplatLibraryActivity : ComponentActivity() {
     private var statusBanner by mutableStateOf<String?>(null)
     private var deleteTarget by mutableStateOf<SplatLibrary.Entry?>(null)
     private var deleteSessionTarget by mutableStateOf<SessionCardItem?>(null)
+    private var pcStorage by mutableStateOf<com.rawmechatronics.easyscanner.PcOffloadClient.PcStorageSummary?>(null)
+    private var pcStorageLoading by mutableStateOf(false)
+    private var pcStorageError by mutableStateOf<String?>(null)
+    private var pcBusyId by mutableStateOf<String?>(null)
+    private var pcConfirmDialog by mutableStateOf<Triple<String, String, () -> Unit>?>(null)
     private var showPipelineSettings by mutableStateOf(false)
     private var pipelineSettings by mutableStateOf(PipelineSettings())
     private var meshTarget by mutableStateOf<SplatLibrary.Entry?>(null)
@@ -357,6 +362,81 @@ class SplatLibraryActivity : ComponentActivity() {
         return null
     }
 
+    private fun reloadPcStorage() {
+        if (pcStorageLoading) return
+        pcStorageLoading = true
+        pcStorageError = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val url = com.rawmechatronics.easyscanner.AppSettings.load(this@SplatLibraryActivity).pcWorkerUrl
+                    com.rawmechatronics.easyscanner.PcOffloadClient.fetchPcStorage(url)
+                }
+            }
+            pcStorageLoading = false
+            res.onSuccess {
+                pcStorage = it
+                pcStorageError = null
+            }.onFailure { err ->
+                pcStorageError = err.message ?: "PC worker unreachable"
+            }
+        }
+    }
+
+    private fun runPcStorageAction(busyKey: String, label: String, action: (String) -> String) {
+        val baseUrl = pcStorage?.baseUrl ?: return
+        if (pcBusyId != null) return
+        pcBusyId = busyKey
+        statusBanner = "$label…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { action(baseUrl) }
+            }
+            pcBusyId = null
+            res.onSuccess { msg ->
+                statusBanner = msg
+                reloadPcStorage()
+            }.onFailure { err ->
+                statusBanner = "PC action failed: ${err.message}"
+                Toast.makeText(this@SplatLibraryActivity, err.message ?: "Action failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun formatSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    private fun openPcMeshStudio(sessionId: String, sessionDir: File?, explicitJobId: String? = null, explicitBaseUrl: String? = null) {
+        val jobRef = com.rawmechatronics.easyscanner.PcOffloadClient.readSavedJobRef(sessionDir)
+        val stUrl = com.rawmechatronics.easyscanner.AppSettings.load(this).pcWorkerUrl
+        val baseUrl = explicitBaseUrl?.takeIf { it.isNotBlank() }
+            ?: jobRef?.second?.takeIf { it.isNotBlank() }
+            ?: stUrl
+        val jid = explicitJobId?.takeIf { it.isNotBlank() } ?: jobRef?.first
+        val intent = Intent(this, PcMeshStudioActivity::class.java).apply {
+            jid?.let { putExtra(PcMeshStudioActivity.EXTRA_JOB_ID, it) }
+            putExtra(PcMeshStudioActivity.EXTRA_SESSION_ID, sessionId)
+            putExtra(PcMeshStudioActivity.EXTRA_BASE_URL, baseUrl)
+            sessionDir?.let { putExtra(PcMeshStudioActivity.EXTRA_SESSION_DIR, it.absolutePath) }
+        }
+        startActivity(intent)
+    }
+
+    /** Extracts a timestamped EasyScanner session ID (e.g. `20261227-140411`) & backing dir from any entry. */
+    private fun resolvePcSessionForEntry(entry: SplatLibrary.Entry): Pair<String, File?>? {
+        val direct = backingLaserSessionFor(entry)
+        if (direct != null) return direct.name to direct
+        val m = Regex("""(\d{8}-\d{6})""").find(entry.file.name) ?: Regex("""(\d{8}-\d{6})""").find(entry.file.parentFile?.name.orEmpty())
+        val sid = m?.groupValues?.getOrNull(1) ?: return null
+        val sessionsRoot = getExternalFilesDir(null)?.let { File(it, "sessions") }
+        val candidate = sessionsRoot?.let { File(it, sid) }?.takeIf { it.isDirectory }
+        return sid to candidate
+    }
+
     private fun runReflectionClean(sessionDir: File) {
         if (cleaningSessionId != null) return
         val sid = sessionDir.name
@@ -585,6 +665,11 @@ class SplatLibraryActivity : ComponentActivity() {
                 FilterPill("Sessions (${sessions.size})", activeTab == Tab.SESSIONS) {
                     activeTab = Tab.SESSIONS
                 }
+                val pcLabel = pcStorage?.let { "PC (${it.jobs.size})" } ?: "PC"
+                FilterPill(pcLabel, activeTab == Tab.PC) {
+                    activeTab = Tab.PC
+                    reloadPcStorage()
+                }
             }
 
             statusBanner?.let { msg ->
@@ -661,7 +746,31 @@ class SplatLibraryActivity : ComponentActivity() {
                         }
                     }
                 }
+                Tab.PC -> {
+                    PcStorageTabContent(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
             }
+        }
+
+        pcConfirmDialog?.let { (title, message, onConfirm) ->
+            AlertDialog(
+                onDismissRequest = { pcConfirmDialog = null },
+                title = { Text(title) },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pcConfirmDialog = null
+                        onConfirm()
+                    }) { Text("Delete", color = ComposeColor(0xFFFDA4AF)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pcConfirmDialog = null }) { Text("Cancel") }
+                },
+            )
         }
 
         deleteTarget?.let { target ->
@@ -796,6 +905,255 @@ class SplatLibraryActivity : ComponentActivity() {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             )
+        }
+    }
+
+    @Composable
+    private fun PcStorageTabContent(modifier: Modifier = Modifier) {
+        val st = pcStorage
+        if (pcStorageLoading && st == null) {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    androidx.compose.material3.CircularProgressIndicator(color = ComposeColor(0xFF38BDF8))
+                    Text("Connecting to PC worker…", color = ComposeColor(0xFF94A3B8), fontSize = 13.sp)
+                }
+            }
+            return
+        }
+        if (pcStorageError != null && st == null) {
+            Box(modifier = modifier.padding(24.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("PC Worker Offline", color = ComposeColor.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(pcStorageError.orEmpty(), color = ComposeColor(0xFFFDA4AF), fontSize = 12.5.sp)
+                    Button(
+                        onClick = { reloadPcStorage() },
+                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF38BDF8), contentColor = ComposeColor(0xFF082F49)),
+                    ) {
+                        Text("Retry", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            return
+        }
+        if (st == null) return
+
+        LazyColumn(
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = modifier,
+        ) {
+            item(key = "pc_storage_header") {
+                Surface(
+                    color = ComposeColor(0xFF131A29),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, ComposeColor(0x3838BDF8)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${st.hostname} · PC Storage",
+                                    color = ComposeColor.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = "${formatSize(st.diskFreeBytes)} free of ${formatSize(st.diskTotalBytes)}",
+                                    color = ComposeColor(0xFF6EE7B7),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            InlineActionTile(
+                                label = if (pcStorageLoading) "…" else "↻ Refresh",
+                                enabled = !pcStorageLoading && pcBusyId == null,
+                                onClick = { reloadPcStorage() },
+                            )
+                        }
+                        Text(
+                            text = "Scans: ${formatSize(st.jobsBytes)} (${st.jobs.size}) · Calibrations: ${formatSize(st.calibrationsBytes)} (${st.calibrationsCount})",
+                            color = ComposeColor(0xFFCBD5E1),
+                            fontSize = 12.sp,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (st.calibrationsCount > 0) {
+                                InlineActionTile(
+                                    label = "Purge Calibs (${formatSize(st.calibrationsBytes)})",
+                                    danger = true,
+                                    enabled = pcBusyId == null,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        pcConfirmDialog = Triple(
+                                            "Purge PC Calibrations?",
+                                            "Delete ${st.calibrationsCount} calibration bundles (${formatSize(st.calibrationsBytes)}) from ${st.hostname}? Your phone keeps its saved calibration.",
+                                        ) {
+                                            runPcStorageAction("purge_cal", "Purging PC calibrations") { base ->
+                                                val (cnt, freed) = com.rawmechatronics.easyscanner.PcOffloadClient.purgePcCalibrations(base)
+                                                "Deleted $cnt PC calibration bundles (${formatSize(freed)} freed)"
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            if (st.jobs.any { it.state !in setOf("queued", "running") }) {
+                                InlineActionTile(
+                                    label = "Delete All Scans",
+                                    danger = true,
+                                    enabled = pcBusyId == null,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        pcConfirmDialog = Triple(
+                                            "Delete ALL PC Scans?",
+                                            "Permanently delete all completed scan jobs (${formatSize(st.jobsBytes)}) on ${st.hostname}? Files already downloaded to your phone stay intact.",
+                                        ) {
+                                            runPcStorageAction("purge_jobs", "Deleting completed PC jobs") { base ->
+                                                val (cnt, freed) = com.rawmechatronics.easyscanner.PcOffloadClient.purgePcCompletedJobs(base)
+                                                "Deleted $cnt PC scan jobs (${formatSize(freed)} freed)"
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (st.jobs.isEmpty()) {
+                item(key = "pc_empty") {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                    ) {
+                        Text(
+                            text = "No scan sessions on ${st.hostname}.",
+                            color = ComposeColor.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "PC storage is clean.",
+                            color = ComposeColor(0xFF94A3B8),
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            } else {
+                items(st.jobs, key = { it.jobId }) { job ->
+                    PcJobCard(job, st.baseUrl)
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun PcJobCard(
+        job: com.rawmechatronics.easyscanner.PcOffloadClient.PcJobStorageItem,
+        baseUrl: String,
+    ) {
+        val active = job.state in setOf("queued", "running")
+        val timeText = if (job.createdAtSec > 0.0) {
+            SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date((job.createdAtSec * 1000.0).toLong()))
+        } else ""
+        val isBusy = pcBusyId == job.jobId
+        val localSessionDir = remember(job.sessionId) {
+            getExternalFilesDir(null)?.let { File(File(it, "sessions"), job.sessionId) }?.takeIf { it.isDirectory }
+        }
+        Surface(
+            color = ComposeColor(0xFF131722),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, ComposeColor(0x1CFFFFFF)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = job.sessionId.ifBlank { job.jobId },
+                            color = ComposeColor.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${formatSize(job.totalBytes)} · raw ${formatSize(job.inputBytes)} · cache ${formatSize(job.cacheBytes)} · out ${formatSize(job.outputBytes)}",
+                            color = ComposeColor(0xFFCBD5E1),
+                            fontSize = 11.5.sp,
+                        )
+                        Text(
+                            text = listOf(job.mode, job.state, timeText).filter { it.isNotBlank() }.joinToString(" · "),
+                            color = ComposeColor(0xFF64748B),
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (job.canLiveMesh && !active) {
+                        Button(
+                            onClick = { openPcMeshStudio(job.sessionId, localSessionDir, job.jobId, baseUrl) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ComposeColor(0xFF0EA5E9),
+                                contentColor = ComposeColor(0xFF082F49),
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp),
+                        ) {
+                            Text("🎛 Live Mesh", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                    if (!active && job.inputBytes > 1024L * 1024L) {
+                        InlineActionTile(
+                            label = if (isBusy) "…" else "Trim Raw",
+                            enabled = pcBusyId == null,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                pcConfirmDialog = Triple(
+                                    "Trim Raw Input?",
+                                    "Remove ${formatSize(job.inputBytes)} of raw frames for ${job.sessionId} on PC? Finished downloads and cached Live Mesh stay intact.",
+                                ) {
+                                    runPcStorageAction(job.jobId, "Trimming ${job.sessionId}") { base ->
+                                        val freed = com.rawmechatronics.easyscanner.PcOffloadClient.trimPcJobRaw(base, job.jobId)
+                                        "Trimmed ${job.sessionId} (${formatSize(freed)} freed)"
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    if (!active) {
+                        InlineActionTile(
+                            label = if (isBusy) "…" else "✕ Delete",
+                            danger = true,
+                            enabled = pcBusyId == null,
+                            modifier = Modifier.weight(0.9f),
+                            onClick = {
+                                pcConfirmDialog = Triple(
+                                    "Delete PC Session?",
+                                    "Permanently delete ${job.sessionId} (${formatSize(job.totalBytes)}) from PC? Downloads on your phone are not affected.",
+                                ) {
+                                    runPcStorageAction(job.jobId, "Deleting ${job.sessionId}") { base ->
+                                        val freed = com.rawmechatronics.easyscanner.PcOffloadClient.deletePcJob(base, job.jobId)
+                                        "Deleted ${job.sessionId} from PC (${formatSize(freed)} freed)"
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -968,6 +1326,13 @@ class SplatLibraryActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
+                        val pcSess = resolvePcSessionForEntry(entry)
+                        if (pcSess != null && !isSplat) {
+                            actions += Triple("🎛 Live Mesh (PC)", false) {
+                                drawerOpen = false
+                                openPcMeshStudio(pcSess.first, pcSess.second)
+                            }
+                        }
                         if (backingSession != null) {
                             actions += Triple(
                                 if (isCleaningThis) "Cleaning…" else "✨ Clean Reflections",
@@ -1203,6 +1568,12 @@ class SplatLibraryActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         val actions = ArrayList<Triple<String, Boolean, () -> Unit>>()
+                        if (session.hasLaserSweeps || File(session.dir, com.rawmechatronics.easyscanner.PcOffloadClient.JOB_STATE_FILE).isFile) {
+                            actions += Triple("🎛 Live Mesh (PC)", false) {
+                                drawerOpen = false
+                                openPcMeshStudio(session.id, session.dir)
+                            }
+                        }
                         if (session.isRawCapture && session.hasLaserSweeps) {
                             actions += Triple(
                                 if (isCleaningThis) "Cleaning…" else "✨ Clean Reflections",

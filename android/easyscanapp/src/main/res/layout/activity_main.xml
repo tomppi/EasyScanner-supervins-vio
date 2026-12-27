@@ -197,6 +197,25 @@
         </HorizontalScrollView>
 
         <TextView
+            android:id="@+id/logPillButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:background="#A60F172A"
+            android:clickable="true"
+            android:contentDescription="Open live system health and flight log"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="7dp"
+            android:paddingEnd="7dp"
+            android:text="LOG OK"
+            android:textColor="#86EFAC"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/hudToggleButton"
             android:layout_width="wrap_content"
             android:layout_height="32dp"
@@ -982,7 +1001,7 @@
                         android:layout_marginEnd="6dp"
                         android:background="@drawable/bg_autobox_pill"
                         android:clickable="true"
-                        android:contentDescription="Auto-mask object to 3D scan box"
+                        android:contentDescription="Mark 3D scan box with laser"
                         android:elevation="3dp"
                         android:focusable="true"
                         android:gravity="center_vertical"
@@ -1086,6 +1105,25 @@
                         android:text="KF: Auto"
                         android:textColor="#CBD5E1"
                         android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/cleanLogPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_glass_pill"
+                        android:clickable="true"
+                        android:contentDescription="Open live system health and flight log"
+                        android:focusable="true"
+                        android:fontFamily="monospace"
+                        android:gravity="center"
+                        android:maxLines="1"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:text="LOG OK"
+                        android:textColor="#86EFAC"
+                        android:textSize="11sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </HorizontalScrollView>
@@ -1194,7 +1232,30 @@
                     android:textColor="#F8FAFC"
                     android:textSize="17sp"
                     android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/doneProgressPct"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:fontFamily="monospace"
+                    android:textColor="#38BDF8"
+                    android:textSize="13sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
             </LinearLayout>
+
+            <ProgressBar
+                android:id="@+id/doneProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="8dp"
+                android:layout_marginTop="10dp"
+                android:max="100"
+                android:progress="0"
+                android:progressTint="#38BDF8"
+                android:progressBackgroundTint="#263348"
+                android:visibility="gone" />
 
             <ScrollView
                 android:layout_width="match_parent"
