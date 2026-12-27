@@ -112,18 +112,23 @@ object PcOffloadClient {
         val objectPoints: Int,
         val defaultSource: String,
         val isFusion: Boolean,
+        val fullSpanMm: Float = 0f,
+        val objectSpanMm: Float = 0f,
     )
 
     data class RemeshParams(
         val source: String = "object",
         val poissonDepth: Int = 9,
-        val samplesPerNode: Float = 1.8f,
+        val samplesPerNode: Float = 2.5f,
         val pointWeight: Float = 4.5f,
         val trimLevel: Float = 0.55f,
-        val normalSmoothPasses: Int = 2,
-        val voxelFuseMm: Float = 0.35f,
-        val minVoxelHits: Int = 1,
-        val taubinIters: Int = 0,
+        val normalSmoothPasses: Int = 3,
+        val voxelFuseMm: Float = 0.55f,
+        val minVoxelHits: Int = 2,
+        val antiKnot: Boolean = true,
+        val mlsPasses: Int = 2,
+        val sorSigma: Float = 1.5f,
+        val taubinIters: Int = 2,
         val colorize: Boolean = false,
         val saveAs: String = "",
     ) {
@@ -136,6 +141,9 @@ object PcOffloadClient {
             .put("normal_smooth_passes", normalSmoothPasses)
             .put("voxel_fuse_mm", voxelFuseMm.toDouble())
             .put("min_voxel_hits", minVoxelHits)
+            .put("anti_knot", antiKnot)
+            .put("mls_passes", if (antiKnot) mlsPasses else 0)
+            .put("sor_sigma", if (antiKnot) sorSigma.toDouble() else 0.0)
             .put("taubin_iters", taubinIters)
             .put("colorize", colorize)
             .put("save_as", saveAs)
@@ -152,6 +160,9 @@ object PcOffloadClient {
         val cacheHit: Boolean,
         val source: String,
         val superseded: Boolean = false,
+        val antiKnot: Boolean = true,
+        val cleanMs: Long = 0L,
+        val cellMm: Float = 0f,
     )
 
     data class PcJobStorageItem(
@@ -365,6 +376,8 @@ object PcOffloadClient {
                 objectPoints = j.optInt("object_points", 0),
                 defaultSource = j.optString("default_source", "full"),
                 isFusion = j.optBoolean("is_fusion", false),
+                fullSpanMm = j.optDouble("full_span_mm", 0.0).toFloat(),
+                objectSpanMm = j.optDouble("object_span_mm", 0.0).toFloat(),
             )
         } finally {
             conn?.disconnect()
@@ -420,6 +433,9 @@ object PcOffloadClient {
                 cacheHit = conn.getHeaderField("X-Mesh-Cache-Hit") == "1",
                 source = conn.getHeaderField("X-Mesh-Source") ?: params.source,
                 superseded = false,
+                antiKnot = conn.getHeaderField("X-Mesh-Anti-Knot")?.let { it == "1" } ?: params.antiKnot,
+                cleanMs = conn.getHeaderField("X-Mesh-Clean-Ms")?.toLongOrNull() ?: 0L,
+                cellMm = conn.getHeaderField("X-Mesh-Cell-Mm")?.toFloatOrNull() ?: 0f,
             )
         } finally {
             conn?.disconnect()

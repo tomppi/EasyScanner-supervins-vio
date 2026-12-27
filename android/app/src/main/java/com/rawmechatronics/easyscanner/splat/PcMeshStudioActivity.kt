@@ -94,25 +94,33 @@ class PcMeshStudioActivity : ComponentActivity() {
     private var sessionIdArg: String = ""
     private var baseUrlArg: String = ""
     private var sessionDirArg: File? = null
+    private var localPlyFileArg: File? = null
+    private var localTitleArg: String = ""
 
+    private var localViewMode by mutableStateOf(false)
     private var activeBaseUrl by mutableStateOf("")
     private var activeJobId by mutableStateOf("")
     private var meshInfo by mutableStateOf<PcOffloadClient.JobMeshInfo?>(null)
     private var connecting by mutableStateOf(true)
     private var errorText by mutableStateOf<String?>(null)
 
-    // Live tunable parameters
+    // Live tunable parameters (Anti-Knot ON by default for knot-free flat walls + sharp corners)
     private var source by mutableStateOf("object")
+    private var antiKnot by mutableStateOf(true)
+    private var mlsPasses by mutableIntStateOf(2)
+    private var minVoxelHits by mutableIntStateOf(2)
+    private var lastAntiKnotMls: Int = 2
+    private var lastAntiKnotHits: Int = 2
     private var poissonDepth by mutableIntStateOf(9)
-    private var samplesPerNode by mutableFloatStateOf(1.8f)
+    private var samplesPerNode by mutableFloatStateOf(2.5f)
     private var pointWeight by mutableFloatStateOf(4.5f)
     private var trimLevel by mutableFloatStateOf(0.55f)
-    private var normalSmoothPasses by mutableIntStateOf(2)
-    private var voxelFuseMm by mutableFloatStateOf(0.35f)
-    private var taubinIters by mutableIntStateOf(0)
+    private var normalSmoothPasses by mutableIntStateOf(3)
+    private var voxelFuseMm by mutableFloatStateOf(0.55f)
+    private var taubinIters by mutableIntStateOf(2)
     private var colorizePhotos by mutableStateOf(false)
     private var fastPreview by mutableStateOf(true)
-    private var shadeMode by mutableStateOf(LiveMeshView.ShadeMode.DETAIL)
+    private var shadeMode by mutableStateOf(LiveMeshView.ShadeMode.CLAY)
 
     // Live telemetry & latest mesh payload
     private var solvingLabel by mutableStateOf<String?>(null)
@@ -131,13 +139,22 @@ class PcMeshStudioActivity : ComponentActivity() {
         val sDirPath = intent.getStringExtra(EXTRA_SESSION_DIR).orEmpty().trim()
         sessionDirArg = sDirPath.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isDirectory }
         if (sessionIdArg.isEmpty()) sessionIdArg = sessionDirArg?.name.orEmpty()
+        val localPath = intent.getStringExtra(EXTRA_LOCAL_PLY_PATH).orEmpty().trim()
+        localPlyFileArg = localPath.takeIf { it.isNotEmpty() }?.let { File(it) }?.takeIf { it.isFile }
+        localTitleArg = intent.getStringExtra(EXTRA_LOCAL_TITLE).orEmpty().trim()
+            .ifEmpty { localPlyFileArg?.name.orEmpty() }
+        localViewMode = localPlyFileArg != null
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 StudioScreen()
             }
         }
-        connectAndWarmCache()
+        if (localViewMode) {
+            loadLocalMeshFile(localPlyFileArg!!)
+        } else {
+            connectAndWarmCache()
+        }
     }
 
     override fun onResume() {
@@ -154,6 +171,88 @@ class PcMeshStudioActivity : ComponentActivity() {
         remeshJob?.cancel()
         scope.cancel()
         super.onDestroy()
+    }
+
+    private fun loadLocalMeshFile(plyFile: File) {
+        connecting = true
+        errorText = null
+        solvingLabel = "Loading ${plyFile.name}…"
+        statsBadge = "Loading mesh…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = plyFile.readBytes()
+                    val mesh = PlyMeshLoader.parseBinaryPlyToMeshData(bytes)
+                        ?: throw IllegalStateException("Could not parse mesh PLY (${plyFile.name})")
+                    bytes to mesh
+                }
+            }
+            connecting = false
+            solvingLabel = null
+            res.onSuccess { (bytes, mesh) ->
+                lastMeshBytes = bytes
+                hasFramedOnce.set(true)
+                liveMeshView?.updateMesh(mesh, PlyMeshLoader.Z_UP_REF_POSE, reframe = true)
+                val dxMm = (mesh.boundsMax[0] - mesh.boundsMin[0]) * 1000f
+                val dyMm = (mesh.boundsMax[1] - mesh.boundsMin[1]) * 1000f
+                val dzMm = (mesh.boundsMax[2] - mesh.boundsMin[2]) * 1000f
+                val triK = if (mesh.triangleCount >= 1000) String.format(Locale.US, "%.1fK", mesh.triangleCount / 1000.0) else "${mesh.triangleCount}"
+                statsBadge = String.format(Locale.US, "%s tris · %.0f×%.0f×%.0f mm", triK, dxMm, dyMm, dzMm)
+            }.onFailure { err ->
+                errorText = err.message ?: "Failed to load local mesh"
+                statsBadge = "Load failed"
+            }
+        }
+    }
+
+    private fun exportLocalPlyToStl() {
+        val srcFile = localPlyFileArg ?: return
+        if (saving) return
+        saving = true
+        solvingLabel = "Converting to STL…"
+        scope.launch {
+            val out = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stem = srcFile.nameWithoutExtension
+                    val stlName = "$stem.stl"
+                    val scansDir = File(filesDir, "scans").apply { mkdirs() }
+                    val stlFile = File(scansDir, stlName)
+                    val conv = PointCloudToMeshConverter.tryConvertTriangleMeshPlyToStl(srcFile, stlFile)
+                        ?: throw IllegalStateException("Could not convert ${srcFile.name} to STL")
+                    val sid = sessionIdArg.ifBlank { stem }
+                    copyBytesToDownloads(stlFile.readBytes(), sid, stlName, "model/stl")
+                    stlFile to conv.triangles
+                }
+            }
+            saving = false
+            solvingLabel = null
+            out.onSuccess { (stlFile, tris) ->
+                savedStlFile = stlFile
+                val msg = "Saved ${stlFile.name} ($tris tris) to Downloads"
+                statsBadge = msg
+                Toast.makeText(this@PcMeshStudioActivity, msg, Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(this@PcMeshStudioActivity, "STL export failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun switchToLivePcStudio() {
+        localViewMode = false
+        connectAndWarmCache()
+    }
+
+    private fun defaultDepthForSource(src: String): Int = if (src == "object") 9 else 10
+
+    private fun activeSpanMm(): Float {
+        val info = meshInfo ?: return 0f
+        return if (source == "object") info.objectSpanMm else info.fullSpanMm
+    }
+
+    private fun estimatedCellMm(depth: Int): Float {
+        val span = activeSpanMm()
+        if (span <= 0f) return 0f
+        return (span * 1.15f) / (1 shl depth).toFloat()
     }
 
     private fun connectAndWarmCache() {
@@ -197,6 +296,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                 activeBaseUrl = info.baseUrl
                 if (sessionIdArg.isEmpty()) sessionIdArg = info.sessionId
                 source = info.defaultSource
+                poissonDepth = defaultDepthForSource(info.defaultSource)
                 colorizePhotos = info.isFusion
                 hasFramedOnce.set(false)
                 triggerLiveRemesh(forceImmediate = true)
@@ -205,6 +305,25 @@ class PcMeshStudioActivity : ComponentActivity() {
                 statsBadge = "Offline"
             }
         }
+    }
+
+    private fun toggleAntiKnot(enable: Boolean) {
+        if (enable) {
+            antiKnot = true
+            mlsPasses = lastAntiKnotMls.coerceIn(1, 3)
+            minVoxelHits = lastAntiKnotHits.coerceIn(2, 4)
+            if (voxelFuseMm < 0.50f) voxelFuseMm = 0.55f
+            if (normalSmoothPasses < 2) normalSmoothPasses = 3
+            if (samplesPerNode < 2.0f) samplesPerNode = 2.5f
+        } else {
+            if (mlsPasses > 0) lastAntiKnotMls = mlsPasses
+            if (minVoxelHits >= 2) lastAntiKnotHits = minVoxelHits
+            antiKnot = false
+            mlsPasses = 0
+            minVoxelHits = 1
+            if (voxelFuseMm > 0.40f) voxelFuseMm = 0.35f
+        }
+        triggerLiveRemesh(forceImmediate = true)
     }
 
     private fun currentParams(
@@ -219,7 +338,10 @@ class PcMeshStudioActivity : ComponentActivity() {
         trimLevel = trimLevel,
         normalSmoothPasses = normalSmoothPasses,
         voxelFuseMm = voxelOverride,
-        minVoxelHits = 1,
+        minVoxelHits = minVoxelHits,
+        antiKnot = antiKnot,
+        mlsPasses = if (antiKnot) mlsPasses else 0,
+        sorSigma = if (antiKnot) 1.5f else 0.0f,
         taubinIters = taubinIters,
         colorize = colorizePhotos,
         saveAs = saveAs,
@@ -227,7 +349,8 @@ class PcMeshStudioActivity : ComponentActivity() {
 
     private fun poissonSignature(depth: Int, voxel: Float): String =
         "$source|$depth|${(samplesPerNode * 10).roundToInt()}|${(pointWeight * 10).roundToInt()}|" +
-            "${(trimLevel * 100).roundToInt()}|$normalSmoothPasses|${(voxel * 100).roundToInt()}|$colorizePhotos"
+            "${(trimLevel * 100).roundToInt()}|$normalSmoothPasses|${(voxel * 100).roundToInt()}|" +
+            "$minVoxelHits|$antiKnot|${if (antiKnot) mlsPasses else 0}|$colorizePhotos"
 
     private fun triggerLiveRemesh(forceImmediate: Boolean = false) {
         val jid = activeJobId
@@ -320,7 +443,8 @@ class PcMeshStudioActivity : ComponentActivity() {
                 res.cacheHit -> "Smooth cache"
                 else -> "Full d${res.depth}"
             }
-            statsBadge = "$tag · $triK tris · $timeStr"
+            val akTag = if (res.antiKnot) "Anti-Knot" else "Raw"
+            statsBadge = "$tag · $akTag · $triK tris · $timeStr"
             ok = true
         }.onFailure { err ->
             errorText = err.message ?: "Remesh failed"
@@ -419,6 +543,9 @@ class PcMeshStudioActivity : ComponentActivity() {
     }
 
     private fun applyPreset(
+        useAntiKnot: Boolean,
+        mls: Int,
+        minHits: Int,
         depth: Int,
         spn: Float,
         pw: Float,
@@ -427,6 +554,13 @@ class PcMeshStudioActivity : ComponentActivity() {
         vfuse: Float,
         taubin: Int,
     ) {
+        antiKnot = useAntiKnot
+        mlsPasses = if (useAntiKnot) mls else 0
+        minVoxelHits = minHits
+        if (useAntiKnot) {
+            if (mls > 0) lastAntiKnotMls = mls
+            if (minHits >= 2) lastAntiKnotHits = minHits
+        }
         poissonDepth = depth
         samplesPerNode = spn
         pointWeight = pw
@@ -445,11 +579,11 @@ class PcMeshStudioActivity : ComponentActivity() {
                 .background(Color(0xFF0A0D14))
                 .statusBarsPadding(),
         ) {
-            // ── Top Viewport (~56% height) ──
+            // ── Top Viewport (full-screen in Local Mesh mode, ~55% in Live Studio mode) ──
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1.25f)
+                    .weight(if (localViewMode) 1.0f else 1.25f)
                     .background(Color(0xFF0B0E16)),
             ) {
                 AndroidView(
@@ -466,7 +600,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Top floating bar: Back, Title, Save PLY+STL
+                // Top floating bar: Back, Title, Export / Live Studio actions
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -479,7 +613,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                     ChipBtn("← Back", Color(0xFFCBD5E1)) { finish() }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Live Mesh Studio (PC)",
+                            text = if (localViewMode) localTitleArg.ifEmpty { "3D Mesh Viewer" } else "Live Mesh Studio (PC)",
                             color = Color.White,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
@@ -487,7 +621,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = sessionIdArg.ifEmpty { activeJobId },
+                            text = if (localViewMode) "Shaded Triangle Mesh" else sessionIdArg.ifEmpty { activeJobId },
                             color = Color(0xFF94A3B8),
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -497,18 +631,39 @@ class PcMeshStudioActivity : ComponentActivity() {
                     savedStlFile?.let { stl ->
                         ChipBtn("Share STL", Color(0xFF7DD3FC)) { shareFile(stl, "model/stl") }
                     }
-                    Button(
-                        onClick = { saveTunedMesh() },
-                        enabled = !connecting && !saving && activeJobId.isNotEmpty(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF10B981),
-                            contentColor = Color(0xFF042F2E),
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text(if (saving) "Saving…" else "Save PLY+STL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    if (localViewMode) {
+                        if (jobIdArg.isNotEmpty() || sessionIdArg.isNotEmpty() || sessionDirArg != null) {
+                            ChipBtn("🎛 Live PC", Color(0xFF042F2E), Color(0xFF34D399)) {
+                                switchToLivePcStudio()
+                            }
+                        }
+                        Button(
+                            onClick = { exportLocalPlyToStl() },
+                            enabled = !connecting && !saving && localPlyFileArg != null,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF38BDF8),
+                                contentColor = Color(0xFF082F49),
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text(if (saving) "Saving…" else "Save STL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = { saveTunedMesh() },
+                            enabled = !connecting && !saving && activeJobId.isNotEmpty(),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF10B981),
+                                contentColor = Color(0xFF042F2E),
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text(if (saving) "Saving…" else "Save PLY+STL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
@@ -572,189 +727,238 @@ class PcMeshStudioActivity : ComponentActivity() {
                 }
             }
 
-            // ── Bottom Live Control Deck (~44% height) ──
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1.0f)
-                    .background(Color(0xFF101520))
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val info = meshInfo
-                if (errorText != null && info == null && !connecting) {
-                    Button(
-                        onClick = { connectAndWarmCache() },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8), contentColor = Color(0xFF082F49)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Retry PC Connection", fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                // Row 1: Source selector + Fast Preview toggle
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (info?.hasObject == true) {
-                        val selObj = source == "object"
-                        ChipBtn(
-                            label = "Object (${info.objectPoints / 1000}K)",
-                            textColor = if (selObj) Color(0xFF052E16) else Color(0xFFCBD5E1),
-                            bgColor = if (selObj) Color(0xFF34D399) else Color(0xFF1E293B),
-                        ) {
-                            if (source != "object") {
-                                source = "object"
-                                hasFramedOnce.set(false)
-                                triggerLiveRemesh(forceImmediate = true)
-                            }
-                        }
-                    }
-                    if (info?.hasFull == true) {
-                        val selFull = source == "full"
-                        ChipBtn(
-                            label = "Full (${info.fullPoints / 1000}K)",
-                            textColor = if (selFull) Color(0xFF082F49) else Color(0xFFCBD5E1),
-                            bgColor = if (selFull) Color(0xFF38BDF8) else Color(0xFF1E293B),
-                        ) {
-                            if (source != "full") {
-                                source = "full"
-                                hasFramedOnce.set(false)
-                                triggerLiveRemesh(forceImmediate = true)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    ChipBtn(
-                        label = if (fastPreview) "⚡ Fast Preview ON" else "Exact Depth",
-                        textColor = if (fastPreview) Color(0xFFFDE68A) else Color(0xFF94A3B8),
-                        bgColor = if (fastPreview) Color(0x33F59E0B) else Color(0xFF1E293B),
-                    ) { fastPreview = !fastPreview }
-                }
-
-                // Row 2: One-tap Presets
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+            // ── Bottom Live Control Deck (~45% height, hidden in Local Mesh Viewer mode) ──
+            if (!localViewMode) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                        .weight(1.0f)
+                        .background(Color(0xFF101520))
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    ChipBtn("Crisp", Color(0xFF7DD3FC)) {
-                        applyPreset(depth = 10, spn = 1.4f, pw = 6.0f, trim = 0.55f, nsmooth = 1, vfuse = 0.30f, taubin = 0)
-                    }
-                    ChipBtn("Balanced", Color(0xFF6EE7B7)) {
-                        applyPreset(depth = 10, spn = 1.8f, pw = 4.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.35f, taubin = 2)
-                    }
-                    ChipBtn("Smooth", Color(0xFFC4B5FD)) {
-                        applyPreset(depth = 9, spn = 3.5f, pw = 2.5f, trim = 0.45f, nsmooth = 4, vfuse = 0.45f, taubin = 5)
-                    }
-                    ChipBtn("Watertight", Color(0xFFFDE68A)) {
-                        applyPreset(depth = 9, spn = 2.2f, pw = 4.0f, trim = 0.0f, nsmooth = 2, vfuse = 0.35f, taubin = 2)
-                    }
-                }
-
-                // Live Sliders
-                LiveSliderRow(
-                    label = "Mesh Smooth (Taubin · instant)",
-                    valueLabel = if (taubinIters == 0) "OFF" else "$taubinIters passes",
-                    value = taubinIters.toFloat(),
-                    range = 0f..12f,
-                    steps = 11,
-                    accent = Color(0xFF34D399),
-                    onChange = {
-                        val next = it.roundToInt()
-                        if (next != taubinIters) {
-                            taubinIters = next
-                            triggerLiveRemesh(forceImmediate = false)
+                    val info = meshInfo
+                    if (errorText != null && info == null && !connecting) {
+                        Button(
+                            onClick = { connectAndWarmCache() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF38BDF8), contentColor = Color(0xFF082F49)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Retry PC Connection", fontWeight = FontWeight.Bold)
                         }
-                    },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Detail (Octree Depth)",
-                    valueLabel = "Depth $poissonDepth",
-                    value = poissonDepth.toFloat(),
-                    range = 7f..11f,
-                    steps = 3,
-                    accent = Color(0xFF38BDF8),
-                    onChange = { poissonDepth = it.roundToInt() },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Poisson Smoothing (samples/node)",
-                    valueLabel = String.format(Locale.US, "%.1f", samplesPerNode),
-                    value = samplesPerNode,
-                    range = 1.0f..12.0f,
-                    steps = 21,
-                    accent = Color(0xFFA78BFA),
-                    onChange = { samplesPerNode = (it * 2f).roundToInt() / 2f },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Normal Smoothing",
-                    valueLabel = "$normalSmoothPasses passes",
-                    value = normalSmoothPasses.toFloat(),
-                    range = 0f..6f,
-                    steps = 5,
-                    accent = Color(0xFF60A5FA),
-                    onChange = { normalSmoothPasses = it.roundToInt() },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Surface Lock (point weight)",
-                    valueLabel = String.format(Locale.US, "%.1f", pointWeight),
-                    value = pointWeight,
-                    range = 0.5f..10.0f,
-                    steps = 18,
-                    accent = Color(0xFF38BDF8),
-                    onChange = { pointWeight = (it * 2f).roundToInt() / 2f },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Trim / Close Holes",
-                    valueLabel = if (trimLevel <= 0.01f) "Watertight" else String.format(Locale.US, "%.2f", trimLevel),
-                    value = trimLevel,
-                    range = 0.0f..0.90f,
-                    steps = 17,
-                    accent = Color(0xFFFBBF24),
-                    onChange = { trimLevel = (it * 20f).roundToInt() / 20f },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
-                LiveSliderRow(
-                    label = "Voxel Fuse",
-                    valueLabel = if (voxelFuseMm <= 0.02f) "Raw (0 mm)" else String.format(Locale.US, "%.2f mm", voxelFuseMm),
-                    value = voxelFuseMm,
-                    range = 0.0f..1.0f,
-                    steps = 19,
-                    accent = Color(0xFF94A3B8),
-                    onChange = { voxelFuseMm = (it * 20f).roundToInt() / 20f },
-                    onFinished = { triggerLiveRemesh(forceImmediate = false) },
-                )
+                    }
 
-                if (info?.isFusion == true) {
+                    // Row 1: Source selector + Live Anti-Knot switch + Fast Preview toggle
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                     ) {
-                        Text(
-                            text = "Photo Vertex Colors (Fusion)",
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 12.5.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = colorizePhotos,
-                            onCheckedChange = {
-                                colorizePhotos = it
-                                triggerLiveRemesh(forceImmediate = true)
-                            },
-                        )
+                        if (info?.hasObject == true) {
+                            val selObj = source == "object"
+                            ChipBtn(
+                                label = "Object (${info.objectPoints / 1000}K)",
+                                textColor = if (selObj) Color(0xFF052E16) else Color(0xFFCBD5E1),
+                                bgColor = if (selObj) Color(0xFF34D399) else Color(0xFF1E293B),
+                            ) {
+                                if (source != "object") {
+                                    source = "object"
+                                    poissonDepth = defaultDepthForSource("object")
+                                    hasFramedOnce.set(false)
+                                    triggerLiveRemesh(forceImmediate = true)
+                                }
+                            }
+                        }
+                        if (info?.hasFull == true) {
+                            val selFull = source == "full"
+                            ChipBtn(
+                                label = "Full (${info.fullPoints / 1000}K)",
+                                textColor = if (selFull) Color(0xFF082F49) else Color(0xFFCBD5E1),
+                                bgColor = if (selFull) Color(0xFF38BDF8) else Color(0xFF1E293B),
+                            ) {
+                                if (source != "full") {
+                                    source = "full"
+                                    poissonDepth = defaultDepthForSource("full")
+                                    hasFramedOnce.set(false)
+                                    triggerLiveRemesh(forceImmediate = true)
+                                }
+                            }
+                        }
+                        ChipBtn(
+                            label = if (antiKnot) "🛡 Anti-Knot ON" else "Anti-Knot OFF",
+                            textColor = if (antiKnot) Color(0xFF042F2E) else Color(0xFFFCA5A5),
+                            bgColor = if (antiKnot) Color(0xFF34D399) else Color(0x33F43F5E),
+                        ) { toggleAntiKnot(!antiKnot) }
+                        ChipBtn(
+                            label = if (fastPreview) "⚡ Fast" else "Exact",
+                            textColor = if (fastPreview) Color(0xFFFDE68A) else Color(0xFF94A3B8),
+                            bgColor = if (fastPreview) Color(0x33F59E0B) else Color(0xFF1E293B),
+                        ) { fastPreview = !fastPreview }
                     }
+
+                    // Row 2: One-tap Presets (span-aware depth for Object vs Full)
+                    val baseD = defaultDepthForSource(source)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        ChipBtn("Clean (Anti-Knot)", Color(0xFF6EE7B7)) {
+                            applyPreset(useAntiKnot = true, mls = 2, minHits = 2, depth = baseD, spn = 2.5f, pw = 4.5f, trim = 0.55f, nsmooth = 3, vfuse = 0.55f, taubin = 2)
+                        }
+                        ChipBtn("Fine Detail", Color(0xFF7DD3FC)) {
+                            applyPreset(useAntiKnot = true, mls = 1, minHits = 2, depth = baseD, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.45f, taubin = 0)
+                        }
+                        ChipBtn("Ultra Smooth", Color(0xFFC4B5FD)) {
+                            applyPreset(useAntiKnot = true, mls = 3, minHits = 2, depth = (baseD - 1).coerceAtLeast(7), spn = 3.0f, pw = 3.5f, trim = 0.50f, nsmooth = 3, vfuse = 0.70f, taubin = 4)
+                        }
+                        ChipBtn("Watertight", Color(0xFFFDE68A)) {
+                            applyPreset(useAntiKnot = true, mls = 2, minHits = 2, depth = (baseD - 1).coerceAtLeast(7), spn = 2.2f, pw = 4.0f, trim = 0.0f, nsmooth = 2, vfuse = 0.55f, taubin = 2)
+                        }
+                        ChipBtn("Raw (Off)", Color(0xFFFCA5A5)) {
+                            applyPreset(useAntiKnot = false, mls = 0, minHits = 1, depth = baseD, spn = 1.8f, pw = 4.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.35f, taubin = 0)
+                        }
+                    }
+
+                    // Live Sliders
+                    LiveSliderRow(
+                        label = "Wall Denoise (Anti-Knot MLS)",
+                        valueLabel = if (!antiKnot || mlsPasses == 0) "OFF" else "$mlsPasses passes",
+                        value = (if (antiKnot) mlsPasses else 0).toFloat(),
+                        range = 0f..3f,
+                        steps = 2,
+                        accent = Color(0xFF10B981),
+                        onChange = {
+                            val next = it.roundToInt()
+                            mlsPasses = next
+                            antiKnot = next > 0
+                            if (next > 0) lastAntiKnotMls = next
+                        },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Noise Filter (Min Voxel Hits)",
+                        valueLabel = if (minVoxelHits == 1) "1 hit (raw)" else "$minVoxelHits hits",
+                        value = minVoxelHits.toFloat(),
+                        range = 1f..4f,
+                        steps = 2,
+                        accent = Color(0xFF2DD4BF),
+                        onChange = {
+                            val next = it.roundToInt()
+                            minVoxelHits = next
+                            if (next >= 2) lastAntiKnotHits = next
+                        },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Mesh Smooth (Taubin · instant)",
+                        valueLabel = if (taubinIters == 0) "OFF" else "$taubinIters passes",
+                        value = taubinIters.toFloat(),
+                        range = 0f..12f,
+                        steps = 11,
+                        accent = Color(0xFF34D399),
+                        onChange = {
+                            val next = it.roundToInt()
+                            if (next != taubinIters) {
+                                taubinIters = next
+                                triggerLiveRemesh(forceImmediate = false)
+                            }
+                        },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    val cellMm = estimatedCellMm(poissonDepth)
+                    val depthLabel = if (cellMm > 0f) {
+                        String.format(Locale.US, "Depth %d (%.2f mm)", poissonDepth, cellMm)
+                    } else {
+                        "Depth $poissonDepth"
+                    }
+                    LiveSliderRow(
+                        label = "Detail (Octree Depth)",
+                        valueLabel = depthLabel,
+                        value = poissonDepth.toFloat(),
+                        range = 7f..11f,
+                        steps = 3,
+                        accent = Color(0xFF38BDF8),
+                        onChange = { poissonDepth = it.roundToInt() },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Poisson Smoothing (samples/node)",
+                        valueLabel = String.format(Locale.US, "%.1f", samplesPerNode),
+                        value = samplesPerNode,
+                        range = 1.0f..12.0f,
+                        steps = 21,
+                        accent = Color(0xFFA78BFA),
+                        onChange = { samplesPerNode = (it * 2f).roundToInt() / 2f },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Normal Smoothing",
+                        valueLabel = "$normalSmoothPasses passes",
+                        value = normalSmoothPasses.toFloat(),
+                        range = 0f..6f,
+                        steps = 5,
+                        accent = Color(0xFF60A5FA),
+                        onChange = { normalSmoothPasses = it.roundToInt() },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Surface Lock (point weight)",
+                        valueLabel = String.format(Locale.US, "%.1f", pointWeight),
+                        value = pointWeight,
+                        range = 0.5f..10.0f,
+                        steps = 18,
+                        accent = Color(0xFF38BDF8),
+                        onChange = { pointWeight = (it * 2f).roundToInt() / 2f },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Trim / Close Holes",
+                        valueLabel = if (trimLevel <= 0.01f) "Watertight" else String.format(Locale.US, "%.2f", trimLevel),
+                        value = trimLevel,
+                        range = 0.0f..0.90f,
+                        steps = 17,
+                        accent = Color(0xFFFBBF24),
+                        onChange = { trimLevel = (it * 20f).roundToInt() / 20f },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    LiveSliderRow(
+                        label = "Voxel Fuse",
+                        valueLabel = if (voxelFuseMm <= 0.02f) "Raw (0 mm)" else String.format(Locale.US, "%.2f mm", voxelFuseMm),
+                        value = voxelFuseMm,
+                        range = 0.0f..1.0f,
+                        steps = 19,
+                        accent = Color(0xFF94A3B8),
+                        onChange = { voxelFuseMm = (it * 20f).roundToInt() / 20f },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+
+                    if (info?.isFusion == true) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Photo Vertex Colors (Fusion)",
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = colorizePhotos,
+                                onCheckedChange = {
+                                    colorizePhotos = it
+                                    triggerLiveRemesh(forceImmediate = true)
+                                },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
                 }
-                Spacer(Modifier.height(12.dp))
             }
         }
     }
@@ -827,5 +1031,7 @@ class PcMeshStudioActivity : ComponentActivity() {
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_BASE_URL = "pc_base_url"
         const val EXTRA_SESSION_DIR = "session_dir"
+        const val EXTRA_LOCAL_PLY_PATH = "local_ply_path"
+        const val EXTRA_LOCAL_TITLE = "local_title"
     }
 }

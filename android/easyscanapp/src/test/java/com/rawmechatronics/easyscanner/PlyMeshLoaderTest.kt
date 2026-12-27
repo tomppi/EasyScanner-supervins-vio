@@ -93,4 +93,33 @@ class PlyMeshLoaderTest {
         assertEquals(0f, mesh.normals[1], 1e-4f)
         assertEquals(1f, mesh.normals[2], 1e-4f)
     }
+
+    @Test
+    fun detectsTriangleMeshPlyVsPointCloudPlyFromHeaderOnly() {
+        val meshFile = java.nio.file.Files.createTempFile("es_mesh_hdr", ".ply").toFile()
+        val cloudFile = java.nio.file.Files.createTempFile("es_cloud_hdr", ".ply").toFile()
+        try {
+            meshFile.writeBytes(
+                (
+                    "ply\nformat binary_little_endian 1.0\n" +
+                        "element vertex 100\nproperty float x\nproperty float y\nproperty float z\n" +
+                        "element face 180\nproperty list uchar int vertex_indices\nend_header\n" +
+                        "0123456789abcdef"
+                    ).toByteArray(Charsets.US_ASCII),
+            )
+            cloudFile.writeBytes(
+                (
+                    "ply\nformat binary_little_endian 1.0\n" +
+                        "element vertex 50000\nproperty float x\nproperty float y\nproperty float z\n" +
+                        "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n" +
+                        "0123456789abcdef"
+                    ).toByteArray(Charsets.US_ASCII),
+            )
+            assertTrue(PlyMeshLoader.isTriangleMeshPly(meshFile))
+            org.junit.Assert.assertFalse(PlyMeshLoader.isTriangleMeshPly(cloudFile))
+        } finally {
+            meshFile.delete()
+            cloudFile.delete()
+        }
+    }
 }

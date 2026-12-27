@@ -299,6 +299,21 @@ class SplatLibraryActivity : ComponentActivity() {
             if (c.moveToFirst()) c.getString(0) else null
         } ?: uri.lastPathSegment
 
+    private fun openLocalMeshPly(entry: SplatLibrary.Entry) {
+        val pcSess = resolvePcSessionForEntry(entry)
+        val saved = pcSess?.second?.let { com.rawmechatronics.easyscanner.PcOffloadClient.readSavedJobRef(it) }
+        val baseUrl = saved?.second?.takeIf { it.isNotBlank() } ?: com.rawmechatronics.easyscanner.AppSettings.load(this).pcWorkerUrl
+        val intent = Intent(this, PcMeshStudioActivity::class.java).apply {
+            putExtra(PcMeshStudioActivity.EXTRA_LOCAL_PLY_PATH, entry.file.absolutePath)
+            putExtra(PcMeshStudioActivity.EXTRA_LOCAL_TITLE, entry.displayName)
+            saved?.first?.let { putExtra(PcMeshStudioActivity.EXTRA_JOB_ID, it) }
+            pcSess?.first?.let { putExtra(PcMeshStudioActivity.EXTRA_SESSION_ID, it) }
+            pcSess?.second?.let { putExtra(PcMeshStudioActivity.EXTRA_SESSION_DIR, it.absolutePath) }
+            putExtra(PcMeshStudioActivity.EXTRA_BASE_URL, baseUrl)
+        }
+        startActivity(intent)
+    }
+
     private fun openAholo(entry: SplatLibrary.Entry, startCrop: Boolean = false) {
         startActivity(
             Intent(this, SplatViewerActivity::class.java)
@@ -1163,6 +1178,9 @@ class SplatLibraryActivity : ComponentActivity() {
         val sizeMb = String.format(Locale.US, "%.1f MB", entry.file.length() / (1024.0 * 1024.0))
         val timeText = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(entry.modifiedMs))
         val backingSession = remember(entry.file.absolutePath) { backingLaserSessionFor(entry) }
+        val isTriangleMesh = remember(entry.file.absolutePath, entry.modifiedMs) {
+            com.rawmechatronics.easyscanner.PlyMeshLoader.isTriangleMeshPly(entry.file)
+        }
         val canMakeStl = remember(entry.file.absolutePath) { PointCloudToMeshConverter.canConvert(entry.file) }
         val isCleaningThis = backingSession != null && cleaningSessionId == backingSession.name
         var drawerOpen by remember(entry.file.absolutePath) { mutableStateOf(false) }
@@ -1175,6 +1193,10 @@ class SplatLibraryActivity : ComponentActivity() {
         val badgeBg: ComposeColor
         val badgeFg: ComposeColor
         when {
+            isTriangleMesh -> {
+                thumbTag = "MESH"; thumbTop = ComposeColor(0xFF065F46); thumbBorder = ComposeColor(0x6634D399)
+                badgeBg = ComposeColor(0x2A10B981); badgeFg = ComposeColor(0xFF6EE7B7)
+            }
             isLaser -> {
                 thumbTag = "LASER"; thumbTop = ComposeColor(0xFF064E3B); thumbBorder = ComposeColor(0x5534D399)
                 badgeBg = ComposeColor(0x2610B981); badgeFg = ComposeColor(0xFF6EE7B7)
@@ -1257,18 +1279,25 @@ class SplatLibraryActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Button(
-                        onClick = { openAholo(entry, startCrop = false) },
+                        onClick = {
+                            if (isTriangleMesh) openLocalMeshPly(entry) else openAholo(entry, startCrop = false)
+                        },
                         shape = RoundedCornerShape(11.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ComposeColor(0xFF6366F1),
-                            contentColor = ComposeColor.White,
+                            containerColor = if (isTriangleMesh) ComposeColor(0xFF10B981) else ComposeColor(0xFF6366F1),
+                            contentColor = if (isTriangleMesh) ComposeColor(0xFF042F2E) else ComposeColor.White,
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier
                             .weight(1f)
                             .height(38.dp),
                     ) {
-                        Text("View 3D", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            text = if (isTriangleMesh) "View Mesh" else "View 3D",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
                     }
                     Surface(
                         color = ComposeColor(0x16FFFFFF),
@@ -1340,6 +1369,12 @@ class SplatLibraryActivity : ComponentActivity() {
                             ) {
                                 drawerOpen = false
                                 if (cleaningSessionId == null) runReflectionClean(backingSession)
+                            }
+                        }
+                        if (isTriangleMesh) {
+                            actions += Triple("👁 Points (PocketSplat)", false) {
+                                drawerOpen = false
+                                openAholo(entry, startCrop = false)
                             }
                         }
                         if (ext in setOf("ply", "splat")) {

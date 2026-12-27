@@ -1,5 +1,7 @@
 package com.rawmechatronics.easyscanner
 
+import java.io.File
+import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
@@ -34,6 +36,43 @@ object PlyMeshLoader {
         "short", "int16", "ushort", "uint16" -> 2
         "uchar", "uint8", "char", "int8" -> 1
         else -> 0
+    }
+
+    /**
+     * Fast header-only check (~4 KB read): returns `true` iff [file] is a binary little-endian
+     * `.ply` containing a non-empty triangle/polygon face list (`element face N` with `N > 0`).
+     */
+    fun isTriangleMeshPly(file: File): Boolean {
+        if (!file.isFile || file.length() < 64L || !file.name.endsWith(".ply", ignoreCase = true)) {
+            return false
+        }
+        return runCatching {
+            val buf = ByteArray(4096)
+            val n = FileInputStream(file).use { it.read(buf) }
+            if (n < 32) return@runCatching false
+            var pos = 0
+            var isBinaryLe = false
+            var nVerts = 0
+            var nFaces = 0
+            var headerEnded = false
+            while (pos < n) {
+                var nl = pos
+                while (nl < n && buf[nl] != '\n'.code.toByte()) nl++
+                val lineEnd = if (nl > pos && buf[nl - 1] == '\r'.code.toByte()) nl - 1 else nl
+                val line = String(buf, pos, lineEnd - pos, Charsets.US_ASCII).trim()
+                pos = nl + 1
+                if (line == "end_header") {
+                    headerEnded = true
+                    break
+                }
+                when {
+                    line.startsWith("format ") -> isBinaryLe = line.contains("binary_little_endian")
+                    line.startsWith("element vertex ") -> nVerts = line.split(' ').filter { it.isNotEmpty() }.getOrNull(2)?.toIntOrNull() ?: 0
+                    line.startsWith("element face ") -> nFaces = line.split(' ').filter { it.isNotEmpty() }.getOrNull(2)?.toIntOrNull() ?: 0
+                }
+            }
+            headerEnded && isBinaryLe && nVerts >= 3 && nFaces > 0
+        }.getOrDefault(false)
     }
 
     /**

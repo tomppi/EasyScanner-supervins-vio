@@ -209,4 +209,19 @@ class PcOffloadClientTest {
         assertEquals("object_ply", selected[2].kind)
         assertEquals("object_mesh_ply", selected[3].kind)
     }
+
+    @Test
+    fun remeshParamsSerializesAntiKnotOnAndOffCleanly() {
+        val on = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 2, minVoxelHits = 2, voxelFuseMm = 0.55f).toJson()
+        assertTrue(on.getBoolean("anti_knot"))
+        assertEquals(2, on.getInt("mls_passes"))
+        assertEquals(1.5, on.getDouble("sor_sigma"), 1e-6)
+        assertEquals(2, on.getInt("min_voxel_hits"))
+
+        val off = PcOffloadClient.RemeshParams(antiKnot = false, mlsPasses = 2, minVoxelHits = 1, voxelFuseMm = 0.35f).toJson()
+        assertFalse(off.getBoolean("anti_knot"))
+        assertEquals(0, off.getInt("mls_passes"))
+        assertEquals(0.0, off.getDouble("sor_sigma"), 1e-6)
+        assertEquals(1, off.getInt("min_voxel_hits"))
+    }
 }

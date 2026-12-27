@@ -22,6 +22,8 @@ import numpy as np
 from models import CudaOfflineBaModels
 from splat_trainer import HAS_GSPLAT, train_gaussian_splat_cuda
 from trajectory import (
+    clean_cloud_anti_knot,
+    compute_f32_cloud_span_mm,
     export_laser_ply,
     export_poisson_mesh_ply,
     isolate_object_only_points,
@@ -616,17 +618,60 @@ def run_reconstruction_job(
         ):
             check_cancel()
             out_mesh_ply = output_dir / "laser-mesh.ply"
-            emit("poisson_mesh", 94, "Building Screened Poisson surface mesh (laser-mesh.ply)...")
-            mesh_stats = export_poisson_mesh_ply(
-                core=core,
-                world_xyz_f32_path=cache_full_xyz,
-                world_cam_f32_path=cache_full_cam,
-                point_count=int(ply_stats["points"]),
-                out_mesh_ply_path=out_mesh_ply,
-                session_dir=session_dir,
-                colorize_fusion_photos=is_fusion,
-                num_threads=p2pl_threads,
-            )
+            emit("poisson_mesh", 94, "Building knot-free Screened Poisson surface mesh (laser-mesh.ply)...")
+            clean_full_xyz = mesh_cache_dir / "_tmp_clean_full_xyz.f32"
+            clean_full_cam = mesh_cache_dir / "_tmp_clean_full_cam.f32"
+            try:
+                ak_full = clean_cloud_anti_knot(
+                    world_xyz_f32_path=cache_full_xyz,
+                    world_cam_f32_path=cache_full_cam,
+                    point_count=int(ply_stats["points"]),
+                    out_xyz_f32_path=clean_full_xyz,
+                    out_cam_f32_path=clean_full_cam,
+                    voxel_fuse_mm=0.55,
+                    min_voxel_hits=2,
+                    sor_k=16,
+                    sor_sigma=1.5,
+                    mls_passes=2,
+                    mls_radius_mm=3.5,
+                    num_threads=p2pl_threads,
+                )
+                mesh_stats = export_poisson_mesh_ply(
+                    core=core,
+                    world_xyz_f32_path=clean_full_xyz,
+                    world_cam_f32_path=clean_full_cam,
+                    point_count=int(ak_full["output_points"]),
+                    out_mesh_ply_path=out_mesh_ply,
+                    session_dir=session_dir,
+                    colorize_fusion_photos=is_fusion,
+                    voxel_fuse_mm=0.0,
+                    min_voxel_hits=1,
+                    poisson_depth=10,
+                    samples_per_node=2.2,
+                    point_weight=4.5,
+                    trim_level=0.55,
+                    normal_smooth_passes=3,
+                    num_threads=p2pl_threads,
+                )
+                if mesh_stats is not None:
+                    taubin_smooth_mesh_ply(out_mesh_ply, out_mesh_ply, iterations=2)
+                    mesh_stats["anti_knot"] = ak_full
+                    mesh_stats["taubin_iters"] = 2
+                    mesh_stats["size_bytes"] = out_mesh_ply.stat().st_size
+            except Exception:
+                mesh_stats = export_poisson_mesh_ply(
+                    core=core,
+                    world_xyz_f32_path=cache_full_xyz,
+                    world_cam_f32_path=cache_full_cam,
+                    point_count=int(ply_stats["points"]),
+                    out_mesh_ply_path=out_mesh_ply,
+                    session_dir=session_dir,
+                    colorize_fusion_photos=is_fusion,
+                    num_threads=p2pl_threads,
+                )
+            finally:
+                clean_full_xyz.unlink(missing_ok=True)
+                clean_full_cam.unlink(missing_ok=True)
             if mesh_stats is not None:
                 metrics["poisson_mesh"] = mesh_stats
                 register_artifact(out_mesh_ply, "mesh_ply")
@@ -674,18 +719,61 @@ def run_reconstruction_job(
                         obj_cached_pts = int(len(obj_xyz))
                         if want_poisson_mesh:
                             check_cancel()
-                            emit("object_mesh", 98, "Building clean table-free mesh (object-mesh.ply)...")
+                            emit("object_mesh", 98, "Building clean knot-free mesh (object-mesh.ply)...")
                             out_obj_mesh = output_dir / "object-mesh.ply"
-                            obj_mesh_stats = export_poisson_mesh_ply(
-                                core=core,
-                                world_xyz_f32_path=cache_obj_xyz,
-                                world_cam_f32_path=cache_obj_cam,
-                                point_count=obj_cached_pts,
-                                out_mesh_ply_path=out_obj_mesh,
-                                session_dir=session_dir,
-                                colorize_fusion_photos=is_fusion,
-                                num_threads=p2pl_threads,
-                            )
+                            clean_obj_xyz = mesh_cache_dir / "_tmp_clean_obj_xyz.f32"
+                            clean_obj_cam = mesh_cache_dir / "_tmp_clean_obj_cam.f32"
+                            try:
+                                ak_obj = clean_cloud_anti_knot(
+                                    world_xyz_f32_path=cache_obj_xyz,
+                                    world_cam_f32_path=cache_obj_cam,
+                                    point_count=obj_cached_pts,
+                                    out_xyz_f32_path=clean_obj_xyz,
+                                    out_cam_f32_path=clean_obj_cam,
+                                    voxel_fuse_mm=0.55,
+                                    min_voxel_hits=2,
+                                    sor_k=16,
+                                    sor_sigma=1.5,
+                                    mls_passes=2,
+                                    mls_radius_mm=3.5,
+                                    num_threads=p2pl_threads,
+                                )
+                                obj_mesh_stats = export_poisson_mesh_ply(
+                                    core=core,
+                                    world_xyz_f32_path=clean_obj_xyz,
+                                    world_cam_f32_path=clean_obj_cam,
+                                    point_count=int(ak_obj["output_points"]),
+                                    out_mesh_ply_path=out_obj_mesh,
+                                    session_dir=session_dir,
+                                    colorize_fusion_photos=is_fusion,
+                                    voxel_fuse_mm=0.0,
+                                    min_voxel_hits=1,
+                                    poisson_depth=9,
+                                    samples_per_node=2.5,
+                                    point_weight=4.5,
+                                    trim_level=0.55,
+                                    normal_smooth_passes=3,
+                                    num_threads=p2pl_threads,
+                                )
+                                if obj_mesh_stats is not None:
+                                    taubin_smooth_mesh_ply(out_obj_mesh, out_obj_mesh, iterations=2)
+                                    obj_mesh_stats["anti_knot"] = ak_obj
+                                    obj_mesh_stats["taubin_iters"] = 2
+                                    obj_mesh_stats["size_bytes"] = out_obj_mesh.stat().st_size
+                            except Exception:
+                                obj_mesh_stats = export_poisson_mesh_ply(
+                                    core=core,
+                                    world_xyz_f32_path=cache_obj_xyz,
+                                    world_cam_f32_path=cache_obj_cam,
+                                    point_count=obj_cached_pts,
+                                    out_mesh_ply_path=out_obj_mesh,
+                                    session_dir=session_dir,
+                                    colorize_fusion_photos=is_fusion,
+                                    num_threads=p2pl_threads,
+                                )
+                            finally:
+                                clean_obj_xyz.unlink(missing_ok=True)
+                                clean_obj_cam.unlink(missing_ok=True)
                             if obj_mesh_stats is not None:
                                 metrics["object_poisson_mesh"] = obj_mesh_stats
                                 register_artifact(out_obj_mesh, "object_mesh_ply")
@@ -698,8 +786,10 @@ def run_reconstruction_job(
                 (mesh_cache_dir / "meta.json").write_text(json.dumps({
                     "has_full": full_cached_pts >= 200,
                     "full_points": full_cached_pts,
+                    "full_span_mm": compute_f32_cloud_span_mm(cache_full_xyz) if full_cached_pts >= 200 else 0.0,
                     "has_object": obj_cached_pts >= 200,
                     "object_points": obj_cached_pts,
+                    "object_span_mm": compute_f32_cloud_span_mm(cache_obj_xyz) if obj_cached_pts >= 200 else 0.0,
                     "default_source": "object" if obj_cached_pts >= 200 else "full",
                     "is_fusion": is_fusion,
                 }, indent=2))
@@ -841,6 +931,15 @@ def ensure_job_mesh_cache(job_dir: Path, core: NativeCore) -> Dict:
         try:
             meta = json.loads(meta_path.read_text())
             if meta.get("has_full") or meta.get("has_object"):
+                dirty = False
+                if meta.get("has_full") and not meta.get("full_span_mm"):
+                    meta["full_span_mm"] = compute_f32_cloud_span_mm(full_xyz)
+                    dirty = True
+                if meta.get("has_object") and not meta.get("object_span_mm"):
+                    meta["object_span_mm"] = compute_f32_cloud_span_mm(obj_xyz)
+                    dirty = True
+                if dirty:
+                    meta_path.write_text(json.dumps(meta, indent=2))
                 return meta
         except Exception:
             pass
@@ -940,8 +1039,10 @@ def ensure_job_mesh_cache(job_dir: Path, core: NativeCore) -> Dict:
     meta = {
         "has_full": full_pts >= 200,
         "full_points": full_pts,
+        "full_span_mm": compute_f32_cloud_span_mm(full_xyz) if full_pts >= 200 else 0.0,
         "has_object": obj_pts >= 200,
         "object_points": obj_pts,
+        "object_span_mm": compute_f32_cloud_span_mm(obj_xyz) if obj_pts >= 200 else 0.0,
         "default_source": "object" if obj_pts >= 200 else "full",
         "is_fusion": is_fusion,
     }
@@ -955,9 +1056,13 @@ def remesh_job_live(
     params: Dict,
 ) -> tuple[Path, Dict]:
     """
-    Runs interactive Screened Poisson remeshing + optional volume-preserving Taubin smoothing
-    directly from `job_dir/mesh_cache` (two-level cache so changing only `taubin_iters` takes
-    < 0.25 s without re-solving Poisson!). Returns `(ply_path, meta_dict)`.
+    Runs interactive Screened Poisson remeshing with optional live Anti-Knot cleaning
+    (multi-hit voxel filter + MAD SOR + planarity-gated MLS pull-to-middle) and
+    volume-preserving Taubin smoothing directly from `job_dir/mesh_cache`.
+    Uses a 3-level cache (cleaned cloud -> Poisson mesh -> Taubin output) so:
+      - Changing only `taubin_iters` takes < 0.25 s
+      - Changing only Poisson params reuses the Anti-Knot cleaned cloud (0 ms clean overhead)
+      - Toggling `anti_knot` ON/OFF streams live in ~1-3 s while keeping camera orbit locked.
     """
     if not core.has_poisson_mesh:
         raise RuntimeError("Native core lacks pc_build_poisson_mesh")
@@ -973,28 +1078,38 @@ def remesh_job_live(
         xyz_p = cache_dir / "object_xyz.f32"
         cam_p = cache_dir / "object_cam.f32"
         n_pts = int(info["object_points"])
+        span_mm = float(info.get("object_span_mm") or 0.0)
     elif info.get("has_full"):
         src = "full"
         xyz_p = cache_dir / "full_xyz.f32"
         cam_p = cache_dir / "full_cam.f32"
         n_pts = int(info["full_points"])
+        span_mm = float(info.get("full_span_mm") or 0.0)
     else:
         raise RuntimeError("No cached point cloud available for live remeshing")
 
-    depth = int(max(6, min(11, int(params.get("poisson_depth", 9)))))
-    spn = float(max(1.0, min(25.0, float(params.get("samples_per_node", 1.8)))))
+    anti_knot = bool(params.get("anti_knot", True))
+    default_depth = 9 if src == "object" else 10
+    depth = int(max(6, min(11, int(params.get("poisson_depth", default_depth)))))
+    spn = float(max(1.0, min(25.0, float(params.get("samples_per_node", 2.5 if anti_knot else 1.8)))))
     pw = float(max(0.0, min(16.0, float(params.get("point_weight", 4.5)))))
     trim = float(max(0.0, min(0.95, float(params.get("trim_level", 0.55)))))
-    nsmooth = int(max(0, min(6, int(params.get("normal_smooth_passes", 2)))))
-    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.35)))))
-    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 1)))))
-    taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 0)))))
+    nsmooth = int(max(0, min(6, int(params.get("normal_smooth_passes", 3 if anti_knot else 2)))))
+    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.55 if anti_knot else 0.35)))))
+    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 2 if anti_knot else 1)))))
+    mls_passes = int(max(0, min(4, int(params.get("mls_passes", 2 if anti_knot else 0))))) if anti_knot else 0
+    sor_sigma = float(max(0.0, min(5.0, float(params.get("sor_sigma", 1.5 if anti_knot else 0.0))))) if anti_knot else 0.0
+    taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 2 if anti_knot else 0)))))
     colorize = bool(params.get("colorize", False)) and bool(info.get("is_fusion", False))
+
+    use_ak_stage = anti_knot and (mls_passes > 0 or sor_sigma > 0.0)
+    threads = min(12, max(4, os.cpu_count() or 6))
 
     poisson_key = json.dumps({
         "src": src, "depth": depth, "spn": round(spn, 2), "pw": round(pw, 2),
         "trim": round(trim, 3), "nsmooth": nsmooth, "vfuse": round(vfuse, 3),
-        "min_hits": min_hits, "colorize": colorize,
+        "min_hits": min_hits, "anti_knot": use_ak_stage, "mls": mls_passes,
+        "sor": round(sor_sigma, 2), "colorize": colorize,
     }, sort_keys=True)
 
     last_key_p = cache_dir / "_live_poisson_key.txt"
@@ -1003,6 +1118,8 @@ def remesh_job_live(
     out_live_ply = cache_dir / "_live_out.ply"
 
     cache_hit = False
+    clean_ms = 0.0
+    clean_cache_hit = False
     meta: Dict = {}
     if last_key_p.is_file() and last_raw_ply.is_file() and last_raw_meta_p.is_file():
         try:
@@ -1013,17 +1130,70 @@ def remesh_job_live(
             cache_hit = False
 
     if not cache_hit:
-        threads = min(12, max(4, os.cpu_count() or 6))
+        solve_xyz_p = xyz_p
+        solve_cam_p = cam_p
+        solve_n_pts = n_pts
+        solve_vfuse = vfuse
+        solve_min_hits = min_hits
+
+        # Level 1 cache: Anti-Knot cleaned cloud (`SOR + planarity-gated MLS`).
+        if use_ak_stage:
+            clean_key = json.dumps({
+                "src": src, "vfuse": round(vfuse, 3), "min_hits": min_hits,
+                "mls": mls_passes, "sor": round(sor_sigma, 2),
+            }, sort_keys=True)
+            c_key_p = cache_dir / "_live_clean_key.txt"
+            c_xyz_p = cache_dir / "_live_clean_xyz.f32"
+            c_cam_p = cache_dir / "_live_clean_cam.f32"
+            c_meta_p = cache_dir / "_live_clean_meta.json"
+            if c_key_p.is_file() and c_xyz_p.is_file() and c_cam_p.is_file() and c_meta_p.is_file():
+                try:
+                    if c_key_p.read_text().strip() == clean_key:
+                        cmeta = json.loads(c_meta_p.read_text())
+                        if int(cmeta.get("output_points", 0)) >= 64:
+                            solve_xyz_p = c_xyz_p
+                            solve_cam_p = c_cam_p
+                            solve_n_pts = int(cmeta["output_points"])
+                            solve_vfuse = 0.0
+                            solve_min_hits = 1
+                            clean_cache_hit = True
+                except Exception:
+                    clean_cache_hit = False
+
+            if not clean_cache_hit:
+                cmeta = clean_cloud_anti_knot(
+                    world_xyz_f32_path=xyz_p,
+                    world_cam_f32_path=cam_p,
+                    point_count=n_pts,
+                    out_xyz_f32_path=c_xyz_p,
+                    out_cam_f32_path=c_cam_p,
+                    voxel_fuse_mm=vfuse,
+                    min_voxel_hits=min_hits,
+                    sor_k=16,
+                    sor_sigma=sor_sigma,
+                    mls_passes=mls_passes,
+                    mls_radius_mm=3.5,
+                    num_threads=threads,
+                )
+                clean_ms = float(cmeta.get("clean_ms", 0.0))
+                solve_xyz_p = c_xyz_p
+                solve_cam_p = c_cam_p
+                solve_n_pts = int(cmeta["output_points"])
+                solve_vfuse = 0.0
+                solve_min_hits = 1
+                c_key_p.write_text(clean_key)
+                c_meta_p.write_text(json.dumps(cmeta))
+
         mstats = export_poisson_mesh_ply(
             core=core,
-            world_xyz_f32_path=xyz_p,
-            world_cam_f32_path=cam_p,
-            point_count=n_pts,
+            world_xyz_f32_path=solve_xyz_p,
+            world_cam_f32_path=solve_cam_p,
+            point_count=solve_n_pts,
             out_mesh_ply_path=last_raw_ply,
             session_dir=sess_dir if colorize else None,
             colorize_fusion_photos=colorize,
-            voxel_fuse_mm=vfuse,
-            min_voxel_hits=min_hits,
+            voxel_fuse_mm=solve_vfuse,
+            min_voxel_hits=solve_min_hits,
             poisson_depth=depth,
             samples_per_node=spn,
             point_weight=pw,
@@ -1032,7 +1202,7 @@ def remesh_job_live(
             num_threads=threads,
         )
         if mstats is None or not last_raw_ply.is_file():
-            raise RuntimeError("Poisson remesh failed (try lower trim or higher point count)")
+            raise RuntimeError("Poisson remesh failed (try lower trim or lower min hits)")
         meta = dict(mstats)
         last_key_p.write_text(poisson_key)
         last_raw_meta_p.write_text(json.dumps(meta))
@@ -1045,7 +1215,14 @@ def remesh_job_live(
     else:
         final_ply = last_raw_ply
 
+    cell_mm = round((span_mm * 1.15) / float(1 << depth), 3) if span_mm > 0.0 else 0.0
     meta["source"] = src
+    meta["span_mm"] = round(span_mm, 1)
+    meta["cell_mm"] = cell_mm
+    meta["anti_knot"] = use_ak_stage
+    meta["mls_passes"] = mls_passes
+    meta["clean_ms"] = round(clean_ms, 1)
+    meta["clean_cache_hit"] = clean_cache_hit
     meta["cache_hit"] = cache_hit
     meta["taubin_iters"] = taubin_iters
     meta["taubin_ms"] = round(taubin_ms, 1)

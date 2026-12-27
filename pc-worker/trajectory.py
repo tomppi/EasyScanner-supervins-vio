@@ -2003,8 +2003,184 @@ def export_poisson_mesh_ply(
 
 
 # ==============================================================================
-# Live Interactive Remeshing: Volume-Preserving Taubin Smoothing & Mesh Cache
+# Live Interactive Remeshing: Anti-Knot Cleaning (SOR + Planarity-Gated MLS),
+# Volume-Preserving Taubin Smoothing & Mesh Cache
 # ==============================================================================
+def compute_f32_cloud_span_mm(xyz_f32_path: Path) -> float:
+    """Returns the max axis bounding-box span in millimetres for a packed `[N, 3]` float32 metres cloud."""
+    if not xyz_f32_path.is_file() or xyz_f32_path.stat().st_size < 24:
+        return 0.0
+    try:
+        arr = np.fromfile(str(xyz_f32_path), dtype=np.float32)
+        n = arr.size // 3
+        if n < 2:
+            return 0.0
+        pts = arr[: n * 3].reshape(n, 3)
+        step = max(1, n // 200_000)
+        sub = pts[::step]
+        ok = np.all(np.isfinite(sub), axis=1)
+        if not np.any(ok):
+            return 0.0
+        sub = sub[ok]
+        span_m = float(np.max(np.max(sub, axis=0) - np.min(sub, axis=0)))
+        return round(span_m * 1000.0, 2)
+    except Exception:
+        return 0.0
+
+
+def clean_cloud_anti_knot(
+    world_xyz_f32_path: Path,
+    world_cam_f32_path: Path,
+    point_count: int,
+    out_xyz_f32_path: Path,
+    out_cam_f32_path: Path,
+    voxel_fuse_mm: float = 0.55,
+    min_voxel_hits: int = 2,
+    sor_k: int = 16,
+    sor_sigma: float = 1.5,
+    mls_passes: int = 2,
+    mls_radius_mm: float = 3.5,
+    mls_max_shift_mm: float = 1.2,
+    num_threads: int = 8,
+) -> Dict[str, Any]:
+    """
+    Eliminates Poisson coral knots / double-walled noise blisters before normal estimation:
+      1. Multi-hit voxel fusion (`min_voxel_hits`, with automatic fallback if a scan is sparse)
+         drops single-hit off-wall halo points.
+      2. Statistical Outlier Removal (SOR, MAD-based) prunes residual floating halo points.
+      3. Planarity-gated Moving Least Squares (MLS) pull-to-middle collapses wall scatter onto
+         the local mid-plane while gating by `(l1 - l0) / l2` and clamping shift to `<= 1.2 mm`
+         so 90 deg corners, edges, and fine gaps stay sharp.
+    """
+    t0 = time.time()
+    raw_x = np.fromfile(str(world_xyz_f32_path), dtype=np.float32)
+    raw_c = np.fromfile(str(world_cam_f32_path), dtype=np.float32)
+    n_avail = min(raw_x.size // 3, raw_c.size // 3)
+    n_in = min(n_avail, int(point_count)) if point_count > 0 else n_avail
+    if n_in < 16:
+        raise ValueError(f"Too few points for anti-knot cleaning ({n_in})")
+
+    xyz = raw_x[: n_in * 3].reshape(n_in, 3)
+    cam = raw_c[: n_in * 3].reshape(n_in, 3)
+    finite = np.all(np.isfinite(xyz), axis=1) & np.all(np.isfinite(cam), axis=1)
+    pts = xyz[finite].astype(np.float64, copy=False)
+    cams = cam[finite].astype(np.float64, copy=False)
+    if len(pts) < 16:
+        raise ValueError("Too few finite points for anti-knot cleaning")
+
+    # 1. Multi-hit voxel fusion (averages duplicate hits & rejects sparse off-wall halo voxels).
+    eff_hits = max(1, int(min_voxel_hits))
+    vox_mm = float(voxel_fuse_mm)
+    if vox_mm > 0.01:
+        inv_vox = 1000.0 / max(0.10, min(10.0, vox_mm))
+        ijk = np.floor(pts * inv_vox).astype(np.int64)
+        ijk_min = ijk.min(axis=0)
+        ijk_rel = ijk - ijk_min
+        sy = int(ijk_rel[:, 1].max()) + 2
+        sz = int(ijk_rel[:, 2].max()) + 2
+        keys = (ijk_rel[:, 0] * sy + ijk_rel[:, 1]) * sz + ijk_rel[:, 2]
+        _, inv_idx, counts = np.unique(keys, return_inverse=True, return_counts=True)
+
+        min_keep_floor = max(400, int(0.03 * len(counts)))
+        keep = counts >= eff_hits
+        while eff_hits > 1 and int(np.count_nonzero(keep)) < min_keep_floor:
+            eff_hits -= 1
+            keep = counts >= eff_hits
+
+        sx = np.bincount(inv_idx, weights=pts[:, 0])
+        sy_w = np.bincount(inv_idx, weights=pts[:, 1])
+        sz_w = np.bincount(inv_idx, weights=pts[:, 2])
+        cx = np.bincount(inv_idx, weights=cams[:, 0])
+        cy = np.bincount(inv_idx, weights=cams[:, 1])
+        cz = np.bincount(inv_idx, weights=cams[:, 2])
+        ck = counts[keep].astype(np.float64)
+        pts = np.column_stack([sx[keep] / ck, sy_w[keep] / ck, sz_w[keep] / ck])
+        cams = np.column_stack([cx[keep] / ck, cy[keep] / ck, cz[keep] / ck])
+    else:
+        pts = pts.copy()
+        cams = cams.copy()
+
+    after_vox = len(pts)
+    sor_dropped = 0
+
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+        has_kdtree = True
+    except Exception:
+        has_kdtree = False
+
+    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+
+    # 2. Robust MAD-based Statistical Outlier Removal (SOR).
+    k_sor = int(sor_k)
+    sig_sor = float(sor_sigma)
+    if has_kdtree and k_sor > 0 and sig_sor > 0.0 and len(pts) > k_sor + 24:
+        tree = cKDTree(pts)
+        dists, _ = tree.query(pts, k=k_sor + 1, workers=workers)
+        md = dists[:, 1:].mean(axis=1)
+        med = float(np.median(md))
+        mad = 1.4826 * float(np.median(np.abs(md - med))) + 1e-9
+        thresh = med + sig_sor * mad
+        keep_sor = md <= thresh
+        if int(np.count_nonzero(keep_sor)) >= max(200, len(pts) // 2):
+            sor_dropped = int(len(pts) - np.count_nonzero(keep_sor))
+            pts = pts[keep_sor]
+            cams = cams[keep_sor]
+
+    # 3. Planarity-gated MLS pull-to-middle (chunked so large full-scene clouds stay low-RAM).
+    passes = max(0, min(4, int(mls_passes)))
+    r_m = max(0.001, min(0.015, float(mls_radius_mm) * 0.001))
+    max_shift_m = max(0.0002, min(0.004, float(mls_max_shift_mm) * 0.001))
+    if has_kdtree and passes > 0 and len(pts) > 64:
+        k_mls = min(48, len(pts))
+        sig2 = (0.5 * r_m) ** 2
+        chunk_sz = 40_000
+        for _ in range(passes):
+            tree = cKDTree(pts)
+            pts_next = pts.copy()
+            for start in range(0, len(pts), chunk_sz):
+                end = min(len(pts), start + chunk_sz)
+                q_pts = pts[start:end]
+                dists, idx_nb = tree.query(q_pts, k=k_mls, distance_upper_bound=r_m, workers=workers)
+                valid = idx_nb < len(pts)
+                safe_idx = np.where(valid, idx_nb, 0)
+                nb_pts = pts[safe_idx]
+                w = np.where(valid, np.exp(-0.5 * (dists * dists) / sig2), 0.0)
+                wsum = w.sum(axis=1, keepdims=True)
+                ok = wsum[:, 0] > 1e-6
+                if not np.any(ok):
+                    continue
+                mu = (nb_pts * w[:, :, None]).sum(axis=1) / np.maximum(wsum, 1e-12)
+                diff = nb_pts - mu[:, None, :]
+                cov = np.einsum("nk,nki,nkj->nij", w, diff, diff) / np.maximum(wsum[:, :, None], 1e-12)
+                evals, evecs = np.linalg.eigh(cov)
+                nrm = evecs[:, :, 0]
+                planarity = (evals[:, 1] - evals[:, 0]) / np.maximum(evals[:, 2], 1e-12)
+                alpha = np.clip((planarity - 0.15) / 0.35, 0.0, 1.0) * 0.85
+                dn = np.sum((q_pts - mu) * nrm, axis=1)
+                shift = np.clip(dn, -max_shift_m, max_shift_m) * alpha
+                pts_next[start:end][ok] = q_pts[ok] - shift[ok, None] * nrm[ok]
+            pts = pts_next
+
+    out_xyz_f32_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_x = out_xyz_f32_path.with_suffix(".f32.tmp")
+    tmp_c = out_cam_f32_path.with_suffix(".f32.tmp")
+    np.ascontiguousarray(pts, dtype=np.float32).tofile(str(tmp_x))
+    np.ascontiguousarray(cams, dtype=np.float32).tofile(str(tmp_c))
+    os.replace(tmp_x, out_xyz_f32_path)
+    os.replace(tmp_c, out_cam_f32_path)
+
+    return {
+        "input_points": int(n_in),
+        "after_voxel_points": int(after_vox),
+        "output_points": int(len(pts)),
+        "effective_min_hits": int(eff_hits),
+        "sor_dropped": int(sor_dropped),
+        "mls_passes": int(passes if has_kdtree else 0),
+        "clean_ms": round((time.time() - t0) * 1000.0, 1),
+    }
+
+
 def taubin_smooth_mesh_ply(
     in_ply_path: Path,
     out_ply_path: Path,
