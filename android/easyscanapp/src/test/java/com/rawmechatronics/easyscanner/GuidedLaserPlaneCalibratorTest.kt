@@ -374,7 +374,9 @@ class GuidedLaserPlaneCalibratorTest {
         assertEquals(AutoLaserPlane.QualityGrade.FAIR, fairGuided.qualityGrade())
         assertEquals(AutoLaserPlane.QualityGrade.BAD, badGuided.qualityGrade())
 
-        // 1. Fresh GOOD Guided 6-DoF BA UNLOCKS live laser-VIO even on protected-baseline Fold5 stereo rig!
+        // 1. Trust ANY calibrated laser plane for live laser-VIO (never block on grade, age, or
+        //    baseline jump since mounts without a Z lock naturally shift baseline). Only stay OFF
+        //    during calibration itself (`showPlaneRefitMarks = true`) or for uncalibrated stereo.
         assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
@@ -384,7 +386,6 @@ class GuidedLaserPlaneCalibratorTest {
                 nowMs = nowMs,
             ),
         )
-        // Must stay OFF during calibration itself, or when stale / FAIR / BAD / legacy orbit.
         assertFalse(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = true,
@@ -394,7 +395,7 @@ class GuidedLaserPlaneCalibratorTest {
                 nowMs = nowMs,
             ),
         )
-        assertFalse(
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,
@@ -403,7 +404,7 @@ class GuidedLaserPlaneCalibratorTest {
                 nowMs = nowMs,
             ),
         )
-        assertFalse(
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,
@@ -412,7 +413,7 @@ class GuidedLaserPlaneCalibratorTest {
                 nowMs = nowMs,
             ),
         )
-        assertFalse(
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,
@@ -421,7 +422,7 @@ class GuidedLaserPlaneCalibratorTest {
                 nowMs = nowMs,
             ),
         )
-        assertFalse(
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,

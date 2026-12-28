@@ -2747,8 +2747,9 @@ class FrameProcessor(private val filesDir: String, private val listener: Listene
             val previewHook = fusionPreviewListener
             if (previewHook != null && vioRigid != null) {
                 val worldLaser = extractWorldLaserMeters(out, vioRigid)
+                val accumulatePreview = recordedThisFrame || laserBoxMarker.active || preScanVioActive
                 previewHook(
-                    if (recordedThisFrame) worldLaser else null,
+                    if (accumulatePreview) worldLaser else null,
                     worldLaser,
                     vioRigid,
                     keyframeThisFrame,

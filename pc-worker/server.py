@@ -809,8 +809,8 @@ def make_handler(engine: WorkerEngine):
                     elapsed_ms = (time.time() - t_r0) * 1000.0
                     print(
                         f"[pc-worker] REMESH job={job_id} src={meta.get('source')} ak={1 if meta.get('anti_knot') else 0} "
-                        f"mls={meta.get('mls_passes', 0)} d={meta.get('depth')} "
-                        f"spn={params.get('samples_per_node')} taubin={meta.get('taubin_iters')} "
+                        f"mls={meta.get('mls_passes', 0)}@{meta.get('mls_radius_mm', 2.5)}mm vox={meta.get('voxel_fuse_mm', 0.0)}mm "
+                        f"d={meta.get('depth')} spn={params.get('samples_per_node')} taubin={meta.get('taubin_iters')} "
                         f"hit={meta.get('cache_hit')} -> {meta.get('triangles', 0):,} tris "
                         f"({len(ply_bytes)/1e6:.2f}MB) in {elapsed_ms:.0f}ms",
                         flush=True,
@@ -826,6 +826,8 @@ def make_handler(engine: WorkerEngine):
                     self.send_header("X-Mesh-Taubin-Ms", f"{float(meta.get('taubin_ms', 0.0)):.0f}")
                     self.send_header("X-Mesh-Clean-Ms", f"{float(meta.get('clean_ms', 0.0)):.0f}")
                     self.send_header("X-Mesh-Anti-Knot", "1" if meta.get("anti_knot") else "0")
+                    self.send_header("X-Mesh-Sss-Mm", f"{float(meta.get('sss_comp_mm', 0.0)):.3f}")
+                    self.send_header("X-Mesh-Mls-Radius", f"{float(meta.get('mls_radius_mm', 2.5)):.2f}")
                     self.send_header("X-Mesh-Cell-Mm", f"{float(meta.get('cell_mm', 0.0)):.3f}")
                     self.send_header("X-Mesh-Cache-Hit", "1" if meta.get("cache_hit") else "0")
                     self.send_header("X-Mesh-Source", str(meta.get("source", "full")))

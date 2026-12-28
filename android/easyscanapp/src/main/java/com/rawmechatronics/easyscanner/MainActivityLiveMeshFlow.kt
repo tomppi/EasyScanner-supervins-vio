@@ -168,10 +168,13 @@ internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boole
         b.fusionPreviewView.requestRender()
         processor.fusionPreviewListener = { cap, live, pose, kf ->
             val capturing = photoDir != null || splatSession != null
+            val laserPassLocking = autoBoxStage == AutoBoxStage.LASER_MARKING || preScanVioActive
             if (capturing) {
                 b.fusionPreviewView.pushFrame(cap, live, pose, kf)
             } else if (pose != null) {
                 // Idle 3D VIO/Tags minimap: show live camera frustum + pointing ray + 2.5 cm breadcrumb trail.
+                // During Laser Box marking / Pre-Scan locking, also accumulate painted world laser sweeps
+                // identically to active scanning so coverage is immediately visible in the 3D preview.
                 val c = pose.cameraCentre()
                 val prev = lastIdleTrailPos
                 val movedEnough = prev == null || run {
@@ -179,7 +182,7 @@ internal fun MainActivity.setFusionPreviewVisible(visible: Boolean, reset: Boole
                     dx * dx + dy * dy + dz * dz >= 0.025 * 0.025
                 }
                 if (movedEnough) lastIdleTrailPos = c
-                b.fusionPreviewView.pushFrame(null, live, pose, movedEnough)
+                b.fusionPreviewView.pushFrame(if (laserPassLocking) cap else null, live, pose, movedEnough)
             }
         }
         applyFusionPreviewLayout()

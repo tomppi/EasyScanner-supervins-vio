@@ -633,12 +633,13 @@ class VioSurfaceLaserCalibratorTest {
         // Never feed laser depth back into VIO while calibrating/refitting!
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, false, goodPlane))
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(true, true, goodPlane))
-        // Never feed stereo-only, FAIR, BAD, null, or unconfirmed baseline-jump planes into live VIO scale
+        // Only block null or rough uncalibrated stereo-only bootstrap planes; trust all calibrated planes
+        // regardless of grade or baseline shift (mounts without a Z lock naturally shift baseline).
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, null))
         assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, stereoPlane))
-        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, fairPlane))
-        assertFalse(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, badPlane))
-        assertFalse(
+        assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, fairPlane))
+        assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, badPlane))
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,
@@ -646,7 +647,6 @@ class VioSurfaceLaserCalibratorTest {
                 baselineJumpUnconfirmed = true,
             ),
         )
-        // Allow board-calibrated plane or confirmed GOOD VIO-surface plane when not refitting
         assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, true, null))
         assertTrue(VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(false, false, goodPlane))
     }
@@ -949,16 +949,15 @@ class VioSurfaceLaserCalibratorTest {
     }
 
     @Test
-    fun shouldFeedLaserDepthToVioDisablesBoardFreeTugOfWarOnProtectedStereoRig() {
+    fun shouldFeedLaserDepthToVioTrustsAllCalibratedPlanesOnProtectedStereoRig() {
         val goodOrbit = AutoLaserPlane.PlaneModel(
             nx = 0.999, ny = 0.0, nz = -0.024, dMm = -43.6,
             residualMadMm = 0.55, inlierCount = 400, zSpanMm = 180.0,
             source = AutoLaserPlane.SOURCE_VIO_ORBIT,
             azimuthSpanDeg = 120.0,
         )
-        // Protected-baseline Stereo-UW-VIO + board-free auto-plane -> MUST return false so live
-        // laser depth cannot fight 14.92 mm stereo + frozen local_map along the optical axis!
-        assertFalse(
+        // Always trust user-calibrated board-free planes even on protected stereo rigs.
+        assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
                 usingCalibratedPlane = false,
@@ -967,7 +966,6 @@ class VioSurfaceLaserCalibratorTest {
                 stereoRigHasProtectedBaseline = true,
             ),
         )
-        // Physical ChArUco calibrated board plane still feeds even on protected stereo rig.
         assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,
@@ -977,7 +975,6 @@ class VioSurfaceLaserCalibratorTest {
                 stereoRigHasProtectedBaseline = true,
             ),
         )
-        // Mono/unprotected rigs still feed GOOD board-free VIO planes as metric scale anchor.
         assertTrue(
             VioSurfaceLaserCalibrator.shouldFeedLaserDepthToVio(
                 showPlaneRefitMarks = false,

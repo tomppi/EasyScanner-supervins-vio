@@ -948,7 +948,22 @@ object LaserStripeFilter {
                 widthFactor *= 0.75f
             }
 
-            val q = (snrNorm * widthFactor * uwFactor).coerceIn(0.10f, 1.0f)
+            // Albedo-step & full-res luma shoulder-asymmetry penalty: when a laser stripe straddles
+            // a sharp dark/light boundary (e.g. black Sharpie ink on white PLA), one shoulder is
+            // truncated and the centroid shifts toward the bright side (+1..3 mm fake embossing).
+            // Uses full-resolution Y luma (never 4:2:0 subsampled chroma) so crisp narrow symmetric
+            // stripes have zero aliasing penalty, and uniform dark/light surfaces stay untouched.
+            val bgMaxY = max(32f, max(ySl, ySr).toFloat())
+            val bgStep = kotlin.math.abs(ySl - ySr).toFloat() / bgMaxY
+            val coreLiftY = max(32f, y0.toFloat() - bgY)
+            val lumaAsym = kotlin.math.abs(yMl - yMr).toFloat() / coreLiftY
+            val edgePenalty = (
+                1.0f -
+                    0.65f * max(0f, bgStep - 0.25f) / 0.55f -
+                    0.45f * max(0f, lumaAsym - 0.30f) / 0.55f
+                ).coerceIn(0.20f, 1.0f)
+
+            val q = (snrNorm * widthFactor * edgePenalty * uwFactor).coerceIn(0.10f, 1.0f)
             dst[i] = (q * 255f).toInt().coerceIn(1, 255).toByte()
         }
         return dst

@@ -104,20 +104,24 @@ class PcMeshStudioActivity : ComponentActivity() {
     private var connecting by mutableStateOf(true)
     private var errorText by mutableStateOf<String?>(null)
 
-    // Live tunable parameters (Anti-Knot ON by default for knot-free flat walls + sharp corners)
+    // Live tunable parameters (Keep-All-Points True-Radius Proxy-Plane Anti-Knot ON by default)
     private var source by mutableStateOf("object")
     private var antiKnot by mutableStateOf(true)
     private var mlsPasses by mutableIntStateOf(2)
-    private var minVoxelHits by mutableIntStateOf(2)
+    private var mlsRadiusMm by mutableFloatStateOf(2.5f)
+    private var minVoxelHits by mutableIntStateOf(1)
     private var lastAntiKnotMls: Int = 2
-    private var lastAntiKnotHits: Int = 2
+    private var lastAntiKnotHits: Int = 1
     private var poissonDepth by mutableIntStateOf(9)
-    private var samplesPerNode by mutableFloatStateOf(2.5f)
-    private var pointWeight by mutableFloatStateOf(4.5f)
+    private var samplesPerNode by mutableFloatStateOf(2.0f)
+    private var pointWeight by mutableFloatStateOf(5.5f)
     private var trimLevel by mutableFloatStateOf(0.55f)
-    private var normalSmoothPasses by mutableIntStateOf(3)
-    private var voxelFuseMm by mutableFloatStateOf(0.55f)
-    private var taubinIters by mutableIntStateOf(2)
+    private var normalSmoothPasses by mutableIntStateOf(2)
+    private var voxelFuseMm by mutableFloatStateOf(0.0f)
+    private var albedoStepFilter by mutableStateOf(true)
+    private var sssCompMm by mutableFloatStateOf(0.0f)
+    private var sssWallOnly by mutableStateOf(true)
+    private var taubinIters by mutableIntStateOf(1)
     private var colorizePhotos by mutableStateOf(false)
     private var fastPreview by mutableStateOf(true)
     private var shadeMode by mutableStateOf(LiveMeshView.ShadeMode.CLAY)
@@ -297,6 +301,18 @@ class PcMeshStudioActivity : ComponentActivity() {
                 if (sessionIdArg.isEmpty()) sessionIdArg = info.sessionId
                 source = info.defaultSource
                 poissonDepth = defaultDepthForSource(info.defaultSource)
+                val activePts = if (info.defaultSource == "object") info.objectPoints else info.fullPoints
+                if (activePts in 1..450_000) {
+                    voxelFuseMm = 0.0f
+                    minVoxelHits = 1
+                } else {
+                    voxelFuseMm = info.autoAkVoxelMm.coerceIn(0.45f, 0.85f)
+                    minVoxelHits = 2
+                }
+                mlsRadiusMm = 2.5f
+                albedoStepFilter = true
+                sssCompMm = info.autoSssCompMm.coerceIn(0.0f, 0.45f)
+                sssWallOnly = true
                 colorizePhotos = info.isFusion
                 hasFramedOnce.set(false)
                 triggerLiveRemesh(forceImmediate = true)
@@ -311,17 +327,27 @@ class PcMeshStudioActivity : ComponentActivity() {
         if (enable) {
             antiKnot = true
             mlsPasses = lastAntiKnotMls.coerceIn(1, 3)
-            minVoxelHits = lastAntiKnotHits.coerceIn(2, 4)
-            if (voxelFuseMm < 0.50f) voxelFuseMm = 0.55f
-            if (normalSmoothPasses < 2) normalSmoothPasses = 3
-            if (samplesPerNode < 2.0f) samplesPerNode = 2.5f
+            minVoxelHits = if (voxelFuseMm <= 0.02f) 1 else lastAntiKnotHits.coerceIn(2, 4)
+            if (normalSmoothPasses < 2) normalSmoothPasses = 2
+            if (samplesPerNode < 1.8f) samplesPerNode = 2.0f
         } else {
             if (mlsPasses > 0) lastAntiKnotMls = mlsPasses
             if (minVoxelHits >= 2) lastAntiKnotHits = minVoxelHits
             antiKnot = false
             mlsPasses = 0
             minVoxelHits = 1
-            if (voxelFuseMm > 0.40f) voxelFuseMm = 0.35f
+        }
+        triggerLiveRemesh(forceImmediate = true)
+    }
+
+    private fun toggleKeepAllPoints(keepAll: Boolean) {
+        if (keepAll) {
+            voxelFuseMm = 0.0f
+            minVoxelHits = 1
+            if (mlsRadiusMm > 2.8f) mlsRadiusMm = 2.5f
+        } else {
+            voxelFuseMm = (meshInfo?.autoAkVoxelMm ?: 0.55f).coerceIn(0.45f, 0.85f)
+            minVoxelHits = 2
         }
         triggerLiveRemesh(forceImmediate = true)
     }
@@ -338,11 +364,15 @@ class PcMeshStudioActivity : ComponentActivity() {
         trimLevel = trimLevel,
         normalSmoothPasses = normalSmoothPasses,
         voxelFuseMm = voxelOverride,
-        minVoxelHits = minVoxelHits,
+        minVoxelHits = if (voxelOverride <= 0.02f) 1 else minVoxelHits,
         antiKnot = antiKnot,
         mlsPasses = if (antiKnot) mlsPasses else 0,
-        sorSigma = if (antiKnot) 1.5f else 0.0f,
+        mlsRadiusMm = mlsRadiusMm,
+        sorSigma = if (antiKnot && voxelOverride > 0.02f) 1.5f else 0.0f,
+        albedoStepFilter = antiKnot && albedoStepFilter,
         taubinIters = taubinIters,
+        sssCompMm = sssCompMm,
+        sssWallOnly = sssWallOnly,
         colorize = colorizePhotos,
         saveAs = saveAs,
     )
@@ -350,7 +380,8 @@ class PcMeshStudioActivity : ComponentActivity() {
     private fun poissonSignature(depth: Int, voxel: Float): String =
         "$source|$depth|${(samplesPerNode * 10).roundToInt()}|${(pointWeight * 10).roundToInt()}|" +
             "${(trimLevel * 100).roundToInt()}|$normalSmoothPasses|${(voxel * 100).roundToInt()}|" +
-            "$minVoxelHits|$antiKnot|${if (antiKnot) mlsPasses else 0}|$colorizePhotos"
+            "$minVoxelHits|$antiKnot|${if (antiKnot) mlsPasses else 0}|${(mlsRadiusMm * 10).roundToInt()}|" +
+            "$albedoStepFilter|${(sssCompMm * 100).roundToInt()}|$sssWallOnly|$colorizePhotos"
 
     private fun triggerLiveRemesh(forceImmediate: Boolean = false) {
         val jid = activeJobId
@@ -545,6 +576,7 @@ class PcMeshStudioActivity : ComponentActivity() {
     private fun applyPreset(
         useAntiKnot: Boolean,
         mls: Int,
+        mlsRad: Float,
         minHits: Int,
         depth: Int,
         spn: Float,
@@ -553,10 +585,13 @@ class PcMeshStudioActivity : ComponentActivity() {
         nsmooth: Int,
         vfuse: Float,
         taubin: Int,
+        albedo: Boolean = useAntiKnot,
     ) {
         antiKnot = useAntiKnot
         mlsPasses = if (useAntiKnot) mls else 0
+        mlsRadiusMm = mlsRad
         minVoxelHits = minHits
+        albedoStepFilter = albedo
         if (useAntiKnot) {
             if (mls > 0) lastAntiKnotMls = mls
             if (minHits >= 2) lastAntiKnotHits = minHits
@@ -767,6 +802,13 @@ class PcMeshStudioActivity : ComponentActivity() {
                                 if (source != "object") {
                                     source = "object"
                                     poissonDepth = defaultDepthForSource("object")
+                                    if (info.objectPoints in 1..450_000) {
+                                        voxelFuseMm = 0.0f
+                                        minVoxelHits = 1
+                                    } else {
+                                        voxelFuseMm = info.autoAkVoxelMm.coerceIn(0.45f, 0.85f)
+                                        minVoxelHits = 2
+                                    }
                                     hasFramedOnce.set(false)
                                     triggerLiveRemesh(forceImmediate = true)
                                 }
@@ -782,16 +824,29 @@ class PcMeshStudioActivity : ComponentActivity() {
                                 if (source != "full") {
                                     source = "full"
                                     poissonDepth = defaultDepthForSource("full")
+                                    if (info.fullPoints in 1..450_000) {
+                                        voxelFuseMm = 0.0f
+                                        minVoxelHits = 1
+                                    } else {
+                                        voxelFuseMm = info.autoAkVoxelMm.coerceIn(0.45f, 0.85f)
+                                        minVoxelHits = 2
+                                    }
                                     hasFramedOnce.set(false)
                                     triggerLiveRemesh(forceImmediate = true)
                                 }
                             }
                         }
+                        val keepAll = voxelFuseMm <= 0.02f
                         ChipBtn(
                             label = if (antiKnot) "🛡 Anti-Knot ON" else "Anti-Knot OFF",
                             textColor = if (antiKnot) Color(0xFF042F2E) else Color(0xFFFCA5A5),
                             bgColor = if (antiKnot) Color(0xFF34D399) else Color(0x33F43F5E),
                         ) { toggleAntiKnot(!antiKnot) }
+                        ChipBtn(
+                            label = if (keepAll) "✦ All Pts" else "Voxel Fuse",
+                            textColor = if (keepAll) Color(0xFF082F49) else Color(0xFFCBD5E1),
+                            bgColor = if (keepAll) Color(0xFF38BDF8) else Color(0xFF1E293B),
+                        ) { toggleKeepAllPoints(!keepAll) }
                         ChipBtn(
                             label = if (fastPreview) "⚡ Fast" else "Exact",
                             textColor = if (fastPreview) Color(0xFFFDE68A) else Color(0xFF94A3B8),
@@ -799,7 +854,7 @@ class PcMeshStudioActivity : ComponentActivity() {
                         ) { fastPreview = !fastPreview }
                     }
 
-                    // Row 2: One-tap Presets (span-aware depth for Object vs Full)
+                    // Row 2: One-tap Presets (Zero-Drop All-Points + Ultra-Fine + Classic Voxel)
                     val baseD = defaultDepthForSource(source)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -807,26 +862,26 @@ class PcMeshStudioActivity : ComponentActivity() {
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                     ) {
-                        ChipBtn("Clean (Anti-Knot)", Color(0xFF6EE7B7)) {
-                            applyPreset(useAntiKnot = true, mls = 2, minHits = 2, depth = baseD, spn = 2.5f, pw = 4.5f, trim = 0.55f, nsmooth = 3, vfuse = 0.55f, taubin = 2)
+                        ChipBtn("All-Pts Clean", Color(0xFF6EE7B7)) {
+                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 1, depth = baseD, spn = 2.0f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 1, albedo = true)
                         }
-                        ChipBtn("Fine Detail", Color(0xFF7DD3FC)) {
-                            applyPreset(useAntiKnot = true, mls = 1, minHits = 2, depth = baseD, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.45f, taubin = 0)
+                        ChipBtn("Ultra-Fine (0.5mm)", Color(0xFF7DD3FC)) {
+                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 1.6f, minHits = 1, depth = 10, spn = 1.6f, pw = 6.0f, trim = 0.55f, nsmooth = 1, vfuse = 0.0f, taubin = 1, albedo = false)
                         }
-                        ChipBtn("Ultra Smooth", Color(0xFFC4B5FD)) {
-                            applyPreset(useAntiKnot = true, mls = 3, minHits = 2, depth = (baseD - 1).coerceAtLeast(7), spn = 3.0f, pw = 3.5f, trim = 0.50f, nsmooth = 3, vfuse = 0.70f, taubin = 4)
+                        ChipBtn("Fast Voxel", Color(0xFFC4B5FD)) {
+                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 3.0f, minHits = 2, depth = baseD, spn = 2.5f, pw = 4.5f, trim = 0.55f, nsmooth = 3, vfuse = 0.55f, taubin = 2, albedo = true)
                         }
                         ChipBtn("Watertight", Color(0xFFFDE68A)) {
-                            applyPreset(useAntiKnot = true, mls = 2, minHits = 2, depth = (baseD - 1).coerceAtLeast(7), spn = 2.2f, pw = 4.0f, trim = 0.0f, nsmooth = 2, vfuse = 0.55f, taubin = 2)
+                            applyPreset(useAntiKnot = true, mls = 2, mlsRad = 2.5f, minHits = 1, depth = baseD, spn = 2.2f, pw = 4.5f, trim = 0.0f, nsmooth = 2, vfuse = 0.0f, taubin = 2, albedo = true)
                         }
                         ChipBtn("Raw (Off)", Color(0xFFFCA5A5)) {
-                            applyPreset(useAntiKnot = false, mls = 0, minHits = 1, depth = baseD, spn = 1.8f, pw = 4.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.35f, taubin = 0)
+                            applyPreset(useAntiKnot = false, mls = 0, mlsRad = 2.5f, minHits = 1, depth = 10, spn = 1.8f, pw = 5.5f, trim = 0.55f, nsmooth = 2, vfuse = 0.0f, taubin = 0, albedo = false)
                         }
                     }
 
                     // Live Sliders
                     LiveSliderRow(
-                        label = "Wall Denoise (Anti-Knot MLS)",
+                        label = "Wall Denoise (Proxy MLS)",
                         valueLabel = if (!antiKnot || mlsPasses == 0) "OFF" else "$mlsPasses passes",
                         value = (if (antiKnot) mlsPasses else 0).toFloat(),
                         range = 0f..3f,
@@ -840,6 +895,51 @@ class PcMeshStudioActivity : ComponentActivity() {
                         },
                         onFinished = { triggerLiveRemesh(forceImmediate = false) },
                     )
+                    if (antiKnot && mlsPasses > 0) {
+                        LiveSliderRow(
+                            label = "Pull Radius (Detail ↔ Flat)",
+                            valueLabel = String.format(Locale.US, "%.1f mm", mlsRadiusMm),
+                            value = mlsRadiusMm,
+                            range = 1.2f..3.5f,
+                            steps = 22,
+                            accent = Color(0xFF34D399),
+                            onChange = { mlsRadiusMm = (it * 10f).roundToInt() / 10f },
+                            onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                        )
+                    }
+                    LiveSliderRow(
+                        label = "SSS Offset (Translucent Plastic)",
+                        valueLabel = if (sssCompMm <= 0.005f) "OFF" else String.format(Locale.US, "+%.2f mm", sssCompMm),
+                        value = sssCompMm,
+                        range = 0.0f..0.45f,
+                        steps = 44,
+                        accent = Color(0xFFFB7185),
+                        onChange = { sssCompMm = (it * 100f).roundToInt() / 100f },
+                        onFinished = { triggerLiveRemesh(forceImmediate = false) },
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        ChipBtn(
+                            label = if (albedoStepFilter) "Albedo Edge: ON" else "Albedo Edge: OFF",
+                            textColor = if (albedoStepFilter) Color(0xFF042F2E) else Color(0xFF94A3B8),
+                            bgColor = if (albedoStepFilter) Color(0xFF34D399) else Color(0xFF1E293B),
+                        ) {
+                            albedoStepFilter = !albedoStepFilter
+                            triggerLiveRemesh(forceImmediate = true)
+                        }
+                        ChipBtn(
+                            label = if (sssWallOnly) "SSS: Walls Only" else "SSS: All Faces",
+                            textColor = if (sssWallOnly) Color(0xFF4C0519) else Color(0xFFCBD5E1),
+                            bgColor = if (sssWallOnly) Color(0xFFFB7185) else Color(0xFF1E293B),
+                        ) {
+                            sssWallOnly = !sssWallOnly
+                            if (sssCompMm > 0.005f) triggerLiveRemesh(forceImmediate = true)
+                        }
+                    }
                     LiveSliderRow(
                         label = "Noise Filter (Min Voxel Hits)",
                         valueLabel = if (minVoxelHits == 1) "1 hit (raw)" else "$minVoxelHits hits",

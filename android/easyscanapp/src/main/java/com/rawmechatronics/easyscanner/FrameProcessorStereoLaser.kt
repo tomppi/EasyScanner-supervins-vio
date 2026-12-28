@@ -487,20 +487,10 @@ internal fun FrameProcessor.runStereoLaserTriangulation(
                         pendingBaselineJumpWarning = null
                         pendingBaselineJumpPlane = null
                     } else if (vioSurfPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
-                        val prior = priorGoodAutoPlane
-                        val jump = if (prior != null) {
-                            AutoLaserPlane.checkBaselineJump(prior.baselineMm, vioSurfPlane.baselineMm)
-                        } else null
-                        if (jump != null && prior != null) {
-                            pendingBaselineJumpWarning = jump
-                            pendingBaselineJumpPlane = vioSurfPlane
-                            Log.w(TAG, jump.message())
-                            baselineJumpListener?.invoke(jump, prior, vioSurfPlane)
-                        } else {
-                            pendingBaselineJumpWarning = null
-                            pendingBaselineJumpPlane = null
-                            priorGoodAutoPlane = vioSurfPlane
-                        }
+                        // Trust newly solved baseline directly (mounts without Z lock change baseline).
+                        pendingBaselineJumpWarning = null
+                        pendingBaselineJumpPlane = null
+                        priorGoodAutoPlane = vioSurfPlane
                     }
                     Log.i(
                         TAG,

@@ -66,10 +66,14 @@ class AutoLaserPlane {
         val surfaceMadMm: Double = Double.NaN,
         /** Max absolute median signed residual across near / mid / far depth thirds (mm; detects VIO bow/drift). */
         val maxBinBiasMm: Double = Double.NaN,
+        /** Estimated 1-σ camera-to-laser baseline offset uncertainty (mm) from calibration Fisher covariance. */
+        val sigmaDMm: Double = Double.NaN,
         /** Estimated 1-σ yaw (toe-in) angle uncertainty (deg) accounting for frame correlation. */
         val sigmaYawDeg: Double = Double.NaN,
         /** Estimated 1-σ roll angle uncertainty (deg) accounting for frame correlation. */
         val sigmaRollDeg: Double = Double.NaN,
+        /** Residual Wide-to-VIO camera timeshift refined during PC CUDA plane calibration (ms). */
+        val tdRefinedExtraMs: Double = Double.NaN,
         /** Estimated 1-σ radial depth bias at 300 mm working distance (mm). */
         val estErr30cmMm: Double = Double.NaN,
         /** Viewing-angle azimuth sweep span around the calibration surface normal (deg, 0–360°). */
@@ -315,8 +319,10 @@ class AutoLaserPlane {
             val ySpan = num("y_span_mm") ?: Double.NaN
             val surfMad = num("surface_mad_mm") ?: Double.NaN
             val maxBias = num("max_bin_bias_mm") ?: Double.NaN
+            val sigD = num("sigma_d_mm") ?: Double.NaN
             val sigYaw = num("sigma_yaw_deg") ?: Double.NaN
             val sigRoll = num("sigma_roll_deg") ?: Double.NaN
+            val tdExtraMs = num("td_refined_extra_ms") ?: Double.NaN
             val est30 = num("est_err_30cm_mm") ?: Double.NaN
             val azSpan = num("azimuth_span_deg") ?: Double.NaN
             val deskMad = num("desk_mad_mm") ?: Double.NaN
@@ -328,7 +334,8 @@ class AutoLaserPlane {
                 residualMadMm = mad, inlierCount = inliers, zSpanMm = zSpan, source = src,
                 totalPoints = totalPts, activeBins = activeBins, framesAccepted = framesAcc,
                 zMinMm = zMin, zMaxMm = zMax, ySpanMm = ySpan, surfaceMadMm = surfMad,
-                maxBinBiasMm = maxBias, sigmaYawDeg = sigYaw, sigmaRollDeg = sigRoll,
+                maxBinBiasMm = maxBias, sigmaDMm = sigD, sigmaYawDeg = sigYaw, sigmaRollDeg = sigRoll,
+                tdRefinedExtraMs = tdExtraMs,
                 estErr30cmMm = est30, azimuthSpanDeg = azSpan, deskMadMm = deskMad,
                 calibratedAtMs = calAtMs,
             )
@@ -363,8 +370,10 @@ class AutoLaserPlane {
                 if (p.ySpanMm.isFinite()) append(String.format(Locale.US, "  \"y_span_mm\": %.2f,\n", p.ySpanMm))
                 if (p.surfaceMadMm.isFinite()) append(String.format(Locale.US, "  \"surface_mad_mm\": %.4f,\n", p.surfaceMadMm))
                 if (p.maxBinBiasMm.isFinite()) append(String.format(Locale.US, "  \"max_bin_bias_mm\": %.4f,\n", p.maxBinBiasMm))
+                if (p.sigmaDMm.isFinite()) append(String.format(Locale.US, "  \"sigma_d_mm\": %.4f,\n", p.sigmaDMm))
                 if (p.sigmaYawDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_yaw_deg\": %.4f,\n", p.sigmaYawDeg))
                 if (p.sigmaRollDeg.isFinite()) append(String.format(Locale.US, "  \"sigma_roll_deg\": %.4f,\n", p.sigmaRollDeg))
+                if (p.tdRefinedExtraMs.isFinite()) append(String.format(Locale.US, "  \"td_refined_extra_ms\": %.3f,\n", p.tdRefinedExtraMs))
                 if (p.estErr30cmMm.isFinite()) append(String.format(Locale.US, "  \"est_err_30cm_mm\": %.4f,\n", p.estErr30cmMm))
                 if (p.azimuthSpanDeg.isFinite()) append(String.format(Locale.US, "  \"azimuth_span_deg\": %.2f,\n", p.azimuthSpanDeg))
                 if (p.deskMadMm.isFinite()) append(String.format(Locale.US, "  \"desk_mad_mm\": %.4f,\n", p.deskMadMm))
@@ -415,33 +424,18 @@ class AutoLaserPlane {
         framesSeen++
 
         if (cur != null) {
-            // A confirmed GOOD VIO plane (Guided BA, VIO-orbit, or VIO-surface) must NEVER be silently wiped
-            // back to noisy 15 mm stereo by glossy/reflective idle frames — only explicit Refit Plane clears it.
-            if ((cur.source == SOURCE_VIO_GUIDED_BA || cur.source == SOURCE_VIO_ORBIT || cur.source == SOURCE_VIO_SURFACE) &&
-                cur.qualityGrade() == QualityGrade.GOOD
-            ) {
-                return cur
-            }
-            // Protect accurate VIO-calibrated planes (Guided BA, VIO flat-surface, or VIO-orbit) from biased
-            // 15 mm stereo jitter, while still allowing untrusted noisy VIO-fits (> 6 mm MAD) or
-            // gross physical remounts (> 55 mm) to unlock cleanly while idle.
+            // Trust user-calibrated VIO planes (any Guided 6-DoF BA plane, or any VIO-orbit /
+            // VIO-surface plane with MAD <= 6 mm) — never let noisy 15 mm stereo wipe them!
             val isVioPlane = cur.source == SOURCE_VIO_GUIDED_BA ||
                 cur.source == SOURCE_VIO_ORBIT ||
                 cur.source == SOURCE_VIO_SURFACE
+            if (cur.source == SOURCE_VIO_GUIDED_BA || (isVioPlane && cur.residualMadMm <= UNTRUSTED_VIO_MAD_MM)) {
+                return cur
+            }
             val medErr = medianAbsPlaneError(cur, pointsWideMm, count, minSamples = MIN_DRIFT_SAMPLES)
-            val unlockThresh = when {
-                !isVioPlane -> DRIFT_UNLOCK_MM
-                cur.residualMadMm > UNTRUSTED_VIO_MAD_MM -> DRIFT_UNLOCK_MM
-                else -> VIO_GROSS_DRIFT_UNLOCK_MM
-            }
-            val strikesNeeded = if (isVioPlane && cur.residualMadMm <= UNTRUSTED_VIO_MAD_MM) {
-                VIO_DRIFT_STRIKES_TO_UNLOCK
-            } else {
-                DRIFT_STRIKES_TO_UNLOCK
-            }
-            if (medErr.isFinite() && medErr > unlockThresh) {
+            if (medErr.isFinite() && medErr > DRIFT_UNLOCK_MM) {
                 driftStrikeCount++
-                if (driftStrikeCount >= strikesNeeded) {
+                if (driftStrikeCount >= DRIFT_STRIKES_TO_UNLOCK) {
                     reset()
                     ingestPoints(pointsWideMm, count, maxTake = 80)
                     val solved = trySolveAndUpdate()
@@ -842,24 +836,24 @@ class AutoLaserPlane {
             val grade = p.qualityGrade()
             if (grade != QualityGrade.GOOD) {
                 return CalibrationNotice(
-                    shortCue = "${grade.label} laser calibration — live laser-VIO off; calibrate if off",
-                    fullMessage = "Notice: Current laser calibration is ${grade.label} (live laser-VIO aid off). If you see bad results, calibrate again.",
+                    shortCue = "${grade.label} laser calibration (active) — recalibrate if results look off",
+                    fullMessage = "Notice: Current laser calibration is ${grade.label} (trusted & active). If you see bad results, calibrate again.",
                     isBad = grade == QualityGrade.BAD,
                 )
             }
             if (p.source != SOURCE_VIO_GUIDED_BA) {
                 val ageTag = p.ageDays(nowMs).takeIf { it > 0 }?.let { " (${it}d)" } ?: ""
                 return CalibrationNotice(
-                    shortCue = "Old laser calibration$ageTag — live laser-VIO off; calibrate if off",
-                    fullMessage = "Notice: Old legacy laser calibration$ageTag is in use (live laser-VIO aid off). If you see bad results, calibrate again with Guided 6-DoF BA.",
+                    shortCue = "Old laser calibration$ageTag (active) — recalibrate if results look off",
+                    fullMessage = "Notice: Old legacy laser calibration$ageTag is in use (trusted & active). If you see bad results, calibrate again with Guided 6-DoF BA.",
                     isBad = false,
                 )
             }
             if (p.isStale(nowMs)) {
                 val days = p.ageDays(nowMs)
                 return CalibrationNotice(
-                    shortCue = "Old laser calibration (${days}d) — recalibrate if results look off",
-                    fullMessage = "Notice: Old laser calibration data (${days}d old) is in use (live laser-VIO aid off). If you see bad results, calibrate again.",
+                    shortCue = "Old laser calibration (${days}d, active) — recalibrate if results look off",
+                    fullMessage = "Notice: Old laser calibration data (${days}d old) is in use (trusted & active). If you see bad results, calibrate again.",
                     isBad = false,
                 )
             }

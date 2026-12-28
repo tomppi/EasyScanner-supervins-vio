@@ -918,13 +918,26 @@ def isolate_object_only_points(
     pre_cells: Dict[Tuple[int, int], float] = tbl["cells"]
 
     # Stage 0: Re-anchor pre-scan table plane & 15 mm local heightmap to crisp post-BA table points
-    # strictly OUTSIDE the object's high-elevation shadow (removes any 1–2 mm VIO->BA residual shift!).
+    # strictly OUTSIDE the object's high-elevation shadow (removes any VIO->BA residual Z shift,
+    # even 15-40 mm global Z shifts from 6-DoF BA!).
     h_prior = pts @ n_prior + d_prior
     n_tbl = n_prior
     d_tbl = d_prior
     reanchored = False
 
-    hi_mask = h_prior >= 0.010
+    # First estimate any global Z offset of the post-BA desk relative to the pre-scan table plane
+    # from the lowest-elevation floor band (p08..p20) so a 15-30 mm Global BA shift doesn't make
+    # `hi_mask` accidentally shadow the entire desk!
+    z_floor_shift = 0.0
+    if len(h_prior) >= 200:
+        h_p12 = float(np.percentile(h_prior, 12.0))
+        if abs(h_p12) <= 0.060:
+            floor_band = h_prior[np.abs(h_prior - h_p12) <= 0.008]
+            if len(floor_band) >= 100:
+                z_floor_shift = float(np.median(floor_band))
+    h_est = h_prior - z_floor_shift
+
+    hi_mask = h_est >= 0.010
     shadow_keys = np.empty(0, dtype=np.int64)
     if int(np.count_nonzero(hi_mask)) >= 20:
         sh_gx = np.floor(pts[hi_mask, 0] / cell_m).astype(np.int64)
@@ -942,7 +955,7 @@ def isolate_object_only_points(
     all_cgy = np.floor(pts[:, 1] / cell_m).astype(np.int64)
     all_ckeys = _pack_cell_keys(all_cgx, all_cgy)
     not_shadow = ~np.isin(all_ckeys, shadow_keys) if len(shadow_keys) > 0 else np.ones(len(pts), dtype=bool)
-    tbl_cand = not_shadow & (np.abs(h_prior) <= 0.012)
+    tbl_cand = not_shadow & (np.abs(h_est) <= 0.012)
 
     if int(np.count_nonzero(tbl_cand)) >= 200:
         tpts = pts[tbl_cand]
@@ -962,15 +975,13 @@ def isolate_object_only_points(
 
     # Build combined 15 mm local table heightmap: post-BA table cells (outside object shadow) +
     # transformed pre-scan cells (fills underneath the object!).
-    # Shift pre-scan cells by median offset between post-BA and pre-scan planes so both agree cleanly.
+    # Note: `pre_cells` already store local surface bow relative to the plane (`hv` in metres),
+    # and `n_tbl, d_tbl` already absorbed any global VIO->BA plane shift, so preserve `hv` directly!
     cell_map: Dict[int, float] = {}
     if pre_cells:
-        plane_shift = 0.0
-        if reanchored and int(np.count_nonzero(tbl_cand)) >= 50:
-            plane_shift = float(np.median(h_plane[tbl_cand] - h_prior[tbl_cand]))
         for (gx, gy), hv in pre_cells.items():
             ck = (int(gx) << 32) ^ (int(gy) & 0xFFFFFFFF)
-            cell_map[ck] = float(np.clip(hv + plane_shift, -0.008, 0.008))
+            cell_map[ck] = float(np.clip(hv, -0.008, 0.008))
 
     post_tbl_mask = not_shadow & (np.abs(h_plane) <= 0.008)
     if int(np.count_nonzero(post_tbl_mask)) >= 50:
@@ -2028,29 +2039,333 @@ def compute_f32_cloud_span_mm(xyz_f32_path: Path) -> float:
         return 0.0
 
 
+def map_q8_to_cloud_u8(
+    xyz_f32_path: Path,
+    session_dir: Path,
+    out_q8_path: Path,
+    max_match_mm: float = 3.0,
+    num_threads: int = 8,
+) -> bool:
+    """
+    Maps exact per-point laser stripe quality (`0..255` from `laser/fNNNNN.q8` sidecars) onto a
+    cleaned packed `[N, 3]` float32 metres cloud using posed `frames.csv` trajectories.
+    Returns True if `out_q8_path` was written with 1 byte per point, False if `.q8` sidecars are absent.
+    """
+    if not xyz_f32_path.is_file() or not (session_dir / "frames.csv").is_file():
+        return False
+    las_dir = session_dir / "laser"
+    if not las_dir.is_dir():
+        return False
+    q8_files = list(las_dir.glob("f*.q8"))
+    if not q8_files:
+        return False
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return False
+
+    raw_x = np.fromfile(str(xyz_f32_path), dtype=np.float32)
+    n_pts = raw_x.size // 3
+    if n_pts < 16:
+        return False
+    pts = raw_x[: n_pts * 3].reshape(n_pts, 3)
+    finite = np.all(np.isfinite(pts), axis=1)
+    if not np.any(finite):
+        return False
+    lo = pts[finite].min(axis=0) - 0.020
+    hi = pts[finite].max(axis=0) + 0.020
+
+    raw_p_list: List[np.ndarray] = []
+    raw_q_list: List[np.ndarray] = []
+    try:
+        with open(session_dir / "frames.csv", "r", encoding="utf-8", errors="ignore") as f:
+            rd = csv.reader(f)
+            hdr = next(rd, None)
+            if not hdr or "frame" not in hdr or "vio_pose16" not in hdr:
+                return False
+            i_fr = hdr.index("frame")
+            i_vio = hdr.index("vio_pose16")
+            for row in rd:
+                if not row or len(row) <= max(i_fr, i_vio):
+                    continue
+                vstr = row[i_vio].strip()
+                if len(vstr) < 20:
+                    continue
+                try:
+                    fr = int(row[i_fr])
+                except ValueError:
+                    continue
+                lf = las_dir / f"f{fr:05d}.f32"
+                qf = las_dir / f"f{fr:05d}.q8"
+                if not (lf.is_file() and qf.is_file()):
+                    continue
+                pc_raw = np.fromfile(str(lf), dtype=np.float32)
+                n_pc = pc_raw.size // 3
+                q8 = np.fromfile(str(qf), dtype=np.uint8)
+                if n_pc <= 0 or q8.size != n_pc:
+                    continue
+                pc = pc_raw[: n_pc * 3].reshape(n_pc, 3).astype(np.float64) * 1e-3
+                m16 = np.fromstring(vstr, sep=" ", dtype=np.float64)
+                if m16.size != 16 or not np.all(np.isfinite(m16)):
+                    continue
+                M = m16.reshape(4, 4)
+                R, t = M[:3, :3], M[:3, 3]
+                pw = (pc - t[None, :]) @ R
+                in_b = np.all((pw >= lo[None, :]) & (pw <= hi[None, :]), axis=1)
+                if np.any(in_b):
+                    raw_p_list.append(pw[in_b].astype(np.float32))
+                    raw_q_list.append(q8[in_b])
+    except Exception:
+        return False
+
+    if not raw_p_list:
+        return False
+    rp = np.vstack(raw_p_list)
+    rq = np.concatenate(raw_q_list)
+    # Subsample raw sweep index mildly if gigantic (> 4M pts) so KDTree stays fast & low-RAM
+    if len(rp) > 4_000_000:
+        stride = max(2, len(rp) // 4_000_000)
+        rp = rp[::stride]
+        rq = rq[::stride]
+    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+    tree = cKDTree(rp)
+    d, idx = tree.query(pts, k=1, workers=workers)
+    max_d_m = max(0.0005, float(max_match_mm) * 1e-3)
+    out_q8 = np.where(d <= max_d_m, rq[np.minimum(idx, len(rq) - 1)], 128).astype(np.uint8)
+    out_q8_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_q = out_q8_path.with_suffix(".u8.tmp")
+    out_q8.tofile(str(tmp_q))
+    os.replace(tmp_q, out_q8_path)
+    return True
+
+
+def estimate_visual_ba_sss_mm(
+    session_dir: Path,
+    ba_ply_path: Path,
+    num_threads: int = 8,
+) -> Dict[str, Any]:
+    """
+    Measures differential subsurface-scattering (SSS) laser penetration directly in the exact
+    post-BA (pre-P2Pl) coordinate frame by comparing surface-only Visual-BA 3D landmarks against
+    same-frame laser sweeps on the opaque supporting desk vs elevated object walls (`z > 5 mm`).
+    Returns `sss_est_mm` clamped to `[0.0, 0.45]` (strictly `0.0` unless statistically confident
+    at >= 2.0 sigma with `n_desk >= 80` and `n_wall >= 25`).
+    """
+    out: Dict[str, Any] = {
+        "sss_est_mm": 0.0,
+        "confident": False,
+        "n_desk": 0,
+        "n_wall": 0,
+        "desk_med_mm": None,
+        "wall_med_mm": None,
+    }
+    if not ba_ply_path.is_file() or not (session_dir / "frames.csv").is_file():
+        return out
+    las_dir = session_dir / "laser"
+    if not las_dir.is_dir():
+        return out
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return out
+
+    try:
+        ba_pts, _ = load_ba_points_with_cov_meters(ba_ply_path)
+        if ba_pts is None or len(ba_pts) < 120:
+            return out
+
+        # Sample every Nth posed laser sweep (target ~700 sweeps for < 0.8 s runtime).
+        rows_posed: List[Tuple[int, np.ndarray]] = []
+        with open(session_dir / "frames.csv", "r", encoding="utf-8", errors="ignore") as f:
+            rd = csv.reader(f)
+            hdr = next(rd, None)
+            if not hdr or "frame" not in hdr or "vio_pose16" not in hdr:
+                return out
+            i_fr, i_vio = hdr.index("frame"), hdr.index("vio_pose16")
+            for row in rd:
+                if not row or len(row) <= max(i_fr, i_vio):
+                    continue
+                vstr = row[i_vio].strip()
+                if len(vstr) < 20:
+                    continue
+                try:
+                    fr = int(row[i_fr])
+                except ValueError:
+                    continue
+                if not (las_dir / f"f{fr:05d}.f32").is_file():
+                    continue
+                m16 = np.fromstring(vstr, sep=" ", dtype=np.float64)
+                if m16.size == 16 and np.all(np.isfinite(m16)):
+                    rows_posed.append((fr, m16.reshape(4, 4)))
+        if len(rows_posed) < 20:
+            return out
+        stride = max(1, len(rows_posed) // 700)
+        pts_l: List[np.ndarray] = []
+        cam_l: List[np.ndarray] = []
+        for fr, M in rows_posed[::stride]:
+            pc_raw = np.fromfile(str(las_dir / f"f{fr:05d}.f32"), dtype=np.float32)
+            n_pc = pc_raw.size // 3
+            if n_pc <= 0:
+                continue
+            pc = pc_raw[: n_pc * 3].reshape(n_pc, 3).astype(np.float64) * 1e-3
+            R, t = M[:3, :3], M[:3, 3]
+            pw = (pc - t[None, :]) @ R
+            cw = -R.T @ t
+            pts_l.append(pw.astype(np.float32))
+            cam_l.append(np.repeat(cw.astype(np.float32)[None, :], n_pc, axis=0))
+        if not pts_l:
+            return out
+        raw_p = np.vstack(pts_l).astype(np.float64)
+        raw_c = np.vstack(cam_l).astype(np.float64)
+
+        # Voxel downsample to 1.0 mm (min 3 hits) for fast clean surface normal estimation.
+        inv_v = 1000.0
+        ijk = np.floor(raw_p * inv_v).astype(np.int64)
+        ijkr = ijk - ijk.min(axis=0)
+        sy = int(ijkr[:, 1].max()) + 2
+        sz = int(ijkr[:, 2].max()) + 2
+        keys = (ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2]
+        _, inv_i, cnts = np.unique(keys, return_inverse=True, return_counts=True)
+        ok_v = cnts >= 3
+        if int(np.count_nonzero(ok_v)) < 200:
+            return out
+        ck = cnts[ok_v].astype(np.float64)
+        sp = np.column_stack([np.bincount(inv_i, weights=raw_p[:, c])[ok_v] / ck for c in range(3)])
+        sc = np.column_stack([np.bincount(inv_i, weights=raw_c[:, c])[ok_v] / ck for c in range(3)])
+
+        # Estimate dominant horizontal desk plane via RANSAC on lowest 35% of Z.
+        z_cut = float(np.percentile(sp[:, 2], 35.0)) + 0.015
+        low_pts = sp[sp[:, 2] <= z_cut]
+        if len(low_pts) < 100:
+            return out
+        if len(low_pts) > 30_000:
+            low_pts = low_pts[:: max(1, len(low_pts) // 30_000)]
+        rng = np.random.default_rng(42)
+        best_cnt = 0
+        best_plane = None
+        for _ in range(200):
+            idx3 = rng.choice(len(low_pts), 3, replace=False)
+            p0, p1, p2 = low_pts[idx3]
+            n = np.cross(p1 - p0, p2 - p0)
+            ln = float(np.linalg.norm(n))
+            if ln < 1e-9:
+                continue
+            n /= ln
+            if n[2] < 0.0:
+                n = -n
+            if n[2] < 0.90:
+                continue
+            d = -float(np.dot(n, p0))
+            inl = np.abs(low_pts @ n + d) < 0.0020
+            cnt = int(np.count_nonzero(inl))
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_plane = (n, d, inl)
+        if best_plane is None or best_cnt < 80:
+            return out
+        n_d, d_d, inl_d = best_plane
+        pin = low_pts[inl_d]
+        cin = pin.mean(axis=0)
+        _, _, vh = np.linalg.svd(pin - cin, full_matrices=False)
+        n_d = vh[-1]
+        if n_d[2] < 0.0:
+            n_d = -n_d
+        d_d = -float(np.dot(n_d, cin))
+
+        # Match BA landmarks within 6 mm of laser surface voxels and compute outward normals locally.
+        workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+        stree = cKDTree(sp)
+        dba, iba = stree.query(ba_pts, k=1, distance_upper_bound=0.006, workers=workers)
+        valid_ba = np.nonzero(iba < len(sp))[0]
+        if len(valid_ba) < 120:
+            return out
+
+        desk_d: List[float] = []
+        wall_d: List[float] = []
+        for bi in valid_ba:
+            si = int(iba[bi])
+            ps = sp[si]
+            _, inb = stree.query(ps, k=24, distance_upper_bound=0.005)
+            inb = inb[inb < len(sp)]
+            if len(inb) < 10:
+                continue
+            nb = sp[inb]
+            mu = nb.mean(axis=0)
+            xc = nb - mu
+            evals, evecs = np.linalg.eigh((xc.T @ xc) / len(nb))
+            if evals[1] < 1e-10 or (evals[0] / evals[1]) > 0.18:
+                continue
+            n_out = evecs[:, 0]
+            if float(np.dot(n_out, sc[si] - mu)) < 0.0:
+                n_out = -n_out
+            signed_mm = float(np.dot(n_out, ba_pts[bi] - mu) * 1000.0)
+            if abs(signed_mm) > 4.5:
+                continue
+            z_mm = float((np.dot(ps, n_d) + d_d) * 1000.0)
+            nz_abs = abs(float(np.dot(n_out, n_d)))
+            if abs(z_mm) < 3.0 and nz_abs > 0.85:
+                desk_d.append(signed_mm)
+            elif z_mm > 5.0 and nz_abs < 0.45:
+                wall_d.append(signed_mm)
+
+        out["n_desk"] = len(desk_d)
+        out["n_wall"] = len(wall_d)
+        if len(desk_d) < 80 or len(wall_d) < 25:
+            return out
+        da = np.asarray(desk_d, dtype=np.float64)
+        wa = np.asarray(wall_d, dtype=np.float64)
+        d_med = float(np.median(da))
+        w_med = float(np.median(wa))
+        d_se = 1.4826 * float(np.median(np.abs(da - d_med))) / math.sqrt(len(da))
+        w_se = 1.4826 * float(np.median(np.abs(wa - w_med))) / math.sqrt(len(wa))
+        se_comb = math.hypot(d_se, w_se)
+        diff = w_med - d_med
+        out["desk_med_mm"] = round(d_med, 4)
+        out["wall_med_mm"] = round(w_med, 4)
+        out["se_mm"] = round(se_comb, 4)
+        if diff >= max(0.08, 2.0 * se_comb):
+            out["confident"] = True
+            out["sss_est_mm"] = round(float(np.clip(diff, 0.0, 0.45)), 3)
+        return out
+    except Exception:
+        return out
+
+
 def clean_cloud_anti_knot(
     world_xyz_f32_path: Path,
     world_cam_f32_path: Path,
     point_count: int,
     out_xyz_f32_path: Path,
     out_cam_f32_path: Path,
-    voxel_fuse_mm: float = 0.55,
-    min_voxel_hits: int = 2,
+    voxel_fuse_mm: float = 0.0,
+    min_voxel_hits: int = 1,
     sor_k: int = 16,
     sor_sigma: float = 1.5,
     mls_passes: int = 2,
-    mls_radius_mm: float = 3.5,
+    mls_radius_mm: float = 2.5,
     mls_max_shift_mm: float = 1.2,
     num_threads: int = 8,
+    world_q8_u8_path: Optional[Path] = None,
+    albedo_step_filter: bool = True,
+    sss_comp_mm: float = 0.0,
+    sss_wall_only: bool = True,
 ) -> Dict[str, Any]:
     """
-    Eliminates Poisson coral knots / double-walled noise blisters before normal estimation:
-      1. Multi-hit voxel fusion (`min_voxel_hits`, with automatic fallback if a scan is sparse)
-         drops single-hit off-wall halo points.
-      2. Statistical Outlier Removal (SOR, MAD-based) prunes residual floating halo points.
-      3. Planarity-gated Moving Least Squares (MLS) pull-to-middle collapses wall scatter onto
-         the local mid-plane while gating by `(l1 - l0) / l2` and clamping shift to `<= 1.2 mm`
+    Eliminates Poisson coral knots / double-walled noise blisters while preserving 100% of real walls:
+      1. Optional dim-edge suppression (`q8 < 75` within 4 mm of `q8 >= 85`) strips albedo-step spikes
+         without touching uniform dark surfaces.
+      2. Multi-hit voxel fusion (`min_voxel_hits`, with automatic fallback if a scan is sparse)
+         averages duplicate hits and drops single-hit off-wall halo voxels.
+      3. Local radius floater filter (`>= 8` neighbors within `max(2.5, 5.5 * voxel_fuse_mm)`)
+         prunes true isolated floaters without ever wiping sparse vertical walls when a flat desk
+         dominates the scene (replaces global MAD SOR).
+      4. Planarity-gated Moving Least Squares (MLS) pull-to-middle collapses wall scatter onto the
+         local mid-plane while gating by `(l1 - l0) / l2` and clamping shift to `<= mls_max_shift_mm`
          so 90 deg corners, edges, and fine gaps stay sharp.
+      5. Optional strictly planarity-gated `q8` albedo-step bridge (`lambda0/lambda1 < 0.04`) flattens
+         sharp ink/albedo contrast dipoles using surrounding uniform-albedo wall neighbors.
+      6. Optional Visual-BA SSS outward compensation (`sss_comp_mm`) shifts translucent low/mid-`q8`
+         surfaces outward along camera-oriented surface normals.
     """
     t0 = time.time()
     raw_x = np.fromfile(str(world_xyz_f32_path), dtype=np.float32)
@@ -2067,6 +2382,42 @@ def clean_cloud_anti_knot(
     cams = cam[finite].astype(np.float64, copy=False)
     if len(pts) < 16:
         raise ValueError("Too few finite points for anti-knot cleaning")
+
+    q_arr: Optional[np.ndarray] = None
+    if world_q8_u8_path is not None and world_q8_u8_path.is_file():
+        try:
+            raw_q = np.fromfile(str(world_q8_u8_path), dtype=np.uint8)
+            if raw_q.size >= n_in:
+                q_arr = raw_q[:n_in][finite].astype(np.float64)
+        except Exception:
+            q_arr = None
+
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+        has_kdtree = True
+    except Exception:
+        has_kdtree = False
+    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
+
+    # 0. Optional dim-edge albedo-step spike filter before voxel fusion:
+    # Only drops dim points (q8 < 75) sitting within 4 mm of a crisp surface (q8 >= 85),
+    # preserving uniform dark objects completely while stripping black-Sharpie/albedo-edge spikes.
+    q_edge_dropped = 0
+    if has_kdtree and albedo_step_filter and q_arr is not None and len(pts) > 64:
+        dim_m = q_arr < 75.0
+        hi_m = q_arr >= 85.0
+        n_dim = int(np.count_nonzero(dim_m))
+        if n_dim > 0 and int(np.count_nonzero(hi_m)) >= 64:
+            hi_tree = cKDTree(pts[hi_m])
+            d_hi, _ = hi_tree.query(pts[dim_m], k=1, workers=workers)
+            drop_loc = d_hi < 0.0040
+            if int(np.count_nonzero(drop_loc)) > 0 and (len(pts) - int(np.count_nonzero(drop_loc))) >= 64:
+                keep_q = np.ones(len(pts), dtype=bool)
+                keep_q[np.nonzero(dim_m)[0][drop_loc]] = False
+                q_edge_dropped = int(np.count_nonzero(drop_loc))
+                pts = pts[keep_q]
+                cams = cams[keep_q]
+                q_arr = q_arr[keep_q]
 
     # 1. Multi-hit voxel fusion (averages duplicate hits & rejects sparse off-wall halo voxels).
     eff_hits = max(1, int(min_voxel_hits))
@@ -2096,71 +2447,222 @@ def clean_cloud_anti_knot(
         ck = counts[keep].astype(np.float64)
         pts = np.column_stack([sx[keep] / ck, sy_w[keep] / ck, sz_w[keep] / ck])
         cams = np.column_stack([cx[keep] / ck, cy[keep] / ck, cz[keep] / ck])
+        if q_arr is not None:
+            sq = np.bincount(inv_idx, weights=q_arr)
+            q_arr = sq[keep] / ck
     else:
         pts = pts.copy()
         cams = cams.copy()
+        if q_arr is not None:
+            q_arr = q_arr.copy()
 
     after_vox = len(pts)
     sor_dropped = 0
 
-    try:
-        from scipy.spatial import cKDTree  # type: ignore
-        has_kdtree = True
-    except Exception:
-        has_kdtree = False
-
-    workers = max(1, min(8, int(num_threads) if num_threads > 0 else (os.cpu_count() or 4)))
-
-    # 2. Robust MAD-based Statistical Outlier Removal (SOR).
-    k_sor = int(sor_k)
+    # 2. Local Radius Floater Filter (100% wall-preserving replacement for global MAD SOR!):
+    # Keeps every point with >= 8 neighbors inside `rad_mm` so sparse vertical walls beside a
+    # hyper-dense flat desk are NEVER carved into holes, while true off-wall specks are stripped.
     sig_sor = float(sor_sigma)
-    if has_kdtree and k_sor > 0 and sig_sor > 0.0 and len(pts) > k_sor + 24:
+    if has_kdtree and int(sor_k) > 0 and sig_sor > 0.0 and len(pts) > 32:
+        base_rad_mm = max(2.5, 5.5 * max(0.35, vox_mm if vox_mm > 0.05 else 0.55))
+        scale_r = float(np.clip(sig_sor / 1.5, 0.65, 2.0))
+        rad_m = (base_rad_mm * scale_r) * 1e-3
+        min_nb = 8
         tree = cKDTree(pts)
-        dists, _ = tree.query(pts, k=k_sor + 1, workers=workers)
-        md = dists[:, 1:].mean(axis=1)
-        med = float(np.median(md))
-        mad = 1.4826 * float(np.median(np.abs(md - med))) + 1e-9
-        thresh = med + sig_sor * mad
-        keep_sor = md <= thresh
-        if int(np.count_nonzero(keep_sor)) >= max(200, len(pts) // 2):
-            sor_dropped = int(len(pts) - np.count_nonzero(keep_sor))
-            pts = pts[keep_sor]
-            cams = cams[keep_sor]
+        dists, _ = tree.query(pts, k=min_nb + 1, workers=workers)
+        keep_rf = dists[:, -1] <= rad_m
+        if int(np.count_nonzero(keep_rf)) >= max(200, len(pts) // 2):
+            sor_dropped = int(len(pts) - np.count_nonzero(keep_rf))
+            pts = pts[keep_rf]
+            cams = cams[keep_rf]
+            if q_arr is not None:
+                q_arr = q_arr[keep_rf]
 
-    # 3. Planarity-gated MLS pull-to-middle (chunked so large full-scene clouds stay low-RAM).
+    # 2b. Optional local q8-contrast anomaly weights (for Sharpie/albedo transitions):
+    # Uniform dark or uniform bright surfaces keep anom_score = 0 (w_anchor = 1.0).
+    w_anchor: Optional[np.ndarray] = None
+    is_albedo_anom: Optional[np.ndarray] = None
+    if has_kdtree and albedo_step_filter and q_arr is not None and len(pts) > 128:
+        n_v = len(pts)
+        # For very dense clouds (> 350k pts), build the q8 reference tree on a fast 0.60 mm spatial
+        # proxy so `k=48` always spans the full ~8 mm contrast neighborhood and runs in < 0.5 s.
+        if n_v > 350_000:
+            ijk_q = np.floor(pts * (1000.0 / 0.60)).astype(np.int64)
+            ijk_qr = ijk_q - ijk_q.min(axis=0)
+            sy_q = int(ijk_qr[:, 1].max()) + 2
+            sz_q = int(ijk_qr[:, 2].max()) + 2
+            keys_q = (ijk_qr[:, 0] * sy_q + ijk_qr[:, 1]) * sz_q + ijk_qr[:, 2]
+            _, inv_q, cnts_q = np.unique(keys_q, return_inverse=True, return_counts=True)
+            ck_q = cnts_q.astype(np.float64)
+            q_ref_pts = np.column_stack([
+                np.bincount(inv_q, weights=pts[:, 0]) / ck_q,
+                np.bincount(inv_q, weights=pts[:, 1]) / ck_q,
+                np.bincount(inv_q, weights=pts[:, 2]) / ck_q,
+            ])
+            q_ref_val = np.bincount(inv_q, weights=q_arr) / ck_q
+        else:
+            q_ref_pts = pts
+            q_ref_val = q_arr
+        n_qr = len(q_ref_pts)
+        tree_q = cKDTree(q_ref_pts)
+        k_q = min(48, n_qr)
+        q_pad = np.append(q_ref_val, np.nan)
+        anom_score = np.zeros(n_v, dtype=np.float64)
+        chunk_q = 40_000
+        for st_i in range(0, n_v, chunk_q):
+            en_i = min(n_v, st_i + chunk_q)
+            _, inb_q = tree_q.query(pts[st_i:en_i], k=k_q, distance_upper_bound=0.008, workers=workers)
+            q_nb = q_pad[np.minimum(inb_q, n_qr)]
+            q_med = np.nanmedian(q_nb, axis=1)
+            q_iqr = np.nanpercentile(q_nb, 75, axis=1) - np.nanpercentile(q_nb, 25, axis=1)
+            q_dev = np.abs(q_arr[st_i:en_i] - q_med)
+            sc_blk = np.maximum((q_dev - 10.0) / 15.0, (q_iqr - 18.0) / 20.0)
+            anom_score[st_i:en_i] = np.clip(np.nan_to_num(sc_blk, nan=0.0), 0.0, 1.0)
+        if np.any(anom_score > 0.25):
+            is_albedo_anom = anom_score > 0.25
+            w_anchor = np.exp(-3.5 * anom_score)
+
+    # 3. True-Radius Spatial Proxy-Plane Planarity-Gated MLS Pull-to-Middle (zero points removed!).
+    # Fits local tangent planes on a density-weighted spatial proxy grid (`cell = radius / 4.2`) so
+    # `k_mls = 48` ALWAYS spans the true physical patch radius regardless of point density (fixes
+    # the dense-cloud bug where `k = 48` collapsed to a 0.78 mm sphere and disabled MLS), then
+    # projects 100% of all input points onto the Huber-centered plane with planarity edge gating.
     passes = max(0, min(4, int(mls_passes)))
-    r_m = max(0.001, min(0.015, float(mls_radius_mm) * 0.001))
+    r_m = max(0.0010, min(0.015, float(mls_radius_mm) * 0.001))
     max_shift_m = max(0.0002, min(0.004, float(mls_max_shift_mm) * 0.001))
-    if has_kdtree and passes > 0 and len(pts) > 64:
-        k_mls = min(48, len(pts))
-        sig2 = (0.5 * r_m) ** 2
+    out_nrm: Optional[np.ndarray] = None
+    need_normals = float(sss_comp_mm) > 0.01
+    eff_passes = max(passes, 1 if need_normals else 0)
+    if has_kdtree and eff_passes > 0 and len(pts) > 64:
+        sig2 = (0.55 * r_m) ** 2
         chunk_sz = 40_000
-        for _ in range(passes):
-            tree = cKDTree(pts)
-            pts_next = pts.copy()
+        proxy_mm = float(np.clip(float(mls_radius_mm) / 4.2, 0.30, 0.85))
+        inv_proxy = 1000.0 / proxy_mm
+        if need_normals:
+            out_nrm = np.zeros_like(pts)
+        for p_i in range(eff_passes):
+            do_shift = p_i < passes
+            record_n = need_normals and (p_i == eff_passes - 1)
+            # Build density-weighted proxy cloud strictly for plane fitting (never drops output pts!).
+            ijk_p = np.floor(pts * inv_proxy).astype(np.int64)
+            ijk_pr = ijk_p - ijk_p.min(axis=0)
+            sy_p = int(ijk_pr[:, 1].max()) + 2
+            sz_p = int(ijk_pr[:, 2].max()) + 2
+            keys_p = (ijk_pr[:, 0] * sy_p + ijk_pr[:, 1]) * sz_p + ijk_pr[:, 2]
+            _, inv_p, cnts_p = np.unique(keys_p, return_inverse=True, return_counts=True)
+            kp = cnts_p >= 2
+            if int(np.count_nonzero(kp)) < min(400, max(64, len(cnts_p) // 3)):
+                kp = cnts_p >= 1
+            ck_p = cnts_p[kp].astype(np.float64)
+            p_ref = np.column_stack([
+                np.bincount(inv_p, weights=pts[:, 0])[kp] / ck_p,
+                np.bincount(inv_p, weights=pts[:, 1])[kp] / ck_p,
+                np.bincount(inv_p, weights=pts[:, 2])[kp] / ck_p,
+            ])
+            w_ref = np.sqrt(ck_p)
+            if w_anchor is not None:
+                wa_ref = np.bincount(inv_p, weights=w_anchor)[kp] / ck_p
+                w_ref = w_ref * np.clip(wa_ref, 0.05, 1.0)
+
+            n_ref = len(p_ref)
+            k_mls = min(48, n_ref)
+            tree = cKDTree(p_ref)
+            pts_next = pts.copy() if do_shift else pts
             for start in range(0, len(pts), chunk_sz):
                 end = min(len(pts), start + chunk_sz)
                 q_pts = pts[start:end]
                 dists, idx_nb = tree.query(q_pts, k=k_mls, distance_upper_bound=r_m, workers=workers)
-                valid = idx_nb < len(pts)
-                safe_idx = np.where(valid, idx_nb, 0)
-                nb_pts = pts[safe_idx]
-                w = np.where(valid, np.exp(-0.5 * (dists * dists) / sig2), 0.0)
-                wsum = w.sum(axis=1, keepdims=True)
-                ok = wsum[:, 0] > 1e-6
+                valid = (idx_nb < n_ref) & np.isfinite(dists)
+                ok = valid.sum(axis=1) >= 8
                 if not np.any(ok):
                     continue
-                mu = (nb_pts * w[:, :, None]).sum(axis=1) / np.maximum(wsum, 1e-12)
+                vi = np.nonzero(ok)[0]
+                safe_idx = np.where(valid[vi], idx_nb[vi], 0)
+                nb_pts = p_ref[safe_idx]
+                w = np.where(
+                    valid[vi],
+                    np.exp(-0.5 * (np.minimum(dists[vi], r_m) ** 2) / sig2) * w_ref[safe_idx],
+                    0.0,
+                )
+                wsum = np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+                mu = (nb_pts * w[:, :, None]).sum(axis=1) / wsum
                 diff = nb_pts - mu[:, None, :]
-                cov = np.einsum("nk,nki,nkj->nij", w, diff, diff) / np.maximum(wsum[:, :, None], 1e-12)
+                cov = np.einsum("nk,nki,nkj->nij", w, diff, diff) / wsum[:, :, None]
                 evals, evecs = np.linalg.eigh(cov)
                 nrm = evecs[:, :, 0]
-                planarity = (evals[:, 1] - evals[:, 0]) / np.maximum(evals[:, 2], 1e-12)
-                alpha = np.clip((planarity - 0.15) / 0.35, 0.0, 1.0) * 0.85
-                dn = np.sum((q_pts - mu) * nrm, axis=1)
-                shift = np.clip(dn, -max_shift_m, max_shift_m) * alpha
-                pts_next[start:end][ok] = q_pts[ok] - shift[ok, None] * nrm[ok]
-            pts = pts_next
+                if record_n and out_nrm is not None:
+                    vdir = cams[start + vi] - mu
+                    flip = np.sum(nrm * vdir, axis=1) < 0.0
+                    nrm_out = np.where(flip[:, None], -nrm, nrm)
+                    out_nrm[start + vi] = nrm_out
+                if do_shift:
+                    planarity = (evals[:, 1] - evals[:, 0]) / np.maximum(evals[:, 2], 1e-12)
+                    alpha = np.clip((planarity - 0.20) / 0.35, 0.0, 1.0) * 0.90
+                    # 1-step Huber IRLS normal re-centering so drifted outer halos cannot bias the plane.
+                    h_nb = np.einsum("nki,ni->nk", diff, nrm)
+                    h_del = 0.00025
+                    wh = w * np.where(np.abs(h_nb) <= h_del, 1.0, h_del / np.maximum(np.abs(h_nb), 1e-9))
+                    h_c = np.sum(wh * h_nb, axis=1) / np.maximum(wh.sum(axis=1), 1e-12)
+                    dn = np.sum((q_pts[vi] - mu) * nrm, axis=1) - h_c
+                    shift = np.clip(dn, -max_shift_m, max_shift_m) * alpha
+                    pts_next[start + vi] = q_pts[vi] - shift[:, None] * nrm
+            if do_shift:
+                pts = pts_next
+
+    # 3b. Strictly planarity-gated albedo-step bridge (only on high-contrast q8 transition zones
+    # surrounded laterally by >= 16 flat uniform-albedo neighbors; preserves corners & 0.5 mm gaps).
+    albedo_bridged = 0
+    if has_kdtree and passes > 0 and is_albedo_anom is not None and w_anchor is not None:
+        clean_mask = w_anchor > 0.65
+        if int(np.count_nonzero(clean_mask)) > 100:
+            clean_pts = pts[clean_mask]
+            clean_tree = cKDTree(clean_pts)
+            anom_idx = np.nonzero(is_albedo_anom)[0]
+            # Cap bridge query batch cleanly to keep interactive latency low on multi-million-pt scenes
+            if 0 < len(anom_idx) <= 80_000:
+                nc = len(clean_pts)
+                k_br = min(48, nc)
+                dc, ic = clean_tree.query(pts[anom_idx], k=k_br, distance_upper_bound=0.009, workers=workers)
+                for ka, idx_pt in enumerate(anom_idx):
+                    vld = ic[ka] < nc
+                    ii = ic[ka, vld]
+                    if len(ii) < 16:
+                        continue
+                    nb = clean_pts[ii]
+                    mu = nb.mean(axis=0)
+                    xc = nb - mu
+                    evals, evecs = np.linalg.eigh((xc.T @ xc) / len(nb))
+                    if evals[1] < 2e-6 or (evals[0] / evals[1]) > 0.04:
+                        continue
+                    dp = pts[idx_pt] - mu
+                    u1 = float(np.dot(dp, evecs[:, 1]))
+                    u2 = float(np.dot(dp, evecs[:, 2]))
+                    if (u1 * u1) / (evals[1] + 1e-12) + (u2 * u2) / (evals[2] + 1e-12) > 2.2:
+                        continue
+                    nrm = evecs[:, 0]
+                    if float(np.dot(nrm, cams[idx_pt] - mu)) < 0.0:
+                        nrm = -nrm
+                    dist_p = float(np.dot(pts[idx_pt] - mu, nrm))
+                    sh = float(np.clip(-dist_p, -0.0032, 0.0032))
+                    pts[idx_pt] = pts[idx_pt] + sh * nrm
+                    if out_nrm is not None:
+                        out_nrm[idx_pt] = nrm
+                    albedo_bridged += 1
+
+    # 4. Optional Visual-BA SSS outward compensation on translucent low/mid-q8 plastic surfaces.
+    # When `sss_wall_only` is True, smoothly attenuates SSS on horizontal surfaces (`|n_z| > 0.65`)
+    # so translucent vertical walls are compensated without inflating overall Z height.
+    sss_mm_clamped = float(np.clip(float(sss_comp_mm), 0.0, 0.50))
+    if sss_mm_clamped > 0.01 and out_nrm is not None:
+        has_n = np.linalg.norm(out_nrm, axis=1) > 0.5
+        if q_arr is not None:
+            sss_w = np.clip((200.0 - q_arr) / 70.0, 0.0, 1.0) * has_n
+        else:
+            sss_w = has_n.astype(np.float64)
+        if sss_wall_only:
+            w_vert = np.clip((0.65 - np.abs(out_nrm[:, 2])) / 0.35, 0.0, 1.0)
+            sss_w = sss_w * w_vert
+        pts = pts + (sss_w * (sss_mm_clamped * 1e-3))[:, None] * out_nrm
 
     out_xyz_f32_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_x = out_xyz_f32_path.with_suffix(".f32.tmp")
@@ -2172,11 +2674,16 @@ def clean_cloud_anti_knot(
 
     return {
         "input_points": int(n_in),
+        "q_edge_dropped": int(q_edge_dropped),
         "after_voxel_points": int(after_vox),
         "output_points": int(len(pts)),
         "effective_min_hits": int(eff_hits),
         "sor_dropped": int(sor_dropped),
+        "albedo_bridged": int(albedo_bridged),
+        "sss_comp_mm": round(sss_mm_clamped, 3),
+        "sss_wall_only": bool(sss_wall_only),
         "mls_passes": int(passes if has_kdtree else 0),
+        "mls_radius_mm": round(float(mls_radius_mm), 2),
         "clean_ms": round((time.time() - t0) * 1000.0, 1),
     }
 
@@ -2388,3 +2895,850 @@ def taubin_smooth_mesh_ply(
         "triangles": n_faces,
         "size_bytes": out_ply_path.stat().st_size,
     }
+
+
+# ==============================================================================
+# 480 Hz IMU MAP Pose De-Teleporting & Post-P2Pl Wall-Balanced Submap Alignment
+# ==============================================================================
+def _so3_exp(w: np.ndarray) -> np.ndarray:
+    th = float(np.linalg.norm(w))
+    if th < 1e-10:
+        return np.eye(3, dtype=np.float64)
+    k = w / th
+    K = np.array(
+        [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + math.sin(th) * K + (1.0 - math.cos(th)) * (K @ K)
+
+
+def _so3_log(R: np.ndarray) -> np.ndarray:
+    tr = float(np.clip((float(np.trace(R)) - 1.0) * 0.5, -1.0, 1.0))
+    th = math.acos(tr)
+    if th < 1e-8:
+        return np.zeros(3, dtype=np.float64)
+    s = th / (2.0 * math.sin(th))
+    return s * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=np.float64)
+
+
+def _rotmat_to_quat(R: np.ndarray) -> np.ndarray:
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        qw = 0.25 * s
+        qx = (R[2, 1] - R[1, 2]) / s
+        qy = (R[0, 2] - R[2, 0]) / s
+        qz = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + R[0, 0] - R[1, 1] - R[2, 2]))
+        qw = (R[2, 1] - R[1, 2]) / s
+        qx = 0.25 * s
+        qy = (R[0, 1] + R[1, 0]) / s
+        qz = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + R[1, 1] - R[0, 0] - R[2, 2]))
+        qw = (R[0, 2] - R[2, 0]) / s
+        qx = (R[0, 1] + R[1, 0]) / s
+        qy = 0.25 * s
+        qz = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + R[2, 2] - R[0, 0] - R[1, 1]))
+        qw = (R[1, 0] - R[0, 1]) / s
+        qx = (R[0, 2] + R[2, 0]) / s
+        qy = (R[1, 2] + R[2, 1]) / s
+        qz = 0.25 * s
+    q = np.array([qw, qx, qy, qz], dtype=np.float64)
+    n = float(np.linalg.norm(q))
+    if n < 1e-12:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    q /= n
+    if q[0] < 0.0:
+        q = -q
+    return q
+
+
+def imu_deteleport_frames_csv(
+    session_dir: Path,
+    wide_to_vio_td_shift_sec: float = 0.0,
+) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
+    """
+    Fixed-interval two-sided MAP IMU pose de-teleporter (runs right after Global BA, before P2Pl).
+    Uses exact camera-to-IMU extrinsics `(R_IC, t_IC)` from `vio_loop_trace.bin` and 480 Hz
+    accel/gyro samples from `imu.csv` to eliminate frame-to-frame VIO jump teleports while
+    strictly anchoring to Global BA poses via Huber IRLS (never open-loop extrapolates).
+    Also refreshes `vel_x/y/z` and `omega_x/y/z` for accurate rolling-shutter unwarping.
+    Returns `(stats_dict, deltas_6dof_or_none)`.
+    """
+    t0_wall = time.time()
+    csv_path = session_dir / "frames.csv"
+    imu_path = session_dir / "imu.csv"
+    vltr_path = session_dir / "vio_loop_trace.bin"
+    if not (csv_path.is_file() and imu_path.is_file() and vltr_path.is_file()):
+        return {"applied": False, "reason": "missing_imu_or_trace"}, None
+    if vltr_path.stat().st_size < 24 + 220 + 96:
+        return {"applied": False, "reason": "trace_too_short"}, None
+    try:
+        import scipy.sparse as sp  # type: ignore
+        import scipy.sparse.linalg as spla  # type: ignore
+    except Exception:
+        return {"applied": False, "reason": "scipy_unavailable"}, None
+
+    try:
+        with open(vltr_path, "rb") as f:
+            f.seek(24 + 220)
+            R_IC = np.array(struct.unpack("<9d", f.read(72)), dtype=np.float64).reshape(3, 3)
+            t_IC = np.array(struct.unpack("<3d", f.read(24)), dtype=np.float64)
+        if not (np.all(np.isfinite(R_IC)) and np.all(np.isfinite(t_IC))):
+            return {"applied": False, "reason": "nonfinite_extrinsics"}, None
+        det_r = float(np.linalg.det(R_IC))
+        ortho_err = float(np.max(np.abs(R_IC.T @ R_IC - np.eye(3))))
+        if det_r < 0.95 or ortho_err > 0.05 or float(np.linalg.norm(t_IC)) > 0.30:
+            return {"applied": False, "reason": f"bad_extrinsics_det={det_r:.3f}"}, None
+
+        acc_t_l: List[float] = []
+        acc_v_l: List[List[float]] = []
+        gyr_t_l: List[float] = []
+        gyr_v_l: List[List[float]] = []
+        with open(imu_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                p = line.split(",")
+                if len(p) < 5:
+                    continue
+                tag = p[0]
+                if tag == "a":
+                    acc_t_l.append(int(p[1]) * 1e-9)
+                    acc_v_l.append([float(p[2]), float(p[3]), float(p[4])])
+                elif tag == "g":
+                    gyr_t_l.append(int(p[1]) * 1e-9)
+                    gyr_v_l.append([float(p[2]), float(p[3]), float(p[4])])
+        if len(acc_t_l) < 200 or len(gyr_t_l) < 200:
+            return {"applied": False, "reason": "insufficient_imu_samples"}, None
+        acc_t = np.asarray(acc_t_l, dtype=np.float64)
+        acc_v = np.asarray(acc_v_l, dtype=np.float64)
+        gyr_t = np.asarray(gyr_t_l, dtype=np.float64)
+        gyr_v = np.asarray(gyr_v_l, dtype=np.float64)
+        ao = np.argsort(acc_t)
+        acc_t, acc_v = acc_t[ao], acc_v[ao]
+        go = np.argsort(gyr_t)
+        gyr_t, gyr_v = gyr_t[go], gyr_v[go]
+
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            rows = list(csv.reader(f))
+        if len(rows) < 25:
+            return {"applied": False, "reason": "too_few_frames"}, None
+        hdr = rows[0]
+        if "ts_ns" not in hdr or "vio_pose16" not in hdr:
+            return {"applied": False, "reason": "missing_csv_cols"}, None
+        i_ts = hdr.index("ts_ns")
+        i_vio = hdr.index("vio_pose16")
+        has_om = all(c in hdr for c in ("omega_x", "omega_y", "omega_z"))
+        has_vel = all(c in hdr for c in ("vel_x", "vel_y", "vel_z"))
+        if has_om:
+            i_ox, i_oy, i_oz = hdr.index("omega_x"), hdr.index("omega_y"), hdr.index("omega_z")
+        if has_vel:
+            i_vx, i_vy, i_vz = hdr.index("vel_x"), hdr.index("vel_y"), hdr.index("vel_z")
+
+        p_idx: List[int] = []
+        ts_l: List[float] = []
+        R_wcs: List[np.ndarray] = []
+        p_wcs: List[np.ndarray] = []
+        for ri in range(1, len(rows)):
+            r = rows[ri]
+            if len(r) <= max(i_ts, i_vio) or len(r[i_vio].strip()) < 20:
+                continue
+            m16 = np.fromstring(r[i_vio].strip(), sep=" ", dtype=np.float64)
+            if m16.size != 16 or not np.all(np.isfinite(m16)):
+                continue
+            M = m16.reshape(4, 4)
+            R_cw, t_cw = M[:3, :3], M[:3, 3]
+            R_wc = R_cw.T
+            p_wc = -(R_wc @ t_cw)
+            p_idx.append(ri)
+            ts_l.append(int(r[i_ts]) * 1e-9)
+            R_wcs.append(R_wc)
+            p_wcs.append(p_wc)
+        N = len(ts_l)
+        if N < 25:
+            return {"applied": False, "reason": "too_few_posed_frames"}, None
+        ts_f = np.asarray(ts_l, dtype=np.float64)
+        R_ba = np.asarray(R_wcs, dtype=np.float64)
+        p_ba = np.asarray(p_wcs, dtype=np.float64)
+
+        # Estimate gyro bias and verify strong gyro-to-VIO angular velocity correlation.
+        bg_samples: List[np.ndarray] = []
+        w_imu_chk: List[np.ndarray] = []
+        w_vio_chk: List[np.ndarray] = []
+        for i in range(0, N - 12, 5):
+            dt_s = ts_f[i + 10] - ts_f[i]
+            if not (0.15 <= dt_s <= 0.65):
+                continue
+            i0 = int(np.searchsorted(gyr_t, ts_f[i]))
+            i1 = int(np.searchsorted(gyr_t, ts_f[i + 10]))
+            if i1 - i0 < 16:
+                continue
+            w_cam_vio = _so3_log(R_ba[i].T @ R_ba[i + 10]) / dt_s
+            w_i_mean = gyr_v[i0:i1].mean(axis=0)
+            bg_samples.append(w_i_mean - (R_IC @ w_cam_vio))
+            w_imu_chk.append(R_IC.T @ w_i_mean)
+            w_vio_chk.append(w_cam_vio)
+        if len(bg_samples) < 8:
+            return {"applied": False, "reason": "imu_clock_mismatch"}, None
+        bg = np.median(np.asarray(bg_samples), axis=0)
+        wi_arr = np.asarray(w_imu_chk) - (R_IC.T @ bg)[None, :]
+        wv_arr = np.asarray(w_vio_chk)
+        num_c = float(np.sum(wi_arr * wv_arr))
+        den_c = float(np.linalg.norm(wi_arr) * np.linalg.norm(wv_arr))
+        corr_g = num_c / max(den_c, 1e-12)
+        if corr_g < 0.85:
+            return {"applied": False, "reason": f"low_gyro_corr_{corr_g:.3f}"}, None
+
+        # Preintegrate consecutive gyro increments between frames.
+        dR_imu = [np.eye(3, dtype=np.float64)] * (N - 1)
+        edge_ok = np.zeros(N - 1, dtype=bool)
+        dts = np.diff(ts_f)
+        for i in range(N - 1):
+            if dts[i] <= 1e-4 or dts[i] > 0.25:
+                continue
+            i0 = int(np.searchsorted(gyr_t, ts_f[i]))
+            i1 = int(np.searchsorted(gyr_t, ts_f[i + 1]))
+            if i1 <= i0:
+                continue
+            R_inc = np.eye(3, dtype=np.float64)
+            tp = ts_f[i]
+            for k in range(i0, i1):
+                dtk = gyr_t[k] - tp
+                if dtk > 0.0:
+                    R_inc = R_inc @ _so3_exp((gyr_v[k] - bg) * dtk)
+                tp = gyr_t[k]
+            if ts_f[i + 1] > tp:
+                R_inc = R_inc @ _so3_exp((gyr_v[i1 - 1] - bg) * (ts_f[i + 1] - tp))
+            dR_imu[i] = R_IC.T @ R_inc @ R_IC
+            edge_ok[i] = True
+        if int(np.count_nonzero(edge_ok)) < max(15, N // 3):
+            return {"applied": False, "reason": "insufficient_gyro_edges"}, None
+
+        # Stage 1: SO(3) Huber MAP rotation smoothing anchored to Global BA rotations.
+        R_est = R_ba.copy()
+        sig_r = math.radians(0.45)
+        hub_r = math.radians(0.30)
+        for _ in range(3):
+            ra: List[int] = []
+            ca: List[int] = []
+            va: List[float] = []
+            rhs: List[float] = []
+            eq = 0
+            for i in range(N):
+                res = _so3_log(R_est[i].T @ R_ba[i])
+                rn = float(np.linalg.norm(res))
+                w = (1.0 if rn <= hub_r else math.sqrt(hub_r / max(rn, 1e-9))) / sig_r
+                for c in range(3):
+                    ra.append(eq); ca.append(3 * i + c); va.append(w); rhs.append(w * res[c]); eq += 1
+            for i in range(N - 1):
+                if not edge_ok[i]:
+                    continue
+                wg = 1.0 / (math.radians(0.020) * math.sqrt(max(0.01, float(dts[i])) / 0.03))
+                err = _so3_log((R_est[i] @ dR_imu[i]).T @ R_est[i + 1])
+                Ji = -dR_imu[i].T
+                for r in range(3):
+                    for c in range(3):
+                        ra.append(eq); ca.append(3 * i + c); va.append(wg * Ji[r, c])
+                    ra.append(eq); ca.append(3 * (i + 1) + r); va.append(wg); rhs.append(-wg * err[r]); eq += 1
+            A = sp.csc_matrix((va, (ra, ca)), shape=(eq, 3 * N))
+            dx = spla.spsolve((A.T @ A).tocsc(), A.T @ np.asarray(rhs, dtype=np.float64))
+            if not np.all(np.isfinite(dx)):
+                return {"applied": False, "reason": "so3_solve_failed"}, None
+            for i in range(N):
+                R_est[i] = R_est[i] @ _so3_exp(dx[3 * i: 3 * i + 3])
+
+        # Stage 2: World-frame accel bias + gravity solve, then Huber MAP position de-teleporting.
+        R_WI = np.einsum("nij,kj->nik", R_est, R_IC)
+        a_f = np.zeros((N, 3), dtype=np.float64)
+        av = np.zeros(N, dtype=bool)
+        for i in range(N):
+            i0 = int(np.searchsorted(acc_t, ts_f[i] - 0.015))
+            i1 = int(np.searchsorted(acc_t, ts_f[i] + 0.015))
+            if i1 > i0:
+                a_f[i] = acc_v[i0:i1].mean(axis=0)
+                av[i] = True
+        if int(np.count_nonzero(av)) < max(15, N // 3):
+            return {"applied": False, "reason": "insufficient_accel_samples"}, None
+        Mgb = np.vstack([np.hstack([R_WI[i], np.eye(3)]) for i in range(0, N, 2) if av[i]])
+        ygb = np.concatenate([R_WI[i] @ a_f[i] for i in range(0, N, 2) if av[i]])
+        sgb, _, _, _ = np.linalg.lstsq(Mgb, ygb, rcond=None)
+        g_norm = float(np.linalg.norm(sgb[3:6]))
+        if not (8.5 <= g_norm <= 11.2):
+            return {"applied": False, "reason": f"bad_gravity_{g_norm:.2f}"}, None
+        a_W = np.einsum("nij,nj->ni", R_WI, a_f - sgb[:3][None, :]) - sgb[3:6][None, :]
+        lev = np.einsum("nij,j->ni", R_WI, t_IC)
+        pI_ba = p_ba - lev
+
+        kr: List[int] = []
+        kc: List[int] = []
+        kv: List[float] = []
+        arhs: List[np.ndarray] = []
+        keq = 0
+        for i in range(1, N - 1):
+            dtm = float(ts_f[i] - ts_f[i - 1])
+            dtp = float(ts_f[i + 1] - ts_f[i])
+            if dtm <= 1e-4 or dtp <= 1e-4 or dtm > 0.15 or dtp > 0.15 or not av[i]:
+                continue
+            dtb = 0.5 * (dtm + dtp)
+            wk = 1.0 / max(0.00008, 0.18 * dtb * dtb)
+            cm, cp = dtb / dtm, dtb / dtp
+            kr.extend([keq, keq, keq])
+            kc.extend([i - 1, i, i + 1])
+            kv.extend([wk * cm, -wk * (cm + cp), wk * cp])
+            arhs.append(wk * (dtb * dtb) * a_W[i])
+            keq += 1
+        if keq < 10:
+            return {"applied": False, "reason": "insufficient_kinematic_edges"}, None
+
+        Km = sp.csc_matrix((kv, (kr, kc)), shape=(keq, N))
+        KtK = (Km.T @ Km).tocsc()
+        KtA = Km.T @ np.asarray(arhs, dtype=np.float64)
+        pI = pI_ba.copy()
+        for _ in range(4):
+            rp = np.linalg.norm(pI - pI_ba, axis=1)
+            wd_w = np.where(rp <= 0.0005, 1.0, 0.0005 / np.maximum(rp, 1e-9)) / (0.0012 ** 2)
+            pI = spla.spsolve(KtK + sp.diags(wd_w, format="csc"), KtA + wd_w[:, None] * pI_ba)
+        if not np.all(np.isfinite(pI)):
+            return {"applied": False, "reason": "pos_solve_failed"}, None
+        p_est = pI + lev
+
+        # Safety sanity check on pose deltas before committing to frames.csv.
+        pos_diff_mm = np.linalg.norm(p_est - p_ba, axis=1) * 1000.0
+        med_sh = float(np.median(pos_diff_mm))
+        max_sh = float(np.max(pos_diff_mm))
+        rot_diff_deg = np.array([
+            math.degrees(float(np.linalg.norm(_so3_log(R_est[i] @ R_ba[i].T)))) for i in range(N)
+        ])
+        med_rot = float(np.median(rot_diff_deg))
+        max_rot = float(np.max(rot_diff_deg))
+        if med_sh > 6.0 or max_sh > 35.0 or med_rot > 2.0:
+            return {
+                "applied": False,
+                "reason": f"delta_out_of_bounds_med={med_sh:.2f}mm_max={max_sh:.2f}mm",
+            }, None
+
+        # Count raw jumps > 0.5 mm eliminated.
+        dp_raw = np.linalg.norm(np.diff(p_ba, axis=0), axis=1)
+        dp_est = np.linalg.norm(np.diff(p_est, axis=0), axis=1)
+        jumps_before = int(np.count_nonzero(np.abs(dp_raw - dp_est) > 0.0005))
+
+        vel_W = np.gradient(p_est, ts_f, axis=0)
+        deltas_out = np.empty((N, 8), dtype=np.float64)
+        for k, ri in enumerate(p_idx):
+            R_cw = R_est[k].T
+            t_cw = -(R_cw @ p_est[k])
+            m16 = np.eye(4, dtype=np.float64)
+            m16[:3, :3] = R_cw
+            m16[:3, 3] = t_cw
+            rows[ri][i_vio] = " ".join(f"{x:.9g}" for x in m16.ravel())
+            if has_vel:
+                vc = R_cw @ vel_W[k]
+                rows[ri][i_vx] = f"{vc[0]:.5f}"
+                rows[ri][i_vy] = f"{vc[1]:.5f}"
+                rows[ri][i_vz] = f"{vc[2]:.5f}"
+            if has_om:
+                ig0 = int(np.searchsorted(gyr_t, ts_f[k] - 0.010))
+                ig1 = int(np.searchsorted(gyr_t, ts_f[k] + 0.010))
+                if ig1 > ig0:
+                    oc = R_IC.T @ (gyr_v[ig0:ig1].mean(axis=0) - bg)
+                    rows[ri][i_ox] = f"{oc[0]:.5f}"
+                    rows[ri][i_oy] = f"{oc[1]:.5f}"
+                    rows[ri][i_oz] = f"{oc[2]:.5f}"
+            R_res = R_est[k] @ R_ba[k].T
+            dt_res = p_est[k] - (R_res @ p_ba[k])
+            q_res = _rotmat_to_quat(R_res)
+            deltas_out[k, 0] = ts_f[k] + float(wide_to_vio_td_shift_sec)
+            deltas_out[k, 1:5] = q_res
+            deltas_out[k, 5:8] = dt_res
+
+        tmp_csv = csv_path.with_suffix(".csv.tmp")
+        with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmp_csv, csv_path)
+
+        stats = {
+            "applied": True,
+            "frames": N,
+            "gyro_corr": round(corr_g, 4),
+            "gravity_mps2": round(g_norm, 3),
+            "jumps_gt_0p5mm_fixed": jumps_before,
+            "med_shift_mm": round(med_sh, 3),
+            "max_shift_mm": round(max_sh, 3),
+            "max_rot_deg": round(max_rot, 3),
+            "elapsed_s": round(time.time() - t0_wall, 2),
+        }
+        return stats, deltas_out
+    except Exception as e:
+        return {"applied": False, "reason": f"exception:{e}"}, None
+
+
+def align_sweeps_post_p2pl_submap(
+    session_dir: Path,
+    override_plane_4: Optional[Sequence[float]] = None,
+    scan_box_aabb6: Optional[Sequence[float]] = None,
+    wide_to_vio_td_shift_sec: float = 0.0,
+    prefer_cnn_laser: bool = False,
+    num_threads: int = 8,
+) -> Tuple[Dict[str, Any], Optional[np.ndarray]]:
+    """
+    Post-P2Pl Wall-Balanced Per-Sweep 6-DoF Rigid Submap Alignment (`S2`).
+    Rebalances vertical object-wall surfels (`|n_z| < 0.72`) against horizontal desk surfels
+    (which otherwise outnumber object walls 15-25:1 and provide zero horizontal X/Y constraint),
+    then runs a coarse-to-fine Cauchy (`3.0 -> 0.4 mm`) 6-DoF joint sweep solve anchored with a
+    soft BA pose/gravity prior so tangential nullspaces stay locked.
+    Strictly gates acceptance on measurable wall-surfel alignment improvement.
+    """
+    t0_wall = time.time()
+    csv_path = session_dir / "frames.csv"
+    las_dir = session_dir / ("laser_cnn" if (prefer_cnn_laser and (session_dir / "laser_cnn").is_dir()) else "laser")
+    if not (csv_path.is_file() and las_dir.is_dir()):
+        return {"applied": False, "reason": "missing_frames_or_laser"}, None
+    try:
+        from scipy.spatial import cKDTree  # type: ignore
+    except Exception:
+        return {"applied": False, "reason": "scipy_unavailable"}, None
+
+    try:
+        with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+            rows = list(csv.reader(f))
+        if len(rows) < 30:
+            return {"applied": False, "reason": "too_few_frames"}, None
+        hdr = rows[0]
+        if not all(c in hdr for c in ("frame", "ts_ns", "vio_pose16")):
+            return {"applied": False, "reason": "missing_csv_cols"}, None
+        i_fr, i_ts, i_vio = hdr.index("frame"), hdr.index("ts_ns"), hdr.index("vio_pose16")
+
+        p_idx: List[int] = []
+        frs: List[int] = []
+        ts_l: List[float] = []
+        R_wcs_l: List[np.ndarray] = []
+        p_wcs_l: List[np.ndarray] = []
+        for ri in range(1, len(rows)):
+            r = rows[ri]
+            if len(r) <= max(i_fr, i_ts, i_vio) or len(r[i_vio].strip()) < 20:
+                continue
+            m16 = np.fromstring(r[i_vio].strip(), sep=" ", dtype=np.float64)
+            if m16.size != 16 or not np.all(np.isfinite(m16)):
+                continue
+            M = m16.reshape(4, 4)
+            R_cw, t_cw = M[:3, :3], M[:3, 3]
+            R_wc = R_cw.T
+            p_wc = -(R_wc @ t_cw)
+            p_idx.append(ri)
+            frs.append(int(r[i_fr]))
+            ts_l.append(int(r[i_ts]) * 1e-9)
+            R_wcs_l.append(R_wc)
+            p_wcs_l.append(p_wc)
+        N = len(ts_l)
+        if N < 30:
+            return {"applied": False, "reason": "too_few_posed_frames"}, None
+        ts_f = np.asarray(ts_l, dtype=np.float64)
+        R_wcs = np.asarray(R_wcs_l, dtype=np.float64)
+        p_wcs = np.asarray(p_wcs_l, dtype=np.float64)
+
+        # Segment trajectory into discrete ~2.0 s / 25 deg sweeps.
+        sw_id = np.zeros(N, dtype=np.int32)
+        cur = 0
+        t0 = ts_f[0]
+        R0 = R_wcs[0]
+        tp = t0
+        for i in range(N):
+            ang = math.degrees(math.acos(float(np.clip((np.trace(R0.T @ R_wcs[i]) - 1.0) * 0.5, -1.0, 1.0))))
+            if (ts_f[i] - tp) > 0.45 or (ts_f[i] - t0) > 2.0 or ang > 25.0:
+                cur += 1
+                t0 = ts_f[i]
+                R0 = R_wcs[i]
+            sw_id[i] = cur
+            tp = ts_f[i]
+        M_sw = cur + 1
+        if M_sw < 4:
+            return {"applied": False, "reason": "too_few_sweeps"}, None
+        sw_t_mid = np.array([ts_f[sw_id == s].mean() for s in range(M_sw)], dtype=np.float64)
+        sw_c_mid = np.array([p_wcs[sw_id == s].mean(axis=0) for s in range(M_sw)], dtype=np.float64)
+
+        use_p4 = (
+            override_plane_4 is not None
+            and len(override_plane_4) == 4
+            and abs(float(override_plane_4[3])) >= 15.0
+        )
+        pn = np.zeros(3, dtype=np.float64)
+        ndm = 0.0
+        if use_p4:
+            pn = np.array(override_plane_4[:3], dtype=np.float64)
+            pn /= max(1e-9, float(np.linalg.norm(pn)))
+            ndm = -float(override_plane_4[3]) * 1e-3
+
+        sbox = list(scan_box_aabb6) if (scan_box_aabb6 is not None and len(scan_box_aabb6) == 6) else None
+        vox_m = 0.0030
+        inv_v = 1.0 / vox_m
+
+        s_pts_l: List[np.ndarray] = []
+        s_nrm_l: List[np.ndarray] = []
+        s_sw_l: List[int] = []
+        s_ts_l: List[float] = []
+        s_cnt_l: List[float] = []
+        s_iswall_l: List[bool] = []
+        for s in range(M_sw):
+            f_ids = np.nonzero(sw_id == s)[0]
+            pl: List[np.ndarray] = []
+            cl: List[np.ndarray] = []
+            for idx in f_ids:
+                lf = las_dir / f"f{frs[idx]:05d}.f32"
+                if not lf.is_file():
+                    continue
+                raw_p = np.fromfile(str(lf), dtype=np.float32)
+                n_pc = raw_p.size // 3
+                if n_pc < 4:
+                    continue
+                pc = raw_p[: n_pc * 3].reshape(n_pc, 3).astype(np.float64) * 1e-3
+                if use_p4:
+                    rays = np.ones_like(pc)
+                    rays[:, :2] = pc[:, :2] / np.maximum(pc[:, 2:3], 1e-6)
+                    den = rays @ pn
+                    ok = den > 0.025
+                    zn = np.zeros(len(pc), dtype=np.float64)
+                    zn[ok] = ndm / den[ok]
+                    kp = ok & (zn >= 0.05) & (zn <= 1.8)
+                    if int(np.count_nonzero(kp)) < 4:
+                        continue
+                    pc = rays[kp] * zn[kp, None]
+                pw = pc @ R_wcs[idx].T + p_wcs[idx][None, :]
+                if sbox is not None:
+                    inb = (
+                        (pw[:, 0] >= sbox[0]) & (pw[:, 0] <= sbox[3])
+                        & (pw[:, 1] >= sbox[1]) & (pw[:, 1] <= sbox[4])
+                        & (pw[:, 2] >= sbox[2]) & (pw[:, 2] <= sbox[5])
+                    )
+                    if not np.any(inb):
+                        continue
+                    pw = pw[inb]
+                pl.append(pw)
+                cl.append(np.broadcast_to(p_wcs[idx], pw.shape))
+            if not pl:
+                continue
+            P = np.vstack(pl)
+            C = np.vstack(cl)
+            if len(P) < 24:
+                continue
+            ijk = np.floor(P * inv_v).astype(np.int64)
+            ijkr = ijk - ijk.min(axis=0)
+            sy = int(ijkr[:, 1].max()) + 2
+            sz = int(ijkr[:, 2].max()) + 2
+            keys = (ijkr[:, 0] * sy + ijkr[:, 1]) * sz + ijkr[:, 2]
+            order = np.argsort(keys)
+            sk = keys[order]
+            splits = np.flatnonzero(np.diff(sk) != 0) + 1
+            for a, b in zip(np.r_[0, splits], np.r_[splits, len(sk)]):
+                ii = order[a:b]
+                if len(ii) < 6:
+                    continue
+                sub = P[ii]
+                mu = sub.mean(axis=0)
+                xc = sub - mu
+                evals, evecs = np.linalg.eigh((xc.T @ xc) / len(ii))
+                if evals[1] < 2e-7 or (evals[0] / max(evals[1], 1e-12)) > 0.14 or evals[0] > 4.5e-7:
+                    continue
+                n = evecs[:, 0]
+                if float(np.dot(n, C[ii].mean(axis=0) - mu)) < 0.0:
+                    n = -n
+                s_pts_l.append(mu)
+                s_nrm_l.append(n)
+                s_sw_l.append(s)
+                s_ts_l.append(float(sw_t_mid[s]))
+                s_cnt_l.append(min(2.0, math.sqrt(len(ii) / 10.0)))
+                s_iswall_l.append(abs(float(n[2])) < 0.72)
+
+        if len(s_pts_l) < 200:
+            return {"applied": False, "reason": "too_few_surfels"}, None
+        S_p0 = np.asarray(s_pts_l, dtype=np.float64)
+        S_n0 = np.asarray(s_nrm_l, dtype=np.float64)
+        S_sw = np.asarray(s_sw_l, dtype=np.int32)
+        S_ts = np.asarray(s_ts_l, dtype=np.float64)
+        S_wall = np.asarray(s_iswall_l, dtype=bool)
+        n_wall = int(np.count_nonzero(S_wall))
+        n_desk = int(len(S_wall) - n_wall)
+        if n_wall < 150:
+            return {"applied": False, "reason": f"too_few_wall_surfels_{n_wall}"}, None
+
+        # Adaptive vertical-wall rebalance factor (caps at 15x when flat desk dominates).
+        wall_boost = float(np.clip((n_desk / max(1.0, float(n_wall))) * 0.65, 2.0, 15.0))
+        S_w = np.asarray(s_cnt_l, dtype=np.float64) * np.where(S_wall, wall_boost, 1.0)
+
+        R_sw = np.broadcast_to(np.eye(3, dtype=np.float64), (M_sw, 3, 3)).copy()
+        t_sw = np.zeros((M_sw, 3), dtype=np.float64)
+
+        def _tf_surfels() -> Tuple[np.ndarray, np.ndarray]:
+            arm0 = S_p0 - sw_c_mid[S_sw]
+            Pc = np.einsum("nij,nj->ni", R_sw[S_sw], arm0) + sw_c_mid[S_sw] + t_sw[S_sw]
+            Nc = np.einsum("nij,nj->ni", R_sw[S_sw], S_n0)
+            return Pc, Nc
+
+        workers = max(1, min(12, int(num_threads) if num_threads > 0 else (os.cpu_count() or 6)))
+        schedule = [
+            (0.0085, 0.0030, 0.00050),
+            (0.0070, 0.0016, 0.00040),
+            (0.0055, 0.0008, 0.00030),
+            (0.0045, 0.0005, 0.00025),
+            (0.0040, 0.0004, 0.00022),
+            (0.0038, 0.0004, 0.00022),
+        ]
+        inv_pr_t2 = 1.0 / (0.0035 ** 2)
+        inv_pr_r2 = 1.0 / (math.radians(1.0) ** 2)
+        inv_gr_r2 = 1.0 / (math.radians(0.35) ** 2)
+        inv_od_t2 = 1.0 / (0.0020 ** 2)
+        inv_od_r2 = 1.0 / (math.radians(0.60) ** 2)
+
+        def _eval_wall_desk(rad_eval: float = 0.0045) -> Tuple[float, float, int]:
+            Pc, Nc = _tf_surfels()
+            tr = cKDTree(Pc)
+            ds, ix = tr.query(Pc, k=min(12, len(Pc)), distance_upper_bound=rad_eval, workers=workers)
+            pa_l, pb_l = [], []
+            nS = len(Pc)
+            for kc in range(1, ix.shape[1]):
+                j = ix[:, kc]
+                ok = (j < nS) & np.isfinite(ds[:, kc])
+                if not np.any(ok):
+                    continue
+                ii = np.nonzero(ok)[0]; jj = j[ii]
+                ok2 = (S_ts[jj] - S_ts[ii] >= 1.8) & (np.abs(S_sw[jj] - S_sw[ii]) >= 2)
+                if not np.any(ok2):
+                    continue
+                ii = ii[ok2]; jj = jj[ok2]
+                ok3 = np.sum(Nc[ii] * Nc[jj], axis=1) >= 0.88
+                if not np.any(ok3):
+                    continue
+                ii = ii[ok3]; jj = jj[ok3]
+                nm = Nc[ii] + Nc[jj]
+                nm /= np.maximum(1e-9, np.linalg.norm(nm, axis=1, keepdims=True))
+                rn = np.abs(np.sum(nm * (Pc[ii] - Pc[jj]), axis=1))
+                ok4 = rn <= rad_eval * 0.85
+                if np.any(ok4):
+                    pa_l.append(ii[ok4]); pb_l.append(jj[ok4])
+            if not pa_l:
+                return float("nan"), float("nan"), 0
+            IA = np.concatenate(pa_l); IB = np.concatenate(pb_l)
+            _, fu = np.unique(IA, return_index=True)
+            IA = IA[fu]; IB = IB[fu]
+            nm = Nc[IA] + Nc[IB]
+            nm /= np.maximum(1e-9, np.linalg.norm(nm, axis=1, keepdims=True))
+            rn = np.abs(np.sum(nm * (Pc[IA] - Pc[IB]), axis=1)) * 1000.0
+            wm = S_wall[IA]
+            n_wp = int(np.count_nonzero(wm))
+            wmed = float(np.median(rn[wm])) if n_wp >= 20 else float("nan")
+            dmed = float(np.median(rn[~wm])) if int(np.count_nonzero(~wm)) >= 20 else 0.0
+            return wmed, dmed, n_wp
+
+        wall_med_init, desk_med_init, wall_pairs_init = _eval_wall_desk(0.0045)
+        if not math.isfinite(wall_med_init) or wall_pairs_init < 120:
+            return {"applied": False, "reason": f"insufficient_wall_pairs_{wall_pairs_init}"}, None
+
+        Ndim = 6 * M_sw
+        for rad_m, cau_m, sig_m in schedule:
+            Pc, Nc = _tf_surfels()
+            tree = cKDTree(Pc)
+            dists, idxs = tree.query(Pc, k=min(12, len(Pc)), distance_upper_bound=rad_m, workers=workers)
+            nS = len(Pc)
+            pa_l, pb_l = [], []
+            for kc in range(1, idxs.shape[1]):
+                j = idxs[:, kc]
+                ok = (j < nS) & np.isfinite(dists[:, kc])
+                if not np.any(ok):
+                    continue
+                ii = np.nonzero(ok)[0]; jj = j[ii]
+                ok2 = (S_ts[jj] - S_ts[ii] >= 1.8) & (np.abs(S_sw[jj] - S_sw[ii]) >= 2)
+                if not np.any(ok2):
+                    continue
+                ii = ii[ok2]; jj = jj[ok2]
+                ok3 = np.sum(Nc[ii] * Nc[jj], axis=1) >= 0.88
+                if not np.any(ok3):
+                    continue
+                ii = ii[ok3]; jj = jj[ok3]
+                nm = Nc[ii] + Nc[jj]
+                nm /= np.maximum(1e-9, np.linalg.norm(nm, axis=1, keepdims=True))
+                rn = np.abs(np.sum(nm * (Pc[ii] - Pc[jj]), axis=1))
+                ok4 = rn <= rad_m * 0.85
+                if np.any(ok4):
+                    pa_l.append(ii[ok4]); pb_l.append(jj[ok4])
+            if not pa_l:
+                break
+            IA = np.concatenate(pa_l); IB = np.concatenate(pb_l)
+            _, fu = np.unique(IA, return_index=True)
+            IA = IA[fu]; IB = IB[fu]
+
+            for _ in range(3):
+                Pc, Nc = _tf_surfels()
+                nm = Nc[IA] + Nc[IB]
+                nm /= np.maximum(1e-9, np.linalg.norm(nm, axis=1, keepdims=True))
+                res = np.sum(nm * (Pc[IA] - Pc[IB]), axis=1)
+                w_pair = (np.minimum(S_w[IA], S_w[IB]) / (sig_m * sig_m)) / (1.0 + (res / cau_m) ** 2)
+
+                H = np.zeros((Ndim, Ndim), dtype=np.float64)
+                g = np.zeros(Ndim, dtype=np.float64)
+                swA = S_sw[IA]; swB = S_sw[IB]
+                armA = Pc[IA] - sw_c_mid[swA]
+                armB = Pc[IB] - sw_c_mid[swB]
+                JA = np.hstack([np.cross(armA, nm), nm])
+                JB = -np.hstack([np.cross(armB, nm), nm])
+                wJA = JA * w_pair[:, None]
+                wJB = JB * w_pair[:, None]
+
+                for s in range(M_sw):
+                    ma = swA == s
+                    if np.any(ma):
+                        H[6 * s: 6 * s + 6, 6 * s: 6 * s + 6] += wJA[ma].T @ JA[ma]
+                        g[6 * s: 6 * s + 6] += (w_pair[ma] * res[ma]) @ JA[ma]
+                    mb = swB == s
+                    if np.any(mb):
+                        H[6 * s: 6 * s + 6, 6 * s: 6 * s + 6] += wJB[mb].T @ JB[mb]
+                        g[6 * s: 6 * s + 6] += (w_pair[mb] * res[mb]) @ JB[mb]
+
+                pair_key = swA.astype(np.int64) * M_sw + swB.astype(np.int64)
+                ord_p = np.argsort(pair_key)
+                spk = pair_key[ord_p]
+                sp_s = np.flatnonzero(np.diff(spk) != 0) + 1
+                for a_i, b_i in zip(np.r_[0, sp_s], np.r_[sp_s, len(spk)]):
+                    ii = ord_p[a_i:b_i]
+                    sa = int(swA[ii[0]]); sb = int(swB[ii[0]])
+                    B_ab = wJA[ii].T @ JB[ii]
+                    H[6 * sa: 6 * sa + 6, 6 * sb: 6 * sb + 6] += B_ab
+                    H[6 * sb: 6 * sb + 6, 6 * sa: 6 * sa + 6] += B_ab.T
+
+                for s in range(M_sw):
+                    rr = _so3_log(R_sw[s])
+                    H[6 * s + 0, 6 * s + 0] += inv_gr_r2; g[6 * s + 0] += inv_gr_r2 * rr[0]
+                    H[6 * s + 1, 6 * s + 1] += inv_gr_r2; g[6 * s + 1] += inv_gr_r2 * rr[1]
+                    H[6 * s + 2, 6 * s + 2] += inv_pr_r2; g[6 * s + 2] += inv_pr_r2 * rr[2]
+                    for c in range(3):
+                        H[6 * s + 3 + c, 6 * s + 3 + c] += inv_pr_t2
+                        g[6 * s + 3 + c] += inv_pr_t2 * t_sw[s, c]
+
+                for s in range(M_sw - 1):
+                    if sw_t_mid[s + 1] - sw_t_mid[s] > 4.0:
+                        continue
+                    dr = _so3_log(R_sw[s + 1] @ R_sw[s].T)
+                    dt = t_sw[s + 1] - t_sw[s]
+                    for c in range(3):
+                        H[6 * s + c, 6 * s + c] += inv_od_r2; H[6 * (s + 1) + c, 6 * (s + 1) + c] += inv_od_r2
+                        H[6 * s + c, 6 * (s + 1) + c] -= inv_od_r2; H[6 * (s + 1) + c, 6 * s + c] -= inv_od_r2
+                        g[6 * s + c] -= inv_od_r2 * dr[c]; g[6 * (s + 1) + c] += inv_od_r2 * dr[c]
+                        H[6 * s + 3 + c, 6 * s + 3 + c] += inv_od_t2; H[6 * (s + 1) + 3 + c, 6 * (s + 1) + 3 + c] += inv_od_t2
+                        H[6 * s + 3 + c, 6 * (s + 1) + 3 + c] -= inv_od_t2; H[6 * (s + 1) + 3 + c, 6 * s + 3 + c] -= inv_od_t2
+                        g[6 * s + 3 + c] -= inv_od_t2 * dt[c]; g[6 * (s + 1) + 3 + c] += inv_od_t2 * dt[c]
+
+                H += np.eye(Ndim, dtype=np.float64) * 1e-4
+                dx = np.linalg.solve(H, -g)
+                if not np.all(np.isfinite(dx)):
+                    return {"applied": False, "reason": "solve_nonfinite"}, None
+                for s in range(M_sw):
+                    dphi = dx[6 * s: 6 * s + 3]
+                    dt_s = dx[6 * s + 3: 6 * s + 6]
+                    dn_r = float(np.linalg.norm(dphi))
+                    dn_t = float(np.linalg.norm(dt_s))
+                    if dn_r > math.radians(1.0):
+                        dphi = dphi * (math.radians(1.0) / dn_r)
+                    if dn_t > 0.003:
+                        dt_s = dt_s * (0.003 / dn_t)
+                    R_sw[s] = _so3_exp(dphi) @ R_sw[s]
+                    U_, _, Vt_ = np.linalg.svd(R_sw[s])
+                    R_sw[s] = U_ @ Vt_
+                    t_sw[s] += dt_s
+
+        wall_med_fin, desk_med_fin, wall_pairs_fin = _eval_wall_desk(0.0045)
+        max_t_mm = float(np.max(np.linalg.norm(t_sw, axis=1)) * 1000.0)
+        max_r_deg = float(np.max([math.degrees(float(np.linalg.norm(_so3_log(R_sw[s])))) for s in range(M_sw)]))
+
+        if (
+            not math.isfinite(wall_med_fin)
+            or wall_med_fin >= wall_med_init * 0.96
+            or (desk_med_init > 0.01 and desk_med_fin > max(desk_med_init + 0.12, desk_med_init * 1.45))
+            or max_t_mm > 20.0
+            or max_r_deg > 5.0
+        ):
+            return {
+                "applied": False,
+                "reason": (
+                    f"gate_rejected_wall={wall_med_init:.3f}->{wall_med_fin:.3f}mm"
+                    f"_desk={desk_med_init:.3f}->{desk_med_fin:.3f}mm"
+                    f"_maxT={max_t_mm:.1f}mm_maxR={max_r_deg:.2f}deg"
+                ),
+                "sweeps": M_sw,
+                "wall_med_init_mm": round(wall_med_init, 3),
+                "wall_med_final_mm": round(wall_med_fin, 3) if math.isfinite(wall_med_fin) else None,
+            }, None
+
+        # Interpolate per-sweep transforms smoothly to every frame and remove global rigid gauge drift.
+        R_new_all = np.empty_like(R_wcs)
+        p_new_all = np.empty_like(p_wcs)
+        for k in range(N):
+            tk = ts_f[k]
+            if tk <= sw_t_mid[0]:
+                Rk = R_sw[0]
+                tk_sh = t_sw[0] + (np.eye(3) - R_sw[0]) @ sw_c_mid[0]
+            elif tk >= sw_t_mid[-1]:
+                Rk = R_sw[-1]
+                tk_sh = t_sw[-1] + (np.eye(3) - R_sw[-1]) @ sw_c_mid[-1]
+            else:
+                hi = int(np.searchsorted(sw_t_mid, tk))
+                lo = hi - 1
+                u = (tk - sw_t_mid[lo]) / max(1e-9, sw_t_mid[hi] - sw_t_mid[lo])
+                Rk = R_sw[lo] @ _so3_exp(u * _so3_log(R_sw[lo].T @ R_sw[hi]))
+                c_int = (1.0 - u) * sw_c_mid[lo] + u * sw_c_mid[hi]
+                t_int = (1.0 - u) * t_sw[lo] + u * t_sw[hi]
+                tk_sh = t_int + (np.eye(3) - Rk) @ c_int
+            R_new_all[k] = Rk @ R_wcs[k]
+            p_new_all[k] = Rk @ p_wcs[k] + tk_sh
+
+        # Exact Euclidean gauge lock relative to pre-submap trajectory (keeps pre-scan table/photos locked).
+        c_init = p_wcs.mean(axis=0)
+        c_fin = p_new_all.mean(axis=0)
+        R_sum = np.einsum("nij,nkj->ik", R_wcs, R_new_all)
+        Ug, _, Vtg = np.linalg.svd(R_sum)
+        R_g = Ug @ Vtg
+        if float(np.linalg.det(R_g)) < 0.0:
+            Ug[:, 2] *= -1.0
+            R_g = Ug @ Vtg
+        t_g = c_init - (R_g @ c_fin)
+        if np.all(np.isfinite(R_g)) and np.all(np.isfinite(t_g)):
+            R_new_all = np.einsum("ij,njk->nik", R_g, R_new_all)
+            p_new_all = (p_new_all @ R_g.T) + t_g[None, :]
+
+        deltas_out = np.empty((N, 8), dtype=np.float64)
+        for k, ri in enumerate(p_idx):
+            R_cw = R_new_all[k].T
+            t_cw = -(R_cw @ p_new_all[k])
+            m16 = np.eye(4, dtype=np.float64)
+            m16[:3, :3] = R_cw
+            m16[:3, 3] = t_cw
+            rows[ri][i_vio] = " ".join(f"{x:.9g}" for x in m16.ravel())
+            R_res = R_new_all[k] @ R_wcs[k].T
+            dt_res = p_new_all[k] - (R_res @ p_wcs[k])
+            deltas_out[k, 0] = ts_f[k] + float(wide_to_vio_td_shift_sec)
+            deltas_out[k, 1:5] = _rotmat_to_quat(R_res)
+            deltas_out[k, 5:8] = dt_res
+
+        tmp_csv = csv_path.with_suffix(".csv.tmp")
+        with open(tmp_csv, "w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(rows)
+        os.replace(tmp_csv, csv_path)
+
+        stats = {
+            "applied": True,
+            "sweeps": M_sw,
+            "wall_surfels": n_wall,
+            "desk_surfels": n_desk,
+            "wall_boost": round(wall_boost, 2),
+            "wall_pairs": wall_pairs_fin,
+            "wall_med_init_mm": round(wall_med_init, 3),
+            "wall_med_final_mm": round(wall_med_fin, 3),
+            "desk_med_init_mm": round(desk_med_init, 3),
+            "desk_med_final_mm": round(desk_med_fin, 3),
+            "max_shift_mm": round(max_t_mm, 2),
+            "max_rot_deg": round(max_r_deg, 2),
+            "elapsed_s": round(time.time() - t0_wall, 2),
+        }
+        return stats, deltas_out
+    except Exception as e:
+        return {"applied": False, "reason": f"exception:{e}"}, None

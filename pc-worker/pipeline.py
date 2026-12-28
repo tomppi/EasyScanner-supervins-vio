@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import shutil
 import time
@@ -22,13 +23,17 @@ import numpy as np
 from models import CudaOfflineBaModels
 from splat_trainer import HAS_GSPLAT, train_gaussian_splat_cuda
 from trajectory import (
+    align_sweeps_post_p2pl_submap,
     clean_cloud_anti_knot,
     compute_f32_cloud_span_mm,
+    estimate_visual_ba_sss_mm,
     export_laser_ply,
     export_poisson_mesh_ply,
+    imu_deteleport_frames_csv,
     isolate_object_only_points,
     load_deltas_6dof,
     load_scan_box_aabb_m,
+    map_q8_to_cloud_u8,
     polish_frames_csv,
     polish_splat_manifest,
     refine_laser_plane_post_ba,
@@ -215,6 +220,51 @@ class NativeCore:
             ]
             self.lib.pc_run_global_ba_v2.restype = ctypes.c_int
 
+        self.has_global_ba_v3 = hasattr(self.lib, "pc_run_global_ba_v3")
+        if self.has_global_ba_v3:
+            self.lib.pc_run_global_ba_v3.argtypes = [
+                ctypes.c_char_p,                  # snap_path
+                ctypes.c_char_p,                  # session_dir
+                ctypes.c_double,                  # wide_to_vio_td_shift_sec
+                ctypes.c_int,                     # prefer_cnn_laser
+                ctypes.c_int,                     # preserve_visual_scale_for_laser
+                ctypes.c_int,                     # max_kp
+                ctypes.c_int,                     # enable_zncc
+                ctypes.c_char_p,                  # backend_label
+                ctypes.POINTER(ctypes.c_double),  # ba_tuning_4
+                EXTRACT_CB_V2_TYPE,               # extract_cb_v2
+                MATCH_CB_V2_TYPE,                 # match_cb_v2
+                PROGRESS_CB_TYPE,                 # progress_cb
+                ctypes.c_char_p,                  # out_ply_path
+                ctypes.c_char_p,                  # out_deltas_path
+                ctypes.c_char_p,                  # out_json
+                ctypes.c_int,                     # out_json_cap
+                ctypes.c_char_p,                  # out_summary
+                ctypes.c_int,                     # out_summary_cap
+            ]
+            self.lib.pc_run_global_ba_v3.restype = ctypes.c_int
+
+        self.has_laser_p2pl_v3 = hasattr(self.lib, "pc_run_laser_p2pl_v3")
+        if self.has_laser_p2pl_v3:
+            self.lib.pc_run_laser_p2pl_v3.argtypes = [
+                ctypes.c_char_p,                  # session_dir
+                ctypes.c_int,                     # prefer_cnn_laser
+                ctypes.c_double,                  # wide_to_vio_td_shift_sec
+                ctypes.POINTER(ctypes.c_double),  # override_plane_4
+                ctypes.c_int,                     # global_ba_accepted
+                ctypes.c_int,                     # enable_joint_plane
+                ctypes.c_int,                     # init_plane_from_ba
+                ctypes.POINTER(ctypes.c_double),  # p2pl_tuning_7
+                ctypes.c_int,                     # num_threads
+                ctypes.c_char_p,                  # out_deltas_path
+                ctypes.POINTER(ctypes.c_double),  # out_refined_plane_4
+                ctypes.c_char_p,                  # out_json
+                ctypes.c_int,                     # out_json_cap
+                ctypes.c_char_p,                  # out_summary
+                ctypes.c_int,                     # out_summary_cap
+            ]
+            self.lib.pc_run_laser_p2pl_v3.restype = ctypes.c_int
+
         self.has_export_clean_v2 = hasattr(self.lib, "pc_export_clean_laser_cloud_v2")
         if self.has_export_clean_v2:
             self.lib.pc_export_clean_laser_cloud_v2.argtypes = [
@@ -270,6 +320,160 @@ def _detect_job_mode(session_dir: Path, requested_mode: str, job_meta: Dict) -> 
     return "laser_only"
 
 
+def derive_calib_autotune_params(session_dir: Path, job_meta: Dict) -> Dict:
+    """
+    Derives Tier 1 + Tier 2 physical auto-tuning parameters strictly from bundled calibration
+    files (`auto_laser_plane.json`, `wide_focus_curve.json`, `live_intrinsics.json`, `imu.csv`,
+    and scan laser standoff `laser/f*.f32`) with safe fallbacks whenever a file is absent.
+    """
+    out: Dict = {
+        "has_auto_plane": False,
+        "has_focus_curve": False,
+        "has_imu_noise": False,
+        "z_med_m": 0.25,
+        # BA tuning (`[laser_min_m, laser_rel, grav_sigma_rad, pass2_huber_px]`; 0 -> C++ default)
+        "ba_laser_min_mm": 0.0,
+        "ba_laser_rel": 0.0,
+        "ba_grav_sig_rad": 0.0,
+        "ba_pass2_huber_px": 0.0,
+        # P2Pl tuning (`[pl_d_m, pl_ang_deg, sig_a_m, sig_b_m, cau_a_m, cau_b_m, ba_anchor_w]`)
+        "pl_d_mm": 0.0,
+        "pl_ang_deg": 0.0,
+        "p2pl_sig_a_mm": 0.35,
+        "p2pl_sig_b_mm": 0.22,
+        "p2pl_cau_a_mm": 0.60,
+        "p2pl_cau_b_mm": 0.25,
+        # Downstream cleaning & meshing defaults
+        "refl_clean_voxel_mm": 2.5,
+        "ak_voxel_mm": 0.55,
+    }
+
+    # 1. Scan median laser standoff Z_med from laser/f*.f32 (stride 20 for < 20 ms speed).
+    las_dir = session_dir / "laser"
+    if las_dir.is_dir():
+        try:
+            z_samples = []
+            for lf in sorted(las_dir.glob("f*.f32"))[::20]:
+                raw = np.fromfile(str(lf), dtype=np.float32)
+                if raw.size >= 3:
+                    pts = raw[: (raw.size // 3) * 3].reshape(-1, 3)
+                    z = pts[:, 2]
+                    z = z[np.isfinite(z) & (z > 40.0) & (z < 1800.0)]
+                    if z.size > 0:
+                        z_samples.append(z)
+            if z_samples:
+                z_med_m = float(np.median(np.concatenate(z_samples))) * 1e-3
+                if math.isfinite(z_med_m) and 0.06 <= z_med_m <= 1.60:
+                    out["z_med_m"] = round(z_med_m, 4)
+                    out["refl_clean_voxel_mm"] = round(float(np.clip(z_med_m * 7.0, 1.4, 3.5)), 2)
+                    out["ak_voxel_mm"] = round(float(np.clip(z_med_m * 2.2, 0.45, 0.80)), 2)
+        except Exception:
+            pass
+
+    z_med_m = float(out["z_med_m"])
+
+    # 2. Calibrated laser plane Fisher covariance from auto_laser_plane.json (Tier 1).
+    ap_file = session_dir / "auto_laser_plane.json"
+    if ap_file.is_file():
+        try:
+            ap = json.loads(ap_file.read_text())
+            src = str(ap.get("source") or "").strip().lower()
+            b_mm = abs(float(ap.get("baseline_mm") or ap.get("d_mm") or 0.0))
+            plane_mad = float(ap.get("residual_mad_mm") or 0.0)
+            if src in ("vio_guided_ba", "vio_surface") and b_mm >= 20.0 and 0.05 <= plane_mad <= 4.0:
+                out["has_auto_plane"] = True
+                sigma_perp = max(0.20, 1.4826 * plane_mad)
+                raw_bias = ap.get("max_bin_bias_mm")
+                bias_mm = abs(float(raw_bias)) if (raw_bias is not None and math.isfinite(float(raw_bias))) else (0.35 * plane_mad)
+                sigma_perp_tot = math.hypot(sigma_perp, bias_mm)
+
+                raw_sig_d = ap.get("sigma_d_mm")
+                if raw_sig_d is not None and math.isfinite(float(raw_sig_d)) and float(raw_sig_d) > 0.0:
+                    sig_dm = float(raw_sig_d)
+                else:
+                    n_eff = max(4.0, min(float(ap.get("frames_accepted") or 24.0), float(ap.get("active_bins") or 6) * 4.0))
+                    sig_dm = sigma_perp / math.sqrt(n_eff)
+
+                raw_yaw = ap.get("sigma_yaw_deg")
+                raw_roll = ap.get("sigma_roll_deg")
+                angs = [abs(float(x)) for x in (raw_yaw, raw_roll) if x is not None and math.isfinite(float(x)) and float(x) > 0.0]
+                sig_ang = max(angs) if angs else 0.15
+
+                pl_d_mm = float(np.clip(math.sqrt(sig_dm * sig_dm + bias_mm * bias_mm + (0.003 * b_mm) ** 2), 0.12, 3.0))
+                pl_ang_deg = float(np.clip(math.hypot(sig_ang, 0.05), 0.05, 1.5))
+
+                # Keep sigma_p2pl floored at 0.35 / 0.22 mm (E_best: optimal wall MAD without losing pull-in)
+                sig_a = float(np.clip(1.2 * plane_mad * (z_med_m / 0.25), 0.35, 0.65))
+                sig_b = float(np.clip(0.85 * plane_mad * (z_med_m / 0.25), 0.22, 0.45))
+
+                out["pl_d_mm"] = round(pl_d_mm, 4)
+                out["pl_ang_deg"] = round(pl_ang_deg, 4)
+                out["ba_laser_min_mm"] = round(float(np.clip(2.5 * sigma_perp_tot, 0.80, 3.0)), 4)
+                out["ba_laser_rel"] = round(float(np.clip(sigma_perp_tot / b_mm, 0.004, 0.025)), 5)
+                out["p2pl_sig_a_mm"] = round(sig_a, 4)
+                out["p2pl_sig_b_mm"] = round(sig_b, 4)
+                out["p2pl_cau_a_mm"] = round(max(0.60, 2.0 * sig_a), 4)
+                out["p2pl_cau_b_mm"] = round(max(0.25, 1.3 * sig_b), 4)
+                out["plane_mad_mm"] = round(plane_mad, 4)
+                out["plane_baseline_mm"] = round(b_mm, 2)
+        except Exception:
+            pass
+
+    # 3. Empirical IMU accelerometer white noise floor from 480 Hz imu.csv -> grav_sigma_rad (Tier 2).
+    imu_file = session_dir / "imu.csv"
+    if imu_file.is_file():
+        try:
+            acc_rows = []
+            with open(imu_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("a,"):
+                        parts = line.split(",")
+                        if len(parts) >= 5:
+                            acc_rows.append((float(parts[2]), float(parts[3]), float(parts[4])))
+            if len(acc_rows) >= 200:
+                acc_arr = np.asarray(acc_rows, dtype=np.float64)
+                da = np.diff(acc_arr, axis=0)
+                acc_white_std = float(np.median(np.abs(da - np.median(da, axis=0))) / (math.sqrt(2.0) * 0.6745))
+                if math.isfinite(acc_white_std) and acc_white_std > 1e-4:
+                    out["has_imu_noise"] = True
+                    out["acc_white_std_mps2"] = round(acc_white_std, 4)
+                    out["ba_grav_sig_rad"] = round(float(np.clip(2.0 * acc_white_std / 9.81, 0.006, 0.020)), 5)
+        except Exception:
+            pass
+
+    # 4. Camera reprojection RMS from wide_focus_curve.json (or live_intrinsics.json) -> pass2_huber_px (Tier 2).
+    cal_rms_px = None
+    fc_file = session_dir / "wide_focus_curve.json"
+    if fc_file.is_file():
+        try:
+            wfc = json.loads(fc_file.read_text())
+            fc_rms = [
+                float(a["rms_px"])
+                for a in (wfc.get("anchors") or [])
+                if a.get("source") == "focus_curve" and a.get("rms_px") is not None and float(a["rms_px"]) > 0.0
+            ]
+            if fc_rms:
+                cal_rms_px = float(np.median(fc_rms))
+                out["has_focus_curve"] = True
+        except Exception:
+            pass
+    if cal_rms_px is None:
+        li_file = session_dir / "live_intrinsics.json"
+        if li_file.is_file():
+            try:
+                li = json.loads(li_file.read_text())
+                r = li.get("rms_px") or li.get("reproj_rms_px")
+                if r is not None and float(r) > 0.0:
+                    cal_rms_px = float(r)
+            except Exception:
+                pass
+    if cal_rms_px is not None and math.isfinite(cal_rms_px):
+        out["cal_rms_px"] = round(cal_rms_px, 4)
+        out["ba_pass2_huber_px"] = round(float(np.clip(4.5 * cal_rms_px, 0.90, 1.80)), 3)
+
+    return out
+
+
 def run_reconstruction_job(
     session_dir: Path,
     output_dir: Path,
@@ -310,6 +514,7 @@ def run_reconstruction_job(
     prefer_cnn = bool(job_meta.get("prefer_cnn_laser", True))
     max_kp = int(job_meta.get("max_kp", 1536) or 1536)
     splat_steps = int(job_meta.get("splat_steps", 3500) or 3500)
+    autotune = derive_calib_autotune_params(session_dir, job_meta)
 
     metrics: Dict = {
         "mode": mode,
@@ -317,6 +522,7 @@ def run_reconstruction_job(
         "gpu": models.gpu_name,
         "global_ba_accepted": False,
         "p2pl_accepted": False,
+        "autotune": autotune,
     }
     artifacts: List[Dict] = []
 
@@ -400,25 +606,53 @@ def run_reconstruction_job(
                     print(f"[pc-worker] match_cb_v2 error on pair {pair_idx}: {e}", flush=True)
                     return 0
 
-            rc = core.lib.pc_run_global_ba_v2(
-                str(snap_path).encode("utf-8"),
-                str(session_dir).encode("utf-8") if has_laser else b"",
-                ctypes.c_double(wide_td_shift),
-                ctypes.c_int(1 if prefer_cnn else 0),
-                ctypes.c_int(1 if preserve_scale else 0),
-                ctypes.c_int(max_kp),
-                ctypes.c_int(1),
-                backend_label,
-                _extract_cb_v2,
-                _match_cb_v2,
-                _prog_cb,
-                str(ba_ply_path).encode("utf-8"),
-                str(ba_deltas_path).encode("utf-8"),
-                json_buf,
-                len(json_buf),
-                sum_buf,
-                len(sum_buf),
+            ba_tuning_arr = (ctypes.c_double * 4)(
+                float(autotune["ba_laser_min_mm"]) * 1e-3,
+                float(autotune["ba_laser_rel"]),
+                float(autotune["ba_grav_sig_rad"]),
+                float(autotune["ba_pass2_huber_px"]),
             )
+            if getattr(core, "has_global_ba_v3", False):
+                rc = core.lib.pc_run_global_ba_v3(
+                    str(snap_path).encode("utf-8"),
+                    str(session_dir).encode("utf-8") if has_laser else b"",
+                    ctypes.c_double(wide_td_shift),
+                    ctypes.c_int(1 if prefer_cnn else 0),
+                    ctypes.c_int(1 if preserve_scale else 0),
+                    ctypes.c_int(max_kp),
+                    ctypes.c_int(1),
+                    backend_label,
+                    ba_tuning_arr,
+                    _extract_cb_v2,
+                    _match_cb_v2,
+                    _prog_cb,
+                    str(ba_ply_path).encode("utf-8"),
+                    str(ba_deltas_path).encode("utf-8"),
+                    json_buf,
+                    len(json_buf),
+                    sum_buf,
+                    len(sum_buf),
+                )
+            else:
+                rc = core.lib.pc_run_global_ba_v2(
+                    str(snap_path).encode("utf-8"),
+                    str(session_dir).encode("utf-8") if has_laser else b"",
+                    ctypes.c_double(wide_td_shift),
+                    ctypes.c_int(1 if prefer_cnn else 0),
+                    ctypes.c_int(1 if preserve_scale else 0),
+                    ctypes.c_int(max_kp),
+                    ctypes.c_int(1),
+                    backend_label,
+                    _extract_cb_v2,
+                    _match_cb_v2,
+                    _prog_cb,
+                    str(ba_ply_path).encode("utf-8"),
+                    str(ba_deltas_path).encode("utf-8"),
+                    json_buf,
+                    len(json_buf),
+                    sum_buf,
+                    len(sum_buf),
+                )
         else:
             @EXTRACT_CB_TYPE
             def _extract_cb(kf_idx, total_kfs, luma_ptr, w, h, kp_cap, out_kp, out_cov, out_desc):
@@ -505,6 +739,43 @@ def run_reconstruction_job(
 
     check_cancel()
 
+    # Same-frame Visual-BA vs Laser SSS penetration measurement (right after Stage 1 BA, BEFORE IMU/P2Pl,
+    # while frames.csv & ba_object_points.ply share the exact same world coordinate frame!).
+    visual_sss_info: Dict = {"sss_est_mm": 0.0, "confident": False}
+    if ba_accepted and (session_dir / "ba_object_points.ply").is_file() and (session_dir / "laser").is_dir():
+        try:
+            visual_sss_info = estimate_visual_ba_sss_mm(
+                session_dir=session_dir,
+                ba_ply_path=session_dir / "ba_object_points.ply",
+                num_threads=min(8, max(2, os.cpu_count() or 4)),
+            )
+            metrics["visual_ba_sss"] = visual_sss_info
+        except Exception:
+            pass
+
+    # Stage 1b: 480 Hz IMU MAP Pose De-Teleporter (eliminates frame-to-frame VIO jump teleports
+    # before laser plane refinement & P2Pl while staying strictly anchored to Global BA poses).
+    if (session_dir / "imu.csv").is_file() and (session_dir / "vio_loop_trace.bin").is_file():
+        check_cancel()
+        emit("imu_deteleport", 68, "De-teleporting trajectory with 480 Hz IMU MAP smoother...")
+        imu_stats, imu_deltas = imu_deteleport_frames_csv(
+            session_dir=session_dir,
+            wide_to_vio_td_shift_sec=wide_td_shift,
+        )
+        metrics["imu_deteleport"] = imu_stats
+        if imu_stats.get("applied") and imu_deltas is not None and imu_deltas.shape[0] > 0:
+            applied_deltas.append(imu_deltas)
+            try:
+                polish_splat_manifest(session_dir / "splat_session.json", imu_deltas, wide_td_shift)
+            except Exception:
+                pass
+            emit(
+                "imu_deteleport",
+                69,
+                f"480 Hz IMU de-teleported {imu_stats.get('jumps_gt_0p5mm_fixed', 0)} jumps "
+                f"(med {imu_stats.get('med_shift_mm', 0):.2f} mm, corr {imu_stats.get('gyro_corr', 0):.3f})",
+            )
+
     # ── Stage 2: Mode-specific Reconstruction ──────────────────────────────────
     if mode in ("laser_only", "fusion"):
         # 2a. Session-only 3-DoF rigid laser plane refinement (BA-3D anchored)
@@ -527,22 +798,50 @@ def run_reconstruction_job(
         refined_plane_arr = (ctypes.c_double * 4)(0.0, 0.0, 0.0, 0.0)
         p2pl_threads = min(12, max(4, os.cpu_count() or 6))
 
-        rc_p2pl = core.lib.pc_run_laser_p2pl_v2(
-            str(session_dir).encode("utf-8"),
-            ctypes.c_int(1 if prefer_cnn else 0),
-            ctypes.c_double(wide_td_shift),
-            plane_arr,
-            ctypes.c_int(1 if ba_accepted else 0),
-            ctypes.c_int(1 if use_plane_refine else 0),
-            ctypes.c_int(1 if override_plane_4 is not None else 0),
-            ctypes.c_int(p2pl_threads),
-            str(p2pl_deltas_path).encode("utf-8"),
-            refined_plane_arr,
-            p2pl_json_buf,
-            len(p2pl_json_buf),
-            p2pl_sum_buf,
-            len(p2pl_sum_buf),
+        p2pl_tuning_arr = (ctypes.c_double * 7)(
+            float(autotune["pl_d_mm"]) * 1e-3,
+            float(autotune["pl_ang_deg"]),
+            float(autotune["p2pl_sig_a_mm"]) * 1e-3,
+            float(autotune["p2pl_sig_b_mm"]) * 1e-3,
+            float(autotune["p2pl_cau_a_mm"]) * 1e-3,
+            float(autotune["p2pl_cau_b_mm"]) * 1e-3,
+            -1.0,  # keep default ba_anchor_weight
         )
+        if getattr(core, "has_laser_p2pl_v3", False):
+            rc_p2pl = core.lib.pc_run_laser_p2pl_v3(
+                str(session_dir).encode("utf-8"),
+                ctypes.c_int(1 if prefer_cnn else 0),
+                ctypes.c_double(wide_td_shift),
+                plane_arr,
+                ctypes.c_int(1 if ba_accepted else 0),
+                ctypes.c_int(1 if use_plane_refine else 0),
+                ctypes.c_int(1 if override_plane_4 is not None else 0),
+                p2pl_tuning_arr,
+                ctypes.c_int(p2pl_threads),
+                str(p2pl_deltas_path).encode("utf-8"),
+                refined_plane_arr,
+                p2pl_json_buf,
+                len(p2pl_json_buf),
+                p2pl_sum_buf,
+                len(p2pl_sum_buf),
+            )
+        else:
+            rc_p2pl = core.lib.pc_run_laser_p2pl_v2(
+                str(session_dir).encode("utf-8"),
+                ctypes.c_int(1 if prefer_cnn else 0),
+                ctypes.c_double(wide_td_shift),
+                plane_arr,
+                ctypes.c_int(1 if ba_accepted else 0),
+                ctypes.c_int(1 if use_plane_refine else 0),
+                ctypes.c_int(1 if override_plane_4 is not None else 0),
+                ctypes.c_int(p2pl_threads),
+                str(p2pl_deltas_path).encode("utf-8"),
+                refined_plane_arr,
+                p2pl_json_buf,
+                len(p2pl_json_buf),
+                p2pl_sum_buf,
+                len(p2pl_sum_buf),
+            )
         p2pl_summary = p2pl_sum_buf.value.decode("utf-8", errors="ignore")
         p2pl_json_raw = p2pl_json_buf.value.decode("utf-8", errors="ignore")
         metrics["p2pl_summary"] = p2pl_summary
@@ -562,7 +861,36 @@ def run_reconstruction_job(
             if p2_meta.get("plane_refined") and abs(float(refined_plane_arr[3])) >= 15.0:
                 override_plane_4 = [float(refined_plane_arr[i]) for i in range(4)]
                 metrics["final_laser_plane_4"] = override_plane_4
-            emit("laser_p2pl", 88, p2pl_summary)
+            emit("laser_p2pl", 87, p2pl_summary)
+
+            # 2b-ii. Post-P2Pl Wall-Balanced Per-Sweep 6-DoF Rigid Submap Alignment (S2):
+            # Rebalances vertical object-wall surfels against dominant flat-desk surfels so
+            # multi-pass horizontal drift on object walls locks tightly (~7-8 s, improvement-gated).
+            check_cancel()
+            emit("submap_align", 88, "Running wall-balanced per-sweep 6-DoF submap alignment...")
+            sbox_pre_sub = load_scan_box_aabb_m(session_dir, deltas=applied_deltas if applied_deltas else None)
+            sub_stats, sub_deltas = align_sweeps_post_p2pl_submap(
+                session_dir=session_dir,
+                override_plane_4=override_plane_4,
+                scan_box_aabb6=sbox_pre_sub,
+                wide_to_vio_td_shift_sec=wide_td_shift,
+                prefer_cnn_laser=prefer_cnn,
+                num_threads=p2pl_threads,
+            )
+            metrics["post_p2pl_submap"] = sub_stats
+            if sub_stats.get("applied") and sub_deltas is not None and sub_deltas.shape[0] > 0:
+                applied_deltas.append(sub_deltas)
+                try:
+                    polish_splat_manifest(session_dir / "splat_session.json", sub_deltas, wide_td_shift)
+                except Exception:
+                    pass
+                emit(
+                    "submap_align",
+                    89,
+                    f"Wall-balanced submap align: walls {sub_stats.get('wall_med_init_mm', 0):.2f}->"
+                    f"{sub_stats.get('wall_med_final_mm', 0):.2f} mm ({sub_stats.get('sweeps', 0)} sweeps, "
+                    f"{sub_stats.get('elapsed_s', 0):.1f} s)",
+                )
         else:
             emit("laser_p2pl", 88, p2pl_summary or "Cross-sweep Laser P2Pl skipped")
 
@@ -576,19 +904,30 @@ def run_reconstruction_job(
         if scan_box_aabb6 is not None:
             metrics["scan_box_aabb_m"] = [round(v, 4) for v in scan_box_aabb6]
 
-        want_poisson_mesh = (job_meta.get("export_poisson_mesh") is not False) and core.has_poisson_mesh
+        # Leave surface meshing up to Live Mesh Studio by default (user controls depth/anti-knot/SSS
+        # interactively instead of auto-baking fixed-setting laser-mesh.ply / object-mesh.ply).
+        # Still always populate mesh_cache/{full,object}_{xyz,cam,q8} so Live Mesh Studio opens instantly!
+        want_poisson_mesh = (job_meta.get("export_poisson_mesh") is True) and core.has_poisson_mesh
         has_pre_scan_table = (session_dir / "pre_scan_table.json").is_file()
-        need_clean_f32 = want_poisson_mesh or has_pre_scan_table
-        # Persist cleaned xyz + camera-center caches under job_dir/mesh_cache so Live PC Mesh Studio
-        # can re-solve Screened Poisson interactively in ~0.5–2 s without re-running BA/P2Pl!
+        need_clean_f32 = True
         mesh_cache_dir = output_dir.parent / "mesh_cache"
         mesh_cache_dir.mkdir(parents=True, exist_ok=True)
         cache_full_xyz = mesh_cache_dir / "full_xyz.f32"
         cache_full_cam = mesh_cache_dir / "full_cam.f32"
+        cache_full_q8 = mesh_cache_dir / "full_q8.u8"
         cache_obj_xyz = mesh_cache_dir / "object_xyz.f32"
         cache_obj_cam = mesh_cache_dir / "object_cam.f32"
+        cache_obj_q8 = mesh_cache_dir / "object_q8.u8"
         full_cached_pts = 0
         obj_cached_pts = 0
+
+        # Auto-tuned Anti-Knot MLS max shift from P2Pl final cross-sweep residual (clamped [0.55..1.80] mm).
+        p2_fin_med = float((metrics.get("laser_p2pl") or {}).get("final_p2pl_med_mm") or 0.0)
+        auto_mls_max_shift_mm = round(float(np.clip(3.0 * p2_fin_med, 0.55, 1.80)), 2) if p2_fin_med > 0.05 else 1.20
+        auto_ak_voxel_mm = float(autotune.get("ak_voxel_mm") or 0.55)
+        auto_sss_comp_mm = float(visual_sss_info.get("sss_est_mm") or 0.0) if visual_sss_info.get("confident") else 0.0
+        autotune["mls_max_shift_mm"] = auto_mls_max_shift_mm
+        autotune["auto_sss_comp_mm"] = auto_sss_comp_mm
 
         emit("export_ply", 91, f"Cleaning reflections & exporting metric binary {primary_name}...")
         ply_stats = export_laser_ply(
@@ -600,6 +939,7 @@ def run_reconstruction_job(
             core=core,
             wide_to_vio_td_shift_sec=wide_td_shift,
             enable_reflection_clean=True,
+            clean_voxel_mm=float(autotune.get("refl_clean_voxel_mm") or 2.5),
             num_threads=p2pl_threads,
             scan_box_aabb6=scan_box_aabb6,
             out_clean_xyz_f32=cache_full_xyz if need_clean_f32 else None,
@@ -609,6 +949,10 @@ def run_reconstruction_job(
         register_artifact(out_ply, "ply")
         if cache_full_xyz.is_file() and cache_full_cam.is_file():
             full_cached_pts = min(cache_full_xyz.stat().st_size, cache_full_cam.stat().st_size) // 12
+            try:
+                map_q8_to_cloud_u8(cache_full_xyz, session_dir, cache_full_q8, num_threads=p2pl_threads)
+            except Exception:
+                pass
 
         if (
             want_poisson_mesh
@@ -697,6 +1041,24 @@ def run_reconstruction_job(
                     deltas=applied_deltas if applied_deltas else None,
                     scan_box_aabb6=scan_box_aabb6,
                 )
+                # Adaptive object isolation height threshold from local post-BA desk noise (`2.5 * table_mad`)
+                if iso is not None:
+                    tbl_mad_mm = float(iso[2].get("table_mad_mm") or 0.0)
+                    if tbl_mad_mm > 0.05:
+                        adapt_in_fp_m = float(np.clip(2.5 * tbl_mad_mm * 1e-3, 0.0006, 0.0020))
+                        if abs(adapt_in_fp_m - 0.0008) >= 0.00005:
+                            iso2 = isolate_object_only_points(
+                                xyz_m=xyz_all,
+                                cam_m=cam_all,
+                                session_dir=session_dir,
+                                deltas=applied_deltas if applied_deltas else None,
+                                scan_box_aabb6=scan_box_aabb6,
+                                in_footprint_min_h_m=adapt_in_fp_m,
+                            )
+                            if iso2 is not None:
+                                iso = iso2
+                                iso[2]["adaptive_in_footprint_min_h_mm"] = round(adapt_in_fp_m * 1000.0, 3)
+                                autotune["in_footprint_min_h_mm"] = round(adapt_in_fp_m * 1000.0, 3)
                 if iso is not None:
                     obj_xyz, obj_cam, iso_stats = iso
                     out_obj_ply = output_dir / "object-only.ply"
@@ -717,6 +1079,10 @@ def run_reconstruction_job(
                         np.ascontiguousarray(obj_xyz, dtype=np.float32).tofile(str(cache_obj_xyz))
                         np.ascontiguousarray(obj_cam, dtype=np.float32).tofile(str(cache_obj_cam))
                         obj_cached_pts = int(len(obj_xyz))
+                        try:
+                            map_q8_to_cloud_u8(cache_obj_xyz, session_dir, cache_obj_q8, num_threads=p2pl_threads)
+                        except Exception:
+                            pass
                         if want_poisson_mesh:
                             check_cancel()
                             emit("object_mesh", 98, "Building clean knot-free mesh (object-mesh.ply)...")
@@ -792,6 +1158,9 @@ def run_reconstruction_job(
                     "object_span_mm": compute_f32_cloud_span_mm(cache_obj_xyz) if obj_cached_pts >= 200 else 0.0,
                     "default_source": "object" if obj_cached_pts >= 200 else "full",
                     "is_fusion": is_fusion,
+                    "auto_ak_voxel_mm": round(auto_ak_voxel_mm, 2),
+                    "auto_mls_max_shift_mm": round(auto_mls_max_shift_mm, 2),
+                    "auto_sss_comp_mm": round(auto_sss_comp_mm, 3),
                 }, indent=2))
             except Exception:
                 pass
@@ -895,6 +1264,8 @@ def _format_done_summary(mode: str, metrics: Dict) -> str:
             parts.append(f"BA {ba['rms_final_px']:.2f} px")
         else:
             parts.append("6-DoF BA OK")
+    if (metrics.get("imu_deteleport") or {}).get("applied"):
+        parts.append("IMU de-tel")
     if metrics.get("p2pl_accepted"):
         p2 = metrics.get("laser_p2pl") or {}
         if "init_p2pl_med_mm" in p2 and "final_p2pl_med_mm" in p2:
@@ -902,6 +1273,11 @@ def _format_done_summary(mode: str, metrics: Dict) -> str:
             if p2.get("plane_refined"):
                 pl_note = f", dB={p2.get('plane_baseline_delta_mm', 0.0):+.2f}mm"
             parts.append(f"P2Pl {p2['init_p2pl_med_mm']:.2f}->{p2['final_p2pl_med_mm']:.2f} mm{pl_note}")
+    sub_m = metrics.get("post_p2pl_submap") or {}
+    if sub_m.get("applied"):
+        parts.append(
+            f"submap {sub_m.get('wall_med_init_mm', 0.0):.2f}->{sub_m.get('wall_med_final_mm', 0.0):.2f}mm"
+        )
     rc = (metrics.get("ply") or {}).get("reflection_clean") or {}
     if rc.get("clean_applied") and rc.get("dropped_points", 0) > 0:
         parts.append(f"-{rc['dropped_points']:,} refl")
@@ -1077,39 +1453,56 @@ def remesh_job_live(
         src = "object"
         xyz_p = cache_dir / "object_xyz.f32"
         cam_p = cache_dir / "object_cam.f32"
+        q8_p = cache_dir / "object_q8.u8"
         n_pts = int(info["object_points"])
         span_mm = float(info.get("object_span_mm") or 0.0)
     elif info.get("has_full"):
         src = "full"
         xyz_p = cache_dir / "full_xyz.f32"
         cam_p = cache_dir / "full_cam.f32"
+        q8_p = cache_dir / "full_q8.u8"
         n_pts = int(info["full_points"])
         span_mm = float(info.get("full_span_mm") or 0.0)
     else:
         raise RuntimeError("No cached point cloud available for live remeshing")
 
+    # Lazily map per-point q8 for legacy mesh caches that predate q8 sidecar caching.
+    threads = min(12, max(4, os.cpu_count() or 6))
+    if not q8_p.is_file() and (sess_dir / "laser").is_dir():
+        try:
+            map_q8_to_cloud_u8(xyz_p, sess_dir, q8_p, num_threads=threads)
+        except Exception:
+            pass
+    use_q8_p = q8_p if q8_p.is_file() else None
+
     anti_knot = bool(params.get("anti_knot", True))
     default_depth = 9 if src == "object" else 10
+    default_mls_shift = float(info.get("auto_mls_max_shift_mm") or 1.20)
     depth = int(max(6, min(11, int(params.get("poisson_depth", default_depth)))))
-    spn = float(max(1.0, min(25.0, float(params.get("samples_per_node", 2.5 if anti_knot else 1.8)))))
-    pw = float(max(0.0, min(16.0, float(params.get("point_weight", 4.5)))))
+    spn = float(max(1.0, min(25.0, float(params.get("samples_per_node", 2.0 if anti_knot else 1.8)))))
+    pw = float(max(0.0, min(16.0, float(params.get("point_weight", 5.5 if anti_knot else 4.5)))))
     trim = float(max(0.0, min(0.95, float(params.get("trim_level", 0.55)))))
-    nsmooth = int(max(0, min(6, int(params.get("normal_smooth_passes", 3 if anti_knot else 2)))))
-    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.55 if anti_knot else 0.35)))))
-    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 2 if anti_knot else 1)))))
+    nsmooth = int(max(0, min(6, int(params.get("normal_smooth_passes", 2)))))
+    vfuse = float(max(0.0, min(2.0, float(params.get("voxel_fuse_mm", 0.0)))))
+    min_hits = int(max(1, min(6, int(params.get("min_voxel_hits", 1 if vfuse <= 0.02 else 2)))))
     mls_passes = int(max(0, min(4, int(params.get("mls_passes", 2 if anti_knot else 0))))) if anti_knot else 0
-    sor_sigma = float(max(0.0, min(5.0, float(params.get("sor_sigma", 1.5 if anti_knot else 0.0))))) if anti_knot else 0.0
-    taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 2 if anti_knot else 0)))))
+    mls_radius_mm = float(max(1.0, min(5.0, float(params.get("mls_radius_mm", 2.5 if vfuse <= 0.02 else 3.0)))))
+    sor_sigma = float(max(0.0, min(5.0, float(params.get("sor_sigma", 0.0 if vfuse <= 0.02 else 1.5))))) if anti_knot else 0.0
+    albedo_step_filter = bool(params.get("albedo_step_filter", anti_knot)) if anti_knot else False
+    sss_comp_mm = float(max(0.0, min(0.50, float(params.get("sss_comp_mm", info.get("auto_sss_comp_mm", 0.0) or 0.0)))))
+    sss_wall_only = bool(params.get("sss_wall_only", True))
+    taubin_iters = int(max(0, min(15, int(params.get("taubin_iters", 1 if anti_knot else 0)))))
     colorize = bool(params.get("colorize", False)) and bool(info.get("is_fusion", False))
 
-    use_ak_stage = anti_knot and (mls_passes > 0 or sor_sigma > 0.0)
-    threads = min(12, max(4, os.cpu_count() or 6))
+    use_ak_stage = (anti_knot and (mls_passes > 0 or sor_sigma > 0.0 or albedo_step_filter)) or (sss_comp_mm > 0.01)
 
     poisson_key = json.dumps({
         "src": src, "depth": depth, "spn": round(spn, 2), "pw": round(pw, 2),
         "trim": round(trim, 3), "nsmooth": nsmooth, "vfuse": round(vfuse, 3),
         "min_hits": min_hits, "anti_knot": use_ak_stage, "mls": mls_passes,
-        "sor": round(sor_sigma, 2), "colorize": colorize,
+        "mls_r": round(mls_radius_mm, 2), "albedo": albedo_step_filter,
+        "sor": round(sor_sigma, 2), "sss": round(sss_comp_mm, 3),
+        "sss_wo": sss_wall_only, "q8": bool(use_q8_p is not None), "colorize": colorize,
     }, sort_keys=True)
 
     last_key_p = cache_dir / "_live_poisson_key.txt"
@@ -1136,11 +1529,15 @@ def remesh_job_live(
         solve_vfuse = vfuse
         solve_min_hits = min_hits
 
-        # Level 1 cache: Anti-Knot cleaned cloud (`SOR + planarity-gated MLS`).
+        # Level 1 cache: Anti-Knot cleaned cloud (true-radius proxy-plane MLS + optional albedo bridge + SSS).
         if use_ak_stage:
             clean_key = json.dumps({
                 "src": src, "vfuse": round(vfuse, 3), "min_hits": min_hits,
-                "mls": mls_passes, "sor": round(sor_sigma, 2),
+                "mls": mls_passes, "mls_r": round(mls_radius_mm, 2),
+                "sor": round(sor_sigma, 2), "albedo": albedo_step_filter,
+                "mls_max": round(default_mls_shift, 2),
+                "sss": round(sss_comp_mm, 3), "sss_wo": sss_wall_only,
+                "q8": bool(use_q8_p is not None),
             }, sort_keys=True)
             c_key_p = cache_dir / "_live_clean_key.txt"
             c_xyz_p = cache_dir / "_live_clean_xyz.f32"
@@ -1172,8 +1569,13 @@ def remesh_job_live(
                     sor_k=16,
                     sor_sigma=sor_sigma,
                     mls_passes=mls_passes,
-                    mls_radius_mm=3.5,
+                    mls_radius_mm=mls_radius_mm,
+                    mls_max_shift_mm=default_mls_shift,
                     num_threads=threads,
+                    world_q8_u8_path=use_q8_p,
+                    albedo_step_filter=albedo_step_filter,
+                    sss_comp_mm=sss_comp_mm,
+                    sss_wall_only=sss_wall_only,
                 )
                 clean_ms = float(cmeta.get("clean_ms", 0.0))
                 solve_xyz_p = c_xyz_p
@@ -1220,7 +1622,12 @@ def remesh_job_live(
     meta["span_mm"] = round(span_mm, 1)
     meta["cell_mm"] = cell_mm
     meta["anti_knot"] = use_ak_stage
+    meta["sss_comp_mm"] = round(sss_comp_mm, 3)
+    meta["sss_wall_only"] = bool(sss_wall_only)
     meta["mls_passes"] = mls_passes
+    meta["mls_radius_mm"] = round(mls_radius_mm, 2)
+    meta["albedo_step_filter"] = bool(albedo_step_filter)
+    meta["voxel_fuse_mm"] = round(vfuse, 3)
     meta["clean_ms"] = round(clean_ms, 1)
     meta["clean_cache_hit"] = clean_cache_hit
     meta["cache_hit"] = cache_hit

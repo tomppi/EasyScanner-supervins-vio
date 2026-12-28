@@ -114,21 +114,28 @@ object PcOffloadClient {
         val isFusion: Boolean,
         val fullSpanMm: Float = 0f,
         val objectSpanMm: Float = 0f,
+        val autoAkVoxelMm: Float = 0.55f,
+        val autoMlsMaxShiftMm: Float = 1.20f,
+        val autoSssCompMm: Float = 0.0f,
     )
 
     data class RemeshParams(
         val source: String = "object",
         val poissonDepth: Int = 9,
-        val samplesPerNode: Float = 2.5f,
-        val pointWeight: Float = 4.5f,
+        val samplesPerNode: Float = 2.0f,
+        val pointWeight: Float = 5.5f,
         val trimLevel: Float = 0.55f,
-        val normalSmoothPasses: Int = 3,
-        val voxelFuseMm: Float = 0.55f,
-        val minVoxelHits: Int = 2,
+        val normalSmoothPasses: Int = 2,
+        val voxelFuseMm: Float = 0.0f,
+        val minVoxelHits: Int = 1,
         val antiKnot: Boolean = true,
         val mlsPasses: Int = 2,
+        val mlsRadiusMm: Float = 2.5f,
         val sorSigma: Float = 1.5f,
-        val taubinIters: Int = 2,
+        val albedoStepFilter: Boolean = true,
+        val taubinIters: Int = 1,
+        val sssCompMm: Float = 0.0f,
+        val sssWallOnly: Boolean = true,
         val colorize: Boolean = false,
         val saveAs: String = "",
     ) {
@@ -143,8 +150,12 @@ object PcOffloadClient {
             .put("min_voxel_hits", minVoxelHits)
             .put("anti_knot", antiKnot)
             .put("mls_passes", if (antiKnot) mlsPasses else 0)
-            .put("sor_sigma", if (antiKnot) sorSigma.toDouble() else 0.0)
+            .put("mls_radius_mm", mlsRadiusMm.toDouble())
+            .put("sor_sigma", if (antiKnot && voxelFuseMm > 0.02f) sorSigma.toDouble() else 0.0)
+            .put("albedo_step_filter", antiKnot && albedoStepFilter)
             .put("taubin_iters", taubinIters)
+            .put("sss_comp_mm", sssCompMm.toDouble())
+            .put("sss_wall_only", sssWallOnly)
             .put("colorize", colorize)
             .put("save_as", saveAs)
     }
@@ -378,6 +389,9 @@ object PcOffloadClient {
                 isFusion = j.optBoolean("is_fusion", false),
                 fullSpanMm = j.optDouble("full_span_mm", 0.0).toFloat(),
                 objectSpanMm = j.optDouble("object_span_mm", 0.0).toFloat(),
+                autoAkVoxelMm = j.optDouble("auto_ak_voxel_mm", 0.55).toFloat().coerceIn(0.0f, 1.20f),
+                autoMlsMaxShiftMm = j.optDouble("auto_mls_max_shift_mm", 1.20).toFloat().coerceIn(0.45f, 2.50f),
+                autoSssCompMm = j.optDouble("auto_sss_comp_mm", 0.0).toFloat().coerceIn(0.0f, 0.50f),
             )
         } finally {
             conn?.disconnect()
@@ -1161,8 +1175,10 @@ object PcOffloadClient {
             ySpanMm = optNan(p, "y_span_mm"),
             surfaceMadMm = optNan(p, "surface_mad_mm"),
             maxBinBiasMm = optNan(p, "max_bin_bias_mm"),
+            sigmaDMm = optNan(p, "sigma_d_mm"),
             sigmaYawDeg = optNan(p, "sigma_yaw_deg"),
             sigmaRollDeg = optNan(p, "sigma_roll_deg"),
+            tdRefinedExtraMs = optNan(j, "td_refined_extra_ms"),
             estErr30cmMm = optNan(p, "est_err_30cm_mm"),
             azimuthSpanDeg = optNan(p, "azimuth_span_deg"),
             deskMadMm = optNan(p, "desk_mad_mm"),

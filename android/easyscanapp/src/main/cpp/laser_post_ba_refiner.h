@@ -106,6 +106,13 @@ public:
     std::string scan_box_json_path;      // optional explicit path to scan_box.json
     double roi_surfel_boost = 2.0;       // surfel weight boost inside locked scan_box.json
     double ba_anchor_weight = 0.35;      // gentle Sigma_3D BA-landmark -> laser-surfel anchor scale
+    // Optional calibration-derived Tier 1/2 overrides (<= 0.0 keeps built-in default):
+    double sigma_plane_d_m = 0.0;        // Fisher baseline prior sigma (m)
+    double sigma_plane_ang_deg = 0.0;    // Fisher yaw/roll prior sigma (deg)
+    double sigma_p2pl_a_m = 0.0;         // Stage A p2pl sigma (m, floored at 0.35 mm)
+    double sigma_p2pl_b_m = 0.0;         // Stage B p2pl sigma (m, floored at 0.22 mm)
+    double cauchy_delta_a_m = 0.0;       // Stage A Cauchy delta (m)
+    double cauchy_delta_b_m = 0.0;       // Stage B Cauchy delta (m)
   };
 
   struct P2PlStageOptions {
@@ -1196,8 +1203,24 @@ public:
     const double vis_t_b = opts.global_ba_accepted ? 0.0035 : 0.0100;
     const double vis_r_b = opts.global_ba_accepted ? 0.55 : 1.25;
     const double grav_b  = opts.global_ba_accepted ? 0.25 : 0.40;
-    const double pl_ang_sigma = opts.init_plane_from_ba ? 1.5 : 2.5;
-    const double pl_d_sigma   = opts.init_plane_from_ba ? 0.0030 : 0.0060;
+    const double pl_ang_sigma = (opts.sigma_plane_ang_deg > 1e-4)
+        ? std::clamp(opts.sigma_plane_ang_deg, 0.04, 3.0)
+        : (opts.init_plane_from_ba ? 1.5 : 2.5);
+    const double pl_d_sigma   = (opts.sigma_plane_d_m > 1e-6)
+        ? std::clamp(opts.sigma_plane_d_m, 0.00010, 0.0080)
+        : (opts.init_plane_from_ba ? 0.0030 : 0.0060);
+    const double sig_p2pl_a   = (opts.sigma_p2pl_a_m > 1e-6)
+        ? std::clamp(opts.sigma_p2pl_a_m, 0.00035, 0.0010)
+        : 0.00035;
+    const double sig_p2pl_b   = (opts.sigma_p2pl_b_m > 1e-6)
+        ? std::clamp(opts.sigma_p2pl_b_m, 0.00022, 0.0007)
+        : 0.00022;
+    const double cau_a        = (opts.cauchy_delta_a_m > 1e-6)
+        ? std::clamp(opts.cauchy_delta_a_m, 0.00045, 0.0020)
+        : 0.0006;
+    const double cau_b        = (opts.cauchy_delta_b_m > 1e-6)
+        ? std::clamp(opts.cauchy_delta_b_m, 0.00022, 0.0012)
+        : 0.00025;
 
     auto runPipelinePass = [&](bool allow_joint_plane) -> PassOutcome {
       PassOutcome po;
@@ -1264,8 +1287,8 @@ public:
       opt_a.max_surfel_ev0 = 4.5e-7;
       opt_a.search_radius_m = 0.0065;
       opt_a.normal_min_dot = 0.88;
-      opt_a.cauchy_delta_m = 0.0006;
-      opt_a.sigma_p2pl_m = 0.00035;
+      opt_a.cauchy_delta_m = cau_a;
+      opt_a.sigma_p2pl_m = sig_p2pl_a;
       opt_a.sigma_vis_t_m = vis_t_a;
       opt_a.sigma_vis_r_deg = vis_r_a;
       opt_a.sigma_grav_deg = grav_a;
@@ -1315,8 +1338,8 @@ public:
       opt_b.max_surfel_ev0 = 4.5e-7;
       opt_b.search_radius_m = 0.0032;
       opt_b.normal_min_dot = 0.90;
-      opt_b.cauchy_delta_m = 0.00025;
-      opt_b.sigma_p2pl_m = 0.00022;
+      opt_b.cauchy_delta_m = cau_b;
+      opt_b.sigma_p2pl_m = sig_p2pl_b;
       opt_b.sigma_vis_t_m = vis_t_b;
       opt_b.sigma_vis_r_deg = vis_r_b;
       opt_b.sigma_grav_deg = grav_b;

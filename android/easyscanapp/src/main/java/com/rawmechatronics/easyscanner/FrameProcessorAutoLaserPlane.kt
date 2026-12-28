@@ -308,12 +308,19 @@ fun FrameProcessor.solveGuidedLaserPlaneOnPhone(
                 val snapForPc = runCatching { vr.snapshotGlobalVisualBa() }.getOrDefault(0L)
                 vr.pauseTracking()
                 pausedVio = true
-                // Save identical bundle on disk so Upgrade on PC (CUDA) reuses the exact same sweep.
+                // Save identical bundle on disk (including 480 Hz imu.csv + vio_loop_trace.bin for
+                // Phase 5A True VI-BA) so Upgrade on PC (CUDA) reuses the exact same sweep.
                 if (snapForPc != 0L) {
                     runCatching {
                         guidedPlaneCalibDir.mkdirs()
                         File(guidedPlaneCalibDir, "calib_frames.json").writeText(framesJson)
                         VioRunner.saveGlobalBaSnapshotAndFree(snapForPc, File(guidedPlaneCalibDir, "ba_snapshot.bin"))
+                        val imuFile = File(guidedPlaneCalibDir, "imu.csv")
+                        imuFile.delete()
+                        vr.exportRecentImuCsv(imuFile)
+                        val traceFile = File(guidedPlaneCalibDir, VioLoopTrajectoryPolisher.TRACE_FILE)
+                        traceFile.delete()
+                        vr.exportLoopTraceBytes()?.let { if (it.size >= 340) traceFile.writeBytes(it) }
                     }
                 }
                 val baRes = VioRunner.solveFastLiveGlobalBaSnapshot(snapForPhone)
@@ -438,6 +445,19 @@ fun FrameProcessor.solveGuidedLaserPlaneOnPc(
                 if (!saved || !snapFile.isFile) {
                     throw IllegalStateException("Failed to export BA snapshot for PC CUDA solve")
                 }
+                // Export 480 Hz IMU ring + VLTR extrinsics so PC CUDA Calib-BA runs Phase 5A True VI-BA.
+                runCatching {
+                    val imuFile = File(guidedPlaneCalibDir, "imu.csv")
+                    imuFile.delete()
+                    val nImu = vr.exportRecentImuCsv(imuFile)
+                    val traceFile = File(guidedPlaneCalibDir, VioLoopTrajectoryPolisher.TRACE_FILE)
+                    traceFile.delete()
+                    val traceBytes = vr.exportLoopTraceBytes()
+                    if (traceBytes != null && traceBytes.size >= 340) {
+                        traceFile.writeBytes(traceBytes)
+                    }
+                    ScanFlightLog.act("GUIDED_CALIB", "Bundled calib VI-BA priors: imu=$nImu samples, trace=${traceBytes?.size ?: 0} B")
+                }
             } else if (vr != null && vr.tracking) {
                 vr.pauseTracking()
                 pausedVio = true
@@ -547,32 +567,22 @@ internal fun FrameProcessor.applyVioOrbitPlaneLocked(
             pendingBaselineJumpWarning = null
             pendingBaselineJumpPlane = null
         } else {
-            val prior = priorGoodAutoPlane
-            val jump = if (orbitPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD && prior != null) {
-                AutoLaserPlane.checkBaselineJump(prior.baselineMm, orbitPlane.baselineMm)
-            } else null
-            if (jump != null && prior != null) {
-                // Do NOT seed the unconfirmed jumped plane before user confirmation.
-                pendingBaselineJumpWarning = jump
-                pendingBaselineJumpPlane = orbitPlane
-                Log.w(TAG, jump.message())
-                warningToFire = Triple(jump, prior, orbitPlane)
-            } else {
-                lastVioOrbitPlaneRef = orbitPlane
-                autoLaserPlane.seedPlane(orbitPlane)
-                pendingBaselineJumpWarning = null
-                pendingBaselineJumpPlane = null
-                if (orbitPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
-                    priorGoodAutoPlane = orbitPlane
-                }
-                if (orbitPlane.residualMadMm <= 3.8) {
-                    hasUnsavedAutoPlane = false
-                    lastSavedAutoPlaneRef = orbitPlane
-                    lastAutoPlaneSaveNs = System.nanoTime()
-                    runCatching {
-                        autoPlaneSaveExecutor.execute {
-                            autoLaserPlane.saveToFile(autoLaserPlaneFile)
-                        }
+            // Trust the newly solved baseline unconditionally (mounts without a Z lock naturally
+            // change baseline whenever re-mounted; never hold back or gate on prior baseline).
+            lastVioOrbitPlaneRef = orbitPlane
+            autoLaserPlane.seedPlane(orbitPlane)
+            pendingBaselineJumpWarning = null
+            pendingBaselineJumpPlane = null
+            if (orbitPlane.qualityGrade() == AutoLaserPlane.QualityGrade.GOOD) {
+                priorGoodAutoPlane = orbitPlane
+            }
+            if (orbitPlane.residualMadMm <= 3.8) {
+                hasUnsavedAutoPlane = false
+                lastSavedAutoPlaneRef = orbitPlane
+                lastAutoPlaneSaveNs = System.nanoTime()
+                runCatching {
+                    autoPlaneSaveExecutor.execute {
+                        autoLaserPlane.saveToFile(autoLaserPlaneFile)
                     }
                 }
             }

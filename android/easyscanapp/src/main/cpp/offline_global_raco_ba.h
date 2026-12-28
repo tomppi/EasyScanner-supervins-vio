@@ -2402,83 +2402,87 @@ public:
     const std::vector<std::vector<float>>* laser_z_ptr =
         work_laser_z.empty() ? nullptr : &work_laser_z;
 
-    // Self-consistency pre-gate: verify that the laser plane agrees with Pass-1's well-constrained
-    // multi-view foreground visual triangulation (catches truly bumped/wrong-rig planes without
-    // falsely rejecting legitimate Pass-1 visual scale drift or noisy 2-view background outliers).
+    // Always trust the user's calibrated laser plane & seeded laser points in Pass-2 BA
+    // (mounts without a Z lock naturally shift baseline between calibrations, so never reject
+    // valid calibrated laser depth based on visual-vs-laser scale ratio or IQR).
+    // Still compute visual-vs-laser overlap ratio strictly as read-only diagnostic telemetry.
     if (opt_p2.use_laser_depth) {
-      std::vector<Camera> cam0_kf_gate((size_t)M, snap.cam);
-      for (int i = 0; i < M; ++i) {
-        cam0_kf_gate[i] = snap.cam.withFocusCorrection(
-            kfs[i]->cam0_fx_sc, kfs[i]->cam0_fy_sc, kfs[i]->cam0_dcx, kfs[i]->cam0_dcy);
-      }
-      std::vector<double> z_ratios_hq;
-      std::vector<double> z_ratios_all;
-      z_ratios_hq.reserve(points.size() * 2);
-      z_ratios_all.reserve(points.size() * 2);
-      for (const auto& pt : points) {
-        if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
-        const bool multi_view = (pt.obs.size() >= 3);
-        for (const auto& ob : pt.obs) {
-          if (ob.kf < 0 || ob.kf >= M || ob.kp < 0) continue;
-          const std::vector<float>& lz_vec =
-              (laser_z_ptr && ob.kf < (int)laser_z_ptr->size() && !(*laser_z_ptr)[ob.kf].empty())
-                  ? (*laser_z_ptr)[ob.kf]
-                  : kfs[ob.kf]->laser_z_m;
-          if (ob.kp >= (int)lz_vec.size()) continue;
-          const float raw_z = lz_vec[ob.kp];
-          if (!std::isfinite(raw_z) || raw_z < 0.06f || raw_z > 2.50f) continue;
-          const Eigen::Vector3d xc = R_cw_p1[ob.kf] * pt.X + t_cw_p1[ob.kf];
-          if (!xc.allFinite() || xc.z() <= 0.05) continue;
-          double reproj_px = 0.0;
-          if (ob.kp * 2 + 1 < (int)work_un[ob.kf].size()) {
-            const double ux = double(work_un[ob.kf][ob.kp * 2 + 0]);
-            const double uy = double(work_un[ob.kf][ob.kp * 2 + 1]);
-            reproj_px = std::hypot(
-                cam0_kf_gate[ob.kf].fx * (xc.x() / xc.z() - ux),
-                cam0_kf_gate[ob.kf].fy * (xc.y() / xc.z() - uy));
-          }
-          const double r = xc.z() / double(raw_z);
-          if (r >= 0.50 && r <= 2.00) {
-            if (reproj_px <= 3.5) {
-              z_ratios_all.push_back(r);
-            }
-            if (multi_view && raw_z <= 1.20f && reproj_px <= 2.5) {
-              z_ratios_hq.push_back(r);
-            }
+      bool has_any_laser_z = false;
+      for (int i = 0; i < M && !has_any_laser_z; ++i) {
+        const std::vector<float>& lz_vec =
+            (laser_z_ptr && i < (int)laser_z_ptr->size() && !(*laser_z_ptr)[i].empty())
+                ? (*laser_z_ptr)[i]
+                : kfs[i]->laser_z_m;
+        for (float rz : lz_vec) {
+          if (std::isfinite(rz) && rz >= 0.06f && rz <= 2.50f) {
+            has_any_laser_z = true;
+            break;
           }
         }
       }
-      auto& z_ratios = (z_ratios_hq.size() >= 24) ? z_ratios_hq : z_ratios_all;
-      if (z_ratios.size() >= 12) {
-        std::sort(z_ratios.begin(), z_ratios.end());
-        const size_t n = z_ratios.size();
-        const double med = z_ratios[n / 2];
-        const double p25 = z_ratios[n / 4];
-        const double p75 = z_ratios[(3 * n) / 4];
-        const double rel_iqr = (p75 - p25) / std::max(med, 1e-6);
-        res.laser_gate_n = static_cast<int>(n);
-        res.laser_gate_med = med;
-        res.laser_gate_iqr = rel_iqr;
-        // Tolerance 12% median (covers Pass-1 visual scale drift up to ±8-10% + plane tol)
-        // and 18% relative IQR (rejects truly uncalibrated/bumped planes while surviving foreground depth mix).
-        if (std::fabs(med - 1.0) > 0.12 || rel_iqr > 0.18 ||
-            (opt_p2.preserve_visual_scale_for_laser && (std::fabs(med - 1.0) > 0.012 || rel_iqr > 0.055))) {
-          GBALOGW("Pass-2 laser depth skipped: plane-vs-visual mismatch (n=%zu med=%.4f rel_iqr=%.4f hq=%zu preserve_vis=%d)",
-                  n, med, rel_iqr, z_ratios_hq.size(), opt_p2.preserve_visual_scale_for_laser ? 1 : 0);
-          res.laser_gate_skipped = true;
-          opt_p2.use_laser_depth = false;
-          laser_z_ptr = nullptr;
-        } else {
-          GBALOG("Pass-2 laser depth consistency OK (n=%zu med=%.4f rel_iqr=%.4f hq=%zu)",
-                 n, med, rel_iqr, z_ratios_hq.size());
-        }
-      } else {
-        // Fewer than 12 valid visual-vs-laser overlap ratios (e.g. plane bumped >2x outside [0.5, 2.0]):
-        // never inject unverified laser depth priors into Pass-2 BA!
-        GBALOGW("Pass-2 laser depth skipped: insufficient visual overlap ratios (n=%zu < 12)", z_ratios.size());
-        res.laser_gate_skipped = true;
+      if (!has_any_laser_z) {
         opt_p2.use_laser_depth = false;
         laser_z_ptr = nullptr;
+      } else {
+        std::vector<Camera> cam0_kf_gate((size_t)M, snap.cam);
+        for (int i = 0; i < M; ++i) {
+          cam0_kf_gate[i] = snap.cam.withFocusCorrection(
+              kfs[i]->cam0_fx_sc, kfs[i]->cam0_fy_sc, kfs[i]->cam0_dcx, kfs[i]->cam0_dcy);
+        }
+        std::vector<double> z_ratios_hq;
+        std::vector<double> z_ratios_all;
+        z_ratios_hq.reserve(points.size() * 2);
+        z_ratios_all.reserve(points.size() * 2);
+        for (const auto& pt : points) {
+          if (!pt.valid || !pt.X.allFinite() || pt.obs.size() < 2) continue;
+          const bool multi_view = (pt.obs.size() >= 3);
+          for (const auto& ob : pt.obs) {
+            if (ob.kf < 0 || ob.kf >= M || ob.kp < 0) continue;
+            const std::vector<float>& lz_vec =
+                (laser_z_ptr && ob.kf < (int)laser_z_ptr->size() && !(*laser_z_ptr)[ob.kf].empty())
+                    ? (*laser_z_ptr)[ob.kf]
+                    : kfs[ob.kf]->laser_z_m;
+            if (ob.kp >= (int)lz_vec.size()) continue;
+            const float raw_z = lz_vec[ob.kp];
+            if (!std::isfinite(raw_z) || raw_z < 0.06f || raw_z > 2.50f) continue;
+            const Eigen::Vector3d xc = R_cw_p1[ob.kf] * pt.X + t_cw_p1[ob.kf];
+            if (!xc.allFinite() || xc.z() <= 0.05) continue;
+            double reproj_px = 0.0;
+            if (ob.kp * 2 + 1 < (int)work_un[ob.kf].size()) {
+              const double ux = double(work_un[ob.kf][ob.kp * 2 + 0]);
+              const double uy = double(work_un[ob.kf][ob.kp * 2 + 1]);
+              reproj_px = std::hypot(
+                  cam0_kf_gate[ob.kf].fx * (xc.x() / xc.z() - ux),
+                  cam0_kf_gate[ob.kf].fy * (xc.y() / xc.z() - uy));
+            }
+            const double r = xc.z() / double(raw_z);
+            if (r >= 0.50 && r <= 2.00) {
+              if (reproj_px <= 3.5) {
+                z_ratios_all.push_back(r);
+              }
+              if (multi_view && raw_z <= 1.20f && reproj_px <= 2.5) {
+                z_ratios_hq.push_back(r);
+              }
+            }
+          }
+        }
+        auto& z_ratios = (z_ratios_hq.size() >= 24) ? z_ratios_hq : z_ratios_all;
+        if (!z_ratios.empty()) {
+          std::sort(z_ratios.begin(), z_ratios.end());
+          const size_t n = z_ratios.size();
+          const double med = z_ratios[n / 2];
+          const double p25 = z_ratios[n / 4];
+          const double p75 = z_ratios[(3 * n) / 4];
+          const double rel_iqr = (p75 - p25) / std::max(med, 1e-6);
+          res.laser_gate_n = static_cast<int>(n);
+          res.laser_gate_med = med;
+          res.laser_gate_iqr = rel_iqr;
+          GBALOG("Pass-2 calibrated laser depth active (trusted; diag n=%zu med=%.4f rel_iqr=%.4f hq=%zu)",
+                 n, med, rel_iqr, z_ratios_hq.size());
+        } else {
+          GBALOG("Pass-2 calibrated laser depth active (trusted; diag overlap n=0)");
+        }
+        res.laser_gate_skipped = false;
       }
     }
 
@@ -2551,7 +2555,9 @@ public:
       }
       return true;
     };
-    auto maxGravDelta = [&](const std::vector<Eigen::Matrix3d>& Rv) -> double {
+    auto gravStats = [&](const std::vector<Eigen::Matrix3d>& Rv, double& out_p95, double& out_max) {
+      std::vector<double> gds;
+      gds.reserve((size_t)M);
       double mg = 0.0;
       for (int i = 0; i < M; ++i) {
         const Eigen::Vector3d gm = (imu_priors.active && imu_priors.has_grav_prior[(size_t)i])
@@ -2559,17 +2565,34 @@ public:
             : (R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0));
         const Eigen::Vector3d go = Rv[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
         const double gd = std::acos(std::clamp(gm.dot(go), -1.0, 1.0)) * (180.0 / M_PI);
+        gds.push_back(gd);
         if (gd > mg) mg = gd;
       }
-      return mg;
+      out_max = mg;
+      if (gds.empty()) {
+        out_p95 = 0.0;
+      } else {
+        std::sort(gds.begin(), gds.end());
+        const size_t idx95 = std::min(gds.size() - 1, (size_t)std::floor(0.95 * (double)(gds.size() - 1)));
+        out_p95 = gds[idx95];
+      }
     };
+    const double grav_p95_lim = imu_priors.active
+        ? opt.max_grav_delta_deg
+        : std::max(8.0, opt.max_grav_delta_deg * 2.0);
+    const double grav_max_lim = imu_priors.active
+        ? std::max(7.5, opt.max_grav_delta_deg * 1.85)
+        : std::max(12.0, opt.max_grav_delta_deg * 3.0);
     const double scale_p1 = (init_path_len > 0.05) ? (computePathLength(R_cw_p1, t_cw_p1) / init_path_len) : 1.0;
-    const double grav_p1 = maxGravDelta(R_cw_p1);
+    double grav_p1_p95 = 0.0, grav_p1 = 0.0;
+    gravStats(R_cw_p1, grav_p1_p95, grav_p1);
     const double scale_p2 = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
-    const double grav_p2 = maxGravDelta(R_cw);
+    double grav_p2_p95 = 0.0, grav_p2 = 0.0;
+    gravStats(R_cw, grav_p2_p95, grav_p2);
     const bool p1_scale_ok = (scale_p1 >= opt.min_scale_ratio && scale_p1 <= opt.max_scale_ratio);
     const bool p2_scale_broke = p1_scale_ok && (scale_p2 < opt.min_scale_ratio || scale_p2 > opt.max_scale_ratio);
-    const bool p2_grav_broke = (grav_p1 <= opt.max_grav_delta_deg) && (grav_p2 > opt.max_grav_delta_deg);
+    const bool p1_grav_ok = (grav_p1_p95 <= grav_p95_lim && grav_p1 <= grav_max_lim);
+    const bool p2_grav_broke = p1_grav_ok && (grav_p2_p95 > grav_p95_lim || grav_p2 > grav_max_lim);
     const bool used_pass2_laser = (res.laser_depth_terms > 0);
     const bool used_pass2_extras = used_full_or_wide || used_pass2_laser;
 
@@ -2610,9 +2633,10 @@ public:
       for (const auto& p : points) if (p.valid) ++valid_final;
       rms_p2 = computeRawRmsPx(work_un, snap.cam, R_cw, t_cw, points, &kfs);
       const double scale_rb = (init_path_len > 0.05) ? (computePathLength(R_cw, t_cw) / init_path_len) : 1.0;
-      const double grav_rb = maxGravDelta(R_cw);
+      double grav_rb_p95 = 0.0, grav_rb = 0.0;
+      gravStats(R_cw, grav_rb_p95, grav_rb);
       const bool rb_scale_broke = p1_scale_ok && (scale_rb < opt.min_scale_ratio || scale_rb > opt.max_scale_ratio);
-      const bool rb_grav_broke = (grav_p1 <= opt.max_grav_delta_deg) && (grav_rb > opt.max_grav_delta_deg);
+      const bool rb_grav_broke = p1_grav_ok && (grav_rb_p95 > grav_p95_lim || grav_rb > grav_max_lim);
       if (!posesFinite(R_cw, t_cw) || !std::isfinite(rms_p2) ||
           rb_scale_broke || rb_grav_broke ||
           (std::isfinite(rms_p1) && rms_p1 > 0.0 && rms_p2 > rms_p1 * 1.15 && rms_p2 > 0.40)) {
@@ -2643,6 +2667,9 @@ public:
     res.opt_p_CinW.resize((size_t)M);
     bool all_finite = true;
     double max_grav_deg = 0.0;
+    double p95_grav_deg = 0.0;
+    std::vector<double> final_gds;
+    final_gds.reserve((size_t)M);
     double max_shift_m = 0.0;
     double max_rot_deg = 0.0;
 
@@ -2668,6 +2695,7 @@ public:
           : (R_cw_vio[i] * Eigen::Vector3d(0.0, 0.0, 1.0));
       const Eigen::Vector3d g_opt = R_cw[i] * Eigen::Vector3d(0.0, 0.0, 1.0);
       const double g_deg = std::acos(std::clamp(g_meas.dot(g_opt), -1.0, 1.0)) * (180.0 / M_PI);
+      final_gds.push_back(g_deg);
       if (g_deg > max_grav_deg) max_grav_deg = g_deg;
 
       // Measure shift relative to starting (PoseGraph4DoF) pose.
@@ -2675,6 +2703,11 @@ public:
       const double dr_deg = logSO3(res.opt_R_WC[i] * kfs[i]->R_WC_init.transpose()).norm() * (180.0 / M_PI);
       if (dp > max_shift_m) max_shift_m = dp;
       if (dr_deg > max_rot_deg) max_rot_deg = dr_deg;
+    }
+    if (!final_gds.empty()) {
+      std::sort(final_gds.begin(), final_gds.end());
+      const size_t idx95 = std::min(final_gds.size() - 1, (size_t)std::floor(0.95 * (double)(final_gds.size() - 1)));
+      p95_grav_deg = final_gds[idx95];
     }
     res.max_grav_delta_deg = max_grav_deg;
     res.max_shift_mm = max_shift_m * 1000.0;
@@ -2690,7 +2723,7 @@ public:
       res.reject_reason = "rms_did_not_improve";
     } else if (res.scale_ratio < opt.min_scale_ratio || res.scale_ratio > opt.max_scale_ratio) {
       res.reject_reason = "scale_ratio_out_of_bounds";
-    } else if (max_grav_deg > opt.max_grav_delta_deg) {
+    } else if (p95_grav_deg > grav_p95_lim || max_grav_deg > grav_max_lim) {
       res.reject_reason = "gravity_tilt_exceeded";
     } else {
       res.accepted = true;

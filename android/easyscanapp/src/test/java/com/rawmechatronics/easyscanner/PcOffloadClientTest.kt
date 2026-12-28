@@ -215,13 +215,24 @@ class PcOffloadClientTest {
         val on = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 2, minVoxelHits = 2, voxelFuseMm = 0.55f).toJson()
         assertTrue(on.getBoolean("anti_knot"))
         assertEquals(2, on.getInt("mls_passes"))
+        assertEquals(2.5, on.getDouble("mls_radius_mm"), 1e-6)
         assertEquals(1.5, on.getDouble("sor_sigma"), 1e-6)
         assertEquals(2, on.getInt("min_voxel_hits"))
+        assertTrue(on.getBoolean("albedo_step_filter"))
+        assertTrue(on.getBoolean("sss_wall_only"))
+
+        val allPts = PcOffloadClient.RemeshParams(antiKnot = true, mlsPasses = 2, mlsRadiusMm = 1.6f, minVoxelHits = 1, voxelFuseMm = 0.0f, albedoStepFilter = false).toJson()
+        assertTrue(allPts.getBoolean("anti_knot"))
+        assertEquals(0.0, allPts.getDouble("voxel_fuse_mm"), 1e-6)
+        assertEquals(0.0, allPts.getDouble("sor_sigma"), 1e-6)
+        assertEquals(1.6, allPts.getDouble("mls_radius_mm"), 1e-6)
+        assertFalse(allPts.getBoolean("albedo_step_filter"))
 
         val off = PcOffloadClient.RemeshParams(antiKnot = false, mlsPasses = 2, minVoxelHits = 1, voxelFuseMm = 0.35f).toJson()
         assertFalse(off.getBoolean("anti_knot"))
         assertEquals(0, off.getInt("mls_passes"))
         assertEquals(0.0, off.getDouble("sor_sigma"), 1e-6)
+        assertFalse(off.getBoolean("albedo_step_filter"))
         assertEquals(1, off.getInt("min_voxel_hits"))
     }
 }

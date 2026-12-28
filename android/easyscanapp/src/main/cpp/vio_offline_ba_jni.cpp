@@ -341,8 +341,7 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
         bopt.use_laser_depth = true;
         bopt.laser_depth_sigma_min_m = 0.0015;
         bopt.laser_depth_sigma_rel = 0.006;
-        const bool boardFreeSameSideOnly = (preserveVisualScaleForLaser == JNI_TRUE);
-        bopt.post_pass1_laser_depth_fn = [session_las_frames, boardFreeSameSideOnly](
+        bopt.post_pass1_laser_depth_fn = [session_las_frames](
             const std::vector<const supervins::OfflineGlobalRacoBa::Keyframe *> &kfs,
             const supervins::OfflineGlobalRacoBa::Camera &cam,
             const std::vector<std::vector<float>> &work_un,
@@ -351,8 +350,8 @@ static jdoubleArray solveGlobalBaAndFreeImpl(
             std::vector<std::vector<float>> &io_laser_z) {
           const auto st = supervins::LaserPostBaRefiner::tagFullScanLaserDepthsForKfs(
               kfs, cam, R_cw_p1, t_cw_p1, *session_las_frames,
-              /*local_time_window_s=*/boardFreeSameSideOnly ? 2.0 : 5.0,
-              /*allow_fullscan_fallback=*/!boardFreeSameSideOnly,
+              /*local_time_window_s=*/5.0,
+              /*allow_fullscan_fallback=*/true,
               io_laser_z, /*req_threads=*/0, &work_un);
           __android_log_print(
               ANDROID_LOG_INFO, VTAG,

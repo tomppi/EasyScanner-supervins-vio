@@ -325,7 +325,8 @@ static int runGlobalBaCore(
     char* out_json,
     int out_json_cap,
     char* out_summary,
-    int out_summary_cap) {
+    int out_summary_cap,
+    const double* ba_tuning_4 = nullptr) {
   using BA = supervins::OfflineGlobalRacoBa;
   if (!snap_path || snap_path[0] == '\0') return -1;
 
@@ -378,6 +379,16 @@ static int runGlobalBaCore(
 
   // Auto-load raw 480 Hz IMU + VLTR extrinsics for Phase 5A True VI-BA when available.
   bopt.imu_data = tryLoadSessionImuData(session_dir, snap_path);
+
+  // Optional Tier 1/2 calibration auto-tune overrides (`[laser_min_m, laser_rel, grav_sigma_rad, pass2_huber_px]`):
+  if (ba_tuning_4) {
+    if (std::isfinite(ba_tuning_4[2]) && ba_tuning_4[2] > 1e-5) {
+      bopt.grav_sigma_rad = std::clamp(ba_tuning_4[2], 0.005, 0.030);
+    }
+    if (std::isfinite(ba_tuning_4[3]) && ba_tuning_4[3] > 0.2) {
+      bopt.pass2_huber_px = std::clamp(ba_tuning_4[3], 0.70, 2.50);
+    }
+  }
 
   std::atomic<int> extracted_count{0};
   if (extract_cb_v2 || extract_cb_v1) {
@@ -505,10 +516,15 @@ static int runGlobalBaCore(
       full_scan_laser =
           std::make_shared<std::vector<supervins::LaserPostBaRefiner::SessionLaserFrame>>(std::move(loaded));
       bopt.use_laser_depth = true;
-      bopt.laser_depth_sigma_min_m = 0.0015;
-      bopt.laser_depth_sigma_rel = 0.006;
-      const bool boardFreeSameSideOnly = (preserve_visual_scale_for_laser != 0);
-      bopt.post_pass1_laser_depth_fn = [full_scan_laser, boardFreeSameSideOnly, progress_cb](
+      bopt.laser_depth_sigma_min_m =
+          (ba_tuning_4 && std::isfinite(ba_tuning_4[0]) && ba_tuning_4[0] > 1e-5)
+              ? std::clamp(ba_tuning_4[0], 0.0006, 0.0050)
+              : 0.0015;
+      bopt.laser_depth_sigma_rel =
+          (ba_tuning_4 && std::isfinite(ba_tuning_4[1]) && ba_tuning_4[1] > 1e-5)
+              ? std::clamp(ba_tuning_4[1], 0.003, 0.030)
+              : 0.006;
+      bopt.post_pass1_laser_depth_fn = [full_scan_laser, progress_cb](
                                            const std::vector<const BA::Keyframe*>& kfs,
                                            const BA::Camera& cam,
                                            const std::vector<std::vector<float>>& work_un,
@@ -520,8 +536,8 @@ static int runGlobalBaCore(
         }
         supervins::LaserPostBaRefiner::tagFullScanLaserDepthsForKfs(
             kfs, cam, R_cw_p1, t_cw_p1, *full_scan_laser,
-            /*local_time_window_s=*/boardFreeSameSideOnly ? 2.0 : 5.0,
-            /*allow_fullscan_fallback=*/!boardFreeSameSideOnly,
+            /*local_time_window_s=*/5.0,
+            /*allow_fullscan_fallback=*/true,
             io_laser_z, /*req_threads=*/0, &work_un);
       };
     }
@@ -636,7 +652,34 @@ int pc_run_global_ba_v2(
       out_ply_path, out_deltas_path, out_json, out_json_cap, out_summary, out_summary_cap);
 }
 
-int pc_run_laser_p2pl_v2(
+int pc_run_global_ba_v3(
+    const char* snap_path,
+    const char* session_dir,
+    double wide_to_vio_td_shift_sec,
+    int prefer_cnn_laser,
+    int preserve_visual_scale_for_laser,
+    int max_kp,
+    int enable_zncc,
+    const char* backend_label,
+    const double* ba_tuning_4,
+    PcExtractCallbackV2 extract_cb,
+    PcMatchCallbackV2 match_cb,
+    PcProgressCallback progress_cb,
+    const char* out_ply_path,
+    const char* out_deltas_path,
+    char* out_json,
+    int out_json_cap,
+    char* out_summary,
+    int out_summary_cap) {
+  return runGlobalBaCore(
+      snap_path, session_dir, wide_to_vio_td_shift_sec, prefer_cnn_laser,
+      preserve_visual_scale_for_laser, max_kp, enable_zncc, backend_label,
+      nullptr, nullptr, extract_cb, match_cb, progress_cb,
+      out_ply_path, out_deltas_path, out_json, out_json_cap, out_summary, out_summary_cap,
+      ba_tuning_4);
+}
+
+int pc_run_laser_p2pl_v3(
     const char* session_dir,
     int prefer_cnn_laser,
     double wide_to_vio_td_shift_sec,
@@ -644,6 +687,7 @@ int pc_run_laser_p2pl_v2(
     int global_ba_accepted,
     int enable_joint_plane,
     int init_plane_from_ba,
+    const double* p2pl_tuning_7,
     int num_threads,
     const char* out_deltas_path,
     double* out_refined_plane_4,
@@ -679,6 +723,17 @@ int pc_run_laser_p2pl_v2(
   opts.init_plane_from_ba = (init_plane_from_ba != 0);
   opts.init_plane_4 = override_plane_4;
   opts.session_dir = std::string(session_dir);
+  if (p2pl_tuning_7) {
+    if (std::isfinite(p2pl_tuning_7[0]) && p2pl_tuning_7[0] > 0.0) opts.sigma_plane_d_m = p2pl_tuning_7[0];
+    if (std::isfinite(p2pl_tuning_7[1]) && p2pl_tuning_7[1] > 0.0) opts.sigma_plane_ang_deg = p2pl_tuning_7[1];
+    if (std::isfinite(p2pl_tuning_7[2]) && p2pl_tuning_7[2] > 0.0) opts.sigma_p2pl_a_m = p2pl_tuning_7[2];
+    if (std::isfinite(p2pl_tuning_7[3]) && p2pl_tuning_7[3] > 0.0) opts.sigma_p2pl_b_m = p2pl_tuning_7[3];
+    if (std::isfinite(p2pl_tuning_7[4]) && p2pl_tuning_7[4] > 0.0) opts.cauchy_delta_a_m = p2pl_tuning_7[4];
+    if (std::isfinite(p2pl_tuning_7[5]) && p2pl_tuning_7[5] > 0.0) opts.cauchy_delta_b_m = p2pl_tuning_7[5];
+    if (std::isfinite(p2pl_tuning_7[6]) && p2pl_tuning_7[6] >= 0.0) {
+      opts.ba_anchor_weight = std::clamp(p2pl_tuning_7[6], 0.0, 1.5);
+    }
+  }
 
   const auto res = supervins::LaserPostBaRefiner::runTwoStageCrossSweepP2Pl(frames, opts);
   if (out_json && out_json_cap > 0) {
@@ -697,6 +752,28 @@ int pc_run_laser_p2pl_v2(
     if (!writeDeltasBin(out_deltas_path, res.deltas_6dof)) return -3;
   }
   return 1;
+}
+
+int pc_run_laser_p2pl_v2(
+    const char* session_dir,
+    int prefer_cnn_laser,
+    double wide_to_vio_td_shift_sec,
+    const double* override_plane_4,
+    int global_ba_accepted,
+    int enable_joint_plane,
+    int init_plane_from_ba,
+    int num_threads,
+    const char* out_deltas_path,
+    double* out_refined_plane_4,
+    char* out_json,
+    int out_json_cap,
+    char* out_summary,
+    int out_summary_cap) {
+  return pc_run_laser_p2pl_v3(
+      session_dir, prefer_cnn_laser, wide_to_vio_td_shift_sec, override_plane_4,
+      global_ba_accepted, enable_joint_plane, init_plane_from_ba,
+      /*p2pl_tuning_7=*/nullptr, num_threads, out_deltas_path, out_refined_plane_4,
+      out_json, out_json_cap, out_summary, out_summary_cap);
 }
 
 int pc_run_laser_p2pl(

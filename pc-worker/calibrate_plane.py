@@ -949,6 +949,7 @@ def solve_guided_plane_cuda(
             "y_span_mm": round(y_span_mm, 2),
             "surface_mad_mm": round(surf_mad_mm, 4),
             "max_bin_bias_mm": round(max_bin_bias_mm, 4),
+            "sigma_d_mm": round(sig_dm, 4) if math.isfinite(sig_dm) else None,
             "sigma_yaw_deg": round(math.degrees(sig_yaw_rad), 4) if math.isfinite(sig_yaw_rad) else None,
             "sigma_roll_deg": round(math.degrees(sig_roll_rad), 4) if math.isfinite(sig_roll_rad) else None,
             "est_err_30cm_mm": round(est_err_30cm, 4),

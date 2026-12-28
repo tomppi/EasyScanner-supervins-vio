@@ -572,7 +572,9 @@ internal fun MainActivity.finishScan() {
         stNow.vioLoopClosure
     val baseWideToVioTdShiftSec = if (vio?.stereoVioCamera != null) -(vio?.stereoUwMinusWideTdSec ?: 0.0) else 0.0
     val dualExpMidShiftSec = if (vio?.stereoVioCamera != null) camera.dualExposureMidShiftSec() else 0.0
-    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec
+    val calibTdExtraSec = processor.autoLaserPlane.lockedPlane?.tdRefinedExtraMs
+        ?.takeIf { it.isFinite() }?.let { (it * 1e-3).coerceIn(-0.008, 0.008) } ?: 0.0
+    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec + calibTdExtraSec
     val vioDeltas = if (allowVioLoopPolish) vio?.exportPoseGraphDeltas() else null
     val vioEvents = if (allowVioLoopPolish) vio?.exportLoopEventsJson() else null
     val vioDiag = if (allowVioLoopPolish) vio?.exportLoopDiagJson() else null
@@ -593,6 +595,12 @@ internal fun MainActivity.finishScan() {
                 runCatching {
                     val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
                     if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
+                    val apFile = File(savedFilesDir, "auto_laser_plane.json")
+                    if (apFile.isFile) apFile.copyTo(File(dir, "auto_laser_plane.json"), overwrite = true)
+                    val liFile = File(savedFilesDir, "live_intrinsics.json")
+                    if (liFile.isFile) liFile.copyTo(File(dir, "live_intrinsics.json"), overwrite = true)
+                    val kStereo = File(File(savedFilesDir, "openvins-config"), "kalibr_imucam_chain_stereo.yaml")
+                    if (kStereo.isFile) kStereo.copyTo(File(dir, "kalibr_imucam_chain_stereo.yaml"), overwrite = true)
                 }
                 if (fs != null && fs.savedCount > 0) {
                     val liveIntr = runCatching {
@@ -766,7 +774,9 @@ internal fun MainActivity.finishLaserOnlyScan() {
     val wideExpNsAtExport = camera.wideExposureNs
     val uwExpNsAtExport = camera.uwExposureNs
     val dualExpMidShiftSec = if (vio?.stereoVioCamera != null) camera.dualExposureMidShiftSec() else 0.0
-    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec
+    val calibTdExtraSec = processor.autoLaserPlane.lockedPlane?.tdRefinedExtraMs
+        ?.takeIf { it.isFinite() }?.let { (it * 1e-3).coerceIn(-0.008, 0.008) } ?: 0.0
+    val wideToVioTdShiftSec = baseWideToVioTdShiftSec + dualExpMidShiftSec + calibTdExtraSec
     val wideLongSideAtExport = analysisSize?.let { maxOf(it.width, it.height) } ?: stNow.maxLongSide
     val targetStlVoxelMm = stNow.resolvedLaserStlVoxelMm(wideLongSideAtExport)
     val useCnnPost = stNow.laserCnnPostProcess
@@ -795,6 +805,12 @@ internal fun MainActivity.finishLaserOnlyScan() {
                 runCatching {
                     val fcFile = File(savedFilesDir, FocusIntrinsicsModel.FILE_NAME)
                     if (fcFile.isFile) fcFile.copyTo(File(dir, FocusIntrinsicsModel.FILE_NAME), overwrite = true)
+                    val apFile = File(savedFilesDir, "auto_laser_plane.json")
+                    if (apFile.isFile) apFile.copyTo(File(dir, "auto_laser_plane.json"), overwrite = true)
+                    val liFile = File(savedFilesDir, "live_intrinsics.json")
+                    if (liFile.isFile) liFile.copyTo(File(dir, "live_intrinsics.json"), overwrite = true)
+                    val kStereo = File(File(savedFilesDir, "openvins-config"), "kalibr_imucam_chain_stereo.yaml")
+                    if (kStereo.isFile) kStereo.copyTo(File(dir, "kalibr_imucam_chain_stereo.yaml"), overwrite = true)
                 }
                 val migratedPhotoCount = if (carriedPhotos != null && carriedPhotos.savedCount > 0) {
                     val liveIntr = runCatching {

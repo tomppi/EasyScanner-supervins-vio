@@ -454,6 +454,10 @@ internal fun MainActivity.cancelPendingAutoBox(updateUi: Boolean = true) {
         b.overlay.autoBoxTapModeActive = false
         b.overlay.autoBoxPromptText = null
         b.overlay.postInvalidateOnAnimation()
+        if (wasMarking) {
+            b.fusionPreviewView.clearPreview()
+            lastIdleTrailPos = null
+        }
     }
     if (isProcessorReady) {
         processor.laserBoxMarker.clear()
@@ -561,6 +565,9 @@ internal fun MainActivity.onAutoBoxPressed() {
     lastLaserBoxUiMs = 0L
     b.overlay.autoBoxMaskOverlay = null
     processor.laserBoxMarker.start()
+    if (!liveMesh.active) {
+        setFusionPreviewVisible(true, reset = true)
+    }
     applySettingsLive()
     syncVioPointsAndPreScanUi()
     updateScanBoxBar()
@@ -587,6 +594,10 @@ internal fun MainActivity.clearTrackedTarget() {
     processor.preScanTableSurface = null
     processor.resetBoxFocusSmoothing()
     camera.clearTrackingFocus()
+    if (isBindingReady) {
+        b.fusionPreviewView.clearPreview()
+        lastIdleTrailPos = null
+    }
     syncSplatCameraMode()
     syncTrackRoiQuotaToPipeline()
     syncVioPointsAndPreScanUi()

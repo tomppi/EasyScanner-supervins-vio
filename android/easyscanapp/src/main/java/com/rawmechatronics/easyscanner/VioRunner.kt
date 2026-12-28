@@ -102,6 +102,15 @@ class VioRunner(
     internal val gyroQueueZ = FloatArray(32)
     internal var gyroQueueHead = 0
     internal var gyroQueueCount = 0
+    // 131,072-slot (~136 s at 480 Hz x 2 sensors) zero-GC raw IMU history ring so guided
+    // laser-plane calibrations export full 480 Hz `imu.csv` for Phase 5A True VI-BA on PC.
+    internal val imuHistType = ByteArray(IMU_HIST_CAP)
+    internal val imuHistTsNs = LongArray(IMU_HIST_CAP)
+    internal val imuHistX = FloatArray(IMU_HIST_CAP)
+    internal val imuHistY = FloatArray(IMU_HIST_CAP)
+    internal val imuHistZ = FloatArray(IMU_HIST_CAP)
+    internal var imuHistHead = 0
+    internal var imuHistCount = 0
     @Volatile internal var lastImuTs = 0.0
     internal var lastFrameTs = 0.0
     @Volatile internal var lastVisualDispatchTs = -1.0
@@ -247,6 +256,67 @@ class VioRunner(
         fgKeepW = if (mask != null) w else 0
         fgKeepH = if (mask != null) h else 0
     }
+    /**
+     * Snapshots the recent 480 Hz IMU ring buffer into standard `imu.csv` (`type,ts_ns,x,y,z`)
+     * for Phase 5A True VI-BA during Guided Laser Plane Calibration on PC.
+     * Holds [imuLock] only for the fast primitive array copy (< 1 ms), then writes off-lock.
+     */
+    fun exportRecentImuCsv(outFile: File): Int {
+        val count: Int
+        val types: ByteArray
+        val tsNs: LongArray
+        val xs: FloatArray
+        val ys: FloatArray
+        val zs: FloatArray
+        synchronized(imuLock) {
+            count = imuHistCount
+            if (count < 200) return 0
+            types = ByteArray(count)
+            tsNs = LongArray(count)
+            xs = FloatArray(count)
+            ys = FloatArray(count)
+            zs = FloatArray(count)
+            val start = (imuHistHead - count + IMU_HIST_CAP) and IMU_HIST_MASK
+            val firstLen = minOf(count, IMU_HIST_CAP - start)
+            System.arraycopy(imuHistType, start, types, 0, firstLen)
+            System.arraycopy(imuHistTsNs, start, tsNs, 0, firstLen)
+            System.arraycopy(imuHistX, start, xs, 0, firstLen)
+            System.arraycopy(imuHistY, start, ys, 0, firstLen)
+            System.arraycopy(imuHistZ, start, zs, 0, firstLen)
+            val rem = count - firstLen
+            if (rem > 0) {
+                System.arraycopy(imuHistType, 0, types, firstLen, rem)
+                System.arraycopy(imuHistTsNs, 0, tsNs, firstLen, rem)
+                System.arraycopy(imuHistX, 0, xs, firstLen, rem)
+                System.arraycopy(imuHistY, 0, ys, firstLen, rem)
+                System.arraycopy(imuHistZ, 0, zs, firstLen, rem)
+            }
+        }
+        outFile.parentFile?.mkdirs()
+        val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
+        val sb = StringBuilder(64)
+        java.io.BufferedWriter(
+            java.io.OutputStreamWriter(java.io.FileOutputStream(tmp), Charsets.UTF_8),
+            64 * 1024,
+        ).use { w ->
+            w.write("type,ts_ns,x,y,z\n")
+            for (i in 0 until count) {
+                sb.setLength(0)
+                sb.append(if (types[i].toInt() == 0) 'a' else 'g').append(',')
+                sb.append(tsNs[i]).append(',')
+                sb.append(xs[i]).append(',')
+                sb.append(ys[i]).append(',')
+                sb.append(zs[i]).append('\n')
+                w.write(sb.toString())
+            }
+        }
+        if (!tmp.renameTo(outFile)) {
+            tmp.copyTo(outFile, overwrite = true)
+            tmp.delete()
+        }
+        return count
+    }
+
     /** Start feeding VIO without the warm-up banner (calibration captures). */
     fun startTrackingSilent() { tracking = true }
 
@@ -993,6 +1063,13 @@ class VioRunner(
                 accel[1] = event.values[1]
                 accel[2] = event.values[2]
                 haveAccel = true
+                imuHistType[imuHistHead] = 0
+                imuHistTsNs[imuHistHead] = event.timestamp
+                imuHistX[imuHistHead] = accel[0]
+                imuHistY[imuHistHead] = accel[1]
+                imuHistZ[imuHistHead] = accel[2]
+                imuHistHead = (imuHistHead + 1) and IMU_HIST_MASK
+                if (imuHistCount < IMU_HIST_CAP) imuHistCount++
                 accelRingTs[accelRingHead] = evTs
                 accelRingX[accelRingHead] = accel[0]
                 accelRingY[accelRingHead] = accel[1]
@@ -1016,6 +1093,13 @@ class VioRunner(
             gyro[1] = event.values[1]
             gyro[2] = event.values[2]
             haveGyro = true
+            imuHistType[imuHistHead] = 1
+            imuHistTsNs[imuHistHead] = event.timestamp
+            imuHistX[imuHistHead] = gyro[0]
+            imuHistY[imuHistHead] = gyro[1]
+            imuHistZ[imuHistHead] = gyro[2]
+            imuHistHead = (imuHistHead + 1) and IMU_HIST_MASK
+            if (imuHistCount < IMU_HIST_CAP) imuHistCount++
             if (gyroQueueCount == 32) {
                 gyroQueueHead = (gyroQueueHead + 1) and 31
                 gyroQueueCount--
@@ -2264,6 +2348,8 @@ class VioRunner(
             }
         }
 
+        internal const val IMU_HIST_CAP = 1 shl 17
+        internal const val IMU_HIST_MASK = IMU_HIST_CAP - 1
         const val DEFAULT_USER_TRACK_ROI_QUOTA = 0.70f
 
         fun clearNativeUserTrackRoi() {
