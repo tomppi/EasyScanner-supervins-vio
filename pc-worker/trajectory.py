@@ -3372,7 +3372,7 @@ def align_sweeps_post_p2pl_submap(
             ndm = -float(override_plane_4[3]) * 1e-3
 
         sbox = list(scan_box_aabb6) if (scan_box_aabb6 is not None and len(scan_box_aabb6) == 6) else None
-        vox_m = 0.0030
+        vox_m = 0.0038
         inv_v = 1.0 / vox_m
 
         s_pts_l: List[np.ndarray] = []
@@ -3385,6 +3385,7 @@ def align_sweeps_post_p2pl_submap(
             f_ids = np.nonzero(sw_id == s)[0]
             pl: List[np.ndarray] = []
             cl: List[np.ndarray] = []
+            fl: List[np.ndarray] = []
             for idx in f_ids:
                 lf = las_dir / f"f{frs[idx]:05d}.f32"
                 if not lf.is_file():
@@ -3417,10 +3418,12 @@ def align_sweeps_post_p2pl_submap(
                     pw = pw[inb]
                 pl.append(pw)
                 cl.append(np.broadcast_to(p_wcs[idx], pw.shape))
+                fl.append(np.full(len(pw), int(idx), dtype=np.int32))
             if not pl:
                 continue
             P = np.vstack(pl)
             C = np.vstack(cl)
+            F = np.concatenate(fl)
             if len(P) < 24:
                 continue
             ijk = np.floor(P * inv_v).astype(np.int64)
@@ -3433,13 +3436,13 @@ def align_sweeps_post_p2pl_submap(
             splits = np.flatnonzero(np.diff(sk) != 0) + 1
             for a, b in zip(np.r_[0, splits], np.r_[splits, len(sk)]):
                 ii = order[a:b]
-                if len(ii) < 6:
+                if len(ii) < 10 or int(F[ii].max() - F[ii].min()) < 2:
                     continue
                 sub = P[ii]
                 mu = sub.mean(axis=0)
                 xc = sub - mu
                 evals, evecs = np.linalg.eigh((xc.T @ xc) / len(ii))
-                if evals[1] < 2e-7 or (evals[0] / max(evals[1], 1e-12)) > 0.14 or evals[0] > 4.5e-7:
+                if evals[1] < 2.8e-7 or (evals[0] / max(evals[1], 1e-12)) > 0.10 or evals[0] > 4.5e-7:
                     continue
                 n = evecs[:, 0]
                 if float(np.dot(n, C[ii].mean(axis=0) - mu)) < 0.0:

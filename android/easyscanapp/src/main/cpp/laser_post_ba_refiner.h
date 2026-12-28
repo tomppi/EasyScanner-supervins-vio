@@ -1274,16 +1274,17 @@ public:
         }
       }
 
-      // Stage A (Coarse pull-in: 4.5 mm surfels, 0.50 s knots, 6.5 mm radius, optional joint 3-DoF plane).
+      // Stage A (Coarse pull-in: 4.5 mm multi-stripe surfels, 0.90 s knots, 6.5 mm radius,
+      // optional joint 3-DoF plane; sweep-coherent knots + multi-frame surfels prevent local wall bowing).
       P2PlStageOptions opt_a;
-      opt_a.knot_dt_s = 0.50;
+      opt_a.knot_dt_s = 0.90;
       opt_a.chunk_dt_s = 0.70;
       opt_a.surfel_voxel_m = 0.0045;
       opt_a.min_time_gap_s = 2.0;
       opt_a.min_chunk_gap = 3;
-      opt_a.min_surfel_pts = 8;
-      opt_a.min_surfel_frame_span = 2;
-      opt_a.max_surfel_aniso_ratio = 0.14;
+      opt_a.min_surfel_pts = 12;
+      opt_a.min_surfel_frame_span = 3;
+      opt_a.max_surfel_aniso_ratio = 0.10;
       opt_a.max_surfel_ev0 = 4.5e-7;
       opt_a.search_radius_m = 0.0065;
       opt_a.normal_min_dot = 0.88;
@@ -1292,8 +1293,8 @@ public:
       opt_a.sigma_vis_t_m = vis_t_a;
       opt_a.sigma_vis_r_deg = vis_r_a;
       opt_a.sigma_grav_deg = grav_a;
-      opt_a.sigma_odom_t_m = 0.00045;
-      opt_a.sigma_odom_r_deg = 0.08;
+      opt_a.sigma_odom_t_m = 0.00020;
+      opt_a.sigma_odom_r_deg = 0.035;
       opt_a.max_step_rot_deg = 1.0;
       opt_a.max_step_trans_m = 0.005;
       opt_a.enable_joint_plane = allow_joint_plane;
@@ -1324,27 +1325,28 @@ public:
       Eigen::Vector3d plane_n_b = a_ok ? plane_n_a : po.plane_n;
       double plane_d_b = a_ok ? plane_d_a : po.plane_d;
 
-      // Stage B (Fine metrology lock: fresh 2.5 mm curvature-aware surfels, 0.35 s knots,
-      // anchored directly to true init_frames so Stage B never double-ratchets!).
+      // Stage B (Fine metrology lock: true multi-stripe 4.0 mm surfels requiring >= 12 pts & >= 3-frame
+      // span so slow sweeps never collapse 2-frame Z jitter into tilted desk normals, plus sweep-coherent
+      // 0.80 s knots with stiff odometry smoothness anchored directly to true init_frames).
       P2PlStageOptions opt_b;
-      opt_b.knot_dt_s = 0.35;
-      opt_b.chunk_dt_s = 0.45;
-      opt_b.surfel_voxel_m = 0.0025;
+      opt_b.knot_dt_s = 0.80;
+      opt_b.chunk_dt_s = 0.65;
+      opt_b.surfel_voxel_m = 0.0040;
       opt_b.min_time_gap_s = 2.0;
       opt_b.min_chunk_gap = 3;
-      opt_b.min_surfel_pts = 6;
-      opt_b.min_surfel_frame_span = 1;
-      opt_b.max_surfel_aniso_ratio = 0.14;
+      opt_b.min_surfel_pts = 12;
+      opt_b.min_surfel_frame_span = 3;
+      opt_b.max_surfel_aniso_ratio = 0.10;
       opt_b.max_surfel_ev0 = 4.5e-7;
-      opt_b.search_radius_m = 0.0032;
+      opt_b.search_radius_m = 0.0045;
       opt_b.normal_min_dot = 0.90;
       opt_b.cauchy_delta_m = cau_b;
       opt_b.sigma_p2pl_m = sig_p2pl_b;
       opt_b.sigma_vis_t_m = vis_t_b;
       opt_b.sigma_vis_r_deg = vis_r_b;
       opt_b.sigma_grav_deg = grav_b;
-      opt_b.sigma_odom_t_m = 0.00030;
-      opt_b.sigma_odom_r_deg = 0.05;
+      opt_b.sigma_odom_t_m = 0.00015;
+      opt_b.sigma_odom_r_deg = 0.025;
       opt_b.max_step_rot_deg = 1.0;
       opt_b.max_step_trans_m = 0.005;
       opt_b.enable_joint_plane = allow_joint_plane;
